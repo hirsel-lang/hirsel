@@ -1,0 +1,3028 @@
+const SMALL_STACK: u64 = 16384
+
+const MED_STACK: u64 = 65536
+
+const UNIT_STACK: u64 = 65536
+
+fn probe_id(take x: u64) -> u64 {
+    x
+}
+
+fn spare_bytes(tasks: Tasks) -> u64 {
+    let Error((cap, _)) = task.try_spawn(tasks, bytes 1000000000, 0u64, probe_id) else {
+        fail("unexpected admission")
+    }
+    cap.available
+}
+
+fn make_payload(len: u64, extra_cap: u64, tag: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len + extra_cap)
+    let fill_byte: u8 = int.truncate((tag * 37u64 + len * 13u64 + 7u64) & 255u64)
+    assert(list.fill_within(mut out, len, fill_byte))
+    assert(list.capacity(out) == len + extra_cap)
+    if len >= 16 {
+        list.set_word_le(mut out, 0, tag)
+        list.set_word_le(mut out, len - 8, tag ^ len ^ 0x9e3779b97f4a7c15u64)
+        if len >= 32 {
+            let mid = len / 2
+            out[mid] = int.truncate((tag ^ 0xa5u64) & 255u64)
+        }
+    } else if len > 0 {
+        out[0] = int.truncate(tag & 255u64)
+        out[len - 1] = int.truncate((tag ^ len) & 255u64)
+    }
+    take out
+}
+
+fn bytes_len(b: Bytes) -> u64 noalloc {
+    list.len(b)
+}
+
+fn check_payload(buf: Bytes, expected_len: u64, tag: u64) {
+    assert(list.len(buf) == expected_len)
+    if expected_len >= 16 {
+        let head: u64 = list.word_le(buf, 0)
+        let tail: u64 = list.word_le(buf, expected_len - 8)
+        assert(head == tag)
+        assert(tail == (tag ^ expected_len ^ 0x9e3779b97f4a7c15u64))
+        if expected_len >= 32 {
+            let mid = expected_len / 2
+            assert(buf[mid] == int.truncate((tag ^ 0xa5u64) & 255u64))
+            let fill_byte: u8 = int.truncate((tag * 37u64 + expected_len * 13u64 + 7u64) & 255u64)
+            assert(buf[8] == fill_byte)
+            assert(buf[expected_len - 9] == fill_byte)
+        }
+    } else if expected_len > 0 {
+        assert(buf[0] == int.truncate(tag & 255u64))
+        assert(buf[expected_len - 1] == int.truncate((tag ^ expected_len) & 255u64))
+    }
+}
+
+fn repack_overcap(take src: Bytes, extra_cap: u64) -> Bytes {
+    let n = list.len(src)
+    let mut dst: Bytes = list.with_capacity(n + extra_cap)
+    if n > 0 {
+        assert(list.fill_within(mut dst, n, 0u8))
+        list.copy_from_slice(mut dst, 0, src)
+    }
+    assert(list.capacity(dst) == n + extra_cap)
+    take dst
+}
+
+fn first_cause_is_cancelled(chain: Causes) -> bool {
+    for c in chain {
+        return match c.kind {
+            Cancelled => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+fn chain_has_fail(chain: Causes, want: String) -> bool {
+    for c in chain {
+        if let Fail(m) = c.kind {
+            if m == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+resource type ShieldedDropWitness: send {
+    c: Clock,
+    delay: u64,
+    log: Client[u64],
+    tag: u64,
+} drop(w) {
+    if w.delay > 0 {
+        let target = host.mono_ns(w.c) + w.delay
+        host.sleep_until(w.c, target)
+    }
+    result.unwrap(conn.try_send(w.log, w.tag))
+}
+
+resource type SyncDropWitness: send {
+    log: Client[u64],
+    tag: u64,
+} drop(w) {
+    result.unwrap(conn.try_send(w.log, w.tag))
+}
+
+type StormPlan: cross {
+    depth: u64,
+    leaf_kind: u64,
+    use_unit: bool,
+    leaf_due: u64,
+    deliver_at: u64,
+    shield_dur: u64,
+    settle_due: u64,
+    base_tag: u64,
+}
+
+fn delayed_chan_sender(
+    c: Clock,
+    at: u64,
+    val: u64,
+    take tx: Sender[u64],
+    take log: Client[u64],
+    tag: u64,
+) waits {
+    let _w = result.unwrap(SyncDropWitness(log: take log, tag: tag))
+    host.sleep_until(c, at)
+    let _ = channel.try_send(tx, val)
+}
+
+fn delayed_conn_sender(
+    c: Clock,
+    at: u64,
+    val: u64,
+    take tx: Client[u64],
+    take log: Client[u64],
+    tag: u64,
+) waits {
+    let _w = result.unwrap(SyncDropWitness(log: take log, tag: tag))
+    host.sleep_until(c, at)
+    let _ = conn.try_send(tx, val)
+}
+
+fn select_sub_child(
+    c: Clock,
+    due: u64,
+    shield_dur: u64,
+    id: u64,
+    take log: Client[u64],
+    tag: u64,
+) -> u64 waits {
+    let _w = result.unwrap(ShieldedDropWitness(c: c, delay: shield_dur, log: take log, tag: tag))
+    host.sleep_until(c, due)
+    500u64 + id
+}
+
+fn storm_leaf(tasks: Tasks, c: Clock, take plan: StormPlan, take log: Client[u64]) -> u64 waits {
+    let _w = result
+        .unwrap(ShieldedDropWitness(
+        c: c,
+        delay: plan.shield_dur,
+        log: conn.client(log),
+        tag: plan.base_tag,
+    ))
+    if plan.leaf_kind == 0 {
+        host.sleep_until(c, plan.leaf_due)
+        100u64 + plan.base_tag
+    } else if plan.leaf_kind == 1 {
+        match host.wait_until(c, plan.leaf_due) {
+            Ok(()) => 200u64 + plan.base_tag,
+            Error(Aborted) => 300u64 + plan.base_tag,
+        }
+    } else if plan.leaf_kind == 2 {
+        match host.wait_until(c, plan.leaf_due) {
+            Ok(()) => 400u64 + plan.base_tag,
+            Error(Aborted) => fail("storm_late_fail"),
+        }
+    } else if plan.leaf_kind == 3 {
+        let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+        let sender = task.spawn(
+            tasks,
+            bytes SMALL_STACK,
+            c,
+            plan.deliver_at,
+            600u64 + plan.base_tag,
+            take tx,
+            conn.client(log),
+            plan.base_tag + 1,
+            delayed_chan_sender,
+        )
+        let got = match channel.receive_until(rx, At(c, plan.leaf_due)) {
+            Ok(v) => v,
+            Error(Empty) => 650u64 + plan.base_tag,
+            Error(Closed) => 699u64,
+        }
+        let mut s = take sender
+        task.cancel(mut s)
+        let _ = task.join(take s)
+        got
+    } else if plan.leaf_kind == 4 {
+        let (tx, inbox): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+        let sender = task.spawn_unit(
+            tasks,
+            bytes UNIT_STACK,
+            c,
+            plan.deliver_at,
+            700u64 + plan.base_tag,
+            take tx,
+            conn.client(log),
+            plan.base_tag + 1,
+            delayed_conn_sender,
+        )
+        let got = match conn.receive_until(inbox, At(c, plan.leaf_due)) {
+            Ok(v) => v,
+            Error(Empty) => 750u64 + plan.base_tag,
+            Error(_) => 799u64,
+        }
+        let mut s = take sender
+        task.cancel(mut s)
+        let _ = task.join(take s)
+        got
+    } else {
+        let mut set = result.unwrap(task.set::[u64](3))
+        for i in 0u64 .. 3 {
+            let d = plan.leaf_due + i * 7u64
+            let child = if i == 1 {
+                task.spawn_unit(
+                    tasks,
+                    bytes UNIT_STACK,
+                    c,
+                    d,
+                    plan.shield_dur,
+                    i,
+                    conn.client(log),
+                    plan.base_tag + 1 + i,
+                    select_sub_child,
+                )
+            } else {
+                task.spawn(
+                    tasks,
+                    bytes SMALL_STACK,
+                    c,
+                    d,
+                    plan.shield_dur,
+                    i,
+                    conn.client(log),
+                    plan.base_tag + 1 + i,
+                    select_sub_child,
+                )
+            }
+            let _ = task.add(mut set, take child)
+        }
+        let ans = match task.next(mut set, At(c, plan.deliver_at)) {
+            Done(_, Ok(v)) => v,
+            TimedOut => 850u64 + plan.base_tag,
+            _ => 899u64,
+        }
+        task.cancel_all(mut set)
+        loop {
+            match task.next(mut set, Never) {
+                Done(_, _) => (),
+                Empty => break,
+                TimedOut => fail("never timed out"),
+            }
+        }
+        ans
+    }
+}
+
+fn storm_node(tasks: Tasks, c: Clock, take plan: StormPlan, take log: Client[u64]) -> u64 waits {
+    if plan.depth <= 1 {
+        return storm_leaf(tasks, c, take plan, take log)
+    }
+    let my_tag = plan.base_tag
+    let _w = result.unwrap(SyncDropWitness(log: conn.client(log), tag: my_tag))
+    let child_plan = StormPlan(
+        depth: plan.depth - 1,
+        leaf_kind: plan.leaf_kind,
+        use_unit: !plan.use_unit,
+        leaf_due: plan.leaf_due,
+        deliver_at: plan.deliver_at,
+        shield_dur: plan.shield_dur,
+        settle_due: plan.settle_due,
+        base_tag: plan.base_tag + 1,
+    )
+    let child_budget = plan.depth * 131072u64
+    let child = if plan.use_unit {
+        task.spawn_unit(
+            tasks,
+            bytes child_budget,
+            tasks,
+            c,
+            take child_plan,
+            conn.client(log),
+            storm_node,
+        )
+    } else {
+        task.spawn(
+            tasks,
+            bytes child_budget,
+            tasks,
+            c,
+            take child_plan,
+            conn.client(log),
+            storm_node,
+        )
+    }
+    match task.join(take child) {
+        Ok(v) => v,
+        Error(Failed(take cs)) | Error(Cancelled(take cs)) => fail_causes(take cs),
+    }
+}
+
+fn storm_settle_result(c: Clock, settle_due: u64, take root: Task[u64]) -> (u64, u64) waits {
+    match std.task.settle_until(take root, At(c, settle_due)) {
+        Finished(Ok(v)) => (1u64, v),
+        Finished(Error(Failed(_))) => (2u64, 0u64),
+        Finished(Error(Cancelled(_))) => (3u64, 0u64),
+        Expired(Ok(v)) => (4u64, v),
+        Expired(Error(Failed(take cs))) => if chain_has_fail(cs, "storm_late_fail") {
+            (5u64, 1u64)
+        } else {
+            (5u64, 0u64)
+        },
+        Expired(Error(Cancelled(take cs))) => if first_cause_is_cancelled(cs) {
+            (6u64, 1u64)
+        } else {
+            (6u64, 0u64)
+        },
+    }
+}
+
+fn storm_wrapper(
+    tasks: Tasks,
+    c: Clock,
+    take plan: StormPlan,
+    take log: Client[u64],
+) -> (u64, u64) waits {
+    let settle_due = plan.settle_due
+    let budget = (plan.depth + 1) * 131072u64
+    let root = if plan.use_unit {
+        task.spawn_unit(tasks, bytes budget, tasks, c, take plan, take log, storm_node)
+    } else {
+        task.spawn(tasks, bytes budget, tasks, c, take plan, take log, storm_node)
+    }
+    storm_settle_result(c, settle_due, take root)
+}
+
+fn storm_wrapper_on_core(
+    tasks: Tasks,
+    take c_sub: Cores,
+    c: Clock,
+    take plan: StormPlan,
+    take log: Client[u64],
+) -> (u64, u64) waits {
+    let settle_due = plan.settle_due
+    let budget = (plan.depth + 1) * 131072u64
+    let root = task.spawn_unit_on(
+        tasks,
+        c_sub,
+        bytes budget,
+        tasks,
+        c,
+        take plan,
+        take log,
+        storm_node,
+    )
+    storm_settle_result(c, settle_due, take root)
+}
+
+fn expected_witness_count(depth: u64, leaf_kind: u64) -> u64 {
+    let extra = if leaf_kind == 3 || leaf_kind == 4 {
+        1u64
+    } else if leaf_kind == 5 {
+        3u64
+    } else {
+        0u64
+    }
+    depth + extra
+}
+
+@test
+fn nested_cancellation_deadline_and_settle_storm(tasks: Tasks, c_grant: Cores, env: Env) waits {
+    let base_seed = support.seed(env, 0x51a70019c0deu64)
+    let mut rng = std.rand.new(base_seed, 0x9e3779b97f4a7c15u64)
+    let cores_before = cores.available(c_grant)
+    result.unwrap(
+        bound bytes 4194304 {
+            let before = spare_bytes(tasks)
+            for iter in 0u64 .. 240 {
+                result.unwrap(
+                    bound bytes 2097152 {
+                        let (clk, take h) = provide.clock(0, 0)
+                        let mut hand = take h
+                        let depth = 1u64 + std.rand.below(mut rng, 4)
+                        let leaf_kind = std.rand.below(mut rng, 6)
+                        let use_unit = std.rand.below(mut rng, 2) == 1
+                        let leaf_due = 10u64 + std.rand.below(mut rng, 35)
+                        let deliver_delta = std.rand.below(mut rng, 3)
+                        let deliver_at = if deliver_delta == 0 {
+                            leaf_due - 5
+                        } else if deliver_delta == 1 {
+                            leaf_due
+                        } else {
+                            leaf_due + 10
+                        }
+                        let shield_dur = std.rand.below(mut rng, 3) * 8u64
+                        let settle_mode = std.rand.below(mut rng, 3)
+                        let settle_due = if settle_mode == 0 {
+                            leaf_due - 6
+                        } else if settle_mode == 1 {
+                            leaf_due
+                        } else {
+                            leaf_due + 30
+                        }
+                        let cancel_mode = std.rand.below(mut rng, 4)
+                        let use_core = iter % 15 == 0
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](32, bytes 0))
+                        let plan = StormPlan(
+                            depth: depth,
+                            leaf_kind: leaf_kind,
+                            use_unit: use_unit,
+                            leaf_due: leaf_due,
+                            deliver_at: deliver_at,
+                            shield_dur: shield_dur,
+                            settle_due: settle_due,
+                            base_tag: 0u64,
+                        )
+                        let mut wrapper = if use_core {
+                            let sub_core = result.unwrap(cores.split(c_grant, 1))
+                            task.spawn(
+                                tasks,
+                                bytes 786432,
+                                tasks,
+                                take sub_core,
+                                clk,
+                                take plan,
+                                take log_tx,
+                                storm_wrapper_on_core,
+                            )
+                        } else {
+                            task.spawn(
+                                tasks,
+                                bytes 786432,
+                                tasks,
+                                clk,
+                                take plan,
+                                take log_tx,
+                                storm_wrapper,
+                            )
+                        }
+                        let mut steps = 0u64
+                        let mut cancelled_outer = false
+                        loop {
+                            match clock.idle(mut hand) {
+                                Some(next_at) => {
+                                    if !cancelled_outer
+                                        && (
+                                            (cancel_mode == 1 && steps == 0)
+                                                || (cancel_mode == 2 && steps == 1)
+                                        ) {
+                                        task.cancel(mut wrapper)
+                                        cancelled_outer = true
+                                    } else {
+                                        clock.advance_to(mut hand, next_at)
+                                    }
+                                    steps += 1
+                                    assert(steps <= 64)
+                                },
+                                None => break,
+                            }
+                        }
+                        let outcome = task.join(take wrapper)
+                        assert(clock.idle(mut hand) == None)
+
+                        let mut mask = 0u64
+                        let mut seen_count = 0u64
+                        while let Ok(tag) = conn.try_receive(log_rx) {
+                            assert(tag < 16)
+                            let bit = 1u64 << tag
+                            assert((mask & bit) == 0)
+                            mask = mask | bit
+                            seen_count += 1
+                        }
+                        let Error(Closed) = conn.try_receive(log_rx) else {
+                            fail("witness channel not closed")
+                        }
+
+                        let want_nodes = expected_witness_count(depth, leaf_kind)
+                        let full_mask = (1u64 << want_nodes) - 1u64
+                        if cancelled_outer {
+                            match outcome {
+                                Error(Cancelled(take cs)) => assert(first_cause_is_cancelled(cs)),
+                                Ok((kind, _)) => assert(kind >= 1 && kind <= 6),
+                                Error(Failed(_)) => fail("outer cancel became failure"),
+                            }
+                            assert((mask & full_mask) == mask)
+                        } else {
+                            assert(seen_count == want_nodes && mask == full_mask)
+                            let Ok((kind, val)) = outcome else {
+                                fail("wrapper ended unexpectedly")
+                            }
+                            let leaf_tag = depth - 1
+                            if leaf_kind == 0 {
+                                if settle_due < leaf_due {
+                                    assert(kind == 6 && val == 1)
+                                } else if settle_due > leaf_due {
+                                    assert(kind == 1 && val == 100u64 + leaf_tag)
+                                } else {
+                                    assert(
+                                        (
+                                            (kind == 1 || (kind == 4 && depth == 1))
+                                                && val == 100u64 + leaf_tag
+                                        )
+                                            || (kind == 6 && val == 1),
+                                    )
+                                }
+                            } else if leaf_kind == 1 {
+                                let expired_ok = if depth == 1 {
+                                    kind == 4 && val == 300u64 + leaf_tag
+                                } else {
+                                    kind == 6 && val == 1
+                                }
+                                if settle_due < leaf_due {
+                                    assert(expired_ok)
+                                } else if settle_due > leaf_due {
+                                    assert(kind == 1 && val == 200u64 + leaf_tag)
+                                } else {
+                                    assert(
+                                        (
+                                            (kind == 1 || (kind == 4 && depth == 1))
+                                                && val == 200u64 + leaf_tag
+                                        )
+                                            || expired_ok,
+                                    )
+                                }
+                            } else if leaf_kind == 2 {
+                                let expired_ok = if depth == 1 {
+                                    kind == 5 && val == 1
+                                } else {
+                                    kind == 6 && val == 1
+                                }
+                                if settle_due < leaf_due {
+                                    assert(expired_ok)
+                                } else if settle_due > leaf_due {
+                                    assert(kind == 1 && val == 400u64 + leaf_tag)
+                                } else {
+                                    assert(
+                                        (
+                                            (kind == 1 || (kind == 4 && depth == 1))
+                                                && val == 400u64 + leaf_tag
+                                        )
+                                            || expired_ok,
+                                    )
+                                }
+                            } else if leaf_kind == 3 {
+                                if settle_due < leaf_due && settle_due < deliver_at {
+                                    assert(kind == 6 && val == 1)
+                                } else if kind == 1 || (kind == 4 && depth == 1) {
+                                    assert(val == 600u64 + leaf_tag || val == 650u64 + leaf_tag)
+                                } else {
+                                    assert(kind == 6 && val == 1)
+                                }
+                            } else if leaf_kind == 4 {
+                                if settle_due < leaf_due && settle_due < deliver_at {
+                                    assert(kind == 6 && val == 1)
+                                } else if kind == 1 || (kind == 4 && depth == 1) {
+                                    assert(val == 700u64 + leaf_tag || val == 750u64 + leaf_tag)
+                                } else {
+                                    assert(kind == 6 && val == 1)
+                                }
+                            } else {
+                                if settle_due < leaf_due && settle_due < deliver_at {
+                                    assert(kind == 6 && val == 1)
+                                } else if kind == 1 || (kind == 4 && depth == 1) {
+                                    assert(
+                                        val == 500u64
+                                            || val == 501u64
+                                            || val == 502u64
+                                            || val == 850u64 + leaf_tag,
+                                    )
+                                } else {
+                                    assert(kind == 6 && val == 1)
+                                }
+                            }
+                        }
+                    },
+                )
+                assert(cores.available(c_grant) == cores_before)
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+    assert(cores.available(c_grant) == cores_before)
+}
+
+resource type FailingUnjoined: send {
+    tag: u64,
+    log: Client[u64],
+} drop(u) {
+    result.unwrap(conn.try_send(u.log, u.tag))
+    fail("unjoined_drop_boom")
+}
+
+fn produce_failing_unjoined(tag: u64, take log: Client[u64]) -> FailingUnjoined {
+    result.unwrap(FailingUnjoined(tag: tag, log: take log))
+}
+
+fn conc8_shielded_leaf(
+    c: Clock,
+    sleep_due: u64,
+    shield_due: u64,
+    tag: u64,
+    take log: Client[u64],
+) waits {
+    let _w = result.unwrap(ShieldedDropWitness(c: c, delay: shield_due, log: take log, tag: tag))
+    host.sleep_until(c, sleep_due)
+}
+
+fn conc8_settle_caller(
+    tasks: Tasks,
+    c: Clock,
+    settle_due: u64,
+    shield_dur: u64,
+    use_unit: bool,
+    take log: Client[u64],
+) -> u64 waits {
+    let child = if use_unit {
+        task.spawn_unit(
+            tasks,
+            bytes UNIT_STACK,
+            c,
+            200u64,
+            shield_dur,
+            1u64,
+            conn.client(log),
+            conc8_shielded_leaf,
+        )
+    } else {
+        task.spawn(
+            tasks,
+            bytes SMALL_STACK,
+            c,
+            200u64,
+            shield_dur,
+            1u64,
+            conn.client(log),
+            conc8_shielded_leaf,
+        )
+    }
+    let _ = std.task.settle_until(take child, At(c, settle_due))
+    result.unwrap(conn.try_send(log, 99u64))
+    0u64
+}
+
+fn conc8_result_worker(
+    c: Clock,
+    due: u64,
+    shield_dur: u64,
+    id: u64,
+    take log: Client[u64],
+) -> Result[u64, u64] waits {
+    let _w = result.unwrap(ShieldedDropWitness(c: c, delay: shield_dur, log: take log, tag: id))
+    host.sleep_until(c, due)
+    Ok(id)
+}
+
+fn conc8_group_caller(
+    tasks: Tasks,
+    c: Clock,
+    use_all: bool,
+    with_unjoined: bool,
+    take log: Client[u64],
+) -> u64 waits {
+    let _bad = if with_unjoined {
+        Some(task.spawn(
+            tasks,
+            bytes SMALL_STACK,
+            10u64,
+            conn.client(log),
+            produce_failing_unjoined,
+        ))
+    } else {
+        None
+    }
+    let inputs: List[u64] = [0u64, 1u64, 2u64, 3u64]
+    if use_all {
+        let _ = std.task.all(
+            4,
+            take inputs,
+            fn(take i: u64) -> Task[Result[u64, u64]] waits {
+                let d = 100u64 + i * 20u64
+                let sh = 20u64 + i * 10u64
+                if i % 2 == 1 {
+                    task.spawn_unit(
+                        tasks,
+                        bytes UNIT_STACK,
+                        c,
+                        d,
+                        sh,
+                        i,
+                        conn.client(log),
+                        conc8_result_worker,
+                    )
+                } else {
+                    task.spawn(
+                        tasks,
+                        bytes SMALL_STACK,
+                        c,
+                        d,
+                        sh,
+                        i,
+                        conn.client(log),
+                        conc8_result_worker,
+                    )
+                }
+            },
+        )
+    } else {
+        let _ = std.task.map(
+            4,
+            take inputs,
+            fn(take i: u64) -> Task[Result[u64, u64]] waits {
+                let d = 100u64 + i * 20u64
+                let sh = 20u64 + i * 10u64
+                if i % 2 == 1 {
+                    task.spawn_unit(
+                        tasks,
+                        bytes UNIT_STACK,
+                        c,
+                        d,
+                        sh,
+                        i,
+                        conn.client(log),
+                        conc8_result_worker,
+                    )
+                } else {
+                    task.spawn(
+                        tasks,
+                        bytes SMALL_STACK,
+                        c,
+                        d,
+                        sh,
+                        i,
+                        conn.client(log),
+                        conc8_result_worker,
+                    )
+                }
+            },
+        )
+    }
+    0u64
+}
+
+fn conc8_middle_list_owner(tasks: Tasks, c: Clock, mid_id: u64, take log: Client[u64]) waits {
+    let _w = result
+        .unwrap(ShieldedDropWitness(c: c, delay: 15u64, log: conn.client(log), tag: 20u64 + mid_id))
+    let mut kids: List[Task[()]] = list.with_capacity(2)
+    let t0 = task.spawn(
+        tasks,
+        bytes SMALL_STACK,
+        c,
+        300u64,
+        25u64 + mid_id * 5u64,
+        mid_id * 2u64,
+        conn.client(log),
+        conc8_shielded_leaf,
+    )
+    let t1 = task.spawn_unit(
+        tasks,
+        bytes UNIT_STACK,
+        c,
+        300u64,
+        35u64 + mid_id * 5u64,
+        mid_id * 2u64 + 1u64,
+        conn.client(log),
+        conc8_shielded_leaf,
+    )
+    list.push(mut kids, take t0)
+    list.push(mut kids, take t1)
+    host.sleep_until(c, 500u64)
+    drop(take kids)
+}
+
+resource type OuterCascadeShield {
+    c: Clock,
+    log: Client[u64],
+    set: Option[TaskSet[()]],
+} drop(s) {
+    drop(replace(mut s.set, None))
+    result.unwrap(conn.try_send(s.log, 30u64))
+    let due = host.mono_ns(s.c) + 20u64
+    host.sleep_until(s.c, due)
+    result.unwrap(conn.try_send(s.log, 31u64))
+}
+
+fn conc8_three_level_parent(
+    tasks: Tasks,
+    c: Clock,
+    use_outer_shield: bool,
+    take log: Client[u64],
+) waits {
+    let mut set = result.unwrap(task.set::[()](3))
+    for m in 0u64 .. 3 {
+        let h = task.spawn(
+            tasks,
+            bytes 196608,
+            tasks,
+            c,
+            m,
+            conn.client(log),
+            conc8_middle_list_owner,
+        )
+        let _ = task.add(mut set, take h)
+    }
+    if use_outer_shield {
+        let _shield = result.unwrap(OuterCascadeShield(c: c, log: take log, set: Some(take set)))
+        host.sleep_until(c, 600u64)
+    } else {
+        host.sleep_until(c, 600u64)
+        drop(take set)
+    }
+}
+
+@test
+fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env) waits {
+    let base_seed = support.seed(env, 0xc0c812345678u64)
+    let mut rng = std.rand.new(base_seed, 0x243f6a8885a308d3u64)
+    result.unwrap(
+        bound bytes 4194304 {
+            let before = spare_bytes(tasks)
+
+            for iter in 0u64 .. 24 {
+                result.unwrap(
+                    bound bytes 2097152 {
+                        let (c, take h) = provide.clock(0, 0)
+                        let mut hand = take h
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                        let cancel_after_expiry = iter % 2 == 1
+                        let use_unit = (iter / 2) % 2 == 1
+                        let settle_due = 30u64 + std.rand.below(mut rng, 20)
+                        let shield_dur = 40u64 + std.rand.below(mut rng, 30)
+                        let mut caller = task.spawn(
+                            tasks,
+                            bytes 196608,
+                            tasks,
+                            c,
+                            settle_due,
+                            shield_dur,
+                            use_unit,
+                            take log_tx,
+                            conc8_settle_caller,
+                        )
+                        assert(clock.idle(mut hand) == Some(settle_due))
+                        if cancel_after_expiry {
+                            clock.advance_to(mut hand, settle_due)
+                            assert(clock.idle(mut hand) == Some(settle_due + shield_dur))
+                            task.cancel(mut caller)
+                            assert(clock.idle(mut hand) == Some(settle_due + shield_dur))
+                            clock.advance_to(mut hand, settle_due + shield_dur)
+                        } else {
+                            task.cancel(mut caller)
+                            assert(clock.idle(mut hand) == Some(shield_dur))
+                            clock.advance_to(mut hand, shield_dur)
+                        }
+                        let Error(Cancelled(take cs)) = task.join(take caller) else {
+                            fail("settle caller was not cancelled")
+                        }
+                        assert(first_cause_is_cancelled(cs))
+                        assert(clock.idle(mut hand) == None)
+                        assert(result.unwrap(conn.try_receive(log_rx)) == 1u64)
+                        let Error(Closed) = conn.try_receive(log_rx) else {
+                            fail("extra settle witness")
+                        }
+                    },
+                )
+                assert(spare_bytes(tasks) == before)
+            }
+
+            for use_all in [false, true] {
+                for with_unjoined in [false, true] {
+                    result.unwrap(
+                        bound bytes 2097152 {
+                            let (c, take h) = provide.clock(0, 0)
+                            let mut hand = take h
+                            let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                            let mut caller = task.spawn(
+                                tasks,
+                                bytes 524288,
+                                tasks,
+                                c,
+                                use_all,
+                                with_unjoined,
+                                take log_tx,
+                                conc8_group_caller,
+                            )
+                            assert(clock.idle(mut hand) == Some(100u64))
+                            task.cancel(mut caller)
+                            let mut steps = 0u64
+                            while let Some(at) = clock.idle(mut hand) {
+                                clock.advance_to(mut hand, at)
+                                steps += 1
+                                assert(steps <= 16)
+                            }
+                            let Error(Cancelled(take cs)) = task.join(take caller) else {
+                                fail("group caller was not cancelled")
+                            }
+                            assert(first_cause_is_cancelled(cs))
+                            if with_unjoined {
+                                assert(chain_has_fail(cs, "unjoined_drop_boom"))
+                            }
+                            let mut mask = 0u64
+                            let mut cnt = 0u64
+                            while let Ok(tag) = conn.try_receive(log_rx) {
+                                let bit = 1u64 << tag
+                                assert((mask & bit) == 0)
+                                mask = mask | bit
+                                cnt += 1
+                            }
+                            let Error(Closed) = conn.try_receive(log_rx) else {
+                                fail("group witness channel stayed open")
+                            }
+                            let want_mask = if with_unjoined {
+                                15u64 | (1u64 << 10u64)
+                            } else {
+                                15u64
+                            }
+                            let want_cnt = if with_unjoined {
+                                5u64
+                            } else {
+                                4u64
+                            }
+                            assert(cnt == want_cnt && mask == want_mask)
+                            assert(clock.idle(mut hand) == None)
+                        },
+                    )
+                    assert(spare_bytes(tasks) == before)
+                }
+            }
+
+            for use_outer_shield in [false, true] {
+                result.unwrap(
+                    bound bytes 2097152 {
+                        let (c, take h) = provide.clock(0, 0)
+                        let mut hand = take h
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](32, bytes 0))
+                        let mut parent = task.spawn(
+                            tasks,
+                            bytes 1048576,
+                            tasks,
+                            c,
+                            use_outer_shield,
+                            take log_tx,
+                            conc8_three_level_parent,
+                        )
+                        assert(clock.idle(mut hand) == Some(300u64))
+                        task.cancel(mut parent)
+                        let mut prev = 0u64
+                        let mut steps = 0u64
+                        while let Some(at) = clock.idle(mut hand) {
+                            assert(at >= prev)
+                            prev = at
+                            clock.advance_to(mut hand, at)
+                            steps += 1
+                            assert(steps <= 24)
+                        }
+                        let Error(Cancelled(take cs)) = task.join(take parent) else {
+                            fail("three-level cascade did not cancel")
+                        }
+                        assert(first_cause_is_cancelled(cs))
+                        let mut seen: List[u64] = list.with_capacity(16)
+                        while let Ok(tag) = conn.try_receive(log_rx) {
+                            list.push(mut seen, tag)
+                        }
+                        let Error(Closed) = conn.try_receive(log_rx) else {
+                            fail("cascade log stayed open")
+                        }
+                        for child_tag in 0u64 .. 6 {
+                            assert(list.contains(seen, child_tag))
+                        }
+                        for mid_tag in 20u64 .. 23 {
+                            assert(list.contains(seen, mid_tag))
+                        }
+                        if use_outer_shield {
+                            assert(list.len(seen) == 11)
+                            assert(seen[9] == 30u64 && seen[10] == 31u64)
+                        } else {
+                            assert(list.len(seen) == 9)
+                        }
+                        assert(clock.idle(mut hand) == None)
+                    },
+                )
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+}
+
+type RingPacket: cross {
+    id: u64,
+    len: u64,
+    overcap: bool,
+    hops: u64,
+    data: Bytes,
+    note: String,
+    shared_ref: Shared[Bytes],
+}
+
+fn ring_hop_unit(
+    hop_id: u64,
+    take back: Client[Client[RingPacket]],
+    take next: Client[RingPacket],
+) -> u64 waits {
+    let (to_me, inbox) = result.unwrap(conn.new::[RingPacket](4, bytes 1048576))
+    result.unwrap(conn.send(back, take to_me))
+    let mut forwarded = 0u64
+    while let Ok(take pkt) = conn.receive(inbox) {
+        let RingPacket(
+            id: id,
+            len: len,
+            overcap: overcap,
+            hops: hops,
+            data: take raw_data,
+            note: take note,
+            shared_ref: take shared_ref,
+        ) = take pkt
+        let expected_tag = id * 97u64 + hops
+        check_payload(raw_data, len, expected_tag)
+        check_payload(shared_ref, 4096u64, id * 31u64 + 7u64)
+        assert(string.byte_len(note) == 12u64 + (id % 19u64))
+        let next_hops = hops + 1
+        let next_tag = id * 97u64 + next_hops
+        let mut buf = take raw_data
+        let fill_byte: u8 = int.truncate((next_tag * 37u64 + len * 13u64 + 7u64) & 255u64)
+        if len >= 16 {
+            list.set_word_le(mut buf, 0, next_tag)
+            list.set_word_le(mut buf, len - 8, next_tag ^ len ^ 0x9e3779b97f4a7c15u64)
+            if len >= 32 {
+                let mid = len / 2
+                buf[mid] = int.truncate((next_tag ^ 0xa5u64) & 255u64)
+                buf[8] = fill_byte
+                buf[len - 9] = fill_byte
+            }
+        } else if len > 0 {
+            buf[0] = int.truncate(next_tag & 255u64)
+            buf[len - 1] = int.truncate((next_tag ^ len) & 255u64)
+        }
+        let out_buf = if overcap {
+            repack_overcap(take buf, 73u64)
+        } else {
+            take buf
+        }
+        let out_pkt = RingPacket(
+            id: id,
+            len: len,
+            overcap: overcap,
+            hops: next_hops,
+            data: take out_buf,
+            note: take note,
+            shared_ref: take shared_ref,
+        )
+        result.unwrap(conn.send(next, take out_pkt))
+        forwarded += 1
+        let _ = hop_id
+    }
+    forwarded
+}
+
+fn make_ring_note(id: u64) -> String {
+    let extra = id % 19u64
+    let mut s = string.with_capacity(12u64 + extra)
+    string.push(mut s, "ring-packet-")
+    for i in 0u64 .. extra {
+        let ch = if (id + i) % 2 == 0 {
+            "a"
+        } else {
+            "b"
+        }
+        string.push(mut s, ch)
+    }
+    take s
+}
+
+@test
+fn cross_unit_mixed_size_zerocopy_and_copy_ring(tasks: Tasks, c: Cores) waits {
+    let cores_before = cores.available(c)
+    let sizes: List[
+        u64,
+    ] = [
+        0u64,
+        16,
+        64,
+        96,
+        128,
+        224,
+        256,
+        512,
+        1056,
+        2272,
+        4096,
+        8192,
+        32768,
+        65536,
+        131008,
+        131072,
+        262144,
+    ]
+    result.unwrap(
+        bound bytes 16777216 {
+            let before = spare_bytes(tasks)
+            {
+                let (tail_tx, tail_rx) = result.unwrap(conn.new::[RingPacket](4, bytes 1048576))
+                let (reg_tx, reg_rx) = result.unwrap(conn.new::[Client[RingPacket]](4, bytes 0))
+                let u3 = task.spawn_unit(
+                    tasks,
+                    bytes 2621440,
+                    3u64,
+                    conn.client(reg_tx),
+                    take tail_tx,
+                    ring_hop_unit,
+                )
+                let to_u3 = result.unwrap(conn.receive(reg_rx))
+                let u2 = task.spawn_unit(
+                    tasks,
+                    bytes 2621440,
+                    2u64,
+                    conn.client(reg_tx),
+                    take to_u3,
+                    ring_hop_unit,
+                )
+                let to_u2 = result.unwrap(conn.receive(reg_rx))
+                let u1 = task.spawn_unit(
+                    tasks,
+                    bytes 2621440,
+                    1u64,
+                    conn.client(reg_tx),
+                    take to_u2,
+                    ring_hop_unit,
+                )
+                let to_u1 = result.unwrap(conn.receive(reg_rx))
+                let u0 = task.spawn_unit_on(
+                    tasks,
+                    c,
+                    bytes 2621440,
+                    0u64,
+                    take reg_tx,
+                    take to_u1,
+                    ring_hop_unit,
+                )
+                let to_u0 = result.unwrap(conn.receive(reg_rx))
+
+                let mut seq = 1u64
+                for overcap in [false, true] {
+                    for sz in sizes {
+                        let extra = if overcap {
+                            73u64
+                        } else {
+                            0u64
+                        }
+                        let pkt = RingPacket(
+                            id: seq,
+                            len: sz,
+                            overcap: overcap,
+                            hops: 0u64,
+                            data: make_payload(sz, extra, seq * 97u64),
+                            note: make_ring_note(seq),
+                            shared_ref: shared.new(make_payload(4096u64, 0u64, seq * 31u64 + 7u64)),
+                        )
+                        result.unwrap(conn.send(to_u0, take pkt))
+                        let got = result.unwrap(conn.receive(tail_rx))
+                        assert(got.id == seq && got.hops == 4 && got.len == sz)
+                        check_payload(got.data, sz, seq * 97u64 + 4u64)
+                        check_payload(got.shared_ref, 4096u64, seq * 31u64 + 7u64)
+                        assert(string.byte_len(got.note) == 12u64 + (seq % 19u64))
+                        seq += 1
+                    }
+                }
+
+                let burst_count = 48u64
+                let window = 3u64
+                let mut sent = 0u64
+                let mut recvd = 0u64
+                let mut expect_id = seq
+                while recvd < burst_count {
+                    while sent < burst_count && sent - recvd < window {
+                        let id = seq + sent
+                        let sz = if sent % 2 == 0 {
+                            let large_idx = 14u64 + (sent / 2) % 3u64
+                            sizes[large_idx]
+                        } else {
+                            sizes[sent % list.len(sizes)]
+                        }
+                        let overcap = sent % 3 == 1
+                        let extra = if overcap {
+                            73u64
+                        } else {
+                            0u64
+                        }
+                        let pkt = RingPacket(
+                            id: id,
+                            len: sz,
+                            overcap: overcap,
+                            hops: 0u64,
+                            data: make_payload(sz, extra, id * 97u64),
+                            note: make_ring_note(id),
+                            shared_ref: shared.new(make_payload(4096u64, 0u64, id * 31u64 + 7u64)),
+                        )
+                        result.unwrap(conn.send(to_u0, take pkt))
+                        sent += 1
+                    }
+                    let got = result.unwrap(conn.receive(tail_rx))
+                    assert(got.id == expect_id && got.hops == 4)
+                    check_payload(got.data, got.len, expect_id * 97u64 + 4u64)
+                    check_payload(got.shared_ref, 4096u64, expect_id * 31u64 + 7u64)
+                    assert(string.byte_len(got.note) == 12u64 + (expect_id % 19u64))
+                    expect_id += 1
+                    recvd += 1
+                }
+
+                drop(take to_u0)
+                let expected_total = list.len(sizes) * 2u64 + burst_count
+                assert(result.unwrap(task.join(take u0)) == expected_total)
+                assert(result.unwrap(task.join(take u1)) == expected_total)
+                assert(result.unwrap(task.join(take u2)) == expected_total)
+                assert(result.unwrap(task.join(take u3)) == expected_total)
+            }
+            assert(cores.available(c) == cores_before)
+            assert(spare_bytes(tasks) == before)
+        },
+    )
+    assert(cores.available(c) == cores_before)
+}
+
+type SharedEntry: cross {
+    len: u64,
+    tag: u64,
+    buf: Shared[Bytes],
+}
+
+fn slab_producer_unit(
+    wave: u64,
+    pid: u64,
+    seed: u64,
+    take c0: Client[SharedEntry],
+    take c1: Client[SharedEntry],
+    take c2: Client[SharedEntry],
+    take c_root: Client[SharedEntry],
+    take pub_reg: Publisher[Bytes],
+) -> u64 waits {
+    let mut rng = std.rand.new(seed ^ (wave * 1009u64 + pid * 37u64), 0x85ebca6bu64)
+    let mut all: List[SharedEntry] = list.with_capacity(244)
+    let base_tag = wave * 10000u64 + pid * 1000u64
+
+    for i in 0u64 .. 140 {
+        let len = 32u64 + std.rand.below(mut rng, 65)
+        let tag = base_tag + i
+        let s = shared.new(make_payload(len, 0u64, tag))
+        list.push(mut all, SharedEntry(len: len, tag: tag, buf: take s))
+    }
+    for i in 0u64 .. 72 {
+        let len = 112u64 + std.rand.below(mut rng, 113)
+        let tag = base_tag + 200u64 + i
+        let s = shared.new(make_payload(len, 0u64, tag))
+        list.push(mut all, SharedEntry(len: len, tag: tag, buf: take s))
+    }
+    let wide_sizes: List[u64] = [256u64, 512, 1056, 2272, 4096]
+    for i in 0u64 .. 24 {
+        let len = wide_sizes[i % 5]
+        let tag = base_tag + 400u64 + i
+        let s = shared.new(make_payload(len, 0u64, tag))
+        list.push(mut all, SharedEntry(len: len, tag: tag, buf: take s))
+    }
+    let med_sizes: List[u64] = [8192u64, 16384, 32768, 65536]
+    for i in 0u64 .. 4 {
+        let len = med_sizes[i]
+        let tag = base_tag + 500u64 + i
+        let s = shared.new(make_payload(len, 0u64, tag))
+        list.push(mut all, SharedEntry(len: len, tag: tag, buf: take s))
+    }
+    let large_sizes: List[u64] = [131072u64, 196608]
+    for i in 0u64 .. 2 {
+        let len = large_sizes[i]
+        let tag = base_tag + 600u64 + i
+        let s = shared.new(make_payload(len, 0u64, tag))
+        list.push(mut all, SharedEntry(len: len, tag: tag, buf: take s))
+    }
+
+    for v in 2u64 .. 14 {
+        let ptag = base_tag + 800u64 + v
+        let ver = posted.publish(pub_reg, shared.new(make_payload(2048u64, 0u64, ptag)))
+        assert(ver == v)
+    }
+
+    let n = list.len(all)
+    for idx in 0u64 .. n {
+        let e = view all[idx]
+        let clone_e = SharedEntry(len: e.len, tag: e.tag, buf: shared.share(e.buf))
+        if idx % 3 == 0 {
+            result.unwrap(conn.send(c0, take clone_e))
+        } else if idx % 3 == 1 {
+            result.unwrap(conn.send(c1, take clone_e))
+        } else {
+            result.unwrap(conn.send(c2, take clone_e))
+        }
+        if idx % 4 == 0 {
+            result
+                .unwrap(conn.send(
+                c_root,
+                SharedEntry(len: e.len, tag: e.tag, buf: shared.share(e.buf)),
+            ))
+        }
+    }
+    drop(take all)
+    n
+}
+
+fn check_posted_reader(r: Reader[Bytes]) {
+    let snap = posted.read(r)
+    assert(snap.version >= 1 && snap.version <= 13)
+    assert(bytes_len(snap.value) == 2048u64 || bytes_len(snap.value) == 64u64)
+}
+
+fn slab_consumer_unit(
+    cid: u64,
+    seed: u64,
+    take back: Client[Client[SharedEntry]],
+    take r0: Reader[Bytes],
+    take r1: Reader[Bytes],
+    take r2: Reader[Bytes],
+    take r3: Reader[Bytes],
+) -> u64 waits {
+    let (to_me, inbox) = result.unwrap(conn.new::[SharedEntry](64, bytes 0))
+    result.unwrap(conn.send(back, take to_me))
+    let mut rng = std.rand.new(seed ^ (cid * 65537u64 + 19u64), 0xc2b2ae35u64)
+    let mut batch: List[SharedEntry] = list.with_capacity(32)
+    let mut checked = 0u64
+    while let Ok(take entry) = conn.receive(inbox) {
+        list.push(mut batch, take entry)
+        if list.len(batch) == 32u64 {
+            std.rand.shuffle(mut rng, mut batch)
+            while let Some(take item) = list.pop(mut batch) {
+                check_payload(item.buf, item.len, item.tag)
+                let extra_ref = shared.share(item.buf)
+                assert(bytes_len(extra_ref) == item.len)
+                drop(take extra_ref)
+                drop(take item)
+                checked += 1
+            }
+            check_posted_reader(r0)
+            check_posted_reader(r1)
+            check_posted_reader(r2)
+            check_posted_reader(r3)
+        }
+    }
+    std.rand.shuffle(mut rng, mut batch)
+    while let Some(take item) = list.pop(mut batch) {
+        check_payload(item.buf, item.len, item.tag)
+        let extra_ref = shared.share(item.buf)
+        assert(bytes_len(extra_ref) == item.len)
+        drop(take extra_ref)
+        drop(take item)
+        checked += 1
+    }
+    check_posted_reader(r0)
+    check_posted_reader(r1)
+    check_posted_reader(r2)
+    check_posted_reader(r3)
+    checked
+}
+
+@test
+fn slab_close_ring_and_shared_refcount_churn(tasks: Tasks, env: Env) waits {
+    let base_seed = support.seed(env, 0x51ab99887766u64)
+    result.unwrap(
+        bound bytes 8388608 {
+            let before = spare_bytes(tasks)
+            for wave in 0u64 .. 16 {
+                {
+                    let (
+                        reg_tx,
+                        reg_rx,
+                    ) = result.unwrap(conn.new::[Client[SharedEntry]](4, bytes 0))
+                    let (root_tx, root_rx) = result.unwrap(conn.new::[SharedEntry](256, bytes 0))
+                    let mut pubs: List[Publisher[Bytes]] = list.with_capacity(4)
+                    let mut rdrs: List[Reader[Bytes]] = list.with_capacity(4)
+                    for p in 0u64 .. 4 {
+                        let init_tag = wave * 10000u64 + p * 1000u64 + 801u64
+                        let (
+                            take pb,
+                            take rd,
+                        ) = posted.new(shared.new(make_payload(64u64, 0u64, init_tag)))
+                        list.push(mut pubs, take pb)
+                        list.push(mut rdrs, take rd)
+                    }
+
+                    let mut consumers: List[Task[u64]] = list.with_capacity(3)
+                    let mut cons_clients: List[Client[SharedEntry]] = list.with_capacity(3)
+                    for cid in 0u64 .. 3 {
+                        let ch = task.spawn_unit(
+                            tasks,
+                            bytes 262144,
+                            cid,
+                            base_seed + wave,
+                            conn.client(reg_tx),
+                            posted.reader(rdrs[0]),
+                            posted.reader(rdrs[1]),
+                            posted.reader(rdrs[2]),
+                            posted.reader(rdrs[3]),
+                            slab_consumer_unit,
+                        )
+                        list.push(mut consumers, take ch)
+                        list.push(mut cons_clients, result.unwrap(conn.receive(reg_rx)))
+                    }
+                    drop(take reg_tx)
+
+                    let mut producers: List[Task[u64]] = list.with_capacity(4)
+                    let mut p = 4u64
+                    while let Some(take pb) = list.pop(mut pubs) {
+                        p -= 1
+                        let ph = task.spawn_unit(
+                            tasks,
+                            bytes 1048576,
+                            wave,
+                            p,
+                            base_seed,
+                            conn.client(cons_clients[0]),
+                            conn.client(cons_clients[1]),
+                            conn.client(cons_clients[2]),
+                            conn.client(root_tx),
+                            take pb,
+                            slab_producer_unit,
+                        )
+                        list.push(mut producers, take ph)
+                    }
+                    drop(take root_tx)
+
+                    let mut produced_total = 0u64
+                    while let Some(take ph) = list.pop(mut producers) {
+                        produced_total += result.unwrap(task.join(take ph))
+                    }
+                    assert(produced_total == 4u64 * 242u64)
+
+                    drop(take cons_clients)
+                    let mut total_checked = 0u64
+                    while let Some(take ch) = list.pop(mut consumers) {
+                        total_checked += result.unwrap(task.join(take ch))
+                    }
+                    assert(total_checked == 4u64 * 242u64)
+
+                    let mut root_checked = 0u64
+                    while let Ok(take item) = conn.try_receive(root_rx) {
+                        check_payload(item.buf, item.len, item.tag)
+                        drop(take item)
+                        root_checked += 1
+                    }
+                    assert(root_checked == 4u64 * 61u64)
+                    for r_idx in 0u64 .. 4 {
+                        let final_snap = posted.read(rdrs[r_idx])
+                        assert(final_snap.version == 13u64)
+                        let expected_ptag = wave * 10000u64 + r_idx * 1000u64 + 813u64
+                        check_payload(final_snap.value, 2048u64, expected_ptag)
+                    }
+                }
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+}
+
+fn remote_closed_payer_holder(
+    take back: Client[Client[SharedEntry]],
+    take gate_back: Client[Client[()]],
+) -> u64 waits {
+    let (to_me, inbox) = result.unwrap(conn.new::[SharedEntry](8, bytes 0))
+    let (gate_tx, gate_rx) = result.unwrap(conn.new::[()](1, bytes 0))
+    result.unwrap(conn.send(back, take to_me))
+    result.unwrap(conn.send(gate_back, take gate_tx))
+    let mut held: List[SharedEntry] = list.with_capacity(4)
+    for _ in 0u64 .. 4 {
+        list.push(mut held, result.unwrap(conn.receive(inbox)))
+    }
+    result.unwrap(conn.receive(gate_rx))
+    let mut sum = 0u64
+    for i in 0u64 .. list.len(held) {
+        let e = view held[i]
+        check_payload(e.buf, e.len, e.tag)
+        sum += e.len
+    }
+    drop(take held)
+    sum
+}
+
+type LocalArcPack: send {
+    arcs: List[(u64, u64, Arc[Bytes])],
+    reg: Latest[Bytes],
+    reg_tag: u64,
+}
+
+fn local_closed_payer_holder(take rx: Receiver[LocalArcPack], take go: Receiver[()]) -> u64 waits {
+    let pack = result.unwrap(channel.receive(rx))
+    result.unwrap(channel.receive(go))
+    let mut sum = 0u64
+    for i in 0u64 .. list.len(pack.arcs) {
+        let (len, tag, ref_a) = view pack.arcs[i]
+        check_payload(ref_a, len, tag)
+        sum += len
+    }
+    let snap = latest.read(pack.reg)
+    check_payload(snap, 16384u64, pack.reg_tag)
+    sum += bytes_len(snap)
+    drop(take snap)
+    drop(take pack)
+    sum
+}
+
+fn widen_giveback_worker(take go: Receiver[u64], take ready: Sender[()]) -> u64 waits {
+    result.unwrap(channel.send(ready, ()))
+    let sz = result.unwrap(channel.receive(go))
+    let mut buf = make_payload(sz, 0u64, sz + 11u64)
+    check_payload(buf, sz, sz + 11u64)
+    let len = list.len(buf)
+    drop(take buf)
+    let half = sz / 2
+    result.unwrap(task.give_back(bytes half))
+    len
+}
+
+const SCOPE_BLOCK: u64 = 4096u64
+
+scoped type ScopeWalk {
+    numbers: View[List[u64]],
+    block: Bytes,
+    at: u64,
+}
+
+scoped type DeepScopeWalk {
+    inner: ScopeWalk,
+    extra: Bytes,
+    label: String,
+}
+
+type ScopeChoice = LeftChoice(u64, Bytes) | RightChoice(u64, Bytes) | EmptyChoice(Bytes)
+
+resource type ScopeRes {
+    block: Bytes,
+    tag: u64,
+} drop(r) {
+    let _ = list.len(r.block) + r.tag
+}
+
+fn scope_block(seed: u64) -> Bytes {
+    make_payload(SCOPE_BLOCK, 0u64, seed)
+}
+
+fn scope_walk(numbers: List[u64], seed: u64) -> ScopeWalk in numbers {
+    ScopeWalk(numbers: view numbers, block: scope_block(seed), at: 0)
+}
+
+fn deep_scope_walk(numbers: List[u64], seed: u64) -> DeepScopeWalk in numbers {
+    let mut lbl = string.with_capacity(64)
+    string.push(mut lbl, "deep-\(seed)-\(seed * 7u64)")
+    DeepScopeWalk(inner: scope_walk(numbers, seed), extra: scope_block(seed + 1), label: take lbl)
+}
+
+fn scope_step(mut w: ScopeWalk) -> Option[u64] {
+    if w.at == list.len(w.numbers) {
+        return None
+    }
+    w.at += 1
+    Some(w.numbers[w.at - 1])
+}
+
+fn scope_choice(seed: u64) -> ScopeChoice {
+    let r = seed % 3
+    if r == 0 {
+        LeftChoice(seed, scope_block(seed))
+    } else if r == 1 {
+        RightChoice(seed, scope_block(seed + 1))
+    } else {
+        EmptyChoice(scope_block(seed + 2))
+    }
+}
+
+fn scope_boom(seed: u64) -> Bytes {
+    let _ = scope_block(seed)
+    fail("scope_unwind")
+}
+
+fn scope_pair_len(take a: Bytes, take b: Bytes) -> u64 {
+    list.len(a) + list.len(b)
+}
+
+fn scope_wait_worker(take b: Bytes) -> u64 {
+    list.len(b)
+}
+
+fn run_bounded_scope_cycle(tasks: Tasks, numbers: List[u64], seed: u64) -> u64 waits {
+    let mut acc = 0u64
+    let mut w = scope_walk(numbers, seed)
+    while let Some(v) = scope_step(mut w) {
+        acc += v
+    }
+    let dw = deep_scope_walk(numbers, seed + 10)
+    acc += list.len(dw.extra) + string.byte_len(dw.label)
+    if seed % 2 == 0 {
+        w = scope_walk(numbers, seed + 20)
+    }
+    for k in 0u64 .. 4 {
+        let _outer = scope_walk(numbers, seed + 30 + k)
+        {
+            let _inner = scope_walk(numbers, seed + 40 + k)
+            if k == 2 {
+                break
+            }
+        }
+    }
+    acc += match scope_choice(seed) {
+        LeftChoice(n, take b) => n + list.len(b),
+        RightChoice(n, take b) => n + list.len(b),
+        EmptyChoice(take b) => list.len(b),
+    }
+    let _tmp = "\(string.from("temp-str-"))-\(list.len(scope_block(seed + 50)))"
+    let _res = result.unwrap(ScopeRes(block: scope_block(seed + 60), tag: seed))
+    let reg = latest.new(arc.new(scope_block(seed + 70)))
+    latest.publish(reg, arc.new(scope_block(seed + 71)))
+    acc += bytes_len(latest.read(reg))
+    let _ = isolate(
+        fn() -> u64 {
+            let _w2 = scope_walk(numbers, seed + 80)
+            let _r2 = result.unwrap(ScopeRes(block: scope_block(seed + 81), tag: seed))
+            scope_pair_len(scope_block(seed + 82), scope_boom(seed + 83))
+        },
+    )
+    let _ = bound bytes 6144 {
+        isolate(
+            fn() -> u64 {
+                let _w3 = scope_walk(numbers, seed + 90)
+                let _b3 = scope_block(seed + 91)
+                1u64
+            },
+        )
+    }
+    let held = scope_walk(numbers, seed + 100)
+    let t = task.spawn(tasks, bytes 32768, scope_block(seed + 101), scope_wait_worker)
+    acc += result.unwrap(task.join(take t)) + list.len(held.block)
+    acc
+}
+
+@test
+fn closed_payer_forwarding_widen_giveback_and_scope_ceiling(tasks: Tasks) waits {
+    result.unwrap(
+        bound bytes 4194304 {
+            let before = spare_bytes(tasks)
+            for round in 0u64 .. 12 {
+                {
+                    let (
+                        reg_tx,
+                        reg_rx,
+                    ) = result.unwrap(conn.new::[Client[SharedEntry]](2, bytes 0))
+                    let (gr_tx, gr_rx) = result.unwrap(conn.new::[Client[()]](2, bytes 0))
+                    let u0 = task.spawn_unit(
+                        tasks,
+                        bytes 131072,
+                        conn.client(reg_tx),
+                        conn.client(gr_tx),
+                        remote_closed_payer_holder,
+                    )
+                    let u1 = task.spawn_unit(
+                        tasks,
+                        bytes 131072,
+                        take reg_tx,
+                        take gr_tx,
+                        remote_closed_payer_holder,
+                    )
+                    let to_u0 = result.unwrap(conn.receive(reg_rx))
+                    let to_u1 = result.unwrap(conn.receive(reg_rx))
+                    let g_u0 = result.unwrap(conn.receive(gr_rx))
+                    let g_u1 = result.unwrap(conn.receive(gr_rx))
+
+                    let (
+                        l0_tx,
+                        l0_rx,
+                    ): (Sender[LocalArcPack], Receiver[LocalArcPack]) = channel.new(1)
+                    let (
+                        l1_tx,
+                        l1_rx,
+                    ): (Sender[LocalArcPack], Receiver[LocalArcPack]) = channel.new(1)
+                    let (lg0_tx, lg0_rx): (Sender[()], Receiver[()]) = channel.new(1)
+                    let (lg1_tx, lg1_rx): (Sender[()], Receiver[()]) = channel.new(1)
+                    let l0 = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        take l0_rx,
+                        take lg0_rx,
+                        local_closed_payer_holder,
+                    )
+                    let l1 = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        take l1_rx,
+                        take lg1_rx,
+                        local_closed_payer_holder,
+                    )
+
+                    let shipped = bound bytes 2097152 {
+                        bound bytes 1048576 {
+                            let szs: List[u64] = [64u64, 2048, 32768, 131072]
+                            let mut a_batch0: List[(u64, u64, Arc[Bytes])] = list.with_capacity(4)
+                            let mut a_batch1: List[(u64, u64, Arc[Bytes])] = list.with_capacity(4)
+                            for i in 0u64 .. 4 {
+                                let sz = szs[i]
+                                let stag = round * 100u64 + i + 1u64
+                                let sh = shared.new(make_payload(sz, 0u64, stag))
+                                result
+                                    .unwrap(conn.send(
+                                    to_u0,
+                                    SharedEntry(len: sz, tag: stag, buf: shared.share(sh)),
+                                ))
+                                result
+                                    .unwrap(conn.send(
+                                    to_u1,
+                                    SharedEntry(len: sz, tag: stag, buf: take sh),
+                                ))
+                                let atag = round * 100u64 + 50u64 + i
+                                let ar = arc.new(make_payload(sz, 0u64, atag))
+                                list.push(mut a_batch0, (sz, atag, arc.share(ar)))
+                                list.push(mut a_batch1, (sz, atag, take ar))
+                            }
+                            let reg_tag = round * 100u64 + 90u64
+                            let reg = latest.new(arc.new(make_payload(16384u64, 0u64, reg_tag)))
+                            result
+                                .unwrap(channel.send(
+                                l0_tx,
+                                LocalArcPack(
+                                    arcs: take a_batch0,
+                                    reg: latest.handle(reg),
+                                    reg_tag: reg_tag,
+                                ),
+                            ))
+                            result
+                                .unwrap(channel.send(
+                                l1_tx,
+                                LocalArcPack(arcs: take a_batch1, reg: take reg, reg_tag: reg_tag),
+                            ))
+                            1u64
+                        }
+                    }
+                    assert(result.unwrap(result.unwrap(take shipped)) == 1u64)
+
+                    result.unwrap(conn.send(g_u0, ()))
+                    result.unwrap(conn.send(g_u1, ()))
+                    result.unwrap(channel.send(lg0_tx, ()))
+                    result.unwrap(channel.send(lg1_tx, ()))
+                    let expected_shared_sum = 64u64 + 2048 + 32768 + 131072
+                    let expected_local_sum = expected_shared_sum + 16384
+                    assert(result.unwrap(task.join(take u0)) == expected_shared_sum)
+                    assert(result.unwrap(task.join(take u1)) == expected_shared_sum)
+                    assert(result.unwrap(task.join(take l0)) == expected_local_sum)
+                    assert(result.unwrap(task.join(take l1)) == expected_local_sum)
+
+                    let (w_go_tx, w_go_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+                    let (w_rdy_tx, w_rdy_rx): (Sender[()], Receiver[()]) = channel.new(1)
+                    let mut w_task = task.spawn(
+                        tasks,
+                        bytes 2048,
+                        take w_go_rx,
+                        take w_rdy_tx,
+                        widen_giveback_worker,
+                    )
+                    result.unwrap(channel.receive(w_rdy_rx))
+                    result.unwrap(task.widen(mut w_task, bytes 65536))
+                    if round % 2 == 0 {
+                        result.unwrap(channel.send(w_go_tx, 32768u64))
+                        assert(result.unwrap(task.join(take w_task)) == 32768u64)
+                    } else {
+                        task.cancel(mut w_task)
+                        let Error(Cancelled(_)) = task.join(take w_task) else {
+                            fail("widened worker did not cancel")
+                        }
+                    }
+                }
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+
+    result.unwrap(
+        bound bytes 262144 {
+            let numbers: List[u64] = [1u64, 2, 3, 4]
+            let before = spare_bytes(tasks)
+            let mut total = 0u64
+            for i in 0u64 .. 400 {
+                total += run_bounded_scope_cycle(tasks, numbers, i)
+                if i == 99u64 || i == 399u64 {
+                    assert(spare_bytes(tasks) == before)
+                }
+            }
+            assert(total > 0)
+        },
+    )
+}
+
+resource type MpscToken: send {
+    pid: u64,
+    seq: u64,
+    delivered: bool,
+    drop_log: Sender[(u64, u64)],
+} drop(t) {
+    if !t.delivered {
+        result.unwrap(channel.try_send(t.drop_log, (t.pid, t.seq)))
+    }
+}
+
+fn make_mpsc_token(pid: u64, seq: u64, log: Sender[(u64, u64)]) -> MpscToken {
+    result.unwrap(MpscToken(pid: pid, seq: seq, delivered: false, drop_log: channel.sender(log)))
+}
+
+fn consume_mpsc_token(take t: MpscToken) -> (u64, u64) {
+    let mut tok = take t
+    let pair = (tok.pid, tok.seq)
+    tok.delivered = true
+    pair
+}
+
+fn mpsc_producer(
+    pid: u64,
+    count: u64,
+    take tx: Sender[MpscToken],
+    take drop_log: Sender[(u64, u64)],
+) waits {
+    for seq in 1u64 ..= count {
+        let tok = make_mpsc_token(pid, seq, drop_log)
+        if seq % 3 == 0 {
+            match channel.try_send(tx, take tok) {
+                Ok(()) => (),
+                Error(Full(take back)) => match channel.send(tx, take back) {
+                    Ok(()) => (),
+                    Error(Closed(take lost)) => {
+                        drop(take lost)
+                        return
+                    },
+                },
+                Error(Closed(take lost)) => {
+                    drop(take lost)
+                    return
+                },
+            }
+        } else {
+            match channel.send(tx, take tok) {
+                Ok(()) => (),
+                Error(Closed(take lost)) => {
+                    drop(take lost)
+                    return
+                },
+            }
+        }
+    }
+}
+
+fn hol_sender_unit(
+    sz: u64,
+    tag: u64,
+    take ready: Client[u64],
+    take to: Client[Bytes],
+) -> u64 waits {
+    let buf = make_payload(sz, 0u64, tag)
+    result.unwrap(conn.send(ready, tag))
+    match conn.send(to, take buf) {
+        Ok(()) => tag,
+        Error(Closed(take lost)) => {
+            drop(take lost)
+            0u64
+        },
+    }
+}
+
+fn conn_storm_producer(pid: u64, count: u64, sz: u64, take to: Client[Bytes]) -> u64 waits {
+    for seq in 0u64 .. count {
+        let tag = pid * 1000u64 + seq + 1u64
+        let buf = make_payload(sz, 0u64, tag)
+        result.unwrap(conn.send(to, take buf))
+    }
+    count
+}
+
+fn conn_storm_consumer(total: u64, take back: Client[Client[Bytes]]) -> u64 waits {
+    let (to_me, inbox) = result.unwrap(conn.new::[Bytes](4, bytes 131072))
+    result.unwrap(conn.send(back, take to_me))
+    let mut last_seq: List[u64] = []
+    list.fill(mut last_seq, 12, 0u64)
+    let mut got_count = 0u64
+    while got_count < total {
+        let buf = result.unwrap(conn.receive(inbox))
+        let n = list.len(buf)
+        let tag: u64 = list.word_le(buf, 0)
+        check_payload(buf, n, tag)
+        let pid = (tag - 1u64) / 1000u64
+        let seq = (tag - 1u64) % 1000u64 + 1u64
+        assert(pid < 12)
+        assert(seq == last_seq[pid] + 1u64)
+        last_seq[pid] = seq
+        got_count += 1
+    }
+    got_count
+}
+
+@test
+fn mpsc_and_conn_room_backpressure_wake_forwarding(tasks: Tasks, c: Cores, env: Env) waits {
+    let base_seed = support.seed(env, 0xfeedface1234u64)
+    let mut rng = std.rand.new(base_seed, 0x13579bdf2468ace0u64)
+    let cores_before = cores.available(c)
+
+    result.unwrap(
+        bound bytes 8388608 {
+            let before = spare_bytes(tasks)
+
+            result.unwrap(
+                bound bytes 4194304 {
+                    let (vclk, take h) = provide.clock(0, 0)
+                    let mut hand = take h
+                    let (tx, rx): (Sender[MpscToken], Receiver[MpscToken]) = channel.new(2)
+                    let (
+                        drop_tx,
+                        drop_rx,
+                    ): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(64)
+                    let mut prods: List[(u64, Task[()])] = list.with_capacity(24)
+                    for pid in 0u64 .. 24 {
+                        let ph = task.spawn(
+                            tasks,
+                            bytes SMALL_STACK,
+                            pid,
+                            32u64,
+                            channel.sender(tx),
+                            channel.sender(drop_tx),
+                            mpsc_producer,
+                        )
+                        list.push(mut prods, (pid, take ph))
+                    }
+                    drop(take tx)
+
+                    assert(clock.idle(mut hand) == None)
+                    assert(channel.depth(rx) == 2)
+
+                    let mut cancelled_flag: List[bool] = []
+                    list.fill(mut cancelled_flag, 24, false)
+                    let mut active: List[(u64, Task[()])] = list.with_capacity(20)
+                    while let Some((pid, take ph)) = list.pop(mut prods) {
+                        if pid < 4 {
+                            let mut m = take ph
+                            task.cancel(mut m)
+                            let Error(Cancelled(_)) = task.join(take m) else {
+                                fail("saturated producer survived cancel")
+                            }
+                            cancelled_flag[pid] = true
+                        } else {
+                            list.push(mut active, (pid, take ph))
+                        }
+                    }
+
+                    let mut last_seq: List[u64] = []
+                    list.fill(mut last_seq, 24, 0u64)
+                    let mut mid_cancelled = false
+                    let mut drained = 0u64
+                    loop {
+                        let item_opt: Option[MpscToken] = if drained % 4 == 0 {
+                            match channel.try_receive(rx) {
+                                Ok(take tok) => Some(take tok),
+                                Error(Empty) => match channel.receive(rx) {
+                                    Ok(take tok) => Some(take tok),
+                                    Error(_) => None,
+                                },
+                                Error(Closed) => None,
+                            }
+                        } else if drained % 4 == 1 {
+                            let now = host.mono_ns(vclk)
+                            match channel.receive_until(rx, At(vclk, now)) {
+                                Ok(take tok) => Some(take tok),
+                                Error(Empty) => match channel.receive(rx) {
+                                    Ok(take tok) => Some(take tok),
+                                    Error(_) => None,
+                                },
+                                Error(Closed) => None,
+                            }
+                        } else {
+                            match channel.receive(rx) {
+                                Ok(take tok) => Some(take tok),
+                                Error(_) => None,
+                            }
+                        }
+                        let Some(take tok) = take item_opt else {
+                            break
+                        }
+                        let (pid, seq) = consume_mpsc_token(take tok)
+                        assert(pid < 24 && seq == last_seq[pid] + 1u64)
+                        last_seq[pid] = seq
+                        drained += 1
+
+                        if !mid_cancelled && drained == 120u64 {
+                            mid_cancelled = true
+                            let mut kept: List[(u64, Task[()])] = list.with_capacity(16)
+                            while let Some((ap, take ah)) = list.pop(mut active) {
+                                if ap >= 4 && ap < 8 {
+                                    let mut m = take ah
+                                    task.cancel(mut m)
+                                    let _ = task.join(take m)
+                                    cancelled_flag[ap] = true
+                                } else {
+                                    list.push(mut kept, (ap, take ah))
+                                }
+                            }
+                            active = take kept
+                        }
+                    }
+                    while let Some((_, take ah)) = list.pop(mut active) {
+                        result.unwrap(task.join(take ah))
+                    }
+                    drop(take drop_tx)
+
+                    for pid in 0u64 .. 24 {
+                        if !cancelled_flag[pid] {
+                            assert(last_seq[pid] == 32u64)
+                        }
+                    }
+                    let mut drop_seen: List[u64] = []
+                    list.fill(mut drop_seen, 24, 0u64)
+                    while let Ok((dpid, dseq)) = channel.try_receive(drop_rx) {
+                        assert(cancelled_flag[dpid])
+                        assert(dseq == last_seq[dpid] + 1u64)
+                        drop_seen[dpid] += 1
+                        assert(drop_seen[dpid] == 1u64)
+                    }
+                    let Error(Closed) = channel.try_receive(drop_rx) else {
+                        fail("mpsc drop log stayed open")
+                    }
+                    for pid in 0u64 .. 4 {
+                        assert(drop_seen[pid] == 1u64)
+                    }
+                    assert(clock.idle(mut hand) == None)
+                },
+            )
+            assert(spare_bytes(tasks) == before)
+
+            result.unwrap(
+                bound bytes 4194304 {
+                    let (_, take h) = provide.clock(0, 0)
+                    let mut hand = take h
+                    let (to_hol, in_hol) = result.unwrap(conn.new::[Bytes](4, bytes 131072))
+                    let (rdy_tx, rdy_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                    result.unwrap(conn.send(to_hol, make_payload(65536u64, 0u64, 9001u64)))
+
+                    let mut large0 = task.spawn_unit(
+                        tasks,
+                        bytes 262144,
+                        131072u64,
+                        8001u64,
+                        conn.client(rdy_tx),
+                        conn.client(to_hol),
+                        hol_sender_unit,
+                    )
+                    assert(result.unwrap(conn.receive(rdy_rx)) == 8001u64)
+                    assert(clock.idle(mut hand) == None)
+
+                    let mut large1 = task.spawn_unit(
+                        tasks,
+                        bytes 262144,
+                        131072u64,
+                        8002u64,
+                        conn.client(rdy_tx),
+                        conn.client(to_hol),
+                        hol_sender_unit,
+                    )
+                    assert(result.unwrap(conn.receive(rdy_rx)) == 8002u64)
+                    assert(clock.idle(mut hand) == None)
+
+                    let mut smalls: List[Task[u64]] = list.with_capacity(6)
+                    for s in 0u64 .. 6 {
+                        let sh = task.spawn_unit(
+                            tasks,
+                            bytes 65536,
+                            1024u64,
+                            7000u64 + s,
+                            conn.client(rdy_tx),
+                            conn.client(to_hol),
+                            hol_sender_unit,
+                        )
+                        list.push(mut smalls, take sh)
+                    }
+                    for _ in 0u64 .. 6 {
+                        let r = result.unwrap(conn.receive(rdy_rx))
+                        assert(r >= 7000u64 && r < 7006u64)
+                    }
+                    assert(clock.idle(mut hand) == None)
+
+                    task.cancel(mut large0)
+                    let Error(Cancelled(_)) = task.join(take large0) else {
+                        fail("large HOL sender 0 not cancelled")
+                    }
+                    task.cancel(mut large1)
+                    let Error(Cancelled(_)) = task.join(take large1) else {
+                        fail("large HOL sender 1 not cancelled")
+                    }
+                    assert(clock.idle(mut hand) == None)
+
+                    let first = result.unwrap(conn.receive(in_hol))
+                    check_payload(first, 65536u64, 9001u64)
+
+                    let mut small_mask = 0u64
+                    for _ in 0u64 .. 6 {
+                        let pkt = result.unwrap(conn.receive(in_hol))
+                        let tag: u64 = list.word_le(pkt, 0)
+                        check_payload(pkt, 1024u64, tag)
+                        assert(tag >= 7000u64 && tag < 7006u64)
+                        let bit = 1u64 << (tag - 7000u64)
+                        assert((small_mask & bit) == 0)
+                        small_mask = small_mask | bit
+                    }
+                    assert(small_mask == 63u64)
+                    while let Some(take sh) = list.pop(mut smalls) {
+                        let ret = result.unwrap(task.join(take sh))
+                        assert(ret >= 7000u64 && ret < 7006u64)
+                    }
+                    drop(take to_hol)
+                    drop(take rdy_tx)
+                    assert(clock.idle(mut hand) == None)
+                },
+            )
+            assert(spare_bytes(tasks) == before)
+
+            {
+                let (back_tx, back_rx) = result.unwrap(conn.new::[Client[Bytes]](1, bytes 0))
+                let total_msgs = 4u64 * 6u64 + 8u64 * 16u64
+                let consumer = task.spawn_unit_on(
+                    tasks,
+                    c,
+                    bytes 524288,
+                    total_msgs,
+                    take back_tx,
+                    conn_storm_consumer,
+                )
+                let to_cons = result.unwrap(conn.receive(back_rx))
+                let mut order: List[u64] = list.with_capacity(12)
+                for i in 0u64 .. 12 {
+                    list.push(mut order, i)
+                }
+                std.rand.shuffle(mut rng, mut order)
+                let mut workers: List[Task[u64]] = list.with_capacity(12)
+                for pid in order {
+                    let is_large = pid < 4
+                    let count = if is_large {
+                        6u64
+                    } else {
+                        16u64
+                    }
+                    let sz = if is_large {
+                        131072u64
+                    } else {
+                        1024u64
+                    }
+                    let budget = if is_large {
+                        262144u64
+                    } else {
+                        65536u64
+                    }
+                    list.push(
+                        mut workers,
+                        task.spawn_unit(
+                            tasks,
+                            bytes budget,
+                            pid,
+                            count,
+                            sz,
+                            conn.client(to_cons),
+                            conn_storm_producer,
+                        ),
+                    )
+                }
+                drop(take to_cons)
+                let mut sent_total = 0u64
+                while let Some(take w) = list.pop(mut workers) {
+                    sent_total += result.unwrap(task.join(take w))
+                }
+                assert(sent_total == total_msgs)
+                assert(result.unwrap(task.join(take consumer)) == total_msgs)
+            }
+            assert(cores.available(c) == cores_before)
+            assert(spare_bytes(tasks) == before)
+        },
+    )
+    assert(cores.available(c) == cores_before)
+}
+
+fn compute_busy_unit(seed: u64, take back: Client[Client[()]]) -> u64 waits {
+    let (stop_tx, stop_rx) = result.unwrap(conn.new::[()](1, bytes 0))
+    result.unwrap(conn.send(back, take stop_tx))
+    let mut acc = seed | 1u64
+    loop {
+        for _ in 0u64 .. 512 {
+            acc = int.wrapping_add(
+                int.wrapping_mul(acc, 6364136223846793005u64),
+                1442695040888963407u64,
+            )
+        }
+        task.check_cancel()
+        if let Ok(()) = conn.try_receive(stop_rx) {
+            return acc
+        }
+    }
+}
+
+fn real_timer_unit(clock: Clock, due: u64) -> (u64, u64) waits {
+    result.unwrap(host.wait_until(clock, due))
+    (due, host.mono_ns(clock))
+}
+
+fn wave_relay_unit(take back: Client[Client[u64]], take out: Client[u64]) -> u64 waits {
+    let (to_me, inbox) = result.unwrap(conn.new::[u64](8, bytes 0))
+    result.unwrap(conn.send(back, take to_me))
+    let mut count = 0u64
+    while let Ok(v) = conn.receive(inbox) {
+        result.unwrap(conn.send(out, v + 1u64))
+        count += 1
+    }
+    count
+}
+
+fn poll_starver_recv(take rx: Receiver[u64]) -> u64 {
+    let mut spins = 0u64
+    loop {
+        let _ = channel.try_receive(rx)
+        task.check_cancel()
+        spins += 1
+    }
+}
+
+fn poll_starver_send(take tx: Sender[u64]) -> u64 {
+    let mut spins = 0u64
+    loop {
+        let _ = channel.try_send(tx, spins)
+        task.check_cancel()
+        spins += 1
+    }
+}
+
+fn poll_starver_conn(take inbox: Inbox[u64]) -> u64 {
+    let mut spins = 0u64
+    loop {
+        let _ = conn.try_receive(inbox)
+        task.check_cancel()
+        spins += 1
+    }
+}
+
+fn poll_starver_join(tasks: Tasks, take rx: Receiver[()]) -> u64 waits {
+    let mut cur = task.spawn(tasks, bytes SMALL_STACK, take rx, parked_forever)
+    let mut spins = 0u64
+    loop {
+        match task.try_join(take cur) {
+            Ok(_) => return spins,
+            Error(take back) => {
+                cur = take back
+            },
+        }
+        task.check_cancel()
+        spins += 1
+    }
+}
+
+fn parked_forever(take rx: Receiver[()]) waits {
+    let _ = channel.receive(rx)
+}
+
+fn fair_ping_peer(take rx: Receiver[u64], take tx: Sender[u64], rounds: u64) -> u64 waits {
+    let mut sum = 0u64
+    for _ in 0u64 .. rounds {
+        let v = result.unwrap(channel.receive(rx))
+        sum += v
+        result.unwrap(channel.send(tx, v + 1u64))
+    }
+    sum
+}
+
+@test
+fn mixed_worker_timer_burst_and_polling_fairness(tasks: Tasks, clock: Clock, env: Env) waits {
+    let base_seed = support.seed(env, 0x710e4fa14001u64)
+    result.unwrap(
+        bound bytes 8388608 {
+            let before = spare_bytes(tasks)
+
+            {
+                let (cback_tx, cback_rx) = result.unwrap(conn.new::[Client[()]](2, bytes 0))
+                let busy0 = task.spawn_unit(
+                    tasks,
+                    bytes 65536,
+                    base_seed + 1,
+                    conn.client(cback_tx),
+                    compute_busy_unit,
+                )
+                let busy1 = task.spawn_unit(
+                    tasks,
+                    bytes 65536,
+                    base_seed + 2,
+                    take cback_tx,
+                    compute_busy_unit,
+                )
+                let stop0 = result.unwrap(conn.receive(cback_rx))
+                let stop1 = result.unwrap(conn.receive(cback_rx))
+
+                let (wback_tx, wback_rx) = result.unwrap(conn.new::[Client[u64]](4, bytes 0))
+                let (wout_tx, wout_rx) = result.unwrap(conn.new::[u64](64, bytes 0))
+                let mut relays: List[Task[u64]] = list.with_capacity(4)
+                let mut relay_in: List[Client[u64]] = list.with_capacity(4)
+                for _ in 0u64 .. 4 {
+                    list.push(
+                        mut relays,
+                        task.spawn_unit(
+                            tasks,
+                            bytes 65536,
+                            conn.client(wback_tx),
+                            conn.client(wout_tx),
+                            wave_relay_unit,
+                        ),
+                    )
+                    list.push(mut relay_in, result.unwrap(conn.receive(wback_rx)))
+                }
+                drop(take wback_tx)
+                drop(take wout_tx)
+
+                let base = host.mono_ns(clock) + 4_000_000u64
+                let mut sleepers: List[Task[(u64, u64)]] = list.with_capacity(32)
+                for i in 0u64 .. 32 {
+                    let due = base + (i % 8u64) * 1_000_000u64
+                    list.push(
+                        mut sleepers,
+                        task.spawn_unit(tasks, bytes 65536, clock, due, real_timer_unit),
+                    )
+                }
+
+                for wave in 0u64 .. 4 {
+                    for r in 0u64 .. 4 {
+                        result.unwrap(conn.send(relay_in[r], wave * 10u64 + r))
+                    }
+                    for _ in 0u64 .. 4 {
+                        let _ = result.unwrap(conn.receive(wout_rx))
+                    }
+                    result.unwrap(conn.send(relay_in[wave], 1000u64 + wave))
+                    assert(result.unwrap(conn.receive(wout_rx)) == 1001u64 + wave)
+                }
+
+                let mut max_overshoot = 0u64
+                while let Some(take sh) = list.pop(mut sleepers) {
+                    let (due, actual) = result.unwrap(task.join(take sh))
+                    assert(actual >= due)
+                    let overshoot = actual - due
+                    if overshoot > max_overshoot {
+                        max_overshoot = overshoot
+                    }
+                }
+                assert(max_overshoot < 2_000_000_000u64)
+
+                drop(take relay_in)
+                while let Some(take rh) = list.pop(mut relays) {
+                    assert(result.unwrap(task.join(take rh)) == 5u64)
+                }
+                result.unwrap(conn.send(stop0, ()))
+                result.unwrap(conn.send(stop1, ()))
+                let _ = result.unwrap(task.join(take busy0))
+                let _ = result.unwrap(task.join(take busy1))
+            }
+            assert(spare_bytes(tasks) == before)
+
+            {
+                let (e_tx, e_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+                let (f_tx, f_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+                result.unwrap(channel.try_send(f_tx, 1u64))
+                let (ci_tx, ci_rx) = result.unwrap(conn.new::[u64](1, bytes 0))
+                let (p_hold, p_rx): (Sender[()], Receiver[()]) = channel.new(1)
+
+                let mut s0 = task.spawn(tasks, bytes SMALL_STACK, take e_rx, poll_starver_recv)
+                let mut s1 = task.spawn(tasks, bytes SMALL_STACK, take f_tx, poll_starver_send)
+                let mut s2 = task.spawn(tasks, bytes SMALL_STACK, take ci_rx, poll_starver_conn)
+                let mut s3 = task.spawn(tasks, bytes 65536, tasks, take p_rx, poll_starver_join)
+
+                let (a_tx, a_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+                let (b_tx, b_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+                let peer = task.spawn(
+                    tasks,
+                    bytes SMALL_STACK,
+                    take a_rx,
+                    take b_tx,
+                    64u64,
+                    fair_ping_peer,
+                )
+
+                let t_base = host.mono_ns(clock) + 2_000_000u64
+                let mut local_timers: List[Task[(u64, u64)]] = list.with_capacity(8)
+                for i in 0u64 .. 8 {
+                    let due = t_base + (i % 4u64) * 1_000_000u64
+                    list.push(
+                        mut local_timers,
+                        task.spawn(tasks, bytes SMALL_STACK, clock, due, real_timer_unit),
+                    )
+                }
+
+                for r in 0u64 .. 64 {
+                    result.unwrap(channel.send(a_tx, r))
+                    assert(result.unwrap(channel.receive(b_rx)) == r + 1u64)
+                }
+                assert(result.unwrap(task.join(take peer)) == 63u64 * 64u64 / 2u64)
+
+                while let Some(take th) = list.pop(mut local_timers) {
+                    let (due, actual) = result.unwrap(task.join(take th))
+                    assert(actual >= due && actual - due < 2_000_000_000u64)
+                }
+
+                task.cancel(mut s0)
+                task.cancel(mut s1)
+                task.cancel(mut s2)
+                task.cancel(mut s3)
+                let Error(Cancelled(_)) = task.join(take s0) else {
+                    fail("poll starver 0 did not cancel")
+                }
+                let Error(Cancelled(_)) = task.join(take s1) else {
+                    fail("poll starver 1 did not cancel")
+                }
+                let Error(Cancelled(_)) = task.join(take s2) else {
+                    fail("poll starver 2 did not cancel")
+                }
+                let Error(Cancelled(_)) = task.join(take s3) else {
+                    fail("poll starver 3 did not cancel")
+                }
+                drop(take e_tx)
+                drop(take f_rx)
+                drop(take ci_tx)
+                drop(take p_hold)
+            }
+            assert(spare_bytes(tasks) == before)
+        },
+    )
+}
+
+fn loopback_burst_client_unit(
+    n: Net,
+    addr: Addr,
+    base_id: u64,
+    take gate_back: Client[Client[()]],
+) -> u64 waits {
+    let (go_tx, go_rx) = result.unwrap(conn.new::[()](1, bytes 0))
+    let mut writers: List[WriteHalf] = list.with_capacity(4)
+    for j in 0u64 .. 4 {
+        let sock = result.unwrap(host.connect(n, addr, Never))
+        let (_, take w) = net.split(take sock)
+        list.push(mut writers, take w)
+    }
+    result.unwrap(conn.send(gate_back, take go_tx))
+    result.unwrap(conn.receive(go_rx))
+    let mut sent = 0u64
+    for j in 0u64 .. 4 {
+        let cid = base_id + j
+        let tag = 0x50000u64 + cid * 131u64
+        let body = make_payload(1024u64, 0u64, tag)
+        let mut hdr: Bytes = list.with_capacity(16)
+        list.put_word_le(mut hdr, cid)
+        list.put_word_le(mut hdr, tag)
+        let mut w = list.swap_remove(mut writers, 0)
+        result.unwrap(std.net.send_all(mut w, hdr, body, Never))
+        drop(take w)
+        sent += 1
+    }
+    sent
+}
+
+fn parked_tcp_reader(take r: ReadHalf, clock: Clock, until_ns: u64) -> u64 waits {
+    let mut rh = take r
+    let mut buf: Bytes = list.with_capacity(64)
+    match host.recv_bounded(mut rh, mut buf, 64, At(clock, until_ns)) {
+        Ok(k) => k,
+        Error(Aborted) => {
+            host.sleep_until(clock, host.mono_ns(clock))
+            777777u64
+        },
+        Error(TimedOut) => 999999u64,
+        Error(_) => 888888u64,
+    }
+}
+
+fn delayed_tcp_writer(clock: Clock, delay_ns: u64, take w: WriteHalf, tag: u64) waits {
+    let mut wh = take w
+    if delay_ns > 0 {
+        host.sleep_until(clock, host.mono_ns(clock) + delay_ns)
+    }
+    let body = make_payload(128u64, 0u64, tag)
+    result.unwrap(std.net.send_all(mut wh, body, b"", Never))
+}
+
+fn watch_burst_sender(wid: u64, take to: Client[Bytes]) -> u64 waits {
+    for seq in 0u64 .. 8 {
+        let tag = 0x90000u64 + wid * 100u64 + seq
+        result.unwrap(conn.send(to, make_payload(512u64, 0u64, tag)))
+    }
+    8u64
+}
+
+fn reserve_drain_unit(take back: Client[Client[Bytes]]) -> u64 waits {
+    let (to_me, inbox) = result.unwrap(conn.new::[Bytes](1, bytes 2048))
+    result.unwrap(conn.send(back, take to_me))
+    let mut got = 0u64
+    while let Ok(take buf) = conn.receive(inbox) {
+        let tag = 0xa0000u64 + got
+        check_payload(buf, 2048u64, tag)
+        got += 1
+    }
+    got
+}
+
+fn wait_writable_key(mut set: SharedReceive, notes: Receiver[u64], clock: Clock) -> u64 waits {
+    loop {
+        match host.shared_writable(mut set) {
+            Ok((key, _)) => return key,
+            Error(TimedOut) => {
+                let due = host.mono_ns(clock) + 5_000_000_000u64
+                let Ok(note) = channel.receive_until(notes, At(clock, due)) else {
+                    fail("lost shared_watch or shared_reserve wakeup")
+                }
+                assert(note == 88u64)
+            },
+            Error(_) => fail("unexpected shared_writable error"),
+        }
+    }
+}
+
+fn vnet_client_connect_and_recv(vnet: Net, vclk: Clock, conn_due: u64, recv_due: u64) -> u64 waits {
+    match host.connect(vnet, std.net.localhost(8080), At(vclk, conn_due)) {
+        Ok(take sock) => {
+            let (take r, take _w) = net.split(take sock)
+            let mut rh = take r
+            let mut buf: Bytes = list.with_capacity(32)
+            match host.recv_bounded(mut rh, mut buf, 32, At(vclk, recv_due)) {
+                Ok(n) => if n == 4u64 && buf == b"ping" {
+                    100u64
+                } else {
+                    101u64
+                },
+                Error(Aborted) => {
+                    host.sleep_until(vclk, host.mono_ns(vclk))
+                    298u64
+                },
+                Error(TimedOut) => 200u64,
+                Error(_) => 299u64,
+            }
+        },
+        Error(Aborted) => {
+            host.sleep_until(vclk, host.mono_ns(vclk))
+            398u64
+        },
+        Error(TimedOut) => 300u64,
+        Error(_) => 399u64,
+    }
+}
+
+fn vnet_race_server(
+    take port: Served[NetOp],
+    take got_conn: Sender[()],
+    take go_conn: Receiver[bool],
+    take got_recv: Sender[()],
+    take go_recv: Receiver[bool],
+) -> (u64, u64) waits {
+    let mut served = take port
+    let mut conn_res = 0u64
+    let mut recv_res = 0u64
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.net_op(c) {
+            Connect(..) => {
+                result.unwrap(channel.send(got_conn, ()))
+                let _ = result.unwrap(channel.receive(go_conn))
+                let reply = provide.net_reply(Socket(7u64, std.net.localhost(40001)))
+                conn_res = match provide.reply(mut served, take c, take reply) {
+                    Ok(()) => 1u64,
+                    Error(_) => 2u64,
+                }
+            },
+            Recv(..) => {
+                result.unwrap(channel.send(got_recv, ()))
+                let _ = result.unwrap(channel.receive(go_recv))
+                let filled = provide.fill(mut served, mut c, b"ping")
+                let reply = provide.net_reply(Count(filled))
+                recv_res = match provide.reply(mut served, take c, take reply) {
+                    Ok(()) => 1u64,
+                    Error(_) => 2u64,
+                }
+            },
+            Released(..) => {
+                drop(take c)
+            },
+            _ => {
+                let _ = provide.reply(mut served, take c, provide.net_reply(Done))
+            },
+        }
+    }
+    (conn_res, recv_res)
+}
+
+@test
+fn timer_vs_io_wakeup_ordering_and_shared_receive_burst(
+    n: Net,
+    real_clock: Clock,
+    tasks: Tasks,
+    env: Env,
+) waits {
+    let base_seed = support.seed(env, 0x10b0057a1234u64)
+    let mut rng = std.rand.new(base_seed, 0xabcdef0123456789u64)
+
+    result.unwrap(
+        bound bytes 8388608 {
+            let before = spare_bytes(tasks)
+
+            {
+                let t_start = host.mono_ns(real_clock)
+                let (take listening, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 32))
+                let mut listener = take listening
+                let (gate_tx, gate_rx) = result.unwrap(conn.new::[Client[()]](4, bytes 0))
+                let mut client_units: List[Task[u64]] = list.with_capacity(4)
+                for u in 0u64 .. 4 {
+                    list.push(
+                        mut client_units,
+                        task.spawn_unit(
+                            tasks,
+                            bytes 262144,
+                            n,
+                            addr,
+                            u * 4u64,
+                            conn.client(gate_tx),
+                            loopback_burst_client_unit,
+                        ),
+                    )
+                }
+                drop(take gate_tx)
+
+                let (notes_tx, notes_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+                let mut shared_rx = result.unwrap(host.shared_receive(notes_tx, 77u64))
+                let mut bufs: List[Bytes] = list.with_capacity(16)
+                let mut closed: List[bool] = list.with_capacity(16)
+                for key in 0u64 .. 16 {
+                    let (
+                        take sock,
+                        _,
+                    ) = result
+                        .unwrap(host.accept(
+                        mut listener,
+                        At(real_clock, host.mono_ns(real_clock) + 5_000_000_000u64),
+                    ))
+                    let (take r, take _w) = net.split(take sock)
+                    if key < 8 {
+                        result
+                            .unwrap(std.net.shared_add_credit(mut shared_rx, take r, key, 4096u64))
+                    } else {
+                        result.unwrap(std.net.shared_add_credit(mut shared_rx, take r, key, 256u64))
+                    }
+                    list.push(mut bufs, list.with_capacity(1040))
+                    list.push(mut closed, false)
+                }
+
+                let mut gates: List[Client[()]] = list.with_capacity(4)
+                for _ in 0u64 .. 4 {
+                    list.push(mut gates, result.unwrap(conn.receive(gate_rx)))
+                }
+                while let Some(take g) = list.pop(mut gates) {
+                    result.unwrap(conn.send(g, ()))
+                }
+
+                let mut eof_count = 0u64
+                let mut replenished = false
+                let mut hints_keys: List[u64] = list.with_capacity(16)
+                let mut chunk: Bytes = list.with_capacity(512)
+                let mut iters = 0u64
+                while eof_count < 16 {
+                    list.clear(mut hints_keys)
+                    let (
+                        h_count,
+                        _,
+                    ) = result.unwrap(host.shared_hints(mut shared_rx, mut hints_keys))
+                    let took = if h_count > 0 && iters % 3 == 0 {
+                        let pick_key = hints_keys[h_count - 1]
+                        list.clear(mut chunk)
+                        match host.shared_take_selected(mut shared_rx, pick_key, mut chunk) {
+                            Ok(k) => Ok((pick_key, k)),
+                            Error(e) => Error(e),
+                        }
+                    } else {
+                        list.clear(mut chunk)
+                        host.shared_take(mut shared_rx, mut chunk)
+                    }
+                    match took {
+                        Ok((key, count)) => {
+                            if count == 0 {
+                                assert(!closed[key])
+                                closed[key] = true
+                                eof_count += 1
+                            } else {
+                                list.append(mut bufs[key], chunk)
+                                if key >= 8 && list.len(bufs[key]) >= 256u64 {
+                                    result
+                                        .unwrap(std.net.shared_credit(mut shared_rx, key, 2048u64))
+                                }
+                            }
+                        },
+                        Error(TimedOut) => {
+                            if !replenished {
+                                replenished = true
+                                for key in 8u64 .. 16 {
+                                    if !closed[key] {
+                                        result
+                                            .unwrap(std.net.shared_credit(
+                                            mut shared_rx,
+                                            key,
+                                            2048u64,
+                                        ))
+                                    }
+                                }
+                            } else {
+                                let wait_due = host.mono_ns(real_clock) + 5_000_000_000u64
+                                let Ok(
+                                    note,
+                                ) = channel.receive_until(notes_rx, At(real_clock, wait_due)) else {
+                                    fail("lost SharedReceive wakeup on loopback burst")
+                                }
+                                assert(note == 77u64)
+                            }
+                        },
+                        Error(_) => fail("unexpected SharedReceive error"),
+                    }
+                    iters += 1
+                    assert(iters < 100000u64)
+                }
+
+                let mut seen_clients = 0u64
+                for key in 0u64 .. 16 {
+                    assert(list.len(bufs[key]) == 1040u64)
+                    let cid: u64 = list.word_le(bufs[key], 0)
+                    let tag: u64 = list.word_le(bufs[key], 8)
+                    assert(cid < 16 && tag == 0x50000u64 + cid * 131u64)
+                    let bit = 1u64 << cid
+                    assert((seen_clients & bit) == 0)
+                    seen_clients = seen_clients | bit
+                    let mut body: Bytes = list.with_capacity(1024)
+                    list.append(mut body, list.slice(bufs[key], 16, 1040))
+                    check_payload(body, 1024u64, tag)
+                }
+                assert(seen_clients == 65535u64)
+                while let Some(take cu) = list.pop(mut client_units) {
+                    assert(result.unwrap(task.join(take cu)) == 4u64)
+                }
+
+                for race in 0u64 .. 6 {
+                    let c_sock = result.unwrap(host.connect(n, addr, Never))
+                    let peer = result.unwrap(net.local_addr(c_sock))
+                    let s_sock = result.unwrap(std.net.accept_from(mut listener, peer, Never))
+                    let (take sr, take _sw) = net.split(take s_sock)
+                    let (take _cr, take cw) = net.split(take c_sock)
+                    let tag = 0x77000u64 + race
+                    if race < 2 {
+                        let w_task = task.spawn(
+                            tasks,
+                            bytes SMALL_STACK,
+                            real_clock,
+                            0u64,
+                            take cw,
+                            tag,
+                            delayed_tcp_writer,
+                        )
+                        let mut rh = take sr
+                        let mut got: Bytes = list.with_capacity(128)
+                        let mut total = 0u64
+                        while total < 128u64 {
+                            let k = result
+                                .unwrap(host.recv_bounded(
+                                mut rh,
+                                mut got,
+                                128u64 - total,
+                                At(real_clock, host.mono_ns(real_clock) + 2_000_000_000u64),
+                            ))
+                            assert(k > 0)
+                            total += k
+                        }
+                        check_payload(got, 128u64, tag)
+                        result.unwrap(task.join(take w_task))
+                    } else if race < 4 {
+                        let w_task = task.spawn(
+                            tasks,
+                            bytes SMALL_STACK,
+                            real_clock,
+                            20_000_000u64,
+                            take cw,
+                            tag,
+                            delayed_tcp_writer,
+                        )
+                        let mut rh = take sr
+                        let mut got: Bytes = list.with_capacity(128)
+                        let Error(
+                            TimedOut,
+                        ) = host.recv_bounded(
+                            mut rh,
+                            mut got,
+                            128,
+                            At(real_clock, host.mono_ns(real_clock) + 3_000_000u64),
+                        ) else {
+                            fail("expected timeout before delayed write")
+                        }
+                        assert(list.is_empty(got))
+                        let mut total = 0u64
+                        while total < 128u64 {
+                            let k = result
+                                .unwrap(host.recv_bounded(
+                                mut rh,
+                                mut got,
+                                128u64 - total,
+                                At(real_clock, host.mono_ns(real_clock) + 2_000_000_000u64),
+                            ))
+                            assert(k > 0)
+                            total += k
+                        }
+                        check_payload(got, 128u64, tag)
+                        result.unwrap(task.join(take w_task))
+                    } else {
+                        let mut r_task = task.spawn(
+                            tasks,
+                            bytes SMALL_STACK,
+                            take sr,
+                            real_clock,
+                            host.mono_ns(real_clock) + 10_000_000_000u64,
+                            parked_tcp_reader,
+                        )
+                        host.sleep_until(real_clock, host.mono_ns(real_clock) + 2_000_000u64)
+                        task.cancel(mut r_task)
+                        let Error(Cancelled(_)) = task.join(take r_task) else {
+                            fail("parked TCP reader was not cancelled")
+                        }
+                        drop(take cw)
+                    }
+                }
+                assert(host.mono_ns(real_clock) - t_start < 5_000_000_000u64)
+            }
+            assert(spare_bytes(tasks) == before)
+
+            {
+                let (wnotes_tx, wnotes_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+                let mut wset = result.unwrap(host.shared_receive(wnotes_tx, 88u64))
+                let mut inboxes: List[Inbox[Bytes]] = list.with_capacity(4)
+                let mut senders: List[Task[u64]] = list.with_capacity(4)
+                for wid in 0u64 .. 4 {
+                    let (to_w, in_w) = result.unwrap(conn.new::[Bytes](2, bytes 4096))
+                    result.unwrap(host.shared_watch(mut wset, in_w, 100u64 + wid))
+                    list.push(mut inboxes, take in_w)
+                    list.push(
+                        mut senders,
+                        task.spawn_unit(tasks, bytes 65536, wid, take to_w, watch_burst_sender),
+                    )
+                }
+                let mut watch_seq: List[u64] = []
+                list.fill(mut watch_seq, 4, 0u64)
+                let mut closed_watches = 0u64
+                while closed_watches < 4 {
+                    let k = wait_writable_key(mut wset, wnotes_rx, real_clock)
+                    assert(k >= 100u64 && k < 104u64)
+                    let idx = k - 100u64
+                    let mut is_closed = false
+                    loop {
+                        match conn.try_receive(inboxes[idx]) {
+                            Ok(take buf) => {
+                                let expect_tag = 0x90000u64 + idx * 100u64 + watch_seq[idx]
+                                check_payload(buf, 512u64, expect_tag)
+                                watch_seq[idx] += 1
+                            },
+                            Error(Empty) => break,
+                            Error(Closed) => {
+                                is_closed = true
+                                break
+                            },
+                            Error(_) => fail("unexpected watch inbox error"),
+                        }
+                    }
+                    if is_closed {
+                        closed_watches += 1
+                    } else {
+                        result.unwrap(host.shared_watch(mut wset, inboxes[idx], k))
+                    }
+                }
+                for wid in 0u64 .. 4 {
+                    assert(watch_seq[wid] == 8u64)
+                }
+                while let Some(take sh) = list.pop(mut senders) {
+                    assert(result.unwrap(task.join(take sh)) == 8u64)
+                }
+
+                let (rback_tx, rback_rx) = result.unwrap(conn.new::[Client[Bytes]](1, bytes 0))
+                let drainer = task.spawn_unit(tasks, bytes 65536, take rback_tx, reserve_drain_unit)
+                let to_drain = result.unwrap(conn.receive(rback_rx))
+                for step_i in 0u64 .. 8 {
+                    let tag = 0xa0000u64 + step_i
+                    let mut payload = make_payload(2048u64, 0u64, tag)
+                    loop {
+                        match conn.try_send(to_drain, take payload) {
+                            Ok(()) => break,
+                            Error(Full(take back)) => {
+                                payload = take back
+                                result
+                                    .unwrap(host.shared_reserve(
+                                    mut wset,
+                                    to_drain,
+                                    2048u64,
+                                    200u64,
+                                ))
+                                let rk = wait_writable_key(mut wset, wnotes_rx, real_clock)
+                                assert(rk == 200u64)
+                            },
+                            Error(Closed(take back)) => {
+                                drop(take back)
+                                fail("reserve drain closed early")
+                            },
+                        }
+                    }
+                }
+                drop(take to_drain)
+                assert(result.unwrap(task.join(take drainer)) == 8u64)
+
+                let (fc, fi) = result.unwrap(conn.new::[u64](1, bytes 0))
+                result.unwrap(host.shared_watch(mut wset, fi, 300u64))
+                result.unwrap(host.shared_forget(mut wset, 300u64))
+                result.unwrap(conn.try_send(fc, 1u64))
+                let Error(TimedOut) = host.shared_writable(mut wset) else {
+                    fail("forgotten watch woke set")
+                }
+                assert(result.unwrap(conn.try_receive(fi)) == 1u64)
+                drop(take fc)
+            }
+            assert(spare_bytes(tasks) == before)
+
+            for seed_i in 0u64 .. 32 {
+                let conn_due = 20u64 + std.rand.below(mut rng, 40)
+                let recv_due = conn_due + 25u64 + std.rand.below(mut rng, 40)
+                for mode in 0u64 .. 4 {
+                    result.unwrap(
+                        bound bytes 2097152 {
+                            let (vclk, take h) = provide.clock(0, 0)
+                            let mut hand = take h
+                            let (vnet, take port) = provide.net(bytes 16384)
+                            let (got_c_tx, got_c_rx): (Sender[()], Receiver[()]) = channel.new(1)
+                            let (go_c_tx, go_c_rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+                            let (got_r_tx, got_r_rx): (Sender[()], Receiver[()]) = channel.new(1)
+                            let (go_r_tx, go_r_rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+
+                            let server = task.spawn(
+                                tasks,
+                                bytes MED_STACK,
+                                take port,
+                                take got_c_tx,
+                                take go_c_rx,
+                                take got_r_tx,
+                                take go_r_rx,
+                                vnet_race_server,
+                            )
+                            let mut client = task.spawn(
+                                tasks,
+                                bytes MED_STACK,
+                                vnet,
+                                vclk,
+                                conn_due,
+                                recv_due,
+                                vnet_client_connect_and_recv,
+                            )
+
+                            result.unwrap(channel.receive(got_c_rx))
+                            assert(clock.idle(mut hand) == Some(conn_due))
+
+                            if mode == 0 {
+                                result.unwrap(channel.send(go_c_tx, true))
+                                result.unwrap(channel.receive(got_r_rx))
+                                assert(clock.idle(mut hand) == Some(recv_due))
+                                result.unwrap(channel.send(go_r_tx, true))
+                                assert(result.unwrap(task.join(take client)) == 100u64)
+                                let (cr, rr) = result.unwrap(task.join(take server))
+                                assert(cr == 1u64 && rr == 1u64)
+                            } else if mode == 1 {
+                                clock.advance_to(mut hand, conn_due)
+                                assert(clock.idle(mut hand) == None)
+                                assert(result.unwrap(task.join(take client)) == 300u64)
+                                result.unwrap(channel.send(go_c_tx, false))
+                                drop(take go_r_tx)
+                                let (cr, rr) = result.unwrap(task.join(take server))
+                                assert(cr == 2u64 && rr == 0u64)
+                            } else if mode == 2 {
+                                clock.advance_to(mut hand, conn_due - 1u64)
+                                result.unwrap(channel.send(go_c_tx, true))
+                                result.unwrap(channel.receive(got_r_rx))
+                                assert(clock.idle(mut hand) == Some(recv_due))
+                                clock.advance_to(mut hand, recv_due)
+                                assert(clock.idle(mut hand) == None)
+                                assert(result.unwrap(task.join(take client)) == 200u64)
+                                result.unwrap(channel.send(go_r_tx, false))
+                                let (cr, rr) = result.unwrap(task.join(take server))
+                                assert(cr == 1u64 && rr == 2u64)
+                            } else {
+                                task.cancel(mut client)
+                                assert(clock.idle(mut hand) == None)
+                                let Error(Cancelled(_)) = task.join(take client) else {
+                                    fail("virtual connect client did not cancel")
+                                }
+                                result.unwrap(channel.send(go_c_tx, false))
+                                drop(take go_r_tx)
+                                let (cr, rr) = result.unwrap(task.join(take server))
+                                assert(cr == 2u64 && rr == 0u64)
+                            }
+                            assert(clock.idle(mut hand) == None)
+                            let _ = seed_i
+                        },
+                    )
+                }
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+}
