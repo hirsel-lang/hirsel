@@ -1,4 +1,4 @@
-const VERIFY_MAGIC: u32 = 0x56455231u32
+const VERIFY_MAGIC: u32 = 0x56455232u32
 
 const OP_RSA_PKCS1: u32 = 1u32
 
@@ -19,6 +19,7 @@ fn v_push_case(
     op: u32,
     hash_len: u32,
     tc_id: u32,
+    expected: bool,
     core_ok: bool,
     name: String,
     key: Bytes,
@@ -30,6 +31,14 @@ fn v_push_case(
     list.put_word_le(mut out, op)
     list.put_word_le(mut out, hash_len)
     list.put_word_le(mut out, tc_id)
+    list.put_word_le(
+        mut out,
+        if expected {
+            1u32
+        } else {
+            0u32
+        },
+    )
     list.put_word_le(
         mut out,
         if core_ok {
@@ -46,6 +55,53 @@ fn v_push_case(
     list.append(mut out, key)
     list.append(mut out, msg)
     list.append(mut out, sig)
+}
+
+fn v_flags_include(row: std.json.Json, want: String) -> bool {
+    let flags = result.unwrap(std.json.array_field(row, "flags"))
+    let mut i = 0u64
+    while let Some(item) = std.json.array_get(flags, i) {
+        i += 1
+        if option.unwrap(std.json.as_text(item)) == want {
+            return true
+        }
+    }
+    false
+}
+
+fn v_flags_only(row: std.json.Json, want: String) -> bool {
+    let flags = result.unwrap(std.json.array_field(row, "flags"))
+    std.json.array_len(flags) == Some(1u64) && v_flags_include(row, want)
+}
+
+fn v_verdict_strict(row: std.json.Json, rel: String, id: u32) -> bool {
+    match result.unwrap(std.json.text_field(row, "result")) {
+        "valid" => true,
+        "invalid" => false,
+        _ => fail("unexpected verdict in \(rel) tcId \(id)"),
+    }
+}
+
+fn v_cavp_pass(raw: String, rel: String, tc: u32) -> bool {
+    let v = string.trim(raw)
+    if string.starts_with(v, "P") {
+        true
+    } else if string.starts_with(v, "F") {
+        false
+    } else {
+        fail("unexpected CAVP Result in \(rel) tc \(tc): \(v)")
+    }
+}
+
+fn v_exponent_within_33_bits(e: Bytes) -> bool {
+    let n = list.len(e)
+    if n == 0 || n > 5 {
+        return false
+    }
+    if n == 5 && e[0] > 1u8 {
+        return false
+    }
+    (e[n - 1] & 1u8) == 1u8 && (n > 1 || e[n - 1] >= 3u8)
 }
 
 fn v_strip_zeros(raw: Bytes) -> Bytes {
@@ -193,11 +249,13 @@ fn v_wycheproof_rsa(h: Host, mut out: Bytes, rel: String, pss: bool, sig_gen: bo
             if hash_len == 0u32 {
                 continue
             }
+            let mut s_len = 0u64
             if pss {
                 let mgf_sha = result.unwrap(std.json.text_field(group, "mgfSha"))
                 if v_sha_len(mgf_sha) != hash_len {
                     continue
                 }
+                s_len = result.unwrap(std.json.u64_field(group, "sLen"))
             }
             let key_obj = if sig_gen {
                 option.unwrap(std.json.field(group, "privateKey"))
@@ -221,6 +279,43 @@ fn v_wycheproof_rsa(h: Host, mut out: Bytes, rel: String, pss: bool, sig_gen: bo
                 let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
                 let msg = rsa_field(row, "msg")
                 let sig = rsa_field(row, "sig")
+                let expected = if pss {
+                    let valid = v_verdict_strict(row, rel, id)
+                    if s_len == int.widen::[u32, u64](hash_len) {
+                        valid
+                    } else if rel == "rsa/rsa_pss_2048_sha256_mgf1_0_test.json" && id == 69u32 {
+                        assert(
+                            !valid
+                                && std.json.text_field(row, "comment") == Ok("s_len changed to 32"),
+                        )
+                        true
+                    } else {
+                        false
+                    }
+                } else if sig_gen {
+                    match result.unwrap(std.json.text_field(row, "result")) {
+                        "valid" => true,
+                        "invalid" => false,
+                        "acceptable" => if v_flags_include(row, "SmallModulus") {
+                            false
+                        } else if v_flags_include(row, "SmallPublicKey") {
+                            true
+                        } else {
+                            fail("unexpected RSA sig_gen acceptable flags in \(rel) tcId \(id)")
+                        },
+                        _ => fail("unexpected RSA sig_gen verdict in \(rel) tcId \(id)"),
+                    }
+                } else {
+                    match result.unwrap(std.json.text_field(row, "result")) {
+                        "valid" => true,
+                        "invalid" => false,
+                        "acceptable" => {
+                            assert(v_flags_only(row, "MissingNull"))
+                            false
+                        },
+                        _ => fail("unexpected RSA PKCS#1 verdict in \(rel) tcId \(id)"),
+                    }
+                }
                 let core_ok = v_core_rsa(pss, hash_len, n, e, msg, sig)
                 v_push_case(
                     mut out,
@@ -231,6 +326,7 @@ fn v_wycheproof_rsa(h: Host, mut out: Bytes, rel: String, pss: bool, sig_gen: bo
                     },
                     hash_len,
                     id,
+                    expected,
                     core_ok,
                     rel,
                     key_asn,
@@ -252,6 +348,7 @@ fn v_cavp_rsa_ver(h: Host, mut out: Bytes, rel: String, pss: bool) -> u64 waits 
     let mut e: Bytes = []
     let mut msg: Bytes = []
     let mut s: Bytes = []
+    let mut salt_len = 0u64
     let mut tc = 0u32
     let mut count = 0u64
     let mut row_at = 0u64
@@ -271,10 +368,21 @@ fn v_cavp_rsa_ver(h: Host, mut out: Bytes, rel: String, pss: bool) -> u64 waits 
             msg = v_decode_cavp_hex(string.slice(line, 6, string.byte_len(line)), 0)
         } else if string.starts_with(line, "S = ") {
             s = v_decode_cavp_hex(string.slice(line, 4, string.byte_len(line)), mod_bits / 8)
+        } else if string.starts_with(line, "SaltVal = ") {
+            let v = string.trim(string.slice(line, 10, string.byte_len(line)))
+            salt_len = if v == "00" {
+                0u64
+            } else {
+                list.len(v_decode_cavp_hex(v, 0))
+            }
         } else if string.starts_with(line, "Result = ") {
             tc += 1
+            let pass = v_cavp_pass(string.slice(line, 9, string.byte_len(line)), rel, tc)
             let hash_len = v_sha_len(sha)
             if hash_len != 0u32 {
+                let expected = pass
+                    && mod_bits >= 2048
+                    && (!pss || salt_len == int.widen::[u32, u64](hash_len))
                 let key_asn = v_der_seq2(n, e)
                 let core_ok = v_core_rsa(pss, hash_len, v_strip_zeros(n), e, msg, s)
                 v_push_case(
@@ -286,6 +394,7 @@ fn v_cavp_rsa_ver(h: Host, mut out: Bytes, rel: String, pss: bool) -> u64 waits 
                     },
                     hash_len,
                     tc,
+                    expected,
                     core_ok,
                     rel,
                     key_asn,
@@ -321,11 +430,12 @@ fn v_cavp_rsa_siggen(h: Host, mut out: Bytes) -> u64 waits {
         } else if string.starts_with(line, "Msg = ") {
             msg = v_decode_cavp_hex(string.slice(line, 6, string.byte_len(line)), 0)
         } else if string.starts_with(line, "S = ") {
+            assert(mod_bits >= 2048)
             tc += 1
             let s = v_decode_cavp_hex(string.slice(line, 4, string.byte_len(line)), mod_bits / 8)
             let key_asn = v_der_seq2(n, e)
             let core_ok = rsa.verify_pkcs1_sha256(v_strip_zeros(n), e, msg, s)
-            v_push_case(mut out, OP_RSA_PKCS1, 32u32, tc, core_ok, rel, key_asn, msg, s)
+            v_push_case(mut out, OP_RSA_PKCS1, 32u32, tc, true, core_ok, rel, key_asn, msg, s)
             count += 1
         }
     }
@@ -335,13 +445,22 @@ fn v_cavp_rsa_siggen(h: Host, mut out: Bytes) -> u64 waits {
 fn v_acvp_rsa(h: Host, mut out: Bytes) -> u64 waits {
     let rel = "acvp/RSA-SigVer-FIPS186-5/prompt.json"
     let data = text(h, "core/vector-tests/core_cases/vectors/\(rel)")
+    let exp_data = text(
+        h,
+        "core/vector-tests/core_cases/vectors/acvp/RSA-SigVer-FIPS186-5/expectedResults.json",
+    )
     let mut count = 0u64
     region r {
         let doc = result.unwrap(std.json.parse(r, data))
+        let exp_doc = result.unwrap(std.json.parse(r, exp_data))
         let groups = result.unwrap(std.json.array_field(doc, "testGroups"))
+        let exp_groups = result.unwrap(std.json.array_field(exp_doc, "testGroups"))
+        assert(std.json.array_len(groups) == std.json.array_len(exp_groups))
         let mut gi = 0u64
         while let Some(group) = std.json.array_get(groups, gi) {
+            let exp_group = option.unwrap(std.json.array_get(exp_groups, gi))
             gi += 1
+            assert(std.json.u64_field(group, "tgId") == std.json.u64_field(exp_group, "tgId"))
             let sig_type = result.unwrap(std.json.text_field(group, "sigType"))
             let hash_len = v_sha_len(result.unwrap(std.json.text_field(group, "hashAlg")))
             let pss = sig_type == "pss"
@@ -357,12 +476,20 @@ fn v_acvp_rsa(h: Host, mut out: Bytes) -> u64 waits {
             }
             let n = v_strip_zeros(rsa_field(group, "n"))
             let e = v_strip_zeros(rsa_field(group, "e"))
+            let small_e = v_exponent_within_33_bits(e)
             let key_asn = v_der_seq2(n, e)
             let tests = result.unwrap(std.json.array_field(group, "tests"))
+            let exp_tests = result.unwrap(std.json.array_field(exp_group, "tests"))
+            assert(std.json.array_len(tests) == std.json.array_len(exp_tests))
             let mut ti = 0u64
             while let Some(row) = std.json.array_get(tests, ti) {
+                let exp_row = option.unwrap(std.json.array_get(exp_tests, ti))
                 ti += 1
-                let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
+                let id_u64 = result.unwrap(std.json.u64_field(row, "tcId"))
+                assert(std.json.u64_field(exp_row, "tcId") == Ok(id_u64))
+                let id = int.narrow::[u64, u32](id_u64)
+                let published = result.unwrap(std.json.bool_field(exp_row, "testPassed"))
+                let expected = published && small_e
                 let msg = rsa_field(row, "message")
                 let sig = rsa_field(row, "signature")
                 let core_ok = v_core_rsa(pss, hash_len, n, e, msg, sig)
@@ -375,6 +502,7 @@ fn v_acvp_rsa(h: Host, mut out: Bytes) -> u64 waits {
                     },
                     hash_len,
                     id,
+                    expected,
                     core_ok,
                     rel,
                     key_asn,
@@ -440,6 +568,7 @@ fn v_wycheproof_ecdsa(
             while let Some(row) = std.json.array_get(tests, ti) {
                 ti += 1
                 let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
+                let expected = v_verdict_strict(row, rel, id)
                 let msg = rsa_field(row, "msg")
                 let sig = rsa_field(row, "sig")
                 let core_ok = if p1363 {
@@ -451,7 +580,7 @@ fn v_wycheproof_ecdsa(
                 } else {
                     v_core_ecdsa_der(p384_curve, hash_len, key, msg, sig)
                 }
-                v_push_case(mut out, op, hash_len, id, core_ok, rel, key, msg, sig)
+                v_push_case(mut out, op, hash_len, id, expected, core_ok, rel, key, msg, sig)
                 count += 1
             }
         }
@@ -495,6 +624,7 @@ fn v_cavp_ecdsa(
             sv = v_pad_be(v_decode_cavp_hex(string.slice(line, 4, string.byte_len(line)), 1), width)
         } else if string.starts_with(line, "Result = ") {
             tc += 1
+            let expected = v_cavp_pass(string.slice(line, 9, string.byte_len(line)), rel, tc)
             let mut key: Bytes = [4u8]
             list.append(mut key, qx)
             list.append(mut key, qy)
@@ -511,13 +641,13 @@ fn v_cavp_ecdsa(
                 },
                 hash_len,
                 tc,
+                expected,
                 core_der,
                 rel,
                 key,
                 msg,
                 der,
             )
-            // Also check raw P1363 directly through hirsel_core_p256_verify / big_ecdsa.
             let core_raw = if !p384_curve && hash_len == 32u32 {
                 p256.verify(key, msg, p1363)
             } else if p384_curve && hash_len == 48u32 {
@@ -534,6 +664,7 @@ fn v_cavp_ecdsa(
                 },
                 hash_len,
                 tc,
+                expected,
                 core_raw,
                 rel,
                 key,
@@ -549,13 +680,22 @@ fn v_cavp_ecdsa(
 fn v_acvp_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
     let rel = "acvp/ECDSA-SigVer-FIPS186-5/prompt.json"
     let data = text(h, "core/vector-tests/core_cases/vectors/\(rel)")
+    let exp_data = text(
+        h,
+        "core/vector-tests/core_cases/vectors/acvp/ECDSA-SigVer-FIPS186-5/expectedResults.json",
+    )
     let mut count = 0u64
     region r {
         let doc = result.unwrap(std.json.parse(r, data))
+        let exp_doc = result.unwrap(std.json.parse(r, exp_data))
         let groups = result.unwrap(std.json.array_field(doc, "testGroups"))
+        let exp_groups = result.unwrap(std.json.array_field(exp_doc, "testGroups"))
+        assert(std.json.array_len(groups) == std.json.array_len(exp_groups))
         let mut gi = 0u64
         while let Some(group) = std.json.array_get(groups, gi) {
+            let exp_group = option.unwrap(std.json.array_get(exp_groups, gi))
             gi += 1
+            assert(std.json.u64_field(group, "tgId") == std.json.u64_field(exp_group, "tgId"))
             let curve = result.unwrap(std.json.text_field(group, "curve"))
             let hash_len = v_sha_len(result.unwrap(std.json.text_field(group, "hashAlg")))
             let p384_curve = curve == "P-384"
@@ -568,10 +708,16 @@ fn v_acvp_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                 32u64
             }
             let tests = result.unwrap(std.json.array_field(group, "tests"))
+            let exp_tests = result.unwrap(std.json.array_field(exp_group, "tests"))
+            assert(std.json.array_len(tests) == std.json.array_len(exp_tests))
             let mut ti = 0u64
             while let Some(row) = std.json.array_get(tests, ti) {
+                let exp_row = option.unwrap(std.json.array_get(exp_tests, ti))
                 ti += 1
-                let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
+                let id_u64 = result.unwrap(std.json.u64_field(row, "tcId"))
+                assert(std.json.u64_field(exp_row, "tcId") == Ok(id_u64))
+                let id = int.narrow::[u64, u32](id_u64)
+                let expected = result.unwrap(std.json.bool_field(exp_row, "testPassed"))
                 let msg = rsa_field(row, "message")
                 let qx = v_pad_be(rsa_field(row, "qx"), width)
                 let qy = v_pad_be(rsa_field(row, "qy"), width)
@@ -593,6 +739,7 @@ fn v_acvp_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                     },
                     hash_len,
                     id,
+                    expected,
                     core_der,
                     rel,
                     key,
@@ -615,6 +762,7 @@ fn v_acvp_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                     },
                     hash_len,
                     id,
+                    expected,
                     core_raw,
                     rel,
                     key,
@@ -630,11 +778,10 @@ fn v_acvp_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
 
 fn v_ed25519(h: Host, mut out: Bytes) -> u64 waits {
     let mut count = 0u64
-    // 1. Wycheproof ed25519_test.json
     let wrel = "ed25519/ed25519_test.json"
+    let wdata = text(h, "core/vector-tests/core_cases/vectors/\(wrel)")
     region r {
-        let doc = result
-            .unwrap(std.json.parse(r, text(h, "core/vector-tests/core_cases/vectors/\(wrel)")))
+        let doc = result.unwrap(std.json.parse(r, wdata))
         let groups = result.unwrap(std.json.array_field(doc, "testGroups"))
         let mut gi = 0u64
         while let Some(group) = std.json.array_get(groups, gi) {
@@ -646,19 +793,30 @@ fn v_ed25519(h: Host, mut out: Bytes) -> u64 waits {
             while let Some(row) = std.json.array_get(tests, ti) {
                 ti += 1
                 let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
+                let expected = match result.unwrap(std.json.text_field(row, "result")) {
+                    "valid" => true,
+                    "invalid" => false,
+                    "acceptable" => if v_flags_include(row, "SmallOrderPublicKey") {
+                        false
+                    } else if v_flags_include(row, "MixedOrderPublicKey") {
+                        true
+                    } else {
+                        fail("unexpected acceptable Ed25519 flag in \(wrel) tcId \(id)")
+                    },
+                    _ => fail("unexpected Ed25519 verdict in \(wrel) tcId \(id)"),
+                }
                 let msg = rsa_field(row, "msg")
                 let sig = rsa_field(row, "sig")
                 let core_ok = ed25519.verify(key, msg, sig)
-                v_push_case(mut out, OP_ED25519, 0u32, id, core_ok, wrel, key, msg, sig)
+                v_push_case(mut out, OP_ED25519, 0u32, id, expected, core_ok, wrel, key, msg, sig)
                 count += 1
             }
         }
     }
-    // 2. RFC 8032 §7.1
     let rrel = "rfc/rfc8032_ed25519.json"
+    let rdata = text(h, "core/vector-tests/core_cases/vectors/\(rrel)")
     region r {
-        let doc = result
-            .unwrap(std.json.parse(r, text(h, "core/vector-tests/core_cases/vectors/\(rrel)")))
+        let doc = result.unwrap(std.json.parse(r, rdata))
         let cases = result.unwrap(std.json.array_field(doc, "cases"))
         let mut ci = 0u64
         while let Some(row) = std.json.array_get(cases, ci) {
@@ -672,6 +830,7 @@ fn v_ed25519(h: Host, mut out: Bytes) -> u64 waits {
                 OP_ED25519,
                 0u32,
                 int.narrow::[u64, u32](ci),
+                true,
                 core_ok,
                 rrel,
                 key,
@@ -681,39 +840,52 @@ fn v_ed25519(h: Host, mut out: Bytes) -> u64 waits {
             count += 1
         }
     }
-    // 3. NIST ACVP EDDSA-SigVer-1.0
     let vrel = "acvp/EDDSA-SigVer-1.0/prompt.json"
+    let vdata = text(h, "core/vector-tests/core_cases/vectors/\(vrel)")
+    let vexp_data = text(
+        h,
+        "core/vector-tests/core_cases/vectors/acvp/EDDSA-SigVer-1.0/expectedResults.json",
+    )
     region r {
-        let doc = result
-            .unwrap(std.json.parse(r, text(h, "core/vector-tests/core_cases/vectors/\(vrel)")))
+        let doc = result.unwrap(std.json.parse(r, vdata))
+        let exp_doc = result.unwrap(std.json.parse(r, vexp_data))
         let groups = result.unwrap(std.json.array_field(doc, "testGroups"))
+        let exp_groups = result.unwrap(std.json.array_field(exp_doc, "testGroups"))
+        assert(std.json.array_len(groups) == std.json.array_len(exp_groups))
         let mut gi = 0u64
         while let Some(group) = std.json.array_get(groups, gi) {
+            let exp_group = option.unwrap(std.json.array_get(exp_groups, gi))
             gi += 1
+            assert(std.json.u64_field(group, "tgId") == std.json.u64_field(exp_group, "tgId"))
             let curve = result.unwrap(std.json.text_field(group, "curve"))
             let prehash = result.unwrap(std.json.bool_field(group, "preHash"))
             if curve != "ED-25519" || prehash {
                 continue
             }
             let tests = result.unwrap(std.json.array_field(group, "tests"))
+            let exp_tests = result.unwrap(std.json.array_field(exp_group, "tests"))
+            assert(std.json.array_len(tests) == std.json.array_len(exp_tests))
             let mut ti = 0u64
             while let Some(row) = std.json.array_get(tests, ti) {
+                let exp_row = option.unwrap(std.json.array_get(exp_tests, ti))
                 ti += 1
-                let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
+                let id_u64 = result.unwrap(std.json.u64_field(row, "tcId"))
+                assert(std.json.u64_field(exp_row, "tcId") == Ok(id_u64))
+                let id = int.narrow::[u64, u32](id_u64)
+                let expected = result.unwrap(std.json.bool_field(exp_row, "testPassed"))
                 let key = rsa_field(row, "q")
                 let msg = rsa_field(row, "message")
                 let sig = rsa_field(row, "signature")
                 let core_ok = ed25519.verify(key, msg, sig)
-                v_push_case(mut out, OP_ED25519, 0u32, id, core_ok, vrel, key, msg, sig)
+                v_push_case(mut out, OP_ED25519, 0u32, id, expected, core_ok, vrel, key, msg, sig)
                 count += 1
             }
         }
     }
-    // 4. NIST ACVP EDDSA-SigGen-1.0
     let grel = "acvp/EDDSA-SigGen-1.0/internalProjection.json"
+    let gdata = text(h, "core/vector-tests/core_cases/vectors/\(grel)")
     region r {
-        let doc = result
-            .unwrap(std.json.parse(r, text(h, "core/vector-tests/core_cases/vectors/\(grel)")))
+        let doc = result.unwrap(std.json.parse(r, gdata))
         let groups = result.unwrap(std.json.array_field(doc, "testGroups"))
         let mut gi = 0u64
         while let Some(group) = std.json.array_get(groups, gi) {
@@ -732,7 +904,7 @@ fn v_ed25519(h: Host, mut out: Bytes) -> u64 waits {
                 let msg = rsa_field(row, "message")
                 let sig = rsa_field(row, "signature")
                 let core_ok = ed25519.verify(key, msg, sig)
-                v_push_case(mut out, OP_ED25519, 0u32, id, core_ok, grel, key, msg, sig)
+                v_push_case(mut out, OP_ED25519, 0u32, id, true, core_ok, grel, key, msg, sig)
                 count += 1
             }
         }
@@ -761,6 +933,7 @@ fn v_rsa_widths(h: Host, mut out: Bytes) -> u64 waits {
             while let Some(row) = std.json.array_get(tests, ti) {
                 ti += 1
                 let id = int.narrow::[u64, u32](result.unwrap(std.json.u64_field(row, "tcId")))
+                let expected = v_verdict_strict(row, rel, id)
                 let msg = rsa_field(row, "msg")
                 let sig = rsa_field(row, "sig")
                 let core_ok = v_core_rsa(pss, hash_len, n, e, msg, sig)
@@ -773,6 +946,7 @@ fn v_rsa_widths(h: Host, mut out: Bytes) -> u64 waits {
                     },
                     hash_len,
                     id,
+                    expected,
                     core_ok,
                     rel,
                     key_asn,
@@ -808,17 +982,16 @@ fn v_rfc7515_rsa(h: Host, mut out: Bytes) -> u64 waits {
     let msg = clone(string.as_bytes(string.slice(jws, 0, d2)))
     let sig = v_b64url(string.slice(jws, d2 + 1, string.byte_len(jws)))
     let core_ok = v_core_rsa(false, 32u32, n, e, msg, sig)
-    v_push_case(mut out, OP_RSA_PKCS1, 32u32, 1u32, core_ok, rel, key_asn, msg, sig)
+    v_push_case(mut out, OP_RSA_PKCS1, 32u32, 1u32, true, core_ok, rel, key_asn, msg, sig)
     1u64
 }
 
 fn v_rfc6979_and_det_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
     let mut count = 0u64
-    // RFC 6979 Appendix A.2.5 (P-256 / SHA-256)
     let rrel = "rfc/rfc6979_p256_sha256.json"
+    let rdata = text(h, "core/vector-tests/core_cases/vectors/\(rrel)")
     region r {
-        let doc = result
-            .unwrap(std.json.parse(r, text(h, "core/vector-tests/core_cases/vectors/\(rrel)")))
+        let doc = result.unwrap(std.json.parse(r, rdata))
         let qx = v_pad_be(rsa_field(doc, "qx"), 32u64)
         let qy = v_pad_be(rsa_field(doc, "qy"), 32u64)
         let mut key: Bytes = [4u8]
@@ -840,6 +1013,7 @@ fn v_rfc6979_and_det_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                 OP_P256_DER,
                 32u32,
                 id,
+                true,
                 p256.verify_der(key, msg, der),
                 rrel,
                 key,
@@ -851,6 +1025,7 @@ fn v_rfc6979_and_det_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                 OP_P256_P1363,
                 32u32,
                 id,
+                true,
                 p256.verify(key, msg, p1363),
                 rrel,
                 key,
@@ -860,11 +1035,10 @@ fn v_rfc6979_and_det_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
             count += 2
         }
     }
-    // NIST ACVP DetECDSA-SigGen-FIPS186-5 (P-256 / SHA-256)
     let drel = "acvp/DetECDSA-SigGen-FIPS186-5/internalProjection-p256-sha256.json"
+    let ddata = text(h, "core/vector-tests/core_cases/vectors/\(drel)")
     region r {
-        let doc = result
-            .unwrap(std.json.parse(r, text(h, "core/vector-tests/core_cases/vectors/\(drel)")))
+        let doc = result.unwrap(std.json.parse(r, ddata))
         let groups = result.unwrap(std.json.array_field(doc, "testGroups"))
         let mut gi = 0u64
         while let Some(group) = std.json.array_get(groups, gi) {
@@ -890,6 +1064,7 @@ fn v_rfc6979_and_det_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                     OP_P256_DER,
                     32u32,
                     id,
+                    true,
                     p256.verify_der(key, msg, der),
                     drel,
                     key,
@@ -901,6 +1076,7 @@ fn v_rfc6979_and_det_ecdsa(h: Host, mut out: Bytes) -> u64 waits {
                     OP_P256_P1363,
                     32u32,
                     id,
+                    true,
                     p256.verify(key, msg, p1363),
                     drel,
                     key,

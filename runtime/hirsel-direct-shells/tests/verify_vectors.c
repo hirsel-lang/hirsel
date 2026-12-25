@@ -24,7 +24,7 @@ extern Word hirsel_core_p256_verify(const void *key, const void *msg, Word len, 
 extern Word hirsel_core_ed_verify(const void *key, const void *msg, Word len, const void *sig);
 
 enum {
-    MAGIC = 0x56455231u,
+    MAGIC = 0x56455232u,
     OP_RSA_PKCS1 = 1u,
     OP_RSA_PSS = 2u,
     OP_P256_DER = 3u,
@@ -39,6 +39,7 @@ typedef struct {
     uint32_t op;
     uint32_t hash_len;
     uint32_t tc_id;
+    uint32_t expected;
     uint32_t core_ok;
     uint32_t name_len;
     uint32_t key_len;
@@ -97,6 +98,9 @@ int main(int argc, char **argv) {
 
     uint64_t counts[8] = {0};
     uint64_t big_p256_extra = 0;
+    uint64_t expected_valid = 0;
+    uint64_t expected_invalid = 0;
+    uint64_t ground_truth_mismatches = 0;
     uint64_t disagreements = 0;
     uint64_t internal_mismatches = 0;
     unsigned policy_2047_seen = 0;
@@ -104,6 +108,12 @@ int main(int argc, char **argv) {
     Header h;
     while (fread(&h, sizeof h, 1, f) == 1) {
         assert(h.magic == MAGIC);
+        assert(h.expected <= 1u && h.core_ok <= 1u);
+        if (h.expected) {
+            expected_valid++;
+        } else {
+            expected_invalid++;
+        }
         unsigned char *name = grow(&name_buf, &name_cap, (size_t)h.name_len + 1);
         unsigned char *key = grow(&key_buf, &key_cap, h.key_len);
         unsigned char *msg = grow(&msg_buf, &msg_cap, h.msg_len);
@@ -260,17 +270,29 @@ int main(int argc, char **argv) {
             && ((h.op == OP_RSA_PKCS1 && h.tc_id == 1u)
                 || (h.op == OP_RSA_PSS && h.tc_id == 3u))) {
             unsigned bit = (h.tc_id == 1u) ? 1u : 2u;
-            if (h.core_ok != 1u || bare_ok != 0) {
-                fprintf(stderr, "POLICY MISMATCH file=%s tcId=%u verifier=%s core=%u bare=%lu (expected core=1 bare=0)\n",
-                        (char *)name, h.tc_id, vname, h.core_ok, (unsigned long)bare_ok);
+            if (h.expected != 1u || h.core_ok != 1u || bare_ok != 0) {
+                fprintf(stderr, "POLICY MISMATCH file=%s tcId=%u verifier=%s expected=%u core=%u bare=%lu (expected 1/1/0)\n",
+                        (char *)name, h.tc_id, vname, h.expected, h.core_ok, (unsigned long)bare_ok);
                 disagreements++;
             } else {
                 policy_2047_seen |= bit;
             }
-        } else if (bare_ok != (Word)h.core_ok) {
-            fprintf(stderr, "DISAGREE file=%s tcId=%u verifier=%s core=%u bare=%lu\n",
-                    (char *)name, h.tc_id, vname, h.core_ok, (unsigned long)bare_ok);
-            disagreements++;
+        } else {
+            if (h.core_ok != h.expected) {
+                fprintf(stderr, "GROUND TRUTH MISMATCH (core) file=%s tcId=%u verifier=%s expected=%u core=%u\n",
+                        (char *)name, h.tc_id, vname, h.expected, h.core_ok);
+                ground_truth_mismatches++;
+            }
+            if (bare_ok != (Word)h.expected) {
+                fprintf(stderr, "GROUND TRUTH MISMATCH (bare) file=%s tcId=%u verifier=%s expected=%u bare=%lu\n",
+                        (char *)name, h.tc_id, vname, h.expected, (unsigned long)bare_ok);
+                ground_truth_mismatches++;
+            }
+            if (bare_ok != (Word)h.core_ok) {
+                fprintf(stderr, "DISAGREE file=%s tcId=%u verifier=%s core=%u bare=%lu\n",
+                        (char *)name, h.tc_id, vname, h.core_ok, (unsigned long)bare_ok);
+                disagreements++;
+            }
         }
     }
 
@@ -280,6 +302,12 @@ int main(int argc, char **argv) {
     free(key_buf);
     free(msg_buf);
     free(sig_buf);
+
+    if (expected_valid == 0 || expected_invalid == 0) {
+        fprintf(stderr, "DEGENERATE ground truth counts valid=%llu invalid=%llu\n",
+                (unsigned long long)expected_valid, (unsigned long long)expected_invalid);
+        ground_truth_mismatches++;
+    }
 
     if (policy_2047_seen != 3u) {
         fprintf(stderr, "MISSING documented 2047-bit policy cases (mask=%u, expected=3)\n", policy_2047_seen);
@@ -295,8 +323,11 @@ int main(int argc, char **argv) {
     printf("  p384_der:          %llu\n", (unsigned long long)counts[OP_P384_DER]);
     printf("  p384_p1363:        %llu\n", (unsigned long long)counts[OP_P384_P1363]);
     printf("  ed_verify:         %llu\n", (unsigned long long)counts[OP_ED25519]);
+    printf("  ground_truth valid=%llu invalid=%llu mismatches=%llu\n",
+           (unsigned long long)expected_valid, (unsigned long long)expected_invalid,
+           (unsigned long long)ground_truth_mismatches);
     printf("  policy_2047_asserted=2 disagreements=%llu internal_mismatches=%llu\n",
            (unsigned long long)disagreements, (unsigned long long)internal_mismatches);
 
-    return (disagreements == 0 && internal_mismatches == 0) ? 0 : 1;
+    return (disagreements == 0 && internal_mismatches == 0 && ground_truth_mismatches == 0) ? 0 : 1;
 }

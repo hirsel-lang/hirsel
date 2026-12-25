@@ -1,4 +1,4 @@
-struct DirectContext {
+struct Context {
     payer: u64,
     scratch: u64,
     step_window: u64,
@@ -45,7 +45,7 @@ struct DirectContext {
     fast_scratch: u64,
     sweep: Inline[u64, 6],
     test_run: u64,
-    step_observer: u64,
+    reserved_480: u64,
     step_tail: u64,
     foreign: Inline[u64, 3],
     unit_root: u64,
