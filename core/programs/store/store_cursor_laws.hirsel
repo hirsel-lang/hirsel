@@ -132,6 +132,251 @@ fn test_scan_cursor_parity(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Error] 
     scan_no_per_row_reseek(mut db, t)
 }
 
+fn push_width_row(mut rows: List[page_layout.Row], take key: Bytes, seq: u64, val_len: u64) {
+    let mut val: Bytes = list.with_capacity(val_len)
+    list.put_word_le(mut val, seq)
+    if val_len > 8 {
+        list.fill(mut val, val_len - 8, int.truncate(seq & 255u64))
+    }
+    let charge = txn.entry(key, val)
+    list.push(mut rows, page_layout.Row(key: take key, value: take val, charge: charge))
+}
+
+fn prefixed_key(group: u8, tag: u8, tail: Bytes) -> Bytes {
+    let mut key: Bytes = list.with_capacity(6 + list.len(tail))
+    list.push(mut key, tag)
+    list.push(mut key, group)
+    list.append(mut key, b"\xaa\xbb\xcc\xdd")
+    list.append(mut key, tail)
+    take key
+}
+
+fn append_width_group(mut rows: List[page_layout.Row], mut seq: u64, tag: u8, group: u8) {
+    // 0-byte suffix, 1-byte (same width), 2-byte (same width), >=3-byte (same width),
+    // shrink back to 1-byte (same width), grow to 2-byte (same width).
+    let tails: List[
+        Bytes,
+    ] = [
+        b"",
+        b"\x01",
+        b"\x02",
+        b"\x03",
+        b"\x03\x00",
+        b"\x03\x01",
+        b"\x03\xff",
+        b"\x04\x00\x01",
+        b"\x04\x00\x02",
+        b"\x04\x00\x02\x01\x02",
+        b"\x05",
+        b"\x06",
+        b"\x06\x10",
+        b"\x06\x20",
+    ]
+    for tail in tails {
+        push_width_row(mut rows, prefixed_key(group, tag, tail), seq, 480)
+        seq += 1
+    }
+}
+
+fn verify_page_cursor_order(
+    root: Arc[page_layout.Page],
+    rows: List[page_layout.Row],
+    reverse: bool,
+) {
+    let total = list.len(rows)
+    let mut cursor = page_layout.cursor_open(root, None, true, reverse)
+    let mut seen = 0u64
+    loop forever {
+        let matched = page_layout.cursor_read(
+            mut cursor,
+            scoped fn(k: Bytes, v: Bytes) -> bool {
+                if seen >= total {
+                    return false
+                }
+                let idx = if reverse {
+                    total - 1 - seen
+                } else {
+                    seen
+                }
+                k == rows[idx].key && v == rows[idx].value
+            },
+        )
+        match matched {
+            Some(true) => {
+                seen += 1
+            },
+            Some(
+                false,
+            ) => fail("cursor_read must preserve exact key and value across width changes"),
+            None => break,
+        }
+    }
+    if seen != total {
+        fail("cursor_read must visit every row in both forward and reverse directions")
+    }
+}
+
+@test
+fn test_cursor_short_suffix_widths(c: Clock) -> Result[(), Error] waits {
+    // 1. Standalone single-row leaf (forward and reverse).
+    let mut single_rows: List[page_layout.Row] = list.with_capacity(1)
+    push_width_row(mut single_rows, clone(b"singleton-key"), 0, 32)
+    let mut stamp = 1u64
+    let Ok(
+        Some(single_root),
+    ) = page_layout.bulk(single_rows, page_layout.Collection, 1024, mut stamp) else {
+        fail("single-row bulk tree must build")
+    }
+    for reverse in [false, true] {
+        verify_page_cursor_order(single_root, single_rows, reverse)
+    }
+
+    // 2. Multi-leaf tree combining:
+    //    - prefix == 0 keys
+    //    - multi-row prefixed leaves with 0-, 1-, 2-, 3-, and 5-byte suffixes and width transitions
+    //    - embedded single-row leaves (2500-byte keys exceed half of TARGET=4096)
+    //    - trailing prefixed leaves after the single-row leaves
+    let mut rows: List[page_layout.Row] = list.with_capacity(400)
+    let mut seq = 1u64
+    let unprefixed: List[Bytes] = [b"\x01a", b"\x01b", b"\x02c", b"\x02cd", b"\x03def"]
+    for k in unprefixed {
+        push_width_row(mut rows, clone(k), seq, 64)
+        seq += 1
+    }
+    for g in 0u64 .. 8 {
+        append_width_group(mut rows, mut seq, 0x10u8, int.truncate(g))
+    }
+    for b in 0u64 .. 20 {
+        let mut tail: Bytes = list.with_capacity(1)
+        list.push(mut tail, int.truncate(b))
+        push_width_row(mut rows, prefixed_key(0u8, 0x15u8, tail), seq, 480)
+        seq += 1
+    }
+    for b in 0u64 .. 20 {
+        let mut tail: Bytes = list.with_capacity(2)
+        list.push(mut tail, int.truncate(b / 8))
+        list.push(mut tail, int.truncate((b % 8) * 17))
+        push_width_row(mut rows, prefixed_key(0u8, 0x16u8, tail), seq, 480)
+        seq += 1
+    }
+    for s in 0u64 .. 3 {
+        let mut wide: Bytes = list.with_capacity(2500)
+        list.push(mut wide, 0x20u8)
+        list.push(mut wide, int.truncate(s))
+        list.fill(mut wide, 2498, 0x5au8)
+        push_width_row(mut rows, take wide, seq, 160)
+        seq += 1
+    }
+    for g in 0u64 .. 4 {
+        append_width_group(mut rows, mut seq, 0x30u8, int.truncate(g))
+    }
+
+    let Ok(Some(root)) = page_layout.bulk(rows, page_layout.Collection, 1024, mut stamp) else {
+        fail("multi-leaf changing-width bulk tree must build")
+    }
+    if page_layout.level(page_layout.image_of(root)) == 0 {
+        fail("fixture must span multiple leaves")
+    }
+    for reverse in [false, true] {
+        verify_page_cursor_order(root, rows, reverse)
+    }
+
+    // Bounded mid-leaf start/stop across leaf boundaries in both directions.
+    let lo_idx = 23u64
+    let hi_idx = list.len(rows) - 19
+    for reverse in [false, true] {
+        let start = if reverse {
+            Some(clone(rows[hi_idx].key))
+        } else {
+            Some(clone(rows[lo_idx].key))
+        }
+        let stop = if reverse {
+            Some(clone(rows[lo_idx].key))
+        } else {
+            Some(clone(rows[hi_idx].key))
+        }
+        let mut cursor = page_layout.cursor_open_bounded(root, start, !reverse, reverse, take stop)
+        let mut seen = 0u64
+        let expected_count = hi_idx - lo_idx
+        loop forever {
+            let matched = page_layout.cursor_read(
+                mut cursor,
+                scoped fn(k: Bytes, v: Bytes) -> bool {
+                    if seen >= expected_count {
+                        return false
+                    }
+                    let idx = if reverse {
+                        hi_idx - 1 - seen
+                    } else {
+                        lo_idx + seen
+                    }
+                    k == rows[idx].key && v == rows[idx].value
+                },
+            )
+            match matched {
+                Some(true) => {
+                    seen += 1
+                },
+                Some(
+                    false,
+                ) => fail("bounded cursor_read must match model across leaves and widths"),
+                None => break,
+            }
+        }
+        if seen != expected_count {
+            fail("bounded cursor_read must return exact range count")
+        }
+    }
+
+    // 3. End-to-end Table[Bytes, u64] scan & scan_reverse over changing-width keys across leaves.
+    let mut db = test_db(c, 1073741824)
+    let _ = law_table(mut db, "width-bytes", std.codec.key_bytes(), std.codec.of_u64())?
+    let t = table(mut db, "width-bytes", std.codec.key_bytes(), std.codec.of_u64())?
+    let mut table_rows: List[page_layout.Row] = list.with_capacity(list.len(rows))
+    let mut expected_pairs: List[(Bytes, u64)] = list.with_capacity(list.len(rows))
+    for i in 0 .. list.len(rows) {
+        let mut encoded_key: Bytes = list.new()
+        std.codec.encode_key(t.key, mut encoded_key, rows[i].key)
+        let mut raw_val: Bytes = list.with_capacity(10)
+        list.put_word_le(mut raw_val, t.readers.current)
+        list.put_word_le(mut raw_val, i + 1)
+        let charge = txn.entry(encoded_key, raw_val)
+        list.push(
+            mut table_rows,
+            page_layout.Row(key: take encoded_key, value: take raw_val, charge: charge),
+        )
+        list.push(mut expected_pairs, (clone(rows[i].key), i + 1))
+    }
+    install_cursor_law_rows(mut db, t.id, table_rows)?
+    let snap = snapshot(db)
+    let r = law_reader(snap)
+    for reverse in [false, true] {
+        let mut iter = if reverse {
+            scan_reverse(r, snap, t, Unbounded, Unbounded)?
+        } else {
+            scan(r, snap, t, Unbounded, Unbounded)?
+        }
+        let n = list.len(expected_pairs)
+        for j in 0 .. n {
+            let idx = if reverse {
+                n - 1 - j
+            } else {
+                j
+            }
+            let Some((k, v)) = next(r, mut iter)? else {
+                fail("Table[Bytes, u64] scan ended early")
+            }
+            if k != expected_pairs[idx].0 || v != expected_pairs[idx].1 {
+                fail("Table[Bytes, u64] scan must match changing-width keys in both directions")
+            }
+        }
+        if next(r, mut iter)? != None {
+            fail("Table[Bytes, u64] scan must exhaust cleanly")
+        }
+    }
+    Ok(())
+}
+
 @test
 fn test_scoped_leaf_visitor(c: Clock) -> Result[(), Error] waits {
     let mut db = test_db(c, 1073741824)
