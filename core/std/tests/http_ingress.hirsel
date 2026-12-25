@@ -305,7 +305,6 @@ fn accept_exhausted_backs_off_and_keeps_serving(tasks: Tasks) waits {
 }
 
 type ReadSlotConnState: send {
-    tasks: Tasks,
     clock: Clock,
     expired_got_none: Sender[bool],
     got_permit: Sender[()],
@@ -352,7 +351,6 @@ fn serve_read_slot_race(take server: ReadSlotRaceServer) waits {
             let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1)
             let _ = channel.try_send(gates_tx, take tx)
             ReadSlotConnState(
-                tasks,
                 clock,
                 expired_got_none: channel.sender(expired_tx),
                 got_permit: channel.sender(got_tx),
@@ -371,7 +369,7 @@ fn race_expire_handler(
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     // Acquire the sole read slot and hold it past handler_deadline so handler
     // cancellation must unwind ReadPermit and free reads_max without stranding it.
-    let Some(take permit) = std.http.read_slot(body, state.tasks) else {
+    let Some(take permit) = std.http.read_slot(body) else {
         let _ = channel.send(state.expired_got_none, false)
         return std.http.empty_reply(503, true)
     }
@@ -385,9 +383,9 @@ fn race_acquire_handler(
     _req: std.http.Request,
     _region: Region,
     mut body: std.http.Responder,
-    state: ReadSlotConnState,
+    _state: ReadSlotConnState,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some(take permit) = std.http.read_slot(body, state.tasks) else {
+    let Some(take permit) = std.http.read_slot(body) else {
         return std.http.empty_reply(503, false)
     }
     let mut reply = std.http.response(204, list.new(), false)?
@@ -401,7 +399,7 @@ fn race_drop_permit_handler(
     mut body: std.http.Responder,
     state: ReadSlotConnState,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let Some(take permit) = std.http.read_slot(body, state.tasks) else {
+    let Some(take permit) = std.http.read_slot(body) else {
         return std.http.empty_reply(503, false)
     }
     let _ = channel.send(state.got_permit, ())
@@ -409,6 +407,24 @@ fn race_drop_permit_handler(
     // Drop the permit directly while the shared inbox is full (1/1).
     drop(take permit)
     std.http.empty_reply(204, false)
+}
+
+fn race_late_handler(
+    req: std.http.Request,
+    _region: Region,
+    mut body: std.http.Responder,
+    state: ReadSlotConnState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let deadline = std.http.handler_deadline(req)
+    let _ = channel.send(state.got_permit, ())
+    host.sleep_until(state.clock, deadline)
+    let got = option.is_some(std.http.read_slot(body))
+    let _ = channel.send(state.expired_got_none, got)
+    if got {
+        std.http.empty_reply(204, false)
+    } else {
+        std.http.empty_reply(503, false)
+    }
 }
 
 fn race_fill_inbox_handler(
@@ -420,7 +436,7 @@ fn race_fill_inbox_handler(
     let _ = channel.receive(state.gate)
     // Enqueues ReadSlot into the 1-slot shared inbox, filling it before
     // race_drop_permit_handler runs ReadPermit::drop.
-    let permit = std.http.read_slot(body, state.tasks)
+    let permit = std.http.read_slot(body)
     drop(take permit)
     std.http.empty_reply(204, true)
 }
@@ -488,6 +504,7 @@ fn start_race_server(
         "/fill",
         std.router.raw(race_fill_inbox_handler),
     ))
+    result.unwrap(std.router.add(mut builder, "GET", "/late", std.router.raw(race_late_handler)))
     let mut cfg = ingress_config()
     cfg.reads_max = 1
     cfg.inbox_cap = inbox_cap
@@ -616,6 +633,61 @@ fn read_permit_drop_with_full_inbox_frees_slot_and_keeps_alive(tasks: Tasks) wai
     assert(first == 204)
     assert(filler == 204)
     assert(second == 204)
+}
+
+@test
+fn read_slot_deadline_refusal_and_permit_reuse(tasks: Tasks) waits {
+    let (c, take clock_hand) = provide.clock(1000u64, 0u64)
+    let mut hand = take clock_hand
+    let (n, port) = provide.net(bytes 65536)
+    let net_task = task.spawn(tasks, bytes 4194304, take port, c, tasks, n, sim_net_worker)
+    let (
+        take server,
+        addr,
+        take late_rx,
+        take ready_rx,
+        take gates_rx,
+        take halt,
+    ) = start_race_server(n, c, tasks, 1, 20)
+    let (take r1, take w1) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in1 = take r1
+    let mut out1 = take w1
+    let _gate1 = result.unwrap(channel.receive(gates_rx))
+    let (take r2, take w2) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in2 = take r2
+    let mut out2 = take w2
+    let _gate2 = result.unwrap(channel.receive(gates_rx))
+    result.unwrap(std.net.send_all(mut out1, b"GET /late HTTP/1.1\r\nHost: a\r\n\r\n", b"", Never))
+    result.unwrap(channel.receive(ready_rx))
+    result
+        .unwrap(std.net.send_all(mut out2, b"GET /acquire HTTP/1.1\r\nHost: a\r\n\r\n", b"", Never))
+    assert(read_status(mut in2, Never) == 204)
+    let Some(at) = clock.idle(mut hand) else {
+        fail("unexpected result")
+    }
+    clock.advance_to(mut hand, at)
+    assert(read_status(mut in1, Never) == 503)
+    let late_granted = match channel.try_receive(late_rx) {
+        Ok(got) => got,
+        Error(_) => false,
+    }
+    assert(!late_granted)
+    result
+        .unwrap(std.net.send_all(mut out2, b"GET /acquire HTTP/1.1\r\nHost: a\r\n\r\n", b"", Never))
+    let reused_first = read_status(mut in2, Never)
+    result
+        .unwrap(std.net.send_all(
+        mut out2,
+        b"GET /acquire HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        b"",
+        Never,
+    ))
+    let reused_second = read_status(mut in2, Never)
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    result.unwrap(task.join(take server))
+    let _ = std.task.cancel_join(take net_task)
+    assert(reused_first == 204)
+    assert(reused_second == 204)
 }
 
 fn slow_handler_route(

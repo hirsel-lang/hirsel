@@ -342,6 +342,14 @@ occurs before the writer appends any part of that field.
 `empty_reply(status, close)` returns an empty final response wrapped as a handler
 outcome, with the same status validation and connection-close policy.
 
+`read_slot(responder)` requests one of the server's `reads_max` slots under the
+handler deadline and any active stop deadline, returning `Some(ReadPermit)` or
+`None` when refused or expired. `hold_read(mut response, take permit, take mark)`
+attaches the permit and an optional completion mark to a response until its
+write settles, and `read_done(take permit)` releases it early. Dropping a
+`ReadPermit` releases the slot once over the server's dedicated completion
+channel.
+
 `send_credit(take sender)` wraps one Front admission credit. The Front owns a
 dedicated bounded return channel and clones only its `Sender` for each grant.
 `hold_send_credit(mut response, take credit)` attaches the credit to an
