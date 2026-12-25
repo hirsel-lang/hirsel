@@ -19,6 +19,8 @@ const RUN_DATA: u64 = 0x20000
 
 const RUN_STACK: u64 = 0x80000
 
+const RUN_CODE: u64 = 0x800000
+
 fn ar_new() -> ArmRun {
     let mut x: List[u64] = []
     list.fill(mut x, 32, 0)
@@ -89,10 +91,21 @@ fn ar_add(mut m: ArmRun, a: u64, b: u64, subtract: bool, flags: bool, wide: bool
     sum
 }
 
-fn ar_transfer(mut m: ArmRun, vector: bool, load: bool, r: u64, at: u64, size: u64) {
+fn ar_load_mem(m: ArmRun, code: Bytes, at: u64, size: u64) -> u64 {
+    if at >= RUN_CODE && at + size <= RUN_CODE + list.len(code) {
+        let mut out = 0u64
+        for k in 0u64 .. size {
+            out = out | int.widen(code[at - RUN_CODE + k]) << (8 * k)
+        }
+        return out
+    }
+    ar_load(m, at, size)
+}
+
+fn ar_transfer(mut m: ArmRun, code: Bytes, vector: bool, load: bool, r: u64, at: u64, size: u64) {
     if !vector {
         if load {
-            ar_set(mut m, r, true, ar_load(m, at, size))
+            ar_set(mut m, r, true, ar_load_mem(m, code, at, size))
         } else {
             ar_store(mut m, at, size, ar_get(m, r, true))
         }
@@ -101,7 +114,7 @@ fn ar_transfer(mut m: ArmRun, vector: bool, load: bool, r: u64, at: u64, size: u
     for k in 0u64 .. 4 {
         if load {
             m.v[4 * r + k] = if 4 * k < size {
-                int.truncate(ar_load(m, at + 4 * k, 4))
+                int.truncate(ar_load_mem(m, code, at + 4 * k, 4))
             } else {
                 0
             }
@@ -111,9 +124,32 @@ fn ar_transfer(mut m: ArmRun, vector: bool, load: bool, r: u64, at: u64, size: u
     }
 }
 
-fn ar_memory(mut m: ArmRun, w: u32) {
+fn ar_memory(mut m: ArmRun, code: Bytes, w: u32) {
+    if w & 0xBF000000 == 0x0C000000 {
+        let load = rw_field(w, 22, 1) == 1
+        let post = rw_field(w, 23, 1) == 1
+        let opcode = rw_field(w, 12, 4)
+        let count: u64 = if opcode == 2 {
+            4
+        } else {
+            assert(opcode == 7)
+            1
+        }
+        let base = rw_field(w, 5, 5)
+        let rt = rw_field(w, 0, 5)
+        let at = m.x[base]
+        for i in 0u64 .. count {
+            ar_transfer(mut m, code, true, load, (rt + i) % 32, at + 16 * i, 16)
+        }
+        if post {
+            assert(rw_field(w, 16, 5) == 31)
+            m.x[base] = at + 16 * count
+        }
+        return
+    }
     let pair = w & 0x3A000000 == 0x28000000
     let scaled = w & 0x3B000000 == 0x39000000
+    let reg_off = w & 0x3B200C00 == 0x38200800
     let vector = rw_field(w, 26, 1) == 1
     let top = rw_field(w, 30, 2)
     let base = rw_field(w, 5, 5)
@@ -123,6 +159,8 @@ fn ar_memory(mut m: ArmRun, w: u32) {
     } else if pair {
         assert(top == 0 || top == 2)
         4u64 << (top / 2)
+    } else if vector && rw_field(w, 23, 1) == 1 {
+        16u64
     } else {
         assert(rw_field(w, 23, 1) == 0)
         1u64 << top
@@ -132,6 +170,14 @@ fn ar_memory(mut m: ArmRun, w: u32) {
         (rw_offset(m.x[base], rw_field(w, 15, 7), 7, size), rw_field(w, 23, 2))
     } else if scaled {
         (m.x[base] + rw_field(w, 10, 12) * size, 0u64)
+    } else if reg_off {
+        let rm = rw_field(w, 16, 5)
+        let s = if rw_field(w, 12, 1) == 1 {
+            top
+        } else {
+            0u64
+        }
+        (m.x[base] + (ar_get(m, rm, true) << s), 0u64)
     } else {
         (rw_offset(m.x[base], rw_field(w, 12, 9), 9, 1), rw_field(w, 10, 2))
     }
@@ -140,9 +186,9 @@ fn ar_memory(mut m: ArmRun, w: u32) {
     } else {
         moved
     }
-    ar_transfer(mut m, vector, load, rw_field(w, 0, 5), at, size)
+    ar_transfer(mut m, code, vector, load, rw_field(w, 0, 5), at, size)
     if pair {
-        ar_transfer(mut m, vector, load, rw_field(w, 10, 5), at + size, size)
+        ar_transfer(mut m, code, vector, load, rw_field(w, 10, 5), at + size, size)
     }
     if mode == 1 || mode == 3 {
         m.x[base] = moved
@@ -153,14 +199,98 @@ fn ar_lanes(m: ArmRun, r: u64) -> List[u32] {
     clone(list.slice(m.v, 4 * r, 4 * r + 4))
 }
 
+fn ar_d64(lanes: List[u32], idx: u64) -> u64 {
+    int.widen(lanes[2 * idx]) | (int.widen(lanes[2 * idx + 1]) << 32)
+}
+
+fn ar_pack_d64(lo: u64, hi: u64) -> List[u32] {
+    [int.truncate(lo), int.truncate(lo >> 32), int.truncate(hi), int.truncate(hi >> 32)]
+}
+
+fn ar_rotr32(x: u32, by: u32) -> u32 {
+    int.rotate_left(x, 32 - by)
+}
+
+fn ar_rotr64(x: u64, by: u32) -> u64 {
+    int.rotate_left(x, 64 - by)
+}
+
+fn ar_clmul64(a: u64, b: u64) -> (u64, u64) {
+    let mut lo = 0u64
+    let mut hi = 0u64
+    for i in 0u64 .. 64 {
+        if (b >> i) & 1 != 0 {
+            lo = lo ^ (a << i)
+            if i != 0 {
+                hi = hi ^ (a >> (64 - i))
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn ar_sha256_rounds(x_in: List[u32], y_in: List[u32], wk: List[u32], part1: bool) -> List[u32] {
+    let mut x = clone(x_in)
+    let mut y = clone(y_in)
+    for i in 0u64 .. 4 {
+        let ch = (y[0] & y[1]) ^ ((y[0] ^ 0xFFFFFFFF) & y[2])
+        let maj = (x[0] & x[1]) ^ (x[0] & x[2]) ^ (x[1] & x[2])
+        let s1 = ar_rotr32(y[0], 6) ^ ar_rotr32(y[0], 11) ^ ar_rotr32(y[0], 25)
+        let s0 = ar_rotr32(x[0], 2) ^ ar_rotr32(x[0], 13) ^ ar_rotr32(x[0], 22)
+        let t = int.wrapping_add(int.wrapping_add(y[3], s1), int.wrapping_add(ch, wk[i]))
+        let ne = int.wrapping_add(x[3], t)
+        let na = int.wrapping_add(t, int.wrapping_add(s0, maj))
+        y = [ne, y[0], y[1], y[2]]
+        x = [na, x[0], x[1], x[2]]
+    }
+    if part1 {
+        x
+    } else {
+        y
+    }
+}
+
+fn ar_sha256_sig1(x: u32) -> u32 {
+    ar_rotr32(x, 17) ^ ar_rotr32(x, 19) ^ (x >> 10)
+}
+
+fn ar_sha512_sig0(x: u64) -> u64 {
+    ar_rotr64(x, 1) ^ ar_rotr64(x, 8) ^ (x >> 7)
+}
+
+fn ar_sha512_sig1(x: u64) -> u64 {
+    ar_rotr64(x, 19) ^ ar_rotr64(x, 61) ^ (x >> 6)
+}
+
+fn ar_sha512_big0(x: u64) -> u64 {
+    ar_rotr64(x, 28) ^ ar_rotr64(x, 34) ^ ar_rotr64(x, 39)
+}
+
+fn ar_sha512_big1(x: u64) -> u64 {
+    ar_rotr64(x, 14) ^ ar_rotr64(x, 18) ^ ar_rotr64(x, 41)
+}
+
 // One vector word, false for a word outside the ones modelled.
 fn ar_vector(mut m: ArmRun, w: u32) -> bool {
     let rd = rw_field(w, 0, 5)
+    let rn = rw_field(w, 5, 5)
+    let two = w & 0xFFFFFC00
+    if two == 0x9E670000 {
+        let v = ar_get(m, rn, true)
+        let out = ar_pack_d64(v, 0)
+        for i in 0u64 .. 4 {
+            m.v[4 * rd + i] = out[i]
+        }
+        return true
+    }
+    if two == 0x9E660000 {
+        ar_set(mut m, rd, true, ar_d64(ar_lanes(m, rn), 0))
+        return true
+    }
     let d = ar_lanes(m, rd)
-    let n = ar_lanes(m, rw_field(w, 5, 5))
+    let n = ar_lanes(m, rn)
     let k = ar_lanes(m, rw_field(w, 16, 5))
     let three = w & 0xFFE0FC00
-    let two = w & 0xFFFFFC00
     let out: List[u32] = if three == 0x5E000000 || three == 0x5E001000 || three == 0x5E002000 {
         // SHA1C, SHA1P and SHA1M: four rounds on a..d with e in the low lane of Vn.
         m.hashed += 1
@@ -206,6 +336,108 @@ fn ar_vector(mut m: ArmRun, w: u32) -> bool {
             int.rotate_left(d[2] ^ n[3], 1),
             int.rotate_left(d[3], 1) ^ int.rotate_left(first, 2),
         ]
+    } else if three == 0x5E004000 {
+        // SHA256H
+        m.hashed += 1
+        ar_sha256_rounds(d, n, k, true)
+    } else if three == 0x5E005000 {
+        // SHA256H2
+        m.hashed += 1
+        ar_sha256_rounds(n, d, k, false)
+    } else if two == 0x5E282800 {
+        // SHA256SU0
+        m.hashed += 1
+        let t: List[u32] = [d[1], d[2], d[3], n[0]]
+        [
+            int.wrapping_add(d[0], ar_rotr32(t[0], 7) ^ ar_rotr32(t[0], 18) ^ (t[0] >> 3)),
+            int.wrapping_add(d[1], ar_rotr32(t[1], 7) ^ ar_rotr32(t[1], 18) ^ (t[1] >> 3)),
+            int.wrapping_add(d[2], ar_rotr32(t[2], 7) ^ ar_rotr32(t[2], 18) ^ (t[2] >> 3)),
+            int.wrapping_add(d[3], ar_rotr32(t[3], 7) ^ ar_rotr32(t[3], 18) ^ (t[3] >> 3)),
+        ]
+    } else if three == 0x5E006000 {
+        // SHA256SU1
+        m.hashed += 1
+        let r0 = int.wrapping_add(int.wrapping_add(d[0], n[1]), ar_sha256_sig1(k[2]))
+        let r1 = int.wrapping_add(int.wrapping_add(d[1], n[2]), ar_sha256_sig1(k[3]))
+        let r2 = int.wrapping_add(int.wrapping_add(d[2], n[3]), ar_sha256_sig1(r0))
+        let r3 = int.wrapping_add(int.wrapping_add(d[3], k[0]), ar_sha256_sig1(r1))
+        [r0, r1, r2, r3]
+    } else if three == 0xCE608000 {
+        // SHA512H
+        m.hashed += 1
+        let d0 = ar_d64(d, 0)
+        let d1 = ar_d64(d, 1)
+        let n0 = ar_d64(n, 0)
+        let n1 = ar_d64(n, 1)
+        let m0 = ar_d64(k, 0)
+        let m1 = ar_d64(k, 1)
+        let ch1 = (m1 & n0) ^ ((m1 ^ 0xFFFFFFFFFFFFFFFF) & n1)
+        let v1 = int.wrapping_add(int.wrapping_add(ch1, ar_sha512_big1(m1)), d1)
+        let en = int.wrapping_add(v1, m0)
+        let ch0 = (en & m1) ^ ((en ^ 0xFFFFFFFFFFFFFFFF) & n0)
+        let v0 = int.wrapping_add(int.wrapping_add(ch0, ar_sha512_big1(en)), d0)
+        ar_pack_d64(v0, v1)
+    } else if three == 0xCE608400 {
+        // SHA512H2
+        m.hashed += 1
+        let d0 = ar_d64(d, 0)
+        let d1 = ar_d64(d, 1)
+        let n0 = ar_d64(n, 0)
+        let m0 = ar_d64(k, 0)
+        let m1 = ar_d64(k, 1)
+        let maj1 = (m0 & m1) ^ (m0 & n0) ^ (m1 & n0)
+        let v1 = int.wrapping_add(int.wrapping_add(maj1, ar_sha512_big0(m0)), d1)
+        let maj0 = (v1 & m0) ^ (v1 & m1) ^ (m0 & m1)
+        let v0 = int.wrapping_add(int.wrapping_add(maj0, ar_sha512_big0(v1)), d0)
+        ar_pack_d64(v0, v1)
+    } else if two == 0xCEC08000 {
+        // SHA512SU0
+        m.hashed += 1
+        let d0 = ar_d64(d, 0)
+        let d1 = ar_d64(d, 1)
+        let n0 = ar_d64(n, 0)
+        ar_pack_d64(
+            int.wrapping_add(d0, ar_sha512_sig0(d1)),
+            int.wrapping_add(d1, ar_sha512_sig0(n0)),
+        )
+    } else if three == 0xCE608800 {
+        // SHA512SU1
+        m.hashed += 1
+        let d0 = ar_d64(d, 0)
+        let d1 = ar_d64(d, 1)
+        let n0 = ar_d64(n, 0)
+        let n1 = ar_d64(n, 1)
+        let m0 = ar_d64(k, 0)
+        let m1 = ar_d64(k, 1)
+        ar_pack_d64(
+            int.wrapping_add(int.wrapping_add(d0, ar_sha512_sig1(n0)), m0),
+            int.wrapping_add(int.wrapping_add(d1, ar_sha512_sig1(n1)), m1),
+        )
+    } else if three == 0x0EE0E000 || three == 0x4EE0E000 {
+        // PMULL / PMULL2 .1q
+        m.hashed += 1
+        let lane = if three == 0x4EE0E000 {
+            1u64
+        } else {
+            0u64
+        }
+        let (lo, hi) = ar_clmul64(ar_d64(n, lane), ar_d64(k, lane))
+        ar_pack_d64(lo, hi)
+    } else if three == 0x6E201C00 {
+        // EOR .16b
+        [n[0] ^ k[0], n[1] ^ k[1], n[2] ^ k[2], n[3] ^ k[3]]
+    } else if three == 0x4EE08400 {
+        // ADD .2d
+        ar_pack_d64(
+            int.wrapping_add(ar_d64(n, 0), ar_d64(k, 0)),
+            int.wrapping_add(ar_d64(n, 1), ar_d64(k, 1)),
+        )
+    } else if three == 0x6E004000 {
+        // EXT .16b, #8
+        [n[2], n[3], k[0], k[1]]
+    } else if two == 0x4E200800 {
+        // REV64 .16b
+        [int.swap_bytes(n[1]), int.swap_bytes(n[0]), int.swap_bytes(n[3]), int.swap_bytes(n[2])]
     } else if three == 0x4EA08400 {
         // ADD .4s
         [
@@ -222,7 +454,7 @@ fn ar_vector(mut m: ArmRun, w: u32) -> bool {
         [int.swap_bytes(n[0]), int.swap_bytes(n[1]), int.swap_bytes(n[2]), int.swap_bytes(n[3])]
     } else if two == 0x4E040C00 {
         // DUP .4s, Wn
-        let x: u32 = int.truncate(ar_get(m, rw_field(w, 5, 5), false))
+        let x: u32 = int.truncate(ar_get(m, rn, false))
         [x, x, x, x]
     } else if three == 0x4E801800 {
         // UZP1 .4s
@@ -247,6 +479,9 @@ fn ar_vector(mut m: ArmRun, w: u32) -> bool {
 
 // One integer word that is no branch, false for a word outside the ones modelled.
 fn ar_integer(mut m: ArmRun, w: u32) -> bool {
+    if w == 0xD503201F {
+        return true
+    }
     let wide = w >> 31 == 1
     let rd = rw_field(w, 0, 5)
     let rn = rw_field(w, 5, 5)
@@ -294,8 +529,34 @@ fn ar_integer(mut m: ArmRun, w: u32) -> bool {
         }
         let sum = ar_add(mut m, a, b, op >= 2, op % 2 == 1, wide)
         ar_set(mut m, rd, wide, sum)
-    } else if w & 0x1F20FC00 == 0x0A000000 && op != 3 {
-        let b = ar_get(m, rm, wide)
+    } else if w & 0x1F000000 == 0x0A000000 && op != 3 {
+        let raw = ar_get(m, rm, wide)
+        let shift = rw_field(w, 22, 2)
+        let mask: u64 = if wide {
+            0xFFFFFFFFFFFFFFFF
+        } else {
+            0xFFFFFFFF
+        }
+        let mut b = if shift == 0 {
+            (raw << by) & mask
+        } else if shift == 1 {
+            raw >> by
+        } else if shift == 3 {
+            if wide {
+                int.rotate_left(raw, int.narrow((64 - by) % 64))
+            } else {
+                int
+                    .widen(int.rotate_left(
+                    int.truncate::[u64, u32](raw),
+                    int.narrow((32 - by) % 32),
+                ))
+            }
+        } else {
+            return false
+        }
+        if rw_field(w, 21, 1) == 1 {
+            b = b ^ mask
+        }
         ar_set(
             mut m,
             rd,
@@ -317,16 +578,65 @@ fn ar_integer(mut m: ArmRun, w: u32) -> bool {
             true,
             a & int.rotate_left(ones, int.narrow((64 - rm - 32 * rw_field(w, 21, 1)) % 64)),
         )
-    } else if w & 0xFFC0FC00 == 0xD340FC00 {
-        // LSR
-        ar_set(mut m, rd, true, a >> rw_field(w, 16, 6))
-    } else if w & 0xFFE00000 == 0x13800000 && rn == rm {
-        // ROR
-        let x: u32 = int.truncate(a)
-        ar_set(mut m, rd, false, int.widen(int.rotate_left(x, int.narrow((32 - by) % 32))))
+    } else if w & 0x7F800000 == 0x53000000 {
+        // UBFM: LSR and UBFX
+        let immr = rw_field(w, 16, 6)
+        let imms = rw_field(w, 10, 6)
+        assert(imms >= immr)
+        let span = imms - immr + 1
+        let mask = if span == 64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            (1u64 << span) - 1
+        }
+        ar_set(mut m, rd, wide, (a >> immr) & mask)
+    } else if w & 0x7FA00000 == 0x13800000 && rn == rm {
+        // ROR (32-bit or 64-bit)
+        if wide {
+            ar_set(mut m, rd, true, int.rotate_left(a, int.narrow((64 - by) % 64)))
+        } else {
+            let x: u32 = int.truncate(a)
+            ar_set(mut m, rd, false, int.widen(int.rotate_left(x, int.narrow((32 - by) % 32))))
+        }
     } else if w & 0xFFFFFC00 == 0x5AC00800 {
         let x: u32 = int.truncate(a)
         ar_set(mut m, rd, false, int.widen(int.swap_bytes(x)))
+    } else if w & 0xFFFFFC00 == 0xDAC00C00 {
+        ar_set(mut m, rd, true, int.swap_bytes(a))
+    } else if w & 0x7FE0FC00 == 0x1AC02000 || w & 0x7FE0FC00 == 0x1AC02400 {
+        // LSLV / LSRV
+        let sh = ar_get(m, rm, wide)
+            & (
+                if wide {
+                    63u64
+                } else {
+                    31u64
+                }
+            )
+        let out = if w & 0x400 == 0 {
+            a << sh
+        } else {
+            a >> sh
+        }
+        ar_set(mut m, rd, wide, out)
+    } else if w & 0x7FE0E000 == 0x1AC04000 {
+        // CRC32{B,H,W,X} / CRC32C{B,H,W,X}
+        m.hashed += 1
+        let poly: u64 = if rw_field(w, 12, 1) == 1 {
+            0x82F63B78
+        } else {
+            0xEDB88320
+        }
+        let count = 1u64 << rw_field(w, 10, 2)
+        let mut acc = ar_get(m, rn, false)
+        let val = ar_get(m, rm, count == 8)
+        for i in 0u64 .. count {
+            acc = acc ^ ((val >> (8 * i)) & 0xFF)
+            for _ in 0u64 .. 8 {
+                acc = (acc >> 1) ^ (poly & int.wrapping_sub(0, acc & 1))
+            }
+        }
+        ar_set(mut m, rd, false, acc)
     } else {
         return false
     }
@@ -351,6 +661,9 @@ fn ar_run(mut m: ArmRun, code: Bytes, from: u64) -> String {
             if m.x[8] == 226 {
                 return "seal"
             }
+        } else if w & 0x9F000000 == 0x10000000 {
+            let imm21 = (rw_field(w, 5, 19) << 2) | rw_field(w, 29, 2)
+            ar_set(mut m, rt, true, rw_offset(RUN_CODE + pc, imm21, 21, 1))
         } else if w & 0xFC000000 == 0x14000000 {
             near = rw_offset(pc + RW_STACK, rw_field(w, 0, 26), 26, 4)
             taken = true
@@ -373,10 +686,12 @@ fn ar_run(mut m: ArmRun, code: Bytes, from: u64) -> String {
             taken = ar_get(m, rt, true) >> bit & 1 == rw_field(w, 24, 1)
         } else if w & 0xFF000000 == 0x58000000 {
             ar_set(mut m, rt, true, list.word_le(code, near - RW_STACK))
-        } else if w & 0x3A000000 == 0x28000000
+        } else if w & 0xBF000000 == 0x0C000000
+            || w & 0x3A000000 == 0x28000000
             || w & 0x3B000000 == 0x39000000
-            || w & 0x3B200000 == 0x38000000 && w & 0xC00 != 0x800 {
-            ar_memory(mut m, w)
+            || w & 0x3B200000 == 0x38000000 && w & 0xC00 != 0x800
+            || w & 0x3B200C00 == 0x38200800 {
+            ar_memory(mut m, code, w)
         } else if !(
             if w & 0x0E000000 == 0x0E000000 {
                 ar_vector(mut m, w)
@@ -546,4 +861,494 @@ fn every_arm_linux_start_keeps_the_processor_features_before_it_seals_their_page
         }
     }
     Ok(())
+}
+
+fn ar_sha256_run(code: Bytes, features: u64, input: Bytes, align: u64, want: List[u64]) -> bool {
+    let mut m = ar_new()
+    let len = list.len(input)
+    let blocks = (len + 72) / 64
+    let base = RUN_DATA + align
+    for i in 0u64 .. len {
+        ar_store(mut m, base + i, 1, int.widen(input[i]))
+    }
+    ar_store(mut m, base + len, 1, 0x80)
+    ar_store(mut m, base + 64 * blocks - 8, 8, int.swap_bytes(8 * len))
+    let initial: List[
+        u64,
+    ] = [
+        0x6A09E667,
+        0xBB67AE85,
+        0x3C6EF372,
+        0xA54FF53A,
+        0x510E527F,
+        0x9B05688C,
+        0x1F83D9AB,
+        0x5BE0CD19,
+    ]
+    for i in 0u64 .. 8 {
+        ar_store(mut m, RUN_STATE + 8 * i, 8, initial[i])
+    }
+    ar_store(mut m, native.ARM_HWCAP, 8, features)
+    m.x[0] = RUN_STATE
+    m.x[1] = base
+    assert(ar_run(mut m, code, 0) == "ret" && m.hashed == 0)
+    for i in 0u64 .. 8 {
+        assert(ar_load(m, RUN_STATE + 8 * i, 8) == initial[i])
+    }
+    m.x[0] = RUN_STATE
+    m.x[1] = base
+    m.x[2] = blocks
+    assert(ar_run(mut m, code, 0) == "ret")
+    for i in 0u64 .. 8 {
+        assert(ar_load(m, RUN_STATE + 8 * i, 8) == want[i])
+    }
+    assert(m.x[0] == 0 && m.x[1] == 0 && m.x[31] == RUN_STACK)
+    let fresh = ar_new()
+    for r in 8u64 .. 16 {
+        assert(ar_lanes(m, r) == ar_lanes(fresh, r))
+    }
+    m.hashed != 0
+}
+
+fn ar_sha512_run(code: Bytes, features: u64, input: Bytes, align: u64, want: List[u64]) -> bool {
+    let mut m = ar_new()
+    let len = list.len(input)
+    let blocks = (len + 144) / 128
+    let base = RUN_DATA + align
+    for i in 0u64 .. len {
+        ar_store(mut m, base + i, 1, int.widen(input[i]))
+    }
+    ar_store(mut m, base + len, 1, 0x80)
+    ar_store(mut m, base + 128 * blocks - 8, 8, int.swap_bytes(8 * len))
+    let initial: List[
+        u64,
+    ] = [
+        0x6A09E667F3BCC908,
+        0xBB67AE8584CAA73B,
+        0x3C6EF372FE94F82B,
+        0xA54FF53A5F1D36F1,
+        0x510E527FADE682D1,
+        0x9B05688C2B3E6C1F,
+        0x1F83D9ABFB41BD6B,
+        0x5BE0CD19137E2179,
+    ]
+    for i in 0u64 .. 8 {
+        ar_store(mut m, RUN_STATE + 8 * i, 8, initial[i])
+    }
+    ar_store(mut m, native.ARM_HWCAP, 8, features)
+    m.x[0] = RUN_STATE
+    m.x[1] = base
+    assert(ar_run(mut m, code, 0) == "ret" && m.hashed == 0)
+    for i in 0u64 .. 8 {
+        assert(ar_load(m, RUN_STATE + 8 * i, 8) == initial[i])
+    }
+    m.x[0] = RUN_STATE
+    m.x[1] = base
+    m.x[2] = blocks
+    assert(ar_run(mut m, code, 0) == "ret")
+    for i in 0u64 .. 8 {
+        assert(ar_load(m, RUN_STATE + 8 * i, 8) == want[i])
+    }
+    assert(m.x[0] == 0 && m.x[1] == 0 && m.x[31] == RUN_STACK)
+    let fresh = ar_new()
+    for r in 8u64 .. 16 {
+        assert(ar_lanes(m, r) == ar_lanes(fresh, r))
+    }
+    m.hashed != 0
+}
+
+fn ar_crc_oracle(poly: u64, mask: u64, seed: u64, input: Bytes) -> u64 {
+    let mut crc = (seed ^ mask) & mask
+    for b in input {
+        crc = crc ^ int.widen(b)
+        for _ in 0u64 .. 8 {
+            crc = (crc >> 1) ^ (poly & int.wrapping_sub(0, crc & 1))
+        }
+    }
+    (crc ^ mask) & mask
+}
+
+fn ar_crc_run(code: Bytes, features: u64, seed: u64, input: Bytes, align: u64) -> (u64, bool) {
+    let mut m = ar_new()
+    let len = list.len(input)
+    let base = RUN_DATA + 64 + align
+    // Surround the input with non-zero canary bytes so any OOB load corrupts the CRC.
+    for i in 1u64 .. 17 {
+        ar_store(mut m, base - i, 1, 0xA5)
+        ar_store(mut m, base + len + i - 1, 1, 0x5A)
+    }
+    for i in 0u64 .. len {
+        ar_store(mut m, base + i, 1, int.widen(input[i]))
+    }
+    ar_store(mut m, native.ARM_HWCAP, 8, features)
+    m.x[0] = seed
+    m.x[1] = base
+    m.x[2] = len
+    assert(ar_run(mut m, code, 0) == "ret")
+    assert(m.x[1] == 0 && m.x[31] == RUN_STACK)
+    let fresh = ar_new()
+    for r in 8u64 .. 16 {
+        assert(ar_lanes(m, r) == ar_lanes(fresh, r))
+    }
+    (m.x[0], m.hashed != 0)
+}
+
+fn ar_pattern(n: u64, salt: u64) -> Bytes {
+    let mut out: Bytes = []
+    for i in 0u64 .. n {
+        list.push(mut out, int.truncate((i * 131 + salt * 17 + 29) & 0xFF))
+    }
+    take out
+}
+
+@test
+fn arm_sha256_hashes_with_the_instructions_exactly_where_the_processor_has_them() {
+    let sha2 = 64u64
+    let others = 0xFFFFFFFFFFFFFFBFu64
+    let cases: List[
+        (member.Target, bool, u64, bool),
+    ] = [
+        (member.Aarch64Linux, false, sha2, true),
+        (member.Aarch64Linux, false, others, false),
+        (member.Aarch64Linux, false, 0, false),
+        (member.Aarch64Linux, true, sha2, false),
+        (member.Aarch64Darwin, false, 0, true),
+        (member.Aarch64Darwin, true, 0, true),
+    ]
+    let multi = ar_pattern(200, 3)
+    let Some((scalar_code, _)) = native.arm_pure("sha256_blocks", member.Aarch64Linux, true) else {
+        fail("no scalar sha256")
+    }
+    let mut ref_run = ar_new()
+    let blocks = (list.len(multi) + 72) / 64
+    for i in 0u64 .. list.len(multi) {
+        ar_store(mut ref_run, RUN_DATA + i, 1, int.widen(multi[i]))
+    }
+    ar_store(mut ref_run, RUN_DATA + list.len(multi), 1, 0x80)
+    ar_store(mut ref_run, RUN_DATA + 64 * blocks - 8, 8, int.swap_bytes(8 * list.len(multi)))
+    let init256: List[
+        u64,
+    ] = [
+        0x6A09E667,
+        0xBB67AE85,
+        0x3C6EF372,
+        0xA54FF53A,
+        0x510E527F,
+        0x9B05688C,
+        0x1F83D9AB,
+        0x5BE0CD19,
+    ]
+    for i in 0u64 .. 8 {
+        ar_store(mut ref_run, RUN_STATE + 8 * i, 8, init256[i])
+    }
+    ref_run.x[0] = RUN_STATE
+    ref_run.x[1] = RUN_DATA
+    ref_run.x[2] = blocks
+    assert(ar_run(mut ref_run, scalar_code, 0) == "ret")
+    let mut multi_want: List[u64] = []
+    for i in 0u64 .. 8 {
+        list.push(mut multi_want, ar_load(ref_run, RUN_STATE + 8 * i, 8))
+    }
+    for (target, closed, features, hardware) in cases {
+        let Some((code, literal)) = native.arm_pure("sha256_blocks", target, closed) else {
+            fail("no sha256 routine")
+        }
+        assert(literal == 256)
+        assert(
+            ar_sha256_run(
+                code,
+                features,
+                b"",
+                0,
+                [
+                    0xE3B0C442,
+                    0x98FC1C14,
+                    0x9AFBF4C8,
+                    0x996FB924,
+                    0x27AE41E4,
+                    0x649B934C,
+                    0xA495991B,
+                    0x7852B855,
+                ],
+            )
+                == hardware,
+        )
+        assert(
+            ar_sha256_run(
+                code,
+                features,
+                b"abc",
+                1,
+                [
+                    0xBA7816BF,
+                    0x8F01CFEA,
+                    0x414140DE,
+                    0x5DAE2223,
+                    0xB00361A3,
+                    0x96177A9C,
+                    0xB410FF61,
+                    0xF20015AD,
+                ],
+            )
+                == hardware,
+        )
+        assert(
+            ar_sha256_run(
+                code,
+                features,
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                3,
+                [
+                    0x248D6A61,
+                    0xD20638B8,
+                    0xE5C02693,
+                    0x0C3E6039,
+                    0xA33CE459,
+                    0x64FF2167,
+                    0xF6ECEDD4,
+                    0x19DB06C1,
+                ],
+            )
+                == hardware,
+        )
+        assert(ar_sha256_run(code, features, multi, 7, multi_want) == hardware)
+    }
+}
+
+@test
+fn arm_sha512_hashes_with_the_instructions_exactly_where_the_processor_has_them() {
+    let sha512 = 1u64 << 21
+    let others = 0xFFFFFFFFFFDFFFFFu64
+    let cases: List[
+        (member.Target, bool, u64, bool),
+    ] = [
+        (member.Aarch64Linux, false, sha512, true),
+        (member.Aarch64Linux, false, others, false),
+        (member.Aarch64Linux, false, 0, false),
+        (member.Aarch64Linux, true, sha512, false),
+        (member.Aarch64Darwin, false, 0, true),
+        (member.Aarch64Darwin, true, 0, true),
+    ]
+    let multi = ar_pattern(310, 5)
+    let Some((scalar_code, _)) = native.arm_pure("sha512_blocks", member.Aarch64Linux, true) else {
+        fail("no scalar sha512")
+    }
+    let mut ref_run = ar_new()
+    let blocks = (list.len(multi) + 144) / 128
+    for i in 0u64 .. list.len(multi) {
+        ar_store(mut ref_run, RUN_DATA + i, 1, int.widen(multi[i]))
+    }
+    ar_store(mut ref_run, RUN_DATA + list.len(multi), 1, 0x80)
+    ar_store(mut ref_run, RUN_DATA + 128 * blocks - 8, 8, int.swap_bytes(8 * list.len(multi)))
+    let init512: List[
+        u64,
+    ] = [
+        0x6A09E667F3BCC908,
+        0xBB67AE8584CAA73B,
+        0x3C6EF372FE94F82B,
+        0xA54FF53A5F1D36F1,
+        0x510E527FADE682D1,
+        0x9B05688C2B3E6C1F,
+        0x1F83D9ABFB41BD6B,
+        0x5BE0CD19137E2179,
+    ]
+    for i in 0u64 .. 8 {
+        ar_store(mut ref_run, RUN_STATE + 8 * i, 8, init512[i])
+    }
+    ref_run.x[0] = RUN_STATE
+    ref_run.x[1] = RUN_DATA
+    ref_run.x[2] = blocks
+    assert(ar_run(mut ref_run, scalar_code, 0) == "ret")
+    let mut multi_want: List[u64] = []
+    for i in 0u64 .. 8 {
+        list.push(mut multi_want, ar_load(ref_run, RUN_STATE + 8 * i, 8))
+    }
+    for (target, closed, features, hardware) in cases {
+        let Some((code, literal)) = native.arm_pure("sha512_blocks", target, closed) else {
+            fail("no sha512 routine")
+        }
+        assert(literal == 640)
+        assert(
+            ar_sha512_run(
+                code,
+                features,
+                b"",
+                0,
+                [
+                    0xCF83E1357EEFB8BD,
+                    0xF1542850D66D8007,
+                    0xD620E4050B5715DC,
+                    0x83F4A921D36CE9CE,
+                    0x47D0D13C5D85F2B0,
+                    0xFF8318D2877EEC2F,
+                    0x63B931BD47417A81,
+                    0xA538327AF927DA3E,
+                ],
+            )
+                == hardware,
+        )
+        assert(
+            ar_sha512_run(
+                code,
+                features,
+                b"abc",
+                3,
+                [
+                    0xDDAF35A193617ABA,
+                    0xCC417349AE204131,
+                    0x12E6FA4E89A97EA2,
+                    0x0A9EEEE64B55D39A,
+                    0x2192992A274FC1A8,
+                    0x36BA3C23A3FEEBBD,
+                    0x454D4423643CE80E,
+                    0x2A9AC94FA54CA49F,
+                ],
+            )
+                == hardware,
+        )
+        assert(
+            ar_sha512_run(
+                code,
+                features,
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                5,
+                [
+                    0x8E959B75DAE313DA,
+                    0x8CF4F72814FC143F,
+                    0x8F7779C6EB9F7FA1,
+                    0x7299AEADB6889018,
+                    0x501D289E4900F7E4,
+                    0x331B99DEC4B5433A,
+                    0xC7D329EEB6DD2654,
+                    0x5E96E55B874BE909,
+                ],
+            )
+                == hardware,
+        )
+        assert(ar_sha512_run(code, features, multi, 7, multi_want) == hardware)
+    }
+}
+
+@test
+fn arm_crc32_and_crc32c_use_hardware_where_available_and_match_oracle() {
+    let hw = 1u64 << 7
+    let others = 0xFFFFFFFFFFFFFF7Fu64
+    let cases: List[
+        (member.Target, bool, u64, bool),
+    ] = [
+        (member.Aarch64Linux, false, hw, true),
+        (member.Aarch64Linux, false, others, false),
+        (member.Aarch64Linux, false, 0, false),
+        (member.Aarch64Linux, true, hw, false),
+        (member.Aarch64Darwin, false, 0, true),
+        (member.Aarch64Darwin, true, 0, true),
+    ]
+    let lengths: List[u64] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97]
+    for (
+        name,
+        poly,
+        check_vec,
+    ) in [("crc32", 0xEDB88320u64, 0xCBF43926u64), ("crc32c", 0x82F63B78u64, 0xE3069283u64)] {
+        for (target, closed, features, hardware) in cases {
+            let Some((code, _)) = native.arm_pure(name, target, closed) else {
+                fail("no crc routine")
+            }
+            let (canon, used) = ar_crc_run(code, features, 0, b"123456789", 1)
+            assert(canon == check_vec && used == hardware)
+            let (empty_seeded, empty_used) = ar_crc_run(code, features, 0x12345678, b"", 3)
+            assert(empty_seeded == 0x12345678 && !empty_used)
+            for n in lengths {
+                let data = ar_pattern(n, 11)
+                let align = n % 8
+                let seed = if n % 2 == 0 {
+                    0u64
+                } else {
+                    0x9E3779B9u64
+                }
+                let want = ar_crc_oracle(poly, 0xFFFFFFFF, seed, data)
+                let (got, ran_hw) = ar_crc_run(code, features, seed, data, align)
+                assert(got == want && ran_hw == (hardware && n > 0))
+            }
+        }
+    }
+    let leaf = native.cpu_leaf("hirsel_core_crc32", true)
+    let (leaf_got, leaf_hw) = ar_crc_run(leaf, 0, 0, b"123456789", 3)
+    assert(leaf_got == 0xCBF43926 && !leaf_hw)
+}
+
+@test
+fn arm_crc64nvme_uses_pmull_where_available_and_matches_oracle() {
+    let pmull = 1u64 << 4
+    let others = 0xFFFFFFFFFFFFFFEFu64
+    let cases: List[
+        (member.Target, bool, u64, bool),
+    ] = [
+        (member.Aarch64Linux, false, pmull, true),
+        (member.Aarch64Linux, false, others, false),
+        (member.Aarch64Linux, false, 0, false),
+        (member.Aarch64Linux, true, pmull, false),
+        (member.Aarch64Darwin, false, 0, true),
+        (member.Aarch64Darwin, true, 0, true),
+    ]
+    let poly = 0x9A6C9329AC4BC9B5u64
+    let mask = 0xFFFFFFFFFFFFFFFFu64
+    let lengths: List[
+        u64,
+    ] = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        47,
+        48,
+        63,
+        64,
+        65,
+        79,
+        80,
+        127,
+        128,
+        129,
+        193,
+        257,
+    ]
+    for (target, closed, features, hardware) in cases {
+        let Some((code, _)) = native.arm_pure("crc64nvme", target, closed) else {
+            fail("no crc64nvme routine")
+        }
+        let (canon, used) = ar_crc_run(code, features, 0, b"123456789", 3)
+        assert(canon == 0xAE8B14860A799888 && used == hardware)
+        let (empty_seeded, empty_used) = ar_crc_run(code, features, 0x0123456789ABCDEF, b"", 5)
+        assert(empty_seeded == 0x0123456789ABCDEF && !empty_used)
+        for n in lengths {
+            let data = ar_pattern(n, 23)
+            let align = n % 8
+            let seed = if n % 2 == 0 {
+                0u64
+            } else {
+                0xDEADBEEFCAFEBABEu64
+            }
+            let want = ar_crc_oracle(poly, mask, seed, data)
+            let (got, ran_hw) = ar_crc_run(code, features, seed, data, align)
+            assert(got == want && ran_hw == (hardware && n > 0))
+        }
+        // Incremental chaining: split a 197-byte buffer at 73 bytes.
+        let full = ar_pattern(197, 7)
+        let (whole, _) = ar_crc_run(code, features, 0, full, 1)
+        let (part1, _) = ar_crc_run(code, features, 0, clone(list.slice(full, 0, 73)), 3)
+        let (part2, _) = ar_crc_run(code, features, part1, clone(list.slice(full, 73, 197)), 5)
+        assert(whole == part2)
+    }
 }

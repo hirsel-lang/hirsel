@@ -89,8 +89,26 @@ fn x86_crc(which: u64, closed: bool) -> Bytes {
     code
 }
 
+fn arm_patch_b19(mut code: Bytes, at: u64, to: u64) {
+    let delta = (int.wrapping_sub(to, at) >> 2) & 0x7ffff
+    let op: u32 = list.word_le(code, at)
+    ir.set_word_le(mut code, at, (op & 0xff00001fu32) | (ir.narrow::[u64, u32](delta) << 5))
+}
+
+fn arm_patch_b26(mut code: Bytes, at: u64, to: u64) {
+    let delta = (int.wrapping_sub(to, at) >> 2) & 0x3ffffff
+    let op: u32 = list.word_le(code, at)
+    ir.set_word_le(mut code, at, (op & 0xfc000000u32) | ir.narrow::[u64, u32](delta))
+}
+
+fn arm_patch_tbz(mut code: Bytes, at: u64, to: u64) {
+    let delta = (int.wrapping_sub(to, at) >> 2) & 0x3fff
+    let op: u32 = list.word_le(code, at)
+    ir.set_word_le(mut code, at, (op & 0xfff8001fu32) | (ir.narrow::[u64, u32](delta) << 5))
+}
+
 // Eight bytes per step through eight tables after the code. Row k advances a byte past k zero bytes.
-fn arm_crc(name: String) -> Option[(Bytes, u64)] {
+fn arm_crc_table(name: String) -> Option[(Bytes, u64)] {
     let (poly, wide) = match name {
         "crc32" => (CRC32_POLY, false),
         "crc32c" => (CRC32C_POLY, false),
@@ -123,4 +141,291 @@ fn arm_crc(name: String) -> Option[(Bytes, u64)] {
     }
     let tables = list.len(code) - entry
     Some((take code, tables))
+}
+
+fn arm_crc32_hw(castagnoli: bool) -> Bytes {
+    let c = if castagnoli {
+        0x1000u32
+    } else {
+        0u32
+    }
+    let mut code: Bytes = ir.empty_list()
+    arm_words(mut code, [0x2a2003e0, 0xf100805f])
+    let to_tail16 = list.len(code)
+    arm_words(mut code, [0x54000003])
+    let loop32 = list.len(code)
+    arm_words(
+        mut code,
+        [
+            0xa8c11023,
+            0xa8c11825,
+            0x9ac34c00 | c,
+            0x9ac44c00 | c,
+            0x9ac54c00 | c,
+            0x9ac64c00 | c,
+            0xd1008042,
+            0xf100805f,
+            0x54000002,
+        ],
+    )
+    arm_patch_b19(mut code, list.len(code) - 4, loop32)
+    let tail16 = list.len(code)
+    arm_patch_b19(mut code, to_tail16, tail16)
+    let to_tail8 = list.len(code)
+    arm_words(mut code, [0x36200002, 0xa8c11023, 0x9ac34c00 | c, 0x9ac44c00 | c])
+    let tail8 = list.len(code)
+    arm_patch_tbz(mut code, to_tail8, tail8)
+    let to_tail4 = list.len(code)
+    arm_words(mut code, [0x36180002, 0xf8408423, 0x9ac34c00 | c])
+    let tail4 = list.len(code)
+    arm_patch_tbz(mut code, to_tail4, tail4)
+    let to_tail2 = list.len(code)
+    arm_words(mut code, [0x36100002, 0xb8404423, 0x1ac34800 | c])
+    let tail2 = list.len(code)
+    arm_patch_tbz(mut code, to_tail2, tail2)
+    let to_tail1 = list.len(code)
+    arm_words(mut code, [0x36080002, 0x78402423, 0x1ac34400 | c])
+    let tail1 = list.len(code)
+    arm_patch_tbz(mut code, to_tail1, tail1)
+    let to_done = list.len(code)
+    arm_words(mut code, [0x36000002, 0x38401423, 0x1ac34000 | c])
+    let done = list.len(code)
+    arm_patch_tbz(mut code, to_done, done)
+    arm_words(mut code, [0x2a2003e0, 0xd2800001, 0xd65f03c0])
+    take code
+}
+
+fn arm_barrett64(mut code: Bytes, xor_hi: bool) {
+    arm_words(
+        mut code,
+        [
+            0x0ee4e010, // pmull v16.1q, v0.1d, v4.1d
+            0x0ee5e211, // pmull v17.1q, v16.1d, v5.1d
+            0x6e114231, // ext v17.16b, v17.16b, v17.16b, #8
+            0x6e301e31, // eor v17.16b, v17.16b, v16.16b
+        ],
+    )
+    if xor_hi {
+        arm_words(
+            mut code,
+            [
+                0x6e004012, // ext v18.16b, v0.16b, v0.16b, #8
+                0x6e321e20, // eor v0.16b, v17.16b, v18.16b
+            ],
+        )
+    } else {
+        arm_words(mut code, [0x4eb11e20]) // mov v0.16b, v17.16b
+    }
+}
+
+fn arm_crc64_consts(mut out: Bytes) {
+    let p = (CRC64_POLY << 1) | 1
+    ir.put_word_le(mut out, crc_inverse(p))
+    ir.put_word_le(mut out, p)
+    ir.put_word_le(mut out, crc_power(CRC64_POLY, 64, 191))
+    ir.put_word_le(mut out, crc_power(CRC64_POLY, 64, 127))
+    ir.put_word_le(mut out, crc_power(CRC64_POLY, 64, 575))
+    ir.put_word_le(mut out, crc_power(CRC64_POLY, 64, 511))
+}
+
+fn arm_crc64_pmull(target: member.Target, closed: bool) -> Option[(Bytes, u64)] {
+    let darwin = target == member.Aarch64Darwin
+    if closed && !darwin {
+        return arm_crc_table("crc64nvme")
+    }
+    let mut hard: Bytes = ir.empty_list()
+    arm_words(mut hard, [0xaa2003e0])
+    let to_done0 = list.len(hard)
+    arm_words(mut hard, [0xb4000002])
+    let adr_at = list.len(hard)
+    arm_words(
+        mut hard,
+        [
+            0x10000008, // adr x8, consts (patched)
+            0x6d401504, // ldp d4, d5, [x8]
+            0xad409d06, // ldp q6, q7, [x8, #16]
+            0xf100405f, // cmp x2, #16
+        ],
+    )
+    let to_tail8 = list.len(hard)
+    arm_words(
+        mut hard,
+        [
+            0x54000003, // b.lo tail8
+            0x3cc10420, // ldr q0, [x1], #16
+            0xd1004042, // sub x2, x2, #16
+            0x9e670010, // fmov d16, x0
+            0x6e301c00, // eor v0.16b, v0.16b, v16.16b
+            0xf100c05f, // cmp x2, #48
+        ],
+    )
+    let to_loop16 = list.len(hard)
+    arm_words(
+        mut hard,
+        [
+            0x54000003, // b.lo loop16
+            0xacc10821, // ldp q1, q2, [x1], #32
+            0x3cc10423, // ldr q3, [x1], #16
+            0xd100c042, // sub x2, x2, #48
+            0xf101005f, // cmp x2, #64
+        ],
+    )
+    let to_fold3 = list.len(hard)
+    arm_words(mut hard, [0x54000003])
+    let loop64 = list.len(hard)
+    arm_words(
+        mut hard,
+        [
+            0x0ee7e010,
+            0x4ee7e011,
+            0x3cc10420,
+            0x6e311e10,
+            0x6e301c00,
+            0x0ee7e032,
+            0x4ee7e033,
+            0x3cc10421,
+            0x6e331e52,
+            0x6e321c21,
+            0x0ee7e054,
+            0x4ee7e055,
+            0x3cc10422,
+            0x6e351e94,
+            0x6e341c42,
+            0x0ee7e076,
+            0x4ee7e077,
+            0x3cc10423,
+            0x6e371ed6,
+            0x6e361c63,
+            0xd1010042, // sub x2, x2, #64
+            0xf101005f, // cmp x2, #64
+            0x54000002, // b.hs loop64
+        ],
+    )
+    arm_patch_b19(mut hard, list.len(hard) - 4, loop64)
+    let fold3 = list.len(hard)
+    arm_patch_b19(mut hard, to_fold3, fold3)
+    arm_words(
+        mut hard,
+        [
+            0x0ee6e010,
+            0x4ee6e011,
+            0x6e311e00,
+            0x6e211c00,
+            0x0ee6e010,
+            0x4ee6e011,
+            0x6e311e00,
+            0x6e221c00,
+            0x0ee6e010,
+            0x4ee6e011,
+            0x6e311e00,
+            0x6e231c00,
+        ],
+    )
+    let loop16 = list.len(hard)
+    arm_patch_b19(mut hard, to_loop16, loop16)
+    arm_words(mut hard, [0xf100405f])
+    let to_reduce16 = list.len(hard)
+    arm_words(
+        mut hard,
+        [
+            0x54000003, // b.lo reduce16
+            0x0ee6e010,
+            0x4ee6e011,
+            0x3cc10432,
+            0x6e311e00,
+            0x6e321c00,
+            0xd1004042, // sub x2, x2, #16
+            0x14000000, // b loop16
+        ],
+    )
+    arm_patch_b26(mut hard, list.len(hard) - 4, loop16)
+    let reduce16 = list.len(hard)
+    arm_patch_b19(mut hard, to_reduce16, reduce16)
+    arm_barrett64(mut hard, true)
+    arm_barrett64(mut hard, false)
+    arm_words(mut hard, [0x9e660000]) // fmov x0, d0
+    let tail8 = list.len(hard)
+    arm_patch_b19(mut hard, to_tail8, tail8)
+    arm_words(mut hard, [0xf100205f]) // cmp x2, #8
+    let to_tail_small = list.len(hard)
+    arm_words(
+        mut hard,
+        [
+            0x54000003, // b.lo tail_small
+            0xf8408423, // ldr x3, [x1], #8
+            0xca030000, // eor x0, x0, x3
+            0xd1002042, // sub x2, x2, #8
+            0x9e670000, // fmov d0, x0
+        ],
+    )
+    arm_barrett64(mut hard, false)
+    arm_words(mut hard, [0x9e660000]) // fmov x0, d0
+    let tail_small = list.len(hard)
+    arm_patch_b19(mut hard, to_tail_small, tail_small)
+    let to_done1 = list.len(hard)
+    arm_words(mut hard, [0xb4000002, 0xd2800003, 0xd2800004])
+    let to_skip4 = list.len(hard)
+    arm_words(mut hard, [0x36100002, 0xb8404425, 0xaa050063, 0xd2800404])
+    let skip4 = list.len(hard)
+    arm_patch_tbz(mut hard, to_skip4, skip4)
+    let to_skip2 = list.len(hard)
+    arm_words(mut hard, [0x36080002, 0x78402425, 0x9ac420a5, 0xaa050063, 0x91004084])
+    let skip2 = list.len(hard)
+    arm_patch_tbz(mut hard, to_skip2, skip2)
+    let to_skip1 = list.len(hard)
+    arm_words(mut hard, [0x36000002, 0x38401425, 0x9ac420a5, 0xaa050063, 0x91002084])
+    let skip1 = list.len(hard)
+    arm_patch_tbz(mut hard, to_skip1, skip1)
+    arm_words(
+        mut hard,
+        [
+            0xca030003, // eor x3, x0, x3
+            0x9ac42400, // lsr x0, x0, x4
+            0xd2800805, // mov x5, #64
+            0xcb0400a5, // sub x5, x5, x4
+            0x9ac52063, // lsl x3, x3, x5
+            0x9e670060, // fmov d0, x3
+        ],
+    )
+    arm_barrett64(mut hard, false)
+    arm_words(mut hard, [0x9e660003, 0xca030000])
+    let done = list.len(hard)
+    arm_patch_b19(mut hard, to_done0, done)
+    arm_patch_b19(mut hard, to_done1, done)
+    arm_words(mut hard, [0xaa2003e0, 0xd2800001, 0xd65f03c0])
+    if darwin {
+        ir.set_word_le(mut hard, adr_at, arm_adr(8, list.len(hard) - adr_at))
+        arm_crc64_consts(mut hard)
+        return Some((take hard, 48))
+    }
+    let Some((mut table, literal)) = arm_crc_table("crc64nvme") else {
+        return None
+    }
+    let consts_at = list.len(hard) + list.len(table)
+    ir.set_word_le(mut hard, adr_at, arm_adr(8, consts_at - adr_at))
+    arm_crc64_consts(mut table)
+    Some(arm_hwcap_dispatch(4, hard, table, literal + 48))
+}
+
+fn arm_crc(name: String, target: member.Target, closed: bool) -> Option[(Bytes, u64)] {
+    if name == "crc64nvme" {
+        return arm_crc64_pmull(target, closed)
+    }
+    let castagnoli = match name {
+        "crc32" => false,
+        "crc32c" => true,
+        _ => return None,
+    }
+    let darwin = target == member.Aarch64Darwin
+    if closed && !darwin {
+        return arm_crc_table(name)
+    }
+    let hard = arm_crc32_hw(castagnoli)
+    if darwin {
+        return Some((take hard, 0))
+    }
+    let Some((table, literal)) = arm_crc_table(name) else {
+        return None
+    }
+    Some(arm_hwcap_dispatch(7, hard, table, literal))
 }
