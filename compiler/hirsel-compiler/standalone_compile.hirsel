@@ -59,10 +59,6 @@ fn compile_with_sources(
         ))
     }
     if pin.target == member.Aarch64Darwin {
-        s.saved_image = None
-        s.old_image = []
-        s.old_link = None
-        s.build_flags = None
         let Some(expected) = view pin.shell_digest else {
             return Error(PinShellDigest)
         }
@@ -84,6 +80,7 @@ fn compile_with_sources(
                 ir.push(mut exports, ir.dup(e.name))
             }
         }
+        prepare_image(mut s, c, shell_bytes, pin, tasks, foreign)
         let mut data = match native.shell_target(
             mut s,
             m,
@@ -95,24 +92,29 @@ fn compile_with_sources(
             Ok(take d) => take d,
             Error(why) => return Error(CompileFailed(reason: why)),
         }
-        if tasks {
-            task_sources(m, c, s, mut data, tail)
+        let previous = replace(mut s.old_image, [])
+        let Some(link) = native.checked_link(s) else {
+            return Error(EmptyMembers)
         }
-        let mut frames: List[archive_object.Frame] = ir.empty_list()
-        let mut debug = archive_object.Debug(sections: ir.empty_list(), places: ir.empty_list())
-        if let Some(link) = native.checked_link(s) {
-            for f in frame_fdes(link, 0, true) {
-                ir.push(
-                    mut frames,
-                    archive_object.Frame(
-                        at: f.pc_offset,
-                        size: f.code_len,
-                        program: ir.dup(f.program),
-                    ),
-                )
-            }
-            debug = object_debug(linked_debug(m, c, s, link))
+        let hashes = file_hashes(m, c, s)
+        let plan = source_plan(m, c, s, hashes)
+        let ImageParts(
+            sources: take sources,
+            units: take units,
+            unwind: take unwind,
+            ..,
+        ) = image_parts(m, c, s, link, 0, true, tasks, tail, hashes, previous, plan)
+        let source_at = list.len(data)
+        ir.put_bytes(mut data, sources)
+        let mut frames: List[archive_object.Frame] = []
+        for f in unwind {
+            ir.push(
+                mut frames,
+                archive_object.Frame(at: f.pc_offset, size: f.code_len, program: ir.dup(f.program)),
+            )
         }
+        let sections = debug_units(m, take units, hashes)
+        let debug = object_debug(sections)
         let calls = option.is_some(foreign)
         let record = option.unwrap_or(program_record(m, c, grants, pin.target)?, [])
         let mut obj = match native.darwin_object(
@@ -137,6 +139,27 @@ fn compile_with_sources(
         if list.len(obj) > pin.output_limit {
             return Error(OutputLimit)
         }
+        if s.build_flags != None {
+            let prior = replace(mut s.old_link, None)
+            let Some(placed) = native.checked_link(s) else {
+                return Error(EmptyMembers)
+            }
+            let table = darwin_table(
+                s,
+                placed,
+                obj,
+                expected,
+                tasks,
+                sections,
+                unwind,
+                sources,
+                source_at,
+                take prior,
+                take plan,
+            )
+            s.saved_image = Some(take table)
+        }
+        s.old_link = None
         return Ok((take obj, []))
     }
     let shell = read_shell(pin.target, shell_bytes)?
@@ -190,22 +213,7 @@ fn compile_with_sources(
         return Error(ShellSection(what: TASK_ABI))
     }
     let live = pin.shell_digest != None && list.is_empty(shell.exports) && !tasks
-    s.known_shell = pin.shell_digest != None
-    if option.is_some(view tail)
-        || !s.known_shell
-        || exec
-        || s.recording
-        || option.is_some(foreign)
-        || option.is_some(view s.assembly)
-        || c.test_entry {
-        s.build_flags = None
-    }
-    let prior = read_previous(mut s, shell_bytes, pin.target, tasks)
-    s.old_link = take prior
-    if option.is_none(view s.old_link) {
-        s.old_image = []
-        s.saved_image = None
-    }
+    prepare_image(mut s, c, shell_bytes, pin, tasks, foreign)
     let mut data = match native.shell_target(mut s, m, c, grants, pin.target, live) {
         Ok(take d) => take d,
         Error(why) => return Error(CompileFailed(reason: why)),
@@ -799,6 +807,30 @@ fn recording_units(
     Ok(())
 }
 
+fn prepare_image(
+    mut s: native.Session,
+    c: check.Checked,
+    shell: Bytes,
+    pin: Pin,
+    tasks: bool,
+    foreign: Option[ForeignImage],
+) {
+    s.known_shell = pin.shell_digest != None
+    if !s.known_shell
+        || option.is_some(c.exec_helper)
+        || s.recording
+        || option.is_some(foreign)
+        || option.is_some(view s.assembly) {
+        s.build_flags = None
+    }
+    let prior = read_previous(mut s, shell, pin.target, tasks)
+    s.old_link = take prior
+    if option.is_none(view s.old_link) {
+        s.old_image = []
+        s.saved_image = None
+    }
+}
+
 fn read_previous(
     mut s: native.Session,
     shell: Bytes,
@@ -813,7 +845,6 @@ fn read_previous(
         || s.x86_v3 != table.x86_v3
         || !member.is_power_of_two(table.cell)
         || table.cell > 64
-        || table.release && table.dead_bytes != 0
         || target != table.target
         || tasks != table.tasks
         || table.entry_name_row != member.Runtime(native.START)
@@ -829,14 +860,15 @@ fn read_previous(
         || table.data.len > list.len(s.old_image) - table.data.off {
         return None
     }
-    let mut code = ir.dup(ir.slice_list(s.old_image, text.off + table.prefix, text.off + text.len))
+    let mut code: Bytes = list.with_capacity(text.len - table.prefix + 4096)
+    ir.put_bytes(mut code, ir.slice_list(s.old_image, text.off + table.prefix, text.off + text.len))
     for row in table.rows {
         if row.code_off % table.cell != 0
             || row.slot_cap % table.cell != 0
             || row.code_off > list.len(code)
             || row.slot_cap > list.len(code) - row.code_off
             || row.code_len > list.len(code) - row.code_off
-            || row.code_len > row.slot_cap && !(table.release && row.slot_cap == 0) {
+            || row.code_len > row.slot_cap && row.slot_cap != 0 {
             return None
         }
     }
@@ -845,7 +877,7 @@ fn read_previous(
             continue
         }
         let at = patch.site - table.prefix
-        if target == member.Aarch64Linux {
+        if member.is_arm64(target) {
             if at + 8 > list.len(code) {
                 return None
             }
@@ -858,13 +890,12 @@ fn read_previous(
         }
     }
     let cell = table.cell
-    let dead = table.dead_bytes
     let Some(take mut saved) = replace(mut s.saved_image, None) else {
         return None
     }
     let rows = replace(mut saved.rows, [])
     s.saved_image = Some(take saved)
-    Some(layout.Prior(cell: cell, rows: take rows, text: take code, dead_bytes: dead))
+    Some(layout.prior(cell, take rows, take code))
 }
 
 fn image_table(
@@ -940,7 +971,92 @@ fn image_table(
     table.plan = take plan
     table.plan.sources = (table.data.off + source_at, list.len(sources))
     if let Some(d) = view debug {
-        index_parts(mut table, link, prog, sections, d, sources, source_at)
+        let mut spans: List[(String, u64, u64)] = []
+        for section in sections {
+            ir.push(mut spans, (ir.dup(section.name), section.off, section.size))
+        }
+        index_parts(mut table, link, prog.unwind, spans, d, sources, source_at)
     }
     Some(take table)
+}
+
+// object_framed writes a single LC_SEGMENT_64 first. Its text starts with
+// the link, then the pool. Retain the original words at Mach-O fixups.
+fn darwin_table(
+    s: native.Session,
+    link: layout.Link,
+    obj: Bytes,
+    shell_digest: Bytes,
+    tasks: bool,
+    debug: DebugUnits,
+    unwind: List[UnwindFde],
+    sources: Bytes,
+    source_at: u64,
+    take prior: Option[layout.Prior],
+    take plan: native.SourcePlan,
+) -> native.SavedImage {
+    let mut spans: List[(String, u64, u64)] = []
+    let text: u64 = int.widen(ir.word_le::[u32](obj, 104 + 48))
+    let size = list.len(link.image)
+    let mut patches: List[native.ShellPatch] = []
+    for page in 0u64 .. (size + 4095) / 4096 {
+        let lo = page * 4096
+        let hi = if size < lo + 4096 {
+            size
+        } else {
+            lo + 4096
+        }
+        if ir.slice_list(obj, text + lo, text + hi) == ir.slice_list(link.image, lo, hi) {
+            continue
+        }
+        for word in lo / 8 .. hi / 8 {
+            let site = word * 8
+            let original: u64 = ir.word_le(link.image, site)
+            if original != ir.word_le::[u64](obj, text + site) {
+                ir.push(
+                    mut patches,
+                    native.ShellPatch(
+                        site: site,
+                        original: original,
+                        data_offset: 0,
+                        addend: 0,
+                        load: false,
+                    ),
+                )
+            }
+        }
+    }
+    let count: u64 = int.widen(ir.word_le::[u32](obj, 96))
+    for k in 0u64 .. count {
+        let at = 104 + k * 80
+        let off: u64 = int.widen(ir.word_le::[u32](obj, at + 48))
+        let len: u64 = ir.word_le(obj, at + 40)
+        for name in [".eh_frame.hirsel", ".debug_info", ".debug_line", ".debug_str"] {
+            let field = if name == ".eh_frame.hirsel" {
+                "__eh_frame"
+            } else {
+                ir.cat2("__", string.slice(name, 1, string.byte_len(name)))
+            }
+            if bytes_eq_at(obj, at, string.as_bytes(field), 0, string.byte_len(field))
+                && obj[at + string.byte_len(field)] == 0 {
+                ir.push(mut spans, (ir.dup(name), off, len))
+            }
+        }
+    }
+    let mut table = native.save_image(
+        s,
+        link,
+        sha256_bytes(obj),
+        ir.dup(shell_digest),
+        tasks,
+        native.Region(off: text, len: size, vaddr: 0),
+        native.Region(off: text + size, len: ir.word_le::[u64](obj, 144) - size, vaddr: size),
+        0,
+        take patches,
+        take prior,
+    )
+    table.plan = take plan
+    table.plan.sources = (table.data.off + source_at, list.len(sources))
+    index_parts(mut table, link, unwind, spans, debug, sources, source_at)
+    take table
 }

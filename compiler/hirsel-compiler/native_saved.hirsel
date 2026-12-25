@@ -61,7 +61,6 @@ pub type SavedImage: codec {
     prefix: u64,
     frames: (u64, u64),
     header: (u64, u64),
-    dead_bytes: u64,
     entry_name_row: member.Symbol,
     runtime_start: u64,
     runtime: List[Routine],
@@ -93,62 +92,6 @@ fn opens_point(item: member.Member, names: List[String]) -> bool {
         }
     }
     false
-}
-
-// A checked generic instance can have a different function number in the next check.
-// Its definition and the calls reaching it still occupy the same image rows.
-fn rebind_rows(mut old: layout.Prior, members: List[member.Member]) {
-    let n = list.len(members)
-    if n > list.len(old.rows) {
-        return
-    }
-    let mut renamed = member.symbol_table()
-    for i in 0u64 .. n {
-        let row = view old.rows[i]
-        let current = view members[i]
-        if list.len(row.definitions) != list.len(current.defs) {
-            return
-        }
-        for j in 0u64 .. list.len(current.defs) {
-            let from = row.definitions[j].0
-            let to = current.defs[j].symbol
-            if from == to {
-                continue
-            }
-            match (from, to) {
-                (member.Function(_), member.Function(id)) | (member.Pool(_), member.Pool(id)) => {
-                    member.symbol_set(mut renamed, from, int.widen(id))
-                }
-                _ => return,
-            }
-        }
-    }
-    if member.symbol_count(renamed) == 0 {
-        return
-    }
-    for i in 0u64 .. list.len(old.rows) {
-        for j in 0u64 .. list.len(old.rows[i].patches) {
-            let target = old.rows[i].patches[j].target
-            match target {
-                member.Function(_) => {
-                    if let Some(id) = member.symbol_get(renamed, target) {
-                        old.rows[i].patches[j].target = member.Function(ir.narrow(id))
-                    }
-                }
-                member.Pool(_) => {
-                    if let Some(id) = member.symbol_get(renamed, target) {
-                        old.rows[i].patches[j].target = member.Pool(ir.narrow(id))
-                    }
-                }
-                _ => (),
-            }
-        }
-        if i < n {
-            for j in 0u64 .. list.len(old.rows[i].definitions) {
-                old.rows[i].definitions[j].0 = members[i].defs[j].symbol
-            }
-        }
-    }
 }
 
 fn code_key(inputs: Inputs, item: member.Member) -> Digest {
@@ -227,6 +170,40 @@ fn same_patches(row: layout.Slot, item: member.Member, from_page: bool) -> bool 
     true
 }
 
+// Function numbers can be reassigned after a source insertion. The page
+// key names a candidate only. Literal fields, patches and sections still
+// have to match, and changed definition names require fresh resolution.
+fn rebind_rows(mut old: layout.Prior, members: List[member.Member], inputs: Inputs) {
+    let mut keys: Map[Digest, u64] = map.new()
+    let mut indexed = false
+    for item in members {
+        let sym = item.header.origin
+        let member.Function(_) = sym else {
+            continue
+        }
+        let key = code_key(inputs, item)
+        if key == [0; 8] {
+            continue
+        }
+        if let Some(k) = member.symbol_get(old.old_by_origin, sym) && old.rows[k].code_key == key {
+            continue
+        }
+        if !indexed {
+            for i in 0u64 .. list.len(old.rows) {
+                let prior = old.rows[i].code_key
+                if prior != [0; 8] {
+                    ir.map_insert(mut keys, prior, i)
+                }
+            }
+            indexed = true
+        }
+        if let Some(index) = ir.map_get(keys, key) {
+            old.rebound = true
+            member.symbol_set(mut old.old_by_origin, sym, index)
+        }
+    }
+}
+
 fn link_features(
     mut s: Session,
     members: List[member.Member],
@@ -235,7 +212,7 @@ fn link_features(
 ) -> (u64, bool) {
     let mut checked = member.symbol_table()
     if let Some(mut old) = s.old_link {
-        rebind_rows(mut old, members)
+        rebind_rows(mut old, members, inputs)
         for id in inputs.checked {
             member.symbol_set(mut checked, member.Function(id), 0)
         }
@@ -252,6 +229,15 @@ fn link_features(
             points = points || opens_point(item, names)
             continue
         }
+        let k = match view s.old_link {
+            Some(
+                old,
+            ) => option.unwrap_or(
+                member.symbol_get(old.old_by_origin, item.header.origin),
+                list.len(old.rows),
+            ),
+            None => 0u64,
+        }
         let key = code_key(inputs, item)
         let (
             digest,
@@ -261,8 +247,8 @@ fn link_features(
             old,
         ) = view s
             .old_link && list.is_empty(item.exec.source.stops)
-            && same_page(key, item, old, i, checked) {
-            (old.rows[i].digest, true, old.rows[i].lines)
+            && same_page(key, item, old, k, checked) {
+            (old.rows[k].digest, true, old.rows[k].lines)
         } else {
             (check.digest_bytes(item.bytes), false, line_key(item))
         }
@@ -273,10 +259,10 @@ fn link_features(
         ) = if let Some(
             old,
         ) = view s
-            .old_link && i < list.len(old.rows)
-            && old.rows[i].digest == digest
-            && same_patches(old.rows[i], item, from_page) {
-            (old.rows[i].cpu_features, old.rows[i].has_opens_point, true)
+            .old_link && k < list.len(old.rows)
+            && old.rows[k].digest == digest
+            && same_patches(old.rows[k], item, from_page) {
+            (old.rows[k].cpu_features, old.rows[k].has_opens_point, true)
         } else {
             (member_features(item, target, ops), opens_point(item, names), false)
         }
@@ -338,10 +324,15 @@ fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
     }
     let mut changed = false
     for i in 0u64 .. first {
-        if i > 0 && i < list.len(s.features) && s.features[i].matches {
+        if i > 0
+            && i < list.len(s.features)
+            && s.features[i].matches
+            && old.rows[i].origin == members[i].header.origin
+            && old.rows[i].code_key == s.features[i].code_key {
             continue
         }
-        if old.rows[i].patches != members[i].refs {
+        if old.rows[i].origin != members[i].header.origin
+            || old.rows[i].patches != members[i].refs {
             changed = true
             break
         }
@@ -409,11 +400,14 @@ pkg fn save_image(
             )
         }
         if i < list.len(rows)
+            && i < s.runtime_start
             && i > 0
             && i < list.len(s.features)
             && s.features[i].matches
+            && rows[i].origin == item.header.origin
+            && rows[i].digest == code_digest
+            && rows[i].patches == item.refs
             && rows[i].sections == item.sections {
-            // The patches were rebound in place for this link. Keep their allocation.
             rows[i].origin = item.header.origin
             rows[i].code_key = s.features[i].code_key
             rows[i].lines = s.features[i].lines
@@ -453,6 +447,7 @@ pkg fn save_image(
             definitions: layout.symbols_at(item),
             sections: ir.dup(item.sections),
             patches: ir.dup(item.refs),
+            rel32: layout.relative_fields(item),
             literals: ir.dup(item.exec.literals),
             frame: item.exec.frame,
             guarded: item.exec.guarded,
@@ -501,7 +496,6 @@ pkg fn save_image(
         prefix: prefix,
         frames: (0, 0),
         header: (0, 0),
-        dead_bytes: link.dead_bytes,
         entry_name_row: link.members[0].header.origin,
         runtime_start: s.runtime_start,
         runtime: take runtime,

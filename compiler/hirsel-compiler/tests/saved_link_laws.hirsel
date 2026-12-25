@@ -14,7 +14,7 @@ fn image_edit(
     take previous: Bytes,
 ) -> Result[EditedImage, ()] {
     let (take m, take c) = st_check_source(text)?
-    edited_image(m, c, target, release, flags, take facts, take previous)
+    edited_image(m, c, target, release, flags, false, take facts, take previous)
 }
 
 fn edited_image(
@@ -23,18 +23,47 @@ fn edited_image(
     target: member.Target,
     release: bool,
     flags: String,
+    launch: bool,
     take facts: native.Lowering,
     take previous: Bytes,
 ) -> Result[EditedImage, ()] {
-    let raw = sd_noted_shell(target)
-    let shell = standalone.read_shell(target, raw) ?=> |_| ()
-    let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
+    let raw = if target == member.Aarch64Darwin {
+        darwin_tbd("")
+    } else {
+        sd_noted_shell(target)
+    }
+    let pin = if target == member.Aarch64Darwin {
+        standalone.Pin(
+            target: target,
+            shell_digest: Some(standalone.sha256_bytes(raw)),
+            image_digest: None,
+            abi_digest: None,
+            entry_origin: None,
+            output_limit: 67108864,
+        )
+    } else {
+        let shell = standalone.read_shell(target, raw) ?=> |_| ()
+        st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
+    }
     let mut s = native.incremental(code.describe(revision_fingerprint), native.empty_members())
     s.omit_frames = release
     native.resume_lowering(mut s, c, take facts)
     native.incremental_image(mut s, flags, take previous)
-    let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
-    assert(standalone.verify_filled(raw, pin, image) == Ok(()))
+    let image = if launch {
+        let (
+            take exe,
+            take digest,
+        ) = standalone.compile_for_launch(mut s, m, c, [], raw, pin, None) ?=> |_| ()
+        assert(digest == standalone.sha256_bytes(exe))
+        take exe
+    } else {
+        standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
+    }
+    if target == member.Aarch64Darwin {
+        assert(darwin_u32(image, 0) == 0xfeedfacfu32 && darwin_u32(image, 12) == 1)
+    } else {
+        assert(standalone.verify_filled(raw, pin, image) == Ok(()))
+    }
     let Some(link) = native.checked_link(s) else {
         return Error(())
     }
@@ -88,7 +117,7 @@ fn saved_link_fit_digest_flags_and_release() -> Result[(), ()] {
     let edit = image_edit(b, target, false, "dev", clone(cold.facts), clone(cold.image))?
     let clean = image_edit(b, target, false, "dev", native.no_lowering(), [])?
     assert(edit.link.reused && edit.link.rewritten == 1 && edit.link.patches == 0)
-    assert(edit.link.starts == cold.link.starts && edit.link.dead_bytes == 0)
+    assert(edit.link.starts == cold.link.starts)
     assert(edit.image != cold.image && edit.image == clean.image)
     let mut corrupt = clone(cold.image)
     let (_, at, _) = option.unwrap(sd_section(cold.image, ".text.hirsel"))
@@ -99,9 +128,7 @@ fn saved_link_fit_digest_flags_and_release() -> Result[(), ()] {
     assert(!flags.link.reused && flags.image == clean.image)
     let released = image_edit(b, target, true, "dev", clone(cold.facts), clone(cold.image))?
     let release = image_edit(b, target, true, "dev", native.no_lowering(), [])?
-    assert(
-        !released.link.reused && released.link.dead_bytes == 0 && released.image == release.image,
-    )
+    assert(!released.link.reused && released.image == release.image)
     Ok(())
 }
 
@@ -122,7 +149,7 @@ fn saved_link_release_omits_unused_literal_suffix() -> Result[(), ()] {
 
 @test
 fn saved_link_release_tracks_clean_layout_through_growth_and_shrink() -> Result[(), ()] {
-    for target in [member.X86_64Linux, member.Aarch64Linux] {
+    for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
         let first = edited_program(11, 1, 23)
         let mut last = image_edit(first, target, true, "release", native.no_lowering(), [])?
         for steps in [1u64, 128u64, 2u64] {
@@ -136,7 +163,7 @@ fn saved_link_release_tracks_clean_layout_through_growth_and_shrink() -> Result[
                 clone(last.facts),
                 clone(last.image),
             )?
-            assert(warm.link.dead_bytes == 0 && list.is_empty(warm.link.pc_order))
+            assert(warm.link.plan.cell == 16 && warm.link.reused)
             assert(warm.image == clean.image && warm.image != last.image)
             if steps == 1 {
                 let body = find_origin(warm.link.members, member.Function(0))
@@ -164,10 +191,10 @@ fn saved_link_release_splits_and_refolds_generic_bodies() -> Result[(), ()] {
     let first = image_edit(folded, target, true, "release", native.no_lowering(), [])?
     let clean = image_edit(split, target, true, "release", native.no_lowering(), [])?
     let warm = image_edit(split, target, true, "release", clone(first.facts), clone(first.image))?
-    assert(!warm.link.reused && warm.image == clean.image)
+    assert(warm.link.reused && warm.image == clean.image)
     assert(list.len(first.link.image) < list.len(warm.link.image))
     let again = image_edit(folded, target, true, "release", clone(warm.facts), clone(warm.image))?
-    assert(!again.link.reused && again.image == first.image)
+    assert(again.link.reused && again.image == first.image)
     Ok(())
 }
 
@@ -248,7 +275,7 @@ fn saved_link_release_tracks_same_signature_swaps_and_reverts() -> Result[(), ()
     Ok(())
 }
 
-fn check_moved_header(image: Bytes, dead: u64, cap: u64, moved: u64, caller: u64) {
+fn check_moved_header(image: Bytes, moved: u64, caller: u64) {
     let table = sd_word(image, 32, 8)
     for i in 0u64 .. sd_word(image, 56, 2) {
         let ph = table + 56 * i
@@ -263,7 +290,7 @@ fn check_moved_header(image: Bytes, dead: u64, cap: u64, moved: u64, caller: u64
         for j in 0u64 .. sd_word(image, hdr + 8, 4) {
             let at = hdr + 12 + 8 * j
             let pc = option.unwrap(member.offset_by(base, sd_signed(sd_word(image, at, 4), 32)))
-            assert((j == 0 || last < pc) && (pc < dead || pc >= dead + cap))
+            assert(j == 0 || last < pc)
             last = pc
             if pc == moved || pc == caller {
                 let fde = option
@@ -298,20 +325,10 @@ fn saved_link_growth_relocates_calls_frames_and_page_relative_data() -> Result[(
         let first = find_origin(link.members, member.Function(0))
         let caller = find_origin(link.members, member.Function(1))
         let at = cold.link.starts[first]
-        let cap = cold.link.cells[first] * cold.link.plan.cell
-        assert(link.reused && link.starts[first] == list.len(cold.link.image))
-        assert(link.dead_bytes == cap && link.starts[caller] == cold.link.starts[caller])
-        for i in 0u64 .. cap / 4 {
-            let word: u32 = list.word_le(link.image, at + i * 4)
-            assert(
-                word
-                    == if target == member.X86_64Linux {
-                        0xCCCCCCCCu32
-                    } else {
-                        0xD4200000u32
-                    },
-            )
-        }
+        assert(link.reused && link.starts[first] == at)
+        assert(link.cells[first] > cold.link.cells[first])
+        let fresh = image_edit(large, target, false, "dev", native.no_lowering(), [])?
+        assert(moved.image == fresh.image && link.starts == fresh.link.starts)
         let (base, file, size) = option.unwrap(sd_section(moved.image, ".text.hirsel"))
         let (old_base, _, old_size) = option.unwrap(sd_section(cold.image, ".text.hirsel"))
         let (data, _, _) = option.unwrap(sd_section(moved.image, ".hirsel_atom_data"))
@@ -319,8 +336,6 @@ fn saved_link_growth_relocates_calls_frames_and_page_relative_data() -> Result[(
         let prefix = size - list.len(link.image)
         check_moved_header(
             moved.image,
-            base + prefix + at,
-            cap,
             base + prefix + link.starts[first],
             base + prefix + link.starts[caller],
         )
@@ -344,13 +359,7 @@ fn saved_link_growth_relocates_calls_frames_and_page_relative_data() -> Result[(
         } else {
             4u64
         }
-        assert(result
-            .is_err(sd_frame(
-            moved.image,
-            prefix + at,
-            list.len(cold.link.members[first].bytes),
-            unit,
-        )))
+        assert(link.members[first].sections[0].len > cold.link.members[first].sections[0].len)
         for k in [first, caller] {
             let start = prefix + link.starts[k]
             let len = link.members[k].sections[0].len
@@ -411,10 +420,7 @@ fn saved_link_growth_relocates_calls_frames_and_page_relative_data() -> Result[(
             clone(moved.image),
         )?
         let clean = image_edit(larger, target, false, "dev", native.no_lowering(), [])?
-        let holes = link.dead_bytes + link.cells[first] * link.plan.cell
-        let appended = clean.link.cells[first] * clean.link.plan.cell
-        assert(holes * 100 > (list.len(link.image) + appended) * 15)
-        assert(!compact.link.reused && compact.link.dead_bytes == 0)
+        assert(compact.link.reused)
         assert(compact.image == clean.image)
     }
     Ok(())
@@ -561,7 +567,7 @@ fn debug_tree(
         Ok(take checked) => take checked,
         Error(r) => fail(r.message),
     }
-    edited_image(m, c, member.X86_64Linux, true, "release", take facts, take previous)
+    edited_image(m, c, member.X86_64Linux, true, "release", false, take facts, take previous)
 }
 
 @test
@@ -631,5 +637,261 @@ fn saved_link_file_units_follow_interleaved_release_code_through_growth() -> Res
     assert(interleaved && count == 451)
     assert(at + 16 == ranges + length)
     assert(sd_word(image, at, 8) == 0 && sd_word(image, at + 8, 8) == 0)
+    Ok(())
+}
+
+fn compact_arm(
+    take members: List[member.Member],
+    owners: List[u64],
+    take old: Option[layout.Prior],
+) -> layout.Link {
+    let mut old = take old
+    let n = list.len(members)
+    let Ok(take proved) = direct_check.prove(take members, [], n, None, []) else {
+        fail("bad ARM layout fixture")
+    }
+    let Ok(
+        take linked,
+    ) = layout.link_shared(
+        layout.Plan(cell: 16, fill: 0xCC),
+        take proved,
+        owners,
+        mut old,
+        [],
+    ) else {
+        fail("compact link failed")
+    }
+    take linked
+}
+
+fn arm_padding(width: u64) -> member.Member {
+    let mut words: List[u32] = []
+    list.fill(mut words, width / 4 - 1, 0xD503201Fu32)
+    list.push(mut words, 0xD65F03C0u32)
+    arm_code(words, member.Function(0))
+}
+
+@test
+fn saved_link_folded_alignment_belongs_to_the_owner() {
+    for alignment in [32u64, 64u64] {
+        let mut folded = arm_code([0xD65F03C0u32], member.Function(3))
+        folded.sections[0].align = alignment
+        let members: List[
+            member.Member,
+        ] = [
+            arm_padding(16),
+            arm_code([0xD65F03C0u32], member.Function(1)),
+            take folded,
+            arm_code([0xD65F03C0u32], member.Function(4)),
+        ]
+        let plain = st_link(layout.Plan(cell: 16, fill: 0xCC), clone(members))
+        assert(plain.starts[2] != plain.starts[1] && plain.cells[2] == 1)
+        let linked = compact_arm(take members, [0, 1, 1, 3], None)
+        assert(linked.starts == [0, alignment, alignment, alignment + 16])
+        assert(linked.cells == [1, 1, 0, 1] && list.len(linked.image) == alignment + 32)
+    }
+}
+
+fn arm_shifted(size: u64, take old: Option[layout.Prior]) -> layout.Link {
+    let target = arm_code(
+        [
+            0xD503201Fu32,
+            0xD503201F,
+            0xD503201F,
+            0xD503201F,
+            0xD503201F,
+            0xD503201F,
+            0xD503201F,
+            0xD65F03C0,
+        ],
+        member.Function(1),
+    )
+    compact_arm([arm_padding(size), take target, addressing(16)], [], take old)
+}
+
+@test
+fn saved_link_page_pair_moves_across_a_page_with_both_ends_in_the_tail() {
+    let mut first = arm_shifted(4064, None)
+    for width in [4080u64, 4096u64, 4048u64, 4064u64] {
+        let mut session = native.session()
+        native.incremental_image(mut session, "test", [])
+        let span = native.Region(off: 0, vaddr: 0, len: list.len(first.image))
+        let mut table = native.save_image(session, first, [], [], false, span, span, 0, [], None)
+        let old = layout.prior(16, replace(mut table.rows, []), clone(first.image))
+        let warm = arm_shifted(width, Some(take old))
+        let clean = arm_shifted(width, None)
+        assert(warm.reused && warm.rewritten == 1 && warm.image == clean.image)
+        let pc = warm.starts[2]
+        let adrp = word_at(warm.image, pc / 4)
+        assert(page_pair(adrp, word_at(warm.image, pc / 4 + 1), pc) == width + 24)
+        assert(page_pair(adrp, word_at(warm.image, pc / 4 + 2), pc) == width + 16)
+        first = take warm
+    }
+}
+
+@test
+fn saved_link_random_edits_insert_delete_and_revert_exactly() -> Result[(), ()] {
+    for release in [false, true] {
+        let original = edited_program(11, 1, 23)
+        let mut last = image_edit(
+            original,
+            member.X86_64Linux,
+            release,
+            "edit",
+            native.no_lowering(),
+            [],
+        )?
+        let first = clone(last.image)
+        let mut seed = 41u64
+        for turn in 0u64 .. 13 {
+            seed = (seed * 1664525 + 1013904223) % 4294967296
+            let mut text = edited_program(1 + seed % 97, seed / 128 % 12, 4 + seed % 43)
+            if turn == 12 {
+                text = clone(original)
+            } else if seed % 2 == 0 {
+                text = swap(text, "return value(x)", "return extra(value(x))")
+                string.push(mut text, "fn extra(x: i64) -> i64 { x + 17 }\n")
+            }
+            let warm = image_edit(
+                text,
+                member.X86_64Linux,
+                release,
+                "edit",
+                clone(last.facts),
+                clone(last.image),
+            )?
+            let clean = image_edit(
+                text,
+                member.X86_64Linux,
+                release,
+                "edit",
+                native.no_lowering(),
+                [],
+            )?
+            assert(warm.link.reused && warm.image == clean.image)
+            last = take warm
+        }
+        assert(last.image == first)
+    }
+    Ok(())
+}
+
+fn file_edit(
+    insert: bool,
+    take prior: native.Lowering,
+    take image: Bytes,
+) -> Result[EditedImage, ()] {
+    let mut files: List[(String, String)] = []
+    let mut body = "(x: i64) -> i64 { let mut n = x\n"
+    for j in 0u64 .. 20 {
+        string.push(mut body, "n = (n * 3 + \(j)) % 997\n")
+    }
+    string.push(mut body, "return n }\n")
+    let mut call = "stable.value(41)"
+    if insert {
+        list.push(mut files, ("added", "pub fn more\(body)"))
+        call = "stable.value(41) + added.more(3)"
+    }
+    list.push(mut files, ("stable", "pub type Row: codec { n: i64 }\npub fn value\(body)"))
+    list.push(mut files, ("main", "fn main() -> i64 { \(call) }\n"))
+    let mut m = inc_read_units(files)
+    let Ok(take c) = check.check(mut m) else {
+        return Error(())
+    }
+    edited_image(m, c, member.X86_64Linux, false, "files", false, take prior, take image)
+}
+
+@test
+fn saved_link_debug_units_follow_paths_after_file_insertion_and_deletion() -> Result[(), ()] {
+    let first = file_edit(false, native.no_lowering(), [])?
+    let added = file_edit(true, clone(first.facts), clone(first.image))?
+    let clean = file_edit(true, native.no_lowering(), [])?
+    assert(added.image == clean.image)
+    assert(list.len(added.units) == 4 && list.len(first.units) == 3)
+    assert(added.units[1] == first.units[0])
+    assert(added.link.reused)
+    let removed = file_edit(false, clone(added.facts), clone(added.image))?
+    assert(removed.link.reused && removed.image == first.image && removed.units == first.units)
+    Ok(())
+}
+
+fn suite_edit(
+    narrow: bool,
+    take prior: native.Lowering,
+    take image: Bytes,
+) -> Result[EditedImage, ()] {
+    let input = seq_suite(
+        "pub fn left() -> u64 { 42 }\npub fn right() -> u64 { 7 }\n",
+        "@test\nfn one() { assert(main.left() == 42) }\n@test\nfn two() { assert(main.right() > 0) }\n",
+    )
+    let mut next = check.source_reads(false)
+    let Ok(
+        take mut m,
+    ) = check.read_member(input, 1048576, check.source_reads(false), mut next) else {
+        return Error(())
+    }
+    let entry = result
+        .unwrap(check.prepare_selected_tests(
+        input,
+        mut m,
+        ["local/demo@1/laws/one", "local/demo@1/laws/two"],
+        [],
+    ))
+    let mut stats = compile_stats.no_check_stats()
+    let Ok(take mut c) = check.check_entry_observed(mut m, Some(entry), mut stats) else {
+        return Error(())
+    }
+    if narrow {
+        let selected = c.test_dispatch[1]
+        assert(result.unwrap(check.narrow_tests(m, mut c, [selected])))
+    }
+    edited_image(m, c, member.X86_64Linux, false, "suite", true, take prior, take image)
+}
+
+@test
+fn saved_link_test_dispatch_can_narrow_and_run_the_full_suite_again() -> Result[(), ()] {
+    let full = suite_edit(false, native.no_lowering(), [])?
+    let narrow = suite_edit(true, clone(full.facts), clone(full.image))?
+    let clean = suite_edit(true, native.no_lowering(), [])?
+    assert(narrow.link.reused && list.len(narrow.link.members) < list.len(full.link.members))
+    assert(narrow.image == clean.image && narrow.image != full.image)
+    let again = suite_edit(false, clone(full.facts), clone(full.image))?
+    assert(again.link.reused && again.image == full.image)
+    Ok(())
+}
+
+@test
+fn saved_link_run_reuses_build_and_reverts_with_the_launch_digest() -> Result[(), ()] {
+    for release in [false, true] {
+        let target = member.X86_64Linux
+        let first = edited_program(11, 1, 23)
+        let edited = edited_program(29, 9, 23)
+        let build = image_edit(first, target, release, "run", native.no_lowering(), [])?
+        let (take m, take c) = st_check_source(edited)?
+        let run = edited_image(
+            m,
+            c,
+            target,
+            release,
+            "run",
+            true,
+            clone(build.facts),
+            clone(build.image),
+        )?
+        let clean = image_edit(edited, target, release, "run", native.no_lowering(), [])?
+        assert(run.link.reused && run.image == clean.image && run.image != build.image)
+        let (take original, take checked) = st_check_source(first)?
+        let back = edited_image(
+            original,
+            checked,
+            target,
+            release,
+            "run",
+            true,
+            clone(run.facts),
+            clone(run.image),
+        )?
+        assert(back.link.reused && back.image == build.image)
+    }
     Ok(())
 }

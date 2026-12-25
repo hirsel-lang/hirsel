@@ -40,7 +40,8 @@ fn stamp_place(
         return
     }
     let i = check.source_file(m, offset)
-    ir.put_word_le(mut buf, i + 1)
+    ir.put_word_le(mut buf, 1u64)
+    put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
     ir.put_word_le(mut buf, int.widen::[u32, u64](offset) - m.units[i].start)
     ir.map_insert(mut files, i, true)
 }
@@ -107,16 +108,6 @@ fn unit_stamp(
             stamp_body(mut buf, m, c, call.base, true, mut files)
             ir.put_word_le(mut buf, call.call)
         }
-        if let member.Function(id) = d.symbol {
-            if let Some((digest, _)) = map.get(s.inputs.slots, id) {
-                ir.put_byte(mut buf, 1u8)
-                for j in 0u64 .. 8 {
-                    ir.put_word_le(mut buf, digest[j])
-                }
-                continue
-            }
-        }
-        ir.put_byte(mut buf, 0u8)
         ir.put_word_le(mut buf, list.len(src.rows))
         for site in src.rows {
             ir.put_word_le(mut buf, site.insn)
@@ -124,7 +115,6 @@ fn unit_stamp(
         }
     }
     for (i, _) in files {
-        ir.put_word_le(mut buf, i)
         ir.put_bytes(mut buf, hashes[i])
         if generated[i] {
             ir.put_word_le(mut buf, 0u64)
@@ -147,6 +137,7 @@ fn saved_unit(
     s: native.Session,
     code: List[CodeSite],
     k: u64,
+    files: Map[String, u64],
     stamp: Bytes,
     previous: Bytes,
 ) -> Option[DebugUnit] {
@@ -206,12 +197,17 @@ fn saved_unit(
     if first != list.len(u.addresses) {
         return None
     }
+    let mut current: List[(String, u64)] = []
+    for (name, _) in u.files {
+        let index = ir.map_get(files, name)?
+        ir.push(mut current, (ir.dup(name), index))
+    }
     Some(DebugUnit(
         bases: (u.line_base, u.strs_base),
         code: ir.dup(code),
         bindings: [],
         stamp: ir.dup(stamp),
-        files: ir.dup(u.files),
+        files: take current,
         info: take info,
         line: take line,
         strs: take strs,
@@ -235,10 +231,8 @@ fn saved_frame(
     let Some(old) = view s.old_link else {
         return None
     }
-    if k >= list.len(old.rows) {
-        return None
-    }
-    let row = view old.rows[k]
+    let index = member.symbol_get(old.old_by_origin, item.header.origin)?
+    let row = view old.rows[index]
     let span = row.fde?
     let digest = if k > 0 && k < list.len(s.features) {
         s.features[k].digest
@@ -259,8 +253,8 @@ fn saved_frame(
 fn index_parts(
     mut table: native.SavedImage,
     link: layout.Link,
-    prog: Program,
-    sections: List[evidence.ElfSection],
+    unwind: List[UnwindFde],
+    sections: List[(String, u64, u64)],
     debug: DebugUnits,
     sources: Bytes,
     source_at: u64,
@@ -269,23 +263,28 @@ fn index_parts(
     let mut line = 0u64
     let mut strs = 0u64
     let mut frame = 0u64
-    for section in sections {
-        match section.name {
+    for (name, off, size) in sections {
+        match name {
             ".debug_info" => {
-                info = section.off
+                info = off
             },
             ".debug_line" => {
-                line = section.off
+                line = off
             },
             ".debug_str" => {
-                strs = section.off
+                strs = off
             },
             ".eh_frame_hdr" => {
-                table.header = (section.off, section.size)
+                table.header = (off, size)
             },
             ".eh_frame.hirsel" => {
-                table.frames = (section.off, section.size)
-                frame = section.off + list.len(standard_cie(table.target))
+                table.frames = (off, size)
+                frame = off
+                    + if table.target == member.Aarch64Darwin {
+                        24u64
+                    } else {
+                        list.len(standard_cie(table.target))
+                    }
             },
             _ => (),
         }
@@ -320,26 +319,30 @@ fn index_parts(
             table.rows[site.slot].cu_idx = Some(k)
         }
     }
-    for pos in 0u64 .. list.len(link.members) {
-        let i = layout.by_pc(link, pos)
+    for i in 0u64 .. list.len(link.members) {
         if let Some(kept) = view debug.frames {
             if let Some((offset, size)) = kept.programs[i] {
                 table.rows[i].fde = Some((table.frames.0 + offset, size))
             }
             continue
         }
-        if frame == 0 || f >= list.len(prog.unwind) {
+        if link.cells[i] == 0 || frame == 0 || f >= list.len(unwind) {
             continue
         }
         let item = view link.members[i]
         let Some(cs) = member.code_section(item) else {
             continue
         }
-        let fde = view prog.unwind[f]
+        let fde = view unwind[f]
         if fde.pc_offset == table.prefix + link.starts[i] + item.sections[cs].start {
             let size = list.len(fde.program)
-            table.rows[i].fde = Some((frame + 17, size))
-            frame += (17 + size + 7) / 8 * 8
+            let header = if table.target == member.Aarch64Darwin {
+                25u64
+            } else {
+                17u64
+            }
+            table.rows[i].fde = Some((frame + header, size))
+            frame += (header + size + 7) / 8 * 8
             f += 1
         }
     }
@@ -605,10 +608,10 @@ fn prior_frames(
     }
     let mut programs: List[Option[(u64, u64)]] = list.with_capacity(list.len(link.members))
     ir.fill(mut programs, list.len(link.members), None)
-    for pos in 0u64 .. list.len(link.members) {
-        let i = layout.by_pc(link, pos)
+    for i in 0u64 .. list.len(link.members) {
         let item = view link.members[i]
-        let row = view old.rows[i]
+        let index = member.symbol_get(old.old_by_origin, item.header.origin)?
+        let row = view old.rows[index]
         if link.cells[i] == 0 && row.slot_cap == 0 {
             continue
         }
@@ -627,7 +630,7 @@ fn prior_frames(
         if i > 0 && i < list.len(s.features) && s.features[i].from_page && s.features[i].matches {
             continue
         }
-        let fresh = member_frames(link, prefix, arm, pos, pos + 1, None, [])
+        let fresh = member_frames(link, prefix, arm, i, i + 1, None, [])
         if let Some((site, n)) = row.fde {
             if list.len(fresh) != 1 || fresh[0].program != ir.slice_list(image, site, site + n) {
                 return None

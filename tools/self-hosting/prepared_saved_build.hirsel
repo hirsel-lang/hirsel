@@ -470,7 +470,7 @@ fn modified(dir: Dir, path: String) -> Option[i64] waits {
 
 /// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
 /// replaces an index it cannot open.
-pub const HISTORY: String = "history.v13"
+pub const HISTORY: String = "history.v14"
 
 // Two indexes, rewritten only under the cache lock, and 256 shards of files.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
@@ -884,6 +884,10 @@ fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
         TestPrograms(programs) => {
             for program in programs {
                 charge_blob(mut live, mut size, program.base)
+                if let Some((table, image)) = program.image {
+                    charge_blob(mut live, mut size, table)
+                    charge_blob(mut live, mut size, image)
+                }
                 for page in program.pages {
                     charge_blob(mut live, mut size, page.0)
                 }
@@ -1386,7 +1390,7 @@ fn save_using(
             take lowering,
             alone,
         ) => add_proofs(mut objects, take checkpoint, take lowering, alone, held, mut timed),
-        TestRevision(tag, seen, base) => {
+        TestRevision(tag, seen, base, take linked) => {
             let codec: std.codec.Codec[native.ProgramProofs] = std.codec.of()
             let mut data: Bytes = []
             std.codec.encode(codec, mut data, base) ?=> |_| "cannot encode native lowering"
@@ -1395,7 +1399,24 @@ fn save_using(
                 return Error(build_report.unsaved("lowered tests", size, HISTORY_OBJECT_BYTES))
             }
             let saved = add_object(mut objects, take data)
-            let mut program = TestProgram(tag: tag, save: 0, seen: seen, base: saved, pages: [])
+            let image = match take linked {
+                Some(
+                    (take table, take binary),
+                ) if list.len(table) + 1024 <= HISTORY_OBJECT_BYTES
+                    && list.len(binary) + 1024 <= HISTORY_OBJECT_BYTES => {
+                    let layout = add_object(mut objects, take table)
+                    Some((layout, add_object(mut objects, take binary)))
+                },
+                _ => None,
+            }
+            let mut program = TestProgram(
+                tag: tag,
+                save: 0,
+                seen: seen,
+                base: saved,
+                image: image,
+                pages: [],
+            )
             program.pages = replace(mut code, [])
             TestPrograms([take program])
         },
@@ -1890,30 +1911,22 @@ pub fn keep_build_check(
     LoweredRevision(guard, take lowering)
 }
 
-// Where a member's test builds keep the code they compiled. One row holds the entries of all its
-// test programs, and the key of each function names what the program decided about it.
-fn test_code_store(
+fn program_store(
     launcher: Launcher,
     request: Request,
-    inputs: Option[List[Bytes]],
+    owner: String,
     shell: Bytes,
 ) -> Option[ProgramStore] waits {
-    let Tests(_, _, opts) = view request.invocation else {
-        return None
-    }
-    let parts = view inputs?
     let store = result
         .ok(self_host.cache_open_default(launcher.workspace, launcher, None, None, true))?
     if !driver_call.owned_store(store) {
         return None
     }
     let mut key = history_scope()
-    // The writer and the target. The sources, options and grants are in each function's key.
-    list.append(mut key, parts[0])
-    list.append(mut key, parts[1])
+    list.append(mut key, writer_identity())
     list.append(mut key, standalone.sha256_bytes(shell))
-    list.append(mut key, standalone.sha256_bytes(string.as_bytes(opts.location)))
-    list.append(mut key, string.as_bytes(request.member))
+    list.append(mut key, standalone.sha256_bytes(string.as_bytes(request.native.triple)))
+    list.append(mut key, string.as_bytes(owner))
     Some(ProgramStore(
         store: take store,
         identity: standalone.sha256_bytes(key),
@@ -2150,7 +2163,7 @@ type ProgramStore {
 // The program that runs the tests of `request`. Only some of them may have to run, which changes
 // from build to build, so that is no part of its tag.
 fn program_tag(request: Request) -> Inline[u8, 32] {
-    let mut key = clone(b"hirsel.test.program.v1")
+    let mut key = clone(b"hirsel.program.v1")
     let options = compiler_flags_core.native_identity(request.native)
     list.append(mut key, standalone.sha256_bytes(string.as_bytes(options)))
     if let Tests(names, _, _) = view request.invocation {
@@ -2168,17 +2181,23 @@ fn resumed_code(
     checked: check.Checked,
     keys: check.Checkpoint,
     mut progress: Progress,
-) -> native.Session waits {
+) -> (native.Session, Bytes) waits {
     let mut timed = compile_stats.sections(observing(progress.observed))
     let rows = revisions(saving.store, saving.identity, 0, mut timed)
     let mut wanted: List[CodePage] = []
     let mut bases: List[native.ProgramProofs] = []
     let mut first = true
+    let mut prior: Option[(Blob, Blob)] = None
     if !list.is_empty(rows) {
         if let TestPrograms(programs) = view rows[0].pages {
             let (take pages, last) = program_pages(programs, saving.tag)
             wanted = take pages
             saving.seen = last
+            for program in programs {
+                if program.tag == saving.tag {
+                    prior = program.image
+                }
+            }
             let (
                 new,
                 take left,
@@ -2194,13 +2213,30 @@ fn resumed_code(
         code.describe(driver_call.decode_body_key),
         take members,
     )
+    let mut previous: Bytes = []
+    if let Some((table, image)) = prior {
+        let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
+        if let Some(take raw) = read_object(saving.store, table) {
+            if let Ok(take saved) = std.codec.decode(codec, raw) {
+                if let Some(take binary) = read_object(saving.store, image) {
+                    code.saved_image = Some(take saved)
+                    previous = take binary
+                }
+            }
+        }
+    }
     observe_sections(mut progress.observed, timed)
     code.stored = true
     native.resume_program(mut code, checked, keys.guard, first, take bases)
-    take code
+    (take code, take previous)
 }
 
-fn keep_code(saving: ProgramStore, mut code: native.Session, mut progress: Progress) waits {
+fn keep_code(
+    saving: ProgramStore,
+    mut code: native.Session,
+    image: Bytes,
+    mut progress: Progress,
+) waits {
     if observing(progress.observed) {
         let compiled = list.len(code.inputs.rows) - code.inputs.reused
         observe_tier(
@@ -2215,7 +2251,15 @@ fn keep_code(saving: ProgramStore, mut code: native.Session, mut progress: Progr
         return
     }
     let members = member_pages(code, saving.loaded)
-    let facts = TestRevision(saving.tag, saving.seen, take base)
+    let mut linked: Option[(Bytes, Bytes)] = None
+    if let Some(take table) = replace(mut code.saved_image, None) {
+        let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
+        let mut raw: Bytes = []
+        if result.is_ok(std.codec.encode(codec, mut raw, table)) {
+            linked = Some((take raw, clone(image)))
+        }
+    }
+    let facts = TestRevision(saving.tag, saving.seen, take base, take linked)
     compile_stats.leave(mut timed, "history_encode")
     let mut notes = ""
     // Saving only makes the next build faster, so a run reports a refusal and goes on.
