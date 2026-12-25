@@ -736,56 +736,140 @@ fn wasm_handle_state_transitions() -> Result[(), String] {
 fn wasm_session_phase_cleanup() -> Result[(), String] {
     let empty: Bytes = list.new()
     let mut out: Bytes = list.with_capacity(16)
+    let mod_bytes = engine_build([
+        (1, b"\x01\x60\x00\x01\x7f"),
+        (2, b"\x01\x03env\x04host\x00\x00"),
+        (3, b"\x01\x00"),
+        (5, b"\x01\x00\x01"),
+        (7, b"\x01\x04call\x00\x01"),
+        (10, b"\x01\x04\x00\x10\x00\x0b"),
+    ])
+    // Suspend a task instance while an owned sibling is also live, then abandon while suspended.
     let mut s = wasm_task_new(1, 1)
-    let k = wasm_next_key(mut s)
-    wasm_enter_guard(mut s)?
-    let tok = wasm_mint_token(mut s)
-    suspend_machine(mut s, k, WaitImport(bounds: false), 0, 1, tok)
+    let mut i_task = wasm_host_frame_zero(OP_INSTANTIATE)
+    i_task.module_id = 1
+    if contained_wasm(mut s, mut i_task, mod_bytes, mut out) != STATUS_OK {
+        return Error("phase instantiate task")
+    }
+    let mut i_owned = wasm_host_frame_zero(OP_INSTANTIATE)
+    i_owned.module_id = 2
+    i_owned.mode = 2
+    if contained_wasm(mut s, mut i_owned, mod_bytes, mut out) != STATUS_OK {
+        return Error("phase instantiate owned")
+    }
+    if wasm_session_live_count(s) != 2 {
+        return Error("live count before suspend")
+    }
+    let mut call = wasm_host_frame_zero(OP_CALL)
+    call.module_id = 1
+    call.result_tag = 1
+    call.fuel = 100000
+    call.a = 1
+    if contained_wasm(mut s, mut call, empty, mut out) != STEP_INVOKE || call.token == 0 {
+        return Error("phase call invoke")
+    }
+    let tok = call.token
     if !wasm_session_is_suspended(s) || !wasm_session_is_active(s) || wasm_session_is_reclaimed(s) {
         return Error("suspended phase flags")
     }
-    if let Ok(_) = wasm_enter_guard(mut s) {
-        return Error("reentrant guard allowed while suspended")
+    if wasm_session_live_count(s) != 2 {
+        return Error("live count while suspended")
     }
-    // clear_suspended closes guest-memory access atomically with leaving WaitImport.
-    clear_suspended(mut s)
-    if wasm_session_is_suspended(s) || !wasm_session_is_active(s) {
-        return Error("clear_suspended did not transition to SessionRunning")
+    // Reentrant ops while suspended must all refuse with ERR_REENTRANT.
+    let mut re_inst = wasm_host_frame_zero(OP_INSTANTIATE)
+    re_inst.module_id = 3
+    if contained_wasm(mut s, mut re_inst, mod_bytes, mut out) != STATUS_FAIL
+        || re_inst.error_code != ERR_REENTRANT {
+        return Error("reentrant instantiate while suspended")
     }
+    let mut re_call = wasm_host_frame_zero(OP_CALL)
+    re_call.module_id = 1
+    re_call.a = 1
+    if contained_wasm(mut s, mut re_call, empty, mut out) != STATUS_FAIL
+        || re_call.error_code != ERR_REENTRANT {
+        return Error("reentrant call while suspended")
+    }
+    let mut re_drop = wasm_host_frame_zero(OP_DROP_OWNED)
+    re_drop.module_id = 2
+    re_drop.mode = 2
+    re_drop.inst_id = i_owned.inst_id
+    re_drop.inst_gen = i_owned.inst_gen
+    if contained_wasm(mut s, mut re_drop, empty, mut out) != STATUS_FAIL
+        || re_drop.error_code != ERR_REENTRANT {
+        return Error("reentrant drop_owned while suspended")
+    }
+    // Guest access mutates/reads the owned suspended machine in place.
     let mut gm = wasm_host_frame_zero(OP_GUEST_SIZE)
     gm.token = tok
-    if contained_wasm(mut s, mut gm, empty, mut out) != STATUS_FAIL
-        || gm.error_code != ERR_INVALID_GUEST_MEM {
-        return Error("guest access succeeded after clear_suspended")
+    if contained_wasm(mut s, mut gm, empty, mut out) != STATUS_OK || gm.out != 65536 {
+        return Error("guest access while suspended")
+    }
+    // OP_ABANDON while suspended counts both the live sibling and the suspended machine.
+    let mut ab = wasm_host_frame_zero(OP_ABANDON)
+    if contained_wasm(mut s, mut ab, empty, mut out) != STATUS_OK || ab.count != 2 {
+        return Error("abandon from suspended count \(ab.count)")
+    }
+    if !wasm_session_is_reclaimed(s) || wasm_session_is_active(s) || wasm_session_is_suspended(s)
+        || wasm_session_live_count(s) != 0 {
+        return Error("phase after abandon")
+    }
+    let mut ab2 = wasm_host_frame_zero(OP_ABANDON)
+    if contained_wasm(mut s, mut ab2, empty, mut out) != STATUS_OK || ab2.count != 0 {
+        return Error("second abandon not idempotent")
     }
     let mut res = wasm_host_frame_zero(OP_RESUME_IMPORT)
     res.token = tok
+    res.count = 1
+    res.b = 7
+    res.fuel = 100000
     if contained_wasm(mut s, mut res, empty, mut out) != STATUS_FAIL
-        || res.error_code != ERR_NOT_SUSPENDED {
-        return Error("resume succeeded after clear_suspended")
-    }
-    // Reclaiming directly from WaitImport closes guest access and stays permanently reclaimed.
-    let tok2 = wasm_mint_token(mut s)
-    suspend_machine(mut s, k, WaitImport(bounds: false), 0, 1, tok2)
-    let mut ab = wasm_host_frame_zero(OP_ABANDON)
-    if contained_wasm(mut s, mut ab, empty, mut out) != STATUS_OK {
-        return Error("abandon from suspended")
-    }
-    if !wasm_session_is_reclaimed(s) || wasm_session_is_active(s) || wasm_session_is_suspended(s) {
-        return Error("phase after abandon")
-    }
-    wasm_leave_guard(mut s)
-    if !wasm_session_is_reclaimed(s) {
-        return Error("leave_guard un-reclaimed session")
-    }
-    if let Ok(_) = wasm_enter_guard(mut s) {
-        return Error("enter_guard succeeded after reclaim")
+        || res.error_code != ERR_RECLAIMED {
+        return Error("resume after abandon")
     }
     let mut gm2 = wasm_host_frame_zero(OP_GUEST_SIZE)
-    gm2.token = tok2
+    gm2.token = tok
     if contained_wasm(mut s, mut gm2, empty, mut out) != STATUS_FAIL
         || gm2.error_code != ERR_RECLAIMED {
         return Error("guest access after reclaim")
+    }
+    // Normal resume closes guest access and returns to idle with machine restored to live.
+    let mut s2 = wasm_task_new(1, 1)
+    let mut i2 = wasm_host_frame_zero(OP_INSTANTIATE)
+    i2.module_id = 1
+    if contained_wasm(mut s2, mut i2, mod_bytes, mut out) != STATUS_OK {
+        return Error("phase2 instantiate")
+    }
+    let mut c2 = wasm_host_frame_zero(OP_CALL)
+    c2.module_id = 1
+    c2.result_tag = 1
+    c2.fuel = 100000
+    c2.a = 1
+    if contained_wasm(mut s2, mut c2, empty, mut out) != STEP_INVOKE {
+        return Error("phase2 invoke")
+    }
+    let tok2 = c2.token
+    let mut r2 = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    r2.token = tok2
+    r2.count = 1
+    r2.b = 42
+    r2.fuel = 100000
+    if contained_wasm(mut s2, mut r2, empty, mut out) != STATUS_OK || r2.out != 42 {
+        return Error("phase2 resume")
+    }
+    if wasm_session_is_suspended(s2) || wasm_session_is_active(s2) || wasm_session_live_count(s2) != 1 {
+        return Error("phase2 after resume")
+    }
+    let mut gm3 = wasm_host_frame_zero(OP_GUEST_SIZE)
+    gm3.token = tok2
+    if contained_wasm(mut s2, mut gm3, empty, mut out) != STATUS_FAIL
+        || gm3.error_code != ERR_INVALID_GUEST_MEM {
+        return Error("guest access succeeded after resume")
+    }
+    let mut r3 = wasm_host_frame_zero(OP_RESUME_IMPORT)
+    r3.token = tok2
+    if contained_wasm(mut s2, mut r3, empty, mut out) != STATUS_FAIL
+        || r3.error_code != ERR_NOT_SUSPENDED {
+        return Error("second resume succeeded")
     }
     Ok(())
 }
@@ -918,39 +1002,44 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
     if let Ok(_) = wasm_select_target(2, false, k0) {
         return Error("target owned no key")
     }
-    let mut rt = wasm_task_new(7, 2)
-    wasm_enter_guard(mut rt)?
-    if let Ok(_) = wasm_enter_guard(mut rt) {
-        return Error("reentrant guard")
-    }
-    wasm_leave_guard(mut rt)
+    let mut rt_task = wasm_task_new(7, 2)
     let mut d = box_debit()
-    let Ok(take w0) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else {
-        return Error("acquire 1")
-    }
-    let mut w = take w0
     let Some((0, count_fn)) = wasm_export_get(m, "hwl_count") else {
         return Error("count")
     }
-    wasm_set_fuel(mut w, 1000000)
-    let _ = wasm_call(mut w, count_fn, list.new())
-    let key = wasm_next_key(mut rt)
-    wasm_live_put(mut rt.live, key, 42, take w)
-    if let Ok(_) = wasm_drop_owned(mut rt, 99, 2, clone(key)) {
-        return Error("drop wrong module")
-    }
-    wasm_drop_owned(mut rt, 42, 2, clone(key))?
-    wasm_drop_owned(mut rt, 42, 2, clone(key))?
-    let Ok(take w2) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else {
-        return Error("acquire 2")
-    }
-    let mut reused = take w2
-    wasm_set_fuel(mut reused, 1000000)
-    let WasmReturned(vs) = wasm_call(mut reused, count_fn, list.new()) else {
-        return Error("reused count")
-    }
-    if vs[0] != 1 {
-        return Error("reused instance kept state")
+    match rt_task.state {
+        SessionReclaimed => return Error("rt not live"),
+        SessionLive(mut rt) => {
+            wasm_enter_guard(mut rt)?
+            if let Ok(_) = wasm_enter_guard(mut rt) {
+                return Error("reentrant guard")
+            }
+            wasm_leave_guard(mut rt)
+            let Ok(take w0) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else {
+                return Error("acquire 1")
+            }
+            let mut w = take w0
+            wasm_set_fuel(mut w, 1000000)
+            let _ = wasm_call(mut w, count_fn, list.new())
+            let key = wasm_next_key(mut rt)
+            wasm_live_put(mut rt.live, key, 42, take w)
+            if let Ok(_) = wasm_drop_owned(mut rt, 99, 2, clone(key)) {
+                return Error("drop wrong module")
+            }
+            wasm_drop_owned(mut rt, 42, 2, clone(key))?
+            wasm_drop_owned(mut rt, 42, 2, clone(key))?
+            let Ok(take w2) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else {
+                return Error("acquire 2")
+            }
+            let mut reused = take w2
+            wasm_set_fuel(mut reused, 1000000)
+            let WasmReturned(vs) = wasm_call(mut reused, count_fn, list.new()) else {
+                return Error("reused count")
+            }
+            if vs[0] != 1 {
+                return Error("reused instance kept state")
+            }
+        },
     }
     // Compute runner rejects modules with imports (like box.wasm).
     if let Ok(_) = wasm_compute_new(raw, mut d) {
@@ -1253,7 +1342,7 @@ fn boundary_component(raw: Bytes, m: WasmModule) -> Result[(), String] {
     if contained_wasm(mut s, mut pc_res, empty, mut out) != STATUS_OK || pc_res.out != 5 {
         return Error("comp percall spoof tag")
     }
-    if !list.is_empty(s.live) {
+    if wasm_session_live_count(s) != 0 {
         return Error("comp percall spoof mode kept live")
     }
     // compute_wasm entry sharing the same session.
@@ -1681,7 +1770,7 @@ fn boundary_replay_and_faults(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result
         Ok(st) => st == STATUS_HOST_MEMORY,
         Error(_) => false
     }
-    if !inst_oom || wasm_session_is_active(s30) || wasm_session_is_reclaimed(s30) || !list.is_empty(s30.live) {
+    if !inst_oom || wasm_session_is_active(s30) || wasm_session_is_reclaimed(s30) || wasm_session_live_count(s30) != 0 {
         return Error("FW30 instantiate refusal")
     }
     let mut bi_ok = wasm_host_frame_zero(OP_INSTANTIATE)
@@ -1717,7 +1806,7 @@ fn boundary_replay_and_faults(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result
         Ok(st) => st == STATUS_HOST_MEMORY,
         Error(_) => false
     }
-    if !grow_oom || wasm_session_is_active(s30g) || wasm_session_is_reclaimed(s30g) || !list.is_empty(s30g.live) {
+    if !grow_oom || wasm_session_is_active(s30g) || wasm_session_is_reclaimed(s30g) || wasm_session_live_count(s30g) != 0 {
         return Error("FW30 grow refusal")
     }
     let mut gi2 = wasm_host_frame_zero(OP_INSTANTIATE)

@@ -73,22 +73,23 @@ type WasmWait: plain =
     | WaitAdmit
     | WaitImport(bounds: bool)
 
-type WasmSuspended: plain {
+type WasmSuspended {
     key: WasmInstanceKey,
+    module_id: u64,
     mode: u8,
     result_tag: u8,
     token: u64,
+    machine: WasmMachine,
     wait: WasmWait,
 }
 
-type WasmSessionPhase: plain =
+type WasmCallState =
     SessionIdle
     | SessionRunning
     | SessionSuspended(WasmSuspended)
-    | SessionReclaimed
 
-pub type WasmTaskInstances {
-    phase: WasmSessionPhase,
+type WasmLiveSession {
+    call: WasmCallState,
     next_id: u64,
     next_token: u64,
     next_compute_id: u64,
@@ -101,39 +102,86 @@ pub type WasmTaskInstances {
     handles: WasmHandles,
 }
 
+type WasmSessionState =
+    SessionReclaimed
+    | SessionLive(WasmLiveSession)
+
+pub type WasmTaskInstances {
+    state: WasmSessionState,
+}
+
 type WasmTarget = TargetTask | TargetPerCall | TargetOwned(WasmInstanceKey)
 
 pub fn wasm_task_new(generation: u64, idle_max: u64) -> WasmTaskInstances {
-    WasmTaskInstances(phase: SessionIdle, next_id: 1, next_token: 1, next_compute_id: 1,
-        generation: generation, idle_max: idle_max,
-        live: list.new(), pinned: list.new(), idle: list.new(), computes: list.new(),
-        handles: wasm_handles_new())
+    WasmTaskInstances(state: SessionLive(WasmLiveSession(
+        call: SessionIdle,
+        next_id: 1,
+        next_token: 1,
+        next_compute_id: 1,
+        generation: generation,
+        idle_max: idle_max,
+        live: list.new(),
+        pinned: list.new(),
+        idle: list.new(),
+        computes: list.new(),
+        handles: wasm_handles_new(),
+    )))
+}
+
+fn wasm_call_is_active(call: WasmCallState) -> bool {
+    match call {
+        SessionRunning | SessionSuspended(_) => true,
+        SessionIdle => false,
+    }
 }
 
 fn wasm_session_is_active(t: WasmTaskInstances) -> bool {
-    match t.phase {
-        SessionRunning | SessionSuspended(_) => true,
-        SessionIdle | SessionReclaimed => false,
+    match t.state {
+        SessionReclaimed => false,
+        SessionLive(s) => wasm_call_is_active(s.call),
     }
 }
 
 fn wasm_session_is_suspended(t: WasmTaskInstances) -> bool {
-    match t.phase {
-        SessionSuspended(_) => true,
-        SessionIdle | SessionRunning | SessionReclaimed => false,
+    match t.state {
+        SessionReclaimed => false,
+        SessionLive(s) => match s.call {
+            SessionSuspended(_) => true,
+            SessionIdle | SessionRunning => false,
+        },
     }
 }
 
 fn wasm_session_is_reclaimed(t: WasmTaskInstances) -> bool {
-    match t.phase {
+    match t.state {
         SessionReclaimed => true,
-        SessionIdle | SessionRunning | SessionSuspended(_) => false,
+        SessionLive(_) => false,
     }
 }
 
-fn wasm_mint_token(mut t: WasmTaskInstances) -> u64 {
-    let tok = t.next_token
-    t.next_token += 1
+fn wasm_session_live_count(t: WasmTaskInstances) -> u64 {
+    match t.state {
+        SessionReclaimed => 0,
+        SessionLive(s) => {
+            let suspended = match s.call {
+                SessionSuspended(_) => 1u64,
+                SessionIdle | SessionRunning => 0u64,
+            }
+            list.len(s.live) + suspended
+        },
+    }
+}
+
+fn wasm_session_compute_count(t: WasmTaskInstances) -> u64 {
+    match t.state {
+        SessionReclaimed => 0,
+        SessionLive(s) => list.len(s.computes),
+    }
+}
+
+fn wasm_mint_token(mut s: WasmLiveSession) -> u64 {
+    let tok = s.next_token
+    s.next_token += 1
     tok
 }
 
@@ -206,29 +254,24 @@ fn wasm_select_target(mode: u8, has_instance: bool, key: WasmInstanceKey) -> Res
     Error("contained instance mode mismatch")
 }
 
-fn wasm_enter_guard(mut t: WasmTaskInstances) -> Result[(), String] {
-    match t.phase {
+fn wasm_enter_guard(mut s: WasmLiveSession) -> Result[(), String] {
+    match s.call {
         SessionIdle => {
-            t.phase = SessionRunning
+            s.call = SessionRunning
             Ok(())
         },
-        SessionRunning | SessionSuspended(_) | SessionReclaimed => Error("contained trap: reentrant guest call"),
+        SessionRunning | SessionSuspended(_) => Error("contained trap: reentrant guest call"),
     }
 }
 
-fn wasm_leave_guard(mut t: WasmTaskInstances) {
-    match t.phase {
-        SessionReclaimed => (),
-        SessionIdle | SessionRunning | SessionSuspended(_) => {
-            t.phase = SessionIdle
-        },
-    }
+fn wasm_leave_guard(mut s: WasmLiveSession) {
+    s.call = SessionIdle
 }
 
-fn wasm_next_key(mut t: WasmTaskInstances) -> WasmInstanceKey {
-    let id = t.next_id
-    t.next_id += 1
-    WasmInstanceKey(id: id, generation: t.generation)
+fn wasm_next_key(mut s: WasmLiveSession) -> WasmInstanceKey {
+    let id = s.next_id
+    s.next_id += 1
+    WasmInstanceKey(id: id, generation: s.generation)
 }
 
 fn wasm_idle_find(idle: List[WasmIdleBucket], module_id: u64) -> Option[u64] {
@@ -238,26 +281,26 @@ fn wasm_idle_find(idle: List[WasmIdleBucket], module_id: u64) -> Option[u64] {
     None
 }
 
-fn wasm_park_machine(mut t: WasmTaskInstances, module_id: u64, take machine: WasmMachine) {
-    if t.idle_max == 0 { return }
-    if let Some(idx) = wasm_idle_find(t.idle, module_id) {
-        if list.len(t.idle[idx].machines) >= t.idle_max { return }
-        list.push(mut t.idle[idx].machines, take machine)
+fn wasm_park_machine(mut s: WasmLiveSession, module_id: u64, take machine: WasmMachine) {
+    if s.idle_max == 0 { return }
+    if let Some(idx) = wasm_idle_find(s.idle, module_id) {
+        if list.len(s.idle[idx].machines) >= s.idle_max { return }
+        list.push(mut s.idle[idx].machines, take machine)
     } else {
         let mut ms: List[WasmMachine] = list.new()
         list.push(mut ms, take machine)
-        list.push(mut t.idle, WasmIdleBucket(module_id: module_id, machines: take ms))
+        list.push(mut s.idle, WasmIdleBucket(module_id: module_id, machines: take ms))
     }
 }
 
-fn wasm_acquire(mut t: WasmTaskInstances, module_id: u64, raw: Bytes, m: WasmModule,
+fn wasm_acquire(mut s: WasmLiveSession, module_id: u64, raw: Bytes, m: WasmModule,
                 allowance: u64, mut d: Debit) -> Result[WasmMachine, AdmissionError] {
-    if let Some(idx) = wasm_idle_find(t.idle, module_id) {
-        let popped = list.pop(mut t.idle[idx].machines)
-        if list.is_empty(t.idle[idx].machines) {
-            let last = list.len(t.idle)-1
-            if idx != last { list.swap(mut t.idle, idx, last) }
-            let _ = list.pop(mut t.idle)
+    if let Some(idx) = wasm_idle_find(s.idle, module_id) {
+        let popped = list.pop(mut s.idle[idx].machines)
+        if list.is_empty(s.idle[idx].machines) {
+            let last = list.len(s.idle)-1
+            if idx != last { list.swap(mut s.idle, idx, last) }
+            let _ = list.pop(mut s.idle)
         }
         if let Some(take cached) = popped {
             let mut w = take cached
@@ -269,33 +312,33 @@ fn wasm_acquire(mut t: WasmTaskInstances, module_id: u64, raw: Bytes, m: WasmMod
     wasm_machine(raw, m, allowance, mut d)
 }
 
-fn wasm_remove_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
-    if let Some(take entry) = wasm_live_take(mut t.live, key) {
+fn wasm_remove_instance(mut s: WasmLiveSession, key: WasmInstanceKey) {
+    if let Some(take entry) = wasm_live_take(mut s.live, key) {
         let WasmLive(key: _, module_id, machine: take machine) = take entry
-        let pinned_same = match wasm_pinned_get(t.pinned, module_id) {
+        let pinned_same = match wasm_pinned_get(s.pinned, module_id) {
             Some(k) => k.id == key.id && k.generation == key.generation,
             None => false,
         }
-        if pinned_same { wasm_pinned_remove(mut t.pinned, module_id) }
-        wasm_park_machine(mut t, module_id, take machine)
+        if pinned_same { wasm_pinned_remove(mut s.pinned, module_id) }
+        wasm_park_machine(mut s, module_id, take machine)
     }
 }
 
-fn wasm_close_instance(mut t: WasmTaskInstances, key: WasmInstanceKey) {
-    wasm_handle_consume_instance(mut t.handles, key)
-    wasm_remove_instance(mut t, key)
+fn wasm_close_instance(mut s: WasmLiveSession, key: WasmInstanceKey) {
+    wasm_handle_consume_instance(mut s.handles, key)
+    wasm_remove_instance(mut s, key)
 }
 
-fn wasm_drop_owned(mut t: WasmTaskInstances, module_id: u64, mode: u8, key: WasmInstanceKey) -> Result[(), String] {
-    if wasm_session_is_active(t) { return Error("contained trap: reentrant guest call") }
+fn wasm_drop_owned(mut s: WasmLiveSession, module_id: u64, mode: u8, key: WasmInstanceKey) -> Result[(), String] {
+    if wasm_call_is_active(s.call) { return Error("contained trap: reentrant guest call") }
     let owned = mode == 2
-    let state = match wasm_live_find(t.live, key) {
+    let state = match wasm_live_find(s.live, key) {
         None => 0u8,
-        Some(idx) => if t.live[idx].module_id == module_id { 1u8 } else { 2u8 },
+        Some(idx) => if s.live[idx].module_id == module_id { 1u8 } else { 2u8 },
     }
     if state == 0 && owned { return Ok(()) }
     if state == 1 && owned {
-        wasm_close_instance(mut t, key)
+        wasm_close_instance(mut s, key)
         return Ok(())
     }
     Error("contained instance mode mismatch")
