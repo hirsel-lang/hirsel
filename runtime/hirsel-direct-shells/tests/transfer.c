@@ -33,6 +33,14 @@ extern Transfer hirsel_core_conn_send(Word, Word, Word *, Word, bool);
 extern Pair hirsel_core_conn_receive(Word, Word, Word *, Word, bool);
 extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
+typedef struct { Word task, available; uint8_t status; } Spawn;
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern Word hirsel_core_channel_sender(Word);
+extern Transfer hirsel_core_send(Word, Word, Word *, Word);
+extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
+extern void hirsel_core_sender_drop(Word);
+extern uint8_t hirsel_core_receiver_drop(Word, Word);
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 extern void hirsel_core_free_value(Word, Word, Word);
 extern void hirsel_core_refunds_drain(Word);
@@ -457,6 +465,210 @@ static uint8_t backpressure_stress(Word ctx, Word config, Word out) {
     return 0;
 }
 
+typedef struct {
+    Word sender;
+    Word ready;
+    Word value;
+} CascadeArg;
+
+static uint8_t cascade_sender(Word ctx, Word *out, Word *input) {
+    CascadeArg a;
+    memcpy(&a, input, sizeof a);
+    Word ping = a.value;
+    Transfer r = hirsel_core_send(ctx, a.ready, &ping, 0);
+    assert(r.kind == 1 && !r.status);
+    hirsel_core_sender_drop(a.ready);
+    Transfer t = hirsel_core_send(ctx, a.sender, &a.value, 0);
+    if (t.status == 1) {
+        Word cause = hirsel_core_causes_take(ctx);
+        if (cause) hirsel_core_causes_drop(cause);
+        *out = 0;
+    } else {
+        assert(t.kind == 1);
+        *out = a.value;
+    }
+    hirsel_core_sender_drop(a.sender);
+    return 0;
+}
+
+typedef struct {
+    Word sender;
+    Word id;
+    Word rounds;
+} RaceArg;
+
+static uint8_t release_race_sender(Word ctx, Word *out, Word *input) {
+    RaceArg a;
+    memcpy(&a, input, sizeof a);
+    Word sent = 0;
+    for (Word i = 0; i < a.rounds; ++i) {
+        Word extra1 = hirsel_core_channel_sender(a.sender);
+        Word extra2 = hirsel_core_channel_sender(a.sender);
+        hirsel_core_sender_drop(extra1);
+        Word v = (a.id + 1) * 10000 + i + 1;
+        Transfer t = hirsel_core_send(ctx, a.sender, &v, 0);
+        hirsel_core_sender_drop(extra2);
+        assert(!t.status);
+        if (!t.kind) break;
+        sent += v;
+    }
+    hirsel_core_sender_drop(a.sender);
+    *out = sent;
+    return 0;
+}
+
+static uint8_t release_race_receiver(Word ctx, Word *out, Word *input) {
+    Word rx = input[0];
+    Word sum = 0;
+    for (;;) {
+        Word v = 0;
+        Transfer t = hirsel_core_receive(ctx, rx, &v, 0);
+        assert(!t.status);
+        if (!t.kind) break;
+        sum += v;
+    }
+    assert(!hirsel_core_receiver_drop(ctx, rx));
+    *out = sum;
+    return 0;
+}
+
+static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word initial = available(ctx);
+    Value word = {8, 8, 8, 0};
+
+    const Word caps[] = {2, 4, 8};
+    for (unsigned ci = 0; ci < sizeof caps / sizeof *caps; ++ci) {
+        Word cap = caps[ci];
+        Word total_p = cap + 4;
+        Channel ch = hirsel_core_channel_new(ctx, cap, word, 0);
+        assert(ch.sender && !ch.status);
+        for (Word i = 0; i < cap; ++i) {
+            Word v = 100 + i;
+            Transfer t = hirsel_core_send(ctx, ch.sender, &v, 0);
+            assert(t.kind == 1 && !t.status);
+        }
+        Spawn spawned[12];
+        for (Word p = 0; p < total_p; ++p) {
+            Channel ready = hirsel_core_channel_new(ctx, 1, word, 0);
+            assert(ready.sender && !ready.status);
+            CascadeArg arg = {
+                hirsel_core_channel_sender(ch.sender),
+                ready.sender,
+                1000 + p,
+            };
+            Layout lay = {{sizeof(CascadeArg), 8, sizeof(CascadeArg), 0}, word};
+            spawned[p] = hirsel_core_spawn(ctx, 10, 16384, (Word *)&arg, cascade_sender, lay, 0);
+            assert(spawned[p].task && !spawned[p].status);
+            Word ack = 0;
+            Transfer tr = hirsel_core_receive(ctx, ready.receiver, &ack, 0);
+            assert(tr.kind == 1 && !tr.status && ack == 1000 + p);
+            assert(!hirsel_core_receiver_drop(ctx, ready.receiver));
+        }
+        hirsel_core_sender_drop(ch.sender);
+        Word sum = 0;
+        for (Word i = 0; i < cap; ++i) {
+            Word v = 0;
+            Transfer tr = hirsel_core_receive(ctx, ch.receiver, &v, 0);
+            assert(tr.kind == 1 && !tr.status && v == 100 + i);
+        }
+        for (Word p = 0; p < cap; ++p) {
+            Word r = 0;
+            Join j = hirsel_core_join(ctx, spawned[p].task, &r, 0);
+            assert(!j.kind && !j.status && !j.causes && r == 1000 + p);
+        }
+        Word got = 0;
+        Word first_after = 0;
+        Transfer t1 = hirsel_core_receive(ctx, ch.receiver, &first_after, 0);
+        assert(t1.kind == 1 && !t1.status);
+        sum += first_after;
+        ++got;
+        hirsel_core_cancel(ctx, spawned[cap].task);
+        Word rc = 99;
+        Join jc = hirsel_core_join(ctx, spawned[cap].task, &rc, 0);
+        assert(!jc.kind && !jc.status && !jc.causes && rc == 0);
+        Word relayed = 0;
+        Join jr = hirsel_core_join(ctx, spawned[cap + 1].task, &relayed, 0);
+        assert(!jr.kind && !jr.status && !jr.causes && relayed == 1000 + cap + 1);
+        for (;;) {
+            Word v = 0;
+            Transfer tr = hirsel_core_receive(ctx, ch.receiver, &v, 0);
+            assert(!tr.status);
+            if (!tr.kind) break;
+            sum += v;
+            ++got;
+        }
+        for (Word p = cap + 2; p < total_p; ++p) {
+            Word r = 0;
+            Join j = hirsel_core_join(ctx, spawned[p].task, &r, 0);
+            assert(!j.kind && !j.status && !j.causes && r == 1000 + p);
+        }
+        Word expected = 0;
+        for (Word p = 0; p < total_p; ++p) {
+            if (p != cap) expected += 1000 + p;
+        }
+        assert(got == total_p - 1 && sum == expected);
+        assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+    }
+
+    enum { UNITS = 4, RACE_ROUNDS = 48, PER_UNIT = 64 };
+    Unit sender_u = {
+        .bridge = release_race_sender,
+        .layout = {{sizeof(RaceArg), 8, sizeof(RaceArg), 0}, word},
+        .input = {sizeof(RaceArg)},
+        .output = {8},
+    };
+    Unit recv_u = {
+        .bridge = release_race_receiver,
+        .layout = {word, word},
+        .input = {8},
+        .output = {8},
+    };
+    for (Word round = 0; round < RACE_ROUNDS; ++round) {
+        Channel ch = hirsel_core_channel_new(ctx, 4, word, 0);
+        assert(ch.sender && !ch.status);
+        UnitSpawn rx_u = {0};
+        if ((round & 1) == 0) {
+            rx_u = hirsel_core_spawn_unit(ctx, 10, 32768, &ch.receiver, &recv_u, 0);
+            assert(rx_u.task && !rx_u.status);
+        }
+        UnitSpawn prod[UNITS];
+        for (Word u = 0; u < UNITS; ++u) {
+            RaceArg arg = {hirsel_core_channel_sender(ch.sender), u, PER_UNIT};
+            prod[u] = hirsel_core_spawn_unit(ctx, 10, 32768, (Word *)&arg, &sender_u, 0);
+            assert(prod[u].task && !prod[u].status);
+        }
+        hirsel_core_sender_drop(ch.sender);
+        if ((round & 1) == 1) {
+            for (Word i = 0; i < 4; ++i) {
+                Word v = 0;
+                Transfer t = hirsel_core_receive(ctx, ch.receiver, &v, 0);
+                assert(!t.status);
+                if (!t.kind) break;
+            }
+            assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+            for (Word u = 0; u < UNITS; ++u) {
+                Word s = 0;
+                join_value(ctx, prod[u], &s);
+            }
+        } else {
+            Word sent_sum = 0;
+            for (Word u = 0; u < UNITS; ++u) {
+                Word s = 0;
+                join_value(ctx, prod[u], &s);
+                sent_sum += s;
+            }
+            Word recv_sum = 0;
+            join_value(ctx, rx_u, &recv_sum);
+            assert(recv_sum == sent_sum);
+        }
+    }
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
 int main(void) {
     Word params[] = {9, 0, 23, 0};
     Word input[40] = {1 << 22, [5]=(1 << 9) | (1 << 23), [7]=(Word)params, [8]=2, [35]=2, [38]=2};
@@ -470,5 +682,6 @@ int main(void) {
     assert(!hirsel_core_os_run(input, 0, exclusions));
     input[35] = 4;
     assert(!hirsel_core_os_run(input, 0, backpressure_stress));
+    assert(!hirsel_core_os_run(input, 0, channel_wake_and_release_laws));
     puts("Direct connection, pool and dedicated ownership transfers passed");
 }
