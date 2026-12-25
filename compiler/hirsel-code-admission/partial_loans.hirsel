@@ -20,6 +20,7 @@ type PartialOrigin: key {
     param: u32,
     path: source.borrow_contract.FieldPath,
     beyond: bool,
+    via_cell: bool,
 }
 
 type PartialProv: key =
@@ -38,14 +39,17 @@ fn has_direct_origin(origins: List[PartialOrigin]) -> Option[u32] {
 }
 
 fn same_origin(a: PartialOrigin, b: PartialOrigin) -> bool {
-    a.param == b.param && a.beyond == b.beyond && a.path == b.path
+    a.param == b.param && a.beyond == b.beyond && a.via_cell == b.via_cell && a.path == b.path
 }
 
 fn push_origin_unique(mut dst: List[PartialOrigin], o: PartialOrigin) -> bool {
     for i in 0u64 .. list.len(dst) {
         if dst[i].param == o.param && dst[i].path == o.path {
-            if dst[i].beyond && !o.beyond {
-                dst[i].beyond = false
+            let next_beyond = dst[i].beyond && o.beyond
+            let next_cell = next_beyond && dst[i].via_cell && o.via_cell
+            if dst[i].beyond != next_beyond || dst[i].via_cell != next_cell {
+                dst[i].beyond = next_beyond
+                dst[i].via_cell = next_cell
                 return true
             }
             return false
@@ -82,11 +86,13 @@ fn join_partial_prov(cur: PartialProv, incoming: PartialProv) -> PartialProv {
                 // single `(param, path)` with no local mix.
                 if !ma && !mb && list.len(a) == 1 && list.len(b) == 1
                     && a[0].param == b[0].param && a[0].path == b[0].path {
+                    let beyond = a[0].beyond && b[0].beyond
                     return Tracked(
                         [PartialOrigin(
                             param: a[0].param,
                             path: clone(a[0].path),
-                            beyond: a[0].beyond && b[0].beyond,
+                            beyond: beyond,
+                            via_cell: beyond && a[0].via_cell && b[0].via_cell,
                         )],
                         false,
                     )
@@ -117,7 +123,10 @@ fn origins_preserving_beyond(prov: PartialProv) -> List[PartialOrigin] {
     }
     let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
     for o in origins {
-        let _ = push_origin_unique(mut out, clone(o))
+        let _ = push_origin_unique(
+            mut out,
+            PartialOrigin(param: o.param, path: clone(o.path), beyond: o.beyond, via_cell: false),
+        )
     }
     take out
 }
@@ -130,7 +139,30 @@ fn origins_as_beyond(prov: PartialProv) -> List[PartialOrigin] {
     for o in origins {
         let _ = push_origin_unique(
             mut out,
-            PartialOrigin(param: o.param, path: clone(o.path), beyond: true),
+            PartialOrigin(param: o.param, path: clone(o.path), beyond: true, via_cell: false),
+        )
+    }
+    take out
+}
+
+fn origins_for_cell_load(
+    prov: PartialProv,
+    grant_cell: bool,
+    keep_cell: bool,
+) -> List[PartialOrigin] {
+    let Tracked(origins, _) = prov else {
+        return list.new()
+    }
+    let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
+    for o in origins {
+        let _ = push_origin_unique(
+            mut out,
+            PartialOrigin(
+                param: o.param,
+                path: clone(o.path),
+                beyond: true,
+                via_cell: grant_cell || keep_cell && o.via_cell,
+            ),
         )
     }
     take out
@@ -139,6 +171,7 @@ fn origins_as_beyond(prov: PartialProv) -> List[PartialOrigin] {
 fn project_partial_prov(
     raw: Bytes,
     addr: BodyRow,
+    walked: WalkedPlace,
     base_prov: PartialProv,
 ) -> Result[PartialProv, AdmissionError] {
     match base_prov {
@@ -163,6 +196,8 @@ fn project_partial_prov(
                 }
                 list.push(mut steps, (t, x))
             }
+            let opens_cell = cell_open(walked.access)
+            let is_view = place_storage(walked.access) == ViewStorage
             let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
             for o in origins {
                 let mut path = clone(o.path)
@@ -174,9 +209,16 @@ fn project_partial_prov(
                         beyond = true
                     }
                 }
+                let via_cell = beyond && (if opens_cell {
+                    true
+                } else if is_view {
+                    false
+                } else {
+                    o.via_cell
+                })
                 let _ = push_origin_unique(
                     mut out,
-                    PartialOrigin(param: o.param, path: take path, beyond: beyond),
+                    PartialOrigin(param: o.param, path: take path, beyond: beyond, via_cell: via_cell),
                 )
             }
             Ok(Tracked(take out, mixed_local))
@@ -261,7 +303,9 @@ fn check_write_prov(
         Tracked(origins, _) => {
             for o in origins {
                 let k: u64 = int.widen(o.param)
-                if is_partial[k] != 0 && !access_covers_write(sig.params[k].access, o.path) {
+                if is_partial[k] != 0
+                    && !access_covers_write(sig.params[k].access, o.path)
+                    && !(o.via_cell && access_covers_read(sig.params[k].access, o.path)) {
                     return Error(invalid_block(f, bi, "\(what): write outside partial loan for param \(k)"))
                 }
             }
@@ -431,7 +475,7 @@ fn check_partial_loans(
         let pv: u64 = int.widen(b0_params[off + k].id)
         if tracked_param[k] != 0 {
             val_prov[pv] = Tracked(
-                [PartialOrigin(param: int.narrow(k), path: list.new(), beyond: false)],
+                [PartialOrigin(param: int.narrow(k), path: list.new(), beyond: false, via_cell: false)],
                 false,
             )
         } else {
@@ -473,7 +517,7 @@ fn check_partial_loans(
                 }
             } else if base.kind == ValueRef {
                 let vid: u64 = int.widen(base.id)
-                let projected = project_partial_prov(raw, a, clone(val_prov[vid]))?
+                let projected = project_partial_prov(raw, a, p.addresses[ai].walked, clone(val_prov[vid]))?
                 if set_prov(mut addr_prov[ai], projected) { changed = true }
                 if inline_steps {
                     if val_dest[vid] != 0 && addr_dest[ai] == 0 {
@@ -491,7 +535,7 @@ fn check_partial_loans(
                 }
             } else if base.kind == AddressRef {
                 let aid: u64 = int.widen(base.id)
-                let projected = project_partial_prov(raw, a, clone(addr_prov[aid]))?
+                let projected = project_partial_prov(raw, a, p.addresses[ai].walked, clone(addr_prov[aid]))?
                 if set_prov(mut addr_prov[ai], projected) { changed = true }
                 if inline_steps {
                     if addr_dest[aid] != 0 && addr_dest[ai] == 0 {
@@ -533,7 +577,23 @@ fn check_partial_loans(
                 let dst: u64 = int.widen(r[0].id)
                 let src: u64 = int.widen(r[1].id)
                 if b.lanes[dst] == 12 {
-                    let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
+                    let place = view p.addresses[src].walked
+                    let grant_cell = raw[r[1].end] == 0 && match place.kind {
+                        AtBoxed(tag, _) => tag == source.recipe_operations.CELL_NODE,
+                        _ => false,
+                    }
+                    let keep_cell = raw[r[1].end] == 0
+                        && place_storage(place.access) != ViewStorage
+                        && (place.header_word == Some(HeaderData) || match place.kind {
+                            AtCarrier(..) => true,
+                            _ => false,
+                        })
+                    let mut origins = origins_for_cell_load(clone(addr_prov[src]), grant_cell, keep_cell)
+                    if let Some(s) = addr_slot[src] {
+                        for o in slot_held[int.widen(s)] {
+                            let _ = push_origin_unique(mut origins, clone(o))
+                        }
+                    }
                     let incoming = if list.is_empty(origins) {
                         match addr_prov[src] {
                             Lost(k) => Lost(k),
@@ -587,7 +647,14 @@ fn check_partial_loans(
                 let dst0: u64 = int.widen(r[0].id)
                 let dst1: u64 = int.widen(r[1].id)
                 let src: u64 = int.widen(r[inst.results].id)
-                let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
+                let place = view p.addresses[src].walked
+                let keep_cell = place_storage(place.access) != ViewStorage
+                let mut origins = origins_for_cell_load(clone(addr_prov[src]), false, keep_cell)
+                if let Some(s) = addr_slot[src] {
+                    for o in slot_held[int.widen(s)] {
+                        let _ = push_origin_unique(mut origins, clone(o))
+                    }
+                }
                 let incoming = if list.is_empty(origins) { NoneLocal } else { Tracked(take origins, false) }
                 if set_prov(mut val_prov[dst0], incoming) { changed = true }
                 if set_prov(mut val_prov[dst1], NoneLocal) { changed = true }
@@ -1137,7 +1204,7 @@ fn call_anchor_origins(
             }
             let _ = push_origin_unique(
                 mut out,
-                PartialOrigin(param: o.param, path: take path, beyond: true),
+                PartialOrigin(param: o.param, path: take path, beyond: true, via_cell: false),
             )
         }
     }
@@ -1174,7 +1241,9 @@ fn check_nested_partial_call(
                 if is_partial[k] == 0 { continue }
                 let ceiling = view sig.params[k].access
                 if o.beyond {
-                    if !list.is_empty(sub.writes) && !access_covers_write(ceiling, o.path) {
+                    if !list.is_empty(sub.writes)
+                        && !access_covers_write(ceiling, o.path)
+                        && !(o.via_cell && access_covers_read(ceiling, o.path)) {
                         return Error(invalid_block(f, bi, "\(what): nested partial call writes outside partial loan for param \(k)"))
                     }
                     if !list.is_empty(sub.reads) && !access_covers_read(ceiling, o.path) {
