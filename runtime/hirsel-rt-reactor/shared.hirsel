@@ -7,25 +7,27 @@ pub type Delivery: plain + key {
     flags: u32,
 }
 
+type MemberState: plain =
+    Idle
+    | Queued(previous: Option[u64], next: Option[u64], flags: u32)
+    | Held(flags: u32)
+    | Detached
+
 type Member: plain {
-    previous: u64,
-    next: u64,
     interest: u32,
-    flags: u32,
-    held: bool,
-    detached: bool,
+    state: MemberState,
 }
 
 pub opaque type Set {
     capacity: u64,
     members: Map[u64, Member],
-    head: u64,
-    tail: u64,
+    head: Option[u64],
+    tail: Option[u64],
     stopped: bool,
 }
 
 pub fn open(capacity: u64) -> Set {
-    Set(capacity: capacity, members: map.new(), head: 0, tail: 0, stopped: false)
+    Set(capacity: capacity, members: map.new(), head: None, tail: None, stopped: false)
 }
 
 pub fn add(mut q: Set, token: u64, interest: u32) -> Result[(), Fault] {
@@ -41,11 +43,7 @@ pub fn add(mut q: Set, token: u64, interest: u32) -> Result[(), Fault] {
     if map.len(q.members) >= q.capacity {
         return Error(Full)
     }
-    map.insert(
-        mut q.members,
-        token,
-        Member(previous: 0, next: 0, interest: interest, flags: 0, held: false, detached: false),
-    )
+    map.insert(mut q.members, token, Member(interest, state: Idle))
     Ok(())
 }
 
@@ -61,25 +59,33 @@ pub fn normalize(backend: Backend, bits: u32) -> u32 {
         | ((bits & 2) << 4)
 }
 
-fn enqueue(mut q: Set, token: u64, mut m: Member) {
-    m.previous = q.tail
-    if q.tail == 0 {
-        q.head = token
+fn enqueue(mut q: Set, token: u64, interest: u32, flags: u32) {
+    let previous = q.tail
+    if let Some(tail_token) = previous {
+        let tail = option.unwrap(option.copied(map.get(q.members, tail_token)))
+        let Queued(previous: tail_prev, flags: tail_flags, ..) = tail.state else {
+            fail("tail member not queued")
+        }
+        map.insert(
+            mut q.members,
+            tail_token,
+            Member(
+                interest: tail.interest,
+                state: Queued(previous: tail_prev, next: Some(token), flags: tail_flags),
+            ),
+        )
     } else {
-        let mut tail: Member = option.unwrap(option.copied(map.get(q.members, q.tail)))
-        tail.next = token
-        map.insert(mut q.members, q.tail, tail)
+        q.head = Some(token)
     }
-    q.tail = token
-    map.insert(mut q.members, token, m)
+    q.tail = Some(token)
+    map.insert(mut q.members, token, Member(interest, state: Queued(previous, next: None, flags)))
 }
 
 pub fn mark(mut q: Set, token: u64, backend: Backend, bits: u32) -> Result[bool, Fault] {
-    let Some(original) = option.copied(map.get(q.members, token)) else {
+    let Some(m) = option.copied(map.get(q.members, token)) else {
         return Error(Stale)
     }
-    let mut m = original
-    if m.detached {
+    if let Detached = m.state {
         return Error(Stale)
     }
     let flags = normalize(backend, bits)
@@ -88,89 +94,121 @@ pub fn mark(mut q: Set, token: u64, backend: Backend, bits: u32) -> Result[bool,
         && ((flags & 4) == 0 || (m.interest & 1) == 0) {
         return Ok(false)
     }
-    let fresh = !m.held && m.flags == 0
-    m.flags = m.flags | flags
-    if fresh {
-        enqueue(mut q, token, mut m)
-    } else {
-        map.insert(mut q.members, token, m)
+    match m.state {
+        Idle => {
+            enqueue(mut q, token, m.interest, flags)
+            Ok(true)
+        },
+        Queued(previous, next, flags: current) => {
+            map.insert(
+                mut q.members,
+                token,
+                Member(interest: m.interest, state: Queued(previous, next, flags: current | flags)),
+            )
+            Ok(false)
+        },
+        Held(flags: current) => {
+            map.insert(
+                mut q.members,
+                token,
+                Member(interest: m.interest, state: Held(flags: current | flags)),
+            )
+            Ok(false)
+        },
+        Detached => Error(Stale),
     }
-    Ok(fresh)
 }
 
-fn unlink(mut q: Set, m: Member) {
-    if m.previous == 0 {
-        q.head = m.next
+fn unlink(mut q: Set, previous: Option[u64], next: Option[u64]) {
+    if let Some(prev_token) = previous {
+        let prior = option.unwrap(option.copied(map.get(q.members, prev_token)))
+        let Queued(previous: prior_prev, flags: prior_flags, ..) = prior.state else {
+            fail("previous member not queued")
+        }
+        map.insert(
+            mut q.members,
+            prev_token,
+            Member(
+                interest: prior.interest,
+                state: Queued(previous: prior_prev, next, flags: prior_flags),
+            ),
+        )
     } else {
-        let mut prior: Member = option.unwrap(option.copied(map.get(q.members, m.previous)))
-        prior.next = m.next
-        map.insert(mut q.members, m.previous, prior)
+        q.head = next
     }
-    if m.next == 0 {
-        q.tail = m.previous
+    if let Some(next_token) = next {
+        let after = option.unwrap(option.copied(map.get(q.members, next_token)))
+        let Queued(next: after_next, flags: after_flags, ..) = after.state else {
+            fail("next member not queued")
+        }
+        map.insert(
+            mut q.members,
+            next_token,
+            Member(
+                interest: after.interest,
+                state: Queued(previous, next: after_next, flags: after_flags),
+            ),
+        )
     } else {
-        let mut after: Member = option.unwrap(option.copied(map.get(q.members, m.next)))
-        after.previous = m.previous
-        map.insert(mut q.members, m.next, after)
+        q.tail = previous
     }
 }
 
 pub fn poll(mut q: Set) -> Option[Delivery] {
-    let token = q.head
-    let Some(original) = option.copied(map.get(q.members, token)) else {
+    let Some(token) = q.head else {
         return None
     }
-    let mut m = original
-    unlink(mut q, m)
-    let delivery = Delivery(token: token, flags: m.flags)
-    m.held = true
-    m.flags = 0
-    m.previous = 0
-    m.next = 0
-    map.insert(mut q.members, token, m)
-    Some(delivery)
+    let m = option.unwrap(option.copied(map.get(q.members, token)))
+    let Queued(previous, next, flags) = m.state else {
+        fail("head member not queued")
+    }
+    unlink(mut q, previous, next)
+    map.insert(mut q.members, token, Member(interest: m.interest, state: Held(flags: 0)))
+    Some(Delivery(token, flags))
 }
 
 pub fn finish(mut q: Set, token: u64, remaining: u32) -> Result[(), Fault] {
-    let Some(original) = option.copied(map.get(q.members, token)) else {
+    let Some(m) = option.copied(map.get(q.members, token)) else {
         return Error(Stale)
     }
-    let mut m = original
-    if !m.held {
-        return Error(Busy)
+    match m.state {
+        Idle | Queued(..) => Error(Busy),
+        Detached => {
+            let _ = map.remove(mut q.members, token)
+            Ok(())
+        },
+        Held(flags: current) => {
+            let combined = current | (m.interest & remaining)
+            if combined != 0 {
+                enqueue(mut q, token, m.interest, combined)
+            } else {
+                map.insert(mut q.members, token, Member(interest: m.interest, state: Idle))
+            }
+            Ok(())
+        },
     }
-    if m.detached {
-        let _ = map.remove(mut q.members, token)
-    } else {
-        m.held = false
-        m.flags = m.flags | (m.interest & remaining)
-        if m.flags != 0 {
-            enqueue(mut q, token, mut m)
-        } else {
-            map.insert(mut q.members, token, m)
-        }
-    }
-    Ok(())
 }
 
 pub fn cancel(mut q: Set, token: u64) -> Result[bool, Fault] {
-    let Some(original) = option.copied(map.get(q.members, token)) else {
+    let Some(m) = option.copied(map.get(q.members, token)) else {
         return Error(Stale)
     }
-    let mut m = original
-    if m.detached {
-        return Error(Stale)
+    match m.state {
+        Detached => Error(Stale),
+        Held(..) => {
+            map.insert(mut q.members, token, Member(interest: m.interest, state: Detached))
+            Ok(false)
+        },
+        Queued(previous, next, ..) => {
+            unlink(mut q, previous, next)
+            let _ = map.remove(mut q.members, token)
+            Ok(true)
+        },
+        Idle => {
+            let _ = map.remove(mut q.members, token)
+            Ok(true)
+        },
     }
-    if m.held {
-        m.detached = true
-        map.insert(mut q.members, token, m)
-        return Ok(false)
-    }
-    if m.flags != 0 {
-        unlink(mut q, m)
-    }
-    let _ = map.remove(mut q.members, token)
-    Ok(true)
 }
 
 pub fn stop(mut q: Set) {

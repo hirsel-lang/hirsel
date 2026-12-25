@@ -97,17 +97,24 @@ type Stream: plain {
     flags: u8,
 }
 
+type StoredBlob {
+    digest: Bytes,
+    kind: u8,
+    body: Bytes,
+}
+
+type IndexStatus: plain + key = Complete | Incomplete | Stopped(Fault)
+
 pub opaque type Index {
     header: Header,
     blocks: List[Block],
     streams: Map[u32, Stream],
-    blobs: Map[Bytes, Bytes],
-    hashes: List[Bytes],
+    blobs: List[StoredBlob],
+    blob_index: Map[Bytes, u64],
     bad_hashes: List[Bytes],
     cut_blobs: bool,
     cycle: Option[u32],
-    stopped: Option[Fault],
-    complete: bool,
+    status: IndexStatus,
 }
 
 pub fn header(index: Index) -> Header {
@@ -115,7 +122,7 @@ pub fn header(index: Index) -> Header {
 }
 
 pub fn complete(index: Index) -> bool {
-    index.complete
+    index.status == Complete
 }
 
 pub fn blocks(index: Index) -> List[Block] {
@@ -123,8 +130,8 @@ pub fn blocks(index: Index) -> List[Block] {
 }
 
 pub fn blob(index: Index, digest: Bytes) -> Option[Bytes] {
-    if let Some(data) = map.get(index.blobs, digest) {
-        return Some(clone(list.slice(data, 1, list.len(data))))
+    if let Some(i) = option.copied(map.get(index.blob_index, digest)) {
+        return Some(clone(index.blobs[i].body))
     }
     None
 }
@@ -160,9 +167,11 @@ pub type BlobRow: key {
 
 pub fn blob_rows(index: Index) -> List[BlobRow] {
     let mut out: List[BlobRow] = []
-    for digest in index.hashes {
-        let data = option.unwrap(map.get(index.blobs, digest))
-        list.push(mut out, BlobRow(digest: clone(digest), kind: data[0], size: list.len(data) - 1))
+    for entry in index.blobs {
+        list.push(
+            mut out,
+            BlobRow(digest: clone(entry.digest), kind: entry.kind, size: list.len(entry.body)),
+        )
     }
     take out
 }
@@ -349,6 +358,7 @@ pub fn blob_payloads(kind: u8, body: Bytes) -> Result[List[Bytes], Fault] {
 
 type OpenBlob {
     digest: Bytes,
+    kind: u8,
     remaining: u64,
     body: Bytes
 }
@@ -356,8 +366,8 @@ type OpenBlob {
 fn chunks(
     b: Bytes,
     mut pending: OpenBlob,
-    mut blobs: Map[Bytes, Bytes],
-    mut hashes: List[Bytes],
+    mut blobs: List[StoredBlob],
+    mut blob_index: Map[Bytes, u64],
     mut bad: List[Bytes],
 ) -> Result[(), Fault] {
     let mut at = 0u64
@@ -366,11 +376,12 @@ fn chunks(
         if tag == 1 && pending.remaining == 0 {
             pending.digest = fixed(b, mut at, 32)?
             let kind = octet(b, mut at)?
-            if kind > 1 || option.is_some(map.get(blobs, pending.digest)) {
+            if kind > 1 || option.is_some(map.get(blob_index, pending.digest)) {
                 return Error(Corrupt)
             }
+            pending.kind = kind
             pending.remaining = varint(b, mut at)?
-            pending.body = [kind]
+            pending.body = []
         } else if tag != 2 || pending.remaining == 0 {
             return Error(Corrupt)
         }
@@ -382,15 +393,26 @@ fn chunks(
         list.append(mut pending.body, chunk)
         pending.remaining -= n
         if pending.remaining == 0 {
-            let hash = std.sha256.hash(pending.body)
+            let mut state = std.sha256.start()
+            std.sha256.add_byte(mut state, pending.kind)
+            std.sha256.add(mut state, pending.body, 0, list.len(pending.body))
+            let hash = std.sha256.finish(state)
             for i in 0u64 .. 32 {
                 if hash[i] != pending.digest[i] {
                     list.push(mut bad, clone(pending.digest))
                     break
                 }
             }
-            list.push(mut hashes, clone(pending.digest))
-            map.insert(mut blobs, clone(pending.digest), clone(pending.body))
+            let i = list.len(blobs)
+            map.insert(mut blob_index, clone(pending.digest), i)
+            list.push(
+                mut blobs,
+                StoredBlob(
+                    digest: clone(pending.digest),
+                    kind: pending.kind,
+                    body: clone(pending.body),
+                ),
+            )
         }
     }
     Ok(())
@@ -410,7 +432,7 @@ pub fn replay_header(b: Bytes) -> Result[Header, Fault] {
 
 pub fn scan(b: Bytes) -> Result[Index, Fault] {
     let index = read_index(b)?
-    if let Some(reason) = index.stopped {
+    if let Stopped(reason) = index.status {
         return Error(reason)
     }
     if !list.is_empty(index.bad_hashes) || option.is_some(index.cycle) {
@@ -427,9 +449,9 @@ fn read_index(b: Bytes) -> Result[Index, Fault] {
     let mut streams: Map[u32, Stream] = map.new()
     let mut children: Map[(u32, u64), bool] = map.new()
     let mut locations: List[Block] = []
-    let mut blobs: Map[Bytes, Bytes] = map.new()
-    let mut pending = OpenBlob(digest: [], remaining: 0, body: [])
-    let mut hashes: List[Bytes] = []
+    let mut blobs: List[StoredBlob] = []
+    let mut blob_index: Map[Bytes, u64] = map.new()
+    let mut pending = OpenBlob(digest: [], kind: 0, remaining: 0, body: [])
     let mut bad_hashes: List[Bytes] = []
     let mut stopped: Option[Fault] = None
     let mut blob_seq = 0u64
@@ -478,7 +500,7 @@ fn read_index(b: Bytes) -> Result[Index, Fault] {
             blob_seq += 1
             if let Error(
                 reason,
-            ) = chunks(payload, mut pending, mut blobs, mut hashes, mut bad_hashes) {
+            ) = chunks(payload, mut pending, mut blobs, mut blob_index, mut bad_hashes) {
                 stopped = Some(reason)
                 break
             }
@@ -564,18 +586,24 @@ fn read_index(b: Bytes) -> Result[Index, Fault] {
             map.insert(mut checked, item, true)
         }
     }
+    let status = if let Some(reason) = stopped {
+        Stopped(reason)
+    } else if complete {
+        Complete
+    } else {
+        Incomplete
+    }
     let h = open_header(list.slice(b, 20, 20 + locations[0].size))?
     Ok(Index(
         header: take h,
         blocks: take locations,
         streams: take streams,
         blobs: take blobs,
-        hashes: take hashes,
+        blob_index: take blob_index,
         bad_hashes: take bad_hashes,
         cut_blobs: truncated || pending.remaining != 0 || !ended,
-        stopped,
         cycle,
-        complete,
+        status,
     ))
 }
 
@@ -594,13 +622,14 @@ fn reachable(index: Index, take queue: List[Bytes]) -> Result[List[Bytes], Fault
         if option.is_some(map.get(visited, hash)) {
             continue
         }
-        let Some(data) = map.get(index.blobs, hash) else {
+        let Some(blob_idx) = option.copied(map.get(index.blob_index, hash)) else {
             return Error(Corrupt)
         }
+        let entry = view index.blobs[blob_idx]
         map.insert(mut visited, clone(hash), true)
         list.push(mut hashes, take hash)
-        if data[0] == 1 {
-            let nested = blob_refs(data)?
+        if entry.kind == 1 {
+            let nested = blob_refs(entry.body)?
             for child in nested {
                 list.push(mut work, clone(child))
             }
@@ -612,7 +641,7 @@ fn reachable(index: Index, take queue: List[Bytes]) -> Result[List[Bytes], Fault
 
 pub fn prune(b: Bytes, unit: u32) -> Result[Bytes, Fault] {
     let index = scan(b)?
-    if !index.complete {
+    if index.status != Complete {
         return Error(Incomplete)
     }
     let Some(row) = option.copied(map.get(index.streams, unit)) else {
@@ -628,7 +657,7 @@ pub fn prune(b: Bytes, unit: u32) -> Result[Bytes, Fault] {
 
 pub fn keep_epochs(b: Bytes, count: u64) -> Result[Bytes, Fault] {
     let index = scan(b)?
-    if !index.complete {
+    if index.status != Complete {
         return Error(Incomplete)
     }
     let mut epochs: List[Bytes] = []
@@ -673,10 +702,11 @@ fn compact(b: Bytes, index: Index, drop_set: Map[u32, bool]) -> Result[Bytes, Fa
                 let hashes = reachable(index, take refs)?
                 let mut seq = 0u64
                 for hash in hashes {
-                    let Some(data) = map.get(index.blobs, hash) else {
+                    let Some(blob_idx) = option.copied(map.get(index.blob_index, hash)) else {
                         return Error(Corrupt)
                     }
-                    let rows = blob_payloads(data[0], list.slice(data, 1, list.len(data)))?
+                    let entry = view index.blobs[blob_idx]
+                    let rows = blob_payloads(entry.kind, entry.body)?
                     for payload in rows {
                         let row_bytes = block(index.header.id, 0, BLOB, seq, payload)?
                         list.append(mut out, row_bytes)
@@ -705,7 +735,7 @@ pkg fn stream_count(index: Index) -> u64 {
 }
 
 pkg fn blob_count(index: Index) -> u64 {
-    map.len(index.blobs)
+    list.len(index.blobs)
 }
 
 pkg fn block_view(index: Index) -> View[List[Block]] in index {

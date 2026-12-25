@@ -46,24 +46,142 @@ fn own_v4(ip: u64, family: u64, hi: u64, lo: u64) -> bool noalloc {
     else { (hi >> 32) == 0x20010000 && (ip == (hi & 0xffffffff) || ip == ((lo & 0xffffffff) ^ 0xffffffff)) }
 }
 
+type OwnAddresses {
+    lock: u64,
+    source: u64,
+    rows: u64,
+    rows_bytes: u64,
+    count4: u64,
+    count6: u64
+}
+
 @private_kernel
-fn remote_address(family: u64, hi: u64, lo: u64) -> bool noalloc {
+fn own_source(own: u64) -> bool noalloc {
+    let o = rt.borrow_mut(OwnAddresses, own)
+    let mut ok = true
+    if o.source == 0 {
+        let apple = core_family() != 2
+        let fd = hirsel_core_host_socket(if apple { 17 } else { 16 }, 0x80803, 0)
+        ok = rt.sys_errno(fd) == 0
+        if ok && !apple {
+            // RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR
+            let addr = [16u64, 0x110u64]
+            ok = hirsel_core_host_bind(fd, rt.ptr(addr), 12) == 0
+            if !ok { let closed = hirsel_core_host_close(fd) }
+        }
+        if ok { o.source = fd + 1 }
+    }
+    ok
+}
+
+@private_kernel
+fn own_forget(own: u64) noalloc {
+    let o = rt.borrow_mut(OwnAddresses, own)
+    if o.rows != 0 {
+        release(o.rows, o.rows_bytes)
+        o.rows = 0
+        o.rows_bytes = 0
+    }
+}
+
+@private_kernel
+fn own_drain(own: u64) -> bool noalloc {
+    let o = rt.borrow_mut(OwnAddresses, own)
+    let apple = core_family() != 2
+    let msg = rt.stack_alloc(64, 8)
+    let mut more = true
+    let mut ok = true
+    while more {
+        let n = hirsel_core_host_recvfrom(o.source - 1, msg, 64, 0, 0, 0)
+        let error = rt.sys_errno(n)
+        if error == (if apple { 35 } else { 11 }) {
+            more = false
+        } else if error == 0 && n != 0 {
+            let kind = rt.load8(msg + 3)
+            if !apple || n < 4 || kind == 12 || kind == 13 { own_forget(own) }
+        } else if error == (if apple { 55 } else { 105 }) {
+            own_forget(own)
+        } else if error != 4 {
+            more = false
+            ok = false
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn own_family(addr: u64) -> u64 noalloc {
+    let linux = core_family() == 2
+    let af = if addr == 0 { 0 } else if linux { rt.load16(addr) } else { rt.load8(addr + 1) }
+    if af == 2 { 4 } else if af == (if linux { 10 } else { 30 }) { 6 } else { 0 }
+}
+
+@private_kernel
+fn own_snapshot(own: u64) -> bool noalloc {
+    let o = rt.borrow_mut(OwnAddresses, own)
     let head = rt.stack_alloc(8, 8)
-    let mut ok = c.getifaddrs(head) == 0i32
-    if ok {
+    if c.getifaddrs(head) == 0i32 {
+        o.count4 = 0
+        o.count6 = 0
         let mut p = rt.load64(head)
-        while ok && p != 0 {
+        while p != 0 {
+            let family = own_family(rt.load64(p + 24))
+            if family == 4 { o.count4 = o.count4 + 1 }
+            if family == 6 { o.count6 = o.count6 + 1 }
+            p = rt.load64(p)
+        }
+        let size = (o.count4 + 2 * o.count6 + 1) * 8
+        o.rows = core_pages(size)
+        o.rows_bytes = if o.rows == 0 { 0 } else { size }
+        let mut v4 = o.rows
+        let mut v6 = o.rows + 8 * o.count4
+        p = if o.rows == 0 { 0 } else { rt.load64(head) }
+        while p != 0 {
             let addr = rt.load64(p + 24)
-            if addr != 0 {
-                let af = if core_family() == 2 { rt.load16(addr) } else { rt.load8(addr + 1) }
-                if af == 2 { ok = !own_v4(swap(rt.load32(addr + 4)), family, hi, lo) }
-                else if family == 1 && af == (if core_family() == 2 { 10 } else { 30 }) {
-                    ok = reverse64(rt.load64(addr + 8)) != hi || reverse64(rt.load64(addr + 16)) != lo
-                }
+            let family = own_family(addr)
+            if family == 4 {
+                rt.store64(v4, swap(rt.load32(addr + 4)))
+                v4 = v4 + 8
+            }
+            if family == 6 {
+                rt.store64(v6, reverse64(rt.load64(addr + 8)))
+                rt.store64(v6 + 8, reverse64(rt.load64(addr + 16)))
+                v6 = v6 + 16
             }
             p = rt.load64(p)
         }
         c_void.freeifaddrs(rt.load64(head))
     }
+    o.rows != 0
+}
+
+@private_kernel
+fn own_clear(own: u64) noalloc {
+    let o = rt.borrow_mut(OwnAddresses, own)
+    own_forget(own)
+    if o.source != 0 {
+        let closed = hirsel_core_host_close(o.source - 1)
+        o.source = 0
+    }
+}
+
+@private_kernel
+fn remote_address(state: u64, family: u64, hi: u64, lo: u64) -> bool noalloc {
+    let own = state + rt.offset_of(TapeRun, own_addresses)
+    let o = rt.borrow(OwnAddresses, own)
+    lock(own)
+    let mut ok = own_source(own) && own_drain(own) && (o.rows != 0 || own_snapshot(own))
+    let mut i = 0
+    while ok && i < o.count4 {
+        ok = !own_v4(rt.load64(o.rows + 8 * i), family, hi, lo)
+        i = i + 1
+    }
+    i = 0
+    while ok && family == 1 && i < o.count6 {
+        let row = o.rows + 8 * o.count4 + 16 * i
+        ok = rt.load64(row) != hi || rt.load64(row + 8) != lo
+        i = i + 1
+    }
+    unlock(own)
     ok
 }

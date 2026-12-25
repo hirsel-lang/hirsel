@@ -55,7 +55,7 @@ job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU ME
   which is read-only, nosuid, nodev and noexec inside the job.
 * KIT is a root-managed read-only mount with `test-worker`, `hirsel`,
   the matching toolchain, Exec helper and `exec.hdata`. Both images are
-  pinned before admission and again inside the sandbox. Configure the
+  pinned before admission and `/kit` is verified read-only inside the sandbox. Configure the
   Exec policy for `/kit/hirsel` with working directory `/work`. The test
   worker receives the single argument `--hirsel-exec=kit/exec.hdata hirsel`,
   so build it with `--grant 'Exec=kit/exec.hdata hirsel'`. Built with any other
