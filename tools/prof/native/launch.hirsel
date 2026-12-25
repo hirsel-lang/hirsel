@@ -66,22 +66,54 @@ pub fn hirsel_core_prof_child(
     let stop = rt.syscall(231, 127)
 }
 
-// Ask for the shortest time slice, 0.1 ms, which needs no privilege. The kernel (since 6.12)
-// then runs the launcher soon after it wakes even on a processor that the program keeps
-// busy, where it could otherwise wait until the rings are full. Older kernels ignore it.
+// Where locked memory limits the rings, they hold too little for the 4 to 5 ms that the launcher
+// can wait for a processor that the program keeps busy. Ask for the shortest time slice, 0.1 ms,
+// which needs no privilege. The kernel (since 6.12) then runs the launcher soon after it wakes.
+// Older kernels ignore it.
 @private_kernel
-fn wake_promptly() noalloc {
+fn wake_promptly(ring: u64) noalloc {
     let attr = rt.stack_alloc(56, 8)
-    if rt.syscall(315, 0, attr, 56, 0) == 0 && rt.load32(attr + 4) == 0 {
+    if rt.load64(ring) != 0
+        && rt.load64(ring + 216) != 0
+        && rt.syscall(315, 0, attr, 56, 0) == 0
+        && rt.load32(attr + 4) == 0 {
         rt.store64(attr + 24, 100000)
         let set = rt.syscall(314, 0, attr, 0)
     }
 }
 
 @private_kernel
+fn poll_entry(fd: u64) -> u64 noalloc {
+    if fd == 0 {
+        0xffffffff
+    } else {
+        fd | 0x100000000
+    }
+}
+
+// How long to wait from `now` until `due`, or 0 when it has passed.
+@private_kernel
+fn until(now: u64, due: u64) -> u64 noalloc {
+    if due > now {
+        due - now
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn wait_time(ts: u64, ns: u64) noalloc {
+    rt.store64(ts, ns / 1000000000)
+    rt.store64(ts + 8, ns - ns / 1000000000 * 1000000000)
+}
+
+// The program's exit, a request, an event and a ring a quarter full each wake this. The rings are
+// also emptied every 10 ms. A child without a `pidfd` is looked at as often.
+@private_kernel
 pub fn hirsel_core_prof_collect(
     ring: u64,
     pid: u64,
+    pidfd: u64,
     perf: u64,
     status: u64,
     image: u64,
@@ -90,25 +122,35 @@ pub fn hirsel_core_prof_collect(
     heap: u64,
     stop: u64,
 ) -> u64 noalloc {
-    let pollfd = ring + 160
-    rt.store64(
-        pollfd,
-        if rt.load64(ring) == 0 {
-            0xffffffff
-        } else {
-            rt.load64(ring + 16) | 0x100000000
-        },
-    )
-    let usage = if rt.load64(ring) == 0 {
-        0
-    } else {
+    let none = 0xffffffffffffffff
+    let sampled = rt.load64(ring) != 0
+    let usage = if sampled {
         tally(ring) + 96
+    } else {
+        0
     }
     let flight = rt.load64(ring + 88)
-    let duration = if flight == 0 {
-        0
-    } else {
-        rt.load64(flight + 344)
+    let ts = rt.stack_alloc(16, 8)
+    let fds = rt.stack_alloc(168, 8)
+    rt.store64(
+        fds,
+        if sampled {
+            rt.load64(ring + 160)
+        } else {
+            poll_entry(0)
+        },
+    )
+    rt.store64(fds + 8, poll_entry(pidfd))
+    rt.store64(fds + 16, poll_entry(stop))
+    let mut start = 0
+    let mut duration = 0
+    let mut period = 0
+    if flight != 0 {
+        rt.store64(fds + 24, poll_entry(rt.load64(flight + 48)))
+        rt.store64(fds + 32, poll_entry(rt.load64(flight)))
+        start = rt.load64(flight + 336)
+        duration = rt.load64(flight + 344)
+        period = rt.load64(flight + 504)
     }
     let mut stopping = 0
     let mut live = 1
@@ -118,50 +160,68 @@ pub fn hirsel_core_prof_collect(
         let waited = rt.syscall(61, pid, status, 1, usage)
         if waited == pid {
             live = 0
-            if rt.load64(ring + 88) != 0 {
-                rc = flight_drain(rt.load64(ring + 88))
+            if flight != 0 {
+                rc = flight_drain(flight)
             }
         } else if waited == 0 {
             asked = relay_stop(stop, pid, asked)
-            let ts = rt.stack_alloc(16, 8)
-            if duration != 0 || asked != 0 {
-                let now = hirsel_core_prof_now(ts)
-                let start = if flight == 0 {
-                    0
-                } else {
-                    rt.load64(flight + 336)
-                }
-                if rt.sys_errno(now) != 0 {
-                    rc = now
-                } else if stopping != 0 && now - stopping >= 1000000000 {
-                    let sent = rt.syscall(62, pid, 9)
-                } else if stopping == 0 && asked != 0 {
-                    stopping = now
-                } else if stopping == 0 && now >= start && now - start >= duration {
-                    let sent = rt.syscall(62, pid, 15)
-                    stopping = now
-                    rt.store64(ring + 184, 1)
+            let now = hirsel_core_prof_now(ts)
+            let mut wait = if sampled || pidfd == 0 {
+                10000000
+            } else {
+                none
+            }
+            if rt.sys_errno(now) != 0 {
+                rc = now
+            } else if stopping != 0 && now - stopping >= 1000000000 {
+                let sent = rt.syscall(62, pid, 9)
+                wait = 10000000
+            } else if stopping == 0 && asked != 0 {
+                stopping = now
+            } else if stopping == 0 && duration != 0 && now >= start && now - start >= duration {
+                let sent = rt.syscall(62, pid, 15)
+                stopping = now
+                rt.store64(ring + 184, 1)
+            }
+            if stopping != 0 && now - stopping < 1000000000 {
+                wait = clamped(wait, until(now, stopping + 1000000000))
+            } else if stopping == 0 && duration != 0 {
+                wait = clamped(wait, until(now, start + duration))
+            }
+            if period != 0 {
+                wait = clamped(wait, until(now, rt.load64(flight + 456) + period))
+            }
+            let mut count = 3
+            if flight != 0 {
+                count = 21
+                let mut i = 0
+                while i < 16 {
+                    rt.store64(fds + 40 + i * 8, poll_entry(rt.load64(flight + 512 + 3072 * i)))
+                    i = i + 1
                 }
             }
-            rt.store64(ts, 0)
-            rt.store64(ts + 8, 1000000)
-            let ready = rt.syscall(271, pollfd, 1, ts, 0, 8)
-            if ready > 1 {
-                if ready != 0 - 4 {
-                    rc = ready
+            if rc == 0 {
+                wait_time(ts, wait)
+                rc = group_wait(
+                    fds,
+                    count,
+                    if wait == none {
+                        0
+                    } else {
+                        ts
+                    },
+                )
+            }
+            if rc == 0 && sampled {
+                rc = group_drain(ring, perf, 1)
+            }
+            if rc == 0 && flight != 0 {
+                rc = service_cuts(flight)
+                if rc == 0 {
+                    rc = flight_service(flight)
                 }
-            } else {
-                if rt.load64(ring) != 0 {
-                    rc = group_drain(ring, perf, 1)
-                }
-                if rc == 0 && rt.load64(ring + 88) != 0 {
-                    rc = service_cuts(rt.load64(ring + 88))
-                    if rc == 0 {
-                        rc = flight_service(rt.load64(ring + 88))
-                    }
-                    if rc == 0 {
-                        rc = live_cuts(ring, image, facts, cpu, perf, heap)
-                    }
+                if rc == 0 {
+                    rc = live_cuts(ring, image, facts, cpu, perf, heap)
                 }
             }
         } else if waited != 0 - 4 {
@@ -221,7 +281,6 @@ pub fn hirsel_core_prof_run(
                 rt.load64(status + 8),
             )
         }
-        wake_promptly()
         let closed_child = rt.syscall(3, rt.load32(buf + 4))
         if pid >= 0xfffffffffffff001 {
             rc = pid
@@ -238,6 +297,7 @@ pub fn hirsel_core_prof_run(
             if sampled {
                 rc = sample_open(ring, pid, plan, 6)
                 sampled = rt.load64(ring) != 0
+                wake_promptly(ring)
             }
             if rc == 0 && sampled && rolling {
                 rc = history_start(ring, rt.load64(plan + 16))
@@ -343,6 +403,7 @@ pub fn hirsel_core_prof_run(
                 rc = hirsel_core_prof_collect(
                     ring,
                     pid,
+                    pidfd,
                     perf,
                     status,
                     image,
@@ -617,7 +678,13 @@ fn sample_group(ring: u64, pid: u64, plan: u64, flags: u64) -> u64 noalloc {
     find_core_types(ring)
     let cpus = rt.stack_alloc(4096, 8)
     read_cpus(cpus, 4096)
-    let mut rc = plan_rings(ring, pid, plan, cpus, flags)
+    // The plan counts the open descriptors, so this one comes before it.
+    let watch = rt.syscall(291, 0x80000)
+    rt.store64(ring + 160, poll_entry(watch))
+    let mut rc = watch
+    if rt.sys_errno(watch) == 0 {
+        rc = plan_rings(ring, pid, plan, cpus, flags)
+    }
     if rc == 0 {
         rc = leader_open(ring, pid, plan, cpus, flags)
     }
@@ -633,6 +700,8 @@ fn sample_group(ring: u64, pid: u64, plan: u64, flags: u64) -> u64 noalloc {
         if rc != 0 {
             let closed = group_close(ring)
         }
+    } else if rt.sys_errno(watch) == 0 {
+        close_file(watch)
     }
     rc
 }
@@ -787,10 +856,11 @@ fn observe(
     if rc == 0 && rt.load64(ring) == 0 {
         rc = record_facts(ring, facts, image, pid, opened, opened, cpu, 0, 0, 0, 0)
     } else if rc == 0 {
-        wake_promptly()
+        wake_promptly(ring)
         rc = hirsel_core_prof_header(perf, buf)
-        rt.store64(buf + 16, pidfd | 0x100000000)
-        rt.store64(buf + 24, rt.load64(ring + 16) | 0x100000000)
+        rt.store64(buf + 16, rt.load64(ring + 160))
+        rt.store64(buf + 24, poll_entry(pidfd))
+        rt.store64(buf + 32, poll_entry(stop))
         let start = rt.load64(tally(ring) + 280)
         let enabled = hirsel_core_prof_now(buf)
         if rt.sys_errno(start) != 0 {
@@ -806,18 +876,17 @@ fn observe(
         while rc == 0
             && asked == 0
             && (duration == 0 || elapsed < duration)
-            && rt.load16(buf + 22) == 0 {
-            let ns = if duration == 0 || duration - elapsed > 1000000 {
-                1000000
-            } else {
-                duration - elapsed
-            }
-            rt.store64(buf + 32, 0)
-            rt.store64(buf + 40, ns)
-            let ready = rt.syscall(271, buf + 16, 2, buf + 32, 0, 8)
-            if ready > 2 && ready != 0 - 4 {
-                rc = ready
-            } else {
+            && rt.load16(buf + 30) == 0 {
+            wait_time(
+                buf + 48,
+                if duration == 0 {
+                    10000000
+                } else {
+                    clamped(duration - elapsed, 10000000)
+                },
+            )
+            rc = group_wait(buf + 16, 3, buf + 48)
+            if rc == 0 {
                 rc = group_drain(ring, perf, 1)
             }
             let now = hirsel_core_prof_now(buf)

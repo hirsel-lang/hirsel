@@ -5,7 +5,8 @@
 // records. All drains share the launcher's record scratch.
 // Primary ring +96 holds the descriptor table, +104 its length, +112 the
 // shared scratch pointer, +120 the rescan flag, +128 the plan, +136 the PID.
-// A word after the last descriptor holds the staging rings of `stage_open`.
+// A word after the last descriptor holds the staging rings of `stage_open`, and the heap
+// of `hirsel_core_prof_merge` follows it. +160 polls an epoll of every ring.
 // +232 is set for rings per CPU, +240 the peak ring count, +248 the errno that refused
 // hardware cycles.
 @private_kernel
@@ -58,6 +59,9 @@ fn group_add(root: u64, tid: u64, cpu: u64, first: bool, launch: u64) -> u64 noa
                 rt.store64(slot + 112, root + 256)
                 rt.store64(slot + 136, tid)
                 rt.store64(root + 104, n + 1)
+                rc = group_watch(root, slot)
+            }
+            if rc == 0 {
                 if n + 2 > rt.load64(root + 240) {
                     rt.store64(root + 240, n + 2)
                 }
@@ -88,6 +92,62 @@ fn group_add(root: u64, tid: u64, cpu: u64, first: bool, launch: u64) -> u64 noa
     rc
 }
 
+// Wake the launcher when any ring passes its watermark. An edge is reported once, so a ring
+// whose thread has ended does not keep it awake.
+@private_kernel
+fn group_watch(root: u64, ring: u64) -> u64 noalloc {
+    let event = rt.stack_alloc(16, 8)
+    rt.store64(event, 0x80000001)
+    rt.store64(event + 8, 0)
+    rt.syscall(233, rt.load32(root + 160), 1, rt.load64(ring + 16), event)
+}
+
+// Wait on the `count` descriptors at `fds`, of which the first is the epoll of the rings.
+// Forget the rings that woke this, so that only new records wake it again.
+@private_kernel
+fn group_wait(fds: u64, count: u64, ts: u64) -> u64 noalloc {
+    let ready = rt.syscall(271, fds, count, ts, 0, 8)
+    if rt.sys_errno(ready) == 0 && rt.load16(fds + 6) != 0 {
+        let events = rt.stack_alloc(1024, 8)
+        let mut more = 64
+        while more == 64 {
+            more = rt.syscall(281, rt.load32(fds), events, 64, 0, 0, 8)
+        }
+    }
+    if rt.sys_errno(ready) == 0 || ready == 0 - 4 {
+        0
+    } else {
+        ready
+    }
+}
+
+// The descriptor of `tid`, or the count. `/proc` lists threads in the order that most were
+// added, so the search goes on from the last one found.
+@private_kernel
+fn group_slot(root: u64, tid: u64, from: u64) -> u64 noalloc {
+    let count = rt.load64(root + 104)
+    let slots = rt.load64(root + 96)
+    let mut left = count
+    let mut at = if from < count {
+        from
+    } else {
+        0
+    }
+    while left != 0 && rt.load64(slots + at * 160 + 136) != tid {
+        at = if at + 1 == count {
+            0
+        } else {
+            at + 1
+        }
+        left = left - 1
+    }
+    if left == 0 {
+        count
+    } else {
+        at
+    }
+}
+
 // Count numeric proc entries during preflight, or open unseen TIDs on
 // live scans. Counting /proc/self/fd includes a slot for the scan itself.
 @private_kernel
@@ -107,6 +167,7 @@ fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
     let mut rc = dir
     if rt.sys_errno(dir) == 0 {
         rc = 0
+        let mut slot = 0
         let mut more = true
         while more && rc == 0 {
             let count = rt.syscall(217, dir, buf, 65536)
@@ -133,15 +194,8 @@ fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
                     } else if counter != 0 && pos > i + 19 {
                         rt.store64(counter, rt.load64(counter) + 1)
                     } else if counter == 0 && tid != 0 && tid != pid {
-                        let mut j = 0
-                        let mut seen = false
-                        while j < rt.load64(root + 104) {
-                            if rt.load64(rt.load64(root + 96) + j * 160 + 136) == tid {
-                                seen = true
-                            }
-                            j = j + 1
-                        }
-                        if !seen {
+                        slot = group_slot(root, tid, slot)
+                        if slot == rt.load64(root + 104) {
                             rc = group_add(root, tid, 0 - 1, false, 0)
                             if rc == 0 - 3 {
                                 rc = 0
@@ -165,14 +219,17 @@ fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
 fn group_start(root: u64, plan: u64, pid: u64, cpus: u64, flags: u64) -> u64 noalloc {
     rt.store64(root + 128, plan)
     rt.store64(root + 136, pid)
-    let slots = c.calloc(1, 1024 * 160 + 8)
+    let slots = c.calloc(1, 1024 * 160 + 8 + 1025 * 16)
     rt.store64(root + 96, slots)
-    let mut rc = 0 - 12
-    if slots != 0 {
+    let mut rc = if slots == 0 {
+        0 - 12
+    } else {
+        group_watch(root, root)
+    }
+    if rc == 0 {
         if rt.load64(root + 232) != 0 {
             let mut i = 0
             let mut cpu = online_cpu(cpus, 0)
-            rc = 0
             while rc == 0 && cpu != 0 - 1 {
                 rc = group_add(root, pid, cpu, i == 0, 4)
                 i = i + 1
@@ -286,20 +343,56 @@ fn stage_fill(ring: u64) -> u64 noalloc {
     }
 }
 
-// Write the staged records up to `limit`. Fill it again behind them, and go on if that
-// brought the next ones.
+// Rings by the time of their first record: a time and a descriptor each, the earliest first.
 @private_kernel
-fn stage_drain(ring: u64, perf: u64, limit: u64) -> u64 noalloc {
-    let mut rc = 0
+fn merge_heap(root: u64) -> u64 noalloc {
+    staging(root) + 8
+}
+
+// Move the entry at `from` below those that are earlier.
+@private_kernel
+fn merge_sink(heap: u64, count: u64, from: u64) noalloc {
+    let time = rt.load64(heap + from * 16)
+    let ring = rt.load64(heap + from * 16 + 8)
+    let mut at = from
     let mut more = true
-    while more && rc == 0 {
-        rc = hirsel_core_prof_drain_until(ring, perf, limit)
-        let head = rt.load64(rt.load64(ring) + 1024)
-        if rc == 0 {
-            rc = stage_fill(ring)
+    while more {
+        let mut below = at * 2 + 1
+        if below + 1 < count && rt.load64(heap + (below + 1) * 16) < rt.load64(heap + below * 16) {
+            below = below + 1
         }
-        more = rt.load64(ring + 152) == 0xffffffffffffffff
-            && rt.load64(rt.load64(ring) + 1024) != head
+        if below < count && rt.load64(heap + below * 16) < time {
+            rt.copy(heap + at * 16, heap + below * 16, 16)
+            at = below
+        } else {
+            more = false
+        }
+    }
+    rt.store64(heap + at * 16, time)
+    rt.store64(heap + at * 16 + 8, ring)
+}
+
+// The earliest time in the heap after its first entry, or `limit`.
+@private_kernel
+fn merge_next(heap: u64, count: u64, limit: u64) -> u64 noalloc {
+    let mut next = limit
+    let mut i = 1
+    while i < 3 && i < count {
+        if rt.load64(heap + i * 16) < next {
+            next = rt.load64(heap + i * 16)
+        }
+        i = i + 1
+    }
+    next
+}
+
+@private_kernel
+fn stage_fill_all(root: u64) -> u64 noalloc {
+    let mut rc = 0
+    let mut i = 0
+    while i <= rt.load64(root + 104) && rc == 0 {
+        rc = stage_fill(ring_at(root, rt.load64(root + 96), i))
+        i = i + 1
     }
     rc
 }
@@ -325,7 +418,10 @@ pub fn hirsel_core_prof_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
             now - 1000000
         }
     }
+    let raw = root + 256
+    let heap = merge_heap(root)
     let size = stage_size(root)
+    let mut held = 0
     let mut i = 0
     while i <= count {
         let ring = ring_at(root, slots, i)
@@ -337,35 +433,45 @@ pub fn hirsel_core_prof_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
         if rc == 0 {
             rc = hirsel_core_prof_drain_until(ring, perf, 0)
         }
+        if rc == 0 && rt.load64(ring + 152) < cutoff {
+            rt.store64(heap + held * 16, rt.load64(ring + 152))
+            rt.store64(heap + held * 16 + 8, ring)
+            held = held + 1
+        }
         i = i + 1
     }
-    let mut more = true
-    while more && rc == 0 {
-        let mut from = root
-        let mut first = none
-        let mut next = cutoff
-        i = 0
-        while i <= count && rc == 0 {
-            let ring = ring_at(root, slots, i)
-            let time = rt.load64(ring + 152)
-            if time < first {
-                if first < next {
-                    next = first
-                }
-                first = time
-                from = ring
-            } else if time < next {
-                next = time
-            }
+    i = held / 2
+    while i != 0 {
+        i = i - 1
+        merge_sink(heap, held, i)
+    }
+    while held != 0 && rc == 0 {
+        let ring = rt.load64(heap + 8)
+        let batches = rt.load64(raw + 262440)
+        rc = hirsel_core_prof_drain_until(ring, perf, merge_next(heap, held, cutoff))
+        if rc == 0 && rt.load64(raw + 262440) != batches {
             // Writing takes time, in which the kernel fills the other rings.
+            rc = stage_fill_all(root)
+        }
+        if rc == 0 && rt.load64(ring + 152) == none {
             rc = stage_fill(ring)
-            i = i + 1
+            if rc == 0 {
+                rc = hirsel_core_prof_drain_until(ring, perf, 0)
+            }
         }
-        if first >= cutoff {
-            more = false
-        } else if rc == 0 {
-            rc = stage_drain(from, perf, next)
+        let time = rt.load64(ring + 152)
+        if time >= cutoff {
+            held = held - 1
+            rt.copy(heap, heap + held * 16, 16)
+        } else {
+            rt.store64(heap, time)
         }
+        if held != 0 {
+            merge_sink(heap, held, 0)
+        }
+    }
+    if rc == 0 {
+        rc = batch_flush(raw, perf)
     }
     i = 0
     while i <= count {
@@ -399,7 +505,8 @@ fn group_drain(root: u64, perf: u64, live: u64) -> u64 noalloc {
 
 @private_kernel
 fn group_threads(root: u64, perf: u64, live: u64) -> u64 noalloc {
-    let mut rc = hirsel_core_prof_drain(root, perf)
+    let none = 0xffffffffffffffff
+    let mut rc = hirsel_core_prof_drain_until(root, perf, none)
     // Only the first event reports exit. Keep each TID's slots together
     // and drain every sibling before reclaiming the whole reservation.
     let mut i = 0
@@ -410,7 +517,7 @@ fn group_threads(root: u64, perf: u64, live: u64) -> u64 noalloc {
         let slot = slots + i * 160
         if rc == 0 {
             rt.store64(slot + 80, rt.load64(root + 80))
-            rc = hirsel_core_prof_drain(slot, perf)
+            rc = hirsel_core_prof_drain_until(slot, perf, none)
             if rt.load64(slot + 56) > rt.load64(root + 56) {
                 rt.store64(root + 56, rt.load64(slot + 56))
             }
@@ -443,6 +550,9 @@ fn group_threads(root: u64, perf: u64, live: u64) -> u64 noalloc {
         i = i + 1
     }
     rt.store64(root + 104, kept)
+    if rc == 0 {
+        rc = batch_flush(root + 256, perf)
+    }
     if rc == 0 && live == 1 && rt.load64(root + 120) != 0 {
         rt.store64(root + 120, 0)
         rc = group_scan(root, 0, false)
@@ -476,5 +586,6 @@ fn group_close(root: u64) -> u64 noalloc {
         let closed = hirsel_core_prof_close(slot)
         i = i + 1
     }
+    close_file(rt.load32(root + 160))
     hirsel_core_prof_close(root)
 }

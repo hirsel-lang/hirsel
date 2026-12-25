@@ -36,7 +36,8 @@ pub fn hirsel_core_prof_open(
     if options > 7 {
         rc = 0 - 22
     }
-    let mut flags = 0x2040041 | (precise << 15)
+    // The kernel wakes the reader when a quarter of the ring is waiting.
+    let mut flags = 0x2044041 | (precise << 15)
     if (options & 1) == 0 {
         flags = flags | 32
     }
@@ -83,13 +84,13 @@ pub fn hirsel_core_prof_open(
         rt.store32(attr + 88, stack)
     }
     rt.store64(attr + 40, flags)
-    rt.store32(attr + 48, 1)
     rt.store32(attr + 92, 1)
     if rc == 0 {
         let page = perf_page_size()
         if rt.sys_errno(page) != 0 {
             rc = page
         } else {
+            rt.store32(attr + 48, pages * page / 4)
             let mut fd = rt.syscall(298, attr, tid, cpu, 0 - 1, 8)
             if fd == 0 - 22 && freq != 0 {
                 rt.store64(attr + 32, 0)
@@ -208,9 +209,67 @@ pub fn hirsel_core_prof_copy(data: u64, capacity: u64, pos: u64, dst: u64, n: u6
     }
 }
 
+// The scratch that a ring reads its records into. Encoded frames wait there from +65536,
+// with their size at +262432 and the number of batches written at +262440.
+@private_kernel
+fn ring_scratch(ring: u64) -> u64 noalloc {
+    if rt.load64(ring + 112) == 0 {
+        ring + 256
+    } else {
+        rt.load64(ring + 112)
+    }
+}
+
+@private_kernel
+fn batch_flush(raw: u64, output: u64) -> u64 noalloc {
+    let size = rt.load64(raw + 262432)
+    if size == 0 {
+        0
+    } else {
+        rt.store64(raw + 262432, 0)
+        rt.store64(raw + 262440, rt.load64(raw + 262440) + 1)
+        hirsel_core_prof_write(output, raw + 65536, size)
+    }
+}
+
+// Give the kernel back what was read.
+@private_kernel
+fn ring_release(ring: u64) noalloc {
+    let base = rt.load64(ring)
+    let tail = rt.load64(ring + 24)
+    if tail != rt.load64(base + 1032) {
+        rt.atomic_store64(base + 1032, tail, Release)
+    }
+}
+
+// The records stay in the ring if they cannot be written.
 @private_kernel
 pub fn hirsel_core_prof_drain(ring: u64, output: u64) -> u64 noalloc {
-    hirsel_core_prof_drain_until(ring, output, 0xffffffffffffffff)
+    let tail = rt.load64(ring + 24)
+    let lost = rt.load64(ring + 40)
+    let samples = rt.load64(ring + 48)
+    let mut rc = ring_records(ring, output, 0xffffffffffffffff)
+    if rt.load64(ring) != 0 {
+        let written = batch_flush(ring_scratch(ring), output)
+        if written != 0 {
+            rt.store64(ring + 24, tail)
+            rt.store64(ring + 40, lost)
+            rt.store64(ring + 48, samples)
+            rc = written
+        }
+        ring_release(ring)
+    }
+    rc
+}
+
+// Leaves the last frames in the batch for the caller to flush.
+@private_kernel
+pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 noalloc {
+    let rc = ring_records(ring, output, limit)
+    if rt.load64(ring) != 0 {
+        ring_release(ring)
+    }
+    rc
 }
 
 // Consume records through `limit` in CLOCK_MONOTONIC time. +152 keeps the
@@ -219,15 +278,10 @@ pub fn hirsel_core_prof_drain(ring: u64, output: u64) -> u64 noalloc {
 // every ring that shares it: +262656 the periods of its samples, +262664 its
 // throttle records.
 @private_kernel
-pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 noalloc {
+fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
     let base = rt.load64(ring)
     let capacity = rt.load64(ring + 8)
-    let raw = if rt.load64(ring + 112) == 0 {
-        ring + 256
-    } else {
-        rt.load64(ring + 112)
-    }
-    let frame = raw + 65536
+    let raw = ring_scratch(ring)
     let mut rc = 0
     rt.store64(ring + 152, 0xffffffffffffffff)
     if base == 0 {
@@ -310,7 +364,19 @@ pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 n
                     } else {
                         0
                     }
-                    let size = if skip {
+                    // A name can grow to three times its size when its bytes are not UTF-8.
+                    let most = if kind == 9 {
+                        n + 19
+                    } else {
+                        n * 3 + 64
+                    }
+                    let mut waiting = rt.load64(raw + 262432)
+                    if waiting != 0 && waiting + most > 196608 {
+                        rc = batch_flush(raw, output)
+                        waiting = 0
+                    }
+                    let frame = raw + 65536 + waiting
+                    let size = if skip || rc != 0 {
                         0
                     } else if rt.load64(ring + 80) != 0 {
                         if (kind == 2 && n == 48) || (kind == 13 && n == 40) {
@@ -333,12 +399,10 @@ pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 n
                         if lost + add < lost {
                             rc = 0 - 75
                         } else {
-                            rc = hirsel_core_prof_write(output, frame, size)
-                            if rc == 0 {
-                                rt.store64(ring + 40, lost + add)
-                                if tag == 0 {
-                                    rt.store64(ring + 48, rt.load64(ring + 48) + 1)
-                                }
+                            rt.store64(raw + 262432, waiting + size)
+                            rt.store64(ring + 40, lost + add)
+                            if tag == 0 {
+                                rt.store64(ring + 48, rt.load64(ring + 48) + 1)
                             }
                         }
                     }
@@ -365,7 +429,6 @@ pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 n
             }
         }
         rt.store64(ring + 24, tail)
-        rt.atomic_store64(base + 1032, tail, Release)
     }
     rc
 }
