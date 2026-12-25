@@ -66,28 +66,39 @@ pub fn path_overlaps(a: FieldPath, b: FieldPath) -> bool {
 
 fn normalize_paths(mut paths: List[FieldPath]) {
     list.sort_stable(mut paths, path_compare)
-    list.dedup_by(mut paths, path_is_prefix)
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(paths) {
+        if kept == 0 || !path_is_prefix(paths[kept - 1], paths[i]) {
+            list.swap(mut paths, kept, i)
+            kept += 1
+        }
+    }
+    list.truncate(mut paths, kept)
 }
 
 fn covered(paths: List[FieldPath], path: FieldPath) -> bool {
-    match list.binary_search_by(
-        paths,
-        scoped fn(p: FieldPath) -> Order {
-            path_compare(p, path)
-        },
-    ) {
-        Ok(_) => true,
-        Error(i) => i > 0 && path_is_prefix(paths[i - 1], path),
+    let mut lo = 0u64
+    let mut hi = list.len(paths)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if path_compare(paths[mid], path) == Greater {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
     }
+    lo > 0 && path_is_prefix(paths[lo - 1], path)
 }
 
 fn remove_written(mut reads: List[FieldPath], writes: List[FieldPath]) {
-    list.retain(
-        mut reads,
-        scoped fn(p: FieldPath) -> bool {
-            !covered(writes, p)
-        },
-    )
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(reads) {
+        if !covered(writes, reads[i]) {
+            list.swap(mut reads, kept, i)
+            kept += 1
+        }
+    }
+    list.truncate(mut reads, kept)
 }
 
 pub fn normalize_access(mut a: ParamAccess) {
@@ -181,12 +192,14 @@ pub fn normalize_origins(mut origins: List[ResultOrigin]) {
             }
         },
     )
-    list.dedup_by(
-        mut origins,
-        scoped fn(a: ResultOrigin, b: ResultOrigin) -> bool {
-            origin_covered_by(b, a)
-        },
-    )
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(origins) {
+        if kept == 0 || !origin_covered_by(origins[i], origins[kept - 1]) {
+            list.swap(mut origins, kept, i)
+            kept += 1
+        }
+    }
+    list.truncate(mut origins, kept)
 }
 
 fn write_path(mut out: Bytes, path: FieldPath) {
@@ -240,61 +253,70 @@ pub fn encode_param_access(mut out: Bytes, a: ParamAccess) -> bool {
     true
 }
 
-fn scan_paths(
-    mut c: std.cursor.Cursor,
-    remaining: u64,
-    depth: u64,
-) -> Result[u64, std.cursor.Error] {
-    let count = std.cursor.uleb(mut c)?
-    if count > remaining {
-        return Error(Limit)
+const INVALID: String = "invalid partial loan encoding"
+
+const NONCANONICAL: String = "noncanonical partial loan"
+
+const LIMIT: String = "partial loan exceeds path budget"
+
+fn read_uleb(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    let mut word = 0u64
+    for i in 0u64 .. 10 {
+        if at >= list.len(raw) {
+            return Error(INVALID)
+        }
+        let byte = raw[at]
+        at += 1
+        if i == 9 && byte > 1 {
+            return Error(INVALID)
+        }
+        let payload: u64 = int.widen(byte & 127)
+        word |= payload << (7 * i)
+        if byte < 128 {
+            if i != 0 && byte == 0 {
+                return Error(NONCANONICAL)
+            }
+            return Ok(word)
+        }
     }
-    if count > std.cursor.remaining(c) {
-        return Error(Short)
+    Error(INVALID)
+}
+
+fn scan_paths(raw: Bytes, mut at: u64, remaining: u64, depth: u64) -> Result[u64, String] {
+    let count = read_uleb(raw, mut at)?
+    if count > remaining {
+        return Error(LIMIT)
+    }
+    if count > list.len(raw) - at {
+        return Error(INVALID)
     }
     for _ in 0u64 .. count {
-        let n = std.cursor.uleb(mut c)?
+        let n = read_uleb(raw, mut at)?
         if n > depth {
-            return Error(Limit)
+            return Error(LIMIT)
         }
-        if n > std.cursor.remaining(c) / 4 {
-            return Error(Short)
+        if n > (list.len(raw) - at) / 4 {
+            return Error(INVALID)
         }
-        let _ = std.cursor.take_bytes(mut c, n * 4)?
+        at += n * 4
     }
     Ok(count)
 }
 
-fn read_paths(mut c: std.cursor.Cursor) -> Result[List[FieldPath], std.cursor.Error] {
-    let count = std.cursor.uleb(mut c)?
+fn read_paths(raw: Bytes, mut at: u64) -> Result[List[FieldPath], String] {
+    let count = read_uleb(raw, mut at)?
     let mut paths: List[FieldPath] = list.with_capacity(count)
     for _ in 0u64 .. count {
-        let n = std.cursor.uleb(mut c)?
+        let n = read_uleb(raw, mut at)?
         let mut path: FieldPath = list.with_capacity(n)
         for _ in 0u64 .. n {
-            list.push(mut path, std.cursor.take_le::[u32](mut c)?)
+            let step: u32 = list.word_le(raw, at)
+            list.push(mut path, step)
+            at += 4
         }
         list.push(mut paths, take path)
     }
     Ok(take paths)
-}
-
-fn read_access(
-    raw: Bytes,
-    at: u64,
-    max_paths: u64,
-    max_depth: u64,
-) -> Result[(ParamAccess, u64), std.cursor.Error] {
-    let mut scan = std.cursor.over(raw, at, list.len(raw))?
-    let reads = scan_paths(mut scan, max_paths, max_depth)?
-    let _ = scan_paths(mut scan, max_paths - reads, max_depth)?
-    let end = list.len(raw) - std.cursor.remaining(scan)
-    let mut c = std.cursor.over(raw, at, end)?
-    let a = ParamAccess(reads: read_paths(mut c)?, writes: read_paths(mut c)?)
-    if !valid_partial(a) {
-        return Error(NonCanonical)
-    }
-    Ok((take a, end))
 }
 
 pub fn decode_param_access(
@@ -303,24 +325,42 @@ pub fn decode_param_access(
     max_paths: u64,
     max_depth: u64,
 ) -> Result[ParamAccess, String] {
-    let (take access, end) = read_access(raw, at, max_paths, max_depth)
-        ?=> |why| match why {
-            Limit => "partial loan exceeds path budget",
-            NonCanonical => "noncanonical partial loan",
-            _ => "invalid partial loan encoding",
-        }
+    let mut end = at
+    let reads = scan_paths(raw, mut end, max_paths, max_depth)?
+    let _ = scan_paths(raw, mut end, max_paths - reads, max_depth)?
+    let mut pos = at
+    let access = ParamAccess(reads: read_paths(raw, mut pos)?, writes: read_paths(raw, mut pos)?)
+    if !valid_partial(access) {
+        return Error(NONCANONICAL)
+    }
     at = end
     Ok(take access)
 }
 
+fn hash_frame(domain: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16 + list.len(domain))
+    list.put_word_le(mut out, list.len(domain))
+    list.append(mut out, domain)
+    list.put_word_le(mut out, 0u64)
+    take out
+}
+
+fn finish_hash(mut out: Bytes, start: u64) -> Inline[u8, 32] {
+    let size = list.len(out) - start
+    list.set_word_le(mut out, start - 8, size)
+    std.sha256.hash(out)
+}
+
 pub fn hash_param_access(a: ParamAccess) -> Inline[u8, 32] {
-    let mut out: Bytes = []
+    let mut out = hash_frame(b"hirsel.param-access.v1")
+    let start = list.len(out)
     write_access(mut out, a)
-    std.digest.domain_hash(b"hirsel.param-access.v1", out)
+    finish_hash(mut out, start)
 }
 
 pub fn hash_borrow_contract(contract: BorrowContract) -> Inline[u8, 32] {
-    let mut out: Bytes = []
+    let mut out = hash_frame(b"hirsel.borrow-contract.v1")
+    let start = list.len(out)
     bytebuf.append_uleb(mut out, list.len(contract.params))
     for a in contract.params {
         write_access(mut out, a)
@@ -338,5 +378,5 @@ pub fn hash_borrow_contract(contract: BorrowContract) -> Inline[u8, 32] {
             0u8
         },
     )
-    std.digest.domain_hash(b"hirsel.borrow-contract.v1", out)
+    finish_hash(mut out, start)
 }
