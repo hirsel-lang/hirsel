@@ -199,6 +199,66 @@ fn ordered_turn_batch_duplicate_and_rotation(
     Ok(())
 }
 
+// Every position the recovered queue answers for: a retained one replays its
+// exact reply and refuses another digest; a settled one keeps no rows.
+fn csim_check_replies(
+    mut db: Db,
+    owner: QueueOwner,
+    entry: Bytes,
+    next_p: u64,
+    plan: Plan,
+) -> Result[(), Error] waits {
+    let header = option.unwrap(current_live_queue(db, owner)).header
+    if txn.next_position(txn.latest_position(header)) != Some(next_p) {
+        return Error(Missing("queue head does not match its table row"))
+    }
+    let first = option.unwrap(txn.next_position(header.cursor))
+    for p in 0u64 .. next_p {
+        let tree = pages.holder_heads(db.holders)[0u64].roots.streams
+        let kept = option
+            .is_some(pages.get_page_row(tree, format.stream_entry_key(owner.stream, p, 0u32)))
+        if kept != (p >= first) {
+            return Error(Missing("retained rows do not match the cursor"))
+        }
+        for own in [true, false] {
+            let payload = if own {
+                p
+            } else {
+                p + 1u64
+            }
+            let answer = match serve_ordered_in_turn(
+                mut db,
+                owner,
+                p,
+                request_digest(entry, types.key_word(payload)),
+                entry,
+                64u64,
+                plan,
+                scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+                    fail("a recovered position ran its body")
+                },
+            ) {
+                Ok(take done) => take done,
+                Error(Before(take problem, _)) => return Error(take problem),
+                Error(After(take problem)) => return Error(take problem),
+            }
+            let right = match take answer {
+                TurnSettled(c) => p < first && Some(c) == header.cursor,
+                TurnDuplicate(
+                    kind,
+                    reply,
+                ) => p >= first && own && kind == 0u8 && reply == types.key_word(p + 1u64),
+                TurnMismatch => p >= first && !own,
+                _ => false,
+            }
+            if !right {
+                return Error(Missing("recovered position gave the wrong answer"))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
     let (c, _hand) = provide.clock(2000u64, 2000u64)
     let r = provide.random(seed)
@@ -307,6 +367,8 @@ fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
             _ => return Error("tb crash sim: expected QueueReady"),
         }
         next_epoch += 1u64
+        csim_check_replies(mut db, q_owner, entry, next_p, plan)
+            ?=> |_| "tb crash sim: recovered replies"
         let held = snapshot(db)
         let held_val = match get(reader(db) ?=> |_| "tb crash sim: rd", held, rows, 1u64)
             ?=> |_| "tb crash sim: held get" {
@@ -1160,5 +1222,151 @@ fn test_turn_batch_mixed_draft_and_ordered_differential(tasks: Tasks) -> Result[
     close(take o_rec)?
     let _ = sim_disk_unmount(take b_reopen_dir, take b_reopen_srv)
     let _ = sim_disk_unmount(take o_reopen_dir, take o_reopen_srv)
+    Ok(())
+}
+
+fn settling_queues(
+    mut db: Db,
+    birth: u64,
+) -> Result[(Table[u64, u64], List[QueueOwner]), Error] waits {
+    let mut d = declare(db, Migrate)?
+    let decl = declare_table_with(mut d, "accounts", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = finish(mut d, take decl)?
+    let _ = seal(mut db, take d)?
+    let seeded = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[(), Error] {
+            for id in 1u64 ..= 8u64 {
+                put(mut tx, t, id, 100000u64)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = seeded else {
+        return Error(Missing("settling accounts"))
+    }
+    let mut owners: List[QueueOwner] = list.new()
+    for q in 0u64 .. 6u64 {
+        let name = StreamKey(
+            caller: Caller(issuer: 1u8, subject: types.key_word(q / 3u64)),
+            id: StreamId(t: birth, n: q + 1u64),
+        )
+        let QueueReady(
+            owner,
+            None,
+            None,
+        ) = resume_queue(
+            mut db,
+            name,
+            queue_binding([1u8; 16], [2u8; 16]),
+            1,
+            1,
+            None,
+            None,
+            true,
+        )? else {
+            return Error(Missing("settling queue"))
+        }
+        list.push(mut owners, take owner)
+    }
+    Ok((rows, take owners))
+}
+
+// A memory Store issues a reply as soon as it commits, so one turn can make an
+// entry and settle it. The Store that commits each call alone is the oracle.
+@test
+fn turn_batch_settles_its_own_replies(c: Clock) -> Result[(), Error] waits {
+    let entry: Bytes = clone(b"settle/transfer")
+    let mut rng = 0x51e77u64
+    for _ in 0u64 .. 4u64 {
+        let mut db_a = test_db(c, 67108864)
+        let mut db_b = test_db(c, 67108864)
+        let birth = keyed_time(db_a)
+        let (rows_a, queues_a) = settling_queues(mut db_a, birth)?
+        let (rows_b, queues_b) = settling_queues(mut db_b, birth)?
+        let mut next: Inline[u64, 6] = [0u64; 6]
+        for _ in 0u64 .. 16u64 {
+            let mut touched: Inline[u64, 6] = [0u64; 6]
+            let _ = begin_turn_batch(mut db_b)?
+            for _ in 0u64 .. 20u64 {
+                rng = int.wrapping_add(
+                    int.wrapping_mul(rng, 6364136223846793005u64),
+                    1442695040888963407u64,
+                )
+                let q = (rng >> 16u64) % 6u64
+                let mode = (rng >> 24u64) % 48u64
+                let duplicate = mode == 0u64 && next[q] != 0u64
+                let p = if duplicate {
+                    next[q] - 1u64
+                } else {
+                    next[q]
+                }
+                let depth = 1u64 + (rng >> 32u64) % 4u64
+                let kind = if mode == 1u64 {
+                    TbReplyMax
+                } else if mode < 6u64 {
+                    TbKept(clone(b"declined"))
+                } else {
+                    let size = if mode == 6u64 {
+                        70000u64
+                    } else {
+                        (rng >> 40u64) % 24u64
+                    }
+                    let mut reply: Bytes = list.new()
+                    list.fill(mut reply, size, int.truncate(p))
+                    TbTransfer(1u64 + p % 4u64, 5u64 + p % 4u64, take reply)
+                }
+                let spec = TbCallSpec(
+                    q,
+                    p,
+                    ack: None,
+                    entry: clone(entry),
+                    reply_max: if mode == 1u64 {
+                        32u64
+                    } else {
+                        80000u64
+                    },
+                    n_e: 1048576u64,
+                    s_e: 1u64 << 24,
+                    kind: take kind,
+                )
+                if !duplicate && p >= depth {
+                    let settled = queue_cursor(mut db_a, queues_a[q], Some(p - depth))?
+                    assert(settled == queue_cursor(mut db_b, queues_b[q], Some(p - depth))?)
+                }
+                let (out_a, _, issue_a) = tb_run_single(mut db_a, rows_a, queues_a[q], spec)?
+                let (out_b, _, issue_b) = tb_run_batched(mut db_b, rows_b, queues_b[q], spec)?
+                assert(tb_outcomes_equal(out_a, out_b))
+                if let (Some(a), Some(b)) = (view issue_a, view issue_b) {
+                    assert(queue_issued(mut db_a, a)? && queue_issued(mut db_b, b)?)
+                    touched[q] = 1u64
+                    next[q] = p + 1u64
+                } else {
+                    assert(duplicate)
+                }
+            }
+            // A duplicate or a stopped body flushes early. Otherwise the turn holds
+            // one header edit for each queue it touched, however many calls it had.
+            if turn_batch_active(db_b) {
+                for q in 0u64 .. 6u64 {
+                    let mut headers = 0u64
+                    for edit in db_b.turn_batch.stream_edits {
+                        if edit.key == queues_b[q].stream {
+                            headers += 1u64
+                        }
+                    }
+                    assert(headers == touched[q])
+                }
+            }
+            flush_turn_batch(mut db_b)?
+            let tree_a = pages.holder_heads(db_a.holders)[0u64].roots.streams.root
+            let tree_b = pages.holder_heads(db_b.holders)[0u64].roots.streams.root
+            assert(pages.page_result(page_layout.canonical(tree_b))?)
+            assert(streams_rows_equal(tree_a, tree_b))
+            tb_check_queue_parity(db_a, db_b)?
+        }
+    }
     Ok(())
 }

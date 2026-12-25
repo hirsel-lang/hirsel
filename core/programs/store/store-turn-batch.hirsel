@@ -1,15 +1,12 @@
-type TurnStreamEdit {
-    key: Bytes,
-    value: Option[format.StagedValue],
-    created_in_turn: bool,
-    cancelled: bool
-}
-
 type OrderedScratch {
     track: core.Cell[txn.TxTrack],
     cache: core.Cell[txn.TxLocalCache],
     prepared: txn.PreparedPool
 }
+
+// One window entry row: twice its slot in stream_edits, plus one when the row
+// was created in this turn and so has nothing beneath it to delete.
+type TurnEntry = u64
 
 type TurnBatch {
     active: bool,
@@ -21,9 +18,15 @@ type TurnBatch {
     wall_ms: u64,
     dir_journal: bool,
     has_followers: bool,
-    // Only the unordered suffix needs a second copy of each key.
+    // The turn's final edit of each streams key, in arrival order. The index finds
+    // headers, claims and control rows. Window entries sort after all of those
+    // and are found through stream_entries, which stays in key order.
     stream_index: Map[Bytes, u64],
-    stream_edits: List[TurnStreamEdit],
+    stream_edits: List[format.DataOp],
+    stream_entries: List[TurnEntry],
+    // The place after the last entry put before others. A queue settles in
+    // order, so its next settled reply usually goes here.
+    settle_place: u64,
     stream_copy_bound: u64,
     group_base_size: u64,
     group_limit: u64,
@@ -44,6 +47,8 @@ fn empty_turn_batch() -> TurnBatch {
         has_followers: false,
         stream_index: map.new(),
         stream_edits: list.new(),
+        stream_entries: list.new(),
+        settle_place: 0u64,
         stream_copy_bound: 0u64,
         group_base_size: 0u64,
         group_limit: 0u64,
@@ -158,23 +163,31 @@ fn flush_turn_batch_inner(
         return Ok(())
     }
     let (
-        take streams,
-        stamp,
-        take publication,
+        take room,
+        slots,
     ) = manifest.disk_allocation(
+        scoped fn() -> Result[(pages.DataRows, List[u64]), Error] {
+            types.capacity(turn_stream_order(db.turn_batch))
+        },
+    )?
+    let rows = take_turn_streams(mut db.turn_batch, take room, slots)
+    let prepared = manifest.disk_allocation(
         scoped fn() -> Result[(pages.PageTree, u64, CommitPublication), Error] {
             let mut streams = pages.share_page_tree(
                 pages.holder_heads(db.holders)[0u64].roots.streams,
             )
-            let stamp = prepare_turn_streams(
-                db.turn_batch.stream_edits,
-                mut streams,
-                pages.holder_next_node(db.holders),
-            )?
+            let stamp = prepare_turn_streams(rows, mut streams, pages.holder_next_node(db.holders))?
             let publication = prepare_turn_follower(db, streams, stamp)
             Ok((take streams, stamp, take publication))
         },
-    )?
+    )
+    let (take streams, stamp, take publication) = match take prepared {
+        Ok(take ready) => take ready,
+        Error(take problem) => {
+            restore_turn_streams(mut db.turn_batch, take rows, slots)
+            return Error(take problem)
+        },
+    }
     let dir_journal = db.turn_batch.dir_journal
     let staged_frames = db.turn_batch.staged_frames
     let staged_bytes = db.turn_batch.staged_bytes
@@ -221,6 +234,8 @@ fn flush_turn_batch_inner(
     record_commit_follower(mut db, take publication)
     map.clear(mut db.turn_batch.stream_index)
     list.clear(mut db.turn_batch.stream_edits)
+    list.clear(mut db.turn_batch.stream_entries)
+    db.turn_batch.settle_place = 0u64
     db.turn_batch.active = false
     db.turn_batch.dir_journal = false
     db.turn_batch.has_followers = false
@@ -246,29 +261,53 @@ fn flush_turn_batch_inner(
     Ok(())
 }
 
+// The slots of the turn's edits in key order, and room for that many rows.
+fn turn_stream_order(tb: TurnBatch) -> Result[(pages.DataRows, List[u64]), Capacity] {
+    let count = list.len(tb.stream_edits)
+    let mut rows = pages.new_data_rows()
+    list.try_reserve(mut rows.rest, int.saturating_sub(count, 2u64))?
+    let mut slots: List[u64] = list.new()
+    list.try_reserve(mut slots, count)?
+    for (_, slot) in tb.stream_index {
+        list.push(mut slots, slot)
+    }
+    list.sort(
+        mut slots,
+        scoped fn(a: u64, b: u64) -> Order {
+            list.compare_bytes(tb.stream_edits[a].key, tb.stream_edits[b].key)
+        },
+    )
+    for entry in tb.stream_entries {
+        list.push(mut slots, entry / 2u64)
+    }
+    Ok((take rows, take slots))
+}
+
+fn take_turn_streams(
+    mut tb: TurnBatch,
+    take room: pages.DataRows,
+    slots: List[u64],
+) -> pages.DataRows {
+    let mut rows = take room
+    for slot in slots {
+        let vacant = format.DataOp(key: list.new(), value: None, trim: None, prior: None)
+        pages.push_data_row(mut rows, list.set(mut tb.stream_edits, slot, take vacant))
+    }
+    take rows
+}
+
+fn restore_turn_streams(mut tb: TurnBatch, take taken: pages.DataRows, slots: List[u64]) {
+    let mut rows = take taken
+    for i in 0u64 .. list.len(slots) {
+        tb.stream_edits[slots[i]] = pages.take_data_row(mut rows, i)
+    }
+}
+
 fn prepare_turn_streams(
-    edits: List[TurnStreamEdit],
+    rows: pages.DataRows,
     mut streams: pages.PageTree,
     stamp: u64,
 ) -> Result[u64, Error] {
-    let count = list.len(edits)
-    let mut rows = pages.new_data_rows()
-    if count > 2 {
-        types.capacity(list.try_reserve(mut rows.rest, count - 2))?
-    }
-    for edit in edits {
-        if !edit.cancelled {
-            pages.push_data_row(
-                mut rows,
-                format.DataOp(
-                    key: clone(edit.key),
-                    value: clone(edit.value),
-                    trim: None,
-                    prior: None,
-                ),
-            )
-        }
-    }
     if pages.data_row_count(rows) == 0u64 {
         return Ok(stamp)
     }
@@ -310,80 +349,131 @@ fn reserve_turn_stream_edits(mut tb: TurnBatch, extra: u64) -> Result[(), Capaci
         return Ok(())
     }
     map.try_reserve(mut tb.stream_index, extra)?
-    list.try_reserve(mut tb.stream_edits, extra)
+    list.try_reserve(mut tb.stream_edits, extra)?
+    list.try_reserve(mut tb.stream_entries, extra)
 }
 
-// The prefix stays strictly increasing, including cancelled entries. A new
-// out-of-order key starts the indexed suffix. Repeated edits keep their slot.
-fn turn_stream_slot(tb: TurnBatch, key: Bytes, prefix: u64) -> Option[u64] {
-    if prefix != 0 && key == tb.stream_edits[0u64].key {
-        return Some(0u64)
+fn compare_turn_entry(tb: TurnBatch, at: u64, key: Bytes) -> Order {
+    list.compare_bytes(tb.stream_edits[tb.stream_entries[at] / 2u64].key, key)
+}
+
+// The place of a window entry key among the first `count` entries: Ok when the
+// turn already edits it, Error where it would go.
+fn turn_entry_place(tb: TurnBatch, key: Bytes, count: u64) -> Result[u64, u64] {
+    if count == 0u64 {
+        return Error(0u64)
     }
-    let mut lo = 1u64
-    let mut hi = prefix
+    let mut lo = 0u64
+    let mut hi = count - 1u64
+    // A new reply takes the newest position of its queue.
+    match compare_turn_entry(tb, hi, key) {
+        Less => return Error(count),
+        Equal => return Ok(hi),
+        Greater => (),
+    }
+    let near = tb.settle_place
+    if near != 0u64 && near <= hi && compare_turn_entry(tb, near, key) == Greater {
+        hi = near - 1u64
+        match compare_turn_entry(tb, hi, key) {
+            Less => return Error(near),
+            Equal => return Ok(hi),
+            Greater => (),
+        }
+    }
     while lo < hi limit int.saturating_sub(hi, lo) {
-        let mid = lo + (hi - lo) / 2
-        match list.compare_bytes(tb.stream_edits[mid].key, key) {
+        let mid = lo + (hi - lo) / 2u64
+        match compare_turn_entry(tb, mid, key) {
             Less => {
-                lo = mid + 1
+                lo = mid + 1u64
             },
             Greater => {
                 hi = mid
             },
-            Equal => return Some(mid),
+            Equal => return Ok(mid),
         }
     }
-    option.copied(map.get(tb.stream_index, key))
+    Error(lo)
+}
+
+// `entries` is the number of window entry rows, the edits the index leaves out.
+fn turn_stream_slot(tb: TurnBatch, key: Bytes, entries: u64) -> Option[u64] {
+    if !format.stream_entry_index(key) {
+        return option.copied(map.get(tb.stream_index, key))
+    }
+    match turn_entry_place(tb, key, entries) {
+        Ok(at) => Some(tb.stream_entries[at] / 2u64),
+        Error(_) => None,
+    }
+}
+
+// Drop an entry created and settled in one turn. The last edit takes its slot.
+fn cancel_turn_entry(mut tb: TurnBatch, at: u64) {
+    let slot = list.remove(mut tb.stream_entries, at) / 2u64
+    let last = list.len(tb.stream_edits) - 1u64
+    if slot != last {
+        let moved = view tb.stream_edits[last].key
+        if format.stream_entry_index(moved) {
+            let place = turn_entry_place(tb, moved, list.len(tb.stream_entries))
+            let i = result.unwrap(place)
+            tb.stream_entries[i] = slot * 2u64 + tb.stream_entries[i] % 2u64
+        } else {
+            let _ = map.update(
+                mut tb.stream_index,
+                moved,
+                scoped fn(mut held: u64) {
+                    held = slot
+                },
+            )
+        }
+    }
+    let _ = list.swap_remove(mut tb.stream_edits, slot)
 }
 
 fn coalesce_turn_stream_edits(mut tb: TurnBatch, take replies: pages.DataRows) {
-    let count = pages.data_row_count(replies)
     let mut rows = take replies
-    // append_window stages the queue header last. Visit it first so a
-    // single queue's header, prefix trims and appends arrive in key order.
-    // The per-call journal frame is already encoded in its original order.
-    for i in 0u64 .. count {
-        let slot = if i == 0 {
-            count - 1
-        } else {
-            i - 1
-        }
-        let format.DataOp(
-            key: take key,
-            value: take value,
-            ..,
-        ) = pages.take_data_row(mut rows, slot)
-        let n = list.len(tb.stream_edits)
-        let prefix = n - map.len(tb.stream_index)
-        let ascending = n == prefix
-            && (n == 0 || list.compare_bytes(tb.stream_edits[n - 1].key, key) == Less)
-        let prior = if ascending {
-            None
-        } else {
-            turn_stream_slot(tb, key, prefix)
-        }
-        if let Some(idx) = prior {
-            if option.is_none(value) && tb.stream_edits[idx].created_in_turn {
-                tb.stream_edits[idx].value = None
-                tb.stream_edits[idx].cancelled = true
+    for i in 0u64 .. pages.data_row_count(rows) {
+        // A call's expected prior does not hold for the folded row.
+        let format.DataOp(key: take key, value: take value, ..) = pages.take_data_row(mut rows, i)
+        let next = list.len(tb.stream_edits)
+        if !format.stream_entry_index(key) {
+            if let Some(slot) = option.copied(map.get(tb.stream_index, key)) {
+                tb.stream_edits[slot].value = take value
             } else {
-                tb.stream_edits[idx].value = take value
-                tb.stream_edits[idx].cancelled = false
+                map.insert(mut tb.stream_index, clone(key), next)
+                list.push(
+                    mut tb.stream_edits,
+                    format.DataOp(key: take key, value: take value, trim: None, prior: None),
+                )
             }
-        } else {
-            let created = option.is_some(value) && format.stream_entry_index(key)
-            if !ascending {
-                map.insert(mut tb.stream_index, clone(key), n)
-            }
-            list.push(
-                mut tb.stream_edits,
-                TurnStreamEdit(
-                    key: take key,
-                    value: take value,
-                    created_in_turn: created,
-                    cancelled: false,
-                ),
-            )
+            continue
+        }
+        match turn_entry_place(tb, key, list.len(tb.stream_entries)) {
+            Ok(at) => {
+                let entry = tb.stream_entries[at]
+                if option.is_none(value) && entry % 2u64 == 1u64 {
+                    cancel_turn_entry(mut tb, at)
+                } else {
+                    tb.stream_edits[entry / 2u64].value = take value
+                }
+            },
+            Error(at) => {
+                let created = if option.is_some(value) {
+                    1u64
+                } else {
+                    0u64
+                }
+                let count = list.len(tb.stream_entries)
+                list.push(mut tb.stream_entries, next * 2u64 + created)
+                if at != count {
+                    list.copy_within(mut tb.stream_entries, at, at + 1u64, count - at)
+                    tb.stream_entries[at] = next * 2u64 + created
+                    tb.settle_place = at + 1u64
+                }
+                list.push(
+                    mut tb.stream_edits,
+                    format.DataOp(key: take key, value: take value, trim: None, prior: None),
+                )
+            },
         }
     }
 }
@@ -622,10 +712,10 @@ pub fn serve_ordered_in_turn(
         collect_released_streams(mut db)
         host.wall_ms(db.clock)
     }
-    let header = match current_live_queue(db, owner) {
-        Some(live) => live.header,
-        None => return Ok(TurnLost),
+    let Some(live) = current_live_queue(db, owner) else {
+        return Ok(TurnLost)
     }
+    let header = live.header
     let stream = view owner.stream
     let birth_t: u64 = list.word_be(stream, list.len(stream) - 16u64)
     let time = order.max(wall, pages.holder_heads(db.holders)[0u64].at)
@@ -704,14 +794,11 @@ pub fn serve_ordered_in_turn(
     let mut cursor = header.cursor
     let mut caller_trim = 0u64
     let mut place_trim = 0u64
-    {
-        let live = option.unwrap(map.get(db.call_streams.queues, stream))
-        if let Some(take own) = serve_before(eligible_trim(db, stream, live))? {
-            cursor = Some(own.through)
-            caller_trim = own.charge
-            place_trim = own.charge
-            list.push(mut trims, take own)
-        }
+    if let Some(take own) = serve_before(eligible_trim(db, stream, live))? {
+        cursor = Some(own.through)
+        caller_trim = own.charge
+        place_trim = own.charge
+        list.push(mut trims, take own)
     }
     let first = option.unwrap(txn.next_position(cursor))
     if p - first >= limits.count

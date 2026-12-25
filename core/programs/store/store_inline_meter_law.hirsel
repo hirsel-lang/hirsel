@@ -1361,6 +1361,61 @@ fn tb_read_account(
     }
 }
 
+// The resident queue state a later admission charges against: live headers,
+// retained entry charges in position order, and both quota totals.
+fn tb_check_queue_parity(db_a: Db, db_b: Db) -> Result[(), Error] {
+    let a = view db_a.call_streams
+    let b = view db_b.call_streams
+    if a.place_bytes != b.place_bytes
+        || map.len(a.queues) != map.len(b.queues)
+        || map.len(a.caller_bytes) != map.len(b.caller_bytes) {
+        return Error(Missing("tb: queue totals diverged"))
+    }
+    let tree = pages.holder_heads(db_b.holders)[0u64].roots.streams
+    let mut held: Map[Bytes, u64] = map.new()
+    let mut rows = page_layout.cursor_open(tree.root, None, true, false)
+    while let Some(row) = page_layout.cursor_next(mut rows) forever {
+        if let Some(caller) = txn.stream_caller_prefix(row.key) {
+            let used = map.get_or(held, caller, 0u64) + txn.entry(row.key, row.value)
+            map.insert(mut held, clone(caller), used)
+        }
+    }
+    if map.len(held) != map.len(b.caller_bytes) {
+        return Error(Missing("tb: caller_bytes does not match the committed rows"))
+    }
+    for (caller, used) in held {
+        if map.get_or(a.caller_bytes, caller, 0u64) != used
+            || map.get_or(b.caller_bytes, caller, 0u64) != used {
+            return Error(Missing("tb: caller_bytes does not match the committed rows"))
+        }
+    }
+    for (stream, live_a) in a.queues {
+        let Some(live_b) = map.get(b.queues, stream) else {
+            return Error(Missing("tb: live queue missing"))
+        }
+        let header = format.queue_window_bytes(live_b.header)?
+        if header != format.queue_window_bytes(live_a.header)?
+            || header != format.queue_window_bytes(txn.header_in(tree, stream)?)?
+            || live_a.acknowledged != live_b.acknowledged {
+            return Error(Missing("tb: live queue header diverged"))
+        }
+        let count = txn.charge_ring_len(live_b.entry_charges)
+        if count != txn.charge_ring_len(live_a.entry_charges)
+            || Some(count) != format.retained_positions(live_b.header)
+            || txn.charge_ring_prefix_sum(live_b.entry_charges, count)
+                != live_b.header.retained_bytes {
+            return Error(Missing("tb: retained entry charges diverged"))
+        }
+        for i in 0u64 .. count {
+            if txn.charge_ring_slot_at(live_a.entry_charges, i)
+                != txn.charge_ring_slot_at(live_b.entry_charges, i) {
+                return Error(Missing("tb: entry charge diverged"))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn tb_check_turn_parity(
     dir_a: Dir,
     dir_b: Dir,
@@ -1427,6 +1482,7 @@ fn tb_check_turn_parity(
     if !streams_rows_equal(streams_a, streams_b) {
         return Error(Missing("tb: streams tree rows diverged"))
     }
+    tb_check_queue_parity(db_a, db_b)?
     let snap_a = snapshot(db_a)
     let snap_b = snapshot(db_b)
     let follow_a = latest.read(feed_a)
