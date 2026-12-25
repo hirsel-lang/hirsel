@@ -82,7 +82,7 @@ export HIRSEL_MAX_JOBS=2
 mkdir -p target/proofs-gate
 run=$(mktemp -d target/proofs-gate/traces.XXXXXXXX)
 common=(--package-store core/vendor --frozen --all -j 2 --grant Tasks --grant Stdout
-        --grant Clock --grant Random --grant Telemetry --rerun --test-timeout 300 --json)
+        --grant Clock --grant Random --grant Telemetry --test-timeout 300 --json)
 hirsel test core/programs/store "${common[@]}" --grant Fs \
     --exact store@1/store/test_store_retention_trace \
     --exact store@1/store/test_store_fork_retention_trace \
@@ -116,9 +116,25 @@ The StoreRetention and RunnerGate commands also run the additional selectors
 listed as `fresh/LAW` by `--list`. Each uses the policy's `hirsel` program once
 to capture the area's batch under the checker scratch directory. A caller
 that already included any of those selectors in its report must include the
-whole batch. To replay just one of the additional models, pass its name as
-`--module` and supply the report containing its selector. The checker requires
+whole batch. To replay just one of the additional models, use
+`--module M --trace-only --trace-from-tests R` with its selector in R. The checker requires
 a complete replay and a violation of `TraceOK` at the step observing the edit.
+
+The live batches cover 11 of the 23 Store models and all six Runner models.
+`StoreHorizon` offers one retained MANIFEST under two reclaim kinds, then
+checks an early erase, a backdated retirement and the first legal sweep.
+`StoreHeadClaim` reads HEAD independently across two opens and tests the
+old writer's fresh read. `StoreBucketResidency` follows a Cold pack through
+demotion, MARK eviction, a follower's `Reclaimed` result, recovery, unpin
+and promotion. `StoreInPlace` observes dirty image charges and values on
+both sides of a snapshot across fixed-width updates.
+
+`RunnerRelay` joins two equal attempts, posts one position and delivers
+both replies. `WicketClose` checks the ordered FIN and slot reuse sequence
+on Runner's HTTP/2 engines. Request END_STREAM maps to FIN, handler release
+to Retire and receipt of the final response to Hear. This projection covers
+the common close protocol only. The standalone Wicket multiplexer and its
+STOP and RESET paths are outside this Runner test.
 
 The last row of each of these traces (except StoreCatchUp) holds
 `total`, the number of rows. TLC alone accepts many of these traces after a row is removed,
@@ -134,6 +150,12 @@ refuse the altered row:
 | `StoreSnapshot` | the held root reads the replacement byte |
 | `StorePurge` | a verified purge leaves the deleted value on disk |
 | `StoreDirectReplay` | a replayed page aliases the direct blob stamp |
+| `StoreHorizon` | a retained MANIFEST survives the completed sweep |
+| `StoreHeadClaim` | the old holder answers a fresh read without a fence |
+| `StoreBucketResidency` | the replacement Cold root belongs to an unlisted pack |
+| `StoreInPlace` | the sealed snapshot reads the second update |
+| `RunnerRelay` | only one joined caller receives the answer |
+| `WicketClose` | the sender still occupies a slot after retirement |
 | `RunnerCredit` | the finished call still holds credit |
 | `RunnerWindow` | the connection update is missing at half-window |
 | `RunnerGate` | a release sent before the write that makes it durable |
@@ -141,7 +163,8 @@ refuse the altered row:
 
 `--trace FILE` runs the same checks on one file from any run of the trace test, for
 example `proofs_check store --module StoreForkJournal --trace-only --trace FILE`. The
-RunnerCutGroup rows come from
+RunnerGate batch includes `runner@1/runner/cut_group_trace_green` for
+RunnerCutGroup. Its three schedules can also be checked from
 [a recorded and replayed run](../../runner/README.md#check-a-recorded-run).
 
 The Fleet report must hold all six laws, even when `--module` replays one. Each

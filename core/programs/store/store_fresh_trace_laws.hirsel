@@ -260,3 +260,326 @@ fn trace_direct_follower(
     close_follower_service(take service)?
     Ok(())
 }
+
+fn fresh_bit(value: bool) -> u64 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+@test
+fn test_store_in_place_trace(tasks: Tasks, out: Stdout) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, disk) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(19), 8388608)
+    let (take opened, rows) = tiered_inplace_open(tasks, d, c, provide.random(3805))?
+    let mut db = take opened
+    let base = version(snapshot(db))
+    let start = pager.dirty_cut(disk_state(db).tiered).images
+    let _ = tiered_commit_inline_put(mut db, rows, 1, 101, 0)?
+    let middle = pager.dirty_cut(disk_state(db).tiered).images
+    let held = snapshot(db)
+    let first = option.unwrap(tiered_inplace_read(db, held, rows, 1)?)
+    let charge = page_layout.row_charge(12, 10)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"seal\",\"version\":\(version(held) - base),\"value\":\(first),\"copied\":\(fresh_bit(middle > start + charge))}\n",
+    ))
+    let _ = tiered_commit_inline_put(mut db, rows, 1, 102, 2)?
+    let after = pager.dirty_cut(disk_state(db).tiered).images
+    let latest = snapshot(db)
+    let current = option.unwrap(tiered_inplace_read(db, latest, rows, 1)?)
+    let old = option.unwrap(tiered_inplace_read(db, held, rows, 1)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"cow\",\"version\":\(version(latest) - base),\"value\":\(current),\"copied\":\(fresh_bit(after > middle + charge)),\"held\":\(old),\"total\":2}\n",
+    ))
+    drop(take held)
+    drop(take latest)
+    close(take db)?
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
+
+@test
+fn test_store_head_claim_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3806))
+    let mut options = object_law_options(0)
+    options.group_bytes = 65536
+    options.settings.head_poll_ms = Some(10000)
+    let mut writer = open_authority_funded(
+        tasks,
+        bucket_law_authority(sim, tasks, "s3.test", 1)?,
+        c,
+        r,
+        options,
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    let first = claim_of(writer)?
+    let mut probe = bucket_law_client_with(sim, tasks, "s3.test", 3, true)?
+    let initial = head_view(mut probe, None, DF_OP_MS)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"genesis\",\"epoch\":\(first.epoch),\"progress\":\(initial.progress)}\n",
+    ))
+    let successor = open_authority_funded(
+        tasks,
+        bucket_law_authority(sim, tasks, "s3.test", 2)?,
+        c,
+        r,
+        options,
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    let next = claim_of(successor)?
+    let current = head_view(mut probe, None, DF_OP_MS)?
+    assert(initial.claim == first && current.claim == next)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"claim\",\"epoch\":\(current.claim.epoch),\"changed\":\(fresh_bit(first.holder != next.holder)),\"progress\":\(current.progress)}\n",
+    ))
+    let deadline = clock.deadline_after_ms(host.mono_ns(sim.time), BUCKET_LAW_OP_MS)
+    let fenced = match fresh_snapshot(mut writer, deadline) {
+        Error(Fenced(epoch)) => epoch,
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    result.unwrap(stdout.write(out, "{\"kind\":\"fresh\",\"fenced\":\(fenced),\"total\":3}\n"))
+    drop(take probe)
+    let _ = close(take writer)
+    close(take successor)?
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+fn trace_bucket_open(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    create: bool,
+) -> Result[Db, Error] waits {
+    let mut opts = exit_open_opts(create, 1)
+    opts.settings.retained_checkpoints = Some(2)
+    opts.probe_budget = 65536
+    opts.free_budget = 65536
+    let db = open_authority_funded(
+        tasks,
+        bucket_law_authority(sim, tasks, "s3.test", 73)?,
+        sim.time,
+        r,
+        opts,
+    )
+        ?=> |Refusal(error: take e, ..)| take e
+    Ok(take db)
+}
+
+@test
+fn test_store_bucket_residency_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3807))
+    let mut db = trace_bucket_open(sim, tasks, r, true)?
+    let mut probe = bucket_law_client_with(sim, tasks, "s3.test", 74, true)?
+    let rows = residency_rows(mut db, 20)?
+    bucket_law_checkpoint(mut db)?
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    let cold = snapshot(db)
+    let root = captured_cold_root(cold, rows.id)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"tiered\",\"pack\":\(root.pack),\"stamp\":\(root.stamp),\"listed\":\(fresh_bit(compact_listed(db, root.pack)))}\n",
+    ))
+    let saved = pin(mut db, "trace", cold)?
+    durable(mut db, saved)?
+    let captured = reader_hold_law_mark(mut probe)?.head.checkpoint
+    let pinned_root = captured_cold_root(option.unwrap(pinned(db, "trace")), rows.id)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"pin\",\"pack\":\(pinned_root.pack),\"stamp\":\(pinned_root.stamp)}\n",
+    ))
+    let plan = result
+        .unwrap(follower_plan_funded(
+        Bucket(Lanes(bucket_law_lanes(1))),
+        directory_cold_follower_options()?,
+    ))
+    let pool = follower_law_service(tasks, plan, 1)?
+    let mut ids = followers()
+    let independent = bucket_law_client_lanes(sim, tasks, "s3.test", 75, true, 1)?
+    let mut mirror = follower(
+        mut ids,
+        follower_slot(follower_owner(pool)?, plan)?,
+        object_authority(take independent, "bucket", DF_OP_MS),
+        sim.time,
+        Some(db.store),
+    )?
+    let observed = snapshot_follower(mirror, follower_main(mirror))?
+    let observed_root = captured_cold_root(observed, rows.id)?
+    let reading = follower_reader(mirror, READER_PIN_MIN)?
+    let due = clock.deadline_after_ms(host.mono_ns(sim.time), DF_OP_MS)
+    drop(take cold)
+    set_residency(mut db, rows.id, Memory)?
+    let _ = fresh(mut mirror, due)?
+    let readable = get(reading, observed, rows, 2)? == Some(residency_value(2))
+    let demoted = reader_hold_law_mark(mut probe)?
+    let memory = residency_mode(db, rows.id)? == (TableCollection, ResidentMemory)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"memory\",\"pack\":\(observed_root.pack),\"readable\":\(fresh_bit(readable)),\"memory\":\(fresh_bit(memory)),\"retained\":\(fresh_bit(list.contains(demoted.mark.retained, captured)))}\n",
+    ))
+    bucket_law_checkpoint(mut db)?
+    let drained = reader_hold_law_mark(mut probe)?
+    let _ = fresh(mut mirror, due)?
+    let reclaimed = match get(reading, observed, rows, 2) {
+        Error(Reclaimed(floor)) => fresh_bit(floor == drained.head.floor),
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    drop(take reading)
+    drop(take observed)
+    drop(take mirror)
+    close_follower_service(take pool)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"drain\",\"reclaimed\":\(reclaimed),\"retained\":\(fresh_bit(list.contains(drained.mark.retained, captured))),\"listed\":\(fresh_bit(compact_listed(db, root.pack)))}\n",
+    ))
+    close_without_cut(take db)?
+    let mut again = trace_bucket_open(sim, tasks, r, false)?
+    {
+        let held = option.unwrap(pinned(again, "trace"))
+        let recovered = captured_cold_root(held, rows.id)?
+        residency_check_rows(again, held, rows, 20)?
+        result
+            .unwrap(stdout.write(
+            out, "{\"kind\":\"recover\",\"pack\":\(recovered.pack),\"stamp\":\(recovered.stamp)}\n",
+        ))
+    }
+    let released = unpin(mut again, "trace")?
+    durable(mut again, released)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"unpin\",\"pinned\":\(fresh_bit(option.is_some(pinned(again, "trace")))),\"listed\":\(fresh_bit(compact_listed(again, root.pack)))}\n",
+    ))
+    set_residency(mut again, rows.id, Tiered(compress: true))?
+    let fresh = captured_cold_root(snapshot(again), rows.id)?
+    residency_check_rows(again, snapshot(again), rows, 20)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"tiered\",\"pack\":\(fresh.pack),\"stamp\":\(fresh.stamp),\"listed\":\(fresh_bit(compact_listed(again, fresh.pack))),\"total\":7}\n",
+    ))
+    drop(take probe)
+    close(take again)?
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+@test
+fn test_store_horizon_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let signer = l54r_signer(0x67)
+    let scope = b"place/trace"
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3808))
+    let (take opened, rows, _) = l54r_setup_place(sim, tasks, r, signer, scope, false, 2)?
+    let mut db = take opened
+    let mut client = stream_service_client(sim, tasks, 62, "pA/", "us-east-1")?
+    let old = reader_hold_law_mark(mut client)?
+    let offer = manifest.HorizonOffer(
+        fleet: clone(signer.fleet),
+        scope: clone(scope),
+        policies: [l54r_sign_policy(signer, r, scope, 1, 2, L54R_T0)],
+        time: None,
+        requested_at: 0,
+        code: None,
+    )
+    let Staged = offer_horizon(db, take offer)? else {
+        fail("horizon policy refused")
+    }
+    l96_put_bytes(mut db, rows, 2, l96_blob_value(2u8, 64))?
+    bucket_law_checkpoint(mut db)?
+    reclaim_barrier(db)?
+    let (_, record) = horizon_law_record(mut client)?
+    let key = history.history_key("m-", old.mark.manifest)
+    let mut plan = reclaim_preview(mut db, 1000)?
+    plan
+        .items = [
+        ReclaimItem(kind: ManifestObject, key: clone(key), size: old.mark.manifest.len),
+        ReclaimItem(kind: LiveRangeEntry, key: clone(key), size: old.mark.manifest.len),
+    ]
+    let purged = result.unwrap(reclaim_purge(mut db, plan))
+    let present = horizon_reclaim_present(mut client, "m-", old.mark.manifest)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"cut\",\"revision\":\(record.revision),\"deleted\":\(purged.deleted),\"skipped\":\(purged.skipped),\"present\":\(fresh_bit(present))}\n",
+    ))
+    close_without_cut(take db)?
+    let hv = head_view(mut client, None, DF_OP_MS)?
+    let signed = L54R_T0 + L54R_DAY_MS
+    let ret = l54r_sign_retirement(signer, r, scope, hv, 1, Some(2u32), signed)
+    let mut removal = l54r_removal_order(client, hv, 0x86, Some(take ret))
+    let installer = stream_service_client(sim, tasks, 63, "pA/", "us-east-1")?
+    let TerminalInstalled(
+        take winner,
+    ) = prepare_place_tombstone(take installer, r, clone(removal), ["bucket"], DF_OP_MS)? else {
+        fail("missing terminal claim")
+    }
+    removal.pinned = Some(clone(winner))
+    let receipt_key = retirement_receipt_key(winner)?
+    let raw = l54r_fetch_receipt_bytes(mut client, clone(receipt_key))?
+    let receipt = retirement_receipt_view(raw, s3.bucket_config(client), 1, hv.store, winner)?
+    let retired = signed + L54R_DAY_MS
+    let end = retired + 2 * L54R_DAY_MS
+    let signed_day = (receipt.retirement.retirement.signed_at_ms - L54R_T0) / L54R_DAY_MS + 1
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"receipt\",\"signed\":\(signed_day),\"days\":\(option.unwrap(receipt.retirement.retirement.final_days))}\n",
+    ))
+    let mut designation = FinishEraseDesignation(
+        receipt_key: clone(receipt_key),
+        receipt_digest: receipt.digest,
+        receipt_len: receipt.len,
+        retired_at_ms: retired,
+        end_ms: end - L54R_DAY_MS,
+        time_proof: l54r_sign_time(signer, r, scope, 1, true, end - L54R_DAY_MS),
+    )
+    let pin_day = (designation.retired_at_ms - L54R_T0) / L54R_DAY_MS + 1
+    let until = match finish_place_erase(mut client, clone(removal), designation, DF_OP_MS) {
+        Error(WindowOpen(at)) => (at - L54R_T0) / L54R_DAY_MS + 1,
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    result.unwrap(stdout.write(out, "{\"kind\":\"early\",\"pin\":\(pin_day),\"until\":\(until)}\n"))
+    designation.end_ms = end
+    designation.time_proof = l54r_sign_time(signer, r, scope, 1, true, end)
+    designation.retired_at_ms = signed - L54R_DAY_MS
+    let backdated = (designation.retired_at_ms - L54R_T0) / L54R_DAY_MS + 1
+    let refused = match finish_place_erase(mut client, clone(removal), designation, DF_OP_MS) {
+        Error(Lost) => 1u64,
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"backdated\",\"retired\":\(backdated),\"refused\":\(refused)}\n",
+    ))
+    designation.retired_at_ms = retired
+    let erased = finish_place_erase(mut client, removal, designation, DF_OP_MS)?
+    let remaining = horizon_reclaim_present(mut client, "m-", old.mark.manifest)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"sweep\",\"erased\":\(fresh_bit(erased)),\"present\":\(fresh_bit(remaining)),\"total\":5}\n",
+    ))
+    drop(take client)
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}

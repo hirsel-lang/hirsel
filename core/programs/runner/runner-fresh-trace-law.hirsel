@@ -97,3 +97,184 @@ fn test_runner_window_trace(out: Stdout) waits {
     assert(received == 32768)
     h2.engine.discard_streams(mut conn, mut pool)
 }
+
+fn trace_relay_row(
+    out: Stdout,
+    state: RelayState,
+    kind: String,
+    replies_from: List[Receiver[RelayResult]],
+) waits {
+    let mut replies = 0u64
+    for answer in replies_from {
+        match channel.try_receive(answer) {
+            Ok(Delivered(value)) => {
+                let Returned(bytes_out) = l15_outcome(value) else {
+                    fail("unexpected relay disposition")
+                }
+                assert(bytes_out == b"done")
+                replies += 1
+            },
+            Error(Empty) => (),
+            _ => fail("unexpected relay reply"),
+        }
+        assert(!result.is_ok(channel.try_receive(answer)))
+    }
+    let mut owed = 0u64
+    for send in state.sends {
+        if let Active(..) = send {
+            owed += 1
+        }
+    }
+    let end = if kind == "told" {
+        ",\"total\":4"
+    } else {
+        ""
+    }
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"\(kind)\",\"owed\":\(owed),\"pending\":\(list.len(state.queued)),\"positions\":\(l15_occupied(state)),\"replies\":\(replies)\(end)}\n",
+    ))
+}
+
+@test
+fn test_runner_relay_trace(tasks: Tasks, out: Stdout) waits {
+    let (time, _hand) = provide.clock(0, 0)
+    let reg = result.unwrap(placed(http_op_original, HTTP_LAW_PLACE_BYTES))
+    let key = http_law_key(reg.t.exported[0u64])
+    let cfg = RelayConfig(http_max: 3, sends_max: 3, positions_max: 2, arg_max: 1024)
+    let (head, forwarded): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1)
+    let (to, _ready): (Sender[Relay], Receiver[Relay]) = channel.new(1)
+    let setup = RelayStart(
+        telemetry: None,
+        to: take to,
+        head: take head,
+        clock: time,
+        tasks,
+        config: cfg,
+        principal_max: 2,
+        inbox_size: option.unwrap(relay_inbox_size(cfg)),
+        key_max: relay_key_max(reg.t),
+    )
+    let (
+        take booted,
+        take _incoming,
+        take _asks,
+        take _ends,
+    ) = option.unwrap(relay_boot(take setup))
+    let mut state = take booted
+    let attempt = l15_send(reg, key, time, 1, 0, 30000)
+    let (first, a): (Sender[RelayResult], Receiver[RelayResult]) = channel.new(1)
+    let (second, b): (Sender[RelayResult], Receiver[RelayResult]) = channel.new(1)
+    let (take live_a, take client_a) = relay_client(take first, attempt.deadline, None)
+    let (take live_b, take client_b) = relay_client(take second, attempt.deadline, None)
+    let replies_from: List[Receiver[RelayResult]] = [take a, take b]
+    relay_step(mut state, RelayAsk(clone(attempt), take client_a))
+    trace_relay_row(out, state, "ask", replies_from)
+    relay_step(mut state, RelayAsk(take attempt, take client_b))
+    trace_relay_row(out, state, "join", replies_from)
+    relay_post(mut state)
+    let batch = result.unwrap(channel.try_receive(forwarded))
+    trace_relay_row(out, state, "post", replies_from)
+    relay_step(mut state, l15_told(take batch, Returned(b"done")))
+    trace_relay_row(out, state, "told", replies_from)
+    drop(take live_a)
+    drop(take live_b)
+}
+
+@test
+fn test_wicket_close_trace(out: Stdout) waits {
+    let limits = h2_front_limits(h2_front_defaults(1))
+    let mut local = clone(limits)
+    local.tuning.local_streams_max = 1
+    let mut tx = result.unwrap(h2.engine.stream_pool(1, 1))
+    let mut rx = result.unwrap(h2.engine.stream_pool(1, 1))
+    let mut scratch = result.unwrap(h2.engine.scratch(limits))
+    let mut sender = result.unwrap(h2.engine.new(Client, take local, tx))
+    let mut receiver = result.unwrap(h2.engine.new(Server, limits, rx))
+    let mut forward: Bytes = list.new()
+    let mut back: Bytes = list.new()
+    h2.engine.start(mut sender, mut forward)
+    h2.engine.start(mut receiver, mut back)
+    let mut request = result.unwrap(h2.hpack.fields(4096, 8))
+    h2.hpack.push(mut request, b":method", b"POST", false)
+    h2.hpack.push(mut request, b":scheme", b"https", false)
+    h2.hpack.push(mut request, b":path", b"/close", false)
+    h2.hpack.push(mut request, b":authority", b"wire.test", false)
+    let response = result.unwrap(h2_status_fields(200, None, 0, None))
+    let mut sent_at = 0u64
+    let mut reply_at = 0u64
+    for i in 1u64 ..= 2 {
+        let id = result
+            .unwrap(h2.engine.open(mut sender, mut tx, request, false, mut scratch, mut forward))
+        let sent = result
+            .unwrap(h2.engine.send_data(mut sender, mut tx, id, b"x", 0, 1, true, 64, mut forward))
+        loop {
+            match result
+                .unwrap(h2.engine.receive(
+                mut receiver,
+                mut rx,
+                forward,
+                mut sent_at,
+                mut scratch,
+                mut back,
+            )) {
+                Head(stream, end_stream) if !end_stream => {
+                    assert(stream == id)
+                    result
+                        .unwrap(stdout.write(
+                        out, "{\"kind\":\"open\",\"id\":\(stream),\"work\":\(h2.engine.live_work(receiver)),\"sending\":\(h2.engine.live_streams(sender))}\n",
+                    ))
+                },
+                Data(stream, lo, hi, end_stream) if end_stream => {
+                    assert(stream == id)
+                    h2.engine.consumed(mut receiver, mut rx, stream, hi - lo)
+                    result
+                        .unwrap(stdout.write(
+                        out, "{\"kind\":\"fin\",\"sent\":\(sent),\"read\":\(hi - lo),\"work\":\(h2.engine.live_work(receiver))}\n",
+                    ))
+                    break
+                },
+                NeedMore => fail("missing request end"),
+                _ => (),
+            }
+        }
+        result
+            .unwrap(h2.engine.send_headers(
+            mut receiver,
+            mut rx,
+            id,
+            response,
+            true,
+            mut scratch,
+            mut back,
+        ))
+        assert(h2.engine.release_stream(mut receiver, mut rx, id))
+        loop {
+            match result
+                .unwrap(h2.engine.receive(
+                mut sender,
+                mut tx,
+                back,
+                mut reply_at,
+                mut scratch,
+                mut forward,
+            )) {
+                Head(stream, end_stream) if end_stream => {
+                    assert(stream == id)
+                    break
+                },
+                NeedMore => fail("missing response end"),
+                _ => (),
+            }
+        }
+        let end = if i == 2 {
+            ",\"total\":6"
+        } else {
+            ""
+        }
+        result
+            .unwrap(stdout.write(
+            out, "{\"kind\":\"retire\",\"work\":\(h2.engine.live_work(receiver)),\"sending\":\(h2.engine.live_streams(sender))\(end)}\n",
+        ))
+    }
+}
