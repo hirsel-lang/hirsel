@@ -25,19 +25,27 @@ pub type Target: plain + key = Task | PerCall | Owned(slots.Key)
 
 pub type Response: plain + key = Continue | Answer(proof.Reply)
 
+type Call: plain {
+    frame: continuation.Frame,
+    function: u64,
+    pc: u64,
+}
+
+type Phase: plain =
+    Idle(Option[slots.Key])
+    | Active(Call)
+    | Child(Call, u64)
+    | Closing(Call, u64)
+    | Shut
+
 pub opaque type ContainedEngine {
     task: u64,
     image: proof.Descriptor,
     code: List[List[compile.Op]],
     pool: slots.Pool,
-    pinned: Option[slots.Key],
-    closed: bool,
-    active: bool,
-    child_ticket: Option[u64],
-    key: slots.Key,
-    frame: continuation.Frame,
-    function: u64,
-    pc: u64,
+    phase: Phase,
+    nonce: u64,
+    last_remaining: Option[u64],
     values: List[Word],
 }
 
@@ -68,21 +76,15 @@ pub fn prepare(
             return Error(InvalidModule)
         }
     }
-    let key = slots.Key(task: task, image: image.image, generation: image.generation, id: 0)
     let p = slots.pool(task, image.image, memory)
     Ok(ContainedEngine(
         task: task,
         image: take image,
         code: take code,
         pool: take p,
-        pinned: None,
-        closed: false,
-        active: false,
-        child_ticket: None,
-        key: key,
-        frame: continuation.frame(key, 0, None),
-        function: 0,
-        pc: 0,
+        phase: Idle(None),
+        nonce: 0,
+        last_remaining: None,
         values: list.new(),
     ))
 }
@@ -96,7 +98,18 @@ pub fn instances(e: ContainedEngine) -> u64 {
 }
 
 pub fn remaining(e: ContainedEngine) -> Option[u64] {
-    continuation.remaining(e.frame)
+    match e.phase {
+        Active(c) | Child(c, _) | Closing(c, _) => continuation.remaining(c.frame),
+        _ => e.last_remaining,
+    }
+}
+
+fn available(e: ContainedEngine) -> Result[(), Stop] {
+    match e.phase {
+        Idle(_) => Ok(()),
+        Closing(_, _) | Shut => Error(Closed),
+        _ => Error(Busy),
+    }
 }
 
 fn fresh(mut e: ContainedEngine) -> Result[slots.Key, Stop] {
@@ -113,12 +126,7 @@ fn fresh(mut e: ContainedEngine) -> Result[slots.Key, Stop] {
 }
 
 pub fn instantiate(mut e: ContainedEngine) -> Result[slots.Key, Stop] {
-    if e.closed {
-        return Error(Closed)
-    }
-    if e.active {
-        return Error(Busy)
-    }
+    available(e)?
     if e.image.mode != proof.Owned {
         return Error(ModeMismatch)
     }
@@ -126,9 +134,7 @@ pub fn instantiate(mut e: ContainedEngine) -> Result[slots.Key, Stop] {
 }
 
 pub fn drop_owned(mut e: ContainedEngine, key: slots.Key) -> Result[(), Stop] {
-    if e.active {
-        return Error(Busy)
-    }
+    available(e)?
     if e.image.mode != proof.Owned {
         return Error(ModeMismatch)
     }
@@ -142,12 +148,10 @@ pub fn drop_owned(mut e: ContainedEngine, key: slots.Key) -> Result[(), Stop] {
 fn select(mut e: ContainedEngine, target: Target) -> Result[slots.Key, Stop] {
     match (e.image.mode, target) {
         (proof.Task, Task) => {
-            if let Some(key) = e.pinned {
+            if let Idle(Some(key)) = e.phase {
                 return Ok(key)
             }
-            let key = fresh(mut e)?
-            e.pinned = Some(key)
-            Ok(key)
+            fresh(mut e)
         },
         (proof.PerCall, PerCall) => fresh(mut e),
         (proof.Owned, Owned(key)) => {
@@ -160,31 +164,41 @@ fn select(mut e: ContainedEngine, target: Target) -> Result[slots.Key, Stop] {
     }
 }
 
-fn leave(mut e: ContainedEngine, discard: bool) {
+fn leave(mut e: ContainedEngine, c: Call, discard: bool) {
+    let key = continuation.key(c.frame)
     if discard || e.image.mode == proof.PerCall {
-        assert(slots.release(mut e.pool, e.key) == Ok(()))
-        e.pinned = None
+        assert(slots.release(mut e.pool, key) == Ok(()))
     }
     list.truncate(mut e.values, 0)
-    e.active = false
+    e.nonce = continuation.nonce(c.frame)
+    e.last_remaining = continuation.remaining(c.frame)
+    e.phase = if !discard && e.image.mode == proof.Task {
+        Idle(Some(key))
+    } else {
+        Idle(None)
+    }
 }
 
-fn stop(mut e: ContainedEngine, cause: Stop) -> Event {
-    leave(mut e, true)
+fn stop(mut e: ContainedEngine, c: Call, cause: Stop) -> Event {
+    leave(mut e, c, true)
     Stopped(cause)
 }
 
-pub fn close(mut e: ContainedEngine) {
-    if e.child_ticket != None {
-        e.closed = true
-        return
-    }
-    if e.active {
-        leave(mut e, true)
-    }
+fn shutdown(mut e: ContainedEngine) {
+    e.last_remaining = remaining(e)
+    list.truncate(mut e.values, 0)
     slots.close(mut e.pool)
-    e.closed = true
-    e.pinned = None
+    e.phase = Shut
+}
+
+pub fn close(mut e: ContainedEngine) {
+    match e.phase {
+        Child(c, ticket) => {
+            e.phase = Closing(c, ticket)
+        },
+        Closing(_, _) | Shut => (),
+        _ => shutdown(mut e),
+    }
 }
 
 pub fn call(
@@ -194,11 +208,8 @@ pub fn call(
     steps: Option[u64],
     cancelled: bool,
 ) -> Event {
-    if e.closed {
-        return Stopped(Closed)
-    }
-    if e.active {
-        return Stopped(Busy)
+    if let Error(cause) = available(e) {
+        return Stopped(cause)
     }
     if cancelled {
         return Stopped(Cancelled)
@@ -210,34 +221,31 @@ pub fn call(
         Ok(k) => k,
         Error(c) => return Stopped(c)
     }
-    let nonce = continuation.nonce(e.frame)
-    e.frame = continuation.frame(key, nonce, steps)
-    e.function = index
-    e.pc = 0
-    e.key = key
-    e.active = true
-    assert(continuation.enter(mut e.frame) == Ok(()))
-    drive(mut e)
+    let mut frame = continuation.frame(key, e.nonce, steps)
+    assert(continuation.enter(mut frame) == Ok(()))
+    drive(mut e, Call(frame, function: index, pc: 0))
 }
 
 fn access(mut e: ContainedEngine, token: continuation.Token, at: u64, n: u64) -> Result[(), Stop] {
-    if !e.active || e.child_ticket != None {
+    let Active(c) = e.phase else {
         return Error(InvalidToken)
     }
-    let Ok(continuation.Callback(_, _)) = continuation.validate(e.frame, token) else {
+    let mut current = c
+    let Ok(continuation.Callback(_, _)) = continuation.validate(c.frame, token) else {
         return Error(InvalidToken)
     }
-    let Ok(size) = slots.size(e.pool, e.key) else {
+    let Ok(size) = slots.size(e.pool, token.key) else {
         return Error(Discarded)
     }
     if at > size || n > size - at {
-        leave(mut e, true)
+        leave(mut e, c, true)
         return Error(Bounds)
     }
-    if let Error(_) = continuation.access(mut e.frame, token, n) {
-        leave(mut e, true)
+    if let Error(_) = continuation.access(mut current.frame, token, n) {
+        leave(mut e, c, true)
         return Error(Fuel)
     }
+    e.phase = Active(current)
     Ok(())
 }
 
@@ -248,7 +256,7 @@ pub fn read(
     n: u64,
 ) -> Result[Bytes, Stop] {
     access(mut e, token, at, n)?
-    match slots.read(e.pool, e.key, at, n) {
+    match slots.read(e.pool, token.key, at, n) {
         Ok(take data) => Ok(take data),
         Error(_) => Error(Bounds)
     }
@@ -261,7 +269,7 @@ pub fn write(
     data: Bytes,
 ) -> Result[(), Stop] {
     access(mut e, token, at, list.len(data))?
-    match slots.write(mut e.pool, e.key, at, data) {
+    match slots.write(mut e.pool, token.key, at, data) {
         Ok(_) => Ok(()),
         Error(_) => Error(Bounds)
     }
@@ -274,36 +282,37 @@ pub fn resume(
     shared: Option[u64],
     cancelled: bool,
 ) -> Event {
-    if !e.active || e.child_ticket != None {
+    let Active(c) = e.phase else {
         return Stopped(InvalidToken)
     }
-    let Ok(reason) = continuation.validate(e.frame, token) else {
+    let Ok(reason) = continuation.validate(c.frame, token) else {
         return Stopped(InvalidToken)
     }
     if cancelled {
-        return stop(mut e, Cancelled)
+        return stop(mut e, c, Cancelled)
     }
     match (reason, response) {
         (continuation.Checkpoint, Continue) => (),
         (continuation.Callback(slot, _), Answer(r)) => {
             if let Error(_) = proof.reply(e.image.imports[slot], r) {
-                return stop(mut e, InvalidReply)
+                return stop(mut e, c, InvalidReply)
             }
             match r {
                 proof.Value(word) => {
                     let result = proof.canonical(e.image.imports[slot].result, word)
                     list.push(mut e.values, scalar(result))
                 },
-                proof.Exit(code) => return stop(mut e, Exited(code)),
-                proof.RequestedTrap => return stop(mut e, RequestedTrap),
+                proof.Exit(code) => return stop(mut e, c, Exited(code)),
+                proof.RequestedTrap => return stop(mut e, c, RequestedTrap),
             }
         },
-        _ => return stop(mut e, InvalidReply),
+        _ => return stop(mut e, c, InvalidReply),
     }
-    if let Error(_) = continuation.resume(mut e.frame, token, shared, false) {
-        return stop(mut e, InvalidReply)
+    let mut current = c
+    if let Error(_) = continuation.resume(mut current.frame, token, shared, false) {
+        return stop(mut e, c, InvalidReply)
     }
-    drive(mut e)
+    drive(mut e, current)
 }
 
 // Dispatch an already-authorized scalar import to the trusted Linux
@@ -315,17 +324,16 @@ pub fn dispatch_child(
     policy: guard.Isolation,
     timeout_ms: u64,
 ) -> Result[Bytes, Stop] {
-    if e.closed {
-        return Error(Closed)
+    let c = match e.phase {
+        Active(c) => c,
+        Shut | Closing(_, _) => return Error(Closed),
+        Child(_, _) => return Error(Busy),
+        Idle(_) => return Error(InvalidToken),
     }
-    if e.child_ticket != None {
-        return Error(Busy)
-    }
-    let Ok(continuation.Callback(slot, word)) = continuation.validate(e.frame, token) else {
+    let Ok(continuation.Callback(slot, word)) = continuation.validate(c.frame, token) else {
         return Error(InvalidToken)
     }
-    if !e.active
-        || e.image.mode != proof.PerCall
+    if e.image.mode != proof.PerCall
         || policy.task != e.task
         || policy.image != e.image.image
         || policy.generation != e.image.generation
@@ -339,8 +347,8 @@ pub fn dispatch_child(
         || e.image.imports[slot].result != proof.U64 {
         return Error(Denied)
     }
-    let ticket = slots.charge_child(mut e.pool, e.key, policy.memory) ?=> |_| Capacity
-    e.child_ticket = Some(ticket)
+    let ticket = slots.charge_child(mut e.pool, token.key, policy.memory) ?=> |_| Capacity
+    e.phase = Child(c, ticket)
     let mut request: Bytes = []
     for value in [
         e.task,
@@ -361,10 +369,11 @@ pub fn dispatch_child(
 // Only the supervisor can issue this completion after waitid or a failure
 // before clone. Stale completions cannot refund another call's reservation.
 pub fn finish_child(mut e: ContainedEngine, token: continuation.Token, reply: Bytes) -> Event {
-    let Some(ticket) = e.child_ticket else {
-        return Stopped(InvalidToken)
+    let (c, ticket) = match e.phase {
+        Child(c, ticket) | Closing(c, ticket) => (c, ticket),
+        _ => return Stopped(InvalidToken),
     }
-    if !result.is_ok(continuation.validate(e.frame, token))
+    if !result.is_ok(continuation.validate(c.frame, token))
         || list.len(reply) != 48
         || list.word_le::[u64](reply, 0) != e.task
         || list.word_le::[u64](reply, 8) != e.image.image
@@ -372,12 +381,12 @@ pub fn finish_child(mut e: ContainedEngine, token: continuation.Token, reply: By
         || list.word_le::[u64](reply, 24) != token.nonce {
         return Stopped(InvalidToken)
     }
-    slots.refund_child(mut e.pool, e.key, ticket)
-    e.child_ticket = None
-    if e.closed {
-        close(mut e)
+    slots.refund_child(mut e.pool, token.key, ticket)
+    if let Closing(_, _) = e.phase {
+        shutdown(mut e)
         return Stopped(Closed)
     }
+    e.phase = Active(c)
     let status: u64 = list.word_le(reply, 32)
     match status {
         0 => {
@@ -385,8 +394,8 @@ pub fn finish_child(mut e: ContainedEngine, token: continuation.Token, reply: By
             let left = remaining(e)
             resume(mut e, token, Answer(proof.Value(word)), left, false)
         },
-        12 => stop(mut e, Capacity),
-        110 | 125 => stop(mut e, Cancelled),
-        _ => stop(mut e, Trap),
+        12 => stop(mut e, c, Capacity),
+        110 | 125 => stop(mut e, c, Cancelled),
+        _ => stop(mut e, c, Trap),
     }
 }

@@ -6,34 +6,43 @@ pub type Stop: plain + key = Exhausted | InvalidFuel | Ended
 
 pub type Turn: plain + key = Handoff | Return | Trap
 
-pub opaque type Ledger {
-    bounded: bool,
-    remaining: u64,
-    armed: u64,
+type Budget: plain = Unlimited | Limited(u64, u64) | Settled(Option[u64])
+
+pub opaque type Ledger: plain {
+    budget: Budget,
     used: u64,
     paid: u64,
-    ended: bool,
+}
+
+fn limit(steps: u64, used: u64) -> Budget {
+    let credit = (16 - used % 16) % 16
+    let grant = int.saturating_add(int.saturating_mul(steps, 16), credit)
+    let room = int.saturating_sub(CAP, used)
+    Limited(
+        steps,
+        1
+            + if grant > room {
+                room
+            } else {
+                grant
+            },
+    )
 }
 
 pub fn start(steps: Option[u64]) -> Ledger {
-    let mut l = Ledger(
-        bounded: false,
-        remaining: 0,
-        armed: 0xffffffffffffffff,
-        used: 0,
-        paid: 0,
-        ended: false,
-    )
-    if let Some(n) = steps {
-        l.bounded = true
-        l.remaining = n
-        arm(mut l)
+    let budget = match steps {
+        Some(n) => limit(n, 0),
+        None => Unlimited,
     }
-    l
+    Ledger(budget, used: 0, paid: 0)
 }
 
 pub fn armed(l: Ledger) -> u64 {
-    l.armed
+    match l.budget {
+        Unlimited => GRANULE + 1,
+        Limited(_, fuel) => fuel,
+        Settled(_) => 0,
+    }
 }
 
 pub fn used(l: Ledger) -> u64 {
@@ -41,76 +50,58 @@ pub fn used(l: Ledger) -> u64 {
 }
 
 pub fn remaining(l: Ledger) -> Option[u64] {
-    if l.bounded {
-        Some(l.remaining)
-    } else {
-        None
+    match l.budget {
+        Unlimited => None,
+        Limited(n, _) => Some(n),
+        Settled(left) => left,
     }
-}
-
-fn arm(mut l: Ledger) {
-    if !l.bounded {
-        return
-    }
-    // The sentinel unit distinguishes exact payment from an overrun.
-    let credit = (16 - l.used % 16) % 16
-    let grant = int.saturating_add(int.saturating_mul(l.remaining, 16), credit)
-    let room = int.saturating_sub(CAP, l.used)
-    l.armed = 1
-        + if grant > room {
-            room
-        } else {
-            grant
-        }
 }
 
 pub fn debit(mut l: Ledger, steps: u64) -> Result[(), Stop] {
-    if l.ended {
-        return Error(Ended)
-    }
-    if l.bounded {
-        if steps > l.remaining {
-            l.remaining = 0
-            l.ended = true
-            return Error(Exhausted)
-        }
-        l.remaining -= steps
+    match l.budget {
+        Settled(_) => return Error(Ended),
+        Unlimited => (),
+        Limited(n, fuel) => {
+            if steps > n {
+                l.budget = Settled(Some(0))
+                return Error(Exhausted)
+            }
+            l.budget = Limited(n - steps, fuel)
+        },
     }
     Ok(())
 }
 
 pub fn resume(mut l: Ledger, shared: Option[u64]) -> Result[(), Stop] {
-    if l.ended {
-        return Error(Ended)
-    }
-    match shared {
-        Some(n) => {
-            if !l.bounded || n > l.remaining {
-                return Error(InvalidFuel)
-            }
-            l.remaining = n
+    match (l.budget, shared) {
+        (Settled(_), _) => return Error(Ended),
+        (Unlimited, None) => (),
+        (Limited(left, _), Some(n)) if n <= left => {
+            l.budget = limit(n, l.used)
         },
-        None => if l.bounded {
-            return Error(InvalidFuel)
-        },
+        _ => return Error(InvalidFuel),
     }
-    arm(mut l)
     Ok(())
 }
 
 pub fn settle(mut l: Ledger, left: u64, turn: Turn) -> Result[u64, Stop] {
-    if l.ended {
+    if let Settled(_) = l.budget {
         return Error(Ended)
     }
-    if left > l.armed {
+    let fuel = armed(l)
+    if left > fuel {
         return Error(InvalidFuel)
     }
-    if left == 0 && (l.bounded || turn == Handoff) {
-        l.remaining = 0
-        l.ended = true
+    if left == 0 {
+        l.budget = Settled(
+            match l.budget {
+                Limited(_, _) => Some(0),
+                _ => None,
+            },
+        )
         return Error(Exhausted)
     }
-    let Some(work) = int.checked_add(l.used, l.armed - left) else {
+    let Some(work) = int.checked_add(l.used, fuel - left) else {
         return Error(InvalidFuel)
     }
     let total = if turn == Trap {
@@ -120,14 +111,18 @@ pub fn settle(mut l: Ledger, left: u64, turn: Turn) -> Result[u64, Stop] {
     }
     let paid = int.div_ceil(total, 16)
     let mut due = paid - l.paid
-    if l.bounded && turn == Trap && due > l.remaining {
-        due = l.remaining
+    if let Limited(n, _) = l.budget {
+        if turn == Trap && due > n {
+            due = n
+        }
+        l.budget = Limited(n, left)
     }
     debit(mut l, due)?
-    l.armed = left
     l.used = work
     l.paid = paid
-    l.ended = turn != Handoff
+    if turn != Handoff {
+        l.budget = Settled(remaining(l))
+    }
     Ok(due)
 }
 

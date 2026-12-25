@@ -46,14 +46,20 @@ fn vector_add(a: Word, b: Word, width: u64, floating: bool) -> Word {
     result
 }
 
-fn load(e: ContainedEngine, base: u64, offset: u64, width: u64) -> Result[Word, Stop] {
-    let Ok(size) = slots.size(e.pool, e.key) else {
+fn load(
+    e: ContainedEngine,
+    key: slots.Key,
+    base: u64,
+    offset: u64,
+    width: u64,
+) -> Result[Word, Stop] {
+    let Ok(size) = slots.size(e.pool, key) else {
         return Error(Discarded)
     }
     let Ok(at) = compile.address(size, base, offset, width) else {
         return Error(Bounds)
     }
-    let Ok(data) = slots.read(e.pool, e.key, at, width) else {
+    let Ok(data) = slots.read(e.pool, key, at, width) else {
         return Error(Bounds)
     }
     let mut w = scalar(0)
@@ -68,10 +74,10 @@ fn load(e: ContainedEngine, base: u64, offset: u64, width: u64) -> Result[Word, 
     Ok(w)
 }
 
-fn store(mut e: ContainedEngine, offset: u64, width: u64) -> Result[(), Stop] {
+fn store(mut e: ContainedEngine, key: slots.Key, offset: u64, width: u64) -> Result[(), Stop] {
     let value = operand(mut e)
     let base = operand(mut e)
-    let Ok(size) = slots.size(e.pool, e.key) else {
+    let Ok(size) = slots.size(e.pool, key) else {
         return Error(Discarded)
     }
     let Ok(at) = compile.address(size, base.lo, offset, width) else {
@@ -81,13 +87,13 @@ fn store(mut e: ContainedEngine, offset: u64, width: u64) -> Result[(), Stop] {
     for i in 0u64 .. width {
         list.push(mut data, int.narrow(bits(value, i, 1)))
     }
-    if let Error(_) = slots.write(mut e.pool, e.key, at, data) {
+    if let Error(_) = slots.write(mut e.pool, key, at, data) {
         return Error(Bounds)
     }
     Ok(())
 }
 
-fn execute(mut e: ContainedEngine, op: compile.Op) -> Result[(), Stop] {
+fn execute(mut e: ContainedEngine, key: slots.Key, op: compile.Op) -> Result[(), Stop] {
     let w = match op {
         compile.Const(value) => scalar(value),
         compile.Add => {
@@ -105,14 +111,14 @@ fn execute(mut e: ContainedEngine, op: compile.Op) -> Result[(), Stop] {
         },
         compile.Load(width, offset) => {
             let base = operand(mut e)
-            load(e, base.lo, offset, compile.width(width))?
+            load(e, key, base.lo, offset, compile.width(width))?
         },
-        compile.Store(width, offset) => return store(mut e, offset, compile.width(width)),
+        compile.Store(width, offset) => return store(mut e, key, offset, compile.width(width)),
         compile.VLoad(offset) => {
             let base = operand(mut e)
-            load(e, base.lo, offset, 16)?
+            load(e, key, base.lo, offset, 16)?
         },
-        compile.VStore(offset) => return store(mut e, offset, 16),
+        compile.VStore(offset) => return store(mut e, key, offset, 16),
         compile.FloatAdd(width) => {
             let b = operand(mut e)
             let a = operand(mut e)
@@ -129,7 +135,7 @@ fn execute(mut e: ContainedEngine, op: compile.Op) -> Result[(), Stop] {
         },
         compile.Grow => {
             let extra = operand(mut e)
-            match slots.grow(mut e.pool, e.key, extra.lo) {
+            match slots.grow(mut e.pool, key, extra.lo) {
                 Ok(old) => scalar(old),
                 Error(_) => scalar(0xffffffffffffffff),
             }
@@ -144,47 +150,53 @@ fn execute(mut e: ContainedEngine, op: compile.Op) -> Result[(), Stop] {
     Ok(())
 }
 
-fn suspend(mut e: ContainedEngine, reason: continuation.Reason) -> Event {
-    match continuation.park(mut e.frame, reason) {
-        Ok(token) => Suspended(token, reason),
-        Error(_) => stop(mut e, Fuel),
+fn suspend(mut e: ContainedEngine, current: Call, reason: continuation.Reason) -> Event {
+    let mut c = current
+    match continuation.park(mut c.frame, reason) {
+        Ok(token) => {
+            e.phase = Active(c)
+            Suspended(token, reason)
+        },
+        Error(_) => stop(mut e, c, Fuel),
     }
 }
 
-fn drive(mut e: ContainedEngine) -> Event {
+fn drive(mut e: ContainedEngine, current: Call) -> Event {
+    let mut c = current
+    let key = continuation.key(c.frame)
     loop {
-        let Ok(due) = continuation.step(mut e.frame) else {
-            return stop(mut e, Fuel)
+        let Ok(due) = continuation.step(mut c.frame) else {
+            return stop(mut e, c, Fuel)
         }
-        let op = e.code[e.function][e.pc]
-        e.pc += 1
+        let op = e.code[c.function][c.pc]
+        c.pc += 1
         match op {
             compile.End => {
-                if let Error(_) = continuation.finish(mut e.frame, false) {
-                    return stop(mut e, Fuel)
+                if let Error(_) = continuation.finish(mut c.frame, false) {
+                    return stop(mut e, c, Fuel)
                 }
                 let result = operand(mut e)
-                leave(mut e, false)
-                return Returned(proof.canonical(e.image.exports[e.function].result, result.lo))
+                leave(mut e, c, false)
+                return Returned(proof.canonical(e.image.exports[c.function].result, result.lo))
             },
             compile.Import(slot) => {
                 let arg = operand(mut e)
                 let Some(lane) = e.image.imports[slot].parameter else {
-                    return stop(mut e, InvalidModule)
+                    return stop(mut e, c, InvalidModule)
                 }
-                return suspend(mut e, continuation.Callback(slot, proof.canonical(lane, arg.lo)))
+                return suspend(mut e, c, continuation.Callback(slot, proof.canonical(lane, arg.lo)))
             },
             _ => {
-                if let Error(cause) = execute(mut e, op) {
-                    if let Error(_) = continuation.finish(mut e.frame, true) {
-                        return stop(mut e, Fuel)
+                if let Error(cause) = execute(mut e, key, op) {
+                    if let Error(_) = continuation.finish(mut c.frame, true) {
+                        return stop(mut e, c, Fuel)
                     }
-                    return stop(mut e, cause)
+                    return stop(mut e, c, cause)
                 }
             },
         }
         if due {
-            return suspend(mut e, continuation.Checkpoint)
+            return suspend(mut e, c, continuation.Checkpoint)
         }
     }
 }
