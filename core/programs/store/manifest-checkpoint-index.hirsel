@@ -261,13 +261,22 @@ pkg fn checkpoint_wire_digest_matches(
     Ok(checkpoint_wire_digest(mut file, size, frame)? == frame.digest)
 }
 
-fn checkpoint_leaf(
-    mut source: CheckpointReader,
+type CheckpointPage = RawCheckpoint(page_layout.Image) | AttachedCheckpoint(Arc[page_layout.Page])
+
+fn checkpoint_image(page: CheckpointPage) -> View[page_layout.Image] in page {
+    match page {
+        RawCheckpoint(image) => view image,
+        AttachedCheckpoint(attached) => page_layout.image_of(attached),
+    }
+}
+
+fn walk_checkpoint_leaf[S](
+    mut source: S,
     tree: pages.DirectoryTree,
     root: page_layout.PagePtr,
-    domain: page_layout.Domain,
     key: Bytes,
-) -> Result[Option[(page_layout.PagePtr, page_layout.Image)], store.Error] waits {
+    load: scoped[view] fn(mut S, page_layout.PagePtr) -> Result[CheckpointPage, store.Error] waits,
+) -> Result[Option[(page_layout.PagePtr, CheckpointPage)], store.Error] waits {
     if root.stamp == 0 {
         return Ok(None)
     }
@@ -275,96 +284,56 @@ fn checkpoint_leaf(
     let mut expected: Option[u8] = None
     loop forever {
         if ptr.stamp >= tree.next_stamp {
+            let pack = if tree.index.pack != 0 {
+                tree.index.pack
+            } else {
+                ptr.pack
+            }
             return Error(format.disk_fault(
-                reader_fault_path(source, ptr.pack)?,
+                paged_pack_path(pack)?,
                 tree.index.node.offset,
                 Dangling(ptr.stamp),
             ))
         }
-        let wire = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
-        let name = paged_pack_path(ptr.pack)?
-        let image = decode_memory_page(name, tree.store, ptr, take wire, domain)?
+        let page = load(mut source, ptr)?
+        let image = checkpoint_image(page)
         let level = page_layout.level(image)
         if level >= 65 || (option.is_some(expected) && expected != Some(level)) {
-            return Error(format.disk_fault(name, ptr.offset, Malformed))
+            return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
         }
         let Some(slot) = page_layout.descend(image, key) else {
-            return Ok(Some((ptr, take image)))
+            return Ok(Some((ptr, take page)))
         }
         let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
-            return Error(format.disk_fault(name, ptr.offset, Malformed))
+            return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
         }
-        format.page_edge_order(name, ptr, child)?
+        if child.pack > ptr.pack || (child.pack == ptr.pack && child.offset >= ptr.offset) {
+            return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Order))
+        }
         ptr = child
         expected = Some(level - 1)
     }
 }
 
-fn checkpoint_leaf_row(
+fn checkpoint_leaf(
     mut source: CheckpointReader,
     tree: pages.DirectoryTree,
     root: page_layout.PagePtr,
     domain: page_layout.Domain,
     key: Bytes,
-) -> Result[Option[Bytes], store.Error] waits {
-    let Some((ptr, take image)) = checkpoint_leaf(mut source, tree, root, domain, key)? else {
-        return Ok(None)
-    }
-    let (slot, hit) = page_layout.search(image, key)
-    if !hit {
-        return Ok(None)
-    }
-    checkpoint_value_reader(mut source, tree, ptr, image, slot)
-}
-
-fn checkpoint_value_reader(
-    mut source: CheckpointReader,
-    tree: pages.DirectoryTree,
-    ptr: page_layout.PagePtr,
-    image: page_layout.Image,
-    slot: u64,
-) -> Result[Option[Bytes], store.Error] waits {
-    let entry = option.unwrap(page_layout.entry(image, slot))
-    let page_layout.Entry(cell: take contents, ..) = take entry
-    match take contents {
-        InlineValue(take row) => Ok(Some(take row)),
-        BlobValue(body) => {
-            if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
-                return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
-            }
-            let bytes_on_disk = recovery_frame(mut source, page_layout.blob_frame(body), 1)?
-            let mut zstd = zstd_slot()
-            let frame = read_tiered_frame(
-                paged_pack_path(body.pack)?,
-                tree.store,
-                TieredBlob(body),
-                bytes_on_disk,
-                body.offset,
-                tree.next_stamp,
-                mut zstd,
-            )?
-            let TieredValue(row) = view frame.payload else {
-                return Error(format.disk_fault(
-                    reader_fault_path(source, body.pack)?,
-                    body.offset,
-                    Malformed,
-                ))
-            }
-            Ok(Some(clone(row)))
+) -> Result[Option[(page_layout.PagePtr, CheckpointPage)], store.Error] waits {
+    walk_checkpoint_leaf(
+        mut source,
+        tree,
+        root,
+        key,
+        scoped fn(
+            mut reader: CheckpointReader,
+            ptr: page_layout.PagePtr,
+        ) -> Result[CheckpointPage, store.Error] waits {
+            Ok(RawCheckpoint(recovery_page_image(mut reader, ptr, domain)?))
         },
-        Child(_) => Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed)),
-    }
-}
-
-pkg fn checkpoint_row(
-    d: Dir,
-    tree: pages.DirectoryTree,
-    key: Bytes,
-) -> Result[Option[Bytes], store.Error] waits {
-    let mut source = open_checkpoint_reader_for(d, tree)?
-    let found = checkpoint_leaf_row(mut source, tree, tree.root, Unprefixed, key)?
-    close_checkpoint_reader(take source)?
-    Ok(take found)
+    )
 }
 
 fn checkpoint_cached_page(
@@ -393,180 +362,174 @@ fn checkpoint_cached_blob(
     None
 }
 
-fn checkpoint_leaf_cached(
-    d: Dir,
-    mut source: Option[CheckpointReader],
+type CheckpointLookup {
+    reader: Option[CheckpointReader],
     shared: Option[Arc[pages.CheckpointReadCache]],
-    tree: pages.DirectoryTree,
-    root: page_layout.PagePtr,
-    domain: page_layout.Domain,
-    key: Bytes,
-    mut new_frames: Map[(u64, u64), Arc[format.TieredFrame]],
-) -> Result[Option[(page_layout.PagePtr, Arc[page_layout.Page])], store.Error] waits {
-    if root.stamp == 0 {
-        return Ok(None)
-    }
-    let mut ptr = root
-    let mut expected: Option[u8] = None
-    loop forever {
-        if ptr.stamp >= tree.next_stamp {
-            let path = paged_pack_path(
-                if tree.index.pack != 0 {
-                    tree.index.pack
-                } else {
-                    ptr.pack
-                },
-            )?
-            return Error(format.disk_fault(path, tree.index.node.offset, Dangling(ptr.stamp)))
-        }
-        let page: Arc[page_layout.Page] = if domain == Collection {
-            if let Some(take hit) = checkpoint_cached_page(shared, tree, ptr) {
-                take hit
-            } else {
-                let name = paged_pack_path(ptr.pack)?
-                if option.is_none(source) {
-                    let shared_clone = match view shared {
-                        Some(held) => Some(arc.share(held)),
-                        None => None,
-                    }
-                    source = Some(
-                        open_checkpoint_reader_with_cache(d, tree, take shared_clone, false)?,
-                    )
-                }
-                let wire = match source {
-                    Some(mut r) => recovery_frame(mut r, page_layout.page_frame(ptr), 0)?,
-                    None => return Error(format.disk_fault(name, ptr.offset, Absent)),
-                }
-                let image = decode_memory_page(name, tree.store, ptr, take wire, domain)?
-                let attached = match page_layout.attach_checkpoint_page(take image) {
-                    Ok(take ready) => take ready,
-                    Error(_) => return Error(format.disk_fault(name, ptr.offset, Malformed)),
-                }
-                let _ = pages.record_decoded(
-                    mut new_frames,
-                    arc
-                        .new(format.TieredFrame(
-                        identity: format.tiered_frame_id(TieredPage(ptr)),
-                        payload: TieredImage(arc.share(attached)),
-                    )),
-                )
-                take attached
-            }
-        } else {
-            let name = paged_pack_path(ptr.pack)?
-            if option.is_none(source) {
-                let shared_clone = match view shared {
-                    Some(held) => Some(arc.share(held)),
-                    None => None,
-                }
-                source = Some(open_checkpoint_reader_with_cache(d, tree, take shared_clone, false)?)
-            }
-            let wire = match source {
-                Some(mut r) => recovery_frame(mut r, page_layout.page_frame(ptr), 0)?,
-                None => return Error(format.disk_fault(name, ptr.offset, Absent)),
-            }
-            let image = decode_memory_page(name, tree.store, ptr, take wire, domain)?
-            match page_layout.attach_checkpoint_page(take image) {
-                Ok(take ready) => take ready,
-                Error(_) => return Error(format.disk_fault(name, ptr.offset, Malformed)),
-            }
-        }
-        let (level, next_child): (u8, Option[page_layout.PagePtr]) = {
-            let image = page_layout.image_of(page)
-            let lvl = page_layout.level(image)
-            if lvl >= 65 || (option.is_some(expected) && expected != Some(lvl)) {
-                return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
-            }
-            match page_layout.descend(image, key) {
-                None => (lvl, None),
-                Some(slot) => {
-                    let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
-                        return Error(format.disk_fault(
-                            paged_pack_path(ptr.pack)?,
-                            ptr.offset,
-                            Malformed,
-                        ))
-                    }
-                    (lvl, Some(child))
-                },
-            }
-        }
-        let Some(child) = next_child else {
-            return Ok(Some((ptr, take page)))
-        }
-        if child.pack > ptr.pack || (child.pack == ptr.pack && child.offset >= ptr.offset) {
-            return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Order))
-        }
-        ptr = child
-        expected = Some(level - 1)
-    }
+    local: Map[(u64, u64), Arc[format.TieredFrame]],
 }
 
-fn checkpoint_leaf_row_cached(
+fn checkpoint_lookup(slot: Option[Latest[pages.CheckpointReadCache]]) -> CheckpointLookup {
+    let shared = match view slot {
+        Some(cache) => Some(latest.read(cache)),
+        None => None,
+    }
+    CheckpointLookup(reader: None, shared: take shared, local: map.new())
+}
+
+fn ensure_lookup_reader(
     d: Dir,
-    mut source: Option[CheckpointReader],
-    shared: Option[Arc[pages.CheckpointReadCache]],
+    mut lookup: CheckpointLookup,
+    tree: pages.DirectoryTree,
+) -> Result[(), store.Error] waits {
+    if option.is_none(lookup.reader) {
+        let shared = match view lookup.shared {
+            Some(held) => Some(arc.share(held)),
+            None => None,
+        }
+        lookup.reader = Some(open_checkpoint_reader_with_cache(d, tree, take shared, false)?)
+    }
+    Ok(())
+}
+
+fn finish_lookup[T](
+    take lookup: CheckpointLookup,
+    slot: Option[Latest[pages.CheckpointReadCache]],
+    take found: Result[T, store.Error],
+) -> Result[T, store.Error] waits {
+    let CheckpointLookup(reader: take opened, local: take frames, ..) = take lookup
+    let Some(take source) = take opened else {
+        return take found
+    }
+    let mut reader = take source
+    if let (Ok(_), Some(cache)) = (view found, view slot) {
+        reader_publish_cache(mut reader, cache, false, take frames)
+    }
+    let closed = close_checkpoint_reader(take reader)
+    let row = found?
+    closed?
+    Ok(take row)
+}
+
+fn lookup_collection_page(
+    d: Dir,
+    mut lookup: CheckpointLookup,
+    tree: pages.DirectoryTree,
+    ptr: page_layout.PagePtr,
+) -> Result[CheckpointPage, store.Error] waits {
+    if let Some(take hit) = checkpoint_cached_page(lookup.shared, tree, ptr) {
+        return Ok(AttachedCheckpoint(take hit))
+    }
+    ensure_lookup_reader(d, mut lookup, tree)?
+    let name = paged_pack_path(ptr.pack)?
+    let image = match lookup.reader {
+        Some(mut reader) => recovery_page_image_named(mut reader, ptr, Collection, name)?,
+        None => return Error(format.disk_fault(name, ptr.offset, Absent)),
+    }
+    let page = match page_layout.attach_checkpoint_page(take image) {
+        Ok(take ready) => take ready,
+        Error(_) => return Error(format.disk_fault(name, ptr.offset, Malformed)),
+    }
+    if option.is_some(lookup.shared) {
+        let _ = pages.record_decoded(
+            mut lookup.local,
+            arc
+                .new(format.TieredFrame(
+                identity: format.tiered_frame_id(TieredPage(ptr)),
+                payload: TieredImage(arc.share(page)),
+            )),
+        )
+    }
+    Ok(AttachedCheckpoint(take page))
+}
+
+fn lookup_blob(
+    d: Dir,
+    mut lookup: CheckpointLookup,
+    tree: pages.DirectoryTree,
+    body: page_layout.BlobRef,
+) -> Result[Bytes, store.Error] waits {
+    if let Some(take hit) = checkpoint_cached_blob(lookup.shared, tree, body) {
+        return Ok(clone(hit))
+    }
+    ensure_lookup_reader(d, mut lookup, tree)?
+    let blob = match lookup.reader {
+        Some(mut reader) => reader_load_blob(mut reader, body)?,
+        None => return Error(format.disk_fault(paged_pack_path(body.pack)?, body.offset, Absent)),
+    }
+    if option.is_some(lookup.shared) {
+        let _ = pages.record_decoded(
+            mut lookup.local,
+            arc
+                .new(format.TieredFrame(
+                identity: format.tiered_frame_id(TieredBlob(body)),
+                payload: TieredValue(arc.share(blob)),
+            )),
+        )
+    }
+    Ok(clone(blob))
+}
+
+fn lookup_leaf_row(
+    d: Dir,
+    mut lookup: CheckpointLookup,
     tree: pages.DirectoryTree,
     root: page_layout.PagePtr,
     domain: page_layout.Domain,
     key: Bytes,
-    mut new_frames: Map[(u64, u64), Arc[format.TieredFrame]],
 ) -> Result[Option[Bytes], store.Error] waits {
-    let Some(
-        (ptr, take page),
-    ) = checkpoint_leaf_cached(
-        d,
-        mut source,
-        shared,
-        tree,
-        root,
-        domain,
-        key,
-        mut new_frames,
-    )? else {
+    let found = if domain == Collection {
+        walk_checkpoint_leaf(
+            mut lookup,
+            tree,
+            root,
+            key,
+            scoped fn(
+                mut state: CheckpointLookup,
+                ptr: page_layout.PagePtr,
+            ) -> Result[CheckpointPage, store.Error] waits {
+                lookup_collection_page(d, mut state, tree, ptr)
+            },
+        )?
+    } else {
+        ensure_lookup_reader(d, mut lookup, tree)?
+        match lookup.reader {
+            Some(mut reader) => checkpoint_leaf(mut reader, tree, root, domain, key)?,
+            None => return Error(format.disk_fault(
+                paged_pack_path(root.pack)?,
+                root.offset,
+                Absent,
+            )),
+        }
+    }
+    let Some((ptr, take page)) = take found else {
         return Ok(None)
     }
-    let image = page_layout.image_of(page)
+    let image = checkpoint_image(page)
     let (slot, hit) = page_layout.search(image, key)
     if !hit {
         return Ok(None)
     }
-    match page_inline.read_row(page, slot) {
-        Some(ResidentValue(data)) => Ok(Some(clone(data))),
-        Some(ExternalValue(body)) => {
-            if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
-                return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
-            }
-            if let Some(take cached_blob) = checkpoint_cached_blob(shared, tree, body) {
-                return Ok(Some(clone(cached_blob)))
-            }
-            if option.is_none(source) {
-                let shared_clone = match view shared {
-                    Some(held) => Some(arc.share(held)),
-                    None => None,
-                }
-                source = Some(open_checkpoint_reader_with_cache(d, tree, take shared_clone, false)?)
-            }
-            let blob_arc = match source {
-                Some(mut r) => reader_load_blob(mut r, body)?,
-                None => return Error(format.disk_fault(
-                    paged_pack_path(body.pack)?,
-                    body.offset,
-                    Absent,
-                )),
-            }
-            let _ = pages.record_decoded(
-                mut new_frames,
-                arc
-                    .new(format.TieredFrame(
-                    identity: format.tiered_frame_id(TieredBlob(body)),
-                    payload: TieredValue(arc.share(blob_arc)),
-                )),
-            )
-            Ok(Some(clone(blob_arc)))
-        },
-        None => Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed)),
+    let raw = page_layout.payload(image)
+    if let Some(value) = page_layout.raw_inline_value(raw, page_layout.raw_cell_offset(raw, slot)) {
+        return Ok(Some(clone(value)))
     }
+    let Some(BlobEdge(body)) = page_layout.owning_edge(image, slot) else {
+        return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
+    }
+    if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
+        return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
+    }
+    Ok(Some(lookup_blob(d, mut lookup, tree, body)?))
+}
+
+pkg fn checkpoint_row(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    key: Bytes,
+) -> Result[Option[Bytes], store.Error] waits {
+    let mut lookup = checkpoint_lookup(None)
+    let found = lookup_leaf_row(d, mut lookup, tree, tree.root, Unprefixed, key)
+    finish_lookup(take lookup, None, take found)
 }
 
 pkg fn checkpoint_collection_child_row(
@@ -588,34 +551,9 @@ pkg fn checkpoint_collection_child_row_cached(
     if child.stamp == 0 {
         return Ok(None)
     }
-    let shared: Option[Arc[pages.CheckpointReadCache]] = match view cache_slot {
-        Some(slot) => Some(latest.read(slot)),
-        None => None,
-    }
-    let mut source: Option[CheckpointReader] = None
-    let mut new_frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
-    let found = checkpoint_leaf_row_cached(
-        d,
-        mut source,
-        shared,
-        tree,
-        child,
-        Collection,
-        inner,
-        mut new_frames,
-    )
-    if let (Ok(_), Some(slot)) = (view found, view cache_slot) {
-        if let Some(mut r) = source {
-            reader_publish_cache(mut r, slot, false, take new_frames)
-        }
-    }
-    let closed = match take source {
-        Some(take r) => close_checkpoint_reader(take r),
-        None => Ok(()),
-    }
-    let row = found?
-    closed?
-    Ok(take row)
+    let mut lookup = checkpoint_lookup(cache_slot)
+    let found = lookup_leaf_row(d, mut lookup, tree, child, Collection, inner)
+    finish_lookup(take lookup, cache_slot, take found)
 }
 
 pkg fn checkpoint_blob_row(
@@ -632,31 +570,9 @@ pkg fn checkpoint_blob_row_cached(
     body: page_layout.BlobRef,
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
 ) -> Result[Bytes, store.Error] waits {
-    let shared: Option[Arc[pages.CheckpointReadCache]] = match view cache_slot {
-        Some(slot) => Some(latest.read(slot)),
-        None => None,
-    }
-    if let Some(take cached_blob) = checkpoint_cached_blob(shared, tree, body) {
-        return Ok(clone(cached_blob))
-    }
-    let mut source = open_checkpoint_reader_with_cache(d, tree, take shared, false)?
-    let loaded = reader_load_blob(mut source, body)
-    if let (Ok(blob_arc), Some(slot)) = (view loaded, view cache_slot) {
-        let mut new_frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
-        let _ = pages.record_decoded(
-            mut new_frames,
-            arc
-                .new(format.TieredFrame(
-                identity: format.tiered_frame_id(TieredBlob(body)),
-                payload: TieredValue(arc.share(blob_arc)),
-            )),
-        )
-        reader_publish_cache(mut source, slot, false, take new_frames)
-    }
-    let closed = close_checkpoint_reader(take source)
-    let raw = loaded?
-    closed?
-    Ok(clone(raw))
+    let mut lookup = checkpoint_lookup(cache_slot)
+    let found = lookup_blob(d, mut lookup, tree, body)
+    finish_lookup(take lookup, cache_slot, take found)
 }
 
 pkg fn checkpoint_collection_row(
@@ -676,53 +592,29 @@ pkg fn checkpoint_collection_row_cached(
     if list.len(logical) < 4 {
         return Ok(None)
     }
-    let shared: Option[Arc[pages.CheckpointReadCache]] = match view cache_slot {
-        Some(slot) => Some(latest.read(slot)),
-        None => None,
+    let mut lookup = checkpoint_lookup(cache_slot)
+    ensure_lookup_reader(d, mut lookup, tree)?
+    let child = match lookup.reader {
+        Some(
+            mut source,
+        ) => checkpoint_collection_reader(mut source, tree, list.slice(logical, 0, 4)),
+        None => fail("store: checkpoint collection reader missing"),
     }
-    let shared_for_reader = match view shared {
-        Some(held) => Some(arc.share(held)),
-        None => None,
+    let found = match take child {
+        Ok(
+            Some(ptr),
+        ) => lookup_leaf_row(
+            d,
+            mut lookup,
+            tree,
+            ptr,
+            Collection,
+            list.slice(logical, 4, list.len(logical)),
+        ),
+        Ok(None) => return finish_lookup(take lookup, None, Ok(None)),
+        Error(take problem) => Error(take problem),
     }
-    let mut source = open_checkpoint_reader_with_cache(d, tree, take shared_for_reader, false)?
-    let id = list.slice(logical, 0, 4)
-    let child_res = checkpoint_collection_reader(mut source, tree, id)
-    let Some(child) = (
-        match child_res {
-            Ok(found) => found,
-            Error(take e) => {
-                let _ = close_checkpoint_reader(take source)
-                return Error(take e)
-            },
-        }
-    ) else {
-        close_checkpoint_reader(take source)?
-        return Ok(None)
-    }
-    let mut source_opt: Option[CheckpointReader] = Some(take source)
-    let mut new_frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
-    let found = checkpoint_leaf_row_cached(
-        d,
-        mut source_opt,
-        shared,
-        tree,
-        child,
-        Collection,
-        list.slice(logical, 4, list.len(logical)),
-        mut new_frames,
-    )
-    if let (Ok(_), Some(slot)) = (view found, view cache_slot) {
-        if let Some(mut r) = source_opt {
-            reader_publish_cache(mut r, slot, false, take new_frames)
-        }
-    }
-    let closed = match take source_opt {
-        Some(take r) => close_checkpoint_reader(take r),
-        None => Ok(()),
-    }
-    let row = found?
-    closed?
-    Ok(take row)
+    finish_lookup(take lookup, cache_slot, take found)
 }
 
 fn checkpoint_collection_reader(
@@ -731,10 +623,11 @@ fn checkpoint_collection_reader(
     id: Bytes,
 ) -> Result[Option[page_layout.PagePtr], store.Error] waits {
     let Some(
-        (parent, take image),
+        (parent, take page),
     ) = checkpoint_leaf(mut source, tree, tree.root, CollectionMap, id)? else {
         return Ok(None)
     }
+    let image = checkpoint_image(page)
     let (slot, hit) = page_layout.search(image, id)
     if !hit {
         return Ok(None)

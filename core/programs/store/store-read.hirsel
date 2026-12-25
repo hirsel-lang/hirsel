@@ -321,18 +321,16 @@ pkg fn reverse_byte_cursor(
     pages.open_page_range(data, Some(clone(high)), false, true, Some(clone(low)))
 }
 
-pkg fn memory_span_step(
-    mut cursor: Option[pages.PageRange],
-    tree: pages.PageTree,
-    low: Bytes,
-    high: Bytes,
-    previous: Option[Bytes],
+fn span_step[C: inert](
+    mut cursor: Option[C],
+    open: scoped[view] fn() -> Result[C, store.Error],
+    next: scoped[view] fn(mut C) -> Result[Option[(Bytes, Arc[Bytes])], store.Error],
 ) -> Result[Option[(Bytes, Arc[Bytes], Bytes)], store.Error] {
     // The allocation scope can only view its captures. The cell transfers the
     // cursor through the scope. A refusal discards it, so the next call resumes
     // after the last key actually returned.
     let exchange = manifest.disk_allocation(
-        scoped fn() -> Result[core.Cell[Option[pages.PageRange]], store.Error] {
+        scoped fn() -> Result[core.Cell[Option[C]], store.Error] {
             Ok(cell.new(None))
         },
     )?
@@ -341,9 +339,9 @@ pkg fn memory_span_step(
         scoped fn() -> Result[Option[(Bytes, Arc[Bytes], Bytes)], store.Error] {
             let mut walk = match cell.replace(exchange, None) {
                 Some(take active) => take active,
-                None => resume_data(tree, low, high, previous, false)?,
+                None => open()?,
             }
-            let found = catalog.next_bytes(mut walk)?
+            let found = next(mut walk)?
             let Some((take key, take value)) = take found else {
                 return Ok(None)
             }
@@ -359,6 +357,22 @@ pkg fn memory_span_step(
         },
         Error(take problem) => Error(take problem),
     }
+}
+
+pkg fn memory_span_step(
+    mut cursor: Option[pages.PageRange],
+    tree: pages.PageTree,
+    low: Bytes,
+    high: Bytes,
+    previous: Option[Bytes],
+) -> Result[Option[(Bytes, Arc[Bytes], Bytes)], store.Error] {
+    span_step(
+        mut cursor,
+        scoped fn() -> Result[pages.PageRange, store.Error] {
+            resume_data(tree, low, high, previous, false)
+        },
+        catalog.next_bytes,
+    )
 }
 
 pkg fn resume_data(
@@ -531,6 +545,39 @@ pkg fn decode_row_key[K, R: shareable + send](
     Ok((take k, take primary))
 }
 
+scoped type ResidentRows =
+    TreeRows(View[pages.PageTree])
+    | SharedRows(View[capture.SharedState])
+    | HandleRows(View[capture.SharedReadHandle])
+
+fn resident_row(rows: ResidentRows, key: Bytes) -> Option[View[Bytes]] in rows {
+    match rows {
+        TreeRows(tree) => pages.get_page_row(tree, key),
+        SharedRows(state) => capture.shared_get_row(state, key),
+        HandleRows(handle) => capture.handle_get_row(handle, key),
+    }
+}
+
+fn advance_resident_rows[K, V, R: shareable + send](
+    r: RowDecoder[K, R],
+    rows: ResidentRows,
+    row_key: Bytes,
+    raw: Bytes,
+    remaining: Option[u64],
+    decode: fn(R, u32, Bytes) -> Result[V, store.Error],
+    seen: scoped[view] fn(Bytes) -> Result[(), store.Error],
+) -> Result[Option[((K, V), u64)], store.Error] {
+    let (take k, take owner) = decode_row_key(r, row_key, raw)?
+    if let Some(primary) = view owner {
+        match resident_row(rows, primary) {
+            Some(value) => finish_row(r, take k, primary, value, remaining, decode, seen),
+            None => Error(Stale(r.table))
+        }
+    } else {
+        finish_row(r, take k, row_key, raw, remaining, decode, seen)
+    }
+}
+
 pkg fn advance_rows[K, V, R: shareable + send](
     r: RowDecoder[K, R],
     data: pages.PageTree,
@@ -540,15 +587,7 @@ pkg fn advance_rows[K, V, R: shareable + send](
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
     seen: scoped[view] fn(Bytes) -> Result[(), store.Error],
 ) -> Result[Option[((K, V), u64)], store.Error] {
-    let (take k, take owner) = decode_row_key(r, row_key, raw)?
-    if let Some(primary) = view owner {
-        match pages.get_page_row(data, primary) {
-            Some(value) => finish_row(r, take k, primary, value, remaining, decode, seen),
-            None => Error(Stale(r.table))
-        }
-    } else {
-        finish_row(r, take k, row_key, raw, remaining, decode, seen)
-    }
+    advance_resident_rows(r, TreeRows(view data), row_key, raw, remaining, decode, seen)
 }
 
 pkg fn finish_row[K, V, R: shareable + send](
@@ -571,6 +610,30 @@ pkg fn finish_row[K, V, R: shareable + send](
     Ok(Some(((take key, take value), size)))
 }
 
+fn decode_resident_row[K, V, R: shareable + send](
+    rows: ResidentRows,
+    leading: Bytes,
+    decoder: RowDecoder[K, R],
+    suffix: Bytes,
+    raw: Bytes,
+    decode: fn(R, u32, Bytes) -> Result[V, store.Error],
+) -> Result[(K, V), store.Error] {
+    if let None = decoder.skip {
+        return decode_table_row(decoder, suffix, raw, decode)
+    }
+    let key = pages.collection_row_key(leading, suffix)
+    let (take row_key, take owner) = decode_row_key(decoder, key, raw)?
+    let value = if let Some(primary) = view owner {
+        let Some(stored) = resident_row(rows, primary) else {
+            return Error(Stale(decoder.table))
+        }
+        decode(decoder.readers, decoder.table, stored)?
+    } else {
+        decode(decoder.readers, decoder.table, raw)?
+    }
+    Ok((take row_key, take value))
+}
+
 pkg fn next_memory_snapshot[K, V, R: shareable + send](
     mut walk: page_layout.Cursor,
     leading: Bytes,
@@ -581,20 +644,7 @@ pkg fn next_memory_snapshot[K, V, R: shareable + send](
     page_layout.cursor_read(
         mut walk,
         scoped fn(suffix: Bytes, raw: Bytes) -> Result[(K, V), store.Error] {
-            if let None = decoder.skip {
-                return decode_table_row(decoder, suffix, raw, decode)
-            }
-            let key = pages.collection_row_key(leading, suffix)
-            let (take row_key, take owner) = decode_row_key(decoder, key, raw)?
-            let value = if let Some(primary) = view owner {
-                let Some(stored) = pages.get_page_row(data, primary) else {
-                    return Error(Stale(decoder.table))
-                }
-                decode(decoder.readers, decoder.table, stored)?
-            } else {
-                decode(decoder.readers, decoder.table, raw)?
-            }
-            Ok((take row_key, take value))
+            decode_resident_row(TreeRows(view data), leading, decoder, suffix, raw, decode)
         },
     )
 }
@@ -710,6 +760,26 @@ pkg fn snapshot_point_with_shared[R](
     decode_row(pages.get_page_row(tree, logical))
 }
 
+fn open_resident_snapshot[C](
+    source: u32,
+    table: u32,
+    low: Bytes,
+    has_tiered: bool,
+    is_tiered: scoped[view] fn(Bytes) -> bool,
+    open: scoped[view] fn() -> Result[Option[C], store.Error],
+) -> Result[(Option[C], bool), store.Error] {
+    if has_tiered
+        && (
+            is_tiered(catalog.prefix(source)?)
+                || (source != table && is_tiered(catalog.prefix(table)?))
+        ) {
+        return Ok((None, list.len(low) < 4))
+    }
+    let cursor = open()?
+    let done = option.is_none(cursor)
+    Ok((take cursor, done))
+}
+
 pkg fn open_snapshot_rows(
     data: pages.PageTree,
     source: u32,
@@ -718,23 +788,18 @@ pkg fn open_snapshot_rows(
     high: Bytes,
     reverse: bool,
 ) -> Result[(Option[pages.CollectionCursor], bool), store.Error] {
-    let tiered = if let Some(_) = data.paging {
-        let source_tiered = collection_is_tiered(data, catalog.prefix(source)?)
-        source_tiered || (source != table && collection_is_tiered(data, catalog.prefix(table)?))
-    } else {
-        false
-    }
-    let cursor: Option[pages.CollectionCursor] = if tiered {
-        None
-    } else {
-        catalog.collection_cursor(data, source, low, high, reverse)?
-    }
-    let done = if let None = cursor {
-        !tiered || list.len(low) < 4
-    } else {
-        false
-    }
-    Ok((take cursor, done))
+    open_resident_snapshot(
+        source,
+        table,
+        low,
+        option.is_some(data.paging),
+        scoped fn(key: Bytes) -> bool {
+            collection_is_tiered(data, key)
+        },
+        scoped fn() -> Result[Option[pages.CollectionCursor], store.Error] {
+            catalog.collection_cursor(data, source, low, high, reverse)
+        },
+    )
 }
 
 pkg fn visit_resident_rows[E](
@@ -763,48 +828,29 @@ pkg fn shared_memory_span_step(
     high: Bytes,
     previous: Option[Bytes],
 ) -> Result[Option[(Bytes, Arc[Bytes], Bytes)], store.Error] {
-    let exchange = manifest.disk_allocation(
-        scoped fn() -> Result[core.Cell[Option[capture.SharedRange]], store.Error] {
-            Ok(cell.new(None))
+    span_step(
+        mut cursor,
+        scoped fn() -> Result[capture.SharedRange, store.Error] {
+            let (take start, inclusive) = match previous {
+                Some(prev) => (clone(prev), false),
+                None => (clone(low), true),
+            }
+            capture.handle_open_range(
+                state,
+                capture.handle_collections_root(state),
+                true,
+                Some(take start),
+                inclusive,
+                false,
+                Some(clone(high)),
+            )
         },
-    )?
-    cell.set(exchange, replace(mut cursor, None))
-    let selected = manifest.disk_allocation(
-        scoped fn() -> Result[Option[(Bytes, Arc[Bytes], Bytes)], store.Error] {
-            let mut walk = match cell.replace(exchange, None) {
-                Some(take active) => take active,
-                None => {
-                    let (take start, inclusive) = match previous {
-                        Some(prev) => (clone(prev), false),
-                        None => (clone(low), true),
-                    }
-                    capture.handle_open_range(
-                        state,
-                        capture.handle_collections_root(state),
-                        true,
-                        Some(take start),
-                        inclusive,
-                        false,
-                        Some(clone(high)),
-                    )?
-                },
-            }
-            let found = capture.handle_next_range(state, mut walk)?
-            let Some((take key, take value)) = take found else {
-                return Ok(None)
-            }
-            let resume = clone(key)
-            cell.set(exchange, Some(take walk))
-            Ok(Some((take key, take value, take resume)))
+        scoped fn(
+            mut walk: capture.SharedRange,
+        ) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
+            capture.handle_next_range(state, mut walk)
         },
     )
-    match take selected {
-        Ok(take row) => {
-            cursor = cell.into_inner(take exchange)
-            Ok(take row)
-        },
-        Error(take problem) => Error(take problem),
-    }
 }
 
 pkg fn open_shared_index_cursor(
@@ -832,15 +878,7 @@ pkg fn tx_shared_advance_rows[K, V, R: shareable + send](
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
     seen: scoped[view] fn(Bytes) -> Result[(), store.Error],
 ) -> Result[Option[((K, V), u64)], store.Error] {
-    let (take k, take owner) = decode_row_key(r, row_key, raw)?
-    if let Some(primary) = view owner {
-        match capture.shared_get_row(shared, primary) {
-            Some(value) => finish_row(r, take k, primary, value, remaining, decode, seen),
-            None => Error(Stale(r.table))
-        }
-    } else {
-        finish_row(r, take k, row_key, raw, remaining, decode, seen)
-    }
+    advance_resident_rows(r, SharedRows(view shared), row_key, raw, remaining, decode, seen)
 }
 
 pkg fn shared_advance_rows[K, V, R: shareable + send](
@@ -852,15 +890,7 @@ pkg fn shared_advance_rows[K, V, R: shareable + send](
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
     seen: scoped[view] fn(Bytes) -> Result[(), store.Error],
 ) -> Result[Option[((K, V), u64)], store.Error] {
-    let (take k, take owner) = decode_row_key(r, row_key, raw)?
-    if let Some(primary) = view owner {
-        match capture.handle_get_row(shared, primary) {
-            Some(value) => finish_row(r, take k, primary, value, remaining, decode, seen),
-            None => Error(Stale(r.table))
-        }
-    } else {
-        finish_row(r, take k, row_key, raw, remaining, decode, seen)
-    }
+    advance_resident_rows(r, HandleRows(view shared), row_key, raw, remaining, decode, seen)
 }
 
 pkg fn shared_next_memory_snapshot[K, V, R: shareable + send](
@@ -874,20 +904,7 @@ pkg fn shared_next_memory_snapshot[K, V, R: shareable + send](
         shared,
         mut walk,
         scoped fn(suffix: Bytes, raw: Bytes) -> Result[(K, V), store.Error] {
-            if let None = decoder.skip {
-                return decode_table_row(decoder, suffix, raw, decode)
-            }
-            let key = pages.collection_row_key(leading, suffix)
-            let (take row_key, take owner) = decode_row_key(decoder, key, raw)?
-            let value = if let Some(primary) = view owner {
-                let Some(stored) = capture.handle_get_row(shared, primary) else {
-                    return Error(Stale(decoder.table))
-                }
-                decode(decoder.readers, decoder.table, stored)?
-            } else {
-                decode(decoder.readers, decoder.table, raw)?
-            }
-            Ok((take row_key, take value))
+            decode_resident_row(HandleRows(view shared), leading, decoder, suffix, raw, decode)
         },
     )
 }
@@ -906,27 +923,18 @@ pkg fn shared_open_snapshot_rows(
     high: Bytes,
     reverse: bool,
 ) -> Result[(Option[capture.SharedCursor], bool), store.Error] {
-    let tiered = if capture.handle_has_tiered(shared) {
-        let source_tiered = capture.handle_collection_is_tiered(shared, catalog.prefix(source)?)
-        source_tiered
-            || (
-                source != table
-                    && capture.handle_collection_is_tiered(shared, catalog.prefix(table)?)
-            )
-    } else {
-        false
-    }
-    let cursor: Option[capture.SharedCursor] = if tiered {
-        None
-    } else {
-        capture.handle_collection_cursor(shared, source, low, high, reverse)?
-    }
-    let done = if let None = cursor {
-        !tiered || list.len(low) < 4
-    } else {
-        false
-    }
-    Ok((take cursor, done))
+    open_resident_snapshot(
+        source,
+        table,
+        low,
+        capture.handle_has_tiered(shared),
+        scoped fn(key: Bytes) -> bool {
+            capture.handle_collection_is_tiered(shared, key)
+        },
+        scoped fn() -> Result[Option[capture.SharedCursor], store.Error] {
+            capture.handle_collection_cursor(shared, source, low, high, reverse)
+        },
+    )
 }
 
 pkg fn visit_shared_resident_rows[E](
