@@ -98,3 +98,319 @@ fn far_dictionary_match() {
     result.unwrap(decode_frame(mut d, mut out, wire))
     assert(out == expected)
 }
+
+fn ref_bits(data: Bytes, pos: u64, count: u64) -> u64 {
+    let mut out: u64 = 0
+    let start = pos - count
+    let mut i: u64 = 0
+    while i < count {
+        let bit_at = start + i
+        let byte: u64 = int.widen(data[bit_at >> 3])
+        out = out | (((byte >> (bit_at & 7)) & 1) << i)
+        i += 1
+    }
+    out
+}
+
+fn ref_read_sequences(
+    data: Bytes,
+    literals: View[Inline[u64, 512]],
+    offsets: View[Inline[u64, 512]],
+    matches: View[Inline[u64, 512]],
+    floor: u64,
+    count: u64,
+    mut st: Reading,
+    mut batch: Batch,
+) -> u64 {
+    let mut pos = st.bits
+    let mut l = st.l
+    let mut o = st.o
+    let mut m = st.m
+    let mut n: u64 = 0
+    while n < count {
+        if (pos >> 3) < floor {
+            break
+        }
+        let ob = (o >> 6) & 63
+        let span = (o >> 12) & 0xffffffff
+        let off_extra = ref_bits(data, pos, ob)
+        pos -= ob
+        batch.offsets[n & 63] = span + off_extra
+        let mut lens = l | m
+        if (lens >> 40) & 31 != 0 {
+            let mb = (m >> 40) & 31
+            let match_extra = ref_bits(data, pos, mb)
+            pos -= mb
+            let lb = (l >> 40) & 31
+            let literal_extra = ref_bits(data, pos, lb)
+            pos -= lb
+            lens = int.wrapping_add(lens, (match_extra << 23) | (literal_extra << 6))
+        }
+        batch.lengths[n & 63] = lens
+        let lb_st = l & 63
+        let lv = ref_bits(data, pos, lb_st)
+        pos -= lb_st
+        l = literals[(lv | (l >> 46)) & (l >> 55)]
+        let mb_st = m & 63
+        let mv = ref_bits(data, pos, mb_st)
+        pos -= mb_st
+        m = matches[(mv | (m >> 46)) & (m >> 55)]
+        let ob_st = o & 63
+        let ov = ref_bits(data, pos, ob_st)
+        pos -= ob_st
+        o = offsets[(ov | (o >> 46)) & (o >> 55)]
+        n += 1
+    }
+    st.bits = pos
+    st.l = l
+    st.o = o
+    st.m = m
+    n
+}
+
+fn seq_entry(which: u64, sym: u64, bits: u64, base: u64) -> u64 {
+    let top = base + ((1u64 << bits) - 1)
+    fse_value(which, sym) | bits | (base << 46) | (top << 55)
+}
+
+@test
+fn read_sequences_rem_boundary() {
+    let mut data: Bytes = list.with_capacity(96)
+    for i in 0u64 .. 96 {
+        list.push(mut data, int.truncate((i * 73 + 19) ^ (i * 11)))
+    }
+    let mut lit_tab: Inline[u64, 512] = [0; 512]
+    let mut off_tab: Inline[u64, 512] = [0; 512]
+    let mut mat_tab: Inline[u64, 512] = [0; 512]
+    for i in 0u64 .. 512 {
+        lit_tab[i] = seq_entry(0, i % 36, (i % 9) + 1, 0)
+        off_tab[i] = seq_entry(1, i % 32, (i % 8) + 1, 0)
+        mat_tab[i] = seq_entry(2, i % 53, (i % 9) + 1, 0)
+    }
+    for align in 0u64 .. 8 {
+        for off0 in 24u64 .. 32 {
+            for with_extra in 0u64 .. 2 {
+                let ll1 = if with_extra == 1 {
+                    35u64
+                } else {
+                    0u64
+                }
+                let ml1 = if with_extra == 1 {
+                    52u64
+                } else {
+                    0u64
+                }
+                lit_tab[1] = seq_entry(0, ll1, 9, 0)
+                mat_tab[1] = seq_entry(2, ml1, 9, 0)
+                off_tab[1] = seq_entry(1, 31, 8, 0)
+                let start_bits = 88 * 8 + align
+                let init = Reading(
+                    bits: start_bits,
+                    l: seq_entry(0, 0, 0, 1),
+                    o: seq_entry(1, off0, 0, 1),
+                    m: seq_entry(2, 0, 0, 1),
+                )
+                let mut st_got = init
+                let mut st_ref = init
+                let mut b_got = Batch(lengths: [0; 64], offsets: [0; 64])
+                let mut b_ref = Batch(lengths: [0; 64], offsets: [0; 64])
+                let n_got = read_sequences(
+                    data,
+                    view lit_tab,
+                    view off_tab,
+                    view mat_tab,
+                    19,
+                    3,
+                    mut st_got,
+                    mut b_got,
+                )
+                let n_ref = ref_read_sequences(
+                    data,
+                    view lit_tab,
+                    view off_tab,
+                    view mat_tab,
+                    19,
+                    3,
+                    mut st_ref,
+                    mut b_ref,
+                )
+                assert(n_got == n_ref && n_got == 3)
+                assert(
+                    st_got.bits == st_ref.bits
+                        && st_got.l == st_ref.l
+                        && st_got.o == st_ref.o
+                        && st_got.m == st_ref.m,
+                )
+                for k in 0u64 .. n_got {
+                    assert(
+                        b_got.offsets[k] == b_ref.offsets[k]
+                            && b_got.lengths[k] == b_ref.lengths[k],
+                    )
+                }
+            }
+        }
+    }
+    lit_tab[0] = seq_entry(0, 0, 0, 0)
+    mat_tab[0] = seq_entry(2, 0, 0, 0)
+    off_tab[0] = seq_entry(1, 24, 0, 0)
+    let floor_init = Reading(
+        bits: 21 * 8 + 6,
+        l: seq_entry(0, 0, 0, 0),
+        o: seq_entry(1, 24, 0, 0),
+        m: seq_entry(2, 0, 0, 0),
+    )
+    let mut fg = floor_init
+    let mut fr = floor_init
+    let mut fbg = Batch(lengths: [0; 64], offsets: [0; 64])
+    let mut fbr = Batch(lengths: [0; 64], offsets: [0; 64])
+    let fn_got = read_sequences(
+        data,
+        view lit_tab,
+        view off_tab,
+        view mat_tab,
+        19,
+        4,
+        mut fg,
+        mut fbg,
+    )
+    let fn_ref = ref_read_sequences(
+        data,
+        view lit_tab,
+        view off_tab,
+        view mat_tab,
+        19,
+        4,
+        mut fr,
+        mut fbr,
+    )
+    assert(fn_got == 1 && fn_ref == 1)
+    assert(fg.bits == 150 && fr.bits == 150)
+    assert(fbg.offsets[0] == fbr.offsets[0] && fbg.lengths[0] == fbr.lengths[0])
+    assert(fbg.offsets[1] == 0 && fbg.lengths[1] == 0)
+}
+
+fn push_bits(mut buf: Bytes, acc: u64, nbits: u64, val: u64, count: u64) -> (u64, u64) {
+    let mut a = acc | (val << nbits)
+    let mut nb = nbits + count
+    while nb >= 8 {
+        list.push(mut buf, int.truncate(a & 0xff))
+        a = a >> 8
+        nb -= 8
+    }
+    (a, nb)
+}
+
+fn build_rle_seq_frame(seq_count: u64, overlap_dist: u64) -> (Bytes, Bytes) {
+    let lit_total = 20 + seq_count * 4
+    let mut lits: Bytes = list.with_capacity(lit_total)
+    for i in 0u64 .. lit_total {
+        list.push(mut lits, int.truncate(65u64 + (i % 26)))
+    }
+    let lit_len = list.len(lits)
+    let mut bits: Bytes = list.with_capacity(seq_count + 8)
+    let mut acc: u64 = 0
+    let mut nbits: u64 = 0
+    let off_val = overlap_dist + 3
+    let off_extra = off_val - 4
+    let mut idx = seq_count
+    while idx > 0 {
+        idx -= 1
+        let r = push_bits(mut bits, acc, nbits, off_extra, 2)
+        acc = r.0
+        nbits = r.1
+    }
+    let r_stop = push_bits(mut bits, acc, nbits, 1, 1)
+    acc = r_stop.0
+    nbits = r_stop.1
+    if nbits > 0 {
+        list.push(mut bits, int.truncate(acc & 0xff))
+    }
+    let mut block: Bytes = list.with_capacity(lit_len + list.len(bits) + 16)
+    list.push(mut block, int.truncate(((lit_len & 15) << 4) | 4))
+    list.push(mut block, int.truncate(lit_len >> 4))
+    list.append(mut block, lits)
+    if seq_count < 128 {
+        list.push(mut block, int.truncate(seq_count))
+    } else {
+        list.push(mut block, int.truncate(128 + (seq_count >> 8)))
+        list.push(mut block, int.truncate(seq_count & 0xff))
+    }
+    list.push(mut block, 0x54)
+    list.push(mut block, 4)
+    list.push(mut block, 2)
+    list.push(mut block, 4)
+    list.append(mut block, bits)
+    let mut expected: Bytes = list.with_capacity(20 + seq_count * 11)
+    let mut lit_at: u64 = 0
+    for _s in 0u64 .. seq_count {
+        for _l in 0u64 .. 4 {
+            list.push(mut expected, lits[lit_at])
+            lit_at += 1
+        }
+        let cur = list.len(expected)
+        for _m in 0u64 .. 7 {
+            let b = expected[list.len(expected) - overlap_dist]
+            list.push(mut expected, b)
+        }
+        assert(list.len(expected) == cur + 7)
+    }
+    list.append(mut expected, list.slice(lits, lit_at, lit_len))
+    let total = list.len(expected)
+    let mut wire: Bytes = list.with_capacity(list.len(block) + 16)
+    list.append(mut wire, b"\x28\xb5\x2f\xfd")
+    list.push(mut wire, 0x60)
+    let fcs = total - 256
+    list.push(mut wire, int.truncate(fcs & 0xff))
+    list.push(mut wire, int.truncate(fcs >> 8))
+    let bhead = (list.len(block) << 3) | 5
+    list.push(mut wire, int.truncate(bhead & 0xff))
+    list.push(mut wire, int.truncate((bhead >> 8) & 0xff))
+    list.push(mut wire, int.truncate((bhead >> 16) & 0xff))
+    list.append(mut wire, block)
+    (take wire, take expected)
+}
+
+@test
+fn sequence_batches_overlap_and_rollback() {
+    let counts: Inline[u64, 6] = [63, 64, 65, 127, 128, 129]
+    let dists: Inline[u64, 4] = [1, 2, 3, 4]
+    for c in counts {
+        for dist in dists {
+            let (wire, expected) = build_rle_seq_frame(c, dist)
+            let mut d = decoder(list.len(expected) + 64, list.len(expected) + 64, None())
+            let mut out: Bytes = list.with_capacity(list.len(expected) + 16)
+            result.unwrap(decode_frame(mut d, mut out, wire))
+            assert(out == expected)
+        }
+    }
+    let (wire65, expected65) = build_rle_seq_frame(65, 2)
+    let mut d = decoder(list.len(expected65) + 64, list.len(expected65) + 64, None())
+    let mut out: Bytes = list.with_capacity(list.len(expected65) + 16)
+    for cut in 0u64 .. list.len(wire65) {
+        list.clear(mut out)
+        list.append(mut out, b"keep")
+        match decode_frame(mut d, mut out, list.slice(wire65, 0, cut)) {
+            Error(_) => assert(out == b"keep"),
+            Ok(()) => fail("truncated frame accepted"),
+        }
+    }
+    let mut bad_stop: Bytes = list.with_capacity(list.len(wire65))
+    list.append(mut bad_stop, wire65)
+    let last = list.len(bad_stop) - 1
+    bad_stop[last] = 0
+    list.clear(mut out)
+    list.append(mut out, b"keep")
+    match decode_frame(mut d, mut out, bad_stop) {
+        Error(Data(Corrupt())) => assert(out == b"keep"),
+        _ => fail("zero stop byte accepted"),
+    }
+    let mut extra_tail: Bytes = list.with_capacity(list.len(wire65))
+    list.append(mut extra_tail, wire65)
+    extra_tail[last] = extra_tail[last] | 0x80
+    list.clear(mut out)
+    list.append(mut out, b"keep")
+    match decode_frame(mut d, mut out, extra_tail) {
+        Error(Data(Corrupt())) => assert(out == b"keep"),
+        _ => fail("non-exact bitstream accepted"),
+    }
+}
