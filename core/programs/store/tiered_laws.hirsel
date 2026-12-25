@@ -305,10 +305,14 @@ fn law_pack_reach(take opener: s3.Opener) -> pager.PackReach {
 }
 
 fn l70_cache_target(stamp: u64) -> format.TieredTarget {
+    l70_sized_target(stamp, 1025)
+}
+
+fn l70_sized_target(stamp: u64, len: u64) -> format.TieredTarget {
     TieredBlob(page_layout.BlobRef(
         stamp: stamp,
-        len: 1025,
-        wire: 1025,
+        len: len,
+        wire: len,
         checksum: 101,
         pack: 7,
         offset: 72 + 2048 * stamp,
@@ -323,6 +327,15 @@ fn l70_cache_frame(stamp: u64) -> Arc[format.TieredFrame] {
         .new(format.TieredFrame(
         identity: format.tiered_frame_id(l70_cache_target(stamp)),
         payload: TieredValue(arc.new(take bytes_value)),
+    ))
+}
+
+// A frame the cache charges `charge` bytes for, whatever `payload` holds.
+fn l70_charged_frame(stamp: u64, charge: u64, payload: Arc[Bytes]) -> Arc[format.TieredFrame] {
+    arc
+        .new(format.TieredFrame(
+        identity: format.tiered_frame_id(l70_sized_target(stamp, charge - 24)),
+        payload: TieredValue(arc.share(payload)),
     ))
 }
 
@@ -386,6 +399,76 @@ fn test_l70_overlap_visits_per_page() -> Result[(), Error] waits {
         if list.len(private_cache.overlap) > list.len(held) + 7 {
             fail("L70: released overlap was never walked")
         }
+    }
+    // The walk comes with the first page that pays for the whole list.
+    for (count, pages_due) in [(64u64, 1u64), (65u64, 2u64), (128u64, 2u64), (129u64, 3u64)] {
+        let mut released = pager.new_tiered_cache(17760256)
+        let _ = l70_held_overlap(mut released, count)?
+        for page in 1 .. pages_due + 1 {
+            if released.overlap_bytes != count * 1049 {
+                fail("L70: \(count) released frames were walked before page \(page)")
+            }
+            pager.tiered_cache_admit(mut released, l70_cache_frame(count + page))
+        }
+        if released.overlap_bytes != 0 {
+            fail("L70: page \(pages_due) paid for \(count) released frames but did not walk them")
+        }
+    }
+    Ok(())
+}
+
+// A refused frame is worth offering again exactly when it fits once every
+// other holder lets go: `admit_pack_frame` says false then, and only then.
+@test
+fn test_l70_admission_reports_only_temporary_refusals() -> Result[(), Error] waits {
+    let shared = 2 * pager.READER_PIN_MIN
+    let payload: Arc[Bytes] = arc.new(list.new())
+    for case in 0u64 .. 8 {
+        let mut ram = pager.new_tiered_cache(shared)
+        let held = l70_held_overlap(mut ram, case % 2)?
+        let grant = if (case / 2) % 2 == 1 {
+            Some(
+                pager.tiered_cache_reserve_reader(
+                    mut ram,
+                    pager.TieredReaderGrant(
+                        store: StoreId(hi: 0, lo: 0),
+                        opened: MemoryOpen,
+                        pin_bytes: pager.READER_PIN_MIN,
+                    ),
+                )?,
+            )
+        } else {
+            None
+        }
+        let frame = l70_charged_frame(100, shared + case / 4, payload)
+        let key = pager.tiered_cache_key(frame.identity)
+        let settled = pager.admit_pack_frame(mut ram, None, frame)
+        let refused = !map.contains(ram.entries, key)
+        let _ = take held
+        let _ = take grant
+        let _ = pager.admit_pack_frame(mut ram, None, frame)
+        let temporary = refused && map.contains(ram.entries, key)
+        if settled == temporary {
+            fail("L70: admission case \(case) reported \(settled), temporary refusal \(temporary)")
+        }
+    }
+    Ok(())
+}
+
+// §13.2: at most 32,768 frames whatever `cache_bytes` allows, and a full
+// cache still takes the next frame.
+@test
+fn test_l70_cache_frame_cap() -> Result[(), Error] waits {
+    let mut ram = pager.new_tiered_cache(1048576)
+    let payload: Arc[Bytes] = arc.new(list.new())
+    for stamp in 1u64 .. 32770 {
+        pager.tiered_cache_admit(mut ram, l70_charged_frame(stamp, 25, payload))
+    }
+    let newest = pager.tiered_cache_key(format.tiered_frame_id(l70_sized_target(32769, 1)))
+    if map.len(ram.entries) != 32768
+        || ram.policy.used != 32768 * 25
+        || !map.contains(ram.entries, newest) {
+        fail("L70: the frame cap must evict one frame for the newest")
     }
     Ok(())
 }
