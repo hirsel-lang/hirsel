@@ -70,15 +70,6 @@ RUNNER_ARGUMENTS = {
 }
 # `hirsel test --sim` refuses these, so an adapter gives the law simulated ones.
 HOST_GRANTS = {'Dir', 'Random'}
-# These use their directory again after a simulated bucket has finished. A finished bucket ends
-# every simulated server that is waiting for a call, and the directory's is one of them.
-REOPENED_DISK_LAWS = {
-    'store@1/store/bucket_test_m2_q5_matrix',
-    'store@1/store/bucket_test_m2_retention_witness',
-    'store@1/store/bucket_test_pack_cache',
-    'store@1/store/bucket_test_m2_follower_overlap',
-    'store@1/store/bucket_test_m2_follower_steps',
-}
 SIMULATED_DISK_BYTES = 64 << 20
 # Runs from the root of the checkout whose law failed, on the native compiler its nightly stages.
 REPLAY = 'python3 core/tools/sim_campaign.py --compiler "${HIRSEL_BIN:-$(tools/compiler-cycle native)}"'
@@ -134,7 +125,7 @@ def seeded_package_laws(directory, probes=None, manifest=None, compiler=None):
     return laws
 
 
-def seeded_package_inventory(probes=None, external=None, compiler=None, replay_law=None):
+def seeded_package_inventory(probes=None, external=None, compiler=None):
     external = external or {}
     workspace = hdata.read(ROOT / 'core/programs/hirsel.hdata', 'pkg_v1.Workspace', compiler)
     directories = {member: ROOT / 'core/programs' / member for member in workspace['members']}
@@ -145,8 +136,6 @@ def seeded_package_inventory(probes=None, external=None, compiler=None, replay_l
         if laws := seeded_package_laws(directory, probes, external.get(member, {}).get('manifest'), compiler):
             inventory[member] = laws
     del inventory['stdtests'][CANARY]
-    for law in REOPENED_DISK_LAWS - {replay_law}:
-        del inventory['store'][law]
     return inventory
 
 
@@ -171,9 +160,8 @@ def runner_laws(compiler=None):
     return runner
 
 
-def selected_laws(probes=None, external=None, compiler=None, replay_law=None):
-    return {'runner-adapters': runner_laws(compiler)} | seeded_package_inventory(
-        probes, external, compiler, replay_law)
+def selected_laws(probes=None, external=None, compiler=None):
+    return {'runner-adapters': runner_laws(compiler)} | seeded_package_inventory(probes, external, compiler)
 
 
 def simulation_support(queue_bytes=None):
@@ -580,8 +568,7 @@ def main():
 
 def campaign(parser, args, work, external):
     probes = {}
-    replay_law = args.law[0] if args.seed is not None else None
-    inventory = selected_laws(probes, external, args.compiler, replay_law)
+    inventory = selected_laws(probes, external, args.compiler)
     if args.package:
         packages = set(args.package)
         if unknown := packages - (inventory.keys() - {'runner-adapters'}):
