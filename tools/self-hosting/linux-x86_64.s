@@ -4560,7 +4560,11 @@
     mov r8, r12
     shl r8, 12
     add r8, rbx
-    movabs r10, 0x8000000000000000
+    mov r10, r8
+    shr r10, 12
+    and r10, 63
+    or r10, 0xc0
+    shl r10, 56
     mov [r8 + 40], r10
     mov [rcx + 8*r12 + 2624], r8
     mov r9, r12

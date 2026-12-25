@@ -120,11 +120,13 @@
     xor \t3, \t3
 .Lstate_scan\@:
     cmp \t3, \t2
-    jae .Lstate_ok\@
+    jae .Lstate_miss\@
     cmp [\dst + 8*\t3 + 2368], \t1
     je .Lstate_hit\@
     add \t3, 1
     jmp .Lstate_scan\@
+.Lstate_miss\@:
+    ud2
 .Lstate_hit\@:
     mov \dst, [\dst + 8*\t3 + 2624]
 .Lstate_ok\@:
@@ -187,6 +189,12 @@
     test rax, rax
     je .Lbump\@
     mov rdx, [rax + 8]
+    test rdx, rdx
+    je .Lnext_ok\@
+    cmp rdx, 0x10000
+    jae .Lnext_ok\@
+    ud2
+.Lnext_ok\@:
     mov [r10], rdx
 .Lreused\@:
     .if \zero
@@ -239,6 +247,12 @@
 .Ltake\@:
     mov r9, rdx
     mov rdx, [rax + 8]
+    test rdx, rdx
+    je .Ltake_next_ok\@
+    cmp rdx, 0x10000
+    jae .Ltake_next_ok\@
+    ud2
+.Ltake_next_ok\@:
     mov [r10], rdx
     mov rdx, [rax]
     shr rdx, 8
@@ -387,6 +401,15 @@
     mov r9d, DIRECT_CLASS
 .Lcommit\@:
     mov rdx, [rdi + 40]
+    test rdx, rdx
+    jns .Ltag_done\@
+    mov r10, rdi
+    shr r10, 12
+    and r10, 63
+    or r10, 64
+    shl r10, 56
+    or rdx, r10
+.Ltag_done\@:
     or r9, rdx
     mov [rax], r9
     mov [rax + 8], \charge
@@ -528,9 +551,27 @@
     mov rdx, [r11 + 2312]
     test rdx, rdx
     je .Lrel_own\@
-    test rax, rax
-    jns .Ldone\@
+    mov rcx, rax
+    shr rcx, 62
+    test rcx, rcx
+    je .Ldone\@
+    cmp rcx, 3
+    jne .Lrel_trap\@
     load_state r11, rdx, rcx, r8
+    mov edx, STATE
+    cmp r11, rdx
+    je .Lrel_trap\@
+    mov rcx, rax
+    shr rcx, 56
+    and rcx, 63
+    mov r8, r11
+    shr r8, 12
+    and r8, 63
+    cmp rcx, r8
+    jne .Lrel_trap\@
+    jmp .Lrel_own\@
+.Lrel_trap\@:
+    ud2
 .Lrel_own\@:
     mov rsi, rax
     movzx eax, al
@@ -542,8 +583,10 @@
     test r10, r10
     je .Lrefund\@
     and rsi, -256
+    shl rsi, 8
 .Lpayer\@:
     mov r8, [r10 + 16]
+    shl r8, 8
     cmp rsi, r8
     jae .Lrefund\@
     mov rdx, r10
@@ -561,7 +604,12 @@
     mov r10d, RETURN_CLASS
     cmp rax, r10
     jae .Llarge\@
-    mov [rdi], rax
+    mov r10, [rdi]
+    shr r10, 56
+    and r10, 127
+    shl r10, 56
+    or r10, rax
+    mov [rdi], r10
     lea r10, [r11 + 8*rax + 64]
     mov rcx, [r10]
     mov [rdi + 8], rcx
@@ -697,8 +745,23 @@
     test rax, rax
     je .Lnew_header
     mov rdx, [rax + 8]
+    test rdx, rdx
+    je .Lhdr_next_ok
+    cmp rdx, 0x10000
+    jae .Lhdr_next_ok
+    ud2
+.Lhdr_next_ok:
     mov [rdi + HEADER_FREE], rdx
     mov r9, [rdi + 40]
+    test r9, r9
+    jns .Lhdr_tag_done
+    mov r10, rdi
+    shr r10, 12
+    and r10, 63
+    or r10, 64
+    shl r10, 56
+    or r9, r10
+.Lhdr_tag_done:
     or r9, HEADER_CLASS
     xor edx, edx
     mov [rax], r9
@@ -727,6 +790,11 @@
 
 .section .text.list_reserve,"ax"
     # With room for them, the items go in place and no register is saved.
+    mov eax, STATE
+    mov rax, [rax + 2312]
+    test rax, rax
+    jne .Lres_mt
+.Lres_go:
     mov r10, [rdi + 8]
     mov r11, [rdi + 16]
     mov r9, r10
@@ -838,6 +906,24 @@
     jmp .Ldenied
 .Lgrown:
     finish .Ldenied, rbx, r12, r13, r15
+.Lres_mt:
+    load_state r9, r10, r11, rax
+    mov eax, STATE
+    cmp r9, rax
+    je .Lres_go
+    mov rax, [rdi - 16]
+    mov r10, rax
+    shr r10, 62
+    cmp r10, 3
+    jne .Lres_trap
+    shr rax, 56
+    and rax, 63
+    shr r9, 12
+    and r9, 63
+    cmp rax, r9
+    je .Lres_go
+.Lres_trap:
+    ud2
 
 .section .text.free,"ax"
     release give=1
