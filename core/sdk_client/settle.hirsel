@@ -8,14 +8,14 @@ fn lane_index(s: ClientState, stream: wire.StreamId) -> Option[u64] {
 }
 
 fn refuse(mut s: ClientState, i: u64, message: String) -> wire.Fate {
-    s.intents[i].settling = true
     let mut outcome: wire.FateOutcome = LocalRefusal(clone(message))
-    if let Some(pos) = s.intents[i].position {
+    if let RetryStream(pos) = s.intents[i].state {
         if let Some(at) = lane_index(s, pos.stream) {
             let _ = std.list.remove(mut s.lanes, at)
         }
         outcome = LocallyUnknown
     }
+    settle(mut s.intents[i])
     wire.Fate(intent: clone(s.intents[i].id), outcome: take outcome)
 }
 
@@ -24,7 +24,7 @@ fn undelivered(mut s: ClientState, replies: List[wire.Fate]) -> List[wire.Fate] 
     for reply in replies {
         for i in 0 .. list.len(s.intents) {
             if s.intents[i].id == reply.intent {
-                s.intents[i].settling = true
+                settle(mut s.intents[i])
                 break
             }
         }
@@ -35,41 +35,35 @@ fn undelivered(mut s: ClientState, replies: List[wire.Fate]) -> List[wire.Fate] 
 
 fn abandon(mut s: ClientState, mut fates: List[wire.Fate], all: bool, include_waiting: bool) {
     for i in 0 .. list.len(s.intents) {
-        if s.intents[i].settling {
+        if settling(s.intents[i]) || (!all && intent_owner(s.intents[i]) != None) {
             continue
         }
-        if !all && s.intents[i].owner != None {
-            continue
-        }
-        if !include_waiting
-            && !s.intents[i].sent
-            && s.intents[i].position == None
-            && s.intents[i].once == None {
+        if waiting(s.intents[i]) && (!all || !include_waiting) {
             continue
         }
         if !all {
-            if let Some(pos) = s.intents[i].position {
+            let position = match s.intents[i].state {
+                SendingStream(pos, _) => Some(pos),
+                RetryStream(pos) => Some(pos),
+                _ => None,
+            }
+            if let Some(pos) = position {
                 if let Granted = s.place.entries[s.intents[i].entry].role {
                     if let Some(at) = lane_index(s, pos.stream) {
                         s.lanes[at].occupied = false
                     }
                 } else {
-                    s.intents[i].retrying = true
-                    s.intents[i].sent = false
+                    s.intents[i].state = RetryStream(pos)
                     continue
                 }
-            } else if !s.intents[i].sent {
-                continue
             }
         }
-        let outcome: wire.FateOutcome = if s.intents[i].sent
-            || s.intents[i].position != None
-            || s.intents[i].once != None {
-            LocallyUnknown
-        } else {
+        let outcome: wire.FateOutcome = if waiting(s.intents[i]) {
             LocalRefusal("Closed")
+        } else {
+            LocallyUnknown
         }
-        s.intents[i].settling = true
+        settle(mut s.intents[i])
         list.push(mut fates, wire.Fate(intent: clone(s.intents[i].id), outcome: take outcome))
     }
 }
@@ -96,12 +90,10 @@ fn append_reply(
     version: u64,
 ) -> bool {
     for item in s.intents {
-        if item.owner != None
-            || !item.sent
-            || item.settling
-            || item.position != position
-            || (position == None && item.order != order) {
-            continue
+        let attempt = match item.state {
+            SendingLocal if position == None && item.order == order => Initial,
+            SendingStream(pos, mode) if position == Some(pos) => mode,
+            _ => continue,
         }
         for fate in fates {
             if fate.intent == item.id {
@@ -117,7 +109,8 @@ fn append_reply(
         if position != None && outcome == InDoubt {
             return false
         }
-        let result: wire.FateOutcome = if item.retrying && outcome == Refused(HistoryUnavailable) {
+        let result: wire.FateOutcome = if attempt == Replay
+            && outcome == Refused(HistoryUnavailable) {
             LocallyUnknown
         } else {
             Runner(clone(outcome), version)
@@ -185,18 +178,14 @@ fn settle_lane(mut s: ClientState, pos: wire.Position, recorded: bool, result: w
 fn commit_replies(mut s: ClientState, fates: List[wire.Fate]) {
     for fate in fates {
         for i in 0 .. list.len(s.intents) {
-            if s.intents[i].id != fate.intent || s.intents[i].settling {
+            if s.intents[i].id != fate.intent || settling(s.intents[i]) {
                 continue
             }
-            if s.intents[i].owner != None {
-                s.intents[i].settling = true
-                break
-            }
-            if let Some(pos) = s.intents[i].position {
+            if let SendingStream(pos, _) = s.intents[i].state {
                 let recorded = s.place.entries[s.intents[i].entry].want.recovery == Some(Recovered)
                 settle_lane(mut s, pos, recorded, fate.outcome)
             }
-            s.intents[i].settling = true
+            settle(mut s.intents[i])
             break
         }
     }
@@ -214,11 +203,13 @@ fn remove_published(mut s: ClientState, fates: List[wire.Fate]) {
     for fate in fates {
         for i in 0 .. list.len(s.intents) {
             if s.intents[i].id == fate.intent {
-                if s.intents[i].owner != None && !succeeded(fate.outcome) {
-                    s.intents[i].retained = Some(clone(fate.outcome))
-                } else {
-                    let _ = std.list.remove(mut s.intents, i)
+                if let Publishing(Some(at), _) = s.intents[i].state {
+                    if !succeeded(fate.outcome) {
+                        s.intents[i].state = HeldFailure(at, clone(fate.outcome))
+                        break
+                    }
                 }
+                let _ = std.list.remove(mut s.intents, i)
                 break
             }
         }

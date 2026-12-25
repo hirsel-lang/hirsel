@@ -4,13 +4,82 @@ type Intent {
     entry: u64,
     arg: Bytes,
     deadline: u32,
-    owner: Option[u64],
-    once: Option[u64],
-    retained: Option[wire.FateOutcome],
-    position: Option[wire.Position],
-    sent: bool,
-    retrying: bool,
-    settling: bool,
+    state: IntentState,
+}
+
+type Attempt: key = Initial | Replay
+
+type QueueStage: key =
+    QueueWaiting
+    | Numbered(u64)
+    | SendingNumbered(u64)
+    | SendingOnce(u64)
+    | LostOnce(u64)
+
+type IntentState =
+    Unsent
+    | SendingLocal
+    | SendingStream(wire.Position, Attempt)
+    | RetryStream(wire.Position)
+    | QueueCall(u64, QueueStage)
+    | Publishing(Option[u64], wire.IntentPhase)
+    | HeldFailure(u64, wire.FateOutcome)
+
+fn intent_owner(item: Intent) -> Option[u64] {
+    match item.state {
+        QueueCall(at, _) => Some(at),
+        Publishing(owner, _) => owner,
+        HeldFailure(at, _) => Some(at),
+        _ => None,
+    }
+}
+
+fn visible_phase(item: Intent) -> wire.IntentPhase {
+    match item.state {
+        Unsent => Queued,
+        SendingLocal => Queued,
+        SendingStream(pos, _) => Sent(pos.p),
+        RetryStream(pos) => Persisted(pos.p),
+        QueueCall(_, stage) => match stage {
+            QueueWaiting => Queued,
+            Numbered(p) => Persisted(p),
+            SendingNumbered(p) => Sent(p),
+            SendingOnce(id) => Sent(id),
+            LostOnce(id) => Sent(id),
+        },
+        Publishing(_, phase) => clone(phase),
+        HeldFailure(_, outcome) => Retained(clone(outcome)),
+    }
+}
+
+fn settling(item: Intent) -> bool {
+    match item.state {
+        Publishing(_, _) => true,
+        HeldFailure(_, _) => true,
+        _ => false,
+    }
+}
+
+fn settle(mut item: Intent) {
+    if !settling(item) {
+        item.state = Publishing(intent_owner(item), visible_phase(item))
+    }
+}
+
+fn waiting(item: Intent) -> bool {
+    match item.state {
+        Unsent => true,
+        QueueCall(_, QueueWaiting) => true,
+        _ => false,
+    }
+}
+
+fn dispatchable(item: Intent) -> bool {
+    match item.state {
+        Unsent => true,
+        RetryStream(_) => true,
+        _ => false,
+    }
 }
 
 type Lane {
@@ -31,22 +100,8 @@ pub fn pending(s: ClientState) -> List[wire.PendingIntent] {
     let mut rows: List[wire.PendingIntent] = list.new()
     for item in s.intents {
         let mut token: Bytes = list.new()
-        if let Some(at) = item.owner {
+        if let Some(at) = intent_owner(item) {
             token = queue_token(s.nonce, at)
-        }
-        let phase: wire.IntentPhase = if let Some(failure) = item.retained {
-            Retained(clone(failure))
-        } else if let Some(id) = item.once {
-            Sent(id)
-        } else {
-            match item.position {
-                None => Queued,
-                Some(pos) => if item.sent {
-                    Sent(pos.p)
-                } else {
-                    Persisted(pos.p)
-                },
-            }
         }
         list.push(
             mut rows,
@@ -56,7 +111,7 @@ pub fn pending(s: ClientState) -> List[wire.PendingIntent] {
                 order: item.order,
                 entry: clone(s.place.entries[item.entry].want),
                 arguments: clone(item.arg),
-                phase: take phase,
+                phase: visible_phase(item),
             ),
         )
     }
@@ -110,13 +165,10 @@ fn submit(
             entry,
             arg: clone(arg),
             deadline,
-            owner,
-            once: None,
-            retained: None,
-            position: None,
-            sent: false,
-            retrying: false,
-            settling: false,
+            state: match owner {
+                None => Unsent,
+                Some(at) => QueueCall(at, QueueWaiting),
+            },
         ),
     )
     s.next_order += 1
@@ -125,11 +177,7 @@ fn submit(
 
 fn detach(mut s: ClientState, mut out: wire.StepOutput, id: Bytes) {
     for i in 0 .. list.len(s.intents) {
-        if s.intents[i].id == id
-            && !s.intents[i].settling
-            && !s.intents[i].sent
-            && s.intents[i].once == None
-            && s.intents[i].position == None {
+        if s.intents[i].id == id && waiting(s.intents[i]) {
             let fate = refuse(mut s, i, "Cancelled")
             local_batch(mut s, mut out, [take fate])
             return
@@ -178,7 +226,7 @@ fn refused_window(mut s: ClientState, mut out: wire.StepOutput, epoch: u64, head
     }
     s.window = None
     for i in 0 .. list.len(s.intents) {
-        if s.intents[i].owner == None && !s.intents[i].sent && !s.intents[i].settling {
+        if dispatchable(s.intents[i]) {
             let fate = refuse(mut s, i, "WindowRefused")
             local_batch(mut s, mut out, [take fate])
             return
@@ -202,11 +250,12 @@ fn send_call(
     slot: u32,
     cost: u64,
     initial: u64,
+    position: Option[wire.Position],
 ) {
     let length = list.len(s.intents[i].arg)
     let deadline_ms = s.intents[i].deadline
     let arg = clone(list.slice(s.intents[i].arg, 0, initial))
-    let start: wire.CallStart = match s.intents[i].position {
+    let start: wire.CallStart = match position {
         Some(
             pos,
         ) => StreamStart(
@@ -226,7 +275,13 @@ fn send_call(
         ),
     }
     let transfer = s.spent.work
-    s.intents[i].sent = true
+    s.intents[i].state = match position {
+        None => SendingLocal,
+        Some(pos) => match s.intents[i].state {
+            RetryStream(_) => SendingStream(pos, Replay),
+            _ => SendingStream(pos, Initial),
+        },
+    }
     s.spent.work += 1
     s.spent.bytes += cost
     emit(mut s, mut out, Send(Call([take start], list.new())))
@@ -248,18 +303,19 @@ fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
     let mut fates: List[wire.Fate] = list.new()
     let mut stopped = false
     for i in 0 .. list.len(s.intents) {
-        if s.intents[i].owner != None || s.intents[i].sent || s.intents[i].settling {
+        if !dispatchable(s.intents[i]) {
             continue
         }
         let entry = s.intents[i].entry
         let recovery = s.place.entries[entry].want.recovery
         let stream = recovery == None || recovery == Some(Recovered)
+        let mut position = match s.intents[i].state {
+            RetryStream(pos) => Some(pos),
+            _ => None,
+        }
         let slot = match s.entries[entry] {
             Ready(slot) => slot,
-            Resolve(
-                slot,
-                _,
-            ) if recovery == Some(Recovered) && s.intents[i].position != None => slot,
+            Resolve(slot, _) if recovery == Some(Recovered) && position != None => slot,
             _ => {
                 list.push(mut fates, refuse(mut s, i, "NoEntry"))
                 continue
@@ -288,7 +344,7 @@ fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
             break
         }
         if stream {
-            let at = if let Some(pos) = s.intents[i].position {
+            let at = if let Some(pos) = position {
                 let Some(index) = lane_index(s, pos.stream) else {
                     end(mut s, mut out, Malformed)
                     return
@@ -307,15 +363,11 @@ fn dispatch(mut s: ClientState, mut out: wire.StepOutput, now: Option[u64]) {
                 continue
             }
             s.lanes[at].occupied = true
-            if s.intents[i].position == None {
-                s.intents[i]
-                    .position = Some(wire.Position(
-                    stream: s.lanes[at].stream,
-                    p: s.lanes[at].position,
-                ))
+            if position == None {
+                position = Some(wire.Position(stream: s.lanes[at].stream, p: s.lanes[at].position))
             }
         }
-        send_call(mut s, mut out, i, slot, cost, initial)
+        send_call(mut s, mut out, i, slot, cost, initial, position)
     }
     if list.len(fates) > 0 {
         local_batch(mut s, mut out, take fates)
