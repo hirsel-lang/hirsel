@@ -1408,3 +1408,284 @@ fn closures_that_nothing_reached_makes_are_not_linked() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn callback_run(text: String, specialized: bool) -> RnRan {
+    let mut m = read_single(text)
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(why) => fail(why.message),
+    }
+    let mut p = lower.program(m, c)
+    if !specialized {
+        p.callbacks = map.new()
+    }
+    let mut bodies: List[ir.Body] = []
+    let n = list.len(c.signatures)
+    while list.len(bodies) < n + list.len(p.helpers) {
+        let id: u32 = int.narrow(list.len(bodies))
+        match lower.core(m, c, id, mut p) {
+            Ok(lower.Core(body: take body, ..)) => list.push(mut bodies, take body),
+            Error(why) => fail(take why),
+        }
+    }
+    rn_start(c, bodies)
+}
+
+fn callback_matches(text: String, result: Option[List[u64]], output: String) {
+    let plain = callback_run(text, false)
+    let specialized = callback_run(text, true)
+    assert(plain.result == result && plain.out == output && plain.leaked == 0)
+    assert(specialized.result == plain.result && specialized.out == plain.out)
+    assert(specialized.label == plain.label && specialized.leaked == 0)
+}
+
+fn callback_sites(text: String, expected: List[String], indirect: List[String]) {
+    let mut m = read_single(text)
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(why) => fail(why.message),
+    }
+    let mut p = lower.program(m, c)
+    let n = list.len(c.signatures)
+    let mut pending: List[u32] = [option.unwrap(c.entry)]
+    let mut found: List[String] = []
+    let mut dynamic: List[String] = []
+    let mut i = 0u64
+    while i < list.len(pending) {
+        let id = pending[i]
+        i += 1
+        let body = match lower.core(m, c, id, mut p) {
+            Ok(take row) => take row,
+            Error(why) => fail(take why),
+        }
+        for called in body.functions {
+            if !list.contains(pending, called) {
+                list.push(mut pending, called)
+            }
+        }
+        let mut dispatch = false
+        for fact in body.outside {
+            if fact.kind == lower.TARGETS {
+                dispatch = true
+            }
+        }
+        let at: u64 = int.widen(id)
+        if at >= n {
+            let (action, f) = p.helpers[at - n]
+            if !lower.is_callback_variant(action) {
+                continue
+            }
+            let name = check.token_text(m, m.functions[int.widen(f)].name)
+            if list.contains(expected, name) {
+                assert(!dispatch)
+                for call in body.body.calls {
+                    if let ir.Indirect(..) = call.callee {
+                        fail("indirect call in \(name)")
+                    }
+                }
+                assert(!list.contains(found, name))
+                list.push(mut found, take name)
+            }
+        } else if dispatch && at < list.len(m.functions) {
+            list.push(mut dynamic, check.token_text(m, m.functions[at].name))
+        }
+    }
+    for name in expected {
+        if !list.contains(found, name) {
+            fail("missing direct callback in \(name)")
+        }
+    }
+    for name in indirect {
+        if !list.contains(dynamic, name) {
+            fail("missing dynamic dispatch in \(name)")
+        }
+    }
+}
+
+@test
+fn singleton_callback_sort_and_heap_helpers_call_the_actual_comparator(
+    d: Dir,
+) -> Result[(), String] waits {
+    let text =
+        #|fn main() -> u64 {
+        #|    let mut xs: List[u64] = [9, 2, 1, 7, 5, 6, 8, 3, 0, 4, 17, 18, 19, 16, 15, 14, 13, 12, 11, 10]
+        #|    let mask = 3u64
+        #|    list.sort(mut xs, scoped fn(a: u64, b: u64) -> Order { order.compare(a ^ mask, b ^ mask) })
+        #|    for i in 1u64 .. list.len(xs) { assert((xs[i-1] ^ mask) < (xs[i] ^ mask)) }
+        #|    42
+        #|}
+        #|
+    callback_matches(text, Some([42]), "")
+    callback_sites(text, ["sort_stable", "sort_four"], [])
+    let mut lib = string.new()
+    std.file.read_string(d, mut lib, "list.hirsel") ?=> |_| "cannot read std.list"
+    let first = option.unwrap(string.find(lib, 0, "pub fn reverse[T]"))
+    let last = option.unwrap(string.find(lib, first, "pub fn contains["))
+    let main = swap(text, "list.sort(", "sort(")
+    let source = "\(string.slice(lib, first, last))\n\(main)"
+    callback_matches(source, Some([42]), "")
+    callback_sites(source, ["less", "sift_down_by_index"], [])
+    Ok(())
+}
+
+@test
+fn singleton_callback_forwards_recursively_and_keeps_each_environment() {
+    let text =
+        #|fn visit(n: u64, f: scoped fn(u64)) {
+        #|    if n > 0 { f(n); visit(n - 1, f) }
+        #|}
+        #|fn forward(n: u64, f: scoped fn(u64)) { visit(n, f) }
+        #|fn walk(n: u64, f: scoped fn(u64)) { forward(n, f) }
+        #|fn sum(bias: u64) -> u64 {
+        #|    let mut total = 0u64
+        #|    walk(3, scoped fn(x: u64) { total += x + bias })
+        #|    total
+        #|}
+        #|fn main() -> u64 { sum(2) + sum(8) }
+        #|
+    callback_matches(text, Some([42]), "")
+    callback_sites(text, ["walk", "forward", "visit"], [])
+}
+
+@test
+fn singleton_callback_keeps_result_propagation_and_drop_order() {
+    let text =
+        #|fn attempt(out: Stdout, run: scoped fn() -> Result[u64, u64]) -> Result[u64, u64] {
+        #|    let guard = note(out, "b")
+        #|    Ok(run()? + 1)
+        #|}
+        #|fn reject() -> Result[u64, u64] { Error(42) }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let guard = note(out, "a")
+        #|    let r = attempt(out, scoped fn() -> Result[u64, u64] {
+        #|        let inner = note(out, "c")
+        #|        Ok(reject()? + 2)
+        #|    })
+        #|    match r { Ok(_) => 0, Error(e) => e }
+        #|}
+        #|
+    let code = "\(rn_note())\(text)"
+    callback_matches(code, Some([42]), "cba")
+    callback_matches(swap(code, "Ok(reject()? + 2)", "fail(\"stop\")"), None, "cba")
+}
+
+const CALLBACK_EDIT: String =
+    #|fn f1(x: u64) -> u64 { x + 1 }
+    #|fn f2(x: u64) -> u64 { x + 2 }
+    #|fn apply(x: u64, f: scoped fn(u64) -> u64) -> u64 { f(x) }
+    #|fn choose(flag: bool, n: u64) -> u64 { apply(n, f1) }
+    #|fn main() -> i64 { if choose(true, 19) + choose(false, 20) == 42 { 42 } else { 41 } }
+    #|
+
+@test
+fn singleton_callback_keeps_merged_targets_dynamic() {
+    let merged = swap(CALLBACK_EDIT, "apply(n, f1)", "apply(n, if flag { f1 } else { f2 })")
+    callback_matches(merged, Some([42]), "")
+    callback_sites(merged, [], ["apply"])
+    callback_sites(CALLBACK_EDIT, ["apply"], [])
+    let both = swap(merged, "choose(true, 19)", "apply(19, f1)")
+    callback_matches(both, Some([42]), "")
+    callback_sites(both, ["apply"], ["apply"])
+}
+
+@test
+fn singleton_callback_preserves_native_worker_dispatch() {
+    let hooks =
+        #|fn par_worker_invoke(w: u64, work: scoped fn(u64) -> Bytes) -> Bytes { work(w) }
+        #|fn parallel_dispatch(mut out: List[Bytes], n: u64, work: scoped fn(u64) -> Bytes) -> u64 {
+        #|    list.push(mut out, par_worker_invoke(n, work))
+        #|    0
+        #|}
+        #|pub fn run(work: scoped fn(u64) -> Bytes) -> u64 {
+        #|    let mut out: List[Bytes] = []
+        #|    parallel_dispatch(mut out, 1, work)
+        #|}
+        #|
+    let mut m = compiler_build(
+        [
+            ("native=native.hirsel", hooks),
+            ("direct=direct.hirsel", ""),
+            ("x86_64=x86_64.hirsel", ""),
+            (
+                "main",
+                "fn main() -> i64 { if native.run(fn(n: u64) -> Bytes { [int.narrow(n)] }) == 0 { 42 } else { 1 } }\n",
+            ),
+        ],
+        false,
+    )
+    let Ok(c) = check.check(mut m) else {
+        fail("worker check")
+    }
+    let mut p = lower.program(m, c)
+    let Ok(root) = lower.core(m, c, option.unwrap(c.entry), mut p) else {
+        fail("main")
+    }
+    let n = list.len(c.signatures)
+    let hook: u32 = int.narrow(function_named(m, "parallel_dispatch"))
+    for id in root.functions {
+        let at: u64 = int.widen(id)
+        if at >= n && lower.is_callback_variant(p.helpers[at - n].0) {
+            let Ok(run) = lower.core(m, c, id, mut p) else {
+                fail("worker adapter")
+            }
+            assert(list.contains(run.functions, hook))
+            return
+        }
+    }
+    fail("missing specialized run")
+}
+
+@test
+fn singleton_callback_caps_variants_without_losing_a_target() {
+    let mut text =
+        "fn apply(f: scoped fn() -> u64) -> u64 { f() }\nfn main() -> u64 {\n    let mut total = 0u64\n"
+    let count = check.CALLBACK_LIMIT + 3
+    for i in 0u64 .. count {
+        string.push(mut text, "    total += apply(fn() -> u64 { \(i) })\n")
+    }
+    string.push(mut text, "    total\n}\n")
+    callback_matches(text, Some([count * (count - 1) / 2]), "")
+    callback_sites(text, [], ["apply"])
+    let mut m = read_single(text)
+    let Ok(c) = check.check(mut m) else {
+        fail("callback cap check")
+    }
+    let p = lower.program(m, c)
+    assert(list.len(option.unwrap(map.get(p.callbacks, 0))) == check.CALLBACK_LIMIT)
+}
+
+@test
+fn singleton_callback_warm_images_match_clean_after_target_layout_body_and_merge_edits() {
+    let capture = swap(
+        CALLBACK_EDIT,
+        "apply(n, f1)",
+        "apply(n, scoped fn(x: u64) -> u64 { x + n })",
+    )
+    let lifted = swap(
+        CALLBACK_EDIT,
+        "apply(n, f1)",
+        "apply(n, scoped fn(x: u64) -> u64 { apply(x, f1) })",
+    )
+    for (
+        before,
+        after,
+    ) in [
+        (CALLBACK_EDIT, swap(CALLBACK_EDIT, "apply(n, f1)", "apply(n, f2)")),
+        (clone(capture), swap(capture, "x + n", "x + n + if flag { 1 } else { 0 }")),
+        (clone(capture), swap(capture, "x + n", "x * n")),
+        (
+            CALLBACK_EDIT,
+            swap(CALLBACK_EDIT, "apply(n, f1)", "apply(n, if flag { f1 } else { f2 })"),
+        ),
+        (clone(capture), "fn extra() -> u64 { 7 }\n\(capture)"),
+        (clone(lifted), swap(lifted, "apply(x, f1)", "apply(x, f2)")),
+    ] {
+        let mut saved = check.no_checkpoint()
+        let mut members = native.empty_members()
+        let mut facts = native.no_lowering()
+        let _ = checkpoint_lowering_image(mut saved, mut members, mut facts, before)
+        let _ = checkpoint_lowering_image(mut saved, mut members, mut facts, after)
+        let (_, hits) = checkpoint_lowering_image(mut saved, mut members, mut facts, after)
+        assert(hits > 0)
+    }
+}

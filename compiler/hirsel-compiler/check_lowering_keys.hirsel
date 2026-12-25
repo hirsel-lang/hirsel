@@ -62,7 +62,213 @@ fn set_memo[T: plain](mut table: Memo[T], i: u64, value: T) {
     }
 }
 
+pub const CALLBACK_LIMIT: u64 = 8
+
+const CALLBACK_DEPTH: u64 = 8
+
+pub type CallbackVariant {
+    args: List[(u32, u32)],
+    key: Inline[u32, 8],
+}
+
+pub fn bound_callback(c: Checked, at: u64, base: u32, known: List[(u32, u32)]) -> Option[u32] {
+    if c.kind[at] == LOCAL && c.target[at] >= base && base != NONE {
+        let slot = c.target[at] - base
+        for (param, target) in known {
+            if slot == param {
+                return Some(target)
+            }
+        }
+    }
+    None
+}
+
+pub fn callback_arguments(
+    m: source.syntax.Module,
+    c: Checked,
+    args: source.syntax.Range,
+    sig: Signature,
+    base: u32,
+    known: List[(u32, u32)],
+) -> List[(u32, u32)] {
+    let mut out: List[(u32, u32)] = []
+    if int.widen::[u32, u64](args.len) != list.len(sig.params) {
+        return []
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        if sig.modes[i] != source.syntax.PLAIN || !types.scoped_callable(c.tys, sig.params[i]) {
+            continue
+        }
+        let at: u64 = int.widen(arg(m, args, i).value.index)
+        let target: u32 = if c.kind[at] == CLOSURE {
+            ir.narrow(list.len(m.functions) + int.widen(c.target[at]))
+        } else if c.kind[at] == FUNCTION_VALUE {
+            c.target[at]
+        } else if let Some(id) = bound_callback(c, at, base, known) {
+            id
+        } else {
+            continue
+        }
+        if int.widen::[u32, u64](target) < list.len(c.signatures) {
+            ir.push(mut out, (ir.narrow(i), target))
+        }
+    }
+    take out
+}
+
+fn plan_callback_edge(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    at: u64,
+    base: u32,
+    known: List[(u32, u32)],
+    mut rows: Map[u32, List[CallbackVariant]],
+    mut queue: List[(u32, u64)],
+) {
+    let f = c.target[at]
+    let i: u64 = int.widen(f)
+    let source.syntax.Call(
+        args: args,
+        ..,
+    ) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(at))) else {
+        return
+    }
+    let bindings = callback_arguments(m, c, args, c.signatures[i], base, known)
+    if list.is_empty(bindings) {
+        return
+    }
+    if let Some(existing) = map.get(rows, f) {
+        if list.len(existing) >= CALLBACK_LIMIT {
+            return
+        }
+        for row in existing {
+            if row.args == bindings {
+                return
+            }
+        }
+    }
+    let mut buf: Bytes = [0xcb]
+    if list.is_empty(idx.fn_ids) {
+        put_u32(mut buf, f)
+        for (slot, target) in bindings {
+            put_u32(mut buf, slot)
+            put_u32(mut buf, target)
+        }
+    } else {
+        put_digest(mut buf, idx.fn_ids[i])
+        put_digest(mut buf, fn_sig_digest(m, c, mut idx, i))
+        for (slot, target) in bindings {
+            let t: u64 = int.widen(target)
+            put_u32(mut buf, slot)
+            put_digest(mut buf, idx.fn_ids[t])
+            put_digest(mut buf, fn_sig_digest(m, c, mut idx, t))
+        }
+    }
+    let mut variants = option.unwrap_or(ir.map_remove(mut rows, f), [])
+    ir.push(mut queue, (f, list.len(variants)))
+    ir.push(mut variants, CallbackVariant(args: take bindings, key: digest_bytes(buf)))
+    ir.map_insert(mut rows, f, take variants)
+}
+
+pub fn callback_plan(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    mut needed: List[bool],
+) -> Map[u32, List[CallbackVariant]] {
+    let nf = list.len(m.functions)
+    let mut eligible: List[bool] = []
+    let mut names: List[u32] = []
+    for i in 0u64 .. nf {
+        let mut accepts = false
+        if m.functions[i].generics.len == 0 && !signature_only(m.functions[i]) {
+            for t in c.signatures[i].params {
+                if int.widen::[u32, u64](t) < list.len(c.tys) && types.scoped_callable(c.tys, t) {
+                    accepts = inline_ordinary(m, c, i)
+                    if accepts {
+                        ir.push(mut names, ir.narrow(i))
+                    }
+                    break
+                }
+            }
+        }
+        ir.push(mut eligible, accepts)
+    }
+    let mut rows: Map[u32, List[CallbackVariant]] = map.new()
+    if list.is_empty(names) || unread_naming(m, c, names, mut needed) {
+        return take rows
+    }
+    let mut queue: List[(u32, u64)] = []
+    for at in 0u64 .. list.len(c.kind) {
+        if c.kind[at] == FUNCTION
+            && int.widen::[u32, u64](c.target[at]) < nf
+            && eligible[int.widen(c.target[at])] {
+            plan_callback_edge(m, c, mut idx, at, NONE, [], mut rows, mut queue)
+        }
+    }
+    let mut start = 0u64
+    for _ in 0u64 .. CALLBACK_DEPTH {
+        let end = list.len(queue)
+        if start == end {
+            break
+        }
+        for q in start .. end {
+            let (f, slot) = queue[q]
+            let i: u64 = int.widen(f)
+            if left_unread(m, c, i) {
+                mark_wanted_body(mut needed, nf, i)
+                continue
+            }
+            let Some(variants) = map.get(rows, f) else {
+                fail("missing callback variant")
+            }
+            let known = ir.dup(variants[slot].args)
+            let nodes = written_nodes(m, m.functions[i].body)
+            for e in nodes.exprs {
+                let at: u64 = int.widen(e)
+                if c.kind[at] == FUNCTION
+                    && int.widen::[u32, u64](c.target[at]) < nf
+                    && eligible[int.widen(c.target[at])] {
+                    plan_callback_edge(
+                        m,
+                        c,
+                        mut idx,
+                        at,
+                        c.local_base[i],
+                        known,
+                        mut rows,
+                        mut queue,
+                    )
+                }
+            }
+        }
+        start = end
+    }
+    for (f, variants) in rows {
+        if left_unread(m, c, int.widen(f)) {
+            mark_wanted_body(mut needed, nf, int.widen(f))
+        }
+        let mut buf: Bytes = []
+        for row in variants {
+            put_digest(mut buf, row.key)
+        }
+        ir.map_insert(mut idx.callback_keys, f, digest_bytes(buf))
+    }
+    take rows
+}
+
+fn put_callback_plan(mut buf: Bytes, idx: LoweringIndex, f: u32) {
+    if let Some(key) = ir.map_get(idx.callback_keys, f) {
+        put_u8(mut buf, 1)
+        put_digest(mut buf, key)
+    } else {
+        put_u8(mut buf, 0)
+    }
+}
+
 pub opaque type LoweringIndex {
+    callback_keys: Map[u32, Digest],
     owners: List[String],
     fn_ids: List[Digest],
     fn_by_id: Map[Digest, u32],
@@ -618,6 +824,7 @@ pub fn lowering_index(
 ) -> LoweringIndex {
     if !enabled {
         return LoweringIndex(
+            callback_keys: map.new(),
             owners: ir.empty_list(),
             fn_ids: ir.empty_list(),
             fn_by_id: map.new(),
@@ -692,6 +899,7 @@ pub fn lowering_index(
         }
     }
     let mut idx = LoweringIndex(
+        callback_keys: map.new(),
         owners: take owners,
         fn_ids: take fn_ids,
         fn_by_id: map.new(),
@@ -778,6 +986,7 @@ pub fn worker_lowering_index(
     let nf = n
     let sparse = jobs < 64
     LoweringIndex(
+        callback_keys: ir.dup(idx.callback_keys),
         owners: share_list(idx.owners, shared),
         fn_ids: share_list(idx.fn_ids, shared),
         fn_by_id: map.new(),
@@ -1269,6 +1478,7 @@ fn put_fn_ref(
     raw_t: u32,
 ) {
     let tid: u64 = int.widen(raw_t)
+    put_callback_plan(mut buf, idx, raw_t)
     if tid < list.len(idx.fn_ids) {
         put_u8(mut buf, 1)
         put_digest(mut buf, idx.fn_ids[tid])
@@ -2172,6 +2382,7 @@ fn put_own_nodes(
             }
         } else if k == FUNCTION || k == FUNCTION_VALUE {
             let tid: u64 = int.widen(raw_t)
+            put_callback_plan(mut buf, idx, raw_t)
             if tid < list.len(idx.fn_ids) {
                 put_u8(mut buf, 1)
                 put_digest(mut buf, idx.fn_ids[tid])
