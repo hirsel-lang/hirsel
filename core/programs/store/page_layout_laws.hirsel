@@ -3260,3 +3260,186 @@ fn long_key_search_and_descend_oracle() -> Result[(), ()] {
 
     Ok(())
 }
+
+fn plan_patches(
+    root: Arc[page_layout.Page],
+    edits: List[page_layout.BatchEdit],
+    mut ids: u64,
+) -> page_layout.InlinePlan {
+    let mut plan = page_layout.inline_plan(0)
+    let mut charge = 0u64
+    for i in 0u64 .. list.len(edits) {
+        let Some(BatchBytes(value)) = view edits[i].value else {
+            fail("expected inline value")
+        }
+        assert(page_layout.plan_inline_row(
+            mut plan,
+            root,
+            b"",
+            edits[i].key,
+            Some(view value),
+            1024,
+            i,
+            true,
+            false,
+            None,
+            mut charge,
+        ))
+    }
+    assert(page_layout.inline_preserves_slots(plan))
+    assert(page_layout.inline_plan_rows_delta(plan) == (0u64, 0u64))
+    result.unwrap(page_layout.stamp_inline_plan(mut plan, mut ids))
+    take plan
+}
+
+fn apply_patches(
+    mut root: Arc[page_layout.Page],
+    edits: List[page_layout.BatchEdit],
+    mut ids: u64,
+    shared_leaf_bytes: Option[u64],
+) {
+    let first = ids
+    let plan = plan_patches(root, edits, mut ids)
+    let mut visited = 0u64
+    let mut payload = 0u64
+    assert(page_layout.inline_visit_hot_pages(
+        root,
+        plan,
+        scoped fn(page: Arc[page_layout.Page]) -> bool {
+            visited += 1
+            payload += list.len(page_layout.payload(page_layout.image_of(page)))
+            true
+        },
+    ))
+    assert(visited == ids - first)
+    let mut reserve = page_layout.empty_inline_reserve()
+    result.unwrap(page_layout.reserve_inline_plan(mut root, plan, mut reserve))
+    let (unique, shadows, copied) = page_layout.inline_profile(reserve)
+    match shared_leaf_bytes {
+        None => assert(shadows == visited && copied == payload && unique == 0),
+        Some(0) => assert(shadows == 0 && copied == 0),
+        Some(n) => assert(shadows == 1 && copied == n),
+    }
+    if prof.enabled() {
+        assert(unique + shadows == visited)
+    }
+    page_layout.apply_inline_plan(
+        mut root,
+        plan,
+        mut reserve,
+        scoped fn(i: u64, visit: scoped fn(Bytes, Bytes)) {
+            let Some(BatchBytes(value)) = view edits[i].value else {
+                fail("expected inline value")
+            }
+            visit(edits[i].key, value)
+        },
+    )
+}
+
+@test
+fn fixed_patches_match_rebuild() -> Result[(), ()] {
+    let mut rng = 0xb17421u64
+    for width in [8u64, 1000u64] {
+        let mut actual = page_layout.empty(0, 0, Collection)
+        let mut rebuilt = page_layout.empty(0, 0, Collection)
+        let mut ids = 1u64
+        let mut expected = 1u64
+        let mut initial: List[page_layout.BatchEdit] = list.new()
+        for i in 0u64 .. 96 {
+            list.push(
+                mut initial,
+                page_layout.BatchEdit(
+                    key: be(2 * i),
+                    value: Some(BatchBytes(filled_bytes(width, int.truncate(i)))),
+                    prior: None,
+                ),
+            )
+        }
+        result.unwrap(page_layout.apply_sorted_batch(mut actual, initial, 1024, mut ids))
+        result.unwrap(page_layout.rebuild_sorted_batch(mut rebuilt, initial, 1024, mut expected))
+        assert(ids == expected && exact_same_tree(actual, rebuilt))
+        if width == 1000 {
+            let held = option.unwrap(page_layout.child(actual, 0))
+            let size = list.len(page_layout.payload(page_layout.image_of(held)))
+            let pair: List[
+                page_layout.BatchEdit,
+            ] = [
+                page_layout.BatchEdit(
+                    key: be(0),
+                    value: Some(BatchBytes(filled_bytes(width, 31))),
+                    prior: None,
+                ),
+                page_layout.BatchEdit(
+                    key: be(190),
+                    value: Some(BatchBytes(filled_bytes(width, 82))),
+                    prior: None,
+                ),
+            ]
+            apply_patches(mut actual, pair, mut ids, Some(size))
+            assert(exact_same_tree(held, option.unwrap(page_layout.child(rebuilt, 0))))
+            result.unwrap(page_layout.rebuild_sorted_batch(mut rebuilt, pair, 1024, mut expected))
+            assert(ids == expected && exact_same_tree(actual, rebuilt))
+        }
+        for round in 0u64 .. 24 {
+            rng = lcg(rng)
+            let odd = be(1 + 2 * ((rng >> 32) % 95))
+            for phase in 0u64 .. 3 {
+                let edit = page_layout.BatchEdit(
+                    key: clone(odd),
+                    value: if phase == 2 {
+                        None
+                    } else {
+                        Some(BatchBytes(filled_bytes(13 + 19 * phase, int.truncate(rng))))
+                    },
+                    prior: None,
+                )
+                let change: List[page_layout.BatchEdit] = [take edit]
+                result.unwrap(page_layout.apply_sorted_batch(mut actual, change, 1024, mut ids))
+                result
+                    .unwrap(page_layout.rebuild_sorted_batch(
+                    mut rebuilt,
+                    change,
+                    1024,
+                    mut expected,
+                ))
+                assert(ids == expected && exact_same_tree(actual, rebuilt))
+                let mut writes: List[page_layout.BatchEdit] = list.new()
+                for i in 0u64 .. 2 + round % 15 {
+                    rng = lcg(rng)
+                    let key = 2 * (i * 6 + (rng >> 32) % 6)
+                    list.push(
+                        mut writes,
+                        page_layout.BatchEdit(
+                            key: be(key),
+                            value: Some(BatchBytes(filled_bytes(width, int.truncate(rng)))),
+                            prior: None,
+                        ),
+                    )
+                }
+                if phase == 0 {
+                    let held = arc.share(actual)
+                    apply_patches(mut actual, writes, mut ids, None)
+                    assert(exact_same_tree(held, rebuilt))
+                } else {
+                    result.unwrap(
+                        bound bytes 0 {
+                            apply_patches(mut actual, writes, mut ids, Some(0))
+                        },
+                    )
+                }
+                result
+                    .unwrap(page_layout.rebuild_sorted_batch(
+                    mut rebuilt,
+                    writes,
+                    1024,
+                    mut expected,
+                ))
+                assert(ids == expected && exact_same_tree(actual, rebuilt))
+                let a = page_layout.payload(page_layout.image_of(actual))
+                let b = page_layout.payload(page_layout.image_of(rebuilt))
+                assert(check.xxh3(a, 0, list.len(a)) == check.xxh3(b, 0, list.len(b)))
+            }
+        }
+    }
+    Ok(())
+}
