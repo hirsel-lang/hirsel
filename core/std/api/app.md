@@ -1,6 +1,6 @@
 # Application composition
 
-[API overview](../API.md). [Declarations](../app.hirsel). [Selection](../app-check.hirsel).
+[API overview](../API.md). [Declarations](../app.hirsel). [Facts](../app-facts.hirsel). [Selection](../app-check.hirsel).
 
 A program or Place reference pairs an explicit member key with a package
 directory, and `program_entry` or `place_entry` selects a specific public entry
