@@ -1,3 +1,4 @@
+compiler/hirsel-compiler/lower_slots.hirsel
 const RS_MULTI: u64 = 18446744073709551614
 
 const RS_MAX_PACK: u64 = 1024
@@ -753,8 +754,21 @@ fn reuse_slots(
     if list.len(pack_groups) <= 1 {
         return place_slots(mut b, slot_groups, group_used, slot_to_group, exposed)
     }
-    // Sort pack_groups descending by size so largest aggregates pack first
-    // (and if > RS_MAX_PACK, only the largest RS_MAX_PACK are packed).
+    if list.len(pack_groups) > RS_MAX_PACK {
+        return rs_pack_linear(
+            mut b,
+            slot_groups,
+            group_used,
+            group_size,
+            slot_to_group,
+            exposed,
+            addr_group,
+            val_group,
+            pack_groups,
+            ng,
+        )
+    }
+    // Sort pack_groups descending by size so largest aggregates pack first.
     for i in 1u64 .. list.len(pack_groups) {
         let g = pack_groups[i]
         let sz = group_size[g]
@@ -765,11 +779,7 @@ fn reuse_slots(
         }
         pack_groups[j] = g
     }
-    let np = if list.len(pack_groups) > RS_MAX_PACK {
-        RS_MAX_PACK
-    } else {
-        list.len(pack_groups)
-    }
+    let np = list.len(pack_groups)
     let mut group_to_pack: List[u64] = ir.empty_list()
     ir.fill(mut group_to_pack, ng, NO_INDEX)
     for pi in 0u64 .. np {
@@ -1077,7 +1087,10 @@ fn reuse_slots(
     ir.fill(mut new_lo, ng, 0)
     let mut offset = 0u64
     for g in 0u64 .. ng {
-        if group_used[g] && group_size[g] >= 2 && group_to_pack[g] == NO_INDEX {
+        if group_used[g]
+            && group_size[g] >= 2
+            && group_to_pack[g] == NO_INDEX
+            && !rs_hidden(slot_groups[g], exposed) {
             new_lo[g] = offset
             offset += group_size[g]
         }
@@ -1176,4 +1189,486 @@ fn move_slots(
             b.addresses[i].base = ir.SlotBase(ir.SlotId(id: ir.narrow(to)))
         }
     }
+}
+
+fn rs_push_succ(mut dst: List[u64], to: u64, exits: List[bool], want_exit: bool) {
+    if exits[to] != want_exit {
+        return
+    }
+    let n = list.len(dst)
+    if n > 0 && dst[n - 1] == to {
+        return
+    }
+    ir.push(mut dst, to)
+}
+
+fn rs_block_succs(b: ir.Body, t: u64, exits: List[bool], mut dst: List[u64]) {
+    let blk = view b.blocks[t]
+    for want_exit in [false, true] {
+        match blk.term {
+            ir.Jump(e) => {
+                rs_push_succ(
+                    mut dst,
+                    int.widen(b.edges[int.widen(e.id)].target.id),
+                    exits,
+                    want_exit,
+                )
+            }
+            ir.Branch(yes: y, no: n, ..) => {
+                rs_push_succ(
+                    mut dst,
+                    int.widen(b.edges[int.widen(y.id)].target.id),
+                    exits,
+                    want_exit,
+                )
+                rs_push_succ(
+                    mut dst,
+                    int.widen(b.edges[int.widen(n.id)].target.id),
+                    exits,
+                    want_exit,
+                )
+            }
+            ir.Switch(arms: arms, otherwise: o, ..) => {
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    rs_push_succ(
+                        mut dst,
+                        int.widen(b.edges[int.widen(b.arms[i].edge.id)].target.id),
+                        exits,
+                        want_exit,
+                    )
+                }
+                rs_push_succ(
+                    mut dst,
+                    int.widen(b.edges[int.widen(o.id)].target.id),
+                    exits,
+                    want_exit,
+                )
+            }
+            ir.Raise(cleanup: Some(cb), ..) => {
+                rs_push_succ(mut dst, int.widen(cb.id), exits, want_exit)
+            }
+            _ => {}
+        }
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                rs_push_succ(mut dst, int.widen(f.id), exits, want_exit)
+            }
+        }
+    }
+}
+
+fn rs_touch(
+    mut iv_lo: List[u64],
+    mut iv_hi: List[u64],
+    group_to_pack: List[u64],
+    g: u64,
+    ng: u64,
+    pos: u64,
+) {
+    if g >= ng {
+        return
+    }
+    let pi = group_to_pack[g]
+    if pi == NO_INDEX {
+        return
+    }
+    if iv_lo[pi] == NO_INDEX || pos < iv_lo[pi] {
+        iv_lo[pi] = pos
+    }
+    if pos > iv_hi[pi] {
+        iv_hi[pi] = pos
+    }
+}
+
+fn rs_heap_push(mut heap: List[(u64, u64, u64)], item: (u64, u64, u64)) {
+    let mut i = list.len(heap)
+    ir.push(mut heap, item)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if heap[parent].0 <= heap[i].0 {
+            break
+        }
+        let tmp = heap[parent]
+        heap[parent] = heap[i]
+        heap[i] = tmp
+        i = parent
+    }
+}
+
+fn rs_heap_pop(mut heap: List[(u64, u64, u64)]) -> (u64, u64, u64) {
+    let top = heap[0]
+    let last = option.unwrap(ir.pop(mut heap))
+    let n = list.len(heap)
+    if n > 0 {
+        heap[0] = last
+        let mut i = 0u64
+        loop {
+            let l = i * 2 + 1
+            if l >= n {
+                break
+            }
+            let r = l + 1
+            let child = if r < n && heap[r].0 < heap[l].0 {
+                r
+            } else {
+                l
+            }
+            if heap[i].0 <= heap[child].0 {
+                break
+            }
+            let tmp = heap[i]
+            heap[i] = heap[child]
+            heap[child] = tmp
+            i = child
+        }
+    }
+    top
+}
+
+fn rs_free_insert(mut spans: List[(u64, u64)], off: u64, sz: u64) {
+    let n = list.len(spans)
+    let mut pos = 0u64
+    while pos < n && spans[pos].0 < off {
+        pos += 1
+    }
+    let merge_left = pos > 0 && spans[pos - 1].0 + spans[pos - 1].1 == off
+    let merge_right = pos < n && off + sz == spans[pos].0
+    if merge_left && merge_right {
+        spans[pos - 1] = (spans[pos - 1].0, spans[pos - 1].1 + sz + spans[pos].1)
+        for i in pos .. n - 1 {
+            spans[i] = spans[i + 1]
+        }
+        let _ = ir.pop(mut spans)
+    } else if merge_left {
+        spans[pos - 1] = (spans[pos - 1].0, spans[pos - 1].1 + sz)
+    } else if merge_right {
+        spans[pos] = (off, sz + spans[pos].1)
+    } else {
+        ir.push(mut spans, (off, sz))
+        let mut i = n
+        while i > pos {
+            spans[i] = spans[i - 1]
+            i -= 1
+        }
+        spans[pos] = (off, sz)
+    }
+}
+
+// Linear-scan interval packing for bodies with more than RS_MAX_PACK packable aggregates.
+// Orders reachable blocks in exit-first RPO so short-lived error/cleanup exits stay adjacent
+// to their defining block, expands intervals across any overlapping CFG back-edge spans for
+// soundness on arbitrary loops, and allocates offsets with an active min-heap and coalesced
+// free list.
+fn rs_pack_linear(
+    mut b: ir.Body,
+    slot_groups: List[(u32, u32)],
+    group_used: List[bool],
+    group_size: List[u64],
+    slot_to_group: List[u64],
+    exposed: List[bool],
+    addr_group: List[u64],
+    val_group: List[u64],
+    pack_groups: List[u64],
+    ng: u64,
+) {
+    let nb = list.len(b.blocks)
+    let np = list.len(pack_groups)
+    let mut exits: List[bool] = ir.empty_list()
+    ir.fill(mut exits, nb, false)
+    for t in 0u64 .. nb {
+        exits[t] = match b.blocks[t].term {
+            ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => true,
+            _ => false,
+        }
+    }
+    for _ in 0u64 .. 4 {
+        let mut changed = false
+        for t in 0u64 .. nb {
+            if !exits[t] {
+                if let ir.Jump(e) = b.blocks[t].term {
+                    if exits[int.widen(b.edges[int.widen(e.id)].target.id)] {
+                        exits[t] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    let mut adj_start: List[u64] = list.with_capacity(nb + 1)
+    let mut adj: List[u64] = ir.empty_list()
+    for t in 0u64 .. nb {
+        ir.push(mut adj_start, list.len(adj))
+        rs_block_succs(b, t, exits, mut adj)
+    }
+    ir.push(mut adj_start, list.len(adj))
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, nb, false)
+    let mut post: List[u64] = list.with_capacity(nb)
+    let mut stack_blk: List[u64] = [0u64]
+    let mut stack_edge: List[u64] = [adj_start[0]]
+    seen[0] = true
+    while !list.is_empty(stack_blk) {
+        let top = list.len(stack_blk) - 1
+        let u = stack_blk[top]
+        let ei = stack_edge[top]
+        if ei < adj_start[u + 1] {
+            stack_edge[top] = ei + 1
+            let v = adj[ei]
+            if !seen[v] {
+                seen[v] = true
+                ir.push(mut stack_blk, v)
+                ir.push(mut stack_edge, adj_start[v])
+            }
+        } else {
+            let _ = ir.pop(mut stack_blk)
+            let _ = ir.pop(mut stack_edge)
+            ir.push(mut post, u)
+        }
+    }
+    let nr = list.len(post)
+    let mut rpo: List[u64] = list.with_capacity(nr)
+    let mut rpo_idx: List[u64] = ir.empty_list()
+    ir.fill(mut rpo_idx, nb, NO_INDEX)
+    let mut blk_lo: List[u64] = ir.empty_list()
+    ir.fill(mut blk_lo, nb, 0)
+    let mut blk_hi: List[u64] = ir.empty_list()
+    ir.fill(mut blk_hi, nb, 0)
+    let mut pos = 0u64
+    let mut pi_r = nr
+    while pi_r > 0 {
+        pi_r -= 1
+        let t = post[pi_r]
+        rpo_idx[t] = list.len(rpo)
+        ir.push(mut rpo, t)
+        blk_lo[t] = pos
+        let span: u64 = int.widen(b.blocks[t].insts.len)
+        blk_hi[t] = pos + span
+        pos += span + 1
+    }
+    let mut raw_cycles: List[(u64, u64)] = ir.empty_list()
+    for ri in 0u64 .. nr {
+        let u = rpo[ri]
+        for ei in adj_start[u] .. adj_start[u + 1] {
+            let v = adj[ei]
+            if rpo_idx[v] <= ri {
+                ir.push(mut raw_cycles, (blk_lo[v], blk_hi[u]))
+            }
+        }
+    }
+    let mut cycles: List[(u64, u64)] = ir.empty_list()
+    if !list.is_empty(raw_cycles) {
+        list.sort_ordered(mut raw_cycles)
+        let mut cur_lo = raw_cycles[0].0
+        let mut cur_hi = raw_cycles[0].1
+        for i in 1u64 .. list.len(raw_cycles) {
+            let (lo, hi) = raw_cycles[i]
+            if lo <= cur_hi {
+                if hi > cur_hi {
+                    cur_hi = hi
+                }
+            } else {
+                ir.push(mut cycles, (cur_lo, cur_hi))
+                cur_lo = lo
+                cur_hi = hi
+            }
+        }
+        ir.push(mut cycles, (cur_lo, cur_hi))
+    }
+    let mut group_to_pack: List[u64] = ir.empty_list()
+    ir.fill(mut group_to_pack, ng, NO_INDEX)
+    for pi in 0u64 .. np {
+        group_to_pack[pack_groups[pi]] = pi
+    }
+    let mut iv_lo: List[u64] = ir.empty_list()
+    ir.fill(mut iv_lo, np, NO_INDEX)
+    let mut iv_hi: List[u64] = ir.empty_list()
+    ir.fill(mut iv_hi, np, 0)
+    let mut uses: List[u64] = ir.empty_list()
+    for ri in 0u64 .. nr {
+        let t = rpo[ri]
+        let blk = view b.blocks[t]
+        let start: u64 = int.widen(blk.insts.start)
+        let stop = ir.end(blk.insts)
+        for k in start .. stop {
+            let p = blk_lo[t] + (k - start)
+            match b.insts[k] {
+                ir.Read(address: a, ..)
+                    | ir.Store(address: a, ..)
+                    | ir.Drop(address: a, ..)
+                    | ir.Locate(address: a, ..)
+                    | ir.Place(address: a, ..) => {
+                    rs_touch(
+                        mut iv_lo,
+                        mut iv_hi,
+                        group_to_pack,
+                        addr_group[int.widen(a.id)],
+                        ng,
+                        p,
+                    )
+                }
+                ir.Call(call: cid) => {
+                    let row = b.calls[int.widen(cid.id)]
+                    match row.callee {
+                        ir.Closure(a) => {
+                            rs_touch(
+                                mut iv_lo,
+                                mut iv_hi,
+                                group_to_pack,
+                                addr_group[int.widen(a.id)],
+                                ng,
+                                p,
+                            )
+                        }
+                        ir.Indirect(v) => {
+                            rs_touch(
+                                mut iv_lo,
+                                mut iv_hi,
+                                group_to_pack,
+                                val_group[ir.value_name(v)],
+                                ng,
+                                p,
+                            )
+                        }
+                        _ => {}
+                    }
+                    for j in int.widen(row.args.start) .. ir.end(row.args) {
+                        let g = match b.args[j] {
+                            ir.ByAddress(a) => addr_group[int.widen(a.id)],
+                            ir.ByValue(v) => val_group[ir.value_name(v)],
+                        }
+                        rs_touch(mut iv_lo, mut iv_hi, group_to_pack, g, ng, p)
+                    }
+                }
+                _ => {}
+            }
+        }
+        rs_term_uses(b, t, addr_group, group_to_pack, ng, mut uses)
+        let p_term = blk_hi[t]
+        for pi in uses {
+            if iv_lo[pi] == NO_INDEX || p_term < iv_lo[pi] {
+                iv_lo[pi] = p_term
+            }
+            if p_term > iv_hi[pi] {
+                iv_hi[pi] = p_term
+            }
+        }
+    }
+    let nc = list.len(cycles)
+    if nc > 0 {
+        for pi in 0u64 .. np {
+            let lo = iv_lo[pi]
+            if lo == NO_INDEX {
+                continue
+            }
+            let hi = iv_hi[pi]
+            let mut l = 0u64
+            let mut r = nc
+            while l < r {
+                let mid = l + (r - l) / 2
+                if cycles[mid].1 < lo {
+                    l = mid + 1
+                } else {
+                    r = mid
+                }
+            }
+            let mut ci = l
+            while ci < nc && cycles[ci].0 <= hi {
+                if cycles[ci].0 < iv_lo[pi] {
+                    iv_lo[pi] = cycles[ci].0
+                }
+                if cycles[ci].1 > iv_hi[pi] {
+                    iv_hi[pi] = cycles[ci].1
+                }
+                ci += 1
+            }
+        }
+    }
+    let mut new_lo: List[u64] = ir.empty_list()
+    ir.fill(mut new_lo, ng, 0)
+    let mut offset = 0u64
+    for g in 0u64 .. ng {
+        if group_used[g]
+            && group_size[g] >= 2
+            && group_to_pack[g] == NO_INDEX
+            && !rs_hidden(slot_groups[g], exposed) {
+            new_lo[g] = offset
+            offset += group_size[g]
+        }
+    }
+    let pack_base = offset
+    let mut events: List[(u64, u64)] = list.with_capacity(np)
+    for pi in 0u64 .. np {
+        if iv_lo[pi] != NO_INDEX {
+            ir.push(mut events, (iv_lo[pi], pi))
+        }
+    }
+    list.sort_ordered(mut events)
+    let mut active: List[(u64, u64, u64)] = ir.empty_list()
+    let mut free_spans: List[(u64, u64)] = ir.empty_list()
+    let mut used_words = 0u64
+    for (lo, pi) in events {
+        while !list.is_empty(active) && active[0].0 < lo {
+            let (_, f_off, f_sz) = rs_heap_pop(mut active)
+            rs_free_insert(mut free_spans, f_off, f_sz)
+        }
+        let g = pack_groups[pi]
+        let sz = group_size[g]
+        let mut found = NO_INDEX
+        for fi in 0u64 .. list.len(free_spans) {
+            if free_spans[fi].1 >= sz {
+                found = fi
+                break
+            }
+        }
+        let off = if found != NO_INDEX {
+            let at = free_spans[found].0
+            let rem = free_spans[found].1 - sz
+            if rem == 0 {
+                let last = list.len(free_spans) - 1
+                for i in found .. last {
+                    free_spans[i] = free_spans[i + 1]
+                }
+                let _ = ir.pop(mut free_spans)
+            } else {
+                free_spans[found] = (at + sz, rem)
+            }
+            at
+        } else {
+            let nf = list.len(free_spans)
+            if nf > 0 && free_spans[nf - 1].0 + free_spans[nf - 1].1 == used_words {
+                let at = free_spans[nf - 1].0
+                let _ = ir.pop(mut free_spans)
+                used_words = at + sz
+                at
+            } else {
+                let at = used_words
+                used_words += sz
+                at
+            }
+        }
+        new_lo[g] = pack_base + off
+        rs_heap_push(mut active, (iv_hi[pi], off, sz))
+    }
+    for pi in 0u64 .. np {
+        if iv_lo[pi] == NO_INDEX {
+            let g = pack_groups[pi]
+            let sz = group_size[g]
+            new_lo[g] = pack_base
+            if sz > used_words {
+                used_words = sz
+            }
+        }
+    }
+    move_slots(
+        mut b,
+        slot_groups,
+        group_used,
+        slot_to_group,
+        exposed,
+        mut new_lo,
+        pack_base + used_words,
+    )
 }
