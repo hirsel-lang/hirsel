@@ -607,6 +607,7 @@ fn entry(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
     ordered_words()
     wait_laws(ctx)
     child_slab_density_laws(ctx)
+    watched_refcount_laws(ctx)
     let until = c.hirsel_core_host_clock(ctx, 11u8, 3, 0, 0u8, 0).value + 2000000000
     tcp_laws(ctx, until)
     close_laws(ctx, c.hirsel_core_host_clock(ctx, 11u8, 3, 0, 0u8, 0).value + 20000000000)
@@ -859,4 +860,91 @@ fn child_slab_density_laws(ctx: u64) noalloc {
     }
     c_void.hirsel_core_limit_exit(ctx)
     require(c.hirsel_core_limit_enter(ctx, 0xffffffffffffffff).available == before, 251)
+}
+
+@private_kernel
+fn watch_probe_child(ctx: u64, out: u64, input: u64) -> u8 noalloc {
+    rt.store64(out, 1)
+    0u8
+}
+
+@private_kernel
+fn watch_idle_child(ctx: u64, out: u64, input: u64) -> u8 noalloc {
+    let r = c.hirsel_core_clock_idle(ctx, rt.load64(input), 0)
+    rt.store64(out, r.written)
+    r.status
+}
+
+@private_kernel
+fn watch_wall_sleeper(ctx: u64, out: u64, input: u64) -> u8 noalloc {
+    let clock = rt.load64(input)
+    let at = rt.load64(input + 8)
+    let r = c.hirsel_core_host_sleep_until_wall(ctx, clock, at, 0)
+    require(r.status == 0u8 && r.error == 0, 252)
+    rt.store64(out, at)
+    0u8
+}
+
+@private_kernel
+fn watch_activity_delta(ctx: u64) -> u64 noalloc {
+    let word = Value(size: 8, align: 8, logical: 8, clean: 0)
+    let layout = Layout(input: word, result: word)
+    let arg = [0u64]
+    let dest = rt.stack_alloc(8, 8)
+    let before = rt.atomic_load64(ctx + 576, Acquire)
+    let child = c.hirsel_core_spawn(ctx, 0, 4096, rt.ptr(arg), watch_probe_child, layout, 0)
+    require(child.task != 0 && child.status == 0u8, 253)
+    let done = c.hirsel_core_join(ctx, child.task, dest, 0)
+    require(done.kind == 0u8 && done.status == 0u8 && rt.load64(dest) == 1, 254)
+    rt.atomic_load64(ctx + 576, Acquire) - before
+}
+
+@private_kernel
+fn watched_refcount_laws(ctx: u64) noalloc {
+    let before = c.hirsel_core_limit_enter(ctx, 0xffffffffffffffff).available
+    require(c.hirsel_core_limit_enter(ctx, 1048576).ptr != 0, 255)
+    // Prior `child_slab_density_laws` created a clock and ran `clock_idle`;
+    // neither may leave `watched` latched once no watcher is parked.
+    require(watch_activity_delta(ctx) == 0, 256)
+    let c1 = c.hirsel_core_provide_clock(ctx, 0, 0, 0)
+    let c2 = c.hirsel_core_provide_clock(ctx, 0, 0, 0)
+    let clk1 = checked(c1, 257)
+    let _clk2 = checked(c2, 258)
+    require(watch_activity_delta(ctx) == 0, 259)
+    let word = Value(size: 8, align: 8, logical: 8, clean: 0)
+    let pair = Value(size: 16, align: 8, logical: 16, clean: 0)
+    let w_layout = Layout(input: word, result: word)
+    let p_layout = Layout(input: pair, result: word)
+    let h1 = [c1.written]
+    let h2 = [c2.written]
+    let w1 = c.hirsel_core_spawn(ctx, 0, 4096, rt.ptr(h1), watch_idle_child, w_layout, 0)
+    let w2 = c.hirsel_core_spawn(ctx, 0, 4096, rt.ptr(h2), watch_idle_child, w_layout, 0)
+    require(w1.task != 0 && w1.status == 0u8 && w2.task != 0 && w2.status == 0u8, 260)
+    // Flushes both `w1` and `w2` into `park_idling` (watched 0 -> 1 -> 2).
+    require(watch_activity_delta(ctx) > 0, 261)
+    let dest = rt.stack_alloc(8, 8)
+    c_void.hirsel_core_cancel(ctx, w1.task)
+    let d1 = c.hirsel_core_join(ctx, w1.task, dest, 0)
+    require(d1.kind == 2u8 && d1.causes != 0, 262)
+    c_void.hirsel_core_causes_drop(d1.causes)
+    // `w2` is still parked (watched 2 -> 1), so activity must keep advancing.
+    require(watch_activity_delta(ctx) > 0, 263)
+    c_void.hirsel_core_cancel(ctx, w2.task)
+    let d2 = c.hirsel_core_join(ctx, w2.task, dest, 0)
+    require(d2.kind == 2u8 && d2.causes != 0, 264)
+    c_void.hirsel_core_causes_drop(d2.causes)
+    // All parked watchers gone (watched 1 -> 0).
+    require(watch_activity_delta(ctx) == 0, 265)
+    // Virtual wall sleep enters watched scope, wakes on `set_wall`, and exits cleanly.
+    let wall_in = [clk1, 500u64]
+    let ws = c.hirsel_core_spawn(ctx, 0, 4096, rt.ptr(wall_in), watch_wall_sleeper, p_layout, 0)
+    require(ws.task != 0 && ws.status == 0u8, 266)
+    require(watch_activity_delta(ctx) > 0, 267)
+    let set = c.hirsel_core_clock_set_wall(ctx, c1.written, 500, 0)
+    require(set.status == 0u8 && set.error == 0, 268)
+    let dw = c.hirsel_core_join(ctx, ws.task, dest, 0)
+    require(dw.kind == 0u8 && dw.status == 0u8 && rt.load64(dest) == 500, 269)
+    require(watch_activity_delta(ctx) == 0, 270)
+    c_void.hirsel_core_limit_exit(ctx)
+    require(c.hirsel_core_limit_enter(ctx, 0xffffffffffffffff).available == before, 271)
 }

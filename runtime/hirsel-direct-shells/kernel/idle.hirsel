@@ -72,14 +72,24 @@ fn register_task(ctx: u64) noalloc {
 fn unregister_task(ctx: u64) noalloc {
     let root = rt.borrow(DirectContext, ctx).root
     let node = rt.borrow(IdleTask, idle_task(ctx))
-    lock(idle_lock(root))
     lock(task_lock(root))
     rt.store64(node.previous, node.next)
     if node.next != 0 {
         rt.store64(idle_task(node.next) + 8, node.previous)
     }
+    let busy = rt.atomic_load64(busy_word(root), Acquire)
     unlock(task_lock(root))
-    unlock(idle_lock(root))
+    if busy == 1 || busy == ctx {
+        let mut owed = 0
+        lock(idle_lock(root))
+        if rt.atomic_load64(busy_word(root), Acquire) == ctx {
+            owed = wake_idling(root, ctx)
+        }
+        unlock(idle_lock(root))
+        if owed != 0 {
+            notify_pool(owed)
+        }
+    }
 }
 
 @private_kernel
@@ -342,7 +352,12 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
                 }
             }
             let now = rt.atomic_load64(activity(root), Acquire)
-            if server != 0 && (answer == 0 || rs.asked == now) {
+            let stamp = if now == 0xffffffffffffffff {
+                1
+            } else {
+                now + 1
+            }
+            if server != 0 && (answer == 0 || rs.asked == stamp) {
                 if io {
                     // It waits for the descriptor instead.
                     at = server
@@ -353,10 +368,10 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
                 }
             }
             if answer != 0 {
-                rs.asked = if at == server {
-                    0xffffffffffffffff
+                rs.asked = if server == 0 || at == server {
+                    0
                 } else {
-                    now
+                    stamp
                 }
                 let waiter = rt.borrow(Idling, at).ctx
                 dlist_unlink(root_state(root) + rt.offset_of(DirectRootState, idling), at, 8)
@@ -427,6 +442,7 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
         unlock(root + rt.offset_of(DirectContext, providers_lock))
     }
     if empty {
+        watch_enter(root)
         spin_lock(guard(ctx))
         dlist_push(list, at, 8)
         own.expected = 0
@@ -459,6 +475,7 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
             rt.store64(cell + rt.offset_of(Cell, parked), 0)
             unlock(root + rt.offset_of(DirectContext, providers_lock))
         }
+        watch_exit(root)
     }
     unlock(idle_lock(root))
     rt.atomic_load64(word, Acquire) == 2
@@ -477,13 +494,30 @@ fn watched(root: u64) -> u64 noalloc {
     // @live-end
 }
 
-// Only a simulation, a supplied cell or its hand reads the count, so a run
-// without one leaves its shared line alone. This comes before the cell's handle
-// is returned: a unit that still sees zero cannot have touched the cell, and is
-// busy, so no quiet answer is given until it sleeps.
+// Bit 63 marks permanent watching (simulation runs). The low 63 bits reference-count
+// active scoped waiters (`park_idling`, virtual wall sleeps, virtual stop waits).
 @private_kernel
 fn watch_activity(ctx: u64) noalloc {
-    rt.atomic_store64(watched(rt.borrow(DirectContext, ctx).root), 1, Release)
+    let old = rt.atomic_fetch_or64(
+        watched(rt.borrow(DirectContext, ctx).root),
+        0x8000000000000000,
+        Release,
+    )
+}
+
+@private_kernel
+fn watch_enter(root: u64) noalloc {
+    let old = rt.atomic_fetch_add64(watched(root), 1, SeqCst)
+}
+
+@private_kernel
+fn watch_exit(root: u64) noalloc {
+    let old = rt.atomic_fetch_sub64(watched(root), 1, Release)
+}
+
+@private_kernel
+fn force_progress(ctx: u64) noalloc {
+    let old = rt.atomic_fetch_add64(activity(ctx), 1, SeqCst)
 }
 
 @private_kernel
@@ -507,7 +541,6 @@ fn complete_task(t: u64) noalloc {
         cx.root_payer = 0
         settle(payer, 0, true)
     }
-    lock(idle_lock(root))
     lock(task_lock(root))
     progress(ctx)
     // @observe scan_begin(root)
@@ -522,11 +555,15 @@ fn complete_task(t: u64) noalloc {
     rt.atomic_store64(t + rt.offset_of(DirectTask, completion_state), 1, Release)
     // @observe trace_joined(root, ctx)
     // @observe scan_end(root)
+    let busy = rt.atomic_load64(busy_word(root), Acquire)
     unlock(task_lock(root))
-    if has_idling(root) {
-        owed = owed | wake_idling(root, ctx)
+    if busy == 1 || busy == ctx {
+        lock(idle_lock(root))
+        if has_idling(root) {
+            owed = owed | wake_idling(root, ctx)
+        }
+        unlock(idle_lock(root))
     }
-    unlock(idle_lock(root))
     if owed != 0 {
         notify_pool(owed)
     }

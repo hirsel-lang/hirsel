@@ -518,3 +518,200 @@ fn single_task_unit_virtual_clock_quiescence(tasks: Tasks) waits {
     result.unwrap(channel.send(stop, ()))
     result.unwrap(task.join(take driver))
 }
+
+fn leaf_value(v: u64) -> u64 {
+    v * 3u64 + 1u64
+}
+
+fn fast_path_worker(tasks: Tasks, base: u64, count: u64) -> u64 waits {
+    let mut sum = 0u64
+    for i in 0u64 .. count {
+        let h = task.spawn(tasks, bytes 65536, base + i, leaf_value)
+        sum += result.unwrap(task.join(take h))
+        let mut c = task.spawn(tasks, bytes 65536, base + i, leaf_value)
+        task.cancel(mut c)
+        let _ = task.join(take c)
+    }
+    sum
+}
+
+fn short_sleep_unit(c: Clock, at: u64, v: u64) -> u64 waits {
+    host.sleep_until(c, at)
+    v
+}
+
+fn idle_churn_worker(tasks: Tasks, c: Clock, worker: u64, rounds: u64) -> u64 waits {
+    let mut sum = 0u64
+    for r in 1u64 ..= rounds {
+        let mut batch = result.unwrap(task.set::[u64](4))
+        let u1 = task.spawn_unit(
+            tasks,
+            bytes 65536,
+            c,
+            r * 10u64 + worker,
+            worker + r,
+            short_sleep_unit,
+        )
+        let u2 = task.spawn_unit(tasks, bytes 65536, worker * 100u64 + r, leaf_value)
+        let l1 = task.spawn(tasks, bytes 65536, worker * 100u64 + r, leaf_value)
+        let mut doomed = task.spawn_unit(
+            tasks,
+            bytes 65536,
+            c,
+            r * 10u64 + 5000u64 + worker,
+            999u64,
+            short_sleep_unit,
+        )
+        let _ = task.add(mut batch, take u1)
+        let _ = task.add(mut batch, take u2)
+        let _ = task.add(mut batch, take l1)
+        task.cancel(mut doomed)
+        let _ = task.join(take doomed)
+        for _ in 0u64 .. 3u64 {
+            match task.next(mut batch, Never) {
+                Done(_, Ok(v)) => {
+                    sum += v
+                },
+                _ => fail("churn child failed"),
+            }
+        }
+    }
+    sum
+}
+
+// Stresses `complete_task` and `unregister_task` global `idle_lock` elision both
+// with `!has_idling` (fast-path fanout) and under heavy concurrent `park_idling` /
+// `recheck_idling` / `wake_idling` churn (including cancelling and restarting an
+// active `clock.idle` driver mid-flight).
+@test
+fn complete_unregister_idle_lock_elision_stress(tasks: Tasks) waits {
+    let workers = 4u64
+    let count = 20u64
+    let mut fast = result.unwrap(task.set::[u64](workers))
+    let mut expected_fast = 0u64
+    for w in 0u64 .. workers {
+        let base = w * 100u64
+        let h = task.spawn_unit(tasks, bytes 262144, tasks, base, count, fast_path_worker)
+        let _ = task.add(mut fast, take h)
+        for i in 0u64 .. count {
+            expected_fast += (base + i) * 3u64 + 1u64
+        }
+    }
+    let mut got_fast = 0u64
+    for _ in 0u64 .. workers {
+        match task.next(mut fast, Never) {
+            Done(_, Ok(v)) => {
+                got_fast += v
+            },
+            _ => fail("fast worker failed"),
+        }
+    }
+    assert(got_fast == expected_fast)
+
+    let (ca, ha) = provide.clock(0, 0)
+    let (cb, hb) = provide.clock(0, 0)
+    let (stop_a, stopping_a): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (stop_b, stopping_b): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let driver_a = task.spawn(tasks, bytes 65536, take ha, take stopping_a, idle_driver)
+    let mut driver_b = task.spawn(tasks, bytes 65536, take hb, take stopping_b, idle_driver)
+    let rounds = 16u64
+    let mut churn = result.unwrap(task.set::[u64](3))
+    let mut expected_churn = 0u64
+    for w in 0u64 .. 3u64 {
+        let h = task.spawn_unit(tasks, bytes 524288, tasks, ca, w, rounds, idle_churn_worker)
+        let _ = task.add(mut churn, take h)
+        for r in 1u64 ..= rounds {
+            expected_churn += (w + r) + 2u64 * ((w * 100u64 + r) * 3u64 + 1u64)
+        }
+    }
+    host.sleep_until(ca, 50u64)
+    task.cancel(mut driver_b)
+    let _ = task.join(take driver_b)
+    let _ = cb
+    let _ = stop_b
+    let mut got_churn = 0u64
+    for _ in 0u64 .. 3u64 {
+        match task.next(mut churn, Never) {
+            Done(_, Ok(v)) => {
+                got_churn += v
+            },
+            _ => fail("churn worker failed"),
+        }
+    }
+    assert(got_churn == expected_churn)
+    result.unwrap(channel.send(stop_a, ()))
+    result.unwrap(task.join(take driver_a))
+}
+
+fn multi_step_sleeper(c: Clock, take tx: Sender[u64]) -> u64 waits {
+    host.sleep_until(c, 10u64)
+    result.unwrap(channel.send(tx, 1u64))
+    host.sleep_until(c, 20u64)
+    result.unwrap(channel.send(tx, 2u64))
+    host.sleep_until(c, 30u64)
+    3u64
+}
+
+fn wall_sleep_unit(c: Clock, at: u64) -> u64 waits {
+    host.sleep_until_wall(c, at)
+    host.wall_ms(c)
+}
+
+fn process_stop_unit(take p: Process) -> u64 waits {
+    host.stopped(p)
+    1u64
+}
+
+// Verifies scoped `watched` refcounting and unconditional wakeups across:
+// 1. `clock.idle` before any `provide.dir` server exists (`rs.asked` zero sentinel)
+//    followed by a server + multi-step sleeper whose progress keeps the server alive
+//    until all sleepers finish and then quiesces cleanly.
+// 2. Cross-unit virtual `host.sleep_until_wall` + `clock.set_wall` (`force_progress`).
+// 3. Cross-unit `provide.process()` `host.stopped` + `process.trigger` and cancel.
+@test
+fn watched_scope_lifecycle_and_wall_clock_laws(tasks: Tasks) waits {
+    let (c, h) = provide.clock(0, 0)
+    let mut hand = take h
+    assert(clock.idle(mut hand) == None)
+
+    let (_d, s) = provide.dir(bytes 64)
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(4u64)
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let server = task.spawn(tasks, bytes 65536, take s, idle_server)
+    let sleeper = task.spawn(tasks, bytes 65536, c, take tx, multi_step_sleeper)
+    let driver = task.spawn(tasks, bytes 65536, take hand, take stopping, idle_driver)
+    assert(result.unwrap(channel.receive(rx)) == 1u64)
+    assert(result.unwrap(channel.receive(rx)) == 2u64)
+    assert(result.unwrap(task.join(take sleeper)) == 3u64)
+    assert(result.unwrap(task.join(take server)))
+    result.unwrap(channel.send(stop, ()))
+    result.unwrap(task.join(take driver))
+
+    let (wc, wh) = provide.clock(0, 0)
+    let mut whand = take wh
+    for r in 1u64 ..= 16u64 {
+        let target = r * 25u64
+        if r % 2u64 == 0u64 {
+            clock.set_wall(mut whand, target)
+            let u = task.spawn_unit(tasks, bytes 65536, wc, target, wall_sleep_unit)
+            assert(result.unwrap(task.join(take u)) == target)
+        } else {
+            let u = task.spawn_unit(tasks, bytes 65536, wc, target, wall_sleep_unit)
+            clock.set_wall(mut whand, target)
+            assert(result.unwrap(task.join(take u)) == target)
+        }
+    }
+
+    for r in 0u64 .. 16u64 {
+        let (p, t) = provide.process()
+        let mut trigger = take t
+        let mut u = task.spawn_unit(tasks, bytes 65536, p, process_stop_unit)
+        if r % 4u64 == 3u64 {
+            task.cancel(mut u)
+            let _ = task.join(take u)
+        } else {
+            process.trigger(mut trigger)
+            assert(result.unwrap(task.join(take u)) == 1u64)
+        }
+    }
+}
