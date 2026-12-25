@@ -4,7 +4,7 @@ Build from the repository root with the native runtime compiler.
 
 ```sh
 compiler/rt-build --runtime-build --target=darwin-arm64 --emit=archive \
-    runtime/hirsel-rt-host-darwin >libhirsel_rt_darwin_arm64.a
+    runtime/hirsel-rt-host-darwin/native >libhirsel_rt_darwin_arm64.a
 ```
 
 The [format test](../../compiler/hirsel-runtime-build/tests/darwin.sh)

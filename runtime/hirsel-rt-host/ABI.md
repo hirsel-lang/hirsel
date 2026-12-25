@@ -1,8 +1,9 @@
 # Host interface for Direct
 
-`hirsel.ai/rt_host@1` is an authority-free policy library. The separate
-`native/linux_amd64.hirsel` translation unit implements the Linux operations
-below for the trusted runtime. Neither imports foreign symbols. The ordinary
+`hirsel.ai/rt_host@1` is an authority-free policy library. The files in
+`native/` implement the Linux operations below without foreign imports.
+Direct shares `native/linux_amd64.hirsel` and uses `direct/clock.hirsel` for
+libc vDSO resolution in place of the bare `native/clock.hirsel` syscall. The ordinary
 checker excludes private kernels by design. The bare compiler accepts word
 operations and cannot yet lower the package's maps, lists, sums or SHA-256
 dependency. Linking both into the launcher requires that compiler support.
@@ -12,7 +13,7 @@ dependency. Linking both into the launcher requires that compiler support.
 Run from this directory with the compiler's `hirsel-runtime-build` executable.
 
 ```sh
-"$RT_BUILD" --runtime-build --emit=archive <native/linux_amd64.hirsel >host.a
+"$RT_BUILD" --runtime-build --emit=archive native >host.a
 ```
 
 From the repository root, run the [native test driver](../hirsel-native-tests/README.md)
@@ -42,7 +43,7 @@ words. Negative errno must be handled before narrowing any result.
 | --- | --- |
 | pair(out), peer(fd,buf), orders(buf), close(fd) | Pair writes two i32 CLOEXEC nonblocking endpoints. Peer requires a connected Unix stream and writes pid, uid, gid as three 32-bit words in 16 bytes. Orders probes fd 3 and sets CLOEXEC. Check credentials before admission. |
 | message(buf,data,n), send(fd,data,n,fds,count,buf), receive(fd,data,n,buf) | Message initializes 160 bytes, void. Send borrows count i32 fds and 160 scratch bytes. Receive requires 224 bytes and positive n. Read u32 msg_flags at 48, u64 fd count at 152 and owned i32 fds at 160. Check flags even on a short read. |
-| epoll(), ctl(ep,op,fd,flags,token,buf), wait(ep,events,count,timespec) | ctl uses native ADD=1, DEL=2, MOD=3 and the reactor interest bits. Supply 16 scratch bytes per event on arm64 and 12 on x86-64, including for ctl. After wait each packed event occupies 12 bytes with normalized flags at 0 and token at 4. A null timespec waits indefinitely. On ENOSYS, epoll_pwait rounds up to milliseconds and refuses intervals above INT_MAX milliseconds. |
+| epoll(), ctl(ep,op,fd,flags,token,buf), wait(ep,events,count,timespec) | ctl uses native ADD=1, DEL=2, MOD=3 and the reactor interest bits. Bits 64 and 128 request EPOLLONESHOT and EPOLLET. Supply 16 scratch bytes per event on arm64 and 12 on x86-64, including for ctl. After wait each packed event occupies 12 bytes with normalized flags at 0 and token at 4. A null timespec waits indefinitely. On ENOSYS, epoll_pwait rounds up to milliseconds and refuses intervals above INT_MAX milliseconds. |
 | memfd(name), seal(fd), sync(fd), publish(dir,temp,name) | Seal returns the observed bit mask after fchmod and F_ADD_SEALS. Publish performs only the exclusive rename. Call sync at each policy step. |
 | beneath(dir,name,flags,mode,links,buf), events(fd,out,room) | 24-byte open_how, links=0 refuses symlinks. Events is pread at offset zero. Refuse a full buffer until the complete record is known. |
 | ids(out), clock(which,out) | IDs writes two u32 words, effective uid and gid, void. Clock writes a 16-byte kernel timespec. |

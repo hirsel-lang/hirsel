@@ -17,7 +17,7 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
     let slot = rt.borrow_mut(ReactorSlot, s)
     let fd = slot.fd
     let interest = hirsel_core_reactor_interest(s)
-    let rc = if rr.backend == 1 {
+    let rc = if rr.backend == 1 && rr.shared_selector == 0 {
         let flags = if interest == 1 {
             0x2001
         } else {
@@ -25,19 +25,20 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
         }
         hirsel_core_reactor_sqe(r, 6, fd, 0, 0, 0, flags, slot.id, 0, 0, 0)
     } else {
+        // An event disarms a descriptor but leaves it registered, so the next watch
+        // only changes it. The kernel forgets a descriptor when it is closed. A new
+        // one with the same number is therefore not found, and is added, even while a
+        // watch on the closed one is still armed here.
         let old = hirsel_core_reactor_mask(r, fd)
-        c.hirsel_core_host_ctl(
-            rr.queue,
-            if old == 0 {
-                1
-            } else {
-                3
-            },
-            fd,
-            old | interest,
-            slot.id,
-            r + rt.offset_of(Reactor, ctl_scratch),
-        )
+        let ep = rr.queue
+        let mask = old | interest | 64
+        let scratch = r + rt.offset_of(Reactor, ctl_scratch)
+        let changed = c.hirsel_core_host_ctl(ep, 3, fd, mask, slot.id, scratch)
+        if changed == 0 - 2 {
+            c.hirsel_core_host_ctl(ep, 1, fd, mask, slot.id, scratch)
+        } else {
+            changed
+        }
     }
     if rc == 0 {
         slot.state = 1
@@ -45,24 +46,13 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
     rc
 }
 
-// A descriptor's registration carries the ID of one live waiter. IDs do not
-// repeat in practice, so an event from an earlier use of the number finds no owner.
-@private_kernel
-fn reactor_watcher(r: u64, fd: u64) -> u64 noalloc {
-    let mut s = watch_fd(r, fd, 0)
-    while s != 0 && rt.borrow(ReactorSlot, s).state != 1 {
-        s = watch_fd(r, fd, s)
-    }
-    if s == 0 {
-        0
-    } else {
-        rt.borrow(ReactorSlot, s).id
-    }
-}
-
 @private_kernel
 pub fn hirsel_core_reactor_refresh(r: u64, fd: u64) -> u64 noalloc {
     let mask = hirsel_core_reactor_mask(r, fd)
+    let mut owner = watch_fd(r, fd, 0)
+    while owner != 0 && rt.borrow(ReactorSlot, owner).state != 1 {
+        owner = watch_fd(r, fd, owner)
+    }
     c.hirsel_core_host_ctl(
         rt.borrow(Reactor, r).queue,
         if mask == 0 {
@@ -71,8 +61,12 @@ pub fn hirsel_core_reactor_refresh(r: u64, fd: u64) -> u64 noalloc {
             3
         },
         fd,
-        mask,
-        reactor_watcher(r, fd),
+        mask | 64,
+        if owner == 0 {
+            0
+        } else {
+            rt.borrow(ReactorSlot, owner).id
+        },
         r + rt.offset_of(Reactor, ctl_scratch),
     )
 }
@@ -81,53 +75,70 @@ pub fn hirsel_core_reactor_refresh(r: u64, fd: u64) -> u64 noalloc {
 pub fn hirsel_core_reactor_epoll(r: u64, block: u64) -> u64 noalloc {
     let rr = rt.borrow(Reactor, r)
     let cap = rr.capacity
+    let limit = if cap < 64 {
+        cap + 1
+    } else {
+        64
+    }
     let events = r + bytes[Reactor] + cap * 160
     let timeout = r + rt.offset_of(Reactor, wait_timeout)
     rt.zero(timeout, 16)
     let n = c.hirsel_core_host_wait(
         rr.queue,
         events,
-        cap + 1,
+        limit,
         if block == 0 {
             timeout
         } else {
             0
         },
     )
-    let mut rc = 0
-    if n > cap + 1 {
-        if n != (0 - 4) {
-            rc = n
-        }
+    if n == (0 - 4) {
+        0
+    } else if n > limit {
+        n
     } else {
-        let mut i = 0
-        while i < n {
-            let p = events + 12 * i
-            let key = rt.load64(p + 4)
-            let flags = rt.load32(p)
-            if key == 0 {
+        reactor_events(r, events, n)
+    }
+}
+
+// The rows can come from a wait outside the reactor's lock. A watch that ended
+// meanwhile has a stale key, and one that began has armed its descriptor again.
+@private_kernel
+fn reactor_events(r: u64, events: u64, n: u64) -> u64 noalloc {
+    let rr = rt.borrow(Reactor, r)
+    let mut rc = 0
+    let mut i = 0
+    while i < n {
+        let p = events + 12 * i
+        let key = rt.load64(p + 4)
+        let flags = rt.load32(p)
+        if key == 0 {
+            if rr.backend != 1 {
                 rc = hirsel_core_reactor_expire(r)
-            } else {
-                let owner = reactor_slot_for(r, key)
-                if owner != 0 && rt.borrow(ReactorSlot, owner).state == 1 {
-                    let fd = rt.borrow(ReactorSlot, owner).fd
-                    let mut s = watch_fd(r, fd, 0)
-                    while s != 0 {
-                        let mask = hirsel_core_reactor_interest(s)
-                        if rt.borrow(ReactorSlot, s).state == 1
-                            && (flags & (mask | 24 | (mask << 2))) != 0 {
-                            hirsel_core_reactor_ready(r, s, flags)
-                        }
-                        s = watch_fd(r, fd, s)
+            }
+        } else {
+            let owner = reactor_slot_for(r, key)
+            if owner != 0 && rt.borrow(ReactorSlot, owner).state == 1 {
+                let fd = rt.borrow(ReactorSlot, owner).fd
+                let mut s = watch_fd(r, fd, 0)
+                while s != 0 {
+                    let mask = hirsel_core_reactor_interest(s)
+                    if rt.borrow(ReactorSlot, s).state == 1
+                        && (flags & (mask | 24 | (mask << 2))) != 0 {
+                        hirsel_core_reactor_ready(r, s, flags)
                     }
+                    s = watch_fd(r, fd, s)
+                }
+                if hirsel_core_reactor_mask(r, fd) != 0 {
                     rc = hirsel_core_reactor_refresh(r, fd)
                 }
             }
-            if rc != 0 {
-                i = n
-            }
-            i = i + 1
         }
+        if rc != 0 {
+            i = n
+        }
+        i = i + 1
     }
     rc
 }
@@ -150,7 +161,7 @@ pub fn hirsel_core_reactor_bytes(n: u64) -> u64 noalloc {
     } else if n > 2097152 {
         0
     } else {
-        bytes[Reactor] + 160 * n + 2064 + (12 + 4 * rt.linux_arm64()) * (n + 1)
+        bytes[Reactor] + 160 * n + 64 * 16
     }
 }
 
@@ -187,7 +198,7 @@ pub fn hirsel_core_reactor_plan(
                         c.hirsel_core_host_ring_init(r, depth)
                     }
                     if rc == 0 {
-                        rc = hirsel_core_reactor_probe(r, r + bytes[Reactor] + 160 * n)
+                        rc = hirsel_core_reactor_probe(r, rt.stack_alloc(2064, 8))
                         if rc != 0 {
                             let cleanup = c.hirsel_core_host_ring_destroy(r)
                         }
