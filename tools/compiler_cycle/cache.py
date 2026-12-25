@@ -527,6 +527,8 @@ KIT_PROGRAMS = "toolchain/libexec/hirsel"
 STAGE_PROGRAMS = frozenset(("dev-control", "hirsel-check-library", "hirsel-check-library.toolchain",
                             "hirsel-evaluate-guest", "hirsel-read-source", "place-starter", "remote-client",
                             "secret-tool"))
+# Stage helpers present in every seed and compiler kit across Linux and Darwin.
+REQUIRED_STAGE_PROGRAMS = frozenset(("dev-control", "place-starter", "secret-tool"))
 PROGRAM_LIST = "programs.json"
 
 
@@ -557,11 +559,28 @@ def _program_builder(cli: Path, top: Path, root: Path, scratch: Path) -> Path:
     return scratch / "builder"
 
 
-def _each_program(cli: Path, names: tuple[str, ...], root: Path) -> list[str]:
-    """`names` with `dev` replaced by the programs that `hirsel dev` starts, each program once."""
+def target_programs(product_data: dict, target: str) -> list[str]:
+    """The authoritative CLI programs for `target` (kit target or host triple) from product.hdata."""
+    if target in ("darwin-arm64", "aarch64-apple-darwin"):
+        os_key = "darwin"
+    elif target in ("linux-x86_64", "linux-arm64", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+        os_key = "linux"
+    else:
+        raise Refused(f"unknown program target {target}")
+    return list(product_data["programs"][os_key])
+
+
+def _each_program(cli: Path, names: tuple[str, ...], target: str, root: Path) -> list[str]:
+    """`names` with `dev` and `seed`/`release` expanded from product.hdata, each program once."""
     each = []
+    loaded = None
     for name in names:
-        each += product(root / "tools/toolchain-dist/product.hdata", cli)["programs"]["dev"] if name == "dev" else [name]
+        if name in ("dev", "seed", "release"):
+            if loaded is None:
+                loaded = product(root / "tools/toolchain-dist/product.hdata", cli)
+            each += loaded["programs"]["dev"] if name == "dev" else target_programs(loaded, target)
+        else:
+            each.append(name)
     return list(dict.fromkeys(each))
 
 
@@ -586,7 +605,7 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
         # A CLI refuses to start a program file that has a second hard link, so these are copies.
         shutil.copytree(kit, run / "kit", symlinks=True)
         cli = run / "kit/hirsel"
-        names = _each_program(cli, names, root)
+        names = _each_program(cli, names, target, root)
         (run / "scratch").mkdir()
         builder = _program_builder(cli, top, root, run / "scratch")
 
@@ -686,20 +705,41 @@ def _publish_program(cli: Path, image: Path, name: str, row: dict, commit: str, 
     return sent.stderr.strip() or None if sent.returncode else None
 
 
-def check_programs(images: Path, kit: Path, expected: Iterable[str]) -> None:
-    """Refuse `kit` unless its finished CLI is stamped with exactly the programs `expected` and it holds those bytes."""
+def check_programs(images: Path, kit: Path, expected: Iterable[str], *, require_stage: Iterable[str] = ()) -> None:
+    """Refuse `kit` unless its finished CLI is stamped with exactly the programs `expected`, it holds those
+    executable bytes, and every required stage helper in `require_stage` is present and executable."""
+    expected_set = set(expected)
+    held_dir = kit / KIT_PROGRAMS
+    if held_dir.is_symlink() or not held_dir.is_dir():
+        raise Refused(f"{kit}: missing {KIT_PROGRAMS} directory")
     proc = subprocess.run([images.resolve(), "programs"], cwd=kit, capture_output=True, text=True)
     if proc.returncode:
         raise Refused(f"cannot read the programs of {kit / 'hirsel'}: {proc.stderr.strip()}")
     stamped = {name: digest for digest, name in (line.split("  ") for line in proc.stdout.splitlines())}
-    held = {path.name for path in (kit / KIT_PROGRAMS).iterdir()} - STAGE_PROGRAMS
+    held = {path.name for path in held_dir.iterdir()} - STAGE_PROGRAMS
     for where, names in (("its hirsel is stamped with", set(stamped)), (f"{KIT_PROGRAMS} holds", held)):
-        if names != set(expected):
+        if names != expected_set:
+            missing = sorted(expected_set - names)
+            extra = sorted(names - expected_set)
+            parts = []
+            if missing:
+                parts.append(f"missing {', '.join(missing)}")
+            if extra:
+                parts.append(f"unexpected {', '.join(extra)}")
             raise Refused(f"{kit}: {where} {', '.join(sorted(names)) or 'no programs'}, "
-                          f"not {', '.join(sorted(expected)) or 'none'}")
-    for name, digest in stamped.items():
-        if sha256_bytes(_read_regular_nofollow(kit / KIT_PROGRAMS / name)) != digest:
+                          f"not {', '.join(sorted(expected_set)) or 'none'} ({'; '.join(parts)})")
+    for name, digest in sorted(stamped.items()):
+        path = held_dir / name
+        data = _read_regular_nofollow(path)
+        if not (os.lstat(path).st_mode & 0o100):
+            raise Refused(f"{kit}: {KIT_PROGRAMS}/{name} is not executable")
+        if sha256_bytes(data) != digest:
             raise Refused(f"{kit}: {name} is not the program its hirsel is stamped with")
+    for name in sorted(set(require_stage)):
+        path = held_dir / name
+        _read_regular_nofollow(path)
+        if not (os.lstat(path).st_mode & 0o100):
+            raise Refused(f"{kit}: required stage helper {KIT_PROGRAMS}/{name} is not executable")
 
 
 def add_programs(kit: Path, programs: Path, *, images: Path | None = None, fetched: bool = False) -> Path:

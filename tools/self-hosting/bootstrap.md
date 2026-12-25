@@ -130,8 +130,9 @@ tools/compiler-cycle add-programs KIT PROGRAMS
 
 `programs` builds for `TARGET`, which is `linux-x86_64`, `linux-arm64` or `darwin-arm64`, with a
 kit that runs on this machine. For another target it needs Linux x86-64 and that target's Tasks shell in
-`toolchain/targets` of `KIT`. It never fetches. Here and in `kit`, the name `dev` stands for all
-the programs that serving a Place with `hirsel dev` and calling it starts. `add-programs`
+`toolchain/targets` of `KIT`. It never fetches. Here and in `kit`, `dev` stands for all
+the programs that serving a Place with `hirsel dev` and calling it starts, and `seed` (or `release`)
+stands for every target program declared in `tools/toolchain-dist/product.hdata`. `add-programs`
 installs what `programs` left in
 `PROGRAMS`, stamps the table and renews the digest in `record.json`. It refuses programs of
 another compiler, fetched ones, and a kit that already has some.

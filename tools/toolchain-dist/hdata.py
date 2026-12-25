@@ -26,8 +26,10 @@ def compiler():
 _workspace_lock = Lock()
 _policy_lock = Lock()
 _verifier_lock = Lock()
+_images_lock = Lock()
 _policies = {}
 _verifier = None
+_images = None
 
 
 @lru_cache(maxsize=1)
@@ -84,6 +86,26 @@ def verifier():
         finally:
             staged.unlink(missing_ok=True)
         _verifier = target
+        return target
+
+
+def images():
+    global _images
+    with _images_lock:
+        if _images is not None:
+            return _images
+        work = Path(workspace().name)
+        target = work / 'release-images'
+        staged = work / f'.release-images.{os.getpid()}'
+        try:
+            subprocess.run([compiler(), 'build', 'toolchain-dist/images', '--frozen', '--grant', 'Stdout',
+                            '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.', '--no-debug-bundle',
+                            '-o', staged.name],
+                           cwd=work, stdout=sys.stderr, check=True)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+        _images = target
         return target
 
 

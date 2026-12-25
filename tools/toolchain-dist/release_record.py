@@ -77,13 +77,35 @@ def archive_notices(commit):
     return result
 
 
-def check_notices(path, notices, *, seed=False):
+def check_archive_executables(path, required_executables):
+    expected = set(required_executables)
+    if not expected:
+        return
     seen = set()
+    with tarfile.open(path, 'r|gz') as archive:
+        for member in archive:
+            name = member.name.removeprefix('./')
+            if name in expected:
+                check(member.isreg() and (member.mode & 0o100) != 0,
+                      f"required executable {name} must be an executable regular file in archive")
+                seen.add(name)
+    check(seen == expected,
+          f"archive missing required executables: {', '.join(sorted(expected - seen))}")
+
+
+def check_notices(path, notices, *, seed=False, required_executables=()):
+    seen = set()
+    expected_execs = set(required_executables)
+    seen_execs = set()
     with tarfile.open(path, 'r|gz') as archive:
         for member in archive:
             name = member.name.removeprefix('./')
             check(member.offset_data + member.size <= MAX_HOST_EXPANDED_BYTES, "oversized archive")
             check(not seed or member.isdir() or member.isreg(), f"unexpected native seed member: {name}")
+            if name in expected_execs:
+                check(member.isreg() and (member.mode & 0o100) != 0,
+                      f"required executable {name} must be an executable regular file in archive")
+                seen_execs.add(name)
             if name in notices:
                 check(name not in seen and member.isreg() and member.size == len(notices[name])
                       and archive.extractfile(member).read() == notices[name], f"invalid notice {name}")
@@ -93,6 +115,8 @@ def check_notices(path, notices, *, seed=False):
             else:
                 check('..' not in Path(name).parts and not name.startswith('/'), f"unsafe member {name}")
     check(seen == notices.keys(), f"missing notices: {sorted(notices.keys() - seen)}")
+    check(seen_execs == expected_execs,
+          f"archive missing required executables: {', '.join(sorted(expected_execs - seen_execs))}")
 
 
 def git_material(commit):

@@ -577,6 +577,30 @@ def archive(op, args):
     elif op == 'docs':
         pack['verify_docs_sidecar'](prefix, json.loads(args[0]), args[1], require_signed=True,
                                     verifier=Path(args[2]) if len(args) > 2 else None)
+    elif op == 'seed-programs':
+        from tools.compiler_cycle import cache
+        product = hdata.release_product()
+        target, kit_target = args
+        return {
+            'cli': hdata.cli_programs(product, target),
+            'seed': cache._each_program(hdata.compiler(), ('seed',), kit_target, hdata.ROOT),
+        }
+    elif op == 'stamp-programs':
+        from tools.compiler_cycle import cache
+        images = Path(os.environ['FIXTURE_IMAGES'])
+        cache.stamp(images, Path(args[0]), 'stamp-programs', *args[1:])
+    elif op == 'seed':
+        target, commit, stage, out = args
+        images = Path(os.environ['FIXTURE_IMAGES'])
+        pack['pack_bootstrap'].__globals__['archive_notices'] = lambda _: {
+            'LICENSE': b'Permission', 'licenses/NOTICES.md': b'Attribution'}
+        pack['pack_bootstrap']('seed', target, commit, Path(stage), Path(out), images=images)
+    elif op == 'verify-stage':
+        from tools.compiler_cycle import cache
+        target, stage = args
+        images = Path(os.environ['FIXTURE_IMAGES'])
+        return list(pack['verify_stage_programs'](Path(stage), target, images=images,
+                                                  require_stage=cache.REQUIRED_STAGE_PROGRAMS))
     else:
         raise ValueError(op)
 
@@ -597,6 +621,9 @@ if __name__ == '__main__':
         hdata.policy = lambda _: Path(policy)
     if verifier := os.environ.get("FIXTURE_VERIFY"):
         hdata.verifier = lambda: Path(verifier)
+    if fixture_images := os.environ.get("FIXTURE_IMAGES"):
+        hdata.images = lambda: Path(fixture_images)
+    from tools.compiler_cycle.errors import Refused
     try:
         if len(sys.argv) == 1 or sys.argv[1].startswith('--'):
             sys.exit(run_driver())
@@ -609,5 +636,5 @@ if __name__ == '__main__':
             print(json.dumps(result, separators=(',', ':')))
     except KeyboardInterrupt:
         sys.exit(130)
-    except (ValueError, subprocess.CalledProcessError) as error:
+    except (ValueError, Refused, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

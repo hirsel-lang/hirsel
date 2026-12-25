@@ -15,14 +15,22 @@ import tarfile
 import tempfile
 import zlib
 
-from hdata import ROOT, emulator, host_target, inventory_at, query, release_product
+from hdata import (ROOT, cli_programs, emulator, host_target, images as release_images, inventory_at,
+                   query, release_product)
 from release_queue import sync_directory, write_json
 from release_record import (MAX_HOST_ARCHIVE_BYTES, MAX_HOST_EXPANDED_BYTES, HOST_INVENTORY,
-                            archive_notices, check, check_notices, sha)
+                            archive_notices, check, check_archive_executables, check_notices, sha)
+from tools.compiler_cycle.cache import KIT_PROGRAMS, REQUIRED_STAGE_PROGRAMS, check_programs
+from tools.compiler_cycle.errors import Refused
 
 ASSET = 'hirsel-{tag}-{target}.tar.gz'
 FIXTURE_ASSET = 'hirsel-fixtures-{tag}-{target}.tar.gz'
 END = bytes(1024)
+KIT_HOST_TARGETS = {
+    'linux-x86_64': 'x86_64-unknown-linux-gnu',
+    'linux-arm64': 'aarch64-unknown-linux-gnu',
+    'darwin-arm64': 'aarch64-apple-darwin',
+}
 
 
 def final_chunks(stream, *, last=True):
@@ -191,10 +199,20 @@ def stage_notices(directory, notices):
         path.chmod(0o400)
 
 
-def pack_bootstrap(kind, target, commit, stage, output):
+def verify_stage_programs(stage, target, *, product=None, images=None, require_stage=()):
+    """Verify `stage` carries and stamps every required toolchain/libexec/hirsel/* program from product.hdata."""
+    data = product or release_product()
+    expected = cli_programs(data, target)
+    check(bool(expected), f'{target}: product.hdata declares no CLI programs')
+    check_programs(images or release_images(), stage, expected, require_stage=require_stage)
+    return tuple(f'{KIT_PROGRAMS}/{name}' for name in (*sorted(set(require_stage)), *expected))
+
+
+def pack_bootstrap(kind, target, commit, stage, output, *, images=None):
     stage = stage.resolve()
     check(not output.resolve().is_relative_to(stage), 'output must be outside the stage')
     notices = archive_notices(commit)
+    required_executables = ()
     if kind == 'seed':
         members = ['hirsel', 'revision', 'core-packages', 'toolchain']
         if target == 'aarch64-apple-darwin':
@@ -203,8 +221,13 @@ def pack_bootstrap(kind, target, commit, stage, output):
         check((stage / 'hirsel').is_file() and os.access(stage / 'hirsel', os.X_OK), 'missing seed executable')
         for name in members[2:]:
             check((stage / name).is_dir(), f"missing seed directory {name}")
+        required_executables = verify_stage_programs(stage, target, images=images,
+                                                     require_stage=REQUIRED_STAGE_PROGRAMS)
     else:
         members = ['.']
+        if (stage / 'hirsel').exists():
+            required_executables = verify_stage_programs(stage, KIT_HOST_TARGETS[target], images=images,
+                                                         require_stage=REQUIRED_STAGE_PROGRAMS)
     env = dict(os.environ, LC_ALL='C')
     env.pop('TAR_OPTIONS', None)
     env.pop('GZIP', None)
@@ -226,7 +249,7 @@ def pack_bootstrap(kind, target, commit, stage, output):
             if tar.wait():
                 raise subprocess.CalledProcessError(tar.returncode, command)
         verify_archive_size(path, target)
-        check_notices(path, notices, seed=kind == 'seed')
+        check_notices(path, notices, seed=kind == 'seed', required_executables=required_executables)
         path.replace(output)
 
 
@@ -277,6 +300,8 @@ def main():
         parser.error('prefix must be built from this compiler commit with an unmodified compiler')
     if json.loads((prefix / HOST_INVENTORY).read_bytes()) != inventory_at(product, target, prefix):
         parser.error('prefix differs from its host inventory')
+    required_executables = verify_stage_programs(prefix, target, product=product,
+                                                 require_stage=REQUIRED_STAGE_PROGRAMS)
     installed = json.loads(subprocess.check_output([*emulator(target), prefix / 'hirsel', 'env', '--json']))['result']
     if installed['version'] != args.release.removeprefix('v') or installed['target'] != target:
         parser.error(f'{prefix}: expected release {args.release} on {target}')
@@ -308,7 +333,9 @@ def main():
             stage_notices(directory, notices)
             path = work / pattern.format(tag=args.release, target=target)
             pack_asset(directory, path, pattern, target, archive_cache=args.archive_cache)
-            if pattern == FIXTURE_ASSET:
+            if pattern == ASSET:
+                check_archive_executables(path, required_executables)
+            elif pattern == FIXTURE_ASSET:
                 check_notices(path, notices)
         for _, pattern in assets:
             name = pattern.format(tag=args.release, target=target)
@@ -318,5 +345,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, Refused, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(f'pack-release: {error}')

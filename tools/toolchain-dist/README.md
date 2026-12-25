@@ -360,9 +360,15 @@ texts from the named commit, including the native texts under
 On Linux, pack each staged seed generation with the same full source commit.
 Use `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` or
 `aarch64-apple-darwin` as the target. The stage must already contain
-`revision` with that commit and a newline. Compare the archives byte for byte.
+`revision` with that commit and a newline, and must have every required
+`toolchain/libexec/hirsel/*` program declared in `product.hdata` built locally
+and stamped into `hirsel` (`seed` expands that exact list per target).
+`pack-release seed` refuses any stage or archive missing or unstamped for any
+required program. Compare the archives byte for byte.
 
 ```sh
+tools/compiler-cycle programs "$kit" "$kit_target" "$programs" seed
+tools/compiler-cycle add-programs "$stage" "$programs"
 tools/toolchain-dist/pack-release seed "$target" "$commit" "$stage" "$archive"
 tools/toolchain-dist/pack-release check-notices "$commit" "$archive"
 ```

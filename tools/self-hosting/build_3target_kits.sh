@@ -143,7 +143,7 @@ for target in "${targets[@]}"; do
     if [[ $target == linux-* ]]; then
         for x in "$t"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     fi
-    python3 -B tools/toolchain-dist/pack-release kit "$target" "$(git rev-parse HEAD)" "$dest" "$out/hirsel-$target.tar.gz"
+    HIRSEL_BIN=$work/hirsel python3 -B tools/toolchain-dist/pack-release kit "$target" "$(git rev-parse HEAD)" "$dest" "$out/hirsel-$target.tar.gz"
 done
 # The kit manifest covers the three published kits.
 if [[ ${#targets[@]} == 3 ]]; then
