@@ -347,8 +347,11 @@ fn front_leg_write(
 ) -> bool {
     let made = match map.get(group.clients.connections, id) {
         Some(client) => match view client.relay {
-            PlaceClient(rel) => (rel.leg, write_parcel(rel.writes, take order_in)),
-            _ => return false,
+            Some(route) => match view route {
+                PlaceClient(rel) => (rel.leg, write_parcel(rel.writes, take order_in)),
+                _ => return false,
+            },
+            None => return false,
         },
         None => return false,
     }
@@ -362,8 +365,11 @@ fn front_leg_write(
 fn front_leg_read(mut group: FrontGroup, id: u64, take order_in: ClientReadOrder) -> bool {
     let made = match map.get(group.clients.connections, id) {
         Some(client) => match view client.relay {
-            PlaceClient(rel) => (rel.leg, read_parcel(rel.orders, take order_in)),
-            _ => return false,
+            Some(route) => match view route {
+                PlaceClient(rel) => (rel.leg, read_parcel(rel.orders, take order_in)),
+                _ => return false,
+            },
+            None => return false,
         },
         None => return false,
     }
@@ -404,11 +410,11 @@ fn front_shared_key(raw: u64) -> Option[FrontSharedKey] noalloc {
     }
 }
 
-type WriterSlot: key = WriterSlot(u64)
+type WriterSlot: key = NoWriterSlot | AtWriterSlot(u32)
 
-type WriteNodeIndex: key = WriteNodeIndex(u64)
+type WriteNodeIndex: key = NoWriteNode | AtWriteNode(u32)
 
-type ActiveWriterPosition: key = ActiveWriterPosition(u64)
+type ActiveWriterPosition: key = NoActiveWriter | AtActiveWriter(u32)
 
 const FRONT_EVENT_ROUND: u64 = 64u64
 
@@ -419,10 +425,7 @@ fn front_conn_write(mut group: FrontGroup, id: u64, take order_in: ClientWriteOr
     front_leg_write(mut group, id, DueLeg, take order_in)
 }
 
-type FrontClientRoute =
-    DirectClient
-    | EdgeClient(Box[FrontEdgeClient])
-    | PlaceClient(Box[FrontPlaceClient])
+type FrontClientRoute = EdgeClient(FrontEdgeClient) | PlaceClient(FrontPlaceClient)
 
 type FrontEdgeClient {
     away: Option[(LegId, Sender[FrontEvent])],
@@ -438,16 +441,25 @@ type FrontPlaceClient {
 type FrontConnection {
     session: Option[u64],
     outstanding: u64,
-    writer_slot: Option[WriterSlot],
-    relay: FrontClientRoute,
+    writer_slot: WriterSlot,
+    owed_chunk: Option[u32],
+    relay: Option[Box[FrontClientRoute]],
 }
 
 fn leased_front_connection(take lease: Option[EdgeLease]) -> FrontConnection {
     let relay = match take lease {
-        Some(take held) => EdgeClient(box.new(FrontEdgeClient(away: None, lease: Some(take held)))),
-        None => DirectClient,
+        Some(
+            take held,
+        ) => Some(box.new(EdgeClient(FrontEdgeClient(away: None, lease: Some(take held))))),
+        None => None,
     }
-    FrontConnection(session: None, outstanding: 0u64, writer_slot: None, relay: take relay)
+    FrontConnection(
+        session: None,
+        outstanding: 0u64,
+        writer_slot: NoWriterSlot,
+        owed_chunk: None,
+        relay: take relay,
+    )
 }
 
 fn relayed_front_connection(
@@ -459,22 +471,26 @@ fn relayed_front_connection(
     FrontConnection(
         session: Some(session),
         outstanding: 0u64,
-        writer_slot: None,
-        relay: PlaceClient(box
-            .new(FrontPlaceClient(leg, orders: take orders, writes: take writes))),
+        writer_slot: NoWriterSlot,
+        owed_chunk: None,
+        relay: Some(box
+            .new(PlaceClient(FrontPlaceClient(leg, orders: take orders, writes: take writes)))),
     )
 }
 
 fn front_conn_clear_away(mut client: FrontConnection) {
     let released = match client.relay {
-        EdgeClient(mut rel) => {
-            rel.away = None
-            option.is_none(rel.lease)
+        Some(mut route) => match route {
+            EdgeClient(mut rel) => {
+                rel.away = None
+                option.is_none(rel.lease)
+            },
+            _ => false,
         },
-        _ => false,
+        None => false,
     }
     if released {
-        client.relay = DirectClient
+        client.relay = None
     }
 }
 
@@ -761,8 +777,9 @@ fn start_front_client(
                 FrontConnection(
                     session: None,
                     outstanding: 0u64,
-                    writer_slot: Some(WriterSlot(slot)),
-                    relay: DirectClient,
+                    writer_slot: AtWriterSlot(int.truncate(slot)),
+                    owed_chunk: None,
+                    relay: None,
                 ),
             )
             h1_start_client(
@@ -802,7 +819,7 @@ fn start_front_client(
                 return true
             }
             let mut conn_row = leased_front_connection(take lease)
-            conn_row.writer_slot = Some(WriterSlot(slot))
+            conn_row.writer_slot = AtWriterSlot(int.truncate(slot))
             map.insert(mut group.clients.connections, id, take conn_row)
             h1_start_client(
                 mut group,
@@ -851,7 +868,8 @@ fn stop_front_client_notify(
     h1_remove_reader(mut group, id)
     front_local_dial_remove(mut group, id)
     let FrontConnection(session, writer_slot, relay: take relay, ..) = take held
-    if let Some(WriterSlot(slot)) = writer_slot {
+    if let AtWriterSlot(raw_slot) = writer_slot {
+        let slot: u64 = int.widen(raw_slot)
         if let Some(w) = view group.writers.h1_writers[slot] {
             if w.id == id {
                 front_writer_remove_slot(mut group, slot, notify_h2)
@@ -859,11 +877,11 @@ fn stop_front_client_notify(
         }
     }
     let (take writes, leg) = match take relay {
-        PlaceClient(take rel_box) => {
-            let FrontPlaceClient(writes: take w, leg: l, ..) = box.unbox(take rel_box)
-            (take w, Some(l))
+        Some(take route_box) => match box.unbox(take route_box) {
+            PlaceClient(FrontPlaceClient(writes: take w, leg: l, ..)) => (take w, Some(l)),
+            _ => (DirectWrite, None),
         },
-        _ => (DirectWrite, None),
+        None => (DirectWrite, None),
     }
     if let Some(ended) = leg {
         if notify_h2 {
@@ -903,7 +921,7 @@ fn stop_front_client_notify(
                 front_reply_finish(mut row, s, prof.REASON_ABANDONED)
             }
             front_set_deadline(mut group, s, mut row, None)
-            if let Some(key) = row.shared_key {
+            if let Some(key) = front_row_shared_key(row) {
                 if let Some(mut shared) = group.input.shared {
                     let _ = host.shared_remove(mut shared, front_key(key))
                 }
@@ -924,7 +942,7 @@ fn stop_front_client_notify(
                 FrontDismissed(_) => {
                     report = None
                 },
-                PlaceDismissed(Some(take known)) => {
+                PlaceDismissedWith(take known) => {
                     report = Some(Closed(s, take known))
                 },
                 _ => {},
@@ -1077,9 +1095,10 @@ fn forward_front_part(
         return false
     }
     client.outstanding -= count
+    let joined = front_backlog_join(mut group.flow.outbound, mut client.owed_chunk, session, data)
     map.insert(mut group.clients.connections, id, take client)
-    if let Some(joined) = front_backlog_join(mut group.flow.outbound, session, data) {
-        return joined
+    if let Some(done) = joined {
+        return done
     }
     let mut spans: List[(u64, u64)] = list.with_capacity(1u64)
     list.push(mut spans, (session, count))
@@ -1139,8 +1158,11 @@ fn front_guard_verdict(
     let leg = match front_connection_of(group, session) {
         Some(id) => match map.get(group.clients.connections, id) {
             Some(client) => match view client.relay {
-                PlaceClient(rel) => Some(rel.leg),
-                _ => None,
+                Some(route) => match view route {
+                    PlaceClient(rel) => Some(rel.leg),
+                    _ => None,
+                },
+                None => None,
             },
             None => None,
         },
@@ -1336,7 +1358,10 @@ fn front_leg_busy(group: FrontGroup, id: u64) -> Option[(LegId, FrontParcel)] {
     let Some(client) = map.get(group.clients.connections, id) else {
         return None
     }
-    let PlaceClient(rel) = view client.relay else {
+    let Some(route) = view client.relay else {
+        return None
+    }
+    let PlaceClient(rel) = view route else {
         return None
     }
     let leg = rel.leg
@@ -2106,9 +2131,11 @@ fn run_front_group(
     for id in ids {
         if let Some(take held) = map.remove(mut group.clients.connections, id) {
             let mut client = take held
-            if let EdgeClient(mut rel) = client.relay {
-                if let Some(take leg) = replace(mut rel.away, None) {
-                    list.push(mut away, take leg)
+            if let Some(mut route) = client.relay {
+                if let EdgeClient(mut rel) = route {
+                    if let Some(take leg) = replace(mut rel.away, None) {
+                        list.push(mut away, take leg)
+                    }
                 }
             }
             map.insert(mut group.clients.connections, id, take client)

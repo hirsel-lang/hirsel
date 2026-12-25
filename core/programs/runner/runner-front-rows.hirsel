@@ -6,13 +6,14 @@ type RowPhase =
     RowLive
     | RowEchoing(bool)
     | FrontDismissed(bool)
-    | PlaceDismissed(Option[FrontCause])
+    | PlaceDismissed
+    | PlaceDismissedWith(FrontCause)
 
 fn row_state(row: FrontRow) -> RowState noalloc {
     match view row.phase {
         RowLive => Live,
         RowEchoing(_) => Echoing,
-        FrontDismissed(_) | PlaceDismissed(_) => Dismissed,
+        FrontDismissed(_) | PlaceDismissed | PlaceDismissedWith(_) => Dismissed,
     }
 }
 
@@ -20,6 +21,14 @@ fn front_row_ended(row: FrontRow) -> bool noalloc {
     match view row.phase {
         RowEchoing(ended) | FrontDismissed(ended) => ended,
         _ => false,
+    }
+}
+
+fn front_row_shared_key(row: FrontRow) -> Option[FrontSharedKey] noalloc {
+    if row.shared_h1 {
+        Some(SharedH1(row.connection))
+    } else {
+        None
     }
 }
 
@@ -41,12 +50,12 @@ type FrontRow {
     backlog: Deque[(u8, Bytes)],
     uncovered: u64,
     unit_held: u64,
-    scratch: bool,
     paused_piece: Option[Box[(FrontPieceSource, Bytes, u64)]],
-    shared_key: Option[FrontSharedKey],
     assembly_ns: u64,
-    timer: Option[u64],
+    timer: Option[u32],
     phase: RowPhase,
+    scratch: bool,
+    shared_h1: bool,
     stated: bool,
     hello: bool,
     digest: DigestIngress,
@@ -55,7 +64,7 @@ type FrontRow {
 
 fn front_row_deadline(group: FrontGroup, row: Box[FrontRow]) -> Option[u64] noalloc {
     match row.timer {
-        Some(i) => Some(group.table.deadlines[i].0),
+        Some(i) => Some(group.table.deadlines[int.widen(i)].0),
         None => None,
     }
 }
@@ -72,7 +81,7 @@ fn front_reindex(mut rows: Map[u64, Box[FrontRow]], session: u64, at: u64) {
         mut rows,
         session,
         scoped fn(mut row: Box[FrontRow]) {
-            row.timer = Some(at)
+            row.timer = Some(int.truncate(at))
         },
     )
     assert(option.is_some(changed))
@@ -90,24 +99,28 @@ fn front_set_deadline(
             let i = list.len(group.table.deadlines)
             list.push(mut group.table.deadlines, (end, session))
             row
-                .timer = Some(deadline_restore(
+                .timer = Some(int
+                .truncate(deadline_restore(
                 mut group.table.deadlines,
                 i,
                 mut group.table.rows,
                 front_reindex,
-            ))
+            )))
         },
-        (Some(i), Some(end)) => {
+        (Some(raw_i), Some(end)) => {
+            let i: u64 = int.widen(raw_i)
             let _ = list.set(mut group.table.deadlines, i, (end, session))
             row
-                .timer = Some(deadline_restore(
+                .timer = Some(int
+                .truncate(deadline_restore(
                 mut group.table.deadlines,
                 i,
                 mut group.table.rows,
                 front_reindex,
-            ))
+            )))
         },
-        (Some(i), None) => {
+        (Some(raw_i), None) => {
+            let i: u64 = int.widen(raw_i)
             let _ = list.swap_remove(mut group.table.deadlines, i)
             row.timer = None
             if i < list.len(group.table.deadlines) {
@@ -412,13 +425,14 @@ fn front_row_decode(
     let mut pending = take first
     loop {
         if row_state(row) != Live {
-            let PlaceDismissed(_) = view row.phase else {
-                return Some(true)
+            match view row.phase {
+                PlaceDismissed | PlaceDismissedWith(_) => {},
+                _ => return Some(true),
             }
             match std.websocket.next(mut row.decoder, data, mut cursor) {
                 Need => return Some(true),
                 Closed(control) => {
-                    row.phase = PlaceDismissed(Some(PeerClose(front_close_code(control))))
+                    row.phase = PlaceDismissedWith(PeerClose(front_close_code(control)))
                     return Some(false)
                 },
                 Reject(_) => return Some(false),
@@ -626,7 +640,7 @@ fn front_row_bytes(
             mut group.table.rows,
             session,
             scoped fn(mut row: Box[FrontRow]) -> FrontPieceRead {
-                let Some(i) = row.timer else {
+                let Some(raw_i) = row.timer else {
                     return DrainBytes(None)
                 }
                 if row_state(row) != Live {
@@ -634,7 +648,7 @@ fn front_row_bytes(
                 }
                 let now = host.mono_ns(clock)
                 sampled = Some(now)
-                if now >= deadlines[i].0 {
+                if now >= deadlines[int.widen(raw_i)].0 {
                     return DrainBytes(None)
                 }
                 let (take event, remaining) = front_row_next(mut row, data, mut cursor, mut spare)
@@ -642,9 +656,9 @@ fn front_row_bytes(
                     if std.websocket.incomplete(row.decoder) {
                         if front_needs_credit(row) {
                             row.paused_piece = Some(box.new((source, list.new(), 0u64)))
-                            return PausedBytes(row.shared_key)
+                            return PausedBytes(front_row_shared_key(row))
                         }
-                        return MoreBytes(row.shared_key)
+                        return MoreBytes(front_row_shared_key(row))
                     }
                 }
                 DrainBytes(Some((take event, remaining)))
@@ -670,7 +684,7 @@ fn front_row_bytes(
         take first,
         out,
     )
-    let key = row.shared_key
+    let key = front_row_shared_key(row)
     let pause = kept == Some(true) && front_needs_credit(row)
     if pause {
         // Keep only the unread suffix of this loan. Resume it before renewing socket credit.
@@ -778,7 +792,7 @@ fn front_close_flushed(mut group: FrontGroup, id: u64, out: Option[Sender[FrontI
     let stream = front_writer_is_shared_stream(group, id)
     let draining = match map.get(group.table.rows, session) {
         Some(row) if stream => match view row.phase {
-            FrontDismissed(false) => row.shared_key,
+            FrontDismissed(false) => front_row_shared_key(row),
             _ => None,
         },
         _ => None,
@@ -1025,12 +1039,12 @@ fn front_framed(
             backlog: deque.new(),
             uncovered: 0u64,
             unit_held: 0u64,
-            scratch: false,
             paused_piece: None,
-            shared_key: None,
             assembly_ns: assembly_ms * 1000000u64,
             timer: None,
             phase: RowLive,
+            scratch: false,
+            shared_h1: false,
             stated: false,
             hello: false,
             digest: AwaitSlots,
@@ -1131,7 +1145,7 @@ fn front_row_credit(
     } else {
         Some(true)
     }
-    let key = row.shared_key
+    let key = front_row_shared_key(row)
     let mut resume: Option[FrontPieceSource] = None
     if delivered == Some(true) && row_state(row) == Live && !front_needs_credit(row) {
         if let Some(take paused) = replace(mut row.paused_piece, None) {
@@ -1190,7 +1204,7 @@ fn front_place_close(
                 row.phase = if last {
                     FrontDismissed(front_row_ended(row))
                 } else {
-                    PlaceDismissed(None)
+                    PlaceDismissed
                 }
                 row.backlog = deque.new()
                 row.uncovered = 0u64
@@ -1225,11 +1239,14 @@ fn front_place_close(
             } else {
                 let http1 = match map.get(group.clients.connections, id) {
                     Some(client) => match view client.relay {
-                        PlaceClient(rel) => match rel.writes {
-                            H1Write(..) => true,
+                        Some(route) => match view route {
+                            PlaceClient(rel) => match rel.writes {
+                                H1Write(..) => true,
+                                _ => false,
+                            },
                             _ => false,
                         },
-                        _ => false,
+                        None => false,
                     },
                     None => false,
                 }
@@ -1268,8 +1285,8 @@ fn front_deadlines(mut group: FrontGroup, out: Sender[FrontIn]) -> Option[u64] w
             close_queued = queued == Some(true)
         } else {
             front_set_deadline(mut group, session, mut row, None)
-            if let PlaceDismissed(None) = view row.phase {
-                row.phase = PlaceDismissed(Some(Slow))
+            if let PlaceDismissed = view row.phase {
+                row.phase = PlaceDismissedWith(Slow)
             }
         }
         map.insert(mut group.table.rows, session, take row)
