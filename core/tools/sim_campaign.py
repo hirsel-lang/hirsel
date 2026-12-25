@@ -134,7 +134,7 @@ def seeded_package_laws(directory, probes=None, manifest=None, compiler=None):
     return laws
 
 
-def seeded_package_inventory(probes=None, external=None, compiler=None):
+def seeded_package_inventory(probes=None, external=None, compiler=None, replay_law=None):
     external = external or {}
     workspace = hdata.read(ROOT / 'core/programs/hirsel.hdata', 'pkg_v1.Workspace', compiler)
     directories = {member: ROOT / 'core/programs' / member for member in workspace['members']}
@@ -145,7 +145,7 @@ def seeded_package_inventory(probes=None, external=None, compiler=None):
         if laws := seeded_package_laws(directory, probes, external.get(member, {}).get('manifest'), compiler):
             inventory[member] = laws
     del inventory['stdtests'][CANARY]
-    for law in REOPENED_DISK_LAWS:
+    for law in REOPENED_DISK_LAWS - {replay_law}:
         del inventory['store'][law]
     return inventory
 
@@ -171,8 +171,9 @@ def runner_laws(compiler=None):
     return runner
 
 
-def selected_laws(probes=None, external=None, compiler=None):
-    return {'runner-adapters': runner_laws(compiler)} | seeded_package_inventory(probes, external, compiler)
+def selected_laws(probes=None, external=None, compiler=None, replay_law=None):
+    return {'runner-adapters': runner_laws(compiler)} | seeded_package_inventory(
+        probes, external, compiler, replay_law)
 
 
 def simulation_support(queue_bytes=None):
@@ -372,8 +373,8 @@ def run_seeds(command, threads, definitions, first, count, report, coverage=None
 def limited_run(manifest, law, root_limit):
     """The package manifest with the law's test run limited to root_limit."""
     run = f'({json.dumps(law)}, TestRun(root_limit: Some({root_limit})))'
-    declared = rf'\(\s*{re.escape(json.dumps(law))},\s*TestRun\(\s*root_limit: Some\(\d+\),?\s*\),?\s*\)'
-    manifest, count = re.subn(declared, run, manifest)
+    declared = rf'(\(\s*{re.escape(json.dumps(law))},\s*TestRun\(\s*root_limit: Some\()\d+\)'
+    manifest, count = re.subn(declared, rf'\g<1>{root_limit})', manifest)
     if not count:
         manifest, count = re.subn(r'(?m)^( *)runs: \[', rf'\g<0>\n\1    {run},', manifest)
     if count != 1:
@@ -402,10 +403,9 @@ def program_package(compiler, work, kind, group):
     return programs / kind
 
 
-def plan(compiler, kind, group, seeds, probes, source=None):
+def plan(compiler, kind, group, seeds, source=None):
     """Split a kind's laws into the commands that can run them: a seed count, a root limit and a
-    network queue hold for a whole command. Coverage needs one launch policy per command. It would
-    lose the observations of case campaigns and Runner adapters, so those run without it."""
+    network queue hold for a whole command. Coverage needs one launch policy per command."""
     commands = defaultdict(dict)
     if kind == 'runner-adapters':
         limit = root_limits('runner', compiler)
@@ -416,13 +416,12 @@ def plan(compiler, kind, group, seeds, probes, source=None):
     for law, value in group.items():
         count = 2 if law == CANARY else seeds or SEED_OVERRIDES.get(law, DEFAULT_SEEDS)
         root_limit = queue = policy = None
-        covered = kind != 'runner-adapters' and law not in probes
         if kind == 'runner-adapters':
             root_limit = limit(law.replace('/law_', '/test_'))
             queue = 8192 if law == 'runner@1/runner_calls/law_repair_delivered' else None
-        elif covered:
+        else:
             policy = json.dumps(runs.get(law)), 'Dir' in value[1]
-        commands[count, root_limit, queue, covered, policy][law] = value
+        commands[count, root_limit, queue, policy][law] = value
     return commands
 
 
@@ -437,14 +436,14 @@ def grants(kind, group):
     return [argument for grant in sorted(used) for argument in ('--grant', grant)]
 
 
-def commands(compiler, work, kind, group, seeds, probes, source=None):
-    """Yield each command of a kind as (name, argv, {law: definition}, seed count, takes coverage)."""
+def commands(compiler, work, kind, group, seeds, source=None):
+    """Yield each command of a kind as (name, argv, {law: definition}, seed count)."""
     if kind != 'runner-adapters':
         package = (source['directory'] if source else ROOT / 'core/std/tests' if kind == 'canary' else
                    LIBRARY_PACKAGES.get(kind) or program_package(compiler, work, kind, group))
         options = ['--frozen'] if source else ['--package-store', str(ROOT / 'core/vendor')]
-    planned = plan(compiler, kind, group, seeds, probes, source)
-    for index, ((count, root_limit, queue, covered, _), members) in enumerate(planned.items()):
+    planned = plan(compiler, kind, group, seeds, source)
+    for index, ((count, root_limit, queue, _), members) in enumerate(planned.items()):
         name = kind if len(planned) == 1 else f'{kind}-{index}'
         definitions = {law: law for law in members}
         if kind == 'runner-adapters':
@@ -456,7 +455,26 @@ def commands(compiler, work, kind, group, seeds, probes, source=None):
             str(compiler), 'test', str(package), *options, '--all', '--release', '--sim', '--json', '--laws',
             '--rerun', '--test-timeout', str(SEED_TIMEOUT_SECONDS), *grants(kind, members),
             *(['--set', f'tests.root_limit={root_limit}'] if root_limit else []),
-        ], definitions, count, covered
+        ], definitions, count
+
+
+def stress(compiler, work, inventory, jobs, seeds):
+    """Run a bounded PCT sweep with the same simulated disk and network adapters as nightly."""
+    flags = ['--sim-strategy', 'pct3', '--sim-skew', 'bounded', '--sim-fail-on-starvation']
+    failed = False
+    for kind, group in inventory.items():
+        for name, command, definitions, count in commands(compiler, work, kind, group, seeds):
+            report = work / f'{name}.json'
+            print(f'{name}: {len(definitions)} laws x {count} seeds, {shlex.join(flags)}', flush=True)
+            rows, missing = run_seeds(command + flags, jobs, list(definitions.values()), 0, count, report)
+            for definition, reason in missing.items():
+                print(f'{definition}: {reason}', file=sys.stderr)
+                failed = True
+            for (definition, seed), row in rows.items():
+                if row['status']:
+                    print(f"{definition} seed {seed}: {row['stderr']}", file=sys.stderr)
+                    failed = True
+    return int(failed)
 
 
 def prepare(compiler, work, inventory, jobs, seeds, build, results, probes, external, defer_probe_gate):
@@ -465,16 +483,16 @@ def prepare(compiler, work, inventory, jobs, seeds, build, results, probes, exte
     for kind, group in inventory.items():
         print(f'Preparing {len(group)} {kind} laws', flush=True)
         source = external.get(kind)
-        planned += [(source, *command) for command in commands(compiler, work, kind, group, seeds, probes, source)]
+        planned += [(source, *command) for command in commands(compiler, work, kind, group, seeds, source)]
 
     def seed_zero(threads, planned):
-        _, name, command, definitions, _, _ = planned
+        _, name, command, definitions, _ = planned
         reports = (results / 'prepared' if results else work / 'reports') / name
         reports.mkdir(parents=True)
         return run_seeds(command, threads, list(definitions.values()), 0, 1, reports / 'seed-0.json')
 
     laws = []
-    for (source, name, command, definitions, count, covered), (rows, missing) in zip(
+    for (source, name, command, definitions, count), (rows, missing) in zip(
             planned, side_by_side(jobs, seed_zero, planned), strict=True):
         for law, definition in definitions.items():
             if definition in missing:
@@ -483,7 +501,7 @@ def prepare(compiler, work, inventory, jobs, seeds, build, results, probes, exte
                 prepare_outcome(results, build, law, 'prepare_red', missing[definition], source)
                 continue
             laws.append({'build': build, 'law': law, 'definition': definition, 'command': command, 'group': name,
-                         'covered': covered, 'seeds': count, 'seed_zero': rows[definition, 0],
+                         'covered': True, 'seeds': count, 'seed_zero': rows[definition, 0],
                          'min_traces': min(count, TRACE_FLOORS.get(law, 0)),
                          'required_witnesses': list(probes.get(law, {})), 'defer_probe_gate': defer_probe_gate,
                          **({'source': identity(source)} if source else {})})
@@ -493,7 +511,7 @@ def prepare(compiler, work, inventory, jobs, seeds, build, results, probes, exte
 def replay(compiler, work, inventory, law, seed, jobs, external):
     """Run one law at one seed and return its exit status."""
     kind = next(kind for kind, group in inventory.items() if law in group)
-    ((_, command, definitions, _, _),) = commands(compiler, work, kind, {law: inventory[kind][law]}, None, {},
+    ((_, command, definitions, _),) = commands(compiler, work, kind, {law: inventory[kind][law]}, None,
                                                   external.get(kind))
     rows, missing = run_seeds(command, jobs, list(definitions.values()), seed, 1, work / 'replay.json')
     for reason in missing.values():
@@ -526,6 +544,8 @@ def main():
     results_options.add_argument('--prepare-results', type=Path,
                                  help='retain reports and write a partial manifest on preparation failures')
     parser.add_argument('--jobs', type=int, default=4, choices=range(1, 5))
+    results_options.add_argument('--stress', action='store_true',
+                                 help='run the selected laws under PCT3 with bounded skew and starvation checks')
     parser.add_argument('--seed', type=int, help='run the one --law at this seed and print its result')
     parser.add_argument('--seeds', type=int, help='override the default seed count for every law')
     parser.add_argument('--law', action='append', help='prepare or list an exact law (repeatable)')
@@ -535,6 +555,8 @@ def main():
                         help='take the members this pinset binds from their pinned source revisions')
     parser.add_argument('--list', action='store_true')
     args = parser.parse_args()
+    if args.stress and (not args.law or not args.seeds or args.list or args.seed is not None or args.external_workspace):
+        parser.error('--stress needs --law and --seeds, without --list, --seed or --external-workspace')
     if args.seed is not None:
         if args.list or not args.compiler or args.work or len(args.law or ()) != 1:
             parser.error('--seed needs --compiler and one --law, and no --work')
@@ -558,7 +580,8 @@ def main():
 
 def campaign(parser, args, work, external):
     probes = {}
-    inventory = selected_laws(probes, external, args.compiler)
+    replay_law = args.law[0] if args.seed is not None else None
+    inventory = selected_laws(probes, external, args.compiler, replay_law)
     if args.package:
         packages = set(args.package)
         if unknown := packages - (inventory.keys() - {'runner-adapters'}):
@@ -582,13 +605,15 @@ def campaign(parser, args, work, external):
         return
     if args.seed is not None:
         return replay(args.compiler.resolve(), work, inventory, args.law[0], args.seed, args.jobs, external)
+    inventory = {kind: selected for kind, group in inventory.items()
+                 if (selected := {law: value for law, value in group.items() if not requested or law in requested})}
+    if args.stress:
+        return stress(args.compiler.resolve(), work, inventory, args.jobs, args.seeds)
     build = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     results = args.nightly_results or args.prepare_results
     if results is not None:
         results = results.resolve(strict=True)
         (results / 'prepare.jsonl').touch(exist_ok=False)
-    inventory = {kind: selected for kind, group in inventory.items()
-                 if (selected := {law: value for law, value in group.items() if not requested or law in requested})}
     planned = sum(map(len, inventory.values()))
     if args.nightly_results is not None:
         inventory['canary'] = CANARY_LAWS
