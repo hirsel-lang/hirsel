@@ -10,3 +10,4 @@ extern fn hirsel_core_secret_hmac_sha384(ctx: u64, id: u64, data: u64, out: u64,
 extern fn hirsel_core_secret_verify_hmac_sha384(ctx: u64, id: u64, data: u64, tag: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_port_fill(ctx: u64, served: u64, id: u64, buf: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_sleep_until(ctx: u64, clock: u64, at: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Reply noalloc

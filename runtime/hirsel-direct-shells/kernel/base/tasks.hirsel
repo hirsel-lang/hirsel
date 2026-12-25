@@ -140,6 +140,11 @@ fn child_notices(unit: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn child_notice_lock(unit: u64) -> u64 noalloc {
+    idle_task(unit) + rt.offset_of(IdleTask, notice_lock)
+}
+
+@private_kernel
 fn clock_generation(ctx: u64) -> u64 noalloc {
     root_counters(rt.borrow(DirectContext, ctx).root) + rt.offset_of(RootCounters, generation)
 }
@@ -154,7 +159,7 @@ fn clock_generation(ctx: u64) -> u64 noalloc {
 //     `park_child` cannot run concurrently: an unparked task (`return_sp == 0`)
 //     returns with zero locks/fences/RMWs, and a ready parked task unparks
 //     directly via `make_runnable` so a following `promote_task` takes no lock.
-//   - Cross-thread wakers acquire `list + 8` directly (serialized with
+//   - Cross-thread wakers acquire `child_notice_lock` directly (serialized with
 //     `park_child` and `take_notices` without any extra fence).
 @private_kernel
 fn post_child(ctx: u64) noalloc {
@@ -172,22 +177,24 @@ fn post_child(ctx: u64) noalloc {
                     make_runnable(queue(ctx), t)
                 } else {
                     let list = child_notices(cx.unit_root)
-                    lock(list + 8)
+                    let mutex = child_notice_lock(cx.unit_root)
+                    lock(mutex)
                     if rt.atomic_load64(gen_slot, Relaxed) != 0
                         && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
                         dlist_push(list, q, 8)
                     }
-                    unlock(list + 8)
+                    unlock(mutex)
                 }
             }
         } else {
             let list = child_notices(cx.unit_root)
-            lock(list + 8)
+            let mutex = child_notice_lock(cx.unit_root)
+            lock(mutex)
             if rt.atomic_load64(gen_slot, Acquire) != 0
                 && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
                 dlist_push(list, q, 8)
             }
-            unlock(list + 8)
+            unlock(mutex)
         }
     }
 }
@@ -342,11 +349,11 @@ fn park_child(q: u64, t: u64) -> bool noalloc {
     let state = rt.borrow_mut(IdleTask, idle_task(unit))
     let due = tv.wait_deadline
     let virtual = clock_child(t)
-    let list = child_notices(unit)
+    let mutex = child_notice_lock(unit)
     let gen_slot = ctx
         + rt.offset_of(DirectContext, local_queue)
         + rt.offset_of(TaskQueue, return_sp)
-    lock(list + 8)
+    lock(mutex)
     let generation = if virtual {
         rt.atomic_load64(clock_generation(ctx), Acquire) | 1
     } else {
@@ -356,7 +363,7 @@ fn park_child(q: u64, t: u64) -> bool noalloc {
     if wait {
         rt.atomic_store64(gen_slot, generation, Release)
     }
-    unlock(list + 8)
+    unlock(mutex)
     if wait {
         let mut next = state.blocked
         if virtual {
@@ -434,10 +441,11 @@ fn unpark_child(q: u64, t: u64) noalloc {
     if rt.atomic_load64(gen_slot, Relaxed) != 0 {
         let unit = rt.borrow(DirectContext, ctx).unit_root
         let list = child_notices(unit)
-        lock(list + 8)
+        let mutex = child_notice_lock(unit)
+        lock(mutex)
         dlist_unlink(list, notice, 8)
         rt.atomic_store64(gen_slot, 0, Release)
-        unlock(list + 8)
+        unlock(mutex)
         finish_unpark(q, t)
     }
 }
@@ -460,20 +468,21 @@ fn make_runnable(q: u64, t: u64) noalloc {
 
 @private_kernel
 fn take_notices(q: u64, list: u64) noalloc {
+    let mutex = list + (rt.offset_of(IdleTask, notice_lock) - rt.offset_of(IdleTask, notices))
     let mut node = rt.atomic_load64(list, Acquire)
     while node != 0 {
         let t = rt.borrow(DirectContext, node - rt.offset_of(DirectContext, local_queue)).task
         let gen_slot = node + rt.offset_of(TaskQueue, return_sp)
         let mut unparked = false
         let mut ready = false
-        lock(list + 8)
+        lock(mutex)
         dlist_unlink(list, node, 8)
         ready = child_ready(t)
         if ready && rt.atomic_load64(gen_slot, Relaxed) != 0 {
             rt.atomic_store64(gen_slot, 0, Release)
             unparked = true
         }
-        unlock(list + 8)
+        unlock(mutex)
         if unparked {
             finish_unpark(q, t)
             requeue_runnable(q, t)
