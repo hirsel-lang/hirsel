@@ -395,16 +395,11 @@ fn cut_pin_ended(row: CutPin, deadline_ms: u64, now_ms: u64) -> bool {
     }
 }
 
-pub fn cut_pins_erase(
-    mut c: Control,
-    fleet: Bytes,
+fn cut_pins_erase_with(
+    mut client: s3.Client,
     doomed: List[CutGeneration],
     budget: u64,
-) -> Result[u64, MoveError] waits {
-    let Some(take held) = cut_client(mut c, fleet) else {
-        return Ok(0u64)
-    }
-    let mut client = take held
+) -> u64 waits {
     let mut sent = 0u64
     for d in doomed {
         if sent >= budget {
@@ -422,6 +417,20 @@ pub fn cut_pins_erase(
             let _ = s3.erase(mut client, name, s3.deadline_after_ms(client, HEAD_OP_MS))
         }
     }
+    sent
+}
+
+pub fn cut_pins_erase(
+    mut c: Control,
+    fleet: Bytes,
+    doomed: List[CutGeneration],
+    budget: u64,
+) -> Result[u64, MoveError] waits {
+    let Some(take held) = cut_client(mut c, fleet) else {
+        return Ok(0u64)
+    }
+    let mut client = take held
+    let sent = cut_pins_erase_with(mut client, doomed, budget)
     return_turn_client(mut c, take client)
     Ok(sent)
 }
@@ -432,7 +441,9 @@ const GC_COMMIT_ROWS: u64 = 64
 
 const GC_POOL_PAGE: u32 = 64
 
-pub type GcRound {
+const CUT_REAP_MAX_CHUNKS: u64 = 32
+
+pub type GcRound: send {
     deleted: u64,
     aborted: u64,
     frozen: List[String]
@@ -474,69 +485,17 @@ fn gc_pin(mut pins: Map[u64, Bytes], pool: Option[Bytes], place: u64) {
     }
 }
 
-fn gc_marks(
-    mut c: Control,
+fn gc_cut_inventory(
+    c: Control,
     db: store.Db,
-    fleet: Bytes,
-    pins: Map[u64, Bytes],
-) -> Result[Map[String, PoolMarks], MoveError] waits {
-    let mut pools: Map[String, PoolMarks] = map.new()
-    let Some(root) = clone(c.heads.root) else {
-        return Ok(take pools)
-    }
-    let base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
-    for (place, tag) in pins {
-        let hex = std.hex.encode(tag)
-        let pinned = store.pack_pool_root(base, tag) ?=> |_| Storage
-        let mut marks = match map.remove(mut pools, hex) {
-            Some(take held) => take held,
-            None => PoolMarks(frozen: false, names: map.new(), guards: list.new()),
-        }
-        if !marks.frozen {
-            match take_turn_client(mut c, place) {
-                Some(take held) => {
-                    let mut client = take held
-                    let reached = store.pool_reach(
-                        mut client,
-                        s3.deadline_after_ms(client, HEAD_OP_MS),
-                    )
-                    return_turn_client(mut c, take client)
-                    match take reached {
-                        Ok(Reached(take r)) => if r.home == Some(clone(pinned)) {
-                            for (name, _) in r.names {
-                                map.insert(mut marks.names, clone(name), ())
-                            }
-                            list.push(mut marks.guards, (clone(r.writer), r.next_pack))
-                        },
-                        Ok(Tombstoned) => (),
-                        Error(_) => {
-                            marks.frozen = true
-                        },
-                    }
-                },
-                None => {
-                    marks.frozen = true
-                },
-            }
-        }
-        map.insert(mut pools, take hex, take marks)
-    }
-    gc_cut_marks(mut c, db, fleet, base, mut pools)?
-    Ok(take pools)
-}
-
-fn gc_cut_marks(
-    mut c: Control,
-    db: store.Db,
-    fleet: Bytes,
-    base: String,
-    mut pools: Map[String, PoolMarks],
-) -> Result[(), MoveError] waits {
+) -> Result[(List[(CutGeneration, CutPin)], Map[String, ()]), MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
-    let mut rows = store.scan(reader, store.snapshot(db), c.tables.cut_pins, Unbounded, Unbounded)
-        ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut rows = store.scan(reader, snap, c.tables.cut_pins, Unbounded, Unbounded) ?=> |_| Storage
     let mut pinned: List[(CutGeneration, CutPin)] = list.new()
+    let mut owned: Map[String, ()] = map.new()
     while let Some(((tenant, key), row)) = store.next(reader, mut rows) ?=> |_| Storage {
+        map.insert(mut owned, store.cut_dir_root("", tenant, key, row.generation), ())
         if row.state == Pinned {
             let at = CutGeneration(
                 tenant: clone(tenant),
@@ -546,7 +505,46 @@ fn gc_cut_marks(
             list.push(mut pinned, (take at, clone(row)))
         }
     }
-    for (at, row) in pinned {
+    Ok((take pinned, take owned))
+}
+
+fn gc_marks_with(
+    mut client: s3.Client,
+    root: s3.Bucket,
+    fleet: Bytes,
+    pins: Map[u64, Bytes],
+    pinned_cuts: List[(CutGeneration, CutPin)],
+) -> Result[Map[String, PoolMarks], MoveError] waits {
+    let mut pools: Map[String, PoolMarks] = map.new()
+    let base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
+    for (place, tag) in pins {
+        let hex = std.hex.encode(tag)
+        let pinned = store.pack_pool_root(base, tag) ?=> |_| Storage
+        let mut marks = match map.remove(mut pools, hex) {
+            Some(take held) => take held,
+            None => PoolMarks(frozen: false, names: map.new(), guards: list.new()),
+        }
+        if !marks.frozen {
+            let place_bucket = platform.fleet_place_bucket(root, place)
+            let _ = s3.set_prefix(mut client, clone(place_bucket.prefix))
+            let reached = store.pool_reach(mut client, s3.deadline_after_ms(client, HEAD_OP_MS))
+            match take reached {
+                Ok(Reached(take r)) => if r.home == Some(clone(pinned)) {
+                    for (name, _) in r.names {
+                        map.insert(mut marks.names, clone(name), ())
+                    }
+                    list.push(mut marks.guards, (clone(r.writer), r.next_pack))
+                },
+                Ok(Tombstoned) => (),
+                Error(_) => {
+                    marks.frozen = true
+                },
+            }
+        }
+        map.insert(mut pools, take hex, take marks)
+    }
+    let cut_dir_base = store.cut_pool_base(root.prefix, fleet) ?=> |_| Storage
+    for (at, row) in pinned_cuts {
         let hex = std.hex.encode(at.tenant)
         let pool = store.pack_pool_root(base, at.tenant) ?=> |_| Storage
         let mut marks = match map.remove(mut pools, hex) {
@@ -556,29 +554,27 @@ fn gc_cut_marks(
         if !marks.frozen {
             marks.frozen = true
             if let Some(id) = store.restore_point_cut(row.point) {
-                if let Some(take held) = cut_dir_client(mut c, fleet, at) {
-                    let mut client = take held
-                    let reached = store.cut_reach(
-                        mut client,
-                        id,
-                        take pool,
-                        row.budget_bytes,
-                        CUT_STAGE_MAX_OBJECTS,
-                        HEAD_OP_MS,
-                    )
-                    return_turn_client(mut c, take client)
-                    if let Ok(names) = reached {
-                        marks.frozen = false
-                        for (name, _) in names {
-                            map.insert(mut marks.names, clone(name), ())
-                        }
+                let dir = store.cut_dir_root(cut_dir_base, at.tenant, at.key, at.generation)
+                let _ = s3.set_prefix(mut client, take dir)
+                let reached = store.cut_reach(
+                    mut client,
+                    id,
+                    take pool,
+                    row.budget_bytes,
+                    CUT_STAGE_MAX_OBJECTS,
+                    HEAD_OP_MS,
+                )
+                if let Ok(names) = reached {
+                    marks.frozen = false
+                    for (name, _) in names {
+                        map.insert(mut marks.names, clone(name), ())
                     }
                 }
             }
         }
         map.insert(mut pools, take hex, take marks)
     }
-    Ok(())
+    Ok(take pools)
 }
 
 fn gc_pack_seq(name: String, at: u64) -> Option[u64] {
@@ -628,7 +624,7 @@ fn gc_pack_kept(pools: Map[String, PoolMarks], key: String) -> Option[bool] {
     Some(false)
 }
 
-type GcSweep {
+type GcSweep: send {
     before: Map[Bytes, u64],
     after: Map[Bytes, u64],
     partial: List[u8],
@@ -662,67 +658,198 @@ fn reap_cut_index(c: Control, mut db: store.Db) -> Result[(), MoveError] waits {
         Unbounded,
     )
         ?=> |_| Storage
-    while let Some((generation, owners)) = store.next(reader, mut refs) ?=> |_| Storage {
+    let mut chunks = 0u64
+    while chunks < CUT_REAP_MAX_CHUNKS {
+        let Some((generation, owners)) = store.next(reader, mut refs) ?=> |_| Storage else {
+            break
+        }
         if owners.refs != 0 {
             continue
         }
-        let ran = store.run(
-            mut db,
-            None,
-            (store.copy_env(c.tables), generation),
-            fn(mut tx: store.Tx, e: (ControlTables, u64)) -> Result[(), store.Error] {
-                let Some(owners) = store.fetch(tx, e.0.cut_index_refs, e.1)? else {
-                    return Ok(())
-                }
-                if owners.refs != 0 {
-                    return Ok(())
-                }
-                let mut keys: List[(u64, u64)] = list.new()
-                let mut done = false
-                {
-                    let mut leaves = store.range(
-                        tx,
-                        e.0.cut_leaves,
-                        Included((e.1, 0u64)),
-                        Included((e.1, 18446744073709551615u64)),
-                    )?
-                    for _ in 0 .. CUT_STAGE_STEP_OBJECTS {
-                        let Some((key, _)) = store.next_in(tx, mut leaves)? else {
-                            done = true;
-                            break
+        while chunks < CUT_REAP_MAX_CHUNKS {
+            chunks += 1u64
+            let ran = store.run(
+                mut db,
+                None,
+                (store.copy_env(c.tables), generation),
+                fn(mut tx: store.Tx, e: (ControlTables, u64)) -> Result[bool, store.Error] {
+                    let Some(owners) = store.fetch(tx, e.0.cut_index_refs, e.1)? else {
+                        return Ok(true)
+                    }
+                    if owners.refs != 0 {
+                        return Ok(true)
+                    }
+                    let mut keys: List[(u64, u64)] = list.new()
+                    let mut done = false
+                    {
+                        let mut leaves = store.range(
+                            tx,
+                            e.0.cut_leaves,
+                            Included((e.1, 0u64)),
+                            Included((e.1, 18446744073709551615u64)),
+                        )?
+                        for _ in 0 .. CUT_STAGE_STEP_OBJECTS {
+                            let Some((key, _)) = store.next_in(tx, mut leaves)? else {
+                                done = true
+                                break
+                            }
+                            list.push(mut keys, key)
                         }
-                        list.push(mut keys, key)
                     }
-                }
-                for key in keys {
-                    let _ = store.delete(mut tx, e.0.cut_leaves, key)?
-                }
-                if done {
-                    let charged = option.unwrap_or(
-                        store.fetch(tx, e.0.cut_index_charges, owners.tenant)?,
-                        0u64,
-                    )
-                    let left = int.checked_sub(charged, owners.bytes)
-                        ?=> |_| store.Missing("cut index charge")
-                    if left == 0 {
-                        let _ = store.delete(mut tx, e.0.cut_index_charges, owners.tenant)?
-                    } else {
-                        store.put(mut tx, e.0.cut_index_charges, owners.tenant, left)?
+                    for key in keys {
+                        let _ = store.delete(mut tx, e.0.cut_leaves, key)?
                     }
-                    let _ = store.delete(mut tx, e.0.cut_index_dirs, e.1)?
-                    let _ = store.delete(mut tx, e.0.cut_index_refs, e.1)?
-                }
-                Ok(())
-            },
-        )
-            ?=> |_| Storage
-        let Committed(done) = ran else {
-            return Error(Storage)
+                    if done {
+                        let charged = option.unwrap_or(
+                            store.fetch(tx, e.0.cut_index_charges, owners.tenant)?,
+                            0u64,
+                        )
+                        let left = int.checked_sub(charged, owners.bytes)
+                            ?=> |_| store.Missing("cut index charge")
+                        if left == 0 {
+                            let _ = store.delete(mut tx, e.0.cut_index_charges, owners.tenant)?
+                        } else {
+                            store.put(mut tx, e.0.cut_index_charges, owners.tenant, left)?
+                        }
+                        let _ = store.delete(mut tx, e.0.cut_index_dirs, e.1)?
+                        let _ = store.delete(mut tx, e.0.cut_index_refs, e.1)?
+                    }
+                    Ok(done)
+                },
+            )
+                ?=> |_| Storage
+            let Committed(done) = ran else {
+                return Error(Storage)
+            }
+            store.durable(mut db, done.ticket) ?=> |_| Storage
+            if done.value {
+                break
+            }
         }
-        store.durable(mut db, done.ticket) ?=> |_| Storage
-        break
     }
     Ok(())
+}
+
+type PackGcJob: send {
+    fleet: Bytes,
+    doomed: List[CutGeneration],
+    pins: Map[u64, Bytes],
+    pinned_cuts: List[(CutGeneration, CutPin)],
+    owned_cuts: Map[String, ()],
+    before: Map[Bytes, u64],
+    tokens_milli: u64,
+    grace_ms: u64,
+    max_deletes: u64,
+    now_ms: u64
+}
+
+type PackGcDone: send {
+    sweep: Option[GcSweep],
+    tokens_milli: u64
+}
+
+type PackGcWorker {
+    jobs: Sender[PackGcJob],
+    results: Receiver[PackGcDone],
+    workers: Option[s3.Workers],
+    task: Task[()],
+    busy: bool
+}
+
+fn pack_gc_s3_work(
+    mut client: s3.Client,
+    root: s3.Bucket,
+    fleet: Bytes,
+    doomed: List[CutGeneration],
+    pins: Map[u64, Bytes],
+    pinned_cuts: List[(CutGeneration, CutPin)],
+    owned_cuts: Map[String, ()],
+    take before: Map[Bytes, u64],
+    tokens_milli: u64,
+    grace_ms: u64,
+    max_deletes: u64,
+    now_ms: u64,
+) -> Result[(GcRound, GcSweep, u64), MoveError] waits {
+    let mut tokens = tokens_milli
+    let mut round = GcRound(deleted: 0, aborted: 0, frozen: list.new())
+    let cut_base = store.cut_pool_base(root.prefix, fleet) ?=> |_| Storage
+    let _ = s3.set_prefix(mut client, clone(cut_base))
+    round.deleted = cut_pins_erase_with(mut client, doomed, max_deletes)
+    let pools = gc_marks_with(mut client, root, fleet, pins, pinned_cuts)?
+    for (hex, marks) in pools {
+        if marks.frozen {
+            list.push(mut round.frozen, clone(hex))
+        }
+    }
+    let mut sweep = GcSweep(
+        before: take before,
+        after: map.new(),
+        partial: list.new(),
+        budget: int.saturating_sub(max_deletes, round.deleted),
+    )
+    let pack_base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
+    let _ = s3.set_prefix(mut client, take pack_base)
+    if let Error(_) = gc_packs(mut client, pools, mut sweep, mut round, now_ms, grace_ms) {
+        list.push(mut sweep.partial, b'p')
+    }
+    gc_uploads(mut client, pools, mut sweep, mut round, now_ms, grace_ms)
+    let _ = s3.set_prefix(mut client, take cut_base)
+    gc_rowless_cuts_with(mut client, owned_cuts, mut tokens, mut sweep, mut round, now_ms, grace_ms)
+    Ok((take round, take sweep, tokens))
+}
+
+fn pack_gc_worker_task(
+    take root: s3.Bucket,
+    take requests: s3.Requests,
+    take jobs: Receiver[PackGcJob],
+    take results: Sender[PackGcDone],
+    take wake: Option[Sender[()]],
+) waits {
+    let mut client = s3.attach(take requests, None)
+    while let Ok(take job) = channel.receive(jobs) {
+        let PackGcJob(
+            fleet: take fleet,
+            doomed: take doomed,
+            pins: take pins,
+            pinned_cuts: take pinned_cuts,
+            owned_cuts: take owned_cuts,
+            before: take before,
+            tokens_milli,
+            grace_ms,
+            max_deletes,
+            now_ms,
+        ) = take job
+        let done = match pack_gc_s3_work(
+            mut client,
+            root,
+            fleet,
+            doomed,
+            pins,
+            pinned_cuts,
+            owned_cuts,
+            take before,
+            tokens_milli,
+            grace_ms,
+            max_deletes,
+            now_ms,
+        ) {
+            Ok((_, take sweep, left)) => PackGcDone(sweep: Some(take sweep), tokens_milli: left),
+            Error(_) => PackGcDone(sweep: None, tokens_milli),
+        }
+        let _ = channel.send(results, take done)
+        if let Some(w) = view wake {
+            let _ = channel.try_send(w, ())
+        }
+    }
+}
+
+fn detach_pack_gc_worker(mut c: Control) waits {
+    if let Some(take w) = replace(mut c.pack_gc_worker, None) {
+        let PackGcWorker(jobs: take jobs, workers: take workers, task: take handle, ..) = take w
+        drop(take jobs)
+        let _ = task.cancel_join(take handle)
+        drop(take workers)
+    }
 }
 
 pub fn pack_gc_round(
@@ -731,46 +858,41 @@ pub fn pack_gc_round(
     fleet: Bytes,
     now_ms: u64,
 ) -> Result[GcRound, MoveError] waits {
-    let grace = c.pack_gc.grace_ms
-    let mut round = GcRound(deleted: 0, aborted: 0, frozen: list.new())
     let doomed = cut_pins_expire(c, mut db, now_ms)?
     reap_cut_index(c, mut db)?
-    round.deleted = cut_pins_erase(mut c, fleet, doomed, c.pack_gc.max_deletes)?
     let Some(root) = clone(c.heads.root) else {
-        return Ok(take round)
+        return Ok(GcRound(deleted: 0, aborted: 0, frozen: list.new()))
     }
     let pins = pack_gc_pins(c, db)?
-    let pools = gc_marks(mut c, db, fleet, pins)?
-    for (hex, marks) in pools {
-        if marks.frozen {
-            list.push(mut round.frozen, clone(hex))
-        }
-    }
-    let mut sweep = GcSweep(
-        before: gc_sightings(c, db)?,
-        after: map.new(),
-        partial: list.new(),
-        budget: c.pack_gc.max_deletes - round.deleted,
-    )
-    let pack_base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
-    let cut_base = store.cut_pool_base(root.prefix, fleet) ?=> |_| Storage
+    let (take pinned_cuts, take owned_cuts) = gc_cut_inventory(c, db)?
+    let before = gc_sightings(c, db)?
+    refill(mut c.gc_lists, now_ms)
     let mut client = match replace(mut c.heads.turn, None) {
         Some(take held) => take held,
         None => {
             let Some(take started) = start_root_client(c) else {
-                return Ok(take round)
+                return Ok(GcRound(deleted: 0, aborted: 0, frozen: list.new()))
             }
             take started
         },
     }
-    let _ = s3.set_prefix(mut client, take pack_base)
-    if let Error(_) = gc_packs(mut client, pools, mut sweep, mut round, now_ms, grace) {
-        list.push(mut sweep.partial, b'p')
-    }
-    gc_uploads(mut client, pools, mut sweep, mut round, now_ms, grace)
-    let _ = s3.set_prefix(mut client, take cut_base)
-    gc_rowless_cuts(mut c, db, mut client, mut sweep, mut round, now_ms, grace)?
+    let ran = pack_gc_s3_work(
+        mut client,
+        root,
+        fleet,
+        doomed,
+        pins,
+        pinned_cuts,
+        owned_cuts,
+        take before,
+        c.gc_lists.tokens_milli,
+        c.pack_gc.grace_ms,
+        c.pack_gc.max_deletes,
+        now_ms,
+    )
     return_turn_client(mut c, take client)
+    let (take round, take sweep, tokens_left) = ran?
+    c.gc_lists.tokens_milli = tokens_left
     gc_commit(c, mut db, take sweep)?
     Ok(take round)
 }
@@ -920,30 +1042,22 @@ fn gc_uploads(
     }
 }
 
-fn gc_rowless_cuts(
-    mut c: Control,
-    db: store.Db,
+fn gc_rowless_cuts_with(
     mut client: s3.Client,
+    owned: Map[String, ()],
+    mut tokens_milli: u64,
     mut sweep: GcSweep,
     mut round: GcRound,
     now_ms: u64,
     grace_ms: u64,
-) -> Result[(), MoveError] waits {
-    let reader = store.reader(db) ?=> |_| Storage
-    let snap = store.snapshot(db)
-    let mut owned: Map[String, ()] = map.new()
-    let mut rows = store.scan(reader, snap, c.tables.cut_pins, Unbounded, Unbounded) ?=> |_| Storage
-    while let Some(((tenant, key), row)) = store.next(reader, mut rows) ?=> |_| Storage {
-        map.insert(mut owned, store.cut_dir_root("", tenant, key, row.generation), ())
-    }
-    refill(mut c.gc_lists, now_ms)
+) waits {
     let mut after = string.new()
     loop {
-        if c.gc_lists.tokens_milli < MILLI {
+        if tokens_milli < MILLI {
             list.push(mut sweep.partial, b'c')
-            return Ok(())
+            return
         }
-        c.gc_lists.tokens_milli -= MILLI
+        tokens_milli -= MILLI
         let mut page: List[s3.Entry] = list.new()
         let Ok(
             got,
@@ -956,7 +1070,7 @@ fn gc_rowless_cuts(
             s3.deadline_after_ms(client, HEAD_OP_MS),
         ) else {
             list.push(mut sweep.partial, b'c')
-            return Ok(())
+            return
         }
         for item in page {
             let mut key = string.new()
@@ -968,7 +1082,7 @@ fn gc_rowless_cuts(
             }
         }
         if !got.truncated {
-            return Ok(())
+            return
         }
         after = string.new()
         s3.push_key(mut after, got.after)
@@ -1057,11 +1171,89 @@ pub fn pack_gc_pump(
     mut db: store.Db,
     clock: Clock,
 ) -> Result[(), MoveError] waits {
+    let mut finished: Option[PackGcDone] = None
+    if let Some(mut w) = c.pack_gc_worker {
+        if let Ok(take done) = channel.try_receive(w.results) {
+            w.busy = false
+            finished = Some(take done)
+        }
+        if w.busy {
+            return Ok(())
+        }
+    }
+    if let Some(PackGcDone(sweep: take maybe_sweep, tokens_milli)) = take finished {
+        c.gc_lists.tokens_milli = tokens_milli
+        if let Some(take sweep) = take maybe_sweep {
+            gc_commit(c, mut db, take sweep)?
+        }
+    }
     let now_ms = host.wall_ms(clock)
     if now_ms < c.pack_gc_due_ms || option.is_none(c.heads.root) {
         return Ok(())
     }
     c.pack_gc_due_ms = int.saturating_add(now_ms, PACK_GC_PERIOD_MS)
-    let _ = pack_gc_round(mut c, mut db, fleet_key(d), now_ms)?
+    if option.is_none(c.heads.wake) || option.is_none(c.heads.tasks) {
+        let _ = pack_gc_round(mut c, mut db, fleet_key(d), now_ms)?
+        return Ok(())
+    }
+    if option.is_none(c.pack_gc_worker) {
+        let Some(root) = clone(c.heads.root) else {
+            return Ok(())
+        }
+        let Some(tasks) = c.heads.tasks else {
+            return Ok(())
+        }
+        let Some(take client) = take_bg_client(mut c) else {
+            return Ok(())
+        }
+        let (take requests, take workers) = s3.split(take client)
+        let (jobs_tx, jobs_rx): (Sender[PackGcJob], Receiver[PackGcJob]) = channel.new(1u64)
+        let (res_tx, res_rx): (Sender[PackGcDone], Receiver[PackGcDone]) = channel.new(1u64)
+        let wake_tx = match view c.heads.wake {
+            Some(w) => Some(channel.sender(w)),
+            None => None,
+        }
+        let handle = task.spawn(
+            tasks,
+            bytes HEAD_READER_BYTES,
+            take root,
+            take requests,
+            take jobs_rx,
+            take res_tx,
+            take wake_tx,
+            pack_gc_worker_task,
+        )
+        c
+            .pack_gc_worker = Some(PackGcWorker(
+            jobs: take jobs_tx,
+            results: take res_rx,
+            workers: take workers,
+            task: take handle,
+            busy: false,
+        ))
+    }
+    let doomed = cut_pins_expire(c, mut db, now_ms)?
+    reap_cut_index(c, mut db)?
+    let pins = pack_gc_pins(c, db)?
+    let (take pinned_cuts, take owned_cuts) = gc_cut_inventory(c, db)?
+    let before = gc_sightings(c, db)?
+    refill(mut c.gc_lists, now_ms)
+    let job = PackGcJob(
+        fleet: fleet_key(d),
+        doomed: take doomed,
+        pins: take pins,
+        pinned_cuts: take pinned_cuts,
+        owned_cuts: take owned_cuts,
+        before: take before,
+        tokens_milli: c.gc_lists.tokens_milli,
+        grace_ms: c.pack_gc.grace_ms,
+        max_deletes: c.pack_gc.max_deletes,
+        now_ms,
+    )
+    if let Some(mut w) = c.pack_gc_worker {
+        if let Ok(()) = channel.try_send(w.jobs, take job) {
+            w.busy = true
+        }
+    }
     Ok(())
 }

@@ -111,24 +111,59 @@ fn resend_due(asked_ns: u64, now: u64) -> u64 noalloc {
 pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
     if list.len(d.wants) > 0u64
         || map.len(c.routes.pending) > 0u64
-        || list.len(c.routes.local) > 0u64 {
+        || map.len(c.routes.pages) > 0u64
+        || list.len(c.routes.local) > 0u64
+        || c.scheduler.drain.active {
         return now
     }
     let mut due = 18446744073709551615u64
-    if c.scheduler.drain.active || c.scheduler.sweep.out > 0u64 || map.len(c.hot) > 0u64 {
-        due = order.min(due, int.saturating_add(now, 5000000u64))
+    if c.cold_heads_per_s > 0u64
+        && c.scheduler.sweep.out < c.background
+        && c.scheduler.sweep.next_at > 0u64 {
+        due = order.min(due, c.scheduler.sweep.next_at)
     }
-    for r in c.heads.readers {
-        if r.busy {
-            due = order.min(due, int.saturating_add(now, 5000000u64))
-            break
+    for (place, h) in c.hot {
+        let row = view h.row
+        let has_permits = list.len(row.kernel.open_permits) != 0u64
+        let needs_head = row.head_store == None || has_permits || !h.hosted
+        if needs_head && h.reading == None {
+            let at = if h.read_at == 0u64 {
+                now
+            } else {
+                int.saturating_add(h.read_at, HEAD_NS)
+            }
+            due = order.min(due, at)
+        }
+        if row.head_store != None {
+            if !has_permits {
+                if !h.hosted {
+                    let at = if h.sent_at == 0u64 {
+                        now
+                    } else {
+                        int.saturating_add(h.sent_at, SERVE_NS)
+                    }
+                    due = order.min(due, at)
+                }
+            } else {
+                let claim_at = if h.sent_at == 0u64 {
+                    now
+                } else {
+                    int.saturating_add(h.sent_at, RESEND_NS)
+                }
+                due = order.min(due, claim_at)
+                if map.contains(d.hot, place) {
+                    due = order.min(due, resend_due(stamp(d.moved_at, place), now))
+                }
+            }
         }
     }
-    for (_, row) in d.hot {
+    for (place, row) in d.hot {
         if row.outcome == None {
-            due = order.min(due, int.saturating_add(now, ASSIGN_RESEND_NS))
-            break
+            due = order.min(due, resend_due(stamp(d.sent_at, place), now))
         }
+    }
+    if map.len(c.erases) > 0u64 {
+        due = order.min(due, erase_next_due(c, now))
     }
     if option.is_some(c.dns) {
         due = order.min(due, int.saturating_add(now, 200000000u64))
@@ -167,11 +202,133 @@ pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
     due
 }
 
+type LocalDeliveryJob: send {
+    place: u64,
+    node: u64,
+    order: Order,
+    signature: Bytes,
+    policies: Bytes
+}
+
+type LocalDeliveryOutcome: send =
+    LocalDeliveryResign(u64)
+    | LocalDeliveryTaken
+    | LocalDeliveryRefused(String)
+    | LocalDeliveryRetry
+
+type LocalDeliveryResult: send {
+    place: u64,
+    generation: u64,
+    incarnation: u64,
+    outcome: LocalDeliveryOutcome
+}
+
+type LocalDeliveryWorker {
+    jobs: Sender[LocalDeliveryJob],
+    results: Receiver[LocalDeliveryResult],
+    task: Task[()]
+}
+
+fn local_delivery_worker_task(
+    net: Net,
+    clock: Clock,
+    take jobs: Receiver[LocalDeliveryJob],
+    take results: Sender[LocalDeliveryResult],
+    take wake: Sender[()],
+) waits {
+    while let Ok(take job) = channel.receive(jobs) {
+        let LocalDeliveryJob(
+            place,
+            node: target_node,
+            order: take order,
+            signature: take signature,
+            policies: take policies,
+        ) = take job
+        let now = host.mono_ns(clock)
+        let outcome: LocalDeliveryOutcome = match platform.operator.exchange(
+            net,
+            "fleet",
+            "operator.sock",
+            NodeAsk,
+            REGISTRATION_FRAME,
+            At(clock, std.clock.deadline_after_ms(now, HEAD_OP_MS)),
+        ) {
+            Some(NodeAnswer(node)) if node.enrolled == Some(target_node) => {
+                if node.incarnation > order.incarnation {
+                    LocalDeliveryResign(node.incarnation)
+                } else if node.incarnation != order.incarnation {
+                    LocalDeliveryRetry
+                } else {
+                    let mut policies_ok = true
+                    if list.len(policies) > 0u64 {
+                        let delivered = platform.operator.exchange(
+                            net,
+                            "fleet",
+                            "operator.sock",
+                            HorizonPoliciesAsk(clone(order.scope), clone(policies)),
+                            REGISTRATION_FRAME,
+                            At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+                        )
+                        if let Some(HorizonPoliciesAnswer) = delivered {} else {
+                            policies_ok = false
+                        }
+                    }
+                    if !policies_ok {
+                        LocalDeliveryRetry
+                    } else {
+                        let ask: platform.operator.Ask = AssignAsk(
+                            clone(order.group),
+                            place,
+                            target_node,
+                            order.incarnation,
+                            order.generation,
+                            clone(order.scope),
+                            take signature,
+                        )
+                        match platform.operator.exchange(
+                            net,
+                            "fleet",
+                            "operator.sock",
+                            ask,
+                            REGISTRATION_FRAME,
+                            At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HEAD_OP_MS)),
+                        ) {
+                            Some(
+                                NodeAnswer(done),
+                            ) if done.enrolled == Some(target_node)
+                                && done.incarnation == order.incarnation => LocalDeliveryTaken,
+                            Some(
+                                ErrorAnswer(class, words),
+                            ) if platform.operator.order_refusal_final(class) => {
+                                LocalDeliveryRefused(clone(words))
+                            },
+                            _ => LocalDeliveryRetry,
+                        }
+                    }
+                }
+            },
+            _ => LocalDeliveryRetry,
+        }
+        let _ = channel.send(
+            results,
+            LocalDeliveryResult(
+                place,
+                generation: order.generation,
+                incarnation: order.incarnation,
+                outcome: take outcome,
+            ),
+        )
+        let _ = channel.try_send(wake, ())
+    }
+}
+
 pub type Deliveries {
     compute_config: Option[compute_host.Config],
     worker_seal: Option[WorkerSeal],
     time_source: TimeSource,
     local_catalog_net: Option[Net],
+    local_delivery_worker: Option[LocalDeliveryWorker],
+    local_delivery_inflight: Map[u64, bool],
     founder_desk: FounderDesk,
     /// Whether the last stream need request went unanswered, and how often answers resumed.
     catalog_silent: bool,
@@ -188,6 +345,8 @@ pub type Deliveries {
     staging: Map[u64, bool],
     sent_at: Map[u64, u64],
     moved_at: Map[u64, u64],
+    horizon_policy_cache: Map[Bytes, (u64, Bytes)],
+    move_sigs: Map[(u64, u64, u64, u64, fleet_kernel.move_kernel.Id16), (Bytes, Bytes)],
     horizon_answered: Map[u64, (u64, u64, List[HorizonTimeEntry])],
     fork_source_cursor: Option[Bytes],
     cut_pin_cursor: Option[Bytes],
@@ -365,6 +524,8 @@ pub fn delivery_open(
         worker_seal: None,
         time_source: ClockUnsynchronized,
         local_catalog_net: None,
+        local_delivery_worker: None,
+        local_delivery_inflight: map.new(),
         founder_desk: founder_desk_new(),
         catalog_silent: false,
         catalog_returns: 0,
@@ -380,6 +541,8 @@ pub fn delivery_open(
         staging: map.new(),
         sent_at: map.new(),
         moved_at: map.new(),
+        horizon_policy_cache: map.new(),
+        move_sigs: map.new(),
         horizon_answered: map.new(),
         fork_source_cursor: None,
         cut_pin_cursor: None,
@@ -628,6 +791,41 @@ pub fn delivery_pump(
     mut hub: host_links.HostLinks,
     clock: Clock,
 ) -> Result[(), MoveError] waits {
+    let mut completed: List[LocalDeliveryResult] = list.new()
+    if let Some(w) = view d.local_delivery_worker {
+        while let Ok(take res) = channel.try_receive(w.results) {
+            let _ = map.remove(mut d.local_delivery_inflight, res.place)
+            list.push(mut completed, take res)
+        }
+    }
+    for take res in take completed {
+        let LocalDeliveryResult(place, generation, incarnation, outcome: take outcome) = take res
+        let mut row = match map.get(d.hot, place) {
+            Some(stored) => clone(stored),
+            None => continue,
+        }
+        if row.outcome != None
+            || row.order.generation != generation
+            || row.order.incarnation != incarnation {
+            continue
+        }
+        match take outcome {
+            LocalDeliveryResign(next_incarnation) => {
+                let _ = resign_order(mut d, mut c, mut db, row, next_incarnation)?
+            },
+            LocalDeliveryTaken => {
+                row.outcome = Some(Taken)
+                save_delivery(mut d, mut db, place, take row)?
+            },
+            LocalDeliveryRefused(take words) => {
+                if host_requested_place(c, db, place)? {
+                    row.outcome = Some(Refusal(take words))
+                    order_refused(mut d, mut c, mut db, place, take row)?
+                }
+            },
+            LocalDeliveryRetry => (),
+        }
+    }
     let now = host.mono_ns(clock)
     for place in delivery_places(d) {
         let mut row = match map.get(d.hot, place) {
@@ -644,8 +842,67 @@ pub fn delivery_pump(
             continue
         }
         let local = m.node == host_links.local_node(hub)
-        let incarnation = if local {
+        if local {
             let Some(net) = d.local_catalog_net else {
+                continue
+            }
+            let sent = stamp(d.sent_at, place)
+            if sent != 0 && now - sent < ASSIGN_RESEND_NS {
+                continue
+            }
+            if option.is_some(c.heads.wake) && option.is_some(c.heads.tasks) {
+                if map.contains(d.local_delivery_inflight, place) {
+                    continue
+                }
+                if option.is_none(d.local_delivery_worker) {
+                    let Some(tasks) = c.heads.tasks else {
+                        continue
+                    }
+                    let Some(wake) = view c.heads.wake else {
+                        continue
+                    }
+                    let (
+                        jobs_tx,
+                        jobs_rx,
+                    ): (Sender[LocalDeliveryJob], Receiver[LocalDeliveryJob]) = channel.new(64u64)
+                    let (
+                        res_tx,
+                        res_rx,
+                    ): (
+                        Sender[LocalDeliveryResult],
+                        Receiver[LocalDeliveryResult],
+                    ) = channel.new(64u64)
+                    let handle = task.spawn(
+                        tasks,
+                        bytes HEAD_READER_BYTES,
+                        net,
+                        clock,
+                        take jobs_rx,
+                        take res_tx,
+                        channel.sender(wake),
+                        local_delivery_worker_task,
+                    )
+                    d
+                        .local_delivery_worker = Some(LocalDeliveryWorker(
+                        jobs: take jobs_tx,
+                        results: take res_rx,
+                        task: take handle,
+                    ))
+                }
+                map.insert(mut d.sent_at, place, now)
+                let policies = order_horizon_policies(c, mut d, db, row.order.scope)?
+                let job = LocalDeliveryJob(
+                    place,
+                    node: m.node,
+                    order: clone(row.order),
+                    signature: clone(row.signature),
+                    policies: take policies,
+                )
+                if let Some(w) = view d.local_delivery_worker {
+                    if let Ok(()) = channel.try_send(w.jobs, take job) {
+                        map.insert(mut d.local_delivery_inflight, place, true)
+                    }
+                }
                 continue
             }
             let observed = platform.operator.exchange(
@@ -662,26 +919,20 @@ pub fn delivery_pump(
             if node.enrolled != Some(m.node) {
                 continue
             }
-            node.incarnation
-        } else {
-            m.incarnation
-        }
-        if incarnation > row.order.incarnation {
-            let Some(take renewed) = resign_order(mut d, mut c, mut db, row, incarnation)? else {
+            let incarnation = node.incarnation
+            if incarnation > row.order.incarnation {
+                let Some(
+                    take renewed,
+                ) = resign_order(mut d, mut c, mut db, row, incarnation)? else {
+                    continue
+                }
+                row = take renewed
+            }
+            if incarnation != row.order.incarnation {
                 continue
             }
-            row = take renewed
-        }
-        if incarnation != row.order.incarnation
-            || now - stamp(d.sent_at, place) < ASSIGN_RESEND_NS {
-            continue
-        }
-        map.insert(mut d.sent_at, place, now)
-        let policies = order_horizon_policies(c, d, db, row.order.scope)?
-        if local {
-            let Some(net) = d.local_catalog_net else {
-                continue
-            }
+            map.insert(mut d.sent_at, place, now)
+            let policies = order_horizon_policies(c, mut d, db, row.order.scope)?
             if list.len(policies) > 0u64 {
                 let delivered = platform.operator.exchange(
                     net,
@@ -725,6 +976,21 @@ pub fn delivery_pump(
                 }
             }
         } else {
+            let incarnation = m.incarnation
+            if incarnation > row.order.incarnation {
+                let Some(
+                    take renewed,
+                ) = resign_order(mut d, mut c, mut db, row, incarnation)? else {
+                    continue
+                }
+                row = take renewed
+            }
+            if incarnation != row.order.incarnation
+                || now - stamp(d.sent_at, place) < ASSIGN_RESEND_NS {
+                continue
+            }
+            map.insert(mut d.sent_at, place, now)
+            let policies = order_horizon_policies(c, mut d, db, row.order.scope)?
             send_order(
                 mut hub,
                 m.node,
@@ -739,17 +1005,38 @@ pub fn delivery_pump(
 
 fn order_horizon_policies(
     c: Control,
-    d: Deliveries,
+    mut d: Deliveries,
     db: store.Db,
     scope: Bytes,
 ) -> Result[Bytes, MoveError] waits {
+    let Some(state) = option.copied(map.get(c.horizon_scopes, scope)) else {
+        return Ok(list.new())
+    }
+    if let Some((rev, raw)) = map.get(d.horizon_policy_cache, scope) {
+        if rev == state.revision {
+            return Ok(clone(raw))
+        }
+    }
     let policies = horizon_policies_for_scope(c, d, db, scope)?
     let mut raw: Bytes = list.new()
     if list.len(policies) > 0u64 {
         let codec: std.codec.Codec[List[store.horizon.SignedHorizonPolicy]] = std.codec.of()
         let _ = std.codec.encode(codec, mut raw, policies) ?=> |_| Storage
     }
+    map.insert(mut d.horizon_policy_cache, clone(scope), (state.revision, clone(raw)))
     Ok(take raw)
+}
+
+fn forget_move_sigs(mut d: Deliveries, place: u64) {
+    let mut stale: List[(u64, u64, u64, u64, fleet_kernel.move_kernel.Id16)] = list.new()
+    for (key, _) in d.move_sigs {
+        if key.0 == place {
+            list.push(mut stale, key)
+        }
+    }
+    for key in stale {
+        let _ = map.remove(mut d.move_sigs, key)
+    }
 }
 
 fn send_order(
@@ -778,18 +1065,25 @@ pub fn move_pump(
 ) -> Result[(), MoveError] waits {
     let now = host.mono_ns(clock)
     for place in delivery_places(d) {
-        let Some(deployed) = map.get(d.hot, place) else {
-            continue
+        let (take dep_group, take dep_scope) = match map.get(d.hot, place) {
+            Some(deployed) => (clone(deployed.order.group), clone(deployed.order.scope)),
+            None => continue,
         }
         let Some(hot_entry) = map.get(c.hot, place) else {
             continue
         }
         let row = view hot_entry.row
-        if list.len(row.kernel.open_permits) == 0
-            || now - stamp(d.moved_at, place) < ASSIGN_RESEND_NS {
+        if list.len(row.kernel.open_permits) == 0 {
+            if map.len(d.move_sigs) > 0 {
+                forget_move_sigs(mut d, place)
+            }
+            continue
+        }
+        if now - stamp(d.moved_at, place) < ASSIGN_RESEND_NS {
             continue
         }
         map.insert(mut d.moved_at, place, now)
+        let policies = order_horizon_policies(c, mut d, db, dep_scope)?
         for entry in row.kernel.outbox {
             let IssueClaim(target, inc, generation, auth) = entry.cmd else {
                 continue
@@ -801,23 +1095,30 @@ pub fn move_pump(
                 continue
             }
             let order = Order(
-                group: clone(deployed.order.group),
+                group: clone(dep_group),
                 place,
                 node: target,
                 incarnation: inc,
                 generation,
-                scope: clone(deployed.order.scope),
+                scope: clone(dep_scope),
             )
-            let claim = claim_envelope(auth)
-            let Some(take signature) = sign_bytes(d.signer, move_message(order, claim)) else {
-                return Error(Storage)
+            let sig_key = (place, target, inc, generation, auth.attempt)
+            let (take claim, take signature) = match map.get(d.move_sigs, sig_key) {
+                Some((cached_claim, cached_sig)) => (clone(cached_claim), clone(cached_sig)),
+                None => {
+                    let claim = claim_envelope(auth)
+                    let Some(take sig) = sign_bytes(d.signer, move_message(order, claim)) else {
+                        return Error(Storage)
+                    }
+                    map.insert(mut d.move_sigs, sig_key, (clone(claim), clone(sig)))
+                    (take claim, take sig)
+                },
             }
-            let policies = order_horizon_policies(c, d, db, order.scope)?
             send_order(
                 mut hub,
                 target,
                 order.scope,
-                take policies,
+                clone(policies),
                 Move(place, clone(order), take claim, take signature),
             )
         }
@@ -929,6 +1230,7 @@ fn order_refused(
     let _ = map.remove(mut d.hot, place)
     let _ = map.remove(mut d.sent_at, place)
     let _ = map.remove(mut d.moved_at, place)
+    forget_move_sigs(mut d, place)
     Ok(())
 }
 

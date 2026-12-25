@@ -29,6 +29,8 @@ fn reader_matches(policy: platform.operator.Readers, label: Option[String]) -> b
     }
 }
 
+const READER_PLAN_REFRESH_NS: u64 = 3000000000
+
 fn forget_departed_readers(mut c: Control, hub: host_links.HostLinks) {
     let mut departed: List[u64] = list.new()
     for (node, plan) in c.reader_plans {
@@ -43,6 +45,8 @@ fn forget_departed_readers(mut c: Control, hub: host_links.HostLinks) {
     }
     for node in departed {
         let _ = map.remove(mut c.reader_plans, node)
+        let _ = map.remove(mut c.reader_plan_sent, node)
+        let _ = map.remove(mut c.routes.synced, node)
     }
 }
 
@@ -79,6 +83,16 @@ fn reader_plan(
         || target.status != Serving
         || node != c.me && !eligible(c, hub, node) {
         return Ok(take plan)
+    }
+    let mut prev_readers: Map[u64, platform.operator.ReaderGeneration] = map.new()
+    if let Some(previous) = map.get(c.reader_plans, node) {
+        if previous.incarnation == incarnation
+            && gauge.sample >= previous.sample
+            && gauge.sample - previous.sample < platform.READER_SAMPLE_NS {
+            for old in previous.readers {
+                map.insert(mut prev_readers, old.place, clone(old))
+            }
+        }
     }
     let mut free = int.saturating_sub(gauge.capacity_bytes, gauge.resident_bytes)
     let rd = store.reader(db) ?=> |_| Storage
@@ -124,21 +138,13 @@ fn reader_plan(
             || sent.outcome != Some(Taken) {
             continue
         }
-        let mut generation = gauge.sample
-        if let Some(previous) = map.get(c.reader_plans, node) {
-            if previous.incarnation == incarnation
-                && gauge.sample >= previous.sample
-                && gauge.sample - previous.sample < platform.READER_SAMPLE_NS {
-                for old in previous.readers {
-                    if old.place == place
-                        && old.holder == holder
-                        && old.group == group
-                        && old.resident_limit == demand.resident_limit {
-                        generation = old.generation
-                        break
-                    }
-                }
-            }
+        let generation = match map.get(prev_readers, place) {
+            Some(
+                old,
+            ) if old.holder == holder
+                && old.group == group
+                && old.resident_limit == demand.resident_limit => old.generation,
+            _ => gauge.sample,
         }
         free -= demand.resident_limit
         list.push(
@@ -167,23 +173,39 @@ fn plan_for_report(
     if gauge.sample == 0 {
         return Ok(None)
     }
-    if let Some(old) = map.get(c.reader_plans, node) {
+    let previous = map.get(c.reader_plans, node)
+    if let Some(old) = view previous {
         if old.incarnation > incarnation
             || old.incarnation == incarnation && old.sample >= gauge.sample {
             return Ok(None)
         }
     }
     let plan = reader_plan(c, d, db, hub, node, incarnation, gauge)?
-    let send_plan = list.len(plan.readers) != 0
-        || match map.get(c.reader_plans, node) {
-            Some(old) => list.len(old.readers) != 0,
-            None => false,
-        }
+    let had_readers = match view previous {
+        Some(old) => list.len(old.readers) != 0,
+        None => false,
+    }
+    let changed = match view previous {
+        Some(old) => old.incarnation != incarnation || old.readers != plan.readers,
+        None => list.len(plan.readers) != 0,
+    }
     map.insert(mut c.reader_plans, node, clone(plan))
-    if !send_plan {
+    if list.len(plan.readers) == 0 && !had_readers {
+        return Ok(None)
+    }
+    let refresh_due = match option.copied(map.get(c.reader_plan_sent, node)) {
+        Some(
+            (sent_inc, sent_sample),
+        ) => sent_inc != incarnation
+            || gauge.sample < sent_sample
+            || gauge.sample - sent_sample >= READER_PLAN_REFRESH_NS,
+        None => true,
+    }
+    if !changed && !refresh_due {
         return Ok(None)
     }
     let signature = sign_bytes(d.signer, platform.operator.reader_plan_message(plan))
         ?=> |_| Storage
+    map.insert(mut c.reader_plan_sent, node, (incarnation, gauge.sample))
     Ok(Some((take plan, take signature)))
 }

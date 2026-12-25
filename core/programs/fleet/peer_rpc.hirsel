@@ -21,6 +21,7 @@ type Body: codec + send =
     Join
     | Fetch(u64)
     | Row(fleet_kernel.roster.Member, fleet_kernel.health.Observation)
+    | Rows(List[(fleet_kernel.roster.Member, fleet_kernel.health.Observation)])
     | Rpc(nonce: u64, data: Bytes)
     | PlaceFrame(u64, u64, Bytes)
     | Bind
@@ -231,14 +232,36 @@ fn receive_frame(
                             && msg.incarnation > m.incarnation
                     )
             ) {
-            let before = (member(h, row.node), health(h, row.node))
-            if let Ok(()) = install(mut h, row) {
-                let wrapped = row.node <= h.cursor
-                h.cursor = row.node
-                if member(h, row.node) == Some(row) {
-                    observe(mut h, row.node, sample, msg.incarnation)
+            let _ = apply_roster_row(mut h, row, sample, msg.incarnation)
+        }
+        return
+    }
+    if let Rows(batch) = view msg.body {
+        if m.node == h.local.controller {
+            let mut changed = false
+            let mut wrapped = false
+            let mut valid = msg.incarnation == m.incarnation
+            if !valid {
+                for (row, _) in batch {
+                    if row.node == m.node
+                        && row.pin == m.pin
+                        && row.incarnation == msg.incarnation
+                        && msg.incarnation > m.incarnation {
+                        valid = true
+                        break
+                    }
                 }
-                if (member(h, row.node), health(h, row.node)) != before {
+            }
+            if valid {
+                for (row, sample) in batch {
+                    let (
+                        row_changed,
+                        row_wrapped,
+                    ) = apply_roster_row_step(mut h, row, sample, msg.incarnation)
+                    changed = changed || row_changed
+                    wrapped = wrapped || row_wrapped
+                }
+                if changed {
                     sync_now(mut h)
                 } else if wrapped {
                     h
@@ -259,7 +282,7 @@ fn receive_frame(
     remember_peer(mut h, m, heard_at)
     let Envelope(body: take body, ..) = take msg
     match take body {
-        Row(_, _) => (),
+        Row(_, _) | Rows(_) => (),
         WitnessAsk(p) => witness_ask(mut h, m.node, p),
         WitnessPing(p) => {
             if m.node == p.witness.node
@@ -273,9 +296,7 @@ fn receive_frame(
         WitnessResult(p, v) => record_verdict(mut h, m.node, p, v),
         Fetch(after) => {
             if h.local.node == h.local.controller {
-                if let Some(row) = row_after(h, after) {
-                    send_row(mut h, m.node, row)
-                }
+                send_rows_after(mut h, m.node, after)
             }
         },
         Rpc(nonce: nonce, data: take data) => {
@@ -343,32 +364,98 @@ pub fn admit(
     Ok(row)
 }
 
-fn row_after(h: HostLinks, after: u64) -> Option[fleet_kernel.roster.Member] {
-    let mut next: Option[fleet_kernel.roster.Member] = None
-    let mut lowest: Option[fleet_kernel.roster.Member] = None
-    for (_, m) in h.members.rows {
-        let below_next = match next {
-            Some(n) => m.node < n.node,
-            None => true,
+const SYNC_PAGE_MAX: u64 = 8
+
+fn apply_roster_row_step(
+    mut h: HostLinks,
+    row: fleet_kernel.roster.Member,
+    sample: fleet_kernel.health.Observation,
+    authority: u64,
+) -> (bool, bool) {
+    let before = (member(h, row.node), health(h, row.node))
+    if let Ok(()) = install(mut h, row) {
+        let wrapped = row.node <= h.cursor
+        h.cursor = row.node
+        if member(h, row.node) == Some(row) {
+            observe(mut h, row.node, sample, authority)
         }
-        if m.node > after && below_next {
-            next = Some(m)
-        }
-        let below_lowest = match lowest {
-            Some(n) => m.node < n.node,
-            None => true,
-        }
-        if below_lowest {
-            lowest = Some(m)
+        return ((member(h, row.node), health(h, row.node)) != before, wrapped)
+    }
+    (false, false)
+}
+
+fn apply_roster_row(
+    mut h: HostLinks,
+    row: fleet_kernel.roster.Member,
+    sample: fleet_kernel.health.Observation,
+    authority: u64,
+) -> bool {
+    let (changed, wrapped) = apply_roster_row_step(mut h, row, sample, authority)
+    if changed {
+        sync_now(mut h)
+    } else if wrapped {
+        h.sync_after = order.max(h.sync_after, int.saturating_add(h.sync_started, SYNC_PASS_NS))
+        h.sync_started = h.sync_after
+    }
+    changed
+}
+
+fn send_rows_after(mut h: HostLinks, dst: u64, after: u64) {
+    let total = list.len(h.sorted_members)
+    if total == 0u64 {
+        return
+    }
+    let mut lo = 0u64
+    let mut hi = total
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if h.sorted_members[mid].node <= after {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
     }
-    match next {
-        Some(m) => Some(m),
-        None => lowest,
+    let start = if lo < total {
+        lo
+    } else {
+        0u64
+    }
+    let count = order.min(SYNC_PAGE_MAX, total)
+    let now = std.clock.boot_ns(h.clock)
+    let co: std.codec.Codec[Envelope] = std.codec.of()
+    let mut batch: List[
+        (fleet_kernel.roster.Member, fleet_kernel.health.Observation),
+    ] = list.with_capacity(count)
+    for k in 0u64 .. count {
+        let idx = (start + k) % total
+        let m = h.sorted_members[idx]
+        let sample = fleet_kernel.health.observation(h.members, h.health, h.local, m.node, now)
+        list.push(mut batch, (m, sample))
+        if list.len(batch) > 1u64 {
+            let probe = Envelope(
+                node: h.local.node,
+                incarnation: h.local.incarnation,
+                body: Rows(clone(batch)),
+            )
+            let fits = match std.codec.encoded_len(co, probe) {
+                Ok(n) => n <= FLEET_PAYLOAD_MAX,
+                Error(_) => false,
+            }
+            if !fits {
+                let _ = list.pop(mut batch)
+                break
+            }
+        }
+    }
+    if list.len(batch) == 1u64 {
+        let (m, sample) = batch[0u64]
+        let _ = transmit(mut h, dst, Row(m, sample))
+    } else if list.len(batch) > 1u64 {
+        let _ = transmit(mut h, dst, Rows(take batch))
     }
 }
 
-/// A pass over the roster asks for a row every 10 ms. Passes that find nothing
+/// A pass over the roster asks for a page every 10 ms. Passes that find nothing
 /// new start this far apart; a changed row starts the next one at once.
 const SYNC_PASS_NS: u64 = 2000000000
 
@@ -383,13 +470,14 @@ fn announce_rows(mut h: HostLinks) {
     if h.local.node != h.local.controller {
         return
     }
-    for m in member_rows(h) {
+    let rows = clone(h.sorted_members)
+    for m in rows {
         let state = (m.revision, health(h, m.node))
         if option.copied(map.get(h.announced, m.node)) == Some(state) {
             continue
         }
         map.insert(mut h.announced, m.node, state)
-        for to in member_rows(h) {
+        for to in rows {
             if to.node != h.local.node && connected(h, to.node) {
                 send_row(mut h, to.node, m)
             }
@@ -434,7 +522,7 @@ pub fn links_deadline(h: HostLinks, now: u64) -> u64 {
         wake = order.min(wake, boot_to_mono(now, boot, h.confirmed_until))
     }
     if self_allowed(h) {
-        for m in member_rows(h) {
+        for m in h.sorted_members {
             if let Some(link) = fleet_link(h, m.node) {
                 if link.ready && dialer(h, m.node) {
                     wake = order.min(wake, link.keepalive)

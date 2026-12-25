@@ -107,6 +107,7 @@ pub type PlacesLimits: codec + key + send {
 pub type PlaceTables {
     namespaces: store.Table[u64, PlaceNamespace],
     approvals: store.Table[Bytes, (PlacesApproval, u64)],
+    approvals_by_holder: store.Index[u64, Bytes, (PlacesApproval, u64), ()],
     tenants: store.Table[Bytes, PlaceTenant],
     grants: store.Table[(u64, u64), PlacesGrant],
     records: store.Table[PlaceIdentity, PlaceRecord],
@@ -199,6 +200,10 @@ fn restore_approval(
     ))
 }
 
+fn by_approval_holder(_request: Bytes, row: (PlacesApproval, u64)) -> Result[u64, Capacity] {
+    Ok(row.0.holder)
+}
+
 fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
     store.evolve(mut d, "fleet.place_namespaces", store.read_list(0, []), (), restore_namespace)?
     store.evolve(mut d, "fleet.place_approvals", store.read_list(0, []), (), restore_approval)?
@@ -206,10 +211,18 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         u64,
         PlaceNamespace,
     ] = store.declare_table(mut d, "fleet.place_namespaces")?
-    let approvals: store.TableDecl[
+    let mut approvals: store.TableDecl[
         Bytes,
         (PlacesApproval, u64),
     ] = store.declare_table(mut d, "fleet.place_approvals")?
+    let approvals_by_holder = store.index_one(
+        mut d,
+        mut approvals,
+        "holder",
+        Many,
+        by_approval_holder,
+        std.codec.key_u64(),
+    )?
     let tenants: store.TableDecl[
         Bytes,
         PlaceTenant,
@@ -233,6 +246,7 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
     Ok(PlaceTables(
         namespaces: store.finish(mut d, take namespaces)?,
         approvals: store.finish(mut d, take approvals)?,
+        approvals_by_holder: take approvals_by_holder,
         tenants: store.finish(mut d, take tenants)?,
         grants: store.finish(mut d, take grants)?,
         records: store.finish(mut d, take records)?,
@@ -380,7 +394,7 @@ fn places_fence(tenure: u64, space: PlaceNamespace) -> u64 {
 }
 
 type Lineage: send =
-    LineageHeld(PlaceNamespace, List[u64])
+    LineageHeld(PlaceNamespace, List[(u64, PlacesGrant)])
     | LineageRefused(platform.operator.PlacesRefusal)
 
 fn grant_lineage(
@@ -388,18 +402,19 @@ fn grant_lineage(
     t: PlaceTables,
     generation: u64,
     leaf: u64,
-) -> Result[Option[List[u64]], store.Error] {
-    let mut chain: List[u64] = list.new()
+) -> Result[Option[List[(u64, PlacesGrant)]], store.Error] {
+    let mut chain: List[(u64, PlacesGrant)] = list.new()
     let mut at = leaf
     while list.len(chain) < GRANT_DEPTH {
         let Some(grant) = store.fetch(tx, t.grants, (generation, at))? else {
             return Ok(None)
         }
-        list.push(mut chain, at)
-        let Some(parent) = grant.parent else {
+        let parent = grant.parent
+        list.push(mut chain, (at, grant))
+        let Some(next) = parent else {
             return Ok(Some(take chain))
         }
-        at = parent
+        at = next
     }
     Ok(None)
 }
@@ -415,19 +430,14 @@ fn authorized(
     let Some(take space) = store.fetch(tx, t.namespaces, generation)? else {
         return Ok(LineageRefused(PlacesDenied))
     }
-    let Some(own) = store.fetch(tx, t.grants, (generation, ask.grant))? else {
-        return Ok(LineageRefused(PlacesDenied))
-    }
-    if own.holder != ask.place || (own.rights & right) != right {
-        return Ok(LineageRefused(PlacesDenied))
-    }
     let Some(take chain) = grant_lineage(tx, t, generation, ask.grant)? else {
         return Ok(LineageRefused(PlacesDenied))
     }
-    for id in chain {
-        let Some(grant) = store.fetch(tx, t.grants, (generation, id))? else {
-            return Ok(LineageRefused(PlacesDenied))
-        }
+    let own = chain[0u64].1
+    if own.holder != ask.place || (own.rights & right) != right {
+        return Ok(LineageRefused(PlacesDenied))
+    }
+    for (_, grant) in chain {
         if grant.ended {
             return Ok(LineageRefused(PlacesDenied))
         }
@@ -443,7 +453,7 @@ fn charge_place(
     mut tx: store.Tx,
     t: PlaceTables,
     generation: u64,
-    chain: List[u64],
+    chain: List[(u64, PlacesGrant)],
     mut space: PlaceNamespace,
     up: bool,
 ) -> Result[Option[platform.operator.PlacesRefusal], store.Error] {
@@ -451,15 +461,10 @@ fn charge_place(
         return Error(Conflict("Place tenant account"))
     }
     let mut tenant = take funded
-    let mut grants: List[(u64, PlacesGrant)] = list.new()
-    for id in chain {
-        let Some(take grant) = store.fetch(tx, t.grants, (generation, id))? else {
-            return Error(Conflict("Place charge lineage"))
-        }
+    for (_, grant) in chain {
         if up && grant.held >= grant.limit {
             return Ok(Some(PlacesGrantFull(grant.limit)))
         }
-        list.push(mut grants, (id, take grant))
     }
     if up {
         if space.held >= space.limit {
@@ -472,7 +477,7 @@ fn charge_place(
     space.held = shifted(space.held, up)?
     tenant.held = shifted(tenant.held, up)?
     store.put(mut tx, t.tenants, space.tenant, tenant)?
-    for (id, grant) in grants {
+    for (id, grant) in chain {
         let mut next = clone(grant)
         next.held = shifted(next.held, up)?
         store.put(mut tx, t.grants, (generation, id), next)?
@@ -678,17 +683,22 @@ fn delegate_in(
     }
     let mut space = take held
     if let WithdrawPlaces(id) = view ask.action {
-        let Some(take found) = store.fetch(tx, t.grants, (generation, id))? else {
-            return Ok(PlacesRefused(PlacesUnknown))
-        }
         let Some(line) = grant_lineage(tx, t, generation, id)? else {
             return Ok(PlacesRefused(PlacesUnknown))
         }
-        if !std.list.contains(line, ask.grant) {
+        let mut ancestor = false
+        for (grant_id, _) in line {
+            if grant_id == ask.grant {
+                ancestor = true
+                break
+            }
+        }
+        if !ancestor {
             return Ok(PlacesRefused(PlacesDenied))
         }
+        let found = line[0u64].1
         if !found.ended {
-            let mut grant = take found
+            let mut grant = clone(found)
             grant.ended = true
             space.withdrawals += 1
             store.put(mut tx, t.grants, (generation, id), grant)?
@@ -703,9 +713,7 @@ fn delegate_in(
     if let Some(take answer) = replay_receipt(tx, t, ask, request)? {
         return Ok(take answer)
     }
-    let Some(own) = store.fetch(tx, t.grants, (generation, ask.grant))? else {
-        return Ok(PlacesRefused(PlacesDenied))
-    }
+    let own = chain[0u64].1
     // A root grant approved before the rights were narrowed still carries undefined bits.
     if rights == 0 || (rights & own.rights & PLACES_RIGHTS) != rights || limit > own.limit {
         return Ok(PlacesRefused(PlacesDenied))
@@ -946,8 +954,8 @@ fn held_places(
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
     let t = view c.tables.identities
-    let first: store.Bound[Bytes] = Unbounded
-    let mut rows = store.scan(reader, snap, t.approvals, first, Unbounded) ?=> |_| Storage
+    let mut rows = store.find(reader, snap, t.approvals_by_holder, Included(place), Included(place))
+        ?=> |_| Storage
     while let Some((_, (approval, generation))) = store.next(reader, mut rows) ?=> |_| Storage {
         if approval.holder != place {
             continue
@@ -967,13 +975,8 @@ fn held_places(
 
 /// A holder has one namespace, so its Catalog finds the grant by asking as itself.
 fn holds_namespace(tx: store.Tx, t: PlaceTables, holder: u64) -> Result[bool, store.Error] {
-    let mut approved = store.range(tx, t.approvals, Unbounded, Unbounded)?
-    while let Some((_, (other, _))) = store.next_in(tx, mut approved)? {
-        if other.holder == holder {
-            return Ok(true)
-        }
-    }
-    Ok(false)
+    let mut approved = store.lookup(tx, t.approvals_by_holder, Included(holder), Included(holder))?
+    Ok(option.is_some(store.next_indexed(mut approved)?))
 }
 
 /// One Place holds at most one namespace.

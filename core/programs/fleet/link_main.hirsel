@@ -22,7 +22,18 @@ type InFlight {
     seq: u64,
     request: Bytes,
     place: u64,
+    want: platform.operator.PlaceWant,
     sent_ns: u64
+}
+
+fn max_want_seq(wants: List[InFlight]) -> u64 noalloc {
+    let mut after = 0u64
+    for w in wants {
+        if w.seq > after {
+            after = w.seq
+        }
+    }
+    after
 }
 
 fn parse_batch(text: String) -> Option[u64] {
@@ -46,17 +57,15 @@ fn send_wants(
     window: u64,
     mut wants: List[InFlight],
 ) waits {
+    let mut after = max_want_seq(wants)
     while list.len(wants) < window {
-        let mut after = 0u64
-        for w in wants {
-            if w.seq > after {
-                after = w.seq
-            }
-        }
         let Some(
             PlaceNeedAnswer(Some((seq, take want))),
         ) = ask_host(n, c, PlaceNeedAsk(after)) else {
             return
+        }
+        if seq > after {
+            after = seq
         }
         list.push(
             mut wants,
@@ -64,6 +73,7 @@ fn send_wants(
                 seq,
                 request: clone(want.request),
                 place: want.place,
+                want: clone(want),
                 sent_ns: host.mono_ns(c),
             ),
         )
@@ -72,38 +82,20 @@ fn send_wants(
 }
 
 fn resend_wants(
-    n: Net,
     c: Clock,
     mut hub: host_links.HostLinks,
     controller: u64,
     mut wants: List[InFlight],
-) -> bool waits {
-    let mut kept: List[InFlight] = list.new()
-    for w in wants {
-        if host.mono_ns(c) - w.sent_ns < PLACE_RESEND_NS {
-            list.push(mut kept, clone(w))
-            continue
+) {
+    let now = host.mono_ns(c)
+    let mut i = 0u64
+    while i < list.len(wants) {
+        if now - wants[i].sent_ns >= PLACE_RESEND_NS {
+            wants[i].sent_ns = now
+            live.send_stream(mut hub, controller, PlaceAsk(clone(wants[i].want)))
         }
-        if let Some(
-            PlaceNeedAnswer(Some((seq, take want))),
-        ) = ask_host(n, c, PlaceNeedAsk(w.seq - 1u64)) {
-            if seq == w.seq {
-                list.push(
-                    mut kept,
-                    InFlight(
-                        seq,
-                        request: clone(want.request),
-                        place: want.place,
-                        sent_ns: host.mono_ns(c),
-                    ),
-                )
-                live.send_stream(mut hub, controller, PlaceAsk(take want))
-            }
-        }
+        i += 1
     }
-    let dropped = list.len(kept) < list.len(wants)
-    wants = take kept
-    dropped
 }
 
 /// One repeated host question. `due` asks it again; `owed` holds that until the
@@ -526,9 +518,7 @@ fn ask_host_due(
     mut d: Desk,
 ) waits {
     ask_horizon(n, c, mut hub, controller, mut d)
-    if resend_wants(n, c, mut hub, controller, mut d.wants) {
-        d.want_more = true
-    }
+    resend_wants(c, mut hub, controller, mut d.wants)
     if d.needs_ns == 0u64 || host.mono_ns(c) - d.needs_ns >= PLACE_RESEND_NS {
         d.needs_ns = host.mono_ns(c)
         ask_needs(n, c, mut hub, controller, mut d)
@@ -538,6 +528,519 @@ fn ask_host_due(
         ask_registrations(n, c, mut hub, controller, mut d)
         ask_streams(n, c, mut hub, controller, mut d)
     }
+}
+
+type DeskPollReq: send {
+    do_needs: bool,
+    do_horizon: bool,
+    do_report: bool,
+    want_more: bool,
+    want_after: u64,
+    want_room: u64,
+    approval: bool,
+    execution: bool,
+    fork_seat: bool,
+    fork_seat_cursor: Option[Bytes],
+    fork_source: bool,
+    fork_source_cursor: Option[Bytes],
+    cut_pin: bool,
+    cut_pin_cursor: Option[Bytes],
+    places: bool,
+    places_window: u64,
+    release: bool,
+    registration_due: bool,
+    registration: bool,
+    registration_all: bool,
+    registration_cursor: Option[platform.operator.RegistrationKey],
+    has_pending_reg: bool,
+    stream: bool,
+    stream_cursor: u64,
+}
+
+type DeskPollRes: send {
+    do_needs: bool,
+    do_horizon: bool,
+    do_report: bool,
+    wants: List[(u64, platform.operator.PlaceWant)],
+    approval_ran: bool,
+    approval_found: bool,
+    execution_ran: bool,
+    execution_found: bool,
+    fork_seat_ran: bool,
+    fork_seat_found: bool,
+    fork_seat_cursor: Option[Bytes],
+    fork_source_ran: bool,
+    fork_source_found: bool,
+    fork_source_cursor: Option[Bytes],
+    cut_pin_ran: bool,
+    cut_pin_found: bool,
+    cut_pin_cursor: Option[Bytes],
+    places_ran: bool,
+    places_found: bool,
+    release_ran: bool,
+    release_found: bool,
+    horizon_need: Option[(u64, List[Bytes])],
+    reg_due_ran: bool,
+    reg_due: Option[(u64, platform.operator.RegistrationRow)],
+    reg_ran: bool,
+    reg_row: Option[platform.operator.RegistrationRow],
+    reg_all: bool,
+    stream_ran: bool,
+    stream_found: bool,
+    stream_cursor: u64,
+    frames: List[live.Wire],
+}
+
+type HostIpcJob: send =
+    FireAsk(platform.operator.Ask)
+    | AskPollNode(u64)
+    | AskRouteOrder(platform.operator.RouteOrder, Bytes)
+    | AskRemove(live.Order, Bytes, Bytes)
+    | AskHorizonOrder(Bytes, Bytes, Bytes)
+    | AskStreamNonUse(platform.operator.StreamCoverage, Bytes)
+    | AskStreamClear(platform.operator.StreamClearing, Bytes)
+    | AskHorizonDeliver(u64, Bytes)
+    | AskRegDueDone(u64)
+    | AskMove(u64, live.Order, Bytes, Bytes)
+    | AskAssign(u64, live.Order, Bytes)
+    | AskWantRefill(u64, u64)
+    | AskDeskPoll(DeskPollReq)
+
+type HostIpcResult: send =
+    PollNodeDone(u64, u64, Option[platform.operator.Node])
+    | RouteOrderDone(platform.operator.RouteOrder, Bytes, Option[platform.operator.Answer])
+    | RemoveDone(live.Order, Option[Bytes])
+    | HorizonOrderDone(Bytes, bool)
+    | StreamNonUseDone(platform.operator.StreamCoverage, Option[Bytes])
+    | StreamClearDone(Option[platform.operator.StreamClearReceipt])
+    | HorizonNeedDone(Option[(u64, List[Bytes])])
+    | RegDueDone(Option[(u64, platform.operator.RegistrationRow)])
+    | MoveDone(u64, u64, bool)
+    | AssignDone(u64, u64, Option[live.Outcome])
+    | WantRefillDone(List[(u64, platform.operator.PlaceWant)])
+    | DeskPollDone(DeskPollRes)
+
+fn run_desk_poll(n: Net, c: Clock, take req: DeskPollReq) -> DeskPollRes waits {
+    let mut frames: List[live.Wire] = list.new()
+    let mut wants: List[(u64, platform.operator.PlaceWant)] = list.new()
+    let mut approval_found = false
+    let mut execution_found = false
+    let mut fork_seat_found = false
+    let mut fork_seat_cursor: Option[Bytes] = None
+    let mut fork_source_found = false
+    let mut fork_source_cursor: Option[Bytes] = None
+    let mut cut_pin_found = false
+    let mut cut_pin_cursor: Option[Bytes] = None
+    let mut places_found = false
+    let mut release_found = false
+    if req.do_needs {
+        if req.want_more && req.want_room > 0u64 {
+            let mut after = req.want_after
+            let mut left = req.want_room
+            while left > 0u64 {
+                let Some(
+                    PlaceNeedAnswer(Some((seq, take want))),
+                ) = ask_host(n, c, PlaceNeedAsk(after)) else {
+                    break
+                }
+                if seq > after {
+                    after = seq
+                }
+                list.push(mut wants, (seq, take want))
+                left -= 1u64
+            }
+        }
+        if req.approval {
+            if let Some(
+                ExecutionApprovalNeedAnswer(Some(take body)),
+            ) = ask_host(n, c, ExecutionApprovalNeedAsk) {
+                approval_found = true
+                list.push(mut frames, ExecutionCandidateAsk(take body))
+            }
+        }
+        if req.execution {
+            if let Some(ExecutionNeedAnswer(Some(take body))) = ask_host(n, c, ExecutionNeedAsk) {
+                execution_found = true
+                list.push(mut frames, ExecutionAsk(take body))
+            }
+        }
+        if req.fork_seat {
+            if let Some(
+                ForkSeatNeedAnswer(next, cursor),
+            ) = ask_host(n, c, ForkSeatNeedAsk(clone(req.fork_seat_cursor))) {
+                fork_seat_cursor = take cursor
+                if let Some(take work) = take next {
+                    fork_seat_found = true
+                    let frame: live.Wire = match take work {
+                        ReserveNumber(take q, take sig) => ReserveForkWant(take q, take sig),
+                        WithdrawNumber(
+                            take q,
+                            take proof,
+                            take sig,
+                        ) => AbortFork(take q, take proof, take sig),
+                        InspectNumber(take body, take sig) => InspectFork(take body, take sig),
+                        FinishNumber(take body, take sig) => FinishFork(take body, take sig),
+                    }
+                    list.push(mut frames, take frame)
+                }
+            }
+        }
+        if req.fork_source {
+            if let Some(
+                ForkSourceNeedAnswer(next, cursor),
+            ) = ask_host(n, c, ForkSourceNeedAsk(clone(req.fork_source_cursor))) {
+                fork_source_cursor = take cursor
+                if let Some((take query, take sig)) = take next {
+                    fork_source_found = true
+                    list.push(mut frames, ForkSourceAsk(take query, take sig))
+                }
+            }
+        }
+        if req.cut_pin {
+            if let Some(
+                CutPinNeedAnswer(next, cursor),
+            ) = ask_host(n, c, CutPinNeedAsk(clone(req.cut_pin_cursor))) {
+                cut_pin_cursor = take cursor
+                if let Some((take query, take sig)) = take next {
+                    cut_pin_found = true
+                    list.push(mut frames, CutPinAsk(take query, take sig))
+                }
+            }
+        }
+        if req.places {
+            let mut places_after = 0u64
+            for _ in 0u64 .. req.places_window {
+                let Some(
+                    PlacesNeedAnswer(Some((seq, take ask, take sig))),
+                ) = ask_host(n, c, PlacesNeedAsk(places_after)) else {
+                    break
+                }
+                places_after = seq
+                list.push(mut frames, PlacesAskFrame(take ask, take sig))
+            }
+            places_found = places_after != 0u64
+        }
+        if req.release {
+            if let Some(
+                HorizonReleaseNeedAnswer(Some(take release)),
+            ) = ask_host(n, c, HorizonReleaseNeedAsk) {
+                release_found = true
+                list.push(mut frames, HorizonReleaseAsk(take release))
+            }
+        }
+    }
+    let horizon_need = if req.do_horizon {
+        match ask_host(n, c, HorizonTimeNeedAsk) {
+            Some(HorizonTimeNeedAnswer(Some((req_id, take scopes)))) => Some((req_id, take scopes)),
+            _ => None,
+        }
+    } else {
+        None
+    }
+    let mut reg_due_ran = false
+    let mut reg_due: Option[(u64, platform.operator.RegistrationRow)] = None
+    let mut reg_ran = false
+    let mut reg_row: Option[platform.operator.RegistrationRow] = None
+    let mut stream_ran = false
+    let mut stream_found = false
+    let mut stream_cursor = 0u64
+    if req.do_report {
+        let mut has_pending = req.has_pending_reg
+        if !has_pending && req.registration_due {
+            reg_due_ran = true
+            if let Some(
+                RegistrationDueAnswer(Some((seq, due_row))),
+            ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
+                reg_due = Some((seq, take due_row))
+                has_pending = true
+            }
+        }
+        if !has_pending && req.registration {
+            reg_ran = true
+            if let Some(
+                RegistrationAnswer(Some(row_offer)),
+            ) = ask_host(n, c, RegistrationAsk(clone(req.registration_cursor))) {
+                reg_row = Some(take row_offer)
+            }
+        }
+        if req.stream {
+            stream_ran = true
+            stream_cursor = match ask_host(n, c, StreamNeedAsk(req.stream_cursor)) {
+                Some(StreamNeedAnswer(got, next_cursor)) => {
+                    if let Some(take request) = take got {
+                        stream_found = true
+                        list.push(mut frames, StreamAsk(take request))
+                    }
+                    next_cursor
+                },
+                _ => 0u64,
+            }
+        }
+    }
+    DeskPollRes(
+        do_needs: req.do_needs,
+        do_horizon: req.do_horizon,
+        do_report: req.do_report,
+        wants: take wants,
+        approval_ran: req.do_needs && req.approval,
+        approval_found,
+        execution_ran: req.do_needs && req.execution,
+        execution_found,
+        fork_seat_ran: req.do_needs && req.fork_seat,
+        fork_seat_found,
+        fork_seat_cursor: take fork_seat_cursor,
+        fork_source_ran: req.do_needs && req.fork_source,
+        fork_source_found,
+        fork_source_cursor: take fork_source_cursor,
+        cut_pin_ran: req.do_needs && req.cut_pin,
+        cut_pin_found,
+        cut_pin_cursor: take cut_pin_cursor,
+        places_ran: req.do_needs && req.places,
+        places_found,
+        release_ran: req.do_needs && req.release,
+        release_found,
+        horizon_need: take horizon_need,
+        reg_due_ran,
+        reg_due: take reg_due,
+        reg_ran,
+        reg_row: take reg_row,
+        reg_all: req.registration_all,
+        stream_ran,
+        stream_found,
+        stream_cursor,
+        frames: take frames,
+    )
+}
+
+fn host_ipc_worker(
+    n: Net,
+    c: Clock,
+    take jobs: Receiver[HostIpcJob],
+    take results: Sender[HostIpcResult],
+    take wake: Sender[()],
+) waits {
+    while let Ok(take job) = channel.receive(jobs) {
+        let reply: Option[HostIpcResult] = match take job {
+            FireAsk(take ask) => {
+                let _ = ask_host(n, c, ask)
+                None
+            },
+            AskPollNode(sampled_mono) => {
+                let ans = match ask_host(n, c, NodeAsk) {
+                    Some(NodeAnswer(status)) => Some(take status),
+                    _ => None,
+                }
+                Some(PollNodeDone(sampled_mono, std.clock.boot_ns(c), take ans))
+            },
+            AskRouteOrder(take order, take sig) => {
+                let ans = ask_host(n, c, RouteOrderAsk(clone(order), clone(sig)))
+                Some(RouteOrderDone(take order, take sig, take ans))
+            },
+            AskRemove(take order, take raw, take sig) => {
+                let query: platform.operator.Ask = RemoveAsk(
+                    clone(order.group),
+                    order.place,
+                    order.node,
+                    order.incarnation,
+                    order.generation,
+                    take raw,
+                    take sig,
+                )
+                let receipt = match ask_host(n, c, query) {
+                    Some(RemoveReceiptAnswer(take r)) => Some(take r),
+                    _ => None,
+                }
+                Some(RemoveDone(take order, take receipt))
+            },
+            AskHorizonOrder(take scope, take policies, take order) => {
+                let ok = match ask_host(n, c, HorizonPoliciesAsk(take scope, take policies)) {
+                    Some(HorizonPoliciesAnswer) => true,
+                    _ => false,
+                }
+                Some(HorizonOrderDone(take order, ok))
+            },
+            AskStreamNonUse(take coverage, take sig) => {
+                let proof = match ask_host(n, c, StreamNonUseAsk(clone(coverage), take sig)) {
+                    Some(StreamNonUseAnswer(take p)) => Some(take p),
+                    _ => None,
+                }
+                Some(StreamNonUseDone(take coverage, take proof))
+            },
+            AskStreamClear(take clearing, take sig) => {
+                let receipt = match ask_host(n, c, StreamClearAsk(take clearing, take sig)) {
+                    Some(StreamClearAnswer(take r)) => take r,
+                    _ => None,
+                }
+                Some(StreamClearDone(take receipt))
+            },
+            AskHorizonDeliver(req_id, take payload) => {
+                let _ = ask_host(n, c, HorizonTimeDeliverAsk(req_id, take payload))
+                let next = match ask_host(n, c, HorizonTimeNeedAsk) {
+                    Some(HorizonTimeNeedAnswer(Some((next_id, take next_scopes)))) => {
+                        Some((next_id, take next_scopes))
+                    },
+                    _ => None,
+                }
+                Some(HorizonNeedDone(take next))
+            },
+            AskRegDueDone(seq) => {
+                let _ = ask_host(n, c, RegistrationDoneAsk(seq))
+                let next = match ask_host(n, c, RegistrationDueAsk(0u64)) {
+                    Some(RegistrationDueAnswer(Some((next_seq, take due_row)))) => {
+                        Some((next_seq, take due_row))
+                    },
+                    _ => None,
+                }
+                Some(RegDueDone(take next))
+            },
+            AskMove(place, take order, take claim, take sig) => {
+                let ok = relay_move(n, c, order, claim, sig)
+                Some(MoveDone(place, order.generation, ok))
+            },
+            AskAssign(place, take order, take sig) => {
+                let outcome = relay(n, c, order, sig)
+                Some(AssignDone(place, order.generation, take outcome))
+            },
+            AskWantRefill(after0, room) => {
+                let mut wants: List[(u64, platform.operator.PlaceWant)] = list.new()
+                let mut after = after0
+                let mut left = room
+                while left > 0u64 {
+                    let Some(
+                        PlaceNeedAnswer(Some((seq, take want))),
+                    ) = ask_host(n, c, PlaceNeedAsk(after)) else {
+                        break
+                    }
+                    if seq > after {
+                        after = seq
+                    }
+                    list.push(mut wants, (seq, take want))
+                    left -= 1u64
+                }
+                Some(WantRefillDone(take wants))
+            },
+            AskDeskPoll(take req) => Some(DeskPollDone(run_desk_poll(n, c, take req))),
+        }
+        if let Some(take res) = take reply {
+            if let Error(_) = channel.send(results, take res) {
+                return
+            }
+            let _ = channel.try_send(wake, ())
+        }
+    }
+}
+
+fn push_in_flight_wants(
+    mut desk: Desk,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    c: Clock,
+    take fetched: List[(u64, platform.operator.PlaceWant)],
+) {
+    let now = host.mono_ns(c)
+    for take item in take fetched {
+        let (seq, take want) = take item
+        let mut exists = false
+        for w in desk.wants {
+            if w.seq == seq || w.place == want.place {
+                exists = true
+                break
+            }
+        }
+        if !exists && list.len(desk.wants) < desk.window {
+            list.push(
+                mut desk.wants,
+                InFlight(
+                    seq,
+                    request: clone(want.request),
+                    place: want.place,
+                    want: clone(want),
+                    sent_ns: now,
+                ),
+            )
+            live.send_stream(mut hub, controller, PlaceAsk(take want))
+        }
+    }
+}
+
+fn queue_want_refill(host_jobs: Sender[HostIpcJob], desk: Desk) {
+    if list.len(desk.wants) < desk.window {
+        let room = desk.window - list.len(desk.wants)
+        let _ = channel.try_send(host_jobs, AskWantRefill(max_want_seq(desk.wants), room))
+    }
+}
+
+fn dispatch_order_payload(
+    host_jobs: Sender[HostIpcJob],
+    mut hub: host_links.HostLinks,
+    mut desk: Desk,
+    settled: Option[(u64, u64, live.Outcome)],
+    moved: Option[(u64, u64)],
+    from: u64,
+    controller: u64,
+    node: u64,
+    incarnation: u64,
+    data: Bytes,
+) {
+    if from == controller {
+        if let Some(FenceGenesis(who, generation, take sig)) = live.decode(data) {
+            if who.node == node && who.incarnation <= incarnation {
+                let query: platform.operator.Ask = FenceGenesisAsk(
+                    who.place,
+                    who.node,
+                    who.incarnation,
+                    generation,
+                    take sig,
+                )
+                let _ = channel.try_send(host_jobs, FireAsk(take query))
+            }
+            return
+        }
+        if let Some(RegistrationAck(digest, offset)) = live.decode(data) {
+            let finished = match desk.pending {
+                Some(mut offer) => live.registration_ack(mut offer, digest, offset),
+                None => false,
+            }
+            if finished {
+                let Some(take done) = replace(mut desk.pending, None) else {
+                    fail("acknowledged registration disappeared")
+                }
+                match replace(mut desk.pending_due, None) {
+                    Some(seq) => {
+                        let _ = channel.try_send(host_jobs, AskRegDueDone(seq))
+                    },
+                    None => {
+                        desk.cursor = Some(clone(done.key))
+                    },
+                }
+            }
+            return
+        }
+    }
+    if let Some(
+        (place, take order, take claim, take signature),
+    ) = live.move_order(from, controller, data) {
+        if moved != Some((place, order.generation)) {
+            let _ = channel.try_send(
+                host_jobs,
+                AskMove(place, take order, take claim, take signature),
+            )
+        }
+        return
+    }
+    let Some((place, take order, take signature)) = live.assign_order(from, controller, data) else {
+        return
+    }
+    if want_answered(mut desk.wants, place) {
+        queue_want_refill(host_jobs, desk)
+    }
+    if let Some((p, g, known)) = settled {
+        if p == place && g == order.generation {
+            live.assign_answer(mut hub, controller, place, g, clone(known))
+            return
+        }
+    }
+    let _ = channel.try_send(host_jobs, AskAssign(place, take order, take signature))
 }
 
 fn refuse(err: Stderr, text: String, status: u8) -> Exit waits {
@@ -747,6 +1250,26 @@ pub fn main(
         channel.sender(wake_tx),
         watch_host,
     )
+    let (
+        host_jobs_tx,
+        host_jobs_rx,
+    ): (Sender[HostIpcJob], Receiver[HostIpcJob]) = channel.new(64u64)
+    let (
+        host_res_tx,
+        host_res_rx,
+    ): (Sender[HostIpcResult], Receiver[HostIpcResult]) = channel.new(64u64)
+    let _host_ipc = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        n,
+        c,
+        take host_jobs_rx,
+        take host_res_tx,
+        channel.sender(wake_tx),
+        host_ipc_worker,
+    )
+    let mut node_poll_busy = false
+    let mut desk_poll_busy = false
     let mut frames = live.stream_frames()
     let Some(take route_state) = live.route_host(r, tasks) else {
         return Error(refuse(err, "the ingress route stream did not start", 70u8))
@@ -781,74 +1304,28 @@ pub fn main(
                 Ok(_) => return Error(refuse(err, "joined catalog session stopped", 75)),
             }
         }
-        if desk.node && (polled == 0u64 || host.mono_ns(c) - polled >= NODE_POLL_NS) {
-            polled = host.mono_ns(c)
-            desk.node = false
-            let poll = match ask_host(n, c, NodeAsk) {
-                Some(NodeAnswer(status)) => {
-                    ready = status.enrolled == Some(node)
-                        && status.incarnation == incarnation
-                        && status.journal_ready
-                    report_now = true
-                    Some((status.metadata_bytes, live.node_gauge(status, polled)))
-                },
-                _ => {
-                    desk.node = true
-                    ready = false
-                    None
-                },
-            }
-            record_poll(mut sample, take poll, std.clock.boot_ns(c))
-        }
-        if let Error(_) = host_links.step_port(mut hub, mut port, c, mut incoming) {
-            return Error(refuse(err, "the Fleet links failed", 70u8))
-        }
-        let connected = host_links.connected(hub, controller)
-        if connected && !joined_controller {
-            ask_again(mut desk, true)
-            report_now = true
-        }
-        joined_controller = connected
-        hear_host(mut desk, wakes)
-        compute_host.report(mut reporter, mut hub, controller, keys, c, ready)
-        for line in compute_host.drain_reporter_logs(mut reporter) {
-            let _ = stderr.write(err, line)
-        }
-        if !live.route_host_drive(mut routes, mut hub, c) {
-            return Error(refuse(err, "the ingress route stream ended", 70u8))
-        }
-        if let Some(
-            (take nonce, challenge),
-        ) = place_data_remote.route_challenge(mut routes.book, host_links.boot_now(hub)) {
-            live.send(mut hub, controller, 0, RouteChallenge(take nonce, challenge))
-        }
-        for e in incoming {
-            let Message(node: from, incarnation: peer_inc, data: received, ..) = e else {
-                continue
-            }
-            let stream = if from == controller {
-                live.stream_frame(mut frames, from, peer_inc, received)
-            } else {
-                None
-            }
-            if from == controller {
-                if let Some(ExecutionCandidateReply(raw)) = view stream {
-                    let _ = ask_host(n, c, ExecutionApprovalAsk(clone(raw)))
-                    continue
-                }
-                if let Some(ExecutionReply(raw)) = view stream {
-                    let _ = ask_host(n, c, ExecutionDeliverAsk(clone(raw)))
-                    continue
-                }
-                if let Some(ReaderPlanOrder(plan, sig)) = view stream {
-                    if plan.node == node && plan.incarnation == incarnation {
-                        let _ = ask_host(n, c, ReaderPlanAsk(clone(plan), clone(sig)))
+        while let Ok(take done) = channel.try_receive(host_res_rx) {
+            match take done {
+                PollNodeDone(sampled_mono, sampled_boot, opt_status) => {
+                    node_poll_busy = false
+                    let poll = match opt_status {
+                        Some(status) => {
+                            ready = status.enrolled == Some(node)
+                                && status.incarnation == incarnation
+                                && status.journal_ready
+                            report_now = true
+                            Some((status.metadata_bytes, live.node_gauge(status, sampled_mono)))
+                        },
+                        None => {
+                            desk.node = true
+                            ready = false
+                            None
+                        },
                     }
-                    continue
-                }
-                if let Some(RouteOrderFrame(order, sig)) = view stream {
-                    let query: platform.operator.Ask = RouteOrderAsk(clone(order), clone(sig))
-                    match ask_host(n, c, query) {
+                    record_poll(mut sample, take poll, sampled_boot)
+                },
+                RouteOrderDone(order, sig, ans) => {
+                    match ans {
                         Some(RouteOrderAnswer) => {
                             let outcome = place_data_remote.apply_route_order(
                                 mut routes.book,
@@ -868,12 +1345,12 @@ pub fn main(
                                 )
                             } else if outcome == RouteApplied || outcome == RouteStale {
                                 place_data_remote.clear_route_refusal(mut routes.book, order)
-                                let settled = match order {
+                                let settled_route = match order {
                                     GrantRoute(grant) => Some((grant, false)),
                                     RevokeRoute(grant) => Some((grant, true)),
                                     CurrentRoutes(_) => None,
                                 }
-                                if let Some((grant, revoked)) = settled {
+                                if let Some((grant, revoked)) = settled_route {
                                     live.send(
                                         mut hub,
                                         controller,
@@ -919,86 +1396,305 @@ pub fn main(
                     for line in place_data_remote.drain_route_refusal_logs(mut routes.book) {
                         let _ = stderr.write(err, line)
                     }
+                },
+                RemoveDone(order, opt_receipt) => {
+                    if let Some(take receipt) = opt_receipt {
+                        let who = live.GenesisRecipient(
+                            place: order.place,
+                            node: order.node,
+                            incarnation: order.incarnation,
+                        )
+                        live.send(
+                            mut hub,
+                            controller,
+                            0,
+                            ErasedPlace(who, order.generation, take receipt),
+                        )
+                    }
+                },
+                HorizonOrderDone(order_data, ok) => {
+                    if ok {
+                        dispatch_order_payload(
+                            host_jobs_tx,
+                            mut hub,
+                            mut desk,
+                            settled,
+                            moved,
+                            controller,
+                            controller,
+                            node,
+                            incarnation,
+                            order_data,
+                        )
+                    }
+                },
+                StreamNonUseDone(coverage, opt_proof) => {
+                    if let Some(take proof) = opt_proof {
+                        live.send_stream(
+                            mut hub,
+                            controller,
+                            StreamUnused(clone(coverage), take proof),
+                        )
+                    }
+                },
+                StreamClearDone(opt_receipt) => {
+                    if let Some(take receipt) = opt_receipt {
+                        live.send_stream(mut hub, controller, StreamCleared(take receipt))
+                    }
+                },
+                HorizonNeedDone(opt_next) => {
+                    if let Some((next_id, take next_scopes)) = opt_next {
+                        if option.is_none(desk.horizon_flight) {
+                            desk
+                                .horizon_flight = Some((
+                                next_id,
+                                clone(next_scopes),
+                                host.mono_ns(c),
+                            ))
+                            live.send_stream(
+                                mut hub,
+                                controller,
+                                HorizonTimes(next_id, take next_scopes),
+                            )
+                        }
+                    }
+                },
+                RegDueDone(opt_next) => {
+                    if let Some((next, due_row)) = opt_next {
+                        if option.is_none(desk.pending) {
+                            let offer = live.offer_registration(due_row)
+                            live.send_registration(mut hub, controller, offer)
+                            desk.pending = Some(take offer)
+                            desk.pending_due = Some(next)
+                        }
+                    }
+                },
+                MoveDone(place, gen, ok) => {
+                    if ok {
+                        moved = Some((place, gen))
+                    }
+                },
+                AssignDone(place, gen, opt_outcome) => {
+                    if let Some(take outcome) = opt_outcome {
+                        live.assign_answer(mut hub, controller, place, gen, clone(outcome))
+                        settled = Some((place, gen, take outcome))
+                    }
+                },
+                WantRefillDone(take fetched) => {
+                    push_in_flight_wants(mut desk, mut hub, controller, c, take fetched)
+                },
+                DeskPollDone(take res) => {
+                    desk_poll_busy = false
+                    let DeskPollRes(
+                        do_needs: _,
+                        do_horizon: _,
+                        do_report,
+                        wants: take res_wants,
+                        approval_ran,
+                        approval_found,
+                        execution_ran,
+                        execution_found,
+                        fork_seat_ran,
+                        fork_seat_found,
+                        fork_seat_cursor: take res_fork_seat_cursor,
+                        fork_source_ran,
+                        fork_source_found,
+                        fork_source_cursor: take res_fork_source_cursor,
+                        cut_pin_ran,
+                        cut_pin_found,
+                        cut_pin_cursor: take res_cut_pin_cursor,
+                        places_ran,
+                        places_found,
+                        release_ran,
+                        release_found,
+                        horizon_need: take res_horizon_need,
+                        reg_due_ran,
+                        reg_due: take res_reg_due,
+                        reg_ran,
+                        reg_all,
+                        reg_row: take res_reg_row,
+                        stream_ran,
+                        stream_found,
+                        stream_cursor: res_stream_cursor,
+                        frames: take res_frames,
+                    ) = take res
+                    push_in_flight_wants(mut desk, mut hub, controller, c, take res_wants)
+                    if approval_ran {
+                        swept(mut desk.approval, approval_found, true)
+                    }
+                    if execution_ran {
+                        swept(mut desk.execution, execution_found, true)
+                    }
+                    if fork_seat_ran {
+                        swept(
+                            mut desk.fork_seat,
+                            fork_seat_found,
+                            option.is_none(res_fork_seat_cursor),
+                        )
+                        desk.fork_seat_cursor = take res_fork_seat_cursor
+                    }
+                    if fork_source_ran {
+                        swept(
+                            mut desk.fork_source,
+                            fork_source_found,
+                            option.is_none(res_fork_source_cursor),
+                        )
+                        desk.fork_source_cursor = take res_fork_source_cursor
+                    }
+                    if cut_pin_ran {
+                        swept(mut desk.cut_pin, cut_pin_found, option.is_none(res_cut_pin_cursor))
+                        desk.cut_pin_cursor = take res_cut_pin_cursor
+                    }
+                    if places_ran {
+                        swept(mut desk.places, places_found, true)
+                    }
+                    if release_ran {
+                        swept(mut desk.release, release_found, true)
+                    }
+                    if let Some((req_id, take scopes)) = take res_horizon_need {
+                        if option.is_none(desk.horizon_flight) {
+                            desk.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
+                            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
+                        }
+                    }
+                    if reg_due_ran {
+                        if let Some((seq, due_row)) = take res_reg_due {
+                            desk.registration_due = true
+                            if option.is_none(desk.pending) {
+                                desk.pending = Some(live.offer_registration(due_row))
+                                desk.pending_due = Some(seq)
+                            }
+                        }
+                    }
+                    if reg_ran {
+                        let mut ended = !reg_all
+                        match take res_reg_row {
+                            Some(row_offer) => {
+                                if option.is_none(desk.pending) {
+                                    desk.pending = Some(live.offer_registration(row_offer))
+                                }
+                            },
+                            None => {
+                                desk.cursor = None
+                                ended = true
+                            },
+                        }
+                        swept(mut desk.registration, false, ended)
+                        desk.registration_all = desk.registration_all && desk.registration.due
+                    }
+                    if do_report {
+                        if let Some(offer) = view desk.pending {
+                            live.send_registration(mut hub, controller, offer)
+                        }
+                    }
+                    if stream_ran {
+                        desk.stream_cursor = res_stream_cursor
+                        swept(mut desk.stream, stream_found, desk.stream_cursor == 0u64)
+                    }
+                    for take frame in take res_frames {
+                        live.send_stream(mut hub, controller, take frame)
+                    }
+                },
+            }
+        }
+        if desk.node
+            && !node_poll_busy
+            && (polled == 0u64 || host.mono_ns(c) - polled >= NODE_POLL_NS) {
+            polled = host.mono_ns(c)
+            if let Ok(()) = channel.try_send(host_jobs_tx, AskPollNode(polled)) {
+                desk.node = false
+                node_poll_busy = true
+            }
+        }
+        if let Error(_) = host_links.step_port(mut hub, mut port, c, mut incoming) {
+            return Error(refuse(err, "the Fleet links failed", 70u8))
+        }
+        let connected = host_links.connected(hub, controller)
+        if connected && !joined_controller {
+            ask_again(mut desk, true)
+            report_now = true
+        }
+        joined_controller = connected
+        hear_host(mut desk, wakes)
+        compute_host.report(mut reporter, mut hub, controller, keys, c, ready)
+        for line in compute_host.drain_reporter_logs(mut reporter) {
+            let _ = stderr.write(err, line)
+        }
+        if !live.route_host_drive(mut routes, mut hub, c) {
+            return Error(refuse(err, "the ingress route stream ended", 70u8))
+        }
+        if let Some(
+            (take nonce, challenge),
+        ) = place_data_remote.route_challenge(mut routes.book, host_links.boot_now(hub)) {
+            live.send(mut hub, controller, 0, RouteChallenge(take nonce, challenge))
+        }
+        for e in incoming {
+            let Message(node: from, incarnation: peer_inc, data: received, ..) = e else {
+                continue
+            }
+            let stream = if from == controller {
+                live.stream_frame(mut frames, from, peer_inc, received)
+            } else {
+                None
+            }
+            if from == controller {
+                if let Some(ExecutionCandidateReply(raw)) = view stream {
+                    let _ = channel.try_send(
+                        host_jobs_tx,
+                        FireAsk(ExecutionApprovalAsk(clone(raw))),
+                    )
+                    continue
+                }
+                if let Some(ExecutionReply(raw)) = view stream {
+                    let _ = channel.try_send(host_jobs_tx, FireAsk(ExecutionDeliverAsk(clone(raw))))
+                    continue
+                }
+                if let Some(ReaderPlanOrder(plan, sig)) = view stream {
+                    if plan.node == node && plan.incarnation == incarnation {
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            FireAsk(ReaderPlanAsk(clone(plan), clone(sig))),
+                        )
+                    }
+                    continue
+                }
+                if let Some(RouteOrderFrame(order, sig)) = view stream {
+                    let _ = channel.try_send(host_jobs_tx, AskRouteOrder(clone(order), clone(sig)))
                     continue
                 }
                 if let Some(EraseOrder(order, raw, sig)) = view stream {
                     if order.node == node && order.incarnation == incarnation {
-                        let query: platform.operator.Ask = RemoveAsk(
-                            clone(order.group),
-                            order.place,
-                            order.node,
-                            order.incarnation,
-                            order.generation,
-                            clone(raw),
-                            clone(sig),
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            AskRemove(clone(order), clone(raw), clone(sig)),
                         )
-                        if let Some(RemoveReceiptAnswer(take receipt)) = ask_host(n, c, query) {
-                            let who = live.GenesisRecipient(
-                                place: order.place,
-                                node: order.node,
-                                incarnation: order.incarnation,
-                            )
-                            live.send(
-                                mut hub,
-                                controller,
-                                0,
-                                ErasedPlace(who, order.generation, take receipt),
-                            )
-                        }
                     }
                     continue
                 }
             }
-            let data = match stream {
-                Some(HorizonOrder(scope, policies, order)) => {
-                    let delivered = ask_host(
-                        n,
-                        c,
-                        HorizonPoliciesAsk(clone(scope), clone(policies)),
-                    )
-                    if let Some(HorizonPoliciesAnswer) = delivered {
-                        clone(order)
-                    } else {
-                        continue
-                    }
-                },
-                _ => clone(received),
+            if let Some(HorizonOrder(scope, policies, order)) = view stream {
+                let _ = channel.try_send(
+                    host_jobs_tx,
+                    AskHorizonOrder(clone(scope), clone(policies), clone(order)),
+                )
+                continue
             }
             if from == controller {
-                if let Some(FenceGenesis(who, generation, take sig)) = live.decode(data) {
-                    if who.node == node && who.incarnation <= incarnation {
-                        let query: platform.operator.Ask = FenceGenesisAsk(
-                            who.place,
-                            who.node,
-                            who.incarnation,
-                            generation,
-                            take sig,
-                        )
-                        let _ = ask_host(n, c, query)
-                    }
-                    continue
-                }
                 if let Some(StreamNonUseOrder(coverage, take sig)) = stream {
                     if coverage.entry.node == node {
-                        if let Some(
-                            StreamNonUseAnswer(take proof),
-                        ) = ask_host(n, c, StreamNonUseAsk(clone(coverage), take sig)) {
-                            live.send_stream(
-                                mut hub,
-                                controller,
-                                StreamUnused(clone(coverage), take proof),
-                            )
-                        }
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            AskStreamNonUse(clone(coverage), take sig),
+                        )
                     }
                     continue
                 }
                 if let Some(StreamClearOrder(clearing, take sig)) = stream {
                     if clearing.entry.node == node {
-                        if let Some(
-                            StreamClearAnswer(Some(take receipt)),
-                        ) = ask_host(n, c, StreamClearAsk(clone(clearing), take sig)) {
-                            live.send_stream(mut hub, controller, StreamCleared(take receipt))
-                        }
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            AskStreamClear(clone(clearing), take sig),
+                        )
                     }
                     continue
                 }
@@ -1010,50 +1706,54 @@ pub fn main(
                         }
                     }
                     desk.wants = take kept
-                    let _ = ask_host(n, c, PlaceRefusedAsk(clone(refusal)))
-                    send_wants(n, c, mut hub, controller, desk.window, mut desk.wants)
+                    let _ = channel.try_send(host_jobs_tx, FireAsk(PlaceRefusedAsk(clone(refusal))))
+                    queue_want_refill(host_jobs_tx, desk)
                     continue
                 }
                 if let Some(response) = view stream {
                     if let Some(take ask) = live.fork_number_reply(response) {
-                        let _ = ask_host(n, c, ask)
+                        let _ = channel.try_send(host_jobs_tx, FireAsk(take ask))
                         continue
                     }
                 }
                 if let Some(ForkSourceReply(query, state, sig)) = view stream {
                     if query.node == node && query.incarnation == incarnation {
-                        let _ = ask_host(
-                            n,
-                            c,
-                            ForkSourceObservedAsk(clone(query), clone(state), clone(sig)),
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            FireAsk(ForkSourceObservedAsk(clone(query), clone(state), clone(sig))),
                         )
                     }
                     continue
                 }
                 if let Some(PlacesAnswerFrame(ask, answer, sig)) = view stream {
                     if ask.node == node && ask.incarnation == incarnation {
-                        let _ = ask_host(
-                            n,
-                            c,
-                            PlacesAnsweredAsk(clone(ask), clone(answer), clone(sig)),
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            FireAsk(PlacesAnsweredAsk(clone(ask), clone(answer), clone(sig))),
                         )
                     }
                     continue
                 }
                 if let Some(response) = view stream {
                     if let Some(take ask) = live.cut_pin_relay_reply(response, node, incarnation) {
-                        let _ = ask_host(n, c, ask)
+                        let _ = channel.try_send(host_jobs_tx, FireAsk(take ask))
                         continue
                     }
                 }
                 if let Some(StreamGranted(grant)) = stream {
                     if grant.entry.node == node {
-                        let _ = ask_host(n, c, StreamGrantAsk(clone(grant)))
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            FireAsk(StreamGrantAsk(clone(grant))),
+                        )
                     }
                     continue
                 }
                 if let Some(HorizonReleaseReply(request, outcome)) = stream {
-                    let _ = ask_host(n, c, HorizonReleaseReplyAsk(clone(request), clone(outcome)))
+                    let _ = channel.try_send(
+                        host_jobs_tx,
+                        FireAsk(HorizonReleaseReplyAsk(clone(request), clone(outcome))),
+                    )
                     continue
                 }
                 if let Some(HorizonTimesAnswer(req_id, take entries)) = take stream {
@@ -1075,90 +1775,116 @@ pub fn main(
                                 ),
                             )
                         }
-                        let _ = ask_host(
-                            n,
-                            c,
-                            HorizonTimeDeliverAsk(
+                        let _ = channel.try_send(
+                            host_jobs_tx,
+                            AskHorizonDeliver(
                                 req_id,
                                 platform.operator.encode_horizon_time_replies(pairs),
                             ),
                         )
-                        if let Some(
-                            HorizonTimeNeedAnswer(Some((next_id, take next_scopes))),
-                        ) = ask_host(n, c, HorizonTimeNeedAsk) {
-                            desk
-                                .horizon_flight = Some((
-                                next_id,
-                                clone(next_scopes),
-                                host.mono_ns(c),
-                            ))
-                            live.send_stream(
-                                mut hub,
-                                controller,
-                                HorizonTimes(next_id, take next_scopes),
-                            )
-                        }
-                    }
-                    continue
-                }
-                if let Some(RegistrationAck(digest, offset)) = live.decode(data) {
-                    let finished = match desk.pending {
-                        Some(mut offer) => live.registration_ack(mut offer, digest, offset),
-                        None => false,
-                    }
-                    if finished {
-                        let Some(take done) = replace(mut desk.pending, None) else {
-                            fail("acknowledged registration disappeared")
-                        }
-                        match replace(mut desk.pending_due, None) {
-                            Some(seq) => {
-                                let _ = ask_host(n, c, RegistrationDoneAsk(seq))
-                                if let Some(
-                                    RegistrationDueAnswer(Some((next, due_row))),
-                                ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
-                                    let offer = live.offer_registration(due_row)
-                                    live.send_registration(mut hub, controller, offer)
-                                    desk.pending = Some(take offer)
-                                    desk.pending_due = Some(next)
-                                }
-                            },
-                            None => {
-                                desk.cursor = Some(clone(done.key))
-                            },
-                        }
                     }
                     continue
                 }
             }
-            if let Some(
-                (place, take order, take claim, take signature),
-            ) = live.move_order(from, controller, data) {
-                if moved != Some((place, order.generation))
-                    && relay_move(n, c, order, claim, signature) {
-                    moved = Some((place, order.generation))
+            dispatch_order_payload(
+                host_jobs_tx,
+                mut hub,
+                mut desk,
+                settled,
+                moved,
+                from,
+                controller,
+                node,
+                incarnation,
+                received,
+            )
+        }
+        resend_wants(c, mut hub, controller, mut desk.wants)
+        let horizon_resend: Option[(u64, List[Bytes])] = match desk.horizon_flight {
+            None => None,
+            Some((req_id, scopes, sent_ns)) => if host.mono_ns(c) - sent_ns >= PLACE_RESEND_NS {
+                Some((req_id, clone(scopes)))
+            } else {
+                None
+            },
+        }
+        if let Some((req_id, take scopes)) = take horizon_resend {
+            desk.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
+            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
+        }
+        if !desk_poll_busy {
+            let poll_now = host.mono_ns(c)
+            let do_horizon = desk.horizon && option.is_none(desk.horizon_flight)
+            let needs_any = desk.want_more
+                || desk.approval.due
+                || desk.execution.due
+                || desk.fork_seat.due
+                || desk.fork_source.due
+                || desk.cut_pin.due
+                || desk.places.due
+                || desk.release.due
+            let do_needs = needs_any
+                && (desk.needs_ns == 0u64 || poll_now - desk.needs_ns >= PLACE_RESEND_NS)
+            let report_any = desk.registration_due
+                || desk.registration.due
+                || desk.stream.due
+                || option.is_some(desk.pending)
+            let do_report = report_any
+                && (desk.reported_ns == 0u64 || poll_now - desk.reported_ns >= REPORT_NS)
+            if do_horizon || do_needs || do_report {
+                let want_more = do_needs && desk.want_more
+                let want_room = if want_more && list.len(desk.wants) < desk.window {
+                    desk.window - list.len(desk.wants)
+                } else {
+                    0u64
                 }
-                continue
-            }
-            let Some(
-                (place, take order, take signature),
-            ) = live.assign_order(from, controller, data) else {
-                continue
-            }
-            if want_answered(mut desk.wants, place) {
-                send_wants(n, c, mut hub, controller, desk.window, mut desk.wants)
-            }
-            if let Some((p, g, known)) = settled {
-                if p == place && g == order.generation {
-                    live.assign_answer(mut hub, controller, place, g, clone(known))
-                    continue
+                let reg_due = do_report && option.is_none(desk.pending) && desk.registration_due
+                let req = DeskPollReq(
+                    do_needs,
+                    do_horizon,
+                    do_report,
+                    want_more,
+                    want_after: max_want_seq(desk.wants),
+                    want_room,
+                    approval: desk.approval.due,
+                    execution: desk.execution.due,
+                    fork_seat: desk.fork_seat.due,
+                    fork_seat_cursor: clone(desk.fork_seat_cursor),
+                    fork_source: desk.fork_source.due,
+                    fork_source_cursor: clone(desk.fork_source_cursor),
+                    cut_pin: desk.cut_pin.due,
+                    cut_pin_cursor: clone(desk.cut_pin_cursor),
+                    places: desk.places.due,
+                    places_window: desk.window,
+                    release: desk.release.due,
+                    registration_due: reg_due,
+                    registration: desk.registration.due,
+                    registration_all: desk.registration_all,
+                    registration_cursor: clone(desk.cursor),
+                    has_pending_reg: option.is_some(desk.pending),
+                    stream: desk.stream.due,
+                    stream_cursor: desk.stream_cursor,
+                )
+                if let Ok(()) = channel.try_send(host_jobs_tx, AskDeskPoll(take req)) {
+                    desk_poll_busy = true
+                    if do_horizon {
+                        desk.horizon = false
+                    }
+                    if do_needs {
+                        desk.needs_ns = poll_now
+                        if want_more {
+                            desk.want_more = false
+                        }
+                    }
+                    if do_report {
+                        desk.reported_ns = poll_now
+                        if reg_due {
+                            desk.registration_due = false
+                        }
+                    }
                 }
-            }
-            if let Some(take outcome) = relay(n, c, order, signature) {
-                live.assign_answer(mut hub, controller, place, order.generation, clone(outcome))
-                settled = Some((place, order.generation, take outcome))
             }
         }
-        ask_host_due(n, c, mut hub, controller, mut desk)
         let now = host.mono_ns(c)
         if report_now || reported == 0u64 || now - reported >= NODE_REPORT_NS {
             reported = now
@@ -1175,7 +1901,7 @@ pub fn main(
                 int.saturating_add(reported, NODE_REPORT_NS),
             ),
         )
-        if desk.node {
+        if desk.node && !node_poll_busy {
             let node_due = if polled == 0u64 {
                 at
             } else {
@@ -1183,8 +1909,17 @@ pub fn main(
             }
             next_due = order.min(next_due, node_due)
         }
-        if let Some(work_due) = desk_due_at(desk, at) {
-            next_due = order.min(next_due, work_due)
+        if !desk_poll_busy {
+            if let Some(work_due) = desk_due_at(desk, at) {
+                next_due = order.min(next_due, work_due)
+            }
+        } else {
+            for w in desk.wants {
+                next_due = order.min(next_due, int.saturating_add(w.sent_ns, PLACE_RESEND_NS))
+            }
+            if let Some((_, _, sent_ns)) = desk.horizon_flight {
+                next_due = order.min(next_due, int.saturating_add(sent_ns, PLACE_RESEND_NS))
+            }
         }
         if next_due > at {
             let _ = channel.receive_until(wake_rx, At(c, next_due))

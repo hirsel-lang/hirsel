@@ -31,6 +31,8 @@ type RouteLedger {
     pumped_ns: u64,
     sent: Map[(u64, u64, u64, u64), RouteSent],
     local: List[(platform.operator.RouteOrder, Bytes)],
+    version: u64,
+    synced: Map[u64, (u64, u64, u64, List[platform.operator.ReaderGeneration])],
 }
 
 fn route_ledger() -> RouteLedger {
@@ -40,12 +42,15 @@ fn route_ledger() -> RouteLedger {
         pumped_ns: 0,
         sent: map.new(),
         local: list.new(),
+        version: 0,
+        synced: map.new(),
     )
 }
 
-fn route_scan(
+fn route_scan_with(
     c: Control,
-    db: store.Db,
+    rd: store.Reader,
+    snap: store.Snapshot,
     peer: Option[u64],
 ) -> Result[List[((u64, u64, u64), RouteRow)], MoveError] waits {
     let (from, to): (store.Bound[(u64, u64, u64)], store.Bound[(u64, u64, u64)]) = match peer {
@@ -57,8 +62,7 @@ fn route_scan(
         ),
         None => (Unbounded, Unbounded),
     }
-    let rd = store.reader(db) ?=> |_| Storage
-    let mut rows = store.scan(rd, store.snapshot(db), c.tables.routes, from, to) ?=> |_| Storage
+    let mut rows = store.scan(rd, snap, c.tables.routes, from, to) ?=> |_| Storage
     let mut out: List[((u64, u64, u64), RouteRow)] = list.new()
     while let Some((key, row)) = store.next(rd, mut rows) ?=> |_| Storage {
         list.push(mut out, ((key.0, key.1, key.2), clone(row)))
@@ -66,18 +70,27 @@ fn route_scan(
     Ok(take out)
 }
 
-fn route_target(
+fn route_scan(
+    c: Control,
+    db: store.Db,
+    peer: Option[u64],
+) -> Result[List[((u64, u64, u64), RouteRow)], MoveError] waits {
+    let rd = store.reader(db) ?=> |_| Storage
+    route_scan_with(c, rd, store.snapshot(db), peer)
+}
+
+fn route_target_with(
     c: Control,
     d: Deliveries,
-    db: store.Db,
+    rd: store.Reader,
+    snap: store.Snapshot,
     hub: host_links.HostLinks,
     peer: u64,
     peer_incarnation: u64,
     place: u64,
     key: Bytes,
 ) -> Result[Option[platform.operator.RouteGrant], MoveError] waits {
-    let rd = store.reader(db) ?=> |_| Storage
-    let Some(row) = store.get(rd, store.snapshot(db), c.tables.places, place) ?=> |_| Storage else {
+    let Some(row) = store.get(rd, snap, c.tables.places, place) ?=> |_| Storage else {
         return Ok(None)
     }
     let serving = row.kernel.incumbent_node
@@ -169,24 +182,36 @@ fn route_sync(
     node: u64,
     incarnation: u64,
 ) -> Result[(), MoveError] waits {
+    let Some(plan) = map.get(c.reader_plans, node) else {
+        return Ok(())
+    }
+    if plan.incarnation != incarnation {
+        return Ok(())
+    }
+    let roster_rev = host_links.roster_revision(hub)
+    if let Some((prev_inc, prev_ver, prev_rev, prev_readers)) = map.get(c.routes.synced, node) {
+        if prev_inc == incarnation
+            && prev_ver == c.routes.version
+            && prev_rev == roster_rev
+            && prev_readers == plan.readers {
+            return Ok(())
+        }
+    }
+    let rd = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
     let mut wanted: Map[u64, platform.operator.RouteGrant] = map.new()
-    match map.get(c.reader_plans, node) {
-        Some(plan) if plan.incarnation == incarnation => {
-            for reader in plan.readers {
-                let key = string.as_bytes(reader.group)
-                if let Some(
-                    take grant,
-                ) = route_target(c, d, db, hub, node, incarnation, reader.place, key)? {
-                    if grant.serving_node == reader.holder {
-                        map.insert(mut wanted, reader.place, take grant)
-                    }
-                }
+    for reader in plan.readers {
+        let key = string.as_bytes(reader.group)
+        if let Some(
+            take grant,
+        ) = route_target_with(c, d, rd, snap, hub, node, incarnation, reader.place, key)? {
+            if grant.serving_node == reader.holder {
+                map.insert(mut wanted, reader.place, take grant)
             }
-        },
-        _ => return Ok(()),
+        }
     }
     let mut latest: Map[u64, RouteRow] = map.new()
-    for (key, row) in route_scan(c, db, Some(node))? {
+    for (key, row) in route_scan_with(c, rd, snap, Some(node))? {
         map.insert(mut latest, key.1, clone(row))
     }
     let mut puts: List[((u64, u64, u64), Option[RouteRow])] = list.new()
@@ -225,8 +250,14 @@ fn route_sync(
     }
     if list.len(puts) != 0 {
         route_commit(c, mut db, puts)?
+        c.routes.version += 1
         c.routes.pumped_ns = 0
     }
+    map.insert(
+        mut c.routes.synced,
+        node,
+        (incarnation, c.routes.version, roster_rev, clone(plan.readers)),
+    )
     Ok(())
 }
 
@@ -364,27 +395,30 @@ fn route_pump(
 ) -> Result[(), MoveError] waits {
     let pending = replace(mut c.routes.pending, map.new())
     if map.len(pending) > 0 {
-        for (order, signature) in route_batch(c, d, mut db, hub, pending)? {
-            if let CurrentRoutes(roster) = order {
-                queue_confirmation(
-                    mut c,
-                    mut hub,
-                    roster.node,
-                    roster.incarnation,
-                    RouteOrderFrame(clone(order), clone(signature)),
-                )
-                route_redeliver(mut c, roster)
-                let rd = store.reader(db) ?=> |_| Storage
-                for mark in roster.marks {
-                    let key = (mark.peer_node, mark.place, mark.route_epoch)
-                    let Some(
-                        row,
-                    ) = store.get(rd, store.snapshot(db), c.tables.routes, key)
-                        ?=> |_| Storage else {
-                        return Error(Storage)
-                    }
-                    if option.is_some(row.revoked) == mark.revoked {
-                        route_send(mut c, mut hub, key, row, now)
+        let batch = route_batch(c, d, mut db, hub, pending)?
+        if list.len(batch) > 0 {
+            let rd = store.reader(db) ?=> |_| Storage
+            let snap = store.snapshot(db)
+            for (order, signature) in batch {
+                if let CurrentRoutes(roster) = order {
+                    queue_confirmation(
+                        mut c,
+                        mut hub,
+                        roster.node,
+                        roster.incarnation,
+                        RouteOrderFrame(clone(order), clone(signature)),
+                    )
+                    route_redeliver(mut c, roster)
+                    for mark in roster.marks {
+                        let key = (mark.peer_node, mark.place, mark.route_epoch)
+                        let Some(
+                            row,
+                        ) = store.get(rd, snap, c.tables.routes, key) ?=> |_| Storage else {
+                            return Error(Storage)
+                        }
+                        if option.is_some(row.revoked) == mark.revoked {
+                            route_send(mut c, mut hub, key, row, now)
+                        }
                     }
                 }
             }
@@ -396,7 +430,9 @@ fn route_pump(
     }
     c.routes.pumped_ns = std.order.max(now, 1u64)
     c.routes.local = list.new()
-    let rows = route_scan(c, db, None)?
+    let rd = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let rows = route_scan_with(c, rd, snap, None)?
     let mut newest: Map[(u64, u64), u64] = map.new()
     for (key, _) in rows {
         map.insert(mut newest, (key.0, key.1), key.2)
@@ -407,10 +443,11 @@ fn route_pump(
         let grant = view row.grant
         let top = option.copied(map.get(newest, (key.0, key.1))) == Some(key.2)
         if option.is_none(row.revoked) {
-            let current = route_target(
+            let current = route_target_with(
                 c,
                 d,
-                db,
+                rd,
+                snap,
                 hub,
                 grant.peer_node,
                 grant.peer_incarnation,
@@ -431,9 +468,8 @@ fn route_pump(
             }
             continue
         }
-        let rd = store.reader(db) ?=> |_| Storage
         let placed = option.is_some(
-            store.get(rd, store.snapshot(db), c.tables.places, grant.place) ?=> |_| Storage,
+            store.get(rd, snap, c.tables.places, grant.place) ?=> |_| Storage,
         )
         let served = match map.get(c.routes.sent, (key.0, key.1, key.2, grant.serving_node)) {
             Some(sent) => sent.revoked && sent.settled,
@@ -447,7 +483,10 @@ fn route_pump(
             list.push(mut kept, (key, clone(row)))
         }
     }
-    route_commit(c, mut db, puts)?
+    if list.len(puts) != 0 {
+        route_commit(c, mut db, puts)?
+        c.routes.version += 1
+    }
     for (key, row) in kept {
         route_send(mut c, mut hub, key, row, now)
     }
@@ -501,10 +540,11 @@ fn route_snapshot(
         let grant = view row.grant
         let mut revoked = option.is_some(row.revoked)
         if !revoked {
-            let current = route_target(
+            let current = route_target_with(
                 c,
                 d,
-                db,
+                rd,
+                snap,
                 hub,
                 grant.peer_node,
                 grant.peer_incarnation,

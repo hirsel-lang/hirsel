@@ -8,7 +8,256 @@ const MILLI: u64 = 1000
 
 const SWEEP_COMMIT_RESERVE: u64 = 4096
 
-const SWEEP_PUT_ROOM: u64 = 64
+const SWEEP_PUT_ROOM: u64 = 256
+
+const SWEEP_ASYNC_BATCH: u64 = 16
+
+fn by_tombstone_due(_place: u64, row: TombstoneSweep) -> Result[u64, Capacity] {
+    Ok(row.next_sweep_ms)
+}
+
+type TombstoneDueCache {
+    seen_version: u64,
+    next_due_ms: Option[u64],
+    calm_version: u64,
+    calm_period_ms: u64,
+    calm_count: u64
+}
+
+fn tombstone_due_cache_new() -> TombstoneDueCache noalloc {
+    TombstoneDueCache(
+        seen_version: 0,
+        next_due_ms: None,
+        calm_version: 0,
+        calm_period_ms: 0,
+        calm_count: 0,
+    )
+}
+
+type SweepItem: send {
+    place: u64,
+    entry: TombstoneSweep,
+    counted: bool
+}
+
+type SweepJob: send {
+    items: List[SweepItem],
+    initial_ms: u64,
+    period_ms: u64,
+    tokens_milli: u64,
+    now_ms: u64
+}
+
+type SweepDone: send {
+    updates: List[(u64, TombstoneSweep)],
+    cursor: Option[u64],
+    spent_milli: u64,
+    swept: u64
+}
+
+type SweepWorker {
+    jobs: Sender[SweepJob],
+    results: Receiver[SweepDone],
+    workers: Option[s3.Workers],
+    task: Task[()],
+    busy: bool
+}
+
+fn detach_sweep_worker(mut c: Control) waits {
+    if let Some(take w) = replace(mut c.sweep_worker, None) {
+        let SweepWorker(jobs: take jobs, workers: take workers, task: take handle, ..) = take w
+        drop(take jobs)
+        let _ = task.cancel_join(take handle)
+        drop(take workers)
+    }
+}
+
+fn sweep_one_s3(
+    mut client: s3.Client,
+    root: s3.Bucket,
+    place: u64,
+    entry: TombstoneSweep,
+    counted: bool,
+    initial: u64,
+    period: u64,
+    now_ms: u64,
+) -> (TombstoneSweep, u64, bool, u64) waits {
+    let place_bucket = platform.fleet_place_bucket(root, place)
+    let _ = s3.set_prefix(mut client, clone(place_bucket.prefix))
+    let mut sent = 0u64
+    let mut swept = false
+    let mut listed = false
+    let (interval, delay) = if bucket_coords_of(s3.bucket_config(client)) != entry.namespace {
+        (entry.interval_ms, period)
+    } else {
+        let terminal = terminal_removal_of(
+            client,
+            entry.store,
+            entry.auth,
+            Some(clone(entry.pinned)),
+            None,
+            None,
+        )
+        let doubled = std.order.min(
+            std.order.max(int.saturating_mul(entry.interval_ms, 2u64), initial),
+            period,
+        )
+        if counted {
+            let (used, probed) = store.probe_place_tombstone(mut client, terminal, HEAD_OP_MS)
+            sent = used
+            listed = used != 0
+            match probed {
+                Ok(Clean) => {
+                    swept = true
+                    (doubled, doubled)
+                },
+                Ok(Debris) => (initial, initial),
+                Error(_) => (entry.interval_ms, initial),
+            }
+        } else {
+            listed = true
+            match store.sweep_place_tombstone(mut client, terminal, HEAD_OP_MS) {
+                Ok(true) => {
+                    swept = true
+                    (initial, initial)
+                },
+                Ok(false) => {
+                    swept = true
+                    (doubled, doubled)
+                },
+                Error(_) => (initial, initial),
+            }
+        }
+    }
+    let mut updated: TombstoneSweep = clone(entry)
+    updated.interval_ms = interval
+    updated.next_sweep_ms = int.saturating_add(now_ms, delay)
+    (
+        take updated,
+        sent,
+        listed,
+        if swept {
+            1u64
+        } else {
+            0u64
+        },
+    )
+}
+
+fn sweep_worker_task(
+    take root: s3.Bucket,
+    take requests: s3.Requests,
+    take jobs: Receiver[SweepJob],
+    take results: Sender[SweepDone],
+    take wake: Option[Sender[()]],
+) waits {
+    let mut client = s3.attach(take requests, None)
+    while let Ok(take job) = channel.receive(jobs) {
+        let SweepJob(items: take items, initial_ms, period_ms, mut tokens_milli, now_ms) = take job
+        let mut updates: List[(u64, TombstoneSweep)] = list.new()
+        let mut cursor: Option[u64] = None
+        let mut spent_milli = 0u64
+        let mut swept = 0u64
+        for item in items {
+            if item.counted && tokens_milli < MILLI {
+                break
+            }
+            let (
+                take updated,
+                sent,
+                _,
+                did,
+            ) = sweep_one_s3(
+                mut client,
+                root,
+                item.place,
+                item.entry,
+                item.counted,
+                initial_ms,
+                period_ms,
+                now_ms,
+            )
+            let cost = int.saturating_mul(sent, MILLI)
+            tokens_milli = int.saturating_sub(tokens_milli, cost)
+            spent_milli = int.saturating_add(spent_milli, cost)
+            swept += did
+            list.push(mut updates, (item.place, take updated))
+            if item.counted {
+                cursor = Some(item.place)
+            }
+        }
+        let _ = channel.send(results, SweepDone(updates: take updates, cursor, spent_milli, swept))
+        if let Some(w) = view wake {
+            let _ = channel.try_send(w, ())
+        }
+    }
+}
+
+fn tombstone_calm_count(
+    mut c: Control,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    period: u64,
+) -> Result[u64, MoveError] waits {
+    let version = store.version(snap)
+    if c.tombstone_due_cache.calm_version == version
+        && c.tombstone_due_cache.calm_period_ms == period {
+        return Ok(c.tombstone_due_cache.calm_count)
+    }
+    let mut rows = store.scan(reader, snap, c.tables.tombstones, Unbounded, Unbounded)
+        ?=> |_| Storage
+    let mut count = 0u64
+    while let Some((_, entry)) = store.next(reader, mut rows) ?=> |_| Storage {
+        if entry.interval_ms >= period {
+            count += 1u64
+        }
+    }
+    c.tombstone_due_cache.calm_version = version
+    c.tombstone_due_cache.calm_period_ms = period
+    c.tombstone_due_cache.calm_count = count
+    Ok(count)
+}
+
+fn collect_due_tombstones(
+    c: Control,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    period: u64,
+    now_ms: u64,
+) -> Result[(List[(u64, TombstoneSweep)], List[(u64, TombstoneSweep)]), MoveError] waits {
+    let mut due_map: Map[u64, TombstoneSweep] = map.new()
+    let mut due_places: List[u64] = list.new()
+    let mut calm_map: Map[u64, TombstoneSweep] = map.new()
+    let mut calm_places: List[u64] = list.new()
+    let mut rows = store.find(reader, snap, c.tables.tombstones_by_due, Unbounded, Included(now_ms))
+        ?=> |_| Storage
+    while let Some((place, entry)) = store.next(reader, mut rows) ?=> |_| Storage {
+        if entry.interval_ms >= period {
+            if !map.contains(calm_map, place) {
+                list.push(mut calm_places, place)
+                map.insert(mut calm_map, place, clone(entry))
+            }
+        } else if !map.contains(due_map, place) {
+            list.push(mut due_places, place)
+            map.insert(mut due_map, place, clone(entry))
+        }
+    }
+    std.list.sort_ordered(mut due_places)
+    std.list.sort_ordered(mut calm_places)
+    let mut due: List[(u64, TombstoneSweep)] = list.with_capacity(list.len(due_places))
+    for place in due_places {
+        if let Some(take entry) = map.remove(mut due_map, place) {
+            list.push(mut due, (place, take entry))
+        }
+    }
+    let mut calm: List[(u64, TombstoneSweep)] = list.with_capacity(list.len(calm_places))
+    for place in calm_places {
+        if let Some(take entry) = map.remove(mut calm_map, place) {
+            list.push(mut calm, (place, take entry))
+        }
+    }
+    Ok((take due, take calm))
+}
 
 pub type SweepCeiling {
     lists_per_s: u64,
@@ -106,19 +355,10 @@ pub fn tombstone_sweep_pass(
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
     let cursor = store.cell_get(reader, snap, c.tables.sweep_cursor) ?=> |_| Storage
-    let mut rows = store.scan(reader, snap, c.tables.tombstones, Unbounded, Unbounded)
-        ?=> |_| Storage
-    let mut due: List[(u64, TombstoneSweep)] = list.new()
-    let mut calm: List[(u64, TombstoneSweep)] = list.new()
-    while let Some((place, entry)) = store.next(reader, mut rows) ?=> |_| Storage {
-        if entry.interval_ms >= period {
-            list.push(mut calm, (place, clone(entry)))
-        } else if now_ms >= entry.next_sweep_ms {
-            list.push(mut due, (place, clone(entry)))
-        }
-    }
+    let calm_total = tombstone_calm_count(mut c, reader, snap, period)?
+    let (take due, take calm) = collect_due_tombstones(c, reader, snap, period, now_ms)?
     let n = list.len(calm)
-    note_round(mut c.sweep, n, period)
+    note_round(mut c.sweep, calm_total, period)
     refill(mut c.sweep, now_ms)
     let mut batch = SweepBatch(updates: list.new(), row_bytes: 0, cursor: None)
     for (place, entry) in due {
@@ -136,11 +376,9 @@ pub fn tombstone_sweep_pass(
     let mut k = 0u64
     while k < n && c.sweep.tokens_milli >= MILLI {
         let i = (start + k) % n
-        if now_ms >= calm[i].1.next_sweep_ms {
-            let (place, entry) = (calm[i].0, clone(calm[i].1))
-            if !sweep_visit(mut c, mut db, mut pass, mut batch, place, entry, true, now_ms)? {
-                break
-            }
+        let (place, entry) = (calm[i].0, clone(calm[i].1))
+        if !sweep_visit(mut c, mut db, mut pass, mut batch, place, entry, true, now_ms)? {
+            break
         }
         k += 1u64
     }
@@ -285,10 +523,148 @@ pub fn tombstone_sweep_pump(
     mut db: store.Db,
     clock: Clock,
 ) -> Result[u64, MoveError] waits {
+    let mut swept = 0u64
+    let mut finished: Option[SweepDone] = None
+    if let Some(mut w) = c.sweep_worker {
+        if let Ok(take done) = channel.try_receive(w.results) {
+            w.busy = false
+            finished = Some(take done)
+        }
+    }
+    if let Some(SweepDone(updates: take updates, cursor, spent_milli, swept: did)) = take finished {
+        c.sweep.tokens_milli = int.saturating_sub(c.sweep.tokens_milli, spent_milli)
+        swept += did
+        let limit = store.store_limits(db).frame - SWEEP_COMMIT_RESERVE
+        let mut batch = SweepBatch(updates: list.new(), row_bytes: 0, cursor: None)
+        for (place, updated) in updates {
+            let encoded_bytes = sweep_row_bytes(updated)
+            if list.len(batch.updates) != 0u64
+                && int.saturating_add(batch.row_bytes, encoded_bytes) > limit {
+                sweep_commit(c, mut db, mut batch)?
+            }
+            list.push(mut batch.updates, (place, clone(updated)))
+            batch.row_bytes = int.saturating_add(batch.row_bytes, encoded_bytes)
+        }
+        batch.cursor = cursor
+        sweep_commit(c, mut db, mut batch)?
+        c.tombstone_due_cache.seen_version = 0
+    }
+    if let Some(w) = view c.sweep_worker {
+        if w.busy {
+            return Ok(swept)
+        }
+    }
     let now_ns = host.mono_ns(clock)
     if c.tombstones_checked_ns != 0 && now_ns - c.tombstones_checked_ns < ASSIGN_RESEND_NS {
-        return Ok(0u64)
+        return Ok(swept)
     }
     c.tombstones_checked_ns = now_ns
-    tombstone_sweep_at(mut c, mut db, host.wall_ms(clock))
+    if option.is_none(c.heads.root) {
+        return Ok(swept)
+    }
+    let now_ms = host.wall_ms(clock)
+    let snap = store.snapshot(db)
+    let version = store.version(snap)
+    if c.tombstone_due_cache.seen_version == 0 || c.tombstone_due_cache.seen_version != version {
+        let reader = store.reader(db) ?=> |_| Storage
+        let mut first = store.find(reader, snap, c.tables.tombstones_by_due, Unbounded, Unbounded)
+            ?=> |_| Storage
+        c.tombstone_due_cache.next_due_ms = match store.next(reader, mut first) ?=> |_| Storage {
+            Some((_, entry)) => Some(entry.next_sweep_ms),
+            None => None,
+        }
+        c.tombstone_due_cache.seen_version = version
+    }
+    let Some(next_due_ms) = c.tombstone_due_cache.next_due_ms else {
+        return Ok(swept)
+    }
+    if now_ms < next_due_ms {
+        return Ok(swept)
+    }
+    if option.is_none(c.heads.wake) || option.is_none(c.heads.tasks) {
+        return Ok(swept + tombstone_sweep_at(mut c, mut db, now_ms)?)
+    }
+    let initial = std.order.max(c.tombstone_sweep_initial_ms, 1u64)
+    let period = std.order.max(c.tombstone_sweep_period_ms, initial)
+    let reader = store.reader(db) ?=> |_| Storage
+    let cursor = store.cell_get(reader, snap, c.tables.sweep_cursor) ?=> |_| Storage
+    let calm_total = tombstone_calm_count(mut c, reader, snap, period)?
+    let (take due, take calm) = collect_due_tombstones(c, reader, snap, period, now_ms)?
+    note_round(mut c.sweep, calm_total, period)
+    refill(mut c.sweep, now_ms)
+    let mut items: List[SweepItem] = list.new()
+    for (place, entry) in due {
+        if list.len(items) >= SWEEP_ASYNC_BATCH {
+            break
+        }
+        list.push(mut items, SweepItem(place, entry: clone(entry), counted: false))
+    }
+    let n = list.len(calm)
+    let mut start = 0u64
+    if let Some(after) = cursor {
+        while start < n && calm[start].0 <= after {
+            start += 1u64
+        }
+    }
+    let max_calm = c.sweep.tokens_milli / MILLI
+    let mut k = 0u64
+    let mut calm_added = 0u64
+    while k < n && calm_added < max_calm && list.len(items) < SWEEP_ASYNC_BATCH {
+        let i = (start + k) % n
+        list.push(mut items, SweepItem(place: calm[i].0, entry: clone(calm[i].1), counted: true))
+        calm_added += 1u64
+        k += 1u64
+    }
+    if list.len(items) == 0u64 {
+        return Ok(swept)
+    }
+    if option.is_none(c.sweep_worker) {
+        let Some(root) = clone(c.heads.root) else {
+            return Ok(swept)
+        }
+        let Some(tasks) = c.heads.tasks else {
+            return Ok(swept)
+        }
+        let Some(take client) = take_bg_client(mut c) else {
+            return Ok(swept)
+        }
+        let (take requests, take workers) = s3.split(take client)
+        let (jobs_tx, jobs_rx): (Sender[SweepJob], Receiver[SweepJob]) = channel.new(1u64)
+        let (res_tx, res_rx): (Sender[SweepDone], Receiver[SweepDone]) = channel.new(1u64)
+        let wake_tx = match view c.heads.wake {
+            Some(w) => Some(channel.sender(w)),
+            None => None,
+        }
+        let handle = task.spawn(
+            tasks,
+            bytes HEAD_READER_BYTES,
+            take root,
+            take requests,
+            take jobs_rx,
+            take res_tx,
+            take wake_tx,
+            sweep_worker_task,
+        )
+        c
+            .sweep_worker = Some(SweepWorker(
+            jobs: take jobs_tx,
+            results: take res_rx,
+            workers: take workers,
+            task: take handle,
+            busy: false,
+        ))
+    }
+    let job = SweepJob(
+        items: take items,
+        initial_ms: initial,
+        period_ms: period,
+        tokens_milli: c.sweep.tokens_milli,
+        now_ms,
+    )
+    if let Some(mut w) = c.sweep_worker {
+        if let Ok(()) = channel.try_send(w.jobs, take job) {
+            w.busy = true
+        }
+    }
+    Ok(swept)
 }

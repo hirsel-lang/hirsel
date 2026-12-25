@@ -5,20 +5,44 @@ pub fn control_pump(
     mut hub: host_links.HostLinks,
     clock: Clock,
 ) -> Result[(), MoveError] waits {
-    let reader = store.reader(db) ?=> |_| Storage
-    let mut pending = store.scan(
-        reader,
-        store.snapshot(db),
-        c.tables.removal_due,
-        Unbounded,
-        Unbounded,
-    )
-        ?=> |_| Storage
-    let has_due = option.is_some(store.next(reader, mut pending) ?=> |_| Storage)
-    let lower = if has_due {
-        fleet_time(d, clock)
-    } else {
-        None
+    let snap = store.snapshot(db)
+    let version = store.version(snap)
+    if c.scheduler.retained_due.seen_version == 0
+        || c.scheduler.retained_due.seen_version != version {
+        let reader = store.reader(db) ?=> |_| Storage
+        let mut pending = store.scan(reader, snap, c.tables.removal_due, Unbounded, Unbounded)
+            ?=> |_| Storage
+        c.scheduler.retained_due.next_ms = match store.next(reader, mut pending) ?=> |_| Storage {
+            Some(((end_ms, _), _)) => Some(end_ms),
+            None => None,
+        }
+        c.scheduler.retained_due.seen_version = version
+    }
+    let lower = match c.scheduler.retained_due.next_ms {
+        None => None,
+        Some(end_ms) => {
+            let now = host.mono_ns(clock)
+            let due_check = match d.time_source {
+                ClockFromWall => true,
+                ClockUnsynchronized => false,
+                ClockFromLauncher(
+                    ..,
+                ) => c.scheduler.retained_due.checked_ns == 0
+                    || now - c.scheduler.retained_due.checked_ns >= SECOND_NS
+                    || match c.scheduler.retained_due.last_time_ms {
+                        Some(t) => t >= end_ms,
+                        None => false,
+                    },
+            }
+            if due_check {
+                let got = fleet_time(d, clock)
+                c.scheduler.retained_due.checked_ns = now
+                c.scheduler.retained_due.last_time_ms = got
+                got
+            } else {
+                None
+            }
+        },
     }
     control_pump_at(mut c, mut d, mut db, mut hub, clock, lower)
 }
@@ -32,7 +56,7 @@ fn pin_retained(
     pair: store.Claim,
     now_ms: Option[u64],
 ) -> Result[bool, MoveError] waits {
-    let mut checked: Option[(store.RetirementReceiptView, Option[store.RetiredHorizon])] = None
+    let mut checked: Option[EraseRetireSeen] = None
     if let Some(signed) = view claim.retirement {
         if !scope_time_available(c, signed.retirement.scope, now_ms) {
             return Ok(false)
@@ -40,25 +64,12 @@ fn pin_retained(
         let Some(id) = claim.store else {
             return Ok(false)
         }
-        let Some(take held) = take_turn_client(mut c, place) else {
+        let Some(
+            EraseRetireFound(take seen),
+        ) = erase_fetch_retire(mut c, place, id, pair, signed) else {
             return Ok(false)
         }
-        let mut client = take held
-        let found = store.read_retirement_receipt(mut client, id, pair, HEAD_OP_MS)
-        let Ok(Some(take receipt)) = take found else {
-            return_turn_client(mut c, take client)
-            return Ok(false)
-        }
-        if receipt.retirement != signed {
-            return_turn_client(mut c, take client)
-            return Ok(false)
-        }
-        let record = store.read_retired_horizon(mut client, receipt, HEAD_OP_MS)
-        return_turn_client(mut c, take client)
-        let Ok(take horizon) = take record else {
-            return Ok(false)
-        }
-        checked = Some((take receipt, take horizon))
+        checked = Some(take seen)
     }
     let Some(retired_at_ms) = horizon_fleet_time(mut c, mut db, now_ms) else {
         return Ok(false)
@@ -66,21 +77,21 @@ fn pin_retained(
     let mut end_ms = retired_at_ms
     let mut receipt_digest: Option[u64] = None
     let mut receipt_len: Option[u64] = None
-    if let Some((receipt, horizon)) = view checked {
+    if let Some(seen) = view checked {
         let fleet_end = fleet_retirement_end_ms(
             c,
             db,
-            clone(receipt.retirement.retirement.scope),
+            clone(seen.retirement.retirement.scope),
             retired_at_ms,
         )?
         let store_end = store.retirement_store_end_ms(
-            receipt.retirement.retirement,
-            clone(horizon),
+            seen.retirement.retirement,
+            clone(seen.horizon),
             retired_at_ms,
         )
         end_ms = std.order.max(fleet_end, store_end)
-        receipt_digest = Some(receipt.digest)
-        receipt_len = Some(receipt.len)
+        receipt_digest = Some(seen.digest)
+        receipt_len = Some(seen.len)
     }
     let mut next: Removal = clone(removal)
     next.phase = Retained(until_ms: end_ms)
@@ -126,7 +137,7 @@ fn pin_retained(
     )?
     store.durable(mut db, ticket) ?=> |_| Storage
     if pinned {
-        let _ = map.remove(mut c.erases, place)
+        erase_place_cleanup(mut c, place)
     }
     Ok(pinned)
 }
@@ -204,6 +215,7 @@ pub fn retained_due_step(
         }
         designated += 1u64
         map.insert(mut c.erases, place, dispatch.order.generation)
+        let _ = map.remove(mut c.erase_backoff, place)
         let EraseDelivery(
             order: take order,
             claim: take claim,
