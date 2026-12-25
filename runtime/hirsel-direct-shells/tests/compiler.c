@@ -888,7 +888,13 @@ int main(int argc, char **argv) {
     View names[] = {{"judge", 5}, {"net", 3}};
     assert(!hirsel_core_os_run(input, names, idle) && runs == 3);
     assert(!pthread_join(far, NULL) && !close(channel[1]) && !close(ask_pipe[0]) && !close(ask_pipe[1]));
+// The confined worker has no room for a sanitizer's shadow, so a sanitized client serves
+// the plain build of this file.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    int image = open("compiler-worker", O_RDONLY | O_CLOEXEC);
+#else
     int image = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+#endif
     int kit = memfd_create("toolchain", MFD_CLOEXEC);
     assert(image >= 0 && kit >= 0);
     unsigned char *tools = malloc(TOOLCHAIN);

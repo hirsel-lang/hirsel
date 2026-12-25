@@ -39,7 +39,8 @@ extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static pthread_t threads[8];
-static unsigned created, joined, released, active, entered, submitted;
+static atomic_uint created, joined, released;
+static unsigned active, entered, submitted;
 static unsigned calls[10], order[6], permits;
 static Word objects[2], handle;
 static Word release(Word *);
@@ -174,7 +175,14 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
 }
 
 static const Layout words = {{8,8,8,0}, {8,8,8,0}};
-static bool napping, awake, cleanup, wired;
+static bool napping, cleanup, wired;
+static atomic_bool awake;
+// A thread kept busy through the nap spends all of its 200 ms.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+enum { IDLE_NANOS = 100000000 };
+#else
+enum { IDLE_NANOS = 20000000 };
+#endif
 static int wire[2], custody[2];
 static uint64_t ended;
 
@@ -264,7 +272,7 @@ static uint8_t parked(Word ctx, Word config, Word out) {
     Word result;
     uint64_t cpu = nanos(CLOCK_PROCESS_CPUTIME_ID);
     assert(!sleeper(ctx, &result, &handle));
-    assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < 20000000);
+    assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < IDLE_NANOS);
 
     napping = awake = false;
     cpu = nanos(CLOCK_PROCESS_CPUTIME_ID);
@@ -275,7 +283,7 @@ static uint8_t parked(Word ctx, Word config, Word out) {
     assert(!j.kind && !j.status);
     j = hirsel_core_join(ctx, nap_task.task, &result, 0);
     assert(!j.status && !j.kind && result == 42);
-    assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < 20000000);
+    assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < IDLE_NANOS);
 
     // Completions and cancellations race waiters that are about to park. Without
     // units, a socket that stays quiet makes the one dispatcher park on the reactor.

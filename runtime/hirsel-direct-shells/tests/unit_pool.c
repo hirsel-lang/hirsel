@@ -36,6 +36,9 @@ typedef struct { uint8_t kind; Word causes; } TryJoin;
 typedef struct { bool caught; Word site; } Catch;
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 extern void hirsel_core_free_value(Word, Word, Word);
+extern void hirsel_core_finalizer_begin(Word, Word);
+extern void hirsel_core_finalizer_end(Word, Word);
+extern void hirsel_core_refunds_drain(Word);
 typedef struct { Word kind, limit; } Grant;
 extern Grant hirsel_core_byte_grant(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
@@ -87,7 +90,8 @@ extern Catch hirsel_core_step_catch(Word);
 extern void hirsel_core_step_leave(Word);
 extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
-static unsigned width, created, joined, refuse;
+static unsigned width, refuse;
+static atomic_uint created, joined;
 static bool together;
 static pthread_t initial_thread;
 static const Word pool_reach = 1UL << 61;
@@ -95,17 +99,31 @@ static pthread_t threads[8];
 static pthread_barrier_t ready;
 static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
 
+// A new thread runs only once it is recorded.
+static pthread_mutex_t recording = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { void *(*body)(void *); void *arg; } Start;
+static void *recorded(void *p) {
+    Start s = *(Start *)p;
+    free(p);
+    pthread_mutex_lock(&recording);
+    pthread_mutex_unlock(&recording);
+    return s.body(s.arg);
+}
+
 int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
     if (refuse && created + 1 == refuse) {
         if (together) pthread_barrier_wait(&ready);
         return EAGAIN;
     }
     assert(created < width);
-    // The new thread may read the count before this call returns.
-    unsigned slot = created++;
-    int rc = __real_pthread_create(id, attr, start, arg);
-    if (rc) --created;
-    else threads[slot] = *id;
+    Start *s = malloc(sizeof *s);
+    assert(s);
+    *s = (Start){start, arg};
+    pthread_mutex_lock(&recording);
+    int rc = __real_pthread_create(id, attr, recorded, s);
+    if (!rc) threads[created++] = *id;
+    pthread_mutex_unlock(&recording);
+    if (rc) free(s);
     return rc;
 }
 
@@ -200,6 +218,61 @@ static Word budget(Word ctx) {
     Allocation r = hirsel_core_limit_enter(ctx, UINT64_MAX);
     assert(!r.ptr && r.requested == UINT64_MAX);
     return r.available;
+}
+
+static Word owned[2], traded[2];
+
+static void meet(void) {
+    int rc = pthread_barrier_wait(&ready);
+    assert(!rc || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static void trade(Word ctx, Word i) {
+    Allocation a = hirsel_core_alloc(ctx, 0, 64, 8, 64, false, 0);
+    assert(a.ptr && budget(ctx) == 192);
+    traded[i] = a.ptr;
+    meet();
+}
+
+// Each unit finalizes a resource another task created, and frees the other finalizer's block.
+static uint8_t finalize(Word ctx, Word *result, Word *input) {
+    Word i = *input, before = budget(ctx);
+    meet();
+    hirsel_core_finalizer_begin(ctx, owned[i]);
+    assert(budget(ctx) == 256);
+    trade(ctx, i);
+    hirsel_core_free_value(ctx, traded[!i], 64);
+    meet();
+    hirsel_core_refunds_drain(ctx);
+    assert(budget(ctx) == 256);
+    trade(ctx, i);
+    if (i) hirsel_core_free_value(ctx, traded[0], 64);
+    hirsel_core_finalizer_end(ctx, owned[i]);
+    if (!i) hirsel_core_free_value(ctx, traded[1], 64);
+    assert(budget(ctx) == before);
+    *result = 1;
+    return 0;
+}
+
+static uint8_t finalizers(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word before = budget(ctx);
+    for (unsigned round = 0; round < 64; ++round) {
+        Word tasks[2];
+        for (Word i = 0; i < 2; ++i) {
+            Word args[] = {16, 8, 24, 256};
+            Outcome r = hirsel_core_host_io(ctx, 239, 0, (Word)args, 0, 7);
+            assert(r.value && !r.error && !r.status);
+            owned[i] = r.value;
+        }
+        for (Word i = 0; i < 2; ++i) tasks[i] = launch(ctx, finalize, i, 4096);
+        for (Word i = 0; i < 2; ++i) assert(collect(ctx, tasks[i]) == 1);
+        for (Word i = 0; i < 2; ++i) assert(!hirsel_core_host_io(ctx, 239, 0, (Word)(Word[]){owned[i], 24}, 1, 7).error);
+        hirsel_core_refunds_drain(ctx);
+        assert(budget(ctx) == before);
+    }
+    return 0;
 }
 
 static Outcome cores(Word ctx, Word handle, uint8_t mode, Word operand) {
@@ -1237,6 +1310,10 @@ static void refused(Word *input, Entry entry, const char *reason) {
 }
 
 static void unmapped(void) {
+#ifdef __SANITIZE_ADDRESS__
+    puts("AddressSanitizer needs mappings of its own, first mapping refusal not run");
+    return;
+#endif
     Word input[40] = {1048576};
     assert(!pthread_barrier_init(&ready, NULL, 2));
     for (unsigned i = 0; i < 32; ++i) refused(input, NULL, "run stop: HostMemory\n");
@@ -1584,6 +1661,10 @@ int main(void) {
         assert(!hirsel_core_os_run(input, 0, timer_ownership));
         assert(created == width && joined == width);
     }
+    assert(!pthread_barrier_init(&ready, NULL, width));
+    created = joined = 0;
+    assert(!hirsel_core_os_run(input, 0, finalizers));
+    assert(created == width && joined == width && !pthread_barrier_destroy(&ready));
     input[0] = 8388608;
     width = input[35] = 4;
     created = joined = 0;
@@ -1619,5 +1700,5 @@ int main(void) {
     input[35] = 1;
     input[5] = input[8] = 0;
     assert(hirsel_core_os_run_with_units(input, 0, 0, exercise, false) == 103);
-    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans, dedicated wakes, held polls and a last descriptor wait passed");
+    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans, finalizers, dedicated wakes, held polls and a last descriptor wait passed");
 }

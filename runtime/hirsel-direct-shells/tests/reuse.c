@@ -59,7 +59,7 @@ static Word check_guard(void) {
     FILE *maps = fopen("/proc/self/maps", "r");
     assert(maps);
     char line[512], mode[5];
-    Word start, end, guard_end = 0, here = (Word)&maps;
+    Word start, end, guard_end = 0, here = (Word)__builtin_frame_address(0);
     while (fgets(line, sizeof line, maps)) {
         if (sscanf(line, "%lx-%lx %4s", &start, &end, mode) != 3) continue;
         if (start <= here && here < end) {
@@ -103,8 +103,12 @@ static void deep_signal(int number) {
 enum { Dense, Sparse, Foreign, Signal, Cancelled, Visits };
 static Word visited;
 
+// Reads what earlier owners left on a stack, in and below its own frame. AddressSanitizer
+// would refuse those reads.
+#define READS_STACK __attribute__((noinline, no_sanitize_address))
+
 // Use one frame layout for every visit to the recycled stack.
-static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result, void *input) {
+static READS_STACK uint8_t probe_stack(Context *ctx, void *result, void *input) {
     static size_t clear;
     const Word fill = 0x5a5a5a5a5a5a5a5a;
     Word prev = *(Word *)input;
@@ -177,7 +181,7 @@ static unsigned batch_arrived;
 static Word batch_addrs[BatchWave];
 static size_t batch_clear;
 
-static __attribute__((noinline)) uint8_t batch_probe_dirty(Context *ctx, void *result, void *input) {
+static READS_STACK uint8_t batch_probe_dirty(Context *ctx, void *result, void *input) {
     const Word fill = 0x5a5a5a5a5a5a5a5a;
     Word idx = *(Word *)input;
     Word mode = idx % Visits;
@@ -209,7 +213,7 @@ static __attribute__((noinline)) uint8_t batch_probe_dirty(Context *ctx, void *r
     return 0;
 }
 
-static __attribute__((noinline)) uint8_t batch_probe_clean(Context *ctx, void *result, void *input) {
+static READS_STACK uint8_t batch_probe_clean(Context *ctx, void *result, void *input) {
     const Word fill = 0x5a5a5a5a5a5a5a5a;
     Word expect_reuse = *(Word *)input;
     volatile Word buf[12288];
@@ -1145,16 +1149,18 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "emulated")) fault_windows = 32;
+#ifndef __SANITIZE_ADDRESS__ // Its shadow alone is larger.
     struct rlimit data;
     assert(!getrlimit(RLIMIT_DATA, &data));
     if (data.rlim_cur > (2UL << 30)) data.rlim_cur = 2UL << 30;
     assert(!setrlimit(RLIMIT_DATA, &data));
+#endif
     for (int cached = 0; cached < 2; ++cached) {
         pid_t pid = fork();
         assert(pid >= 0);
         if (!pid) {
             struct rlimit core = {0, 0};
-            assert(!setrlimit(RLIMIT_CORE, &core));
+            assert(!setrlimit(RLIMIT_CORE, &core) && signal(SIGSEGV, SIG_DFL) != SIG_ERR);
             // A recording has room for one run, and that is the parent's.
             assert(!unsetenv("HIRSEL_PROFILE") && !unsetenv("HIRSEL_PROFILE_TASKS"));
             HirselCoreOsConfig alone = {.root_limit = 1UL << 20};

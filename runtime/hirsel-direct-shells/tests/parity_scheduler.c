@@ -369,9 +369,9 @@ typedef void *(*Start)(void *);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, Start, void *);
 extern int __real_pthread_join(pthread_t, void **);
 
-static unsigned created;
-static pthread_t poll_thread;
-static void *poller;
+static atomic_uint created;
+static _Atomic(pthread_t) poll_thread;
+static _Atomic(void *) poller;
 static Start late_start;
 static sem_t late_gate;
 static atomic_bool late_done;
