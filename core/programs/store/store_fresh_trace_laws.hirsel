@@ -583,3 +583,356 @@ fn test_store_horizon_trace(
     let _ = s3.bucket.finish(take sim)
     Ok(())
 }
+
+@test
+fn test_store_bucket_checkpoint_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3809))
+    let mut db = trace_bucket_open(sim, tasks, r, true)?
+    let mut probe = bucket_law_client_with(sim, tasks, "s3.test", 81, true)?
+    // Declaring the table publishes its own schema checkpoint. Start there.
+    let _ = bucket_law_rows_table(mut db)?
+    let first = reader_hold_law_mark(mut probe)?.head.checkpoint
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"base\",\"pos\":\(first.seq),\"epoch\":\(first.epoch),\"digest\":\"\(first.digest)\"}\n",
+    ))
+    bucket_law_round(mut db, 1)?
+    let next = reader_hold_law_mark(mut probe)?
+    let second = next.head.checkpoint
+    let retained = list.contains(next.mark.retained, first)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"cut\",\"pos\":\(second.seq),\"epoch\":\(second.epoch),\"digest\":\"\(second.digest)\",\"retained\":\(fresh_bit(retained)),\"floor\":\(next.head.floor)}\n",
+    ))
+    bucket_law_round(mut db, 2)?
+    let last = reader_hold_law_mark(mut probe)?
+    let third = last.head.checkpoint
+    let expired = !list.contains(last.mark.retained, first)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"cut\",\"pos\":\(third.seq),\"epoch\":\(third.epoch),\"digest\":\"\(third.digest)\",\"retained\":\(fresh_bit(list.contains(last.mark.retained, second))),\"floor\":\(last.head.floor),\"expired\":\(fresh_bit(expired)),\"total\":3}\n",
+    ))
+    drop(take probe)
+    close(take db)?
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+@test
+fn test_store_bucket_follower_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3810))
+    let mut db = trace_bucket_open(sim, tasks, r, true)?
+    let mut probe = bucket_law_client_with(sim, tasks, "s3.test", 82, true)?
+    let rows = residency_rows(mut db, 20)?
+    bucket_law_checkpoint(mut db)?
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    let lease = snapshot(db)
+    let original = reader_hold_law_mark(mut probe)?.head.checkpoint
+    let plan = result
+        .unwrap(follower_plan_funded(
+        Bucket(Lanes(bucket_law_lanes(1))),
+        directory_cold_follower_options()?,
+    ))
+    let pool = follower_law_service(tasks, plan, 1)?
+    let mut ids = followers()
+    let independent = bucket_law_client_lanes(sim, tasks, "s3.test", 83, true, 1)?
+    let mut mirror = follower(
+        mut ids,
+        follower_slot(follower_owner(pool)?, plan)?,
+        object_authority(take independent, "bucket", DF_OP_MS),
+        sim.time,
+        Some(db.store),
+    )?
+    let old = snapshot_follower(mirror, follower_main(mirror))?
+    let root = captured_cold_root(old, rows.id)?
+    let reading = follower_reader(mirror, READER_PIN_MIN)?
+    let warm = get(reading, old, rows, 2)? == Some(residency_value(2))
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"bind\",\"pack\":\(root.pack),\"warm\":\(fresh_bit(warm))}\n",
+    ))
+    set_residency(mut db, rows.id, Memory)?
+    let due = clock.deadline_after_ms(host.mono_ns(sim.time), DF_OP_MS)
+    let _ = fresh(mut mirror, due)?
+    let middle = reader_hold_law_mark(mut probe)?
+    let memory = residency_mode(db, rows.id)? == (TableCollection, ResidentMemory)
+    let kept = get(reading, old, rows, 2)? == Some(residency_value(2))
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"observe\",\"memory\":\(fresh_bit(memory)),\"retained\":\(fresh_bit(list.contains(middle.mark.retained, original))),\"readable\":\(fresh_bit(kept))}\n",
+    ))
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    let latest = fresh(mut mirror, due)?
+    let new_root = captured_cold_root(latest, rows.id)?
+    let tip = reader_hold_law_mark(mut probe)?
+    let held = get(reader(db)?, lease, rows, 2)? == Some(residency_value(2))
+    let reclaimed = match get(reading, old, rows, 2) {
+        Error(Reclaimed(floor)) => fresh_bit(floor == tip.head.floor),
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"expire\",\"pack\":\(new_root.pack),\"retained\":\(fresh_bit(list.contains(tip.mark.retained, original))),\"held\":\(fresh_bit(held)),\"reclaimed\":\(reclaimed),\"total\":3}\n",
+    ))
+    drop(take latest)
+    drop(take lease)
+    drop(take reading)
+    drop(take old)
+    drop(take mirror)
+    close_follower_service(take pool)?
+    drop(take probe)
+    close(take db)?
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+@test
+fn test_store_follower_capture_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let (d, disk) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(3811), 16777216)
+    let opts = directory_cold_follower_options()?
+    let rows = follower_cold_fixture(d, c, r, tasks, opts, b"A")?
+    let plan = result.unwrap(follower_plan_funded(Directory, opts))
+    let service = follower_law_service(tasks, plan, 1)?
+    let mut ids = followers()
+    {
+        let mirror = follower(
+            mut ids,
+            follower_slot(follower_owner(service)?, plan)?,
+            log_authority(d),
+            c,
+            None,
+        )?
+        let old = snapshot_follower(mirror, follower_main(mirror))?
+        let warm = follower_reader(mirror, VALUE_LIMIT + 1048576)?
+        let g = directory_generation(d)?
+        let pack = manifest.paged_pack_path(captured_cold_root(old, rows.id)?.pack)?
+        let value = get(warm, old, rows, 7)? == Some(b"A")
+        result
+            .unwrap(stdout.write(
+            out, "{\"kind\":\"capture\",\"generation\":\(g),\"value\":\(fresh_bit(value))}\n",
+        ))
+        let mut writer = open_funded(tasks, d, c, r, opts)?
+        l96_put_bytes(mut writer, rows, 8, b"B")?
+        let _ = checkpoint(mut writer)?
+        close(take writer)?
+        let cut = directory_generation(d)?
+        let present = journal.disk_exists(d, pack)?
+        result
+            .unwrap(stdout.write(
+            out, "{\"kind\":\"cut\",\"generation\":\(cut),\"present\":\(fresh_bit(present))}\n",
+        ))
+        let floor = match get(warm, old, rows, 7) {
+            Error(Reclaimed(at)) => at - g + 1,
+            Error(take why) => return Error(take why),
+            Ok(_) => 0u64,
+        }
+        result.unwrap(stdout.write(out, "{\"kind\":\"witness\",\"floor\":\(floor),\"total\":3}\n"))
+    }
+    close_follower_service(take service)?
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
+
+fn trace_pack_listed(d: Dir, seq: u64) -> Result[bool, Error] waits {
+    let (id, m) = read_page_manifest_file(d)?
+    Ok(list.contains(manifest.validate_manifest_packs(d, id, "MANIFEST", m)?, seq))
+}
+
+@test
+fn test_store_direct_pack_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let (d, disk) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(3812), 16777216)
+    let mut db = open_funded(tasks, d, c, r, law_small_directory_options(true))?
+    let mut schema = declare(db, Migrate)?
+    let files = declare_blobs(
+        mut schema,
+        "direct",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    )?
+    let _ = seal(mut db, take schema)?
+    let upload = blob_law_begin(mut db, files)?
+    let base = checkpoint(mut db)?
+    durable(mut db, base)?
+    let seq = manifest.pack_allocation_next(disk_state(db).packs)
+    let value = blob_law_append(mut db, files, upload, 0, 1, 4096)?
+    let path = manifest.paged_pack_path(seq)?
+    let sealed = journal.disk_exists(d, path)?
+    let listed = trace_pack_listed(d, seq)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"commit\",\"pack\":\(seq),\"sealed\":\(fresh_bit(sealed)),\"listed\":\(fresh_bit(listed))}\n",
+    ))
+    close_without_cut(take db)?
+    let mut again = open_funded(tasks, d, c, r, law_small_directory_options(false))?
+    let readable = blob_read(reader(again)?, snapshot(again), files, value, 0)?
+        == Some(blob_law_chunk(0, 4096))
+    let next = manifest.pack_allocation_next(disk_state(again).packs)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"reopen\",\"next\":\(next),\"present\":\(fresh_bit(journal.disk_exists(d, path)?)),\"readable\":\(fresh_bit(readable))}\n",
+    ))
+    let cut = checkpoint(mut again)?
+    durable(mut again, cut)?
+    let adopted = trace_pack_listed(d, seq)?
+    let read = blob_read(reader(again)?, snapshot(again), files, value, 0)?
+        == Some(blob_law_chunk(0, 4096))
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"install\",\"readable\":\(fresh_bit(read)),\"adopted\":\(fresh_bit(adopted)),\"total\":3}\n",
+    ))
+    close(take again)?
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
+
+@test
+fn test_store_restore_trace(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), DeployError] waits {
+    let src = disk_test_directory(d)
+    let exported = disk_test_directory(d)
+    let opts = law_small_directory_options(true)
+    let mut db = transfer.deploy_result(open_funded(tasks, src, c, r, opts))?
+    let parent = db.store
+    let rows = transfer.deploy_result(law_rows_table(mut db))?
+    let _ = transfer.deploy_result(law_rows_put(mut db, rows, 1, 17, 10))?
+    let backup = exit_attempt_bytes(24)
+    let job = begin_backup(mut db, exported, clone(backup))?
+    let _ = export_copy(take job)?
+    release_export(mut db, backup)
+    transfer.deploy_result(close(take db))?
+    let attempt: Inline[u8, 16] = [20; 16]
+    let (
+        child,
+        disk,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(3815), 16777216)
+    let first = restore_funded(tasks, exported, child, c, r, opts, Latest, attempt)?
+    let (id, m) = transfer.deploy_result(read_page_manifest_file(child))?
+    let packs = transfer.deploy_result(manifest.validate_manifest_packs(child, id, "MANIFEST", m))?
+    let fenced = transfer.deploy_result(journal.disk_exists(child, "EXPORT"))?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"return\",\"fresh\":\(fresh_bit(first.child != parent)),\"packs\":\(list.len(packs)),\"fenced\":\(fresh_bit(fenced)),\"installed\":\(fresh_bit(id == first.child))}\n",
+    ))
+    let mut image = sim_disk_unmount(take child, take disk)
+    let mut cut = std.sim.world.plan(0)
+    std.sim.fs.crash(mut image, mut cut)
+    let (after, reopened) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(3816), 16777216)
+    let (persisted, recovered) = transfer.deploy_result(read_page_manifest_file(after))?
+    let kept = transfer
+        .deploy_result(manifest.validate_manifest_packs(after, persisted, "MANIFEST", recovered))?
+    let blocked = transfer.deploy_result(journal.disk_exists(after, "EXPORT"))?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"crash\",\"installed\":\(fresh_bit(persisted == first.child)),\"packs\":\(list.len(kept)),\"fenced\":\(fresh_bit(blocked))}\n",
+    ))
+    let retry = restore_funded(
+        tasks,
+        exported,
+        after,
+        c,
+        r,
+        opts,
+        Boundary(first.point.token),
+        attempt,
+    )?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"retry\",\"same\":\(fresh_bit(first.child == retry.child)),\"total\":3}\n",
+    ))
+    let _ = sim_disk_unmount(take after, take reopened)
+    Ok(())
+}
+
+@test
+fn test_store_second_start_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let s = s3.bucket.start(tasks, c, s3.bucket.spec(3817))
+    let mut svc = df_start_service_host(s, tasks, r, "s3.test", 881, df_sid_a(), 10, 0, DF_OP_MS)?
+    let (id, take pair) = pk6_parked_x(s, tasks, r, mut svc, 882, string.from("trace/"))?
+    let mut first = pk_open_continue(
+        s,
+        tasks,
+        r,
+        mut svc,
+        "s3.test",
+        884,
+        string.from("trace/"),
+        id,
+        clone(pair),
+    )?
+    let epoch = claim_of(first)?.epoch
+    bucket_law_commit(mut first, 2)?
+    let mask = pk_rows_mask(mut first)?
+    let (_, before) = df_head_attach_live(s, tasks, "s3.test", 885, string.from("trace/"))?
+    let live = option.unwrap(option.unwrap(before).live)
+    result.unwrap(stdout.write(out, "{\"kind\":\"ack\",\"epoch\":\(epoch),\"mask\":\(mask)}\n"))
+    let mut second = pk_open_continue(
+        s,
+        tasks,
+        r,
+        mut svc,
+        "s3.test",
+        887,
+        string.from("trace/"),
+        id,
+        take pair,
+    )?
+    let (head, attach) = df_head_attach_live(s, tasks, "s3.test", 888, string.from("trace/"))?
+    let tails = option.unwrap(attach)
+    let current = option.unwrap(tails.live)
+    let prior = tails.sealed[0]
+    let same = live.sid == current.sid
+        && live.inc == current.inc
+        && prior.tail.sid == live.sid
+        && prior.tail.inc == live.inc
+        && prior.tail.from_seq == live.from_seq
+        && prior.tail.from_frame == live.from_frame
+    let recovered = pk_rows_mask(mut second)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"claim\",\"epoch\":\(head.pair.epoch),\"sealed\":\(list.len(tails.sealed)),\"prior\":\(prior.epoch),\"same\":\(fresh_bit(same)),\"mask\":\(recovered)}\n",
+    ))
+    bucket_law_commit(mut second, 3)?
+    let shown = pk_rows_mask(mut second)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"ack\",\"epoch\":\(claim_of(second)?.epoch),\"mask\":\(shown)}\n",
+    ))
+    let _ = take first
+    close(take second)?
+    let fresh = pk_fresh_mask(s, tasks, r, 889, string.from("trace/"))?
+    result.unwrap(stdout.write(out, "{\"kind\":\"recover\",\"mask\":\(fresh),\"total\":4}\n"))
+    close_journal_service(take svc)?
+    let _ = s3.bucket.finish(take s)
+    Ok(())
+}
