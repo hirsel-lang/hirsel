@@ -70,17 +70,63 @@ type Sums {
     top: List[u64]
 }
 
+fn may_split_remainders(b: ir.Body, want_notes: bool) -> bool {
+    let mut has_rem = false
+    let mut has_div = false
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Rem, ..) = inst {
+            has_rem = true
+            if want_notes {
+                return true
+            }
+        } else if let ir.Binary(op: ir.Div, ..) = inst {
+            has_div = true
+        }
+        if has_rem && has_div {
+            return true
+        }
+    }
+    false
+}
+
+fn set_inst(b: ir.Body, mut owned: Option[ir.Body], i: u64, inst: ir.Inst) {
+    let mut w = match replace(mut owned, None) {
+        Some(take w) => take w,
+        None => ir.dup(b),
+    }
+    w.insts[i] = inst
+    owned = Some(take w)
+}
+
+fn set_term(b: ir.Body, mut owned: Option[ir.Body], t: u64, term: ir.Terminator) {
+    let mut w = match replace(mut owned, None) {
+        Some(take w) => take w,
+        None => ir.dup(b),
+    }
+    w.blocks[t].term = term
+    owned = Some(take w)
+}
+
 pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let mut w = ir.dup(b)
-    let mut defs: List[u64] = ir.empty_list()
-    let _ = word_uses(w, mut defs)
-    if !pr_single(w, take defs) {
+    let mut defs: List[u64] = list.with_capacity(list.len(b.insts))
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
         note_unread(mut known, Some(WordWrittenTwice))
         return None
     }
+    let mut owned: Option[ir.Body] = None
     let mut notes = replace(mut known.notes, None)
-    let split = split_remainders(mut w, mut notes)
-    if !know_flow(w, mut known) {
+    if may_split_remainders(b, option.is_some(view notes)) {
+        let mut w = ir.dup(b)
+        if split_remainders(mut w, mut notes) {
+            owned = Some(take w)
+        }
+    }
+    let flow_ok = match view owned {
+        Some(w) => know_flow(w, mut known),
+        None => know_flow(b, mut known),
+    }
+    if !flow_ok {
         known.notes = take notes
         note_unread(mut known, Some(SharedEdge))
         return None
@@ -92,21 +138,55 @@ pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         known.notes = take notes
         return None
     }
-    let mut s = bare_sums(w)
-    list_words(w, mut s, false, mut notes)
-    if let Some(mut n) = notes {
-        let ask = n.begun
-        ask(w, mut n.notes)
+    let mut s = match view owned {
+        Some(w) => bare_sums(w),
+        None => bare_sums(b),
     }
-    let reused = reuse_results(mut w, f, mut s, mut notes)
-    let covered = drop_covered(mut w, f, s, mut notes)
-    let dropped = drop_unused(mut w, f)
+    match view owned {
+        Some(w) => {
+            list_words(w, mut s, false, mut notes)
+            if let Some(mut n) = notes {
+                let ask = n.begun
+                ask(w, mut n.notes)
+            }
+        }
+        None => {
+            list_words(b, mut s, false, mut notes)
+            if let Some(mut n) = notes {
+                let ask = n.begun
+                ask(b, mut n.notes)
+            }
+        }
+    }
+    let reused = reuse_results(b, mut owned, f, mut s, mut notes)
+    let _ = drop_covered(b, mut owned, f, s, mut notes)
+    let _ = drop_unused_lazy(b, mut owned, f)
     known.notes = take notes
-    if split || reused || covered || dropped {
-        Some(w)
-    } else {
-        None
+    if reused {
+        let _ = match view owned {
+            Some(w) => know_flow(w, mut known),
+            None => know_flow(b, mut known),
+        }
     }
+    if let Some(f_cur) = view known.flow {
+        let fused = match view owned {
+            Some(w) => fuse_comparisons(w, f_cur),
+            None => fuse_comparisons(b, f_cur),
+        }
+        if let Some(take fw) = take fused {
+            let mut clean = match without_unreached(fw, mut known) {
+                Some(take u) => take u,
+                None => take fw,
+            }
+            if know_flow(clean, mut known) {
+                if let Some(f2) = view known.flow {
+                    let _ = drop_unused(mut clean, f2)
+                }
+            }
+            return Some(take clean)
+        }
+    }
+    take owned
 }
 
 fn plain_sums(b: ir.Body) -> Sums {
@@ -124,9 +204,8 @@ fn bare_sums(b: ir.Body) -> Sums {
     let mut slot_of: List[u64] = ir.empty_list()
     let private = pr_candidates(b, mut slot_of)
     let mut quiet: List[bool] = list.with_capacity(list.len(b.calls))
-    let names = quiet_names()
     for row in b.calls {
-        ir.push(mut quiet, quiet_call(b, row, names))
+        ir.push(mut quiet, quiet_call(b, row))
     }
     let mut pause: List[bool] = ir.empty_list()
     ir.fill(mut pause, list.len(b.calls), false)
@@ -729,23 +808,18 @@ fn first_word_of(b: ir.Body, a: ir.AddressId) -> Option[u64] {
     Some(ir.value_name(v))
 }
 
-// The runtime operations besides the pure ones that work on words alone.
-fn quiet_names() -> List[String] {
-    let mut out = pr_pure_names()
-    for name in [
-        machine.SELECT_WORD,
-        "u64_mul_wide",
-        "u64_div_wide",
-        "prefetch_t0",
-        "stack_pointer",
-        "narrow",
-    ] {
-        ir.push(mut out, clone(name))
+// The runtime operations besides the pure ones that work on words alone, matched statically.
+fn quiet_extra(b: ir.Body, r: ir.Range) -> bool {
+    match r.len {
+        6 => ir.spelled(b, r, "narrow"),
+        11 => ir.spelled(b, r, "prefetch_t0") || ir.spelled(b, r, machine.SELECT_WORD),
+        12 => ir.spelled(b, r, "u64_mul_wide") || ir.spelled(b, r, "u64_div_wide"),
+        13 => ir.spelled(b, r, "stack_pointer"),
+        _ => false,
     }
-    out
 }
 
-fn quiet_call(b: ir.Body, row: ir.CallRow, names: List[String]) -> bool {
+fn quiet_call(b: ir.Body, row: ir.CallRow) -> bool {
     let ir.Runtime(r) = row.callee else {
         return false
     }
@@ -754,15 +828,7 @@ fn quiet_call(b: ir.Body, row: ir.CallRow, names: List[String]) -> bool {
             return false
         }
     }
-    if machine.pack_spelled(b, r) != None {
-        return true
-    }
-    for name in names {
-        if ir.spelled(b, r, name) {
-            return true
-        }
-    }
-    false
+    machine.pack_spelled(b, r) != None || pr_pure_id(b, r) != PR_NONE || quiet_extra(b, r)
 }
 
 // The memory an address names, or None when it isn't a root and an offset.
@@ -1288,9 +1354,380 @@ fn plain_compare(
     }
 }
 
-fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums, mut notes: Option[Asker]) -> bool {
-    let n = list.len(w.blocks)
-    let names = pr_pure_names()
+type MainEdit: plain = NoEdit | SetInst(ir.Inst) | PointAddr(ir.AddressId)
+
+fn reuse_check_sub(
+    cur: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    mut facts: Facts,
+    i: u64,
+    t: u64,
+) {
+    if let ir.Binary(
+        op: ir.Sub,
+        ty: ty,
+        result: r,
+        left: l,
+        right: x,
+        fail: None,
+    ) = cur.insts[
+        i
+    ] && (ty == ir.I64 || ty == ir.U64)
+        && !facts.exact[ir.value_name(r)]
+        && below(
+            cur,
+            f,
+            idom,
+            s,
+            to,
+            facts,
+            Order(
+                low: pr_resolve(to, ir.value_name(x)),
+                high: pr_resolve(to, ir.value_name(l)),
+                strict: false,
+            ),
+            t,
+        ) {
+        let name = ir.value_name(r)
+        facts.exact[name] = true
+        facts.signed[name] = false
+    }
+}
+
+fn reuse_pre_inst(
+    cur: ir.Body,
+    f: PrFlow,
+    k: Walk,
+    s: Sums,
+    to: List[u64],
+    mut facts: Facts,
+    i: u64,
+    t: u64,
+    mut notes: Option[Asker],
+) -> Option[ir.Inst] {
+    learn(cur, s, to, mut facts, i, mut notes)
+    if never_fails(cur, f, k.idom, s, to, facts, cur.insts[i], i, t, mut notes) {
+        return Some(unchecked(cur.insts[i]))
+    } else if ir.fail_of(cur, cur.insts[i]) != None {
+        note_word(cur, f, k, s, to, facts, i, t, mut notes)
+    }
+    reuse_check_sub(cur, f, k.idom, s, to, mut facts, i, t)
+    if let ir.Compare(result: r, ..) = cur.insts[i] {
+        let holds = decided(cur, f, k.idom, s, to, facts, cur.insts[i], t)
+        if holds != None {
+            let bits = if holds == Some(true) {
+                1u64
+            } else {
+                0
+            }
+            return Some(ir.Const(result: r, bits: bits))
+        }
+        note_word(cur, f, k, s, to, facts, i, t, mut notes)
+    }
+    None
+}
+
+fn reuse_main_inst(
+    cur: ir.Body,
+    f: PrFlow,
+    k: Walk,
+    mut s: Sums,
+    mut to: List[u64],
+    mut gone: List[bool],
+    mut constants: Map[u64, u64],
+    mut sums: Map[(u64, u64), (u64, u64, bool)],
+    mut binary: Map[(ir.BinaryOp, ir.Int, u64, u64), (u64, u64, bool)],
+    mut compare: Map[(ir.CompareOp, ir.Int, u64, u64), (u64, u64, bool)],
+    mut calls: Map[(u64, u64, u64, u64), (u64, u64, bool)],
+    facts: Facts,
+    mut uses: List[u64],
+    mut held: HeldCache,
+    i: u64,
+    t: u64,
+    blk_start: u64,
+    clean: bool,
+    mut any: bool,
+    mut notes: Option[Asker],
+) -> MainEdit {
+    let mut found = PR_NONE
+    let mut result = PR_NONE
+    let mut edit = NoEdit
+    match cur.insts[i] {
+        ir.Const(result: r, bits: bits) => {
+            s.root[ir.value_name(r)] = PR_NONE
+            s.offset[ir.value_name(r)] = bits
+            if ir.map_get(constants, bits) == None {
+                ir.map_insert(mut constants, bits, ir.value_name(r))
+            }
+        }
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+            result = ir.value_name(r)
+            match sum_of(s, op, ty, l, x) {
+                Some((root, bits)) if root == PR_NONE => {
+                    edit = SetInst(ir.Const(result: r, bits: bits))
+                    s.root[result] = root
+                    s.offset[result] = bits
+                    if ir.map_get(constants, bits) == None {
+                        ir.map_insert(mut constants, bits, result)
+                    }
+                    any = true
+                }
+                Some((root, offset)) => {
+                    found = same_sum(
+                        mut s,
+                        k.idom,
+                        mut sums,
+                        (root, offset),
+                        result,
+                        t,
+                        clean,
+                        place_of(cur, i),
+                        mut notes,
+                    )
+                }
+                None => {
+                    found = same_operand(cur, f, k.idom, s, to, facts, cur.insts[i], t)
+                    if found == PR_NONE {
+                        let key = (
+                            op,
+                            ty,
+                            number_of(s, constants, to, l),
+                            number_of(s, constants, to, x),
+                        )
+                        if let Some(e) = ir.map_get(binary, key) {
+                            if reaches(k.idom, e, t) {
+                                found = pr_first(e)
+                            } else {
+                                note_after_fail(k.idom, e, t, place_of(cur, i), mut notes)
+                                ir.map_insert(mut binary, key, (result, t, clean))
+                            }
+                        } else {
+                            ir.map_insert(mut binary, key, (result, t, clean))
+                        }
+                    }
+                }
+            }
+        }
+        // A checked operation takes only what a checked one computed.
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: Some(_)) => {
+            result = ir.value_name(r)
+            let key = (op, ty, number_of(s, constants, to, l), number_of(s, constants, to, x))
+            if let Some(e) = ir.map_get(binary, key) && facts.exact[pr_first(e)] {
+                if reaches(k.idom, e, t) {
+                    found = pr_first(e)
+                } else {
+                    note_after_fail(k.idom, e, t, place_of(cur, i), mut notes)
+                    ir.map_insert(mut binary, key, (result, t, false))
+                    if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
+                        s.root[result] = root
+                        s.offset[result] = offset
+                        if ir.map_get(sums, (root, offset)) == None {
+                            ir.map_insert(mut sums, (root, offset), (result, t, false))
+                        }
+                    }
+                }
+            } else {
+                ir.map_insert(mut binary, key, (result, t, false))
+                if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
+                    s.root[result] = root
+                    s.offset[result] = offset
+                    if ir.map_get(sums, (root, offset)) == None {
+                        ir.map_insert(mut sums, (root, offset), (result, t, false))
+                    }
+                }
+            }
+        }
+        ir.Compare(..) => {
+            let cmp_inst = match plain_compare(
+                cur,
+                s,
+                to,
+                facts,
+                mut uses,
+                blk_start,
+                cur.insts[i],
+            ) {
+                Some(direct) => {
+                    edit = SetInst(direct)
+                    any = true
+                    direct
+                }
+                None => cur.insts[i],
+            }
+            let ir.Compare(op: op, ty: ty, result: r, left: l, right: x) = cmp_inst else {
+                fail("missing comparison")
+            }
+            result = ir.value_name(r)
+            let key = (op, ty, number_of(s, constants, to, l), number_of(s, constants, to, x))
+            if let Some(e) = ir.map_get(compare, key) {
+                if reaches(k.idom, e, t) {
+                    found = pr_first(e)
+                } else {
+                    note_after_fail(k.idom, e, t, place_of(cur, i), mut notes)
+                    ir.map_insert(mut compare, key, (result, t, clean))
+                }
+            } else {
+                ir.map_insert(mut compare, key, (result, t, clean))
+            }
+        }
+        ir.Locate(result: r, address: a) => {
+            result = ir.value_name(r)
+            if let Some(at) = held_at(cur, s, a) && at.index == PR_NONE {
+                let sum = (at.root, at.offset)
+                found = same_sum(
+                    mut s,
+                    k.idom,
+                    mut sums,
+                    sum,
+                    result,
+                    t,
+                    clean,
+                    place_of(cur, i),
+                    mut notes,
+                )
+            }
+        }
+        ir.Place(address: a, fail: None) => {
+            edit = PointAddr(a)
+        }
+        ir.Read(result: r, address: a) => {
+            result = ir.value_name(r)
+            if let Some(at) = touched(cur, s, a, r) {
+                found = cache_lookup(held, at)
+                if found == PR_NONE {
+                    hold_cache_noted(mut held, s, at, result, place_of(cur, i), mut notes)
+                }
+            }
+        }
+        ir.Store(address: a, value: v) => {
+            let value = pr_resolve(to, ir.value_name(v))
+            let at = touched(cur, s, a, v)
+            if let Some(x) = at && x.width >= 8 {
+                gone[i] = cache_has_value(held, x, value)
+            }
+            if gone[i] {
+                any = true
+                return NoEdit
+            }
+            disturb_cache(cur, s, cur.insts[i], mut held)
+            if let Some(x) = at && x.width >= 8 {
+                hold_cache_noted(mut held, s, x, value, place_of(cur, i), mut notes)
+            }
+        }
+        ir.Call(call: c) => {
+            disturb_cache(cur, s, cur.insts[i], mut held)
+            let row = cur.calls[int.widen(c.id)]
+            let which = pr_pure_call(cur, i, row)
+            if which == PR_NONE {
+                if option.is_some(view notes) && !s.quiet[int.widen(c.id)] {
+                    note_decision(
+                        mut notes,
+                        place_of(cur, i),
+                        "direct_cse",
+                        "missed",
+                        "reuse",
+                        "reuse_impure_call",
+                        Unsupported,
+                        evidence_detail("call_not_pure"),
+                        2,
+                        0,
+                        0,
+                        "mark side-effect-free runtime helper pure or inline callee",
+                        "reuse.impure_call",
+                        "call_gvn",
+                    )
+                }
+                return NoEdit
+            }
+            let mut operand: Inline[u64, 3] = [0u64, 0u64, 0u64]
+            for j in 0u64 .. int.widen(row.args.len) {
+                if let ir.ByValue(v) = cur.args[int.widen(row.args.start) + j] {
+                    operand[j] = number_of(s, constants, to, v)
+                }
+            }
+            let key = (which, operand[0], operand[1], operand[2])
+            let start: u64 = int.widen(row.results.start)
+            if let Some(e) = ir.map_get(calls, key) {
+                if reaches(k.idom, e, t) {
+                    for j in 0u64 .. int.widen(row.results.len) {
+                        let dst = ir.value_name(cur.pool[start + j])
+                        let src = ir.value_name(cur.pool[pr_first(e) + j])
+                        to[dst] = src
+                        s.root[dst] = s.root[src]
+                        s.offset[dst] = s.offset[src]
+                    }
+                    gone[i] = true
+                    any = true
+                } else {
+                    note_after_fail(k.idom, e, t, place_of(cur, i), mut notes)
+                    ir.map_insert(mut calls, key, (start, t, clean))
+                }
+            } else {
+                ir.map_insert(mut calls, key, (start, t, clean))
+            }
+        }
+        _ => disturb_cache(cur, s, cur.insts[i], mut held),
+    }
+    if found != PR_NONE {
+        to[result] = found
+        s.root[result] = s.root[found]
+        s.offset[result] = s.offset[found]
+        gone[i] = true
+        any = true
+    }
+    edit
+}
+
+fn reuse_term(
+    cur: ir.Body,
+    f: PrFlow,
+    k: Walk,
+    s: Sums,
+    to: List[u64],
+    mut branches: Map[u64, (u64, u64)],
+    t: u64,
+) -> Option[ir.Terminator] {
+    let ir.Branch(condition: c, yes: y, no: no) = cur.blocks[t].term else {
+        return None
+    }
+    let x = pr_resolve(to, ir.value_name(c))
+    if s.root[x] == PR_NONE {
+        return Some(ir.Jump(
+            if s.offset[x] == 0 {
+                no
+            } else {
+                y
+            },
+        ))
+    }
+    let taken: u64 = int.widen(cur.edges[int.widen(y.id)].target.id)
+    let other: u64 = int.widen(cur.edges[int.widen(no.id)].target.id)
+    if let Some((yes, not)) = ir.map_get(branches, x) {
+        if only_way(f, k.idom, yes, t) {
+            return Some(ir.Jump(y))
+        } else if only_way(f, k.idom, not, t) {
+            return Some(ir.Jump(no))
+        }
+    } else if taken != other {
+        ir.map_insert(mut branches, x, (taken, other))
+    }
+    None
+}
+
+fn reuse_results(
+    b: ir.Body,
+    mut owned: Option[ir.Body],
+    f: PrFlow,
+    mut s: Sums,
+    mut notes: Option[Asker],
+) -> bool {
+    let (n, n_values, n_insts): (u64, u64, u64) = match view owned {
+        Some(w) => (list.len(w.blocks), int.widen(w.values), list.len(w.insts)),
+        None => (list.len(b.blocks), int.widen(b.values), list.len(b.insts)),
+    }
     let mut k = Walk(
         at: ir.empty_list(),
         idom: split_idoms(f, n),
@@ -1306,9 +1743,9 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums, mut notes: Option[Asker
         ir.push(mut k.left, empty_cache())
     }
     let mut to: List[u64] = ir.empty_list()
-    pr_grow(mut to, int.widen(w.values))
+    pr_grow(mut to, n_values)
     let mut gone: List[bool] = ir.empty_list()
-    ir.fill(mut gone, list.len(w.insts), false)
+    ir.fill(mut gone, n_insts, false)
     let mut constants: Map[u64, u64] = map.new()
     let mut sums: Map[(u64, u64), (u64, u64, bool)] = map.new()
     let mut binary: Map[(ir.BinaryOp, ir.Int, u64, u64), (u64, u64, bool)] = map.new()
@@ -1316,332 +1753,126 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums, mut notes: Option[Asker
     let mut calls: Map[(u64, u64, u64, u64), (u64, u64, bool)] = map.new()
     // The blocks the first branch on a condition leads to.
     let mut branches: Map[u64, (u64, u64)] = map.new()
-    let mut facts = no_facts(w)
+    let mut facts = match view owned {
+        Some(w) => no_facts(w),
+        None => no_facts(b),
+    }
     let mut uses: List[u64] = ir.empty_list()
     let mut any = false
     for t in f.order {
-        let mut held = entering(w, f, s, mut k, t, mut notes)
+        let mut held = match view owned {
+            Some(w) => entering(w, f, s, mut k, t, mut notes),
+            None => entering(b, f, s, mut k, t, mut notes),
+        }
+        let (blk_start, blk_end): (u64, u64) = match view owned {
+            Some(w) => (int.widen(w.blocks[t].insts.start), ir.end(w.blocks[t].insts)),
+            None => (int.widen(b.blocks[t].insts.start), ir.end(b.blocks[t].insts)),
+        }
         let mut clean = true
-        for i in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
-            if i > int.widen(w.blocks[t].insts.start) && ir.fail_of(w, w.insts[i - 1]) != None {
-                clean = false
+        for i in blk_start .. blk_end {
+            if i > blk_start {
+                let prev_fail = match view owned {
+                    Some(w) => ir.fail_of(w, w.insts[i - 1]) != None,
+                    None => ir.fail_of(b, b.insts[i - 1]) != None,
+                }
+                if prev_fail {
+                    clean = false
+                }
             }
-            let mut found = PR_NONE
-            let mut result = PR_NONE
-            learn(w, s, to, mut facts, i, mut notes)
-            if never_fails(w, f, k.idom, s, to, facts, w.insts[i], i, t, mut notes) {
-                w.insts[i] = unchecked(w.insts[i])
+            let pre_edit = match view owned {
+                Some(w) => reuse_pre_inst(w, f, k, s, to, mut facts, i, t, mut notes),
+                None => reuse_pre_inst(b, f, k, s, to, mut facts, i, t, mut notes),
+            }
+            if let Some(new_inst) = pre_edit {
+                set_inst(b, mut owned, i, new_inst)
                 any = true
-            } else if ir.fail_of(w, w.insts[i]) != None {
-                note_word(w, f, k, s, to, facts, i, t, mut notes)
+                match new_inst {
+                    ir.Const(..) => {
+                        if let Some(w) = view owned {
+                            learn(w, s, to, mut facts, i, mut notes)
+                        }
+                    }
+                    ir.Binary(..) => {
+                        if let Some(w) = view owned {
+                            reuse_check_sub(w, f, k.idom, s, to, mut facts, i, t)
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if let ir.Binary(
-                op: ir.Sub,
-                ty: ty,
-                result: r,
-                left: l,
-                right: x,
-                fail: None,
-            ) = w.insts[
-                i
-            ] && (ty == ir.I64 || ty == ir.U64)
-                && !facts.exact[ir.value_name(r)]
-                && below(
+            let main_edit = match view owned {
+                Some(
+                    w,
+                ) => reuse_main_inst(
                     w,
                     f,
-                    k.idom,
-                    s,
-                    to,
+                    k,
+                    mut s,
+                    mut to,
+                    mut gone,
+                    mut constants,
+                    mut sums,
+                    mut binary,
+                    mut compare,
+                    mut calls,
                     facts,
-                    Order(
-                        low: pr_resolve(to, ir.value_name(x)),
-                        high: pr_resolve(to, ir.value_name(l)),
-                        strict: false,
-                    ),
+                    mut uses,
+                    mut held,
+                    i,
                     t,
-                ) {
-                let name = ir.value_name(r)
-                facts.exact[name] = true
-                facts.signed[name] = false
+                    blk_start,
+                    clean,
+                    mut any,
+                    mut notes,
+                ),
+                None => reuse_main_inst(
+                    b,
+                    f,
+                    k,
+                    mut s,
+                    mut to,
+                    mut gone,
+                    mut constants,
+                    mut sums,
+                    mut binary,
+                    mut compare,
+                    mut calls,
+                    facts,
+                    mut uses,
+                    mut held,
+                    i,
+                    t,
+                    blk_start,
+                    clean,
+                    mut any,
+                    mut notes,
+                ),
             }
-            if let ir.Compare(result: r, ..) = w.insts[i] {
-                let holds = decided(w, f, k.idom, s, to, facts, w.insts[i], t)
-                if holds != None {
-                    let bits = if holds == Some(true) {
-                        1u64
-                    } else {
-                        0
-                    }
-                    w.insts[i] = ir.Const(result: r, bits: bits)
-                    learn(w, s, to, mut facts, i, mut notes)
-                    any = true
-                } else {
-                    note_word(w, f, k, s, to, facts, i, t, mut notes)
+            match main_edit {
+                NoEdit => {}
+                SetInst(inst) => set_inst(b, mut owned, i, inst),
+                PointAddr(a) => {
+                    any = point_owned(b, mut owned, s, a) || any
                 }
-            }
-            match w.insts[i] {
-                ir.Const(result: r, bits: bits) => {
-                    s.root[ir.value_name(r)] = PR_NONE
-                    s.offset[ir.value_name(r)] = bits
-                    if ir.map_get(constants, bits) == None {
-                        ir.map_insert(mut constants, bits, ir.value_name(r))
-                    }
-                }
-                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
-                    result = ir.value_name(r)
-                    match sum_of(s, op, ty, l, x) {
-                        Some((root, bits)) if root == PR_NONE => {
-                            w.insts[i] = ir.Const(result: r, bits: bits)
-                            s.root[result] = root
-                            s.offset[result] = bits
-                            if ir.map_get(constants, bits) == None {
-                                ir.map_insert(mut constants, bits, result)
-                            }
-                            any = true
-                        }
-                        Some((root, offset)) => {
-                            found = same_sum(
-                                mut s,
-                                k.idom,
-                                mut sums,
-                                (root, offset),
-                                result,
-                                t,
-                                clean,
-                                place_of(w, i),
-                                mut notes,
-                            )
-                        }
-                        None => {
-                            found = same_operand(w, f, k.idom, s, to, facts, w.insts[i], t)
-                            if found == PR_NONE {
-                                let key = (
-                                    op,
-                                    ty,
-                                    number_of(s, constants, to, l),
-                                    number_of(s, constants, to, x),
-                                )
-                                if let Some(e) = ir.map_get(binary, key) {
-                                    if reaches(k.idom, e, t) {
-                                        found = pr_first(e)
-                                    } else {
-                                        note_after_fail(k.idom, e, t, place_of(w, i), mut notes)
-                                        ir.map_insert(mut binary, key, (result, t, clean))
-                                    }
-                                } else {
-                                    ir.map_insert(mut binary, key, (result, t, clean))
-                                }
-                            }
-                        }
-                    }
-                }
-                // A checked operation takes only what a checked one computed.
-                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: Some(_)) => {
-                    result = ir.value_name(r)
-                    let key = (
-                        op,
-                        ty,
-                        number_of(s, constants, to, l),
-                        number_of(s, constants, to, x),
-                    )
-                    if let Some(e) = ir.map_get(binary, key) && facts.exact[pr_first(e)] {
-                        if reaches(k.idom, e, t) {
-                            found = pr_first(e)
-                        } else {
-                            note_after_fail(k.idom, e, t, place_of(w, i), mut notes)
-                            ir.map_insert(mut binary, key, (result, t, false))
-                            if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
-                                s.root[result] = root
-                                s.offset[result] = offset
-                                if ir.map_get(sums, (root, offset)) == None {
-                                    ir.map_insert(mut sums, (root, offset), (result, t, false))
-                                }
-                            }
-                        }
-                    } else {
-                        ir.map_insert(mut binary, key, (result, t, false))
-                        if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
-                            s.root[result] = root
-                            s.offset[result] = offset
-                            if ir.map_get(sums, (root, offset)) == None {
-                                ir.map_insert(mut sums, (root, offset), (result, t, false))
-                            }
-                        }
-                    }
-                }
-                ir.Compare(..) => {
-                    if let Some(
-                        direct,
-                    ) = plain_compare(
-                        w,
-                        s,
-                        to,
-                        facts,
-                        mut uses,
-                        int.widen(w.blocks[t].insts.start),
-                        w.insts[i],
-                    ) {
-                        w.insts[i] = direct
-                        any = true
-                    }
-                    let ir.Compare(op: op, ty: ty, result: r, left: l, right: x) = w.insts[i] else {
-                        fail("missing comparison")
-                    }
-                    result = ir.value_name(r)
-                    let key = (
-                        op,
-                        ty,
-                        number_of(s, constants, to, l),
-                        number_of(s, constants, to, x),
-                    )
-                    if let Some(e) = ir.map_get(compare, key) {
-                        if reaches(k.idom, e, t) {
-                            found = pr_first(e)
-                        } else {
-                            note_after_fail(k.idom, e, t, place_of(w, i), mut notes)
-                            ir.map_insert(mut compare, key, (result, t, clean))
-                        }
-                    } else {
-                        ir.map_insert(mut compare, key, (result, t, clean))
-                    }
-                }
-                ir.Locate(result: r, address: a) => {
-                    result = ir.value_name(r)
-                    if let Some(at) = held_at(w, s, a) && at.index == PR_NONE {
-                        let sum = (at.root, at.offset)
-                        found = same_sum(
-                            mut s,
-                            k.idom,
-                            mut sums,
-                            sum,
-                            result,
-                            t,
-                            clean,
-                            place_of(w, i),
-                            mut notes,
-                        )
-                    }
-                }
-                ir.Place(address: a, fail: None) => {
-                    any = point(mut w, s, a) || any
-                }
-                ir.Read(result: r, address: a) => {
-                    result = ir.value_name(r)
-                    if let Some(at) = touched(w, s, a, r) {
-                        found = cache_lookup(held, at)
-                        if found == PR_NONE {
-                            hold_cache_noted(mut held, s, at, result, place_of(w, i), mut notes)
-                        }
-                    }
-                }
-                ir.Store(address: a, value: v) => {
-                    let value = pr_resolve(to, ir.value_name(v))
-                    let at = touched(w, s, a, v)
-                    if let Some(x) = at && x.width >= 8 {
-                        gone[i] = cache_has_value(held, x, value)
-                    }
-                    if gone[i] {
-                        any = true
-                        continue
-                    }
-                    disturb_cache(w, s, w.insts[i], mut held)
-                    if let Some(x) = at && x.width >= 8 {
-                        hold_cache_noted(mut held, s, x, value, place_of(w, i), mut notes)
-                    }
-                }
-                ir.Call(call: c) => {
-                    disturb_cache(w, s, w.insts[i], mut held)
-                    let row = w.calls[int.widen(c.id)]
-                    let which = pr_pure_call(w, i, row, names)
-                    if which == PR_NONE {
-                        if option.is_some(view notes) && !s.quiet[int.widen(c.id)] {
-                            note_decision(
-                                mut notes,
-                                place_of(w, i),
-                                "direct_cse",
-                                "missed",
-                                "reuse",
-                                "reuse_impure_call",
-                                Unsupported,
-                                evidence_detail("call_not_pure"),
-                                2,
-                                0,
-                                0,
-                                "mark side-effect-free runtime helper pure or inline callee",
-                                "reuse.impure_call",
-                                "call_gvn",
-                            )
-                        }
-                        continue
-                    }
-                    let mut operand: Inline[u64, 3] = [0u64, 0u64, 0u64]
-                    for j in 0u64 .. int.widen(row.args.len) {
-                        if let ir.ByValue(v) = w.args[int.widen(row.args.start) + j] {
-                            operand[j] = number_of(s, constants, to, v)
-                        }
-                    }
-                    let key = (which, operand[0], operand[1], operand[2])
-                    let start: u64 = int.widen(row.results.start)
-                    if let Some(e) = ir.map_get(calls, key) {
-                        if reaches(k.idom, e, t) {
-                            for j in 0u64 .. int.widen(row.results.len) {
-                                let dst = ir.value_name(w.pool[start + j])
-                                let src = ir.value_name(w.pool[pr_first(e) + j])
-                                to[dst] = src
-                                s.root[dst] = s.root[src]
-                                s.offset[dst] = s.offset[src]
-                            }
-                            gone[i] = true
-                            any = true
-                        } else {
-                            note_after_fail(k.idom, e, t, place_of(w, i), mut notes)
-                            ir.map_insert(mut calls, key, (start, t, clean))
-                        }
-                    } else {
-                        ir.map_insert(mut calls, key, (start, t, clean))
-                    }
-                }
-                _ => disturb_cache(w, s, w.insts[i], mut held),
-            }
-            if found != PR_NONE {
-                to[result] = found
-                s.root[result] = s.root[found]
-                s.offset[result] = s.offset[found]
-                gone[i] = true
-                any = true
             }
         }
         k.left[t] = take held
-        if let ir.Branch(condition: c, yes: y, no: no) = w.blocks[t].term {
-            let x = pr_resolve(to, ir.value_name(c))
-            if s.root[x] == PR_NONE {
-                w.blocks[t].term = ir.Jump(
-                    if s.offset[x] == 0 {
-                        no
-                    } else {
-                        y
-                    },
-                )
-                any = true
-                continue
-            }
-            let taken: u64 = int.widen(w.edges[int.widen(y.id)].target.id)
-            let other: u64 = int.widen(w.edges[int.widen(no.id)].target.id)
-            if let Some((yes, not)) = ir.map_get(branches, x) {
-                if only_way(f, k.idom, yes, t) {
-                    w.blocks[t].term = ir.Jump(y)
-                    any = true
-                } else if only_way(f, k.idom, not, t) {
-                    w.blocks[t].term = ir.Jump(no)
-                    any = true
-                }
-            } else if taken != other {
-                ir.map_insert(mut branches, x, (taken, other))
-            }
+        let term_edit = match view owned {
+            Some(w) => reuse_term(w, f, k, s, to, mut branches, t),
+            None => reuse_term(b, f, k, s, to, mut branches, t),
+        }
+        if let Some(term) = term_edit {
+            set_term(b, mut owned, t, term)
+            any = true
         }
     }
     if any {
+        let mut w = match replace(mut owned, None) {
+            Some(take w) => take w,
+            None => ir.dup(b),
+        }
         pr_apply(mut w, to, gone)
+        owned = Some(take w)
     }
     any
 }
@@ -1874,6 +2105,44 @@ fn same_sum(
     PR_NONE
 }
 
+fn can_point(w: ir.Body, s: Sums, a: ir.AddressId) -> bool {
+    let row = w.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return false
+    }
+    let Some(at) = held_at(w, s, a) else {
+        return false
+    }
+    let far = at.offset > 32760
+        || at.offset % at.width != 0
+        || at.root >= list.len(s.root)
+        || at.index != PR_NONE
+    if at.root == ir.value_name(v) || far || row.steps.len != 1 {
+        return false
+    }
+    match w.steps[int.widen(row.steps.start)] {
+        ir.Field(_) | ir.Lane(..) => true,
+        _ => false,
+    }
+}
+
+fn point_owned(b: ir.Body, mut owned: Option[ir.Body], s: Sums, a: ir.AddressId) -> bool {
+    let can = match view owned {
+        Some(w) => can_point(w, s, a),
+        None => can_point(b, s, a),
+    }
+    if !can {
+        return false
+    }
+    let mut w = match replace(mut owned, None) {
+        Some(take w) => take w,
+        None => ir.dup(b),
+    }
+    let changed = point(mut w, s, a)
+    owned = Some(take w)
+    changed
+}
+
 // Writes an address as its root value and one step, where one aligned operand reaches it.
 fn point(mut w: ir.Body, s: Sums, a: ir.AddressId) -> bool {
     let row = w.addresses[int.widen(a.id)]
@@ -2052,7 +2321,7 @@ fn exit_covered(
     acc
 }
 
-fn drop_covered(mut w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) -> bool {
+fn find_covered(w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) -> Option[List[bool]] {
     let n = list.len(w.blocks)
     let mut pos: List[u64] = ir.empty_list()
     ir.fill(mut pos, n, PR_NONE)
@@ -2140,9 +2409,33 @@ fn drop_covered(mut w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) ->
         enter[t] = take covered
     }
     if any {
-        pr_apply(mut w, ir.empty_list(), gone)
+        Some(take gone)
+    } else {
+        None
     }
-    any
+}
+
+fn drop_covered(
+    b: ir.Body,
+    mut owned: Option[ir.Body],
+    f: PrFlow,
+    s: Sums,
+    mut notes: Option[Asker],
+) -> bool {
+    let found = match view owned {
+        Some(w) => find_covered(w, f, s, mut notes),
+        None => find_covered(b, f, s, mut notes),
+    }
+    let Some(take gone) = take found else {
+        return false
+    }
+    let mut w = match replace(mut owned, None) {
+        Some(take w) => take w,
+        None => ir.dup(b),
+    }
+    pr_apply(mut w, ir.empty_list(), gone)
+    owned = Some(take w)
+    true
 }
 
 fn covers(x: HeldWord, y: HeldWord) -> bool {
@@ -2168,8 +2461,7 @@ fn word_uses(b: ir.Body, mut defs: List[u64]) -> List[u64] {
     count
 }
 
-// Removes what nothing uses.
-fn drop_unused(mut w: ir.Body, f: PrFlow) -> bool {
+fn find_unused(w: ir.Body, f: PrFlow) -> Option[List[bool]] {
     let mut defs: List[u64] = ir.empty_list()
     let mut uses = word_uses(w, mut defs)
     let mut gone: List[bool] = ir.empty_list()
@@ -2207,7 +2499,610 @@ fn drop_unused(mut w: ir.Body, f: PrFlow) -> bool {
         }
     }
     if any {
-        pr_apply(mut w, ir.empty_list(), gone)
+        Some(take gone)
+    } else {
+        None
     }
-    any
+}
+
+// Removes what nothing uses, cloning only on the first removal.
+fn drop_unused_lazy(b: ir.Body, mut owned: Option[ir.Body], f: PrFlow) -> bool {
+    let found = match view owned {
+        Some(w) => find_unused(w, f),
+        None => find_unused(b, f),
+    }
+    let Some(take gone) = take found else {
+        return false
+    }
+    let mut w = match replace(mut owned, None) {
+        Some(take w) => take w,
+        None => ir.dup(b),
+    }
+    pr_apply(mut w, ir.empty_list(), gone)
+    owned = Some(take w)
+    true
+}
+
+// Removes what nothing uses in place.
+fn drop_unused(mut w: ir.Body, f: PrFlow) -> bool {
+    let Some(take gone) = find_unused(w, f) else {
+        return false
+    }
+    pr_apply(mut w, ir.empty_list(), gone)
+    true
+}
+
+type FuseCmp: plain {
+    x: ir.ValueId,
+    op: ir.CompareOp,
+    ty: ir.Int,
+    c: u64
+}
+
+type FusedPlan: plain =
+    Always(bool)
+    | SingleCmp(op: ir.CompareOp, ty: ir.Int, rhs: u64)
+    | SubCmp(op: ir.CompareOp, sub: u64, rhs: u64)
+    | OrCmp(op: ir.CompareOp, mask: u64, rhs: u64)
+
+type FuseSite: plain =
+    FuseBranch(
+        p: u64,
+        mid: u64,
+        x: ir.ValueId,
+        plan: FusedPlan,
+        other: ir.EdgeId,
+        shared: ir.EdgeId,
+    )
+    | FuseValue(p: u64, mid: u64, x: ir.ValueId, plan: FusedPlan, shared: ir.EdgeId, slot: u64)
+
+fn fuse_width_mask(ty: ir.Int) -> u64 {
+    match ty {
+        ir.I8 | ir.U8 => 255,
+        ir.I16 | ir.U16 => 65535,
+        ir.I32 | ir.U32 => 4294967295,
+        ir.I64 | ir.U64 => 18446744073709551615,
+    }
+}
+
+fn fuse_min(ty: ir.Int) -> u64 {
+    match ty {
+        ir.U8 | ir.U16 | ir.U32 | ir.U64 => 0,
+        ir.I8 => 0xffffffffffffff80,
+        ir.I16 => 0xffffffffffff8000,
+        ir.I32 => 0xffffffff80000000,
+        ir.I64 => 0x8000000000000000,
+    }
+}
+
+fn fuse_max(ty: ir.Int) -> u64 {
+    match ty {
+        ir.U8 => 255,
+        ir.U16 => 65535,
+        ir.U32 => 4294967295,
+        ir.U64 => 18446744073709551615,
+        ir.I8 => 127,
+        ir.I16 => 32767,
+        ir.I32 => 2147483647,
+        ir.I64 => 9223372036854775807,
+    }
+}
+
+fn fuse_less(ty: ir.Int, a: u64, b: u64) -> bool {
+    if rw_signed(ty) {
+        (a ^ 0x8000000000000000) < (b ^ 0x8000000000000000)
+    } else {
+        a < b
+    }
+}
+
+fn fuse_negate(plan: FusedPlan) -> FusedPlan {
+    match plan {
+        Always(v) => Always(!v),
+        SingleCmp(op: op, ty: ty, rhs: rhs) => SingleCmp(op: ir.opposite(op), ty: ty, rhs: rhs),
+        SubCmp(op: op, sub: sub, rhs: rhs) => SubCmp(op: ir.opposite(op), sub: sub, rhs: rhs),
+        OrCmp(op: op, mask: mask, rhs: rhs) => OrCmp(op: ir.opposite(op), mask: mask, rhs: rhs),
+    }
+}
+
+fn fuse_is_lower(op: ir.CompareOp) -> bool {
+    op == ir.Ge || op == ir.Gt
+}
+
+fn fuse_is_upper(op: ir.CompareOp) -> bool {
+    op == ir.Le || op == ir.Lt
+}
+
+// Fuses `(x op1 c1) && (x op2 c2)` over canonical `ty` words into a single range,
+// 1-bit-diff, contiguous-equality, or constant test.
+fn fuse_and(
+    ty: ir.Int,
+    op1: ir.CompareOp,
+    c1: u64,
+    op2: ir.CompareOp,
+    c2: u64,
+) -> Option[FusedPlan] {
+    let range_bounds = if fuse_is_lower(op1) && fuse_is_upper(op2) {
+        Some((op1, c1, op2, c2))
+    } else if fuse_is_lower(op2) && fuse_is_upper(op1) {
+        Some((op2, c2, op1, c1))
+    } else {
+        None
+    }
+    if let Some((lo_op, lo_c, hi_op, hi_c)) = range_bounds {
+        let min_v = fuse_min(ty)
+        let max_v = fuse_max(ty)
+        if lo_op == ir.Gt && lo_c == max_v {
+            return Some(Always(false))
+        }
+        if hi_op == ir.Lt && hi_c == min_v {
+            return Some(Always(false))
+        }
+        let lo = if lo_op == ir.Gt {
+            int.wrapping_add(lo_c, 1)
+        } else {
+            lo_c
+        }
+        let hi = if hi_op == ir.Lt {
+            int.wrapping_sub(hi_c, 1)
+        } else {
+            hi_c
+        }
+        if fuse_less(ty, hi, lo) {
+            return Some(Always(false))
+        }
+        if lo == min_v && hi == max_v {
+            return Some(Always(true))
+        }
+        if lo == hi {
+            return Some(SingleCmp(op: ir.Eq, ty: ty, rhs: lo))
+        }
+        if lo == 0 {
+            return Some(SingleCmp(op: ir.Le, ty: ir.U64, rhs: hi))
+        }
+        let span = int.wrapping_sub(hi, lo)
+        return Some(SubCmp(op: ir.Le, sub: lo, rhs: span))
+    }
+    if op1 == ir.Ne && op2 == ir.Ne {
+        if c1 == c2 {
+            return Some(SingleCmp(op: ir.Ne, ty: ty, rhs: c1))
+        }
+        let mask = fuse_width_mask(ty)
+        let diff = c1 ^ c2
+        let masked_diff = (c1 & mask) ^ (c2 & mask)
+        if diff == masked_diff && diff != 0 && (diff & (diff - 1)) == 0 {
+            return Some(OrCmp(op: ir.Ne, mask: diff, rhs: c1 | c2))
+        }
+        let max_v = fuse_max(ty)
+        if c1 != max_v && int.wrapping_add(c1, 1) == c2 {
+            if c1 == 0 {
+                return Some(SingleCmp(op: ir.Gt, ty: ir.U64, rhs: 1))
+            }
+            return Some(SubCmp(op: ir.Gt, sub: c1, rhs: 1))
+        }
+        if c2 != max_v && int.wrapping_add(c2, 1) == c1 {
+            if c2 == 0 {
+                return Some(SingleCmp(op: ir.Gt, ty: ir.U64, rhs: 1))
+            }
+            return Some(SubCmp(op: ir.Gt, sub: c2, rhs: 1))
+        }
+    }
+    None
+}
+
+fn fuse_extract_cmp(
+    b: ir.Body,
+    def_inst: List[u64],
+    const_val: List[Option[u64]],
+    cond: ir.ValueId,
+) -> Option[FuseCmp] {
+    let idx = def_inst[ir.value_name(cond)]
+    if idx == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[idx] else {
+        return None
+    }
+    match (const_val[ir.value_name(l)], const_val[ir.value_name(r)]) {
+        (None, Some(c)) if rw_extend(c, ty) == c => Some(FuseCmp(x: l, op: op, ty: ty, c: c)),
+        (Some(c), None) if rw_extend(c, ty) == c => {
+            Some(FuseCmp(x: r, op: mirrored(op), ty: ty, c: c))
+        }
+        _ => None,
+    }
+}
+
+fn fuse_pure_block(b: ir.Body, mid: u64) -> bool {
+    let blk = b.blocks[mid]
+    if blk.params.len != 0 || blk.insts.len > 3 {
+        return false
+    }
+    for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+        match b.insts[k] {
+            ir.Const(..) | ir.Compare(..) => {}
+            ir.Binary(
+                op: ir.BitAnd | ir.BitOr | ir.BitXor | ir.Add | ir.Sub | ir.Mul,
+                fail: None,
+                ..,
+            ) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn fuse_same_edge(b: ir.Body, e1: ir.EdgeId, e2: ir.EdgeId) -> bool {
+    let r1 = b.edges[int.widen(e1.id)]
+    let r2 = b.edges[int.widen(e2.id)]
+    if r1.target != r2.target || r1.args.len != r2.args.len {
+        return false
+    }
+    for j in 0u64 .. int.widen(r1.args.len) {
+        if b.pool[int.widen(r1.args.start) + j] != b.pool[int.widen(r2.args.start) + j] {
+            return false
+        }
+    }
+    true
+}
+
+fn fuse_match_arm(
+    b: ir.Body,
+    f: PrFlow,
+    def_inst: List[u64],
+    const_val: List[Option[u64]],
+    consumed: List[bool],
+    p: u64,
+    cmp1: FuseCmp,
+    p_to_b_yes: bool,
+    e_to_b: ir.EdgeId,
+    e_p_shared: ir.EdgeId,
+) -> Option[FuseSite] {
+    let edge_to_b = b.edges[int.widen(e_to_b.id)]
+    if edge_to_b.args.len != 0 {
+        return None
+    }
+    let mid: u64 = int.widen(edge_to_b.target.id)
+    if mid == 0
+        || mid == p
+        || f.exc[mid]
+        || consumed[mid]
+        || list.len(f.preds[mid]) != 1
+        || int.widen(b.edges[int.widen(e_p_shared.id)].target.id) == mid
+        || !fuse_pure_block(b, mid) {
+        return None
+    }
+    let op1 = if p_to_b_yes {
+        cmp1.op
+    } else {
+        ir.opposite(cmp1.op)
+    }
+    match b.blocks[mid].term {
+        ir.Branch(condition: cond2, yes: e_b_yes, no: e_b_no) => {
+            let Some(cmp2) = fuse_extract_cmp(b, def_inst, const_val, cond2) else {
+                return None
+            }
+            if cmp1.x != cmp2.x || cmp1.ty != cmp2.ty {
+                return None
+            }
+            let match_no = fuse_same_edge(b, e_p_shared, e_b_no)
+            let match_yes = fuse_same_edge(b, e_p_shared, e_b_yes)
+            let (b_to_other_yes, e_b_other) = if match_no && !match_yes {
+                (true, e_b_yes)
+            } else if match_yes && !match_no {
+                (false, e_b_no)
+            } else {
+                return None
+            }
+            if int.widen(b.edges[int.widen(e_b_other.id)].target.id) == mid {
+                return None
+            }
+            let op2 = if b_to_other_yes {
+                cmp2.op
+            } else {
+                ir.opposite(cmp2.op)
+            }
+            let Some(plan) = fuse_and(cmp1.ty, op1, cmp1.c, op2, cmp2.c) else {
+                return None
+            }
+            Some(FuseBranch(
+                p: p,
+                mid: mid,
+                x: cmp1.x,
+                plan: plan,
+                other: e_b_other,
+                shared: e_p_shared,
+            ))
+        }
+        ir.Jump(e_b_jump) => {
+            let r_shared = b.edges[int.widen(e_p_shared.id)]
+            let r_jump = b.edges[int.widen(e_b_jump.id)]
+            if r_shared.target != r_jump.target
+                || r_shared.args.len != r_jump.args.len
+                || r_shared.args.len == 0
+                || int.widen(r_shared.target.id) == mid {
+                return None
+            }
+            let mut slot = PR_NONE
+            for j in 0u64 .. int.widen(r_shared.args.len) {
+                let a = b.pool[int.widen(r_shared.args.start) + j]
+                let d = b.pool[int.widen(r_jump.args.start) + j]
+                if a != d {
+                    if slot != PR_NONE {
+                        return None
+                    }
+                    slot = j
+                }
+            }
+            if slot == PR_NONE {
+                return None
+            }
+            let a = b.pool[int.widen(r_shared.args.start) + slot]
+            let d = b.pool[int.widen(r_jump.args.start) + slot]
+            let Some(k) = const_val[ir.value_name(a)] else {
+                return None
+            }
+            if k != 0 && k != 1 {
+                return None
+            }
+            let Some(cmp2) = fuse_extract_cmp(b, def_inst, const_val, d) else {
+                return None
+            }
+            if cmp1.x != cmp2.x || cmp1.ty != cmp2.ty {
+                return None
+            }
+            let plan = if k == 0 {
+                let Some(p0) = fuse_and(cmp1.ty, op1, cmp1.c, cmp2.op, cmp2.c) else {
+                    return None
+                }
+                p0
+            } else {
+                let Some(p1) = fuse_and(cmp1.ty, op1, cmp1.c, ir.opposite(cmp2.op), cmp2.c) else {
+                    return None
+                }
+                fuse_negate(p1)
+            }
+            Some(FuseValue(p: p, mid: mid, x: cmp1.x, plan: plan, shared: e_p_shared, slot: slot))
+        }
+        _ => None,
+    }
+}
+
+fn fuse_fresh_val(mut w: ir.Body) -> ir.ValueId {
+    let id = w.values
+    w.values += 1
+    ir.ValueId(id: id)
+}
+
+fn fuse_push_inst(mut w: ir.Body, inst: ir.Inst, origin: ir.Origin, has_origins: bool) {
+    ir.push(mut w.insts, inst)
+    if has_origins {
+        ir.push(mut w.origins, origin)
+    }
+}
+
+fn fuse_emit_val(
+    mut w: ir.Body,
+    x: ir.ValueId,
+    plan: FusedPlan,
+    origin: ir.Origin,
+    has_origins: bool,
+) -> ir.ValueId {
+    match plan {
+        Always(v) => {
+            let r = fuse_fresh_val(mut w)
+            fuse_push_inst(
+                mut w,
+                ir.Const(
+                    result: r,
+                    bits: if v {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+                origin,
+                has_origins,
+            )
+            r
+        }
+        SingleCmp(op: op, ty: ty, rhs: rhs) => {
+            let c = fuse_fresh_val(mut w)
+            let r = fuse_fresh_val(mut w)
+            fuse_push_inst(mut w, ir.Const(result: c, bits: rhs), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Compare(op: op, ty: ty, result: r, left: x, right: c),
+                origin,
+                has_origins,
+            )
+            r
+        }
+        SubCmp(op: op, sub: sub, rhs: rhs) => {
+            let c_sub = fuse_fresh_val(mut w)
+            let diff = fuse_fresh_val(mut w)
+            let c_rhs = fuse_fresh_val(mut w)
+            let r = fuse_fresh_val(mut w)
+            fuse_push_inst(mut w, ir.Const(result: c_sub, bits: sub), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Binary(op: ir.Sub, ty: ir.I64, result: diff, left: x, right: c_sub, fail: None),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(mut w, ir.Const(result: c_rhs, bits: rhs), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Compare(op: op, ty: ir.U64, result: r, left: diff, right: c_rhs),
+                origin,
+                has_origins,
+            )
+            r
+        }
+        OrCmp(op: op, mask: mask, rhs: rhs) => {
+            let c_mask = fuse_fresh_val(mut w)
+            let masked = fuse_fresh_val(mut w)
+            let c_rhs = fuse_fresh_val(mut w)
+            let r = fuse_fresh_val(mut w)
+            fuse_push_inst(mut w, ir.Const(result: c_mask, bits: mask), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Binary(
+                    op: ir.BitOr,
+                    ty: ir.I64,
+                    result: masked,
+                    left: x,
+                    right: c_mask,
+                    fail: None,
+                ),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(mut w, ir.Const(result: c_rhs, bits: rhs), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Compare(op: op, ty: ir.U64, result: r, left: masked, right: c_rhs),
+                origin,
+                has_origins,
+            )
+            r
+        }
+    }
+}
+
+fn fuse_plan_negated(plan: FusedPlan) -> bool {
+    match plan {
+        SingleCmp(op: ir.Ne | ir.Gt, ..) | SubCmp(op: ir.Gt, ..) | OrCmp(op: ir.Ne, ..) => true,
+        _ => false,
+    }
+}
+
+// Fuses two-branch range checks (`lo <= x && x <= hi` -> wrapping `u64(x - lo) <= u64(hi - lo)`)
+// and 1-bit-diff / contiguous equality disjunctions (`x == c || x == d`) across pure single-pred
+// blocks without speculating memory reads, traps, or differentiated block parameters.
+fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+    let nv: u64 = int.widen(b.values)
+    let mut def_inst: List[u64] = ir.empty_list()
+    ir.fill(mut def_inst, nv, PR_NONE)
+    let mut const_val: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut const_val, nv, None)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, bits: bits) => {
+                let v = ir.value_name(r)
+                def_inst[v] = i
+                const_val[v] = Some(bits)
+            }
+            ir.Compare(result: r, ..) => {
+                def_inst[ir.value_name(r)] = i
+            }
+            _ => {}
+        }
+    }
+    let mut consumed: List[bool] = ir.empty_list()
+    ir.fill(mut consumed, list.len(b.blocks), false)
+    let mut found: List[FuseSite] = ir.empty_list()
+    for p in f.order {
+        if consumed[p] {
+            continue
+        }
+        let ir.Branch(condition: cond1, yes: e_p_yes, no: e_p_no) = b.blocks[p].term else {
+            continue
+        }
+        let Some(cmp1) = fuse_extract_cmp(b, def_inst, const_val, cond1) else {
+            continue
+        }
+        let site = match fuse_match_arm(
+            b,
+            f,
+            def_inst,
+            const_val,
+            consumed,
+            p,
+            cmp1,
+            true,
+            e_p_yes,
+            e_p_no,
+        ) {
+            Some(s) => Some(s),
+            None => fuse_match_arm(
+                b,
+                f,
+                def_inst,
+                const_val,
+                consumed,
+                p,
+                cmp1,
+                false,
+                e_p_no,
+                e_p_yes,
+            ),
+        }
+        if let Some(s) = site {
+            let mid = match s {
+                FuseBranch(mid: m, ..) | FuseValue(mid: m, ..) => m,
+            }
+            consumed[mid] = true
+            ir.push(mut found, s)
+        }
+    }
+    if list.is_empty(found) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let has_origins = !list.is_empty(w.origins)
+    for site in found {
+        let (p, mid, x) = match site {
+            FuseBranch(p: p, mid: mid, x: x, ..) | FuseValue(p: p, mid: mid, x: x, ..) => {
+                (p, mid, x)
+            }
+        }
+        let start = list.len(w.insts)
+        let mut origin = ir.origin(0, false, 0)
+        for blk_id in [p, mid] {
+            let r = b.blocks[blk_id].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if has_origins && k < list.len(b.origins) {
+                    origin = b.origins[k]
+                }
+                fuse_push_inst(mut w, b.insts[k], origin, has_origins)
+            }
+        }
+        match site {
+            FuseBranch(plan: Always(true), other: other, ..) => {
+                w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                w.blocks[p].term = ir.Jump(other)
+            }
+            FuseBranch(plan: Always(false), shared: shared, ..) => {
+                w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                w.blocks[p].term = ir.Jump(shared)
+            }
+            FuseBranch(plan: plan, other: other, shared: shared, ..) => {
+                if fuse_plan_negated(plan) {
+                    let cond = fuse_emit_val(mut w, x, fuse_negate(plan), origin, has_origins)
+                    w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                    w.blocks[p].term = ir.Branch(condition: cond, yes: shared, no: other)
+                } else {
+                    let cond = fuse_emit_val(mut w, x, plan, origin, has_origins)
+                    w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                    w.blocks[p].term = ir.Branch(condition: cond, yes: other, no: shared)
+                }
+            }
+            FuseValue(plan: plan, shared: shared, slot: slot, ..) => {
+                let cond = fuse_emit_val(mut w, x, plan, origin, has_origins)
+                w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                let r_shared = b.edges[int.widen(shared.id)]
+                let mut args: List[ir.ValueId] = list.with_capacity(int.widen(r_shared.args.len))
+                for j in 0u64 .. int.widen(r_shared.args.len) {
+                    if j == slot {
+                        ir.push(mut args, cond)
+                    } else {
+                        ir.push(mut args, b.pool[int.widen(r_shared.args.start) + j])
+                    }
+                }
+                let e = fresh_edge(mut w, int.widen(r_shared.target.id), args)
+                w.blocks[p].term = ir.Jump(e)
+            }
+        }
+    }
+    Some(take w)
 }
