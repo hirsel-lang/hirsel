@@ -1085,49 +1085,480 @@ fn source_param(
     } else if scoped_param {
         RegionAnchor(param)
     } else {
-        ParamAnchor(param)
+        ParamAnchor(param, ir.empty_list())
     }
     Ok(Some(anchor))
 }
 
+fn path_valid_in_data(
+    ids: Indices,
+    start_row: u32,
+    path: source.borrow_contract.FieldPath,
+) -> bool {
+    let mut cur = start_row
+    let n = list.len(path)
+    for idx in 0u64 .. n {
+        if option.is_some(ir.map_get(ids.resources, cur)) {
+            return false
+        }
+        let Some(shape) = map.get(ids.data, cur) else {
+            return false
+        }
+        if shape.variant || list.len(shape.cases) != 1 {
+            return false
+        }
+        let step: u64 = int.widen(path[idx])
+        if step >= list.len(shape.cases[0].fields) {
+            return false
+        }
+        if idx + 1 < n {
+            let Edge(DataEdge(lists: 0, item: InlineField(child))) = shape.cases[0].fields[step].1 else {
+                return false
+            }
+            cur = child
+        }
+    }
+    true
+}
+
+fn access_covers_path_read(
+    access: source.borrow_contract.ParamAccess,
+    path: source.borrow_contract.FieldPath,
+) -> bool {
+    for r in access.reads {
+        if source.borrow_contract.path_is_prefix(r, path) {
+            return true
+        }
+    }
+    for w in access.writes {
+        if source.borrow_contract.path_is_prefix(w, path) {
+            return true
+        }
+    }
+    false
+}
+
+fn access_valid_in_data(
+    ids: Indices,
+    start_row: u32,
+    access: source.borrow_contract.ParamAccess,
+) -> bool {
+    if option.is_some(ir.map_get(ids.resources, start_row)) {
+        return false
+    }
+    let Some(shape) = map.get(ids.data, start_row) else {
+        return false
+    }
+    if shape.variant || list.len(shape.cases) != 1 {
+        return false
+    }
+    if source.borrow_contract.access_kind(access) != source.borrow_contract.Partial {
+        return false
+    }
+    for w in access.writes {
+        if list.is_empty(w) || !path_valid_in_data(ids, start_row, w) {
+            return false
+        }
+    }
+    for r in access.reads {
+        if list.is_empty(r) {
+            if list.is_empty(access.writes) {
+                return false
+            }
+        } else if !path_valid_in_data(ids, start_row, r) {
+            return false
+        }
+    }
+    true
+}
+
+fn access_covers_path_write(
+    access: source.borrow_contract.ParamAccess,
+    path: source.borrow_contract.FieldPath,
+) -> bool {
+    for w in access.writes {
+        if source.borrow_contract.path_is_prefix(w, path) {
+            return true
+        }
+    }
+    false
+}
+
+fn param_is_captured(c: check.Checked, f: u64, param_index: u64) -> bool {
+    if f >= list.len(c.local_base) {
+        return false
+    }
+    let local_id: u32 = c.local_base[f] + ir.narrow(param_index)
+    for lifted in c.lifted {
+        for cap in lifted.captures {
+            if cap == local_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn candidate_partial_param_access(
+    c: check.Checked,
+    ids: Indices,
+    sig: check.Signature,
+    member: u32,
+    param_index: u64,
+) -> Option[source.borrow_contract.ParamAccess] {
+    if member == check.NONE || member >= ids.direct {
+        return None
+    }
+    if int.widen(member) >= list.len(ids.member_functions) {
+        return None
+    }
+    let f: u64 = int.widen(ids.member_functions[int.widen(member)])
+    if f >= list.len(c.borrow_contracts) {
+        return None
+    }
+    if param_is_captured(c, f, param_index) {
+        return None
+    }
+    let contract = view c.borrow_contracts[f]
+    if param_index >= list.len(contract.params) || param_index >= list.len(sig.params) {
+        return None
+    }
+    let mode = sig.modes[param_index]
+    if mode != source.syntax.PLAIN && mode != source.syntax.MUT {
+        return None
+    }
+    let t = sig.params[param_index]
+    if empty_type(t) || document_writer(c, t) {
+        return None
+    }
+    let carried_ty = carried(ids, t, mode)
+    let types.RecordOf(_) = c.tys[int.widen(carried_ty)] else {
+        return None
+    }
+    if option.is_some(normal_handle(c, carried_ty))
+        || document_type(c, carried_ty)
+        || task_type(c, carried_ty)
+        || held_payload(c, carried_ty) != types.NO_TYPE {
+        return None
+    }
+    let Some(layout) = declared(c, ids, carried_ty) else {
+        return None
+    }
+    let access = clone(contract.params[param_index])
+    if mode == source.syntax.PLAIN && !list.is_empty(access.writes) {
+        return None
+    }
+    if !access_valid_in_data(ids, layout.row, access) {
+        return None
+    }
+    if let Some(vr) = view_result_for_member(ids, member) {
+        let mut abi_param = 0u32
+        for k in 0u64 .. param_index {
+            if !empty_type(sig.params[k]) {
+                abi_param += 1
+            }
+        }
+        for src in vr.sources {
+            if let ParamAnchor(k, path) = src {
+                if k == abi_param && !access_covers_path_read(access, path) {
+                    return None
+                }
+            }
+        }
+    }
+    Some(take access)
+}
+
+type ParamCallEdge {
+    caller: u32,
+    caller_param: u32,
+    arg_path: source.borrow_contract.FieldPath,
+    is_mut: bool,
+    callee: Option[u32],
+    callee_param: u32,
+}
+
+fn expr_param_path(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: u64,
+    nparams: u64,
+    e: source.syntax.ExprId,
+) -> Option[(u32, source.borrow_contract.FieldPath)] {
+    if f >= list.len(c.local_base) {
+        return None
+    }
+    let base = c.local_base[f]
+    let mut rev: source.borrow_contract.FieldPath = ir.empty_list()
+    let mut cur = e
+    loop {
+        let i: u64 = int.widen(cur.index)
+        if c.kind[i] == check.LOCAL {
+            let key = c.target[i]
+            if key < base || int.widen(key - base) >= nparams {
+                return None
+            }
+            let mut path: source.borrow_contract.FieldPath = ir.empty_list()
+            let mut k = list.len(rev)
+            while k > 0 {
+                k -= 1
+                ir.push(mut path, rev[k])
+            }
+            return Some((key - base, take path))
+        }
+        match source.syntax.expr(m, cur) {
+            Moved(operand: v, ..) => {
+                cur = v
+                continue
+            },
+            Field(base: b, ..) if c.kind[i] == check.FIELD => {
+                ir.push(mut rev, c.target[i])
+                cur = b
+                continue
+            },
+            Field(base: b, ..) if c.kind[i] == check.VIEW_FIELD => {
+                rev = ir.empty_list()
+                cur = b
+                continue
+            },
+            _ => return None,
+        }
+    }
+}
+
+fn partial_call_covered(
+    caller_access: source.borrow_contract.ParamAccess,
+    arg_path: source.borrow_contract.FieldPath,
+    callee_access: source.borrow_contract.ParamAccess,
+) -> bool {
+    for r in callee_access.reads {
+        let mut full = clone(arg_path)
+        for step in r {
+            ir.push(mut full, step)
+        }
+        if !access_covers_path_read(caller_access, full) {
+            return false
+        }
+    }
+    for w in callee_access.writes {
+        let mut full = clone(arg_path)
+        for step in w {
+            ir.push(mut full, step)
+        }
+        if !access_covers_path_write(caller_access, full) {
+            return false
+        }
+    }
+    true
+}
+
+fn partial_loans_resolve(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    mut ids: Indices,
+) {
+    let mut partial: Map[(u32, u32), source.borrow_contract.ParamAccess] = map.new()
+    for mi in 0u64 .. list.len(graph.members) {
+        let member: u32 = ir.narrow(mi)
+        let f: u64 = int.widen(graph.members[mi])
+        let sig = view c.signatures[f]
+        for k in 0u64 .. list.len(sig.params) {
+            if let Some(take access) = candidate_partial_param_access(c, ids, sig, member, k) {
+                map.insert(mut partial, (member, ir.narrow(k)), take access)
+            }
+        }
+    }
+    if map.is_empty(partial) {
+        ids.partial_params = take partial
+        return
+    }
+    let mut edges: List[ParamCallEdge] = ir.empty_list()
+    for mi in 0u64 .. list.len(graph.members) {
+        let member: u32 = ir.narrow(mi)
+        let f: u64 = int.widen(graph.members[mi])
+        let nparams = list.len(c.signatures[f].params)
+        let mut has_partial = false
+        for k in 0u64 .. nparams {
+            if map.contains(partial, (member, ir.narrow(k))) {
+                has_partial = true
+                break
+            }
+        }
+        if !has_partial {
+            continue
+        }
+        let body = m.functions[f].body
+        if body.index == source.syntax.NO_BODY {
+            continue
+        }
+        let end: u64 = int.widen(body.index)
+        for j in graph.starts[mi] .. end + 1 {
+            let x = source.syntax.ExprId(index: ir.narrow(j))
+            let source.syntax.Call(args: args, ..) = source.syntax.expr(m, x) else {
+                continue
+            }
+            let callee: Option[u32] = if c.kind[j] == check.FUNCTION {
+                ir.map_get(ids.functions, c.target[j])
+            } else {
+                None
+            }
+            let start = check.low(args)
+            for k in 0u64 .. int.widen(args.len) {
+                let a = m.args[start + k]
+                let Some((p, take path)) = expr_param_path(m, c, f, nparams, a.value) else {
+                    continue
+                }
+                if !map.contains(partial, (member, p)) {
+                    continue
+                }
+                let is_mut = a.mode == source.syntax.MUT || a.mode == source.syntax.TAKE
+                ir.push(
+                    mut edges,
+                    ParamCallEdge(
+                        caller: member,
+                        caller_param: p,
+                        arg_path: take path,
+                        is_mut: is_mut,
+                        callee: callee,
+                        callee_param: ir.narrow(k),
+                    ),
+                )
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for edge in edges {
+            let Some(caller_access) = map.get(partial, (edge.caller, edge.caller_param)) else {
+                continue
+            }
+            let ok = if let Some(cm) = edge.callee {
+                if let Some(callee_access) = map.get(partial, (cm, edge.callee_param)) {
+                    partial_call_covered(caller_access, edge.arg_path, callee_access)
+                } else if edge.is_mut {
+                    access_covers_path_write(caller_access, edge.arg_path)
+                } else {
+                    access_covers_path_read(caller_access, edge.arg_path)
+                }
+            } else if edge.is_mut {
+                access_covers_path_write(caller_access, edge.arg_path)
+            } else {
+                access_covers_path_read(caller_access, edge.arg_path)
+            }
+            if !ok {
+                let _ = map.remove(mut partial, (edge.caller, edge.caller_param))
+                changed = true
+            }
+        }
+    }
+    ids.partial_params = take partial
+}
+
+fn partial_param_access(
+    ids: Indices,
+    member: u32,
+    param_index: u64,
+    env: u32,
+) -> Option[source.borrow_contract.ParamAccess] {
+    if env != check.NONE || member == check.NONE || member >= ids.direct {
+        return None
+    }
+    match map.get(ids.partial_params, (member, ir.narrow(param_index))) {
+        Some(a) => Some(clone(a)),
+        None => None,
+    }
+}
+
+fn result_param_paths(
+    c: check.Checked,
+    ids: Indices,
+    func_id: u32,
+    sig: check.Signature,
+    index: u64,
+) -> List[source.borrow_contract.FieldPath] {
+    let f: u64 = int.widen(func_id)
+    if f >= list.len(c.borrow_contracts) || index >= list.len(sig.params) {
+        return ir.empty_list()
+    }
+    let t = sig.params[index]
+    let carried_ty = carried(ids, t, sig.modes[index])
+    let types.RecordOf(_) = c.tys[int.widen(carried_ty)] else {
+        return ir.empty_list()
+    }
+    if option.is_some(normal_handle(c, carried_ty))
+        || document_type(c, carried_ty)
+        || task_type(c, carried_ty)
+        || held_payload(c, carried_ty) != types.NO_TYPE {
+        return ir.empty_list()
+    }
+    let Some(param_layout) = declared(c, ids, carried_ty) else {
+        return ir.empty_list()
+    }
+    let contract = view c.borrow_contracts[f]
+    let mut paths: List[source.borrow_contract.FieldPath] = ir.empty_list()
+    for origin in contract.results {
+        if int.widen(origin.param) == index {
+            if !path_valid_in_data(ids, param_layout.row, origin.path) {
+                return ir.empty_list()
+            }
+            ir.push(mut paths, clone(origin.path))
+        }
+    }
+    if list.is_empty(paths) {
+        return ir.empty_list()
+    }
+    list.sort_stable(mut paths, source.borrow_contract.path_compare)
+    list.dedup_by(mut paths, source.borrow_contract.path_is_prefix)
+    take paths
+}
+
 fn anchor_rank(src: AnchorSource) -> (u8, u32) {
     match src {
-        ParamAnchor(k) => (0u8, k),
+        ParamAnchor(k, _) => (0u8, k),
         RegionAnchor(k) => (1u8, k),
         CarriedAnchor(k) => (2u8, k),
     }
 }
 
-// The sources that name a parameter, places before regions before carried, each in parameter order.
-fn distinct_sources(read: List[AnchorSource]) -> List[AnchorSource] {
-    let mut named: List[AnchorSource] = ir.empty_list()
-    for rank in [0u8, 1u8, 2u8] {
-        let mut least = 0u32
-        while let Some(next) = next_source(read, rank, least) {
-            let src = match rank {
-                0 => ParamAnchor(next),
-                1 => RegionAnchor(next),
-                _ => CarriedAnchor(next),
-            }
-            ir.push(mut named, src)
-            least = next + 1
-        }
+fn anchor_compare(a: AnchorSource, b: AnchorSource) -> Order {
+    let (ra, pa) = anchor_rank(a)
+    let (rb, pb) = anchor_rank(b)
+    if ra != rb {
+        return order.compare(ra, rb)
     }
-    named
+    if pa != pb {
+        return order.compare(pa, pb)
+    }
+    match (a, b) {
+        (ParamAnchor(_, xs), ParamAnchor(_, ys)) => source.borrow_contract.path_compare(xs, ys),
+        _ => Equal,
+    }
 }
 
-fn next_source(read: List[AnchorSource], want_rank: u8, least: u32) -> Option[u32] {
-    let mut found: Option[u32] = None
-    for src in read {
-        let (rank, param) = anchor_rank(src)
-        if rank == want_rank && param >= least {
-            found = match found {
-                Some(old) if old < param => Some(old),
-                _ => Some(param),
-            }
-        }
+fn anchor_covered(prev: AnchorSource, cur: AnchorSource) -> bool {
+    match (prev, cur) {
+        (ParamAnchor(kp, xs), ParamAnchor(kc, ys)) => {
+            kp == kc && source.borrow_contract.path_is_prefix(xs, ys)
+        },
+        _ => prev == cur,
     }
-    found
+}
+
+// The sources that name a parameter, places before regions before carried,
+// each in parameter and prefix-free field-path order.
+fn distinct_sources(read: List[AnchorSource]) -> List[AnchorSource] {
+    let mut sorted = clone(read)
+    list.sort_stable(mut sorted, anchor_compare)
+    let mut named: List[AnchorSource] = ir.empty_list()
+    for src in sorted {
+        if !list.is_empty(named) && anchor_covered(named[list.len(named) - 1], src) {
+            continue
+        }
+        ir.push(mut named, clone(src))
+    }
+    named
 }
 
 // A returned sequence view is a scoped wrapper. The checked anchor
@@ -1167,14 +1598,33 @@ fn result_views(
         let mut read: List[AnchorSource] = ir.empty_list()
         if documents && (list.is_empty(sources) || sources[0] >= list.len(sig.params)) {
             let index = document_anchor(m, c, def, sig, document_region(m, c, ty, 0))
-            if let Some(next) = source_param(m, c, ids, def, sig, index)? {
-                ir.push(mut read, next)
+            if let Some(take next) = source_param(m, c, ids, def, sig, index)? {
+                ir.push(mut read, take next)
             }
         } else {
             for index in sources {
                 if let Some(next) = source_param(m, c, ids, def, sig, index)? {
-                    if !list.contains(read, next) {
-                        ir.push(mut read, next)
+                    match next {
+                        ParamAnchor(abi_param, _) => {
+                            let paths = result_param_paths(c, ids, graph.members[i], sig, index)
+                            if list.is_empty(paths) {
+                                if !list.contains(read, next) {
+                                    ir.push(mut read, clone(next))
+                                }
+                            } else {
+                                for p in paths {
+                                    let candidate = ParamAnchor(abi_param, clone(p))
+                                    if !list.contains(read, candidate) {
+                                        ir.push(mut read, take candidate)
+                                    }
+                                }
+                            }
+                        },
+                        _ => {
+                            if !list.contains(read, next) {
+                                ir.push(mut read, clone(next))
+                            }
+                        },
                     }
                 }
             }

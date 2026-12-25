@@ -42,8 +42,12 @@ fn same_origin(a: PartialOrigin, b: PartialOrigin) -> bool {
 }
 
 fn push_origin_unique(mut dst: List[PartialOrigin], o: PartialOrigin) -> bool {
-    for old in dst {
-        if same_origin(old, o) {
+    for i in 0u64 .. list.len(dst) {
+        if dst[i].param == o.param && dst[i].path == o.path {
+            if dst[i].beyond && !o.beyond {
+                dst[i].beyond = false
+                return true
+            }
             return false
         }
     }
@@ -82,7 +86,7 @@ fn join_partial_prov(cur: PartialProv, incoming: PartialProv) -> PartialProv {
                         [PartialOrigin(
                             param: a[0].param,
                             path: clone(a[0].path),
-                            beyond: a[0].beyond || b[0].beyond,
+                            beyond: a[0].beyond && b[0].beyond,
                         )],
                         false,
                     )
@@ -105,6 +109,17 @@ fn set_prov(mut slot: PartialProv, incoming: PartialProv) -> bool {
     }
     slot = take next
     true
+}
+
+fn origins_preserving_beyond(prov: PartialProv) -> List[PartialOrigin] {
+    let Tracked(origins, _) = prov else {
+        return list.new()
+    }
+    let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
+    for o in origins {
+        let _ = push_origin_unique(mut out, clone(o))
+    }
+    take out
 }
 
 fn origins_as_beyond(prov: PartialProv) -> List[PartialOrigin] {
@@ -309,13 +324,24 @@ fn addr_holds_borrow(
     raw: Bytes,
     m: Module,
     b: LocalBody,
+    p: Places,
     a: u64,
     mut owned: Bytes,
     mut d: Debit,
 ) -> Result[bool, AdmissionError] {
     let at = b.addresses[a].place_at
     if raw[at] == 0 {
-        return Ok(raw[at + 1] == 1)
+        if raw[at + 1] != 1 {
+            return Ok(false)
+        }
+        let place = view p.addresses[a]
+        if place.keeps_view || place.hold == Viewed || place.storage == ViewStorage {
+            return Ok(true)
+        }
+        return Ok(match place.kind {
+            AtPtrVal(_) => true,
+            _ => false,
+        })
     }
     borrows(raw, m, at, mut owned, mut d)
 }
@@ -419,7 +445,7 @@ fn check_partial_loans(
     // Precompute which addresses can hold a borrow.
     let mut addr_borrows = filled(na, 0)
     for ai in 0u64 .. na {
-        if addr_holds_borrow(raw, m, b, ai, mut owned, mut d)? {
+        if addr_holds_borrow(raw, m, b, p, ai, mut owned, mut d)? {
             addr_borrows[ai] = 1
         }
     }
@@ -525,7 +551,9 @@ fn check_partial_loans(
                 let dst: u64 = int.widen(r[0].id)
                 let val: u64 = int.widen(r[1].id)
                 if let Some(s) = addr_slot[dst] {
-                    let origins = origins_as_beyond(clone(val_prov[val]))
+                    // Preserve `o.beyond` so storing a direct partial-loan pointer into a
+                    // local View slot and loading it back never launders `!o.beyond` to `true`.
+                    let origins = origins_preserving_beyond(clone(val_prov[val]))
                     for o in origins {
                         if push_origin_unique(mut slot_held[int.widen(s)], o) { changed = true }
                     }
@@ -573,7 +601,7 @@ fn check_partial_loans(
                 let dst: u64 = int.widen(r[0].id)
                 let env: u64 = int.widen(r[2].id)
                 if let Some(s) = addr_slot[dst] {
-                    let mut origins = origins_as_beyond(clone(val_prov[env]))
+                    let mut origins = origins_preserving_beyond(clone(val_prov[env]))
                     if let Some(es) = val_slot[env] {
                         for o in slot_held[int.widen(es)] {
                             let _ = push_origin_unique(mut origins, clone(o))
@@ -731,7 +759,28 @@ fn check_partial_loans(
             let inst = view b.instructions[i]
             let t = inst.opcode
             let r = view inst.operands.refs
-            if t == 11 {
+            if t == 7 {
+                // Convert (including PtrToInt): reject converting any tracked partial-loan pointer.
+                let v: u64 = int.widen(r[inst.results].id)
+                match clone(val_prov[v]) {
+                    Lost(k) => {
+                        if is_partial[int.widen(k)] != 0 {
+                            d.decoded = held
+                            return Error(invalid_block(f, bi, "v\(v): lost partial-loan provenance on convert"))
+                        }
+                    },
+                    Tracked(origins, _) => {
+                        for o in origins {
+                            let k: u64 = int.widen(o.param)
+                            if is_partial[k] != 0 {
+                                d.decoded = held
+                                return Error(invalid_block(f, bi, "v\(v): cannot convert pointer from partial-loan param \(k)"))
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            } else if t == 11 {
                 let a: u64 = int.widen(r[0].id)
                 match clone(addr_prov[a]) {
                     Lost(k) => {
@@ -785,11 +834,13 @@ fn check_partial_loans(
                                 }
                             }
                         }
-                        if addr_dest[dst] != 0 {
-                            check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
-                        }
-                        if let Some(out_k) = addr_out[dst] {
-                            check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
+                        if view_slot || addr_borrows[dst] != 0 {
+                            if addr_dest[dst] != 0 {
+                                check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
+                            }
+                            if let Some(out_k) = addr_out[dst] {
+                                check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
+                            }
                         }
                     },
                     _ => {},
@@ -814,7 +865,7 @@ fn check_partial_loans(
                 let dst: u64 = int.widen(r[0].id)
                 let src: u64 = int.widen(r[1].id)
                 check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
-                if t == 22 && raw[inst.operands.end - 1] != 0 {
+                if t == 22 && raw[r[1].end] == 0 && raw[inst.operands.end - 1] == 1 {
                     check_write_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
                 } else {
                     check_read_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
@@ -843,6 +894,14 @@ fn check_partial_loans(
             } else if t == 25 || t == 31 || t == 38 || t == 45 || t == 46 {
                 let a: u64 = int.widen(r[0].id)
                 check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                if t == 45 {
+                    for j in 1u64 + inst.results .. list.len(r) {
+                        if r[j].kind == ValueRef {
+                            let v: u64 = int.widen(r[j].id)
+                            check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                        }
+                    }
+                }
             } else if t == 47 {
                 let a: u64 = int.widen(r[0].id)
                 check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
@@ -856,14 +915,18 @@ fn check_partial_loans(
                 let env: u64 = int.widen(r[2].id)
                 check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
                 check_no_escape_val(sig, is_partial, clone(val_prov[env]), f, bi, "v\(env)")?
-                let mut origins = origins_as_beyond(clone(val_prov[env]))
+                let mut origins = origins_preserving_beyond(clone(val_prov[env]))
                 if let Some(es) = val_slot[env] {
-                    for o in slot_held[int.widen(es)] {
-                        let _ = push_origin_unique(mut origins, clone(o))
+                    let held_env = clone(slot_held[int.widen(es)])
+                    if !list.is_empty(held_env) {
+                        check_no_escape_val(sig, is_partial, Tracked(clone(held_env), false), f, bi, "v\(env)")?
+                        for o in held_env {
+                            let _ = push_origin_unique(mut origins, o)
+                        }
                     }
                 }
                 if addr_dest[dst] != 0 {
-                    check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
+                    check_origins_anchored(sig, 0, 0, clone(origins), f, bi, "a\(dst)")?
                 }
                 if let Some(out_k) = addr_out[dst] {
                     check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
@@ -917,16 +980,32 @@ fn check_partial_loans(
             } else if t == 58 {
                 let dst: u64 = int.widen(r[0].id)
                 check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
+                if list.len(r) > 1 && r[1].kind == ValueRef {
+                    let v: u64 = int.widen(r[1].id)
+                    check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                }
             } else if t == 59 {
                 let a0: u64 = int.widen(r[0].id)
                 let a1: u64 = int.widen(r[1].id)
                 check_write_prov(sig, is_partial, clone(addr_prov[a0]), f, bi, "a\(a0)")?
                 check_write_prov(sig, is_partial, clone(addr_prov[a1]), f, bi, "a\(a1)")?
-                if addr_borrows[a0] != 0 && addr_dest[a0] != 0 {
-                    check_origins_anchored(sig, 0, 0, collect_addr_origins(a1, addr_prov, addr_slot, slot_held), f, bi, "a\(a0)")?
+                if addr_borrows[a0] != 0 {
+                    let orig1 = collect_addr_origins(a1, addr_prov, addr_slot, slot_held)
+                    if addr_dest[a0] != 0 {
+                        check_origins_anchored(sig, 0, 0, clone(orig1), f, bi, "a\(a0)")?
+                    }
+                    if let Some(out_k) = addr_out[a0] {
+                        check_origins_anchored(sig, 1, out_k, orig1, f, bi, "a\(a0)")?
+                    }
                 }
-                if addr_borrows[a1] != 0 && addr_dest[a1] != 0 {
-                    check_origins_anchored(sig, 0, 0, collect_addr_origins(a0, addr_prov, addr_slot, slot_held), f, bi, "a\(a1)")?
+                if addr_borrows[a1] != 0 {
+                    let orig0 = collect_addr_origins(a0, addr_prov, addr_slot, slot_held)
+                    if addr_dest[a1] != 0 {
+                        check_origins_anchored(sig, 0, 0, clone(orig0), f, bi, "a\(a1)")?
+                    }
+                    if let Some(out_k) = addr_out[a1] {
+                        check_origins_anchored(sig, 1, out_k, orig0, f, bi, "a\(a1)")?
+                    }
                 }
             } else if t == 17 {
                 let c = view b.calls[int.widen(r[0].id)]
@@ -970,9 +1049,9 @@ fn check_partial_loans(
                         }
                     } else if arg.kind == ValueRef {
                         let v: u64 = int.widen(arg.id)
-                        if callee != 2 && fp.mode == 3 && fp.loan == 0 {
+                        if fp.mode == 3 && fp.loan == 0 {
                             check_write_prov(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
-                        } else if callee != 2 && fp.mode == 3 && fp.loan == 1 {
+                        } else if fp.mode == 3 && fp.loan == 1 {
                             check_read_prov(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
                         } else {
                             check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
@@ -994,10 +1073,14 @@ fn check_partial_loans(
                     }
                 }
             } else {
-                // Any other instruction: reject escaping direct partial pointers via ValueRef operands.
+                // Fail closed on any unclassified instruction: every AddressRef operand
+                // requires write permission, and every input ValueRef cannot escape.
                 let start = if t == 45 || t == 46 { 1u64 + inst.results } else { inst.results }
-                for j in start .. list.len(r) {
-                    if r[j].kind == ValueRef {
+                for j in 0u64 .. list.len(r) {
+                    if r[j].kind == AddressRef {
+                        let a: u64 = int.widen(r[j].id)
+                        check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                    } else if j >= start && r[j].kind == ValueRef {
                         let v: u64 = int.widen(r[j].id)
                         check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
                     }

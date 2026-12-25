@@ -31,8 +31,8 @@ type ViewDelivery: key =
     | OwnedAnchor
 
 type AnchorSource: key =
-    // Place parameter (wire kind 0).
-    ParamAnchor(u32)
+    // Place parameter (wire kind 0) and optional inline record field path.
+    ParamAnchor(u32, source.borrow_contract.FieldPath)
     // Borrowed region token parameter (wire kind 1).
     | RegionAnchor(u32)
     // Carried view from a scoped parameter (`in source(c)`, wire kind 3).
@@ -118,6 +118,8 @@ type Indices {
     compact_signatures: List[u32],
     compact: bool,
     direct: u32,
+    member_functions: List[u32],
+    partial_params: Map[(u32, u32), source.borrow_contract.ParamAccess],
     units: List[u32],
     // The steps each direct body takes for itself. Its caller pays the entry step.
     steps: List[check.BodySteps],
@@ -738,6 +740,8 @@ fn indices(
         compact_signatures: ir.empty_list(),
         compact: compact,
         direct: n,
+        member_functions: ir.dup(graph.members),
+        partial_params: map.new(),
         units: ir.empty_list(),
         steps: ir.empty_list(),
         unit_params: map.new(),
@@ -1858,6 +1862,46 @@ fn relay(
     returned(ids, mut w, result, None)
 }
 
+fn plain_local_field_arg(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    t: u32,
+) -> bool {
+    if empty_type(t)
+        || t != c.types[int.widen(x.index)]
+        || carried(ids, t, source.syntax.PLAIN) != t
+        || option.is_none(declared(c, ids, t))
+        || owned_callable(c, t)
+        || changes_row(c, ids, x, t)
+        || becomes_pair(c, x, t)
+        || lends_scoped(c, ids, x, t)
+        || gives_payload(c, w, x, t) {
+        return false
+    }
+    let mut cur = x
+    loop {
+        let i: u64 = int.widen(cur.index)
+        if c.kind[i] == check.LOCAL {
+            let key = c.target[i]
+            return option.is_none(ir.map_get(w.scalar_loans, key))
+        }
+        if c.kind[i] == check.FIELD || c.kind[i] == check.VIEW_FIELD {
+            if let source.syntax.Field(base: b, ..) = source.syntax.expr(m, cur) {
+                let from_ty = c.types[int.widen(b.index)]
+                if held_payload(c, from_ty) == types.NO_TYPE
+                    && !(composite(from_ty) && document_type(c, from_ty)) {
+                    cur = b
+                    continue
+                }
+            }
+        }
+        return false
+    }
+}
+
 fn apply_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1874,28 +1918,42 @@ fn apply_call(
 ) -> Result[u32, Issue] {
     let mark = list.len(w.owned_text)
     let mut values: List[u32] = ir.empty_list()
+    let mut arg_places: List[u32] = ir.empty_list()
     let mut kept: List[u32] = ir.empty_list()
     let mut moved: List[u32] = ir.empty_list()
     for k in check.low(args) .. check.high(args) {
         let x = m.args[k].value
-        let t = sig.params[k - check.low(args)]
+        let idx = k - check.low(args)
+        let t = sig.params[idx]
         let before = list.len(w.owned_text)
-        let v = if sig.modes[k - check.low(args)] == source.syntax.MUT && !empty_type(t) {
+        let mut direct = check.NONE
+        let v = if sig.modes[idx] == source.syntax.MUT && !empty_type(t) {
             let mut raw = c.types[int.widen(x.index)]
             let mut home = mutable_place(m, c, ids, mut w, x)?
             while w.normal && raw != t && holds(c, raw, t) {
                 home = shared_place(c, ids, mut w, raw, home)?
                 raw = held_payload(c, raw)
             }
-            address_of(mut w, home, pointee(c, ids, t)?)
+            if w.normal && kind != RUNNER_CALL {
+                direct = home
+                0u32
+            } else {
+                address_of(mut w, home, pointee(c, ids, t)?)
+            }
+        } else if w.normal
+            && kind != RUNNER_CALL
+            && sig.modes[idx] == source.syntax.PLAIN
+            && plain_local_field_arg(m, c, ids, w, x, t) {
+            direct = held_operand(m, c, ids, mut w, x)?
+            0u32
         } else if kind == RUNNER_CALL && c.kind[int.widen(x.index)] == check.FUNCTION_VALUE {
             describe_handoff(c, ids, mut w, x)?
         } else if changes_row(c, ids, x, t)
-            && sig.modes[k - check.low(args)] == source.syntax.PLAIN {
+            && sig.modes[idx] == source.syntax.PLAIN {
             lend_callable(m, c, ids, mut w, x)?
         } else if becomes_pair(c, x, t) || changes_row(c, ids, x, t) || lends_scoped(c, ids, x, t) {
             callable_as(m, c, ids, mut w, x, t, check.NONE)?
-        } else if sig.modes[k - check.low(args)] == source.syntax.TAKE
+        } else if sig.modes[idx] == source.syntax.TAKE
             && owned_callable(c, t)
             && c.kind[int.widen(x.index)] == check.LOCAL {
             move_callable(m, c, ids, mut w, x, check.NONE)?
@@ -1936,7 +1994,8 @@ fn apply_call(
             lend_text(m, mut w, x, v)
         }
         // The callee only reads this argument, so the caller releases it.
-        if sig.modes[k - check.low(args)] == source.syntax.PLAIN
+        if direct == check.NONE
+            && sig.modes[k - check.low(args)] == source.syntax.PLAIN
             && t == c.types[int.widen(x.index)]
             && v != check.NONE
             && !list.contains(list.slice(w.owned_text, before, list.len(w.owned_text)), v) {
@@ -1963,6 +2022,7 @@ fn apply_call(
         } else {
             ir.push(mut values, v)
         }
+        ir.push(mut arg_places, direct)
         if list.contains(lends, k - check.low(args)) {
             for at in before .. list.len(w.owned_text) {
                 ir.push(mut kept, w.owned_text[at])
@@ -1970,12 +2030,12 @@ fn apply_call(
         }
     }
     if kind == 0 && output == check.NONE {
-        snapshot_arguments(m, c, ids, mut w, sig, args, mut values)
+        snapshot_arguments(m, c, ids, mut w, sig, args, mut values, mut arg_places)
     }
     for owner in moved {
         bind_row(mut w.settled, owner, MOVING)
     }
-    let result = prepared_call(
+    let result = prepared_call_at(
         m,
         c,
         ids,
@@ -1986,6 +2046,7 @@ fn apply_call(
         sig,
         args,
         values,
+        arg_places,
         output,
     )?
     if !list.is_empty(kept) && w.normal && !w.terminated {
