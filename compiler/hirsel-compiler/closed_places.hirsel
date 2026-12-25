@@ -104,13 +104,54 @@ fn reads_only(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
 
 // Whether `x` reads a place that can change or move away while a copy of
 // its value is still in use.
-fn passing_place(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+fn passing_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
     let i: u64 = int.widen(x.index)
-    if c.kind[i] == check.LOCAL {
-        return c.local_binding[int.widen(c.target[i])] != check.Immutable || !types.plain(m, c.tys, c.field_ty, c.types[i])
+    let k = c.kind[i]
+    if k == check.LOCAL {
+        let target: u64 = int.widen(c.target[i])
+        return c.local_binding[target] != check.Immutable
+            || target < list.len(c.local_view) && c.local_view[target]
+            || ir.map_contains(ids.lent_locals, c.target[i])
+            || !types.plain(m, c.tys, c.field_ty, c.types[i])
+    }
+    if k == check.UNWRAP_VIEW
+        || k == check.VIEW_FIELD
+        || k == check.MAP_GET
+        || k == check.LIST_GET
+        || k == check.UNWRAP_OR {
+        return true
+    }
+    if k == check.FUNCTION && option.is_some(view_result_for_function(ids, c.target[i])) {
+        return true
     }
     match source.syntax.expr(m, x) {
-        Field(base: b, ..) | Index(base: b, ..) | Ascribe(value: b, ..) => passing_place(m, c, b),
+        Field(base: b, ..) | Index(base: b, ..) => {
+            !types.plain(m, c.tys, c.field_ty, c.types[int.widen(b.index)])
+                || passing_place(m, c, ids, b)
+        },
+        Ascribe(value: b, ..) => passing_place(m, c, ids, b),
+        Moved(operand: b, mode: mode, ..) => {
+            mode == source.syntax.VIEW || mode == source.syntax.TAKE && passing_place(m, c, ids, b)
+        },
+        Block(tail: Some(y), ..) => passing_place(m, c, ids, y),
+        If(yes: y, no: Some(n), ..) => passing_place(m, c, ids, y) || passing_place(m, c, ids, n),
+        Try(value: b, ..) => {
+            !types.plain(m, c.tys, c.field_ty, c.types[int.widen(b.index)])
+                || passing_place(m, c, ids, b)
+        },
+        Match(arms: arms, ..) => {
+            for arm in check.low(arms) .. check.high(arms) {
+                if passing_place(m, c, ids, m.arms[arm].body) {
+                    return true
+                }
+            }
+            false
+        },
         _ => false,
     }
 }
@@ -1900,9 +1941,11 @@ fn statement_body(
                     declared_place(mut w, 1, v, layout.row)
                 }
             } else if !lent
+                && !(key != check.NONE && c.local_view[int.widen(key)])
+                && !is_view_binding(m, c, ids, x, written)
                 && !empty_type(t)
                 && types.plain(m, c.tys, c.field_ty, t)
-                && passing_place(m, c, x) {
+                && passing_place(m, c, ids, x) {
                 match declared(c, ids, t) {
                     Some(layout) => snapshot(mut w, layout, v),
                     None => v,
@@ -1958,7 +2001,9 @@ fn statement_body(
             value: y,
             ..,
         ) if w.normal && c.types[int.widen(y.index)] == types.NEVER => {
-            if !empty_type(c.types[int.widen(x.index)]) {
+            if empty_type(c.types[int.widen(x.index)]) {
+                touch_empty_place(m, c, ids, mut w, x)?
+            } else {
                 let _ = mutable_place(m, c, ids, mut w, x)?
             }
             let _ = expression(m, c, ids, mut w, y)?
@@ -1968,6 +2013,7 @@ fn statement_body(
             let ty = c.types[i]
             if operator == source.syntax.SET {
                 if empty_type(ty) {
+                    touch_empty_place(m, c, ids, mut w, x)?
                     let _ = expression(m, c, ids, mut w, y)?
                     return Ok(())
                 }
@@ -1988,8 +2034,7 @@ fn statement_body(
                     }
                     let src = declared_place(mut w, 1, rhs, layout.row)
                     let lent_target = c.kind[i] == check.VIEW_FIELD
-                        || c.kind[i] == check.LOCAL
-                            && ir.map_contains(ids.lent_locals, c.target[i])
+                        || c.kind[i] == check.LOCAL && ir.map_contains(ids.lent_locals, c.target[i])
                     if lent_target {
                         duplicate(mut w, dst, src)
                         return Ok(())
@@ -2108,6 +2153,29 @@ fn statement_body(
     Ok(())
 }
 
+fn touch_empty_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    match source.syntax.expr(m, x) {
+        Index(base: b, index: idx, ..) => {
+            let _ = byte_index(m, c, ids, mut w, b, idx, true)?
+        },
+        Field(base: b, ..) => {
+            if empty_type(c.types[int.widen(b.index)]) {
+                touch_empty_place(m, c, ids, mut w, b)?
+            } else {
+                let _ = opened_place(m, c, ids, mut w, b)?
+            }
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
 // replace moves the old value out of the place and the new one in. The new
 // value is evaluated first so an unwind never sees a half-moved place.
 fn replace_value(
@@ -2120,6 +2188,11 @@ fn replace_value(
     output: u32,
 ) -> Result[u32, Issue] {
     let place_expr = check.arg(m, args, 0).value
+    if empty_type(t) {
+        touch_empty_place(m, c, ids, mut w, place_expr)?
+        let _ = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+        return Ok(check.NONE)
+    }
     let late = w.normal && behind_holder(m, c, place_expr) && plain_path(m, c, place_expr)
     let named = if late {
         check.NONE
