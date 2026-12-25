@@ -43,8 +43,31 @@ fn varies(w: Loops, v: ir.ValueId, head: u64) -> bool {
     t != NO_DEF && in_loop(w, t, head)
 }
 
-// Whether every pass of the loop at `head` runs block `t`.
-fn each_pass(f: Facts, w: Loops, head: u64, t: u64) -> bool {
+fn incoming_values(f: Facts, w: Loops, root: u64) -> List[ir.ValueId] {
+    let o = f.objects[root]
+    if o.kind != VALUE_OBJECT || f.def[o.id] != NO_DEF {
+        return []
+    }
+    let t = w.home[o.id]
+    if t == NO_DEF || t == 0 {
+        return []
+    }
+    let mut inputs: List[ir.ValueId] = []
+    for i in 0u64 .. int.widen(f.b.blocks[t].params.len) {
+        if ir.value_name(ir.param(f.b, t, i)) == o.id {
+            for edge in f.b.edges {
+                if int.widen(edge.target.id) == t {
+                    ir.push(mut inputs, f.b.pool[int.widen(edge.args.start) + i])
+                }
+            }
+            break
+        }
+    }
+    inputs
+}
+
+// A zero-length append skips the capacity check. Its count must be loop invariant.
+fn each_pass(f: Facts, w: Loops, head: u64, t: u64, count: Option[ir.ValueId]) -> bool {
     if t == head {
         return true
     }
@@ -52,7 +75,18 @@ fn each_pass(f: Facts, w: Loops, head: u64, t: u64) -> bool {
     ir.fill(mut seen, list.len(f.b.blocks), false)
     let mut pending: List[u64] = [head]
     while let Some(i) = ir.pop(mut pending) {
+        let mut skip = NO_DEF
+        if let ir.Branch(
+            condition: v,
+            no: no,
+            ..,
+        ) = f.b.blocks[i].term && count != None && compared_to_zero(f, v, ir.Ne) == count {
+            skip = int.widen(f.b.edges[int.widen(no.id)].target.id)
+        }
         for next in f.targets[i] {
+            if next == skip {
+                continue
+            }
             if next == head {
                 return false
             }
@@ -542,6 +576,33 @@ fn asked_before(f: Facts, w: Loops, head: u64, root: u64) -> bool {
     false
 }
 
+fn growth_header(f: Facts, w: Loops, head: u64, root: u64, place: u32) -> u64 {
+    let o = f.objects[outermost(f, root)]
+    if o.kind != VALUE_OBJECT || !varies(w, ir.ValueId(id: ir.narrow(o.id)), head) {
+        return root
+    }
+    // A writable string joins the original handle with its detached copy.
+    let mut source = NO_ROOT
+    for v in incoming_values(f, w, root) {
+        let r = value_at(f, v).root
+        let k = f.def[ir.value_name(v)]
+        if k != NO_DEF && ir.written_at(f.b.origins[k]) == place {
+            if let Some(call) = call_at(f.b, k) && runtime_call(f.b, call) == Some("list_new") {
+                continue
+            }
+        }
+        if f.objects[r].kind != LOADED_OBJECT || source != NO_ROOT && source != r {
+            return NO_ROOT
+        }
+        let base = f.objects[outermost(f, r)]
+        if base.kind == VALUE_OBJECT && varies(w, ir.ValueId(id: ir.narrow(base.id)), head) {
+            return NO_ROOT
+        }
+        source = r
+    }
+    source
+}
+
 // Why the request for room at `k` stands where it does, for storage at `root` that lives
 // longer than one pass of a loop.
 fn grown_in_loop(f: Facts, w: Loops, k: u64, root: u64, mut site: CostSite) {
@@ -553,9 +614,15 @@ fn grown_in_loop(f: Facts, w: Loops, k: u64, root: u64, mut site: CostSite) {
     if root == NO_ROOT || !counted(f, w, head) {
         return
     }
-    let o = f.objects[outermost(f, root)]
-    if o.kind == VALUE_OBJECT && varies(w, ir.ValueId(id: ir.narrow(o.id)), head) {
+    let header = growth_header(f, w, head, root, site.place)
+    if header == NO_ROOT {
         return
+    }
+    let mut count: Option[ir.ValueId] = None
+    if let Some(row) = call_at(f.b, k) && row.args.len >= 3 {
+        if let ir.ByValue(n) = f.b.args[int.widen(row.args.start) + 2] && !varies(w, n, head) {
+            count = Some(n)
+        }
     }
     let mut tested = t
     for p in 0u64 .. list.len(f.b.blocks) {
@@ -565,11 +632,11 @@ fn grown_in_loop(f: Facts, w: Loops, k: u64, root: u64, mut site: CostSite) {
             }
         }
     }
-    if !each_pass(f, w, head, t) && !each_pass(f, w, head, tested) {
+    if !each_pass(f, w, head, t, None) && !each_pass(f, w, head, tested, count) {
         return
     }
     site.outcome = "missed"
-    if asked_before(f, w, head, root) {
+    if asked_before(f, w, head, header) {
         site.reason = "room_already_asked_for"
         site
             .decision = Some(DecisionMeta(

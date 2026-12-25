@@ -489,6 +489,18 @@ fn note_read(
     add_extent(mut w.fate.needs, moved)
 }
 
+fn reader_definition(s: native.Session, target: u32) -> u32 {
+    if let Some(slot) = ir.map_get(s.inputs.index, target) {
+        if let native.Helper(
+            action: action,
+            ty: base,
+        ) = native.input_definition(s.inputs.rows[slot]) && lower.is_callback_variant(action) {
+            return base
+        }
+    }
+    target
+}
+
 fn note_reader(mut fate: CopyFate, target: u32) {
     if fate.reader == Some(target) {
         return
@@ -772,7 +784,7 @@ fn copy_step(
         if let ir.Direct(target) = row.callee && any_live(st) {
             if over && (!list.is_empty(u.reads) || !string.is_empty(u.open))
                 || extent_bytes(w.fate.needs, OPEN_END) != before {
-                note_reader(mut w.fate, target)
+                note_reader(mut w.fate, reader_definition(s, target))
             }
         }
         if !over {
@@ -1614,9 +1626,9 @@ fn static_when(f: Facts, v: ir.ValueId) -> Option[ir.ValueId] {
             right: y,
             ..,
         ) if constant_of(f, y) == Some(native.STATE) => Some(x),
-        ir.Binary(op: ir.BitOr, left: x, right: y, ..) => match null_test(f, x) {
+        ir.Binary(op: ir.BitOr, left: x, right: y, ..) => match compared_to_zero(f, x, ir.Eq) {
             Some(p) => within_room(f, y, p),
-            None => match null_test(f, y) {
+            None => match compared_to_zero(f, y, ir.Eq) {
                 Some(p) => within_room(f, x, p),
                 None => None,
             },
@@ -1625,13 +1637,18 @@ fn static_when(f: Facts, v: ir.ValueId) -> Option[ir.ValueId] {
     }
 }
 
-fn null_test(f: Facts, v: ir.ValueId) -> Option[ir.ValueId] {
+fn compared_to_zero(f: Facts, v: ir.ValueId, test: ir.CompareOp) -> Option[ir.ValueId] {
     let k = f.def[ir.value_name(v)]
     if k == NO_DEF {
         return None
     }
     match f.b.insts[k] {
-        ir.Compare(op: ir.Eq, left: p, right: z, ..) if constant_of(f, z) == Some(0) => Some(p),
+        ir.Compare(
+            op: op,
+            left: p,
+            right: z,
+            ..,
+        ) if op == test && constant_of(f, z) == Some(0) => Some(p),
         _ => None,
     }
 }
@@ -1708,8 +1725,54 @@ fn judge(mut row: CostSite, fate: HandleFate, copied: bool, spent: bool) {
     }
 }
 
+fn backing_header(f: Facts, root: u64) -> u64 {
+    let o = f.objects[root]
+    if o.kind == LOADED_OBJECT && o.at == 0 && o.part == 0 {
+        return o.id
+    }
+    if o.kind == VALUE_OBJECT && f.def[o.id] != NO_DEF {
+        if let Some(
+            row,
+        ) = call_at(
+            f.b,
+            f.def[o.id],
+        ) && runtime_call(f.b, row) == Some("list_reserve") && row.args.len > 0 {
+            return argument_spot(f, f.b.args[int.widen(row.args.start)]).root
+        }
+    }
+    NO_ROOT
+}
+
+// A copy can write through a join of the spare-capacity and grow paths. Keep the
+// backing under its fresh header only when every incoming pointer belongs to it.
+fn joined_backings(mut f: Facts, w: Loops) {
+    for row in f.b.calls {
+        if row.args.len != 3 || runtime_call(f.b, row) != Some("move_bytes") {
+            continue
+        }
+        let root = argument_spot(f, f.b.args[int.widen(row.args.start)]).root
+        let mut header = NO_ROOT
+        for v in incoming_values(f, w, root) {
+            let from = backing_header(f, value_at(f, v).root)
+            if from == NO_ROOT || header != NO_ROOT && from != header {
+                header = NO_ROOT
+                break
+            }
+            header = from
+        }
+        let owner = f.objects[header]
+        if owner.kind == VALUE_OBJECT && f.def[owner.id] != NO_DEF {
+            if let Some(
+                call,
+            ) = call_at(f.b, f.def[owner.id]) && runtime_call(f.b, call) == Some("list_new") {
+                f.objects[root] = Object(kind: LOADED_OBJECT, id: header, at: 0, part: 0)
+            }
+        }
+    }
+}
+
 // The one run of bytes copied into storage made at `place`, when that is all that fills it.
-fn cloned_from(f: Facts, place: u32) -> Option[Spot] {
+fn cloned_from(f: Facts, place: u32, header: u64) -> Option[Spot] {
     let mut found: Option[Spot] = None
     if place == 0 {
         return None
@@ -1723,7 +1786,7 @@ fn cloned_from(f: Facts, place: u32) -> Option[Spot] {
         }
         if runtime_call(f.b, row) == Some("move_bytes") && row.args.len == 3 {
             let at: u64 = int.widen(row.args.start)
-            if !fresh(f, argument_spot(f, f.b.args[at]).root) {
+            if backing_header(f, argument_spot(f, f.b.args[at]).root) != header {
                 continue
             }
             if option.is_some(found) {
@@ -1836,7 +1899,7 @@ fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out:
                     site.reason = "unknown_result"
                 } else {
                     let from = if word == "list_new" {
-                        cloned_from(f, site.place)
+                        cloned_from(f, site.place, f.values[results[0]].root)
                     } else {
                         None
                     }
@@ -2036,6 +2099,7 @@ pkg fn cost_sites(
     let w = loops_of(f)
     copy_costs(mut a, s, mut f, results, refused, w, mut out)
     let copies = list.len(out)
+    joined_backings(mut f, w)
     handle_costs(mut a, s, f, w, mut out)
     // What fills storage that need not exist need not be copied either.
     for i in 0u64 .. copies {
