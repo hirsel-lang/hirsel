@@ -1078,7 +1078,7 @@ fn place_data_remote_route_producer_end_to_end(
         list.new(),
     )
     for order in place_data_remote.take_ingress_orders(mut client) {
-        if let RegisterRoute(..) = order.order {
+        if let RegisterRoute(..) = order {
             fail("a new ingress inherited the previous stream's route")
         }
     }
@@ -1281,14 +1281,17 @@ fn place_data_remote_route_producer_end_to_end(
         fn(take source: ReadHalf, take out: Sender[runner.FleetIngressOrder]) waits {
             let mut input = take source
             while let Some(take raw) = runner.read_frame(mut input, 262144u64, Never) {
-                let envelope = option.unwrap(runner.decode_fleet_ingress_envelope(raw))
-                let guard = option.unwrap(envelope.guard)
-                assert(
-                    guard.purpose == FleetReader
-                        && guard.route_epoch == 4
-                        && guard.connection_generation > 0,
-                )
-                let order = clone(envelope.order)
+                let order = option.unwrap(runner.decode_fleet_ingress_order(raw))
+                let grant_ok = match view order {
+                    RegisterRoute(_, _, g)
+                        | WithdrawRoute(_, g)
+                        | LegAccepted(_, g)
+                        | DialHolder(_, _, _, g)
+                        | LegFrame(_, _, g)
+                        | RefreshLeg(_, g) => g.route_epoch == 4 && g.connection_generation > 0,
+                    LegRefused(..) | LegClose(..) | PlaceHint(..) => false,
+                }
+                assert(grant_ok)
                 if let Error(_) = channel.send(out, clone(order)) {
                     return
                 }
@@ -1309,7 +1312,7 @@ fn place_data_remote_route_producer_end_to_end(
         let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
         while let Ok(order) = channel.try_receive(orders) {
             match order {
-                DialHolder(id, key, credential) => {
+                DialHolder(id, key, credential, _) => {
                     assert(id == 2u64 && key == b"orders" && srv_leg == None)
                     srv_leg = Some(id)
                     srv_cred = clone(credential)
@@ -1320,7 +1323,7 @@ fn place_data_remote_route_producer_end_to_end(
                         soon,
                     ))
                 },
-                LegFrame(id, payload) => {
+                LegFrame(id, payload, _) => {
                     assert(Some(id) == srv_leg)
                     list.push(mut srv_frames, clone(payload))
                 },
@@ -1648,7 +1651,7 @@ fn law_leg_step(
     mut bridge: place_data_remote.IngressBridge,
     mut end: PlaceDataTestHost,
     take notices: List[runner.FleetIngressNotice],
-) -> List[runner.FleetIngressEnvelope] {
+) -> List[runner.FleetIngressOrder] {
     place_data_remote.step_ingress_bridge(
         mut bridge,
         end.book,
@@ -1681,8 +1684,8 @@ fn place_data_legs_deliver_everything_before_their_close(
     law_confirm_reader(mut peer, mut dialing, tenure, auth)
     law_confirm_reader(mut root, mut serving, tenure, auth)
     let mut binding: Option[runner.RemoteHolderBinding] = None
-    for envelope in law_leg_step(mut dialing, mut peer, list.new()) {
-        if let RegisterRoute(_, held) = envelope.order {
+    for order in law_leg_step(mut dialing, mut peer, list.new()) {
+        if let RegisterRoute(_, held, _) = order {
             binding = Some(clone(held))
         }
     }
@@ -1699,9 +1702,9 @@ fn place_data_legs_deliver_everything_before_their_close(
         let mut dialed = false
         let began = host.mono_ns(clock)
         while !closed {
-            for envelope in law_leg_step(mut dialing, mut peer, replace(mut notices, list.new())) {
-                match envelope.order {
-                    LegAccepted(id) => {
+            for order in law_leg_step(mut dialing, mut peer, replace(mut notices, list.new())) {
+                match order {
+                    LegAccepted(id, _) => {
                         assert(id == leg)
                         for i in 0u8 .. 100 {
                             let mut payload: Bytes = list.with_capacity(3000)
@@ -1731,14 +1734,14 @@ fn place_data_legs_deliver_everything_before_their_close(
                 continue
             }
             let mut answers: List[runner.FleetIngressNotice] = list.new()
-            for envelope in law_leg_step(mut serving, mut root, list.new()) {
-                match envelope.order {
-                    DialHolder(id, _, _) => {
+            for order in law_leg_step(mut serving, mut root, list.new()) {
+                match order {
+                    DialHolder(id, _, _, _) => {
                         assert(id == far)
                         dialed = true
                         list.push(mut answers, HolderDialed(id))
                     },
-                    LegFrame(id, payload) => {
+                    LegFrame(id, payload, _) => {
                         let mark: u8 = int.truncate(wanted)
                         if id != far || list.len(payload) != 3000 || payload[0] != mark {
                             return Error("frame \(wanted) was lost or overtaken")
@@ -1749,7 +1752,7 @@ fn place_data_legs_deliver_everything_before_their_close(
                         assert(id == far)
                         closed = true
                     },
-                    RefreshLeg(_) => (),
+                    RefreshLeg(_, _) => (),
                     _ => return Error("the serving end's leg did not close cleanly"),
                 }
             }
@@ -1762,5 +1765,393 @@ fn place_data_legs_deliver_everything_before_their_close(
         assert(place_data_remote.ingress_leg_count(dialing) == 0)
         assert(place_data_remote.ingress_leg_count(serving) == 0)
     }
+    Ok(())
+}
+
+fn law_reader_grant(
+    place: u64,
+    take key: Bytes,
+    tenure: store.Claim,
+    route_epoch: u64,
+) -> platform.operator.RouteGrant {
+    platform.operator.RouteGrant(
+        fleet: result.unwrap(std.hex.decode_string(FLEET_PUBLIC)),
+        purpose: ReaderRoute,
+        place,
+        key: take key,
+        serving_node: 0,
+        serving_incarnation: 5,
+        peer_node: 1,
+        peer_incarnation: 6,
+        tenure,
+        route_epoch,
+    )
+}
+
+fn law_confirm_two_readers(
+    mut end: PlaceDataTestHost,
+    mut bridge: place_data_remote.IngressBridge,
+    tenure: store.Claim,
+    auth_a: host_links.PlaceDataRouteAuth,
+    auth_b: host_links.PlaceDataRouteAuth,
+) {
+    let grant_a = law_reader_grant(1, b"orders", clone(tenure), auth_a.route_epoch)
+    let grant_b = law_reader_grant(2, b"sibling", tenure, auth_b.route_epoch)
+    let marks: List[
+        platform.operator.RouteMark,
+    ] = [
+        platform.operator.RouteMark(
+            peer_node: 1,
+            place: 1,
+            purpose: ReaderRoute,
+            route_epoch: auth_a.route_epoch,
+            revoked: false,
+            digest: platform.operator.route_digest(grant_a),
+        ),
+        platform.operator.RouteMark(
+            peer_node: 1,
+            place: 2,
+            purpose: ReaderRoute,
+            route_epoch: auth_b.route_epoch,
+            revoked: false,
+            digest: platform.operator.route_digest(grant_b),
+        ),
+    ]
+    let node = host_links.local_node(end.hub)
+    let (
+        nonce,
+        challenge,
+    ) = option.unwrap(place_data_remote.route_challenge(mut end.book, host_links.boot_now(end.hub)))
+    let current = platform.operator.RouteRoster(
+        fleet: result.unwrap(std.hex.decode_string(FLEET_PUBLIC)),
+        controller: 0,
+        controller_epoch: 5,
+        revision: auth_a.route_epoch + auth_b.route_epoch + 10u64,
+        node,
+        incarnation: host_links.local_incarnation(end.hub),
+        nonce,
+        challenge,
+        participants: host_links.route_participants(end.hub),
+        marks: take marks,
+    )
+    assert(
+        place_data_remote.apply_route_order(
+            mut end.book,
+            mut end.hub,
+            mut bridge,
+            0,
+            CurrentRoutes(take current),
+            list.new(),
+        )
+            == RouteApplied,
+    )
+    assert(
+        place_data_remote.apply_route_order(
+            mut end.book,
+            mut end.hub,
+            mut bridge,
+            0,
+            GrantRoute(take grant_a),
+            auth_a.token,
+        )
+            == RouteApplied,
+    )
+    assert(
+        place_data_remote.apply_route_order(
+            mut end.book,
+            mut end.hub,
+            mut bridge,
+            0,
+            GrantRoute(take grant_b),
+            auth_b.token,
+        )
+            == RouteApplied,
+    )
+}
+
+fn law_remote_holder_key(
+    mut link: place_data_remote.IngressLink,
+    mut bridge: place_data_remote.IngressBridge,
+    mut end: PlaceDataTestHost,
+    directory: runner.FrontDirectory,
+    key: Bytes,
+    clock: Clock,
+    wanted: Option[u64],
+    what: String,
+) waits {
+    let started = host.mono_ns(clock)
+    loop {
+        list.clear(mut end.pd)
+        law_pump(mut link, mut bridge, mut end, clock)
+        let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 100u64))
+        if runner.front_directory_remote_holder(directory, clone(key), soon) == wanted {
+            return
+        }
+        check_time(clock, started, what)
+    }
+}
+
+/// Withdrawing one route (via `clear_remote_route` or roster revocation) emits a guarded
+/// `WithdrawRoute(key, grant)` through `place_data_remote` and `FleetBridge`, cleanly removing
+/// only that route while preserving `FleetBridge`, sibling routes, and sibling active legs.
+@test
+fn place_data_remote_withdraw_after_expiry_spares_bridge_and_siblings(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (take s0, a0) = bind_host(network, std.net.LOCALHOST_V4)
+    let (take s1, a1) = bind_host(network, V4(127, 0, 0, 2))
+    let k0 = cluster_key(random)
+    let k1 = cluster_key(random)
+    let mut roster = fleet_kernel.roster.empty()
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(0, 5, k0, a0)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(1, 6, k1, a1)))
+    let pd_cfg = host_links.place_data_transport_defaults()
+    let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), pd_cfg)
+    let mut peer = pd_host(clock, random, 1, 6, take k1, take s1, take roster, pd_cfg)
+    pd_await_ready(mut root, mut peer, clock)
+
+    let tenure = pd_tenure(8, 0x88)
+    let auth_a = pd_auth(3, 0, clone(b"orders-auth"))
+    let auth_b = pd_auth(3, 0, clone(b"sibling-auth"))
+    let mut client = place_data_remote.ingress_bridge()
+    peer.book = place_data_remote.route_book([3u8; 16])
+    law_confirm_two_readers(mut peer, mut client, clone(tenure), clone(auth_a), clone(auth_b))
+
+    // 1. Offline bridge queueing check: clearing a registered route queues a guarded WithdrawRoute
+    //    carrying the installed FleetReaderGrant (never an unguarded withdrawal).
+    let mut probe = place_data_remote.ingress_bridge()
+    place_data_remote.set_remote_route(
+        mut probe,
+        b"orders",
+        place_data_remote.RemoteRouteSpec(
+            node: 0,
+            incarnation: 5,
+            tenure: clone(tenure),
+            auth: clone(auth_a),
+        ),
+    )
+    let mut saw_register = false
+    let mut registered_grant: Option[runner.FleetReaderGrant] = None
+    for order in law_leg_step(mut probe, mut peer, list.new()) {
+        if let RegisterRoute(key, _, grant) = order {
+            assert(key == b"orders" && grant.route_epoch == 3 && grant.connection_generation > 0)
+            saw_register = true
+            registered_grant = Some(grant)
+        }
+    }
+    assert(saw_register)
+    place_data_remote.clear_remote_route(mut probe, b"orders")
+    let mut saw_withdraw = false
+    for order in law_leg_step(mut probe, mut peer, list.new()) {
+        if let WithdrawRoute(key, grant) = order {
+            assert(key == b"orders")
+            assert(runner.same_fleet_grant(grant, option.unwrap(registered_grant)))
+            assert(option.is_none(runner.fleet_ingress_order_deadline(order)))
+            saw_withdraw = true
+        }
+    }
+    assert(saw_withdraw)
+
+    // 2. Live end-to-end test over IngressLink -> runner.serve_fleet_ingress with two routes
+    //    and an active sibling leg on "sibling".
+    let (take reader_dir, take reader_dir_task) = result.unwrap(runner.front_directory(tasks, None))
+    let (take reader_link, take reader_ingress) = law_ingress(reader_dir, network, clock, tasks)
+    let mut link = take reader_link
+
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"orders"),
+        clone(tenure),
+    ))
+    result
+        .unwrap(host_links.place_data_register_target(
+        mut root.hub,
+        clone(b"sibling"),
+        clone(tenure),
+    ))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"orders", 1, clone(auth_a)))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, b"sibling", 1, clone(auth_b)))
+    law_remote_holder_key(
+        mut link,
+        mut client,
+        mut peer,
+        reader_dir,
+        b"orders",
+        clock,
+        Some(0u64),
+        "orders route not registered",
+    )
+    law_remote_holder_key(
+        mut link,
+        mut client,
+        mut peer,
+        reader_dir,
+        b"sibling",
+        clock,
+        Some(0u64),
+        "sibling route not registered",
+    )
+
+    // Open a live leg on "sibling" and keep it open across withdrawal of "orders".
+    let (
+        sib_tx,
+        sib_rx,
+    ): (
+        Sender[Result[(core.Client[Bytes], Inbox[Bytes]), runner.RemoteRouteRefusal]],
+        Receiver[Result[(core.Client[Bytes], Inbox[Bytes]), runner.RemoteRouteRefusal]],
+    ) = channel.new(1u64)
+    let sib_dial = task.spawn(
+        tasks,
+        bytes 262144u64,
+        runner.share_directory(reader_dir),
+        clock,
+        take sib_tx,
+        fn(
+            take dir: runner.FrontDirectory,
+            c: Clock,
+            take done: Sender[
+                Result[(core.Client[Bytes], Inbox[Bytes]), runner.RemoteRouteRefusal],
+            ],
+        ) waits {
+            let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000u64))
+            let _ = channel.send(
+                done,
+                runner.dial_front_place(dir, b"sibling", b"sib-cred", c, until),
+            )
+        },
+    )
+
+    let mut holding = place_data_remote.ingress_bridge()
+    root.book = place_data_remote.route_book([3u8; 16])
+    law_confirm_two_readers(mut root, mut holding, clone(tenure), clone(auth_a), clone(auth_b))
+    let (take helper_end, take ingress_end) = seat_stream(network)
+    let mut holding_link = option
+        .unwrap(place_data_remote.open_ingress_link(take helper_end, tasks))
+    let (take ingress_in, take ingress_out) = net.split(take ingress_end)
+    let mut notify = take ingress_out
+    let (
+        take ordered,
+        orders,
+    ): (Sender[runner.FleetIngressOrder], Receiver[runner.FleetIngressOrder]) = channel.new(16u64)
+    let ordering = task.spawn(
+        tasks,
+        bytes 2097152u64,
+        take ingress_in,
+        take ordered,
+        fn(take source: ReadHalf, take out: Sender[runner.FleetIngressOrder]) waits {
+            let mut input = take source
+            while let Some(take raw) = runner.read_frame(mut input, 262144u64, Never) {
+                let order = option.unwrap(runner.decode_fleet_ingress_order(raw))
+                if let Error(_) = channel.send(out, take order) {
+                    return
+                }
+            }
+        },
+    )
+
+    let mut sib_ends: Option[(core.Client[Bytes], Inbox[Bytes])] = None
+    let mut srv_leg: Option[u64] = None
+    let started = host.mono_ns(clock)
+    while option.is_none(sib_ends) {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        law_pump(mut link, mut client, mut peer, clock)
+        law_pump(mut holding_link, mut holding, mut root, clock)
+        let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+        while let Ok(order) = channel.try_receive(orders) {
+            if let DialHolder(id, key, _, _) = order {
+                assert(key == b"sibling")
+                srv_leg = Some(id)
+                assert(runner.send_frame(
+                    mut notify,
+                    runner.encode_fleet_ingress_notice(HolderDialed(id)),
+                    262144u64,
+                    soon,
+                ))
+            }
+        }
+        if let Ok(got) = channel.try_receive(sib_rx) {
+            sib_ends = Some(result.unwrap(got))
+        }
+        check_time(clock, started, "sibling leg did not open")
+    }
+    let _ = task.join(take sib_dial)
+    let (take sib_to, take sib_from) = option.unwrap(take sib_ends)
+    let srv_id = option.unwrap(srv_leg)
+
+    // Withdraw "orders" via RevokeRoute -> IngressBridge queues WithdrawRoute("orders", grant)
+    // and pumps it to runner.serve_fleet_ingress. FleetBridge must stay alive and keep "sibling" + leg!
+    assert(
+        place_data_remote.apply_route_order(
+            mut peer.book,
+            mut peer.hub,
+            mut client,
+            0,
+            RevokeRoute(law_reader_grant(1, b"orders", clone(tenure), auth_a.route_epoch)),
+            list.new(),
+        )
+            == RouteApplied,
+    )
+    law_remote_holder_key(
+        mut link,
+        mut client,
+        mut peer,
+        reader_dir,
+        b"orders",
+        clock,
+        None,
+        "revoked orders route was not withdrawn",
+    )
+    let due = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+    assert(runner.front_directory_remote_holder(reader_dir, b"sibling", due) == Some(0u64))
+
+    // Prove the active sibling leg still exchanges bidirectional frames after "orders" withdrew.
+    result.unwrap(conn.send(sib_to, b"sib-ping"))
+    let mut got_ping = false
+    let mut sent_pong = false
+    let mut got_pong = false
+    let exchange_start = host.mono_ns(clock)
+    while !got_pong {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        law_pump(mut link, mut client, mut peer, clock)
+        law_pump(mut holding_link, mut holding, mut root, clock)
+        let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64))
+        while let Ok(order) = channel.try_receive(orders) {
+            if let LegFrame(id, payload, _) = order {
+                if id == srv_id && payload == b"sib-ping" {
+                    got_ping = true
+                }
+            }
+        }
+        if got_ping && !sent_pong {
+            assert(runner.send_frame(
+                mut notify,
+                runner.encode_fleet_ingress_notice(LegData(srv_id, b"sib-pong")),
+                262144u64,
+                soon,
+            ))
+            sent_pong = true
+        }
+        if let Ok(reply) = conn.try_receive(sib_from) {
+            assert(reply == b"sib-pong")
+            got_pong = true
+        }
+        check_time(clock, exchange_start, "sibling leg did not survive WithdrawRoute")
+    }
+
+    drop(take sib_to)
+    drop(take sib_from)
+    drop(take notify)
+    place_data_remote.close_ingress_link(take holding_link, mut holding, mut root.hub)
+    let _ = task.join(take ordering)
+    place_data_remote.close_ingress_link(take link, mut client, mut peer.hub)
+    let _ = task.join(take reader_ingress)
+    drop(take reader_dir)
+    let _ = task.join(take reader_dir_task)
     Ok(())
 }

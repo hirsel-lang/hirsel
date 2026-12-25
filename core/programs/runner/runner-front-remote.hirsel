@@ -384,7 +384,7 @@ pub fn dial_front_place(
 }
 
 type FleetEvent: send =
-    FleetOrder(FleetIngressEnvelope)
+    FleetOrder(FleetIngressOrder)
     | FleetLost
     | FleetOpening(u64, RemoteWriteLeg)
     | FleetUnregistered(Bytes, u64)
@@ -392,7 +392,7 @@ type FleetEvent: send =
     | FleetWritten(u64)
 
 type FleetRoute {
-    guard: FleetIngressGuard,
+    grant: FleetReaderGrant,
     revision: u64,
     binding: RemoteHolderBinding,
     producer: RemoteRouteProducer,
@@ -401,7 +401,7 @@ type FleetRoute {
 
 type FleetLeg {
     revision: Option[u64],
-    guard: FleetIngressGuard,
+    grant: FleetReaderGrant,
     // None once the helper closed the leg: its writer finishes the frames it holds.
     frames: Option[Sender[(Bytes, u64)]],
     room: Receiver[()],
@@ -438,7 +438,7 @@ const FLEET_ORDERS_BYTES: u64 = 2097152u64
 fn read_fleet_orders(take source: ReadHalf, take events: Sender[FleetEvent]) waits {
     let mut input = take source
     while let Some(take raw) = read_frame(mut input, INGRESS_MAX_FRAME, Never) {
-        let Some(take order) = decode_fleet_ingress_envelope(raw) else {
+        let Some(take order) = decode_fleet_ingress_order(raw) else {
             break
         }
         if let Error(_) = channel.send(events, FleetOrder(take order)) {
@@ -534,18 +534,8 @@ fn stop_fleet_route(mut b: FleetBridge, key: Bytes) -> bool waits {
 
 // Only the dedicated, newest helper stream can install a reader. A Fleet
 // origin needs separate Catalog admission and cannot enter this reader path.
-fn fleet_reader(g: FleetIngressGuard, now: u64) -> bool {
-    g.purpose == FleetReader
-        && g.connection_generation != 0u64
-        && g.route_epoch != 0u64
-        && now < g.deadline
-}
-
-fn same_fleet_grant(a: FleetIngressGuard, b: FleetIngressGuard) -> bool {
-    a.purpose == b.purpose
-        && a.grant_digest == b.grant_digest
-        && a.route_epoch == b.route_epoch
-        && a.connection_generation == b.connection_generation
+fn fleet_reader(g: FleetReaderGrant, now: u64) -> bool {
+    g.connection_generation != 0u64 && g.route_epoch != 0u64 && now < g.deadline
 }
 
 // Until uses the monotonic clock. The absolute boot deadline is also checked
@@ -560,22 +550,22 @@ fn register_fleet_route(
     mut b: FleetBridge,
     take key: Bytes,
     take binding: RemoteHolderBinding,
-    guard: FleetIngressGuard,
+    grant: FleetReaderGrant,
 ) -> bool waits {
     let now = std.clock.boot_ns(b.clock)
-    if !fleet_reader(guard, now)
-        || binding.route_epoch != guard.route_epoch
+    if !fleet_reader(grant, now)
+        || binding.route_epoch != grant.route_epoch
         || !place_key(key)
         || result.is_err(validate_remote_binding(binding)) {
         return true
     }
     let mut renewal: Option[u64] = None
     if let Some(route) = map.get(b.routes, key) {
-        if guard.connection_generation < route.guard.connection_generation {
+        if grant.connection_generation < route.grant.connection_generation {
             return true
         }
-        if same_fleet_grant(route.guard, guard) {
-            if route.binding != binding || now >= route.guard.deadline {
+        if same_fleet_grant(route.grant, grant) {
+            if route.binding != binding || now >= route.grant.deadline {
                 return true
             }
             renewal = Some(route.revision)
@@ -586,7 +576,7 @@ fn register_fleet_route(
             mut b.routes,
             key,
             scoped fn(mut current: FleetRoute) {
-                current.guard.deadline = guard.deadline
+                current.grant.deadline = grant.deadline
             },
         )
         let mut ids: List[u64] = list.new()
@@ -600,7 +590,7 @@ fn register_fleet_route(
                 mut b.live,
                 id,
                 scoped fn(mut leg: FleetLeg) {
-                    leg.guard.deadline = guard.deadline
+                    leg.grant.deadline = grant.deadline
                 },
             )
         }
@@ -609,7 +599,7 @@ fn register_fleet_route(
     if !stop_fleet_route(mut b, key) {
         return false
     }
-    if std.clock.boot_ns(b.clock) >= guard.deadline || b.next > 18446744073709551613u64 {
+    if std.clock.boot_ns(b.clock) >= grant.deadline || b.next > 18446744073709551613u64 {
         return false
     }
     let revision = b.next
@@ -643,7 +633,7 @@ fn register_fleet_route(
         mut b.routes,
         take key,
         FleetRoute(
-            guard: clone(guard),
+            grant: clone(grant),
             revision,
             binding: take binding,
             producer: take producer,
@@ -657,7 +647,7 @@ fn start_fleet_leg(
     mut b: FleetBridge,
     id: u64,
     revision: Option[u64],
-    guard: FleetIngressGuard,
+    grant: FleetReaderGrant,
     take ends: (core.Client[Bytes], Inbox[Bytes]),
 ) -> bool waits {
     let (take to, take from) = take ends
@@ -703,7 +693,7 @@ fn start_fleet_leg(
         id,
         FleetLeg(
             revision,
-            guard: clone(guard),
+            grant: clone(grant),
             frames: Some(take frames),
             room: take room,
             queued: 0u64,
@@ -810,7 +800,7 @@ fn finish_fleet_leg(mut b: FleetBridge, id: u64) -> bool waits {
         id,
         scoped fn(mut leg: FleetLeg) {
             leg.frames = None
-            leg.guard.deadline = order.min(leg.guard.deadline, end)
+            leg.grant.deadline = order.min(leg.grant.deadline, end)
         },
     ))
 }
@@ -822,27 +812,27 @@ fn fleet_binding(b: FleetBridge, key: Bytes, revision: u64) -> Option[RemoteHold
     }
 }
 
-fn fleet_route_guard(b: FleetBridge, key: Bytes) -> Option[FleetIngressGuard] {
+fn fleet_route_grant(b: FleetBridge, key: Bytes) -> Option[FleetReaderGrant] {
     let Some(route) = map.get(b.routes, key) else {
         return None
     }
-    Some(clone(route.guard))
+    Some(clone(route.grant))
 }
 
-fn fleet_accept(mut b: FleetBridge, id: u64, guard: FleetIngressGuard) -> bool waits {
+fn fleet_accept(mut b: FleetBridge, id: u64, grant: FleetReaderGrant) -> bool waits {
     let Some((revision, take leg, end)) = map.remove(mut b.pending, id) else {
         return true
     }
     let key = clone(leg.key)
-    let Some(take active) = fleet_route_guard(b, key) else {
+    let Some(take active) = fleet_route_grant(b, key) else {
         remote_leg_refuse(take leg, Unavailable)
         return fleet_notify(mut b, LegClosed(id, Some(1u64)))
     }
-    let current = if same_fleet_grant(active, guard)
+    let current = if same_fleet_grant(active, grant)
         && front_directory_remote_registration(b.directory, clone(key), At(b.clock, end))
             == Some((leg.binding.node, revision))
         && host.mono_ns(b.clock) < end
-        && std.clock.boot_ns(b.clock) < order.min(guard.deadline, active.deadline) {
+        && std.clock.boot_ns(b.clock) < order.min(grant.deadline, active.deadline) {
         fleet_binding(b, key, revision)
     } else {
         None
@@ -856,7 +846,7 @@ fn fleet_accept(mut b: FleetBridge, id: u64, guard: FleetIngressGuard) -> bool w
 }
 
 // The local Wire connection accepts one LOCAL_CHUNK at a time. Recheck
-// the boot clock between chunks: a suspend may outlast the guard.
+// the boot clock between chunks: a suspend may outlast the grant.
 fn put_fleet_frame(
     output: core.Client[Bytes],
     payload: Bytes,
@@ -877,40 +867,25 @@ fn put_fleet_frame(
     true
 }
 
-fn apply_fleet_order(mut b: FleetBridge, take envelope: FleetIngressEnvelope) -> bool waits {
-    let FleetIngressEnvelope(order: take command, guard: take proof) = take envelope
+fn apply_fleet_order(mut b: FleetBridge, take command: FleetIngressOrder) -> bool waits {
     match take command {
-        RegisterRoute(take key, take binding) => {
-            let Some(g) = proof else {
-                return false
-            }
+        RegisterRoute(take key, take binding, g) => {
             register_fleet_route(mut b, take key, take binding, g)
         },
-        WithdrawRoute(take key) => {
-            let Some(g) = proof else {
-                return false
-            }
-            let Some(take installed) = fleet_route_guard(b, key) else {
+        WithdrawRoute(take key, g) => {
+            let Some(take installed) = fleet_route_grant(b, key) else {
                 return true
             }
             !same_fleet_grant(installed, g) || stop_fleet_route(mut b, key)
         },
-        LegAccepted(id) => {
-            let Some(g) = proof else {
-                return false
-            }
-            fleet_accept(mut b, id, g)
-        },
+        LegAccepted(id, g) => fleet_accept(mut b, id, g),
         LegRefused(id, why) => {
             if let Some((_, take leg, _)) = map.remove(mut b.pending, id) {
                 remote_leg_refuse(take leg, why)
             }
             true
         },
-        DialHolder(id, take key, take credential) => {
-            let Some(g) = proof else {
-                return false
-            }
+        DialHolder(id, take key, take credential, g) => {
             if id <= b.inbound || id % 2u64 != 0u64 {
                 return fleet_notify(mut b, HolderRefused(id, Denied))
             }
@@ -938,34 +913,28 @@ fn apply_fleet_order(mut b: FleetBridge, take envelope: FleetIngressEnvelope) ->
                 Error(why) => fleet_notify(mut b, HolderRefused(id, why)),
             }
         },
-        RefreshLeg(id) => {
-            let Some(g) = proof else {
-                return false
-            }
+        RefreshLeg(id, g) => {
             let now = std.clock.boot_ns(b.clock)
             let _ = map.update(
                 mut b.live,
                 id,
                 scoped fn(mut leg: FleetLeg) {
                     if id % 2u64 == 0u64
-                        && same_fleet_grant(leg.guard, g)
-                        && now < leg.guard.deadline
+                        && same_fleet_grant(leg.grant, g)
+                        && now < leg.grant.deadline
                         && now < g.deadline {
-                        leg.guard.deadline = g.deadline
+                        leg.grant.deadline = g.deadline
                     }
                 },
             )
             true
         },
-        LegFrame(id, take data) => {
-            let Some(g) = proof else {
-                return false
-            }
+        LegFrame(id, take data, g) => {
             {
                 let Some(leg) = map.get(b.live, id) else {
                     return true
                 }
-                if !same_fleet_grant(leg.guard, g) {
+                if !same_fleet_grant(leg.grant, g) {
                     return true
                 }
                 if option.is_none(leg.frames) {
@@ -981,7 +950,7 @@ fn apply_fleet_order(mut b: FleetBridge, take envelope: FleetIngressEnvelope) ->
                 let Some(leg) = map.get(b.live, id) else {
                     return true
                 }
-                let deadline = order.min(g.deadline, leg.guard.deadline)
+                let deadline = order.min(g.deadline, leg.grant.deadline)
                 // The copy is charged to the bridge. The original would use up the order reader's
                 // budget and stop every leg.
                 taken = queue_fleet_frame(leg, clone(data), deadline, b.clock)
@@ -1022,7 +991,7 @@ fn step_fleet_bridge(mut b: FleetBridge, take event: FleetEvent) -> bool waits {
                 remote_leg_refuse(take leg, why)
                 return true
             }
-            let Some(take installed) = fleet_route_guard(b, leg.key) else {
+            let Some(take installed) = fleet_route_grant(b, leg.key) else {
                 remote_leg_refuse(take leg, Unavailable)
                 return true
             }
@@ -1051,7 +1020,7 @@ fn step_fleet_bridge(mut b: FleetBridge, take event: FleetEvent) -> bool waits {
         },
         FleetOutput(id, take data) => {
             let deadline: u64 = match map.get(b.live, id) {
-                Some(leg) if option.is_some(leg.frames) => leg.guard.deadline,
+                Some(leg) if option.is_some(leg.frames) => leg.grant.deadline,
                 _ => return true,
             }
             if let Some(take payload) = take data {
@@ -1184,11 +1153,11 @@ fn serve_fleet_bridge(take job: FleetBridgeJob) waits {
         let boot = std.clock.boot_ns(clock)
         let mut expired: Option[Bytes] = None
         for (key, route) in b.routes {
-            if route.guard.deadline <= boot {
+            if route.grant.deadline <= boot {
                 expired = Some(clone(key))
                 break
             }
-            next = order.min(next, int.saturating_add(mono, route.guard.deadline - boot))
+            next = order.min(next, int.saturating_add(mono, route.grant.deadline - boot))
         }
         if let Some(take key) = take expired {
             if !stop_fleet_route(mut b, key) {
@@ -1197,12 +1166,12 @@ fn serve_fleet_bridge(take job: FleetBridgeJob) waits {
             continue
         }
         for (id, leg) in b.live {
-            if leg.guard.deadline <= boot {
+            if leg.grant.deadline <= boot {
                 first = id
                 next = mono
                 break
             }
-            next = order.min(next, int.saturating_add(mono, leg.guard.deadline - boot))
+            next = order.min(next, int.saturating_add(mono, leg.grant.deadline - boot))
         }
         let until = if next == 18446744073709551615u64 {
             Never

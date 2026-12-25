@@ -85,37 +85,27 @@ fn ingress_route_socket(transfer: u64) -> Option[Socket] noalloc {
 
 const INGRESS_FLEET_STREAM: u8 = 12u8
 
-const FLEET_ORDER: u8 = 11u8
-
 const FLEET_NOTICE: u8 = 13u8
 
-const FLEET_ENVELOPE: u8 = 14u8
+const FLEET_INGRESS_ORDER: u8 = 15u8
 
-pub type FleetIngressPurpose: codec + key + send = FleetReader | FleetOrigin(Inline[u8, 32])
-
-pub type FleetIngressGuard: codec + key + send {
-    purpose: FleetIngressPurpose,
+pub type FleetReaderGrant: codec + key + send {
     grant_digest: Inline[u8, 32],
     route_epoch: u64,
     connection_generation: u64,
     deadline: u64,
 }
 
-pub type FleetIngressEnvelope: codec + send {
-    order: FleetIngressOrder,
-    guard: Option[FleetIngressGuard],
-}
-
 pub type FleetIngressOrder: codec + send =
-    RegisterRoute(Bytes, RemoteHolderBinding)
-    | WithdrawRoute(Bytes)
-    | LegAccepted(u64)
+    RegisterRoute(Bytes, RemoteHolderBinding, FleetReaderGrant)
+    | WithdrawRoute(Bytes, FleetReaderGrant)
+    | LegAccepted(u64, FleetReaderGrant)
     | LegRefused(u64, RemoteRouteRefusal)
-    | DialHolder(u64, Bytes, Bytes)
-    | LegFrame(u64, Bytes)
+    | DialHolder(u64, Bytes, Bytes, FleetReaderGrant)
+    | LegFrame(u64, Bytes, FleetReaderGrant)
     | LegClose(u64, Option[u64])
     | PlaceHint(Bytes, store.Position)
-    | RefreshLeg(u64)
+    | RefreshLeg(u64, FleetReaderGrant)
 
 pub type FleetIngressNotice: codec + send =
     LegOpen(u64, Bytes, RemoteHolderBinding, Bytes)
@@ -145,33 +135,45 @@ fn fleet_payload[T: codec](tag: u8, raw: Bytes) -> Option[T] {
     }
 }
 
-pub fn encode_fleet_ingress_envelope(envelope: FleetIngressEnvelope) -> Bytes {
-    fleet_packet(FLEET_ENVELOPE, envelope)
+pub fn same_fleet_grant(a: FleetReaderGrant, b: FleetReaderGrant) -> bool noalloc {
+    a.grant_digest == b.grant_digest
+        && a.route_epoch == b.route_epoch
+        && a.connection_generation == b.connection_generation
 }
 
-pub fn send_fleet_ingress_envelope(
-    mut output: WriteHalf,
-    envelope: FleetIngressEnvelope,
-    clock: Clock,
-    until: Until,
-) -> bool waits {
-    let expiry = match envelope.order {
-        WithdrawRoute(_) | LegRefused(..) | LegClose(..) | PlaceHint(..) => None,
-        _ => match envelope.guard {
-            Some(g) => Some((clock, g.deadline)),
-            None => return false,
-        },
+/// Deadline that bounds sending or applying an order. `WithdrawRoute` carries its grant for
+/// identity matching, not send expiry, so revocation still sends after deadline expiry.
+pub fn fleet_ingress_order_deadline(order: FleetIngressOrder) -> Option[u64] noalloc {
+    match order {
+        RegisterRoute(_, _, grant)
+            | LegAccepted(_, grant)
+            | DialHolder(_, _, _, grant)
+            | LegFrame(_, _, grant)
+            | RefreshLeg(_, grant) => Some(grant.deadline),
+        WithdrawRoute(_, _) | LegRefused(..) | LegClose(..) | PlaceHint(..) => None,
     }
-    let raw = encode_fleet_ingress_envelope(envelope)
-    list.len(raw) > 0 && send_frame_before(mut output, raw, INGRESS_MAX_FRAME, until, expiry)
-}
-
-pub fn decode_fleet_ingress_envelope(raw: Bytes) -> Option[FleetIngressEnvelope] {
-    fleet_payload(FLEET_ENVELOPE, raw)
 }
 
 pub fn encode_fleet_ingress_order(order: FleetIngressOrder) -> Bytes {
-    fleet_packet(FLEET_ORDER, order)
+    fleet_packet(FLEET_INGRESS_ORDER, order)
+}
+
+pub fn send_fleet_ingress_order(
+    mut output: WriteHalf,
+    order: FleetIngressOrder,
+    clock: Clock,
+    until: Until,
+) -> bool waits {
+    let expiry = match fleet_ingress_order_deadline(order) {
+        Some(deadline) => Some((clock, deadline)),
+        None => None,
+    }
+    let raw = encode_fleet_ingress_order(order)
+    list.len(raw) > 0 && send_frame_before(mut output, raw, INGRESS_MAX_FRAME, until, expiry)
+}
+
+pub fn decode_fleet_ingress_order(raw: Bytes) -> Option[FleetIngressOrder] {
+    fleet_payload(FLEET_INGRESS_ORDER, raw)
 }
 
 pub fn encode_fleet_ingress_notice(notice: FleetIngressNotice) -> Bytes {
@@ -1791,7 +1793,7 @@ fn supervise_ingress_loop(
                 let Ok(wanted) = std.codec.take_u8(order, mut at) else {
                     break
                 }
-                if wanted == FLEET_ORDER {
+                if wanted == FLEET_INGRESS_ORDER {
                     if !ingress_notice(mut output, INGRESS_REFUSED, 0u64) {
                         break
                     }
