@@ -5,15 +5,8 @@
 // declared before the loop as it was at the loop's head. A place a `for` views is moved by
 // none of these (OWN-10).
 
-const LIVE: u8 = 0
-
-const MOVED: u8 = 1
-
-const MAYBE: u8 = 2
-
-
 // The owning slots of one function, by local from `base`: whether each owns its value,
-// the token that names it, whether it is available and where it was last moved.
+// the token that names it and whether it is available.
 type Flow {
     step_floor: Option[u64],
     base: u64,
@@ -23,6 +16,8 @@ type Flow {
     callbacks: Map[u32, List[u32]],
     // Each slot and literal that an assignment put in it, or `NONE` for any; see `installed`.
     installs: List[(u32, u32)],
+    // Whether the slot of each row holds that literal, or for `NONE` any assigned one.
+    install_reach: Track[InstallReach],
     callback_fields: List[u32],
     callback_use: u32,
     writer_use: u32,
@@ -70,12 +65,13 @@ type Flow {
     result: Option[source.syntax.TypeId],
     returned: List[u64],
     names: List[u32],
-    state: List[u8],
-    trail: List[(u64, u8)],
-    trail_depth: u64,
-    // Immutable slots declared without a value: one assignment sets each (OWN-5).
-    once: List[u32],
-    moves: List[source.lex.Span],
+    slots: Track[SlotState],
+    // How many open branches may roll back what they change.
+    branches: u64,
+    // Whether any path walked so far took each slot, though it may hold a value again.
+    taken: List[bool],
+    // The values that a viewed `if`, `match`, block or `loop` gives as its own.
+    joined: Map[u32, bool],
     next: u64,
     heads: List[Head],
     held: List[Held],
@@ -99,16 +95,15 @@ type Flow {
     sealed: u32
 }
 
-// A loop being walked: how many slots were declared before it, their state at its head, the
-// merged state of the exits that leave it by `break` and whether its value is moved.
+// A loop being walked: how many slots were declared before it, where the trails stood at its
+// head, the merged change of the exits that leave it by `break` and whether its value is moved.
 type Head {
     outer: u64,
     floor: u64,
     held: u64,
-    entry_mark: u64,
-    head_mark: u64,
-    exit: List[(u64, u8, u8)],
-    exits: bool,
+    entry_mark: Mark,
+    head_mark: Mark,
+    exit: Option[Delta],
     moving: bool,
     body: source.syntax.ExprId,
     label: u32,
@@ -214,6 +209,7 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         codec: codec,
         callbacks: map.new(),
         installs: ir.empty_list(),
+        install_reach: track(),
         callback_fields: ir.empty_list(),
         callback_use: NONE,
         writer_use: NONE,
@@ -248,11 +244,10 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         result: None,
         returned: ir.empty_list(),
         names: ir.empty_list(),
-        state: ir.empty_list(),
-        trail: ir.empty_list(),
-        trail_depth: 0,
-        once: ir.empty_list(),
-        moves: ir.empty_list(),
+        slots: track(),
+        branches: 0,
+        taken: ir.empty_list(),
+        joined: map.new(),
         next: 0,
         heads: ir.empty_list(),
         held: ir.empty_list(),
@@ -276,8 +271,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
     ir.fill(mut w.projected_span, n, false);
     ir.fill(mut w.param_parts, n, false)
     ir.fill(mut w.names, n, source.syntax.NO_TOKEN);
-    ir.fill(mut w.state, n, LIVE)
-    ir.fill(mut w.moves, n, source.lex.Span(start: 0, len: 0))
+    track_fill(mut w.slots, n, Live)
+    ir.fill(mut w.taken, n, false)
     w
 }
 
@@ -285,8 +280,7 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
 // a loop that repeats with a slot declared before it in another state than at its head.
 fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Result[(), Refusal] {
     let def = m.functions[f]
-    c.demand = no_demand()
-    c.demand.body = Some(def.body)
+    c.demand = PendingDemand(def.body)
     let sources = result_regions(m, def)?
     if list.is_empty(sources) {
         let lent = move_body(m, mut c, f, base, end, source.syntax.NO_TOKEN, view_parameter(m, def)?)?
@@ -405,231 +399,6 @@ fn view_bind(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, local: u32
     }
 }
 
-fn set_state(mut w: Flow, k: u64, val: u8) {
-    let prev = w.state[k]
-    if prev != val {
-        if w.trail_depth > 0 {
-            ir.push(mut w.trail, (k, prev))
-        }
-        w.state[k] = val
-    }
-}
-
-fn begin_branch(mut w: Flow) -> u64 {
-    w.trail_depth += 1
-    list.len(w.trail)
-}
-
-fn rollback_to(mut w: Flow, mark: u64) {
-    let mut i = list.len(w.trail)
-    while i > mark {
-        i -= 1
-        let (k, prev) = w.trail[i]
-        w.state[k] = prev
-    }
-    ir.truncate(mut w.trail, mark)
-}
-
-fn rollback_branch(mut w: Flow, mark: u64) {
-    rollback_to(mut w, mark)
-    w.trail_depth -= 1
-}
-
-fn commit_branch(mut w: Flow, mark: u64) {
-    w.trail_depth -= 1
-    if w.trail_depth == 0 {
-        ir.truncate(mut w.trail, mark)
-    }
-}
-
-fn apply_delta(mut w: Flow, delta: List[(u64, u8, u8)]) {
-    for (k, _, val) in delta {
-        set_state(mut w, k, val)
-    }
-}
-
-fn join_with_before(mut w: Flow, mark: u64, reached: bool) -> bool {
-    if !reached {
-        rollback_branch(mut w, mark)
-        return true
-    }
-    let end = list.len(w.trail)
-    if end == mark {
-        w.trail_depth -= 1
-        return true
-    }
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) == 0 {
-            w.state[k] = met(prev, cur) | 0x80u8
-        }
-    }
-    let keep_outer = w.trail_depth > 1
-    let mut out = mark
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) != 0 {
-            let joined = cur & 0x7fu8
-            w.state[k] = joined
-            if keep_outer && joined != prev {
-                w.trail[out] = (k, prev)
-                out += 1
-            }
-        }
-    }
-    ir.truncate(mut w.trail, out)
-    w.trail_depth -= 1
-    true
-}
-
-fn take_delta_and_rollback(mut w: Flow, mark: u64) -> List[(u64, u8, u8)] {
-    let end = list.len(w.trail)
-    let mut delta: List[(u64, u8, u8)] = ir.empty_list()
-    if end == mark {
-        return take delta
-    }
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) == 0 {
-            if cur != prev {
-                ir.push(mut delta, (k, prev, cur))
-            }
-            w.state[k] = prev | 0x80u8
-        }
-    }
-    for i in mark .. end {
-        let k = w.trail[i].0
-        w.state[k] = w.state[k] & 0x7fu8
-    }
-    ir.truncate(mut w.trail, mark)
-    take delta
-}
-
-fn join_delta_with_current(mut w: Flow, mark: u64, delta: List[(u64, u8, u8)]) {
-    let end = list.len(w.trail)
-    for (k, _, a_val) in delta {
-        let b_val = w.state[k]
-        w.state[k] = met(a_val, b_val) | 0x80u8
-    }
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) == 0 {
-            w.state[k] = met(prev, cur) | 0x80u8
-        }
-    }
-    let keep_outer = w.trail_depth > 1
-    let mut out = mark
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) != 0 {
-            let joined = cur & 0x7fu8
-            w.state[k] = joined
-            if keep_outer && joined != prev {
-                w.trail[out] = (k, prev)
-                out += 1
-            }
-        }
-    }
-    ir.truncate(mut w.trail, out)
-    for (k, prev, _) in delta {
-        let cur = w.state[k]
-        if (cur & 0x80u8) != 0 {
-            let joined = cur & 0x7fu8
-            w.state[k] = joined
-            if keep_outer && joined != prev {
-                ir.push(mut w.trail, (k, prev))
-            }
-        }
-    }
-    w.trail_depth -= 1
-}
-
-fn merge_arm_delta(mut w: Flow, mark: u64, mut acc: List[(u64, u8, u8)]) {
-    let end = list.len(w.trail)
-    for j in 0u64 .. list.len(acc) {
-        let (k, before_k, acc_k) = acc[j]
-        acc[j] = (k, before_k, met(acc_k, w.state[k]))
-        w.state[k] = before_k | 0x80u8
-    }
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) == 0 {
-            let joined = met(prev, cur)
-            if joined != prev {
-                ir.push(mut acc, (k, prev, joined))
-            }
-            w.state[k] = prev | 0x80u8
-        }
-    }
-    for j in 0u64 .. list.len(acc) {
-        let k = acc[j].0
-        w.state[k] = w.state[k] & 0x7fu8
-    }
-    for i in mark .. end {
-        let k = w.trail[i].0
-        w.state[k] = w.state[k] & 0x7fu8
-    }
-    ir.truncate(mut w.trail, mark)
-}
-
-fn merge_exit_delta(mut w: Flow, top: u64) {
-    let mark = w.heads[top].head_mark
-    let end = list.len(w.trail)
-    if !w.heads[top].exits {
-        let mut acc: List[(u64, u8, u8)] = ir.empty_list()
-        for i in mark .. end {
-            let (k, prev) = w.trail[i]
-            let cur = w.state[k]
-            if (cur & 0x80u8) == 0 {
-                if cur != prev {
-                    ir.push(mut acc, (k, prev, cur))
-                }
-                w.state[k] = cur | 0x80u8
-            }
-        }
-        for i in mark .. end {
-            let k = w.trail[i].0
-            w.state[k] = w.state[k] & 0x7fu8
-        }
-        w.heads[top].exit = take acc
-        w.heads[top].exits = true
-        return
-    }
-    let mut acc = replace(mut w.heads[top].exit, ir.empty_list())
-    for j in 0u64 .. list.len(acc) {
-        let (k, base_k, acc_k) = acc[j]
-        let cur = w.state[k]
-        acc[j] = (k, base_k, met(acc_k, cur))
-        w.state[k] = cur | 0x80u8
-    }
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        let cur = w.state[k]
-        if (cur & 0x80u8) == 0 {
-            let joined = met(prev, cur)
-            if joined != prev {
-                ir.push(mut acc, (k, prev, joined))
-            }
-            w.state[k] = cur | 0x80u8
-        }
-    }
-    for j in 0u64 .. list.len(acc) {
-        let k = acc[j].0
-        w.state[k] = w.state[k] & 0x7fu8
-    }
-    for i in mark .. end {
-        let k = w.trail[i].0
-        w.state[k] = w.state[k] & 0x7fu8
-    }
-    w.heads[top].exit = take acc
-}
-
 // `walk` for operand `b` of operator `e`, whose left operand `a` has been walked.
 fn walk_right(
     m: source.syntax.Module,
@@ -678,7 +447,7 @@ fn walk(
         || owning_type(m, c, c.types[at]) && scoped_part(m, c, e)) {
         return Error(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a scoped reader"))
     }
-    if !moving { note_joined(m, mut c, e) }
+    if !moving { note_joined(m, mut w, e) }
     let alive = match source.syntax.expr(m, e) {
         Name(token: n) => {
             if c.kind[at] == LOCAL {
@@ -759,8 +528,7 @@ fn walk(
                     held: from,
                     entry_mark: block_mark,
                     head_mark: block_mark,
-                    exit: ir.empty_list(),
-                    exits: false,
+                    exit: None,
                     moving: moving,
                     body: e,
                     label: lbl,
@@ -789,15 +557,16 @@ fn walk(
             ir.truncate(mut w.active, active)
             if lbl != source.syntax.NO_TOKEN {
                 if let Some(h) = ir.pop(mut w.heads) {
-                    let Head(head_mark: block_mark, exit: take exit, exits: exits, ..) = h
-                    if !exits {
-                        commit_branch(mut w, block_mark)
-                    } else if !through {
-                        rollback_branch(mut w, block_mark)
-                        apply_delta(mut w, exit)
-                        through = true
-                    } else {
-                        join_delta_with_current(mut w, block_mark, exit)
+                    let Head(head_mark: block_mark, exit: take exit, ..) = h
+                    match exit {
+                        None => commit_branch(mut w, block_mark),
+                        Some(exit) => if through {
+                            join_delta_with_current(mut w, block_mark, exit)
+                        } else {
+                            rollback_branch(mut w, block_mark)
+                            apply_delta(mut w, exit)
+                            through = true
+                        },
                     }
                 }
             }
@@ -916,7 +685,7 @@ fn walk(
             // A call that returns its value owned gives its parts to `take`, as a construction does.
             let owned = fresh_scoped(m, c, x) && !is_view_option(c, c.types[int.widen(x.index)]) && !borrowed(m, c, w, x)
             let mark = begin_branch(mut w)
-            let mut acc: List[(u64, u8, u8)] = ir.empty_list()
+            let mut acc = no_delta()
             let lasts = keeps_subject(m, t, r)
             let mut reached = false
             for i in low(r) .. high(r) {
@@ -989,8 +758,7 @@ fn walk(
                             return Error(refuse(m, t, "OWN-15", "a pattern cannot take through a view"))
                         }
                         touch(m, mut c, w, x)?
-                        set_state(mut w, k, MOVED)
-                        w.moves[k] = source.syntax.expr_span(m, x)
+                        take_slot(mut w, k, source.syntax.expr_span(m, x))
                         // A part the arm owns no longer reads the slot it came from.
                         let rows = replace(mut w.held, ir.empty_list())
                         for h in rows {
@@ -1024,7 +792,7 @@ fn walk(
                     rollback_to(mut w, mark)
                 }
             }
-            w.trail_depth -= 1
+            w.branches -= 1
             if reached {
                 apply_delta(mut w, acc)
             }
@@ -1121,7 +889,7 @@ fn repeated(
     b: source.syntax.ExprId,
     ends: bool,
     moving: bool,
-    entry: Option[u64],
+    entry: Option[Mark],
     floor: u64,
     label: u32,
 ) -> Result[bool, Refusal] {
@@ -1133,8 +901,7 @@ fn repeated(
         held: list.len(w.held),
         entry_mark: entry_mark,
         head_mark: head_mark,
-        exit: ir.empty_list(),
-        exits: false,
+        exit: None,
         moving: moving,
         body: b,
         label: label,
@@ -1147,21 +914,16 @@ fn repeated(
         rollback_branch(mut w, head_mark)
         return Ok(false)
     }
-    let Head(exit: take exit, exits: exits, ..) = h
-    rollback_branch(mut w, head_mark)
+    let Head(exit: take exit, ..) = h
     if ends {
-        if exits {
-            for (k, _, exit_k) in exit {
-                set_state(mut w, k, met(exit_k, w.state[k]))
-            }
-        }
-        Ok(true)
-    } else if exits {
-        apply_delta(mut w, exit)
-        Ok(true)
-    } else {
-        Ok(false)
+        rollback_to(mut w, head_mark)
+        join_delta_with_current(mut w, head_mark, option.unwrap_or(exit, no_delta()))
+        return Ok(true)
     }
+    rollback_branch(mut w, head_mark)
+    let Some(exit) = exit else { return Ok(false) }
+    apply_delta(mut w, exit)
+    Ok(true)
 }
 
 // Refuse the edge at token `t` back to loop `top`'s head when a slot declared
@@ -1171,25 +933,9 @@ fn repeats_at(m: source.syntax.Module, c: Ctx, mut w: Flow, top: u64, t: u32) ->
     recaptured(m, c, w, top, t)?
     let outer = w.heads[top].outer
     let mark = w.heads[top].entry_mark
-    let end = list.len(w.trail)
     let mut bad = outer
-    for i in mark .. end {
-        let (k, prev) = w.trail[i]
-        if k < outer {
-            let cur = w.state[k]
-            if (cur & 0x80u8) == 0 {
-                if cur != prev && k < bad {
-                    bad = k
-                }
-                w.state[k] = cur | 0x80u8
-            }
-        }
-    }
-    for i in mark .. end {
-        let k = w.trail[i].0
-        if k < outer {
-            w.state[k] = w.state[k] & 0x7fu8
-        }
+    for (k, entered, now) in track_changes(mut w.slots, mark.slots) {
+        if k < bad && !repeats_as(entered, now) { bad = k }
     }
     if bad < outer {
         let at = if t == source.syntax.NO_TOKEN { closing(m, w.heads[top].body) } else { t }
@@ -1249,16 +995,19 @@ fn closing(m: source.syntax.Module, b: source.syntax.ExprId) -> u32 {
 // Refuse a use at token `t` of owning slot `local` once it is moved.
 fn available(m: source.syntax.Module, w: Flow, local: u32, t: u32) -> Result[(), Refusal] {
     let k = int.widen(local) - w.base
-    if w.state[k] == LIVE { return Ok(()) }
-    let maybe = w.state[k] == MAYBE
-    // Nothing took a slot that has no value yet, so there is no move to show.
-    if w.state[k] == UNSET || maybe && w.moves[k].len == 0 {
-        let name = token_text(m, w.names[k])
-        let rest = if maybe { "` may not have a value here" } else { "` has no value yet" }
-        return Error(refuse(m, t, if maybe { "OWN-16" } else { "OWN-5" }, ir.cat3("`", name, rest)))
+    let (rule, rest) = match w.slots.now[k] {
+        Live => return Ok(()),
+        Unset => ("OWN-5", "` has no value yet"),
+        MaybeUnset => ("OWN-16", "` may not have a value here"),
+        Moved(_) => ("OWN-5", "` was moved"),
+        MaybeMoved(_) => ("OWN-16", "` may have been moved"),
     }
-    let message = ir.cat5("`", token_text(m, w.names[k]), "` ", if maybe { "may have been" } else { "was" }, " moved")
-    Error(refuse_moved(m, t, if maybe { "OWN-16" } else { "OWN-5" }, take message, Some(w.moves[k])))
+    let message = ir.cat3("`", token_text(m, w.names[k]), rest)
+    Error(match moved_from(w.slots.now[k]) {
+        Some(site) => refuse_moved(m, t, take rule, take message, Some(site)),
+        // Nothing took a slot that has no value yet, so there is no move to show.
+        None => refuse(m, t, take rule, take message),
+    })
 }
 
 // A use of slot `local` by name `e` at token `n`, which moves it when `moving`.
@@ -1291,8 +1040,7 @@ fn used(
         return Error(refuse(m, n, "OWN-8", "cannot move out of a view"))
     }
     if moving && w.owning[k] {
-        set_state(mut w, k, MOVED)
-        w.moves[k] = source.lex.span_of(source.syntax.token(m, n))
+        take_slot(mut w, k, source.lex.span_of(source.syntax.token(m, n)))
     }
     Ok(())
 }
@@ -1638,15 +1386,14 @@ fn explicit_mode(
         if borrowed_parameter(m, w, k) {
             return Error(refuse(m, n, "OWN-8", "cannot move out of a view"))
         }
-        if w.state[k] == LIVE {
+        if slot_live(w, k) {
             touch(m, mut c, w, e)?
         }
         if w.names[k] == source.syntax.NO_TOKEN {
             w.owning[k] = owning_type(m, c, c.types[at])
             w.names[k] = n
         }
-        set_state(mut w, k, MOVED)
-        w.moves[k] = source.lex.span_of(source.syntax.token(m, n))
+        take_slot(mut w, k, source.lex.span_of(source.syntax.token(m, n)))
     }
     Ok(())
 }
@@ -1683,7 +1430,7 @@ fn viewed_part(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
             }
             let local: u64 = int.widen(c.target[at])
             let k = local - w.base
-            if c.local_mut[local] {
+            if c.local_binding[local] == Mutable {
                 return false
             }
             w.param_parts[k]
@@ -1700,7 +1447,7 @@ fn match_borrow(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.E
     let Match(subject: x, arms: arms, token: t) = source.syntax.expr(m, e) else { return false }
     let at: u64 = int.widen(x.index)
     if c.kind[at] != LOCAL || !w.owning[int.widen(c.target[at]) - w.base]
-        || c.local_mut[int.widen(c.target[at])] || !spelled(m, t, "match") { return false }
+        || c.local_binding[int.widen(c.target[at])] == Mutable || !spelled(m, t, "match") { return false }
     for i in low(arms) .. high(arms) {
         let a = m.arms[i]
         let body: u64 = int.widen(a.body.index)
@@ -1734,13 +1481,13 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             let at: u64 = int.widen(v.index)
             let local = c.binds[s]
             if let Unset(..) = source.syntax.expr(m, v) {
-                unset_state(m, mut c, mut w, s)
+                unset_state(m, c, mut w, s)
                 return Ok(true)
             }
             // OWN-3: `let` copies a view, so a second name of one is the same view.
             let built = ty == None && bind_view_tuple(m, mut c, w, local, v)
             let of_views = built || names_view_tuple(m, c, w, v)
-            let copied_plain = local != NONE && c.local_mut[int.widen(local)]
+            let copied_plain = local != NONE && c.local_binding[int.widen(local)] == Mutable
                 && !c.local_view[int.widen(local)]
                 && types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(local)])
             if local != NONE && !copied_plain
@@ -1803,9 +1550,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             // Only propagate a second borrow through a stable local. A
             // temporary or a mutable base cannot serve as its anchor.
             if indexed {
-                w.param_parts[k] = !c.local_mut[int.widen(local)] && viewed_part(m, c, w, v)
+                w.param_parts[k] = c.local_binding[int.widen(local)] != Mutable && viewed_part(m, c, w, v)
                 if let Some(base) = root_local(m, c, v) {
-                    if freeze(m, mut c, v) && !c.local_mut[int.widen(base)] {
+                    if freeze(m, mut c, v) && c.local_binding[int.widen(base)] != Mutable {
                         w.indexed[k] = true
                     }
                 }
@@ -1815,7 +1562,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 Some(t) => if region_data(m, c.unit, t) { source.syntax.NO_TOKEN } else { t.anchor },
                 None => source.syntax.NO_TOKEN
             }
-            if !c.local_mut[int.widen(local)]
+            if c.local_binding[int.widen(local)] != Mutable
                 && !writer_type(c, c.local_ty[int.widen(local)])
                 && anchor == source.syntax.NO_TOKEN {
                 assign_holder(mut c, start, local, false)
@@ -1835,7 +1582,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             w.view_tuples[k] = of_views
             let named_view = match ty { Some(t) => direct_view(m, t), None => false }
             let static_view_val = static_value(m, c, w, v)
-            if !c.local_mut[int.widen(local)]
+            if c.local_binding[int.widen(local)] != Mutable
                 && (w.views[k] || named_view || c.local_view[int.widen(local)]
                     || keeps_view(c, c.local_ty[int.widen(local)]) || scoped_reader(m, c, c.local_ty[int.widen(local)]))
                 && static_view_val { ir.push(mut w.static_views, k) }
@@ -1853,7 +1600,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 ir.push(mut w.temp_views, k)
             }
             if !w.owning[k] || viewing(m, c, w, k) || scoped_reader(m, c, c.local_ty[int.widen(local)]) {
-                freeze_reads(m, mut c, w, k, initial, mark, if c.local_mut[int.widen(local)] { NONE } else { local })
+                freeze_reads(m, mut c, w, k, initial, mark, if c.local_binding[int.widen(local)] == Mutable { NONE } else { local })
             }
             if let Some(t) = ty && anchor != source.syntax.NO_TOKEN {
                 let end = if last == source.syntax.NO_TOKEN {
@@ -1885,7 +1632,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                             ),
                         )
                         if scoped_reader(m, c, c.local_ty[int.widen(local)])
-                            || c.local_mut[int.widen(local)]
+                            || c.local_binding[int.widen(local)] == Mutable
                                 && (keeps_view(c, c.local_ty[int.widen(local)]) || viewing(m, c, w, k)) {
                             let j = int.widen(root) - w.base
                             let turns = list.len(w.heads)
@@ -1922,16 +1669,16 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if !list.is_empty(w.anchored) && anchor == source.syntax.NO_TOKEN
                 && (scoped_reader(m, c, c.local_ty[int.widen(local)]) || viewing(m, c, w, k)) {
                 w.anchored[k] = anchored(m, c, w, v)
-            } else if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] && anchor == source.syntax.NO_TOKEN {
+            } else if list.len(w.anchored) > 0 && c.local_binding[int.widen(local)] != Mutable && anchor == source.syntax.NO_TOKEN {
                 let derived = (by_view || !types.plain(m, c.tys, c.field_ty, c.types[at]))
                     && anchored(m, c, w, v)
                 w.anchored[k] = derived
             }
             note_lent_parts(m, c, mut w, k, v, c.types[at], ir.empty_list())
-            if !list.is_empty(w.anchored) && !c.local_mut[int.widen(local)] {
+            if !list.is_empty(w.anchored) && c.local_binding[int.widen(local)] != Mutable {
                 note_parts(m, c, mut w, k, v, c.types[at], !by_view && types.plain(m, c.tys, c.field_ty, c.types[at]))
             }
-            if !w.owning[k] && c.local_mut[int.widen(local)]
+            if !w.owning[k] && c.local_binding[int.widen(local)] == Mutable
                 && !scoped_reader(m, c, c.local_ty[int.widen(local)])
                 && !keeps_view(c, c.local_ty[int.widen(local)])
                 && (w.views[k] || w.indexed[k]) {
@@ -1939,7 +1686,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             w.names[k] = n
             ir.push(mut w.active, local)
-            set_state(mut w, k, LIVE)
+            set_slot(mut w, k, Live)
             if k + 1 > w.next { w.next = k + 1 }
             Ok(true)
         }
@@ -1992,7 +1739,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     }
                     step_write(m, mut c, w, x)?
                     install_view(m, mut c, mut w, x, v, true)?
-                    set_state(mut w, rk, LIVE)
+                    set_slot(mut w, rk, Live)
                     return Ok(true)
                 }
             }
@@ -2015,7 +1762,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 install_view(m, mut c, mut w, x, v, whole)?
             }
             if whole {
-                set_state(mut w, int.widen(c.target[int.widen(x.index)]) - w.base, LIVE)
+                set_slot(mut w, int.widen(c.target[int.widen(x.index)]) - w.base, Live)
             }
             Ok(true)
         }
@@ -2195,7 +1942,7 @@ fn arm_bindings(
                     || mutable && n > 1 && spelled(m, n - 2, "take")
                 let lk = int.widen(local) - w.base
                 let lt = c.local_ty[int.widen(local)]
-                if mutable && !takes && (!c.local_mut[int.widen(local)]
+                if mutable && !takes && (c.local_binding[int.widen(local)] != Mutable
                     || !w.owning[lk] && !scoped_reader(m, c, lt) && !keeps_view(c, lt)
                         && (c.local_view[int.widen(local)] || w.views[lk] || w.indexed[lk])) {
                     return Error(refuse(m, n, "OWN-15", "a pattern cannot borrow a view mutably"))

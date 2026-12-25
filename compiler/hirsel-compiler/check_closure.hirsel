@@ -504,15 +504,15 @@ fn closure(
     // The body names outer locals only through the scope, so only the scope's locals
     // lose and regain their mutability; `local_ty` also holds every earlier function's.
     let mut outer: List[u32] = ir.empty_list()
-    let mut held: List[bool] = ir.empty_list()
+    let mut held: List[BindingKind] = ir.empty_list()
     for k in 0u64 .. mark {
         let local = c.scope.locals[k]
         ir.push(mut outer, local)
-        ir.push(mut held, c.local_mut[int.widen(local)])
+        ir.push(mut held, c.local_binding[int.widen(local)])
     }
     if owning || sc == source.syntax.PLAIN && expected == None {
         for local in outer {
-            c.local_mut[int.widen(local)] = false
+            c.local_binding[int.widen(local)] = Immutable
         }
     }
     let outer_result = c.result
@@ -543,7 +543,7 @@ fn closure(
     }
     let body = expr(m, mut c, b, result)
     for k in 0u64 .. mark {
-        c.local_mut[int.widen(outer[k])] = held[k]
+        c.local_binding[int.widen(outer[k])] = held[k]
     }
     c.result = outer_result
     c.view_result = outer_view
@@ -727,17 +727,17 @@ fn stored_callback(
     let at: u64 = int.widen(value.index)
     if c.kind[at] != CLOSURE { return Ok(()) }
     let holder = if w.let_value == record.index && w.let_bind != NONE { Some(w.let_bind) } else { None }
-    if let Some(id) = holder && !c.local_mut[int.widen(id)] { return Ok(()) }
+    if let Some(id) = holder && c.local_binding[int.widen(id)] != Mutable { return Ok(()) }
     if w.plain_call_arg == record.index { return Ok(()) }
     let literal = view c.lifted[int.widen(c.target[at])]
     for local in literal.captures {
         let k: u64 = int.widen(local)
-        if !c.local_mut[k] && types.callable_scope(c.tys, c.local_ty[k]) != None {
+        if c.local_binding[k] != Mutable && types.callable_scope(c.tys, c.local_ty[k]) != None {
             continue
         }
         let offset = k - w.base
         // Immutable plain inputs cannot acquire an outstanding mutable loan.
-        if holder != None && !c.local_mut[k] && types.plain(m, c.tys, c.field_ty, c.local_ty[k]) { continue }
+        if holder != None && c.local_binding[k] != Mutable && types.plain(m, c.tys, c.field_ty, c.local_ty[k]) { continue }
         if w.lent_record == record.index {
             if holds(literal.writes, local) && (offset >= int.widen(w.params.len)
                 || m.params[low(w.params) + offset].mode == source.syntax.MUT) {
@@ -1471,15 +1471,18 @@ fn closure_moves(
     let k: u64 = int.widen(c.target[at])
     let t = c.lifted[k].token
     let body = c.lifted[k].body
+    let joined = replace(mut w.joined, map.new())
     let mut inner = ir.dup(w)
+    w.joined = take joined
     inner.params = ps
     inner.sealed = body.index
     inner.first = int.widen(c.lifted[k].first) - w.base
     inner.next = inner.first + int.widen(ps.len)
     ir.clear(mut inner.anchored)
     ir.clear(mut inner.heads)
-    ir.clear(mut inner.trail)
-    inner.trail_depth = 0
+    ir.clear(mut inner.slots.trail)
+    ir.clear(mut inner.install_reach.trail)
+    inner.branches = 0
     ir.clear(mut inner.call_holds)
     ir.clear(mut inner.scalar_calls)
     ir.clear(mut inner.tried)
@@ -1500,7 +1503,7 @@ fn closure_moves(
                 return Error(refuse(m, t, "OWN-8", "cannot move out of a view"))
             }
             capture_write(m, mut c, w, local, source.syntax.ExprId(index: ir.narrow(at)), t)?
-            set_state(mut w, slot, MOVED)
+            take_slot(mut w, slot, source.lex.span_of(source.syntax.token(m, t)))
         }
         inner.owning[slot] = false
     }
@@ -1561,7 +1564,7 @@ pub fn hold_callbacks(m: source.syntax.Module, c: Ctx, mut w: Flow, local: u32, 
     if local == NONE { return }
     let k: u64 = int.widen(local)
     let kind = c.kind[int.widen(v.index)]
-    let holder = !c.local_mut[k] && (kind == RECORD || kind == VARIANT && scoped_reader(m, c, c.local_ty[k]))
+    let holder = c.local_binding[k] != Mutable && (kind == RECORD || kind == VARIANT && scoped_reader(m, c, c.local_ty[k]))
     if !holder && !types.scoped_callable(c.tys, c.local_ty[k]) { return }
     let mut lifts = callbacks_of(m, c, w, v)
     if list.is_empty(lifts) { return }
@@ -1572,7 +1575,7 @@ pub fn hold_callbacks(m: source.syntax.Module, c: Ctx, mut w: Flow, local: u32, 
                 if !callback_slot(c, c.types[int.widen(arg.index)]) { continue }
                 let x = match callback_payload(m, c, arg) { Some(p) => p, None => arg }
                 let i: u64 = int.widen(x.index)
-                if c.kind[i] == LOCAL && !c.local_mut[int.widen(c.target[i])] && ir.map_contains(w.callbacks, c.target[i]) {
+                if c.kind[i] == LOCAL && c.local_binding[int.widen(c.target[i])] != Mutable && ir.map_contains(w.callbacks, c.target[i]) {
                     note(mut w.callback_fields, x.index)
                 }
             }
@@ -1888,7 +1891,7 @@ fn captured_scoped_assign(
     let at: u64 = int.widen(x.index)
     if let Name(..) = source.syntax.expr(m, x) {
         if c.kind[at] == LOCAL {
-            set_state(mut w, slot, LIVE)
+            set_slot(mut w, slot, Live)
             return Ok(true)
         }
     }
@@ -2025,45 +2028,33 @@ fn literal_assign(
         for lift in lifts { note(mut all, lift) }
         ir.map_insert(mut w.callbacks, local, take all)
     }
-    set_state(mut w, int.widen(local) - w.base, LIVE)
+    set_slot(mut w, int.widen(local) - w.base, Live)
     Ok(true)
-}
-
-// `w.state` continues past the slots with one entry for each row of `w.installs`, so that
-// every join merges it too: whether the slot holds that literal, or any assigned one, on all
-// paths (`LIVE`), on some (`MAYBE`) or on none (`MOVED`, as is an entry not yet reached).
-fn installed(state: List[u8], k: u64) -> u8 {
-    if k < list.len(state) { state[k] } else { MOVED }
-}
-
-fn widen_state(mut state: List[u8], n: u64) {
-    while list.len(state) < n { ir.push(mut state, MOVED) }
 }
 
 // Literal `lift` replaces what callback slot `local` holds.
 fn install(mut w: Flow, local: u32, lift: u32) {
     for row in [(local, NONE), (local, lift)] {
-        if !list.contains(w.installs, row) { ir.push(mut w.installs, row) }
+        if list.contains(w.installs, row) { continue }
+        ir.push(mut w.installs, row)
+        track_fill(mut w.install_reach, 1, NoPath)
     }
-    let first = list.len(w.names)
-    widen_state(mut w.state, first + list.len(w.installs))
     for i in 0u64 .. list.len(w.installs) {
         if w.installs[i].0 == local {
-            set_state(mut w, first + i, if w.installs[i].1 == lift || w.installs[i].1 == NONE { LIVE } else { MOVED })
+            let held = w.installs[i].1 == lift || w.installs[i].1 == NONE
+            track_set(mut w.install_reach, i, if held { EveryPath } else { NoPath }, w.branches > 0)
         }
     }
 }
 
 // The union of reachable capture permissions per local and the last literal (OWN-21).
-fn descriptor(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, state: List[u8]) -> (List[(u32, source.borrow_contract.ParamAccess)], u32) {
-    let first = list.len(w.names)
+fn descriptor(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, reach: List[InstallReach]) -> (List[(u32, source.borrow_contract.ParamAccess)], u32) {
     let mut lifts: List[u32] = ir.empty_list()
     let mut initial = true
     for i in 0u64 .. list.len(w.installs) {
         let row = w.installs[i]
         if row.0 != local { continue }
-        let now = installed(state, first + i)
-        if row.1 == NONE { initial = now != LIVE } else if now != MOVED { ir.push(mut lifts, row.1) }
+        if row.1 == NONE { initial = reach[i] != EveryPath } else if reach[i] != NoPath { ir.push(mut lifts, row.1) }
     }
     if initial {
         if let Some(all) = map.get(w.callbacks, local) {
@@ -2092,17 +2083,6 @@ fn descriptor(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, state: List[
     (take places, last)
 }
 
-fn entry_state(w: Flow, mark: u64) -> List[u8] {
-    let mut s = ir.dup(w.state)
-    let mut i = list.len(w.trail)
-    while i > mark {
-        i -= 1
-        let (k, prev) = w.trail[i]
-        s[k] = prev
-    }
-    take s
-}
-
 // OWN-17: refuse the edge at token `t` back to loop `top`'s head when a callback bound before the
 // loop does not capture the places it captured there, each in the same mode.
 fn recaptured(m: source.syntax.Module, c: Ctx, w: Flow, top: u64, t: u32) -> Result[(), Refusal] {
@@ -2115,12 +2095,12 @@ fn recaptured(m: source.syntax.Module, c: Ctx, w: Flow, top: u64, t: u32) -> Res
         }
     }
     if !any { return Ok(()) }
-    let head_state = entry_state(w, w.heads[top].entry_mark)
+    let entered = track_at(w.install_reach, w.heads[top].entry_mark.reach)
     for row in w.installs {
         let k = int.widen(row.0) - w.base
         if row.1 != NONE || k >= w.heads[top].floor { continue }
-        let (now, lift) = descriptor(m, c, w, row.0, w.state)
-        let (head, _) = descriptor(m, c, w, row.0, head_state)
+        let (now, lift) = descriptor(m, c, w, row.0, w.install_reach.now)
+        let (head, _) = descriptor(m, c, w, row.0, entered)
         let mut same = list.len(now) == list.len(head)
         for place in now { same = same && list.contains(head, place) }
         if !same {
