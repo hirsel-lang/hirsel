@@ -14,17 +14,21 @@ type Writer {
     row_base: u32,
     synthetics: List[SyntheticRow],
     synthetic_ids: Map[SyntheticRow, u32],
-    values: Bytes,
-    slots: Bytes,
-    addresses: Bytes,
-    blocks: List[Bytes],
+    values: List[source.closed_ops.ValueType],
+    slots: List[source.closed_ops.SlotType],
+    addresses: List[source.closed_ops.AddrSpec],
+    blocks: List[source.closed_ops.TypedBlock],
+    // The blocks of a normal member, whose rows include forms that no typed body has.
+    forms: List[NormalBlock],
+    // Whether each block has its terminator.
+    sealed: List[bool],
+    // An instruction outside an open block, or a form that this kind of body cannot hold.
+    malformed: bool,
     registers: u32,
     places: u32,
     paths: u32,
     held: u64,
     here: u64,
-    count: u64,
-    instructions: u32,
     locals: List[u32],
     written: Map[u32, source.syntax.TypeId],
     outer: Map[u32, u32],
@@ -133,13 +137,6 @@ fn intern_row(mut w: Writer, row: RowRef) -> u32 {
     }
 }
 
-fn intern_opt_row(mut w: Writer, row: Option[RowRef]) -> u32 {
-    match row {
-        Some(r) => intern_row(mut w, r),
-        None => check.NONE,
-    }
-}
-
 fn resolve_row(w: Writer, id: u32) -> Option[RowRef] {
     if id < w.row_base {
         return Some(LayoutRow(id))
@@ -151,35 +148,35 @@ fn resolve_row(w: Writer, id: u32) -> Option[RowRef] {
     Some(Synthetic(w.synthetics[k]))
 }
 
-fn resolve_opt_row(w: Writer, id: u32) -> Result[Option[RowRef], String] {
-    if id == check.NONE {
-        return Ok(None)
-    }
-    let Some(row) = resolve_row(w, id) else {
-        return Error(normal_site_problem("resolve_opt_row", id))
-    }
-    Ok(Some(row))
+fn register(mut w: Writer, ty: u32) -> Result[u32, Issue] {
+    let held = value_type(mut w, ty)?
+    Ok(add_value(mut w, held))
 }
 
-fn register(mut w: Writer, ty: u32) -> Result[u32, Issue] {
+// How a word of type `ty` is held in a value or a place.
+fn value_type(mut w: Writer, ty: u32) -> Result[source.closed_ops.ValueType, Issue] {
     if let Some(row) = map.get(w.code_rows, ty) {
-        return Ok(pointer_ref(mut w, ir.dup(row)))
+        return Ok(source.closed_ops.PointerVal(intern_row(mut w, ir.dup(row))))
     }
+    Ok(source.closed_ops.ScalarVal(word_tag(w.reference, ty)?))
+}
+
+fn add_value(mut w: Writer, held: source.closed_ops.ValueType) -> u32 {
     let n = w.registers
     w.registers += 1
-    ir.put_bytes(mut w.values, [0u8, word_tag(w.reference, ty)?])
-    Ok(n)
+    ir.push(mut w.values, held)
+    return n
+}
+
+fn scalar_value(mut w: Writer, tag: u8) -> u32 {
+    return add_value(mut w, source.closed_ops.ScalarVal(tag))
 }
 
 // Hundreds of callers use the writers of a body. Each writer ends in `return`, which keeps it
 // a call: without that, every caller holds a copy of its body.
 fn pointer_ref(mut w: Writer, row: RowRef) -> u32 {
     let id = intern_row(mut w, row)
-    let n = w.registers
-    w.registers += 1
-    ir.put_byte(mut w.values, 1u8)
-    index_word(mut w.values, id, w.compact)
-    return n
+    return add_value(mut w, source.closed_ops.PointerVal(id))
 }
 
 fn pointer(mut w: Writer, row: u32) -> u32 {
@@ -187,37 +184,50 @@ fn pointer(mut w: Writer, row: u32) -> u32 {
 }
 
 fn block(mut w: Writer) -> u32 {
-    let id: u32 = ir.narrow(list.len(w.blocks))
-    ir.push(mut w.blocks, ir.empty_list())
+    let id: u32 = ir.narrow(list.len(w.sealed))
+    ir.push(mut w.sealed, false)
     ir.push(mut w.inst_sites, ir.empty_list())
     ir.push(mut w.term_sites, check.NONE)
-    if w.compact {
+    if w.normal {
+        ir.push(mut w.forms, empty_form())
+    } else if w.compact {
+        ir.push(mut w.core.blocks, ir.empty_list())
         ir.push(mut w.core.terms, ir.empty_list())
         ir.push(mut w.core.params, (0u32, 0u32))
         ir.push(mut w.core.counts, 0u32)
+    } else {
+        ir.push(
+            mut w.blocks,
+            source.closed_ops.TypedBlock(
+                params: ir.empty_list(),
+                insts: ir.empty_list(),
+                term: source.closed_ops.Unreachable,
+            ),
+        )
     }
     id
 }
 
 fn start(mut w: Writer, id: u32, params: u32) {
+    let mut values: List[u32] = ir.empty_list()
+    for k in 0u32 .. params {
+        ir.push(mut values, k)
+    }
+    start_with(mut w, id, take values)
+    return
+}
+
+fn start_with(mut w: Writer, id: u32, take params: List[u32]) {
     w.terminated = false
     w.here = int.widen(id)
-    if w.compact {
-        w.instructions = 0
-        let mut values: List[u32] = ir.empty_list()
-        for k in 0u32 .. params {
-            ir.push(mut values, k)
-        }
-        core_params(mut w, values)
-        return
+    if w.normal {
+        form_params(mut w.forms[w.here], params)
+    } else if w.compact {
+        core_params(mut w, params)
+    } else {
+        w.blocks[w.here].params = take params
     }
-    ir.put_word_le(mut w.blocks[w.here], params)
-    for k in 0u32 .. params {
-        ir.put_word_le(mut w.blocks[w.here], k)
-    }
-    w.count = list.len(w.blocks[w.here])
-    ir.put_word_le(mut w.blocks[w.here], 0u32)
-    w.instructions = 0
+    return
 }
 
 // What follows an operand that never gives a value goes to a block no edge
@@ -229,12 +239,77 @@ fn leave_ended(mut w: Writer) {
     }
 }
 
-fn op(mut w: Writer, code: u8) {
+// Open the next instruction of the current block.
+fn opened(mut w: Writer) {
     leave_ended(mut w)
-    w.instructions += 1
-    ir.push(mut w.blocks[w.here], code)
+    if w.terminated {
+        w.malformed = true
+    }
     ir.push(mut w.inst_sites[w.here], w.site)
     return
+}
+
+fn emit_inst(mut w: Writer, take inst: source.closed_ops.Inst) {
+    opened(mut w)
+    if w.normal {
+        normal_inst(mut w, inst)
+    } else if w.compact {
+        core_inst(mut w, inst)
+    } else {
+        ir.push(mut w.blocks[w.here].insts, take inst)
+    }
+    return
+}
+
+fn emit_term(mut w: Writer, take term: source.closed_ops.Term) {
+    leave_ended(mut w)
+    if w.terminated || w.sealed[w.here] {
+        w.malformed = true
+    }
+    w.terminated = true
+    w.sealed[w.here] = true
+    w.term_sites[w.here] = w.site
+    if w.normal {
+        normal_term(mut w, term)
+    } else if w.compact {
+        core_term(mut w, term)
+    } else {
+        w.blocks[w.here].term = take term
+    }
+    return
+}
+
+fn edge_to(target: u32) -> source.closed_ops.Edge {
+    source.closed_ops.Edge(target: target, args: ir.empty_list())
+}
+
+fn edge_with(target: u32, take values: List[u32]) -> source.closed_ops.Edge {
+    source.closed_ops.Edge(target: target, args: take values)
+}
+
+fn jump(mut w: Writer, target: u32) {
+    emit_term(mut w, source.closed_ops.Jump(edge_to(target)))
+    return
+}
+
+fn jump_with(mut w: Writer, target: u32, take values: List[u32]) {
+    emit_term(mut w, source.closed_ops.Jump(edge_with(target, take values)))
+    return
+}
+
+// Fail with `cause`, by way of the cleanup that is due here.
+fn raise(mut w: Writer, cause: source.closed_ops.RaiseCause) {
+    let fail = failure(mut w)
+    emit_term(mut w, source.closed_ops.Raise(cause, fail))
+    return
+}
+
+fn value_arg(id: u32) -> source.closed_ops.CallArg {
+    source.closed_ops.CallArg(is_place: false, id: id)
+}
+
+fn place_arg(id: u32) -> source.closed_ops.CallArg {
+    source.closed_ops.CallArg(is_place: true, id: id)
 }
 
 // Source calls pay after evaluating the arguments, unless the body's own rows pay for them.
@@ -248,9 +323,8 @@ fn step(mut w: Writer) {
 // How the next steps of a constant's run count.
 fn count(mut w: Writer, kind: u8) {
     if w.reference {
-        op(mut w, source.closed_ops.OP_COUNT)
-        byte(mut w, kind)
-        failure_edge(mut w)
+        let fail = failure(mut w)
+        emit_inst(mut w, source.closed_ops.Count(kind, fail))
     }
     return
 }
@@ -299,39 +373,20 @@ fn end_since(c: check.Checked, mut w: Writer, from: Floor, kept: u32, key: u32) 
             ir.push(mut addresses, at)
         }
     }
-    let registers = w.registers
-    let places = w.places
-    let paths = w.paths
-    op(mut w, source.closed_ops.OP_ENDED)
-    for (low, high) in [(from.registers, registers), (from.places, places), (from.paths, paths)] {
-        id(mut w, low)
-        id(mut w, high)
-    }
-    kept_ids(mut w, values)
-    kept_ids(mut w, addresses)
-}
-
-fn kept_ids(mut w: Writer, ids: List[u32]) {
-    id(mut w, ir.narrow(list.len(ids)))
-    for at in ids {
-        id(mut w, at)
-    }
+    let ended = source.closed_ops.ScopeEnd(
+        values: (from.registers, w.registers),
+        slots: (from.places, w.places),
+        addresses: (from.paths, w.paths),
+        kept_values: take values,
+        kept_addresses: take addresses,
+    )
+    emit_inst(mut w, source.closed_ops.Ended(take ended))
 }
 
 // Note that the owner in the slot at pointer `value` moved out, or that another is `live` there.
 fn moved_slot(mut w: Writer, value: u32, size: u64, live: bool) {
     if w.reference && !w.terminated {
-        op(mut w, source.closed_ops.OP_MOVED)
-        id(mut w, value)
-        operand_bits(mut w, size)
-        byte(
-            mut w,
-            if live {
-                1
-            } else {
-                0
-            },
-        )
+        emit_inst(mut w, source.closed_ops.Moved(value, size, live))
     }
 }
 
@@ -344,105 +399,54 @@ fn own_step(mut w: Writer) {
 }
 
 fn pay_step(mut w: Writer) {
-    op(mut w, 37)
-    failure_edge(mut w)
+    let fail = failure(mut w)
+    emit_inst(mut w, source.closed_ops.Step(fail))
     return
 }
 
-fn end(mut w: Writer, code: u8) {
-    leave_ended(mut w)
-    w.terminated = true
-    w.term_sites[w.here] = w.site
-    if w.compact {
-        w.core.counts[w.here] = w.instructions
-        ir.push(mut w.core.terms[w.here], code - 64)
-        return
-    }
-    ir.set_word_le(mut w.blocks[w.here], w.count, w.instructions)
-    ir.push(mut w.blocks[w.here], code)
-    return
-}
-
-fn byte(mut w: Writer, b: u8) {
-    if w.compact && w.terminated {
-        ir.push(mut w.core.terms[w.here], b)
-    } else {
-        ir.push(mut w.blocks[w.here], b)
-    }
-    return
-}
-
-fn id(mut w: Writer, n: u32) {
-    if w.compact && w.terminated {
-        compact_index(mut w.core.terms[w.here], n)
-    } else {
-        index_word(mut w.blocks[w.here], n, w.compact)
-    }
-    return
-}
-
-fn edge(mut w: Writer, target: u32) {
-    if w.compact {
-        let n = core_edge(mut w, target, ir.empty_list())
-        id(mut w, n)
-        return
-    }
-    id(mut w, target)
-    id(mut w, 0)
-}
-
-// The register type of a value stored at a place.
-fn put_address_value_type(mut w: Writer, ty: u32) -> Result[(), Issue] {
-    if let Some(row) = map.get(w.code_rows, ty) {
-        let id = intern_row(mut w, ir.dup(row))
-        ir.put_bytes2(mut w.addresses, 0u8, 1)
-        ir.put_word_le(mut w.addresses, id)
-        return Ok(())
-    }
-    ir.put_bytes3(mut w.addresses, 0u8, 0, word_tag(w.reference, ty)?)
-    Ok(())
-}
-
-fn put_slot_value_type(mut w: Writer, ty: u32) -> Result[(), Issue] {
-    if let Some(row) = map.get(w.code_rows, ty) {
-        let id = intern_row(mut w, ir.dup(row))
-        ir.put_bytes2(mut w.slots, 0u8, 1)
-        ir.put_word_le(mut w.slots, id)
-        return Ok(())
-    }
-    ir.put_bytes3(mut w.slots, 0u8, 0, word_tag(w.reference, ty)?)
-    Ok(())
-}
-
-fn path(mut w: Writer, base: u8, root: u32, field: Option[u8]) -> u32 {
+fn add_address(
+    mut w: Writer,
+    base: u8,
+    root: u32,
+    take steps: List[source.closed_ops.AddrStep],
+    ty: source.closed_ops.SlotType,
+) -> u32 {
     let dst = w.paths
     w.paths += 1
-    if w.compact {
-        if let Some(k) = field {
-            core_address(mut w, base, root, 1)
-            ir.put_bytes2(mut w.core.steps, 6u8, k)
-        } else {
-            core_address(mut w, base, root, 0)
-        }
-    } else {
-        ir.put_byte(mut w.addresses, base)
-        ir.put_word_le(mut w.addresses, root)
-        if let Some(k) = field {
-            ir.put_word_le(mut w.addresses, 1u32)
-            ir.put_bytes2(mut w.addresses, 6u8, k)
-        } else {
-            ir.put_word_le(mut w.addresses, 0u32)
-        }
-    }
-    op(mut w, 11)
-    id(mut w, dst)
-    byte(mut w, 0)
-    dst
+    ir.push(
+        mut w.addresses,
+        source.closed_ops.AddrSpec(base_kind: base, base_id: root, steps: take steps, ty: ty),
+    )
+    return dst
+}
+
+fn locate(
+    mut w: Writer,
+    base: u8,
+    root: u32,
+    take steps: List[source.closed_ops.AddrStep],
+    ty: source.closed_ops.SlotType,
+) -> u32 {
+    let dst = add_address(mut w, base, root, take steps, ty)
+    emit_inst(mut w, source.closed_ops.Locate(dst, None))
+    return dst
+}
+
+fn scalar_slot(tag: u8) -> source.closed_ops.SlotType {
+    source.closed_ops.ValueSlot(source.closed_ops.ScalarVal(tag))
+}
+
+fn pointer_slot(row: u32) -> source.closed_ops.SlotType {
+    source.closed_ops.ValueSlot(source.closed_ops.PointerVal(row))
+}
+
+fn value_slot(mut w: Writer, ty: u32) -> Result[source.closed_ops.SlotType, Issue] {
+    Ok(source.closed_ops.ValueSlot(value_type(mut w, ty)?))
 }
 
 fn declared_place_ref(mut w: Writer, base: u8, root: u32, row: RowRef) -> u32 {
-    let dst = path(mut w, base, root, None)
     let id = intern_row(mut w, row)
+    let dst = locate(mut w, base, root, ir.empty_list(), source.closed_ops.LayoutSlot(id))
     if w.compact || w.normal {
         bind_row(mut w.core.address_rows, dst, id)
     }
@@ -459,16 +463,6 @@ fn declared_place_ref(mut w: Writer, base: u8, root: u32, row: RowRef) -> u32 {
             ir.map_insert(mut w.homes, dst, own)
         }
     }
-    ir.put_byte(mut w.addresses, 1u8)
-    index_word(
-        mut w.addresses,
-        if w.compact {
-            w.core.shapes[int.widen(id)]
-        } else {
-            id
-        },
-        w.compact,
-    )
     dst
 }
 
@@ -477,28 +471,26 @@ fn declared_place(mut w: Writer, base: u8, root: u32, row: u32) -> u32 {
 }
 
 fn place(mut w: Writer, base: u8, root: u32, field: Option[u8], ty: u32) -> Result[u32, Issue] {
-    let dst = path(mut w, base, root, field)
-    put_address_value_type(mut w, ty)?
-    Ok(dst)
+    let mut steps: List[source.closed_ops.AddrStep] = ir.empty_list()
+    if let Some(k) = field {
+        ir.push(mut steps, source.closed_ops.HeaderStep(k))
+    }
+    let held = value_slot(mut w, ty)?
+    Ok(locate(mut w, base, root, take steps, held))
+}
+
+fn add_slot(mut w: Writer, ty: source.closed_ops.SlotType, size: u64) -> u32 {
+    let n = w.places
+    w.places += 1
+    w.held += size
+    ir.push(mut w.slots, ty)
+    emit_inst(mut w, source.closed_ops.SlotLive(n))
+    return n
 }
 
 fn declared_slot_ref(mut w: Writer, row: RowRef, size: u64) -> u32 {
     let raw = intern_row(mut w, row)
-    let n = w.places
-    w.places += 1
-    ir.put_byte(mut w.slots, 1u8)
-    index_word(
-        mut w.slots,
-        if w.compact {
-            w.core.shapes[int.widen(raw)]
-        } else {
-            raw
-        },
-        w.compact,
-    )
-    w.held += size
-    op(mut w, 14)
-    id(mut w, n)
+    let n = add_slot(mut w, source.closed_ops.LayoutSlot(raw), size)
     declared_place_ref(mut w, 0, n, row)
 }
 
@@ -507,10 +499,8 @@ fn declared_slot(mut w: Writer, row: u32, size: u64) -> u32 {
 }
 
 fn slot(mut w: Writer, ty: u32) -> Result[u32, Issue] {
-    let n = w.places
-    w.places += 1
-    put_slot_value_type(mut w, ty)?
-    w.held += if option.is_some(map.get(w.code_rows, ty)) {
+    let held = value_slot(mut w, ty)?
+    let size = if option.is_some(map.get(w.code_rows, ty)) {
         8u64
     } else if ty == types.BOOL {
         1u64
@@ -521,24 +511,18 @@ fn slot(mut w: Writer, ty: u32) -> Result[u32, Issue] {
     } else {
         types.width(ty) / 8
     }
-    op(mut w, 14)
-    id(mut w, n)
+    let n = add_slot(mut w, held, size)
     place(mut w, 0, n, None, ty)
 }
 
 fn read(mut w: Writer, at: u32, ty: u32) -> Result[u32, Issue] {
     let dst = register(mut w, ty)?
-    op(mut w, 12)
-    id(mut w, dst)
-    id(mut w, at)
-    byte(mut w, 0)
+    emit_inst(mut w, source.closed_ops.Load(dst, at, 0))
     Ok(dst)
 }
 
 fn write(mut w: Writer, at: u32, value: u32) {
-    op(mut w, 13)
-    id(mut w, at)
-    id(mut w, value)
+    emit_inst(mut w, source.closed_ops.Store(at, value))
     return
 }
 
@@ -557,13 +541,14 @@ fn writer(base: u32, row_base: u32) -> Writer {
         slots: ir.empty_list(),
         addresses: ir.empty_list(),
         blocks: ir.empty_list(),
+        forms: ir.empty_list(),
+        sealed: ir.empty_list(),
+        malformed: false,
         registers: 0,
         places: 0,
         paths: 0,
         held: 0,
         here: 0,
-        count: 0,
-        instructions: 0,
         locals: ir.empty_list(),
         written: map.new(),
         outer: map.new(),
@@ -636,12 +621,8 @@ fn clear_move_flag(mut w: Writer, key: u32) {
         None => return,
     }
     ir.push(mut w.ended, key)
-    let zero = w.registers
-    w.registers += 1
-    ir.put_bytes2(mut w.values, 0u8, 0u8)
-    op(mut w, 0)
-    id(mut w, zero)
-    operand_bits(mut w, 0u64)
+    let zero = scalar_value(mut w, 0)
+    emit_inst(mut w, source.closed_ops.Const(zero, 0u64))
     write(mut w, at, zero)
 }
 
@@ -769,7 +750,7 @@ fn body_at(
     lifted: Option[u32],
 ) -> Result[Bytes, Issue] {
     let w = lower_body(m, c, ids, body, base, sig, number, lifted, false, false)?
-    finish(w, number)
+    finish(take w, number)
 }
 
 fn lower_body(
@@ -909,15 +890,11 @@ fn lower_body(
         }
     }
     if w.source_steps && !unchecked {
-        op(
-            mut w,
-            if normal {
-                49u8
-            } else {
-                50u8
-            },
-        )
-        byte(mut w, 0)
+        if normal {
+            emit_form(mut w, ir.empty_list(), [Octet(source.closed_ops.OP_INVARIANT), Octet(0)])
+        } else {
+            emit_inst(mut w, source.closed_ops.Point(None))
+        }
     }
     if let Some(layout) = declared(c, ids, sig.result) {
         let dst = if let Some(vr) = view_result_for_member(ids, w.function) {
@@ -1082,9 +1059,7 @@ fn prepared_call_at(
 ) -> Result[u32, Issue] {
     let env = if kind == 1 {
         let null = pointer(mut w, ENV)
-        op(mut w, 0)
-        id(mut w, null)
-        operand_bits(mut w, 0u64)
+        emit_inst(mut w, source.closed_ops.Const(null, 0u64))
         null
     } else {
         check.NONE
@@ -1106,8 +1081,8 @@ fn prepared_call_at(
         if kind != 0 {
             count(mut w, source.closed_ops.COUNT_OWN)
         }
-        op(mut w, 37)
-        failure_edge(mut w)
+        let fail = failure(mut w)
+        emit_inst(mut w, source.closed_ops.Step(fail))
     }
     if w.normal {
         hand_over(mut w)
@@ -1176,8 +1151,7 @@ fn emit_call_at(
     if kind == RUNNER_CALL {
         return emit_runner_call(c, ids, mut w, callee, sig, values, output)
     }
-    let mut operands: Bytes = ir.empty_list()
-    let mut n = 0u32
+    let mut operands: List[source.closed_ops.CallArg] = ir.empty_list()
     let destination = declared(c, ids, sig.result)
     let ty = carried(ids, sig.result, source.syntax.PLAIN)
     let mut result = output
@@ -1204,15 +1178,11 @@ fn emit_call_at(
             result = declared_slot(mut w, layout.row, layout.size)
         }
         if ty == sig.result {
-            ir.push(mut operands, 1u8)
-            index_word(mut operands, result, w.compact)
-            n += 1
+            ir.push(mut operands, place_arg(result))
         }
     }
     if env != check.NONE {
-        ir.push(mut operands, 0u8)
-        index_word(mut operands, env, w.compact)
-        n += 1
+        ir.push(mut operands, value_arg(env))
     }
     for k in 0u64 .. list.len(sig.params) {
         let t = sig.params[k]
@@ -1242,13 +1212,11 @@ fn emit_call_at(
             }
             let word = carried(ids, t, sig.modes[k])
             if word == t {
-                ir.push(mut operands, 1u8)
-                index_word(mut operands, addr, w.compact)
+                ir.push(mut operands, place_arg(addr))
             } else {
                 let at = place(mut w, 2, addr, None, word)?
                 let value = read(mut w, at, word)?
-                ir.push(mut operands, 0u8)
-                index_word(mut operands, value, w.compact)
+                ir.push(mut operands, value_arg(value))
             }
         } else if sig.modes[k] == source.syntax.MUT {
             let addr = match direct_place {
@@ -1258,26 +1226,18 @@ fn emit_call_at(
                     None => place(mut w, 1, v, None, t)?,
                 },
             }
-            ir.push(mut operands, 1u8)
-            index_word(mut operands, addr, w.compact)
+            ir.push(mut operands, place_arg(addr))
         } else {
-            ir.push(mut operands, 0u8)
-            index_word(mut operands, v, w.compact)
+            ir.push(mut operands, value_arg(v))
         }
-        n += 1
     }
     let returned = invoke(
         c,
         mut w,
         kind,
         callee,
-        if w.compact {
-            ids.compact_signatures[int.widen(signature)]
-        } else {
-            signature
-        },
-        n,
-        operands,
+        signature_id(w, ids, signature),
+        take operands,
         ty,
         ty == sig.result && option.is_some(destination),
     )?
@@ -1306,58 +1266,52 @@ fn emit_call_at(
     Ok(returned)
 }
 
+// The number a call names its signature by.
+fn signature_id(w: Writer, ids: Indices, signature: u32) -> u32 {
+    if w.compact {
+        ids.compact_signatures[int.widen(signature)]
+    } else {
+        signature
+    }
+}
+
 fn invoke(
     c: check.Checked,
     mut w: Writer,
     kind: u8,
     callee: u32,
     signature: u32,
-    n: u32,
-    operands: Bytes,
+    take operands: List[source.closed_ops.CallArg],
     ty: u32,
     dest: bool,
 ) -> Result[u32, Issue] {
-    if w.compact {
-        if kind != 0 {
-            return Error(Unbound(callee))
-        }
-        let mut target: Bytes = [0u8]
-        compact_index(mut target, callee)
-        let mut results: List[u32] = ir.empty_list()
-        let mut value = check.NONE
-        if !dest && !empty_type(ty) {
-            value = value_register(c, mut w, ty)?
-            ir.push(mut results, value)
-        }
-        core_call(mut w, target, signature, n, operands, results, true)
-        if ty == types.NEVER {
-            end(mut w, 68)
-        }
-        return Ok(value)
+    if w.compact && kind != 0 {
+        return Error(Unbound(callee))
     }
-    op(mut w, 17)
-    byte(mut w, kind)
+    let mut results: List[u32] = ir.empty_list()
+    let mut result = check.NONE
+    if !dest && !empty_type(ty) {
+        result = value_register(c, mut w, ty)?
+        ir.push(mut results, result)
+    }
+    let fail = failure(mut w)
     if kind == INTRINSIC_CALL {
         let name = ir.dup(w.intrinsics[int.widen(callee)])
-        id(mut w, ir.narrow(list.len(name)))
-        ir.extend(mut w.blocks[w.here], name)
+        emit_intrinsic(mut w, name, operands, results, fail)
     } else {
-        id(mut w, callee)
-        id(mut w, signature)
+        let target = match kind {
+            0 => source.closed_ops.DirectCall(callee),
+            1 => source.closed_ops.IndirectCall(callee),
+            2 => source.closed_ops.ClosureCall(callee),
+            _ => return Error(Unbound(callee)),
+        }
+        emit_inst(
+            mut w,
+            source.closed_ops.Call(take target, signature, take operands, take results, fail),
+        )
     }
-    let mut result = check.NONE
-    id(mut w, n)
-    ir.extend(mut w.blocks[w.here], operands)
-    if dest || empty_type(ty) {
-        id(mut w, 0)
-    } else {
-        result = value_register(c, mut w, ty)?
-        id(mut w, 1)
-        id(mut w, result)
-    }
-    failure_edge(mut w)
     if ty == types.NEVER {
-        end(mut w, 68)
+        emit_term(mut w, source.closed_ops.Unreachable)
     }
     Ok(result)
 }
@@ -1473,11 +1427,10 @@ fn payload_to(
         if let Some(layout) = declared(c, ids, t) {
             if !points_at(w, value, output) {
                 let src = declared_place(mut w, 1, value, layout.row)
-                op(mut w, 24)
-                id(mut w, output)
-                id(mut w, src)
-                byte(mut w, 0)
-                byte(mut w, 2)
+                emit_inst(
+                    mut w,
+                    source.closed_ops.Copy(output, src, source.closed_ops.CopyWhole, 2, false),
+                )
             }
             return Ok(address_of(mut w, output, layout.row))
         }
@@ -1555,9 +1508,7 @@ fn expression_value(
             } else {
                 output
             }
-            op(mut w, 52)
-            id(mut w, at)
-            byte(mut w, 0)
+            emit_inst(mut w, source.closed_ops.CarrierInit(at, source.closed_ops.CarrierEmpty))
             Ok(address_of(mut w, at, ids.text))
         },
         Call(
@@ -1646,11 +1597,7 @@ fn expression_value(
         ) if operator == source.syntax.INVERT && types.is_integer(t) => {
             let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
-            op(mut w, 4)
-            id(mut w, dst)
-            byte(mut w, 2)
-            id(mut w, input)
-            byte(mut w, 0)
+            emit_inst(mut w, source.closed_ops.Unary(dst, 2, input, None))
             Ok(dst)
         },
         Unary(
@@ -1661,15 +1608,12 @@ fn expression_value(
             && (types.is_integer(t) || !w.compact && (t == types.F32 || t == types.F64)) => {
             let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
-            op(mut w, 4)
-            id(mut w, dst)
-            byte(mut w, 0)
-            id(mut w, input)
-            if types.is_integer(t) {
-                failure_edge(mut w)
+            let fail = if types.is_integer(t) {
+                failure(mut w)
             } else {
-                byte(mut w, 0)
+                None
             }
+            emit_inst(mut w, source.closed_ops.Unary(dst, 0, input, fail))
             Ok(dst)
         },
         Loop(body: b, limit: lim, ..) if t == types.NEVER || t == types.UNIT => {
@@ -1751,6 +1695,7 @@ fn expression_value(
             } else {
                 output
             }
+            reserve_elements(mut w, n)
             for k in check.low(items) .. check.high(items) {
                 let v = expression(m, c, ids, mut w, m.args[k].value)?
                 if w.terminated {
@@ -1885,10 +1830,10 @@ fn expression_value(
                 output
             }
             ir.map_insert(mut w.homes, dst, false)
-            op(mut w, 52)
-            id(mut w, dst)
-            byte(mut w, 11)
-            id(mut w, base)
+            emit_inst(
+                mut w,
+                source.closed_ops.CarrierInit(dst, source.closed_ops.CarrierInlineText(base)),
+            )
             Ok(address_of(mut w, dst, 0))
         },
         Literal(..) if t == types.STRING => static_value(ids, mut w, x),
@@ -1903,11 +1848,7 @@ fn expression_value(
         Unary(op: operator, operand: v, ..) if operator == source.syntax.NOT && t == types.BOOL => {
             let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
-            op(mut w, 4)
-            id(mut w, dst)
-            byte(mut w, 1)
-            id(mut w, input)
-            byte(mut w, 0)
+            emit_inst(mut w, source.closed_ops.Unary(dst, 1, input, None))
             Ok(dst)
         },
         Call(args: args, ..) if c.kind[i] == check.CODE_CALLABLE => {
@@ -1970,14 +1911,8 @@ fn expression_value(
         },
         Call(..) if w.normal && c.kind[i] == check.UNIQUE_NEW => {
             // DestId: no arguments, one u64 identity from the Program runtime.
-            op(mut w, 17)
-            byte(mut w, 4)
-            byte(mut w, 14)
-            id(mut w, 0)
-            id(mut w, 1)
             let r = register(mut w, types.U64)?
-            id(mut w, r)
-            byte(mut w, 0)
+            normal_runtime(mut w, 14, ir.empty_list(), [r], None)
             Ok(r)
         },
         Call(callee: f, args: args, ..) if c.kind[i] == check.LIBRARY_CALL => {
@@ -2030,12 +1965,8 @@ fn expression_value(
             }
             if w.normal && args.len == 0 && t == types.UNIT && is_cancel_check(m, f) {
                 metered_step(mut w)
-                op(mut w, 17)
-                byte(mut w, 4)
-                byte(mut w, 3)
-                id(mut w, 0)
-                id(mut w, 0)
-                failure_edge(mut w)
+                let fail = failure(mut w)
+                normal_runtime(mut w, 3, ir.empty_list(), ir.empty_list(), fail)
                 return Ok(check.NONE)
             }
             let types.StaticFnOf(ft) = c.tys[int.widen(t)] else {
@@ -2100,8 +2031,8 @@ fn expression_value(
                 if !tracked {
                     ir.push(mut w.owned_text, text)
                 }
-                op(mut w, 37)
-                failure_edge(mut w)
+                let fail = failure(mut w)
+                emit_inst(mut w, source.closed_ops.Step(fail))
                 if !tracked {
                     let _ = ir.pop(mut w.owned_text)
                 }
@@ -2110,10 +2041,7 @@ fn expression_value(
                 clear_move_flag(mut w, key)
             }
             let place = declared_place(mut w, 1, text, ids.text)
-            end(mut w, 69)
-            byte(mut w, 2)
-            id(mut w, place)
-            failure_edge(mut w)
+            raise(mut w, source.closed_ops.RaiseAssert(place))
             Ok(check.NONE)
         },
         Field(base: b, ..) if c.kind[i] == check.FIELD || c.kind[i] == check.VIEW_FIELD => {

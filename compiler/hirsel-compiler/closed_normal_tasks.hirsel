@@ -235,50 +235,25 @@ fn scalar_shapes(
     Ok(())
 }
 
-fn task_header(
+fn emit_task_call(
     mut w: Writer,
     op_code: u8,
     x: Option[RowRef],
     r: Option[RowRef],
     callback: Option[RowRef],
-    args: List[(u8, u32)],
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
 ) {
-    let ix = intern_opt_row(mut w, x)
-    let ir_row = intern_opt_row(mut w, r)
-    let ic = intern_opt_row(mut w, callback)
-    op(mut w, 17)
-    byte(mut w, 6)
-    byte(mut w, op_code)
-    id(mut w, ix)
-    id(mut w, ir_row)
-    id(mut w, ic)
-    id(mut w, ir.narrow(list.len(args)))
-    for (mode, arg) in args {
-        byte(mut w, mode)
-        id(mut w, arg)
+    match task_callee(op_code, x, r, callback) {
+        Ok(take callee) => emit_call_form(mut w, take callee, args, results, fail),
+        Error(take problem) => refuse_form(mut w, take problem),
     }
 }
 
-fn task_outputs(mut w: Writer, a: u32, b: u32) {
-    id(mut w, 2)
-    id(mut w, a)
-    id(mut w, b)
-    failure_edge(mut w)
-}
-
 fn task_address(mut w: Writer, kind: u8, root: u32, index: u32, ty: u32) -> Result[u32, Issue] {
-    let dst = w.paths
-    w.paths += 1
-    ir.put_byte(mut w.addresses, kind)
-    ir.put_word_le(mut w.addresses, root)
-    ir.put_word_le(mut w.addresses, 1u32)
-    ir.put_byte(mut w.addresses, 1u8)
-    ir.put_word_le(mut w.addresses, index)
-    ir.put_bytes3(mut w.addresses, 0u8, 0, tag(ty)?)
-    op(mut w, 11)
-    id(mut w, dst)
-    byte(mut w, 0)
-    Ok(dst)
+    let held = scalar_slot(tag(ty)?)
+    Ok(locate(mut w, kind, root, [source.closed_ops.FieldStep(index)], held))
 }
 
 fn task_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
@@ -434,9 +409,11 @@ fn task_spawn(
         }
         home
     }
-    let mut inputs: List[(u8, u32)] = [(0u8, tasks), (1u8, from), (0u8, function), (0u8, budget)]
+    let mut inputs: List[
+        source.closed_ops.CallArg,
+    ] = [value_arg(tasks), place_arg(from), value_arg(function), value_arg(budget)]
     if let Some(pool) = cores {
-        ir.push(mut inputs, (0u8, pool))
+        ir.push(mut inputs, value_arg(pool))
     }
     let token = token_row_issue(TaskHandle, r, result)?
     let handle = pointer_ref(mut w, token)
@@ -452,23 +429,35 @@ fn task_spawn(
         let overhead = literal(mut w, types.U64, total)?
         let (price, overflow) = arithmetic(mut w, 0, budget, overhead, true)?
         let requested = saturated_price(mut w, price, overflow)?
-        task_header(mut w, operation, Some(x), Some(r), Some(code), inputs)
-        task_outputs(mut w, handle, available)
+        let fail = failure(mut w)
+        emit_task_call(
+            mut w,
+            operation,
+            Some(x),
+            Some(r),
+            Some(code),
+            inputs,
+            [handle, available],
+            fail,
+        )
         requested
     } else {
         let need = register(mut w, types.U64)?
-        task_header(mut w, operation, Some(x), Some(r), Some(code), inputs)
-        id(mut w, 3)
-        id(mut w, handle)
-        id(mut w, need)
-        id(mut w, available)
-        failure_edge(mut w)
+        let fail = failure(mut w)
+        emit_task_call(
+            mut w,
+            operation,
+            Some(x),
+            Some(r),
+            Some(code),
+            inputs,
+            [handle, need, available],
+            fail,
+        )
         need
     }
     let null = pointer_ref(mut w, token)
-    op(mut w, 0)
-    id(mut w, null)
-    operand_bits(mut w, 0)
+    emit_inst(mut w, source.closed_ops.Const(null, 0))
     let got = binary(mut w, source.syntax.NE, types.U64, handle, null)?
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
@@ -495,15 +484,10 @@ fn task_spawn(
             }
         }
         let done = block(mut w)
-        end(mut w, 64)
-        edge(mut w, done)
+        jump(mut w, done)
         Some(done)
     } else {
-        end(mut w, 69)
-        byte(mut w, 4)
-        id(mut w, requested)
-        id(mut w, available)
-        failure_edge(mut w)
+        raise(mut w, source.closed_ops.RaiseCapacity(requested, available))
         None
     }
     forget_parts(mut w, mark)
@@ -517,27 +501,21 @@ fn task_spawn(
     let slot = pointer_field_ref(mut w, 2, owner, 0, token)
     write(mut w, slot, handle)
     if let Some(done) = merge {
-        end(mut w, 64)
-        edge(mut w, done)
+        jump(mut w, done)
         start(mut w, done, 0)
     }
     Ok(address_of(mut w, dst, layout.row))
 }
 
 fn set_case(mut w: Writer, at: u32, arm: u32) {
-    op(mut w, 27)
-    id(mut w, at)
-    id(mut w, arm)
+    emit_inst(mut w, source.closed_ops.TagWrite(at, arm))
     return
 }
 
 fn token_handle(mut w: Writer, ptr: u32, token: RowRef) -> u32 {
     let slot = pointer_field_ref(mut w, 1, ptr, 0, token)
     let task = pointer_ref(mut w, token)
-    op(mut w, 12)
-    id(mut w, task)
-    id(mut w, slot)
-    byte(mut w, 0)
+    emit_inst(mut w, source.closed_ops.Load(task, slot, 0))
     task
 }
 
@@ -568,7 +546,7 @@ fn task_control(
     output: u32,
     code: u8,
 ) -> Result[u32, Issue] {
-    let mut inputs: List[(u8, u32)] = ir.empty_list()
+    let mut inputs: List[source.closed_ops.CallArg] = ir.empty_list()
     let mut token: Option[RowRef] = None
     if code == 186 || code == 187 {
         let ptr = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
@@ -576,14 +554,11 @@ fn task_control(
             return Ok(check.NONE)
         }
         let pool = token_handle(mut w, ptr, Synthetic(CoresToken))
-        ir.push(mut inputs, (0u8, pool))
+        ir.push(mut inputs, value_arg(pool))
         if code == 186 {
             metered_step(mut w)
             let count = register(mut w, types.U32)?
-            task_header(mut w, code, None, None, None, inputs)
-            id(mut w, 1)
-            id(mut w, count)
-            byte(mut w, 0)
+            emit_task_call(mut w, code, None, None, None, inputs, [count], None)
             return Ok(count)
         }
     } else if code == 2 || code == 143 {
@@ -598,13 +573,11 @@ fn task_control(
         }
         let tok = handle_token(c, ids, h)?
         token = Some(tok)
-        ir.push(mut inputs, (0u8, token_handle(mut w, ptr, tok)))
+        ir.push(mut inputs, value_arg(token_handle(mut w, ptr, tok)))
     }
     if code == 2 {
         metered_step(mut w)
-        task_header(mut w, code, None, None, token, inputs)
-        id(mut w, 0)
-        byte(mut w, 0)
+        emit_task_call(mut w, code, None, None, token, inputs, ir.empty_list(), None)
         return Ok(check.NONE)
     }
     let Some(layout) = declared(c, ids, ty) else {
@@ -614,31 +587,22 @@ fn task_control(
     if w.terminated {
         return Ok(check.NONE)
     }
-    ir.push(mut inputs, (0u8, amount))
+    ir.push(mut inputs, value_arg(amount))
     metered_step(mut w)
     let available = register(mut w, types.U64)?
     let (admitted, requested, zero) = if code == 187 {
         let child = pointer_ref(mut w, Synthetic(CoresToken))
         let need = register(mut w, types.U64)?
         let null = pointer_ref(mut w, Synthetic(CoresToken))
-        op(mut w, 0)
-        id(mut w, null)
-        operand_bits(mut w, 0)
-        task_header(mut w, code, None, None, None, inputs)
-        id(mut w, 3)
-        id(mut w, child)
-        id(mut w, need)
+        emit_inst(mut w, source.closed_ops.Const(null, 0))
+        emit_task_call(mut w, code, None, None, None, inputs, [child, need, available], None)
         (child, need, null)
     } else {
         let granted = register(mut w, types.U64)?
         let zero = literal(mut w, types.U64, 0)?
-        task_header(mut w, code, None, None, token, inputs)
-        id(mut w, 2)
-        id(mut w, granted)
+        emit_task_call(mut w, code, None, None, token, inputs, [granted, available], None)
         (granted, amount, zero)
     }
-    id(mut w, available)
-    byte(mut w, 0)
     let got = binary(mut w, source.syntax.NE, types.U64, admitted, zero)?
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
@@ -655,14 +619,12 @@ fn task_control(
         let field = pointer_case(mut w, dst, 0, Synthetic(CoresToken))
         write(mut w, field, admitted)
     }
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, refused, 0)
     set_case(mut w, dst, 1)
     let cap = field_place(c, ids, mut w, dst, 1, 0, types.CAPACITY)?
     task_capacity(c, ids, mut w, cap, requested, available)?
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, done, 0)
     Ok(address_of(mut w, dst, layout.row))
 }
@@ -740,26 +702,26 @@ fn task_join(
     let out = declared_slot_ref(mut w, r, size)
     let status = register(mut w, types.U8)?
     let causes = pointer_ref(mut w, Synthetic(CauseToken))
-    task_header(
+    let code = if poll {
+        130u8
+    } else {
+        1u8
+    }
+    let fail = if poll {
+        None
+    } else {
+        failure(mut w)
+    }
+    emit_task_call(
         mut w,
-        if poll {
-            130u8
-        } else {
-            1u8
-        },
+        code,
         None,
         Some(r),
         None,
-        [(0u8, task), (1u8, out)],
+        [value_arg(task), place_arg(out)],
+        [status, causes],
+        fail,
     )
-    if poll {
-        id(mut w, 2)
-        id(mut w, status)
-        id(mut w, causes)
-        byte(mut w, 0)
-    } else {
-        task_outputs(mut w, status, causes)
-    }
     finish_node_input(c, mut w, input, mark)
     let zero = literal(mut w, types.U8, 0)?
     let ok = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
@@ -784,8 +746,7 @@ fn task_join(
         let back = field_place(c, ids, mut w, root, 1, 0, h)?
         let field = pointer_field_ref(mut w, 2, back, 0, token)
         write(mut w, field, task)
-        end(mut w, 64)
-        edge(mut w, done)
+        jump(mut w, done)
         start(mut w, ready, 0)
         set_case(mut w, root, 0)
         field_place(c, ids, mut w, root, 0, 0, outcome)?
@@ -805,8 +766,7 @@ fn task_join(
             write(mut w, target, result)
         }
     }
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, failure, 0)
     set_case(mut w, dst, 1)
     let error = field_place(c, ids, mut w, dst, 1, 0, e)?
@@ -820,8 +780,7 @@ fn task_join(
         set_case(mut w, error, arm)
         let field = pointer_case(mut w, error, arm, Synthetic(CauseToken))
         write(mut w, field, causes)
-        end(mut w, 64)
-        edge(mut w, done)
+        jump(mut w, done)
     }
     start(mut w, done, 0)
     Ok(address_of(mut w, root, layout.row))
@@ -1087,10 +1046,11 @@ fn count_holder(
     if let types.SharedOf(item) = c.tys[int.widen(ty)] {
         share_node(c, ids, mut w, item, layout.row + 1, node, shared)
     } else {
-        op(mut w, 32)
-        id(mut w, shared)
-        id(mut w, node)
-        byte(mut w, count_order(c, ty))
+        emit_form(
+            mut w,
+            [shared],
+            [Octet(32), Value(shared), Value(node), Octet(count_order(c, ty))],
+        )
     }
     store_holder(mut w, layout, output, layout.row + 1, shared)
 }
@@ -1389,9 +1349,7 @@ fn box_unbox_call(
     }
     let (_, price) = payload_price(m, c, item)?
     let charge = literal(mut w, types.U64, price)?
-    op(mut w, 20)
-    id(mut w, node)
-    id(mut w, charge)
+    emit_inst(mut w, source.closed_ops.Discard(node, charge))
     forget_parts(mut w, mark)
     Ok(result)
 }
@@ -1427,10 +1385,7 @@ fn with_unique_arc(
     let (kind, callee, signature) = callback_target(m, c, ids, mut w, cb_ty, func)?
     let node = holder_word(mut w, base, holder.row + 1, false)
     let unique = register(mut w, types.BOOL)?
-    op(mut w, 34)
-    id(mut w, unique)
-    id(mut w, node)
-    byte(mut w, count_order(c, arc_ty))
+    emit_inst(mut w, source.closed_ops.Share(unique, node, count_order(c, arc_ty)))
     let dst = if output == check.NONE {
         declared_slot(mut w, out_layout.row, out_layout.size)
     } else {
@@ -1442,8 +1397,7 @@ fn with_unique_arc(
     split(mut w, unique, yes, no)
     start(mut w, no, 0)
     set_case(mut w, dst, 0)
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, yes, 0)
     let payload = environment_payload_ref(mut w, node, node_payload_row(c, ids, item))
     let pointer = if let Some(child) = declared(c, ids, item) {
@@ -1479,8 +1433,7 @@ fn with_unique_arc(
                 write(mut w, out_at, value)
             }
         }
-        end(mut w, 64)
-        edge(mut w, done)
+        jump(mut w, done)
     }
     start(mut w, done, 0)
     Ok(address_of(mut w, dst, out_layout.row))
@@ -1514,10 +1467,7 @@ fn try_unwrap_arc(
     }
     let node = holder_word(mut w, base, node_ty, true)
     let unique = register(mut w, types.BOOL)?
-    op(mut w, 34)
-    id(mut w, unique)
-    id(mut w, node)
-    byte(mut w, count_order(c, arc_ty))
+    emit_inst(mut w, source.closed_ops.Share(unique, node, count_order(c, arc_ty)))
     let dst = if output == check.NONE {
         declared_slot(mut w, out_layout.row, out_layout.size)
     } else {
@@ -1545,18 +1495,14 @@ fn try_unwrap_arc(
         return Error(Layout(arc_ty))
     }
     let charge = literal(mut w, types.U64, charge_bytes)?
-    op(mut w, 20)
-    id(mut w, node)
-    id(mut w, charge)
-    end(mut w, 64)
-    edge(mut w, done)
+    emit_inst(mut w, source.closed_ops.Discard(node, charge))
+    jump(mut w, done)
     start(mut w, no, 0)
     set_case(mut w, dst, 1)
     let err_at = field_place(c, ids, mut w, dst, 1, 0, arc_ty)?
     let err_word = pointer_field(mut w, 2, err_at, 0, node_ty)
     write(mut w, err_word, node)
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, done, 0)
     forget_parts(mut w, mark)
     Ok(address_of(mut w, dst, out_layout.row))
@@ -1589,7 +1535,7 @@ fn latest_call(
         return try_unwrap_arc(m, c, ids, mut w, args, ty, output)
     }
     let mark = list.len(w.owned_text)
-    let mut inputs: List[(u8, u32)] = ir.empty_list()
+    let mut inputs: List[source.closed_ops.CallArg] = ir.empty_list()
     let token = handle_token(
         c,
         ids,
@@ -1602,7 +1548,7 @@ fn latest_call(
     if code != 10 {
         let base = borrowed_holder(m, c, ids, mut w, first)?
         let handle = holder_word_ref(mut w, base, token, false)
-        ir.push(mut inputs, (0u8, handle))
+        ir.push(mut inputs, value_arg(handle))
     }
     let mut node_ty: Option[RowRef] = None
     let mut wrapper: Option[RowRef] = None
@@ -1632,7 +1578,7 @@ fn latest_call(
             return Error(Layout(ty))
         }
         let node = holder_word_ref(mut w, source, nt, code == 12)
-        ir.push(mut inputs, (0u8, node))
+        ir.push(mut inputs, value_arg(node))
     }
     let result_ty = if code == 13 {
         let Some(nt) = node_ty else {
@@ -1652,23 +1598,16 @@ fn latest_call(
     } else {
         check.NONE
     }
-    task_header(mut w, code, node_ty, wrapper, Some(token), inputs)
+    let results: List[u32] = match code {
+        10 => [result, available],
+        12 => ir.empty_list(),
+        _ => [result],
+    }
+    emit_task_call(mut w, code, node_ty, wrapper, Some(token), inputs, results, None)
     if code == 10 {
         // The runtime reports refusal through a null root and available bytes.
-        id(mut w, 2)
-        id(mut w, result)
-        id(mut w, available)
-        byte(mut w, 0)
         let requested = literal(mut w, types.U64, 32)?
         require_node_ref(mut w, token, result, requested, available)?
-    } else {
-        if code == 12 {
-            id(mut w, 0)
-        } else {
-            id(mut w, 1)
-            id(mut w, result)
-        }
-        byte(mut w, 0)
     }
     // LatestNew leaves its input with the caller on refusal. Only
     // disarm its cleanup on the successful admission edge.
@@ -1703,8 +1642,7 @@ fn saturated_price(mut w: Writer, price: u32, overflow: u32) -> Result[u32, Issu
 }
 
 fn emit_step_leave(mut w: Writer) {
-    op(mut w, source.closed_ops.OP_BOUND_STEPS_LEAVE)
-    byte(mut w, source.closed_ops.STEP_LEAVE_NORMAL)
+    emit_inst(mut w, source.closed_ops.BoundStepsLeave(false, None, None))
 }
 
 fn write_bound_ok(
@@ -1756,10 +1694,7 @@ fn bound_bytes_expr(
     }
     let fits = register(mut w, types.BOOL)?
     let avail = register(mut w, types.U64)?
-    op(mut w, source.closed_ops.OP_BOUND_BYTES_ENTER)
-    id(mut w, fits)
-    id(mut w, avail)
-    id(mut w, n)
+    emit_inst(mut w, source.closed_ops.BoundBytesEnter(fits, avail, n))
     let admitted = block(mut w)
     let refused = block(mut w)
     let done = block(mut w)
@@ -1771,8 +1706,7 @@ fn bound_bytes_expr(
     let avail_place = field_place(c, ids, mut w, err_place, 0, 1, types.U64)?
     write(mut w, req_place, n)
     write(mut w, avail_place, avail)
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, admitted, 0)
     let mark = list.len(w.owned_text)
     ir.push(
@@ -1785,9 +1719,8 @@ fn bound_bytes_expr(
         write_bound_ok(c, ids, mut w, dst, ok_ty, given)?
         leave_bound(m, c, ids, mut w, x, body, dst, val, mark)?
         let _ = ir.pop(mut w.scopes)
-        op(mut w, source.closed_ops.OP_BOUND_BYTES_LEAVE)
-        end(mut w, 64)
-        edge(mut w, done)
+        emit_inst(mut w, source.closed_ops.BoundBytesLeave)
+        jump(mut w, done)
     } else {
         ir.truncate(mut w.owned_text, mark)
         let _ = ir.pop(mut w.scopes)
@@ -1828,25 +1761,17 @@ fn bound_steps_expr(
     let done = block(mut w)
     let budget = if clamped {
         let b = register(mut w, types.U64)?
-        op(mut w, source.closed_ops.OP_BOUND_STEPS_ENTER)
-        byte(mut w, source.closed_ops.STEP_CLAMPED)
-        id(mut w, b)
-        id(mut w, n)
+        emit_inst(mut w, source.closed_ops.BoundStepsEnter(true, b, None, n))
         b
     } else {
         let fits = register(mut w, types.BOOL)?
         let entry_site = register(mut w, types.U64)?
-        op(mut w, source.closed_ops.OP_BOUND_STEPS_ENTER)
-        byte(mut w, source.closed_ops.STEP_STRICT)
-        id(mut w, fits)
-        id(mut w, entry_site)
-        id(mut w, n)
+        emit_inst(mut w, source.closed_ops.BoundStepsEnter(false, fits, Some(entry_site), n))
         let admitted = block(mut w)
         let refused_entry = block(mut w)
         split(mut w, fits, admitted, refused_entry)
         start(mut w, refused_entry, 0)
-        end(mut w, 64)
-        one_edge(mut w, refused_block, entry_site)
+        jump_with(mut w, refused_block, [entry_site])
         start(mut w, admitted, 0)
         n
     }
@@ -1867,16 +1792,14 @@ fn bound_steps_expr(
         leave_bound(m, c, ids, mut w, x, body, dst, val, mark)?
         let _ = ir.pop(mut w.scopes)
         emit_step_leave(mut w)
-        end(mut w, 64)
-        edge(mut w, done)
+        jump(mut w, done)
     } else {
         ir.truncate(mut w.owned_text, mark)
         let _ = ir.pop(mut w.scopes)
     }
     let catch_site = resume(mut w, refused_join)
     out_of_time(m, c, ids, mut w, dst, err_ty, budget, catch_site)?
-    end(mut w, 64)
-    edge(mut w, done)
+    jump(mut w, done)
     start(mut w, done, 0)
     Ok(address_of(mut w, dst, layout.row))
 }

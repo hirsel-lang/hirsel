@@ -834,44 +834,31 @@ fn field_place(
     index: u32,
     t: u32,
 ) -> Result[u32, Issue] {
-    let dst = w.paths
-    w.paths += 1
+    let mut kind = 2u8
+    let mut root = base
+    let mut steps: List[source.closed_ops.AddrStep] = ir.empty_list()
+    let mut home: Option[bool] = None
+    // A variant field must carry its discriminant, including case zero.
+    let mut variant = true
     if w.compact {
-        core_address(mut w, 2, base, 1)
         let Some(row) = row_for(w.core.address_rows, base) else {
             return Error(Layout(t))
         }
-        // A variant field must carry its discriminant, including case zero.
-        if option.is_some(ir.map_get(ids.variant_rows, row)) {
-            ir.put_byte(mut w.core.steps, 2u8)
-            compact_index(mut w.core.steps, arm)
-        } else {
-            ir.put_byte(mut w.core.steps, 1u8)
-        }
-        compact_index(mut w.core.steps, index)
+        variant = option.is_some(ir.map_get(ids.variant_rows, row))
     } else {
         // A resource payload projects from its node pointer. A holder
         // place first dereferences the node it stores.
         if let Some(node) = row_for(w.node_bases, base) {
-            ir.put_byte(mut w.addresses, 1u8)
-            ir.put_word_le(mut w.addresses, node)
-            ir.put_word_le(mut w.addresses, 1u32)
+            kind = 1
+            root = node
         } else if w.normal && holder_address(ids, w, base) {
-            ir.put_byte(mut w.addresses, 2u8)
-            ir.put_word_le(mut w.addresses, base)
-            ir.put_word_le(mut w.addresses, 2u32)
-            ir.put_byte(mut w.addresses, 0u8)
+            ir.push(mut steps, source.closed_ops.DerefStep)
         } else {
-            if let Some(own) = ir.map_get(w.homes, base) {
-                ir.map_insert(mut w.homes, dst, own)
-            }
-            ir.put_byte(mut w.addresses, 2u8)
-            ir.put_word_le(mut w.addresses, base)
-            ir.put_word_le(mut w.addresses, 1u32)
+            home = ir.map_get(w.homes, base)
         }
         // Guests always name an arm. CoreIR distinguishes a record
         // projection from a payload in the first arm of a sum.
-        let variant = if w.normal {
+        if w.normal {
             let Some(raw) = row_for(w.core.address_rows, base) else {
                 return Error(Layout(t))
             }
@@ -881,48 +868,44 @@ fn field_place(
             let Some(shape) = map.get(ids.data, row) else {
                 return Error(Layout(t))
             }
-            shape.variant
-        } else {
-            true
+            variant = shape.variant
         }
-        if variant {
-            ir.put_byte(mut w.addresses, 2u8)
-            ir.put_word_le(mut w.addresses, arm)
-        } else {
-            ir.put_byte(mut w.addresses, 1u8)
-        }
-        ir.put_word_le(mut w.addresses, index)
     }
-    if is_lane(t) {
-        ir.put_bytes3(mut w.addresses, 0u8, 0, word_tag(w.reference, t)?)
-    } else if let Some(layout) = inline_layout(c, ids, t) {
+    ir.push(
+        mut steps,
+        if variant {
+            source.closed_ops.VariantFieldStep(arm, index)
+        } else {
+            source.closed_ops.FieldStep(index)
+        },
+    )
+    let inner = if is_lane(t) {
+        None
+    } else {
+        inline_layout(c, ids, t)
+    }
+    let held = if is_lane(t) {
+        scalar_slot(word_tag(w.reference, t)?)
+    } else if let Some(layout) = inner {
+        source.closed_ops.LayoutSlot(layout.row)
+    } else if let Some(desc) = code_row(ids, t) {
+        pointer_slot(intern_row(mut w, desc))
+    } else if let Some(vt) = vector_tag(c, t) {
+        source.closed_ops.ValueSlot(source.closed_ops.VectorVal(vt))
+    } else {
+        scalar_slot(word_tag(w.reference, field_carrier(ids, t))?)
+    }
+    let dst = locate(mut w, kind, root, take steps, held)
+    if let Some(own) = home {
+        ir.map_insert(mut w.homes, dst, own)
+    }
+    if let Some(layout) = inner {
         if w.normal {
             bind_item(c, mut w, t, dst, layout.row)
         } else if w.compact {
             bind_row(mut w.core.address_rows, dst, layout.row)
         }
-        ir.put_byte(mut w.addresses, 1u8)
-        index_word(
-            mut w.addresses,
-            if w.compact {
-                w.core.shapes[int.widen(layout.row)]
-            } else {
-                layout.row
-            },
-            w.compact,
-        )
-    } else if let Some(desc) = code_row(ids, t) {
-        let raw = intern_row(mut w, desc)
-        ir.put_bytes2(mut w.addresses, 0u8, 1)
-        ir.put_word_le(mut w.addresses, raw)
-    } else if let Some(vt) = vector_tag(c, t) {
-        ir.put_bytes3(mut w.addresses, 0u8, 2u8, vt)
-    } else {
-        ir.put_bytes3(mut w.addresses, 0u8, 0, word_tag(w.reference, field_carrier(ids, t))?)
     }
-    op(mut w, 11)
-    id(mut w, dst)
-    byte(mut w, 0)
     Ok(dst)
 }
 
@@ -944,10 +927,7 @@ fn get_field(
     }
     if let Some(desc) = code_row(ids, t) {
         let reg = pointer_ref(mut w, desc)
-        op(mut w, 12)
-        id(mut w, reg)
-        id(mut w, at)
-        byte(mut w, 0)
+        emit_inst(mut w, source.closed_ops.Load(reg, at, 0))
         return Ok(reg)
     }
     if option.is_some(vector_tag(c, t)) {
@@ -967,19 +947,12 @@ fn transfer(mut w: Writer, dst: u32, src: u32) {
         }
         return duplicate(mut w, dst, src)
     }
-    op(mut w, 24)
-    id(mut w, dst)
-    id(mut w, src)
-    byte(mut w, 0)
-    byte(mut w, 1)
+    emit_inst(mut w, source.closed_ops.Copy(dst, src, source.closed_ops.CopyWhole, 1, false))
     return
 }
 
 fn duplicate(mut w: Writer, dst: u32, src: u32) {
-    op(mut w, 48)
-    id(mut w, dst)
-    id(mut w, src)
-    byte(mut w, 0)
+    emit_inst(mut w, source.closed_ops.Copy(dst, src, source.closed_ops.CopyWhole, 0, true))
     return
 }
 
@@ -1191,6 +1164,7 @@ fn computed_value(
         output
     }
     if let Some((item, n)) = types.inline_parts(c.tys, t) {
+        reserve_elements(mut w, n)
         for i in 0u64 .. n {
             let index = literal(mut w, types.U64, i)?
             let v = computed_value(m, c, ids, mut w, item, words, mut at, check.NONE)?
@@ -1304,9 +1278,7 @@ fn construct_fields(
     let mut arm = 0u32
     if c.kind[i] == check.VARIANT {
         arm = c.target[i]
-        op(mut w, 27)
-        id(mut w, to)
-        id(mut w, arm)
+        emit_inst(mut w, source.closed_ops.TagWrite(to, arm))
     }
     let fields = layout_fields(m, c, t, arm)
     if list.len(fields) != int.widen(args.len) {
@@ -1349,11 +1321,10 @@ fn construct_fields(
                     }
                     if v != check.NONE && !points_at(w, v, at) {
                         let from = declared_place(mut w, 1, v, child.row)
-                        op(mut w, 24)
-                        id(mut w, at)
-                        id(mut w, from)
-                        byte(mut w, 0)
-                        byte(mut w, 2)
+                        emit_inst(
+                            mut w,
+                            source.closed_ops.Copy(at, from, source.closed_ops.CopyWhole, 2, false),
+                        )
                     }
                 } else {
                     let arg_ty = c.types[int.widen(arg.index)]
@@ -1376,11 +1347,16 @@ fn construct_fields(
                         if plain && carries_source(ids, w.function) {
                             duplicate(mut w, at, from)
                         } else {
-                            op(mut w, 24)
-                            id(mut w, at)
-                            id(mut w, from)
-                            byte(mut w, 0)
-                            byte(mut w, 2)
+                            emit_inst(
+                                mut w,
+                                source.closed_ops.Copy(
+                                    at,
+                                    from,
+                                    source.closed_ops.CopyWhole,
+                                    2,
+                                    false,
+                                ),
+                            )
                         }
                     }
                 }
@@ -1414,9 +1390,7 @@ fn construct_fields(
             if w.terminated {
                 return Ok(check.NONE)
             }
-            op(mut w, 27)
-            id(mut w, to)
-            id(mut w, arm)
+            emit_inst(mut w, source.closed_ops.TagWrite(to, arm))
             let inner = place(mut w, 1, ptr, None, ty)?
             write(mut w, inner, v)
         } else {
@@ -1596,7 +1570,7 @@ fn raw_static(mut ids: Indices, data: Bytes) -> u32 {
     ir.push(mut ids.lengths, size)
     if ids.compact {
         ir.put_bytes2(mut ids.statics, 0u8, 1)
-        compact_number(mut ids.statics, size)
+        source.closed_ops.put_varint(mut ids.statics, size)
         ir.put_bytes(mut ids.statics, data)
     } else {
         ir.put_word_le(mut ids.statics, 1u64)

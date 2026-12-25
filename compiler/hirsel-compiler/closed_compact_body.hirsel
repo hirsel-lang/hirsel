@@ -3,19 +3,18 @@
 type CompactBody {
     shapes: List[u32],
     address_rows: Map[u32, u32],
+    blocks: List[Bytes],
     params: List[(u32, u32)],
     counts: List[u32],
     terms: List[Bytes],
     calls: Bytes,
     edges: Bytes,
     values: Bytes,
-    steps: Bytes,
     args: Bytes,
     arms: Bytes,
     call_count: u32,
     edge_count: u32,
     value_count: u32,
-    step_count: u32,
     arg_count: u32,
     arm_count: u32,
 }
@@ -24,52 +23,25 @@ fn empty_core() -> CompactBody {
     CompactBody(
         shapes: ir.empty_list(),
         address_rows: map.new(),
+        blocks: ir.empty_list(),
         params: ir.empty_list(),
         counts: ir.empty_list(),
         terms: ir.empty_list(),
         calls: ir.empty_list(),
         edges: ir.empty_list(),
         values: ir.empty_list(),
-        steps: ir.empty_list(),
         args: ir.empty_list(),
         arms: ir.empty_list(),
         call_count: 0,
         edge_count: 0,
         value_count: 0,
-        step_count: 0,
         arg_count: 0,
         arm_count: 0,
     )
 }
 
-// These end in `return` to stay calls, as the writers in `closed_body.hirsel` do.
-fn compact_number(mut out: Bytes, n: u64) {
-    if n <= 250 {
-        ir.push(mut out, ir.narrow::[u64, u8](n))
-    } else if n <= 65535 {
-        ir.put_byte(mut out, 251u8)
-        ir.put_word_le(mut out, ir.narrow::[u64, u16](n))
-    } else if n <= 4294967295 {
-        ir.put_byte(mut out, 252u8)
-        ir.put_word_le(mut out, ir.narrow::[u64, u32](n))
-    } else {
-        ir.put_byte(mut out, 253u8)
-        ir.put_word_le(mut out, n)
-    }
-    return
-}
-
-fn index_word(mut out: Bytes, n: u32, compact: bool) {
-    if compact {
-        compact_number(mut out, int.widen(n))
-    } else {
-        ir.put_word_le(mut out, n)
-    }
-    return
-}
-
 fn compact_index(mut out: Bytes, n: u32) {
-    compact_number(mut out, int.widen(n))
+    source.closed_ops.put_varint(mut out, int.widen(n))
     return
 }
 
@@ -78,110 +50,138 @@ fn pool(mut out: Bytes, at: u32, size: u32) {
     compact_index(mut out, size)
 }
 
-fn operand_bits(mut w: Writer, n: u64) {
-    if w.compact {
-        compact_number(mut w.blocks[w.here], n)
-    } else {
-        ir.put_word_le(mut w.blocks[w.here], n)
+fn core_values(mut w: Writer, values: List[u32]) -> (u32, u32) {
+    let first = w.core.value_count
+    for v in values {
+        compact_index(mut w.core.values, v)
+        w.core.value_count += 1
+    }
+    (first, ir.narrow::[u64, u32](list.len(values)))
+}
+
+fn core_edge(mut w: Writer, edge: source.closed_ops.Edge) -> u32 {
+    let edge_id = w.core.edge_count
+    w.core.edge_count += 1
+    let (first, count) = core_values(mut w, edge.args)
+    compact_index(mut w.core.edges, edge.target)
+    pool(mut w.core.edges, first, count)
+    ir.push(mut w.core.edges, 0u8)
+    edge_id
+}
+
+fn core_params(mut w: Writer, values: List[u32]) {
+    let row = core_values(mut w, values)
+    w.core.params[w.here] = row
+}
+
+fn core_inst(mut w: Writer, inst: source.closed_ops.Inst) {
+    w.core.counts[w.here] += 1
+    match inst {
+        Call(
+            callee,
+            signature,
+            args,
+            results,
+            fail,
+        ) => core_call(mut w, callee, signature, args, results, fail),
+        _ => source.closed_ops.put_inst(mut w.core.blocks[w.here], inst, true),
     }
     return
 }
 
-fn core_address(mut w: Writer, kind: u8, root: u32, count: u32) {
-    ir.put_byte(mut w.addresses, kind)
-    compact_index(mut w.addresses, root)
-    pool(mut w.addresses, w.core.step_count, count)
-    w.core.step_count += count
-}
-
-fn core_edge(mut w: Writer, target: u32, values: List[u32]) -> u32 {
-    let edge_id = w.core.edge_count
-    w.core.edge_count += 1
-    compact_index(mut w.core.edges, target)
-    pool(mut w.core.edges, w.core.value_count, ir.narrow(list.len(values)))
-    ir.push(mut w.core.edges, 0u8)
-    for v in values {
-        compact_index(mut w.core.values, v)
-        w.core.value_count += 1
+fn core_term(mut w: Writer, term: source.closed_ops.Term) {
+    let mut out: Bytes = ir.empty_list()
+    match term {
+        Jump(edge) => {
+            ir.push(mut out, 0u8)
+            compact_index(mut out, core_edge(mut w, edge))
+        },
+        Branch(on, yes, no) => {
+            ir.push(mut out, 1u8)
+            compact_index(mut out, on)
+            compact_index(mut out, core_edge(mut w, yes))
+            compact_index(mut out, core_edge(mut w, no))
+        },
+        Switch(on, arms, otherwise) => {
+            ir.push(mut out, 2u8)
+            compact_index(mut out, on)
+            pool(mut out, w.core.arm_count, ir.narrow(list.len(arms)))
+            for arm in arms {
+                let target = core_edge(mut w, arm.edge)
+                source.closed_ops.put_varint(mut w.core.arms, arm.value)
+                compact_index(mut w.core.arms, target)
+                w.core.arm_count += 1
+            }
+            compact_index(mut out, core_edge(mut w, otherwise))
+        },
+        Return(values) => {
+            ir.push(mut out, 3u8)
+            let (first, count) = core_values(mut w, values)
+            pool(mut out, first, count)
+        },
+        Unreachable => ir.push(mut out, 4u8),
+        Raise(cause, fail) => {
+            ir.push(mut out, 5u8)
+            source.closed_ops.put_cause(mut out, cause, true)
+            source.closed_ops.put_opt(mut out, fail, true)
+        },
+        Propagate => ir.push(mut out, 6u8),
     }
-    edge_id
-}
-
-fn one_edge(mut w: Writer, target: u32, value: u32) {
-    values_edge(mut w, target, [value])
-}
-
-fn values_edge(mut w: Writer, target: u32, values: List[u32]) {
-    if w.compact {
-        let n = core_edge(mut w, target, values)
-        id(mut w, n)
-    } else {
-        id(mut w, target)
-        id(mut w, ir.narrow(list.len(values)))
-        for value in values {
-            id(mut w, value)
-        }
-    }
-}
-
-fn core_params(mut w: Writer, values: List[u32]) {
-    w.core.params[w.here] = (w.core.value_count, ir.narrow::[u64, u32](list.len(values)))
-    for v in values {
-        compact_index(mut w.core.values, v)
-        w.core.value_count += 1
-    }
+    w.core.terms[w.here] = take out
+    return
 }
 
 fn core_call(
     mut w: Writer,
-    callee: Bytes,
+    callee: source.closed_ops.CallCallee,
     signature: u32,
-    count: u32,
-    args: Bytes,
+    args: List[source.closed_ops.CallArg],
     results: List[u32],
-    can_fail: bool,
+    fail: Option[u32],
 ) {
-    op(mut w, 17)
-    let n = w.core.call_count
-    id(mut w, n)
+    ir.push(mut w.core.blocks[w.here], source.closed_ops.OP_CALL)
+    compact_index(mut w.core.blocks[w.here], w.core.call_count)
     w.core.call_count += 1
-    ir.extend(mut w.core.calls, callee)
+    match callee {
+        DirectCall(target) => {
+            ir.push(mut w.core.calls, 0u8)
+            compact_index(mut w.core.calls, target)
+        },
+        PrimitiveCall(0, _) => ir.put_bytes2(mut w.core.calls, 3u8, 70),
+        PrimitiveCall(5, _) => ir.put_bytes2(mut w.core.calls, 3u8, 135),
+        PrimitiveCall(7, _) => ir.put_bytes3(mut w.core.calls, 3u8, 137, 0),
+        _ => {
+            w.malformed = true
+        },
+    }
     compact_index(mut w.core.calls, signature)
+    let count: u32 = ir.narrow(list.len(args))
     pool(mut w.core.calls, w.core.arg_count, count)
     w.core.arg_count += count
-    ir.extend(mut w.core.args, args)
-    pool(mut w.core.calls, w.core.value_count, ir.narrow(list.len(results)))
-    for v in results {
-        compact_index(mut w.core.values, v)
-        w.core.value_count += 1
+    for arg in args {
+        ir.push(
+            mut w.core.args,
+            if arg.is_place {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        compact_index(mut w.core.args, arg.id)
     }
-    let cleanup = if can_fail {
-        cleanup_target(mut w)
-    } else {
-        check.NONE
-    }
-    if cleanup == check.NONE {
-        ir.push(mut w.core.calls, 0u8)
-    } else {
-        ir.push(mut w.core.calls, 1u8)
-        compact_index(mut w.core.calls, cleanup)
-    }
+    let (first, given) = core_values(mut w, results)
+    pool(mut w.core.calls, first, given)
+    source.closed_ops.put_opt(mut w.core.calls, fail, true)
     ir.push(mut w.core.calls, 0u8)
 }
 
-fn core_runtime(
-    mut w: Writer,
-    operation: Bytes,
-    signature: u32,
-    values: List[u32],
-    results: List[u32],
-) {
-    let mut args: Bytes = ir.empty_list()
-    for value in values {
-        ir.push(mut args, 0u8)
-        compact_index(mut args, value)
+// The layout rows of slots and addresses are shapes of the compact tables.
+fn core_place(mut out: Bytes, w: Writer, ty: source.closed_ops.SlotType) {
+    let held = match ty {
+        LayoutSlot(row) => source.closed_ops.LayoutSlot(w.core.shapes[int.widen(row)]),
+        _ => ty,
     }
-    core_call(mut w, operation, signature, ir.narrow(list.len(values)), args, results, false)
+    source.closed_ops.put_slot_type(mut out, held, true)
 }
 
 fn core_table(mut out: Bytes, count: u32, data: Bytes) {
@@ -190,28 +190,45 @@ fn core_table(mut out: Bytes, count: u32, data: Bytes) {
 }
 
 fn finish_core(w: Writer) -> Result[Bytes, Issue] {
+    whole_body(w)?
     let mut out: Bytes = [0u8] // callable parameters
-    core_table(mut out, w.registers, w.values)
-    core_table(mut out, w.places, w.slots)
-    core_table(mut out, w.paths, w.addresses)
-    compact_number(mut out, list.len(w.blocks))
-    let mut at = 0u32
-    for i in 0u64 .. list.len(w.blocks) {
-        if list.is_empty(w.core.terms[i]) {
-            return Error(Unbound(w.function))
+    source.closed_ops.put_varint(mut out, list.len(w.values))
+    for held in w.values {
+        source.closed_ops.put_val_type(mut out, held, true)
+    }
+    source.closed_ops.put_varint(mut out, list.len(w.slots))
+    for held in w.slots {
+        core_place(mut out, w, held)
+    }
+    source.closed_ops.put_varint(mut out, list.len(w.addresses))
+    let mut steps: Bytes = ir.empty_list()
+    let mut step_count = 0u32
+    for address in w.addresses {
+        ir.push(mut out, address.base_kind)
+        compact_index(mut out, address.base_id)
+        let count: u32 = ir.narrow(list.len(address.steps))
+        pool(mut out, step_count, count)
+        step_count += count
+        for at_step in address.steps {
+            source.closed_ops.put_step(mut steps, at_step, true)
         }
+        core_place(mut out, w, address.ty)
+    }
+    source.closed_ops.put_varint(mut out, list.len(w.core.blocks))
+    let mut at = 0u32
+    for i in 0u64 .. list.len(w.core.blocks) {
         let (start_at, count) = w.core.params[i]
         pool(mut out, start_at, count)
         pool(mut out, at, w.core.counts[i])
         at += w.core.counts[i]
         ir.put_bytes2(mut out, 0u8, 0) // no debug anchor or decision flag
     }
-    compact_number(mut out, list.len(w.blocks))
+    source.closed_ops.put_varint(mut out, list.len(w.core.blocks))
     for term in w.core.terms {
         ir.put_bytes(mut out, term)
     }
     compact_index(mut out, at)
-    for block_data in w.blocks {
+    for block_data in w.core.blocks {
         ir.put_bytes(mut out, block_data)
     }
     compact_index(mut out, at)
@@ -221,7 +238,7 @@ fn finish_core(w: Writer) -> Result[Bytes, Issue] {
     core_table(mut out, w.core.call_count, w.core.calls)
     core_table(mut out, w.core.edge_count, w.core.edges)
     core_table(mut out, w.core.value_count, w.core.values)
-    core_table(mut out, w.core.step_count, w.core.steps)
+    core_table(mut out, step_count, steps)
     core_table(mut out, w.core.arg_count, w.core.args)
     core_table(mut out, w.core.arm_count, w.core.arms)
     ir.put_byte(mut out, 0u8) // compact roots

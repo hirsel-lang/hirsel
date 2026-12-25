@@ -1,5 +1,4 @@
-// The checked writer uses fixed-width, function-local indices. A normal
-// member numbers definitions in DFS order and tables on first reference.
+// The checked writer uses function-local indices. A normal member numbers definitions in DFS order and tables on first reference.
 type Atom: plain + key =
     Octet(u8)
     | Bits(u64)
@@ -33,581 +32,12 @@ type NormalBlock {
     instructions: u32,
     // Where `fields` holds the number of instructions.
     head: u64,
+    // Why a member that reaches this block has no normal form.
+    problem: Option[String],
 }
 
-fn next_byte(raw: Bytes, mut at: u64) -> u8 {
-    let v = raw[at]
-    at += 1
-    v
-}
-
-fn next_id(raw: Bytes, mut at: u64) -> u32 {
-    let v: u32 = ir.word_le(raw, at)
-    at += 4
-    v
-}
-
-fn normal_values(
-    raw: Bytes,
-    mut at: u64,
-    mut fields: List[Atom],
-    mut defs: List[u32],
-    define: bool,
-) {
-    let count = next_id(raw, mut at)
-    ir.push(mut fields, Count(count))
-    for _ in 0u32 .. count {
-        let v = next_id(raw, mut at)
-        if define {
-            ir.push(mut defs, v)
-        }
-        ir.push(mut fields, Value(v))
-    }
-}
-
-fn normal_failure(raw: Bytes, mut at: u64, mut fields: List[Atom], mut successors: List[u32]) {
-    let present = next_byte(raw, mut at)
-    ir.push(mut fields, Octet(present))
-    if present != 0 {
-        let target = next_id(raw, mut at)
-        ir.push(mut fields, Block(target))
-        ir.push(mut successors, target)
-    }
-}
-
-fn next_row_ref(w: Writer, raw: Bytes, mut at: u64) -> Result[RowRef, String] {
-    let raw_id = next_id(raw, mut at)
-    let Some(row) = resolve_row(w, raw_id) else {
-        return Error(ir.cat2("invalid writer row ", ir.int_text(raw_id)))
-    }
-    Ok(row)
-}
-
-fn next_opt_row_ref(w: Writer, raw: Bytes, mut at: u64) -> Result[Option[RowRef], String] {
-    let raw_id = next_id(raw, mut at)
-    resolve_opt_row(w, raw_id)
-}
-
-fn normal_call(w: Writer, raw: Bytes, mut at: u64, mut b: NormalBlock) -> Result[(), String] {
-    let kind = next_byte(raw, mut at)
-    let mut row: List[Atom] = ir.empty_list()
-    if kind == 0 {
-        let target = next_id(raw, mut at)
-        if next_id(raw, mut at) != target {
-            return Error("inconsistent direct call signature")
-        }
-        ir.extend(mut row, [Octet(0), Callee(target), Signature(target)])
-    } else if kind == 1 || kind == 2 {
-        let v = next_id(raw, mut at)
-        let sig = next_id(raw, mut at)
-        if kind == 1 {
-            ir.extend(mut row, [Octet(1), Value(v), Callback(sig)])
-        } else {
-            ir.extend(mut row, [Octet(4), Address(v), Callback(sig)])
-        }
-    } else if kind == 6 {
-        let op = next_byte(raw, mut at)
-        let x = next_opt_row_ref(w, raw, mut at)?
-        let result = next_opt_row_ref(w, raw, mut at)?
-        let cb = next_opt_row_ref(w, raw, mut at)?
-        ir.extend(mut row, [Octet(2), Octet(op)])
-        if spawn_op(op) {
-            ir.push(mut row, Shape(require_task_row(x, "spawn input")?))
-        }
-        if spawn_op(op)
-            || op == 1
-            || op == 130
-            || op == 4
-            || op == 6
-            || op == 7
-            || op == 8
-            || op == 10
-            || op == 12
-            || op == 13
-            || op == 72
-            || op == 73
-            || op == 181
-            || (op >= 183 && op <= 185)
-            || task_wait_op(op)
-            || queue_item_op(op) {
-            ir.push(mut row, Shape(require_task_row(result, "task result")?))
-        }
-        // Polling and blocking joins carry the same arguments and results.
-        let signature = if op == 130 {
-            1u8
-        } else {
-            op
-        }
-        ir.push(mut row, TaskSig(signature, x, result, cb))
-    } else if kind == HOST_REQUEST {
-        let shape: u64 = ir.word_le(raw, at)
-        at += 8
-        let held = next_row_ref(w, raw, mut at)?
-        let also = next_row_ref(w, raw, mut at)?
-        let last = next_row_ref(w, raw, mut at)?
-        ir.extend(
-            mut row,
-            [
-                Octet(2),
-                Octet(22),
-                Octet(int.truncate(shape >> 48)),
-                Octet(int.truncate(shape >> 56)),
-                HostSig(shape, held, also, last),
-            ],
-        )
-    } else if kind == 3 && raw[at] == 5 {
-        at += 1
-        ir.extend(mut row, [Octet(2), Octet(102), StaticString(next_id(raw, mut at))])
-    } else if kind == 3 || kind == 4 {
-        let code = next_byte(raw, mut at)
-        let op = if kind == 4 {
-            code
-        } else {
-            let runtime = match code {
-                0 => 85u8,
-                7 => 107u8,
-                10 => 104u8,
-                _ => return Error(ir.cat2(
-                    "unsupported CoreIR runtime operation ",
-                    ir.int_text(code),
-                )),
-            }
-            if code == 7 && next_id(raw, mut at) != 0 {
-                return Error("unsupported capacity layout")
-            }
-            let _ = next_id(raw, mut at)
-            runtime
-        }
-        ir.extend(mut row, [Octet(2), Octet(op)])
-        if op == 107 {
-            ir.push(mut row, Shape(LayoutRow(0)))
-        }
-        if op >= 27 && op <= 29 {
-            ir.push(mut row, Octet(0))
-        }
-        ir.push(mut row, Runtime(op))
-    } else if kind == INTRINSIC_CALL {
-        let len = next_id(raw, mut at)
-        ir.extend(mut row, [Octet(3), Count(len)])
-        for _ in 0u32 .. len {
-            ir.push(mut row, Octet(next_byte(raw, mut at)))
-        }
-    } else if kind == 7 {
-        let op = next_byte(raw, mut at)
-        let r0 = next_row_ref(w, raw, mut at)?
-        let r1 = next_row_ref(w, raw, mut at)?
-        let r2 = next_row_ref(w, raw, mut at)?
-        ir.extend(mut row, [Octet(2), Octet(op)])
-        if op >= 114 && op <= 124 || op == 128 {
-            ir.push(mut row, Shape(r0))
-        }
-        if op >= 116 && op <= 124 {
-            ir.push(mut row, Shape(r1))
-        }
-        if op >= 27 && op <= 29 {
-            ir.push(mut row, Octet(0))
-        }
-        ir.push(mut row, PtrRuntime(op, r0, r1, r2))
-    } else {
-        return Error("unsupported indirect CoreIR call")
-    }
-    let argc = next_id(raw, mut at)
-    ir.push(mut row, Count(argc))
-    for _ in 0u32 .. argc {
-        let mode = next_byte(raw, mut at)
-        let v = next_id(raw, mut at)
-        ir.push(mut row, Octet(mode))
-        ir.push(
-            mut row,
-            if mode == 0 {
-                Value(v)
-            } else {
-                Address(v)
-            },
-        )
-    }
-    normal_values(raw, mut at, mut row, mut b.definitions, true)
-    normal_failure(raw, mut at, mut row, mut b.successors)
-    ir.push(mut b.calls, take row)
-    ir.push(mut b.fields, CallRow)
-    Ok(())
-}
-
-fn normal_instruction(
-    w: Writer,
-    raw: Bytes,
-    mut at: u64,
-    mut b: NormalBlock,
-) -> Result[(), String] {
-    let t = next_byte(raw, mut at)
-    if t == 19
-        || t == 24
-        || t == 25
-        || t == 26
-        || t == 27
-        || t == 33
-        || t == 60
-        || t == 46
-        || t == 47
-        || t == 48
-        || t == 51
-        || t == 52
-        || t == 53 {
-        return normal_storage(w, raw, mut at, mut b, t)
-    }
-    if t == PUT_LANES {
-        ir.extend(mut b.fields, [Octet(42), Address(next_id(raw, mut at))])
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        return Ok(())
-    }
-    if t == LAYOUT {
-        let dst = next_id(raw, mut at)
-        ir.push(mut b.definitions, dst)
-        let query = next_byte(raw, mut at)
-        ir.extend(mut b.fields, [Octet(39), Value(dst), Octet(query)])
-        if query == 0 {
-            let row = next_id(raw, mut at)
-            ir.push(mut b.fields, Element(row))
-        } else {
-            let row = next_row_ref(w, raw, mut at)?
-            ir.push(mut b.fields, Shape(row))
-            ir.push(mut b.fields, Bits(ir.word_le(raw, at)))
-            at += 8
-        }
-        return Ok(())
-    }
-    if t == SHUFFLE {
-        let dst = next_id(raw, mut at)
-        ir.push(mut b.definitions, dst)
-        ir.extend(mut b.fields, [Octet(52), Value(dst)])
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        let lanes = next_id(raw, mut at)
-        ir.push(mut b.fields, Count(lanes))
-        for _ in 0u32 .. lanes {
-            ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-        }
-        return Ok(())
-    }
-    if t == SIMD_TERNARY {
-        let dst = next_id(raw, mut at)
-        ir.push(mut b.definitions, dst)
-        let sub = next_byte(raw, mut at)
-        ir.extend(mut b.fields, [Octet(51), Value(dst), Octet(sub)])
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        return Ok(())
-    }
-    if t == REGION_OPEN {
-        let handle = next_id(raw, mut at)
-        ir.push(mut b.definitions, handle)
-        ir.extend(mut b.fields, [Octet(26), Value(handle)])
-        return Ok(())
-    }
-    if t == REGION_CLOSE {
-        ir.extend(mut b.fields, [Octet(27), Value(next_id(raw, mut at))])
-        return Ok(())
-    }
-    if t == REGION_TRIM {
-        ir.push(mut b.fields, Octet(28))
-        for _ in 0u32 .. 5 {
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-        }
-        return Ok(())
-    }
-    if t == source.closed_ops.OP_BOUND_BYTES_ENTER {
-        let fits = next_id(raw, mut at)
-        let avail = next_id(raw, mut at)
-        let n = next_id(raw, mut at)
-        ir.push(mut b.definitions, fits)
-        ir.push(mut b.definitions, avail)
-        ir.extend(mut b.fields, [Octet(29), Value(fits), Value(avail), Value(n)])
-        return Ok(())
-    }
-    if t == source.closed_ops.OP_BOUND_BYTES_LEAVE {
-        ir.push(mut b.fields, Octet(30))
-        return Ok(())
-    }
-    if t == source.closed_ops.OP_BOUND_STEPS_ENTER {
-        let mode = next_byte(raw, mut at)
-        let mut row: List[Atom] = ir.empty_list()
-        if mode == source.closed_ops.STEP_CLAMPED {
-            let dst = next_id(raw, mut at)
-            let n = next_id(raw, mut at)
-            ir.push(mut b.definitions, dst)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(145),
-                    Runtime(145),
-                    Count(1),
-                    Octet(0),
-                    Value(n),
-                    Count(1),
-                    Value(dst),
-                    Octet(0),
-                ],
-            )
-        } else {
-            let fits = next_id(raw, mut at)
-            let site = next_id(raw, mut at)
-            let n = next_id(raw, mut at)
-            ir.push(mut b.definitions, fits)
-            ir.push(mut b.definitions, site)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(30),
-                    Runtime(30),
-                    Count(1),
-                    Octet(0),
-                    Value(n),
-                    Count(2),
-                    Value(fits),
-                    Value(site),
-                    Octet(0),
-                ],
-            )
-        }
-        ir.push(mut b.calls, take row)
-        ir.extend(mut b.fields, [Octet(17), CallRow])
-        return Ok(())
-    }
-    if t == source.closed_ops.OP_BOUND_STEPS_LEAVE {
-        let mode = next_byte(raw, mut at)
-        let mut row: List[Atom] = ir.empty_list()
-        if mode == source.closed_ops.STEP_LEAVE_NORMAL {
-            ir.extend(mut row, [Octet(2), Octet(31), Runtime(31), Count(0), Count(0), Octet(0)])
-        } else {
-            let caught = next_id(raw, mut at)
-            let site = next_id(raw, mut at)
-            ir.push(mut b.definitions, caught)
-            ir.push(mut b.definitions, site)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(32),
-                    Runtime(32),
-                    Count(0),
-                    Count(2),
-                    Value(caught),
-                    Value(site),
-                    Octet(0),
-                ],
-            )
-        }
-        ir.push(mut b.calls, take row)
-        ir.extend(mut b.fields, [Octet(17), CallRow])
-        return Ok(())
-    }
-    if t == source.closed_ops.OP_ISOLATE_OP {
-        let sub = next_byte(raw, mut at)
-        let mut row: List[Atom] = ir.empty_list()
-        if sub == source.closed_ops.ISO_ENTER {
-            let entered = next_id(raw, mut at)
-            let avail = next_id(raw, mut at)
-            ir.push(mut b.definitions, entered)
-            ir.push(mut b.definitions, avail)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(27),
-                    Octet(0),
-                    Runtime(27),
-                    Count(0),
-                    Count(2),
-                    Value(entered),
-                    Value(avail),
-                    Octet(0),
-                ],
-            )
-        } else if sub == source.closed_ops.ISO_LEAVE {
-            ir.extend(
-                mut row,
-                [Octet(2), Octet(28), Octet(0), Runtime(28), Count(0), Count(0), Octet(0)],
-            )
-        } else if sub == source.closed_ops.ISO_CATCH_CAUSES {
-            let causes = next_id(raw, mut at)
-            ir.push(mut b.definitions, causes)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(29),
-                    Octet(0),
-                    PtrRuntime(29, Synthetic(CauseToken), LayoutRow(0), LayoutRow(0)),
-                    Count(0),
-                    Count(1),
-                    Value(causes),
-                ],
-            )
-            normal_failure(raw, mut at, mut row, mut b.successors)
-        } else if sub == source.closed_ops.ISO_FAIL_CAUSES {
-            let handle = next_id(raw, mut at)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(153),
-                    PtrRuntime(153, Synthetic(CauseToken), LayoutRow(0), LayoutRow(0)),
-                    Count(1),
-                    Octet(0),
-                    Value(handle),
-                    Count(0),
-                ],
-            )
-            normal_failure(raw, mut at, mut row, mut b.successors)
-        } else if sub == source.closed_ops.ISO_CAUSE_ITEM {
-            let dst = next_id(raw, mut at)
-            let cur = next_id(raw, mut at)
-            let row_id = next_id(raw, mut at)
-            ir.push(mut b.definitions, dst)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(19),
-                    PtrRuntime(19, LayoutRow(row_id), LayoutRow(0), LayoutRow(0)),
-                    Count(1),
-                    Octet(0),
-                    Value(cur),
-                    Count(1),
-                    Value(dst),
-                    Octet(0),
-                ],
-            )
-        } else if sub == source.closed_ops.ISO_CAUSE_NEXT {
-            let dst = next_id(raw, mut at)
-            let cur = next_id(raw, mut at)
-            ir.push(mut b.definitions, dst)
-            ir.extend(
-                mut row,
-                [
-                    Octet(2),
-                    Octet(18),
-                    PtrRuntime(18, Synthetic(CauseToken), LayoutRow(0), LayoutRow(0)),
-                    Count(1),
-                    Octet(0),
-                    Value(cur),
-                    Count(1),
-                    Value(dst),
-                    Octet(0),
-                ],
-            )
-        } else {
-            return Error("unsupported isolate operation")
-        }
-        ir.push(mut b.calls, take row)
-        ir.extend(mut b.fields, [Octet(17), CallRow])
-        return Ok(())
-    }
-    // Tag 44 of a checked body reads a vector lane. CoreIR gives it 53, and 44 to a copy.
-    ir.push(
-        mut b.fields,
-        Octet(
-            if t == 44 {
-                53u8
-            } else {
-                t
-            },
-        ),
-    )
-    if t <= 10 || t == 12 || t == 18 || t == 32 || t == 34 || t == 41 || t == 44 {
-        let dst = next_id(raw, mut at)
-        ir.push(mut b.definitions, dst)
-        ir.push(mut b.fields, Value(dst))
-        if t == 7 || t == 8 {
-            let present = next_byte(raw, mut at)
-            ir.push(mut b.fields, Octet(present))
-            if present != 0 {
-                let v = next_id(raw, mut at)
-                ir.push(mut b.definitions, v)
-                ir.push(mut b.fields, Value(v))
-            }
-        }
-    }
-    match t {
-        0 => {
-            ir.push(mut b.fields, Bits(ir.word_le(raw, at)))
-            at += 8
-        },
-        1 => ir.push(mut b.fields, StaticRef(next_id(raw, mut at))),
-        2 => ir.push(mut b.fields, Callee(next_id(raw, mut at))),
-        3 => {
-            ir.push(mut b.fields, Callee(next_id(raw, mut at)))
-            ir.push(mut b.fields, StaticRef(next_id(raw, mut at)))
-            ir.push(mut b.fields, Octet(0))
-        },
-        4 | 5 | 6 | 8 | 9 | 10 => {
-            if t != 9 {
-                ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-            }
-            if t == 8 {
-                ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-            }
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            if t != 4 && t != 10 {
-                ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            }
-            if t == 9 {
-                ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            }
-        },
-        7 => {
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-        },
-        11 | 12 | 13 | 18 => {
-            ir.push(mut b.fields, Address(next_id(raw, mut at)))
-            if t == 12 {
-                ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-            }
-            if t == 13 {
-                ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            }
-        },
-        14 | 15 => ir.push(mut b.fields, Slot(next_id(raw, mut at))),
-        32 | 34 | 44 => {
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-        },
-        41 => {
-            ir.push(mut b.fields, Octet(next_byte(raw, mut at)))
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            let paired = next_byte(raw, mut at)
-            ir.push(mut b.fields, Octet(paired))
-            if paired != 0 {
-                ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            }
-        },
-        17 => normal_call(w, raw, mut at, mut b)?,
-        20 => normal_operands(raw, mut at, mut b, 2),
-        37 | 49 | 50 => (),
-        _ => return Error(ir.cat2("unsupported checked CoreIR instruction ", ir.int_text(t))),
-    }
-    if t == 4 || t == 5 || t == 11 || t == 37 || t == 41 || t == 49 {
-        normal_failure(raw, mut at, mut b.fields, mut b.successors)
-    }
-    Ok(())
-}
-
-fn normal_edge(raw: Bytes, mut at: u64, mut b: NormalBlock) {
-    let target = next_id(raw, mut at)
-    ir.push(mut b.successors, target)
-    let mut row: List[Atom] = [Block(target)]
-    normal_values(raw, mut at, mut row, mut b.definitions, false)
-    ir.push(mut b.edges, take row)
-    ir.push(mut b.fields, EdgeRow)
-}
-
-fn normal_block(w: Writer, raw: Bytes) -> Result[NormalBlock, String] {
-    let mut b = NormalBlock(
+fn empty_form() -> NormalBlock {
+    NormalBlock(
         fields: ir.empty_list(),
         calls: ir.empty_list(),
         edges: ir.empty_list(),
@@ -615,45 +45,693 @@ fn normal_block(w: Writer, raw: Bytes) -> Result[NormalBlock, String] {
         successors: ir.empty_list(),
         instructions: 0,
         head: 0,
+        problem: None,
     )
-    let mut at = 0u64
-    normal_values(raw, mut at, mut b.fields, mut b.definitions, true)
-    let count = next_id(raw, mut at)
-    b.instructions = count
+}
+
+fn form_params(mut b: NormalBlock, params: List[u32]) {
+    form_results(mut b.fields, mut b.definitions, params)
     b.head = list.len(b.fields)
-    ir.push(mut b.fields, Count(count))
-    for _ in 0u32 .. count {
-        normal_instruction(w, raw, mut at, mut b)?
+    ir.push(mut b.fields, Count(0))
+}
+
+fn form_refused(mut b: NormalBlock, take problem: String) {
+    if b.problem == None {
+        b.problem = Some(take problem)
     }
-    let term = next_byte(raw, mut at)
-    ir.push(mut b.fields, Octet(term - 64))
-    match term {
-        64 => normal_edge(raw, mut at, mut b),
-        65 => {
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            normal_edge(raw, mut at, mut b)
-            normal_edge(raw, mut at, mut b)
+}
+
+fn form_results(mut fields: List[Atom], mut definitions: List[u32], results: List[u32]) {
+    ir.push(mut fields, Count(ir.narrow(list.len(results))))
+    for v in results {
+        ir.push(mut definitions, v)
+        ir.push(mut fields, Value(v))
+    }
+}
+
+fn form_failure(mut fields: List[Atom], mut successors: List[u32], fail: Option[u32]) {
+    match fail {
+        Some(target) => {
+            ir.extend(mut fields, [Octet(1), Block(target)])
+            ir.push(mut successors, target)
         },
-        66 => {
-            ir.push(mut b.fields, Value(next_id(raw, mut at)))
-            let n = next_id(raw, mut at)
-            ir.push(mut b.fields, Count(n))
-            for _ in 0u32 .. n {
-                ir.push(mut b.fields, Bits(ir.word_le(raw, at)))
-                at += 8
-                normal_edge(raw, mut at, mut b)
+        None => ir.push(mut fields, Octet(0)),
+    }
+}
+
+fn form_result(mut b: NormalBlock, v: u32) {
+    ir.push(mut b.definitions, v)
+    ir.push(mut b.fields, Value(v))
+}
+
+fn form_flag(mut b: NormalBlock, flag: Option[u32]) {
+    match flag {
+        Some(v) => {
+            ir.push(mut b.fields, Octet(1))
+            form_result(mut b, v)
+        },
+        None => ir.push(mut b.fields, Octet(0)),
+    }
+}
+
+fn form_operand(mut b: NormalBlock, v: Option[u32]) {
+    match v {
+        Some(v) => ir.extend(mut b.fields, [Octet(1), Value(v)]),
+        None => ir.push(mut b.fields, Octet(0)),
+    }
+}
+
+fn form_shape(w: Writer, mut b: NormalBlock, id: u32) {
+    match resolve_row(w, id) {
+        Some(row) => ir.push(mut b.fields, Shape(row)),
+        None => form_refused(mut b, ir.cat2("invalid writer row ", ir.int_text(id))),
+    }
+}
+
+fn form_edge(mut b: NormalBlock, edge: source.closed_ops.Edge) {
+    ir.push(mut b.successors, edge.target)
+    let mut row: List[Atom] = [Block(edge.target), Count(ir.narrow(list.len(edge.args)))]
+    for v in edge.args {
+        ir.push(mut row, Value(v))
+    }
+    ir.push(mut b.edges, take row)
+    ir.push(mut b.fields, EdgeRow)
+}
+
+fn form_call(
+    mut b: NormalBlock,
+    take callee: List[Atom],
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    let mut row = take callee
+    ir.push(mut row, Count(ir.narrow(list.len(args))))
+    for arg in args {
+        if arg.is_place {
+            ir.extend(mut row, [Octet(1), Address(arg.id)])
+        } else {
+            ir.extend(mut row, [Octet(0), Value(arg.id)])
+        }
+    }
+    form_results(mut row, mut b.definitions, results)
+    form_failure(mut row, mut b.successors, fail)
+    ir.push(mut b.calls, take row)
+    ir.extend(mut b.fields, [Octet(17), CallRow])
+}
+
+fn runtime_callee(op_code: u8) -> List[Atom] {
+    let mut row: List[Atom] = [Octet(2), Octet(op_code)]
+    if op_code == 107 {
+        ir.push(mut row, Shape(LayoutRow(0)))
+    }
+    if op_code >= 27 && op_code <= 29 {
+        ir.push(mut row, Octet(0))
+    }
+    ir.push(mut row, Runtime(op_code))
+    row
+}
+
+fn pointer_callee(op_code: u8, r0: RowRef, r1: RowRef, r2: RowRef) -> List[Atom] {
+    let mut row: List[Atom] = [Octet(2), Octet(op_code)]
+    if op_code >= 114 && op_code <= 124 || op_code == 128 {
+        ir.push(mut row, Shape(r0))
+    }
+    if op_code >= 116 && op_code <= 124 {
+        ir.push(mut row, Shape(r1))
+    }
+    if op_code >= 27 && op_code <= 29 {
+        ir.push(mut row, Octet(0))
+    }
+    ir.push(mut row, PtrRuntime(op_code, r0, r1, r2))
+    row
+}
+
+fn cause_callee(op_code: u8) -> List[Atom] {
+    pointer_callee(op_code, Synthetic(CauseToken), LayoutRow(0), LayoutRow(0))
+}
+
+fn task_callee(
+    op_code: u8,
+    x: Option[RowRef],
+    result: Option[RowRef],
+    callback: Option[RowRef],
+) -> Result[List[Atom], String] {
+    let mut row: List[Atom] = [Octet(2), Octet(op_code)]
+    if spawn_op(op_code) {
+        ir.push(mut row, Shape(require_task_row(x, "spawn input")?))
+    }
+    if spawn_op(op_code)
+        || op_code == 1
+        || op_code == 130
+        || op_code == 4
+        || op_code == 6
+        || op_code == 7
+        || op_code == 8
+        || op_code == 10
+        || op_code == 12
+        || op_code == 13
+        || op_code == 72
+        || op_code == 73
+        || op_code == 181
+        || (op_code >= 183 && op_code <= 185)
+        || task_wait_op(op_code)
+        || queue_item_op(op_code) {
+        ir.push(mut row, Shape(require_task_row(result, "task result")?))
+    }
+    // Polling and blocking joins carry the same arguments and results.
+    let signature = if op_code == 130 {
+        1u8
+    } else {
+        op_code
+    }
+    ir.push(mut row, TaskSig(signature, x, result, callback))
+    Ok(take row)
+}
+
+// The writers of the forms that only a normal member has. A typed or compact body that reaches
+// one is malformed.
+fn emit_form(mut w: Writer, made: List[u32], take operands: List[Atom]) {
+    if !opened_form(mut w) {
+        return
+    }
+    for v in made {
+        ir.push(mut w.forms[w.here].definitions, v)
+    }
+    for atom in operands {
+        ir.push(mut w.forms[w.here].fields, atom)
+    }
+    return
+}
+
+fn opened_form(mut w: Writer) -> bool {
+    opened(mut w)
+    if !w.normal {
+        w.malformed = true
+        return false
+    }
+    w.forms[w.here].instructions += 1
+    return true
+}
+
+fn emit_call_form(
+    mut w: Writer,
+    take callee: List[Atom],
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    if opened_form(mut w) {
+        form_call(mut w.forms[w.here], take callee, args, results, fail)
+    }
+    return
+}
+
+fn normal_runtime(
+    mut w: Writer,
+    op_code: u8,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    emit_call_form(mut w, runtime_callee(op_code), args, results, fail)
+    return
+}
+
+fn refuse_form(mut w: Writer, take problem: String) {
+    if opened_form(mut w) {
+        form_refused(mut w.forms[w.here], take problem)
+    }
+    return
+}
+
+fn emit_descriptor(mut w: Writer, dst: u32, wrapper: u32, index: u32) {
+    emit_form(mut w, [dst], [Octet(3), Value(dst), Callee(wrapper), StaticRef(index), Octet(0)])
+    return
+}
+
+fn emit_intrinsic(
+    mut w: Writer,
+    name: Bytes,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    let mut callee: List[Atom] = [Octet(3), Count(ir.narrow(list.len(name)))]
+    for b in name {
+        ir.push(mut callee, Octet(b))
+    }
+    emit_call_form(mut w, take callee, args, results, fail)
+    return
+}
+
+fn emit_primitive(
+    mut w: Writer,
+    code: u8,
+    signature: u32,
+    values: List[u32],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    let mut args: List[source.closed_ops.CallArg] = ir.empty_list()
+    for v in values {
+        ir.push(mut args, value_arg(v))
+    }
+    let mut payload: Bytes = ir.empty_list()
+    if code == 7 {
+        ir.put_word_le(mut payload, 0u32) // the capacity is counted in bytes
+    }
+    emit_inst(
+        mut w,
+        source.closed_ops.Call(
+            source.closed_ops.PrimitiveCall(code, take payload),
+            signature,
+            take args,
+            ir.dup(results),
+            fail,
+        ),
+    )
+    return
+}
+
+fn normal_inst(mut w: Writer, inst: source.closed_ops.Inst) {
+    let mut b = replace(mut w.forms[w.here], empty_form())
+    b.instructions += 1
+    form_inst(w, mut b, inst)
+    w.forms[w.here] = take b
+    return
+}
+
+// CoreIR numbers its instructions apart from a typed body, and states each call as a row.
+fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
+    match inst {
+        Const(dst, bits) => {
+            ir.push(mut b.fields, Octet(0))
+            form_result(mut b, dst)
+            ir.push(mut b.fields, Bits(bits))
+        },
+        Static(dst, id) => {
+            ir.push(mut b.fields, Octet(1))
+            form_result(mut b, dst)
+            ir.push(mut b.fields, StaticRef(id))
+        },
+        Function(dst, id) => {
+            ir.push(mut b.fields, Octet(2))
+            form_result(mut b, dst)
+            ir.push(mut b.fields, Callee(id))
+        },
+        Unary(dst, kind, x, fail) => {
+            ir.push(mut b.fields, Octet(4))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Octet(kind), Value(x)])
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        Binary(dst, kind, x, y, fail) => {
+            ir.push(mut b.fields, Octet(5))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Octet(kind), Value(x), Value(y)])
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        Compare(dst, kind, x, y) => {
+            ir.push(mut b.fields, Octet(6))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Octet(kind), Value(x), Value(y)])
+        },
+        Convert(dst, flag, x, mode) => {
+            ir.push(mut b.fields, Octet(7))
+            form_result(mut b, dst)
+            form_flag(mut b, flag)
+            ir.extend(mut b.fields, [Value(x), Octet(mode)])
+        },
+        IntOp(dst, overflow, kind, mode, x, y) => {
+            ir.push(mut b.fields, Octet(8))
+            form_result(mut b, dst)
+            form_flag(mut b, overflow)
+            ir.extend(mut b.fields, [Octet(kind), Octet(mode), Value(x), Value(y)])
+        },
+        FloatFma(dst, x, y, z) => {
+            ir.push(mut b.fields, Octet(9))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Value(x), Value(y), Value(z)])
+        },
+        ScalarUnary(dst, kind, x) => {
+            ir.push(mut b.fields, Octet(10))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Octet(kind), Value(x)])
+        },
+        Locate(at, fail) => {
+            ir.extend(mut b.fields, [Octet(11), Address(at)])
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        Load(dst, at, mode) => {
+            ir.push(mut b.fields, Octet(12))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Address(at), Octet(mode)])
+        },
+        Store(at, v) => ir.extend(mut b.fields, [Octet(13), Address(at), Value(v)]),
+        SlotLive(id) => ir.extend(mut b.fields, [Octet(14), Slot(id)]),
+        SlotDead(id) => ir.extend(mut b.fields, [Octet(15), Slot(id)]),
+        Call(
+            callee,
+            signature,
+            args,
+            results,
+            fail,
+        ) => form_call_inst(mut b, callee, signature, args, results, fail),
+        Address(dst, at) => {
+            ir.push(mut b.fields, Octet(18))
+            form_result(mut b, dst)
+            ir.push(mut b.fields, Address(at))
+        },
+        Create(dst, available, entry, kind, site, charge, capacity, count, extra) => {
+            ir.push(mut b.fields, Octet(19))
+            form_result(mut b, dst)
+            form_result(mut b, available)
+            form_flag(mut b, entry)
+            form_create_kind(w, mut b, kind)
+            match site {
+                SiteHeap(place) => ir.push(mut b.fields, Octet(place)),
+                SiteRegion(v) => ir.extend(mut b.fields, [Octet(2), Value(v)]),
+                SiteLike(v) => ir.extend(mut b.fields, [Octet(1), Value(v)]),
+                SiteLent(v) => ir.extend(mut b.fields, [Octet(3), Value(v)]),
+                SiteBorrowed(place, v) => ir.extend(mut b.fields, [Octet(place), Value(v)]),
             }
-            normal_edge(raw, mut at, mut b)
+            ir.push(mut b.fields, Value(charge.amount))
+            form_operand(mut b, charge.overflow)
+            ir.extend(
+                mut b.fields,
+                [
+                    Octet(
+                        if capacity {
+                            1u8
+                        } else {
+                            0u8
+                        },
+                    ),
+                    Value(count),
+                    Bits(extra),
+                ],
+            )
         },
-        67 => normal_values(raw, mut at, mut b.fields, mut b.definitions, false),
-        68 | 70 => (),
-        69 => normal_raise(raw, mut at, mut b)?,
-        _ => return Error(ir.cat2("unsupported CoreIR terminator ", ir.int_text(term))),
+        Discard(v, price) => ir.extend(mut b.fields, [Octet(20), Value(v), Value(price)]),
+        Copy(dst, from, length, overlap, raw) => {
+            ir.extend(
+                mut b.fields,
+                [
+                    Octet(
+                        if raw {
+                            44u8
+                        } else {
+                            22u8
+                        },
+                    ),
+                    Address(dst),
+                    Address(from),
+                ],
+            )
+            match length {
+                CopyWhole => ir.push(mut b.fields, Octet(0)),
+                CopyCount(n) => ir.extend(mut b.fields, [Octet(1), Value(n)]),
+                CopyBytes(n) => ir.extend(mut b.fields, [Octet(2), Value(n)]),
+            }
+            if !raw {
+                ir.push(mut b.fields, Octet(overlap))
+            }
+        },
+        Grow(dst, available, at, charge, extra, capacity, moved, refund) => {
+            ir.push(mut b.fields, Octet(23))
+            form_result(mut b, dst)
+            form_result(mut b, available)
+            ir.extend(mut b.fields, [Address(at), Value(charge.amount)])
+            form_operand(mut b, charge.overflow)
+            ir.extend(mut b.fields, [Bits(extra), Value(capacity), Value(moved), Value(refund)])
+        },
+        TagRead(dst, at) => {
+            ir.push(mut b.fields, Octet(24))
+            form_result(mut b, dst)
+            ir.push(mut b.fields, Address(at))
+        },
+        TagWrite(at, arm) => ir.extend(mut b.fields, [Octet(25), Address(at), Count(arm)]),
+        RegionOpen(dst) => {
+            ir.push(mut b.fields, Octet(26))
+            form_result(mut b, dst)
+        },
+        RegionClose(v) => ir.extend(mut b.fields, [Octet(27), Value(v)]),
+        RegionTrim(
+            d,
+            r,
+            x,
+            y,
+            n,
+        ) => ir.extend(mut b.fields, [Octet(28), Value(d), Value(r), Value(x), Value(y), Value(n)]),
+        Drop(at, row, fail) => {
+            ir.extend(mut b.fields, [Octet(31), Address(at)])
+            form_shape(w, mut b, row)
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        Share(dst, node, kind) => {
+            ir.push(mut b.fields, Octet(34))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Value(node), Octet(kind)])
+        },
+        Step(fail) => {
+            ir.push(mut b.fields, Octet(37))
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        VecOp(dst, code, x, y, fail) => {
+            ir.push(mut b.fields, Octet(41))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Octet(code), Value(x)])
+            form_operand(mut b, y)
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        VecTernary(dst, code, x, y, z) => {
+            ir.push(mut b.fields, Octet(51))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Octet(code), Value(x), Value(y), Value(z)])
+        },
+        VecShuffle(dst, x, y, _, lanes) => {
+            ir.push(mut b.fields, Octet(52))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Value(x), Value(y), Count(ir.narrow(list.len(lanes)))])
+            for lane in lanes {
+                ir.push(mut b.fields, Octet(lane))
+            }
+        },
+        VecGetLane(dst, v, lane) => {
+            ir.push(mut b.fields, Octet(53))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Value(v), Octet(lane)])
+        },
+        VecPutLane(
+            at,
+            v,
+            n,
+        ) => ir.extend(mut b.fields, [Octet(42), Address(at), Value(v), Value(n)]),
+        Point(None) => ir.push(mut b.fields, Octet(50)),
+        ClosureInit(
+            at,
+            code,
+            env,
+        ) => ir.extend(mut b.fields, [Octet(54), Address(at), Value(code), Value(env)]),
+        CarrierInit(at, held) => {
+            ir.extend(mut b.fields, [Octet(55), Address(at)])
+            form_carrier(mut b, held)
+        },
+        SeqItem(
+            to,
+            item,
+            false,
+        ) => ir.extend(mut b.fields, [Octet(56), Address(to), Address(item)]),
+        BoundBytesEnter(fits, available, n) => {
+            ir.push(mut b.fields, Octet(29))
+            form_result(mut b, fits)
+            form_result(mut b, available)
+            ir.push(mut b.fields, Value(n))
+        },
+        BoundBytesLeave => ir.push(mut b.fields, Octet(30)),
+        BoundStepsEnter(
+            true,
+            dst,
+            _,
+            n,
+        ) => form_call(mut b, runtime_callee(145), [value_arg(n)], [dst], None),
+        BoundStepsEnter(
+            _,
+            fits,
+            Some(site),
+            n,
+        ) => form_call(mut b, runtime_callee(30), [value_arg(n)], [fits, site], None),
+        BoundStepsLeave(
+            true,
+            Some(caught),
+            Some(site),
+        ) => form_call(mut b, runtime_callee(32), ir.empty_list(), [caught, site], None),
+        BoundStepsLeave(
+            false,
+            _,
+            _,
+        ) => form_call(mut b, runtime_callee(31), ir.empty_list(), ir.empty_list(), None),
+        IsolateEnter(
+            entered,
+            available,
+        ) => form_call(mut b, runtime_callee(27), ir.empty_list(), [entered, available], None),
+        IsolateLeave => form_call(
+            mut b,
+            runtime_callee(28),
+            ir.empty_list(),
+            ir.empty_list(),
+            None,
+        ),
+        IsolateCatchCauses(
+            causes,
+            fail,
+        ) => form_call(mut b, cause_callee(29), ir.empty_list(), [causes], fail),
+        IsolateFailCauses(
+            causes,
+            fail,
+        ) => form_call(mut b, cause_callee(153), [value_arg(causes)], ir.empty_list(), fail),
+        IsolateCauseItem(
+            dst,
+            at,
+            row,
+        ) => form_call(
+            mut b,
+            pointer_callee(19, LayoutRow(row), LayoutRow(0), LayoutRow(0)),
+            [value_arg(at)],
+            [dst],
+            None,
+        ),
+        IsolateCauseNext(
+            dst,
+            at,
+        ) => form_call(mut b, cause_callee(18), [value_arg(at)], [dst], None),
+        _ => form_refused(mut b, "unsupported checked CoreIR instruction"),
     }
-    if at != list.len(raw) {
-        return Error("trailing checked block operands")
+}
+
+fn form_call_inst(
+    mut b: NormalBlock,
+    callee: source.closed_ops.CallCallee,
+    signature: u32,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    let row: List[Atom] = match callee {
+        DirectCall(target) => {
+            if signature != target {
+                form_refused(mut b, "inconsistent direct call signature")
+            }
+            [Octet(0), Callee(target), Signature(target)]
+        },
+        IndirectCall(v) => [Octet(1), Value(v), Callback(signature)],
+        ClosureCall(at) => [Octet(4), Address(at), Callback(signature)],
+        PrimitiveCall(0, _) => runtime_callee(85),
+        PrimitiveCall(5, _) => [Octet(2), Octet(102), StaticString(signature)],
+        PrimitiveCall(7, _) => runtime_callee(107),
+        PrimitiveCall(10, _) => runtime_callee(104),
+        PrimitiveCall(code, _) => {
+            form_refused(mut b, ir.cat2("unsupported CoreIR runtime operation ", ir.int_text(code)))
+            ir.empty_list()
+        },
     }
-    Ok(take b)
+    form_call(mut b, take row, args, results, fail)
+}
+
+fn form_create_kind(w: Writer, mut b: NormalBlock, kind: source.closed_ops.CreateKind) {
+    match kind {
+        CreateSeq(15, storage, _) => ir.extend(mut b.fields, [Octet(0), Storage(storage)]),
+        CreateSeq(4, _, _) => ir.extend(mut b.fields, [Octet(0), Octet(3), Octet(0), Octet(6)]),
+        CreateSeq(..) => form_refused(mut b, "unsupported sequence element"),
+        CreateBox(row) => {
+            ir.push(mut b.fields, Octet(1))
+            form_shape(w, mut b, row)
+        },
+        CreateRegionBuf => ir.push(mut b.fields, Octet(2)),
+        CreateResource(grant, row) => {
+            ir.extend(mut b.fields, [Octet(3), Bits(grant)])
+            form_shape(w, mut b, row)
+        },
+    }
+}
+
+fn form_carrier(mut b: NormalBlock, held: source.closed_ops.CarrierInit) {
+    match held {
+        CarrierEmpty => ir.push(mut b.fields, Octet(0)),
+        CarrierRaw(
+            p,
+            n,
+            capacity,
+        ) => ir.extend(mut b.fields, [Octet(1), Value(p), Value(n), Value(capacity)]),
+        CarrierSlice(
+            from,
+            low,
+            high,
+        ) => ir.extend(mut b.fields, [Octet(2), Address(from), Value(low), Value(high)]),
+        CarrierDescHeader(v) => ir.extend(mut b.fields, [Octet(6), Value(v)]),
+        CarrierDescDelta(v) => ir.extend(mut b.fields, [Octet(7), Value(v)]),
+        CarrierAddrRaw(
+            at,
+            n,
+            capacity,
+        ) => ir.extend(mut b.fields, [Octet(8), Address(at), Value(n), Value(capacity)]),
+        CarrierInlineText(at) => ir.extend(mut b.fields, [Octet(11), Address(at)]),
+        _ => form_refused(mut b, "unsupported storage carrier"),
+    }
+}
+
+fn normal_term(mut w: Writer, term: source.closed_ops.Term) {
+    let mut b = replace(mut w.forms[w.here], empty_form())
+    match term {
+        Jump(edge) => {
+            ir.push(mut b.fields, Octet(0))
+            form_edge(mut b, edge)
+        },
+        Branch(on, yes, no) => {
+            ir.extend(mut b.fields, [Octet(1), Value(on)])
+            form_edge(mut b, yes)
+            form_edge(mut b, no)
+        },
+        Switch(on, arms, otherwise) => {
+            ir.extend(mut b.fields, [Octet(2), Value(on), Count(ir.narrow(list.len(arms)))])
+            for arm in arms {
+                ir.push(mut b.fields, Bits(arm.value))
+                form_edge(mut b, arm.edge)
+            }
+            form_edge(mut b, otherwise)
+        },
+        Return(values) => {
+            ir.extend(mut b.fields, [Octet(3), Count(ir.narrow(list.len(values)))])
+            for v in values {
+                ir.push(mut b.fields, Value(v))
+            }
+        },
+        Unreachable => ir.push(mut b.fields, Octet(4)),
+        Raise(cause, fail) => {
+            ir.push(mut b.fields, Octet(5))
+            match cause {
+                RaiseUnwrap(None) => ir.extend(mut b.fields, [Octet(0), Octet(0)]),
+                RaiseUnwrap(Some(at)) => ir.extend(mut b.fields, [Octet(0), Octet(1), Address(at)]),
+                RaiseBounds => ir.push(mut b.fields, Octet(1)),
+                RaiseAssert(at) => ir.extend(mut b.fields, [Octet(2), Address(at)]),
+                RaiseCompare(
+                    x,
+                    y,
+                    text,
+                    code,
+                ) => ir.extend(
+                    mut b.fields,
+                    [Octet(4), Address(x), Address(y), Address(text), Octet(code)],
+                ),
+                RaiseCapacity(x, y) => ir.extend(mut b.fields, [Octet(3), Value(x), Value(y)]),
+            }
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        Propagate => ir.push(mut b.fields, Octet(6)),
+    }
+    w.forms[w.here] = take b
+    return
 }
 
 type Numbering {
@@ -724,7 +802,8 @@ type Plan {
     insts: u64,
 }
 
-fn plan_blocks(w: Writer, mut p: Plan) -> Result[List[NormalBlock], String] {
+// Give the blocks that an edge reaches from the entry, in depth-first order.
+fn plan_blocks(mut w: Writer, mut p: Plan) -> Result[List[NormalBlock], String] {
     let mut queue: List[u32] = [0u32]
     let mut blocks: List[NormalBlock] = ir.empty_list()
     while let Some(id) = ir.pop(mut queue) {
@@ -732,7 +811,15 @@ fn plan_blocks(w: Writer, mut p: Plan) -> Result[List[NormalBlock], String] {
             continue
         }
         let _ = number_row(mut p.blocks, id)
-        let b = normal_block(w, w.blocks[int.widen(id)])?
+        let at: u64 = int.widen(id)
+        if w.malformed || !w.sealed[at] {
+            return Error("unfinished checked block")
+        }
+        let mut b = replace(mut w.forms[at], empty_form())
+        if let Some(problem) = b.problem {
+            return Error(ir.dup(problem))
+        }
+        b.fields[b.head] = Count(b.instructions)
         for v in b.definitions {
             let _ = number_row(mut p.values, v)
         }
