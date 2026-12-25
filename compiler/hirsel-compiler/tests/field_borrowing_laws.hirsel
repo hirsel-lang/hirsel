@@ -642,3 +642,334 @@ fn field_borrowing_resumed_and_short_checkpoints() {
     let (back_path, back_rule, back_rechecked) = field_short_check(mut short_cp, base)
     assert(back_path == "short_check" && back_rule == "" && back_rechecked == 1)
 }
+
+fn field_admit_and_run(
+    take module: source.syntax.Module,
+    expect_loan: source.borrow_contract.ParamAccess,
+    expect_anchor: List[u32],
+) {
+    let mut m = take module
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(clone(r.message)),
+    }
+    let Some(entry) = c.entry else {
+        fail("missing entry")
+    }
+    let groups = match closed.normalized_program(m, c, entry) {
+        Ok(take gs) => take gs,
+        Error(why) => fail("normalized_program: \(why)"),
+    }
+    let limits = admission.publication.Limits(
+        recipe_bytes: 524288,
+        closure_objects: 32,
+        object_bytes: 524288,
+        decoded_bytes: 8388608,
+        members: 256,
+        edges: 512,
+        nesting: 64,
+    )
+    let mut count = 0u64
+    let mut found_loan = false
+    let mut found_anchor = list.is_empty(expect_anchor)
+    for group in groups {
+        for item in group {
+            if list.len(item.body) < 10 || list.slice(item.body, 0, 10) != b"HIRBODY\x00\x16\x00" {
+                fail("expected v22 HIRBODY magic")
+            }
+            let mut d = admission.publication.debit(limits, [0; 32])
+            let decoded = match admission.publication.verify_body(item.body, mut d) {
+                Ok(take dec) => take dec,
+                Error(e) => fail(admission.publication.publication_error(e)),
+            }
+            for sig in view decoded.module.tables.signatures {
+                let mut place_count = 0u64
+                let mut matched_loan = false
+                for p in view sig.params {
+                    if p.mode == 1 {
+                        place_count += 1
+                        if p.loan == source.borrow_contract.LOAN_PARTIAL
+                            && p.access == expect_loan {
+                            matched_loan = true
+                        }
+                    }
+                }
+                if matched_loan {
+                    assert(place_count == 1)
+                    found_loan = true
+                }
+                for a in view sig.anchors {
+                    if a.source == 0 && a.path == expect_anchor {
+                        found_anchor = true
+                    }
+                }
+            }
+            count += 1
+        }
+    }
+    assert(count > 0 && found_loan && found_anchor)
+    let bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("native.bodies: \(why)"),
+    }
+    let ran = rn_start_in(rn_vm(), c, bodies)
+    assert(ran.result != None && ran.label == "" && ran.leaked == 0)
+}
+
+@test
+fn field_borrowing_gate3_reader_end_to_end() {
+    let public_src =
+        #|pub opaque type Reader { input: Bytes, at: u64 } parts { data = input, cursor = at }
+        #|pub fn next(mut r: Reader {data, mut cursor}, n: u64) -> View[Bytes] in r.data noalloc {
+        #|    let begin = r.at
+        #|    r.at += n
+        #|    list.slice(r.input, begin, r.at)
+        #|}
+        #|fn clear(mut r: Reader) noalloc { list.clear(mut r.input) }
+        #|fn windows(mut r: Reader, w: u64) -> bool noalloc {
+        #|    let a = next(mut r, w)
+        #|    let b = next(mut r, list.len(a))
+        #|    a == b && a[0] == 97 && b[1] == 98
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut r = Reader(input: b"abab!", at: 0)
+        #|    assert(windows(mut r, 2))
+        #|    assert(r.at == 4 && list.len(r.input) == 5)
+        #|    Ok(())
+        #|}
+        #|
+    let private_src = swap(
+        swap(
+            swap(
+                swap(swap(public_src, "pub fn next", "fn next_priv"), " {data, mut cursor}", ""),
+                "in r.data",
+                "in r",
+            ),
+            "next(mut r, w)",
+            "next_priv(mut r, w)",
+        ),
+        "next(mut r, list.len(a))",
+        "next_priv(mut r, list.len(a))",
+    )
+    let want_loan = source.borrow_contract.ParamAccess(reads: [[0]], writes: [[1]])
+    for src in [clone(public_src), clone(private_src)] {
+        field_admit_and_run(inc_read_units([("guest", clone(src))]), clone(want_loan), [0])
+        field_expect(swap(src, "    a == b", "    clear(mut r)\n    a == b"), "OWN-10")
+    }
+}
+
+@test
+fn field_borrowing_gate3_lru_end_to_end() {
+    let src =
+        #|const NONE: u64 = 18446744073709551615
+        #|pub opaque type Lru[K: key + shareable, V]: shareable + send {
+        #|    cap: u64,
+        #|    index: Map[K, u64],
+        #|    entries: List[Option[(K, V)]],
+        #|    prev: List[u64],
+        #|    next: List[u64],
+        #|    free: u64,
+        #|    head: u64,
+        #|    tail: u64,
+        #|    live: u64,
+        #|} parts {
+        #|    items = {entries, index},
+        #|    order = {prev, next, head, tail},
+        #|}
+        #|pub fn with_capacity[K: key + shareable, V](cap: u64) -> Lru[K, V] {
+        #|    Lru(cap, index: map.new(), entries: list.new(), prev: list.new(), next: list.new(), free: NONE, head: NONE, tail: NONE, live: 0)
+        #|}
+        #|fn detach[K: key + shareable, V](mut c: Lru[K, V], idx: u64) noalloc {
+        #|    let p = c.prev[idx]
+        #|    let n = c.next[idx]
+        #|    if p == NONE { c.head = n } else { c.next[p] = n }
+        #|    if n == NONE { c.tail = p } else { c.prev[n] = p }
+        #|    c.prev[idx] = NONE
+        #|    c.next[idx] = NONE
+        #|}
+        #|fn attach_front[K: key + shareable, V](mut c: Lru[K, V], idx: u64) noalloc {
+        #|    let old_head = c.head
+        #|    c.prev[idx] = NONE
+        #|    c.next[idx] = old_head
+        #|    if old_head == NONE { c.tail = idx } else { c.prev[old_head] = idx }
+        #|    c.head = idx
+        #|}
+        #|fn promote_slot[K: key + shareable, V](mut c: Lru[K, V], idx: u64) noalloc {
+        #|    if idx != c.head {
+        #|        detach(mut c, idx)
+        #|        attach_front(mut c, idx)
+        #|    }
+        #|}
+        #|pub fn peek[K: key + shareable, V](c: Lru[K, V], key: K) -> Option[View[V]] in c.items noalloc {
+        #|    let Some(idx) = map.get(c.index, key) else { return None }
+        #|    match c.entries[idx] { Some((_, v)) => Some(v), None => None }
+        #|}
+        #|pub fn touch[K: key + shareable, V](mut c: Lru[K, V] {items, mut order}, key: K) -> bool noalloc {
+        #|    let Some(idx) = option.copied(map.get(c.index, key)) else { return false }
+        #|    promote_slot(mut c, idx)
+        #|    true
+        #|}
+        #|pub fn put[K: key + shareable, V](mut c: Lru[K, V], take key: K, take value: V) {
+        #|    let k2: K = clone(key)
+        #|    let slot = list.len(c.entries)
+        #|    list.push(mut c.entries, Some((take key, take value)))
+        #|    list.push(mut c.prev, NONE)
+        #|    list.push(mut c.next, NONE)
+        #|    map.insert(mut c.index, take k2, slot)
+        #|    attach_front(mut c, slot)
+        #|    c.live += 1
+        #|}
+        #|pub fn remove[K: key + shareable, V](mut c: Lru[K, V], key: K) -> Option[V] {
+        #|    let Some(idx) = map.remove(mut c.index, key) else { return None }
+        #|    detach(mut c, idx)
+        #|    c.live -= 1
+        #|    match replace(mut c.entries[idx], None) { Some((_, take v)) => Some(take v), None => None }
+        #|}
+        #|fn head_key(c: Lru[u64, Bytes]) -> u64 noalloc {
+        #|    if c.head == NONE { return NONE }
+        #|    match c.entries[c.head] { Some((k, _)) => k, None => NONE }
+        #|}
+        #|fn next_key(v: Bytes) -> u64 noalloc { int.widen(v[0]) }
+        #|fn lookup(mut c: Lru[u64, Bytes], k1: u64) -> bool noalloc {
+        #|    let Some(a) = peek(c, k1) else { return false }
+        #|    let k2 = next_key(a)
+        #|    if !touch(mut c, k2) { return false }
+        #|    let Some(b) = peek(c, k2) else { return false }
+        #|    a == b
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut c: Lru[u64, Bytes] = with_capacity(3)
+        #|    put(mut c, 2, [2, 10, 20])
+        #|    put(mut c, 1, [2, 10, 20])
+        #|    put(mut c, 3, [9, 99])
+        #|    assert(head_key(c) == 3)
+        #|    assert(lookup(mut c, 1))
+        #|    assert(head_key(c) == 2)
+        #|    Ok(())
+        #|}
+        #|
+    let want_loan = source.borrow_contract.ParamAccess(
+        reads: [[1], [2]],
+        writes: [[3], [4], [6], [7]],
+    )
+    field_admit_and_run(inc_read_units([("guest", clone(src))]), want_loan, [2])
+    let mut_lookup = swap(
+        src,
+        "fn lookup(mut c: Lru[u64, Bytes], k1: u64) -> bool noalloc {",
+        "fn lookup(mut c: Lru[u64, Bytes], k1: u64) -> bool {",
+    )
+    field_expect(
+        swap(mut_lookup, "if !touch(mut c, k2) { return false }", "put(mut c, k2, b\"x\")"),
+        "OWN-10",
+    )
+    field_expect(
+        swap(mut_lookup, "if !touch(mut c, k2) { return false }", "let _ = remove(mut c, k2)"),
+        "OWN-10",
+    )
+}
+
+@test
+fn field_borrowing_gate3_cross_package_live_end_to_end() {
+    let lib =
+        #|pub opaque type Session {
+        #|    current_book: Bytes,
+        #|    queue: List[u64],
+        #|} parts {
+        #|    state = current_book,
+        #|    commands = queue,
+        #|}
+        #|pub fn open(take book: Bytes) -> Session {
+        #|    Session(current_book: take book, queue: list.new())
+        #|}
+        #|pub fn book(s: Session) -> View[Bytes] in s.state noalloc {
+        #|    view s.current_book
+        #|}
+        #|pub fn enqueue(mut s: Session {mut commands}, cmd: u64) {
+        #|    list.push(mut s.queue, cmd)
+        #|}
+        #|pub fn reset(mut s: Session) {
+        #|    list.clear(mut s.current_book)
+        #|}
+        #|pub fn queued(s: Session) -> u64 noalloc {
+        #|    list.len(s.queue)
+        #|}
+        #|
+    let app =
+        #|pub opaque type Live {
+        #|    session: lib.session.Session,
+        #|    next_handle: u64,
+        #|} parts {
+        #|    state = session.state,
+        #|    commands = {session.commands, next_handle},
+        #|}
+        #|pub fn get(r: Live) -> View[Bytes] in r.state noalloc {
+        #|    lib.session.book(r.session)
+        #|}
+        #|pub fn submit(mut r: Live {mut commands}) -> u64 {
+        #|    r.next_handle += 1
+        #|    lib.session.enqueue(mut r.session, r.next_handle)
+        #|    r.next_handle
+        #|}
+        #|pub fn pull(mut r: Live) {
+        #|    lib.session.reset(mut r.session)
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut live = Live(session: lib.session.open(b"book-v1"), next_handle: 0)
+        #|    let a = get(live)
+        #|    let h = submit(mut live)
+        #|    assert(a == b"book-v1" && h == 1 && live.next_handle == 1 && lib.session.queued(live.session) == 1)
+        #|    Ok(())
+        #|}
+        #|
+    let want_loan = source.borrow_contract.ParamAccess(reads: [], writes: [[0, 1], [1]])
+    field_admit_and_run(field_graph(lib, app), want_loan, [0, 0])
+    let mut bad_pull = field_graph(
+        lib,
+        swap(app, "let h = submit(mut live)", "pull(mut live)\n    let h = 1u64"),
+    )
+    field_verdict(mut bad_pull, "OWN-10")
+    let mut bad_private = field_graph(lib, swap(app, "session.state", "session.current_book"))
+    field_verdict(mut bad_private, "PROG-2")
+}
+
+@test
+fn field_borrowing_gate3_cross_package_negative_repair_parity() {
+    let lib_good =
+        #|pub opaque type R { input: Bytes, x: u64, y: u64 } parts { data = input, cursor = x }
+        #|pub fn peek(r: R) -> View[Bytes] in r.data { view r.input }
+        #|pub fn bump(mut r: R {data, mut cursor}) { r.x += 1 }
+        #|
+    let lib_wide = swap(lib_good, " {data, mut cursor}", "")
+    let app =
+        "pub fn read(mut r: lib.session.R) -> u64 { let a = lib.session.peek(r); lib.session.bump(mut r); list.len(a) }\n"
+    let mut session = check.session()
+    for (
+        lib,
+        want_rule,
+    ) in [
+        (clone(lib_good), ""),
+        (clone(lib_wide), "OWN-10"),
+        (clone(lib_good), ""),
+        (clone(lib_wide), "OWN-10"),
+        (clone(lib_good), ""),
+    ] {
+        let mut warm_m = field_graph(clone(lib), app)
+        let mut fresh_m = field_graph(lib, app)
+        let cold = check.check(mut fresh_m)
+        let warm = check.check_session(mut session, mut warm_m)
+        match (cold, warm) {
+            (
+                Ok(a),
+                Ok((b, _)),
+            ) => assert(want_rule == "" && a.borrow_contracts == b.borrow_contracts),
+            (Error(a), Error(b)) => {
+                assert(a.span == b.span && a.detail == b.detail)
+                let Some(f) = check.finding(a) else {
+                    fail(a.message)
+                }
+                assert(f.rule == want_rule)
+            }
+            _ => fail("cross-package warm and fresh differ"),
+        }
+    }
+}
