@@ -8,14 +8,15 @@ const xstats_env: Inline[u64, 2] = [0x585f4c4553524948, 0x5354415453]
 // tls_cache_refused=
 const refused_text: Inline[u64, 3] = [0x686361635f736c74, 0x6573756665725f65, 0x3d64]
 
-// Rows chain sessions by the first byte of their scope, newest first. No
-// retained ticket expires before `soonest`.
+// Rows chain retained tickets by the first byte of their scope, newest first,
+// and an intrusive FIFO list tracks insertion order for O(1) eviction.
 type TlsCache {
     lock: u64,
     limit: u64,
     used: u64,
     refused: u64,
-    soonest: u64,
+    fifo_head: u64,
+    fifo_tail: u64,
     rows: Inline[u64, 256]
 }
 
@@ -32,6 +33,9 @@ type TlsSession {
 // Ticket bytes follow this header. Only the derived PSK enters the cache.
 type TlsCachedTicket {
     next: u64,
+    prev: u64,
+    fifo_next: u64,
+    fifo_prev: u64,
     scope: Inline[u64, 4],
     suite: u64,
     secret: Inline[u64, 6],
@@ -64,7 +68,6 @@ fn tls_cache(ctx: u64) -> Outcome noalloc {
         } else {
             let cache = rt.borrow_mut(TlsCache, next)
             cache.limit = limit.value
-            cache.soonest = 0xffffffffffffffff
             if rt.atomic_cas64(slot, 0, next, AcqRel) != 0 {
                 c_void.free(next)
             }
@@ -75,7 +78,19 @@ fn tls_cache(ctx: u64) -> Outcome noalloc {
 
 @private_kernel
 fn tls_cache_lock(cache: u64) noalloc {
-    while rt.atomic_cas64(cache, 0, 1, Acquire) != 0 {}
+    let mut spins: u64 = 1
+    while rt.atomic_cas64(cache, 0, 1, Acquire) != 0 {
+        while rt.atomic_load64(cache, Relaxed) != 0 {
+            let mut i: u64 = 0
+            while i < spins {
+                rt.spin_hint()
+                i = i + 1
+            }
+            if spins < 64 {
+                spins = spins + spins
+            }
+        }
+    }
 }
 
 @private_kernel
@@ -110,52 +125,97 @@ fn tls_free_sessions(first: u64) noalloc {
     }
 }
 
-// Unlink the row's expired sessions onto `dead`. With a scope, also unlink
-// and return its newest live session. The caller holds the lock.
+// Link `p` at the head of its bucket and at the tail of the FIFO list.
+// The caller holds the lock.
 @private_kernel
-fn tls_sweep(cache: u64, row: u64, scope: u64, at: u64, dead: u64) -> u64 noalloc {
+fn tls_link(cache: u64, p: u64) noalloc {
     let q = rt.borrow_mut(TlsCache, cache)
-    let mut link = cache + rt.offset_of(TlsCache, rows) + row * 8
-    let mut found = 0
-    while rt.load64(link) != 0 {
-        let p = rt.load64(link)
-        let s = rt.borrow_mut(TlsCachedTicket, p)
-        let live = s.received <= at && at < s.expires
-        let chosen = live
-            && found == 0
-            && scope != 0
-            && same(p + rt.offset_of(TlsCachedTicket, scope), scope, 32)
-        if live && !chosen {
-            if s.expires < q.soonest {
-                q.soonest = s.expires
-            }
-            link = p
-        } else {
-            rt.store64(link, s.next)
-            q.used = q.used - bytes[TlsCachedTicket] - s.size
-            if chosen {
-                s.next = 0
-                found = p
-            } else {
-                s.next = rt.load64(dead)
-                rt.store64(dead, p)
-            }
-        }
+    let s = rt.borrow_mut(TlsCachedTicket, p)
+    let row = rt.load8(p + rt.offset_of(TlsCachedTicket, scope))
+    let link = cache + rt.offset_of(TlsCache, rows) + row * 8
+    let head = rt.load64(link)
+    s.next = head
+    s.prev = 0
+    if head != 0 {
+        let h = rt.borrow_mut(TlsCachedTicket, head)
+        h.prev = p
     }
-    found
+    rt.store64(link, p)
+    s.fifo_next = 0
+    s.fifo_prev = q.fifo_tail
+    if q.fifo_tail != 0 {
+        let t = rt.borrow_mut(TlsCachedTicket, q.fifo_tail)
+        t.fifo_next = p
+    } else {
+        q.fifo_head = p
+    }
+    q.fifo_tail = p
+    q.used = q.used + bytes[TlsCachedTicket] + s.size
+}
+
+// Unlink `p` from both its bucket and the FIFO list in O(1).
+// The caller holds the lock.
+@private_kernel
+fn tls_unlink(cache: u64, p: u64) noalloc {
+    let q = rt.borrow_mut(TlsCache, cache)
+    let s = rt.borrow_mut(TlsCachedTicket, p)
+    let row = rt.load8(p + rt.offset_of(TlsCachedTicket, scope))
+    let link = cache + rt.offset_of(TlsCache, rows) + row * 8
+    if s.prev != 0 {
+        let pr = rt.borrow_mut(TlsCachedTicket, s.prev)
+        pr.next = s.next
+    } else {
+        rt.store64(link, s.next)
+    }
+    if s.next != 0 {
+        let nx = rt.borrow_mut(TlsCachedTicket, s.next)
+        nx.prev = s.prev
+    }
+    if s.fifo_prev != 0 {
+        let fp = rt.borrow_mut(TlsCachedTicket, s.fifo_prev)
+        fp.fifo_next = s.fifo_next
+    } else {
+        q.fifo_head = s.fifo_next
+    }
+    if s.fifo_next != 0 {
+        let fnx = rt.borrow_mut(TlsCachedTicket, s.fifo_next)
+        fnx.fifo_prev = s.fifo_prev
+    } else {
+        q.fifo_tail = s.fifo_prev
+    }
+    s.next = 0
+    s.prev = 0
+    s.fifo_next = 0
+    s.fifo_prev = 0
+    q.used = q.used - bytes[TlsCachedTicket] - s.size
 }
 
 @private_kernel
 fn tls_take_session(session: u64) -> u64 noalloc {
     let scope = session + rt.offset_of(TlsSession, scope)
     let cache = rt.borrow(TlsSession, session).cache
-    let dead = rt.stack_alloc(8, 8)
-    rt.store64(dead, 0)
+    let mut dead: u64 = 0
+    let mut found: u64 = 0
     let at = tls_ticket_time()
+    let link = cache + rt.offset_of(TlsCache, rows) + rt.load8(scope) * 8
     tls_cache_lock(cache)
-    let found = tls_sweep(cache, rt.load8(scope), scope, at, dead)
+    let mut p = rt.load64(link)
+    while p != 0 && found == 0 {
+        let s = rt.borrow_mut(TlsCachedTicket, p)
+        let next = s.next
+        let live = s.received <= at && at < s.expires
+        if !live {
+            tls_unlink(cache, p)
+            s.next = dead
+            dead = p
+        } else if same(p + rt.offset_of(TlsCachedTicket, scope), scope, 32) {
+            tls_unlink(cache, p)
+            found = p
+        }
+        p = next
+    }
     tls_cache_unlock(cache)
-    tls_free_sessions(rt.load64(dead))
+    tls_free_sessions(dead)
     found
 }
 
@@ -164,34 +224,35 @@ fn tls_retain(cache: u64, session: u64) noalloc {
     let q = rt.borrow_mut(TlsCache, cache)
     let s = rt.borrow_mut(TlsCachedTicket, session)
     let charge = bytes[TlsCachedTicket] + s.size
-    let dead = rt.stack_alloc(8, 8)
-    rt.store64(dead, 0)
+    let mut dead: u64 = 0
     tls_cache_lock(cache)
-    if q.used + charge > q.limit && s.received >= q.soonest {
-        q.soonest = 0xffffffffffffffff
-        let mut row = 0
-        while row < 256 {
-            let none = tls_sweep(cache, row, 0, s.received, dead)
-            row = row + 1
-        }
-    }
-    if q.used + charge > q.limit {
+    if charge > q.limit {
         q.refused = q.refused + 1
-        s.next = rt.load64(dead)
-        rt.store64(dead, session)
+        s.next = dead
+        dead = session
     } else {
-        let link = cache
-            + rt.offset_of(TlsCache, rows)
-            + rt.load8(session + rt.offset_of(TlsCachedTicket, scope)) * 8
-        s.next = rt.load64(link)
-        rt.store64(link, session)
-        q.used = q.used + charge
-        if s.expires < q.soonest {
-            q.soonest = s.expires
+        let mut more = true
+        while more && q.used + charge > q.limit && q.fifo_head != 0 {
+            let victim = q.fifo_head
+            let vs = rt.borrow_mut(TlsCachedTicket, victim)
+            if vs.received <= s.received && s.received < vs.expires {
+                more = false
+            } else {
+                tls_unlink(cache, victim)
+                vs.next = dead
+                dead = victim
+            }
+        }
+        if q.used + charge > q.limit {
+            q.refused = q.refused + 1
+            s.next = dead
+            dead = session
+        } else {
+            tls_link(cache, session)
         }
     }
     tls_cache_unlock(cache)
-    tls_free_sessions(rt.load64(dead))
+    tls_free_sessions(dead)
 }
 
 // Every task has ended.

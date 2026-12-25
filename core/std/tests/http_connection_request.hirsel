@@ -33,6 +33,14 @@ fn serve_coalesced_net(
     let _ = std.sim.net.serve(tasks, network, std.sim.net.new(config), mut plan, clock, take port)
 }
 
+fn both_wires(
+    tasks: Tasks,
+    seed_grant: Env,
+    law: scoped[view] fn(Net, Clock, Tasks) -> bool waits,
+) -> bool waits {
+    coalesced_wire(tasks, law) && support.simulated(tasks, support.seed(seed_grant, 1), law)
+}
+
 fn coalesced_wire(
     tasks: Tasks,
     law: scoped[view] fn(Net, Clock, Tasks) -> bool waits,
@@ -137,7 +145,8 @@ fn exchange_within(
     tail: Bytes,
     room: u64,
 ) -> Bytes waits {
-    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 1000)
+    let until = At(c, deadline)
     let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
     let mut input = take r
     let mut output = take w
@@ -145,16 +154,41 @@ fn exchange_within(
     let mut wire: Bytes = list.with_capacity(size)
     list.append(mut wire, head)
     list.append(mut wire, tail)
-    let n_sent = result.unwrap(host.send_pair(mut output, wire, b"", until))
-    if n_sent != size {
-        let mut detail = string.from("single write sent ")
-        string.push(mut detail, "\(n_sent)")
-        string.push(mut detail, " of ")
-        string.push(mut detail, "\(size)")
-        fail(take detail)
-    }
+    result.unwrap(std.http.write_wire(mut output, wire, b"", c, deadline))
     let mut received: Bytes = list.with_capacity(room)
     while result.unwrap(host.recv_bounded(mut input, mut received, room, until)) != 0 {}
+    take received
+}
+
+fn send_wire_best_effort(take w: WriteHalf, take wire: Bytes, c: Clock, deadline: u64) waits {
+    let mut output = take w
+    let _ = std.http.write_wire(mut output, wire, b"", c, deadline)
+}
+
+fn exchange_pipelined(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    addr: Addr,
+    take wire: Bytes,
+    room: u64,
+) -> Bytes waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 1000)
+    let until = At(c, deadline)
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take r
+    let writer = task.spawn(
+        tasks,
+        bytes 65536,
+        take w,
+        take wire,
+        c,
+        deadline,
+        send_wire_best_effort,
+    )
+    let mut received: Bytes = list.with_capacity(room)
+    while result.unwrap(host.recv_bounded(mut input, mut received, room, until)) != 0 {}
+    let _ = task.join(take writer)
     take received
 }
 
@@ -276,13 +310,49 @@ fn http_route_body_limits(tasks: Tasks) -> bool waits {
     coalesced_wire(tasks, route_body_limits)
 }
 
+fn read_post_allow_streaming(
+    req: std.http.Request,
+    scratch: Region,
+    mut body: std.http.Body,
+    state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut data: Bytes = list.with_capacity(5)
+    while list.len(data) < 5 {
+        let mut chunk: Bytes = list.with_capacity(5)
+        let Ok(n) = std.http.read(mut body, mut chunk) else {
+            return Ok(Reply(std.http.response(500, b"body read failed", true)?))
+        }
+        if n == 0 {
+            return Ok(Reply(std.http.response(500, b"short body read", true)?))
+        }
+        list.append(mut data, chunk)
+    }
+    let mut extra: Bytes = list.with_capacity(1)
+    if std.http.read(mut body, mut extra) != Ok(0) {
+        return Ok(Reply(std.http.response(500, b"unexpected extra body", true)?))
+    }
+    Ok(Reply(std.http.response(200, take data, false)?))
+}
+
 fn route_body_limits(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    route_body_limits_with(n, c, tasks, true)
+}
+
+fn route_body_limits_simulated(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    route_body_limits_with(n, c, tasks, false)
+}
+
+fn route_body_limits_with(n: Net, c: Clock, tasks: Tasks, expect_inline: bool) -> bool waits {
     let (errors, capture) = provide.stderr(bytes 4096, None)
     let log = task.spawn(tasks, bytes 16384, take capture, 4u64, collect_lines)
     let mut cfg = request_config()
     cfg.body_max = 3
     let mut routes: std.router.Builder[()] = std.router.builder()
-    let mut raised = std.router.raw(read_buffered_post)
+    let mut raised = if expect_inline {
+        std.router.raw(read_buffered_post)
+    } else {
+        std.router.raw(read_post_allow_streaming)
+    }
     raised.body_max = Some(5)
     result.unwrap(std.router.add(mut routes, "POST", "/up", take raised))
     result.unwrap(std.router.add(mut routes, "POST", "/default", std.router.raw(skip_body)))
@@ -436,8 +506,8 @@ fn stream_defaults_heartbeat(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 
 // Regression: enabling streams_max on http.defaults() works without overriding heartbeat_ms.
 @test
-fn http_stream_defaults_heartbeat(tasks: Tasks) waits {
-    assert(coalesced_wire(tasks, stream_defaults_heartbeat))
+fn http_stream_defaults_heartbeat(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(tasks, seed_grant, stream_defaults_heartbeat))
 }
 
 fn stream_decode_failure_incomplete(n: Net, c: Clock, tasks: Tasks) -> bool waits {
@@ -478,8 +548,8 @@ fn stream_decode_failure_incomplete(n: Net, c: Clock, tasks: Tasks) -> bool wait
 // §2. A producer state that cannot decode fails the source. The chunked body
 // is incomplete: no bytes or terminating zero chunk follow the head.
 @test
-fn http_stream_decode_failure_incomplete(tasks: Tasks) waits {
-    assert(coalesced_wire(tasks, stream_decode_failure_incomplete))
+fn http_stream_decode_failure_incomplete(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(tasks, seed_grant, stream_decode_failure_incomplete))
 }
 
 fn refused_segments_close_upload(
@@ -544,8 +614,8 @@ fn refused_segments_close(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 // HTTP-17. Refusing a segmented write for a fixed upload, an empty chunk, or a sealed
 // chunk on a plain connection (Write(Denied)) closes it. The next write fails with State.
 @test
-fn http_client_refused_segments_close(tasks: Tasks) waits {
-    assert(coalesced_wire(tasks, refused_segments_close))
+fn http_client_refused_segments_close(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(tasks, seed_grant, refused_segments_close))
 }
 
 fn disk_file_handler(
@@ -930,9 +1000,10 @@ fn inspect_request(
 }
 
 @test
-fn http_request_helpers(tasks: Tasks) waits {
-    assert(coalesced_wire(
+fn http_request_helpers(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(
         tasks,
+        seed_grant,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
             let mut routes: std.router.Builder[()] = std.router.builder()
             let mut route = std.router.raw(inspect_request)
@@ -1195,51 +1266,56 @@ fn default_websocket_refusal_names_upgrades_max(tasks: Tasks) -> bool waits {
 }
 
 @test
-fn http_granted_refused(tasks: Tasks) waits {
-    assert(websocket_refusal(tasks, true))
+fn http_granted_refused(tasks: Tasks, seed_grant: Env) waits {
+    assert(websocket_refusal_on(tasks, Some(seed_grant), true))
 }
 
 fn websocket_refusal(tasks: Tasks, granted: bool) -> bool waits {
-    coalesced_wire(
-        tasks,
-        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
-            let (err, capture) = std.sim.io.capture_stderr(bytes 4096, None)
-            let mut routes: std.router.Builder[bool] = std.router.builder()
-            let mut entry = std.router.raw(websocket_route)
-            entry.upgrade_bytes = Some(4096)
-            result.unwrap(std.router.add(mut routes, "GET", "/hirsel", take entry))
-            let mut cfg = request_config()
-            cfg.out_cap = 512
-            let (_server, addr) = listen_requests(n, c, group, err, take cfg, take routes, granted)
-            let end = if granted {
-                b"Origin: https://example.com\r\n\r\n"
-            } else {
-                b"\r\n"
-            }
-            let wire = exchange(
-                n,
-                c,
-                addr,
-                b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-                end,
-            )
-            let mut log: Bytes = list.new()
-            std.sim.io.collect(take capture, mut log)
-            if granted {
-                return list.len(log) == 0
-                    && std.list.starts_with(wire, b"HTTP/1.1 204 No Content\r\n")
-            }
-            assert(log == b"HTTP admission knob=upgrades_max limit=0 amount=1\n")
-            assert(wire == string.as_bytes(EMPTY_503))
-            true
-        },
-    )
+    websocket_refusal_on(tasks, None, granted)
+}
+
+fn websocket_refusal_on(tasks: Tasks, seed_grant: Option[Env], granted: bool) -> bool waits {
+    let law = fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+        let (err, capture) = std.sim.io.capture_stderr(bytes 4096, None)
+        let mut routes: std.router.Builder[bool] = std.router.builder()
+        let mut entry = std.router.raw(websocket_route)
+        entry.upgrade_bytes = Some(4096)
+        result.unwrap(std.router.add(mut routes, "GET", "/hirsel", take entry))
+        let mut cfg = request_config()
+        cfg.out_cap = 512
+        let (_server, addr) = listen_requests(n, c, group, err, take cfg, take routes, granted)
+        let end = if granted {
+            b"Origin: https://example.com\r\n\r\n"
+        } else {
+            b"\r\n"
+        }
+        let wire = exchange(
+            n,
+            c,
+            addr,
+            b"GET /hirsel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            end,
+        )
+        let mut log: Bytes = list.new()
+        std.sim.io.collect(take capture, mut log)
+        if granted {
+            return list.len(log) == 0 && std.list.starts_with(wire, b"HTTP/1.1 204 No Content\r\n")
+        }
+        assert(log == b"HTTP admission knob=upgrades_max limit=0 amount=1\n")
+        assert(wire == string.as_bytes(EMPTY_503))
+        true
+    }
+    match seed_grant {
+        Some(e) => both_wires(tasks, e, law),
+        None => coalesced_wire(tasks, law),
+    }
 }
 
 @test
-fn http_handler_budget_refusals(tasks: Tasks) waits {
-    assert(coalesced_wire(
+fn http_handler_budget_refusals(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(
         tasks,
+        seed_grant,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
             let (errors, capture) = provide.stderr(bytes 4096, None)
             let log = task.spawn(group, bytes 16384, take capture, 10u64, collect_lines)
@@ -1470,70 +1546,79 @@ fn verdict_routes(direct: bool) -> std.router.Builder[()] {
 
 // HTTP-2. A handler answers a pipeline with the same bytes and the same notes in the
 // connection's task as in a task of its own.
+fn direct_answers_parity(n: Net, c: Clock, group: Tasks, include_inline_post: bool) -> bool waits {
+    let mut wires: List[Bytes] = list.new()
+    for direct in [true, false] {
+        let (errors, capture) = provide.stderr(bytes 4096, None)
+        let log = task.spawn(group, bytes 16384, take capture, 5u64, collect_lines)
+        let (
+            server,
+            addr,
+        ) = listen_requests(n, c, group, errors, request_config(), verdict_routes(direct), ())
+        let mut wire: Bytes = list.new()
+        for line in [
+            "GET /ok",
+            "HEAD /ok",
+            "GET /trap",
+            "GET /error",
+            "GET /bytes",
+            "GET /stack",
+            "GET /steps",
+        ] {
+            let mut batch = string.from("GET /ok HTTP/1.1\r\nHost: a\r\n\r\n")
+            if include_inline_post {
+                string.push(
+                    mut batch,
+                    "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi",
+                )
+            }
+            string.push(mut batch, line)
+            string.push(mut batch, " HTTP/1.1\r\nHost: a\r\n\r\n")
+            string.push(mut batch, "GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let answer = exchange_pipelined(
+                n,
+                c,
+                group,
+                addr,
+                std.http.copy_bytes(string.as_bytes(batch)),
+                2048,
+            )
+            let expected_tail = if string.ends_with(line, "/ok") {
+                b"\r\n\r\n/ok"
+            } else if include_inline_post {
+                b"\r\n\r\n/okhiHTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                b"\r\n\r\n/okHTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            }
+            assert(std.list.ends_with(answer, expected_tail))
+            list.append(mut wire, answer)
+        }
+        list.push(mut wires, take wire)
+        let logged = result.unwrap(task.join(take log))
+        if !diagnostic_matches(
+            logged,
+            "GET /trap Fail@#\nGET /error StatusInvalid\nGET /bytes Capacity@# knob=handler_bytes limit=4096 amount=# available=#\nGET /stack Stack@#\nGET /steps OutOfTime@# knob=handler_steps limit=20000\n",
+        ) {
+            fail(take logged)
+        }
+        let _ = std.task.cancel_join(take server)
+    }
+    wires[0] == wires[1]
+}
+
 @test
-fn http_direct_answers(tasks: Tasks) waits {
+fn http_direct_answers(tasks: Tasks, seed_grant: Env) waits {
     assert(coalesced_wire(
         tasks,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
-            let mut wires: List[Bytes] = list.new()
-            for direct in [true, false] {
-                let (errors, capture) = provide.stderr(bytes 4096, None)
-                let log = task.spawn(group, bytes 16384, take capture, 5u64, collect_lines)
-                let (
-                    server,
-                    addr,
-                ) = listen_requests(
-                    n,
-                    c,
-                    group,
-                    errors,
-                    request_config(),
-                    verdict_routes(direct),
-                    (),
-                )
-                let mut wire: Bytes = list.new()
-                for line in [
-                    "GET /ok",
-                    "HEAD /ok",
-                    "GET /trap",
-                    "GET /error",
-                    "GET /bytes",
-                    "GET /stack",
-                    "GET /steps",
-                ] {
-                    let mut batch = string.from("GET /ok HTTP/1.1\r\nHost: a\r\n\r\n")
-                    string.push(
-                        mut batch,
-                        "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi",
-                    )
-                    string.push(mut batch, line)
-                    string.push(mut batch, " HTTP/1.1\r\nHost: a\r\n\r\n")
-                    string.push(
-                        mut batch,
-                        "GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-                    )
-                    let answer = exchange_within(n, c, addr, string.as_bytes(batch), b"", 2048)
-                    assert(std.list.ends_with(
-                        answer,
-                        if string.ends_with(line, "/ok") {
-                            b"\r\n\r\n/ok"
-                        } else {
-                            b"\r\n\r\n/okhiHTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                        },
-                    ))
-                    list.append(mut wire, answer)
-                }
-                list.push(mut wires, take wire)
-                let logged = result.unwrap(task.join(take log))
-                if !diagnostic_matches(
-                    logged,
-                    "GET /trap Fail@#\nGET /error StatusInvalid\nGET /bytes Capacity@# knob=handler_bytes limit=4096 amount=# available=#\nGET /stack Stack@#\nGET /steps OutOfTime@# knob=handler_steps limit=20000\n",
-                ) {
-                    fail(take logged)
-                }
-                let _ = std.task.cancel_join(take server)
-            }
-            wires[0] == wires[1]
+            direct_answers_parity(n, c, group, true)
+        },
+    ))
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+            direct_answers_parity(n, c, group, false)
         },
     ))
     assert(coalesced_wire(
@@ -1911,9 +1996,10 @@ fn broken_route(
 }
 
 @test
-fn http_truncated_chunk(tasks: Tasks) waits {
-    assert(coalesced_wire(
+fn http_truncated_chunk(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(
         tasks,
+        seed_grant,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
             let mut cfg = request_config()
             cfg.streams_max = 1
@@ -2362,9 +2448,10 @@ fn http_promoted_trap_law(tasks: Tasks, seed_grant: Env) waits {
 }
 
 @test
-fn http_preselection_refusal(tasks: Tasks) waits {
-    assert(coalesced_wire(
+fn http_preselection_refusal(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(
         tasks,
+        seed_grant,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
             let (err, capture) = provide.stderr(bytes 4096, None)
             let report = task.spawn(group, bytes 16384, take capture, 1u64, collect_lines)
@@ -2474,9 +2561,10 @@ fn managed_server(take listener: Listener, c: Clock, tasks: Tasks, err: Stderr, 
 }
 
 @test
-fn http_managed_start_failure(tasks: Tasks) waits {
-    assert(coalesced_wire(
+fn http_managed_start_failure(tasks: Tasks, seed_grant: Env) waits {
+    assert(both_wires(
         tasks,
+        seed_grant,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
             let Ok(Error(take source)) = isolate(explicit_failure) else {
                 return false
@@ -2564,4 +2652,12 @@ fn http_partial_continue_and_cancel(n: Net, c: Clock, tasks: Tasks) -> bool wait
 @test
 fn http_partial_continue_and_cancel_law(tasks: Tasks, seed_grant: Env) waits {
     assert(support.simulated(tasks, support.seed(seed_grant, 1), http_partial_continue_and_cancel))
+}
+
+@test
+fn http_connection_request_simulated_partial_io(tasks: Tasks, seed_grant: Env) waits {
+    let seed = support.seed(seed_grant, 1)
+    assert(support.simulated(tasks, seed, peer_and_relay_fields))
+    assert(support.simulated(tasks, seed, route_body_limits_simulated))
+    assert(support.simulated(tasks, seed, stream_allowance_message))
 }
