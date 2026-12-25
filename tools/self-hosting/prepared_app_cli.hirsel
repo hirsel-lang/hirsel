@@ -1915,9 +1915,9 @@ fn reviewed_capture(
     summary: app_review_core.CheckedPlanSummary,
     archive: Option[Bytes],
     history: scoped fn(String) -> Result[pkg_registry.History, String] waits,
-) -> Result[AppPlan, String] waits {
+) -> Result[(AppPlan, Option[List[(Inline[u8, 32], Bytes)]]), String] waits {
     let Some(raw) = archive else {
-        return reviewed_source(d, t, summary)
+        return Ok((reviewed_source(d, t, summary)?, None))
     }
     let unpacked = app_review_unpack_archive(raw, None, history)?
     let portable = review_portable(
@@ -1927,7 +1927,103 @@ fn reviewed_capture(
         app_selection(app_review_core.CMD_INSPECT, []),
         [],
     )?
-    Ok(clone(portable.plan))
+    let DistPortable(plan: take plan, libraries: take libraries, ..) = take portable
+    Ok((take plan, Some(take libraries)))
+}
+
+type RecipeInputs = Map[String, app_review_core.RecipePackage]
+
+fn recipe_inputs(
+    captured: AppPlan,
+    lock: Bytes,
+    pool: Map[String, pkg_archive.DecodedContent],
+) -> Result[RecipeInputs, String] {
+    let mut packages: RecipeInputs = map.new()
+    for row in source.lock.read(lock)? {
+        let mut sources: List[(String, Inline[u8, 32])] = []
+        if row.kind == source.lock.Member {
+            let Some(p) = map.get(captured.packages, row.dir) else {
+                return Error("missing recipe member \(row.dir)")
+            }
+            if p.id != row.id {
+                return Error("wrong recipe member \(row.id)")
+            }
+            for file in p.files {
+                if !list.contains(p.source_paths, file.path) {
+                    continue
+                }
+                let rel = app_review_core.app_review_member_rel(row.dir, file.path)
+                let Some(hex) = string.strip_prefix(file.digest, "sha256:") else {
+                    return Error("missing source digest")
+                }
+                let Ok(digest) = std.hex.decode_fixed32(hex) else {
+                    return Error("invalid source digest")
+                }
+                list.push(mut sources, (take rel, digest))
+            }
+        } else if source.lock.published(row) {
+            let Some(root) = row.root else {
+                return Error("unpinned recipe package \(row.id)")
+            }
+            let Some(content) = map.get(pool, pkg_archive.hex_digest(root)) else {
+                return Error("missing recipe package \(row.id)")
+            }
+            if content.id != row.id {
+                return Error("wrong recipe package \(row.id)")
+            }
+            for file in content.members {
+                let body = list.slice(content.raw, file.start, file.start + file.len)
+                list.push(mut sources, (clone(file.path), std.sha256.hash(body)))
+            }
+        }
+        map.insert(
+            mut packages,
+            clone(row.id),
+            app_review_core.RecipePackage(edges: clone(row.edges), sources: take sources),
+        )
+    }
+    Ok(take packages)
+}
+
+fn workspace_recipe_inputs(
+    d: Dir,
+    t: Dir,
+    plan: AppPlan,
+    store: Option[String],
+) -> Result[RecipeInputs, String] waits {
+    let root = if plan.checked.workspace == "." {
+        ""
+    } else {
+        clone(plan.checked.workspace)
+    }
+    let tools = prepared_run.toolchain_packages(prepared_run.launcher(d, t))
+    let (
+        path,
+        lock,
+        pool,
+    ) = dep_edit_cli.pack_inputs(d, None, tools, root, store, Some("--offline"), None)
+        ?=> |why| clone(why.message)
+    if option.is_some(store) || option.is_some(plan.lock) || !map.is_empty(pool) {
+        let _ = pkg_resolve.reconcile_lock(path, plan.lock, lock, true, true)?
+    }
+    recipe_inputs(plan, lock, pool)
+}
+
+fn archived_recipe_inputs(
+    d: Dir,
+    plan: AppPlan,
+    libraries: List[(Inline[u8, 32], Bytes)],
+) -> Result[RecipeInputs, String] waits {
+    let mut manifests: List[(String, Bytes)] = []
+    for (selector, pkg) in plan.packages {
+        list.push(mut manifests, (clone(selector), clone(pkg.raw_manifest)))
+    }
+    let mut held: Map[String, (Inline[u8, 32], Bytes)] = map.new()
+    for item in libraries {
+        map.insert(mut held, pkg_archive.hex_digest(item.0), clone(item))
+    }
+    let (lock, pool) = dep_edit_cli.publication_inputs(d, plan.root_manifest, manifests, held)?
+    recipe_inputs(plan, lock, pool)
 }
 
 fn op_check_recipe(
@@ -1948,7 +2044,7 @@ fn op_check_recipe(
     if option.is_none(app_review_core.find_recipe_owner_fact(summary, clone(req.key))) {
         return app_review_core.err_key(op, "APP-CHECK", "missing recipe owner", clone(req.key), "")
     }
-    let captured = match reviewed_capture(d, t, summary, req.archive, history) {
+    let (captured, libraries) = match reviewed_capture(d, t, summary, req.archive, history) {
         Ok(take p) => take p,
         Error(why) => return app_review_core.err_key(op, "APP-STALE", why, req.key, ""),
     }
@@ -1957,12 +2053,23 @@ fn op_check_recipe(
     ) = app_review_core.verify_activation_member(summary, captured.checked, req.key) {
         return app_review_core.err_key(op, "APP-STALE", why, req.key, "")
     }
-    check_captured_recipe(summary, captured, req.key, recipe)
+    let inputs = match view libraries {
+        Some(held) => archived_recipe_inputs(d, captured, held),
+        None => match app_review_open_ws(d, summary.workspace) {
+            Ok((ws, _)) => workspace_recipe_inputs(ws, t, captured, None),
+            Error(why) => Error(why),
+        },
+    }
+    match inputs {
+        Ok(packages) => check_captured_recipe(summary, captured, packages, req.key, recipe),
+        Error(why) => app_review_core.err_key(op, "APP-CHECK", why, req.key, ""),
+    }
 }
 
 fn check_captured_recipe(
     summary: app_review_core.CheckedPlanSummary,
     captured: AppPlan,
+    inputs: RecipeInputs,
     key: String,
     recipe: app_review_core.RecipeSummary,
 ) -> app_review_core.WireReply {
@@ -1975,26 +2082,6 @@ fn check_captured_recipe(
     } else {
         clone(root_fact.package)
     }
-    let mut expected_sources: Map[String, (String, Inline[u8, 32])] = map.new()
-    for (sel, p) in captured.packages {
-        for file in p.files {
-            if !list.contains(p.source_paths, file.path) {
-                continue
-            }
-            let rel = app_review_core.app_review_member_rel(sel, file.path)
-            let Some(hex) = string.strip_prefix(file.digest, "sha256:") else {
-                return app_review_core.err_simple(op, "APP-CHECK", "missing source digest")
-            }
-            let Ok(digest) = std.hex.decode_fixed32(hex) else {
-                return app_review_core.err_simple(op, "APP-CHECK", "invalid source digest")
-            }
-            let path = "\(p.id)/\(rel)"
-            if map.contains(expected_sources, path) {
-                return app_review_core.err_simple(op, "APP-CHECK", "ambiguous source identity")
-            }
-            map.insert(mut expected_sources, take path, (clone(p.id), digest))
-        }
-    }
     let Some(owner_pkg) = map.get(captured.packages, selector) else {
         return app_review_core.err_key(
             op,
@@ -2003,6 +2090,10 @@ fn check_captured_recipe(
             clone(key),
             "",
         )
+    }
+    let expected_sources = match app_review_core.recipe_sources(inputs, owner_pkg.id) {
+        Ok(take sources) => take sources,
+        Error(why) => return app_review_core.err_key(op, "APP-CHECK", why, key, ""),
     }
     match app_review_core.check_recipe_for_summary(
         summary,

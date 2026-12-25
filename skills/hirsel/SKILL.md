@@ -27,7 +27,7 @@ command's options and contract.
 ## Edit and verify
 
 1. Start a package with `hirsel new app` or `hirsel new app --lib`. Use
-   `min_hirsel: "0.5.0"` in manifests targeting the 0.5.0 package encoding.
+   `min_hirsel: "0.6.0"` or later for package encoding 7.
 2. Run `hirsel check --json`. Its v2 envelope has top-level `diagnostics` with
    rule IDs, spans, available line and column details, and applicable `fixes`.
    Use `hirsel explain OWN-7` for a rule and `hirsel fix` to apply safe fixes
