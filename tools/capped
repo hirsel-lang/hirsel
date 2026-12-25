@@ -30,11 +30,13 @@ raise the cap to make it pass.
 A run inside a capped command (HIRSEL_CAPPED_SLOT names the slot its ancestor
 holds) takes no slot and starts no scope: the holder's scope already caps the
 tree, so it runs the command directly at the holder's cap and at most the
-holder's HIRSEL_JOBS.
+holder's HIRSEL_JOBS, and reports the holder's mechanism. Under process limits
+that is the command's own peak: the cgroup around it belongs to others.
 """
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 import fcntl
 import json
 import os
@@ -54,9 +56,61 @@ UNITS = {'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30, 'T': 1 << 40}
 # Processes the fallback lets the command add to the user's current count.
 SPARE_PROCESSES = 1024
 CGROUP_ROOT = Path('/sys/fs/cgroup')
+USER_SCOPE, DELEGATED, PROCESS_LIMITS = MECHANISMS = ('systemd scope', 'delegated cgroup', 'process limits')
+
+
 def limit_bytes(text: str) -> int:
     """HIRSEL_MEMORY_LIMIT's bytes, read as systemd's MemoryMax reads it: digits with an optional binary K, M, G or T."""
     return int(text[:-1]) * UNITS[text[-1]] if text[-1] in UNITS else int(text)
+
+
+@dataclass(frozen=True)
+class CapPolicy:
+    """The cap and width of a run, and what enforces them."""
+    limit: str
+    jobs: int
+    mechanism: str = USER_SCOPE
+
+    @property
+    def limit_bytes(self) -> int:
+        return limit_bytes(self.limit)
+
+
+@dataclass(frozen=True)
+class SlotLease:
+    """The metadata of a held slot. capped of another checkout reads and writes the same locks."""
+    pid: int
+    cwd: str
+    checkout: str
+    command: list[str]
+    started: float
+    policy: CapPolicy
+
+    def write(self, lock):
+        record = asdict(self)
+        record.update(record.pop('policy'))
+        lock.seek(0)
+        lock.truncate()
+        json.dump(record, lock)
+        lock.flush()
+
+    def __str__(self):
+        age = max(0, time.monotonic() - self.started)
+        return f'pid={self.pid} cwd={self.cwd!r} command={shlex.join(self.command)} age={age:.1f} s'
+
+
+def read_lease(lock) -> SlotLease | None:
+    """Best effort: only the kernel lock decides slot ownership."""
+    try:
+        lock.seek(0)
+        record = json.load(lock)
+        mechanism = record.get('mechanism', USER_SCOPE)
+        return SlotLease(
+            pid=record['pid'], cwd=record['cwd'], checkout=record.get('checkout') or checkout_of(record['cwd']),
+            command=record['command'], started=record['started'],
+            policy=CapPolicy(str(record['limit']), int(record['jobs']), mechanism))
+    except (AttributeError, OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def mib(count: int) -> str:
@@ -98,18 +152,6 @@ def slot_count(limit: int, environ) -> int:
     return max(1, min(8, available_memory() // limit))
 
 
-def holder(lock) -> str:
-    """Best-effort diagnostics; only the kernel lock decides slot ownership."""
-    try:
-        lock.seek(0)
-        record = json.load(lock)
-        age = max(0, time.monotonic() - record['started'])
-        return (f'pid={record["pid"]} cwd={record["cwd"]!r} '
-                f'command={shlex.join(record["command"])} age={age:.1f} s')
-    except (OSError, ValueError, KeyError, TypeError):
-        return 'holder metadata unavailable'
-
-
 # Names the slot lock a capped ancestor holds, for the command's process tree.
 MARKER = 'HIRSEL_CAPPED_SLOT'
 
@@ -124,8 +166,8 @@ def ancestors():
             return
 
 
-def enclosing_grant(environ) -> dict | None:
-    """The cap and width of the slot a capped ancestor holds, or None. A
+def enclosing_policy(environ) -> CapPolicy | None:
+    """The policy of the slot a capped ancestor holds, or None. A
     marker inherited by a process that left the holder's tree (a daemon it
     started) or that outlived the holder names no live ancestor."""
     path = environ.get(MARKER)
@@ -133,12 +175,10 @@ def enclosing_grant(environ) -> dict | None:
         return None
     try:
         with open(path) as lock:
-            record = json.load(lock)
-        if record['pid'] in ancestors():
-            return dict(limit=str(record['limit']), jobs=int(record['jobs']))
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
+            lease = read_lease(lock)
+    except OSError:
+        return None
+    return lease.policy if lease and lease.pid in ancestors() else None
 
 
 # Slots one checkout may hold while another checkout waits; alone it may use them all.
@@ -180,20 +220,10 @@ def waiting(queue: Path) -> list[tuple[Path, str]]:
     return tickets
 
 
-def held_by(lock) -> str:
-    try:
-        lock.seek(0)
-        record = json.load(lock)
-        return record.get('checkout') or checkout_of(record['cwd'])
-    except (OSError, ValueError, KeyError, TypeError):
-        return ''
-
-
 @contextmanager
-def slot(directory: Path, count: int, command: list[str], long: bool = False, checkout: str | None = None,
-         grant: dict | None = None):
+def slot(directory: Path, count: int, command: list[str], policy: CapPolicy, long: bool = False):
     """Lease one flock slot, automatically released even if its process dies,
-    and yield its lock path; `grant` (the cap and width) joins its metadata.
+    and yield its lock path and a function that records the mechanism chosen for it.
 
     Waiters are served first come, first served, except that a checkout
     holding FAIR_SHARE or more slots is passed over while another checkout
@@ -208,7 +238,7 @@ def slot(directory: Path, count: int, command: list[str], long: bool = False, ch
     prefix = f'hirsel-capped-{os.getuid()}'
     kind = 'long' if long else 'short'
     names = [f'{prefix}.long.lock'] if long else [f'{prefix}.slot-{i + 1}.lock' for i in range(count)]
-    checkout = checkout or checkout_of(os.getcwd())
+    checkout = checkout_of(os.getcwd())
     queue = directory / f'{prefix}.{kind}.queue'
     queue.mkdir(exist_ok=True)
     guard = directory / f'{prefix}.{kind}.queue.guard'
@@ -232,9 +262,10 @@ def slot(directory: Path, count: int, command: list[str], long: bool = False, ch
                     try:
                         fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        owner = held_by(candidate)
+                        busy = read_lease(candidate)
+                        owner = busy.checkout if busy else ''
                         held[owner] = held.get(owner, 0) + 1
-                        holders.append(f'{name}: {holder(candidate)}')
+                        holders.append(f"{name}: {busy or 'holder metadata unavailable'}")
                         candidate.close()
                         continue
                     if free is None:
@@ -246,11 +277,8 @@ def slot(directory: Path, count: int, command: list[str], long: bool = False, ch
                                or all(other == owner for _, other in tickets)), None)
                 if free and served == path:
                     name, lock = free
-                    lock.seek(0)
-                    lock.truncate()
-                    json.dump(dict(pid=os.getpid(), cwd=os.getcwd(), checkout=checkout, command=command,
-                                   started=time.monotonic(), **(grant or {})), lock)
-                    lock.flush()
+                    lease = SlotLease(os.getpid(), os.getcwd(), checkout, command, time.monotonic(), policy)
+                    lease.write(lock)
                     path.unlink(missing_ok=True)
                     ticket.close()
                     break
@@ -271,8 +299,14 @@ def slot(directory: Path, count: int, command: list[str], long: bool = False, ch
     if queued:
         print(f'capped: acquired {name} after waiting {time.monotonic() - started:.1f} s',
               file=sys.stderr)
+
+    def enforced_by(mechanism: str):
+        # Waiters read the leases under the guard, so none sees this one half written.
+        with locked(guard):
+            replace(lease, policy=replace(policy, mechanism=mechanism)).write(lock)
+
     try:
-        yield directory / name
+        yield directory / name, enforced_by
     finally:
         lock.seek(0)
         lock.truncate()
@@ -323,7 +357,7 @@ def user_scope_refusal(env) -> str | None:
 
 
 @contextmanager
-def delegated_cgroup(limit: int, jobs: int):
+def delegated_cgroup(policy: CapPolicy):
     """A fresh child cgroup beside the caller's, capped like a user scope, or
     None when the caller's unit is not delegated to it. systemd marks a
     delegated unit's cgroup with the user.delegate xattr; the unit keeps its
@@ -340,9 +374,9 @@ def delegated_cgroup(limit: int, jobs: int):
         (unit / 'cgroup.subtree_control').write_text('+memory +cpu')
         group = unit / f'capped-{os.getpid()}'
         group.mkdir()
-        (group / 'memory.max').write_text(str(limit))
+        (group / 'memory.max').write_text(str(policy.limit_bytes))
         (group / 'memory.swap.max').write_text('0')
-        (group / 'cpu.max').write_text(f'{jobs * 100000} 100000')
+        (group / 'cpu.max').write_text(f'{policy.jobs * 100000} 100000')
     except OSError:
         if group is not None:
             remove_cgroup(group)
@@ -382,13 +416,13 @@ def memory_events(cgroup: Path | None) -> dict[str, int]:
         return {}
 
 
-def inside(limit: str, command: list[str], limits=None, stats=None) -> int:
+def inside(policy: CapPolicy, command: list[str], limits=None, stats=None) -> int:
     """Run the command in its own process group, then report
-    the peak memory and whether it hit the cap: the scope's when inside one,
-    otherwise the largest child's under `limits` (process limits applied in
-    the child before it runs the command). Only an OOM kill during this run
+    the peak memory and whether it hit the cap: the capped cgroup's when there is one,
+    the largest child's under process limits. `limits` applies those in
+    the child before it runs the command; a nested run inherits them. Only an OOM kill during this run
     counts, so a cgroup's earlier kills never read as this command's."""
-    cgroup = None if limits else own_cgroup()
+    cgroup = None if policy.mechanism == PROCESS_LIMITS else own_cgroup()
     events_before = memory_events(cgroup)
     start = time.monotonic()
     child = subprocess.Popen(command, start_new_session=True, preexec_fn=limits)
@@ -415,18 +449,17 @@ def inside(limit: str, command: list[str], limits=None, stats=None) -> int:
         usage = dict(seconds=wall, max_rss_kib=exit_rss_kib, exit_status=status,
                      cgroup_tree_peak_bytes=tree_peak_bytes, memory_events=events or None)
         Path(stats).write_text(json.dumps(usage) + '\n')
-    if limits:
+    if policy.mechanism == PROCESS_LIMITS:
         peak = mib(exit_rss_kib * 1024) + ' RSS'
     else:
         peak = 'unknown' if tree_peak_bytes is None else mib(tree_peak_bytes)
     oom = events_after.get('oom_kill', 0) > events_before.get('oom_kill', 0)
     notes = []
     if oom:
-        notes.append(f'memory limit {limit} reached (HIRSEL_MEMORY_LIMIT): the kernel killed the command')
+        notes.append(f'memory limit {policy.limit} reached (HIRSEL_MEMORY_LIMIT): the kernel killed the command')
     note = ''.join(f'; {n}' for n in notes)
-    mechanism = ('process limits' if limits else 'delegated cgroup'
-                 if cgroup is not None and cgroup.name.startswith('capped-') else 'systemd scope')
-    print(f'capped: peak {peak} of {limit} ({mechanism}), {wall:.1f} s, exit {status}{note}', file=sys.stderr)
+    print(f'capped: peak {peak} of {policy.limit} ({policy.mechanism}), {wall:.1f} s, exit {status}{note}',
+          file=sys.stderr)
     return status
 
 
@@ -474,21 +507,21 @@ def main() -> int:
     parser.add_argument('--long', action='store_true',
                         help='use the separate single long-job slot')
     parser.add_argument('--stats', type=Path, help='write wall time, exit status, child peak RSS, and cgroup memory peak and events')
-    parser.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--inside', choices=MECHANISMS, metavar='MECHANISM', help=argparse.SUPPRESS)
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         parser.error('a command to run is required')
-    limit =os.environ.get('HIRSEL_MEMORY_LIMIT') or DEFAULT_LIMIT
+    limit = os.environ.get('HIRSEL_MEMORY_LIMIT') or DEFAULT_LIMIT
     if not LIMIT.fullmatch(limit):
         parser.error(f'HIRSEL_MEMORY_LIMIT={limit!r}: expected bytes or a K, M, G or T count, for example 4G')
     jobs = os.environ.get('HIRSEL_JOBS') or DEFAULT_JOBS
     if not jobs.isdigit() or int(jobs) < 1:
         parser.error(f'HIRSEL_JOBS={jobs!r}: expected a positive count of CPUs')
-    enclosing = None if args.inside else enclosing_grant(os.environ)
+    enclosing = None if args.inside else enclosing_policy(os.environ)
     if enclosing:
-        limit, jobs = enclosing['limit'], str(min(int(jobs), enclosing['jobs']))
+        limit, jobs = enclosing.limit, str(min(int(jobs), enclosing.jobs))
         os.environ.update(HIRSEL_MEMORY_LIMIT=limit, HIRSEL_JOBS=jobs)
     elif not args.inside:
         os.environ.pop(MARKER, None)
@@ -502,42 +535,46 @@ def main() -> int:
     # The injected HIRSEL_JOBS must preserve the serial command's grant.
     if not os.environ.get('HIRSEL_JOBS'):
         jobs = str(min(int(jobs), int(grant)))
+    policy = CapPolicy(limit, int(jobs), args.inside or (enclosing.mechanism if enclosing else USER_SCOPE))
     if args.inside or enclosing:
-        return inside(limit, command, stats=args.stats)
+        return inside(policy, command, stats=args.stats)
     try:
-        slots = slot_count(limit_bytes(limit), os.environ)
+        slots = slot_count(policy.limit_bytes, os.environ)
     except ValueError as error:
         parser.error(str(error))
     env = dict(os.environ, HIRSEL_MEMORY_LIMIT=limit, HIRSEL_JOBS=jobs)
     # systemd-run --user reaches the user manager through XDG_RUNTIME_DIR.
     runtime = env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
     lock_directory = Path(runtime if os.path.isdir(runtime) else '/tmp')
-    with slot(lock_directory, slots, command, args.long, grant=dict(limit=limit, jobs=int(jobs))) as held:
+    with slot(lock_directory, slots, command, policy, args.long) as (held, enforced_by):
         env[MARKER] = str(held)
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'core/tools'))
         from timing_shield import in_timing_slice, local_host, scoped_command
 
+        def inside_command(mechanism):
+            return [sys.executable or 'python3', os.path.abspath(__file__), '--inside', mechanism,
+                    *(['--stats', str(args.stats.resolve())] if args.stats else []), '--', *command]
+
         timing = local_host() and in_timing_slice()
-        inside_command = [sys.executable or 'python3', os.path.abspath(__file__), '--inside',
-                          *(['--long'] if args.long else []),
-                          *(['--stats', str(args.stats.resolve())] if args.stats else []), '--', *command]
         if not timing and (refusal := user_scope_refusal(env)):
-            with delegated_cgroup(limit_bytes(limit), int(jobs)) as group:
+            with delegated_cgroup(policy) as group:
                 if group is not None:
+                    enforced_by(DELEGATED)
                     try:
-                        return subprocess.run(inside_command, env=env, preexec_fn=lambda: (
+                        return subprocess.run(inside_command(DELEGATED), env=env, preexec_fn=lambda: (
                             group / 'cgroup.procs').write_text(f'{os.getpid()}\n')).returncode
                     except KeyboardInterrupt:
                         return 130
             print(f'capped: {refusal}; using process limits', file=sys.stderr)
+            enforced_by(PROCESS_LIMITS)
             os.environ.update(HIRSEL_MEMORY_LIMIT=limit, HIRSEL_JOBS=jobs, **{MARKER: str(held)})
-            return inside(limit, command, process_limits(limit_bytes(limit), int(jobs)), args.stats)
+            return inside(replace(policy, mechanism=PROCESS_LIMITS), command, process_limits(policy), args.stats)
         if timing:
-            scope = scoped_command(inside_command, memory_bytes=limit_bytes(limit), jobs=int(jobs))
+            scope = scoped_command(inside_command(USER_SCOPE), memory_bytes=policy.limit_bytes, jobs=policy.jobs)
         else:
             scope = ['systemd-run', '--user', '--scope', '--quiet', '--collect',
                      '-p', f'MemoryMax={limit}', '-p', 'MemorySwapMax=0', '-p', 'OOMPolicy=continue',
-                     '-p', f'CPUQuota={int(jobs) * 100}%', '--', *inside_command]
+                     '-p', f'CPUQuota={policy.jobs * 100}%', '--', *inside_command(USER_SCOPE)]
         try:
             return subprocess.run(scope, env=env).returncode
         except KeyboardInterrupt:
@@ -553,11 +590,11 @@ def scope_available(env) -> bool:
         return False
 
 
-def process_limits(limit: int, jobs: int):
+def process_limits(policy: CapPolicy):
     """The fallback's limits, applied in the child: data at the cap (an
     address-space cap would also count the
     reservations a compiler leaves unused), threads near the user's current
-    count, and `jobs` CPUs of the allowed set, chosen by pid to spread runs."""
+    count, and the policy's CPUs of the allowed set, chosen by pid to spread runs."""
     # RLIMIT_NPROC counts the user's threads, in every process.
     uid = str(os.getuid())
     processes = 0
@@ -571,10 +608,10 @@ def process_limits(limit: int, jobs: int):
     allowed = sorted(os.sched_getaffinity(0))
 
     def apply():
-        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+        resource.setrlimit(resource.RLIMIT_DATA, (policy.limit_bytes,) * 2)
         resource.setrlimit(resource.RLIMIT_NPROC, (processes + SPARE_PROCESSES,) * 2)
         offset = os.getpid() % len(allowed)
-        os.sched_setaffinity(0, [allowed[(offset + i) % len(allowed)] for i in range(min(jobs, len(allowed)))])
+        os.sched_setaffinity(0, [allowed[(offset + i) % len(allowed)] for i in range(min(policy.jobs, len(allowed)))])
     return apply
 
 if __name__ == '__main__':
