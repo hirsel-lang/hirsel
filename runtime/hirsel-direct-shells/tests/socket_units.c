@@ -52,6 +52,12 @@ extern Outcome hirsel_core_host_udp_recv(Word, Word, Buffer *, Buffer *, uint8_t
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
 extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
+typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
+typedef struct { uint8_t kind, status; } Transfer;
+extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
+extern void hirsel_core_sender_drop(Word);
+extern uint8_t hirsel_core_receiver_drop(Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
 extern Word hirsel_core_live_sockets(Word);
 
@@ -712,6 +718,199 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// Class-level test: burst-cohort fairness / active-vs-parked starvation ratio.
+// In a single-unit poll_direct run, repeatedly re-waking active sockets must not
+// starve parked sockets in ParkedSet.
+enum { FAIR_ACTIVE = 8, FAIR_ROUNDS = 40, FAIR_PARKED = 64 };
+static int fair_active_peers[FAIR_ACTIVE], fair_parked_peers[FAIR_PARKED];
+static Word fair_active_keys[FAIR_ACTIVE];
+static Channel fair_notes;
+static Word fair_parked_set;
+static atomic_uint fair_active_done, fair_parked_done, fair_active_at_parked_done;
+static atomic_int fair_go;
+
+static void *fairness_peer(void *unused) {
+    while (!atomic_load(&fair_go)) sched_yield();
+    for (unsigned i = 0; i < FAIR_PARKED; ++i) {
+        assert(send(fair_parked_peers[i], "p", 1, MSG_NOSIGNAL) == 1);
+    }
+    for (unsigned i = 0; i < FAIR_ACTIVE; ++i) {
+        assert(send(fair_active_peers[i], "a", 1, MSG_NOSIGNAL) == 1);
+    }
+    unsigned active_sent[FAIR_ACTIVE];
+    for (unsigned i = 0; i < FAIR_ACTIVE; ++i) active_sent[i] = 1;
+    unsigned active_got = 0, parked_got = 0;
+    struct pollfd pfds[FAIR_ACTIVE + FAIR_PARKED];
+    while (active_got < FAIR_ACTIVE * FAIR_ROUNDS || parked_got < FAIR_PARKED) {
+        unsigned n = 0;
+        int map[FAIR_ACTIVE + FAIR_PARKED];
+        for (unsigned i = 0; i < FAIR_ACTIVE; ++i) {
+            if (fair_active_peers[i] >= 0) {
+                pfds[n] = (struct pollfd){fair_active_peers[i], POLLIN, 0};
+                map[n++] = (int)i;
+            }
+        }
+        for (unsigned i = 0; i < FAIR_PARKED; ++i) {
+            if (fair_parked_peers[i] >= 0) {
+                pfds[n] = (struct pollfd){fair_parked_peers[i], POLLIN, 0};
+                map[n++] = -(int)(i + 1);
+            }
+        }
+        int rc = poll(pfds, n, 10000);
+        assert(rc > 0);
+        for (unsigned j = 0; j < n; ++j) {
+            if (!(pfds[j].revents & POLLIN)) continue;
+            char b = 0;
+            assert(recv(pfds[j].fd, &b, 1, 0) == 1);
+            if (map[j] >= 0) {
+                unsigned idx = (unsigned)map[j];
+                assert(b == 'a');
+                ++active_got;
+                if (active_sent[idx] < FAIR_ROUNDS) {
+                    assert(send(pfds[j].fd, "a", 1, MSG_NOSIGNAL) == 1);
+                    ++active_sent[idx];
+                } else {
+                    close(pfds[j].fd);
+                    fair_active_peers[idx] = -1;
+                }
+            } else {
+                unsigned idx = (unsigned)(-map[j] - 1);
+                assert(b == 'p');
+                ++parked_got;
+                close(pfds[j].fd);
+                fair_parked_peers[idx] = -1;
+            }
+        }
+    }
+    return unused;
+}
+
+static uint8_t fair_active_worker(Word ctx, Word *result, Word *input) {
+    Word key = fair_active_keys[*input];
+    ok(hirsel_core_net_split(ctx, key, 0));
+    for (unsigned r = 0; r < FAIR_ROUNDS; ++r) {
+        char byte = 0;
+        Buffer buf = {&byte, 0, 1};
+        assert(ok(hirsel_core_host_recv_bounded(ctx, key | 1, &buf, 1, 1, 3, nanos() + 10000000000, 0)) == 1);
+        assert(byte == 'a');
+        // Small work unit so poll_turn runs between active requests.
+        volatile Word spin = 0;
+        for (unsigned k = 0; k < 2000; ++k) spin += k;
+        (void)spin;
+        Buffer data = {"a", 1, 1}, none = {"", 0, 0};
+        assert(ok(hirsel_core_host_send_pair(ctx, key | 2, &data, &none, 0, 0, 0, 0)) == 1);
+        atomic_fetch_add(&fair_active_done, 1);
+    }
+    leave(ctx, key);
+    *result = 0;
+    return 0;
+}
+
+static uint8_t fair_parked_supervisor(Word ctx, Word *result, Word *input) {
+    (void)input;
+    unsigned drained = 0;
+    while (drained < FAIR_PARKED) {
+        Word note = 0;
+        assert(hirsel_core_receive(ctx, fair_notes.receiver, &note, 0).kind == 1 && note == 77);
+        while (drained < FAIR_PARKED) {
+            unsigned cohort = 0;
+            while (cohort < 4 && drained < FAIR_PARKED) {
+                Word out[2] = {0, 0};
+                Word args[2] = {nanos(), (Word)out};
+                Outcome r = hirsel_core_host_io(ctx, 221, fair_parked_set, args, 27, 0);
+                if (r.error == 6) break;
+                assert(!r.status && !r.error && r.value);
+                Word key = r.value;
+                ok(hirsel_core_net_split(ctx, key, 0));
+                char byte = 0;
+                Buffer buf = {&byte, 0, 1};
+                assert(ok(hirsel_core_host_recv_bounded(ctx, key | 1, &buf, 1, 1, 3, nanos() + 10000000000, 0)) == 1);
+                assert(byte == 'p');
+                Buffer data = {"p", 1, 1}, none = {"", 0, 0};
+                assert(ok(hirsel_core_host_send_pair(ctx, key | 2, &data, &none, 0, 0, 0, 0)) == 1);
+                leave(ctx, key);
+                ++drained;
+                ++cohort;
+                unsigned done = atomic_fetch_add(&fair_parked_done, 1) + 1;
+                if (done == FAIR_PARKED) {
+                    atomic_store(&fair_active_at_parked_done, atomic_load(&fair_active_done));
+                }
+            }
+            if (cohort < 4) break;
+            hirsel_core_direct_yield(ctx);
+        }
+    }
+    *result = 0;
+    return 0;
+}
+
+static uint8_t burst_cohort_fairness(Word ctx, Word cfg, Word out) {
+    (void)out;
+    uint16_t port;
+    int accepting = listener(&port);
+    int on = 1;
+    atomic_store(&fair_active_done, 0);
+    atomic_store(&fair_parked_done, 0);
+    atomic_store(&fair_active_at_parked_done, FAIR_ACTIVE * FAIR_ROUNDS);
+    atomic_store(&fair_go, 0);
+    fair_notes = hirsel_core_channel_new(ctx, 4, words.input, 0);
+    assert(fair_notes.sender && fair_notes.receiver);
+    Word set_args[2] = {77, FAIR_PARKED + 8};
+    Outcome set = hirsel_core_host_io(ctx, 221, fair_notes.sender, set_args, 25, 0);
+    assert(!set.status && !set.error && set.value);
+    fair_parked_set = set.value;
+
+    for (unsigned i = 0; i < FAIR_ACTIVE; ++i) {
+        fair_active_keys[i] = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        fair_active_peers[i] = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+        assert(fair_active_peers[i] >= 0 && !setsockopt(fair_active_peers[i], IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+    }
+    for (unsigned i = 0; i < FAIR_PARKED; ++i) {
+        Word key = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        fair_parked_peers[i] = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+        assert(fair_parked_peers[i] >= 0 && !setsockopt(fair_parked_peers[i], IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+        Word add_args[3] = {key, i, UINT64_MAX};
+        Outcome added = hirsel_core_host_io(ctx, 221, fair_parked_set, add_args, 26, 0);
+        assert(!added.status && !added.error);
+    }
+    close(accepting);
+
+    Word active_tasks[FAIR_ACTIVE];
+    for (Word i = 0; i < FAIR_ACTIVE; ++i) {
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &i, fair_active_worker, words, 0);
+        assert(s.task && !s.status);
+        active_tasks[i] = s.task;
+    }
+    Word zero = 0;
+    Spawn sup = hirsel_core_spawn(ctx, 10, 65536, &zero, fair_parked_supervisor, words, 0);
+    assert(sup.task && !sup.status);
+    // Let all active workers and supervisor park before unleashing the burst.
+    for (unsigned turn = 0; turn < 32; ++turn) hirsel_core_direct_yield(ctx);
+
+    pthread_t peer;
+    assert(!pthread_create(&peer, NULL, fairness_peer, NULL));
+    atomic_store(&fair_go, 1);
+
+    Word res = 0;
+    Join j = hirsel_core_join(ctx, sup.task, &res, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    for (unsigned i = 0; i < FAIR_ACTIVE; ++i) {
+        j = hirsel_core_join(ctx, active_tasks[i], &res, 0);
+        assert(!j.kind && !j.status && !j.causes);
+    }
+    assert(!pthread_join(peer, NULL));
+    assert(atomic_load(&fair_parked_done) == FAIR_PARKED);
+    assert(atomic_load(&fair_active_done) == FAIR_ACTIVE * FAIR_ROUNDS);
+    // Parked sockets must finish fairly interleaved rather than starved until active sockets finish.
+    assert(atomic_load(&fair_active_at_parked_done) < (FAIR_ACTIVE * FAIR_ROUNDS * 9) / 10);
+
+    assert(!hirsel_core_host_io(ctx, 221, fair_parked_set, 0, 24, 0).error);
+    hirsel_core_sender_drop(fair_notes.sender);
+    assert(!hirsel_core_receiver_drop(ctx, fair_notes.receiver));
+    assert(!hirsel_core_live_sockets(cfg));
+    return 0;
+}
+
 int main(void) {
     Word grants[] = {9, 0, 1, 0, 2, 0};
     Word rules[][11] = {{0, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
@@ -719,8 +918,9 @@ int main(void) {
                         {6, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {7, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)}};
     Word input[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=4, [35]=UNITS};
+    assert(!hirsel_core_os_run(input, 0, burst_cohort_fairness));
     assert(!hirsel_core_os_run(input, 0, exercise));
     ended(left_open);
     closed(left_open);
-    puts("Sockets split, passed, dropped and reused across units; retired designations stay refused. Parked group members receive every packet");
+    puts("Sockets split, passed, dropped and reused across units; retired designations stay refused. Parked group members receive every packet and burst cohorts stay fair");
 }

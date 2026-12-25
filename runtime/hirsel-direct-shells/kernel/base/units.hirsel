@@ -111,6 +111,19 @@ fn notify_dispatchers(ctx: u64) noalloc {
 }
 
 @private_kernel
+fn wake_many(p: u64, count: u64, all: bool) noalloc {
+    if count <= 1 {
+        wake_one(p)
+    } else if all {
+        wake_workers(p)
+    } else if resets_in_place() {
+        let rc = rt.syscall(202, p, 129, count)
+    } else {
+        wake_workers(p)
+    }
+}
+
+@private_kernel
 fn notify_pool(pool: u64) noalloc {
     wake_pool(pool, false)
 }
@@ -126,15 +139,65 @@ fn wake_pool(pool: u64, pair: bool) noalloc {
         while idle != 0 && (idle & 1) == 0 {
             let prior = rt.atomic_cas64(pool + rt.offset_of(Pool, idle), idle, idle + 1, SeqCst)
             if prior == idle {
-                // @observe trace_signal(pool, if pair && idle >= 4 { 2 } else { 1 })
-                let old = rt.atomic_fetch_add32(pool + rt.offset_of(Pool, signal), 1, Release)
-                wake_one(pool + rt.offset_of(Pool, signal))
-                if pair && idle >= 4 {
-                    wake_one(pool + rt.offset_of(Pool, signal))
+                let want = if pair && idle >= 4 {
+                    2
+                } else {
+                    1
                 }
+                // @observe trace_signal(pool, want)
+                let old = rt.atomic_fetch_add32(pool + rt.offset_of(Pool, signal), 1, Release)
+                wake_many(pool + rt.offset_of(Pool, signal), want, false)
                 idle = 0
             } else {
                 idle = prior
+            }
+        }
+    }
+}
+
+@private_kernel
+fn wake_pool_n(pool: u64, n: u64) noalloc {
+    if n <= 1 {
+        if n == 1 {
+            wake_pool(pool, false)
+        }
+    } else {
+        // @observe trace_pool(0, 1)
+        rt.fence(SeqCst)
+        let searching = rt.atomic_load64(pool + rt.offset_of(Pool, searching), SeqCst)
+        if n > searching {
+            let need = n - searching
+            let idle_slot = pool + rt.offset_of(Pool, idle)
+            let mut idle = rt.atomic_load64(idle_slot, SeqCst)
+            while (idle >> 1) != 0 {
+                if need == 1 && (idle & 1) != 0 {
+                    idle = 0
+                } else {
+                    let target = idle | 1
+                    let prior = if target == idle {
+                        idle
+                    } else {
+                        rt.atomic_cas64(idle_slot, idle, target, SeqCst)
+                    }
+                    if prior == idle {
+                        let sleepers = idle >> 1
+                        let wake = if need < sleepers {
+                            need
+                        } else {
+                            sleepers
+                        }
+                        // @observe trace_signal(pool, wake)
+                        let old = rt.atomic_fetch_add32(
+                            pool + rt.offset_of(Pool, signal),
+                            1,
+                            Release,
+                        )
+                        wake_many(pool + rt.offset_of(Pool, signal), wake, wake >= sleepers)
+                        idle = 0
+                    } else {
+                        idle = prior
+                    }
+                }
             }
         }
     }
@@ -340,10 +403,11 @@ type TimerHeap {
     heap: u64,
     timers: u64,
     capacity: u64,
+    heap_padding: Inline[u64, 4],
     first: u64,
     covered: u64,
     keeper: u64,
-    padding: u64
+    padding: Inline[u64, 5]
 }
 
 type Pool {
@@ -355,8 +419,11 @@ type Pool {
     signal: u64,
     signal_padding: Inline[u64, 7],
     idle: u64,
+    idle_padding: Inline[u64, 7],
     searching: u64,
-    idle_padding: Inline[u64, 6],
+    searching_padding: Inline[u64, 7],
+    spawn_cursor: u64,
+    spawn_padding: Inline[u64, 7],
     clocks: u64,
     virtual_head: u64,
     clock_padding: Inline[u64, 6],
@@ -365,19 +432,31 @@ type Pool {
 
 // Ready and injected are FIFOs of whole units. The 32-entry inbox
 // spills directly to ready, never dropping a wake.
+// Line 0 holds all shared queue state under `mutex`; Line 1 holds immutable
+// identity fields; Line 2 holds strictly worker-private hot fields so remote
+// posts never false-share with LIFO/PRNG/cursor updates.
 type Worker {
     mutex: u64,
-    pool: u64,
-    index: u64,
-    thread: u64,
     ready: u64,
     tail: u64,
     injected: u64,
     last: u64,
     depth: u64,
+    queued: u64,
+    queue_padding: u64,
+    pool: u64,
+    index: u64,
+    thread: u64,
+    read_padding: Inline[u64, 5],
     alternate: u64,
+    lifo_slot: u64,
+    lifo_budget: u64,
+    rng: u64,
+    spawn_cursor: u64,
+    running: u64,
+    turns: u64,
     // @observe profile: TraceWorker,
-    padding: Inline[u64, 6]
+    padding: Inline[u64, 1]
 }
 
 @private_kernel
@@ -439,34 +518,94 @@ fn mark_ready(pool: u64, id: u64, present: bool) noalloc {
 
 @private_kernel
 fn first_set(bits: u64) -> u64 noalloc {
-    let mut word = bits
+    let mut x = bits
     let mut n = 0
-    while word != 0 && (word & 1) == 0 {
-        word = word >> 1
+    if (x & 0xffffffff) == 0 {
+        n = n + 32
+        x = x >> 32
+    }
+    if (x & 0xffff) == 0 {
+        n = n + 16
+        x = x >> 16
+    }
+    if (x & 0xff) == 0 {
+        n = n + 8
+        x = x >> 8
+    }
+    if (x & 0xf) == 0 {
+        n = n + 4
+        x = x >> 4
+    }
+    if (x & 0x3) == 0 {
+        n = n + 2
+        x = x >> 2
+    }
+    if (x & 0x1) == 0 {
         n = n + 1
     }
     n
 }
 
 @private_kernel
-fn donor(pool: u64) -> u64 noalloc {
+fn first_set_from(bits: u64, start: u64) -> u64 noalloc {
+    let s = start & 63
+    let hi = bits >> s
+    if hi != 0 {
+        s + first_set(hi)
+    } else {
+        first_set(bits)
+    }
+}
+
+@private_kernel
+fn next_rand(w: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let mut x = a.rng
+    if x == 0 {
+        x = ((a.index + 1) * 0x9e3779b97f4a7c15) ^ 0xbf58476d1ce4e5b9
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    a.rng = x
+    x
+}
+
+// Finds a worker with queued units, looking from `start` so thieves spread out.
+@private_kernel
+fn ready_worker(pool: u64, start: u64, skip: u64) -> u64 noalloc {
     let base = ready_map(pool)
-    let top = rt.atomic_load64(base, Acquire)
+    let count = rt.load64(pool + rt.offset_of(Pool, count))
+    let mut top = rt.atomic_load64(base, Acquire)
     let mut found = 0
-    if top != 0 && rt.load64(pool + rt.offset_of(Pool, count)) <= 64 {
-        found = worker_at(pool, first_set(top))
+    if count <= 64 {
+        if skip < 64 {
+            top = top & (0xffffffffffffffff ^ (1 << skip))
+        }
+        if top != 0 {
+            found = worker_at(pool, first_set_from(top, ((start & 0xffffffff) * count) >> 32))
+        }
     } else if top != 0 {
-        let group = first_set(top)
+        let group = first_set_from(top, ((start & 0xffffffff) * ((count + 4095) >> 12)) >> 32)
         let middle = rt.atomic_load64(base + 8 + group * 8, Acquire)
         if middle != 0 {
-            let index = group * 64 + first_set(middle)
+            let index = group * 64 + first_set_from(middle, start >> 32)
             let bits = rt.atomic_load64(base + 136 + index * 8, Acquire)
             if bits != 0 {
-                found = worker_at(pool, index * 64 + first_set(bits))
+                found = worker_at(pool, index * 64 + first_set_from(bits, start >> 38))
             }
         }
     }
     found
+}
+
+@private_kernel
+fn donor(pool: u64, w: u64) -> u64 noalloc {
+    if rt.atomic_load64(ready_map(pool), Acquire) != 0 {
+        ready_worker(pool, next_rand(w) >> 16, rt.borrow(Worker, w).index)
+    } else {
+        0
+    }
 }
 
 @private_kernel
@@ -506,11 +645,39 @@ fn post_unit(w: u64, t: u64, remote: bool) noalloc {
     } else {
         link_unit(w + rt.offset_of(Worker, ready), t)
     }
+    rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + 1, Release)
     let claim_slot = t + rt.offset_of(DirectTask, claim)
     let gen = rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000
     // @observe trace_queue(w, t, gen, a.index, posted)
     // @observe trace_posted(w)
     rt.atomic_store64(claim_slot, gen | (1 << 16) | a.index, Release)
+    if empty {
+        mark_ready(a.pool, a.index, true)
+    }
+}
+
+// Publishes a READY_TRANSIT unit (from lifo_slot or a popped timer batch)
+// into `w`'s queue while holding `spin_lock(w)`. The SeqCst exchange
+// transitions READY_TRANSIT -> READY_QUEUED before unlock, pairing with
+// notify_claim's Dekker fence so no concurrent wake can be missed.
+@private_kernel
+fn post_transit_unit(w: u64, t: u64, remote: bool) noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let empty = a.ready == 0 && a.injected == 0
+    // @observe let mut posted = if remote { 82 } else { 80 }
+    if remote && a.depth < 32 {
+        // @observe posted = 81
+        link_unit(w + rt.offset_of(Worker, injected), t)
+        a.depth = a.depth + 1
+    } else {
+        link_unit(w + rt.offset_of(Worker, ready), t)
+    }
+    rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + 1, Release)
+    let claim_slot = t + rt.offset_of(DirectTask, claim)
+    let gen = rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000
+    // @observe trace_queue(w, t, gen, a.index, posted)
+    // @observe trace_posted(w)
+    let prev = rt.atomic_exchange64(claim_slot, gen | (1 << 16) | a.index, SeqCst)
     if empty {
         mark_ready(a.pool, a.index, true)
     }
@@ -525,8 +692,10 @@ fn publish_unit(pool: u64, worker: u64, t: u64) noalloc {
     notify_pool(pool)
 }
 
-// Timed claims move to worker zero. Firing and withdrawal lock the worker before the heap.
-// Only the deadline escapes the lock, never a pointer to a suspended task.
+// Any worker may pop expired timers directly from the heap using an atomic
+// CAS on `claim`, synchronizing race-free with early wakes in `notify_claim`.
+// Lock order remains strictly worker -> timers; timer pops release the heap
+// lock before touching any worker queue.
 @private_kernel
 fn set_timer(heap: u64, i: u64, t: u64) noalloc {
     rt.store64(heap + i * 8, t)
@@ -619,17 +788,6 @@ fn remove_timer(w: u64, t: u64) noalloc {
 }
 
 @private_kernel
-fn wake_waiting(w: u64, t: u64, claim: u64) noalloc {
-    if (claim & (1 << 18)) != 0 {
-        let timers = pool_timers(rt.borrow(Worker, w).pool)
-        lock(timers)
-        remove_timer(timers, t)
-        unlock(timers)
-    }
-    post_unit(w, t, true)
-}
-
-@private_kernel
 fn notify_unit(ctx: u64) noalloc {
     notify_from(ctx, 0)
 }
@@ -666,28 +824,181 @@ fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn returning_worker(unit: u64) -> u64 noalloc {
+    let ucx = rt.borrow(DirectContext, unit)
+    let utask = ucx.task
+    let mut out = 0
+    if utask != 0 && rt.borrow(DirectTask, utask).cores == 0 {
+        let upool = rt.atomic_load64(unit + rt.offset_of(DirectContext, pool), Acquire)
+        if upool != 0 {
+            let w = worker_at(upool, ucx.worker_index)
+            if rt.atomic_load64(w + rt.offset_of(Worker, running), Acquire) == utask {
+                if rt.load64(w + rt.offset_of(Worker, lifo_slot)) != 0
+                    || (
+                        rt.load64(w + rt.offset_of(Worker, lifo_budget)) < 32
+                            && rt.atomic_load64(w + rt.offset_of(Worker, queued), Acquire) == 0
+                    ) {
+                    out = w
+                }
+            }
+        }
+    }
+    out
+}
+
+@private_kernel
+fn flush_lifo_to_peer(pool: u64, w: u64, slot: u64) noalloc {
+    let rv = rt.borrow_mut(Worker, w)
+    rv.lifo_slot = 0
+    rv.lifo_budget = 64
+    let count = rt.load64(pool + rt.offset_of(Pool, count))
+    let flush_w = if count <= 1 {
+        w
+    } else {
+        let mut idx = rv.spawn_cursor
+        if idx >= count || idx == rv.index {
+            idx = if rv.index + 1 < count {
+                rv.index + 1
+            } else {
+                0
+            }
+        }
+        let next = idx + 1
+        rv.spawn_cursor = if next >= count {
+            0
+        } else {
+            next
+        }
+        worker_at(pool, idx)
+    }
+    spin_lock(flush_w)
+    post_transit_unit(flush_w, slot, count > 1)
+    spin_unlock(flush_w)
+}
+
+// Evaluates LIFO handoff eligibility for a parked wake from `returning`.
+// Returns: 0 = FIFO (no extra wake), 1 = LIFO handoff, 2 = fan-out flushed
+// a prior LIFO slot to a peer worker (caller must wake the pool).
+@private_kernel
+fn prepare_lifo(pool: u64, returning: u64, claim_slot: u64) -> u64 noalloc {
+    let mut mode = 0
+    if (rt.atomic_load64(claim_slot, Acquire) & (1 << 19)) != 0
+        && rt.load64(returning + rt.offset_of(Worker, pool)) == pool {
+        let prev_lifo = rt.load64(returning + rt.offset_of(Worker, lifo_slot))
+        if prev_lifo != 0 {
+            // Fan-out detection: flush the earlier LIFO unit to a peer worker
+            // and suppress LIFO for the rest of this run_unit so multi-client
+            // servers keep FIFO fairness and never trap clients behind themselves.
+            flush_lifo_to_peer(pool, returning, prev_lifo)
+            mode = 2
+        } else if rt.load64(returning + rt.offset_of(Worker, lifo_budget)) < 32
+            && rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) == 0 {
+            // Use the private LIFO slot only when this worker is the sole active
+            // worker in the pool (no peer workers running or searching). When
+            // peer workers are active, publish FIFO so woken peers run in
+            // parallel and can never sit behind a busy server turn.
+            let workers = rt.load64(pool + rt.offset_of(Pool, count))
+            if workers <= 1 {
+                mode = 1
+            } else if rt.atomic_load64(pool + rt.offset_of(Pool, searching), Acquire) == 0 {
+                if (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1) + 1
+                    == workers {
+                    mode = 1
+                }
+            }
+        }
+    }
+    mode
+}
+
+@private_kernel
+fn cancel_timed_claim(
+    pool: u64,
+    task: u64,
+    claim_slot: u64,
+    claim: u64,
+    next: u64,
+) -> bool noalloc {
+    let won = rt.atomic_cas64(claim_slot, claim, next, AcqRel) == claim
+    if won {
+        let timers = pool_timers(pool)
+        lock(timers)
+        remove_timer(timers, task)
+        unlock(timers)
+    }
+    won
+}
+
+@private_kernel
 fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
-    let mut owed = 0
-    let mut retry = true
     let claim_slot = task + rt.offset_of(DirectTask, claim)
+    let lifo_mode = if returning != 0 {
+        prepare_lifo(pool, returning, claim_slot)
+    } else {
+        0
+    }
+    let use_lifo = lifo_mode == 1
+    let mut owed = if lifo_mode == 2 {
+        pool
+    } else {
+        0
+    }
+    let mut retry = true
+    let mut handoff = false
     while retry {
         let claim = rt.atomic_load64(claim_slot, Acquire)
-        let w = worker_at(pool, claim & 65535)
-        spin_lock(w)
-        retry = rt.atomic_load64(claim_slot, Acquire) != claim
-        let parked = !retry && (claim & (1 << 19)) != 0
-        // The completing worker goes straight back to this queue.
-        // A sole joiner needs no competing wake on another core.
-        let local = w == returning
-            && rt.load64(w + rt.offset_of(Worker, ready)) == 0
-            && rt.load64(w + rt.offset_of(Worker, injected)) == 0
-        if parked {
-            wake_waiting(w, task, claim)
-        } else if !retry && (claim & (1 << 17)) != 0 {
-            rt.atomic_store64(claim_slot, claim | (1 << 18), Release)
+        if (claim & ((1 << 16) | (1 << 18))) == ((1 << 16) | (1 << 18)) {
+            // Unit is in transit (READY_LIFO or timer batch): Dekker fence paired
+            // with atomic_exchange64(SeqCst) on lifo_slot pop or post_transit_unit.
+            rt.fence(SeqCst)
+            retry = rt.atomic_load64(claim_slot, Acquire) != claim
+        } else {
+            let w = worker_at(pool, claim & 65535)
+            spin_lock(w)
+            retry = rt.atomic_load64(claim_slot, Acquire) != claim
+            let parked = !retry && (claim & (1 << 19)) != 0
+            if parked {
+                let timed = (claim & (1 << 18)) != 0
+                if use_lifo {
+                    let target_idx = rt.load64(returning + rt.offset_of(Worker, index))
+                    let next = (claim & 0xfffffffffff00000) | (1 << 16) | (1 << 18) | target_idx
+                    if !timed {
+                        rt.atomic_store64(claim_slot, next, Release)
+                        handoff = true
+                    } else if cancel_timed_claim(pool, task, claim_slot, claim, next) {
+                        handoff = true
+                    } else {
+                        retry = true
+                    }
+                } else {
+                    let mut won = true
+                    if timed {
+                        let next = (claim & 0xfffffffffff00000) | (1 << 16) | (claim & 65535)
+                        won = cancel_timed_claim(pool, task, claim_slot, claim, next)
+                        if !won {
+                            retry = true
+                        }
+                    }
+                    if won {
+                        let local = w == returning
+                            && rt.load64(returning + rt.offset_of(Worker, running)) == 0
+                            && rt.load64(w + rt.offset_of(Worker, queued)) == 0
+                        post_unit(w, task, true)
+                        if !local {
+                            owed = pool
+                        }
+                    }
+                }
+            } else if !retry && (claim & (1 << 17)) != 0 {
+                rt.atomic_store64(claim_slot, claim | (1 << 18), Release)
+            }
+            spin_unlock(w)
         }
-        spin_unlock(w)
-        if parked && !local {
+    }
+    if handoff {
+        let r = rt.borrow_mut(Worker, returning)
+        r.lifo_slot = task
+        if rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) != 0 {
             owed = pool
         }
     }
@@ -769,6 +1080,7 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
     let timers = pool_timers(pool)
     let claim_slot = t + rt.offset_of(DirectTask, claim)
     let mut retry = true
+    let mut flushed = false
     while retry {
         retry = false
         spin_lock(w)
@@ -780,6 +1092,12 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
         let mut size = 0
         if deadline == 0 {
             post_unit(w, t, false)
+            let stray = rt.load64(w + rt.offset_of(Worker, lifo_slot))
+            if stray != 0 {
+                rt.store64(w + rt.offset_of(Worker, lifo_slot), 0)
+                post_transit_unit(w, stray, false)
+                flushed = true
+            }
         } else if deadline == 0xffffffffffffffff {
             rt.atomic_store64(claim_slot, waiting, Release)
         } else {
@@ -794,7 +1112,7 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
                 retry = true
             } else {
                 add_timer(timers, t, deadline)
-                rt.atomic_store64(claim_slot, (waiting & 0xffffffffffff0000) | (1 << 18), Release)
+                rt.atomic_store64(claim_slot, waiting | (1 << 18), Release)
             }
             unlock(timers)
         }
@@ -803,6 +1121,9 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
             grow_timers(timers, size)
         }
     }
+    if flushed {
+        notify_pool(pool)
+    }
     // Another worker may already have run the unit to its end.
     if has_idling(rt.load64(pool)) {
         recheck_idling(rt.load64(pool), unit)
@@ -810,24 +1131,80 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
 }
 
 @private_kernel
+fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
+    let timers = pool_timers(pool)
+    let first = first_timer(timers)
+    let mut mine = 0
+    if first != 0 {
+        let now = host_nanos(1)
+        if first <= now {
+            let batch = rt.stack_alloc(128, 8)
+            let mut n = 0
+            lock(timers)
+            let heap = rt.borrow(TimerHeap, timers)
+            while (mine == 0 || n < 15) && heap.timers != 0 && first_timer(timers) <= now {
+                let ready = rt.load64(heap.heap + 8)
+                remove_timer(timers, ready)
+                let claim_slot = ready + rt.offset_of(DirectTask, claim)
+                let claim = rt.atomic_load64(claim_slot, Acquire)
+                if (claim & ((1 << 19) | (1 << 18))) == ((1 << 19) | (1 << 18)) {
+                    let gen = claim & 0xfffffffffff00000
+                    let next_claim = if mine == 0 {
+                        (gen + (1 << 20)) | (1 << 17) | index
+                    } else {
+                        gen | (1 << 16) | (1 << 18) | index
+                    }
+                    if rt.atomic_cas64(claim_slot, claim, next_claim, SeqCst) == claim {
+                        if mine == 0 {
+                            mine = ready
+                        } else {
+                            rt.store64(batch + n * 8, ready)
+                            n = n + 1
+                        }
+                    }
+                }
+            }
+            unlock(timers)
+            if n != 0 {
+                let count = rt.load64(pool + rt.offset_of(Pool, count))
+                let a = rt.borrow_mut(Worker, w)
+                let mut i = 0
+                while i < n {
+                    let ready = rt.load64(batch + i * 8)
+                    let target_idx = if count <= 1 {
+                        index
+                    } else {
+                        let cur = a.spawn_cursor
+                        let next = cur + 1
+                        a.spawn_cursor = if next >= count {
+                            0
+                        } else {
+                            next
+                        }
+                        if cur >= count {
+                            0
+                        } else {
+                            cur
+                        }
+                    }
+                    let target = worker_at(pool, target_idx)
+                    spin_lock(target)
+                    post_transit_unit(target, ready, true)
+                    spin_unlock(target)
+                    i = i + 1
+                }
+                wake_pool_n(pool, n)
+            }
+        }
+    }
+    mine
+}
+
+@private_kernel
 fn next_unit(w: u64, worker: u64) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
     spin_lock(w)
     let mut t = 0
-    if a.index == 0 {
-        let timers = pool_timers(a.pool)
-        let first = first_timer(timers)
-        if first != 0 && first <= host_nanos(1) {
-            lock(timers)
-            let heap = rt.borrow(TimerHeap, timers)
-            if heap.timers != 0 && first_timer(timers) <= first {
-                let ready = rt.load64(heap.heap + 8)
-                remove_timer(timers, ready)
-                post_unit(w, ready, true)
-            }
-            unlock(timers)
-        }
-    }
     if a.injected != 0 && (a.ready == 0 || a.alternate == 0) {
         t = unlink_head(w + rt.offset_of(Worker, injected))
         a.depth = a.depth - 1
@@ -837,6 +1214,7 @@ fn next_unit(w: u64, worker: u64) -> u64 noalloc {
         a.alternate = 0
     }
     if t != 0 {
+        rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued - 1, Release)
         if a.ready == 0 && a.injected == 0 {
             mark_ready(a.pool, a.index, false)
         }
@@ -873,6 +1251,7 @@ fn run_unit(w: u64, t: u64) noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
     unlink_virtual(a.pool, t)
     cx.worker_index = a.index
+    rt.atomic_store64(w + rt.offset_of(Worker, running), t, Release)
     // Keep individual task turns (including step and refund boundaries)
     // intact. Return to the inbox and due timers after eight turns.
     let mut budget = 8
@@ -885,13 +1264,22 @@ fn run_unit(w: u64, t: u64) noalloc {
         } else {
             0
         }
+        if budget != 0 && rt.load64(a.pool + rt.offset_of(Pool, count)) > 1 {
+            let stray = rt.load64(w + rt.offset_of(Worker, lifo_slot))
+            if stray != 0 {
+                flush_lifo_to_peer(a.pool, w, stray)
+                notify_pool(a.pool)
+            }
+        }
     }
     if rt.load64(q) != 0 {
+        rt.atomic_store64(w + rt.offset_of(Worker, running), 0, Release)
         // A wake since that last look has marked the claim, which
         // suspend_unit checks under the lock.
         suspend_unit(w, t, idle)
     } else {
         let root = cx.root == ctx
+        rt.atomic_store64(w + rt.offset_of(Worker, running), 0, Release)
         finish_unit(t, w)
         if root {
             notify_root(ctx)
@@ -935,53 +1323,59 @@ fn release_timer(timers: u64, w: u64) noalloc {
 }
 
 @private_kernel
-fn find_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
-    let timers = pool_timers(pool)
-    let first = first_timer(timers)
-    let mut t = if index != 0 && first != 0 && first <= host_nanos(1) {
-        next_unit(worker_at(pool, 0), index)
+fn steal_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
+    let peer = donor(pool, w)
+    if peer != 0 {
+        next_unit(peer, index)
     } else {
         0
+    }
+}
+
+// A busy worker looks at every queue once in 256 claims. A unit posted to a
+// sleeping peer then never waits for the system to schedule that thread.
+@private_kernel
+fn find_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
+    let timers = pool_timers(pool)
+    let a = rt.borrow_mut(Worker, w)
+    a.turns = a.turns + 1
+    let mut t = if first_timer(timers) != 0 {
+        pop_expired_timers(pool, w, index)
+    } else {
+        0
+    }
+    if t == 0 && (a.turns & 255) == 0 {
+        t = steal_unit(w, pool, index)
     }
     if t == 0 {
         t = next_unit(w, index)
     }
     if t == 0 {
-        let peer = donor(pool)
-        if peer != 0 {
-            t = next_unit(peer, index)
-        }
+        t = steal_unit(w, pool, index)
     }
     t
 }
 
 // A queue's own worker usually claims a single unit within one stack switch.
 // More than that is work its owner cannot start yet. Peers give a lone unit
-// 1.5 us, enough for that switch. A longer wait makes them take messages one by
-// one from a publisher that keeps running instead of draining the queue beside it.
+// 1.5 us, enough for that switch, reading the atomic `queued` count race-free.
 @private_kernel
 fn lone_unit(pool: u64, bits: u64) -> bool noalloc {
-    if rt.load64(pool + rt.offset_of(Pool, count)) <= 64 && (bits & (bits - 1)) != 0 {
-        false
+    if rt.load64(pool + rt.offset_of(Pool, count)) <= 64 {
+        if bits == 0 {
+            true
+        } else if (bits & (bits - 1)) != 0 {
+            false
+        } else {
+            let w = worker_at(pool, first_set(bits))
+            rt.atomic_load64(w + rt.offset_of(Worker, queued), Acquire) < 2
+        }
     } else {
-        let w = donor(pool)
+        let w = ready_worker(pool, 0, 0xffffffffffffffff)
         if w == 0 {
             true
         } else {
-            let first = rt.atomic_load64(w + rt.offset_of(Worker, ready), Acquire)
-            let depth = rt.atomic_load64(w + rt.offset_of(Worker, depth), Acquire)
-            let last = rt.atomic_load64(w + rt.offset_of(Worker, tail), Acquire)
-            depth
-                + (
-                    if first == 0 {
-                        0
-                    } else if first == last {
-                        1
-                    } else {
-                        2
-                    }
-                )
-                < 2
+            rt.atomic_load64(w + rt.offset_of(Worker, queued), Acquire) < 2
         }
     }
 }
@@ -1043,9 +1437,51 @@ fn ready_after_wake(pool: u64) -> bool noalloc {
     bits != 0
 }
 
+// Bounds consecutive handoffs while any worker's queue holds a unit, since the
+// peer that owns it can still be waiting for a core.
+@private_kernel
+fn pop_lifo(w: u64, pool: u64, timers: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let slot = a.lifo_slot
+    let has_ready = rt.atomic_load64(ready_map(pool), Acquire) != 0
+    let has_timer = first_timer(timers) != 0
+    let cap = if has_ready {
+        8
+    } else {
+        32
+    }
+    a.lifo_slot = 0
+    if (!has_ready && !has_timer) || a.lifo_budget < cap {
+        a.lifo_budget = if !has_ready && !has_timer {
+            0
+        } else {
+            a.lifo_budget + 1
+        }
+        let claim_slot = slot + rt.offset_of(DirectTask, claim)
+        let gen = (rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000) + (1 << 20)
+        // SeqCst exchange pairs with notify_claim's Dekker fence on READY_LIFO.
+        let prev = rt.atomic_exchange64(claim_slot, gen | (1 << 17) | a.index, SeqCst)
+        slot
+    } else {
+        a.lifo_budget = 0
+        // Claim the older unit before this one joins the queue behind it.
+        let mut t = next_unit(w, a.index)
+        if t == 0 {
+            t = steal_unit(w, pool, a.index)
+        }
+        spin_lock(w)
+        post_transit_unit(w, slot, false)
+        spin_unlock(w)
+        if t != 0 {
+            notify_pool(pool)
+        }
+        t
+    }
+}
+
 @private_kernel
 fn worker_main(w: u64) -> u64 noalloc {
-    let a = rt.borrow(Worker, w)
+    let a = rt.borrow_mut(Worker, w)
     let pool = a.pool
     let timers = pool_timers(pool)
     // @observe let stats = rt.borrow_mut(TraceWorker, trace_worker(w))
@@ -1053,29 +1489,47 @@ fn worker_main(w: u64) -> u64 noalloc {
     // @observe stats.cpu = host_nanos(3)
     let mut active = false
     while rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0 {
-        let mut t = if active {
-            find_unit(w, pool, a.index)
+        let mut t = if a.lifo_slot != 0 {
+            pop_lifo(w, pool, timers)
         } else {
-            next_unit(w, a.index)
+            0
+        }
+        if t == 0 {
+            if a.lifo_budget != 0 {
+                a.lifo_budget = 0
+            }
+            t = if active {
+                find_unit(w, pool, a.index)
+            } else {
+                let expired = if first_timer(timers) != 0 {
+                    pop_expired_timers(pool, w, a.index)
+                } else {
+                    0
+                }
+                if expired != 0 {
+                    expired
+                } else {
+                    next_unit(w, a.index)
+                }
+            }
         }
         // @observe if t != 0 { trace_search(w, 0) }
         if t == 0 && active && first_timer(timers) == 0 {
-            let count = rt.load64(pool + rt.offset_of(Pool, count))
             if begin_search(pool) {
                 // @observe trace_stage(w, 2)
                 let map = ready_map(pool)
-                let own_ready = w + rt.offset_of(Worker, ready)
-                let own_injected = w + rt.offset_of(Worker, injected)
+                let own_queued = w + rt.offset_of(Worker, queued)
+                let count = rt.load64(pool + rt.offset_of(Pool, count))
                 let start = host_nanos(1)
                 let mut steal_at = 0
                 let mut spins = 0
                 let mut waiting = true
                 while waiting {
-                    if rt.atomic_load64(own_ready, Acquire) != 0
-                        || rt.atomic_load64(own_injected, Acquire) != 0 {
+                    if rt.atomic_load64(own_queued, Acquire) != 0 {
                         t = next_unit(w, a.index)
                         waiting = false
                     } else if rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) != 0
+                        || first_timer(timers) != 0
                         || (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1) + 2
                             > count {
                         waiting = false
@@ -1113,11 +1567,7 @@ fn worker_main(w: u64) -> u64 noalloc {
                     1,
                     SeqCst,
                 )
-                if t == 0
-                    && (
-                        rt.atomic_load64(own_ready, SeqCst) != 0
-                            || rt.atomic_load64(own_injected, SeqCst) != 0
-                    ) {
+                if t == 0 && rt.atomic_load64(own_queued, SeqCst) != 0 {
                     t = next_unit(w, a.index)
                 }
                 // @observe if t != 0 { trace_search(w, 0) }
@@ -1206,6 +1656,12 @@ fn start_pool(root: u64, count: u64) -> u64 noalloc {
         let a = rt.borrow_mut(Worker, w)
         a.pool = pool
         a.index = i
+        a.rng = ((i + 1) * 0x9e3779b97f4a7c15) ^ 0xbf58476d1ce4e5b9
+        a.spawn_cursor = if i + 1 < count {
+            i + 1
+        } else {
+            0
+        }
         // @observe trace_worker_start(w, i)
         error = hirsel_core_thread_start(w + rt.offset_of(Worker, thread), 0, worker_main, w)
         if error == 0 {
@@ -1283,6 +1739,34 @@ pub fn hirsel_core_spawn_unit(
 }
 
 @private_kernel
+fn next_pool_spawn(pool: u64, count: u64) -> u64 noalloc {
+    let slot = pool + rt.offset_of(Pool, spawn_cursor)
+    let mut cur = rt.atomic_load64(slot, Relaxed)
+    let mut done = false
+    let mut out = 0
+    while !done {
+        let idx = if cur >= count {
+            0
+        } else {
+            cur
+        }
+        let next = if idx + 1 >= count {
+            0
+        } else {
+            idx + 1
+        }
+        let prev = rt.atomic_cas64(slot, cur, next, Relaxed)
+        if prev == cur {
+            out = idx
+            done = true
+        } else {
+            cur = prev
+        }
+    }
+    out
+}
+
+@private_kernel
 fn spawn_unit(
     ctx: u64,
     cores: u64,
@@ -1340,7 +1824,45 @@ fn spawn_unit(
                 }
                 ch.pool = pool
                 if cores == 0 && !cooperative {
-                    publish_unit(pool, rt.borrow(DirectContext, cx.unit_root).worker_index, r.task)
+                    let count = rt.load64(pool + rt.offset_of(Pool, count))
+                    let target = if count <= 1 {
+                        0
+                    } else {
+                        let unit_root = cx.unit_root
+                        let own_task = rt.borrow(DirectContext, unit_root).task
+                        let home_idx = rt.borrow(DirectContext, unit_root).worker_index
+                        let home_w = worker_at(pool, home_idx)
+                        let home_running = rt.atomic_load64(
+                            home_w + rt.offset_of(Worker, running),
+                            Acquire,
+                        )
+                        // Keep serial spawn-and-wait chains on the caller's own
+                        // worker so idle cores stay asleep; fan out across the
+                        // pool as soon as the home worker is busy or has backlog.
+                        if rt.atomic_load64(home_w + rt.offset_of(Worker, queued), Acquire) == 0
+                            && (home_running == 0 || home_running == own_task) {
+                            home_idx
+                        } else if own_task != 0
+                            && rt.borrow(DirectTask, own_task).cores == 0
+                            && home_running == own_task {
+                            let own_wv = rt.borrow_mut(Worker, home_w)
+                            let cur = own_wv.spawn_cursor
+                            let next = cur + 1
+                            own_wv.spawn_cursor = if next >= count {
+                                0
+                            } else {
+                                next
+                            }
+                            if cur >= count {
+                                0
+                            } else {
+                                cur
+                            }
+                        } else {
+                            next_pool_spawn(pool, count)
+                        }
+                    }
+                    publish_unit(pool, target, r.task)
                 } else if cores != 0 {
                     // Commit the loan before the private dispatcher can see the unit.
                     rt.store64(cores + 8, rt.load64(cores + 8) - 1)

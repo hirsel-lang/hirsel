@@ -37,10 +37,12 @@ type DirectPoll {
     closing: u64,
     spent: u64,
     wake_pool: u64,
+    wake_count: u64,
     wake_root: u64,
     wake_clocks: u64,
     dedicated: u64,
-    rows: Inline[u64, 128],
+    queued_parked: u64,
+    rows: Inline[u64, 512],
     ready: u64
 }
 
@@ -107,6 +109,12 @@ fn poll_unlink(p: u64, ticket: u64) noalloc {
         } else {
             rt.store64(w.queue + 8, w.previous)
         }
+        if w.queue != 0 {
+            let state = rt.borrow_mut(DirectPoll, p)
+            if state.queued_parked != 0 {
+                state.queued_parked = state.queued_parked - 1
+            }
+        }
         w.previous = 0
         w.next = 0
     }
@@ -148,7 +156,11 @@ fn poll_notify(p: u64, ctx: u64) noalloc {
             state.dedicated = task
         }
     } else {
-        state.wake_pool = state.wake_pool | notify_claim(pool, task, 0)
+        let owed = notify_claim(pool, task, 0)
+        if owed != 0 {
+            state.wake_pool = owed
+            state.wake_count = state.wake_count + 1
+        }
     }
 }
 
@@ -157,16 +169,18 @@ fn poll_unlock(p: u64) noalloc {
     let state = rt.borrow_mut(DirectPoll, p)
     let root = state.root
     let pool = state.wake_pool
+    let wakes = state.wake_count
     let clocks = state.wake_clocks
     let dispatcher = state.wake_root
     let mut task = state.dedicated
     state.wake_pool = 0
+    state.wake_count = 0
     state.wake_clocks = 0
     state.wake_root = 0
     state.dedicated = 0
     unlock(p)
     if pool != 0 {
-        notify_pool(pool)
+        wake_pool_n(pool, wakes)
     }
     if dispatcher != 0 {
         notify_root(root)
@@ -184,6 +198,7 @@ fn poll_unlock(p: u64) noalloc {
 
 @private_kernel
 fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
     let w = rt.borrow_mut(IoTicket, ticket)
     w.token = 0
     w.result = answer
@@ -197,7 +212,20 @@ fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
             rt.atomic_store64(ticket, 1, Release)
             poll_release(p)
             poll_notify(p, owner)
-            promote_task(owner)
+            if state.queued_parked == 0 {
+                promote_task(owner)
+            } else if test_sim(owner) == 0 {
+                let current = rt.tls_get()
+                let unit_root = rt.borrow(DirectContext, owner).unit_root
+                if current != 0
+                    && (current & 1) == 0
+                    && rt.borrow(DirectContext, current).unit_root == unit_root {
+                    let unit = rt.borrow_mut(IdleTask, idle_task(unit_root))
+                    if unit.front != 0 {
+                        unit.spent = 16384
+                    }
+                }
+            }
         }
     } else {
         w.ready = c.hirsel_core_dest_id()
@@ -209,6 +237,7 @@ fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
         }
         rt.store64(w.previous, ticket)
         rt.store64(w.queue + 8, ticket + rt.offset_of(IoTicket, next))
+        state.queued_parked = state.queued_parked + 1
         if rt.atomic_cas64(unit_pending(w.owner), 0, 1, AcqRel) == 0 {
             poll_notify(p, w.owner)
         }
@@ -216,16 +245,36 @@ fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
 }
 
 @private_kernel
+fn wait_readiness(r: u64, rows: u64, count: u64, ns: u64) -> u64 noalloc {
+    let ts = rt.stack_alloc(16, 8)
+    if ns != 0xffffffffffffffff {
+        let seconds = ns / 1000000000
+        rt.store64(ts, seconds)
+        rt.store64(ts + 8, ns - seconds * 1000000000)
+    }
+    c.hirsel_core_host_wait(
+        rt.borrow(Reactor, r).queue,
+        rows,
+        count,
+        if ns == 0xffffffffffffffff {
+            0
+        } else {
+            ts
+        },
+    )
+}
+
+@private_kernel
 fn poll_batch(p: u64) -> u64 noalloc {
     let r = p + bytes[DirectPoll]
     if readiness_only(r) {
-        let rows = rt.stack_alloc(1024, 8)
+        let rows = rt.stack_alloc(4096, 8)
         poll_settle(p)
-        let n = wait_backend(r, rows, 0)
+        let n = wait_readiness(r, rows, 256, 0)
         if n == (0 - 4) {
             0
         } else {
-            if n > 64 {
+            if n > 256 {
                 stop(102)
             }
             poll_rows(p, rows, n)
@@ -628,11 +677,16 @@ fn poll_answers(p: u64, out: u64, count: u64) -> u64 noalloc {
 
 @private_kernel
 fn poll_harvest(p: u64) noalloc {
+    let batch_cap = if readiness_only(p + bytes[DirectPoll]) {
+        256
+    } else {
+        64
+    }
     lock(p)
     let mut n = poll_batch(p)
     // Edges can keep coming, so a harvest ends after 16 batches.
     let mut rest = 15
-    while n == 64 && rest != 0 {
+    while n == batch_cap && rest != 0 {
         poll_leave(p)
         lock(p)
         n = poll_batch(p)
@@ -720,8 +774,19 @@ fn poll_backend(p: u64, ns: u64) -> bool noalloc {
     let state = rt.borrow_mut(DirectPoll, p)
     let mut woken = state.ready != 0
     if !woken {
-        let n = wait_backend(p + bytes[DirectPoll], p + rt.offset_of(DirectPoll, rows), ns)
-        if n <= 64 {
+        let r = p + bytes[DirectPoll]
+        let ready = readiness_only(r)
+        let cap = if ready {
+            256
+        } else {
+            64
+        }
+        let n = if ready {
+            wait_readiness(r, p + rt.offset_of(DirectPoll, rows), 256, ns)
+        } else {
+            wait_backend(r, p + rt.offset_of(DirectPoll, rows), ns)
+        }
+        if n <= cap {
             state.ready = n
         } else if n != (0 - 4) {
             stop(102)
@@ -795,14 +860,24 @@ fn poll_thread(p: u64) -> u64 noalloc {
     let closing = p + rt.offset_of(DirectPoll, closing)
     let watching = p + rt.offset_of(DirectPoll, watching)
     let kicks = rt.borrow(Reactor, r).interrupt_fd
-    let rows = rt.stack_alloc(1024, 8)
+    let rows = rt.stack_alloc(4096, 8)
+    let ready = readiness_only(r)
+    let cap = if ready {
+        256
+    } else {
+        64
+    }
     let count = [0]
     let mut live = true
     while live {
         let watch = !poll_direct(p)
         rt.atomic_store64(watching, rt.u64(watch), SeqCst)
         let n = if watch {
-            wait_backend(r, rows, 0xffffffffffffffff)
+            if ready {
+                wait_readiness(r, rows, 256, 0xffffffffffffffff)
+            } else {
+                wait_backend(r, rows, 0xffffffffffffffff)
+            }
         } else {
             let pair = [kicks | (1 << 32)]
             let rc = wait_descriptors(rt.ptr(pair), 1, 0xffffffffffffffff)
@@ -811,7 +886,7 @@ fn poll_thread(p: u64) -> u64 noalloc {
             }
             rc
         }
-        if n <= 64 {
+        if n <= cap {
             let mut i = 0
             while i < n {
                 if rt.load64(rows + 12 * i + 4) == 2 {
