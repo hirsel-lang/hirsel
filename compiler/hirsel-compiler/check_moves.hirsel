@@ -58,6 +58,7 @@ type Flow {
     region_name: u32,
     // OWN-19: each slot with written anchors, and one local they name.
     slot_roots: List[(u64, u64)],
+    slot_paths: List[(u64, u64, List[source.borrow_contract.FieldPath])],
     // Each scoped slot without a view or a written anchor, and one local its value was made from.
     made: List[(u64, u64)],
     active: List[u32],
@@ -65,6 +66,7 @@ type Flow {
     let_value: u32,
     let_bind: u32,
     plain_call_arg: u32,
+    plain_access: source.borrow_contract.ParamAccess,
     result: Option[source.syntax.TypeId],
     returned: List[u64],
     names: List[u32],
@@ -235,12 +237,14 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         formal_args: ir.empty_list(),
         region_name: source.syntax.NO_TOKEN,
         slot_roots: ir.empty_list(),
+        slot_paths: [],
         made: ir.empty_list(),
         active: ir.empty_list(),
         lent_record: NONE,
         let_value: NONE,
         let_bind: NONE,
         plain_call_arg: NONE,
+        plain_access: whole_access(false),
         result: None,
         returned: ir.empty_list(),
         names: ir.empty_list(),
@@ -990,7 +994,7 @@ fn walk(
                         // A part the arm owns no longer reads the slot it came from.
                         let rows = replace(mut w.held, ir.empty_list())
                         for h in rows {
-                            if h.local != k || h.holder == int.widen(NONE) || !w.owning[h.holder] { ir.push(mut w.held, h) }
+                            if h.local != k || h.holder == int.widen(NONE) || !w.owning[h.holder] { ir.push(mut w.held, ir.dup(h)) }
                         }
                     } else if view_bound(m, c, w, a.pattern) {
                         let _ = freeze(m, mut c, x)
@@ -1163,7 +1167,7 @@ fn repeated(
 // Refuse the edge at token `t` back to loop `top`'s head when a slot declared
 // before the loop is not in its state there.
 fn repeats_at(m: source.syntax.Module, c: Ctx, mut w: Flow, top: u64, t: u32) -> Result[(), Refusal] {
-    turned(m, w, top, t)?
+    turned(m, c, w, top, t)?
     recaptured(m, c, w, top, t)?
     let outer = w.heads[top].outer
     let mark = w.heads[top].entry_mark
@@ -1426,8 +1430,13 @@ fn moving_call_args(
             if !walk_place_base(m, mut c, mut w, a.value)? {
                 return Ok(false)
             }
-            step_write(m, mut c, w, a.value)?
-            call_push_mut(m, c, mut w, e.index, a.value)
+            let access = argument_access(m, c, at, i, true)
+            step_access(m, mut c, w, a.value, access)?
+            if kind == FUNCTION && m.functions[int.widen(c.target[at])].source_result && scoped_reader(m, c, actual) {
+                call_push_mut(m, c, mut w, e.index, a.value, whole_access(true))
+            } else {
+                call_push_mut(m, c, mut w, e.index, a.value, access)
+            }
             continue
         }
         if kind == VARIANT && a.mode == source.syntax.VIEW && types.reader_result(m, c.tys, c.types[at]) {
@@ -1548,11 +1557,15 @@ fn moving_call_args(
         let scalar = a.mode == source.syntax.PLAIN && !anchored_param
             && is_scalar_arg_type(c, actual)
         let prev_arg = w.plain_call_arg
+        let access = if !anchored_param && types.plain(m, c.tys, c.field_ty, actual) { whole_access(false) }
+            else { argument_access(m, c, at, i, false) }
+        let saved_access = replace(mut w.plain_access, take access)
         if (kind == FUNCTION || kind == CALL_VALUE) && a.mode == source.syntax.PLAIN {
             w.plain_call_arg = a.value.index
         }
         let walked = walk_call_arg(m, mut c, mut w, e.index, scalar, a.value, moving)
         w.plain_call_arg = prev_arg
+        w.plain_access = take saved_access
         if !walked? {
             return Ok(false)
         }
@@ -1566,7 +1579,11 @@ fn moving_call_args(
                         || scoped_reader(m, c, actual)
                         || types.scoped_callable(c.tys, actual)
                 ) {
+            let before = list.len(w.call_holds)
             call_push_view(m, c, mut w, e.index, a.value)
+            if kind == FUNCTION && before < list.len(w.call_holds) && w.call_holds[before].place == a.value {
+                w.call_holds[before].access = projected_access(m, c, a.value, argument_access(m, c, at, i, false))
+            }
         } else if moving && (scoped_reader(m, c, actual) || keeps_view(c, actual)) {
             // The later arguments run before the call takes this one.
             hold_lifted(m, c, mut w, e.index, a.value)
@@ -1850,43 +1867,51 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     let Some(root) = active_root(m, w, name) else {
                         return Error(refuse(m, name, "OWN-19", "unknown anchor"))
                     }
-                    ir.push(
-                        mut c.frozen,
-                        Frozen(
-                            carried: false,
-                            holder: NONE,
-                            pattern: false,
-                            local: root,
-                            place: v,
-                            name: name,
-                            declared: source.syntax.NO_TOKEN,
-                        ),
-                    )
-                    if scoped_reader(m, c, c.local_ty[int.widen(local)])
-                        || c.local_mut[int.widen(local)]
-                            && (keeps_view(c, c.local_ty[int.widen(local)]) || viewing(m, c, w, k)) {
-                        let j = int.widen(root) - w.base
-                        let turns = list.len(w.heads)
-                        keep(
-                            m,
-                            c,
-                            mut w,
-                            Held(
+                    let mut slot = t
+                    slot.anchor = name
+                    let paths = slot_paths(m, c, root, slot)?
+                    for path in paths {
+                        ir.push(
+                            mut c.frozen,
+                            Frozen(
+                                field_path: Some(clone(path)),
                                 carried: false,
-                                holder: k,
-                                local: j,
+                                holder: NONE,
+                                pattern: false,
+                                local: root,
                                 place: v,
-                                kept: false,
-                                turns: turns,
+                                name: name,
+                                declared: source.syntax.NO_TOKEN,
                             ),
-                        )?
+                        )
+                        if scoped_reader(m, c, c.local_ty[int.widen(local)])
+                            || c.local_mut[int.widen(local)]
+                                && (keeps_view(c, c.local_ty[int.widen(local)]) || viewing(m, c, w, k)) {
+                            let j = int.widen(root) - w.base
+                            let turns = list.len(w.heads)
+                            keep(
+                                m,
+                                c,
+                                mut w,
+                                Held(
+                                    field_path: Some(clone(path)),
+                                    carried: false,
+                                    holder: k,
+                                    local: j,
+                                    place: v,
+                                    kept: false,
+                                    turns: turns,
+                                ),
+                            )?
+                        }
                     }
                     let j = int.widen(root) - w.base
+                    ir.push(mut w.slot_paths, (k, j, take paths))
                     ir.push(mut w.slot_roots, (k, j))
                     if !list.is_empty(w.anchored) {
                         all_anchored = all_anchored && w.anchored[j]
                     }
-                    name += 2
+                    name += 2 + 2 * source.syntax.anchor_path(m, slot).len
                 }
                 if !list.is_empty(w.anchored)
                     && (option_view_item(m, t) != None || direct_view(m, t) || scoped_reader(m, c, c.local_ty[int.widen(local)])) {

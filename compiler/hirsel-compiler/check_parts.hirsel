@@ -1,0 +1,314 @@
+fn field_record(m: source.syntax.Module, unit: u32, ty: source.syntax.TypeId) -> Option[u32] {
+    let mut at = unit
+    let mut t = ty
+    for _ in 0u64 .. list.len(m.aliases) + 1 {
+        let (u, n, _) = named_in(m, at, t)?
+        if let Some(record) = record_in(m, u, n) {
+            return Some(record)
+        }
+        let a = m.aliases[int.widen(alias_in(m, u, n)?)]
+        at = a.unit
+        t = a.ty
+    }
+    None
+}
+
+fn field_number(m: source.syntax.Module, r: source.syntax.Record, n: u32) -> Option[u32] {
+    for k in low(r.fields) .. high(r.fields) {
+        if same_name(m, m.fields[k].name, n) {
+            return Some(ir.narrow(k - low(r.fields)))
+        }
+    }
+    None
+}
+
+fn empty_access() -> source.borrow_contract.ParamAccess {
+    source.borrow_contract.ParamAccess(reads: [], writes: [])
+}
+
+fn whole_access(write: bool) -> source.borrow_contract.ParamAccess {
+    if write {
+        source.borrow_contract.ParamAccess(reads: [], writes: [[]])
+    } else {
+        source.borrow_contract.ParamAccess(reads: [[]], writes: [])
+    }
+}
+
+fn part_collision(
+    m: source.syntax.Module,
+    at: u32,
+    path: source.borrow_contract.FieldPath,
+    seen: List[source.borrow_contract.FieldPath],
+) -> Result[(), Refusal] {
+    for prior in seen {
+        if source.borrow_contract.path_overlaps(path, prior) {
+            return Error(refuse(
+                m,
+                at,
+                "OWN-9",
+                ir.cat3("overlapping field or part `", token_text(m, at), "`"),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn part_row(m: source.syntax.Module, r: source.syntax.Record, n: u32) -> Option[u64] {
+    for i in low(r.parts) .. high(r.parts) {
+        if same_name(m, m.record_parts[i].name, n) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn expand_part(
+    m: source.syntax.Module,
+    record: u32,
+    row: u64,
+    mut stack: List[u64],
+) -> Result[List[source.borrow_contract.FieldPath], Refusal] {
+    let r = m.records[int.widen(record)]
+    let p = m.record_parts[row]
+    if list.contains(stack, row) {
+        return Error(refuse(m, p.name, "LANG-7", "recursive part"))
+    }
+    if p.members.len == 0 {
+        if r.fields.len == 0 && staged_core_unit(m, int.widen(r.unit)) {
+            return Ok([[ir.narrow(row - low(r.parts))]])
+        }
+        return Error(refuse(m, p.name, "LANG-5", "empty part"))
+    }
+    list.push(mut stack, row)
+    let mut paths: List[source.borrow_contract.FieldPath] = []
+    for i in low(p.members) .. high(p.members) {
+        let path = m.part_members[i].path
+        let first = m.path_tokens[low(path)]
+        if field_number(m, r, p.name) != None
+            && (p.members.len != 1 || path.len != 1 || !same_name(m, first, p.name)) {
+            return Error(refuse(m, p.name, "LANG-7", "part shadows a field"))
+        }
+        let expanded = resolve_part_path(m, record, r.unit, path, false, true, mut stack)?
+        for leaf in expanded {
+            part_collision(m, m.path_tokens[high(path) - 1], leaf, paths)?
+            list.push(mut paths, clone(leaf))
+        }
+    }
+    let _ = list.pop(mut stack)
+    list.sort(mut paths, source.borrow_contract.path_compare)
+    Ok(take paths)
+}
+
+fn resolve_part_path(
+    m: source.syntax.Module,
+    root: u32,
+    unit: u32,
+    path: source.syntax.Range,
+    exposed: bool,
+    defining: bool,
+    mut stack: List[u64],
+) -> Result[List[source.borrow_contract.FieldPath], Refusal] {
+    let mut record = root
+    let mut prefix: source.borrow_contract.FieldPath = []
+    for i in low(path) .. high(path) {
+        let r = m.records[int.widen(record)]
+        let n = m.path_tokens[i]
+        let last = i + 1 == high(path)
+        if last && (!defining || i != low(path)) {
+            if let Some(row) = part_row(m, r, n) {
+                let paths = expand_part(m, record, row, mut stack)?
+                let access = source.borrow_contract.ParamAccess(reads: take paths, writes: [])
+                let source.borrow_contract.ParamAccess(
+                    reads: take out,
+                    ..,
+                ) = source.borrow_contract.access_extend(prefix, access)
+                return Ok(take out)
+            }
+        }
+        if r.sealed && (exposed || unit != r.unit) {
+            return Error(refuse(m, n, "PROG-2", "an opaque record exposes only its declared parts"))
+        }
+        let Some(k) = field_number(m, r, n) else {
+            return Error(refuse(
+                m,
+                n,
+                "LANG-7",
+                ir.cat3("unknown field or part `", token_text(m, n), "`"),
+            ))
+        }
+        list.push(mut prefix, k)
+        if !last {
+            let Some(
+                next,
+            ) = field_record(m, r.unit, m.fields[low(r.fields) + int.widen(k)].ty) else {
+                return Error(refuse(m, n, "LANG-7", "part path requires an inline record"))
+            }
+            record = next
+        }
+    }
+    Ok([take prefix])
+}
+
+fn resolve_parts(
+    m: source.syntax.Module,
+) -> Result[List[List[source.borrow_contract.FieldPath]], Refusal] {
+    let mut table: List[List[source.borrow_contract.FieldPath]] = []
+    for _ in m.record_parts {
+        list.push(mut table, [])
+    }
+    for k in 0u64 .. list.len(m.records) {
+        let r = m.records[k]
+        let mut stack: List[u64] = []
+        for i in low(r.parts) .. high(r.parts) {
+            let p = m.record_parts[i]
+            if part_row(m, r, p.name) != Some(i) {
+                return Error(refuse(m, p.name, "LANG-7", "duplicate part name"))
+            }
+            let paths = expand_part(m, ir.narrow(k), i, mut stack)?
+            for leaf in paths {
+                for j in low(r.parts) .. i {
+                    let at = if r.fields.len == 0 {
+                        p.name
+                    } else {
+                        m.fields[low(r.fields) + int.widen(leaf[0])].name
+                    }
+                    part_collision(m, at, leaf, table[j])?
+                }
+            }
+            table[i] = take paths
+        }
+    }
+    Ok(take table)
+}
+
+fn declared_access(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    p: source.syntax.Param,
+) -> Result[source.borrow_contract.ParamAccess, Refusal] {
+    let write = p.mode == source.syntax.MUT
+    let borrowed = write || p.mode == source.syntax.PLAIN && !direct_view(m, p.ty)
+    if p.parts.len == 0 {
+        if !borrowed {
+            return Ok(empty_access())
+        }
+        return Ok(whole_access(write))
+    }
+    let Some(record) = field_record(m, f.unit, p.ty) else {
+        return Error(refuse(m, p.name, "OWN-7", "a refinement requires a borrowed record"))
+    }
+    let mut a = empty_access()
+    let mut stack: List[u64] = []
+    for i in low(p.parts) .. high(p.parts) {
+        let part = m.param_parts[i]
+        let n = m.path_tokens[high(part.path) - 1]
+        if !borrowed || part.mutable && !write {
+            return Error(refuse(m, n, "OWN-7", "invalid part borrowing mode"))
+        }
+        let paths = resolve_part_path(
+            m,
+            record,
+            f.unit,
+            part.path,
+            f.visibility == source.syntax.PUBLIC,
+            false,
+            mut stack,
+        )?
+        for path in paths {
+            part_collision(m, n, path, a.reads)?
+            part_collision(m, n, path, a.writes)?
+            if part.mutable {
+                list.push(mut a.writes, clone(path))
+            } else {
+                list.push(mut a.reads, clone(path))
+            }
+        }
+    }
+    if write && list.is_empty(a.writes) {
+        return Error(refuse(m, p.name, "OWN-7", "mut requires a writable part"))
+    }
+    source.borrow_contract.normalize_access(mut a)
+    Ok(take a)
+}
+
+fn add_result_path(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    t: source.syntax.TypeId,
+    mut contract: source.borrow_contract.BorrowContract,
+) -> Result[(), Refusal] {
+    let path = source.syntax.anchor_path(m, t)
+    let ParameterSlot(k) = signature_binding(m, signature_scope(f), t.anchor) else {
+        if path.len != 0 {
+            return Error(refuse(
+                m,
+                t.anchor,
+                "OWN-20",
+                "a field anchor requires a borrowed parameter",
+            ))
+        }
+        return Ok(())
+    }
+    let p = m.params[low(f.params) + int.widen(k)]
+    if path.len != 0 && p.mode != source.syntax.PLAIN && p.mode != source.syntax.MUT {
+        return Error(refuse(m, t.anchor, "OWN-20", "a field anchor requires a borrowed parameter"))
+    }
+    let mut stack: List[u64] = []
+    let paths: List[source.borrow_contract.FieldPath] = if path.len == 0 {
+        [[]]
+    } else {
+        let Some(record) = field_record(m, f.unit, p.ty) else {
+            return Error(refuse(m, t.anchor, "OWN-20", "a field anchor requires a record"))
+        }
+        resolve_part_path(
+            m,
+            record,
+            f.unit,
+            path,
+            f.visibility == source.syntax.PUBLIC,
+            false,
+            mut stack,
+        )?
+    }
+    if p.parts.len > 0
+        && !source.borrow_contract.access_covered_by(
+            source.borrow_contract.ParamAccess(reads: clone(paths), writes: []),
+            contract.params[int.widen(k)],
+        ) {
+        return Error(refuse(m, t.anchor, "OWN-20", "result anchor outside parameter refinement"))
+    }
+    for leaf in paths {
+        list.push(
+            mut contract.results,
+            source.borrow_contract.ResultOrigin(param: k, path: clone(leaf)),
+        )
+    }
+    Ok(())
+}
+
+fn declared_borrow(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+) -> Result[source.borrow_contract.BorrowContract, Refusal] {
+    let mut contract = source.borrow_contract.BorrowContract(
+        params: [],
+        results: [],
+        source_result: f.source_result,
+    )
+    for i in low(f.params) .. high(f.params) {
+        list.push(mut contract.params, declared_access(m, f, m.params[i])?)
+    }
+    if let Some(t) = f.result && !f.source_result {
+        if t.anchor != source.syntax.NO_TOKEN {
+            add_result_path(m, f, t, mut contract)?
+        } else if let Some((_, _, args)) = named_in(m, f.unit, t) {
+            for j in low(args) .. high(args) {
+                if m.type_args[j].anchor != source.syntax.NO_TOKEN {
+                    add_result_path(m, f, m.type_args[j], mut contract)?
+                }
+            }
+        }
+    }
+    source.borrow_contract.normalize_origins(mut contract.results)
+    Ok(take contract)
+}

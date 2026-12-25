@@ -1,0 +1,881 @@
+type BorrowWalk {
+    function: u64,
+    capture: Option[u32],
+    locals: List[TemplateLocal],
+    sources: List[List[source.borrow_contract.ResultOrigin]],
+    calls: List[u64],
+    breaks: List[source.borrow_contract.ResultOrigin],
+    observed: source.borrow_contract.BorrowContract,
+    returned: u32,
+    closure: bool,
+    bad: Option[(u32, u32)],
+}
+
+fn field_binding(m: source.syntax.Module, w: BorrowWalk, n: u32) -> Option[u64] {
+    let mut i = list.len(w.locals)
+    while i > 0 {
+        i -= 1
+        if same_name(m, w.locals[i].name, n) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn borrow_place(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: BorrowWalk,
+    e: source.syntax.ExprId,
+) -> Option[source.borrow_contract.ResultOrigin] {
+    if let Some(local) = w.capture {
+        if root_local(m, c, e) != Some(local) {
+            return None
+        }
+        let mut path: source.borrow_contract.FieldPath = []
+        if !field_steps(m, c, e, mut path) {
+            return None
+        }
+        return Some(source.borrow_contract.ResultOrigin(param: 0, path: take path))
+    }
+    let f = m.functions[w.function]
+    match source.syntax.expr(m, e) {
+        Name(token: n) => {
+            if field_binding(m, w, n) != None {
+                return None
+            }
+            for i in low(f.params) .. high(f.params) {
+                let p = m.params[i]
+                if same_name(m, p.name, n)
+                    && (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT)
+                    && !direct_view(m, p.ty) {
+                    return Some(source.borrow_contract.ResultOrigin(
+                        param: ir.narrow(i - low(f.params)),
+                        path: [],
+                    ))
+                }
+            }
+            None
+        }
+        Field(base: base, name: n) => {
+            let mut place = borrow_place(m, c, w, base)?
+            let t = template_type(m, f, w.locals, base)?
+            let r = field_record(m, t.unit, t.ty)?
+            let k = field_number(m, m.records[int.widen(r)], n)?
+            list.push(mut place.path, k)
+            Some(take place)
+        }
+        Ascribe(value: x, ..) => borrow_place(m, c, w, x),
+        _ => None,
+    }
+}
+
+fn borrow_note(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: BorrowWalk,
+    place: source.borrow_contract.ResultOrigin,
+    access: source.borrow_contract.ParamAccess,
+    at: u32,
+) {
+    let k: u64 = int.widen(place.param)
+    let projected = source.borrow_contract.access_extend(place.path, access)
+    let a = source.borrow_contract.access_union(w.observed.params[k], projected)
+    if w.capture != None {
+        w.observed.params[k] = take a;
+        return
+    }
+    let p = m.params[low(m.functions[w.function].params) + k]
+    if p.parts.len != 0 && w.bad == None {
+        let ceiling = view c.borrow_contracts[w.function].params[k]
+        if !source.borrow_contract.access_covered_by(projected, ceiling) {
+            w.bad = Some((at, place.param))
+        }
+    }
+    w.observed.params[k] = take a
+}
+
+fn borrow_bind(mut w: BorrowWalk, n: u32, take values: List[source.borrow_contract.ResultOrigin]) {
+    list.push(mut w.locals, TemplateLocal(name: n, ty: None, anchored: false))
+    list.push(mut w.sources, take values)
+}
+
+fn borrow_pop(mut w: BorrowWalk, mark: u64) {
+    list.truncate(mut w.locals, mark)
+    list.truncate(mut w.sources, mark)
+}
+
+fn add_origins(
+    mut out: List[source.borrow_contract.ResultOrigin],
+    values: List[source.borrow_contract.ResultOrigin],
+) {
+    for v in values {
+        list.push(mut out, clone(v))
+    }
+    source.borrow_contract.normalize_origins(mut out)
+}
+
+fn borrow_call(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: BorrowWalk,
+    call: source.syntax.ExprId,
+    target: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> List[source.borrow_contract.ResultOrigin] {
+    let (callee, _) = written_callee(m, target)
+    let direct = if w.capture != None {
+        if c.kind[int.widen(call.index)] == FUNCTION {
+            Some(c.target[int.widen(call.index)])
+        } else {
+            None
+        }
+    } else {
+        template_callee(m, c, m.functions[w.function], w.locals, callee)
+    }
+    if let Some(g) = direct {
+        list.push(mut w.calls, int.widen(g))
+    } else {
+        let _ = borrow_expr(m, c, mut w, callee)
+    }
+    let mut out: List[source.borrow_contract.ResultOrigin] = []
+    for i in 0u64 .. int.widen(args.len) {
+        let a = arg(m, args, i)
+        let mut access = whole_access(a.mode == source.syntax.MUT || a.mode == source.syntax.TAKE)
+        if let Some(
+            g,
+        ) = direct && i < list.len(c.borrow_contracts[int.widen(g)].params)
+            && a.mode != source.syntax.TAKE {
+            let p = m.params[low(m.functions[int.widen(g)].params) + i]
+            if p.mode == source.syntax.PLAIN && !direct_view(m, p.ty)
+                || p.mode == source.syntax.MUT {
+                access = clone(c.borrow_contracts[int.widen(g)].params[i])
+            }
+        }
+        let values = borrow_operand(m, c, mut w, a.value, access)
+        if let Some(g) = direct {
+            let sub = view c.borrow_contracts[int.widen(g)]
+            for origin in sub.results {
+                if int.widen(origin.param) != i {
+                    continue
+                }
+                for v in values {
+                    let mut path = clone(v.path)
+                    list.append(mut path, origin.path)
+                    list.push(
+                        mut out,
+                        source.borrow_contract.ResultOrigin(param: v.param, path: take path),
+                    )
+                }
+            }
+            if sub.source_result {
+                if let Ok(Some(root)) = view_parameter(m, m.functions[int.widen(g)]) && root == i {
+                    add_origins(mut out, values)
+                }
+            }
+        } else if i == 0 || a.mode == source.syntax.VIEW || a.label != source.syntax.NO_TOKEN {
+            if let Name(token: n) = source.syntax.expr(m, callee) {
+                if spelled(m, n, "Error") || spelled(m, n, "clone") {
+                    continue
+                }
+                if a.label != source.syntax.NO_TOKEN && w.capture == None {
+                    if let Some(row) = record_in(m, m.functions[w.function].unit, n) {
+                        let r = m.records[int.widen(row)]
+                        if let Some(k) = field_number(m, r, a.label) {
+                            let t = m.fields[low(r.fields) + int.widen(k)].ty
+                            if !mentions_view(m, t) && scoped_record(m, r.unit, t) == None {
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            add_origins(mut out, values)
+        }
+    }
+    source.borrow_contract.normalize_origins(mut out)
+    take out
+}
+
+fn borrow_operand(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: BorrowWalk,
+    e: source.syntax.ExprId,
+    a: source.borrow_contract.ParamAccess,
+) -> List[source.borrow_contract.ResultOrigin] {
+    if let Some(take place) = borrow_place(m, c, w, e) {
+        borrow_note(m, c, mut w, place, a, token_of(m, e))
+        return [take place]
+    }
+    match source.syntax.expr(m, e) {
+        Index(base: b, index: i, ..) => {
+            let _ = borrow_expr(m, c, mut w, i)
+            let mut values = borrow_operand(m, c, mut w, b, whole_access(!list.is_empty(a.writes)))
+            for j in 0u64 .. list.len(values) {
+                values[j].path = []
+            }
+            take values
+        }
+        Field(
+            base: b,
+            ..,
+        ) => borrow_operand(m, c, mut w, b, whole_access(!list.is_empty(a.writes))),
+        Name(token: n) => if let Some(slot) = field_binding(m, w, n) {
+            clone(w.sources[slot])
+        } else {
+            []
+        },
+        _ => borrow_expr(m, c, mut w, e),
+    }
+}
+
+fn borrow_pattern(
+    m: source.syntax.Module,
+    mut w: BorrowWalk,
+    p: source.syntax.PatId,
+    values: List[source.borrow_contract.ResultOrigin],
+) {
+    let mark = list.len(w.locals)
+    hide_pattern(m, mut w.locals, p)
+    for _ in mark .. list.len(w.locals) {
+        list.push(mut w.sources, clone(values))
+    }
+}
+
+fn borrow_record_pattern(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: BorrowWalk,
+    pat: source.syntax.PatId,
+    place: source.borrow_contract.ResultOrigin,
+    record: u32,
+) {
+    let r = m.records[int.widen(record)]
+    if let Ctor(fields: fields, ..) = source.syntax.pattern_of(m, pat) {
+        for j in low(fields) .. high(fields) {
+            let item = m.pat_fields[j]
+            if let Wild(..) = source.syntax.pattern_of(m, item.pattern) {
+                continue
+            }
+            let k: u32 = if item.label == source.syntax.NO_TOKEN {
+                if j - low(fields) >= int.widen(r.fields.len) {
+                    continue
+                }
+                ir.narrow(j - low(fields))
+            } else {
+                let Some(slot) = field_number(m, r, item.label) else {
+                    continue
+                }
+                slot
+            }
+            let mut field = clone(place)
+            list.push(mut field.path, k)
+            if let Some(
+                inner,
+            ) = field_record(m, r.unit, m.fields[low(r.fields) + int.widen(k)].ty) {
+                borrow_record_pattern(m, c, mut w, item.pattern, field, inner)
+            } else {
+                let at = if item.label == source.syntax.NO_TOKEN {
+                    m.fields[low(r.fields) + int.widen(k)].name
+                } else {
+                    item.label
+                }
+                borrow_note(m, c, mut w, field, whole_access(lends_mut(m, item.pattern)), at)
+                borrow_pattern(m, mut w, item.pattern, [take field])
+            }
+        }
+        return
+    }
+    borrow_note(m, c, mut w, place, whole_access(lends_mut(m, pat)), r.name)
+    borrow_pattern(m, mut w, pat, [clone(place)])
+}
+
+fn borrow_expr(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: BorrowWalk,
+    e: source.syntax.ExprId,
+) -> List[source.borrow_contract.ResultOrigin] {
+    let mark = list.len(w.locals)
+    let mut out: List[source.borrow_contract.ResultOrigin] = []
+    match source.syntax.expr(m, e) {
+        Name(..)
+            | Field(..)
+            | Index(..) => return borrow_operand(m, c, mut w, e, whole_access(false)),
+        Moved(
+            mode: md,
+            operand: x,
+            ..,
+        ) => return borrow_operand(
+            m,
+            c,
+            mut w,
+            x,
+            whole_access(md == source.syntax.TAKE || md == source.syntax.MUT),
+        ),
+        Call(callee: t, args: a, ..) => return borrow_call(m, c, mut w, e, t, a),
+        Block(stmts: r, tail: tail, ..) => {
+            for i in low(r) .. high(r) {
+                match m.stmts[i] {
+                    Let(name: n, value: v, ..) => {
+                        let values = borrow_expr(m, c, mut w, v)
+                        borrow_bind(mut w, n, take values)
+                    }
+                    Assign(target: x, value: v, ..) => {
+                        let _ = borrow_operand(m, c, mut w, x, whole_access(true))
+                        let values = borrow_expr(m, c, mut w, v)
+                        if let Name(token: n) = source.syntax.expr(m, x) {
+                            if let Some(slot) = field_binding(m, w, n) {
+                                add_origins(mut w.sources[slot], values)
+                            }
+                        }
+                    }
+                    Eval(v) => {
+                        let _ = borrow_expr(m, c, mut w, v)
+                    }
+                }
+            }
+            if let Some(x) = tail {
+                out = borrow_expr(m, c, mut w, x)
+            }
+        }
+        If(condition: cond, yes: y, no: no, ..) => {
+            let _ = borrow_expr(m, c, mut w, cond)
+            out = borrow_expr(m, c, mut w, y)
+            if let Some(n) = no {
+                let other = borrow_expr(m, c, mut w, n)
+                add_origins(mut out, other)
+            }
+        }
+        Match(subject: x, arms: arms, ..) => {
+            let mut write = false
+            for i in low(arms) .. high(arms) {
+                write = write || lends_mut(m, m.arms[i].pattern)
+            }
+            let mut projected: Option[(source.borrow_contract.ResultOrigin, u32)] = None
+            if w.capture == None {
+                if let Some(take place) = borrow_place(m, c, w, x) {
+                    if let Some(t) = template_type(m, m.functions[w.function], w.locals, x) {
+                        if let Some(r) = field_record(m, t.unit, t.ty) {
+                            projected = Some((take place, r))
+                        }
+                    }
+                }
+            }
+            let values = if option.is_some(projected) {
+                []
+            } else {
+                borrow_operand(m, c, mut w, x, whole_access(write))
+            }
+            for i in low(arms) .. high(arms) {
+                let arm = m.arms[i]
+                if let Some((place, r)) = view projected {
+                    borrow_record_pattern(m, c, mut w, arm.pattern, place, r)
+                } else {
+                    borrow_pattern(m, mut w, arm.pattern, values)
+                }
+                if let Some(g) = arm.guard {
+                    let _ = borrow_expr(m, c, mut w, g)
+                }
+                let result = borrow_expr(m, c, mut w, arm.body)
+                add_origins(mut out, result)
+                borrow_pop(mut w, mark)
+            }
+        }
+        Closure(params: ps, body: body, ..) => {
+            for i in low(ps) .. high(ps) {
+                borrow_bind(mut w, m.params[i].name, [])
+            }
+            let outer = replace(mut w.closure, true)
+            let _ = borrow_expr(m, c, mut w, body)
+            w.closure = outer
+        }
+        Return(value: Some(x), ..) => {
+            let result = borrow_expr(m, c, mut w, x)
+            if !w.closure {
+                w.returned = token_of(m, x)
+                add_origins(mut w.observed.results, result)
+            }
+        }
+        TryMap(value: x, param: p, mapper: mapper, ..) => {
+            out = borrow_expr(m, c, mut w, x)
+            borrow_bind(mut w, p, clone(out))
+            let _ = borrow_expr(m, c, mut w, mapper)
+        }
+        Ascribe(value: x, ..)
+            | Try(value: x, ..)
+            | Entered(body: x, ..)
+            | RegionBlock(body: x, ..) => return borrow_expr(m, c, mut w, x),
+        Bound(size: size, body: body, ..) | StepBound(size: size, body: body, ..) => {
+            let _ = borrow_expr(m, c, mut w, size)
+            return borrow_expr(m, c, mut w, body)
+        }
+        Tuple(items: r, ..) | Elements(items: r, ..) | Format(fields: r, ..) => {
+            for i in low(r) .. high(r) {
+                let a = m.args[i]
+                let values = borrow_operand(
+                    m,
+                    c,
+                    mut w,
+                    a.value,
+                    whole_access(a.mode == source.syntax.TAKE || a.mode == source.syntax.MUT),
+                )
+                if let Tuple(
+                    ..,
+                ) = source.syntax.expr(m, e) && tuple_view_item(m, w, i - low(r), a) {
+                    add_origins(mut out, values)
+                }
+            }
+        }
+        Update(source: x, fields: r, ..) => {
+            let _ = borrow_operand(m, c, mut w, x, whole_access(true))
+            for i in low(r) .. high(r) {
+                let _ = borrow_expr(m, c, mut w, m.args[i].value)
+            }
+        }
+        For(pattern: p, iter: x, body: b, ..) => {
+            let items = borrow_operand(m, c, mut w, x, whole_access(lends_mut(m, p)))
+            borrow_pattern(m, mut w, p, items)
+            let _ = borrow_expr(m, c, mut w, b)
+        }
+        Interval(low: a, high: b, ..) => {
+            let _ = borrow_expr(m, c, mut w, a)
+            let _ = borrow_expr(m, c, mut w, b)
+        }
+        Repeat(value: x, ..) | Explicit(callee: x, ..) => {
+            let _ = borrow_expr(m, c, mut w, x)
+        }
+        Binary(left: left, right: right, ..) => {
+            let _ = borrow_expr(m, c, mut w, right)
+            let mut x = left
+            while let Binary(left: l, right: r, ..) = source.syntax.expr(m, x) {
+                let _ = borrow_expr(m, c, mut w, r)
+                x = l
+            }
+            let _ = borrow_expr(m, c, mut w, x)
+        }
+        While(condition: cond, limit: limit, body: body, ..) => {
+            let _ = borrow_expr(m, c, mut w, cond)
+            if let Some(x) = limit {
+                let _ = borrow_expr(m, c, mut w, x)
+            }
+            let _ = borrow_expr(m, c, mut w, body)
+        }
+        Loop(limit: limit, body: body, ..) => {
+            if let Some(x) = limit {
+                let _ = borrow_expr(m, c, mut w, x)
+            }
+            let outer = replace(mut w.breaks, [])
+            let _ = borrow_expr(m, c, mut w, body)
+            out = replace(mut w.breaks, take outer)
+        }
+        Break(value: Some(x), ..) => {
+            let result = borrow_expr(m, c, mut w, x)
+            add_origins(mut w.breaks, result)
+        }
+        Unary(operand: x, ..) => {
+            let _ = borrow_expr(m, c, mut w, x)
+        }
+        _ => {}
+    }
+    borrow_pop(mut w, mark)
+    take out
+}
+
+fn tuple_view_item(m: source.syntax.Module, w: BorrowWalk, i: u64, a: source.syntax.Arg) -> bool {
+    if w.capture != None || w.closure {
+        return false
+    }
+    if a.mode == source.syntax.VIEW {
+        return true
+    }
+    let f = m.functions[w.function]
+    if let Some(t) = f.result {
+        let mut result = t
+        while let Some((_, inner)) = success_type(m, result) {
+            result = inner
+        }
+        if let TupleType(
+            items: items,
+            ..,
+        ) = source.syntax.type_expr_of(m, result) && i < int.widen(items.len) {
+            let item = m.type_args[low(items) + i]
+            return mentions_view(m, item) || scoped_record(m, f.unit, item) != None
+        }
+    }
+    true
+}
+
+fn borrow_body(m: source.syntax.Module, c: Ctx, i: u64) -> BorrowWalk {
+    let f = m.functions[i]
+    let mut w = BorrowWalk(
+        function: i,
+        capture: None,
+        locals: [],
+        sources: [],
+        calls: [],
+        breaks: [],
+        observed: source.borrow_contract.BorrowContract(
+            params: [],
+            results: [],
+            source_result: f.source_result,
+        ),
+        closure: false,
+        returned: token_of(m, f.body),
+        bad: None,
+    )
+    for _ in low(f.params) .. high(f.params) {
+        list.push(mut w.observed.params, empty_access())
+    }
+    let tail = borrow_expr(m, c, mut w, f.body)
+    add_origins(mut w.observed.results, tail)
+    take w
+}
+
+fn inferred_param(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    p: source.syntax.Param,
+) -> bool {
+    f.visibility != source.syntax.PUBLIC
+        && !signature_only(f)
+        && p.parts.len == 0
+        && (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT)
+        && field_record(m, f.unit, p.ty) != None
+}
+
+fn inferred_result(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    if f.visibility == source.syntax.PUBLIC || f.source_result || signature_only(f) {
+        return false
+    }
+    let Some(t) = f.result else {
+        return false
+    }
+    if source.syntax.anchor_path(m, t).len != 0 {
+        return false
+    }
+    let ParameterSlot(i) = signature_binding(m, signature_scope(f), t.anchor) else {
+        return false
+    }
+    field_record(m, f.unit, m.params[low(f.params) + int.widen(i)].ty) != None
+}
+
+fn dotted_result(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let Some(t) = f.result else {
+        return false
+    }
+    if source.syntax.anchor_path(m, t).len != 0 {
+        return true
+    }
+    if let Some((_, _, args)) = named_in(m, f.unit, t) {
+        for j in low(args) .. high(args) {
+            if source.syntax.anchor_path(m, m.type_args[j]).len != 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn outside_field(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    p: source.syntax.Param,
+    a: source.borrow_contract.ParamAccess,
+    ceiling: source.borrow_contract.ParamAccess,
+    at: u32,
+) -> String {
+    for write in [true, false] {
+        let paths = if write {
+            clone(a.writes)
+        } else {
+            clone(a.reads)
+        }
+        for path in paths {
+            if source.borrow_contract.access_covered_by(
+                source.borrow_contract.access_extend(path, whole_access(write)),
+                ceiling,
+            ) {
+                continue
+            }
+            let mut ty = p.ty
+            let mut unit = f.unit
+            let mut name = token_text(m, p.name)
+            for k in path {
+                let Some(row) = field_record(m, unit, ty) else {
+                    break
+                }
+                let r = m.records[int.widen(row)]
+                if r.sealed && r.unit != f.unit || k >= r.fields.len {
+                    break
+                }
+                let field = m.fields[low(r.fields) + int.widen(k)]
+                string.push(mut name, ".\(token_text(m, field.name))")
+                unit = r.unit
+                ty = field.ty
+            }
+            return take name
+        }
+    }
+    token_text(m, at)
+}
+
+fn field_ceiling(
+    m: source.syntax.Module,
+    w: BorrowWalk,
+    declared: source.borrow_contract.BorrowContract,
+) -> Result[(), Refusal] {
+    let f = m.functions[w.function]
+    if let Some((at, k)) = w.bad {
+        let p = m.params[low(f.params) + int.widen(k)]
+        let name = outside_field(
+            m,
+            f,
+            p,
+            w.observed.params[int.widen(k)],
+            declared.params[int.widen(k)],
+            at,
+        )
+        return Error(refuse(
+            m,
+            at,
+            "OWN-10", "access to `\(name)` outside the permitted parts of `\(token_text(m, p.name))`",
+        ))
+    }
+    if dotted_result(m, f) {
+        for origin in w.observed.results {
+            let mut ok = false
+            for allowed in declared.results {
+                ok = ok || source.borrow_contract.origin_covered_by(origin, allowed)
+            }
+            if !ok {
+                return Error(refuse(
+                    m,
+                    w.returned,
+                    "OWN-20",
+                    "returned borrow outside its declared part",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn widen_recursive_paths(
+    mut paths: List[source.borrow_contract.FieldPath],
+    prior: List[source.borrow_contract.FieldPath],
+) {
+    if list.is_empty(prior) {
+        return
+    }
+    let mut depth = 0u64
+    for p in prior {
+        if list.len(p) > depth {
+            depth = list.len(p)
+        }
+    }
+    for i in 0u64 .. list.len(paths) {
+        if list.len(paths[i]) > depth {
+            list.truncate(mut paths[i], depth)
+        }
+    }
+}
+
+fn solve_borrow_group(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    group: List[u64],
+    recursive: bool,
+) -> Result[(), Refusal] {
+    // Allow every formal to propagate through the SCC before widening new growth.
+    let mut slots = 0u64
+    for i in group {
+        slots += int.widen(m.functions[i].params.len) + 1
+    }
+    let mut round = 0u64
+    let mut changed = true
+    while changed {
+        round += 1
+        changed = false
+        for i in group {
+            let mut w = borrow_body(m, c, i)
+            let f = m.functions[i]
+            if recursive && round > slots {
+                let previous = view c.borrow_contracts[i]
+                for k in 0u64 .. int.widen(f.params.len) {
+                    widen_recursive_paths(mut w.observed.params[k].reads, previous.params[k].reads)
+                    widen_recursive_paths(
+                        mut w.observed.params[k].writes,
+                        previous.params[k].writes,
+                    )
+                    source.borrow_contract.normalize_access(mut w.observed.params[k])
+                }
+                for j in 0u64 .. list.len(w.observed.results) {
+                    let mut depth = 0u64
+                    for root in previous.results {
+                        if root.param == w.observed.results[j].param
+                            && list.len(root.path) > depth {
+                            depth = list.len(root.path)
+                        }
+                    }
+                    if !list.is_empty(previous.results)
+                        && list.len(w.observed.results[j].path) > depth {
+                        list.truncate(mut w.observed.results[j].path, depth)
+                    }
+                }
+            }
+            field_ceiling(m, w, c.borrow_contracts[i])?
+            let mut next = clone(c.borrow_contracts[i])
+            for k in 0u64 .. int.widen(f.params.len) {
+                if inferred_param(m, f, m.params[low(f.params) + k]) {
+                    next.params[
+                        k
+                    ] = source.borrow_contract.access_union(next.params[k], w.observed.params[k])
+                }
+            }
+            if inferred_result(m, f) {
+                add_origins(mut next.results, w.observed.results)
+            }
+            if next != c.borrow_contracts[i] {
+                c.borrow_contracts[i] = take next
+                changed = recursive
+            }
+        }
+        if !changed {
+            for i in group {
+                if inferred_result(m, m.functions[i])
+                    && list.is_empty(c.borrow_contracts[i].results) {
+                    let source.borrow_contract.BorrowContract(
+                        results: take roots,
+                        ..,
+                    ) = declared_borrow(m, m.functions[i])?
+                    if !list.is_empty(roots) {
+                        c.borrow_contracts[i].results = take roots
+                        changed = recursive
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn field_borrows(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
+    c.record_parts = resolve_parts(m)?
+    let mut active: List[bool] = []
+    let n = list.len(m.functions)
+    for i in 0u64 .. n {
+        let f = m.functions[i]
+        let mut row = declared_borrow(m, f)?
+        let mut check_body = false
+        for k in 0u64 .. int.widen(f.params.len) {
+            let p = m.params[low(f.params) + k]
+            check_body = check_body || p.parts.len != 0
+            if inferred_param(m, f, p) {
+                row.params[k] = empty_access()
+                check_body = true
+            }
+        }
+        if inferred_result(m, f) {
+            row.results = []
+        }
+        check_body = check_body || dotted_result(m, f)
+        list.push(mut active, check_body && !signature_only(f))
+        list.push(mut c.borrow_contracts, take row)
+    }
+    let mut edges: List[List[u64]] = []
+    let mut order: List[u64] = []
+    let mut lowlink: List[u64] = []
+    let mut open: List[bool] = []
+    for i in 0u64 .. n {
+        list.push(mut order, 0)
+        list.push(mut lowlink, 0)
+        list.push(mut open, false)
+        if active[i] {
+            let BorrowWalk(calls: take calls, ..) = borrow_body(m, c, i)
+            list.push(mut edges, take calls)
+        } else {
+            list.push(mut edges, [])
+        }
+    }
+    let mut stack: List[u64] = []
+    let mut walk: List[(u64, u64)] = []
+    let mut serial = 0u64
+    for root in 0u64 .. n {
+        if order[root] != 0 || !active[root] {
+            continue
+        }
+        list.push(mut walk, (root, 0u64))
+        while let Some((v, j)) = list.pop(mut walk) {
+            if j == 0 {
+                serial += 1
+                order[v] = serial
+                lowlink[v] = serial
+                open[v] = true
+                list.push(mut stack, v)
+            }
+            if j < list.len(edges[v]) {
+                let to = edges[v][j]
+                list.push(mut walk, (v, j + 1))
+                if !active[to] {
+                    continue
+                }
+                if order[to] == 0 {
+                    list.push(mut walk, (to, 0u64))
+                } else if open[to] && order[to] < lowlink[v] {
+                    lowlink[v] = order[to]
+                }
+                continue
+            }
+            if lowlink[v] == order[v] {
+                let mut group: List[u64] = []
+                while let Some(k) = list.pop(mut stack) {
+                    open[k] = false
+                    list.push(mut group, k)
+                    if k == v {
+                        break
+                    }
+                }
+                let recursive = list.len(group) > 1 || list.contains(edges[v], v)
+                solve_borrow_group(m, mut c, group, recursive)?
+            }
+            if !list.is_empty(walk) {
+                let parent = walk[list.len(walk) - 1].0
+                if lowlink[v] < lowlink[parent] {
+                    lowlink[parent] = lowlink[v]
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture_access(
+    m: source.syntax.Module,
+    c: Ctx,
+    lift: Lifted,
+    local: u32,
+) -> source.borrow_contract.ParamAccess {
+    let mut w = BorrowWalk(
+        function: 0,
+        capture: Some(local),
+        locals: [],
+        sources: [],
+        calls: [],
+        breaks: [],
+        observed: source.borrow_contract.BorrowContract(
+            params: [empty_access()],
+            results: [],
+            source_result: false,
+        ),
+        closure: true,
+        returned: lift.token,
+        bad: None,
+    )
+    let _ = borrow_expr(m, c, mut w, lift.body)
+    if holds(lift.writes, local) && list.is_empty(w.observed.params[0].writes) {
+        return whole_access(true)
+    }
+    clone(w.observed.params[0])
+}

@@ -1,0 +1,532 @@
+fn field_expect(text: String, rule: String) {
+    let mut m = inc_read_units([("app", clone(text))])
+    field_verdict(mut m, rule)
+}
+
+fn field_verdict(mut m: source.syntax.Module, rule: String) {
+    match check.check(mut m) {
+        Ok(_) => if rule != "" {
+            fail("expected \(rule)")
+        },
+        Error(r) => {
+            let Some(f) = check.finding(r) else {
+                fail(r.message)
+            }
+            if rule == "" || rule != f.rule {
+                fail("expected '\(rule)', got \(f.rule) \(r.message)")
+            }
+        }
+    }
+}
+
+fn field_reader() -> String {
+    #|pub opaque type Reader { input: Bytes, at: u64 } parts { data = input, cursor = at }
+    #|pub fn next(mut r: Reader {data, mut cursor}, n: u64) -> View[Bytes] in r.data noalloc {
+    #|    let begin = r.at
+    #|    r.at += n
+    #|    list.slice(r.input, begin, r.at)
+    #|}
+    #|fn clear(mut r: Reader) noalloc { list.clear(mut r.input) }
+    #|fn windows(mut r: Reader, w: u64) -> bool noalloc {
+    #|    let a = next(mut r, w)
+    #|    let b = next(mut r, list.len(a))
+    #|    a == b
+    #|}
+    #|
+}
+
+@test
+fn field_borrowing_two_windows() {
+    let public = field_reader()
+    let private = swap(
+        swap(swap(public, "pub fn next", "fn next"), " {data, mut cursor}", ""),
+        "in r.data",
+        "in r",
+    )
+    for code in [clone(public), clone(private)] {
+        field_expect(code, "")
+        field_expect(swap(code, "    a == b", "    clear(mut r)\n    a == b"), "OWN-10")
+        let mut m = inc_read_units([("app", clone(code))])
+        let Ok(c) = check.check(mut m) else {
+            fail("reader")
+        }
+        let row = view c.borrow_contracts[wf_fn_index(m, "next")]
+        assert(row.params[0] == source.borrow_contract.ParamAccess(reads: [[0]], writes: [[1]]))
+        assert(row.results == [source.borrow_contract.ResultOrigin(param: 0, path: [0])])
+    }
+    field_expect(swap(public, " {data, mut cursor}", ""), "OWN-10")
+}
+
+@test
+fn field_borrowing_provider_contracts() {
+    let code = field_reader()
+    field_expect(swap(code, "cursor = at", "cursor = {input, at}"), "OWN-9")
+    field_expect(swap(code, "cursor = at", "cursor = {at, at}"), "OWN-9")
+    field_expect(swap(code, "cursor = at", "data = at"), "LANG-7")
+    field_expect(swap(code, "{data, mut cursor}", "{input, mut cursor}"), "PROG-2")
+    field_expect(swap(code, "in r.data", "in r.input"), "PROG-2")
+    field_expect(swap(code, "in r.data", "in r.cursor"), "OWN-20")
+    field_expect(
+        swap(
+            code,
+            "    r.at += n",
+            "    let old = replace(mut r.input, b\"\")\n    r.input = take old",
+        ),
+        "OWN-10",
+    )
+    field_expect(
+        swap(
+            code,
+            "    r.at += n",
+            "    if n == 0 { list.clear(mut r.input); return view r.input }",
+        ),
+        "OWN-10",
+    )
+    field_expect(
+        "pub opaque type R[T] { a: T, b: T } parts { left = a, right = b }\npub fn bad[T](mut r: R[T] {mut left}, take v: T) { r.b = take v }\n",
+        "OWN-10",
+    )
+}
+
+@test
+fn field_borrowing_mixed_read_recursive_and_erased() {
+    let code =
+        #|type R { data: Bytes, cursor: Bytes }
+        #|pub fn observe(r: R) -> u64 { list.len(r.cursor) }
+        #|fn bump(mut r: R) { let _ = observe(r); list.clear(mut r.cursor) }
+        #|fn recur(mut r: R, n: u64) { if n == 0 { bump(mut r) } else { again(mut r, n - 1) } }
+        #|fn again(mut r: R, n: u64) { recur(mut r, n) }
+        #|fn run(mut r: R) -> u64 {
+        #|    let a = view r.data
+        #|    recur(mut r, 2)
+        #|    list.len(a)
+        #|}
+        #|
+    field_expect(code, "")
+    field_expect(swap(code, "view r.data", "view r.cursor"), "OWN-10")
+    field_expect(swap(swap(code, "view r.data", "view r"), "list.len(a)", "observe(a)"), "OWN-10")
+    let mut m = inc_read_units([("app", clone(code))])
+    let Ok(c) = check.check(mut m) else {
+        fail("recursive check")
+    }
+    for name in ["bump", "recur", "again"] {
+        let a = view c.borrow_contracts[wf_fn_index(m, name)].params[0]
+        assert(
+            a.reads == [[]]
+                && a.writes == [[1]]
+                && source.borrow_contract.access_kind(a) == source.borrow_contract.Partial,
+        )
+    }
+    let indirect = swap(code, "recur(mut r, 2)", "let f: fn(mut R) = bump\n    f(mut r)")
+    field_expect(indirect, "OWN-10")
+    field_expect(swap(indirect, "list.len(a)", "0"), "")
+}
+
+@test
+fn field_borrowing_nested_records() {
+    let mut types = "type R0 { x: Bytes, y: Bytes }\n"
+    let mut path = "r"
+    for i in 1u64 .. 11 {
+        string.push(mut types, "type R\(i) { sub: R\(i - 1) }\n")
+        string.push(mut path, ".sub")
+    }
+    let whole = "\(types)fn bump(mut r: R10) { list.clear(mut \(path).y) }\nfn run(mut r: R10) -> u64 { let a = view \(path).x; bump(mut r); list.len(a) }\n"
+    let ceiling = " {mut sub.sub.sub.sub.sub.sub.sub.sub.sub.sub.y}"
+    for source in [clone(whole), swap(whole, "bump(mut r: R10)", "bump(mut r: R10\(ceiling))")] {
+        field_expect(source, "")
+        field_expect(swap(source, "view \(path).x", "view \(path).y"), "OWN-10")
+    }
+}
+
+@test
+fn field_borrowing_cache_order() {
+    let code =
+        #|pub opaque type Cache { entries: Bytes, prev: u64, next: u64, head: u64, tail: u64 } parts {
+        #|    items = entries
+        #|    order = {prev, next, head, tail}
+        #|}
+        #|pub fn peek(c: Cache, k: u64) -> Option[View[Bytes]] in c.items noalloc {
+        #|    if k > list.len(c.entries) { return None }
+        #|    Some(list.slice(c.entries, 0, k))
+        #|}
+        #|pub fn touch(mut c: Cache {items, mut order}, k: u64) noalloc {
+        #|    c.prev = c.head
+        #|    c.next = c.tail
+        #|    c.head = k
+        #|    c.tail += 1
+        #|}
+        #|fn remove(mut c: Cache) noalloc { list.clear(mut c.entries) }
+        #|fn put(mut c: Cache) noalloc { remove(mut c) }
+        #|fn run(mut c: Cache, k: u64) -> bool noalloc {
+        #|    let Some(a) = peek(c, k) else { return false }
+        #|    touch(mut c, list.len(a))
+        #|    let Some(b) = peek(c, list.len(a)) else { return false }
+        #|    a == b
+        #|}
+        #|
+    field_expect(code, "")
+    for name in ["put", "remove"] {
+        field_expect(swap(code, "touch(mut c, list.len(a))", "\(name)(mut c)"), "OWN-10")
+    }
+}
+
+fn field_graph(lib: String, app: String) -> source.syntax.Module {
+    let Ok(
+        take m,
+    ) = scope_read(
+        [scope_package("app@1", "app", [("lib", 3u32)]), scope_package("lib@1", "lib", [])],
+        ["lib.session", "app"],
+        [(3u32, ["session"], clone(lib)), (2u32, ["app"], clone(app))],
+    ) else {
+        fail("field graph parse")
+    }
+    take m
+}
+
+@test
+fn field_borrowing_opaque_forwarding() {
+    let lib =
+        #|pub opaque type Session { current_book: Bytes, queue: u64 } parts { state = current_book, commands = queue }
+        #|pub fn book(s: Session) -> View[Bytes] in s.state { view s.current_book }
+        #|pub fn enqueue(mut s: Session {mut commands}) { s.queue += 1 }
+        #|pub fn reset(mut s: Session) { list.clear(mut s.current_book) }
+        #|
+    let app =
+        #|pub opaque type Live { session: lib.session.Session, next_handle: u64 } parts {
+        #|    state = session.state
+        #|    commands = {session.commands, next_handle}
+        #|}
+        #|pub fn get(r: Live) -> View[Bytes] in r.state { lib.session.book(r.session) }
+        #|pub fn submit(mut r: Live {mut commands}) { lib.session.enqueue(mut r.session); r.next_handle += 1 }
+        #|pub fn pull(mut r: Live) { lib.session.reset(mut r.session) }
+        #|fn run(mut r: Live) -> u64 { let a = get(r); submit(mut r); list.len(a) }
+        #|
+    let mut good = field_graph(lib, app)
+    field_verdict(mut good, "")
+    let mut bad = field_graph(lib, swap(app, "submit(mut r);", "pull(mut r);"))
+    field_verdict(mut bad, "OWN-10")
+    let mut hidden = field_graph(lib, swap(app, "session.state", "session.current_book"))
+    field_verdict(mut hidden, "PROG-2")
+}
+
+@test
+fn field_borrowing_closures_and_slots() {
+    let head = "type R { data: Bytes, cursor: Bytes }\n"
+    let slot = "\(head)fn run(mut r: R) -> u64 { let mut v: Option[View[Bytes]] in r.data = None; v = Some(view r.data); list.clear(mut r.cursor); match v { Some(b) => list.len(b), None => 0 } }\n"
+    field_expect(slot, "")
+    field_expect(swap(slot, "mut r.cursor", "mut r.data"), "OWN-10")
+    field_expect(swap(slot, "Some(view r.data)", "Some(view r.cursor)"), "OWN-19")
+    let capture = "\(head)fn run(mut r: R {mut cursor}) { let f = scoped fn() { list.clear(mut r.cursor) }; f() }\n"
+    field_expect(capture, "")
+    field_expect(swap(capture, "mut r.cursor", "mut r.data"), "OWN-10")
+    let callback = "\(head)fn run(mut r: R, go: bool) { let mut cb: scoped fn() = scoped fn() { list.clear(mut r.cursor) }; while go { cb(); cb = scoped fn() { list.clear(mut r.data) } } }\n"
+    field_expect(swap(callback, "mut r.data", "mut r.cursor"), "")
+    field_expect(callback, "OWN-17")
+}
+
+@test
+fn field_borrowing_ancestor_and_descendant() {
+    let code =
+        #|type Pair { x: Bytes, y: Bytes }
+        #|type R { sub: Pair, n: u64 }
+        #|fn reset(mut r: R) { list.clear(mut r.sub.x) }
+        #|fn run(mut r: R) -> u64 {
+        #|    let a = view r.sub.y
+        #|    reset(mut r)
+        #|    list.len(a)
+        #|}
+        #|
+    field_expect(code, "")
+    field_expect(
+        swap(swap(code, "view r.sub.y", "view r.sub"), "list.len(a)", "list.len(a.y)"),
+        "OWN-10",
+    )
+    field_expect(swap(swap(code, "view r.sub.y", "view r"), "list.len(a)", "a.n"), "OWN-10")
+    field_expect(swap(code, "list.clear(mut r.sub.x)", "r.sub = Pair(x: [], y: [])"), "OWN-10")
+}
+
+fn field_warm(mut session: check.Session, code: String, rule: String) -> bool {
+    let mut m = inc_read_units([("app", clone(code))])
+    let mut fresh = inc_read_units([("app", clone(code))])
+    let cold = check.check(mut fresh)
+    let warm = check.check_session(mut session, mut m)
+    match (cold, warm) {
+        (Ok(a), Ok((b, d))) => {
+            assert(rule == "" && a.borrow_contracts == b.borrow_contracts)
+            inc_find_body_cause(d, "app.run").0
+        }
+        (Error(a), Error(b)) => {
+            assert(a.span == b.span && a.detail == b.detail)
+            let Some(f) = check.finding(a) else {
+                fail(a.message)
+            }
+            if rule != f.rule {
+                fail(a.message)
+            }
+            true
+        }
+        _ => fail("warm and fresh differ"),
+    }
+}
+
+@test
+fn field_borrowing_private_regroup_and_helper_edits() {
+    let code =
+        #|pub opaque type R { f1: Bytes, f2: Bytes } parts { cursor = f1 }
+        #|pub fn step(mut r: R {mut cursor}) { list.clear(mut r.f1) }
+        #|fn run(mut r: R) -> u64 { let a = view r.f2; step(mut r); list.len(a) }
+        #|
+    let wide = swap(code, "cursor = f1", "cursor = {f1, f2}")
+    let mut session = check.session()
+    assert(field_warm(mut session, code, ""))
+    assert(field_warm(mut session, wide, "OWN-10"))
+    let _ = field_warm(mut session, code, "")
+    let mut negative = check.session()
+    assert(field_warm(mut negative, wide, "OWN-10"))
+    assert(field_warm(mut negative, code, ""))
+    let helper = swap(swap(code, "pub fn step", "pkg fn step"), " {mut cursor}", "")
+    let inert = swap(helper, "list.clear(mut r.f1)", "list.clear(mut r.f1); list.clear(mut r.f1)")
+    let both = swap(helper, "list.clear(mut r.f1)", "list.clear(mut r.f1); list.clear(mut r.f2)")
+    let mut local = check.session()
+    assert(field_warm(mut local, helper, ""))
+    assert(!field_warm(mut local, inert, ""))
+    assert(field_warm(mut local, both, "OWN-10"))
+    let _ = field_warm(mut local, inert, "")
+    let first = checked_as(check.no_checkpoint(), [clone(helper)], true)
+    assert(list.is_empty(first.refusals))
+    let bad = checked_as(first.saved, [clone(both)], true)
+    assert(!list.is_empty(bad.refusals))
+    assert(list.is_empty(checked_as(bad.saved, [clone(helper)], true).refusals))
+}
+
+fn field_surface(lib: String, mut session: check.Session, reused: bool) -> source.api.Surface {
+    let app =
+        "pub fn read(mut r: lib.session.R) -> u64 { let a = lib.session.peek(r); lib.session.bump(mut r); list.len(a) }\n"
+    let mut m = field_graph(lib, app)
+    let Ok((checked, diag)) = check.check_session(mut session, mut m) else {
+        fail("cross-package session")
+    }
+    if reused {
+        let mut found = false
+        for row in diag.bodies {
+            if string.ends_with(row.name, ".read") {
+                assert(!row.checked && row.cause == check.Unchanged)
+                found = true
+            }
+        }
+        assert(found)
+    }
+    let mut result = source.api.empty()
+    check.api_member(m, checked, session, 3, mut result)
+    check.api_member(m, checked, session, 2, mut result)
+    take result
+}
+
+@test
+fn field_borrowing_api_surface_and_external_hits() {
+    let lib =
+        #|pub opaque type R { input: Bytes, x: u64, y: u64 } parts { data = input, cursor = x }
+        #|pub fn peek(r: R) -> View[Bytes] in r.data { view r.input }
+        #|pub fn bump(mut r: R {data, mut cursor}) { r.x += 1 }
+        #|
+    let moved = swap(
+        swap(lib, "input: Bytes, x: u64, y: u64", "y: u64, x: u64, input: Bytes"),
+        "cursor = x",
+        "cursor = {y, x}",
+    )
+    let rename = swap(
+        moved,
+        "peek(r: R) -> View[Bytes] in r.data { view r.input }",
+        "peek(reader: R) -> View[Bytes] in reader.data { view reader.input }",
+    )
+    let mut session = check.session()
+    let base = field_surface(lib, mut session, false)
+    for code in [
+        clone(moved),
+        clone(rename),
+        swap(rename, "{data, mut cursor}", "{mut cursor, data}"),
+    ] {
+        let after = field_surface(code, mut session, true)
+        assert(source.api.compare(base, after).status == "unchanged")
+    }
+    for code in [
+        swap(lib, "{data, mut cursor}", "{mut cursor}"),
+        swap(lib, " {data, mut cursor}", ""),
+        swap(lib, "in r.data", "in r"),
+    ] {
+        let mut before = field_graph(
+            lib,
+            "pub fn read(mut r: lib.session.R) -> u64 { lib.session.bump(mut r); list.len(lib.session.peek(r)) }\n",
+        )
+        let name = if string.contains(code, "in r.data") {
+            "bump"
+        } else {
+            "peek"
+        }
+        let mut after = field_graph(
+            code,
+            "pub fn read(mut r: lib.session.R) -> u64 { lib.session.bump(mut r); list.len(lib.session.peek(r)) }\n",
+        )
+        let mut prior = source.api.empty()
+        let mut next = source.api.empty()
+        let mut s = check.session()
+        let Ok((first, _)) = check.check_session(mut s, mut before) else {
+            fail("before")
+        }
+        check.api_member(before, first, s, 3, mut prior)
+        check.api_member(before, first, s, 2, mut prior)
+        let Ok((second, _)) = check.check_session(mut s, mut after) else {
+            fail("after")
+        }
+        check.api_member(after, second, s, 3, mut next)
+        check.api_member(after, second, s, 2, mut next)
+        let diff = source.api.compare(prior, next)
+        assert(diff.status == "changed" && list.len(diff.changes) == 1)
+        assert(string.ends_with(diff.changes[0].symbol, name))
+        assert(!list.is_empty(diff.changes[0].callers))
+    }
+}
+
+@test
+fn field_borrowing_pattern_and_error_exits() {
+    let code =
+        #|type Pair { a: Bytes, b: Bytes }
+        #|type R { pair: Pair }
+        #|pub fn set(mut r: R {mut pair.b}) {
+        #|    match r.pair { Pair(b: mut x, ..) => { x = b"" } }
+        #|}
+        #|
+    field_expect(code, "")
+    field_expect(swap(code, "mut pair.b", "mut pair.a"), "OWN-10")
+    let exits =
+        #|type R { left: Bytes, right: Bytes }
+        #|fn stop() -> Result[u64, u64] { Error(1) }
+        #|pub fn try_it(mut r: R {mut right}) -> Result[u64, u64] {
+        #|    Ok(stop() ?=> |err| { list.clear(mut r.right); err })
+        #|}
+        #|
+    field_expect(exits, "")
+    field_expect(swap(exits, "mut r.right", "mut r.left"), "OWN-10")
+}
+
+@test
+fn field_borrowing_projected_arguments_and_carried_fields() {
+    let code =
+        #|type Row { a: Bytes, b: Bytes }
+        #|fn get(r: Row) -> View[Bytes] in r { view r.a }
+        #|fn set(x: Bytes, mut r: Row) { list.clear(mut r.b) }
+        #|fn run(mut r: Row) { let a = get(r); set(a, mut r) }
+        #|
+    field_expect(code, "")
+    field_expect(swap(code, "let a = get(r); set(a,", "set(get(r),"), "")
+    field_expect(swap(code, "set(a, mut r)", "set(r.a, mut r)"), "")
+    field_expect(swap(code, "set(a, mut r)", "set(r.b, mut r)"), "OWN-9")
+    let scan =
+        #|scoped type Scan { input: View[Bytes], pos: u64 }
+        #|pub fn next(mut s: Scan {input, mut pos}) -> View[Bytes] in source(s) {
+        #|    s.pos += 1
+        #|    list.slice(s.input, 0, s.pos)
+        #|}
+        #|fn run(mut s: Scan) -> bool { let a = next(mut s); let b = next(mut s); a == b }
+        #|
+    field_expect(scan, "")
+    field_expect(swap(scan, "{input, mut pos}", "{mut pos}"), "OWN-10")
+    field_expect(swap(scan, "s.pos += 1", "s.input = view b\"\""), "OWN-10")
+}
+
+@test
+fn field_borrowing_origin_union_and_forwarding() {
+    let code =
+        #|type Pair { a: Bytes, b: Bytes, c: Bytes }
+        #|type R { pair: Pair }
+        #|fn pick(p: Pair, choose: bool) -> View[Bytes] in p {
+        #|    if choose { return view p.a }
+        #|    let v = view p.b
+        #|    v
+        #|}
+        #|fn forward(r: R, choose: bool) -> View[Bytes] in r { pick(r.pair, choose) }
+        #|fn run(mut r: R, choose: bool) -> u64 { let v = forward(r, choose); list.clear(mut r.pair.c); list.len(v) }
+        #|
+    field_expect(code, "")
+    for field in ["a", "b"] {
+        field_expect(swap(code, "mut r.pair.c", "mut r.pair.\(field)"), "OWN-10")
+    }
+    field_expect(swap(code, "in r { pick", "in r.pair.a { pick"), "OWN-20")
+}
+
+@test
+fn field_borrowing_result_carriers() {
+    let code =
+        #|type R { a: Bytes, b: Bytes, pos: u64 }
+        #|pub fn pick(r: R) -> Result[View[Bytes], u64] in r.a {
+        #|    if r.pos > 4 { return Error(r.pos) }
+        #|    Ok(view r.a)
+        #|}
+        #|pub fn pair(r: R) -> (View[Bytes], u64) in r.a { (view r.a, list.len(r.b)) }
+        #|scoped type Scan { data: View[Bytes], pos: u64 }
+        #|pub fn scan(r: R) -> Scan in r.a { Scan(data: view r.a, pos: r.pos) }
+        #|
+    field_expect(code, "")
+    field_expect(swap(code, "Ok(view r.a)", "Ok(view r.b)"), "OWN-20")
+    field_expect(swap(code, "(view r.a, list", "(view r.b, list"), "OWN-20")
+    field_expect(swap(code, "data: view r.a", "data: view r.b"), "OWN-20")
+}
+
+fn field_diagnostics(mut s: check.Session, code: String, refused: bool) -> u64 {
+    let mut m = inc_read_units([("app", clone(code))])
+    let mut rechecked = 0u64
+    match check.check_session_refusals_counted(mut s, mut m, None, true, mut rechecked) {
+        Ok(_) => assert(!refused),
+        Error(rows) => {
+            assert(refused && list.len(rows) == 1)
+            let Some(f) = check.finding(rows[0]) else {
+                fail(rows[0].message)
+            }
+            assert(f.rule == "OWN-10")
+        }
+    }
+    rechecked
+}
+
+@test
+fn field_borrowing_refused_body_repair() {
+    let code =
+        #|pub opaque type R { f1: Bytes, f2: Bytes } parts { cursor = f1 }
+        #|pub fn step(mut r: R {mut cursor}) { list.clear(mut r.f1) }
+        #|fn run(mut r: R) -> u64 { let a = view r.f2; step(mut r); list.len(a) }
+        #|
+    let helper = swap(swap(code, "pub fn step", "fn step"), " {mut cursor}", "")
+    for (
+        good,
+        bad,
+    ) in [
+        (clone(code), swap(code, "cursor = f1", "cursor = {f1, f2}")),
+        (clone(helper), swap(helper, "mut r.f1", "mut r.f2")),
+    ] {
+        let first = checked_as(check.no_checkpoint(), [clone(good)], true)
+        assert(list.is_empty(first.refusals))
+        let refused = checked_as(first.saved, [clone(bad)], true)
+        assert(!list.is_empty(refused.refusals))
+        assert(list.is_empty(checked_as(refused.saved, [clone(good)], true).refusals))
+        let mut s = check.session()
+        let _ = field_diagnostics(mut s, bad, true)
+        let _ = field_diagnostics(mut s, bad, true)
+        let _ = field_diagnostics(mut s, good, false)
+        let _ = field_diagnostics(mut s, bad, true)
+        let _ = field_diagnostics(mut s, good, false)
+    }
+}
+
+@test
+fn field_borrowing_recursive_growth_stops_before_type_refusal() {
+    let code =
+        #|type Leaf { x: Bytes }
+        #|type Row { leaf: Leaf, y: Bytes }
+        #|fn grow(mut r: Row) { list.clear(mut r.y); grow(mut r.leaf) }
+        #|
+    let mut m = inc_read_units([("app", clone(code))])
+    let Error(r) = check.check(mut m) else {
+        fail("recursive call accepts a different type")
+    }
+    assert(check.finding(r) != None)
+}

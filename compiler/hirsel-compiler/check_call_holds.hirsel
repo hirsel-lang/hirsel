@@ -2,6 +2,8 @@
 // place until every argument of that call has finished evaluating. A scalar by-value argument
 // may read a place lent `mut` to the same call, but writes and non-scalar reads may not.
 type CallHold {
+    // Absolute paths from local, including any projections in place.
+    access: source.borrow_contract.ParamAccess,
     call: u32,
     local: u32,
     place: source.syntax.ExprId,
@@ -68,11 +70,17 @@ fn lending_name(m: source.syntax.Module, p: source.syntax.PatId) -> Option[u32] 
 fn call_check_write(
     m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
+    call_check_access(m, c, w, x, whole_access(true))
+}
+
+fn call_check_access(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId, access: source.borrow_contract.ParamAccess) -> Result[(), Refusal] {
     if list.is_empty(w.call_holds) { return Ok(()) }
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     let n = token_of(m, x)
     for h in w.call_holds {
-        if h.local == local && lent_overlaps(m, c, h.place, h.pattern, x) {
+        if h.local != local || !lent_overlaps(m, c, h.place, h.pattern, x) { continue }
+        if h.use_as == Assigned || h.use_as == Indexed
+            || source.borrow_contract.access_conflicts(projected_access(m, c, x, access), h.access) {
             return Error(hold_refusal(m, n, h))
         }
     }
@@ -83,13 +91,16 @@ fn call_check_read_before(
     m: source.syntax.Module, c: Ctx, w: Flow, limit: u64, x: source.syntax.ExprId, crosses: bool,
 ) -> Result[(), Refusal] {
     if limit == 0 { return Ok(()) }
+    let access = if w.plain_call_arg == x.index { clone(w.plain_access) } else { whole_access(false) }
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     let n = token_of(m, x)
     for i in 0u64 .. limit {
         let h = w.call_holds[i]
         if h.use_as != Lent || h.local != local { continue }
         if crosses && in_scalar_calls(w, h.call) { continue }
-        if lent_overlaps(m, c, h.place, h.pattern, x) {
+        if !lent_overlaps(m, c, h.place, h.pattern, x) { continue }
+        if w.plain_call_arg != x.index
+            || source.borrow_contract.access_conflicts(projected_access(m, c, x, access), h.access) {
             return Error(hold_refusal(m, n, h))
         }
     }
@@ -124,8 +135,8 @@ fn call_check_local_read(
     Ok(())
 }
 
-fn push_hold(mut holds: List[CallHold], call: u32, local: u32, place: source.syntax.ExprId, use_as: HoldUse) {
-    ir.push(mut holds, CallHold(call: call, local: local, place: place, pattern: None, use_as: use_as))
+fn push_hold(m: source.syntax.Module, c: Ctx, mut holds: List[CallHold], call: u32, local: u32, place: source.syntax.ExprId, use_as: HoldUse) {
+    ir.push(mut holds, CallHold(access: projected_access(m, c, place, whole_access(use_as == Lent)), call: call, local: local, place: place, pattern: None, use_as: use_as))
 }
 
 // OWN-15: the chosen arm of `match x` lends the places that `mut` bindings of `p` name. Nothing
@@ -136,7 +147,7 @@ fn lendable(
     if !lends_mut(m, p) { return Ok(()) }
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     let n = token_of(m, x)
-    check_loans(m, mut c, w, local, x, n, false, Some(p))?
+    check_loans(m, mut c, w, local, x, n, false, Some(p), whole_access(true))?
     for h in w.call_holds {
         if h.local == local && lent_overlaps(m, c, x, Some(p), h.place) { return Error(hold_refusal(m, n, h)) }
     }
@@ -147,7 +158,7 @@ fn lendable(
 fn lend_arm(m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId, p: source.syntax.PatId) {
     if !lends_mut(m, p) { return }
     let Some(local) = root_local(m, c, x) else { return }
-    ir.push(mut w.call_holds, CallHold(call: NONE, local: local, place: x, pattern: Some(p), use_as: Lent))
+    ir.push(mut w.call_holds, CallHold(access: projected_access(m, c, x, whole_access(true)), call: NONE, local: local, place: x, pattern: Some(p), use_as: Lent))
 }
 
 // Whether place `y` overlaps place `x`, or the parts of it that `mut` bindings of `p` name.
@@ -187,10 +198,10 @@ fn lends_under(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, path: Li
 }
 
 fn call_push_mut(
-    m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: source.syntax.ExprId,
+    m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: source.syntax.ExprId, access: source.borrow_contract.ParamAccess,
 ) {
     let Some(local) = root_local(m, c, e) else { return }
-    push_hold(mut w.call_holds, call, local, e, Lent)
+    ir.push(mut w.call_holds, CallHold(access: projected_access(m, c, e, access), call: call, local: local, place: e, pattern: None, use_as: Lent))
 }
 
 fn call_push_view(
@@ -198,7 +209,16 @@ fn call_push_view(
 ) {
     let Some(place) = anchor(m, c, e) else { return hold_lifted(m, c, mut w, call, e) }
     let Some(local) = root_local(m, c, place) else { return }
-    push_hold(mut w.call_holds, call, local, place, Viewed)
+    let at: u64 = int.widen(e.index)
+    let mut access = empty_access()
+    if c.kind[at] == FUNCTION && int.widen(c.target[at]) < list.len(c.borrow_contracts) {
+        for origin in c.borrow_contracts[int.widen(c.target[at])].results {
+            list.push(mut access.reads, clone(origin.path))
+        }
+    }
+    if list.is_empty(access.reads) { access = whole_access(false) }
+    ir.push(mut w.call_holds, CallHold(access: projected_access(m, c, place, access), call: call,
+        local: local, place: place, pattern: None, use_as: Viewed))
     hold_sources(m, c, mut w, call, local)
 }
 
@@ -208,7 +228,8 @@ fn hold_sources(m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, local: 
         || !viewing(m, c, w, int.widen(local) - w.base) && types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(local)]) { return }
     for h in w.held {
         if !h.carried && w.base + h.holder == int.widen(local) {
-            push_hold(mut w.call_holds, call, ir.narrow(w.base + h.local), h.place, Viewed)
+            ir.push(mut w.call_holds, CallHold(access: loan_access(m, c, h.place, h.field_path),
+                call: call, local: ir.narrow(w.base + h.local), place: h.place, pattern: None, use_as: Viewed))
         }
     }
 }
@@ -338,4 +359,57 @@ fn walk_format_fields_inner(
         }
     }
     Ok(true)
+}
+
+fn field_steps(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId, mut path: source.borrow_contract.FieldPath) -> bool {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) => {
+            if !field_steps(m, c, b, mut path) { return false }
+            let t = c.types[int.widen(b.index)]
+            if int.widen(t) >= list.len(c.tys) { return false }
+            let types.RecordOf(_) = c.tys[int.widen(t)] else { return false }
+            if c.kind[at] != FIELD && c.kind[at] != VIEW_FIELD { return false }
+            list.push(mut path, c.target[at])
+            true
+        }
+        Ascribe(value: x, ..) => field_steps(m, c, x, mut path),
+        Index(base: b, ..) => {
+            let _ = field_steps(m, c, b, mut path)
+            false
+        }
+        Name(..) => true,
+        _ => false,
+    }
+}
+
+fn projected_access(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, access: source.borrow_contract.ParamAccess) -> source.borrow_contract.ParamAccess {
+    let mut path: source.borrow_contract.FieldPath = []
+    if !field_steps(m, c, x, mut path) {
+        return source.borrow_contract.access_extend(path, whole_access(!list.is_empty(access.writes)))
+    }
+    source.borrow_contract.access_extend(path, access)
+}
+
+fn argument_access(m: source.syntax.Module, c: Ctx, call: u64, i: u64, write: bool) -> source.borrow_contract.ParamAccess {
+    if c.kind[call] == FUNCTION {
+        let target: u64 = int.widen(c.target[call])
+        if target < list.len(c.borrow_contracts) && i < list.len(c.borrow_contracts[target].params) {
+            let p = m.params[low(m.functions[target].params) + i]
+            if p.mode == source.syntax.MUT || p.mode == source.syntax.PLAIN && !direct_view(m, p.ty) {
+                return clone(c.borrow_contracts[target].params[i])
+            }
+        }
+    }
+    whole_access(write)
+}
+
+fn loan_access(m: source.syntax.Module, c: Ctx, place: source.syntax.ExprId, path: Option[source.borrow_contract.FieldPath]) -> source.borrow_contract.ParamAccess {
+    if let Some(p) = view path { return source.borrow_contract.ParamAccess(reads: [clone(p)], writes: []) }
+    projected_access(m, c, place, whole_access(false))
+}
+
+fn loan_conflicts(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, lent: Option[source.syntax.PatId], access: source.borrow_contract.ParamAccess, place: source.syntax.ExprId, path: Option[source.borrow_contract.FieldPath]) -> bool {
+    if option.is_none(path) && !lent_overlaps(m, c, x, lent, place) { return false }
+    source.borrow_contract.access_conflicts(access, loan_access(m, c, place, path))
 }

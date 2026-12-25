@@ -128,7 +128,7 @@ fn reserve_target(m: source.syntax.Module, c: Ctx, mut w: Flow, op: u8, x: sourc
 
 fn hold_place(m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId, use_as: HoldUse) {
     let Some(local) = root_local(m, c, x) else { return }
-    push_hold(mut w.call_holds, x.index, local, x, use_as)
+    push_hold(m, c, mut w.call_holds, x.index, local, x, use_as)
     hold_sources(m, c, mut w, x.index, local)
 }
 
@@ -1631,7 +1631,7 @@ fn yielded(
         let h = w.held[i]
         if h.holder != holder { continue }
         if viewing(m, c, w, h.local) && !own_part(m, c, w, h) {
-            ir.push(mut w.unplaced, (b.index, h))
+            ir.push(mut w.unplaced, (b.index, ir.dup(h)))
             continue
         }
         if h.local >= floor
@@ -1641,8 +1641,9 @@ fn yielded(
             return Error(escaping_value(m, c, closing(m, b), x, h.place))
         }
         let mut f = loan(ir.narrow(w.base + h.local), h.place)
+        f.field_path = clone(h.field_path)
         f.carried = h.carried || through_view(m, c, h.place)
-        ir.push(mut c.yields, (b.index, f))
+        ir.push(mut c.yields, (b.index, take f))
     }
     ir.truncate(mut w.held, from)
     Ok(())
@@ -1677,8 +1678,9 @@ fn arm_yielded(
         // The names end with the arm, so what they read stands for them, as at the end of a block.
         if h.holder == int.widen(NONE) && !is_block(m, x) && !binds(m, c, a.pattern, ir.narrow(w.base + h.local)) {
             let mut f = loan(ir.narrow(w.base + h.local), h.place)
+            f.field_path = clone(h.field_path)
             f.carried = h.carried
-            ir.push(mut c.yields, (x.index, f))
+            ir.push(mut c.yields, (x.index, take f))
         }
     }
     ir.truncate(mut w.held, from)
@@ -1757,6 +1759,7 @@ fn value_reads(m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.synta
             c,
             mut w,
             Held(
+                field_path: clone(f.field_path),
                 carried: f.carried,
                 holder: holder,
                 local: local,
@@ -1829,7 +1832,7 @@ fn binds_kept(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, inside: b
 fn freeze_lifted(mut c: Ctx, b: source.syntax.ExprId) {
     for i in 0u64 .. list.len(c.yields) {
         let (from, f) = c.yields[i]
-        if from == b.index { ir.push(mut c.frozen, f) }
+        if from == b.index { ir.push(mut c.frozen, ir.dup(f)) }
     }
 }
 
@@ -1842,10 +1845,10 @@ fn keep_lifted(
         if y.0 != b.index || int.widen(f.local) < w.base { continue }
         let local = int.widen(f.local) - w.base
         let mut known = false
-        for h in w.held { known = known || h.holder == k && h.local == local && h.place == f.place }
+        for h in w.held { known = known || h.holder == k && h.local == local && h.place == f.place && h.field_path == f.field_path }
         if known { continue }
         let (turns, row) = (list.len(w.heads), list.len(w.held))
-        keep(m, c, mut w, Held(carried: f.carried, holder: k, local: local, place: f.place, kept: kept, turns: turns))?
+        keep(m, c, mut w, Held(field_path: clone(f.field_path), carried: f.carried, holder: k, local: local, place: f.place, kept: kept, turns: turns))?
         if w.state[local] != LIVE && gives(m, b, f.place) { lent_only(m, c, mut w, row, f.place) }
     }
     Ok(())
@@ -1886,8 +1889,8 @@ fn keep_ends(m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, v: source.syn
 // Argument `e` of call `call` has no place of its own: hold what its blocks and views read.
 fn hold_lifted(m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: source.syntax.ExprId) {
     match source.syntax.expr(m, e) {
-        Block(..) => hold_blocks(c, mut w, call, e),
-        Loop(body: b, ..) => hold_blocks(c, mut w, call, b),
+        Block(..) => hold_blocks(m, c, mut w, call, e),
+        Loop(body: b, ..) => hold_blocks(m, c, mut w, call, b),
         If(yes: a, no: Some(b), ..) => {
             call_push_view(m, c, mut w, call, a)
             call_push_view(m, c, mut w, call, b)
@@ -1895,7 +1898,7 @@ fn hold_lifted(m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: sourc
         Match(arms: r, ..) => for i in low(r) .. high(r) {
             let x = m.arms[i].body
             call_push_view(m, c, mut w, call, x)
-            if !is_block(m, x) { hold_blocks(c, mut w, call, x) }
+            if !is_block(m, x) { hold_blocks(m, c, mut w, call, x) }
         },
         Ascribe(value: x, ..) => call_push_view(m, c, mut w, call, x),
         Bound(body: x, ..) | StepBound(body: x, ..) | RegionBlock(body: x, ..) | Entered(body: x, ..) => {
@@ -1955,10 +1958,13 @@ fn hold_item(m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, a: source.
     }
 }
 
-fn hold_blocks(c: Ctx, mut w: Flow, call: u32, b: source.syntax.ExprId) {
+fn hold_blocks(m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, b: source.syntax.ExprId) {
     for i in 0u64 .. list.len(c.yields) {
         let (from, f) = c.yields[i]
-        if from == b.index { push_hold(mut w.call_holds, call, f.local, f.place, Viewed) }
+        if from == b.index {
+            ir.push(mut w.call_holds, CallHold(access: loan_access(m, c, f.place, f.field_path),
+                call: call, local: f.local, place: f.place, pattern: None, use_as: Viewed))
+        }
     }
 }
 
@@ -1990,8 +1996,8 @@ fn lift_arm_loans(
     let mut lent: List[Frozen] = ir.empty_list()
     let mut keep = mark
     for j in mark .. list.len(c.frozen) {
-        if binds(m, c, p, c.frozen[j].local) { ir.push(mut lent, c.frozen[j]) } else {
-            c.frozen[keep] = c.frozen[j]
+        if binds(m, c, p, c.frozen[j].local) { ir.push(mut lent, ir.dup(c.frozen[j])) } else {
+            c.frozen[keep] = ir.dup(c.frozen[j])
             keep += 1
         }
     }

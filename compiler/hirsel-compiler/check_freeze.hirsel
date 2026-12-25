@@ -3,6 +3,7 @@
 
 /// A place a `for` iterates: its root local and the place expression.
 pub type Frozen {
+    field_path: Option[source.borrow_contract.FieldPath],
     carried: bool,
     holder: u32,
     pattern: bool,
@@ -679,9 +680,11 @@ fn freeze_value(
                 Call(args: a, ..) => a.len == 0,
                 _ => false,
             }
+            let row = list.len(c.frozen)
             if !unit_variant && !freeze_read(m, mut c, x) {
                 return Error(refuse(m, token_of(m, x), "OWN-20", "a scoped result needs a stable place"))
             }
+            if !unit_variant { refine_freeze(m, mut c, at, src.1, row) }
         }
         if let Some(i) = view_parameter(m, f)? {
             let x = arg(m, args, i).value
@@ -697,6 +700,7 @@ fn freeze_value(
                     let row = list.len(c.frozen) - 1
                     c.frozen[row].declared = t.anchor
                     c.frozen[row].carried = c.frozen[row].carried || f.source_result
+                    refine_freeze(m, mut c, at, i, row)
                 } else if !f.source_result && (reader || stored && !static_place(m, c, x)) && !gives_view(m, c, x) {
                     let why = if reader {
                         "a scoped result needs a stable place: bind the value it reads with `let` first"
@@ -733,13 +737,21 @@ pub fn freeze(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) -> b
     let Some(local) = root_local(m, c, place) else {
         return false
     }
+    let row = list.len(c.frozen)
     ir.push(mut c.frozen, loan(local, place))
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == FUNCTION {
+        if let Ok(Some(i)) = view_parameter(m, m.functions[int.widen(c.target[at])]) {
+            refine_freeze(m, mut c, at, i, row)
+        }
+    }
     true
 }
 
 // A loan of `place`, inside `local`, that no name holds.
 fn loan(local: u32, place: source.syntax.ExprId) -> Frozen {
     Frozen(
+        field_path: None,
         carried: false,
         declared: source.syntax.NO_TOKEN,
         holder: NONE,
@@ -910,12 +922,15 @@ fn check_loans(
     at: u32,
     whole: bool,
     lent: Option[source.syntax.PatId],
+    access: source.borrow_contract.ParamAccess,
 ) -> Result[(), Refusal] {
+    if list.is_empty(access.writes) { return Ok(()) }
+    let effect = projected_access(m, c, x, access)
     for i in 0u64 .. list.len(c.frozen) {
         let f = c.frozen[i]
         if f.carried
             || f.local != local
-            || !whole && f.name == source.syntax.NO_TOKEN && !lent_overlaps(m, c, x, lent, f.place) {
+            || !whole && !loan_conflicts(m, c, x, lent, effect, f.place, f.field_path) {
             continue
         }
         if f.holder != NONE {
@@ -937,7 +952,7 @@ fn check_loans(
                 && (keeps_view(c, c.local_ty[w.base + h.holder])
                     || viewing(m, c, w, h.holder)
                     || scoped_reader(m, c, c.local_ty[w.base + h.holder]))
-        if retained && (whole || lent_overlaps(m, c, x, lent, h.place)) {
+        if retained && (whole || loan_conflicts(m, c, x, lent, effect, h.place, h.field_path)) {
             return Error(loan_error(m, at, x, loan(local, h.place), source.syntax.NO_TOKEN))
         }
     }
@@ -1005,6 +1020,7 @@ fn preserves_reader_anchor(
 // freezes the place for the holder's extent; the rest record what each view slot reads.
 // The view reaches the back edge of the enclosing loops numbered below `turns`.
 type Held {
+    field_path: Option[source.borrow_contract.FieldPath],
     carried: bool,
     holder: u64,
     local: u64,
@@ -1019,7 +1035,7 @@ fn first(w: Flow, from: u64, row: u64) -> bool {
     let r = w.held[row]
     for i in from .. row {
         let s = w.held[i]
-        if s.holder == r.holder && s.place == r.place && s.local == r.local && s.carried == r.carried {
+        if s.holder == r.holder && s.place == r.place && s.field_path == r.field_path && s.local == r.local && s.carried == r.carried {
             return false
         }
     }
@@ -1086,10 +1102,10 @@ fn resolve_sources(m: source.syntax.Module, mut c: Ctx, w: Flow, mark: u64) -> R
     let end = list.len(c.frozen)
     let mut write = mark
     for i in mark .. end {
-        let f = c.frozen[i]
+        let f = ir.dup(c.frozen[i])
         if !f.carried {
             if write != i {
-                c.frozen[write] = f
+                c.frozen[write] = ir.dup(f)
             }
             write += 1
             continue
@@ -1097,7 +1113,7 @@ fn resolve_sources(m: source.syntax.Module, mut c: Ctx, w: Flow, mark: u64) -> R
         let slot = int.widen(f.local) - w.base
         if slot < w.first + int.widen(w.params.len) {
             // The input of a formal reader has no caller-owned place in this frame.
-            c.frozen[write] = f
+            c.frozen[write] = ir.dup(f)
             write += 1
             continue
         }
@@ -1112,11 +1128,12 @@ fn resolve_sources(m: source.syntax.Module, mut c: Ctx, w: Flow, mark: u64) -> R
             if !first(w, from, i) {
                 continue
             }
-            let mut loan = f
+            let mut loan = ir.dup(f)
             loan.local = ir.narrow(w.base + h.local)
             loan.place = h.place
+            loan.field_path = clone(h.field_path)
             loan.carried = h.carried
-            ir.push(mut c.frozen, loan)
+            ir.push(mut c.frozen, take loan)
         }
         if before == list.len(c.frozen) && !ended(w, slot) {
             let mut proven = false
@@ -1130,9 +1147,9 @@ fn resolve_sources(m: source.syntax.Module, mut c: Ctx, w: Flow, mark: u64) -> R
             }
             // A view copied out of a record with no loans keeps the record itself viewed.
             if through_view(m, c, f.place) {
-                let mut loan = f
+                let mut loan = ir.dup(f)
                 loan.carried = false
-                ir.push(mut c.frozen, loan)
+                ir.push(mut c.frozen, take loan)
                 continue
             }
             return Error(refuse(
@@ -1144,7 +1161,7 @@ fn resolve_sources(m: source.syntax.Module, mut c: Ctx, w: Flow, mark: u64) -> R
         }
     }
     for i in end .. list.len(c.frozen) {
-        c.frozen[write] = c.frozen[i]
+        c.frozen[write] = ir.dup(c.frozen[i])
         write += 1
     }
     ir.truncate(mut c.frozen, write)
@@ -1174,6 +1191,7 @@ fn reads(
             c,
             mut w,
             Held(
+                field_path: clone(f.field_path),
                 carried: f.carried,
                 holder: k,
                 local: local,
@@ -1209,12 +1227,13 @@ fn freeze_reads(m: source.syntax.Module, mut c: Ctx, w: Flow, k: u64, from: u64,
         let local: u32 = ir.narrow(w.base + h.local)
         let mut known = false
         for j in mark .. list.len(c.frozen) {
-            known = known || c.frozen[j].local == local && covers(m, c.frozen[j].place, h.place)
+            known = known || c.frozen[j].local == local && c.frozen[j].field_path == h.field_path && covers(m, c.frozen[j].place, h.place)
         }
         if known { continue }
         let mut f = loan(local, h.place)
+        f.field_path = clone(h.field_path)
         f.holder = holder
-        ir.push(mut c.frozen, f)
+        ir.push(mut c.frozen, ir.dup(f))
     }
 }
 
@@ -1268,6 +1287,7 @@ fn named(
                         c,
                         mut w,
                         Held(
+                            field_path: None,
                             carried: through_view(m, c, v),
                             holder: k,
                             local: slot,
@@ -1418,13 +1438,13 @@ fn bound_reads(
     if let TuplePattern(items: parts, ..) = source.syntax.pattern_of(m, p) {
         if let Tuple(items: items, ..) = source.syntax.expr(m, x) && parts.len == items.len {
             let mut given: List[Frozen] = ir.empty_list()
-            for j in mark .. list.len(c.frozen) { ir.push(mut given, c.frozen[j]) }
+            for j in mark .. list.len(c.frozen) { ir.push(mut given, ir.dup(c.frozen[j])) }
             let mut loans: List[Frozen] = ir.empty_list()
             for i in 0u64 .. int.widen(parts.len) {
                 let child = m.pat_fields[low(parts) + i].pattern
                 let item = m.args[low(items) + i].value
                 ir.truncate(mut c.frozen, mark)
-                for f in given { if !of_sibling(m, items, item, f) { ir.push(mut c.frozen, f) } }
+                for f in given { if !of_sibling(m, items, item, f) { ir.push(mut c.frozen, ir.dup(f)) } }
                 let own = list.len(c.frozen)
                 if branched(m, c, item) && binds_any(m, c, child) {
                     freeze_binding(m, mut c, item)?
@@ -1438,11 +1458,11 @@ fn bound_reads(
                     for k in names { freeze_reads(m, mut c, w, int.widen(k) - w.base, reading, mark, NONE) }
                     assign_holder(mut c, own, child.index, true)
                 }
-                for j in own .. list.len(c.frozen) { ir.push(mut loans, c.frozen[j]) }
+                for j in own .. list.len(c.frozen) { ir.push(mut loans, ir.dup(c.frozen[j])) }
             }
             ir.truncate(mut c.frozen, mark)
-            for f in given { ir.push(mut c.frozen, f) }
-            for f in loans { ir.push(mut c.frozen, f) }
+            for f in given { ir.push(mut c.frozen, ir.dup(f)) }
+            for f in loans { ir.push(mut c.frozen, ir.dup(f)) }
             return Ok(())
         }
     }
@@ -1480,7 +1500,7 @@ fn keep(m: source.syntax.Module, c: Ctx, mut w: Flow, h: Held) -> Result[(), Ref
     let mut through = false
     let mut from = list.len(w.held)
     for i in 0u64 .. list.len(w.held) {
-        let s = w.held[i]
+        let s = ir.dup(w.held[i])
         if s.holder == h.local && s.local != h.holder {
             if i < from { from = i }
             if !first(w, from, i) { continue }
@@ -1491,6 +1511,7 @@ fn keep(m: source.syntax.Module, c: Ctx, mut w: Flow, h: Held) -> Result[(), Ref
             ir.push(
                 mut w.held,
                 Held(
+                    field_path: clone(s.field_path),
                     carried: s.carried,
                     holder: h.holder,
                     local: s.local,
@@ -1518,7 +1539,7 @@ fn keep(m: source.syntax.Module, c: Ctx, mut w: Flow, h: Held) -> Result[(), Ref
             ir.push(mut w.temp_views, h.holder)
         }
     } else if !viewing(m, c, w, h.local) {
-        ir.push(mut w.held, h)
+        ir.push(mut w.held, ir.dup(h))
     } else if !through {
         if h.kept && h.local >= w.first + int.widen(w.params.len) {
             return Error(refuse(
@@ -1526,7 +1547,7 @@ fn keep(m: source.syntax.Module, c: Ctx, mut w: Flow, h: Held) -> Result[(), Ref
                 token_of(m, h.place), "OWN-5", ir.cat3("cannot name what `", shown(m, h.place), "` views"),
             ))
         }
-        ir.push(mut w.held, h)
+        ir.push(mut w.held, ir.dup(h))
     }
     Ok(())
 }
@@ -1545,7 +1566,7 @@ fn overlapping(m: source.syntax.Module, a: source.syntax.ExprId, b: source.synta
 
 // OWN-17: refuse the edge at token `t` back to the innermost loop's head when a slot bound
 // before the loop keeps a view there of a place it did not already view at the head.
-fn turned(m: source.syntax.Module, w: Flow, top: u64, t: u32) -> Result[(), Refusal] {
+fn turned(m: source.syntax.Module, c: Ctx, w: Flow, top: u64, t: u32) -> Result[(), Refusal] {
     let head = w.heads[top].held
     for i in head .. list.len(w.held) {
         let h = w.held[i]
@@ -1558,7 +1579,9 @@ fn turned(m: source.syntax.Module, w: Flow, top: u64, t: u32) -> Result[(), Refu
         }
         for j in 0u64 .. head {
             let s = w.held[j]
-            same = same || s.holder == h.holder && s.local == h.local && covers(m, s.place, h.place)
+            if s.holder == h.holder && s.local == h.local {
+                same = same || source.borrow_contract.access_covered_by(loan_access(m, c, h.place, h.field_path), loan_access(m, c, s.place, s.field_path))
+            }
         }
         if !same {
             let at = if t == source.syntax.NO_TOKEN { closing(m, w.heads[top].body) } else { t }
@@ -1578,6 +1601,10 @@ fn step_write(
     w: Flow,
     e: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
+    step_access(m, mut c, w, e, whole_access(true))
+}
+
+fn step_access(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.ExprId, access: source.borrow_contract.ParamAccess) -> Result[(), Refusal] {
     if let Some(floor) = w.step_floor {
         if let Some(local) = root_local(m, c, e) {
             if int.widen(local) < floor {
@@ -1585,7 +1612,7 @@ fn step_write(
             }
         }
     }
-    touch(m, mut c, w, e)
+    touch_access(m, mut c, w, e, access)
 }
 
 fn step_moves(
@@ -1608,9 +1635,11 @@ fn touch(
     w: Flow,
     x: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
-    let Some(n) = assigned(m, x) else {
-        return Ok(())
-    }
+    touch_access(m, mut c, w, x, whole_access(true))
+}
+
+fn touch_access(m: source.syntax.Module, mut c: Ctx, w: Flow, x: source.syntax.ExprId, access: source.borrow_contract.ParamAccess) -> Result[(), Refusal] {
+    let Some(n) = assigned(m, x) else { return Ok(()) }
     let Some(local) = root_local(m, c, x) else {
         return Ok(())
     }
@@ -1619,8 +1648,8 @@ fn touch(
     } else {
         n
     }
-    check_loans(m, mut c, w, local, x, at, false, None)?
-    call_check_write(m, c, w, x)
+    check_loans(m, mut c, w, local, x, at, false, None, access)?
+    call_check_access(m, c, w, x, access)
 }
 
 // Block `e` ends the extent of every slot from `floor` on. A kept view may not outlive the
@@ -1638,7 +1667,7 @@ fn released(
     let loops = list.len(w.heads)
     let mut rest: List[Held] = ir.empty_list()
     for i in 0u64 .. list.len(w.held) {
-        let mut h = w.held[i]
+        let mut h = ir.dup(w.held[i])
         if h.holder >= floor {
             continue
         }
@@ -1646,7 +1675,7 @@ fn released(
             if i >= from && !through && h.turns >= loops && loops > 0 {
                 h.turns = loops - 1
             }
-            ir.push(mut rest, h)
+            ir.push(mut rest, take h)
         } else if h.kept && !viewing(m, c, w, h.local) {
             return Error(refuse(m, closing(m, e), "OWN-10", ir.cat3("`", shown(m, h.place), "` is viewed")))
         }
@@ -2034,4 +2063,37 @@ fn held_freeze(m: source.syntax.Module, mut c: Ctx, v: source.syntax.ExprId, loc
 // type of `e` (OWN-8) is only lent.
 fn moves_into(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId, x: source.syntax.ExprId, moving: bool) -> bool {
     moving && !held_value(m, c, c.types[int.widen(x.index)], c.types[int.widen(e.index)])
+}
+
+fn refine_freeze(m: source.syntax.Module, mut c: Ctx, call: u64, param: u64, row: u64) {
+    let g: u64 = int.widen(c.target[call])
+    if g >= list.len(c.borrow_contracts) { return }
+    let mut prefix: source.borrow_contract.FieldPath = []
+    if !field_steps(m, c, c.frozen[row].place, mut prefix) { return }
+    let mut first = true
+    for origin in c.borrow_contracts[g].results {
+        if int.widen(origin.param) != param { continue }
+        let mut path = clone(prefix)
+        list.append(mut path, origin.path)
+        if first {
+            c.frozen[row].field_path = Some(take path)
+            first = false
+        } else {
+            let mut other = ir.dup(c.frozen[row])
+            other.field_path = Some(take path)
+            ir.push(mut c.frozen, take other)
+        }
+    }
+}
+
+fn slot_paths(m: source.syntax.Module, c: Ctx, root: u32, t: source.syntax.TypeId) -> Result[List[source.borrow_contract.FieldPath], Refusal] {
+    let path = source.syntax.anchor_path(m, t)
+    if path.len == 0 { return Ok([[]]) }
+    let ty = c.local_ty[int.widen(root)]
+    let types.RecordOf(r) = c.tys[int.widen(ty)] else {
+        return Error(refuse(m, t.anchor, "OWN-19", "a field anchor requires a record"))
+    }
+    let mut stack: List[u64] = []
+    let from = match token_unit(m, t.anchor) { Some(u) => u, None => c.unit }
+    resolve_part_path(m, r, from, path, false, false, mut stack)
 }
