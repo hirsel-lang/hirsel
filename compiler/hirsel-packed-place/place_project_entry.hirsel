@@ -1,33 +1,84 @@
-type Projection {
-    target: u32,
-    native: bool,
-    dedicated: bool,
-    // The launch row of each grant, where it has one.
-    grants: List[Option[u64]],
-    pins: Map[Hash, Pinned],
-    refused: Map[Hash, Bytes],
+type PackedPlace {
+    binder_name: String,
     binder: Hash,
-    server: Hash,
-    check: Option[Hash],
-    extra: List[(String, Hash)],
-    // The annex's description of an entry error other than `Exit`.
-    error: Option[Bytes],
+    adapter_name: String,
+    adapter: Hash,
+    preflight: Hash,
 }
 
-fn projection() -> Projection {
-    Projection(
-        target: X86_64_LINUX,
-        native: false,
-        dedicated: false,
-        grants: [],
-        pins: map.new(),
-        refused: map.new(),
-        binder: [0; 32],
-        server: [0; 32],
-        check: None,
-        extra: [],
-        error: None,
+type DedicatedPlace {
+    binder_name: String,
+    binder: Hash,
+    factory_name: String,
+    factory: Hash,
+}
+
+type ProjectionMode =
+    Bare
+    | PackedPool(
+        grants: List[Option[u64]],
+        pins: Map[Hash, Pinned],
+        refused: Map[Hash, Bytes],
+        place: Option[PackedPlace],
     )
+    | Dedicated(
+        target: Target,
+        installed: bool,
+        grants: List[Option[u64]],
+        pins: Map[Hash, Pinned],
+        place: Option[DedicatedPlace],
+        // The annex's description of an entry error other than `Exit`.
+        error: Option[Bytes],
+    )
+
+fn projection_target(mode: ProjectionMode) -> Target {
+    match view mode {
+        Bare | PackedPool(..) => X86_64Linux,
+        Dedicated(target, ..) => target,
+    }
+}
+
+fn projection_installed(mode: ProjectionMode) -> bool {
+    match view mode {
+        Bare | PackedPool(..) => false,
+        Dedicated(installed, ..) => installed,
+    }
+}
+
+fn enforces_packed_imports(mode: ProjectionMode) -> bool {
+    match view mode {
+        Bare | PackedPool(..) => true,
+        Dedicated(..) => false,
+    }
+}
+
+fn projection_starts(
+    rooted_ids: List[(String, Hash)],
+    mode: ProjectionMode,
+) -> List[(String, Hash)] {
+    let mut starts = clone(rooted_ids)
+    match view mode {
+        Bare => {},
+        PackedPool(place: Some(pl), ..) => {
+            list.push(mut starts, (clone(pl.binder_name), pl.binder))
+            list.push(mut starts, (clone(pl.adapter_name), pl.adapter))
+            list.push(mut starts, ("prepare preflight", pl.preflight))
+        },
+        PackedPool(place: None, ..) => {},
+        Dedicated(place: Some(pl), ..) => {
+            list.push(mut starts, (clone(pl.binder_name), pl.binder))
+            list.push(mut starts, (clone(pl.factory_name), pl.factory))
+        },
+        Dedicated(place: None, ..) => {},
+    }
+    take starts
+}
+
+fn projection_refused(mode: ProjectionMode) -> Map[Hash, Bytes] {
+    match view mode {
+        PackedPool(refused, ..) => clone(refused),
+        Bare | Dedicated(..) => map.new(),
+    }
 }
 
 fn external_index(
@@ -64,11 +115,50 @@ fn wrappers(
     mut reached: List[Reached],
     roots: List[Root],
     ids: List[(String, Hash)],
-    p: Projection,
+    mode: ProjectionMode,
 ) -> Result[Map[Hash, u32], String] {
     let mut native: Map[Hash, u32] = map.new()
-    if !p.native {
+    if let Bare = view mode {
         return Ok(take native)
+    }
+    let target = projection_target(mode)
+    let (grants_spec, binder, dedicated_binder, dedicated_factory, preflight_key): (
+        List[Option[u64]],
+        Option[Hash],
+        Option[Hash],
+        Option[Hash],
+        Option[Hash],
+    ) = match view mode {
+        Bare => return Ok(take native),
+        PackedPool(grants, place, ..) => (
+            clone(grants),
+            match view place {
+                Some(pl) => Some(pl.binder),
+                None => None,
+            },
+            None,
+            None,
+            match view place {
+                Some(pl) => Some(pl.preflight),
+                None => None,
+            },
+        ),
+        Dedicated(grants, place, ..) => (
+            clone(grants),
+            match view place {
+                Some(pl) => Some(pl.binder),
+                None => None,
+            },
+            match view place {
+                Some(pl) => Some(pl.binder),
+                None => None,
+            },
+            match view place {
+                Some(pl) => Some(pl.factory),
+                None => None,
+            },
+            None,
+        ),
     }
     let mut roles: Map[Hash, u32] = map.new()
     for i in 0u64 .. list.len(roots) {
@@ -80,7 +170,8 @@ fn wrappers(
         let key = reached[i].identity
         if d.flags & PACK_EXPORT_FLAG == 0
             && option.is_none(map.get(roles, key))
-            && !(p.dedicated && (key == p.binder || key == p.server)) {
+            && dedicated_binder != Some(key)
+            && dedicated_factory != Some(key) {
             continue
         }
         let a = load(raw, bodies, index, d.body)?
@@ -90,7 +181,7 @@ fn wrappers(
         }
         let f = view a.module.functions[d.function]
         let sig = view a.module.tables.signatures[int.widen(f.signature)]
-        let role = if p.dedicated && key == p.server {
+        let role = if dedicated_factory == Some(key) {
             SERVING_FACTORY
         } else if let Some(r) = map.get(roles, key) {
             r
@@ -98,8 +189,8 @@ fn wrappers(
             NO_DESCRIPTOR
         }
         let mut shown: Bytes = []
-        let (name, graph) = if f.flags & PACK_EXPORT_FLAG != 0 || (p.dedicated && key == p.binder) {
-            let name = if key == p.binder {
+        let (name, graph) = if f.flags & PACK_EXPORT_FLAG != 0 || dedicated_binder == Some(key) {
+            let name = if binder == Some(key) {
                 hirsel_mod.ACTIVATOR
             } else {
                 "\(path)%24native"
@@ -111,15 +202,15 @@ fn wrappers(
             || role == PROGRAM {
             let factory = role == SERVING_FACTORY
             let count = if factory {
-                list.len(p.grants) + 1
+                list.len(grants_spec) + 1
             } else {
-                list.len(p.grants)
+                list.len(grants_spec)
             }
             if list.len(sig.params) != count || !list.is_empty(sig.returns) {
                 return Error("unexpected process ABI for \(path)")
             }
             let check = if role == PREPARE {
-                let Some(k) = p.check else {
+                let Some(k) = preflight_key else {
                     return Error("missing preflight")
                 }
                 Some(index_of(positions, "preflight", k)?)
@@ -135,7 +226,7 @@ fn wrappers(
                 None
             }
             let mut grants: List[core_direct.EntryGrant] = []
-            for j in 0u64 .. list.len(p.grants) {
+            for j in 0u64 .. list.len(grants_spec) {
                 let param = view sig.params[j]
                 let mut held = false
                 if param.mode == ADDRESS && a.raw[param.at] == DECLARED {
@@ -158,7 +249,7 @@ fn wrappers(
                 }
                 list.push(
                     mut grants,
-                    match p.grants[j] {
+                    match grants_spec[j] {
                         Some(row) => if held {
                             core_direct.Holder(row)
                         } else {
@@ -169,7 +260,7 @@ fn wrappers(
                 )
             }
             let mut length: Option[u64] = None
-            if let Some(annex) = view p.error && role == PROGRAM {
+            if let Dedicated(error: Some(annex), ..) = view mode && role == PROGRAM {
                 let Some(t) = sig.dest else {
                     return Error("missing process result")
                 }
@@ -198,7 +289,7 @@ fn wrappers(
         }
         map.insert(mut native, key, int.narrow::[u64, u32](list.len(reached)))
         let id = parts("hirsel.direct.entry.v1", [wide(key)])
-        let code = packed_body(p.target, name, graph, int.narrow(list.len(reached)), true)?
+        let code = packed_body(target, name, graph, int.narrow(list.len(reached)), true)?
         list.push(
             mut reached,
             Reached(
@@ -356,13 +447,14 @@ pkg fn from_closure(
     t: Toolchain,
     mut d: Debit,
 ) -> Result[hirsel_mod.Image, String] {
-    let mut p = projection()
-    p.native = true
+    let mut grants: List[Option[u64]] = []
     // The pool that serves a packed Place writes a row for every grant.
     for i in 0u64 .. list.len(bundle.recipe.launch.grants) {
-        list.push(mut p.grants, Some(i))
+        list.push(mut grants, Some(i))
     }
-    p.pins = descriptor_pins(raw, closure)?
+    let mut pins = descriptor_pins(raw, closure)?
+    let mut refused: Map[Hash, Bytes] = map.new()
+    let mut place: Option[PackedPlace] = None
     let Closure(index: take source_index, addresses, users, adapters, ..) = take closure
     let mut index = take source_index
     let mut bodies: List[Admitted] = []
@@ -393,7 +485,7 @@ pkg fn from_closure(
             let ops = place_operands(load(raw, [], index, def.body)?)?
             let mut names: List[Bytes] = []
             for (name, key) in ops {
-                let Some(pin) = map.get(p.pins, key) else {
+                let Some(pin) = map.get(pins, key) else {
                     return Error("missing descriptor for \(name)")
                 }
                 list.push(mut names, clone(pin.identity))
@@ -415,11 +507,10 @@ pkg fn from_closure(
             let Some(decl) = view factory_annex.export else {
                 return Error("missing serving declaration")
             }
-            p.binder = member(links[3].identity)
-            let adapter = "\(source)%24pack_export"
-            p.server = rooted(index.named, adapter)?
-            list.push(mut p.extra, (clone(links[3].identity.definition), p.binder))
-            list.push(mut p.extra, (take adapter, p.server))
+            let binder_name = clone(links[3].identity.definition)
+            let binder = member(links[3].identity)
+            let adapter_name = "\(source)%24pack_export"
+            let adapter = rooted(index.named, adapter_name)?
             list.push(
                 mut roots,
                 Root(
@@ -448,11 +539,16 @@ pkg fn from_closure(
             }
             let found = collect_bindings(exports, mut d)?
             binding = Some(place_binding(take found, s))
-            add_locals(local_callables(exports), p.pins, p.server, mut roots)?
+            add_locals(local_callables(exports), pins, adapter, mut roots)?
             let private = private_callers(index, users, id, factory)?
             let check = preflight(raw, index, private.prepare)?
-            p.check = Some(check)
-            list.push(mut p.extra, ("prepare preflight", check))
+            place = Some(PackedPlace(
+                binder_name: take binder_name,
+                binder: binder,
+                adapter_name: take adapter_name,
+                adapter: adapter,
+                preflight: check,
+            ))
             for role in [CLASS_INSTALL, PREPARE] {
                 private_bodies(
                     raw,
@@ -460,8 +556,8 @@ pkg fn from_closure(
                     mut bodies,
                     private,
                     role,
-                    mut p.pins,
-                    mut p.refused,
+                    mut pins,
+                    mut refused,
                 )?
                 let entry = if role == CLASS_INSTALL {
                     view s.install
@@ -516,7 +612,13 @@ pkg fn from_closure(
     drop(take bundle)
     drop(take users)
     drop(take addresses)
-    let mut image = project_with(take raw, bodies, index, roots, t, take p)?
+    let mode = PackedPool(
+        grants: take grants,
+        pins: take pins,
+        refused: take refused,
+        place: take place,
+    )
+    let mut image = project_with(take raw, bodies, index, roots, t, take mode)?
     hirsel_mod.finish_bindings(mut image, take binding)?
     Ok(take image)
 }

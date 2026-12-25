@@ -57,13 +57,6 @@ pub const PREPARE: u32 = 6
 
 const NO_DESCRIPTOR: u32 = 4294967295
 
-// hirsel_core_layout::Target indices.
-pkg const X86_64_LINUX: u32 = 0
-
-pkg const ARM64_LINUX: u32 = 1
-
-pkg const ARM64_DARWIN: u32 = 2
-
 const ALIGN: u32 = 64
 
 const REL32_DATA: u8 = 3
@@ -228,7 +221,7 @@ fn reach(
     roots: List[(String, Hash)],
     refused: Map[Hash, Bytes],
     installed: bool,
-    target: u32,
+    target: Target,
     mut opens: bool,
     mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[List[Reached], String] {
@@ -651,7 +644,7 @@ fn passed(name: String, take g: hcompiler.ir.Body) -> Result[hcompiler.ir.Body, 
 // them even when both refer to the same body-local index.
 fn encoded(
     mut pages: List[Page],
-    target: u32,
+    target: Target,
     a: Admitted,
     name: String,
     id: Hash,
@@ -927,7 +920,7 @@ pub fn project(
     for i in 0u64 .. list.len(bodies) {
         define(bodies[i].module, i, mut index)?
     }
-    project_with(empty_bodies(), bodies, index, roots, t, projection())
+    project_with(empty_bodies(), bodies, index, roots, t, Bare)
 }
 
 fn project_with(
@@ -936,8 +929,9 @@ fn project_with(
     index: Index,
     roots: List[Root],
     t: Toolchain,
-    take options: Projection,
+    take mode: ProjectionMode,
 ) -> Result[hirsel_mod.Image, String] {
+    let mut activation: Option[Activation] = None
     let mut unused: Option[PublicationCall] = None
     let mut opens = false
     let mut picks: Option[hcompiler.native.RecipeCode] = None
@@ -947,8 +941,8 @@ fn project_with(
         index,
         roots,
         t,
-        take options,
-        false,
+        take mode,
+        mut activation,
         mut unused,
         mut opens,
         mut picks,
@@ -961,8 +955,8 @@ fn project_link(
     index: Index,
     roots: List[Root],
     t: Toolchain,
-    take options: Projection,
-    installed: bool,
+    take mode: ProjectionMode,
+    mut activation: Option[Activation],
     mut publication: Option[PublicationCall],
     mut opens: bool,
     mut picks: Option[hcompiler.native.RecipeCode],
@@ -974,10 +968,10 @@ fn project_link(
     for r in roots {
         list.push(mut rooted_ids, (clone(r.definition), rooted(index.named, r.definition)?))
     }
-    let mut starts = clone(rooted_ids)
-    for row in options.extra {
-        list.push(mut starts, clone(row))
-    }
+    let starts = projection_starts(rooted_ids, mode)
+    let image_target = projection_target(mode)
+    let installed = projection_installed(mode)
+    let packed = enforces_packed_imports(mode)
     let mut raw = take source
     let mut pages: List[Page] = []
     let mut reached = reach(
@@ -986,9 +980,9 @@ fn project_link(
         bodies,
         index,
         starts,
-        options.refused,
+        projection_refused(mode),
         installed,
-        options.target,
+        image_target,
         mut opens,
         mut picks,
     )?
@@ -1007,19 +1001,34 @@ fn project_link(
         mut reached,
         roots,
         rooted_ids,
-        options,
+        mode,
     )?
     if !installed {
         raw = empty_bodies()
     }
-    let Projection(
-        target: image_target,
-        pins: take pins,
-        server: server,
-        native: bound,
-        dedicated: dedicated,
-        ..,
-    ) = take options
+    let (pins, bound, adapter, dedicated_place): (
+        Map[Hash, Pinned],
+        bool,
+        Option[Hash],
+        Option[DedicatedPlace],
+    ) = match take mode {
+        Bare => (map.new(), false, None, None),
+        PackedPool(pins: take pins, place: take place, ..) => (
+            take pins,
+            true,
+            match place {
+                Some(pl) => Some(pl.adapter),
+                None => None,
+            },
+            None,
+        ),
+        Dedicated(pins: take pins, place: take place, ..) => (
+            take pins,
+            true,
+            None,
+            take place,
+        ),
+    }
     let mut pool = Constants(
         pins: take pins,
         native: take native,
@@ -1035,10 +1044,20 @@ fn project_link(
         spans: take spans,
         imports: take imported,
         fixups: take fixups,
-    ) = packed_text(pages, reached, ids, mut pool, !dedicated, image_target != X86_64_LINUX)?
+    ) = packed_text(pages, reached, ids, mut pool, packed, target_is_arm(image_target))?
     note_starts(mut picks, reached, spans)
     if installed {
         publication = Some(publication_call(raw, index, ids, pool.native, reached, pages, spans)?)
+    }
+    if let Some(pl) = view dedicated_place {
+        if let Some(row) = activation {
+            let mut a = row
+            let b_idx = external_index(ids, pool.native, pl.binder_name, pl.binder)?
+            let f_idx = external_index(ids, pool.native, pl.factory_name, pl.factory)?
+            a.binder = spans[int.widen(b_idx)].start
+            a.factory = spans[int.widen(f_idx)].start
+            activation = Some(a)
+        }
     }
     drop(take pages)
     drop(take raw)
@@ -1057,7 +1076,10 @@ fn project_link(
             }
             if let Some(pin) = view root.descriptor {
                 let id = if root.role == SERVING_FACTORY {
-                    server
+                    let Some(adapter_id) = adapter else {
+                        return Error("missing serving adapter")
+                    }
+                    adapter_id
                 } else {
                     key
                 }
@@ -1114,7 +1136,7 @@ fn project_link(
         }
     }
     let header = hirsel_mod.Header(
-        target: image_target,
+        target: target_code(image_target),
         backend: hirsel_mod.DIRECT,
         density: hirsel_mod.PACKED,
         policy: t.policy,
@@ -1185,7 +1207,7 @@ fn projected_body(
     raw: Bodies,
     index: Index,
     refused: Map[Hash, Bytes],
-    target: u32,
+    target: Target,
     allow: bool,
     mut leaves: Map[Hash, Option[Leaf]],
 ) -> Result[(core_direct.Unit, Option[PackedBody]), String] {
