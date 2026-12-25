@@ -29,6 +29,7 @@ pub type BodyFacts: key {
 }
 
 pub type Prior {
+    cell: u64,
     rows: List[Slot],
     text: Bytes,
     dead_bytes: u64,
@@ -71,6 +72,53 @@ type Windows {
     moved: member.SymbolTable,
     dead: u64,
     ordered: bool,
+}
+
+fn unchanged(row: Slot, item: member.Member, i: u64, facts: List[BodyFacts]) -> bool {
+    if row.sections != item.sections {
+        return false
+    }
+    if i > 0 && i < list.len(facts) {
+        facts[i].matches
+    } else {
+        row.digest == check.digest_bytes(item.bytes) && row.patches == item.refs
+    }
+}
+
+// A compact release link can start with old bytes only after clean placement.
+// Every owner has a distinct start and a positive width. A zero width plus the
+// same start therefore also proves that a folded body has the same owner.
+fn same_layout(
+    plan: Plan,
+    members: List[member.Member],
+    old: Prior,
+    facts: List[BodyFacts],
+    mut w: Windows,
+) -> bool {
+    if plan.cell != old.cell
+        || w.size != list.len(old.text)
+        || list.len(old.rows) != list.len(members) {
+        return false
+    }
+    w.dirty = list.with_capacity(list.len(members))
+    for i in 0u64 .. list.len(members) {
+        let row = view old.rows[i]
+        let item = view members[i]
+        if w.starts[i] != row.code_off
+            || w.cells[i] * plan.cell != row.slot_cap
+            || row.origin != item.header.origin
+            || list.len(row.definitions) != list.len(item.defs) {
+            return false
+        }
+        for j in 0u64 .. list.len(item.defs) {
+            let d = item.defs[j]
+            if row.definitions[j] != (d.symbol, item.sections[d.section].start + d.offset) {
+                return false
+            }
+        }
+        ir.push(mut w.dirty, !unchanged(row, item, i, facts))
+    }
+    true
 }
 
 fn windows(
@@ -140,12 +188,7 @@ fn windows(
         }
         ir.push(mut out.starts, start)
         ir.push(mut out.cells, capacity)
-        let same = if i > 0 && i < list.len(facts) {
-            facts[i].matches
-        } else {
-            row.digest == check.digest_bytes(item.bytes) && row.patches == item.refs
-        }
-        ir.push(mut out.dirty, grows || !same || row.sections != item.sections)
+        ir.push(mut out.dirty, grows || !unchanged(row, item, i, facts))
     }
     if out.size > LIMIT || out.dead * 100 > out.size * 15 || out.starts[0] != 0 {
         return None
@@ -170,21 +213,18 @@ fn link_members(
     proved: bool,
     previous: Option[Prior],
     facts: List[BodyFacts],
+    dev: bool,
 ) -> Result[Link, LinkFault] {
     let n = list.len(members)
     let saved = match view previous {
-        Some(old) if list.is_empty(owners) => windows(plan, members, old, facts),
+        Some(old) if dev => windows(plan, members, old, facts),
         _ => None,
     }
-    let reuse = option.is_some(view saved)
+    let mut reuse = option.is_some(view saved)
     let mut w = match take saved {
         Some(take v) => take v,
         None => {
-            let (
-                take starts,
-                take cells,
-                size,
-            ) = place(plan, members, owners, proved, !list.is_empty(facts))?
+            let (take starts, take cells, size) = place(plan, members, owners, proved, dev)?
             Windows(
                 starts: take starts,
                 cells: take cells,
@@ -197,6 +237,9 @@ fn link_members(
         },
     }
     let mut image: Bytes = list.with_capacity(w.size)
+    if let Some(old) = view previous && !dev {
+        reuse = same_layout(plan, members, old, facts, mut w)
+    }
     if let Some(old) = view previous && reuse {
         ir.put_bytes(mut image, old.text)
         if member.symbol_count(w.moved) > 0 {
@@ -208,14 +251,16 @@ fn link_members(
         }
     }
     let mut symbols = member.symbol_table()
-    let bindings = definitions(members, mut symbols)
+    let mut bindings: List[Binding] = []
     let mut rewritten = 0u64
     let mut patched = 0u64
     for i in 0u64 .. n {
         let dirty = !reuse || w.dirty[i]
         if dirty {
             write_window(mut image, plan, members, w.starts, w.cells, i)
-            rewritten += 1
+            if w.cells[i] != 0 {
+                rewritten += 1
+            }
         } else if member.symbol_count(w.moved) == 0 {
             continue
         }
@@ -223,6 +268,9 @@ fn link_members(
             let target = members[i].refs[r].target
             if !dirty && member.symbol_get(w.moved, target) == None {
                 continue
+            }
+            if list.is_empty(bindings) {
+                bindings = definitions(members, mut symbols)
             }
             let slot = option.unwrap_or(member.symbol_get(symbols, target), list.len(bindings))
             let value = patch_value(bindings, slot, members, w.starts, i, r)?

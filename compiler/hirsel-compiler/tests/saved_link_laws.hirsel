@@ -20,7 +20,7 @@ fn image_edit(
     let mut s = native.incremental(code.describe(revision_fingerprint), native.empty_members())
     s.omit_frames = release
     native.resume_lowering(mut s, c, take facts)
-    native.development(mut s, flags, take previous)
+    native.incremental_image(mut s, flags, take previous)
     let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
     assert(standalone.verify_filled(raw, pin, image) == Ok(()))
     let Some(link) = native.checked_link(s) else {
@@ -32,7 +32,8 @@ fn image_edit(
         for u in table.units {
             list.push(mut units, clone(u.stamp))
         }
-        let body = find_origin(link.members, member.Function(0))
+        // The first user body owns its slot, even if later specializations fold into it.
+        let body = 1u64
         assert(option.is_some(table.rows[body].fde) && option.is_some(table.rows[body].cu_idx))
     }
     let saved = native.take_lowering(mut s)
@@ -89,6 +90,149 @@ fn saved_link_fit_digest_flags_and_release() -> Result[(), ()] {
     assert(
         !released.link.reused && released.link.dead_bytes == 0 && released.image == release.image,
     )
+    Ok(())
+}
+
+@test
+fn saved_link_release_omits_unused_literal_suffix() -> Result[(), ()] {
+    let source =
+        #|fn unused() -> String { return "unused" }
+        #|fn main() -> i64 { 7 }
+        #|
+    let target = member.X86_64Linux
+    let dev = image_edit(source, target, false, "dev", native.no_lowering(), [])?
+    let release = image_edit(source, target, true, "release", native.no_lowering(), [])?
+    let (_, a, _) = option.unwrap(sd_section(dev.image, ".hirsel_atom_data"))
+    let (_, b, _) = option.unwrap(sd_section(release.image, ".hirsel_atom_data"))
+    assert(sd_word(dev.image, a, 8) == 24 && sd_word(release.image, b, 8) == 0)
+    Ok(())
+}
+
+@test
+fn saved_link_release_tracks_clean_layout_through_growth_and_shrink() -> Result[(), ()] {
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let first = edited_program(11, 1, 23)
+        let mut last = image_edit(first, target, true, "release", native.no_lowering(), [])?
+        for steps in [1u64, 128u64, 2u64] {
+            let src = edited_program(12, steps, 23)
+            let clean = image_edit(src, target, true, "release", native.no_lowering(), [])?
+            let warm = image_edit(
+                src,
+                target,
+                true,
+                "release",
+                clone(last.facts),
+                clone(last.image),
+            )?
+            assert(warm.link.dead_bytes == 0 && list.is_empty(warm.link.pc_order))
+            assert(warm.image == clean.image && warm.image != last.image)
+            if steps == 1 {
+                let body = find_origin(warm.link.members, member.Function(0))
+                assert(warm.link.reused && warm.link.rewritten == 1)
+                assert(warm.link.patches == list.len(warm.link.members[body].refs))
+            }
+            last = take warm
+        }
+        let dev = image_edit(first, target, false, "release", clone(last.facts), clone(last.image))?
+        assert(!dev.link.reused)
+    }
+    Ok(())
+}
+
+@test
+fn saved_link_release_splits_and_refolds_generic_bodies() -> Result[(), ()] {
+    let target = member.X86_64Linux
+    let src =
+        #|fn leaf[T: plain](x: T) -> u64 { let _ = x; return VALUE }
+        #|fn relay[T: plain](x: T) -> u64 { return leaf(x) }
+        #|fn main() -> i64 { int.narrow(relay(1u8) + relay(1u64)) }
+        #|
+    let folded = swap(src, "VALUE", "21u64")
+    let split = swap(src, "VALUE", "bytes[T]")
+    let first = image_edit(folded, target, true, "release", native.no_lowering(), [])?
+    let clean = image_edit(split, target, true, "release", native.no_lowering(), [])?
+    let warm = image_edit(split, target, true, "release", clone(first.facts), clone(first.image))?
+    assert(!warm.link.reused && warm.image == clean.image)
+    assert(list.len(first.link.image) < list.len(warm.link.image))
+    let again = image_edit(folded, target, true, "release", clone(warm.facts), clone(warm.image))?
+    assert(!again.link.reused && again.image == first.image)
+    Ok(())
+}
+
+@test
+fn saved_link_first_edit_keeps_task_numbers_with_generic_copies_and_closures() {
+    let source =
+        #|type Pair[T] { a: T, b: T }
+        #|fn value[T: plain](x: T) -> u64 {
+        #|    let pair = Pair(a: x, b: x)
+        #|    let width = fn(n: u64) -> u64 { n + 1 }
+        #|    let _ = pair
+        #|    width(bytes[T])
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(value(3u8) + value(7u64) > 2)
+        #|    Ok(())
+        #|}
+        #|
+    let text = "\(source)\(unused_rows("spare", 1050))"
+    let mut previous = check.no_checkpoint()
+    let mut numbers: List[u32] = []
+    for src in [clone(text), swap(text, "3u8", "4u8")] {
+        let mut m = read_single(src)
+        let entry = resumed_entry(m, 16777216)
+        let input = check.build_input(m, Some(clone(entry)), Some([1; 8]), previous)
+        let mut next = check.no_checkpoint()
+        let mut count = 0u64
+        let mut stats = compile_stats.check_stats(true)
+        let checked = check.check_build(
+            mut previous,
+            mut next,
+            take input,
+            mut m,
+            entry,
+            [],
+            mut count,
+            mut stats,
+        )
+        let c = match take checked {
+            Ok(take found) => take found,
+            Error(why) => fail(why[0].message),
+        }
+        assert(!list.is_empty(c.lifted) && !map.is_empty(c.function_args))
+        if !list.is_empty(numbers) {
+            assert(count == 1 && numbers == c.source_numbers.numbers)
+        }
+        for (f, _) in c.function_args {
+            assert(c.source_numbers.numbers[int.widen(f)] == check.NONE)
+        }
+        numbers = clone(c.source_numbers.numbers)
+        previous = take next
+    }
+}
+
+@test
+fn saved_link_release_tracks_same_signature_swaps_and_reverts() -> Result[(), ()] {
+    let target = member.X86_64Linux
+    let a =
+        #|fn left(x: i64) -> i64 { return x + 7 }
+        #|fn next(x: i64) -> i64 { return x + 7 }
+        #|fn pick(x: i64) -> i64 { return left(x) }
+        #|fn main() -> i64 { pick(5) + left(1) + next(2) }
+        #|
+    let b = swap(a, "return left(x)", "return next(x)")
+    let c = swap(b, "next(x: i64) -> i64 { return x + 7", "next(x: i64) -> i64 { return x + 9")
+    let mut last = image_edit(a, target, true, "release", native.no_lowering(), [])?
+    let original = clone(last.image)
+    for src in [clone(b), clone(c), clone(b), clone(a)] {
+        let warm = image_edit(src, target, true, "release", clone(last.facts), clone(last.image))?
+        let clean = image_edit(src, target, true, "release", native.no_lowering(), [])?
+        assert(warm.image == clean.image && warm.image != last.image)
+        last = take warm
+    }
+    assert(last.image == original)
+    let corrupt = image_edit(c, target, true, "release", clone(last.facts), [1u8])?
+    assert(!corrupt.link.reused)
+    assert(corrupt.image == image_edit(c, target, true, "release", native.no_lowering(), [])?.image)
     Ok(())
 }
 
@@ -304,7 +448,7 @@ fn saved_revision(
         take members,
     )
     native.resume_lowering(mut s, c, take facts)
-    native.development(mut s, "dev", take prior)
+    native.incremental_image(mut s, "dev", take prior)
     let raw = sd_noted_shell(member.X86_64Linux)
     let shell = standalone.read_shell(member.X86_64Linux, raw) ?=> |_| ()
     let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
@@ -342,7 +486,7 @@ fn saved_link_report_and_source_positions_follow_literal_edits() -> Result[(), (
     let (_, take plain) = saved_revision(again, [], [], false, false)?
     assert(twice == plain && twice != image)
     let new_call = swap(clone(again), "value(x) + 1", "value(x) + 2")
-    let (_, take rebuilt) = saved_revision(new_call, last, take twice, false, false)?
+    let (_, take rebuilt) = saved_revision(new_call, last, take twice, true, false)?
     let (_, take literal) = saved_revision(new_call, [], [], false, false)?
     assert(rebuilt == literal)
     let shifted = swap(clone(edit), "updated", "longer text")
