@@ -602,6 +602,7 @@ fn validate_sig(
     }
     if cache.fast_sigs
         && new_f < cache.cur_nf
+        && !check.data_operation(m, new_f, "witness")
         && old_f == new_f
         && check.fn_in_called(lidx, new_f) == (saved_byte(saved, old_f, 1) != 0) {
         cache.sig_state[new_f] = FACT_MATCH
@@ -1286,6 +1287,34 @@ fn classify_miss(
 
 // Validate every fact in `outside` against `saved`, returning `Ok((remapped_outside, remapped))`
 // when all facts match, or `Error(ReuseReason)` naming the first changed fact.
+// Interned function and constant names come from the declaration index.
+// A call-target query is named by its type and the two selection inputs.
+fn fact_name(facts: SavedFacts, kind: u8, slot: u64) -> Option[Digest] {
+    if kind == lower.CONSTANT_VALUE {
+        if slot >= list.len(facts.const_ids) { return None }
+        return Some(facts.const_ids[slot])
+    }
+    if kind == lower.TARGETS {
+        if slot >= list.len(facts.target_tys) { return None }
+        let (_, ty, literals, whole) = facts.target_tys[slot]
+        let mut buf: Bytes = [kind]
+        append_digest(mut buf, ty)
+        ir.push(mut buf, if literals { 1u8 } else { 0u8 })
+        ir.push(mut buf, if whole { 1u8 } else { 0u8 })
+        return Some(check.digest_bytes(buf))
+    }
+    if kind == lower.HELD_PAYLOADS {
+        if slot >= list.len(facts.held_ids) { return None }
+        return Some(check.held_name(facts.held_ids[slot]))
+    }
+    if kind > lower.NAMED_VALUE || slot >= list.len(facts.names) { return None }
+    Some(facts.names[slot])
+}
+
+fn placed_read(entry: FactRead, slot: u64) -> FactRead {
+    FactRead(kind: entry.kind, name: entry.name, slot: ir.narrow(slot))
+}
+
 fn validate_outside(
     saved: SavedFacts,
     prev_bodies: check.BodyRows,
@@ -1296,25 +1325,31 @@ fn validate_outside(
     c: check.Checked,
     mut p: lower.Program,
     mut lidx: check.LoweringIndex,
-    outside: List[u64],
+    outside: List[FactRead],
     packed: Bytes,
     mut embedded: List[u64],
-) -> Result[(List[u64], bool), ReuseReason] {
+) -> Result[(List[FactRead], bool), ReuseReason] {
     let len = if list.is_empty(packed) {
         list.len(outside)
     } else {
         count_at(packed, OUTSIDE_AT)
     }
     let mut remapped = false
-    let mut out: List[u64] = ir.empty_list()
+    let mut out: List[FactRead] = ir.empty_list()
     for k in 0u64 .. len {
         let entry = if list.is_empty(packed) {
             outside[k]
         } else {
-            ir.word_le::[u64](packed, OUTSIDE_AT + 4 + 8 * k)
+            match packed_fact(saved, packed, k) {
+                Some(read) => read,
+                None => return Error(PageDamaged("outside")),
+            }
         }
-        let kind: u8 = ir.narrow(entry >> 32)
-        let old_id = entry & 0xFFFF_FFFFu64
+        let kind = entry.kind
+        let old_id: u64 = int.widen(entry.slot)
+        if list.is_empty(packed) && fact_name(saved, kind, old_id) != Some(entry.name) {
+            return Error(PageDamaged("outside"))
+        }
         let new_id = if kind == lower.CONSTANT_VALUE {
             match validate_const(saved, mut cache, mut next_facts, m, c, mut lidx, old_id) {
                 Some(slot) => slot,
@@ -1405,7 +1440,7 @@ fn validate_outside(
                     ir.push(mut out, outside[j])
                 }
             }
-            ir.push(mut out, lower.outside_fact(kind, new_id))
+            ir.push(mut out, placed_read(entry, new_id))
         } else if remapped {
             ir.push(mut out, entry)
         }
@@ -1742,15 +1777,15 @@ fn record_outside_facts(
     c: check.Checked,
     mut p: lower.Program,
     mut lidx: check.LoweringIndex,
-    raw_outside: List[u64],
+    raw_outside: List[lower.FactSlot],
     mut embedded: List[u64],
-) -> Option[List[u64]] {
+) -> Option[List[FactRead]] {
     let n = list.len(c.signatures)
-    let mut out: List[u64] = list.with_capacity(list.len(raw_outside))
+    let mut out: List[FactRead] = list.with_capacity(list.len(raw_outside))
     for entry in raw_outside {
-        let kind: u8 = ir.narrow(entry >> 32)
-        let id = entry & 0xFFFF_FFFFu64
-        if kind == lower.CONSTANT_VALUE {
+        let kind = entry.kind
+        let id: u64 = int.widen(entry.slot)
+        let slot = if kind == lower.CONSTANT_VALUE {
             let slot = if let Some(existing) = ir.map_get(cache.next_const_by_raw, id) {
                 existing
             } else {
@@ -1763,7 +1798,7 @@ fn record_outside_facts(
                 ir.map_insert(mut cache.next_const_by_raw, id, s)
                 s
             }
-            ir.push(mut out, lower.outside_fact(kind, slot))
+            slot
         } else if kind == lower.TARGETS {
             let slot = if let Some(existing) = ir.map_get(cache.next_target_by_key, id) {
                 existing
@@ -1779,7 +1814,7 @@ fn record_outside_facts(
                 ir.map_insert(mut cache.next_target_by_key, id, s)
                 s
             }
-            ir.push(mut out, lower.outside_fact(kind, slot))
+            slot
         } else if kind == lower.HELD_PAYLOADS {
             let held: u32 = ir.narrow(id)
             let slot = if let Some(existing) = ir.map_get(cache.next_held_by_id, held) {
@@ -1792,7 +1827,7 @@ fn record_outside_facts(
                 ir.map_insert(mut cache.next_held_by_id, held, s)
                 s
             }
-            ir.push(mut out, lower.outside_fact(kind, slot))
+            slot
         } else {
             if id >= n || id >= list.len(next_facts.fn_flags) {
                 return None
@@ -1839,8 +1874,10 @@ fn record_outside_facts(
             } else {
                 return None
             }
-            ir.push(mut out, entry)
+            id
         }
+        let name = fact_name(next_facts, kind, slot)?
+        ir.push(mut out, FactRead(kind: kind, name: name, slot: ir.narrow(slot)))
     }
     Some(take out)
 }
@@ -1857,7 +1894,7 @@ fn save_member_discovery(
     indexed: bool,
     edges: List[u32],
     queries: List[u32],
-    raw_outside: List[u64],
+    raw_outside: List[lower.FactSlot],
     outside_flags: u8,
     mut lidx: check.LoweringIndex,
     mut marks: check.TypeMarks,
@@ -2247,10 +2284,14 @@ fn prepare_carried_fns(
         }
         // Omitted from this selection (e.g. another test function not selected in this run).
         let mut ok = true
-        let mut next_outside: List[u64] = list.with_capacity(list.len(saved.outside))
+        let mut next_outside: List[FactRead] = list.with_capacity(list.len(saved.outside))
         for entry in saved.outside {
-            let kind: u8 = ir.narrow(entry >> 32)
-            let old_id = entry & 0xFFFF_FFFFu64
+            let kind = entry.kind
+            let old_id: u64 = int.widen(entry.slot)
+            if fact_name(saved_facts, kind, old_id) != Some(entry.name) {
+                ok = false
+                break
+            }
             if kind == lower.CONSTANT_VALUE {
                 match validate_const(
                     saved_facts,
@@ -2261,7 +2302,7 @@ fn prepare_carried_fns(
                     mut lidx,
                     old_id,
                 ) {
-                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    Some(slot) => ir.push(mut next_outside, placed_read(entry, slot)),
                     None => {
                         ok = false
                         break
@@ -2278,7 +2319,7 @@ fn prepare_carried_fns(
                     mut lidx,
                     old_id,
                 ) {
-                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    Some(slot) => ir.push(mut next_outside, placed_read(entry, slot)),
                     None => {
                         ok = false
                         break
@@ -2295,7 +2336,7 @@ fn prepare_carried_fns(
                     mut lidx,
                     old_id,
                 ) {
-                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    Some(slot) => ir.push(mut next_outside, placed_read(entry, slot)),
                     None => {
                         ok = false
                         break
@@ -2369,7 +2410,7 @@ fn prepare_carried_fns(
                     ok = false
                     break
                 }
-                ir.push(mut next_outside, lower.outside_fact(kind, new_f))
+                ir.push(mut next_outside, placed_read(entry, new_f))
             } else {
                 match intern_ghost_fn(
                     saved_facts,
@@ -2378,7 +2419,7 @@ fn prepare_carried_fns(
                     mut ghost_map,
                     old_id,
                 ) {
-                    Some(slot) => ir.push(mut next_outside, lower.outside_fact(kind, slot)),
+                    Some(slot) => ir.push(mut next_outside, placed_read(entry, slot)),
                     None => {
                         ok = false
                         break
@@ -2440,13 +2481,11 @@ fn encode_saved_proof_entry(facts: SavedFacts, row: SavedDiscovery) -> (Bytes, B
     }
     ir.put_word_le(mut key, list.len(row.outside))
     for fact in row.outside {
-        let kind: u8 = int.truncate(fact >> 32)
-        let id: u64 = fact & 0xFFFF_FFFF
+        let kind = fact.kind
+        let id: u64 = int.widen(fact.slot)
         ir.push(mut key, kind)
+        put_proof_digest(mut key, fact.name)
         if kind == lower.SIGNATURE {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_sigs) {
                 if let Some(d) = facts.fn_sigs[id] {
                     ir.push(mut key, 1u8)
@@ -2462,9 +2501,6 @@ fn encode_saved_proof_entry(facts: SavedFacts, row: SavedDiscovery) -> (Bytes, B
                 }
             }
         } else if kind == lower.EMBEDDED {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_embed_modes) {
                 ir.push(mut key, facts.fn_embed_modes[id])
             }
@@ -2477,66 +2513,39 @@ fn encode_saved_proof_entry(facts: SavedFacts, row: SavedDiscovery) -> (Bytes, B
                 }
             }
         } else if kind == lower.CONVENTION {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_convs) {
                 if let Some(d) = facts.fn_convs[id] {
                     put_proof_digest(mut key, d)
                 }
             }
         } else if kind == lower.RESULT_WORDS {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_results) {
                 if let Some(d) = facts.fn_results[id] {
                     put_proof_digest(mut key, d)
                 }
             }
         } else if kind == lower.RECURSION {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_flags) {
                 ir.push(mut key, facts.fn_flags[id] & (FLAG_REC_KNOWN | FLAG_REC_VAL))
             }
         } else if kind == lower.LEAF {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_leaves) {
                 ir.push(mut key, facts.fn_leaves[id])
             }
         } else if kind == lower.NAMED_VALUE {
-            if id < list.len(facts.names) {
-                put_proof_digest(mut key, facts.names[id])
-            }
             if id < list.len(facts.fn_flags) {
                 ir.push(mut key, facts.fn_flags[id] & (FLAG_NAMED_KNOWN | FLAG_NAMED_VAL))
             }
         } else if kind == lower.CONSTANT_VALUE {
             if id < list.len(facts.const_ids) && id < list.len(facts.const_vals) {
-                put_proof_digest(mut key, facts.const_ids[id])
                 put_proof_digest(mut key, facts.const_vals[id])
             }
         } else if kind == lower.TARGETS {
             if id < list.len(facts.target_tys) && id < list.len(facts.target_vals) {
-                let (_, ty_key, has_ty, _) = facts.target_tys[id]
-                ir.push(
-                    mut key,
-                    if has_ty {
-                        1u8
-                    } else {
-                        0u8
-                    },
-                )
-                put_proof_digest(mut key, ty_key)
                 put_proof_digest(mut key, facts.target_vals[id])
             }
         } else if kind == lower.HELD_PAYLOADS {
             if id < list.len(facts.held_ids) && id < list.len(facts.held_vals) {
-                ir.put_word_le(mut key, int.widen::[u32, u64](facts.held_ids[id]))
                 put_proof_digest(mut key, facts.held_vals[id])
             }
         }
@@ -2555,7 +2564,7 @@ pub fn saved_proof_entries(inputs: Inputs) -> List[(Bytes, Bytes)] {
         if let Some(row) = view inputs.fn_proofs[i] {
             ir.push(mut out, encode_saved_proof_entry(inputs.facts, row))
         } else if let Some(raw) = proof_bytes(inputs.facts, i) {
-            if let Some(row) = unpack_discovery(raw) {
+            if let Some(row) = unpack_discovery(inputs.facts, raw) {
                 ir.push(mut out, encode_saved_proof_entry(inputs.facts, row))
             }
         }
