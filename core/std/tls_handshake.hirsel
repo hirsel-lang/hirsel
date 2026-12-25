@@ -157,19 +157,248 @@ pub type ServerStage: key + send =
     | AwaitClientFinished
     | ServerComplete
 
+const TRANSCRIPT_BOTH: u8 = 0
+
+const TRANSCRIPT_SHA256: u8 = 1
+
+const TRANSCRIPT_SHA384: u8 = 2
+
+const HRR_RANDOM: Inline[
+    u8,
+    32,
+] = [
+    0xcf,
+    0x21,
+    0xad,
+    0x74,
+    0xe5,
+    0x9a,
+    0x61,
+    0x11,
+    0xbe,
+    0x1d,
+    0x8c,
+    0x02,
+    0x1e,
+    0x65,
+    0xb8,
+    0x91,
+    0xc2,
+    0xa2,
+    0x11,
+    0x16,
+    0x7a,
+    0xbb,
+    0x8c,
+    0x5e,
+    0x07,
+    0x9e,
+    0x09,
+    0xe2,
+    0xc8,
+    0xa8,
+    0x33,
+    0x9c,
+]
+
 pub opaque type Transcript {
     s256: sha256.Sha256,
-    s384: sha384.Sha384
+    s384: sha384.Sha384,
+    mode: u8,
+    phase: u8,
+    pos: u8,
+    sid_len: u8,
+    hrr_match: bool,
+    suite: u16,
+    need: u64
+}
+
+fn is_sha384_suite(suite: u16) -> bool noalloc {
+    suite == 0x1302 || suite == 0xc02c || suite == 0xc030
+}
+
+fn suite_transcript_mode(suite: u16) -> u8 noalloc {
+    if is_sha384_suite(suite) {
+        TRANSCRIPT_SHA384
+    } else if suite == 0x1301
+        || suite == 0x1303
+        || suite == 0xc02b
+        || suite == 0xc02f
+        || suite == 0xcca8
+        || suite == 0xcca9 {
+        TRANSCRIPT_SHA256
+    } else {
+        TRANSCRIPT_BOTH
+    }
 }
 
 pub fn transcript() -> Transcript noalloc {
-    Transcript(s256: sha256.start(), s384: sha384.start())
+    Transcript(
+        s256: sha256.start(),
+        s384: sha384.start(),
+        mode: TRANSCRIPT_BOTH,
+        phase: 0,
+        pos: 0,
+        sid_len: 0,
+        hrr_match: true,
+        suite: 0,
+        need: 0,
+    )
+}
+
+fn transcript_parse(mut t: Transcript, message: Bytes, n: u64) noalloc {
+    let mut at = 0u64
+    while at < n && t.phase < 4 {
+        if t.phase == 0 {
+            let b = message[at]
+            at += 1
+            if t.pos == 0 {
+                if b != CLIENT_HELLO {
+                    t.phase = 4
+                    return
+                }
+                t.need = 0
+                t.pos = 1
+            } else if t.pos == 1 {
+                t.need = int.widen(b) << 16
+                t.pos = 2
+            } else if t.pos == 2 {
+                t.need |= int.widen(b) << 8
+                t.pos = 3
+            } else {
+                t.need |= int.widen(b)
+                if t.need < 38 {
+                    t.phase = 4
+                    return
+                }
+                t.phase = 1
+                t.pos = 0
+            }
+        } else if t.phase == 1 {
+            let avail = n - at
+            if avail < t.need {
+                t.need -= avail
+                return
+            }
+            at += t.need
+            t.need = 0
+            t.phase = 2
+            t.pos = 0
+        } else if t.phase == 2 {
+            let b = message[at]
+            at += 1
+            if t.pos == 0 {
+                if b != SERVER_HELLO {
+                    t.phase = 4
+                    return
+                }
+                t.need = 0
+                t.pos = 1
+            } else if t.pos == 1 {
+                t.need = int.widen(b) << 16
+                t.pos = 2
+            } else if t.pos == 2 {
+                t.need |= int.widen(b) << 8
+                t.pos = 3
+            } else {
+                t.need |= int.widen(b)
+                if t.need < 38 {
+                    t.phase = 4
+                    return
+                }
+                t.phase = 3
+                t.pos = 0
+                t.sid_len = 0
+                t.hrr_match = true
+                t.suite = 0
+            }
+        } else {
+            let p = t.pos
+            if p == 0 {
+                if message[at] != 3 {
+                    t.phase = 4
+                    return
+                }
+                t.pos = 1
+                at += 1
+            } else if p == 1 {
+                if message[at] != 3 {
+                    t.phase = 4
+                    return
+                }
+                t.pos = 2
+                at += 1
+            } else if p < 34 {
+                if message[at] != HRR_RANDOM[int.widen(p - 2)] {
+                    t.hrr_match = false
+                }
+                t.pos = p + 1
+                at += 1
+            } else if p == 34 {
+                let sl = message[at]
+                at += 1
+                if sl > 32 {
+                    t.phase = 4
+                    return
+                }
+                let min_body: u64 = 38 + int.widen(sl)
+                if t.need < min_body || t.need == min_body + 1 {
+                    t.phase = 4
+                    return
+                }
+                t.sid_len = sl
+                t.pos = 35
+            } else if p < 35 + t.sid_len {
+                let skip_rem: u64 = int.widen(35 + t.sid_len - p)
+                let avail = n - at
+                let step = if avail < skip_rem {
+                    avail
+                } else {
+                    skip_rem
+                }
+                at += step
+                t.pos = p + int.truncate(step)
+            } else if p == 35 + t.sid_len {
+                t.suite = int.widen(message[at]) << 8
+                t.pos = p + 1
+                at += 1
+            } else if p == 36 + t.sid_len {
+                t.suite |= int.widen(message[at])
+                t.pos = p + 1
+                at += 1
+            } else {
+                let comp = message[at]
+                t.phase = 4
+                if comp == 0 && !t.hrr_match {
+                    t.mode = suite_transcript_mode(t.suite)
+                }
+                return
+            }
+        }
+    }
 }
 
 pub fn transcript_record(mut t: Transcript, message: Bytes) noalloc {
     let n = list.len(message)
-    sha256.add(mut t.s256, message, 0, n)
-    sha384.add(mut t.s384, message, 0, n)
+    if t.mode == TRANSCRIPT_SHA256 {
+        sha256.add(mut t.s256, message, 0, n)
+        return
+    }
+    if t.mode == TRANSCRIPT_SHA384 {
+        sha384.add(mut t.s384, message, 0, n)
+        return
+    }
+    if t.phase < 4 {
+        transcript_parse(mut t, message, n)
+    }
+    if t.mode == TRANSCRIPT_SHA256 {
+        sha256.add(mut t.s256, message, 0, n)
+    } else if t.mode == TRANSCRIPT_SHA384 {
+        sha384.add(mut t.s384, message, 0, n)
+    } else {
+        sha256.add(mut t.s256, message, 0, n)
+        sha384.add(mut t.s384, message, 0, n)
+    }
 }
 
 fn copy_inline(b: Bytes) -> Bytes {
@@ -178,7 +407,7 @@ fn copy_inline(b: Bytes) -> Bytes {
 
 /// Current transcript hash for a TLS 1.2 or 1.3 cipher suite.
 pub fn transcript_hash(t: Transcript, suite: u16) -> Bytes {
-    if suite == 0x1302 || suite == 0xc02c || suite == 0xc030 {
+    if is_sha384_suite(suite) {
         let d = sha384.finish(t.s384)
         copy_inline(bytebuf.view_inline(d, 0, 48))
     } else {
@@ -189,16 +418,40 @@ pub fn transcript_hash(t: Transcript, suite: u16) -> Bytes {
 
 /// RFC 8446 §4.4.1 transcript replacement on HelloRetryRequest.
 pub fn transcript_retry(mut t: Transcript, suite: u16, hrr_message: Bytes) {
-    let first_hash = transcript_hash(t, suite)
-    let mut synthetic: Bytes = list.new()
-    encode_handshake_header(MESSAGE_HASH, list.len(first_hash), mut synthetic)
-    list.append(mut synthetic, first_hash)
-    t = transcript()
-    transcript_record(mut t, synthetic)
-    transcript_record(mut t, hrr_message)
+    let mut synthetic: Inline[u8, 52] = [0; 52]
+    synthetic[0] = MESSAGE_HASH
+    let sha384_mode = is_sha384_suite(suite)
+    t.phase = 4
+    t.pos = 0
+    t.sid_len = 0
+    t.hrr_match = false
+    t.suite = suite
+    t.need = 0
+    if sha384_mode {
+        synthetic[3] = 48
+        let d = sha384.finish(t.s384)
+        for i in 0u64 .. 48 {
+            synthetic[4 + i] = d[i]
+        }
+        t.mode = TRANSCRIPT_SHA384
+        t.s384 = sha384.start()
+        sha384.add(mut t.s384, bytebuf.view_inline(synthetic, 0, 52), 0, 52)
+        sha384.add(mut t.s384, hrr_message, 0, list.len(hrr_message))
+    } else {
+        synthetic[3] = 32
+        let d = sha256.finish(t.s256)
+        for i in 0u64 .. 32 {
+            synthetic[4 + i] = d[i]
+        }
+        t.mode = TRANSCRIPT_SHA256
+        t.s256 = sha256.start()
+        sha256.add(mut t.s256, bytebuf.view_inline(synthetic, 0, 36), 0, 36)
+        sha256.add(mut t.s256, hrr_message, 0, list.len(hrr_message))
+    }
 }
 
 pub fn encode_handshake_header(msg_type: u8, body_len: u64, mut out: Bytes) {
+    list.reserve(mut out, 4)
     list.push(mut out, msg_type)
     list.push(mut out, int.truncate(body_len >> 16))
     list.push(mut out, int.truncate(body_len >> 8))
@@ -213,11 +466,6 @@ fn push_u16(mut out: Bytes, v: u16) {
 fn push_vec16(mut out: Bytes, data: Bytes) {
     push_u16(mut out, int.truncate(list.len(data)))
     list.append(mut out, data)
-}
-
-fn push_ext(mut out: Bytes, kind: u16, body: Bytes) {
-    push_u16(mut out, kind)
-    push_vec16(mut out, body)
 }
 
 fn read_u8(b: Bytes, mut at: u64, end: u64) -> Result[u8, HandshakeError] noalloc {
@@ -272,114 +520,155 @@ fn read_vec3(b: Bytes, mut at: u64, end: u64) -> Result[(u64, u64), HandshakeErr
     read_slice(b, mut at, end, n)
 }
 
-fn add_ext(mut seen: List[u16], kind: u16) -> bool {
-    for prev in seen {
+type ExtSeen {
+    small: Inline[u16, 32],
+    len: u64,
+    extra: List[u16]
+}
+
+fn ext_seen() -> ExtSeen {
+    ExtSeen(small: [0; 32], len: 0, extra: list.new())
+}
+
+fn add_ext(mut seen: ExtSeen, kind: u16) -> bool {
+    for i in 0u64 .. seen.len {
+        if seen.small[i] == kind {
+            return false
+        }
+    }
+    if seen.len < 32 {
+        seen.small[seen.len] = kind
+        seen.len += 1
+        return true
+    }
+    for prev in seen.extra {
         if prev == kind {
             return false
         }
     }
-    list.push(mut seen, kind)
+    list.push(mut seen.extra, kind)
     true
 }
 
-fn is_hrr_random(random: Bytes) -> bool {
-    random
-        == b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+fn is_hrr_random(random: Bytes) -> bool noalloc {
+    random == bytebuf.view_inline(HRR_RANDOM, 0, 32)
 }
 
 /// Encode a ClientHello handshake message (without QUIC transport parameters) that offers
 /// TLS 1.3 and, with `supports_tls12`, TLS 1.2. Never encodes early_data.
 pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), HandshakeError] {
-    if list.len(hello.random) != 32
-        || list.len(hello.legacy_session_id) > 32
-        || list.len(hello.suites) == 0 {
+    let sid_len = list.len(hello.legacy_session_id)
+    let suites_len = list.len(hello.suites)
+    if list.len(hello.random) != 32 || sid_len > 32 || suites_len == 0 {
         return Error(IllegalParameter)
     }
-    let mut body: Bytes = list.with_capacity(256)
-    push_u16(mut body, tls_record.TLS12_VERSION)
-    list.append(mut body, hello.random)
-    list.push(mut body, int.truncate(list.len(hello.legacy_session_id)))
-    list.append(mut body, hello.legacy_session_id)
-    push_u16(mut body, int.truncate(list.len(hello.suites) * 2))
-    for s in hello.suites {
-        push_u16(mut body, s)
+    let mut alpn_inner_len = 0u64
+    for p in hello.alpn {
+        let pn = list.len(p)
+        if pn == 0 || pn > tls_record.ALPN_NAME_MAX {
+            return Error(IllegalParameter)
+        }
+        alpn_inner_len += 1 + pn
     }
-    list.push(mut body, 1)
-    list.push(mut body, 0)
-    let mut exts: Bytes = list.with_capacity(128)
+    let mut ks_inner_len = 0u64
+    for ks in hello.key_shares {
+        ks_inner_len += 4 + list.len(ks.exchange)
+    }
+    let mut exts_len = 0u64
     if let Some(name) = hello.server_name {
-        let mut sni: Bytes = list.new()
-        let mut entry: Bytes = list.new()
-        list.push(mut entry, 0)
-        push_vec16(mut entry, name)
-        push_vec16(mut sni, entry)
-        push_ext(mut exts, EXT_SERVER_NAME, sni)
+        exts_len += 9 + list.len(name)
     }
-    if list.len(hello.groups) > 0 {
-        let mut g: Bytes = list.new()
-        push_u16(mut g, int.truncate(list.len(hello.groups) * 2))
-        for code in hello.groups {
-            push_u16(mut g, code)
-        }
-        push_ext(mut exts, EXT_SUPPORTED_GROUPS, g)
+    let groups_len = list.len(hello.groups)
+    if groups_len > 0 {
+        exts_len += 6 + 2 * groups_len
     }
-    if list.len(hello.signature_algorithms) > 0 {
-        let mut sa: Bytes = list.new()
-        push_u16(mut sa, int.truncate(list.len(hello.signature_algorithms) * 2))
-        for code in hello.signature_algorithms {
-            push_u16(mut sa, code)
-        }
-        push_ext(mut exts, EXT_SIGNATURE_ALGORITHMS, sa)
+    let sig_len = list.len(hello.signature_algorithms)
+    if sig_len > 0 {
+        exts_len += 6 + 2 * sig_len
     }
     if list.len(hello.alpn) > 0 {
-        let mut alpn: Bytes = list.new()
-        let mut inner: Bytes = list.new()
-        for p in hello.alpn {
-            if list.len(p) == 0 || list.len(p) > tls_record.ALPN_NAME_MAX {
-                return Error(IllegalParameter)
-            }
-            list.push(mut inner, int.truncate(list.len(p)))
-            list.append(mut inner, p)
-        }
-        push_vec16(mut alpn, inner)
-        push_ext(mut exts, EXT_ALPN, alpn)
+        exts_len += 6 + alpn_inner_len
     }
-    let mut vers: Bytes = list.new()
-    list.push(
-        mut vers,
-        if hello.supports_tls12 {
-            4
-        } else {
-            2
-        },
-    )
-    push_u16(mut vers, tls_record.TLS13_VERSION)
     if hello.supports_tls12 {
-        push_u16(mut vers, tls_record.TLS12_VERSION)
-        push_ext(mut exts, EXT_POINT_FORMATS, b"\x01\x00")
-        push_ext(mut exts, EXT_EXTENDED_MASTER_SECRET, b"")
-        push_ext(mut exts, EXT_RENEGOTIATION_INFO, b"\x00")
+        exts_len += 24
+    } else {
+        exts_len += 7
     }
-    push_ext(mut exts, EXT_SUPPORTED_VERSIONS, vers)
     if let Some(cookie) = hello.cookie {
-        let mut cb: Bytes = list.new()
-        push_vec16(mut cb, cookie)
-        push_ext(mut exts, EXT_COOKIE, cb)
+        exts_len += 6 + list.len(cookie)
     }
-    let mut ks_inner: Bytes = list.new()
-    for ks in hello.key_shares {
-        push_u16(mut ks_inner, ks.group)
-        push_vec16(mut ks_inner, ks.exchange)
-    }
-    let mut ks_ext: Bytes = list.new()
-    push_vec16(mut ks_ext, ks_inner)
-    push_ext(mut exts, EXT_KEY_SHARE, ks_ext)
-    push_vec16(mut body, exts)
-    if list.len(body) > tls_record.MAX_HANDSHAKE_MSG {
+    exts_len += 6 + ks_inner_len
+    let body_len = 41 + sid_len + 2 * suites_len + exts_len
+    if body_len > tls_record.MAX_HANDSHAKE_MSG {
         return Error(DecodeError)
     }
-    encode_handshake_header(CLIENT_HELLO, list.len(body), mut out)
-    list.append(mut out, body)
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(CLIENT_HELLO, body_len, mut out)
+    push_u16(mut out, tls_record.TLS12_VERSION)
+    list.append(mut out, hello.random)
+    list.push(mut out, int.truncate(sid_len))
+    list.append(mut out, hello.legacy_session_id)
+    push_u16(mut out, int.truncate(2 * suites_len))
+    for s in hello.suites {
+        push_u16(mut out, s)
+    }
+    list.push(mut out, 1)
+    list.push(mut out, 0)
+    push_u16(mut out, int.truncate(exts_len))
+    if let Some(name) = hello.server_name {
+        let name_len = list.len(name)
+        push_u16(mut out, EXT_SERVER_NAME)
+        push_u16(mut out, int.truncate(5 + name_len))
+        push_u16(mut out, int.truncate(3 + name_len))
+        list.push(mut out, 0)
+        push_u16(mut out, int.truncate(name_len))
+        list.append(mut out, name)
+    }
+    if groups_len > 0 {
+        push_u16(mut out, EXT_SUPPORTED_GROUPS)
+        push_u16(mut out, int.truncate(2 + 2 * groups_len))
+        push_u16(mut out, int.truncate(2 * groups_len))
+        for code in hello.groups {
+            push_u16(mut out, code)
+        }
+    }
+    if sig_len > 0 {
+        push_u16(mut out, EXT_SIGNATURE_ALGORITHMS)
+        push_u16(mut out, int.truncate(2 + 2 * sig_len))
+        push_u16(mut out, int.truncate(2 * sig_len))
+        for code in hello.signature_algorithms {
+            push_u16(mut out, code)
+        }
+    }
+    if list.len(hello.alpn) > 0 {
+        push_u16(mut out, EXT_ALPN)
+        push_u16(mut out, int.truncate(2 + alpn_inner_len))
+        push_u16(mut out, int.truncate(alpn_inner_len))
+        for p in hello.alpn {
+            list.push(mut out, int.truncate(list.len(p)))
+            list.append(mut out, p)
+        }
+    }
+    if hello.supports_tls12 {
+        list.append(mut out, b"\x00\x0b\x00\x02\x01\x00\x00\x17\x00\x00\xff\x01\x00\x01\x00")
+        list.append(mut out, b"\x00\x2b\x00\x05\x04\x03\x04\x03\x03")
+    } else {
+        list.append(mut out, b"\x00\x2b\x00\x03\x02\x03\x04")
+    }
+    if let Some(cookie) = hello.cookie {
+        let ck_len = list.len(cookie)
+        push_u16(mut out, EXT_COOKIE)
+        push_u16(mut out, int.truncate(2 + ck_len))
+        push_u16(mut out, int.truncate(ck_len))
+        list.append(mut out, cookie)
+    }
+    push_u16(mut out, EXT_KEY_SHARE)
+    push_u16(mut out, int.truncate(2 + ks_inner_len))
+    push_u16(mut out, int.truncate(ks_inner_len))
+    for ks in hello.key_shares {
+        push_u16(mut out, ks.group)
+        push_vec16(mut out, ks.exchange)
+    }
     Ok(())
 }
 
@@ -423,7 +712,7 @@ pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
             return Error(DecodeError)
         }
         let mut ea = es
-        let mut seen: List[u16] = list.new()
+        let mut seen = ext_seen()
         while ea < ee {
             let kind = read_u16(body, mut ea, ee)?
             if !add_ext(mut seen, kind) {
@@ -453,6 +742,7 @@ pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
                 if va != ve || gs == ge || (ge - gs) % 2 != 0 {
                     return Error(DecodeError)
                 }
+                list.reserve(mut groups, (ge - gs) / 2)
                 let mut ga = gs
                 while ga < ge {
                     list.push(mut groups, read_u16(body, mut ga, ge)?)
@@ -462,6 +752,7 @@ pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
                 if va != ve || as_ == ae || (ae - as_) % 2 != 0 {
                     return Error(DecodeError)
                 }
+                list.reserve(mut sig_algs, (ae - as_) / 2)
                 let mut aa = as_
                 while aa < ae {
                     list.push(mut sig_algs, read_u16(body, mut aa, ae)?)
@@ -543,8 +834,7 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
         return Error(ProtocolVersion)
     }
     let (rs, re) = read_slice(body, mut at, end, 32)?
-    let random = clone(list.slice(body, rs, re))
-    let is_retry = is_hrr_random(random)
+    let is_retry = is_hrr_random(list.slice(body, rs, re))
     let (ss, se) = read_vec1(body, mut at, end)?
     if se - ss > 32 {
         return Error(DecodeError)
@@ -559,7 +849,7 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
         return Error(DecodeError)
     }
     let mut ea = es
-    let mut seen: List[u16] = list.new()
+    let mut seen = ext_seen()
     let mut has_v13 = false
     let mut key_share: Option[KeyShareEntry] = None
     let mut retry_group: Option[u16] = None
@@ -613,7 +903,7 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
         return Error(MissingExtension)
     }
     Ok(ServerHello(
-        random: take random,
+        random: clone(list.slice(body, rs, re)),
         legacy_session_id_echo: clone(list.slice(body, ss, se)),
         suite,
         is_retry,
@@ -650,7 +940,7 @@ pub fn decode_server_hello12(body: Bytes) -> Result[Option[ServerHello12], Hands
             return Error(DecodeError)
         }
         let mut ea = es
-        let mut seen: List[u16] = list.new()
+        let mut seen = ext_seen()
         let mut refused = false
         while ea < ee {
             let kind = read_u16(body, mut ea, ee)?
@@ -711,29 +1001,55 @@ fn read_alpn(b: Bytes, start: u64, end: u64) -> Result[Bytes, HandshakeError] {
 }
 
 pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), HandshakeError] {
-    if list.len(hello.random) != 32 || list.len(hello.legacy_session_id_echo) > 32 {
+    let sid_len = list.len(hello.legacy_session_id_echo)
+    if list.len(hello.random) != 32 || sid_len > 32 {
         return Error(IllegalParameter)
     }
-    let mut body: Bytes = list.with_capacity(128)
-    push_u16(mut body, tls_record.TLS12_VERSION)
-    list.append(mut body, hello.random)
-    list.push(mut body, int.truncate(list.len(hello.legacy_session_id_echo)))
-    list.append(mut body, hello.legacy_session_id_echo)
-    push_u16(mut body, hello.suite)
-    list.push(mut body, 0)
-    let mut exts: Bytes = list.new()
-    let mut v: Bytes = list.new()
-    push_u16(mut v, tls_record.TLS13_VERSION)
-    push_ext(mut exts, EXT_SUPPORTED_VERSIONS, v)
+    let mut exts_len = 6u64
     if let Some(ks) = hello.key_share {
-        let mut kb: Bytes = list.new()
-        push_u16(mut kb, ks.group)
-        push_vec16(mut kb, ks.exchange)
-        push_ext(mut exts, EXT_KEY_SHARE, kb)
+        exts_len += 8 + list.len(ks.exchange)
+    } else if hello.is_retry {
+        if option.is_some(hello.retry_group) {
+            exts_len += 6
+        }
     }
-    push_vec16(mut body, exts)
-    encode_handshake_header(SERVER_HELLO, list.len(body), mut out)
-    list.append(mut out, body)
+    if hello.is_retry {
+        if let Some(ck) = hello.cookie {
+            exts_len += 6 + list.len(ck)
+        }
+    }
+    let body_len = 40 + sid_len + exts_len
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(SERVER_HELLO, body_len, mut out)
+    push_u16(mut out, tls_record.TLS12_VERSION)
+    list.append(mut out, hello.random)
+    list.push(mut out, int.truncate(sid_len))
+    list.append(mut out, hello.legacy_session_id_echo)
+    push_u16(mut out, hello.suite)
+    list.push(mut out, 0)
+    push_u16(mut out, int.truncate(exts_len))
+    list.append(mut out, b"\x00\x2b\x00\x02\x03\x04")
+    if let Some(ks) = hello.key_share {
+        push_u16(mut out, EXT_KEY_SHARE)
+        push_u16(mut out, int.truncate(4 + list.len(ks.exchange)))
+        push_u16(mut out, ks.group)
+        push_vec16(mut out, ks.exchange)
+    } else if hello.is_retry {
+        if let Some(rg) = hello.retry_group {
+            push_u16(mut out, EXT_KEY_SHARE)
+            push_u16(mut out, 2)
+            push_u16(mut out, rg)
+        }
+    }
+    if hello.is_retry {
+        if let Some(ck) = hello.cookie {
+            let ck_len = list.len(ck)
+            push_u16(mut out, EXT_COOKIE)
+            push_u16(mut out, int.truncate(2 + ck_len))
+            push_u16(mut out, int.truncate(ck_len))
+            list.append(mut out, ck)
+        }
+    }
     Ok(())
 }
 
@@ -745,7 +1061,7 @@ pub fn decode_encrypted_extensions(body: Bytes) -> Result[EncryptedExtensions, H
         return Error(DecodeError)
     }
     let mut ea = es
-    let mut seen: List[u16] = list.new()
+    let mut seen = ext_seen()
     let mut alpn: Option[Bytes] = None
     let mut server_name_ack = false
     while ea < ee {
@@ -865,6 +1181,7 @@ pub fn encode_client_key_exchange(point: Bytes, mut out: Bytes) -> Result[(), Ha
     if n == 0 || n > 255 {
         return Error(IllegalParameter)
     }
+    list.reserve(mut out, 5 + n)
     encode_handshake_header(CLIENT_KEY_EXCHANGE, n + 1, mut out)
     list.push(mut out, int.truncate(n))
     list.append(mut out, point)
@@ -883,11 +1200,11 @@ pub fn decode_certificate_verify(body: Bytes) -> Result[CertificateVerify, Hands
 }
 
 pub fn encode_certificate_verify(cv: CertificateVerify, mut out: Bytes) {
-    let mut body: Bytes = list.with_capacity(4 + list.len(cv.signature))
-    push_u16(mut body, cv.scheme)
-    push_vec16(mut body, cv.signature)
-    encode_handshake_header(CERTIFICATE_VERIFY, list.len(body), mut out)
-    list.append(mut out, body)
+    let body_len = 4 + list.len(cv.signature)
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(CERTIFICATE_VERIFY, body_len, mut out)
+    push_u16(mut out, cv.scheme)
+    push_vec16(mut out, cv.signature)
 }
 
 fn der_field(data: Bytes, mut at: u64, end: u64, tag: u8) -> Option[(u64, u64)] noalloc {
@@ -966,9 +1283,7 @@ fn rsa_spki(der: Bytes) -> Option[((u64, u64), (u64, u64))] {
 /// Build the RFC 8446 §4.4.3 CertificateVerify signed content.
 pub fn verify_content(transcript_digest: Bytes, is_server: bool) -> Bytes {
     let mut msg: Bytes = list.with_capacity(64 + 34 + list.len(transcript_digest))
-    for _ in 0u64 .. 64 {
-        list.push(mut msg, 0x20)
-    }
+    list.fill(mut msg, 64, 0x20)
     if is_server {
         list.append(mut msg, b"TLS 1.3, server CertificateVerify\x00")
     } else {
@@ -978,15 +1293,7 @@ pub fn verify_content(transcript_digest: Bytes, is_server: bool) -> Bytes {
     take msg
 }
 
-/// Verify a TLS 1.3 CertificateVerify signature against the leaf DER certificate (RFC 8446 §4.4.3).
-/// RSA PKCS#1 v1.5 schemes are forbidden in TLS 1.3 and return false.
-pub fn verify_certificate_verify(
-    leaf_der: Bytes,
-    cv: CertificateVerify,
-    transcript_digest: Bytes,
-    is_server: bool,
-) -> bool {
-    let msg = verify_content(transcript_digest, is_server)
+fn verify_cv_msg(leaf_der: Bytes, cv: CertificateVerify, msg: Bytes) -> bool {
     match x509_key.read(leaf_der) {
         P256(pt) => cv.scheme == SIG_ECDSA_P256_SHA256 && p256.verify_der(pt, msg, cv.signature),
         P384(pt) => cv.scheme == SIG_ECDSA_P384_SHA384 && p384.verify_der(pt, msg, cv.signature),
@@ -1010,32 +1317,43 @@ pub fn verify_certificate_verify(
     }
 }
 
-/// Verify a TLS 1.2 ServerKeyExchange signature (RFC 8422 §5.4). The leaf key must also be
-/// of the kind the suite names. ECDSA schemes name only a hash in TLS 1.2, so either curve
-/// may use both.
-pub fn verify_server_key_exchange(
+/// Verify a TLS 1.3 CertificateVerify signature against the leaf DER certificate (RFC 8446 §4.4.3).
+/// RSA PKCS#1 v1.5 schemes are forbidden in TLS 1.3 and return false.
+pub fn verify_certificate_verify(
     leaf_der: Bytes,
-    suite: u16,
-    kx: ServerKeyExchange,
-    client_random: Bytes,
-    server_random: Bytes,
+    cv: CertificateVerify,
+    transcript_digest: Bytes,
+    is_server: bool,
 ) -> bool {
-    let rsa_suite = match suite {
-        0xc02f | 0xc030 | 0xcca8 => true,
-        0xc02b | 0xc02c | 0xcca9 => false,
-        _ => return false,
-    }
-    let n = list.len(kx.point)
-    if n > 255 {
+    if cv.scheme != SIG_ECDSA_P256_SHA256
+        && cv.scheme != SIG_ECDSA_P384_SHA384
+        && cv.scheme != SIG_ED25519
+        && cv.scheme != SIG_RSA_PSS_RSAE_SHA256
+        && cv.scheme != SIG_RSA_PSS_RSAE_SHA384
+        && cv.scheme != SIG_RSA_PSS_RSAE_SHA512 {
         return false
     }
-    let mut msg: Bytes = list.with_capacity(68 + n)
-    list.append(mut msg, client_random)
-    list.append(mut msg, server_random)
-    list.push(mut msg, 3)
-    push_u16(mut msg, kx.group)
-    list.push(mut msg, int.truncate(n))
-    list.append(mut msg, kx.point)
+    let dlen = list.len(transcript_digest)
+    if dlen <= 64 {
+        let mut buf: Inline[u8, 162] = [0x20u8; 162]
+        let label = if is_server {
+            b"TLS 1.3, server CertificateVerify\x00"
+        } else {
+            b"TLS 1.3, client CertificateVerify\x00"
+        }
+        for i in 0u64 .. 34 {
+            buf[64 + i] = label[i]
+        }
+        for i in 0u64 .. dlen {
+            buf[98 + i] = transcript_digest[i]
+        }
+        return verify_cv_msg(leaf_der, cv, bytebuf.view_inline(buf, 0, 98 + dlen))
+    }
+    let msg = verify_content(transcript_digest, is_server)
+    verify_cv_msg(leaf_der, cv, msg)
+}
+
+fn verify_ske_msg(leaf_der: Bytes, rsa_suite: bool, kx: ServerKeyExchange, msg: Bytes) -> bool {
     if rsa_suite {
         let Some(((ns, ne), (es, ee))) = rsa_spki(leaf_der) else {
             return false
@@ -1066,6 +1384,52 @@ pub fn verify_server_key_exchange(
         Ed25519(key) => kx.scheme == SIG_ED25519 && ed25519.verify(key, msg, kx.signature),
         Invalid => false,
     }
+}
+
+/// Verify a TLS 1.2 ServerKeyExchange signature (RFC 8422 §5.4). The leaf key must also be
+/// of the kind the suite names. ECDSA schemes name only a hash in TLS 1.2, so either curve
+/// may use both.
+pub fn verify_server_key_exchange(
+    leaf_der: Bytes,
+    suite: u16,
+    kx: ServerKeyExchange,
+    client_random: Bytes,
+    server_random: Bytes,
+) -> bool {
+    let rsa_suite = match suite {
+        0xc02f | 0xc030 | 0xcca8 => true,
+        0xc02b | 0xc02c | 0xcca9 => false,
+        _ => return false,
+    }
+    let n = list.len(kx.point)
+    if n > 255 {
+        return false
+    }
+    if list.len(client_random) == 32 && list.len(server_random) == 32 {
+        let mut buf: Inline[u8, 324] = [0u8; 324]
+        for i in 0u64 .. 32 {
+            buf[i] = client_random[i]
+            buf[32 + i] = server_random[i]
+        }
+        buf[64] = 3
+        buf[65] = int.truncate(kx.group >> 8)
+        buf[66] = int.truncate(kx.group)
+        buf[67] = int.truncate(n)
+        for i in 0u64 .. n {
+            buf[68 + i] = kx.point[i]
+        }
+        return verify_ske_msg(leaf_der, rsa_suite, kx, bytebuf.view_inline(buf, 0, 68 + n))
+    }
+    let mut msg: Bytes = list.with_capacity(
+        list.len(client_random) + list.len(server_random) + 4 + n,
+    )
+    list.append(mut msg, client_random)
+    list.append(mut msg, server_random)
+    list.push(mut msg, 3)
+    push_u16(mut msg, kx.group)
+    list.push(mut msg, int.truncate(n))
+    list.append(mut msg, kx.point)
+    verify_ske_msg(leaf_der, rsa_suite, kx, msg)
 }
 
 /// Advance the TLS 1.3 client handshake message-order FSM (RFC 8446 §2).
@@ -1119,25 +1483,33 @@ pub fn encode_encrypted_extensions(
     ee: EncryptedExtensions,
     mut out: Bytes,
 ) -> Result[(), HandshakeError] {
-    let mut exts: Bytes = list.new()
-    if ee.server_name_ack {
-        push_ext(mut exts, EXT_SERVER_NAME, b"")
+    let mut exts_len = if ee.server_name_ack {
+        4u64
+    } else {
+        0u64
     }
     if let Some(proto) = ee.alpn {
         let n = list.len(proto)
         if n == 0 || n > tls_record.ALPN_NAME_MAX {
             return Error(IllegalParameter)
         }
-        let mut inner: Bytes = list.with_capacity(3 + n)
-        push_u16(mut inner, int.truncate(1 + n))
-        list.push(mut inner, int.truncate(n))
-        list.append(mut inner, proto)
-        push_ext(mut exts, EXT_ALPN, inner)
+        exts_len += 7 + n
     }
-    let mut body: Bytes = list.with_capacity(2 + list.len(exts))
-    push_vec16(mut body, exts)
-    encode_handshake_header(ENCRYPTED_EXTENSIONS, list.len(body), mut out)
-    list.append(mut out, body)
+    let body_len = 2 + exts_len
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(ENCRYPTED_EXTENSIONS, body_len, mut out)
+    push_u16(mut out, int.truncate(exts_len))
+    if ee.server_name_ack {
+        list.append(mut out, b"\x00\x00\x00\x00")
+    }
+    if let Some(proto) = ee.alpn {
+        let n = list.len(proto)
+        push_u16(mut out, EXT_ALPN)
+        push_u16(mut out, int.truncate(3 + n))
+        push_u16(mut out, int.truncate(1 + n))
+        list.push(mut out, int.truncate(n))
+        list.append(mut out, proto)
+    }
     Ok(())
 }
 
@@ -1148,28 +1520,30 @@ fn push_u24(mut out: Bytes, v: u64) {
 }
 
 pub fn encode_certificate(cert: CertificateMessage, mut out: Bytes) -> Result[(), HandshakeError] {
-    if list.len(cert.context) > 255
-        || list.len(cert.chain) == 0
-        || list.len(cert.chain) > MAX_CHAIN_LEN {
+    let ctx_len = list.len(cert.context)
+    let chain_len = list.len(cert.chain)
+    if ctx_len > 255 || chain_len == 0 || chain_len > MAX_CHAIN_LEN {
         return Error(IllegalParameter)
     }
-    let mut entries: Bytes = list.new()
+    let mut entries_len = 0u64
     for der in cert.chain {
         let n = list.len(der)
         if n == 0 || n > 0xffffff {
             return Error(IllegalParameter)
         }
-        push_u24(mut entries, n)
-        list.append(mut entries, der)
-        push_u16(mut entries, 0)
+        entries_len += 5 + n
     }
-    let mut body: Bytes = list.with_capacity(4 + list.len(cert.context) + list.len(entries))
-    list.push(mut body, int.truncate(list.len(cert.context)))
-    list.append(mut body, cert.context)
-    push_u24(mut body, list.len(entries))
-    list.append(mut body, entries)
-    encode_handshake_header(CERTIFICATE, list.len(body), mut out)
-    list.append(mut out, body)
+    let body_len = 4 + ctx_len + entries_len
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(CERTIFICATE, body_len, mut out)
+    list.push(mut out, int.truncate(ctx_len))
+    list.append(mut out, cert.context)
+    push_u24(mut out, entries_len)
+    for der in cert.chain {
+        push_u24(mut out, list.len(der))
+        list.append(mut out, der)
+        push_u16(mut out, 0)
+    }
     Ok(())
 }
 
@@ -1177,22 +1551,25 @@ pub fn encode_certificate_request(
     req: CertificateRequest,
     mut out: Bytes,
 ) -> Result[(), HandshakeError] {
-    if list.len(req.context) > 255 || list.len(req.signature_algorithms) == 0 {
+    let ctx_len = list.len(req.context)
+    let sig_len = list.len(req.signature_algorithms)
+    if ctx_len > 255 || sig_len == 0 {
         return Error(IllegalParameter)
     }
-    let mut sigs: Bytes = list.with_capacity(2 + 2 * list.len(req.signature_algorithms))
-    push_u16(mut sigs, int.truncate(2 * list.len(req.signature_algorithms)))
+    let sigs_len = 2 + 2 * sig_len
+    let exts_len = 4 + sigs_len
+    let body_len = 3 + ctx_len + exts_len
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(CERTIFICATE_REQUEST, body_len, mut out)
+    list.push(mut out, int.truncate(ctx_len))
+    list.append(mut out, req.context)
+    push_u16(mut out, int.truncate(exts_len))
+    push_u16(mut out, EXT_SIGNATURE_ALGORITHMS)
+    push_u16(mut out, int.truncate(sigs_len))
+    push_u16(mut out, int.truncate(2 * sig_len))
     for s in req.signature_algorithms {
-        push_u16(mut sigs, s)
+        push_u16(mut out, s)
     }
-    let mut exts: Bytes = list.with_capacity(4 + list.len(sigs))
-    push_ext(mut exts, EXT_SIGNATURE_ALGORITHMS, sigs)
-    let mut body: Bytes = list.with_capacity(3 + list.len(req.context) + list.len(exts))
-    list.push(mut body, int.truncate(list.len(req.context)))
-    list.append(mut body, req.context)
-    push_vec16(mut body, exts)
-    encode_handshake_header(CERTIFICATE_REQUEST, list.len(body), mut out)
-    list.append(mut out, body)
     Ok(())
 }
 
@@ -1204,7 +1581,7 @@ pub fn decode_certificate_request(body: Bytes) -> Result[CertificateRequest, Han
     if at != end {
         return Error(DecodeError)
     }
-    let mut seen: List[u16] = list.new()
+    let mut seen = ext_seen()
     let mut sigs: List[u16] = list.new()
     let mut ea = es
     while ea < ee {
@@ -1219,6 +1596,7 @@ pub fn decode_certificate_request(body: Bytes) -> Result[CertificateRequest, Han
             if va != ve || ss == se || ((se - ss) & 1) != 0 {
                 return Error(DecodeError)
             }
+            list.reserve(mut sigs, (se - ss) / 2)
             let mut sa = ss
             while sa < se {
                 list.push(mut sigs, read_u16(body, mut sa, se)?)
@@ -1239,6 +1617,7 @@ pub fn encode_finished(verify_data: Bytes, mut out: Bytes) -> Result[(), Handsha
     if n != 32 && n != 48 {
         return Error(IllegalParameter)
     }
+    list.reserve(mut out, 4 + n)
     encode_handshake_header(FINISHED, n, mut out)
     list.append(mut out, verify_data)
     Ok(())

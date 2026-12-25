@@ -1198,3 +1198,242 @@ fn tls_record_aead_bitflip_and_nonce_boundary_fuzz() {
         false,
     ))))
 }
+
+fn ref_unpad_inner(
+    plain: Bytes,
+) -> Result[std.tls_record.InnerPlaintext, std.tls_record.RecordAlert] {
+    let n = list.len(plain)
+    if n > std.tls_record.MAX_PLAINTEXT + 1 {
+        return Error(RecordOverflow)
+    }
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let b = plain[i]
+        if b != 0 {
+            return Ok(std.tls_record.InnerPlaintext(content_type: b, length: i))
+        }
+    }
+    Error(UnexpectedMessage)
+}
+
+fn check_unpad_matches_ref(buf: Bytes) {
+    let got = std.tls_record.unpad_inner(buf)
+    let want = ref_unpad_inner(buf)
+    match (got, want) {
+        (Ok(a), Ok(b)) => assert(a.content_type == b.content_type && a.length == b.length),
+        (Error(ea), Error(eb)) => assert(ea == eb),
+        _ => fail("unpad_inner diverged from reference"),
+    }
+}
+
+@test
+fn unpad_inner_differential_and_boundary_oracle() {
+    check_unpad_matches_ref(b"")
+    for n in 1u64 .. 41 {
+        let mut buf = list.filled(n, 0u8)
+        check_unpad_matches_ref(buf)
+        for pos in 0u64 .. n {
+            let ct: u8 = int.truncate(20 + (pos % 4))
+            buf[pos] = ct
+            check_unpad_matches_ref(buf)
+            buf[pos] = 0
+        }
+    }
+    for n in 63u64 .. 82 {
+        let mut buf = list.filled(n, 0u8)
+        check_unpad_matches_ref(buf)
+        let pads: List[u64] = [0, 1, 7, 8, 9, 15, 16, 17, 24, 32, n - 1]
+        for pad in pads {
+            let pos = n - 1 - pad
+            buf[pos] = std.tls_record.APPLICATION_DATA
+            check_unpad_matches_ref(buf)
+            buf[pos] = 0
+        }
+    }
+    let mut big = list.filled(4096, 0u8)
+    check_unpad_matches_ref(big)
+    let big_positions: List[u64] = [0, 1, 7, 8, 9, 15, 16, 4087, 4088, 4094, 4095]
+    for pos in big_positions {
+        big[pos] = std.tls_record.HANDSHAKE
+        check_unpad_matches_ref(big)
+        let no_alloc_res = bound bytes 0 {
+            std.tls_record.unpad_inner(big)
+        }
+        let Ok(Ok(inner)) = no_alloc_res else {
+            fail("unpad_inner must not allocate")
+        }
+        assert(inner.content_type == std.tls_record.HANDSHAKE && inner.length == pos)
+        big[pos] = 0
+    }
+    let mut max_ok = list.filled(std.tls_record.MAX_PLAINTEXT + 1, 0x41u8)
+    max_ok[std.tls_record.MAX_PLAINTEXT] = std.tls_record.APPLICATION_DATA
+    check_unpad_matches_ref(max_ok)
+    let max_over = list.filled(std.tls_record.MAX_PLAINTEXT + 2, 0x41u8)
+    check_unpad_matches_ref(max_over)
+}
+
+@test
+fn record_framing_and_handshake_split_matrix() {
+    let mut hdr: Bytes = list.new()
+    assert(std.tls_record.encode_outer_header(16, mut hdr) == Error(RecordOverflow))
+    assert(std.tls_record.encode_outer_header(16641, mut hdr) == Error(RecordOverflow))
+    assert(std.tls_record.encode_outer_header(17, mut hdr) == Ok(()))
+    assert(std.tls_record.encode_outer_header(16640, mut hdr) == Ok(()))
+    assert(list.len(hdr) == 10)
+    let mut pt_out: Bytes = list.new()
+    assert(
+        std.tls_record.encode_plaintext_record(std.tls_record.HANDSHAKE, b"", mut pt_out) == Ok(()),
+    )
+    assert(
+        std.tls_record.encode_plaintext_record(
+            std.tls_record.HANDSHAKE,
+            list.filled(std.tls_record.MAX_PLAINTEXT, 0x22u8),
+            mut pt_out,
+        )
+            == Ok(()),
+    )
+    assert(
+        std.tls_record.encode_plaintext_record(
+            std.tls_record.HANDSHAKE,
+            list.filled(std.tls_record.MAX_PLAINTEXT + 1, 0x22u8),
+            mut pt_out,
+        )
+            == Error(RecordOverflow),
+    )
+    let mut multi: Bytes = list.new()
+    assert(
+        std.tls_record.encode_plaintext_record(std.tls_record.HANDSHAKE, b"ab", mut multi)
+            == Ok(()),
+    )
+    assert(
+        std.tls_record.encode_plaintext_record(std.tls_record.ALERT, b"\x02\x28", mut multi)
+            == Ok(()),
+    )
+    assert(
+        std.tls_record.encode_plaintext_record(
+            std.tls_record.CHANGE_CIPHER_SPEC,
+            b"\x01",
+            mut multi,
+        )
+            == Ok(()),
+    )
+    let Some(r1) = result.unwrap(std.tls_record.next_record(multi, 0, false, false)) else {
+        fail("expected first record")
+    }
+    assert(
+        r1.content_type == std.tls_record.HANDSHAKE
+            && list.slice(multi, r1.body_start, r1.body_end) == b"ab",
+    )
+    let Some(r2) = result.unwrap(std.tls_record.next_record(multi, r1.next, false, false)) else {
+        fail("expected second record")
+    }
+    assert(
+        r2.content_type == std.tls_record.ALERT
+            && list.slice(multi, r2.body_start, r2.body_end) == b"\x02\x28",
+    )
+    let Some(r3) = result.unwrap(std.tls_record.next_record(multi, r2.next, false, false)) else {
+        fail("expected third record")
+    }
+    assert(r3.content_type == std.tls_record.CHANGE_CIPHER_SPEC && r3.next == list.len(multi))
+    assert(option.is_none(result.unwrap(std.tls_record.next_record(multi, r3.next, false, false))))
+    let bad_cts: List[u8] = [0, 23, 255]
+    for bad_ct in bad_cts {
+        let mut rec: Bytes = [bad_ct, 3, 3, 0, 1, 0xaa]
+        assert(
+            match std.tls_record.next_record(rec, 0, false, false) {
+                Error(UnexpectedMessage) => true,
+                _ => false,
+            },
+        )
+    }
+    let bad_enc_cts: List[u8] = [0, 21, 22, 255]
+    for bad_enc_ct in bad_enc_cts {
+        let rec: Bytes = [bad_enc_ct, 3, 3, 0, 17]
+        assert(
+            match std.tls_record.next_record(rec, 0, true, false) {
+                Error(UnexpectedMessage) => true,
+                _ => false,
+            },
+        )
+    }
+    let enc_ccs: Bytes = [20, 3, 3, 0, 1, 1]
+    let Some(ccs_r) = result.unwrap(std.tls_record.next_record(enc_ccs, 0, true, false)) else {
+        fail("encrypted CCS expected")
+    }
+    assert(ccs_r.content_type == std.tls_record.CHANGE_CIPHER_SPEC && ccs_r.body_end == 6)
+    for bad_ver in [(3u8, 0u8), (3u8, 2u8), (3u8, 4u8), (4u8, 3u8)] {
+        let (maj, min) = bad_ver
+        let rec: Bytes = [22, maj, min, 0, 1, 0xaa]
+        assert(
+            match std.tls_record.next_record(rec, 0, false, true) {
+                Error(ProtocolVersion) => true,
+                _ => false,
+            },
+        )
+        let enc_rec: Bytes = [23, maj, min, 0, 17]
+        assert(
+            match std.tls_record.next_record(enc_rec, 0, true, false) {
+                Error(ProtocolVersion) => true,
+                _ => false,
+            },
+        )
+    }
+    assert(
+        match std.tls_record.next_record(b"\x16\x03\x03\x40\x01", 0, false, false) {
+            Error(RecordOverflow) => true,
+            _ => false,
+        },
+    )
+    for short_len in 0u8 .. 17 {
+        let rec: Bytes = [23, 3, 3, 0, short_len]
+        assert(
+            match std.tls_record.next_record(rec, 0, true, false) {
+                Error(BadRecordMac) => true,
+                _ => false,
+            },
+        )
+    }
+    let mut stream: Bytes = list.new()
+    list.append(mut stream, b"\x08\x00\x00\x00")
+    list.append(mut stream, b"\x0b\x00\x00\x05hello")
+    let b37 = list.filled(37, 0x5au8)
+    list.append(mut stream, b"\x14\x00\x00\x25")
+    list.append(mut stream, b37)
+    let total = list.len(stream)
+    for split in 1u64 .. total {
+        let mut hb = std.tls_record.handshake_buffer()
+        assert(std.tls_record.handshake_push(mut hb, list.slice(stream, 0, split)) == Ok(()))
+        assert(std.tls_record.handshake_push(mut hb, list.slice(stream, split, total)) == Ok(()))
+        let Some(m1) = result.unwrap(std.tls_record.handshake_next(mut hb)) else {
+            fail("split m1")
+        }
+        let Some(m2) = result.unwrap(std.tls_record.handshake_next(mut hb)) else {
+            fail("split m2")
+        }
+        let Some(m3) = result.unwrap(std.tls_record.handshake_next(mut hb)) else {
+            fail("split m3")
+        }
+        assert(m1.msg_type == 0x08 && list.len(m1.body) == 0)
+        assert(m2.msg_type == 0x0b && m2.body == b"hello")
+        assert(m3.msg_type == 0x14 && m3.body == b37)
+        assert(option.is_none(result.unwrap(std.tls_record.handshake_next(mut hb))))
+        assert(!std.tls_record.handshake_pending(hb))
+    }
+    let mut hb1 = std.tls_record.handshake_buffer()
+    let mut count: u64 = 0
+    for i in 0u64 .. total {
+        assert(std.tls_record.handshake_push(mut hb1, list.slice(stream, i, i + 1)) == Ok(()))
+        while let Some(m) = result.unwrap(std.tls_record.handshake_next(mut hb1)) {
+            if count == 0 {
+                assert(m.msg_type == 0x08 && list.len(m.body) == 0)
+            } else if count == 1 {
+                assert(m.msg_type == 0x0b && m.body == b"hello")
+            } else {
+                assert(m.msg_type == 0x14 && m.body == b37)
+            }
+            count += 1
+        }
+    }
+    assert(count == 3 && !std.tls_record.handshake_pending(hb1))
+}
