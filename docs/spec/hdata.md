@@ -216,16 +216,23 @@ stack use does not grow with the activation count.
 including the root. A call may enter fewer when its step or byte allowance
 runs out first.
 
-For example, a rule sums a two-element `List[u64]` and the values of a
-two-entry `Map[String, u64]` with one-byte keys, then calls a comparison
-helper. The image takes `8 + 8 + 2 × 8 + 2 × (8 + 1 + 8) = 66` bytes and
-66 transfer steps. The rule body has 28 values and 5 addresses, so its
+For example, a closed rule image written by hand sums a two-element
+`List[u64]` and the values of a two-entry `Map[String, u64]` with one-byte
+keys, then calls a comparison helper. The argument image takes
+`8 + 8 + 2 × 8 + 2 × (8 + 1 + 8) = 66` bytes and 66 transfer steps. The rule body has 28 values and 5 addresses, so its
 activation costs `64 + 224 + 80 = 368`. The helper has 4 values, 1 address
 and one eight-byte slot, so it costs `64 + 32 + 16 + 8 = 120`. Both are live
 during the call. The invocation needs exactly `66 + 368 + 120 = 554` bytes
 and 2 activations. The rule charges 60 steps for its instructions and block
 terminators and the helper charges 7. The invocation needs exactly
 `66 + 67 = 133` steps. One fewer of any of the three refuses.
+
+That image's entry takes no parameter and returns a `bool`. A `@validate` hook's
+entry also takes a `Check` and returns nothing. The same body as a hook holds
+one more value, so it needs 562 bytes and still 133 steps. The schedule prices the
+closed IR and not the source text. A hook compiled from source with the same
+meaning has its own instructions, values and addresses, and so its own price.
+Native code and the interpreter charge that same price.
 
 **Stops.** An operation can need several admissions. The transfer needs
 steps and bytes. An activation entry needs the step for its first block's
