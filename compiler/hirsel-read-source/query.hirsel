@@ -110,41 +110,38 @@ fn path(raw: Bytes) -> Result[String, u8] {
 }
 
 // A member's text, refused as malformed unless it is UTF-8.
-fn text(data: Bytes, m: source.content.Member) -> Result[String, u8] {
-    let mut owned: Bytes = list.new()
-    list.append(mut owned, list.slice(data, m.start, m.start + m.len))
-    match string.from_utf8(take owned) {
-        Ok(take s) => Ok(take s),
-        Error(_) => Error(MALFORMED_ARCHIVE),
+fn text(data: Bytes, m: source.content.Member) -> Result[View[String], u8] in data {
+    match string.view_utf8(list.slice(data, m.start, m.start + m.len)) {
+        Some(s) => Ok(s),
+        None => Error(MALFORMED_ARCHIVE),
     }
 }
 
-// Lines counted as the newline-terminated pieces of `s`, a last unterminated piece included.
-fn line_count(s: String) -> u64 {
-    let b = string.as_bytes(s)
-    let n = list.len(b)
-    let mut lines = 0u64
-    for i in 0u64 .. n {
-        if b[i] == b'\n' {
-            lines += 1
-        }
+fn line_end(src: Bytes, start: u64) -> u64 {
+    match std.list.find_byte(src, start, list.len(src), b'\n') {
+        Some(at) => at,
+        None => list.len(src),
     }
-    if n > 0 && b[n - 1] != b'\n' {
+}
+
+fn line_count(src: Bytes) -> u64 {
+    let mut lines = 0u64
+    let mut start = 0u64
+    while start < list.len(src) {
+        start = line_end(src, start) + 1
         lines += 1
     }
     lines
 }
 
-fn metadata(mut out: Reply, data: Bytes, ordinal: u64, m: source.content.Member) -> Result[(), u8] {
+fn member_header(mut out: Reply, ordinal: u64, m: source.content.Member) -> Result[(), u8] {
     count(mut out, ordinal)?
     put_framed(mut out, string.as_bytes(m.path))?
     count(mut out, list.len(m.module))?
     for i in 0u64 .. list.len(m.module) {
         put_framed(mut out, string.as_bytes(m.module[i]))?
     }
-    count(mut out, m.len)?
-    let s = text(data, m)?
-    count(mut out, line_count(s))
+    count(mut out, m.len)
 }
 
 fn foreign(a: source.content.Archive, m: source.content.Member) -> bool {
@@ -179,12 +176,10 @@ fn index(data: Bytes, a: source.content.Archive, budget: Budget, mut out: Reply)
         let s = text(data, m)?
         let src = string.as_bytes(s)
         let n = list.len(src)
+        let lines_before = b.lines
         let mut start = 0u64
         while start < n {
-            let mut stop = start
-            while stop < n && src[stop] != b'\n' {
-                stop += 1
-            }
+            let stop = line_end(src, start)
             let mut physical = stop - start
             if stop < n && physical > 0 && src[stop - 1] == b'\r' {
                 physical -= 1
@@ -193,15 +188,12 @@ fn index(data: Bytes, a: source.content.Archive, budget: Budget, mut out: Reply)
                 return Error(INDEX_LINE_BYTES)
             }
             b.lines = charge(b.lines, 1, INDEX_LINES)?
-            start = if stop < n {
-                stop + 1
-            } else {
-                stop
-            }
+            start = stop + 1
         }
-        metadata(mut out, data, ordinal, m)?
+        member_header(mut out, ordinal, m)?
+        count(mut out, lines_before - b.lines)?
         put_framed(mut out, src)?
-        let Ok(found) = exports.scan(src, foreign(a, m)) else {
+        let Ok(found) = exports.scan(s, foreign(a, m)) else {
             return Error(MALFORMED_ARCHIVE)
         }
         count(mut out, list.len(found))?
@@ -220,7 +212,13 @@ fn index(data: Bytes, a: source.content.Archive, budget: Budget, mut out: Reply)
     Ok(())
 }
 
-fn sidebar(mut out: Reply, data: Bytes, a: source.content.Archive, start: u64) -> Result[(), u8] {
+fn sidebar(
+    mut out: Reply,
+    data: Bytes,
+    a: source.content.Archive,
+    start: u64,
+    mut counts: Inline[u64, 20],
+) -> Result[(), u8] {
     let files = list.len(a.members)
     if start > files {
         return Error(INVALID_PATH)
@@ -233,15 +231,19 @@ fn sidebar(mut out: Reply, data: Bytes, a: source.content.Archive, start: u64) -
     }
     count(mut out, page)?
     for ordinal in start .. start + page {
-        metadata(mut out, data, ordinal, a.members[ordinal])?
+        let m = a.members[ordinal]
+        member_header(mut out, ordinal, m)?
+        let s = text(data, m)?
+        let lines = line_count(string.as_bytes(s))
+        counts[ordinal - start] = lines
+        count(mut out, lines)?
     }
     Ok(())
 }
 
 // The page of a member's lines that starts at line `start`: pages hold at most 160 lines and
 // 48 KiB, and each page after the first begins where the one before it filled.
-fn window(mut out: Reply, s: String, start: u64) -> Result[(), u8] {
-    let src = string.as_bytes(s)
+fn window(mut out: Reply, src: Bytes, start: u64) -> Result[(), u8] {
     let n = list.len(src)
     let mut first = 1u64
     let mut previous = 0u64
@@ -253,10 +255,7 @@ fn window(mut out: Reply, s: String, start: u64) -> Result[(), u8] {
     let mut offset = 0u64
     let mut line = 1u64
     while offset < n {
-        let mut stop = offset
-        while stop < n && src[stop] != b'\n' {
-            stop += 1
-        }
+        let mut stop = line_end(src, offset)
         if stop < n {
             stop += 1
         }
@@ -355,19 +354,27 @@ pub fn answer(
         index(data, a, b, mut out)?
     } else {
         let first = word(mut args)?
-        sidebar(mut out, data, a, first)?
+        let mut counts: Inline[u64, 20] = [0u64; 20]
+        sidebar(mut out, data, a, first, mut counts)?
         if operation == 3 {
             let start = word(mut args)?
             let p = path(rest(args))?
             let Some(i) = find(a, p) else {
                 return Error(MISSING_PATH)
             }
-            metadata(mut out, data, i, a.members[i])?
-            let s = text(data, a.members[i])?
-            window(mut out, s, start)?
+            let m = a.members[i]
+            member_header(mut out, i, m)?
+            let lines = if i >= first && i - first < SIDEBAR_PAGE {
+                counts[i - first]
+            } else {
+                let s = text(data, m)?
+                line_count(string.as_bytes(s))
+            }
+            count(mut out, lines)?
+            window(mut out, list.slice(data, m.start, m.start + m.len), start)?
         } else if args.at != list.len(args.data) {
             return Error(INVALID_PATH)
         }
     }
-    Ok(clone(out.data))
+    Ok(replace(mut out.data, []))
 }
