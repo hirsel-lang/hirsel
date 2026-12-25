@@ -36,10 +36,12 @@ with OutOfTime. Exit 69 signals that both checks passed.
   have no sink. Instance release is scoped to the attached task provider.
 * The [readiness registry](bare/readiness.hirsel) owns one row per armed
   operation until consumption, cancellation or context retirement. The
-  caller reports which stack and frame backing it retains. A root
-  with no queued fiber parks in task join, task drop and foreign waits.
-  Other cooperative waits, and every taped or simulated wait, still yield
-  and recheck. The scheduler defaults to two workers
+  caller reports which stack and frame backing it retains. Channel, task
+  join, task drop and foreign waits [park](bare/parking.hirsel) their fiber
+  or root until its peer wakes it. Clock sleeps, waits on a handle in use
+  and every taped or simulated wait still yield and recheck. Yielded units
+  resume in FIFO order. At most four helper threads, started on demand, run
+  [foreign calls](bare/foreign.hirsel); further calls queue. The scheduler defaults to two workers
   and honors the configured pool size. Recording and replay use logical
   task identities. Reactor-wide fairness and affinity remain open.
 * Memory reports track root reservations, phase labels and charge peaks.

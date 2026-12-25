@@ -1,4 +1,4 @@
-struct NetSocket { next: u64, token: u64, fd: u64, role: u64, family: u64 }
+struct NetSocket { next: u64, token: u64, fd: u64, role: u64, family: u64, holders: u64 }
 
 @private_kernel
 fn net_prefix(x: u64, width: u64, bits: u64) -> u64 noalloc {
@@ -111,14 +111,22 @@ fn assigned_port(state: u64, dir: u64, p: u64, port: u64) -> bool noalloc {
     port > 0 && allows_ip(state, dir, rt.load8(p), rt.load64(p + 1), rt.load64(p + 9), port)
 }
 
+// The list holds each socket once and every running operation holds it
+// again. The last holder closes it.
+@private_kernel
+fn drop_socket(p: u64) noalloc {
+    if rt.atomic_fetch_sub64(p + rt.offset_of(NetSocket, holders), 1, AcqRel) == 1 {
+        let closed = hirsel_core_host_close(rt.load64(p + rt.offset_of(NetSocket, fd)))
+        release(p, bytes[NetSocket])
+    }
+}
+
 @private_kernel
 fn close_sockets(head: u64) noalloc {
     let mut p = head
     while p != 0 {
-        let s = rt.borrow(NetSocket, p)
-        let next = s.next
-        let closed = hirsel_core_host_close(s.fd)
-        release(p, bytes[NetSocket])
+        let next = rt.load64(p)
+        drop_socket(p)
         p = next
     }
 }
@@ -134,27 +142,32 @@ pub fn hirsel_core_socket_drop(ctx: u64, token: u64) noalloc {
             link = p
             p = rt.load64(link)
         }
-        if p != 0 {
-            rt.store64(link, rt.load64(p))
-            let closed = hirsel_core_host_close(rt.load64(p + 16))
-            release(p, bytes[NetSocket])
-        }
+        if p != 0 { rt.store64(link, rt.load64(p)) }
         release_tape(state)
+        if p != 0 { drop_socket(p) }
     }
 }
 
+// Takes ownership of fd, also on failure. locked says that the caller already
+// holds the tape lock.
 @private_kernel
-fn hold_socket(state: u64, fd: u64, role: u64, family: u64, token: u64) -> u64 noalloc {
+fn keep_socket(state: u64, fd: u64, role: u64, family: u64, token: u64, locked: bool) -> u64 noalloc {
     let t = rt.borrow_mut(TapeRun, state)
     let p = core_pages(bytes[NetSocket])
-    if p == 0 { 0 - 12 } else {
+    if p == 0 {
+        let closed = hirsel_core_host_close(fd)
+        0 - 12
+    } else {
         let s = rt.borrow_mut(NetSocket, p)
-        s.next = t.sockets
         s.fd = fd
         s.role = role
         s.family = family
         s.token = token
+        s.holders = 1
+        if !locked { acquire_tape(state) }
+        s.next = t.sockets
         t.sockets = p
+        if !locked { release_tape(state) }
         0
     }
 }
@@ -225,7 +238,7 @@ fn socket_buffers(fd: u64, options: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn ip_socket(state: u64, role: u64, family: u64, hi: u64, lo: u64, port: u64, backlog: u64, options: u64, out: u64, token: u64) -> u64 noalloc {
+fn ip_socket(state: u64, role: u64, family: u64, hi: u64, lo: u64, port: u64, backlog: u64, options: u64, out: u64, token: u64, locked: bool) -> u64 noalloc {
     let addr = rt.stack_alloc(40, 8)
     let size = ip_address(addr, family, hi, lo, port)
     let domain = if family == 0 { 2 } else if core_family() == 2 { 10 } else { 30 }
@@ -255,15 +268,15 @@ fn ip_socket(state: u64, role: u64, family: u64, hi: u64, lo: u64, port: u64, ba
                 }
             }
         }
-        if err == 0 { err = hold_socket(state, fd, if role == 7 { 6 } else { role }, family, token) }
-        if err != 0 { let closed = hirsel_core_host_close(fd) }
+        if err == 0 { err = keep_socket(state, fd, if role == 7 { 6 } else { role }, family, token, locked) }
+        else { let closed = hirsel_core_host_close(fd) }
     }
     err
 }
 
 @private_kernel
-fn open_listener(state: u64, p: u64, out: u64, token: u64) -> u64 noalloc {
-    ip_socket(state, 1, rt.load8(p), rt.load64(p + 1), rt.load64(p + 9), rt.load16(p + 17), rt.load16(p + 19), 0, out, token)
+fn open_listener(state: u64, p: u64, out: u64, token: u64, locked: bool) -> u64 noalloc {
+    ip_socket(state, 1, rt.load8(p), rt.load64(p + 1), rt.load64(p + 9), rt.load16(p + 17), rt.load16(p + 19), 0, out, token, locked)
 }
 
 @private_kernel
@@ -290,9 +303,7 @@ pub fn hirsel_core_host_connect(ctx: u64, handle: u64, family: u8, hi: u64, lo: 
         }
     } else if until == 0u8 && live_net(state, handle) && ip_permission(state, 0, rt.u64(family), hi, lo, rt.u64(port), true) {
         let token = new_handle()
-        acquire_tape(state)
-        let rc = ip_socket(state, 0, rt.u64(family), hi, lo, rt.u64(port), 0, 0, 0, token)
-        release_tape(state)
+        let rc = ip_socket(state, 0, rt.u64(family), hi, lo, rt.u64(port), 0, 0, 0, token, false)
         result = if rc == 0 { success(token, 0) } else { io_error(rc) }
     }
     result
@@ -355,9 +366,7 @@ fn udp_socket(ctx: u64, handle: u64, role: u64, address: u64, options: u64, out:
                 else { taped_call(ctx, 134u8, handle, address, 51, out, 19, site) }
         } else if result.error == 0 {
             let token = new_handle()
-            acquire_tape(state)
-            let rc = open_udp(state, role, address, options, out, token)
-            release_tape(state)
+            let rc = open_udp(state, role, address, options, out, token, false)
             result = if rc == 0 { success(token, 0) } else { io_error(rc) }
         }
     }
@@ -365,8 +374,8 @@ fn udp_socket(ctx: u64, handle: u64, role: u64, address: u64, options: u64, out:
 }
 
 @private_kernel
-fn open_udp(state: u64, role: u64, p: u64, options: u64, out: u64, token: u64) -> u64 noalloc {
-    ip_socket(state, role, rt.load8(p), rt.load64(p + 1), rt.load64(p + 9), rt.load16(p + 17), 0, options, out, token)
+fn open_udp(state: u64, role: u64, p: u64, options: u64, out: u64, token: u64, locked: bool) -> u64 noalloc {
+    ip_socket(state, role, rt.load8(p), rt.load64(p + 1), rt.load64(p + 9), rt.load16(p + 17), 0, options, out, token, locked)
 }
 
 @private_kernel
@@ -396,6 +405,16 @@ fn socket_for(state: u64, token: u64, role: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn hold_socket(state: u64, token: u64, role: u64, other: u64) -> u64 noalloc {
+    acquire_tape(state)
+    let mut p = socket_for(state, token, role)
+    if p == 0 && other != role { p = socket_for(state, token, other) }
+    if p != 0 { let old = rt.atomic_fetch_add64(p + rt.offset_of(NetSocket, holders), 1, Relaxed) }
+    release_tape(state)
+    p
+}
+
+@private_kernel
 fn tx_address(row: u64, addr: u64, state: u64, family: u64) -> u64 noalloc {
     let mut hi = 0
     let mut lo = 0
@@ -421,39 +440,39 @@ pub fn hirsel_core_host_udp_send(ctx: u64, token: u64, data: u64, packets: u64, 
     let mut result = denied()
     if state != 0 && rt.load64(state) == 0 && until == 0u8 && buffer_valid(data) && packets != 0 &&
         rt.load64(packets + 8) <= 128 && valid_span(rt.load64(packets), 48 * rt.load64(packets + 8)) {
-        acquire_tape(state)
-        let p = socket_for(state, token, 6)
+        let p = hold_socket(state, token, 6, 6)
         if p != 0 {
             let s = rt.borrow(NetSocket, p)
             let count = rt.load64(packets + 8)
-            let addrs = rt.stack_alloc(4096, 8)
+            // A 64-byte message, a 16-byte span and a 32-byte address per packet.
+            let messages = rt.stack_alloc(14336, 8)
+            rt.zero(messages, 64 * count)
             let mut ok = count > 0
             let mut i = 0
             while ok && i < count {
                 let row = rt.load64(packets) + i * 48
                 let pos = rt.load64(row + 8)
                 let n = rt.load64(row + 16)
-                let addr = addrs + i * 32
+                let msg = messages + 64 * i
+                let vec = messages + 8192 + 16 * i
+                let addr = messages + 10240 + 32 * i
                 let size = tx_address(row, addr, state, s.family)
-                rt.store32(addr + 28, size)
+                rt.store64(msg, addr)
+                rt.store64(msg + 8, size)
+                rt.store64(msg + 16, vec)
+                rt.store64(msg + 24, 1)
+                rt.store64(vec, rt.load64(data) + pos)
+                rt.store64(vec + 8, n)
                 ok = size != 0 && pos <= rt.load64(data + 8) && n <= rt.load64(data + 8) - pos &&
                     n <= (if s.family == 0 { 65507 } else { 65527 })
                 i = i + 1
             }
-            i = 0
-            while ok && i < count {
-                let row = rt.load64(packets) + i * 48
-                let addr = addrs + i * 32
-                let n = rt.load64(row + 16)
-                let rc = hirsel_core_host_sendto(s.fd, rt.load64(data) + rt.load64(row + 8), n, 0, addr, rt.load32(addr + 28))
-                ok = rc == n
-                if ok {
-                    i = i + 1
-                    result = success(i, i)
-                } else if i == 0 { result = io_error(rc) }
+            if ok {
+                let sent = hirsel_core_host_sendmmsg(s.fd, messages, count, 0)
+                result = if rt.sys_errno(sent) == 0 { success(sent, sent) } else { io_error(sent) }
             }
+            drop_socket(p)
         }
-        release_tape(state)
     }
     result
 }
@@ -471,16 +490,14 @@ fn bind_roots(state: u64) -> bool noalloc {
             copy_name(name, rt.load64(r + 32) + split, rt.load64(r + 40) - split)
             let fd = core_dir(name)
             ok = rt.sys_errno(fd) == 0
-            if ok && hold_socket(state, fd, 5, 0, r) != 0 {
-                let closed = hirsel_core_host_close(fd)
-                ok = false
-            }
+            ok = ok && keep_socket(state, fd, 5, 0, r, false) == 0
         }
         i = i + 1
     }
     ok
 }
 
+// Root directories stay on the list until the run ends, so they need no pin.
 @private_kernel
 fn unix_parent(state: u64, dir: u64, label: u64, path: u64) -> u64 noalloc {
     let t = rt.borrow(TapeRun, state)
@@ -495,7 +512,9 @@ fn unix_parent(state: u64, dir: u64, label: u64, path: u64) -> u64 noalloc {
         let text = rt.load64(r + 32)
         if rt.load8(r) == 4 && rt.load8(r + 1) == dir && rt.load64(r + 8) == n && rt.load64(r + 40) == n + size &&
             equal(text, rt.load64(label), n) && equal(text + n, rt.load64(path), size) {
+            acquire_tape(state)
             parent = socket_for(state, unix_root_row(rows, count, text, n), 5)
+            release_tape(state)
         }
         i = i + 1
     }
@@ -559,8 +578,9 @@ fn unix_socket(state: u64, parent: u64, dir: u64, path: u64, backlog: u64) -> Ou
             rc = if bind { hirsel_core_host_bind(fd, addr, size) } else { hirsel_core_host_sys_connect(fd, addr, size) }
             if rc == 0 && dir == 1 { rc = hirsel_core_host_sys_listen(fd, backlog) }
             let token = new_handle()
-            if rc == 0 { rc = hold_socket(state, fd, 8 + dir, 0, token) }
-            if rc == 0 { result = success(token, 0) } else { let closed = hirsel_core_host_close(fd) }
+            if rc != 0 { let closed = hirsel_core_host_close(fd) }
+            else { rc = keep_socket(state, fd, 8 + dir, 0, token, false) }
+            if rc == 0 { result = success(token, 0) }
         }
         if rc != 0 { result = io_error(rc) }
         if pin != base { let closed = hirsel_core_host_close(pin) }
@@ -574,10 +594,8 @@ fn unix_issue(ctx: u64, handle: u64, dir: u64, label: u64, path: u64, backlog: u
     let mut result = denied()
     if core_family() == 2 && live_net(state, handle) && buffer_valid(label) && buffer_valid(path) &&
         safe_leaf(rt.load64(path), rt.load64(path + 8)) && (dir != 1 || backlog != 0) {
-        acquire_tape(state)
         let p = unix_parent(state, dir, label, path)
         if p != 0 { result = unix_socket(state, p, dir, path, backlog) }
-        release_tape(state)
     }
     result
 }
@@ -606,14 +624,8 @@ pub fn hirsel_core_host_open_datagram(ctx: u64, handle: u64, site: u64) -> Outco
         if rt.sys_errno(fd) != 0 { result = io_error(fd) }
         else {
             let token = new_handle()
-            acquire_tape(state)
-            let rc = hold_socket(state, fd, 11, 0, token)
-            release_tape(state)
-            if rc == 0 { result = success(token, 0) }
-            else {
-                let closed = hirsel_core_host_close(fd)
-                result = io_error(rc)
-            }
+            let rc = keep_socket(state, fd, 11, 0, token, false)
+            result = if rc == 0 { success(token, 0) } else { io_error(rc) }
         }
     }
     result
@@ -655,9 +667,7 @@ fn datagram_io(ctx: u64, token: u64, label: u64, path: u64, data: u64, op: u64) 
     let state = core_state(ctx)
     let mut result = denied()
     if state != 0 && rt.load64(state) == 0 && (op == 0 || buffer_valid(data)) {
-        acquire_tape(state)
-        let mut p = socket_for(state, token, 10)
-        if p == 0 && op != 3 { p = socket_for(state, token, 11) }
+        let p = hold_socket(state, token, 10, if op == 3 { 10 } else { 11 })
         if p != 0 {
             let s = rt.borrow(NetSocket, p)
             if op < 2 { result = datagram_peer(state, p, label, path, data) }
@@ -674,8 +684,8 @@ fn datagram_io(ctx: u64, token: u64, label: u64, path: u64, data: u64, op: u64) 
                     result = success(n, if n > room { 1 } else { 0 })
                 }
             }
+            drop_socket(p)
         }
-        release_tape(state)
     }
     result
 }

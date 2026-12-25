@@ -1,4 +1,31 @@
 struct StatOutcome { outcome: Outcome, inode: u64 }
+struct OpenFile { next: u64, token: u64, fd: u64, mode: u64, holders: u64 }
+
+// The list holds each open file once and every running operation holds it
+// again. The last holder closes it.
+@private_kernel
+fn drop_file(p: u64) -> u64 noalloc {
+    if rt.atomic_fetch_sub64(p + rt.offset_of(OpenFile, holders), 1, AcqRel) == 1 {
+        let f = rt.borrow(OpenFile, p)
+        let rc = hirsel_core_host_close(f.fd)
+        release(p, bytes[OpenFile])
+        rc
+    } else { 0 }
+}
+
+@private_kernel
+fn hold_file(state: u64, handle: u64, unlink: bool) -> u64 noalloc {
+    acquire_tape(state)
+    let mut link = state + rt.offset_of(TapeRun, files)
+    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != handle { link = rt.load64(link) }
+    let p = rt.load64(link)
+    if p != 0 {
+        if unlink { rt.store64(link, rt.load64(p)) }
+        else { let old = rt.atomic_fetch_add64(p + rt.offset_of(OpenFile, holders), 1, Relaxed) }
+    }
+    release_tape(state)
+    p
+}
 
 @private_kernel
 fn io_error(rc: u64) -> Outcome noalloc {
@@ -76,11 +103,10 @@ fn create_mode(state: u64, mode: u64) -> u64 noalloc {
 
 @private_kernel
 fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inode: u64) -> Outcome noalloc {
-    let t = rt.borrow_mut(TapeRun, state)
     let meta = rt.stack_alloc(bytes[FileInfo], 8)
     let mut result = denied()
     if op == 0u8 || op == 46u8 || op == 81u8 || op == 84u8 || op == 119u8 {
-        let row = bound(state, handle, 0)
+        let row = directory_row(state, handle)
         if row != 0 && operand != 0 && mode <= 7 && safe_leaf(rt.load64(operand), rt.load64(operand + 8)) {
             let dir = rt.borrow(Binding, row)
             let reads = mode == 0 || mode == 7
@@ -102,20 +128,25 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
                         let device_read_unavailable = 0x40000001
                         result.error = (device_read_unavailable << 32) | 5
                     } else if rc == 0 && (info.mode & 0xf000) == 0x8000 {
-                        let p = core_pages(32)
+                        let p = core_pages(bytes[OpenFile])
                         if p == 0 { rc = 0 - 12 }
                         if rc == 0 && (mode == 1 || durable) { rc = core_resize(fd, 0) }
                         if rc == 0 && op == 84u8 && (info.mode & 64) == 0 { rc = 0 - 1 }
                         if rc == 0 {
                             let token = new_handle()
-                            rt.store64(p, t.files)
-                            rt.store64(p + 8, token)
-                            rt.store64(p + 16, fd + 1)
-                            rt.store64(p + 24, mode)
+                            let t = rt.borrow_mut(TapeRun, state)
+                            let f = rt.borrow_mut(OpenFile, p)
+                            f.token = token
+                            f.fd = fd
+                            f.mode = mode
+                            f.holders = 1
+                            acquire_tape(state)
+                            f.next = t.files
                             t.files = p
+                            release_tape(state)
                             result = success(token, 0)
                             keep = true
-                        } else { release(p, 32) }
+                        } else { release(p, bytes[OpenFile]) }
                     }
                     if !keep { let closed = hirsel_core_host_close(fd) }
                     if rc != 0 {
@@ -125,18 +156,13 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
                 }
             }
         }
-    } else {
-        let mut link = state + rt.offset_of(TapeRun, files)
-        while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != handle { link = rt.load64(link) }
-        let p = rt.load64(link)
-        if p != 0 && mode == 0 {
-            let fd = rt.load64(p + 16) - 1
-            if op == 3u8 {
-                rt.store64(link, rt.load64(p))
-                release(p, 32)
-                let rc = hirsel_core_host_close(fd)
-                result = if rc == 0 { success(0, 0) } else { io_error(rc) }
-            } else if op == 4u8 || op == 5u8 || op == 172u8 {
+    } else if mode == 0 {
+        let p = hold_file(state, handle, op == 3u8)
+        if p != 0 {
+            let f = rt.borrow(OpenFile, p)
+            let fd = f.fd
+            if op == 3u8 { result = io_result(drop_file(p)) }
+            else if op == 4u8 || op == 5u8 || op == 172u8 {
                 let rc = hirsel_core_host_flock(fd, if op == 4u8 { 6 } else if op == 172u8 { 5 } else { 8 })
                 result = if rc == 0 { success(1, 0) }
                     else if op != 5u8 && rt.sys_errno(rc) == lock_busy_error() { success(0, 0) }
@@ -162,9 +188,10 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
                         result = success(got, 0)
                     } else { result = io_error(got) }
                 } else if op == 2u8 && valid_span(data, n) && (cap == 0 || n <= cap) {
-                    result = write_file(fd, data, n, rt.load64(p + 24))
+                    result = write_file(fd, data, n, f.mode)
                 }
             }
+            if op != 3u8 { let closed = drop_file(p) }
         }
     }
     result
@@ -177,9 +204,7 @@ pub fn hirsel_core_host_stat(ctx: u64, op: u8, handle: u64, operand: u64, mode: 
     rt.store64(inode, 0)
     let mut result = denied()
     if state != 0 && rt.load64(state) == 0 && (op == 46u8 || op == 47u8) && mode == 0u8 {
-        acquire_tape(state)
         result = file_operation(state, op, handle, operand, 0, inode)
-        release_tape(state)
     }
     StatOutcome(outcome: result, inode: rt.load64(inode))
 }
@@ -189,13 +214,11 @@ pub fn hirsel_core_host_op(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8
     let state = core_state(ctx)
     let mut result = denied()
     if state != 0 && rt.load64(state) == 0 {
-        acquire_tape(state)
         if (op <= 5u8 || op == 172u8 || op == 16u8) && mode <= 7u8 {
             result = file_operation(state, op, handle, operand, rt.u64(mode), 0)
         } else if mode == 0u8 {
             result = directory_operation(state, op, handle, operand)
         }
-        release_tape(state)
     }
     result
 }

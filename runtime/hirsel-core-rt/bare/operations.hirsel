@@ -3,6 +3,8 @@ const record_provider: Inline[
     6,
 ] = [0, tape_wait, tape_issue, tape_resume, tape_abort, tape_deliver]
 
+const stream_turns: Inline[u64, 2] = [0, 0]
+
 @private_kernel
 fn tape_wait(state: u64, request: u64, task: u64) -> Pair noalloc {
     Pair(first: 0, second: 0)
@@ -67,7 +69,7 @@ fn read_leaf(state: u64, handle: u64, path: u64, n: u64, out: u64, room: u64) ->
 }
 
 @private_kernel
-fn host_result(state: u64, request: u64, data: u64) -> Outcome noalloc {
+fn host_result(state: u64, request: u64, data: u64, locked: bool) -> Outcome noalloc {
     let r = rt.borrow(TapeRequest, request)
     let t = rt.borrow(TapeRun, state)
     let room = r.cap - r.len
@@ -109,7 +111,7 @@ fn host_result(state: u64, request: u64, data: u64) -> Outcome noalloc {
         } else {
             t.sequence
         }
-        err = open_listener(state, r.data, data, token)
+        err = open_listener(state, r.data, data, token, locked)
         if err == 0 {
             value = token
         }
@@ -140,6 +142,7 @@ fn host_result(state: u64, request: u64, data: u64) -> Outcome noalloc {
                 0,
                 0,
                 token,
+                locked,
             )
         } else {
             0 - 13
@@ -164,13 +167,19 @@ fn host_result(state: u64, request: u64, data: u64) -> Outcome noalloc {
             r.data + 19,
             data,
             token,
+            locked,
         )
         if err == 0 {
             value = token
         }
     } else {
         let fd = rt.load32(t.input + 48 + 4 * (rt.u64(r.op) - 12))
-        if transfer_bytes(fd, r.buf, r.len, true) {
+        // A long write to a pipe takes several calls. Units take turns per stream.
+        let turns = rt.global(stream_turns) + 8 * (rt.u64(r.op) - 12)
+        lock(turns)
+        let sent = transfer_bytes(fd, r.buf, r.len, true)
+        unlock(turns)
+        if sent {
             written = r.len
             value = written
         } else {
@@ -270,6 +279,22 @@ fn replay_result(state: u64, request: u64, start: u64, data: u64) -> Outcome noa
     Outcome(value: value, error: err, written: written, status: 0u8, kind: 0u8)
 }
 
+// The bytes that a successful operation adds to the caller's buffer.
+@private_kernel
+fn reply_bytes(op: u8, result: Outcome) -> u64 noalloc {
+    if result.error != 0 {
+        0
+    } else if op == 18u8 {
+        result.written
+    } else if op == 1u8 {
+        result.value
+    } else if op == 20u8 || op == 134u8 {
+        19
+    } else {
+        0
+    }
+}
+
 @private_kernel
 fn operation_block(state: u64, request: u64, task: u64, object: u64) -> Outcome noalloc {
     let t = rt.borrow_mut(TapeRun, state)
@@ -295,7 +320,7 @@ fn operation_block(state: u64, request: u64, task: u64, object: u64) -> Outcome 
     let result = if t.mode == 2 {
         replay_result(state, request, start, data)
     } else {
-        host_result(state, request, data)
+        host_result(state, request, data, true)
     }
     let mut status = cancelled()
     if t.fault == 0 {
@@ -317,17 +342,7 @@ fn operation_block(state: u64, request: u64, task: u64, object: u64) -> Outcome 
         }
         let mut n = 0
         if r.op == 18u8 || r.op == 1u8 || r.op == 20u8 || r.op == 133u8 || r.op == 134u8 {
-            if result.error == 0 {
-                n = if r.op == 18u8 {
-                    result.written
-                } else if r.op == 1u8 {
-                    result.value
-                } else if r.op == 133u8 {
-                    0
-                } else {
-                    19
-                }
-            }
+            n = reply_bytes(r.op, result)
             end = put_field(end, data, n)
         }
         if exchange_block(state, end, false) {
@@ -362,73 +377,86 @@ fn operation_block(state: u64, request: u64, task: u64, object: u64) -> Outcome 
     status
 }
 
+// The position of the grant that admits this request, or 0. It reads only
+// state that is fixed for the run.
+@private_kernel
+fn admitted(state: u64, request: u64) -> u64 noalloc {
+    let r = rt.borrow(TapeRequest, request)
+    let op = r.op
+    let mut ok = r.mode == 0u8 && valid_span(r.data, r.size)
+    let writing = op == 12u8 || op == 13u8
+    if writing {
+        ok = ok && r.len <= r.cap && valid_span(r.buf, r.len) && r.size == 0
+    } else {
+        ok = ok && r.len <= r.cap && r.cap - r.len <= 65536 && valid_span(r.buf, r.cap)
+    }
+    let kind = if op == 11u8 || op == 10u8 || op == 184u8 {
+        2
+    } else if op == 18u8 {
+        3
+    } else if op == 1u8 {
+        0
+    } else if op == 19u8 || op == 20u8 || op == 133u8 || op == 134u8 {
+        1
+    } else if writing {
+        rt.u64(op) - 8
+    } else if op == 164u8 {
+        9
+    } else {
+        255
+    }
+    let object = permitted(state, r.handle, kind)
+    ok = ok && object != 0
+    if ok && op == 1u8 {
+        ok = safe_leaf(r.data, r.size)
+    } else if ok && op == 20u8 {
+        ok = r.size == 21 && r.cap - r.len == 19 && listen_allowed(state, r.data)
+    } else if ok && op == 19u8 {
+        ok = r.size == 19
+            && allows_ip(
+                state,
+                0,
+                rt.load8(r.data),
+                rt.load64(r.data + 1),
+                rt.load64(r.data + 9),
+                rt.load16(r.data + 17),
+            )
+    } else if ok && (op == 133u8 || op == 134u8) {
+        ok = r.size == 51
+            && udp_options(state, r.data + 19) == 0
+            && (
+                op == 133u8
+                    || (
+                        r.cap - r.len == 19
+                            && allows_ip(
+                                state,
+                                6,
+                                rt.load8(r.data),
+                                rt.load64(r.data + 1),
+                                rt.load64(r.data + 9),
+                                rt.load16(r.data + 17),
+                            )
+                    )
+            )
+    } else if op != 164u8 {
+        ok = ok && r.size == 0
+    }
+    if ok {
+        object
+    } else {
+        0
+    }
+}
+
 @private_kernel
 fn locked_issue(state: u64, request: u64, task: u64) -> ReplayStep noalloc {
     let t = rt.borrow_mut(TapeRun, state)
     let mut result = denied()
     if t.fault == 0 && request != 0 && task != 0 {
         let r = rt.borrow(TapeRequest, request)
-        let op = r.op
-        let mut ok = r.mode == 0u8 && valid_span(r.data, r.size)
-        let writing = op == 12u8 || op == 13u8
-        if writing {
-            ok = ok && r.len <= r.cap && valid_span(r.buf, r.len) && r.size == 0
-        } else {
-            ok = ok && r.len <= r.cap && r.cap - r.len <= 65536 && valid_span(r.buf, r.cap)
-        }
-        let kind = if op == 11u8 || op == 10u8 || op == 184u8 {
-            2
-        } else if op == 18u8 {
-            3
-        } else if op == 1u8 {
-            0
-        } else if op == 19u8 || op == 20u8 || op == 133u8 || op == 134u8 {
-            1
-        } else if writing {
-            rt.u64(op) - 8
-        } else if op == 164u8 {
-            9
-        } else {
-            255
-        }
-        let object = permitted(state, r.handle, kind)
-        ok = ok && object != 0
-        if ok && op == 1u8 {
-            ok = safe_leaf(r.data, r.size)
-        } else if ok && op == 20u8 {
-            ok = r.size == 21 && r.cap - r.len == 19 && listen_allowed(state, r.data)
-        } else if ok && op == 19u8 {
-            ok = r.size == 19
-                && allows_ip(
-                    state,
-                    0,
-                    rt.load8(r.data),
-                    rt.load64(r.data + 1),
-                    rt.load64(r.data + 9),
-                    rt.load16(r.data + 17),
-                )
-        } else if ok && (op == 133u8 || op == 134u8) {
-            ok = r.size == 51
-                && udp_options(state, r.data + 19) == 0
-                && (
-                    op == 133u8
-                        || (
-                            r.cap - r.len == 19
-                                && allows_ip(
-                                    state,
-                                    6,
-                                    rt.load8(r.data),
-                                    rt.load64(r.data + 1),
-                                    rt.load64(r.data + 9),
-                                    rt.load16(r.data + 17),
-                                )
-                        )
-                )
-        } else if op != 164u8 {
-            ok = ok && r.size == 0
-        }
-        if ok {
-            if op == 164u8 {
+        let object = admitted(state, request)
+        if object != 0 {
+            if r.op == 164u8 {
                 result = tape_spawn(state, request, task)
             } else {
                 result = operation_block(state, request, task, object)
@@ -443,14 +471,36 @@ fn locked_issue(state: u64, request: u64, task: u64) -> ReplayStep noalloc {
     ReplayStep(kind: 0, outcome: result, deadline: 0)
 }
 
+// A live run has no log to order, so its operations do not wait for each other.
+@private_kernel
+fn live_issue(state: u64, request: u64) -> Outcome noalloc {
+    let r = rt.borrow_mut(TapeRequest, request)
+    if admitted(state, request) == 0 {
+        denied()
+    } else {
+        let result = host_result(state, request, r.buf + r.len, false)
+        r.len = r.len + reply_bytes(r.op, result)
+        result
+    }
+}
+
 @private_kernel
 fn tape_issue(state: u64, request: u64, task: u64) -> ReplayStep noalloc {
-    acquire_tape(state)
     let t = rt.borrow_mut(TapeRun, state)
-    if t.group != 0 {
-        t.fault = 1
+    if t.mode == 0
+        && t.group == 0
+        && t.fault == 0
+        && request != 0
+        && task != 0
+        && rt.load8(request) != 164 {
+        ReplayStep(kind: 0, outcome: live_issue(state, request), deadline: 0)
+    } else {
+        acquire_tape(state)
+        if t.group != 0 {
+            t.fault = 1
+        }
+        let result = locked_issue(state, request, task)
+        release_tape(state)
+        result
     }
-    let result = locked_issue(state, request, task)
-    release_tape(state)
-    result
 }

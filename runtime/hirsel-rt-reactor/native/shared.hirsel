@@ -1,21 +1,98 @@
+// Header words below 176 belong to the ring host. Every backend uses 176 backend,
+// 184 slot count, 192 stopping, 200 queue, 216 live slots, 224 generation,
+// 232 ready list, 248 quantum, 480 free list, 488 slots ever used and
+// 496 live renames. Linux alone uses 168 submitted, 208 timer, 256 to 475 for
+// calls, timers, receive buffers and errors, and 512 to 1023 for the timer wheel.
+// Darwin alone uses 256, a user event that no slot has taken.
+//
 // Slot fields: id, token, fd, action, address, length, auxiliary, accepted,
 // state, cancel, result, next, flags, argument, previous, scratch.
 // States 1 watch, 2 direct SQE, 3 ready, 4 deadline, 5 buffer wait,
 // 6 write watch held past a peer half-close.
+// The low 21 bits of an id address its slot and the other 41 are a generation.
+// It wraps after 2^41 claims, by when no event of the slot's earlier use is queued.
+// Neither the cancellation nor the MSG_RING tag overlaps an id.
+// After the slots, each has a row of two hash heads and two links, by token and by fd.
 @private_kernel
-pub fn hirsel_core_reactor_find(r: u64, key: u64, field: u64) -> u64 noalloc {
-    let mut i = 0
-    let n = rt.load64(r + 184)
-    let mut found = 0
-    while i < n {
-        let s = r + 1024 + i * 128
-        if rt.load64(s + field) == key {
-            found = s
-            i = n
-        }
-        i = i + 1
+fn watch_table(r: u64) -> u64 noalloc {
+    r + 1024 + rt.load64(r + 184) * 128
+}
+
+@private_kernel
+fn watch_link(r: u64, s: u64, field: u64) -> u64 noalloc {
+    watch_table(r) + ((s - r - 1024) >> 7) * 32 + 16 + field
+}
+
+@private_kernel
+fn watch_bucket(r: u64, key: u64, field: u64) -> u64 noalloc {
+    let hash = ((key ^ (key >> 32)) * 0x9e3779b1) & 0xffffffff
+    watch_table(r) + ((hash * rt.load64(r + 184)) >> 32) * 32 + field
+}
+
+@private_kernel
+fn watch_insert(r: u64, s: u64, field: u64) noalloc {
+    let head = watch_bucket(r, rt.load64(s + 8 + field), field)
+    rt.store64(watch_link(r, s, field), rt.load64(head))
+    rt.store64(head, s)
+}
+
+@private_kernel
+fn watch_remove(r: u64, s: u64, field: u64) noalloc {
+    let mut link = watch_bucket(r, rt.load64(s + 8 + field), field)
+    while rt.load64(link) != s {
+        link = watch_link(r, rt.load64(link), field)
     }
-    found
+    rt.store64(link, rt.load64(watch_link(r, s, field)))
+}
+
+// The next slot on `fd` after `after`, or the first if that is zero.
+@private_kernel
+fn watch_fd(r: u64, fd: u64, after: u64) -> u64 noalloc {
+    let mut s = if after == 0 {
+        rt.load64(watch_bucket(r, fd, 8))
+    } else {
+        rt.load64(watch_link(r, after, 8))
+    }
+    while s != 0 && rt.load64(s + 16) != fd {
+        s = rt.load64(watch_link(r, s, 8))
+    }
+    s
+}
+
+@private_kernel
+pub fn hirsel_core_reactor_find(r: u64, token: u64) -> u64 noalloc {
+    let mut s = rt.load64(watch_bucket(r, token, 0))
+    while s != 0 && rt.load64(s + 8) != token {
+        s = rt.load64(watch_link(r, s, 0))
+    }
+    s
+}
+
+@private_kernel
+fn slot_for(r: u64, id: u64) -> u64 noalloc {
+    let index = id & 0x1fffff
+    let s = r + 1024 + index * 128
+    if index < rt.load64(r + 184) && rt.load64(s) == id {
+        s
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn take_slot(r: u64) -> u64 noalloc {
+    let s = rt.load64(r + 480)
+    let used = rt.load64(r + 488)
+    if s != 0 {
+        rt.store64(r + 480, rt.load64(s + 88))
+        rt.store64(s + 88, 0)
+        s
+    } else if used < rt.load64(r + 184) {
+        rt.store64(r + 488, used + 1)
+        r + 1024 + used * 128
+    } else {
+        0
+    }
 }
 
 @private_kernel
@@ -35,28 +112,41 @@ pub fn hirsel_core_reactor_claim(r: u64, token: u64, fd: u64, action: u64) -> u6
         0 - 22
     } else if token >= 0x4000000000000000 {
         0 - 22
-    } else if hirsel_core_reactor_find(r, token, 8) != 0 {
+    } else if hirsel_core_reactor_find(r, token) != 0 {
         0 - 17
-    } else if rt.load64(r + 224) == 0x3fffffffffffffff {
-        if socket_darwin() {
-            0 - 84
-        } else {
-            0 - 75
-        }
     } else if reserved > rt.load32(r) {
         reactor_again()
     } else {
-        let s = hirsel_core_reactor_find(r, 0, 0)
+        let s = take_slot(r)
         if s == 0 {
             reactor_again()
         } else {
-            let id = rt.load64(r + 224) + 1
-            rt.store64(r + 224, id)
+            let last = rt.load64(r + 224)
+            let generation = if last == 0x1ffffffffff {
+                1
+            } else {
+                last + 1
+            }
+            let id = (generation << 21) | ((s - r - 1024) >> 7)
+            rt.store64(r + 224, generation)
             rt.store64(r + 216, rt.load64(r + 216) + 1)
             rt.store64(s, id)
             rt.store64(s + 8, token)
-            rt.store64(s + 16, fd)
+            rt.store64(
+                s + 16,
+                if socket_darwin() && action == 10 {
+                    id
+                } else {
+                    fd
+                },
+            )
             rt.store64(s + 24, action)
+            watch_insert(r, s, 0)
+            watch_insert(r, s, 8)
+            if action == 99 {
+                rt.store64(s + 120, rt.load64(r + 496))
+                rt.store64(r + 496, s)
+            }
             s
         }
     }
@@ -64,7 +154,18 @@ pub fn hirsel_core_reactor_claim(r: u64, token: u64, fd: u64, action: u64) -> u6
 
 @private_kernel
 pub fn hirsel_core_reactor_free(r: u64, s: u64) noalloc {
+    watch_remove(r, s, 0)
+    watch_remove(r, s, 8)
+    if rt.load64(s + 24) == 99 {
+        let mut link = r + 496
+        while rt.load64(link) != s {
+            link = rt.load64(link) + 120
+        }
+        rt.store64(link, rt.load64(s + 120))
+    }
     rt.zero(s, 128)
+    rt.store64(s + 88, rt.load64(r + 480))
+    rt.store64(r + 480, s)
     rt.store64(r + 216, rt.load64(r + 216) - 1)
 }
 
@@ -122,30 +223,27 @@ pub fn hirsel_core_reactor_emit(
     rt.store64(out + 32, data)
 }
 
+// A close also conflicts with a rename into a directory that `fd` names.
 @private_kernel
 pub fn hirsel_core_reactor_pin(r: u64, fd: u64, closing: u64) -> u64 noalloc {
-    let mut i = 0
     let mut rc = 0
-    while i < rt.load64(r + 184) {
-        let s = r + 1024 + i * 128
-        if rt.load64(s) != 0 {
-            if rt.load64(s + 16) == fd {
-                if rt.load64(s + 24) == 83 {
-                    rc = 0 - 16
-                }
-                if closing != 0 {
-                    rc = 0 - 16
-                }
-            }
-            if closing != 0 {
-                if rt.load64(s + 24) == 99 {
-                    if rt.load64(s + 40) == fd {
-                        rc = 0 - 16
-                    }
-                }
-            }
+    let mut s = watch_fd(r, fd, 0)
+    while s != 0 {
+        if closing != 0 || rt.load64(s + 24) == 83 {
+            rc = 0 - 16
         }
-        i = i + 1
+        s = watch_fd(r, fd, s)
+    }
+    s = if closing == 0 {
+        0
+    } else {
+        rt.load64(r + 496)
+    }
+    while s != 0 {
+        if rt.load64(s + 40) == fd {
+            rc = 0 - 16
+        }
+        s = rt.load64(s + 120)
     }
     rc
 }

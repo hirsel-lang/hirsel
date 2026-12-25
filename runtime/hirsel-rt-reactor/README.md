@@ -37,7 +37,7 @@ descriptor, path, vector, address and buffer pinned through its terminal
 result. An accepted or opened fd transfers to the receiver. Close consumes its
 fd even on a reported close error. Serialize all access except `wake`.
 
-* Allocate `bytes(n)` aligned bytes for 1 to 16,382 requests. Zero size means
+* Allocate `bytes(n)` aligned bytes for 1 to 2,097,152 requests. Zero size means
   invalid. Call `init(r,n,mode,quantum)` with a positive stream byte quantum.
   Modes 0, 1 and 2 select automatic, required io_uring and required epoll.
   `plan(r,n,mode,quantum,budget)` additionally limits SQ entries. The ring
@@ -46,7 +46,8 @@ fd even on a reported close error. Serialize all access except `wake`.
   probe failure. The selected mode and fallback errno are at offsets 176
   and 456. Ring-only requests return -EOPNOTSUPP on epoll.
 * Supply a unique nonzero token below 2^62 per live request. A slot has
-  a distinct monotonic kernel ID. Bit 63 tags cancellation acknowledgements
+  a distinct kernel ID, whose low 21 bits address the slot and whose rest
+  is a generation. Bit 63 tags cancellation acknowledgements
   and bit 62 tags inbound ring messages. Slot exhaustion returns -EAGAIN.
   Calls to `turn(r,out,limit,block)` process one batch and return a count up
   to a positive limit. Use block 0 for polling and 1 to wait. Loop on zero
@@ -116,7 +117,7 @@ ring fd at 120, under the driver's exclusive control.
 
 | Area | Source and scope |
 | --- | --- |
-| Driver | [Turns and completion accounting](native/driver.hirsel) cover terminal, multishot and notification CQEs. The driver scans a bounded slot array for IDs and epoll fanout. Scheduler slot publication, descriptor handoff and runtime diagnostics remain. |
+| Driver | [Turns and completion accounting](native/driver.hirsel) cover terminal, multishot and notification CQEs. IDs address slots directly, and tokens and descriptors are hashed. Scheduler slot publication, descriptor handoff and runtime diagnostics remain. |
 | Readiness | The [selector](native/selector.hirsel) sizes the backend and dispatches bounded batches. Each epoll registration carries the ID of a live waiter, so events left from an earlier use of a descriptor number are ignored. [Timers](native/timers.hirsel) use the host epoll API. Configuration binding and PTY ownership remain with callers. |
 | Shared sockets | [Waiter policy](shared.hirsel) and [native queues](native/shared.hirsel) coalesce readiness, defer removal during borrows and track credit. Cross-place group routing and scheduler migration remain. |
 | TCP | [Socket operations](native/socket.hirsel), [control messages](native/control.hirsel) and [TCP info](tcp_info.hirsel) cover connection setup, readiness sends, cancellation, metadata and normalization. Buffer tuning, socket handover and per-send timestamp selection remain. |

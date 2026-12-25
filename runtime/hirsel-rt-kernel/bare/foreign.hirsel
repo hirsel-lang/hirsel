@@ -43,32 +43,118 @@ pub fn hirsel_core_foreign_stack(thunk: fn(u64) -> u64, args: u64, tag: u8) -> u
     rt.load64(job + 24)
 }
 
+// A root's foreign calls that wait run on at most four helper threads, in
+// order. After the thread pool words come the idle helpers, the queued jobs,
+// the queue's head and tail and the thread ids. A job is queued at 0, done at
+// 1, cancelled at 2 and running at 3, all under the pool's lock.
 @private_kernel
-fn foreign_helper(job: u64) -> u64 noalloc {
-    let cancel = rt.load64(job + 40)
-    if cancel != 0 && rt.atomic_load8(cancel, Acquire) != 0 {
-        rt.atomic_store64(job + 32, 2, Release)
-    } else {
-        invoke_foreign(job)
-        rt.atomic_store64(job + 32, 1, Release)
+fn foreign_pool(root: u64) -> u64 noalloc { root + 664 }
+
+@private_kernel
+fn foreign_helper(pool: u64) -> u64 noalloc {
+    let mut live = true
+    lock(pool)
+    while live {
+        let job = rt.load64(pool + 48)
+        if job != 0 {
+            unlink_job(pool, job)
+            rt.store64(job + 32, 3)
+            unlock(pool)
+            let cancelled = job_cancelled(job)
+            if !cancelled { invoke_foreign(job) }
+            lock(pool)
+            rt.store64(job + 32, if cancelled { 2 } else { 1 })
+            wake(rt.load64(job + 48))
+        } else if rt.load64(pool + 16) != 0 {
+            live = false
+        } else {
+            let ticket = rt.atomic_load32(pool + 8, Acquire)
+            rt.store64(pool + 32, rt.load64(pool + 32) + 1)
+            unlock(pool)
+            park_worker(pool + 8, ticket)
+            lock(pool)
+            rt.store64(pool + 32, rt.load64(pool + 32) - 1)
+        }
     }
+    unlock(pool)
     0
 }
 
 @private_kernel
+fn job_cancelled(job: u64) -> bool noalloc {
+    let cancel = rt.load64(job + 40)
+    cancel != 0 && rt.atomic_load8(cancel, Acquire) != 0
+}
+
+@private_kernel
+fn unlink_job(pool: u64, job: u64) noalloc {
+    let mut prev = 0
+    let mut at = rt.load64(pool + 48)
+    while at != job {
+        prev = at
+        at = rt.load64(at + 56)
+    }
+    let next = rt.load64(job + 56)
+    if prev == 0 { rt.store64(pool + 48, next) } else { rt.store64(prev + 56, next) }
+    if next == 0 { rt.store64(pool + 56, prev) }
+    rt.store64(pool + 40, rt.load64(pool + 40) - 1)
+}
+
+@private_kernel
+fn submit_job(ctx: u64, pool: u64, job: u64) noalloc {
+    lock(pool)
+    let tail = rt.load64(pool + 56)
+    rt.store64(job + 56, 0)
+    if tail == 0 { rt.store64(pool + 48, job) } else { rt.store64(tail + 56, job) }
+    rt.store64(pool + 56, job)
+    let jobs = rt.load64(pool + 40) + 1
+    rt.store64(pool + 40, jobs)
+    let count = rt.load64(pool + 24)
+    let grow = jobs > rt.load64(pool + 32) && count < 4
+    if grow {
+        let rc = c.pthread_create(pool + 64 + 8 * count, 0, foreign_helper, pool)
+        if rc != 0i32 { stop_unstarted(rt.load64(ctx + 160), 0, rt.u64(rc)) }
+        rt.store64(pool + 24, count + 1)
+    } else { let old = rt.atomic_fetch_add32(pool + 8, 1, Release) }
+    unlock(pool)
+    if !grow { wake_one(pool + 8) }
+}
+
+@private_kernel
+fn finish_helpers(pool: u64) noalloc {
+    let count = rt.load64(pool + 24)
+    if count != 0 { close_threads(pool) }
+    let mut i = 0
+    while i < count {
+        if c.pthread_join(rt.load64(pool + 64 + 8 * i), 0) != 0i32 { stop(102) }
+        i = i + 1
+    }
+}
+
+@private_kernel
 fn wait_foreign(ctx: u64, thunk: fn(u64) -> u64, args: u64, tag: u8, out: u64, site: u64, shield: bool) -> u8 noalloc {
-    let job = rt.stack_alloc(56, 8)
+    let pool = foreign_pool(rt.load64(ctx + 344))
+    let job = rt.stack_alloc(64, 8)
     let mut op = rt.borrow_mut(Thunk, job)
     op.invoke = thunk
     rt.store64(job + 8, args)
     rt.store64(job + 16, rt.u64(tag))
     rt.store64(job + 32, 0)
     rt.store64(job + 40, if shield || rt.load64(ctx + 184) != 0 { 0 } else { ctx + 176 })
-    let rc = c.pthread_create(job + 48, 0, foreign_helper, job)
-    if rc != 0i32 { stop_unstarted(rt.load64(ctx + 160), 0, rt.u64(rc)) }
-    // An idle root blocks in pthread_join. A child must yield to its scheduler.
-    while rt.atomic_load64(job + 32, Acquire) == 0 && !idle_root(ctx) { turn(ctx) }
-    if c.pthread_join(rt.load64(job + 48), 0) != 0i32 { stop(102) }
+    rt.store64(job + 48, ctx)
+    submit_job(ctx, pool, job)
+    lock(pool)
+    while rt.load64(job + 32) == 0 || rt.load64(job + 32) == 3 {
+        if rt.load64(job + 32) == 0 && job_cancelled(job) {
+            unlink_job(pool, job)
+            rt.store64(job + 32, 2)
+        } else {
+            unlock(pool)
+            if parks(ctx) { park(ctx) } else { turn(ctx) }
+            lock(pool)
+        }
+    }
+    unlock(pool)
     if rt.load64(job + 32) == 2 { hirsel_core_check_cancel(ctx, site) } else {
         rt.store64(out, rt.load64(job + 24))
         0u8

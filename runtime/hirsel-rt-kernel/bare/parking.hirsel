@@ -1,0 +1,176 @@
+// A context parks on its permit: 0, 1 once woken, or 2 while parked. Its
+// owner is the root or unit whose thread runs it. A wake moves the parked task
+// to the owner's inbox. Only the owner's thread touches the owner's queue.
+@private_kernel
+fn parks(ctx: u64) -> bool noalloc {
+    rt.load64(ctx + 472) == 0 && scheduled_slot(ctx) == 0
+}
+
+// A park can return early, so every caller checks its condition again.
+@private_kernel
+fn park(ctx: u64) noalloc {
+    flush_steps(ctx)
+    if rt.atomic_cas64(ctx + 592, 0, 2, AcqRel) == 0 {
+        let t = rt.load64(ctx + 232)
+        if t != 0 {
+            rt.store64(t + 24, 2)
+            rt.switch_stack(t, rt.load64(queue(ctx) + 16))
+        }
+        while t == 0 && rt.atomic_load64(ctx + 592, Acquire) == 2 {
+            if queued(ctx) {
+                run_one(queue(ctx))
+            } else {
+                sleep_root(ctx)
+            }
+        }
+    }
+    let used = rt.atomic_exchange64(ctx + 592, 0, AcqRel)
+    draw_steps(ctx)
+    hirsel_core_refunds_drain(ctx)
+}
+
+// The caller keeps ctx alive. The owner is only safe to touch until its lock
+// is released, unless it was asleep and this wake publishes it.
+@private_kernel
+fn wake(ctx: u64) noalloc {
+    if rt.atomic_exchange64(ctx + 592, 1, AcqRel) == 2 {
+        let owner = rt.load64(ctx + 648)
+        let root = rt.load64(owner + 344) == owner
+        let t = rt.load64(ctx + 232)
+        lock(owner + 600)
+        if t != 0 {
+            let tail = rt.load64(owner + 616)
+            rt.store64(t + 8, 0)
+            if tail == 0 {
+                rt.atomic_store64(owner + 608, t, Release)
+            } else {
+                rt.store64(tail + 8, t)
+            }
+            rt.store64(owner + 616, t)
+        }
+        let asleep = rt.load64(owner + 624) != 0
+        rt.store64(owner + 624, 0)
+        if asleep && root {
+            let old = rt.atomic_fetch_add32(owner + 296, 1, Release)
+        }
+        unlock(owner + 600)
+        if asleep && root {
+            wake_one(owner + 296)
+        }
+        if asleep && !root {
+            publish_unit(rt.load64(owner + 248), rt.load64(owner + 264), rt.load64(owner + 232))
+        }
+    }
+}
+
+@private_kernel
+fn collect(owner: u64, q: u64) -> bool noalloc {
+    if rt.atomic_load64(owner + 608, Acquire) != 0 {
+        lock(owner + 600)
+        let first = rt.load64(owner + 608)
+        let last = rt.load64(owner + 616)
+        rt.store64(owner + 608, 0)
+        rt.store64(owner + 616, 0)
+        unlock(owner + 600)
+        let tail = rt.load64(q + 8)
+        if tail == 0 {
+            rt.store64(q, first)
+        } else {
+            rt.store64(tail + 8, first)
+        }
+        rt.store64(q + 8, last)
+        rt.store64(owner + 760, rt.load64(owner + 760) + 1)
+    }
+    rt.load64(q) != 0
+}
+
+@private_kernel
+fn queued(root: u64) -> bool noalloc {
+    let next = expire(root + 632)
+    collect(root, queue(root))
+}
+
+// Marks an owner with an empty inbox asleep. A later wake sees the mark.
+@private_kernel
+fn doze(owner: u64) -> bool noalloc {
+    lock(owner + 600)
+    let empty = rt.load64(owner + 608) == 0
+    if empty {
+        rt.store64(owner + 624, 1)
+    }
+    unlock(owner + 600)
+    empty
+}
+
+@private_kernel
+fn sleep_root(root: u64) noalloc {
+    let next = expire(root + 632)
+    let ticket = rt.atomic_load32(root + 296, Acquire)
+    if doze(root) {
+        if rt.atomic_load64(root + 592, Acquire) == 2 {
+            park_until(root + 296, ticket, next)
+        }
+        rt.atomic_store64(root + 624, 0, Release)
+    }
+}
+
+@private_kernel
+fn park_until(p: u64, ticket: u64, deadline: u64) noalloc {
+    if deadline == 0xffffffffffffffff {
+        park_worker(p, ticket)
+    } else {
+        let time = now()
+        if time < deadline {
+            park_timed(p, ticket, deadline - time)
+        }
+    }
+}
+
+// Timers are a lock and a list of waits by deadline. A wait holds its link,
+// deadline and context. A root keeps its own, and units use their pool's.
+@private_kernel
+fn timers_of(ctx: u64) -> u64 noalloc {
+    let owner = rt.load64(ctx + 648)
+    if rt.load64(owner + 344) == owner {
+        owner + 632
+    } else {
+        rt.load64(owner + 248) + 32
+    }
+}
+
+@private_kernel
+fn arm_wait(ctx: u64, wait: u64, at: u64) noalloc {
+    let timers = timers_of(ctx)
+    rt.store64(wait + 16, ctx)
+    arm(timers, timers + 8, wait, at)
+    let owner = rt.load64(ctx + 648)
+    if rt.load64(owner + 344) != owner && rt.load64(timers + 8) == wait {
+        rouse_worker(rt.load64(owner + 248))
+    }
+}
+
+@private_kernel
+fn disarm_wait(ctx: u64, wait: u64) noalloc {
+    let timers = timers_of(ctx)
+    retire(timers, timers + 8, wait)
+}
+
+@private_kernel
+fn expire(timers: u64) -> u64 noalloc {
+    let mut next = 0xffffffffffffffff
+    if rt.atomic_load64(timers + 8, Acquire) != 0 {
+        let time = now()
+        lock(timers)
+        let mut wait = rt.load64(timers + 8)
+        while wait != 0 && rt.load64(wait + 8) <= time {
+            rt.store64(timers + 8, rt.load64(wait))
+            wake(rt.load64(wait + 16))
+            wait = rt.load64(timers + 8)
+        }
+        if wait != 0 {
+            next = rt.load64(wait + 8)
+        }
+        unlock(timers)
+    }
+    next
+}
