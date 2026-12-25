@@ -1,0 +1,211 @@
+@private_kernel
+fn binding_head(root: u64) -> u64 noalloc {
+    root + rt.offset_of(DirectContext, binding_head)
+}
+
+@private_kernel
+pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
+    if rt.linux_arm64() == 1 {
+        hirsel_core_init_isa()
+    }
+    let ctx = new_context(amount)
+    begin_observation(ctx, true)
+    ctx
+}
+
+@private_kernel
+fn init_context(ctx: u64, owner: u64, root: u64, amount: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.root = root
+    let payer = funded_from(owner, ctx, amount, 0)
+    cx.payer = payer
+    cx.unit_root = ctx
+    cx.root_payer = payer
+    cx.scratch = ctx + rt.offset_of(DirectContext, fast_scratch)
+    cx.step_window = 65536
+}
+
+@private_kernel
+fn new_context(amount: u64) -> u64 noalloc {
+    let ctx = pages(root_size())
+    init_context(ctx, 0, ctx, amount)
+    default_foreign(ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let tag = rt.tls_get()
+    cx.stack_reserve = if (tag & 1) != 0 {
+        tag - 1
+    } else {
+        16777216
+    }
+    let got = entropy(ctx + rt.offset_of(DirectContext, entropy))
+    if got != 16 {
+        stop(102)
+    }
+    let mut i = rt.offset_of(DirectContext, map_hash_key)
+    while i <= rt.offset_of(DirectContext, map_strong_key) {
+        let key = rt.stack_alloc(16, 8)
+        let n = entropy(key)
+        if n != 16 {
+            stop(102)
+        }
+        rt.store64(ctx + i, rt.load64(key) ^ 0x736f6d6570736575)
+        rt.store64(ctx + i + 8, rt.load64(key + 8) ^ 0x646f72616e646f6d)
+        rt.store64(ctx + i + 16, rt.load64(key) ^ 0x6c7967656e657261)
+        rt.store64(ctx + i + 24, rt.load64(key + 8) ^ 0x7465646279746573)
+        i = i + 32
+    }
+    ctx
+}
+
+@private_kernel
+pub fn hirsel_core_task_bind(ctx: u64) noalloc {
+    rt.tls_set(ctx)
+}
+
+@private_kernel
+pub fn hirsel_core_context_free(ctx: u64) noalloc {
+    free_context(ctx, false)
+}
+
+// `exits` means the process ends as soon as this root's run returns, so its stack, cached
+// pages, slabs and account go with the process, and only an attached observer can still
+// read its memory report. Secret blocks were wiped when freed. Only the generator state
+// still needs a wipe.
+@private_kernel
+fn free_context(ctx: u64, exits: bool) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    if cx.shared_sets != 0 {
+        let closed = c.hirsel_core_shared_poll(ctx, 2)
+    }
+    if cx.root == ctx {
+        withdraw_scope(ctx, 0)
+    }
+    retire_readers(ctx)
+    finish_instances(ctx)
+    if cx.root == ctx {
+        finish_foreign(ctx)
+    }
+    flush_steps(ctx)
+    release_account(cx.step_account)
+    hirsel_core_glue_cut(ctx, 0)
+    if cx.frame_record != 0 {
+        discard(cx.frame_record)
+    }
+    if cx.root == ctx {
+        // An idle worker's deadlock check reads the poller, and the poll thread
+        // wakes units through the pool. Join the workers before freeing the
+        // poller, and free the pool only after the poll thread has ended.
+        let pool = if cx.owns_pool != 0 {
+            cx.pool
+        } else {
+            0
+        }
+        if pool != 0 {
+            stop_workers(pool, rt.load64(pool + rt.offset_of(Pool, count)))
+        }
+        let poller = rt.atomic_load64(poll_location(ctx), Acquire)
+        if poller != 0 {
+            poll_destroy(poller)
+        }
+        if pool != 0 {
+            free_pool(pool, rt.load64(pool + rt.offset_of(Pool, count)))
+        }
+        drop_adopted_bindings(ctx)
+        drop_providers(ctx)
+        drop_net_scopes(ctx)
+    }
+    if rt.tls_get() == ctx {
+        rt.tls_set(0)
+    }
+    hirsel_core_causes_drop(cx.causes)
+    if !exits && cx.unit_root == ctx {
+        close_slabs(ctx)
+    }
+    if cx.root == ctx {
+        let p = cx.payer
+        hirsel_core_refund(p, cx.start_charge)
+        // @memory memory_end(ctx)
+        if !exits || cx.block_observer != 0 {
+            save_report(ctx)
+        }
+        if cx.test_run != 0 {
+            hirsel_core_refunds_drain(ctx)
+            rt.store64(
+                cx.test_run + rt.offset_of(TestRun, available),
+                rt.borrow(DirectPayer, p).room,
+            )
+        }
+        if exits {
+            rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
+        } else {
+            settle(p, 0, true)
+            drain_mappings(ctx)
+            unmap(ctx, root_size())
+        }
+    } else {
+        rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
+        recycle_slot(
+            rt.borrow(BlockHeader, ctx - bytes[BlockHeader]).base,
+            ctx - bytes[BlockHeader],
+        )
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
+    // @memory if memory_plain_entry(ctx) { Allocation(ptr: ctx, requested: 0, available: 0) } else {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let r = debit(cx.payer, 288, false)
+    if r.ptr != 0 {
+        cx.start_charge = 288
+    }
+    if r.ptr == 0 {
+        r
+    } else {
+        Allocation(ptr: ctx, requested: 0, available: 0)
+    }
+    // @memory }
+}
+
+@private_kernel
+pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let payer = take_charge(ctx, n)
+    let r = if payer != 0 {
+        Allocation(ptr: payer, requested: 0, available: 0)
+    } else {
+        debit_kind(cx.payer, n, false, 2)
+    }
+    if r.ptr != 0 {
+        cx.payer = funded(ctx, n, r.ptr)
+        // @memory memory_limit(cx.payer, n, 269)
+        cx.limit_depth = cx.limit_depth + 1
+    }
+    if r.ptr == 0 {
+        r
+    } else {
+        Allocation(ptr: ctx, requested: 0, available: 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
+    if (rt.borrow(DirectPayer, p).provider_cells | cx.owned_cells) != 0 {
+        withdraw_scope(ctx, p)
+    }
+    // @memory memory_limit(p, rt.borrow(DirectPayer, p).room, 270)
+    let parent = rt.borrow(DirectPayer, p).parent
+    cx.payer = parent
+    cx.limit_depth = cx.limit_depth - 1
+    if rt.borrow(DirectPayer, p).outstanding == 0 {
+        // Without an open charge no other task knows the slot, so it needs no lock.
+        let room = rt.borrow(DirectPayer, p).room
+        rt.store64(p + rt.offset_of(DirectPayer, unit), 2)
+        recycle_slot(rt.borrow(DirectPayer, p).slab, p - bytes[BlockHeader])
+        hirsel_core_refund(parent, room)
+    } else {
+        settle(p, 0, true)
+    }
+}

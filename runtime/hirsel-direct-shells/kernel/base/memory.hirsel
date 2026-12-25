@@ -20,845 +20,8 @@ pub fn hirsel_core_null_walk() noalloc {
 }
 
 @private_kernel
-fn lock(p: u64) noalloc {
-    if rt.atomic_cas64(p, 0, 1, Acquire) != 0 {
-        let mut spins = 0
-        let mut held = false
-        while !held && spins < 32 && rt.atomic_load64(p, Relaxed) != 2 {
-            rt.spin_hint()
-            held = rt.atomic_load64(p, Relaxed) == 0 && rt.atomic_cas64(p, 0, 1, Acquire) == 0
-            spins = spins + 1
-        }
-        if !held {
-            while rt.atomic_exchange64(p, 2, Acquire) != 0 {
-                park_worker(p, 2)
-            }
-        }
-    }
-}
-
-@private_kernel
-fn spin_lock(p: u64) noalloc {
-    if rt.atomic_cas64(p, 0, 1, Acquire) != 0 {
-        spin_lock_slow(p)
-    }
-}
-
-@private_kernel
-fn spin_lock_slow(p: u64) noalloc {
-    let mut held = false
-    while !held {
-        let mut spins = 0
-        while spins < 64 && rt.atomic_load64(p, Relaxed) != 0 {
-            rt.spin_hint()
-            spins = spins + 1
-        }
-        if spins == 64 {
-            yield_worker()
-        }
-        held = rt.atomic_cas64(p, 0, 1, Acquire) == 0
-    }
-}
-
-@private_kernel
-fn spin_unlock(p: u64) noalloc {
-    rt.atomic_store64(p, 0, Release)
-}
-
-@private_kernel
-fn unlock(p: u64) noalloc {
-    if rt.atomic_exchange64(p, 0, AcqRel) == 2 {
-        wake_one(p)
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_mutex_lock(p: u64) noalloc {
-    lock(p)
-}
-
-@private_kernel
-pub fn hirsel_core_mutex_unlock(p: u64) noalloc {
-    unlock(p)
-}
-
-@private_kernel
 fn aligned(p: u64, a: u64) -> u64 noalloc {
     (p + a - 1) & (0 - a)
-}
-
-// A root retains at most 16 mappings at 4/8/32/64/128 KiB, 1280 mappings
-// at 16 KiB (slab class, 20 MiB max), at most 4 mappings at each large
-// class (256 KiB to 2 MiB plus one page so exact power-of-two payloads fit
-// without doubling size or aliasing on 2 MiB cache-set boundaries), plus
-// 1024 guarded stacks with their deeper pages discarded. Contained stacks and
-// linear memories follow, at most 16 each. Every live unit pins a slab, and a
-// stack once it runs, so those two classes are lists through a word of each
-// mapping, headed by the first slot. So are the C stacks of host-stack calls,
-// of which each thread uses one at a time. The slab class allows a quarter more
-// for the blocks 1024 units share. Its next two slots bound the unused part of
-// the last slab batch.
-type PageBin {
-    mutex: u64,
-    count: u64,
-    scrub: u64,
-    slots: Inline[u64, 16],
-    padding: Inline[u64, 5]
-}
-
-// The run-wide counters of the root context, past the end of a child context.
-type RootCounters {
-    watched: u64,
-    generation: u64,
-    padding: Inline[u64, 6],
-    tasks: u64,
-    task_padding: Inline[u64, 7],
-    idle: u64,
-    idle_padding: Inline[u64, 7]
-}
-
-@private_kernel
-fn root_counters(root: u64) -> u64 noalloc {
-    aligned(root + bytes[DirectContext], 64)
-}
-
-@private_kernel
-fn page_bin(root: u64, index: u64) -> u64 noalloc {
-    root_counters(root) + bytes[RootCounters] + index * bytes[PageBin]
-}
-
-@private_kernel
-fn page_bin_limit(index: u64) -> u64 noalloc {
-    if index == 2 {
-        1280
-    } else if index == 10 || index == 13 {
-        1024
-    } else if index <= 5 || index > 10 {
-        16
-    } else {
-        4
-    }
-}
-
-@private_kernel
-fn call_stack_size() -> u64 noalloc {
-    8388608 + 2 * guard_size()
-}
-
-// A stack links through its top word. The guard is at its bottom.
-@private_kernel
-fn mapping_link(root: u64, index: u64, p: u64) -> u64 noalloc {
-    if index == 10 {
-        p + stack_guard() + rt.borrow(DirectContext, root).stack_reserve - 8
-    } else if index == 13 {
-        p + call_stack_size() - 8
-    } else {
-        p
-    }
-}
-
-@private_kernel
-fn linked_bin(index: u64) -> bool noalloc {
-    index == 2 || index == 10 || index == 13
-}
-
-@private_kernel
-fn page_bin_size(index: u64) -> u64 noalloc {
-    let base = 4096 << index
-    if index <= 5 {
-        base
-    } else {
-        base + guard_size()
-    }
-}
-
-@private_kernel
-fn page_class(n: u64) -> u64 noalloc {
-    let mut i = 0
-    while page_bin_size(i) < n {
-        i = i + 1
-    }
-    i
-}
-
-@private_kernel
-fn take_mapping(root: u64, index: u64) -> u64 noalloc {
-    let bin = page_bin(root, index)
-    lock(bin)
-    let p = take_locked(root, index, bin)
-    unlock(bin)
-    p
-}
-
-@private_kernel
-fn take_locked(root: u64, index: u64, bin: u64) -> u64 noalloc {
-    let count = rt.load64(bin + 8)
-    let mut p = 0
-    if count != 0 {
-        rt.store64(bin + 8, count - 1)
-        let slots = bin + rt.offset_of(PageBin, slots)
-        if linked_bin(index) {
-            p = rt.load64(slots)
-            let link = mapping_link(root, index, p)
-            rt.store64(slots, rt.load64(link))
-            rt.store64(link, 0)
-        } else {
-            p = rt.load64(slots + (count - 1) * 8)
-        }
-    }
-    p
-}
-
-@private_kernel
-fn keep_locked(root: u64, index: u64, bin: u64, p: u64) -> bool noalloc {
-    let limit = page_bin_limit(index)
-    let count = rt.load64(bin + 8)
-    let total = if index == 10 {
-        count + rt.load64(bin + rt.offset_of(PageBin, slots) + 24)
-    } else {
-        count
-    }
-    if total < limit {
-        let slots = bin + rt.offset_of(PageBin, slots)
-        if linked_bin(index) {
-            rt.store64(mapping_link(root, index, p), rt.load64(slots))
-            rt.store64(slots, p)
-        } else {
-            rt.store64(slots + count * 8, p)
-        }
-        rt.store64(bin + 8, count + 1)
-    }
-    total < limit
-}
-
-@private_kernel
-fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
-    let bin = page_bin(root, index)
-    lock(bin)
-    let kept = keep_locked(root, index, bin, p)
-    unlock(bin)
-    kept
-}
-
-@private_kernel
-fn mapping_size(root: u64, index: u64) -> u64 noalloc {
-    if index == 10 {
-        rt.borrow(DirectContext, root).stack_reserve + stack_guard()
-    } else if index == 11 {
-        guest_stack_size()
-    } else if index == 12 {
-        memory_span()
-    } else if index == 13 {
-        call_stack_size()
-    } else {
-        page_bin_size(index)
-    }
-}
-
-@private_kernel
-fn drain_mappings(root: u64) noalloc {
-    let mut i = 0
-    while i <= 13 {
-        let n = mapping_size(root, i)
-        let mut p = take_mapping(root, i)
-        while p != 0 {
-            unmap(p, n)
-            p = take_mapping(root, i)
-        }
-        i = i + 1
-    }
-    let sbin = page_bin(root, 10)
-    let sslots = sbin + rt.offset_of(PageBin, slots)
-    let mut dirty = rt.load64(sslots + 16)
-    rt.store64(sslots + 16, 0)
-    rt.store64(sslots + 24, 0)
-    let sn = mapping_size(root, 10)
-    while dirty != 0 {
-        let next = rt.load64(mapping_link(root, 10, dirty))
-        unmap(dirty, sn)
-        dirty = next
-    }
-    let batch = page_bin(root, 2) + rt.offset_of(PageBin, slots) + 8
-    let next = rt.load64(batch)
-    let end = rt.load64(batch + 8)
-    if next != end {
-        unmap(next, end - next)
-    }
-}
-
-// A final refund or remote drop may outlive its originating run. Only
-// the currently bound task can give us a live cache on those paths.
-@private_kernel
-fn bound_root() -> u64 noalloc {
-    let ctx = rt.tls_get()
-    if ctx == 0 || (ctx & 1) != 0 {
-        0
-    } else {
-        rt.borrow(DirectContext, ctx).root
-    }
-}
-
-@private_kernel
-fn bound_unit() -> u64 noalloc {
-    let ctx = rt.tls_get()
-    if ctx == 0 || (ctx & 1) != 0 {
-        0
-    } else {
-        rt.borrow(DirectContext, ctx).unit_root
-    }
-}
-
-@private_kernel
-fn slab_owner(ctx: u64) -> u64 noalloc {
-    rt.borrow(DirectContext, ctx).unit_root
-}
-
-@private_kernel
-fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
-    if n > page_bin_size(9) {
-        pages(n)
-    } else {
-        let i = page_class(n)
-        let p = if root == 0 {
-            0
-        } else {
-            take_mapping(root, i)
-        }
-        if p == 0 {
-            pages(page_bin_size(i))
-        } else {
-            rt.zero(p, n)
-            p
-        }
-    }
-}
-
-// The address space that acquire_pages maps for n bytes.
-@private_kernel
-fn page_extent(n: u64) -> u64 noalloc {
-    aligned(
-        if n > 2097152 {
-            n
-        } else {
-            page_bin_size(page_class(n))
-        },
-        guard_size(),
-    )
-}
-
-@private_kernel
-fn release_pages(p: u64, n: u64) noalloc {
-    if n > page_bin_size(9) {
-        unmap(p, n)
-    } else {
-        let root = bound_root()
-        let i = page_class(n)
-        if root == 0 || !keep_mapping(root, i, p) {
-            unmap(p, page_bin_size(i))
-        }
-    }
-}
-
-// Linux keeps 1 MiB clear below every growable stack, and its search for a
-// smaller mapping tries each of those gaps in turn. Map slabs 1.25 MiB at a
-// time so the search passes over them. Slabs are still unmapped singly.
-@private_kernel
-fn map_slab(root: u64, obs: u64) -> u64 noalloc {
-    let bin = page_bin(root, 2)
-    let batch = bin + rt.offset_of(PageBin, slots) + 8
-    lock(bin)
-    let mut p = take_locked(root, 2, bin)
-    if p != 0 {
-        unlock(bin)
-        if obs != 0 {
-            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_reuses), 1)
-        }
-        rt.zero(p, 128)
-    } else if rt.load64(batch) != rt.load64(batch + 8) {
-        p = rt.load64(batch)
-        rt.store64(batch, p + 16384)
-        unlock(bin)
-    } else {
-        unlock(bin)
-        if obs != 0 {
-            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_batch_maps), 1)
-        }
-        p = pages(1310720)
-        lock(bin)
-        let spare = rt.load64(batch) != rt.load64(batch + 8)
-        if !spare {
-            rt.store64(batch, p + 16384)
-            rt.store64(batch + 8, p + 1310720)
-        }
-        unlock(bin)
-        if spare {
-            unmap(p + 16384, 1310720 - 16384)
-        }
-    }
-    p
-}
-
-// One active 16 KiB slab per payload class (96, 224, 256, 512, 1056, 2272,
-// 4128). The three largest leave room for a full block header. At most
-// 112 KiB of warm storage per context, apart from full slabs. A context
-// maps a slab only when fewer than an eighth of the slots of each full slab
-// in that class have returned. The five heads over 224 follow the idle task.
-// A context opens the 96 class only once its 224 slab is full, so a short
-// task pins one slab.
-@private_kernel
-fn slab_heads(ctx: u64) -> u64 noalloc {
-    ctx + rt.offset_of(DirectContext, wide_slabs)
-}
-
-// Guards the rings of full slabs and their visits. A thread that returns a slot
-// may take it only while the owner waits for that visit.
-@private_kernel
-fn slab_lock(ctx: u64) -> u64 noalloc {
-    ctx + rt.offset_of(DirectContext, slab_lock)
-}
-
-// The head for a payload over 224 bytes, in the order of wide_stride.
-@private_kernel
-fn wide_head(ctx: u64, n: u64) -> u64 noalloc {
-    slab_heads(ctx)
-        + (
-            if n <= 256 {
-                0
-            } else if n <= 512 {
-                8
-            } else if n <= 1056 {
-                16
-            } else if n <= 2272 {
-                24
-            } else {
-                32
-            }
-        )
-}
-
-// The head for a payload of at most 224 bytes.
-@private_kernel
-fn small_head(ctx: u64, n: u64) -> u64 noalloc {
-    if n <= 96 && rt.borrow(DirectContext, ctx).tiny_slab != 0 {
-        ctx + rt.offset_of(DirectContext, tiny_slab)
-    } else {
-        ctx + rt.offset_of(DirectContext, slab)
-    }
-}
-
-// Nonzero while no test run, fault injection, observer or allocation trace needs to see
-// this context's blocks. The slow path sets it. Whoever installs a watcher clears it.
-@private_kernel
-fn plain(ctx: u64) -> bool noalloc {
-    rt.borrow(DirectContext, ctx).plain_blocks != 0
-}
-
-@private_kernel
-fn watch_blocks(ctx: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    cx.plain_blocks = 0
-}
-
-// The slab class for a payload over 224 bytes.
-@private_kernel
-fn wide_stride(n: u64) -> u64 noalloc {
-    if n <= 256 {
-        288
-    } else if n <= 512 {
-        544
-    } else if n <= 1056 {
-        1088
-    } else if n <= 2272 {
-        2304
-    } else {
-        4160
-    }
-}
-
-@private_kernel
-fn observed_size(s: u64, slot: u64) -> u64 noalloc {
-    let shift = if rt.load64(s + 56) == 128 {
-        7
-    } else {
-        8
-    }
-    s + 128 + (((slot - s) >> shift) << 1)
-}
-
-// The first 64 bytes hold the owner's pins on fresh slots, local list, cursor,
-// observation, owner and stride. The next 64 hold the ring's next and
-// previous slabs, the head and visits under slab_lock, then the remote inbox and pins. The next 128 hold
-// one observed size per 256-byte interval, as starts are at least 256 apart. The
-// 128-byte stride takes 256 bytes, one size per 128-byte interval. The six bits
-// above a size number the interval between memory points that allocated it. Slots
-// are cleared as they are handed out, so a reused slab clears only its header
-// here. It leaves the other pages alone, as an idle task may never use them.
-@private_kernel
-fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
-    let root = cx.root
-    let obs = cx.block_observer
-    let s = map_slab(root, obs)
-    // Reserve the owner's pin and enough for any class (at most 125 slots).
-    rt.store64(s + 104, 128)
-    rt.store64(s + 8, 128)
-    rt.store64(
-        s + 24,
-        if stride == 128 {
-            384
-        } else {
-            256
-        },
-    )
-    if obs != 0 {
-        retain_extent(obs, 16384)
-        observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_opens), 1)
-    }
-    rt.store64(s + 32, obs)
-    rt.atomic_store64(s + 40, ctx, Release)
-    rt.store64(s + 56, stride)
-    s
-}
-
-@private_kernel
-fn release_slab(s: u64, pins: u64) noalloc {
-    if rt.atomic_fetch_sub64(s + 104, pins, AcqRel) == pins {
-        let obs = rt.load64(s + 32)
-        let root = bound_root()
-        let kept = root != 0 && keep_mapping(root, 2, s)
-        if !kept {
-            unmap(s, 16384)
-        }
-        if obs != 0 {
-            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_closes), 1)
-            if !kept {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_unmaps), 1)
-            }
-            release_block(obs, 0, 0, 16384, 0)
-        }
-    }
-}
-
-// An inbox counts its slots in the top seven bits, names the newest below them, and
-// has bit 1 set while its slab is full and off its head. A closed inbox is 1.
-@private_kernel
-fn inbox_first(inbox: u64) -> u64 noalloc {
-    inbox & 0x1ffffffffffffe0
-}
-
-// The returned slots at which a full slab with this many slots is reused.
-@private_kernel
-fn reuse_point(slots: u64) -> u64 noalloc {
-    (slots + 7) >> 3
-}
-
-// Each remote drop owns a pin until it publishes its slot. It dereferences the
-// owner only on a visit. A closed inbox means the last outstanding pin reclaims
-// the mapping.
-@private_kernel
-fn return_slot(s: u64, slot: u64) noalloc {
-    let mut inbox = rt.atomic_load64(s + 96, Acquire)
-    let mut published = false
-    let mut fresh = 0
-    while !published && inbox != 1 {
-        let first = inbox_first(inbox)
-        // Read `s + 8` only after bit 1 (`inbox & 2`) proves `s` is full and
-        // `s + 8` is immutable, and before CAS publishes our pin away.
-        if (inbox & 2) != 0 {
-            fresh = rt.load64(s + 8)
-        }
-        rt.store64(slot, first)
-        let prior = rt.atomic_cas64(s + 96, inbox, inbox - first + slot + 0x200000000000000, AcqRel)
-        published = prior == inbox
-        inbox = prior
-    }
-    if !published {
-        release_slab(s, 1)
-    } else if (inbox & 2) != 0 {
-        let returned = (inbox >> 57) + 1
-        let slots = 128 - fresh
-        if returned == slots || returned == reuse_point(slots) {
-            visit_slab(s)
-        }
-    }
-}
-
-// Two returns to a full slab visit its owner: the one that reaches the reuse point
-// and the last. Neither the slab nor its context goes away while a visit is due, so
-// the second to arrive releases an empty slab.
-@private_kernel
-fn visit_slab(s: u64) noalloc {
-    let guard = slab_lock(rt.load64(s + 40) - 2)
-    lock(guard)
-    let visits = rt.atomic_load32(s + 88, Acquire) + 1
-    rt.atomic_store32(s + 88, visits, Release)
-    let inbox = rt.atomic_load64(s + 96, Acquire)
-    let empty = (inbox >> 57) == 128 - rt.load64(s + 8)
-    let done = empty && visits == 2
-    if inbox == 1 {
-        wake_one(s + 88)
-    }
-    if done {
-        unlink_slab(s)
-    } else if !empty && inbox != 1 {
-        unlink_slab(s)
-        link_slab(rt.load64(rt.load64(s + 80)), s)
-    }
-    unlock(guard)
-    if done {
-        release_slab(s, 128)
-    }
-}
-
-@private_kernel
-fn link_slab(after: u64, s: u64) noalloc {
-    let next = rt.load64(after + 64)
-    rt.store64(s + 64, next)
-    rt.store64(s + 72, after)
-    rt.store64(next + 72, s)
-    rt.store64(after + 64, s)
-}
-
-@private_kernel
-fn unlink_slab(s: u64) noalloc {
-    let next = rt.load64(s + 64)
-    let previous = rt.load64(s + 72)
-    rt.store64(previous + 64, next)
-    rt.store64(next + 72, previous)
-}
-
-// Makes the slots returned to a full slab the owner's, unless all have returned
-// and its last visitor is about to release it.
-@private_kernel
-fn reopen_slab(ctx: u64, s: u64) -> bool noalloc {
-    let slots = 128 - rt.load64(s + 8)
-    let mut inbox = rt.atomic_load64(s + 96, Acquire)
-    let mut taken = false
-    while !taken && (inbox >> 57) != slots {
-        let prior = rt.atomic_cas64(s + 96, inbox, 0, AcqRel)
-        taken = prior == inbox
-        if !taken {
-            inbox = prior
-        }
-    }
-    if taken {
-        rt.store64(s + 16, inbox_first(inbox))
-        rt.atomic_store64(s + 40, ctx, Release)
-        rt.atomic_store32(s + 88, 0, Release)
-    }
-    taken
-}
-
-// Each head's active slab starts a ring of the class's full slabs, those past their
-// reuse point first. Advancing the head along the ring leaves the old slab last.
-// A slab that never gave way has no ring.
-@private_kernel
-fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
-    let guard = slab_lock(ctx)
-    lock(guard)
-    if rt.load64(s + 64) == 0 {
-        rt.store64(s + 64, s)
-        rt.store64(s + 72, s)
-    }
-    let mut active = rt.load64(s + 64)
-    let mut found = false
-    while !found && active != s && rt.atomic_load32(active + 88, Acquire) != 0 {
-        found = reopen_slab(ctx, active)
-        if !found {
-            active = rt.load64(active + 64)
-        }
-    }
-    if !found {
-        unlock(guard)
-        active = fresh_slab(ctx, rt.load64(s + 56))
-        lock(guard)
-        link_slab(s, active)
-    }
-    rt.store64(head, active)
-    rt.atomic_store64(s + 40, ctx + 2, Release)
-    rt.store64(s + 80, head)
-    let returned = rt.atomic_fetch_add64(s + 96, 2, AcqRel) >> 57
-    let slots = 128 - rt.load64(s + 8)
-    // Slots returned since the refill began came without a visit.
-    let visited = returned >= reuse_point(slots)
-    if visited {
-        rt.atomic_store32(s + 88, 1, Release)
-        unlink_slab(s)
-        if returned != slots {
-            link_slab(active, s)
-        }
-    }
-    unlock(guard)
-    if returned == slots {
-        release_slab(s, 128)
-    }
-}
-
-// Detach all returns in one exchange. Every listed slot holds one pin.
-// Closing seals the owner word to `2` (bit 1 set, matching neither any aligned
-// unit context nor an unbound thread's `0`) and seals the inbox before releasing
-// the owner's pins, so an in-flight publisher either joins this batch or spends
-// its pin independently, and no later unit reusing `unit_root`'s address can
-// take the local free path on this closed slab.
-@private_kernel
-fn collect_slots(s: u64, closing: bool) noalloc {
-    if closing {
-        if rt.load64(s + 64) != 0 {
-            close_ring(s)
-        }
-        rt.atomic_store64(s + 40, 2, Release)
-    }
-    let inbox = rt.atomic_exchange64(
-        s + 96,
-        if closing {
-            1
-        } else {
-            0
-        },
-        AcqRel,
-    )
-    if closing {
-        release_slab(s, rt.load64(s + 8) + (inbox >> 57) + listed(rt.load64(s + 16)))
-    } else {
-        rt.store64(s + 16, inbox_first(inbox))
-    }
-}
-
-@private_kernel
-fn listed(first: u64) -> u64 noalloc {
-    let mut slot = first
-    let mut n = 0
-    while slot != 0 {
-        n = n + 1
-        slot = rt.load64(slot)
-    }
-    n
-}
-
-// Every inbox closes before any slab goes, as a visit to an open slab moves it.
-// After all due visits finish, seal each closed slab's owner word to `2`.
-@private_kernel
-fn close_ring(active: u64) noalloc {
-    let guard = slab_lock(rt.load64(active + 40))
-    lock(guard)
-    let mut s = rt.load64(active + 64)
-    while s != active {
-        rt.store64(s + 16, rt.atomic_exchange64(s + 96, 1, AcqRel))
-        s = rt.load64(s + 64)
-    }
-    s = rt.load64(active + 64)
-    while s != active {
-        let returned = rt.load64(s + 16) >> 57
-        let slots = 128 - rt.load64(s + 8)
-        let due = if returned == slots {
-            2
-        } else if returned >= reuse_point(slots) {
-            1
-        } else {
-            0
-        }
-        while rt.atomic_load32(s + 88, Acquire) != due {
-            let visits = rt.atomic_load32(s + 88, Acquire)
-            unlock(guard)
-            park_worker(s + 88, visits)
-            lock(guard)
-        }
-        s = rt.load64(s + 64)
-    }
-    unlock(guard)
-    s = rt.load64(active + 64)
-    while s != active {
-        let next = rt.load64(s + 64)
-        rt.atomic_store64(s + 40, 2, Release)
-        release_slab(s, rt.load64(s + 8) + (rt.load64(s + 16) >> 57))
-        s = next
-    }
-}
-
-@private_kernel
-fn close_slabs(ctx: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let small = cx.slab
-    if small != 0 {
-        collect_slots(small, true)
-        cx.slab = 0
-    }
-    let tiny = cx.tiny_slab
-    if tiny != 0 {
-        collect_slots(tiny, true)
-        cx.tiny_slab = 0
-    }
-    let mut i = 0
-    while i < 5 {
-        let head = slab_heads(ctx) + i * 8
-        let s = rt.load64(head)
-        if s != 0 {
-            collect_slots(s, true)
-            rt.store64(head, 0)
-        }
-        i = i + 1
-    }
-}
-
-// The slot names its slab. The caller writes the rest of the header and clears
-// the payload.
-@private_kernel
-fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
-    let owner = slab_owner(ctx)
-    let head = if n <= 224 {
-        small_head(owner, n)
-    } else {
-        wide_head(owner, n)
-    }
-    let s = rt.load64(head)
-    if s == 0 {
-        refill_slot(owner, head, n)
-    } else {
-        let slot = rt.load64(s + 16)
-        if slot != 0 {
-            rt.store64(s + 16, rt.load64(slot))
-            rt.store64(slot, s)
-            slot
-        } else {
-            let offset = rt.load64(s + 24)
-            let next = offset + rt.load64(s + 56)
-            if next > 16384 {
-                refill_slot(owner, head, n)
-            } else {
-                rt.store64(s + 24, next)
-                rt.store64(s + 8, rt.load64(s + 8) - 1)
-                rt.store64(s + offset, s)
-                s + offset
-            }
-        }
-    }
-}
-
-// The active slab is missing, has returned slots or is full.
-@private_kernel
-fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
-    let s = rt.load64(head)
-    if s == 0 {
-        rt.store64(
-            head,
-            fresh_slab(
-                ctx,
-                if n <= 224 {
-                    256
-                } else {
-                    wide_stride(n)
-                },
-            ),
-        )
-    } else if rt.atomic_load64(s + 96, Acquire) != 0 {
-        collect_slots(s, false)
-    } else if n <= 96 && head == ctx + rt.offset_of(DirectContext, slab) {
-        let cx = rt.borrow_mut(DirectContext, ctx)
-        cx.tiny_slab = fresh_slab(ctx, 128)
-    } else {
-        replace_slab(ctx, head, s)
-    }
-    take_slot(ctx, n)
 }
 
 // Every class's payload is a multiple of 32 bytes, so whole steps stay inside
@@ -880,29 +43,30 @@ fn clear_payload(p: u64, n: u64) noalloc {
 fn slab_block(ctx: u64, n: u64) -> u64 noalloc {
     let slot = take_slot(ctx, n)
     if n <= 224 {
-        clear_payload(slot + 32, n)
+        clear_payload(slot + bytes[BlockHeader], n)
     } else {
-        rt.zero(slot + 32, n)
+        rt.zero(slot + bytes[BlockHeader], n)
     }
-    rt.store64(slot + 8, 0)
-    slot + 32
+    rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+    slot + bytes[BlockHeader]
 }
 
 // These carry the same header as a mapping of their own, so a crossing can
 // adopt them. Mappings start on a page. This base sits 16 bytes into a slot.
 @private_kernel
 fn medium_block(ctx: u64, n: u64, a: u64, obs: u64) -> u64 noalloc {
-    let base = slab_block(ctx, n + 32) - 16
-    describe_block(base, base + 48, n, a, obs)
-    base + 48
+    let base = slab_block(ctx, n + bytes[BlockHeader]) - rt.offset_of(ExtendedBlockHeader, block)
+    describe_block(base, base + bytes[ExtendedBlockHeader], n, a, obs)
+    base + bytes[ExtendedBlockHeader]
 }
 
 @private_kernel
 fn describe_block(base: u64, p: u64, n: u64, a: u64, obs: u64) noalloc {
-    rt.store64(p - 48, obs)
-    rt.store64(p - 40, n)
-    rt.store64(p - 32, base)
-    rt.store64(p - 24, n + a + 48)
+    let header = rt.borrow_mut(ExtendedBlockHeader, p - bytes[ExtendedBlockHeader])
+    header.observer = obs
+    header.observed_size = n
+    header.block.base = base
+    header.block.flags = n + a + bytes[ExtendedBlockHeader]
 }
 
 @private_kernel
@@ -910,494 +74,14 @@ fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
     if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffcf - a {
         stop_memory()
     }
-    let size = n + a + 48
+    let size = n + a + bytes[ExtendedBlockHeader]
     let base = acquire_pages(bound_root(), size)
     if obs != 0 {
         retain_extent(obs, page_extent(size))
     }
-    let p = aligned(base + 48, a)
+    let p = aligned(base + bytes[ExtendedBlockHeader], a)
     describe_block(base, p, n, a, obs)
     p
-}
-
-const alloc_trace_env: Inline[u64, 3] = [0x505f4c4553524948, 0x4f4c4c415f464f52, 0x0000000044465f43]
-
-const alloc_rate_env: Inline[u64, 3] = [0x505f4c4553524948, 0x4f4c4c415f464f52, 0x455441525f43]
-
-type AllocStream {
-    header: u64,
-    window: u64,
-    base: u64,
-    cursor: u64,
-    rate: u64,
-    random: u64,
-    remaining: u64,
-    free: u64,
-    buckets: u64,
-    survival: Inline[u64, 64]
-}
-
-@private_kernel
-fn alloc_stream(ks: u64) -> u64 noalloc {
-    rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Acquire)
-}
-
-// Q62 product. survival[i] is the chance of skipping 2^i bytes.
-@private_kernel
-fn trace_product(a: u64, b: u64) -> u64 noalloc {
-    let x = a & 0x7fffffff
-    let y = b & 0x7fffffff
-    let high = (a >> 31) * (b >> 31)
-    high + ((((x * y) >> 31) + x * (b >> 31) + y * (a >> 31)) >> 31)
-}
-
-@private_kernel
-fn trace_interval(stream: u64) -> u64 noalloc {
-    let s = rt.borrow_mut(AllocStream, stream)
-    s.random = s.random + 0x9e3779b97f4a7c15
-    let a = (s.random ^ (s.random >> 30)) * 0xbf58476d1ce4e5b9
-    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
-    let draw = (b ^ (b >> 31)) >> 2
-    let mut chance = 1 << 62
-    let mut skipped = 0
-    let mut i = 63
-    while i != 0 {
-        i = i - 1
-        let p = trace_product(
-            chance,
-            rt.load64(stream + rt.offset_of(AllocStream, survival) + i * 8),
-        )
-        if p > draw {
-            chance = p
-            skipped = skipped | (1 << i)
-        }
-    }
-    skipped + 1
-}
-
-@private_kernel
-fn trace_start(stream: u64, setting: u64) noalloc {
-    let s = rt.borrow_mut(AllocStream, stream)
-    let mut p = setting
-    while rt.load8(p) >= 48 && rt.load8(p) <= 57 && s.rate <= 1099511627776 {
-        s.rate = s.rate * 10 + rt.load8(p) - 48
-        p = p + 1
-    }
-    if rt.load8(p) != 0 || s.rate == 0 || s.rate > 1099511627776 {
-        stop(74)
-    }
-    let header = rt.syscall(9, 0, 4194304, 3, 1, 198, 0)
-    if rt.sys_errno(header) == 0 {
-        s.header = header
-        s.window = header
-        s.cursor = 16
-        rt.atomic_store64(header + 8, s.cursor, Release)
-        s.random = rt.load64(header)
-    } else {
-        s.random = host_nanos(alloc_trace_clock())
-    }
-    if s.rate > 1 {
-        s.buckets = pages(65536)
-        let mut v = (1 << 62) - quotient(1 << 62, s.rate)
-        let mut i = 0
-        while i < 64 {
-            rt.store64(stream + rt.offset_of(AllocStream, survival) + i * 8, v)
-            v = trace_product(v, v)
-            i = i + 1
-        }
-        s.remaining = trace_interval(stream)
-        trace_record(stream, 272, 1, s.rate, 0)
-    }
-}
-
-@private_kernel
-fn alloc_trace_init() -> u64 noalloc {
-    let ks = kernel_state()
-    let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
-    lock(mutex)
-    let mut mode = alloc_stream(ks)
-    if mode == 0 {
-        let val = c.getenv(rt.global(alloc_trace_env))
-        mode = 1
-        if val != 0
-            && rt.load8(val) == 49
-            && rt.load8(val + 1) == 57
-            && rt.load8(val + 2) == 56
-            && rt.load8(val + 3) == 0
-            && alloc_trace_fd_open() {
-            mode = pages(bytes[AllocStream])
-            let setting = c.getenv(rt.global(alloc_rate_env))
-            if setting != 0 && alloc_trace_clock() == 1 {
-                trace_start(mode, setting)
-            }
-        }
-        rt.atomic_store64(ks + rt.offset_of(KernelState, alloc_trace), mode, Release)
-    }
-    unlock(mutex)
-    if mode == 1 {
-        0
-    } else {
-        ks
-    }
-}
-
-@private_kernel
-fn alloc_trace_state() -> u64 noalloc {
-    let ks = rt.atomic_load64(rt.process_word(), Acquire)
-    let mode = if ks == 0 {
-        0
-    } else {
-        alloc_stream(ks)
-    }
-    if mode == 0 {
-        alloc_trace_init()
-    } else if mode == 1 {
-        0
-    } else {
-        ks
-    }
-}
-
-// A publication includes all the caller frames of the allocation. Keep the
-// first mapping for its cursor while advancing the data window.
-@private_kernel
-fn trace_append(stream: u64, buf: u64, n: u64) noalloc {
-    let s = rt.borrow_mut(AllocStream, stream)
-    if s.header == 0 {
-        let mut off = 0
-        while off < n {
-            let rc = alloc_trace_write(buf + off, n - off)
-            if rt.sys_errno(rc) != 4 {
-                if rt.sys_errno(rc) != 0 || rc == 0 {
-                    stop(74)
-                }
-                off = off + rc
-            }
-        }
-    } else {
-        if s.cursor + n > s.base + 4194304 {
-            let base = s.cursor & 0xffffffffffff0000
-            if rt.syscall(77, 198, base + 4194304) != 0 {
-                stop(74)
-            }
-            let window = rt.syscall(9, 0, 4194304, 3, 1, 198, base)
-            if rt.sys_errno(window) != 0 {
-                stop(74)
-            }
-            if s.base != 0 {
-                let closed = rt.syscall(11, s.window, 4194304)
-            }
-            s.window = window
-            s.base = base
-        }
-        rt.copy(s.window + (s.cursor - s.base), buf, n)
-        s.cursor = s.cursor + n
-        rt.atomic_store64(s.header + 8, s.cursor, Release)
-    }
-}
-
-@private_kernel
-fn trace_record(stream: u64, tag: u64, address: u64, size: u64, value: u64) noalloc {
-    let rec = rt.stack_alloc(40, 8)
-    rt.store64(rec, host_nanos(alloc_trace_clock()))
-    rt.store64(rec + 8, address)
-    rt.store64(rec + 16, size)
-    rt.store64(rec + 24, tag)
-    rt.store64(rec + 32, value)
-    trace_append(stream, rec, 40)
-}
-
-@private_kernel
-fn trace_bucket(stream: u64, p: u64) -> u64 noalloc {
-    let s = rt.borrow(AllocStream, stream)
-    s.buckets + (((p >> 3) * 0x9e3779b97f4a7c15) >> 51) * 8
-}
-
-@private_kernel
-fn trace_keep(stream: u64, p: u64, size: u64) -> bool noalloc {
-    let s = rt.borrow_mut(AllocStream, stream)
-    if s.rate <= 1 {
-        true
-    } else if size != 0 && size < s.remaining {
-        s.remaining = s.remaining - size
-        false
-    } else {
-        if size != 0 {
-            s.remaining = trace_interval(stream)
-        }
-        if s.free == 0 {
-            let block = pages(16384)
-            let mut i = 0
-            while i < 16384 {
-                rt.store64(block + i, s.free)
-                s.free = block + i
-                i = i + 16
-            }
-        }
-        let bucket = trace_bucket(stream, p)
-        let entry = s.free
-        s.free = rt.load64(entry)
-        rt.store64(entry, rt.load64(bucket))
-        rt.store64(entry + 8, p)
-        rt.store64(bucket, entry)
-        true
-    }
-}
-
-@private_kernel
-fn trace_member(stream: u64, p: u64, remove: bool) -> bool noalloc {
-    let s = rt.borrow_mut(AllocStream, stream)
-    if s.rate <= 1 {
-        true
-    } else {
-        let mut link = trace_bucket(stream, p)
-        while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != p {
-            link = rt.load64(link)
-        }
-        let entry = rt.load64(link)
-        if remove && entry != 0 {
-            rt.store64(link, rt.load64(entry))
-            rt.store64(entry, s.free)
-            s.free = entry
-        }
-        entry != 0
-    }
-}
-
-@private_kernel
-fn alloc_trace_emit(ks: u64, address: u64, size: u64, class: u64, pc: u64) noalloc {
-    let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
-    lock(mutex)
-    let stream = alloc_stream(ks)
-    // @memory if class == 256 { memory_remove(ks, address) }
-    if class != 256 || trace_member(stream, address, true) {
-        trace_record(stream, class, address, size, pc)
-    }
-    unlock(mutex)
-}
-
-// The compiler's allocating helpers keep no frame pointer, so the frame walk
-// skips the function that called one. Each checks the pointer it got and leaves
-// through its epilogue on refusal, which gives the size of its frame.
-@private_kernel
-fn helper_frame(ret0: u64) -> u64 noalloc {
-    let test = rt.load64(ret0) & 0x00ffffffff00ffff
-    let skip = rt.load32(ret0 + 10)
-    let mut frame = 0
-    if test == 0x0085481024008b48 && rt.load16(ret0 + 8) == 0x840f && skip < 4096 {
-        let mut at = ret0 + 14 + skip
-        let end = at + 32
-        while at < end {
-            let w = rt.load32(at) & 0xffffff
-            if w == 0xc48348 || w == 0xc48148 {
-                let short = w == 0xc48348
-                let n = if short {
-                    rt.load8(at + 3)
-                } else {
-                    rt.load32(at + 3)
-                }
-                let tail = at
-                    + if short {
-                        4
-                    } else {
-                        7
-                    }
-                let first = rt.load8(tail)
-                let status = if first == 0xba {
-                    5
-                } else if first == 0xb8 {
-                    7
-                } else if first == 0x31 {
-                    4
-                } else {
-                    0
-                }
-                if status != 0 && rt.load8(tail + status) == 0xc3 {
-                    frame = n
-                }
-                at = end
-            } else {
-                at = at + 1
-            }
-        }
-    }
-    frame
-}
-
-// An arm64 helper stores its return address at the bottom of its frame. The load
-// must be the first thing that moves `sp`, or the caller's `sp` is not that frame.
-@private_kernel
-fn helper_link(ret0: u64) -> bool noalloc {
-    let skip = rt.load32(ret0 + 4)
-    let mut found = false
-    if (rt.load32(ret0) & 0xffc003e0) == 0xf94003e0 && (skip & 0xff800000) == 0xb4000000 {
-        let mut at = ret0 + 4 + ((skip >> 5) & 0x3ffff) * 4
-        let mut left = 24
-        while left != 0 {
-            let w = rt.load32(at)
-            found = (w & 0xffc07fff) == 0xa8c04ffe || (w & 0xffe00fff) == 0xf84007fe
-            let moved = (w & 0xbf00001f) == 0x9100001f
-                || (w & 0xffc003e0) == 0xa8c003e0
-                || (w & 0xffe00fe0) == 0xf84007e0
-            left = if found || moved || w == 0xd65f03c0 {
-                0
-            } else {
-                left - 1
-            }
-            at = if (w & 0xfc000000) == 0x14000000 {
-                at + (w & 0x1ffffff) * 4 - (w & 0x2000000) * 4
-            } else {
-                at + 4
-            }
-        }
-    }
-    found
-}
-
-@private_kernel
-fn alloc_trace_helper_caller(ret0: u64, caller_sp: u64, caller_fp: u64) -> u64 noalloc {
-    if ret0 < 4096 || caller_fp <= caller_sp || caller_fp - caller_sp > 0x100000 {
-        0
-    } else if alloc_trace_is_arm64() {
-        if helper_link(ret0) {
-            rt.load64(caller_sp)
-        } else {
-            0
-        }
-    } else {
-        let frame = helper_frame(ret0)
-        if frame != 0 && caller_sp + frame + 8 <= caller_fp {
-            rt.load64(caller_sp + frame)
-        } else {
-            0
-        }
-    }
-}
-
-@private_kernel
-fn alloc_trace_alloc(ctx: u64, p: u64, n: u64, fp: u64) noalloc {
-    let ks = alloc_trace_state()
-    if ks != 0 {
-        let payload = if n == 0 {
-            0
-        } else {
-            (n + 15) & 0xfffffffffffffff0
-        }
-        let class = if payload > 262144 {
-            255
-        } else {
-            1
-        }
-        let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
-        lock(mutex)
-        let stream = alloc_stream(ks)
-        let keep = trace_keep(stream, p, payload)
-        if keep {
-            let ret0 = if fp == 0 {
-                0
-            } else {
-                rt.load64(fp + 8)
-            }
-            let mut pc0 = ret0
-            let callers = rt.stack_alloc(112, 8)
-            let mut n_callers = 0
-            // @memory let mut quality = 1024
-            if ctx != 0 && fp != 0 {
-                let cx = rt.borrow(DirectContext, ctx)
-                let guard = cx.stack_limit
-                let reserve = cx.stack_reserve
-                if guard != 0 && reserve != 0 {
-                    let t = cx.task
-                    let top = if t == 0 || rt.borrow(DirectTask, t).stack == 0 {
-                        // A set low bit marks a limit that a refusal lowered.
-                        guard
-                            + if (guard & 1) == 0 {
-                                7864320
-                            } else {
-                                8126463
-                            }
-                    } else {
-                        stack_top(t)
-                    }
-                    let bot = top - reserve
-                    if fp >= bot && fp + 16 <= top {
-                        // @memory quality = 0
-                        let caller_fp = rt.load64(fp)
-                        let caller_sp = fp + 16
-                        if caller_fp >= bot && caller_fp + 16 <= top && caller_fp > fp {
-                            let unwrapped = alloc_trace_helper_caller(ret0, caller_sp, caller_fp)
-                            if unwrapped >= 4096 {
-                                pc0 = unwrapped
-                            }
-                        }
-                        let mut prev = fp
-                        let mut cur = caller_fp
-                        while n_callers < 14
-                            && cur >= bot
-                            && cur + 16 <= top
-                            && cur > prev
-                            && (cur & 7) == 0 {
-                            let next_fp = rt.load64(cur)
-                            let ra = rt.load64(cur + 8)
-                            if ra < 4096 {
-                                cur = 0
-                            } else {
-                                rt.store64(callers + n_callers * 8, ra)
-                                n_callers = n_callers + 1
-                                prev = cur
-                                cur = next_fp
-                            }
-                        }
-                        // @memory if n_callers == 14 && cur > prev && cur <= top - 16 && (cur & 7) == 0 { quality = 512 }
-                    }
-                }
-            }
-            let rec_count = 1 + ((n_callers + 1) >> 1)
-            let buf = rt.stack_alloc(320, 8)
-            let ts = host_nanos(alloc_trace_clock())
-            let mut pos = 0
-            let mut i = 0
-            while i < n_callers {
-                let a = rt.load64(callers + i * 8)
-                let b = if i + 1 < n_callers {
-                    rt.load64(callers + (i + 1) * 8)
-                } else {
-                    0
-                }
-                rt.store64(buf + pos, ts)
-                rt.store64(buf + pos + 8, p)
-                rt.store64(buf + pos + 16, a)
-                rt.store64(buf + pos + 24, 257)
-                rt.store64(buf + pos + 32, b)
-                pos = pos + 40
-                i = i + 2
-            }
-            rt.store64(buf + pos, ts)
-            rt.store64(buf + pos + 8, p)
-            rt.store64(buf + pos + 16, payload)
-            rt.store64(buf + pos + 24, class)
-            // @memory rt.store64(buf + pos + 24, class | quality)
-            rt.store64(
-                buf + pos + 32,
-                if pc0 == 0 {
-                    1
-                } else {
-                    pc0
-                },
-            )
-            trace_append(stream, buf, rec_count * 40)
-        }
-        // @memory memory_add(ks, p, payload, host_nanos(alloc_trace_clock()))
-        unlock(mutex)
-    }
-}
-
-@private_kernel
-fn alloc_trace_free(p: u64) noalloc {
-    let ks = alloc_trace_state()
-    if ks != 0 {
-        alloc_trace_emit(ks, p, 0, 256, 0)
-    }
 }
 
 @private_kernel
@@ -1414,18 +98,22 @@ fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 n
     } else {
         large_block(n, a, obs)
     }
+    let header = rt.borrow_mut(BlockHeader, p - bytes[BlockHeader])
     if obs != 0 {
         // A size below 2^56 leaves the header word's top byte for the interval.
         let interval = retain_block(obs, n)
-        if rt.load64(p - 24) == 0 {
-            rt.store16(observed_size(rt.load64(p - 32), p - 32), n | (interval << 10))
+        if header.flags == 0 {
+            rt.store16(observed_size(header.base, p - bytes[BlockHeader]), n | (interval << 10))
         } else {
-            rt.store64(p - 40, n | (interval << 56))
+            rt.store64(
+                p - bytes[ExtendedBlockHeader] + rt.offset_of(ExtendedBlockHeader, observed_size),
+                n | (interval << 56),
+            )
         }
     }
     // @observe trace_block(ctx, p, n)
-    rt.store64(p - 16, charge)
-    rt.store64(p - 8, payer)
+    header.charge = charge
+    header.payer = payer
     let ks = rt.atomic_load64(rt.process_word(), Relaxed)
     if ks == 0 || rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Relaxed) != 1 {
         alloc_trace_alloc(ctx, p, n, fp)
@@ -1441,21 +129,6 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     block_fp(ctx, payer, n, a, charge, rt.frame_pointer())
 }
 
-// A slab off its head has the owner word `unit_root + 2`, and a closed slab has `2`
-// (stored before `unit_root` can ever be recycled). No thread's unit word (`0` or an
-// aligned unit context pointer) ever has bit 1 set, so matching `s + 40` on CL0 alone
-// proves `s` is open, active, and owned by this unit.
-@private_kernel
-fn recycle_slot(s: u64, slot: u64) noalloc {
-    let unit = bound_unit()
-    if unit != 0 && unit == rt.load64(s + 40) {
-        rt.store64(slot, rt.load64(s + 16))
-        rt.store64(s + 16, slot)
-    } else {
-        return_slot(s, slot)
-    }
-}
-
 @private_kernel
 fn discard(p: u64) noalloc {
     let ks = rt.atomic_load64(rt.process_word(), Relaxed)
@@ -1463,16 +136,17 @@ fn discard(p: u64) noalloc {
         alloc_trace_free(p)
     }
     // @observe trace_free(p)
-    let s = rt.load64(p - 32)
-    let flags = rt.load64(p - 24)
+    let header = rt.borrow(BlockHeader, p - bytes[BlockHeader])
+    let s = header.base
+    let flags = header.flags
     let n = flags & 0x7fffffffffffffff
     if n == 0 {
-        let stride = rt.load64(s + 56)
+        let stride = rt.borrow(DirectSlab, s).stride
         if flags != n {
-            rt.wipe(p, stride - 32)
+            rt.wipe(p, stride - bytes[BlockHeader])
         }
-        let obs = rt.load64(s + 32)
-        let slot = p - 32
+        let obs = rt.borrow(DirectSlab, s).observer
+        let slot = p - bytes[BlockHeader]
         if obs != 0 {
             let size = rt.load16(observed_size(s, slot))
             release_block(obs, size & 1023, size >> 10, 0, 1)
@@ -1480,7 +154,7 @@ fn discard(p: u64) noalloc {
         recycle_slot(s, slot)
     } else {
         let slab = if (s & 16) != 0 {
-            rt.load64(s - 16)
+            rt.load64(s - rt.offset_of(ExtendedBlockHeader, block))
         } else {
             0
         }
@@ -1488,15 +162,15 @@ fn discard(p: u64) noalloc {
             rt.wipe(
                 p,
                 if slab != 0 {
-                    rt.load64(slab + 56) - 64
+                    rt.borrow(DirectSlab, slab).stride - 2 * bytes[BlockHeader]
                 } else {
                     n - (p - s)
                 },
             )
         }
-        let obs = rt.load64(p - 48)
+        let obs = rt.borrow(ExtendedBlockHeader, p - bytes[ExtendedBlockHeader]).observer
         if obs != 0 {
-            let size = rt.load64(p - 40)
+            let size = rt.borrow(ExtendedBlockHeader, p - bytes[ExtendedBlockHeader]).observed_size
             release_block(
                 obs,
                 size & 0xffffffffffffff,
@@ -1510,539 +184,10 @@ fn discard(p: u64) noalloc {
             )
         }
         if slab != 0 {
-            recycle_slot(slab, s - 16)
+            recycle_slot(slab, s - rt.offset_of(ExtendedBlockHeader, block))
         } else {
             release_pages(s, n)
         }
-    }
-}
-
-// The payer record: room, outstanding, the owner's refund flag, closed, lock, owner context,
-// posted refunds, parent, provider cells, slab, and the unit whose running tasks move the
-// balances without the lock (0 until known, 2 once closed).
-// Finalizers without a byte grant share this read-only payer. It admits nothing, so nothing
-// writes it, and the parent 1 marks it.
-const zero_payer_slot: Inline[u64, 11] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2]
-
-@private_kernel
-fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
-    // The root task's initial payer precedes any parent slab. Spawned task
-    // payers and nested payers borrow unobserved slab slots whose pins survive
-    // the allocating task until final refund.
-    let p = if owner == 0 {
-        acquire_pages(rt.borrow(DirectContext, ctx).root, 88)
-    } else {
-        let u = slab_owner(owner)
-        let s = rt.load64(small_head(u, 88))
-        let mut slot = 0
-        if s != 0 {
-            slot = rt.load64(s + 16)
-        }
-        let slab = if slot != 0 {
-            rt.store64(s + 16, rt.load64(slot))
-            rt.store64(slot, s)
-            s
-        } else {
-            slot = take_slot(u, 88)
-            rt.load64(slot)
-        }
-        rt.store64(slot + 8, 0)
-        rt.store64(slot + 40, 0)
-        rt.store64(slot + 56, 0)
-        rt.store64(slot + 64, 0)
-        rt.store64(slot + 80, 0)
-        rt.store64(slot + 96, 0)
-        rt.store64(slot + 104, slab)
-        slot + 32
-    }
-    let unit = if owner == 0 {
-        let u = rt.borrow(DirectContext, ctx).unit_root
-        if u == 0 {
-            ctx
-        } else {
-            u
-        }
-    } else if parent != 0 {
-        rt.borrow(DirectContext, ctx).unit_root
-    } else {
-        0
-    }
-    rt.store64(p, n)
-    rt.store64(p + 16, ctx + rt.offset_of(DirectContext, refund_flag))
-    rt.store64(p + 40, ctx)
-    rt.store64(p + 56, parent)
-    rt.store64(p + 80, unit)
-    p
-}
-
-@private_kernel
-fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
-    funded_from(
-        if parent == 0 {
-            0
-        } else {
-            ctx
-        },
-        ctx,
-        n,
-        parent,
-    )
-}
-
-// Only the owner writes open balances. A worker checkpoint can read
-// the root charge once a pool exists, so serialize that snapshot.
-@private_kernel
-fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let room = rt.load64(p)
-    let fits = !overflow
-        && n <= room
-        && (cx.test_run == 0 || !test_admit(ctx, kind, 0, n, room))
-        && (cx.sweep.owner == 0 || !injected(ctx, n))
-    // @memory if !fits { memory_refused(p, n, room, overflow) }
-    if fits {
-        if n != 0 {
-            if rt.load64(p + 80) == 0 && ctx == rt.load64(p + 40) {
-                rt.atomic_store64(p + 80, cx.unit_root, Release)
-            }
-            let shared = cx.owns_pool != 0 && cx.block_observer != 0
-            if shared {
-                lock(p + 32)
-            }
-            rt.store64(p, room - n)
-            // @memory memory_budget(ctx, p, room - n)
-            let outstanding = rt.load64(p + 8) + n
-            rt.store64(p + 8, outstanding)
-            if p == cx.root_payer {
-                let amount = outstanding + cx.charge.frame
-                if amount > cx.charge.peak {
-                    cx.charge.peak = amount
-                }
-                if amount > cx.charge.phase_peak {
-                    cx.charge.phase_peak = amount
-                }
-                // @memory memory_charge(ctx)
-            }
-            if shared {
-                unlock(p + 32)
-            }
-        } else if rt.load64(p + 80) == 0 && rt.load64(p + 56) != 1 && ctx == rt.load64(p + 40) {
-            rt.atomic_store64(p + 80, cx.unit_root, Release)
-        }
-    }
-    fits
-}
-
-// The current payer after it paid `n`, or 0 when it lacks the room or someone watches.
-// Then the general path decides.
-@private_kernel
-fn take_charge(ctx: u64, n: u64) -> u64 noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let p = cx.payer
-    let room = rt.load64(p)
-    if n <= room && plain(ctx) {
-        if n != 0 {
-            rt.store64(p, room - n)
-            let outstanding = rt.load64(p + 8) + n
-            rt.store64(p + 8, outstanding)
-            if p == cx.root_payer {
-                let amount = outstanding + cx.charge.frame
-                if amount > cx.charge.phase_peak {
-                    cx.charge.phase_peak = amount
-                    if amount > cx.charge.peak {
-                        cx.charge.peak = amount
-                    }
-                }
-                // @memory memory_charge(ctx)
-            }
-        }
-        p
-    } else {
-        0
-    }
-}
-
-@private_kernel
-fn debit(p: u64, n: u64, overflow: bool) -> Allocation noalloc {
-    debit_kind(p, n, overflow, 0)
-}
-
-@private_kernel
-fn debit_kind(p: u64, n: u64, overflow: bool, kind: u64) -> Allocation noalloc {
-    let owner = rt.load64(p + 40)
-    let ctx = if owner != 0 {
-        owner
-    } else {
-        rt.tls_get()
-    }
-    if admit_charge(ctx, p, n, overflow, kind) {
-        Allocation(ptr: p, requested: 0, available: 0)
-    } else {
-        Allocation(
-            ptr: 0,
-            requested: if overflow {
-                0xffffffffffffffff
-            } else {
-                n
-            },
-            available: rt.load64(p),
-        )
-    }
-}
-
-// The emitter owns available and outstanding while the task is running.
-// A different task posts credit under the slot lock. Closing drains the
-// inbox before forwarding, so only outstanding charges pin a closed slot.
-@private_kernel
-fn drain_slot(p: u64) noalloc {
-    let n = rt.load64(p + 48)
-    if n > rt.load64(p + 8) {
-        stop(102)
-    }
-    // @observe if n != 0 { trace_refund(n) }
-    rt.store64(p + 8, rt.load64(p + 8) - n)
-    rt.store64(p, rt.load64(p) + n)
-    rt.store64(p + 48, 0)
-    // @memory memory_payer(p)
-}
-
-@private_kernel
-pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
-    let flag = ctx + rt.offset_of(DirectContext, refund_flag)
-    if rt.atomic_load64(flag, Relaxed) != 0 {
-        let seen = rt.atomic_exchange64(flag, 0, SeqCst)
-        if seen != 0 {
-            let cx = rt.borrow(DirectContext, ctx)
-            let mut p = cx.payer
-            while p != 0 && rt.load64(p + 56) != 1 {
-                lock(p + 32)
-                drain_slot(p)
-                unlock(p + 32)
-                p = if p == cx.root_payer {
-                    0
-                } else {
-                    rt.load64(p + 56)
-                }
-            }
-            let mut fs = cx.finalizer_state
-            while fs != 0 {
-                if rt.load64(fs) != 0 {
-                    let mut sp = rt.load64(fs + 8)
-                    while sp != 0 && rt.load64(sp + 56) != 1 {
-                        lock(sp + 32)
-                        drain_slot(sp)
-                        unlock(sp + 32)
-                        sp = if sp == cx.root_payer {
-                            0
-                        } else {
-                            rt.load64(sp + 56)
-                        }
-                    }
-                }
-                fs = rt.load64(fs + 40)
-            }
-            if seen > 1 {
-                drain_slab_inboxes(cx.unit_root)
-            }
-        }
-    }
-}
-
-@private_kernel
-fn settle(first: u64, amount: u64, close: bool) noalloc {
-    let mut p = first
-    let mut n = amount
-    let mut closing = close
-    while p != 0 {
-        lock(p + 32)
-        let parent = rt.load64(p + 56)
-        if closing {
-            closing = false
-            drain_slot(p)
-            rt.atomic_store64(p + 80, 2, Release)
-            rt.atomic_store64(p + 24, 1, Release)
-            n = rt.load64(p)
-            rt.store64(p, 0)
-        } else {
-            let tls = rt.tls_get()
-            if rt.load64(p + 24) == 0 && tls != rt.load64(p + 40) {
-                rt.store64(p + 48, rt.load64(p + 48) + n)
-                let flag = rt.load64(p + 16)
-                if tls == 0 {
-                    rt.atomic_store8(flag + 1, 1, Release)
-                }
-                rt.atomic_store8(flag, 1, Release)
-            } else {
-                if n > rt.load64(p + 8) {
-                    stop(102)
-                }
-                rt.store64(p + 8, rt.load64(p + 8) - n)
-                if rt.load64(p + 24) == 0 {
-                    rt.store64(p, rt.load64(p) + n)
-                }
-                // @memory memory_payer(p)
-            }
-        }
-        let closed = rt.load64(p + 24) != 0
-        let dead = closed && rt.load64(p + 8) == 0
-        unlock(p + 32)
-        if dead {
-            let slab = rt.load64(p + 72)
-            if slab == 0 {
-                release_pages(p, 88)
-            } else {
-                recycle_slot(slab, p - 32)
-            }
-        }
-        p = if closed && n != 0 && parent != 0 && !owner_credit(parent, n) {
-            parent
-        } else {
-            0
-        }
-    }
-}
-
-// The running owner of an open payer credits it without the slot lock, as the emitter
-// owns available and outstanding. False, with nothing changed, sends the credit to settle.
-@private_kernel
-fn owner_credit(p: u64, n: u64) -> bool noalloc {
-    let ctx = rt.tls_get()
-    let unit = if ctx != 0 && (ctx & 1) == 0 {
-        rt.borrow(DirectContext, ctx).unit_root
-    } else {
-        0
-    }
-    let owned = unit != 0
-        && (
-            unit == rt.load64(p + 80)
-                || (ctx == rt.load64(p + 40) && rt.atomic_load64(p + 24, Acquire) == 0)
-        )
-        && (
-            rt.borrow(DirectContext, unit).owns_pool == 0
-                || rt.borrow(DirectContext, unit).block_observer == 0
-        )
-    if owned {
-        let outstanding = rt.load64(p + 8)
-        if n > outstanding {
-            stop(102)
-        }
-        rt.store64(p + 8, outstanding - n)
-        rt.store64(p, rt.load64(p) + n)
-        // @memory memory_payer(p)
-    }
-    owned
-}
-
-@private_kernel
-pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
-    if n != 0 && p != 0 && !owner_credit(p, n) {
-        settle(p, n, false)
-    }
-}
-
-@private_kernel
-fn binding_head(root: u64) -> u64 noalloc {
-    root + rt.offset_of(DirectContext, binding_head)
-}
-
-@private_kernel
-pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
-    if rt.linux_arm64() == 1 {
-        hirsel_core_init_isa()
-    }
-    let ctx = new_context(amount)
-    begin_observation(ctx, true)
-    ctx
-}
-
-@private_kernel
-fn init_context(ctx: u64, owner: u64, root: u64, amount: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    cx.root = root
-    let payer = funded_from(owner, ctx, amount, 0)
-    cx.payer = payer
-    cx.unit_root = ctx
-    cx.root_payer = payer
-    cx.scratch = ctx + rt.offset_of(DirectContext, fast_scratch)
-    cx.step_window = 65536
-}
-
-@private_kernel
-fn new_context(amount: u64) -> u64 noalloc {
-    let ctx = pages(page_bin(0, 14))
-    init_context(ctx, 0, ctx, amount)
-    default_foreign(ctx)
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let tag = rt.tls_get()
-    cx.stack_reserve = if (tag & 1) != 0 {
-        tag - 1
-    } else {
-        16777216
-    }
-    let got = entropy(ctx + rt.offset_of(DirectContext, entropy))
-    if got != 16 {
-        stop(102)
-    }
-    let mut i = rt.offset_of(DirectContext, map_hash_key)
-    while i <= rt.offset_of(DirectContext, map_strong_key) {
-        let key = rt.stack_alloc(16, 8)
-        let n = entropy(key)
-        if n != 16 {
-            stop(102)
-        }
-        rt.store64(ctx + i, rt.load64(key) ^ 0x736f6d6570736575)
-        rt.store64(ctx + i + 8, rt.load64(key + 8) ^ 0x646f72616e646f6d)
-        rt.store64(ctx + i + 16, rt.load64(key) ^ 0x6c7967656e657261)
-        rt.store64(ctx + i + 24, rt.load64(key + 8) ^ 0x7465646279746573)
-        i = i + 32
-    }
-    ctx
-}
-
-@private_kernel
-pub fn hirsel_core_task_bind(ctx: u64) noalloc {
-    rt.tls_set(ctx)
-}
-
-@private_kernel
-pub fn hirsel_core_context_free(ctx: u64) noalloc {
-    free_context(ctx, false)
-}
-
-// `exits` means the process ends as soon as this root's run returns, so its stack, cached
-// pages, slabs and account go with the process, and only an attached observer can still
-// read its memory report. Secret blocks were wiped when freed. Only the generator state
-// still needs a wipe.
-@private_kernel
-fn free_context(ctx: u64, exits: bool) noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
-    if cx.shared_sets != 0 {
-        let closed = c.hirsel_core_shared_poll(ctx, 2)
-    }
-    if cx.root == ctx {
-        withdraw_scope(ctx, 0)
-    }
-    retire_readers(ctx)
-    finish_instances(ctx)
-    if cx.root == ctx {
-        finish_foreign(ctx)
-    }
-    flush_steps(ctx)
-    release_account(cx.step_account)
-    hirsel_core_glue_cut(ctx, 0)
-    if cx.frame_record != 0 {
-        discard(cx.frame_record)
-    }
-    if cx.root == ctx {
-        // An idle worker's deadlock check reads the poller, and the poll thread
-        // wakes units through the pool. Join the workers before freeing the
-        // poller, and free the pool only after the poll thread has ended.
-        let pool = if cx.owns_pool != 0 {
-            cx.pool
-        } else {
-            0
-        }
-        if pool != 0 {
-            stop_workers(pool, rt.load64(pool + rt.offset_of(Pool, count)))
-        }
-        let poller = rt.atomic_load64(poll_location(ctx), Acquire)
-        if poller != 0 {
-            poll_destroy(poller)
-        }
-        if pool != 0 {
-            free_pool(pool, rt.load64(pool + rt.offset_of(Pool, count)))
-        }
-        drop_adopted_bindings(ctx)
-        drop_providers(ctx)
-        drop_net_scopes(ctx)
-    }
-    if rt.tls_get() == ctx {
-        rt.tls_set(0)
-    }
-    hirsel_core_causes_drop(cx.causes)
-    if !exits && cx.unit_root == ctx {
-        close_slabs(ctx)
-    }
-    if cx.root == ctx {
-        let p = cx.payer
-        hirsel_core_refund(p, cx.start_charge)
-        // @memory memory_end(ctx)
-        if !exits || cx.block_observer != 0 {
-            save_report(ctx)
-        }
-        if cx.test_run != 0 {
-            hirsel_core_refunds_drain(ctx)
-            rt.store64(cx.test_run + rt.offset_of(TestRun, available), rt.load64(p))
-        }
-        if exits {
-            rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
-        } else {
-            settle(p, 0, true)
-            drain_mappings(ctx)
-            unmap(ctx, page_bin(0, 14))
-        }
-    } else {
-        rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
-        recycle_slot(rt.load64(ctx - 32), ctx - 32)
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
-    // @memory if memory_plain_entry(ctx) { Allocation(ptr: ctx, requested: 0, available: 0) } else {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let r = debit(cx.payer, 288, false)
-    if r.ptr != 0 {
-        cx.start_charge = 288
-    }
-    if r.ptr == 0 {
-        r
-    } else {
-        Allocation(ptr: ctx, requested: 0, available: 0)
-    }
-    // @memory }
-}
-
-@private_kernel
-pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let payer = take_charge(ctx, n)
-    let r = if payer != 0 {
-        Allocation(ptr: payer, requested: 0, available: 0)
-    } else {
-        debit_kind(cx.payer, n, false, 2)
-    }
-    if r.ptr != 0 {
-        cx.payer = funded(ctx, n, r.ptr)
-        // @memory memory_limit(cx.payer, n, 269)
-        cx.limit_depth = cx.limit_depth + 1
-    }
-    if r.ptr == 0 {
-        r
-    } else {
-        Allocation(ptr: ctx, requested: 0, available: 0)
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let p = cx.payer
-    if (rt.load64(p + 64) | cx.owned_cells) != 0 {
-        withdraw_scope(ctx, p)
-    }
-    // @memory memory_limit(p, rt.load64(p), 270)
-    let parent = rt.load64(p + 56)
-    cx.payer = parent
-    cx.limit_depth = cx.limit_depth - 1
-    if rt.load64(p + 8) == 0 {
-        // Without an open charge no other task knows the slot, so it needs no lock.
-        let room = rt.load64(p)
-        rt.store64(p + 80, 2)
-        recycle_slot(rt.load64(p + 72), p - 32)
-        hirsel_core_refund(parent, room)
-    } else {
-        settle(p, 0, true)
     }
 }
 
@@ -2059,7 +204,7 @@ fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> A
             } else {
                 charge
             },
-            available: rt.load64(p),
+            available: rt.load64(p + rt.offset_of(DirectPayer, room)),
         )
     }
 }
@@ -2093,20 +238,21 @@ fn alloc_wide(
             if n <= 512 {
                 n
             } else {
-                n + 32
+                n + bytes[BlockHeader]
             },
         )
         let ptr = if n <= 512 {
-            slot + 32
+            slot + bytes[BlockHeader]
         } else {
-            slot + 64
+            slot + 2 * bytes[BlockHeader]
         }
-        rt.store64(slot + 8, 0)
+        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
         if n > 512 {
-            describe_block(slot + 16, ptr, n, a, 0)
+            describe_block(slot + rt.offset_of(ExtendedBlockHeader, block), ptr, n, a, 0)
         }
-        rt.store64(ptr - 16, charge)
-        rt.store64(ptr - 8, p)
+        let header = rt.borrow_mut(BlockHeader, ptr - bytes[BlockHeader])
+        header.charge = charge
+        header.payer = p
         // @observe trace_block(ctx, ptr, n)
         rt.zero(ptr, n)
         Allocation(ptr: ptr, requested: 0, available: 0)
@@ -2115,64 +261,60 @@ fn alloc_wide(
     }
 }
 
-// A block of up to 224 bytes when taking it makes no call. Otherwise 0, and nothing
-// changed. The accounts move as in hirsel_core_alloc. The payer is loaded again rather
-// than kept, so that every value here has a register.
+// A miss leaves both the active slab and the payer unchanged. Keep the
+// local list on CL0 and the x86-64 leaf helpers within the inliner budget.
 @private_kernel
 pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
     let mut slot = 0
-    if n <= 224 && charge <= rt.load64(cx.payer) && plain(ctx) {
-        let owner = rt.borrow(DirectContext, cx.unit_root)
-        let mut s = owner.tiny_slab
+    if n <= 224
+        && charge <= rt.load64(p + rt.offset_of(DirectPayer, room))
+        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
+        let owner = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        let mut s = rt.load64(owner + rt.offset_of(DirectContext, tiny_slab))
         if n > 96 || s == 0 {
-            s = owner.slab
+            s = rt.load64(owner + rt.offset_of(DirectContext, slab))
         }
         if s != 0 {
-            slot = rt.load64(s + 16)
+            slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
             if slot != 0 {
-                rt.store64(s + 16, rt.load64(slot))
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
                 rt.store64(slot, s)
             } else {
-                let offset = rt.load64(s + 24)
-                let next = offset + rt.load64(s + 56)
-                if next <= 16384 {
-                    slot = s + offset
-                    rt.store64(s + 24, next)
-                    rt.store64(s + 8, rt.load64(s + 8) - 1)
-                    rt.store64(slot, s)
-                }
+                slot = bump_slot(s)
             }
         }
     }
     if slot != 0 {
-        let p = cx.payer
-        rt.store64(slot + 8, 0)
-        rt.store64(slot + 16, charge)
-        rt.store64(slot + 24, p)
+        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+        rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
+        rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
         if charge != 0 {
-            rt.store64(p, rt.load64(p) - charge)
-            let outstanding = rt.load64(p + 8) + charge
-            rt.store64(p + 8, outstanding)
-            if p == cx.root_payer {
-                let amount = outstanding + cx.charge.frame
-                if amount > cx.charge.phase_peak {
-                    cx.charge.phase_peak = amount
-                    if amount > cx.charge.peak {
-                        cx.charge.peak = amount
-                    }
+            let outstanding = charge_balance(p, charge)
+            if p == rt.load64(ctx + rt.offset_of(DirectContext, root_payer)) {
+                let amount = outstanding
+                    + rt.load64(
+                        ctx
+                            + rt.offset_of(DirectContext, charge)
+                            + rt.offset_of(DirectCharge, frame),
+                    )
+                if amount
+                    > rt.load64(
+                        ctx
+                            + rt.offset_of(DirectContext, charge)
+                            + rt.offset_of(DirectCharge, phase_peak),
+                    ) {
+                    raise_peak(ctx, amount)
                 }
                 // @memory memory_charge(ctx)
             }
         }
-        // @observe trace_block(ctx, slot + 32, n)
-        slot = slot + 32
+        // @observe trace_block(ctx, slot + bytes[BlockHeader], n)
+        slot = slot + bytes[BlockHeader]
         if n <= 32 {
             rt.zero(slot, 32)
         } else if n <= 64 {
             rt.zero(slot, 64)
-        } else if n <= 96 {
-            rt.zero(slot, 96)
         } else {
             rt.zero(slot, 96)
             let mut at = 96
@@ -2185,9 +327,7 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
     slot
 }
 
-// Taking a slot of the active slab, returned or fresh, makes no call. The current root
-// charge never exceeds its phase mark, nor that the lifetime mark, so a block without a
-// charge, such as a list's header, moves no account.
+// An uncharged header can name the read-only zero payer.
 @private_kernel
 pub fn hirsel_core_alloc(
     ctx: u64,
@@ -2198,53 +338,58 @@ pub fn hirsel_core_alloc(
     overflow: bool,
     kind: u8,
 ) -> Allocation noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let p = cx.payer
     let mut slot = 0
-    if n <= 224 && a <= 32 && !overflow && charge <= rt.load64(p) && plain(ctx) {
-        let owner = rt.borrow(DirectContext, cx.unit_root)
-        let mut s = owner.tiny_slab
+    if n <= 224
+        && a <= 32
+        && !overflow
+        && charge
+            <= rt.load64(
+                rt.load64(ctx + rt.offset_of(DirectContext, payer))
+                    + rt.offset_of(DirectPayer, room),
+            )
+        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
+        let owner = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        let mut s = rt.load64(owner + rt.offset_of(DirectContext, tiny_slab))
         if n > 96 || s == 0 {
-            s = owner.slab
+            s = rt.load64(owner + rt.offset_of(DirectContext, slab))
         }
         if s != 0 {
-            slot = rt.load64(s + 16)
+            slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
             if slot != 0 {
-                rt.store64(s + 16, rt.load64(slot))
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
                 rt.store64(slot, s)
             } else {
-                let offset = rt.load64(s + 24)
-                let next = offset + rt.load64(s + 56)
-                if next <= 16384 {
-                    rt.store64(s + 24, next)
-                    rt.store64(s + 8, rt.load64(s + 8) - 1)
-                    slot = s + offset
-                    rt.store64(slot, s)
-                }
+                slot = bump_slot(s)
             }
         }
     }
     if slot != 0 {
-        rt.store64(slot + 8, 0)
-        rt.store64(slot + 16, charge)
-        rt.store64(slot + 24, p)
+        let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
+        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+        rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
+        rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
         if charge != 0 {
-            rt.store64(p, rt.load64(p) - charge)
-            let outstanding = rt.load64(p + 8) + charge
-            rt.store64(p + 8, outstanding)
-            if p == cx.root_payer {
-                let amount = outstanding + cx.charge.frame
-                if amount > cx.charge.phase_peak {
-                    cx.charge.phase_peak = amount
-                    if amount > cx.charge.peak {
-                        cx.charge.peak = amount
-                    }
+            let outstanding = charge_balance(p, charge)
+            if p == rt.load64(ctx + rt.offset_of(DirectContext, root_payer)) {
+                let amount = outstanding
+                    + rt.load64(
+                        ctx
+                            + rt.offset_of(DirectContext, charge)
+                            + rt.offset_of(DirectCharge, frame),
+                    )
+                if amount
+                    > rt.load64(
+                        ctx
+                            + rt.offset_of(DirectContext, charge)
+                            + rt.offset_of(DirectCharge, phase_peak),
+                    ) {
+                    raise_peak(ctx, amount)
                 }
                 // @memory memory_charge(ctx)
             }
         }
-        // @observe trace_block(ctx, slot + 32, n)
-        let ptr = slot + 32
+        // @observe trace_block(ctx, slot + bytes[BlockHeader], n)
+        let ptr = slot + bytes[BlockHeader]
         rt.zero(ptr, 32)
         let mut at = 32
         while at < n {
@@ -2264,7 +409,7 @@ pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8
 
 @private_kernel
 pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc {
-    rt.load64(p - 8)
+    rt.borrow(BlockHeader, p - bytes[BlockHeader]).payer
 }
 
 // A task that has only freed so far has not taken a block the long way.
@@ -2276,8 +421,13 @@ fn learns_plain(ctx: u64) -> bool noalloc {
         && unwatched(ctx)
     if learns {
         let cx = rt.borrow_mut(DirectContext, ctx)
-        if cx.root_payer != 0 && rt.load64(cx.root_payer + 80) == 0 {
-            rt.atomic_store64(cx.root_payer + 80, cx.unit_root, Release)
+        if cx.root_payer != 0
+            && rt.atomic_load64(cx.root_payer + rt.offset_of(DirectPayer, unit), Acquire) == 0 {
+            rt.atomic_store64(
+                cx.root_payer + rt.offset_of(DirectPayer, unit),
+                cx.unit_root,
+                Release,
+            )
         }
         cx.plain_blocks = 1
     }
@@ -2300,33 +450,41 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
         let tls = rt.tls_get()
         let quiet = tls != 0 && (tls & 1) == 0 && (plain(tls) || learns_plain(tls))
         if charge != 0 {
-            let payer = rt.load64(p - 8)
+            let payer = rt.borrow(BlockHeader, p - bytes[BlockHeader]).payer
             if quiet
                 && payer != 0
                 && (
-                    rt.borrow(DirectContext, tls).unit_root == rt.load64(payer + 80)
+                    rt.borrow(DirectContext, tls).unit_root
+                        == rt.atomic_load64(payer + rt.offset_of(DirectPayer, unit), Acquire)
                         || (
-                            tls == rt.load64(payer + 40)
-                                && rt.atomic_load64(payer + 24, Acquire) == 0
+                            tls == rt.borrow(DirectPayer, payer).owner
+                                && rt.atomic_load64(
+                                    payer + rt.offset_of(DirectPayer, closed),
+                                    Acquire,
+                                )
+                                    == 0
                         )
                 )
-                && charge <= rt.load64(payer + 8) {
-                rt.store64(payer + 8, rt.load64(payer + 8) - charge)
-                rt.store64(payer, rt.load64(payer) + charge)
+                && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding)) {
+                credit_balance(payer, charge)
             } else {
                 hirsel_core_refund(payer, charge)
             }
         }
-        let mut s = rt.load64(p - 32)
-        let mut slot = p - 32
-        let flags = rt.load64(p - 24)
+        let mut slot = p - bytes[BlockHeader]
+        let header = rt.borrow(BlockHeader, slot)
+        let mut s = header.base
+        let flags = header.flags
         let mut direct = quiet
         if flags == 0 {
-            direct = quiet && rt.load64(s + 32) == 0
+            direct = quiet && rt.borrow(DirectSlab, s).observer == 0
         } else {
-            direct = quiet && flags < 0x8000000000000000 && (s & 16) != 0 && rt.load64(p - 48) == 0
+            direct = quiet
+                && flags < 0x8000000000000000
+                && (s & 16) != 0
+                && rt.borrow(ExtendedBlockHeader, p - bytes[ExtendedBlockHeader]).observer == 0
             if direct {
-                slot = s - 16
+                slot = s - rt.offset_of(ExtendedBlockHeader, block)
                 s = rt.load64(slot)
             }
         }
@@ -2334,9 +492,10 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
             discard(p)
         } else {
             // @observe trace_free(p)
-            if rt.borrow(DirectContext, tls).unit_root == rt.load64(s + 40) {
-                rt.store64(slot, rt.load64(s + 16))
-                rt.store64(s + 16, slot)
+            if rt.borrow(DirectContext, tls).unit_root
+                == rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire) {
+                rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
             } else {
                 return_slot(s, slot)
             }
@@ -2351,64 +510,75 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
 pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     if p != 0 {
         let ctx = rt.tls_get()
-        let s = rt.load64(p - 32)
-        let payer = rt.load64(p - 8)
-        if rt.load64(p - 24) == 0
+        let s = rt.load64(p - bytes[BlockHeader])
+        let payer = rt.borrow(BlockHeader, p - bytes[BlockHeader]).payer
+        if rt.borrow(BlockHeader, p - bytes[BlockHeader]).flags == 0
             && ctx != 0
             && (ctx & 1) == 0
-            && rt.borrow(DirectContext, ctx).unit_root == rt.load64(s + 40)
-            && plain(ctx)
+            && rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+                == rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
+            && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0
             && (
                 charge == 0
                     || (
                         payer != 0
                             && (
-                                payer == rt.borrow(DirectContext, ctx).payer
-                                    || rt.borrow(DirectContext, ctx).unit_root
-                                        == rt.load64(payer + 80)
+                                payer == rt.load64(ctx + rt.offset_of(DirectContext, payer))
+                                    || rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+                                        == rt.atomic_load64(
+                                            payer + rt.offset_of(DirectPayer, unit),
+                                            Acquire,
+                                        )
                             )
-                            && charge <= rt.load64(payer + 8)
+                            && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding))
                     )
             ) {
             if charge != 0 {
-                rt.store64(payer + 8, rt.load64(payer + 8) - charge)
-                rt.store64(payer, rt.load64(payer) + charge)
+                credit_balance(payer, charge)
             }
             // @observe trace_free(p)
-            rt.store64(p - 32, rt.load64(s + 16))
-            rt.store64(s + 16, p - 32)
+            let slot = p - bytes[BlockHeader]
+            rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
+            rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
         } else {
             hirsel_core_free_miss(0, p, charge)
         }
     }
 }
 
-// Frees a block when that makes no call, by the tests of hirsel_core_free. Otherwise
-// false, and nothing changed: paired callers take hirsel_core_free_miss, which handles
-// lent frames and releases without repeating the fast test.
+// On a miss nothing changed. The paired caller handles lent frames and
+// releases without repeating the fast test.
 @private_kernel
 pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
+    let slot = p - bytes[BlockHeader]
     let mut freed = false
-    if cx.lent_frames == 0 && rt.load64(p - 24) == 0 {
-        let s = rt.load64(p - 32)
-        let unit = cx.unit_root
-        if unit == rt.load64(s + 40) && plain(ctx) {
-            freed = charge == 0
-            if !freed {
-                let payer = rt.load64(p - 8)
-                if payer != 0
-                    && (payer == cx.payer || unit == rt.load64(payer + 80))
-                    && charge <= rt.load64(payer + 8) {
-                    rt.store64(payer + 8, rt.load64(payer + 8) - charge)
-                    rt.store64(payer, rt.load64(payer) + charge)
-                    freed = true
+    if rt.load64(ctx + rt.offset_of(DirectContext, lent_frames)) == 0
+        && rt.load64(slot + rt.offset_of(BlockHeader, flags)) == 0 {
+        let s = rt.load64(slot + rt.offset_of(BlockHeader, base))
+        let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        if unit == rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
+            && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
+            let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
+            if charge == 0
+                || (
+                    payer != 0
+                        && (
+                            payer == rt.load64(ctx + rt.offset_of(DirectContext, payer))
+                                || unit
+                                    == rt.atomic_load64(
+                                        payer + rt.offset_of(DirectPayer, unit),
+                                        Acquire,
+                                    )
+                        )
+                        && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding))
+                ) {
+                if charge != 0 {
+                    credit_balance(payer, charge)
                 }
-            }
-            if freed {
                 // @observe trace_free(p)
-                rt.store64(p - 32, rt.load64(s + 16))
-                rt.store64(s + 16, p - 32)
+                rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
+                freed = true
             }
         }
     }
@@ -2424,7 +594,7 @@ pub fn hirsel_core_free_box(ctx: u64, p: u64, charge: u64) noalloc {
 pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
     let p = cx.payer
-    let n = rt.load64(p)
+    let n = rt.load64(p + rt.offset_of(DirectPayer, room))
     if overflow || n < charge || (cx.test_run != 0 && test_admit(ctx, 1, 0, charge, n)) {
         // @memory memory_refused(p, charge, n, overflow)
         Allocation(
@@ -2438,25 +608,20 @@ pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocat
         )
     } else {
         if charge != 0 {
-            rt.store64(p, n - charge)
+            rt.store64(p + rt.offset_of(DirectPayer, room), n - charge)
             // @memory memory_budget(ctx, p, n - charge)
             if p == cx.root_payer {
                 let shared = cx.owns_pool != 0 && cx.block_observer != 0
                 if shared {
-                    lock(p + 32)
+                    lock(p + rt.offset_of(DirectPayer, mutex))
                 }
                 let frames = cx.charge.frame + charge
                 cx.charge.frame = frames
-                let amount = rt.load64(p + 8) + frames
-                if amount > cx.charge.peak {
-                    cx.charge.peak = amount
-                }
-                if amount > cx.charge.phase_peak {
-                    cx.charge.phase_peak = amount
-                }
+                let amount = rt.borrow(DirectPayer, p).outstanding + frames
+                sample_charge(ctx, amount)
                 // @memory memory_charge(ctx)
                 if shared {
-                    unlock(p + 32)
+                    unlock(p + rt.offset_of(DirectPayer, mutex))
                 }
             }
         }
@@ -2472,15 +637,18 @@ pub fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc {
         if p == cx.root_payer {
             let shared = cx.owns_pool != 0 && cx.block_observer != 0
             if shared {
-                lock(p + 32)
+                lock(p + rt.offset_of(DirectPayer, mutex))
             }
             cx.charge.frame = cx.charge.frame - n
             // @memory memory_charge(ctx)
             if shared {
-                unlock(p + 32)
+                unlock(p + rt.offset_of(DirectPayer, mutex))
             }
         }
-        rt.store64(p, rt.load64(p) + n)
+        rt.store64(
+            p + rt.offset_of(DirectPayer, room),
+            rt.load64(p + rt.offset_of(DirectPayer, room)) + n,
+        )
     }
 }
 
@@ -2520,31 +688,4 @@ pub fn hirsel_core_try_unwrap(p: u64, atomic: bool) -> bool noalloc {
 @private_kernel
 pub fn hirsel_core_arc_decrement_for_replay(p: u64) -> bool noalloc {
     rt.atomic_fetch_sub64(p, 1, AcqRel) == 1
-}
-
-// Reclaim active-slab remote inboxes after an unbound thread (`tls == 0`) posted
-// a refund (signaled in byte 1 of `refund_flag`) without touching CL1 on local or
-// same-unit traffic.
-@private_kernel
-fn drain_slab_inboxes(owner_ctx: u64) noalloc {
-    if bound_unit() == owner_ctx {
-        let owner = rt.borrow(DirectContext, owner_ctx)
-        let small = owner.slab
-        if small != 0 && rt.load64(small + 16) == 0 && rt.atomic_load64(small + 96, Relaxed) != 0 {
-            collect_slots(small, false)
-        }
-        let tiny = owner.tiny_slab
-        if tiny != 0 && rt.load64(tiny + 16) == 0 && rt.atomic_load64(tiny + 96, Relaxed) != 0 {
-            collect_slots(tiny, false)
-        }
-        let heads = slab_heads(owner_ctx)
-        let mut i = 0
-        while i < 5 {
-            let s = rt.load64(heads + i * 8)
-            if s != 0 && rt.load64(s + 16) == 0 && rt.atomic_load64(s + 96, Relaxed) != 0 {
-                collect_slots(s, false)
-            }
-            i = i + 1
-        }
-    }
 }

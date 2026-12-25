@@ -1,0 +1,344 @@
+type RefundScope {
+    grant: u64,
+    payer: u64,
+    reserved: Inline[u64, 3],
+    previous: u64
+}
+
+// Finalizers without a byte grant share this read-only payer. It admits nothing, so nothing
+// writes it, and the parent 1 marks it.
+const zero_payer_slot: Inline[u64, 11] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2]
+
+@private_kernel
+fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
+    // The root task's initial payer precedes any parent slab. Spawned task
+    // payers and nested payers borrow unobserved slab slots whose pins survive
+    // the allocating task until final refund.
+    let mut slab = 0
+    let p = if owner == 0 {
+        acquire_pages(rt.borrow(DirectContext, ctx).root, bytes[DirectPayer])
+    } else {
+        let slot = take_slot(owner, bytes[DirectPayer])
+        slab = rt.load64(slot)
+        rt.zero(slot, bytes[BlockHeader])
+        slot + bytes[BlockHeader]
+    }
+    let unit = if owner == 0 {
+        let u = rt.borrow(DirectContext, ctx).unit_root
+        if u == 0 {
+            ctx
+        } else {
+            u
+        }
+    } else if parent != 0 {
+        rt.borrow(DirectContext, ctx).unit_root
+    } else {
+        0
+    }
+    let account = rt.borrow_mut(DirectPayer, p)
+    account.room = n
+    account.outstanding = 0
+    account.refund_flag = ctx + rt.offset_of(DirectContext, refund_flag)
+    account.closed = 0
+    account.mutex = 0
+    account.owner = ctx
+    account.refunds = 0
+    account.parent = parent
+    account.provider_cells = 0
+    account.slab = slab
+    account.unit = unit
+    p
+}
+
+@private_kernel
+fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
+    funded_from(
+        if parent == 0 {
+            0
+        } else {
+            ctx
+        },
+        ctx,
+        n,
+        parent,
+    )
+}
+
+@private_kernel
+fn charge_balance(p: u64, n: u64) -> u64 noalloc {
+    rt.store64(
+        p + rt.offset_of(DirectPayer, room),
+        rt.load64(p + rt.offset_of(DirectPayer, room)) - n,
+    )
+    let outstanding = rt.load64(p + rt.offset_of(DirectPayer, outstanding)) + n
+    rt.store64(p + rt.offset_of(DirectPayer, outstanding), outstanding)
+    outstanding
+}
+
+@private_kernel
+fn credit_balance(p: u64, n: u64) noalloc {
+    rt.store64(
+        p + rt.offset_of(DirectPayer, outstanding),
+        rt.load64(p + rt.offset_of(DirectPayer, outstanding)) - n,
+    )
+    rt.store64(
+        p + rt.offset_of(DirectPayer, room),
+        rt.load64(p + rt.offset_of(DirectPayer, room)) + n,
+    )
+}
+
+@private_kernel
+fn raise_peak(ctx: u64, amount: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.charge.phase_peak = amount
+    if amount > cx.charge.peak {
+        cx.charge.peak = amount
+    }
+}
+
+// Only the owner writes open balances. A worker checkpoint can read
+// the root charge once a pool exists, so serialize that snapshot.
+@private_kernel
+fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let room = rt.borrow(DirectPayer, p).room
+    let fits = !overflow
+        && n <= room
+        && (cx.test_run == 0 || !test_admit(ctx, kind, 0, n, room))
+        && (cx.sweep.owner == 0 || !injected(ctx, n))
+    // @memory if !fits { memory_refused(p, n, room, overflow) }
+    if fits {
+        if n != 0 {
+            if rt.atomic_load64(p + rt.offset_of(DirectPayer, unit), Acquire) == 0
+                && ctx == rt.borrow(DirectPayer, p).owner {
+                rt.atomic_store64(p + rt.offset_of(DirectPayer, unit), cx.unit_root, Release)
+            }
+            let shared = cx.owns_pool != 0 && cx.block_observer != 0
+            if shared {
+                lock(p + rt.offset_of(DirectPayer, mutex))
+            }
+            let outstanding = charge_balance(p, n)
+            // @memory memory_budget(ctx, p, room - n)
+            if p == cx.root_payer {
+                let amount = outstanding + cx.charge.frame
+                sample_charge(ctx, amount)
+                // @memory memory_charge(ctx)
+            }
+            if shared {
+                unlock(p + rt.offset_of(DirectPayer, mutex))
+            }
+        } else if rt.atomic_load64(p + rt.offset_of(DirectPayer, unit), Acquire) == 0
+            && rt.borrow(DirectPayer, p).parent != 1
+            && ctx == rt.borrow(DirectPayer, p).owner {
+            rt.atomic_store64(p + rt.offset_of(DirectPayer, unit), cx.unit_root, Release)
+        }
+    }
+    fits
+}
+
+// The current payer after it paid `n`, or 0 when it lacks the room or someone watches.
+// Then the general path decides.
+@private_kernel
+fn take_charge(ctx: u64, n: u64) -> u64 noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
+    let room = rt.borrow(DirectPayer, p).room
+    if n <= room && plain(ctx) {
+        if n != 0 {
+            let outstanding = charge_balance(p, n)
+            if p == cx.root_payer {
+                let amount = outstanding + cx.charge.frame
+                if amount > cx.charge.phase_peak {
+                    raise_peak(ctx, amount)
+                }
+                // @memory memory_charge(ctx)
+            }
+        }
+        p
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn debit(p: u64, n: u64, overflow: bool) -> Allocation noalloc {
+    debit_kind(p, n, overflow, 0)
+}
+
+@private_kernel
+fn debit_kind(p: u64, n: u64, overflow: bool, kind: u64) -> Allocation noalloc {
+    let owner = rt.borrow(DirectPayer, p).owner
+    let ctx = if owner != 0 {
+        owner
+    } else {
+        rt.tls_get()
+    }
+    if admit_charge(ctx, p, n, overflow, kind) {
+        Allocation(ptr: p, requested: 0, available: 0)
+    } else {
+        Allocation(
+            ptr: 0,
+            requested: if overflow {
+                0xffffffffffffffff
+            } else {
+                n
+            },
+            available: rt.borrow(DirectPayer, p).room,
+        )
+    }
+}
+
+// The emitter owns available and outstanding while the task is running.
+// A different task posts credit under the slot lock. Closing drains the
+// inbox before forwarding, so only outstanding charges pin a closed slot.
+@private_kernel
+fn drain_slot(p: u64) noalloc {
+    let n = rt.borrow(DirectPayer, p).refunds
+    if n > rt.borrow(DirectPayer, p).outstanding {
+        stop(102)
+    }
+    // @observe if n != 0 { trace_refund(n) }
+    credit_balance(p, n)
+    rt.store64(p + rt.offset_of(DirectPayer, refunds), 0)
+    // @memory memory_payer(p)
+}
+
+// A grant can be funded by another task. Only the active limit chain up
+// through the grant belongs to this task. Resume at the saved payer.
+@private_kernel
+fn drain_chain(first: u64, last: u64) noalloc {
+    let mut p = first
+    while p != 0 && rt.borrow(DirectPayer, p).parent != 1 {
+        let mutex = p + rt.offset_of(DirectPayer, mutex)
+        lock(mutex)
+        drain_slot(p)
+        unlock(mutex)
+        p = if p == last {
+            0
+        } else {
+            rt.borrow(DirectPayer, p).parent
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
+    let flag = ctx + rt.offset_of(DirectContext, refund_flag)
+    if rt.atomic_load64(flag, Relaxed) != 0 {
+        let seen = rt.atomic_exchange64(flag, 0, SeqCst)
+        if seen != 0 {
+            let cx = rt.borrow(DirectContext, ctx)
+            let mut first = cx.payer
+            let mut fs = cx.finalizer_state
+            while fs != 0 {
+                let scope = rt.borrow(RefundScope, fs)
+                // A cancellation shield has no grant and leaves the chain intact.
+                if scope.grant != 0 {
+                    drain_chain(first, scope.grant)
+                    first = scope.payer
+                }
+                fs = scope.previous
+            }
+            drain_chain(first, cx.root_payer)
+            if seen > 1 {
+                drain_slab_inboxes(cx.unit_root)
+            }
+        }
+    }
+}
+
+@private_kernel
+fn settle(first: u64, amount: u64, close: bool) noalloc {
+    let mut p = first
+    let mut n = amount
+    let mut closing = close
+    while p != 0 {
+        let mutex = p + rt.offset_of(DirectPayer, mutex)
+        lock(mutex)
+        let account = rt.borrow_mut(DirectPayer, p)
+        let parent = account.parent
+        if closing {
+            closing = false
+            drain_slot(p)
+            rt.atomic_store64(p + rt.offset_of(DirectPayer, unit), 2, Release)
+            rt.atomic_store64(p + rt.offset_of(DirectPayer, closed), 1, Release)
+            n = account.room
+            account.room = 0
+        } else {
+            let tls = rt.tls_get()
+            if account.closed == 0 && tls != account.owner {
+                account.refunds = account.refunds + n
+                let flag = account.refund_flag
+                if tls == 0 {
+                    rt.atomic_store8(flag + 1, 1, Release)
+                }
+                rt.atomic_store8(flag, 1, Release)
+            } else {
+                if n > account.outstanding {
+                    stop(102)
+                }
+                account.outstanding = account.outstanding - n
+                if account.closed == 0 {
+                    account.room = account.room + n
+                }
+                // @memory memory_payer(p)
+            }
+        }
+        let closed = account.closed != 0
+        let dead = closed && account.outstanding == 0
+        unlock(mutex)
+        if dead {
+            let slab = account.slab
+            if slab == 0 {
+                release_pages(p, bytes[DirectPayer])
+            } else {
+                recycle_slot(slab, p - bytes[BlockHeader])
+            }
+        }
+        p = if closed && n != 0 && parent != 0 && !owner_credit(parent, n) {
+            parent
+        } else {
+            0
+        }
+    }
+}
+
+// The running owner of an open payer credits it without the slot lock, as the emitter
+// owns available and outstanding. False, with nothing changed, sends the credit to settle.
+@private_kernel
+fn owner_credit(p: u64, n: u64) -> bool noalloc {
+    let ctx = rt.tls_get()
+    let unit = if ctx != 0 && (ctx & 1) == 0 {
+        rt.borrow(DirectContext, ctx).unit_root
+    } else {
+        0
+    }
+    let owned = unit != 0
+        && (
+            unit == rt.atomic_load64(p + rt.offset_of(DirectPayer, unit), Acquire)
+                || (
+                    ctx == rt.borrow(DirectPayer, p).owner
+                        && rt.atomic_load64(p + rt.offset_of(DirectPayer, closed), Acquire) == 0
+                )
+        )
+        && (
+            rt.borrow(DirectContext, unit).owns_pool == 0
+                || rt.borrow(DirectContext, unit).block_observer == 0
+        )
+    if owned {
+        let outstanding = rt.borrow(DirectPayer, p).outstanding
+        if n > outstanding {
+            stop(102)
+        }
+        credit_balance(p, n)
+        // @memory memory_payer(p)
+    }
+    owned
+}
+
+@private_kernel
+pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
+    if n != 0 && p != 0 && !owner_credit(p, n) {
+        settle(p, n, false)
+    }
+}

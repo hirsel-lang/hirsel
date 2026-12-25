@@ -1,0 +1,363 @@
+type CacheState {
+    mutex: u64,
+    count: u64
+}
+
+type ArrayPageBin {
+    state: CacheState,
+    slots: Inline[u64, 16],
+    padding: Inline[u64, 6]
+}
+
+type MappingList {
+    state: CacheState,
+    head: u64
+}
+
+type SlabPageCache {
+    free: MappingList,
+    next: u64,
+    end: u64,
+    padding: Inline[u64, 3]
+}
+
+type TaskStackCache {
+    clean: MappingList,
+    scrub: u64,
+    deep: u64,
+    dirty_head: u64,
+    dirty_count: u64,
+    padding: u64
+}
+
+type RootPageCaches {
+    small: Inline[ArrayPageBin, 2],
+    slabs: SlabPageCache,
+    large: Inline[ArrayPageBin, 7],
+    tasks: TaskStackCache,
+    contained: Inline[ArrayPageBin, 2],
+    calls: CallStackCache
+}
+
+// The run-wide counters of the root context, past the end of a child context.
+type RootCounters {
+    watched: u64,
+    generation: u64,
+    padding: Inline[u64, 6],
+    tasks: u64,
+    task_padding: Inline[u64, 7],
+    idle: u64,
+    idle_padding: Inline[u64, 7]
+}
+
+@private_kernel
+fn root_counters(root: u64) -> u64 noalloc {
+    aligned(root + bytes[DirectContext], 64)
+}
+
+@private_kernel
+fn root_caches(root: u64) -> u64 noalloc {
+    root_counters(root) + bytes[RootCounters]
+}
+
+@private_kernel
+fn root_size() -> u64 noalloc {
+    root_caches(0) + bytes[RootPageCaches]
+}
+
+@private_kernel
+fn task_stack_cache(root: u64) -> u64 noalloc {
+    root_caches(root) + rt.offset_of(RootPageCaches, tasks)
+}
+
+@private_kernel
+fn call_stack_cache(root: u64) -> u64 noalloc {
+    root_caches(root) + rt.offset_of(RootPageCaches, calls)
+}
+
+// Indices follow the memory report's 14 rows.
+@private_kernel
+fn page_bin(root: u64, index: u64) -> u64 noalloc {
+    let caches = root_caches(root)
+    if index < 2 {
+        caches + rt.offset_of(RootPageCaches, small) + index * bytes[ArrayPageBin]
+    } else if index == 2 {
+        caches + rt.offset_of(RootPageCaches, slabs)
+    } else if index < 10 {
+        caches + rt.offset_of(RootPageCaches, large) + (index - 3) * bytes[ArrayPageBin]
+    } else if index == 10 {
+        task_stack_cache(root)
+    } else if index < 13 {
+        caches + rt.offset_of(RootPageCaches, contained) + (index - 11) * bytes[ArrayPageBin]
+    } else {
+        call_stack_cache(root)
+    }
+}
+
+@private_kernel
+fn page_bin_limit(index: u64) -> u64 noalloc {
+    if index == 2 {
+        1280
+    } else if index == 10 || index == 13 {
+        1024
+    } else if index <= 5 || index > 10 {
+        16
+    } else {
+        4
+    }
+}
+
+@private_kernel
+fn call_stack_size() -> u64 noalloc {
+    8388608 + 2 * guard_size()
+}
+
+// A stack links through its top word. The guard is at its bottom.
+@private_kernel
+fn mapping_link(root: u64, index: u64, p: u64) -> u64 noalloc {
+    if index == 10 {
+        p + stack_guard() + rt.borrow(DirectContext, root).stack_reserve - 8
+    } else if index == 13 {
+        p + call_stack_size() - 8
+    } else {
+        p
+    }
+}
+
+@private_kernel
+fn linked_bin(index: u64) -> bool noalloc {
+    index == 2 || index == 10 || index == 13
+}
+
+@private_kernel
+fn page_bin_size(index: u64) -> u64 noalloc {
+    let base = 4096 << index
+    if index <= 5 {
+        base
+    } else {
+        base + guard_size()
+    }
+}
+
+@private_kernel
+fn page_class(n: u64) -> u64 noalloc {
+    let mut i = 0
+    while page_bin_size(i) < n {
+        i = i + 1
+    }
+    i
+}
+
+@private_kernel
+fn take_mapping(root: u64, index: u64) -> u64 noalloc {
+    let bin = page_bin(root, index)
+    lock(bin)
+    let p = take_locked(root, index, bin)
+    unlock(bin)
+    p
+}
+
+@private_kernel
+fn take_locked(root: u64, index: u64, bin: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(CacheState, bin)
+    let mut p = 0
+    if state.count != 0 {
+        state.count = state.count - 1
+        if linked_bin(index) {
+            let entries = rt.borrow_mut(MappingList, bin)
+            p = entries.head
+            let link = mapping_link(root, index, p)
+            entries.head = rt.load64(link)
+            rt.store64(link, 0)
+        } else {
+            p = rt.load64(bin + rt.offset_of(ArrayPageBin, slots) + state.count * 8)
+        }
+    }
+    p
+}
+
+@private_kernel
+fn keep_locked(root: u64, index: u64, bin: u64, p: u64) -> bool noalloc {
+    let state = rt.borrow_mut(CacheState, bin)
+    let total = if index == 10 {
+        state.count + rt.borrow(TaskStackCache, bin).dirty_count
+    } else {
+        state.count
+    }
+    let kept = total < page_bin_limit(index)
+    if kept {
+        if linked_bin(index) {
+            let entries = rt.borrow_mut(MappingList, bin)
+            rt.store64(mapping_link(root, index, p), entries.head)
+            entries.head = p
+        } else {
+            rt.store64(bin + rt.offset_of(ArrayPageBin, slots) + state.count * 8, p)
+        }
+        state.count = state.count + 1
+    }
+    kept
+}
+
+@private_kernel
+fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
+    let bin = page_bin(root, index)
+    lock(bin)
+    let kept = keep_locked(root, index, bin, p)
+    unlock(bin)
+    kept
+}
+
+@private_kernel
+fn mapping_size(root: u64, index: u64) -> u64 noalloc {
+    if index == 10 {
+        rt.borrow(DirectContext, root).stack_reserve + stack_guard()
+    } else if index == 11 {
+        guest_stack_size()
+    } else if index == 12 {
+        memory_span()
+    } else if index == 13 {
+        call_stack_size()
+    } else {
+        page_bin_size(index)
+    }
+}
+
+@private_kernel
+fn drain_mappings(root: u64) noalloc {
+    let mut i = 0
+    while i <= 13 {
+        let n = mapping_size(root, i)
+        let mut p = take_mapping(root, i)
+        while p != 0 {
+            unmap(p, n)
+            p = take_mapping(root, i)
+        }
+        i = i + 1
+    }
+    let stacks = rt.borrow_mut(TaskStackCache, task_stack_cache(root))
+    let mut dirty = stacks.dirty_head
+    stacks.dirty_head = 0
+    stacks.dirty_count = 0
+    let sn = mapping_size(root, 10)
+    while dirty != 0 {
+        let next = rt.load64(mapping_link(root, 10, dirty))
+        unmap(dirty, sn)
+        dirty = next
+    }
+    let batch = rt.borrow(SlabPageCache, page_bin(root, 2))
+    if batch.next != batch.end {
+        unmap(batch.next, batch.end - batch.next)
+    }
+}
+
+// A final refund or remote drop may outlive its originating run. Only
+// the currently bound task can give us a live cache on those paths.
+@private_kernel
+fn bound_root() -> u64 noalloc {
+    let ctx = rt.tls_get()
+    if ctx == 0 || (ctx & 1) != 0 {
+        0
+    } else {
+        rt.borrow(DirectContext, ctx).root
+    }
+}
+
+@private_kernel
+fn bound_unit() -> u64 noalloc {
+    let ctx = rt.tls_get()
+    if ctx == 0 || (ctx & 1) != 0 {
+        0
+    } else {
+        rt.borrow(DirectContext, ctx).unit_root
+    }
+}
+
+@private_kernel
+fn slab_owner(ctx: u64) -> u64 noalloc {
+    rt.borrow(DirectContext, ctx).unit_root
+}
+
+@private_kernel
+fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
+    if n > page_bin_size(9) {
+        pages(n)
+    } else {
+        let i = page_class(n)
+        let p = if root == 0 {
+            0
+        } else {
+            take_mapping(root, i)
+        }
+        if p == 0 {
+            pages(page_bin_size(i))
+        } else {
+            rt.zero(p, n)
+            p
+        }
+    }
+}
+
+// The address space that acquire_pages maps for n bytes.
+@private_kernel
+fn page_extent(n: u64) -> u64 noalloc {
+    aligned(
+        if n > 2097152 {
+            n
+        } else {
+            page_bin_size(page_class(n))
+        },
+        guard_size(),
+    )
+}
+
+@private_kernel
+fn release_pages(p: u64, n: u64) noalloc {
+    if n > page_bin_size(9) {
+        unmap(p, n)
+    } else {
+        let root = bound_root()
+        let i = page_class(n)
+        if root == 0 || !keep_mapping(root, i, p) {
+            unmap(p, page_bin_size(i))
+        }
+    }
+}
+
+// Linux keeps 1 MiB clear below every growable stack, and its search for a
+// smaller mapping tries each of those gaps in turn. Map slabs 1.25 MiB at a
+// time so the search passes over them. Slabs are still unmapped singly.
+@private_kernel
+fn map_slab(root: u64, obs: u64) -> u64 noalloc {
+    let bin = page_bin(root, 2)
+    let batch = rt.borrow_mut(SlabPageCache, bin)
+    lock(bin)
+    let mut p = take_locked(root, 2, bin)
+    if p != 0 {
+        unlock(bin)
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_reuses), 1)
+        }
+        rt.zero(p, bytes[DirectSlab])
+    } else if batch.next != batch.end {
+        p = batch.next
+        batch.next = p + 16384
+        unlock(bin)
+    } else {
+        unlock(bin)
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_batch_maps), 1)
+        }
+        p = pages(1310720)
+        lock(bin)
+        let spare = batch.next != batch.end
+        if !spare {
+            batch.next = p + 16384
+            batch.end = p + 1310720
+        }
+        unlock(bin)
+        if spare {
+            unmap(p + 16384, 1310720 - 16384)
+        }
+    }
+    p
+}

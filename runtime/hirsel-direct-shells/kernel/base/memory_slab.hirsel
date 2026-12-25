@@ -1,0 +1,545 @@
+// One active 16 KiB slab per payload class (96, 224, 256, 512, 1056, 2272,
+// 4128). The three largest leave room for a full block header. At most
+// 112 KiB of warm storage per context, apart from full slabs. A context
+// maps a slab only when fewer than an eighth of the slots of each full slab
+// in that class have returned. The five heads over 224 follow the idle task.
+// A context opens the 96 class only once its 224 slab is full, so a short
+// task pins one slab.
+@private_kernel
+fn slab_heads(ctx: u64) -> u64 noalloc {
+    ctx + rt.offset_of(DirectContext, wide_slabs)
+}
+
+// Guards the rings of full slabs and their visits. A thread that returns a slot
+// may take it only while the owner waits for that visit.
+@private_kernel
+fn slab_lock(ctx: u64) -> u64 noalloc {
+    ctx + rt.offset_of(DirectContext, slab_lock)
+}
+
+// The head for a payload over 224 bytes, in the order of wide_stride.
+@private_kernel
+fn wide_head(ctx: u64, n: u64) -> u64 noalloc {
+    slab_heads(ctx)
+        + (
+            if n <= 256 {
+                0
+            } else if n <= 512 {
+                8
+            } else if n <= 1056 {
+                16
+            } else if n <= 2272 {
+                24
+            } else {
+                32
+            }
+        )
+}
+
+// The head for a payload of at most 224 bytes.
+@private_kernel
+fn small_head(ctx: u64, n: u64) -> u64 noalloc {
+    if n <= 96 && rt.borrow(DirectContext, ctx).tiny_slab != 0 {
+        ctx + rt.offset_of(DirectContext, tiny_slab)
+    } else {
+        ctx + rt.offset_of(DirectContext, slab)
+    }
+}
+
+// Nonzero while no test run, fault injection, observer or allocation trace needs to see
+// this context's blocks. The slow path sets it. Whoever installs a watcher clears it.
+@private_kernel
+fn plain(ctx: u64) -> bool noalloc {
+    rt.borrow(DirectContext, ctx).plain_blocks != 0
+}
+
+@private_kernel
+fn watch_blocks(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.plain_blocks = 0
+}
+
+// The slab class for a payload over 224 bytes.
+@private_kernel
+fn wide_stride(n: u64) -> u64 noalloc {
+    if n <= 256 {
+        288
+    } else if n <= 512 {
+        544
+    } else if n <= 1056 {
+        1088
+    } else if n <= 2272 {
+        2304
+    } else {
+        4160
+    }
+}
+
+@private_kernel
+fn observed_size(s: u64, slot: u64) -> u64 noalloc {
+    let shift = if rt.borrow(DirectSlab, s).stride == 128 {
+        7
+    } else {
+        8
+    }
+    s + bytes[DirectSlab] + (((slot - s) >> shift) << 1)
+}
+
+// The first 64 bytes hold the owner's pins on fresh slots, local list, cursor,
+// observation, owner and stride. The next 64 hold the ring's next and
+// previous slabs, the head and visits under slab_lock, then the remote inbox and pins. The next 128 hold
+// one observed size per 256-byte interval, as starts are at least 256 apart. The
+// 128-byte stride takes 256 bytes, one size per 128-byte interval. The six bits
+// above a size number the interval between memory points that allocated it. Slots
+// are cleared as they are handed out, so a reused slab clears only its header
+// here. It leaves the other pages alone, as an idle task may never use them.
+@private_kernel
+fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let root = cx.root
+    let obs = cx.block_observer
+    let s = map_slab(root, obs)
+    // Reserve the owner's pin and enough for any class (at most 125 slots).
+    rt.store64(s + rt.offset_of(DirectSlab, pins), 128)
+    rt.store64(s + rt.offset_of(DirectSlab, fresh), 128)
+    rt.store64(
+        s + rt.offset_of(DirectSlab, cursor),
+        if stride == 128 {
+            384
+        } else {
+            256
+        },
+    )
+    if obs != 0 {
+        retain_extent(obs, 16384)
+        observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_opens), 1)
+    }
+    rt.store64(s + rt.offset_of(DirectSlab, observer), obs)
+    rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), ctx, Release)
+    rt.store64(s + rt.offset_of(DirectSlab, stride), stride)
+    s
+}
+
+@private_kernel
+fn release_slab(s: u64, pins: u64) noalloc {
+    if rt.atomic_fetch_sub64(s + rt.offset_of(DirectSlab, pins), pins, AcqRel) == pins {
+        let obs = rt.borrow(DirectSlab, s).observer
+        let root = bound_root()
+        let kept = root != 0 && keep_mapping(root, 2, s)
+        if !kept {
+            unmap(s, 16384)
+        }
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_closes), 1)
+            if !kept {
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_unmaps), 1)
+            }
+            release_block(obs, 0, 0, 16384, 0)
+        }
+    }
+}
+
+// An inbox counts its slots in the top seven bits, names the newest below them, and
+// has bit 1 set while its slab is full and off its head. A closed inbox is 1.
+@private_kernel
+fn inbox_first(inbox: u64) -> u64 noalloc {
+    inbox & 0x1ffffffffffffe0
+}
+
+// The returned slots at which a full slab with this many slots is reused.
+@private_kernel
+fn reuse_point(slots: u64) -> u64 noalloc {
+    (slots + 7) >> 3
+}
+
+// Each remote drop owns a pin until it publishes its slot. It dereferences the
+// owner only on a visit. A closed inbox means the last outstanding pin reclaims
+// the mapping.
+@private_kernel
+fn return_slot(s: u64, slot: u64) noalloc {
+    let mut inbox = rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire)
+    let mut published = false
+    let mut fresh = 0
+    while !published && inbox != 1 {
+        let first = inbox_first(inbox)
+        // Read fresh only after bit 1 (`inbox & 2`) proves `s` is full and
+        // fresh is immutable, and before CAS publishes our pin away.
+        if (inbox & 2) != 0 {
+            fresh = rt.borrow(DirectSlab, s).fresh
+        }
+        rt.store64(slot, first)
+        let prior = rt.atomic_cas64(
+            s + rt.offset_of(DirectSlab, inbox),
+            inbox,
+            inbox - first + slot + 0x200000000000000,
+            AcqRel,
+        )
+        published = prior == inbox
+        inbox = prior
+    }
+    if !published {
+        release_slab(s, 1)
+    } else if (inbox & 2) != 0 {
+        let returned = (inbox >> 57) + 1
+        let slots = 128 - fresh
+        if returned == slots || returned == reuse_point(slots) {
+            visit_slab(s)
+        }
+    }
+}
+
+// Two returns to a full slab visit its owner: the one that reaches the reuse point
+// and the last. Neither the slab nor its context goes away while a visit is due, so
+// the second to arrive releases an empty slab.
+@private_kernel
+fn visit_slab(s: u64) noalloc {
+    let guard = slab_lock(rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire) - 2)
+    lock(guard)
+    let visits = rt.atomic_load32(s + rt.offset_of(DirectSlab, visits), Acquire) + 1
+    rt.atomic_store32(s + rt.offset_of(DirectSlab, visits), visits, Release)
+    let inbox = rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire)
+    let empty = (inbox >> 57) == 128 - rt.borrow(DirectSlab, s).fresh
+    let done = empty && visits == 2
+    if inbox == 1 {
+        wake_one(s + rt.offset_of(DirectSlab, visits))
+    }
+    if done {
+        unlink_slab(s)
+    } else if !empty && inbox != 1 {
+        unlink_slab(s)
+        link_slab(rt.load64(rt.borrow(DirectSlab, s).head), s)
+    }
+    unlock(guard)
+    if done {
+        release_slab(s, 128)
+    }
+}
+
+@private_kernel
+fn link_slab(after: u64, s: u64) noalloc {
+    let next = rt.borrow(DirectSlab, after).next
+    rt.store64(s + rt.offset_of(DirectSlab, next), next)
+    rt.store64(s + rt.offset_of(DirectSlab, previous), after)
+    rt.store64(next + rt.offset_of(DirectSlab, previous), s)
+    rt.store64(after + rt.offset_of(DirectSlab, next), s)
+}
+
+@private_kernel
+fn unlink_slab(s: u64) noalloc {
+    let next = rt.borrow(DirectSlab, s).next
+    let previous = rt.borrow(DirectSlab, s).previous
+    rt.store64(previous + rt.offset_of(DirectSlab, next), next)
+    rt.store64(next + rt.offset_of(DirectSlab, previous), previous)
+}
+
+// Makes the slots returned to a full slab the owner's, unless all have returned
+// and its last visitor is about to release it.
+@private_kernel
+fn reopen_slab(ctx: u64, s: u64) -> bool noalloc {
+    let slots = 128 - rt.borrow(DirectSlab, s).fresh
+    let mut inbox = rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire)
+    let mut taken = false
+    while !taken && (inbox >> 57) != slots {
+        let prior = rt.atomic_cas64(s + rt.offset_of(DirectSlab, inbox), inbox, 0, AcqRel)
+        taken = prior == inbox
+        if !taken {
+            inbox = prior
+        }
+    }
+    if taken {
+        rt.store64(s + rt.offset_of(DirectSlab, local_free), inbox_first(inbox))
+        rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), ctx, Release)
+        rt.atomic_store32(s + rt.offset_of(DirectSlab, visits), 0, Release)
+    }
+    taken
+}
+
+// Each head's active slab starts a ring of the class's full slabs, those past their
+// reuse point first. Advancing the head along the ring leaves the old slab last.
+// A slab that never gave way has no ring.
+@private_kernel
+fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
+    let guard = slab_lock(ctx)
+    lock(guard)
+    if rt.borrow(DirectSlab, s).next == 0 {
+        rt.store64(s + rt.offset_of(DirectSlab, next), s)
+        rt.store64(s + rt.offset_of(DirectSlab, previous), s)
+    }
+    let mut active = rt.borrow(DirectSlab, s).next
+    let mut found = false
+    while !found
+        && active != s
+        && rt.atomic_load32(active + rt.offset_of(DirectSlab, visits), Acquire) != 0 {
+        found = reopen_slab(ctx, active)
+        if !found {
+            active = rt.borrow(DirectSlab, active).next
+        }
+    }
+    if !found {
+        unlock(guard)
+        active = fresh_slab(ctx, rt.borrow(DirectSlab, s).stride)
+        lock(guard)
+        link_slab(s, active)
+    }
+    rt.store64(head, active)
+    rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), ctx + 2, Release)
+    rt.store64(s + rt.offset_of(DirectSlab, head), head)
+    let returned = rt.atomic_fetch_add64(s + rt.offset_of(DirectSlab, inbox), 2, AcqRel) >> 57
+    let slots = 128 - rt.borrow(DirectSlab, s).fresh
+    // Slots returned since the refill began came without a visit.
+    let visited = returned >= reuse_point(slots)
+    if visited {
+        rt.atomic_store32(s + rt.offset_of(DirectSlab, visits), 1, Release)
+        unlink_slab(s)
+        if returned != slots {
+            link_slab(active, s)
+        }
+    }
+    unlock(guard)
+    if returned == slots {
+        release_slab(s, 128)
+    }
+}
+
+// Detach all returns in one exchange. Every listed slot holds one pin.
+// Closing seals the owner word to `2` (bit 1 set, matching neither any aligned
+// unit context nor an unbound thread's `0`) and seals the inbox before releasing
+// the owner's pins, so an in-flight publisher either joins this batch or spends
+// its pin independently, and no later unit reusing `unit_root`'s address can
+// take the local free path on this closed slab.
+@private_kernel
+fn collect_slots(s: u64, closing: bool) noalloc {
+    if closing {
+        if rt.borrow(DirectSlab, s).next != 0 {
+            close_ring(s)
+        }
+        rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), 2, Release)
+    }
+    let inbox = rt.atomic_exchange64(
+        s + rt.offset_of(DirectSlab, inbox),
+        if closing {
+            1
+        } else {
+            0
+        },
+        AcqRel,
+    )
+    if closing {
+        release_slab(
+            s,
+            rt.borrow(DirectSlab, s).fresh
+                + (inbox >> 57)
+                + listed(rt.borrow(DirectSlab, s).local_free),
+        )
+    } else {
+        rt.store64(s + rt.offset_of(DirectSlab, local_free), inbox_first(inbox))
+    }
+}
+
+@private_kernel
+fn listed(first: u64) -> u64 noalloc {
+    let mut slot = first
+    let mut n = 0
+    while slot != 0 {
+        n = n + 1
+        slot = rt.load64(slot)
+    }
+    n
+}
+
+// Every inbox closes before any slab goes, as a visit to an open slab moves it.
+// After all due visits finish, seal each closed slab's owner word to `2`.
+@private_kernel
+fn close_ring(active: u64) noalloc {
+    let guard = slab_lock(rt.atomic_load64(active + rt.offset_of(DirectSlab, owner), Acquire))
+    lock(guard)
+    let mut s = rt.borrow(DirectSlab, active).next
+    while s != active {
+        rt.store64(
+            s + rt.offset_of(DirectSlab, closed_inbox),
+            rt.atomic_exchange64(s + rt.offset_of(DirectSlab, inbox), 1, AcqRel),
+        )
+        s = rt.borrow(DirectSlab, s).next
+    }
+    s = rt.borrow(DirectSlab, active).next
+    while s != active {
+        let returned = rt.borrow(DirectSlab, s).closed_inbox >> 57
+        let slots = 128 - rt.borrow(DirectSlab, s).fresh
+        let due = if returned == slots {
+            2
+        } else if returned >= reuse_point(slots) {
+            1
+        } else {
+            0
+        }
+        while rt.atomic_load32(s + rt.offset_of(DirectSlab, visits), Acquire) != due {
+            let visits = rt.atomic_load32(s + rt.offset_of(DirectSlab, visits), Acquire)
+            unlock(guard)
+            park_worker(s + rt.offset_of(DirectSlab, visits), visits)
+            lock(guard)
+        }
+        s = rt.borrow(DirectSlab, s).next
+    }
+    unlock(guard)
+    s = rt.borrow(DirectSlab, active).next
+    while s != active {
+        let next = rt.borrow(DirectSlab, s).next
+        rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), 2, Release)
+        release_slab(
+            s,
+            rt.borrow(DirectSlab, s).fresh + (rt.borrow(DirectSlab, s).closed_inbox >> 57),
+        )
+        s = next
+    }
+}
+
+@private_kernel
+fn close_slabs(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let small = cx.slab
+    if small != 0 {
+        collect_slots(small, true)
+        cx.slab = 0
+    }
+    let tiny = cx.tiny_slab
+    if tiny != 0 {
+        collect_slots(tiny, true)
+        cx.tiny_slab = 0
+    }
+    let mut i = 0
+    while i < 5 {
+        let head = slab_heads(ctx) + i * 8
+        let s = rt.load64(head)
+        if s != 0 {
+            collect_slots(s, true)
+            rt.store64(head, 0)
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn pop_slot(s: u64) -> u64 noalloc {
+    let slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
+    if slot != 0 {
+        rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
+        rt.store64(slot, s)
+    }
+    slot
+}
+
+@private_kernel
+fn bump_slot(s: u64) -> u64 noalloc {
+    let slab = rt.borrow_mut(DirectSlab, s)
+    let offset = slab.cursor
+    let next = offset + slab.stride
+    if next > 16384 {
+        0
+    } else {
+        slab.cursor = next
+        slab.fresh = slab.fresh - 1
+        let slot = s + offset
+        rt.store64(slot, s)
+        slot
+    }
+}
+
+// The slot names its slab. The caller writes the rest of the header and clears
+// the payload.
+@private_kernel
+fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
+    let owner = slab_owner(ctx)
+    let head = if n <= 224 {
+        small_head(owner, n)
+    } else {
+        wide_head(owner, n)
+    }
+    let s = rt.load64(head)
+    let mut slot = 0
+    if s != 0 {
+        slot = pop_slot(s)
+        if slot == 0 {
+            slot = bump_slot(s)
+        }
+    }
+    if slot == 0 {
+        refill_slot(owner, head, n)
+    } else {
+        slot
+    }
+}
+
+// The active slab is missing, has returned slots or is full.
+@private_kernel
+fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
+    let s = rt.load64(head)
+    if s == 0 {
+        rt.store64(
+            head,
+            fresh_slab(
+                ctx,
+                if n <= 224 {
+                    256
+                } else {
+                    wide_stride(n)
+                },
+            ),
+        )
+    } else if rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire) != 0 {
+        collect_slots(s, false)
+    } else if n <= 96 && head == ctx + rt.offset_of(DirectContext, slab) {
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        cx.tiny_slab = fresh_slab(ctx, 128)
+    } else {
+        replace_slab(ctx, head, s)
+    }
+    take_slot(ctx, n)
+}
+
+// A slab off its head has the owner word `unit_root + 2`, and a closed slab has `2`
+// (stored before `unit_root` can ever be recycled). No thread's unit word (`0` or an
+// aligned unit context pointer) ever has bit 1 set, so matching the slab owner on CL0 alone
+// proves `s` is open, active, and owned by this unit.
+@private_kernel
+fn recycle_slot(s: u64, slot: u64) noalloc {
+    let unit = bound_unit()
+    if unit != 0 && unit == rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire) {
+        rt.store64(slot, rt.borrow(DirectSlab, s).local_free)
+        rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
+    } else {
+        return_slot(s, slot)
+    }
+}
+
+// Reclaim active-slab remote inboxes after an unbound thread (`tls == 0`) posted
+// a refund (signaled in byte 1 of `refund_flag`) without touching CL1 on local or
+// same-unit traffic.
+@private_kernel
+fn drain_slab_inboxes(owner_ctx: u64) noalloc {
+    if bound_unit() == owner_ctx {
+        let owner = rt.borrow(DirectContext, owner_ctx)
+        let small = owner.slab
+        if small != 0
+            && rt.borrow(DirectSlab, small).local_free == 0
+            && rt.atomic_load64(small + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
+            collect_slots(small, false)
+        }
+        let tiny = owner.tiny_slab
+        if tiny != 0
+            && rt.borrow(DirectSlab, tiny).local_free == 0
+            && rt.atomic_load64(tiny + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
+            collect_slots(tiny, false)
+        }
+        let heads = slab_heads(owner_ctx)
+        let mut i = 0
+        while i < 5 {
+            let s = rt.load64(heads + i * 8)
+            if s != 0
+                && rt.borrow(DirectSlab, s).local_free == 0
+                && rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
+                collect_slots(s, false)
+            }
+            i = i + 1
+        }
+    }
+}

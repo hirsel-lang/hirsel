@@ -1,0 +1,255 @@
+const alloc_trace_env: Inline[u64, 3] = [0x505f4c4553524948, 0x4f4c4c415f464f52, 0x0000000044465f43]
+
+const alloc_rate_env: Inline[u64, 3] = [0x505f4c4553524948, 0x4f4c4c415f464f52, 0x455441525f43]
+
+type AllocStream {
+    header: u64,
+    window: u64,
+    base: u64,
+    cursor: u64,
+    rate: u64,
+    random: u64,
+    remaining: u64,
+    free: u64,
+    buckets: u64,
+    survival: Inline[u64, 64]
+}
+
+@private_kernel
+fn alloc_stream(ks: u64) -> u64 noalloc {
+    rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Acquire)
+}
+
+// Q62 product. survival[i] is the chance of skipping 2^i bytes.
+@private_kernel
+fn trace_product(a: u64, b: u64) -> u64 noalloc {
+    let x = a & 0x7fffffff
+    let y = b & 0x7fffffff
+    let high = (a >> 31) * (b >> 31)
+    high + ((((x * y) >> 31) + x * (b >> 31) + y * (a >> 31)) >> 31)
+}
+
+@private_kernel
+fn trace_interval(stream: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(AllocStream, stream)
+    s.random = s.random + 0x9e3779b97f4a7c15
+    let a = (s.random ^ (s.random >> 30)) * 0xbf58476d1ce4e5b9
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
+    let draw = (b ^ (b >> 31)) >> 2
+    let mut chance = 1 << 62
+    let mut skipped = 0
+    let mut i = 63
+    while i != 0 {
+        i = i - 1
+        let p = trace_product(
+            chance,
+            rt.load64(stream + rt.offset_of(AllocStream, survival) + i * 8),
+        )
+        if p > draw {
+            chance = p
+            skipped = skipped | (1 << i)
+        }
+    }
+    skipped + 1
+}
+
+@private_kernel
+fn trace_start(stream: u64, setting: u64) noalloc {
+    let s = rt.borrow_mut(AllocStream, stream)
+    let mut p = setting
+    while rt.load8(p) >= 48 && rt.load8(p) <= 57 && s.rate <= 1099511627776 {
+        s.rate = s.rate * 10 + rt.load8(p) - 48
+        p = p + 1
+    }
+    if rt.load8(p) != 0 || s.rate == 0 || s.rate > 1099511627776 {
+        stop(74)
+    }
+    let header = rt.syscall(9, 0, 4194304, 3, 1, 198, 0)
+    if rt.sys_errno(header) == 0 {
+        s.header = header
+        s.window = header
+        s.cursor = 16
+        rt.atomic_store64(header + 8, s.cursor, Release)
+        s.random = rt.load64(header)
+    } else {
+        s.random = host_nanos(alloc_trace_clock())
+    }
+    if s.rate > 1 {
+        s.buckets = pages(65536)
+        let mut v = (1 << 62) - quotient(1 << 62, s.rate)
+        let mut i = 0
+        while i < 64 {
+            rt.store64(stream + rt.offset_of(AllocStream, survival) + i * 8, v)
+            v = trace_product(v, v)
+            i = i + 1
+        }
+        s.remaining = trace_interval(stream)
+        trace_record(stream, 272, 1, s.rate, 0)
+    }
+}
+
+@private_kernel
+fn alloc_trace_init() -> u64 noalloc {
+    let ks = kernel_state()
+    let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
+    lock(mutex)
+    let mut mode = alloc_stream(ks)
+    if mode == 0 {
+        let val = c.getenv(rt.global(alloc_trace_env))
+        mode = 1
+        if val != 0
+            && rt.load8(val) == 49
+            && rt.load8(val + 1) == 57
+            && rt.load8(val + 2) == 56
+            && rt.load8(val + 3) == 0
+            && alloc_trace_fd_open() {
+            mode = pages(bytes[AllocStream])
+            let setting = c.getenv(rt.global(alloc_rate_env))
+            if setting != 0 && alloc_trace_clock() == 1 {
+                trace_start(mode, setting)
+            }
+        }
+        rt.atomic_store64(ks + rt.offset_of(KernelState, alloc_trace), mode, Release)
+    }
+    unlock(mutex)
+    if mode == 1 {
+        0
+    } else {
+        ks
+    }
+}
+
+@private_kernel
+fn alloc_trace_state() -> u64 noalloc {
+    let ks = rt.atomic_load64(rt.process_word(), Acquire)
+    let mode = if ks == 0 {
+        0
+    } else {
+        alloc_stream(ks)
+    }
+    if mode == 0 {
+        alloc_trace_init()
+    } else if mode == 1 {
+        0
+    } else {
+        ks
+    }
+}
+
+// A publication includes all the caller frames of the allocation. Keep the
+// first mapping for its cursor while advancing the data window.
+@private_kernel
+fn trace_append(stream: u64, buf: u64, n: u64) noalloc {
+    let s = rt.borrow_mut(AllocStream, stream)
+    if s.header == 0 {
+        let mut off = 0
+        while off < n {
+            let rc = alloc_trace_write(buf + off, n - off)
+            if rt.sys_errno(rc) != 4 {
+                if rt.sys_errno(rc) != 0 || rc == 0 {
+                    stop(74)
+                }
+                off = off + rc
+            }
+        }
+    } else {
+        if s.cursor + n > s.base + 4194304 {
+            let base = s.cursor & 0xffffffffffff0000
+            if rt.syscall(77, 198, base + 4194304) != 0 {
+                stop(74)
+            }
+            let window = rt.syscall(9, 0, 4194304, 3, 1, 198, base)
+            if rt.sys_errno(window) != 0 {
+                stop(74)
+            }
+            if s.base != 0 {
+                let closed = rt.syscall(11, s.window, 4194304)
+            }
+            s.window = window
+            s.base = base
+        }
+        rt.copy(s.window + (s.cursor - s.base), buf, n)
+        s.cursor = s.cursor + n
+        rt.atomic_store64(s.header + 8, s.cursor, Release)
+    }
+}
+
+@private_kernel
+fn trace_record(stream: u64, tag: u64, address: u64, size: u64, value: u64) noalloc {
+    let rec = rt.stack_alloc(40, 8)
+    rt.store64(rec, host_nanos(alloc_trace_clock()))
+    rt.store64(rec + 8, address)
+    rt.store64(rec + 16, size)
+    rt.store64(rec + 24, tag)
+    rt.store64(rec + 32, value)
+    trace_append(stream, rec, 40)
+}
+
+@private_kernel
+fn trace_bucket(stream: u64, p: u64) -> u64 noalloc {
+    let s = rt.borrow(AllocStream, stream)
+    s.buckets + (((p >> 3) * 0x9e3779b97f4a7c15) >> 51) * 8
+}
+
+@private_kernel
+fn trace_keep(stream: u64, p: u64, size: u64) -> bool noalloc {
+    let s = rt.borrow_mut(AllocStream, stream)
+    if s.rate <= 1 {
+        true
+    } else if size != 0 && size < s.remaining {
+        s.remaining = s.remaining - size
+        false
+    } else {
+        if size != 0 {
+            s.remaining = trace_interval(stream)
+        }
+        if s.free == 0 {
+            let block = pages(16384)
+            let mut i = 0
+            while i < 16384 {
+                rt.store64(block + i, s.free)
+                s.free = block + i
+                i = i + 16
+            }
+        }
+        let bucket = trace_bucket(stream, p)
+        let entry = s.free
+        s.free = rt.load64(entry)
+        rt.store64(entry, rt.load64(bucket))
+        rt.store64(entry + 8, p)
+        rt.store64(bucket, entry)
+        true
+    }
+}
+
+@private_kernel
+fn trace_member(stream: u64, p: u64, remove: bool) -> bool noalloc {
+    let s = rt.borrow_mut(AllocStream, stream)
+    if s.rate <= 1 {
+        true
+    } else {
+        let mut link = trace_bucket(stream, p)
+        while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != p {
+            link = rt.load64(link)
+        }
+        let entry = rt.load64(link)
+        if remove && entry != 0 {
+            rt.store64(link, rt.load64(entry))
+            rt.store64(entry, s.free)
+            s.free = entry
+        }
+        entry != 0
+    }
+}
+
+@private_kernel
+fn alloc_trace_emit(ks: u64, address: u64, size: u64, class: u64, pc: u64) noalloc {
+    let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
+    lock(mutex)
+    let stream = alloc_stream(ks)
+    // @memory if class == 256 { memory_remove(ks, address) }
+    if class != 256 || trace_member(stream, address, true) {
+        trace_record(stream, class, address, size, pc)
+    }
+    unlock(mutex)
+}

@@ -58,6 +58,54 @@ static void assert_room(Context *ctx, uint64_t room) {
     assert(!check.pointer && check.capacity.available == room);
 }
 
+// Draining a stack of transferred grants must reach every suspended local
+// scope, but never follow a grant's funding edge into another running task.
+static void verify_grant_refunds(void) {
+    enum { ROOM = 8192, GRANT = 512, FRAME = 37, DEPTH = 3 };
+    void *resources[DEPTH], *pending[DEPTH + 1];
+    Context *source = hirsel_core_context_new(ROOM);
+    Context *receiver = hirsel_core_context_new(ROOM);
+    hirsel_core_task_bind(source);
+    void *foreign = allocate(source);
+    for (int i = 0; i < DEPTH; ++i) {
+        resources[i] = hirsel_core_resource_alloc(source, 8, 8, 8, GRANT).pointer;
+        assert(resources[i]);
+    }
+    const uint64_t remaining = ROOM - DEPTH * (GRANT + 8 + 32);
+    hirsel_core_task_bind(receiver);
+    for (int i = 0; i <= DEPTH; ++i) {
+        if (i) hirsel_core_finalizer_begin(receiver, resources[i - 1]);
+        assert(hirsel_core_frame_admit(receiver, FRAME, false).pointer);
+        pending[i] = allocate(receiver);
+    }
+    hirsel_core_free(foreign, SIZE);
+    for (int i = 0; i <= DEPTH; ++i) {
+        pthread_t worker;
+        assert(!pthread_create(&worker, NULL, foreign_miss_worker, pending[i]));
+        assert(!pthread_join(worker, NULL));
+    }
+    hirsel_core_refunds_drain(receiver);
+    hirsel_core_task_bind(source);
+    assert_room(source, remaining - SIZE);
+    hirsel_core_refunds_drain(source);
+    assert_room(source, remaining);
+    hirsel_core_task_bind(receiver);
+    for (int i = DEPTH; i >= 0; --i) {
+        assert_room(receiver, (i ? GRANT : ROOM) - FRAME);
+        hirsel_core_frame_refund(receiver, FRAME);
+        if (i) {
+            hirsel_core_finalizer_end(receiver, resources[i - 1]);
+            hirsel_core_resource_free(resources[i - 1], 8);
+        }
+    }
+    assert_room(receiver, ROOM);
+    hirsel_core_context_free(receiver);
+    hirsel_core_task_bind(source);
+    hirsel_core_refunds_drain(source);
+    assert_room(source, ROOM);
+    hirsel_core_context_free(source);
+}
+
 static void release(Context *ctx, void *p) {
     if (!hirsel_core_free_small(ctx, p, SIZE)) hirsel_core_free_miss(ctx, p, SIZE);
 }
@@ -668,7 +716,7 @@ static void verify_extended_bins_and_slabs(void) {
         hirsel_core_free(held[i], SMALL);
     }
 
-    // 2. Extended PageBin classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (+1 page slop).
+    // 2. Extended page classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (+1 page slop).
     // Each bin caches at most 4 mappings; the 5th free must unmap immediately.
     const size_t bin_sizes[] = {262144, 524288, 1048576, 2097152};
     for (size_t b = 0; b < sizeof(bin_sizes) / sizeof(bin_sizes[0]); ++b) {
@@ -1039,8 +1087,11 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
         // repeatedly drain refunds while 4 remote threads race in return_slot,
         // visit_slab, and refund_flag publication.
         for (size_t k = 0; k < extra; ++k) {
+            uint64_t frame = 1 + (k * 73 + round) % 4096;
+            assert(hirsel_core_frame_admit(ctx, frame, false).pointer);
             hirsel_core_refunds_drain(ctx);
             owner_blocks[k] = stamped(ctx, n, count + k);
+            hirsel_core_frame_refund(ctx, frame);
         }
         for (size_t k = 0; k < extra; ++k) {
             hirsel_core_refunds_drain(ctx);
@@ -1273,6 +1324,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     verify_alloc_observer(memory);
+    verify_grant_refunds();
     verify_drain_reentrant_and_failure();
     verify_blocks();
     for (int atomic = 0; atomic <= 1; ++atomic) {

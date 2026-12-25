@@ -1,16 +1,48 @@
-struct Allocation { ptr: u64, requested: u64, available: u64 }
-struct Pair { first: u64, second: u64 }
+type BlockHeader {
+    base: u64,
+    flags: u64,
+    charge: u64,
+    payer: u64
+}
+
+type DirectSlab {
+    refs: u64,
+    mutex: u64,
+    local_free: u64,
+    cursor: u64,
+    full: u64,
+    shelf: u64,
+    next: u64,
+    previous: u64
+}
+
+type Allocation {
+    ptr: u64,
+    requested: u64,
+    available: u64
+}
+
+type Pair {
+    first: u64,
+    second: u64
+}
 
 @private_kernel
-pub fn hirsel_core_count_overflow() noalloc { stop(73) }
+pub fn hirsel_core_count_overflow() noalloc {
+    stop(73)
+}
 
 @private_kernel
-pub fn hirsel_core_null_walk() noalloc { stop(102) }
+pub fn hirsel_core_null_walk() noalloc {
+    stop(102)
+}
 
 // 0 is free, 1 is held and 2 is held with threads that may be asleep.
 @private_kernel
 fn lock(p: u64) noalloc {
-    if rt.atomic_cas64(p, 0, 1, Acquire) != 0 { lock_contended(p) }
+    if rt.atomic_cas64(p, 0, 1, Acquire) != 0 {
+        lock_contended(p)
+    }
 }
 
 @private_kernel
@@ -20,34 +52,48 @@ fn lock_contended(p: u64) noalloc {
     while held && spins != 0 {
         rt.spin_hint()
         spins = spins - 1
-        if rt.atomic_load64(p, Relaxed) == 0 { held = rt.atomic_cas64(p, 0, 1, Acquire) != 0 }
+        if rt.atomic_load64(p, Relaxed) == 0 {
+            held = rt.atomic_cas64(p, 0, 1, Acquire) != 0
+        }
     }
     while held {
         held = rt.atomic_exchange64(p, 2, AcqRel) != 0
-        if held { park_worker(p, 2) }
+        if held {
+            park_worker(p, 2)
+        }
     }
 }
 
 // The next holder may free the lock, so a wake uses only its address.
 @private_kernel
 fn unlock(p: u64) noalloc {
-    if rt.atomic_exchange64(p, 0, AcqRel) == 2 { wake_one(p) }
+    if rt.atomic_exchange64(p, 0, AcqRel) == 2 {
+        wake_one(p)
+    }
 }
 
 @private_kernel
-fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
+fn aligned(p: u64, a: u64) -> u64 noalloc {
+    (p + a - 1) & (0 - a)
+}
 
 // A slab retains one reference for its allocating context and one for each
 // live block. A result can outlive the task that allocated it. A reused
 // block is cleared, because a new one starts as zero pages.
 @private_kernel
 fn release_slab(s: u64) noalloc {
-    if rt.atomic_fetch_sub64(s, 1, AcqRel) == 1 { settle_slab(s) }
+    if rt.atomic_fetch_sub64(s + rt.offset_of(DirectSlab, refs), 1, AcqRel) == 1 {
+        settle_slab(s)
+    }
 }
 
 @private_kernel
 fn settle_slab(s: u64) noalloc {
-    if rt.load64(s + 40) == 0 { unmap(s, 65536) } else { visit_slab(s) }
+    if rt.borrow(DirectSlab, s).shelf == 0 {
+        unmap(s, 65536)
+    } else {
+        visit_slab(s)
+    }
 }
 
 // A context that fills a slab shares a shelf with its slabs, which lists the
@@ -57,69 +103,79 @@ fn settle_slab(s: u64) noalloc {
 // takes the other 223 back and shelves it, and once more when it is empty.
 @private_kernel
 fn visit_slab(s: u64) noalloc {
-    let shelf = rt.load64(s + 40)
+    let shelf = rt.borrow(DirectSlab, s).shelf
     let mut empty = true
-    if rt.load64(s + 32) != 0 {
-        lock(shelf + 8)
-        if rt.load64(s + 48) == 0 {
-            let next = rt.load64(shelf + 48)
-            rt.store64(s + 48, next)
-            rt.store64(s + 56, shelf)
-            rt.store64(next + 56, s)
-            rt.store64(shelf + 48, s)
-            empty = rt.atomic_fetch_add64(s, 223, AcqRel) == 0 - 223
+    if rt.borrow(DirectSlab, s).full != 0 {
+        lock(shelf + rt.offset_of(DirectSlab, mutex))
+        if rt.borrow(DirectSlab, s).next == 0 {
+            let next = rt.borrow(DirectSlab, shelf).next
+            rt.store64(s + rt.offset_of(DirectSlab, next), next)
+            rt.store64(s + rt.offset_of(DirectSlab, previous), shelf)
+            rt.store64(next + rt.offset_of(DirectSlab, previous), s)
+            rt.store64(shelf + rt.offset_of(DirectSlab, next), s)
+            empty = rt.atomic_fetch_add64(s + rt.offset_of(DirectSlab, refs), 223, AcqRel)
+                == 0 - 223
         }
-        if empty { unshelve(s) }
-        unlock(shelf + 8)
+        if empty {
+            unshelve(s)
+        }
+        unlock(shelf + rt.offset_of(DirectSlab, mutex))
     }
     if empty {
         unmap(s, 65536)
-        if rt.atomic_fetch_sub64(shelf, 1, AcqRel) == 1 { unmap(shelf, 64) }
+        if rt.atomic_fetch_sub64(shelf + rt.offset_of(DirectSlab, refs), 1, AcqRel) == 1 {
+            unmap(shelf, bytes[DirectSlab])
+        }
     }
 }
 
 @private_kernel
 fn unshelve(s: u64) noalloc {
-    let next = rt.load64(s + 48)
-    let previous = rt.load64(s + 56)
-    rt.store64(previous + 48, next)
-    rt.store64(next + 56, previous)
+    let next = rt.borrow(DirectSlab, s).next
+    let previous = rt.borrow(DirectSlab, s).previous
+    rt.store64(previous + rt.offset_of(DirectSlab, next), next)
+    rt.store64(next + rt.offset_of(DirectSlab, previous), previous)
 }
 
 // Passes only empty slabs, which their last visitor is about to release.
 @private_kernel
 fn reopen_slab(shelf: u64) -> u64 noalloc {
-    lock(shelf + 8)
-    let mut s = rt.load64(shelf + 48)
+    lock(shelf + rt.offset_of(DirectSlab, mutex))
+    let mut s = rt.borrow(DirectSlab, shelf).next
     let mut found = false
     while !found && s != shelf {
-        let refs = rt.atomic_load64(s, Acquire)
+        let refs = rt.atomic_load64(s + rt.offset_of(DirectSlab, refs), Acquire)
         if refs == 0 {
-            s = rt.load64(s + 48)
+            s = rt.borrow(DirectSlab, s).next
         } else {
-            found = rt.atomic_cas64(s, refs, refs + 1, AcqRel) == refs
+            found = rt.atomic_cas64(s + rt.offset_of(DirectSlab, refs), refs, refs + 1, AcqRel)
+                == refs
         }
     }
     if found {
         unshelve(s)
-        rt.store64(s + 32, 0)
-        rt.store64(s + 48, 0)
+        rt.store64(s + rt.offset_of(DirectSlab, full), 0)
+        rt.store64(s + rt.offset_of(DirectSlab, next), 0)
     }
-    unlock(shelf + 8)
-    if found { s } else { 0 }
+    unlock(shelf + rt.offset_of(DirectSlab, mutex))
+    if found {
+        s
+    } else {
+        0
+    }
 }
 
 // Takes a slot from a shelved slab, or else from a new one, in place of a full slab.
 @private_kernel
 fn replace_slab(ctx: u64, full: u64, n: u64) -> u64 noalloc {
-    let mut shelf = rt.load64(full + 40)
+    let mut shelf = rt.borrow(DirectSlab, full).shelf
     let mut s = 0
     if shelf == 0 {
-        shelf = pages(64)
-        rt.store64(shelf, 1)
-        rt.store64(shelf + 48, shelf)
-        rt.store64(shelf + 56, shelf)
-        rt.store64(full + 40, shelf)
+        shelf = pages(bytes[DirectSlab])
+        rt.store64(shelf + rt.offset_of(DirectSlab, refs), 1)
+        rt.store64(shelf + rt.offset_of(DirectSlab, next), shelf)
+        rt.store64(shelf + rt.offset_of(DirectSlab, previous), shelf)
+        rt.store64(full + rt.offset_of(DirectSlab, shelf), shelf)
     } else {
         s = reopen_slab(shelf)
     }
@@ -127,21 +183,23 @@ fn replace_slab(ctx: u64, full: u64, n: u64) -> u64 noalloc {
     if s == 0 {
         s = pages(65536)
         p = s + 256
-        rt.store64(s, 1)
-        rt.store64(s + 24, 512)
-        rt.store64(s + 40, shelf)
-        let old = rt.atomic_fetch_add64(shelf, 1, Relaxed)
+        rt.store64(s + rt.offset_of(DirectSlab, refs), 1)
+        rt.store64(s + rt.offset_of(DirectSlab, cursor), 512)
+        rt.store64(s + rt.offset_of(DirectSlab, shelf), shelf)
+        let old = rt.atomic_fetch_add64(shelf + rt.offset_of(DirectSlab, refs), 1, Relaxed)
     } else {
-        lock(s + 8)
-        p = rt.load64(s + 16)
-        rt.store64(s + 16, rt.load64(p))
-        unlock(s + 8)
-        rt.zero(p + 32, n)
+        lock(s + rt.offset_of(DirectSlab, mutex))
+        p = rt.borrow(DirectSlab, s).local_free
+        rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(p))
+        unlock(s + rt.offset_of(DirectSlab, mutex))
+        rt.zero(p + bytes[BlockHeader], n)
     }
     let cx = rt.borrow_mut(Context, ctx)
     cx.slab = s
-    rt.store64(full + 32, 1)
-    if rt.atomic_fetch_sub64(full, 224, AcqRel) <= 224 { visit_slab(full) }
+    rt.store64(full + rt.offset_of(DirectSlab, full), 1)
+    if rt.atomic_fetch_sub64(full + rt.offset_of(DirectSlab, refs), 224, AcqRel) <= 224 {
+        visit_slab(full)
+    }
     p
 }
 
@@ -153,29 +211,30 @@ fn small(ctx: u64, n: u64) -> u64 noalloc {
     if s == 0 {
         s = pages(65536)
         cx.slab = s
-        rt.store64(s, 1)
-        rt.store64(s + 24, 512)
+        rt.store64(s + rt.offset_of(DirectSlab, refs), 1)
+        rt.store64(s + rt.offset_of(DirectSlab, cursor), 512)
         p = s + 256
     } else {
-        lock(s + 8)
-        p = rt.load64(s + 16)
+        lock(s + rt.offset_of(DirectSlab, mutex))
+        p = rt.borrow(DirectSlab, s).local_free
         if p != 0 {
-            rt.store64(s + 16, rt.load64(p))
-            rt.zero(p + 32, n)
-        } else if rt.load64(s + 24) < 65536 {
-            p = s + rt.load64(s + 24)
-            rt.store64(s + 24, p - s + 256)
+            rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(p))
+            rt.zero(p + bytes[BlockHeader], n)
+        } else if rt.borrow(DirectSlab, s).cursor < 65536 {
+            p = s + rt.borrow(DirectSlab, s).cursor
+            rt.store64(s + rt.offset_of(DirectSlab, cursor), p - s + 256)
         }
-        unlock(s + 8)
+        unlock(s + rt.offset_of(DirectSlab, mutex))
         if p == 0 {
             p = replace_slab(ctx, s, n)
             s = cx.slab
         }
     }
-    let old = rt.atomic_fetch_add64(s, 1, Relaxed)
-    rt.store64(p, s)
-    rt.store64(p + 8, 0)
-    p + 32
+    let old = rt.atomic_fetch_add64(s + rt.offset_of(DirectSlab, refs), 1, Relaxed)
+    let header = rt.borrow_mut(BlockHeader, p)
+    header.base = s
+    header.flags = 0
+    p + bytes[BlockHeader]
 }
 
 @private_kernel
@@ -184,40 +243,59 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     if n <= 224 && a <= 32 && ctx != 0 {
         p = small(ctx, n)
     } else {
-        if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffdf - a { stop_memory() }
-        let size = n + a + 32
+        if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffdf - a {
+            stop_memory()
+        }
+        let size = n + a + bytes[BlockHeader]
         let base = pages(size)
-        p = aligned(base + 32, a)
-        rt.store64(p - 32, base)
-        rt.store64(p - 24, size)
+        p = aligned(base + bytes[BlockHeader], a)
+        rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, base), base)
+        rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, flags), size)
     }
-    rt.store64(p - 16, charge)
-    rt.store64(p - 8, payer)
+    rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, charge), charge)
+    rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, payer), payer)
     p
 }
 
 @private_kernel
 fn discard(p: u64) noalloc {
-    let s = rt.load64(p - 32)
-    let flags = rt.load64(p - 24)
+    let s = rt.borrow(BlockHeader, p - bytes[BlockHeader]).base
+    let flags = rt.borrow(BlockHeader, p - bytes[BlockHeader]).flags
     let n = flags & 0x7fffffffffffffff
-    if flags != n { rt.wipe(p, if n == 0 { 224 } else { n - (p - s) }) }
+    if flags != n {
+        rt.wipe(
+            p,
+            if n == 0 {
+                224
+            } else {
+                n - (p - s)
+            },
+        )
+    }
     if n == 0 {
-        lock(s + 8)
-        rt.store64(p - 32, rt.load64(s + 16))
-        rt.store64(s + 16, p - 32)
-        unlock(s + 8)
+        lock(s + rt.offset_of(DirectSlab, mutex))
+        rt.store64(
+            p - bytes[BlockHeader] + rt.offset_of(BlockHeader, base),
+            rt.borrow(DirectSlab, s).local_free,
+        )
+        rt.store64(s + rt.offset_of(DirectSlab, local_free), p - bytes[BlockHeader])
+        unlock(s + rt.offset_of(DirectSlab, mutex))
         release_slab(s)
-    } else { unmap(s, n) }
+    } else {
+        unmap(s, n)
+    }
 }
 
 @private_kernel
 fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
-    let p = pages(64)
-    rt.store64(p, n)
-    rt.store64(p + 16, ctx + rt.offset_of(Context, refund_flag))
-    rt.store64(p + 40, ctx)
-    rt.store64(p + 56, parent)
+    let p = pages(bytes[GrantAccount])
+    rt.store64(p + rt.offset_of(GrantAccount, available), n)
+    rt.store64(
+        p + rt.offset_of(GrantAccount, refund_flag),
+        ctx + rt.offset_of(Context, refund_flag),
+    )
+    rt.store64(p + rt.offset_of(GrantAccount, owner), ctx)
+    rt.store64(p + rt.offset_of(GrantAccount, parent), parent)
     p
 }
 
@@ -228,18 +306,34 @@ fn debit(p: u64, n: u64, overflow: bool) -> Allocation noalloc {
 
 @private_kernel
 fn debit_kind(p: u64, n: u64, overflow: bool, kind: u64) -> Allocation noalloc {
-    lock(p + 32)
-    let room = rt.load64(p)
+    lock(p + rt.offset_of(GrantAccount, lock))
+    let room = rt.borrow(GrantAccount, p).available
     let mut result = Allocation(ptr: p, requested: 0, available: 0)
-    if overflow || n > room || test_admit(rt.load64(p + 40), kind, 0, n, room) || injected(rt.load64(p + 40), n) {
-        result = Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { n }, available: room)
+    if overflow
+        || n > room
+        || test_admit(rt.borrow(GrantAccount, p).owner, kind, 0, n, room)
+        || injected(rt.borrow(GrantAccount, p).owner, n) {
+        result = Allocation(
+            ptr: 0,
+            requested: if overflow {
+                0xffffffffffffffff
+            } else {
+                n
+            },
+            available: room,
+        )
     } else {
-        rt.store64(p, room - n)
-        rt.store64(p + 8, rt.load64(p + 8) + n)
-        let owner = rt.load64(p + 40)
-        if p == rt.borrow(Context, owner).root_payer { sample_charge(owner, root_charge(owner)) }
+        rt.store64(p + rt.offset_of(GrantAccount, available), room - n)
+        rt.store64(
+            p + rt.offset_of(GrantAccount, outstanding),
+            rt.borrow(GrantAccount, p).outstanding + n,
+        )
+        let owner = rt.borrow(GrantAccount, p).owner
+        if p == rt.borrow(Context, owner).root_payer {
+            sample_charge(owner, root_charge(owner))
+        }
     }
-    unlock(p + 32)
+    unlock(p + rt.offset_of(GrantAccount, lock))
     result
 }
 
@@ -248,25 +342,55 @@ fn debit_kind(p: u64, n: u64, overflow: bool, kind: u64) -> Allocation noalloc {
 // inbox before forwarding, so only outstanding charges pin a closed slot.
 @private_kernel
 fn drain_slot(p: u64) noalloc {
-    let n = rt.load64(p + 48)
-    if n > rt.load64(p + 8) { stop(102) }
-    rt.store64(p + 8, rt.load64(p + 8) - n)
-    rt.store64(p, rt.load64(p) + n)
-    rt.store64(p + 48, 0)
+    let n = rt.borrow(GrantAccount, p).refunds
+    if n > rt.borrow(GrantAccount, p).outstanding {
+        stop(102)
+    }
+    rt.store64(
+        p + rt.offset_of(GrantAccount, outstanding),
+        rt.borrow(GrantAccount, p).outstanding - n,
+    )
+    rt.store64(p + rt.offset_of(GrantAccount, available), rt.borrow(GrantAccount, p).available + n)
+    rt.store64(p + rt.offset_of(GrantAccount, refunds), 0)
+}
+
+// A grant can be funded by another task. Only the active limit chain up
+// through the grant belongs to this task. Resume at the saved payer.
+@private_kernel
+fn drain_chain(first: u64, last: u64) noalloc {
+    let mut p = first
+    while p != 0 {
+        let mutex = p + rt.offset_of(GrantAccount, lock)
+        lock(mutex)
+        drain_slot(p)
+        unlock(mutex)
+        p = if p == last {
+            0
+        } else {
+            rt.borrow(GrantAccount, p).parent
+        }
+    }
 }
 
 @private_kernel
 pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
     let flag = ctx + rt.offset_of(Context, refund_flag)
-    if rt.atomic_load8(flag, Acquire) != 0 {
-        rt.atomic_store8(flag, 0, Release)
-        let cx = rt.borrow(Context, ctx)
-        let mut p = cx.payer
-        while p != 0 {
-            lock(p + 32)
-            drain_slot(p)
-            unlock(p + 32)
-            p = if p == cx.root_payer { 0 } else { rt.load64(p + 56) }
+    if rt.atomic_load64(flag, Relaxed) != 0 {
+        let seen = rt.atomic_exchange64(flag, 0, SeqCst)
+        if seen != 0 {
+            let cx = rt.borrow(Context, ctx)
+            let mut first = cx.payer
+            let mut fs = cx.finalizer_state
+            while fs != 0 {
+                let scope = rt.borrow(ResourceState, fs)
+                // A cancellation shield has no grant and leaves the chain intact.
+                if scope.grant != 0 {
+                    drain_chain(first, scope.grant)
+                    first = scope.payer
+                }
+                fs = scope.previous
+            }
+            drain_chain(first, cx.root_payer)
         }
     }
 }
@@ -277,44 +401,93 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
     let mut n = amount
     let mut closing = close
     while p != 0 {
-        lock(p + 32)
-        let parent = rt.load64(p + 56)
+        lock(p + rt.offset_of(GrantAccount, lock))
+        let parent = rt.borrow(GrantAccount, p).parent
         if closing {
             closing = false
             drain_slot(p)
-            rt.store64(p + 24, 1)
-            n = rt.load64(p)
-            rt.store64(p, 0)
-        } else if rt.load64(p + 24) == 0 && rt.tls_get() != rt.load64(p + 40) {
-            rt.store64(p + 48, rt.load64(p + 48) + n)
-            rt.atomic_store8(rt.load64(p + 16), 1, Release)
+            rt.store64(p + rt.offset_of(GrantAccount, closed), 1)
+            n = rt.borrow(GrantAccount, p).available
+            rt.store64(p + rt.offset_of(GrantAccount, available), 0)
+        } else if rt.borrow(GrantAccount, p).closed == 0
+            && rt.tls_get() != rt.borrow(GrantAccount, p).owner {
+            rt.store64(
+                p + rt.offset_of(GrantAccount, refunds),
+                rt.borrow(GrantAccount, p).refunds + n,
+            )
+            rt.atomic_store8(rt.borrow(GrantAccount, p).refund_flag, 1, Release)
         } else {
-            if n > rt.load64(p + 8) { stop(102) }
-            rt.store64(p + 8, rt.load64(p + 8) - n)
-            if rt.load64(p + 24) == 0 { rt.store64(p, rt.load64(p) + n) }
+            if n > rt.borrow(GrantAccount, p).outstanding {
+                stop(102)
+            }
+            rt.store64(
+                p + rt.offset_of(GrantAccount, outstanding),
+                rt.borrow(GrantAccount, p).outstanding - n,
+            )
+            if rt.borrow(GrantAccount, p).closed == 0 {
+                rt.store64(
+                    p + rt.offset_of(GrantAccount, available),
+                    rt.borrow(GrantAccount, p).available + n,
+                )
+            }
         }
-        let closed = rt.load64(p + 24) != 0
-        let dead = closed && rt.load64(p + 8) == 0
-        unlock(p + 32)
-        if dead { unmap(p, 64) }
-        p = if closed && n != 0 { parent } else { 0 }
+        let closed = rt.borrow(GrantAccount, p).closed != 0
+        let dead = closed && rt.borrow(GrantAccount, p).outstanding == 0
+        unlock(p + rt.offset_of(GrantAccount, lock))
+        if dead {
+            unmap(p, bytes[GrantAccount])
+        }
+        p = if closed && n != 0 {
+            parent
+        } else {
+            0
+        }
     }
 }
 
 @private_kernel
 pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
-    if n != 0 { settle(p, n, false) }
+    if n != 0 {
+        settle(p, n, false)
+    }
 }
 
 @private_kernel
-fn binding_head(root: u64) -> u64 noalloc { root + rt.offset_of(Context, adopted_bindings) }
+fn binding_head(root: u64) -> u64 noalloc {
+    root + rt.offset_of(Context, adopted_bindings)
+}
 
 @private_kernel
-fn context_size() -> u64 noalloc { bytes[Context] }
+fn context_size() -> u64 noalloc {
+    bytes[Context]
+}
 
 @private_kernel
 fn context_layout_ok() -> bool noalloc {
-    bytes[Context] == 768
+    bytes[BlockHeader] == 32
+        && rt.offset_of(BlockHeader, base) == 0
+        && rt.offset_of(BlockHeader, flags) == 8
+        && rt.offset_of(BlockHeader, charge) == 16
+        && rt.offset_of(BlockHeader, payer) == 24
+        && bytes[DirectSlab] == 64
+        && rt.offset_of(DirectSlab, refs) == 0
+        && rt.offset_of(DirectSlab, mutex) == 8
+        && rt.offset_of(DirectSlab, local_free) == 16
+        && rt.offset_of(DirectSlab, cursor) == 24
+        && rt.offset_of(DirectSlab, full) == 32
+        && rt.offset_of(DirectSlab, shelf) == 40
+        && rt.offset_of(DirectSlab, next) == 48
+        && rt.offset_of(DirectSlab, previous) == 56
+        && bytes[GrantAccount] == 64
+        && rt.offset_of(GrantAccount, available) == 0
+        && rt.offset_of(GrantAccount, outstanding) == 8
+        && rt.offset_of(GrantAccount, refund_flag) == 16
+        && rt.offset_of(GrantAccount, closed) == 24
+        && rt.offset_of(GrantAccount, lock) == 32
+        && rt.offset_of(GrantAccount, owner) == 40
+        && rt.offset_of(GrantAccount, refunds) == 48
+        && rt.offset_of(GrantAccount, parent) == 56
+        && bytes[Context] == 768
         && rt.offset_of(Context, map_hash_key) == 64
         && rt.offset_of(Context, map_strong_key) == 96
         && rt.offset_of(Context, limit_depth) == 144
@@ -350,7 +523,9 @@ fn context_layout_ok() -> bool noalloc {
 
 @private_kernel
 pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
-    if !context_layout_ok() { stop(102) }
+    if !context_layout_ok() {
+        stop(102)
+    }
     let ctx = pages(context_size())
     let cx = rt.borrow_mut(Context, ctx)
     let payer = funded(ctx, amount, 0)
@@ -361,15 +536,23 @@ pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
     cx.root_payer = payer
     cx.scratch = ctx + rt.offset_of(Context, fast_scratch)
     let tag = rt.tls_get()
-    cx.stack_reserve = if (tag & 1) != 0 { tag - 1 } else { 16777216 }
+    cx.stack_reserve = if (tag & 1) != 0 {
+        tag - 1
+    } else {
+        16777216
+    }
     cx.step_window = 65536
     let got = entropy(ctx + rt.offset_of(Context, entropy))
-    if got != 16 { stop(102) }
+    if got != 16 {
+        stop(102)
+    }
     let mut i = rt.offset_of(Context, map_hash_key)
     while i <= rt.offset_of(Context, map_strong_key) {
         let key = rt.stack_alloc(16, 8)
         let n = entropy(key)
-        if n != 16 { stop(102) }
+        if n != 16 {
+            stop(102)
+        }
         rt.store64(ctx + i, rt.load64(key) ^ 0x736f6d6570736575)
         rt.store64(ctx + i + 8, rt.load64(key + 8) ^ 0x646f72616e646f6d)
         rt.store64(ctx + i + 16, rt.load64(key) ^ 0x6c7967656e657261)
@@ -380,7 +563,9 @@ pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_task_bind(ctx: u64) noalloc { rt.tls_set(ctx) }
+pub fn hirsel_core_task_bind(ctx: u64) noalloc {
+    rt.tls_set(ctx)
+}
 
 @private_kernel
 pub fn hirsel_core_context_free(ctx: u64) noalloc {
@@ -394,16 +579,24 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     flush_steps(ctx)
     release_account(cx.step_account)
     hirsel_core_glue_cut(ctx, 0)
-    if cx.frame_record != 0 { discard(cx.frame_record) }
-    if cx.owns_pool != 0 { finish_pool(cx.pool) }
+    if cx.frame_record != 0 {
+        discard(cx.frame_record)
+    }
+    if cx.owns_pool != 0 {
+        finish_pool(cx.pool)
+    }
     if cx.root == ctx {
         drop_adopted_bindings(ctx)
         drop_providers(ctx)
     }
-    if rt.tls_get() == ctx { rt.tls_set(0) }
+    if rt.tls_get() == ctx {
+        rt.tls_set(0)
+    }
     hirsel_core_causes_drop(cx.causes)
     let slab = cx.slab
-    if slab != 0 { release_slab(slab) }
+    if slab != 0 {
+        release_slab(slab)
+    }
     let p = cx.payer
     hirsel_core_refund(p, cx.start_charge)
     if cx.root == ctx {
@@ -412,9 +605,16 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     }
     if cx.root == ctx && cx.test_run != 0 {
         hirsel_core_refunds_drain(ctx)
-        rt.store64(cx.test_run + rt.offset_of(TestRun, available), rt.load64(p))
+        rt.store64(
+            cx.test_run + rt.offset_of(TestRun, available),
+            rt.borrow(GrantAccount, p).available,
+        )
     }
-    if cx.root == ctx { settle(p, 0, true) } else { close_account(ctx, p) }
+    if cx.root == ctx {
+        settle(p, 0, true)
+    } else {
+        close_account(ctx, p)
+    }
     unmap(ctx, context_size())
 }
 
@@ -422,8 +622,14 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
 pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
     let cx = rt.borrow_mut(Context, ctx)
     let r = debit(cx.payer, 288, false)
-    if r.ptr != 0 { cx.start_charge = 288 }
-    if r.ptr == 0 { r } else { Allocation(ptr: ctx, requested: 0, available: 0) }
+    if r.ptr != 0 {
+        cx.start_charge = 288
+    }
+    if r.ptr == 0 {
+        r
+    } else {
+        Allocation(ptr: ctx, requested: 0, available: 0)
+    }
 }
 
 @private_kernel
@@ -434,37 +640,59 @@ pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
         cx.payer = funded(ctx, n, r.ptr)
         cx.limit_depth = cx.limit_depth + 1
     }
-    if r.ptr == 0 { r } else { Allocation(ptr: ctx, requested: 0, available: 0) }
+    if r.ptr == 0 {
+        r
+    } else {
+        Allocation(ptr: ctx, requested: 0, available: 0)
+    }
 }
 
 @private_kernel
 pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
     let cx = rt.borrow_mut(Context, ctx)
     let p = cx.payer
-    cx.payer = rt.load64(p + 56)
+    cx.payer = rt.borrow(GrantAccount, p).parent
     cx.limit_depth = cx.limit_depth - 1
     close_account(ctx, p)
 }
 
 @private_kernel
-pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
+pub fn hirsel_core_alloc(
+    ctx: u64,
+    reserved: u64,
+    n: u64,
+    a: u64,
+    charge: u64,
+    overflow: bool,
+    kind: u8,
+) -> Allocation noalloc {
     let r = debit(rt.borrow(Context, ctx).payer, charge, overflow)
-    if r.ptr == 0 { r } else {
+    if r.ptr == 0 {
+        r
+    } else {
         Allocation(ptr: block(ctx, r.ptr, n, a, charge), requested: 0, available: 0)
     }
 }
 
 // This kernel has no path without a call, so its callers always take the general one.
 @private_kernel
-pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc { 0 }
+pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
+    0
+}
 
 @private_kernel
-pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc { false }
+pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
+    false
+}
 
 @private_kernel
 pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
     if data != 0 {
-        if ctx != 0 { hirsel_core_free_value(ctx, data, charge) } else { hirsel_core_free(data, charge) }
+        if ctx != 0 {
+            hirsel_core_free_value(ctx, data, charge)
+        } else {
+            hirsel_core_free(data, charge)
+        }
     }
 }
 
@@ -474,28 +702,40 @@ pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8
 }
 
 @private_kernel
-pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc { rt.load64(p - 8) }
+pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc {
+    rt.borrow(BlockHeader, p - bytes[BlockHeader]).payer
+}
 
 @private_kernel
 pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     if p != 0 {
-        hirsel_core_refund(rt.load64(p - 8), charge)
+        hirsel_core_refund(rt.borrow(BlockHeader, p - bytes[BlockHeader]).payer, charge)
         discard(p)
     }
 }
 
 @private_kernel
-pub fn hirsel_core_free_box(ctx: u64, p: u64, charge: u64) noalloc { hirsel_core_free(p, charge) }
+pub fn hirsel_core_free_box(ctx: u64, p: u64, charge: u64) noalloc {
+    hirsel_core_free(p, charge)
+}
 
 @private_kernel
 pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc {
     let cx = rt.borrow(Context, ctx)
     let p = cx.payer
-    let n = rt.load64(p)
+    let n = rt.borrow(GrantAccount, p).available
     if overflow || n < charge || test_admit(ctx, 1, 0, charge, n) {
-        Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: n)
+        Allocation(
+            ptr: 0,
+            requested: if overflow {
+                0xffffffffffffffff
+            } else {
+                charge
+            },
+            available: n,
+        )
     } else {
-        rt.store64(p, n - charge)
+        rt.store64(p + rt.offset_of(GrantAccount, available), n - charge)
         if p == cx.root_payer {
             let report = rt.borrow_mut(ChargeReport, ctx + rt.offset_of(Context, charge))
             report.frame = report.frame + charge
@@ -513,24 +753,40 @@ pub fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc {
         let report = rt.borrow_mut(ChargeReport, ctx + rt.offset_of(Context, charge))
         report.frame = report.frame - n
     }
-    rt.store64(p, rt.load64(p) + n)
+    rt.store64(p + rt.offset_of(GrantAccount, available), rt.borrow(GrantAccount, p).available + n)
 }
 
 @private_kernel
 pub fn hirsel_core_counted_init(p: u64, atomic: bool) noalloc {
-    if atomic { rt.atomic_store64(p, 1, Release) } else { rt.store64(p, 1) }
+    if atomic {
+        rt.atomic_store64(p, 1, Release)
+    } else {
+        rt.store64(p, 1)
+    }
 }
 
 @private_kernel
 pub fn hirsel_core_share(p: u64, atomic: bool) noalloc {
-    let old = if atomic { rt.atomic_fetch_add64(p, 1, Relaxed) } else { rt.load64(p) }
-    if old == 0xffffffffffffffff { hirsel_core_count_overflow() }
-    if !atomic { rt.store64(p, old + 1) }
+    let old = if atomic {
+        rt.atomic_fetch_add64(p, 1, Relaxed)
+    } else {
+        rt.load64(p)
+    }
+    if old == 0xffffffffffffffff {
+        hirsel_core_count_overflow()
+    }
+    if !atomic {
+        rt.store64(p, old + 1)
+    }
 }
 
 @private_kernel
 pub fn hirsel_core_try_unwrap(p: u64, atomic: bool) -> bool noalloc {
-    if atomic { rt.atomic_load64(p, Acquire) == 1 } else { rt.load64(p) == 1 }
+    if atomic {
+        rt.atomic_load64(p, Acquire) == 1
+    } else {
+        rt.load64(p) == 1
+    }
 }
 
 @private_kernel
