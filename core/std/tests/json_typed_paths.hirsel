@@ -885,3 +885,383 @@ fn typed_json_deferred_reorder_trailing_missing_and_marks() {
     }
     assert(nested_omitted_err)
 }
+
+type SpinVia: codec via u64(to: spin_via_wire, from: spin_via_from) {
+    v: u64
+}
+
+fn spin_via_wire(x: SpinVia) -> View[u64] in x {
+    view x.v
+}
+
+fn spin_via_from(take v: u64) -> Result[SpinVia, ()] {
+    let mut acc = v
+    for i in 0u64 .. 4000u64 {
+        acc = int.wrapping_add(acc, i ^ 0x55aa)
+    }
+    if v == 0 || acc == 0xffffffffffffffff {
+        return Error(())
+    }
+    Ok(SpinVia(v))
+}
+
+type SpinViaOuter: codec {
+    item: SpinVia
+}
+
+type SpinViaWithMap: codec {
+    item: SpinVia,
+    extra: Map[String, u32]
+}
+
+@test
+fn via_failure_runs_once_and_preserves_error_order() {
+    let ext: std.json.Format[SpinViaOuter] = result.unwrap(std.json.interop(RejectUnknown))
+    let strict: std.json.Format[SpinViaOuter] = result.unwrap(std.json.typed())
+
+    let ext_tight = bound steps 3500 {
+        std.json.from_string(ext, "{\"item\":0}", 65536)
+    }
+    assert(result.is_err(ext_tight))
+
+    let ext_once = bound steps 7000 {
+        std.json.from_string(ext, "{\"item\":0}", 65536)
+    }
+    let ext_ok = match take ext_once {
+        Ok(Error(Input(8, path, CodecValue(Value(_))))) => path == "/item",
+        _ => false,
+    }
+    assert(ext_ok)
+
+    let strict_tight = bound steps 3500 {
+        std.json.from_string(strict, "{\"item\":\"0\"}", 65536)
+    }
+    assert(result.is_err(strict_tight))
+
+    let strict_once = bound steps 7000 {
+        std.json.from_string(strict, "{\"item\":\"0\"}", 65536)
+    }
+    let strict_ok = match take strict_once {
+        Ok(Error(Input(8, path, CodecValue(Value(_))))) => path == "/item",
+        _ => false,
+    }
+    assert(strict_ok)
+
+    let with_map: std.json.Format[SpinViaWithMap] = result.unwrap(std.json.interop(RejectUnknown))
+    let dup_first = bound steps 3500 {
+        std.json.from_string(with_map, "{\"item\":0,\"extra\":{\"k\":1,\"\\u006b\":2}}", 65536)
+    }
+    let dup_ok = match take dup_first {
+        Ok(Error(Input(25, path, DuplicateMember))) => path == "/extra/k",
+        _ => false,
+    }
+    assert(dup_ok)
+}
+
+type DirectProfileRow: codec {
+    id: u64,
+    label: String,
+    note: Option[String],
+    pairs: Map[u32, u32]
+}
+
+fn direct_err_matches[T: codec](
+    format: std.json.Format[T],
+    plan: std.json.JsonPlan,
+    input: String,
+    want_at: u64,
+    want_path: String,
+    want_issue: PlaceIssue,
+) -> bool {
+    let fast_ok = match std.json.from_string(format, input, 65536) {
+        Error(
+            Input(at, path, issue),
+        ) => at == want_at && path == want_path && place_issue(issue) == want_issue,
+        _ => false,
+    }
+    let scope_ok = match std.json.from_string_in_scope(format, input) {
+        Error(
+            Input(at, path, issue),
+        ) => at == want_at && path == want_path && place_issue(issue) == want_issue,
+        _ => false,
+    }
+    let mut out: Bytes = list.new()
+    list.append(mut out, b"\xde\xad\xbe\xef")
+    let wire_ok = match std.json.wire_bytes(mut out, plan, input) {
+        Error(
+            Input(at, path, issue),
+        ) => at == want_at && path == want_path && place_issue(issue) == want_issue,
+        _ => false,
+    }
+    fast_ok && scope_ok && wire_ok && out == b"\xde\xad\xbe\xef"
+}
+
+@test
+fn direct_decode_profiles_late_errors_and_pair_marks() {
+    let strict: std.json.Format[List[DirectProfileRow]] = result.unwrap(std.json.typed())
+    let closed: std.json.Format[
+        List[DirectProfileRow],
+    ] = result.unwrap(std.json.interop(RejectUnknown))
+    let open: std.json.Format[
+        List[DirectProfileRow],
+    ] = result.unwrap(std.json.interop(IgnoreUnknown))
+
+    let row_codec: std.codec.Codec[List[DirectProfileRow]] = std.codec.of()
+    let strict_plan = result
+        .unwrap(std.json.prepare_schema(result.unwrap(std.codec.describe(row_codec)), Strict))
+    let closed_plan = result
+        .unwrap(std.json.prepare_schema(
+        result.unwrap(std.codec.describe(row_codec)),
+        External(RejectUnknown),
+    ))
+    let open_plan = result
+        .unwrap(std.json.prepare_schema(
+        result.unwrap(std.codec.describe(row_codec)),
+        External(IgnoreUnknown),
+    ))
+
+    let mut strict_prefix = string.from("[")
+    let mut ext_prefix = string.from("[")
+    for i in 0u64 .. 32u64 {
+        string.push(
+            mut strict_prefix, "{\"id\":\"\(i)\",\"label\":\"r\(i)\",\"note\":null,\"pairs\":[[1,2]]},",
+        )
+        string.push(mut ext_prefix, "{\"id\":\(i),\"label\":\"r\(i)\",\"pairs\":[[1,2]]},")
+    }
+
+    let mut strict_valid = clone(strict_prefix)
+    string.push(
+        mut strict_valid,
+        "{\"pairs\":[[3,4]],\"note\":\"ok\",\"label\":\"end\",\"id\":\"32\"}]",
+    )
+    let sv = wire_matches_decoded(row_codec, strict, strict_plan, strict_valid)
+    assert(list.len(sv) == 33 && sv[32].id == 32 && sv[32].note == Some(string.from("ok")))
+
+    let mut ext_valid = clone(ext_prefix)
+    string.push(mut ext_valid, "{\"pairs\":[[3,4]],\"extra\":[1,2],\"label\":\"end\",\"id\":32}]")
+    let ov = wire_matches_decoded(row_codec, open, open_plan, ext_valid)
+    assert(list.len(ov) == 33 && ov[32].id == 32 && option.is_none(ov[32].note))
+
+    let strict_base = string.byte_len(strict_prefix)
+    let mut strict_late_bad = clone(strict_prefix)
+    string.push(
+        mut strict_late_bad,
+        "{\"pairs\":[[3,4]],\"note\":null,\"label\":true,\"id\":\"32\"}]",
+    )
+    assert(direct_err_matches(
+        strict,
+        strict_plan,
+        strict_late_bad,
+        strict_base + 37,
+        "/32/label",
+        Unexpected,
+    ))
+
+    let mut strict_dup_pair = clone(strict_prefix)
+    string.push(
+        mut strict_dup_pair,
+        "{\"id\":\"32\",\"label\":\"end\",\"note\":null,\"pairs\":[[7,1],[7,2]]}]",
+    )
+    let strict_dup_ok = match std.json.from_string(strict, strict_dup_pair, 65536) {
+        Error(
+            Input(at, path, CodecValue(Duplicate(_))),
+        ) => at == strict_base + 53 && path == "/32/pairs/1/0",
+        _ => false,
+    }
+    let strict_dup_scope = match std.json.from_string_in_scope(strict, strict_dup_pair) {
+        Error(
+            Input(at, path, CodecValue(Duplicate(_))),
+        ) => at == strict_base + 53 && path == "/32/pairs/1/0",
+        _ => false,
+    }
+    assert(strict_dup_ok && strict_dup_scope)
+
+    let ext_base = string.byte_len(ext_prefix)
+    let mut ext_late_bad = clone(ext_prefix)
+    string.push(mut ext_late_bad, "{\"pairs\":[[3,4]],\"label\":\"end\",\"id\":false}]")
+    assert(direct_err_matches(
+        closed,
+        closed_plan,
+        ext_late_bad,
+        ext_base + 36,
+        "/32/id",
+        Unexpected,
+    ))
+
+    let mut ext_late_dup = clone(ext_prefix)
+    string.push(mut ext_late_dup, "{\"id\":32,\"label\":\"end\",\"\\u0069d\":33,\"pairs\":[]}]")
+    assert(direct_err_matches(closed, closed_plan, ext_late_dup, ext_base + 23, "/32/id", Repeated))
+
+    let mut ext_late_unknown = clone(ext_prefix)
+    string.push(mut ext_late_unknown, "{\"id\":32,\"label\":\"end\",\"x/y\":1,\"pairs\":[]}]")
+    assert(direct_err_matches(
+        closed,
+        closed_plan,
+        ext_late_unknown,
+        ext_base + 23,
+        "/32/x~1y",
+        Unknown,
+    ))
+
+    let mut ext_dup_pair = clone(ext_prefix)
+    string.push(mut ext_dup_pair, "{\"id\":32,\"label\":\"end\",\"pairs\":[[9,1],[9,2]]}]")
+    let ext_dup_ok = match std.json.from_string(open, ext_dup_pair, 65536) {
+        Error(
+            Input(at, path, CodecValue(Duplicate(_))),
+        ) => at == ext_base + 39 && path == "/32/pairs/1/0",
+        _ => false,
+    }
+    let ext_dup_scope = match std.json.from_string_in_scope(open, ext_dup_pair) {
+        Error(
+            Input(at, path, CodecValue(Duplicate(_))),
+        ) => at == ext_base + 39 && path == "/32/pairs/1/0",
+        _ => false,
+    }
+    assert(ext_dup_ok && ext_dup_scope)
+}
+
+fn from_string_fits[T: codec](format: std.json.Format[T], input: String, limit: u64) -> bool {
+    let run = isolate(
+        fn() -> bool {
+            result.is_ok(std.json.from_string(format, input, limit))
+        },
+    )
+    match take run {
+        Ok(Ok(ok)) => ok,
+        Error(_) => fail("isolate did not start"),
+        Ok(Error(causes)) => {
+            for cause in causes {
+                let Capacity(_) = cause.kind else {
+                    fail("unexpected failure")
+                }
+            }
+            false
+        },
+    }
+}
+
+fn in_scope_fits[T: codec](format: std.json.Format[T], input: String, limit: u64) -> bool {
+    let run = isolate(
+        fn() -> bool {
+            let attempt = bound bytes limit {
+                std.json.from_string_in_scope(format, input)
+            }
+            match take attempt {
+                Ok(Ok(_)) => true,
+                _ => false,
+            }
+        },
+    )
+    match take run {
+        Ok(Ok(ok)) => ok,
+        Error(_) => fail("isolate did not start"),
+        Ok(Error(causes)) => {
+            for cause in causes {
+                let Capacity(_) = cause.kind else {
+                    fail("unexpected failure")
+                }
+            }
+            false
+        },
+    }
+}
+
+fn min_from_string_bytes[T: codec](format: std.json.Format[T], input: String, upper: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = upper
+    assert(from_string_fits(format, clone(input), hi))
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if from_string_fits(format, clone(input), mid) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+fn min_in_scope_bytes[T: codec](format: std.json.Format[T], input: String, upper: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = upper
+    assert(in_scope_fits(format, clone(input), hi))
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if in_scope_fits(format, clone(input), mid) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+@test
+fn from_string_capacity_replay_and_tight_boundaries() {
+    let strict: std.json.Format[List[Map[u32, u32]]] = result.unwrap(std.json.typed())
+    let ext: std.json.Format[List[Map[u32, u32]]] = result.unwrap(std.json.interop(RejectUnknown))
+
+    let mut prefix = string.from("[[")
+    for i in 0u64 .. 32u64 {
+        if i != 0 {
+            string.push(mut prefix, ",")
+        }
+        string.push(mut prefix, "[\(i),\(i)]")
+    }
+    let mut valid = clone(prefix)
+    string.push(mut valid, "]]")
+
+    let unreserved = bound bytes 32 {
+        std.json.from_string(ext, valid, 65536)
+    }
+    let unreserved_ok = match take unreserved {
+        Ok(Error(Capacity(_))) => true,
+        _ => false,
+    }
+    assert(unreserved_ok)
+
+    assert(!from_string_fits(ext, clone(valid), 16))
+    assert(!from_string_fits(strict, clone(valid), 16))
+
+    let ext_fast_min = min_from_string_bytes(ext, clone(valid), 65536)
+    let ext_diag_min = min_in_scope_bytes(ext, clone(valid), 65536)
+    assert(ext_fast_min < ext_diag_min)
+    assert(from_string_fits(ext, clone(valid), ext_fast_min))
+    assert(!in_scope_fits(ext, clone(valid), ext_fast_min))
+
+    let strict_fast_min = min_from_string_bytes(strict, clone(valid), 65536)
+    let strict_diag_min = min_in_scope_bytes(strict, clone(valid), 65536)
+    assert(strict_fast_min < strict_diag_min)
+    assert(from_string_fits(strict, clone(valid), strict_fast_min))
+    assert(!in_scope_fits(strict, clone(valid), strict_fast_min))
+
+    let bad_at = string.byte_len(prefix) + 5
+    let mut invalid = clone(prefix)
+    string.push(mut invalid, ",[99,false]]]")
+
+    let replay_ok = match std.json.from_string(ext, invalid, 65536) {
+        Error(Input(at, path, ExpectedValue)) => at == bad_at && path == "/0/32/1",
+        _ => false,
+    }
+    assert(replay_ok)
+
+    let replay_capped = isolate(
+        fn() -> bool {
+            let _ = std.json.from_string(ext, invalid, ext_fast_min)
+            false
+        },
+    )
+    let replay_capped_ok = match take replay_capped {
+        Ok(Error(causes)) => {
+            let mut saw_capacity = false
+            for cause in causes {
+                if let Capacity(_) = cause.kind {
+                    saw_capacity = true
+                }
+            }
+            saw_capacity
+        },
+        _ => false,
+    }
+    assert(replay_capped_ok)
+}
