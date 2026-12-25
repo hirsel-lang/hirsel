@@ -1,0 +1,557 @@
+pub fn register_alpn_challenge(directory: FrontDirectory, name: String, take digest: Bytes) waits {
+    if list.len(digest) == 32u64 {
+        let _ = channel.send(
+            directory.orders,
+            RegisterChallenge(alpn_challenge_key(name), take digest),
+        )
+    }
+}
+
+pub fn clear_alpn_challenge(directory: FrontDirectory, name: String) waits {
+    let _ = channel.send(directory.orders, ClearChallenge(alpn_challenge_key(name)))
+}
+
+// The '/' keeps these keys apart from HTTP-01 tokens, which are base64url.
+fn alpn_challenge_key(name: String) -> Bytes {
+    let mut key: Bytes = clone(b"tls-alpn-01/")
+    list.append(mut key, string.as_bytes(name))
+    take key
+}
+
+type EdgeStreamJob: send {
+    id: u64,
+    reader: ReadHalf,
+    writer: WriteHalf,
+    peer: Addr,
+    local: Addr,
+    target: Addr,
+    idle_ns: u64,
+    stop: Option[EdgeStop],
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    events: Sender[EdgeEvent],
+}
+
+fn run_edge_stream(take job: EdgeStreamJob) waits {
+    let EdgeStreamJob(
+        id,
+        reader: take reader,
+        writer: take writer,
+        peer,
+        local,
+        target,
+        idle_ns,
+        stop: take stop,
+        n,
+        clock,
+        tasks,
+        events: take events,
+    ) = take job
+    relay_edge_stream(take reader, take writer, peer, local, target, idle_ns, stop, n, clock, tasks)
+    let _ = channel.send(events, EdgeStreamEnded(id))
+}
+
+fn acme_tls_offer(offers: List[Bytes]) -> bool noalloc {
+    let want = string.as_bytes("acme-tls/1")
+    for proto in offers {
+        if proto == want {
+            return true
+        }
+    }
+    false
+}
+
+fn acme_reverse_ip(name: String) -> Option[String] {
+    let mut lower = string.from(name)
+    string.make_ascii_lower(mut lower)
+    let (labels, width) = if let Some(labels) = std.string.strip_suffix(lower, ".in-addr.arpa") {
+        (labels, 4u64)
+    } else if let Some(labels) = std.string.strip_suffix(lower, ".ip6.arpa") {
+        (labels, 32u64)
+    } else {
+        return None
+    }
+    let mut raw: Bytes = list.with_capacity(width)
+    let mut at = 0u64
+    while let Some((label, after)) = std.string.next_split(labels, at, ".") {
+        at = after
+        let radix = if width == 4u64 {
+            10u32
+        } else {
+            16u32
+        }
+        let size = string.byte_len(label)
+        if list.len(raw) == width
+            || size == 0u64
+            || (width == 32u64 && size != 1u64)
+            || (width == 4u64 && size > 1u64 && string.as_bytes(label)[0u64] == b'0') {
+            return None
+        }
+        let Ok(value) = int.parse_uint(label, radix) else {
+            return None
+        }
+        let octet: u8 = int.try_narrow(value)?
+        list.push(mut raw, octet)
+    }
+    if list.len(raw) != width {
+        return None
+    }
+    let ip = if width == 4u64 {
+        V4(raw[3u64], raw[2u64], raw[1u64], raw[0u64])
+    } else {
+        let mut words: List[u16] = list.with_capacity(8u64)
+        for group in 0 .. 8u64 {
+            let nibble = 31u64 - 4u64 * group
+            let a: u16 = int.widen(raw[nibble])
+            let b: u16 = int.widen(raw[nibble - 1u64])
+            let c: u16 = int.widen(raw[nibble - 2u64])
+            let d: u16 = int.widen(raw[nibble - 3u64])
+            list.push(mut words, (a << 12u16) | (b << 8u16) | (c << 4u16) | d)
+        }
+        V6(
+            words[0u64],
+            words[1u64],
+            words[2u64],
+            words[3u64],
+            words[4u64],
+            words[5u64],
+            words[6u64],
+            words[7u64],
+        )
+    }
+    let mut canonical = string.new()
+    std.net.push_ip(mut canonical, ip)
+    Some(take canonical)
+}
+
+fn answer_alpn_challenge(
+    take hello: tls.Hello,
+    name: String,
+    routing: Option[FrontRouting],
+    r: Random,
+    clock: Clock,
+    until: Until,
+) waits {
+    let mut owner = string.from(name)
+    let mut found: Option[Bytes] = None
+    if let Some(ip) = acme_reverse_ip(name) {
+        if let ChallengeFound(
+            take digest,
+        ) = resolve_challenge(routing, alpn_challenge_key(ip), until) {
+            found = Some(take digest)
+            owner = take ip
+        }
+    }
+    if found == None {
+        if let ChallengeFound(
+            take digest,
+        ) = resolve_challenge(routing, alpn_challenge_key(name), until) {
+            found = Some(take digest)
+        }
+    }
+    let Some(take digest) = take found else {
+        return
+    }
+    let mut public: Bytes = list.with_capacity(65u64)
+    let Ok(take key) = secret.sign_key(P256, r, "sign(p256) tls_serve", mut public) else {
+        return
+    }
+    // Certificate times are whole seconds (RFC 5280 §4.1.2.5.1).
+    let Some(now) = std.time.from_unix_ms(host.wall_ms(clock) / 1000u64 * 1000u64) else {
+        return
+    }
+    let Some(not_before) = std.time.add(now, -3600000000000i64) else {
+        return
+    }
+    let Some(not_after) = std.time.add(now, 3600000000000i64) else {
+        return
+    }
+    let mut der: Bytes = list.new()
+    if let Error(
+        _,
+    ) = std.x509_build.acme_tls_alpn_p256(
+        mut der,
+        key,
+        r,
+        public,
+        1u64,
+        owner,
+        digest,
+        not_before,
+        not_after,
+    ) {
+        return
+    }
+    let mut chain: List[Bytes] = list.with_capacity(1u64)
+    list.push(mut chain, take der)
+    let mut alpn: List[String] = list.with_capacity(1u64)
+    list.push(mut alpn, string.from("acme-tls/1"))
+    let _ = tls.accept(take hello, chain, key, alpn, until)
+}
+
+pub fn proxy_v2_header(source: Addr, destination: Addr) -> Option[Bytes] {
+    let mut out: Bytes = clone(b"\r\n\r\n\x00\r\nQUIT\n\x21")
+    match (source.ip, destination.ip) {
+        (V4(a, b, c, d), V4(w, x, y, z)) => {
+            list.push(mut out, 0x11u8)
+            list.put_word_be(mut out, 12u16)
+            list.push(mut out, a)
+            list.push(mut out, b)
+            list.push(mut out, c)
+            list.push(mut out, d)
+            list.push(mut out, w)
+            list.push(mut out, x)
+            list.push(mut out, y)
+            list.push(mut out, z)
+        },
+        (V6(a, b, c, d, e, f, g, h), V6(s, t, u, v, w, x, y, z)) => {
+            list.push(mut out, 0x21u8)
+            list.put_word_be(mut out, 36u16)
+            for w16 in [a, b, c, d, e, f, g, h, s, t, u, v, w, x, y, z] {
+                list.put_word_be(mut out, w16)
+            }
+        },
+        _ => return None,
+    }
+    list.put_word_be(mut out, source.port)
+    list.put_word_be(mut out, destination.port)
+    Some(take out)
+}
+
+type RelayHalf: send {
+    from: ReadHalf,
+    to: WriteHalf,
+    idle_ns: u64,
+    stop: Option[EdgeStop],
+    clock: Clock,
+}
+
+fn relay_half(take job: RelayHalf) waits {
+    let RelayHalf(from: take source, to: take sink, idle_ns, stop: take stop, clock) = take job
+    let mut input = take source
+    let mut output = take sink
+    loop {
+        let until = At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + idle_ns))
+        if let Error(_) = host.recv_ready(mut input, until) {
+            return
+        }
+        let mut chunk: Bytes = list.with_capacity(EDGE_RELAY_CHUNK)
+        match host.recv_bounded(mut input, mut chunk, EDGE_RELAY_CHUNK, until) {
+            Ok(n) if n > 0u64 => (),
+            _ => return,
+        }
+        if !send_edge_bytes(mut output, chunk, until) {
+            return
+        }
+    }
+}
+
+fn send_edge_bytes(mut output: WriteHalf, data: Bytes, until: Until) -> bool waits {
+    let empty: Bytes = list.new()
+    let mut at = 0u64
+    while at < list.len(data) {
+        match host.send_pair(mut output, list.slice(data, at, list.len(data)), empty, until) {
+            Ok(n) if n > 0u64 => {
+                at += n
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn relay_edge_stream(
+    take reader: ReadHalf,
+    take writer: WriteHalf,
+    peer: Addr,
+    local: Addr,
+    target: Addr,
+    idle_ns: u64,
+    stop: Option[EdgeStop],
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) waits {
+    let Some(header) = proxy_v2_header(peer, local) else {
+        return
+    }
+    let dial_until = At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS))
+    let Ok(take upstream) = host.connect(n, target, dial_until) else {
+        return
+    }
+    let (take from_place, take to_place) = net.split(take upstream)
+    let mut sink = take to_place
+    if !send_edge_bytes(
+        mut sink,
+        header,
+        At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS)),
+    ) {
+        return
+    }
+    let Ok(
+        take back,
+    ) = task.try_spawn(
+        tasks,
+        bytes EDGE_RELAY_HALF_BYTES,
+        RelayHalf(
+            from: take from_place,
+            to: take writer,
+            idle_ns,
+            stop: share_opt_edge_stop(stop),
+            clock,
+        ),
+        relay_half,
+    ) else {
+        return
+    }
+    relay_half(RelayHalf(
+        from: take reader,
+        to: take sink,
+        idle_ns,
+        stop: share_opt_edge_stop(stop),
+        clock,
+    ))
+    let _ = task.cancel_join(take back)
+}
+
+fn refuse_head(mut output: WriteHalf, status: u16, stop: Option[EdgeStop], clock: Clock) waits {
+    if edge_draining(stop) {
+        return
+    }
+    let end = clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS)
+    let _ = std.http_writer.reply_error_until(mut output, status, clock, end, None)
+}
+
+type EdgeHttpWork: send {
+    id: u64,
+    input: ReadHalf,
+    output: WriteHalf,
+    peer: Addr,
+    accepted: u64,
+    head_end: u64,
+    routing: Option[FrontRouting],
+    plain: Option[Edge],
+    stop: Option[EdgeStop],
+    clock: Clock,
+    events: Sender[EdgeEvent],
+}
+
+fn serve_http_request(take job: EdgeHttpWork) waits {
+    let EdgeHttpWork(
+        id,
+        input: take source,
+        output: take sink,
+        peer,
+        accepted,
+        head_end,
+        routing: take routing,
+        plain: take plain,
+        stop: take stop,
+        clock,
+        events: take events,
+    ) = take job
+    let mut input = take source
+    let mut output = take sink
+    let mut buffer: Bytes = list.with_capacity(EDGE_HTTP_INIT_BUF)
+    let mut cursor = std.http1.cursor()
+    let mut head = std.http1.head()
+    loop {
+        let until = At(clock, clamp_edge_deadline(stop, head_end))
+        let spare = list.capacity(buffer) - list.len(buffer)
+        let want = if spare > 0u64 {
+            order.min(spare, std.http1.HEAD_MAX - list.len(buffer))
+        } else {
+            let add = order.min(EDGE_HTTP_INIT_BUF, std.http1.HEAD_MAX - list.len(buffer))
+            if add == 0u64 {
+                let _ = channel.send(events, EdgeWorkEnded(id))
+                return
+            }
+            if let Error(_) = list.try_reserve(mut buffer, add) {
+                let _ = channel.send(events, EdgeWorkEnded(id))
+                return
+            }
+            order.min(
+                list.capacity(buffer) - list.len(buffer),
+                std.http1.HEAD_MAX - list.len(buffer),
+            )
+        }
+        match host.recv_bounded(mut input, mut buffer, want, until) {
+            Ok(k) if k > 0u64 => (),
+            take ended => {
+                if let Error(TimedOut) = ended {
+                    refuse_head(mut output, 408u16, stop, clock)
+                }
+                let _ = channel.send(events, EdgeWorkEnded(id))
+                return
+            },
+        }
+        match std.http1.resume(buffer, mut head, mut cursor) {
+            Complete => break,
+            Partial => (),
+            bad => {
+                let status = if bad == Bad {
+                    400u16
+                } else {
+                    head_overflow_status(cursor)
+                }
+                refuse_head(mut output, status, stop, clock)
+                let _ = channel.send(events, EdgeWorkEnded(id))
+                return
+            },
+        }
+    }
+    let reply = match plain {
+        Some(e) => {
+            let routes = latest.read(e.routes)
+            match plain_edge_key(buffer, head, routes) {
+                Ok(take key) => {
+                    let binding = EdgeBinding(
+                        routes: take routes,
+                        sni: None,
+                        owner: take key,
+                        attached: true,
+                    )
+                    let _ = channel.send(
+                        events,
+                        HttpRouted(
+                            id,
+                            take input,
+                            take output,
+                            take binding,
+                            take buffer,
+                            peer,
+                            accepted,
+                        ),
+                    )
+                    return
+                },
+                Error(status) => {
+                    let _ = std.http_writer.reply_error_until(
+                        mut output,
+                        status,
+                        clock,
+                        clamp_edge_deadline(stop, std.clock.deadline_after_ms(accepted, 10000u64)),
+                        None,
+                    )
+                    let _ = channel.send(events, EdgeWorkEnded(id))
+                    return
+                },
+            }
+        },
+        None => {
+            let challenge_until = At(
+                clock,
+                clamp_edge_deadline(
+                    stop,
+                    order.min(
+                        accepted + EDGE_HANDSHAKE_NS,
+                        int.saturating_add(host.mono_ns(clock), EDGE_CHALLENGE_NS),
+                    ),
+                ),
+            )
+            http_edge_reply(buffer, head, routing, challenge_until)
+        },
+    }
+    let write_until = At(
+        clock,
+        clamp_edge_deadline(
+            stop,
+            order.max(
+                accepted + EDGE_HANDSHAKE_NS,
+                int.saturating_add(host.mono_ns(clock), EDGE_DIAL_NS),
+            ),
+        ),
+    )
+    let _ = send_edge_bytes(mut output, reply, write_until)
+    let _ = channel.send(events, EdgeWorkEnded(id))
+}
+
+fn http_edge_reply(
+    buffer: Bytes,
+    head: std.http1.Head,
+    routing: Option[FrontRouting],
+    challenge_until: Until,
+) -> Bytes waits {
+    let target = list.slice(buffer, head.target.start, head.target.end)
+    if let Some(take token) = acme_http01_token(target) {
+        let head_only = list.slice(buffer, head.method.start, head.method.end) == b"HEAD"
+        return front_direct_answer(
+            front_direct_reply_http1(front_challenge_reply(resolve_challenge(
+                routing,
+                take token,
+                challenge_until,
+            ))),
+            head_only,
+        )
+    }
+    let mut host_name: Option[Bytes] = None
+    for i in 0 .. head.count {
+        let field = head.fields[i]
+        if std.http1.equal_ascii(list.slice(buffer, field.name.start, field.name.end), b"host") {
+            if option.is_some(host_name) {
+                return front_direct_reply_http1(front_status_reply(400u16))
+            }
+            host_name = Some(clone(list.slice(buffer, field.value.start, field.value.end)))
+        }
+    }
+    let Some(raw_host) = host_name else {
+        return front_direct_reply_http1(front_status_reply(400u16))
+    }
+    let Some(named) = redirect_authority(raw_host) else {
+        return front_direct_reply_http1(front_status_reply(400u16))
+    }
+    if list.len(target) == 0u64 || target[0u64] != b'/' {
+        return front_direct_reply_http1(front_status_reply(400u16))
+    }
+    let mut reply: Bytes = clone(b"HTTP/1.1 308 Permanent Redirect\r\nLocation: https://")
+    list.append(mut reply, named)
+    list.append(mut reply, target)
+    list.append(mut reply, b"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    take reply
+}
+
+fn redirect_authority(named: Bytes) -> Option[Bytes] {
+    if !redirect_host(named) || !std.http.valid_authority(named) {
+        return None
+    }
+    let (host_end, keep_port) = match std.http_connection_fields.authority_port(named) {
+        Some((colon, 80u16)) => (colon, false),
+        Some((colon, _)) => (colon, true),
+        None => (list.len(named), false),
+    }
+    let mut clean_end = host_end
+    if clean_end > 0u64 && named[0u64] != b'[' && named[clean_end - 1u64] == b'.' {
+        clean_end -= 1u64
+    }
+    if clean_end == 0u64 {
+        return None
+    }
+    if keep_port {
+        let mut out: Bytes = list.with_capacity(clean_end + (list.len(named) - host_end))
+        list.append(mut out, list.slice(named, 0u64, clean_end))
+        list.append(mut out, list.slice(named, host_end, list.len(named)))
+        Some(take out)
+    } else {
+        Some(clone(list.slice(named, 0u64, clean_end)))
+    }
+}
+
+fn redirect_host(named: Bytes) -> bool noalloc {
+    if list.len(named) == 0u64 || list.len(named) > 255u64 {
+        return false
+    }
+    for b in named {
+        if !(
+            std.int.is_ascii_alnum(b)
+                || b == b'-'
+                || b == b'.'
+                || b == b':'
+                || b == b'['
+                || b == b']'
+        ) {
+            return false
+        }
+    }
+    true
+}

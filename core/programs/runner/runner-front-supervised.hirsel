@@ -472,21 +472,13 @@ fn ingress_review(e: Edge, mut h2: Option[IngressH2], name: String, pin: Bytes, 
     }
 }
 
-fn ingress_site(e: Edge, mut h2: Option[IngressH2], order: Bytes, clock: Clock) -> Bytes waits {
-    let size = list.len(order)
-    if size < 11u64 || size > 303u64 {
-        return b"\x00"
-    }
-    let kind = order[9u64]
-    let start = if kind == 1u8 {
-        50u64
-    } else {
-        10u64
-    }
-    if kind > 2u8 || size <= start {
-        return b"\x00"
-    }
-    let raw = list.slice(order, start, size)
+fn ingress_site(
+    e: Edge,
+    mut h2: Option[IngressH2],
+    check: IngressSiteCheck,
+    raw: Bytes,
+    clock: Clock,
+) -> Bytes waits {
     let Some(authority) = front_authority(raw) else {
         return b"\x00"
     }
@@ -495,18 +487,14 @@ fn ingress_site(e: Edge, mut h2: Option[IngressH2], order: Bytes, clock: Clock) 
         || !names_birth(authority.name) {
         return b"\x00"
     }
-    if kind == 2u8 {
-        // Keep a denied entry so withdrawal cannot restore unreviewed delivery.
-        ingress_review(e, mut h2, authority.name, b"", 0u64)
-        return b"\x00"
-    }
-    let mut at = 42u64
-    let end = if kind == 1u8 {
-        let expires = result.unwrap(std.codec.take_u64(order, mut at))
-        ingress_review(e, mut h2, authority.name, list.slice(order, 10u64, 42u64), expires)
-        expires
-    } else {
-        0u64
+    match check {
+        SiteWithdraw => {
+            // Keep a denied entry so withdrawal cannot restore unreviewed delivery.
+            ingress_review(e, mut h2, authority.name, b"", 0u64)
+            return b"\x00"
+        },
+        SiteBrowser(pin, end) => ingress_review(e, mut h2, authority.name, pin, end),
+        SiteWire => (),
     }
     let routes = edge_routes_snapshot(e)
     let BirthOrigin(_, _) = edge_birth_host(routes.items, authority, None) else {
@@ -515,7 +503,7 @@ fn ingress_site(e: Edge, mut h2: Option[IngressH2], order: Bytes, clock: Clock) 
     if option.is_none(h2) {
         return b"\x00"
     }
-    if kind == 0u8 {
+    let SiteBrowser(pin, end) = check else {
         for name in std.https.serving_names(e.certs) {
             if std.http1.equal_ascii(string.as_bytes(name), raw)
                 || std.https.wildcard_covers(name, authority.name) {
@@ -524,9 +512,7 @@ fn ingress_site(e: Edge, mut h2: Option[IngressH2], order: Bytes, clock: Clock) 
         }
         return b"\x00"
     }
-    let Ok(
-        bound,
-    ) = std.https.check_site(e.certs, authority.name, list.slice(order, 10u64, 42u64), clock) else {
+    let Ok(bound) = std.https.check_site(e.certs, authority.name, pin, clock) else {
         return b"\x00"
     }
     if host.wall_ms(clock) >= end {
@@ -581,38 +567,6 @@ fn forward_ingress_seeks(take keys: Receiver[Bytes], take events: Sender[Ingress
             return
         }
     }
-}
-
-fn ingress_finding(order: Bytes) -> Option[(u64, PlaceFinding, Bytes)] {
-    let mut at = 0u64
-    let Ok(kind) = std.codec.take_u8(order, mut at) else {
-        return None
-    }
-    if kind != INGRESS_FOUND {
-        return None
-    }
-    let Ok(ticket) = std.codec.take_u64(order, mut at) else {
-        return None
-    }
-    let Ok(answer) = std.codec.take_u64(order, mut at) else {
-        return None
-    }
-    let finding: PlaceFinding = match answer {
-        1 => FoundUnknown,
-        2 => FoundStopped,
-        3 => FoundWaking,
-        _ => return None,
-    }
-    let key = list.slice(order, at, list.len(order))
-    let named = if ticket == 0 {
-        key == b"certs@1" || place_key(key)
-    } else {
-        birth_label(key)
-    }
-    if !named {
-        return None
-    }
-    Some((ticket, finding, clone(key)))
 }
 
 type IngressLink: send {
@@ -743,45 +697,31 @@ fn ingress_group_charge(grant: u64, sockets_max: u64) -> Option[u64] {
 fn ingress_routing(
     directory: FrontDirectory,
     transfer: u64,
-    order: Bytes,
-    mut at: u64,
+    take registration: IngressRegistration,
     listening: bool,
 ) -> Option[FrontRouting] {
-    let Ok(word) = std.codec.take_u64(order, mut at) else {
-        return None
+    match take registration {
+        RegisterHolder(take key) => {
+            if !listening && option.is_none(key) {
+                return None
+            }
+            front_routing(directory, transfer, take key, HolderRoute)
+        },
+        RegisterReader(take key) => front_routing(directory, transfer, Some(take key), ReaderRoute),
     }
-    let key: Option[Bytes] = if at == list.len(order) {
-        if !listening || word != 0u64 {
-            return None
-        }
-        None
-    } else {
-        Some(clone(list.slice(order, at, list.len(order))))
-    }
-    let role: RouteRole = match word {
-        0u64 => HolderRoute,
-        1u64 => ReaderRoute,
-        _ => return None,
-    }
-    front_routing(directory, transfer, take key, role)
 }
 
 fn attach_ingress_group(
     mut groups: IngressGroups,
-    order: Bytes,
-    mut at: u64,
+    generation: u64,
+    sockets_max: u64,
+    take registration: IngressRegistration,
     transfer: u64,
     tasks: Tasks,
     clock: Clock,
     events: Sender[IngressEvent],
     directory: FrontDirectory,
 ) -> Result[u8, Capacity] {
-    let Ok(generation) = std.codec.take_u64(order, mut at) else {
-        return Ok(INGRESS_REFUSED)
-    }
-    let Ok(sockets_max) = std.codec.take_u64(order, mut at) else {
-        return Ok(INGRESS_REFUSED)
-    }
     let Some((take listener, take place)) = ingress_attachment(transfer) else {
         return Ok(INGRESS_REFUSED)
     }
@@ -790,7 +730,7 @@ fn attach_ingress_group(
     }
     let Some(
         take routing,
-    ) = ingress_routing(directory, transfer, order, mut at, option.is_some(listener)) else {
+    ) = ingress_routing(directory, transfer, take registration, option.is_some(listener)) else {
         return Ok(INGRESS_REFUSED)
     }
     let Some(debit) = ingress_group_charge(funding.group_bytes, sockets_max) else {
@@ -836,97 +776,6 @@ fn forward_edge_arrivals(
             return
         }
     }
-}
-
-type EdgeHttpsJob: send {
-    listener: Listener,
-    edge: Edge,
-    directory: FrontDirectory,
-    handoff: Sender[EdgeHandoff],
-    limits: EdgeLimits,
-    first_head_ms: u64,
-    stop: Option[Receiver[u64]],
-    n: Net,
-    r: Random,
-    clock: Clock,
-    tasks: Tasks,
-}
-
-fn run_edge_https(take job: EdgeHttpsJob) waits {
-    let EdgeHttpsJob(
-        listener: take listener,
-        edge: take e,
-        directory: take directory,
-        handoff: take handoff,
-        limits,
-        first_head_ms,
-        stop: take stop,
-        n,
-        r,
-        clock,
-        tasks,
-    ) = take job
-    serve_edge_https(
-        take listener,
-        e,
-        directory,
-        handoff,
-        limits,
-        first_head_ms,
-        take stop,
-        n,
-        r,
-        clock,
-        tasks,
-    )
-}
-
-type EdgeHttpJob: send {
-    listener: Listener,
-    directory: FrontDirectory,
-    limits: EdgeLimits,
-    first_head_ms: u64,
-    stop: Option[Receiver[u64]],
-    clock: Clock,
-    tasks: Tasks,
-}
-
-fn run_edge_http(take job: EdgeHttpJob) waits {
-    let EdgeHttpJob(
-        listener: take listener,
-        directory: take directory,
-        limits,
-        first_head_ms,
-        stop: take stop,
-        clock,
-        tasks,
-    ) = take job
-    serve_edge_http(take listener, directory, limits, first_head_ms, take stop, clock, tasks)
-}
-
-type EdgePlainJob: send {
-    listener: Listener,
-    edge: Edge,
-    handoff: Sender[EdgeHandoff],
-    limits: EdgeLimits,
-    first_head_ms: u64,
-    stop: Option[Receiver[u64]],
-    clock: Clock,
-    tasks: Tasks,
-}
-
-fn run_edge_plain(take job: EdgePlainJob) waits {
-    let EdgePlainJob(
-        listener: take listener,
-        edge: take e,
-        handoff: take handoff,
-        limits,
-        first_head_ms,
-        stop: take stop,
-        clock,
-        tasks,
-    ) = take job
-    serve_edge_plain(take listener, e, handoff, limits, first_head_ms, take stop, clock, tasks)
 }
 
 type EdgeH3Job: send {
@@ -1344,6 +1193,312 @@ pub fn ingress_h3_limits(budget_cap: u64, connections_cap: u64) -> Option[(EdgeH
     }
 }
 
+type IngressSupervisor {
+    groups: IngressGroups,
+    fleet: FleetStream,
+    links: Map[u64, Task[()]],
+    last_link: u64,
+    tls_configured: bool,
+    edge: Option[Edge],
+    h2: Option[IngressH2],
+    routes_serial: u64,
+    project_names: bool,
+    declarations: Latest[EdgeProjection],
+    names_changed: Sender[()],
+}
+
+fn publish_ingress_routes(
+    mut state: IngressSupervisor,
+    directory: FrontDirectory,
+    named: u64,
+    table: Bytes,
+) waits {
+    let Some(
+        (take committed, take routes),
+    ) = accept_edge_candidate(mut state.routes_serial, named, table) else {
+        return
+    }
+    if state.project_names {
+        latest.publish(
+            state.declarations,
+            arc.new(EdgeProjection(table: Some(edge_names(committed)))),
+        )
+        // wake-only: a pending wake already wakes the receiver
+        let _ = channel.try_send(state.names_changed, ())
+    }
+    let shared = arc.new(take routes)
+    install_front_origins(directory, arc.share(shared))
+    if let Some(e) = view state.edge {
+        install_shared_edge_routes(e, arc.share(shared))
+        if let Some(mut transport) = state.h2 {
+            ingress_cut_sites(
+                mut transport.group,
+                scoped fn(sni: String) -> bool {
+                    retired_birth(shared, sni)
+                },
+            )
+        }
+    }
+}
+
+fn send_site_status(mut output: WriteHalf, named: u64, status: Bytes) -> bool waits {
+    let mut answer: Bytes = list.new()
+    std.codec.put_u8(mut answer, INGRESS_SITE)
+    std.codec.put_u64(mut answer, named)
+    list.append(mut answer, status)
+    send_frame(mut output, answer, INGRESS_SITE_MAX, Never)
+}
+
+fn refuse_ingress_command(mut output: WriteHalf, raw: Bytes) -> bool waits {
+    let mut at = 0u64
+    let Ok(tag) = std.codec.take_u8(raw, mut at) else {
+        return false
+    }
+    if tag == FLEET_INGRESS_ORDER {
+        return ingress_notice(mut output, INGRESS_REFUSED, 0u64)
+    }
+    let Ok(named) = std.codec.take_u64(raw, mut at) else {
+        return false
+    }
+    if tag == INGRESS_CHECK_SITE {
+        return send_site_status(mut output, named, b"\x00")
+    }
+    if tag == INGRESS_ATTACH || tag == INGRESS_FLEET_STREAM {
+        return ingress_notice(mut output, INGRESS_REFUSED, named)
+    }
+    false
+}
+
+fn apply_ingress_command(
+    mut state: IngressSupervisor,
+    mut output: WriteHalf,
+    take frame: IngressFrame,
+    directory: FrontDirectory,
+    to: Sender[IngressEvent],
+    tasks: Tasks,
+    clock: Clock,
+) -> bool waits {
+    let IngressFrame(number: named, command: take command) = take frame
+    match take command {
+        ReportFinding(finding, take key) => found_front_place(directory, take key, finding, named),
+        AttachFleet => {
+            let result = if named <= state.fleet.transfer {
+                INGRESS_REFUSED
+            } else if let Some(take socket) = ingress_route_socket(named) {
+                attach_fleet_stream(mut state.fleet, named, take socket, directory, tasks, clock)
+            } else {
+                INGRESS_REFUSED
+            }
+            return ingress_notice(mut output, result, named)
+        },
+        AttachGroup(generation, sockets, take registration) => {
+            return match attach_ingress_group(
+                mut state.groups,
+                generation,
+                sockets,
+                take registration,
+                named,
+                tasks,
+                clock,
+                to,
+                directory,
+            ) {
+                Ok(kind) => ingress_notice(mut output, kind, named),
+                Error(cap) => {
+                    let mut body: Bytes = list.with_capacity(25u64)
+                    std.codec.put_u8(mut body, INGRESS_FRONT_CAPACITY)
+                    std.codec.put_u64(mut body, named)
+                    std.codec.put_u64(mut body, cap.requested)
+                    std.codec.put_u64(mut body, cap.available)
+                    send_frame(mut output, body, INGRESS_FRAME, Never)
+                },
+            }
+        },
+        WithdrawGroup => {
+            let kind = match map.remove(mut state.groups.controls, named) {
+                Some(take control) => {
+                    let _ = withdraw_front_listener(take control)
+                    INGRESS_WITHDRAWN
+                },
+                None => INGRESS_REFUSED,
+            }
+            return ingress_notice(mut output, kind, named)
+        },
+        CheckIngressSite(take check, take name) => {
+            let status = match view state.edge {
+                Some(
+                    e,
+                ) if state.tls_configured => ingress_site(e, mut state.h2, check, name, clock),
+                _ => b"\x00",
+            }
+            return send_site_status(mut output, named, status)
+        },
+        AbortProtected(serial) => if let Some(mut h2) = state.h2 {
+            h1_cut_protected(mut h2.group, named, serial)
+        },
+        UpgradeProtected(serial, take reply) => if let Some(mut h2) = state.h2 {
+            h1_upgrade_protected(mut h2.group, named, serial, take reply)
+        },
+        ReplyBrowser(serial, expires, take reply) => if let Some(mut h2) = state.h2 {
+            h1_browser_reply(mut h2.group, named, serial, expires, take reply)
+        },
+        OutputProtected(serial, expires, take reply) => if let Some(mut h2) = state.h2 {
+            h1_output_protected(mut h2.group, named, serial, expires, take reply)
+        },
+        SeekLink(host_ns, take key) => {
+            if named <= state.last_link {
+                return false
+            }
+            state.last_link = named
+            // The launcher is another process, so it names a time on
+            // the host's clock.
+            let Some(end_ns) = lifecycle_cutoff(clock, host_ns) else {
+                return false
+            }
+            let job = IngressLink(
+                ticket: named,
+                key: take key,
+                end_ns,
+                directory: share_directory(directory),
+                clock,
+                events: channel.sender(to),
+            )
+            match task.try_spawn(tasks, bytes 65536u64, take job, run_ingress_link) {
+                Ok(take linking) => map.insert(mut state.links, named, take linking),
+                Error(_) => if !ingress_linked(mut output, named, b"\x05") {
+                    return false
+                },
+            }
+        },
+        ReplaceRoutes(take table) => publish_ingress_routes(mut state, directory, named, table),
+    }
+    true
+}
+
+type IngressListeners {
+    running: List[Task[()]],
+    stops: List[Sender[u64]],
+    forwarding: Option[Task[()]],
+}
+
+fn start_ingress_listener(
+    mut listeners: IngressListeners,
+    take listener: Listener,
+    take mode: EdgeListenerMode,
+    limits: EdgeLimits,
+    planned: Option[EffectiveIngressSizes],
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), StartError] {
+    let grant = if let HttpsListener(..) = mode {
+        match planned {
+            Some(selected) => selected.https_bytes,
+            None => edge_https_task_bytes(limits),
+        }
+    } else {
+        match planned {
+            Some(selected) => Some(selected.http_bytes),
+            None => edge_http_task_bytes(limits),
+        }
+    }
+    let Some(budget) = grant else {
+        return Error(Missing("edge listener budget"))
+    }
+    let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    list.push(mut listeners.stops, take stop)
+    let job = EdgeListenerJob(
+        listener: take listener,
+        mode: take mode,
+        limits,
+        first_head_ms: ingress_http_config(limits.connections_max).first_head_ms,
+        stop: Some(take stopped),
+        clock,
+        tasks,
+    )
+    let serving = task.try_spawn(tasks, bytes budget, take job, serve_edge_listener)
+        ?=> |(cap, _)| hosting_shortage(cap)
+    list.push(mut listeners.running, take serving)
+    Ok(())
+}
+
+fn start_ingress_front(
+    mut listeners: IngressListeners,
+    take listener: Listener,
+    tls_configured: bool,
+    take quic_socket: Option[UdpSocket],
+    e: Edge,
+    directory: FrontDirectory,
+    to: Sender[IngressEvent],
+    limits: EdgeLimits,
+    planned: Option[EffectiveIngressSizes],
+    report: Option[Stderr],
+    tasks: Tasks,
+    clock: Clock,
+    n: Net,
+    r: Random,
+) -> Result[IngressH2, StartError] waits {
+    let (handoff, arrivals): (Sender[EdgeHandoff], Receiver[EdgeHandoff]) = channel.new(64u64)
+    let forwarding = task.try_spawn(
+        tasks,
+        bytes 65536u64,
+        take arrivals,
+        channel.sender(to),
+        forward_edge_arrivals,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    listeners.forwarding = Some(take forwarding)
+    let transport = start_ingress_h2(
+        directory,
+        tasks,
+        clock,
+        ingress_http_config(limits.connections_max),
+        front_socket_funding(1u64, INGRESS_MAX_FRAME, 0u64),
+        to,
+    )?
+    let mode: EdgeListenerMode = if tls_configured {
+        HttpsListener(share_edge(e), share_directory(directory), take handoff, n, r)
+    } else {
+        HttpPlain(share_edge(e), take handoff)
+    }
+    start_ingress_listener(mut listeners, take listener, take mode, limits, planned, clock, tasks)?
+    if tls_configured {
+        if let Some(take quic_sock) = take quic_socket {
+            let (h3_stop, h3_stopped): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+            list.push(mut listeners.stops, take h3_stop)
+            let quic_grant = match planned {
+                Some(selected) => selected.h3,
+                None => {
+                    let available = int.saturating_sub(place_charge_free(), charged_task(0u64))
+                    ingress_h3_limits(
+                        order.min(INGRESS_H3_BUDGET_CAP, available),
+                        limits.connections_max,
+                    )
+                },
+            }
+            let Some((h3_limits, h3_bytes)) = quic_grant else {
+                return Error(Missing("edge h3 budget"))
+            }
+            let h3_job = EdgeH3Job(
+                socket: take quic_sock,
+                edge: share_edge(e),
+                directory: share_directory(directory),
+                limits: h3_limits,
+                stop: Some(take h3_stopped),
+                r,
+                clock,
+                tasks,
+            )
+            let h3_serving = task.try_spawn(tasks, bytes h3_bytes, take h3_job, run_edge_h3)
+                ?=> |(cap, _)| hosting_shortage(cap)
+            list.push(mut listeners.running, take h3_serving)
+            if let Some(out) = report {
+                let _ = stderr.write(out, "ingress h3 task grant \(h3_bytes)\n")
+            }
+        }
+    }
+    Ok(take transport)
+}
+
 fn supervise_ingress_loop(
     take session: Socket,
     take directory: FrontDirectory,
@@ -1376,34 +1531,27 @@ fn supervise_ingress_loop(
         Some(selected) => Some(selected.demand.group_bytes),
         None => None,
     }
-    let mut groups = IngressGroups(controls: map.new(), running: map.new(), room: group_room)
-    let first_head_ms = ingress_http_config(limits.connections_max).first_head_ms
-    let http_grant = match planned {
-        Some(selected) => Some(selected.http_bytes),
-        None => edge_http_task_bytes(limits),
-    }
-    let https_grant = match planned {
-        Some(selected) => selected.https_bytes,
-        None => edge_https_task_bytes(limits),
-    }
-    let funding = front_socket_funding(1u64, INGRESS_MAX_FRAME, 0u64)
-    let mut edge_h2: Option[IngressH2] = None
-    let mut edge_running: List[Task[()]] = list.new()
-    let mut edge_forwarding: Option[Task[()]] = None
-    let mut edge_stops: List[Sender[u64]] = list.new()
-    let mut running_edge: Option[Edge] = None
-    let tls_configured = option.is_some(https_listener)
-    let mut pending_https: Option[Listener] = None
-    let mut pending_plain_http: Option[Listener] = None
-    let mut routes_serial = 0u64
+    let groups = IngressGroups(controls: map.new(), running: map.new(), room: group_room)
+    let mut listeners = IngressListeners(running: list.new(), stops: list.new(), forwarding: None)
+    let mut pending: Option[Listener] = None
     let mut pending_quic: Option[UdpSocket] = take quic_socket
     let declarations = latest.new(arc.new(EdgeProjection(table: None)))
     let (names_changed, names_inbox): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let mut state = IngressSupervisor(
+        groups: take groups,
+        fleet: FleetStream(transfer: 0u64, active: None),
+        links: map.new(),
+        last_link: 0u64,
+        tls_configured: option.is_some(https_listener),
+        edge: None,
+        h2: None,
+        routes_serial: 0u64,
+        project_names,
+        declarations: take declarations,
+        names_changed: take names_changed,
+    )
     let mut rows_ready = true
-    let mut fleet = FleetStream(transfer: 0u64, active: None)
     let mut feed_tasks: List[Task[()]] = list.new()
-    let mut links: Map[u64, Task[()]] = map.new()
-    let mut last_link = 0u64
     let config = std.wsock.defaults(std.http_origin.native_origin())
     if project_names {
         let (
@@ -1413,7 +1561,7 @@ fn supervise_ingress_loop(
         list.push(mut feed_tasks, take relaying)
         let names = EdgeNamesJob(
             dialer: take holder,
-            declarations: latest.handle(declarations),
+            declarations: latest.handle(state.declarations),
             changed: take names_inbox,
             tasks,
             clock,
@@ -1447,188 +1595,54 @@ fn supervise_ingress_loop(
                 ?=> |(cap, _)| hosting_shortage(cap)
             list.push(mut feed_tasks, take reading)
         }
-        running_edge = Some(take serving)
+        state.edge = Some(take serving)
         match take https {
             Some(take tls) => {
                 // Start port-80 HTTP-01 and 308 redirect serving immediately without waiting for
                 // `rows_ready`, so ACME HTTP-01 challenges work during cold start / bootstrap.
-                let (http_stop, http_stopped): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-                list.push(mut edge_stops, take http_stop)
-                let Some(http_bytes) = http_grant else {
-                    return Error(Missing("edge http budget"))
-                }
-                let http_job = EdgeHttpJob(
-                    listener: take http,
-                    directory: share_directory(directory),
+                start_ingress_listener(
+                    mut listeners,
+                    take http,
+                    HttpRedirect(share_directory(directory)),
                     limits,
-                    first_head_ms,
-                    stop: Some(take http_stopped),
+                    planned,
                     clock,
                     tasks,
-                )
-                let redirecting = task.try_spawn(
-                    tasks,
-                    bytes http_bytes,
-                    take http_job,
-                    run_edge_http,
-                )
-                    ?=> |(cap, _)| hosting_shortage(cap)
-                list.push(mut edge_running, take redirecting)
-                pending_https = Some(take tls)
+                )?
+                pending = Some(take tls)
             },
             None => {
-                pending_plain_http = Some(take http)
+                pending = Some(take http)
             },
         }
     }
     loop {
-        if rows_ready && routes_serial != 0u64 {
-            if let Some(e) = view running_edge {
-                if let Some(take tls) = replace(mut pending_https, None) {
-                    let (
-                        handoff,
-                        arrivals,
-                    ): (Sender[EdgeHandoff], Receiver[EdgeHandoff]) = channel.new(64u64)
-                    let forwarding = task.try_spawn(
-                        tasks,
-                        bytes 65536u64,
-                        take arrivals,
-                        channel.sender(to),
-                        forward_edge_arrivals,
-                    )
-                        ?=> |(cap, _)| hosting_shortage(cap)
-                    edge_forwarding = Some(take forwarding)
-                    edge_h2 = Some(
-                        start_ingress_h2(
+        if rows_ready && state.routes_serial != 0u64 {
+            if let Some(take listener) = replace(mut pending, None) {
+                if let Some(e) = view state.edge {
+                    state
+                        .h2 = Some(
+                        start_ingress_front(
+                            mut listeners,
+                            take listener,
+                            state.tls_configured,
+                            replace(mut pending_quic, None),
+                            e,
                             directory,
+                            to,
+                            limits,
+                            planned,
+                            report,
                             tasks,
                             clock,
-                            ingress_http_config(limits.connections_max),
-                            funding,
-                            to,
-                        )?,
-                    )
-                    let (
-                        https_stop,
-                        https_stopped,
-                    ): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-                    list.push(mut edge_stops, take https_stop)
-                    let Some(https_bytes) = https_grant else {
-                        return Error(Missing("edge https budget"))
-                    }
-                    let https_job = EdgeHttpsJob(
-                        listener: take tls,
-                        edge: share_edge(e),
-                        directory: share_directory(directory),
-                        handoff: take handoff,
-                        limits,
-                        first_head_ms,
-                        stop: Some(take https_stopped),
-                        n,
-                        r,
-                        clock,
-                        tasks,
-                    )
-                    let serving = task.try_spawn(
-                        tasks,
-                        bytes https_bytes,
-                        take https_job,
-                        run_edge_https,
-                    )
-                        ?=> |(cap, _)| hosting_shortage(cap)
-                    list.push(mut edge_running, take serving)
-                    if let Some(take quic_sock) = replace(mut pending_quic, None) {
-                        let (h3_stop, h3_stopped): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-                        list.push(mut edge_stops, take h3_stop)
-                        let quic_grant = match planned {
-                            Some(selected) => selected.h3,
-                            None => {
-                                let available = int.saturating_sub(
-                                    place_charge_free(),
-                                    charged_task(0u64),
-                                )
-                                ingress_h3_limits(
-                                    order.min(INGRESS_H3_BUDGET_CAP, available),
-                                    limits.connections_max,
-                                )
-                            },
-                        }
-                        let Some((h3_limits, h3_bytes)) = quic_grant else {
-                            return Error(Missing("edge h3 budget"))
-                        }
-                        let h3_job = EdgeH3Job(
-                            socket: take quic_sock,
-                            edge: share_edge(e),
-                            directory: share_directory(directory),
-                            limits: h3_limits,
-                            stop: Some(take h3_stopped),
+                            n,
                             r,
-                            clock,
-                            tasks,
-                        )
-                        let h3_serving = task.try_spawn(
-                            tasks,
-                            bytes h3_bytes,
-                            take h3_job,
-                            run_edge_h3,
-                        )
-                            ?=> |(cap, _)| hosting_shortage(cap)
-                        list.push(mut edge_running, take h3_serving)
-                        if let Some(out) = report {
-                            let _ = stderr.write(out, "ingress h3 task grant \(h3_bytes)\n")
-                        }
-                    }
-                } else if let Some(take http) = replace(mut pending_plain_http, None) {
-                    let (
-                        handoff,
-                        arrivals,
-                    ): (Sender[EdgeHandoff], Receiver[EdgeHandoff]) = channel.new(64u64)
-                    let forwarding = task.try_spawn(
-                        tasks,
-                        bytes 65536u64,
-                        take arrivals,
-                        channel.sender(to),
-                        forward_edge_arrivals,
-                    )
-                        ?=> |(cap, _)| hosting_shortage(cap)
-                    edge_forwarding = Some(take forwarding)
-                    let (http_stop, http_stopped): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-                    list.push(mut edge_stops, take http_stop)
-                    let Some(http_bytes) = http_grant else {
-                        return Error(Missing("edge http budget"))
-                    }
-                    edge_h2 = Some(
-                        start_ingress_h2(
-                            directory,
-                            tasks,
-                            clock,
-                            ingress_http_config(limits.connections_max),
-                            funding,
-                            to,
                         )?,
                     )
-                    let plain_job = EdgePlainJob(
-                        listener: take http,
-                        edge: share_edge(e),
-                        handoff: take handoff,
-                        limits,
-                        first_head_ms,
-                        stop: Some(take http_stopped),
-                        clock,
-                        tasks,
-                    )
-                    let plain_serving = task.try_spawn(
-                        tasks,
-                        bytes http_bytes,
-                        take plain_job,
-                        run_edge_plain,
-                    )
-                        ?=> |(cap, _)| hosting_shortage(cap)
-                    list.push(mut edge_running, take plain_serving)
                 }
             }
         }
-        let next = match edge_h2 {
+        let next = match state.h2 {
             Some(mut h2) => front_transport_deadline(mut h2.group),
             None => FRONT_NEVER_NS,
         }
@@ -1657,81 +1671,26 @@ fn supervise_ingress_loop(
                 continue
             },
             IngressEdge(EdgeHanded(take arrival)) => {
-                let Some(e) = view running_edge else {
+                let Some(e) = view state.edge else {
                     continue
                 }
                 if !edge_arrival_current(e, arrival.lease, clock) {
                     continue
                 }
-                let EdgeArrival(
-                    transport: take transport,
-                    reader: take reader,
-                    writer: take writer,
-                    peer,
-                    accepted,
-                    lease: take lease,
-                ) = take arrival
-                if let Some(mut h2) = edge_h2 {
-                    match take transport {
-                        EdgePlainHttp1(take stop, take prior) => {
-                            let _ = start_front_client(
-                                mut h2.group,
-                                EdgeClient(
-                                    take reader,
-                                    take writer,
-                                    peer,
-                                    take stop,
-                                    None,
-                                    Some(take lease),
-                                    take prior,
-                                    false,
-                                ),
-                                accepted,
-                                None,
-                            )
-                        },
-                        EdgeTlsHttp1(take stop, take alt_svc) => {
-                            let _ = start_front_client(
-                                mut h2.group,
-                                EdgeClient(
-                                    take reader,
-                                    take writer,
-                                    peer,
-                                    take stop,
-                                    Some(take alt_svc),
-                                    Some(take lease),
-                                    list.new(),
-                                    false,
-                                ),
-                                accepted,
-                                None,
-                            )
-                        },
-                        EdgeTlsHttp2(take stop, take alt_svc) => {
-                            let _ = start_front_h2_client(
-                                mut h2.group,
-                                take reader,
-                                take writer,
-                                peer,
-                                take stop,
-                                Some(take alt_svc),
-                                Some(take lease),
-                                false,
-                            )
-                        },
-                    }
+                if let Some(mut h2) = state.h2 {
+                    let _ = start_handed_edge(mut h2.group, take arrival, None)
                 }
                 continue
             },
             IngressEdge(EdgeStopping) => {
-                if let Some(mut h2) = edge_h2 {
+                if let Some(mut h2) = state.h2 {
                     let _ = front_edge_stopping(mut h2.group, None)
                 }
                 continue
             },
             IngressH2Event(H1Protected(kind, id, serial, take data)) => {
                 if kind != INGRESS_STOPPED {
-                    let Some(transport) = view edge_h2 else {
+                    let Some(transport) = view state.h2 else {
                         continue
                     }
                     if !map.contains(transport.group.clients.connections, id) {
@@ -1749,13 +1708,13 @@ fn supervise_ingress_loop(
                 continue
             },
             IngressH2Event(take ev) => {
-                if let Some(mut h2) = edge_h2 {
+                if let Some(mut h2) = state.h2 {
                     on_ingress_h2(mut h2, take ev)
                 }
                 continue
             },
             IngressLinked(ticket, take answer) => {
-                if let Some(take linking) = map.remove(mut links, ticket) {
+                if let Some(take linking) = map.remove(mut state.links, ticket) {
                     let _ = task.join(take linking)
                 }
                 if !ingress_linked(mut output, ticket, answer) {
@@ -1774,11 +1733,11 @@ fn supervise_ingress_loop(
                 continue
             },
             IngressEnded(ended, clean) => {
-                let was_active = option.is_some(map.remove(mut groups.controls, ended))
-                if let Some((take group, debit)) = map.remove(mut groups.running, ended) {
+                let was_active = option.is_some(map.remove(mut state.groups.controls, ended))
+                if let Some((take group, debit)) = map.remove(mut state.groups.running, ended) {
                     let _ = task.join(take group)
-                    if let Some(available) = groups.room {
-                        groups.room = Some(available + debit)
+                    if let Some(available) = state.groups.room {
+                        state.groups.room = Some(available + debit)
                     }
                 }
                 let notice = if clean && was_active {
@@ -1788,202 +1747,52 @@ fn supervise_ingress_loop(
                 }
                 (notice, ended)
             },
-            IngressOrder(take order) => {
-                let mut at = 0u64
-                let Ok(wanted) = std.codec.take_u8(order, mut at) else {
-                    break
-                }
-                if wanted == FLEET_INGRESS_ORDER {
-                    if !ingress_notice(mut output, INGRESS_REFUSED, 0u64) {
-                        break
-                    }
-                    continue
-                }
-                if wanted == INGRESS_FOUND {
-                    let Some((ticket, finding, take key)) = ingress_finding(order) else {
-                        break
-                    }
-                    found_front_place(directory, take key, finding, ticket)
-                    continue
-                }
-                let Ok(named) = std.codec.take_u64(order, mut at) else {
-                    break
-                }
-                if wanted == INGRESS_FLEET_STREAM {
-                    let result = if at != list.len(order) || named <= fleet.transfer {
-                        INGRESS_REFUSED
-                    } else if let Some(take socket) = ingress_route_socket(named) {
-                        attach_fleet_stream(mut fleet, named, take socket, directory, tasks, clock)
-                    } else {
-                        INGRESS_REFUSED
-                    }
-                    (result, named)
-                } else if wanted == INGRESS_ATTACH {
-                    match attach_ingress_group(
-                        mut groups,
-                        order,
-                        mut at,
-                        named,
+            IngressOrder(take raw) => {
+                let keep = match std.codec.decode(ingress_command_codec(), raw) {
+                    Ok(
+                        take frame,
+                    ) => apply_ingress_command(
+                        mut state,
+                        mut output,
+                        take frame,
+                        directory,
+                        to,
                         tasks,
                         clock,
-                        to,
-                        directory,
-                    ) {
-                        Ok(kind) => (kind, named),
-                        Error(cap) => {
-                            let mut body: Bytes = list.with_capacity(25u64)
-                            std.codec.put_u8(mut body, INGRESS_FRONT_CAPACITY)
-                            std.codec.put_u64(mut body, named)
-                            std.codec.put_u64(mut body, cap.requested)
-                            std.codec.put_u64(mut body, cap.available)
-                            if !send_frame(mut output, body, INGRESS_FRAME, Never) {
-                                break
-                            }
-                            continue
-                        },
-                    }
-                } else if wanted == INGRESS_CHECK_SITE {
-                    let status = match view running_edge {
-                        Some(e) if tls_configured => ingress_site(e, mut edge_h2, order, clock),
-                        _ => b"\x00",
-                    }
-                    let mut answer: Bytes = list.new()
-                    std.codec.put_u8(mut answer, INGRESS_SITE)
-                    std.codec.put_u64(mut answer, named)
-                    list.append(mut answer, status)
-                    if !send_frame(mut output, answer, INGRESS_SITE_MAX, Never) {
-                        break
-                    }
-                    continue
-                } else if wanted == INGRESS_ABORT
-                    || wanted == INGRESS_BROWSER
-                    || wanted == INGRESS_UPGRADE
-                    || wanted == INGRESS_OUTPUT {
-                    let Ok(serial) = std.codec.take_u64(order, mut at) else {
-                        break
-                    }
-                    if let Some(mut h2) = edge_h2 {
-                        if wanted == INGRESS_ABORT && at == list.len(order) {
-                            h1_cut_protected(mut h2.group, named, serial)
-                        } else if wanted == INGRESS_OUTPUT || wanted == INGRESS_BROWSER {
-                            let Ok(expires) = std.codec.take_u64(order, mut at) else {
-                                break
-                            }
-                            let reply = clone(list.slice(order, at, list.len(order)))
-                            if wanted == INGRESS_BROWSER {
-                                h1_browser_reply(mut h2.group, named, serial, expires, take reply)
-                            } else {
-                                h1_output_protected(
-                                    mut h2.group,
-                                    named,
-                                    serial,
-                                    expires,
-                                    take reply,
-                                )
-                            }
-                        } else if wanted == INGRESS_UPGRADE {
-                            h1_upgrade_protected(
-                                mut h2.group,
-                                named,
-                                serial,
-                                clone(list.slice(order, at, list.len(order))),
-                            )
-                        }
-                    }
-                    continue
-                } else if wanted == INGRESS_LINK {
-                    if named <= last_link {
-                        break
-                    }
-                    last_link = named
-                    let Ok(host_ns) = std.codec.take_u64(order, mut at) else {
-                        break
-                    }
-                    // The launcher is another process, so it names a time on
-                    // the host's clock.
-                    let Some(end_ns) = lifecycle_cutoff(clock, host_ns) else {
-                        break
-                    }
-                    let job = IngressLink(
-                        ticket: named,
-                        key: clone(list.slice(order, at, list.len(order))),
-                        end_ns,
-                        directory: share_directory(directory),
-                        clock,
-                        events: channel.sender(to),
-                    )
-                    match task.try_spawn(tasks, bytes 65536u64, take job, run_ingress_link) {
-                        Ok(take linking) => map.insert(mut links, named, take linking),
-                        Error(_) => if !ingress_linked(mut output, named, b"\x05") {
-                            break
-                        },
-                    }
-                    continue
-                } else if wanted == INGRESS_ROUTES {
-                    let table: Bytes = clone(list.slice(order, at, list.len(order)))
-                    let Some(
-                        (take committed, take routes),
-                    ) = accept_edge_candidate(mut routes_serial, named, table) else {
-                        continue
-                    }
-                    if project_names {
-                        latest.publish(
-                            declarations,
-                            arc.new(EdgeProjection(table: Some(edge_names(committed)))),
-                        )
-                        // wake-only: a pending wake already wakes the receiver
-                        let _ = channel.try_send(names_changed, ())
-                    }
-                    let shared = arc.new(take routes)
-                    install_front_origins(directory, arc.share(shared))
-                    if let Some(e) = view running_edge {
-                        install_shared_edge_routes(e, arc.share(shared))
-                        if let Some(mut transport) = edge_h2 {
-                            ingress_cut_sites(
-                                mut transport.group,
-                                scoped fn(sni: String) -> bool {
-                                    retired_birth(shared, sni)
-                                },
-                            )
-                        }
-                    }
-                    continue
-                } else if wanted == INGRESS_WITHDRAW {
-                    match map.remove(mut groups.controls, named) {
-                        Some(take control) => {
-                            let _ = withdraw_front_listener(take control)
-                            (INGRESS_WITHDRAWN, named)
-                        },
-                        None => (INGRESS_REFUSED, named),
-                    }
-                } else {
+                    ),
+                    Error(_) => refuse_ingress_command(mut output, raw),
+                }
+                if !keep {
                     break
                 }
+                continue
             },
         }
         if !ingress_notice(mut output, kind, transfer) {
             break
         }
     }
-    stop_fleet_stream(mut fleet)
+    stop_fleet_stream(mut state.fleet)
     while let Some(take running) = list.pop(mut feed_tasks) {
         let _ = task.cancel_join(take running)
     }
+    let links = replace(mut state.links, map.new())
     for take (_, take linking) in take links {
         let _ = task.cancel_join(take linking)
     }
     let deadline = int.saturating_add(host.mono_ns(clock), EDGE_STOP_GRACE_NS)
-    for stop in edge_stops {
+    for stop in listeners.stops {
         // try_send-drop-ok: one-shot stop; the first one is enough
         let _ = channel.try_send(stop, deadline)
     }
-    if let Some(take h2) = take edge_h2 {
+    if let Some(take h2) = replace(mut state.h2, None) {
         drain_ingress_h2(take h2, from, deadline)
     }
-    for take running in take edge_running {
+    let running_tasks = replace(mut listeners.running, list.new())
+    for take running in take running_tasks {
         let _ = task.join(take running)
     }
-    if let Some(take forwarding) = take edge_forwarding {
+    if let Some(take forwarding) = replace(mut listeners.forwarding, None) {
         let _ = task.cancel_join(take forwarding)
     }
     Ok(())

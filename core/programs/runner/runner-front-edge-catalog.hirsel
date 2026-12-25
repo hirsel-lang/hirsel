@@ -1,0 +1,283 @@
+pub fn edge_certificates_from_rights(rights: List[SecretRight]) -> std.https.Server {
+    let mut keks: List[std.https.Kek] = list.new()
+    for right in rights {
+        if right.set == EDGE_KEK_RIGHTS {
+            list.push(
+                mut keks,
+                std.https.Kek(
+                    generation: int.truncate(right.number),
+                    key: secret.share(right.secret),
+                ),
+            )
+        }
+    }
+    std.https.edge(take keks)
+}
+
+pub type EdgeCertificate: codec + send {
+    name: String,
+    chain: Bytes,
+    key_wrap: Bytes,
+    kek_gen: u32,
+    not_after_ms: u64,
+}
+
+pub type EdgeTicket: codec + shareable + send {
+    key_wrap: Bytes,
+    kek_gen: u32,
+    issued_at: u64,
+}
+
+pub type EdgeSnapshot: codec + send {
+    certificates: List[EdgeCertificate],
+    challenges: List[(String, Bytes)],
+    tickets: List[EdgeTicket],
+}
+
+pub type EdgeRead: codec + send = Snapshot(EdgeSnapshot) | Unreadable | TooLarge(u64, u64)
+
+pub const EDGE_SNAPSHOT_MAX: u64 = WIRE_FRAME_MAX -
+    SESSION_OUTPUT_C * (DEFAULT_REPLY_MAX + REFUSAL_ROW_BYTES) -
+    BATCH_HEADER_BYTES -
+    COMPLETE_HEADER_BYTES
+
+pub type EdgeRowRefused: send {
+    name: String,
+    version: u64,
+    reason: std.rotate.Kept,
+}
+
+type EdgeRefusal: send {
+    row: EdgeCertificate,
+    version: u64,
+    reason: std.rotate.Kept,
+}
+
+pub opaque type EdgeProven {
+    certificates: Map[String, EdgeCertificate],
+    refused: Map[String, EdgeRefusal],
+    challenges: Map[String, ()],
+    tickets: List[EdgeTicket],
+}
+
+pub fn edge_proven() -> EdgeProven {
+    EdgeProven(
+        certificates: map.new(),
+        refused: map.new(),
+        challenges: map.new(),
+        tickets: list.new(),
+    )
+}
+
+pub fn edge_refusals(held: EdgeProven) -> List[EdgeRowRefused] {
+    let mut out: List[EdgeRowRefused] = list.with_capacity(map.len(held.refused))
+    for (name, r) in held.refused {
+        list.push(
+            mut out,
+            EdgeRowRefused(name: string.from(name), version: r.version, reason: clone(r.reason)),
+        )
+    }
+    take out
+}
+
+pub fn edge_refusals_retry(held: EdgeProven) -> bool {
+    for (_, r) in held.refused {
+        if let Unproven(_) = r.reason {
+            return true
+        }
+    }
+    false
+}
+
+pub fn retry_edge_refusals(e: Edge, mut held: EdgeProven, clock: Clock, random: Random) waits {
+    let certificates = edge_certificates(e)
+    let now = int.saturating_mul(host.wall_ms(clock), 1000000u64)
+    let refused = replace(mut held.refused, map.new())
+    for take (take name, take r) in take refused {
+        let EdgeRefusal(row: take row, version, reason: take reason) = take r
+        let outcome = match take reason {
+            Expired => Error(std.rotate.Expired),
+            Unproven(_) => install_edge_row(certificates, row, random, now),
+        }
+        match take outcome {
+            Ok(()) => map.insert(mut held.certificates, take name, take row),
+            Error(
+                take why,
+            ) => map.insert(
+                mut held.refused,
+                take name,
+                EdgeRefusal(row: take row, version, reason: take why),
+            ),
+        }
+    }
+}
+
+fn install_edge_row(
+    certificates: std.https.Server,
+    row: EdgeCertificate,
+    random: Random,
+    now: u64,
+) -> Result[(), std.rotate.Kept] waits {
+    let candidate = std.https.Row(
+        name: clone(row.name),
+        chain: clone(row.chain),
+        key_wrap: clone(row.key_wrap),
+        kek_gen: row.kek_gen,
+        not_after_ns: int.saturating_mul(row.not_after_ms, 1000000u64),
+    )
+    std.https.install(certificates, take candidate, random, now)
+}
+
+fn edge_rows_same(a: EdgeCertificate, b: EdgeCertificate) -> bool {
+    a.kek_gen == b.kek_gen
+        && a.not_after_ms == b.not_after_ms
+        && a.chain == b.chain
+        && a.key_wrap == b.key_wrap
+}
+
+fn edge_tickets_equal(a: List[EdgeTicket], b: List[EdgeTicket]) -> bool noalloc {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0 .. list.len(a) {
+        if a[i].kek_gen != b[i].kek_gen
+            || a[i].issued_at != b[i].issued_at
+            || a[i].key_wrap != b[i].key_wrap {
+            return false
+        }
+    }
+    true
+}
+
+pub fn apply_edge_rows(
+    e: Edge,
+    directory: FrontDirectory,
+    mut held: EdgeProven,
+    version: u64,
+    take snapshot: EdgeSnapshot,
+    clock: Clock,
+    random: Random,
+) waits {
+    let certificates = edge_certificates(e)
+    let now = int.saturating_mul(host.wall_ms(clock), 1000000u64)
+    let EdgeSnapshot(
+        certificates: take rows,
+        challenges: take routes,
+        tickets: take ticket_rows,
+    ) = take snapshot
+    let mut previous = replace(mut held.certificates, map.new())
+    let mut refused = replace(mut held.refused, map.new())
+    for take row in take rows {
+        let old = map.remove(mut previous, row.name)
+        let prior = map.remove(mut refused, row.name)
+        let unchanged = match old {
+            Some(proven) => edge_rows_same(proven, row),
+            None => false,
+        }
+        let (first, settled) = match prior {
+            Some(r) if edge_rows_same(r.row, row) => (
+                r.version,
+                match r.reason {
+                    Expired => true,
+                    Unproven(_) => false,
+                },
+            ),
+            _ => (version, false),
+        }
+        let outcome: Result[(), std.rotate.Kept] = if unchanged {
+            Ok(())
+        } else if settled {
+            Error(std.rotate.Expired)
+        } else {
+            install_edge_row(certificates, row, random, now)
+        }
+        let name = string.from(row.name)
+        match take outcome {
+            Ok(()) => map.insert(mut held.certificates, take name, take row),
+            Error(take reason) => {
+                if let Some(take proven) = take old {
+                    map.insert(mut held.certificates, string.from(name), take proven)
+                }
+                map.insert(
+                    mut held.refused,
+                    take name,
+                    EdgeRefusal(row: take row, version: first, reason: take reason),
+                )
+            },
+        }
+    }
+    for (name, _) in previous {
+        std.https.remove(certificates, name)
+    }
+    let mut challenges = replace(mut held.challenges, map.new())
+    for take (take route, take value) in take routes {
+        if let Some(token) = std.string.strip_prefix(route, "http-01/") {
+            register_challenge(directory, clone(string.as_bytes(token)), take value)
+        } else if let Some(name) = std.string.strip_prefix(route, "tls-alpn-01/") {
+            register_alpn_challenge(directory, name, take value)
+        }
+        let _ = map.remove(mut challenges, route)
+        map.insert(mut held.challenges, take route, ())
+    }
+    for (route, _) in challenges {
+        if let Some(token) = std.string.strip_prefix(route, "http-01/") {
+            clear_challenge(directory, clone(string.as_bytes(token)))
+        } else if let Some(name) = std.string.strip_prefix(route, "tls-alpn-01/") {
+            clear_alpn_challenge(directory, name)
+        }
+    }
+    if !edge_tickets_equal(held.tickets, ticket_rows) {
+        let published: List[EdgeTicket] = clone(ticket_rows)
+        held.tickets = take ticket_rows
+        latest.publish(e.tickets, arc.new(take published))
+    }
+}
+
+pub type EdgeChallenge: codec + key + shareable + send = Http01 | TlsAlpn01 | Dns01
+
+pub type EdgeNameGroup: codec + shareable + send {
+    group: String,
+    incarnation: u64,
+    names: List[EdgeFeedName],
+}
+
+pub type EdgeNames: codec + shareable + send {
+    catalog: store.StoreId,
+    position: u64,
+    groups: List[EdgeNameGroup],
+}
+
+pub type EdgeNamesError: codec + send =
+    CatalogChanged
+    | ConflictingName
+    | StoreRefused
+    | ChallengeForIp(String)
+
+fn run_edge_query[H](
+    tx: store.Tx,
+    h: H,
+    _caller: Caller,
+    take arg: (),
+    body: StaticFn[fn(store.Tx, H, take ()) -> Result[Answer[EdgeRead], Capacity]],
+) -> Result[Answer[EdgeRead], Capacity] {
+    code.callable(body)(tx, h, take arg)
+}
+
+pub fn register_edge_feed[G: send, H: shareable + inert + send](
+    mut r: Registry[G, H],
+    read: StaticFn[fn(store.Tx, H, take ()) -> Result[Answer[EdgeRead], Capacity]],
+    write: StaticFn[fn(mut store.Tx, H, Caller, take EdgeNames) -> Result[(), EdgeNamesError]],
+    budget: u64,
+) -> Result[(), RegisterError] {
+    query_as_via(mut r, edge_protocol.edge, read, run_edge_query, slots(), budget, DEFAULT_STEPS)?
+    require_ingress(mut r, client.view_entry_key(client.edge_query_entry()))?
+    transact_via_recovered(
+        mut r,
+        edge_protocol.reconcile_names,
+        write,
+        plain_transact,
+        budget,
+        DEFAULT_STEPS,
+    )?
+    require_ingress(mut r, client.entry_key(client.edge_names_entry()))
+}
