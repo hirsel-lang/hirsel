@@ -1,125 +1,4 @@
-// The last refill is sized exactly to the selected end. Both the frame parser
-// and host reads stop there, even when a live writer extends the file.
-type CaptureChunk {
-    raw: Bytes,
-    base: u64,
-    deadline: Option[(Clock, u64)],
-    end: u64
-}
-
-fn new_capture_chunk(end: u64) -> CaptureChunk {
-    CaptureChunk(raw: list.new(), base: end, deadline: None, end: end)
-}
-
-fn capture_chunk_at(
-    mut file: HostFile,
-    path: String,
-    mut source: CaptureChunk,
-    at: u64,
-) -> Result[u64, store.Error] waits {
-    if at >= source.base && at - source.base < list.len(source.raw) {
-        return Ok(at - source.base)
-    }
-    source.raw = list.new()
-    source.base = at
-    let width = order.min(format.REPLAY_CHUNK_BYTES, source.end - at)
-    source.raw = manifest.disk_read_buffer(width)?
-    while list.len(source.raw) < width limit width {
-        format.check_journal_deadline(source.deadline)?
-        let off = at + list.len(source.raw)
-        if manifest.disk_io(host.read_at(mut file, off, mut source.raw))? == 0 {
-            return Error(format.disk_fault(path, off, Truncated))
-        }
-    }
-    Ok(0u64)
-}
-
-fn capture_prefix(
-    mut file: HostFile,
-    path: String,
-    mut source: CaptureChunk,
-    at: u64,
-    size: u64,
-) -> Result[Bytes, store.Error] waits {
-    if at > source.end || size > source.end - at {
-        return Error(format.disk_fault(path, at, Truncated))
-    }
-    let mut raw = manifest.disk_read_buffer(size)?
-    while list.len(raw) < size limit size {
-        let start = capture_chunk_at(mut file, path, mut source, at + list.len(raw))?
-        let width = order.min(size - list.len(raw), list.len(source.raw) - start)
-        list.append(mut raw, list.slice(source.raw, start, start + width))
-    }
-    Ok(take raw)
-}
-
 pkg type CapturePayload: key = SkipPayload | KeepCommit | KeepEvents
-
-fn capture_read_frame(
-    mut file: HostFile,
-    path: String,
-    mut source: CaptureChunk,
-    ctx: format.DiskContext,
-    limits: store.StoreLimits,
-    at: u64,
-    keep: CapturePayload,
-    mut zstd: manifest.ZstdSlot,
-) -> Result[format.JournalFrame, store.Error] waits {
-    let head = capture_prefix(mut file, path, mut source, at, 16)?
-    let frame = manifest.disk_read_frame_head(path, head, at)?
-    if frame.size > source.end - at - 16 {
-        return Error(format.disk_fault(path, at, Truncated))
-    }
-    let compressed = frame.kind == format.COMMIT_ZSTD1_KIND
-    if compressed && frame.size > manifest.ZSTD1_WIRE_MAX {
-        return Error(format.disk_fault(path, at, Malformed))
-    }
-    let oversized = frame.kind == 0x0011 && frame.size > types.transaction_limit(limits)
-    let want_event = (keep == KeepCommit && format.is_commit_kind(frame.kind))
-        || (keep == KeepEvents && format.journal_event_kind(frame.kind))
-    let retained = !oversized && (compressed || want_event)
-    let mut payload = manifest.disk_read_buffer(
-        if retained {
-            frame.size
-        } else {
-            0u64
-        },
-    )?
-    let mut check = types.capacity(format.disk_check_start(ctx, at, head))?
-    let end = at + 16 + frame.size
-    let mut offset = at + 16
-    while offset < end limit end {
-        let start = capture_chunk_at(mut file, path, mut source, offset)?
-        let width = order.min(end - offset, list.len(source.raw) - start)
-        std.check.add(mut check, source.raw, start, start + width)
-        if retained {
-            list.append(mut payload, list.slice(source.raw, start, start + width))
-        }
-        offset += width
-    }
-    if std.check.finish(check) != frame.checksum {
-        return Error(format.disk_fault(path, at, Checksum))
-    }
-    manifest.disk_check_frame_kind(path, ctx, frame.kind, frame.flags, at, 0)?
-    if compressed {
-        let tx_limit = types.transaction_limit(limits)
-        if want_event {
-            let decoded = manifest.decode_commit_zstd1(path, at, mut zstd, payload, tx_limit)?
-            return Ok(format.JournalFrame(end: end, kind: 0x0011, payload: Some(take decoded)))
-        }
-        let _ = manifest.admit_commit_zstd1(path, at, payload, tx_limit)?
-        return Ok(format.JournalFrame(end: end, kind: 0x0011, payload: None))
-    }
-    Ok(format.JournalFrame(
-        end: end,
-        kind: frame.kind,
-        payload: if retained {
-            Some(take payload)
-        } else {
-            None
-        },
-    ))
-}
 
 pkg fn capture_scan_frames[S](
     mut file: HostFile,
@@ -140,32 +19,38 @@ pkg fn capture_scan_frames[S](
         || manifest.disk_io(host.stat_file(mut file))?.size < end {
         return Error(format.disk_fault(path, end, Truncated))
     }
-    let mut source = new_capture_chunk(end)
-    source.deadline = deadline
+    let mut source = format.open_borrowed_journal_input(end, deadline)
     let header = manifest.disk_read_header(
         path,
-        capture_prefix(mut file, path, mut source, 0, 72)?,
+        manifest.journal_prefix_borrowed(mut source, mut file, path, 0, 72)?,
         2,
         Some(seq),
         Some(id),
     )?
+    let frame_keep: manifest.JournalFrameKeep = match keep {
+        SkipPayload => KeepNone,
+        KeepCommit => KeepCommits,
+        KeepEvents => KeepEvents,
+    }
+    let tx_limit = types.transaction_limit(limits)
     let mut at = 72u64
     let mut frames = 0u64
     let mut zstd = manifest.zstd_slot()
     while at < end limit end {
-        let frame = match capture_read_frame(
+        let frame = match manifest.journal_read_frame_borrowed(
+            mut source,
             mut file,
             path,
-            mut source,
             header.context,
-            limits,
             at,
-            keep,
+            frame_keep,
+            tx_limit,
+            Some(tx_limit),
             mut zstd,
         ) {
             Ok(take good) => take good,
             Error(Corrupt(take fault)) => {
-                if torn && at >= durable_end && format.journal_torn(fault.why) {
+                if manifest.journal_is_torn_tail(torn, at, durable_end, fault.why) {
                     break
                 }
                 return Error(Corrupt(take fault))
@@ -175,7 +60,7 @@ pkg fn capture_scan_frames[S](
         if at < durable_end && frame.end > durable_end {
             return Error(format.disk_fault(path, at, Truncated))
         }
-        if frame.kind == 0x0011 && frame.end - at - 16 > types.transaction_limit(limits) {
+        if frame.kind == 0x0011 && frame.end - at - 16 > tx_limit {
             return Error(format.disk_fault(path, at, Malformed))
         }
         if let Some(payload) = view frame.payload {

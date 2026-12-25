@@ -2022,54 +2022,68 @@ pkg fn journal_with_frame_zstd(
     mut zstd: JournalZstdScratch,
     body: scoped fn(u16, u64, bool, Bytes) -> Result[(), store.Error] waits,
 ) -> Result[(), store.Error] waits {
-    if let Some(hpos) = format.journal_input_contiguous(mut input, path, offset, 16)? {
-        let frame = disk_read_frame_head(
+    if option.is_some(format.journal_input_contiguous(mut input, path, offset, 16)?) {
+        if verify_checksum {
+            types.capacity(format.ensure_journal_binding(mut input))?
+        }
+        let file_size = format.journal_input_size(input)
+        let mut binding = format.take_journal_binding(mut input)
+        let mut step = step_journal_chunk(
             path,
-            list.slice(format.journal_input_chunk(input), hpos, hpos + 16),
+            context,
+            format.journal_input_chunk(input),
+            format.journal_input_base(input),
+            file_size,
+            0,
             offset,
-        )?
-        if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > ZSTD1_WIRE_MAX {
-            return Error(format.disk_fault(path, offset, Malformed))
-        }
-        if frame.size > format.journal_input_size(input) - offset - 16 {
-            return Error(format.disk_fault(path, offset, Truncated))
-        }
-        if let Some(
-            fpos,
-        ) = format.journal_input_contiguous(mut input, path, offset, 16 + frame.size)? {
-            if verify_checksum {
-                if list.len(format.journal_input_chunk(input)) < fpos + 16 + frame.size {
-                    return Error(format.disk_fault(path, offset, Truncated))
-                }
-                types.capacity(format.ensure_journal_binding(mut input))?
-                if format.journal_input_check_frame(mut input, context, offset, fpos, frame.size)
-                    != frame.checksum {
-                    return Error(format.disk_fault(path, offset, Checksum))
+            verify_checksum,
+            true,
+            page_layout.ZSTD1_LOGICAL_MAX,
+            mut binding,
+            mut zstd,
+        )
+        if let Ok(ChunkNeed(need)) = view step {
+            if need <= list.capacity(format.journal_input_chunk(input)) {
+                format.put_journal_binding(mut input, take binding)
+                let refilled = format.journal_input_contiguous(mut input, path, offset, need)
+                binding = format.take_journal_binding(mut input)
+                match take refilled {
+                    Ok(Some(_)) => {
+                        step = step_journal_chunk(
+                            path,
+                            context,
+                            format.journal_input_chunk(input),
+                            format.journal_input_base(input),
+                            file_size,
+                            0,
+                            offset,
+                            verify_checksum,
+                            true,
+                            page_layout.ZSTD1_LOGICAL_MAX,
+                            mut binding,
+                            mut zstd,
+                        )
+                    },
+                    Ok(None) => (),
+                    Error(take problem) => {
+                        format.put_journal_binding(mut input, take binding)
+                        return Error(take problem)
+                    },
                 }
             }
-            disk_check_frame_kind(path, context, frame.kind, frame.flags, offset, 0)?
-            let end = offset + 16 + frame.size
-            if format.journal_event_kind(frame.kind) {
-                let chunk = format.journal_input_chunk(input)
-                if frame.kind == format.COMMIT_ZSTD1_KIND {
-                    decode_commit_zstd1_into(
-                        path,
-                        offset,
-                        mut zstd.slot,
-                        list.slice(chunk, fpos + 16, fpos + 16 + frame.size),
-                        page_layout.ZSTD1_LOGICAL_MAX,
-                        mut zstd.out,
-                    )?
-                    return body(0x0011, end, true, zstd.out)
+        }
+        format.put_journal_binding(mut input, take binding)
+        match take step {
+            Ok(ChunkSkip(kind, end)) => return body(kind, end, false, b""),
+            Ok(ChunkEvent(kind, end, payload)) => {
+                let raw = match payload {
+                    ChunkSlice(lo, hi) => list.slice(format.journal_input_chunk(input), lo, hi),
+                    ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
                 }
-                return body(
-                    frame.kind,
-                    end,
-                    true,
-                    list.slice(chunk, fpos + 16, fpos + 16 + frame.size),
-                )
-            }
-            return body(frame.kind, end, false, b"")
+                return body(kind, end, true, raw)
+            },
+            Ok(ChunkNeed(_)) => (),
+            Error(take problem) => return Error(take problem),
         }
     }
     let received = journal_read_frame_zstd(mut input, path, context, offset, mut zstd.slot)?
@@ -2077,4 +2091,161 @@ pkg fn journal_with_frame_zstd(
         Some(raw) => body(received.kind, received.end, true, raw),
         None => body(received.kind, received.end, false, b""),
     }
+}
+
+pkg fn journal_scan_input[S](
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    start: u64,
+    durable_end: u64,
+    final_item: bool,
+    verify_checksum: bool,
+    mut destination: S,
+    consume: scoped fn(mut S, u16, u64, u64, Bytes) -> Result[(), store.Error] waits,
+) -> Result[(u64, u64), store.Error] waits {
+    let file_size = format.journal_input_size(input)
+    if durable_end < 72 || durable_end > file_size {
+        return Error(format.disk_fault(path, file_size, Truncated))
+    }
+    if start < 72 || start > durable_end {
+        return Error(format.disk_fault(path, start, Truncated))
+    }
+    let stop = if final_item {
+        file_size
+    } else {
+        durable_end
+    }
+    if start >= stop {
+        return Ok((start, 0u64))
+    }
+    if verify_checksum {
+        types.capacity(format.ensure_journal_binding(mut input))?
+    }
+    let mut at = start
+    let mut accepted = 0u64
+    let mut zstd = journal_zstd_scratch()
+    while at < stop limit stop {
+        let refill = format.journal_input_contiguous(mut input, path, at, 16)
+        let has_chunk = match take refill {
+            Ok(pos) => option.is_some(pos),
+            Error(Corrupt(take fault)) => {
+                if !journal_is_torn_tail(final_item, at, durable_end, fault.why) {
+                    return Error(Corrupt(take fault))
+                }
+                break
+            },
+            Error(take problem) => return Error(take problem),
+        }
+        if has_chunk {
+            let mut binding = format.take_journal_binding(mut input)
+            let mut need_fallback = false
+            let mut refill_need = 0u64
+            let mut torn_stop = false
+            let mut step_err: Option[store.Error] = None
+            {
+                let chunk = format.journal_input_chunk(input)
+                let chunk_base = format.journal_input_base(input)
+                let chunk_cap = list.capacity(chunk)
+                let chunk_len = list.len(chunk)
+                while at < stop limit stop {
+                    let stepped = step_journal_chunk(
+                        path,
+                        context,
+                        chunk,
+                        chunk_base,
+                        file_size,
+                        durable_end,
+                        at,
+                        verify_checksum,
+                        true,
+                        page_layout.ZSTD1_LOGICAL_MAX,
+                        mut binding,
+                        mut zstd,
+                    )
+                    match take stepped {
+                        Ok(ChunkSkip(_, end)) => {
+                            at = end
+                        },
+                        Ok(ChunkEvent(kind, end, payload)) => {
+                            let raw = match payload {
+                                ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
+                                ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
+                            }
+                            if let Error(
+                                take problem,
+                            ) = consume(mut destination, kind, at, end, raw) {
+                                step_err = Some(take problem)
+                                break
+                            }
+                            accepted += end - at
+                            at = end
+                        },
+                        Ok(ChunkNeed(need)) => {
+                            if need > chunk_cap {
+                                need_fallback = true
+                            } else if at >= chunk_base && at - chunk_base + 16 <= chunk_len {
+                                refill_need = need
+                            }
+                            break
+                        },
+                        Error(Corrupt(take fault)) => {
+                            if !journal_is_torn_tail(final_item, at, durable_end, fault.why) {
+                                step_err = Some(Corrupt(take fault))
+                            } else {
+                                torn_stop = true
+                            }
+                            break
+                        },
+                        Error(take problem) => {
+                            step_err = Some(take problem)
+                            break
+                        },
+                    }
+                }
+            }
+            format.put_journal_binding(mut input, take binding)
+            if let Some(take problem) = take step_err {
+                return Error(take problem)
+            }
+            if torn_stop {
+                break
+            }
+            if refill_need > 0 {
+                match format.journal_input_contiguous(mut input, path, at, refill_need) {
+                    Ok(_) => (),
+                    Error(Corrupt(take fault)) => {
+                        if !journal_is_torn_tail(final_item, at, durable_end, fault.why) {
+                            return Error(Corrupt(take fault))
+                        }
+                        break
+                    },
+                    Error(take problem) => return Error(take problem),
+                }
+                continue
+            }
+            if !need_fallback {
+                continue
+            }
+        }
+        let received = match journal_read_frame_zstd(mut input, path, context, at, mut zstd.slot) {
+            Ok(take frame) => take frame,
+            Error(Corrupt(take fault)) => {
+                if !journal_is_torn_tail(final_item, at, durable_end, fault.why) {
+                    return Error(Corrupt(take fault))
+                }
+                break
+            },
+            Error(take problem) => return Error(take problem),
+        }
+        if at < durable_end && received.end > durable_end {
+            return Error(format.disk_fault(path, at, Truncated))
+        }
+        if let Some(raw) = view received.payload {
+            consume(mut destination, received.kind, at, received.end, raw)?
+            accepted += received.end - at
+        }
+        at = received.end
+    }
+    Ok((at, accepted))
 }

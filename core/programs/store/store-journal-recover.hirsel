@@ -60,12 +60,17 @@ fn scan_directory_segment(
             Error(Corrupt(take fault)) => {
                 // A torn first HEADER is absent only without END or any successor,
                 // including a successor whose own HEADER was incomplete.
-                if final_item
-                    && option.is_none(boundary)
-                    && seq == first
-                    && !journal.disk_exists(d, manifest.journal_path(seq + 1, "")?)? {
-                    if let Error(Corrupt(_)) = manifest.journal_header(d, id, seq, None) {
-                        incomplete = true
+                if final_item && option.is_none(boundary) && seq == first {
+                    let has_successor = match int.checked_add(seq, 1u64) {
+                        Some(
+                            next_seq,
+                        ) => journal.disk_exists(d, manifest.journal_path(next_seq, "")?)?,
+                        None => false,
+                    }
+                    if !has_successor {
+                        if let Error(Corrupt(_)) = manifest.journal_header(d, id, seq, None) {
+                            incomplete = true
+                        }
                     }
                 }
                 Error(Corrupt(take fault))
@@ -121,9 +126,7 @@ fn select_directory_prefix(
     )
     let mut retained: Option[(HostFile, format.DiskHeader)] = None
     loop forever {
-        let Some(
-            (end, segment_bytes, final_item),
-        ) = scan_directory_segment(
+        let scanned = scan_directory_segment(
             d,
             id,
             first,
@@ -140,16 +143,33 @@ fn select_directory_prefix(
             ) -> Result[(u64, u64), Error] waits {
                 select_directory_segment(mut input, path, header, boundary, last, mut prefix)
             },
-        )? else {
-            return Ok(take prefix)
+        )
+        let (end, segment_bytes, final_item) = match take scanned {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                close_retained(mut retained)?
+                return Ok(take prefix)
+            },
+            Error(take problem) => {
+                let _ = close_retained(mut retained)
+                return Error(take problem)
+            },
         }
-        types.capacity(list.try_reserve(mut prefix.ends, 1))?
+        if let Error(take problem) = types.capacity(list.try_reserve(mut prefix.ends, 1)) {
+            let _ = close_retained(mut retained)
+            return Error(take problem)
+        }
         list.push(mut prefix.ends, end)
         prefix.uncovered = int.saturating_add(prefix.uncovered, segment_bytes)
         if final_item {
+            close_retained(mut retained)?
             return Ok(take prefix)
         }
-        seq += 1
+        let Some(next_seq) = int.checked_add(seq, 1u64) else {
+            let _ = close_retained(mut retained)
+            return Error(Limit(Ids))
+        }
+        seq = next_seq
     }
 }
 
@@ -403,12 +423,18 @@ fn recover_directory_prefix(
     let mut end = 0u64
     if prefix.frames == 0 {
         if segments_replayed != 0 {
-            seq = prefix.first + segments_replayed - 1
+            let Some(last) = int.checked_add(prefix.first, segments_replayed - 1) else {
+                return Error(Limit(Ids))
+            }
+            seq = last
             end = prefix.ends[segments_replayed - 1]
         }
     } else {
         for boundary in prefix.ends {
-            seq += 1
+            let Some(next_seq) = int.checked_add(seq, 1u64) else {
+                return Error(Limit(Ids))
+            }
+            seq = next_seq
             if boundary == 72 {
                 end = boundary
                 continue
@@ -1524,7 +1550,7 @@ fn recover_directory_segment_lazy(
                 byte_cursor = 0u64
             },
             Error(Corrupt(take fault)) => {
-                if !final_item || at < durable_end || !format.journal_torn(fault.why) {
+                if !manifest.journal_is_torn_tail(final_item, at, durable_end, fault.why) {
                     return Error(Corrupt(take fault))
                 }
                 break
@@ -1565,6 +1591,85 @@ fn close_recovery_file(take file: HostFile) -> Result[(), Error] waits {
     let closed = manifest.disk_io(host.close(take held))
     unlocked?
     closed
+}
+
+fn close_retained(mut retained: Option[(HostFile, format.DiskHeader)]) -> Result[(), Error] waits {
+    if let Some((take file, _)) = replace(mut retained, None) {
+        return close_recovery_file(take file)
+    }
+    Ok(())
+}
+
+fn finish_lazy_recovery(
+    take acc: LazyRecoverAcc,
+    take scan_fault: Option[Error],
+    seq: u64,
+    end: u64,
+    uncovered: u64,
+    take introduced: List[Arc[format.DirectBlob]],
+    segments_replayed: u64,
+    skip_empty_account: bool,
+) -> Result[(journal.JournalRecovered, Option[u64]), Error] waits {
+    let LazyRecoverAcc(
+        replay: take mut_replay,
+        frames: frames_replayed,
+        source: take mut_source,
+        loaded_pages: take mut_loaded_pages,
+        roots_slot: take roots_slot,
+        ..,
+    ) = take acc
+    let mut replay = take mut_replay
+    let mut reader = take mut_source
+    let mut loaded_pages = take mut_loaded_pages
+    if let Some(take problem) = take scan_fault {
+        let _ = manifest.close_checkpoint_reader(take reader)
+        return Error(take problem)
+    }
+    if skip_empty_account && frames_replayed == 0 {
+        let closed_reader = manifest.close_checkpoint_reader(take reader)
+        closed_reader?
+        return Ok((
+            journal.JournalRecovered(
+                replay: take replay,
+                seq,
+                end,
+                uncovered,
+                introduced: take introduced,
+                segments_replayed,
+                frames_replayed,
+            ),
+            None,
+        ))
+    }
+    if let Error(take problem) = canonicalize_replay_state(mut replay, roots_slot) {
+        let _ = manifest.close_checkpoint_reader(take reader)
+        return Error(take problem)
+    }
+    let refreshed = manifest.reader_checkpoint_cache(reader)
+    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
+    let live_res = match view refreshed {
+        Ok(cache) => {
+            refresh_lazy_caches(mut replay.state, cache)
+            lazy_state_account(mut reader, mut loaded_pages, mut loaded_blobs, replay.state)
+        },
+        Error(_) => Ok(0u64),
+    }
+    let closed_reader = manifest.close_checkpoint_reader(take reader)
+    let _ = refreshed?
+    let live_bytes = live_res?
+    closed_reader?
+    Ok((
+        journal.JournalRecovered(
+            replay: take replay,
+            seq,
+            end,
+            uncovered,
+            introduced: take introduced,
+            segments_replayed,
+            frames_replayed,
+        ),
+        Some(live_bytes),
+    ))
 }
 
 fn recover_directory_single_pass_lazy(
@@ -1644,72 +1749,36 @@ fn recover_directory_single_pass_lazy(
         if final_item {
             break
         }
-        seq += 1
+        let Some(next_seq) = int.checked_add(seq, 1u64) else {
+            scan_fault = Some(Limit(Ids))
+            break
+        }
+        seq = next_seq
     }
-    let LazyRecoverAcc(
-        replay: take mut_replay,
-        frames: frames_replayed,
-        source: take mut_source,
-        loaded_pages: take mut_loaded_pages,
-        roots_slot: take roots_slot,
-        ..,
-    ) = take acc
-    let mut replay = take mut_replay
-    let mut reader = take mut_source
-    let mut loaded_pages = take mut_loaded_pages
     if restart_two_pass {
+        let LazyRecoverAcc(source: take reader, ..) = take acc
         let _ = manifest.close_checkpoint_reader(take reader)
+        close_retained(mut retained)?
         return Ok(None)
     }
-    if let Some(take problem) = take scan_fault {
-        let _ = manifest.close_checkpoint_reader(take reader)
-        return Error(take problem)
+    if option.is_none(scan_fault) {
+        if let Error(take problem) = close_retained(mut retained) {
+            scan_fault = Some(take problem)
+        }
+    } else {
+        let _ = close_retained(mut retained)
     }
-    if frames_replayed == 0 {
-        let closed_reader = manifest.close_checkpoint_reader(take reader)
-        closed_reader?
-        return Ok(Some((
-            journal.JournalRecovered(
-                replay: take replay,
-                seq: last_seq,
-                end: end,
-                uncovered,
-                introduced: take introduced,
-                segments_replayed,
-                frames_replayed,
-            ),
-            None,
-        )))
-    }
-    if let Error(take problem) = canonicalize_replay_state(mut replay, roots_slot) {
-        let _ = manifest.close_checkpoint_reader(take reader)
-        return Error(take problem)
-    }
-    let refreshed = manifest.reader_checkpoint_cache(reader)
-    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
-    let live_res = match view refreshed {
-        Ok(cache) => {
-            refresh_lazy_caches(mut replay.state, cache)
-            lazy_state_account(mut reader, mut loaded_pages, mut loaded_blobs, replay.state)
-        },
-        Error(_) => Ok(0u64),
-    }
-    let closed_reader = manifest.close_checkpoint_reader(take reader)
-    let _ = refreshed?
-    let live_bytes = live_res?
-    closed_reader?
-    Ok(Some((
-        journal.JournalRecovered(
-            replay: take replay,
-            seq: last_seq,
-            end: end,
-            uncovered,
-            introduced: take introduced,
-            segments_replayed,
-            frames_replayed,
-        ),
-        Some(live_bytes),
-    )))
+    let done = finish_lazy_recovery(
+        take acc,
+        take scan_fault,
+        last_seq,
+        end,
+        uncovered,
+        take introduced,
+        segments_replayed,
+        true,
+    )?
+    Ok(Some(take done))
 }
 
 fn recover_directory_prefix_lazy(
@@ -1744,12 +1813,23 @@ fn recover_directory_prefix_lazy(
     let mut scan_fault: Option[Error] = None
     if prefix.frames == 0 {
         if segments_replayed != 0 {
-            seq = prefix.first + segments_replayed - 1
-            end = prefix.ends[segments_replayed - 1]
+            match int.checked_add(prefix.first, segments_replayed - 1) {
+                Some(last) => {
+                    seq = last
+                    end = prefix.ends[segments_replayed - 1]
+                },
+                None => {
+                    scan_fault = Some(Limit(Ids))
+                },
+            }
         }
     } else {
         for boundary in prefix.ends {
-            seq += 1
+            let Some(next_seq) = int.checked_add(seq, 1u64) else {
+                scan_fault = Some(Limit(Ids))
+                break
+            }
+            seq = next_seq
             if boundary == 72 {
                 end = boundary
                 continue
@@ -1805,51 +1885,21 @@ fn recover_directory_prefix_lazy(
             end = boundary
         }
     }
-    let LazyRecoverAcc(
-        replay: take mut_replay,
-        frames: frames_replayed,
-        source: take mut_source,
-        loaded_pages: take mut_loaded_pages,
-        roots_slot: take roots_slot,
-        ..,
-    ) = take acc
-    let mut replay = take mut_replay
-    let mut reader = take mut_source
-    let mut loaded_pages = take mut_loaded_pages
-    if let Some(take problem) = take scan_fault {
-        let _ = manifest.close_checkpoint_reader(take reader)
-        return Error(take problem)
-    }
-    if let Error(take problem) = canonicalize_replay_state(mut replay, roots_slot) {
-        let _ = manifest.close_checkpoint_reader(take reader)
-        return Error(take problem)
-    }
-    let refreshed = manifest.reader_checkpoint_cache(reader)
-    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
-    let live_res = match view refreshed {
-        Ok(cache) => {
-            refresh_lazy_caches(mut replay.state, cache)
-            lazy_state_account(mut reader, mut loaded_pages, mut loaded_blobs, replay.state)
-        },
-        Error(_) => Ok(0u64),
-    }
-    let closed_reader = manifest.close_checkpoint_reader(take reader)
-    let _ = refreshed?
-    let live_bytes = live_res?
-    closed_reader?
     let DirectoryJournalPrefix(introduced: take introduced, uncovered, ..) = take prefix
-    Ok((
-        journal.JournalRecovered(
-            replay: take replay,
-            seq: seq,
-            end: end,
-            uncovered,
-            introduced: take introduced,
-            segments_replayed,
-            frames_replayed,
-        ),
-        live_bytes,
-    ))
+    let (
+        take recovered,
+        live_opt,
+    ) = finish_lazy_recovery(
+        take acc,
+        take scan_fault,
+        seq,
+        end,
+        uncovered,
+        take introduced,
+        segments_replayed,
+        false,
+    )?
+    Ok((take recovered, option.unwrap(live_opt)))
 }
 
 fn capture_scan(

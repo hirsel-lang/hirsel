@@ -845,6 +845,7 @@ type ObjectRefillFn = fn(
 
 type InputSource =
     LocalInput(HostFile)
+    | BorrowedInput
     | ObjectInput(s3.Opener, u64, u64, std.check.Xxh3, u64, ObjectRefillFn)
 
 pkg opaque type JournalInput {
@@ -854,6 +855,7 @@ pkg opaque type JournalInput {
     read_bytes: u64,
     source: InputSource,
     size: u64,
+    end: Option[u64],
     base: u64,
     aligned: bool,
     chunk: Bytes,
@@ -1109,6 +1111,7 @@ pkg fn open_journal_input_sized(
         reads: 0,
         read_bytes: 0,
         size: file_stat.size,
+        end: None,
         base: 0,
         aligned: false,
         chunk: take chunk,
@@ -1116,6 +1119,24 @@ pkg fn open_journal_input_sized(
         copy_to: None,
         deadline,
     ))
+}
+
+pkg fn open_borrowed_journal_input(end: u64, deadline: Option[(Clock, u64)]) -> JournalInput {
+    JournalInput(
+        inode: 0,
+        modified_ns: 0,
+        reads: 0,
+        read_bytes: 0,
+        source: BorrowedInput,
+        size: end,
+        end: Some(end),
+        base: end,
+        aligned: false,
+        chunk: list.new(),
+        binding: list.new(),
+        copy_to: None,
+        deadline,
+    )
 }
 
 fn object_scrub_refill(
@@ -1169,6 +1190,7 @@ pkg fn object_scrub_input(
         read_bytes: 0,
         source: ObjectInput(take reader, op_ms, digest, std.check.start(), 0, object_scrub_refill),
         size,
+        end: None,
         base: 0,
         aligned: false,
         chunk: take chunk,
@@ -1213,6 +1235,7 @@ pkg fn with_journal_file[T](
 ) -> T waits {
     match input.source {
         LocalInput(mut file) => read(mut file),
+        BorrowedInput => fail("local journal file required"),
         ObjectInput(_, _, _, _, _, _) => fail("local journal file required"),
     }
 }
@@ -1272,6 +1295,7 @@ pkg fn refill_journal_chunk(
             input.read_bytes = int.saturating_add(input.read_bytes, n)
             n
         },
+        BorrowedInput => fail("borrowed journal file requires explicit handle"),
         ObjectInput(
             reader,
             op_ms,
@@ -1308,6 +1332,40 @@ pkg fn refill_journal_chunk(
     Ok(offset - base)
 }
 
+pkg fn refill_journal_chunk_borrowed(
+    mut input: JournalInput,
+    mut file: HostFile,
+    path: String,
+    offset: u64,
+    make_chunk: scoped fn(u64) -> Result[Bytes, store.Error],
+) -> Result[u64, store.Error] waits {
+    if offset >= input.base && offset - input.base < list.len(input.chunk) {
+        return Ok(offset - input.base)
+    }
+    let limit = match input.end {
+        Some(e) => e,
+        None => input.size,
+    }
+    if offset >= limit {
+        return Error(disk_fault(path, offset, Truncated))
+    }
+    let width = order.min(REPLAY_CHUNK_BYTES, limit - offset)
+    input.chunk = list.new()
+    input.base = offset
+    input.chunk = make_chunk(width)?
+    while list.len(input.chunk) < width limit width {
+        check_journal_deadline(input.deadline)?
+        let off = offset + list.len(input.chunk)
+        input.reads = int.saturating_add(input.reads, 1)
+        let n = host.read_at(mut file, off, mut input.chunk) ?=> Io
+        input.read_bytes = int.saturating_add(input.read_bytes, n)
+        if n == 0 {
+            return Error(disk_fault(path, off, Truncated))
+        }
+    }
+    Ok(0u64)
+}
+
 pkg fn refresh_journal_size(
     mut input: JournalInput,
     boundary: Option[u64],
@@ -1329,6 +1387,14 @@ pkg fn journal_input_base(input: JournalInput) -> u64 noalloc {
 const CHECK_SCRATCH_MAX_PAYLOAD: u64 = 4096
 
 const CHECK_SCRATCH_BYTES: u64 = BINDING_BYTES + 8 + CHECK_SCRATCH_MAX_PAYLOAD
+
+pkg fn take_journal_binding(mut input: JournalInput) -> Bytes noalloc {
+    replace(mut input.binding, list.new())
+}
+
+pkg fn put_journal_binding(mut input: JournalInput, take binding: Bytes) noalloc {
+    input.binding = take binding
+}
 
 pkg fn ensure_journal_binding(mut input: JournalInput) -> Result[(), Capacity] {
     if list.len(input.binding) < CHECK_SCRATCH_BYTES {

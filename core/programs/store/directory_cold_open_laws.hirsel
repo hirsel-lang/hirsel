@@ -2037,3 +2037,252 @@ fn directory_cold_open_first_write_read_scaling(
     }
     close(take reopened)
 }
+
+fn cold_open_direct_pack(
+    id: StoreId,
+    key: Bytes,
+    pack: u64,
+    stamp: u64,
+    stored: Bytes,
+) -> Result[(format.DirectBlob, Bytes), Error] {
+    let ctx = format.DiskContext(store: id, role: 3, seq: pack)
+    let mut raw = types.capacity(format.disk_header_bytes(ctx, 0, 0, 4))?
+    let mut payload: Bytes = list.new()
+    pages.page_result(page_layout.encode_blob(mut payload, stamp, stored))?
+    list.append(mut raw, types.capacity(format.disk_seal(ctx, 72, 0x0022, 1, payload))?)
+    let ptr = page_layout.BlobRef(
+        stamp,
+        len: list.len(stored),
+        wire: list.len(stored),
+        checksum: std.check.xxh3(stored, 0, list.len(stored)),
+        pack,
+        offset: 72,
+        body: 0,
+    )
+    let mut rows: List[manifest.PackIndexRow] = list.with_capacity(1)
+    list.push(mut rows, manifest.blob_index_row(ptr, list.word_be(key, 0), clone(key)))
+    let _ = manifest.append_pack_index(mut raw, ctx, rows)?
+    let place = format.DirectBlob(
+        stamp,
+        len: ptr.len,
+        checksum: ptr.checksum,
+        pack,
+        offset: 72,
+        epoch: 0,
+        pack_len: list.len(raw),
+        digest: std.check.xxh3(raw, 0, list.len(raw)),
+    )
+    Ok((place, take raw))
+}
+
+@test
+fn directory_lazy_restart_two_pass_releases_retained_lock(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (rows, blobs) = {
+        let mut decl = declare(db, Migrate)?
+        let mut t = declare_table_with(mut decl, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+        let rows_h = finish(mut decl, take t)?
+        let blobs_h = declare_blobs(
+            mut decl,
+            "chunks",
+            std.codec.key_u64(),
+            BlobLimits(chunk: 1024, max: 4096),
+        )?
+        let ticket = seal(mut db, take decl)?
+        durable(mut db, ticket)?
+        (rows_h, blobs_h)
+    }
+    let (id, collection) = blobs_identity(blobs)
+    for k in 0u64 .. 64 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(rows), k),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, cold_open_value(env.1))
+            },
+        )? else {
+            fail("restart_two_pass fixture row commit refused")
+        }
+    }
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+    let (_, take m) = read_page_manifest_file(dir)?
+    let seq = m.first_live
+    let next_seq = seq + 1
+    let v = m.branches[0].version
+    let wall = m.branches[0].at
+    let key1 = blob_chunk_key(collection, 1, 0, false)?
+    let key2 = blob_chunk_key(collection, 2, 0, false)?
+    let bytes1 = blob_law_chunk(5, 1024)
+    let bytes2 = blob_law_chunk(9, 1024)
+    let mut stored1: Bytes = list.with_capacity(1030)
+    list.put_word_le(mut stored1, 1u16)
+    list.put_word_le(mut stored1, 1024u32)
+    list.append(mut stored1, bytes1)
+    let mut stored2: Bytes = list.with_capacity(1030)
+    list.put_word_le(mut stored2, 1u16)
+    list.put_word_le(mut stored2, 1024u32)
+    list.append(mut stored2, bytes2)
+    let (place1, take wire1) = cold_open_direct_pack(id, key1, m.next_pack, m.next_stamp, stored1)?
+    let (
+        place2,
+        take wire2,
+    ) = cold_open_direct_pack(id, key2, m.next_pack + 1, m.next_stamp + 1, stored2)?
+    manifest.disk_write_synced(dir, manifest.paged_pack_path(place1.pack)?, wire1)?
+    manifest.disk_write_synced(dir, manifest.paged_pack_path(place2.pack)?, wire2)?
+    let path1 = manifest.journal_path(seq, "")?
+    let end1_path = manifest.journal_path(seq, ".end")?
+    let ctx1 = format.DiskContext(store: id, role: 2, seq)
+    let mut log1 = types.capacity(format.disk_header_bytes(ctx1, 0, 0, 0))?
+    let commit1 = direct_law_commit(key1, place1, v + 1, wall, false)?
+    list.append(mut log1, types.capacity(format.disk_seal(ctx1, 72, 0x0011, 1, commit1))?)
+    let end1 = list.len(log1)
+    manifest.disk_write_synced(dir, path1, log1)?
+    manifest.disk_write_synced(dir, end1_path, journal_end_bytes(id, seq, end1))?
+    let path2 = manifest.journal_path(next_seq, "")?
+    let end2_path = manifest.journal_path(next_seq, ".end")?
+    let ctx2 = format.DiskContext(store: id, role: 2, seq: next_seq)
+    let mut log2 = types.capacity(format.disk_header_bytes(ctx2, end1, 0, 0))?
+    let commit2 = direct_law_commit(key2, place2, v + 2, wall, false)?
+    list.append(mut log2, types.capacity(format.disk_seal(ctx2, 72, 0x0011, 1, commit2))?)
+    let end2 = list.len(log2)
+    manifest.disk_write_synced(dir, path2, log2)?
+    manifest.disk_write_synced(dir, end2_path, journal_end_bytes(id, next_seq, end2))?
+    let Some(index) = m.checkpoint else {
+        fail("restart_two_pass fixture lacked checkpoint index")
+    }
+    let mut cp_reader: Option[
+        manifest.CheckpointReader,
+    ] = Some(manifest.open_checkpoint_reader(dir, id, index, m.next_stamp)?)
+    let mut repaired: Map[u64, ()] = map.new()
+    let lists = directory_list_roots(
+        dir,
+        id,
+        m,
+        m.checkpoint,
+        mut cp_reader,
+        list.new(),
+        None,
+        mut repaired,
+    )?
+    let mut source = option.unwrap(take cp_reader)
+    let (
+        stay_lazy,
+        take validated,
+    ) = manifest.recover_indexed_with_reader(mut source, take m, take lists, true, true)?
+    if !stay_lazy {
+        let _ = manifest.close_checkpoint_reader(take source)
+        fail("restart_two_pass fixture did not stay lazy")
+    }
+    let loaded = history.disk_loaded_indexed(id, take validated, true, stay_lazy)?
+    let (take manifested, _) = directory_replay_start(loaded, options)?
+    let initial = pager.journal_replay_manifest(take manifested, loaded.manifest)?
+    let single = recover_directory_single_pass_lazy(
+        dir,
+        id,
+        seq,
+        c,
+        options.lock_poll_ns,
+        take source,
+        take initial,
+    )?
+    if option.is_some(single) {
+        fail("direct stamp collision did not trigger restart_two_pass")
+    }
+    let mut probe = host.open(dir, path2, Read) ?=> Io
+    let lock_free = host.try_lock(mut probe) ?=> Io
+    if lock_free {
+        host.unlock(mut probe) ?=> Io
+    }
+    host.close(take probe) ?=> Io
+    if !lock_free {
+        fail("restart_two_pass leaked shared lock on retained successor segment")
+    }
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("two-pass fallback after restart_two_pass did not stay lazy")
+    }
+    if version(snapshot(reopened)) != v + 2 {
+        fail("two-pass fallback did not replay both journal segments")
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    let info1 = BlobInfo(upload: 1, size: 1024, chunk: 1024, chunks: 1, digest: list.new())
+    let info2 = BlobInfo(upload: 2, size: 1024, chunk: 1024, chunks: 1, digest: list.new())
+    if blob_read(rd, snap, blobs, info1, 0)? != Some(bytes1)
+        || blob_read(rd, snap, blobs, info2, 0)? != Some(bytes2) {
+        fail("two-pass fallback lost direct blob data")
+    }
+    close(take reopened)
+}
+
+@test
+fn directory_journal_u64_max_first_live_refuses_without_overflow(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = ss_schema(mut db)?
+    retirement_put(mut db, rows, 0)?
+    close(take db)?
+    let (id, take m) = read_page_manifest_file(dir)?
+    let max_seq = 18446744073709551615u64
+    let mut maxed = take m
+    maxed.first_live = max_seq
+    manifest.disk_publish_manifest(dir, id, maxed)?
+    let max_path = manifest.journal_path(max_seq, "")?
+    let mut torn: Bytes = list.new()
+    list.fill(mut torn, 16, 0u8)
+    manifest.disk_write_synced(dir, max_path, torn)?
+    let prefix = select_directory_prefix(dir, id, max_seq, c, DEFAULT_LOCK_POLL_NS)?
+    if list.len(prefix.ends) != 0 {
+        fail("torn u64::MAX first segment was not ignored cleanly")
+    }
+    let Some(torn_walk) = journal.capture_walk(dir, id, max_seq, false)? else {
+        fail("capture_walk unexpectedly requested restart on torn u64::MAX first segment")
+    }
+    if list.len(torn_walk.segments) != 0 {
+        fail("capture_walk did not ignore torn u64::MAX first segment")
+    }
+    let ctx = format.DiskContext(store: id, role: 2, seq: max_seq)
+    let header = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
+    manifest.disk_write_synced(dir, max_path, header)?
+    manifest.disk_write_synced(
+        dir,
+        manifest.journal_path(max_seq, ".end")?,
+        journal_end_bytes(id, max_seq, 72),
+    )?
+    let Some(take valid_walk) = journal.capture_walk(dir, id, max_seq, false)? else {
+        fail("capture_walk unexpectedly requested restart on valid u64::MAX segment")
+    }
+    let journal.CaptureWalk(segments: take segs, ..) = take valid_walk
+    let segment_count = list.len(segs)
+    for take seg in take segs {
+        let journal.CaptureSegment(file: take file, ..) = take seg
+        host.close(take file) ?=> Io
+    }
+    if segment_count != 1 {
+        fail("capture_walk did not return the single valid u64::MAX segment")
+    }
+    options.create = false
+    match open_funded(tasks, dir, c, r, options) {
+        Error(Limit(Ids)) => Ok(()),
+        _ => fail("u64::MAX first_live did not refuse with Limit(Ids)"),
+    }
+}

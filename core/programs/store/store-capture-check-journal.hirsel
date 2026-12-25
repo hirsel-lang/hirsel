@@ -1,82 +1,3 @@
-fn check_stream_ops(path: String, raw: Bytes, mut at: u64, control: bool) -> Result[(), Error] {
-    let op_count = format.disk_count(path, raw, mut at, 5)?
-    if control && op_count != 1 {
-        return Error(format.disk_fault(path, at, Malformed))
-    }
-    for _ in 0 .. op_count {
-        let kind = format.disk_number(path, raw, mut at, 1)?
-        let (key, end_key) = capture.check_journal_blob(path, raw, mut at, 4096)?
-        if control {
-            if kind != 1 || end_key != key {
-                return Error(format.disk_fault(path, at, Malformed))
-            }
-            let (first, end) = capture.check_journal_blob(path, raw, mut at, 1048576)?
-            let _ = txn.decode_stream_control(list.slice(raw, first, end))
-                ?=> |_| format.disk_fault(path, at, Malformed)
-            continue
-        }
-        if end_key == key || kind == 0 || kind > 2 {
-            return Error(format.disk_fault(path, at, Malformed))
-        }
-        if kind != 2 {
-            let (first, end) = capture.check_journal_blob(path, raw, mut at, 1048576)?
-            if !format.valid_journal_stream_value(
-                list.slice(raw, key, end_key),
-                list.slice(raw, first, end),
-            ) {
-                return Error(format.disk_fault(path, at, Malformed))
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_keyed_ops(path: String, raw: Bytes, mut at: u64) -> Result[bool, Error] {
-    let op_count = format.disk_count(path, raw, mut at, 7)?
-    if op_count == 0 {
-        return Error(format.disk_fault(path, at, Malformed))
-    }
-    let mut deleted = false
-    for _ in 0 .. op_count {
-        let tree = format.disk_number(path, raw, mut at, 1)?
-        let key_max = match tree {
-            0 => 65u64,
-            4 => 65u64,
-            1 => 387u64,
-            6 => 387u64,
-            2 => 460u64,
-            3 => 526u64,
-            5 => 131u64,
-            _ => return Error(format.disk_fault(path, at - 1, Malformed)),
-        }
-        let kind = format.disk_number(path, raw, mut at, 1)?
-        if kind != 1 && kind != 2 {
-            return Error(format.disk_fault(path, at - 1, Malformed))
-        }
-        let (key, end_key) = capture.check_journal_blob(path, raw, mut at, key_max)?
-        if key == end_key {
-            return Error(format.disk_fault(path, at, Malformed))
-        }
-        match kind {
-            1 => {
-                let max_value = match tree {
-                    0 => 16384u64,
-                    1 => types.FORMAT_VALUE_MAX,
-                    4 => 8u64,
-                    5 => 8u64,
-                    _ => 0u64,
-                }
-                let _ = capture.check_journal_blob(path, raw, mut at, max_value)?
-            },
-            2 => {
-                deleted = true
-            },
-            _ => return Error(format.disk_fault(path, at, Malformed)),
-        }
-    }
-    Ok(deleted)
-}
-
 fn check_journal_commit(
     dir: Dir,
     id: StoreId,
@@ -87,26 +8,14 @@ fn check_journal_commit(
     raw: Bytes,
 ) -> Result[(), Error] waits {
     let mut at = 0u64
-    let branch_id: u32 = int.truncate(format.disk_number(path, raw, mut at, 4)?)
-    let head_version = format.disk_number(path, raw, mut at, 8)?
-    let _ = format.disk_number(path, raw, mut at, 8)?
-    let Some(slot) = capture.check_branch_slot(state.branches, branch_id) else {
-        return Error(format.disk_fault(path, offset, Gap(head_version)))
+    let mut header = parse_commit_header(path, raw, mut at)?
+    let Some(slot) = capture.check_branch_slot(state.branches, header.branch) else {
+        return Error(format.disk_fault(path, offset, Gap(header.version)))
     }
-    if int.checked_add(state.branches[slot].head, 1) != Some(head_version) {
-        return Error(format.disk_fault(path, offset, Gap(head_version)))
+    if int.checked_add(state.branches[slot].head, 1) != Some(header.version) {
+        return Error(format.disk_fault(path, offset, Gap(header.version)))
     }
-    let sections = format.disk_number(path, raw, mut at, 1)?
-    if sections == 0 || sections > 4 {
-        return Error(format.disk_fault(path, offset, Malformed))
-    }
-    let mut next_tag = 0u64
-    for _ in 0 .. sections {
-        let tag = format.disk_number(path, raw, mut at, 1)?
-        if tag < next_tag || tag > 3 {
-            return Error(format.disk_fault(path, offset, Malformed))
-        }
-        next_tag = tag + 1
+    while let Some(tag) = next_commit_section(path, raw, mut at, mut header)? limit 5 {
         match tag {
             0 => {
                 let op_count = format.disk_count(path, raw, mut at, 9)?
@@ -120,13 +29,36 @@ fn check_journal_commit(
                 }
                 at = ops.at
             },
-            1 => check_stream_ops(path, raw, mut at, false)?,
-            2 => check_stream_ops(path, raw, mut at, true)?,
+            1 => visit_journal_streams(
+                path,
+                raw,
+                mut at,
+                fn(_k0: u64, _k1: u64, _v: Option[(u64, u64)]) -> Result[(), Error] {
+                    Ok(())
+                },
+            )?,
+            2 => {
+                let _ = parse_journal_control_slice(path, raw, mut at)?
+            },
             _ => {
-                if branch_id != 0 {
-                    return Error(format.disk_fault(path, offset, Malformed))
-                }
-                if check_keyed_ops(path, raw, mut at)? && state.branches[slot].keyed {
+                let mut deleted = false
+                visit_journal_keyed(
+                    path,
+                    raw,
+                    mut at,
+                    scoped fn(
+                        _t: u8,
+                        _k0: u64,
+                        _k1: u64,
+                        val: Option[(u64, u64)],
+                    ) -> Result[(), Error] {
+                        if option.is_none(val) {
+                            deleted = true
+                        }
+                        Ok(())
+                    },
+                )?
+                if deleted && state.branches[slot].keyed {
                     // A delete may empty the main keyed trees. Subsequent
                     // checks use the proven lower bound on manifest bytes.
                     state.branches[slot].keyed = false
@@ -135,10 +67,7 @@ fn check_journal_commit(
             },
         }
     }
-    if at != list.len(raw) {
-        return Error(format.disk_fault(path, offset, Malformed))
-    }
-    state.branches[slot].head = head_version
+    state.branches[slot].head = header.version
     Ok(())
 }
 
