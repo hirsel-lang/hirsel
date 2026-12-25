@@ -270,8 +270,15 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
+    load_state rdi, rdx, rcx, r8
+    # Keep a thread's first bump arena on 4 KiB pages so small binaries do not fault a 2 MiB
+    # page on their first allocation; subsequent arenas opt into 2 MiB pages.
+    mov rcx, [rdi + MAPPED]
+    test rcx, rcx
+    je .Lfirst_arena\@
     advise_huge
     load_state rdi, rdx, rcx, r8
+.Lfirst_arena\@:
     mov rcx, [rdi]
     sub rcx, [rdi + 8]
     add rcx, rsi
@@ -370,10 +377,6 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
-    cmp rsi, 2097152
-    jb .Lsmall_pages\@
-    advise_huge
-.Lsmall_pages\@:
     load_state rdi, rdx, rcx, r8
     mov r8, [rdi + 48]
     mov rsi, [rdi + 16]
