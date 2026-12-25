@@ -292,8 +292,8 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
     let remote = target != 0
         && queue(rt.borrow(DirectTask, target).child)
             == target + rt.offset_of(DirectTask, unit_queue)
-    let registered = remote
-        && rt.atomic_cas64(target + rt.offset_of(DirectTask, join_waiter), 0, ctx, AcqRel) == 0
+    let join_slot = target + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
+    let registered = remote && rt.atomic_cas64(join_slot, 0, ctx, AcqRel) == 0
     if remote && !registered {
         // The child has already claimed completion.
         while rt.atomic_load64(target + rt.offset_of(DirectTask, completion_state), Acquire) == 0 {
@@ -352,9 +352,8 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
             }
         }
     }
-    if registered
-        && rt.atomic_cas64(target + rt.offset_of(DirectTask, join_waiter), ctx, 0, AcqRel) != ctx {
-        while rt.atomic_load64(target + rt.offset_of(DirectTask, join_waiter), Acquire) != 2 {
+    if registered && rt.atomic_cas64(join_slot, ctx, 0, AcqRel) != ctx {
+        while rt.atomic_load64(join_slot, Acquire) != 2 {
             yield_worker()
         }
     }
@@ -367,7 +366,7 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
 @private_kernel
 fn dedicated_main(t: u64) -> u64 noalloc {
     let q = t + rt.offset_of(DirectTask, unit_queue)
-    let signal = t + rt.offset_of(DirectTask, claim)
+    let signal = t + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket)
     let child = rt.borrow(DirectTask, t).child
     let cx = rt.borrow(DirectContext, child)
     let pool = cx.pool
@@ -646,7 +645,7 @@ fn post_unit(w: u64, t: u64, remote: bool) noalloc {
         link_unit(w + rt.offset_of(Worker, ready), t)
     }
     rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + 1, Release)
-    let claim_slot = t + rt.offset_of(DirectTask, claim)
+    let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
     let gen = rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000
     // @observe trace_queue(w, t, gen, a.index, posted)
     // @observe trace_posted(w)
@@ -673,7 +672,7 @@ fn post_transit_unit(w: u64, t: u64, remote: bool) noalloc {
         link_unit(w + rt.offset_of(Worker, ready), t)
     }
     rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + 1, Release)
-    let claim_slot = t + rt.offset_of(DirectTask, claim)
+    let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
     let gen = rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000
     // @observe trace_queue(w, t, gen, a.index, posted)
     // @observe trace_posted(w)
@@ -699,15 +698,17 @@ fn publish_unit(pool: u64, worker: u64, t: u64) noalloc {
 @private_kernel
 fn set_timer(heap: u64, i: u64, t: u64) noalloc {
     rt.store64(heap + i * 8, t)
-    let tv = rt.borrow_mut(DirectTask, t)
+    let tv = rt.borrow_mut(PooledUnitTail, t + bytes[Task])
     tv.timer_index = i
 }
 
 @private_kernel
 fn timer_up(heap: u64, index: u64, t: u64) noalloc {
     let mut i = index
-    let due = rt.borrow(DirectTask, t).timer_deadline
-    while i > 1 && rt.borrow(DirectTask, rt.load64(heap + (i >> 1) * 8)).timer_deadline > due {
+    let due = rt.borrow(PooledUnitTail, t + bytes[Task]).timer_deadline
+    while i > 1
+        && rt.borrow(PooledUnitTail, rt.load64(heap + (i >> 1) * 8) + bytes[Task]).timer_deadline
+            > due {
         set_timer(heap, i, rt.load64(heap + (i >> 1) * 8))
         i = i >> 1
     }
@@ -739,13 +740,13 @@ fn grow_timers(timers: u64, size: u64) noalloc {
 @private_kernel
 fn add_timer(w: u64, t: u64, at: u64) noalloc {
     let a = rt.borrow_mut(TimerHeap, w)
-    let tv = rt.borrow_mut(DirectTask, t)
+    let tv = rt.borrow_mut(PooledUnitTail, t + bytes[Task])
     tv.timer_deadline = at
     a.timers = a.timers + 1
     timer_up(a.heap, a.timers, t)
     rt.atomic_store64(
         w + rt.offset_of(TimerHeap, first),
-        rt.borrow(DirectTask, rt.load64(a.heap + 8)).timer_deadline,
+        rt.borrow(PooledUnitTail, rt.load64(a.heap + 8) + bytes[Task]).timer_deadline,
         Release,
     )
 }
@@ -753,11 +754,11 @@ fn add_timer(w: u64, t: u64, at: u64) noalloc {
 @private_kernel
 fn remove_timer(w: u64, t: u64) noalloc {
     let a = rt.borrow_mut(TimerHeap, w)
-    let tv = rt.borrow_mut(DirectTask, t)
+    let tv = rt.borrow_mut(PooledUnitTail, t + bytes[Task])
     let mut i = tv.timer_index
     if i != 0 {
         let last = rt.load64(a.heap + a.timers * 8)
-        let last_due = rt.borrow(DirectTask, last).timer_deadline
+        let last_due = rt.borrow(PooledUnitTail, last + bytes[Task]).timer_deadline
         a.timers = a.timers - 1
         tv.timer_index = 0
         if i <= a.timers {
@@ -765,12 +766,14 @@ fn remove_timer(w: u64, t: u64) noalloc {
             while down && i * 2 <= a.timers {
                 let mut child = i * 2
                 if child < a.timers
-                    && rt.borrow(DirectTask, rt.load64(a.heap + (child + 1) * 8)).timer_deadline
-                        < rt.borrow(DirectTask, rt.load64(a.heap + child * 8)).timer_deadline {
+                    && rt.borrow(PooledUnitTail, rt.load64(a.heap + (child + 1) * 8) + bytes[Task])
+                        .timer_deadline
+                        < rt.borrow(PooledUnitTail, rt.load64(a.heap + child * 8) + bytes[Task])
+                            .timer_deadline {
                     child = child + 1
                 }
                 let next = rt.load64(a.heap + child * 8)
-                down = rt.borrow(DirectTask, next).timer_deadline < last_due
+                down = rt.borrow(PooledUnitTail, next + bytes[Task]).timer_deadline < last_due
                 if down {
                     set_timer(a.heap, i, next)
                     i = child
@@ -781,7 +784,7 @@ fn remove_timer(w: u64, t: u64) noalloc {
         let at = if a.timers == 0 {
             0
         } else {
-            rt.borrow(DirectTask, rt.load64(a.heap + 8)).timer_deadline
+            rt.borrow(PooledUnitTail, rt.load64(a.heap + 8) + bytes[Task]).timer_deadline
         }
         rt.atomic_store64(w + rt.offset_of(TimerHeap, first), at, Release)
     }
@@ -816,7 +819,7 @@ fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
         notify_root(ctx)
         0
     } else if rt.borrow(DirectTask, task).cores != 0 {
-        notify_parked(task + rt.offset_of(DirectTask, claim))
+        notify_parked(task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket))
         0
     } else {
         notify_claim(pool, task, returning)
@@ -917,7 +920,8 @@ fn cancel_timed_claim(
     let won = rt.atomic_cas64(claim_slot, claim, next, AcqRel) == claim
     if won {
         let timers = pool_timers(pool)
-        lock(timers)
+        // The worker is spin-locked. Other timer users can sleep, so release with unlock.
+        spin_lock(timers)
         remove_timer(timers, task)
         unlock(timers)
     }
@@ -926,7 +930,7 @@ fn cancel_timed_claim(
 
 @private_kernel
 fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
-    let claim_slot = task + rt.offset_of(DirectTask, claim)
+    let claim_slot = task + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
     let mut claim = rt.atomic_load64(claim_slot, Acquire)
     let lifo_mode = if returning != 0 && (claim & (1 << 19)) != 0 {
         prepare_lifo(pool, returning)
@@ -1083,7 +1087,7 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
     let unit = rt.borrow(DirectContext, rt.borrow(DirectTask, t).child).unit_root
     let mut deadline = link_virtual(pool, t, idle)
     let timers = pool_timers(pool)
-    let claim_slot = t + rt.offset_of(DirectTask, claim)
+    let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
     let mut retry = true
     let mut flushed = false
     while retry {
@@ -1106,7 +1110,7 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
         } else if deadline == 0xffffffffffffffff {
             rt.atomic_store64(claim_slot, waiting, Release)
         } else {
-            lock(timers)
+            spin_lock(timers)
             let a = rt.borrow(TimerHeap, timers)
             if a.timers + 1 >= a.capacity {
                 size = if a.capacity == 0 {
@@ -1150,7 +1154,7 @@ fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
             while (mine == 0 || n < 15) && heap.timers != 0 && first_timer(timers) <= now {
                 let ready = rt.load64(heap.heap + 8)
                 remove_timer(timers, ready)
-                let claim_slot = ready + rt.offset_of(DirectTask, claim)
+                let claim_slot = ready + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
                 let claim = rt.atomic_load64(claim_slot, Acquire)
                 if (claim & ((1 << 19) | (1 << 18))) == ((1 << 19) | (1 << 18)) {
                     let gen = claim & 0xfffffffffff00000
@@ -1223,7 +1227,7 @@ fn next_unit(w: u64, worker: u64) -> u64 noalloc {
         if a.ready == 0 && a.injected == 0 {
             mark_ready(a.pool, a.index, false)
         }
-        let claim_slot = t + rt.offset_of(DirectTask, claim)
+        let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
         let claim = rt.atomic_load64(claim_slot, Relaxed)
         // @observe trace_queue(w, t, claim & 0xfffffffffff00000, worker, 83 + a.alternate)
         // @observe trace_claimed(w, worker)
@@ -1239,7 +1243,7 @@ fn next_unit(w: u64, worker: u64) -> u64 noalloc {
 // releases it (2) after the wake. Cancellation can withdraw it first.
 @private_kernel
 fn finish_unit(t: u64, returning: u64) noalloc {
-    let join_slot = t + rt.offset_of(DirectTask, join_waiter)
+    let join_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
     let waiter = rt.atomic_exchange64(join_slot, 1, AcqRel)
     complete_task(t)
     if waiter != 0 {
@@ -1478,7 +1482,7 @@ fn pop_lifo(w: u64, pool: u64, timers: u64) -> u64 noalloc {
         } else {
             a.lifo_budget + 1
         }
-        let claim_slot = slot + rt.offset_of(DirectTask, claim)
+        let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
         let gen = (rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000) + (1 << 20)
         // SeqCst exchange pairs with notify_claim's Dekker fence on READY_LIFO.
         let prev = rt.atomic_exchange64(claim_slot, gen | (1 << 17) | a.index, SeqCst)
@@ -1891,7 +1895,7 @@ fn spawn_unit(
                     tv.cores = cores
                     if !cooperative {
                         let rc = hirsel_core_thread_start(
-                            r.task + rt.offset_of(DirectTask, timer_deadline),
+                            r.task + bytes[Task] + rt.offset_of(DedicatedUnitTail, thread),
                             0,
                             dedicated_main,
                             r.task,

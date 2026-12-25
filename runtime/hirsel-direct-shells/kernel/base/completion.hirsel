@@ -12,17 +12,23 @@ type CompletionSet {
     waiter: u64
 }
 
-// Layout is fixed by `charge.task_set(n) = 88 + 48 * n` (bytes[CompletionSet] = 88,
-// bytes[CompletionSlot] = 48). While unregistered on the ready/posted list, `before`
-// holds the owning `CompletionSet` pointer; `post_completion` reads it under
-// `task_lock` and links the slot onto `set.posted`.
+// Posting under task_lock replaces the owner with the ready-list links.
+type PendingCompletion {
+    owner: u64,
+    reserved: u64
+}
+
+type ReadyCompletion {
+    before: u64,
+    after: u64
+}
+
 type CompletionSlot {
     task: u64,
     id: u64,
     previous: u64,
     next: u64,
-    before: u64,
-    after: u64
+    links: ReadyCompletion
 }
 
 type SingleCompletion {
@@ -39,13 +45,17 @@ fn init_completions(p: u64, n: u64) noalloc {
 
 @private_kernel
 fn post_completion(slot: u64) -> u64 noalloc {
-    let member = rt.borrow_mut(CompletionSlot, slot)
-    let set = rt.borrow_mut(CompletionSet, member.before)
-    member.before = set.posted
+    let links = slot + rt.offset_of(CompletionSlot, links)
+    let owner = rt.borrow(PendingCompletion, links).owner
+    let set = rt.borrow_mut(CompletionSet, owner)
+    let ready = rt.borrow_mut(ReadyCompletion, links)
+    ready.before = set.posted
+    ready.after = 0
     if set.posted == 0 {
         set.incoming = slot
     } else {
-        rt.store64(set.posted + rt.offset_of(CompletionSlot, after), slot)
+        let posted = rt.borrow_mut(CompletionSlot, set.posted)
+        posted.links.after = slot
     }
     set.posted = slot
     let word = set.waiter
@@ -64,8 +74,10 @@ fn take_completions(p: u64) noalloc {
         if set.last == 0 {
             set.ready = set.incoming
         } else {
-            rt.store64(set.last + rt.offset_of(CompletionSlot, after), set.incoming)
-            rt.store64(set.incoming + rt.offset_of(CompletionSlot, before), set.last)
+            let last = rt.borrow_mut(CompletionSlot, set.last)
+            last.links.after = set.incoming
+            let incoming = rt.borrow_mut(CompletionSlot, set.incoming)
+            incoming.links.before = set.last
         }
         set.last = set.posted
         set.incoming = 0
@@ -95,8 +107,8 @@ fn add_completion(ctx: u64, p: u64, t: u64) -> u64 noalloc {
         member.id = id
         member.previous = set.tail
         member.next = 0
-        member.before = p
-        member.after = 0
+        let pending = rt.borrow_mut(PendingCompletion, slot + rt.offset_of(CompletionSlot, links))
+        pending.owner = p
         if set.tail == 0 {
             set.head = slot
         } else {
@@ -128,15 +140,17 @@ fn detach_completion(p: u64, slot: u64) -> u64 noalloc {
     let member = rt.borrow(CompletionSlot, slot)
     let t = member.task
     if rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 1 {
-        if member.before == 0 {
-            set.ready = member.after
+        if member.links.before == 0 {
+            set.ready = member.links.after
         } else {
-            rt.store64(member.before + rt.offset_of(CompletionSlot, after), member.after)
+            let before = rt.borrow_mut(CompletionSlot, member.links.before)
+            before.links.after = member.links.after
         }
-        if member.after == 0 {
-            set.last = member.before
+        if member.links.after == 0 {
+            set.last = member.links.before
         } else {
-            rt.store64(member.after + rt.offset_of(CompletionSlot, before), member.before)
+            let after = rt.borrow_mut(CompletionSlot, member.links.after)
+            after.links.before = member.links.before
         }
     } else {
         rt.atomic_store64(t + rt.offset_of(DirectTask, completion_slot), 0, Release)

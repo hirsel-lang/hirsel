@@ -125,7 +125,7 @@ fn poll_unlink(p: u64, ticket: u64) noalloc {
     }
 }
 
-// A dedicated unit uses its spare timer link until the wake is sent.
+// A dedicated unit stays on the poll list until its wake is sent.
 // Its own poll lock pins the ticket across a concurrent join.
 @private_kernel
 fn poll_pin(unit: u64) -> u64 noalloc {
@@ -144,9 +144,9 @@ fn poll_notify(p: u64, ctx: u64) noalloc {
     if pool == 0 || task == 0 {
         state.wake_root = 1
     } else if rt.borrow(DirectTask, task).cores != 0 {
-        if (advance_ticket(task + rt.offset_of(DirectTask, claim)) & 1) != 0
+        if (advance_ticket(task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket)) & 1) != 0
             && rt.atomic_cas64(
-                task + rt.offset_of(DirectTask, timer_index),
+                task + bytes[Task] + rt.offset_of(DedicatedUnitTail, poll_next),
                 0,
                 state.dedicated | 1,
                 AcqRel,
@@ -189,8 +189,12 @@ fn poll_unlock(p: u64) noalloc {
         notify_dispatchers(root)
     }
     while task != 0 {
-        let next = rt.atomic_exchange64(task + rt.offset_of(DirectTask, timer_index), 0, AcqRel)
-        wake_workers(task + rt.offset_of(DirectTask, claim))
+        let next = rt.atomic_exchange64(
+            task + bytes[Task] + rt.offset_of(DedicatedUnitTail, poll_next),
+            0,
+            AcqRel,
+        )
+        wake_workers(task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket))
         unlock(poll_pin(rt.borrow(DirectTask, task).child))
         task = next - 1
     }
@@ -744,9 +748,12 @@ fn poll_turn(root: u64, used: u64) noalloc {
 }
 
 @private_kernel
-fn poll_kick(p: u64) noalloc {
-    let fd = interrupt_writer(p + bytes[DirectPoll])
-    if c.hirsel_core_host_write(fd, rt.ptr([1]), 8) != 8 {
+fn write_wake(fd: u64) noalloc {
+    let mut rc = c.hirsel_core_host_write(fd, rt.ptr([1]), 8)
+    while rc == (0 - 4) {
+        rc = c.hirsel_core_host_write(fd, rt.ptr([1]), 8)
+    }
+    if rc != 8 {
         stop(102)
     }
 }
@@ -756,7 +763,7 @@ fn poll_kick(p: u64) noalloc {
 fn claim_backend(ctx: u64) noalloc {
     let p = rt.atomic_load64(poll_location(ctx), Acquire)
     if p != 0 && rt.borrow(DirectPoll, p).waker != 0 {
-        poll_kick(p)
+        write_wake(interrupt_writer(p + bytes[DirectPoll]))
     }
 }
 
@@ -766,9 +773,7 @@ fn claim_backend(ctx: u64) noalloc {
 @private_kernel
 fn end_backend_sleep(ctx: u64) noalloc {
     let p = rt.atomic_load64(poll_location(ctx), Acquire)
-    if c.hirsel_core_host_write(rt.borrow(DirectPoll, p).waker, rt.ptr([1]), 8) != 8 {
-        stop(102)
-    }
+    write_wake(rt.borrow(DirectPoll, p).waker)
 }
 
 // Waits for the backend, the waker or a signal, and keeps the events in `rows`
@@ -831,7 +836,7 @@ fn park_on_backend(ctx: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc 
         let state = rt.borrow_mut(DirectPoll, p)
         let marked = ticket | 3
         if rt.atomic_load64(p + rt.offset_of(DirectPoll, watching), SeqCst) != 0 {
-            poll_kick(p)
+            write_wake(interrupt_writer(p + bytes[DirectPoll]))
         }
         if rt.atomic_cas32(signal, ticket, marked, AcqRel) == ticket {
             park_trimming(rt.borrow(DirectContext, ctx).root, p, signal, marked, at)
@@ -913,12 +918,6 @@ fn poll_thread(p: u64) -> u64 noalloc {
 fn poll_destroy(p: u64) noalloc {
     let state = rt.borrow(DirectPoll, p)
     let r = p + bytes[DirectPoll]
-    // The run's teardown closes the groups a program leaves open after this.
-    let mut group = state.groups
-    while group != 0 {
-        rt.atomic_store64(group + rt.offset_of(IoGroup, poller), 0, Release)
-        group = rt.load64(group + rt.offset_of(IoGroup, next))
-    }
     if rt.borrow(Reactor, r).interrupt_fd != 0xffffffffffffffff {
         rt.atomic_store64(p + rt.offset_of(DirectPoll, closing), 1, Release)
         let interrupted = c.hirsel_core_reactor_interrupt(r, true)
@@ -929,6 +928,12 @@ fn poll_destroy(p: u64) noalloc {
         if state.waker != 0 {
             let waker = c.hirsel_core_host_close(state.waker)
         }
+    }
+    // The run's teardown closes the groups a program leaves open after this.
+    let mut group = rt.atomic_exchange64(p + rt.offset_of(DirectPoll, groups), 0, AcqRel)
+    while group != 0 {
+        rt.atomic_store64(group + rt.offset_of(IoGroup, poller), 0, Release)
+        group = rt.load64(group + rt.offset_of(IoGroup, next))
     }
     let rc = c.hirsel_core_reactor_stop(r)
     if rc != 0 {
@@ -1469,10 +1474,10 @@ fn group_park(ctx: u64, ticket: u64, member: u64) -> u64 noalloc {
         lock(p)
         rc = poll_start(p)
         if rc == 0 {
-            let state = rt.borrow_mut(DirectPoll, p)
-            if rt.load64(group + rt.offset_of(IoGroup, poller)) == 0 {
-                rt.store64(group + rt.offset_of(IoGroup, next), state.groups)
-                rt.atomic_store64(p + rt.offset_of(DirectPoll, groups), group, Release)
+            let groups = p + rt.offset_of(DirectPoll, groups)
+            if rt.atomic_load64(group + rt.offset_of(IoGroup, poller), Acquire) == 0 {
+                rt.store64(group + rt.offset_of(IoGroup, next), rt.atomic_load64(groups, Relaxed))
+                rt.atomic_store64(groups, group, Release)
                 claim_backend(ctx)
                 rt.atomic_store64(group + rt.offset_of(IoGroup, poller), p, Release)
             }
@@ -1516,16 +1521,22 @@ pub fn hirsel_core_group_close(group: u64) noalloc {
     if p != 0 {
         lock(p)
         let mut link = p + rt.offset_of(DirectPoll, groups)
-        while rt.load64(link) != group {
-            link = rt.load64(link) + rt.offset_of(IoGroup, next)
+        let mut current = rt.atomic_load64(link, Relaxed)
+        while current != group {
+            if current == 0 {
+                stop(102)
+            }
+            link = current + rt.offset_of(IoGroup, next)
+            current = rt.load64(link)
         }
-        rt.store64(link, rt.load64(group + rt.offset_of(IoGroup, next)))
+        rt.atomic_store64(link, rt.load64(group + rt.offset_of(IoGroup, next)), Release)
         poll_detach(p, group + rt.offset_of(IoGroup, ticket))
         while rt.atomic_load64(group + rt.offset_of(IoGroup, drain), SeqCst) != 0 {
             poll_leave(p)
             yield_worker()
             lock(p)
         }
+        rt.atomic_store64(group + rt.offset_of(IoGroup, poller), 0, Release)
         poll_leave(p)
     }
 }
