@@ -2,21 +2,16 @@
 #include <limits.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
-#include <openssl/provider.h>
 #include <openssl/x509v3.h>
 #include <string.h>
 #include <strings.h>
 
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
-extern OSSL_provider_init_fn ht_hybrid_init;
+#error "OpenSSL >= 3.5 required for native X25519MLKEM768 oracle"
 #endif
 
 struct ht_context {
     SSL_CTX *ctx;
-    OSSL_LIB_CTX *libctx;
-#if OPENSSL_VERSION_NUMBER < 0x30500000L
-    OSSL_PROVIDER *base, *provider;
-#endif
     int hybrid;
     int server, frozen, identity;
     char name[254];
@@ -128,11 +123,6 @@ static X509 *certificate(ht_input der) {
 void ht_destroy(ht_context *c) {
     if (!c) return;
     SSL_CTX_free(c->ctx);
-#if OPENSSL_VERSION_NUMBER < 0x30500000L
-    if (c->provider) OSSL_PROVIDER_unload(c->provider);
-    if (c->base) OSSL_PROVIDER_unload(c->base);
-    OSSL_LIB_CTX_free(c->libctx);
-#endif
     OPENSSL_free(c->alpn);
     OPENSSL_free(c);
 }
@@ -154,15 +144,7 @@ ht_context *ht_create(const ht_config *cfg) {
     c->alpn_len = (unsigned)cfg->alpn.n;
     c->alpn = OPENSSL_memdup(cfg->alpn.p, cfg->alpn.n);
     c->hybrid = cfg->profile == 0x0101;
-#if OPENSSL_VERSION_NUMBER < 0x30500000L
-    if (c->hybrid) {
-        c->libctx = OSSL_LIB_CTX_new();
-        if (!c->libctx || !OSSL_PROVIDER_add_builtin(c->libctx, "hirsel", ht_hybrid_init) ||
-            !(c->base = OSSL_PROVIDER_load(c->libctx, "default")) ||
-            !(c->provider = OSSL_PROVIDER_load(c->libctx, "hirsel"))) goto fail;
-    }
-#endif
-    c->ctx = SSL_CTX_new_ex(c->libctx, NULL, TLS_method());
+    c->ctx = SSL_CTX_new(TLS_method());
     if (!c->ctx || !c->alpn ||
         !SSL_CTX_set_min_proto_version(c->ctx, cfg->min_version) ||
         !SSL_CTX_set_max_proto_version(c->ctx, cfg->max_version) ||
@@ -260,14 +242,9 @@ fail:
 }
 
 static uint16_t named_group(SSL *ssl) {
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
     const char *group = SSL_get0_group_name(ssl);
     if (group && !strcmp(group, "X25519MLKEM768")) return 0x11ec;
-#endif
     switch (SSL_get_negotiated_group(ssl)) {
-#if OPENSSL_VERSION_NUMBER < 0x30500000L
-    case TLSEXT_nid_unknown | 0x11ec: return 0x11ec;
-#endif
     case NID_X25519: return 29;
     case NID_X448: return 30;
     case NID_X9_62_prime256v1: return 23;

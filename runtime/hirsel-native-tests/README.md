@@ -75,7 +75,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [bounds](archive.hirsel) | Check guarded module reads, profiler history, capture lengths, refusal writes, recipe hashes, HPROF depths and decimal output with the Linux x86-64 archive. Pass the CLI path. |
 | [native-archive](../README.md) | Run both Linux slab and pool clients, then cross-link the Darwin clients. Pass `"$LIBSYSTEM_TBD"`. |
 | [crash-build](crash.hirsel) | Build the foreign package and provider, keeping the staged directory printed on stderr. |
-| [crash](../hirsel-crash-model/README.md) | Check snapshot recovery through the C ABI and run all 15 laws with a CLI supporting Foreign test grants. |
+| [crash](../hirsel-crash-model/README.md) | Check snapshot recovery through the C ABI and run all 14 laws with a CLI supporting Foreign test grants. |
 | [faults](../private-faults/README.md) | Use the Linux x86-64 private archives under `$d/private-faults` to check W2 and disk receipts, holds, cuts and launch refusals. |
 | [fault-pipes](../private-faults/README.md) | Pass the absolute build store path and optionally QEMU AArch64 after the CLI. Exercises Exec launches of native W2 and native or ARM64 disk fixtures. |
 | [exec-inspect](exec.hirsel) | Pass a desktop target, helper image and the absolute `rt-build` path to check its executable format, imports, symbols and linkage. |

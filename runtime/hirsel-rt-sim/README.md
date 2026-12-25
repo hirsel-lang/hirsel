@@ -73,13 +73,13 @@ and host limits remain independent.
 
 Run the package laws with only Tasks granted. Build Direct as described in
 the [shell instructions](../hirsel-direct-shells/README.md), then run the
-[native child probe](tests/controls.c) from the checkout root.
+[native child probe](tests/controls.c) via the runtime test driver (or
+directly from the checkout root).
 
 ```sh
 hirsel test runtime/hirsel-rt-sim --all --frozen --grant Tasks --rerun
+"$runner/host" "$runner/driver" sim-controls "$out"
 src=runtime/hirsel-rt-sim/tests/controls.c
-cc -std=c11 -O2 -Wall -Wextra -Werror "$src" "$out/runtime.a" -pthread -Wl,-z,noexecstack -o "$out/controls"
-(cd "$out" && ./controls)
 aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror "$src" "$linux_arm/runtime.a" -pthread -Wl,-z,noexecstack -o "$linux_arm/controls"
 (cd "$linux_arm" && qemu-aarch64-static -L /usr/aarch64-linux-gnu ./controls)
 ```

@@ -234,14 +234,9 @@ static void profile(uint64_t lo, uint64_t hi) {
     assert(0 && "no sampled CRC frame");
 }
 
-void core_checks(void);
-void replay_checks(void);
-
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     containment();
-    replay_checks();
-    core_checks();
     loopback(1);
     loopback(2);
     assert(argc == 3);

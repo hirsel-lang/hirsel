@@ -219,9 +219,10 @@ cp -R core/hosts/prof_image "$out/prof_image"
 "$runner/host" "$runner/driver" unified "$rt_build" "$out" "$out/prof_image/prof-image"
 ```
 
-The [static consumer](tests/unified.c) and [parity suite](tests/driver/linux.hirsel)
-link the runtime, pthreads and libc. Both stage the checked workspace
-and build the reader. End either command with `--libraries DIR` to use a prepared core
+The [static consumer](tests/unified.c) links the runtime, pthreads and libc;
+the [parity suite](tests/driver/linux.hirsel) separately stages the checked
+workspace, runs Format 36 checks (`format36.c`) and builds the tape reader.
+End `parity` with `--libraries DIR` to use a prepared core
 directory. Set `HIRSEL` to select another compatible installed CLI. The live test
 requires IPv4 loopback, both reactor backends, clone, pidfds, memfd exec,
 a user systemd manager delegating memory and pids, and self-sampling perf
@@ -318,8 +319,8 @@ The host primitives use `hirsel_core_host_sys_listen`,
 `hirsel_core_host_sys_connect` and `hirsel_core_host_clock_gettime`.
 The [header](include/hirsel_rt.h) supplies the result and callback layouts.
 
-Pass the Linux x86-64 native fixture as the optional fourth argument of
-[unified](tests/driver/unified.hirsel). The 16-import object expects a Secret
+Pass the Linux x86-64 native fixture as the optional third argument of
+[parity](tests/driver/linux.hirsel) or `static`. The 16-import object expects a Secret
 named `kek` from `file:demo.key` with the `wrap` policy. The driver runs it
 with a private synthetic source and requires exit 0. It also checks exit
 103 when the source is missing. This fixture ignores several operation
