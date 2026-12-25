@@ -140,6 +140,7 @@ fn preferred(
 // A local interval can borrow the status and parallel-move temporaries
 // between fixed-register operations. Other targets supply their own pools.
 type Limits {
+    colors: core.Cell[ColorScratch],
     convention: Convention,
     // How often the body opens its frame.
     entered: u64,
@@ -172,13 +173,23 @@ type Limits {
 // Native selection can hold eleven simultaneous words before spilling.
 const LOCAL_SPAN: u64 = 2 * 11
 
-fn register_limits(
-    b: ir.Body,
-    live: liveness.Live,
-    mut f: frame.Frame,
-    convention: Convention,
-) -> (Limits, List[u64]) {
-    let mut m = Limits(
+pkg opaque type SelectionScratch {
+    live: liveness.Workspace,
+    limits: Option[Limits],
+    regs: List[u8],
+}
+
+pkg fn selection_scratch() -> SelectionScratch {
+    SelectionScratch(live: liveness.workspace(), limits: None, regs: [])
+}
+
+pkg fn recycle_live(mut scratch: SelectionScratch, take live: liveness.Live) {
+    liveness.recycle(mut scratch.live, take live)
+}
+
+fn empty_limits(b: ir.Body, convention: Convention) -> Limits {
+    Limits(
+        colors: cell.new(empty_colors()),
         convention: convention,
         entered: ONCE,
         across: ir.empty_list(),
@@ -198,6 +209,39 @@ fn register_limits(
         bank: no_bank(),
         wides: wide_names(b),
     )
+}
+
+fn register_limits(
+    b: ir.Body,
+    live: liveness.Live,
+    mut f: frame.Frame,
+    convention: Convention,
+    mut scratch: SelectionScratch,
+) -> (Limits, List[u64]) {
+    let mut m = match replace(mut scratch.limits, None) {
+        Some(take mut prior) => {
+            ir.clear(mut prior.across)
+            ir.clear(mut prior.no_rdx)
+            ir.clear(mut prior.no_r11)
+            ir.clear(mut prior.shift_r11)
+            ir.clear(mut prior.cost)
+            ir.clear(mut prior.value)
+            ir.clear(mut prior.arg)
+            ir.clear(mut prior.counts)
+            ir.clear(mut prior.crosses)
+            ir.clear(mut prior.worth)
+            ir.clear(mut prior.remade)
+            ir.clear(mut prior.rebuild)
+            prior.convention = convention
+            prior.entered = ONCE
+            prior.ways = no_ways()
+            prior.numbered = false
+            prior.bank = no_bank()
+            prior.wides = wide_names(b)
+            take prior
+        }
+        None => empty_limits(b, convention),
+    }
     let internal = saves_homes(convention)
     if !internal && convention != ArmNative {
         if convention == Ordinary {
@@ -685,7 +729,7 @@ fn remake_constants(
     mut m: Limits,
     mut notes: Option[List[lower.DecisionNote]],
 ) {
-    let mut remade: List[bool] = ir.empty_list()
+    let mut remade = replace(mut m.remade, [])
     ir.fill(mut remade, live.names, false)
     ir.fill(mut m.rebuild, live.names, false)
     let mut def_weight: List[u64] = ir.empty_list()
@@ -1421,7 +1465,16 @@ pkg fn native_selection_with(
     registers: bool,
 ) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
     let mut none: Option[List[lower.DecisionNote]] = None
-    native_selection_noted_with(b, registers, mut none)
+    let mut scratch = selection_scratch()
+    native_selection_noted_with(b, registers, mut none, mut scratch)
+}
+
+pkg fn select_with_scratch(
+    b: ir.Body,
+    mut scratch: SelectionScratch,
+) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
+    let mut none: Option[List[lower.DecisionNote]] = None
+    native_selection_noted_with(b, true, mut none, mut scratch)
 }
 
 pkg fn native_selection_noted(
@@ -1429,7 +1482,8 @@ pkg fn native_selection_noted(
     mut notes: List[lower.DecisionNote],
 ) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
     let mut opt: Option[List[lower.DecisionNote]] = Some(replace(mut notes, ir.empty_list()))
-    let out = native_selection_noted_with(b, true, mut opt)?
+    let mut scratch = selection_scratch()
+    let out = native_selection_noted_with(b, true, mut opt, mut scratch)?
     if let Some(take filled) = take opt {
         notes = take filled
     }
@@ -1440,31 +1494,36 @@ fn native_selection_noted_with(
     b: ir.Body,
     registers: bool,
     mut notes: Option[List[lower.DecisionNote]],
+    mut scratch: SelectionScratch,
 ) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
-    let mut all: List[
-        u8,
-    ] = [
-        machine.RDI,
-        machine.RSI,
-        machine.R8,
-        machine.R9,
-        machine.RCX,
-        machine.RDX,
-        machine.R11,
-        machine.RBX,
-        machine.R12,
-        machine.R13,
-        machine.R15,
-    ]
-    if leaf_without_ticks(b) {
-        ir.push(mut all, machine.R14)
+    let mut regs = replace(mut scratch.regs, [])
+    if registers {
+        if list.is_empty(regs) {
+            regs = [
+                machine.RDI,
+                machine.RSI,
+                machine.R8,
+                machine.R9,
+                machine.RCX,
+                machine.RDX,
+                machine.R11,
+                machine.RBX,
+                machine.R12,
+                machine.R13,
+                machine.R15,
+            ]
+        } else {
+            ir.truncate(mut regs, 11)
+        }
+        if leaf_without_ticks(b) {
+            ir.push(mut regs, machine.R14)
+        }
     }
-    let regs = if registers {
-        take all
-    } else {
-        ir.empty_list()
-    }
-    let (take alloc, take live) = allocation_noted(b, regs, registers, X86Native, [], mut notes)?
+    let (
+        take alloc,
+        take live,
+    ) = allocate_with_scratch(b, regs, registers, X86Native, [], mut notes, mut scratch)?
+    scratch.regs = take regs
     let mut h = take alloc
     let saved = native_saves(h)
     h.frame = align16(h.frame + list.len(saved) * 8)
@@ -2027,12 +2086,27 @@ pkg fn allocation_noted(
     folded: List[bool],
     mut notes: Option[List[lower.DecisionNote]],
 ) -> Result[(Homes, liveness.Live), SelectError] {
+    let mut scratch = selection_scratch()
+    allocate_with_scratch(b, regs, coalesce, convention, folded, mut notes, mut scratch)
+}
+
+fn allocate_with_scratch(
+    b: ir.Body,
+    regs: List[u8],
+    coalesce: bool,
+    convention: Convention,
+    folded: List[bool],
+    mut notes: Option[List[lower.DecisionNote]],
+    mut scratch: SelectionScratch,
+) -> Result[(Homes, liveness.Live), SelectError] {
     let names = ir.names(b)
     if names > MAX_NAMES {
         return Error(TooManyNames)
     }
     let arm = is_arm(convention)
-    let Ok((take exact, take captured)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
+    let Ok(
+        (take exact, take captured),
+    ) = frame.select_with_workspace(b, names <= COLOR_LIMIT, mut scratch.live) else {
         return Error(Liveness)
     }
     let mut live = take exact
@@ -2042,7 +2116,7 @@ pkg fn allocation_noted(
         forget_homes(mut f, folded)
         forget_names(mut live, folded)
     }
-    let (take lim, take weight) = register_limits(b, live, mut f, convention)
+    let (take lim, take weight) = register_limits(b, live, mut f, convention, mut scratch)
     let mut limits = take lim
     if arm {
         limits.remade = clone(folded)
@@ -2137,5 +2211,6 @@ pkg fn allocation_noted(
     if !arm {
         homes.keeps = kept_counts(b, live, homes.locs)
     }
+    scratch.limits = Some(take limits)
     Ok((take homes, take live))
 }

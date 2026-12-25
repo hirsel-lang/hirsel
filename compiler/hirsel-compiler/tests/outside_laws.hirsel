@@ -217,7 +217,12 @@ fn reuse_build(
 }
 
 fn reuse_clean_link(text: String, omit_frames: bool) -> layout.Link {
+    scheduled_link(text, omit_frames, None)
+}
+
+fn scheduled_link(text: String, omit_frames: bool, seed: Option[u64]) -> layout.Link {
     let mut m = read_single(text)
+    m.visits = seed
     let entry = resumed_entry(m, 16777216)
     let mut input = check.checkpoint_input(m, Some(clone(entry)))
     input.build = Some([
@@ -822,6 +827,146 @@ fn lowering_pages_match_fresh_images_across_edit_sequences() {
     }
 }
 
+fn body_digests(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut idx: check.LoweringIndex,
+) -> List[Inline[u32, 8]] {
+    let mut keys: List[Inline[u32, 8]] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let Some(
+            key,
+        ) = check.lowering_body_key(
+            m,
+            c,
+            mut idx,
+            i,
+            p.header_counts,
+            p.view_ptrs,
+            p.inline_loans,
+            p.recursive,
+            p.verifier_units,
+        ) else {
+            fail("missing key for body \(i)")
+        }
+        list.push(mut keys, key)
+    }
+    take keys
+}
+
+@test
+fn sparse_worker_keys_predict_cold_unchanged_and_edited_replay() {
+    let mut saved = check.no_checkpoint()
+    let mut rows = check.no_body_rows()
+    let mut before: List[Inline[u32, 8]] = []
+    let mut cp = check.no_checkpoint()
+    let mut members = native.empty_members()
+    let mut lowering = native.no_lowering()
+    for turn in 0u64 .. 3 {
+        let text = page_program(
+            if turn == 2 {
+                99
+            } else {
+                0
+            },
+        )
+        let mut m = read_single(text)
+        let mut count = 0u64
+        let entry = resumed_entry(m, 16777216)
+        let Ok(c) = check.check_checkpoint_counted(mut saved, mut m, Some(entry), mut count) else {
+            fail("checkpoint")
+        }
+        let p = lower.program(m, c)
+        let mut dense = check.lowering_index(m, c, p.held_takes, true, false)
+        let mut sparse = check.lowering_index(m, c, p.held_takes, true, true)
+        let fresh = check.body_rows(m, c, mut dense, check.no_body_rows())
+        rows = check.body_rows(m, c, mut sparse, rows)
+        assert(fresh == rows)
+        let keys = body_digests(m, c, p, mut dense)
+        let mut worker = check.worker_lowering_index(
+            sparse,
+            c,
+            false,
+            if turn == 1 {
+                0
+            } else {
+                1
+            },
+        )
+        assert(body_digests(m, c, p, mut worker) == keys)
+        assert(body_digests(m, c, p, mut sparse) == keys)
+        let next = reuse_build(text, false, take cp, take members, take lowering)
+        inc_assert_parity(next.link, reuse_clean_link(text, false))
+        for i in 0u64 .. list.len(keys) {
+            let name = check.token_text(m, m.functions[i].name)
+            let same = turn > 0 && before[i] == keys[i]
+            assert(same == (turn == 1 || turn == 2 && name != "part0"))
+            assert_replayed_state("worker key", next.replayed_by_name, name, same)
+            assert_reused_state("worker key", next.reused_by_name, name, same)
+        }
+        before = take keys
+        let ReuseOutcome(
+            checkpoint: take next_cp,
+            members: take next_members,
+            lowering: take next_lowering,
+            ..,
+        ) = take next
+        cp = take next_cp
+        members = take next_members
+        lowering = take next_lowering
+    }
+}
+
+@test
+fn interleaved_ready_and_recompiled_members_keep_link_order() {
+    let source = page_program(0)
+    let seed = reuse_build(
+        source,
+        false,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    for stride in [6u64, 13u64, 41u64] {
+        let mut edited = clone(source)
+        let mut i = 0u64
+        while i < 160 {
+            edited = swap(edited, "== 0 { \(i) }", "== 0 { \(900u64 + i) }")
+            i += stride
+        }
+        let next = reuse_build(
+            edited,
+            false,
+            clone(seed.checkpoint),
+            clone(seed.members),
+            clone(seed.lowering),
+        )
+        inc_assert_parity(next.link, reuse_clean_link(edited, false))
+        for j in 0u64 .. 160 {
+            assert_reused_state("mixed batch", next.reused_by_name, "part\(j)", j % stride != 0)
+        }
+    }
+}
+
+@test
+fn weighted_partitions_keep_canonical_images_across_visits() {
+    let costs: List[u64] = [2, 0, 7, 9, 2, 3, 10, 4]
+    let ranked = native.schedule(costs, 3, None, native.BySize)
+    assert(ranked.queues == [[6u64, 0u64], [3u64, 5u64], [2u64, 7u64, 4u64]])
+    let replay = native.schedule(costs, 3, None, native.BySource)
+    assert(
+        replay.owner == ranked.owner
+            && replay.queues == [[0u64, 6u64], [3u64, 5u64], [2u64, 4u64, 7u64]],
+    )
+    let text = lowering_edit_source(320, 0)
+    let reference = reuse_clean_link(text, false)
+    for seed in [11u64, 41u64, 7919u64] {
+        let actual = scheduled_link(text, false, Some(seed))
+        inc_assert_parity(actual, reference)
+    }
+}
+
 @test
 fn lowering_keys_sparse_and_dense_agree_on_recursive_owners() {
     let mut m = read_single("fn main() -> i64 { 42 }\n")
@@ -849,6 +994,7 @@ fn lowering_keys_sparse_and_dense_agree_on_recursive_owners() {
                     == check.resolve_type_id(m, c, mut s, key.0),
             )
         }
+        assert(check.arc_payloads_key(m, c, mut d) == check.arc_payloads_key(m, c, mut s))
         let name = option.unwrap(check.fn_canonical_id(dense, 0))
         assert(check.fn_canonical_id(sparse, 0) == Some(name))
         assert(check.resolve_fn_id(mut d, name) == check.resolve_fn_id(mut s, name))
@@ -985,4 +1131,30 @@ fn omitted_selection_rebinds_pinned_discoveries_to_their_ghost_slots() {
         list.push(mut proofs, option.unwrap(native.take_program_proofs(mut code)))
     }
     assert(ghosts > 0)
+}
+
+@test
+fn launcher_accepts_only_the_projected_cell_declarations_as_native_bodies() {
+    let mut m = read_single(
+        "fn main() -> i64 { let x = cell.new(42i64)\n cell.replace(x, 0i64) }\n",
+    )
+    let Ok(c) = check.check(mut m) else {
+        fail("check")
+    }
+    let Ok(_) = native.bodies(m, c, member.X86_64Linux) else {
+        fail("lower cell")
+    }
+    let mut seen = 0u64
+    for i in 0u64 .. list.len(m.functions) {
+        let u: u64 = int.widen(m.functions[i].unit)
+        if m.functions[i].generics.len == 0 && check.bound_cell(m, u) {
+            assert(check.signature_only(m.functions[i]))
+            assert(!native.unbound_launcher_import(m, i))
+            m.staged[u] = false
+            assert(native.unbound_launcher_import(m, i))
+            m.staged[u] = true
+            seen += 1
+        }
+    }
+    assert(seen >= 2)
 }

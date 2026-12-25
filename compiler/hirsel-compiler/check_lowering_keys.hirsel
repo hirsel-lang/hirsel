@@ -24,38 +24,55 @@ pub type LoweringFlags {
 }
 
 type Memo[T: plain] {
+    size: u64,
+    zero: T,
     dense: List[T],
     sparse: Map[u32, T],
 }
 
 fn memo[T: plain](n: u64, zero: T, sparse: bool) -> Memo[T] {
-    let mut dense: List[T] = []
-    if !sparse {
-        ir.fill(mut dense, n, zero)
-    }
-    Memo(dense: take dense, sparse: map.new())
+    Memo(
+        size: if sparse {
+            0
+        } else {
+            n
+        },
+        zero,
+        dense: [],
+        sparse: map.new(),
+    )
 }
 
 fn shared_memo[T: plain + inert](src: Memo[T], shared: bool) -> Memo[T] {
     if shared {
-        Memo(dense: native.par_borrow_list(src.dense), sparse: native.par_borrow_map(src.sparse))
+        Memo(
+            size: src.size,
+            zero: src.zero,
+            dense: native.par_borrow_list(src.dense),
+            sparse: native.par_borrow_map(src.sparse),
+        )
     } else {
         ir.dup(src)
     }
 }
 
-fn lookup_memo[T: plain](table: Memo[T], i: u64, zero: T) -> T {
+fn lookup_memo[T: plain](table: Memo[T], i: u64) -> T {
     if i < list.len(table.dense) {
         return table.dense[i]
     }
-    if let Some(value) = ir.map_get(table.sparse, ir.narrow(i)) {
-        return value
+    if !map.is_empty(table.sparse) {
+        if let Some(value) = ir.map_get(table.sparse, ir.narrow(i)) {
+            return value
+        }
     }
-    zero
+    table.zero
 }
 
 fn set_memo[T: plain](mut table: Memo[T], i: u64, value: T) {
-    if i < list.len(table.dense) {
+    if i < table.size {
+        if list.is_empty(table.dense) {
+            ir.fill(mut table.dense, table.size, table.zero)
+        }
         table.dense[i] = value
     } else {
         ir.map_insert(mut table.sparse, ir.narrow(i), value)
@@ -300,7 +317,7 @@ pub opaque type LoweringIndex {
     fn_sigs: Memo[Option[Digest]],
     body_state: Memo[u8],
     body_val: Memo[Digest],
-    const_ids: List[Option[Digest]],
+    const_ids: Map[u32, Digest],
     // The place of each type of an unfinished cycle in the walk, or 0.
     visit: Memo[u64],
     completed: List[u64],
@@ -435,19 +452,19 @@ fn find_lifted_owner(m: source.syntax.Module, c: Checked, k: u64) -> Option[u64]
 const LEADS_NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 fn known_cycle(idx: LoweringIndex, i: u64) -> u32 {
-    let base = lookup_memo(idx.base_cycles, i, 0u32)
+    let base = lookup_memo(idx.base_cycles, i)
     if base != 0 {
         base
     } else {
-        lookup_memo(idx.cycles, i, 0u32)
+        lookup_memo(idx.cycles, i)
     }
 }
 
 fn known_type(idx: LoweringIndex, i: u64) -> Option[Digest] {
-    if let Some(d) = lookup_memo(idx.base_types, i, None) {
+    if let Some(d) = lookup_memo(idx.base_types, i) {
         return Some(d)
     }
-    lookup_memo(idx.type_digests, i, None)
+    lookup_memo(idx.type_digests, i)
 }
 
 // A type's digest is the same whichever type led to it. A type of the same cycle that the walk
@@ -467,7 +484,7 @@ fn compute_type_digest(
     if i >= list.len(c.tys) {
         return [0x63u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     }
-    let met = lookup_memo(idx.visit, i, 0u64)
+    let met = lookup_memo(idx.visit, i)
     if met != 0 {
         idx.lowest = order.min(idx.lowest, met)
         let mut back: Bytes = [0x67]
@@ -755,7 +772,7 @@ fn type_node_digest(
         }
         types.LatestOf(e) => {
             put_child_type_key(mut buf, m, c, mut idx, e, depth + 1)
-            let has_arc = lookup_memo(idx.arc_payloads, int.widen(e), false)
+            let has_arc = lookup_memo(idx.arc_payloads, int.widen(e))
             put_bool(mut buf, has_arc)
         }
         types.SimdOf(lane: e, count: n) | types.InlineOf(element: e, count: n) => {
@@ -850,7 +867,7 @@ pub fn lowering_index(
             fn_sigs: memo(0, None, true),
             body_state: memo(0, 0u8, true),
             body_val: memo(0, [0u32; 8], true),
-            const_ids: ir.empty_list(),
+            const_ids: map.new(),
             visit: memo(0, 0u64, true),
             completed: ir.empty_list(),
             place: 0,
@@ -867,7 +884,6 @@ pub fn lowering_index(
     let owners = owner_prefixes(m)
     let nt = list.len(c.tys)
     let n = list.len(c.signatures)
-    let nf = list.len(m.functions)
     let mut in_called: Memo[bool] = memo(n, false, sparse)
     for pair in c.called {
         let id: u64 = int.widen(pair.0)
@@ -925,7 +941,7 @@ pub fn lowering_index(
         fn_sigs: memo(n, None, sparse),
         body_state: memo(n, 0u8, sparse),
         body_val: memo(n, [0u32; 8], sparse),
-        const_ids: ir.empty_list(),
+        const_ids: map.new(),
         visit: memo(nt, 0u64, sparse),
         completed: ir.empty_list(),
         place: 0,
@@ -983,10 +999,13 @@ pub fn worker_lowering_index(
 ) -> LoweringIndex {
     let nt = list.len(c.tys)
     let n = list.len(c.signatures)
-    let nf = n
-    let sparse = jobs < 64
+    let sparse = jobs < 64 || idx.body_state.size == 0 || jobs < n / 4
     LoweringIndex(
-        callback_keys: ir.dup(idx.callback_keys),
+        callback_keys: if shared {
+            native.par_borrow_map(idx.callback_keys)
+        } else {
+            ir.dup(idx.callback_keys)
+        },
         owners: share_list(idx.owners, shared),
         fn_ids: share_list(idx.fn_ids, shared),
         fn_by_id: map.new(),
@@ -1012,7 +1031,7 @@ pub fn worker_lowering_index(
         fn_sigs: memo(n, None, sparse),
         body_state: memo(n, 0u8, sparse),
         body_val: memo(n, [0u32; 8], sparse),
-        const_ids: ir.empty_list(),
+        const_ids: map.new(),
         visit: memo(nt, 0u64, sparse),
         completed: ir.empty_list(),
         place: 0,
@@ -1036,7 +1055,7 @@ pub fn fn_ids_view(idx: LoweringIndex) -> View[List[Digest]] in idx {
 }
 
 pub fn fn_in_called(idx: LoweringIndex, i: u64) -> bool {
-    lookup_memo(idx.in_called, i, false)
+    lookup_memo(idx.in_called, i)
 }
 
 pub fn fn_canonical_id(idx: LoweringIndex, i: u64) -> Option[Digest] {
@@ -1085,10 +1104,10 @@ pub fn resolve_type_id(
 }
 
 fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i: u64) -> Digest {
-    if let Some(d) = lookup_memo(idx.base_fn_sigs, i, None) {
+    if let Some(d) = lookup_memo(idx.base_fn_sigs, i) {
         return d
     }
-    if let Some(d) = lookup_memo(idx.fn_sigs, i, None) {
+    if let Some(d) = lookup_memo(idx.fn_sigs, i) {
         return d
     }
     let mut buf: Bytes = [0x74]
@@ -1099,7 +1118,7 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
     }
     ir.extend(mut buf, sig.modes)
     put_type_key(mut buf, m, c, mut idx, sig.result)
-    put_bool(mut buf, lookup_memo(idx.in_called, i, false))
+    put_bool(mut buf, lookup_memo(idx.in_called, i))
     if i < list.len(m.functions) {
         let f = view m.functions[i]
         put_u8(mut buf, 1)
@@ -1720,11 +1739,11 @@ fn key_callees(
 
 // Whether `inlined` accepts `id`, asked once for each function.
 fn embeddable(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, id: u64) -> bool {
-    let base = lookup_memo(idx.base_embeds, id, 0u8)
+    let base = lookup_memo(idx.base_embeds, id)
     if base != 0 {
         return base == 2
     }
-    let mut state = lookup_memo(idx.embeds, id, 0u8)
+    let mut state = lookup_memo(idx.embeds, id)
     if state == 0 {
         state = if inlined(m, c, id) == None {
             1u8
@@ -2133,16 +2152,16 @@ pub fn lowering_body_key(
     if inline_unread(m, c, i) {
         return None
     }
-    let base_state = lookup_memo(idx.base_body_state, i, 0u8)
+    let base_state = lookup_memo(idx.base_body_state, i)
     if base_state == 2 {
-        return Some(lookup_memo(idx.base_body_val, i, [0u32; 8]))
+        return Some(lookup_memo(idx.base_body_val, i))
     }
     if base_state == 1 {
         return None
     }
-    let state = lookup_memo(idx.body_state, i, 0u8)
+    let state = lookup_memo(idx.body_state, i)
     if state == 2 {
-        return Some(lookup_memo(idx.body_val, i, [0u32; 8]))
+        return Some(lookup_memo(idx.body_val, i))
     }
     if state == 1 || state == 3 {
         return None
@@ -2691,17 +2710,14 @@ pub fn const_canonical_id(
     if k >= list.len(m.constants) || list.is_empty(idx.owners) {
         return None
     }
-    if list.is_empty(idx.const_ids) {
-        ir.fill(mut idx.const_ids, list.len(m.constants), None)
-    }
-    if let Some(d) = idx.const_ids[k] {
+    if let Some(d) = ir.map_get(idx.const_ids, ir.narrow(k)) {
         return Some(d)
     }
     let d_row = view m.constants[k]
     let mut buf: Bytes = [0x94]
     put_qualified_name(mut buf, m, idx.owners, d_row.unit, d_row.name)
     let out = digest_bytes(buf)
-    idx.const_ids[k] = Some(out)
+    ir.map_insert(mut idx.const_ids, ir.narrow(k), out)
     Some(out)
 }
 
@@ -2865,9 +2881,20 @@ pub fn held_payloads_key(
 /// Canonical digest of all `Arc[T]` payload types in the module (affects `Latest[T]` lowering).
 pub fn arc_payloads_key(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex) -> Digest {
     let mut items: List[Digest] = ir.empty_list()
-    for i in 0u64 .. list.len(c.tys) {
-        if lookup_memo(idx.arc_payloads, i, false) {
-            ir.push(mut items, lowering_type_digest(m, c, mut idx, ir.narrow(i)))
+    if idx.arc_payloads.size == 0 {
+        let mut payloads: List[u32] = list.with_capacity(map.len(idx.arc_payloads.sparse))
+        for (t, _) in idx.arc_payloads.sparse {
+            ir.push(mut payloads, t)
+        }
+        list.sort_ordered(mut payloads)
+        for t in payloads {
+            ir.push(mut items, lowering_type_digest(m, c, mut idx, t))
+        }
+    } else {
+        for i in 0u64 .. list.len(idx.arc_payloads.dense) {
+            if idx.arc_payloads.dense[i] {
+                ir.push(mut items, lowering_type_digest(m, c, mut idx, ir.narrow(i)))
+            }
         }
     }
     if list.is_empty(items) {

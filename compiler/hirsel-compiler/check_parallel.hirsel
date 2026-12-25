@@ -468,12 +468,15 @@ fn encode_body_delta(
     }
 }
 
-fn check_owners(m: source.syntax.Module, jobs: List[u64], workers: u64) -> List[u64] {
-    let n = list.len(jobs)
-    let order = native.visits(n, m.visits)
-    let mut costs: List[u64] = list.with_capacity(n)
-    for k in 0u64 .. n {
-        let f = m.functions[jobs[native.visit(order, k)]]
+fn check_schedule(
+    m: source.syntax.Module,
+    jobs: List[u64],
+    workers: u64,
+    mode: native.JobOrder,
+) -> native.Schedule {
+    let mut costs: List[u64] = list.with_capacity(list.len(jobs))
+    for i in jobs {
+        let f = m.functions[i]
         let size: u64 = if f.codec_value {
             0
         } else {
@@ -481,14 +484,7 @@ fn check_owners(m: source.syntax.Module, jobs: List[u64], workers: u64) -> List[
         }
         ir.push(mut costs, 8 + size / 16)
     }
-    let owners = native.balance(costs, workers)
-    if list.is_empty(order) {
-        return take owners
-    }
-    for k in 0u64 .. n {
-        costs[order[k]] = owners[k]
-    }
-    take costs
+    native.schedule(costs, workers, m.visits, mode)
 }
 
 fn run_check_workers(
@@ -496,7 +492,7 @@ fn run_check_workers(
     c: Ctx,
     entry: Option[u32],
     jobs: List[u64],
-    owners: List[u64],
+    queues: List[List[u64]],
     complete: bool,
     inspect: bool,
     workers: u64,
@@ -505,7 +501,6 @@ fn run_check_workers(
     work: LookupWork,
     observe: bool,
 ) -> Option[List[Bytes]] {
-    let n = list.len(jobs)
     let base_tys = list.len(c.tys)
     let base_inst = list.len(c.generic.instances.rows)
     native.measured_workers(
@@ -523,10 +518,7 @@ fn run_check_workers(
             let mut proofs: Bytes = ir.empty_list()
             let mut buf: Bytes = list.with_capacity(65536)
             put_u8(mut buf, 0u8)
-            for q in 0u64 .. n {
-                if owners[q] != w {
-                    continue
-                }
+            for q in view queues[w] {
                 let i = jobs[q]
                 let tys_before = list.len(wc.tys)
                 let inst_before = list.len(wc.generic.instances.rows)
@@ -898,7 +890,8 @@ fn check_bodies_recorded(
     } else {
         0u64
     }
-    let owners = check_owners(m, jobs, workers)
+    // Type and instance deltas refer to earlier rows on the same worker.
+    let schedule = check_schedule(m, jobs, workers, native.BySource)
     let Some(
         take bufs,
     ) = run_check_workers(
@@ -906,7 +899,7 @@ fn check_bodies_recorded(
         c,
         entry,
         jobs,
-        owners,
+        schedule.queues,
         complete,
         inspect,
         workers,
@@ -968,7 +961,7 @@ fn check_bodies_recorded(
             let _ = number_unread(m, mut c, recording, next_fn)
             next_fn += 1
         }
-        let w = owners[job_cursor]
+        let w = schedule.owner[job_cursor]
         let mut pos = cursors[w]
         let tag = par_rd_u8(bufs[w], mut pos, mut ok)
         let got_idx: u64 = int.widen(par_rd_u32(bufs[w], mut pos, mut ok))
@@ -1136,19 +1129,16 @@ fn move_worker(
     c: Ctx,
     local_base: List[u32],
     jobs: List[u64],
-    order: List[u64],
-    owners: List[u64],
-    w: u64,
+    queue: List[u64],
     inspect: bool,
 ) -> Bytes {
-    let n = list.len(jobs)
     let nlb = list.len(local_base)
     let total_locals = list.len(c.item.local_ty)
     let mut wc = move_worker_ctx(c)
     let mut buf: Bytes = list.with_capacity(4096)
-    for k in 0u64 .. n {
-        let q = native.visit(order, k)
-        if owners[q] != w {
+    let mut earliest = list.len(jobs)
+    for q in queue {
+        if !inspect && q >= earliest {
             continue
         }
         let i = jobs[q]
@@ -1159,13 +1149,13 @@ fn move_worker(
             int.widen(local_base[i + 1])
         }
         if let Error(take r) = moves(m, mut wc, i, base, lend) {
+            if !inspect {
+                earliest = q
+                ir.clear(mut buf)
+            }
             put_u8(mut buf, 1u8)
             put_u32(mut buf, ir.narrow(i))
             par_put_refusal(mut buf, r)
-            // The first refusal in source order may come later in a seeded one.
-            if !inspect && m.visits == None {
-                break
-            }
         }
     }
     put_u8(mut buf, 0u8)
@@ -1181,9 +1171,7 @@ fn run_move_workers(
     workers: u64,
     observe: bool,
 ) -> Option[List[Bytes]] {
-    let n = list.len(jobs)
-    let order = native.visits(n, m.visits)
-    let owners = check_owners(m, jobs, workers)
+    let schedule = check_schedule(m, jobs, workers, native.BySize)
     native.par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
@@ -1192,7 +1180,7 @@ fn run_move_workers(
             } else {
                 0u64
             }
-            let mut buf = move_worker(m, c, local_base, jobs, order, owners, w, inspect)
+            let mut buf = move_worker(m, c, local_base, jobs, schedule.queues[w], inspect)
             if observe {
                 put_u64(mut buf, native.clock_ns() - began)
             }

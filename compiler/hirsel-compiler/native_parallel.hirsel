@@ -180,7 +180,7 @@ fn compile_body_job(
     profile: Codegen,
     launcher: bool,
     mut work: lower.Passes,
-    mut scratch: x86_64.BackendScratch,
+    mut scratch: BackendScratch,
 ) -> Result[member.Member, String] {
     match compile_with_scratch(body, id, target, false, profile, mut work, mut scratch) {
         Ok(take item) => Ok(take item),
@@ -223,43 +223,46 @@ fn take_spans(buf: Bytes, mut spans: Spans) -> Option[u64] {
     Some(end)
 }
 
+type MemberJobs {
+    ready: List[member.Member],
+    bodies: List[(u32, ir.Body)],
+    positions: List[u64],
+}
+
 fn compile_batch_parallel(
     m: source.syntax.Module,
     c: check.Checked,
-    mut slots: List[MemberSlot],
+    jobs: List[(u32, ir.Body)],
     target: member.Target,
     profile: Codegen,
     launcher: bool,
     lower_err: Option[String],
     mut spans: Spans,
-) -> Result[(), String] {
-    let mut body_count = 0u64
-    for slot in slots {
-        if let CompileMember(..) = view slot {
-            body_count += 1
-        }
-    }
-    let workers = worker_count(body_count)
+) -> Result[List[Option[member.Member]], String] {
+    let count = list.len(jobs)
+    let workers = worker_count(count)
     if workers <= 1 {
-        return Ok(())
+        return Ok([])
     }
-    let count = list.len(slots)
-    let owner = assign_owners(slots, workers)
+    let mut costs: List[u64] = list.with_capacity(count)
+    for (_, body) in jobs {
+        ir.push(mut costs, list.len(body.insts) + 1)
+    }
+    let plan = schedule(costs, workers, m.visits, BySize)
     let Some(take bufs) = par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
             let mut buf: Bytes = list.with_capacity(262144)
             ir.put_byte(mut buf, 0u8)
             let mut timed = no_spans()
-            let mut scratch = x86_64.backend_scratch()
+            let mut scratch = backend_scratch()
             let mut at = clock_ns()
-            for q in 0u64 .. count {
-                if owner[q] != w {
+            let mut first_error = count
+            for q in view plan.queues[w] {
+                if q >= first_error {
                     continue
                 }
-                let CompileMember(id, body) = view slots[q] else {
-                    continue
-                }
+                let (id, body) = view jobs[q]
                 begin_work(m, c, int.widen(id))
                 match compile_body_job(
                     m,
@@ -272,14 +275,18 @@ fn compile_batch_parallel(
                     mut timed.passes,
                     mut scratch,
                 ) {
-                    Ok(take item) => encode_member(mut buf, item),
+                    Ok(take item) => {
+                        if first_error == count {
+                            encode_member(mut buf, item)
+                        }
+                    }
                     Error(why) => {
                         buf = [1u8]
                         wr32(mut buf, q)
                         let raw = string.as_bytes(why)
                         wr32(mut buf, list.len(raw))
                         ir.extend(mut buf, raw)
-                        break
+                        first_error = q
                     }
                 }
             }
@@ -289,15 +296,14 @@ fn compile_batch_parallel(
             take buf
         },
     ) else {
-        return Ok(())
+        return Ok([])
     }
-    let mut cursors: List[u64] = ir.empty_list()
     let mut err_q = count
     let mut err_msg = ""
     for w in 0u64 .. workers {
         let buf = view bufs[w]
         if list.is_empty(buf) {
-            return Ok(())
+            return Ok([])
         }
         let tag = buf[0]
         if tag == 1 {
@@ -306,19 +312,18 @@ fn compile_batch_parallel(
             let q = rd32(buf, mut pos, mut ok)
             let elen = rd32(buf, mut pos, mut ok)
             if !ok || pos + elen > list.len(buf) {
-                return Ok(())
+                return Ok([])
             }
             let Ok(take why) = ir.from_utf8(ir.dup(ir.slice_list(buf, pos, pos + elen))) else {
-                return Ok(())
+                return Ok([])
             }
             if q < err_q {
                 err_q = q
                 err_msg = take why
             }
         } else if tag != 0 {
-            return Ok(())
+            return Ok([])
         }
-        ir.push(mut cursors, 1u64)
     }
     if err_q < count {
         return Error(take err_msg)
@@ -329,20 +334,47 @@ fn compile_batch_parallel(
     for buf in bufs {
         let _ = take_spans(buf, mut spans)
     }
+    let mut results: List[Option[member.Member]] = list.with_capacity(count)
+    for _ in jobs {
+        ir.push(mut results, None)
+    }
     let mut ok = true
-    for q in 0u64 .. count {
-        if let CompileMember(id, _) = view slots[q] {
-            let w = owner[q]
-            let mut pos = cursors[w]
-            let item = decode_member(bufs[w], mut pos, id, target, mut ok)
+    for w in 0u64 .. workers {
+        let mut pos = 1u64
+        for q in view plan.queues[w] {
+            let item = decode_member(bufs[w], mut pos, jobs[q].0, target, mut ok)
             if !ok {
-                return Ok(())
+                return Ok([])
             }
-            cursors[w] = pos
-            slots[q] = ReadyMember(take item)
+            results[q] = Some(take item)
         }
     }
-    Ok(())
+    Ok(take results)
+}
+
+// The first members were ready, the rest were compiled in the gaps.
+fn restore_link_order(mut items: List[member.Member], positions: List[u64]) {
+    let n = list.len(items)
+    if list.is_empty(positions) || list.len(positions) == n {
+        return
+    }
+    let mut to: List[u64] = list.with_capacity(n)
+    let mut q = 0u64
+    for i in 0u64 .. n {
+        if q < list.len(positions) && positions[q] == i {
+            q += 1
+        } else {
+            ir.push(mut to, i)
+        }
+    }
+    ir.extend(mut to, positions)
+    for i in 0u64 .. n {
+        while to[i] != i {
+            let j = to[i]
+            list.swap(mut to, i, j)
+            list.swap(mut items, i, j)
+        }
+    }
 }
 
 const PAR_WAVE_MIN_JOBS: u64 = 32
@@ -531,7 +563,7 @@ fn compile_wave_fused(
     for id in par_ids {
         ir.push(mut costs, lowering_cost(m, c, int.widen(id)))
     }
-    let owner = balance(costs, workers)
+    let plan = schedule(costs, workers, m.visits, BySource)
     let h_base = n + list.len(p.helpers)
     let Some(take bufs) = par_map(
         workers,
@@ -540,12 +572,9 @@ fn compile_wave_fused(
             let mut buf: Bytes = list.with_capacity(131072)
             ir.put_byte(mut buf, 0u8)
             let mut timed = no_spans()
-            let mut scratch = x86_64.backend_scratch()
+            let mut scratch = backend_scratch()
             let mut at = clock_ns()
-            for q in 0u64 .. njobs {
-                if owner[q] != w {
-                    continue
-                }
+            for q in view plan.queues[w] {
                 let id = par_ids[q]
                 let i: u64 = int.widen(id)
                 begin_work(m, c, i)
@@ -660,7 +689,7 @@ fn compile_wave_fused(
             ir.push(mut members, take item)
             continue
         }
-        let w = owner[pq]
+        let w = plan.owner[pq]
         pq += 1
         let mut pos = cursors[w]
         let nh = rd32(bufs[w], mut pos, mut ok)
@@ -698,6 +727,15 @@ fn compile_wave_fused(
     Ok(true)
 }
 
+// Import slots are already marked seen. The projected core.cell declarations
+// have no source body either, but lowering builds their native bodies itself.
+pkg fn unbound_launcher_import(m: source.syntax.Module, i: u64) -> bool {
+    if i >= list.len(m.functions) || !check.signature_only(m.functions[i]) {
+        return false
+    }
+    !check.bound_cell(m, int.widen(m.functions[i].unit))
+}
+
 fn compile_waves(
     s: Session,
     base: Option[Digest],
@@ -721,7 +759,7 @@ fn compile_waves(
     // Even an empty checkpoint needs fingerprints in final helper-ID order.
     // Fused waves assign worker-local IDs and remap them after encoding.
     // They give no bodies, which a selection is judged by.
-    let mut scratch = x86_64.backend_scratch()
+    let mut scratch = backend_scratch()
     let own = selected_functions(s, m)
     let fused = parallel_cpus() >= 2
         && option.is_none(view batch.next.prior)
@@ -734,8 +772,7 @@ fn compile_waves(
             while fused && wave_end < wave_avail {
                 let id = pending[wave_end]
                 let i: u64 = int.widen(id)
-                if (i >= nf && i < n)
-                    || (launcher && i < nf && check.signature_only(m.functions[i])) {
+                if (i >= nf && i < n) || (launcher && unbound_launcher_import(m, i)) {
                     break
                 }
                 wave_end += 1
@@ -764,7 +801,7 @@ fn compile_waves(
             let id = pending[next]
             let i: u64 = int.widen(id)
             next += 1
-            if launcher && i < nf && check.signature_only(m.functions[i]) {
+            if launcher && unbound_launcher_import(m, i) {
                 return Error("unbound launcher import")
             }
             if allow_hooks {
@@ -928,16 +965,17 @@ fn compile_waves(
         mut batch,
         mut cache,
         track_batch,
+        replace(mut members, []),
     )?
     if lower.has_needed_bodies(p.needed_bodies) {
         return Error("unsettled body in the lowering queue")
     }
     mark_lowered(mut batch.marks)
-    let mut ordered = take slots
-    compile_batch_parallel(
+    let MemberJobs(ready: take mut items, bodies: take jobs, positions: take positions) = take slots
+    let compiled = compile_batch_parallel(
         m,
         c,
-        mut ordered,
+        jobs,
         target,
         codegen(batch),
         launcher,
@@ -945,27 +983,31 @@ fn compile_waves(
         mut batch.spans,
     )?
     let mut at = clock_ns()
-    for take slot in take ordered {
-        let item = match take slot {
-            ReadyMember(take ready) => take ready,
-            CompileMember(id, take body) => {
-                begin_work(m, c, int.widen(id))
-                compile_body_job(
-                    m,
-                    c,
-                    body,
-                    id,
-                    target,
-                    codegen(batch),
-                    launcher,
-                    mut batch.spans.passes,
-                    mut scratch,
-                )?
-            },
+    list.reserve(mut items, list.len(jobs))
+    if list.is_empty(compiled) {
+        for take (id, take body) in take jobs {
+            begin_work(m, c, int.widen(id))
+            let item = compile_body_job(
+                m,
+                c,
+                body,
+                id,
+                target,
+                codegen(batch),
+                launcher,
+                mut batch.spans.passes,
+                mut scratch,
+            )?
+            worklog.end()
+            ir.push(mut items, take item)
         }
-        worklog.end()
-        ir.push(mut members, take item)
+    } else {
+        for take item in take compiled {
+            ir.push(mut items, option.unwrap(take item))
+        }
     }
+    restore_link_order(mut items, positions)
+    members = take items
     if let Some(take why) = take lower_err {
         return Error(take why)
     }
@@ -1048,7 +1090,7 @@ fn cold_body(
     prior_index: Map[Digest, MemberRef],
     mut buf: Bytes,
     mut spans: Spans,
-    mut scratch: x86_64.BackendScratch,
+    mut scratch: BackendScratch,
     discover: bool,
     saved: Option[View[DeferredBody]],
     remaps: List[List[u32]],
@@ -1364,16 +1406,15 @@ fn cold_workers(
     } else {
         par_width(count, None)
     }
-    let owner = if discover {
+    let plan = if discover {
         let mut costs: List[u64] = list.with_capacity(count)
         for id in jobs {
             ir.push(mut costs, lowering_cost(m, c, int.widen(id)))
         }
-        balance(costs, workers)
+        schedule(costs, workers, m.visits, BySize)
     } else {
-        balance(weights, workers)
+        schedule(weights, workers, m.visits, BySize)
     }
-    let order = visits(count, m.visits)
     run_cold(
         workers,
         scoped fn(w: u64) -> Bytes {
@@ -1381,12 +1422,8 @@ fn cold_workers(
             let mut wp = worker_lower_program(p, workers > 1)
             let mut buf: Bytes = list.with_capacity(65536)
             let mut timed = no_spans()
-            let mut scratch = x86_64.backend_scratch()
-            for k in 0u64 .. count {
-                let q = visit(order, k)
-                if owner[q] != w {
-                    continue
-                }
+            let mut scratch = backend_scratch()
+            for q in view plan.queues[w] {
                 let id = jobs[q]
                 if allow_hooks && parallel_hook_name(m, c, int.widen(id)) != None {
                     continue
@@ -1786,9 +1823,10 @@ fn lower_slots(
     mut batch: Batch,
     mut cache: FactCache,
     track_batch: bool,
-) -> Result[(List[MemberSlot], Option[String]), String] {
+    take prefix: List[member.Member],
+) -> Result[(MemberJobs, Option[String]), String] {
     let n = list.len(c.signatures)
-    let mut slots: List[MemberSlot] = ir.empty_list()
+    let mut slots = MemberJobs(ready: take prefix, bodies: [], positions: [])
     let mut lower_err: Option[String] = None
     let mut cold = match view batch.next.prior {
         Some((fingerprint, _)) => Some(fingerprint),
@@ -1802,7 +1840,7 @@ fn lower_slots(
         let id = pending[next]
         let i: u64 = int.widen(id)
         next += 1
-        if launcher && i < list.len(m.functions) && check.signature_only(m.functions[i]) {
+        if launcher && unbound_launcher_import(m, i) {
             lower_err = Some("unbound launcher import")
             break
         }
@@ -1817,7 +1855,7 @@ fn lower_slots(
                 if track_batch {
                     push_bare(mut batch, m, n, p, id)
                 }
-                ir.push(mut slots, ReadyMember(take item))
+                ir.push(mut slots.ready, take item)
                 continue
             }
         }
@@ -1852,7 +1890,7 @@ fn lower_slots(
                     for f in edges {
                         enqueue(mut seen, mut pending, f)?
                     }
-                    ir.push(mut slots, ReadyMember(take hit))
+                    ir.push(mut slots.ready, take hit)
                     lap(mut at, mut batch.spans.discover)
                     continue
                 },
@@ -1993,7 +2031,7 @@ fn lower_slots(
                     mut marks,
                 )
                 lap(mut at, mut batch.spans.facts)
-                ir.push(mut slots, ReadyMember(take item))
+                ir.push(mut slots.ready, take item)
                 continue
             }
         }
@@ -2063,13 +2101,14 @@ fn lower_slots(
                 batch.next.rows[last_row].reused = true
                 record_reused_sample(mut batch, m, n, p, id)
             }
-            ir.push(mut slots, ReadyMember(take item))
+            ir.push(mut slots.ready, take item)
         } else {
             if track_batch {
                 record_recomputed(mut batch, m, n, p, id, miss_reason)
             }
             let lower.Core(body: take body, ..) = take core
-            ir.push(mut slots, CompileMember(id, take body))
+            ir.push(mut slots.positions, list.len(slots.ready) + list.len(slots.bodies))
+            ir.push(mut slots.bodies, (id, take body))
         }
         if lower_err != None {
             break
@@ -2158,22 +2197,18 @@ pub fn release_request(
         mut batch,
         mut cache,
         true,
+        [],
     )?
     if let Some(take why) = take fault {
         return Error(take why)
     }
     let mut local: Map[u32, member.Member] = map.new()
-    let mut bodies: List[(u32, ir.Body)] = ir.empty_list()
-    for take slot in take slots {
-        match take slot {
-            ReadyMember(take item) => {
-                let member.Function(id) = item.header.origin else {
-                    return Error("invalid release hook")
-                }
-                ir.map_insert(mut local, id, take item)
-            }
-            CompileMember(id, take body) => ir.push(mut bodies, (id, take body)),
+    let MemberJobs(ready: take ready, bodies: take bodies, ..) = take slots
+    for take item in take ready {
+        let member.Function(id) = item.header.origin else {
+            return Error("invalid release hook")
         }
+        ir.map_insert(mut local, id, take item)
     }
     let Batch(next: Inputs(rows: take rows, ..), ..) = take batch
     Ok((take bodies, ReleasePlan(order: take pending, rows: take rows, hooks: take local)))
