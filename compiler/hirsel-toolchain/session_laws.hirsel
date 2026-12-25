@@ -107,11 +107,14 @@ fn publish_requires_admission_then_signed_depot_records() -> Result[(), ()] wait
     let mut s = start(p, toolchain.Builder)
     assert(next(mut s, p, toolchain.AdmissionProbe, http(204)) == toolchain.Pending(toolchain.Upload, 0))
     assert(next(mut s, p, toolchain.Submit, http(202)) == toolchain.Pending(toolchain.Poll, 0))
-    assert(next(mut s, p, toolchain.StatusRead, http(200)) == toolchain.Pending(toolchain.Reconcile, 0))
+    assert(next(mut s, p, toolchain.StatusRead, http(200))
+        == toolchain.Pending(toolchain.Reconcile(published: true), 0))
     let mut response = repeated(4)
     list.append(mut response, b"built")
     let records = toolchain.Records([toolchain.Receipt(record: builder_record(), parts: [take response], verdict: None)])
-    assert(next(mut s, p, toolchain.ReadDepot, records) == toolchain.Pending(toolchain.Delete, 0))
+    let toolchain.Pending(toolchain.Delete(_), 0) = next(mut s, p, toolchain.ReadDepot, records) else {
+        fail("slot kept after reconciliation")
+    }
     let toolchain.FreshExecuted(proof) = finish(mut s, p) else { fail("missing signed build") }
     assert(proof.signer == BUILDER_KEY && proof.executed == 1)
     Ok(())
@@ -194,8 +197,17 @@ fn lost_upload_recovers_by_status_without_replaying_and_depot_alone_is_cached() 
     let mut wrong = clone(sub)
     wrong.policy.epoch += 1
     let Error(_) = toolchain.resume(p, auth, profile(role), wrong, frame(role), clone(saved)) else { fail("new epoch") }
+    // Either row would let a depot record alone count as fresh, or upload after a second probe.
+    for phase in [toolchain.Reconcile(published: true), toolchain.Probe] {
+        let mut forged = clone(saved)
+        forged.phase = clone(phase)
+        let Error(_) = toolchain.resume(p, auth, profile(role), sub, frame(role), take forged) else {
+            fail("a tester resumed in a builder's phase")
+        }
+    }
     let mut restored = result.unwrap(toolchain.resume(p, auth, profile(role), sub, frame(role), clone(saved)))
-    assert(next(mut restored, p, toolchain.StatusRead, http(503)) == toolchain.Pending(toolchain.Reconcile, 0))
+    assert(next(mut restored, p, toolchain.StatusRead, http(503))
+        == toolchain.Pending(toolchain.Reconcile(published: false), 0))
     let _ = next(mut restored, p, toolchain.ReadDepot, toolchain.Records([receipt()]))
     let toolchain.Cached(proof) = finish(mut restored, p) else { fail("unproven freshness") }
     assert(proof.executed == 0 && proof.cached == 1)
@@ -218,6 +230,30 @@ fn cancellation_requires_confirmation_and_progress_has_a_bound() -> Result[(), (
         if confirmed { assert(result.status == toolchain.Cancelled) }
         else { assert(result.status == toolchain.Unknown) }
     }
+    let role = toolchain.Tester
+    let auth = permit(p, role)
+    let sub = submission(p, role)
+    let keep = scoped fn(row: toolchain.Cursor) -> bool waits { true }
+    // A controller that stops while cancelling asks again, whatever its caller now wants.
+    let mut stopped = start(p, role)
+    let _ = next(mut stopped, p, toolchain.Submit, http(202))
+    let mut row = clone(toolchain.cursor(stopped))
+    row.phase = toolchain.Cancelling
+    let mut again = result.unwrap(toolchain.resume(p, auth, profile(role), sub, frame(role), take row))
+    let toolchain.Complete(ended) = toolchain.advance(mut again, p, auth, sub.policy, frame(role), 10, false, keep,
+        scoped fn(action: toolchain.RunnerAction, row: toolchain.Cursor, data: Bytes) -> (u64, toolchain.Response) waits {
+            assert(action == toolchain.Cancel)
+            (10, http(204))
+        }) else { fail("cancellation forgotten") }
+    assert(ended.status == toolchain.Cancelled)
+    // The journal must not keep an outcome that the controller never reported.
+    let mut late = start(p, role)
+    let _ = next(mut late, p, toolchain.Submit, http(422))
+    let toolchain.Complete(expired) = toolchain.advance(mut late, p, auth, sub.policy, frame(role), 8000, false, keep,
+        scoped fn(action: toolchain.RunnerAction, row: toolchain.Cursor, data: Bytes) -> (u64, toolchain.Response) waits {
+            fail("exchange after the deadline")
+        }) else { fail("missing expiration") }
+    assert(expired.status == toolchain.Unknown && toolchain.cursor(late).phase == toolchain.Closed(toolchain.Unknown))
     let mut s = start(p, toolchain.Tester)
     let _ = next(mut s, p, toolchain.Submit, http(202))
     for _ in 0u64 .. 3 {

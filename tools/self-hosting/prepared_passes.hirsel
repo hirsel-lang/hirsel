@@ -1,0 +1,215 @@
+// Recorded test passes (PROG-4).
+// Pass keys bind per-test semantic inputs (ABI, retained code, source sites, limits,
+// ISA, seed, grants, and observations) and exclude execution timeout and unreached code.
+
+// What every pass of a launch is read and recorded under.
+type PassIdentity {
+    // The digest of the host, the tools and the options.
+    image: String,
+    capture: String,
+    member: String,
+}
+
+type PassEntry =
+// The test's key, with its recorded pass or why it has none.
+    Settled(Inline[u8, 32], Result[evaluator.test_report.TestResult, String])
+    // Why the test has no key.
+    | Missed(String)
+
+type TestStore {
+    cache: self_host.BuildCache,
+    scope: Bytes,
+    // None when no pass of this launch may be read or recorded.
+    identity: Option[PassIdentity],
+    // By name. A selected test that no build has settled yet has none.
+    entries: Map[String, PassEntry],
+    // Whether the whole package that the selected tests come from has checked.
+    whole: bool,
+    // Tests that must run again, because a recorded pass cannot close coverage.
+    covering: List[String],
+    write: bool,
+    rerun: bool,
+}
+
+// What builds of one capture settled.
+type PassIndex: codec {
+    // Whether the whole package, and the package of its documentation examples, has checked.
+    package: bool,
+    examples: bool,
+    // By test name.
+    rows: Map[String, PassRow],
+}
+
+type PassRow: codec = Keyed(Inline[u8, 32]) | Uncacheable
+
+fn pass_scope() -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.v3"))
+}
+
+fn pass_index_scope() -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.index.v3"))
+}
+
+fn pass_index_key(id: PassIdentity) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("\(id.image)/\(id.capture)/\(id.member)"))
+}
+
+fn semantic_pass_key(id: PassIdentity, name: String, digest: Bytes) -> Inline[u8, 32] {
+    std.sha256.hash(string.as_bytes("\(id.image)/\(name)/\(std.hex.encode(digest))"))
+}
+
+// Losing a racing writer's rows, or reading a record that does not decode, only costs a build
+// that relearns them.
+fn read_pass_index(cache: self_host.BuildCache, id: PassIdentity) -> PassIndex waits {
+    let found = self_host.cache_lookup_quiet(cache, pass_index_scope(), pass_index_key(id))
+    if let Ok(Some((body, _))) = view found {
+        // A type of the launcher has a codec only when some path to it names its module.
+        let codec: std.codec.Codec[prepared_run.PassIndex] = std.codec.of()
+        if let Ok(take index) = std.codec.decode(codec, body) {
+            return take index
+        }
+    }
+    PassIndex(package: false, examples: false, rows: map.new())
+}
+
+// Tests of one capture that need different fixtures run as separate requests, so the record
+// is read again to keep what another request settled since.
+fn write_pass_index(store: TestStore, id: PassIdentity, examples: bool) waits {
+    if !store.write {
+        return
+    }
+    let mut index = read_pass_index(store.cache, id)
+    if store.whole {
+        if examples {
+            index.examples = true
+        } else {
+            index.package = true
+        }
+    }
+    for (name, entry) in store.entries {
+        let row = match entry {
+            Settled(key, _) => Keyed(key),
+            Missed(_) => Uncacheable,
+        }
+        map.insert(mut index.rows, clone(name), row)
+    }
+    let codec: std.codec.Codec[PassIndex] = std.codec.of()
+    let mut body: Bytes = []
+    if result.is_ok(std.codec.encode(codec, mut body, index)) {
+        let _ = self_host.cache_store(store.cache, pass_index_scope(), pass_index_key(id), body)
+    }
+}
+
+// Takes up what earlier builds settled for the tests in `names`.
+fn load_passes(mut store: TestStore, names: List[String], examples: bool) waits {
+    let Some(id) = clone(store.identity) else {
+        return
+    }
+    let index = read_pass_index(store.cache, id)
+    store.whole = if examples {
+        index.examples
+    } else {
+        index.package
+    }
+    for name in names {
+        match map.get(index.rows, name) {
+            Some(Keyed(key)) => {
+                map.insert(mut store.entries, clone(name), Settled(key, Error("not_recorded")))
+            },
+            Some(Uncacheable) => {
+                map.insert(mut store.entries, clone(name), Missed("uncacheable"))
+            },
+            None => {},
+        }
+    }
+}
+
+// Replaces the entries with what this build settled, and records them.
+fn settle_passes(mut store: TestStore, take entries: Map[String, PassEntry], examples: bool) waits {
+    let Some(id) = clone(store.identity) else {
+        refuse_passes(mut store)
+        return
+    }
+    let read = replace(mut store.entries, take entries)
+    write_pass_index(store, id, examples)
+    for (name, entry) in read {
+        let Settled(key, Ok(row)) = entry else {
+            continue
+        }
+        // A pass read under another key belongs to other code.
+        if pass_entry_key(store, name) == Some(key) {
+            map.insert(mut store.entries, clone(name), Settled(key, Ok(clone(row))))
+        }
+    }
+}
+
+fn refuse_passes(mut store: TestStore) {
+    store.identity = None
+    store.entries = map.new()
+}
+
+fn pass_entry_key(store: TestStore, name: String) -> Option[Inline[u8, 32]] {
+    match map.get(store.entries, name) {
+        Some(Settled(key, _)) => Some(key),
+        _ => None,
+    }
+}
+
+fn pass_key(store: TestStore, name: String, seed: Option[u64]) -> Option[Bytes] {
+    let key = pass_entry_key(store, name)?
+    let seed_tag = match seed {
+        None => "none",
+        Some(n) => "seed:\(n)",
+    }
+    Some(standalone.sha256_bytes(string.as_bytes("\(std.sha256.hex_of(key))/\(seed_tag)")))
+}
+
+// The recorded pass of an unseeded run, once `answered` has read it.
+fn held_pass(
+    store: TestStore,
+    name: String,
+) -> Option[View[evaluator.test_report.TestResult]] in store {
+    if let Some(Settled(_, Ok(row))) = map.get(store.entries, name) {
+        return Some(view row)
+    }
+    None
+}
+
+// Reads the recorded pass of each test in `names`. Whether every one has a pass.
+fn read_passes(mut store: TestStore, names: List[String], laws: bool) -> bool waits {
+    let mut all = true
+    for name in names {
+        if option.is_some(held_pass(store, name)) {
+            continue
+        }
+        match recorded_pass(store, name, laws) {
+            Some((key, take row)) => {
+                map.insert(mut store.entries, clone(name), Settled(key, Ok(take row)))
+            },
+            None => {
+                all = false
+            },
+        }
+    }
+    all
+}
+
+// A stored failure names no pass to report, so its test needs an image to run.
+fn recorded_pass(
+    store: TestStore,
+    name: String,
+    laws: bool,
+) -> Option[(Inline[u8, 32], evaluator.test_report.TestResult)] waits {
+    if list.contains(store.covering, name) {
+        return None
+    }
+    let settled = pass_entry_key(store, name)?
+    let key = pass_key(store, name, None)?
+    let Ok(Some((body, _))) = self_host.cache_lookup_quiet(store.cache, pass_scope(), key) else {
+        return None
+    }
+    let Ok(Some(take row)) = evaluator.test_report.restore_pass(name, body, laws) else {
+        return None
+    }
+    Some((settled, take row))
+}

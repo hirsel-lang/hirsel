@@ -28,7 +28,15 @@ pub type Ticket: key + codec {
     policy: Policy,
 }
 
-pub type Phase: key + codec = Probe | Upload | Poll | Reconcile | Delete | Closed
+// Delete and Closed carry the outcome. Only a builder's status read proves publication.
+pub type Phase: key + codec =
+    Probe
+    | Upload
+    | Poll
+    | Reconcile(published: bool)
+    | Cancelling
+    | Delete(Status)
+    | Closed(Status)
 pub type Cursor: key + codec {
     isolation: Isolation,
     sequence: u64,
@@ -38,10 +46,7 @@ pub type Cursor: key + codec {
     last_ms: u64,
     reads: u64,
     completed: u64,
-    cancelling: bool,
-    published: bool,
     version: u64,
-    result: Option[Status],
 }
 
 pub opaque type Session { cursor: Cursor, execution: String, frame_digest: String, checker: String, authority: Authority }
@@ -173,8 +178,16 @@ pub fn begin(
     let phase: Phase = if ticket.role == Builder { Probe } else { Upload }
     Ok(Session(execution: identity(plan), frame_digest: clone(sub.frame_digest), checker: clone(sub.checker),
         authority: clone(authority), cursor: Cursor(isolation: clone(isolation), sequence: sequence, ticket: take ticket,
-        phase: phase, deadline_ms: now + isolation.custody_ms, last_ms: now, reads: 0, completed: 0, cancelling: false,
-        published: false, version: 0, result: None)))
+        phase: take phase, deadline_ms: now + isolation.custody_ms, last_ms: now, reads: 0, completed: 0, version: 0)))
+}
+
+// Only builders are probed, and only they publish a partition.
+fn resumable(phase: Phase, role: Role) -> bool {
+    match phase {
+        Probe | Reconcile(published: true) => role == Builder,
+        Upload | Poll | Reconcile(published: false) | Cancelling | Delete(_) => true,
+        Closed(_) => false,
+    }
 }
 
 // Only a trusted, current journal row can resume an attempt. The durable
@@ -183,7 +196,7 @@ pub fn resume(
     plan: Plan, authority: Authority, isolation: Isolation, sub: Submission, frame: Bytes, take saved: Cursor,
 ) -> Result[Session, String] {
     let ticket = bind_ticket(plan, authority, isolation, saved.sequence, sub, frame)?
-    if ticket != saved.ticket || saved.isolation != isolation || saved.phase == Closed
+    if ticket != saved.ticket || saved.isolation != isolation || !resumable(saved.phase, ticket.role)
         || saved.version == 0 || saved.version > 20000 || saved.completed > list.len(ticket.expected) || saved.reads > isolation.progress_reads {
         return Error("wrong or closed attempt")
     }
@@ -235,89 +248,55 @@ fn terminal(
     consume(plan, authority, ticket, records, passed, left)
 }
 
-fn done(mut c: Cursor, take status: Status) {
-    c.phase = Delete
-    c.result = Some(take status)
-}
-
 fn receive(
     plan: Plan, authority: Authority, checker: String, mut c: Cursor, action: RunnerAction, reply: Response, sent: u64,
-) {
-    if action == ReleaseSlot {
-        c.phase = Closed
-        return
-    }
-    if action == ReadDepot {
-        if let Records(records) = reply {
-            if list.is_empty(records) {
-                done(mut c, Unknown)
-                return
-            }
-            let count = if c.published { 1u64 } else { 0u64 }
-            let Prepare(req) = view plan.inputs.action else {
-                done(mut c, Refused("missing request"))
-                return
-            }
-            let status = consume(plan, authority, c.ticket, records, count, req.limits.result_bytes)
-            done(mut c, take status)
-        } else { done(mut c, Unknown) }
-        return
-    }
-    if action == Cancel {
-        if let Http(status: 204, ..) = reply { done(mut c, Cancelled) }
-        else { done(mut c, Unknown) }
-        c.phase = Closed
-        return
-    }
-    if action == AdmissionProbe {
-        if let Http(status: status, ..) = reply {
-            if evaluator.remote_build_plan.admitted(status) {
-                c.phase = Upload
-                return
-            }
-        }
-        done(mut c, Refused("runner admission refused"))
-        c.phase = Closed
-        return
+) -> Phase {
+    match c.phase {
+        Probe => {
+            if let Http(status: status, ..) = reply && evaluator.remote_build_plan.admitted(status) { return Upload }
+            return Closed(Refused("runner admission refused"))
+        },
+        Reconcile(published: published) => {
+            let Records(records) = reply else { return Delete(Unknown) }
+            if list.is_empty(records) { return Delete(Unknown) }
+            let Prepare(req) = view plan.inputs.action else { return Delete(Refused("missing request")) }
+            let count = if published { 1u64 } else { 0u64 }
+            return Delete(consume(plan, authority, c.ticket, records, count, req.limits.result_bytes))
+        },
+        Cancelling => {
+            if let Http(status: 204, ..) = reply { return Closed(Cancelled) }
+            return Closed(Unknown)
+        },
+        Delete(status) => return Closed(clone(status)),
+        Upload | Poll | Closed(_) => {},
     }
     if let Finished(report, records) = reply {
-        if action != StatusRead || c.ticket.role != Tester { done(mut c, Refused("unexpected terminal")) }
-        else {
-            let status = terminal(plan, authority, c.ticket, checker, report, records)
-            done(mut c, take status)
-        }
-        return
+        if action != StatusRead || c.ticket.role != Tester { return Delete(Refused("unexpected terminal")) }
+        return Delete(terminal(plan, authority, c.ticket, checker, report, records))
     }
     let Http(status: status, remaining_ms: remaining, completed: count) = reply else {
-        if action == StatusRead { c.phase = Reconcile }
-        return
+        return if action == StatusRead { Reconcile(published: false) } else { Poll }
     }
     if status == 202 {
         if action == Submit && !evaluator.remote_build_plan.accepted(status, option.is_some(remaining)) {
-            done(mut c, Refused("missing custody"))
-            return
+            return Delete(Refused("missing custody"))
         }
         if let Some(ms) = remaining {
             if ms < c.deadline_ms - sent { c.deadline_ms = sent + ms }
         }
-        if count < c.completed || count > list.len(c.ticket.expected) { done(mut c, Refused("invalid progress")) }
-        else { c.completed = count }
-    } else if status == 200 && action == StatusRead && c.ticket.role == Builder {
-        c.published = true
-        c.phase = Reconcile
-    } else if status == 404 || status == 503 || status == 409 {
-        c.phase = Reconcile
-    } else if status == 422 {
-        done(mut c, Failed("runner rejected or failed the attempt"))
-    } else { done(mut c, Refused("unexpected runner reply")) }
+        if count < c.completed || count > list.len(c.ticket.expected) { return Delete(Refused("invalid progress")) }
+        c.completed = count
+        return Poll
+    }
+    if status == 200 && action == StatusRead && c.ticket.role == Builder { return Reconcile(published: true) }
+    if status == 404 || status == 503 || status == 409 { return Reconcile(published: false) }
+    if status == 422 { return Delete(Failed("runner rejected or failed the attempt")) }
+    Delete(Refused("unexpected runner reply"))
 }
 
 fn next_action(mut c: Cursor, cancel: bool) -> RunnerAction {
-    if c.phase == Delete { return ReleaseSlot }
-    if cancel || c.cancelling {
-        c.cancelling = true
-        return Cancel
-    }
+    if let Delete(_) = c.phase { return ReleaseSlot }
+    if cancel { c.phase = Cancelling }
     match c.phase {
         Probe => AdmissionProbe,
         Upload => {
@@ -329,15 +308,17 @@ fn next_action(mut c: Cursor, cancel: bool) -> RunnerAction {
             c.reads += 1
             StatusRead
         },
-        Reconcile => ReadDepot,
-        _ => fail("closed session"),
+        Reconcile(..) => ReadDepot,
+        Cancelling => Cancel,
+        Delete(_) => ReleaseSlot,
+        Closed(_) => fail("closed session"),
     }
 }
 
 fn checkpoint(mut c: Cursor, save: scoped fn(Cursor) -> bool waits) -> bool waits {
     c.version += 1
     if save(c) { return true }
-    c.phase = Closed
+    c.phase = Closed(Unknown)
     false
 }
 
@@ -349,44 +330,41 @@ pub fn advance(
     save: scoped fn(Cursor) -> bool waits,
     exchange: scoped fn(RunnerAction, Cursor, Bytes) -> (u64, Response) waits,
 ) -> Progress waits {
-    if session.cursor.phase == Closed || session.execution != plan.digest || session.authority != authority
+    let closed = if let Closed(_) = session.cursor.phase { true } else { false }
+    if closed || session.execution != plan.digest || session.authority != authority
         || session.cursor.ticket.policy != policy {
         return Complete(outcome(plan, Refused("closed or changed session")))
     }
     if now < session.cursor.last_ms || now >= session.cursor.deadline_ms {
-        session.cursor.phase = Closed
+        session.cursor.phase = Closed(Unknown)
         let _ = checkpoint(mut session.cursor, save)
         return Complete(outcome(plan, Unknown))
     }
     session.cursor.last_ms = now
     if cancel && (session.cursor.phase == Probe || session.cursor.phase == Upload) {
-        done(mut session.cursor, Cancelled)
-        session.cursor.phase = Closed
+        session.cursor.phase = Closed(Cancelled)
     } else {
         if session.cursor.phase == Poll && session.cursor.reads >= session.cursor.isolation.progress_reads {
-            session.cursor.phase = Reconcile
+            session.cursor.phase = Reconcile(published: false)
         }
         let action = next_action(mut session.cursor, cancel)
         if action == Submit && std.sha256.hex(frame) != session.frame_digest {
-            done(mut session.cursor, Refused("changed frame"))
-            session.cursor.phase = Closed
+            session.cursor.phase = Closed(Refused("changed frame"))
         } else {
             if !checkpoint(mut session.cursor, save) { return Complete(outcome(plan, Unknown)) }
             let (at, response) = if action == Submit { exchange(action, session.cursor, frame) }
                 else { exchange(action, session.cursor, []) }
-            if at < now || at >= session.cursor.deadline_ms {
-                session.cursor.phase = Closed
-                session.cursor.result = Some(Unknown)
-            } else {
+            let next = if at < now || at >= session.cursor.deadline_ms { Closed(Unknown) } else {
                 session.cursor.last_ms = at
                 receive(plan, authority, session.checker, mut session.cursor, action, response, now)
             }
+            session.cursor.phase = take next
         }
     }
     if !checkpoint(mut session.cursor, save) { return Complete(outcome(plan, Unknown)) }
-    if session.cursor.phase == Closed {
-        if let Some(status) = view session.cursor.result { return Complete(outcome(plan, clone(status))) }
-        return Complete(outcome(plan, Unknown))
+    match session.cursor.phase {
+        Closed(status) => Complete(outcome(plan, clone(status))),
+        Probe | Upload | Poll | Reconcile(..) | Cancelling | Delete(_) =>
+            Pending(clone(session.cursor.phase), session.cursor.completed),
     }
-    Pending(session.cursor.phase, session.cursor.completed)
 }

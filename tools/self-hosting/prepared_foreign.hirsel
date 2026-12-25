@@ -856,32 +856,6 @@ pub fn artifact_key(
     Ok(standalone.sha256_bytes(key))
 }
 
-// Recorded test passes (PROG-4).
-// Pass keys bind per-test semantic inputs (ABI, retained code, source sites, limits,
-// ISA, seed, grants, and observations) and exclude execution timeout and unreached code.
-
-type TestStore {
-    cache: self_host.BuildCache,
-    scope: Bytes,
-    image: String,
-    capture: String,
-    member: String,
-    passes: Map[String, Bytes],
-    // What builds of this capture settled, by test name hash: its key, or empty for none.
-    index: Map[Bytes, Bytes],
-    // Why a test has no recorded pass, by name, once this build knows.
-    missed: Map[String, String],
-    // Whether `index` covers every selected test.
-    indexed: bool,
-    // Each selected test's restored pass, in selection order. A None row still has to run.
-    restored: List[Option[evaluator.test_report.TestResult]],
-    // Tests that must run again, because a recorded pass cannot close coverage.
-    covering: List[String],
-    write: bool,
-    rerun: bool,
-    eligible: bool,
-}
-
 // The user cache's store of recorded test passes and failure history.
 pub const DEFAULT_TEST_STORE: String = "test-passes"
 
@@ -936,27 +910,13 @@ fn test_store(
     Ok(Some(TestStore(
         cache: take cache,
         scope: take scope,
-        image: "",
-        capture: "",
-        member: "",
-        passes: map.new(),
-        index: map.new(),
-        missed: map.new(),
-        indexed: false,
-        restored: [],
+        identity: None,
+        entries: map.new(),
+        whole: false,
         covering: clone(opts.covering),
         write: write,
         rerun: opts.rerun || opts.failed,
-        eligible: false,
     )))
-}
-
-fn pass_scope() -> Bytes {
-    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.v3"))
-}
-
-fn pass_index_scope() -> Bytes {
-    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.index.v2"))
 }
 
 // The features in `selects` that the first processor of a `/proc/cpuinfo` text lists. None
@@ -1047,93 +1007,6 @@ fn pass_base_identity(
     ]))
 }
 
-fn pass_index_key(store: TestStore) -> Bytes {
-    standalone.sha256_bytes(string.as_bytes("\(store.image)/\(store.capture)/\(store.member)"))
-}
-
-fn pass_index_row(name: String) -> Bytes {
-    standalone.sha256_bytes(string.as_bytes(name))
-}
-
-// The row a run without a selector adds once the whole package, or the package of its
-// documentation examples, has checked. No test has either name.
-fn whole_row(doc: bool) -> Bytes {
-    pass_index_row(
-        if doc {
-            "doc"
-        } else {
-            ""
-        },
-    )
-}
-
-fn semantic_pass_key(store: TestStore, name: String, digest: Bytes) -> Bytes {
-    standalone.sha256_bytes(string.as_bytes("\(store.image)/\(name)/\(hex_lower(digest))"))
-}
-
-// One record holds a 32-byte name hash and a 32-byte key per test, zero for a test that has
-// none. Losing a racing writer's rows, or reading a record of another shape, only costs a
-// build that relearns them.
-fn read_pass_index(store: TestStore) -> Map[Bytes, Bytes] waits {
-    let mut rows: Map[Bytes, Bytes] = map.new()
-    let Ok(
-        Some((body, _)),
-    ) = self_host.cache_lookup_quiet(store.cache, pass_index_scope(), pass_index_key(store)) else {
-        return take rows
-    }
-    if list.len(body) % 64 != 0 {
-        return take rows
-    }
-    let mut at = 0u64
-    while at < list.len(body) {
-        let mut key = clone(list.slice(body, at + 32, at + 64))
-        if list.all(
-            key,
-            fn(b) {
-                b == 0
-            },
-        ) {
-            key = []
-        }
-        map.insert(mut rows, clone(list.slice(body, at, at + 32)), take key)
-        at += 64
-    }
-    take rows
-}
-
-// Tests of one capture that need different fixtures run as separate requests, so the record
-// is read again to keep what another request settled since.
-fn write_pass_index(store: TestStore) waits {
-    if !store.write {
-        return
-    }
-    let mut rows = read_pass_index(store)
-    for (row, key) in store.index {
-        map.insert(mut rows, clone(row), clone(key))
-    }
-    let mut body: Bytes = list.with_capacity(map.len(rows) * 64)
-    for (row, key) in rows {
-        list.append(mut body, row)
-        if list.is_empty(key) {
-            list.append(mut body, list.filled(32, 0u8))
-        } else {
-            list.append(mut body, key)
-        }
-    }
-    let _ = self_host.cache_store(store.cache, pass_index_scope(), pass_index_key(store), body)
-}
-
-fn pass_key(store: TestStore, name: String, seed: Option[u64]) -> Option[Bytes] {
-    let Some(semantic) = map.get(store.passes, name) else {
-        return None
-    }
-    let seed_tag = match seed {
-        None => "none",
-        Some(n) => "seed:\(n)",
-    }
-    Some(standalone.sha256_bytes(string.as_bytes("\(hex_lower(semantic))/\(seed_tag)")))
-}
-
 fn prepare_test_store(
     launcher: Launcher,
     request: Request,
@@ -1143,39 +1016,36 @@ fn prepare_test_store(
     let Some(image) = pass_base_identity(launcher, request, opts) else {
         return
     }
-    found.image = clone(image)
-    found.capture = hex_lower(request.capture.digest)
-    found.member = clone(request.member)
-    found.passes = map.new()
-    let Tests(names, _, _) = view request.invocation else {
-        return
-    }
-    let mut indexed = true
-    if !replayable(found, request) && !found.write {
-        return
-    }
-    found.index = read_pass_index(found)
-    for name in names {
-        match map.get(found.index, pass_index_row(name)) {
-            Some(key) => {
-                if !list.is_empty(key) {
-                    map.insert(mut found.passes, clone(name), clone(key))
-                }
-            },
-            None => {
-                indexed = false
-            },
+    found
+        .identity = Some(PassIdentity(
+        image: take image,
+        capture: hex_lower(request.capture.digest),
+        member: clone(request.member),
+    ))
+    if let Tests(names, _, _) = view request.invocation {
+        if replayable(found, request) || found.write {
+            load_passes(mut found, names, opts.doc)
         }
     }
-    found.indexed = indexed
 }
 
 // A kept image carries no pass keys. A run that records passes builds once to learn them.
-fn keys_settled(store: Option[TestStore]) -> bool {
-    match view store {
-        Some(found) => found.indexed || !found.write,
-        None => true,
+fn keys_settled(store: Option[TestStore], request: Request) -> bool {
+    let Some(found) = view store else {
+        return true
     }
+    let Tests(names, _, _) = view request.invocation else {
+        return true
+    }
+    if !found.write || option.is_none(found.identity) {
+        return true
+    }
+    for name in names {
+        if !map.contains(found.entries, name) {
+            return false
+        }
+    }
+    true
 }
 
 // The inputs of every pass of a launch, as a miss names the first that changed.
@@ -1208,11 +1078,16 @@ fn pass_inputs(
 
 // Names what changed since each test of this package was last judged, never its value. One record
 // per package holds a row per test: the starts of its name's hash, of each input and of its digest.
-fn note_moved(mut store: TestStore, inputs: List[Bytes], digests: Map[String, Bytes]) waits {
+fn note_moved(
+    store: TestStore,
+    member: String,
+    inputs: List[Bytes],
+    digests: Map[String, Bytes],
+) -> Map[String, String] waits {
     let short = 8u64
     let row_size = short * (list.len(inputs) + 2)
     let parts = ["compiler", "target", "grants", "options", "sources"]
-    let key = standalone.sha256_bytes(string.as_bytes("\(hex_lower(store.scope))/\(store.member)"))
+    let key = standalone.sha256_bytes(string.as_bytes("\(hex_lower(store.scope))/\(member)"))
     let scope = standalone.sha256_bytes(b"hirsel.test.pass.inputs.v1")
     let mut rows: Map[Bytes, Bytes] = map.new()
     if let Ok(Some((body, _))) = self_host.cache_lookup_quiet(store.cache, scope, key) {
@@ -1228,6 +1103,7 @@ fn note_moved(mut store: TestStore, inputs: List[Bytes], digests: Map[String, By
             }
         }
     }
+    let mut whys: Map[String, String] = map.new()
     let mut moved = false
     for (name, digest) in digests {
         let mut row: Bytes = []
@@ -1235,7 +1111,7 @@ fn note_moved(mut store: TestStore, inputs: List[Bytes], digests: Map[String, By
             list.append(mut row, list.slice(input, 0, short))
         }
         list.append(mut row, list.slice(digest, 0, short))
-        let id = clone(list.slice(pass_index_row(name), 0, short))
+        let id = clone(list.slice(standalone.sha256_bytes(string.as_bytes(name)), 0, short))
         let mut why: String = "first_run"
         if let Some(last) = map.get(rows, id) {
             why = "not_recorded"
@@ -1247,14 +1123,14 @@ fn note_moved(mut store: TestStore, inputs: List[Bytes], digests: Map[String, By
                 }
             }
         }
-        map.insert(mut store.missed, clone(name), clone(why))
+        map.insert(mut whys, clone(name), clone(why))
         if why != "not_recorded" {
             moved = true
             map.insert(mut rows, take id, take row)
         }
     }
     if !moved || !store.write {
-        return
+        return take whys
     }
     let mut body: Bytes = list.with_capacity(map.len(rows) * row_size)
     for (id, row) in rows {
@@ -1262,6 +1138,27 @@ fn note_moved(mut store: TestStore, inputs: List[Bytes], digests: Map[String, By
         list.append(mut body, row)
     }
     let _ = self_host.cache_store(store.cache, scope, key, body)
+    take whys
+}
+
+// Whether a launch may answer from recorded passes and record its own. `pure` covers its grants
+// and foreign code.
+fn launch_admits(
+    request: Request,
+    pure: bool,
+    streams: u32,
+    fixtures: List[HeldFixture],
+    rights: Bytes,
+) -> bool {
+    let Tests(_, _, opts) = view request.invocation else {
+        return false
+    }
+    opts.runs == evaluator.remote_test_client_plan.Once
+        && opts.try_sends == None
+        && pure
+        && check.binds_only_tasks(streams)
+        && list.is_empty(fixtures)
+        && list.is_empty(rights)
 }
 
 fn bind_test_pass_keys(
@@ -1273,7 +1170,6 @@ fn bind_test_pass_keys(
     effective_streams: u32,
     fixtures: List[HeldFixture],
     rights: Bytes,
-    foreign: Option[standalone.ForeignImage],
     mut store: Option[TestStore],
 ) -> bool waits {
     let Some(mut found) = replace(mut store, None) else {
@@ -1283,52 +1179,40 @@ fn bind_test_pass_keys(
         store = Some(take found)
         return false
     }
-    let reusable = opts.runs == evaluator.remote_test_client_plan.Once && opts.try_sends == None
-    // Without a base identity no pass can be read or recorded.
-    let eligible = reusable
-        && !string.is_empty(found.image)
-        && pure
-        && check.binds_only_tasks(effective_streams)
-        && list.is_empty(fixtures)
-        && list.is_empty(rights)
-        && option.is_none(foreign)
-    if opts.run_coverage {
-        map.insert(mut found.index, whole_row(opts.doc), list.filled(32, 1u8))
+    let Some(id) = clone(found.identity) else {
+        store = Some(take found)
+        return false
     }
-    let known = replace(mut found.passes, map.new())
-    let mut kept = replace(mut found.restored, [])
-    found.eligible = eligible
-    if !eligible {
+    // This launch's check covered the whole package, whether or not its passes can be kept.
+    found.whole = found.whole || opts.run_coverage
+    let mut entries: Map[String, PassEntry] = map.new()
+    if !launch_admits(request, pure, effective_streams, fixtures, rights) {
         for name in names {
-            map.insert(mut found.index, pass_index_row(name), [])
+            map.insert(mut entries, clone(name), Missed("uncacheable"))
         }
-        write_pass_index(found)
+        settle_passes(mut found, take entries, opts.doc)
+        refuse_passes(mut found)
         store = Some(take found)
         return false
     }
     let mut refused: Map[String, String] = map.new()
     let digests = check.test_pass_digests(m, checked, names, mut refused)
-    for (name, why) in refused {
-        map.insert(mut found.missed, clone(name), "refused: \(why)")
-    }
-    note_moved(mut found, pass_inputs(launcher, request, opts), digests)
+    let whys = note_moved(found, id.member, pass_inputs(launcher, request, opts), digests)
     for name in names {
-        if let Some(digest) = map.get(digests, name) {
-            let key = semantic_pass_key(found, name, digest)
-            map.insert(mut found.index, pass_index_row(name), clone(key))
-            map.insert(mut found.passes, clone(name), take key)
+        let entry = if let Some(digest) = map.get(digests, name) {
+            let why = match map.get(whys, name) {
+                Some(why) => clone(why),
+                None => "not_recorded",
+            }
+            Settled(semantic_pass_key(id, name, digest), Error(take why))
+        } else if let Some(why) = map.get(refused, name) {
+            Missed("refused: \(why)")
         } else {
-            map.insert(mut found.index, pass_index_row(name), [])
+            Missed("uncacheable")
         }
+        map.insert(mut entries, clone(name), take entry)
     }
-    write_pass_index(found)
-    // A row read under another key belongs to other code.
-    for i in 0u64 .. list.len(kept) {
-        if map.get(known, names[i]) != map.get(found.passes, names[i]) {
-            let _ = list.set(mut kept, i, None)
-        }
-    }
-    found.restored = take kept
+    settle_passes(mut found, take entries, opts.doc)
     let all_cached = answered(mut found, request)
     store = Some(take found)
     all_cached
@@ -1340,46 +1224,11 @@ fn answered(mut store: TestStore, request: Request) -> bool waits {
     let Tests(names, _, opts) = view request.invocation else {
         return false
     }
-    if !answerable(store, request) {
-        return false
-    }
-    let mut rows = replace(mut store.restored, [])
-    let mut all = true
-    for i in 0u64 .. list.len(names) {
-        if i == list.len(rows) {
-            list.push(mut rows, None)
-        }
-        if option.is_none(view rows[i]) {
-            let found = recorded_pass(store, names[i], opts.inputs.laws)
-            all = all && option.is_some(view found)
-            let _ = list.set(mut rows, i, take found)
-        }
-    }
-    store.restored = take rows
-    all
+    answerable(store, request) && read_passes(mut store, names, opts.inputs.laws)
 }
 
-// A stored failure names no pass to report, so its test needs an image to run.
-fn recorded_pass(
-    store: TestStore,
-    name: String,
-    laws: bool,
-) -> Option[evaluator.test_report.TestResult] waits {
-    if list.contains(store.covering, name) {
-        return None
-    }
-    let key = pass_key(store, name, None)?
-    let Ok(Some((body, _))) = self_host.cache_lookup_quiet(store.cache, pass_scope(), key) else {
-        return None
-    }
-    let Ok(take row) = evaluator.test_report.restore_pass(name, body, laws) else {
-        return None
-    }
-    take row
-}
-
-// The selected tests that still have to run, when only some do. The others' passes are held in
-// `restored`, so nothing asks the image for them.
+// The selected tests that still have to run, when only some do. The store holds the
+// others' passes, so nothing asks the image for them.
 fn unanswered(store: Option[TestStore], request: Request) -> Option[List[String]] {
     let Some(found) = view store else {
         return None
@@ -1387,15 +1236,13 @@ fn unanswered(store: Option[TestStore], request: Request) -> Option[List[String]
     let Tests(names, _, opts) = view request.invocation else {
         return None
     }
-    if !answerable(found, request)
-        || option.is_some(opts.controls.corpus)
-        || list.len(found.restored) != list.len(names) {
+    if !answerable(found, request) || option.is_some(opts.controls.corpus) {
         return None
     }
     let mut out: List[String] = []
-    for i in 0u64 .. list.len(names) {
-        if option.is_none(view found.restored[i]) {
-            list.push(mut out, clone(names[i]))
+    for name in names {
+        if option.is_none(held_pass(found, name)) {
+            list.push(mut out, clone(name))
         }
     }
     if list.is_empty(out) || list.len(out) == list.len(names) {
@@ -1419,8 +1266,7 @@ fn answerable(store: TestStore, request: Request) -> bool {
     let Tests(_, _, opts) = view request.invocation else {
         return false
     }
-    replayable(store, request)
-        && (!opts.run_coverage || option.is_some(map.get(store.index, whole_row(opts.doc))))
+    replayable(store, request) && (store.whole || !opts.run_coverage)
 }
 
 // Whether recorded passes could stand for the whole request.
@@ -1429,6 +1275,7 @@ fn replayable(store: TestStore, request: Request) -> bool {
         return false
     }
     if store.rerun
+        || option.is_none(store.identity)
         || request.include_cases
         || list.is_empty(names)
         || !list.is_empty(fx_names)
@@ -1445,16 +1292,15 @@ fn replayable(store: TestStore, request: Request) -> bool {
 
 fn cached_pass(
     store: TestStore,
-    idx: u64,
     name: String,
     laws: bool,
     seed: Option[u64],
 ) -> Result[Option[evaluator.test_report.TestResult], ExecError] waits {
-    if !store.eligible || store.rerun || list.contains(store.covering, name) {
+    if store.rerun || list.contains(store.covering, name) {
         return Ok(None)
     }
-    if seed == None && idx < list.len(store.restored) {
-        if let Some(row) = view store.restored[idx] && row.name == name {
+    if option.is_none(seed) {
+        if let Some(row) = held_pass(store, name) {
             tally(store.cache.workspace, clone(store.cache.cache_rel), b"h")
             return Ok(Some(clone(row)))
         }
@@ -1481,7 +1327,7 @@ fn remember_passes(
         if row.cause == Some("not_run") || row.cause == Some("timeout") {
             continue
         }
-        if store.eligible && !row.cached {
+        if !row.cached {
             let Some(key) = pass_key(store, row.name, seed) else {
                 continue
             }
@@ -1498,7 +1344,10 @@ fn claim_flight(store: TestStore, request: Request) -> Option[HostFile] waits {
     let Tests(names, _, _) = view request.invocation else {
         return None
     }
-    let mut label = "\(store.image)/\(store.capture)"
+    let Some(id) = view store.identity else {
+        return None
+    }
+    let mut label = "\(id.image)/\(id.capture)"
     for name in names {
         label = "\(label)/\(name)"
     }

@@ -42,3 +42,6 @@ stands in for the checker, the native writer and the launcher. Two builds are
 stopped before each write, with and without a power cut, every saved file is
 damaged in turn, four builds share a cache too small for them, two test programs
 of one package are saved at once, and one build asks for what another is saving. Each answer must be the bytes a build makes or nothing.
+
+It also runs the store of recorded test passes: what a later run reads of earlier
+ones, and that a host whose processor is unknown leaves nothing.
