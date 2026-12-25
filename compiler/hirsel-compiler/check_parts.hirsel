@@ -13,22 +13,170 @@ fn field_record(m: source.syntax.Module, unit: u32, ty: source.syntax.TypeId) ->
     None
 }
 
+fn type_expr_args(m: source.syntax.Module, id: source.syntax.TypeId) -> source.syntax.Range {
+    match source.syntax.type_expr_of(m, id) {
+        Named(args: a, ..) | Qualified(args: a, ..) => a,
+        _ => source.syntax.Range(start: 0, len: 0),
+    }
+}
+
+fn usable_resolved_ty(c: Ctx, ty: u32) -> u32 {
+    let i: u64 = int.widen(ty)
+    if i >= list.len(c.tys) {
+        return types.NO_TYPE
+    }
+    match c.tys[i] {
+        types.RecordOf(_) => ty,
+        types.Applied(..) | types.Formal(..) => types.NO_TYPE,
+        types.Fixed => {
+            if ty == types.NO_TYPE
+                || ty == types.NEVER
+                || ty == types.EXIT
+                || ty == types.CAPACITY {
+                types.NO_TYPE
+            } else {
+                ty
+            }
+        }
+        _ => ty,
+    }
+}
+
+fn resolved_record(
+    m: source.syntax.Module,
+    c: Ctx,
+    unit: u32,
+    written: source.syntax.TypeId,
+    ty: u32,
+) -> Option[u32] {
+    let resolved = usable_resolved_ty(c, ty)
+    if resolved == types.NO_TYPE {
+        return field_record(m, unit, written)
+    }
+    match c.tys[int.widen(resolved)] {
+        types.RecordOf(r) => Some(r),
+        _ => None,
+    }
+}
+
+fn put_borrow_contract_bytes(mut buf: Bytes, contract: source.borrow_contract.BorrowContract) {
+    put_u64(mut buf, list.len(contract.params))
+    for a in contract.params {
+        put_u64(mut buf, list.len(a.reads))
+        for p in a.reads {
+            put_u64(mut buf, list.len(p))
+            for step in p {
+                put_u32(mut buf, step)
+            }
+        }
+        put_u64(mut buf, list.len(a.writes))
+        for p in a.writes {
+            put_u64(mut buf, list.len(p))
+            for step in p {
+                put_u32(mut buf, step)
+            }
+        }
+    }
+    put_u64(mut buf, list.len(contract.results))
+    for origin in contract.results {
+        put_u32(mut buf, origin.param)
+        put_u64(mut buf, list.len(origin.path))
+        for step in origin.path {
+            put_u32(mut buf, step)
+        }
+    }
+    put_u8(
+        mut buf,
+        if contract.source_result {
+            1u8
+        } else {
+            0u8
+        },
+    )
+}
+
+fn borrow_contract_digest_into(
+    contract: source.borrow_contract.BorrowContract,
+    mut buf: Bytes,
+) -> Digest {
+    ir.clear(mut buf)
+    put_borrow_contract_bytes(mut buf, contract)
+    digest_bytes(buf)
+}
+
+pub fn borrow_contract_digest(contract: source.borrow_contract.BorrowContract) -> Digest {
+    let mut buf: Bytes = []
+    borrow_contract_digest_into(contract, mut buf)
+}
+
+fn compute_private_layout_into(m: source.syntax.Module, c: Ctx, r: u32, mut buf: Bytes) -> Digest {
+    ir.clear(mut buf)
+    let row = m.records[int.widen(r)]
+    for j in low(row.fields) .. high(row.fields) {
+        put_tok(mut buf, m, m.fields[j].name)
+        hash_type_expr(mut buf, m, m.fields[j].ty)
+    }
+    for j in low(row.parts) .. high(row.parts) {
+        put_tok(mut buf, m, m.record_parts[j].name)
+        if j >= list.len(c.record_parts) {
+            continue
+        }
+        let paths = view c.record_parts[j]
+        put_u64(mut buf, list.len(paths))
+        for path in paths {
+            put_u64(mut buf, list.len(path))
+            for step in path {
+                put_u32(mut buf, step)
+            }
+        }
+    }
+    digest_bytes(buf)
+}
+
+fn fill_layout_hashes(m: source.syntax.Module, mut c: Ctx) {
+    let start = list.len(c.layout_hashes)
+    let total = list.len(m.records)
+    if start >= total {
+        return
+    }
+    let mut buf: Bytes = list.with_capacity(256)
+    for r in start .. total {
+        let d = compute_private_layout_into(m, c, ir.narrow(r), mut buf)
+        list.push(mut c.layout_hashes, d)
+    }
+}
+
 type BorrowNames {
-    fields: List[Map[Bytes, u32]],
-    parts: List[Map[Bytes, u64]],
+    resolved: bool,
+    field_map_at: List[u32],
+    field_maps: List[Map[Bytes, u32]],
+    part_map_at: List[u32],
+    part_maps: List[Map[Bytes, u64]],
     paths: List[List[source.borrow_contract.FieldPath]],
     expanding: List[bool],
 }
 
 fn no_borrow_names() -> BorrowNames {
-    BorrowNames(fields: [], parts: [], paths: [], expanding: [])
+    BorrowNames(
+        resolved: false,
+        field_map_at: [],
+        field_maps: [],
+        part_map_at: [],
+        part_maps: [],
+        paths: [],
+        expanding: [],
+    )
 }
 
 fn field_number(m: source.syntax.Module, names: BorrowNames, record: u32, n: u32) -> Option[u32] {
-    if int.widen(record) < list.len(names.fields) {
-        return ir.map_get(names.fields[int.widen(record)], source.syntax.spelling(m, n))
+    let idx: u64 = int.widen(record)
+    if idx < list.len(names.field_map_at) {
+        let at = names.field_map_at[idx]
+        if at != NONE {
+            return ir.map_get(names.field_maps[int.widen(at)], source.syntax.spelling(m, n))
+        }
     }
-    let r = m.records[int.widen(record)]
+    let r = m.records[idx]
     for k in low(r.fields) .. high(r.fields) {
         if same_name(m, m.fields[k].name, n) {
             return Some(ir.narrow(k - low(r.fields)))
@@ -69,10 +217,17 @@ fn part_collision(
 }
 
 fn part_row(m: source.syntax.Module, names: BorrowNames, record: u32, n: u32) -> Option[u64] {
-    if int.widen(record) < list.len(names.parts) {
-        return ir.map_get(names.parts[int.widen(record)], source.syntax.spelling(m, n))
+    let idx: u64 = int.widen(record)
+    let r = m.records[idx]
+    if r.parts.len == 0 {
+        return None
     }
-    let r = m.records[int.widen(record)]
+    if idx < list.len(names.part_map_at) {
+        let at = names.part_map_at[idx]
+        if at != NONE {
+            return ir.map_get(names.part_maps[int.widen(at)], source.syntax.spelling(m, n))
+        }
+    }
     for i in low(r.parts) .. high(r.parts) {
         if same_name(m, m.record_parts[i].name, n) {
             return Some(i)
@@ -181,37 +336,52 @@ fn resolve_parts(
     names_count: u64,
     mut names: BorrowNames,
 ) -> Result[(), Refusal] {
+    names.resolved = true
     for _ in m.record_parts {
         list.push(mut names.paths, [])
         list.push(mut names.expanding, false)
     }
     for k in 0u64 .. names_count {
         let r = m.records[k]
-        let mut fields: Map[Bytes, u32] = map.new()
-        for i in low(r.fields) .. high(r.fields) {
-            let name = source.syntax.spelling(m, m.fields[i].name)
-            if !map.contains(fields, name) {
-                map.insert(mut fields, clone(name), ir.narrow(i - low(r.fields)))
+        if r.fields.len > 12 {
+            let mut fields: Map[Bytes, u32] = map.new()
+            for i in low(r.fields) .. high(r.fields) {
+                let name = source.syntax.spelling(m, m.fields[i].name)
+                if !map.contains(fields, name) {
+                    map.insert(mut fields, clone(name), ir.narrow(i - low(r.fields)))
+                }
             }
+            list.push(mut names.field_map_at, ir.narrow(list.len(names.field_maps)))
+            list.push(mut names.field_maps, take fields)
+        } else {
+            list.push(mut names.field_map_at, NONE)
         }
-        let mut parts: Map[Bytes, u64] = map.new()
-        for i in low(r.parts) .. high(r.parts) {
-            let name = source.syntax.spelling(m, m.record_parts[i].name)
-            if !map.contains(parts, name) {
-                map.insert(mut parts, clone(name), i)
+        if r.parts.len > 0 {
+            let mut parts: Map[Bytes, u64] = map.new()
+            for i in low(r.parts) .. high(r.parts) {
+                let name = source.syntax.spelling(m, m.record_parts[i].name)
+                if !map.contains(parts, name) {
+                    map.insert(mut parts, clone(name), i)
+                }
             }
+            list.push(mut names.part_map_at, ir.narrow(list.len(names.part_maps)))
+            list.push(mut names.part_maps, take parts)
+        } else {
+            list.push(mut names.part_map_at, NONE)
         }
-        list.push(mut names.fields, take fields)
-        list.push(mut names.parts, take parts)
     }
     if list.is_empty(m.record_parts) {
         return Ok(())
     }
     for k in 0u64 .. names_count {
         let r = m.records[k]
+        if r.parts.len == 0 {
+            continue
+        }
+        let pm: u64 = int.widen(names.part_map_at[k])
         for i in low(r.parts) .. high(r.parts) {
             let p = m.record_parts[i]
-            if ir.map_get(names.parts[k], source.syntax.spelling(m, p.name)) != Some(i) {
+            if ir.map_get(names.part_maps[pm], source.syntax.spelling(m, p.name)) != Some(i) {
                 return Error(refuse(m, p.name, "LANG-7", "duplicate part name"))
             }
             let paths = expand_part(m, ir.narrow(k), i, mut names)?
@@ -334,32 +504,4 @@ fn add_result_path(
         )
     }
     Ok(())
-}
-
-fn declared_borrow(
-    m: source.syntax.Module,
-    mut names: BorrowNames,
-    f: source.syntax.Function,
-) -> Result[source.borrow_contract.BorrowContract, Refusal] {
-    let mut contract = source.borrow_contract.BorrowContract(
-        params: [],
-        results: [],
-        source_result: f.source_result,
-    )
-    for i in low(f.params) .. high(f.params) {
-        list.push(mut contract.params, declared_access(m, mut names, f, m.params[i])?)
-    }
-    if let Some(t) = f.result && !f.source_result {
-        if t.anchor != source.syntax.NO_TOKEN {
-            add_result_path(m, mut names, f, t, mut contract)?
-        } else if let Some((_, _, args)) = named_in(m, f.unit, t) {
-            for j in low(args) .. high(args) {
-                if m.type_args[j].anchor != source.syntax.NO_TOKEN {
-                    add_result_path(m, mut names, f, m.type_args[j], mut contract)?
-                }
-            }
-        }
-    }
-    source.borrow_contract.normalize_origins(mut contract.results)
-    Ok(take contract)
 }
