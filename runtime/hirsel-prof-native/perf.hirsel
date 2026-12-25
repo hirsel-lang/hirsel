@@ -1,5 +1,28 @@
-// Added to EPERM or EACCES from perf_event_open, since later calls can return the same errnos.
-const perf_denied: u64 = 512
+type LinuxProfRing {
+    base: u64,
+    capacity: u64,
+    fd: u64,
+    tail: u64,
+    event: u64,
+    lost: u64,
+    samples: u64,
+    peak: u64,
+    page: u64,
+    throttle_start: u64,
+    history: u64,
+    counters: Inline[u64, 3],
+    scratch: u64,
+    forked: u64,
+    plan: u64,
+    watched_tid: u64,
+    exited: u64,
+    next_time: u64,
+}
+
+type PerfOpen = PerfOpened | PerfDenied(u64) | PerfFailed(u64)
+
+// tools/prof identifies an open denial by this symbol's address.
+const perf_denied: u8 = 0
 
 // Linux perf_event_attr v3. Options: kernel, sideband, enable
 // on exec. A zero frequency selects the unsampled tracking event.
@@ -17,7 +40,42 @@ pub fn hirsel_core_prof_open(
     stack: u64,
     options: u64,
 ) -> u64 noalloc {
-    rt.zero(ring, 160)
+    let result = perf_open(
+        ring,
+        tid,
+        cpu,
+        pages,
+        event,
+        kind,
+        config,
+        precise,
+        freq,
+        stack,
+        options,
+    )
+    match result {
+        PerfOpened => 0,
+        PerfDenied(code) => code - rt.global(perf_denied),
+        PerfFailed(code) => code,
+    }
+}
+
+@private_kernel
+fn perf_open(
+    ring: u64,
+    tid: u64,
+    cpu: u64,
+    pages: u64,
+    event: u64,
+    kind: u64,
+    config: u64,
+    precise: u64,
+    freq: u64,
+    stack: u64,
+    options: u64,
+) -> PerfOpen noalloc {
+    let prof = rt.borrow_mut(LinuxProfRing, ring)
+    rt.zero(ring, rt.size_of(LinuxProfRing))
     let attr = rt.stack_alloc(96, 8)
     rt.zero(attr, 96)
     let mut rc = 0
@@ -85,10 +143,12 @@ pub fn hirsel_core_prof_open(
     }
     rt.store64(attr + 40, flags)
     rt.store32(attr + 92, 1)
-    if rc == 0 {
+    if rc != 0 {
+        PerfFailed(rc)
+    } else {
         let page = perf_page_size()
         if rt.sys_errno(page) != 0 {
-            rc = page
+            PerfFailed(page)
         } else {
             rt.store32(attr + 48, pages * page / 4)
             let mut fd = rt.syscall(298, attr, tid, cpu, 0 - 1, 8)
@@ -97,9 +157,9 @@ pub fn hirsel_core_prof_open(
                 fd = rt.syscall(298, attr, tid, cpu, 0 - 1, 8)
             }
             if fd == 0 - 1 || fd == 0 - 13 {
-                rc = fd - rt.global(perf_denied)
+                PerfDenied(fd)
             } else if fd >= 0xfffffffffffff001 {
-                rc = fd
+                PerfFailed(fd)
             } else {
                 let capacity = pages * page
                 let base = rt.syscall(9, 0, capacity + page, 3, 1, fd, 0)
@@ -113,32 +173,35 @@ pub fn hirsel_core_prof_open(
                         rc = 0 - 71
                     }
                     if rc == 0 {
-                        rt.store64(ring, base)
-                        rt.store64(ring + 8, capacity)
-                        rt.store64(ring + 16, fd)
-                        rt.store64(ring + 32, event)
-                        rt.store64(ring + 64, page)
+                        prof.base = base
+                        prof.capacity = capacity
+                        prof.fd = fd
+                        prof.event = event
+                        prof.page = page
                     } else {
                         let unmapped = rt.syscall(11, base, capacity + page)
                     }
                 }
                 if rc != 0 {
                     let closed = rt.syscall(3, fd)
+                    PerfFailed(rc)
+                } else {
+                    PerfOpened
                 }
             }
         }
     }
-    rc
 }
 
 @private_kernel
 pub fn hirsel_core_prof_control(ring: u64, enable: u64) -> u64 noalloc {
-    if rt.load64(ring) == 0 {
+    let prof = rt.borrow(LinuxProfRing, ring)
+    if prof.base == 0 {
         0 - 9
     } else {
         rt.syscall(
             16,
-            rt.load64(ring + 16),
+            prof.fd,
             if enable == 0 {
                 0x2401
             } else {
@@ -151,9 +214,10 @@ pub fn hirsel_core_prof_control(ring: u64, enable: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_prof_loss(ring: u64, out: u64) -> u64 noalloc {
+    let prof = rt.borrow(LinuxProfRing, ring)
     let buf = rt.stack_alloc(16, 8)
-    let known = rt.load64(ring + 40)
-    if rt.syscall(0, rt.load64(ring + 16), buf, 16) != 16 {
+    let known = prof.lost
+    if rt.syscall(0, prof.fd, buf, 16) != 16 {
         0 - 5
     } else {
         let lost = rt.load64(buf + 8)
@@ -171,7 +235,8 @@ pub fn hirsel_core_prof_loss(ring: u64, out: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_prof_throttle_ns(ring: u64, end: u64) -> u64 noalloc {
-    let start = rt.load64(ring + 72)
+    let prof = rt.borrow(LinuxProfRing, ring)
+    let start = prof.throttle_start
     if start != 0 && end > start {
         end - start
     } else {
@@ -181,12 +246,13 @@ pub fn hirsel_core_prof_throttle_ns(ring: u64, end: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_prof_close(ring: u64) -> u64 noalloc {
-    if rt.load64(ring) == 0 {
+    let prof = rt.borrow_mut(LinuxProfRing, ring)
+    if prof.base == 0 {
         0 - 9
     } else {
-        let unmapped = rt.syscall(11, rt.load64(ring), rt.load64(ring + 8) + rt.load64(ring + 64))
-        let closed = rt.syscall(3, rt.load64(ring + 16))
-        rt.store64(ring, 0)
+        let unmapped = rt.syscall(11, prof.base, prof.capacity + prof.page)
+        let closed = rt.syscall(3, prof.fd)
+        prof.base = 0
         if unmapped != 0 {
             unmapped
         } else {
@@ -213,10 +279,11 @@ pub fn hirsel_core_prof_copy(data: u64, capacity: u64, pos: u64, dst: u64, n: u6
 // with their size at +262432 and the number of batches written at +262440.
 @private_kernel
 fn ring_scratch(ring: u64) -> u64 noalloc {
-    if rt.load64(ring + 112) == 0 {
+    let prof = rt.borrow(LinuxProfRing, ring)
+    if prof.scratch == 0 {
         ring + 256
     } else {
-        rt.load64(ring + 112)
+        prof.scratch
     }
 }
 
@@ -235,8 +302,9 @@ fn batch_flush(raw: u64, output: u64) -> u64 noalloc {
 // Give the kernel back what was read.
 @private_kernel
 fn ring_release(ring: u64) noalloc {
-    let base = rt.load64(ring)
-    let tail = rt.load64(ring + 24)
+    let prof = rt.borrow(LinuxProfRing, ring)
+    let base = prof.base
+    let tail = prof.tail
     if tail != rt.load64(base + 1032) {
         rt.atomic_store64(base + 1032, tail, Release)
     }
@@ -245,16 +313,17 @@ fn ring_release(ring: u64) noalloc {
 // The records stay in the ring if they cannot be written.
 @private_kernel
 pub fn hirsel_core_prof_drain(ring: u64, output: u64) -> u64 noalloc {
-    let tail = rt.load64(ring + 24)
-    let lost = rt.load64(ring + 40)
-    let samples = rt.load64(ring + 48)
+    let prof = rt.borrow_mut(LinuxProfRing, ring)
+    let tail = prof.tail
+    let lost = prof.lost
+    let samples = prof.samples
     let mut rc = ring_records(ring, output, 0xffffffffffffffff)
-    if rt.load64(ring) != 0 {
+    if prof.base != 0 {
         let written = batch_flush(ring_scratch(ring), output)
         if written != 0 {
-            rt.store64(ring + 24, tail)
-            rt.store64(ring + 40, lost)
-            rt.store64(ring + 48, samples)
+            prof.tail = tail
+            prof.lost = lost
+            prof.samples = samples
             rc = written
         }
         ring_release(ring)
@@ -265,8 +334,9 @@ pub fn hirsel_core_prof_drain(ring: u64, output: u64) -> u64 noalloc {
 // Leaves the last frames in the batch for the caller to flush.
 @private_kernel
 pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 noalloc {
+    let prof = rt.borrow(LinuxProfRing, ring)
     let rc = ring_records(ring, output, limit)
-    if rt.load64(ring) != 0 {
+    if prof.base != 0 {
         ring_release(ring)
     }
     rc
@@ -279,21 +349,22 @@ pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 n
 // throttle records.
 @private_kernel
 fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
-    let base = rt.load64(ring)
-    let capacity = rt.load64(ring + 8)
+    let prof = rt.borrow_mut(LinuxProfRing, ring)
+    let base = prof.base
+    let capacity = prof.capacity
     let raw = ring_scratch(ring)
     let mut rc = 0
-    rt.store64(ring + 152, 0xffffffffffffffff)
+    prof.next_time = 0xffffffffffffffff
     if base == 0 {
         rc = 0 - 9
     } else {
         let head = rt.atomic_load64(base + 1024, Acquire)
-        let mut tail = rt.load64(ring + 24)
+        let mut tail = prof.tail
         let pending = head - tail
         if pending > capacity {
             rc = 0 - 71
-        } else if pending > rt.load64(ring + 56) {
-            rt.store64(ring + 56, pending)
+        } else if pending > prof.peak {
+            prof.peak = pending
         }
         let mut left = if rc == 0 {
             pending
@@ -304,7 +375,7 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
             if left < 8 {
                 rc = 0 - 71
             } else {
-                hirsel_core_prof_copy(base + rt.load64(ring + 64), capacity, tail, raw, 8)
+                hirsel_core_prof_copy(base + prof.page, capacity, tail, raw, 8)
                 let n = rt.load16(raw + 6)
                 let mut time = 0
                 if (n - 8) > (left - 8) {
@@ -319,39 +390,25 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
                         } else {
                             n - 16
                         }
-                        hirsel_core_prof_copy(
-                            base + rt.load64(ring + 64),
-                            capacity,
-                            tail + at,
-                            raw + 8,
-                            8,
-                        )
+                        hirsel_core_prof_copy(base + prof.page, capacity, tail + at, raw + 8, 8)
                         time = rt.load64(raw + 8)
                     }
                 }
                 if rc == 0 && time > limit {
-                    rt.store64(ring + 152, time)
+                    prof.next_time = time
                     left = 0
                 } else if rc == 0 {
-                    hirsel_core_prof_copy(
-                        base + rt.load64(ring + 64),
-                        capacity,
-                        tail + 8,
-                        raw + 8,
-                        n - 8,
-                    )
+                    hirsel_core_prof_copy(base + prof.page, capacity, tail + 8, raw + 8, n - 8)
                     if rt.load32(raw) == 7 {
-                        rt.store64(ring + 120, 1)
+                        prof.forked = 1
                     }
-                    if rt.load32(raw) == 4
-                        && n >= 24
-                        && rt.load32(raw + 16) == rt.load64(ring + 136) {
-                        rt.store64(ring + 144, 1)
+                    if rt.load32(raw) == 4 && n >= 24 && rt.load32(raw + 16) == prof.watched_tid {
+                        prof.exited = 1
                     }
                     let kind = rt.load32(raw)
                     let skip = kind == 9
                         && n >= 48
-                        && (rt.load64(ring + 128) != 0 || rt.load64(ring + 112) != 0)
+                        && (prof.plan != 0 || prof.scratch != 0)
                         && (
                             rt.load64(raw + 24) < rt.load64(raw + 262408)
                                 || (
@@ -378,19 +435,19 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
                     let frame = raw + 65536 + waiting
                     let size = if skip || rc != 0 {
                         0
-                    } else if rt.load64(ring + 80) != 0 {
+                    } else if prof.history != 0 {
                         if (kind == 2 && n == 48) || (kind == 13 && n == 40) {
-                            rt.store64(ring + 40, rt.load64(ring + 40) + rt.load64(raw + n - 32))
+                            prof.lost = prof.lost + rt.load64(raw + n - 32)
                         }
-                        hirsel_core_prof_retain(rt.load64(ring + 80), raw, n)
+                        hirsel_core_prof_retain(prof.history, raw, n)
                     } else {
-                        hirsel_core_prof_frame(raw, n, rt.load64(ring + 32), frame)
+                        hirsel_core_prof_frame(raw, n, prof.event, frame)
                     }
                     if size >= 0xfffffffffffff001 {
                         rc = size
                     } else if size != 0 {
                         let tag = rt.load8(frame + 20)
-                        let lost = rt.load64(ring + 40)
+                        let lost = prof.lost
                         let add = if tag == 5 {
                             rt.load64(frame + 21)
                         } else {
@@ -400,24 +457,24 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
                             rc = 0 - 75
                         } else {
                             rt.store64(raw + 262432, waiting + size)
-                            rt.store64(ring + 40, lost + add)
+                            prof.lost = lost + add
                             if tag == 0 {
-                                rt.store64(ring + 48, rt.load64(ring + 48) + 1)
+                                prof.samples = prof.samples + 1
                             }
                         }
                     }
                     if rc == 0 {
-                        let total = raw + 262656 + (rt.load64(ring + 32) & 15) * 96
+                        let total = raw + 262656 + (prof.event & 15) * 96
                         rt.store64(total, rt.load64(total) + period)
                         if kind == 5 && n >= 32 {
                             rt.store64(total + 8, rt.load64(total + 8) + 1)
-                            if rt.load64(ring + 72) == 0 {
-                                rt.store64(ring + 72, rt.load64(raw + 8))
+                            if prof.throttle_start == 0 {
+                                prof.throttle_start = rt.load64(raw + 8)
                             }
                         } else if kind == 6 && n >= 32 {
                             let ns = hirsel_core_prof_throttle_ns(ring, rt.load64(raw + 8))
                             rt.store64(total + 88, rt.load64(total + 88) + ns)
-                            rt.store64(ring + 72, 0)
+                            prof.throttle_start = 0
                         }
                         tail = tail + n
                         left = left - n
@@ -428,7 +485,7 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
                 left = 0
             }
         }
-        rt.store64(ring + 24, tail)
+        prof.tail = tail
     }
     rc
 }

@@ -56,8 +56,10 @@ Discard the stage after any error.
   `close(ring)`. Ring offsets 40, 48 and 56 hold u64 loss, sample count
   and peak pending bytes. The producer owns bytes until acquire of head.
   Release of tail follows successful output of each consumed batch.
-  A refused `perf_event_open` returns EPERM or EACCES less 512, since later
-  calls can return the same errors. `run` returns the plain error.
+  The Linux sampler distinguishes permission errors from `perf_event_open`
+  from errors during setup. The native CLI recognizes the former by the
+  address of `perf_denied` subtracted from the negative errno. `run` returns
+  the plain negative errno.
 * The separate runtime `observation(out,time,tid,kind,seq,words,count,data,len)`
   codec encodes one HIRSOBS7 event record. It returns
   the byte length in a 64 KiB output buffer or zero on a size error.

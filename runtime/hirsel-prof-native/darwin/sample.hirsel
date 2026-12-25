@@ -28,17 +28,39 @@ extern fn backtrace(addresses: u64, count: i32) -> i32 noalloc
 extern fn ftruncate(fd: i32, size: i64) -> i32 noalloc
 extern fn getpagesize() -> i32 noalloc
 
+const prof_timebase: u64 = 0
+
 @private_kernel
 pub fn hirsel_core_prof_now(buf: u64) -> u64 noalloc {
-    let rc = hirsel_core_host_mach_timebase_info(buf)
-    if rc != 0 { rc }
-    else if rt.load32(buf + 4) == 0 { 0 - 22 }
-    else {
+    let slot = rt.global(prof_timebase)
+    let mut scale = rt.atomic_load64(slot, Acquire)
+    let mut rc = 0
+    if scale == 0 {
+        rc = hirsel_core_host_mach_timebase_info(buf)
+        if rc == 0 {
+            scale = rt.load64(buf)
+            if (scale >> 32) == 0 {
+                rc = 0 - 22
+            } else {
+                rt.atomic_store64(slot, scale, Release)
+            }
+        }
+    }
+    if rc != 0 {
+        rc
+    } else {
         let ticks = hirsel_core_host_mach_continuous_time()
-        let num = rt.load32(buf)
-        let den = rt.load32(buf + 4)
-        let q = prof_div(ticks, den)
-        q * num + prof_div((ticks - q * den) * num, den)
+        let num = scale & 0xffffffff
+        let den = scale >> 32
+        if num == den {
+            ticks
+        } else if den == 3 {
+            let q = ticks / 3
+            q * num + (ticks - q * 3) * num / 3
+        } else {
+            let q = prof_div(ticks, den)
+            q * num + prof_div((ticks - q * den) * num, den)
+        }
     }
 }
 
@@ -47,74 +69,113 @@ pub fn hirsel_core_prof_now(buf: u64) -> u64 noalloc {
 // close. Only the owner may take a cooperative backtrace.
 @private_kernel
 fn prof_record(r: u64, pcs: u64, depth: u64) -> u64 noalloc {
+    let prof = rt.borrow_mut(DarwinProfRing, r)
     let scratch = rt.stack_alloc(8, 8)
-    let mut rc = hirsel_core_host_pthread_mutex_lock(r + 256)
+    let mut rc = hirsel_core_host_pthread_mutex_lock(r + rt.offset_of(DarwinProfRing, mutex))
     if rc == 0 {
-        if rt.load64(r + 96) != 0 {
+        if prof.enabled != 0 {
             let when = hirsel_core_prof_now(scratch)
-            let capacity = rt.load64(r + 8)
-            let head = rt.load64(r + 48)
-            let p = rt.load64(r) + (head & (capacity - 1)) * 128
-            if depth == 0 || depth > 14 || rt.sys_errno(when) != 0 { rc = 0 - 5 }
-            else {
+            let capacity = prof.capacity
+            let head = prof.samples
+            let p = prof.base + (head & (capacity - 1)) * 128
+            if depth == 0 || depth > 14 || rt.sys_errno(when) != 0 {
+                rc = 0 - 5
+            } else {
                 rt.store64(p, when)
                 rt.store64(p + 8, depth)
                 rt.copy(p + 16, pcs, depth * 8)
-                if head >= capacity { rt.store64(r + 40, rt.load64(r + 40) + 1) }
-                else { rt.store64(r + 56, (head + 1) * 128) }
-                rt.store64(r + 48, head + 1)
+                if head >= capacity {
+                    prof.lost = prof.lost + 1
+                } else {
+                    prof.peak = (head + 1) * 128
+                }
+                prof.samples = head + 1
             }
         }
-        let unlock = hirsel_core_host_pthread_mutex_unlock(r + 256)
+        let unlock = hirsel_core_host_pthread_mutex_unlock(r + rt.offset_of(DarwinProfRing, mutex))
     }
     rc
 }
 
 @private_kernel
 pub fn hirsel_core_prof_backtrace(r: u64) -> u64 noalloc {
+    let prof = rt.borrow(DarwinProfRing, r)
     let pcs = rt.stack_alloc(112, 8)
-    if rt.load64(r) == 0 || c.pthread_self() != rt.load64(r + 80) { 0 - 22 }
-    else {
-        let n = c.backtrace(pcs, rt.i32(rt.load64(r + 136)))
+    if prof.base == 0 || c.pthread_self() != prof.thread {
+        0 - 22
+    } else {
+        let n = c.backtrace(pcs, rt.i32(prof.depth))
         prof_record(r, pcs, rt.u64(n))
     }
 }
 
 @private_kernel
 fn prof_sampler(r: u64) -> u64 noalloc {
+    let prof = rt.borrow(DarwinProfRing, r)
     let e = rt.stack_alloc(32, 8)
     let state = rt.stack_alloc(280, 8)
     let mut rc = 0
-    while rt.atomic_load64(r + 104, Acquire) == 0 && rc == 0 {
-        let n = hirsel_core_host_kevent(rt.load64(r + 16), 0, 0, e, 1, 0)
+    while rt.atomic_load64(r + rt.offset_of(DarwinProfRing, stop), Acquire) == 0 && rc == 0 {
+        let n = hirsel_core_host_kevent(prof.queue, 0, 0, e, 1, 0)
         if n == 1 && rt.load64(e + 24) != 0 {
             // ARM_THREAD_STATE64, count in 32-bit words. __pc follows
             // x0..x28, fp, lr and sp. Do not follow unsuspended pointers.
             rt.store32(state + 272, 68)
-            if c.thread_get_state(rt.u32(rt.load64(r + 72)), 6i32, state, state + 272) != 0i32
-                || rt.load32(state + 272) != 68 { rc = 0 - 5 }
-            else {
+            if c.thread_get_state(rt.u32(prof.port), 6i32, state, state + 272) != 0i32
+                || rt.load32(state + 272) != 68 {
+                rc = 0 - 5
+            } else {
                 rc = prof_record(r, state + 256, 1)
             }
-        } else if n != 1 && n != 0 - 4 { rc = 0 - 5 }
+        } else if n != 1 && n != 0 - 4 {
+            rc = 0 - 5
+        }
     }
-    rt.atomic_store64(r + 112, rc, Release)
+    rt.atomic_store64(r + rt.offset_of(DarwinProfRing, error), rc, Release)
     0
 }
 
 @private_kernel
-pub fn hirsel_core_prof_open(r: u64, tid: u64, cpu: u64, pages: u64, event: u64, kind: u64, config: u64,
-    precise: u64, freq: u64, stack: u64, options: u64) -> u64 noalloc {
-    rt.zero(r, 384)
+pub fn hirsel_core_prof_open(
+    r: u64,
+    tid: u64,
+    cpu: u64,
+    pages: u64,
+    event: u64,
+    kind: u64,
+    config: u64,
+    precise: u64,
+    freq: u64,
+    stack: u64,
+    options: u64,
+) -> u64 noalloc {
+    let prof = rt.borrow_mut(DarwinProfRing, r)
+    rt.zero(r, rt.size_of(DarwinProfRing))
     let page = rt.u64(c.getpagesize())
     let owner = hirsel_core_host_gettid()
-    if pages == 0 || pages > 1024 || (pages & (pages - 1)) != 0 || page < 4096 || page > 65536
-        || (page & (page - 1)) != 0 || stack < 8 || stack > 65408 || (stack & 7) != 0
-        || freq == 0 || freq > 1000000 || event > 0xffffffff { 0 - 22 }
-    else if (tid != 0 && tid != owner) || cpu != 0xffffffffffffffff || kind != 1 || config != 0
-        || precise != 0 || (options != 0 && options != 2) { 0 - 45 }
-    else if rt.sys_errno(owner) != 0 { owner }
-    else {
+    if pages == 0
+        || pages > 1024
+        || (pages & (pages - 1)) != 0
+        || page < 4096
+        || page > 65536
+        || (page & (page - 1)) != 0
+        || stack < 8
+        || stack > 65408
+        || (stack & 7) != 0
+        || freq == 0
+        || freq > 1000000
+        || event > 0xffffffff {
+        0 - 22
+    } else if (tid != 0 && tid != owner)
+        || cpu != 0xffffffffffffffff
+        || kind != 1
+        || config != 0
+        || precise != 0
+        || (options != 0 && options != 2) {
+        0 - 45
+    } else if rt.sys_errno(owner) != 0 {
+        owner
+    } else {
         let extent = page * pages
         let base = hirsel_core_host_mmap(0, extent, 3, 0x1002, 0 - 1, 0)
         let mut rc = base
@@ -127,21 +188,34 @@ pub fn hirsel_core_prof_open(r: u64, tid: u64, cpu: u64, pages: u64, event: u64,
                     // SIGPROF. The embedding process owns signal disposition.
                     rc = hirsel_core_host_change(q, 27, 0xfffa, 33, 0, 0, 2)
                 }
-                if rc == 0 { rc = hirsel_core_host_pthread_mutex_init(r + 256, 0) }
                 if rc == 0 {
-                    rt.store64(r, base)
-                    rt.store64(r + 8, extent >> 7)
-                    rt.store64(r + 16, q)
-                    rt.store64(r + 24, owner)
-                    rt.store64(r + 32, event)
-                    rt.store64(r + 64, prof_div(1000000000, freq))
-                    rt.store64(r + 72, c.pthread_mach_thread_np(c.pthread_self()))
-                    rt.store64(r + 80, c.pthread_self())
-                    rt.store64(r + 128, hirsel_core_host_getpid())
-                    rt.store64(r + 136, if stack >= 112 { 14 } else { stack >> 3 })
-                } else { let closed = hirsel_core_host_close(q) }
+                    rc = hirsel_core_host_pthread_mutex_init(
+                        r + rt.offset_of(DarwinProfRing, mutex),
+                        0,
+                    )
+                }
+                if rc == 0 {
+                    prof.base = base
+                    prof.capacity = extent >> 7
+                    prof.queue = q
+                    prof.owner = owner
+                    prof.event = event
+                    prof.interval = prof_div(1000000000, freq)
+                    prof.port = rt.u64(c.pthread_mach_thread_np(c.pthread_self()))
+                    prof.thread = c.pthread_self()
+                    prof.pid = hirsel_core_host_getpid()
+                    prof.depth = if stack >= 112 {
+                        14
+                    } else {
+                        stack >> 3
+                    }
+                } else {
+                    let closed = hirsel_core_host_close(q)
+                }
             }
-            if rc != 0 { let unmapped = hirsel_core_host_munmap(base, extent) }
+            if rc != 0 {
+                let unmapped = hirsel_core_host_munmap(base, extent)
+            }
         }
         rc
     }
@@ -149,32 +223,43 @@ pub fn hirsel_core_prof_open(r: u64, tid: u64, cpu: u64, pages: u64, event: u64,
 
 @private_kernel
 pub fn hirsel_core_prof_control(r: u64, enable: u64) -> u64 noalloc {
-    if rt.load64(r) == 0 { 0 - 9 }
-    else if enable > 1 || c.pthread_self() != rt.load64(r + 80) { 0 - 22 }
-    else if enable == rt.load64(r + 96) { rt.atomic_load64(r + 112, Acquire) }
-    else {
-        let q = rt.load64(r + 16)
+    let prof = rt.borrow_mut(DarwinProfRing, r)
+    if prof.base == 0 {
+        0 - 9
+    } else if enable > 1 || c.pthread_self() != prof.thread {
+        0 - 22
+    } else if enable == prof.enabled {
+        rt.atomic_load64(r + rt.offset_of(DarwinProfRing, error), Acquire)
+    } else {
+        let q = prof.queue
         let mut rc = 0
         if enable == 1 {
-            rc = hirsel_core_host_change(q, 1, 0xfff9, 33, 4, rt.load64(r + 64), 1)
+            rc = hirsel_core_host_change(q, 1, 0xfff9, 33, 4, prof.interval, 1)
             if rc == 0 {
-                rt.store64(r + 96, 1)
-                rt.atomic_store64(r + 104, 0, Release)
-                rt.atomic_store64(r + 112, 0, Release)
-                rc = direct(c.pthread_create(r + 88, 0, prof_sampler, r))
+                prof.enabled = 1
+                rt.atomic_store64(r + rt.offset_of(DarwinProfRing, stop), 0, Release)
+                rt.atomic_store64(r + rt.offset_of(DarwinProfRing, error), 0, Release)
+                rc = direct(c.pthread_create(
+                    r + rt.offset_of(DarwinProfRing, sampler),
+                    0,
+                    prof_sampler,
+                    r,
+                ))
                 if rc != 0 {
-                    rt.store64(r + 96, 0)
+                    prof.enabled = 0
                     let deleted = hirsel_core_host_change(q, 1, 0xfff9, 2, 0, 0, 1)
                 }
             }
         } else {
-            rt.atomic_store64(r + 104, 1, Release)
+            rt.atomic_store64(r + rt.offset_of(DarwinProfRing, stop), 1, Release)
             let wake = hirsel_core_host_wake(q, 0)
-            rc = direct(c.pthread_join(rt.load64(r + 88), 0))
+            rc = direct(c.pthread_join(prof.sampler, 0))
             if rc == 0 {
-                rt.store64(r + 96, 0)
+                prof.enabled = 0
                 rc = hirsel_core_host_change(q, 1, 0xfff9, 2, 0, 0, 1)
-                if rc == 0 { rc = rt.atomic_load64(r + 112, Acquire) }
+                if rc == 0 {
+                    rc = rt.atomic_load64(r + rt.offset_of(DarwinProfRing, error), Acquire)
+                }
             }
         }
         rc
@@ -190,22 +275,34 @@ pub fn hirsel_core_prof_header(fd: u64, buf: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_prof_drain(r: u64, fd: u64) -> u64 noalloc {
-    if rt.load64(r) == 0 { 0 - 9 }
-    else {
-        let mut rc = hirsel_core_host_pthread_mutex_lock(r + 256)
+    let prof = rt.borrow(DarwinProfRing, r)
+    if prof.base == 0 {
+        0 - 9
+    } else {
+        let mut rc = hirsel_core_host_pthread_mutex_lock(r + rt.offset_of(DarwinProfRing, mutex))
         if rc == 0 {
-            let extent = 1024 + rt.load64(r + 56) * 32
+            let extent = 1024 + prof.peak * 32
             let buf = hirsel_core_host_mmap(0, extent, 3, 0x1002, 0 - 1, 0)
             let mut size = 0
-            if rt.sys_errno(buf) == 0 { size = prof_snapshot(r, buf) }
-            let unlock = hirsel_core_host_pthread_mutex_unlock(r + 256)
+            if rt.sys_errno(buf) == 0 {
+                size = prof_snapshot(r, buf)
+            }
+            let unlock = hirsel_core_host_pthread_mutex_unlock(
+                r + rt.offset_of(DarwinProfRing, mutex),
+            )
             rc = buf
             if size != 0 {
                 rc = hirsel_core_host_lseek(fd, 0, 0)
-                if rc == 0 { rc = hirsel_core_prof_write(fd, buf, size) }
-                if rc == 0 { rc = status(c.ftruncate(rt.i32(fd), rt.i64(size))) }
+                if rc == 0 {
+                    rc = hirsel_core_prof_write(fd, buf, size)
+                }
+                if rc == 0 {
+                    rc = status(c.ftruncate(rt.i32(fd), rt.i64(size)))
+                }
                 let freed = hirsel_core_host_munmap(buf, extent)
-                if rc == 0 { rc = rt.atomic_load64(r + 112, Acquire) }
+                if rc == 0 {
+                    rc = rt.atomic_load64(r + rt.offset_of(DarwinProfRing, error), Acquire)
+                }
             }
         }
         rc
@@ -214,17 +311,27 @@ pub fn hirsel_core_prof_drain(r: u64, fd: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_prof_close(r: u64) -> u64 noalloc {
-    if rt.load64(r) == 0 { 0 - 9 }
-    else {
+    let prof = rt.borrow_mut(DarwinProfRing, r)
+    if prof.base == 0 {
+        0 - 9
+    } else {
         let mut rc = hirsel_core_prof_control(r, 0)
-        if rt.load64(r + 96) == 0 && c.pthread_self() == rt.load64(r + 80) {
-            let destroyed = hirsel_core_host_pthread_mutex_destroy(r + 256)
-            let closed = hirsel_core_host_close(rt.load64(r + 16))
-            let released = hirsel_core_host_munmap(rt.load64(r), rt.load64(r + 8) * 128)
-            rt.store64(r, 0)
-            if rc == 0 { rc = destroyed }
-            if rc == 0 { rc = closed }
-            if rc == 0 { rc = released }
+        if prof.enabled == 0 && c.pthread_self() == prof.thread {
+            let destroyed = hirsel_core_host_pthread_mutex_destroy(
+                r + rt.offset_of(DarwinProfRing, mutex),
+            )
+            let closed = hirsel_core_host_close(prof.queue)
+            let released = hirsel_core_host_munmap(prof.base, prof.capacity * 128)
+            prof.base = 0
+            if rc == 0 {
+                rc = destroyed
+            }
+            if rc == 0 {
+                rc = closed
+            }
+            if rc == 0 {
+                rc = released
+            }
         }
         rc
     }
