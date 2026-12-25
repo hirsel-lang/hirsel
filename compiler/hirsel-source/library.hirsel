@@ -299,13 +299,14 @@ pub fn identity(lib: Library) -> String {
     "\(lib.content.name)@\(lib.content.major)"
 }
 
-// The number of packages that more than one entry has, and for each entry the rank of its
-// package among them.
-fn repeated(entries: List[Library]) -> (u64, List[Option[u64]]) {
+// Rank the packages held by more than one entry and count all bindings for the work charge.
+fn repeated(entries: List[Library]) -> (u64, List[Option[u64]], u64) {
     let mut held: Map[String, u64] = map.new()
     let mut ranks: List[Option[u64]] = list.new()
     let mut n = 0u64
+    let mut edges = 0u64
     for i in 0u64 .. list.len(entries) {
+        edges += list.len(entries[i].content.bindings)
         list.push(mut ranks, None)
         let name = identity(entries[i])
         let Some(first) = option.copied(map.get(held, name)) else {
@@ -318,7 +319,14 @@ fn repeated(entries: List[Library]) -> (u64, List[Option[u64]]) {
         }
         ranks[i] = ranks[first]
     }
-    (n, take ranks)
+    (n, take ranks, edges)
+}
+
+fn include_child(mut below: List[u64], words: u64, parent: u64, child: u64) {
+    for w in 0u64 .. words {
+        let at = parent * words + w
+        below[at] = below[at] | below[child * words + w]
+    }
 }
 
 // Every member is reached from the head over edges that name its package, no package occurs
@@ -328,7 +336,15 @@ fn closure(entries: List[Library], head: Bytes, mut work: Work) -> Result[(), bu
     let Some(first) = lookup(entries, head) else {
         return Error(bundle.refusal(Missing(clone(head)), "missing root sha256:\(head:x)"))
     }
-    let (packages, ranks) = repeated(entries)
+    let (packages, ranks, edges) = repeated(entries)
+    let mut words = (packages + 63) / 64
+    let steps = words * (list.len(entries) + edges)
+    // Structural refusals precede the work limit, which precedes a repeat through sharing.
+    if steps > work.left {
+        words = 0
+    }
+    let mut below: List[u64] = list.new()
+    list.fill(mut below, words * list.len(entries), 0u64)
     let mut open: List[bool] = list.new()
     list.fill(mut open, packages, false)
     let mut reached: List[bool] = list.new()
@@ -338,8 +354,7 @@ fn closure(entries: List[Library], head: Bytes, mut work: Work) -> Result[(), bu
         open[rank] = true
     }
     let mut cycle: Option[bundle.Refusal] = None
-    let mut finished: List[u64] = list.new()
-    let mut edges = 0u64
+    let mut shared_cycle: Option[u64] = None
     let mut stack: List[(u64, u64)] = [(first, 0u64)]
     while !list.is_empty(stack) {
         let top = list.len(stack) - 1
@@ -348,10 +363,20 @@ fn closure(entries: List[Library], head: Bytes, mut work: Work) -> Result[(), bu
         if next == list.len(parent.content.bindings) {
             if let Some(rank) = ranks[index] {
                 open[rank] = false
+                if words > 0 {
+                    let at = index * words + rank / 64
+                    let bit = 1u64 << (rank % 64)
+                    if below[at] & bit != 0 && option.is_none(shared_cycle) {
+                        shared_cycle = Some(index)
+                    }
+                    below[at] = below[at] | bit
+                }
             }
-            edges += next
-            list.push(mut finished, index)
             let _ = list.pop(mut stack)
+            if top > 0 {
+                let (caller, _) = stack[top - 1]
+                include_child(mut below, words, caller, index)
+            }
             continue
         }
         stack[top] = (index, next + 1)
@@ -384,7 +409,9 @@ fn closure(entries: List[Library], head: Bytes, mut work: Work) -> Result[(), bu
                 open[rank] = true
             }
         }
-        if !reached[child] {
+        if reached[child] {
+            include_child(mut below, words, index, child)
+        } else {
             reached[child] = true
             list.push(mut stack, (child, 0u64))
         }
@@ -400,36 +427,11 @@ fn closure(entries: List[Library], head: Bytes, mut work: Work) -> Result[(), bu
     if let Some(take found) = take cycle {
         return Error(take found)
     }
-    if packages == 0 {
-        return Ok(())
-    }
-    let words = (packages + 63) / 64
-    spend(mut work, words * (list.len(entries) + edges))?
-    let mut below: List[u64] = list.new()
-    list.fill(mut below, words * list.len(entries), 0u64)
-    for index in finished {
-        let parent = view entries[index]
-        for binding in parent.content.bindings {
-            if binding.tag == 0 {
-                continue
-            }
-            let hash = list.slice(parent.encoded, binding.pin, binding.pin + 32)
-            let child = option.unwrap(lookup(entries, hash))
-            for w in 0u64 .. words {
-                below[index * words + w] = below[index * words + w] | below[child * words + w]
-            }
-            if let Some(rank) = ranks[child] {
-                let at = index * words + rank / 64
-                below[at] = below[at] | (1u64 << (rank % 64))
-            }
-        }
-        if let Some(rank) = ranks[index] {
-            if (below[index * words + rank / 64] >> (rank % 64)) & 1 == 1 {
-                return Error(bundle.refusal(
-                    Cycle, "dependency cycle involving \(identity(parent))",
-                ))
-            }
-        }
+    spend(mut work, steps)?
+    if let Some(index) = shared_cycle {
+        return Error(bundle.refusal(
+            Cycle, "dependency cycle involving \(identity(entries[index]))",
+        ))
     }
     Ok(())
 }
