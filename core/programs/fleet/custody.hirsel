@@ -1,13 +1,192 @@
-// The launcher supplies private snapshots from the held fleet directory.
-// The independently provisioned authority is seed_digest || catalog public
-// key || sealing recipient || UTF-8 listen address. Never trust a Fleet key
-// just because the same file also contains a signature under that key.
+const JOIN_INPUT_MAGIC: u32 = 0x014e4a46u32
+
+const JOIN_OUTPUT_MAGIC: u32 = 0x014f4a46u32
+
+const MAX_JOIN_OUTPUT_BYTES: u64 = 65568
+
+pub type Authority: codec + key + send {
+    seed_digest: Inline[u8, 32],
+    catalog: Inline[u8, 32],
+    recipient: Inline[u8, 32],
+    listen: String
+}
+
+pub type JoinInput: key {
+    key: Bytes,
+    cert: Bytes,
+    authority: Authority,
+    authority_raw: Bytes,
+    saved: Bytes,
+    bearer: String
+}
+
+pub type JoinProjection: codec + key + send {
+    listen: String,
+    node: u64,
+    controller: Bytes,
+    catalog: Inline[u8, 32],
+    enrollment: Bytes
+}
+
+pub type JoinOutput: codec + key + send {
+    saved_digest: Option[Inline[u8, 32]],
+    projection: JoinProjection
+}
+
 type Receipt: codec {
-    authority: Bytes,
-    invitation_hash: Bytes,
+    authority: Authority,
+    invitation_hash: Inline[u8, 32],
     enrollment: Bytes,
     recovery: Bytes,
     envelope: Bytes
+}
+
+fn copy_hash32(src: Bytes, start: u64) -> Inline[u8, 32] {
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        out[i] = src[start + i]
+    }
+    out
+}
+
+fn read_framed(raw: Bytes, mut at: u64, limit: u64) -> Result[Bytes, u8] {
+    if at + 4 > list.len(raw) {
+        return Error(64)
+    }
+    let size: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    if size > limit || at + size > list.len(raw) {
+        return Error(64)
+    }
+    let field = clone(list.slice(raw, at, at + size))
+    at += size
+    Ok(take field)
+}
+
+fn write_framed(mut out: Bytes, data: Bytes) {
+    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(data)))
+    list.append(mut out, data)
+}
+
+pub fn parse_authority(raw: Bytes) -> Result[(Authority, Addr), u8] {
+    if list.len(raw) <= 96 || list.len(raw) > 176 {
+        return Error(65)
+    }
+    let listen = string.from_utf8(clone(list.slice(raw, 96, list.len(raw)))) ?=> |_| 65u8
+    let addr = std.net.parse_addr(listen) ?=> |_| 65u8
+    if addr.port == 0 || string.contains(listen, "\n") {
+        return Error(65)
+    }
+    Ok((
+        Authority(
+            seed_digest: copy_hash32(raw, 0),
+            catalog: copy_hash32(raw, 32),
+            recipient: copy_hash32(raw, 64),
+            listen: take listen,
+        ),
+        addr,
+    ))
+}
+
+pub fn decode_join_input(raw: Bytes) -> Result[JoinInput, u8] {
+    if list.len(raw) < 4 || list.word_le::[u32](raw, 0) != JOIN_INPUT_MAGIC {
+        return Error(64)
+    }
+    let mut at = 4u64
+    let key = read_framed(raw, mut at, 16384)?
+    let cert = read_framed(raw, mut at, 65536)?
+    let authority_raw = read_framed(raw, mut at, 176)?
+    let saved = read_framed(raw, mut at, 1048576)?
+    let bearer_bytes = read_framed(raw, mut at, 65536)?
+    if at != list.len(raw) {
+        return Error(64)
+    }
+    let bearer = string.from_utf8(take bearer_bytes) ?=> |_| 64u8
+    let (take authority, _) = parse_authority(authority_raw)?
+    Ok(JoinInput(
+        key: take key,
+        cert: take cert,
+        authority: take authority,
+        authority_raw: take authority_raw,
+        saved: take saved,
+        bearer: take bearer,
+    ))
+}
+
+pub fn encode_join_output(out: JoinOutput) -> Result[Bytes, u8] {
+    let mut frame: Bytes = []
+    list.put_word_le(mut frame, JOIN_OUTPUT_MAGIC)
+    match out.saved_digest {
+        Some(digest) => {
+            list.push(mut frame, 1u8)
+            list.append(mut frame, bytebuf.view_inline(digest, 0, 32))
+        },
+        None => list.push(mut frame, 0u8),
+    }
+    write_framed(mut frame, string.as_bytes(out.projection.listen))
+    list.put_word_le(mut frame, out.projection.node)
+    write_framed(mut frame, out.projection.controller)
+    list.append(mut frame, bytebuf.view_inline(out.projection.catalog, 0, 32))
+    write_framed(mut frame, out.projection.enrollment)
+    if list.len(frame) > MAX_JOIN_OUTPUT_BYTES {
+        return Error(65)
+    }
+    Ok(take frame)
+}
+
+pub fn decode_join_output(raw: Bytes) -> Result[JoinOutput, u8] {
+    if list.len(raw) < 5
+        || list.len(raw) > MAX_JOIN_OUTPUT_BYTES
+        || list.word_le::[u32](raw, 0) != JOIN_OUTPUT_MAGIC {
+        return Error(65)
+    }
+    let mut at = 5u64
+    let saved_digest: Option[Inline[u8, 32]] = match raw[4] {
+        0u8 => None,
+        1u8 => {
+            if at + 32 > list.len(raw) {
+                return Error(65)
+            }
+            let d = copy_hash32(raw, at)
+            at += 32
+            Some(d)
+        },
+        _ => return Error(65),
+    }
+    let listen_bytes = read_framed(raw, mut at, 80) ?=> |_| 65u8
+    let listen = string.from_utf8(take listen_bytes) ?=> |_| 65u8
+    let addr = std.net.parse_addr(listen) ?=> |_| 65u8
+    if addr.port == 0 || string.contains(listen, "\n") {
+        return Error(65)
+    }
+    if at + 8 > list.len(raw) {
+        return Error(65)
+    }
+    let node = list.word_le::[u64](raw, at)
+    at += 8
+    if node == 0 {
+        return Error(65)
+    }
+    let controller = read_framed(raw, mut at, MAX_JOIN_OUTPUT_BYTES) ?=> |_| 65u8
+    if list.is_empty(controller) || at + 32 > list.len(raw) {
+        return Error(65)
+    }
+    let catalog = copy_hash32(raw, at)
+    at += 32
+    let enrollment = read_framed(raw, mut at, MAX_JOIN_OUTPUT_BYTES) ?=> |_| 65u8
+    if list.is_empty(enrollment) || at != list.len(raw) {
+        return Error(65)
+    }
+    Ok(JoinOutput(
+        saved_digest,
+        projection: JoinProjection(
+            listen: take listen,
+            node,
+            controller: take controller,
+            catalog,
+            enrollment: take enrollment,
+        ),
+    ))
 }
 
 fn receipt_message(body: Bytes) -> Bytes {
@@ -36,20 +215,20 @@ fn sign_receipt(
     Ok(take signature)
 }
 
-fn verify_enrollment(ask: platform.operator.Ask, authority: Bytes, pin: Bytes) -> Result[u64, u8] {
+fn verify_enrollment(
+    ask: platform.operator.Ask,
+    authority: Authority,
+    pin: Bytes,
+) -> Result[u64, u8] {
     let EnrollAsk(node, seed, claimed, signature) = ask else {
         return Error(65)
     }
     let digest = platform.operator.seed_digest(seed)
-    let message = platform.operator.enrollment_message(
-        node,
-        pin,
-        digest,
-        list.slice(authority, 32, 64),
-    )
+    let catalog = bytebuf.view_inline(authority.catalog, 0, 32)
+    let message = platform.operator.enrollment_message(node, pin, digest, catalog)
     if node == 0
         || claimed != pin
-        || digest != list.slice(authority, 0, 32)
+        || digest != bytebuf.view_inline(authority.seed_digest, 0, 32)
         || !ed25519.verify(seed.fleet_key, message, signature) {
         return Error(65)
     }
@@ -70,13 +249,11 @@ fn private_install(d: Dir, record: Bytes) -> Result[(), u8] waits {
     Ok(())
 }
 
-// The exchange receives only a signed proof, never the invitation seed.
-// The local signature covers the private reply too, including the envelope.
 pkg fn joined_link(
     d: Dir,
     random: Random,
     identity: quic.handshake.Identity,
-    authority: Bytes,
+    authority_raw: Bytes,
     bearer: String,
     saved: Bytes,
     exchange: scoped fn(
@@ -84,30 +261,22 @@ pkg fn joined_link(
         fleet_kernel.roster.Member,
         live.JoinProof,
     ) -> Result[live.JoinVerdict, u8] waits,
-) -> Result[String, u8] waits {
-    if list.len(authority) <= 96 || list.len(authority) > 176 {
-        return Error(65)
-    }
-    let listen = string.from_utf8(clone(list.slice(authority, 96, list.len(authority))))
-        ?=> |_| 65u8
-    let addr = std.net.parse_addr(listen) ?=> |_| 65u8
-    if addr.port == 0 || string.contains(listen, "\n") {
-        return Error(65)
-    }
-    let catalog = list.slice(authority, 32, 64)
+) -> Result[JoinProjection, u8] waits {
+    let (take authority, addr) = parse_authority(authority_raw)?
+    let catalog = bytebuf.view_inline(authority.catalog, 0, 32)
+    let recipient = bytebuf.view_inline(authority.recipient, 0, 32)
     let pin = host_links.identity_pin(identity) ?=> |_| 65u8
     let digest = fleet_kernel.roster.pin_digest(pin)
     let local = bytebuf.view_inline(digest, 0, 32)
-    let hash = std.sha256.hash(string.as_bytes(bearer))
-    let invitation_hash = bytebuf.view_inline(hash, 0, 32)
+    let invitation_hash = std.sha256.hash(string.as_bytes(bearer))
     let codec: std.codec.Codec[Receipt] = std.codec.of()
-    // Refuse a mismatched private key even on a read-only restart.
-    let _ = sign_receipt(identity, random, authority)?
+    let _ = sign_receipt(identity, random, authority_raw)?
     let receipt = if list.is_empty(saved) {
         let Some(token) = live.join_token(bearer) else {
             return Error(64)
         }
-        if platform.operator.seed_digest(token.seed) != list.slice(authority, 0, 32) {
+        if platform.operator.seed_digest(token.seed)
+            != bytebuf.view_inline(authority.seed_digest, 0, 32) {
             return Error(65)
         }
         let rows: std.codec.Codec[fleet_kernel.roster.Member] = std.codec.of()
@@ -123,7 +292,7 @@ pkg fn joined_link(
             identity,
             fleet_kernel.roster.listen_addr(addr),
             catalog,
-            list.slice(authority, 64, 96),
+            recipient,
             random,
         ) else {
             return Error(65)
@@ -144,7 +313,7 @@ pkg fn joined_link(
         )
         Receipt(
             authority: clone(authority),
-            invitation_hash: clone(invitation_hash),
+            invitation_hash,
             enrollment: platform.operator.ask_bytes(ask),
             recovery: take recovery,
             envelope: take envelope,
@@ -174,11 +343,17 @@ pkg fn joined_link(
     let EnrollAsk(_, seed, _, _) = ask else {
         return Error(65)
     }
-    // Validate the bounded public projection before committing custody.
-    let reply = "\(listen)\n\(node)\n\(std.hex.encode(seed.controller))\n\(std.hex.encode(catalog))\n\(std.hex.encode(receipt.enrollment))"
-    if string.byte_len(reply) > 65536 {
-        return Error(65)
-    }
+    let projection = JoinProjection(
+        listen: clone(authority.listen),
+        node,
+        controller: clone(seed.controller),
+        catalog: authority.catalog,
+        enrollment: clone(receipt.enrollment),
+    )
+    let _ = encode_join_output(JoinOutput(
+        saved_digest: Some([0u8; 32]),
+        projection: clone(projection),
+    ))?
     if list.is_empty(saved) {
         let mut body: Bytes = []
         std.codec.encode(codec, mut body, receipt) ?=> |_| 65u8
@@ -189,8 +364,7 @@ pkg fn joined_link(
         list.append(mut record, body)
         private_install(d, record)?
     }
-    // Only the public projection goes back to the prepared CLI.
-    Ok(take reply)
+    Ok(take projection)
 }
 
 fn contact(
@@ -247,31 +421,16 @@ pub fn custody(
 ) -> Result[(), Exit] waits {
     let mut raw: Bytes = []
     std.io.read_all(input, mut raw) ?=> |_| Exit(status: 74)
-    let mut at = 0u64
-    let mut fields: List[Bytes] = []
-    for _ in 0u64 .. 4 {
-        if at + 4 > list.len(raw) {
-            return Error(Exit(status: 64))
-        }
-        let size: u64 = int.widen(list.word_le::[u32](raw, at))
-        at += 4
-        if at + size > list.len(raw) {
-            return Error(Exit(status: 64))
-        }
-        list.push(mut fields, clone(list.slice(raw, at, at + size)))
-        at += size
-    }
-    let bearer = string.from_utf8(clone(list.slice(raw, at, list.len(raw))))
-        ?=> |_| Exit(status: 64)
-    let key = secret.seal(clone(fields[0]), "tls_serve sign(p256)") ?=> |_| Exit(status: 65)
-    let id = quic.handshake.Identity(chain: [clone(fields[1])], key: take key, alg: P256)
-    let reply = joined_link(
+    let parsed = decode_join_input(raw) ?=> |code| Exit(status: code)
+    let key = secret.seal(clone(parsed.key), "tls_serve sign(p256)") ?=> |_| Exit(status: 65)
+    let id = quic.handshake.Identity(chain: [clone(parsed.cert)], key: take key, alg: P256)
+    let projection = joined_link(
         d,
         r,
         id,
-        fields[2],
-        bearer,
-        fields[3],
+        parsed.authority_raw,
+        parsed.bearer,
+        parsed.saved,
         scoped fn(
             addr: Addr,
             controller: fleet_kernel.roster.Member,
@@ -281,12 +440,13 @@ pub fn custody(
         },
     )
         ?=> |code| Exit(status: code)
-    // A restart binds the vault open to exactly the snapshot verified here.
-    // The launcher strips this fixed-size private prefix before CLI parsing.
-    if bearer == "" {
-        let digest = std.sha256.hash(fields[3])
-        stdout.write_bytes(out, clone(bytebuf.view_inline(digest, 0, 32))) ?=> |_| Exit(status: 74)
+    let saved_digest = if parsed.bearer == "" {
+        Some(std.sha256.hash(parsed.saved))
+    } else {
+        None
     }
-    stdout.write(out, reply) ?=> |_| Exit(status: 74)
+    let frame = encode_join_output(JoinOutput(saved_digest, projection: take projection))
+        ?=> |code| Exit(status: code)
+    stdout.write_bytes(out, frame) ?=> |_| Exit(status: 74)
     Ok(())
 }

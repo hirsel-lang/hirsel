@@ -16,7 +16,7 @@ pub type Config: codec {
     hosts: List[Profile]
 }
 
-pub type Journal: codec {
+pub type JournalWire: codec {
     phase: String,
     candidate: String,
     epoch: u64,
@@ -25,7 +25,18 @@ pub type Journal: codec {
     cause: String
 }
 
-pub type Selection: codec {
+pub type JournalPhase = Prepared | Refused | Other
+
+pub type RolloutJournal {
+    phase: JournalPhase,
+    candidate: String,
+    epoch: u64,
+    previous: Option[String],
+    policy: String,
+    cause: String
+}
+
+pub type SelectionWire: codec {
     epoch: u64,
     generation: String,
     previous: String,
@@ -33,8 +44,16 @@ pub type Selection: codec {
     fenced: bool
 }
 
-// Evidence from the trusted job broker for this run. A worker
-// may report capacity without having completed a candidate qualification.
+pub type SelectionBinding {
+    epoch: u64,
+    generation: String,
+    previous: Option[String],
+    policy: String,
+    fenced: bool
+}
+
+pub type ActiveRollout = Unselected | Active(SelectionBinding)
+
 pub type Qualification: codec {
     candidate: String,
     policy: String,
@@ -56,9 +75,21 @@ pub type Qualification: codec {
 pub type Pulse: codec {
     node: u64,
     incarnation: u64,
-    generation: String,
+    generation: Option[String],
     sample: feed.Sample,
     proofs: List[Qualification]
+}
+
+pub type ProvenQualification {
+    role: String,
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: Option[String],
+    at_ms: u64,
+    expires_ms: u64,
+    drained: bool,
+    worker: compute.session.Pin
 }
 
 pub type Receipt: codec {
@@ -77,6 +108,26 @@ pub type Receipt: codec {
     shielded: bool,
     drained: bool,
     workers: List[compute.session.Pin]
+}
+
+pub fn receipt_wire(q: ProvenQualification) -> Receipt {
+    Receipt(
+        role: clone(q.role),
+        candidate: clone(q.candidate),
+        policy: clone(q.policy),
+        epoch: q.epoch,
+        previous: option.unwrap_or(clone(q.previous), ""),
+        at_ms: q.at_ms,
+        expires_ms: q.expires_ms,
+        build_ok: true,
+        test_ok: true,
+        wrong_role_refused: true,
+        depot_verified: true,
+        ready: true,
+        shielded: false,
+        drained: q.drained,
+        workers: [clone(q.worker)],
+    )
 }
 
 fn read_record[T: codec](d: Dir, path: String) -> Option[T] waits {
@@ -154,41 +205,104 @@ pub fn commission(
     Ok(())
 }
 
-fn selection(d: Dir) -> Option[Selection] waits {
-    if let Error(NotFound) = host.stat(d, "rollout/active.json") {
-        return Some(Selection(epoch: 0, generation: "", previous: "", policy: "", fenced: true))
+fn optional_digest(raw: String) -> Option[Option[String]] {
+    if raw == "" {
+        Some(None)
+    } else if compute.session.digest(raw) {
+        Some(Some(clone(raw)))
+    } else {
+        None
     }
-    let s = read_record::[Selection](d, "rollout/active.json")?
-    if s.epoch == 0
-        || !compute.session.digest(s.generation)
-        || !compute.session.digest(s.policy)
-        || (s.previous != "" && !compute.session.digest(s.previous)) {
+}
+
+pub fn parse_journal_phase(raw: String) -> JournalPhase {
+    if raw == "prepared" {
+        Prepared
+    } else if raw == "refused" {
+        Refused
+    } else {
+        Other
+    }
+}
+
+pub fn parse_journal(raw: JournalWire) -> Option[RolloutJournal] {
+    if raw.epoch == 0
+        || !compute.session.digest(raw.candidate)
+        || !compute.session.digest(raw.policy) {
         return None
     }
-    Some(take s)
+    let previous = optional_digest(raw.previous)?
+    Some(RolloutJournal(
+        phase: parse_journal_phase(raw.phase),
+        candidate: clone(raw.candidate),
+        epoch: raw.epoch,
+        previous: take previous,
+        policy: clone(raw.policy),
+        cause: clone(raw.cause),
+    ))
+}
+
+pub fn parse_selection(raw: SelectionWire) -> Option[SelectionBinding] {
+    if raw.epoch == 0
+        || !compute.session.digest(raw.generation)
+        || !compute.session.digest(raw.policy) {
+        return None
+    }
+    let previous = optional_digest(raw.previous)?
+    Some(SelectionBinding(
+        epoch: raw.epoch,
+        generation: clone(raw.generation),
+        previous: take previous,
+        policy: clone(raw.policy),
+        fenced: raw.fenced,
+    ))
+}
+
+fn selection(d: Dir) -> Option[ActiveRollout] waits {
+    if let Error(NotFound) = host.stat(d, "rollout/active.json") {
+        return Some(Unselected)
+    }
+    let raw = read_record::[SelectionWire](d, "rollout/active.json")?
+    Some(Active(parse_selection(raw)?))
+}
+
+fn read_journal(d: Dir) -> Option[RolloutJournal] waits {
+    let raw = read_record::[JournalWire](d, "rollout/journal.json")?
+    parse_journal(raw)
 }
 
 fn current(p: Pulse, now: u64) -> bool {
     p.sample.at_ms > 0 && p.sample.at_ms <= now && now - p.sample.at_ms < 6000
 }
 
-// job-launcher/custody.hirsel writes exactly these three LE words and
-// fsyncs one byte after drain and one after publisher confirmation.
-fn confirmed(record: Bytes, role: u64) -> bool {
-    list.len(record) == 26
-        && list.word_le::[u64](record, 0) == role
-        && list.word_le::[u64](record, 8) > 0
-        && list.word_le::[u64](record, 16) > 0
-        && list.word_le::[u64](record, 16) <= 134217728
-        && list.slice(record, 24, 26) == b"11"
+type ConfirmedAttempt {
+    role: u64,
+    duration_ms: u64,
+    memory_bytes: u64,
 }
 
-// One activation. A generation selected again at another epoch is another binding.
+fn parse_confirmed_attempt(record: Bytes, role: u64) -> Option[ConfirmedAttempt] {
+    if list.len(record) != 26 || list.slice(record, 24, 26) != b"11" {
+        return None
+    }
+    let parsed_role = list.word_le::[u64](record, 0)
+    let duration_ms = list.word_le::[u64](record, 8)
+    let memory_bytes = list.word_le::[u64](record, 16)
+    if parsed_role != role || duration_ms == 0 || memory_bytes == 0 || memory_bytes > 134217728 {
+        return None
+    }
+    Some(ConfirmedAttempt(role: parsed_role, duration_ms, memory_bytes))
+}
+
+fn confirmed(record: Bytes, role: u64) -> bool {
+    option.is_some(parse_confirmed_attempt(record, role))
+}
+
 type Binding {
     candidate: String,
     policy: String,
     epoch: u64,
-    previous: String,
+    previous: Option[String],
     drain: bool
 }
 
@@ -196,14 +310,16 @@ fn binding(
     candidate: String,
     policy: String,
     epoch: u64,
-    previous: String,
+    previous: Option[String],
     drain: bool,
 ) -> Option[Binding] {
-    if epoch == 0
-        || !compute.session.digest(candidate)
-        || !compute.session.digest(policy)
-        || (previous != "" && !compute.session.digest(previous)) {
+    if epoch == 0 || !compute.session.digest(candidate) || !compute.session.digest(policy) {
         return None
+    }
+    if let Some(prev) = view previous {
+        if !compute.session.digest(prev) {
+            return None
+        }
     }
     Some(Binding(
         candidate: clone(candidate),
@@ -214,40 +330,53 @@ fn binding(
     ))
 }
 
-fn serving(active: Selection) -> Option[Binding] {
-    if active.fenced {
+fn serving(active: ActiveRollout) -> Option[Binding] {
+    let Active(s) = view active else {
         return None
     }
-    binding(active.generation, active.policy, active.epoch, active.previous, false)
+    if s.fenced {
+        return None
+    }
+    binding(s.generation, s.policy, s.epoch, clone(s.previous), false)
 }
 
-fn contending(pending: Option[Journal], active: Selection) -> Option[Binding] {
+fn contending(pending: Option[RolloutJournal], active: ActiveRollout) -> Option[Binding] {
     let Some(j) = view pending else {
         return None
     }
-    if (j.phase != "prepared" && j.phase != "refused")
-        || j.epoch == 0
-        || active.epoch != j.epoch - 1
-        || active.generation != j.previous
-        || !active.fenced && j.candidate == active.generation {
-        return None
+    match j.phase {
+        Prepared | Refused => (),
+        Other => return None,
     }
-    binding(j.candidate, j.policy, j.epoch, j.previous, active.fenced)
+    match view active {
+        Unselected => {
+            if j.epoch != 1 || option.is_some(j.previous) {
+                return None
+            }
+            binding(j.candidate, j.policy, j.epoch, None, true)
+        },
+        Active(s) => {
+            if s.epoch != j.epoch - 1
+                || j.previous != Some(clone(s.generation))
+                || (!s.fenced && j.candidate == s.generation) {
+                return None
+            }
+            binding(j.candidate, j.policy, j.epoch, clone(j.previous), s.fenced)
+        },
+    }
 }
 
 fn bound(q: Qualification, b: Binding) -> bool {
-    q.candidate == b.candidate
-        && q.policy == b.policy
-        && q.epoch == b.epoch
-        && q.previous == b.previous
+    let Some(prev) = optional_digest(q.previous) else {
+        return false
+    }
+    q.candidate == b.candidate && q.policy == b.policy && q.epoch == b.epoch && prev == b.previous
 }
 
 fn fresh(q: Qualification, now: u64) -> bool {
     q.at_ms > 0 && q.at_ms <= now && now - q.at_ms < 30000
 }
 
-// One process writes every row of its generation, so those rows report the
-// same reservation and it counts once.
 fn occupancy(rows: List[Qualification]) -> Option[fleet_resources.vector.Vector] {
     let mut sum = fleet_resources.vector.zero()
     let mut seen: Map[String, fleet_resources.vector.Vector] = map.new()
@@ -264,7 +393,7 @@ fn occupancy(rows: List[Qualification]) -> Option[fleet_resources.vector.Vector]
     Some(sum)
 }
 
-fn receipt(p: Pulse, b: Binding, now: u64) -> Option[Receipt] {
+fn prove_qualification(p: Pulse, b: Binding, now: u64) -> Option[ProvenQualification] {
     let mut found: Option[Qualification] = None
     for row in p.proofs {
         if bound(row, b) {
@@ -298,7 +427,7 @@ fn receipt(p: Pulse, b: Binding, now: u64) -> Option[Receipt] {
             return None
         }
     }
-    Some(Receipt(
+    Some(ProvenQualification(
         role: "worker-\(p.sample.name)",
         candidate: clone(b.candidate),
         policy: clone(b.policy),
@@ -309,27 +438,27 @@ fn receipt(p: Pulse, b: Binding, now: u64) -> Option[Receipt] {
             int.checked_add(q.at_ms, 30000)?,
             int.checked_add(p.sample.at_ms, 6000)?,
         ),
-        build_ok,
-        test_ok,
-        wrong_role_refused: q.wrong_role_refused,
-        depot_verified: q.depot_verified,
-        ready: true,
-        shielded: false,
         drained: q.drained,
-        workers: [clone(q.build_pin)],
+        worker: clone(q.build_pin),
     ))
 }
 
-// The active selection and an eligible candidate each need their own evidence.
-pub fn receipts(
+fn matches_active_generation(generation: Option[String], active: ActiveRollout) -> bool {
+    match view active {
+        Unselected => option.is_none(generation),
+        Active(s) => generation == Some(clone(s.generation)),
+    }
+}
+
+pub fn proven_qualifications(
     p: Pulse,
-    pending: Option[Journal],
-    active: Selection,
+    pending: Option[RolloutJournal],
+    active: ActiveRollout,
     policy: String,
     now: u64,
-) -> List[Receipt] {
-    let mut out: List[Receipt] = []
-    if p.generation != active.generation
+) -> List[ProvenQualification] {
+    let mut out: List[ProvenQualification] = []
+    if !matches_active_generation(p.generation, active)
         || list.len(p.proofs) > 2
         || occupancy(p.proofs) != Some(p.sample.reserved) {
         return take out
@@ -341,8 +470,8 @@ pub fn receipts(
         if b.policy != policy {
             continue
         }
-        if let Some(take r) = receipt(p, b, now) {
-            list.push(mut out, take r)
+        if let Some(take q) = prove_qualification(p, b, now) {
+            list.push(mut out, take q)
         }
     }
     take out
@@ -469,23 +598,28 @@ type Peer {
     latest: Option[Pulse]
 }
 
+type ActivePublisher {
+    generation: String,
+    state: feed.State,
+}
+
 pub opaque type Collector {
     next: u64,
     peers: Map[u64, Peer],
-    generation: String,
-    publisher: Option[feed.State],
+    publisher: Option[ActivePublisher],
     refusals: List[String],
 }
 
 pub fn collector() -> Collector {
-    Collector(next: 0, peers: map.new(), generation: "", publisher: None, refusals: list.new())
+    Collector(next: 0, peers: map.new(), publisher: None, refusals: list.new())
 }
 
 pub fn drain_collector_logs(mut s: Collector) -> List[String] {
     replace(mut s.refusals, list.new())
 }
 
-fn publish_receipt(d: Dir, r: Receipt) -> Result[(), ()] waits {
+fn publish_receipt(d: Dir, q: ProvenQualification) -> Result[(), ()] waits {
+    let r = receipt_wire(q)
     let parent = std.dir.create_dir_all(d, "proofs/\(r.candidate)") ?=> |_| ()
     let raw = std.json.text(r) ?=> |_| ()
     std.file.replace(parent, "\(r.role).json", string.as_bytes(raw)) ?=> |_| ()
@@ -496,7 +630,15 @@ pub type Totals: codec {
     generation: String,
     at_ms: u64,
     stats: feed.Stats,
-    attempts: List[feed.Attempt]
+    attempts: List[feed.AttemptWire]
+}
+
+fn parse_attempts(raw: List[feed.AttemptWire]) -> Option[List[feed.Attempt]] {
+    let mut out: List[feed.Attempt] = []
+    for row in raw {
+        list.push(mut out, feed.parse_attempt(row)?)
+    }
+    Some(take out)
 }
 
 fn publish(
@@ -510,7 +652,7 @@ fn publish(
     let Some(active) = selection(d) else {
         return Error(())
     }
-    let pending = read_record::[Journal](d, "rollout/journal.json")
+    let pending = read_journal(d)
     let mut hosts: List[feed.Worker] = []
     for m in host_links.member_rows(h) {
         let Some(peer) = map.get(s.peers, m.node) else {
@@ -532,36 +674,40 @@ fn publish(
         let Some(take row) = feed.worker(p.sample, owner.build, owner.test_cost) else {
             continue
         }
-        for r in receipts(p, pending, active, cfg.policy, now) {
-            publish_receipt(out, r)?
+        for q in proven_qualifications(p, pending, active, cfg.policy, now) {
+            publish_receipt(out, q)?
         }
-        if p.generation == active.generation && !active.fenced {
-            list.push(mut hosts, take row)
+        if let Active(sel) = view active {
+            if !sel.fenced && p.generation == Some(clone(sel.generation)) {
+                list.push(mut hosts, take row)
+            }
         }
     }
-    if active.fenced || active.policy != cfg.policy {
+    let Active(sel) = view active else {
+        return Ok(())
+    }
+    if sel.fenced || sel.policy != cfg.policy {
         return Ok(())
     }
     let Some(take data) = read_record::[Totals](d, "totals.json") else {
         return Error(())
     }
-    if data.generation != active.generation || data.at_ms > now || now - data.at_ms >= 6000 {
+    if data.generation != sel.generation || data.at_ms > now || now - data.at_ms >= 6000 {
         return Error(())
     }
-    if s.generation != active.generation {
-        s
-            .publisher = Some(
-            feed.open(cfg.boot, cfg.invocation, active.generation, data.stats) ?=> |_| (),
-        )
-        s.generation = clone(active.generation)
-    }
-    let Some(take state) = replace(mut s.publisher, None) else {
+    let Totals(attempts: take raw_attempts, stats: take stats, ..) = take data
+    let Some(take attempts) = parse_attempts(raw_attempts) else {
         return Error(())
     }
-    let mut publisher = take state
-    let Totals(attempts: take attempts, stats: take stats, ..) = take data
-    let wrote = feed.publish(out, mut publisher, now, take hosts, take attempts, take stats)
-    s.publisher = Some(take publisher)
+    let mut active_pub = match replace(mut s.publisher, None) {
+        Some(take existing) if existing.generation == sel.generation => take existing,
+        _ => ActivePublisher(
+            generation: clone(sel.generation),
+            state: feed.open(cfg.boot, cfg.invocation, sel.generation, stats) ?=> |_| (),
+        ),
+    }
+    let wrote = feed.publish(out, mut active_pub.state, now, take hosts, take attempts, take stats)
+    s.publisher = Some(take active_pub)
     wrote ?=> |_| ()
     Ok(())
 }
@@ -705,7 +851,7 @@ fn measure(d: Dir, node: u64, incarnation: u64, ready: bool, now: u64) -> Option
     used.memory_bytes = total - free
     let mut margin = grant.funded
     margin.memory_bytes = order.min(free, margin.memory_bytes)
-    let pending = read_record::[Journal](d, "rollout/journal.json")
+    let pending = read_journal(d)
     let live: List[Option[Binding]] = [contending(pending, active), serving(active)]
     let mut proofs: List[Qualification] = []
     let mut holder = ""
@@ -744,9 +890,13 @@ fn measure(d: Dir, node: u64, incarnation: u64, ready: bool, now: u64) -> Option
         }
     }
     let reserved = occupancy(proofs)?
+    let (generation, fenced): (Option[String], bool) = match view active {
+        Unselected => (None, true),
+        Active(sel) => (Some(clone(sel.generation)), sel.fenced),
+    }
     let reason = if !ready {
         "catalog unavailable"
-    } else if active.fenced && !qualified {
+    } else if fenced && !qualified {
         "fenced"
     } else if pressure100 >= grant.pressure_limit100 {
         "cpu pressure"
@@ -770,7 +920,7 @@ fn measure(d: Dir, node: u64, incarnation: u64, ready: bool, now: u64) -> Option
     Some(Pulse(
         node,
         incarnation,
-        generation: clone(active.generation),
+        generation: take generation,
         sample: take sample,
         proofs: take proofs,
     ))

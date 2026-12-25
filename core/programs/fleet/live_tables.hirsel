@@ -1,9 +1,18 @@
-pub type ForkEvidence: codec + key + send = LiveParent | PinnedBase(CutIndex)
+pub type ForkEvidence: codec + key + send =
+    LiveParent
+    | PinnedBase(
+        index: CutIndex,
+        inspected: Option[(platform.operator.ForkInspection, platform.operator.InspectedFork)],
+    )
 
 pub type ForkHold: codec + key + send {
     reservation: platform.operator.ForkReservation,
-    evidence: ForkEvidence,
-    inspected: Option[(platform.operator.ForkInspection, platform.operator.InspectedFork)]
+    evidence: ForkEvidence
+}
+
+pub type HostPlaceCounts: codec + key + send {
+    requested: u64,
+    retained: u64
 }
 
 pub type ControlTables {
@@ -13,6 +22,7 @@ pub type ControlTables {
     places: store.Table[u64, PlaceRow],
     incumbent_generations: store.Table[u64, u64],
     removals: store.Table[u64, Removal],
+    removals_by_due: store.Index[(u64, u64), u64, Removal, ()],
     erase_orders: store.Table[u64, EraseDelivery],
     detached: store.Table[u64, DetachedHead],
     tombstones: store.Table[u64, TombstoneSweep],
@@ -25,9 +35,7 @@ pub type ControlTables {
     host_requested: store.Table[u64, HostRequest],
     fork_holds: store.Table[u64, ForkHold],
     fork_orders: store.Table[u64, (platform.operator.ForkFinish, Bytes)],
-    host_request_bytes: store.Table[u64, u64],
-    host_retained_bytes: store.Table[u64, u64],
-    removal_due: store.Table[(u64, u64), u8],
+    host_place_counts: store.Table[u64, HostPlaceCounts],
     horizon_clock: store.Cell[u64],
     horizon_revisions: store.Table[(Bytes, u64), HorizonRevisionRow],
     horizon_requests: store.Table[(Bytes, Bytes), u64],
@@ -58,12 +66,41 @@ type FormerRemovalPhase: codec + send was live.RemovalPhase =
     | Retained(u64)
     | Removed
 
+type FormerRetainedRemoval: codec + send {
+    pair: store.Claim,
+    receipt_digest: Option[u64],
+    receipt_len: Option[u64],
+    retired_at_ms: u64,
+    end_ms: u64
+}
+
 type FormerRemoval: codec + send was live.Removal {
     generation: u64,
     phase: FormerRemovalPhase,
     retirement: Option[store.horizon.SignedRetirement],
-    retained: Option[RetainedRemoval],
+    retained: Option[FormerRetainedRemoval],
     pool: Option[Bytes]
+}
+
+fn restore_retained_detail(
+    take old: FormerRetainedRemoval,
+    deadline: Option[u64],
+) -> Result[RetainedDetail, ()] {
+    let until_ms = match deadline {
+        Some(ms) => {
+            if old.end_ms != ms {
+                return Error(())
+            }
+            ms
+        },
+        None => old.end_ms,
+    }
+    let receipt = match (old.receipt_digest, old.receipt_len) {
+        (Some(digest), Some(len)) => Some(ReceiptDigest(digest, len)),
+        (None, None) => None,
+        _ => return Error(()),
+    }
+    Ok(RetainedDetail(pair: old.pair, receipt, retired_at_ms: old.retired_at_ms, until_ms))
 }
 
 fn restore_removal(
@@ -78,18 +115,24 @@ fn restore_removal(
         retained: take retained,
         pool: take pool,
     ) = take row
-    Ok(Removal(
-        generation: generation,
-        phase: match phase {
-            ReadyToErase => ReadyToErase,
-            Erasing => Erasing,
-            Retained(deadline) => Retained(until_ms: deadline),
-            Removed => Removed,
+    let state = match phase {
+        ReadyToErase => StateReadyToErase,
+        Erasing => StateErasing(take retirement),
+        Retained(deadline) => {
+            let Some(take old) = take retained else {
+                return Error(())
+            }
+            StateRetained(take retirement, restore_retained_detail(take old, Some(deadline))?)
         },
-        retirement: take retirement,
-        retained: take retained,
-        pool: take pool,
-    ))
+        Removed => {
+            let kept = match take retained {
+                Some(take old) => Some(restore_retained_detail(take old, None)?),
+                None => None,
+            }
+            StateRemoved(take retirement, take kept)
+        },
+    }
+    Ok(Removal(generation, state: take state, pool: take pool))
 }
 
 pub fn control_declare(mut d: store.Declare) -> Result[ControlTables, store.Error] {
@@ -113,11 +156,20 @@ pub fn control_declare(mut d: store.Declare) -> Result[ControlTables, store.Erro
     )?
     store.evolve(mut d, "fleet.removals", store.read_list(0, []), (), restore_removal)?
     let removal_codec: std.codec.Codec[Removal] = std.codec.of()
-    let removals = store.declare_table_with(
+    let mut removals = store.declare_table_with(
         mut d,
         "fleet.removals",
         std.codec.key_u64(),
         take removal_codec,
+    )?
+    let removal_due_key: std.codec.Key[(u64, u64)] = std.codec.key_of()
+    let removals_by_due = store.index(
+        mut d,
+        mut removals,
+        "due",
+        Unique,
+        by_removal_due,
+        take removal_due_key,
     )?
     let erase_codec: std.codec.Codec[EraseDelivery] = std.codec.of()
     let dispatches = store.declare_table_with(
@@ -182,24 +234,12 @@ pub fn control_declare(mut d: store.Declare) -> Result[ControlTables, store.Erro
         std.codec.key_u64(),
         take seat_codec,
     )?
-    let host_request_bytes = store.declare_table_with(
+    let counts_codec: std.codec.Codec[HostPlaceCounts] = std.codec.of()
+    let host_place_counts = store.declare_table_with(
         mut d,
-        "fleet.host_request_bytes",
+        "fleet.host_place_counts",
         std.codec.key_u64(),
-        std.codec.of_u64(),
-    )?
-    let host_retained_bytes = store.declare_table_with(
-        mut d,
-        "fleet.host_retained_bytes",
-        std.codec.key_u64(),
-        std.codec.of_u64(),
-    )?
-    let removal_due_key: std.codec.Key[(u64, u64)] = std.codec.key_of()
-    let removal_due = store.declare_table_with(
-        mut d,
-        "fleet.removal_due",
-        take removal_due_key,
-        std.codec.of_u8(),
+        take counts_codec,
     )?
     let cause: std.codec.Codec[disruption.Cause] = std.codec.of()
     let disruption_latch = store.declare_cell(mut d, "fleet.disruption_latch", cause)?
@@ -300,6 +340,7 @@ pub fn control_declare(mut d: store.Declare) -> Result[ControlTables, store.Erro
         places,
         incumbent_generations: store.finish(mut d, take generations)?,
         removals: store.finish(mut d, take removals)?,
+        removals_by_due: take removals_by_due,
         erase_orders: store.finish(mut d, take dispatches)?,
         detached: store.finish(mut d, take detached)?,
         tombstones: store.finish(mut d, take tombstones)?,
@@ -312,9 +353,7 @@ pub fn control_declare(mut d: store.Declare) -> Result[ControlTables, store.Erro
         host_requested: store.finish(mut d, take host_requested)?,
         fork_holds: store.finish(mut d, take fork_holds)?,
         fork_orders: store.finish(mut d, take fork_orders)?,
-        host_request_bytes: store.finish(mut d, take host_request_bytes)?,
-        host_retained_bytes: store.finish(mut d, take host_retained_bytes)?,
-        removal_due: store.finish(mut d, take removal_due)?,
+        host_place_counts: store.finish(mut d, take host_place_counts)?,
         horizon_clock,
         horizon_revisions: store.finish(mut d, take horizon_revisions)?,
         horizon_requests: store.finish(mut d, take horizon_requests)?,

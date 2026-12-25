@@ -34,7 +34,9 @@ pub fn pack_gc_config(
     Ok(PackGcConfig(grace_ms, staging_deadline_ms, max_deletes, cut_quota_bytes))
 }
 
-pub type CutState: codec + key + send = Staging | Pinned
+pub type CutPinPhase: codec + key + send =
+    CutStaging
+    | CutPinned(staged_bytes: u64, index: CutIndex)
 
 pub type CutPin: codec + send {
     tenant: Bytes,
@@ -43,13 +45,11 @@ pub type CutPin: codec + send {
     place: u64,
     scope: Inline[u8, 32],
     resident: u64,
-    state: CutState,
     generation: u64,
     created_ms: u64,
     until_ms: u64,
     budget_bytes: u64,
-    staged_bytes: u64,
-    index: CutIndex
+    phase: CutPinPhase
 }
 
 pub type CutRefusal: send =
@@ -142,21 +142,11 @@ pub fn cut_pin_stage(
         place,
         scope,
         resident,
-        state: Staging,
         generation: 0,
         created_ms: now_ms,
         until_ms,
         budget_bytes,
-        staged_bytes: 0,
-        index: CutIndex(
-            tenant: clone(tenant),
-            cut: id,
-            generation: 0,
-            scope,
-            rows: 0,
-            directory_bytes: 0,
-            root: std.sha256.hash(b""),
-        ),
+        phase: CutStaging,
     )
     let ran = store.run(
         mut db,
@@ -209,7 +199,6 @@ pub fn cut_pin_stage(
             store.put(mut tx, e.0.1, clone(e.1.0), after)?
             let mut row = clone(e.2)
             row.generation = generation
-            row.index.generation = generation
             store.put(mut tx, e.0.0, clone(e.1), row)?
             Ok(Ok(generation))
         },
@@ -270,7 +259,10 @@ pub fn cut_pin_flip(
                 return Ok(Error(CutExpired))
             }
             let (generation, total, now, deadline) = e.2
-            if row.generation != generation || row.state != Staging {
+            let CutStaging = view row.phase else {
+                return Ok(Error(CutExpired))
+            }
+            if row.generation != generation {
                 return Ok(Error(CutExpired))
             }
             if now >= row.until_ms || now >= int.saturating_add(row.created_ms, deadline) {
@@ -279,13 +271,21 @@ pub fn cut_pin_flip(
             if total > row.budget_bytes {
                 return Ok(Error(CutBudget))
             }
-            let mut pinned = clone(row)
-            pinned.index.root = std.sha256.hash(e.3.0)
-            pinned.index.rows = e.3.1
-            pinned.index.directory_bytes = list.len(e.3.0)
+            let Some(cut) = store.restore_point_cut(row.point) else {
+                return Ok(Error(CutExpired))
+            }
+            let index = CutIndex(
+                tenant: clone(row.tenant),
+                cut: take cut,
+                generation,
+                scope: row.scope,
+                rows: e.3.1,
+                directory_bytes: list.len(e.3.0),
+                root: std.sha256.hash(e.3.0),
+            )
             store.put(mut tx, e.0.cut_index_dirs, generation, clone(e.3.0))?
-            pinned.state = Pinned
-            pinned.staged_bytes = total
+            let mut pinned = clone(row)
+            pinned.phase = CutPinned(staged_bytes: total, index: take index)
             store.put(mut tx, e.0.cut_pins, clone(e.1), pinned)?
             // A repin of a lapsed key is live again: its `Find` must not answer 21.
             let _ = store.delete(mut tx, e.0.cut_lapses, e.1)?
@@ -365,7 +365,7 @@ pub fn cut_pins_expire(
                     continue
                 }
                 cut_pin_drop(mut tx, e.0, row.generation, clone(at), row.budget_bytes)?
-                if row.state == Pinned {
+                if let CutPinned(..) = view row.phase {
                     if let Some(cut) = store.restore_point_cut(row.point) {
                         cut_lapse_put(
                             mut tx,
@@ -389,9 +389,9 @@ pub fn cut_pins_expire(
 }
 
 fn cut_pin_ended(row: CutPin, deadline_ms: u64, now_ms: u64) -> bool {
-    match row.state {
-        Staging => now_ms >= int.saturating_add(row.created_ms, deadline_ms),
-        Pinned => now_ms >= row.until_ms,
+    match view row.phase {
+        CutStaging => now_ms >= int.saturating_add(row.created_ms, deadline_ms),
+        CutPinned(..) => now_ms >= row.until_ms,
     }
 }
 
@@ -496,7 +496,7 @@ fn gc_cut_inventory(
     let mut owned: Map[String, ()] = map.new()
     while let Some(((tenant, key), row)) = store.next(reader, mut rows) ?=> |_| Storage {
         map.insert(mut owned, store.cut_dir_root("", tenant, key, row.generation), ())
-        if row.state == Pinned {
+        if let CutPinned(..) = view row.phase {
             let at = CutGeneration(
                 tenant: clone(tenant),
                 key: clone(key),

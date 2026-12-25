@@ -31,15 +31,46 @@ pub type Peer {
 
 pub type Cause: codec + key + send = ObserverLag | ZoneMajority(fleet_kernel.roster.Domain)
 
-pub type Status: codec + send {
-    trip: Option[Cause],
-    domain: Option[fleet_kernel.roster.Domain],
+pub type DomainCounts: codec + key + send {
+    domain: fleet_kernel.roster.Domain,
     eligible: u64,
     suspect: u64,
     unknown: u64,
-    insufficient: bool,
+    insufficient: bool
+}
+
+pub type WindowCounts: codec + key + send {
+    counts: Option[DomainCounts],
     healthy_windows: u64,
     controller_incarnation: u64
+}
+
+pub type Status: codec + key + send = Healthy(WindowCounts) | Tripped(Cause, WindowCounts)
+
+pub fn window(s: Status) -> WindowCounts {
+    match s {
+        Healthy(w) => w,
+        Tripped(_, w) => w,
+    }
+}
+
+pub fn trip(s: Status) -> Option[Cause] {
+    match s {
+        Healthy(_) => None,
+        Tripped(cause, _) => Some(cause),
+    }
+}
+
+pub fn counts(s: Status) -> Option[DomainCounts] {
+    window(s).counts
+}
+
+pub fn healthy_windows(s: Status) -> u64 {
+    window(s).healthy_windows
+}
+
+pub fn controller_incarnation(s: Status) -> u64 {
+    window(s).controller_incarnation
 }
 
 type Vote {
@@ -82,6 +113,11 @@ pub opaque type Observer {
 }
 
 pub fn start(epoch: u64, now: u64, revision: u64, latch: Option[Cause]) -> Observer {
+    let w = WindowCounts(counts: None, healthy_windows: 0, controller_incarnation: epoch)
+    let status = match latch {
+        Some(cause) => Tripped(cause, w),
+        None => Healthy(w),
+    }
     Observer(
         origin: now,
         last_tick: now,
@@ -92,16 +128,7 @@ pub fn start(epoch: u64, now: u64, revision: u64, latch: Option[Cause]) -> Obser
         clean: true,
         pairs: map.new(),
         paths: map.new(),
-        status: Status(
-            trip: latch,
-            domain: None,
-            eligible: 0,
-            suspect: 0,
-            unknown: 0,
-            insufficient: false,
-            healthy_windows: 0,
-            controller_incarnation: epoch,
-        ),
+        status,
     )
 }
 
@@ -155,7 +182,7 @@ pub fn observe_transit(
     controller_to_witness: Option[List[fleet_kernel.survival.Dependency]],
     witness_to_target: Option[List[fleet_kernel.survival.Dependency]],
 ) {
-    if p.epoch != o.status.controller_incarnation || p.window != o.window {
+    if p.epoch != controller_incarnation(o.status) || p.window != o.window {
         return
     }
     let Some(pair) = map.get(o.pairs, p.target.node) else {
@@ -191,7 +218,7 @@ pub fn observe_transit(
 
 fn independent(o: Observer, pair: Pair) -> bool {
     let a = Probe(
-        epoch: o.status.controller_incarnation,
+        epoch: controller_incarnation(o.status),
         window: o.window,
         target: pair.target,
         witness: pair.first.witness,
@@ -216,7 +243,7 @@ fn independent(o: Observer, pair: Pair) -> bool {
 
 fn accept(mut o: Observer, answer: Answer) {
     let p = answer.probe
-    if p.epoch != o.status.controller_incarnation || p.window != o.window {
+    if p.epoch != controller_incarnation(o.status) || p.window != o.window {
         return
     }
     let Some(existing) = option.copied(map.get(o.pairs, p.target.node)) else {
@@ -241,7 +268,12 @@ fn accept(mut o: Observer, answer: Answer) {
 pub fn excuse_wait(mut o: Observer, now: u64, waited: u64) {
     if now - o.last_tick > 2 * TICK && waited != 0 {
         o.clean = false
-        o.status.healthy_windows = 0
+        let mut w = window(o.status)
+        w.healthy_windows = 0
+        o.status = match o.status {
+            Healthy(_) => Healthy(w),
+            Tripped(cause, _) => Tripped(cause, w),
+        }
     }
     o.last_tick = order.min(now, int.saturating_add(o.last_tick, waited))
 }
@@ -250,10 +282,19 @@ pub fn check_lag(mut o: Observer, now: u64) -> bool {
     if now - o.last_tick <= 2 * TICK {
         return false
     }
-    if o.status.trip == None {
-        o.status.trip = Some(ObserverLag)
+    let cause = match o.status {
+        Tripped(c, _) => c,
+        Healthy(_) => ObserverLag,
     }
-    o.status.healthy_windows = 0
+    o
+        .status = Tripped(
+        cause,
+        WindowCounts(
+            counts: None,
+            healthy_windows: 0,
+            controller_incarnation: controller_incarnation(o.status),
+        ),
+    )
     o.clean = false
     true
 }
@@ -326,7 +367,7 @@ pub fn sample(
                             list.push(
                                 mut requests,
                                 Probe(
-                                    epoch: o.status.controller_incarnation,
+                                    epoch: controller_incarnation(o.status),
                                     window,
                                     target: p.slot,
                                     witness: v.witness,
@@ -363,11 +404,8 @@ pub fn sample(
     }
     let mut healthy = true
     let mut rank = 0u64
-    o.status.domain = None
-    o.status.eligible = 0
-    o.status.suspect = 0
-    o.status.unknown = 0
-    o.status.insufficient = false
+    let mut latched = trip(o.status)
+    let mut top: Option[DomainCounts] = None
     for p in peers {
         let Some(value) = map.remove(mut domains, p.domain) else {
             continue
@@ -396,49 +434,61 @@ pub fn sample(
             }
             if count.suspect > count.eligible / 2 {
                 priority = 5
-                if o.status.trip == None {
-                    o.status.trip = Some(ZoneMajority(p.domain))
+                if latched == None {
+                    latched = Some(ZoneMajority(p.domain))
                 }
             }
         }
-        if let Some(ZoneMajority(domain)) = o.status.trip {
+        if let Some(ZoneMajority(domain)) = latched {
             if domain == p.domain {
                 priority = 6
             }
         }
         if priority > rank {
             rank = priority
-            o.status.domain = Some(p.domain)
-            o.status.eligible = count.eligible
-            o.status.suspect = count.suspect
-            o.status.unknown = count.unknown
-            o.status.insufficient = count.insufficient
+            top = Some(DomainCounts(
+                domain: p.domain,
+                eligible: count.eligible,
+                suspect: count.suspect,
+                unknown: count.unknown,
+                insufficient: count.insufficient,
+            ))
         }
     }
-    if let Some(ZoneMajority(domain)) = o.status.trip {
-        if o.status.domain != Some(domain) {
-            o.status.domain = Some(domain)
-            o.status.eligible = 0
-            o.status.suspect = 0
-            o.status.unknown = 0
-            o.status.insufficient = false
+    if let Some(ZoneMajority(domain)) = latched {
+        let matches = match top {
+            Some(c) => c.domain == domain,
+            None => false,
+        }
+        if !matches {
+            top = None
         }
     }
     if crossed {
         o.clean = true
     }
+    let mut hw = healthy_windows(o.status)
     if changed || lag || !healthy {
         o.clean = false
-        o.status.healthy_windows = 0
+        hw = 0
     } else if crossed {
         if complete {
-            o.status.healthy_windows = order.min(2u64, o.status.healthy_windows + 1)
-            if o.status.healthy_windows == 2 {
-                o.status.trip = None
+            hw = order.min(2u64, hw + 1)
+            if hw == 2 {
+                latched = None
             }
         } else {
-            o.status.healthy_windows = 0
+            hw = 0
         }
+    }
+    let w = WindowCounts(
+        counts: top,
+        healthy_windows: hw,
+        controller_incarnation: controller_incarnation(o.status),
+    )
+    o.status = match latched {
+        Some(cause) => Tripped(cause, w),
+        None => Healthy(w),
     }
     o.last_sample = now
     take requests

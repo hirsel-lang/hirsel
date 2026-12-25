@@ -741,10 +741,13 @@ fn competing_receipts(
     let row = option
         .unwrap(result
         .unwrap(store.get(reader, store.snapshot(cl.db), cl.control.tables.removals, 2u64)))
-    let pinned = option.unwrap(clone(row.retained))
+    let pinned = option.unwrap(live.removal_retained(row))
     let len = list.len(winner.receipt)
-    assert(pinned.pair == winner.pair && pinned.receipt_len == Some(len))
-    assert(pinned.receipt_digest == Some(std.check.xxh3(winner.receipt, 0, len)))
+    assert(
+        pinned.pair == winner.pair
+            && pinned.receipt
+                == Some(live.ReceiptDigest(digest: std.check.xxh3(winner.receipt, 0, len), len)),
+    )
     move_done(take cl)
 }
 
@@ -867,11 +870,19 @@ fn fleet_retained_place_survives_controller_and_node_loss(
         move_step(mut cl, clock, random)
     }
     cl.fleet_ms = Some(t0 + days(100) + 7200000u64)
-    let successor = fleet_control.take_over_retained_control(at, tasks, clock, random, id)
+    let mut successor = fleet_control.take_over_retained_control(at, tasks, clock, random, id)
     let won = result.unwrap(store.claim_of(successor))
     assert(won.epoch == first.epoch + 1 && won.holder != first.holder)
+    let mut decl = result.unwrap(store.declare(successor, Migrate))
+    let cell = result.unwrap(host_links.declare(mut decl))
+    let tables = result.unwrap(live.control_declare(mut decl))
+    let dt = result.unwrap(live.delivery_declare(mut decl, store.snapshot(successor)))
+    let _ = result.unwrap(steering.declare(mut decl))
+    let _ = result.unwrap(store.seal(mut successor, take decl))
     let deposed = replace(mut cl.db, take successor)
     let _ = store.close(take deposed)
+    cl.cell = cell
+    cl.control.tables = tables
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let keys = result.unwrap(host.mkdtemp(directory, mut name))
     if let Some(_) = fleet_control.retention_signer(keys, random) {
@@ -894,12 +905,7 @@ fn fleet_retained_place_survives_controller_and_node_loss(
     }
     cl
         .deliveries = result
-        .unwrap(live.delivery_open(
-        cl.db,
-        cl.control.tables.removals,
-        clone(cl.deliveries.tables),
-        take provisioned,
-    ))
+        .unwrap(live.delivery_open(cl.db, cl.control.tables.removals, take dt, take provisioned))
     reopen_monitored(mut cl, clock, random)
     for _ in 0u64 .. 4 {
         move_step(mut cl, clock, random)
@@ -1116,8 +1122,12 @@ fn fleet_delivers_a_fragmented_erase_order(
                 2u64,
                 live.HostRequest(node: 2, request: b"law"),
             )?
-            store.put(mut tx, tables.host_request_bytes, 2u64, 4096u64)?
-            store.put(mut tx, tables.host_retained_bytes, 2u64, 4096u64)
+            store.put(
+                mut tx,
+                tables.host_place_counts,
+                2u64,
+                live.HostPlaceCounts(requested: 1u64, retained: 1u64),
+            )
         },
     ))
     let Committed(done) = slots else {
@@ -1203,10 +1213,10 @@ fn fleet_delivers_a_fragmented_erase_order(
             .unwrap(store.get(
             reader,
             store.snapshot(cl.db),
-            cl.control.tables.host_retained_bytes,
+            cl.control.tables.host_place_counts,
             2u64,
         ))
-            == Some(4096u64),
+            == Some(live.HostPlaceCounts(requested: 0u64, retained: 1u64)),
     )
     move_done(take cl)
 }
@@ -1408,22 +1418,33 @@ fn send_law_nonuse(
     relay_stream_proof(mut cl, clock, random, coverage, sig)
 }
 
-fn set_retention_index(mut cl: MoveCluster, old: u64, next: u64, phase: u64) waits {
+fn set_retention_deadline(mut cl: MoveCluster, until_ms: u64) waits {
     let updated = result
         .unwrap(store.run(
         mut cl.db,
         None,
-        (store.copy_env(cl.control.tables), old, next, phase),
+        (store.copy_env(cl.control.tables), until_ms),
         fn(mut tx, e) -> Result[(), store.Error] {
-            let mut row = option.unwrap(store.fetch(tx, e.0.removals, 2u64)?)
-            row.phase = Retained(until_ms: e.3)
-            store.put(mut tx, e.0.removals, 2u64, row)?
-            let _ = store.delete(mut tx, e.0.removal_due, (e.1, 2u64))?
-            store.put(mut tx, e.0.removal_due, (e.2, 2u64), 0u8)
+            let row = option.unwrap(store.fetch(tx, e.0.removals, 2u64)?)
+            let StateRetained(ret, old_detail) = view row.state else {
+                return Error(Conflict("expected StateRetained"))
+            }
+            let mut detail = clone(old_detail)
+            detail.until_ms = e.1
+            store.put(
+                mut tx,
+                e.0.removals,
+                2u64,
+                live.Removal(
+                    generation: row.generation,
+                    state: StateRetained(clone(ret), take detail),
+                    pool: clone(row.pool),
+                ),
+            )
         },
     ))
     let Committed(done) = updated else {
-        fail("retained index update failed")
+        fail("retained deadline update failed")
     }
     let _ = result.unwrap(store.durable(mut cl.db, done.ticket))
 }
@@ -1440,11 +1461,8 @@ fn retained_erase_rechecks_index_and_phase(
     let _ = retained_install(cl, clock, random, detach, clone(detach.retirement))
     let end = await_retained(mut cl, clock, random)
     let before = controller_requests(cl.head_monitors, [S3Erase])
-    set_retention_index(mut cl, end, end - 1, end)
     before_retained_due(mut cl, clock, random, end)
-    set_retention_index(mut cl, end - 1, end - 1, end - 1)
-    before_retained_due(mut cl, clock, random, end)
-    set_retention_index(mut cl, end - 1, end, end + 1)
+    set_retention_deadline(mut cl, end + 1)
     cl.fleet_ms = Some(end)
     move_step(mut cl, clock, random)
     assert(option.is_none(finish_designation(cl)))
@@ -1453,7 +1471,18 @@ fn retained_erase_rechecks_index_and_phase(
         .is_none(result
         .unwrap(store.get(rd, store.snapshot(cl.db), cl.control.tables.tombstones, 2u64))))
     assert(controller_requests(cl.head_monitors, [S3Erase]) == before)
-    set_retention_index(mut cl, end, end, end)
+    set_retention_deadline(mut cl, end)
     let _ = designate_at_due(mut cl, clock, random, end)
+    let rd2 = result.unwrap(store.reader(cl.db))
+    let snap2 = store.snapshot(cl.db)
+    let Some(row2) = result.unwrap(store.get(rd2, snap2, cl.control.tables.removals, 2u64)) else {
+        fail("removal missing after finish designation")
+    }
+    let StateFinishing(..) = view row2.state else {
+        fail("finish designation did not transition removal to StateFinishing")
+    }
+    let mut due_rows = result
+        .unwrap(store.find(rd2, snap2, cl.control.tables.removals_by_due, Unbounded, Unbounded))
+    assert(option.is_none(result.unwrap(store.next(rd2, mut due_rows))))
     move_done(take cl)
 }

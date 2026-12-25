@@ -1,31 +1,39 @@
 // The trace observer supplies the same local alias for an exact retry.
 // Neither request bytes nor evidence generations enter durable state.
-pub type DecisionIdentity: key {
+pub type PlanIdentity: key {
     request_alias: u64,
     place: u64,
-    plan_digest: Option[u64],
-    revision: Option[fleet_kernel.survival.Revision],
+    plan_digest: u64,
+    revision: fleet_kernel.survival.Revision,
     end_boot_ns: Option[u64]
 }
 
 pub type DecisionMode: key = Preview | Live
 
-pub type DecisionResult: key =
+pub type EvaluatedOutcome: key =
     Selected(u64, u64, fleet_kernel.placement.Basis)
     | Refused(MoveError)
-    | Reconciled(Result[(u64, u64), MoveError])
 
-pub type PlacementDecision: key {
-    identity: DecisionIdentity,
+pub type ReplayOutcome: key = Reconciled(Result[(u64, u64), MoveError]) | ReplayConflict
+
+pub type EvaluatedDecision: key {
+    identity: PlanIdentity,
     mode: DecisionMode,
     boot_now: u64,
     candidates: List[fleet_kernel.survival.Target],
-    decision: DecisionResult,
-    replayed: bool
+    outcome: EvaluatedOutcome
 }
 
-// Discard an incomparable window as a whole, keeping the reviewed plan.
-fn bind_decision(mut input: PlacementInput) -> DecisionIdentity {
+pub type ReplayedDecision: key {
+    request_alias: u64,
+    place: u64,
+    boot_now: u64,
+    outcome: ReplayOutcome
+}
+
+pub type PlacementDecision: key = Evaluated(EvaluatedDecision) | Replayed(ReplayedDecision)
+
+fn bind_decision(mut input: PlacementInput) -> PlanIdentity {
     let end_boot_ns = match view input.plan.window {
         Some(
             window,
@@ -38,45 +46,36 @@ fn bind_decision(mut input: PlacementInput) -> DecisionIdentity {
     if end_boot_ns == None {
         input.plan.window = None
     }
-    DecisionIdentity(
+    PlanIdentity(
         request_alias: input.request_alias,
         place: input.command.place,
-        plan_digest: Some(input.plan_digest),
-        revision: Some(input.plan.policy.revision),
+        plan_digest: input.plan_digest,
+        revision: input.plan.policy.revision,
         end_boot_ns,
     )
 }
 
 fn projected(
-    identity: DecisionIdentity,
+    identity: PlanIdentity,
     mode: DecisionMode,
     boot_now: u64,
     take evaluation: fleet_kernel.placement.Evaluation,
     reason: MoveError,
-) -> PlacementDecision {
-    let decision: DecisionResult = match evaluation.target {
+) -> EvaluatedDecision {
+    let outcome: EvaluatedOutcome = match evaluation.target {
         Some(t) => Selected(t.node, t.incarnation, evaluation.basis),
         None => Refused(clone(reason)),
     }
     let fleet_kernel.placement.Evaluation(candidates: take candidates, ..) = take evaluation
-    PlacementDecision(
-        identity,
-        mode,
-        boot_now,
-        candidates: take candidates,
-        decision: take decision,
-        replayed: false,
-    )
+    EvaluatedDecision(identity, mode, boot_now, candidates: take candidates, outcome: take outcome)
 }
 
-// Views have already passed the command's admission, resource and affinity
-// checks. Preview cannot open a Store, stage an assignment or send a result.
 pub fn preview_placement(
     input: PlacementInput,
     views: List[fleet_kernel.placement.ScoreView],
     limits: fleet_kernel.placement.Limits,
     now: u64,
-) -> PlacementDecision {
+) -> EvaluatedDecision {
     let mut facts = clone(input)
     let identity = bind_decision(mut facts)
     let PlacementInput(plan: take plan, ..) = take facts
@@ -130,94 +129,83 @@ pub fn replay_decision(
     request_alias: u64,
     now: u64,
 ) -> PlacementDecision {
-    let decision: DecisionResult = if earlier.command == command {
+    let outcome: ReplayOutcome = if earlier.command == command {
         Reconciled(clone(earlier.verdict))
     } else {
-        Refused(PlacementConflict)
+        ReplayConflict
     }
-    PlacementDecision(
-        identity: DecisionIdentity(
-            request_alias,
-            place: command.place,
-            plan_digest: None,
-            revision: None,
-            end_boot_ns: None,
-        ),
-        mode: Live,
+    Replayed(ReplayedDecision(
+        request_alias,
+        place: command.place,
         boot_now: now,
-        candidates: list.new(),
-        decision: take decision,
-        replayed: true,
-    )
+        outcome: take outcome,
+    ))
 }
 
-// The scheduler interns complete input pages and refusal reasons. On replay
-// only its original record can supply the old basis and volatile revisions.
 pub fn scheduler_decision(
     record: PlacementDecision,
     page_alias: Option[u64],
     reason_alias: u64,
     original: Option[topology.replay.PlacementDecision],
 ) -> Option[topology.replay.PlacementDecision] {
-    if let Reconciled(result) = view record.decision {
-        let Some(prior) = view original else {
-            return None
-        }
-        if !record.replayed
-            || prior.replayed
-            || prior.identity.request != record.identity.request_alias
-            || prior.identity.place != record.identity.place
-            || page_alias != None {
-            return None
-        }
-        let Chosen(verdict) = prior.decision else {
-            return None
-        }
-        match (result, verdict) {
-            (Ok((node, inc)), Selected(n, i, _)) if node == n && inc == i => (),
-            (Error(_), Refused(code)) if code == reason_alias => (),
-            _ => return None,
-        }
-        return Some(topology.replay.PlacementDecision(
-            identity: prior.identity,
-            mode: Live,
-            boot_now: record.boot_now,
-            candidates_digest: None,
-            candidates: list.new(),
-            decision: Reconciled(prior.identity, verdict),
-            replayed: true,
-        ))
+    match record {
+        Replayed(r) => {
+            let Reconciled(result) = r.outcome else {
+                return None
+            }
+            let Some(topology.replay.Evaluated(prior)) = view original else {
+                return None
+            }
+            if prior.identity.request != r.request_alias
+                || prior.identity.place != r.place
+                || page_alias != None {
+                return None
+            }
+            match (result, prior.verdict) {
+                (Ok((node, inc)), Selected(n, i, _)) if node == n && inc == i => (),
+                (Error(_), Refused(code)) if code == reason_alias => (),
+                _ => return None,
+            }
+            Some(topology
+                .replay
+                .Reconciled(topology.replay.ReconciledPlacement(
+                identity: prior.identity,
+                boot_now: r.boot_now,
+                verdict: prior.verdict,
+            )))
+        },
+        Evaluated(ev) => {
+            let identity = topology.replay.PlacementIdentity(
+                request: ev.identity.request_alias,
+                place: ev.identity.place,
+                policy_revision: ev.identity.revision.policy,
+                snapshot_revision: ev.identity.revision.snapshot,
+                demand_window_end_boot_ns: ev.identity.end_boot_ns,
+            )
+            let verdict: topology.replay.Verdict = match ev.outcome {
+                Selected(n, i, Completion) => Selected(n, i, Completion),
+                Selected(n, i, Load) => Selected(n, i, Load),
+                Selected(n, i, Pinned) => Selected(n, i, Pinned),
+                Refused(_) => Refused(reason_alias),
+            }
+            let mut candidates: List[(u64, u64)] = list.new()
+            for target in ev.candidates {
+                list.push(mut candidates, (target.node, target.incarnation))
+            }
+            let mode: topology.replay.Mode = match ev.mode {
+                Preview => Preview,
+                Live => Live,
+            }
+            Some(topology
+                .replay
+                .Evaluated(topology.replay.EvaluatedPlacement(
+                identity,
+                mode,
+                boot_now: ev.boot_now,
+                candidates_digest: page_alias,
+                candidates: take candidates,
+                verdict,
+            )))
+        },
     }
-    let revision = record.identity.revision?
-    let identity = topology.replay.PlacementIdentity(
-        request: record.identity.request_alias,
-        place: record.identity.place,
-        policy_revision: revision.policy,
-        snapshot_revision: revision.snapshot,
-        demand_window_end_boot_ns: record.identity.end_boot_ns,
-    )
-    let verdict: topology.replay.Verdict = match view record.decision {
-        Selected(n, i, Completion) => Selected(n, i, Completion),
-        Selected(n, i, Load) => Selected(n, i, Load),
-        Selected(n, i, Pinned) => Selected(n, i, Pinned),
-        Refused(_) => Refused(reason_alias),
-        Reconciled(_) => return None,
-    }
-    let mut candidates: List[(u64, u64)] = list.new()
-    for target in record.candidates {
-        list.push(mut candidates, (target.node, target.incarnation))
-    }
-    let mode: topology.replay.Mode = match record.mode {
-        Preview => Preview,
-        Live => Live,
-    }
-    Some(topology.replay.PlacementDecision(
-        identity,
-        mode,
-        boot_now: record.boot_now,
-        candidates_digest: page_alias,
-        candidates: take candidates,
-        decision: Chosen(verdict),
-        replayed: false,
-    ))
 }

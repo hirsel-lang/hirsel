@@ -512,14 +512,15 @@ fn next_unproven_stream(
 }
 
 fn unfounded_pin(removal: Removal, recorded: DetachedHead) -> bool {
-    if let Some(pin) = view removal.retained {
-        return recorded.store == None
-            && recorded.pair.epoch == 1
-            && recorded.pair == pin.pair
-            && recorded.generation == removal.generation
-            && removal.retirement == None
+    match view removal.state {
+        StateRetained(None, pin) | StateFinishing(None, pin) => {
+            recorded.store == None
+                && recorded.pair.epoch == 1
+                && recorded.pair == pin.pair
+                && recorded.generation == removal.generation
+        },
+        _ => false,
     }
-    false
 }
 
 fn stream_clearing(
@@ -528,7 +529,7 @@ fn stream_clearing(
     recorded: DetachedHead,
     entry: platform.operator.StreamEntry,
 ) -> Option[platform.operator.StreamClearing] {
-    let Some(pin) = view removal.retained else {
+    let Some(pin) = removal_retained(removal) else {
         return None
     }
     let id = recorded.store?
@@ -587,7 +588,7 @@ fn record_nonuse(
                 return Ok(false)
             }
             if removal.generation != e.2.removal
-                || removal.phase == Removed
+                || removal_phase(removal) == Removed
                 || store.fetch(tx, e.1.streams, clone(item))? != Some(e.2.through) {
                 return Ok(false)
             }
@@ -666,7 +667,7 @@ fn record_clearance(
             let Some(pending) = store.fetch(tx, e.0, item.place)? else {
                 return Ok(false)
             }
-            let Retained(..) = pending.phase else {
+            let StateRetained(..) = view pending.state else {
                 return Ok(false)
             }
             if pending.generation != e.2.clearing.removal
@@ -842,10 +843,10 @@ fn request_clearance(
     let Some(removal) = store.get(reader, snap, c.tables.removals, place) ?=> |_| Storage else {
         return Ok(limit)
     }
-    let Retained(until_ms) = removal.phase else {
+    let StateRetained(_, detail) = view removal.state else {
         return Ok(limit)
     }
-    if now_ms < until_ms {
+    if now_ms < detail.until_ms {
         return Ok(limit)
     }
     let Some(recorded) = store.get(reader, snap, c.tables.detached, place) ?=> |_| Storage else {
@@ -990,20 +991,46 @@ pub type RemovalPhase: key + codec + send =
     | Retained(until_ms: u64)
     | Removed
 
-pub type RetainedRemoval: codec + send {
-    pair: store.Claim,
-    receipt_digest: Option[u64],
-    receipt_len: Option[u64],
-    retired_at_ms: u64,
-    end_ms: u64
+pub type ReceiptDigest: codec + key + send {
+    digest: u64,
+    len: u64
 }
+
+pub type RetainedDetail: codec + send {
+    pair: store.Claim,
+    receipt: Option[ReceiptDigest],
+    retired_at_ms: u64,
+    until_ms: u64
+}
+
+pub type RemovalState: codec + send =
+    StateReadyToErase
+    | StateErasing(Option[store.horizon.SignedRetirement])
+    | StateRetained(Option[store.horizon.SignedRetirement], RetainedDetail)
+    | StateFinishing(Option[store.horizon.SignedRetirement], RetainedDetail)
+    | StateRemoved(Option[store.horizon.SignedRetirement], Option[RetainedDetail])
 
 pub type Removal: codec + send {
     generation: u64,
-    phase: RemovalPhase,
-    retirement: Option[store.horizon.SignedRetirement],
-    retained: Option[RetainedRemoval],
+    state: RemovalState,
     pool: Option[Bytes]
+}
+
+pub fn removal_phase(row: Removal) -> RemovalPhase {
+    match view row.state {
+        StateReadyToErase => ReadyToErase,
+        StateErasing(..) => Erasing,
+        StateRetained(_, detail) | StateFinishing(_, detail) => Retained(until_ms: detail.until_ms),
+        StateRemoved(..) => Removed,
+    }
+}
+
+pub fn removal_retained(row: Removal) -> Option[RetainedDetail] {
+    match view row.state {
+        StateRetained(_, detail) | StateFinishing(_, detail) => Some(clone(detail)),
+        StateRemoved(_, retained) => clone(retained),
+        StateReadyToErase | StateErasing(..) => None,
+    }
 }
 
 /// `retire` ends the seated identity in the removal's own transaction. A refused order or
@@ -1044,11 +1071,11 @@ pub fn record_removal(
     }
     let reader = store.reader(db) ?=> |_| Storage
     if let Some(record) = store.get(reader, snap, control.removals, place) ?=> |_| Storage {
-        let has_window = match view record.retained {
-            Some(pin) => pin.end_ms > pin.retired_at_ms,
+        let has_window = match removal_retained(record) {
+            Some(pin) => pin.until_ms > pin.retired_at_ms,
             None => false,
         }
-        return Ok(RemovalRecorded(record.generation, record.phase, has_window))
+        return Ok(RemovalRecorded(record.generation, removal_phase(record), has_window))
     }
     let active = store.get(reader, snap, control.places, place) ?=> |_| Storage
     let order = store.get(reader, snap, orders.orders, place) ?=> |_| Storage
@@ -1079,12 +1106,15 @@ pub fn record_removal(
     let Some(generation) = int.checked_add(highest, 1u64) else {
         return Error(Busy)
     }
-    let phase: RemovalPhase = if count > 0u64 || option.is_some(reservation) {
-        ReadyToErase
+    let (
+        phase,
+        state,
+    ): (RemovalPhase, RemovalState) = if count > 0u64 || option.is_some(reservation) {
+        (ReadyToErase, StateReadyToErase)
     } else if active != None || order != None {
         return Ok(HistoryUnavailable)
     } else {
-        Removed
+        (Removed, StateRemoved(None, None))
     }
     let pool: Option[Bytes] = match (view active, view reservation) {
         (Some(row), _) => clone(row.pool),
@@ -1101,7 +1131,7 @@ pub fn record_removal(
         Some(raw) if retire => place_scope_identity(raw),
         _ => None,
     }
-    let record = Removal(generation, phase, retirement: None, retained: None, pool: take pool)
+    let record = Removal(generation, state: take state, pool: take pool)
     let env = (store.copy_env(control), place, take record, retired)
     let (
         ticket,
@@ -1117,7 +1147,7 @@ pub fn record_removal(
             if let Some(at) = e.3 {
                 retire_record(mut tx, e.0.identities, at)?
             }
-            if e.2.phase == Removed {
+            if let StateRemoved(..) = view e.2.state {
                 release_host_charge(mut tx, e.0, e.1)?
             }
             Ok(())
@@ -1224,7 +1254,7 @@ fn receive_erased(
     let Some(removal) = store.get(reader, snap, c.tables.removals, who.place) ?=> |_| Storage else {
         return Ok(())
     }
-    if !removal_erasing(removal.phase) || removal.generation != generation {
+    if !removal_erasing(removal.state) || removal.generation != generation {
         return Ok(())
     }
     let Some(
@@ -1707,12 +1737,10 @@ fn settle_erased(
     if namespace != recorded.namespace || seen != pinned {
         return Ok(false)
     }
-    let mut completed: Removal = clone(removal)
-    completed.phase = Removed
     let ran = store.run(
         mut db,
         None,
-        (store.copy_env(c.tables), place, take completed, store.copy_env(job)),
+        (store.copy_env(c.tables), place, removal.generation, store.copy_env(job)),
         fn(mut tx, e) -> Result[bool, store.Error] {
             let Some(current) = store.fetch(tx, e.0.erase_orders, e.1)? else {
                 return Ok(false)
@@ -1725,15 +1753,30 @@ fn settle_erased(
             let Some(pending) = store.fetch(tx, e.0.removals, e.1)? else {
                 return Ok(false)
             }
-            if pending.generation != e.2.generation {
+            if pending.generation != e.2 {
                 return Ok(false)
             }
-            match pending.phase {
-                Erasing => release_host_charge(mut tx, e.0, e.1)?,
-                Retained(..) => shift_retained_charge(mut tx, e.0, e.1, false)?,
+            let next_state = match view pending.state {
+                StateErasing(ret) => {
+                    release_host_charge(mut tx, e.0, e.1)?
+                    StateRemoved(clone(ret), None)
+                },
+                StateFinishing(ret, detail) => {
+                    shift_retained_charge(mut tx, e.0, e.1, false)?
+                    StateRemoved(clone(ret), Some(clone(detail)))
+                },
                 _ => return Ok(false),
             }
-            store.put(mut tx, e.0.removals, e.1, clone(e.2))?
+            store.put(
+                mut tx,
+                e.0.removals,
+                e.1,
+                Removal(
+                    generation: pending.generation,
+                    state: take next_state,
+                    pool: clone(pending.pool),
+                ),
+            )?
             Ok(true)
         },
     )
@@ -1748,18 +1791,40 @@ fn settle_erased(
     Ok(done.value)
 }
 
-fn removal_erasing(phase: RemovalPhase) -> bool {
-    match phase {
-        Erasing | Retained(..) => true,
+fn removal_erasing(state: RemovalState) -> bool {
+    match view state {
+        StateErasing(..) | StateFinishing(..) => true,
         _ => false,
     }
 }
 
-fn charge_record(held: u64) -> Result[u64, store.Error] {
-    let Some(total) = int.checked_add(held, fleet_resources.vector.PLACE_METADATA_BYTES) else {
+fn put_host_place_counts(
+    mut tx: store.Tx,
+    control: ControlTables,
+    node: u64,
+    counts: HostPlaceCounts,
+) -> Result[(), store.Error] {
+    if counts.requested == 0u64 && counts.retained == 0u64 {
+        let _ = store.delete(mut tx, control.host_place_counts, node)?
+        return Ok(())
+    }
+    store.put(mut tx, control.host_place_counts, node, counts)
+}
+
+fn charge_host_request(
+    mut tx: store.Tx,
+    control: ControlTables,
+    node: u64,
+) -> Result[(), store.Error] {
+    let mut counts = option.unwrap_or(
+        store.fetch(tx, control.host_place_counts, node)?,
+        HostPlaceCounts(requested: 0u64, retained: 0u64),
+    )
+    let Some(next) = int.checked_add(counts.requested, 1u64) else {
         return Error(Conflict("Place metadata overflow"))
     }
-    Ok(total)
+    counts.requested = next
+    put_host_place_counts(mut tx, control, node, counts)
 }
 
 fn shift_retained_charge(
@@ -1771,26 +1836,22 @@ fn shift_retained_charge(
     let Some(asked) = store.fetch(tx, control.host_requested, place)? else {
         return Ok(())
     }
-    let held = match store.fetch(tx, control.host_retained_bytes, asked.node)? {
-        Some(n) => n,
-        None => 0u64,
-    }
+    let mut counts = option.unwrap_or(
+        store.fetch(tx, control.host_place_counts, asked.node)?,
+        HostPlaceCounts(requested: 0u64, retained: 0u64),
+    )
     if up {
-        return store.put(mut tx, control.host_retained_bytes, asked.node, charge_record(held)?)
+        let Some(next) = int.checked_add(counts.retained, 1u64) else {
+            return Error(Conflict("Place metadata overflow"))
+        }
+        counts.retained = next
+        return put_host_place_counts(mut tx, control, asked.node, counts)
     }
-    if held < fleet_resources.vector.PLACE_METADATA_BYTES {
+    if counts.retained == 0u64 {
         return Error(Conflict("unfunded Place release"))
     }
-    if held == fleet_resources.vector.PLACE_METADATA_BYTES {
-        let _ = store.delete(mut tx, control.host_retained_bytes, asked.node)?
-        return Ok(())
-    }
-    store.put(
-        mut tx,
-        control.host_retained_bytes,
-        asked.node,
-        held - fleet_resources.vector.PLACE_METADATA_BYTES,
-    )
+    counts.retained -= 1u64
+    put_host_place_counts(mut tx, control, asked.node, counts)
 }
 
 fn release_host_charge(
@@ -1801,23 +1862,15 @@ fn release_host_charge(
     let Some(asked) = store.fetch(tx, control.host_requested, place)? else {
         return Ok(())
     }
-    let held = match store.fetch(tx, control.host_request_bytes, asked.node)? {
-        Some(n) => n,
-        None => 0u64,
-    }
-    if held < fleet_resources.vector.PLACE_METADATA_BYTES {
+    let mut counts = option.unwrap_or(
+        store.fetch(tx, control.host_place_counts, asked.node)?,
+        HostPlaceCounts(requested: 0u64, retained: 0u64),
+    )
+    if counts.requested == 0u64 {
         return Error(Conflict("unfunded Place release"))
     }
-    if held == fleet_resources.vector.PLACE_METADATA_BYTES {
-        let _ = store.delete(mut tx, control.host_request_bytes, asked.node)?
-        return Ok(())
-    }
-    store.put(
-        mut tx,
-        control.host_request_bytes,
-        asked.node,
-        held - fleet_resources.vector.PLACE_METADATA_BYTES,
-    )
+    counts.requested -= 1u64
+    put_host_place_counts(mut tx, control, asked.node, counts)
 }
 
 pub type EraseDelivery: codec + send {
@@ -1928,7 +1981,10 @@ fn record_erase_order(
     now_ms: Option[u64],
 ) -> Result[Option[EraseDelivery], MoveError] waits {
     let snap = store.snapshot(db)
-    if removal.phase != ReadyToErase || !(genesis_history_complete(snap) ?=> |_| Storage) {
+    let StateReadyToErase = view removal.state else {
+        return Ok(None)
+    }
+    if !(genesis_history_complete(snap) ?=> |_| Storage) {
         return Ok(None)
     }
     let reader = store.reader(db) ?=> |_| Storage
@@ -2037,9 +2093,11 @@ fn record_erase_order(
         signature: take signature,
         receipt: None,
     )
-    let mut next: Removal = clone(removal)
-    next.phase = Erasing
-    next.retirement = take retirement
+    let next = Removal(
+        generation: removal.generation,
+        state: StateErasing(take retirement),
+        pool: clone(removal.pool),
+    )
     let ran = store.run(
         mut db,
         None,
@@ -2258,24 +2316,29 @@ fn persist_finish_designation(
             let Some(removal) = store.fetch(tx, e.0.removals, e.2)? else {
                 return Ok(false)
             }
-            let Some(held) = view removal.retained else {
+            let StateRetained(ret, held) = view removal.state else {
                 return Ok(false)
             }
             if e.1.1 != e.2
-                || !matches_deadline(removal, e.1.0)
+                || held.until_ms != e.1.0
+                || held.retired_at_ms > e.1.0
                 || removal.generation != e.5.generation
                 || held.pair != e.5.pinned {
                 return Ok(false)
             }
             if current.order != e.3.order
                 || current.claim != e.3.claim
-                || current.receipt != e.3.receipt
-                || option.is_none(store.fetch(tx, e.0.removal_due, e.1)?) {
+                || current.receipt != e.3.receipt {
                 return Ok(false)
             }
+            let finishing = Removal(
+                generation: removal.generation,
+                state: StateFinishing(clone(ret), clone(held)),
+                pool: clone(removal.pool),
+            )
+            store.put(mut tx, e.0.removals, e.2, finishing)?
             store.put(mut tx, e.0.erase_orders, e.2, clone(e.4))?
             store.put(mut tx, e.0.tombstones, e.2, clone(e.5))?
-            let _ = store.delete(mut tx, e.0.removal_due, e.1)?
             Ok(true)
         },
     )
@@ -2370,7 +2433,12 @@ fn resume_erase_order(
     }
     let codec: std.codec.Codec[platform.EraseClaim] = std.codec.of()
     let claim = std.codec.decode(codec, prior.claim) ?=> |_| Storage
-    if removal.phase != Erasing && claim.step != FinishErase {
+    let finishing = match view removal.state {
+        StateErasing(..) => false,
+        StateFinishing(..) => true,
+        _ => return Ok(None),
+    }
+    if finishing && claim.step != FinishErase {
         return Ok(None)
     }
     if option.is_none(prior.receipt)
@@ -2523,13 +2591,13 @@ fn erase_pass(
         }
         send_floors(mut c, d, db, mut hub, place, removal.generation)?
         request_nonuse(mut c, d, mut db, mut hub, clock, place, removal.generation)?
-        let work = match removal.phase {
-            ReadyToErase => record_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
-            Erasing
-                | Retained(
+        let work = match view removal.state {
+            StateReadyToErase => record_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
+            StateErasing(..)
+                | StateFinishing(
                     ..,
                 ) => resume_erase_order(mut c, d, mut db, hub, place, removal, now_ms)?,
-            Removed => None,
+            StateRetained(..) | StateRemoved(..) => None,
         }
         if let Some(take dispatch) = take work {
             let EraseDelivery(
