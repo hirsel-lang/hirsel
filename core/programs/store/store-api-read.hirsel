@@ -17,11 +17,15 @@ fn plain_reader(id: StoreId, opened: OpenToken) -> Result[Reader, Error] {
 }
 
 fn wrap_reader(take inner: read.ReaderState) -> Result[Reader, Error] {
+    let cache_spare = arc.new(catalog.new_reader_cache())
+    let cache = latest.new(arc.share(cache_spare))
     match Reader(
         inner: take inner,
         hydrated: None,
         lazy_cache: None,
         lazy_load: None,
+        cache: take cache,
+        cache_spare: take cache_spare,
         retiring: None,
         app: false,
         domain: 0,
@@ -222,6 +226,8 @@ pub opaque resource type Reader: send {
     hydrated: Option[Latest[Map[u64, Arc[page_layout.Page]]]],
     lazy_cache: Option[Latest[pages.CheckpointReadCache]],
     lazy_load: Option[pages.LazyLoad],
+    cache: Latest[catalog.ReaderCache],
+    cache_spare: Arc[catalog.ReaderCache],
     retiring: Option[Sender[()]],
     app: bool,
     domain: u64
@@ -681,7 +687,7 @@ fn table_decoder[K, V](t: Table[K, V]) -> RowDecoder[K, V] {
 
 pub fn get[K, V](r: Reader, s: Snapshot, t: Table[K, V], k: K) -> Result[Option[V], Error] waits {
     check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key)?
-    let mut scratch: Inline[u8, 12] = [0; 12]
+    let mut scratch: Inline[u8, 64] = [0; 64]
     inline.set_word_be(mut scratch, 0, t.id)
     let mut used: u64 = 4
     let spilled = std.codec.encode_key_inline(t.key, mut scratch, mut used, k)
@@ -1936,18 +1942,72 @@ fn checkpoint_point_row(
     }
 }
 
+fn resident_point_fast(
+    tree: pages.PageTree,
+    logical: Bytes,
+) -> Result[Option[View[Bytes]], ()] in tree {
+    if pages.tree_domain(tree) != CollectionMap {
+        return match walk_snapshot_mixed_leaf(tree.root, logical) {
+            Ok(None) => Ok(None),
+            Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
+                Some(ResidentValue(data)) => Ok(Some(data)),
+                Some(ExternalValue(_)) => Error(()),
+                None => Ok(None),
+            },
+            Error(_) => Error(()),
+        }
+    }
+    if list.len(logical) < 4 {
+        return Ok(None)
+    }
+    let Some(
+        (edge, descriptor),
+    ) = page_layout.collection_slot(tree.root, list.slice(logical, 0, 4)) else {
+        return Ok(None)
+    }
+    let fields = pages.collection_descriptor(descriptor)
+    if fields.residency != ResidentMemory {
+        return Error(())
+    }
+    if fields.kind == CellCollection {
+        if list.len(logical) != 4 {
+            return Ok(None)
+        }
+        if let Some(raw) = pages.inline_cell(descriptor) {
+            return Ok(Some(raw))
+        }
+    }
+    match edge {
+        ColdPage(_) => Error(()),
+        HotPage(
+            root,
+        ) => match walk_snapshot_mixed_leaf(root, list.slice(logical, 4, list.len(logical))) {
+            Ok(None) => Ok(None),
+            Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
+                Some(ResidentValue(data)) => Ok(Some(data)),
+                Some(ExternalValue(_)) => Error(()),
+                None => Ok(None),
+            },
+            Error(_) => Error(()),
+        },
+    }
+}
+
 fn snapshot_point[R](
     r: Reader,
     s: Snapshot,
     logical: Bytes,
     decode_row: scoped[view] fn(Option[View[Bytes]]) -> Result[R, Error],
 ) -> Result[R, Error] waits {
-    if let PlainSnapshot = view s.backing {
-        if let None = view s.roots.collections.checkpoint {
-            if let None = view s.roots.collections.paging {
-                return decode_row(pages.get_page_row(s.roots.collections, logical))
+    match view s.backing {
+        PlainSnapshot | DirectorySnapshot(_) | LeasedSnapshot(_) => {
+            if let None = view s.roots.collections.checkpoint {
+                if let Ok(row) = resident_point_fast(s.roots.collections, logical) {
+                    return decode_row(row)
+                }
             }
-        }
+        },
+        SharedSnapshot(_, _) => (),
     }
     let resolved = resolve_reader_tree(r, s.roots.collections)
     if let Some(tree) = view resolved.checkpoint {
@@ -1956,6 +2016,14 @@ fn snapshot_point[R](
             Some(PointBytes(data)) => decode_row(Some(view data)),
             None => decode_row(None),
         }
+    }
+    match view s.backing {
+        PlainSnapshot | DirectorySnapshot(_) | LeasedSnapshot(_) => {
+            if let Ok(row) = resident_point_fast(resolved, logical) {
+                return decode_row(row)
+            }
+        },
+        SharedSnapshot(_, _) => (),
     }
     let shared = snapshot_shared(s)
     read.snapshot_point_with_shared(

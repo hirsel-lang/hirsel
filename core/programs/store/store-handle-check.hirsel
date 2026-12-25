@@ -226,3 +226,200 @@ pkg fn holds_schemas(
     }
     Ok(whole)
 }
+
+// Per-Reader handle validation cache and reusable scan key scratch.
+// Direct-mapped 8-slot cache keyed by (catalog_stamp, store_id, id, shape, count, flags, key).
+const HANDLE_CACHE_MASK: u64 = 7
+
+const HANDLE_CACHE_KEY_MAX: u64 = 32
+
+type HandleCacheEntry: plain {
+    catalog_stamp: u64,
+    store_hi: u64,
+    store_lo: u64,
+    shape: u64,
+    key_words: Inline[u64, 4],
+    id: u32,
+    count: u16,
+    flags: u8,
+    key_len: u8
+}
+
+const EMPTY_HANDLE_CACHE_ENTRY: HandleCacheEntry = HandleCacheEntry(
+    catalog_stamp: 0,
+    store_hi: 0,
+    store_lo: 0,
+    shape: 0,
+    key_words: [0u64; 4],
+    id: 0,
+    count: 0,
+    flags: 0,
+    key_len: 0,
+)
+
+pkg type ReaderCache: shareable + send {
+    entries: Inline[HandleCacheEntry, 8],
+    scan_scratch: Bytes
+}
+
+pkg fn new_reader_cache() -> ReaderCache {
+    ReaderCache(entries: [EMPTY_HANDLE_CACHE_ENTRY; 8], scan_scratch: list.new())
+}
+
+pkg fn clone_reader_cache(cache: ReaderCache) -> ReaderCache {
+    clone(cache)
+}
+
+fn handle_cache_flags(app: bool, is_shared: bool) -> u8 noalloc {
+    let app_bit: u8 = if app {
+        2u8
+    } else {
+        0u8
+    }
+    let shared_bit: u8 = if is_shared {
+        4u8
+    } else {
+        0u8
+    }
+    1u8 | app_bit | shared_bit
+}
+
+fn handle_cache_slot(catalog_stamp: u64, id: u32) -> u64 noalloc {
+    let widened: u64 = int.widen(id)
+    (widened ^ catalog_stamp) & HANDLE_CACHE_MASK
+}
+
+fn pack_handle_tail(raw: Bytes, start: u64, rem: u64) -> u64 noalloc {
+    let mut out = 0u64
+    let mut at = start
+    let mut shift = 0u64
+    let mut left = rem
+    if left >= 4 {
+        let w: u32 = list.word_le(raw, at)
+        out = int.widen(w)
+        at += 4
+        shift = 32
+        left -= 4
+    }
+    if left >= 2 {
+        let w: u16 = list.word_le(raw, at)
+        let widened: u64 = int.widen(w)
+        out |= widened << shift
+        at += 2
+        shift += 16
+        left -= 2
+    }
+    if left == 1 {
+        let b: u64 = int.widen(raw[at])
+        out |= b << shift
+    }
+    out
+}
+
+fn pack_handle_key(raw: Bytes) -> Option[(u8, Inline[u64, 4])] noalloc {
+    let n = list.len(raw)
+    if n > HANDLE_CACHE_KEY_MAX {
+        return None
+    }
+    let mut words: Inline[u64, 4] = [0u64; 4]
+    if n <= 8 {
+        words[0] = if n == 8 {
+            list.word_le(raw, 0)
+        } else {
+            pack_handle_tail(raw, 0, n)
+        }
+        return Some((int.truncate(n), words))
+    }
+    words[0] = list.word_le(raw, 0)
+    if n <= 16 {
+        words[1] = if n == 16 {
+            list.word_le(raw, 8)
+        } else {
+            pack_handle_tail(raw, 8, n - 8)
+        }
+        return Some((int.truncate(n), words))
+    }
+    words[1] = list.word_le(raw, 8)
+    if n <= 24 {
+        words[2] = if n == 24 {
+            list.word_le(raw, 16)
+        } else {
+            pack_handle_tail(raw, 16, n - 16)
+        }
+        return Some((int.truncate(n), words))
+    }
+    words[2] = list.word_le(raw, 16)
+    words[3] = if n == 32 {
+        list.word_le(raw, 24)
+    } else {
+        pack_handle_tail(raw, 24, n - 24)
+    }
+    Some((int.truncate(n), words))
+}
+
+pkg fn handle_cache_hit(
+    cache: ReaderCache,
+    catalog_stamp: u64,
+    store_hi: u64,
+    store_lo: u64,
+    id: u32,
+    name: CatalogName,
+    app: bool,
+    is_shared: bool,
+) -> bool noalloc {
+    if catalog_stamp == 0 {
+        return false
+    }
+    let slot = handle_cache_slot(catalog_stamp, id)
+    let entry = cache.entries[slot]
+    let flags = handle_cache_flags(app, is_shared)
+    if entry.catalog_stamp != catalog_stamp
+        || entry.id != id
+        || entry.flags != flags
+        || entry.shape != name.shape
+        || entry.count != name.count
+        || entry.store_hi != store_hi
+        || entry.store_lo != store_lo {
+        return false
+    }
+    let Some((key_len, key_words)) = pack_handle_key(name.key) else {
+        return false
+    }
+    entry.key_len == key_len
+        && entry.key_words[0] == key_words[0]
+        && entry.key_words[1] == key_words[1]
+        && entry.key_words[2] == key_words[2]
+        && entry.key_words[3] == key_words[3]
+}
+
+pkg fn handle_cache_put(
+    mut cache: ReaderCache,
+    catalog_stamp: u64,
+    store_hi: u64,
+    store_lo: u64,
+    id: u32,
+    name: CatalogName,
+    app: bool,
+    is_shared: bool,
+) noalloc {
+    if catalog_stamp == 0 {
+        return ()
+    }
+    let Some((key_len, key_words)) = pack_handle_key(name.key) else {
+        return ()
+    }
+    let slot = handle_cache_slot(catalog_stamp, id)
+    cache.entries[
+        slot
+    ] = HandleCacheEntry(
+        catalog_stamp: catalog_stamp,
+        store_hi: store_hi,
+        store_lo: store_lo,
+        shape: name.shape,
+        key_words: key_words,
+        id: id,
+        count: name.count,
+        flags: handle_cache_flags(app, is_shared),
+        key_len: key_len,
+    )
+}

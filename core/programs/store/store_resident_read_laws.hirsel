@@ -1,0 +1,1291 @@
+// Class-level bug-proofing laws for Win #4:
+//   1. Per-Reader handle validation micro-cache soundness across MVCC snapshots,
+//      DDL (create/evolve/drop/recreate), cross-store handles, app_reader narrowing,
+//      Memory<->Tiered residency transitions, long table names (>32 B), SharedSnapshot,
+//      and key-size boundaries (0 B, 8 B, 24 B, 64 B, 128 B, 129 B, 300 B).
+//   2. DirectorySnapshot resident fast path, ExternalValue & ColdPage fallback,
+//      mixed ResidentMemory + ResidentTiered residency, and zero-alloc / bounded-alloc
+//      guarantees against a PlainSnapshot twin oracle.
+
+type CacheLawValV1: codec + shareable + send + key {
+    v: u64
+}
+
+type CacheLawValV2: codec + shareable + send + key {
+    v: u64,
+    extra: u64
+}
+
+fn cache_law_hop_v1_to_v2(
+    mut _look: Lookup,
+    _env: (),
+    take old: CacheLawValV1,
+) -> Result[CacheLawValV2, ()] {
+    Ok(CacheLawValV2(v: old.v, extra: old.v * 7 + 3))
+}
+
+fn cache_law_key_bytes(len: u64, seed: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    let mut s = splitmix64(seed + 0x9E3779B97F4A7C15u64)
+    for i in 0u64 .. len {
+        s = splitmix64(s + i)
+        // Avoid accidental 0x00 runs only by mixing natural bytes including 0x00 and 0xff.
+        let b: u8 = int.truncate(s & 0xFFu64)
+        list.push(mut out, b)
+    }
+    take out
+}
+
+fn cache_law_val_bytes(len: u64, seed: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    let fill: u8 = int.truncate((seed * 37 + 11) & 0xFFu64)
+    list.fill(mut out, len, fill)
+    if len >= 8 {
+        list.set_word_le(mut out, 0, splitmix64(seed))
+    }
+    if len >= 16 {
+        list.set_word_le(mut out, len - 8, splitmix64(seed ^ 0xA5A5A5A5A5A5A5A5u64))
+    }
+    take out
+}
+
+fn cache_law_dir(root: Dir, name: String) -> Result[Dir, Error] waits {
+    host.mkdir(root, name) ?=> Io
+    Ok(host.open_dir(root, name) ?=> Io)
+}
+
+fn cache_law_error_tag(e: Error) -> String {
+    refusal_text(e)
+}
+
+fn cache_law_assert_get_u64(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[(u64, u64, u64), u64],
+    k: (u64, u64, u64),
+    label: String,
+) -> Result[(), Error] waits {
+    let a = get(cached, s, t, k)
+    let b = get(oracle, s, t, k)
+    match (a, b) {
+        (Ok(va), Ok(vb)) if va == vb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        (
+            Ok(_),
+            Error(eb)
+        ) => fail("\(label): cached succeeded where oracle returned \(cache_law_error_tag(eb))"),
+        (
+            Error(ea),
+            Ok(_)
+        ) => fail("\(label): cached returned \(cache_law_error_tag(ea)) where oracle succeeded"),
+        (Ok(_), Ok(_)) => fail("\(label): cached value diverged from oracle"),
+        (
+            Error(ea),
+            Error(eb)
+        ) => fail(
+            "\(label): cached error \(cache_law_error_tag(ea)) != oracle \(cache_law_error_tag(eb))",
+        ),
+    }
+}
+
+fn cache_law_assert_get_bytes(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[Bytes, Bytes],
+    k: Bytes,
+    label: String,
+) -> Result[(), Error] waits {
+    let a = get(cached, s, t, k)
+    let b = get(oracle, s, t, k)
+    match (a, b) {
+        (Ok(va), Ok(vb)) if va == vb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        (
+            Ok(_),
+            Error(eb)
+        ) => fail("\(label): cached succeeded where oracle returned \(cache_law_error_tag(eb))"),
+        (
+            Error(ea),
+            Ok(_)
+        ) => fail("\(label): cached returned \(cache_law_error_tag(ea)) where oracle succeeded"),
+        (Ok(_), Ok(_)) => fail("\(label): cached bytes value diverged from oracle"),
+        (
+            Error(ea),
+            Error(eb)
+        ) => fail(
+            "\(label): cached error \(cache_law_error_tag(ea)) != oracle \(cache_law_error_tag(eb))",
+        ),
+    }
+}
+
+fn cache_law_assert_get_v1(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[u64, CacheLawValV1],
+    k: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let a = get(cached, s, t, k)
+    let b = get(oracle, s, t, k)
+    match (a, b) {
+        (Ok(va), Ok(vb)) if va == vb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        _ => fail("\(label): v1 handle divergence"),
+    }
+}
+
+fn cache_law_assert_get_v2(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[u64, CacheLawValV2],
+    k: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let a = get(cached, s, t, k)
+    let b = get(oracle, s, t, k)
+    match (a, b) {
+        (Ok(va), Ok(vb)) if va == vb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        _ => fail("\(label): v2 handle divergence"),
+    }
+}
+
+fn cache_law_assert_get_simple(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[u64, u64],
+    k: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let a = get(cached, s, t, k)
+    let b = get(oracle, s, t, k)
+    match (a, b) {
+        (Ok(va), Ok(vb)) if va == vb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        _ => fail("\(label): simple u64 get divergence"),
+    }
+}
+
+fn cache_law_assert_count[K, V](
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    label: String,
+) -> Result[(), Error] waits {
+    let a = count_at(cached, s, t, Unbounded, Unbounded)
+    let b = count_at(oracle, s, t, Unbounded, Unbounded)
+    match (a, b) {
+        (Ok(va), Ok(vb)) if va == vb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        _ => fail("\(label): count_at divergence"),
+    }
+}
+
+fn cache_law_collect_visit_bytes(
+    r: Reader,
+    s: Snapshot,
+    t: Table[Bytes, Bytes],
+    lo: Bound[Bytes],
+    hi: Bound[Bytes],
+    reverse: bool,
+    resident_only: bool,
+    value_only: bool,
+) -> Result[List[(Bytes, Bytes)], Error] waits {
+    let mut rows: List[(Bytes, Bytes)] = list.new()
+    let outcome = if resident_only {
+        if reverse {
+            visit_scan_resident_reverse(
+                r,
+                s,
+                t,
+                lo,
+                hi,
+                scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+                    let v = clone(row_bytes(row)?)
+                    let k = if value_only {
+                        list.new()
+                    } else {
+                        row_key(row)?
+                    }
+                    list.push(mut rows, (take k, take v))
+                    Ok(Continue)
+                },
+            )?
+        } else {
+            visit_scan_resident(
+                r,
+                s,
+                t,
+                lo,
+                hi,
+                scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+                    let v = clone(row_bytes(row)?)
+                    let k = if value_only {
+                        list.new()
+                    } else {
+                        row_key(row)?
+                    }
+                    list.push(mut rows, (take k, take v))
+                    Ok(Continue)
+                },
+            )?
+        }
+    } else if reverse {
+        visit_scan_reverse(
+            r,
+            s,
+            t,
+            lo,
+            hi,
+            scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+                let v = clone(row_bytes(row)?)
+                let k = if value_only {
+                    list.new()
+                } else {
+                    row_key(row)?
+                }
+                list.push(mut rows, (take k, take v))
+                Ok(Continue)
+            },
+        )?
+    } else {
+        visit_scan(
+            r,
+            s,
+            t,
+            lo,
+            hi,
+            scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+                let v = clone(row_bytes(row)?)
+                let k = if value_only {
+                    list.new()
+                } else {
+                    row_key(row)?
+                }
+                list.push(mut rows, (take k, take v))
+                Ok(Continue)
+            },
+        )?
+    }
+    outcome?
+    Ok(take rows)
+}
+
+fn cache_law_assert_visit_bytes(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[Bytes, Bytes],
+    lo: Bound[Bytes],
+    hi: Bound[Bytes],
+    reverse: bool,
+    resident_only: bool,
+    value_only: bool,
+    label: String,
+) -> Result[(), Error] waits {
+    let a = cache_law_collect_visit_bytes(
+        cached,
+        s,
+        t,
+        clone(lo),
+        clone(hi),
+        reverse,
+        resident_only,
+        value_only,
+    )
+    let b = cache_law_collect_visit_bytes(oracle, s, t, lo, hi, reverse, resident_only, value_only)
+    match (a, b) {
+        (Ok(ra), Ok(rb)) if ra == rb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        (
+            Ok(_),
+            Error(eb)
+        ) => fail("\(label): visit cached Ok vs oracle \(cache_law_error_tag(eb))"),
+        (
+            Error(ea),
+            Ok(_)
+        ) => fail("\(label): visit cached \(cache_law_error_tag(ea)) vs oracle Ok"),
+        (Ok(_), Ok(_)) => fail("\(label): visit rows diverged from oracle"),
+        (
+            Error(ea),
+            Error(eb)
+        ) => fail(
+            "\(label): visit error \(cache_law_error_tag(ea)) != oracle \(cache_law_error_tag(eb))",
+        ),
+    }
+}
+
+fn cache_law_collect_scan_u64(
+    r: Reader,
+    s: Snapshot,
+    t: Table[u64, u64],
+) -> Result[List[(u64, u64)], Error] waits {
+    let mut cur = scan(r, s, t, Unbounded, Unbounded)?
+    let mut out: List[(u64, u64)] = list.new()
+    while let Some(pair) = next(r, mut cur)? limit 4096 {
+        list.push(mut out, pair)
+    }
+    Ok(take out)
+}
+
+fn cache_law_assert_scan_u64(
+    cached: Reader,
+    oracle: Reader,
+    s: Snapshot,
+    t: Table[u64, u64],
+    label: String,
+) -> Result[(), Error] waits {
+    let a = cache_law_collect_scan_u64(cached, s, t)
+    let b = cache_law_collect_scan_u64(oracle, s, t)
+    match (a, b) {
+        (Ok(ra), Ok(rb)) if ra == rb => Ok(()),
+        (Error(ea), Error(eb)) if cache_law_error_tag(ea) == cache_law_error_tag(eb) => Ok(()),
+        _ => fail("\(label): scan divergence"),
+    }
+}
+
+/// Law 1: Randomized MVCC + DDL / Catalog-Stamp Cache Soundness Law.
+/// Exercises one heavily reused cached Reader against fresh uncached oracle Readers
+/// across concurrent retained MVCC snapshots, schema evolution, table drop+recreate,
+/// cross-store handles, Memory->Tiered residency transitions (same catalog stamp),
+/// long table names (>32 B), app_reader narrowing on reserved `hirsel.*` tables,
+/// SharedSnapshot, and key lengths 0/8/24/64/128/129/300 B.
+@test
+fn test_reader_cache_mvcc_ddl_soundness(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let root = disk_test_directory(d)
+    let dir_a = cache_law_dir(root, "db_a")?
+    let dir_b = cache_law_dir(root, "db_b")?
+    let floor = 320000000u64
+    let mut overrides_a = default_settings()
+    overrides_a.resident_limit = Some(floor)
+    overrides_a.readers = Some(READER_PIN_MIN)
+    let plan_a = bind_settings(Directory, 2147483648u64, overrides_a)
+        ?=> |_| Missing("cache law sizing")
+    let mut db_a = open_funded(tasks, dir_a, c, rng, l70_source_plan(plan_a, 4 * 1024 * 1024))?
+    let mut db_b = open_funded(tasks, dir_b, c, rng, csim_publication_options())?
+
+    let key24: std.codec.Key[(u64, u64, u64)] = std.codec.key_of()
+    let v1_codec: std.codec.Codec[CacheLawValV1] = std.codec.of()
+    let v2_codec: std.codec.Codec[CacheLawValV2] = std.codec.of()
+    let long_name = "long_table_name_exceeding_thirty_two_bytes_for_cache_bypass"
+    let reserved_name = "hirsel.cache_law_internal"
+
+    // Stage 1: initial tables on db_a and twin colliding table on db_b.
+    {
+        let mut decl = declare(db_a, Migrate)?
+        let mut d_k24 = declare_table_with(mut decl, "k24", key24, std.codec.of_u64())?
+        let _ = finish(mut decl, take d_k24)?
+        let mut d_kb = declare_table_with(
+            mut decl,
+            "kbytes",
+            std.codec.key_bytes(),
+            std.codec.of_bytes(),
+        )?
+        let _ = finish(mut decl, take d_kb)?
+        let mut d_ev = declare_table_with(mut decl, "evo", std.codec.key_u64(), v1_codec)?
+        let _ = finish(mut decl, take d_ev)?
+        let mut d_rb = declare_table_with(
+            mut decl,
+            "reborn",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_rb)?
+        let mut d_lg = declare_table_with(
+            mut decl,
+            long_name,
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_lg)?
+        let _ = seal(mut db_a, take decl)?
+    }
+    {
+        let mut sys_plan = schema_plan(db_a)
+        stage_create_named(
+            mut sys_plan,
+            reserved_name,
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+            NamedPrefix,
+        )?
+        let _ = publish_schema_plan(mut db_a, take sys_plan)?
+    }
+
+    let _ = law_table(mut db_b, "k24", key24, std.codec.of_u64())?
+    let foreign_k24 = table(mut db_b, "k24", key24, std.codec.of_u64())?
+
+    let t_k24 = table(mut db_a, "k24", key24, std.codec.of_u64())?
+    let t_kbytes = table(mut db_a, "kbytes", std.codec.key_bytes(), std.codec.of_bytes())?
+    let t_evo_v1 = table(mut db_a, "evo", std.codec.key_u64(), v1_codec)?
+    let t_reborn_v1 = table(mut db_a, "reborn", std.codec.key_u64(), std.codec.of_u64())?
+    let t_long = table(mut db_a, long_name, std.codec.key_u64(), std.codec.of_u64())?
+    let t_reserved = system_table(db_a, reserved_name, std.codec.key_u64(), std.codec.of_u64())?
+
+    let key_lens: List[u64] = [0u64, 8u64, 24u64, 64u64, 128u64, 129u64, 300u64]
+    let mut sample_keys: List[Bytes] = list.new()
+    for i in 0u64 .. list.len(key_lens) {
+        list.push(mut sample_keys, cache_law_key_bytes(key_lens[i], 100 + i))
+    }
+
+    let Committed(
+        _,
+    ) = run(
+        mut db_a,
+        None,
+        copy_env((
+            clone(t_k24),
+            clone(t_kbytes),
+            clone(t_evo_v1),
+            clone(t_reborn_v1),
+            clone(t_long),
+            clone(t_reserved),
+            clone(sample_keys),
+        )),
+        fn(mut tx, env) -> Result[(), Error] {
+            for i in 0u64 .. 8 {
+                put(mut tx, env.0, (i, i * 17 + 1, i * 31 + 2), i * 100 + 1)?
+                put(mut tx, env.2, i, CacheLawValV1(v: i + 10))?
+                put(mut tx, env.3, i, i + 1000)?
+                put(mut tx, env.4, i, i + 2000)?
+                put(mut tx, env.5, i, i + 3000)?
+            }
+            for i in 0u64 .. list.len(env.6) {
+                put(mut tx, env.1, env.6[i], cache_law_val_bytes(32 + i * 16, 200 + i))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("cache law stage 1 refused")
+    }
+    let snap_v1 = snapshot(db_a)
+    let _ = pin(mut db_a, "snap_v1", snap_v1)?
+
+    // Stage 2: add another table (bumps catalog.stamp) and update rows.
+    {
+        let mut decl = declare_migrate(mut db_a)?
+        let mut d_k24 = declare_table_with(mut decl, "k24", key24, std.codec.of_u64())?
+        let _ = finish(mut decl, take d_k24)?
+        let mut d_kb = declare_table_with(
+            mut decl,
+            "kbytes",
+            std.codec.key_bytes(),
+            std.codec.of_bytes(),
+        )?
+        let _ = finish(mut decl, take d_kb)?
+        let mut d_ev = declare_table_with(mut decl, "evo", std.codec.key_u64(), v1_codec)?
+        let _ = finish(mut decl, take d_ev)?
+        let mut d_rb = declare_table_with(
+            mut decl,
+            "reborn",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_rb)?
+        let mut d_lg = declare_table_with(
+            mut decl,
+            long_name,
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_lg)?
+        let mut d_ex = declare_table_with(
+            mut decl,
+            "extra",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_ex)?
+        let _ = seal(mut db_a, take decl)?
+    }
+    let t_extra = table(mut db_a, "extra", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(
+        _,
+    ) = run(
+        mut db_a,
+        None,
+        copy_env((clone(t_k24), clone(t_extra), clone(t_kbytes), clone(sample_keys))),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, (0u64, 1u64, 2u64), 999999u64)?
+            put(mut tx, env.1, 42u64, 4242u64)?
+            put(mut tx, env.2, env.3[4u64], cache_law_val_bytes(96, 999))?
+            Ok(())
+        },
+    )? else {
+        fail("cache law stage 2 refused")
+    }
+    let snap_v2 = snapshot(db_a)
+    let _ = pin(mut db_a, "snap_v2", snap_v2)?
+
+    // Stage 3: evolve "evo" from CacheLawValV1 -> CacheLawValV2.
+    {
+        let mut decl = declare_migrate(mut db_a)?
+        let mut d_k24 = declare_table_with(mut decl, "k24", key24, std.codec.of_u64())?
+        let _ = finish(mut decl, take d_k24)?
+        let mut d_kb = declare_table_with(
+            mut decl,
+            "kbytes",
+            std.codec.key_bytes(),
+            std.codec.of_bytes(),
+        )?
+        let _ = finish(mut decl, take d_kb)?
+        let mut d_rb = declare_table_with(
+            mut decl,
+            "reborn",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_rb)?
+        let mut d_lg = declare_table_with(
+            mut decl,
+            long_name,
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_lg)?
+        let mut d_ex = declare_table_with(
+            mut decl,
+            "extra",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_ex)?
+        evolve(mut decl, "evo", read_list(0, list.new()), (), cache_law_hop_v1_to_v2)?
+        let mut d_ev = declare_table_with(mut decl, "evo", std.codec.key_u64(), v2_codec)?
+        let _ = finish(mut decl, take d_ev)?
+        let _ = seal(mut db_a, take decl)?
+    }
+    let t_evo_v2 = table(mut db_a, "evo", std.codec.key_u64(), v2_codec)?
+    let snap_v3 = snapshot(db_a)
+    let _ = pin(mut db_a, "snap_v3", snap_v3)?
+
+    // Stage 4: drop "reborn" via `former`.
+    {
+        let mut decl = declare_migrate(mut db_a)?
+        former(mut decl, "reborn")?
+        let mut d_k24 = declare_table_with(mut decl, "k24", key24, std.codec.of_u64())?
+        let _ = finish(mut decl, take d_k24)?
+        let mut d_kb = declare_table_with(
+            mut decl,
+            "kbytes",
+            std.codec.key_bytes(),
+            std.codec.of_bytes(),
+        )?
+        let _ = finish(mut decl, take d_kb)?
+        let mut d_lg = declare_table_with(
+            mut decl,
+            long_name,
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_lg)?
+        let mut d_ex = declare_table_with(
+            mut decl,
+            "extra",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_ex)?
+        let mut d_ev = declare_table_with(mut decl, "evo", std.codec.key_u64(), v2_codec)?
+        let _ = finish(mut decl, take d_ev)?
+        let _ = seal(mut db_a, take decl)?
+    }
+    let snap_v4 = snapshot(db_a)
+    let _ = pin(mut db_a, "snap_v4", snap_v4)?
+
+    // Stage 5: recreate "reborn" with a brand new table id.
+    {
+        let mut decl = declare_migrate(mut db_a)?
+        let mut d_k24 = declare_table_with(mut decl, "k24", key24, std.codec.of_u64())?
+        let _ = finish(mut decl, take d_k24)?
+        let mut d_kb = declare_table_with(
+            mut decl,
+            "kbytes",
+            std.codec.key_bytes(),
+            std.codec.of_bytes(),
+        )?
+        let _ = finish(mut decl, take d_kb)?
+        let mut d_lg = declare_table_with(
+            mut decl,
+            long_name,
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_lg)?
+        let mut d_ex = declare_table_with(
+            mut decl,
+            "extra",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_ex)?
+        let mut d_ev = declare_table_with(mut decl, "evo", std.codec.key_u64(), v2_codec)?
+        let _ = finish(mut decl, take d_ev)?
+        let mut d_rb = declare_table_with(
+            mut decl,
+            "reborn",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = finish(mut decl, take d_rb)?
+        let _ = seal(mut db_a, take decl)?
+    }
+    let t_reborn_v2 = table(mut db_a, "reborn", std.codec.key_u64(), std.codec.of_u64())?
+    if t_reborn_v2.id == t_reborn_v1.id {
+        fail("recreated table must receive a new id")
+    }
+    let Committed(
+        _,
+    ) = run(
+        mut db_a,
+        None,
+        copy_env(t_reborn_v2),
+        fn(mut tx, t) -> Result[(), Error] {
+            for i in 0u64 .. 4 {
+                put(mut tx, t, i, i + 7000)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("cache law stage 5 refused")
+    }
+    let snap_v5 = snapshot(db_a)
+    let _ = pin(mut db_a, "snap_v5", snap_v5)?
+
+    // Stage 6: move "kbytes" to Tiered WITHOUT modifying catalog.stamp!
+    set_residency(mut db_a, t_kbytes.id, Tiered(compress: true))?
+    let snap_tiered = snapshot(db_a)
+
+    let snaps: List[Snapshot] = [snap_v1, snap_v2, snap_v3, snap_v4, snap_v5, snap_tiered]
+
+    // Verify app_reader narrowing invalidates warm reserved-table cache entries!
+    {
+        let warm_sys = reader(db_a)?
+        let s5 = snaps[4u64]
+        if get(warm_sys, s5, t_reserved, 0u64)? != Some(3000u64) {
+            fail("system reader must read reserved table and populate cache")
+        }
+        let narrowed = app_reader(take warm_sys)
+        let fresh_app = app_reader(reader(db_a)?)
+        cache_law_assert_get_simple(narrowed, fresh_app, s5, t_reserved, 0u64, "app_narrow_get")?
+        cache_law_assert_count(narrowed, fresh_app, s5, t_reserved, "app_narrow_count")?
+        cache_law_assert_scan_u64(narrowed, fresh_app, s5, t_reserved, "app_narrow_scan")?
+        if let Error(Undeclared(_)) = get(narrowed, s5, t_reserved, 0u64) {
+            ()
+        } else {
+            fail("narrowed app_reader must refuse previously cached reserved table")
+        }
+    }
+
+    // Randomized differential oracle loop using ONE heavily reused Reader across all snapshots.
+    let cached_r = reader(db_a)?
+    let mut prng = 0xC0FFEE123456789Au64
+    for step in 0u64 .. 240 {
+        prng = splitmix64(prng + step)
+        let snap_idx = prng % list.len(snaps)
+        let s = snaps[snap_idx]
+        let oracle_r = reader(db_a)?
+        let op = (prng >> 8) % 12u64
+        let k_idx = (prng >> 16) % 8u64
+        if op == 0 {
+            cache_law_assert_get_u64(
+                cached_r,
+                oracle_r,
+                s,
+                t_k24,
+                (k_idx, k_idx * 17 + 1, k_idx * 31 + 2),
+                "rand_k24",
+            )?
+        } else if op == 1 {
+            // Cross-store foreign handle with identical name, schema, and id!
+            cache_law_assert_get_u64(
+                cached_r,
+                oracle_r,
+                s,
+                foreign_k24,
+                (k_idx, k_idx * 17 + 1, k_idx * 31 + 2),
+                "rand_foreign_k24",
+            )?
+        } else if op == 2 {
+            let kb = sample_keys[k_idx % list.len(sample_keys)]
+            cache_law_assert_get_bytes(cached_r, oracle_r, s, t_kbytes, kb, "rand_kbytes")?
+        } else if op == 3 {
+            cache_law_assert_get_v1(cached_r, oracle_r, s, t_evo_v1, k_idx, "rand_evo_v1")?
+        } else if op == 4 {
+            cache_law_assert_get_v2(cached_r, oracle_r, s, t_evo_v2, k_idx, "rand_evo_v2")?
+        } else if op == 5 {
+            cache_law_assert_get_simple(
+                cached_r,
+                oracle_r,
+                s,
+                t_reborn_v1,
+                k_idx,
+                "rand_reborn_v1",
+            )?
+        } else if op == 6 {
+            cache_law_assert_get_simple(
+                cached_r,
+                oracle_r,
+                s,
+                t_reborn_v2,
+                k_idx,
+                "rand_reborn_v2",
+            )?
+        } else if op == 7 {
+            cache_law_assert_get_simple(cached_r, oracle_r, s, t_long, k_idx, "rand_long_name")?
+        } else if op == 8 {
+            cache_law_assert_get_simple(cached_r, oracle_r, s, t_reserved, k_idx, "rand_reserved")?
+        } else if op == 9 {
+            let reverse = ((prng >> 24) & 1u64) != 0
+            let resident_only = ((prng >> 25) & 1u64) != 0
+            let value_only = ((prng >> 26) & 1u64) != 0
+            cache_law_assert_visit_bytes(
+                cached_r,
+                oracle_r,
+                s,
+                t_kbytes,
+                Unbounded,
+                Unbounded,
+                reverse,
+                resident_only,
+                value_only,
+                "rand_visit_kbytes",
+            )?
+        } else if op == 10 {
+            cache_law_assert_count(cached_r, oracle_r, s, t_reborn_v1, "rand_count_rb1")?
+            cache_law_assert_count(cached_r, oracle_r, s, t_reborn_v2, "rand_count_rb2")?
+            cache_law_assert_count(cached_r, oracle_r, s, t_extra, "rand_count_extra")?
+        } else {
+            cache_law_assert_scan_u64(cached_r, oracle_r, s, t_reborn_v1, "rand_scan_rb1")?
+            cache_law_assert_scan_u64(cached_r, oracle_r, s, t_reborn_v2, "rand_scan_rb2")?
+        }
+        drop(take oracle_r)
+    }
+    drop(take cached_r)
+
+    // Also verify SharedSnapshot handle cache soundness (valid + cross-store Foreign).
+    let cut = checkpoint(mut db_a)?
+    durable(mut db_a, cut)?
+    close(take db_a)?
+    close(take db_b)?
+
+    let ro_opening = read_only_opening_at(dir_a, floor)?
+    let cap = open_shared(dir_a, c, clone(ro_opening))?
+    let ro = shared_read_only(share_capture(cap))?
+    let shared_r = read_only_reader(ro, READER_PIN_MIN)?
+    let shared_oracle = read_only_reader(ro, READER_PIN_MIN)?
+    let shared_s = read_only_snapshot(ro)
+    for step in 0u64 .. 8 {
+        cache_law_assert_get_u64(
+            shared_r,
+            shared_oracle,
+            shared_s,
+            t_k24,
+            (step, step * 17 + 1, step * 31 + 2),
+            "shared_k24",
+        )?
+        cache_law_assert_get_u64(
+            shared_r,
+            shared_oracle,
+            shared_s,
+            foreign_k24,
+            (step, step * 17 + 1, step * 31 + 2),
+            "shared_foreign",
+        )?
+        cache_law_assert_get_simple(
+            shared_r,
+            shared_oracle,
+            shared_s,
+            t_reborn_v1,
+            step,
+            "shared_stale_reborn",
+        )?
+        cache_law_assert_get_simple(
+            shared_r,
+            shared_oracle,
+            shared_s,
+            t_reborn_v2,
+            step,
+            "shared_live_reborn",
+        )?
+    }
+    cache_law_assert_visit_bytes(
+        shared_r,
+        shared_oracle,
+        shared_s,
+        t_kbytes,
+        Unbounded,
+        Unbounded,
+        false,
+        true,
+        false,
+        "shared_visit_tiered_refusal",
+    )?
+    drop(take ro)
+    drop(take cap)
+    Ok(())
+}
+
+fn dir_law_assert_table_matches(
+    dir_r: Reader,
+    dir_s: Snapshot,
+    dir_t: Table[Bytes, Bytes],
+    mem_r: Reader,
+    mem_s: Snapshot,
+    mem_t: Table[Bytes, Bytes],
+    keys: List[Bytes],
+    check_resident_visit: bool,
+    label: String,
+) -> Result[(), Error] waits {
+    for i in 0u64 .. list.len(keys) {
+        let k = keys[i]
+        let got_dir = get(dir_r, dir_s, dir_t, k)?
+        let got_mem = get(mem_r, mem_s, mem_t, k)?
+        if got_dir != got_mem {
+            fail("\(label): get mismatch at key index \(i)")
+        }
+    }
+    for reverse in [false, true] {
+        for value_only in [false, true] {
+            let rows_dir = cache_law_collect_visit_bytes(
+                dir_r,
+                dir_s,
+                dir_t,
+                Unbounded,
+                Unbounded,
+                reverse,
+                false,
+                value_only,
+            )?
+            let rows_mem = cache_law_collect_visit_bytes(
+                mem_r,
+                mem_s,
+                mem_t,
+                Unbounded,
+                Unbounded,
+                reverse,
+                false,
+                value_only,
+            )?
+            if rows_dir != rows_mem {
+                fail("\(label): visit_scan mismatch (reverse=\(reverse), value_only=\(value_only))")
+            }
+            if check_resident_visit {
+                let res_dir = cache_law_collect_visit_bytes(
+                    dir_r,
+                    dir_s,
+                    dir_t,
+                    Unbounded,
+                    Unbounded,
+                    reverse,
+                    true,
+                    value_only,
+                )?
+                if res_dir != rows_mem {
+                    fail("\(label): visit_scan_resident mismatch")
+                }
+            }
+        }
+    }
+    // Also exercise row_key_into directly on DirectorySnapshot vs PlainSnapshot.
+    let mut keys_dir: List[Bytes] = list.new()
+    let _ = visit_scan(
+        dir_r,
+        dir_s,
+        dir_t,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+            let mut raw_key: Bytes = list.new()
+            row_key_into(row, mut raw_key)
+            list.push(mut keys_dir, take raw_key)
+            Ok(Continue)
+        },
+    )??
+    let mut keys_mem: List[Bytes] = list.new()
+    let _ = visit_scan(
+        mem_r,
+        mem_s,
+        mem_t,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+            let mut raw_key: Bytes = list.new()
+            row_key_into(row, mut raw_key)
+            list.push(mut keys_mem, take raw_key)
+            Ok(Continue)
+        },
+    )??
+    if keys_dir != keys_mem {
+        fail("\(label): row_key_into mismatch")
+    }
+    Ok(())
+}
+
+/// Law 2: DirectorySnapshot Residency & ExternalValue / ColdPage Fallback Law.
+/// Verifies DirectorySnapshot hits the zero-alloc resident fast path for inline values
+/// and 24-byte composite keys, avoids the old 4,092-byte per-scan heap allocation,
+/// falls back cleanly on ColdPage and ExternalValue (>2 KiB) blobs across lazy checkpoint
+/// reopen, mixed hot/cold post-reopen writes, and mixed ResidentMemory + ResidentTiered
+/// stores, matching a PlainSnapshot twin oracle bit-for-bit on every operation.
+@test
+fn test_directory_snapshot_resident_and_external_fallback(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let root = disk_test_directory(d)
+    let dir_live = cache_law_dir(root, "dir_live")?
+    let dir_mixed = cache_law_dir(root, "dir_mixed")?
+
+    let key24: std.codec.Key[(u64, u64, u64)] = std.codec.key_of()
+    let mut mem_db = test_db(c, 1073741824)
+    let _ = law_pair(
+        mut mem_db,
+        "kv",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+        "k24",
+        key24,
+        std.codec.of_u64(),
+    )?
+    let mem_kv = table(mut mem_db, "kv", std.codec.key_bytes(), std.codec.of_bytes())?
+    let mem_k24 = table(mut mem_db, "k24", key24, std.codec.of_u64())?
+
+    let mut options = csim_publication_options()
+    options.group_bytes = 262144
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 16777216
+    options.limits = Some(StoreLimits(frame: 131072, value: 8192, meta: 4096))
+    let mut dir_db = open_funded(tasks, dir_live, c, rng, clone(options))?
+    let _ = law_pair(
+        mut dir_db,
+        "kv",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+        "k24",
+        key24,
+        std.codec.of_u64(),
+    )?
+    let dir_kv = table(mut dir_db, "kv", std.codec.key_bytes(), std.codec.of_bytes())?
+    let dir_k24 = table(mut dir_db, "k24", key24, std.codec.of_u64())?
+
+    // Build randomized dataset across key sizes 0, 8, 24, 64, 128, 129, 300 B
+    // and values spanning inline (0, 16, 96 B) + ExternalValue blobs (2500, 6000 B).
+    let key_lens: List[u64] = [0u64, 8u64, 24u64, 64u64, 128u64, 129u64, 300u64]
+    let val_lens: List[u64] = [0u64, 16u64, 96u64, 2500u64, 6000u64]
+    let mut keys: List[Bytes] = list.new()
+    let mut vals: List[Bytes] = list.new()
+    for i in 0u64 .. 35 {
+        let klen = key_lens[i % list.len(key_lens)]
+        let vlen = val_lens[i % list.len(val_lens)]
+        let k = if klen == 0 && i > 0 {
+            cache_law_key_bytes(1u64, 1000 + i)
+        } else {
+            cache_law_key_bytes(klen, 1000 + i)
+        }
+        list.push(mut keys, take k)
+        list.push(mut vals, cache_law_val_bytes(vlen, 2000 + i))
+    }
+    // Also add an explicit missing probe key at 24 B and 300 B.
+    let mut probe_keys = clone(keys)
+    list.push(mut probe_keys, cache_law_key_bytes(24u64, 99991))
+    list.push(mut probe_keys, cache_law_key_bytes(300u64, 99992))
+
+    for start_idx in [0u64, 7u64, 14u64, 21u64, 28u64] {
+        let Committed(
+            _,
+        ) = run(
+            mut mem_db,
+            None,
+            copy_env((clone(mem_kv), clone(keys), clone(vals), start_idx)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for i in env.3 .. env.3 + 7 {
+                    put(mut tx, env.0, env.1[i], env.2[i])?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("dir law mem seed refused")
+        }
+        let Committed(
+            _,
+        ) = run(
+            mut dir_db,
+            None,
+            copy_env((clone(dir_kv), clone(keys), clone(vals), start_idx)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for i in env.3 .. env.3 + 7 {
+                    put(mut tx, env.0, env.1[i], env.2[i])?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("dir law dir seed refused")
+        }
+    }
+    let Committed(_) = run(
+        mut mem_db,
+        None,
+        copy_env(mem_k24),
+        fn(mut tx, t) -> Result[(), Error] {
+            for i in 0u64 .. 16 {
+                put(mut tx, t, (i, i * 3 + 1, i * 7 + 5), i * 11 + 9)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("dir law mem k24 seed refused")
+    }
+    let Committed(_) = run(
+        mut dir_db,
+        None,
+        copy_env(dir_k24),
+        fn(mut tx, t) -> Result[(), Error] {
+            for i in 0u64 .. 16 {
+                put(mut tx, t, (i, i * 3 + 1, i * 7 + 5), i * 11 + 9)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("dir law dir k24 seed refused")
+    }
+
+    // (a) Live resident DirectorySnapshot vs PlainSnapshot twin oracle.
+    let dir_s_live = snapshot(dir_db)
+    let mem_s_live = snapshot(mem_db)
+    let dir_r_live = reader(dir_db)?
+    let mem_r_live = reader(mem_db)?
+    dir_law_assert_table_matches(
+        dir_r_live,
+        dir_s_live,
+        dir_kv,
+        mem_r_live,
+        mem_s_live,
+        mem_kv,
+        probe_keys,
+        true,
+        "live_resident",
+    )?
+    // Warm the cache on dir_k24, then assert ZERO heap allocation on 24-byte composite key get!
+    if get(dir_r_live, dir_s_live, dir_k24, (3u64, 10u64, 26u64))? != Some(42u64) {
+        fail("live_resident k24 warmup returned wrong value")
+    }
+    let zero_alloc_get = bound bytes 0 {
+        get(dir_r_live, dir_s_live, dir_k24, (3u64, 10u64, 26u64))
+    }
+    let Ok(Ok(Some(42u64))) = zero_alloc_get else {
+        fail("warm DirectorySnapshot 24-byte key get must allocate 0 heap bytes")
+    }
+    // Assert warm resident visit_scan on <=128 B keys allocates far less than the old 4,092 B scratch!
+    let bounded_visit = bound bytes 1024 {
+        let mut sum = 0u64
+        let out = visit_scan(
+            dir_r_live,
+            dir_s_live,
+            dir_k24,
+            Unbounded,
+            Unbounded,
+            scoped fn(row: RowView[(u64, u64, u64), u64]) -> Result[Visit, Error] {
+                let k = row_key(row)?
+                let v = row_decode(row)?
+                sum += k.0 + v
+                Ok(Continue)
+            },
+        )
+        match take out {
+            Ok(Ok(())) => Ok(sum),
+            Ok(Error(take e)) => Error(take e),
+            Error(take e) => Error(take e),
+        }
+    }
+    let Ok(Ok(visit_sum)) = bounded_visit else {
+        fail(
+            "warm DirectorySnapshot visit_scan exceeded 1024 B heap budget (old 4092 B alloc regressed)",
+        )
+    }
+    if visit_sum == 0 {
+        fail("warm DirectorySnapshot visit_scan produced zero sum")
+    }
+
+    // (b) Lazy checkpoint reopen (ColdPage + ExternalValue blobs on disk).
+    let cut = checkpoint(mut dir_db)?
+    durable(mut dir_db, cut)?
+    close(take dir_db)?
+    options.create = false
+    let mut reopened = open_funded(tasks, dir_live, c, rng, clone(options))?
+    let dir_s_lazy = snapshot(reopened)
+    let dir_r_lazy = reader(reopened)?
+    dir_law_assert_table_matches(
+        dir_r_lazy,
+        dir_s_lazy,
+        dir_kv,
+        mem_r_live,
+        mem_s_live,
+        mem_kv,
+        probe_keys,
+        false,
+        "lazy_checkpoint_reopen",
+    )?
+    // Also verify k24 reads on lazy reopened checkpoint.
+    for i in 0u64 .. 16 {
+        let k = (i, i * 3 + 1, i * 7 + 5)
+        if get(dir_r_lazy, dir_s_lazy, dir_k24, k)? != get(mem_r_live, mem_s_live, mem_k24, k)? {
+            fail("lazy_checkpoint_reopen k24 mismatch")
+        }
+    }
+
+    // (c) Post-reopen writes creating mixed hot inline + untouched cold/ExternalValue pages.
+    let hot_key_inline = keys[1u64]
+    let hot_key_blob = keys[3u64]
+    let hot_val_inline = cache_law_val_bytes(48, 7777)
+    let hot_val_blob = cache_law_val_bytes(4500, 8888)
+    let Committed(
+        _,
+    ) = run(
+        mut mem_db,
+        None,
+        copy_env((
+            clone(mem_kv),
+            clone(hot_key_inline),
+            clone(hot_val_inline),
+            clone(hot_key_blob),
+            clone(hot_val_blob),
+        )),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, env.2)?
+            put(mut tx, env.0, env.3, env.4)
+        },
+    )? else {
+        fail("post-reopen mem update refused")
+    }
+    let Committed(
+        _,
+    ) = run(
+        mut reopened,
+        None,
+        copy_env((
+            clone(dir_kv),
+            clone(hot_key_inline),
+            clone(hot_val_inline),
+            clone(hot_key_blob),
+            clone(hot_val_blob),
+        )),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, env.2)?
+            put(mut tx, env.0, env.3, env.4)
+        },
+    )? else {
+        fail("post-reopen dir update refused")
+    }
+    dir_law_assert_table_matches(
+        dir_r_lazy,
+        snapshot(reopened),
+        dir_kv,
+        mem_r_live,
+        snapshot(mem_db),
+        mem_kv,
+        probe_keys,
+        false,
+        "post_reopen_mixed_hot_cold",
+    )?
+    close(take reopened)?
+
+    // (d) Mixed ResidentMemory + ResidentTiered in ONE Directory store (paging == Some).
+    let floor = 200135528u64
+    let mut mixed_db = open_funded(
+        tasks,
+        dir_mixed,
+        c,
+        rng,
+        l70_source_plan(l70_open_options(floor)?, 4 * 1024 * 1024),
+    )?
+    let _ = law_pair(
+        mut mixed_db,
+        "mem_tbl",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+        "tiered_tbl",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+    )?
+    let mem_tbl = table(mut mixed_db, "mem_tbl", std.codec.key_bytes(), std.codec.of_bytes())?
+    let tiered_tbl = table(mut mixed_db, "tiered_tbl", std.codec.key_bytes(), std.codec.of_bytes())?
+
+    for start_idx in [0u64, 7u64, 14u64, 21u64, 28u64] {
+        let Committed(
+            _,
+        ) = run(
+            mut mixed_db,
+            None,
+            copy_env((clone(mem_tbl), clone(tiered_tbl), clone(keys), clone(vals), start_idx)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for i in env.4 .. env.4 + 7 {
+                    put(mut tx, env.0, env.2[i], env.3[i])?
+                    put(mut tx, env.1, env.2[i], env.3[i])?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("mixed store seed refused")
+        }
+    }
+    set_residency(mut mixed_db, tiered_tbl.id, Tiered(compress: true))?
+    let mixed_s = snapshot(mixed_db)
+    let mixed_r = reader(mixed_db)?
+
+    // Compare both mem_tbl (ResidentMemory) and tiered_tbl (ResidentTiered) against mem_s_live!
+    dir_law_assert_table_matches(
+        mixed_r,
+        mixed_s,
+        mem_tbl,
+        mem_r_live,
+        mem_s_live,
+        mem_kv,
+        probe_keys,
+        true,
+        "mixed_mem_tbl",
+    )?
+    dir_law_assert_table_matches(
+        mixed_r,
+        mixed_s,
+        tiered_tbl,
+        mem_r_live,
+        mem_s_live,
+        mem_kv,
+        probe_keys,
+        false,
+        "mixed_tiered_tbl",
+    )?
+    // Tiered table MUST still refuse visit_scan_resident with Tiered(Scan)!
+    let tiered_res = cache_law_collect_visit_bytes(
+        mixed_r,
+        mixed_s,
+        tiered_tbl,
+        Unbounded,
+        Unbounded,
+        false,
+        true,
+        false,
+    )
+    if let Error(Tiered(Scan)) = tiered_res {
+        ()
+    } else {
+        fail("mixed_tiered_tbl must refuse visit_scan_resident with Tiered(Scan)")
+    }
+    close(take mixed_db)?
+    Ok(())
+}

@@ -358,6 +358,57 @@ fn check_snapshot_table_read(
     check_snapshot_table_binding(r, s, store_id, id, catalog_key)
 }
 
+fn reader_handle_cache_put(
+    r: Reader,
+    catalog_stamp: u64,
+    store_id: StoreId,
+    id: u32,
+    catalog_key: catalog.CatalogName,
+    is_shared: bool,
+) {
+    if catalog_stamp == 0 {
+        return ()
+    }
+    let mut held = latest.read(r.cache)
+    latest.publish(r.cache, arc.share(r.cache_spare))
+    if let Some(()) = arc.with_unique(
+        mut held,
+        scoped fn(mut cache: catalog.ReaderCache) {
+            catalog.handle_cache_put(
+                mut cache,
+                catalog_stamp,
+                store_id.hi,
+                store_id.lo,
+                id,
+                catalog_key,
+                r.app,
+                is_shared,
+            )
+        },
+    ) {
+        latest.publish(r.cache, take held)
+        return ()
+    }
+    if let Ok(Ok(take published)) = isolate(
+        scoped fn() -> Arc[catalog.ReaderCache] {
+            let mut fresh = catalog.clone_reader_cache(held)
+            catalog.handle_cache_put(
+                mut fresh,
+                catalog_stamp,
+                store_id.hi,
+                store_id.lo,
+                id,
+                catalog_key,
+                r.app,
+                is_shared,
+            )
+            arc.new(take fresh)
+        },
+    ) {
+        latest.publish(r.cache, take published)
+    }
+}
+
 fn check_snapshot_table_binding(
     r: Reader,
     s: Snapshot,
@@ -368,11 +419,38 @@ fn check_snapshot_table_binding(
     if !types.same(s.store.hi, s.store.lo, store_id.hi, store_id.lo) {
         return Error(Foreign)
     }
-    check_app_handle(r, s, catalog_key.key)?
-    if let Some(shared) = snapshot_shared(s) {
-        return capture.handle_catalog_readable(shared, catalog_key, id)
+    let shared = snapshot_shared(s)
+    let is_shared = option.is_some(shared)
+    let catalog_stamp: u64 = if is_shared {
+        1u64
+    } else if option.is_none(s.roots.catalog.checkpoint) {
+        page_layout.stamp(page_layout.image_of(s.roots.catalog.root))
+    } else {
+        0u64
     }
-    catalog.readable(s.roots, catalog_key, id)
+    if catalog_stamp != 0 {
+        let held = latest.read(r.cache)
+        if catalog.handle_cache_hit(
+            held,
+            catalog_stamp,
+            store_id.hi,
+            store_id.lo,
+            id,
+            catalog_key,
+            r.app,
+            is_shared,
+        ) {
+            return Ok(())
+        }
+    }
+    check_app_handle(r, s, catalog_key.key)?
+    if let Some(handle) = shared {
+        capture.handle_catalog_readable(handle, catalog_key, id)?
+    } else {
+        catalog.readable(s.roots, catalog_key, id)?
+    }
+    reader_handle_cache_put(r, catalog_stamp, store_id, id, catalog_key, is_shared)
+    Ok(())
 }
 
 fn check_snapshot_index_read(
