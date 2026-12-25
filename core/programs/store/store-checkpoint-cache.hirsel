@@ -30,6 +30,10 @@ const CACHED_PACK_MAX_BYTES: u64 = 524288
 
 const CACHED_BLOB_MAX_BYTES: u64 = 262144
 
+// How often one publish merges again after the slot changed under it. Past
+// this its entries are only not cached.
+const CHECKPOINT_READ_CACHE_PUBLISH_TRIES: u64 = 4
+
 // Whether the read cache takes one incoming entry, and its charge. Seeding,
 // the publish pre-scan and the merge all decide here. Packs and
 // BLOBs skip what they cannot take; nodes and pages stop their class.
@@ -122,7 +126,10 @@ pkg type CheckpointReadCache: shareable + send {
     scan_bytes: u32,
     // Set once the store has hydrated or released this generation: no later
     // publish binds the slot again.
-    retired: bool
+    retired: bool,
+    // One more than the value this one replaced, so a publisher sees that the
+    // slot changed while it merged.
+    version: u64
 }
 
 pkg fn empty_checkpoint_read_cache() -> CheckpointReadCache {
@@ -142,6 +149,7 @@ pkg fn empty_checkpoint_read_cache() -> CheckpointReadCache {
         cached_bytes: 0,
         scan_bytes: 0,
         retired: false,
+        version: 0,
     )
 }
 
@@ -261,6 +269,7 @@ pkg fn seed_checkpoint_read_cache(
         cached_bytes: int.narrow(total_bytes),
         scan_bytes: 0,
         retired: false,
+        version: 0,
     )
 }
 
@@ -327,6 +336,10 @@ fn checkpoint_read_cache_admits_any(
 
 // `scan` marks a publish from a scan or cursor, which admits only up to
 // CHECKPOINT_READ_CACHE_SCAN_BYTES across the generation.
+// The merge can outlast a turn, so the slot is read again once the new value is
+// complete: a retirement that landed meanwhile stands, and another publish is
+// merged with. `Latest` has no compare-and-publish, so a turn point on the call
+// of `latest.publish` itself is the one place left where a retirement is missed.
 pkg fn publish_checkpoint_read_cache(
     slot: Latest[CheckpointReadCache],
     scan: bool,
@@ -340,15 +353,49 @@ pkg fn publish_checkpoint_read_cache(
     if map.len(new_packs) == 0 && map.len(new_nodes) == 0 && map.len(new_frames) == 0 {
         return ()
     }
-    let held = latest.read(slot)
+    let mut held = latest.read(slot)
+    for _ in 0 .. CHECKPOINT_READ_CACHE_PUBLISH_TRIES {
+        let Some(
+            take next,
+        ) = checkpoint_read_cache_merge(
+            held,
+            scan,
+            store,
+            index,
+            head,
+            new_packs,
+            new_nodes,
+            new_frames,
+        ) else {
+            return ()
+        }
+        let now = latest.read(slot)
+        if now.version == held.version && !now.retired {
+            latest.publish(slot, take next)
+            return ()
+        }
+        held = take now
+    }
+}
+
+fn checkpoint_read_cache_merge(
+    held: Arc[CheckpointReadCache],
+    scan: bool,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    head: page_layout.CheckpointHead,
+    new_packs: Map[u64, Arc[Bytes]],
+    new_nodes: Map[(u64, u64), Arc[CheckpointCacheNode]],
+    new_frames: Map[(u64, u64), Arc[format.TieredFrame]],
+) -> Option[Arc[CheckpointReadCache]] {
     if held.retired || index.pack == 0 {
-        return ()
+        return None
     }
     let matched = checkpoint_read_cache_matches(held, store, index)
     // Only an unbound slot takes a generation it does not hold: a publish
     // for another generation, or after this one retired, is refused.
     if !matched && held.index.pack != 0 {
-        return ()
+        return None
     }
     let limit = if matched {
         checkpoint_read_cache_limit(int.widen(held.cached_bytes), int.widen(held.scan_bytes), scan)
@@ -356,7 +403,7 @@ pkg fn publish_checkpoint_read_cache(
         checkpoint_read_cache_limit(0, 0, scan)
     }
     if matched && !checkpoint_read_cache_admits_any(held, limit, new_packs, new_nodes, new_frames) {
-        return ()
+        return None
     }
     let before: u64 = if matched {
         int.widen(held.cached_bytes)
@@ -372,7 +419,7 @@ pkg fn publish_checkpoint_read_cache(
         if let Error(
             _,
         ) = map.try_reserve(mut packs_raw, map.len(held.meta.packs_raw) + map.len(new_packs)) {
-            return ()
+            return None
         }
         for (seq, raw) in held.meta.packs_raw {
             map.insert(mut packs_raw, seq, arc.share(raw))
@@ -380,7 +427,7 @@ pkg fn publish_checkpoint_read_cache(
         if let Error(
             _,
         ) = map.try_reserve(mut nodes, map.len(held.meta.nodes) + map.len(new_nodes)) {
-            return ()
+            return None
         }
         for (key, node) in held.meta.nodes {
             map.insert(mut nodes, key, arc.share(node))
@@ -391,7 +438,7 @@ pkg fn publish_checkpoint_read_cache(
         if let Error(
             _,
         ) = map.try_reserve(mut decoded, map.len(held.decoded) + map.len(new_frames)) {
-            return ()
+            return None
         }
         for (key, frame) in held.decoded {
             map.insert(mut decoded, key, arc.share(frame))
@@ -460,7 +507,7 @@ pkg fn publish_checkpoint_read_cache(
         }
     }
     if !changed {
-        return ()
+        return None
     }
     let scan_bytes: u32 = if matched {
         if scan {
@@ -483,17 +530,15 @@ pkg fn publish_checkpoint_read_cache(
         }
         arc.new(CheckpointCache(head: meta_head, packs_raw: take packs_raw, nodes: take nodes))
     }
-    latest.publish(
-        slot,
-        arc
-            .new(CheckpointReadCache(
-            store,
-            index,
-            meta: take meta,
-            decoded: take decoded,
-            cached_bytes: int.narrow(cached),
-            scan_bytes,
-            retired: false,
-        )),
-    )
+    Some(arc
+        .new(CheckpointReadCache(
+        store,
+        index,
+        meta: take meta,
+        decoded: take decoded,
+        cached_bytes: int.narrow(cached),
+        scan_bytes,
+        retired: false,
+        version: held.version + 1,
+    )))
 }

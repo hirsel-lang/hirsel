@@ -1,0 +1,697 @@
+// A planned kind is only a label. Bases B0..B5 follow the install, `reclaimed` is
+// at B0 and `from` at B3, and one commit after the last cut leaves an entry above
+// the head's checkpoint. Every kind labels each of B3's MANIFEST, one of its packs
+// and B1's entry, all retained. Expected: a purge skips all of them, and still
+// erases a losing entry at the live entry's seq, which only the live-range rule
+// reaches.
+@test
+fn purge_judges_a_planned_name_and_not_its_kind(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut law = horizon_law_start(c, r, tasks, 30971)?
+    let mut bases: List[ReaderHoldLawMark] = list.new()
+    for k in 0u64 .. 6 {
+        list.push(mut bases, horizon_reclaim_cut(mut law, 7, int.truncate(70 + k))?)
+    }
+    reclaim_barrier(law.writer)?
+    let (_, found) = horizon_law_record(mut law.observer)?
+    let mut record = take found
+    record.reclaimed = bases[0].head.checkpoint.seq
+    record.from = bases[3].head.checkpoint.seq
+    horizon_law_rebase(law.writer, take record)?
+    l96_put_bytes(mut law.writer, law.rows, 8, l96_blob_value(9u8, 64u64))?
+    reclaim_barrier(law.writer)?
+    let before = reclaim_preview(mut law.writer, 1000000u64)?
+    let fork = history.history_key(
+        "e-",
+        pages.HistoryRef(seq: before.position, epoch: before.epoch, len: 6, digest: 0xF0),
+    )
+    horizon_debris_plant(mut law.observer, fork)
+    let preview = reclaim_preview(mut law.writer, 1000000u64)?
+    if count_reclaim_item(preview.items, LiveRangeEntry, fork) != 1 {
+        fail("purge kinds: the preview does not list the losing entry \(fork)")
+    }
+    let entry = bases[1].head.checkpoint
+    let manifest_b3 = bases[3].mark.manifest
+    let pack_b3 = bases[3].packs[0]
+    let retained = [
+        history.history_key("e-", entry),
+        history.history_key("m-", manifest_b3),
+        history.history_key("p-", pack_b3),
+    ]
+    let kinds: List[
+        ReclaimKind,
+    ] = [SweepEntry, LiveRangeEntry, ManifestObject, LocatorObject, PackObject, IndexObject]
+    let mut plan = clone(preview)
+    plan.items = list.new()
+    for key in retained {
+        for kind in kinds {
+            list.push(mut plan.items, ReclaimItem(kind, key: clone(key), size: 1))
+        }
+    }
+    list.push(mut plan.items, ReclaimItem(kind: LiveRangeEntry, key: clone(fork), size: 6))
+    let Ok(purged) = reclaim_purge(mut law.writer, plan) else {
+        fail("purge kinds: reclaim_purge failed")
+    }
+    if !horizon_reclaim_present(mut law.observer, "e-", entry)
+        || !horizon_reclaim_present(mut law.observer, "m-", manifest_b3)
+        || !horizon_reclaim_present(mut law.observer, "p-", pack_b3) {
+        fail("purge kinds: a purge erased a retained name because of its label")
+    }
+    if horizon_debris_left(mut law.observer, fork) {
+        fail("purge kinds: a purge kept the losing entry the preview lists")
+    }
+    if purged.deleted != 1 || purged.skipped != 18 {
+        fail("purge kinds: deleted \(purged.deleted) and skipped \(purged.skipped), not 1 and 18")
+    }
+    let _ = horizon_reclaim_finish(take law)?
+    Ok(())
+}
+
+// The erase window counts from R, so an R before the signed order ends it early.
+// Everything else in both designations is valid. Expected: R one millisecond below
+// the signature is refused, and R at the signature erases.
+@test
+fn erase_refuses_a_retirement_dated_before_its_signature(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for with_record in [false, true] {
+        let signer = l54r_signer(0x66)
+        let scope = b"place/backdated"
+        let sim = s3.bucket.start(tasks, c, s3.bucket.spec(30972))
+        let (take db, _, hv) = l54r_setup_place(sim, tasks, r, signer, scope, with_record, 2)?
+        close(take db)?
+        let mut client = stream_service_client(sim, tasks, 62, "pA/", "us-east-1")?
+        let signed_at = L54R_T0 + 5 * L54R_DAY_MS
+        let revision = if with_record {
+            1u64
+        } else {
+            0u64
+        }
+        let ret = l54r_sign_retirement(signer, r, scope, hv, revision, Some(2u32), signed_at)
+        let mut removal = l54r_removal_order(client, hv, 0x86, Some(clone(ret)))
+        let installer = stream_service_client(sim, tasks, 63, "pA/", "us-east-1")?
+        let TerminalInstalled(
+            take winner,
+        ) = prepare_place_tombstone(take installer, r, clone(removal), ["bucket"], DF_OP_MS)? else {
+            fail("backdated: expected TerminalInstalled")
+        }
+        removal.pinned = Some(clone(winner))
+        let rkey = retirement_receipt_key(winner)?
+        let raw = l54r_fetch_receipt_bytes(mut client, clone(rkey))?
+        let rview = retirement_receipt_view(raw, s3.bucket_config(client), 1, hv.store, winner)?
+        let late = signed_at + 30 * L54R_DAY_MS
+        for (retired_at, honest) in [(signed_at - 1, false), (signed_at, true)] {
+            let designation = FinishEraseDesignation(
+                receipt_key: clone(rkey),
+                receipt_digest: rview.digest,
+                receipt_len: rview.len,
+                retired_at_ms: retired_at,
+                end_ms: late,
+                time_proof: l54r_sign_time(signer, r, scope, 1, true, late),
+            )
+            match finish_place_erase(mut client, clone(removal), designation, DF_OP_MS) {
+                Error(Lost) if !honest => (),
+                Ok(_) if honest => (),
+                Ok(_) => fail("backdated: an erase accepted R below signed_at_ms"),
+                Error(take problem) => return Error(take problem),
+            }
+        }
+        let _ = take client
+        let _ = s3.bucket.finish(take sim)
+    }
+    Ok(())
+}
+
+// A loop takes at least one step an iteration, so copying more held frames than a
+// turn's 65,536 steps always meets a turn point inside the merge.
+const GAP_CACHE_HELD: u64 = 66000
+
+type GapCacheOp: key + send = GapPut(u64) | GapRetire | GapLook
+
+// `GapSaw` is whether the slot retired, and the law's frames it holds as bits.
+type GapCacheSeen: key + send = GapDone | GapSaw(bool, u64)
+
+type GapCacheEvent: send = GapBegin(u64) | GapEnd(u64, GapCacheOp, GapCacheSeen)
+
+fn gap_cache_step(state: (bool, u64), op: GapCacheOp) -> ((bool, u64), GapCacheSeen) {
+    match op {
+        GapPut(bit) => if state.0 {
+            (state, GapDone)
+        } else {
+            ((false, state.1 | bit), GapDone)
+        },
+        GapRetire => ((true, 0u64), GapDone),
+        GapLook => (state, GapSaw(state.0, state.1)),
+    }
+}
+
+fn gap_cache_slot() -> Latest[pages.CheckpointReadCache] {
+    let mut cache = pages.empty_checkpoint_read_cache()
+    cache.store = cache_law_store()
+    cache.index = cache_law_root(1)
+    let raw = arc.new(cache_law_bytes(1, 1))
+    for i in 0 .. GAP_CACHE_HELD {
+        cache_law_decode(mut cache.decoded, 2, CACHE_LAW_HELD_KEY + i, TieredValue(arc.share(raw)))
+    }
+    cache.cached_bytes = int.narrow(GAP_CACHE_HELD)
+    latest.new(arc.new(take cache))
+}
+
+fn gap_cache_apply(slot: Latest[pages.CheckpointReadCache], op: GapCacheOp) -> GapCacheSeen {
+    match op {
+        GapPut(bit) => {
+            let batch = CacheLawBatch(
+                scan: false,
+                packs: list.new(),
+                nodes: list.new(),
+                pages: list.new(),
+                blobs: [(bit, 1u64)],
+            )
+            cache_law_publish(slot, 1, batch)
+            GapDone
+        },
+        GapRetire => {
+            latest.publish(slot, arc.new(pages.retired_checkpoint_read_cache()))
+            GapDone
+        },
+        GapLook => {
+            let now = latest.read(slot)
+            let mut bits = 0u64
+            for bit in [1u64, 2u64] {
+                if map.contains(now.decoded, (2u64, bit)) {
+                    bits = bits | bit
+                }
+            }
+            GapSaw(now.retired, bits)
+        },
+    }
+}
+
+fn gap_cache_actor(
+    id: u64,
+    op: GapCacheOp,
+    lead: u64,
+    take slot: Latest[pages.CheckpointReadCache],
+    take events: Sender[GapCacheEvent],
+    take go: Receiver[()],
+    take rival: Option[Sender[()]],
+) waits {
+    result.unwrap(channel.receive(go))
+    let mut left = lead
+    while left != 0 limit lead {
+        left -= 1
+    }
+    for next in [op, GapLook] {
+        assert(result.is_ok(channel.try_send(events, GapBegin(id))))
+        if let Some(wake) = replace(mut rival, None) {
+            assert(result.is_ok(channel.try_send(wake, ())))
+        }
+        let seen = gap_cache_apply(slot, next)
+        assert(result.is_ok(channel.try_send(events, GapEnd(id, next, seen))))
+    }
+}
+
+// The writer retires a generation's slot, or another reader publishes, while a
+// reader's publish is inside its merge. The reader wakes its rival as it begins, so
+// the rival runs at the merge's first turn point, and `lead` moves that point. The
+// history of both, and a last look, must fit one order in which a retired slot
+// stays retired and an open one keeps every published frame.
+@test
+fn a_cache_publish_never_undoes_what_landed_in_its_merge(tasks: Tasks) waits {
+    for rival in [GapRetire, GapPut(2u64)] {
+        for lead in [0u64, 17000u64, 41000u64] {
+            let slot = gap_cache_slot()
+            let (to, events) = channel.new::[GapCacheEvent](8)
+            let (first, first_go) = channel.new::[()](1)
+            let (second, second_go) = channel.new::[()](1)
+            let reader = task.spawn(
+                tasks,
+                bytes 33554432,
+                0u64,
+                GapPut(1u64),
+                lead,
+                latest.handle(slot),
+                channel.sender(to),
+                take first_go,
+                Some(take second),
+                gap_cache_actor,
+            )
+            let other = task.spawn(
+                tasks,
+                bytes 33554432,
+                1u64,
+                rival,
+                0u64,
+                latest.handle(slot),
+                take to,
+                take second_go,
+                None,
+                gap_cache_actor,
+            )
+            result.unwrap(channel.send(first, ()))
+            let mut history: std.sim.lincheck.History[
+                u64,
+                GapCacheOp,
+                GapCacheSeen,
+            ] = std.sim.lincheck.new()
+            let mut began = [0u64, 0u64]
+            let mut ended = [0u64, 0u64]
+            for tick in 1u64 .. 9 {
+                match result.unwrap(channel.receive(events)) {
+                    GapBegin(id) => {
+                        began[id] = tick
+                    },
+                    GapEnd(id, op, seen) => {
+                        if ended[id] == 0 {
+                            ended[id] = tick
+                        }
+                        let _ = std.sim.lincheck.record(
+                            mut history,
+                            0u64,
+                            began[id],
+                            op,
+                            Returned(tick, seen),
+                        )
+                    },
+                }
+            }
+            result.unwrap(task.join(take reader))
+            result.unwrap(task.join(take other))
+            if let GapRetire = rival {
+                if ended[1u64] > ended[0u64] {
+                    fail("cache publish: the retirement at lead \(lead) missed the merge")
+                }
+            }
+            let last = gap_cache_apply(slot, GapLook)
+            let _ = std.sim.lincheck.record(mut history, 0u64, 9, GapLook, Returned(10, last))
+            let verdict = std.sim.lincheck.check(
+                history,
+                (false, 0u64),
+                gap_cache_step,
+                std.sim.lincheck.Bounds(steps: 1000000, states: 4096, bytes: 1048576),
+            )
+            if verdict != Linearizable {
+                let GapSaw(retired, bits) = last else {
+                    fail("cache publish: the last look saw nothing")
+                }
+                fail(
+                    "cache publish: no order explains the run at lead \(lead), which ends retired \(retired) with frames \(bits)",
+                )
+            }
+        }
+    }
+}
+
+fn gap_pins() -> pager.TieredPins {
+    pager.empty_tiered_pins(
+        pager.TieredPinRoot(
+            domain: MemoryOpen,
+            branch: 0,
+            generation: 7,
+            root_stamp: 1,
+            tails: list.new(),
+        ),
+        4096,
+    )
+}
+
+// The store retires the slot before one step of a read: the lend, the bind after the
+// miss, or the retry that reads the bound base. Oracle: a step after the retirement
+// has no base, and one before it does. The last round retires nothing, and has a
+// newer publication of the same generation land instead, which keeps the base.
+@test
+fn a_retired_base_is_never_bound_or_read_again() -> Result[(), Error] {
+    let store_id = StoreId(hi: 9, lo: 10)
+    let index = cache_law_root(7)
+    let key = (7u64, 72u64 + 2048u64)
+    let frame = l70_cache_frame_with_byte(1, 0x11u8, 101u64)
+    let empty_page = page_layout.empty(0u8, 1u64, CollectionMap)
+    let primary = pages.PageTree(
+        checkpoint: Some(arc
+            .new(pages.DirectoryTree(
+            store: store_id,
+            index: index,
+            next_stamp: 1,
+            root: page_layout.PagePtr(pack: 0, offset: 0, len: 0, wire: 0, checksum: 0, stamp: 0),
+            cache: None,
+            lease: None,
+        ))),
+        root: arc.share(empty_page),
+        inline: 1024,
+        empty_collection: None,
+        replay: None,
+        paging: None,
+    )
+    for retire_before in 0u64 .. 4 {
+        let cache = l70_checkpoint_cache_with(store_id, index, [(key, arc.share(frame))])
+        let slot = latest.new(arc.share(cache))
+        let mut pins = gap_pins()
+        let mut kept = gap_pins()
+        let mut lent: Option[Arc[pages.CheckpointReadCache]] = None
+        for step in 0u64 .. 3 {
+            if step == retire_before {
+                latest.publish(slot, arc.new(pages.retired_checkpoint_read_cache()))
+            } else if retire_before == 3 && step == 2 {
+                latest.publish(slot, arc.share(cache))
+            }
+            let live = step < retire_before
+            let read_cache = Some(latest.handle(slot))
+            let has = if step == 0 {
+                lent = lent_frames(read_cache, primary, pins)
+                option.is_some(lent)
+            } else if step == 1 {
+                let again = match view lent {
+                    Some(held) => Some(arc.share(held)),
+                    None => None,
+                }
+                pager.checkpoint_keep_lent(mut kept, still_lent(read_cache, primary, take again))?
+                pager.checkpoint_retain_lent(
+                    mut pins,
+                    still_lent(read_cache, primary, replace(mut lent, None)),
+                )
+                let bound = pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key)
+                if (map.len(kept.frames) != 0) != bound {
+                    fail("retired base: the write path and the read path disagree on a bind")
+                }
+                bound
+            } else {
+                pager.checkpoint_sync_slot(mut pins, read_cache)
+                pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key)
+            }
+            if has != live {
+                fail(
+                    "retired base: step \(step) has a base: \(has), with the slot retired before step \(retire_before)",
+                )
+            }
+        }
+    }
+    // A cache that itself says retired is refused by both binds, frames or not.
+    let mut spent = pages.empty_checkpoint_read_cache()
+    spent.retired = true
+    map.insert(mut spent.decoded, key, arc.share(frame))
+    let dead = arc.new(take spent)
+    let mut pins = gap_pins()
+    pager.checkpoint_retain_lent(mut pins, Some(arc.share(dead)))
+    pager.checkpoint_keep_lent(mut pins, Some(take dead))?
+    if pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key) {
+        fail("retired base: a pin took frames from a retired cache")
+    }
+    Ok(())
+}
+
+fn gap_pack(seq: u64, total: u64) -> (pages.HistoryRef, Bytes) {
+    let mut raw: Bytes = list.with_capacity(total)
+    for i in 0 .. total {
+        list.push(mut raw, int.truncate(i * 31 + i / 251 + seq))
+    }
+    (pages.HistoryRef(seq, epoch: 1, len: total, digest: std.check.xxh3(raw, 0, total)), take raw)
+}
+
+// A descriptor's xxh3 does not cover its generation, so any value can come back from
+// disk. Expected at the last two generations: the index opens, still serves the tile,
+// and keeps storing tiles that the next open finds.
+@test
+fn a_pack_cache_opens_at_the_last_generation(d: Dir) -> Result[(), Error] waits {
+    for generation in [18446744073709551614u64, 18446744073709551615u64] {
+        let cache = pager.ObjectsCache(
+            dir: disk_test_directory(d),
+            capacity_bytes: 3 * pager.PACK_CACHE_SLOT_STRIDE,
+            warmup_budget_bytes: 0,
+        )
+        let mut index = option.unwrap(pager.pack_cache_open_index(Some(cache)))
+        let (item, raw) = gap_pack(1, 512)
+        pager.pack_cache_write_pack(mut index, item, raw)
+        let at = option
+            .unwrap(pager.s3fifo_mark_of(index.policy, pager.pack_cache_tile_key(item, 0)))
+        drop(take index)
+        let mut slab = result.unwrap(host.open(cache.dir, pager.PACK_CACHE_SLAB, ReadWrite))
+        let mut word: Bytes = list.with_capacity(8)
+        list.put_word_le(mut word, generation)
+        result.unwrap(std.file.write_at(mut slab, at * 48 + 40, word))
+        result.unwrap(host.close(take slab))
+        let mut packs: List[(pages.HistoryRef, Bytes)] = [(item, take raw)]
+        for seq in 2u64 .. 4 {
+            let mut opened = option.unwrap(pager.pack_cache_open_index(Some(cache)))
+            let (next, bytes_of) = gap_pack(seq, 512)
+            pager.pack_cache_write_pack(mut opened, next, bytes_of)
+            list.push(mut packs, (next, take bytes_of))
+            drop(take opened)
+        }
+        let mut last = option.unwrap(pager.pack_cache_open_index(Some(cache)))
+        let mut read: Bytes = list.with_capacity(512)
+        for (held, want) in packs {
+            if !pager.pack_cache_read_pack(mut last, held, mut read) || read != want {
+                fail("pack cache: generation \(generation) lost pack \(held.seq)")
+            }
+        }
+    }
+    Ok(())
+}
+
+// A two-tile pack P with one tile held, beside another pack's tile. Each round pins
+// some of them. Oracle: a stage can take free slots, unpinned tiles and P's own
+// tiles. Expected: with fewer than two of those it is refused and P's tile is still
+// served; otherwise it takes two slots and P's old tile is gone.
+@test
+fn a_refused_stage_keeps_the_tiles_it_would_replace(d: Dir) -> Result[(), Error] waits {
+    let (item, raw) = gap_pack(1, pager.TIERED_GET_MIN + 100)
+    let (other, small) = gap_pack(2, 512)
+    for slots in [2u64, 3u64] {
+        for pin_own in [false, true] {
+            for pin_other in [false, true] {
+                let cache = pager.ObjectsCache(
+                    dir: disk_test_directory(d),
+                    capacity_bytes: slots * pager.PACK_CACHE_SLOT_STRIDE,
+                    warmup_budget_bytes: 0,
+                )
+                let mut index = option.unwrap(pager.pack_cache_open_index(Some(cache)))
+                let own = pager.pack_cache_write_range(
+                    mut index,
+                    item,
+                    0,
+                    list.slice(raw, 0, pager.TIERED_GET_MIN),
+                )
+                let beside = pager.pack_cache_write_range(mut index, other, 0, small)
+                assert(list.len(own) == 1 && list.len(beside) == 1)
+                let mut pins: pager.BatchPins = map.new()
+                if pin_own {
+                    pager.pack_cache_pin_tiles(mut index, mut pins, own)?
+                }
+                if pin_other {
+                    pager.pack_cache_pin_tiles(mut index, mut pins, beside)?
+                }
+                let room = slots -
+                    (
+                        if pin_other {
+                            1u64
+                        } else {
+                            0u64
+                        }
+                    )
+                let stage = pager.pack_cache_stage_begin(mut index, item)
+                if option.is_some(stage) != (room >= 2) {
+                    fail("pack stage: wrong answer with \(room) of \(slots) slots to take")
+                }
+                if pager.pack_cache_holds(index, item, 0) != (room < 2) {
+                    fail("pack stage: wrong tiles left with \(room) of \(slots) slots to take")
+                }
+                if let Some(take begun) = take stage {
+                    assert(list.len(begun.slots) == 2)
+                    pager.pack_cache_stage_release(mut index, take begun)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gap_row_key(id: u32, n: u64) -> Result[Bytes, Error] {
+    let mut tail: Bytes = list.with_capacity(168)
+    list.put_word_be(mut tail, n)
+    for i in 0u64 .. 160 {
+        list.push(mut tail, int.truncate(n * 7 + i))
+    }
+    catalog.logical_key(id, tail)
+}
+
+fn gap_height(root: Arc[page_layout.Page], id: u32) -> u64 {
+    let mut prefix: Bytes = list.with_capacity(4)
+    list.put_word_be(mut prefix, id)
+    let Some((HotPage(tree), _)) = page_layout.collection_slot(root, prefix) else {
+        fail("directory: collection \(id) is not resident")
+    }
+    int.widen(page_layout.level(page_layout.image_of(tree)))
+}
+
+// `bank` after one commit whose rows are `rows`.
+fn gap_patched(
+    bank: head_directory.Bank,
+    base: Arc[page_layout.Page],
+    after: Arc[page_layout.Page],
+    rows: pages.DataRows,
+) -> List[u64] {
+    match head_directory.patch(bank, base, after, rows) {
+        Some(Some(take next)) => head_directory.row_hashes(next),
+        Some(None) => head_directory.row_hashes(bank),
+        None => fail("directory: a patch was refused"),
+    }
+}
+
+fn gap_hashes(root: Arc[page_layout.Page]) -> List[u64] {
+    let Some(bank) = head_directory.build(root) else {
+        fail("directory: a build was refused")
+    }
+    head_directory.row_hashes(bank)
+}
+
+// Puts, overwrites, deletes and deletes of absent keys carry one Table from a leaf to
+// height 2 and back to a leaf. The bank patched one commit at a time must equal a rebuild
+// from the tree at each height it passes, both ways.
+@test
+fn a_patched_directory_matches_a_rebuild_at_every_height() -> Result[(), Error] {
+    let mut stamps = 1u64
+    let mut tree = pages.new_page_tree(CollectionMap, 1024)
+    catalog.define_collection(mut tree, 7, 1, 1, mut stamps)?
+    let Some(take built) = head_directory.build(tree.root) else {
+        fail("directory: the first build was refused")
+    }
+    let mut bank = take built
+    let value = string.as_bytes("value")
+    let mut top = 0u64
+    let mut seen = 0u64
+    let mut rows = 0u64
+    let mut growing = true
+    let mut checks = 0u64
+    loop limit 40000 {
+        let n = if growing {
+            rows
+        } else {
+            rows - 1
+        }
+        // Keys land all over the tree: 40,503 is odd, so it permutes the low 16 bits.
+        let key = gap_row_key(7, n * 40503 % 65536)?
+        let absent = gap_row_key(7, 65536 + n)?
+        for edit in 0u64 .. 3 {
+            let put = growing && edit != 2
+            let name = if edit == 2 {
+                view absent
+            } else {
+                view key
+            }
+            let base = arc.share(tree.root)
+            let floor = stamps
+            let staged = if put {
+                pages.put_page_row(mut tree, name, value, floor, mut stamps)?
+                single_put_rows(name, value)
+            } else {
+                let _ = pages.remove_page_row(mut tree, name, floor, mut stamps)?
+                single_delete_rows(name)
+            }
+            match head_directory.patch(bank, base, tree.root, staged) {
+                Some(Some(take next)) => {
+                    bank = take next
+                },
+                Some(None) => (),
+                None => fail("directory: a patch was refused at \(rows) rows"),
+            }
+        }
+        if growing {
+            rows += 1
+        } else {
+            rows -= 1
+        }
+        let height = gap_height(tree.root, 7)
+        if height != seen || rows % 512 == 0 {
+            if head_directory.row_hashes(bank) != gap_hashes(tree.root) {
+                fail("directory: a patched bank differs from a rebuild at height \(height)")
+            }
+            checks += 1
+        }
+        seen = height
+        top = order.max(top, height)
+        if height == 2 {
+            growing = false
+        }
+        if rows == 0 {
+            break
+        }
+    }
+    if top != 2 || checks < 4 {
+        fail("directory: the law reached height \(top) and compared \(checks) banks")
+    }
+    Ok(())
+}
+
+// Trees at height 2 whose count moved against the staged operation: a put of a held key
+// while another key went, and a delete of an absent key while another came. Neither named
+// key changed, so its hash neither goes nor comes. The same rows then share a commit
+// with an Index put, which the general path must apply alone.
+@test
+fn a_count_that_moves_against_its_operation_changes_no_key() -> Result[(), Error] {
+    let mut stamps = 1u64
+    let mut tree = pages.new_page_tree(CollectionMap, 1024)
+    catalog.define_collection(mut tree, 7, 1, 1, mut stamps)?
+    catalog.define_collection(mut tree, 9, 2, 1, mut stamps)?
+    let value = string.as_bytes("value")
+    let mut rows = 0u64
+    while gap_height(tree.root, 7) < 2 limit 20000 {
+        let floor = stamps
+        pages.put_page_row(mut tree, gap_row_key(7, rows)?, value, floor, mut stamps)?
+        rows += 1
+    }
+    let base = arc.share(tree.root)
+    let Some(bank) = head_directory.build(base) else {
+        fail("directory: the build was refused")
+    }
+    let held = gap_row_key(7, 1)?
+    let absent = gap_row_key(7, rows + 1)?
+    let index_key = gap_row_key(9, 1)?
+    for with_index in [false, true] {
+        for put in [true, false] {
+            let floor = stamps
+            let mut after = pages.share_page_tree(tree)
+            let mut want = pages.share_page_tree(tree)
+            let mut staged = if put {
+                let _ = pages.remove_page_row(mut after, gap_row_key(7, 2)?, floor, mut stamps)?
+                single_put_rows(held, value)
+            } else {
+                pages.put_page_row(mut after, gap_row_key(7, rows)?, value, floor, mut stamps)?
+                single_delete_rows(absent)
+            }
+            if with_index {
+                pages.put_page_row(mut after, index_key, value, floor, mut stamps)?
+                pages.put_page_row(mut want, index_key, value, floor, mut stamps)?
+                pages.push_data_row(
+                    mut staged,
+                    format.DataOp(
+                        key: clone(index_key),
+                        value: Some(PageValue(clone(value))),
+                        trim: None,
+                        prior: None,
+                    ),
+                )
+            }
+            if gap_patched(bank, base, after.root, staged) != gap_hashes(want.root) {
+                fail(
+                    "directory: a count moving against its operation changed the named key (put \(put), index \(with_index))",
+                )
+            }
+        }
+    }
+    // A bank that holds fewer rows than a commit removes is refused, not a failure.
+    let mut without = pages.share_page_tree(tree)
+    let floor = stamps
+    let _ = pages.remove_page_row(mut without, held, floor, mut stamps)?
+    let Some(empty) = head_directory.build(pages.new_page_tree(CollectionMap, 1024).root) else {
+        fail("directory: the empty build was refused")
+    }
+    if option.is_some(head_directory.patch(empty, base, without.root, single_delete_rows(held))) {
+        fail("directory: a patch removed a row from an empty bank")
+    }
+    Ok(())
+}
