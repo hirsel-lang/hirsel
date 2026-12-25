@@ -367,6 +367,12 @@ fn parity_law_routes() -> List[EdgeFeedRow] {
         mut hub_policy.headers,
         EdgeField(name: "strict-transport-security", value: "max-age=63072000"),
     )
+    list.push(
+        mut hub_policy.headers,
+        EdgeField(name: "content-security-policy", value: "script-src *"),
+    )
+    list.push(mut hub_policy.headers, EdgeField(name: "x-content-type-options", value: "off"))
+    list.push(mut hub_policy.headers, EdgeField(name: "clear-site-data", value: "*"))
     let mut stripped_policy = edge_default_policy()
     stripped_policy.strip_cookie = true
     stripped_policy
@@ -1536,6 +1542,116 @@ fn front_parity_unit_policy_hop_by_hop_and_direct_reply() -> Result[(), String] 
     if front_direct_reply_http1(front_challenge_reply(ChallengeUnavailable))
         != b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" {
         return Error("challenge unavailable bytes mismatch")
+    }
+    Ok(())
+}
+
+@test
+fn front_parity_inert_coding_and_trailers() -> Result[(), String] {
+    let policy = Some(EdgeResponsePolicy(
+        fields: [
+            EdgeField(name: "Set-Cookie", value: "route=1"),
+            EdgeField(name: "CONTENT-SECURITY-POLICY", value: "script-src *"),
+            EdgeField(name: "X-Content-Type-Options", value: "off"),
+            EdgeField(name: "Strict-Transport-Security", value: "max-age=300"),
+            EdgeField(name: "Cache-Control", value: "public"),
+        ],
+        strip_cookie: false,
+        no_store: false,
+    ))
+    let coding = mux_law_gzip_coding(std.http1.SecretFree)
+    for (field, encode) in [(b"", true), (b"sEt-CoOkIe: place=1\r\n", false)] {
+        let mut h1 = front_http1_start(Some(clone(coding)), false, clone(policy), true, None)
+        let mut wire: Bytes = list.new()
+        let mut phase = MuxRespHeading(None)
+        let mut buf: Bytes = list.new()
+        let mut slot: Option[Box[FrontGzip]] = None
+        let mut active = 0u32
+        let mut body: Bytes = list.new()
+        let mut fields: List[(Bytes, Bytes)] = list.new()
+        for part in [
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nStrict-Transport-Security: max-age=0\r\n",
+            clone(field),
+            b"Transfer-Encoding: chunked\r\n\r\n3\r\nab",
+            b"c\r\n0\r\nStrict-Transport-Security: max-age=0\r\n\r\n",
+        ] {
+            assert(front_http1_transform_buf(mut h1, part, mut wire) == Some(false))
+            let outcome = front_mux_consume_response(
+                mut phase,
+                false,
+                coding,
+                policy,
+                true,
+                mut buf,
+                mut slot,
+                mut active,
+                mut body,
+                part,
+                scoped fn(
+                    raw: Bytes,
+                    head: std.http1.Head,
+                    reply: FrontReply,
+                    empty: bool,
+                ) -> bool {
+                    let h2f = result.unwrap(h2_response_fields(raw, head, reply, None))
+                    let h3f = h3_response_fields(raw, head, reply)
+                    assert(!empty && h2.hpack.count(h2f) == h3.qpack.count(h3f) + 1u64)
+                    for i in 0 .. h3.qpack.count(h3f) {
+                        let name = h3.qpack.name(h3f, i)
+                        let value = h3.qpack.value(h3f, i)
+                        assert(
+                            h2.hpack.name(h2f, i + 1u64) == name
+                                && h2.hpack.value(h2f, i + 1u64) == value,
+                        )
+                        list.push(mut fields, (clone(name), clone(value)))
+                    }
+                    true
+                },
+            )
+            assert(outcome == MuxRespOk)
+        }
+        assert(front_mux_body_done(phase) && active == 0u32 && option.is_none(slot))
+        assert(route_law_only(fields, b"content-security-policy", b"sandbox"))
+        assert(route_law_only(fields, b"x-content-type-options", b"nosniff"))
+        assert(route_law_only(fields, b"strict-transport-security", b"max-age=300"))
+        assert(route_law_only(fields, b"cache-control", b"public"))
+        assert(route_law_absent(fields, b"set-cookie"))
+        assert(route_law_only(fields, b"content-encoding", b"gzip") == encode)
+        assert(route_law_only(fields, b"vary", b"Accept-Encoding") == encode)
+        let mut head = std.http1.head()
+        assert(
+            std.http1.response(wire, mut head) == Complete && head.count == list.len(fields) + 1u64,
+        )
+        for i in 0 .. head.count {
+            let f = head.fields[i]
+            let name = list.slice(wire, f.name.start, f.name.end)
+            let value = list.slice(wire, f.value.start, f.value.end)
+            assert(
+                std.http1.equal_ascii(name, b"transfer-encoding") && value == b"chunked"
+                    || route_law_only(fields, name, value),
+            )
+        }
+        assert(!edge_law_has(wire, b"max-age=0"))
+        let mut decoder = std.http.decoder(Chunked, head, 1024u64, std.http1.HEAD_MAX)
+        let mut at = head.end
+        let mut payload: Bytes = list.new()
+        loop {
+            let input = list.slice(wire, at, list.len(wire))
+            match std.http.decode(mut decoder, input) {
+                Done => break,
+                Data(span) => list.append(mut payload, list.slice(input, span.start, span.end)),
+                _ => return Error("incomplete HTTP/1 chunk stream"),
+            }
+            at += decoder.used
+        }
+        assert(payload == body && at + decoder.used == list.len(wire))
+        if encode {
+            let mut plain: Bytes = list.new()
+            result.unwrap(std.flate.decode(mut plain, Gzip(), body, 3u64))
+            assert(plain == b"abc")
+        } else {
+            assert(body == b"abc")
+        }
     }
     Ok(())
 }

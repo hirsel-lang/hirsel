@@ -591,27 +591,23 @@ fn edge_cache_field(name: Bytes) -> bool {
 // What a policy did to a head. `HeadKept` leaves the bytes and their parse as they were.
 type HeadRewrite: key = HeadKept | HeadRewritten | HeadRefused
 
-fn edge_rewrite_head(
-    mut raw: Bytes,
-    head: std.http1.Head,
-    omit: scoped fn(Bytes) -> bool,
-    extra: Bytes,
-) -> HeadRewrite {
+fn edge_rewrite_head(mut raw: Bytes, head: std.http1.Head, omit: u64, extra: Bytes) -> HeadRewrite {
+    if omit == 0u64 && list.is_empty(extra) {
+        return HeadKept
+    }
     let mut at = 0u64
     let mut out: Bytes = list.new()
-    for i in 0 .. head.count {
+    let mut removed = omit
+    while removed != 0u64 {
+        let i: u64 = int.widen(int.trailing_zeros(removed))
+        removed &= removed - 1u64
         let f = head.fields[i]
-        if omit(list.slice(raw, f.name.start, f.name.end)) {
-            list.append(mut out, list.slice(raw, at, f.name.start))
-            at = f.value.end
-            while raw[at] != b'\n' {
-                at += 1u64
-            }
+        list.append(mut out, list.slice(raw, at, f.name.start))
+        at = f.value.end
+        while raw[at] != b'\n' {
             at += 1u64
         }
-    }
-    if at == 0u64 && list.len(extra) == 0u64 {
-        return HeadKept
+        at += 1u64
     }
     let blank = if raw[head.end - 2u64] == b'\r' {
         head.end - 2u64
@@ -624,15 +620,11 @@ fn edge_rewrite_head(
         return HeadRefused
     }
     list.append(mut out, list.slice(raw, blank, list.len(raw)))
+    if out == raw {
+        return HeadKept
+    }
     raw = take out
     HeadRewritten
-}
-
-fn reparse_response(rewrite: HeadRewrite, raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
-    if rewrite == HeadRewritten && std.http1.response(raw, mut head) != Complete {
-        return HeadRefused
-    }
-    rewrite
 }
 
 fn edge_omit_request_field(name: Bytes, policy: EdgeRequestPolicy) -> bool {
@@ -657,28 +649,24 @@ fn front_filter_request_opt(
     policy: Option[EdgeRequestPolicy],
     inert: bool,
 ) -> HeadRewrite {
-    match policy {
-        Some(p) => edge_rewrite_head(
-            mut raw,
-            head,
-            scoped fn(name: Bytes) -> bool {
-                if inert && std.http1.equal_ascii(name, b"cookie") {
-                    return true
-                }
-                edge_omit_request_field(name, p)
-            },
-            b"",
-        ),
-        None if inert => edge_rewrite_head(
-            mut raw,
-            head,
-            scoped fn(name: Bytes) -> bool {
-                std.http1.equal_ascii(name, b"cookie")
-            },
-            b"",
-        ),
-        None => HeadKept,
+    if !inert && option.is_none(policy) {
+        return HeadKept
     }
+    let mut omit = 0u64
+    for i in 0 .. head.count {
+        let f = head.fields[i]
+        let name = list.slice(raw, f.name.start, f.name.end)
+        if inert && std.http1.equal_ascii(name, b"cookie")
+            || (
+                match policy {
+                    Some(p) => edge_omit_request_field(name, p),
+                    None => false,
+                }
+            ) {
+            omit |= int.wrapping_shl(1u64, int.narrow(i))
+        }
+    }
+    edge_rewrite_head(mut raw, head, omit, b"")
 }
 
 // The one birth-label target refusal every protocol (H1, H2, H3) runs before
@@ -692,70 +680,6 @@ fn front_target_refused(target: FrontTarget) -> Option[u16] noalloc {
     None
 }
 
-fn edge_response_headers(
-    mut raw: Bytes,
-    mut head: std.http1.Head,
-    policy: EdgeResponsePolicy,
-) -> HeadRewrite {
-    let mut private = policy.no_store
-    // The origin's own Cache-Control directives, read before this rewrite drops them.
-    let mut origin = std.http1.dynamic_response(head.status)
-    for i in 0 .. head.count {
-        let f = head.fields[i]
-        let name = list.slice(raw, f.name.start, f.name.end)
-        let value = list.slice(raw, f.value.start, f.value.end)
-        if std.http1.equal_ascii(name, b"set-cookie")
-            || edge_cache_field(name) && std.http1.contains(value, b"no-store") {
-            private = true
-        }
-        if std.http1.equal_ascii(name, b"cache-control") {
-            std.http1.dynamic_response_field(mut origin, name, value)
-        }
-    }
-    let mut replaces_cache_control = private
-    let mut extra: Bytes = list.new()
-    for field in policy.fields {
-        if private && edge_cache_field(string.as_bytes(field.name)) {
-            continue
-        }
-        if std.http1.equal_ascii(string.as_bytes(field.name), b"cache-control") {
-            replaces_cache_control = true
-        }
-        list.append(mut extra, string.as_bytes(field.name))
-        list.append(mut extra, b": ")
-        list.append(mut extra, string.as_bytes(field.value))
-        list.append(mut extra, b"\r\n")
-    }
-    if private {
-        list.append(mut extra, b"Cache-Control: no-store\r\n")
-    }
-    // RFC 9111 5.2.2.6: a route policy may replace the origin's cache lifetime but never
-    // licenses a downstream transform the origin forbade.
-    if replaces_cache_control && origin.no_transform {
-        list.append(mut extra, b"Cache-Control: no-transform\r\n")
-    }
-    let no_store = private
-    let rewrite = edge_rewrite_head(
-        mut raw,
-        head,
-        scoped fn(name: Bytes) -> bool {
-            if no_store && edge_cache_field(name)
-                || policy.strip_cookie && std.http1.equal_ascii(name, b"set-cookie") {
-                return true
-            }
-            for f in policy.fields {
-                if std.http1.equal_ascii(name, string.as_bytes(f.name)) {
-                    return true
-                }
-            }
-            false
-        },
-        extra,
-    )
-    reparse_response(rewrite, raw, mut head)
-}
-
-// as an active document. No route policy and no Place turns this off. A Place reached
 fn place_relay_inert(target: FrontTarget) -> bool {
     match target {
         PlaceTarget(_, prefix) => prefix != 0u64,
@@ -784,53 +708,131 @@ fn inert_relay_state_field(name: Bytes) -> bool {
         || std.http1.equal_ascii(name, b"content-security-policy-report-only")
 }
 
-fn inert_relay_strip(mut raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
-    let rewrite = edge_rewrite_head(mut raw, head, inert_relay_state_field, b"")
-    reparse_response(rewrite, raw, mut head)
+type FrontOrigin {
+    dynamic: std.http1.DynamicResponse,
+    eligible: bool,
+    rewritten: bool,
 }
 
-fn inert_relay_stamp(mut raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
-    let stamp: Bytes = if head.status >= 200u16 {
-        b"Content-Security-Policy: sandbox\r\nX-Content-Type-Options: nosniff\r\n"
-    } else {
-        b""
-    }
-    let rewrite = edge_rewrite_head(mut raw, head, inert_relay_stamp_field, stamp)
-    reparse_response(rewrite, raw, mut head)
-}
-
-// The one response-head step every protocol's relay runs on a final or `101` head: the
-// inert relay's strip of what the Place wrote, the route's policy, then the inert relay's
-// stamp, so no route policy makes a relayed Place write cookies or run unsandboxed.
 fn front_response_headers(
     mut raw: Bytes,
     mut head: std.http1.Head,
     policy: Option[EdgeResponsePolicy],
     inert: bool,
-) -> HeadRewrite {
-    let mut done = HeadKept
-    if inert {
-        done = inert_relay_strip(mut raw, mut head)
-        if done == HeadRefused {
-            return HeadRefused
+) -> Option[FrontOrigin] {
+    let apply = head.status >= 200u16 || head.status == 101u16
+    let mut origin = std.http1.dynamic_response(head.status)
+    let mut content_type = false
+    let mut eligible = true
+    let mut omit = 0u64
+    let mut cache = 0u64
+    let mut private = false
+    for i in 0 .. head.count {
+        let f = head.fields[i]
+        let name = list.slice(raw, f.name.start, f.name.end)
+        let value = list.slice(raw, f.value.start, f.value.end)
+        std.http1.dynamic_response_field(mut origin, name, value)
+        if std.http1.equal_ascii(name, b"content-type") {
+            eligible = eligible && !content_type && front_media_compressible(value)
+            content_type = true
+        } else if std.http1.equal_ascii(name, b"content-length")
+            && front_decimal_below(value, 512u64) {
+            eligible = false
+        }
+        let bit = int.wrapping_shl(1u64, int.narrow(i))
+        if inert && inert_relay_state_field(name) {
+            omit |= bit
+            continue
+        }
+        if apply {
+            if let Some(p) = policy {
+                if edge_cache_field(name) {
+                    cache |= bit
+                    private = private || std.http1.contains(value, b"no-store")
+                }
+                if p.strip_cookie && std.http1.equal_ascii(name, b"set-cookie") {
+                    omit |= bit
+                }
+                for field in p.fields {
+                    if std.http1.equal_ascii(name, string.as_bytes(field.name)) {
+                        omit |= bit
+                        break
+                    }
+                }
+            }
         }
     }
-    if let Some(p) = policy {
-        let applied = edge_response_headers(mut raw, mut head, p)
-        if applied != HeadKept {
-            done = applied
-        }
-        if done == HeadRefused {
-            return HeadRefused
+    let mut extra: Bytes = list.new()
+    let mut suppressed_bytes = 0u64
+    let mut suppressed_fields = 0u64
+    if apply {
+        if let Some(p) = policy {
+            // A Place cookie vetoes compression even when the route never sees it.
+            private = private || p.no_store || !inert && origin.set_cookie
+            if private {
+                omit |= cache
+            }
+            let mut replaces_cache = private
+            for field in p.fields {
+                let name = string.as_bytes(field.name)
+                let value = string.as_bytes(field.value)
+                if private && edge_cache_field(name) {
+                    continue
+                }
+                if !std.http1.valid_field(name, value) {
+                    return None
+                }
+                if inert && inert_relay_stamp_field(name) {
+                    suppressed_bytes += list.len(name) + list.len(value) + 4u64
+                    suppressed_fields += 1u64
+                    continue
+                }
+                replaces_cache = replaces_cache || std.http1.equal_ascii(name, b"cache-control")
+                list.append(mut extra, name)
+                list.append(mut extra, b": ")
+                list.append(mut extra, value)
+                list.append(mut extra, b"\r\n")
+            }
+            if private {
+                list.append(mut extra, b"Cache-Control: no-store\r\n")
+            }
+            if replaces_cache && origin.no_transform {
+                list.append(mut extra, b"Cache-Control: no-transform\r\n")
+            }
         }
     }
-    if inert {
-        let stamped = inert_relay_stamp(mut raw, mut head)
-        if stamped != HeadKept {
-            done = stamped
+    let stamp = inert && head.status >= 200u16
+    let sandbox = b"Content-Security-Policy: sandbox\r\nX-Content-Type-Options: nosniff\r\n"
+    if stamp {
+        list.append(mut extra, sandbox)
+    }
+    let rewrite = edge_rewrite_head(mut raw, head, omit, extra)
+    if rewrite == HeadRefused
+        || rewrite == HeadRewritten && std.http1.response(raw, mut head) != Complete {
+        return None
+    }
+    // Enforce the pre-stamp policy limits even for fields the relay suppressed.
+    if suppressed_fields != 0u64 {
+        let stamp_bytes = if stamp {
+            list.len(sandbox)
+        } else {
+            0u64
+        }
+        let fields = if stamp {
+            2u64
+        } else {
+            0u64
+        }
+        if head.end - stamp_bytes + suppressed_bytes > std.http1.HEAD_MAX
+            || head.count - fields + suppressed_fields > 64u64 {
+            return None
         }
     }
-    done
+    Some(FrontOrigin(
+        dynamic: origin,
+        eligible: eligible && (content_type || head.status == 304u16),
+        rewritten: rewrite == HeadRewritten,
+    ))
 }
 
 fn edge_front_target(policy: Option[EdgeRequestPolicy], uri: Bytes) -> FrontTarget {
