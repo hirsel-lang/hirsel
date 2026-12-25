@@ -1166,7 +1166,7 @@ outcome comparison.
 diagnostics ([PROG-7](diagnostics.md#prog-7-one-rule-one-site)). It exits 0
 when the package is accepted, 1 when it has diagnostics, and 2 when the request
 is invalid or the compiler could not finish the check. See the
-[first-day test grant example](../FIRST-DAY.md#grant-a-capability-to-a-test) for
+[first-day test grant example](../FIRST-DAY.md#read-a-file) for
 suite grants and per-test overrides.
 
 For `check`, `build`, `run` and `sdk ts`, an absolute package directory beneath the

@@ -22,7 +22,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Capabilities, grants and permissions (abilities)
 
-- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants need rules; to listen on one loopback port: `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. For tests, declare grants in `hirsel.hdata` and approve each kind: `hirsel test --all --grant Stdout`. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
+- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants need rules; to listen on one loopback port: `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. For tests, declare grants in `hirsel.hdata` and approve each kind: `hirsel test --all --grant Stdout`. `guide/first-day#read-a-file`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
 - Dependency authority: `hirsel audit`. `guide/packages#auditing-package-authority`
 
 ## HTTP, web servers, JSON, files and tasks

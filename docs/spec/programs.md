@@ -319,8 +319,8 @@ calls was (held, truncated, vacuous, closed, to depth, …). A row never changes
 above, and no program reads it (R28).
 
 See [test configuration in HDATA](hdata.md#tests) for suite grants and per-test
-overrides, or follow the first-day examples to [grant a test capability](../FIRST-DAY.md#grant-a-capability-to-a-test)
-and [add a test-only dependency](../FIRST-DAY.md#add-a-test-only-dependency).
+overrides, or follow the first-day examples to [grant a test capability](../FIRST-DAY.md#read-a-file)
+and [add a test-only dependency](../packages.md#test-only-dependencies).
 The `test` command accepts `--grant` and `--dir` when the manifest grants the package's
 tests nothing. Each `--dir` is a writable directory for the next `Dir` parameter. A
 relative path passed to `--dir` resolves against the invoking process's current directory.
