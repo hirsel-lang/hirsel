@@ -20,6 +20,18 @@ const LOOP_TURNS: u64 = 8
 // The same in a task, where the tests read the step counter and a way out writes it.
 const TASK_TURNS: u64 = 16
 
+fn fixed_turns(step: u64, task_base: u64) -> u64 {
+    if task_base != 0 {
+        TASK_TURNS
+    } else if step >= 16 {
+        2
+    } else if step >= 8 {
+        4
+    } else {
+        LOOP_TURNS
+    }
+}
+
 // How far a count or an index may lie from the value it is computed from.
 const LOOP_REACH: u64 = 65536
 
@@ -398,8 +410,8 @@ fn turns(f: PrFlow) -> bool {
     list.contains(loop_headers(f), true)
 }
 
-// `reuse_words` with list header reads led before loops and growing list headers retained
-// across loop iterations.
+// `reuse_words` with list header reads led before loops, invariant trap guards hoisted,
+// and growing list headers retained across loop iterations.
 pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !know_flow(b, mut known) {
         return None
@@ -408,6 +420,13 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return reuse_words(b, mut known)
     }
     let mut cur: Option[ir.Body] = lead_reads(b, mut known)
+    let guarded = match view cur {
+        Some(w) => hoist_loop_guards(w, mut known),
+        None => hoist_loop_guards(b, mut known),
+    }
+    if guarded != None {
+        cur = take guarded
+    }
     let reused = match view cur {
         Some(w) => reuse_words(w, mut known),
         None => reuse_words(b, mut known),
@@ -672,6 +691,7 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
         let mut loop_still = true
+        let mut has_call = false
         let mut reserve_only = true
         let mut pauses = false
         let mut reserved: List[u64] = ir.empty_list()
@@ -683,6 +703,7 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 }
                 loop_still = false
                 if let ir.Call(call: c) = inst {
+                    has_call = true
                     if s.pause[int.widen(c.id)] {
                         pauses = true
                         continue
@@ -849,7 +870,7 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                         let lv = ir.value_name(l)
                         let xv = ir.value_name(x)
                         if (op == ir.Add || op == ir.Sub)
-                            && addr_base[name]
+                            && (addr_base[name] || has_call)
                             && (licm_small_const(b, u, s, lv) || licm_small_const(b, u, s, xv)) {
                             continue
                         }
@@ -1035,6 +1056,614 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     pr_grow(mut to, int.widen(w.values))
     pr_apply(mut w, to, gone_w)
     Some(w)
+}
+
+fn guard_pure_head_inst(inst: ir.Inst) -> bool {
+    match inst {
+        ir.Const(..) | ir.Literal(..) | ir.Compare(..) => true,
+        ir.Binary(op: op, fail: None, ..) => op != ir.Div && op != ir.Rem,
+        _ => false,
+    }
+}
+
+fn guard_pure_stay_inst(inst: ir.Inst) -> bool {
+    match inst {
+        ir.Const(..) | ir.Literal(..) | ir.Compare(..) | ir.Place(fail: None, ..) => true,
+        ir.Binary(op: op, fail: None, ..) => op != ir.Div && op != ir.Rem,
+        _ => false,
+    }
+}
+
+fn is_raise_block(b: ir.Body, t: u64) -> bool {
+    match b.blocks[t].term {
+        ir.Raise(..) => true,
+        ir.Jump(e) if b.blocks[t].insts.len == 0 => {
+            let next: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+            if next != t {
+                if let ir.Raise(..) = b.blocks[next].term {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn remap_val(map_to: List[u64], v: ir.ValueId) -> ir.ValueId {
+    let name = ir.value_name(v)
+    if name < list.len(map_to) && map_to[name] != name {
+        value_of(map_to[name])
+    } else {
+        v
+    }
+}
+
+fn addr_uses_head(b: ir.Body, a: ir.AddressId, head_def: List[bool]) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if let ir.ValueBase(v) = row.base && head_def[ir.value_name(v)] {
+        return true
+    }
+    for sj in int.widen(row.steps.start) .. ir.end(row.steps) {
+        match b.steps[sj] {
+            ir.Index(v) | ir.Element(v) | ir.Byte(v) if head_def[ir.value_name(v)] => {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rewrite_outside_head_uses(mut w: ir.Body, q: Turning, map_to: List[u64], b_blocks: u64) {
+    for t in 0u64 .. b_blocks {
+        if q.inside[t] {
+            continue
+        }
+        let range = w.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            match w.insts[i] {
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: fail) => {
+                    w.insts[
+                        i
+                    ] = ir.Binary(
+                        op: op,
+                        ty: ty,
+                        result: r,
+                        left: remap_val(map_to, l),
+                        right: remap_val(map_to, x),
+                        fail: fail,
+                    )
+                }
+                ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+                    w.insts[
+                        i
+                    ] = ir.Compare(
+                        op: op,
+                        ty: ty,
+                        result: r,
+                        left: remap_val(map_to, l),
+                        right: remap_val(map_to, x),
+                    )
+                }
+                ir.Store(address: a, value: v) => {
+                    w.insts[i] = ir.Store(address: a, value: remap_val(map_to, v))
+                }
+                ir.Call(call: c) => {
+                    let row = w.calls[int.widen(c.id)]
+                    if let ir.Indirect(v) = row.callee {
+                        w.calls[int.widen(c.id)].callee = ir.Indirect(remap_val(map_to, v))
+                    }
+                    for j in int.widen(row.args.start) .. ir.end(row.args) {
+                        if let ir.ByValue(v) = w.args[j] {
+                            w.args[j] = ir.ByValue(remap_val(map_to, v))
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match w.blocks[t].term {
+            ir.Jump(e) => {
+                let args = w.edges[int.widen(e.id)].args
+                for j in int.widen(args.start) .. ir.end(args) {
+                    w.pool[j] = remap_val(map_to, w.pool[j])
+                }
+            }
+            ir.Branch(condition: cond, yes: y, no: n) => {
+                w.blocks[t].term = ir.Branch(condition: remap_val(map_to, cond), yes: y, no: n)
+                for e in [y, n] {
+                    let args = w.edges[int.widen(e.id)].args
+                    for j in int.widen(args.start) .. ir.end(args) {
+                        w.pool[j] = remap_val(map_to, w.pool[j])
+                    }
+                }
+            }
+            ir.Switch(value: v, arms: arms, otherwise: o) => {
+                w.blocks[t].term = ir.Switch(value: remap_val(map_to, v), arms: arms, otherwise: o)
+                for k in int.widen(arms.start) .. ir.end(arms) {
+                    let args = w.edges[int.widen(w.arms[k].edge.id)].args
+                    for j in int.widen(args.start) .. ir.end(args) {
+                        w.pool[j] = remap_val(map_to, w.pool[j])
+                    }
+                }
+                let args = w.edges[int.widen(o.id)].args
+                for j in int.widen(args.start) .. ir.end(args) {
+                    w.pool[j] = remap_val(map_to, w.pool[j])
+                }
+            }
+            ir.Return(r) => {
+                for j in int.widen(r.start) .. ir.end(r) {
+                    w.pool[j] = remap_val(map_to, w.pool[j])
+                }
+            }
+            ir.Raise(cause: ir.Capacity(requested: rq, available: av), cleanup: cl) => {
+                w.blocks[t]
+                    .term = ir.Raise(
+                    cause: ir.Capacity(
+                        requested: remap_val(map_to, rq),
+                        available: remap_val(map_to, av),
+                    ),
+                    cleanup: cl,
+                )
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hoist_one_loop_guard(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    q: Turning,
+) -> Option[ir.Body] {
+    if !natural_loop(f, q) || q.head == 0 || f.exc[q.head] {
+        return None
+    }
+    let head = b.blocks[q.head]
+    if head.insts.len > 16 {
+        return None
+    }
+    for e in q.into {
+        if b.edges[e].args.len != head.params.len {
+            return None
+        }
+    }
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        if !guard_pure_head_inst(b.insts[i]) {
+            return None
+        }
+    }
+    let ir.Branch(condition: hcond, yes: hy, no: hn) = head.term else {
+        return None
+    }
+    let hy_t: u64 = int.widen(b.edges[int.widen(hy.id)].target.id)
+    let hn_t: u64 = int.widen(b.edges[int.widen(hn.id)].target.id)
+    let stay_is_yes = q.inside[hy_t] && !q.inside[hn_t]
+    let stay_is_no = q.inside[hn_t] && !q.inside[hy_t]
+    if !stay_is_yes && !stay_is_no {
+        return None
+    }
+    let stay = if stay_is_yes {
+        hy_t
+    } else {
+        hn_t
+    }
+    let exit_e = if stay_is_yes {
+        hn
+    } else {
+        hy
+    }
+    let exit = if stay_is_yes {
+        hn_t
+    } else {
+        hy_t
+    }
+    if stay == q.head || exit == 0 || f.exc[exit] || f.exc[stay] || list.len(f.preds[stay]) != 1 {
+        return None
+    }
+    let u = turned(b, s, q)
+    let mut guard_blk = PR_NONE
+    let mut cont_e = hy
+    let mut trap_e = hn
+    let mut trap_is_yes = false
+    let mut gdef = PR_NONE
+    let mut cur = stay
+    for _ in 0u64 .. 4 {
+        if cur == q.head || !q.inside[cur] || f.exc[cur] || list.len(f.preds[cur]) != 1 {
+            break
+        }
+        if cur != stay && b.blocks[cur].params.len != 0 {
+            break
+        }
+        let mut pure = true
+        for i in int.widen(b.blocks[cur].insts.start) .. ir.end(b.blocks[cur].insts) {
+            if !guard_pure_stay_inst(b.insts[i]) {
+                pure = false
+                break
+            }
+        }
+        if !pure {
+            break
+        }
+        match b.blocks[cur].term {
+            ir.Jump(je) => {
+                let next: u64 = int.widen(b.edges[int.widen(je.id)].target.id)
+                if next == cur || !q.inside[next] {
+                    break
+                }
+                cur = next
+            }
+            ir.Branch(condition: gcond, yes: gy, no: gn) => {
+                let gd = u.def[ir.value_name(gcond)]
+                if gd == PR_NONE {
+                    break
+                }
+                let ir.Compare(left: gl, right: gr, ..) = b.insts[gd] else {
+                    break
+                }
+                let glv = ir.value_name(gl)
+                let grv = ir.value_name(gr)
+                let gl_inv = !u.within[glv] || option.is_some(licm_const_bits(b, u, glv))
+                let gr_inv = !u.within[grv] || option.is_some(licm_const_bits(b, u, grv))
+                if !gl_inv || !gr_inv {
+                    break
+                }
+                let gy_t: u64 = int.widen(b.edges[int.widen(gy.id)].target.id)
+                let gn_t: u64 = int.widen(b.edges[int.widen(gn.id)].target.id)
+                let y_trap = !q.inside[gy_t]
+                    && q.inside[gn_t]
+                    && gy_t != 0
+                    && !f.exc[gy_t]
+                    && is_raise_block(b, gy_t)
+                let n_trap = !q.inside[gn_t]
+                    && q.inside[gy_t]
+                    && gn_t != 0
+                    && !f.exc[gn_t]
+                    && is_raise_block(b, gn_t)
+                if !y_trap && !n_trap {
+                    break
+                }
+                let te = if y_trap {
+                    gy
+                } else {
+                    gn
+                }
+                let ce = if y_trap {
+                    gn
+                } else {
+                    gy
+                }
+                let mut args_inv = true
+                let targs = b.edges[int.widen(te.id)].args
+                for j in int.widen(targs.start) .. ir.end(targs) {
+                    if u.within[ir.value_name(b.pool[j])] {
+                        args_inv = false
+                        break
+                    }
+                }
+                if !args_inv {
+                    break
+                }
+                guard_blk = cur
+                cont_e = ce
+                trap_e = te
+                trap_is_yes = y_trap
+                gdef = gd
+                break
+            }
+            _ => break,
+        }
+    }
+    if guard_blk == PR_NONE {
+        return None
+    }
+    let trap_blk: u64 = int.widen(b.edges[int.widen(trap_e.id)].target.id)
+    if exit == trap_blk {
+        return None
+    }
+    let b_vals: u64 = int.widen(b.values)
+    let mut head_def: List[bool] = ir.empty_list()
+    ir.fill(mut head_def, b_vals, false)
+    for j in int.widen(head.params.start) .. ir.end(head.params) {
+        head_def[ir.value_name(b.pool[j])] = true
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[i], mut uses, mut defs)
+        for v in defs {
+            if v < b_vals {
+                head_def[v] = true
+            }
+        }
+    }
+    let mut used_out: List[u64] = ir.empty_list()
+    let mut seen_out: List[bool] = ir.empty_list()
+    ir.fill(mut seen_out, b_vals, false)
+    for t in 0u64 .. list.len(b.blocks) {
+        if q.inside[t] || !f.reach[t] {
+            continue
+        }
+        let mut block_uses_head = false
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+            for x in uses {
+                if x < b_vals && head_def[x] {
+                    block_uses_head = true
+                    if !seen_out[x] {
+                        seen_out[x] = true
+                        ir.push(mut used_out, x)
+                    }
+                }
+            }
+            match b.insts[i] {
+                ir.Place(address: a, ..)
+                    | ir.Read(address: a, ..)
+                    | ir.Locate(address: a, ..)
+                    | ir.Store(address: a, ..)
+                    | ir.Drop(address: a, ..) => {
+                    if addr_uses_head(b, a, head_def) {
+                        return None
+                    }
+                }
+                ir.Call(call: c) => {
+                    let crow = b.calls[int.widen(c.id)]
+                    for aj in int.widen(crow.args.start) .. ir.end(crow.args) {
+                        if let ir.ByAddress(a) = b.args[aj] && addr_uses_head(b, a, head_def) {
+                            return None
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match b.blocks[t].term {
+            ir.Raise(cause: ir.Fail(a), ..) | ir.Raise(cause: ir.Unwrap(Some(a)), ..) => {
+                if addr_uses_head(b, a, head_def) {
+                    return None
+                }
+            }
+            ir.Raise(cause: ir.Assert(text: ta, left: la, right: ra, ..), ..) => {
+                if addr_uses_head(b, ta, head_def)
+                    || addr_uses_head(b, la, head_def)
+                    || addr_uses_head(b, ra, head_def) {
+                    return None
+                }
+            }
+            _ => {}
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            if x < b_vals && head_def[x] {
+                block_uses_head = true
+                if !seen_out[x] {
+                    seen_out[x] = true
+                    ir.push(mut used_out, x)
+                }
+            }
+        }
+        if block_uses_head && (list.len(f.preds[exit]) != 1 || !pr_dominates(idom, exit, t)) {
+            return None
+        }
+    }
+    let mut w = ir.dup(b)
+    let b_blocks = list.len(b.blocks)
+    let mut remap: List[u64] = ir.empty_list()
+    pr_grow(mut remap, b_vals)
+    let pcount: u64 = int.widen(head.params.len)
+    let mut pre_params: List[ir.ValueId] = list.with_capacity(pcount)
+    for i in 0u64 .. pcount {
+        let p = fresh_value(mut w)
+        ir.push(mut pre_params, p)
+        remap[ir.value_name(b.pool[int.widen(head.params.start) + i])] = ir.value_name(p)
+    }
+    let pre_entry = list.len(w.blocks)
+    let pre_check = pre_entry + 1
+    let pre_pass = pre_entry + 2
+    let pre_inst_start = list.len(w.insts)
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        let cloned = match b.insts[i] {
+            ir.Const(result: r, bits: bits) => {
+                let nr = fresh_value(mut w)
+                remap[ir.value_name(r)] = ir.value_name(nr)
+                ir.Const(result: nr, bits: bits)
+            }
+            ir.Literal(result: r, literal: lit, placed: pl) => {
+                let nr = fresh_value(mut w)
+                remap[ir.value_name(r)] = ir.value_name(nr)
+                ir.Literal(result: nr, literal: lit, placed: pl)
+            }
+            ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                let nr = fresh_value(mut w)
+                remap[ir.value_name(r)] = ir.value_name(nr)
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: nr,
+                    left: value_of(remap[ir.value_name(l)]),
+                    right: value_of(remap[ir.value_name(x)]),
+                    fail: None,
+                )
+            }
+            ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+                let nr = fresh_value(mut w)
+                remap[ir.value_name(r)] = ir.value_name(nr)
+                ir.Compare(
+                    op: op,
+                    ty: ty,
+                    result: nr,
+                    left: value_of(remap[ir.value_name(l)]),
+                    right: value_of(remap[ir.value_name(x)]),
+                )
+            }
+            _ => return None,
+        }
+        ir.push(mut w.insts, cloned)
+        ir.push(mut w.origins, b.origins[i])
+    }
+    let pre_inst_end = list.len(w.insts)
+    let mut exit_pre_args: List[ir.ValueId] = ir.empty_list()
+    let old_exit_args = b.edges[int.widen(exit_e.id)].args
+    for j in int.widen(old_exit_args.start) .. ir.end(old_exit_args) {
+        ir.push(mut exit_pre_args, value_of(remap[ir.value_name(b.pool[j])]))
+    }
+    if !list.is_empty(used_out) {
+        let mut head_exit_args: List[ir.ValueId] = ir.empty_list()
+        for j in int.widen(old_exit_args.start) .. ir.end(old_exit_args) {
+            ir.push(mut head_exit_args, b.pool[j])
+        }
+        let mut new_exit_params: List[ir.ValueId] = ir.empty_list()
+        let old_ep = b.blocks[exit].params
+        for j in int.widen(old_ep.start) .. ir.end(old_ep) {
+            ir.push(mut new_exit_params, b.pool[j])
+        }
+        let mut out_map: List[u64] = ir.empty_list()
+        pr_grow(mut out_map, b_vals)
+        for v in used_out {
+            let np = fresh_value(mut w)
+            ir.push(mut new_exit_params, np)
+            ir.push(mut head_exit_args, value_of(v))
+            ir.push(mut exit_pre_args, value_of(remap[v]))
+            out_map[v] = ir.value_name(np)
+        }
+        let ep = pk_pool(mut w, new_exit_params)
+        let ea = pk_pool(mut w, head_exit_args)
+        w.blocks[exit].params = ep
+        w.edges[int.widen(exit_e.id)].args = ea
+        rewrite_outside_head_uses(mut w, q, out_map, b_blocks)
+    }
+    let to_check = fresh_edge(mut w, pre_check, ir.empty_list())
+    let to_exit = fresh_edge(mut w, exit, exit_pre_args)
+    let pre_term = if stay_is_yes {
+        ir.Branch(condition: value_of(remap[ir.value_name(hcond)]), yes: to_check, no: to_exit)
+    } else {
+        ir.Branch(condition: value_of(remap[ir.value_name(hcond)]), yes: to_exit, no: to_check)
+    }
+    let pre_open = pk_pool(mut w, pre_params)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: pre_open, insts: pk_range(pre_inst_start, pre_inst_end), term: pre_term),
+    )
+    ir.push(mut w.raises, 0)
+    let ir.Compare(op: gop, ty: gty, left: gl, right: gr, ..) = b.insts[gdef] else {
+        return None
+    }
+    let check_start = list.len(w.insts)
+    let glv = ir.value_name(gl)
+    let grv = ir.value_name(gr)
+    let ngl = if !u.within[glv] {
+        gl
+    } else {
+        let Some(bits) = licm_const_bits(b, u, glv) else {
+            return None
+        }
+        let c = fresh_value(mut w)
+        ir.push(mut w.insts, ir.Const(result: c, bits: bits))
+        ir.push(mut w.origins, b.origins[gdef])
+        c
+    }
+    let ngr = if !u.within[grv] {
+        gr
+    } else {
+        let Some(bits) = licm_const_bits(b, u, grv) else {
+            return None
+        }
+        let c = fresh_value(mut w)
+        ir.push(mut w.insts, ir.Const(result: c, bits: bits))
+        ir.push(mut w.origins, b.origins[gdef])
+        c
+    }
+    let gcond_new = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Compare(op: gop, ty: gty, result: gcond_new, left: ngl, right: ngr))
+    ir.push(mut w.origins, b.origins[gdef])
+    let check_end = list.len(w.insts)
+    let mut trap_args: List[ir.ValueId] = ir.empty_list()
+    let old_targs = b.edges[int.widen(trap_e.id)].args
+    for j in int.widen(old_targs.start) .. ir.end(old_targs) {
+        ir.push(mut trap_args, b.pool[j])
+    }
+    let to_trap = fresh_edge(mut w, trap_blk, trap_args)
+    let to_pass = fresh_edge(mut w, pre_pass, ir.empty_list())
+    let check_term = if trap_is_yes {
+        ir.Branch(condition: gcond_new, yes: to_trap, no: to_pass)
+    } else {
+        ir.Branch(condition: gcond_new, yes: to_pass, no: to_trap)
+    }
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: ir.Range(start: 0, len: 0),
+            insts: pk_range(check_start, check_end),
+            term: check_term,
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    let to_head = fresh_edge(mut w, q.head, pre_params)
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: ir.Range(start: 0, len: 0),
+            insts: ir.Range(start: 0, len: 0),
+            term: ir.Jump(to_head),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    for e in q.into {
+        w.edges[e].target = ir.BlockId(id: ir.narrow(pre_entry))
+    }
+    w.blocks[guard_blk].term = ir.Jump(cont_e)
+    Some(w)
+}
+
+fn hoist_loop_guards(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || b.task_base != 0 {
+        return None
+    }
+    let mut cur: Option[ir.Body] = None
+    for _ in 0u64 .. 4 {
+        let next = match view cur {
+            Some(w) => hoist_loop_guards_step(w, mut known),
+            None => hoist_loop_guards_step(b, mut known),
+        }
+        match take next {
+            Some(take w) => {
+                cur = Some(take w)
+            }
+            None => break,
+        }
+    }
+    cur
+}
+
+fn hoist_loop_guards_step(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !know_flow(b, mut known) || !looping(known) {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let idom = pr_idoms(f, list.len(b.blocks))
+    for q in turning_loops(b, f, s, false, false) {
+        if let Some(take w) = hoist_one_loop_guard(b, f, idom, s, q) {
+            return Some(take w)
+        }
+    }
+    None
 }
 
 // `starts` gets the head of each loop split in a task, and the block its tests start in.
@@ -1261,7 +1890,11 @@ fn counted_noted(
             wraps: step > 1 || !strict,
         ))
     }
-    if b.task_base != 0 || list.len(q.back) != 1 || ty != ir.U64 || strict || lead != 0 {
+    if b.task_base != 0
+        || list.len(q.back) != 1
+        || ty != ir.U64
+        || lead > 1
+        || (lead == 1 && !strict) {
         return None
     }
     let next = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + at])
@@ -1271,12 +1904,15 @@ fn counted_noted(
     }
     let ir.Binary(
         op: ir.Add,
-        ty: ir.U64,
+        ty: add_ty,
         left: add_l,
         right: add_r,
-        fail: Some(_),
+        fail: add_fail,
         ..,
     ) = b.insts[next_def] else {
+        return None
+    }
+    if add_ty != ir.U64 && !(add_ty == ir.I64 && add_fail == None) {
         return None
     }
     let lv = ir.value_name(add_l)
@@ -1295,7 +1931,7 @@ fn counted_noted(
         at: at,
         count: count,
         step: InvariantStep(step_val),
-        lead: 0,
+        lead: lead,
         limit: large,
         stay: stay,
         wraps: true,
@@ -1902,6 +2538,15 @@ fn front_less(mut w: ir.Body, mut g: Front, l: u64, x: u64, mut all: u64) {
     }
 }
 
+fn front_require(mut w: ir.Body, mut g: Front, l: u64, x: u64) {
+    let r = fresh_value(mut w)
+    ir.push(
+        mut g.insts,
+        ir.Compare(op: ir.Le, ty: ir.U64, result: r, left: value_of(l), right: value_of(x)),
+    )
+    front_test(mut w, mut g, ir.value_name(r))
+}
+
 // Goes on where `all` holds, and to the loop itself where it doesn't.
 fn front_test(mut w: ir.Body, mut g: Front, all: u64) {
     if all == PR_NONE {
@@ -2276,46 +2921,49 @@ fn owe(mut g: Front, line: Line, limit: u64) {
 // Tests every bound still owed, at the greatest count and without wrapping.
 fn test_due(b: ir.Body, s: Sums, u: Turned, c: Counted, mut g: Front, mut w: ir.Body) {
     let due = replace(mut g.due, ir.empty_list())
-    let mut all = PR_NONE
     if g.floor > g.tested_floor {
         let floor = front_constant(mut w, mut g, g.floor)
-        front_less(mut w, mut g, floor, ir.value_name(g.params[c.at]), mut all)
+        front_require(mut w, mut g, floor, ir.value_name(g.params[c.at]))
         g.tested_floor = g.floor
     }
-    for x in due {
-        let line = x.line
-        let mut room = 0u64
-        if x.limit == PR_NONE {
-            room = front_constant(mut w, mut g, int.wrapping_sub(0, 1 + line.offset))
-        } else {
-            room = carry(b, s, u, mut g, mut w, x.limit)
-            if line.offset > 0 {
-                let offset = front_constant(mut w, mut g, line.offset)
-                front_less(mut w, mut g, offset, room, mut all)
-                room = front_word(mut w, mut g, ir.Sub, room, offset)
+    for overflow_only in [false, true] {
+        for x in due {
+            if (x.limit == PR_NONE) != overflow_only {
+                continue
             }
-        }
-        if line.from != PR_NONE {
-            let from = carry(b, s, u, mut g, mut w, line.from)
-            if x.limit != PR_NONE || line.offset > 0 {
-                front_less(mut w, mut g, from, room, mut all)
+            let line = x.line
+            let mut room = 0u64
+            if x.limit == PR_NONE {
+                room = front_constant(mut w, mut g, int.wrapping_sub(0, 1 + line.offset))
+            } else {
+                room = carry(b, s, u, mut g, mut w, x.limit)
+                if line.offset > 0 {
+                    let offset = front_constant(mut w, mut g, line.offset)
+                    front_require(mut w, mut g, offset, room)
+                    room = front_word(mut w, mut g, ir.Sub, room, offset)
+                }
             }
-            room = front_word(mut w, mut g, ir.Sub, room, from)
+            if line.from != PR_NONE {
+                let from = carry(b, s, u, mut g, mut w, line.from)
+                if x.limit != PR_NONE || line.offset > 0 {
+                    front_require(mut w, mut g, from, room)
+                }
+                room = front_word(mut w, mut g, ir.Sub, room, from)
+            }
+            if line.scale == 1 {
+                let last = g.last
+                front_require(mut w, mut g, last, room)
+            } else if line.scale > 1 {
+                let scale = front_constant(mut w, mut g, line.scale)
+                let most = front_constant(mut w, mut g, int.wrapping_sub(0, 1) / line.scale)
+                let last = g.last
+                front_require(mut w, mut g, last, most)
+                let reach = front_word(mut w, mut g, ir.Mul, last, scale)
+                front_require(mut w, mut g, reach, room)
+            }
+            ir.push(mut g.tested, x)
         }
-        if line.scale == 1 {
-            let last = g.last
-            front_less(mut w, mut g, last, room, mut all)
-        } else if line.scale > 1 {
-            let scale = front_constant(mut w, mut g, line.scale)
-            let most = front_constant(mut w, mut g, int.wrapping_sub(0, 1) / line.scale)
-            let last = g.last
-            front_less(mut w, mut g, last, most, mut all)
-            let reach = front_word(mut w, mut g, ir.Mul, last, scale)
-            front_less(mut w, mut g, reach, room, mut all)
-        }
-        ir.push(mut g.tested, x)
     }
-    front_test(mut w, mut g, all)
 }
 
 // Takes instruction `i` of block `t` before the loop as far as it can go. Returns whether what
@@ -2451,36 +3099,33 @@ fn start_count(
     if !steady(b, s, u, g, c.limit, LOOP_DEPTH) {
         return false
     }
-    let turns = if b.task_base != 0 {
-        TASK_TURNS
-    } else {
-        LOOP_TURNS
-    }
     match c.step {
         InvariantStep(step_val) => {
-            if b.task_base != 0 || c.lead != 0 {
+            if b.task_base != 0 || c.lead > 1 {
                 return false
             }
-            if s.root[c.limit] == PR_NONE && s.offset[c.limit] < turns - 1 {
+            if s.root[c.limit] == PR_NONE && s.offset[c.limit] < c.lead {
                 return false
             }
             let count = ir.value_name(g.params[c.at])
             let limit = carry(b, s, u, mut g, mut w, c.limit)
+            let last = if c.lead == 0 {
+                front_require(mut w, mut g, count, limit)
+                limit
+            } else {
+                let lead = front_constant(mut w, mut g, c.lead)
+                front_require(mut w, mut g, lead, limit)
+                let top = front_word(mut w, mut g, ir.Sub, limit, lead)
+                front_require(mut w, mut g, count, top)
+                top
+            }
             let one = front_constant(mut w, mut g, 1)
-            let mut ok = PR_NONE
-            front_less(mut w, mut g, count, limit, mut ok)
-            front_less(mut w, mut g, one, step_val, mut ok)
-            front_test(mut w, mut g, ok)
-            let span = front_word(mut w, mut g, ir.Sub, limit, count)
-            let div = front_constant(mut w, mut g, turns - 1)
-            let max_step = front_word(mut w, mut g, ir.Div, span, div)
-            let mut enough = PR_NONE
-            front_less(mut w, mut g, step_val, max_step, mut enough)
-            front_test(mut w, mut g, enough)
-            g.last = limit
+            front_require(mut w, mut g, one, step_val)
+            g.last = last
             return true
         }
         FixedStep(step) => {
+            let turns = fixed_turns(step, b.task_base)
             let more = step * (turns - 1)
             if s.root[c.limit] == PR_NONE && s.offset[c.limit] < c.lead + more {
                 return false
@@ -2488,7 +3133,6 @@ fn start_count(
             let count = ir.value_name(g.params[c.at])
             let limit = carry(b, s, u, mut g, mut w, c.limit)
             let least = front_constant(mut w, mut g, c.lead + more)
-            let mut all = PR_NONE
             if b.task_base != 0 {
                 // A short range in a task goes no further than the first test. The second refuses a
                 // length that wrapped.
@@ -2505,13 +3149,12 @@ fn start_count(
                     ),
                 )
                 front_test(mut w, mut g, ir.value_name(long))
-                front_less(mut w, mut g, count, limit, mut all)
+                front_require(mut w, mut g, count, limit)
             } else {
-                front_less(mut w, mut g, least, limit, mut all)
+                front_require(mut w, mut g, least, limit)
                 let top = front_word(mut w, mut g, ir.Sub, limit, least)
-                front_less(mut w, mut g, count, top, mut all)
+                front_require(mut w, mut g, count, top)
             }
-            front_test(mut w, mut g, all)
             let lead = front_constant(mut w, mut g, c.lead)
             let mut last = front_word(mut w, mut g, ir.Sub, limit, lead)
             if b.task_base != 0 {

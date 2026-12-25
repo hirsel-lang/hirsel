@@ -614,7 +614,388 @@ fn learn_call(
         let name = ir.value_name(b.pool[int.widen(row.results.start)])
         k.at[name] = i
         refine(mut k, name, low_hi, high, 0, 0)
+    } else if row.results.len == 1 && row.args.len == 3 && ir.spelled(b, r, "select_word") {
+        let cond = call_word(b, to, row, 0)
+        let yes = call_word(b, to, row, 1)
+        let no = call_word(b, to, row, 2)
+        if cond == PR_NONE || yes == PR_NONE || no == PR_NONE {
+            return
+        }
+        let name = ir.value_name(b.pool[int.widen(row.results.start)])
+        k.at[name] = i
+        let mm = select_min_max(b, to, k, cond, yes, no)
+        let (lo, hi) = if mm == 1 {
+            (fewer(k.lo[yes], k.lo[no]), fewer(k.top[yes], k.top[no]))
+        } else if mm == 2 {
+            (more(k.lo[yes], k.lo[no]), more(k.top[yes], k.top[no]))
+        } else if let Some((sa, sb)) = select_sat_sub(b, s, to, k, cond, yes, no) {
+            (
+                if k.lo[sa] > k.top[sb] {
+                    k.lo[sa] - k.top[sb]
+                } else {
+                    0
+                },
+                if k.top[sa] >= k.lo[sb] {
+                    k.top[sa] - k.lo[sb]
+                } else {
+                    0
+                },
+            )
+        } else {
+            (fewer(k.lo[yes], k.lo[no]), more(k.top[yes], k.top[no]))
+        }
+        refine(mut k, name, lo, hi, k.zeros[yes] & k.zeros[no], k.ones[yes] & k.ones[no])
     }
+}
+
+fn select_word_parts(b: ir.Body, to: List[u64], k: Facts, v: u64) -> Option[(u64, u64, u64)] {
+    if k.at[v] == PR_NONE {
+        return None
+    }
+    let ir.Call(call: c) = b.insts[k.at[v]] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    if row.results.len != 1 || row.args.len != 3 || !ir.spelled(b, r, "select_word") {
+        return None
+    }
+    let cond = call_word(b, to, row, 0)
+    let yes = call_word(b, to, row, 1)
+    let no = call_word(b, to, row, 2)
+    if cond == PR_NONE || yes == PR_NONE || no == PR_NONE {
+        return None
+    }
+    Some((cond, yes, no))
+}
+
+fn select_min_max(b: ir.Body, to: List[u64], k: Facts, cond: u64, yes: u64, no: u64) -> u64 {
+    if k.at[cond] == PR_NONE {
+        return 0
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[k.at[cond]] else {
+        return 0
+    }
+    let la = pr_resolve(to, ir.value_name(l))
+    let ra = pr_resolve(to, ir.value_name(r))
+    if rw_signed(ty) && more(k.top[la], k.top[ra]) > 9223372036854775807 {
+        return 0
+    }
+    if la == yes && ra == no {
+        if op == ir.Lt || op == ir.Le {
+            return 1
+        }
+        if op == ir.Gt || op == ir.Ge {
+            return 2
+        }
+    } else if la == no && ra == yes {
+        if op == ir.Gt || op == ir.Ge {
+            return 1
+        }
+        if op == ir.Lt || op == ir.Le {
+            return 2
+        }
+    }
+    0
+}
+
+fn select_sat_sub(
+    b: ir.Body,
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    cond: u64,
+    yes: u64,
+    no: u64,
+) -> Option[(u64, u64)] {
+    if k.at[cond] == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: cl, right: cr, ..) = b.insts[k.at[cond]] else {
+        return None
+    }
+    let cla = pr_resolve(to, ir.value_name(cl))
+    let cra = pr_resolve(to, ir.value_name(cr))
+    if rw_signed(ty) && more(k.top[cla], k.top[cra]) > 9223372036854775807 {
+        return None
+    }
+    let (sub_v, sub_when_true) = if word_is(s, no, 0) {
+        (yes, true)
+    } else if word_is(s, yes, 0) {
+        (no, false)
+    } else {
+        return None
+    }
+    if k.at[sub_v] == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: sty,
+        left: sl,
+        right: sr,
+        fail: None,
+        ..,
+    ) = b.insts[k.at[sub_v]] else {
+        return None
+    }
+    if sty != ir.U64 && sty != ir.I64 {
+        return None
+    }
+    let sa = pr_resolve(to, ir.value_name(sl))
+    let sb = pr_resolve(to, ir.value_name(sr))
+    let eff = if sub_when_true {
+        op
+    } else {
+        ir.opposite(op)
+    }
+    let guards_ge = (eff == ir.Ge || eff == ir.Gt)
+        && equal_words(s, cla, sa)
+        && equal_words(s, cra, sb)
+        || (eff == ir.Le || eff == ir.Lt) && equal_words(s, cla, sb) && equal_words(s, cra, sa)
+    if guards_ge {
+        Some((sa, sb))
+    } else {
+        None
+    }
+}
+
+fn phi_sat_sub(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    v: u64,
+) -> Option[(u64, u64)] {
+    if k.at[v] != PR_NONE {
+        return None
+    }
+    let (d, _) = k.enters[v]
+    if d == PR_NONE || d == 0 || f.exc[d] {
+        return None
+    }
+    let ways = passed(b, f, to, k, v)
+    if list.len(ways) != 2 {
+        return None
+    }
+    let (p0, a0) = ways[0]
+    let (p1, a1) = ways[1]
+    if pr_dominates(idom, d * 2, p0 * 2) || pr_dominates(idom, d * 2, p1 * 2) {
+        return None
+    }
+    let (p_zero, p_sub, mut sub_v) = if word_is(s, a0, 0) {
+        (p0, p1, a1)
+    } else if word_is(s, a1, 0) {
+        (p1, p0, a0)
+    } else {
+        return None
+    }
+    for _ in 0u64 .. 3 {
+        if k.at[sub_v] != PR_NONE {
+            break
+        }
+        let (sd, _) = k.enters[sub_v]
+        if sd == PR_NONE || sd == 0 || f.exc[sd] {
+            break
+        }
+        let sways = passed(b, f, to, k, sub_v)
+        if list.len(sways) != 1 {
+            break
+        }
+        sub_v = sways[0].1
+    }
+    if k.at[sub_v] == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: sty,
+        left: sl,
+        right: sr,
+        fail: sfail,
+        ..,
+    ) = b.insts[k.at[sub_v]] else {
+        return None
+    }
+    if sty != ir.U64 && !(sty == ir.I64 && sfail == None) {
+        return None
+    }
+    let _ = p_zero
+    let sa = pr_resolve(to, ir.value_name(sl))
+    let sb = pr_resolve(to, ir.value_name(sr))
+    let mut cur = p_sub
+    for _ in 0u64 .. 4 {
+        if let Some((o, _)) = edge_order(b, f, s, to, k, cur * 2) {
+            if equal_words(s, o.low, sb) && equal_words(s, o.high, sa) {
+                return Some((sa, sb))
+            }
+        }
+        if cur == 0 || f.exc[cur] || list.len(f.preds[cur]) != 1 {
+            break
+        }
+        cur = f.preds[cur][0]
+    }
+    None
+}
+
+fn sat_sub_parts(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    v: u64,
+) -> Option[(u64, u64)] {
+    if let Some((cond, yes, no)) = select_word_parts(b, to, k, v) {
+        if let Some(pair) = select_sat_sub(b, s, to, k, cond, yes, no) {
+            return Some(pair)
+        }
+        let (val, expect_yes) = if word_is(s, no, 0) {
+            (yes, true)
+        } else if word_is(s, yes, 0) {
+            (no, false)
+        } else {
+            return None
+        }
+        let Some(pair) = phi_sat_sub(b, f, idom, s, to, k, val) else {
+            return None
+        }
+        let (d, _) = k.enters[val]
+        if k.at[cond] == PR_NONE && k.enters[cond].0 == d {
+            let v_ways = passed(b, f, to, k, val)
+            let c_ways = passed(b, f, to, k, cond)
+            if list.len(v_ways) == 2 && list.len(c_ways) == 2 {
+                let mut matches = true
+                for i in 0u64 .. 2 {
+                    let is_zero = word_is(s, v_ways[i].1, 0)
+                    let want_nonzero = if expect_yes {
+                        !is_zero
+                    } else {
+                        is_zero
+                    }
+                    let c_arg = c_ways[i].1
+                    if v_ways[i].0 != c_ways[i].0
+                        || (want_nonzero && !(s.root[c_arg] == PR_NONE && s.offset[c_arg] != 0))
+                        || (!want_nonzero && !word_is(s, c_arg, 0)) {
+                        matches = false
+                    }
+                }
+                if matches {
+                    return Some(pair)
+                }
+            }
+        }
+        return None
+    }
+    phi_sat_sub(b, f, idom, s, to, k, v)
+}
+
+fn phi_min_max(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    v: u64,
+) -> Option[(u64, u64, u64)] {
+    if k.at[v] != PR_NONE {
+        return None
+    }
+    let (d, _) = k.enters[v]
+    if d == PR_NONE || d == 0 || f.exc[d] {
+        return None
+    }
+    let ways = passed(b, f, to, k, v)
+    if list.len(ways) != 2 {
+        return None
+    }
+    let (p0, a0) = ways[0]
+    let (p1, a1) = ways[1]
+    if pr_dominates(idom, d * 2, p0 * 2) || pr_dominates(idom, d * 2, p1 * 2) {
+        return None
+    }
+    let Some((o0, _)) = edge_order(b, f, s, to, k, p0 * 2) else {
+        return None
+    }
+    let Some((o1, _)) = edge_order(b, f, s, to, k, p1 * 2) else {
+        return None
+    }
+    if equal_words(s, o0.low, a0)
+        && equal_words(s, o0.high, a1)
+        && equal_words(s, o1.low, a1)
+        && equal_words(s, o1.high, a0) {
+        return Some((1, a0, a1))
+    }
+    if equal_words(s, o0.low, a1)
+        && equal_words(s, o0.high, a0)
+        && equal_words(s, o1.low, a0)
+        && equal_words(s, o1.high, a1) {
+        return Some((2, a0, a1))
+    }
+    None
+}
+
+fn min_max_parts(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    v: u64,
+) -> Option[(u64, u64, u64)] {
+    if let Some((cond, yes, no)) = select_word_parts(b, to, k, v) {
+        let mm = select_min_max(b, to, k, cond, yes, no)
+        if mm != 0 {
+            return Some((mm, yes, no))
+        }
+        return None
+    }
+    phi_min_max(b, f, idom, s, to, k, v)
+}
+
+fn wrapping_sub_order(b: ir.Body, s: Sums, to: List[u64], k: Facts, o: Order) -> Option[Order] {
+    if k.at[o.low] == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ty,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = b.insts[k.at[o.low]] else {
+        return None
+    }
+    if ty != ir.U64 && ty != ir.I64 {
+        return None
+    }
+    let a = pr_resolve(to, ir.value_name(l))
+    let sub = pr_resolve(to, ir.value_name(r))
+    let d_hi = if s.root[o.high] == PR_NONE {
+        s.offset[o.high]
+    } else {
+        k.top[o.high]
+    }
+    let eff_d = if o.strict {
+        if d_hi == 0 {
+            return None
+        }
+        d_hi - 1
+    } else {
+        d_hi
+    }
+    if option.is_none(int.checked_add(k.top[sub], eff_d)) {
+        return None
+    }
+    Some(Order(low: sub, high: a, strict: false))
 }
 
 fn call_word(b: ir.Body, to: List[u64], row: ir.CallRow, i: u64) -> u64 {
@@ -843,6 +1224,150 @@ fn defined_below(
             depth - 1,
         ) {
             return true
+        }
+    }
+    if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, a) {
+        if defined_below(
+            b,
+            f,
+            idom,
+            s,
+            to,
+            k,
+            Order(low: sa, high: c, strict: q.strict),
+            depth - 1,
+        ) {
+            return true
+        }
+        if !q.strict {
+            if let Some(
+                (sa2, sb2),
+            ) = sat_sub_parts(b, f, idom, s, to, k, c) && equal_words(s, sa, sa2) {
+                if defined_below(
+                    b,
+                    f,
+                    idom,
+                    s,
+                    to,
+                    k,
+                    Order(low: sb2, high: sb, strict: false),
+                    depth - 1,
+                ) {
+                    return true
+                }
+            }
+            if let Some(
+                (ir.Sub, l2, x2),
+            ) = exact_parts(b, to, k, c) && !k.signed[c] && equal_words(s, sa, l2) {
+                if defined_below(
+                    b,
+                    f,
+                    idom,
+                    s,
+                    to,
+                    k,
+                    Order(low: x2, high: sb, strict: false),
+                    depth - 1,
+                ) {
+                    return true
+                }
+            }
+        }
+    }
+    if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, a) && mm == 1 {
+        if defined_below(b, f, idom, s, to, k, Order(low: y, high: c, strict: q.strict), depth - 1)
+            || defined_below(
+                b,
+                f,
+                idom,
+                s,
+                to,
+                k,
+                Order(low: n, high: c, strict: q.strict),
+                depth - 1,
+            ) {
+            return true
+        }
+    }
+    if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, c) && mm == 2 {
+        if defined_below(b, f, idom, s, to, k, Order(low: a, high: y, strict: q.strict), depth - 1)
+            || defined_below(
+                b,
+                f,
+                idom,
+                s,
+                to,
+                k,
+                Order(low: a, high: n, strict: q.strict),
+                depth - 1,
+            ) {
+            return true
+        }
+    }
+    if let Some((_, y, n)) = select_word_parts(b, to, k, a) {
+        if defined_below(b, f, idom, s, to, k, Order(low: y, high: c, strict: q.strict), depth - 1)
+            && defined_below(
+                b,
+                f,
+                idom,
+                s,
+                to,
+                k,
+                Order(low: n, high: c, strict: q.strict),
+                depth - 1,
+            ) {
+            return true
+        }
+    }
+    if let Some((_, y, n)) = select_word_parts(b, to, k, c) {
+        if defined_below(b, f, idom, s, to, k, Order(low: a, high: y, strict: q.strict), depth - 1)
+            && defined_below(
+                b,
+                f,
+                idom,
+                s,
+                to,
+                k,
+                Order(low: a, high: n, strict: q.strict),
+                depth - 1,
+            ) {
+            return true
+        }
+    }
+    if k.at[a] == PR_NONE {
+        let (d, _) = k.enters[a]
+        if d != PR_NONE && d != 0 && !f.exc[d] {
+            let ways = passed(b, f, to, k, a)
+            if !list.is_empty(ways) {
+                let mut acyclic = true
+                for (p, _) in ways {
+                    if pr_dominates(idom, d * 2, p * 2) {
+                        acyclic = false
+                        break
+                    }
+                }
+                if acyclic {
+                    let mut all_below = true
+                    for (_, arg) in ways {
+                        if !defined_below(
+                            b,
+                            f,
+                            idom,
+                            s,
+                            to,
+                            k,
+                            Order(low: arg, high: c, strict: q.strict),
+                            depth - 1,
+                        ) {
+                            all_below = false
+                            break
+                        }
+                    }
+                    if all_below {
+                        return true
+                    }
+                }
+            }
         }
     }
     if k.at[a] != PR_NONE {
@@ -1084,6 +1609,272 @@ fn exact_parts(b: ir.Body, to: List[u64], k: Facts, v: u64) -> Option[(ir.Binary
 
 const FACT_EDGES: u64 = 16
 
+fn push_reach(mut vals: List[u64], mut stricts: List[bool], s: Sums, v: u64, st: bool) {
+    for i in 0u64 .. list.len(vals) {
+        if equal_words(s, vals[i], v) {
+            if st && !stricts[i] {
+                stricts[i] = true
+            }
+            return
+        }
+    }
+    if list.len(vals) < FACT_EDGES {
+        ir.push(mut vals, v)
+        ir.push(mut stricts, st)
+    }
+}
+
+fn edge_proves_sub_safe(
+    b: ir.Body,
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    edges: List[Order],
+    v: u64,
+) -> Option[(u64, u64)] {
+    if let Some((ir.Sub, c, y)) = exact_parts(b, to, k, v) && !k.signed[v] {
+        return Some((c, y))
+    }
+    if k.at[v] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Sub, ty: ty, left: l, right: r, fail: None, ..) = b.insts[k.at[v]] else {
+        return None
+    }
+    if ty != ir.U64 && ty != ir.I64 {
+        return None
+    }
+    let c = pr_resolve(to, ir.value_name(l))
+    let y = pr_resolve(to, ir.value_name(r))
+    let y_hi = if s.root[y] == PR_NONE {
+        s.offset[y]
+    } else {
+        k.top[y]
+    }
+    if y_hi <= k.lo[c] {
+        return Some((c, y))
+    }
+    for e in edges {
+        if equal_words(s, e.high, c) {
+            if equal_words(s, e.low, y) {
+                return Some((c, y))
+            }
+            if s.root[y] == PR_NONE && s.root[e.low] == PR_NONE {
+                let eff = if e.strict {
+                    added(s.offset[e.low], 1)
+                } else {
+                    s.offset[e.low]
+                }
+                if eff >= s.offset[y] {
+                    return Some((c, y))
+                }
+            }
+        }
+    }
+    None
+}
+
+fn arm_below_target(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    edges: List[Order],
+    arg: u64,
+    target: u64,
+) -> bool {
+    if defined_below(b, f, idom, s, to, k, Order(low: arg, high: target, strict: false), 2) {
+        return true
+    }
+    if k.at[arg] != PR_NONE {
+        if let ir.Binary(
+            op: ir.Add,
+            ty: ty,
+            left: l,
+            right: r,
+            fail: None,
+            ..,
+        ) = b.insts[k.at[arg]] && (ty == ir.U64 || ty == ir.I64) {
+            let la = pr_resolve(to, ir.value_name(l))
+            let ra = pr_resolve(to, ir.value_name(r))
+            let base = if word_is(s, ra, 1) {
+                la
+            } else if word_is(s, la, 1) {
+                ra
+            } else {
+                PR_NONE
+            }
+            if base != PR_NONE {
+                for e in edges {
+                    if e.strict && equal_words(s, e.low, base) && equal_words(s, e.high, target) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn sub_upper_fits(
+    s: Sums,
+    edges: List[Order],
+    a: u64,
+    x_off: u64,
+    is_sat: bool,
+    st: bool,
+    q: Order,
+    high_sub: Option[(u64, u64)],
+) -> bool {
+    if let Some((c, y)) = high_sub && s.root[y] == PR_NONE {
+        let y_off = s.offset[y]
+        let mut reaches_c = equal_words(s, a, c)
+        let mut strict_ac = false
+        if !reaches_c {
+            for e in edges {
+                if equal_words(s, e.low, a) && equal_words(s, e.high, c) {
+                    reaches_c = true
+                    strict_ac = strict_ac || e.strict
+                }
+            }
+        }
+        if reaches_c {
+            if is_sat && !st {
+                if !q.strict && y_off <= x_off {
+                    return true
+                }
+            } else {
+                let eff_x = if st && !q.strict {
+                    added(x_off, 1)
+                } else {
+                    x_off
+                }
+                let rem_strict = q.strict && !st
+                if y_off < eff_x || (y_off == eff_x && (!rem_strict || strict_ac)) {
+                    return true
+                }
+            }
+        }
+    }
+    if s.root[q.high] == PR_NONE {
+        let k_val = s.offset[q.high]
+        for e in edges {
+            if equal_words(s, e.low, a) && s.root[e.high] == PR_NONE {
+                let c_val = s.offset[e.high]
+                if e.strict && c_val == 0 {
+                    continue
+                }
+                let eff_c = if e.strict {
+                    c_val - 1
+                } else {
+                    c_val
+                }
+                let v_max = int.saturating_sub(eff_c, x_off)
+                if st {
+                    if q.strict {
+                        if v_max <= k_val {
+                            return true
+                        }
+                    } else if v_max > 0 && v_max - 1 <= k_val {
+                        return true
+                    }
+                } else if q.strict {
+                    if v_max < k_val {
+                        return true
+                    }
+                } else if v_max <= k_val {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn try_edge_direct(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    q: Order,
+    sum: Option[(ir.BinaryOp, u64, u64)],
+    o: Order,
+) -> bool {
+    let strict = q.strict && !o.strict
+    let next = o.strict
+        && !q.strict
+        && s.root[q.low] == PR_NONE
+        && (
+            s.offset[q.low] == 1
+                || s.root[o.low] == PR_NONE
+                    && s.offset[q.low] == int.wrapping_add(s.offset[o.low], 1)
+        )
+    if (next || within_sum(b, s, to, k, q.low, o.low))
+        && defined_below(
+            b,
+            f,
+            idom,
+            s,
+            to,
+            k,
+            Order(low: o.high, high: q.high, strict: strict),
+            FACT_DEPTH,
+        ) {
+        return true
+    }
+    if equal_words(s, o.high, q.high)
+        && defined_below(
+            b,
+            f,
+            idom,
+            s,
+            to,
+            k,
+            Order(low: q.low, high: o.low, strict: strict),
+            FACT_DEPTH,
+        ) {
+        return true
+    }
+    if let Some(
+        (ir.Add, x, y),
+    ) = sum && room_fits(b, f, idom, s, to, k, o, x, y, q.high, q.strict) {
+        return true
+    }
+    false
+}
+
+fn add_const_parts(b: ir.Body, s: Sums, to: List[u64], k: Facts, v: u64) -> Option[(u64, u64)] {
+    if k.at[v] == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ty,
+        left: l,
+        right: r,
+        fail: fail_to,
+        ..,
+    ) = b.insts[k.at[v]] else {
+        return None
+    }
+    if ty != ir.U64 && !(ty == ir.I64 && fail_to == None) {
+        return None
+    }
+    let la = pr_resolve(to, ir.value_name(l))
+    let ra = pr_resolve(to, ir.value_name(r))
+    if s.root[ra] == PR_NONE && s.offset[ra] > 0 {
+        return Some((la, s.offset[ra]))
+    }
+    if s.root[la] == PR_NONE && s.offset[la] > 0 {
+        return Some((ra, s.offset[la]))
+    }
+    None
+}
+
 // Whether `x <= y` at every point the edges into dominators of block `t` allow.
 fn below(
     b: ir.Body,
@@ -1124,50 +1915,19 @@ fn below(
                     } else {
                         Order(low: edge.high, high: edge.low, strict: false)
                     }
-                    let strict = q.strict && !o.strict
-                    // A word above another is at least one, and above a constant at least the next.
-                    let next = o.strict
-                        && !q.strict
-                        && s.root[q.low] == PR_NONE
-                        && (
-                            s.offset[q.low] == 1
-                                || s.root[o.low] == PR_NONE
-                                    && s.offset[q.low] == int.wrapping_add(s.offset[o.low], 1)
-                        )
-                    if (next || within_sum(b, s, to, k, q.low, o.low))
-                        && defined_below(
-                            b,
-                            f,
-                            idom,
-                            s,
-                            to,
-                            k,
-                            Order(low: o.high, high: q.high, strict: strict),
-                            FACT_DEPTH,
-                        ) {
-                        return true
-                    }
-                    if equal_words(s, o.high, q.high)
-                        && defined_below(
-                            b,
-                            f,
-                            idom,
-                            s,
-                            to,
-                            k,
-                            Order(low: q.low, high: o.low, strict: strict),
-                            FACT_DEPTH,
-                        ) {
-                        return true
-                    }
-                    // `x + y <= z` (or `< z`) where `o` bounds one term by `z - taken` and the other <= `taken`.
-                    if let Some(
-                        (ir.Add, x, y),
-                    ) = sum && room_fits(b, f, idom, s, to, k, o, x, y, q.high, q.strict) {
+                    if try_edge_direct(b, f, idom, s, to, k, q, sum, o) {
                         return true
                     }
                     if list.len(edges) < FACT_EDGES {
                         ir.push(mut edges, o)
+                    }
+                    if let Some(wo) = wrapping_sub_order(b, s, to, k, o) {
+                        if try_edge_direct(b, f, idom, s, to, k, q, sum, wo) {
+                            return true
+                        }
+                        if list.len(edges) < FACT_EDGES {
+                            ir.push(mut edges, wo)
+                        }
                     }
                 }
             }
@@ -1177,24 +1937,157 @@ fn below(
         }
         node = idom[node]
     }
-    // Two-hop transitive chains across dominating guards, e.g. `at <= stop <= len - 8`.
-    for o1 in edges {
-        if equal_words(s, o1.low, q.low) {
-            for o2 in edges {
-                if equal_words(s, o1.high, o2.low) {
-                    let strict = q.strict && !o1.strict && !o2.strict
-                    if defined_below(
-                        b,
-                        f,
-                        idom,
-                        s,
-                        to,
-                        k,
-                        Order(low: o2.high, high: q.high, strict: strict),
-                        FACT_DEPTH,
-                    ) {
-                        return true
+    if !list.is_empty(edges) {
+        let high_sub = edge_proves_sub_safe(b, s, to, k, edges, q.high)
+        let mut rvals: List[u64] = ir.empty_list()
+        let mut rstrict: List[bool] = ir.empty_list()
+        ir.push(mut rvals, q.low)
+        ir.push(mut rstrict, false)
+        if let Some((base, off)) = add_const_parts(b, s, to, k, q.low) {
+            let mut bvals: List[u64] = ir.empty_list()
+            let mut bstrict: List[bool] = ir.empty_list()
+            ir.push(mut bvals, base)
+            ir.push(mut bstrict, false)
+            let mut bidx = 0u64
+            while bidx < list.len(bvals) {
+                let u = bvals[bidx]
+                let bst = bstrict[bidx]
+                bidx += 1
+                if bidx > 1 && bst && off == 1 {
+                    push_reach(mut rvals, mut rstrict, s, u, false)
+                }
+                let safe_sub = edge_proves_sub_safe(b, s, to, k, edges, u)
+                let (sub_c, sub_y, sub_ok) = if let Some((sc, sy)) = safe_sub {
+                    (sc, sy, true)
+                } else if bst {
+                    if let Some((sc, sy)) = sat_sub_parts(b, f, idom, s, to, k, u) {
+                        (sc, sy, true)
+                    } else {
+                        (PR_NONE, PR_NONE, false)
                     }
+                } else {
+                    (PR_NONE, PR_NONE, false)
+                }
+                if sub_ok && s.root[sub_y] == PR_NONE {
+                    let y_off = s.offset[sub_y]
+                    if off < y_off || (bst && off == y_off) {
+                        push_reach(mut rvals, mut rstrict, s, sub_c, true)
+                    } else if (!bst && off == y_off)
+                        || (bst && y_off < PR_NONE && off == y_off + 1) {
+                        push_reach(mut rvals, mut rstrict, s, sub_c, false)
+                    }
+                }
+                if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, u) && mm == 1 {
+                    push_reach(mut bvals, mut bstrict, s, y, bst)
+                    push_reach(mut bvals, mut bstrict, s, n, bst)
+                } else if let Some((_, y, n)) = select_word_parts(b, to, k, u) {
+                    if arm_below_target(b, f, idom, s, to, k, edges, y, n) {
+                        push_reach(mut bvals, mut bstrict, s, n, bst)
+                    }
+                    if arm_below_target(b, f, idom, s, to, k, edges, n, y) {
+                        push_reach(mut bvals, mut bstrict, s, y, bst)
+                    }
+                } else if k.at[u] == PR_NONE {
+                    let (d, _) = k.enters[u]
+                    if d != PR_NONE && d != 0 && !f.exc[d] {
+                        let ways = passed(b, f, to, k, u)
+                        if list.len(ways) == 2 {
+                            let (p0, a0) = ways[0]
+                            let (p1, a1) = ways[1]
+                            if !pr_dominates(idom, d * 2, p0 * 2)
+                                && !pr_dominates(idom, d * 2, p1 * 2) {
+                                if arm_below_target(b, f, idom, s, to, k, edges, a0, a1) {
+                                    push_reach(mut bvals, mut bstrict, s, a1, bst)
+                                }
+                                if arm_below_target(b, f, idom, s, to, k, edges, a1, a0) {
+                                    push_reach(mut bvals, mut bstrict, s, a0, bst)
+                                }
+                            }
+                        }
+                    }
+                }
+                for e in edges {
+                    if equal_words(s, e.low, u) {
+                        push_reach(mut bvals, mut bstrict, s, e.high, bst || e.strict)
+                    }
+                }
+            }
+        }
+        let mut idx = 0u64
+        while idx < list.len(rvals) {
+            let v = rvals[idx]
+            let st = rstrict[idx]
+            idx += 1
+            if idx > 1 {
+                let need = q.strict && !st
+                if defined_below(
+                    b,
+                    f,
+                    idom,
+                    s,
+                    to,
+                    k,
+                    Order(low: v, high: q.high, strict: need),
+                    2,
+                ) {
+                    return true
+                }
+            }
+            if let Some((ir.Sub, sa, sx)) = exact_parts(b, to, k, v) && !k.signed[v] {
+                if s.root[sx] == PR_NONE
+                    && sub_upper_fits(s, edges, sa, s.offset[sx], false, st, q, high_sub) {
+                    return true
+                }
+                let shrinks = s.root[sx] == PR_NONE && s.offset[sx] > 0
+                push_reach(mut rvals, mut rstrict, s, sa, st || shrinks)
+            } else if let Some((sa, sx)) = sat_sub_parts(b, f, idom, s, to, k, v) {
+                if s.root[sx] == PR_NONE
+                    && sub_upper_fits(s, edges, sa, s.offset[sx], true, st, q, high_sub) {
+                    return true
+                }
+                push_reach(mut rvals, mut rstrict, s, sa, st)
+            }
+            if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, v) && mm == 1 {
+                push_reach(mut rvals, mut rstrict, s, y, st)
+                push_reach(mut rvals, mut rstrict, s, n, st)
+            } else if let Some((_, y, n)) = select_word_parts(b, to, k, v) {
+                if arm_below_target(b, f, idom, s, to, k, edges, y, n) {
+                    push_reach(mut rvals, mut rstrict, s, n, st)
+                }
+                if arm_below_target(b, f, idom, s, to, k, edges, n, y) {
+                    push_reach(mut rvals, mut rstrict, s, y, st)
+                }
+            } else if k.at[v] == PR_NONE {
+                let (d, _) = k.enters[v]
+                if d != PR_NONE && d != 0 && !f.exc[d] {
+                    let ways = passed(b, f, to, k, v)
+                    if list.len(ways) == 2 {
+                        let (p0, a0) = ways[0]
+                        let (p1, a1) = ways[1]
+                        if !pr_dominates(idom, d * 2, p0 * 2)
+                            && !pr_dominates(idom, d * 2, p1 * 2) {
+                            let mut cands: List[u64] = [a0, a1]
+                            if let Some((1, x0, y0)) = min_max_parts(b, f, idom, s, to, k, a0) {
+                                ir.push(mut cands, x0)
+                                ir.push(mut cands, y0)
+                            }
+                            if let Some((1, x1, y1)) = min_max_parts(b, f, idom, s, to, k, a1) {
+                                ir.push(mut cands, x1)
+                                ir.push(mut cands, y1)
+                            }
+                            for cand in cands {
+                                if arm_below_target(b, f, idom, s, to, k, edges, a0, cand)
+                                    && arm_below_target(b, f, idom, s, to, k, edges, a1, cand) {
+                                    push_reach(mut rvals, mut rstrict, s, cand, st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for e in edges {
+                if equal_words(s, e.low, v) {
+                    push_reach(mut rvals, mut rstrict, s, e.high, st || e.strict)
                 }
             }
         }
@@ -1294,26 +2187,142 @@ fn lowest_at(
     t: u64,
     depth: u64,
 ) -> u64 {
+    if s.root[x] == PR_NONE {
+        return s.offset[x]
+    }
     let mut bot = k.lo[x]
     let mut node = t * 2
     for _ in 0u64 .. FACT_CLIMB {
         if starts_tested(f, node) {
-            if let Some((o, _)) = edge_order(b, f, s, to, k, node) && o.high == x {
-                let low = if s.root[o.low] == PR_NONE {
-                    s.offset[o.low]
-                } else if depth > 0 {
-                    lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+            if let Some((edge, same)) = edge_order(b, f, s, to, k, node) {
+                let ways: u64 = if same {
+                    2
                 } else {
-                    k.lo[o.low]
+                    1
                 }
-                bot = more(
-                    bot,
-                    if o.strict {
-                        added(low, 1)
+                for way in 0 .. ways {
+                    let o = if way == 0 {
+                        edge
                     } else {
-                        low
-                    },
-                )
+                        Order(low: edge.high, high: edge.low, strict: false)
+                    }
+                    if o.high == x {
+                        let low = if s.root[o.low] == PR_NONE {
+                            s.offset[o.low]
+                        } else if depth > 0 {
+                            lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+                        } else {
+                            k.lo[o.low]
+                        }
+                        bot = more(
+                            bot,
+                            if o.strict {
+                                added(low, 1)
+                            } else {
+                                low
+                            },
+                        )
+                    } else if let Some(
+                        (ir.Sub, sub_l, sub_r),
+                    ) = exact_parts(b, to, k, o.high) && sub_l == x && !k.signed[o.high] {
+                        let low = if s.root[o.low] == PR_NONE {
+                            s.offset[o.low]
+                        } else if depth > 0 {
+                            lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+                        } else {
+                            k.lo[o.low]
+                        }
+                        if !(o.strict && low == 18446744073709551615) {
+                            let eff = if o.strict {
+                                low + 1
+                            } else {
+                                low
+                            }
+                            let r_lo = if s.root[sub_r] == PR_NONE {
+                                s.offset[sub_r]
+                            } else if depth > 0 {
+                                lowest_at(b, f, idom, s, to, k, sub_r, t, depth - 1)
+                            } else {
+                                k.lo[sub_r]
+                            }
+                            bot = more(bot, added(eff, r_lo))
+                        }
+                    } else if let Some(
+                        (sa, sub_r),
+                    ) = sat_sub_parts(b, f, idom, s, to, k, o.high) && sa == x {
+                        let low = if s.root[o.low] == PR_NONE {
+                            s.offset[o.low]
+                        } else if depth > 0 {
+                            lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+                        } else {
+                            k.lo[o.low]
+                        }
+                        if !(o.strict && low == 18446744073709551615) {
+                            let eff = if o.strict {
+                                low + 1
+                            } else {
+                                low
+                            }
+                            if eff >= 1 {
+                                let r_lo = if s.root[sub_r] == PR_NONE {
+                                    s.offset[sub_r]
+                                } else if depth > 0 {
+                                    lowest_at(b, f, idom, s, to, k, sub_r, t, depth - 1)
+                                } else {
+                                    k.lo[sub_r]
+                                }
+                                bot = more(bot, added(eff, r_lo))
+                            }
+                        }
+                    } else if let Some(
+                        (ir.Add, add_l, add_r),
+                    ) = exact_parts(
+                        b,
+                        to,
+                        k,
+                        o.high,
+                    ) && (add_l == x || add_r == x) && !k.signed[o.high] {
+                        let low = if s.root[o.low] == PR_NONE {
+                            s.offset[o.low]
+                        } else if depth > 0 {
+                            lowest_at(b, f, idom, s, to, k, o.low, t, depth - 1)
+                        } else {
+                            k.lo[o.low]
+                        }
+                        if !(o.strict && low == 18446744073709551615) {
+                            let eff = if o.strict {
+                                low + 1
+                            } else {
+                                low
+                            }
+                            let other = if add_l == x {
+                                add_r
+                            } else {
+                                add_l
+                            }
+                            let other_hi = if s.root[other] == PR_NONE {
+                                s.offset[other]
+                            } else if depth > 0 {
+                                most_at(b, f, idom, s, to, k, other, t, depth - 1)
+                            } else {
+                                k.top[other]
+                            }
+                            if eff > other_hi {
+                                bot = more(bot, eff - other_hi)
+                            }
+                        }
+                    }
+                    if let Some(wo) = wrapping_sub_order(b, s, to, k, o) && wo.high == x {
+                        let low = if s.root[wo.low] == PR_NONE {
+                            s.offset[wo.low]
+                        } else if depth > 0 {
+                            lowest_at(b, f, idom, s, to, k, wo.low, t, depth - 1)
+                        } else {
+                            k.lo[wo.low]
+                        }
+                        bot = more(bot, low)
+                    }
+                }
             }
         }
         if node == 0 || idom[node] == PR_NONE {
@@ -1324,10 +2333,50 @@ fn lowest_at(
     if depth == 0 {
         return bot
     }
+    if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
+        let a_lo = lowest_at(b, f, idom, s, to, k, sa, t, depth - 1)
+        let b_hi = most_at(b, f, idom, s, to, k, sb, t, depth - 1)
+        let sat = if a_lo > b_hi {
+            a_lo - b_hi
+        } else {
+            0
+        }
+        return more(bot, sat)
+    }
+    if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
+        let y_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+        let n_lo = lowest_at(b, f, idom, s, to, k, n, t, depth - 1)
+        return more(
+            bot,
+            if mm == 2 {
+                more(y_lo, n_lo)
+            } else {
+                fewer(y_lo, n_lo)
+            },
+        )
+    }
+    if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
+        let y_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+        let n_lo = lowest_at(b, f, idom, s, to, k, n, t, depth - 1)
+        return more(bot, fewer(y_lo, n_lo))
+    }
     if k.at[x] == PR_NONE {
         let ways = passed(b, f, to, k, x)
         if list.is_empty(ways) {
             return bot
+        }
+        if let Some(init) = started(b, f, idom, s, to, k, x, ir.Add) {
+            let mut near = 18446744073709551615u64
+            let mut any_entry = false
+            for (p, arg) in ways {
+                if arg == init {
+                    any_entry = true
+                    near = fewer(near, lowest_at(b, f, idom, s, to, k, arg, p, depth - 1))
+                }
+            }
+            if any_entry {
+                return more(bot, near)
+            }
         }
         let mut near = 18446744073709551615u64
         for (p, arg) in ways {
@@ -1340,59 +2389,99 @@ fn lowest_at(
     }
     let la = pr_resolve(to, ir.value_name(l))
     let y = pr_resolve(to, ir.value_name(r))
-    let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
-    let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
-    let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
-    let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
     let limit = greatest(ty)
     let word64 = fail == None && (ty == ir.I64 || ty == ir.U64)
-    let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
     let derived = match op {
-        ir.BitOr => more(a_lo, c_lo),
         ir.BitAnd => k.ones[x],
-        ir.Add if (word64 || plain && k.exact[x]) && int.checked_add(a_hi, c_hi) != None => {
-            a_lo + c_lo
+        ir.BitOr => {
+            let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+            more(a_lo, c_lo)
         }
-        ir.Mul if (word64 || plain && k.exact[x]) && int.checked_mul(a_hi, c_hi) != None => {
-            a_lo * c_lo
+        ir.Add => {
+            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
+            if (word64 || plain && k.exact[x]) && int.checked_add(a_hi, c_hi) != None {
+                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                a_lo + c_lo
+            } else {
+                0
+            }
         }
-        ir.Sub if (k.exact[x] && !k.signed[x]) || (word64 && a_lo >= c_hi) => {
-            if a_lo > c_hi {
+        ir.Mul => {
+            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
+            if (word64 || plain && k.exact[x]) && int.checked_mul(a_hi, c_hi) != None {
+                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                a_lo * c_lo
+            } else {
+                0
+            }
+        }
+        ir.Sub => {
+            let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            if ((k.exact[x] && !k.signed[x]) || word64) && a_lo > c_hi {
                 a_lo - c_hi
             } else {
                 0
             }
         }
-        ir.Div if plain && c_hi > 0 => a_lo / c_hi,
-        ir.Shr if plain && s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
-            a_lo >> s.offset[y]
+        ir.Div => {
+            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a_hi <= limit && c_hi <= limit
+            if plain && c_hi > 0 {
+                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+                a_lo / c_hi
+            } else {
+                0
+            }
         }
-        ir.Shl if (word64 || plain && k.exact[x])
-            && s.root[y] == PR_NONE
-            && s.offset[y] < direct_bits(ty) => {
+        ir.Shr if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
+            let plain = !rw_signed(ty)
+                || most_at(b, f, idom, s, to, k, la, t, depth - 1) <= limit && s.offset[y] <= limit
+            if plain {
+                lowest_at(b, f, idom, s, to, k, la, t, depth - 1) >> s.offset[y]
+            } else {
+                0
+            }
+        }
+        ir.Shl if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
             let sh = s.offset[y]
+            let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let plain = !rw_signed(ty) || a_hi <= limit && sh <= limit
             let ceiling = if word64 {
                 18446744073709551615u64
             } else {
                 limit
             }
-            if a_hi <= (ceiling >> sh) {
-                a_lo << sh
+            if (word64 || plain && k.exact[x]) && a_hi <= (ceiling >> sh) {
+                lowest_at(b, f, idom, s, to, k, la, t, depth - 1) << sh
             } else {
                 0
             }
         }
         ir.Shl if ty == ir.U64 && s.root[y] != PR_NONE => {
+            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
             let eff_hi = if k.exact[x] {
                 fewer(c_hi, 63)
             } else {
                 c_hi
             }
-            if eff_hi < 64
-                && c_lo <= eff_hi
-                && a_lo <= a_hi
-                && a_hi <= (18446744073709551615u64 >> eff_hi) {
-                a_lo << c_lo
+            if eff_hi < 64 {
+                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                let a_hi = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+                if c_lo <= eff_hi && a_lo <= a_hi && a_hi <= (18446744073709551615u64 >> eff_hi) {
+                    a_lo << c_lo
+                } else {
+                    0
+                }
             } else {
                 0
             }
@@ -1427,26 +2516,115 @@ fn most_at(
     t: u64,
     depth: u64,
 ) -> u64 {
+    if s.root[x] == PR_NONE {
+        return s.offset[x]
+    }
     let mut top = k.top[x]
     let mut node = t * 2
     for _ in 0u64 .. FACT_CLIMB {
         if starts_tested(f, node) {
-            if let Some((o, _)) = edge_order(b, f, s, to, k, node) && o.low == x {
-                let high = if s.root[o.high] == PR_NONE {
-                    s.offset[o.high]
-                } else if depth > 0 {
-                    most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+            if let Some((edge, same)) = edge_order(b, f, s, to, k, node) {
+                let ways: u64 = if same {
+                    2
                 } else {
-                    k.top[o.high]
+                    1
                 }
-                top = fewer(
-                    top,
-                    if o.strict && high > 0 {
-                        high - 1
+                for way in 0 .. ways {
+                    let o = if way == 0 {
+                        edge
                     } else {
-                        high
-                    },
-                )
+                        Order(low: edge.high, high: edge.low, strict: false)
+                    }
+                    if o.low == x {
+                        let high = if s.root[o.high] == PR_NONE {
+                            s.offset[o.high]
+                        } else if depth > 0 {
+                            most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+                        } else {
+                            k.top[o.high]
+                        }
+                        top = fewer(
+                            top,
+                            if o.strict && high > 0 {
+                                high - 1
+                            } else {
+                                high
+                            },
+                        )
+                    } else if let Some(
+                        (ir.Sub, sub_l, sub_r),
+                    ) = exact_parts(b, to, k, o.low) && sub_l == x && !k.signed[o.low] {
+                        let high = if s.root[o.high] == PR_NONE {
+                            s.offset[o.high]
+                        } else if depth > 0 {
+                            most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+                        } else {
+                            k.top[o.high]
+                        }
+                        if !(o.strict && high == 0) {
+                            let eff = if o.strict {
+                                high - 1
+                            } else {
+                                high
+                            }
+                            let r_hi = if s.root[sub_r] == PR_NONE {
+                                s.offset[sub_r]
+                            } else if depth > 0 {
+                                most_at(b, f, idom, s, to, k, sub_r, t, depth - 1)
+                            } else {
+                                k.top[sub_r]
+                            }
+                            top = fewer(top, added(eff, r_hi))
+                        }
+                    } else if let Some(
+                        (ir.Add, add_l, add_r),
+                    ) = exact_parts(
+                        b,
+                        to,
+                        k,
+                        o.low,
+                    ) && (add_l == x || add_r == x) && !k.signed[o.low] {
+                        let high = if s.root[o.high] == PR_NONE {
+                            s.offset[o.high]
+                        } else if depth > 0 {
+                            most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+                        } else {
+                            k.top[o.high]
+                        }
+                        if !(o.strict && high == 0) {
+                            let eff = if o.strict {
+                                high - 1
+                            } else {
+                                high
+                            }
+                            let other = if add_l == x {
+                                add_r
+                            } else {
+                                add_l
+                            }
+                            let other_lo = if s.root[other] == PR_NONE {
+                                s.offset[other]
+                            } else if depth > 0 {
+                                lowest_at(b, f, idom, s, to, k, other, t, depth - 1)
+                            } else {
+                                k.lo[other]
+                            }
+                            if eff >= other_lo {
+                                top = fewer(top, eff - other_lo)
+                            }
+                        }
+                    }
+                    if let Some(wo) = wrapping_sub_order(b, s, to, k, o) && wo.low == x {
+                        let high = if s.root[wo.high] == PR_NONE {
+                            s.offset[wo.high]
+                        } else if depth > 0 {
+                            most_at(b, f, idom, s, to, k, wo.high, t, depth - 1)
+                        } else {
+                            k.top[wo.high]
+                        }
+                        top = fewer(top, high)
+                    }
+                }
             }
         }
         if node == 0 || idom[node] == PR_NONE {
@@ -1457,35 +2635,101 @@ fn most_at(
     if depth == 0 {
         return top
     }
+    if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
+        let a_hi = most_at(b, f, idom, s, to, k, sa, t, depth - 1)
+        let b_lo = lowest_at(b, f, idom, s, to, k, sb, t, depth - 1)
+        let sat = if a_hi >= b_lo {
+            a_hi - b_lo
+        } else {
+            0
+        }
+        return fewer(top, sat)
+    }
+    if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
+        let y_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+        let n_hi = most_at(b, f, idom, s, to, k, n, t, depth - 1)
+        return fewer(
+            top,
+            if mm == 1 {
+                fewer(y_hi, n_hi)
+            } else {
+                more(y_hi, n_hi)
+            },
+        )
+    }
+    if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
+        let y_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+        let n_hi = most_at(b, f, idom, s, to, k, n, t, depth - 1)
+        return fewer(top, more(y_hi, n_hi))
+    }
     if k.at[x] == PR_NONE {
         let ways = passed(b, f, to, k, x)
+        if list.is_empty(ways) {
+            return top
+        }
+        if let Some(init) = started(b, f, idom, s, to, k, x, ir.Sub) {
+            let mut far = 0u64
+            let mut any_entry = false
+            for (p, arg) in ways {
+                if arg == init {
+                    any_entry = true
+                    far = more(far, most_at(b, f, idom, s, to, k, arg, p, depth - 1))
+                }
+            }
+            if any_entry {
+                return fewer(top, far)
+            }
+        }
         let mut far = 0u64
         for (p, arg) in ways {
             far = more(far, most_at(b, f, idom, s, to, k, arg, p, depth - 1))
         }
-        return if list.is_empty(ways) {
-            top
-        } else {
-            fewer(top, far)
-        }
+        return fewer(top, far)
     }
     let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = b.insts[k.at[x]] else {
         return top
     }
-    let a = most_at(b, f, idom, s, to, k, pr_resolve(to, ir.value_name(l)), t, depth - 1)
+    let la = pr_resolve(to, ir.value_name(l))
     let y = pr_resolve(to, ir.value_name(r))
-    let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
     let limit = greatest(ty)
     let word64 = fail == None && (ty == ir.I64 || ty == ir.U64)
-    let plain = !rw_signed(ty) || a <= limit && c <= limit
     let derived = match op {
-        ir.BitAnd => fewer(a, c),
-        ir.BitOr | ir.BitXor => filled(a | c),
-        ir.Add if word64 => option.unwrap_or(int.checked_add(a, c), 18446744073709551615),
-        ir.Add if plain && k.exact[x] => fewer(added(a, c), limit),
-        ir.Mul if word64 => option.unwrap_or(int.checked_mul(a, c), 18446744073709551615),
-        ir.Mul if plain && k.exact[x] => fewer(multiplied(a, c), limit),
+        ir.BitAnd => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            fewer(a, c)
+        }
+        ir.BitOr | ir.BitXor => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            filled(a | c)
+        }
+        ir.Add => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a <= limit && c <= limit
+            if word64 {
+                option.unwrap_or(int.checked_add(a, c), 18446744073709551615)
+            } else if plain && k.exact[x] {
+                fewer(added(a, c), limit)
+            } else {
+                18446744073709551615
+            }
+        }
+        ir.Mul => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a <= limit && c <= limit
+            if word64 {
+                option.unwrap_or(int.checked_mul(a, c), 18446744073709551615)
+            } else if plain && k.exact[x] {
+                fewer(multiplied(a, c), limit)
+            } else {
+                18446744073709551615
+            }
+        }
         ir.Sub if k.exact[x] && !k.signed[x] => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
             let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
             if a >= c_lo {
                 a - c_lo
@@ -1493,42 +2737,93 @@ fn most_at(
                 0
             }
         }
-        ir.Div if plain => {
-            let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
-            if c_lo > 0 {
-                a / c_lo
+        ir.Sub if word64 => {
+            let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c_hi = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            if a_lo >= c_hi {
+                let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                if a >= c_lo {
+                    a - c_lo
+                } else {
+                    0
+                }
             } else {
-                a
+                18446744073709551615
             }
         }
-        ir.Rem if plain => fewer(a, more(c, 1) - 1),
-        ir.Shr if plain && s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
-            a >> s.offset[y]
+        ir.Div => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a <= limit && c <= limit
+            if plain {
+                let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
+                if c_lo > 0 {
+                    a / c_lo
+                } else {
+                    a
+                }
+            } else {
+                18446744073709551615
+            }
         }
-        ir.Shr if plain => a,
-        ir.Shl if (word64 || plain && k.exact[x])
-            && s.root[y] == PR_NONE
-            && s.offset[y] < direct_bits(ty) => {
+        ir.Rem => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            let plain = !rw_signed(ty) || a <= limit && c <= limit
+            if plain {
+                fewer(a, more(c, 1) - 1)
+            } else {
+                18446744073709551615
+            }
+        }
+        ir.Shr if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let plain = !rw_signed(ty) || a <= limit && s.offset[y] <= limit
+            if plain {
+                a >> s.offset[y]
+            } else {
+                18446744073709551615
+            }
+        }
+        ir.Shr => {
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+            if !rw_signed(ty) || a <= limit && c <= limit {
+                a
+            } else {
+                18446744073709551615
+            }
+        }
+        ir.Shl if s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
             let sh = s.offset[y]
+            let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+            let plain = !rw_signed(ty) || a <= limit && sh <= limit
             let ceiling = if word64 {
                 18446744073709551615u64
             } else {
                 limit
             }
-            if a <= (ceiling >> sh) {
+            if (word64 || plain && k.exact[x]) && a <= (ceiling >> sh) {
                 a << sh
             } else {
                 18446744073709551615
             }
         }
         ir.Shl if ty == ir.U64 && s.root[y] != PR_NONE => {
+            let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
             let eff_hi = if k.exact[x] {
                 fewer(c, 63)
             } else {
                 c
             }
-            if eff_hi < 64 && a <= (18446744073709551615u64 >> eff_hi) {
-                a << eff_hi
+            if eff_hi < 64 {
+                let a = most_at(b, f, idom, s, to, k, la, t, depth - 1)
+                if a <= (18446744073709551615u64 >> eff_hi) {
+                    a << eff_hi
+                } else {
+                    18446744073709551615
+                }
             } else {
                 18446744073709551615
             }
@@ -1624,6 +2919,74 @@ fn guard_proves_ne(
     false
 }
 
+fn same_binary_operand(s: Sums, x: u64, y: u64) -> bool {
+    x == y || (s.root[x] == PR_NONE && s.root[y] == PR_NONE && s.offset[x] == s.offset[y])
+}
+
+fn same_checked_binary(
+    b: ir.Body,
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    v: u64,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    a: u64,
+    c: u64,
+) -> bool {
+    if v >= list.len(k.at) || !k.exact[v] || k.at[v] == PR_NONE {
+        return false
+    }
+    let ir.Binary(
+        op: dop,
+        ty: dty,
+        left: dl,
+        right: dr,
+        fail: Some(_),
+        ..,
+    ) = b.insts[k.at[v]] else {
+        return false
+    }
+    dop == op
+        && dty == ty
+        && same_binary_operand(s, pr_resolve(to, ir.value_name(dl)), a)
+        && same_binary_operand(s, pr_resolve(to, ir.value_name(dr)), c)
+}
+
+fn dominated_checked_binary(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    a: u64,
+    c: u64,
+    t: u64,
+) -> bool {
+    if ty == ir.I64 || (op != ir.Add && op != ir.Sub && op != ir.Mul) {
+        return false
+    }
+    let mut node = t * 2
+    for _ in 0u64 .. FACT_CLIMB {
+        if starts_tested(f, node) {
+            if let Some((o, _)) = edge_order(b, f, s, to, k, node) {
+                if same_checked_binary(b, s, to, k, o.low, op, ty, a, c)
+                    || same_checked_binary(b, s, to, k, o.high, op, ty, a, c) {
+                    return true
+                }
+            }
+        }
+        if node == 0 || idom[node] == PR_NONE {
+            break
+        }
+        node = idom[node]
+    }
+    false
+}
+
 // Whether a checked operation in block `t` always succeeds.
 fn never_fails(
     b: ir.Body,
@@ -1681,6 +3044,9 @@ fn never_fails(
     let right = most(b, f, idom, s, to, k, c, t)
     if op == ir.Shl || op == ir.Shr {
         return right < direct_bits(ty)
+    }
+    if dominated_checked_binary(b, f, idom, s, to, k, op, ty, a, c, t) {
+        return false
     }
     let limit = greatest(ty)
     if op == ir.Sub && !rw_signed(ty) {

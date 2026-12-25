@@ -8,6 +8,7 @@ type BoundWord: plain + key {
     top: u64,
     nonzero: bool,
     length: bool,
+    is_start: bool,
     // Zero is unknown. Otherwise the offset fits with at least room - 1 bytes left.
     room: u64,
     answers: u32,
@@ -28,13 +29,22 @@ type BoundGraph {
 }
 
 fn unconstrained() -> BoundWord {
-    BoundWord(top: PR_NONE, nonzero: false, length: false, room: 0, answers: 0)
+    BoundWord(top: PR_NONE, nonzero: false, length: false, is_start: false, room: 0, answers: 0)
+}
+
+fn bound_word_answers(s: BoundState, w: BoundWord) -> u32 {
+    if w.is_start && s.ordered && s.minimum > 0 {
+        w.answers | BOTH_BOUNDS
+    } else {
+        w.answers
+    }
 }
 
 fn bound_entry(b: ir.Body, g: BoundGraph) -> BoundState {
     let mut words: List[BoundWord] = []
     ir.fill(mut words, int.widen(b.values) + pr_slots(b), unconstrained())
     words[g.start].answers = START_LE
+    words[g.start].is_start = true
     BoundState(words: take words, ordered: false, minimum: 0)
 }
 
@@ -83,7 +93,13 @@ fn bound_defs(b: ir.Body, f: PrFlow) -> Option[List[u64]] {
     Some(take defs)
 }
 
-fn bound_graph(b: ir.Body, take defs: List[u64], f: PrFlow) -> BoundGraph {
+fn bound_graph(
+    b: ir.Body,
+    take defs: List[u64],
+    f: PrFlow,
+    start_slot: u64,
+    end_slot: u64,
+) -> BoundGraph {
     let exposed = exposed_slots(b)
     let mut slots: List[u64] = []
     for row in b.addresses {
@@ -94,8 +110,8 @@ fn bound_graph(b: ir.Body, take defs: List[u64], f: PrFlow) -> BoundGraph {
         ir.push(mut slots, slot)
     }
     BoundGraph(
-        start: ir.value_name(ir.param(b, 0, 1)),
-        end: ir.value_name(ir.param(b, 0, 2)),
+        start: ir.value_name(ir.param(b, 0, start_slot)),
+        end: ir.value_name(ir.param(b, 0, end_slot)),
         slots: take slots,
         defs: take defs,
         dom: pr_idoms(f, list.len(b.blocks)),
@@ -129,8 +145,13 @@ fn bound_binary(
         w.length = true
     }
     if op == ir.Add {
-        if l == g.start {
-            let room = offset_room(s, y)
+        if l == g.start || r == g.start {
+            let other = if l == g.start {
+                y
+            } else {
+                x
+            }
+            let room = offset_room(s, other)
             if checked || s.ordered && room > 0 {
                 w.answers = START_LE
                 if s.ordered && room > 1 {
@@ -138,10 +159,22 @@ fn bound_binary(
                 }
             }
         }
+        let xa = bound_word_answers(s, x)
+        let ya = bound_word_answers(s, y)
+        if (xa & START_LE != 0) && (checked || (xa & BELOW_END != 0 && y.top <= 1)) {
+            w.answers = w.answers | START_LE
+        }
+        if (ya & START_LE != 0) && (checked || (ya & BELOW_END != 0 && x.top <= 1)) {
+            w.answers = w.answers | START_LE
+        }
         w.top = added(x.top, y.top)
-        let room = offset_room(s, x)
-        if room > y.top {
-            w.room = room - y.top
+        let room_x = offset_room(s, x)
+        if room_x > y.top {
+            w.room = room_x - y.top
+        }
+        let room_y = offset_room(s, y)
+        if room_y > x.top {
+            w.room = more(w.room, room_y - x.top)
         }
     }
     w
@@ -218,26 +251,41 @@ fn bound_block(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64) {
     }
 }
 
-fn bound_room(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, x: u64, room: u64) {
-    s.words[x].room = more(s.words[x].room, room)
+fn bound_slot_of(b: ir.Body, g: BoundGraph, t: u64, x: u64) -> u64 {
     let k = g.defs[x]
     let range = b.blocks[t].insts
     if k < int.widen(range.start) || k >= ir.end(range) {
-        return
+        return PR_NONE
     }
     let ir.Read(address: a, ..) = b.insts[k] else {
-        return
+        return PR_NONE
     }
     let slot = g.slots[int.widen(a.id)]
     if slot == PR_NONE {
-        return
+        return PR_NONE
     }
     for j in k + 1 .. ir.end(range) {
         if let ir.Store(address: dst, ..) = b.insts[j] && g.slots[int.widen(dst.id)] == slot {
-            return
+            return PR_NONE
         }
     }
-    s.words[slot].room = more(s.words[slot].room, room)
+    slot
+}
+
+fn bound_room(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, x: u64, room: u64) {
+    s.words[x].room = more(s.words[x].room, room)
+    let slot = bound_slot_of(b, g, t, x)
+    if slot != PR_NONE {
+        s.words[slot].room = more(s.words[slot].room, room)
+    }
+}
+
+fn bound_answer(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, x: u64, bits: u32) {
+    s.words[x].answers = s.words[x].answers | bits
+    let slot = bound_slot_of(b, g, t, x)
+    if slot != PR_NONE {
+        s.words[slot].answers = s.words[slot].answers | bits
+    }
 }
 
 fn bound_test(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, e: u64) {
@@ -279,58 +327,70 @@ fn bound_test(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, e: u64) {
             }
         }
     }
-    if !taken {
-        return
+    let eff = if taken {
+        op
+    } else {
+        ir.opposite(op)
     }
-    if op == ir.Le || op == ir.Lt {
-        if x == g.start && y == g.end {
+    if eff == ir.Le || eff == ir.Lt || eff == ir.Ge || eff == ir.Gt {
+        let (lo, hi, strict): (u64, u64, bool) = if eff == ir.Le || eff == ir.Lt {
+            (x, y, eff == ir.Lt)
+        } else {
+            (y, x, eff == ir.Gt)
+        }
+        if lo == g.start && hi == g.end {
             s.ordered = true
-            if op == ir.Lt {
+            if strict {
                 s.minimum = more(s.minimum, 1)
             }
         }
-        if y == g.end && op == ir.Lt {
-            s.words[x].answers = s.words[x].answers | BELOW_END
+        if hi == g.end && strict {
+            bound_answer(b, g, mut s, t, lo, BELOW_END)
         }
-        if x == g.start {
-            s.words[y].answers = s.words[y].answers | START_LE
+        if lo == g.start {
+            bound_answer(b, g, mut s, t, hi, START_LE)
         }
-        if s.words[y].length {
+        if s.words[hi].length {
             bound_room(
                 b,
                 g,
                 mut s,
                 t,
-                x,
-                if op == ir.Lt {
+                lo,
+                if strict {
                     2
                 } else {
                     1
                 },
             )
         }
-    }
-    if op != ir.Ge || g.defs[y] == PR_NONE {
-        return
-    }
-    let ir.Const(bits: n, ..) = b.insts[g.defs[y]] else {
-        return
-    }
-    if s.words[x].length {
-        s.minimum = more(s.minimum, n)
-    }
-    if g.defs[x] == PR_NONE {
-        return
-    }
-    if let ir.Binary(
-        op: ir.Sub,
-        ty: ir.U64,
-        left: l,
-        right: r,
-        fail: Some(_),
-        ..,
-    ) = b.insts[g.defs[x]] && s.words[ir.value_name(l)].length {
-        bound_room(b, g, mut s, t, ir.value_name(r), 1 + fewer(n, 65535))
+        if g.defs[lo] != PR_NONE {
+            if let ir.Const(bits: n, ..) = b.insts[g.defs[lo]] && (!strict || n < PR_NONE) {
+                let need = if strict {
+                    n + 1
+                } else {
+                    n
+                }
+                if s.words[hi].length {
+                    s.minimum = more(s.minimum, need)
+                }
+                if g.defs[hi] != PR_NONE {
+                    if let ir.Binary(
+                        op: ir.Sub,
+                        ty: ir.U64,
+                        left: l,
+                        right: r,
+                        fail: fail_to,
+                        ..,
+                    ) = b.insts[
+                        g.defs[hi]
+                    ] && s.words[ir.value_name(l)].length
+                        && (fail_to != None || offset_room(s, s.words[ir.value_name(r)]) >= 1) {
+                        bound_room(b, g, mut s, t, ir.value_name(r), 1 + fewer(need, 65535))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -339,9 +399,12 @@ fn bound_edge(b: ir.Body, g: BoundGraph, after: BoundState, t: u64, e: u64) -> B
     bound_test(b, g, mut next, t, e)
     let edge = b.edges[e]
     let to: u64 = int.widen(edge.target.id)
-    for i in 0u64 .. int.widen(edge.args.len) {
-        let v = b.pool[int.widen(edge.args.start) + i]
-        next.words[ir.value_name(ir.param(b, to, i))] = after.words[ir.value_name(v)]
+    if edge.args.len != 0 {
+        let tested = ir.dup(next.words)
+        for i in 0u64 .. int.widen(edge.args.len) {
+            let v = b.pool[int.widen(edge.args.start) + i]
+            next.words[ir.value_name(ir.param(b, to, i))] = tested[ir.value_name(v)]
+        }
     }
     take next
 }
@@ -364,6 +427,7 @@ fn meet_bounds(mut a: BoundState, b: BoundState, widen: bool) -> bool {
             },
             nonzero: x.nonzero && y.nonzero,
             length: x.length && y.length,
+            is_start: x.is_start && y.is_start,
             room: fewer(x.room, y.room),
             answers: x.answers & y.answers,
         )
@@ -421,6 +485,7 @@ fn admits_bounds(expected: BoundState, actual: BoundState) -> bool {
         if x.top < y.top
             || x.nonzero && !y.nonzero
             || x.length && !y.length
+            || x.is_start && !y.is_start
             || x.room > y.room
             || x.answers & y.answers != x.answers {
             return false
@@ -441,7 +506,7 @@ fn bound_return(b: ir.Body, g: BoundGraph, s: BoundState, r: ir.Range) -> u32 {
     if x == g.start && s.ordered && s.minimum > 0 {
         return BOTH_BOUNDS
     }
-    s.words[x].answers
+    bound_word_answers(s, s.words[x])
 }
 
 fn check_bounds_noted(
@@ -569,12 +634,12 @@ fn check_bounds_noted(
     }
 }
 
-pkg fn checked_bounds(b: ir.Body) -> u32 {
-    let mut none: Option[List[DecisionNote]] = None
-    checked_bounds_noted(b, mut none)
-}
-
-pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -> u32 {
+fn checked_bounds_for(
+    b: ir.Body,
+    start_slot: u64,
+    end_slot: u64,
+    mut notes: Option[List[DecisionNote]],
+) -> u32 {
     if list.len(b.blocks) > 160 {
         if option.is_some(view notes) {
             note_decision_list(
@@ -638,13 +703,17 @@ pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -
         }
         return 0
     }
-    if list.is_empty(b.blocks) || b.blocks[0].params.len != 4 {
+    let params: u64 = if list.is_empty(b.blocks) {
+        0
+    } else {
+        int.widen(b.blocks[0].params.len)
+    }
+    if params < 2
+        || params > 8
+        || start_slot >= params
+        || end_slot >= params
+        || start_slot == end_slot {
         if option.is_some(view notes) {
-            let params: u64 = if list.is_empty(b.blocks) {
-                0
-            } else {
-                int.widen(b.blocks[0].params.len)
-            }
             note_decision_list(
                 mut notes,
                 0,
@@ -653,11 +722,11 @@ pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -
                 "bounds",
                 "bounds_param_shape",
                 Unsupported,
-                evidence_cap("params", params, 4),
+                evidence_cap("params", params, 8),
                 2,
                 0,
                 0,
-                "generalize return-bounds summary beyond 4-parameter slice helpers",
+                "pass an adjacent (start, end) pair within 2..=8 parameters",
                 "bounds.param_shape",
                 "return_bounds",
             )
@@ -682,13 +751,51 @@ pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -
     let Some(take defs) = bound_defs(b, f) else {
         return 0
     }
-    let g = bound_graph(b, take defs, f)
+    let g = bound_graph(b, take defs, f, start_slot, end_slot)
     let proof = derive_bounds(b, g, f)
     check_bounds_noted(b, g, f, proof, mut notes)
 }
 
+pkg fn checked_bounds(b: ir.Body) -> u32 {
+    let mut none: Option[List[DecisionNote]] = None
+    checked_bounds_noted(b, mut none)
+}
+
+pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -> u32 {
+    let params: u64 = if list.is_empty(b.blocks) {
+        0
+    } else {
+        int.widen(b.blocks[0].params.len)
+    }
+    if params < 2 || params > 8 {
+        return checked_bounds_for(b, 1, 2, mut notes)
+    }
+    if params == 2 {
+        return checked_bounds_for(b, 0, 1, mut notes)
+    }
+    let mut none: Option[List[DecisionNote]] = None
+    let first = checked_bounds_for(b, 1, 2, mut none)
+    if first != 0 {
+        return first
+    }
+    for j in 0u64 .. params - 1 {
+        if j == 1 {
+            continue
+        }
+        let got = checked_bounds_for(b, j, j + 1, mut none)
+        if got != 0 {
+            return got
+        }
+    }
+    if option.is_some(view notes) {
+        return checked_bounds_for(b, 1, 2, mut notes)
+    }
+    0
+}
+
 pub opaque type ReturnBounds {
     answers: Map[u32, u32],
+    shapes: Map[u32, u64],
     bodies: Map[u32, ir.Body],
     helper_slots: Map[u64, u64],
     helper_keys: List[u64],
@@ -699,6 +806,7 @@ pub opaque type ReturnBounds {
 fn no_bounds() -> ReturnBounds {
     ReturnBounds(
         answers: map.new(),
+        shapes: map.new(),
         bodies: map.new(),
         helper_slots: map.new(),
         helper_keys: ir.empty_list(),
@@ -711,6 +819,7 @@ pkg fn worker_bounds(rows: ReturnBounds, shared: bool) -> ReturnBounds {
     if shared {
         ReturnBounds(
             answers: native.par_borrow_map(rows.answers),
+            shapes: native.par_borrow_map(rows.shapes),
             bodies: native.par_borrow_map(rows.bodies),
             helper_slots: map.new(),
             helper_keys: ir.empty_list(),
@@ -722,22 +831,84 @@ pkg fn worker_bounds(rows: ReturnBounds, shared: bool) -> ReturnBounds {
     }
 }
 
-fn bound_signature(c: check.Checked, i: u64) -> bool {
+fn pack_bound_shape(ir_params: u64, start_slot: u64, end_slot: u64) -> u64 {
+    (ir_params << 16) | (start_slot << 8) | end_slot
+}
+
+fn is_slice_param(c: check.Checked, ty: u32) -> bool {
+    match c.tys[int.widen(ty)] {
+        types.ListOf(_) => true,
+        types.ViewParamOf(inner) => {
+            if let types.ListOf(_) = c.tys[int.widen(inner)] {
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn bound_signature(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    i: u64,
+) -> Option[(u64, u64, u64)] {
     let sig = view c.signatures[i]
-    if list.len(sig.params) != 4
-        || sig.params[1] != types.U64
-        || sig.params[2] != types.U64
-        || sig.params[3] != types.U8
-        || c.tys[int.widen(sig.params[0])] != types.ListOf(types.U8)
-        || c.tys[int.widen(sig.result)] != types.OptionOf(types.U64) {
-        return false
+    let n = list.len(sig.params)
+    if n < 2
+        || n > 8
+        || c.tys[int.widen(sig.result)] != types.OptionOf(types.U64)
+        || header_count(mut p, i) != 0
+        || !list.is_empty(left_words(mut p, i))
+        || is_view_ptr(mut p, i) {
+        return None
     }
     for mode in sig.modes {
         if mode != source.syntax.PLAIN {
-            return false
+            return None
         }
     }
-    true
+    let mut fixed = 0u64
+    let mut value_words = 0u64
+    for k in 0u64 .. n {
+        if by_address(m, c, sig, i, k) {
+            fixed += 1
+        } else {
+            value_words += words(m, c, sig.params[k])
+        }
+    }
+    let ir_params = fixed + value_words
+    if ir_params < 2 || ir_params > machine.ARGS || ir_params > 8 {
+        return None
+    }
+    let mut slots: List[u64] = []
+    let mut word = fixed
+    for k in 0u64 .. n {
+        if by_address(m, c, sig, i, k) {
+            ir.push(mut slots, PR_NONE)
+        } else {
+            ir.push(mut slots, word)
+            word += words(m, c, sig.params[k])
+        }
+    }
+    let mut fallback: Option[(u64, u64, u64)] = None
+    for k in 0u64 .. n - 1 {
+        if sig.params[k] == types.U64
+            && sig.params[k + 1] == types.U64
+            && slots[k] != PR_NONE
+            && slots[k + 1] != PR_NONE {
+            let pair = (slots[k], slots[k + 1], ir_params)
+            if k > 0 && is_slice_param(c, sig.params[k - 1]) {
+                return Some(pair)
+            }
+            if fallback == None {
+                fallback = Some(pair)
+            }
+        }
+    }
+    fallback
 }
 
 pkg fn prepare_bounds(
@@ -747,28 +918,34 @@ pkg fn prepare_bounds(
 ) -> Result[(), String] {
     for i in 0u64 .. list.len(m.functions) {
         if !check.function_reached(c, i)
-            || !bound_signature(c, i)
             || m.functions[i].generics.len != 0
             || check.signature_only(m.functions[i])
             || check.left_unread(m, c, i)
             || !list.is_empty(p.known[i]) {
             continue
         }
+        let Some((start_ir, end_ir, ir_params)) = bound_signature(m, c, mut p, i) else {
+            continue
+        }
         let id: u32 = ir.narrow(i)
         let first = list.len(p.helpers)
         p.indexed = false
+        ir.clear(mut p.outside)
+        p.outside_flags = 0u8
         let body = function(m, c, i, mut p)?
         let bits = if p.forward.trace {
             let mut bnotes: Option[List[DecisionNote]] = Some(ir.empty_list())
-            let got = checked_bounds_noted(body, mut bnotes)
+            let got = checked_bounds_for(body, start_ir, end_ir, mut bnotes)
             if let Some(take list_notes) = take bnotes && !list.is_empty(list_notes) {
                 ir.map_insert(mut p.bounds_decisions, id, take list_notes)
             }
             got
         } else {
-            checked_bounds(body)
+            let mut none: Option[List[DecisionNote]] = None
+            checked_bounds_for(body, start_ir, end_ir, mut none)
         }
         ir.map_insert(mut p.bounds.answers, id, bits)
+        ir.map_insert(mut p.bounds.shapes, id, pack_bound_shape(ir_params, start_ir, end_ir))
         if list.len(p.helpers) == first && !p.indexed {
             ir.map_insert(mut p.bounds.bodies, id, take body)
             let saved_outside = normalize_outside(ir.dup(p.outside))
@@ -827,9 +1004,16 @@ fn bound_uses(
     defs: List[u64],
     t: u64,
     row: ir.CallRow,
+    shape: u64,
     mut proposals: List[(u32, Rewrite)],
 ) {
-    if row.results.len != 2 || row.args.len != 4 {
+    let expected_args = shape >> 16
+    let start_slot = (shape >> 8) & 255
+    let end_slot = shape & 255
+    if row.results.len != 2
+        || int.widen(row.args.len) != expected_args
+        || start_slot >= expected_args
+        || end_slot >= expected_args {
         return
     }
     let at: u64 = int.widen(row.results.start)
@@ -837,10 +1021,10 @@ fn bound_uses(
         return
     }
     let payload = b.pool[at + 1]
-    let ir.ByValue(start) = b.args[int.widen(row.args.start) + 1] else {
+    let ir.ByValue(start) = b.args[int.widen(row.args.start) + start_slot] else {
         return
     }
-    let ir.ByValue(_) = b.args[int.widen(row.args.start) + 2] else {
+    let ir.ByValue(end) = b.args[int.widen(row.args.start) + end_slot] else {
         return
     }
     let range = b.blocks[to].insts
@@ -852,19 +1036,40 @@ fn bound_uses(
             right: y,
             fail: Some(_),
             ..,
-        ) = b.insts[j] && x == payload {
-            let k = defs[ir.value_name(y)]
-            if k != PR_NONE && (b.insts[k] == ir.Const(result: y, bits: 1)) {
+        ) = b.insts[j] && (x == payload || y == payload) {
+            let other = if x == payload {
+                y
+            } else {
+                x
+            }
+            let k = defs[ir.value_name(other)]
+            if k != PR_NONE && (b.insts[k] == ir.Const(result: other, bits: 1)) {
                 ir.push(mut proposals, (BELOW_END, Unchecked(inst: j)))
             }
         }
     }
     if let ir.Branch(condition: v, ..) = b.blocks[to].term {
         let k = defs[ir.value_name(v)]
-        if k != PR_NONE
-            && b.insts[k]
-                == ir.Compare(op: ir.Le, ty: ir.U64, result: v, left: start, right: payload) {
-            ir.push(mut proposals, (START_LE, Decide(block: to, taken: true)))
+        if k != PR_NONE {
+            if let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[k] {
+                if (op == ir.Le && l == start && r == payload)
+                    || (op == ir.Ge && l == payload && r == start) {
+                    ir.push(mut proposals, (START_LE, Decide(block: to, taken: true)))
+                } else if (op == ir.Gt && l == start && r == payload)
+                    || (op == ir.Lt && l == payload && r == start) {
+                    ir.push(mut proposals, (START_LE, Decide(block: to, taken: false)))
+                } else if (op == ir.Lt && l == payload && r == end)
+                    || (op == ir.Le && l == payload && r == end)
+                    || (op == ir.Gt && l == end && r == payload)
+                    || (op == ir.Ge && l == end && r == payload) {
+                    ir.push(mut proposals, (BELOW_END, Decide(block: to, taken: true)))
+                } else if (op == ir.Ge && l == payload && r == end)
+                    || (op == ir.Gt && l == payload && r == end)
+                    || (op == ir.Le && l == end && r == payload)
+                    || (op == ir.Lt && l == end && r == payload) {
+                    ir.push(mut proposals, (BELOW_END, Decide(block: to, taken: false)))
+                }
+            }
         }
     }
 }
@@ -911,8 +1116,12 @@ fn use_bounds(mut core: Core, p: Program) -> Result[(), ir.Invalid] {
                                 let Some(bits) = ir.map_get(p.bounds.answers, id) else {
                                     continue
                                 }
+                                let shape = option.unwrap_or(
+                                    ir.map_get(p.bounds.shapes, id),
+                                    pack_bound_shape(4, 1, 2),
+                                )
                                 let mut proposals: List[(u32, Rewrite)] = []
-                                bound_uses(b, f, defs, t, row, mut proposals)
+                                bound_uses(b, f, defs, t, row, shape, mut proposals)
                                 let mut asked = 0u32
                                 for (bit, rewrite) in proposals {
                                     asked = asked | bit
