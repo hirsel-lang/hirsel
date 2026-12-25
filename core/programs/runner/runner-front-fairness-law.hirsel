@@ -1057,3 +1057,887 @@ fn front_shared_keys_separate_all_owners() {
     assert(front_shared_key(0x6000000000000001u64) == None)
     assert(front_shared_key(0xa000000000000001u64) == None)
 }
+
+type DiffSendAction: send = DiffWriteCap(u64) | DiffBlockZero | DiffRefuseReset
+
+type DiffReceipt {
+    is_unit: bool,
+    session: u64,
+    offered: u64,
+}
+
+fn diff_prng_next(mut state: u64) -> u64 {
+    state = int.wrapping_add(
+        int.wrapping_mul(state, 6364136223846793005u64),
+        1442695040888963407u64,
+    )
+    state >> 16u64
+}
+
+fn diff_make_unit_payload(seed: u64, seq: u64, body_len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(2u64 + body_len)
+    list.push(mut out, 0x82u8)
+    list.push(mut out, int.truncate(body_len))
+    for i in 0u64 .. body_len {
+        let v = (seed * 31u64 + seq * 17u64 + i * 13u64 + 7u64) % 251u64
+        list.push(mut out, int.truncate(v))
+    }
+    take out
+}
+
+fn diff_make_frame_payload(seed: u64, seq: u64, body_len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(body_len)
+    for i in 0u64 .. body_len {
+        let v = (seed * 29u64 + seq * 41u64 + i * 19u64 + 3u64) % 251u64
+        list.push(mut out, int.truncate(v))
+    }
+    take out
+}
+
+fn diff_writer_law_net(
+    take served: Served[NetOp],
+    take sends: Sender[(u64, Bytes, bool)],
+    take actions: Receiver[(u64, DiffSendAction)],
+) waits {
+    let mut port = take served
+    let mut next_id = 0u64
+    let mut pending: Deque[(u64, DiffSendAction)] = deque.new()
+    while let Some(take call) = provide.next(mut port) {
+        while let Ok(item) = channel.try_receive(actions) {
+            deque.push_back(mut pending, item)
+        }
+        match provide.net_op(call) {
+            Connect(addr: addr, ..) => {
+                next_id += 1u64
+                let _ = provide.reply(mut port, take call, provide.net_reply(Socket(next_id, addr)))
+            },
+            Send(socket: sock, prefix: prefix, tail: tail) => {
+                let mut data: Bytes = list.with_capacity(prefix + tail)
+                if prefix > 0u64 {
+                    provide.payload(call, 1u64, mut data)
+                }
+                if tail > 0u64 {
+                    let mut rest: Bytes = list.with_capacity(tail)
+                    provide.payload(call, 2u64, mut rest)
+                    list.append(mut data, rest)
+                }
+                let mut chosen: Option[DiffSendAction] = None
+                if let Some((target, _)) = deque.front(pending) {
+                    if target == sock {
+                        if let Some((_, act)) = deque.pop_front(mut pending) {
+                            chosen = Some(act)
+                        }
+                    }
+                }
+                match chosen {
+                    Some(DiffRefuseReset) => {
+                        let _ = channel.send(sends, (sock, list.new(), true))
+                        let _ = provide.reply(mut port, take call, provide.net_reply(Failed(Reset)))
+                    },
+                    Some(DiffBlockZero) => {
+                        let _ = channel.send(sends, (sock, list.new(), false))
+                        let _ = provide.reply(mut port, take call, provide.net_reply(Count(0u64)))
+                    },
+                    Some(DiffWriteCap(cap)) => {
+                        let take_n = order.min(list.len(data), cap)
+                        let written: Bytes = clone(list.slice(data, 0u64, take_n))
+                        let _ = channel.send(sends, (sock, take written, false))
+                        let _ = provide.reply(mut port, take call, provide.net_reply(Count(take_n)))
+                    },
+                    None => {
+                        let take_n = list.len(data)
+                        let _ = channel.send(sends, (sock, take data, false))
+                        let _ = provide.reply(mut port, take call, provide.net_reply(Count(take_n)))
+                    },
+                }
+            },
+            Released(..) => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Done))
+            },
+            _ => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Failed(Denied)))
+            },
+        }
+    }
+}
+
+fn diff_drain_reports(
+    mut group: FrontGroup,
+    out: Sender[FrontIn],
+    reports: Receiver[FrontIn],
+    mut got_r1: List[DiffReceipt],
+    mut got_r2: List[DiffReceipt],
+    mut probes: List[u64],
+) -> Result[(), String] waits {
+    loop {
+        let mut moved = false
+        while let Ok(take ev) = channel.try_receive(reports) {
+            moved = true
+            match take ev {
+                Sent(
+                    1u64,
+                ) => list.push(
+                    mut got_r1,
+                    DiffReceipt(is_unit: true, session: 1u64, offered: 0u64),
+                ),
+                Sent(
+                    2u64,
+                ) => list.push(
+                    mut got_r2,
+                    DiffReceipt(is_unit: true, session: 2u64, offered: 0u64),
+                ),
+                Written(
+                    1u64,
+                    n,
+                ) => list.push(mut got_r1, DiffReceipt(is_unit: false, session: 1u64, offered: n)),
+                Written(
+                    2u64,
+                    n,
+                ) => list.push(mut got_r2, DiffReceipt(is_unit: false, session: 2u64, offered: n)),
+                GuardProbe(s) => list.push(mut probes, s),
+                Closed(3u64, _) => {},
+                _ => return Error("unexpected FrontIn report during differential writer run"),
+            }
+        }
+        if !front_drain_outbound(mut group, out) {
+            return Error("front_drain_outbound failed")
+        }
+        if deque.len(group.flow.outbound.ring) == 0u64 && group.flow.readiness_deferred {
+            group.flow.readiness_deferred = false
+            moved = true
+            if !front_shared_ready(mut group, Some(channel.sender(out))) {
+                return Error("front_shared_ready failed after backlog drain")
+            }
+        }
+        if !moved && deque.len(group.flow.outbound.ring) == 0u64 && !group.flow.readiness_deferred {
+            break
+        }
+    }
+    Ok(())
+}
+
+fn diff_wait_wakes(
+    mut group: FrontGroup,
+    noted: Receiver[u64],
+    out: Sender[FrontIn],
+    reports: Receiver[FrontIn],
+    mut got_r1: List[DiffReceipt],
+    mut got_r2: List[DiffReceipt],
+    mut probes: List[u64],
+    until: Until,
+) -> Result[(), String] waits {
+    diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+    if !front_shared_ready(mut group, Some(channel.sender(out))) {
+        return Error("front_shared_ready failed")
+    }
+    diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+    while group.writers.blocked_writers > 0u64 {
+        let Ok(_) = channel.receive_until(noted, until) else {
+            return Error("timed out waiting for shared_writable wake")
+        }
+        if !front_shared_ready(mut group, Some(channel.sender(out))) {
+            return Error("front_shared_ready follow-up failed")
+        }
+        diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+        while let Ok(_) = channel.try_receive(noted) {
+            if !front_shared_ready(mut group, Some(channel.sender(out))) {
+                return Error("front_shared_ready drain failed")
+            }
+            diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+        }
+    }
+    Ok(())
+}
+
+fn diff_receipts_equal(a: List[DiffReceipt], b: List[DiffReceipt]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].is_unit != b[i].is_unit
+            || a[i].session != b[i].session
+            || a[i].offered != b[i].offered {
+            return false
+        }
+    }
+    true
+}
+
+fn diff_register_conn(mut group: FrontGroup, id: u64, slot: u64) {
+    map.insert(
+        mut group.clients.connections,
+        id,
+        FrontConnection(
+            session: Some(id),
+            outstanding: 0u64,
+            writer_slot: AtWriterSlot(int.truncate(slot)),
+            owed_chunk: None,
+            relay: None,
+        ),
+    )
+    map.insert(mut group.table.sessions, id, id)
+}
+
+@test
+fn front_writer_differential_state_machine_law(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
+    let rel_fast = FrontRelease(auth_end: None, guarded: false, starts_frame: true)
+    let rel_guarded = FrontRelease(auth_end: None, guarded: true, starts_frame: true)
+
+    for seed in [1u64, 7u64, 42u64, 1337u64, 9001u64, 65537u64] {
+        let mut rng = seed
+        let (network, take port) = provide.net(bytes 131072u64)
+        let (
+            sends_tx,
+            sends_rx,
+        ): (Sender[(u64, Bytes, bool)], Receiver[(u64, Bytes, bool)]) = channel.new(64u64)
+        let (
+            act_tx,
+            act_rx,
+        ): (Sender[(u64, DiffSendAction)], Receiver[(u64, DiffSendAction)]) = channel.new(64u64)
+        let net_task = task.spawn(
+            tasks,
+            bytes 1048576u64,
+            take port,
+            take sends_tx,
+            take act_rx,
+            diff_writer_law_net,
+        )
+        let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(64u64)
+        let shared = result.unwrap(host.shared_receive(notes, 0u64))
+        let (events, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(64u64)
+        let mut cfg = std.http.defaults()
+        cfg.sockets_max = 8u64
+        let mut group = result
+            .unwrap(new_front_group(
+            tasks,
+            clock,
+            take cfg,
+            GroupLimits(
+                generation: 1u64,
+                frame: 4096u64,
+                reader_bytes: 4096u64,
+                writer_bytes: 4096u64,
+                scratch: 0u64,
+            ),
+            result.unwrap(std.router.published_index(list.new())),
+            None,
+            Some(take shared),
+            take events,
+        ))
+        // Tiny channel cap forces FrontBacklog enqueue/drain on bursts.
+        let (out, reports): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(2u64)
+        let addr = std.net.localhost(80u16)
+        let (_, take w1) = net.split(result.unwrap(host.connect(network, addr, until)))
+        let (_, take w2) = net.split(result.unwrap(host.connect(network, addr, until)))
+        let (_, take w3) = net.split(result.unwrap(host.connect(network, addr, until)))
+        group.clients.last_connection = 3u64
+        group.table.last_session = 3u64
+        let Some(slot1) = front_writer_add_stream(mut group, 1u64, take w1, None, None) else {
+            return Error("seed \(seed): add stream 1 failed")
+        }
+        let Some(slot2) = front_writer_add_stream(mut group, 2u64, take w2, None, None) else {
+            return Error("seed \(seed): add stream 2 failed")
+        }
+        let Some(slot3) = front_writer_add_stream(mut group, 3u64, take w3, None, None) else {
+            return Error("seed \(seed): add stream 3 failed")
+        }
+        diff_register_conn(mut group, 1u64, slot1)
+        diff_register_conn(mut group, 2u64, slot2)
+        diff_register_conn(mut group, 3u64, slot3)
+
+        let mut exp_b1: Bytes = list.new()
+        let mut exp_b2: Bytes = list.new()
+        let mut got_b1: Bytes = list.new()
+        let mut got_b2: Bytes = list.new()
+        let mut exp_r1: List[DiffReceipt] = list.new()
+        let mut exp_r2: List[DiffReceipt] = list.new()
+        let mut got_r1: List[DiffReceipt] = list.new()
+        let mut got_r2: List[DiffReceipt] = list.new()
+        let mut probes: List[u64] = list.new()
+        let mut seq = 0u64
+        let mut saw_frame1 = false
+        let mut saw_frame2 = false
+
+        // Trigger hard refusal on conn 3 first to verify isolation from conns 1 & 2.
+        result.unwrap(channel.send(act_tx, (3u64, DiffRefuseReset)))
+        assert(front_writer_order(mut group, 3u64, WriteFrame(3u64, b"refuse-me")))
+        assert(front_writer_pump(mut group, Some(channel.sender(out))))
+        let Ok((3u64, _, true)) = channel.receive_until(sends_rx, until) else {
+            return Error("seed \(seed): conn 3 did not observe Reset")
+        }
+        diff_wait_wakes(mut group, noted, out, reports, mut got_r1, mut got_r2, mut probes, until)?
+        if option.is_some(front_connection_of(group, 3u64)) {
+            assert(front_writer_pump(mut group, Some(channel.sender(out))))
+            while let Ok((3u64, _, _)) = channel.try_receive(sends_rx) {}
+            diff_wait_wakes(
+                mut group,
+                noted,
+                out,
+                reports,
+                mut got_r1,
+                mut got_r2,
+                mut probes,
+                until,
+            )?
+        }
+        diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+
+        for step in 0u64 .. 14u64 {
+            let conn_id = (diff_prng_next(mut rng) % 2u64) + 1u64
+            let mode = diff_prng_next(mut rng) % 7u64
+            let mut batch_len0 = 0u64
+            let mut batch_len1 = 0u64
+            let mut batch_total = 0u64
+            let queue_item = fn(
+                mut g: FrontGroup,
+                cid: u64,
+                is_unit: bool,
+                guarded: bool,
+                take data: Bytes,
+                mut eb1: Bytes,
+                mut eb2: Bytes,
+                mut er1: List[DiffReceipt],
+                mut er2: List[DiffReceipt],
+                mut sf1: bool,
+                mut sf2: bool,
+            ) -> u64 {
+                let n_bytes = list.len(data)
+                if cid == 1u64 {
+                    list.append(mut eb1, data)
+                    list.push(
+                        mut er1,
+                        DiffReceipt(
+                            is_unit,
+                            session: 1u64,
+                            offered: if is_unit {
+                                0u64
+                            } else {
+                                n_bytes
+                            },
+                        ),
+                    )
+                    if !is_unit {
+                        sf1 = true
+                    }
+                } else {
+                    list.append(mut eb2, data)
+                    list.push(
+                        mut er2,
+                        DiffReceipt(
+                            is_unit,
+                            session: 2u64,
+                            offered: if is_unit {
+                                0u64
+                            } else {
+                                n_bytes
+                            },
+                        ),
+                    )
+                    if !is_unit {
+                        sf2 = true
+                    }
+                }
+                let ord: ClientWriteOrder = if is_unit {
+                    let rel = if guarded {
+                        rel_guarded
+                    } else {
+                        rel_fast
+                    }
+                    WriteUnit(cid, rel, take data, 1000u64)
+                } else {
+                    WriteFrame(cid, take data)
+                }
+                assert(front_writer_order(mut g, cid, take ord))
+                n_bytes
+            }
+            if mode == 0u64 {
+                // 1-item WriteUnit
+                seq += 1u64
+                let sz = 3u64 + (diff_prng_next(mut rng) % 10u64)
+                batch_len0 = queue_item(
+                    mut group,
+                    conn_id,
+                    true,
+                    false,
+                    diff_make_unit_payload(seed, seq, sz),
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                batch_total = batch_len0
+            } else if mode == 1u64 {
+                // 1-item WriteFrame
+                seq += 1u64
+                let sz = 4u64 + (diff_prng_next(mut rng) % 12u64)
+                batch_len0 = queue_item(
+                    mut group,
+                    conn_id,
+                    false,
+                    false,
+                    diff_make_frame_payload(seed, seq, sz),
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                batch_total = batch_len0
+            } else if mode == 2u64 || mode == 3u64 {
+                // 2-item pair (mode 2 = WriteUnit, mode 3 = WriteFrame)
+                let is_u = mode == 2u64
+                seq += 1u64
+                let sz0 = 3u64 + (diff_prng_next(mut rng) % 8u64)
+                let p0 = if is_u {
+                    diff_make_unit_payload(seed, seq, sz0)
+                } else {
+                    diff_make_frame_payload(seed, seq, sz0)
+                }
+                batch_len0 = queue_item(
+                    mut group,
+                    conn_id,
+                    is_u,
+                    false,
+                    take p0,
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                seq += 1u64
+                let sz1 = 3u64 + (diff_prng_next(mut rng) % 8u64)
+                let p1 = if is_u {
+                    diff_make_unit_payload(seed, seq, sz1)
+                } else {
+                    diff_make_frame_payload(seed, seq, sz1)
+                }
+                batch_len1 = queue_item(
+                    mut group,
+                    conn_id,
+                    is_u,
+                    false,
+                    take p1,
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                batch_total = batch_len0 + batch_len1
+            } else if mode == 4u64 || mode == 5u64 {
+                // 3-to-5 item batch (mode 4 = WriteUnit, mode 5 = WriteFrame)
+                let is_u = mode == 4u64
+                let count = 3u64 + (diff_prng_next(mut rng) % 3u64)
+                for j in 0u64 .. count {
+                    seq += 1u64
+                    let sz = 2u64 + (diff_prng_next(mut rng) % 9u64)
+                    let p = if is_u {
+                        diff_make_unit_payload(seed, seq, sz)
+                    } else {
+                        diff_make_frame_payload(seed, seq, sz)
+                    }
+                    let ln = queue_item(
+                        mut group,
+                        conn_id,
+                        is_u,
+                        false,
+                        take p,
+                        mut exp_b1,
+                        mut exp_b2,
+                        mut exp_r1,
+                        mut exp_r2,
+                        mut saw_frame1,
+                        mut saw_frame2,
+                    )
+                    if j == 0u64 {
+                        batch_len0 = ln
+                    } else if j == 1u64 {
+                        batch_len1 = ln
+                    }
+                    batch_total += ln
+                }
+            } else {
+                // Interleaved WriteUnit + guarded WriteUnit + WriteFrame + WriteUnit
+                // exercises kind boundaries AND fast -> slow -> fast transitions.
+                seq += 1u64
+                batch_len0 = queue_item(
+                    mut group,
+                    conn_id,
+                    true,
+                    false,
+                    diff_make_unit_payload(seed, seq, 4u64),
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                seq += 1u64
+                batch_len1 = queue_item(
+                    mut group,
+                    conn_id,
+                    true,
+                    true,
+                    diff_make_unit_payload(seed, seq, 5u64),
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                seq += 1u64
+                let l2 = queue_item(
+                    mut group,
+                    conn_id,
+                    false,
+                    false,
+                    diff_make_frame_payload(seed, seq, 6u64),
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                seq += 1u64
+                let l3 = queue_item(
+                    mut group,
+                    conn_id,
+                    true,
+                    false,
+                    diff_make_unit_payload(seed, seq, 3u64),
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+                batch_total = batch_len0 + batch_len1 + l2 + l3
+            }
+
+            // Inject deterministic partial-write boundaries and zero-byte backpressure.
+            let fault = (step + seed) % 6u64
+            if fault == 0u64 {
+                result.unwrap(channel.send(act_tx, (conn_id, DiffBlockZero)))
+            } else if fault == 1u64 {
+                result.unwrap(channel.send(act_tx, (conn_id, DiffWriteCap(1u64))))
+            } else if fault == 2u64 && batch_len0 > 1u64 {
+                result.unwrap(channel.send(act_tx, (conn_id, DiffWriteCap(batch_len0 - 1u64))))
+            } else if fault == 3u64 && batch_len0 > 0u64 {
+                result.unwrap(channel.send(act_tx, (conn_id, DiffWriteCap(batch_len0))))
+            } else if fault == 4u64 && batch_len0 + 1u64 < batch_total {
+                result.unwrap(channel.send(act_tx, (conn_id, DiffWriteCap(batch_len0 + 1u64))))
+            } else if fault == 5u64 && batch_len0 + batch_len1 + 1u64 < batch_total {
+                result
+                    .unwrap(channel.send(
+                    act_tx,
+                    (conn_id, DiffWriteCap(batch_len0 + batch_len1 + 1u64)),
+                ))
+            }
+
+            // Pump once to enter partial/active state, then queue a follow-up item on slow path
+            // so front_writer_coalesce_active is exercised before draining to idle!
+            if !front_writer_pump(mut group, Some(channel.sender(out))) {
+                return Error("seed \(seed) step \(step): initial pump failed")
+            }
+            if step % 3u64 == 0u64 {
+                seq += 1u64
+                let follow_is_unit = step % 2u64 == 0u64
+                let fp = if follow_is_unit {
+                    diff_make_unit_payload(seed, seq, 4u64)
+                } else {
+                    diff_make_frame_payload(seed, seq, 5u64)
+                }
+                let _ = queue_item(
+                    mut group,
+                    conn_id,
+                    follow_is_unit,
+                    false,
+                    take fp,
+                    mut exp_b1,
+                    mut exp_b2,
+                    mut exp_r1,
+                    mut exp_r2,
+                    mut saw_frame1,
+                    mut saw_frame2,
+                )
+            }
+
+            // Drive writer + wakes + guard probes + backlog until fully drained for this step.
+            let mut spins = 0u64
+            while list.len(group.writers.active_writer_slots) > 0u64
+                || group.writers.blocked_writers > 0u64
+                || list.len(group.writers.write_ready) > group.writers.write_ready_head
+                || deque.len(group.flow.outbound.ring) > 0u64 {
+                spins += 1u64
+                if spins > 512u64 {
+                    return Error("seed \(seed) step \(step): writer stalled")
+                }
+                let mut saw_send = false
+                while let Ok((sock, take piece, failed)) = channel.try_receive(sends_rx) {
+                    saw_send = true
+                    if failed {
+                        return Error(
+                            "seed \(seed) step \(step): unexpected Reset on live socket \(sock)",
+                        )
+                    }
+                    if sock == 1u64 {
+                        list.append(mut got_b1, piece)
+                    } else if sock == 2u64 {
+                        list.append(mut got_b2, piece)
+                    }
+                }
+                if group.writers.blocked_writers > 0u64 {
+                    if !saw_send {
+                        let Ok(
+                            (sock, take piece, failed),
+                        ) = channel.receive_until(sends_rx, until) else {
+                            return Error("seed \(seed) step \(step): timed out waiting for Send")
+                        }
+                        if failed {
+                            return Error(
+                                "seed \(seed) step \(step): unexpected Reset while blocked",
+                            )
+                        }
+                        if sock == 1u64 {
+                            list.append(mut got_b1, piece)
+                        } else if sock == 2u64 {
+                            list.append(mut got_b2, piece)
+                        }
+                    }
+                    diff_wait_wakes(
+                        mut group,
+                        noted,
+                        out,
+                        reports,
+                        mut got_r1,
+                        mut got_r2,
+                        mut probes,
+                        until,
+                    )?
+                }
+                diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+                while let Some(probe_sess) = list.pop(mut probes) {
+                    if !front_writer_guard_reply(
+                        mut group,
+                        probe_sess,
+                        None,
+                        Some(true),
+                        Some(channel.sender(out)),
+                    ) {
+                        return Error("seed \(seed) step \(step): guard reply failed")
+                    }
+                }
+                if !front_writer_pump(mut group, Some(channel.sender(out))) {
+                    return Error("seed \(seed) step \(step): drain pump failed")
+                }
+                diff_drain_reports(mut group, out, reports, mut got_r1, mut got_r2, mut probes)?
+            }
+            if list.len(got_b1) != list.len(exp_b1) || list.len(got_b2) != list.len(exp_b2) {
+                return Error("seed \(seed) step \(step): byte count mismatch after idle")
+            }
+        }
+
+        if got_b1 != exp_b1 || got_b2 != exp_b2 {
+            return Error("seed \(seed): wire output diverged from reference oracle")
+        }
+        if !diff_receipts_equal(got_r1, exp_r1) || !diff_receipts_equal(got_r2, exp_r2) {
+            return Error("seed \(seed): Sent/Written receipts diverged from reference oracle")
+        }
+        if list.len(group.writers.active_writer_slots) != 0u64
+            || group.writers.blocked_writers != 0u64
+            || deque.len(group.flow.outbound.ring) != 0u64
+            || group.flow.outbound.boxed != 0u64 {
+            return Error("seed \(seed): leaked active/blocked/backlog state")
+        }
+        for (cid, saw_frame) in [(1u64, saw_frame1), (2u64, saw_frame2)] {
+            let Some(slot) = front_writer_slot(group, cid) else {
+                return Error("seed \(seed): missing live writer slot \(cid)")
+            }
+            let Some(w) = view group.writers.h1_writers[slot] else {
+                return Error("seed \(seed): empty writer slot \(cid)")
+            }
+            if !front_frame_boundary(w.seen) || w.started != saw_frame {
+                return Error("seed \(seed): writer state invariant broken on conn \(cid)")
+            }
+        }
+        let _ = stop_front_client(mut group, 1u64)
+        let _ = stop_front_client(mut group, 2u64)
+        let _ = task.cancel_join(take net_task)
+    }
+
+    // Synchronous loopback TCP fast-turn check (Ok(Some(n)) on 1-item, 2-item pair, 3+ batch
+    // for both WriteUnit and WriteFrame, plus write_buf reuse).
+    let (take listener0, addr_tcp) = result.unwrap(host.listen(n, std.net.localhost(0u16), 4u16))
+    let mut listener = take listener0
+    let client_sock = result.unwrap(host.connect(n, addr_tcp, until))
+    let (take server_sock, _) = result.unwrap(host.accept(mut listener, until))
+    let (take tcp_read_raw, _tcp_w) = net.split(take client_sock)
+    let (_srv_r, take tcp_write) = net.split(take server_sock)
+    let mut tcp_read = take tcp_read_raw
+    let (tcp_notes, _tcp_noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let tcp_shared = result.unwrap(host.shared_receive(tcp_notes, 0u64))
+    let (tcp_ev, _tcp_ev_rx): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut tcp_group = result
+        .unwrap(new_front_group(
+        tasks,
+        clock,
+        std.http.defaults(),
+        GroupLimits(
+            generation: 1u64,
+            frame: 4096u64,
+            reader_bytes: 4096u64,
+            writer_bytes: 4096u64,
+            scratch: 0u64,
+        ),
+        result.unwrap(std.router.published_index(list.new())),
+        None,
+        Some(take tcp_shared),
+        take tcp_ev,
+    ))
+    let Some(
+        tcp_slot,
+    ) = front_writer_add_stream(mut tcp_group, 1u64, take tcp_write, None, None) else {
+        return Error("tcp fast-turn: add stream failed")
+    }
+    diff_register_conn(mut tcp_group, 1u64, tcp_slot)
+    let (tcp_out, tcp_reports): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(32u64)
+    let mut tcp_expected: Bytes = list.new()
+    let mut tcp_exp_r: List[DiffReceipt] = list.new()
+    let mut tcp_got_r: List[DiffReceipt] = list.new()
+    let tcp_plan = [
+        (true, 1u64),
+        (false, 1u64),
+        (true, 2u64),
+        (false, 2u64),
+        (true, 4u64),
+        (false, 4u64),
+    ]
+    let mut tcp_seq = 0u64
+    for (is_u, cnt) in tcp_plan {
+        for _ in 0u64 .. cnt {
+            tcp_seq += 1u64
+            let p = if is_u {
+                diff_make_unit_payload(99u64, tcp_seq, 6u64)
+            } else {
+                diff_make_frame_payload(99u64, tcp_seq, 7u64)
+            }
+            let ln = list.len(p)
+            list.append(mut tcp_expected, p)
+            list.push(
+                mut tcp_exp_r,
+                DiffReceipt(
+                    is_unit: is_u,
+                    session: 1u64,
+                    offered: if is_u {
+                        0u64
+                    } else {
+                        ln
+                    },
+                ),
+            )
+            let ord: ClientWriteOrder = if is_u {
+                WriteUnit(1u64, rel_fast, take p, 1000u64)
+            } else {
+                WriteFrame(1u64, take p)
+            }
+            assert(front_writer_order(mut tcp_group, 1u64, take ord))
+        }
+        assert(front_writer_pump(mut tcp_group, Some(channel.sender(tcp_out))))
+    }
+    let mut tcp_got: Bytes = list.with_capacity(list.len(tcp_expected))
+    if !read_exact(mut tcp_read, mut tcp_got, list.len(tcp_expected), until)
+        || tcp_got != tcp_expected {
+        return Error("tcp fast-turn: wire output mismatch")
+    }
+    while let Ok(take ev) = channel.try_receive(tcp_reports) {
+        match take ev {
+            Sent(
+                1u64,
+            ) => list.push(mut tcp_got_r, DiffReceipt(is_unit: true, session: 1u64, offered: 0u64)),
+            Written(
+                1u64,
+                n,
+            ) => list.push(mut tcp_got_r, DiffReceipt(is_unit: false, session: 1u64, offered: n)),
+            _ => return Error("tcp fast-turn: unexpected receipt"),
+        }
+    }
+    if !diff_receipts_equal(tcp_got_r, tcp_exp_r)
+        || list.len(tcp_group.writers.active_writer_slots) != 0u64 {
+        return Error("tcp fast-turn: receipt or active-slot mismatch")
+    }
+    let _ = stop_front_client(mut tcp_group, 1u64)
+    let _ = take listener
+    Ok(())
+}
+
+@test
+fn front_backlog_boxed_and_purge_law() -> Result[(), String] {
+    let mut b = front_backlog(2u64)
+    let mk_open = fn(s: u64) -> FrontIn {
+        Open(front_box(FrontOpen(
+            session: s,
+            peer: Local,
+            method: b"GET",
+            uri: b"/hirsel",
+            route_key: Some(0u64),
+            accepted_ns: 0u64,
+            trace: None,
+            caller: None,
+            credential: list.new(),
+            early: list.new(),
+        )))
+    }
+    let hold_req = store.ReaderHoldRequest(
+        scope: store.ReaderHoldScope(
+            store: store.StoreId(hi: 1u64, lo: 2u64),
+            claim: store.Claim(epoch: 1u64, holder: store.HolderId(hi: 3u64, lo: 4u64)),
+            checkpoint: store.CheckpointTuple(seq: 1u64, epoch: 1u64, digest: 1u64),
+        ),
+        captures: list.new(),
+    )
+    let mk_hold = fn() -> FrontIn {
+        ReaderHoldFrom(front_box(FrontReaderHold(
+            caller: PlaceCaller(key: b"k", role: ReaderRoute, registration: 1u64),
+            request: clone(hold_req),
+        )))
+    }
+    assert(front_backlog_push(mut b, mk_open(1u64), false))
+    assert(front_backlog_push(mut b, mk_hold(), false))
+    assert(b.boxed == 2u64 && b.boxed == b.boxed_max)
+    // At boxed_max: ReaderHoldFrom drops cleanly (true), Open refuses (false).
+    assert(front_backlog_push(mut b, mk_hold(), false))
+    assert(!front_backlog_push(mut b, mk_open(2u64), false))
+    assert(b.boxed == 2u64 && deque.len(b.ring) == 2u64)
+    assert(front_backlog_push(mut b, Chunk([(1u64, 2u64)], b"hi"), false))
+    let mut owed: Option[u32] = Some(int.wrapping_add(b.first, 2u32))
+    assert(front_backlog_join(mut b, mut owed, 1u64, b"!") == Some(true))
+    let Some(Open(take o1)) = front_backlog_pop(mut b) else {
+        return Error("expected Open(1) first")
+    }
+    assert(unbox_front(take o1).session == 1u64 && b.boxed == 1u64)
+    let Some(ReaderHoldFrom(take h1)) = front_backlog_pop(mut b) else {
+        return Error("expected ReaderHoldFrom second")
+    }
+    assert(unbox_front(take h1).caller.registration == 1u64 && b.boxed == 0u64)
+    let Some(Chunk(spans, data)) = front_backlog_pop(mut b) else {
+        return Error("expected joined Chunk third")
+    }
+    assert(spans == [(1u64, 3u64)] && data == b"hi!")
+    assert(option.is_none(front_backlog_pop(mut b)) && b.boxed == 0u64)
+    Ok(())
+}

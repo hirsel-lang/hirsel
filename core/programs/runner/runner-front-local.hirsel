@@ -1,0 +1,421 @@
+type FrontLocalOpening {
+    pending: PendingFrontDial,
+    cfg: std.wsock.Config,
+    session: u64,
+    credit: u64,
+}
+
+type FrontLocalDial =
+    LocalOpening(Box[FrontLocalOpening])
+    | LocalUpgraded(u64, Inbox[Bytes], Bytes, u64, bool)
+
+type WriteLegDialJob: send {
+    conn_id: u64,
+    session: u64,
+    credential: Bytes,
+    routing: FrontRouting,
+    back: core.Client[Bytes],
+    clock: Clock,
+    until: Until,
+    events: Sender[FrontEvent],
+}
+
+fn front_local_dial_start(
+    mut group: FrontGroup,
+    id: u64,
+    take incoming_dial: std.wsock.Dial,
+    take socket_cfg: std.wsock.Config,
+    take peer: FrontPeer,
+    take caller: Option[PlaceCaller],
+    accepted: u64,
+    out: Option[Sender[FrontIn]],
+) -> bool {
+    let mut dial = take incoming_dial
+    let credential = replace(mut dial.credential, list.new())
+    let Some(
+        take opening,
+    ) = dial_front_head(group.index, accepted, take peer, take caller, take credential) else {
+        let _ = std.wsock.try_refuse(take dial, 503u16)
+        return true
+    }
+    let (Some(place), true) = (view out, front_announce_room(group)) else {
+        let _ = std.wsock.try_refuse(take dial, 503u16)
+        return true
+    }
+    if group.table.last_session >= FRONT_ID_MAX {
+        let _ = std.wsock.try_refuse(take dial, 503u16)
+        return false
+    }
+    let output = conn.client(dial.back)
+    let held = match PendingFrontDial(dial: Some(take dial)) {
+        Ok(take pending) => take pending,
+        Error((_, Some(take refused))) => {
+            let _ = std.wsock.try_refuse(take refused, 503u16)
+            return true
+        },
+        Error(_) => return false,
+    }
+    group.table.last_session += 1u64
+    let session = group.table.last_session
+    let slot = front_writer_add_local(mut group, id, take output)
+    map.insert(
+        mut group.clients.connections,
+        id,
+        FrontConnection(
+            session: Some(session),
+            outstanding: 0u64,
+            writer_slot: AtWriterSlot(int.truncate(slot)),
+            owed_chunk: None,
+            relay: None,
+        ),
+    )
+    map.insert(mut group.table.sessions, session, id)
+    map.insert(
+        mut group.clients.local_dials,
+        id,
+        LocalOpening(box
+            .new(FrontLocalOpening(
+            pending: take held,
+            cfg: take socket_cfg,
+            session,
+            credit: 0u64,
+        ))),
+    )
+    send_front_input(mut group, place, announce_front(take opening, session))
+}
+
+fn front_local_drain_upgraded(
+    mut group: FrontGroup,
+    id: u64,
+    session: u64,
+    take inbox: Inbox[Bytes],
+    take buf: Bytes,
+    credit0: u64,
+    watched0: bool,
+    out: Sender[FrontIn],
+) -> bool waits {
+    let mut buffered = take buf
+    let mut credit = credit0
+    let mut watched = watched0
+    while credit > 0u64 && list.len(buffered) > 0u64 {
+        let count = order.min(credit, list.len(buffered))
+        let part: Bytes = clone(list.slice(buffered, 0u64, count))
+        list.drop_prefix(mut buffered, count)
+        if list.len(buffered) == 0u64 {
+            buffered = list.new()
+        }
+        credit -= count
+        if !forward_front_part(mut group, session, take part, out) {
+            map.insert(
+                mut group.clients.local_dials,
+                id,
+                LocalUpgraded(session, take inbox, take buffered, credit, watched),
+            )
+            return false
+        }
+    }
+    if credit > 0u64 && list.len(buffered) == 0u64 && !watched {
+        let armed = match group.input.shared {
+            Some(mut shared) => match host.shared_watch(mut shared, inbox, session) {
+                Ok(()) => true,
+                Error(_) => false,
+            },
+            None => false,
+        }
+        if !armed {
+            return finish_front_client(mut group, id, out)
+        }
+        watched = true
+    }
+    map.insert(
+        mut group.clients.local_dials,
+        id,
+        LocalUpgraded(session, take inbox, take buffered, credit, watched),
+    )
+    true
+}
+
+fn front_local_dial_credit(
+    mut group: FrontGroup,
+    id: u64,
+    session: u64,
+    grant: u64,
+    out: Sender[FrontIn],
+) -> bool waits {
+    let Some(take held) = map.remove(mut group.clients.local_dials, id) else {
+        return true
+    }
+    match take held {
+        LocalOpening(take open_box) => {
+            let mut op = box.unbox(take open_box)
+            if op.session == session {
+                op.credit = int.saturating_add(op.credit, grant)
+            }
+            map.insert(mut group.clients.local_dials, id, LocalOpening(box.new(take op)))
+            true
+        },
+        LocalUpgraded(s, take inbox, take buf, credit0, watched0) if s == session => {
+            front_local_drain_upgraded(
+                mut group,
+                id,
+                s,
+                take inbox,
+                take buf,
+                int.saturating_add(credit0, grant),
+                watched0,
+                out,
+            )
+        },
+        take other => {
+            map.insert(mut group.clients.local_dials, id, take other)
+            true
+        },
+    }
+}
+
+fn front_local_dial_accept(
+    mut group: FrontGroup,
+    id: u64,
+    session: u64,
+    framed: bool,
+    out: Sender[FrontIn],
+) -> bool waits {
+    let Some(take held) = map.remove(mut group.clients.local_dials, id) else {
+        return true
+    }
+    let LocalOpening(take open_box) = take held else {
+        return finish_front_client(mut group, id, out)
+    }
+    let FrontLocalOpening(
+        pending: take pending0,
+        cfg: take cfg,
+        session: s,
+        credit,
+    ) = box.unbox(take open_box)
+    if s != session {
+        return finish_front_client(mut group, id, out)
+    }
+    let mut pending = take pending0
+    let Ok((take client, take inbox)) = std.wsock.local_conn(cfg) else {
+        return finish_front_client(mut group, id, out)
+    }
+    let Some(std.wsock.Dial(accept: take reply, ..)) = replace(mut pending.dial, None) else {
+        return finish_front_client(mut group, id, out)
+    }
+    if let Error(_) = conn.try_send(reply, std.wsock.Accepted(code: 101u16, to: take client)) {
+        return finish_front_client(mut group, id, out)
+    }
+    if framed {
+        return front_local_handed(mut group, session, take inbox, out)
+    }
+    front_local_drain_upgraded(mut group, id, session, take inbox, list.new(), credit, false, out)
+}
+
+fn front_local_upgraded_ready(
+    mut group: FrontGroup,
+    session: u64,
+    out: Sender[FrontIn],
+) -> bool waits {
+    let Some(id) = front_connection_of(group, session) else {
+        return true
+    }
+    let Some(take held) = map.remove(mut group.clients.local_dials, id) else {
+        return true
+    }
+    let (s, take inbox, take buf, credit0) = match take held {
+        LocalUpgraded(s, take inbox, take buf, credit0, _) => (s, take inbox, take buf, credit0),
+        take other => {
+            map.insert(mut group.clients.local_dials, id, take other)
+            return true
+        },
+    }
+    let mut buffered = take buf
+    match conn.try_receive(inbox) {
+        Ok(take part) if list.len(part) > 0u64 => {
+            list.append(mut buffered, part)
+        },
+        Ok(_) => return finish_front_client(mut group, id, out),
+        Error(Closed) => return finish_front_client(mut group, id, out),
+        Error(Capacity(_)) => return finish_front_client(mut group, id, out),
+        Error(Empty) => {},
+    }
+    front_local_drain_upgraded(mut group, id, s, take inbox, take buffered, credit0, false, out)
+}
+
+fn front_local_dial_remove(mut group: FrontGroup, id: u64) {
+    if let Some(take held) = map.remove(mut group.clients.local_dials, id) {
+        if let LocalUpgraded(session, take inbox, _, _, watched) = take held {
+            if watched {
+                if let Some(mut shared) = group.input.shared {
+                    let _ = host.shared_forget(mut shared, session)
+                }
+            }
+            drop(take inbox)
+        }
+    }
+}
+
+fn write_leg_dial_task(take job: WriteLegDialJob) waits {
+    let WriteLegDialJob(
+        conn_id,
+        session,
+        credential: take credential,
+        routing: take routing,
+        back: take back,
+        clock,
+        until,
+        events: take events,
+    ) = take job
+    let received = 1u64 + list.len(credential)
+    let named: Bytes = match view routing.key {
+        Some(k) => clone(k),
+        None => {
+            let _ = channel.send(events, WriteLegReady(conn_id, session, received, None))
+            return
+        },
+    }
+    let origin = routing.origin
+    let (_, take answer) = resolve_front_place(Some(take routing), take named, Some(origin), until)
+    let PlaceLive(take port, take caller) = take answer else {
+        let _ = channel.send(events, WriteLegReady(conn_id, session, received, None))
+        return
+    }
+    let made: Result[
+        (core.Client[std.wsock.Accepted], Inbox[std.wsock.Accepted]),
+        Capacity,
+    ] = conn.new(1u64, bytes 0u64)
+    let Ok((take accept, take answers)) = take made else {
+        let _ = channel.send(events, WriteLegReady(conn_id, session, received, None))
+        return
+    }
+    let dial = std.wsock.Dial(back: take back, accept: take accept, credential: take credential)
+    let cfg = std.wsock.defaults(std.http_origin.native_origin())
+    if let Error(
+        _,
+    ) = channel.try_send(
+        port,
+        HandedClient(
+            box.new(LocalClient(take dial, take cfg, Local, take caller)),
+            host.mono_ns(clock),
+        ),
+    ) {
+        let _ = channel.send(events, WriteLegReady(conn_id, session, received, None))
+        return
+    }
+    let Ok(
+        std.wsock.Accepted(code: 101u16, to: take to),
+    ) = conn.receive_until(answers, until) else {
+        let _ = channel.send(events, WriteLegReady(conn_id, session, received, None))
+        return
+    }
+    let _ = channel.send(events, WriteLegReady(conn_id, session, received, Some(take to)))
+}
+
+fn front_write_leg_credential(
+    mut group: FrontGroup,
+    id: u64,
+    session: u64,
+    take credential: Bytes,
+    out: Sender[FrontIn],
+) -> bool waits {
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
+    let Some(take held) = front_writer_take_slot(mut group, slot) else {
+        return true
+    }
+    let mut w = take held
+    let mut state = match replace(mut w.sink, SharedStreamWrite(false)) {
+        WriteLegPending(take boxed) => box.unbox(take boxed),
+        take other => {
+            w.sink = take other
+            group.writers.h1_writers[slot] = Some(take w)
+            return finish_front_client(mut group, id, out)
+        },
+    }
+    let Some(take routing) = replace(mut state.routing, None) else {
+        w.sink = WriteLegPending(box.new(take state))
+        group.writers.h1_writers[slot] = Some(take w)
+        return finish_front_client(mut group, id, out)
+    }
+    let Some(take back) = replace(mut state.back, None) else {
+        w.sink = WriteLegPending(box.new(take state))
+        group.writers.h1_writers[slot] = Some(take w)
+        return finish_front_client(mut group, id, out)
+    }
+    let job = WriteLegDialJob(
+        conn_id: id,
+        session,
+        credential: take credential,
+        routing: take routing,
+        back: take back,
+        clock: group.clock,
+        until: At(group.clock, state.deadline),
+        events: channel.sender(group.events),
+    )
+    match task.try_spawn(group.tasks, bytes 65536u64, take job, write_leg_dial_task) {
+        Ok(take resolver) => {
+            state.resolver = Some(take resolver)
+            w.sink = WriteLegPending(box.new(take state))
+            group.writers.h1_writers[slot] = Some(take w)
+            true
+        },
+        Error(_) => {
+            w.sink = WriteLegPending(box.new(take state))
+            group.writers.h1_writers[slot] = Some(take w)
+            finish_front_client(mut group, id, out)
+        },
+    }
+}
+
+fn front_write_leg_ready(
+    mut group: FrontGroup,
+    id: u64,
+    session: u64,
+    received: u64,
+    take to_opt: Option[core.Client[Bytes]],
+    out: Sender[FrontIn],
+) -> bool waits {
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
+    let Some(take held) = front_writer_take_slot(mut group, slot) else {
+        return true
+    }
+    let mut w = take held
+    let WriteLegState(
+        resolver: take resolver,
+        ..,
+    ) = match replace(mut w.sink, SharedStreamWrite(false)) {
+        WriteLegPending(take boxed) => box.unbox(take boxed),
+        take other => {
+            w.sink = take other
+            group.writers.h1_writers[slot] = Some(take w)
+            return true
+        },
+    }
+    if let Some(take running) = take resolver {
+        let _ = task.join(take running)
+    }
+    let Some(take to) = take to_opt else {
+        w.sink = SharedStreamWrite(false)
+        front_writer_clear_pending(mut group, mut w)
+        front_writer_mark_idle(mut group, mut w)
+        front_writer_free_slot(mut group, slot)
+        let _ = map.update(
+            mut group.clients.connections,
+            id,
+            scoped fn(mut client: FrontConnection) {
+                client.writer_slot = NoWriterSlot
+            },
+        )
+        return finish_front_client(mut group, id, out)
+    }
+    w.sink = LocalClientWrite(take to)
+    front_writer_maybe_idle(mut group, mut w)
+    if option.is_some(w.active) || w.pending_head != NoWriteNode {
+        front_writer_enqueue(mut group, mut w)
+    }
+    group.writers.h1_writers[slot] = Some(take w)
+    front_send(mut group, out, Written(session, received))
+}

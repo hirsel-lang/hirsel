@@ -151,19 +151,54 @@ type FrontCause: codec + send =
 // under its key (RUNNER-SPEC §16.5). GuardProbe and GuardReply carry one
 // outstanding release check per writer outside the session's Call credit. Open carries the
 // request's first bytes, up to FRONT_EARLY_BYTES, ahead of any credit.
+type FrontOpen: codec + send {
+    session: u64,
+    peer: FrontPeer,
+    method: Bytes,
+    uri: Bytes,
+    route_key: Option[u64],
+    accepted_ns: u64,
+    trace: Option[std.telemetry.Context],
+    caller: Option[PlaceCaller],
+    credential: Bytes,
+    early: Bytes,
+}
+
+type FrontReaderHold: codec + send {
+    caller: PlaceCaller,
+    request: store.ReaderHoldRequest,
+}
+
+type FrontHeap[
+    T: codec + send,
+]: codec + send via List[T] (to: front_heap_view, from: front_heap_from) {
+    items: List[T],
+}
+
+fn front_heap_view[T: codec + send](x: FrontHeap[T]) -> View[List[T]] in x noalloc {
+    view x.items
+}
+
+fn front_heap_from[T: codec + send](take items: List[T]) -> Result[FrontHeap[T], ()] {
+    if list.len(items) != 1u64 {
+        return Error(())
+    }
+    Ok(FrontHeap(items: take items))
+}
+
+fn front_box[T: codec + send](take value: T) -> FrontHeap[T] {
+    let mut items: List[T] = list.with_capacity(1u64)
+    list.push(mut items, take value)
+    FrontHeap(items: take items)
+}
+
+fn unbox_front[T: codec + send](take boxed: FrontHeap[T]) -> T noalloc {
+    let FrontHeap(items: mut items) = take boxed
+    option.unwrap(list.pop(mut items))
+}
+
 type FrontIn: codec + send =
-    Open(
-        session: u64,
-        peer: FrontPeer,
-        method: Bytes,
-        uri: Bytes,
-        route_key: Option[u64],
-        accepted_ns: u64,
-        trace: Option[std.telemetry.Context],
-        caller: Option[PlaceCaller],
-        credential: Bytes,
-        early: Bytes,
-    )
+    Open(FrontHeap[FrontOpen])
     | Chunk(List[(u64, u64)], Bytes)
     | Messages(List[(u64, u64)], Bytes)
     | Control(u64, u8, Bytes)
@@ -177,7 +212,7 @@ type FrontIn: codec + send =
     | Gone(u64)
     | GuardProbe(u64)
     | WriteLegOpened(u64, Option[u64])
-    | ReaderHoldFrom(PlaceCaller, store.ReaderHoldRequest)
+    | ReaderHoldFrom(FrontHeap[FrontReaderHold])
 
 type FrontRelease: codec + send {
     auth_end: Option[u64],
@@ -502,18 +537,19 @@ fn receive_front(take job: FrontReceiver) waits {
             break
         }
         match take message {
-            Open(
-                session: id,
-                peer: remote,
-                method: take method,
-                uri: take uri,
-                route_key,
-                accepted_ns: at,
-                caller: take caller,
-                credential: take offered,
-                early: take early,
-                ..,
-            ) => {
+            Open(take open_box) => {
+                let FrontOpen(
+                    session: id,
+                    peer: remote,
+                    method: take method,
+                    uri: take uri,
+                    route_key,
+                    accepted_ns: at,
+                    caller: take caller,
+                    credential: take offered,
+                    early: take early,
+                    ..,
+                ) = unbox_front(take open_box)
                 // The service never saw this leg, so the Front closes it and keeps the rest.
                 if !deliver_front_frame(mut service_input, raw_frame) {
                     if !queue_front_output(responses, Close(id, 0u16)) {
@@ -630,10 +666,10 @@ fn receive_front(take job: FrontReceiver) waits {
                     let _ = channel.try_send(tail, Observe)
                 }
             },
-            ReaderHoldFrom(take caller, take request) => {
+            ReaderHoldFrom(take hold) => {
                 if let Some(to) = front_admissions(incoming) {
                     // try_send-drop-ok: a reader hold is a datagram; tail_release re-sends the full hold set every release
-                    let _ = channel.try_send(to, Traffic(ReaderHoldFrom(take caller, take request)))
+                    let _ = channel.try_send(to, Traffic(ReaderHoldFrom(take hold)))
                 }
             },
             GuardProbe(id) => {
@@ -1575,7 +1611,14 @@ fn serve_front(take job: FrontService) waits {
                             let _ = front_net_reply(mut port, take dial, Failed(Refused))
                         }
                     },
-                    Open(session: id, peer: remote, route_key: key, early: take early, ..) => {
+                    Open(take open_box) => {
+                        let FrontOpen(
+                            session: id,
+                            peer: remote,
+                            route_key: key,
+                            early: take early,
+                            ..,
+                        ) = unbox_front(take open_box)
                         if option.is_some(opening)
                             || list.len(early) > FRONT_EARLY_BYTES
                             || id <= sessions.last
