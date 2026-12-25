@@ -24,9 +24,7 @@ and eight native-endian state words. Span validity and bounds are the
 caller's responsibility. Byte comparison returns lexicographic order and
 must never be used for authenticators.
 
-The checked package uses the toolchain streaming hash and HMAC APIs. The
-Argon2id kernel takes caller-admitted scratch memory rounded down to a
-multiple of four blocks per lane and wipes it after deriving the tag.
+The checked package uses the toolchain streaming hash and HMAC APIs.
 SCRAM takes a prepared password. The driver owns password preparation,
 secret storage, admission and erasure. Each packet sender and replay window
 belongs to one traffic key. Never copy or rewind a live sender. The AEAD
