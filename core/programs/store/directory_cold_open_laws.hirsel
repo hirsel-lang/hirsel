@@ -1501,14 +1501,22 @@ fn cold_open_traced_mount(
     (take fresh, take worker, take recv)
 }
 
-// The size of every journal segment an open has to replay, by inode.
-fn cold_open_journal(dir: Dir, first: u64) -> Result[Map[u64, u64], Error] waits {
-    let mut segments: Map[u64, u64] = map.new()
+// END excludes the durable zero window beyond the last frame (§3.3a).
+fn cold_open_journal(
+    dir: Dir,
+    id: StoreId,
+    first: u64,
+) -> Result[Map[u64, (u64, u64)], Error] waits {
+    let mut segments: Map[u64, (u64, u64)] = map.new()
     let mut seq = first
     loop forever {
         match host.stat(dir, manifest.journal_path(seq, "")?) {
             Ok(file) => {
-                map.insert(mut segments, file.inode, file.size)
+                let Some(end) = journal.disk_end(dir, id, seq)? else {
+                    return Error(Missing("crash-tail journal END"))
+                }
+                assert(end >= 72 && end <= file.size)
+                map.insert(mut segments, file.inode, (end, file.size))
             },
             Error(NotFound) => return Ok(take segments),
             Error(e) => return Error(Io(e)),
@@ -1521,19 +1529,28 @@ fn cold_open_journal(dir: Dir, first: u64) -> Result[Map[u64, u64], Error] waits
 // one and a half journals separates the two on any machine at any load.
 fn cold_open_check_single_pass(
     take trace: Receiver[List[std.sim.fs.IoEvent]],
-    segments: Map[u64, u64],
+    segments: Map[u64, (u64, u64)],
 ) -> Result[(), Error] waits {
     let mut journal_bytes = 0u64
-    for (_, size) in segments {
-        journal_bytes += size
+    let mut file_bytes = 0u64
+    for (_, (end, size)) in segments {
+        journal_bytes += end
+        file_bytes += size
     }
     let mut read_bytes = 0u64
+    let mut physical = 0u64
     for event in result.unwrap(channel.receive(trace)) {
         match event {
-            FileRead(node, _, bytes_read) if map.contains(segments, node) => {
-                read_bytes += bytes_read
+            FileRead(node, at, bytes_read) => {
+                if let Some((end, _)) = map.get(segments, node) {
+                    physical += bytes_read
+                    read_bytes += order.min(bytes_read, int.saturating_sub(end, at))
+                }
             },
             DirectorySynced(0, _) => {
+                if physical > file_bytes + file_bytes / 2 {
+                    fail("open read \(physical) bytes from \(file_bytes) bytes of journal files")
+                }
                 if read_bytes < journal_bytes || read_bytes > journal_bytes + journal_bytes / 2 {
                     fail("open read \(read_bytes) bytes to replay a \(journal_bytes) byte journal")
                 }
@@ -1563,7 +1580,7 @@ fn directory_crash_tail_replay_single_pass_and_equivalence(
     options.resident_limit = 67108864
     let mut db = open_funded(tasks, dir, c, r, options)?
     let rows = cold_open_fixture(mut db, 512)?
-    let (_, cp_record) = read_page_manifest_file(dir)?
+    let (owner, cp_record) = read_page_manifest_file(dir)?
     let cp_first_live = cp_record.first_live
     let commits = 2048u64
     for step in 0u64 .. commits {
@@ -1610,7 +1627,7 @@ fn directory_crash_tail_replay_single_pass_and_equivalence(
         trace,
     ) = cold_open_traced_mount(tasks, c, sim_disk_unmount(take root, take server))
     let directory = host.open_dir(fresh, "store") ?=> Io
-    let segments = cold_open_journal(directory, cp_first_live)?
+    let segments = cold_open_journal(directory, owner, cp_first_live)?
     options.create = false
     let mut reopened = open_funded(tasks, directory, c, r, options)?
     // A barrier on the mount root marks the end of the open.
@@ -1660,7 +1677,7 @@ fn directory_crash_tail_replay_single_pass_and_equivalence(
     zopts.resident_limit = 67108864
     let mut zdb = open_funded(tasks, zdir, c, r, zopts)?
     let zrows = cold_open_fixture(mut zdb, 128)?
-    let (_, zrecord) = read_page_manifest_file(zdir)?
+    let (zowner, zrecord) = read_page_manifest_file(zdir)?
     let zcommits = 512u64
     for step in 0u64 .. zcommits {
         let written = run(
@@ -1697,7 +1714,7 @@ fn directory_crash_tail_replay_single_pass_and_equivalence(
         ztrace,
     ) = cold_open_traced_mount(tasks, c, sim_disk_unmount(take zroot, take zserver))
     let zdirectory = host.open_dir(zfresh, "store") ?=> Io
-    let zsegments = cold_open_journal(zdirectory, zrecord.first_live)?
+    let zsegments = cold_open_journal(zdirectory, zowner, zrecord.first_live)?
     zopts.create = false
     let mut zreopened = open_funded(tasks, zdirectory, c, r, zopts)?
     host.sync_dir(zfresh) ?=> Io
