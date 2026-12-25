@@ -1,7 +1,6 @@
 // The import of a task recording and every typed profiler query, on one hand-built capture.
 
-@test
-fn task_recording_import_and_all_14_queries_match_rust_oracle(tasks: Tasks) waits {
+fn mixed_recording(tasks: Tasks) -> prof_import.ProfileBuilder waits {
     // Build a real recording with out-of-order timestamps across workers,
     // tasks, causal edges, stage intervals (with censored request), counters, unit_time,
     // and a gap. Memory is the capture
@@ -179,29 +178,16 @@ fn task_recording_import_and_all_14_queries_match_rust_oracle(tasks: Tasks) wait
     hprof_format.meta_set(mut b.hprof.meta, "mem_stacks_truncated", "0", true)
     hprof_format.meta_set(mut b.hprof.meta, "mem_unwind_failed", "0", true)
     hprof_format.meta_set(mut b.hprof.meta, "metric_version", "1", true)
-    let Ok(
-        p,
-    ) = prof_import.finalize(
-        take b,
-        prof_import.RunMetaInput(
-            capture_mode: "run",
-            target: "x86_64-unknown-linux-gnu",
-            cmdline: "[\"app\"]",
-            build_id: "",
-            image_digest: "",
-            symbol_tier: "full_dwarf",
-            clock: "CLOCK_MONOTONIC",
-            primary_event: "cycles",
-            primary_unit: "cycles",
-            freq_hz: 997,
-            fallback_reason: "",
-            start_ns: 0,
-            duration_ns: 10000,
-            samples_lost: 0,
-        ),
-    ) else {
-        fail("finalize must succeed")
-    }
+    take b
+}
+
+@test
+fn task_recording_import_and_all_14_queries_match_rust_oracle(tasks: Tasks) waits {
+    let p = result.unwrap(prof_import.finalize(mixed_recording(tasks), run_meta(10000)))
+    let c1 = p.callsites[0].id
+    let c2 = p.callsites[1].id
+    let c4 = p.cpu_samples[0].callsite_id
+    let fr_hot = p.callsites[1].frame_id
 
     // Verify inclusive-once-per-function rule on recursive `hot`:
     // hot appeared TWICE on the stack, so inclusive_total must still be 50 (not 100) and self_total 0.
@@ -550,6 +536,164 @@ fn task_recording_import_and_all_14_queries_match_rust_oracle(tasks: Tasks) wait
                 None => false,
             },
     )
+}
+
+fn ranked_recording(tasks: Tasks) -> hprof_format.Hprof waits {
+    let mut b = mixed_recording(tasks)
+    let mapping = result
+        .unwrap(prof_import.add_mapping(mut b, 0x1000, 0x2000, 0, "/app", None, None, 0))
+    let sample = clone(b.hprof.cpu_samples[0])
+    let leaf = b.hprof.callsites[sample.callsite_id - 1].frame_id - 1
+    b.hprof.frames[leaf].mapping_id = Some(mapping)
+    b.hprof.frames[leaf].rel_pc = Some(0x40)
+    b.hprof.code.arch = "x86_64"
+    list.push(mut b.hprof.code.bases, hprof_format.CodeBase(mapping_id: mapping, address: 0x400000))
+    let mut miss = clone(b.hprof.codegen_remarks[0])
+    miss.line = 31
+    miss.outcome = "missed"
+    miss.details = "{\"scope\":\"static\",\"emitted\":[4194368,4194372]}"
+    list.push(mut b.hprof.codegen_remarks, take miss)
+    for i in 1u64 .. 40 {
+        let mut next = clone(sample)
+        next.id = i + 1
+        next.ts_ns += i
+        if i >= 30 {
+            next.callsite_id = b.hprof.callsites[1].id
+        }
+        list.push(mut b.hprof.cpu_samples, take next)
+    }
+    result.unwrap(prof_import.finalize(take b, run_meta(10000)))
+}
+
+fn compare_saved_queries(d: Dir, raw: Bytes, measured: bool) waits {
+    let p = result.unwrap(hprof_format.decode(raw))
+    result.unwrap(std.file.write(d, "mixed", raw))
+    let quality = quality_json_for_accounting(p)
+    assert(has_sub(quality, "\"loss_ledger_total\":") && has_sub(quality, "unverified_source"))
+    let lost = if measured {
+        "0"
+    } else {
+        "null"
+    }
+    assert(has_sub(quality, "\"samples_lost\":\(lost)"))
+    for sub in [
+        "top",
+        "tail",
+        "stages",
+        "units",
+        "losses",
+        "peak-mem",
+        "callers",
+        "callees",
+        "remarks",
+    ] {
+        assert(main.saved_sections(sub, false) != hprof_format.MASK_ALL)
+        let mut args: List[String] = ["query", clone(sub), "mixed", "--json"]
+        let target = match sub {
+            "callers" => Some("app/leaf"),
+            "callees" => Some("app/main"),
+            _ => None,
+        }
+        if let Some(t) = target {
+            list.push(mut args, clone(t))
+        }
+        let mut body = std.json.builder()
+        result
+            .unwrap(main.write_query_result(
+            mut body,
+            p,
+            sub,
+            None,
+            "*",
+            20,
+            false,
+            false,
+            5,
+            target,
+            false,
+        ))
+        let expected = "{\"quality\":\(quality),\"result\":\(std.json.finish_builder(take body))}\n"
+        let actual = result.unwrap(main.run_query(d, args))
+        assert(actual == expected, sub)
+        if sub == "top" && measured {
+            assert(
+                has_sub(actual, "\"function\":\"app/leaf\"")
+                    && has_sub(actual, "\"self_total\":1500"),
+            )
+        }
+        if sub == "remarks" {
+            let cost = if measured {
+                "{\"samples\":30,\"period\":1500}"
+            } else {
+                "null"
+            }
+            assert(has_sub(actual, "\"actual_measured_cost\":\(cost)"))
+        }
+    }
+    let top = result
+        .unwrap(main.run_query(
+        d,
+        [
+            "query",
+            "top",
+            "mixed",
+            "--by",
+            "inclusive",
+            "--group",
+            "instance",
+            "--filter",
+            "*hot*",
+            "--limit",
+            "1",
+        ],
+    ))
+    let mut ranked = std.json.builder()
+    prof_query.write_top(
+        mut ranked,
+        result.unwrap(prof_query.query_top(p, None, true, true, "*hot*", 1)),
+    )
+    assert(top == "{\"quality\":\(quality),\"result\":\(std.json.finish_builder(take ranked))}\n")
+    let text = result.unwrap(main.run_query(d, ["query", "stages", "mixed", "--text"]))
+    assert(
+        text == prof_query_joins.stages_text(result.unwrap(prof_query_joins.query_stages(p, 20))),
+    )
+    let selection = prof_export.TimelineSelection(start_ns: None, end_ns: None, limit: 1024)
+    let timeline = result.unwrap(prof_export.timeline(p, selection))
+    assert(result.unwrap(main.run_timeline_cmd(d, ["timeline", "mixed"], false)) == "\(timeline)\n")
+    let snapshot = result
+        .unwrap(hprof_format.decode_sections(raw, main.saved_sections("snapshot", false)))
+    assert(
+        result.unwrap(prof_rolling.saved_snapshot(snapshot, "mixed"))
+            == result.unwrap(prof_rolling.saved_snapshot(p, "mixed")),
+    )
+    let folded = result.unwrap(main.export_file(d, "mixed", ["--format", "folded"]))
+    assert(folded == result.unwrap(prof_export.export_folded(p)))
+    let pprof = result.unwrap(main.export_file(d, "mixed", ["--format", "pprof"]))
+    assert(pprof == result.unwrap(prof_export.export_pprof(p)))
+    let warnings = pprof_warnings(pprof)
+    assert(list.contains(warnings, "unverified_source"))
+    assert(list.contains(warnings, "incomplete_stage_intervals"))
+    let memory = result.unwrap(main.export_file(d, "mixed", ["--format", "folded", "--mem"]))
+    assert(memory == result.unwrap(prof_export.folded_metric(p, true)))
+}
+
+@test
+fn saved_queries_match_full_decode(tasks: Tasks) waits {
+    let mut p = ranked_recording(tasks)
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 1048576)
+    let server = task.spawn(tasks, bytes 4194304, Disk(port: take port, clock: c), serve_disk)
+    compare_saved_queries(d, hprof_format.encode(p), true)
+    p.code = hprof_format.empty_code()
+    hprof_format.meta_set(mut p.meta, "cpu_loss_read.cycles", "unavailable", false)
+    compare_saved_queries(d, hprof_format.encode(p), false)
+    hprof_format.meta_set(mut p.meta, "cpu_enabled", "0", true)
+    p.cpu_samples = []
+    result.unwrap(std.file.write(d, "allocations", hprof_format.encode(p)))
+    let folded = result.unwrap(main.export_file(d, "allocations", ["--format", "folded"]))
+    assert(folded == result.unwrap(prof_export.folded_metric(p, true)) && !list.is_empty(folded))
+    let _ = take d
+    result.unwrap(task.join(take server))
 }
 
 fn near(a: f64, b: f64) -> bool noalloc {
