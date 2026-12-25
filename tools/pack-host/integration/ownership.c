@@ -498,11 +498,6 @@ static void failed_replacement(void) {
     backing(&old, false);
 }
 
-typedef struct { uint8_t kind, status; } Sent;
-extern HirselCoreChannelNew hirsel_core_conn_new(HirselCoreContext *, uint64_t, uint64_t, const void *, uint64_t, uint64_t);
-extern Sent hirsel_core_conn_send(HirselCoreContext *, HirselCoreChannel *, void *, uint64_t, bool);
-extern void hirsel_core_client_drop(HirselCoreContext *, HirselCoreChannel *);
-extern uint8_t hirsel_core_inbox_drop(HirselCoreContext *, HirselCoreChannel *);
 extern uint64_t hirsel_core_secret_share(HirselCoreContext *, uint64_t);
 extern void hirsel_core_secret_drop(HirselCoreContext *, uint64_t);
 static int listeners[2];
@@ -557,7 +552,7 @@ static uint8_t unread(HirselCoreContext *ctx, const HirselCoreProcessConfig *con
     uint64_t item[] = {socket, key};
     HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 16, 0);
     assert(c.sender && c.receiver && !c.status);
-    Sent sent = hirsel_core_conn_send(ctx, c.sender, item, 0, false);
+    HirselCoreConnSend sent = hirsel_core_conn_send(ctx, c.sender, item, 0, false);
     assert(!sent.kind && !sent.status);
     assert(recv(peer, &got, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
     hirsel_core_client_drop(ctx, c.sender);
