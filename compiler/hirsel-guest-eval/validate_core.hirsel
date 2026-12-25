@@ -1,0 +1,1587 @@
+// Runtime HDATA validation (HDATA-VALIDATE-1). The
+// shared `hirsel.ai/source` reader builds the node table under the input,
+// depth and node limits; this module checks it against a compiled witness
+// under the other six, collects issues with their origins, then runs the
+// witness's validator hooks children before parent on the shared executor.
+// Nothing here debits a task: the report carries the logical steps for the
+// runtime to settle once, and each scratch admission goes to the caller's
+// `admit` before the work it pays for. A refused admission stops validation.
+//
+// The walk is the data reader's (`hirsel_data::read`), step for step:
+// - steps = `meter.decode_steps(witness.encoding, input, input_bytes)`, fixed at
+//   admission, plus the validation steps the hooks spent (`validator`);
+// - admissions, in order (the caller, which opens the witness, admits its
+//   scratch first): the node table `128 * (input + 1)`, then as each is
+//   entered a record's `fields * 128 + arguments * 48`, 64 per unknown label
+//   kept for its report, its field children `fields * 96`, a list's, map's,
+//   tuple's or positional payload's `n * 96`, an advice fix's name, a
+//   structural issue's `128 + sum(24 + name)` over its schema path, and, on a valid
+//   document of a hooked schema, `validation_bytes` before the first hook;
+// - depth: the reader's open delimiters, then every value one deeper than its
+//   parent (the root record 1, each group one more); nodes: the reader's
+//   rows, then each record's fields and each collection's items;
+// - decoded bytes: a scalar's width (a string's or byte string's decoded
+//   length), 4 per option or sum case, a map key's decoded length, an omitted
+//   option's 4 and a declared default's width, an advice fix's name, a
+//   structural issue's admission;
+// - comparison bytes: `1 + min(label, name)` per field name tried and per
+//   unknown-label ordering comparison; `1 + key` per map key;
+// - a hook transfer debits one validation step per byte of the hooked
+//   value's canonical image (its width per scalar, 8 plus its length per
+//   string, 8 plus its items per list, 8 plus `8 + key + value` per map
+//   entry, 8 plus its payload per option or sum, its members per record or
+//   tuple), then needs that many bytes inside `validation_bytes`; the hook
+//   then runs under the hook schedule (see `exec`).
+// Cancellation is polled once before the read and before every value.
+
+/// The nine logical limits of one validation.
+pub type Limits: send {
+    input_bytes: u64,
+    depth: u64,
+    nodes: u64,
+    collection: u64,
+    decoded_bytes: u64,
+    comparison_bytes: u64,
+    diagnostics: u64,
+    validation_steps: u64,
+    validation_bytes: u64,
+}
+
+pub type LimitKind: send + key =
+    InputBytes
+    | Depth
+    | Nodes
+    | Collection
+    | DecodedBytes
+    | ComparisonBytes
+    | Diagnostics
+    | ValidationSteps
+    | ValidationBytes
+    | Activations
+
+/// A value the reader refuses as `data.structure`, by its message.
+pub type Wrong: send + key =
+    Constructor
+    | OptionConstructor
+    | RecordConstructor
+    | UnexpectedCase
+    | BareCase
+    | LabelledCase
+    | Arity
+    | Literal
+
+/// `Syntax` carries the reader's refusal code (`source.lex`).
+pub type Code: send + key =
+    Syntax(u8)
+    | WrongRoot
+    | Unlabelled
+    | UnknownField
+    | DuplicateField
+    | MissingField
+    | NotScalar
+    | Structure(Wrong)
+    | MapPair
+    | BadKey
+    | DuplicateKey
+    | Rule
+
+/// What an origin's span covers.
+pub type Role: send + key = Value | Label | MapKey | Omitted | DeclaredDefault
+
+/// One issue and its schema path: the field names from the root to the
+/// occurrence. A duplicate's primary origin is the later occurrence and its
+/// related origin the first, both of `role`.
+pub type Issue: send {
+    code: Code,
+    detail: Option[(String, String)],
+    related_role: Role,
+    path: List[String],
+    role: Role,
+    primary: source.lex.Span,
+    related: Option[source.lex.Span],
+}
+
+/// `Refused`: the caller refused a scratch admission. `Cancelled` is not a
+/// canonical stop.
+pub type Verdict: send + key =
+    Valid
+    | Invalid
+    | Limit(LimitKind)
+    | ValidatorFault(u32)
+    | Witness
+    | Workspace
+    | Refused
+    | Cancelled
+
+/// The verdict, issues in discovery order, whether the issue cap cut them, the
+/// logical steps (`validator` of them spent by hooks), and the validation
+/// workspace still held when the hooks stopped.
+pub type Report: send {
+    verdict: Verdict,
+    issues: List[Issue],
+    truncated: bool,
+    steps: u64,
+    validator: u64,
+    held: u64,
+}
+
+/// The report and, on a valid document, the node table construction reads.
+pub type Checked {
+    report: Report,
+    document: Option[source.hdata.Document],
+}
+
+type Stop = Full | Over(LimitKind) | Halt | Denied
+
+/// Where a member came from: its role and span.
+type Origin {
+    role: Role,
+    span: source.lex.Span,
+}
+
+/// The node is the occurrence in the document's origin tree. The span
+/// includes surrounding groups. A hook's index selects its nominal and plan.
+type Pending {
+    hook: u32,
+    id: source.hdata.NodeId,
+    span: source.lex.Span,
+    image: u64,
+    path: List[String],
+}
+
+type Seen {
+    size: u64,
+}
+
+type State {
+    visited: u64,
+    decoded: u64,
+    comparison: u64,
+    nodes: u64,
+    limits: Limits,
+    issues: List[Issue],
+    path: List[String],
+    pending: List[Pending],
+}
+
+const MAX: u64 = 18446744073709551615
+
+fn hooked(s: source.schema.Schema) -> bool {
+    for n in s.nominals {
+        if n.hook != None {
+            return true
+        }
+    }
+    false
+}
+
+fn report(
+    mut r: State,
+    verdict: Verdict,
+    truncated: bool,
+    steps: u64,
+    validator: u64,
+    held: u64,
+) -> Report {
+    Report(
+        verdict: verdict,
+        issues: replace(mut r.issues, list.new()),
+        truncated: truncated,
+        steps: steps,
+        validator: validator,
+        held: held,
+    )
+}
+
+pub type Mark: send {
+    selector: String,
+    ordinal: Option[u64],
+}
+
+pub type Finding: send {
+    code: String,
+    message: String,
+    primary: Mark,
+    related: Option[Mark],
+}
+
+pub type Findings: send {
+    items: List[Finding],
+    truncated: bool,
+}
+
+pub type HookStop: send + key = Steps | Capacity | Activations | Workspace | Witness | Failed
+
+pub type HookResult: send {
+    outcome: Result[(), HookStop],
+    spent: u64,
+    findings: Findings,
+}
+
+pub type PendingCall: send {
+    hook: u32,
+    id: source.hdata.NodeId,
+    canonical: u64,
+    budget: u64,
+    cap: u64,
+    room: u64,
+}
+
+pub type Session {
+    plan: source.plan.Plan,
+    doc: Option[source.hdata.Document],
+    state: State,
+    decode_steps: u64,
+    steps: meter.Steps,
+    pending: List[Pending],
+    cursor: u64,
+    verdict: Verdict,
+    truncated: bool,
+    done: bool,
+}
+
+pub fn start_session(
+    p: source.plan.Plan,
+    encoding: u64,
+    limits: Limits,
+    text: Bytes,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+) -> Session {
+    let input = list.len(text)
+    let decode_steps = meter.decode_steps(encoding, input, limits.input_bytes)
+    let mut r = State(
+        visited: 0,
+        decoded: limits.decoded_bytes,
+        comparison: limits.comparison_bytes,
+        nodes: limits.nodes,
+        limits: limits,
+        issues: list.new(),
+        path: list.new(),
+        pending: list.new(),
+    )
+    if input > limits.input_bytes {
+        return finished_session(p, None, take r, decode_steps, Limit(InputBytes), false)
+    }
+    if !admit(option.unwrap_or(int.checked_mul(128u64, input + 1), MAX)) {
+        return finished_session(p, None, take r, decode_steps, Refused, false)
+    }
+    if let Error(halt) = poll(mut r, cancel) {
+        let (verdict, truncated) = stopped(r, halt)
+        return finished_session(p, None, take r, decode_steps, verdict, truncated)
+    }
+    let bounds = source.hdata.Limits(
+        bytes: limits.input_bytes,
+        depth: limits.depth,
+        nodes: limits.nodes,
+    )
+    let doc = match source.hdata.read(clone(text), bounds) {
+        Ok(d) => d,
+        Error(refused) => {
+            let (verdict, truncated) = refusal(mut r, refused, admit)
+            return finished_session(p, None, take r, decode_steps, verdict, truncated)
+        },
+    }
+    let walked = document(doc, p.schema, mut r, admit, cancel)
+    let (verdict, truncated) = match walked {
+        Ok(valid) => if valid && list.len(r.issues) == 0 {
+            (Valid, false)
+        } else {
+            (Invalid, false)
+        },
+        Error(halt) => stopped(r, halt),
+    }
+    if verdict != Valid {
+        return finished_session(p, None, take r, decode_steps, verdict, truncated)
+    }
+    if hooked(p.schema) && !admit(limits.validation_bytes) {
+        return finished_session(p, None, take r, decode_steps, Refused, false)
+    }
+    let pending = replace(mut r.pending, list.new())
+    let done = list.len(pending) == 0
+    Session(
+        plan: clone(p),
+        doc: Some(doc),
+        state: take r,
+        decode_steps: decode_steps,
+        steps: meter.steps(limits.validation_steps),
+        pending: take pending,
+        cursor: 0,
+        verdict: Valid,
+        truncated: false,
+        done: done,
+    )
+}
+
+fn finished_session(
+    p: source.plan.Plan,
+    take doc: Option[source.hdata.Document],
+    take r: State,
+    decode_steps: u64,
+    verdict: Verdict,
+    truncated: bool,
+) -> Session {
+    Session(
+        plan: clone(p),
+        doc: take doc,
+        state: take r,
+        decode_steps: decode_steps,
+        steps: meter.steps(0),
+        pending: list.new(),
+        cursor: 0,
+        verdict: verdict,
+        truncated: truncated,
+        done: true,
+    )
+}
+
+pub fn next_pending(
+    mut s: Session,
+    cancel: scoped[view] fn(u64) -> bool,
+    mirror: scoped fn(u64),
+) -> Option[PendingCall] {
+    if s.done {
+        return None
+    }
+    if s.cursor >= list.len(s.pending) {
+        s.verdict = if list.len(s.state.issues) == 0 {
+            Valid
+        } else {
+            Invalid
+        }
+        s.truncated = false
+        s.done = true
+        return None
+    }
+    let p = view s.pending[s.cursor]
+    let room = s.state.limits.diagnostics - list.len(s.state.issues)
+    let budget = meter.left(s.steps)
+    if p.image > budget {
+        let _ = meter.debit(mut s.steps, p.image)
+        mirror(s.steps.spent)
+        s.verdict = Limit(ValidationSteps)
+        s.truncated = false
+        s.done = true
+        return None
+    }
+    if p.image > s.state.limits.validation_bytes {
+        s.verdict = Limit(ValidationBytes)
+        s.truncated = false
+        s.done = true
+        return None
+    }
+    mirror(s.steps.spent + p.image)
+    if cancel(s.steps.spent + p.image) {
+        s.verdict = Cancelled
+        s.truncated = false
+        s.done = true
+        return None
+    }
+    Some(PendingCall(
+        hook: p.hook,
+        id: p.id,
+        canonical: p.image,
+        budget: budget,
+        cap: s.state.limits.validation_bytes,
+        room: room,
+    ))
+}
+
+pub fn apply_hook_result(mut s: Session, run: HookResult, mirror: scoped fn(u64)) {
+    let p = view s.pending[s.cursor]
+    let k: u64 = int.widen(p.hook)
+    let hook = s.plan.hooks[k]
+    let _ = meter.debit(mut s.steps, run.spent)
+    mirror(s.steps.spent)
+    let Some(doc) = view s.doc else {
+        s.verdict = Witness
+        s.done = true
+        return
+    }
+    for finding in run.findings.items {
+        let Some(issue) = resolve(s.plan.schema, doc, p, hook.nominal, finding) else {
+            s.verdict = ValidatorFault(p.hook)
+            s.truncated = false
+            s.done = true
+            return
+        }
+        list.push(mut s.state.issues, take issue)
+    }
+    match run.outcome {
+        Ok(()) => {
+            s.cursor += 1
+        },
+        Error(Steps) => {
+            s.verdict = Limit(ValidationSteps)
+            s.truncated = false
+            s.done = true
+        },
+        Error(Capacity) => {
+            s.verdict = Limit(ValidationBytes)
+            s.truncated = false
+            s.done = true
+        },
+        Error(Activations) => {
+            s.verdict = Limit(Activations)
+            s.truncated = false
+            s.done = true
+        },
+        Error(Workspace) => {
+            s.verdict = Workspace
+            s.truncated = false
+            s.done = true
+        },
+        Error(Witness) => {
+            s.verdict = Witness
+            s.truncated = false
+            s.done = true
+        },
+        Error(Failed) => {
+            if run.findings.truncated {
+                let (v, cut) = stopped(s.state, Full)
+                s.verdict = v
+                s.truncated = cut
+            } else {
+                s.verdict = ValidatorFault(p.hook)
+                s.truncated = false
+            }
+            s.done = true
+        },
+    }
+}
+
+pub fn finish_session(mut s: Session) -> Checked {
+    let steps = option.unwrap_or(int.checked_add(s.decode_steps, s.steps.spent), MAX)
+    let done = report(mut s.state, s.verdict, s.truncated, steps, s.steps.spent, 0)
+    let doc = if s.verdict == Valid {
+        replace(mut s.doc, None)
+    } else {
+        None
+    }
+    Checked(report: done, document: take doc)
+}
+
+pub fn validate_with(
+    p: source.plan.Plan,
+    encoding: u64,
+    limits: Limits,
+    text: Bytes,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+    mirror: scoped fn(u64),
+    run_hook: scoped fn(
+        source.plan.Plan,
+        source.hdata.Document,
+        PendingCall,
+        scoped fn(u64),
+    ) -> HookResult,
+) -> Checked {
+    let mut s = start_session(p, encoding, limits, text, admit, cancel)
+    while let Some(call) = next_pending(mut s, cancel, mirror) {
+        let base = s.steps.spent + call.canonical
+        let res = {
+            let Some(doc) = view s.doc else {
+                s.verdict = Witness
+                s.done = true
+                break
+            }
+            run_hook(
+                s.plan,
+                doc,
+                call,
+                scoped fn(n: u64) {
+                    mirror(base + n)
+                },
+            )
+        }
+        apply_hook_result(mut s, res, mirror)
+    }
+    finish_session(mut s)
+}
+
+/// A reader refusal: a budget it enforces is that limit, anything else is one
+/// syntax issue.
+fn refusal(
+    mut r: State,
+    refused: source.lex.Refusal,
+    admit: scoped fn(u64) -> bool,
+) -> (Verdict, bool) {
+    let code = refused.code
+    if code == source.lex.TOO_LARGE {
+        return (Limit(InputBytes), false)
+    }
+    if code == source.lex.TOO_DEEP {
+        return (Limit(Depth), false)
+    }
+    if code == source.lex.TOO_MANY_NODES {
+        return (Limit(Nodes), false)
+    }
+    match emit(mut r, Syntax(code), Value, refused.span, None, admit) {
+        Ok(()) => (Invalid, false),
+        Error(halt) => stopped(r, halt),
+    }
+}
+
+fn stopped(r: State, stop: Stop) -> (Verdict, bool) {
+    match stop {
+        Full => if r.limits.diagnostics == 0 {
+            (Limit(Diagnostics), true)
+        } else {
+            (Invalid, true)
+        },
+        Over(kind) => (Limit(kind), false),
+        Halt => (Cancelled, false),
+        Denied => (Refused, false),
+    }
+}
+
+fn spend(mut left: u64, n: u64, kind: LimitKind) -> Result[(), Stop] {
+    if n > left {
+        return Error(Over(kind))
+    }
+    left -= n
+    Ok(())
+}
+
+/// An issue's admission: 128 plus `24 + name` per step of its schema path.
+fn issue_price(path: List[String]) -> u64 {
+    let mut n: u64 = 128
+    for name in path {
+        n = option.unwrap_or(int.checked_add(n, 24 + string.byte_len(name)), MAX)
+    }
+    n
+}
+
+fn emit(
+    mut r: State,
+    code: Code,
+    role: Role,
+    primary: source.lex.Span,
+    related: Option[source.lex.Span],
+    admit: scoped fn(u64) -> bool,
+) -> Result[(), Stop] {
+    if list.len(r.issues) >= r.limits.diagnostics {
+        return Error(Full)
+    }
+    let price = issue_price(r.path)
+    spend(mut r.decoded, price, DecodedBytes)?
+    pay(admit, price)?
+    list.push(
+        mut r.issues,
+        Issue(
+            code: code,
+            detail: None,
+            related_role: role,
+            path: clone(r.path),
+            role: role,
+            primary: primary,
+            related: related,
+        ),
+    )
+    Ok(())
+}
+
+fn poll(mut r: State, cancel: scoped[view] fn(u64) -> bool) -> Result[(), Stop] {
+    if cancel(r.visited) {
+        return Error(Halt)
+    }
+    r.visited += 1
+    Ok(())
+}
+
+fn collection(r: State, n: u64) -> Result[(), Stop] {
+    if n > r.limits.collection {
+        return Error(Over(Collection))
+    }
+    Ok(())
+}
+
+/// A collection's `n` children: node budget, then `n * 96` of scratch.
+fn children(mut r: State, n: u64, admit: scoped fn(u64) -> bool) -> Result[(), Stop] {
+    spend(mut r.nodes, n, Nodes)?
+    pay(admit, price(n, 96))
+}
+
+fn pay(admit: scoped fn(u64) -> bool, n: u64) -> Result[(), Stop] {
+    if !admit(n) {
+        return Error(Denied)
+    }
+    Ok(())
+}
+
+fn price(count: u64, each: u64) -> u64 noalloc {
+    option.unwrap_or(int.checked_mul(count, each), MAX)
+}
+
+/// A canonical image size grown by `n`, saturating.
+fn grown(size: u64, n: u64) -> u64 noalloc {
+    option.unwrap_or(int.checked_add(size, n), MAX)
+}
+
+fn kind(doc: source.hdata.Document, id: source.hdata.NodeId) -> u8 {
+    source.hdata.node(doc, id).kind
+}
+
+fn spelled(doc: source.hdata.Document, n: source.hdata.Node, text: String) -> bool {
+    lex_spelled(doc, source.lex.span_of(source.hdata.token(doc, n.token)), text)
+}
+
+fn lex_spelled(doc: source.hdata.Document, s: source.lex.Span, text: String) -> bool {
+    source.lex.spelled(doc.source, s, text)
+}
+
+/// The root `module.Name(...)`.
+fn document(
+    doc: source.hdata.Document,
+    s: source.schema.Schema,
+    mut r: State,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+) -> Result[bool, Stop] {
+    poll(mut r, cancel)?
+    let root = source.hdata.root()
+    let n = source.hdata.node(doc, root)
+    let module = source.lex.span_of(source.hdata.token(doc, n.token))
+    let name = source.lex.span_of(doc.tokens[int.widen::[u32, u64](n.token.index) + 2])
+    let at = source.lex.span(int.widen(module.start), source.lex.end(name))
+    let Named(index) = s.shapes[int.widen::[u32, u64](s.root)] else {
+        fail("validate: root shape")
+    }
+    let nominal = view s.nominals[int.widen::[u32, u64](index)]
+    if !lex_spelled(doc, module, s.module) || !lex_spelled(doc, name, nominal.name) {
+        emit(mut r, WrongRoot, Value, at, None, admit)?
+        return Ok(false)
+    }
+    let Product(fs) = nominal.body else {
+        fail("validate: root record")
+    }
+    let first = record(doc, mut r, root, n.span, clone(fs), 1, None, nominal.hook, admit)?
+    Ok(
+        match walk(doc, s, mut r, take first, admit, cancel)? {
+            Some(_) => true,
+            None => false,
+        },
+    )
+}
+
+/// What a walked value is: a list's items, a map's pairs, positional members
+/// (a tuple, `Some(...)` or a positional case) or labelled members (a record
+/// or a labelled case).
+type Step = Items | Pairs | Positional | Members
+
+/// One trie node of a map's decoded keys and the key that ended there first.
+type Trie {
+    edges: List[(u8, u32)],
+    first: Option[source.lex.Span],
+}
+
+/// A value being walked: its node, written span (groups included) and depth,
+/// its element shape (`Items`, `Pairs`) or member shapes, the next child `k`
+/// of `count`, and what its children have shown so far. `tag` marks an
+/// option or sum case (`wrap`: the option's word is its payload's). A record
+/// keeps its fields, each one's labelled arguments, and the field `g`
+/// awaiting its value; a map its key trie and the current key's length.
+type Frame {
+    step: Step,
+    id: source.hdata.NodeId,
+    span: source.lex.Span,
+    depth: u64,
+    item: u32,
+    shapes: List[u32],
+    k: u32,
+    count: u32,
+    valid: bool,
+    size: u64,
+    tag: Option[u64],
+    hook: Option[u32],
+    fields: List[source.schema.Field],
+    slots: List[List[u32]],
+    g: u64,
+    trie: List[Trie],
+    key: Option[u64],
+}
+
+type Entered = Leaf(Option[Seen]) | Into(Frame)
+
+type Next = Child(at: source.hdata.NodeId, shape: u32, depth: u64) | Done(Option[Seen])
+
+fn frame(
+    step: Step,
+    id: source.hdata.NodeId,
+    span: source.lex.Span,
+    depth: u64,
+    count: u32,
+) -> Frame {
+    Frame(
+        step: step,
+        id: id,
+        span: span,
+        depth: depth,
+        item: 0,
+        shapes: list.new(),
+        k: 0,
+        count: count,
+        valid: true,
+        size: 0,
+        tag: None,
+        hook: None,
+        fields: list.new(),
+        slots: list.new(),
+        g: 0,
+        trie: list.new(),
+        key: None,
+    )
+}
+
+/// Walk a value tree on an explicit work list, so a document's depth costs
+/// workspace and never host stack. Checks, issues, admissions and polls run
+/// in the order of the reader's depth-first walk.
+fn walk(
+    doc: source.hdata.Document,
+    s: source.schema.Schema,
+    mut r: State,
+    take first: Frame,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+) -> Result[Option[Seen], Stop] {
+    let mut frames: List[Frame] = list.new()
+    list.push(mut frames, take first)
+    let mut done: Option[Option[Seen]] = None
+    loop {
+        let Some(top) = list.pop(mut frames) else {
+            fail("validate: empty walk")
+        }
+        let mut w = top
+        let shown = replace(mut done, None)
+        match advance(doc, s, mut r, mut w, take shown, admit)? {
+            Child(at: at, shape: shape, depth: depth) => {
+                list.push(mut frames, take w)
+                match value(doc, s, mut r, at, shape, depth, admit, cancel)? {
+                    Leaf(x) => {
+                        done = Some(take x)
+                    },
+                    Into(inner) => {
+                        list.push(mut frames, take inner)
+                    },
+                }
+            },
+            Done(x) => {
+                if list.len(frames) == 0 {
+                    return Ok(take x)
+                }
+                done = Some(take x)
+            },
+        }
+    }
+}
+
+/// A value the reader refuses: one issue at its span, and no value.
+fn wrong(
+    mut r: State,
+    code: Code,
+    span: source.lex.Span,
+    admit: scoped fn(u64) -> bool,
+) -> Result[Entered, Stop] {
+    emit(mut r, code, Value, span, None, admit)?
+    Ok(Leaf(None))
+}
+
+/// Positional members `shapes` of node `id`: the collection limit, the arity
+/// and the children's admission.
+fn positional(
+    doc: source.hdata.Document,
+    mut r: State,
+    id: source.hdata.NodeId,
+    span: source.lex.Span,
+    depth: u64,
+    take shapes: List[u32],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Option[Frame], Stop] {
+    let n = source.hdata.node(doc, id)
+    let count: u64 = if n.kind == source.hdata.NAME {
+        0
+    } else {
+        int.widen(n.count)
+    }
+    collection(r, count)?
+    if count != list.len(shapes) {
+        emit(mut r, Structure(Arity), Value, n.span, None, admit)?
+        return Ok(None)
+    }
+    children(mut r, count, admit)?
+    let mut f = frame(Positional, id, span, depth, int.narrow(count))
+    f.shapes = take shapes
+    Ok(Some(take f))
+}
+
+/// One value node of `shape` at `depth`: a scalar, a unit or a refusal is
+/// checked here, anything with members is returned to walk.
+fn value(
+    doc: source.hdata.Document,
+    s: source.schema.Schema,
+    mut r: State,
+    at: source.hdata.NodeId,
+    shape: u32,
+    depth: u64,
+    admit: scoped fn(u64) -> bool,
+    cancel: scoped[view] fn(u64) -> bool,
+) -> Result[Entered, Stop] {
+    poll(mut r, cancel)?
+    let span = source.hdata.node(doc, at).span
+    let mut id = at
+    let mut d = depth
+    loop {
+        if d > r.limits.depth {
+            return Error(Over(Depth))
+        }
+        if kind(doc, id) != source.hdata.GROUP {
+            break
+        }
+        id = source.hdata.child(doc, id, 0)
+        d += 1
+    }
+    let n = source.hdata.node(doc, id)
+    match s.shapes[int.widen::[u32, u64](shape)] {
+        Unit => {
+            if n.kind == source.hdata.UNIT {
+                return Ok(Leaf(Some(Seen(size: 0))))
+            }
+        },
+        Leaf(scalar) => {
+            let Some(read) = literal(doc, id, scalar) else {
+                return wrong(mut r, NotScalar, n.span, admit)
+            }
+            let decoded = read.size
+            spend(mut r.decoded, decoded, DecodedBytes)?
+            let size = if scalar == Str || scalar == Octets {
+                grown(8, decoded)
+            } else {
+                decoded
+            }
+            return Ok(Leaf(Some(Seen(size: size))))
+        },
+        TupleOf(t) => {
+            if n.kind == source.hdata.TUPLE {
+                let Some(
+                    f,
+                ) = positional(
+                    doc,
+                    mut r,
+                    id,
+                    span,
+                    d,
+                    clone(s.tuples[int.widen::[u32, u64](t)]),
+                    admit,
+                )? else {
+                    return Ok(Leaf(None))
+                }
+                return Ok(Into(take f))
+            }
+        },
+        ListOf(e) => {
+            if n.kind == source.hdata.LIST {
+                let count: u64 = int.widen(n.count)
+                collection(r, count)?
+                children(mut r, count, admit)?
+                let mut f = frame(Items, id, span, d, n.count)
+                f.item = e
+                f.size = 8
+                return Ok(Into(f))
+            }
+        },
+        MapOf(e) => {
+            if n.kind == source.hdata.LIST {
+                let count: u64 = int.widen(n.count)
+                collection(r, count)?
+                children(mut r, count, admit)?
+                let mut f = frame(Pairs, id, span, d, n.count)
+                f.item = e
+                f.size = 8
+                list.push(mut f.trie, Trie(edges: list.new(), first: None))
+                return Ok(Into(f))
+            }
+        },
+        OptionOf(e) => {
+            if n.kind != source.hdata.CALL && n.kind != source.hdata.NAME {
+                return wrong(mut r, Structure(Constructor), n.span, admit)
+            }
+            if n.kind == source.hdata.NAME && spelled(doc, n, "None") {
+                spend(mut r.decoded, 4, DecodedBytes)?
+                return Ok(Leaf(Some(Seen(size: 8))))
+            }
+            if n.kind == source.hdata.CALL && n.count == 1 && spelled(doc, n, "Some") {
+                let Some(f) = positional(doc, mut r, id, span, d, [e], admit)? else {
+                    return Ok(Leaf(None))
+                }
+                let mut g = take f
+                g.tag = Some(1)
+                g.size = 8
+                return Ok(Into(take g))
+            }
+            return wrong(mut r, Structure(OptionConstructor), n.span, admit)
+        },
+        Named(i) => {
+            if n.kind != source.hdata.CALL && n.kind != source.hdata.NAME {
+                return wrong(mut r, Structure(Constructor), n.span, admit)
+            }
+            let nominal = view s.nominals[int.widen::[u32, u64](i)]
+            match nominal.body {
+                Product(fs) => {
+                    if n.kind == source.hdata.CALL && spelled(doc, n, nominal.name) {
+                        let f = record(
+                            doc,
+                            mut r,
+                            id,
+                            span,
+                            clone(fs),
+                            d,
+                            None,
+                            nominal.hook,
+                            admit,
+                        )?
+                        return Ok(Into(f))
+                    }
+                    return wrong(mut r, Structure(RecordConstructor), n.span, admit)
+                },
+                Sum(cases) => {
+                    let mut found: Option[u64] = None
+                    let mut c: u64 = 0
+                    while c < list.len(cases) {
+                        if spelled(doc, n, cases[c].name) {
+                            found = Some(c)
+                            break
+                        }
+                        c += 1
+                    }
+                    let Some(c) = found else {
+                        return wrong(mut r, Structure(UnexpectedCase), n.span, admit)
+                    }
+                    let case = view cases[c]
+                    if case.labelled {
+                        if n.kind != source.hdata.CALL {
+                            return wrong(mut r, Structure(LabelledCase), n.span, admit)
+                        }
+                        let mut f = record(
+                            doc,
+                            mut r,
+                            id,
+                            span,
+                            clone(case.fields),
+                            d,
+                            Some(c),
+                            nominal.hook,
+                            admit,
+                        )?
+                        f.size = 8
+                        return Ok(Into(f))
+                    }
+                    if list.len(case.fields) == 0 && n.kind != source.hdata.NAME {
+                        return wrong(mut r, Structure(BareCase), n.span, admit)
+                    }
+                    let mut shapes: List[u32] = list.new()
+                    for f in case.fields {
+                        list.push(mut shapes, f.shape)
+                    }
+                    let Some(f) = positional(doc, mut r, id, span, d, take shapes, admit)? else {
+                        return Ok(Leaf(None))
+                    }
+                    let mut g = take f
+                    g.tag = Some(c)
+                    g.size = 8
+                    g.hook = nominal.hook
+                    return Ok(Into(take g))
+                },
+            }
+        },
+    }
+    wrong(mut r, Structure(Literal), n.span, admit)
+}
+
+/// The scalar literal at `id` read as `s`: `source.schema.literal`, and a float
+/// literal correctly rounded.
+pub fn literal(
+    doc: source.hdata.Document,
+    id: source.hdata.NodeId,
+    s: source.schema.Scalar,
+) -> Option[source.schema.Read] {
+    if s != source.schema.F32 && s != source.schema.F64 {
+        return source.schema.literal(doc, id, s)
+    }
+    let n = source.hdata.node(doc, id)
+    let negative = n.kind == source.hdata.NEGATE
+    let leaf = if negative {
+        source.hdata.node(doc, source.hdata.child(doc, id, 0))
+    } else {
+        n
+    }
+    let t = source.hdata.token(doc, leaf.token)
+    if leaf.kind != source.hdata.LITERAL || source.lex.kind_of(t) != source.lex.FLOAT {
+        return None
+    }
+    let bits = float_bits(doc.source, t, s, negative)?
+    Some(source.schema.Read(word: bits, size: source.schema.width(s), bytes: None))
+}
+
+/// A float literal's bits at `s`: its spelling without a matching suffix or
+/// underscores, correctly rounded; a non-finite value is no literal.
+fn float_bits(
+    src: Bytes,
+    t: source.lex.Token,
+    s: source.schema.Scalar,
+    negative: bool,
+) -> Option[u64] {
+    let start: u64 = int.widen(source.lex.span_of(t).start)
+    let mut stop = source.lex.end(source.lex.span_of(t))
+    let suffix = if s == source.schema.F32 {
+        "f32"
+    } else {
+        "f64"
+    }
+    if stop - start >= 3 && source.lex.spelled(src, source.lex.span(stop - 3, stop), suffix) {
+        stop -= 3
+    }
+    let mut digits: Bytes = list.new()
+    let mut i = start
+    while i < stop {
+        if src[i] != b'_' {
+            list.push(mut digits, src[i])
+        }
+        i += 1
+    }
+    let Ok(text) = string.from_utf8(take digits) else {
+        return None
+    }
+    if s == source.schema.F32 {
+        let Ok(x) = float.parse32(text) else {
+            return None
+        }
+        if !float.is_finite(x) {
+            return None
+        }
+        let v = if negative {
+            -x
+        } else {
+            x
+        }
+        Some(int.widen(float.to_bits32(v)))
+    } else {
+        let Ok(x) = float.parse64(text) else {
+            return None
+        }
+        if !float.is_finite(x) {
+            return None
+        }
+        let v = if negative {
+            -x
+        } else {
+            x
+        }
+        Some(float.to_bits64(v))
+    }
+}
+
+fn label_of(doc: source.hdata.Document, call: source.hdata.NodeId, k: u32) -> source.lex.Span {
+    let arg = source.hdata.node(doc, source.hdata.child(doc, call, k))
+    source.lex.span_of(source.hdata.token(doc, arg.token))
+}
+
+/// Whether label `a` orders after label `b`: by bytes, then by position.
+/// Charges the comparison first.
+fn greater(
+    doc: source.hdata.Document,
+    a: source.lex.Span,
+    b: source.lex.Span,
+    mut left: u64,
+) -> Result[bool, Stop] {
+    let la: u64 = int.widen(a.len)
+    let lb: u64 = int.widen(b.len)
+    let shorter = if la < lb {
+        la
+    } else {
+        lb
+    }
+    spend(mut left, 1 + shorter, ComparisonBytes)?
+    let x: u64 = int.widen(a.start)
+    let y: u64 = int.widen(b.start)
+    let mut i: u64 = 0
+    while i < shorter {
+        let p = doc.source[x + i]
+        let q = doc.source[y + i]
+        if p != q {
+            return Ok(p > q)
+        }
+        i += 1
+    }
+    if la != lb {
+        return Ok(la > lb)
+    }
+    Ok(x > y)
+}
+
+fn sift(
+    doc: source.hdata.Document,
+    call: source.hdata.NodeId,
+    mut heap: List[u32],
+    end: u64,
+    mut left: u64,
+) -> Result[(), Stop] {
+    let mut parent: u64 = 0
+    while parent < end / 2 {
+        let mut child = parent * 2 + 1
+        if child + 1 < end
+            && greater(
+                doc,
+                label_of(doc, call, heap[child + 1]),
+                label_of(doc, call, heap[child]),
+                mut left,
+            )? {
+            child += 1
+        }
+        if !greater(
+            doc,
+            label_of(doc, call, heap[child]),
+            label_of(doc, call, heap[parent]),
+            mut left,
+        )? {
+            break
+        }
+        let t = heap[parent]
+        heap[parent] = heap[child]
+        heap[child] = t
+        parent = child
+    }
+    Ok(())
+}
+
+/// Keep unknown argument `k` among the `cap` lexically first ones, as
+/// `hirsel_data`'s bounded heap does; `true` once one has been dropped.
+fn unknown(
+    doc: source.hdata.Document,
+    call: source.hdata.NodeId,
+    mut heap: List[u32],
+    k: u32,
+    cap: u64,
+    mut left: u64,
+    admit: scoped fn(u64) -> bool,
+) -> Result[bool, Stop] {
+    if cap == 0 {
+        return Error(Full)
+    }
+    if list.len(heap) == cap {
+        if greater(doc, label_of(doc, call, heap[0]), label_of(doc, call, k), mut left)? {
+            heap[0] = k
+            sift(doc, call, mut heap, cap, mut left)?
+        }
+        return Ok(true)
+    }
+    pay(admit, 64)?
+    list.push(mut heap, k)
+    let mut child = list.len(heap) - 1
+    while child > 0 {
+        let parent = (child - 1) / 2
+        if !greater(
+            doc,
+            label_of(doc, call, heap[child]),
+            label_of(doc, call, heap[parent]),
+            mut left,
+        )? {
+            break
+        }
+        let t = heap[parent]
+        heap[parent] = heap[child]
+        heap[child] = t
+        child = parent
+    }
+    Ok(false)
+}
+
+/// The field an unknown label's advice names, as `hirsel_data`'s report does.
+fn nearest(label: Bytes, fields: List[source.schema.Field]) -> Option[u64] {
+    let len = list.len(label)
+    if list.len(fields) == 0 || len < 2 {
+        return None
+    }
+    let mut routes = false
+    let mut cache = false
+    for f in fields {
+        routes = routes || f.name == "routes"
+        cache = cache || f.name == "cache"
+    }
+    if routes
+        && cache
+        && (label == string.as_bytes("contexts") || label == string.as_bytes("default_context")) {
+        return None
+    }
+    let mut names: List[String] = []
+    for field in fields {
+        list.push(mut names, clone(field.name))
+    }
+    source.hdata.nearest_label(label, names)
+}
+
+/// A record or labelled case at `id`, after `hirsel_data`'s reader: its
+/// admission, argument matching, unknown and unlabelled issues, then its
+/// field children; the fields themselves are walked next.
+fn record(
+    doc: source.hdata.Document,
+    mut r: State,
+    id: source.hdata.NodeId,
+    span: source.lex.Span,
+    take fields: List[source.schema.Field],
+    depth: u64,
+    tag: Option[u64],
+    hook: Option[u32],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Frame, Stop] {
+    let node = source.hdata.node(doc, id)
+    let n = list.len(fields)
+    let kids: u64 = int.widen(node.count)
+    collection(r, order.max(kids, n))?
+    pay(admit, option.unwrap_or(int.checked_add(price(n, 128), price(kids, 48)), MAX))?
+    let mut f = frame(Members, id, span, depth, node.count)
+    f.tag = tag
+    f.hook = hook
+    for _ in 0u64 .. n {
+        list.push(mut f.slots, list.new())
+    }
+    let mut heap: List[u32] = list.new()
+    let mut dropped = false
+    let mut unlabelled: List[source.lex.Span] = list.new()
+    for k in 0u32 .. node.count {
+        let arg = source.hdata.node(doc, source.hdata.child(doc, id, k))
+        if arg.kind != source.hdata.LABELLED {
+            list.push(mut unlabelled, arg.span)
+            f.valid = false
+            continue
+        }
+        let label = source.lex.span_of(source.hdata.token(doc, arg.token))
+        let a: u64 = int.widen(label.len)
+        let mut found: Option[u64] = None
+        let mut g: u64 = 0
+        while g < n {
+            let name = view fields[g].name
+            spend(mut r.comparison, 1 + order.min(a, string.byte_len(name)), ComparisonBytes)?
+            if lex_spelled(doc, label, name) {
+                found = Some(g)
+                break
+            }
+            g += 1
+        }
+        match found {
+            Some(g) => {
+                list.push(mut f.slots[g], k)
+            },
+            None => {
+                f.valid = false
+                let cap = r.limits.diagnostics - list.len(r.issues)
+                if unknown(doc, id, mut heap, k, cap, mut r.comparison, admit)? {
+                    dropped = true
+                }
+            },
+        }
+    }
+    let count = list.len(heap)
+    let mut end = count
+    while end > 1 {
+        end -= 1
+        let t = heap[0]
+        heap[0] = heap[end]
+        heap[end] = t
+        sift(doc, id, mut heap, end, mut r.comparison)?
+    }
+    for k in heap {
+        let label = label_of(doc, id, k)
+        emit(mut r, UnknownField, Label, label, None, admit)?
+        let start: u64 = int.widen(label.start)
+        let spelling = list.slice(doc.source, start, source.lex.end(label))
+        if let Some(i) = nearest(spelling, fields) {
+            if list.len(f.slots[i]) == 0 {
+                let len = string.byte_len(fields[i].name)
+                spend(mut r.decoded, len, DecodedBytes)?
+                pay(admit, len)?
+            }
+        }
+    }
+    if dropped {
+        return Error(Full)
+    }
+    for at in unlabelled {
+        emit(mut r, Unlabelled, Value, at, None, admit)?
+    }
+    children(mut r, n, admit)?
+    f.fields = take fields
+    Ok(f)
+}
+
+/// An omitted field's declared default: its projection and canonical image
+/// size, and the decoded bytes it takes.
+fn declared(s: source.schema.Schema, f: source.schema.Field) -> Option[(Seen, u64)] {
+    let shape = s.shapes[int.widen::[u32, u64](f.shape)]
+    let Some(d) = f.default else {
+        return None
+    }
+    match d {
+        Empty => match shape {
+            ListOf(_) => Some((Seen(size: 8), 0)),
+            _ => None,
+        },
+        Bits(_) => match shape {
+            Leaf(
+                scalar,
+            ) => Some((Seen(size: source.schema.width(scalar)), source.schema.width(scalar))),
+            _ => None,
+        },
+        Chars(b) => {
+            let n = list.len(b)
+            Some((Seen(size: grown(8, n)), n))
+        },
+        Raw(b) => {
+            let n = list.len(b)
+            Some((Seen(size: grown(8, n)), n))
+        },
+    }
+}
+
+/// Fold the child value `shown` into `w`, then name its next child or its
+/// own result.
+fn advance(
+    doc: source.hdata.Document,
+    s: source.schema.Schema,
+    mut r: State,
+    mut w: Frame,
+    take shown: Option[Option[Seen]],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Next, Stop] {
+    match w.step {
+        Items => {
+            if let Some(x) = shown {
+                match x {
+                    Some(v) => {
+                        w.size = grown(w.size, v.size)
+                    },
+                    None => {
+                        w.valid = false
+                    },
+                }
+                w.k += 1
+            }
+            if w.k < w.count {
+                return Ok(Child(
+                    at: source.hdata.child(doc, w.id, w.k),
+                    shape: w.item,
+                    depth: w.depth + 1,
+                ))
+            }
+            finish(mut r, mut w)
+        },
+        Positional => {
+            match take shown {
+                Some(Some(Seen(size: size))) => {
+                    w.size = grown(w.size, size)
+                    w.k += 1
+                },
+                Some(None) => {
+                    w.valid = false
+                    w.k += 1
+                },
+                None => {},
+            }
+            if w.k < w.count {
+                let at = source.hdata.child(doc, w.id, w.k)
+                return Ok(Child(
+                    at: at,
+                    shape: w.shapes[int.widen::[u32, u64](w.k)],
+                    depth: w.depth + 1,
+                ))
+            }
+            finish(mut r, mut w)
+        },
+        Pairs => pairs(doc, mut r, mut w, take shown, admit),
+        Members => members(doc, s, mut r, mut w, take shown, admit),
+    }
+}
+
+/// A walked value's result: an option's or case's 4 decoded bytes, its hook,
+/// and its projection.
+fn finish(mut r: State, mut w: Frame) -> Result[Next, Stop] {
+    if !w.valid {
+        return Ok(Done(None))
+    }
+    if w.tag != None {
+        spend(mut r.decoded, 4, DecodedBytes)?
+    }
+    if let Some(hook) = w.hook {
+        list.push(
+            mut r.pending,
+            Pending(hook: hook, span: w.span, id: w.id, image: w.size, path: clone(r.path)),
+        )
+    }
+    Ok(Done(Some(Seen(size: w.size))))
+}
+
+/// The edge of trie node `at` labelled `b`, added when missing.
+fn edge(mut trie: List[Trie], at: u32, b: u8) -> u32 {
+    let i: u64 = int.widen(at)
+    let mut lo: u64 = 0
+    let mut hi = list.len(trie[i].edges)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (x, to) = trie[i].edges[mid]
+        if x == b {
+            return to
+        }
+        if x < b {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let next: u32 = int.narrow(list.len(trie))
+    list.insert(mut trie[i].edges, lo, (b, next))
+    list.push(mut trie, Trie(edges: list.new(), first: None))
+    next
+}
+
+/// A map's pairs in order: each pair's shape and string key are checked, a
+/// repeated key is reported, and its value is walked whatever its key.
+fn pairs(
+    doc: source.hdata.Document,
+    mut r: State,
+    mut w: Frame,
+    take shown: Option[Option[Seen]],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Next, Stop] {
+    if let Some(x) = shown {
+        match (x, w.key) {
+            (Some(v), Some(key)) => {
+                w.size = grown(grown(grown(w.size, 8), key), v.size)
+            },
+            _ => {
+                w.valid = false
+            },
+        }
+        w.k += 1
+    }
+    while w.k < w.count {
+        let pair_id = source.hdata.child(doc, w.id, w.k)
+        let pair = source.hdata.node(doc, pair_id)
+        if pair.kind != source.hdata.TUPLE || pair.count != 2 {
+            emit(mut r, MapPair, Value, pair.span, None, admit)?
+            w.valid = false
+            w.k += 1
+            continue
+        }
+        let key_id = source.hdata.child(doc, pair_id, 0)
+        let key = source.hdata.node(doc, key_id)
+        w.key = None
+        match literal(doc, key_id, Str) {
+            Some(read) => {
+                let source.schema.Read(word: _, size: len, bytes: chars) = take read
+                spend(mut r.decoded, len, DecodedBytes)?
+                spend(mut r.comparison, grown(len, 1), ComparisonBytes)?
+                let Some(text) = take chars else {
+                    fail("validate: key bytes")
+                }
+                let mut at: u32 = 0
+                for b in text {
+                    at = edge(mut w.trie, at, b)
+                }
+                let end: u64 = int.widen(at)
+                match w.trie[end].first {
+                    Some(first) => {
+                        emit(mut r, DuplicateKey, MapKey, key.span, Some(first), admit)?
+                        w.valid = false
+                    },
+                    None => {
+                        w.trie[end].first = Some(key.span)
+                    },
+                }
+                w.key = Some(len)
+            },
+            None => {
+                emit(mut r, BadKey, MapKey, key.span, None, admit)?
+                w.valid = false
+            },
+        }
+        return Ok(Child(at: source.hdata.child(doc, pair_id, 1), shape: w.item, depth: w.depth + 1))
+    }
+    finish(mut r, mut w)
+}
+
+/// A record's fields in declaration order: repeated labels, then the first
+/// argument's value walked as a child, or the omitted field's rule.
+fn members(
+    doc: source.hdata.Document,
+    s: source.schema.Schema,
+    mut r: State,
+    mut w: Frame,
+    take shown: Option[Option[Seen]],
+    admit: scoped fn(u64) -> bool,
+) -> Result[Next, Stop] {
+    let n = list.len(w.fields)
+    let walked = match shown {
+        Some(_) => true,
+        None => false,
+    }
+    match take shown {
+        Some(Some(Seen(size: size))) => {
+            w.size = grown(w.size, size)
+        },
+        Some(None) => {
+            w.valid = false
+        },
+        None => {},
+    }
+    if walked {
+        let _ = list.pop(mut r.path)
+        w.g += 1
+    }
+    let close = source.lex.end(source.hdata.node(doc, w.id).span) - 1
+    let anchor = source.lex.span(close, close)
+    while w.g < n {
+        let g = w.g
+        list.push(mut r.path, clone(w.fields[g].name))
+        let args = clone(w.slots[g])
+        if list.len(args) != 0 {
+            let first = label_of(doc, w.id, args[0])
+            let mut i: u64 = 1
+            while i < list.len(args) {
+                emit(
+                    mut r,
+                    DuplicateField,
+                    Label,
+                    label_of(doc, w.id, args[i]),
+                    Some(first),
+                    admit,
+                )?
+                w.valid = false
+                i += 1
+            }
+            let arg = source.hdata.child(doc, w.id, args[0])
+            let written = source.hdata.child(doc, arg, 0)
+            return Ok(Child(at: written, shape: w.fields[g].shape, depth: w.depth + 1))
+        }
+        let optional = match s.shapes[int.widen::[u32, u64](w.fields[g].shape)] {
+            OptionOf(_) => true,
+            _ => false,
+        }
+        if optional {
+            spend(mut r.decoded, 4, DecodedBytes)?
+            w.size = grown(w.size, 8)
+        } else {
+            match declared(s, w.fields[g]) {
+                Some((Seen(size: size), taken)) => {
+                    spend(mut r.decoded, taken, DecodedBytes)?
+                    w.size = grown(w.size, size)
+                },
+                None => {
+                    emit(mut r, MissingField, Omitted, anchor, None, admit)?
+                    w.valid = false
+                },
+            }
+        }
+        let _ = list.pop(mut r.path)
+        w.g += 1
+    }
+    finish(mut r, mut w)
+}

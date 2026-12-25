@@ -1,0 +1,1490 @@
+// The `std.data.decode` component: one call from the runtime's boundary
+// reads a document against an opened witness and returns the blocks of
+// `Result[T, data.Report]` for the runtime to commit, or a fault.
+//
+// The runtime opens and binds the envelope (`source.witness.open` is the same
+// contract), debits the work steps `meter.decode_steps(plan, input, limit)`
+// itself, then calls `run`. Every scratch row goes to `admit` before the work
+// it pays for, in this order: the witness opening `16 * plan`, the result
+// block `size + 96`, then validation's rows (`validate`), `validation_bytes`
+// before the first hook of a hooked plan, then one `size + 96` per block
+// built, parent before child. A refused admission stops the call with
+// `Refused`; the runtime reports the fault its own account recorded. The
+// product's `validator_steps` are the steps the hooks spent, settled by the
+// runtime once, on every outcome, a validator fault included.
+
+pub fn component() -> Bytes {
+    let d = std.sha256.hash(string.as_bytes(source.witness.TABLE))
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut out, d[i])
+    }
+    out
+}
+
+pub fn native_component() -> Bytes {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(source.witness.TABLE))
+    list.append(mut raw, string.as_bytes("\nnative static hooks\n"))
+    let d = std.sha256.hash(raw)
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut out, d[i])
+    }
+    out
+}
+
+pub type MapKey: send {
+    k0: u64,
+    k1: u64,
+    k2: u64,
+    k3: u64,
+}
+
+pub type RuleSite: send {
+    nominal: u32,
+    artifact: Bytes,
+    source: String,
+    start: u32,
+    end: u32,
+}
+
+pub type ArgBlock: send {
+    bytes: Bytes,
+    parent: u64,
+    offset: u64,
+}
+
+pub type CoreFault: send + key =
+    Refused
+    | Cancelled
+    | Plan(plan.Refusal)
+    | Rules(source.schema.Refusal)
+    | Unbound
+    | Sites
+    | Workspace
+
+pub type Place: send + key {
+    block: u32,
+    offset: u64,
+}
+
+pub type Block: send {
+    bytes: Bytes,
+    align: u64,
+    charge: u64,
+    graph: bool,
+    parent: Option[Place],
+    base: u64,
+}
+
+pub type CoreProduct: send {
+    validator_steps: u64,
+    result: Result[List[Block], CoreFault],
+}
+
+pub type Built {
+    blocks: List[Block],
+}
+
+fn core_fault(steps: u64, take f: CoreFault) -> CoreProduct {
+    CoreProduct(validator_steps: steps, result: Error(f))
+}
+
+pub fn open_native_sites(p: source.plan.Plan, raw: Bytes) -> Option[List[RuleSite]] {
+    let total = list.len(raw)
+    if total < 4 {
+        return None
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    if count != list.len(p.hooks) {
+        return None
+    }
+    let mut at = 4u64
+    let mut sites: List[RuleSite] = list.with_capacity(count)
+    for k in 0u64 .. count {
+        if total - at < 40 {
+            return None
+        }
+        let nominal: u32 = list.word_le(raw, at)
+        at += 4
+        let mut artifact: Bytes = list.with_capacity(32)
+        list.append(mut artifact, list.slice(raw, at, at + 32))
+        at += 32
+        let slen: u64 = int.widen(list.word_le::[u32](raw, at))
+        at += 4
+        if total - at < slen + 8 {
+            return None
+        }
+        let mut sbytes: Bytes = list.with_capacity(slen)
+        list.append(mut sbytes, list.slice(raw, at, at + slen))
+        at += slen
+        let Ok(source) = string.from_utf8(take sbytes) else {
+            return None
+        }
+        let start: u32 = list.word_le(raw, at)
+        let end: u32 = list.word_le(raw, at + 4)
+        at += 8
+        let r: u64 = int.widen(p.hooks[k].nominal)
+        let value: u64 = int.widen(p.hooks[k].value)
+        let check: u64 = int.widen(p.hooks[k].check)
+        if start > end
+            || nominal != p.hooks[k].nominal
+            || value >= list.len(p.nodes)
+            || check >= list.len(p.nodes)
+            || r >= list.len(p.schema.nominals)
+            || p.schema.nominals[r].hook != Some(int.narrow::[u64, u32](k)) {
+            return None
+        }
+        list.push(
+            mut sites,
+            RuleSite(
+                nominal: nominal,
+                artifact: take artifact,
+                source: take source,
+                start: start,
+                end: end,
+            ),
+        )
+    }
+    if at != total {
+        return None
+    }
+    Some(take sites)
+}
+
+pub fn start_output(p: source.plan.Plan, admit: scoped fn(u64) -> bool) -> Option[Built] {
+    let mut out = Built(blocks: list.new())
+    let root = view p.nodes[int.widen::[u32, u64](p.result)]
+    if !block(mut out, admit, None, root.size, root.align, 0, false) {
+        return None
+    }
+    Some(take out)
+}
+
+pub fn finish_output(
+    mut out: Built,
+    p: source.plan.Plan,
+    sites: List[RuleSite],
+    mut checked: validate.Checked,
+    key: MapKey,
+    admit: scoped fn(u64) -> bool,
+) -> CoreProduct {
+    let steps = checked.report.validator
+    let at = Place(block: 0, offset: 0)
+    let built = match checked.report.verdict {
+        Refused => false,
+        Witness => {
+            return core_fault(steps, Sites)
+        },
+        Workspace => {
+            return core_fault(steps, Workspace)
+        },
+        Cancelled => {
+            return core_fault(steps, Cancelled)
+        },
+        Valid => {
+            let Some(doc) = replace(mut checked.document, None) else {
+                return core_fault(steps, Refused)
+            }
+            let f = case(mut out, p, at, p.result, "Ok")
+            value(
+                mut out,
+                admit,
+                p,
+                doc,
+                key,
+                Target(
+                    from: Written(source.hdata.root()),
+                    shape: p.schema.root,
+                    at: offset(at, f.offset),
+                    node: f.node,
+                ),
+            )
+        },
+        _ => {
+            let f = case(mut out, p, at, p.result, "Error")
+            report(mut out, admit, p, sites, checked.report, offset(at, f.offset), f.node)
+        },
+    }
+    if !built {
+        return core_fault(steps, Refused)
+    }
+    CoreProduct(validator_steps: steps, result: Ok(replace(mut out.blocks, list.new())))
+}
+
+fn offset(at: Place, n: u64) -> Place {
+    Place(block: at.block, offset: at.offset + n)
+}
+
+fn block(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    parent: Option[Place],
+    size: u64,
+    align: u64,
+    charge: u64,
+    graph: bool,
+) -> bool {
+    let Some(price) = int.checked_add(size, 96u64) else {
+        return false
+    }
+    if !admit(price) {
+        return false
+    }
+    let mut zeros: Bytes = list.with_capacity(size)
+    list.fill(mut zeros, size, 0u8)
+    list.push(
+        mut out.blocks,
+        Block(
+            bytes: take zeros,
+            align: align,
+            charge: charge,
+            graph: graph,
+            parent: parent,
+            base: 0,
+        ),
+    )
+    true
+}
+
+fn word(mut out: Built, at: Place, size: u64, w: u64) {
+    let b: u64 = int.widen(at.block)
+    let mut j: u64 = 0
+    while j < size {
+        out.blocks[b].bytes[at.offset + j] = int.truncate(w >> (8 * j))
+        j += 1
+    }
+}
+
+fn length(mut out: Built, at: Place, n: u64) {
+    word(mut out, offset(at, 8), 8, n)
+    word(mut out, offset(at, 16), 8, n)
+}
+
+fn last(out: Built) -> u32 {
+    int.narrow(list.len(out.blocks) - 1)
+}
+
+/// A text or byte string: a child block of its bytes when non-empty, then
+/// its length words.
+fn text(mut out: Built, admit: scoped fn(u64) -> bool, at: Place, s: Bytes) -> bool {
+    let n = list.len(s)
+    if n != 0 {
+        let Some(charge) = meter.seq(n, 1) else {
+            return false
+        }
+        if !block(mut out, admit, Some(at), n, 1, charge, false) {
+            return false
+        }
+        let b: u64 = int.widen(last(out))
+        let mut i: u64 = 0
+        while i < n {
+            out.blocks[b].bytes[i] = s[i]
+            i += 1
+        }
+    }
+    length(mut out, at, n)
+    true
+}
+
+/// Where a value of row `node` goes: at `at`, or for a boxed row at the
+/// start of a new block whose address fills the slot at `at`.
+fn unbox(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+) -> Result[(Place, u32), ()] {
+    let Boxed(inner) = p.nodes[int.widen::[u32, u64](node)].body else {
+        return Ok((at, node))
+    }
+    let row = view p.nodes[int.widen::[u32, u64](inner)]
+    if !block(mut out, admit, Some(at), row.size, row.align, 0, false) {
+        return Error(())
+    }
+    Ok((Place(block: last(out), offset: 0), inner))
+}
+
+/// A text at a field of row `node`.
+fn text_at(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    s: Bytes,
+) -> bool {
+    match unbox(mut out, admit, p, at, node) {
+        Ok((place, _)) => text(mut out, admit, place, s),
+        Error(_) => false,
+    }
+}
+
+/// Write the tag of case `name` of sum row `node` and return its first field.
+fn case(
+    mut out: Built,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    name: String,
+) -> source.plan.Field {
+    let fs = case_fields(mut out, p, at, node, name)
+    match list.len(fs) {
+        0 => source.plan.Field(offset: 0, name: "", node: node),
+        _ => clone(fs[0]),
+    }
+}
+
+/// The tag word of case `i`: its index, or under a niche nothing for the
+/// dataful case and `start + (i - first)` within the tag's width otherwise.
+fn case_word(t: source.plan.Tag, i: u32) -> Option[u64] {
+    match t.niche {
+        None => Some(int.widen(i)),
+        Some(n) => {
+            if i == n.dataful {
+                return None
+            }
+            let raw = int.wrapping_add(n.start, int.widen::[u32, u64](int.wrapping_sub(i, n.first)))
+            Some(
+                if t.width >= 8 {
+                    raw
+                } else {
+                    raw & ((1u64 << (8 * t.width)) - 1)
+                },
+            )
+        },
+    }
+}
+
+fn rows(p: source.plan.Plan, node: u32) -> List[source.plan.Field] {
+    match p.nodes[int.widen::[u32, u64](node)].body {
+        Record(fs) => clone(fs),
+        _ => fail("plan: not a record"),
+    }
+}
+
+/// The child block of a sequence's items.
+type Items {
+    block: u32,
+    size: u64,
+    item: u32,
+}
+
+/// Open the child block of `n` items of sequence row `node`: `Ok(Some)` when
+/// there are items to fill, `Error` when an admission is refused.
+fn items(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    n: u64,
+) -> Result[Option[Items], ()] {
+    let Sequence(item: item, graph: graph) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sequence")
+    }
+    let child = view p.nodes[int.widen::[u32, u64](item)]
+    if n == 0 || child.size == 0 {
+        return Ok(None)
+    }
+    let Some(physical) = int.checked_mul(n, child.size) else {
+        return Error(())
+    }
+    let Some(charge) = meter.seq(n, child.logical) else {
+        return Error(())
+    }
+    if !block(mut out, admit, Some(at), physical, child.align, charge, graph) {
+        return Error(())
+    }
+    Ok(Some(Items(block: last(out), size: child.size, item: item)))
+}
+
+/// A sequence's length words, after its items.
+fn close(mut out: Built, p: source.plan.Plan, at: Place, node: u32, n: u64) {
+    let Sequence(item: item, ..) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sequence")
+    }
+    length(mut out, at, n)
+    if p.nodes[int.widen::[u32, u64](item)].size == 0 {
+        word(mut out, offset(at, 16), 8, 18446744073709551615)
+    }
+}
+
+/// A sequence of `n` items of row `node`: one child block, then the length
+/// words; `fill` writes item `i` at its place.
+fn sequence(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    n: u64,
+    fill: scoped fn(mut Built, Place, u32, u64) -> bool,
+) -> bool {
+    let Ok((at, node)) = unbox(mut out, admit, p, at, node) else {
+        return false
+    }
+    match items(mut out, admit, p, at, node, n) {
+        Error(_) => {
+            return false
+        },
+        Ok(None) => {},
+        Ok(Some(s)) => {
+            let mut i: u64 = 0
+            while i < n {
+                if !fill(mut out, Place(block: s.block, offset: i * s.size), s.item, i) {
+                    return false
+                }
+                i += 1
+            }
+        },
+    }
+    close(mut out, p, at, node, n)
+    true
+}
+
+pub fn unwrap_groups(doc: source.hdata.Document, at: source.hdata.NodeId) -> source.hdata.NodeId {
+    let mut id = at
+    while source.hdata.node(doc, id).kind == source.hdata.GROUP {
+        id = source.hdata.child(doc, id, 0)
+    }
+    id
+}
+
+pub fn labelled(
+    doc: source.hdata.Document,
+    id: source.hdata.NodeId,
+    name: String,
+) -> Option[source.hdata.NodeId] {
+    let n = source.hdata.node(doc, id)
+    for k in 0u32 .. n.count {
+        let arg = source.hdata.child(doc, id, k)
+        let label = source.lex.span_of(source.hdata.token(doc, source.hdata.node(doc, arg).token))
+        if source.lex.spelled(doc.source, label, name) {
+            return Some(source.hdata.child(doc, arg, 0))
+        }
+    }
+    None
+}
+
+/// The decoded bytes of the string or byte string literal at `id`.
+fn decoded(doc: source.hdata.Document, id: source.hdata.NodeId) -> Bytes {
+    let mut s: Bytes = list.new()
+    let t = source.hdata.token(doc, source.hdata.node(doc, id).token)
+    if !source.lex.decode(doc.source, t, mut s, 18446744073709551615) {
+        fail("validated string")
+    }
+    s
+}
+
+/// The fields of case `name` of sum row `node`, after writing its tag.
+fn case_fields(
+    mut out: Built,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    name: String,
+) -> List[source.plan.Field] {
+    let Sum(tag: tag, cases: cases) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a sum")
+    }
+    let mut i: u64 = 0
+    while i < list.len(cases) {
+        if cases[i].name == name {
+            if let Some(t) = tag {
+                if let Some(w) = case_word(t, int.narrow(i)) {
+                    word(mut out, offset(at, t.offset), t.width, w)
+                }
+            }
+            return clone(cases[i].fields)
+        }
+        i += 1
+    }
+    fail("plan: missing case")
+}
+
+/// SipHash-1-3 lanes of a prepared map key and the bytes compressed so far.
+pub type Sip {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    length: u64,
+}
+
+pkg fn round(mut s: Sip) noalloc {
+    s.v0 = int.wrapping_add(s.v0, s.v1)
+    s.v1 = int.rotate_left(s.v1, 13) ^ s.v0
+    s.v0 = int.rotate_left(s.v0, 32)
+    s.v2 = int.wrapping_add(s.v2, s.v3)
+    s.v3 = int.rotate_left(s.v3, 16) ^ s.v2
+    s.v0 = int.wrapping_add(s.v0, s.v3)
+    s.v3 = int.rotate_left(s.v3, 21) ^ s.v0
+    s.v2 = int.wrapping_add(s.v2, s.v1)
+    s.v1 = int.rotate_left(s.v1, 17) ^ s.v2
+    s.v2 = int.rotate_left(s.v2, 32)
+}
+
+pkg fn compress(mut s: Sip, w: u64) noalloc {
+    s.v3 = s.v3 ^ w
+    round(mut s)
+    s.v0 = s.v0 ^ w
+}
+
+/// The hash a map key's bytes index under: their length word, their full
+/// little-endian words, their zero-padded tail, then the finish.
+fn hash(key: MapKey, b: Bytes) -> u64 {
+    let mut s = Sip(v0: key.k0, v1: key.k1, v2: key.k2, v3: key.k3, length: 0)
+    let n = list.len(b)
+    compress(mut s, n)
+    s.length = 8
+    let mut i: u64 = 0
+    while i + 8 <= n {
+        compress(mut s, list.word_le::[u64](b, i))
+        i += 8
+    }
+    s.length = int.wrapping_add(s.length, i)
+    if i < n {
+        let mut w: u64 = 0
+        let mut j: u64 = 0
+        while i + j < n {
+            w = w | (int.widen::[u8, u64](b[i + j]) << (8 * j))
+            j += 1
+        }
+        compress(mut s, w)
+        s.length = int.wrapping_add(s.length, 8)
+    }
+    compress(mut s, s.length << 56)
+    s.v2 = s.v2 ^ 255
+    round(mut s)
+    round(mut s)
+    round(mut s)
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+/// A map's entry block and the index after its entries.
+type Index {
+    block: u32,
+    header: u64,
+    mask: u64,
+    groups: u64,
+    group: u64,
+    wide: bool,
+    entries: source.plan.Entries,
+}
+
+const GROUP_WIDTH: u64 = 16
+
+/// Open the entry block of a map of `n > 0` pairs and write its empty index:
+/// the live count, group mask and mode, then every control byte empty.
+fn index(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    n: u64,
+) -> Result[Index, ()] {
+    let Map(e) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a map")
+    }
+    if n > 1u64 << 59 {
+        return Error(())
+    }
+    let mut buckets = GROUP_WIDTH
+    while buckets < n * 2 {
+        buckets = buckets << 1
+    }
+    let groups = buckets / GROUP_WIDTH
+    let wide = n > 1u64 << 32
+    let group: u64 = if wide {
+        144
+    } else {
+        80
+    }
+    let Some(header) = int.checked_mul(n, e.stride) else {
+        return Error(())
+    }
+    let Some(physical) = int.checked_add(header, 32 + groups * group) else {
+        return Error(())
+    }
+    let logical = p.nodes[int.widen::[u32, u64](e.item)].logical
+    let Some(entry) = int.checked_add(logical, 40u64) else {
+        return Error(())
+    }
+    let Some(charge) = meter.seq(n, entry) else {
+        return Error(())
+    }
+    if !block(mut out, admit, Some(at), physical, e.align, charge, true) {
+        return Error(())
+    }
+    length(mut out, at, n)
+    let b = last(out)
+    let base = Place(block: b, offset: header)
+    word(mut out, base, 8, n)
+    word(mut out, offset(base, 8), 8, groups - 1)
+    word(
+        mut out,
+        offset(base, 16),
+        8,
+        if wide {
+            3
+        } else {
+            1
+        },
+    )
+    let k: u64 = int.widen(b)
+    let mut g: u64 = 0
+    while g < groups {
+        let off = header + 32 + g * group
+        let mut j: u64 = 0
+        while j < GROUP_WIDTH {
+            out.blocks[k].bytes[off + j] = 255
+            j += 1
+        }
+        g += 1
+    }
+    Ok(Index(
+        block: b,
+        header: header,
+        mask: groups - 1,
+        groups: groups,
+        group: group,
+        wide: wide,
+        entries: e,
+    ))
+}
+
+/// Pair `i` of a map: its index lane, its entry's hash word and key text,
+/// then its value as the next target.
+fn pair(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    doc: source.hdata.Document,
+    key: MapKey,
+    x: Index,
+    id: source.hdata.NodeId,
+    i: u64,
+    shape: u32,
+) -> Result[Target, ()] {
+    let pair_id = source.hdata.child(doc, id, int.narrow(i))
+    let name = decoded(doc, source.hdata.child(doc, pair_id, 0))
+    let h = hash(key, name)
+    let b: u64 = int.widen(x.block)
+    let width: u64 = if x.wide {
+        8
+    } else {
+        4
+    }
+    let mut g = h & x.mask
+    let mut probe: u64 = 1
+    while probe <= x.groups {
+        let off = x.header + 32 + g * x.group
+        let mut lane: Option[u64] = None
+        let mut j: u64 = 0
+        while j < GROUP_WIDTH {
+            if out.blocks[b].bytes[off + j] == 255 {
+                lane = Some(j)
+                break
+            }
+            j += 1
+        }
+        if let Some(j) = lane {
+            word(mut out, Place(block: x.block, offset: off + j), 1, h >> 57)
+            word(mut out, Place(block: x.block, offset: off + 16 + j * width), width, i)
+            break
+        }
+        g = int.wrapping_add(g, probe) & x.mask
+        probe += 1
+    }
+    let entry = Place(block: x.block, offset: i * x.entries.stride)
+    word(mut out, offset(entry, x.entries.meta), 8, h | (1u64 << 56))
+    if !text(mut out, admit, offset(entry, x.entries.key), name) {
+        return Error(())
+    }
+    Ok(Target(
+        from: Written(source.hdata.child(doc, pair_id, 1)),
+        shape: shape,
+        at: offset(entry, x.entries.value),
+        node: x.entries.item,
+    ))
+}
+
+/// A direct map's block: its rows of `stride` after the header, each its key
+/// slot, its value at `value_at` and its hash word at `hash`, then its
+/// buckets of `width` bytes at `buckets`.
+type Packed {
+    block: u32,
+    stride: u64,
+    value_at: u64,
+    hash: u64,
+    buckets: u64,
+    width: u64,
+    mask: u64,
+    key: u32,
+    value: u32,
+}
+
+/// Open the native map block (`source.plan.MAP_HEADER`) of `n` pairs behind
+/// the slot at `at`, with rows and buckets for `row` to fill.
+fn table(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    n: u64,
+) -> Result[Packed, ()] {
+    let Table(key: key, value: value) = p.nodes[int.widen::[u32, u64](node)].body else {
+        fail("plan: not a table")
+    }
+    if n > 1u64 << 59 {
+        return Error(())
+    }
+    let k = view p.nodes[int.widen::[u32, u64](key)]
+    let v = view p.nodes[int.widen::[u32, u64](value)]
+    let stride = k.size + v.size + 8
+    let mut index: u64 = 4
+    while index < n {
+        index = index << 1
+    }
+    let Some(rows) = int.checked_mul(n, stride) else {
+        return Error(())
+    }
+    let width: u64 = if index <= source.plan.MAP_COMPACT_INDEX {
+        4
+    } else {
+        8
+    }
+    let Some(buckets) = int.checked_add(source.plan.MAP_HEADER, rows) else {
+        return Error(())
+    }
+    let Some(physical) = int.checked_add(buckets, 2 * index * width) else {
+        return Error(())
+    }
+    let Some(charge) = meter.seq(n, k.logical + v.logical + 16) else {
+        return Error(())
+    }
+    if !block(mut out, admit, Some(at), physical, 8, charge, true) {
+        return Error(())
+    }
+    let b = last(out)
+    out.blocks[int.widen::[u32, u64](b)].base = source.plan.MAP_HEADER
+    let head = Place(block: b, offset: 0)
+    word(mut out, offset(head, 8), 8, n)
+    word(mut out, offset(head, 16), 8, n)
+    word(mut out, offset(head, 24), 8, index)
+    word(mut out, offset(head, 40), 8, n)
+    Ok(Packed(
+        block: b,
+        stride: stride,
+        value_at: k.size,
+        hash: k.size + v.size,
+        buckets: buckets,
+        width: width,
+        mask: 2 * index - 1,
+        key: key,
+        value: value,
+    ))
+}
+
+/// Whether the `width` bytes of block `b` at `at` are zero.
+fn vacant(out: Built, b: u64, at: u64, width: u64) -> bool {
+    if width == 4 {
+        list.word_le::[u32](out.blocks[b].bytes, at) == 0
+    } else {
+        list.word_le::[u64](out.blocks[b].bytes, at) == 0
+    }
+}
+
+/// Pair `i` of a direct map: its bucket, linearly probed from its hash, its
+/// hash word and key, then its value as the next target.
+fn row(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    doc: source.hdata.Document,
+    key: MapKey,
+    x: Packed,
+    id: source.hdata.NodeId,
+    i: u64,
+    shape: u32,
+) -> Result[Target, ()] {
+    let pair_id = source.hdata.child(doc, id, int.narrow(i))
+    let name = decoded(doc, source.hdata.child(doc, pair_id, 0))
+    let h = hash(key, name) | source.plan.MAP_LIVE_ROW
+    let b: u64 = int.widen(x.block)
+    let mut slot = h & x.mask
+    while !vacant(out, b, x.buckets + slot * x.width, x.width) {
+        slot = (slot + 1) & x.mask
+    }
+    let bucket = Place(block: x.block, offset: x.buckets + slot * x.width)
+    word(mut out, bucket, x.width, (h ^ (h & x.mask)) | (i + 1))
+    let entry = Place(block: x.block, offset: source.plan.MAP_HEADER + i * x.stride)
+    word(mut out, offset(entry, x.hash), 8, h)
+    if !text_at(mut out, admit, p, entry, x.key, name) {
+        return Error(())
+    }
+    Ok(Target(
+        from: Written(source.hdata.child(doc, pair_id, 1)),
+        shape: shape,
+        at: offset(entry, x.value_at),
+        node: x.value,
+    ))
+}
+
+/// Where a value comes from: a document node, or an omitted field and its
+/// declared default.
+type Source = Written(source.hdata.NodeId) | Omitted(Option[source.schema.Default])
+
+/// A value to build at `at`: its source, schema shape and construction row.
+type Target {
+    from: Source,
+    shape: u32,
+    at: Place,
+    node: u32,
+}
+
+/// What a fill builds next: a list's items, a map's pairs, or the members of
+/// a record, tuple or case, matched by label or by position.
+type Parts =
+    Items(Option[Items])
+    | Pairs(Index)
+    | Rows(Packed)
+    | Members(rows: List[source.plan.Field], fields: List[source.schema.Field], labelled: bool)
+
+/// A value whose parts are being built: its node, place and row, the shape
+/// of its items or pairs, and the next part of `count`.
+type Fill {
+    id: source.hdata.NodeId,
+    at: Place,
+    node: u32,
+    shape: u32,
+    next: u64,
+    count: u64,
+    parts: Parts,
+}
+
+/// Build the value of a valid document at `at`, on an explicit work list: a
+/// document's depth costs workspace and never host stack. Blocks are admitted
+/// and built depth first, parent before child, in `hirsel_data`'s order.
+fn value(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    doc: source.hdata.Document,
+    key: MapKey,
+    take first: Target,
+) -> bool {
+    let mut fills: List[Fill] = list.new()
+    let mut next: Option[Target] = Some(take first)
+    loop {
+        if let Some(t) = replace(mut next, None) {
+            match build(mut out, admit, p, doc, t) {
+                Error(_) => {
+                    return false
+                },
+                Ok(Some(Inner(t))) => {
+                    next = Some(t)
+                },
+                Ok(Some(Open(f))) => {
+                    list.push(mut fills, take f)
+                },
+                Ok(None) => {},
+            }
+            continue
+        }
+        let Some(top) = list.pop(mut fills) else {
+            return true
+        }
+        let mut f = top
+        let i = f.next
+        let t = match view f.parts {
+            Items(s) => {
+                let Some(s) = s else {
+                    close(mut out, p, f.at, f.node, f.count)
+                    continue
+                }
+                if i >= f.count {
+                    close(mut out, p, f.at, f.node, f.count)
+                    continue
+                }
+                Target(
+                    from: Written(source.hdata.child(doc, f.id, int.narrow(i))),
+                    shape: f.shape,
+                    at: Place(block: s.block, offset: i * s.size),
+                    node: s.item,
+                )
+            },
+            Pairs(x) => {
+                if i >= f.count {
+                    continue
+                }
+                match pair(mut out, admit, doc, key, x, f.id, i, f.shape) {
+                    Ok(t) => t,
+                    Error(_) => {
+                        return false
+                    },
+                }
+            },
+            Rows(x) => {
+                if i >= f.count {
+                    continue
+                }
+                match row(mut out, admit, p, doc, key, x, f.id, i, f.shape) {
+                    Ok(t) => t,
+                    Error(_) => {
+                        return false
+                    },
+                }
+            },
+            Members(rows: rows, fields: fields, labelled: by_label) => {
+                if i >= f.count {
+                    continue
+                }
+                let field = view fields[i]
+                let from = if by_label {
+                    match labelled(doc, f.id, field.name) {
+                        Some(v) => Written(v),
+                        None => Omitted(clone(field.default)),
+                    }
+                } else {
+                    Written(source.hdata.child(doc, f.id, int.narrow(i)))
+                }
+                Target(
+                    from: from,
+                    shape: field.shape,
+                    at: offset(f.at, rows[i].offset),
+                    node: rows[i].node,
+                )
+            },
+        }
+        f.next += 1
+        list.push(mut fills, take f)
+        next = Some(take t)
+    }
+}
+
+type Part = Inner(Target) | Open(Fill)
+
+fn members(
+    id: source.hdata.NodeId,
+    at: Place,
+    node: u32,
+    take rows: List[source.plan.Field],
+    take fields: List[source.schema.Field],
+    labelled: bool,
+) -> Part {
+    let count = list.len(fields)
+    Open(Fill(
+        id: id,
+        at: at,
+        node: node,
+        shape: 0,
+        next: 0,
+        count: count,
+        parts: Members(rows: rows, fields: fields, labelled: labelled),
+    ))
+}
+
+/// Build one value: a scalar, text, default or empty map in place, `Inner`
+/// for an option's payload, `Open` for anything with parts.
+fn build(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    doc: source.hdata.Document,
+    t: Target,
+) -> Result[Option[Part], ()] {
+    let (at, node) = unbox(mut out, admit, p, t.at, t.node)?
+    let row = view p.nodes[int.widen::[u32, u64](node)]
+    let shape = p.schema.shapes[int.widen::[u32, u64](t.shape)]
+    let at_node = match t.from {
+        Written(id) => id,
+        Omitted(d) => {
+            if let OptionOf(_) = shape {
+                let _ = case_fields(mut out, p, at, node, "None")
+                return Ok(None)
+            }
+            let ok = match d {
+                Some(Bits(w)) => {
+                    word(mut out, at, row.size, w)
+                    true
+                },
+                Some(Chars(b)) => text(mut out, admit, at, b),
+                Some(
+                    Raw(b),
+                ) => sequence(
+                    mut out,
+                    admit,
+                    p,
+                    at,
+                    node,
+                    list.len(b),
+                    scoped fn(mut o: Built, place: Place, _: u32, i: u64) -> bool {
+                        word(mut o, place, 1, int.widen(b[i]))
+                        true
+                    },
+                ),
+                Some(
+                    Empty,
+                ) => sequence(
+                    mut out,
+                    admit,
+                    p,
+                    at,
+                    node,
+                    0,
+                    scoped fn(mut _o: Built, _place: Place, _: u32, _i: u64) -> bool {
+                        true
+                    },
+                ),
+                None => fail("validated field"),
+            }
+            if !ok {
+                return Error(())
+            }
+            return Ok(None)
+        },
+    }
+    let id = unwrap_groups(doc, at_node)
+    let n = source.hdata.node(doc, id)
+    match shape {
+        Unit => Ok(None),
+        Leaf(Str) | Leaf(Octets) => {
+            if !text(mut out, admit, at, decoded(doc, id)) {
+                return Error(())
+            }
+            Ok(None)
+        },
+        Leaf(scalar) => {
+            let Some(read) = validate.literal(doc, id, scalar) else {
+                fail("validated scalar")
+            }
+            word(mut out, at, row.size, read.word)
+            Ok(None)
+        },
+        ListOf(e) => {
+            let count: u64 = int.widen(n.count)
+            let s = items(mut out, admit, p, at, node, count)?
+            Ok(Some(Open(Fill(
+                id: id,
+                at: at,
+                node: node,
+                shape: e,
+                next: 0,
+                count: count,
+                parts: Items(s),
+            ))))
+        },
+        MapOf(e) => {
+            let count: u64 = int.widen(n.count)
+            if let Table(..) = row.body {
+                let x = table(mut out, admit, p, at, node, count)?
+                return Ok(Some(Open(Fill(
+                    id: id,
+                    at: at,
+                    node: node,
+                    shape: e,
+                    next: 0,
+                    count: count,
+                    parts: Rows(x),
+                ))))
+            }
+            if count == 0 {
+                return Ok(None)
+            }
+            let x = index(mut out, admit, p, at, node, count)?
+            Ok(Some(Open(Fill(
+                id: id,
+                at: at,
+                node: node,
+                shape: e,
+                next: 0,
+                count: count,
+                parts: Pairs(x),
+            ))))
+        },
+        OptionOf(e) => {
+            if n.kind == source.hdata.NAME {
+                let _ = case_fields(mut out, p, at, node, "None")
+                return Ok(None)
+            }
+            let fs = case_fields(mut out, p, at, node, "Some")
+            Ok(Some(Inner(Target(
+                from: Written(source.hdata.child(doc, id, 0)),
+                shape: e,
+                at: offset(at, fs[0].offset),
+                node: fs[0].node,
+            ))))
+        },
+        TupleOf(k) => {
+            let mut fields: List[source.schema.Field] = list.new()
+            for s in p.schema.tuples[int.widen::[u32, u64](k)] {
+                list.push(mut fields, source.schema.Field(name: "", shape: s, default: None))
+            }
+            Ok(Some(members(id, at, node, rows(p, node), take fields, false)))
+        },
+        Named(i) => {
+            let nominal = view p.schema.nominals[int.widen::[u32, u64](i)]
+            match nominal.body {
+                Product(fs) => Ok(Some(members(id, at, node, rows(p, node), clone(fs), true))),
+                Sum(cases) => {
+                    let name = source.lex.span_of(source.hdata.token(doc, n.token))
+                    for c in cases {
+                        if source.lex.spelled(doc.source, name, c.name) {
+                            let fs = case_fields(mut out, p, at, node, c.name)
+                            return Ok(Some(members(
+                                id,
+                                at,
+                                node,
+                                take fs,
+                                clone(c.fields),
+                                c.labelled,
+                            )))
+                        }
+                    }
+                    fail("validated case")
+                },
+            }
+        },
+    }
+}
+
+pkg fn label(kind: validate.LimitKind) -> String {
+    match kind {
+        InputBytes => "input bytes",
+        Depth => "depth",
+        Nodes => "nodes",
+        Collection => "collection length",
+        DecodedBytes => "decoded bytes",
+        ComparisonBytes => "key comparisons",
+        Diagnostics => "diagnostics",
+        ValidationSteps => "validation_steps",
+        ValidationBytes => "validation_bytes",
+        Activations => "activations",
+    }
+}
+
+/// An issue's `data` code and message, as `hirsel_data`'s reader files them.
+fn describe(found: validate.Issue) -> (String, String) {
+    match found.code {
+        Syntax(_) => ("data.syntax", "data syntax"),
+        WrongRoot => ("data.root", "wrong nominal root"),
+        Unlabelled => ("data.field", "expected a labelled field"),
+        UnknownField => ("data.unknown_field", "unknown field"),
+        DuplicateField => ("data.duplicate_field", "duplicate field"),
+        MissingField => ("data.missing_field", "missing required field"),
+        NotScalar => ("data.scalar", "expected scalar literal"),
+        Structure(wrong) => (
+            "data.structure",
+            match wrong {
+                Constructor => "expected constructor",
+                OptionConstructor => "expected an option constructor",
+                RecordConstructor => "wrong record constructor",
+                UnexpectedCase => "unexpected data case",
+                BareCase => "expected bare case",
+                LabelledCase => "expected labelled case arguments",
+                Arity => "wrong positional arity",
+                Literal => "expected literal data",
+            },
+        ),
+        MapPair => ("data.map_pair", "expected a string-key pair"),
+        BadKey => ("data.map_key", "expected string key"),
+        DuplicateKey => ("data.duplicate_key", "duplicate map key"),
+        Rule => {
+            let Some((code, message)) = found.detail else {
+                fail("missing rule finding")
+            }
+            (clone(code), clone(message))
+        },
+    }
+}
+
+fn role(r: validate.Role) -> String {
+    match r {
+        Value => "Value",
+        Label => "Label",
+        MapKey => "MapKey",
+        Omitted => "Omitted",
+        DeclaredDefault => "DeclaredDefault",
+    }
+}
+
+fn span(mut out: Built, p: source.plan.Plan, at: Place, node: u32, s: source.lex.Span) {
+    let fs = rows(p, node)
+    word(mut out, offset(at, fs[0].offset), 8, int.widen(s.start))
+    word(mut out, offset(at, fs[1].offset), 8, source.lex.end(s))
+}
+
+fn origin(
+    mut out: Built,
+    p: source.plan.Plan,
+    at: Place,
+    node: u32,
+    role: String,
+    s: source.lex.Span,
+) {
+    for f in rows(p, node) {
+        let dest = offset(at, f.offset)
+        if f.name == "role" {
+            let _ = case(mut out, p, dest, f.node, role)
+        } else {
+            span(mut out, p, dest, f.node, s)
+        }
+    }
+}
+
+fn issue(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    found: validate.Issue,
+    at: Place,
+    node: u32,
+) -> bool {
+    let (code, message) = describe(found)
+    let primary_role = role(found.role)
+    for f in rows(p, node) {
+        let dest = offset(at, f.offset)
+        let ok = if f.name == "code" {
+            text_at(mut out, admit, p, dest, f.node, string.as_bytes(code))
+        } else if f.name == "message" {
+            text_at(mut out, admit, p, dest, f.node, string.as_bytes(message))
+        } else if f.name == "path" {
+            sequence(
+                mut out,
+                admit,
+                p,
+                dest,
+                f.node,
+                list.len(found.path),
+                scoped fn(mut b: Built, place: Place, item: u32, i: u64) -> bool {
+                    text_at(mut b, admit, p, place, item, string.as_bytes(found.path[i]))
+                },
+            )
+        } else if f.name == "primary" {
+            origin(mut out, p, dest, f.node, primary_role, found.primary)
+            true
+        } else {
+            match found.related {
+                Some(r) => {
+                    let arg = case(mut out, p, dest, f.node, "Some")
+                    origin(
+                        mut out,
+                        p,
+                        offset(dest, arg.offset),
+                        arg.node,
+                        role(found.related_role),
+                        r,
+                    )
+                },
+                None => {
+                    let _ = case(mut out, p, dest, f.node, "None")
+                },
+            }
+            true
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn report(
+    mut out: Built,
+    admit: scoped fn(u64) -> bool,
+    p: source.plan.Plan,
+    o: List[RuleSite],
+    r: validate.Report,
+    at: Place,
+    node: u32,
+) -> bool {
+    for f in rows(p, node) {
+        let dest = offset(at, f.offset)
+        let ok = if f.name == "outcome" {
+            match r.verdict {
+                Limit(kind) => {
+                    let arg = case(mut out, p, dest, f.node, "Limit")
+                    text_at(
+                        mut out,
+                        admit,
+                        p,
+                        offset(dest, arg.offset),
+                        arg.node,
+                        string.as_bytes(label(kind)),
+                    )
+                },
+                ValidatorFault(function) => {
+                    let arg = case(mut out, p, dest, f.node, "ValidatorFault")
+                    let site = view o[int.widen::[u32, u64](function)]
+                    let place = offset(dest, arg.offset)
+                    let mut ok = true
+                    for g in rows(p, arg.node) {
+                        if g.name == "source" {
+                            ok = ok
+                                && text_at(
+                                    mut out,
+                                    admit,
+                                    p,
+                                    offset(place, g.offset),
+                                    g.node,
+                                    string.as_bytes(site.source),
+                                )
+                        } else {
+                            let s = rows(p, g.node)
+                            word(
+                                mut out,
+                                offset(place, g.offset + s[0].offset),
+                                8,
+                                int.widen(site.start),
+                            )
+                            word(
+                                mut out,
+                                offset(place, g.offset + s[1].offset),
+                                8,
+                                int.widen(site.end),
+                            )
+                        }
+                    }
+                    ok
+                },
+                _ => {
+                    let _ = case(mut out, p, dest, f.node, "Invalid")
+                    true
+                },
+            }
+        } else if f.name == "issues" {
+            sequence(
+                mut out,
+                admit,
+                p,
+                dest,
+                f.node,
+                list.len(r.issues),
+                scoped fn(mut b: Built, place: Place, item: u32, i: u64) -> bool {
+                    issue(mut b, admit, p, r.issues[i], place, item)
+                },
+            )
+        } else {
+            word(
+                mut out,
+                dest,
+                1,
+                if r.truncated {
+                    1
+                } else {
+                    0
+                },
+            )
+            true
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// Validation uses the evaluator's zero seed, including the domain-separated
+// strong map key. The caller's prepared key belongs to the published image.
+pkg fn derived_key(label: Bytes) -> u64 {
+    let mut s = Sip(
+        v0: 0x736f6d6570736575,
+        v1: 0x646f72616e646f6d,
+        v2: 0x6c7967656e657261,
+        v3: 0x7465646279746573,
+        length: 0,
+    )
+    let n = list.len(label)
+    let mut i = 0u64
+    while i + 8 <= n {
+        compress(mut s, list.word_le::[u64](label, i))
+        i += 8
+    }
+    let mut tail = n << 56
+    for j in i .. n {
+        tail |= int.widen::[u8, u64](label[j]) << (8 * (j - i))
+    }
+    compress(mut s, tail)
+    s.v2 ^= 255
+    round(mut s)
+    round(mut s)
+    round(mut s)
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}
+
+pub fn validation_key() -> MapKey {
+    let a = derived_key(string.as_bytes("hirsel.map.strong.0"))
+    let b = derived_key(string.as_bytes("hirsel.map.strong.1"))
+    MapKey(
+        k0: a ^ 0x736f6d6570736575,
+        k1: b ^ 0x646f72616e646f6d,
+        k2: a ^ 0x6c7967656e657261,
+        k3: b ^ 0x7465646279746573,
+    )
+}
+
+fn private_block(_: u64) -> bool {
+    true
+}
+
+pub fn build_hook_blocks(
+    p: source.plan.Plan,
+    hook: source.plan.Hook,
+    doc: source.hdata.Document,
+    id: source.hdata.NodeId,
+    room: u64,
+) -> Result[(List[ArgBlock], Bytes), ()] {
+    let mut input: List[ArgBlock] = list.new()
+    let node = view p.nodes[int.widen::[u32, u64](hook.value)]
+    if node.size != 0 {
+        let mut shape = 0u64
+        while shape < list.len(p.schema.shapes) {
+            if p.schema.shapes[shape] == Named(hook.nominal) {
+                break
+            }
+            shape += 1
+        }
+        if shape == list.len(p.schema.shapes) {
+            return Error(())
+        }
+        let mut out = Built(blocks: list.new())
+        if !block(mut out, private_block, None, node.size, node.align, 0, false) {
+            return Error(())
+        }
+        let first = Target(
+            from: Written(id),
+            shape: int.narrow(shape),
+            at: Place(block: 0, offset: 0),
+            node: hook.value,
+        )
+        if !value(mut out, private_block, p, doc, validation_key(), take first) {
+            return Error(())
+        }
+        for i in 0u64 .. list.len(out.blocks) {
+            let at = option.unwrap_or(out.blocks[i].parent, Place(block: 0, offset: 0))
+            let data = replace(mut out.blocks[i].bytes, list.new())
+            list.push(
+                mut input,
+                ArgBlock(bytes: take data, parent: int.widen(at.block), offset: at.offset),
+            )
+        }
+    }
+    let check = view p.nodes[int.widen::[u32, u64](hook.check)]
+    let Record(fields) = check.body else {
+        return Error(())
+    }
+    let mut sink: Bytes = list.new()
+    list.fill(mut sink, check.size, 0u8)
+    for f in fields {
+        if f.name == "room" && f.offset <= check.size && check.size - f.offset >= 8 {
+            list.set_word_le(mut sink, f.offset, room)
+            return Ok((take input, take sink))
+        }
+    }
+    Error(())
+}

@@ -90,15 +90,18 @@ version, the cost schedule version, the type's path and the hook's code address
 schema source map lists the byte range of the declaration, its rule, its hook
 and each field. It has its own version and digest and is no part of the
 artifact identity, so a comment or a moved declaration changes only the map.
-The witness of a hooked type carries a rule image: the closed core code of
-each hook its descriptor declares, in descriptor order, addressed by those
-artifact identities. Every engine runs that image on the same executor. A host
-reader runs a hooked root from the same compiler witness and rule image, on the
-canonical evaluator its process installs, so its report is the guest's. A
-built-in hooked root ships that pair with the toolchain, beside the SHA-256 of
-the joined schema source it was built from; the build refuses a missing,
-stale or orphaned pair and runs no generator. A host reader refuses a hooked
-descriptor that carries no rule image, or in a process with no engine.
+The witness of a hooked type binds each hook its descriptor declares, in
+descriptor order, by those artifact identities and rule sites. Static
+`std.data.witness` compilation compiles reachable hooks natively through the
+same backend, while dynamic or untrusted rule images and host readers
+independently admit and run the closed core rule image on the canonical
+evaluator. Both paths preserve identical observable semantics: rule identity,
+the precise Price Schedule 1 step, byte and activation accounting, bounded
+host stack, typed faults, cleanup, source spans and issue order. A built-in
+hooked root ships its witness and rule image with the toolchain, beside the
+SHA-256 of the joined schema source it was built from; the build refuses a
+missing, stale or orphaned pair and runs no generator. A host reader refuses a
+hooked descriptor that carries no rule image, or in a process with no engine.
 
 **Admission.** Parse one document through EOF and check the whole root's
 structure. After a bad slot, continue only at a known sibling boundary.

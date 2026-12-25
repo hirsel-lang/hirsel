@@ -1,0 +1,369 @@
+type Caps {
+    issues: u64,
+    steps: u64,
+    space: u64
+}
+
+const ROOMY: Caps = Caps(issues: 16, steps: 1048576, space: 1048576)
+
+/// `data_schema_laws`' interpreter side: one checked module, one witness per root.
+type Interpreter {
+    v: data_schema.Validation,
+    rules: List[evaluator.hook_ops.Rule],
+}
+
+fn role(r: evaluator.validate.Role) -> String {
+    match r {
+        Value => "value",
+        Label => "label",
+        MapKey => "key",
+        Omitted => "omitted",
+        DeclaredDefault => "default",
+    }
+}
+
+fn native_role(r: std.data.Role) -> String {
+    match r {
+        Value => "value",
+        Label => "label",
+        MapKey => "key",
+        Omitted => "omitted",
+        DeclaredDefault => "default",
+    }
+}
+
+fn limit(kind: evaluator.validate.LimitKind) -> String {
+    match kind {
+        Diagnostics => "diagnostics",
+        ValidationSteps => "validation_steps",
+        ValidationBytes => "validation_bytes",
+        Activations => "activations",
+        _ => "reader",
+    }
+}
+
+fn interpreted(w: Interpreter, raw: Bytes, caps: Caps) -> String {
+    let limits = evaluator.validate.Limits(
+        input_bytes: 4096,
+        depth: 64,
+        nodes: 4096,
+        collection: 4096,
+        decoded_bytes: 65536,
+        comparison_bytes: 65536,
+        diagnostics: caps.issues,
+        validation_steps: caps.steps,
+        validation_bytes: caps.space,
+    )
+    let checked = evaluator.validate.validate(
+        w.v.plan,
+        w.v.ops,
+        w.rules,
+        list.len(w.v.ops),
+        limits,
+        raw,
+        scoped fn(_: u64) -> bool {
+            true
+        },
+        scoped fn(_: u64) -> bool {
+            false
+        },
+        scoped fn(_: u64) {},
+    )
+    let r = view checked.report
+    let mut out = match r.verdict {
+        Valid => "ok",
+        Invalid => "invalid",
+        Limit(kind) => "limit \(limit(kind))",
+        ValidatorFault(k) => {
+            let site = view w.rules[int.widen(k)]
+            "fault \(site.source) \(site.start) \(site.end)"
+        },
+        Witness => "witness",
+        Workspace => "workspace",
+        Refused => "refused",
+        Cancelled => "cancelled",
+    }
+    string.push(mut out, " \(r.truncated)")
+    for i in r.issues {
+        // The shared reader words its own refusals; only a rule's issue names its text here.
+        if let Some((code, message)) = i.detail {
+            string.push(mut out, "\n\(code)|\(message)")
+        } else {
+            string.push(mut out, "\nreader")
+        }
+        for step in i.path {
+            string.push(mut out, "/\(step)")
+        }
+        string.push(mut out, " \(role(i.role)) \(i.primary.start) \(source.lex.end(i.primary))")
+        if let Some(at) = i.related {
+            string.push(mut out, " \(role(i.related_role)) \(at.start) \(source.lex.end(at))")
+        }
+    }
+    out
+}
+
+fn native_limits(caps: Caps) -> std.data.Limits {
+    std.data.Limits(
+        input_bytes: 4096,
+        depth: 64,
+        nodes: 4096,
+        collection: 4096,
+        decoded_bytes: 65536,
+        comparison_bytes: 65536,
+        diagnostics: caps.issues,
+        validation_steps: caps.steps,
+        validation_bytes: caps.space,
+    )
+}
+
+fn native_run[T](w: std.data.Witness[T], raw: Bytes, caps: Caps) -> String {
+    let Error(r) = std.data.decode(w, raw, native_limits(caps)) else {
+        return "ok false"
+    }
+    let mut out = match r.outcome {
+        Invalid => "invalid",
+        Limit(kind) => "limit \(kind)",
+        ValidatorFault(site) => "fault \(site.source) \(site.span.start) \(site.span.end)",
+    }
+    string.push(mut out, " \(r.truncated)")
+    for i in r.issues {
+        if string.starts_with(i.code, "data.") {
+            string.push(mut out, "\nreader")
+        } else {
+            string.push(mut out, "\n\(i.code)|\(i.message)")
+        }
+        for step in i.path {
+            string.push(mut out, "/\(step)")
+        }
+        string.push(
+            mut out, " \(native_role(i.primary.role)) \(i.primary.span.start) \(i.primary.span.end)",
+        )
+        if let Some(at) = i.related {
+            string.push(mut out, " \(native_role(at.role)) \(at.span.start) \(at.span.end)")
+        }
+    }
+    out
+}
+
+fn same[T](
+    w: Interpreter,
+    n: std.data.Witness[T],
+    raw: Bytes,
+    caps: Caps,
+) -> Result[String, String] {
+    let want = interpreted(w, raw, caps)
+    let got = native_run(n, raw, caps)
+    if want != got {
+        let text = option.unwrap_or(result.ok(string.from_utf8(clone(raw))), "bytes")
+        return Error(
+            "\(text) at issues \(caps.issues) steps \(caps.steps) bytes \(caps.space)\ninterpreted: \(want)\nnative: \(got)",
+        )
+    }
+    Ok(want)
+}
+
+/// The least `steps` (or `space`) at which the interpreter no longer reports that limit.
+fn need(w: Interpreter, raw: Bytes, steps: bool) -> u64 {
+    let stop = if steps {
+        "limit validation_steps"
+    } else {
+        "limit validation_bytes"
+    }
+    let mut lo = 0u64
+    let mut hi = 1048576u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let caps = if steps {
+            Caps(issues: 16, steps: mid, space: 1048576)
+        } else {
+            Caps(issues: 16, steps: 1048576, space: mid)
+        }
+        if string.starts_with(interpreted(w, raw, caps), stop) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Every diagnostic cap to 4, every step and byte allowance near both ends of the run, and a
+/// spread of joint allowances between, where the order of the stops shows.
+fn sweep[T](w: Interpreter, n: std.data.Witness[T], raw: Bytes) -> Result[(), String] {
+    for issues in 0u64 .. 5 {
+        let _ = same(w, n, raw, Caps(issues: issues, steps: 1048576, space: 1048576))?
+    }
+    let steps = need(w, raw, true)
+    let space = need(w, raw, false)
+    for d in 0u64 .. 40 {
+        for s in [d, int.saturating_sub(steps + 2, d)] {
+            let _ = same(w, n, raw, Caps(issues: 16, steps: s, space: 1048576))?
+        }
+        for b in [d, int.saturating_sub(space + 2, d)] {
+            let _ = same(w, n, raw, Caps(issues: 16, steps: 1048576, space: b))?
+        }
+    }
+    let mut x = 0x9e3779b97f4a7c15u64
+    for _ in 0u64 .. 300 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        let caps = Caps(
+            issues: x % 4,
+            steps: (x >> 8) % (steps + 2),
+            space: (x >> 32) % (space + space / 4 + 2),
+        )
+        let _ = same(w, n, raw, caps)?
+    }
+    Ok(())
+}
+
+fn load(d: Dir) -> Result[(source.syntax.Module, check.Checked), String] waits {
+    let mut raw: Bytes = list.new()
+    let mut ends: List[u64] = list.new()
+    for path in [
+        "core/std/data.hirsel",
+        "compiler/hirsel-compiler/tests/hook_parity_rules.hirsel",
+    ] {
+        let mut text = string.new()
+        std.file.read_string(d, mut text, path) ?=> |_| "cannot read \(path)"
+        list.append(mut raw, string.as_bytes(text))
+        list.push(mut ends, list.len(raw))
+    }
+    let Ok(take m) = check.read_units(take raw, ["std.data", "main"], ends, 1048576) else {
+        return Error("the rules do not parse")
+    }
+    let mut m = take m
+    match check.check(mut m) {
+        Ok(take c) => Ok((take m, take c)),
+        Error(e) => Error("the rules do not check: \(e.message)"),
+    }
+}
+
+fn root(m: source.syntax.Module, c: check.Checked, name: String) -> Result[Interpreter, String] {
+    for i in 0u64 .. list.len(m.records) {
+        if check.spelled(m, m.records[i].name, name) {
+            let Ok(take v) = data_schema.compile(m, c, "app", int.narrow(i)) else {
+                return Error("no rule image for \(name)")
+            }
+            let Ok(take rules) = evaluator.hook_ops.open(v.ops) else {
+                return Error("the rule image of \(name) is refused")
+            }
+            return Ok(Interpreter(v: take v, rules: take rules))
+        }
+    }
+    Error("no type \(name)")
+}
+
+/// A witness made in one function, kept in a record and decoded through another.
+type Held[T] {
+    witness: std.data.Witness[T],
+}
+
+fn tree_witness() -> std.data.Witness[hook_parity_rules.Tree] {
+    std.data.witness("app")
+}
+
+fn through[T](h: Held[T], w: Interpreter, docs: List[Bytes]) -> Result[(), String] {
+    for raw in docs {
+        sweep(w, h.witness, raw)?
+    }
+    Ok(())
+}
+
+/// bug: The native hook of a static witness and the interpreter of the same rule image differ in
+/// a value, an issue, its order, an origin, a rule site, the truncation, or the step, byte,
+/// activation or diagnostic at which a run stops.
+/// oracle: the interpreter, over one source file that both sides compile.
+@test
+fn native_hooks_report_what_the_interpreter_reports(d: Dir) -> Result[(), String] waits {
+    let (m, c) = load(d)?
+    let scalars: std.data.Witness[hook_parity_rules.Scalars] = std.data.witness("app")
+    through(
+        Held(witness: scalars),
+        root(m, c, "Scalars")?,
+        [
+            b"app.Scalars(a: 1, b: 9, c: 7, d: 5, e: 1.5, f: 'x', g: true)",
+            b"app.Scalars(a: 6, b: -300, c: 4294967295, d: 5, e: 4.76, f: '\xc3\xa9', g: true)",
+            b"app.Scalars(a: 7, b: -1, c: 6, d: -9223372036854775808, e: -0.0, f: 'a', g: true)",
+            b"app.Scalars(a: 256, b: 1, c: 6, d: 1, e: 1.0, f: 'a', g: 2)",
+        ],
+    )?
+    let texts: std.data.Witness[hook_parity_rules.Texts] = std.data.witness("app")
+    through(
+        Held(witness: texts),
+        root(m, c, "Texts")?,
+        [
+            b"app.Texts(name: \"\", raw: [], note: None)",
+            b"app.Texts(name: \"root\", raw: [255, 45, 1], note: Some(\"a\\tb\\nc\"))",
+            b"app.Texts(name: \"admins\", raw: [1], note: Some(\"caf\xc3\xa9\"))",
+            b"app.Texts(name: \"open, raw: [1])",
+        ],
+    )?
+    let ordered: std.data.Witness[hook_parity_rules.Ordered] = std.data.witness("app")
+    through(
+        Held(witness: ordered),
+        root(m, c, "Ordered")?,
+        [
+            b"app.Ordered(xs: [], names: [])",
+            b"app.Ordered(xs: [1, 2, 9, 4, 3], names: [\"a\", \"b\", \"a\", \"a\"])",
+            b"app.Ordered(xs: [2, 4294967296], names: [])",
+        ],
+    )?
+    let table: std.data.Witness[hook_parity_rules.Table] = std.data.witness("app")
+    through(
+        Held(witness: table),
+        root(m, c, "Table")?,
+        [
+            b"app.Table(env: [], want: \"x\")",
+            b"app.Table(env: [(\"a\", 1), (\"bb\", 0), (\"long key one\", 1), (\"c\", 0), (\"d\", 5), (\"e\", 6), (\"f\", 7), (\"g\", 8), (\"h\", 9)], want: \"bb\")",
+            b"app.Table(env: [(\"a\", 1), (\"a\", 2)], want: \"a\")",
+        ],
+    )?
+    let choice: std.data.Witness[hook_parity_rules.Choice] = std.data.witness("app")
+    through(
+        Held(witness: choice),
+        root(m, c, "Choice")?,
+        [
+            b"app.Choice(mode: Off)",
+            b"app.Choice(mode: Fixed(9), cap: Some(8))",
+            b"app.Choice(mode: Range(9, 4), cap: Some(3))",
+            b"app.Choice(mode: Named(\"four\"), cap: Some(4))",
+        ],
+    )?
+    through(
+        Held(witness: tree_witness()),
+        root(m, c, "Tree")?,
+        [
+            b"app.Tree(first: Leaf(n: 1), rest: [], by_name: [], cap: 9)",
+            b"app.Tree(first: Leaf(n: 0), rest: [Leaf(n: 4), Leaf(n: 0), Leaf(n: 7)], by_name: [(\"z\", Leaf(n: 0)), (\"a\", Leaf(n: 2))], cap: 3)",
+        ],
+    )?
+    let faulty: std.data.Witness[hook_parity_rules.Faulty] = std.data.witness("app")
+    through(
+        Held(witness: faulty),
+        root(m, c, "Faulty")?,
+        [
+            b"app.Faulty(n: 0, xs: [1, 2])",
+            b"app.Faulty(n: 2, xs: [1])",
+            b"app.Faulty(n: 2, xs: [1, 0])",
+            b"app.Faulty(n: 3, xs: [7, 2])",
+            b"app.Faulty(n: 4, xs: [7, 5])",
+        ],
+    )?
+    let quota: std.data.Witness[hook_parity_rules.Quota] = std.data.witness("app")
+    through(
+        Held(witness: quota),
+        root(m, c, "Quota")?,
+        [
+            b"app.Quota(xs: [1, 2], named: [(\"a\", 3), (\"b\", 4)])",
+            b"app.Quota(xs: [60, 2], named: [(\"a\", 30), (\"b\", 9)])",
+        ],
+    )?
+    let deep: std.data.Witness[hook_parity_rules.Deep] = std.data.witness("app")
+    through(
+        Held(witness: deep),
+        root(m, c, "Deep")?,
+        [b"app.Deep(n: 3)", b"app.Deep(n: 62)", b"app.Deep(n: 63)", b"app.Deep(n: 100000)"],
+    )
+}
