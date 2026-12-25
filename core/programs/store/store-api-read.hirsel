@@ -347,18 +347,27 @@ pub fn copy_env[E: inert](env: E) -> E {
 }
 
 // `low` and `high` bound the part being read; `rest` holds the parts after it, last first.
+type SpanCursor: send =
+    NoSpanCursor
+    | PageSpan(pages.PageRange)
+    | SharedSpan(capture.SharedRange)
+    | CheckpointSpan(pages.PageRange, Option[manifest.CheckpointCursor])
+
+type SpanRun: send {
+    low: Bytes,
+    high: Bytes,
+    rest: List[(Bytes, Bytes)],
+    last: Option[Bytes],
+    cursor: SpanCursor
+}
+
+type SpanState: send = SpanDone | SpanActive(SpanRun)
+
 // `app` is whether an application Reader opened it, so its parts skip the reserved ranges.
 pub opaque type SpanRows: send {
     capture: Snapshot,
     app: bool,
-    low: Bytes,
-    high: Bytes,
-    rest: List[(Bytes, Bytes)],
-    cursor: Option[pages.PageRange],
-    shared_cursor: Option[capture.SharedRange],
-    checkpoint: Option[manifest.CheckpointCursor],
-    last: Option[Bytes],
-    done: bool
+    state: SpanState
 }
 
 pub fn open_span_changes(
@@ -370,30 +379,25 @@ pub fn open_span_changes(
     read_access(r, s)?
     let mut rest = visible_spans(r, s, lo, hi)?
     list.reverse(mut rest)
-    let (low, high, done) = match list.pop(mut rest) {
-        Some(take first) => {
-            let (take first_low, take first_high) = take first
-            (take first_low, take first_high, false)
-        },
-        None => (list.new(), list.new(), true),
-    }
+    let first = list.pop(mut rest)
     let tree = reader_collections(r, s)?
     manifest.disk_allocation(
         scoped fn() -> Result[SpanRows, Error] {
             let mut captured: Snapshot = clone(s)
             captured.roots.collections = pages.share_page_tree(tree)
-            Ok(SpanRows(
-                capture: take captured,
-                app: r.app,
-                low: clone(low),
-                high: clone(high),
-                rest: clone(rest),
-                cursor: None,
-                shared_cursor: None,
-                checkpoint: None,
-                last: None,
-                done: done,
-            ))
+            let state = match first {
+                Some(
+                    (first_low, first_high),
+                ) => SpanActive(SpanRun(
+                    low: clone(first_low),
+                    high: clone(first_high),
+                    rest: clone(rest),
+                    last: None,
+                    cursor: NoSpanCursor,
+                )),
+                None => SpanDone,
+            }
+            Ok(SpanRows(capture: take captured, app: r.app, state: take state))
         },
     )
 }
@@ -407,14 +411,14 @@ fn checkpoint_span_step(
     low: Bytes,
     high: Bytes,
     previous: Option[Bytes],
-    mut outer: Option[pages.PageRange],
-    mut inner: Option[manifest.CheckpointCursor],
+    mut cursor: SpanCursor,
 ) -> Result[Option[(Bytes, Arc[Bytes], Bytes)], Error] waits {
     let d = snapshot_checkpoint_dir(s)?
     let tree = view s.roots.collections
-    if option.is_none(outer) {
-        outer = Some(
-            manifest.disk_allocation(
+    let (mut rows, mut inner) = match replace(mut cursor, NoSpanCursor) {
+        CheckpointSpan(take outer, take child) => (take outer, take child),
+        _ => {
+            let outer = manifest.disk_allocation(
                 scoped fn() -> Result[pages.PageRange, Error] {
                     let from = match previous {
                         Some(key) => pager.scan_page_after(key)?,
@@ -422,66 +426,67 @@ fn checkpoint_span_step(
                     }
                     byte_cursor(tree, Included(take from), high)
                 },
+            )?
+            (take outer, None)
+        },
+    }
+    loop forever {
+        if let Some(mut child) = replace(mut inner, None) {
+            if let Some((suffix, take raw)) = manifest.checkpoint_next(d, mut child)? {
+                let key = catalog.logical_key(rows.collection, suffix)?
+                let resume = read.diff_key(key)?
+                cursor = CheckpointSpan(take rows, Some(take child))
+                return Ok(Some((take key, arc.new(take raw), take resume)))
+            }
+        }
+        let mut leading: Bytes = list.new()
+        let Some(
+            slot,
+        ) = page_layout.cursor_next_key(mut rows.listed, mut leading, list.new()) else {
+            cursor = CheckpointSpan(take rows, None)
+            return Ok(None)
+        }
+        let Some(descriptor) = page_layout.cursor_value(rows.listed, slot) else {
+            return Error(pages.malformed(0))
+        }
+        if pages.collection_descriptor(descriptor).kind == CellCollection {
+            if !pages.range_has_cell(rows, leading) {
+                continue
+            }
+            if let Some(raw) = pages.inline_cell(descriptor) {
+                let resume = read.diff_key(leading)?
+                let value = arc.new(read.diff_key(raw)?)
+                cursor = CheckpointSpan(take rows, None)
+                return Ok(Some((take leading, take value, take resume)))
+            }
+        }
+        rows.collection = list.word_be(leading, 0)
+        let from = match view rows.start {
+            Some(key) if key > leading => view key,
+            _ => view leading,
+        }
+        let until = if list.len(high) < 4 {
+            catalog.prefix(rows.collection + 1)?
+        } else {
+            read.diff_key(high)?
+        }
+        inner = Some(
+            manifest.checkpoint_cursor_mode(
+                d,
+                backing,
+                tree.root,
+                leading,
+                from,
+                until,
+                false,
+                match view r.lazy_cache {
+                    Some(cache) => Some(latest.handle(cache)),
+                    None => None,
+                },
+                false,
             )?,
         )
     }
-    if let Some(mut rows) = outer {
-        loop forever {
-            if let Some(mut cursor) = inner {
-                if let Some((suffix, take raw)) = manifest.checkpoint_next(d, mut cursor)? {
-                    let key = catalog.logical_key(rows.collection, suffix)?
-                    let resume = read.diff_key(key)?
-                    return Ok(Some((take key, arc.new(take raw), take resume)))
-                }
-            }
-            inner = None
-            let mut leading: Bytes = list.new()
-            let Some(
-                slot,
-            ) = page_layout.cursor_next_key(mut rows.listed, mut leading, list.new()) else {
-                return Ok(None)
-            }
-            let Some(descriptor) = page_layout.cursor_value(rows.listed, slot) else {
-                return Error(pages.malformed(0))
-            }
-            if pages.collection_descriptor(descriptor).kind == CellCollection {
-                if !pages.range_has_cell(rows, leading) {
-                    continue
-                }
-                if let Some(raw) = pages.inline_cell(descriptor) {
-                    let resume = read.diff_key(leading)?
-                    return Ok(Some((take leading, arc.new(read.diff_key(raw)?), take resume)))
-                }
-            }
-            rows.collection = list.word_be(leading, 0)
-            let from = match view rows.start {
-                Some(key) if key > leading => view key,
-                _ => view leading,
-            }
-            let until = if list.len(high) < 4 {
-                catalog.prefix(rows.collection + 1)?
-            } else {
-                read.diff_key(high)?
-            }
-            inner = Some(
-                manifest.checkpoint_cursor_mode(
-                    d,
-                    backing,
-                    tree.root,
-                    leading,
-                    from,
-                    until,
-                    false,
-                    match view r.lazy_cache {
-                        Some(cache) => Some(latest.handle(cache)),
-                        None => None,
-                    },
-                    false,
-                )?,
-            )
-        }
-    }
-    fail("missing span range")
 }
 
 pub fn next_span_change(r: Reader, mut rows: SpanRows) -> Result[Option[Change], Error] waits {
@@ -491,65 +496,86 @@ pub fn next_span_change(r: Reader, mut rows: SpanRows) -> Result[Option[Change],
         return Error(Foreign)
     }
     loop forever {
-        if rows.done {
+        let mut finished = false
+        match rows.state {
+            SpanDone => return Ok(None),
+            SpanActive(mut active) => {
+                let selected = if let Some(inventory) = view rows.capture.roots.collections.paging {
+                    snapshot_tiered_span_step(
+                        r,
+                        rows.capture,
+                        inventory,
+                        active.low,
+                        active.high,
+                        active.last,
+                    )?
+                } else if let Some(backing) = view rows.capture.roots.collections.checkpoint {
+                    checkpoint_span_step(
+                        r,
+                        rows.capture,
+                        backing,
+                        active.low,
+                        active.high,
+                        active.last,
+                        mut active.cursor,
+                    )?
+                } else if let Some(shared) = view rows.capture.shared {
+                    let mut held = match replace(mut active.cursor, NoSpanCursor) {
+                        SharedSpan(take cursor) => Some(take cursor),
+                        _ => None,
+                    }
+                    let step = read.shared_memory_span_step(
+                        mut held,
+                        shared,
+                        active.low,
+                        active.high,
+                        active.last,
+                    )
+                    if let Some(take cursor) = take held {
+                        active.cursor = SharedSpan(take cursor)
+                    }
+                    (take step)?
+                } else {
+                    let mut held = match replace(mut active.cursor, NoSpanCursor) {
+                        PageSpan(take cursor) => Some(take cursor),
+                        _ => None,
+                    }
+                    let step = memory_span_step(
+                        mut held,
+                        rows.capture.roots.collections,
+                        active.low,
+                        active.high,
+                        active.last,
+                    )
+                    if let Some(take cursor) = take held {
+                        active.cursor = PageSpan(take cursor)
+                    }
+                    (take step)?
+                }
+                match take selected {
+                    Some((take key, take value, take resume)) => {
+                        active.last = Some(take resume)
+                        return Ok(Some(Change(tree_key: take key, value: Some(take value))))
+                    },
+                    None => (),
+                }
+                match list.pop(mut active.rest) {
+                    Some(take part) => {
+                        let (take next_low, take next_high) = take part
+                        active.low = take next_low
+                        active.high = take next_high
+                        active.cursor = NoSpanCursor
+                        active.last = None
+                    },
+                    None => {
+                        finished = true
+                    },
+                }
+            },
+        }
+        if finished {
+            rows.state = SpanDone
             return Ok(None)
-        }
-        let selected = if let Some(inventory) = view rows.capture.roots.collections.paging {
-            snapshot_tiered_span_step(r, rows.capture, inventory, rows.low, rows.high, rows.last)?
-        } else if let Some(backing) = view rows.capture.roots.collections.checkpoint {
-            match checkpoint_span_step(
-                r,
-                rows.capture,
-                backing,
-                rows.low,
-                rows.high,
-                rows.last,
-                mut rows.cursor,
-                mut rows.checkpoint,
-            ) {
-                Ok(take item) => take item,
-                Error(take problem) => {
-                    rows.cursor = None
-                    rows.checkpoint = None
-                    return Error(take problem)
-                },
-            }
-        } else if let Some(shared) = view rows.capture.shared {
-            read.shared_memory_span_step(
-                mut rows.shared_cursor,
-                shared,
-                rows.low,
-                rows.high,
-                rows.last,
-            )?
-        } else {
-            memory_span_step(
-                mut rows.cursor,
-                rows.capture.roots.collections,
-                rows.low,
-                rows.high,
-                rows.last,
-            )?
-        }
-        match take selected {
-            Some((take key, take value, take resume)) => {
-                rows.last = Some(take resume)
-                return Ok(Some(Change(tree_key: take key, value: Some(take value))))
-            },
-            None => (),
-        }
-        match list.pop(mut rows.rest) {
-            Some(take part) => {
-                let (take next_low, take next_high) = take part
-                rows.low = take next_low
-                rows.high = take next_high
-                rows.cursor = None
-                rows.shared_cursor = None
-                rows.last = None
-            },
-            None => {
-                rows.done = true
-            },
         }
     }
 }
@@ -1336,9 +1362,7 @@ pub opaque scoped type IndexEntries[J, K, P] {
     kind: IndexKind,
     key: std.codec.Key[J],
     primary: std.codec.Key[K],
-    payload: Option[Arc[Readers[P]]],
-    payload_codec: std.codec.Codec[P],
-    lendable: bool
+    payload: IndexPayload[P]
 }
 
 /// A signed-byte code a `next_i8_entry` step passes on: lent from the page when the row
@@ -1382,19 +1406,11 @@ pub fn entries[J, K, V, P](
         key: ix.key,
         primary: ix.primary,
         payload: clone(ix.payload),
-        payload_codec: ix.payload_codec,
-        lendable: ix.lendable,
     ))
 }
 
 pub fn next_entry[J, K, P](mut r: IndexEntries[J, K, P]) -> Result[Option[(J, K, P)], Error] {
-    let (
-        id,
-        kind,
-        index_key,
-        primary,
-        payload_codec,
-    ) = (r.id, r.kind, r.key, r.primary, r.payload_codec)
+    let (id, kind, index_key, primary) = (r.id, r.kind, r.key, r.primary)
     step_entry(
         mut r.cursor,
         r.read,
@@ -1407,7 +1423,7 @@ pub fn next_entry[J, K, P](mut r: IndexEntries[J, K, P]) -> Result[Option[(J, K,
         scoped fn(
             key: Bytes,
             raw: Bytes,
-            row_readers: Option[Arc[Readers[P]]],
+            index_payload: IndexPayload[P],
         ) -> Result[(J, K, P), Error] {
             let (
                 take j,
@@ -1415,9 +1431,9 @@ pub fn next_entry[J, K, P](mut r: IndexEntries[J, K, P]) -> Result[Option[(J, K,
                 start,
             ) = read.entry_parts(kind == Unique, index_key, primary, key, raw)?
             let payload = list.slice(raw, start, list.len(raw))
-            let value = match row_readers {
-                Some(registered) => row_value(registered, id, payload)?,
-                None => (catalog.decoded(std.codec.decode(payload_codec, payload)))?,
+            let value = match index_payload {
+                VersionedPayload(registered, _) => row_value(registered, id, payload)?,
+                DirectPayload(codec) => (catalog.decoded(std.codec.decode(codec, payload)))?,
             }
             Ok((take j, take k, take value))
         },
@@ -1431,14 +1447,7 @@ pub fn next_i8_entry[K, T](
     mut r: IndexEntries[(), K, List[i8]],
     visit: scoped[view] fn(take K, I8Code) -> T,
 ) -> Result[Option[T], Error] {
-    let (
-        id,
-        kind,
-        index_key,
-        primary,
-        payload_codec,
-        lendable,
-    ) = (r.id, r.kind, r.key, r.primary, r.payload_codec, r.lendable)
+    let (id, kind, index_key, primary) = (r.id, r.kind, r.key, r.primary)
     step_entry(
         mut r.cursor,
         r.read,
@@ -1451,38 +1460,32 @@ pub fn next_i8_entry[K, T](
         scoped fn(
             key: Bytes,
             raw: Bytes,
-            row_readers: Option[Arc[Readers[List[i8]]]],
+            index_payload: IndexPayload[List[i8]],
         ) -> Result[T, Error] {
             let (_, take k, start) = read.entry_parts(kind == Unique, index_key, primary, key, raw)?
-            pass_i8_code(
-                row_readers,
-                payload_codec,
-                lendable,
-                id,
-                take k,
-                list.slice(raw, start, list.len(raw)),
-                visit,
-            )
+            pass_i8_code(index_payload, id, take k, list.slice(raw, start, list.len(raw)), visit)
         },
     )
 }
 
 fn pass_i8_code[K, T](
-    readers: Option[Arc[Readers[List[i8]]]],
-    codec: std.codec.Codec[List[i8]],
-    lendable: bool,
+    index_payload: IndexPayload[List[i8]],
     id: u32,
     take k: K,
     payload: Bytes,
     visit: scoped fn(take K, I8Code) -> T,
 ) -> Result[T, Error] {
-    let Some(registered) = readers else {
-        return Ok(visit(take k, Owned((catalog.decoded(std.codec.decode(codec, payload)))?)))
+    match index_payload {
+        DirectPayload(
+            codec,
+        ) => Ok(visit(take k, Owned((catalog.decoded(std.codec.decode(codec, payload)))?))),
+        VersionedPayload(registered, lendable) => {
+            if lendable && read.lends_codes(registered.current, payload) {
+                return Ok(visit(take k, Lent(list.slice(payload, 6, list.len(payload)))))
+            }
+            Ok(visit(take k, Owned(row_value(registered, id, payload)?)))
+        },
     }
-    if lendable && read.lends_codes(registered.current, payload) {
-        return Ok(visit(take k, Lent(list.slice(payload, 6, list.len(payload)))))
-    }
-    Ok(visit(take k, Owned(row_value(registered, id, payload)?)))
 }
 
 pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Error] {
@@ -1677,8 +1680,8 @@ fn step_entry[P, T](
     mut low: Bytes,
     high: Bytes,
     id: u32,
-    payload: Option[Arc[Readers[P]]],
-    visit: scoped[view] fn(Bytes, Bytes, Option[Arc[Readers[P]]]) -> Result[T, Error],
+    payload: IndexPayload[P],
+    visit: scoped[view] fn(Bytes, Bytes, IndexPayload[P]) -> Result[T, Error],
 ) -> Result[Option[T], Error] {
     let row = read.step_entry(
         mut cursor,
@@ -1697,14 +1700,6 @@ fn step_entry[P, T](
         Some(take result) => Ok(Some((take result)?)),
         None => Ok(None),
     }
-}
-
-fn lends_i8_rows[P](payload: Option[Arc[Readers[P]]]) -> bool {
-    let codec: Option[std.codec.Codec[P]] = match payload {
-        Some(registered) => Some(registered.codec),
-        None => None,
-    }
-    read.lends_i8_rows(codec)
 }
 
 type RowDecoder[K, V] = read.RowDecoder[K, Readers[V]]

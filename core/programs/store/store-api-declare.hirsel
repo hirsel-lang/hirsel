@@ -1,15 +1,25 @@
 pub type Mode = Migrate | Open | Follower
 
+type TableDeclState: key = DeclaringTable | FinalizedTable
+
+type DeclStatus = DeclOk | DeclFailed(Option[String])
+
+fn declare_failed(d: Declare) -> bool {
+    match d.status {
+        DeclOk => false,
+        DeclFailed(_) => true,
+    }
+}
+
 pub opaque type Declare {
     mode: Mode,
     describing: bool,
     inner: catalog.DeclareState,
     plan: SchemaPlan,
-    tables: Map[u32, bool],
+    tables: Map[u32, TableDeclState],
     indexes: Map[u32, ()],
-    failed: bool,
+    status: DeclStatus,
     needs_hydrate: bool,
-    conflict: Option[String],
     versioned: bool,
     // A verify declaration (`declare_verify`): an index whose composite
     // identity changed binds the release's extractor to the stored index
@@ -94,9 +104,8 @@ fn new_declaration(
         plan: take plan,
         tables: map.new(),
         indexes: map.new(),
-        failed: false,
+        status: DeclOk,
         needs_hydrate: false,
-        conflict: None,
         versioned: versioned,
         verifying: None,
         projector_names: map.new(),
@@ -124,7 +133,7 @@ fn validate_local_projector(
     src_id: u32,
     source_catalog_key: catalog.CatalogName,
 ) -> Result[(), Error] {
-    if d.failed {
+    if declare_failed(d) {
         return Error(MigrationFault)
     }
     if !types.same(d.plan.store.hi, d.plan.store.lo, source_store.hi, source_store.lo)
@@ -859,7 +868,7 @@ fn define_index_with[F, J, K, V, P](
     ) -> indexes.IndexRegistration,
 ) -> Result[Index[J, K, V, P], Error] {
     active_table(d, t)?
-    d.failed = true
+    d.status = DeclFailed(None)
     catalog.declaration_name(name)?
     let lookup_key = catalog.catalog_index_key(t.handle.id, name)?
     let (take revision, ends) = index_revision(d.versioned, by, t.handle, key, codec)?
@@ -897,7 +906,7 @@ fn define_index_with[F, J, K, V, P](
         ))
     }
     let planned_index = indexes.IndexRecord(
-        form: Entry(entry_kind_rep(kind), take planned_entry),
+        form: Entry(kind, take planned_entry),
         state: Backfilling(None),
     )
     let mut proposed = indexes.Catalog(
@@ -944,7 +953,7 @@ fn define_index_with[F, J, K, V, P](
         indexes.add_binding(mut d.plan.bindings, take schema_binding)
     }
     map.insert(mut d.indexes, proposed.id, ())
-    d.failed = false
+    d.status = DeclOk
     Ok(take handle)
 }
 
@@ -1012,10 +1021,7 @@ fn settle_index_record(
                     types.capacity(list.try_reserve(mut changed, 1))?
                     list.push(mut changed, catalog.named(name)?)
                     proposed.id = old.id
-                    indexes.set_index_state(
-                        mut proposed,
-                        indexes.copy_build_state(old_index.state)?,
-                    )?
+                    indexes.set_index_state(mut proposed, clone(old_index.state))?
                     Ok(None)
                 } else if indexes.only_code_revision(old, proposed, ends) {
                     Error(IndexRevision(catalog.named(name)?))
@@ -1024,7 +1030,7 @@ fn settle_index_record(
                 }
             } else {
                 proposed.id = old.id
-                indexes.set_index_state(mut proposed, indexes.copy_build_state(old_index.state)?)?
+                indexes.set_index_state(mut proposed, clone(old_index.state))?
                 Ok(None)
             }
         },
@@ -1073,7 +1079,7 @@ fn build_declared_record(
     if option.is_some(d.plan.schema.roots.collections.checkpoint)
         && !transfer.table_is_tiered(d.plan.schema.roots.collections, table_id)? {
         d.needs_hydrate = true
-        d.failed = true
+        d.status = DeclFailed(None)
         return Error(MigrationFault)
     }
     match stage_index_build(
@@ -1089,7 +1095,7 @@ fn build_declared_record(
         take cause,
     ) {
         Error(Conflict(take conflict)) => {
-            d.conflict = Some(clone(conflict))
+            d.status = DeclFailed(Some(clone(conflict)))
             Error(Conflict(take conflict))
         },
         Error(take problem) => Error(take problem),
@@ -1119,7 +1125,7 @@ fn index_payload_readers[P](
 
 pub fn finish[K, V](mut d: Declare, take t: TableDecl[K, V]) -> Result[Table[K, V], Error] {
     if catalog.catalog_prefix(t.handle.catalog_key.key)? != NamedPrefix {
-        d.failed = true
+        d.status = DeclFailed(None)
         return Error(Schema(0))
     }
     finish_declared_row(mut d, take t)
@@ -1144,7 +1150,7 @@ fn undeclared_collections(d: Declare) -> Result[List[(String, u32)], Error] {
             let name = catalog.catalog_collection_name(key)?
             if !std.string.starts_with(name, "hirsel.") {
                 let id: u32 = int.truncate(format.read_le(raw, 1, 4))
-                if option.copied(map.get(d.tables, id)) != Some(true) {
+                if option.copied(map.get(d.tables, id)) != Some(FinalizedTable) {
                     list.push(mut found, (take name, id))
                 }
             }
@@ -1154,11 +1160,10 @@ fn undeclared_collections(d: Declare) -> Result[List[(String, u32)], Error] {
 }
 
 fn complete_declaration(d: Declare) -> Result[(), Error] {
-    if let Some(name) = d.conflict {
-        return Error(Conflict(clone(name)))
-    }
-    if d.failed {
-        return Error(MigrationFault)
+    match d.status {
+        DeclOk => (),
+        DeclFailed(Some(name)) => return Error(Conflict(clone(name))),
+        DeclFailed(None) => return Error(MigrationFault),
     }
     let found = undeclared_collections(d)?
     if list.len(found) != 0 {
@@ -1179,11 +1184,10 @@ fn complete_declaration(d: Declare) -> Result[(), Error] {
 // `complete_declaration`'s check, with every undeclared collection recorded
 // as a refusal (§1.2 "The evolution plan"). The seal makes the check again.
 pub fn refuse_undeclared(mut d: Declare) -> Result[(), Error] {
-    if let Some(name) = d.conflict {
-        return Error(Conflict(clone(name)))
-    }
-    if d.failed {
-        return Error(MigrationFault)
+    match d.status {
+        DeclOk => (),
+        DeclFailed(Some(name)) => return Error(Conflict(clone(name))),
+        DeclFailed(None) => return Error(MigrationFault),
     }
     let found = undeclared_collections(d)?
     for (name, id) in found {
@@ -1333,13 +1337,13 @@ fn refuse_gone(mut d: Declare, name: String) -> Result[(), Error] {
 /// declaration is refused (SE203).
 pub fn former(mut d: Declare, name: String) -> Result[(), Error] {
     catalog.declaration_name(name)?
-    if d.failed {
+    if declare_failed(d) {
         return Error(MigrationFault)
     }
     let held = stored_collection(d, name)?
     if let Some((_, id)) = held {
         if map.contains(d.tables, id) {
-            d.failed = true
+            d.status = DeclFailed(None)
             refuse_statement(mut d.plan, FormerDeclared, name, Some(id))
             return Error(Exists(catalog.named(name)?))
         }
@@ -1353,9 +1357,9 @@ pub fn former(mut d: Declare, name: String) -> Result[(), Error] {
     let Some((key, id)) = held else {
         return Ok(())
     }
-    d.failed = true
+    d.status = DeclFailed(None)
     stage_drop_table_key(mut d.plan, key, id)?
-    d.failed = false
+    d.status = DeclOk
     Ok(())
 }
 
@@ -1375,7 +1379,7 @@ pub fn former_empty(mut d: Declare, names: List[String]) -> Result[(), Error] {
         }
     }
     if list.len(kept) != 0 {
-        d.failed = true
+        d.status = DeclFailed(None)
         for (name, id, _) in kept {
             refuse_statement(mut d.plan, FormerHeld, name, Some(id))
         }
@@ -1396,7 +1400,7 @@ pub fn former_empty(mut d: Declare, names: List[String]) -> Result[(), Error] {
 pub fn renamed(mut d: Declare, from: String, to: String) -> Result[(), Error] {
     catalog.declaration_name(from)?
     catalog.declaration_name(to)?
-    if d.failed {
+    if declare_failed(d) {
         return Error(MigrationFault)
     }
     if from == to {
@@ -1406,14 +1410,14 @@ pub fn renamed(mut d: Declare, from: String, to: String) -> Result[(), Error] {
     let new = stored_collection(d, to)?
     if let Some((_, id)) = old {
         if map.contains(d.tables, id) {
-            d.failed = true
+            d.status = DeclFailed(None)
             refuse_statement(mut d.plan, FormerDeclared, from, Some(id))
             return Error(Exists(catalog.named(from)?))
         }
     }
     if let Some((_, id)) = new {
         if map.contains(d.tables, id) {
-            d.failed = true
+            d.status = DeclFailed(None)
             refuse_statement(mut d.plan, RenamedLate, to, Some(id))
             return Error(Exists(catalog.named(to)?))
         }
@@ -1428,13 +1432,13 @@ pub fn renamed(mut d: Declare, from: String, to: String) -> Result[(), Error] {
         return Ok(())
     }
     if let Some((_, id)) = new {
-        d.failed = true
+        d.status = DeclFailed(None)
         refuse_statement(mut d.plan, RenamedBoth, to, Some(id))
         return Error(Exists(catalog.named(to)?))
     }
-    d.failed = true
+    d.status = DeclFailed(None)
     stage_rename(mut d.plan, old_key, to)?
-    d.failed = false
+    d.status = DeclOk
     Ok(())
 }
 
@@ -1479,7 +1483,7 @@ pub fn evolve[O: codec, N: codec, E: inert + send, A](
     hop: StaticFn[fn(mut Lookup, E, take O) -> Result[N, A]],
 ) -> Result[(), Error] {
     catalog.declaration_name(name)?
-    if d.failed {
+    if declare_failed(d) {
         return Error(MigrationFault)
     }
     stated_early(mut d, name, HopLate)?
@@ -1492,7 +1496,7 @@ pub fn evolve[O: codec, N: codec, E: inert + send, A](
     std.codec.schema(output_codec, mut output) ?=> |_| Schema(0)
     for held in d.hops {
         if held.table == name && held.input == input {
-            d.failed = true
+            d.status = DeclFailed(None)
             refuse_statement(mut d.plan, HopFork, name, None)
             return Error(Exists(catalog.named(name)?))
         }
@@ -1544,7 +1548,7 @@ pub fn evolve[O: codec, N: codec, E: inert + send, A](
 /// with one number. A store with one number, or none, is left alone.
 pub fn compact(mut d: Declare, name: String) -> Result[(), Error] {
     catalog.declaration_name(name)?
-    if d.failed {
+    if declare_failed(d) {
         return Error(MigrationFault)
     }
     stated_early(mut d, name, HopLate)?
@@ -1566,7 +1570,7 @@ fn stated_early(mut d: Declare, name: String, take reason: RefusalReason) -> Res
     if !map.contains(d.tables, id) {
         return Ok(())
     }
-    d.failed = true
+    d.status = DeclFailed(None)
     refuse_statement(mut d.plan, take reason, name, Some(id))
     Error(Exists(catalog.named(name)?))
 }
@@ -1654,12 +1658,12 @@ fn check_line(
             }
             steps += 1
             let Some(found) = onward else {
-                d.failed = true
+                d.status = DeclFailed(None)
                 refuse_statement(mut d.plan, HopLine, name, None)
                 return Error(Exists(catalog.named(name)?))
             }
             if steps > list.len(line) {
-                d.failed = true
+                d.status = DeclFailed(None)
                 refuse_statement(mut d.plan, HopLine, name, None)
                 return Error(Exists(catalog.named(name)?))
             }

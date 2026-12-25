@@ -497,9 +497,10 @@ fn lazy_load_blob_cached(
     Ok(take loaded)
 }
 
+type LazyFrameSource = HotFrame(Arc[page_layout.Page]) | ColdFrame(page_layout.PagePtr, u8, u64)
+
 type LazyFrame {
-    page: Option[Arc[page_layout.Page]],
-    cold: Option[(page_layout.PagePtr, u8, u64)],
+    source: LazyFrameSource,
     slot: u64,
     whole: bool,
     lo: Bytes,
@@ -535,22 +536,14 @@ fn lazy_frame_for_child(
     match take edge {
         HotPage(
             take kid,
-        ) => LazyFrame(
-            page: Some(take kid),
-            cold: None,
-            slot: 0,
-            whole: true,
-            lo: take lo,
-            hi: take hi,
-        ),
+        ) => LazyFrame(source: HotFrame(take kid), slot: 0, whole: true, lo: take lo, hi: take hi),
         ColdPage(ptr) => {
             let row = option.unwrap(page_layout.entry(image, slot))
             let Child(link) = view row.cell else {
                 fail("store: expected branch entry for child slot")
             }
             LazyFrame(
-                page: None,
-                cold: Some((ptr, page_layout.level(image) - 1, link.charge)),
+                source: ColdFrame(ptr, page_layout.level(image) - 1, link.charge),
                 slot: 0,
                 whole: true,
                 lo: take lo,
@@ -567,7 +560,7 @@ fn lazy_walk_key(walk: LazyWalk) -> Option[Bytes] {
     if top.whole {
         return Some(clone(top.lo))
     }
-    let Some(page) = view top.page else {
+    let HotFrame(page) = view top.source else {
         return None
     }
     let mut out: Bytes = list.new()
@@ -591,15 +584,14 @@ fn lazy_walk_subtree(walk: LazyWalk) -> Option[(u64, u8, u64)] {
     if !top.whole {
         return None
     }
-    if let Some(page) = view top.page {
-        let image = page_layout.image_of(page)
-        let (_, charge) = page_layout.totals(page)
-        return Some((page_layout.stamp(image), page_layout.level(image), charge))
+    match view top.source {
+        HotFrame(page) => {
+            let image = page_layout.image_of(page)
+            let (_, charge) = page_layout.totals(page)
+            Some((page_layout.stamp(image), page_layout.level(image), charge))
+        },
+        ColdFrame(ptr, lvl, charge) => Some((ptr.stamp, lvl, charge)),
     }
-    if let Some((ptr, lvl, charge)) = top.cold {
-        return Some((ptr.stamp, lvl, charge))
-    }
-    None
 }
 
 fn lazy_walk_expand(
@@ -612,19 +604,16 @@ fn lazy_walk_expand(
         return Ok(())
     }
     let top = n - 1
-    if option.is_none(walk.path[top].page) {
-        let Some((ptr, _, _)) = walk.path[top].cold else {
-            return Ok(())
-        }
-        let loaded = lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
-        walk.path[top].page = Some(take loaded)
-        walk.path[top].cold = None
+    let page = match view walk.path[top].source {
+        HotFrame(p) => arc.share(p),
+        ColdFrame(ptr, _, _) => {
+            let loaded = lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
+            let shared = arc.share(loaded)
+            walk.path[top].source = HotFrame(take loaded)
+            take shared
+        },
     }
     walk.path[top].whole = false
-    let page = match view walk.path[top].page {
-        Some(p) => arc.share(p),
-        None => fail("store: missing expanded lazy page"),
-    }
     if page_layout.level(page_layout.image_of(page)) != 0 {
         let child = lazy_frame_for_child(page, walk.path[top].lo, walk.path[top].hi, 0)
         walk.path[top].slot = 1
@@ -641,9 +630,9 @@ fn lazy_walk_next(mut walk: LazyWalk) {
     let top = n - 1
     if !walk.path[top].whole {
         walk.path[top].slot += 1
-        let page = match view walk.path[top].page {
-            Some(p) => arc.share(p),
-            None => fail("store: missing leaf lazy page"),
+        let page = match view walk.path[top].source {
+            HotFrame(p) => arc.share(p),
+            ColdFrame(_, _, _) => fail("store: missing leaf lazy page"),
         }
         if walk.path[top].slot < page_layout.count(page_layout.image_of(page)) {
             return
@@ -653,9 +642,9 @@ fn lazy_walk_next(mut walk: LazyWalk) {
     while list.len(walk.path) != 0 forever {
         let parent = list.len(walk.path) - 1
         let slot = walk.path[parent].slot
-        let page = match view walk.path[parent].page {
-            Some(p) => arc.share(p),
-            None => fail("store: missing parent lazy page"),
+        let page = match view walk.path[parent].source {
+            HotFrame(p) => arc.share(p),
+            ColdFrame(_, _, _) => fail("store: missing parent lazy page"),
         }
         if slot < page_layout.count(page_layout.image_of(page)) {
             let child = lazy_frame_for_child(page, walk.path[parent].lo, walk.path[parent].hi, slot)
@@ -689,7 +678,7 @@ fn lazy_count_row_versions(
 ) -> Result[u64, Error] waits {
     if list.len(group) == 1 {
         let top = option.unwrap(list.last(walks[group[0u64]].path))
-        let Some(page) = view top.page else {
+        let HotFrame(page) = view top.source else {
             fail("store: missing single lazy leaf page")
         }
         let prior = page_layout.slot_prior(page_layout.image_of(page), top.slot)
@@ -701,7 +690,7 @@ fn lazy_count_row_versions(
     let mut all_same_blob = true
     for slot in group {
         let top = option.unwrap(list.last(walks[slot].path))
-        let Some(page) = view top.page else {
+        let HotFrame(page) = view top.source else {
             fail("store: missing grouped lazy leaf page")
         }
         if let Some(
@@ -729,7 +718,7 @@ fn lazy_count_row_versions(
     let mut values: List[Arc[Bytes]] = list.with_capacity(list.len(group))
     for slot in group {
         let top = option.unwrap(list.last(walks[slot].path))
-        let Some(page) = view top.page else {
+        let HotFrame(page) = view top.source else {
             fail("store: missing value lazy leaf page")
         }
         let raw = match page_inline.read_row(page, top.slot) {
@@ -788,8 +777,7 @@ fn lazy_row_version_union(
             list.push(
                 mut path,
                 LazyFrame(
-                    page: Some(take page),
-                    cold: None,
+                    source: HotFrame(take page),
                     slot: 0,
                     whole: true,
                     lo: list.new(),
@@ -1005,14 +993,14 @@ fn lazy_account_resident(state: pages.State) -> Result[LazyAccount, Error] {
     if std.list.any(
         roots,
         fn(root: pages.PageRoots) -> bool {
-            list.len(root.keyed) != 0
+            option.is_some(root.keyed)
         },
     ) {
         let mut versions: List[Arc[page_layout.Page]] = list.with_capacity(list.len(roots))
         for slot in 0 .. pages.KEYED_TREE_COUNT {
             for root in roots {
-                if list.len(root.keyed) != 0 {
-                    list.push(mut versions, arc.share(root.keyed[slot].root))
+                if let Some(keyed) = root.keyed {
+                    list.push(mut versions, arc.share(pages.keyed_tree_slot(keyed, slot).root))
                 }
             }
             charge = int.saturating_add(charge, pages.row_version_union(versions, 0))

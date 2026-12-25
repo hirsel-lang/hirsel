@@ -33,6 +33,58 @@ pkg opaque scoped type TxState[Event: inert + shareable + send] {
     owned: Box[TxOwned],
 }
 
+// Unified abort state for a transaction body: either running normally,
+// refused by memory/reply bounds, or aborted by an index conflict/drift.
+pkg type TxAbortState: send = NoAbort | RefusedBody(BodyRefusal) | IndexAborted(IndexStop)
+
+type TxStageCounts {
+    rows: u64,
+    cell_rows: u64,
+    trim_rows: u64,
+    streams: u64
+}
+
+const ZERO_STAGE_COUNTS: TxStageCounts = TxStageCounts(
+    rows: 0,
+    cell_rows: 0,
+    trim_rows: 0,
+    streams: 0,
+)
+
+fn data_stage_count(counts: TxStageCounts) -> u64 noalloc {
+    counts.rows + counts.cell_rows + counts.trim_rows
+}
+
+fn merge_tx_abort(mut current: TxAbortState, take incoming: TxAbortState) {
+    match take incoming {
+        NoAbort => (),
+        RefusedBody(problem) => {
+            current = RefusedBody(problem)
+        },
+        IndexAborted(Duplicate(take name)) => {
+            match current {
+                RefusedBody(_) => (),
+                IndexAborted(Drifted(_, _)) => (),
+                _ => {
+                    current = IndexAborted(Duplicate(take name))
+                },
+            }
+        },
+        IndexAborted(Drifted(take name, take seen)) => {
+            let mut existing: Option[List[(u32, u32)]] = match replace(mut current, NoAbort) {
+                IndexAborted(Drifted(_, take prev)) => Some(take prev),
+                _ => None,
+            }
+            indexes.stage_drift(mut existing, take seen)
+            let evidence = match take existing {
+                Some(take all) => take all,
+                None => list.new(),
+            }
+            current = IndexAborted(Drifted(take name, take evidence))
+        },
+    }
+}
+
 type TxOwned {
     store: store.StoreId,
     roots: Option[Box[pages.Roots]],
@@ -43,12 +95,7 @@ type TxOwned {
     resident: u64,
     retain_old: bool,
     frame_tail: u64,
-    refusal: Option[BodyRefusal],
-    // The index error that makes this transaction abort-only.
-    index_conflict: Option[IndexStop],
-    // (table, index) of each remove whose absent target proved an index
-    // wrong (§I.3). The transaction fails, and the index is demoted.
-    drift: Option[List[(u32, u32)]],
+    abort: TxAbortState,
     frame_bytes: Option[u64],
     // The recorded limits (§11.1 AP4a) every check in the body reads.
     limits: store.StoreLimits,
@@ -65,15 +112,12 @@ type TxOwned {
     extra_bytes: u64,
     // Layers beneath `ops`, oldest first. The last `own` are this Tx's own
     // staged writes, frozen when it entered a callback; the rest are shared
-    // with the transactions it runs inside. `rows` and `streams` count the
-    // distinct keys staged across `ops` and every layer: a key's slot is the
-    // one it took when first staged, and a new key takes the next.
+    // with the transactions it runs inside. `counts` tracks distinct keys
+    // staged across `ops` and every layer: a key's slot is the one it took
+    // when first staged, and a new key takes the next.
     below: List[Arc[pages.Staged]],
     own: u64,
-    rows: u64,
-    cell_rows: u64,
-    trim_rows: u64,
-    streams: u64
+    counts: TxStageCounts
 }
 
 // The layer and row name the next staged op. Replacements of consumed
@@ -321,9 +365,7 @@ pkg type Drafted[R, E] {
     ids: u64,
     resident: u64,
     frame_tail: u64,
-    refusal: Option[BodyRefusal],
-    index_conflict: Option[IndexStop],
-    drift: Option[List[(u32, u32)]],
+    abort: TxAbortState,
     frame_bytes: Option[u64],
     wrote: bool,
     ops: pages.DataOps,
@@ -333,10 +375,7 @@ pkg type Drafted[R, E] {
     stream_ops: pages.DataOps,
     window_commit: Option[WindowCommit],
     extra_bytes: u64,
-    rows: u64,
-    cell_rows: u64,
-    trim_rows: u64,
-    streams: u64,
+    counts: TxStageCounts,
     result: Result[R, E]
 }
 
@@ -352,9 +391,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         ids: ids,
         resident: resident,
         frame_tail: frame_tail,
-        refusal: refusal,
-        index_conflict: take conflict,
-        drift: take drift,
+        abort: take abort,
         frame_bytes: frame_bytes,
         wrote: wrote,
         ops: take ops,
@@ -364,10 +401,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         stream_ops: take stream_ops,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
-        rows: rows,
-        cell_rows: cell_rows,
-        trim_rows: trim_rows,
-        streams: streams,
+        counts: counts,
         ..,
     ) = box.unbox(take boxed)
     let cached = match borrowed {
@@ -391,9 +425,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         ids: ids,
         resident: resident,
         frame_tail: frame_tail,
-        refusal: refusal,
-        index_conflict: take conflict,
-        drift: take drift,
+        abort: take abort,
         frame_bytes: frame_bytes,
         wrote: wrote,
         ops: take ops,
@@ -403,10 +435,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         stream_ops: take stream_ops,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
-        rows: rows,
-        cell_rows: cell_rows,
-        trim_rows: trim_rows,
-        streams: streams,
+        counts: counts,
         result: take result,
     )
 }
@@ -571,9 +600,7 @@ pkg fn install[Event: inert + shareable + send, R, E](
         ids: ids,
         resident: resident,
         frame_tail: frame_tail,
-        refusal: refusal,
-        index_conflict: take conflict,
-        drift: take drift,
+        abort: take abort,
         frame_bytes: frame_bytes,
         wrote: wrote,
         ops: take ops,
@@ -583,16 +610,12 @@ pkg fn install[Event: inert + shareable + send, R, E](
         stream_ops: take stream_ops,
         window_commit: take window_commit,
         extra_bytes: extra_bytes,
-        rows: rows,
-        cell_rows: cell_rows,
-        trim_rows: trim_rows,
-        streams: streams,
+        counts: counts,
         result: take result,
     ) = take d
     fold_own(mut tx)
     tx.owned.ids = ids
-    tx.owned.refusal = refusal
-    tx.owned.index_conflict = take conflict
+    merge_tx_abort(mut tx.owned.abort, take abort)
     let had_streams = pages.data_row_count(tx.owned.stream_ops.rows) != 0u64
         || list.len(tx.owned.below) != 0u64
     let added_streams = pages.data_row_count(stream_ops.rows) != 0u64
@@ -604,7 +627,7 @@ pkg fn install[Event: inert + shareable + send, R, E](
             None
         }
     }
-    tx.owned.streams = streams
+    tx.owned.counts.streams = counts.streams
     tx.owned.extra_bytes = extra_bytes
     invalidate_row_paths(mut tx)
     if let Ok(_) = result {
@@ -631,18 +654,13 @@ pkg fn install[Event: inert + shareable + send, R, E](
         }
         tx.owned.cell_priors = take cell_priors
         tx.owned.tiered_writes = take tiered_writes
-        tx.owned.rows = rows
-        tx.owned.cell_rows = cell_rows
-        tx.owned.trim_rows = trim_rows
+        tx.owned.counts.rows = counts.rows
+        tx.owned.counts.cell_rows = counts.cell_rows
+        tx.owned.counts.trim_rows = counts.trim_rows
         tx.owned.frame_tail = frame_tail
         tx.owned.resident = resident
         tx.owned.frame_bytes = frame_bytes
         tx.owned.wrote = wrote
-    }
-    // The evidence of a proven-wrong index stays however the callback
-    // ended, as its abort-only flag does.
-    if let Some(take seen) = take drift {
-        indexes.stage_drift(mut tx.owned.drift, take seen)
     }
     take result
 }
@@ -1580,9 +1598,7 @@ pkg fn begin_tx[Event: inert + shareable + send](
             resident: start.resident,
             retain_old: start.retain_old,
             frame_tail: frame_tail,
-            refusal: None,
-            index_conflict: None,
-            drift: None,
+            abort: NoAbort,
             frame_bytes: frame_bytes,
             limits: start.limits,
             wrote: false,
@@ -1600,10 +1616,7 @@ pkg fn begin_tx[Event: inert + shareable + send](
             extra_bytes: 0,
             below: list.new(),
             own: 0,
-            rows: 0,
-            cell_rows: 0,
-            trim_rows: 0,
-            streams: 0,
+            counts: ZERO_STAGE_COUNTS,
         )),
     )
 }
@@ -1664,9 +1677,12 @@ fn fork_owned[Event: inert + shareable + send](tx: TxState[Event]) -> TxOwned {
         resident: tx.owned.resident,
         retain_old: tx.owned.retain_old,
         frame_tail: tx.owned.frame_tail,
-        refusal: tx.owned.refusal,
-        index_conflict: clone(tx.owned.index_conflict),
-        drift: None,
+        abort: match tx.owned.abort {
+            NoAbort => NoAbort,
+            RefusedBody(problem) => RefusedBody(problem),
+            IndexAborted(Duplicate(name)) => IndexAborted(Duplicate(clone(name))),
+            IndexAborted(Drifted(name, _)) => IndexAborted(Drifted(clone(name), list.new())),
+        },
         frame_bytes: tx.owned.frame_bytes,
         limits: tx.owned.limits,
         wrote: tx.owned.wrote,
@@ -1685,10 +1701,7 @@ fn fork_owned[Event: inert + shareable + send](tx: TxState[Event]) -> TxOwned {
         extra_bytes: tx.owned.extra_bytes,
         below: clone(tx.owned.below),
         own: 0,
-        rows: tx.owned.rows,
-        cell_rows: tx.owned.cell_rows,
-        trim_rows: tx.owned.trim_rows,
-        streams: tx.owned.streams,
+        counts: tx.owned.counts,
     )
 }
 
@@ -1847,7 +1860,7 @@ pkg fn tx_resident[Event: inert + shareable + send](tx: TxState[Event]) -> u64 {
 }
 
 pkg fn tx_rows[Event: inert + shareable + send](tx: TxState[Event]) -> u64 {
-    tx.owned.rows
+    tx.owned.counts.rows
 }
 
 pkg fn tx_wrote[Event: inert + shareable + send](tx: TxState[Event]) -> bool {
@@ -1870,21 +1883,16 @@ pkg fn tx_limits[Event: inert + shareable + send](tx: TxState[Event]) -> store.S
     tx.owned.limits
 }
 
-pkg fn tx_index_conflict[Event: inert + shareable + send](
-    tx: TxState[Event],
-) -> View[Option[IndexStop]] in tx {
-    view tx.owned.index_conflict
+pkg fn tx_abort[Event: inert + shareable + send](tx: TxState[Event]) -> View[TxAbortState] in tx {
+    view tx.owned.abort
 }
 
 // What a body's driver recorded against the body before the store drafts its
 // reply: its byte bound ran out, or its reply passed the Plan's reply_max.
 pkg type BodyRefusal = Memory(Capacity) | Reply(Capacity)
 
-pkg fn set_tx_refusal[Event: inert + shareable + send](
-    mut tx: TxState[Event],
-    take value: Option[BodyRefusal],
-) {
-    tx.owned.refusal = take value
+pkg fn set_tx_refusal[Event: inert + shareable + send](mut tx: TxState[Event], value: BodyRefusal) {
+    tx.owned.abort = RefusedBody(value)
 }
 
 pkg fn set_tx_keyed[Event: inert + shareable + send](
@@ -1900,5 +1908,11 @@ pkg fn set_tx_keyed[Event: inert + shareable + send](
 pkg fn take_tx_refusal[Event: inert + shareable + send](
     mut tx: TxState[Event],
 ) -> Option[BodyRefusal] {
-    replace(mut tx.owned.refusal, None)
+    match tx.owned.abort {
+        RefusedBody(problem) => {
+            tx.owned.abort = NoAbort
+            Some(problem)
+        },
+        _ => None,
+    }
 }

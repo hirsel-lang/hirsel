@@ -24,29 +24,77 @@ pkg type PageTree: shareable + send {
     paging: Option[Arc[TieredReadInventory]]
 }
 
+pkg type KeyedTrees: shareable + send {
+    ops: PageTree,
+    claims: PageTree,
+    claim_exp: PageTree,
+    claim_pexp: PageTree,
+    claim_count: PageTree,
+    claim_pcount: PageTree,
+    claim_open: PageTree
+}
+
 pkg type PageRoots: shareable + send {
     collections: PageTree,
     streams: PageTree,
     catalog: PageTree,
-    keyed: List[PageTree]
+    keyed: Option[Arc[KeyedTrees]]
 }
 
 pkg const KEYED_TREE_COUNT: u64 = 7
 
-fn new_keyed_pages(inline: u64) -> List[PageTree] {
-    let mut trees: List[PageTree] = list.with_capacity(KEYED_TREE_COUNT)
-    for _ in 0 .. KEYED_TREE_COUNT {
-        list.push(mut trees, new_page_tree(Unprefixed, inline))
-    }
-    take trees
+fn new_keyed_pages(inline: u64) -> KeyedTrees {
+    KeyedTrees(
+        ops: new_page_tree(Unprefixed, inline),
+        claims: new_page_tree(Unprefixed, inline),
+        claim_exp: new_page_tree(Unprefixed, inline),
+        claim_pexp: new_page_tree(Unprefixed, inline),
+        claim_count: new_page_tree(Unprefixed, inline),
+        claim_pcount: new_page_tree(Unprefixed, inline),
+        claim_open: new_page_tree(Unprefixed, inline),
+    )
 }
 
-pkg fn share_keyed_pages(trees: List[PageTree]) -> List[PageTree] {
-    let mut shared: List[PageTree] = list.with_capacity(list.len(trees))
-    for tree in trees {
-        list.push(mut shared, share_page_tree(tree))
+pkg fn clone_keyed_trees(trees: KeyedTrees) -> KeyedTrees {
+    KeyedTrees(
+        ops: share_page_tree(trees.ops),
+        claims: share_page_tree(trees.claims),
+        claim_exp: share_page_tree(trees.claim_exp),
+        claim_pexp: share_page_tree(trees.claim_pexp),
+        claim_count: share_page_tree(trees.claim_count),
+        claim_pcount: share_page_tree(trees.claim_pcount),
+        claim_open: share_page_tree(trees.claim_open),
+    )
+}
+
+pkg fn share_keyed_pages(trees: Option[Arc[KeyedTrees]]) -> Option[Arc[KeyedTrees]] {
+    match trees {
+        Some(existing) => Some(arc.share(existing)),
+        None => None,
     }
-    take shared
+}
+
+pkg fn keyed_tree_slot(trees: KeyedTrees, slot: u64) -> View[PageTree] in trees {
+    match slot {
+        0 => view trees.ops,
+        1 => view trees.claims,
+        2 => view trees.claim_exp,
+        3 => view trees.claim_pexp,
+        4 => view trees.claim_count,
+        5 => view trees.claim_pcount,
+        6 => view trees.claim_open,
+        _ => fail("store: invalid keyed tree slot"),
+    }
+}
+
+fn keyed_trees_empty(trees: KeyedTrees) -> bool {
+    tree_stamp(trees.ops) == 0
+        && tree_stamp(trees.claims) == 0
+        && tree_stamp(trees.claim_exp) == 0
+        && tree_stamp(trees.claim_pexp) == 0
+        && tree_stamp(trees.claim_count) == 0
+        && tree_stamp(trees.claim_pcount) == 0
+        && tree_stamp(trees.claim_open) == 0
 }
 
 pkg fn attach_page_tree(
@@ -80,9 +128,21 @@ pkg fn attach_page_roots(
     inline: u64,
     empty_collection: Arc[page_layout.Page],
 ) -> PageRoots {
-    let mut keyed: List[PageTree] = list.with_capacity(list.len(roots.keyed))
-    for ptr in roots.keyed {
-        list.push(mut keyed, attach_page_tree(pages, ptr, Unprefixed, inline, None))
+    let keyed = if list.len(roots.keyed) == 0 {
+        None
+    } else if list.len(roots.keyed) == KEYED_TREE_COUNT {
+        Some(arc
+            .new(KeyedTrees(
+            ops: attach_page_tree(pages, roots.keyed[0u64], Unprefixed, inline, None),
+            claims: attach_page_tree(pages, roots.keyed[1u64], Unprefixed, inline, None),
+            claim_exp: attach_page_tree(pages, roots.keyed[2u64], Unprefixed, inline, None),
+            claim_pexp: attach_page_tree(pages, roots.keyed[3u64], Unprefixed, inline, None),
+            claim_count: attach_page_tree(pages, roots.keyed[4u64], Unprefixed, inline, None),
+            claim_pcount: attach_page_tree(pages, roots.keyed[5u64], Unprefixed, inline, None),
+            claim_open: attach_page_tree(pages, roots.keyed[6u64], Unprefixed, inline, None),
+        )))
+    } else {
+        fail("store: invalid keyed root count")
     }
     PageRoots(
         collections: attach_page_tree(
@@ -376,9 +436,11 @@ pkg fn one_page_account(roots: PageRoots) -> u64 {
     let (_, streams) = page_layout.totals(roots.streams.root)
     let (_, catalog) = page_layout.totals(roots.catalog.root)
     let mut charge = int.saturating_add(streams, catalog)
-    for tree in roots.keyed {
-        let (_, rows) = page_layout.totals(tree.root)
-        charge = int.saturating_add(charge, rows)
+    if let Some(keyed) = roots.keyed {
+        for slot in 0 .. KEYED_TREE_COUNT {
+            let (_, rows) = page_layout.totals(keyed_tree_slot(keyed, slot).root)
+            charge = int.saturating_add(charge, rows)
+        }
     }
     let mut listed = page_layout.cursor_open(roots.collections.root, None, true, false)
     let leading: Bytes = list.new()
@@ -642,14 +704,14 @@ pkg fn page_row_account(roots: List[PageRoots]) -> u64 {
     if std.list.any(
         roots,
         fn(root: PageRoots) -> bool {
-            list.len(root.keyed) != 0
+            option.is_some(root.keyed)
         },
     ) {
         let mut versions: List[Arc[page_layout.Page]] = list.with_capacity(list.len(roots))
         for slot in 0 .. KEYED_TREE_COUNT {
             for root in roots {
-                if list.len(root.keyed) != 0 {
-                    list.push(mut versions, arc.share(root.keyed[slot].root))
+                if let Some(keyed) = root.keyed {
+                    list.push(mut versions, arc.share(keyed_tree_slot(keyed, slot).root))
                 }
             }
             charge = int.saturating_add(charge, row_version_union(versions, 0))

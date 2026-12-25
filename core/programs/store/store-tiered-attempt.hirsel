@@ -35,12 +35,16 @@ pkg fn tiered_ahead_bound(ahead: TieredAhead) -> Option[View[Bytes]] in ahead {
     }
 }
 
+// Which root of a captured set a read descends (§13.3 "A miss names its
+// source tree"): the primary tree, or one of the capture's tail bases by index.
+pkg type TieredSource: key + shareable + send = PrimarySource | TailBase(u64)
+
 // One first touch, committed by a single assignment (§13.3 "The intent").
 type TieredIntent: send {
     stamp: u64,
     total: u64,
     stop: Option[TieredAttemptStop],
-    source: u64
+    source: TieredSource
 }
 
 type TieredTouch {
@@ -58,21 +62,40 @@ pkg type TieredPath: send {
     values: TieredValues
 }
 
-// `fetch_many`'s batch (§13.3 "Batched point misses"). While `on`, a point
-// read keeps resolving after the latch: each later miss adds its path to
-// `paths`, counted as a first touch, until a touch would pass the partition
-// and `full` ends the batch. `seek` is the key of the read in progress. Under a
-// checkpoint seek the batch ends at `limit` touched bytes or once `room` frames
-// joined it: the partition alone bounds the keys a read names, and the
-// attempt's window what it reads ahead.
-type TieredGather: send {
-    on: bool,
-    full: bool,
+type TieredGatherActive: send {
     room: u64,
     limit: u64,
     seek: Bytes,
     values: TieredValues,
     paths: List[TieredPath]
+}
+
+// `fetch_many`'s batch (§13.3 "Batched point misses"). While Gathering, a
+// point read keeps resolving after the latch: each later miss adds its path
+// to `paths`, counted as a first touch, until a touch would pass the partition
+// and GatherFull ends the batch. `seek` is the key of the read in progress.
+// Under a checkpoint seek the batch ends at `limit` touched bytes or once
+// `room` frames joined it: the partition alone bounds the keys a read names,
+// and the attempt's window what it reads ahead.
+pkg type TieredGather: send =
+    GatherOff(List[TieredPath])
+    | Gathering(TieredGatherActive)
+    | GatherFull(List[TieredPath])
+
+pkg fn tiered_gather_paths(gather: TieredGather) -> View[List[TieredPath]] in gather {
+    match view gather {
+        GatherOff(paths) => view paths,
+        Gathering(active) => view active.paths,
+        GatherFull(paths) => view paths,
+    }
+}
+
+pkg fn take_tiered_gather_paths(take gather: TieredGather) -> List[TieredPath] {
+    match take gather {
+        GatherOff(take paths) => take paths,
+        Gathering(TieredGatherActive(paths: take paths, ..)) => take paths,
+        GatherFull(take paths) => take paths,
+    }
 }
 
 // The attempt record the driver owns in a core.Cell, outside the body's
@@ -92,10 +115,9 @@ pkg type TieredTouchSet: send {
     stopped: Option[TieredAttemptStop],
     intent: Option[TieredIntent],
     // The root of the captured set whose tree a read descends now, and the
-    // one a latched miss named (§13.3 "A miss names its source tree"): 0 is
-    // the primary and k + 1 the capture's tail base k.
-    source: u64,
-    miss_source: u64
+    // one a latched miss named (§13.3 "A miss names its source tree").
+    source: TieredSource,
+    miss_source: TieredSource
 }
 
 fn tiered_touch_set(partition: u64) -> TieredTouchSet {
@@ -110,19 +132,11 @@ fn tiered_touch_set(partition: u64) -> TieredTouchSet {
         sibling_window: 0,
         ahead: NoAhead,
         siblings: list.new(),
-        gather: TieredGather(
-            on: false,
-            full: false,
-            room: 0,
-            limit: 0,
-            seek: list.new(),
-            values: ValuesNone,
-            paths: list.new(),
-        ),
+        gather: GatherOff(list.new()),
         stopped: None,
         intent: None,
-        source: 0,
-        miss_source: 0,
+        source: PrimarySource,
+        miss_source: PrimarySource,
     )
 }
 
@@ -143,7 +157,12 @@ pkg fn reader_attempt(partition: u64, window: u64) -> core.Cell[TieredTouchSet] 
 // was reserved before the intent, so a stop here leaves the intent for the
 // next entry to replay.
 pkg fn tiered_settle(mut a: TieredTouchSet) {
-    let (stamp, total, stop, source): (u64, u64, Option[TieredAttemptStop], u64) = match a.intent {
+    let (
+        stamp,
+        total,
+        stop,
+        source,
+    ): (u64, u64, Option[TieredAttemptStop], TieredSource) = match a.intent {
         Some(i) => (i.stamp, i.total, clone(i.stop), i.source),
         None => return,
     }
@@ -251,14 +270,19 @@ fn tiered_touch_entry(mut a: TieredTouchSet, take t: TieredTouch) -> bool {
 // already latched and will be discarded, so a step stop here tears nothing
 // the outcome reads; a touch that would pass the partition or cannot be
 // reserved ends the batch instead of latching a second stop.
+fn tiered_gather_mark_full(mut a: TieredTouchSet) {
+    let prev = replace(mut a.gather, GatherOff(list.new()))
+    a.gather = GatherFull(take_tiered_gather_paths(take prev))
+}
+
 fn tiered_gather_touch(
     mut a: TieredTouchSet,
     stamp: u64,
     payload: u64,
     take miss: Option[format.TieredTarget],
 ) -> bool {
-    let batching = match a.stopped {
-        Some(AttemptMiss(_)) => a.gather.on && !a.gather.full,
+    let batching = match (a.stopped, view a.gather) {
+        (Some(AttemptMiss(_)), Gathering(_)) => true,
         _ => false,
     }
     if !batching {
@@ -270,12 +294,16 @@ fn tiered_gather_touch(
         false
     }
     let first = !map.contains(a.stamps, stamp)
+    let (room, gather_limit) = match view a.gather {
+        Gathering(active) => (active.room, active.limit),
+        _ => return false,
+    }
     if checkpoint {
         if !first {
             return option.is_none(miss)
         }
-        if a.gather.room == 0 {
-            a.gather.full = true
+        if room == 0 {
+            tiered_gather_mark_full(mut a)
             return false
         }
     }
@@ -285,22 +313,24 @@ fn tiered_gather_touch(
         a.touched_bytes
     }
     let limit = if checkpoint {
-        a.gather.limit
+        gather_limit
     } else {
         a.partition
     }
     if total > limit {
-        a.gather.full = true
+        tiered_gather_mark_full(mut a)
         return false
     }
     if first {
         if let Error(_) = map.try_reserve(mut a.stamps, 1) {
-            a.gather.full = true
+            tiered_gather_mark_full(mut a)
             return false
         }
     }
     if checkpoint {
-        a.gather.room -= 1
+        if let Gathering(mut active) = a.gather {
+            active.room -= 1
+        }
     }
     let Some(take target) = take miss else {
         if first {
@@ -312,17 +342,30 @@ fn tiered_gather_touch(
     // One demand resolves through one source's inventory, so a path that
     // another root of the capture named waits for its own miss.
     if a.source != a.miss_source {
-        a.gather.full = true
+        tiered_gather_mark_full(mut a)
         return false
     }
-    if let Error(_) = list.try_reserve(mut a.gather.paths, 1) {
-        a.gather.full = true
+    let pushed = if let Gathering(mut active) = a.gather {
+        if let Error(_) = list.try_reserve(mut active.paths, 1) {
+            false
+        } else {
+            list.push(
+                mut active.paths,
+                TieredPath(
+                    target: take target,
+                    key: clone(active.seek),
+                    values: clone(active.values),
+                ),
+            )
+            true
+        }
+    } else {
+        false
+    }
+    if !pushed {
+        tiered_gather_mark_full(mut a)
         return false
     }
-    list.push(
-        mut a.gather.paths,
-        TieredPath(target: take target, key: clone(a.gather.seek), values: clone(a.gather.values)),
-    )
     if first {
         a.touched_bytes = total
         map.insert(mut a.stamps, stamp, ())
@@ -332,9 +375,35 @@ fn tiered_gather_touch(
 
 fn tiered_gather_entry(mut a: TieredTouchSet, take on: bool) {
     tiered_settle(mut a)
-    a.gather.on = on
-    a.gather.room = 18446744073709551615
-    a.gather.limit = a.partition
+    let limit = a.partition
+    let prev = replace(mut a.gather, GatherOff(list.new()))
+    a.gather = match (on, take prev) {
+        (
+            true,
+            GatherOff(take paths),
+        ) => Gathering(TieredGatherActive(
+            room: 18446744073709551615,
+            limit,
+            seek: list.new(),
+            values: ValuesNone,
+            paths: take paths,
+        )),
+        (
+            true,
+            Gathering(
+                TieredGatherActive(seek: take seek, values: take values, paths: take paths, ..),
+            ),
+        ) => Gathering(TieredGatherActive(
+            room: 18446744073709551615,
+            limit,
+            seek: take seek,
+            values: take values,
+            paths: take paths,
+        )),
+        (_, GatherFull(take paths)) => GatherFull(take paths),
+        (false, GatherOff(take paths)) => GatherOff(take paths),
+        (false, Gathering(TieredGatherActive(paths: take paths, ..))) => GatherOff(take paths),
+    }
 }
 
 // The bytes one frame of a checkpoint read-ahead may average.
@@ -343,8 +412,12 @@ const CHECKPOINT_AHEAD_FRAME: u64 = 16384
 fn tiered_gather_ahead_entry(mut a: TieredTouchSet, take nothing: ()) {
     tiered_gather_entry(mut a, true)
     let ahead = int.saturating_mul(a.sibling_window, CHECKPOINT_AHEAD_FRAME)
-    a.gather.room = a.sibling_window
-    a.gather.limit = order.min(a.partition, int.saturating_add(a.touched_bytes, ahead))
+    let room = a.sibling_window
+    let limit = order.min(a.partition, int.saturating_add(a.touched_bytes, ahead))
+    if let Gathering(mut active) = a.gather {
+        active.room = room
+        active.limit = limit
+    }
 }
 
 // Starts a batch for frames a read has not asked for yet. A checkpoint seek
@@ -355,8 +428,8 @@ pkg fn tiered_gather_ahead(attempt: core.Cell[TieredTouchSet]) {
 
 fn tiered_checkpoint_missed_entry(mut a: TieredTouchSet, take nothing: ()) -> bool {
     tiered_settle(mut a)
-    match (a.stopped, view a.seek) {
-        (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => !a.gather.on && !a.gather.full,
+    match (a.stopped, view a.seek, view a.gather) {
+        (Some(AttemptMiss(_)), SeekCheckpoint(_, _), GatherOff(_)) => true,
         _ => false,
     }
 }
@@ -366,7 +439,7 @@ fn tiered_checkpoint_missed(attempt: core.Cell[TieredTouchSet]) -> bool {
     cell.with(attempt, (), tiered_checkpoint_missed_entry)
 }
 
-fn tiered_source_entry(mut a: TieredTouchSet, take source: u64) {
+fn tiered_source_entry(mut a: TieredTouchSet, take source: TieredSource) {
     tiered_settle(mut a)
     a.source = source
 }
@@ -374,7 +447,7 @@ fn tiered_source_entry(mut a: TieredTouchSet, take source: u64) {
 // Names the root of the captured set the next reads descend (§13.3 "A miss
 // names its source tree"); a reader of a tail base names it and then names
 // the primary again.
-pkg fn tiered_source(attempt: core.Cell[TieredTouchSet], source: u64) {
+pkg fn tiered_source(attempt: core.Cell[TieredTouchSet], source: TieredSource) {
     cell.with(attempt, source, tiered_source_entry)
 }
 
@@ -394,10 +467,10 @@ pkg fn tiered_gather(attempt: core.Cell[TieredTouchSet], on: bool) {
 
 fn tiered_blocked_entry(mut a: TieredTouchSet, take nothing: ()) -> bool {
     tiered_settle(mut a)
-    match a.stopped {
-        None => false,
-        Some(AttemptMiss(_)) => !a.gather.on || a.gather.full,
-        Some(_) => true,
+    match (a.stopped, view a.gather) {
+        (None, _) => false,
+        (Some(AttemptMiss(_)), Gathering(_)) => false,
+        (Some(_), _) => true,
     }
 }
 
@@ -456,7 +529,7 @@ fn tiered_seek_entry(mut a: TieredTouchSet, take seek: TieredSeek) {
         a.seek = take seek
         a.values = ValuesNone
         a.ahead = NoAhead
-    } else if a.gather.on {
+    } else if let Gathering(_) = view a.gather {
         // One delivery resolves through one source: a seek of another kind,
         // checkpoint or domain waits for its own miss.
         let joins = match (view seek, view a.seek) {
@@ -469,12 +542,13 @@ fn tiered_seek_entry(mut a: TieredTouchSet, take seek: TieredSeek) {
             _ => true,
         }
         if !joins {
-            a.gather.full = true
+            tiered_gather_mark_full(mut a)
+        } else if let Gathering(mut active) = a.gather {
+            if let SeekKey(take key) = take seek {
+                active.seek = take key
+            }
+            active.values = ValuesNone
         }
-        if let SeekKey(take key) = take seek {
-            a.gather.seek = take key
-        }
-        a.gather.values = ValuesNone
     }
 }
 
@@ -486,8 +560,8 @@ fn tiered_values_entry(mut a: TieredTouchSet, take values: TieredValues) {
     tiered_settle(mut a)
     if let None = a.stopped {
         a.values = take values
-    } else if a.gather.on {
-        a.gather.values = take values
+    } else if let Gathering(mut active) = a.gather {
+        active.values = take values
     }
 }
 

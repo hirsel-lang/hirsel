@@ -8,6 +8,13 @@ pub type CutObject: send {
     leaf: Option[(u64, u64)]
 }
 
+type CutWalkPhase =
+    UnitEntry(pages.HistoryRef)
+    | SuffixEntry(pages.HistoryRef)
+    | ManifestStep(history.HistoryMark, pages.HistoryRef, List[(pages.HistoryRef, u8)])
+    | FrontierStep(history.HistoryMark, pages.HistoryRef, List[(pages.HistoryRef, u8)])
+    | WalkDone(Option[(history.HistoryMark, pages.HistoryRef)])
+
 /// A stepped walk of the cut `id`: its unit entry, the suffix back to the base by LINK, the
 /// base MANIFEST, then the LOCATE tree depth first. Each step reads and checks one object;
 /// the packs the chain names are collected by name and never read.
@@ -18,11 +25,7 @@ pub opaque type CutWalk {
     home: pager.PackHome,
     room: u64,
     objects: u64,
-    next: Option[pages.HistoryRef],
-    unit: bool,
-    base: Option[(history.HistoryMark, pages.HistoryRef)],
-    manifest_read: bool,
-    frontier: List[(pages.HistoryRef, u8)],
+    phase: CutWalkPhase,
     last_pack: u64,
     packs: Map[String, ()]
 }
@@ -38,11 +41,12 @@ pub fn cut_walk(id: places.CutId, take pool: String, room: u64, objects: u64) ->
         home: Pool(take pool),
         room,
         objects,
-        next: Some(pages.HistoryRef(seq: b.unit, epoch: b.epoch, len: 0, digest: b.unit_digest)),
-        unit: true,
-        base: None,
-        manifest_read: false,
-        frontier: list.new(),
+        phase: UnitEntry(pages.HistoryRef(
+            seq: b.unit,
+            epoch: b.epoch,
+            len: 0,
+            digest: b.unit_digest,
+        )),
         last_pack: 0,
         packs: map.new(),
     )
@@ -58,6 +62,43 @@ pub fn cut_walk_room(walk: CutWalk) -> u64 {
     walk.room
 }
 
+fn cut_walk_pending(walk: CutWalk) -> Option[pages.HistoryRef] {
+    match view walk.phase {
+        UnitEntry(entry) => Some(entry),
+        SuffixEntry(entry) => Some(entry),
+        _ => None,
+    }
+}
+
+fn cut_walk_at_manifest(walk: CutWalk) -> bool {
+    if let ManifestStep(_, _, _) = view walk.phase {
+        true
+    } else {
+        false
+    }
+}
+
+fn cut_walk_base(walk: CutWalk) -> Option[(history.HistoryMark, pages.HistoryRef)] {
+    match view walk.phase {
+        ManifestStep(mark, base, _) => Some((clone(mark), base)),
+        FrontierStep(mark, base, _) => Some((clone(mark), base)),
+        WalkDone(Some((mark, base))) => Some((clone(mark), base)),
+        _ => None,
+    }
+}
+
+fn cut_walk_take_base(mut walk: CutWalk) -> Option[(history.HistoryMark, pages.HistoryRef)] {
+    match replace(mut walk.phase, WalkDone(None)) {
+        ManifestStep(take mark, base, _) => Some((take mark, base)),
+        FrontierStep(take mark, base, _) => Some((take mark, base)),
+        WalkDone(take base) => take base,
+        take other => {
+            walk.phase = take other
+            None
+        },
+    }
+}
+
 /// Read and check the next object of the chain through `client`, whose prefix holds the
 /// chain's objects. None once the chain is read.
 pub fn cut_walk_next(
@@ -69,16 +110,20 @@ pub fn cut_walk_next(
         history.history_check_endpoint(mut client, deadline) ?=> cut_fail
         walk.endpoint_checked = true
     }
-    if let Some(entry) = walk.next {
-        return cut_walk_entry(mut walk, mut client, entry, deadline)
+    match replace(mut walk.phase, WalkDone(None)) {
+        UnitEntry(entry) => cut_walk_entry(mut walk, mut client, entry, true, deadline),
+        SuffixEntry(entry) => cut_walk_entry(mut walk, mut client, entry, false, deadline),
+        ManifestStep(take mark, base, take frontier) => {
+            cut_walk_manifest(mut walk, mut client, take mark, base, take frontier, deadline)
+        },
+        FrontierStep(take mark, base, take frontier) => {
+            cut_walk_chunk(mut walk, mut client, take mark, base, take frontier, deadline)
+        },
+        WalkDone(take done) => {
+            walk.phase = WalkDone(take done)
+            Ok(None)
+        },
     }
-    if !walk.manifest_read {
-        return cut_walk_manifest(mut walk, mut client, deadline)
-    }
-    let Some((item, depth)) = list.pop(mut walk.frontier) else {
-        return Ok(None)
-    }
-    cut_walk_chunk(mut walk, mut client, item, depth, deadline)
 }
 
 fn cut_walk_spend(mut walk: CutWalk, len: u64) -> Result[(), CutFault] {
@@ -94,6 +139,7 @@ fn cut_walk_entry(
     mut walk: CutWalk,
     mut client: s3.Client,
     take at: pages.HistoryRef,
+    unit: bool,
     deadline: u64,
 ) -> Result[Option[CutObject], CutFault] waits {
     let b = walk.id.boundary
@@ -104,7 +150,7 @@ fn cut_walk_entry(
         return Error(CutBroken)
     }
     let key = history.history_read_key("e-", entry) ?=> cut_fail
-    let raw = if walk.unit {
+    let raw = if unit {
         // The one object whose length no ref gives: a HEAD sizes the read, so the buffer is
         // the entry's own size and never the room left.
         if walk.objects == 0 || walk.room < 112 {
@@ -137,23 +183,22 @@ fn cut_walk_entry(
     }
     history.history_object_digest(key, entry, raw) ?=> cut_fail
     let (ctx, prev) = history.history_entry_context(key, walk.owner, entry, raw) ?=> cut_fail
-    walk.unit = false
     let mut leaf: Option[(u64, u64)] = None
     if entry.seq == b.base_ordinal {
         let mark = history.history_read_mark(key, walk.owner, entry, raw) ?=> cut_fail
         let rows = list.slice(raw, mark.locate_at, mark.locate_end)
-        cut_walk_rows(mut walk, key, rows, mark.depth, entry)?
+        let mut frontier: List[(pages.HistoryRef, u8)] = list.new()
+        cut_walk_rows(mut walk, mut frontier, key, rows, mark.depth, entry)?
         if mark.depth == 0 && mark.locate_at < mark.locate_end {
             leaf = Some((mark.locate_at, mark.locate_end))
         }
-        walk.base = Some((take mark, entry))
-        walk.next = None
+        walk.phase = ManifestStep(take mark, entry, take frontier)
     } else {
         let named = history.entry_direct_packs(key, walk.owner, walk.home, ctx, raw) ?=> cut_fail
         for (name, _, _) in named {
             map.insert(mut walk.packs, clone(name), ())
         }
-        walk.next = Some(history.history_length(prev, entry.seq - 1))
+        walk.phase = SuffixEntry(history.history_length(prev, entry.seq - 1))
     }
     Ok(Some(CutObject(name: take key, raw: take raw, leaf)))
 }
@@ -161,11 +206,11 @@ fn cut_walk_entry(
 fn cut_walk_manifest(
     mut walk: CutWalk,
     mut client: s3.Client,
+    take mark: history.HistoryMark,
+    base: pages.HistoryRef,
+    take frontier: List[(pages.HistoryRef, u8)],
     deadline: u64,
 ) -> Result[Option[CutObject], CutFault] waits {
-    let Some((mark, base)) = clone(walk.base) else {
-        return Error(CutBroken)
-    }
     cut_walk_spend(mut walk, mark.manifest.len)?
     let name = history.history_read_key("m-", mark.manifest) ?=> cut_fail
     let raw = history.history_read_object(mut client, name, mark.manifest, deadline) ?=> cut_fail
@@ -182,37 +227,81 @@ fn cut_walk_manifest(
     if root != id.root {
         return Error(CutBroken)
     }
-    walk.manifest_read = true
+    walk.phase = if list.len(frontier) == 0 {
+        WalkDone(Some((take mark, base)))
+    } else {
+        FrontierStep(take mark, base, take frontier)
+    }
     Ok(Some(CutObject(name: take name, raw: take raw, leaf: None)))
 }
 
 fn cut_walk_chunk(
     mut walk: CutWalk,
     mut client: s3.Client,
+    take mark: history.HistoryMark,
+    base: pages.HistoryRef,
+    take raw_frontier: List[(pages.HistoryRef, u8)],
+    deadline: u64,
+) -> Result[Option[CutObject], CutFault] waits {
+    let mut frontier = take raw_frontier
+    let Some((item, depth)) = list.pop(mut frontier) else {
+        walk.phase = WalkDone(Some((take mark, base)))
+        return Ok(None)
+    }
+    let result = cut_walk_chunk_item(
+        mut walk,
+        mut client,
+        mut frontier,
+        base,
+        item,
+        depth,
+        deadline,
+    )
+    walk.phase = if list.len(frontier) == 0 {
+        WalkDone(Some((take mark, base)))
+    } else {
+        FrontierStep(take mark, base, take frontier)
+    }
+    match take result {
+        Ok(take obj) => Ok(Some(take obj)),
+        Error(why) => Error(why),
+    }
+}
+
+fn cut_walk_chunk_item(
+    mut walk: CutWalk,
+    mut client: s3.Client,
+    mut frontier: List[(pages.HistoryRef, u8)],
+    base: pages.HistoryRef,
     item: pages.HistoryRef,
     depth: u8,
     deadline: u64,
-) -> Result[Option[CutObject], CutFault] waits {
-    let Some((_, base)) = clone(walk.base) else {
-        return Error(CutBroken)
-    }
+) -> Result[CutObject, CutFault] waits {
     cut_walk_spend(mut walk, item.len)?
     let chunk = history.history_read_key("l-", item) ?=> cut_fail
     let payload = history.history_read_object(mut client, chunk, item, deadline) ?=> cut_fail
     let field = history.locate_chunk_frame(chunk, walk.owner, item, depth, payload) ?=> cut_fail
-    cut_walk_rows(mut walk, chunk, list.slice(payload, field.payload, field.end), depth - 1, base)?
+    cut_walk_rows(
+        mut walk,
+        mut frontier,
+        chunk,
+        list.slice(payload, field.payload, field.end),
+        depth - 1,
+        base,
+    )?
     let leaf = if depth == 1 {
         Some((field.payload, field.end))
     } else {
         None
     }
-    Ok(Some(CutObject(name: take chunk, raw: take payload, leaf)))
+    Ok(CutObject(name: take chunk, raw: take payload, leaf))
 }
 
 // LOCATE rows at `depth`: pack names at depth 0, else chunks pushed so the first row is read
 // next (I-1 orders packs across the whole tree).
 fn cut_walk_rows(
     mut walk: CutWalk,
+    mut frontier: List[(pages.HistoryRef, u8)],
     file: String,
     rows: Bytes,
     depth: u8,
@@ -241,7 +330,7 @@ fn cut_walk_rows(
     while i > 0 limit count {
         i -= 1
         let item = history.locate_chunk_ref(file, rows, i, depth, base) ?=> cut_fail
-        list.push(mut walk.frontier, (item, depth))
+        list.push(mut frontier, (item, depth))
     }
     Ok(())
 }

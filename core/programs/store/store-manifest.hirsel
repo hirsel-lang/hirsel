@@ -951,9 +951,7 @@ pkg fn disk_load_page_pack_bytes(
 }
 
 type PackScan: codec + key + send {
-    class: u8,
-    kind: u16,
-    stamp_at: u64,
+    class: format.PackClass,
     next_stamp: u64,
     index: u64,
     data_end: u64,
@@ -963,20 +961,29 @@ type PackScan: codec + key + send {
     unknown_bytes: u64,
 }
 
-pkg fn pack_scan(class: u8, next_stamp: u64) -> PackScan {
+pkg fn pack_scan_kind(scan: PackScan) -> u16 noalloc {
+    if format.pack_class_is_blob(scan.class) {
+        0x0022u16
+    } else {
+        0x0021u16
+    }
+}
+
+pkg fn pack_scan_stamp_at(scan: PackScan) -> u64 noalloc {
+    if format.pack_class_is_blob(scan.class) {
+        0u64
+    } else {
+        8u64
+    }
+}
+
+pkg fn pack_scan(class: format.PackClass, next_stamp: u64) -> PackScan {
     pack_scan_indexed(class, next_stamp, 0)
 }
 
-pkg fn pack_scan_indexed(class: u8, next_stamp: u64, index_at: u64) -> PackScan {
-    let (kind, stamp_at) = if class == 1 || class == 4 {
-        (0x0022u16, 0u64)
-    } else {
-        (0x0021u16, 8u64)
-    }
+pkg fn pack_scan_indexed(class: format.PackClass, next_stamp: u64, index_at: u64) -> PackScan {
     PackScan(
         class,
-        kind,
-        stamp_at,
         next_stamp,
         index: index_at,
         data_end: 72,
@@ -988,13 +995,13 @@ pkg fn pack_scan_indexed(class: u8, next_stamp: u64, index_at: u64) -> PackScan 
 }
 
 pkg fn pack_scan_finished(checked: PackScan, frames: u64, payload_bytes: u64, at: u64) -> bool {
-    if checked.class >= 3 {
+    if format.pack_class_is_cold(checked.class) {
         return checked.frames == frames
             && checked.data_end == checked.index
             && checked.index_frames != 0
             && at == payload_bytes
     }
-    if checked.class == 2 {
+    if checked.class == ListPack {
         return checked.frames <= 4294967295
     }
     checked.frames == frames && checked.payload_bytes == payload_bytes
@@ -1009,7 +1016,8 @@ pkg fn scan_pack_frame(
     size: u64,
     stamp_bytes: Bytes,
 ) -> Result[Option[u64], store.Error] {
-    if checked_pack.class >= 3 && at >= checked_pack.index {
+    let cold = format.pack_class_is_cold(checked_pack.class)
+    if cold && at >= checked_pack.index {
         if checked_pack.data_end != checked_pack.index {
             return Error(format.disk_fault(path, at, Malformed))
         }
@@ -1020,9 +1028,18 @@ pkg fn scan_pack_frame(
         checked_pack.index_frames += 1
         return Ok(None)
     }
-    disk_page_kind(path, at, kind, checked_pack.kind, flags, checked_pack.class)?
-    if kind != checked_pack.kind {
-        if checked_pack.class >= 3 {
+    let expected_kind = pack_scan_kind(checked_pack)
+    let stamp_at = pack_scan_stamp_at(checked_pack)
+    disk_page_kind(
+        path,
+        at,
+        kind,
+        expected_kind,
+        flags,
+        format.pack_class_byte(checked_pack.class),
+    )?
+    if kind != expected_kind {
+        if cold {
             return Error(format.disk_fault(path, at, Malformed))
         }
         checked_pack.unknown_bytes += 16 + size
@@ -1034,11 +1051,11 @@ pkg fn scan_pack_frame(
     // A Zstd1 PAGE's stamp is inside its compressed body: the caller passes
     // the decoded prefix, or no bytes when it does not decode and checks the
     // PACK_INDEX row's stamp instead (0, never a stamp, stands for it).
-    let sealed = flags & 2 != 0 && checked_pack.stamp_at == 8
+    let sealed = flags & 2 != 0 && stamp_at == 8
     let minimum = if flags & 2 != 0 {
-        checked_pack.stamp_at + int.widen(page_layout.ZSTD1_WIRE_MIN)
+        stamp_at + int.widen(page_layout.ZSTD1_WIRE_MIN)
     } else {
-        checked_pack.stamp_at + 8
+        stamp_at + 8
     }
     if size < minimum {
         return Error(format.disk_fault(path, at, Malformed))
@@ -1046,15 +1063,15 @@ pkg fn scan_pack_frame(
     let stamp = if sealed && list.len(stamp_bytes) < 16 {
         0u64
     } else {
-        if list.len(stamp_bytes) < checked_pack.stamp_at + 8 {
+        if list.len(stamp_bytes) < stamp_at + 8 {
             return Error(format.disk_fault(path, at, Malformed))
         }
-        disk_check_stamp(path, at, stamp_bytes, checked_pack.stamp_at, checked_pack.next_stamp)?
-        list.word_le(stamp_bytes, checked_pack.stamp_at)
+        disk_check_stamp(path, at, stamp_bytes, stamp_at, checked_pack.next_stamp)?
+        list.word_le(stamp_bytes, stamp_at)
     }
     checked_pack.frames += 1
     checked_pack.payload_bytes += size
-    if checked_pack.class >= 3 {
+    if cold {
         checked_pack.data_end = at + 16 + size
         if checked_pack.data_end > checked_pack.index {
             return Error(format.disk_fault(path, at, Malformed))
@@ -1072,7 +1089,7 @@ fn index_page_pack(
     raw: Bytes,
 ) -> Result[Map[u64, format.DiskFrame], store.Error] {
     let header = disk_read_header(path, raw, 3, Some(seq), Some(id))?
-    if header.class != pack.class {
+    if header.class != format.pack_class_from_byte(pack.class) {
         return Error(format.disk_fault(path, 0, Header))
     }
     index_pack_frames(path, header.context, pack, next_stamp, raw)
@@ -1142,12 +1159,13 @@ pkg fn check_list_pack_bytes(
 ) -> Result[pages.PagePack, store.Error] {
     let header = disk_read_header(path, raw, 3, Some(seq), Some(id))?
     let mut reached = reached_list_frames(offsets)?
-    let mut checked_pack = pack_scan(2, next_stamp)
+    let mut checked_pack = pack_scan(ListPack, next_stamp)
+    let stamp_at = pack_scan_stamp_at(checked_pack)
     let mut at = 72u64
     while at < list.len(raw) limit list.len(raw) {
         let frame = disk_pack_frame_bytes(path, header.context, raw, at, 2)?
         let size = frame.end - frame.payload
-        let stamp_end = frame.payload + order.min(size, checked_pack.stamp_at + 8)
+        let stamp_end = frame.payload + order.min(size, stamp_at + 8)
         let stamp = scan_pack_frame(
             mut checked_pack,
             path,
@@ -1170,9 +1188,13 @@ pkg fn index_pack_frames(
     next_stamp: u64,
     raw: Bytes,
 ) -> Result[Map[u64, format.DiskFrame], store.Error] {
+    let Some(pack_class) = format.pack_class_from_byte(pack.class) else {
+        return Error(format.disk_fault(path, 0, Header))
+    }
     let expected_frames: u64 = int.widen(pack.frames)
     let mut frames: Map[u64, format.DiskFrame] = map.new()
-    let mut checked_pack = pack_scan_indexed(pack.class, next_stamp, pack.index)
+    let mut checked_pack = pack_scan_indexed(pack_class, next_stamp, pack.index)
+    let stamp_at = pack_scan_stamp_at(checked_pack)
     let mut prior_index = 0u64
     let mut prior_row = 0u64
     let mut indexed = 0u64
@@ -1180,7 +1202,7 @@ pkg fn index_pack_frames(
     while at < list.len(raw) limit list.len(raw) {
         let frame = disk_pack_frame_bytes(path, ctx, raw, at, pack.class)?
         let size = frame.end - frame.payload
-        let sealed = frame.flags & 2 != 0 && checked_pack.stamp_at == 8
+        let sealed = frame.flags & 2 != 0 && stamp_at == 8
         let stamp_bytes = list.slice(
             raw,
             frame.payload,
@@ -1188,7 +1210,7 @@ pkg fn index_pack_frames(
                 + if sealed {
                     0u64
                 } else {
-                    order.min(size, checked_pack.stamp_at + 8)
+                    order.min(size, stamp_at + 8)
                 },
         )
         let _ = scan_pack_frame(
@@ -1226,15 +1248,15 @@ pkg fn index_pack_frames(
                 let Some(data) = map.get(frames, row.offset) else {
                     return Error(format.disk_fault(path, row.offset, Malformed))
                 }
-                let stamp = if data.flags & 2 != 0 && checked_pack.stamp_at == 8 {
+                let stamp = if data.flags & 2 != 0 && stamp_at == 8 {
                     if row.stamp == 0 || row.stamp >= next_stamp {
                         return Error(format.disk_fault(path, row.offset, Malformed))
                     }
                     row.stamp
                 } else {
-                    list.word_le(raw, data.payload + checked_pack.stamp_at)
+                    list.word_le(raw, data.payload + stamp_at)
                 }
-                if data.kind != int.widen(row.kind)
+                if data.kind != format.frame_kind_wire(row.kind)
                     || data.end - data.payload != int.widen(row.len)
                     || stamp != row.stamp {
                     return Error(format.disk_fault(path, row.offset, Checksum))
