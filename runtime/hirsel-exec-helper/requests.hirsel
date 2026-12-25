@@ -1,8 +1,9 @@
 @private_kernel
 pub fn hirsel_core_exec_spawn(p: u64, slot: u64, id: u64) -> u64 noalloc {
     let s = p + 512
-    rt.zero(s, 128)
-    rt.store32(s, rt.load64(p + 8))
+    rt.zero(s, bytes[SpawnPlan])
+    let plan = rt.borrow_mut(SpawnPlan, s)
+    plan.cwd = rt.u32(rt.load64(p + 8))
     let frame = p + 131072
     let parsed = hirsel_core_exec_parse(s, frame + 13, frame + rt.load64(p), frame + 8388608)
     let mut rc = 1
@@ -10,18 +11,26 @@ pub fn hirsel_core_exec_spawn(p: u64, slot: u64, id: u64) -> u64 noalloc {
         if slot == 0 {
             rc = hirsel_core_exec_reply(p, 132, id, 12)
         } else {
-            let error = if exec_traversal(rt.load64(s + 24)) { 13 } else { hirsel_core_exec_launch(s) }
+            let error = if exec_traversal(plan.path) {
+                13
+            } else {
+                hirsel_core_exec_launch(s)
+            }
             if error == 0 {
-                rt.store64(slot, id)
-                exec_register(p, slot)
+                exec_register(p, slot, id)
                 rt.store8(p + 260, 131)
                 rt.store64(p + 261, id)
-                rt.store8(p + 269, rt.load32(s + 92))
-                rc = hirsel_core_exec_send(p, 14, s + 76, rt.load32(s + 88))
+                rt.store8(p + 269, rt.u64(plan.mask))
+                rc = hirsel_core_exec_send(
+                    p,
+                    14,
+                    s + rt.offset_of(SpawnPlan, reply_fds),
+                    rt.u64(plan.count),
+                )
             } else {
                 rc = hirsel_core_exec_reply(p, 132, id, error)
             }
-            hirsel_core_exec_close(s + 76, rt.load32(s + 88))
+            hirsel_core_exec_close(s + rt.offset_of(SpawnPlan, reply_fds), rt.u64(plan.count))
         }
     }
     rc
@@ -38,21 +47,22 @@ pub fn hirsel_core_exec_request(p: u64) -> u64 noalloc {
     let mut found = 0
     let mut empty = 0
     while slot < end {
-        if rt.load32(slot + 8) == 0 {
+        let child = rt.borrow(CustodySlot, slot)
+        if child.pid == 0u32 && child.reported == 0u32 {
             empty = slot
-        } else if rt.load64(slot) == id {
+        } else if child.id == id {
             found = slot
         }
-        slot = slot + 16
+        slot = slot + bytes[CustodySlot]
     }
     let mut rc = 1
     if tag == 1 {
         if cwd != 0 {
             if found == 0 {
                 if empty == 0 {
-                    if end < p + 69632 {
+                    if end < custody_end(p) {
                         empty = end
-                        rt.store64(p + 16, end + 16)
+                        rt.store64(p + 16, end + bytes[CustodySlot])
                     }
                 }
                 rc = hirsel_core_exec_spawn(p, empty, id)
@@ -63,10 +73,16 @@ pub fn hirsel_core_exec_request(p: u64) -> u64 noalloc {
             if rt.load64(p) == 14 {
                 let code = rt.load8(frame + 13)
                 if code < 3 {
-                    let sig = if code == 0 { 2 } else if code == 1 { 15 } else { 9 }
+                    let sig = if code == 0 {
+                        2
+                    } else if code == 1 {
+                        15
+                    } else {
+                        9
+                    }
                     let mut error = 10
-                    if found != 0 && rt.load32(found + 8) != 0x80000000 {
-                        let pid = rt.load32(found + 8) & 0x7fffffff
+                    if found != 0 && rt.borrow(CustodySlot, found).pid != 0u32 {
+                        let pid = rt.u64(rt.borrow(CustodySlot, found).pid)
                         error = 0 - c.hirsel_core_host_kill(0 - pid, sig)
                         if error == 3 {
                             error = 0
@@ -76,7 +92,7 @@ pub fn hirsel_core_exec_request(p: u64) -> u64 noalloc {
                 }
             }
         } else if tag == 4 {
-            if rt.load64(p) == 13 && found != 0 && (rt.load32(found + 8) >> 31) != 0 {
+            if rt.load64(p) == 13 && found != 0 && rt.borrow(CustodySlot, found).reported != 0u32 {
                 hirsel_core_exec_release(p, found)
                 rc = hirsel_core_exec_reply(p, 135, id, 0)
             }
@@ -104,7 +120,9 @@ fn exec_traversal(path: u64) -> bool noalloc {
     let mut bad = false
     while rt.load8(at) != 0 {
         if rt.load8(at) == 47 {
-            if at - start == 2 && rt.load16(start) == 0x2e2e { bad = true }
+            if at - start == 2 && rt.load16(start) == 0x2e2e {
+                bad = true
+            }
             start = at + 1
         }
         at = at + 1
@@ -115,13 +133,25 @@ fn exec_traversal(path: u64) -> bool noalloc {
 @private_kernel
 fn exec_allowed(mode: u64, owner: u64) -> bool noalloc {
     // System tools commonly use root:0755. The helper is always unprivileged.
-    (mode & 0xf000) == 0x8000 && (mode & 73) != 0 &&
-        (mode & (if owner == 0 { 18 } else { 146 })) == 0
+    (mode & 0xf000) == 0x8000
+        && (mode & 73) != 0
+        && (
+            mode
+                & (
+                    if owner == 0 {
+                        18
+                    } else {
+                        146
+                    }
+                )
+        )
+            == 0
 }
 
 // Whether the launch gives the SHA-256 that the image must have. A direct caller gives none.
 @private_kernel
 fn exec_pinned(s: u64) -> bool noalloc {
-    let pin = rt.load64(s + 48)
-    pin != 0 && (rt.load64(pin) | rt.load64(pin + 8) | rt.load64(pin + 16) | rt.load64(pin + 24)) != 0
+    let pin = rt.borrow(SpawnPlan, s).hashes
+    pin != 0
+        && (rt.load64(pin) | rt.load64(pin + 8) | rt.load64(pin + 16) | rt.load64(pin + 24)) != 0
 }

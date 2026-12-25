@@ -1,47 +1,62 @@
-// Each slot holds the request id, unreaped PID and pidfd. The high bit
-// of the PID marks a delivered exit. WNOWAIT pins the group until release.
 @private_kernel
-fn exec_register(p: u64, slot: u64) noalloc {
-    rt.store32(slot + 8, rt.load32(p + 620))
-    rt.store32(slot + 12, rt.load32(p + 616))
+fn pid_link(p: u64, pid: u64) -> u64 noalloc {
+    let mut link = custody_end(p) + 4 * (pid & 4095)
+    while rt.load32(link) != 0 && rt.u64(rt.borrow(CustodySlot, p + rt.load32(link)).pid) != pid {
+        link = p + rt.load32(link) + rt.offset_of(CustodySlot, next)
+    }
+    link
+}
+
+@private_kernel
+fn exec_register(p: u64, slot: u64, id: u64) noalloc {
+    let plan = rt.borrow(SpawnPlan, p + 512)
+    let child = rt.borrow_mut(CustodySlot, slot)
+    child.id = id
+    child.pid = plan.pid
+    child.pidfd = plan.pidfd
+    rt.store32(pid_link(p, rt.u64(plan.pid)), slot - p)
+}
+
+@private_kernel
+fn forget_pid(p: u64, slot: u64) noalloc {
+    let child = rt.borrow_mut(CustodySlot, slot)
+    rt.store32(pid_link(p, rt.u64(child.pid)), rt.u64(child.next))
+    let closed = rt.syscall(3, rt.u64(child.pidfd))
+    child.pid = 0u32
+    child.pidfd = 0u32
+    child.next = 0u32
 }
 
 @private_kernel
 pub fn hirsel_core_exec_release(p: u64, slot: u64) noalloc {
-    let pid = rt.load32(slot + 8) & 0x7fffffff
-    let fd = rt.load32(slot + 12)
+    let child = rt.borrow(CustodySlot, slot)
+    let pid = rt.u64(child.pid)
+    let fd = rt.u64(child.pidfd)
     if pid > 1 {
         let group = rt.syscall(62, 0 - pid, 9)
         if group != 0 {
             let direct = c.hirsel_core_host_signal(fd, 9)
         }
         let reaped = hirsel_core_exec_wait(fd, p + 320, 0)
-        let closed = rt.syscall(3, fd)
+        forget_pid(p, slot)
     }
-    rt.zero(slot, 16)
+    rt.zero(slot, bytes[CustodySlot])
 }
 
 @private_kernel
 pub fn hirsel_core_exec_watch(p: u64) -> u64 noalloc {
     let mut slot = p + 4096
     let info = p + 320
-    let fds = p + 69632
-    rt.store64(fds, 0x100000003)
-    let mut count = 1
     let mut rc = 0
-    while slot < rt.load64(p + 16) {
-        let pid = rt.load32(slot + 8)
-        if (pid - 1) < 0x7fffffff {
-            let fd = rt.load32(slot + 12)
-            let status = hirsel_core_exec_wait(fd, info, 0x1000001)
+    while slot < rt.load64(p + 16) && rc == 0 {
+        let child = rt.borrow_mut(CustodySlot, slot)
+        if child.pid != 0u32 && child.reported == 0u32 {
+            let status = hirsel_core_exec_wait(rt.u64(child.pidfd), info, 0x1000001)
             if status != 0 {
-                rc = hirsel_core_exec_reply(p, 134, rt.load64(slot), 0 - status)
+                rc = hirsel_core_exec_reply(p, 134, child.id, 0 - status)
+                child.reported = 1u32
                 if status == 0 - 10 {
-                    let closed = rt.syscall(3, fd)
-                    // Preserve the reported id for JOIN without retaining a reusable PID.
-                    rt.store64(slot + 8, 0x80000000)
-                } else {
-                    rt.store32(slot + 8, pid | 0x80000000)
+                    forget_pid(p, slot)
                 }
             } else if rt.load32(info + 16) != 0 {
                 let signal = if rt.load32(info + 8) == 1 {
@@ -50,20 +65,12 @@ pub fn hirsel_core_exec_watch(p: u64) -> u64 noalloc {
                     1
                 }
                 let value = signal | (rt.load32(info + 24) << 8)
-                rc = hirsel_core_exec_reply(p, 133, rt.load64(slot), value)
-                rt.store32(slot + 8, pid | 0x80000000)
-            } else {
-                rt.store64(fds + count * 8, 0x100000000 | fd)
-                count = count + 1
+                rc = hirsel_core_exec_reply(p, 133, child.id, value)
+                child.reported = 1u32
             }
         }
-        slot = if rc == 0 {
-            slot + 16
-        } else {
-            rt.load64(p + 16)
-        }
+        slot = slot + bytes[CustodySlot]
     }
-    rt.store64(p + 24, count)
     rc
 }
 
@@ -111,13 +118,7 @@ fn exec_group(pid: u64) -> u64 noalloc {
 
 @private_kernel
 fn exec_retained(p: u64, pid: u64) -> bool noalloc {
-    let mut slot = p + 4096
-    let mut found = false
-    while !found && slot < rt.load64(p + 16) {
-        found = pid > 1 && (rt.load32(slot + 8) & 0x7fffffff) == pid
-        slot = slot + 16
-    }
-    found
+    pid > 1 && rt.load32(pid_link(p, pid)) != 0
 }
 
 // This single-threaded subreaper owns all its children. Only take an
@@ -146,7 +147,7 @@ pub fn hirsel_core_exec_orphan(p: u64, pid: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_exec_scan(p: u64) -> u64 noalloc {
-    let buf = p + 110592
+    let buf = custody_end(p) + 16384
     rt.store64(buf + 0, 0x68742f636f72702f)
     rt.store64(buf + 8, 0x6c65732d64616572)
     rt.store64(buf + 16, 0x72646c6968632f66)
@@ -157,8 +158,8 @@ pub fn hirsel_core_exec_scan(p: u64) -> u64 noalloc {
         let mut pid = 0
         let mut more = 1
         while more != 0 {
-            let n = rt.syscall(0, file, buf, 16384)
-            if (n - 1) >= 16384 {
+            let n = rt.syscall(0, file, buf, 12288)
+            if (n - 1) >= 12288 {
                 more = 0
             } else {
                 let mut i = 0

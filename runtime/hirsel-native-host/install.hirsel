@@ -14,7 +14,9 @@ fn resolve_rows(pool: u64, rows: u64, length: u64, data: u64) -> bool noalloc {
             let resolver = rt.borrow(Resolver, pool + rt.offset_of(Pool, resolver))
             let address = resolver.lookup(rt.u32(index))
             valid = address.present == 1 && address.value != 0
-            if valid { rt.store64(data + index * 8, address.value) }
+            if valid {
+                rt.store64(data + index * 8, address.value)
+            }
         }
         at = at + 4
     }
@@ -42,8 +44,12 @@ fn check_bands(g: Ptr[Generation], raw: u64, parts: u64) -> bool noalloc {
             let begin = rt.load32(span)
             let n = rt.load32(span + 4)
             let name_end = rt.load32(span + 8)
-            valid = (begin >> 16) == band && begin >= end && n != 0 && begin + n <= g.nt
-                && name_end >= total && name_end <= names
+            valid = (begin >> 16) == band
+                && begin >= end
+                && n != 0
+                && begin + n <= g.nt
+                && name_end >= total
+                && name_end <= names
             end = begin + n
             total = name_end
             span = span + 12
@@ -78,11 +84,24 @@ fn check_entries(g: Ptr[Generation], spans: u64, count: u64) -> bool noalloc {
         let mut high = count
         while low < high {
             let mid = (low + high) >> 1
-            if rt.load32(spans + mid * 12) < off { low = mid + 1 } else { high = mid }
+            if rt.load32(spans + mid * 12) < off {
+                low = mid + 1
+            } else {
+                high = mid
+            }
         }
-        valid = low < count && rt.load32(spans + low * 12) == off && rt.load32(row + 72) <= 1
-            && (native_target() == 0 || (off & 3) == 0) && rt.load32(row + 76) <= 6
-            && (desc == 0xffffffff || (check_descriptor(g, desc) && g.data + desc + rt.load64(g.data + desc) == g.text + off))
+        valid = low < count
+            && rt.load32(spans + low * 12) == off
+            && rt.load32(row + 72) <= 1
+            && (native_target() == 0 || (off & 3) == 0)
+            && rt.load32(row + 76) <= 6
+            && (
+                desc == 0xffffffff
+                    || (
+                        check_descriptor(g, desc)
+                            && g.data + desc + rt.load64(g.data + desc) == g.text + off
+                    )
+            )
         i = i + 1
     }
     valid
@@ -96,13 +115,15 @@ fn install_pages(p: u64, raw: u64, parts: u64, sizes: u64) -> bool noalloc {
     g.nt = rt.load64(sizes)
     g.nd = rt.load64(sizes + 8)
     g.size = align_page(g.nt, 1) + align_page(g.nd, 1)
-    g.base = if ta >= 64 && da >= 64 && ta <= page_size() && da <= page_size() && g.size <= 67108864 { pages(g.size) } else { 0 }
-    let mut valid = g.base != 0
+    g.base = rt.load64(parts)
+    g.text = g.base
+    g.data = rt.load64(parts + 8)
+    let mut valid = ta >= 64
+        && da >= 64
+        && ta <= page_size()
+        && da <= page_size()
+        && g.size <= 67108864
     if valid {
-        g.text = align_page(g.base, ta)
-        g.data = align_page(g.text + g.nt, da)
-        rt.copy(g.text, rt.load64(parts), g.nt)
-        rt.copy(g.data, rt.load64(parts + 8), g.nd)
         rt.copy(g.entries, rt.load64(parts + 40), g.count * 80)
         let tf = rt.load64(parts + 24)
         let df = rt.load64(parts + 32)
@@ -113,30 +134,55 @@ fn install_pages(p: u64, raw: u64, parts: u64, sizes: u64) -> bool noalloc {
             && (df == end || rt.load32(df) >= bytes[AddressTable])
             && fix_sections(g.text, g.nt, g.data, g.nd, tf, df, end)
             && check_entries(checked, rt.load64(parts + 48), rt.load64(sizes + 48))
-            && c.mprotect(g.data, g.nd, 1i32) == 0i32 && publish_text(g.text, g.nt)
-        if !valid { unmap(g.base, g.size) }
+            && c.mprotect(g.data, g.nd, 1i32) == 0i32
+            && publish_text(g.text, g.nt)
     }
     valid
 }
 
-// Only the issuing host may supply the trusted Merkle root. Copy the loan
-// before checking it so the exact authenticated bytes reach the mapper.
 @private_kernel
-pub fn hirsel_core_pool_admit(id: u64, source: u64, n: u64, digest: u64, out_key: u64) -> u64 noalloc {
+fn publish_generation(id: u64, p: u64, key: u64) -> bool noalloc {
     let root = rt.global(registry)
+    let g = rt.borrow_mut(Generation, p)
+    code_lock(root)
+    let ok = retire(id, generation(id, key), g.size)
+    if ok {
+        let directory = root + 16
+        code_lock(directory)
+        g.directory_next = rt.load64(directory + 8)
+        rt.store64(directory + 8, p)
+        code_unlock(directory)
+        let pool = rt.borrow_mut(Pool, id)
+        g.next = pool.images
+        pool.images = p
+    }
+    code_unlock(root)
+    ok
+}
+
+// Snapshot each section once, with page boundaries before text, data and metadata.
+// Only the two authenticated, relocated sections survive publication.
+@private_kernel
+pub fn hirsel_core_pool_admit(
+    id: u64,
+    source: u64,
+    n: u64,
+    digest: u64,
+    out_key: u64,
+) -> u64 noalloc {
     let parts = rt.stack_alloc(80, 8)
     let sizes = rt.stack_alloc(80, 8)
     let key = rt.stack_alloc(32, 8)
+    let expected = rt.stack_alloc(32, 8)
     let mut rc = 0 - 22
     if n >= 176 && n <= 67108864 && source != 0 && digest != 0 && out_key != 0 && safe_mapping() {
-        let raw = pages(n)
+        let span = align_page(n, 1) + 3 * page_size()
+        let raw = pages(span)
         if raw != 0 {
-            rt.copy(raw, source, n)
+            rt.copy(expected, digest, 32)
             rc = 0 - 74
-            if verify_module(raw, n, digest, key, parts, sizes) {
-                code_lock(root)
-                if pool_at(root, id) != 0 {
-                    let pool = rt.borrow_mut(Pool, id)
+            if verify_module(source, raw, n, expected, key, parts, sizes) {
+                if pool_admitted(id) {
                     let length = rt.load64(sizes + 40)
                     let p = pages(bytes[Generation] + length)
                     rc = 0 - 12
@@ -147,28 +193,27 @@ pub fn hirsel_core_pool_admit(id: u64, source: u64, n: u64, digest: u64, out_key
                         g.count = rt.load32(raw + 152)
                         g.refs = 1
                         rt.copy(p + rt.offset_of(Generation, key), key, 32)
-                        rt.copy(p + rt.offset_of(Generation, digest), digest, 32)
-                        let mapped = install_pages(p, raw, parts, sizes)
-                        if mapped && retire(id, generation(id, key), g.size) {
-                            let directory = root + 16
-                            code_lock(directory)
-                            g.directory_next = rt.load64(directory + 8)
-                            rt.store64(directory + 8, p)
-                            code_unlock(directory)
-                            g.next = pool.images
-                            pool.images = p
+                        rt.copy(p + rt.offset_of(Generation, digest), expected, 32)
+                        if install_pages(p, raw, parts, sizes) && publish_generation(id, p, key) {
                             rt.copy(out_key, key, 32)
                             rc = 0
                         } else {
-                            if mapped { unmap(g.base, g.size) }
                             unmap(p, bytes[Generation] + length)
                             rc = 0 - 22
                         }
                     }
                 }
-                code_unlock(root)
             }
-            unmap(raw, n)
+            if rc == 0 {
+                let text = rt.load64(parts)
+                let end = rt.load64(parts + 16)
+                unmap(raw, text - raw)
+                if end < raw + span {
+                    unmap(end, raw + span - end)
+                }
+            } else {
+                unmap(raw, span)
+            }
         }
     }
     rc

@@ -1,46 +1,54 @@
 extern fn hirsel_core_sha256_blocks(state: u64, data: u64, count: u64) noalloc
 const initial: Inline[u64,4] = [0xbb67ae856a09e667, 0xa54ff53a3c6ef372, 0x9b05688c510e527f, 0x5be0cd191f83d9ab]
 
-// A 64 MiB packed module has at most 1025 text and data partitions.
-// Its front and each independently authenticated block fit this scratch.
 @private_kernel
-fn hash_bytes(buf: u64, p: u64, n: u64) -> bool noalloc {
-    let used = rt.load64(buf)
-    let ok = n <= 66000 - used
-    if ok {
-        rt.store64(buf + 8 + used, n)
-        rt.copy(buf + 16 + used, p, n)
-        rt.store64(buf, used + 8 + n)
+fn hash_append(buf: u64, p: u64, n: u64) noalloc {
+    let used = rt.load64(buf + 32)
+    let held = used & 63
+    let carry = buf + 40
+    let mut at = 0
+    if used == 0 { rt.copy(buf, rt.global(initial), 32) }
+    if held != 0 {
+        at = if n < 64 - held { n } else { 64 - held }
+        rt.copy(carry + held, p, at)
+        if held + at == 64 { c_void.hirsel_core_sha256_blocks(buf, carry, 1) }
     }
-    ok
+    let blocks = (n - at) >> 6
+    if blocks != 0 {
+        c_void.hirsel_core_sha256_blocks(buf, p + at, blocks)
+        at = at + blocks * 64
+    }
+    if at < n { rt.copy(carry, p + at, n - at) }
+    rt.store64(buf + 32, used + n)
 }
 
 @private_kernel
-fn hash_finish(buf: u64, out: u64) -> bool noalloc {
-    let h = rt.stack_alloc(32, 8)
-    rt.copy(h, rt.global(initial), 32)
-    let n = rt.load64(buf)
-    let start = buf + 8
-    let size = (n + 72) & (0 - 64)
-    rt.zero(start + n, size - n)
-    rt.store8(start + n, 128)
+fn hash_bytes(buf: u64, p: u64, n: u64) noalloc {
+    let len = [n]
+    hash_append(buf, rt.ptr(len), 8)
+    hash_append(buf, p, n)
+}
+
+@private_kernel
+fn hash_finish(buf: u64, out: u64) noalloc {
+    let total = rt.load64(buf + 32)
+    let held = total & 63
+    let start = buf + 40
+    let size = if held < 56 { 64 } else { 128 }
+    rt.zero(start + held, size - held)
+    rt.store8(start + held, 128)
+    rt.store64(start + size - 8, rt.reverse64(total << 3))
+    c_void.hirsel_core_sha256_blocks(buf, start, size >> 6)
     let mut i = 0
-    while i < 8 {
-        rt.store8(start + size - 1 - i, (n << 3) >> (8 * i))
-        i = i + 1
-    }
-    c_void.hirsel_core_sha256_blocks(h, start, size >> 6)
-    i = 0
     while i < 32 {
-        rt.store8(out + i, rt.load8(h + (i ^ 3)))
+        rt.store8(out + i, rt.load8(buf + (i ^ 3)))
         i = i + 1
     }
-    rt.store64(buf, 0)
-    true
+    rt.store64(buf + 32, 0)
 }
 
 @private_kernel
-fn domain(buf: u64, middle: u64, end: u64, n: u64) -> bool noalloc {
+fn domain(buf: u64, middle: u64, end: u64, n: u64) noalloc {
     let name = rt.stack_alloc(24, 8)
     rt.store64(name, 0x6d2e6c6573726968)
     rt.store64(name + 8, middle)
@@ -49,7 +57,7 @@ fn domain(buf: u64, middle: u64, end: u64, n: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn block_hash(buf: u64, raw: u64, id: u64, k: u64, at: u64, len: u64, expected: u64) -> bool noalloc {
+fn block_hash(buf: u64, data: u64, id: u64, k: u64, at: u64, len: u64, expected: u64) -> bool noalloc {
     let header = rt.stack_alloc(24, 8)
     let result = rt.stack_alloc(32, 8)
     rt.store32(header, id)
@@ -57,51 +65,53 @@ fn block_hash(buf: u64, raw: u64, id: u64, k: u64, at: u64, len: u64, expected: 
     rt.store64(header + 8, at)
     rt.store32(header + 16, len)
     domain(buf, 0x6c622e32762e646f, 0x6b636f, 19)
-        && hash_bytes(buf, header, 4) && hash_bytes(buf, header + 4, 4)
-        && hash_bytes(buf, header + 8, 8) && hash_bytes(buf, header + 16, 4)
-        && hash_bytes(buf, raw + at, len) && hash_finish(buf, result)
-        && code_matches(result, expected, 32)
+    hash_bytes(buf, header, 4)
+    hash_bytes(buf, header + 4, 4)
+    hash_bytes(buf, header + 8, 8)
+    hash_bytes(buf, header + 16, 4)
+    hash_bytes(buf, data, len)
+    hash_finish(buf, result)
+    code_matches(result, expected, 32)
 }
 
 @private_kernel
 fn module_root(buf: u64, raw: u64, front: u64, blocks: u64, digest: u64) -> bool noalloc {
-    let tree_size = blocks * 32
-    let tree = pages(tree_size)
-    let mut valid = tree != 0
-    if valid {
-        rt.copy(tree, raw + front, tree_size)
-        let mut count = blocks
-        while valid && count > 1 {
-            let mut k = 0
-            while valid && k < count {
-                let left = tree + k * 32
-                let out = tree + k * 16
-                if k + 1 == count { rt.copy(out, left, 32) }
-                else {
-                    valid = domain(buf, 0x6f6e2e32762e646f, 0x6564, 18)
-                        && hash_bytes(buf, left, 32) && hash_bytes(buf, left + 32, 32)
-                        && hash_finish(buf, out)
-                }
-                k = k + 2
+    let tree = raw + front
+    let mut count = blocks
+    while count > 1 {
+        let mut k = 0
+        while k < count {
+            let left = tree + k * 32
+            let out = tree + k * 16
+            if k + 1 == count { rt.copy(out, left, 32) }
+            else {
+                domain(buf, 0x6f6e2e32762e646f, 0x6564, 18)
+                hash_bytes(buf, left, 32)
+                hash_bytes(buf, left + 32, 32)
+                hash_finish(buf, out)
             }
-            count = (count + 1) >> 1
+            k = k + 2
         }
-        let result = rt.stack_alloc(32, 8)
-        valid = valid && domain(buf, 0x32762e646f, 0, 13) && hash_bytes(buf, raw, front)
-            && hash_bytes(buf, tree, 32) && hash_finish(buf, result)
-            && code_matches(result, digest, 32)
-        unmap(tree, tree_size)
+        count = (count + 1) >> 1
     }
-    valid
+    let result = rt.stack_alloc(32, 8)
+    domain(buf, 0x32762e646f, 0, 13)
+    hash_bytes(buf, raw, front)
+    hash_bytes(buf, tree, 32)
+    hash_finish(buf, result)
+    code_matches(result, digest, 32)
 }
 
 @private_kernel
-fn module_key(buf: u64, raw: u64, key: u64) -> bool noalloc {
+fn module_key(buf: u64, raw: u64, key: u64) noalloc {
     domain(buf, 0x762e79656b2d646f, 50, 17)
-        && hash_bytes(buf, raw + 8, 4) && hash_bytes(buf, raw + 12, 2)
-        && hash_bytes(buf, raw + 16, 8) && hash_bytes(buf, raw + 24, 32)
-        && hash_bytes(buf, raw + 56, 32) && hash_bytes(buf, raw + 88, 32)
-        && hash_finish(buf, key)
+    hash_bytes(buf, raw + 8, 4)
+    hash_bytes(buf, raw + 12, 2)
+    hash_bytes(buf, raw + 16, 8)
+    hash_bytes(buf, raw + 24, 32)
+    hash_bytes(buf, raw + 56, 32)
+    hash_bytes(buf, raw + 88, 32)
+    hash_finish(buf, key)
 }
 
 @private_kernel
@@ -140,36 +150,46 @@ fn packed_parts(raw: u64, sizes: u64, front: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn verify_module(raw: u64, n: u64, digest: u64, key: u64, parts: u64, sizes: u64) -> bool noalloc {
+fn verify_module(source: u64, raw: u64, n: u64, digest: u64, key: u64, parts: u64, sizes: u64) -> bool noalloc {
+    rt.copy(raw, source, 176)
     let mut valid = n >= 176 && rt.load64(raw) == 0x0300444f4d524948 && rt.load32(raw + 8) == native_target()
         && (rt.load32(raw + 12) == 256 || rt.load32(raw + 12) == 257)
-        && rt.load64(raw + 16) == 0 && rt.load64(raw + 24) == 0x207c837980a2ed35
-        && rt.load64(raw + 32) == 0xb992123713899ec0 && rt.load64(raw + 40) == 0xe10bfded7948206a
-        && rt.load64(raw + 48) == 0x1791e85b4db2054b
+        && rt.load64(raw + 16) == 0 && rt.load64(raw + 24) == 0xfe9fe787de9b98bf
+        && rt.load64(raw + 32) == 0x7b12a1c31ca15c21 && rt.load64(raw + 40) == 0x8a17d40337436184
+        && rt.load64(raw + 48) == 0x90b5752305e15a61
         && power_of_two(rt.load32(raw + 120)) && power_of_two(rt.load32(raw + 124))
     if valid {
         let front = 136 + rt.load32(raw + 128)
         let blocks = rt.load32(raw + 132)
         let mut at = front + blocks * 32
-        valid = at < n && blocks != 0 && packed_parts(raw, sizes, front)
-        let buf = pages(66112)
-        if buf != 0 {
+        valid = front >= 176 && at < n && blocks != 0
+        if valid {
+            rt.copy(raw + 176, source + 176, at - 176)
+            valid = packed_parts(raw, sizes, front)
+        }
+        let buf = rt.stack_alloc(168, 8)
+        rt.store64(buf + 32, 0)
+        let mut dest = raw + at
+        if valid {
             let mut index = 0
             let mut id = 0
             while valid && id < 10 {
-                rt.store64(parts + 8 * id, raw + at)
+                if id <= 2 { dest = align_page(dest, 1) }
+                rt.store64(parts + 8 * id, dest)
                 let size = rt.load64(sizes + 8 * id) * (if id == 6 { 12 } else { 1 })
                 let mut left = (size + 7) & 0xfffffffffffffff8
                 valid = left <= n - at
+                if valid { rt.copy(dest, source + at, left) }
                 let mut pad = size
                 while valid && pad < left {
-                    valid = rt.load8(raw + at + pad) == 0
+                    valid = rt.load8(dest + pad) == 0
                     pad = pad + 1
                 }
                 let mut k = 0
                 while valid && left > 0 {
                     let len = if left > 65536 { 65536 } else { left }
-                    valid = index < blocks && block_hash(buf, raw, id, k, at, len, raw + front + 32 * index)
+                    valid = index < blocks && block_hash(buf, dest, id, k, at, len, raw + front + 32 * index)
+                    dest = dest + len
                     at = at + len
                     left = left - len
                     index = index + 1
@@ -178,9 +198,8 @@ fn verify_module(raw: u64, n: u64, digest: u64, key: u64, parts: u64, sizes: u64
                 id = id + 1
             }
             valid = valid && at == n && index == blocks && module_root(buf, raw, front, blocks, digest)
-                && module_key(buf, raw, key)
-            unmap(buf, 66112)
-        } else { valid = false }
+            if valid { module_key(buf, raw, key) }
+        }
     }
     valid
 }
