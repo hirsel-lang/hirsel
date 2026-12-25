@@ -1340,6 +1340,107 @@ fn enqueue(mut seen: List[bool], mut pending: List[u32], f: u32) -> Result[(), S
     Ok(())
 }
 
+fn start_batch(mut s: Session, c: check.Checked, target: member.Target, object: bool) -> Batch {
+    let mut batch = Batch(
+        target: target,
+        omit_frames: s.omit_frames,
+        x86_v3: s.x86_v3,
+        literals: lower.placed_literals(c, addressing(target)),
+        ranks: check.function_ranks(c),
+        next: inputs(object),
+        shared: ir.empty_list(),
+        kept_proofs: ir.empty_list(),
+        carried_kept: ir.empty_list(),
+        carried_remapped: ir.empty_list(),
+        marks: fresh_marks(s.marks.timed),
+        spans: no_spans(),
+        helper_slots: map.new(),
+        helper_synced: 0,
+    )
+    batch.next.prior = replace(mut s.inputs.prior, None)
+    take batch
+}
+
+pub fn plan_columns(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    target: member.Target,
+    object: bool,
+) -> Result[List[bool], String] {
+    if !check.any_unread(c) || option.is_some(view s.columns) {
+        return Ok([])
+    }
+    let hooks = target == member.X86_64Linux && (s.units_hooks || has_compiler_units(m))
+    let flags: Option[(bool, u8, bool, bool, Option[Digest])] = if s.inputs.release_replay {
+        Some((object, target_tag(target), hooks, false, None))
+    } else {
+        None
+    }
+    let plan = lower.plan_program(m, c, flags, addressing(target), true, s.check_all)
+    let base = plan.base
+    resume_base(mut s, base)
+    let mut rows = lower.probes()
+    let (mut p, mut idx) = lower.plan_bodies(m, c, take plan, s.inputs.probes, mut rows)
+    if let Error(why) = view p.admission {
+        return Error(ir.dup(why))
+    }
+    if !lower.has_needed_bodies(p.needed_bodies) {
+        lower.prepare_bounds(m, c, mut p)?
+        let initial_helpers = list.len(p.helpers)
+        let mut batch = start_batch(mut s, c, target, object)
+        batch.next.base = base
+        batch.next.probes = take rows
+        let mut cache = init_fact_cache(s, m, c, mut idx, mut batch)
+        unpack_discoveries(mut s, cache, mut batch)
+        let mut marks = check.type_marks(c)
+        let selected = selected_functions(s, m)
+        for i in 0u64 .. list.len(m.functions) {
+            if !check.function_reached(c, i)
+                || check.signature_only(m.functions[i])
+                || m.functions[i].generics.len != 0 {
+                continue
+            }
+            let id: u32 = ir.narrow(i)
+            if !map.contains(selected, id)
+                && result
+                    .is_ok(replay_member_discovery(
+                    s,
+                    mut batch,
+                    mut cache,
+                    m,
+                    c,
+                    id,
+                    mut p,
+                    base,
+                    mut idx,
+                    mut marks,
+                )) {
+                continue
+            }
+            collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
+        }
+        forget_helpers(mut p, mut batch, initial_helpers)
+        s.inputs.prior = replace(mut batch.next.prior, None)
+        let wanted = replace(mut p.needed_bodies, [])
+        // A newly loaded body can change a recursive group. Keep only the
+        // plan for which every demand has already been answered.
+        if list.is_empty(wanted) && !s.retain_ir && list.is_empty(s.roots) {
+            s
+                .columns = Some(ColumnPlan(
+                target: target,
+                object: object,
+                base: base,
+                program: take p,
+                index: take idx,
+                probes: replace(mut batch.next.probes, lower.probes()),
+            ))
+        }
+        return Ok(take wanted)
+    }
+    Ok(replace(mut p.needed_bodies, []))
+}
+
 // The executable starts at one entry. Follow every emitted function reference,
 // including callable dispatch, lifted literals and copy/drop helpers. Preserve
 // original symbol numbers so the reference checker and linker see the same graph.
@@ -1378,29 +1479,55 @@ fn compile_reachable(
         || !list.is_empty(s.inputs.left)
         || !one_shot_walk && !list.is_empty(s.inputs.rows)
     let mut at = clock_ns()
-    let start = lower.plan_program(
-        m,
-        c,
-        flags_in,
-        addressing(batch.target),
-        build_reverse,
-        s.check_all,
-    )
-    let base = start.base
-    batch.next.base = base
-    resume_base(mut s, base)
     let (
+        base,
         mut p,
         mut lidx,
-    ) = lower.plan_bodies(m, c, take start, s.inputs.probes, mut batch.next.probes)
+    ) = if let Some(
+        take ready,
+    ) = replace(
+        mut s.columns,
+        None,
+    ) && one_shot_walk
+        && ready.target == batch.target
+        && ready.object == batch.next.object
+        && ready.program.check_all == s.check_all {
+        let ColumnPlan(
+            base: key,
+            program: take saved,
+            index: take index,
+            probes: take probes,
+            ..,
+        ) = take ready
+        batch.next.probes = take probes
+        let mut program = take saved
+        program.unread_embeds = check.unread_embeds(m, c, lower.planned_calls(batch.next.probes))
+        (key, take program, take index)
+    } else {
+        let start = lower.plan_program(
+            m,
+            c,
+            flags_in,
+            addressing(batch.target),
+            build_reverse,
+            s.check_all,
+        )
+        let key = start.base
+        resume_base(mut s, key)
+        let (
+            take plan,
+            take index,
+        ) = lower.plan_bodies(m, c, take start, s.inputs.probes, mut batch.next.probes)
+        (key, take plan, take index)
+    }
+    batch.next.base = base
     lap(mut at, mut batch.spans.probe)
     // A hit bypasses lowering, but admission covers even unreachable bodies.
     if let Error(why) = view p.admission {
         return Error(ir.dup(why))
     }
     if lower.has_needed_bodies(p.needed_bodies) {
-        s.needed_bodies = replace(mut p.needed_bodies, ir.empty_list())
-        return Error(check.LEFT_OUT)
+        return Error("unsettled checked body in the native plan")
     }
     let mut pending: List[u32] = [entry]
     let mut seen: List[bool] = ir.empty_list()
@@ -1440,9 +1567,6 @@ fn compile_reachable(
             mut cache,
             true,
         ) {
-            if lower.has_needed_bodies(p.needed_bodies) {
-                s.needed_bodies = replace(mut p.needed_bodies, ir.empty_list())
-            }
             return Error(take why)
         }
         prepare_carried_fns(s, mut batch, mut cache, m, c, mut p, base, mut lidx, mut marks)
@@ -1694,7 +1818,6 @@ fn compiled_members(
     grants: List[(u32, u64, bool, bool)],
     mut trace: Walk,
 ) -> Result[(Batch, direct_check.Proved), String] {
-    s.needed_bodies = ir.empty_list()
     let (statics, target, live, arg_views) = match object {
         Some((size, arch, empty, views)) => (Some(size), arch, empty, views),
         None => (None, member.X86_64Linux, false, false),
@@ -1787,23 +1910,7 @@ fn compiled_members(
             maps = true
         }
     }
-    let mut batch = Batch(
-        target: target,
-        omit_frames: s.omit_frames,
-        x86_v3: s.x86_v3,
-        literals: lower.placed_literals(c, addressing(target)),
-        ranks: check.function_ranks(c),
-        next: inputs(statics != None),
-        shared: ir.empty_list(),
-        kept_proofs: ir.empty_list(),
-        carried_kept: ir.empty_list(),
-        carried_remapped: ir.empty_list(),
-        marks: fresh_marks(s.marks.timed),
-        spans: no_spans(),
-        helper_slots: map.new(),
-        helper_synced: 0,
-    )
-    batch.next.prior = replace(mut s.inputs.prior, None)
+    let mut batch = start_batch(mut s, c, target, statics != None)
     let mut start_entry = entry
     let mut start_program = program
     let mut scoped_args: Option[(bool, ExecGate)] = None
@@ -1936,14 +2043,6 @@ fn compiled_members(
             why,
         ) = compile_reachable(mut s, mut batch, m, c, entry, mut members, mut trace) {
             s.inputs.prior = replace(mut batch.next.prior, None)
-            // A retry after decoding deferred columns needs the saved rows
-            // that the first walk moved into the layout.
-            if let Some(take old) = replace(mut s.old_link, None) {
-                if let Some(mut table) = s.saved_image {
-                    let layout.Prior(rows: take rows, ..) = take old
-                    table.rows = take rows
-                }
-            }
             return Error(why)
         }
     }
@@ -2006,27 +2105,6 @@ fn compiled_members(
                 s.inputs.prior = replace(mut batch.next.prior, None)
                 return Error(why)
             },
-        }
-    }
-    if tasks {
-        let mut extra_needed: List[bool] = ir.empty_list()
-        check.compiled_needed_bodies(
-            m,
-            c,
-            lower.planned_calls(batch.next.probes),
-            batch.next.index,
-            mut extra_needed,
-        )
-        if lower.has_needed_bodies(extra_needed) {
-            s.needed_bodies = take extra_needed
-            s.inputs.prior = replace(mut batch.next.prior, None)
-            if let Some(take old) = replace(mut s.old_link, None) {
-                if let Some(mut table) = s.saved_image {
-                    let layout.Prior(rows: take rows, ..) = take old
-                    table.rows = take rows
-                }
-            }
-            return Error(check.LEFT_OUT)
         }
     }
     let mut at = clock_ns()

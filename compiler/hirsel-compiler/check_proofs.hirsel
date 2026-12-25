@@ -29,15 +29,13 @@ type Recording {
     dep_green: List[bool],
     dep_digest: List[Digest],
     copies: Bytes,
+    verified: Bytes,
     undo_rows: List[(u32, ProofRow)],
     // Whether unchanged bodies may stay unread, and whether that did not suffice.
     lazy: bool,
     deferred: List[bool],
     again: bool,
-    // Whether the copies of `previous` were made at once. Then no declaration changed, and each
-    // function is where `moved` says.
-    resumed: bool,
-    moved: Moved,
+    ordered: bool,
     // The part of `previous` that the values of the constants were taken from.
     values: Bytes,
     // Why a body without a saved proof has none.
@@ -89,12 +87,12 @@ fn no_recording() -> Recording {
         dep_green: [],
         dep_digest: [],
         copies: [],
+        verified: [],
         undo_rows: [],
         lazy: false,
         deferred: [],
         again: false,
-        resumed: false,
-        moved: no_move(),
+        ordered: false,
         values: ir.empty_list(),
         absent: compile_stats.NEW_BODY,
         previous: no_checkpoint(),
@@ -142,12 +140,12 @@ fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
 fn find_rows(m: source.syntax.Module, idx: RevIndex, mut r: Recording) {
     ir.clear(mut r.rows)
     let n = list.len(r.previous.proofs)
-    if r.resumed && !functions_added(r.moved) {
+    if r.ordered || outline_differs(r.next, r.previous) == None {
         for k in 0u64 .. n {
             if r.previous.proofs[k].name == ""
                 && list.len(r.previous.proofs[k].quiet) >= UNREAD_CALLS {
                 let i: u64 = int.widen(r.previous.proofs[k].quiet[0])
-                if i < list.len(idx.fn_names) {
+                if i < list.len(idx.fn_names) && (r.ordered || i < list.len(r.next.bodies)) {
                     r.previous.proofs[k].name = ir.dup(idx.fn_names[i])
                 }
             }
@@ -178,8 +176,17 @@ fn find_rows(m: source.syntax.Module, idx: RevIndex, mut r: Recording) {
 
 // Find each function of the last program in this one, and the bodies that are as they were.
 fn note_written(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
-    if r.resumed {
-        note_resumed(m, mut r)
+    if r.ordered {
+        r.next.environments = ir.dup(r.previous.environments)
+        ir.clear(mut r.went)
+        ir.clear(mut r.written)
+        for i in 0u64 .. list.len(m.functions) {
+            ir.push(mut r.went, ir.narrow(i))
+            ir.push(
+                mut r.written,
+                i >= list.len(r.next.bodies) || r.next.bodies[i] == r.previous.bodies[i],
+            )
+        }
         return
     }
     ir.clear(mut r.next.environments)
@@ -214,33 +221,6 @@ fn note_written(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recor
     }
     r.went = take went
     r.written = take written
-}
-
-// The files, the copies and all declarations but added functions are the same, so only the bodies
-// are compared.
-fn note_resumed(m: source.syntax.Module, mut r: Recording) {
-    r.next.environments = ir.dup(r.previous.environments)
-    ir.clear(mut r.went)
-    ir.clear(mut r.written)
-    let mut entries = list.len(r.next.entries) == list.len(r.previous.entries)
-    for k in 0u64 .. list.len(r.previous.entries) {
-        let old = r.previous.entries[k]
-        let now = if old == NONE {
-            NONE
-        } else {
-            ir.narrow(place_now(r.moved, int.widen(old)))
-        }
-        entries = entries && r.next.entries[k] == now
-    }
-    for i in 0u64 .. list.len(m.functions) {
-        // The text of a copy is outside the ordinary bodies.
-        let mut same = i >= list.len(r.next.bodies)
-        if let Some(old) = place_before(r.moved, i) {
-            ir.push(mut r.went, ir.narrow(i))
-            same = same || r.next.bodies[i] == r.previous.bodies[old]
-        }
-        ir.push(mut r.written, entries && same)
-    }
 }
 
 // Where `next` has each function of `prior`, or `NONE`. A function is known by the environment
@@ -323,23 +303,41 @@ fn begin_proofs(
     mut idx: RevIndex,
     mut r: Recording,
     complete: bool,
+    mut timed: compile_stats.Sections,
 ) {
     ir.clear(mut r.fresh)
     ir.clear(mut r.kept)
     ir.fill(mut r.kept, list.len(m.functions), false)
-    // A build with an unchanged outline may leave the name table on disk.
-    // If resuming the copies failed, no proof may rely on that missing comparison.
-    if !r.resumed && r.previous.build != None && list.is_empty(r.previous.names.rows) {
-        r.previous.proofs = []
-        r.previous.blob = []
+    r.ordered = false
+    r.verified = []
+    // In a discovery round the names of copies are not settled yet. An
+    // absent sparse name table does not mean every lookup has changed.
+    // Only replay visits here. The complete round verifies the reads.
+    if !complete && r.previous.schedule != [0; 8] && outline_differs(r.next, r.previous) == None {
+        find_rows(m, idx, mut r)
+        r.changes = no_changes()
+        r.unchanged = []
+        for i in 0u64 .. list.len(r.rows) {
+            list.push(
+                mut r.unchanged,
+                i < list.len(r.next.bodies) && r.next.bodies[i] == r.previous.bodies[i],
+            )
+        }
+        r.named = true
+        r.dep_green = []
+        r.dep_digest = []
+        return
     }
+    compare_contributions(m, c, mut r)
     find_rows(m, idx, mut r)
+    if complete {
+        let mut verified = verify_checked_pages(c, r, mut timed)
+        bind_body_values(r, mut verified, mut timed)
+        r.verified = take verified
+    }
     if complete || !r.named {
-        if r.resumed {
+        if r.ordered {
             r.changes = no_changes()
-            if functions_added(r.moved) {
-                name_added(m, c, mut idx, mut r)
-            }
         } else {
             let (take names, take none) = name_table(m, c, mut idx)
             r.changes = changed_names(m, r.previous.names, names, take none)
@@ -365,7 +363,7 @@ fn note_unchanged(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordi
     }
     for i in 0u64 .. list.len(r.written) {
         let mut same = r.written[i] && !spells(m, r.spelled, i)
-        if same && r.lazy && i < list.len(r.rows) && r.rows[i] != NONE {
+        if same && r.lazy && !certified(r, i) && i < list.len(r.rows) && r.rows[i] != NONE {
             let row = view r.previous.proofs[int.widen(r.rows[i])]
             if list.len(row.quiet) >= UNREAD_CALLS && row.start < list.len(r.previous.blob) {
                 let mut pos = row.start
@@ -736,7 +734,7 @@ fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r:
     ir.clear(mut r.dep_green)
     ir.clear(mut r.dep_digest)
     r.max_changed_durability = 0
-    if r.resumed && !functions_added(r.moved) {
+    if r.ordered {
         return
     }
     for (_, changes) in view r.changes.by_name {
@@ -769,10 +767,7 @@ fn durable(r: Recording, row: ProofRow, unchanged: bool, complete: bool) -> bool
     unchanged
         && complete
         && row.min_durability > r.max_changed_durability
-        && (
-            r.resumed && !functions_added(r.moved)
-                || !row.asks && r.previous.context == r.next.context
-        )
+        && (r.ordered || !row.asks && r.previous.context == r.next.context)
 }
 
 fn green_reads(r: Recording, front: ProofFront, mut asked: u64) -> bool {
@@ -900,6 +895,10 @@ fn inspect_recorded(
     if !seen {
         let mut path: List[String] = ir.empty_list()
         if compile_stats.names(stats, i) {
+            if i < list.len(r.verified) && r.verified[i] == 0 {
+                let first = r.previous.checked_pages.ranges[i / PAGE_ROWS].first
+                list.push(mut path, "CheckedBody(\(first))")
+            }
             if let Some(change) = view miss.via {
                 path = change_path(m, c, mut idx, r.changes, change)
             }
@@ -994,6 +993,15 @@ fn replay_proof(
     mut stats: compile_stats.CheckStats,
     counter: Option[native.CounterHandle],
 ) -> Result[bool, Refusal] {
+    if i < list.len(r.verified) && r.verified[i] == 0 {
+        let page = view r.previous.checked_pages.ranges[i / PAGE_ROWS]
+        miss.reason = if list.is_empty(page.reads) || list.is_empty(page.values) {
+            compile_stats.PAGE_MISSING
+        } else {
+            compile_stats.UNREADABLE
+        }
+        return Ok(false)
+    }
     if r.rows[i] == NONE {
         miss.reason = r.absent
         return Ok(false)
@@ -1007,6 +1015,9 @@ fn replay_proof(
             Miss(reason: compile_stats.BODY_CHANGED, via: None)
         }
         return Ok(false)
+    }
+    if !complete && !row.asks && map.len(r.changes.by_name) == 0 {
+        return Ok(true)
     }
     miss.reason = compile_stats.UNREADABLE
     if row.start > list.len(blob) || row.len > list.len(blob) - row.start {
@@ -1046,14 +1057,15 @@ fn replay_proof(
     // A body can still name copies that this check has not made. It asks for them again, and
     // the round that makes them is not the last.
     // A signature can still change with the types it names.
-    let named = concrete_proof(m, c, idx, i, front.declarations, None) == Some(front.concrete)
-        && if durable(r, row, unchanged, complete) {
-            true
-        } else if !list.is_empty(r.dep_green) && (unchanged || !list.is_empty(r.dep_digest)) {
-            green_reads(r, front, mut asked)
-        } else {
-            reads_match(m, c, mut idx, front.declarations, front.signatures, mut asked)
-        }
+    let named = unchanged && certified(r, i)
+        || concrete_proof(m, c, idx, i, front.declarations, None) == Some(front.concrete)
+            && if durable(r, row, unchanged, complete) {
+                true
+            } else if !list.is_empty(r.dep_green) && (unchanged || !list.is_empty(r.dep_digest)) {
+                green_reads(r, front, mut asked)
+            } else {
+                reads_match(m, c, mut idx, front.declarations, front.signatures, mut asked)
+            }
     compile_stats.spent(mut stats, compile_stats.BODY_VISITS, asked, 0)
     if !named && !row.asks {
         miss.reason = compile_stats.INSTANCES
@@ -1154,7 +1166,7 @@ fn finish_proofs(
     if !r.enabled {
         return
     }
-    let same_order = r.resumed && !functions_added(r.moved)
+    let same_order = r.ordered
     let nf = list.len(m.functions)
     let mut found: List[(u64, u64, u64)] = []
     let mut size = 0u64
@@ -1239,6 +1251,8 @@ fn finish_proofs(
     let mut nodes = bare_nodes(0)
     let mut spare = bare_nodes(0)
     let mut h = empty_harmless()
+    let mut slots: List[u32] = []
+    ir.fill(mut slots, nf, NONE)
     let mut next = 0u64
     for i in 0u64 .. nf {
         if next < list.len(found) && found[next].0 == i {
@@ -1273,6 +1287,7 @@ fn finish_proofs(
                 continue
             }
             if patch {
+                slots[i] = r.rows[i]
                 let row = view rows[int.widen(r.rows[i])]
                 said[i] = checked_digest(c, idx, pool.names, row)
                 extra += proof_row_bytes(row)
@@ -1280,7 +1295,7 @@ fn finish_proofs(
             }
             let mut row = ir.dup(r.previous.proofs[int.widen(r.rows[i])])
             let same = i < list.len(r.unchanged) && r.unchanged[i]
-            let mut retained = same && r.resumed && !functions_added(r.moved)
+            let mut retained = same && r.ordered
             if same && !retained {
                 if let Some(take quiet) = quiet_now(r, row.quiet) {
                     row.quiet = take quiet
@@ -1326,6 +1341,7 @@ fn finish_proofs(
         } else {
             list.len(rows) - 1
         }
+        slots[i] = ir.narrow(k)
         said[i] = checked_digest(c, idx, pool.names, rows[k])
         extra += proof_row_bytes(rows[k])
     }
@@ -1347,6 +1363,7 @@ fn finish_proofs(
         r.next = no_checkpoint()
         return
     }
+    seal_checked_pages(c, idx, slots, mut r, mut stats.sections)
     r.said = take said
     r.next.templates = saved_templates(m, r.templates)
     if stats.enabled {
@@ -1840,3 +1857,182 @@ pub fn same_proof_page(a: List[ProofRow], b: List[ProofRow], start: u64, end: u6
         && end <= list.len(b)
         && ir.slice_list(a, start, end) == ir.slice_list(b, start, end)
 }
+
+fn exchange_column[T](mut a: List[T], mut b: List[T]) {
+    let old = replace(mut a, [])
+    a = replace(mut b, take old)
+}
+
+fn exchange_columns(mut c: Ctx, mut checked: Checked) {
+    exchange_column(mut c.item.types, mut checked.types)
+    exchange_column(mut c.item.kind, mut checked.kind)
+    exchange_column(mut c.item.target, mut checked.target)
+    exchange_column(mut c.item.constant, mut checked.constant)
+    exchange_column(mut c.item.bits, mut checked.bits)
+    exchange_column(mut c.item.binds, mut checked.binds)
+    exchange_column(mut c.item.local_ty, mut checked.local_ty)
+    exchange_column(mut c.item.local_binding, mut checked.local_binding)
+    exchange_column(mut c.item.local_view, mut checked.local_view)
+    exchange_column(mut c.item.pat_ty, mut checked.pat_ty)
+    exchange_column(mut c.item.pat_kind, mut checked.pat_kind)
+    exchange_column(mut c.item.pat_high, mut checked.pat_high)
+    exchange_column(mut c.item.pat_target, mut checked.pat_target)
+    exchange_column(mut c.item.pat_bits, mut checked.pat_bits)
+    exchange_column(mut c.item.pat_field, mut checked.pat_field)
+    exchange_column(mut c.item.arg_field, mut checked.arg_field)
+    let spans = replace(mut checked.spans, no_spans())
+    checked.spans = replace(mut c.spans, take spans)
+}
+
+pub fn load_columns(
+    m: source.syntax.Module,
+    mut checked: Checked,
+    cp: Checkpoint,
+    wanted: List[bool],
+) -> bool {
+    if !any_unread(checked) {
+        return true
+    }
+    let g = view checked.instances
+    let records = if g.rec_base == NONE {
+        list.len(m.records)
+    } else {
+        int.widen(g.rec_base)
+    }
+    let sums = if g.sum_base == NONE {
+        list.len(m.sums)
+    } else {
+        int.widen(g.sum_base)
+    }
+    let mut headers = no_headers()
+    let mut c = context(
+        m,
+        replace(mut checked.tys, []),
+        replace(mut checked.instances, no_instances()),
+        (list.len(cp.bodies), records, sums),
+        mut headers,
+    )
+    let mut idx = empty_rev_index()
+    extend_rev_index(m, c, mut idx)
+    exchange_columns(mut c, mut checked)
+    let mut ok = true
+    for row in view cp.proofs {
+        if list.len(row.quiet) < UNREAD_CALLS || row.quiet[4] & LOCAL_COLUMNS == 0 {
+            continue
+        }
+        let i: u64 = int.widen(row.quiet[0])
+        if !list.is_empty(wanted) && (i >= list.len(wanted) || !wanted[i]) {
+            continue
+        }
+        if !left_unread(m, checked, i) {
+            continue
+        }
+        let base: u64 = int.widen(checked.local_base[i])
+        let Ok(
+            true,
+        ) = read_columns(
+            m,
+            mut c,
+            mut idx,
+            row,
+            cp.strings,
+            cp.blob,
+            i,
+            base,
+            mut checked.stats,
+        ) else {
+            ok = false
+            break
+        }
+        let _ = ir.map_remove(mut checked.unread.rows, m.functions[i].body.index)
+    }
+    exchange_columns(mut c, mut checked)
+    checked.tys = replace(mut c.tys, [])
+    checked.instances = replace(mut c.generic.instances, no_instances())
+    if !any_unread(checked) {
+        checked.unread = no_unread()
+    }
+    ok && (!list.is_empty(wanted) || !any_unread(checked))
+}
+
+fn reach_body(
+    m: source.syntax.Module,
+    mut seen: List[bool],
+    mut work: List[source.syntax.ExprId],
+    i: u64,
+) {
+    if i >= list.len(seen) || seen[i] {
+        return
+    }
+    seen[i] = true
+    if !signature_only(m.functions[i]) {
+        ir.push(mut work, m.functions[i].body)
+    }
+}
+
+fn read_body(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    r: Recording,
+    local_base: List[u32],
+    body: source.syntax.ExprId,
+    mut stats: compile_stats.CheckStats,
+) -> Result[bool, Refusal] {
+    let Some(found) = ir.map_remove(mut c.unread.rows, body.index) else {
+        return Ok(true)
+    }
+    let at: u64 = int.widen(found)
+    let i: u64 = int.widen(c.unread.saved[at])
+    let row = view r.previous.proofs[int.widen(c.unread.saved[at + 1])]
+    c.unread.encoded -= int.widen(row.quiet[2])
+    c.unread.count -= int.widen(row.quiet[3])
+    read_columns(
+        m,
+        mut c,
+        mut idx,
+        row,
+        r.previous.strings,
+        r.previous.blob,
+        i,
+        int.widen(local_base[i]),
+        mut stats,
+    )
+}
+
+fn read_columns(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    row: ProofRow,
+    strings: List[(u64, String)],
+    blob: Bytes,
+    i: u64,
+    base: u64,
+    mut stats: compile_stats.CheckStats,
+) -> Result[bool, Refusal] {
+    if row.start > list.len(blob) || row.len > list.len(blob) - row.start {
+        return Ok(false)
+    }
+    let mut pos = row.start
+    let mut ok = true
+    let front = unpack_front(strings, blob, mut pos, mut ok)
+    if !ok {
+        return Ok(false)
+    }
+    let Some(take cached) = unpack_proof(take front, blob, pos, row.start + row.len) else {
+        return Ok(false)
+    }
+    // The bodies are done, so this counts the proof and leaves its time to the open stage.
+    compile_stats.start(mut stats)
+    compile_stats.spent(mut stats, compile_stats.BODY_DECODE, 1, row.len)
+    enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
+    let mut asked = 0u64
+    let fits = replay_columns(m, mut c, mut idx, i, row, cached, base, true, mut asked)?
+    leave_items(mut c)
+    Ok(fits)
+}
+
+// What `only_calls` asks of each expression, answered once for a whole program: the kinds that
+// only compute, the types that hold authority, and the functions that may be called, where 0 is
+// not asked yet, 1 is yes and 2 is no.

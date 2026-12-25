@@ -1487,6 +1487,7 @@ type BodyHashes = List[Inline[u32, 8]]
 type OutputRef = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Blob)
 
 type CheckpointPages: codec {
+    region: List[Blob],
     guard: Inline[u32, 8],
     bodies: List[Blob],
     checked: List[Blob],
@@ -1530,6 +1531,7 @@ type RevisionPages: codec =
     | TestPrograms(List[TestProgram])
 
 pub opaque type Revision: codec {
+    writer: Bytes,
     identity: Bytes,
     root: String,
     output: Option[OutputRef],
@@ -1542,6 +1544,8 @@ pub opaque type Revision: codec {
 type HistoryIndex = (u64, u64, List[Revision])
 
 type Objects = Map[Inline[u8, 32], Bytes]
+
+type RegionObjects = Map[Inline[u8, 32], (bool, Bytes)]
 
 pub type Artifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Bytes)
 
@@ -1639,6 +1643,74 @@ fn open_record(store: self_host.BuildCache, name: String, key: Bytes) -> Option[
     open_record_in(store, history_scope(), name, key)
 }
 
+fn region_name(hash: Inline[u8, 32]) -> String {
+    let hex = std.sha256.hex_of(hash)
+    "\(string.slice(hex, 0, 2))/page-\(hex)"
+}
+
+fn load_range(
+    store: self_host.BuildCache,
+    page: Blob,
+    count: u64,
+    first: u64,
+    mut timed: compile_stats.Sections,
+) -> Bytes waits {
+    let path = "\(history_rel(store))/\(region_name(page.0))"
+    let raw = self_host.read_regular_bounded(store.workspace, clone(path), HISTORY_OBJECT_BYTES)
+    if let Ok(take data) = take raw {
+        if list.len(data) == page.1 && std.sha256.hash(data) == page.0 {
+            compile_stats.handled(mut timed, 1, list.len(data))
+            return take data
+        }
+        compile_stats.handled(mut timed, count, 0)
+        compile_stats.leave(mut timed, "PageDamaged(\(std.sha256.hex_of(page.0))) first=\(first)")
+    } else {
+        compile_stats.handled(mut timed, count, 0)
+        compile_stats.leave(mut timed, "PageMissing(\(std.sha256.hex_of(page.0))) first=\(first)")
+    }
+    compile_stats.enter(mut timed)
+    []
+}
+
+fn load_ranges(
+    store: self_host.BuildCache,
+    refs: List[Blob],
+    mut slot: u64,
+    mut root: check.PageRoot,
+    mut timed: compile_stats.Sections,
+) waits {
+    for i in 0u64 .. list.len(root.ranges) {
+        let n = root.ranges[i].count
+        let first = root.ranges[i].first
+        root.ranges[i].loaded = None
+        root.ranges[i].values = []
+        root.ranges[i].reads = load_range(store, refs[slot], n, first, mut timed)
+        if !list.is_empty(root.ranges[i].reads) {
+            root.ranges[i].values = load_range(store, refs[slot + 1], n, first, mut timed)
+            if !list.is_empty(root.ranges[i].values) {
+                root.ranges[i].loaded = Some((refs[slot].0, refs[slot + 1].0))
+            }
+        }
+        slot += 2
+    }
+}
+
+fn save_ranges(mut objects: RegionObjects, mut refs: List[Blob], mut root: check.PageRoot) {
+    for i in 0u64 .. list.len(root.ranges) {
+        let reads = replace(mut root.ranges[i].reads, [])
+        let values = replace(mut root.ranges[i].values, [])
+        let loaded = replace(mut root.ranges[i].loaded, None)
+        let (r, v) = match loaded {
+            Some(pair) => pair,
+            None => (std.sha256.hash(reads), std.sha256.hash(values)),
+        }
+        list.push(mut refs, (r, list.len(reads)))
+        list.push(mut refs, (v, list.len(values)))
+        map.insert(mut objects, r, (loaded != None, take reads))
+        map.insert(mut objects, v, (loaded != None, take values))
+    }
+}
+
 fn read_object(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
     let data = open_record(store, blob_name(ref.0), cache_auth.inline32_to_bytes(ref.0))?
     if list.len(data) != ref.1 {
@@ -1704,13 +1776,22 @@ pub fn revisions(
     compile_stats.enter(mut timed)
     let (_, take all) = read_index(store, true, mut timed)
     compile_stats.leave(mut timed, "history_read")
+    let writer = writer_identity()
+    let mut same_writer = false
+    let mut changed_writer = false
     for take row in all {
+        if row.writer != writer {
+            changed_writer = true
+            continue
+        }
+        same_writer = true
         if row.identity == identity {
             list.push(mut own, take row)
         } else if list.len(lent) < others && std.list.starts_with(row.identity, checker) {
             list.push(mut lent, take row)
         }
     }
+    timed.compiler_changed = changed_writer && !same_writer
     if list.is_empty(own) {
         take lent
     } else {
@@ -1892,7 +1973,16 @@ fn read_row_pages(
             if !check.read_local_page(raw, ROW_COUNT, mut cp.proofs) {
                 return false
             }
-            if !sparse {
+            // Copy order is private until discovery finishes. Only declarations
+            // can recover their names from the current input before that point.
+            let mut need_names = !sparse
+            for i in first .. list.len(cp.proofs) {
+                if int.widen::[u32, u64](cp.proofs[i].quiet[0]) >= list.len(cp.bodies) {
+                    need_names = true
+                    break
+                }
+            }
+            if need_names {
                 let Some(take data) = read_object(store, row.rows[at + 1]) else {
                     return false
                 }
@@ -1947,6 +2037,19 @@ fn load_checkpoint(
         return None
     }
     let mut cp = take original
+    if list.len(row.region)
+        != 2
+            * (
+                list.len(cp.region.ranges)
+                    + list.len(cp.checked_pages.ranges)
+                    + list.len(cp.header_group.ranges)
+            ) {
+        return None
+    }
+    let mut slot = 0u64
+    load_ranges(store, row.region, mut slot, mut cp.region, mut timed)
+    load_ranges(store, row.region, mut slot, mut cp.checked_pages, mut timed)
+    load_ranges(store, row.region, mut slot, mut cp.header_group, mut timed)
     cp.bodies = take bodies
     cp.files = read_keys(store, row.files, mut timed)?
     cp.facts = read_pages(store, row.facts)?
@@ -2241,6 +2344,17 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
         && a.signatures != [0; 8]
         && a.build == b.build
         && a.guard == b.guard
+        && a.facts_digest == b.facts_digest
+        && a.header_group.base == b.header_group.base
+        && a.header_group.count == b.header_group.count
+        && a.schedule == b.schedule
+        && a.checked_pages.base == b.checked_pages.base
+        && a.checked_pages.count == b.checked_pages.count
+        && a.checked_pages.facts == b.checked_pages.facts
+        && list.len(a.checked_pages.ranges) == list.len(b.checked_pages.ranges)
+        && a.region.base == b.region.base
+        && a.region.count == b.region.count
+        && list.len(a.region.ranges) == list.len(b.region.ranges)
         && a.frame == b.frame
         && a.context == b.context
         && a.templates == b.templates
@@ -2254,6 +2368,7 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
 }
 
 fn add_proofs(
+    mut content: RegionObjects,
     mut objects: Objects,
     take checkpoint: check.Checkpoint,
     take facts: native.Lowering,
@@ -2293,6 +2408,9 @@ fn add_proofs(
     } else {
         store_chunks(mut objects, replace(mut cp.facts, []))
     }
+    save_ranges(mut content, mut pages.region, mut cp.region)
+    save_ranges(mut content, mut pages.region, mut cp.checked_pages)
+    save_ranges(mut content, mut pages.region, mut cp.header_group)
     let same = held.same
     if cp.build != None {
         if list.is_empty(cp.names.rows) {
@@ -2348,7 +2466,8 @@ fn add_proofs(
     if !add_lowering(mut objects, mut pages, take facts, mut timed) {
         return NoPages
     }
-    let size = bytes_held(pages.bodies)
+    let size = bytes_held(pages.region)
+        + bytes_held(pages.bodies)
         + bytes_held(pages.files)
         + bytes_held(pages.checked)
         + bytes_held(pages.names)

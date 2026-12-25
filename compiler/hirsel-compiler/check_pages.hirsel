@@ -1,0 +1,741 @@
+pub type PageRoot: codec {
+    base: u64,
+    count: u64,
+    facts: u64,
+    ranges: List[PageRange]
+}
+
+pub type PageRange: codec {
+    // Set by the store only after both objects passed hash verification.
+    // Rebuilding a range always drops these addresses.
+    loaded: Option[(Inline[u8, 32], Inline[u8, 32])],
+    first: u64,
+    count: u64,
+    reads: Bytes,
+    values: Bytes
+}
+
+type ReadPage {
+    table: List[(u64, Digest)],
+    rows: Bytes
+}
+
+type PageBuilder {
+    ids: Map[(u64, Digest), u64],
+    page: ReadPage
+}
+
+fn empty_root() -> PageRoot {
+    PageRoot(base: 0, count: 0, facts: 0, ranges: [])
+}
+
+fn new_page() -> PageBuilder {
+    PageBuilder(ids: map.new(), page: ReadPage(table: [], rows: []))
+}
+
+fn saw_answer(mut b: PageBuilder, fact: u64, answer: Digest) {
+    let pair = (fact, answer)
+    let id = if let Some(slot) = ir.map_get(b.ids, pair) {
+        slot
+    } else {
+        let slot = list.len(b.page.table)
+        ir.map_insert(mut b.ids, pair, slot)
+        list.push(mut b.page.table, pair)
+        slot
+    }
+    put_var(mut b.page.rows, id)
+}
+
+fn encode_reads(page: ReadPage) -> Bytes {
+    let mut out: Bytes = list.with_capacity(8 + 40 * list.len(page.table) + list.len(page.rows))
+    put_u64(mut out, list.len(page.table))
+    for (fact, was) in page.table {
+        put_u64(mut out, fact)
+        put_digest(mut out, was)
+    }
+    ir.extend(mut out, page.rows)
+    take out
+}
+
+fn decode_reads(raw: Bytes) -> Option[ReadPage] {
+    let mut at = 0u64
+    let mut ok = true
+    let n = par_rd_u64(raw, mut at, mut ok)
+    if !ok || n > (list.len(raw) - at) / 40 {
+        return None
+    }
+    let mut table: List[(u64, Digest)] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let id = par_rd_u64(raw, mut at, mut ok)
+        list.push(mut table, (id, rd_digest(raw, mut at, mut ok)))
+    }
+    Some(ReadPage(table: take table, rows: ir.dup(ir.slice_list(raw, at, list.len(raw)))))
+}
+
+fn loan_count(raw: Bytes, mut at: u64, size: u64) -> Option[u64] {
+    let mut ok = true
+    let n = par_rd_u64(raw, mut at, mut ok)
+    if !ok || n > (list.len(raw) - at) / size {
+        return None
+    }
+    Some(n)
+}
+
+fn loan_path(raw: Bytes, mut at: u64) -> Option[List[u32]] {
+    let mut path: List[u32] = []
+    let mut ok = true
+    for _ in 0u64 .. loan_count(raw, mut at, 4)? {
+        list.push(mut path, par_rd_u32(raw, mut at, mut ok))
+    }
+    Some(take path)
+}
+
+fn loan_paths(raw: Bytes, mut at: u64) -> Option[List[List[u32]]] {
+    let mut paths: List[List[u32]] = []
+    for _ in 0u64 .. loan_count(raw, mut at, 8)? {
+        list.push(mut paths, loan_path(raw, mut at)?)
+    }
+    Some(take paths)
+}
+
+fn loan_values(raw: Bytes, n: u64) -> Option[List[source.borrow_contract.BorrowContract]] {
+    let mut out: List[source.borrow_contract.BorrowContract] = list.with_capacity(n)
+    let mut at = 0u64
+    let mut ok = true
+    for _ in 0u64 .. n {
+        let mut params: List[source.borrow_contract.ParamAccess] = []
+        let mut results: List[source.borrow_contract.ResultOrigin] = []
+        for _ in 0u64 .. loan_count(raw, mut at, 16)? {
+            let reads = loan_paths(raw, mut at)?
+            let writes = loan_paths(raw, mut at)?
+            list.push(
+                mut params,
+                source.borrow_contract.ParamAccess(reads: take reads, writes: take writes),
+            )
+        }
+        for _ in 0u64 .. loan_count(raw, mut at, 12)? {
+            let param = par_rd_u32(raw, mut at, mut ok)
+            list.push(
+                mut results,
+                source.borrow_contract.ResultOrigin(param: param, path: loan_path(raw, mut at)?),
+            )
+        }
+        let source_result = par_rd_u8(raw, mut at, mut ok)
+        if !ok || source_result > 1 {
+            return None
+        }
+        list.push(
+            mut out,
+            source.borrow_contract.BorrowContract(
+                params: take params,
+                results: take results,
+                source_result: source_result == 1,
+            ),
+        )
+    }
+    if at != list.len(raw) {
+        return None
+    }
+    Some(take out)
+}
+
+const PAGE_ROWS: u64 = 256
+
+type LoanPages {
+    record: bool,
+    retained: List[Option[PageRange]],
+    base: u64,
+    saved: List[Option[source.borrow_contract.BorrowContract]],
+    reads: List[List[u32]]
+}
+
+fn no_loans() -> LoanPages {
+    LoanPages(record: false, retained: [], base: 0, saved: [], reads: [])
+}
+
+fn read_loans(
+    page: ReadPage,
+    base: u64,
+    first: u64,
+    end: u64,
+    answers: List[Digest],
+    mut dirty: List[bool],
+    mut out: List[List[u32]],
+) -> bool {
+    let mut at = 0u64
+    let mut ok = true
+    for i in first .. end {
+        let n = rd_var(page.rows, mut at, mut ok)
+        if !ok || n > list.len(page.rows) - at {
+            return false
+        }
+        let mut reads: List[u32] = []
+        for j in 0u64 .. n {
+            let id = rd_var(page.rows, mut at, mut ok)
+            if !ok || id >= list.len(page.table) {
+                return false
+            }
+            let fact = page.table[id].0
+            if fact < base || fact - base >= list.len(out) {
+                return false
+            }
+            if answers[fact - base] != page.table[id].1 {
+                dirty[i] = true
+            }
+            if j == 0 {
+                if fact - base != i {
+                    return false
+                }
+            } else {
+                list.push(mut reads, ir.narrow(fact - base))
+            }
+        }
+        if n == 0 {
+            return false
+        }
+        out[i] = take reads
+    }
+    at == list.len(page.rows)
+}
+
+fn compare_range(root: PageRoot, p: u64, bodies: List[Digest], dirty: List[bool]) -> u8 {
+    let range = view root.ranges[p]
+    let first = p * PAGE_ROWS
+    if first >= root.count
+        || range.first != root.base + first
+        || range.count != order.min(PAGE_ROWS, root.count - first) {
+        return 0
+    }
+    let raw = view range.reads
+    let mut at = 0u64
+    let mut ok = true
+    let n = par_rd_u64(raw, mut at, mut ok)
+    if !ok || n > (list.len(raw) - at) / 40 {
+        return 0
+    }
+    for _ in 0u64 .. n {
+        let id = par_rd_u64(raw, mut at, mut ok)
+        if id < root.base || id - root.base >= list.len(bodies) {
+            return 1
+        }
+        let i = id - root.base
+        if !list.is_empty(dirty) && dirty[i] || rd_digest(raw, mut at, mut ok) != bodies[i] {
+            return 1
+        }
+    }
+    2
+}
+
+fn compare_ranges(root: PageRoot, bodies: List[Digest], dirty: List[bool]) -> Bytes {
+    let n = list.len(root.ranges)
+    let workers = native.par_width(n, Some(8))
+    let mut states: Bytes = list.with_capacity(n)
+    if workers > 1 {
+        if let Some(take chunks) = native.par_map(
+            workers,
+            scoped fn(w: u64) -> Bytes {
+                let mut chunk: Bytes = []
+                let mut p = w
+                while p < n {
+                    list.push(mut chunk, compare_range(root, p, bodies, dirty))
+                    p += workers
+                }
+                take chunk
+            },
+        ) {
+            for p in 0u64 .. n {
+                list.push(mut states, chunks[p % workers][p / workers])
+            }
+            return take states
+        }
+    }
+    for p in 0u64 .. n {
+        list.push(mut states, compare_range(root, p, bodies, dirty))
+    }
+    take states
+}
+
+fn opening_loans(
+    prior: Checkpoint,
+    next: Checkpoint,
+    mut timed: compile_stats.Sections,
+) -> LoanPages {
+    let n = list.len(next.bodies)
+    let root = view prior.region
+    let mut out = no_loans()
+    out.record = true
+    out.base = root.base + root.count
+    for _ in 0u64 .. n {
+        list.push(mut out.reads, [])
+    }
+    if root.count != n
+        || outline_differs(next, prior) != None
+        || list.len(root.ranges) != (n + PAGE_ROWS - 1) / PAGE_ROWS {
+        return take out
+    }
+    out.base = root.base
+    let mut dirty: List[bool] = []
+    for i in 0u64 .. n {
+        list.push(mut out.saved, None)
+        list.push(mut dirty, false)
+    }
+    compile_stats.enter(mut timed)
+    let mut states = compare_ranges(root, next.bodies, dirty)
+    for range in view root.ranges {
+        compile_stats.handled(mut timed, 1, list.len(range.reads))
+    }
+    compile_stats.leave(mut timed, "borrow_reads")
+    compile_stats.enter(mut timed)
+    for p in 0u64 .. list.len(states) {
+        let first = p * PAGE_ROWS
+        let end = order.min(first + PAGE_ROWS, n)
+        let range = view root.ranges[p]
+        if states[p] != 0 {
+            if let Some(mut values) = loan_values(range.values, end - first) {
+                while let Some(take value) = list.pop(mut values) {
+                    let i = first + list.len(values)
+                    out.saved[i] = Some(take value)
+                }
+                compile_stats.handled(mut timed, end - first, list.len(range.values))
+                continue
+            }
+        }
+        states[p] = 0
+        for i in first .. end {
+            dirty[i] = true
+        }
+    }
+    compile_stats.leave(mut timed, "borrow_values")
+    compile_stats.enter(mut timed)
+    let mut more = list.contains(states, 0u8) || list.contains(states, 1u8)
+    while more {
+        more = false
+        for p in 0u64 .. list.len(states) {
+            if states[p] == 0 {
+                continue
+            }
+            let first = p * PAGE_ROWS
+            let end = order.min(first + PAGE_ROWS, n)
+            if states[p] != 3 {
+                if states[p] == 2 && compare_range(root, p, next.bodies, dirty) == 2 {
+                    continue
+                }
+                let valid = if let Some(page) = decode_reads(root.ranges[p].reads) {
+                    read_loans(page, root.base, first, end, next.bodies, mut dirty, mut out.reads)
+                } else {
+                    false
+                }
+                if !valid {
+                    states[p] = 0
+                    for i in first .. end {
+                        dirty[i] = true
+                    }
+                    more = true
+                    continue
+                }
+                states[p] = 3
+                more = true
+            }
+            for i in first .. end {
+                if dirty[i] {
+                    continue
+                }
+                for g in out.reads[i] {
+                    if dirty[int.widen(g)] {
+                        dirty[i] = true
+                        more = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for p in 0u64 .. list.len(states) {
+        if states[p] == 2 {
+            list.push(mut out.retained, Some(ir.dup(root.ranges[p])))
+            compile_stats.handled(mut timed, root.ranges[p].count, 0)
+        } else {
+            list.push(mut out.retained, None)
+        }
+    }
+    compile_stats.leave(mut timed, "borrow_table_matches")
+    for i in 0u64 .. n {
+        if dirty[i] {
+            out.saved[i] = None
+            out.reads[i] = []
+        }
+    }
+    take out
+}
+
+fn seal_loans(
+    mut loans: LoanPages,
+    c: Ctx,
+    mut next: Checkpoint,
+    mut timed: compile_stats.Sections,
+) {
+    loans.record = false
+    let n = list.len(next.bodies)
+    if n != list.len(loans.reads) {
+        return
+    }
+    compile_stats.enter(mut timed)
+    let mut root = PageRoot(base: loans.base, count: n, facts: n, ranges: [])
+    let mut first = 0u64
+    while first < n {
+        let end = order.min(first + PAGE_ROWS, n)
+        let p = first / PAGE_ROWS
+        if p < list.len(loans.retained) {
+            if let Some(take kept) = replace(mut loans.retained[p], None) {
+                list.push(mut root.ranges, take kept)
+                first = end
+                continue
+            }
+        }
+        let mut b = new_page()
+        for i in first .. end {
+            put_var(mut b.page.rows, 1 + list.len(loans.reads[i]))
+            saw_answer(mut b, root.base + i, next.bodies[i])
+            for raw in loans.reads[i] {
+                let g: u64 = int.widen(raw)
+                if g >= n {
+                    return
+                }
+                saw_answer(mut b, root.base + g, next.bodies[g])
+            }
+        }
+        let reads = encode_reads(b.page)
+        let mut values: Bytes = []
+        for i in first .. end {
+            put_borrow_contract_bytes(mut values, c.borrow_contracts[i])
+        }
+        compile_stats.handled(mut timed, end - first, list.len(reads) + list.len(values))
+        list.push(
+            mut root.ranges,
+            PageRange(
+                loaded: None,
+                first: root.base + first,
+                count: end - first,
+                reads: take reads,
+                values: take values,
+            ),
+        )
+        first = end
+    }
+    next.region = take root
+    compile_stats.leave(mut timed, "borrow_save")
+}
+
+// Functions keep their slots while the outline and the ordered copy requests
+// agree. Those two inputs settle names, signatures, generated bodies and
+// lookups. Concrete loans and record layouts can still change under them.
+// A new namespace starts after the last fact of the retired namespace.
+fn same_slots(r: Recording) -> bool {
+    r.next.schedule != [0; 8]
+        && r.previous.schedule == r.next.schedule
+        && outline_differs(r.next, r.previous) == None
+}
+
+fn body_answers(c: Ctx, cp: Checkpoint) -> List[Digest] {
+    let mut answers = ir.dup(cp.bodies)
+    ir.extend(mut answers, c.borrow_hashes)
+    ir.extend(mut answers, c.layout_hashes)
+    take answers
+}
+
+fn certified(r: Recording, i: u64) -> bool {
+    i < list.len(r.verified) && r.verified[i] >= 2
+}
+
+// An unsettled schedule goes through ordinary discovery. Once settled,
+// compare the distinct pairs before following a single value reference.
+fn verify_checked_pages(c: Ctx, r: Recording, mut timed: compile_stats.Sections) -> Bytes {
+    let root = view r.previous.checked_pages
+    let n = list.len(r.rows)
+    if !same_slots(r)
+        || root.count != n
+        || list.len(root.ranges) != (n + PAGE_ROWS - 1) / PAGE_ROWS {
+        return []
+    }
+    compile_stats.enter(mut timed)
+    let answers = body_answers(c, r.next)
+    let states = compare_ranges(root, answers, [])
+    let mut verified: Bytes = list.with_capacity(n)
+    for p in 0u64 .. list.len(states) {
+        let range = view root.ranges[p]
+        let first = p * PAGE_ROWS
+        let end = order.min(first + PAGE_ROWS, n)
+        compile_stats.handled(mut timed, 1, list.len(range.reads))
+        if states[p] == 1 {
+            if let Some(page) = decode_reads(range.reads) {
+                let mut at = 0u64
+                let mut ok = true
+                for i in first .. end {
+                    let count = rd_count(page.rows, mut at, mut ok)
+                    let mut matches = true
+                    for _ in 0u64 .. count {
+                        let j = rd_var(page.rows, mut at, mut ok)
+                        if !ok || j >= list.len(page.table) {
+                            ok = false;
+                            break
+                        }
+                        if !matches {
+                            continue
+                        }
+                        let (id, was) = page.table[j]
+                        matches = id >= root.base
+                            && id - root.base < list.len(answers)
+                            && answers[id - root.base] == was
+                    }
+                    list.push(
+                        mut verified,
+                        if !ok {
+                            0u8
+                        } else if matches {
+                            3u8
+                        } else {
+                            1u8
+                        },
+                    )
+                }
+                if !ok || at != list.len(page.rows) {
+                    for i in first .. end {
+                        verified[i] = 0
+                    }
+                }
+                continue
+            }
+        }
+        for _ in first .. end {
+            list.push(mut verified, states[p])
+        }
+    }
+    compile_stats.leave(mut timed, "body_reads")
+    take verified
+}
+
+// Bind the matching results to the columns the next consumer will use.
+// A range with no matching columns cannot contribute a partial result.
+fn bind_body_values(r: Recording, mut verified: Bytes, mut timed: compile_stats.Sections) {
+    if list.is_empty(verified) {
+        return
+    }
+    let root = view r.previous.checked_pages
+    let n = list.len(verified)
+    compile_stats.enter(mut timed)
+    for p in 0u64 .. list.len(root.ranges) {
+        let range = view root.ranges[p]
+        let first = p * PAGE_ROWS
+        let end = order.min(first + PAGE_ROWS, n)
+        let mut at = 0u64
+        let mut ok = verified[first] != 0 && list.len(range.values) == 32 * (end - first)
+        if ok {
+            for i in first .. end {
+                let ref = rd_digest(range.values, mut at, mut ok)
+                let slot: u64 = int.widen(r.rows[i])
+                if r.rows[i] == NONE {
+                    if ref != [0; 8] {
+                        ok = false
+                    }
+                } else if slot >= list.len(r.previous.proofs)
+                    || r.previous.proofs[slot].digest != ref {
+                    ok = false
+                }
+            }
+        }
+        if !ok {
+            for i in first .. end {
+                verified[i] = 0
+            }
+        } else if verified[first] == 2 {
+            compile_stats.handled(mut timed, end - first, list.len(range.values))
+        }
+    }
+    compile_stats.leave(mut timed, "body_table_matches")
+}
+
+// The values here are references to the immutable checked bodies. The
+// lowering consumer can leave the columns of an unneeded body on disk.
+fn seal_checked_pages(
+    c: Ctx,
+    idx: RevIndex,
+    slots: List[u32],
+    mut r: Recording,
+    mut timed: compile_stats.Sections,
+) {
+    let n = list.len(slots)
+    let old = view r.previous.checked_pages
+    let base = old.base + old.facts
+    r.next.checked_pages.base = base
+    if r.next.schedule == [0; 8] || list.len(c.borrow_hashes) != n {
+        return
+    }
+    let bodies = list.len(r.next.bodies)
+    let answers = body_answers(c, r.next)
+    let same = same_slots(r) && old.count == n && old.facts == list.len(answers)
+    let mut root = PageRoot(
+        base: if same {
+            old.base
+        } else {
+            base
+        },
+        count: n,
+        facts: list.len(answers),
+        ranges: [],
+    )
+    compile_stats.enter(mut timed)
+    let mut first = 0u64
+    while first < n {
+        let end = order.min(first + PAGE_ROWS, n)
+        let p = first / PAGE_ROWS
+        let mut keep = same && list.len(r.verified) == n && r.verified[first] == 2
+        if keep {
+            for i in first .. end {
+                if slots[i] != NONE && !r.kept[i] {
+                    keep = false;
+                    break
+                }
+            }
+        }
+        if keep {
+            list.push(mut root.ranges, ir.dup(old.ranges[p]))
+            first = end
+            continue
+        }
+        let mut b = new_page()
+        let mut refs: Bytes = []
+        // Walk old rows once, even when a dirty page contains many cold neighbours.
+        let mut saved: Option[ReadPage] = None
+        let mut pos = 0u64
+        let mut cursor = first
+        for i in first .. end {
+            if slots[i] == NONE {
+                put_digest(mut refs, [0; 8])
+                put_var(mut b.page.rows, 0)
+                continue
+            }
+            let row = view r.next.proofs[int.widen(slots[i])]
+            put_digest(mut refs, row.digest)
+            let mut ids: List[u64] = []
+            let mut at = row.start
+            let mut ok = true
+            if at < list.len(r.next.blob) {
+                if i < bodies {
+                    list.push(mut ids, i)
+                }
+                list.push(mut ids, bodies + i)
+                let front = unpack_front(r.next.strings, r.next.blob, mut at, mut ok)
+                for (kind, name) in view front.declarations {
+                    if kind != DECL_FUNCTION && kind != DECL_RECORD {
+                        continue
+                    }
+                    let Some(slot) = read_index(idx, kind, name) else {
+                        ok = false;
+                        break
+                    }
+                    let start = if kind == DECL_FUNCTION {
+                        bodies
+                    } else {
+                        bodies + n
+                    }
+                    list.push(mut ids, start + int.widen(slot))
+                }
+            } else {
+                // A cold proof is kept only after all of its old reads matched.
+                // Preserve those reads even when its neighbour has changed.
+                ok = same && certified(r, i)
+                if ok {
+                    if cursor == first {
+                        saved = decode_reads(old.ranges[p].reads)
+                    }
+                    if let Some(page) = view saved {
+                        for j in cursor .. i + 1 {
+                            let count = rd_count(page.rows, mut pos, mut ok)
+                            for _ in 0u64 .. count {
+                                let slot = rd_var(page.rows, mut pos, mut ok)
+                                if !ok || slot >= list.len(page.table) {
+                                    ok = false;
+                                    break
+                                }
+                                if j == i {
+                                    let id = page.table[slot].0
+                                    if id < root.base || id - root.base >= list.len(answers) {
+                                        ok = false
+                                        break
+                                    }
+                                    list.push(mut ids, id - root.base)
+                                }
+                            }
+                        }
+                        cursor = i + 1
+                    } else {
+                        ok = false
+                    }
+                }
+            }
+            if !ok {
+                compile_stats.leave(mut timed, "body_page_unavailable")
+                return
+            }
+            put_var(mut b.page.rows, list.len(ids))
+            for id in ids {
+                saw_answer(mut b, root.base + id, answers[id])
+            }
+        }
+        let data = encode_reads(b.page)
+        compile_stats.handled(mut timed, end - first, list.len(data) + list.len(refs))
+        list.push(
+            mut root.ranges,
+            PageRange(
+                loaded: None,
+                first: root.base + first,
+                count: end - first,
+                reads: take data,
+                values: take refs,
+            ),
+        )
+        first = end
+    }
+    r.next.checked_pages = take root
+    compile_stats.leave(mut timed, "body_page_save")
+}
+
+// The first declaration pass shares a type interner. Its contributions form
+// one group, including initializer requests and the visits of open templates.
+fn save_header_group(prior: Checkpoint, mut next: Checkpoint, rows: Bytes) {
+    let old = view prior.header_group
+    let base = if outline_differs(next, prior) == None {
+        old.base
+    } else {
+        old.base + old.facts
+    }
+    next.header_group.base = base
+    if list.is_empty(rows) {
+        return
+    }
+    let mut b = new_page()
+    put_var(mut b.page.rows, 1)
+    saw_answer(mut b, base, next.context)
+    let raw = encode_reads(b.page)
+    let page = PageRange(loaded: None, first: base, count: 1, reads: take raw, values: ir.dup(rows))
+    next.header_group = PageRoot(base: base, count: 1, facts: 1, ranges: [take page])
+}
+
+fn header_contributions(
+    prior: Checkpoint,
+    next: Checkpoint,
+    mut timed: compile_stats.Sections,
+) -> Bytes {
+    let root = view prior.header_group
+    if outline_differs(next, prior) != None || list.len(root.ranges) != 1 {
+        return []
+    }
+    compile_stats.enter(mut timed)
+    let state = compare_range(root, 0, [next.context], [])
+    compile_stats.handled(mut timed, 1, list.len(root.ranges[0].reads))
+    compile_stats.leave(mut timed, "header_reads")
+    if state != 2 {
+        return []
+    }
+    ir.dup(root.ranges[0].values)
+}

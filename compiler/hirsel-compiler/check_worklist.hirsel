@@ -1,0 +1,711 @@
+// What the rounds of one check carry from each to the next.
+type Rounds {
+    tys: List[types.TypeRow],
+    generic: Instances,
+    work: LookupWork,
+    headers: HeaderCache,
+    entered: List[bool],
+    settled: List[bool],
+    idx: RevIndex
+}
+
+fn first_round() -> Rounds {
+    let mut tys: List[types.TypeRow] = ir.empty_list()
+    ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    Rounds(
+        tys: take tys,
+        generic: no_instances(),
+        work: no_lookup_work(),
+        headers: no_headers(),
+        entered: ir.empty_list(),
+        settled: ir.empty_list(),
+        idx: empty_rev_index(),
+    )
+}
+
+// Why the text outside the ordinary bodies differs from what the saved facts were learned of.
+fn outline_differs(next: Checkpoint, prior: Checkpoint) -> Option[String] {
+    if list.len(next.texts) != list.len(prior.texts) {
+        return Some("file_set_changed")
+    }
+    if next.frame != prior.frame || next.build != prior.build {
+        return Some("context_changed")
+    }
+    if list.is_empty(next.texts) || next.texts != prior.texts {
+        return Some("outline_changed")
+    }
+    if next.context != prior.context || list.len(next.bodies) != list.len(prior.bodies) {
+        return Some("context_changed")
+    }
+    None
+}
+
+fn has_body(f: source.syntax.Function) -> bool {
+    return !signature_only(f) && (f.generics.len == 0 || f.codec_value)
+}
+
+// Whole-program facts carried to the downstream checks and lowering.
+const OWN_PART: u64 = 0
+
+const COPIES_PART: u64 = 1
+
+const VALUES_PART: u64 = 3
+
+const NUMBERING_PART: u64 = 4
+
+const BORROW_PART: u64 = 7
+
+fn join_facts(parts: List[(u64, Bytes)]) -> Bytes {
+    let mut out: Bytes = ir.empty_list()
+    for (kind, data) in view parts {
+        put_u64(mut out, kind)
+        put_u64(mut out, list.len(data))
+        put_digest(mut out, digest_bytes(data))
+        ir.extend(mut out, data)
+    }
+    take out
+}
+
+// The part of that kind, or None when there is none that is whole.
+pkg fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
+    let mut pos = 0u64
+    let mut ok = true
+    let mut out: Option[Bytes] = None
+    while pos < list.len(buf) {
+        let found = par_rd_u64(buf, mut pos, mut ok)
+        let n = par_rd_u64(buf, mut pos, mut ok)
+        let digest = rd_digest(buf, mut pos, mut ok)
+        if !ok || n > list.len(buf) - pos {
+            return None
+        }
+        if found == kind {
+            let data = ir.slice_list(buf, pos, pos + n)
+            if digest_bytes(data) != digest {
+                return None
+            }
+            out = Some(ir.dup(data))
+        }
+        pos += n
+    }
+    take out
+}
+
+// Adds what the next build starts from to an accepted round's record.
+fn save_contributions(
+    m: source.syntax.Module,
+    c: Ctx,
+    selected: Option[MemberEntry],
+    mut r: Recording,
+) {
+    if !r.enabled {
+        return
+    }
+    let mut parts: List[(u64, Bytes)] = ir.empty_list()
+    if !list.is_empty(r.next.facts) {
+        ir.push(mut parts, (OWN_PART, replace(mut r.next.facts, ir.empty_list())))
+    }
+    if r.next.build != None {
+        if !list.is_empty(r.copies) {
+            ir.push(mut parts, (COPIES_PART, replace(mut r.copies, [])))
+        }
+        if let Some(row) = view selected {
+            let kept = replace(mut r.values, ir.empty_list())
+            let values = if list.is_empty(kept) {
+                pack_values(m, c, row)
+            } else {
+                take kept
+            }
+            ir.push(mut parts, (VALUES_PART, take values))
+        }
+    }
+    if !list.is_empty(parts) {
+        let borrows = pack_inferred_borrows(m, c, c.generic.functions)
+        if !list.is_empty(borrows) {
+            ir.push(mut parts, (BORROW_PART, take borrows))
+        }
+    }
+    r.next.facts = join_facts(parts)
+}
+
+// For each type parameter, the bounds that the record or sum it belongs to adds to it.
+fn owner_bounds(m: source.syntax.Module) -> List[source.syntax.Range] {
+    let mut out: List[source.syntax.Range] = ir.empty_list()
+    ir.fill(mut out, list.len(m.generics), source.syntax.Range(start: 0, len: 0))
+    for x in m.records {
+        for i in low(x.generics) .. high(x.generics) {
+            out[i] = x.bounds
+        }
+    }
+    for x in m.sums {
+        for i in low(x.generics) .. high(x.generics) {
+            out[i] = x.bounds
+        }
+    }
+    take out
+}
+
+// The copies with who asked for each first, and the types their arguments name. A body before a
+// declaration moves the place of its bounds, so a parameter says only whether it has its owner's.
+// Any other type that holds a place in the text is a reason to save none.
+fn pack_copies(m: source.syntax.Module, c: Ctx) -> Result[Bytes, String] {
+    let g = view c.generic.instances
+    if requested(c) {
+        return Error("requested")
+    }
+    let mut to = Settle(
+        rows: ir.empty_list(),
+        slots: ir.empty_list(),
+        moved: ir.empty_list(),
+        find: false,
+    )
+    ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
+    ir.fill(mut to.moved, list.len(c.tys), NONE)
+    let mut args: List[u32] = ir.empty_list()
+    for t in g.args {
+        ir.push(mut args, transplant(c.tys, mut to, t))
+    }
+    let mut buf: Bytes = ir.empty_list()
+    put_var(mut buf, list.len(to.rows) - types.FIRST_COMPOSITE)
+    let owners = owner_bounds(m)
+    for k in types.FIRST_COMPOSITE .. list.len(to.rows) {
+        let mut row = to.rows[k]
+        match row {
+            types.Formal(index: i, bounds: b) => {
+                let at: u64 = int.widen(i)
+                if at >= list.len(owners) {
+                    return Error("parameter")
+                }
+                let own = b.start == owners[at].start && b.len == owners[at].len
+                if !own && (b.start != 0 || b.len != 0) {
+                    return Error("bounds")
+                }
+                let kept = source.syntax.Range(
+                    start: if own {
+                        1
+                    } else {
+                        0
+                    },
+                    len: 0,
+                )
+                row = types.Formal(index: i, bounds: kept)
+            }
+            types.CompactRef(..) => return Error("compact"),
+            types.Stream(region: at, ..) if at != source.syntax.NO_TOKEN => return Error("region"),
+            _ => {}
+        }
+        par_put_type_row(mut buf, row)
+    }
+    put_rows(mut buf, args)
+    put_var(mut buf, list.len(g.rows))
+    for x in g.rows {
+        put_u8(mut buf, x.kind)
+        put_var(mut buf, int.widen(x.template))
+        put_var(mut buf, int.widen(x.len))
+        put_var(mut buf, int.widen(x.maker))
+        put_var(
+            mut buf,
+            if x.parent == NONE {
+                0
+            } else {
+                int.widen::[u32, u64](x.parent) + 1
+            },
+        )
+    }
+    put_rows(mut buf, g.batches)
+    Ok(take buf)
+}
+
+fn compare_contributions(m: source.syntax.Module, c: Ctx, mut r: Recording) {
+    r.ordered = false
+    r.next.schedule = [0; 8]
+    if requested(c) {
+        return
+    }
+    let Ok(take schedule) = pack_copies(m, c) else {
+        return
+    }
+    let mut stamp: Bytes = []
+    r.next.schedule = digest_bytes(schedule)
+    if r.next.build == None {
+        return
+    }
+    put_digest(mut stamp, r.next.schedule)
+    r.copies = take stamp
+    if outline_differs(r.next, r.previous) != None {
+        return
+    }
+    let Some(prior) = facts_part(r.previous.facts, COPIES_PART) else {
+        return
+    }
+    if prior != r.copies {
+        return
+    }
+    if edits_inferred_borrow(m, c, r)
+        && borrow_contracts_changed(m, c, r.previous, c.generic.functions) {
+        return
+    }
+    r.ordered = true
+}
+
+// What the functions `roots` come to by the names that they and those behind them give.
+fn facts_reach(a: AuthorityFacts, roots: List[u64]) -> List[bool] {
+    let n = list.len(a.bits)
+    let starts = edge_starts(a, n)
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    let mut work: List[u64] = ir.empty_list()
+    for i in roots {
+        if i < n && !seen[i] {
+            seen[i] = true;
+            ir.push(mut work, i)
+        }
+    }
+    while let Some(i) = ir.pop(mut work) {
+        for k in starts[i].0 .. starts[i + 1].0 {
+            reach_next(mut seen, mut work, a.edges[k].1)
+        }
+        for k in starts[i].2 .. starts[i + 1].2 {
+            reach_next(mut seen, mut work, a.reach[k].1)
+        }
+    }
+    take seen
+}
+
+fn reach_next(mut seen: List[bool], mut work: List[u64], to: u32) {
+    let i: u64 = int.widen(to)
+    if seen[i] {
+        return
+    }
+    seen[i] = true
+    ir.push(mut work, i)
+}
+
+// Whether a changed body is among `from`, which the check itself runs or walks for a rule of its
+// own, or what those reach. What drops a value may run `dropped` as well.
+fn folds(a: AuthorityFacts, from: List[bool], dropped: List[bool], changed: List[bool]) -> bool {
+    let mut roots: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(changed) {
+        if from[i] {
+            ir.push(mut roots, i)
+        }
+    }
+    if list.is_empty(roots) {
+        return false
+    }
+    let mut seen = facts_reach(a, roots)
+    let mut drops = false
+    for i in 0u64 .. list.len(changed) {
+        drops = drops || seen[i] && a.shape[i] & SHAPE_DROPS != 0
+    }
+    if drops {
+        for i in 0u64 .. list.len(changed) {
+            if dropped[i] {
+                ir.push(mut roots, i)
+            }
+        }
+        seen = facts_reach(a, roots)
+    }
+    for i in 0u64 .. list.len(changed) {
+        if seen[i] && changed[i] {
+            return true
+        }
+    }
+    false
+}
+
+fn earlier_facts(
+    m: source.syntax.Module,
+    c: Ctx,
+    r: Recording,
+    names: List[String],
+) -> Option[SavedFacts] {
+    if !r.ordered || list.len(names) != list.len(m.functions) {
+        return None
+    }
+    let saved = unpack_facts(facts_part(r.previous.facts, OWN_PART)?, true)?
+    let declared = c.generic.functions
+    let Sealed(digest) = saved.head.copies else {
+        return None
+    }
+    if saved.head.declared != declared
+        || list.len(saved.facts.bits) != list.len(names)
+        || digest != seal_names(names, declared) {
+        return None
+    }
+    Some(take saved)
+}
+
+// Whether each of `n` functions may differ from what it was in the earlier build.
+fn changed_bodies(r: Recording, n: u64) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    for i in 0u64 .. n {
+        ir.push(mut out, i >= list.len(r.unchanged) || !r.unchanged[i])
+    }
+    take out
+}
+
+// Has the walk of a build that went on from an earlier one read only the changed bodies, when
+// that build judged the same grants.
+fn resume_walk(
+    r: Recording,
+    entry: MemberEntry,
+    scope: AuthorityScope,
+    take earlier: Option[SavedFacts],
+    mut w: FactsWalk,
+) {
+    let Some(
+        SavedFacts(facts: take facts, head: take head, packed: take packed),
+    ) = take earlier else {
+        return
+    }
+    if !w.wanted || entry.library || head.guard != facts_guard(entry, scope) {
+        return
+    }
+    w.read = changed_bodies(r, list.len(facts.bits))
+    w.packed = take packed
+    w.earlier = Some(take facts)
+}
+
+// What the walk found of the bodies in `read`, and `earlier` of the others.
+fn joined_facts(
+    take earlier: AuthorityFacts,
+    fresh: AuthorityFacts,
+    read: List[bool],
+) -> Option[AuthorityFacts] {
+    if list.len(earlier.bits) == list.len(read)
+        && same_read_facts(earlier, fresh, read, list.len(read)) {
+        return Some(take earlier)
+    }
+    let mut places: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(read) {
+        ir.push(mut places, i)
+    }
+    merge_rows(earlier, fresh, read, places, list.len(read))
+}
+
+// The words of each constant, and which of them stand for a place among `buffers`. Without
+// `whole` there are none.
+type KeptValues {
+    whole: bool,
+    rows: List[KeptWords],
+    buffers: List[Bytes]
+}
+
+type KeptWords {
+    words: List[u64],
+    leaves: List[types.StaticLeaf]
+}
+
+fn no_values() -> KeptValues {
+    KeptValues(whole: false, rows: [], buffers: [])
+}
+
+// The values that the earlier build found, when no constant runs a changed body. No declaration
+// changed since, nor the target, so under the same budgets each run would end as it did.
+fn kept_values(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut r: Recording,
+    selected: Option[MemberEntry],
+    earlier: Option[SavedFacts],
+) -> KeptValues {
+    ir.clear(mut r.values)
+    let Some(saved) = view earlier else {
+        return no_values()
+    }
+    let Some(entry) = view selected else {
+        return no_values()
+    }
+    let mut run: List[bool] = ir.empty_list()
+    ir.fill(mut run, list.len(m.functions), false)
+    constants_name(m, c, mut run)
+    if folds(saved.facts, run, saved.head.dropped, changed_bodies(r, list.len(run))) {
+        return no_values()
+    }
+    let Some(take part) = facts_part(r.previous.facts, VALUES_PART) else {
+        return no_values()
+    }
+    let Some(take found) = unpack_values(m, c, entry, part) else {
+        return no_values()
+    }
+    r.values = take part
+    take found
+}
+
+fn seal_budgets(entry: MemberEntry) -> Digest {
+    let mut buf: Bytes = ir.empty_list()
+    put_budgets(mut buf, entry)
+    digest_bytes(buf)
+}
+
+// Each string and frozen buffer once, in the order that the constants come to them, and behind
+// them the words of each constant.
+fn pack_values(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Bytes {
+    let mut places: Map[u64, u64] = map.new()
+    let mut buffers: Bytes = ir.empty_list()
+    let mut rows: Bytes = ir.empty_list()
+    for k in 0u64 .. list.len(c.const_words) {
+        let mut words = ir.dup(c.const_words[k])
+        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+        if !list.is_empty(words) {
+            let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
+        }
+        for leaf in leaves {
+            let cursor = words[leaf.leaf]
+            let next = map.len(places)
+            words[leaf.leaf] = option.unwrap_or(ir.map_get(places, cursor), next)
+            if words[leaf.leaf] == next {
+                ir.map_insert(mut places, cursor, next)
+                let at = static_offset(cursor)
+                let size: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+                par_put_bytes(mut buffers, ir.slice_list(c.statics, at + 8, at + 8 + size))
+            }
+        }
+        put_var(mut rows, list.len(words))
+        for word in words {
+            put_var(mut rows, word)
+        }
+    }
+    let mut buf: Bytes = ir.empty_list()
+    put_digest(mut buf, seal_budgets(entry))
+    put_var(mut buf, map.len(places))
+    ir.extend(mut buf, buffers)
+    ir.extend(mut buf, rows)
+    take buf
+}
+
+fn unpack_values(
+    m: source.syntax.Module,
+    c: Ctx,
+    entry: MemberEntry,
+    buf: Bytes,
+) -> Option[KeptValues] {
+    let mut pos = 0u64
+    let mut ok = true
+    if rd_digest(buf, mut pos, mut ok) != seal_budgets(entry) {
+        return None
+    }
+    let mut buffers: List[Bytes] = ir.empty_list()
+    for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+        ir.push(mut buffers, par_rd_bytes(buf, mut pos, mut ok))
+    }
+    let mut rows: List[KeptWords] = ir.empty_list()
+    for k in 0u64 .. list.len(m.constants) {
+        let mut words: List[u64] = ir.empty_list()
+        for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+            ir.push(mut words, rd_var(buf, mut pos, mut ok))
+        }
+        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+        if !list.is_empty(words) {
+            let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)?
+        }
+        for leaf in leaves {
+            if words[leaf.leaf] >= list.len(buffers) {
+                return None
+            }
+        }
+        ir.push(mut rows, KeptWords(words: take words, leaves: take leaves))
+    }
+    if !ok || pos != list.len(buf) {
+        return None
+    }
+    Some(KeptValues(whole: true, rows: take rows, buffers: take buffers))
+}
+
+// A resumed build has the same declarations, copies and order. Only function literals
+// can be added by editing an ordinary body. Number those builds from scratch.
+fn keep_numbering(m: source.syntax.Module, c: Checked, mut cp: Checkpoint, take saved: Bytes) {
+    let n = list.len(m.functions)
+    if n <= ORDERED_SOURCES
+        || c.test_entry
+        || !list.is_empty(c.lifted)
+        || list.len(c.function_names) != n
+        || list.len(c.source_numbers.numbers) != n + list.len(m.records) {
+        return
+    }
+    let mut data = take saved
+    if list.is_empty(data) {
+        put_u64(mut data, n)
+        for name in c.function_names {
+            put_digest(mut data, name)
+        }
+        for number in c.source_numbers.numbers {
+            put_u32(mut data, number)
+        }
+    }
+    ir.extend(mut cp.facts, join_facts([(NUMBERING_PART, take data)]))
+}
+
+fn restore_numbering(
+    m: source.syntax.Module,
+    c: Checked,
+    data: Bytes,
+) -> Option[(List[Digest], SourceNumbers)] {
+    let n = list.len(m.functions)
+    let count = n + list.len(m.records)
+    if list.len(c.signatures) != n
+        || n <= ORDERED_SOURCES
+        || list.len(data) != 8 + n * 32 + count * 4
+        || ir.word_le::[u64](data, 0) != n {
+        return None
+    }
+    let mut names: List[Digest] = list.with_capacity(n)
+    let mut pos = 8u64
+    for _ in 0u64 .. n {
+        let mut name: Digest = [0; 8]
+        for j in 0u64 .. 8 {
+            name[j] = ir.word_le(data, pos)
+            pos += 4
+        }
+        ir.push(mut names, name)
+    }
+    let mut rows: List[u32] = []
+    ir.fill(mut rows, source_span_size(count), NONE)
+    let mut numbers: List[u32] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let number: u32 = ir.word_le(data, pos)
+        pos += 4
+        ir.push(mut numbers, number)
+        if number != NONE {
+            let at: u64 = int.widen(number)
+            if at >= list.len(rows) || rows[at] != NONE {
+                return None
+            }
+            rows[at] = ir.narrow(i)
+        }
+    }
+    Some((take names, SourceNumbers(numbers: take numbers, rows: take rows)))
+}
+
+fn begin_headers(m: source.syntax.Module, c: Ctx, mut s: Session, mut headers: HeaderCache) {
+    if option.is_some(headers.counts) {
+        return
+    }
+    let own = (c.generic.functions, c.generic.records, c.generic.sums)
+    if s.recording.enabled && list.len(s.recording.next.bodies) == own.0 {
+        headers.loans = opening_loans(s.recording.previous, s.recording.next, mut s.stats.sections)
+    }
+    let contained = !list.is_empty(c.contained_kinds)
+    let saved = replace(mut s.recording.saved_headers, ir.empty_list())
+    let alone = s.recording.whole || s.recording.resident
+    if s.recording.resident && list.is_empty(s.recording.templates.states) {
+        ir.fill(mut s.recording.templates.states, c.generic.functions, UNCHECKED)
+    }
+    if !list.is_empty(saved) {
+        compile_stats.enter(mut s.stats.sections)
+        let found = receive_saved(
+            m,
+            own,
+            s.recording.next,
+            contained,
+            alone,
+            take saved,
+            mut headers,
+        )
+        compile_stats.leave(
+            mut s.stats.sections,
+            if option.is_none(found) {
+                "headers_anew_rows"
+            } else if headers.handed.bodies {
+                "headers_saved"
+            } else {
+                "headers_saved_alone"
+            },
+        )
+        if let Some(take handed) = found {
+            s.recording.handed = take handed
+            return
+        }
+    }
+    if !s.recording.aside && (s.recording.hands || alone) {
+        headers.log = no_log()
+        headers.log.on = true
+        headers.log.bodies = true
+    }
+    if !s.recording.handover.made {
+        return
+    }
+    compile_stats.enter(mut s.stats.sections)
+    let from = replace(mut s.recording.handover, no_handover())
+    let why = receive_headers(m, own, s.recording.next, contained, take from, mut headers)
+    let label = match why {
+        Some(x) => ir.cat2("headers_anew_", x),
+        None => "headers_handed"
+    }
+    compile_stats.leave(mut s.stats.sections, label)
+}
+
+// After a header pass. True when what was handed over does not fit, so that the check has to start
+// again without it.
+fn end_headers(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut s: Session,
+    mut headers: HeaderCache,
+    failed: bool,
+) -> bool {
+    if !failed && headers.loans.record && list.len(c.borrow_contracts) >= c.generic.functions {
+        seal_loans(mut headers.loans, c, mut s.recording.next, mut s.stats.sections)
+    }
+    // Only a session reads a refused generic body again beside headers that it was handed.
+    let given = if s.recording.resident {
+        s.recording.templates.given
+    } else {
+        0
+    }
+    let refused = list.len(c.item.inspection.refusals) > given
+        || map.len(c.item.inspection.unresolved) > 0
+        || c.item.inspection.declined
+    if headers.handed.on {
+        if failed || refused {
+            compile_stats.enter(mut s.stats.sections)
+            let why = if headers.handed.broken == "" {
+                "refused"
+            } else {
+                ir.dup(headers.handed.broken)
+            }
+            compile_stats.leave(mut s.stats.sections, ir.cat2("headers_again_", why))
+            return true
+        }
+        // The bodies need the memory. A check that starts over works its headers out.
+        if headers.settled {
+            headers.handed = no_handed()
+        }
+    }
+    if headers.log.on && headers.settled && !failed {
+        let log = replace(mut headers.log, no_log())
+        let own = (c.generic.functions, c.generic.records, c.generic.sums)
+        compile_stats.enter(mut s.stats.sections)
+        let alone = s.recording.whole || s.recording.resident
+        let mut asking: List[u32] = ir.empty_list()
+        for h in log.heard {
+            if h.kind == READ_BODY {
+                ir.push(mut asking, h.row)
+            }
+        }
+        s
+            .recording
+            .handed = seal_headers(
+            m,
+            c,
+            own,
+            s.recording.next,
+            !list.is_empty(c.contained_kinds),
+            alone,
+            refused,
+            take log,
+        )
+        if s.recording.resident && s.recording.handed.made {
+            s
+                .headers = HeldHeaders(
+                outline: replace(mut s.recording.next, no_checkpoint()),
+                rows: replace(mut s.recording.handed.rows, ir.empty_list()),
+                fits: true,
+                refused: ir.dup(s.recording.templates.refused),
+                asking: take asking,
+            )
+        }
+        compile_stats.leave(mut s.stats.sections, "headers_sealed")
+    }
+    false
+}
