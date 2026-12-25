@@ -1,9 +1,29 @@
+const OUTPUT_VISIT: u8 = 0
+
+const OUTPUT_JSON_FAST: u8 = 1
+
+const OUTPUT_JSON_READ: u8 = 2
+
+const KIND_VISIT: u8 = 0
+
+const KIND_VISIT_FIELD: u8 = 1
+
+const KIND_FAST_PUT: u8 = 2
+
+const KIND_FAST_FIELD: u8 = 3
+
+const KIND_READ: u8 = 4
+
+const KIND_MISSING: u8 = 5
+
 // SEM-10's derived outputs. An output of std names a private `visit`, which resolves by type
 // to one traversal per declaration, beside the declaration's codec. Each traversal borrows the
 // parts in codec order and leaves every spelling to std.
 type Output {
     // The name of the module and of the derived functions.
     word: String,
+    prefix: String,
+    mode: u8,
     // The state parameters, the result, the state arguments and the end of a step.
     state: String,
     result: String,
@@ -20,6 +40,8 @@ type Output {
 fn json_output() -> Output {
     Output(
         word: "json",
+        prefix: "json",
+        mode: OUTPUT_VISIT,
         state: ", mut d_s: std.json.Writing, d_w: std.json.TypedWriter)",
         result: " -> Result[(), std.json.TypedWriteError]",
         pass: ", mut d_s, d_w)",
@@ -31,9 +53,43 @@ fn json_output() -> Output {
     )
 }
 
+fn json_fast_output() -> Output {
+    Output(
+        word: "json",
+        prefix: "json_fast",
+        mode: OUTPUT_JSON_FAST,
+        state: ", mut d_out: Bytes, d_m: u8, d_d: u64)",
+        result: " -> Result[(), std.json.TypedWriteError]",
+        pass: ", mut d_out, d_m, d_d)",
+        step: "?\n",
+        done: "    Ok(())\n}\n",
+        levels: false,
+        omits: true,
+        holds: true,
+    )
+}
+
+fn json_read_output() -> Output {
+    Output(
+        word: "json",
+        prefix: "json_read",
+        mode: OUTPUT_JSON_READ,
+        state: ir.empty_text(),
+        result: ir.empty_text(),
+        pass: ir.empty_text(),
+        step: ir.empty_text(),
+        done: ir.empty_text(),
+        levels: false,
+        omits: false,
+        holds: true,
+    )
+}
+
 fn show_output() -> Output {
     Output(
         word: "show",
+        prefix: "show",
+        mode: OUTPUT_VISIT,
         state: ", mut d_s: std.show.Page)",
         result: ir.empty_text(),
         pass: ", mut d_s)",
@@ -57,6 +113,10 @@ fn outputs_of(mut used: LibraryUses, owners: List[source.syntax.Owner]) -> List[
     let mut outputs: List[Output] = ir.empty_list()
     if used.json_output && json {
         ir.push(mut outputs, json_output())
+        ir.push(mut outputs, json_fast_output())
+    }
+    if used.json_input && json {
+        ir.push(mut outputs, json_read_output())
     }
     if used.show_output && show {
         ir.push(mut outputs, show_output())
@@ -66,8 +126,21 @@ fn outputs_of(mut used: LibraryUses, owners: List[source.syntax.Owner]) -> List[
 }
 
 fn output_header(mut out: String, o: Output, name: String, params: String, ty: String) {
-    ir.put_text7(mut out, "fn codec$", o.word, "_", name, params, "(d_x: ", ty)
+    ir.put_text7(mut out, "fn codec$", o.prefix, "_", name, params, "(d_x: ", ty)
     ir.put_text3(mut out, o.state, o.result, " {\n")
+}
+
+fn read_header(mut out: String, name: String, params: String, ty: String) {
+    ir.put_text7(
+        mut out,
+        "fn codec$json_read_",
+        name,
+        params,
+        "(d_s: String, mut d_p: u64, d_m: u8, d_d: u64) -> Result[",
+        ty,
+        ", ()] {\n",
+        "",
+    )
 }
 
 // Appends the step that calls std's `name` with the arguments `args`.
@@ -102,11 +175,550 @@ fn output_field(mut out: String, o: Output, p: Part, value: String) {
     )
 }
 
-fn record_output(m: source.syntax.Module, mut out: String, o: Output, r: u64) {
+fn fast_field_name(name: String, wire: String) -> String {
+    let key = ir.cat3("\",\\\"", name, "\\\":\"")
+    if string.is_empty(wire) {
+        return ir.cat2(key, ", \"\", false")
+    }
+    ir.cat3(key, ", ", ir.cat2(wire, ", true"))
+}
+
+fn fast_variant_name(open: String, name: String, close: String, wire: String) -> String {
+    let key = ir.cat5("\"", open, name, close, "\"")
+    if string.is_empty(wire) {
+        return ir.cat2(key, ", \"\", false")
+    }
+    ir.cat3(key, ", ", ir.cat2(wire, ", true"))
+}
+
+fn fast_field_step(mut out: String, p: Part, value: String, depth: String) {
+    ir.put_text7(
+        mut out,
+        "    std.json.fast_field::[",
+        p.text,
+        "](",
+        value,
+        ", ",
+        fast_field_name(p.label, p.wire),
+        ir.cat3(", mut d_out, mut d_c, d_m, ", depth, ")?\n"),
+    )
+}
+
+fn fast_put_step(mut out: String, ty: String, value: String, depth: String) {
+    ir.put_text7(
+        mut out,
+        "    std.json.fast_put::[",
+        ty,
+        "](",
+        value,
+        ", mut d_out, d_m, ",
+        depth,
+        ")?\n",
+    )
+}
+
+fn record_json_fast(m: source.syntax.Module, mut out: String, o: Output, r: u64) {
     let rec = m.records[r]
     let phantom = phantom_parameters(m, GENERIC_RECORD, r)
     let base = token_text(m, rec.name)
-    let Some((params, ty)) = codec_parameters(m, rec.generics, own_spelling(m, rec.name, false), phantom) else {
+    let Some(
+        (params, ty),
+    ) = codec_parameters(m, rec.generics, own_spelling(m, rec.name, false), phantom) else {
+        return
+    }
+    let Some(parts) = parts_of(m, rec.fields, true, parameter_names(m, rec.generics)) else {
+        return
+    }
+    output_header(mut out, o, ir.cat2("of_", base), params, ty)
+    ir.put_text(mut out, "    let d_nd = std.json.fast_open_record(mut d_out, d_d)?\n")
+    if !list.is_empty(parts) {
+        ir.put_text(mut out, "    let mut d_c = false\n")
+        for p in parts {
+            fast_field_step(mut out, p, ir.cat2("d_x.", p.label), "d_nd")
+        }
+    }
+    ir.put_text(mut out, "    list.push(mut d_out, b'}')\n    Ok(())\n}\n")
+}
+
+fn put_direct_key_check(mut out: String, ks: String, ke: String, name: String, wire: String) {
+    if string.is_empty(wire) {
+        ir.put_text7(
+            mut out,
+            "std.json.direct_key_plain(d_s, ",
+            ks,
+            ", ",
+            ke,
+            ", d_m, \"",
+            name,
+            "\")",
+        )
+    } else {
+        ir.put_text7(
+            mut out,
+            "std.json.direct_key_is(d_s, ",
+            ks,
+            ", ",
+            ke,
+            ", d_m, ",
+            output_name(name, wire),
+            ")",
+        )
+    }
+}
+
+fn key_tag7(name: String) -> Option[u64] {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n > 7 {
+        return None
+    }
+    let mut tag = 0u64
+    for i in 0u64 .. n {
+        let c = raw[i]
+        if c < 32 || c == b'"' || c == b'\\' {
+            return None
+        }
+        let b: u64 = int.widen(c)
+        tag |= b << (i << 3)
+    }
+    tag |= 0x22u64 << (n << 3)
+    Some(tag)
+}
+
+fn record_read_slots(mut out: String, parts: List[Part], has_fast: bool) {
+    for i in 0u64 .. list.len(parts) {
+        ir.put_text5(
+            mut out,
+            "    let mut d_f",
+            ir.int_text(i),
+            ": Option[",
+            parts[i].text,
+            "] = None\n",
+        )
+    }
+    if has_fast {
+        ir.put_text(mut out, "    let mut d_hc = false\n")
+    }
+}
+
+fn record_read_fast(
+    m: source.syntax.Module,
+    mut out: String,
+    parts: List[Part],
+    depth: String,
+    ctor: String,
+    close_outer: bool,
+    unit: u32,
+    fields_start: u64,
+    is_record: bool,
+) {
+    let count = list.len(parts)
+    if count == 0 || count > 20 {
+        return
+    }
+    let mut has_wire = false
+    for p in parts {
+        if !string.is_empty(p.wire) {
+            has_wire = true
+        }
+    }
+    let guard = if has_wire {
+        "(d_m & 1u8) == 0"
+    } else {
+        "(d_m & 5u8) != 5u8"
+    }
+    let mut wrapped_opt: List[bool] = list.new()
+    ir.put_text3(mut out, "    if ", guard, " {\n")
+    for i in 0u64 .. count {
+        let is = ir.int_text(i)
+        let key = ir.cat3("\",\\\"", parts[i].label, "\\\":\"")
+        ir.put_text5(
+            mut out,
+            "        let d_h",
+            is,
+            " = std.json.direct_expect_field(d_s, mut d_p, ",
+            key,
+            ", d_hc)\n",
+        )
+        if !string.is_empty(parts[i].default) {
+            list.push(mut wrapped_opt, false)
+            let f = m.fields[fields_start + i]
+            let def = if f.default_value != source.syntax.NO_TOKEN
+                && source.lex.kind_of(source.syntax.token(m, f.default_value)) == source.lex.BYTES {
+                ir.cat3("clone(", parts[i].default, ")")
+            } else {
+                ir.dup(parts[i].default)
+            }
+            ir.put_text7(
+                mut out,
+                "        let d_e",
+                is,
+                ": ",
+                parts[i].text,
+                " = if d_h",
+                is,
+                " {\n            d_hc = true\n",
+            )
+            ir.put_text7(
+                mut out,
+                "            std.json.read::[",
+                parts[i].text,
+                "](d_s, mut d_p, d_m, ",
+                depth,
+                ")?\n        } else {\n            ",
+                def,
+                "\n        }\n",
+            )
+        } else if is_record && presence_written(m, unit, m.fields[fields_start + i].ty) {
+            list.push(mut wrapped_opt, false)
+            ir.put_text7(
+                mut out,
+                "        let d_e",
+                is,
+                ": ",
+                parts[i].text,
+                " = if d_h",
+                is,
+                " {\n            d_hc = true\n",
+            )
+            ir.put_text5(
+                mut out,
+                "            std.json.read::[",
+                parts[i].text,
+                "](d_s, mut d_p, d_m, ",
+                depth,
+                ")?\n        } else {\n            Absent\n        }\n",
+            )
+        } else {
+            list.push(mut wrapped_opt, true)
+            ir.put_text7(
+                mut out,
+                "        let d_o",
+                is,
+                ": Option[",
+                parts[i].text,
+                "] = if d_h",
+                is,
+                " {\n            d_hc = true\n",
+            )
+            ir.put_text5(
+                mut out,
+                "            Some(std.json.read::[",
+                parts[i].text,
+                "](d_s, mut d_p, d_m, ",
+                depth,
+                ")?)\n        } else {\n",
+            )
+            ir.put_text3(
+                mut out,
+                "            match std.json.missing_field::[",
+                parts[i].text,
+                "]() { Ok(take d_x) => Some(take d_x), Error(()) => None }\n        }\n",
+            )
+            ir.put_text5(mut out, "        if let Some(take d_e", is, ") = take d_o", is, " {\n")
+        }
+    }
+    if close_outer {
+        ir.put_text(mut out, "        if std.json.direct_ends_fast2(d_s, mut d_p) {\n")
+    } else {
+        ir.put_text(mut out, "        if std.json.direct_ends_fast(d_s, mut d_p, b'}') {\n")
+    }
+    ir.put_text3(mut out, "            return Ok(", ctor, "(")
+    for i in 0u64 .. count {
+        if i > 0 {
+            ir.put_text(mut out, ", ")
+        }
+        ir.put_text3(mut out, parts[i].label, ": take d_e", ir.int_text(i))
+    }
+    ir.put_text(mut out, "))\n        }\n")
+    let mut rev = count
+    while rev > 0 {
+        rev -= 1
+        let is = ir.int_text(rev)
+        ir.put_text7(mut out, "        if d_h", is, " { d_f", is, " = Some(take d_e", is, ") }\n")
+        if wrapped_opt[rev] {
+            ir.put_text(mut out, "        }\n")
+        }
+    }
+    ir.put_text(mut out, "    }\n")
+}
+
+fn record_read_loop(
+    mut out: String,
+    parts: List[Part],
+    depth: String,
+    key_prefix: String,
+    keep_wire: bool,
+    has_fast: bool,
+) {
+    let ks = ir.cat2(key_prefix, "s")
+    let ke = ir.cat2(key_prefix, "e")
+    let kt = ir.cat2(key_prefix, "t")
+    let kg = ir.cat2(key_prefix, "g")
+    let ki = ir.cat2(key_prefix, "i")
+    ir.put_text(mut out, "    let mut d_ig: Option[Map[String, ()]] = None\n")
+    if has_fast {
+        ir.put_text(
+            mut out,
+            "    let d_run = if d_hc { !std.json.direct_after(d_s, mut d_p, b'}')? } else { !std.json.direct_ends(d_s, mut d_p, b'}') }\n    if d_run {\n        loop {\n",
+        )
+    } else {
+        ir.put_text(mut out, "    if !std.json.direct_ends(d_s, mut d_p, b'}') {\n        loop {\n")
+    }
+    let count = list.len(parts)
+    if count == 0 {
+        ir.put_text5(
+            mut out,
+            "            let (",
+            ks,
+            ", ",
+            ke,
+            ") = std.json.direct_key_span(d_s, mut d_p, true)?\n",
+        )
+        ir.put_text7(
+            mut out,
+            "            std.json.direct_skip_unknown(d_s, mut d_p, d_m, ",
+            depth,
+            ", ",
+            ks,
+            ", ",
+            ke,
+            ", mut d_ig)?\n",
+        )
+    } else {
+        let mut has_wire = false
+        let mut any_tag = false
+        let mut tag_arms = ir.empty_text()
+        for i in 0u64 .. count {
+            if keep_wire && !string.is_empty(parts[i].wire) {
+                has_wire = true
+            }
+            if let Some(tag) = key_tag7(parts[i].label) {
+                any_tag = true
+                ir.put_text5(
+                    mut tag_arms,
+                    "                ",
+                    ir.int_text(tag),
+                    "u64 => ",
+                    ir.int_text(i),
+                    "u64,\n",
+                )
+            }
+        }
+        if any_tag {
+            let guard = if has_wire {
+                "(d_m & 1u8) == 0"
+            } else {
+                "(d_m & 5u8) != 5u8"
+            }
+            let count_s = ir.cat2(ir.int_text(count), "u64")
+            ir.put_text7(
+                mut out,
+                "            let (",
+                ks,
+                ", ",
+                ke,
+                ", ",
+                kt,
+                ") = std.json.direct_key_span_tag(d_s, mut d_p, true)?\n",
+            )
+            ir.put_text7(
+                mut out,
+                "            let ",
+                kg,
+                " = if ",
+                guard,
+                " { ",
+                kt,
+                " } else { 0u64 }\n",
+            )
+            ir.put_text5(mut out, "            let ", ki, ": u64 = match ", kg, " {\n")
+            ir.put_text(mut out, tag_arms)
+            ir.put_text3(mut out, "                _ => if ", kg, " == 0u64 {\n")
+            for i in 0u64 .. count {
+                let head = if i == 0 {
+                    "                    if "
+                } else {
+                    "                    } else if "
+                }
+                let wire = if keep_wire {
+                    ir.dup(parts[i].wire)
+                } else {
+                    ir.empty_text()
+                }
+                ir.put_text(mut out, head)
+                put_direct_key_check(mut out, ir.dup(ks), ir.dup(ke), parts[i].label, wire)
+                ir.put_text3(mut out, " {\n                        ", ir.int_text(i), "u64\n")
+            }
+            ir.put_text5(
+                mut out,
+                "                    } else {\n                        ",
+                count_s,
+                "\n                    }\n                } else {\n                    ",
+                count_s,
+                "\n                },\n            }\n",
+            )
+            ir.put_text3(mut out, "            match ", ki, " {\n")
+            for i in 0u64 .. count {
+                let is = ir.int_text(i)
+                ir.put_text5(
+                    mut out,
+                    "                ",
+                    is,
+                    "u64 => {\n                    if option.is_some(d_f",
+                    is,
+                    ") { return Error(()) }\n",
+                )
+                ir.put_text7(
+                    mut out,
+                    "                    d_f",
+                    is,
+                    " = Some(std.json.read::[",
+                    parts[i].text,
+                    "](d_s, mut d_p, d_m, ",
+                    depth,
+                    ")?)\n                },\n",
+                )
+            }
+            ir.put_text7(
+                mut out,
+                "                _ => std.json.direct_skip_unknown(d_s, mut d_p, d_m, ",
+                depth,
+                ", ",
+                ks,
+                ", ",
+                ke,
+                ", mut d_ig)?,\n            }\n",
+            )
+        } else {
+            ir.put_text5(
+                mut out,
+                "            let (",
+                ks,
+                ", ",
+                ke,
+                ") = std.json.direct_key_span(d_s, mut d_p, true)?\n",
+            )
+            for i in 0u64 .. count {
+                let is = ir.int_text(i)
+                let head = if i == 0 {
+                    "            if "
+                } else {
+                    "            } else if "
+                }
+                let wire = if keep_wire {
+                    ir.dup(parts[i].wire)
+                } else {
+                    ir.empty_text()
+                }
+                ir.put_text(mut out, head)
+                put_direct_key_check(mut out, ir.dup(ks), ir.dup(ke), parts[i].label, wire)
+                ir.put_text(mut out, " {\n")
+                ir.put_text3(
+                    mut out,
+                    "                if option.is_some(d_f",
+                    is,
+                    ") { return Error(()) }\n",
+                )
+                ir.put_text7(
+                    mut out,
+                    "                d_f",
+                    is,
+                    " = Some(std.json.read::[",
+                    parts[i].text,
+                    "](d_s, mut d_p, d_m, ",
+                    depth,
+                    ")?)\n",
+                )
+            }
+            ir.put_text7(
+                mut out,
+                "            } else {\n                std.json.direct_skip_unknown(d_s, mut d_p, d_m, ",
+                depth,
+                ", ",
+                ks,
+                ", ",
+                ke,
+                ", mut d_ig)?\n            }\n",
+            )
+        }
+    }
+    ir.put_text(
+        mut out,
+        "            if std.json.direct_after(d_s, mut d_p, b'}')? { break }\n        }\n    }\n",
+    )
+}
+
+fn record_json_read(m: source.syntax.Module, mut out: String, r: u64) {
+    let rec = m.records[r]
+    let phantom = phantom_parameters(m, GENERIC_RECORD, r)
+    let base = token_text(m, rec.name)
+    let spelled = own_spelling(m, rec.name, false)
+    let Some((params, ty)) = codec_parameters(m, rec.generics, ir.dup(spelled), phantom) else {
+        return
+    }
+    let Some(parts) = parts_of(m, rec.fields, true, parameter_names(m, rec.generics)) else {
+        return
+    }
+    let has_fast = !list.is_empty(parts) && list.len(parts) <= 20
+    read_header(mut out, ir.cat2("of_", base), params, ty)
+    ir.put_text(mut out, "    let d_nd = std.json.direct_open(d_s, mut d_p, d_d, b'{')?\n")
+    record_read_slots(mut out, parts, has_fast)
+    if has_fast {
+        record_read_fast(m, mut out, parts, "d_nd", spelled, false, rec.unit, low(rec.fields), true)
+    }
+    record_read_loop(mut out, parts, "d_nd", "d_k", true, has_fast)
+    for i in 0u64 .. list.len(parts) {
+        let is = ir.int_text(i)
+        let f = m.fields[low(rec.fields) + i]
+        let missing = if !string.is_empty(parts[i].default) {
+            if f.default_value != source.syntax.NO_TOKEN
+                && source.lex.kind_of(source.syntax.token(m, f.default_value)) == source.lex.BYTES {
+                ir.cat3("clone(", parts[i].default, ")")
+            } else {
+                ir.dup(parts[i].default)
+            }
+        } else if presence_written(m, rec.unit, f.ty) {
+            "Absent"
+        } else {
+            ir.cat3("std.json.missing_field::[", parts[i].text, "]()?")
+        }
+        ir.put_text7(
+            mut out,
+            "    let d_v",
+            is,
+            ": ",
+            parts[i].text,
+            " = match take d_f",
+            is,
+            ir.cat3(" { Some(take d_x) => take d_x, None => ", missing, " }\n"),
+        )
+    }
+    ir.put_text3(mut out, "    Ok(", spelled, "(")
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            ir.put_text(mut out, ", ")
+        }
+        ir.put_text3(mut out, parts[i].label, ": take d_v", ir.int_text(i))
+    }
+    ir.put_text(mut out, "))\n}\n")
+}
+
+fn record_output(m: source.syntax.Module, mut out: String, o: Output, r: u64) {
+    if o.mode == OUTPUT_JSON_FAST {
+        record_json_fast(m, mut out, o, r)
+        return
+    }
+    if o.mode == OUTPUT_JSON_READ {
+        record_json_read(m, mut out, r)
+        return
+    }
+    let rec = m.records[r]
+    let phantom = phantom_parameters(m, GENERIC_RECORD, r)
+    let base = token_text(m, rec.name)
+    let Some(
+        (params, ty),
+    ) = codec_parameters(m, rec.generics, own_spelling(m, rec.name, false), phantom) else {
         return
     }
     let Some(parts) = parts_of(m, rec.fields, true, parameter_names(m, rec.generics)) else {
@@ -121,11 +733,573 @@ fn record_output(m: source.syntax.Module, mut out: String, o: Output, r: u64) {
     ir.put_text(mut out, o.done)
 }
 
-fn sum_output(m: source.syntax.Module, mut out: String, o: Output, s: u64) {
+fn sum_json_fast(m: source.syntax.Module, mut out: String, o: Output, s: u64) {
     let sum = m.sums[s]
     let phantom = phantom_parameters(m, GENERIC_SUM, s)
     let base = token_text(m, sum.name)
-    let Some((params, ty)) = codec_parameters(m, sum.generics, own_spelling(m, sum.name, false), phantom) else {
+    let Some(
+        (params, ty),
+    ) = codec_parameters(m, sum.generics, own_spelling(m, sum.name, false), phantom) else {
+        return
+    }
+    let names = parameter_names(m, sum.generics)
+    let mut arms = ir.empty_text()
+    let is_untagged = sum.untagged != source.syntax.NO_TOKEN
+    let untagged_str = if is_untagged {
+        "true"
+    } else {
+        "false"
+    }
+    for k in low(sum.variants) .. high(sum.variants) {
+        let v = m.variants[k]
+        let Some(parts) = parts_of(m, v.fields, false, names) else {
+            return
+        }
+        if v.removed != source.syntax.NO_TOKEN {
+            continue
+        }
+        let name = token_text(m, v.name)
+        let wire = if v.wire == source.syntax.NO_TOKEN {
+            ir.empty_text()
+        } else {
+            token_text(m, v.wire)
+        }
+        let named = !list.is_empty(parts) && !string.is_empty(parts[0].label)
+        ir.put_text2(mut arms, "    ", name)
+        for i in 0u64 .. list.len(parts) {
+            ir.put_text(
+                mut arms,
+                if i == 0 {
+                    "("
+                } else {
+                    ", "
+                },
+            )
+            if !string.is_empty(parts[i].label) {
+                ir.put_text2(mut arms, parts[i].label, ": ")
+            }
+            ir.put_text2(mut arms, "d_p", ir.int_text(i))
+        }
+        ir.put_text(
+            mut arms,
+            if list.is_empty(parts) {
+                " => {\n"
+            } else {
+                ") => {\n"
+            },
+        )
+        if list.is_empty(parts) {
+            if !is_untagged && string.is_empty(wire) {
+                ir.put_text3(
+                    mut arms,
+                    "        std.json.fast_put_unit_plain(\"\\\"",
+                    name,
+                    "\\\"\", mut d_out, d_m)\n    },\n",
+                )
+            } else {
+                let helper = if is_untagged {
+                    "        std.json.fast_put_untagged_unit("
+                } else {
+                    "        std.json.fast_put_unit_variant("
+                }
+                ir.put_text4(
+                    mut arms,
+                    helper,
+                    fast_variant_name("\\\"", name, "\\\"", wire),
+                    ", mut d_out, d_m)\n    },\n",
+                    "",
+                )
+            }
+        } else if named {
+            if !is_untagged && string.is_empty(wire) {
+                ir.put_text3(
+                    mut arms,
+                    "        let d_rd = std.json.fast_open_named_plain(\"{\\\"",
+                    name,
+                    "\\\":{\", mut d_out, d_m, d_d)?\n        let mut d_c = false\n",
+                )
+            } else {
+                ir.put_text6(
+                    mut arms,
+                    "        let d_rd = std.json.fast_open_named_variant(",
+                    fast_variant_name("{\\\"", name, "\\\":{", wire),
+                    ", ",
+                    untagged_str,
+                    ", mut d_out, d_m, d_d)?\n",
+                    "        let mut d_c = false\n",
+                )
+            }
+            for i in 0u64 .. list.len(parts) {
+                fast_field_step(mut arms, parts[i], ir.cat2("d_p", ir.int_text(i)), "d_rd")
+            }
+            if is_untagged {
+                ir.put_text(
+                    mut arms,
+                    "        std.json.fast_close_named_untagged(mut d_out, d_m)\n    },\n",
+                )
+            } else {
+                ir.put_text(mut arms, "        list.put_word_le(mut d_out, 0x7d7du16)\n    },\n")
+            }
+        } else if list.len(parts) == 1 {
+            if !is_untagged && string.is_empty(wire) {
+                ir.put_text3(
+                    mut arms,
+                    "        let d_vd = std.json.fast_open_variant1(\"{\\\"",
+                    name,
+                    "\\\":\", mut d_out, d_m, d_d)?\n",
+                )
+            } else {
+                ir.put_text6(
+                    mut arms,
+                    "        let d_vd = std.json.fast_open_variant(",
+                    fast_variant_name("{\\\"", name, "\\\":", wire),
+                    ", 1u64, ",
+                    untagged_str,
+                    ", mut d_out, d_m, d_d)?\n",
+                    "",
+                )
+            }
+            fast_put_step(mut arms, parts[0].text, "d_p0", "d_vd")
+            if is_untagged {
+                ir.put_text(
+                    mut arms,
+                    "        if (d_m & 1u8) == 0 { list.push(mut d_out, b'}') }\n    },\n",
+                )
+            } else {
+                ir.put_text(mut arms, "        list.push(mut d_out, b'}')\n    },\n")
+            }
+        } else {
+            if !is_untagged && string.is_empty(wire) {
+                ir.put_text3(
+                    mut arms,
+                    "        let d_vd = std.json.fast_open_variant_tuple(\"{\\\"",
+                    name,
+                    "\\\":[\", mut d_out, d_m, d_d)?\n",
+                )
+            } else {
+                let count_s = ir.cat2(ir.int_text(list.len(parts)), "u64")
+                ir.put_text7(
+                    mut arms,
+                    "        let d_vd = std.json.fast_open_variant(",
+                    fast_variant_name("{\\\"", name, "\\\":[", wire),
+                    ", ",
+                    count_s,
+                    ", ",
+                    untagged_str,
+                    ", mut d_out, d_m, d_d)?\n",
+                )
+            }
+            for i in 0u64 .. list.len(parts) {
+                if i > 0 {
+                    ir.put_text(mut arms, "        list.push(mut d_out, b',')\n")
+                }
+                fast_put_step(mut arms, parts[i].text, ir.cat2("d_p", ir.int_text(i)), "d_vd")
+            }
+            if is_untagged {
+                ir.put_text(
+                    mut arms,
+                    "        std.json.fast_close_tuple_untagged(mut d_out, d_m)\n    },\n",
+                )
+            } else {
+                ir.put_text(mut arms, "        list.put_word_le(mut d_out, 0x7d5du16)\n    },\n")
+            }
+        }
+    }
+    output_header(mut out, o, ir.cat2("of_", base), params, ty)
+    ir.put_text4(mut out, "    match d_x {\n", arms, "    }\n", o.done)
+    if presence_sum(m, ir.narrow(s)) {
+        ir.put_text6(
+            mut out,
+            "fn codec$json_fast_field_",
+            base,
+            params,
+            "(d_x: ",
+            ty,
+            ", d_n: String, d_e: String, d_r: bool, mut d_out: Bytes, mut d_c: bool, d_m: u8, d_d: u64) -> Result[(), std.json.TypedWriteError] {\n",
+        )
+        ir.put_text(
+            mut out,
+            "    match d_x {\n        Absent => {},\n        Null => std.json.fast_field_value((), d_n, d_e, d_r, mut d_out, mut d_c, d_m, d_d)?,\n        Value(d_v) => std.json.fast_field_value(d_v, d_n, d_e, d_r, mut d_out, mut d_c, d_m, d_d)?,\n    }\n    Ok(())\n}\n",
+        )
+    }
+}
+
+fn sum_json_read(m: source.syntax.Module, mut out: String, s: u64) {
+    let sum = m.sums[s]
+    let phantom = phantom_parameters(m, GENERIC_SUM, s)
+    let base = token_text(m, sum.name)
+    let Some(
+        (params, ty),
+    ) = codec_parameters(m, sum.generics, own_spelling(m, sum.name, false), phantom) else {
+        return
+    }
+    if presence_sum(m, ir.narrow(s)) {
+        let item = parameter_name(m, m.generics[low(sum.generics)].name)
+        read_header(mut out, ir.cat2("of_", base), params, ty)
+        ir.put_text3(
+            mut out,
+            "    if std.json.direct_null(d_s, mut d_p)? { return Ok(Null) }\n    Ok(Value(std.json.read::[",
+            item,
+            "](d_s, mut d_p, d_m, d_d)?))\n}\n",
+        )
+        ir.put_text6(
+            mut out,
+            "fn codec$json_read_missing_",
+            base,
+            params,
+            "() -> Result[",
+            ty,
+            ", ()] {\n    Ok(Absent)\n}\n",
+        )
+        return
+    }
+    let names = parameter_names(m, sum.generics)
+    let mut wrapped_tags = ir.empty_text()
+    let mut wrapped_slow = ir.empty_text()
+    let mut wrapped_arms = ir.empty_text()
+    let mut wrapped_count = 0u64
+    let mut wrapped_wire = false
+    let mut wrapped_any_tag = false
+    let mut plain_tags = ir.empty_text()
+    let mut plain_slow = ir.empty_text()
+    let mut plain_arms = ir.empty_text()
+    let mut plain_count = 0u64
+    let mut plain_wire = false
+    let mut plain_any_tag = false
+    for k in low(sum.variants) .. high(sum.variants) {
+        let v = m.variants[k]
+        let Some(parts) = parts_of(m, v.fields, false, names) else {
+            return
+        }
+        if v.removed != source.syntax.NO_TOKEN {
+            continue
+        }
+        let name = token_text(m, v.name)
+        let wire = if v.wire == source.syntax.NO_TOKEN {
+            ir.empty_text()
+        } else {
+            token_text(m, v.wire)
+        }
+        if list.is_empty(parts) {
+            let idx = ir.int_text(plain_count)
+            if !string.is_empty(wire) {
+                plain_wire = true
+            }
+            if let Some(tag) = key_tag7(name) {
+                plain_any_tag = true
+                ir.put_text5(
+                    mut plain_tags,
+                    "            ",
+                    ir.int_text(tag),
+                    "u64 => ",
+                    idx,
+                    "u64,\n",
+                )
+            }
+            let head = if plain_count == 0 {
+                "                if "
+            } else {
+                "                } else if "
+            }
+            ir.put_text(mut plain_slow, head)
+            put_direct_key_check(mut plain_slow, "d_ks", "d_ke", name, wire)
+            ir.put_text3(mut plain_slow, " {\n                    ", idx, "u64\n")
+            ir.put_text5(mut plain_arms, "            ", idx, "u64 => return Ok(", name, "),\n")
+            plain_count += 1
+            continue
+        }
+        let idx = ir.int_text(wrapped_count)
+        if !string.is_empty(wire) {
+            wrapped_wire = true
+        }
+        if let Some(tag) = key_tag7(name) {
+            wrapped_any_tag = true
+            ir.put_text5(
+                mut wrapped_tags,
+                "            ",
+                ir.int_text(tag),
+                "u64 => ",
+                idx,
+                "u64,\n",
+            )
+        }
+        let head = if wrapped_count == 0 {
+            "                if "
+        } else {
+            "                } else if "
+        }
+        ir.put_text(mut wrapped_slow, head)
+        put_direct_key_check(mut wrapped_slow, "d_ks", "d_ke", name, wire)
+        ir.put_text3(mut wrapped_slow, " {\n                    ", idx, "u64\n")
+        ir.put_text3(mut wrapped_arms, "            ", idx, "u64 => {\n")
+        let named = !string.is_empty(parts[0].label)
+        if named {
+            let has_fast = list.len(parts) <= 20
+            ir.put_text(
+                mut wrapped_arms,
+                "                let d_rd = std.json.direct_open(d_s, mut d_p, d_nd, b'{')?\n",
+            )
+            record_read_slots(mut wrapped_arms, parts, has_fast)
+            if has_fast {
+                record_read_fast(m, mut wrapped_arms, parts, "d_rd", name, true, sum.unit, 0, false)
+            }
+            record_read_loop(mut wrapped_arms, parts, "d_rd", "d_fk", true, has_fast)
+            ir.put_text(
+                mut wrapped_arms,
+                "                std.json.direct_close(d_s, mut d_p, b'}')?\n",
+            )
+            for i in 0u64 .. list.len(parts) {
+                let is = ir.int_text(i)
+                ir.put_text7(
+                    mut wrapped_arms,
+                    "                let d_v",
+                    is,
+                    ": ",
+                    parts[i].text,
+                    " = match take d_f",
+                    is,
+                    ir.cat3(
+                        " { Some(take d_x) => take d_x, None => std.json.missing_field::[",
+                        parts[i].text,
+                        "]()? }\n",
+                    ),
+                )
+            }
+            ir.put_text3(mut wrapped_arms, "                return Ok(", name, "(")
+            for i in 0u64 .. list.len(parts) {
+                if i > 0 {
+                    ir.put_text(mut wrapped_arms, ", ")
+                }
+                ir.put_text3(mut wrapped_arms, parts[i].label, ": take d_v", ir.int_text(i))
+            }
+            ir.put_text(mut wrapped_arms, "))\n            },\n")
+        } else if list.len(parts) == 1 {
+            ir.put_text3(
+                mut wrapped_arms,
+                "                let d_p0 = std.json.read::[",
+                parts[0].text,
+                "](d_s, mut d_p, d_m, d_nd)?\n",
+            )
+            ir.put_text3(
+                mut wrapped_arms,
+                "                std.json.direct_close(d_s, mut d_p, b'}')?\n                return Ok(",
+                name,
+                "(take d_p0))\n            },\n",
+            )
+        } else {
+            ir.put_text(
+                mut wrapped_arms,
+                "                let d_ad = std.json.direct_open(d_s, mut d_p, d_nd, b'[')?\n",
+            )
+            for i in 0u64 .. list.len(parts) {
+                if i > 0 {
+                    ir.put_text(
+                        mut wrapped_arms,
+                        "                std.json.direct_comma(d_s, mut d_p)?\n",
+                    )
+                }
+                ir.put_text5(
+                    mut wrapped_arms,
+                    "                let d_p",
+                    ir.int_text(i),
+                    " = std.json.read::[",
+                    parts[i].text,
+                    "](d_s, mut d_p, d_m, d_ad)?\n",
+                )
+            }
+            ir.put_text(
+                mut wrapped_arms,
+                "                std.json.direct_close(d_s, mut d_p, b']')?\n",
+            )
+            ir.put_text(
+                mut wrapped_arms,
+                "                std.json.direct_close(d_s, mut d_p, b'}')?\n",
+            )
+            ir.put_text3(mut wrapped_arms, "                return Ok(", name, "(")
+            for i in 0u64 .. list.len(parts) {
+                if i > 0 {
+                    ir.put_text(mut wrapped_arms, ", ")
+                }
+                ir.put_text2(mut wrapped_arms, "take d_p", ir.int_text(i))
+            }
+            ir.put_text(mut wrapped_arms, "))\n            },\n")
+        }
+        wrapped_count += 1
+    }
+    read_header(mut out, ir.cat2("of_", base), params, ty)
+    if sum.untagged != source.syntax.NO_TOKEN {
+        ir.put_text(mut out, "    if (d_m & 1u8) != 0 { return Error(()) }\n")
+    }
+    if wrapped_count > 0 || plain_count > 0 {
+        let nd_bind = if wrapped_count > 0 {
+            "d_nd"
+        } else {
+            "_d_nd"
+        }
+        let kt_bind = if wrapped_any_tag || plain_any_tag {
+            "d_kt"
+        } else {
+            "_d_kt"
+        }
+        ir.put_text5(
+            mut out,
+            "    let (d_w, ",
+            nd_bind,
+            ", d_ks, d_ke, ",
+            kt_bind,
+            ") = std.json.direct_sum_open(d_s, mut d_p, d_d)?\n",
+        )
+        if wrapped_count > 0 {
+            let wc = ir.cat2(ir.int_text(wrapped_count), "u64")
+            ir.put_text(mut out, "    if d_w {\n")
+            if wrapped_any_tag {
+                let guard = if wrapped_wire {
+                    "(d_m & 1u8) == 0"
+                } else {
+                    "(d_m & 5u8) != 5u8"
+                }
+                ir.put_text3(mut out, "        let d_wg = if ", guard, " { d_kt } else { 0u64 }\n")
+                ir.put_text3(
+                    mut out,
+                    "        let d_wa: u64 = match d_wg {\n",
+                    wrapped_tags,
+                    "            _ => if d_wg == 0u64 {\n",
+                )
+                ir.put_text6(
+                    mut out,
+                    wrapped_slow,
+                    "                } else {\n                    ",
+                    wc,
+                    "\n                }\n            } else {\n                ",
+                    wc,
+                    "\n            },\n        }\n",
+                )
+            } else {
+                ir.put_text5(
+                    mut out,
+                    "        let d_wa: u64 = \n",
+                    wrapped_slow,
+                    "                } else {\n                    ",
+                    wc,
+                    "\n                }\n",
+                )
+            }
+            ir.put_text3(
+                mut out,
+                "        match d_wa {\n",
+                wrapped_arms,
+                "            _ => {},\n        }\n",
+            )
+            if plain_count > 0 {
+                let pc = ir.cat2(ir.int_text(plain_count), "u64")
+                ir.put_text(mut out, "    } else {\n")
+                if plain_any_tag {
+                    let guard = if plain_wire {
+                        "(d_m & 1u8) == 0"
+                    } else {
+                        "(d_m & 5u8) != 5u8"
+                    }
+                    ir.put_text3(
+                        mut out,
+                        "        let d_pg = if ",
+                        guard,
+                        " { d_kt } else { 0u64 }\n",
+                    )
+                    ir.put_text3(
+                        mut out,
+                        "        let d_pa: u64 = match d_pg {\n",
+                        plain_tags,
+                        "            _ => if d_pg == 0u64 {\n",
+                    )
+                    ir.put_text6(
+                        mut out,
+                        plain_slow,
+                        "                } else {\n                    ",
+                        pc,
+                        "\n                }\n            } else {\n                ",
+                        pc,
+                        "\n            },\n        }\n",
+                    )
+                } else {
+                    ir.put_text5(
+                        mut out,
+                        "        let d_pa: u64 = \n",
+                        plain_slow,
+                        "                } else {\n                    ",
+                        pc,
+                        "\n                }\n",
+                    )
+                }
+                ir.put_text3(
+                    mut out,
+                    "        match d_pa {\n",
+                    plain_arms,
+                    "            _ => {},\n        }\n    }\n",
+                )
+            } else {
+                ir.put_text(mut out, "    }\n")
+            }
+        } else {
+            let pc = ir.cat2(ir.int_text(plain_count), "u64")
+            ir.put_text(mut out, "    if !d_w {\n")
+            if plain_any_tag {
+                let guard = if plain_wire {
+                    "(d_m & 1u8) == 0"
+                } else {
+                    "(d_m & 5u8) != 5u8"
+                }
+                ir.put_text3(mut out, "        let d_pg = if ", guard, " { d_kt } else { 0u64 }\n")
+                ir.put_text3(
+                    mut out,
+                    "        let d_pa: u64 = match d_pg {\n",
+                    plain_tags,
+                    "            _ => if d_pg == 0u64 {\n",
+                )
+                ir.put_text6(
+                    mut out,
+                    plain_slow,
+                    "                } else {\n                    ",
+                    pc,
+                    "\n                }\n            } else {\n                ",
+                    pc,
+                    "\n            },\n        }\n",
+                )
+            } else {
+                ir.put_text5(
+                    mut out,
+                    "        let d_pa: u64 = \n",
+                    plain_slow,
+                    "                } else {\n                    ",
+                    pc,
+                    "\n                }\n",
+                )
+            }
+            ir.put_text3(
+                mut out,
+                "        match d_pa {\n",
+                plain_arms,
+                "            _ => {},\n        }\n    }\n",
+            )
+        }
+    }
+    ir.put_text(mut out, "    Error(())\n}\n")
+}
+
+fn sum_output(m: source.syntax.Module, mut out: String, o: Output, s: u64) {
+    if o.mode == OUTPUT_JSON_FAST {
+        sum_json_fast(m, mut out, o, s)
+        return
+    }
+    if o.mode == OUTPUT_JSON_READ {
+        sum_json_read(m, mut out, s)
+        return
+    }
+    let sum = m.sums[s]
+    let phantom = phantom_parameters(m, GENERIC_SUM, s)
+    let base = token_text(m, sum.name)
+    let Some(
+        (params, ty),
+    ) = codec_parameters(m, sum.generics, own_spelling(m, sum.name, false), phantom) else {
         return
     }
     let names = parameter_names(m, sum.generics)
@@ -222,8 +1396,14 @@ fn sum_output(m: source.syntax.Module, mut out: String, o: Output, s: u64) {
 
 // The member of a record: left out, null, or its value.
 fn presence_output(mut out: String, o: Output, base: String, params: String, ty: String) {
-    ir.put_text7(mut out, "fn codec$", o.word, "_field_", base, params, "(d_x: ", ty)
-    ir.put_text4(mut out, ", d_n: String, d_e: String, d_r: bool", o.state, o.result, " {\n    match d_x {\n        Absent => {},\n        Null => {\n")
+    ir.put_text7(mut out, "fn codec$", o.prefix, "_field_", base, params, "(d_x: ", ty)
+    ir.put_text4(
+        mut out,
+        ", d_n: String, d_e: String, d_r: bool",
+        o.state,
+        o.result,
+        " {\n    match d_x {\n        Absent => {},\n        Null => {\n",
+    )
     output_step(mut out, o, "visit_field_value", "(), d_n, d_e, d_r")
     ir.put_text(mut out, "        },\n        Value(d_v) => {\n")
     output_step(mut out, o, "visit_field_value", "d_v, d_n, d_e, d_r")
@@ -245,6 +1425,59 @@ fn via_output(
         return
     }
     let Some(wire) = codec_spelling(m, v.wire, parameter_names(m, g)) else {
+        return
+    }
+    if o.mode == OUTPUT_JSON_FAST {
+        let value = ir.cat2(own_spelling(m, v.to, true), "(d_x)")
+        output_header(mut out, o, ir.cat2("of_", base), params, ty)
+        ir.put_text5(
+            mut out,
+            "    std.json.fast_put::[",
+            wire,
+            "](",
+            value,
+            ", mut d_out, d_m, d_d)\n}\n",
+        )
+        ir.put_text6(
+            mut out,
+            "fn codec$json_fast_field_",
+            base,
+            params,
+            "(d_x: ",
+            ty,
+            ", d_n: String, d_e: String, d_r: bool, mut d_out: Bytes, mut d_c: bool, d_m: u8, d_d: u64) -> Result[(), std.json.TypedWriteError] {\n",
+        )
+        ir.put_text5(
+            mut out,
+            "    std.json.fast_field::[",
+            wire,
+            "](",
+            value,
+            ", d_n, d_e, d_r, mut d_out, mut d_c, d_m, d_d)\n}\n",
+        )
+        return
+    }
+    if o.mode == OUTPUT_JSON_READ {
+        let from = own_spelling(m, v.from, true)
+        read_header(mut out, ir.cat2("of_", base), params, ty)
+        ir.put_text5(
+            mut out,
+            "    std.json.direct_via(std.json.read::[",
+            wire,
+            "](d_s, mut d_p, d_m, d_d)?, ",
+            from,
+            ")\n}\n",
+        )
+        ir.put_text7(
+            mut out,
+            "fn codec$json_read_missing_",
+            base,
+            params,
+            "() -> Result[",
+            ty,
+            ", ()] {\n    std.json.direct_via(std.json.missing_field::[",
+            ir.cat3(wire, "]()?, ", ir.cat2(from, ")\n}\n")),
+        )
         return
     }
     let value = ir.cat2(own_spelling(m, v.to, true), "(d_x)")
@@ -272,7 +1505,7 @@ fn field_output(
     wire: String,
     value: String,
 ) {
-    ir.put_text7(mut out, "fn codec$", o.word, "_", name, params, "(d_x: ", ty)
+    ir.put_text7(mut out, "fn codec$", o.prefix, "_", name, params, "(d_x: ", ty)
     ir.put_text4(mut out, ", d_n: String, d_e: String, d_r: bool", o.state, o.result, " {\n")
     output_step(mut out, o, ir.cat3("visit_field::[", wire, "]"), ir.cat2(value, ", d_n, d_e, d_r"))
     ir.put_text(mut out, o.done)
@@ -282,6 +1515,37 @@ fn field_output(
 // has the schema of Bytes.
 fn desc_output(o: Output) -> String {
     let mut out = ir.empty_text()
+    if o.mode == OUTPUT_JSON_FAST {
+        output_header(mut out, o, "part_desc", "[T: codec]", "Desc[T]")
+        ir.put_text(mut out, "    std.json.fast_put::[T](d_x.value, mut d_out, d_m, d_d)\n}\n")
+        ir.put_text(
+            mut out,
+            "fn codec$json_fast_part_field_desc[T: codec](d_x: Desc[T], d_n: String, d_e: String, d_r: bool, mut d_out: Bytes, mut d_c: bool, d_m: u8, d_d: u64) -> Result[(), std.json.TypedWriteError] {\n    std.json.fast_field::[T](d_x.value, d_n, d_e, d_r, mut d_out, mut d_c, d_m, d_d)\n}\n",
+        )
+        output_header(mut out, o, "part_desc_octets", ir.empty_text(), "List[Desc[u8]]")
+        ir.put_text(
+            mut out,
+            "    let mut d_b: Bytes = list.with_capacity(list.len(d_x))\n    for d_o in d_x { list.push(mut d_b, d_o.value) }\n    std.json.fast_put_bytes(d_b, mut d_out, d_m, d_d)\n}\n",
+        )
+        return in_std(out)
+    }
+    if o.mode == OUTPUT_JSON_READ {
+        read_header(mut out, "part_desc", "[T: codec]", "Desc[T]")
+        ir.put_text(
+            mut out,
+            "    Ok(Desc(value: std.json.read::[T](d_s, mut d_p, d_m, d_d)?))\n}\n",
+        )
+        ir.put_text(
+            mut out,
+            "fn codec$json_read_part_missing_desc[T: codec]() -> Result[Desc[T], ()] {\n    Ok(Desc(value: std.json.missing_field::[T]()?))\n}\n",
+        )
+        read_header(mut out, "part_desc_octets", ir.empty_text(), "List[Desc[u8]]")
+        ir.put_text(
+            mut out,
+            "    let d_b = std.json.direct_read_bytes(d_s, mut d_p, d_m, d_d)?\n    let mut d_out: List[Desc[u8]] = list.with_capacity(list.len(d_b))\n    for d_o in d_b { list.push(mut d_out, Desc(value: d_o)) }\n    Ok(take d_out)\n}\n",
+        )
+        return in_std(out)
+    }
     output_header(mut out, o, "part_desc", "[T: codec]", "Desc[T]")
     output_visit(mut out, o, "T", "d_x.value")
     ir.put_text(mut out, o.done)
@@ -296,6 +1560,22 @@ fn desc_output(o: Output) -> String {
     output_step(mut out, o, "visit_bytes", "d_b")
     ir.put_text(mut out, o.done)
     in_std(out)
+}
+
+fn fast_group_items(mut out: String, ty: String, value: String, n: u64) {
+    let ns = ir.cat2(ir.int_text(n), "u64")
+    ir.put_text(mut out, "    let d_nd = std.json.fast_open_group(mut d_out, d_d)?\n")
+    if n > 0 {
+        ir.put_text3(
+            mut out,
+            "    for d_i in 0u64 .. ",
+            ns,
+            " {\n        if d_i > 0 { list.push(mut d_out, b',') }\n",
+        )
+        fast_put_step(mut out, ty, ir.cat2(value, "[d_i]"), "d_nd")
+        ir.put_text(mut out, "    }\n")
+    }
+    ir.put_text(mut out, "    list.push(mut d_out, b']')\n    Ok(())\n}\n")
 }
 
 // The traversals of every tuple arity up to `most` and of the inline arrays of `m`.
@@ -322,30 +1602,160 @@ fn group_output(m: source.syntax.Module, o: Output, most: u64, max_bytes: u64) -
                 ")"
             },
         )
-        output_header(mut out, o, ir.cat2("part_tuple_of", ns), params, ty)
-        output_step(mut out, o, "visit_open_group", ir.empty_text())
-        for k in 0u64 .. n {
-            if k > 0 {
-                output_step(mut out, o, "visit_next", ir.empty_text())
+        if o.mode == OUTPUT_JSON_FAST {
+            output_header(mut out, o, ir.cat2("part_tuple_of", ns), params, ty)
+            ir.put_text(mut out, "    let d_nd = std.json.fast_open_group(mut d_out, d_d)?\n")
+            for k in 0u64 .. n {
+                if k > 0 {
+                    ir.put_text(mut out, "    list.push(mut d_out, b',')\n")
+                }
+                fast_put_step(
+                    mut out,
+                    ir.cat2("T", ir.int_text(k)),
+                    ir.cat2("d_x.", ir.int_text(k)),
+                    "d_nd",
+                )
             }
-            output_visit(mut out, o, ir.cat2("T", ir.int_text(k)), ir.cat2("d_x.", ir.int_text(k)))
+            ir.put_text(mut out, "    list.push(mut d_out, b']')\n    Ok(())\n}\n")
+        } else if o.mode == OUTPUT_JSON_READ {
+            read_header(mut out, ir.cat2("part_tuple_of", ns), params, ty)
+            ir.put_text(mut out, "    let d_nd = std.json.direct_open(d_s, mut d_p, d_d, b'[')?\n")
+            for k in 0u64 .. n {
+                if k > 0 {
+                    ir.put_text(mut out, "    std.json.direct_comma(d_s, mut d_p)?\n")
+                }
+                let ks = ir.int_text(k)
+                ir.put_text5(
+                    mut out,
+                    "    let d_x",
+                    ks,
+                    " = std.json.read::[T",
+                    ks,
+                    "](d_s, mut d_p, d_m, d_nd)?\n",
+                )
+            }
+            ir.put_text(mut out, "    std.json.direct_close(d_s, mut d_p, b']')?\n    Ok((")
+            for k in 0u64 .. n {
+                if k > 0 {
+                    ir.put_text(mut out, ", ")
+                }
+                ir.put_text2(mut out, "take d_x", ir.int_text(k))
+            }
+            ir.put_text(
+                mut out,
+                if n == 1 {
+                    ",))\n}\n"
+                } else {
+                    "))\n}\n"
+                },
+            )
+        } else {
+            output_header(mut out, o, ir.cat2("part_tuple_of", ns), params, ty)
+            output_step(mut out, o, "visit_open_group", ir.empty_text())
+            for k in 0u64 .. n {
+                if k > 0 {
+                    output_step(mut out, o, "visit_next", ir.empty_text())
+                }
+                output_visit(
+                    mut out,
+                    o,
+                    ir.cat2("T", ir.int_text(k)),
+                    ir.cat2("d_x.", ir.int_text(k)),
+                )
+            }
+            output_step(mut out, o, "visit_close_group", ir.cat2(ns, "u64"))
+            ir.put_text(mut out, o.done)
         }
-        output_step(mut out, o, "visit_close_group", ir.cat2(ns, "u64"))
-        ir.put_text(mut out, o.done)
     }
-    for (n, _) in inline_sizes(m, true) {
+    for (n, owning) in inline_sizes(m, true) {
         if string.byte_len(out) >= max_bytes {
             break
         }
         let ns = ir.int_text(n)
-        output_header(
-            mut out,
-            o,
-            ir.cat2("part_items_", ns),
-            "[T: codec]",
-            ir.cat3("Inline[T, ", ns, "]"),
-        )
-        output_items(mut out, o, "T", "d_x", n)
+        if o.mode == OUTPUT_JSON_FAST {
+            output_header(
+                mut out,
+                o,
+                ir.cat2("part_items_", ns),
+                "[T: codec]",
+                ir.cat3("Inline[T, ", ns, "]"),
+            )
+            fast_group_items(mut out, "T", "d_x", n)
+        } else if o.mode == OUTPUT_JSON_READ {
+            let bound = if owning {
+                "[T: codec]"
+            } else {
+                "[T: codec + plain]"
+            }
+            read_header(mut out, ir.cat2("part_items_", ns), bound, ir.cat3("Inline[T, ", ns, "]"))
+            if n == 0 {
+                ir.put_text(
+                    mut out,
+                    "    let _ = std.json.direct_open(d_s, mut d_p, d_d, b'[')?\n    std.json.direct_close(d_s, mut d_p, b']')?\n    let d_a: Inline[T, 0] = []\n    Ok(take d_a)\n}\n",
+                )
+            } else if !owning {
+                ir.put_text5(
+                    mut out,
+                    "    let d_nd = std.json.direct_open(d_s, mut d_p, d_d, b'[')?\n    let mut d_a: Inline[T, ",
+                    ns,
+                    "] = [std.json.read::[T](d_s, mut d_p, d_m, d_nd)?; ",
+                    ns,
+                    "]\n",
+                )
+                if n > 1 {
+                    ir.put_text3(
+                        mut out,
+                        "    for d_i in 1u64 .. ",
+                        ns,
+                        "u64 {\n        std.json.direct_comma(d_s, mut d_p)?\n        d_a[d_i] = std.json.read::[T](d_s, mut d_p, d_m, d_nd)?\n    }\n",
+                    )
+                }
+                ir.put_text(
+                    mut out,
+                    "    std.json.direct_close(d_s, mut d_p, b']')?\n    Ok(d_a)\n}\n",
+                )
+            } else if n <= 64 {
+                ir.put_text(
+                    mut out,
+                    "    let d_nd = std.json.direct_open(d_s, mut d_p, d_d, b'[')?\n",
+                )
+                for k in 0u64 .. n {
+                    if k > 0 {
+                        ir.put_text(mut out, "    std.json.direct_comma(d_s, mut d_p)?\n")
+                    }
+                    ir.put_text3(
+                        mut out,
+                        "    let d_e",
+                        ir.int_text(k),
+                        " = std.json.read::[T](d_s, mut d_p, d_m, d_nd)?\n",
+                    )
+                }
+                ir.put_text3(
+                    mut out,
+                    "    std.json.direct_close(d_s, mut d_p, b']')?\n    let d_a: Inline[T, ",
+                    ns,
+                    "] = [",
+                )
+                for k in 0u64 .. n {
+                    if k > 0 {
+                        ir.put_text(mut out, ", ")
+                    }
+                    ir.put_text2(mut out, "take d_e", ir.int_text(k))
+                }
+                ir.put_text(mut out, "]\n    Ok(take d_a)\n}\n")
+            } else {
+                ir.put_text(mut out, "    Error(())\n}\n")
+            }
+        } else {
+            output_header(
+                mut out,
+                o,
+                ir.cat2("part_items_", ns),
+                "[T: codec]",
+                ir.cat3("Inline[T, ", ns, "]"),
+            )
+            output_items(mut out, o, "T", "d_x", n)
+        }
     }
     let mut seen: Map[String, bool] = map.new()
     for ty in vector_types(m) {
@@ -369,24 +1779,76 @@ fn group_output(m: source.syntax.Module, o: Output, most: u64, max_bytes: u64) -
         }
         mark_name(mut seen, ir.dup(k))
         let ns = ir.int_text(n)
-        output_header(
-            mut out,
-            o,
-            ir.cat2("part_", k),
-            ir.empty_text(),
-            ir.cat5("Simd[", e, ", ", ns, "]"),
-        )
-        ir.put_text7(
-            mut out,
-            "    let mut d_a: Inline[",
-            e,
-            ", ",
-            ns,
-            ir.cat3("] = [", scalar_zero(e), "; "),
-            ns,
-            "]\n    inline.set_lanes(mut d_a, 0, d_x)\n",
-        )
-        output_items(mut out, o, e, "d_a", n)
+        if o.mode == OUTPUT_JSON_FAST {
+            output_header(
+                mut out,
+                o,
+                ir.cat2("part_", k),
+                ir.empty_text(),
+                ir.cat5("Simd[", e, ", ", ns, "]"),
+            )
+            ir.put_text7(
+                mut out,
+                "    let mut d_a: Inline[",
+                e,
+                ", ",
+                ns,
+                ir.cat3("] = [", scalar_zero(e), "; "),
+                ns,
+                "]\n    inline.set_lanes(mut d_a, 0, d_x)\n",
+            )
+            fast_group_items(mut out, e, "d_a", n)
+        } else if o.mode == OUTPUT_JSON_READ {
+            read_header(
+                mut out,
+                ir.cat2("part_", k),
+                ir.empty_text(),
+                ir.cat5("Simd[", e, ", ", ns, "]"),
+            )
+            ir.put_text7(
+                mut out,
+                "    let d_nd = std.json.direct_open(d_s, mut d_p, d_d, b'[')?\n    let mut d_a: Inline[",
+                e,
+                ", ",
+                ns,
+                ir.cat3("] = [std.json.read::[", e, "](d_s, mut d_p, d_m, d_nd)?; "),
+                ns,
+                "]\n",
+            )
+            if n > 1 {
+                ir.put_text5(
+                    mut out,
+                    "    for d_i in 1u64 .. ",
+                    ns,
+                    "u64 {\n        std.json.direct_comma(d_s, mut d_p)?\n        d_a[d_i] = std.json.read::[",
+                    e,
+                    "](d_s, mut d_p, d_m, d_nd)?\n    }\n",
+                )
+            }
+            ir.put_text(
+                mut out,
+                "    std.json.direct_close(d_s, mut d_p, b']')?\n    Ok(simd.from(d_a))\n}\n",
+            )
+        } else {
+            output_header(
+                mut out,
+                o,
+                ir.cat2("part_", k),
+                ir.empty_text(),
+                ir.cat5("Simd[", e, ", ", ns, "]"),
+            )
+            ir.put_text7(
+                mut out,
+                "    let mut d_a: Inline[",
+                e,
+                ", ",
+                ns,
+                ir.cat3("] = [", scalar_zero(e), "; "),
+                ns,
+                "]\n    inline.set_lanes(mut d_a, 0, d_x)\n",
+            )
+            output_items(mut out, o, e, "d_a", n)
+        }
     }
     out
 }
@@ -405,43 +1867,71 @@ fn output_items(mut out: String, o: Output, ty: String, value: String, n: u64) {
     ir.put_text(mut out, o.done)
 }
 
-// The output whose `visit` or `visit_field` function `f` is, and whether it is the latter.
-fn output_visitor(m: source.syntax.Module, f: source.syntax.Function) -> Option[(String, bool)] {
-    let field = spelled(m, f.name, "visit_field")
-    if !field && !spelled(m, f.name, "visit") {
-        return None
-    }
+// The output whose derived visitor function `f` is, its derived prefix, and its kind.
+fn output_visitor(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+) -> Option[(String, String, u8)] {
     let u = view m.units[int.widen(f.unit)]
     if std_module(u.package, u.module, "json") {
-        return Some(("json", field))
+        if spelled(m, f.name, "visit") {
+            return Some(("json", "json", KIND_VISIT))
+        }
+        if spelled(m, f.name, "visit_field") {
+            return Some(("json", "json", KIND_VISIT_FIELD))
+        }
+        if spelled(m, f.name, "fast_put") {
+            return Some(("json", "json_fast", KIND_FAST_PUT))
+        }
+        if spelled(m, f.name, "fast_field") {
+            return Some(("json", "json_fast", KIND_FAST_FIELD))
+        }
+        if spelled(m, f.name, "read") {
+            return Some(("json", "json_read", KIND_READ))
+        }
+        if spelled(m, f.name, "missing_field") {
+            return Some(("json", "json_read", KIND_MISSING))
+        }
+        return None
     }
-    if !field && std_module(u.package, u.module, "show") {
-        return Some(("show", false))
+    if spelled(m, f.name, "visit") && std_module(u.package, u.module, "show") {
+        return Some(("show", "show", KIND_VISIT))
     }
     None
 }
 
-// SEM-10 resolves an output's visit[T] to the traversal of T, as it does of[T].
+// SEM-10 resolves an output's visit[T], fast_put[T], read[T] and companion helpers by type.
 fn visit_instance(
     m: source.syntax.Module,
     mut c: Ctx,
     f: source.syntax.Function,
     word: String,
-    field: bool,
+    prefix: String,
+    kind: u8,
     ty: u32,
     n: u32,
 ) -> Result[u32, Refusal] {
-    // A declared name follows `of_` or `field_`, so none can spell a part's.
+    let field = kind == KIND_VISIT_FIELD || kind == KIND_FAST_FIELD
+    let missing = kind == KIND_MISSING
     let declared = ir.cat3(
         "codec$",
-        word,
-        if field {
+        prefix,
+        if missing {
+            "_missing_"
+        } else if field {
             "_field_"
         } else {
             "_of_"
         },
     )
-    let part = ir.cat3("codec$", word, "_part_")
+    let part = ir.cat3("codec$", prefix, "_part_")
+    let stem = if kind == KIND_FAST_PUT {
+        "fast_put_"
+    } else if kind == KIND_READ {
+        "direct_read_"
+    } else {
+        "visit_"
+    }
     let mut unit = f.unit
     let mut args: List[u32] = ir.empty_list()
     let mut own = false
@@ -452,9 +1942,11 @@ fn visit_instance(
         types.RecordOf(r) => {
             let rec = m.records[int.widen(r)]
             apart = desc_record(m, c, r)
-            if apart || !field || rec.via != None {
+            if apart || (!field && !missing) || rec.via != None {
                 name = if !apart {
                     ir.cat2(declared, token_text(m, rec.name))
+                } else if missing {
+                    ir.cat2(part, "missing_desc")
                 } else if field {
                     ir.cat2(part, "field_desc")
                 } else {
@@ -467,7 +1959,9 @@ fn visit_instance(
         }
         types.SumOf(s) => {
             let sum = m.sums[int.widen(s)]
-            if !field || sum.via != None || word == "json" && presence_sum(m, s) {
+            if (!field && !missing)
+                || sum.via != None
+                || ((field || missing) && word == "json" && presence_sum(m, s)) {
                 name = ir.cat2(declared, token_text(m, sum.name))
                 unit = sum.unit
                 args = codec_arguments(c, GENERIC_SUM, s)
@@ -476,40 +1970,56 @@ fn visit_instance(
         }
         types.OptionOf(e) if field => {
             args = [e]
-            name = "visit_field_option"
+            name = if kind == KIND_FAST_FIELD {
+                "fast_field_option"
+            } else {
+                "visit_field_option"
+            }
+        }
+        types.OptionOf(e) if missing => {
+            args = [e]
+            name = "missing_field_option"
         }
         _ => {}
     }
+    if string.is_empty(name) && missing {
+        args = [ty]
+        name = "missing_field_required"
+    }
     if string.is_empty(name) && field {
         args = [ty]
-        name = "visit_field_value"
+        name = if kind == KIND_FAST_FIELD {
+            "fast_field_value"
+        } else {
+            "visit_field_value"
+        }
     }
     if string.is_empty(name) {
         name = match c.tys[int.widen(ty)] {
-            types.ListOf(e) if e == types.U8 => "visit_bytes",
+            types.ListOf(e) if e == types.U8 => ir.cat2(stem, "bytes"),
             types.ListOf(e) if desc_of(m, c, e) == Some(types.U8) => {
                 own = true
                 apart = true
                 ir.cat2(part, "desc_octets")
             }
             types.ListOf(e) => {
-                args = [e];
-                "visit_list"
+                args = [e]
+                ir.cat2(stem, "list")
             }
             types.OptionOf(e) => {
-                args = [e];
-                "visit_option"
+                args = [e]
+                ir.cat2(stem, "option")
             }
             types.ResultOf(ok: a, err: b) => {
-                args = [a, b];
-                "visit_result"
+                args = [a, b]
+                ir.cat2(stem, "result")
             }
             types.MapOf(k: a, v: b) => {
                 args = [a, b]
                 if a == types.STRING || desc_of(m, c, a) == Some(types.STRING) {
-                    "visit_text_map"
+                    ir.cat2(stem, "text_map")
                 } else {
-                    "visit_map"
+                    ir.cat2(stem, "map")
                 }
             }
             types.TupleOf(..) => {
@@ -529,10 +2039,10 @@ fn visit_instance(
                 apart = true
                 ir.cat5(part, "simd_", types.type_text(m, c.tys, e), "_", ir.int_text(k))
             }
-            _ if ty == types.CAPACITY => "visit_capacity",
-            _ if ty == types.UNIT => "visit_unit",
-            _ if ty == types.NEVER => "visit_never",
-            _ => ir.cat2("visit_", types.type_text(m, c.tys, ty)),
+            _ if ty == types.CAPACITY => ir.cat2(stem, "capacity"),
+            _ if ty == types.UNIT => ir.cat2(stem, "unit"),
+            _ if ty == types.NEVER => ir.cat2(stem, "never"),
+            _ => ir.cat2(stem, types.type_text(m, c.tys, ty)),
         }
     }
     let start = m.units[int.widen(c.program_units)].start
@@ -545,7 +2055,9 @@ fn visit_instance(
                 continue
             }
             let def = m.functions[int.widen(row.row)]
-            let generated = int.widen::[u32, u64](source.lex.span_of(source.syntax.token(m, def.name)).start)
+            let generated = int.widen::[u32, u64](
+                source.lex.span_of(source.syntax.token(m, def.name)).start,
+            )
                 >= start
             if generated != own || int.widen(def.generics.len) != list.len(args) {
                 continue

@@ -3,6 +3,8 @@
 pub opaque type Format[T]: shareable + send {
     binary: codec.Codec[T],
     naming: Naming,
+    direct: bool,
+    read_direct: StaticFn[fn(String, mut u64, u8, u64) -> Result[T, ()]],
     plan: Arc[JsonPlan],
     slots: Arc[Result[List[u64], DecodeBudgetError]],
     dispatch: Arc[DispatchPlan]
@@ -141,11 +143,17 @@ fn prepare[T: codec](profile: Profile, naming: Naming) -> Result[Format[T], Type
     let binary: codec.Codec[T] = codec.of()
     let description = codec.describe(binary) ?=> CodecFormat
     let plan = json_schema.prepare_with(take description, profile, naming)?
+    let direct = without_via(plan)
     let slots = json.budget.prepare(plan)
     let dispatch = prepare_dispatch(plan)
+    let read_direct: StaticFn[
+        fn(String, mut u64, u8, u64) -> Result[T, ()],
+    ] = code.describe(read_root)
     Ok(Format(
         binary,
         naming,
+        direct,
+        read_direct,
         plan: arc.new(take plan),
         slots: arc.new(take slots),
         dispatch: arc.new(take dispatch),
@@ -435,7 +443,7 @@ pkg fn untagged_child(
     }
 }
 
-type ReadMode: key = DecodeInput | DiagnoseInput | EncodeWire
+type ReadMode: key = DiagnoseInput | EncodeWire
 
 type ReadTyped {
     pos: u64,
@@ -485,22 +493,14 @@ pub fn decode_typed[T](
 /// Decodes one JSON value from a borrowed String under the same byte bound.
 /// Fails and returns `Error(Capacity(_))` as `decode_typed` does.
 pub fn from_string[T](format: Format[T], input: String, byte_limit: u64) -> Result[T, TypedError] {
-    if without_via(format.plan) {
-        let len = string.byte_len(input)
-        let cap = byte_limit >> 2
-        let want = (len >> 1) + 64
-        let reserve = if len < 64 || cap < 64 {
-            0
-        } else if want < cap {
-            want
-        } else {
-            cap
-        }
+    if format.direct {
         let fast = bound bytes byte_limit {
-            decode_profile(format, input, DecodeInput, reserve)
+            decode_direct(format, input)
         }
-        if let Ok(Ok(take value)) = take fast {
-            return Ok(take value)
+        match take fast {
+            Ok(Ok(take value)) => return Ok(take value),
+            Error(c) => return Error(Capacity(c)),
+            Ok(Error(())) => {},
         }
     }
     let decoded = (
@@ -633,31 +633,20 @@ fn render_pointer(s: String, declarations: List[String], tokens: List[PointerTok
 }
 
 fn declared_path(mut d: ReadTyped, name: String) {
-    if d.mode == DecodeInput {
-        return
-    }
     let slot = list.len(d.declarations)
     list.push(mut d.declarations, string.from(name))
     list.push(mut d.path, Declared(slot))
 }
 
-// DecodeInput is speculative. DiagnoseInput replays any failure with locations.
 fn push_path(mut d: ReadTyped, token: PointerToken) {
-    if d.mode != DecodeInput {
-        list.push(mut d.path, token)
-    }
+    list.push(mut d.path, token)
 }
 
 fn truncate_path(mut d: ReadTyped, len: u64) {
-    if d.mode != DecodeInput {
-        list.truncate(mut d.path, len)
-    }
+    list.truncate(mut d.path, len)
 }
 
 fn source_mark(mut d: ReadTyped, pos: u64, key: bool) {
-    if d.mode == DecodeInput {
-        return
-    }
     let path_start = list.len(d.mark_tokens)
     list.append(mut d.mark_tokens, d.path)
     list.push(
@@ -1041,9 +1030,7 @@ fn read_string_map(
             let mut input = text_input(s)
             let name = typed_string(mut input, true, mut d)?
             push_path(mut d, InputMember(pos))
-            if d.mode != DecodeInput {
-                remember_member(s, mut seen, string.from(name), pos, d)?
-            }
+            remember_member(s, mut seen, string.from(name), pos, d)?
             codec.put_string(mut out, name) ?=> |_| LengthOverflow
             read_shape(plan, dispatch, value, s, depth + 1, mut d, mut out)?
             truncate_path(mut d, path)
