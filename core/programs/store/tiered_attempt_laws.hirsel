@@ -1132,3 +1132,245 @@ fn test_fetch_many_resident_hoisted_equivalence(
     drop(take shared)
     close(take other_db)
 }
+
+fn l70_cache_frame_with_byte(stamp: u64, fill: u8, checksum: u64) -> Arc[format.TieredFrame] {
+    let target: format.TieredTarget = TieredBlob(page_layout.BlobRef(
+        stamp: stamp,
+        len: 1025,
+        wire: 1025,
+        checksum: checksum,
+        pack: 7,
+        offset: 72 + 2048 * stamp,
+        body: 0,
+    ))
+    let mut bytes_value: Bytes = list.with_capacity(1025)
+    list.fill(mut bytes_value, 1025, fill)
+    arc
+        .new(format.TieredFrame(
+        identity: format.tiered_frame_id(target),
+        payload: TieredValue(arc.new(take bytes_value)),
+    ))
+}
+
+fn l70_checkpoint_cache_with(
+    store_id: StoreId,
+    index: page_layout.CheckpointRoot,
+    entries: List[(pager.TieredCacheKey, Arc[format.TieredFrame])],
+) -> Arc[pages.CheckpointReadCache] {
+    let mut cache = pages.empty_checkpoint_read_cache()
+    cache.store = store_id
+    cache.index = index
+    for (key, frame) in entries {
+        map.insert(mut cache.decoded, key, arc.share(frame))
+    }
+    arc.new(take cache)
+}
+
+@test
+fn checkpoint_retained_base_local_overrides_base_and_touch_before_fault() -> Result[(), Error] {
+    let store_id = StoreId(hi: 1, lo: 2)
+    let index = page_layout.CheckpointRoot(
+        pack: 5,
+        node: page_layout.CheckpointExtent(offset: 64, width: 128, digest: [3u8; 32]),
+    )
+    let key1 = (7u64, 72u64 + 2048u64 * 1u64)
+    let key2 = (7u64, 72u64 + 2048u64 * 2u64)
+    let base_f1 = l70_cache_frame_with_byte(1, 0x11u8, 101u64)
+    let base_f2 = l70_cache_frame_with_byte(2, 0x22u8, 202u64)
+    let local_f1 = l70_cache_frame_with_byte(1, 0x99u8, 101u64)
+    let cache = l70_checkpoint_cache_with(
+        store_id,
+        index,
+        [(key1, arc.share(base_f1)), (key2, arc.share(base_f2))],
+    )
+    let root = pager.TieredPinRoot(
+        domain: MemoryOpen,
+        branch: 0,
+        generation: 5,
+        root_stamp: 1,
+        tails: list.new(),
+    )
+    let mut pins = pager.empty_tiered_pins(root, 4096)
+    map.insert(mut pins.frames, key1, arc.share(local_f1))
+    pager.checkpoint_retain_lent(mut pins, Some(arc.share(cache)))
+
+    // 1. Local overrides base for key1; base resolves key2; absent key3 misses.
+    let attempt = pager.tiered_attempt(4096, 0)
+    let vis = pager.tiered_pins_visible(pins)
+    let Some(got1) = pager.tiered_resolve_cold_visible(attempt, vis, l70_cache_target(1))? else {
+        fail("retained base: local override key1 missed")
+    }
+    let TieredValue(v1) = view got1.payload else {
+        fail("retained base: expected BLOB value for key1")
+    }
+    if v1[0u64] != 0x99u8 {
+        fail("retained base: expected local frame 0x99 to shadow base 0x11")
+    }
+    let target2: format.TieredTarget = TieredBlob(page_layout.BlobRef(
+        stamp: 2,
+        len: 1025,
+        wire: 1025,
+        checksum: 202u64,
+        pack: 7,
+        offset: 72 + 2048 * 2,
+        body: 0,
+    ))
+    let Some(got2) = pager.tiered_resolve_cold_visible(attempt, vis, target2)? else {
+        fail("retained base: fallback base key2 missed")
+    }
+    let TieredValue(v2) = view got2.payload else {
+        fail("retained base: expected BLOB value for key2")
+    }
+    if v2[0u64] != 0x22u8 {
+        fail("retained base: expected base frame 0x22 for key2")
+    }
+    if let Some(_) = pager.tiered_resolve_cold_visible(attempt, vis, l70_cache_target(3))? {
+        fail("retained base: absent key3 unexpectedly hit")
+    }
+    let done = pager.tiered_finish(take attempt)
+    let Some(AttemptMiss(TieredBlob(demanded))) = done.stopped else {
+        fail("retained base: absent key3 did not latch AttemptMiss")
+    }
+    if demanded.stamp != 3 {
+        fail("retained base: wrong missed stamp")
+    }
+
+    // 2. Touch before fault when frame comes from base: mismatched checksum under tight partition
+    //    must refuse via AttemptPinLimit before raising Corrupt.
+    let bad_target2: format.TieredTarget = TieredBlob(page_layout.BlobRef(
+        stamp: 2,
+        len: 1025,
+        wire: 1025,
+        checksum: 999u64,
+        pack: 7,
+        offset: 72 + 2048 * 2,
+        body: 0,
+    ))
+    let tight = pager.tiered_attempt(100, 0)
+    if let Some(_) = pager.tiered_resolve_cold_visible(tight, vis, bad_target2)? {
+        fail("retained base: tight partition must not return a frame")
+    }
+    let tight_done = pager.tiered_finish(take tight)
+    let Some(AttemptPinLimit(_)) = tight_done.stopped else {
+        fail("retained base: pin-limit refusal must precede Corrupt on base hit")
+    }
+    let roomy = pager.tiered_attempt(4096, 0)
+    match pager.tiered_resolve_cold_visible(roomy, vis, bad_target2) {
+        Error(Corrupt(_)) => (),
+        _ => fail("retained base: mismatched edge on base hit must raise Corrupt when admitted"),
+    }
+    let _ = pager.tiered_finish(take roomy)
+    Ok(())
+}
+
+@test
+fn checkpoint_retained_base_install_identity_root_change_and_stability() -> Result[(), Error] {
+    let store_id = StoreId(hi: 9, lo: 10)
+    let index = page_layout.CheckpointRoot(
+        pack: 7,
+        node: page_layout.CheckpointExtent(offset: 64, width: 128, digest: [5u8; 32]),
+    )
+    let key1 = (7u64, 72u64 + 2048u64 * 1u64)
+    let key2 = (7u64, 72u64 + 2048u64 * 2u64)
+    let f1 = l70_cache_frame_with_byte(1, 0x11u8, 101u64)
+    let f1_bad = l70_cache_frame_with_byte(1, 0x11u8, 777u64)
+    let f2 = l70_cache_frame_with_byte(2, 0x22u8, 101u64)
+    let cache1 = l70_checkpoint_cache_with(store_id, index, [(key1, arc.share(f1))])
+    let cache2 = l70_checkpoint_cache_with(
+        store_id,
+        index,
+        [(key1, arc.share(f1)), (key2, arc.share(f2))],
+    )
+    let slot = latest.new(arc.share(cache1))
+    let root = pager.TieredPinRoot(
+        domain: MemoryOpen,
+        branch: 0,
+        generation: 7,
+        root_stamp: 1,
+        tails: list.new(),
+    )
+    let empty_page = page_layout.empty(0u8, 1u64, CollectionMap)
+    let primary = pages.PageTree(
+        checkpoint: Some(arc
+            .new(pages.DirectoryTree(
+            store: store_id,
+            index: index,
+            next_stamp: 1,
+            root: page_layout.PagePtr(pack: 0, offset: 0, len: 0, wire: 0, checksum: 0, stamp: 0),
+            cache: None,
+            lease: None,
+        ))),
+        root: arc.share(empty_page),
+        inline: 1024,
+        empty_collection: None,
+        replay: None,
+        paging: None,
+    )
+    let mut pins = pager.empty_tiered_pins(root, 4096)
+
+    // First miss retains cache1 without copying decoded into pins.frames.
+    let lent1 = lent_frames(Some(latest.handle(slot)), primary, pins)
+    if option.is_none(lent1) {
+        fail("retained base: expected matching cache1 on initial look")
+    }
+    pager.checkpoint_retain_lent(mut pins, take lent1)
+    if map.len(pins.frames) != 0
+        || !pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key1) {
+        fail("retained base: retain must not copy decoded into local frames")
+    }
+
+    // Mid-retry publication stability: publishing cache2 does not swap base.
+    latest.publish(slot, arc.share(cache2))
+    if option.is_some(lent_frames(Some(latest.handle(slot)), primary, pins)) {
+        fail("retained base: lent_frames must return None while base is retained")
+    }
+    pager.checkpoint_retain_lent(mut pins, Some(arc.share(cache2)))
+    if pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key2) {
+        fail("retained base: mid-retry publication leaked key2 into retained base")
+    }
+
+    // Install identity checks against retained base: matching skips duplicate insert;
+    // mismatched raises Corrupt (Checksum).
+    if !pager.checkpoint_install_pin(mut pins, root, arc.share(f1))? {
+        fail("retained base: matching install must succeed")
+    }
+    if map.len(pins.frames) != 0 {
+        fail("retained base: matching install against base duplicated frame into local map")
+    }
+    match pager.checkpoint_install_pin(mut pins, root, arc.share(f1_bad)) {
+        Error(Corrupt(_)) => (),
+        _ => fail("retained base: checkpoint_install_pin missed identity conflict against base"),
+    }
+    match pager.tiered_install_pin(mut pins, root, map.new(), arc.share(f1_bad)) {
+        Error(Corrupt(_)) => (),
+        _ => fail("retained base: tiered_install_pin missed identity conflict against base"),
+    }
+
+    // Root change drops retained base.
+    let other_root = pager.TieredPinRoot(
+        domain: MemoryOpen,
+        branch: 0,
+        generation: 8,
+        root_stamp: 2,
+        tails: list.new(),
+    )
+    pager.tiered_reset_pins(mut pins, other_root)
+    if pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key1) {
+        fail("retained base: tiered_reset_pins did not drop retained base on root change")
+    }
+
+    // Hydration / checkpoint_sync_base drops retained base even when root_stamp is unchanged.
+    pager.checkpoint_retain_lent(mut pins, Some(arc.share(cache1)))
+    let resident = pages.resident_page_tree(primary, arc.share(empty_page))
+    pager.checkpoint_sync_base(mut pins, resident)
+    if pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key1) {
+        fail("retained base: checkpoint_sync_base did not drop base after hydration")
+    }
+
+    // Retirement: retired cache never matches lent_frames.
+    latest.publish(slot, arc.new(pages.retired_checkpoint_read_cache()))
+    if option.is_some(lent_frames(Some(latest.handle(slot)), primary, pins)) {
+        fail("retained base: retired cache must not be lent")
+    }
+    Ok(())
+}

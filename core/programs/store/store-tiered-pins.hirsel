@@ -20,6 +20,10 @@ pkg type TieredTailRoot: key + shareable + send {
 pkg type TieredPins: shareable + send {
     root: TieredPinRoot,
     frames: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    // Immutable checkpoint cache snapshot retained on a cold look's first miss
+    // so retries resolve local `frames` first and fall back here without
+    // copying `decoded` or swapping in a later publication mid-retry.
+    checkpoint_base: Option[Arc[pages.CheckpointReadCache]],
     // The pins in eviction order from `head` on, oldest first: first the
     // `carried` frames a Reader's earlier reads left in its map (§13.3 "The
     // Reader's pin map"), then the read's own. Slots before `head` are spent.
@@ -53,10 +57,57 @@ pkg fn tiered_window(pins: TieredPins) -> u64 {
     window
 }
 
+// Visible decoded frames for an attempt: local pins checked first, with an
+// optional immutable checkpoint cache base consulted on local miss.
+pkg scoped type TieredVisible {
+    local: View[Map[TieredCacheKey, Arc[format.TieredFrame]]],
+    base: Option[View[Map[TieredCacheKey, Arc[format.TieredFrame]]]],
+}
+
+pkg fn tiered_visible_single(
+    pins: Map[TieredCacheKey, Arc[format.TieredFrame]],
+) -> TieredVisible in pins {
+    TieredVisible(local: view pins, base: None)
+}
+
+pkg fn tiered_pins_visible(pins: TieredPins) -> TieredVisible in pins {
+    TieredVisible(
+        local: view pins.frames,
+        base: match view pins.checkpoint_base {
+            Some(cache) => Some(view cache.decoded),
+            None => None,
+        },
+    )
+}
+
+pkg fn tiered_visible_get(
+    visible: TieredVisible,
+    key: TieredCacheKey,
+) -> Option[View[Arc[format.TieredFrame]]] in visible {
+    if let Some(frame) = map.get(visible.local, key) {
+        return Some(frame)
+    }
+    if let Some(base) = visible.base {
+        return map.get(base, key)
+    }
+    None
+}
+
+pkg fn tiered_visible_contains(visible: TieredVisible, key: TieredCacheKey) -> bool {
+    if map.contains(visible.local, key) {
+        return true
+    }
+    if let Some(base) = visible.base {
+        return map.contains(base, key)
+    }
+    false
+}
+
 pkg fn empty_tiered_pins(root: TieredPinRoot, partition: u64) -> TieredPins {
     TieredPins(
         root: clone(root),
         frames: map.new(),
+        checkpoint_base: None,
         ordered: list.new(),
         head: 0,
         retained: 0,
@@ -91,6 +142,7 @@ pkg fn tiered_carry_pins(
         list.drop_prefix(mut carried.ordered, carried.head)
         carried.head = 0
     }
+    carried.checkpoint_base = None
     carried.carried = list.len(carried.ordered) - carried.head
     carried.demands = demands
     carried.faults = 0
@@ -219,6 +271,18 @@ fn tiered_install_protected(
         }
         return Ok(true)
     }
+    if let Some(base) = view pins.checkpoint_base {
+        if let Some(previous) = map.get(base.decoded, target_key) {
+            if previous.identity != frame.identity {
+                return Error(format.disk_fault(
+                    manifest.paged_pack_path(target_key.0)?,
+                    target_key.1,
+                    Checksum,
+                ))
+            }
+            return Ok(true)
+        }
+    }
     let charge = tiered_frame_charge(frame)
     if charge > pins.partition {
         return Ok(false)
@@ -256,9 +320,56 @@ pkg fn checkpoint_install_pin(
         }
         return Ok(true)
     }
+    if let Some(base) = view pins.checkpoint_base {
+        if let Some(previous) = map.get(base.decoded, target_key) {
+            if previous.identity != frame.identity {
+                return Error(format.disk_fault(
+                    manifest.paged_pack_path(target_key.0)?,
+                    target_key.1,
+                    Checksum,
+                ))
+            }
+            return Ok(true)
+        }
+    }
     types.capacity(map.try_reserve(mut pins.frames, 1))?
     map.insert(mut pins.frames, target_key, arc.share(frame))
     Ok(true)
+}
+
+// Retains the matching checkpoint cache snapshot on the first miss so retries
+// resolve local pins first and fall back to that immutable base without
+// copying `decoded` or swapping in a later publication mid-retry.
+pkg fn checkpoint_retain_lent(
+    mut pins: TieredPins,
+    take lent: Option[Arc[pages.CheckpointReadCache]],
+) {
+    if option.is_none(pins.checkpoint_base) {
+        if let Some(take cache) = take lent {
+            if map.len(cache.decoded) != 0 {
+                pins.checkpoint_base = Some(take cache)
+            }
+        }
+    }
+}
+
+pkg fn checkpoint_clear_base(mut pins: TieredPins) {
+    pins.checkpoint_base = None
+}
+
+pkg fn checkpoint_sync_base(mut pins: TieredPins, primary: pages.PageTree) {
+    let Some(base) = view pins.checkpoint_base else {
+        return ()
+    }
+    let keep = match view primary.checkpoint {
+        Some(
+            tree,
+        ) => !base.retired && pages.checkpoint_read_cache_matches(base, tree.store, tree.index),
+        None => false,
+    }
+    if !keep {
+        pins.checkpoint_base = None
+    }
 }
 
 // Keeps the frames an attempt read from the store's checkpoint cache in place,

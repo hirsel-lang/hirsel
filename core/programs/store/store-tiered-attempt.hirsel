@@ -640,6 +640,38 @@ pkg fn tiered_resolve_cold(
     Ok(Some(frame))
 }
 
+pkg fn tiered_resolve_cold_visible(
+    attempt: core.Cell[TieredTouchSet],
+    visible: TieredVisible,
+    target: format.TieredTarget,
+) -> Result[Option[View[Arc[format.TieredFrame]]], store.Error] in visible {
+    let facts = format.tiered_frame_id(target)
+    let key = tiered_cache_key(facts)
+    let found = match map.get(visible.local, key) {
+        Some(frame) => Some(frame),
+        None => match visible.base {
+            Some(base) => map.get(base, key),
+            None => None,
+        },
+    }
+    let miss: Option[format.TieredTarget] = match found {
+        Some(_) => None,
+        None => Some(clone(target)),
+    }
+    if !cell.with(
+        attempt,
+        TieredTouch(stamp: facts.stamp, payload: facts.logical, miss: take miss, cold: true),
+        tiered_touch_entry,
+    ) {
+        return Ok(None)
+    }
+    let frame = option.unwrap(found)
+    if frame.identity != facts {
+        format.verify_tiered_edge(manifest.paged_pack_path(facts.pack)?, target, frame.identity)?
+    }
+    Ok(Some(frame))
+}
+
 fn tiered_touch_hot_page(
     attempt: core.Cell[TieredTouchSet],
     page: Arc[page_layout.Page],
@@ -659,6 +691,28 @@ fn tiered_pinned_page(
     expected_level: Option[u8],
 ) -> Result[View[Arc[page_layout.Page]], store.Error] in visible {
     let frame = tiered_resolve_cold(attempt, visible, TieredPage(ptr))? ?=> |_| Missed
+    let TieredImage(page) = view frame.payload else {
+        fail("store: verified PAGE has no image")
+    }
+    if let Some(wanted) = expected_level {
+        if page_layout.level(page_layout.image_of(page)) != wanted {
+            return Error(format.disk_fault(
+                manifest.paged_pack_path(ptr.pack)?,
+                ptr.offset,
+                Malformed,
+            ))
+        }
+    }
+    Ok(page)
+}
+
+fn tiered_pinned_page_visible(
+    attempt: core.Cell[TieredTouchSet],
+    visible: TieredVisible,
+    ptr: page_layout.PagePtr,
+    expected_level: Option[u8],
+) -> Result[View[Arc[page_layout.Page]], store.Error] in visible {
+    let frame = tiered_resolve_cold_visible(attempt, visible, TieredPage(ptr))? ?=> |_| Missed
     let TieredImage(page) = view frame.payload else {
         fail("store: verified PAGE has no image")
     }
@@ -696,6 +750,28 @@ pkg fn tiered_point_page(
     }
 }
 
+pkg fn tiered_point_page_visible(
+    attempt: core.Cell[TieredTouchSet],
+    visible: TieredVisible,
+    edge: page_layout.Slot,
+    expected_level: Option[u8],
+) -> Result[Arc[page_layout.Page], store.Error] {
+    // A batch reads on through the pages it holds after its latched miss.
+    if tiered_blocked(attempt) {
+        return Error(Missed)
+    }
+    match edge {
+        HotPage(page) => {
+            tiered_touch_hot_page(attempt, page)?
+            Ok(arc.share(page))
+        },
+        ColdPage(ptr) => {
+            let page = tiered_pinned_page_visible(attempt, visible, ptr, expected_level)?
+            Ok(arc.share(page))
+        },
+    }
+}
+
 fn tiered_touch_hot_blob(
     attempt: core.Cell[TieredTouchSet],
     reference: page_layout.BlobRef,
@@ -713,6 +789,18 @@ pkg fn tiered_pinned_blob(
     ptr: page_layout.BlobRef,
 ) -> Result[View[Arc[Bytes]], store.Error] in visible {
     let frame = tiered_resolve_cold(attempt, visible, TieredBlob(ptr))? ?=> |_| Missed
+    let TieredValue(contents) = view frame.payload else {
+        fail("store: verified BLOB has no value")
+    }
+    Ok(contents)
+}
+
+pkg fn tiered_pinned_blob_visible(
+    attempt: core.Cell[TieredTouchSet],
+    visible: TieredVisible,
+    ptr: page_layout.BlobRef,
+) -> Result[View[Arc[Bytes]], store.Error] in visible {
+    let frame = tiered_resolve_cold_visible(attempt, visible, TieredBlob(ptr))? ?=> |_| Missed
     let TieredValue(contents) = view frame.payload else {
         fail("store: verified BLOB has no value")
     }
@@ -741,6 +829,33 @@ fn tiered_point_value(
         },
         ColdBlob(ptr) => {
             let contents = tiered_pinned_blob(attempt, visible, ptr)?
+            Ok(arc.share(contents))
+        },
+    }
+}
+
+fn tiered_point_value_visible(
+    attempt: core.Cell[TieredTouchSet],
+    visible: TieredVisible,
+    page: Arc[page_layout.Page],
+    slot: u64,
+) -> Result[Arc[Bytes], store.Error] {
+    let Some(BlobEdge(reference)) = page_layout.owning_edge(page_layout.image_of(page), slot) else {
+        let Some(value) = page_layout.value_at(page, slot) else {
+            fail("store: missing selected inline value")
+        }
+        return Ok(arc.new(clone(value)))
+    }
+    let Some(edge) = page_layout.blob_slot(page, reference.body) else {
+        fail("store: missing attached BLOB")
+    }
+    match edge {
+        HotBlob(contents) => {
+            tiered_touch_hot_blob(attempt, reference, contents)?
+            Ok(arc.share(contents))
+        },
+        ColdBlob(ptr) => {
+            let contents = tiered_pinned_blob_visible(attempt, visible, ptr)?
             Ok(arc.share(contents))
         },
     }
@@ -999,7 +1114,7 @@ pkg fn stage_tiered_trim(
 
 pkg scoped type TieredBorrowedRoot {
     edge: View[page_layout.Slot],
-    pins: View[Map[TieredCacheKey, Arc[format.TieredFrame]]]
+    pins: TieredVisible
 }
 
 // Both possible anchors of a returned row are fields of root. The attempt
@@ -1038,7 +1153,7 @@ fn tiered_point_leaf_at(
             tiered_touch_hot_page(attempt, hot)?
             view hot
         },
-        ColdPage(ptr) => tiered_pinned_page(attempt, root.pins, ptr, expected)?,
+        ColdPage(ptr) => tiered_pinned_page_visible(attempt, root.pins, ptr, expected)?,
     }
     let image = page_layout.image_of(page)
     if let Some(selected) = page_layout.descend(image, key) {
@@ -1071,7 +1186,7 @@ fn tiered_point_bytes_at(
                 tiered_touch_hot_blob(attempt, reference, contents)?
                 view contents
             },
-            ColdBlob(ptr) => tiered_pinned_blob(attempt, root.pins, ptr)?,
+            ColdBlob(ptr) => tiered_pinned_blob_visible(attempt, root.pins, ptr)?,
         }
         return Ok(Some(view bytes_view))
     }
