@@ -254,6 +254,29 @@ type CardGraph {
     slot: List[u32]
 }
 
+// Graph-local BFS scratch reused across `card_reach` calls on one `CardGraph`.
+// Invariant between calls: `seen` is all false, `parent` is all `NONE`, `queue` and `hops` are empty.
+type CardReachScratch {
+    parent: List[u32],
+    seen: List[bool],
+    queue: List[u32],
+    hops: List[u32]
+}
+
+fn card_reach_scratch(g: CardGraph) -> CardReachScratch {
+    let n = list.len(g.nodes)
+    let mut parent: List[u32] = ir.empty_list()
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut parent, n, NONE)
+    ir.fill(mut seen, n, false)
+    CardReachScratch(
+        parent: take parent,
+        seen: take seen,
+        queue: ir.empty_list(),
+        hops: ir.empty_list(),
+    )
+}
+
 // Each dependency row must grant every kind its package's exports reach (CAP-10).
 fn dependency_refusal(
     m: source.syntax.Module,
@@ -272,7 +295,8 @@ fn dependency_refusal(
         }
     }
     let graph = card_graph(m, c.kind, c.target, c.unread, c.spans, card_table(), roots)
-    card_refusal(m, graph, ceilings)?
+    let mut scratch = card_reach_scratch(graph)
+    card_refusal(m, graph, ceilings, mut scratch)?
     if save {
         cards = save_cards(m, graph, roots, c.generic.functions)
     }
@@ -601,7 +625,8 @@ pub fn library_card(
         table,
         roots,
     )
-    card_refusal(m, graph, ceilings)?
+    let mut scratch = card_reach_scratch(graph)
+    card_refusal(m, graph, ceilings, mut scratch)?
     let home = card_closure(m, package)
     let mut exports: List[ExportCard] = ir.empty_list()
     let mut unresolved = false
@@ -613,8 +638,10 @@ pub fn library_card(
             order.compare(card_export_name(m, int.widen(a)), card_export_name(m, int.widen(b)))
         },
     )
+    let mut single_root: List[u32] = [0u32]
     for fi in own {
-        let reach = card_reach(m, graph, home, [fi])
+        single_root[0] = fi
+        let reach = card_reach(m, graph, home, single_root, mut scratch)
         let (takes, returns) = card_signature(m, checked, fi)
         kinds = card_grants_union(kinds, reach.kinds)
         let mut name = ir.empty_text()
@@ -1929,6 +1956,7 @@ fn card_reach(
     g: CardGraph,
     home: List[bool],
     roots: List[u32],
+    mut scratch: CardReachScratch,
 ) -> CardReach {
     let mut r = CardReach(
         kinds: no_card_grants(),
@@ -1941,21 +1969,16 @@ fn card_reach(
     for _ in 0u64 .. CARD_GRANTS {
         ir.push(mut r.witnesses, ir.empty_text())
     }
-    let mut parent: List[u32] = ir.empty_list()
-    let mut seen: List[bool] = ir.empty_list()
-    ir.fill(mut parent, list.len(g.nodes), NONE)
-    ir.fill(mut seen, list.len(g.nodes), false)
-    let mut queue: List[u32] = ir.empty_list()
     for root in roots {
         let s = g.slot[int.widen(root)]
-        if !seen[int.widen(s)] {
-            seen[int.widen(s)] = true
-            ir.push(mut queue, s)
+        if !scratch.seen[int.widen(s)] {
+            scratch.seen[int.widen(s)] = true
+            ir.push(mut scratch.queue, s)
         }
     }
     let mut at = 0u64
-    while at < list.len(queue) {
-        let s: u64 = int.widen(queue[at])
+    while at < list.len(scratch.queue) {
+        let s: u64 = int.widen(scratch.queue[at])
         at += 1
         let node = view g.nodes[s]
         if !option.is_some(r.unresolved) {
@@ -1979,17 +2002,17 @@ fn card_reach(
             if string.is_empty(node.ops[k]) || !string.is_empty(r.witnesses[k]) {
                 continue
             }
-            let mut hops: List[u32] = ir.empty_list()
-            let mut up = queue[at - 1]
+            ir.clear(mut scratch.hops)
+            let mut up = scratch.queue[at - 1]
             while up != NONE {
-                ir.push(mut hops, up)
-                up = parent[int.widen(up)]
+                ir.push(mut scratch.hops, up)
+                up = scratch.parent[int.widen(up)]
             }
             let mut path = ir.empty_text()
-            let mut h = list.len(hops)
+            let mut h = list.len(scratch.hops)
             while h > 0 {
                 h -= 1
-                ir.put_text(mut path, card_path(m, g.rows[int.widen(hops[h])]))
+                ir.put_text(mut path, card_path(m, g.rows[int.widen(scratch.hops[h])]))
                 ir.put_text(mut path, " -> ")
             }
             ir.put_text(mut path, node.ops[k])
@@ -2001,13 +2024,22 @@ fn card_reach(
                 continue
             }
             let cs = g.slot[int.widen(ch)]
-            if !seen[int.widen(cs)] {
-                seen[int.widen(cs)] = true
-                parent[int.widen(cs)] = queue[at - 1]
-                ir.push(mut queue, cs)
+            if !scratch.seen[int.widen(cs)] {
+                scratch.seen[int.widen(cs)] = true
+                scratch.parent[int.widen(cs)] = scratch.queue[at - 1]
+                ir.push(mut scratch.queue, cs)
             }
         }
     }
+    // Reset only the visited nodes tracked in `scratch.queue`, including `parent` links
+    // so a prior child becoming a root on a subsequent call never inherits a stale parent.
+    for s in scratch.queue {
+        let idx: u64 = int.widen(s)
+        scratch.seen[idx] = false
+        scratch.parent[idx] = NONE
+    }
+    ir.clear(mut scratch.queue)
+    ir.clear(mut scratch.hops)
     // A process belongs to what started it, so a `HostExec` alone answers for its operations.
     let kinds = card_kinds(r.kinds, exec_profile)
     if card_grants_has(r.kinds, CardExec) && !card_grants_has(kinds, CardExec) {
@@ -2055,11 +2087,18 @@ fn card_refusal(
     m: source.syntax.Module,
     g: CardGraph,
     ceilings: List[DependencyCeiling],
+    mut scratch: CardReachScratch,
 ) -> Result[(), Refusal] {
     let mut message = ir.empty_text()
     let mut first: Option[DependencyCeiling] = None
     for edge in ceilings {
-        let reach = card_reach(m, g, card_closure(m, edge.target), card_exports(m, edge.target))
+        let reach = card_reach(
+            m,
+            g,
+            card_closure(m, edge.target),
+            card_exports(m, edge.target),
+            mut scratch,
+        )
         let allowed = card_allowed(edge.allowed)
         let row = ir.cat5(
             edge.manifest,
