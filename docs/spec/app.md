@@ -407,10 +407,12 @@ that the host already holds, and [approves](cli.md#deciding-a-held-deployment) t
 
 Counts, lengths and numbers are minimal unsigned LEB128, text and bytes carry a length before them, and a flag is one byte, 0 or 1. An App archive is the nine ASCII bytes `HIRSAPPAR`, version byte 1, the 32-byte App root, the header with its length before it, and the payload bodies. The header holds at most 8 MiB:
 
-1. A signed flag. When it is 1, the signed statement and the signature follow, each as counted bytes.
+1. A signed flag. When it is 1, the signed statement and the signature follow, each as counted bytes. The signature is the signer's registry subject as text, the scope's grant generation, and the proof as counted bytes.
 2. The payload count, then one row for each payload: a kind byte, the 32-byte key, a compressed flag, the stored length, the SHA-256 digest of the stored bytes and the expanded length.
 
 Rows are in strictly increasing order of kind and key, and the bodies follow in the same order. Kind 6 is a library in one Zstandard frame, keyed by its library root. Kind 12 is the App record and occurs once. Kind 13 is a file, keyed by its SHA-256 digest. The root is the digest of the App record under the domain `hirsel.app-root.v1`. The signature and the compressed library frames stay outside it. An App archive isn't a [closure bundle](launch.md#content-addressed-publications), and a file that opens with that envelope's magic is refused as an App.
+
+The proof signs 32 bytes: the digest, under the domain `hirsel.app-release-proof.v1`, of the statement's own digest under `hirsel.app-release.v1`, the subject as text and the generation. A reader takes a signed archive only when the user's registry route and that registry's verified log agree with it. The statement names the route's origin, the archive's root, and the scope's enrollment by the SHA-256 digest of the intent that first bound the scope. The generation is the scope's current one, and the subject's grant allows publishing the App. Anything else is refused, and so is a scope whose log the reader can't verify. `hirsel app-review` and `hirsel update --instance --offline` read the log this user last verified, and `hirsel publish` fetches the current one.
 
 The record carries the declaration digest, taken under the domain `hirsel.app-declaration.v2` over the App key and then the sites, facts, manifests, permission offers and publications. Each of these five is a count followed by its rows in increasing byte order. A manifest row is the member selector and the SHA-256 digest of its normalized manifest. A publication row is:
 
