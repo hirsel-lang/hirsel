@@ -286,7 +286,10 @@ static void audit(Word id, const struct Object *held, Word count) {
         for (const Word *p = (Word *)s[FREE_W + c]; p; p = (Word *)p[1]) {
             const struct Block *b = block_at(blocks, n, (Word)p);
             assert(!b->live && b->class == c);
-            if (c >= RETURN_CLASS) away += (p[0] & ~DEAD) >> 8;
+            /* Under the tag and above the class are the bytes given back. */
+            const Word back = (p[0] & ~DEAD) << 8 >> 16;
+            assert(back <= class_bytes(c) && (c >= RETURN_CLASS || !back));
+            away += back;
             seen++;
         }
     }
@@ -310,9 +313,7 @@ static void audit(Word id, const struct Object *held, Word count) {
     }
     assert(seen == n);
     assert(s[LIMIT_W] == charge);
-    /* Reuse of a block of class 129 to 143 takes its owner's tag off this count as well, a
-     * multiple of 1 << 48. */
-    assert((s[AWAY_W] ^ away) << 16 == 0);
+    assert(s[AWAY_W] == away);
     free(blocks);
 }
 
@@ -323,11 +324,11 @@ static void return_pages(Word id) {
     Word *s = worker_page(id);
     struct Object big[MANY];
     s[WHEN_W] = 1; /* As if the last return were long ago. */
-    for (Word round = 0; round < 12 && !(s[AWAY_W] << 16); round++) {
+    for (Word round = 0; round < 12 && !s[AWAY_W]; round++) {
         for (Word i = 0; i < MANY; i++) big[i] = take(SLAB_LIMIT, 1, i << 32 | 1);
         for (Word i = 0; i < MANY; i++) drop(big + i);
     }
-    assert(s[AWAY_W] << 16);
+    assert(s[AWAY_W]);
     audit(id, 0, 0);
 }
 
@@ -337,6 +338,19 @@ static void reuse_returned(Word id) {
     for (Word i = 0; i < MANY; i++) big[i] = take(SLAB_LIMIT - 4096 * (i % 8), 1, i << 32 | 1);
     audit(id, big, MANY);
     for (Word i = 0; i < MANY; i++) drop(big + i);
+}
+
+/* Uses a free block of every class again, with the count exact after each. */
+static void reuse_every_class(Word id) {
+    struct Object o;
+    for (Word c = 1; c <= LAST_CLASS; c++) {
+        for (Word use = 0; use < 2; use++) {
+            o = take(class_bytes(c), c, c << 32 | 1);
+            audit(id, &o, 1);
+            drop(&o);
+            audit(id, 0, 0);
+        }
+    }
 }
 
 static Word next_random(Word *seed) {
@@ -392,7 +406,9 @@ static void *contending(void *raw) {
     for (Word i = 0; i < SLOTS; i++)
         if (held[i].at) drop(held + i);
     audit(id, held, SLOTS);
+    reuse_every_class(id);
     return_pages(id);
+    reuse_every_class(id);
     reuse_returned(id);
     audit(id, 0, 0);
     pthread_barrier_wait(&done);

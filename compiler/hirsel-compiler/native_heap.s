@@ -368,9 +368,16 @@
 .ifdef HIRSEL_DEBUG_HEAP
     btr rdx, DEAD_BIT
 .endif
-    shr rdx, 8
+    # A worker's tag is above the bytes given back.
+    shl rdx, 8
+    shr rdx, 16
     je .Lreused\@
     sub [rdi + AWAY], rdx
+.ifdef HIRSEL_DEBUG_HEAP
+    jnc .Laway_ok\@
+    ud2
+.Laway_ok\@:
+.endif
     jmp .Lreused\@
 .Lbump\@:
     mov rax, [rdi]
