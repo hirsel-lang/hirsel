@@ -335,3 +335,317 @@ fn proxy_accept_cases(tasks: Tasks, take stream: Bytes) -> u64 waits {
     result.unwrap(task.join(take driver))
     0
 }
+
+fn proxy_rand(state: u64) -> u64 {
+    let mut s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+fn push_u16_be(mut out: Bytes, v: u16) {
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v))
+}
+
+fn push_u32_be(mut out: Bytes, v: u32) {
+    list.push(mut out, int.truncate(v >> 24))
+    list.push(mut out, int.truncate(v >> 16))
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v))
+}
+
+fn ref_walk_tlvs(buf: Bytes, start: u64, end: u64) -> bool {
+    let mut at = start
+    while at < end {
+        if end - at < 3 {
+            return false
+        }
+        let hi: u64 = int.widen(buf[at + 1])
+        let lo: u64 = int.widen(buf[at + 2])
+        let vlen = (hi << 8) | lo
+        at += 3 + vlen
+    }
+    at == end
+}
+
+fn needs(frame: Bytes, cap: u64, want: u64) -> bool {
+    match std.proxy.step(frame, cap) {
+        Ok(Need(n)) => n == want,
+        _ => false,
+    }
+}
+
+fn proxy_frame_header(ver_cmd: u8, fam: u8, body_len: u16) -> Bytes {
+    let mut out: Bytes = b"\r\n\r\n\x00\r\nQUIT\n"
+    list.push(mut out, ver_cmd)
+    list.push(mut out, fam)
+    push_u16_be(mut out, body_len)
+    take out
+}
+
+@test
+fn proxy_v2_fuzz_and_differential_oracle_law() {
+    let sig = b"\r\n\r\n\x00\r\nQUIT\n"
+    let mut trusted: List[std.net.Prefix] = list.with_capacity(1)
+    list.push(mut trusted, option.unwrap(std.net.parse_prefix("127.0.0.1/32")))
+    assert(result.is_ok(std.proxy.config(trusted, 28, 1)))
+    assert(result.is_ok(std.proxy.config(trusted, 65551, 3000)))
+    assert(!result.is_ok(std.proxy.config(trusted, 27, 3000)))
+    assert(!result.is_ok(std.proxy.config(trusted, 65552, 3000)))
+    for i in 0u64 .. 12 {
+        let mut broken = clone(sig)
+        broken[i] = broken[i] ^ 0xff
+        list.append(mut broken, b"\x21\x11\x00\x0c")
+        assert(refusal(broken, 536, Missing))
+    }
+    for prefix_len in 0u64 .. 12 {
+        let mut partial: Bytes = list.with_capacity(prefix_len)
+        for i in 0 .. prefix_len {
+            list.push(mut partial, sig[i])
+        }
+        assert(needs(partial, 536, 16))
+    }
+    for v_hi in 0u16 .. 16 {
+        for cmd in 0u16 .. 16 {
+            let vc: u8 = int.truncate((v_hi << 4) | cmd)
+            let frame = proxy_frame_header(vc, 0x11, 12)
+            if vc == 0x20 {
+                assert(refusal(frame, 536, Local))
+            } else if vc == 0x21 {
+                assert(needs(frame, 536, 28))
+            } else {
+                assert(refusal(frame, 536, Malformed))
+            }
+        }
+    }
+    for fam_u16 in 0u16 .. 256 {
+        let fam: u8 = int.truncate(fam_u16)
+        let frame = proxy_frame_header(0x21, fam, 216)
+        if fam == 0x11 || fam == 0x21 {
+            assert(needs(frame, 536, 232))
+        } else if fam == 0x00 || fam == 0x12 || fam == 0x22 || fam == 0x31 || fam == 0x32 {
+            if fam == 0x31 || fam == 0x32 {
+                assert(refusal(frame, 536, Family))
+            } else {
+                assert(needs(frame, 536, 232))
+            }
+        } else {
+            assert(refusal(frame, 536, Malformed))
+        }
+    }
+    let max_frame = proxy_frame_header(0x21, 0x21, 65535)
+    assert(needs(max_frame, 65551, 65551))
+    assert(refusal(max_frame, 65550, TooLong))
+    let mut seed = 0x6a09e667f3bcc908u64
+    for trial in 0u64 .. 200 {
+        seed = proxy_rand(seed)
+        let is_v6 = trial % 2 == 1
+        let mut payload: Bytes = list.new()
+        let (want_src, want_dst) = if !is_v6 {
+            seed = proxy_rand(seed)
+            let s_ip: u32 = if trial == 0 {
+                0
+            } else if trial == 2 {
+                0xffffffff
+            } else {
+                int.truncate(seed)
+            }
+            seed = proxy_rand(seed)
+            let d_ip: u32 = int.truncate(seed)
+            seed = proxy_rand(seed)
+            let s_port: u16 = if trial == 0 {
+                0
+            } else if trial == 2 {
+                65535
+            } else {
+                int.truncate(seed)
+            }
+            seed = proxy_rand(seed)
+            let d_port: u16 = int.truncate(seed)
+            push_u32_be(mut payload, s_ip)
+            push_u32_be(mut payload, d_ip)
+            push_u16_be(mut payload, s_port)
+            push_u16_be(mut payload, d_port)
+            (
+                Addr(ip: std.net.from_v4_bits(s_ip), port: s_port),
+                Addr(ip: std.net.from_v4_bits(d_ip), port: d_port),
+            )
+        } else {
+            seed = proxy_rand(seed)
+            let s_hi = seed
+            seed = proxy_rand(seed)
+            let s_lo = seed
+            seed = proxy_rand(seed)
+            let d_hi = seed
+            seed = proxy_rand(seed)
+            let d_lo = seed
+            seed = proxy_rand(seed)
+            let s_port: u16 = int.truncate(seed)
+            seed = proxy_rand(seed)
+            let d_port: u16 = int.truncate(seed)
+            for word in [s_hi, s_lo, d_hi, d_lo] {
+                push_u32_be(mut payload, int.truncate(word >> 32))
+                push_u32_be(mut payload, int.truncate(word))
+            }
+            push_u16_be(mut payload, s_port)
+            push_u16_be(mut payload, d_port)
+            (
+                Addr(ip: std.net.from_v6_bits(s_hi, s_lo), port: s_port),
+                Addr(ip: std.net.from_v6_bits(d_hi, d_lo), port: d_port),
+            )
+        }
+        seed = proxy_rand(seed)
+        let tlv_count = seed % 8
+        let mut tlvs: Bytes = list.new()
+        for _ in 0 .. tlv_count {
+            seed = proxy_rand(seed)
+            let kind: u8 = int.truncate(seed)
+            seed = proxy_rand(seed)
+            let vlen: u16 = int.truncate(seed % 24)
+            list.push(mut tlvs, kind)
+            push_u16_be(mut tlvs, vlen)
+            for _ in 0u64 .. int.widen(vlen) {
+                seed = proxy_rand(seed)
+                list.push(mut tlvs, int.truncate(seed))
+            }
+        }
+        let body_len: u16 = int.truncate(list.len(payload) + list.len(tlvs))
+        let fam: u8 = if is_v6 {
+            0x21
+        } else {
+            0x11
+        }
+        let mut frame = proxy_frame_header(0x21, fam, body_len)
+        list.append(mut frame, payload)
+        list.append(mut frame, tlvs)
+        let frame_len = list.len(frame)
+        seed = proxy_rand(seed)
+        let trail_len = seed % 24
+        let mut trail: Bytes = list.with_capacity(trail_len)
+        for _ in 0 .. trail_len {
+            seed = proxy_rand(seed)
+            list.push(mut trail, int.truncate(seed))
+        }
+        let mut wire = clone(frame)
+        list.append(mut wire, trail)
+        assert(decodes(wire, want_src, want_dst, frame_len, frame_len))
+        assert(refusal(wire, frame_len - 1, TooLong))
+        let mut inc: Bytes = list.with_capacity(list.len(wire))
+        for i in 0 .. frame_len {
+            let want_need = if i < 16 {
+                16u64
+            } else {
+                frame_len
+            }
+            assert(needs(inc, frame_len, want_need))
+            list.push(mut inc, wire[i])
+        }
+        match std.proxy.step(inc, frame_len) {
+            Ok(Done(hdr, consumed)) => {
+                assert(
+                    hdr.source == want_src && hdr.destination == want_dst && consumed == frame_len,
+                )
+            },
+            _ => fail("incremental decode failed"),
+        }
+        let mut chunked: Bytes = list.with_capacity(list.len(wire))
+        let mut pos = 0u64
+        while pos < list.len(wire) {
+            seed = proxy_rand(seed)
+            let take_n = order.min(1 + (seed % 11), list.len(wire) - pos)
+            for k in 0 .. take_n {
+                list.push(mut chunked, wire[pos + k])
+            }
+            pos += take_n
+            match std.proxy.step(chunked, frame_len) {
+                Ok(Done(hdr, consumed)) => {
+                    assert(
+                        hdr.source == want_src
+                            && hdr.destination == want_dst
+                            && consumed == frame_len,
+                    )
+                    break
+                },
+                Ok(Need(want)) => assert(want > list.len(chunked) && want <= frame_len),
+                Error(_) => fail("chunked decode failed"),
+            }
+        }
+        if tlv_count > 0 {
+            let mut overrun_tlv = clone(frame)
+            let addr_end = if is_v6 {
+                52u64
+            } else {
+                28u64
+            }
+            let over: u16 = int.truncate(list.len(tlvs))
+            overrun_tlv[addr_end + 1] = int.truncate(over >> 8)
+            overrun_tlv[addr_end + 2] = int.truncate(over)
+            assert(refusal(overrun_tlv, frame_len + 64, Malformed))
+        }
+    }
+    let caps: Inline[u64, 4] = [28, 64, 536, 4096]
+    for trial in 0u64 .. 500 {
+        seed = proxy_rand(seed)
+        let mut buf: Bytes = if trial % 4 != 0 {
+            clone(sig)
+        } else {
+            list.new()
+        }
+        seed = proxy_rand(seed)
+        let extra = seed % 96
+        for _ in 0 .. extra {
+            seed = proxy_rand(seed)
+            list.push(mut buf, int.truncate(seed))
+        }
+        if trial % 4 == 1 && list.len(buf) >= 16 {
+            buf[12] = 0x21
+            buf[13] = if seed % 2 == 0 {
+                0x11
+            } else {
+                0x21
+            }
+            let max_body = list.len(buf) - 16
+            let body: u16 = int.truncate(seed % (max_body + 8))
+            buf[14] = int.truncate(body >> 8)
+            buf[15] = int.truncate(body)
+        }
+        let cap = caps[trial % 4]
+        match std.proxy.step(buf, cap) {
+            Ok(Done(hdr, consumed)) => {
+                assert(consumed >= 28 && consumed <= cap && consumed <= list.len(buf))
+                assert(list.slice(buf, 0, 12) == sig)
+                assert(buf[12] == 0x21)
+                assert(buf[13] == 0x11 || buf[13] == 0x21)
+                let body_u16: u16 = list.word_be(buf, 14)
+                assert(consumed == 16 + (int.widen(body_u16) : u64))
+                let addr_end = if buf[13] == 0x11 {
+                    28u64
+                } else {
+                    52u64
+                }
+                assert(consumed >= addr_end && ref_walk_tlvs(buf, addr_end, consumed))
+                let mut inc: Bytes = list.with_capacity(consumed)
+                for i in 0 .. consumed {
+                    let _ = std.proxy.step(inc, cap)
+                    list.push(mut inc, buf[i])
+                }
+                match std.proxy.step(inc, cap) {
+                    Ok(Done(hdr2, consumed2)) => {
+                        assert(
+                            hdr2.source == hdr.source
+                                && hdr2.destination == hdr.destination
+                                && consumed2 == consumed,
+                        )
+                    },
+                    _ => fail("fuzz incremental mismatch"),
+                }
+            },
+            Ok(Need(want)) => {
+                assert(want > list.len(buf) && want <= cap && want >= 16)
+            },
+            Error(_) => {},
+        }
+    }
+}

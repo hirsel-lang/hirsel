@@ -441,3 +441,368 @@ fn multipart_refusals() waits {
         assert(form_error(form_of(b"a", limits), padded) == expected)
     }
 }
+
+fn mp_rand(state: u64) -> u64 {
+    let mut s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+fn hear_random_chunks(
+    take form: std.http.Multipart,
+    wire: Bytes,
+    initial_seed: u64,
+) -> Result[Heard, std.http.MultipartError] waits {
+    let mut state = take form
+    let mut seed = initial_seed
+    let mut heard: Heard = list.new()
+    let mut open = false
+    let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), ()] {
+        match event {
+            PartStart(part) => {
+                assert(!open)
+                open = true
+                list.push(mut heard, (clone(part), list.new()))
+            },
+            PartData(data) => {
+                assert(open)
+                list.append(mut heard[list.len(heard) - 1].1, data)
+            },
+            PartEnd => {
+                assert(open)
+                open = false
+            },
+        }
+        Ok(())
+    }
+    let n = list.len(wire)
+    let mut at: u64 = 0
+    while at < n {
+        seed = mp_rand(seed)
+        let step = seed % 17
+        let end = order.min(at + step, n)
+        match std.http.multipart_feed(mut state, list.slice(wire, at, end), sink) {
+            Ok(_) => {},
+            Error(Form(e)) => return Error(e),
+            Error(Sink(_)) => fail("the sink never fails"),
+        }
+        at = end
+    }
+    match std.http.multipart_finish(take state, sink) {
+        Ok(_) => {},
+        Error(Form(e)) => return Error(e),
+        Error(Sink(_)) => fail("the sink never fails"),
+    }
+    assert(!open)
+    Ok(take heard)
+}
+
+fn same_heard(a: Heard, b: Heard) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].0.name != b[i].0.name
+            || a[i].0.filename != b[i].0.filename
+            || a[i].0.headers != b[i].0.headers
+            || a[i].1 != b[i].1 {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn multipart_chunk_split_and_writer_roundtrip_law() waits {
+    let boundaries: List[
+        Bytes,
+    ] = [b"a", b"--", b"a:b", b"a b", b"----bound_1234", std.list.filled(70, b'z')]
+    let mut seed = 0x6a09e667f3bcc908u64
+    for trial in 0u64 .. 60 {
+        seed = mp_rand(seed)
+        let boundary = boundaries[trial % list.len(boundaries)]
+        let mut w = result.unwrap(std.http_multipart.writer(boundary))
+        let mut media: Bytes = list.new()
+        std.http_multipart.content_type(w, mut media)
+        let mut wire: Bytes = list.new()
+        seed = mp_rand(seed)
+        if seed % 3 == 0 {
+            list.append(mut wire, b"preamble --")
+            list.append(mut wire, list.slice(boundary, 0, list.len(boundary) - 1))
+            list.append(mut wire, b" text\r\n")
+        }
+        let wsink = scoped fn(chunk: Bytes) -> Result[(), u8] {
+            list.append(mut wire, chunk)
+            Ok(())
+        }
+        seed = mp_rand(seed)
+        let part_count = seed % 6
+        let mut expected: List[(Bytes, Option[Bytes], Bytes)] = list.new()
+        for p in 0 .. part_count {
+            let mut name = string.from("field_")
+            string.push(mut name, "\(p)")
+            let name_bytes = string.into_bytes(take name)
+            seed = mp_rand(seed)
+            let filename: Option[Bytes] = match seed % 4 {
+                0 => None,
+                1 => Some(b"simple.bin"),
+                2 => Some(b"a; \"quoted\" \\ file.dat"),
+                _ => Some(b""),
+            }
+            let content: Option[std.media_type.MediaType] = if p % 2 == 0 {
+                Some(result.unwrap(std.media_type.parse(b"application/octet-stream")))
+            } else {
+                None
+            }
+            result
+                .unwrap(std.http_multipart.write_part(mut w, name_bytes, filename, content, wsink))
+            let mut body: Bytes = list.new()
+            seed = mp_rand(seed)
+            let variant = seed % 5
+            if variant == 1 {
+                list.append(mut body, b"head\r\n--")
+                list.append(mut body, list.slice(boundary, 0, list.len(boundary) - 1))
+                list.append(mut body, b"!\r\n--")
+                list.append(mut body, boundary)
+                list.append(mut body, b"X\r\n--")
+                list.append(mut body, boundary)
+                list.append(mut body, b"-Y\r\n--")
+                list.append(mut body, boundary)
+                list.append(mut body, b"--Z\r\n--")
+                list.append(mut body, boundary)
+                list.append(mut body, b" \t\rK")
+            } else if variant == 2 {
+                list.append(mut body, b"\r\n\r\r\n\n\x00\xff")
+            } else if variant > 2 {
+                seed = mp_rand(seed)
+                let blen = seed % 64
+                for _ in 0 .. blen {
+                    seed = mp_rand(seed)
+                    let pick = seed % 12
+                    if pick == 0 {
+                        list.push(mut body, b'\r')
+                    } else if pick == 1 {
+                        list.push(mut body, b'\n')
+                    } else if pick == 2 {
+                        list.push(mut body, b'-')
+                    } else {
+                        list.push(mut body, int.truncate(seed >> 8))
+                    }
+                }
+            }
+            if list.len(body) > 0 {
+                let mid = list.len(body) / 2
+                result.unwrap(std.http_multipart.write_body(mut w, list.slice(body, 0, mid), wsink))
+                result
+                    .unwrap(std.http_multipart.write_body(
+                    mut w,
+                    list.slice(body, mid, list.len(body)),
+                    wsink,
+                ))
+            }
+            list.push(mut expected, (take name_bytes, take filename, take body))
+        }
+        result.unwrap(std.http_multipart.write_end(mut w, wsink))
+        seed = mp_rand(seed)
+        if seed % 3 == 0 {
+            list.append(mut wire, b"epilogue --")
+            list.append(mut wire, boundary)
+            list.append(mut wire, b"\r\nignored")
+        }
+        let limits = std.http.MultipartLimits(
+            total: list.len(wire),
+            headers: 512,
+            part: 2048,
+            parts: part_count,
+        )
+        let whole = result
+            .unwrap(hear(result.unwrap(std.http.multipart(media, limits)), wire, list.len(wire), 1))
+        let by1 = result.unwrap(hear(result.unwrap(std.http.multipart(media, limits)), wire, 0, 1))
+        let by2 = result.unwrap(hear(result.unwrap(std.http.multipart(media, limits)), wire, 0, 2))
+        let by_rand = result
+            .unwrap(hear_random_chunks(
+            result.unwrap(std.http.multipart(media, limits)),
+            wire,
+            seed ^ 0x99,
+        ))
+        assert(same_heard(whole, by1))
+        assert(same_heard(whole, by2))
+        assert(same_heard(whole, by_rand))
+        assert(list.len(whole) == list.len(expected))
+        for i in 0u64 .. list.len(expected) {
+            assert(whole[i].0.name == expected[i].0)
+            assert(whole[i].0.filename == expected[i].1)
+            assert(whole[i].1 == expected[i].2)
+        }
+    }
+}
+
+@test
+fn multipart_malformed_headers_smuggling_and_bounds_law() waits {
+    let limits = std.http.MultipartLimits(total: 8192, headers: 256, part: 256, parts: 4)
+    let bad_medias: List[
+        Bytes,
+    ] = [
+        b"multipart/form-data; boundary=a; BOUNDARY=b",
+        b"multipart/form-data; boundary=a\r\nX-Inject: 1",
+        b"multipart/form-data; boundary=\"a\r\n\"",
+        b"multipart/form-data; boundary=\"a\x00\"",
+        b"multipart/form-data; boundary=a; foo=\"\r\n\"",
+    ]
+    for media in bad_medias {
+        assert(!result.is_ok(std.http.multipart(media, limits)))
+    }
+    let bad_wires: List[
+        (Bytes, std.http.MultipartError),
+    ] = [
+        (
+            b"--a\r\nContent-Disposition: form-data;\r\n name=\"x\"\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nX-Test: a\r\n b\r\nContent-Disposition: form-data; name=x\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nX-Test: a\r\n\tb: c\r\nContent-Disposition: form-data; name=x\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\n Content-Disposition: form-data; name=x\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition : form-data; name=x\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\nX-A: 1\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\rX-A: 1\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\x00\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\r\nX-Nul: a\x00b\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\r\nContent-Disposition: form-data; name=y\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x; filename=a; filename=b\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (
+            b"--a\r\nNoColonHeader\r\nContent-Disposition: form-data; name=x\r\n\r\nbody\r\n--a--",
+            InvalidPartHeaders,
+        ),
+        (b"--a\r\nContent-Disposition: form-data; name=x\r\n--a--", MissingFinalBoundary),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\r\n\r\nbody\r\n--a--\r",
+            MissingFinalBoundary,
+        ),
+        (
+            b"--a\r\nContent-Disposition: form-data; name=x\r\n\r\nbody\r\n--a--extra",
+            MissingFinalBoundary,
+        ),
+    ]
+    for (wire, expected) in bad_wires {
+        assert(form_error(form_of(b"a", limits), wire) == Some(expected))
+        let by1 = match hear(form_of(b"a", limits), wire, 0, 1) {
+            Error(e) => Some(e),
+            Ok(_) => None,
+        }
+        assert(by1 == Some(expected))
+    }
+    let big_junk = std.list.filled(16384, b'P')
+    let part_wire = b"\r\n--a\r\nContent-Disposition: form-data; name=n\r\n\r\nok\r\n--a--\r\n"
+    let total_bytes = list.len(big_junk) + list.len(part_wire) + list.len(big_junk)
+    let stream_limits = std.http.MultipartLimits(
+        total: total_bytes,
+        headers: 128,
+        part: 8,
+        parts: 1,
+    )
+    let mut form = form_of(b"a", stream_limits)
+    let mut seen_body: Bytes = list.new()
+    let cap_result = bound bytes 4096 {
+        let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), ()] {
+            if let PartData(d) = event {
+                list.append(mut seen_body, d)
+            }
+            Ok(())
+        }
+        result.unwrap(std.http.multipart_feed(mut form, big_junk, sink))
+        result.unwrap(std.http.multipart_feed(mut form, part_wire, sink))
+        result.unwrap(std.http.multipart_feed(mut form, big_junk, sink))
+        result.unwrap(std.http.multipart_finish(take form, sink))
+        true
+    }
+    assert(result.unwrap(cap_result) && seen_body == b"ok")
+    let tight_total = std.http.MultipartLimits(
+        total: total_bytes - 1,
+        headers: 128,
+        part: 8,
+        parts: 1,
+    )
+    let mut over_form = form_of(b"a", tight_total)
+    let noop_sink = scoped fn(_: std.http.MultipartEvent) -> Result[(), ()] {
+        Ok(())
+    }
+    result.unwrap(std.http.multipart_feed(mut over_form, big_junk, noop_sink))
+    result.unwrap(std.http.multipart_feed(mut over_form, part_wire, noop_sink))
+    let Error(
+        Form(MultipartTotalLimit),
+    ) = std.http.multipart_feed(mut over_form, big_junk, noop_sink) else {
+        fail("expected MultipartTotalLimit on oversized epilogue")
+    }
+    let Error(
+        Form(MultipartTotalLimit),
+    ) = std.http.multipart_finish(take over_form, noop_sink) else {
+        fail("expected fault latch on finish")
+    }
+    let mut seed = 0xbb67ae8584caa73bu64
+    let tokens: List[
+        Bytes,
+    ] = [
+        b"--a",
+        b"--a--",
+        b"\r\n",
+        b"\r",
+        b"\n",
+        b" ",
+        b"\t",
+        b"Content-Disposition: form-data; name=n",
+        b"Content-Disposition: form-data;\r\n name=n",
+        b"X: y",
+        b"\x00",
+        b"-",
+        b"x",
+    ]
+    let fuzz_limits = std.http.MultipartLimits(total: 1024, headers: 96, part: 256, parts: 4)
+    for _ in 0u64 .. 250 {
+        seed = mp_rand(seed)
+        let pieces = 1 + (seed % 14)
+        let mut wire: Bytes = list.new()
+        for _ in 0 .. pieces {
+            seed = mp_rand(seed)
+            list.append(mut wire, tokens[seed % list.len(tokens)])
+        }
+        let r_whole = hear(form_of(b"a", fuzz_limits), wire, list.len(wire), 1)
+        let r_one = hear(form_of(b"a", fuzz_limits), wire, 0, 1)
+        match (take r_whole, take r_one) {
+            (Ok(take a), Ok(take b)) => assert(same_heard(a, b)),
+            (Error(ea), Error(eb)) => assert(ea == eb),
+            _ => fail("chunk split disagreement in multipart fuzz"),
+        }
+    }
+}

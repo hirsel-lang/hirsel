@@ -878,3 +878,401 @@ fn encode_unreserved() {
     std.uri.encode(mut out, b"Az09-._~:/?#[]@!$&'()*+,;= %\xff", Unreserved)
     assert(out == "prefix:Az09-._~%3A%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D%20%25%FF")
 }
+
+fn uri_rand(state: u64) -> u64 {
+    let mut s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+fn span_valid(s: std.http1.Span, limit: u64) -> bool {
+    s.start <= s.end && s.end <= limit
+}
+
+fn ref_parse_port(text: String, s: std.http1.Span) -> Option[u16] {
+    if s.start == s.end {
+        return None
+    }
+    let raw = string.as_bytes(text)
+    let mut acc: u64 = 0
+    for i in s.start .. s.end {
+        let Some(d) = int.ascii_digit(raw[i], 10) else {
+            return None
+        }
+        acc = acc * 10 + int.widen(d)
+        if acc > 65535 {
+            return None
+        }
+    }
+    Some(int.narrow(acc))
+}
+
+fn assert_parsed_invariants(text: String, u: std.uri.Uri) {
+    let n = string.byte_len(text)
+    let raw = string.as_bytes(text)
+    for b in raw {
+        assert(b >= 33 && b <= 126 && b != b'\\' && b != b'<' && b != b'>' && b != b'"')
+    }
+    assert(span_valid(u.path, n))
+    if let Some(s) = u.scheme {
+        assert(span_valid(s, n) && s.start == 0 && s.end > 0)
+    }
+    if let Some(s) = u.userinfo {
+        assert(span_valid(s, n) && u.host != None)
+    }
+    match u.host {
+        Some(Name(s)) => assert(span_valid(s, n)),
+        Some(Ip6(s)) => assert(span_valid(s, n) && s.start < s.end),
+        None => assert(u.userinfo == None && u.port == None),
+    }
+    if let Some(s) = u.port {
+        assert(span_valid(s, n) && u.host != None)
+        assert(std.uri.port_number(text, u) == ref_parse_port(text, s))
+    } else {
+        assert(std.uri.port_number(text, u) == None)
+    }
+    if let Some(s) = u.query {
+        assert(span_valid(s, n) && u.path.end < s.start)
+    }
+    if let Some(s) = u.fragment {
+        assert(span_valid(s, n) && u.path.end < s.start)
+    }
+    let mut recomposed = string.new()
+    std.uri.push(mut recomposed, text, u)
+    assert(recomposed == text)
+    assert(result.unwrap(std.uri.parse(recomposed)) == u)
+}
+
+fn ref_remove_dot_segments(input: String) -> String {
+    let mut rem = string.from(input)
+    let mut out: List[String] = list.new()
+    while string.byte_len(rem) > 0 {
+        let b = string.as_bytes(rem)
+        let n = list.len(b)
+        if list.starts_with(b, b"../") {
+            rem = string.from(string.slice(rem, 3, n))
+        } else if list.starts_with(b, b"./") {
+            rem = string.from(string.slice(rem, 2, n))
+        } else if list.starts_with(b, b"/./") {
+            let mut next = string.from("/")
+            string.push(mut next, string.slice(rem, 3, n))
+            rem = take next
+        } else if rem == "/." {
+            rem = string.from("/")
+        } else if list.starts_with(b, b"/../") {
+            let mut next = string.from("/")
+            string.push(mut next, string.slice(rem, 4, n))
+            rem = take next
+            if list.len(out) > 0 {
+                let _ = list.pop(mut out)
+            }
+        } else if rem == "/.." {
+            rem = string.from("/")
+            if list.len(out) > 0 {
+                let _ = list.pop(mut out)
+            }
+        } else if rem == "." || rem == ".." {
+            rem = string.new()
+        } else {
+            let mut stop = if b[0] == b'/' {
+                1u64
+            } else {
+                0u64
+            }
+            while stop < n && b[stop] != b'/' {
+                stop += 1
+            }
+            list.push(mut out, string.from(string.slice(rem, 0, stop)))
+            rem = string.from(string.slice(rem, stop, n))
+        }
+    }
+    let mut joined = string.new()
+    for seg in out {
+        string.push(mut joined, seg)
+    }
+    take joined
+}
+
+@test
+fn uri_fuzz_adversarial_corpus_law() {
+    let u_spoof = result.unwrap(std.uri.parse("http://good.com@evil.com/path"))
+    assert(u_spoof.userinfo == Some(span(7, 15)))
+    assert(u_spoof.host == Some(Name(span(16, 24))))
+    let u_port_spoof = result.unwrap(std.uri.parse("http://good.com:80@evil.com:443/"))
+    assert(u_port_spoof.userinfo == Some(span(7, 18)))
+    assert(u_port_spoof.host == Some(Name(span(19, 27))))
+    assert(std.uri.port_number("http://good.com:80@evil.com:443/", u_port_spoof) == Some(443u16))
+    let u_empty_user = result.unwrap(std.uri.parse("http://@evil.com/"))
+    assert(u_empty_user.userinfo == Some(span(7, 7)))
+    assert(u_empty_user.host == Some(Name(span(8, 16))))
+    let u_esc_at = result.unwrap(std.uri.parse("http://user%40good.com@evil.com/"))
+    assert(u_esc_at.userinfo == Some(span(7, 22)))
+    assert(u_esc_at.host == Some(Name(span(23, 31))))
+    for bad in [
+        "http://a@b@evil.com/",
+        "http://good.com@@evil.com/",
+        "http://[::1]@evil.com/",
+        "http://good.com\\@evil.com/",
+        "http://evil.com\\good.com/",
+        "http://evil.com/a\\b",
+        "http://evil.com/?a\\b",
+        "http://evil.com/#a\\b",
+        "http://[::1",
+        "http://[::1/path",
+        "http://[::1]garbage",
+        "http://[::1]:80x",
+        "http://[127.0.0.1]/",
+        "http://[[::1]]/",
+        "http://[fe80::1%25eth0]/",
+        "http://[fe80::1%eth0]/",
+        "http://h:65536/",
+        "http://h:18446744073709551615/",
+        "http://h:18446744073709551616/",
+        "http://h:80:80/",
+        "http://h:+0/",
+        "http://h:-0/",
+        "http://h: 80/",
+        "http://h/%",
+        "http://h/%2",
+        "http://h/%2G",
+        "http://h/%ZZ",
+        "http://h/?%",
+        "http://h/#%A",
+        "http://h\r\n/evil",
+        "http://h/\r\nX-Inject: 1",
+        "http://h/\n",
+        "http://h/\r",
+        "http://h/\x00",
+        "http://h/?a=\x00",
+        "http://h/#\x00",
+        "http://h/ a",
+        "http://h/\t",
+        " http://h/",
+        "http://h/ ",
+    ] {
+        assert(!result.is_ok(std.uri.parse(bad)))
+    }
+    for ctl in 0u64 .. 33 {
+        let ch = option.unwrap(char.from_u32(int.narrow(ctl)))
+        for template in [
+            ("http://", "host/p"),
+            ("http://u", "@host/p"),
+            ("http://h:", "/p"),
+            ("http://h/a", "b"),
+            ("http://h/?k=", "v"),
+            ("http://h/#f", "g"),
+        ] {
+            let mut s = string.from(template.0)
+            let _ = string.push_char(mut s, ch)
+            string.push(mut s, template.1)
+            assert(!result.is_ok(std.uri.parse(s)))
+        }
+    }
+    let mut del_uri = string.from("http://h/")
+    let _ = string.push_char(mut del_uri, option.unwrap(char.from_u32(127)))
+    assert(!result.is_ok(std.uri.parse(del_uri)))
+    assert(result.is_ok(std.uri.http_origin_form("/")))
+    assert(result.is_ok(std.uri.http_origin_form("//double/path?a=1&b=%2F")))
+    for bad_origin in [
+        "",
+        "http://h/",
+        "a/b",
+        "/p#frag",
+        "/p?q#frag",
+        "/p\r\n",
+        "/p\x00",
+        "/p\\q",
+        "/p q",
+        "/%2",
+        "/%ZZ",
+    ] {
+        assert(!result.is_ok(std.uri.http_origin_form(bad_origin)))
+    }
+    let schemes: List[String] = ["", "http", "https", "custom+1.2-a", "HTTP"]
+    let users: List[String] = ["", "u", "u:p", "a%40b:c%3Ad", ""]
+    let hosts: List[
+        String,
+    ] = ["example.com", "127.0.0.1", "[::1]", "[2001:db8::ffff:192.0.2.1]", "sub.host-1.test", ""]
+    let ports: List[String] = ["", ":", ":0", ":80", ":443", ":00080", ":65535"]
+    let segs: List[String] = ["a", "b.c", ".", "..", "%2e%2e", "%2f", "%00", "x;y=1", ""]
+    let queries: List[String] = ["", "?", "?a=1&b=2", "?x=%20%2B%00", "?a?b/c"]
+    let frags: List[String] = ["", "#", "#s", "#a/b?c=%7E"]
+    let mut seed = 0x517cc1b727220a95u64
+    for _ in 0u64 .. 400 {
+        let mut s = string.new()
+        seed = uri_rand(seed)
+        let sc = schemes[seed % list.len(schemes)]
+        if string.byte_len(sc) > 0 {
+            string.push(mut s, sc)
+            string.push(mut s, ":")
+        }
+        seed = uri_rand(seed)
+        let with_auth = seed % 3 != 0
+        if with_auth {
+            string.push(mut s, "//")
+            seed = uri_rand(seed)
+            if seed % 2 == 0 {
+                seed = uri_rand(seed)
+                string.push(mut s, users[seed % list.len(users)])
+                string.push(mut s, "@")
+            }
+            seed = uri_rand(seed)
+            string.push(mut s, hosts[seed % list.len(hosts)])
+            seed = uri_rand(seed)
+            string.push(mut s, ports[seed % list.len(ports)])
+        }
+        seed = uri_rand(seed)
+        let seg_count = seed % 5
+        for k in 0 .. seg_count {
+            if with_auth || k > 0 || (string.byte_len(sc) > 0 && seed % 2 == 0) {
+                string.push(mut s, "/")
+            }
+            seed = uri_rand(seed)
+            let seg = segs[seed % list.len(segs)]
+            if !with_auth && k == 0 && string.byte_len(seg) == 0 {
+                string.push(mut s, "x")
+            } else {
+                string.push(mut s, seg)
+            }
+        }
+        seed = uri_rand(seed)
+        string.push(mut s, queries[seed % list.len(queries)])
+        seed = uri_rand(seed)
+        string.push(mut s, frags[seed % list.len(frags)])
+        let parsed = result.unwrap(std.uri.parse(s))
+        assert_parsed_invariants(s, parsed)
+    }
+    let alphabet = b"ab09:/?#[]@!$&'()*+,;=-._~%\\ \t\r\n\x00\x01\x7f<>\"{}|^`gZ"
+    for _ in 0u64 .. 500 {
+        seed = uri_rand(seed)
+        let len = 1 + (seed % 32)
+        let mut raw: Bytes = list.with_capacity(len)
+        for _ in 0 .. len {
+            seed = uri_rand(seed)
+            list.push(mut raw, alphabet[seed % list.len(alphabet)])
+        }
+        let text = result.unwrap(string.from_utf8(take raw))
+        match std.uri.parse(text) {
+            Ok(u) => assert_parsed_invariants(text, u),
+            Error(Invalid(at)) => assert(at <= string.byte_len(text)),
+            Error(_) => fail("unexpected parse error variant"),
+        }
+        let _ = std.uri.http_origin_form(text)
+    }
+}
+
+@test
+fn uri_resolve_dot_segment_and_authority_law() {
+    for (
+        base_text,
+        ref_text,
+        expected,
+    ) in [
+        ("http:a/b", "/..//evil.com", "http:/.//evil.com"),
+        ("http:a", ".///evil.com", "http:/.//evil.com"),
+        ("http:a/b", "../..//evil.com", "http:/.//evil.com"),
+        ("http:/", ".//evil.com", "http:/.//evil.com"),
+        ("http://a/b", "http:.///evil.com", "http:/.//evil.com"),
+        ("http://a/b", "http:/..//evil.com", "http:/.//evil.com"),
+        ("http:a", "a/..//evil.com/..", "http:/.//"),
+        ("http:a/b", ".///evil.com", "http:a///evil.com"),
+        ("http://a/b/c", "/a/b/../../..", "http://a/"),
+        ("http://a/b/c", "/a/b/..", "http://a/a/"),
+        ("http://a/b/c", "/a/b/.", "http://a/a/b/"),
+        ("http://a/b/c", "/a/b/%2e%2e/d", "http://a/a/b/%2e%2e/d"),
+        ("http://a/b/c", "/a/b/%2f/../d", "http://a/a/b/d"),
+    ] {
+        assert(resolved(base_text, ref_text, expected, ""))
+        assert(resolved(base_text, ref_text, expected, "pre:"))
+    }
+    let bases: List[
+        String,
+    ] = [
+        "http://a/b/c/d;p?q",
+        "http://a",
+        "http://a/",
+        "https://[::1]:8443/x/y/",
+        "http:a/b/c",
+        "http:/a/b",
+        "http:/",
+        "http:",
+    ]
+    let pieces: List[String] = ["", ".", "..", "a", "b", "%2e", "%2f", "x;1"]
+    let suffixes: List[String] = ["", "?", "?a=1/./..", "#", "#f/../.", "?q=1#f"]
+    let mut seed = 0x243f6a8885a308d3u64
+    for _ in 0u64 .. 300 {
+        seed = uri_rand(seed)
+        let base_text = bases[seed % list.len(bases)]
+        let base = result.unwrap(std.uri.parse(base_text))
+        let mut rtext = string.new()
+        seed = uri_rand(seed)
+        let mode = seed % 5
+        if mode == 0 {
+            string.push(mut rtext, "http:")
+        } else if mode == 1 {
+            string.push(mut rtext, "//other.test")
+        }
+        seed = uri_rand(seed)
+        let count = seed % 6
+        for j in 0 .. count {
+            seed = uri_rand(seed)
+            let p = pieces[seed % list.len(pieces)]
+            if j > 0 || mode == 1 || (seed >> 8) % 2 == 0 {
+                if mode == 0 && j == 0 && string.byte_len(p) == 0 {
+                    string.push(mut rtext, "/.")
+                } else {
+                    string.push(mut rtext, "/")
+                }
+            }
+            string.push(mut rtext, p)
+        }
+        seed = uri_rand(seed)
+        string.push(mut rtext, suffixes[seed % list.len(suffixes)])
+        let Ok(r) = std.uri.parse(rtext) else {
+            continue
+        }
+        let mut out = string.from("p:")
+        let target = result.unwrap(std.uri.resolve(base_text, base, rtext, r, mut out))
+        let resolved_str = string.slice(out, 2, string.byte_len(out))
+        let reparsed = result.unwrap(std.uri.parse(resolved_str))
+        assert(target == shifted(reparsed, 2))
+        assert(recomposes(resolved_str))
+        let had_auth = if r.scheme != None || r.host != None {
+            r.host != None
+        } else {
+            base.host != None
+        }
+        assert((reparsed.host != None) == had_auth)
+        let rpath = string.slice(rtext, r.path.start, r.path.end)
+        let bpath = string.slice(base_text, base.path.start, base.path.end)
+        let mut expected_path = if r.scheme != None || r.host != None {
+            ref_remove_dot_segments(rpath)
+        } else if string.byte_len(rpath) == 0 {
+            string.from(bpath)
+        } else if string.as_bytes(rpath)[0] == b'/' {
+            ref_remove_dot_segments(rpath)
+        } else if base.host != None && string.byte_len(bpath) == 0 {
+            let mut merged = string.from("/")
+            string.push(mut merged, rpath)
+            ref_remove_dot_segments(merged)
+        } else {
+            let bbytes = string.as_bytes(bpath)
+            let mut cut = list.len(bbytes)
+            while cut > 0 && bbytes[cut - 1] != b'/' {
+                cut -= 1
+            }
+            let mut merged = string.from(string.slice(bpath, 0, cut))
+            string.push(mut merged, rpath)
+            ref_remove_dot_segments(merged)
+        }
+        if !had_auth && list.starts_with(string.as_bytes(expected_path), b"//") {
+            let mut guarded = string.from("/.")
+            string.push(mut guarded, expected_path)
+            expected_path = take guarded
+        }
+        let got_path = string.slice(resolved_str, reparsed.path.start, reparsed.path.end)
+        assert(got_path == expected_path)
+    }
+}
