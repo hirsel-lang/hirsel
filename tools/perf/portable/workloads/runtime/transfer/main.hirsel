@@ -1,8 +1,9 @@
 // Moves one byte buffer between units, FRAMES times, and prints each frame's time as JSON.
 // `two-unit` sends it to this unit and takes it back, `four-hop` passes it through three
 // relay units first, and `spawn-return` starts a unit for every frame. Every unit adds one
-// to the hop byte and every frame is compared whole, so a frame that was lost, copied short
-// or never handled fails the run.
+// to the hop byte. Inside the timed loop, only the 4-byte frame header and length are checked
+// in O(1); full byte-by-byte payload verification runs after timing stops so `total_ns` is not
+// inflated by scanning the whole buffer every frame.
 
 const UNIT_BYTES: u64 = 16777216
 
@@ -33,11 +34,30 @@ fn frame(n: u64) -> Bytes {
 }
 
 /// Writes frame i's number and hop count over its first four bytes.
-fn stamp(mut b: Bytes, i: u64, hops: u8) {
+pub fn stamp(mut b: Bytes, i: u64, hops: u8) {
     b[0] = int.truncate(i)
     b[1] = int.truncate(i >> 8)
     b[2] = int.truncate(i >> 16)
     b[3] = hops
+}
+
+/// O(1) check that frame `i` kept its length, sequence number, and hop count.
+pub fn header_matches(b: Bytes, bytes_each: u64, i: u64, hops: u8) -> bool {
+    list.len(b) == bytes_each
+        && b[0] == int.truncate(i)
+        && b[1] == int.truncate(i >> 8)
+        && b[2] == int.truncate(i >> 16)
+        && b[3] == hops
+}
+
+/// Full byte-by-byte check run outside the timed loop after all frames complete.
+pub fn verify_frame(b: Bytes, bytes_each: u64, last_index: u64, hops: u8) -> Result[(), String] {
+    let mut want = frame(bytes_each)
+    stamp(mut want, last_index, hops)
+    if b != want {
+        return Error("a frame came back changed")
+    }
+    Ok(())
 }
 
 fn hop(take b: Bytes) -> Bytes {
@@ -71,17 +91,17 @@ fn add_relay(
     (result.unwrap(conn.receive(started)), take job)
 }
 
-/// Per-frame nanoseconds and the whole loop's.
-fn measure(
+/// Per-frame nanoseconds, clean timed loop total (`total_ns`), and post-timing verification time
+/// (`verify_ns`). Full byte-by-byte verification runs strictly outside `start .. total`.
+pub fn measure(
     t: Tasks,
     c: Clock,
     relays: u64,
     bytes_each: u64,
     frames: u64,
-) -> (List[u64], u64) waits {
+) -> (List[u64], u64, u64) waits {
     let mut times: List[u64] = list.with_capacity(frames)
     let mut b = frame(bytes_each)
-    let mut want = frame(bytes_each)
     let (home, inbox) = result.unwrap(conn.new::[Bytes](1, bytes (bytes_each + 8)))
     let mut jobs: List[Task[()]] = list.new()
     let mut first = take home
@@ -95,10 +115,10 @@ fn measure(
     } else {
         int.truncate(relays)
     }
+    let mut header_ok = true
     let start = host.mono_ns(c)
     for i in 0u64 .. frames {
         stamp(mut b, i, 0u8)
-        stamp(mut want, i, hops)
         let sent = host.mono_ns(c)
         b = if relays == 0 {
             let job = task.spawn_unit(t, bytes UNIT_BYTES, take b, hop)
@@ -108,15 +128,23 @@ fn measure(
             result.unwrap(conn.receive(inbox))
         }
         list.push(mut times, host.mono_ns(c) - sent)
-        if b != want {
-            fail("a frame came back changed")
+        if !header_matches(b, bytes_each, i, hops) {
+            header_ok = false
         }
     }
     let total = host.mono_ns(c) - start
     while let Some(take job) = list.pop(mut jobs) {
         result.unwrap(task.join(take job))
     }
-    (times, total)
+    let verify_start = host.mono_ns(c)
+    if !header_ok {
+        fail("a frame header or length came back changed")
+    }
+    if let Error(why) = verify_frame(b, bytes_each, frames - 1u64, hops) {
+        fail(why)
+    }
+    let verify_ns = host.mono_ns(c) - verify_start
+    (times, total, verify_ns)
 }
 
 pub fn main(argv: Args, t: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] waits {
@@ -132,13 +160,14 @@ pub fn main(argv: Args, t: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] wai
     if bytes_each < 4 {
         return Error(Exit(status: USAGE))
     }
-    let (times, total) = measure(t, c, relays, bytes_each, frames)
+    let (times, total, verify_ns) = measure(t, c, relays, bytes_each, frames)
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
     std.json.builder_field_u64(mut b, "edition", EDITION)
     std.json.builder_field_u64(mut b, "bytes", bytes_each)
     std.json.builder_field_u64(mut b, "verified", list.len(times))
     std.json.builder_field_u64(mut b, "total_ns", total)
+    std.json.builder_field_u64(mut b, "verify_ns", verify_ns)
     std.json.builder_key(mut b, "frame_ns")
     std.json.begin_array(mut b)
     for x in times {

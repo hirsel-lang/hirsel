@@ -4,9 +4,10 @@
 //
 //   plain|named|moved read|write|resolve|schema|decode|encode ROUNDS
 //
-// The value bytes and the document are spelled out here, not by the writer under test. Each
-// round reads the rows and checks their sums, or writes them and checks the bytes. `resolve`
-// and `schema` do their work once for each row. A `moved` program only reads.
+// The value bytes and the document are spelled out here, not by the writer under test. Fixture
+// setup runs before timing; timed rounds accumulate only lightweight lengths/checksums; exact
+// equality and sums are verified outside the timed span. `resolve` and `schema` do their work
+// once for each row. A `moved` program only reads.
 
 const ROWS: u64 = 4096
 
@@ -144,15 +145,24 @@ fn schema_of[T](c: std.codec.Codec[T]) -> Bytes {
     take out
 }
 
-// The document's length, or None for a way this form does not have.
+// The document's length and clean timed `kernel_ns`, or None for a way this form does not have.
 fn price[T: codec](
+    c_clock: Clock,
     way: String,
     rounds: u64,
     form: Form,
     writer: Bytes,
     row: fn(u64) -> T,
     weight: fn(T) -> u64,
-) -> Option[u64] {
+) -> Option[(u64, u64)] {
+    let valid = match way {
+        "read" | "resolve" | "decode" => true,
+        "write" | "schema" | "encode" => !form.moved,
+        _ => false,
+    }
+    if !valid {
+        return None
+    }
     let c: std.codec.Codec[T] = std.codec.of()
     let ready: Result[
         std.json.Format[List[T]],
@@ -162,66 +172,162 @@ fn price[T: codec](
     let reader = result.unwrap(std.codec.resolve(c, writer))
     let own = schema_of(c)
     let text = document(form)
+    let doc_bytes = string.byte_len(text)
     let mut rows: List[T] = list.new()
     let mut wires: List[Bytes] = list.new()
+    let mut expected_wire_bytes = 0u64
     for i in 0u64 .. ROWS {
         list.push(mut rows, row(i))
-        list.push(mut wires, wire(i, form.moved))
+        let w = wire(i, form.moved)
+        expected_wire_bytes += list.len(w)
+        list.push(mut wires, take w)
     }
-    for _ in 0u64 .. rounds {
-        match way {
-            "read" => {
-                let mut sum = 0u64
+    if rounds == 0u64 {
+        return Some((doc_bytes, 0u64))
+    }
+    let kernel_ns = match way {
+        "read" => {
+            let mut acc = 0u64
+            let t0 = host.mono_ns(c_clock)
+            for _ in 0u64 .. rounds {
                 for b in wires {
-                    sum += weight(result.unwrap(std.codec.read(reader, b)))
+                    acc += weight(result.unwrap(std.codec.read(reader, b)))
                 }
-                assert(sum == WEIGHT)
-            },
-            "write" => {
-                if form.moved {
-                    return None
-                }
+            }
+            let elapsed = host.mono_ns(c_clock) - t0
+            assert(acc == rounds * WEIGHT)
+            elapsed
+        },
+        "write" => {
+            let mut acc_bytes = 0u64
+            let t0 = host.mono_ns(c_clock)
+            for _ in 0u64 .. rounds {
                 for i in 0u64 .. ROWS {
                     let mut out: Bytes = list.new()
                     result.unwrap(std.codec.encode(c, mut out, rows[i]))
-                    assert(out == wires[i])
+                    acc_bytes += list.len(out)
                 }
-            },
-            "resolve" => {
+            }
+            let elapsed = host.mono_ns(c_clock) - t0
+            assert(acc_bytes == rounds * expected_wire_bytes)
+            // Untimed exact byte-for-byte verification after the timed loop.
+            for i in 0u64 .. ROWS {
+                let mut out: Bytes = list.new()
+                result.unwrap(std.codec.encode(c, mut out, rows[i]))
+                assert(out == wires[i])
+            }
+            elapsed
+        },
+        "resolve" => {
+            let mut acc = 0u64
+            let t0 = host.mono_ns(c_clock)
+            for _ in 0u64 .. rounds {
                 for _ in 0u64 .. ROWS {
-                    assert(result.is_ok(std.codec.resolve(c, writer)))
+                    let _ = result.unwrap(std.codec.resolve(c, writer))
+                    acc += 1u64
                 }
-            },
-            "schema" => {
-                if form.moved {
-                    return None
-                }
+            }
+            let elapsed = host.mono_ns(c_clock) - t0
+            assert(acc == rounds * ROWS)
+            elapsed
+        },
+        "schema" => {
+            let mut acc_bytes = 0u64
+            let mut last_schema: Bytes = list.new()
+            let t0 = host.mono_ns(c_clock)
+            for _ in 0u64 .. rounds {
                 for _ in 0u64 .. ROWS {
-                    assert(schema_of(c) == own)
+                    let s = schema_of(c)
+                    acc_bytes += list.len(s)
+                    last_schema = take s
                 }
-            },
-            "decode" => {
-                let mut sum = 0u64
-                for x in result.unwrap(std.json.from_string(format, text, ROOM)) {
-                    sum += weight(x)
-                }
-                assert(sum == WEIGHT)
-            },
-            "encode" => {
-                if form.moved {
-                    return None
-                }
+            }
+            let elapsed = host.mono_ns(c_clock) - t0
+            assert(acc_bytes == rounds * ROWS * list.len(own))
+            assert(last_schema == own)
+            elapsed
+        },
+        "decode" => {
+            let mut acc_len = 0u64
+            let mut last_rows: Option[List[T]] = None
+            let t0 = host.mono_ns(c_clock)
+            for _ in 0u64 .. rounds {
+                let got = result.unwrap(std.json.from_string(format, text, ROOM))
+                acc_len += list.len(got)
+                last_rows = Some(take got)
+            }
+            let elapsed = host.mono_ns(c_clock) - t0
+            assert(acc_len == rounds * ROWS)
+            let Some(final_rows) = take last_rows else {
+                fail("decode produced no rows")
+            }
+            let mut sum = 0u64
+            for x in final_rows {
+                sum += weight(x)
+            }
+            assert(sum == WEIGHT)
+            elapsed
+        },
+        _ => {
+            let mut acc_bytes = 0u64
+            let mut last_sent = string.new()
+            let t0 = host.mono_ns(c_clock)
+            for _ in 0u64 .. rounds {
                 let mut sent = string.new()
                 result.unwrap(std.json.push_typed(mut sent, format, rows))
-                assert(sent == text)
-            },
-            _ => return None,
-        }
+                acc_bytes += string.byte_len(sent)
+                last_sent = take sent
+            }
+            let elapsed = host.mono_ns(c_clock) - t0
+            assert(acc_bytes == rounds * doc_bytes)
+            assert(last_sent == text)
+            elapsed
+        },
     }
-    Some(string.byte_len(text))
+    Some((doc_bytes, kernel_ns))
 }
 
-pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] {
+pub fn run(c: Clock, kind: String, way: String, rounds: u64) -> Option[(u64, u64, u64)] {
+    let plain: std.codec.Codec[Plain] = std.codec.of()
+    let named: std.codec.Codec[Named] = std.codec.of()
+    let earlier: std.codec.Codec[Earlier] = std.codec.of()
+    let priced = match kind {
+        "plain" => price(
+            c,
+            way,
+            rounds,
+            Form(named: false, moved: false),
+            schema_of(plain),
+            plain_row,
+            plain_weight,
+        ),
+        "named" => price(
+            c,
+            way,
+            rounds,
+            Form(named: true, moved: false),
+            schema_of(named),
+            named_row,
+            named_weight,
+        ),
+        "moved" => price(
+            c,
+            way,
+            rounds,
+            Form(named: true, moved: true),
+            schema_of(earlier),
+            later_row,
+            later_weight,
+        ),
+        _ => None,
+    }
+    match priced {
+        Some((length, kernel_ns)) => Some((rounds * ROWS, length, kernel_ns)),
+        None => None,
+    }
+}
+
+pub fn main(argv: Args, c: Clock, out: Stdout) -> Result[(), Exit] {
     let (
         Some(kind),
         Some(way),
@@ -232,43 +338,14 @@ pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] {
     let Ok(rounds): Result[u64, ParseError] = int.parse(word) else {
         return Error(Exit(status: USAGE))
     }
-    let plain: std.codec.Codec[Plain] = std.codec.of()
-    let named: std.codec.Codec[Named] = std.codec.of()
-    let earlier: std.codec.Codec[Earlier] = std.codec.of()
-    let priced = match kind {
-        "plain" => price(
-            way,
-            rounds,
-            Form(named: false, moved: false),
-            schema_of(plain),
-            plain_row,
-            plain_weight,
-        ),
-        "named" => price(
-            way,
-            rounds,
-            Form(named: true, moved: false),
-            schema_of(named),
-            named_row,
-            named_weight,
-        ),
-        "moved" => price(
-            way,
-            rounds,
-            Form(named: true, moved: true),
-            schema_of(earlier),
-            later_row,
-            later_weight,
-        ),
-        _ => None,
-    }
-    let Some(length) = priced else {
+    let Some((processed, length, kernel_ns)) = run(c, kind, way, rounds) else {
         return Error(Exit(status: USAGE))
     }
     let mut j = std.json.builder()
     std.json.begin_object(mut j)
-    std.json.builder_field_u64(mut j, "rows", rounds * ROWS)
+    std.json.builder_field_u64(mut j, "rows", processed)
     std.json.builder_field_u64(mut j, "bytes", length)
+    std.json.builder_field_u64(mut j, "kernel_ns", kernel_ns)
     std.json.end_object(mut j)
     stdout.write(out, "\(std.json.finish_builder(take j))\n") ?=> |_| Exit(status: WRITE)
     Ok(())

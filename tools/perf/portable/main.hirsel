@@ -19,7 +19,8 @@ const PREPARE_S: u64 = 3600
 /// Starts the server when there is one, waits for its ready line, then runs the command alone.
 /// $1 is the working directory, $2 a directory for what the script leaves the runner, $3 whether
 /// to record the largest process, $4 whether to record the whole tree's memory, $5 the events to
-/// count, $6 the CPUs to stay on, $7 the ready prefix, $8 how many words name the server.
+/// count, $6 the CPUs to stay on, $7 whether to gate `perf stat` via `perf.ctl`/`perf.ack` FIFOs
+/// in $1 (`yes`/`no`), $8 the ready prefix, $9 how many words name the server.
 /// Output goes to files there, so the runner sleeps while the command runs. A byte on the
 /// runner's pipe marks the command's start and another its end, and the runner's monotonic
 /// clock times them. Counted commands run at fixed addresses, so equal work counts equally.
@@ -29,8 +30,8 @@ fn script() -> String {
         "set -u",
         "exec 3>&1 >\"$2/out\" 2>\"$2/err\" || exit 125",
         "cd -- \"$1\" || exit 125",
-        "side=$2 rss=$3 memory=$4 events=$5 cpus=$6 ready=$7 n=$8",
-        "shift 8",
+        "side=$2 rss=$3 memory=$4 events=$5 cpus=$6 fifo=$7 ready=$8 n=$9",
+        "shift 9",
         "unset XDG_RUNTIME_DIR",
         "server=(\"${@:1:n}\")",
         "shift \"$n\"",
@@ -55,7 +56,14 @@ fn script() -> String {
         "argv=()",
         "for word in \"$@\"; do argv+=(\"${word//'{port}'/$port}\"); done",
         "if [[ $rss == yes ]]; then argv=(/usr/bin/time -f %M -o \"$side/rss\" -- \"${argv[@]}\"); fi",
-        "if [[ -n $events ]]; then argv=(perf stat --no-big-num -x ';' -o \"$side/counts\" -e \"$events\" -- \"${argv[@]}\"); fi",
+        "if [[ -n $events ]]; then",
+        "  if [[ $fifo == yes ]]; then",
+        "    rm -f -- \"$1/perf.ctl\" \"$1/perf.ack\" && mkfifo -- \"$1/perf.ctl\" \"$1/perf.ack\" || exit 125",
+        "    argv=(perf stat -D -1 --control=\"fifo:$1/perf.ctl,$1/perf.ack\" --no-big-num -x ';' -o \"$side/counts\" -e \"$events\" -- \"${argv[@]}\")",
+        "  else",
+        "    argv=(perf stat --no-big-num -x ';' -o \"$side/counts\" -e \"$events\" -- \"${argv[@]}\")",
+        "  fi",
+        "fi",
         "if [[ -n $cpus ]]; then argv=(taskset -c \"$cpus\" \"${argv[@]}\"); fi",
         "if [[ -n $events ]]; then argv=(setarch \"$(uname -m)\" -R \"${argv[@]}\"); fi",
         "if [[ $memory == yes ]]; then",
@@ -86,12 +94,13 @@ const SCOPED: String =
 type Watch {
     rss: bool,
     memory: bool,
+    fifo: bool,
     events: List[String],
     cpus: String
 }
 
 fn unwatched() -> Watch {
-    Watch(rss: false, memory: false, events: list.new(), cpus: "")
+    Watch(rss: false, memory: false, fifo: false, events: list.new(), cpus: "")
 }
 
 /// The P-cores of a hybrid machine, whose E-cores count events on another unit.
@@ -470,7 +479,15 @@ fn launch(
     } else {
         clone(watch.cpus)
     }
-    for w in [clone(dir), clone(side), yes(watch.rss), yes(watch.memory), spelled, cpus] {
+    for w in [
+        clone(dir),
+        clone(side),
+        yes(watch.rss),
+        yes(watch.memory),
+        spelled,
+        cpus,
+        yes(watch.fifo),
+    ] {
         list.push(mut words, clone(w))
     }
     match server {
@@ -574,6 +591,7 @@ fn watch_of(env: Env, row: workload.Row) -> Watch waits {
     }
     if !list.is_empty(w.events) {
         w.cpus = kernel_line(env, PERFORMANCE_CPUS, "")
+        w.fifo = row.perf_window
     }
     w
 }
@@ -735,10 +753,12 @@ fn measure(
                 continue
             }
             let engine = clone(row.arms[i].engine)
-            let dir = "\(work)/\(row.id)-\(engine)-\(k)"
+            let sample_dir = "\(row.id)-\(engine)-\(k)"
+            let dir = "\(work)/\(sample_dir)"
             let mut here = clone(vars)
             list.push(mut here, ("sample", "\(k)"))
             list.push(mut here, ("work", clone(dir)))
+            list.push(mut here, ("sample_dir", take sample_dir))
             if list.contains(row.arms[i].argv, "{cpu}") {
                 if let Ok(status) = read(env, "/proc/self/status", 65536u64) {
                     if let Some(allowed) = proc_field(status, "Cpus_allowed_list") {

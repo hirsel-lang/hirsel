@@ -96,14 +96,15 @@ pub const EDITED: (
 ) = ("hirsel-compiler/check_scope.hirsel", "` was not found\"", "` cannot be found\"")
 
 /// A release build of the compiler in `run`, which holds `toolchain` and `compiler`.
-pub fn build(run: String, jobs: u64) -> List[String] {
+/// Timed builds never pass `--report-phases`; use `diagnostic_build` for an untimed breakdown.
+pub fn build_on(run: String, jobs: u64, cpu_list: String) -> List[String] {
     [
         "-C", "\(run)/compiler", "HOME=\(run)", "HIRSEL_CACHE_DIR=\(run)/cache",
         "HIRSEL_NO_RESIDENT=1",
         "HIRSEL_FORCE_BUILD_ID=compile-suite", "HIRSEL_MAX_JOBS=\(jobs)",
         "taskset",
         "-c",
-        cpus(jobs),
+        clone(cpu_list),
         "setarch",
         "-R", "\(run)/toolchain/hirsel",
         "build",
@@ -112,9 +113,31 @@ pub fn build(run: String, jobs: u64) -> List[String] {
         "--frozen",
         "--offline",
         "--json",
-        "--report-phases",
         "-o", "\(run)/image",
     ]
+}
+
+/// A timed release build on the default selected CPUs for `jobs`.
+pub fn build(run: String, jobs: u64) -> List[String] {
+    build_on(run, jobs, cpus(jobs))
+}
+
+/// An untimed diagnostic release build with `--report-phases`, split from the timed pass.
+pub fn diagnostic_build_on(run: String, jobs: u64, cpu_list: String) -> List[String] {
+    let cmd = build_on(run, jobs, cpu_list)
+    let mut out: List[String] = list.new()
+    for word in cmd {
+        if word == "-o" {
+            list.push(mut out, string.from("--report-phases"))
+        }
+        list.push(mut out, clone(word))
+    }
+    out
+}
+
+/// An untimed diagnostic release build on the default selected CPUs for `jobs`.
+pub fn diagnostic_build(run: String, jobs: u64) -> List[String] {
+    diagnostic_build_on(run, jobs, cpus(jobs))
 }
 
 /// The digest of what a row builds: its command and, for an edit, the change before it.
@@ -130,12 +153,321 @@ pub fn workload(mode: Mode, jobs: u64) -> String {
     std.sha256.hex(string.as_bytes(text))
 }
 
-/// The CPUs one job and four jobs get, each a core of its own.
+/// One logical CPU's placement in the host topology.
+pub type CpuSite: key {
+    cpu: u64,
+    numa_node: u64,
+    physical_core: u64
+}
+
+fn parse_cpulist_text(raw: String) -> Result[List[u64], String] {
+    let trimmed = string.trim(raw)
+    if string.byte_len(trimmed) == 0u64 {
+        return Error("empty cpulist")
+    }
+    let Some(xs) = host.machine.parse_cpulist("\(trimmed)\n") else {
+        return Error("invalid cpulist: \(trimmed)")
+    }
+    Ok(xs)
+}
+
+/// Parses allowed CPUs from `/proc/self/status` (`Cpus_allowed_list:`) or a bare kernel cpulist.
+pub fn parse_allowed_cpus(text: String) -> Result[List[u64], String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, "Cpus_allowed_list:") {
+            return parse_cpulist_text(string.from(rest))
+        }
+    }
+    parse_cpulist_text(text)
+}
+
+fn site_node(nodes: List[(u64, List[u64])], cpu: u64) -> u64 {
+    for (node_id, cpus_in_node) in nodes {
+        if list.contains(cpus_in_node, cpu) {
+            return node_id
+        }
+    }
+    0u64
+}
+
+fn site_physical_core(siblings: List[(u64, u64)], cpu: u64) -> u64 {
+    for (c, core) in siblings {
+        if c == cpu {
+            return core
+        }
+    }
+    cpu
+}
+
+/// Builds a CPU topology table from Linux sysfs files:
+/// `node_cpulists`: `(node_id, contents of /sys/devices/system/node/node<id>/cpulist)`
+/// `sibling_lists`: `(cpu_id, contents of /sys/devices/system/cpu/cpu<id>/topology/thread_siblings_list)`
+pub fn topology_from_sysfs(
+    node_cpulists: List[(u64, String)],
+    sibling_lists: List[(u64, String)],
+) -> Result[List[CpuSite], String] {
+    let mut nodes: List[(u64, List[u64])] = list.new()
+    let mut all_cpus: List[u64] = list.new()
+    for (node_id, cpulist_text) in node_cpulists {
+        let xs = parse_cpulist_text(cpulist_text)?
+        for c in xs {
+            if !list.contains(all_cpus, c) {
+                list.push(mut all_cpus, c)
+            }
+        }
+        list.push(mut nodes, (node_id, take xs))
+    }
+    let mut core_of: List[(u64, u64)] = list.new()
+    for (cpu_id, sib_text) in sibling_lists {
+        let sibs = parse_cpulist_text(sib_text)?
+        if list.is_empty(sibs) {
+            return Error("cpu \(cpu_id) has empty thread_siblings_list")
+        }
+        // `parse_cpulist` returns CPUs strictly ascending, so `sibs[0]` is canonical per core.
+        let core_id = sibs[0u64]
+        list.push(mut core_of, (cpu_id, core_id))
+        if !list.contains(all_cpus, cpu_id) {
+            list.push(mut all_cpus, cpu_id)
+        }
+        for s in sibs {
+            if !list.contains(all_cpus, s) {
+                list.push(mut all_cpus, s)
+            }
+        }
+    }
+    list.sort_ordered(mut all_cpus)
+    let mut out: List[CpuSite] = list.new()
+    for c in all_cpus {
+        list.push(
+            mut out,
+            CpuSite(
+                cpu: c,
+                numa_node: site_node(nodes, c),
+                physical_core: site_physical_core(core_of, c),
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn find_site(topology: List[CpuSite], cpu: u64) -> CpuSite {
+    for s in topology {
+        if s.cpu == cpu {
+            return clone(s)
+        }
+    }
+    CpuSite(cpu: cpu, numa_node: 0u64, physical_core: cpu)
+}
+
+fn node_partition(sites: List[CpuSite], node_id: u64) -> (List[u64], List[u64]) {
+    let mut seen_cores: List[u64] = list.new()
+    let mut primaries: List[u64] = list.new()
+    let mut siblings: List[u64] = list.new()
+    for s in sites {
+        if s.numa_node != node_id {
+            continue
+        }
+        if !list.contains(seen_cores, s.physical_core) {
+            list.push(mut seen_cores, s.physical_core)
+            list.push(mut primaries, s.cpu)
+        } else {
+            list.push(mut siblings, s.cpu)
+        }
+    }
+    (primaries, siblings)
+}
+
+/// Selects `jobs` CPUs from the allowed cpuset (`allowed_text`) using `topology`:
+/// 1. Never returns a CPU outside the allowed cpuset.
+/// 2. Prefers a single NUMA node with at least `jobs` distinct physical cores (avoiding SMT).
+/// 3. Next prefers a single NUMA node with at least `jobs` allowed logical CPUs (most physical
+///    cores first, lowest NUMA node on ties), taking physical primaries before SMT siblings.
+/// 4. Falls back across nodes only when no single node holds `jobs` allowed CPUs, still taking
+///    physical primaries before SMT siblings.
+/// Returned CPUs are sorted ascending.
+pub fn select_cpus(
+    allowed_text: String,
+    topology: List[CpuSite],
+    jobs: u64,
+) -> Result[List[u64], String] {
+    if jobs == 0u64 {
+        return Error("cannot select zero CPUs")
+    }
+    let allowed = parse_allowed_cpus(allowed_text)?
+    if list.len(allowed) < jobs {
+        return Error("requested \(jobs) CPUs but allowed cpuset only has \(list.len(allowed))")
+    }
+    let mut sites: List[CpuSite] = list.new()
+    let mut node_ids: List[u64] = list.new()
+    for c in allowed {
+        let s = find_site(topology, c)
+        if !list.contains(node_ids, s.numa_node) {
+            list.push(mut node_ids, s.numa_node)
+        }
+        list.push(mut sites, s)
+    }
+    list.sort_ordered(mut node_ids)
+
+    // Pass 1: lowest NUMA node with enough distinct physical cores (no SMT sharing).
+    for nid in node_ids {
+        let (primaries, _) = node_partition(sites, nid)
+        if list.len(primaries) >= jobs {
+            let mut chosen: List[u64] = list.new()
+            for i in 0u64 .. jobs {
+                list.push(mut chosen, primaries[i])
+            }
+            list.sort_ordered(mut chosen)
+            return Ok(chosen)
+        }
+    }
+
+    // Pass 2: single NUMA node with enough logical CPUs (maximize distinct physical cores).
+    let mut best_node: Option[u64] = None
+    let mut best_phys = 0u64
+    for nid in node_ids {
+        let (primaries, siblings) = node_partition(sites, nid)
+        let total = list.len(primaries) + list.len(siblings)
+        if total >= jobs && (option.is_none(best_node) || list.len(primaries) > best_phys) {
+            best_node = Some(nid)
+            best_phys = list.len(primaries)
+        }
+    }
+    if let Some(nid) = best_node {
+        let (primaries, siblings) = node_partition(sites, nid)
+        let mut chosen: List[u64] = list.new()
+        for c in primaries {
+            if list.len(chosen) < jobs {
+                list.push(mut chosen, c)
+            }
+        }
+        for c in siblings {
+            if list.len(chosen) < jobs {
+                list.push(mut chosen, c)
+            }
+        }
+        list.sort_ordered(mut chosen)
+        return Ok(chosen)
+    }
+
+    // Pass 3: span nodes only when no single node has enough allowed CPUs; primaries first.
+    let mut chosen: List[u64] = list.new()
+    for nid in node_ids {
+        let (primaries, _) = node_partition(sites, nid)
+        for c in primaries {
+            if list.len(chosen) < jobs {
+                list.push(mut chosen, c)
+            }
+        }
+    }
+    for nid in node_ids {
+        let (_, siblings) = node_partition(sites, nid)
+        for c in siblings {
+            if list.len(chosen) < jobs {
+                list.push(mut chosen, c)
+            }
+        }
+    }
+    list.sort_ordered(mut chosen)
+    Ok(chosen)
+}
+
+/// Formats a sorted list of CPU IDs as a comma-separated `taskset -c` argument.
+pub fn format_cpus(xs: List[u64]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(xs) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(xs[i])")
+    }
+    out
+}
+
+/// Convenience wrapper returning a `taskset -c` list string from `select_cpus`.
+pub fn select_cpus_list(
+    allowed_text: String,
+    topology: List[CpuSite],
+    jobs: u64,
+) -> Result[String, String] {
+    Ok(format_cpus(select_cpus(allowed_text, topology, jobs)?))
+}
+
+const PROC_BYTES_MAX: u64 = 65536u64
+
+fn read_sysfs_opt(root: Dir, path: String) -> Result[Option[String], String] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(root, mut out, path, PROC_BYTES_MAX) {
+        Ok(()) => Ok(Some(take out)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read \(path)"),
+    }
+}
+
+/// Reads `/proc/self/status` and Linux sysfs NUMA/SMT topology under `root` (pass `/` as `Dir`)
+/// and selects `jobs` allowed CPUs on one NUMA node, preferring distinct physical cores.
+pub fn detect_cpus(root: Dir, jobs: u64) -> Result[String, String] waits {
+    let mut status = string.new()
+    match std.file.read_string_bounded(root, mut status, "proc/self/status", PROC_BYTES_MAX) {
+        Ok(()) => (),
+        Error(_) => return Error("cannot read proc/self/status"),
+    }
+    let allowed = parse_allowed_cpus(clone(status))?
+    let mut node_entries: List[std.dir.Entry] = list.new()
+    match std.dir.list(root, mut node_entries, Some(string.from("sys/devices/system/node"))) {
+        Ok(()) => (),
+        Error(Io(NotFound)) => (),
+        Error(_) => return Error("cannot list sys/devices/system/node"),
+    }
+    let mut node_cpulists: List[(u64, String)] = list.new()
+    for entry in node_entries {
+        if let Some(rest) = string.strip_prefix(entry.name, "node") {
+            if let Ok(nid) = int.parse_uint(rest, 10) {
+                if let Some(
+                    text,
+                ) = read_sysfs_opt(root, "sys/devices/system/node/\(entry.name)/cpulist")? {
+                    list.push(mut node_cpulists, (nid, text))
+                }
+            }
+        }
+    }
+    let mut sibling_lists: List[(u64, String)] = list.new()
+    for c in allowed {
+        if let Some(
+            text,
+        ) = read_sysfs_opt(root, "sys/devices/system/cpu/cpu\(c)/topology/thread_siblings_list")? {
+            list.push(mut sibling_lists, (c, text))
+        }
+    }
+    let topo = topology_from_sysfs(node_cpulists, sibling_lists)?
+    select_cpus_list(status, topo, jobs)
+}
+
+fn default_i9_topology() -> List[CpuSite] {
+    [
+        CpuSite(cpu: 4u64, numa_node: 0u64, physical_core: 4u64),
+        CpuSite(cpu: 5u64, numa_node: 0u64, physical_core: 4u64),
+        CpuSite(cpu: 6u64, numa_node: 0u64, physical_core: 6u64),
+        CpuSite(cpu: 7u64, numa_node: 0u64, physical_core: 6u64),
+        CpuSite(cpu: 12u64, numa_node: 0u64, physical_core: 12u64),
+        CpuSite(cpu: 13u64, numa_node: 0u64, physical_core: 12u64),
+        CpuSite(cpu: 14u64, numa_node: 0u64, physical_core: 14u64),
+        CpuSite(cpu: 15u64, numa_node: 0u64, physical_core: 14u64),
+    ]
+}
+
+/// The default CPUs for `jobs` within the standard i9 lease cpuset (`4-7,12-15`), each a distinct
+/// physical core on NUMA node 0. Callers with host filesystem access should prefer `detect_cpus`.
 pub fn cpus(jobs: u64) -> String {
-    if jobs == 1u64 {
-        string.from("4")
+    let want = if jobs == 0u64 {
+        1u64
     } else {
-        string.from("4,6,8,10")
+        jobs
+    }
+    match select_cpus_list("4-7,12-15", default_i9_topology(), want) {
+        Ok(s) => s,
+        Error(_) => string.from("4"),
     }
 }
 
@@ -161,10 +493,15 @@ fn work_metrics() -> List[model.wire.MetricDecl] {
         list.push(mut ms, decl.optional(decl.tally(w)))
     }
     for name in reuse() {
-        list.push(mut ms, decl.tally(name))
+        let d = decl.tally(name)
+        if name == "body_checks" {
+            list.push(mut ms, decl.optional(take d))
+        } else {
+            list.push(mut ms, take d)
+        }
     }
     for name in reasons() {
-        list.push(mut ms, decl.tally("rechecked_\(name)"))
+        list.push(mut ms, decl.optional(decl.tally("rechecked_\(name)")))
     }
     for name in check_stages() {
         list.push(mut ms, decl.optional(decl.wall_ns("check_\(name)_ns")))
@@ -251,10 +588,12 @@ pub type Build: key {
 }
 
 /// What a build took from an earlier one, and why it checked the rest again.
+/// `reasons` and `body_checks` are present on diagnostic (`--report-phases`) builds and omitted on
+/// clean timed builds.
 pub type Reuse: key {
     bodies: u64,
-    reasons: List[(String, u64)],
-    body_checks: u64,
+    reasons: Option[List[(String, u64)]],
+    body_checks: Option[u64],
     lowering_hits: u64,
     probe_hits: u64,
     probe_misses: u64,
@@ -262,7 +601,8 @@ pub type Reuse: key {
 }
 
 /// One build from its row's evidence: the compiler's response, perf's counts and GNU time's
-/// peak RSS, and the record of the image it left.
+/// peak RSS, and the record of the image it left. Accepts both clean timed builds (`--json`) and
+/// diagnostic builds (`--json --report-phases`).
 pub fn read(
     mode: Mode,
     response: String,
@@ -279,16 +619,23 @@ pub fn read(
     region r {
         let doc = std.json.parse(r, response) ?=> |_| "the build report is not JSON"
         let result = std.json.object_field(doc, "result") ?=> |_| "the build needs a result object"
+        let has_counters = option.is_some(std.json.field(result, "counters"))
+        let has_invalidation = option.is_some(std.json.field(result, "invalidation"))
+        let has_stages = option.is_some(std.json.field(result, "stages"))
         if mode == Cold {
-            let Some(counts) = std.json.field(result, "counters") else {
-                return Error("the build has no counters")
-            }
-            if std.json.bool_field(counts, "std_prelowered") != Ok(false) {
-                return Error("cold build did not compile its standard library")
+            if let Some(counts) = std.json.field(result, "counters") {
+                if std.json.bool_field(counts, "std_prelowered") != Ok(false) {
+                    return Error("cold build did not compile its standard library")
+                }
             }
         }
-        let Some(take phases) = reported_phases(result)? else {
-            return Error("the build has no phases; build with --report-phases")
+        let phases = match reported_phases(result)? {
+            Some(take ps) => ps,
+            None => if has_counters || has_invalidation || has_stages {
+                return Error("the build has no phases; build with --report-phases")
+            } else {
+                list.new()
+            },
         }
         Ok(Build(
             mode: mode,
@@ -348,39 +695,19 @@ fn reported_stages(result: std.json.Json) -> Result[List[Stage], String] {
 }
 
 fn reported_reuse(result: std.json.Json, rows: List[Stage]) -> Result[Reuse, String] {
-    let (
-        Some(native),
-        Some(checks),
-    ) = (std.json.field(result, "native"), std.json.field(result, "invalidation")) else {
+    let Some(native) = std.json.field(result, "native") else {
         return Error("the build did not report its reuse")
     }
     let (
         Ok(lowering_hits),
         Ok(probe_hits),
         Ok(probe_misses),
-        Ok(bodies),
-        Some(Obj(why)),
     ) = (
         std.json.u64_field(native, "lowering_hits"),
         std.json.u64_field(native, "probe_hits"),
         std.json.u64_field(native, "probe_misses"),
-        std.json.u64_field(checks, "reused"),
-        std.json.field(checks, "reasons"),
     ) else {
         return Error("the build did not count its reuse")
-    }
-    let mut by_reason: List[(String, u64)] = list.new()
-    let given = std.json.index(why)
-    let mut at = 0u64
-    while let Some((name, value)) = std.json.shown(given, at) {
-        let Some(count) = std.json.as_u64(value) else {
-            return Error("reason \(name) is not a count")
-        }
-        if !list.contains(reasons(), name) {
-            return Error("the build names the unknown reason \(name)")
-        }
-        list.push(mut by_reason, (clone(name), count))
-        at += 1u64
     }
     let mut stages: List[(String, u64)] = []
     let mut body_checks: Option[u64] = None
@@ -394,13 +721,47 @@ fn reported_reuse(result: std.json.Json, rows: List[Stage]) -> Result[Reuse, Str
             body_checks = row.count
         }
     }
-    let Some(ran) = body_checks else {
-        return Error("the build did not count its body checks")
+    if let Some(checks) = std.json.field(result, "invalidation") {
+        let (
+            Ok(bodies),
+            Some(Obj(why)),
+        ) = (std.json.u64_field(checks, "reused"), std.json.field(checks, "reasons")) else {
+            return Error("the build did not count its reuse")
+        }
+        let mut by_reason: List[(String, u64)] = list.new()
+        let given = std.json.index(why)
+        let mut at = 0u64
+        while let Some((name, value)) = std.json.shown(given, at) {
+            let Some(count) = std.json.as_u64(value) else {
+                return Error("reason \(name) is not a count")
+            }
+            if !list.contains(reasons(), name) {
+                return Error("the build names the unknown reason \(name)")
+            }
+            list.push(mut by_reason, (clone(name), count))
+            at += 1u64
+        }
+        let Some(ran) = body_checks else {
+            return Error("the build did not count its body checks")
+        }
+        return Ok(Reuse(
+            bodies: bodies,
+            reasons: Some(take by_reason),
+            body_checks: Some(ran),
+            lowering_hits: lowering_hits,
+            probe_hits: probe_hits,
+            probe_misses: probe_misses,
+            stages: take stages,
+        ))
+    }
+    // Clean timed build without `--report-phases`: `result.reused` holds reused body count.
+    let Ok(bodies) = std.json.u64_field(result, "reused") else {
+        return Error("the build did not report its reuse")
     }
     Ok(Reuse(
         bodies: bodies,
-        reasons: take by_reason,
-        body_checks: ran,
+        reasons: None,
+        body_checks: body_checks,
         lowering_hits: lowering_hits,
         probe_hits: probe_hits,
         probe_misses: probe_misses,
@@ -473,13 +834,38 @@ fn reported_work(doc: std.json.Json, result: std.json.Json) -> Result[List[(Stri
                 list.push(mut out, (clone(name), n))
             }
         }
+    } else {
+        // Clean timed `hirsel build --json` without `--report-phases`.
+        for (name, field) in [("definitions", "checked_definitions"), ("rechecked", "rechecked")] {
+            let count = std.json.opt_u64_field(result, field)
+                ?=> |_| "invalid build counter \(field)"
+            if let Some(n) = count {
+                list.push(mut out, (clone(name), n))
+            }
+        }
+        if let Some(reach) = std.json.field(result, "reachable") {
+            let count = std.json.opt_u64_field(reach, "bodies")
+                ?=> |_| "invalid build counter reachable"
+            if let Some(n) = count {
+                list.push(mut out, (string.from("reachable"), n))
+            }
+        }
+        if let Some(native) = std.json.field(result, "native") {
+            for name in ["compiled", "reused"] {
+                let count = std.json.opt_u64_field(native, name)
+                    ?=> |_| "invalid build counter \(name)"
+                if let Some(n) = count {
+                    list.push(mut out, (clone(name), n))
+                }
+            }
+        }
     }
     Ok(take out)
 }
 
 /// The claim a build supports. A cold build checked every body, compiled units and reused none; an
-/// edit rechecked and compiled some and reused others. The reasons account for every rechecked
-/// body. Phases are only the declared ones, each at most once.
+/// edit rechecked and compiled some and reused others. When invalidation reasons are reported,
+/// they account for every rechecked body. Phases are only the declared ones, each at most once.
 pub fn verify(b: Build) -> Result[(), String] {
     let (
         Some(compiled),
@@ -497,12 +883,17 @@ pub fn verify(b: Build) -> Result[(), String] {
     if compiled == 0u64 {
         return Error(string.from("the build compiled nothing"))
     }
-    let mut explained = 0u64
-    for (_, n) in b.reuse.reasons {
-        explained += n
+    if rechecked == 0u64 {
+        return Error(string.from("the build rechecked no bodies"))
     }
-    if rechecked == 0u64 || explained != rechecked {
-        return Error("rechecked \(rechecked) bodies and gave reasons for \(explained)")
+    if let Some(rs) = b.reuse.reasons {
+        let mut explained = 0u64
+        for (_, n) in rs {
+            explained += n
+        }
+        if explained != rechecked {
+            return Error("rechecked \(rechecked) bodies and gave reasons for \(explained)")
+        }
     }
     if b.reuse.lowering_hits > compiled + reused {
         return Error(
@@ -564,12 +955,8 @@ pub fn metrics(b: Build) -> Result[List[model.wire.Metric], String] {
     }
     let native = option.unwrap_or(counted(b, "compiled"), 0u64)
         + option.unwrap_or(counted(b, "reused"), 0u64)
-    for (
-        name,
-        n,
-    ) in [
+    for (name, n) in [
         ("bodies_reused", b.reuse.bodies),
-        ("body_checks", b.reuse.body_checks),
         ("lowering_hits", b.reuse.lowering_hits),
         // Every native unit is either lowered or replayed.
         ("lowering_misses", native - b.reuse.lowering_hits),
@@ -578,14 +965,19 @@ pub fn metrics(b: Build) -> Result[List[model.wire.Metric], String] {
     ] {
         list.push(mut ms, decl.whole(name, n))
     }
-    for name in reasons() {
-        let mut n = 0u64
-        for (given, count) in b.reuse.reasons {
-            if given == name {
-                n = count
+    if let Some(ran) = b.reuse.body_checks {
+        list.push(mut ms, decl.whole("body_checks", ran))
+    }
+    if let Some(rs) = b.reuse.reasons {
+        for name in reasons() {
+            let mut n = 0u64
+            for (given, count) in rs {
+                if given == name {
+                    n = count
+                }
             }
+            list.push(mut ms, decl.whole("rechecked_\(name)", n))
         }
-        list.push(mut ms, decl.whole("rechecked_\(name)", n))
     }
     for (name, ns) in b.reuse.stages {
         list.push(mut ms, decl.whole("check_\(name)_ns", ns))
