@@ -446,6 +446,39 @@ pkg fn tiered_cache_refresh_grants(mut pager_cache: TieredCache) {
     list.truncate(mut pager_cache.reader_grants, kept)
 }
 
+// Takes a frame `policy` no longer charges out of the cache. One that another
+// holder still shares moves to overlap, whose room the caller has reserved.
+fn tiered_cache_release(mut pager_cache: TieredCache, key: TieredCacheKey, charge: u64) {
+    let (_, take retired) = option.unwrap(map.remove(mut pager_cache.entries, key))
+    if prof.enabled() {
+        prof.count(types.PROF_COUNTER_CACHE_EVICTIONS, types.PROF_ENTITY_CHECKPOINT, key.0, 1u64)
+    }
+    match arc.try_unwrap(take retired) {
+        Ok(_) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_RECLAIMED_BYTES,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    key.0,
+                    charge,
+                )
+            }
+        },
+        Error(take shared_frame) => {
+            pager_cache.overlap_bytes += charge
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_PINNED_BYTES,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    key.0,
+                    charge,
+                )
+            }
+            list.push(mut pager_cache.overlap, Some(take shared_frame))
+        },
+    }
+}
+
 // One S3-FIFO step (§13.2): true when it promoted, demoted or evicted a
 // frame, false when the cache is empty. An evicted frame another holder still
 // shares moves to overlap.
@@ -460,39 +493,7 @@ pkg fn tiered_cache_evict(mut pager_cache: TieredCache) -> Result[bool, store.Er
     match step {
         Moved => Ok(true),
         Ended(Evicted(key, charge, _)) => {
-            let (_, take retired) = option.unwrap(map.remove(mut pager_cache.entries, key))
-            if prof.enabled() {
-                prof.count(
-                    types.PROF_COUNTER_CACHE_EVICTIONS,
-                    types.PROF_ENTITY_CHECKPOINT,
-                    key.0,
-                    1u64,
-                )
-            }
-            match arc.try_unwrap(take retired) {
-                Ok(_) => {
-                    if prof.enabled() {
-                        prof.count(
-                            types.PROF_COUNTER_RECLAIMED_BYTES,
-                            types.PROF_ENTITY_CHECKPOINT,
-                            key.0,
-                            charge,
-                        )
-                    }
-                },
-                Error(take shared_frame) => {
-                    pager_cache.overlap_bytes += charge
-                    if prof.enabled() {
-                        prof.count(
-                            types.PROF_COUNTER_PINNED_BYTES,
-                            types.PROF_ENTITY_CHECKPOINT,
-                            key.0,
-                            charge,
-                        )
-                    }
-                    list.push(mut pager_cache.overlap, Some(take shared_frame))
-                },
-            }
+            tiered_cache_release(mut pager_cache, key, charge)
             Ok(true)
         },
         Ended(_) => Ok(false),
@@ -530,6 +531,10 @@ pkg fn tiered_cache_admit(mut pager_cache: TieredCache, frame: Arc[format.Tiered
     let _ = admit_pack_frame(mut pager_cache, None, frame)
 }
 
+// A place in a pack is only as good as the pack's ref: `lookup_pack_frame` serves
+// a frame only to the ref it was admitted under. So a frame held here under
+// another ref is dropped first, or it would keep `object`'s frame out for as long
+// as it stayed.
 // False only when temporarily held frames or Reader grants prevent admission.
 pkg fn admit_pack_frame(
     mut pager_cache: TieredCache,
@@ -537,8 +542,15 @@ pkg fn admit_pack_frame(
     frame: Arc[format.TieredFrame],
 ) -> bool waits {
     let key = tiered_cache_key(frame.identity)
-    if map.contains(pager_cache.entries, key) {
-        return true
+    if let Some((held, _)) = map.get(pager_cache.entries, key) {
+        if held == object {
+            return true
+        }
+        if let Error(_) = list.try_reserve(mut pager_cache.overlap, 1) {
+            return true
+        }
+        let old = option.unwrap(s3fifo_forget(mut pager_cache.policy, key))
+        tiered_cache_release(mut pager_cache, key, old)
     }
     let charge = tiered_frame_charge(frame)
     match tiered_cache_room(mut pager_cache, charge, true) {

@@ -131,6 +131,11 @@ fn erase_refuses_a_retirement_dated_before_its_signature(
 // turn's 65,536 steps always meets a turn point inside the merge.
 const GAP_CACHE_HELD: u64 = 66000
 
+const GAP_TURN_STEPS: u64 = 65536
+
+// More steps than a publish into a slot of two frames takes.
+const GAP_PUBLISH_STEPS: u64 = 2000
+
 type GapCacheOp: key + send = GapPut(u64) | GapRetire | GapLook
 
 // `GapSaw` is whether the slot retired, and the law's frames it holds as bits.
@@ -150,15 +155,15 @@ fn gap_cache_step(state: (bool, u64), op: GapCacheOp) -> ((bool, u64), GapCacheS
     }
 }
 
-fn gap_cache_slot() -> Latest[pages.CheckpointReadCache] {
+fn gap_cache_slot(held: u64) -> Latest[pages.CheckpointReadCache] {
     let mut cache = pages.empty_checkpoint_read_cache()
     cache.store = cache_law_store()
     cache.index = cache_law_root(1)
     let raw = arc.new(cache_law_bytes(1, 1))
-    for i in 0 .. GAP_CACHE_HELD {
+    for i in 0 .. held {
         cache_law_decode(mut cache.decoded, 2, CACHE_LAW_HELD_KEY + i, TieredValue(arc.share(raw)))
     }
-    cache.cached_bytes = int.narrow(GAP_CACHE_HELD)
+    cache.cached_bytes = int.narrow(held)
     latest.new(arc.new(take cache))
 }
 
@@ -176,7 +181,7 @@ fn gap_cache_apply(slot: Latest[pages.CheckpointReadCache], op: GapCacheOp) -> G
             GapDone
         },
         GapRetire => {
-            latest.publish(slot, arc.new(pages.retired_checkpoint_read_cache()))
+            pages.retire_checkpoint_read_cache(slot)
             GapDone
         },
         GapLook => {
@@ -216,93 +221,133 @@ fn gap_cache_actor(
     }
 }
 
+// One reader's publish against one rival, whose history with a last look must fit
+// one order in which a retired slot stays retired and an open one keeps every
+// published frame. The reader wakes its rival as it begins, so the rival runs at the
+// publish's first turn point, and `lead` moves that point. True when the rival ran
+// inside the publish.
+fn gap_cache_race(
+    tasks: Tasks,
+    take slot: Latest[pages.CheckpointReadCache],
+    rival: GapCacheOp,
+    lead: u64,
+    room: u64,
+) -> bool waits {
+    let (to, events) = channel.new::[GapCacheEvent](8)
+    let (first, first_go) = channel.new::[()](1)
+    let (second, second_go) = channel.new::[()](1)
+    let reader = task.spawn(
+        tasks,
+        bytes room,
+        0u64,
+        GapPut(1u64),
+        lead,
+        latest.handle(slot),
+        channel.sender(to),
+        take first_go,
+        Some(take second),
+        gap_cache_actor,
+    )
+    let other = task.spawn(
+        tasks,
+        bytes room,
+        1u64,
+        rival,
+        0u64,
+        latest.handle(slot),
+        take to,
+        take second_go,
+        None,
+        gap_cache_actor,
+    )
+    result.unwrap(channel.send(first, ()))
+    let mut history: std.sim.lincheck.History[
+        u64,
+        GapCacheOp,
+        GapCacheSeen,
+    ] = std.sim.lincheck.new()
+    let mut began = [0u64, 0u64]
+    let mut ended = [0u64, 0u64]
+    for tick in 1u64 .. 9 {
+        match result.unwrap(channel.receive(events)) {
+            GapBegin(id) => {
+                began[id] = tick
+            },
+            GapEnd(id, op, seen) => {
+                if ended[id] == 0 {
+                    ended[id] = tick
+                }
+                let _ = std.sim.lincheck.record(
+                    mut history,
+                    0u64,
+                    began[id],
+                    op,
+                    Returned(tick, seen),
+                )
+            },
+        }
+    }
+    result.unwrap(task.join(take reader))
+    result.unwrap(task.join(take other))
+    let last = gap_cache_apply(slot, GapLook)
+    let _ = std.sim.lincheck.record(mut history, 0u64, 9, GapLook, Returned(10, last))
+    let verdict = std.sim.lincheck.check(
+        history,
+        (false, 0u64),
+        gap_cache_step,
+        std.sim.lincheck.Bounds(steps: 1000000, states: 4096, bytes: 1048576),
+    )
+    if verdict != Linearizable {
+        let GapSaw(retired, bits) = last else {
+            fail("cache publish: the last look saw nothing")
+        }
+        fail(
+            "cache publish: no order explains the run at lead \(lead), which ends retired \(retired) with frames \(bits)",
+        )
+    }
+    ended[1u64] < ended[0u64]
+}
+
 // The writer retires a generation's slot, or another reader publishes, while a
-// reader's publish is inside its merge. The reader wakes its rival as it begins, so
-// the rival runs at the merge's first turn point, and `lead` moves that point. The
-// history of both, and a last look, must fit one order in which a retired slot
-// stays retired and an open one keeps every published frame.
+// reader's publish is inside a merge that outlasts a turn.
 @test
 fn a_cache_publish_never_undoes_what_landed_in_its_merge(tasks: Tasks) waits {
     for rival in [GapRetire, GapPut(2u64)] {
         for lead in [0u64, 17000u64, 41000u64] {
-            let slot = gap_cache_slot()
-            let (to, events) = channel.new::[GapCacheEvent](8)
-            let (first, first_go) = channel.new::[()](1)
-            let (second, second_go) = channel.new::[()](1)
-            let reader = task.spawn(
+            let within = gap_cache_race(
                 tasks,
-                bytes 33554432,
-                0u64,
-                GapPut(1u64),
-                lead,
-                latest.handle(slot),
-                channel.sender(to),
-                take first_go,
-                Some(take second),
-                gap_cache_actor,
-            )
-            let other = task.spawn(
-                tasks,
-                bytes 33554432,
-                1u64,
+                gap_cache_slot(GAP_CACHE_HELD),
                 rival,
-                0u64,
-                latest.handle(slot),
-                take to,
-                take second_go,
-                None,
-                gap_cache_actor,
+                lead,
+                33554432,
             )
-            result.unwrap(channel.send(first, ()))
-            let mut history: std.sim.lincheck.History[
-                u64,
-                GapCacheOp,
-                GapCacheSeen,
-            ] = std.sim.lincheck.new()
-            let mut began = [0u64, 0u64]
-            let mut ended = [0u64, 0u64]
-            for tick in 1u64 .. 9 {
-                match result.unwrap(channel.receive(events)) {
-                    GapBegin(id) => {
-                        began[id] = tick
-                    },
-                    GapEnd(id, op, seen) => {
-                        if ended[id] == 0 {
-                            ended[id] = tick
-                        }
-                        let _ = std.sim.lincheck.record(
-                            mut history,
-                            0u64,
-                            began[id],
-                            op,
-                            Returned(tick, seen),
-                        )
-                    },
-                }
+            if rival == GapRetire && !within {
+                fail("cache publish: the retirement at lead \(lead) missed the merge")
             }
-            result.unwrap(task.join(take reader))
-            result.unwrap(task.join(take other))
-            if let GapRetire = rival {
-                if ended[1u64] > ended[0u64] {
-                    fail("cache publish: the retirement at lead \(lead) missed the merge")
-                }
+        }
+    }
+}
+
+// The same race with a publish far shorter than a turn, and a lead that puts the
+// turn point on each of its steps in turn. The leads at which the rival runs inside
+// the publish are then one unbroken run, and seeing both of its ends shows that no
+// step was left out.
+@test
+fn a_cache_publish_has_no_step_at_which_it_undoes_a_rival(tasks: Tasks) waits {
+    for rival in [GapRetire, GapPut(2u64)] {
+        let mut edges = 0u64
+        let mut inside = false
+        for lead in GAP_TURN_STEPS - GAP_PUBLISH_STEPS .. GAP_TURN_STEPS + 1 {
+            let within = gap_cache_race(tasks, gap_cache_slot(2), rival, lead, 1048576)
+            if within != inside {
+                edges += 1
+                inside = within
             }
-            let last = gap_cache_apply(slot, GapLook)
-            let _ = std.sim.lincheck.record(mut history, 0u64, 9, GapLook, Returned(10, last))
-            let verdict = std.sim.lincheck.check(
-                history,
-                (false, 0u64),
-                gap_cache_step,
-                std.sim.lincheck.Bounds(steps: 1000000, states: 4096, bytes: 1048576),
+        }
+        if edges != 2 || inside {
+            fail(
+                "cache publish: the turn point crossed the publish's ends \(edges) times, not twice",
             )
-            if verdict != Linearizable {
-                let GapSaw(retired, bits) = last else {
-                    fail("cache publish: the last look saw nothing")
-                }
-                fail(
-                    "cache publish: no order explains the run at lead \(lead), which ends retired \(retired) with frames \(bits)",
-                )
-            }
         }
     }
 }
@@ -355,7 +400,7 @@ fn a_retired_base_is_never_bound_or_read_again() -> Result[(), Error] {
         let mut lent: Option[Arc[pages.CheckpointReadCache]] = None
         for step in 0u64 .. 3 {
             if step == retire_before {
-                latest.publish(slot, arc.new(pages.retired_checkpoint_read_cache()))
+                pages.retire_checkpoint_read_cache(slot)
             } else if retire_before == 3 && step == 2 {
                 latest.publish(slot, arc.share(cache))
             }
@@ -692,6 +737,169 @@ fn a_count_that_moves_against_its_operation_changes_no_key() -> Result[(), Error
     }
     if option.is_some(head_directory.patch(empty, base, without.root, single_delete_rows(held))) {
         fail("directory: a patch removed a row from an empty bank")
+    }
+    Ok(())
+}
+
+fn gap_pack_ref(which: u64) -> Option[pages.PackRef] {
+    if which == 0 {
+        None
+    } else {
+        Some(pages.PackRef(
+            writer: StoreId(hi: 1, lo: which),
+            seq: 7,
+            epoch: which,
+            len: 4096,
+            digest: which,
+        ))
+    }
+}
+
+type GapHeld {
+    round: u64,
+    which: u64,
+    len: u64
+}
+
+// Five places in a pack are offered and asked for under three refs, with room for
+// everything. Oracle: a place serves the ref it was last admitted under and no other,
+// the policy is charged for exactly those frames, and overlap for exactly the
+// displaced ones a caller still holds.
+@test
+fn a_cached_place_serves_the_ref_it_was_last_admitted_under() -> Result[(), Error] waits {
+    let mut draws = std.rand.new(30973, 7)
+    let mut ram = pager.new_tiered_cache(67108864)
+    let payload: Arc[Bytes] = arc.new(list.new())
+    let mut model: Map[u64, GapHeld] = map.new()
+    let mut lent: Map[u64, Arc[format.TieredFrame]] = map.new()
+    for round in 0u64 .. 4000 {
+        let stamp = 1 + std.rand.below(mut draws, 5)
+        let which = std.rand.below(mut draws, 3)
+        let held = map.get_or(model, stamp, GapHeld(round: 0, which: 3, len: 0))
+        if std.rand.below(mut draws, 3) == 0 {
+            let len = if held.which == which {
+                held.len
+            } else {
+                1 + std.rand.below(mut draws, 900)
+            }
+            let frame = l70_charged_frame(stamp, 24 + len, payload)
+            if !pager.admit_pack_frame(mut ram, gap_pack_ref(which), frame) {
+                fail("pack ref: round \(round) was refused with room to spare")
+            }
+            if held.which != which {
+                map.insert(mut model, stamp, GapHeld(round, which, len))
+            }
+        }
+        let now = map.get_or(model, stamp, GapHeld(round: 0, which: 3, len: 1))
+        let found = pager.lookup_pack_frame(
+            mut ram,
+            gap_pack_ref(which),
+            "gap",
+            l70_sized_target(stamp, now.len),
+        )?
+        if option.is_some(found) != (now.which == which) {
+            fail(
+                "pack ref: round \(round) asked place \(stamp) under ref \(which), held under \(now.which)",
+            )
+        }
+        if let Some(frame) = view found {
+            if std.rand.below(mut draws, 2) == 0 {
+                map.insert(mut lent, now.round, arc.share(frame))
+            }
+        }
+        if std.rand.below(mut draws, 16) == 0 {
+            lent = map.new()
+        }
+        let mut charged = 0u64
+        let mut displaced = 0u64
+        for (_, frame) in lent {
+            displaced += pager.tiered_frame_charge(frame)
+        }
+        for (_, current) in model {
+            charged += 24 + current.len
+            if map.contains(lent, current.round) {
+                displaced -= 24 + current.len
+            }
+        }
+        pager.tiered_cache_refresh_overlap(mut ram)
+        if ram.policy.used != charged || ram.overlap_bytes != displaced {
+            fail(
+                "pack ref: round \(round) charges \(ram.policy.used) and \(ram.overlap_bytes), not \(charged) and \(displaced)",
+            )
+        }
+    }
+    Ok(())
+}
+
+// A cut that relocates frames settles the deadlist cells and the packs' live bytes.
+// Oracle (§13.6a T8 steps 6 and 7): a cell goes exactly when its pack retires at the
+// cut, every other cell keeps its bytes, and a pack that stays loses exactly what
+// moved out of it. A cell left on a retired pack would name a pack no inventory
+// lists, and a cell lost from a pack that stays would leave its kill uncharged.
+@test
+fn a_relocating_cut_drops_exactly_the_cells_of_its_retiring_packs() -> Result[(), Error] {
+    let mut draws = std.rand.new(30974, 11)
+    for round in 0u64 .. 400 {
+        let mut packs = manifest.new_page_locations().packs
+        let mut rows = manifest.Lineage(forks: map.new(), cells: map.new())
+        let mut queue = manifest.no_cut_queue()
+        let mut stays: Map[u64, u64] = map.new()
+        for pack in 1u64 .. 8 {
+            let live = 4000 + std.rand.below(mut draws, 4000)
+            let row = pages.PagePack(class: 3, frames: 9, live, payload_bytes: 9000, index: 9000)
+            types
+                .capacity(manifest.disk_index_put(mut packs, pack, row, manifest.pack_edge_charge))?
+            let moved = std.rand.below(mut draws, 3) * std.rand.below(mut draws, 2000)
+            if moved != 0 {
+                list.push(mut queue.moved, (pack, moved))
+            }
+            if std.rand.below(mut draws, 3) == 0 {
+                list.push(mut queue.retiring, pack)
+            } else {
+                map.insert(mut stays, pack, live - moved)
+            }
+        }
+        for _ in 0 .. std.rand.below(mut draws, 24) {
+            let cell = manifest.LineageCell(
+                branch: int.narrow(std.rand.below(mut draws, 3)),
+                boundary: 1 + std.rand.below(mut draws, 3),
+                side: if std.rand.below(mut draws, 2) == 0 {
+                    LeftSide
+                } else {
+                    RightSide
+                },
+                interval: 0,
+                pack: 1 + std.rand.below(mut draws, 7),
+            )
+            map.insert(mut rows.cells, cell, 1 + std.rand.below(mut draws, 2000))
+        }
+        let before = clone(rows.cells)
+        manifest.settle_compaction(mut rows, queue, mut packs)?
+        let mut kept = 0u64
+        for (cell, bytes_killed) in before {
+            let expected = if map.contains(stays, cell.pack) {
+                kept += 1
+                bytes_killed
+            } else {
+                0u64
+            }
+            if map.get_or(rows.cells, cell, 0u64) != expected {
+                fail("deadlists: round \(round) kept the wrong cells on pack \(cell.pack)")
+            }
+        }
+        if map.len(rows.cells) != kept {
+            fail("deadlists: round \(round) made a cell")
+        }
+        for (pack, live) in stays {
+            let Some(row) = manifest.disk_index_get(packs, pack) else {
+                fail("deadlists: round \(round) lost pack \(pack)")
+            }
+            if row.live != live {
+                fail(
+                    "deadlists: round \(round) left pack \(pack) at \(row.live) live bytes, not \(live)",
+                )
+            }
+        }
     }
     Ok(())
 }
