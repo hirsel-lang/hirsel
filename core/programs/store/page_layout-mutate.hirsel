@@ -800,6 +800,17 @@ fn checked_leaf_apply_at(
             blob: Some(HotBlob(take shared_body)),
         )
     }
+    put_leaf_slot(mut page, incoming, position, hit, rightmost, mut next)
+}
+
+fn put_leaf_slot(
+    mut page: Page,
+    incoming: PageSlot,
+    position: u64,
+    hit: bool,
+    rightmost: bool,
+    mut next: u64,
+) -> Result[(Option[List[PagePiece]], bool), Error] {
     let extends = rightmost && !hit && position == count(page.image)
     let edit = private_put(mut page, incoming.row, incoming.kid, incoming.blob, position, hit)?
     if edit == Split {
@@ -808,12 +819,58 @@ fn checked_leaf_apply_at(
     Ok((None, edit == Shrunk))
 }
 
-fn insert_checked_private(
+scoped type InsertRow =
+    PreparedSlot(View[PageSlot])
+    | CheckedValue(View[Bytes], u64)
+    | CheckedShared(View[Bytes], View[Arc[Bytes]], u64)
+
+fn insert_leaf_at(
     mut page: Page,
     key: Bytes,
-    value: Bytes,
-    shared: Option[View[Arc[Bytes]]],
-    inline: u64,
+    row: InsertRow,
+    pos: u64,
+    hit: bool,
+    rightmost: bool,
+    mut next: u64,
+) -> Result[(Option[List[PagePiece]], bool), Error] {
+    match row {
+        PreparedSlot(incoming) => put_leaf_slot(mut page, incoming, pos, hit, rightmost, mut next),
+        CheckedValue(
+            value,
+            inline,
+        ) => checked_leaf_apply_at(
+            mut page,
+            pos,
+            hit,
+            key,
+            value,
+            None,
+            inline,
+            rightmost,
+            mut next,
+        ),
+        CheckedShared(
+            value,
+            shared,
+            inline,
+        ) => checked_leaf_apply_at(
+            mut page,
+            pos,
+            hit,
+            key,
+            value,
+            Some(view shared),
+            inline,
+            rightmost,
+            mut next,
+        ),
+    }
+}
+
+fn insert_child(
+    mut page: Page,
+    key: Bytes,
+    row: InsertRow,
     private_from: u64,
     rightmost: bool,
     expected_prior: Option[u32],
@@ -821,35 +878,23 @@ fn insert_checked_private(
     mut next: u64,
     load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
 ) -> Result[(Option[List[PagePiece]], bool), Error] {
-    let Some(slot) = descend(page.image, key) else {
-        let (position, hit) = search(page.image, key)
-        check_expected_prior(page.image, position, hit, expected_prior)?
-        return checked_leaf_apply_at(
-            mut page,
-            position,
-            hit,
-            key,
-            value,
-            shared,
-            inline,
-            rightmost,
-            mut next,
-        )
+    let slot = option.unwrap(descend(page.image, key))
+    let check_sib = match row {
+        PreparedSlot(_) => option.is_some(expected_prior),
+        _ => true,
     }
     let siblings = count(page.image)
     let extends = rightmost && slot + 1 == siblings
     let sib_cold = siblings > 1 && slot_is_cold(page.kids[sibling_index(slot, siblings)])
-    let child_guard = guard_shrink || sib_cold
+    let child_guard = guard_shrink || (check_sib && sib_cold)
     let mut loaded: Option[Arc[Page]] = None
     let (take revised, shrank) = match page.kids[slot] {
         HotPage(
             mut kid,
-        ) => insert_checked_path(
+        ) => insert_row_path(
             mut kid,
             key,
-            value,
-            shared,
-            inline,
+            row,
             private_from,
             extends,
             expected_prior,
@@ -859,12 +904,10 @@ fn insert_checked_private(
         )?,
         ColdPage(place) => {
             let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
-            let edited = insert_checked_path(
+            let edited = insert_row_path(
                 mut opened,
                 key,
-                value,
-                shared,
-                inline,
+                row,
                 private_from,
                 extends,
                 expected_prior,
@@ -881,7 +924,7 @@ fn insert_checked_private(
         slot,
         extends,
         sib_cold,
-        true,
+        check_sib,
         take loaded,
         take revised,
         shrank,
@@ -890,12 +933,10 @@ fn insert_checked_private(
     )
 }
 
-fn insert_checked_path(
+fn insert_row_path(
     mut root: Arc[Page],
     key: Bytes,
-    value: Bytes,
-    shared: Option[View[Arc[Bytes]]],
-    inline: u64,
+    row: InsertRow,
     private_from: u64,
     rightmost: bool,
     expected_prior: Option[u32],
@@ -905,8 +946,25 @@ fn insert_checked_path(
 ) -> Result[(Option[List[PagePiece]], bool), Error] {
     if level(root.image) == 0 {
         let (pos, hit) = search(root.image, key)
-        check_expected_prior(root.image, pos, hit, expected_prior)?
-        if guard_shrink && hit && leaf_value_shrinks(root.image, pos, list.len(value), inline) {
+        let check_first = match row {
+            PreparedSlot(_) => guard_shrink,
+            _ => true,
+        }
+        if check_first {
+            check_expected_prior(root.image, pos, hit, expected_prior)?
+        }
+        let shrink = guard_shrink
+            && hit
+            && match row {
+                PreparedSlot(_) => leaf_value_shrinks(root.image, pos, INLINE_MAX + 1, INLINE_MAX),
+                CheckedValue(value, inline)
+                    | CheckedShared(
+                        value,
+                        _,
+                        inline,
+                    ) => leaf_value_shrinks(root.image, pos, list.len(value), inline),
+            }
+        if shrink {
             let mut draft = copy_with_stamp(root, take_stamp(mut next)?)
             let (
                 take revised,
@@ -915,17 +973,7 @@ fn insert_checked_path(
                 .unwrap(arc.with_unique(
                 mut draft,
                 scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
-                    checked_leaf_apply_at(
-                        mut page,
-                        pos,
-                        hit,
-                        key,
-                        value,
-                        shared,
-                        inline,
-                        rightmost,
-                        mut next,
-                    )
+                    insert_leaf_at(mut page, key, row, pos, hit, rightmost, mut next)
                 },
             ))?
             if let Some(take parts) = take revised {
@@ -943,17 +991,10 @@ fn insert_checked_path(
                 mut page: Page,
                 mut cursor: u64,
             ) -> Result[(Option[List[PagePiece]], bool), Error] {
-                checked_leaf_apply_at(
-                    mut page,
-                    pos,
-                    hit,
-                    key,
-                    value,
-                    shared,
-                    inline,
-                    rightmost,
-                    mut cursor,
-                )
+                if !check_first {
+                    check_expected_prior(page.image, pos, hit, expected_prior)?
+                }
+                insert_leaf_at(mut page, key, row, pos, hit, rightmost, mut cursor)
             },
         )
     }
@@ -965,12 +1006,10 @@ fn insert_checked_path(
             mut page: Page,
             mut cursor: u64,
         ) -> Result[(Option[List[PagePiece]], bool), Error] {
-            insert_checked_private(
+            insert_child(
                 mut page,
                 key,
-                value,
-                shared,
-                inline,
+                row,
                 private_from,
                 rightmost,
                 expected_prior,
@@ -979,77 +1018,6 @@ fn insert_checked_path(
                 load,
             )
         },
-    )
-}
-
-fn insert_private(
-    mut page: Page,
-    incoming: PageSlot,
-    private_from: u64,
-    rightmost: bool,
-    expected_prior: Option[u32],
-    guard_shrink: bool,
-    mut next: u64,
-    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
-) -> Result[(Option[List[PagePiece]], bool), Error] {
-    let Some(slot) = descend(page.image, incoming.row.key) else {
-        let (position, hit) = search(page.image, incoming.row.key)
-        check_expected_prior(page.image, position, hit, expected_prior)?
-        let extends = rightmost && !hit && position == count(page.image)
-        let edit = private_put(mut page, incoming.row, incoming.kid, incoming.blob, position, hit)?
-        if edit == Split {
-            return Ok((
-                Some(split_insert(page, incoming, position, hit, extends, mut next)?),
-                false,
-            ))
-        }
-        return Ok((None, edit == Shrunk))
-    }
-    let siblings = count(page.image)
-    let extends = rightmost && slot + 1 == siblings
-    let sib_cold = siblings > 1 && slot_is_cold(page.kids[sibling_index(slot, siblings)])
-    let child_guard = guard_shrink || (option.is_some(expected_prior) && sib_cold)
-    let mut loaded: Option[Arc[Page]] = None
-    let (take revised, shrank) = match page.kids[slot] {
-        HotPage(
-            mut kid,
-        ) => insert_path_checked(
-            mut kid,
-            incoming,
-            private_from,
-            extends,
-            expected_prior,
-            child_guard,
-            mut next,
-            load,
-        )?,
-        ColdPage(place) => {
-            let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
-            let edited = insert_path_checked(
-                mut opened,
-                incoming,
-                private_from,
-                extends,
-                expected_prior,
-                child_guard,
-                mut next,
-                load,
-            )?
-            loaded = Some(take opened)
-            take edited
-        },
-    }
-    finish_insert_child(
-        mut page,
-        slot,
-        extends,
-        sib_cold,
-        option.is_some(expected_prior),
-        take loaded,
-        take revised,
-        shrank,
-        mut next,
-        load,
     )
 }
 
@@ -1074,66 +1042,16 @@ fn insert_path_checked(
     mut next: u64,
     load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
 ) -> Result[(Option[List[PagePiece]], bool), Error] {
-    if level(root.image) == 0 && guard_shrink {
-        let (pos, hit) = search(root.image, incoming.row.key)
-        if let Some(expected) = expected_prior {
-            let actual = if hit {
-                slot_prior(root.image, pos)
-            } else {
-                0u32
-            }
-            if actual != expected {
-                return Error(MalformedPage)
-            }
-        }
-        if hit && leaf_value_shrinks(root.image, pos, INLINE_MAX + 1, INLINE_MAX) {
-            let mut draft = copy_with_stamp(root, take_stamp(mut next)?)
-            let (
-                take revised,
-                shrank,
-            ) = option
-                .unwrap(arc.with_unique(
-                mut draft,
-                scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
-                    insert_private(
-                        mut page,
-                        incoming,
-                        private_from,
-                        rightmost,
-                        None,
-                        false,
-                        mut next,
-                        load,
-                    )
-                },
-            ))?
-            if let Some(take parts) = take revised {
-                return Ok((Some(take parts), shrank))
-            }
-            let mut one: List[PagePiece] = list.with_capacity(1)
-            list.push(mut one, PagePiece(root: take draft, separator: list.new()))
-            return Ok((Some(take one), shrank))
-        }
-    }
-    edit_stamped(
+    insert_row_path(
         mut root,
+        incoming.row.key,
+        PreparedSlot(view incoming),
         private_from,
+        rightmost,
+        expected_prior,
+        guard_shrink,
         mut next,
-        scoped fn(
-            mut page: Page,
-            mut cursor: u64,
-        ) -> Result[(Option[List[PagePiece]], bool), Error] {
-            insert_private(
-                mut page,
-                incoming,
-                private_from,
-                rightmost,
-                expected_prior,
-                guard_shrink,
-                mut cursor,
-                load,
-            )
-        },
+        load,
     )
 }
 
@@ -1723,15 +1641,13 @@ pkg fn insert_checked_resolved(
             return Ok(())
         }
     }
-    let (
-        take revised,
-        _,
-    ) = insert_checked_path(
+    let (take revised, _) = insert_row_path(
         mut root,
         key,
-        value,
-        shared,
-        inline,
+        match shared {
+            None => CheckedValue(view value, inline),
+            Some(body) => CheckedShared(view value, body, inline),
+        },
         private_from,
         rightmost,
         expected_prior,

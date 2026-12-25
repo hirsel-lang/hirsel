@@ -11,7 +11,26 @@ type RawChunkProgress {
     byte_cursor: u64
 }
 
-fn apply_raw_table_run(
+type RawCommit {
+    payload: manifest.JournalChunkPayload,
+    end: u64,
+    version: u64,
+    wall: u64,
+    count: u64,
+    start: u64
+}
+
+fn accept_raw_commit(mut p: RawChunkProgress, frame: RawCommit) {
+    p.head = frame.version
+    p.wall = frame.wall
+    p.frames += 1
+    p.accepted += frame.end - p.at
+    p.at = frame.end
+    p.op_cursor = 0
+    p.byte_cursor = 0
+}
+
+fn next_raw_commit(
     file: String,
     context: format.DiskContext,
     chunk: Bytes,
@@ -22,26 +41,11 @@ fn apply_raw_table_run(
     verify_checksum: bool,
     mut binding: Bytes,
     mut zstd: manifest.JournalZstdScratch,
-    first_decoded: bool,
     active_br: u32,
     txn_limit: u64,
-    value_limit: u64,
-    inline: u64,
-    target_cid: u32,
-    mut coll_root: Arc[page_layout.Page],
-    mut next_stamp: u64,
     mut p: RawChunkProgress,
-    mut stop_kind: RawChunkStop,
-    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
-) -> Result[(), page_layout.Error] {
-    let empty_collection = page_layout.empty(0, 0, Collection)
-    let mut skip_first_check = true
-    let mut already_decoded = first_decoded
+) -> Result[RawCommit, RawChunkStop] {
     while p.at < stop limit stop {
-        let check_now = verify_checksum && p.op_cursor == 0 && !skip_first_check
-        let decode_now = !already_decoded
-        skip_first_check = false
-        already_decoded = false
         let (
             kind,
             end,
@@ -54,81 +58,124 @@ fn apply_raw_table_run(
             file_size,
             durable_end,
             p.at,
-            check_now,
-            decode_now,
+            verify_checksum && p.op_cursor == 0,
+            true,
             page_layout.ZSTD1_LOGICAL_MAX,
             mut binding,
             mut zstd,
         ) {
-            Ok(ChunkNeed(_)) => break,
+            Ok(ChunkNeed(_)) => return Error(ChunkDone),
             Ok(ChunkSkip(_, next_at)) => {
                 p.at = next_at
                 continue
             },
             Ok(ChunkEvent(k, e, pl)) => (k, e, pl),
-            Error(take problem) => {
-                stop_kind = ChunkFault(take problem)
-                break
-            },
+            Error(take problem) => return Error(ChunkFault(take problem)),
         }
         if kind != 0x0011 {
-            stop_kind = NeedFallback
-            break
+            return Error(NeedFallback)
         }
         let raw = match payload {
             ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
             ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
         }
         if list.len(raw) < 26 || raw[20u64] != 1u8 || raw[21u64] != 0u8 {
-            stop_kind = NeedFallback
-            break
+            return Error(NeedFallback)
         }
         let br: u32 = list.word_le(raw, 0)
         if br != active_br {
-            stop_kind = NeedFallback
-            break
+            return Error(NeedFallback)
         }
         let commit_version: u64 = list.word_le(raw, 4)
         let wall: u64 = list.word_le(raw, 12)
         if int.checked_add(p.head, 1) != Some(commit_version) {
-            stop_kind = ChunkFault(format.disk_fault(file, 0, Gap(commit_version)))
-            break
+            return Error(ChunkFault(format.disk_fault(file, 0, Gap(commit_version))))
         }
         if list.len(raw) > txn_limit {
-            stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
-            break
+            return Error(ChunkFault(format.disk_fault(file, 0, Malformed)))
         }
         let mut op_at = 22u64
-        let op_count = match format.disk_count(file, raw, mut op_at, 9) {
+        let count = match format.disk_count(file, raw, mut op_at, 9) {
             Ok(n) => n,
-            Error(take problem) => {
-                stop_kind = ChunkFault(take problem)
-                break
+            Error(take problem) => return Error(ChunkFault(take problem)),
+        }
+        if count > 8 {
+            return Error(NeedFallback)
+        }
+        let frame = RawCommit(
+            payload,
+            end,
+            version: commit_version,
+            wall,
+            count,
+            start: if p.op_cursor == 0 {
+                op_at
+            } else {
+                p.byte_cursor
             },
+        )
+        if count != 0 {
+            return Ok(frame)
         }
-        if op_count == 0 {
-            if op_at != list.len(raw) {
-                stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
-                break
-            }
-            p.head = commit_version
-            p.wall = wall
-            p.frames += 1u64
-            p.accepted += end - p.at
-            p.at = end
-            p.op_cursor = 0u64
-            p.byte_cursor = 0u64
-            continue
+        if op_at != list.len(raw) {
+            return Error(ChunkFault(format.disk_fault(file, op_at, Malformed)))
         }
-        if op_count > 8 {
-            stop_kind = NeedFallback
-            break
+        accept_raw_commit(mut p, frame)
+    }
+    Error(ChunkDone)
+}
+
+fn raw_table_target(tree: pages.PageTree, raw: Bytes, start: u64) -> Option[u32] {
+    if start > list.len(raw)
+        || list.len(raw) - start < 9
+        || (raw[start] != 1u8 && raw[start] != 2u8)
+        || (list.word_le(raw, start + 1) : u32) < 4 {
+        return None
+    }
+    let Some(
+        descriptor,
+    ) = page_layout.lookup(tree.root, list.slice(raw, start + 5, start + 9)) else {
+        return None
+    }
+    let (kind, tiered, _) = pager.journal_collection_descriptor(descriptor)
+    if kind == LogCollection || kind == CellCollection || option.is_some(tiered) {
+        return None
+    }
+    Some(list.word_be(raw, start + 5))
+}
+
+fn apply_raw_table_run(
+    file: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    stop: u64,
+    verify_checksum: bool,
+    mut binding: Bytes,
+    mut zstd: manifest.JournalZstdScratch,
+    first: RawCommit,
+    active_br: u32,
+    txn_limit: u64,
+    value_limit: u64,
+    inline: u64,
+    target_cid: u32,
+    mut coll_root: Arc[page_layout.Page],
+    mut next_stamp: u64,
+    mut p: RawChunkProgress,
+    mut stop_kind: RawChunkStop,
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), page_layout.Error] {
+    let empty_collection = page_layout.empty(0, 0, Collection)
+    let mut frame = first
+    while p.at < stop limit stop {
+        let raw = match frame.payload {
+            ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
+            ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
         }
-        let mut cur_at = if p.op_cursor == 0 {
-            op_at
-        } else {
-            p.byte_cursor
-        }
+        let op_count = frame.count
+        let mut cur_at = frame.start
         let mut cur_op = p.op_cursor
         let mut switched = false
         while cur_op < op_count limit op_count {
@@ -259,13 +306,28 @@ fn apply_raw_table_run(
             stop_kind = ChunkFault(format.disk_fault(file, cur_at, Malformed))
             break
         }
-        p.head = commit_version
-        p.wall = wall
-        p.frames += 1u64
-        p.accepted += end - p.at
-        p.at = end
-        p.op_cursor = 0u64
-        p.byte_cursor = 0u64
+        accept_raw_commit(mut p, frame)
+        frame = match next_raw_commit(
+            file,
+            context,
+            chunk,
+            chunk_base,
+            file_size,
+            durable_end,
+            stop,
+            verify_checksum,
+            mut binding,
+            mut zstd,
+            active_br,
+            txn_limit,
+            mut p,
+        ) {
+            Ok(next) => next,
+            Error(take reason) => {
+                stop_kind = take reason
+                break
+            },
+        }
     }
     Ok(())
 }
@@ -339,149 +401,35 @@ pkg fn journal_apply_raw_chunk_in_place(
             let is_coll_map = pages.tree_domain(owned_roots.collections) == CollectionMap
             let inline = owned_roots.collections.inline
             while p.at < stop limit stop {
-                let (
-                    kind,
-                    end,
-                    payload,
-                ) = match manifest.step_journal_chunk(
+                let frame = match next_raw_commit(
                     file,
                     context,
                     chunk,
                     chunk_base,
                     file_size,
                     durable_end,
-                    p.at,
-                    verify_checksum && p.op_cursor == 0,
-                    true,
-                    page_layout.ZSTD1_LOGICAL_MAX,
+                    stop,
+                    verify_checksum,
                     mut binding,
                     mut zstd,
+                    active_br,
+                    txn_limit,
+                    mut p,
                 ) {
-                    Ok(ChunkNeed(_)) => break,
-                    Ok(ChunkSkip(_, next_at)) => {
-                        p.at = next_at
-                        continue
-                    },
-                    Ok(ChunkEvent(k, e, pl)) => (k, e, pl),
-                    Error(take problem) => {
-                        stop_kind = ChunkFault(take problem)
+                    Ok(next) => next,
+                    Error(take reason) => {
+                        stop_kind = take reason
                         break
                     },
                 }
-                if kind != 0x0011 {
-                    stop_kind = NeedFallback
-                    break
-                }
-                let is_zstd = payload == ChunkZstd
-                let mut commit_version = 0u64
-                let mut wall = 0u64
-                let mut op_count = 0u64
-                let mut cur_start = 0u64
-                let mut plain_target_cid: Option[u32] = None
-                let mut header_break = false
-                let mut header_continue = false
-                {
-                    let raw = match payload {
+                let plain_target_cid = if is_coll_map {
+                    let raw = match frame.payload {
                         ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
                         ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
                     }
-                    if list.len(raw) < 26 || raw[20u64] != 1u8 || raw[21u64] != 0u8 {
-                        stop_kind = NeedFallback
-                        header_break = true
-                    } else {
-                        let br: u32 = list.word_le(raw, 0)
-                        commit_version = list.word_le(raw, 4)
-                        wall = list.word_le(raw, 12)
-                        if br != active_br {
-                            stop_kind = NeedFallback
-                            header_break = true
-                        } else if int.checked_add(p.head, 1) != Some(commit_version) {
-                            stop_kind = ChunkFault(format.disk_fault(file, 0, Gap(commit_version)))
-                            header_break = true
-                        } else if list.len(raw) > txn_limit {
-                            stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
-                            header_break = true
-                        } else {
-                            let mut op_at = 22u64
-                            match format.disk_count(file, raw, mut op_at, 9) {
-                                Ok(n) => {
-                                    op_count = n
-                                    if op_count == 0 {
-                                        if op_at != list.len(raw) {
-                                            stop_kind = ChunkFault(format.disk_fault(
-                                                file,
-                                                op_at,
-                                                Malformed,
-                                            ))
-                                            header_break = true
-                                        } else {
-                                            p.head = commit_version
-                                            p.wall = wall
-                                            p.frames += 1u64
-                                            p.accepted += end - p.at
-                                            p.at = end
-                                            p.op_cursor = 0u64
-                                            p.byte_cursor = 0u64
-                                            header_continue = true
-                                        }
-                                    } else if op_count > 8 {
-                                        stop_kind = NeedFallback
-                                        header_break = true
-                                    } else {
-                                        cur_start = if p.op_cursor == 0 {
-                                            op_at
-                                        } else {
-                                            p.byte_cursor
-                                        }
-                                        if is_coll_map
-                                            && cur_start + 9 <= list.len(raw)
-                                            && (raw[cur_start] == 1u8 || raw[cur_start] == 2u8) {
-                                            let key_len: u32 = list.word_le(raw, cur_start + 1)
-                                            if key_len >= 4 {
-                                                let cid_slice = list.slice(
-                                                    raw,
-                                                    cur_start + 5,
-                                                    cur_start + 9,
-                                                )
-                                                if let Some(
-                                                    descriptor,
-                                                ) = page_layout.lookup(
-                                                    owned_roots.collections.root,
-                                                    cid_slice,
-                                                ) {
-                                                    let (
-                                                        coll_kind,
-                                                        tiered_descriptor,
-                                                        _,
-                                                    ) = pager.journal_collection_descriptor(
-                                                        descriptor,
-                                                    )
-                                                    if coll_kind != LogCollection
-                                                        && coll_kind != CellCollection
-                                                        && option.is_none(tiered_descriptor) {
-                                                        plain_target_cid = Some(list.word_be(
-                                                            raw,
-                                                            cur_start + 5,
-                                                        ))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                                Error(take problem) => {
-                                    stop_kind = ChunkFault(take problem)
-                                    header_break = true
-                                },
-                            }
-                        }
-                    }
-                }
-                if header_break {
-                    break
-                }
-                if header_continue {
-                    continue
+                    raw_table_target(owned_roots.collections, raw, frame.start)
+                } else {
+                    None
                 }
                 // Fast run: hold the active Table collection's root open across all
                 // consecutive commits/ops targeting the same collection in this chunk!
@@ -520,7 +468,7 @@ pkg fn journal_apply_raw_chunk_in_place(
                                 verify_checksum,
                                 mut binding,
                                 mut zstd,
-                                is_zstd,
+                                frame,
                                 active_br,
                                 txn_limit,
                                 value_limit,
@@ -561,18 +509,18 @@ pkg fn journal_apply_raw_chunk_in_place(
                         },
                     }
                 }
-                let raw = match payload {
+                let raw = match frame.payload {
                     ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
                     ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
                 }
-                let mut cur_at = cur_start
+                let mut cur_at = frame.start
                 let mut cur_op = p.op_cursor
                 let mut next_node = p.next_node
                 let mut fell_back = false
                 let res = apply_raw_data_ops(
                     file,
                     raw,
-                    op_count,
+                    frame.count,
                     value_limit,
                     defer_canonical,
                     mut owned_roots.collections,
@@ -593,13 +541,7 @@ pkg fn journal_apply_raw_chunk_in_place(
                     stop_kind = NeedFallback
                     break
                 }
-                p.head = commit_version
-                p.wall = wall
-                p.frames += 1u64
-                p.accepted += end - p.at
-                p.at = end
-                p.op_cursor = 0u64
-                p.byte_cursor = 0u64
+                accept_raw_commit(mut p, frame)
             }
             let _ = cell.replace(roots_slot, Some(take owned_roots))
             if list.len(binding) != 0 {

@@ -789,47 +789,6 @@ pkg fn collection_kind(tree: PageTree, key: Bytes) -> Option[page_descriptor.Col
     }
 }
 
-pkg fn put_page_row(
-    mut tree: PageTree,
-    key: Bytes,
-    value: Bytes,
-    private_from: u64,
-    mut ids: u64,
-) -> Result[(), store.Error] {
-    if tree_domain(tree) != CollectionMap {
-        return page_result(page_layout.insert(
-            mut tree.root,
-            key,
-            value,
-            None,
-            tree.inline,
-            private_from,
-            mut ids,
-        ))
-    }
-    if list.len(key) < 4 {
-        return Error(Limit(Key))
-    }
-    let collection_key = list.slice(key, 0, 4)
-    if let None = page_layout.collection_child(tree.root, collection_key) {
-        return Error(Stale(list.word_be(key, 0)))
-    }
-    let inline = tree.inline
-    let suffix = list.slice(key, 4, list.len(key))
-    page_result(page_layout.edit_collection(
-        mut tree.root,
-        collection_key,
-        private_from,
-        mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert(mut root, suffix, value, None, inline, private_from, mut stamps)
-        },
-    ))
-}
-
 pkg fn blob_row_prior(tree: PageTree, key: Bytes) -> u32 {
     let Some(root) = page_layout.collection_child(tree.root, list.slice(key, 0, 4)) else {
         return 0
@@ -902,6 +861,185 @@ pkg fn row_prior_resolved(
     leaf_prior_resolved(root, list.slice(key, 4, list.len(key)), load)
 }
 
+scoped type PageRowEdit =
+    WriteRow(View[Bytes])
+    | WriteShared(View[Arc[Bytes]])
+    | CheckRow(View[Bytes], Option[u32])
+    | LinkBlob(page_layout.BlobRef, View[Option[Arc[Bytes]]], Option[u32])
+    | DropRow
+    | CheckDrop(Option[u32])
+
+fn resident_row_load(
+    _ptr: page_layout.PagePtr,
+) -> Result[Arc[page_layout.Page], page_layout.Error] {
+    Error(MalformedPage)
+}
+
+fn edit_page_row(
+    mut root: Arc[page_layout.Page],
+    key: Bytes,
+    edit: PageRowEdit,
+    inline: u64,
+    empty: Option[Arc[page_layout.Page]],
+    private_from: u64,
+    mut ids: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[bool, page_layout.Error] {
+    match edit {
+        WriteRow(
+            value,
+        ) => page_layout.insert_resolved(
+            mut root,
+            key,
+            value,
+            None,
+            None,
+            inline,
+            private_from,
+            false,
+            mut ids,
+            load,
+        )?,
+        WriteShared(
+            value,
+        ) => page_layout.insert_shared_resolved(
+            mut root,
+            key,
+            value,
+            inline,
+            private_from,
+            false,
+            mut ids,
+            load,
+        )?,
+        CheckRow(
+            value,
+            prior,
+        ) => page_layout.insert_checked_resolved(
+            mut root,
+            key,
+            value,
+            None,
+            inline,
+            private_from,
+            false,
+            prior,
+            mut ids,
+            load,
+        )?,
+        LinkBlob(
+            reference,
+            resident,
+            prior,
+        ) => page_layout.insert_blob_ref_checked(
+            mut root,
+            key,
+            reference,
+            resident,
+            private_from,
+            prior,
+            mut ids,
+            load,
+        )?,
+        DropRow => {
+            let Some(blank) = view empty else {
+                fail("store: missing empty collection page")
+            }
+            return page_layout.remove_resolved(mut root, key, blank, private_from, mut ids, load)
+        },
+        CheckDrop(prior) => {
+            let Some(blank) = view empty else {
+                fail("store: missing empty collection page")
+            }
+            return page_layout.remove_checked_resolved(
+                mut root,
+                key,
+                blank,
+                private_from,
+                prior,
+                mut ids,
+                load,
+            )
+        },
+    }
+    Ok(true)
+}
+
+fn mutate_page_row(
+    mut tree: PageTree,
+    key: Bytes,
+    edit: PageRowEdit,
+    private_from: u64,
+    mut ids: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[bool, page_layout.Error] {
+    let domain = tree_domain(tree)
+    let inline = tree.inline
+    if domain != CollectionMap {
+        let empty = match edit {
+            DropRow | CheckDrop(_) => Some(page_layout.empty(0, 0, domain)),
+            _ => None,
+        }
+        return edit_page_row(mut tree.root, key, edit, inline, empty, private_from, mut ids, load)
+    }
+    if list.len(key) < 4 {
+        return Error(MalformedPage)
+    }
+    let empty = view tree.empty_collection
+    let suffix = list.slice(key, 4, list.len(key))
+    let mut changed = false
+    page_layout.edit_collection_resolved(
+        mut tree.root,
+        list.slice(key, 0, 4),
+        private_from,
+        mut ids,
+        scoped fn(
+            mut root: Arc[page_layout.Page],
+            mut stamps: u64,
+        ) -> Result[(), page_layout.Error] {
+            changed = edit_page_row(
+                mut root,
+                suffix,
+                edit,
+                inline,
+                empty,
+                private_from,
+                mut stamps,
+                load,
+            )?
+            Ok(())
+        },
+        load,
+    )?
+    Ok(changed)
+}
+
+pkg fn put_page_row(
+    mut tree: PageTree,
+    key: Bytes,
+    value: Bytes,
+    private_from: u64,
+    mut ids: u64,
+) -> Result[(), store.Error] {
+    if tree_domain(tree) == CollectionMap {
+        if list.len(key) < 4 {
+            return Error(Limit(Key))
+        }
+        if let None = page_layout.collection_child(tree.root, list.slice(key, 0, 4)) {
+            return Error(Stale(list.word_be(key, 0)))
+        }
+    }
+    let _ = page_result(mutate_page_row(
+        mut tree,
+        key,
+        WriteRow(view value),
+        private_from,
+        mut ids,
+        resident_row_load,
+    ))?
+    Ok(())
+}
+
 pkg fn put_checked_page_row_resolved(
     mut tree: PageTree,
     key: Bytes,
@@ -911,50 +1049,15 @@ pkg fn put_checked_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    if tree_domain(tree) != CollectionMap {
-        return page_layout.insert_checked_resolved(
-            mut tree.root,
-            key,
-            value,
-            None,
-            tree.inline,
-            private_from,
-            false,
-            expected_prior,
-            mut ids,
-            load,
-        )
-    }
-    if list.len(key) < 4 {
-        return Error(MalformedPage)
-    }
-    let collection_key = list.slice(key, 0, 4)
-    let inline = tree.inline
-    let suffix = list.slice(key, 4, list.len(key))
-    page_layout.edit_collection_resolved(
-        mut tree.root,
-        collection_key,
+    let _ = mutate_page_row(
+        mut tree,
+        key,
+        CheckRow(view value, expected_prior),
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_checked_resolved(
-                mut root,
-                suffix,
-                value,
-                None,
-                inline,
-                private_from,
-                false,
-                expected_prior,
-                mut stamps,
-                load,
-            )
-        },
         load,
-    )
+    )?
+    Ok(())
 }
 
 pkg fn put_direct_checked_page_row_resolved(
@@ -967,29 +1070,15 @@ pkg fn put_direct_checked_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    let suffix = list.slice(key, 4, list.len(key))
-    page_layout.edit_collection_resolved(
-        mut tree.root,
-        list.slice(key, 0, 4),
+    let _ = mutate_page_row(
+        mut tree,
+        key,
+        LinkBlob(reference, view resident, expected_prior),
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_blob_ref_checked(
-                mut root,
-                suffix,
-                reference,
-                resident,
-                private_from,
-                expected_prior,
-                mut stamps,
-                load,
-            )
-        },
         load,
-    )
+    )?
+    Ok(())
 }
 
 pkg fn remove_checked_page_row_resolved(
@@ -1000,50 +1089,7 @@ pkg fn remove_checked_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[bool, page_layout.Error] {
-    if tree_domain(tree) != CollectionMap {
-        let empty = page_layout.empty(0, 0, tree_domain(tree))
-        return page_layout.remove_checked_resolved(
-            mut tree.root,
-            key,
-            empty,
-            private_from,
-            expected_prior,
-            mut ids,
-            load,
-        )
-    }
-    if list.len(key) < 4 {
-        return Error(MalformedPage)
-    }
-    let collection_key = list.slice(key, 0, 4)
-    let suffix = list.slice(key, 4, list.len(key))
-    let Some(empty_root) = view tree.empty_collection else {
-        fail("store: missing empty collection page")
-    }
-    let mut removed = false
-    page_layout.edit_collection_resolved(
-        mut tree.root,
-        collection_key,
-        private_from,
-        mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            removed = page_layout.remove_checked_resolved(
-                mut root,
-                suffix,
-                empty_root,
-                private_from,
-                expected_prior,
-                mut stamps,
-                load,
-            )?
-            Ok(())
-        },
-        load,
-    )?
-    Ok(removed)
+    mutate_page_row(mut tree, key, CheckDrop(expected_prior), private_from, mut ids, load)
 }
 
 pkg fn put_page_row_resolved(
@@ -1054,53 +1100,23 @@ pkg fn put_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
-    if tree_domain(tree) != CollectionMap {
-        return page_result(page_layout.insert_resolved(
-            mut tree.root,
-            key,
-            value,
-            None,
-            None,
-            tree.inline,
-            private_from,
-            false,
-            mut ids,
-            load,
-        ))
+    if tree_domain(tree) == CollectionMap {
+        if list.len(key) < 4 {
+            return Error(Limit(Key))
+        }
+        if let None = page_layout.collection_slot(tree.root, list.slice(key, 0, 4)) {
+            return Error(Stale(list.word_be(key, 0)))
+        }
     }
-    if list.len(key) < 4 {
-        return Error(Limit(Key))
-    }
-    let collection_key = list.slice(key, 0, 4)
-    if let None = page_layout.collection_slot(tree.root, collection_key) {
-        return Error(Stale(list.word_be(key, 0)))
-    }
-    let inline = tree.inline
-    let suffix = list.slice(key, 4, list.len(key))
-    page_result(page_layout.edit_collection_resolved(
-        mut tree.root,
-        collection_key,
+    let _ = page_result(mutate_page_row(
+        mut tree,
+        key,
+        WriteRow(view value),
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_resolved(
-                mut root,
-                suffix,
-                value,
-                None,
-                None,
-                inline,
-                private_from,
-                false,
-                mut stamps,
-                load,
-            )
-        },
         load,
-    ))
+    ))?
+    Ok(())
 }
 
 pkg fn put_direct_page_row_resolved(
@@ -1112,28 +1128,15 @@ pkg fn put_direct_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
-    let suffix = list.slice(key, 4, list.len(key))
-    page_result(page_layout.edit_collection_resolved(
-        mut tree.root,
-        list.slice(key, 0, 4),
+    let _ = page_result(mutate_page_row(
+        mut tree,
+        key,
+        LinkBlob(reference, view resident, None),
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_blob_ref(
-                mut root,
-                suffix,
-                reference,
-                resident,
-                private_from,
-                mut stamps,
-                load,
-            )
-        },
         load,
-    ))
+    ))?
+    Ok(())
 }
 
 pkg fn remove_page_row_resolved(
@@ -1143,48 +1146,12 @@ pkg fn remove_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[bool, store.Error] {
-    if tree_domain(tree) != CollectionMap {
-        let empty = page_layout.empty(0, 0, tree_domain(tree))
-        return page_result(page_layout.remove_resolved(
-            mut tree.root,
-            key,
-            empty,
-            private_from,
-            mut ids,
-            load,
-        ))
-    }
-    let present = page_result(row_prior_resolved(tree, key, load))? != 0
-    if !present {
+    let nested = tree_domain(tree) == CollectionMap
+    if nested && page_result(row_prior_resolved(tree, key, load))? == 0 {
         return Ok(false)
     }
-    let collection_key = list.slice(key, 0, 4)
-    let suffix = list.slice(key, 4, list.len(key))
-    let Some(empty_root) = view tree.empty_collection else {
-        fail("store: missing empty collection page")
-    }
-    page_result(page_layout.edit_collection_resolved(
-        mut tree.root,
-        collection_key,
-        private_from,
-        mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            let _ = page_layout.remove_resolved(
-                mut root,
-                suffix,
-                empty_root,
-                private_from,
-                mut stamps,
-                load,
-            )?
-            Ok(())
-        },
-        load,
-    ))?
-    Ok(true)
+    let changed = page_result(mutate_page_row(mut tree, key, DropRow, private_from, mut ids, load))?
+    Ok(nested || changed)
 }
 
 pkg fn put_direct_page_row(
@@ -1195,29 +1162,15 @@ pkg fn put_direct_page_row(
     private_from: u64,
     mut ids: u64,
 ) -> Result[(), store.Error] {
-    let suffix = list.slice(key, 4, list.len(key))
-    page_result(page_layout.edit_collection(
-        mut tree.root,
-        list.slice(key, 0, 4),
+    put_direct_page_row_resolved(
+        mut tree,
+        key,
+        reference,
+        resident,
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_blob_ref(
-                mut root,
-                suffix,
-                reference,
-                resident,
-                private_from,
-                mut stamps,
-                fn(_ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
-                    return Error(MalformedPage)
-                },
-            )
-        },
-    ))
+        resident_row_load,
+    )
 }
 
 pkg fn put_shared_page_row(
@@ -1227,34 +1180,7 @@ pkg fn put_shared_page_row(
     private_from: u64,
     mut ids: u64,
 ) -> Result[(), store.Error] {
-    if tree_domain(tree) != CollectionMap {
-        return page_result(page_layout.insert_shared(
-            mut tree.root,
-            key,
-            value,
-            tree.inline,
-            private_from,
-            mut ids,
-        ))
-    }
-    if list.len(key) < 4 {
-        return Error(Limit(Key))
-    }
-    let collection_key = list.slice(key, 0, 4)
-    let inline = tree.inline
-    let suffix = list.slice(key, 4, list.len(key))
-    page_result(page_layout.edit_collection(
-        mut tree.root,
-        collection_key,
-        private_from,
-        mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_shared(mut root, suffix, value, inline, private_from, mut stamps)
-        },
-    ))
+    put_shared_page_row_resolved(mut tree, key, value, private_from, mut ids, resident_row_load)
 }
 
 pkg fn put_shared_page_row_resolved(
@@ -1265,46 +1191,20 @@ pkg fn put_shared_page_row_resolved(
     mut ids: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
-    if tree_domain(tree) != CollectionMap {
-        return page_result(page_layout.insert_shared_resolved(
-            mut tree.root,
-            key,
-            value,
-            tree.inline,
-            private_from,
-            false,
-            mut ids,
-            load,
-        ))
+    if tree_domain(tree) == CollectionMap {
+        if list.len(key) < 4 {
+            return Error(Limit(Key))
+        }
     }
-    if list.len(key) < 4 {
-        return Error(Limit(Key))
-    }
-    let collection_key = list.slice(key, 0, 4)
-    let inline = tree.inline
-    let suffix = list.slice(key, 4, list.len(key))
-    page_result(page_layout.edit_collection_resolved(
-        mut tree.root,
-        collection_key,
+    let _ = page_result(mutate_page_row(
+        mut tree,
+        key,
+        WriteShared(view value),
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            page_layout.insert_shared_resolved(
-                mut root,
-                suffix,
-                value,
-                inline,
-                private_from,
-                false,
-                mut stamps,
-                load,
-            )
-        },
         load,
-    ))
+    ))?
+    Ok(())
 }
 
 pkg fn remove_page_row(
@@ -1327,29 +1227,13 @@ pkg fn remove_page_row(
     if !present {
         return Ok(false)
     }
-    let collection_key = list.slice(key, 0, 4)
-    let suffix = list.slice(key, 4, list.len(key))
-    let Some(empty_root) = view tree.empty_collection else {
-        fail("store: missing empty collection page")
-    }
-    page_result(page_layout.edit_collection(
-        mut tree.root,
-        collection_key,
+    let _ = page_result(mutate_page_row(
+        mut tree,
+        key,
+        DropRow,
         private_from,
         mut ids,
-        scoped fn(
-            mut root: Arc[page_layout.Page],
-            mut stamps: u64,
-        ) -> Result[(), page_layout.Error] {
-            let _ = page_layout.remove_with_empty(
-                mut root,
-                suffix,
-                empty_root,
-                private_from,
-                mut stamps,
-            )?
-            Ok(())
-        },
+        resident_row_load,
     ))?
     Ok(true)
 }
