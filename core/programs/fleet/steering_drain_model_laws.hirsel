@@ -1,24 +1,27 @@
 type Timer: key = Unarmed | Armed | Elapsed
 
+/// An address's record, the changes that withdrew it, and whether the newest one is INSYNC.
 type Zone: key {
     present: bool,
-    change: u8
+    changes: u64,
+    synced: bool
 }
 
-type Call: key = NoCall | StoreCall(steering.Withdrawal) | SendCall(u64) | WaitCall(u64)
+type Call: key = NoCall | StoreCall(steering.Withdrawal) | SendCall(u64) | WaitCall(u64, u64)
 
 type World: key {
     drain: steering.Drain,
     running: bool,
     call: Call,
     durable: Option[steering.Withdrawal],
-    loose: List[Option[steering.AddressStep]],
+    known: Option[steering.Known],
     timers: List[Timer],
     zone: List[Zone],
     acked: bool,
     crashed: bool,
     lost: bool,
-    timed: bool
+    timed: bool,
+    publishes: u64
 }
 
 type Act: key =
@@ -30,6 +33,7 @@ type Act: key =
     | Crash
     | StoreOk
     | StoreRefused
+    | StoreUnsynced
     | CommitCrash
     | Applied
     | AppliedLost
@@ -38,6 +42,10 @@ type Act: key =
     | Missing
     | Polled
     | WaitFails
+    | Reopen
+    | Publish(u64, bool)
+
+const PUBLISHES: u64 = 2u64
 
 const ADDRESSES: u64 = 2u64
 
@@ -58,21 +66,23 @@ fn index_of(ip: Ip) -> u64 {
     fail("drain model: an address outside the configured edge")
 }
 
-fn change_of(k: u64) -> certs.DnsChange {
-    certs.Route53Change(string.from("C\(k)"))
+fn change_of(k: u64, number: u64) -> certs.DnsChange {
+    certs.Route53Change(string.from("C\(k)-\(number)"))
 }
 
-fn change_index(c: certs.DnsChange) -> u64 {
+fn change_index(c: certs.DnsChange) -> (u64, u64) {
     for k in 0 .. ADDRESSES {
-        if change_of(k) == c {
-            return k
+        for number in 1u64 .. PUBLISHES + 2u64 {
+            if change_of(k, number) == c {
+                return (k, number)
+            }
         }
     }
     fail("drain model: a change the zone never issued")
 }
 
 fn drive(mut w: World, input: steering.DrainInput) {
-    let (take next, take effects) = steering.turn(replace(mut w.drain, steering.idle()), input)
+    let (take next, take effects) = steering.turn(replace(mut w.drain, Idle), input)
     w.drain = take next
     for effect in effects {
         match effect {
@@ -86,7 +96,8 @@ fn drive(mut w: World, input: steering.DrainInput) {
                 w.timers[index_of(ip)] = Unarmed
             },
             AwaitChange(change) => {
-                w.call = WaitCall(change_index(change))
+                let (k, number) = change_index(change)
+                w.call = WaitCall(k, number)
             },
             Report(_) => (),
             Finish(ok) => {
@@ -113,15 +124,34 @@ fn absent_elapsed(mut w: World, k: u64) -> bool {
 }
 
 fn withdrawn(mut w: World, k: u64) {
-    w.zone[k] = Zone(present: false, change: 1u8)
+    w.zone[k] = Zone(present: false, changes: w.zone[k].changes + 1u64, synced: false)
+}
+
+fn newest(w: World, k: u64) -> certs.DnsChange {
+    change_of(k, w.zone[k].changes)
+}
+
+fn see(mut w: World, sighting: steering.Sighting) {
+    let known = replace(mut w.known, None)
+    w.known = steering.learn(take known, sighting)
+}
+
+fn is_recorded(w: World) -> bool {
+    match w.known {
+        Some(Recorded(_)) => true,
+        _ => false,
+    }
 }
 
 fn drain_actions(w: World, mut out: List[Act]) {
     if w.acked {
+        if w.publishes < PUBLISHES {
+            list.push(mut out, Reopen)
+        }
         return
     }
     for k in 0 .. ADDRESSES {
-        if w.zone[k].change == 1u8 {
+        if !w.zone[k].present && !w.zone[k].synced {
             list.push(mut out, Sync(k))
         }
         if w.timers[k] == Armed {
@@ -132,11 +162,14 @@ fn drain_actions(w: World, mut out: List[Act]) {
     match w.call {
         NoCall => {
             list.push(mut out, Begin)
-            if w.durable == None {
+            if !is_recorded(w) {
                 for k in 0 .. ADDRESSES {
                     if w.zone[k].present {
                         list.push(mut out, PumpKept(k))
                         list.push(mut out, PumpLost(k))
+                    } else if w.publishes < PUBLISHES {
+                        list.push(mut out, Publish(k, true))
+                        list.push(mut out, Publish(k, false))
                     }
                 }
             }
@@ -144,6 +177,7 @@ fn drain_actions(w: World, mut out: List[Act]) {
         StoreCall(_) => {
             list.push(mut out, StoreOk)
             list.push(mut out, StoreRefused)
+            list.push(mut out, StoreUnsynced)
             list.push(mut out, CommitCrash)
         },
         SendCall(k) => {
@@ -156,7 +190,7 @@ fn drain_actions(w: World, mut out: List[Act]) {
             list.push(mut out, Unapplied)
             list.push(mut out, Unreachable)
         },
-        WaitCall(_) => {
+        WaitCall(..) => {
             list.push(mut out, Polled)
             list.push(mut out, WaitFails)
         },
@@ -164,44 +198,57 @@ fn drain_actions(w: World, mut out: List[Act]) {
 }
 
 fn crash(mut n: World) {
-    n.drain = steering.idle()
+    n.drain = Idle
     n.running = false
     n.call = NoCall
+    n.known = match n.durable {
+        Some(record) => Some(Recorded(clone(record))),
+        None => None,
+    }
     for k in 0 .. ADDRESSES {
-        n.loose[k] = None
         n.timers[k] = Unarmed
     }
     n.crashed = true
+}
+
+fn republish(mut n: World, k: u64, applied: bool) {
+    see(mut n, Publishing)
+    for each in 0 .. ADDRESSES {
+        n.timers[each] = Unarmed
+    }
+    n.publishes += 1u64
+    n.zone[k].present = applied
 }
 
 fn drain_step(w: World, a: Act) -> World {
     let mut n = clone(w)
     match a {
         Begin => {
-            let mut addresses: List[(Ip, Option[steering.AddressStep])] = list.new()
+            let mut addresses: List[Ip] = list.new()
             for k in 0 .. ADDRESSES {
-                list.push(mut addresses, (address(k), clone(n.loose[k])))
+                list.push(mut addresses, address(k))
             }
             n.running = true
-            let recorded = clone(n.durable)
-            drive(mut n, Start(take recorded, take addresses))
+            let known = clone(n.known)
+            drive(mut n, Start(take known, take addresses))
         },
         PumpKept(k) => {
             withdrawn(mut n, k)
-            n.loose[k] = Some(Awaiting(change_of(k)))
+            let change = newest(n, k)
+            see(mut n, Sent(address(k), take change))
         },
         PumpLost(k) => {
             withdrawn(mut n, k)
-            n.loose[k] = Some(Started)
+            see(mut n, Lost(address(k)))
             n.lost = true
         },
         Sync(k) => {
-            n.zone[k].change = 2u8
+            n.zone[k].synced = true
         },
         Elapse(k) => {
             n.timers[k] = Elapsed
-            if n.zone[k].change == 1u8 {
-                n.zone[k].change = 2u8
+            if !n.zone[k].present {
+                n.zone[k].synced = true
             }
         },
         Crash => crash(mut n),
@@ -210,9 +257,18 @@ fn drain_step(w: World, a: Act) -> World {
                 fail("drain model: no Store write")
             }
             n.durable = Some(clone(record))
+            n.known = Some(Recorded(take record))
             drive(mut n, Persisted(true))
         },
         StoreRefused => drive(mut n, Persisted(false)),
+        StoreUnsynced => {
+            let StoreCall(take record) = clone(n.call) else {
+                fail("drain model: no Store write")
+            }
+            n.durable = Some(clone(record))
+            n.known = Some(Recorded(take record))
+            drive(mut n, Persisted(false))
+        },
         CommitCrash => {
             let StoreCall(take record) = clone(n.call) else {
                 fail("drain model: no Store write")
@@ -225,7 +281,8 @@ fn drain_step(w: World, a: Act) -> World {
                 fail("drain model: no withdrawal")
             }
             withdrawn(mut n, k)
-            drive(mut n, Answered(Accepted(change_of(k))))
+            let change = newest(n, k)
+            drive(mut n, Answered(Accepted(take change)))
         },
         AppliedLost => {
             let SendCall(k) = clone(n.call) else {
@@ -248,10 +305,10 @@ fn drain_step(w: World, a: Act) -> World {
             drive(mut n, Answered(Absent(elapsed)))
         },
         Polled => {
-            let WaitCall(k) = clone(n.call) else {
+            let WaitCall(k, number) = clone(n.call) else {
                 fail("drain model: no wait")
             }
-            let status: certs.ChangeStatus = if n.zone[k].change == 2u8 {
+            let status: certs.ChangeStatus = if number < n.zone[k].changes || n.zone[k].synced {
                 InSync
             } else {
                 Pending
@@ -259,6 +316,13 @@ fn drain_step(w: World, a: Act) -> World {
             drive(mut n, Awaited(Ok(status)))
         },
         WaitFails => drive(mut n, Awaited(Error(Unanswered))),
+        Reopen => {
+            n.durable = None
+            n.known = None
+            n.acked = false
+            republish(mut n, 0u64, true)
+        },
+        Publish(k, applied) => republish(mut n, k, applied),
     }
     take n
 }
@@ -268,7 +332,7 @@ fn acked_only_when_insync(prev: World, a: Act, next: World) -> bool {
         return true
     }
     for z in next.zone {
-        if z.present || z.change != 2u8 {
+        if z.present || !z.synced {
             return false
         }
     }
@@ -287,13 +351,17 @@ fn acked_by_propagation_bound(w: World) -> bool {
     w.acked && w.timed
 }
 
+fn acked_after_republish(w: World) -> bool {
+    w.acked && w.publishes == PUBLISHES
+}
+
 fn acked_from_synced_record(prev: World, a: Act, next: World) -> bool {
     a == Begin && prev.durable == Some(Synced) && next.acked
 }
 
 fn awaited_insync(prev: World, a: Act, next: World) -> bool {
     match prev.call {
-        WaitCall(k) => a == Polled && prev.zone[k].change == 2u8,
+        WaitCall(k, _) => a == Polled && prev.zone[k].synced,
         _ => false,
     }
 }
@@ -312,6 +380,7 @@ fn show_act(a: Act, mut out: String) {
         Crash => "crash",
         StoreOk => "store commits",
         StoreRefused => "store refuses",
+        StoreUnsynced => "store commits, durability unknown",
         CommitCrash => "store commits, crash",
         Applied => "provider applies",
         AppliedLost => "provider applies, reply lost",
@@ -320,34 +389,36 @@ fn show_act(a: Act, mut out: String) {
         Missing => "provider reports absent",
         Polled => "provider reports status",
         WaitFails => "status call fails",
+        Reopen => "drain ends, node serves, pump publishes",
+        Publish(_, true) => "pump publishes",
+        Publish(_, false) => "pump publish fails",
     }
     string.push(mut out, text)
 }
 
 fn drain_model() -> std.model.Model[World, Act] {
-    let mut loose: List[Option[steering.AddressStep]] = list.new()
     let mut timers: List[Timer] = list.new()
     let mut zone: List[Zone] = list.new()
     for _ in 0 .. ADDRESSES {
-        list.push(mut loose, None)
         list.push(mut timers, Unarmed)
-        list.push(mut zone, Zone(present: true, change: 0u8))
+        list.push(mut zone, Zone(present: true, changes: 0u64, synced: false))
     }
     let mut init: List[World] = list.new()
     list.push(
         mut init,
         World(
-            drain: steering.idle(),
+            drain: Idle,
             running: false,
             call: NoCall,
             durable: None,
-            loose: take loose,
+            known: None,
             timers: take timers,
             zone: take zone,
             acked: false,
             crashed: false,
             lost: false,
             timed: false,
+            publishes: 0u64,
         ),
     )
     let mut always: List[std.model.Always[World, Act]] = list.new()
@@ -375,6 +446,13 @@ fn drain_model() -> std.model.Model[World, Act] {
         std.model.Sometimes(
             label: string.from("acked_by_propagation_bound"),
             holds: acked_by_propagation_bound,
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("acked_after_republish"),
+            holds: acked_after_republish,
         ),
     )
     let mut steps: List[std.model.SometimesStep[World, Act]] = list.new()

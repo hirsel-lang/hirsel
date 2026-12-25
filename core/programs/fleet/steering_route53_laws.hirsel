@@ -316,7 +316,12 @@ fn node_addresses(node: u64) -> List[Ip] {
     out
 }
 
-fn attach_r53(mut cl: MoveCluster, to: Sender[certs.DnsExchange], clock: Clock) waits {
+fn attach_r53(
+    mut cl: MoveCluster,
+    to: Sender[certs.DnsExchange],
+    clock: Clock,
+    propagation_ms: u64,
+) waits {
     let mut hosts: List[steering.Edge] = list.new()
     list.push(mut hosts, steering.Edge(node: 1u64, addresses: node_addresses(1)))
     list.push(mut hosts, steering.Edge(node: 2u64, addresses: node_addresses(2)))
@@ -329,7 +334,7 @@ fn attach_r53(mut cl: MoveCluster, to: Sender[certs.DnsExchange], clock: Clock) 
         "edge.example.org",
         r53_provider(to, clock),
         take hosts,
-        steering.ROUTE53_PROPAGATION_MS,
+        propagation_ms,
     )))
 }
 
@@ -360,7 +365,7 @@ fn restart_controller(mut cl: MoveCluster, to: Sender[certs.DnsExchange], clock:
     )
     law_attach_heads(mut cl.control, cl.network, cl.port, cl.key, cl.tasks, clock, cl.random)
     result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
-    attach_r53(mut cl, to, clock)
+    attach_r53(mut cl, to, clock, steering.ROUTE53_PROPAGATION_MS)
 }
 
 fn collect(seen: Receiver[R53Event], mut history: List[R53Event]) {
@@ -465,6 +470,67 @@ fn drain_until_acked(
     }
 }
 
+fn await_published(mut cl: MoveCluster, clock: Clock, random: Random) waits {
+    let ready = host.mono_ns(clock)
+    loop {
+        if let Some(mut configured) = cl.control.dns {
+            steering.pump(mut configured, cl.root.hub, clock)
+        }
+        let first = drain_of(cl, 1)
+        let second = drain_of(cl, 2)
+        if let (Published, Published) = (view first.dns, view second.dns) {
+            break
+        }
+        move_step(mut cl, clock, random)
+        check_time(clock, ready, "both serving hosts did not publish through Route 53")
+    }
+}
+
+/// Takes node 1 offline until the pump has withdrawn both of its addresses.
+fn await_silent_withdrawal(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    seen: Receiver[R53Event],
+    mut history: List[R53Event],
+) waits {
+    cl.offline1 = true
+    let silent = host.mono_ns(clock)
+    loop {
+        collect(seen, mut history)
+        let mut gone = 0u64
+        for ip in node_addresses(1) {
+            for event in history {
+                if let Removed(was, _) = event {
+                    if was == ip {
+                        gone += 1u64
+                        break
+                    }
+                }
+            }
+        }
+        if gone == 2u64 {
+            break
+        }
+        if let Some(mut configured) = cl.control.dns {
+            steering.pump(mut configured, cl.root.hub, clock)
+        }
+        move_step(mut cl, clock, random)
+        check_time(clock, silent, "the pump did not withdraw the silent host")
+    }
+}
+
+fn await_moved(mut cl: MoveCluster, clock: Clock, random: Random) waits {
+    let start = host.mono_ns(clock)
+    while !live.settled(cl.control, cl.db, 1) || routed(cl, 1) != (2, 2) {
+        if let Some(mut configured) = cl.control.dns {
+            steering.pump(mut configured, cl.root.hub, clock)
+        }
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the drain did not move the Place")
+    }
+}
+
 fn r53_drain(
     network: Net,
     clock: Clock,
@@ -484,20 +550,8 @@ fn r53_drain(
         r53_zone,
     )
     let mut history: List[R53Event] = list.new()
-    attach_r53(mut cl, to, clock)
-    let ready = host.mono_ns(clock)
-    loop {
-        if let Some(mut configured) = cl.control.dns {
-            steering.pump(mut configured, cl.root.hub, clock)
-        }
-        let first = drain_of(cl, 1)
-        let second = drain_of(cl, 2)
-        if let (Published, Published) = (view first.dns, view second.dns) {
-            break
-        }
-        move_step(mut cl, clock, random)
-        check_time(clock, ready, "both serving hosts did not publish through Route 53")
-    }
+    attach_r53(mut cl, to, clock, steering.ROUTE53_PROPAGATION_MS)
+    await_published(mut cl, clock, random)
     let arm = match plan {
         LostAfterInsync => Arm(Polls(3u64), 2u64),
         HeldOnly => Arm(Held, 0u64),
@@ -508,30 +562,7 @@ fn r53_drain(
     let _ = channel.send(commands, arm)
     let mut acked = false
     if let PumpThenRestart = plan {
-        cl.offline1 = true
-        let silent = host.mono_ns(clock)
-        loop {
-            collect(seen, mut history)
-            let mut gone = 0u64
-            for ip in node_addresses(1) {
-                for event in history {
-                    if let Removed(was, _) = event {
-                        if was == ip {
-                            gone += 1u64
-                            break
-                        }
-                    }
-                }
-            }
-            if gone == 2u64 {
-                break
-            }
-            if let Some(mut configured) = cl.control.dns {
-                steering.pump(mut configured, cl.root.hub, clock)
-            }
-            move_step(mut cl, clock, random)
-            check_time(clock, silent, "the pump did not withdraw the silent host")
-        }
+        await_silent_withdrawal(mut cl, clock, random, seen, mut history)
         restart_controller(mut cl, to, clock)
         match operator_ask(mut cl, DrainNode(1)) {
             DrainAccepted(_, _) => {
@@ -626,14 +657,7 @@ fn r53_drain(
             _ => fail("the drain answered neither accepted nor DNS-blocked"),
         }
     }
-    let start = host.mono_ns(clock)
-    while !live.settled(cl.control, cl.db, 1) || routed(cl, 1) != (2, 2) {
-        if let Some(mut configured) = cl.control.dns {
-            steering.pump(mut configured, cl.root.hub, clock)
-        }
-        move_step(mut cl, clock, random)
-        check_time(clock, start, "the drain did not move the Place")
-    }
+    await_moved(mut cl, clock, random)
     collect(seen, mut history)
     if !never_republished(history) {
         fail("a withdrawn address was published again")
@@ -690,4 +714,45 @@ fn fleet_drain_after_pump_restart_waits_for_route53_insync(
     tasks: Tasks,
 ) -> Result[(), ()] waits {
     r53_drain(network, clock, random, tasks, PumpThenRestart)
+}
+
+@test
+fn fleet_drain_after_a_lost_publish_withdraws_again(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_place(mut cl, clock, random, 1, 1)
+    let (to, from): (Sender[certs.DnsExchange], Receiver[certs.DnsExchange]) = channel.new(1u64)
+    let (commands, orders): (Sender[R53Command], Receiver[R53Command]) = channel.new(4u64)
+    let (events, seen): (Sender[R53Event], Receiver[R53Event]) = channel.new(256u64)
+    let worker = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        R53Zone(from: take from, commands: take orders, events: take events),
+        r53_zone,
+    )
+    let mut history: List[R53Event] = list.new()
+    attach_r53(mut cl, to, clock, 1000u64)
+    await_published(mut cl, clock, random)
+    await_silent_withdrawal(mut cl, clock, random, seen, mut history)
+    let _ = channel.send(commands, Arm(AcceptLost, 2u64))
+    cl.offline1 = false
+    let back = host.mono_ns(clock)
+    loop {
+        if let Some(mut configured) = cl.control.dns {
+            steering.pump(mut configured, cl.root.hub, clock)
+        }
+        if let PublishFailed(_) = drain_of(cl, 1).dns {
+            break
+        }
+        move_step(mut cl, clock, random)
+        check_time(clock, back, "the returning host was not published")
+    }
+    drain_until_acked(mut cl, clock, random, commands, seen, mut history, 0u64)
+    await_moved(mut cl, clock, random)
+    let _ = task.cancel_join(take worker)
+    move_done(take cl)
 }

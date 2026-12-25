@@ -7,15 +7,12 @@ pub type RouteOrderOutcome: key + send =
     | RouteRefused
     | RouteUnconfirmed
 
-type RouteInstalled {
-    digest: Inline[u8, 32],
-    key: Bytes,
-    route_epoch: u64,
-    serves: bool,
-}
+/// A Place key and the peer that reads it. A dialed route has this node as its peer.
+type RouteSlot = (Bytes, u64)
 
-type BoundReader {
+type RouteBinding {
     grant: platform.operator.RouteGrant,
+    digest: Inline[u8, 32],
     auth: host_links.PlaceDataRouteAuth,
 }
 
@@ -24,10 +21,7 @@ pub opaque type RouteBook {
     renewal: fleet_kernel.health.Renewal,
     current: Map[RouteScope, (u64, Inline[u8, 32])],
     floors: Map[RouteScope, u64],
-    installed: Map[RouteScope, RouteInstalled],
-    tenures: Map[Bytes, store.Claim],
-    served: Map[(Bytes, u64), BoundReader],
-    dialed: Map[Bytes, BoundReader],
+    installed: Map[RouteSlot, RouteBinding],
     refused_log: Map[String, String],
     refusal_lines: List[String],
 }
@@ -39,9 +33,6 @@ pub fn route_book(take nonce: Bytes) -> RouteBook {
         current: map.new(),
         floors: map.new(),
         installed: map.new(),
-        tenures: map.new(),
-        served: map.new(),
-        dialed: map.new(),
         refused_log: map.new(),
         refusal_lines: list.new(),
     )
@@ -98,15 +89,27 @@ pub fn route_challenge(mut book: RouteBook, now: u64) -> Option[(Bytes, u64)] {
     Some((clone(book.nonce), id))
 }
 
+fn route_scope(grant: platform.operator.RouteGrant) -> RouteScope {
+    (grant.peer_node, grant.place, clone(grant.purpose))
+}
+
 pub fn confirmed_route(
     book: RouteBook,
     h: host_links.HostLinks,
     grant: platform.operator.RouteGrant,
 ) -> Option[u64] {
-    let pair = (grant.peer_node, grant.place, clone(grant.purpose))
-    if grant.route_epoch <= map.get_or(book.floors, pair, 0u64)
-        || option.copied(map.get(book.current, pair))
-            != Some((grant.route_epoch, platform.operator.route_digest(grant))) {
+    confirmed_digest(book, h, grant, platform.operator.route_digest(grant))
+}
+
+fn confirmed_digest(
+    book: RouteBook,
+    h: host_links.HostLinks,
+    grant: platform.operator.RouteGrant,
+    digest: Inline[u8, 32],
+) -> Option[u64] {
+    let scope = route_scope(grant)
+    if grant.route_epoch <= map.get_or(book.floors, scope, 0u64)
+        || option.copied(map.get(book.current, scope)) != Some((grant.route_epoch, digest)) {
         return None
     }
     let deadline = fleet_kernel.health.confirmed_until(book.renewal, host_links.boot_now(h))?
@@ -117,8 +120,8 @@ pub fn confirmed_route(
     Some(deadline)
 }
 
-fn dialed_epoch(book: RouteBook, key: Bytes) -> u64 {
-    match map.get(book.dialed, key) {
+fn held_epoch(book: RouteBook, slot: RouteSlot) -> u64 {
+    match map.get(book.installed, slot) {
         Some(bound) => bound.grant.route_epoch,
         None => 0,
     }
@@ -127,88 +130,78 @@ fn dialed_epoch(book: RouteBook, key: Bytes) -> u64 {
 fn reader_guard(
     book: RouteBook,
     h: host_links.HostLinks,
-    bound: BoundReader,
+    bound: RouteBinding,
     node: u64,
 ) -> Option[runner.FleetIngressGuard] {
-    let grant = view bound.grant
-    let deadline = confirmed_route(book, h, grant)?
+    let deadline = confirmed_digest(book, h, bound.grant, bound.digest)?
     let connection_generation = host_links.place_data_generation(h, node)?
-    let installed = map.get(book.installed, (grant.peer_node, grant.place, clone(grant.purpose)))?
-    if grant.purpose != ReaderRoute || installed.digest != platform.operator.route_digest(grant) {
-        return None
-    }
     Some(runner.FleetIngressGuard(
         purpose: FleetReader,
-        grant_digest: installed.digest,
-        route_epoch: grant.route_epoch,
+        grant_digest: bound.digest,
+        route_epoch: bound.grant.route_epoch,
         connection_generation,
         deadline,
     ))
 }
 
-fn forget_served(mut book: RouteBook, key: Bytes) {
-    let mut gone: List[(Bytes, u64)] = list.new()
-    for (id, _) in book.served {
-        if id.0 == key {
-            list.push(mut gone, clone(id))
+/// Forgets the routes served under a tenure the key has moved from. Moving the target already
+/// ended their sessions.
+fn forget_moved(mut book: RouteBook, key: Bytes, tenure: store.Claim) {
+    let mut gone: List[RouteSlot] = list.new()
+    for (slot, bound) in book.installed {
+        if slot.0 == key && bound.grant.tenure != tenure {
+            list.push(mut gone, clone(slot))
         }
     }
-    for id in gone {
-        let _ = map.remove(mut book.served, id)
+    for slot in gone {
+        let _ = map.remove(mut book.installed, slot)
     }
 }
 
-fn revoke_served(mut book: RouteBook, mut h: host_links.HostLinks, id: (Bytes, u64), upto: u64) {
-    let held = match map.get(book.served, id) {
-        Some(bound) if bound.auth.route_epoch <= upto => Some(clone(bound.auth)),
-        _ => None,
+fn uninstall_route(
+    mut book: RouteBook,
+    mut h: host_links.HostLinks,
+    mut bridge: IngressBridge,
+    slot: RouteSlot,
+) {
+    let Some(bound) = map.remove(mut book.installed, slot) else {
+        return
     }
-    if let Some(auth) = held {
-        let _ = map.remove(mut book.served, id)
-        host_links.place_data_revoke_route(mut h, id.0, id.1, auth)
+    if bound.grant.peer_node == host_links.local_node(h) {
+        clear_remote_route(mut bridge, slot.0)
+    } else {
+        host_links.place_data_revoke_route(mut h, slot.0, slot.1, bound.auth)
     }
 }
 
 fn serve_route(
     mut book: RouteBook,
     mut h: host_links.HostLinks,
-    grant: platform.operator.RouteGrant,
-    auth: host_links.PlaceDataRouteAuth,
-    tenure: store.Claim,
+    mut bridge: IngressBridge,
+    binding: RouteBinding,
 ) -> RouteOrderOutcome {
-    let id = (clone(grant.key), grant.peer_node)
+    let grant = view binding.grant
+    let slot = (clone(grant.key), grant.peer_node)
     match host_links.member(h, grant.peer_node) {
         Some(peer) if peer.incarnation == grant.peer_incarnation => (),
         _ => return RouteRefused,
     }
-    if let Some(held) = map.get(book.served, id) {
-        if held.auth.route_epoch > grant.route_epoch {
-            return RouteStale
-        }
-    }
-    let moved = match map.get(book.tenures, grant.key) {
-        Some(old) => old != tenure,
-        None => true,
-    }
     if let Error(
         _,
-    ) = host_links.place_data_register_target(mut h, clone(grant.key), clone(tenure)) {
+    ) = host_links.place_data_register_target(mut h, clone(grant.key), clone(grant.tenure)) {
         return RouteStale
     }
-    if moved {
-        forget_served(mut book, grant.key)
-        map.insert(mut book.tenures, clone(grant.key), clone(tenure))
+    forget_moved(mut book, grant.key, grant.tenure)
+    if held_epoch(book, slot) < grant.route_epoch {
+        uninstall_route(mut book, mut h, mut bridge, slot)
     }
-    revoke_served(mut book, mut h, clone(id), grant.route_epoch - 1)
-    match host_links.place_data_authorize_route(mut h, grant.key, grant.peer_node, clone(auth)) {
-        Ok(()) => {
-            map.insert(
-                mut book.served,
-                take id,
-                BoundReader(grant: clone(grant), auth: clone(auth)),
-            )
-            RouteApplied
-        },
+    match host_links.place_data_authorize_route(
+        mut h,
+        grant.key,
+        grant.peer_node,
+        clone(binding.auth),
+    ) {
+        Ok(()) => RouteApplied,
         Error(_) => RouteRefused,
     }
 }
@@ -217,19 +210,17 @@ fn withdraw_route(
     mut book: RouteBook,
     mut h: host_links.HostLinks,
     mut bridge: IngressBridge,
-    pair: RouteScope,
-    upto: u64,
+    grant: platform.operator.RouteGrant,
 ) {
-    let held = match map.get(book.installed, pair) {
-        Some(held) if held.route_epoch <= upto => clone(held),
-        _ => return,
+    let slot = (clone(grant.key), grant.peer_node)
+    let held = match map.get(book.installed, slot) {
+        Some(
+            bound,
+        ) => bound.grant.place == grant.place && bound.grant.route_epoch <= grant.route_epoch,
+        None => false,
     }
-    let _ = map.remove(mut book.installed, pair)
-    if held.serves {
-        revoke_served(mut book, mut h, (clone(held.key), pair.0), upto)
-    } else if dialed_epoch(book, held.key) <= upto {
-        let _ = map.remove(mut book.dialed, held.key)
-        clear_remote_route(mut bridge, held.key)
+    if held {
+        uninstall_route(mut book, mut h, mut bridge, slot)
     }
 }
 
@@ -289,15 +280,15 @@ fn current_epoch(book: RouteBook, pair: RouteScope) -> u64 {
 }
 
 fn withdraw_obsolete(mut book: RouteBook, mut h: host_links.HostLinks, mut bridge: IngressBridge) {
-    let mut held: List[(RouteScope, u64)] = list.new()
-    for (pair, installed) in book.installed {
-        if option.copied(map.get(book.current, pair))
-            != Some((installed.route_epoch, installed.digest)) {
-            list.push(mut held, (clone(pair), installed.route_epoch))
+    let mut gone: List[RouteSlot] = list.new()
+    for (slot, bound) in book.installed {
+        if option.copied(map.get(book.current, route_scope(bound.grant)))
+            != Some((bound.grant.route_epoch, bound.digest)) {
+            list.push(mut gone, clone(slot))
         }
     }
-    for (pair, epoch) in held {
-        withdraw_route(mut book, mut h, mut bridge, pair, epoch)
+    for slot in gone {
+        uninstall_route(mut book, mut h, mut bridge, slot)
     }
 }
 
@@ -332,62 +323,53 @@ pub fn apply_route_order(
     if grant.purpose != ReaderRoute {
         return RouteRefused
     }
-    let pair = (grant.peer_node, grant.place, clone(grant.purpose))
+    let pair = route_scope(grant)
     if revoking {
         raise_floor(mut book, pair, grant.route_epoch)
         if current_epoch(book, pair) <= grant.route_epoch {
             let _ = map.remove(mut book.current, pair)
         }
-        withdraw_route(mut book, mut h, mut bridge, pair, grant.route_epoch)
+        withdraw_route(mut book, mut h, mut bridge, grant)
         return RouteApplied
     }
     if grant.route_epoch <= map.get_or(book.floors, pair, 0u64) {
         return RouteStale
     }
-    if confirmed_route(book, h, grant) == None {
+    let digest = platform.operator.route_digest(grant)
+    if confirmed_digest(book, h, grant, digest) == None {
         fleet_kernel.health.refresh(mut book.renewal)
         return RouteUnconfirmed
     }
-    let auth = host_links.PlaceDataRouteAuth(
-        route_epoch: grant.route_epoch,
-        issuer_node: controller,
-        token: clone(signature),
+    let slot = (clone(grant.key), grant.peer_node)
+    if held_epoch(book, slot) > grant.route_epoch {
+        return RouteStale
+    }
+    let binding = RouteBinding(
+        grant: clone(grant),
+        digest,
+        auth: host_links.PlaceDataRouteAuth(
+            route_epoch: grant.route_epoch,
+            issuer_node: controller,
+            token: clone(signature),
+        ),
     )
-    let tenure = grant.tenure
-    let outcome = if serves {
-        serve_route(mut book, mut h, grant, auth, tenure)
-    } else {
-        if dialed_epoch(book, grant.key) > grant.route_epoch {
-            return RouteStale
+    if serves {
+        let outcome = serve_route(mut book, mut h, mut bridge, binding)
+        if outcome != RouteApplied {
+            return outcome
         }
-        map.insert(
-            mut book.dialed,
-            clone(grant.key),
-            BoundReader(grant: clone(grant), auth: clone(auth)),
-        )
+    } else {
         set_remote_route(
             mut bridge,
             clone(grant.key),
             RemoteRouteSpec(
                 node: grant.serving_node,
                 incarnation: grant.serving_incarnation,
-                tenure,
-                auth: take auth,
-            ),
-        )
-        RouteApplied
-    }
-    if outcome == RouteApplied {
-        map.insert(
-            mut book.installed,
-            take pair,
-            RouteInstalled(
-                digest: platform.operator.route_digest(grant),
-                key: clone(grant.key),
-                route_epoch: grant.route_epoch,
-                serves,
+                tenure: grant.tenure,
+                auth: clone(binding.auth),
             ),
         )
     }
-    outcome
+    map.insert(mut book.installed, take slot, take binding)
+    RouteApplied
 }
