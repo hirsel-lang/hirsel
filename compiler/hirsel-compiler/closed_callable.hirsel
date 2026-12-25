@@ -114,6 +114,10 @@ type Indices {
     guest: bool,
     // Every direct call takes its entry step, as the reference steps of a constant do (MEM-30).
     reference: bool,
+    // The expressions of a constant's bodies that stop its run where they are reached.
+    refused: Map[u32, ()],
+    // The constants whose reads stop a constant's run.
+    stopped: Map[u32, ()],
     construction: Map[u32, Construction],
     shapes: List[u32],
     variant_rows: Map[u32, bool],
@@ -748,6 +752,8 @@ fn indices(
         hook: hook,
         guest: emission == Guest || emission == ConstantRun,
         reference: emission == ConstantRun,
+        refused: map.new(),
+        stopped: map.new(),
         normal: emission == NormalizedBody,
         construction: map.new(),
         shapes: ir.empty_list(),
@@ -1069,7 +1075,12 @@ fn index_graph(
         let end: u64 = int.widen(m.functions[i].body.index)
         for j in graph.starts[k] .. end + 1 {
             at.expression = ir.narrow(j)
-            index_expression(m, c, mut ids, j, ir.narrow(k))?
+            if let Error(why) = index_expression(m, c, mut ids, j, ir.narrow(k)) {
+                if !ids.reference {
+                    return Error(take why)
+                }
+                ir.map_insert(mut ids.refused, ir.narrow(j), ())
+            }
             if ids.normal {
                 mark_moves(m, c, mut ids, j, sig.result)
                 let x = source.syntax.ExprId(index: ir.narrow(j))
@@ -1291,9 +1302,10 @@ fn index_expression(
         }
     }
     match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) {
-        Elements(
-            ..,
-        ) if (ids.normal && octets(c, c.types[j]) || ids.guest && listed(c, c.types[j]))
+        Elements(..)
+            | Repeat(
+                ..,
+            ) if (ids.normal && octets(c, c.types[j]) || ids.guest && listed(c, c.types[j]))
             && ids.storage == check.NONE => {
             storage_layout(mut ids)
         },
@@ -1531,6 +1543,9 @@ fn index_expression(
             sha256_state_layout(m, c, mut ids)?
         }
     }
+    if ids.normal || ids.reference {
+        failure_text(m, c, mut ids, j)
+    }
     if ids.normal {
         provider_rows(m, c, mut ids, j)?
     }
@@ -1540,14 +1555,14 @@ fn index_expression(
         let raw = raw_static(mut ids, utf8_automaton())
         ir.map_insert(mut ids.literals, (ir.narrow(j), 0u64), raw)
     }
-    if octets(c, c.types[j]) || ids.normal && frozen_bytes(c, c.types[j]) {
+    if octets(c, c.types[j]) || (ids.normal || ids.reference) && frozen_bytes(c, c.types[j]) {
         let x = source.syntax.ExprId(index: ir.narrow(j))
         if let source.syntax.Literal(token: token) = source.syntax.expr(m, x) {
             let mut data: Bytes = ir.empty_list()
             if !source.lex.decode(m.source, source.syntax.token(m, token), mut data, 4294967295) {
                 return Error(Expression(x.index))
             }
-            if ids.normal {
+            if ids.normal || ids.reference {
                 let _ = text_layout(mut ids)
             }
             let number = raw_static(mut ids, data)
@@ -1837,6 +1852,7 @@ fn adapter_writer(
 fn relay_writer(ids: Indices, sig: check.Signature, normal: bool) -> Writer {
     let mut w = writer(0, next_row(ids))
     w.normal = normal
+    w.reference = ids.reference
     w.code_rows = ir.dup(ids.code_rows)
     w.fallible = ir.dup(ids.fallible)
     w.result = sig.result
@@ -2094,6 +2110,19 @@ fn apply_call(
         arg_places,
         output,
     )?
+    if w.reference {
+        // The callee ended what it was given to keep.
+        for k in 0u64 .. list.len(values) {
+            let t = sig.params[k]
+            if sig.modes[k] == source.syntax.TAKE
+                && values[k] != check.NONE
+                && types.owns(m, c.tys, c.field_ty, t, 0) {
+                if let Some(layout) = declared(c, ids, t) {
+                    moved_slot(mut w, values[k], layout.size, false)
+                }
+            }
+        }
+    }
     if !list.is_empty(kept) && w.normal && !w.terminated {
         for at in mark .. list.len(w.owned_text) {
             let owner = w.owned_text[at]

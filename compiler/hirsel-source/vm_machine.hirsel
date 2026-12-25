@@ -4,6 +4,8 @@ type Account {
     work: meter.Steps,
     bytes: meter.Workspace,
     guest: bool,
+    // Whether the lists that release a value count towards the run's bytes.
+    cleanup: bool,
     causes: List[String],
 }
 
@@ -61,6 +63,11 @@ type ExecState {
     cause_recorded: bool,
     // The expression a constant's run reached that its writer could not lower.
     refused: Option[u32],
+    // The sites of the active calls where the last failure arose or the run stopped, innermost first.
+    trail: List[u32],
+    ending: bool,
+    // The number of blocks at which a constant's run next looks for storage to give back.
+    sweep: u64,
 }
 
 type Frame {
@@ -75,9 +82,19 @@ type Frame {
     result_dsts: List[u32],
     failure: Option[u64],
     writer: bool,
+    // The rows of this body, or of one that called it, pay for its steps.
+    covered: bool,
+    // The next step or row is taken though the body is covered.
+    own: bool,
 }
 
-type Action = Next | Enter(target: u64, arguments: List[Cell]) | Return(List[Cell]) | Propagate
+type Action =
+    Next
+    | Enter(target: u64, arguments: List[Cell])
+    | Return(List[Cell])
+    | Propagate
+    // A core operation is called, one activation past those not yet returned.
+    | Admit
 
 fn policy_config(policy: ExecPolicy) -> PolicyConfig {
     match policy {
@@ -111,6 +128,7 @@ fn account(steps: u64, cap: u64, guest: bool) -> Account {
         work: meter.steps(steps),
         bytes: meter.workspace(cap),
         guest: guest,
+        cleanup: true,
         causes: list.new(),
     )
 }
@@ -131,6 +149,9 @@ fn exec_state(policy: ExecPolicy, root_cap: u64) -> ExecState {
         cause_chains: list.new(),
         cause_recorded: false,
         refused: None,
+        trail: list.new(),
+        ending: false,
+        sweep: 256,
     )
 }
 
@@ -150,7 +171,14 @@ fn sync_cap(mut a: Account, st: ExecState) {
 }
 
 fn soft_cap(st: ExecState) -> bool {
-    st.isolate_depth > 0 || !list.is_empty(st.byte_bounds)
+    let root = list.is_empty(st.byte_bounds)
+    !whole_run(st, root) && (st.isolate_depth > 0 || !root)
+}
+
+// Whether a refusal ends the run: a constant's own limits are not a scope's, so nothing in it
+// sees that one (MEM-34). `root` says no scope of the refused kind is open.
+fn whole_run(st: ExecState, root: bool) -> bool {
+    root && !st.policy.charge_frames
 }
 
 fn opt_u64(v: Option[u32]) -> Option[u64] {
@@ -203,6 +231,13 @@ fn record_cause(mut a: Account, mut st: ExecState, take entry: CauseEntry) {
     let text = clone(entry.msg)
     list.push(mut a.causes, take text)
     list.push(mut st.active_causes, take entry)
+}
+
+// Whether body `f` takes the step or row it has reached.
+fn charges(mut f: Frame) -> bool {
+    let own = f.own
+    f.own = false
+    own || !f.covered
 }
 
 fn spend_bounded(
@@ -341,6 +376,8 @@ fn enter(
         result_dsts: list.new(),
         failure: None,
         writer: false,
+        covered: false,
+        own: false,
     )
     begin(mirror, r, mut f, mut a, 0, args)?
     Ok(take f)
@@ -741,6 +778,8 @@ fn invoke(
                 let mut reader = Cursor(at: 0, end: list.len(payload))
                 let row = index(payload, mut reader, list.len(r.layouts))?
                 shared(src, r, row, op, args, mut h, mut a)?
+            } else if op == 0 && !charges(mut f) {
+                list.new()
             } else {
                 intrinsic(mirror, op, args, mut h, mut a, mut st)?
             }
@@ -1048,6 +1087,8 @@ fn execute(
                 return Error(Malformed(slot))
             }
             h.blocks[i].dead = false
+            h.blocks[i].ended = false
+            h.blocks[i].moved = false
             h.blocks[i].bytes = zeros(db.slot_sizes[slot])?
             h.blocks[i].pointers = list.new()
         },
@@ -1310,7 +1351,9 @@ fn execute(
         },
         closed_ops.Step(fail_opt) => {
             f.failure = opt_u64(fail_opt)
-            spend_bounded(mirror, mut a, mut st, 1)?
+            if charges(mut f) {
+                spend_bounded(mirror, mut a, mut st, 1)?
+            }
         },
         closed_ops.Point(fail_opt) => {
             f.failure = opt_u64(fail_opt)
@@ -1324,6 +1367,9 @@ fn execute(
             let limit = reg_bits(f.values, int.widen(n_id))?
             let avail = a.bytes.cap - a.bytes.used
             if limit > avail {
+                if whole_run(st, list.is_empty(st.byte_bounds)) {
+                    return Error(Capacity)
+                }
                 f.values[fits_dst] = number(0)
                 f.values[avail_dst] = number(avail)
             } else {
@@ -1367,6 +1413,9 @@ fn execute(
                 )
                 f.values[dst] = number(n)
             } else if limit > avail {
+                if whole_run(st, list.is_empty(st.step_bounds)) {
+                    return Error(Steps)
+                }
                 f.values[dst] = number(0)
                 if let Some(s) = opt_u64(site_opt) {
                     f.values[s] = number(0)
@@ -1428,6 +1477,9 @@ fn execute(
             let entered_dst: u64 = int.widen(entered_id)
             let avail_dst: u64 = int.widen(avail_id)
             if !meter.reserve(mut a.bytes, 32) {
+                if whole_run(st, list.is_empty(st.byte_bounds)) {
+                    return Error(Capacity)
+                }
                 f.values[entered_dst] = number(0)
                 f.values[avail_dst] = number(a.bytes.cap - a.bytes.used)
             } else {
@@ -1535,6 +1587,31 @@ fn execute(
             st.refused = Some(at)
             return Error(WorldOperation)
         },
+        closed_ops.Count(kind, fail_opt) => {
+            f.failure = opt_u64(fail_opt)
+            if kind == closed_ops.COUNT_CALL {
+                if charges(mut f) {
+                    spend_bounded(mirror, mut a, mut st, 1)?
+                }
+                return Ok(Admit)
+            }
+            if kind == closed_ops.COUNT_OWN {
+                f.own = true
+            } else {
+                f.covered = kind == closed_ops.COUNT_COVERED
+            }
+        },
+        closed_ops.Ended(e) => end_scope(e, mut h, mut f)?,
+        closed_ops.Moved(value, size, live) => {
+            let p = read(f.values, int.widen(value))?
+            if p.kind == 2 && offset(p) == 0 {
+                let i = storage_index(h, p)?
+                let whole = list.len(h.blocks[i].bytes) == size
+                if whole && h.blocks[i].charge == 0 && !h.blocks[i].fixed {
+                    h.blocks[i].moved = !live
+                }
+            }
+        },
     }
     Ok(Next)
 }
@@ -1569,10 +1646,178 @@ fn dispatch(
 ) -> Result[List[Cell], Refusal] {
     let mut callers: List[Frame] = list.new()
     let mut f = enter(mirror, r, mut h, mut a, mut st, 0, 0, args)?
+    let result = turns(mirror, src, r, mut h, mut a, mut st, mut callers, mut f)
+    if let Error(reason) = result && reason != Failed {
+        mark_trail(r, mut st, callers, f)
+    }
+    result
+}
+
+// The mark on a pointer in a register that its scope left behind.
+const LEFT: u64 = 1
+
+fn end_scope(e: closed_ops.ScopeEnd, mut h: Heap, mut f: Frame) -> Result[(), Refusal] {
+    leave_cells(mut f.values, e.values, e.kept_values)
+    leave_cells(mut f.addresses, e.addresses, e.kept_addresses)
+    for s in e.slots.0 .. e.slots.1 {
+        let i = storage_index(h, f.slots[int.widen(s)])?
+        h.blocks[i].ended = true
+    }
+    Ok(())
+}
+
+fn leave_cells(mut cells: List[Cell], made: (u32, u32), kept: List[u32]) {
+    for id in made.0 .. made.1 {
+        let i: u64 = int.widen(id)
+        if cells[i].kind == 2 && !list.contains(kept, id) {
+            cells[i].w1 = LEFT
+        }
+    }
+}
+
+// Whether `inst` needs room that storage no longer held could give, or reads how much is held.
+fn wants_room(
+    inst: closed_ops.Inst,
+    h: Heap,
+    a: Account,
+    st: ExecState,
+    f: Frame,
+) -> Result[bool, Refusal] {
+    let need = match inst {
+        closed_ops.Create(_, _, _, _, _, charge, _, _, _)
+            | closed_ops.Grow(_, _, _, charge, _, _, _, _)
+            | closed_ops.ChargeEnter(_, _, _, charge, _) => {
+            reg_bits(f.values, int.widen(charge.amount))?
+        },
+        closed_ops.IsolateEnter(_, _) => 32,
+        closed_ops.BoundBytesEnter(_, _, _) => return Ok(true),
+        _ => return Ok(false),
+    }
+    Ok(need > a.bytes.cap - a.bytes.used || list.len(h.blocks) > st.sweep)
+}
+
+// Charged storage that ends with its last owner. The rest lasts until the run ends.
+fn reclaimable(b: Storage) -> bool {
+    b.charge != 0
+        && b.owner == 0
+        && b.counted == 0
+        && !b.fixed
+        && !b.reclaiming
+        && b.lent == None
+        && b.resource_row == None
+}
+
+type Reach {
+    rows: Map[u64, u64],
+    held: List[bool],
+    pending: List[u64],
+}
+
+fn reach(mut to: Reach, block: u64) {
+    if let Some(row) = map.get(to.rows, block) {
+        let i = row
+        if !to.held[i] {
+            to.held[i] = true
+            list.push(mut to.pending, i)
+        }
+    }
+}
+
+fn reach_cells(mut to: Reach, cells: List[Cell]) {
+    for p in cells {
+        if p.kind == 2 && p.w1 != LEFT {
+            reach(mut to, p.bits >> 32)
+        }
+    }
+}
+
+// Give back the charged storage that no live register, slot or uncharged block of a constant's
+// run reaches.
+fn reclaim(mut h: Heap, mut a: Account, callers: List[Frame], f: Frame) {
+    if !list.is_empty(h.streams) || !list.is_empty(h.saved) {
+        return
+    }
+    let mut to = Reach(rows: map.new(), held: list.new(), pending: list.new())
+    for i in 0u64 .. list.len(h.blocks) {
+        let b = view h.blocks[i]
+        let root = !b.ended && !b.moved && !reclaimable(b)
+        map.insert(mut to.rows, b.id, i)
+        list.push(mut to.held, root)
+        if root {
+            list.push(mut to.pending, i)
+        }
+    }
+    reach_cells(mut to, f.values)
+    reach_cells(mut to, f.addresses)
+    for g in callers {
+        reach_cells(mut to, g.values)
+        reach_cells(mut to, g.addresses)
+    }
+    while let Some(i) = list.pop(mut to.pending) {
+        let b = view h.blocks[i]
+        if b.moved {
+            continue
+        }
+        for patch in b.pointers {
+            let bits: u64 = list.word_le(b.bytes, patch.at)
+            reach(mut to, bits >> 32)
+        }
+    }
+    let mut i = list.len(h.blocks)
+    while i != 0 {
+        i -= 1
+        if !to.held[i] && reclaimable(h.blocks[i]) {
+            let last = list.len(h.blocks) - 1
+            list.swap(mut h.blocks, i, last)
+            if let Some(b) = list.pop(mut h.blocks) {
+                meter.release(mut a.bytes, b.charge)
+            }
+        }
+    }
+}
+
+fn mark_trail(r: Rule, mut st: ExecState, callers: List[Frame], f: Frame) {
+    list.clear(mut st.trail)
+    let code = view r.decoded[f.function].code
+    if !list.is_empty(code.inst_sites) {
+        if st.ending || f.inst_idx == 0 {
+            list.push(mut st.trail, code.term_sites[f.block])
+        } else {
+            list.push(mut st.trail, code.inst_sites[f.block][f.inst_idx - 1])
+        }
+    }
+    let mut i = list.len(callers)
+    while i != 0 {
+        i -= 1
+        let g = view callers[i]
+        let sites = view r.decoded[g.function].code.inst_sites
+        if !list.is_empty(sites) {
+            list.push(mut st.trail, sites[g.block][g.inst_idx - 1])
+        }
+    }
+}
+
+fn turns(
+    mirror: scoped fn(u64),
+    src: Bytes,
+    r: Rule,
+    mut h: Heap,
+    mut a: Account,
+    mut st: ExecState,
+    mut callers: List[Frame],
+    mut f: Frame,
+) -> Result[List[Cell], Refusal] {
     loop {
         let inst_count = list.len(r.decoded[f.function].code.blocks[f.block].insts)
         let action = if f.inst_idx >= inst_count {
-            terminate(mirror, r, h, mut f, mut a, mut st)?
+            let causes = list.len(a.causes)
+            st.ending = true
+            let ended = terminate(mirror, r, h, mut f, mut a, mut st)?
+            if list.len(a.causes) != causes {
+                mark_trail(r, mut st, callers, f)
+            }
+            st.ending = false
+            ended
         } else {
             instruction(mirror, mut a)?
             let idx = f.inst_idx
@@ -1581,6 +1826,10 @@ fn dispatch(
             st.cause_recorded = false
             let db = view r.decoded[f.function]
             let inst = view db.code.blocks[f.block].insts[idx]
+            if !st.policy.charge_frames && wants_room(inst, h, a, st, f)? {
+                reclaim(mut h, mut a, callers, f)
+                st.sweep = 2 * list.len(h.blocks) + 256
+            }
             let action = match execute(mirror, src, r, db, mut h, mut a, mut st, mut f, inst) {
                 Ok(x) => x,
                 Error(Failed) => {
@@ -1588,6 +1837,7 @@ fn dispatch(
                         let entry = instruction_cause_entry(inst, f)?
                         record_cause(mut a, mut st, take entry)
                     }
+                    mark_trail(r, mut st, callers, f)
                     if let Some(target) = f.failure {
                         begin(mirror, r, mut f, mut a, target, list.new())?
                         continue
@@ -1602,11 +1852,14 @@ fn dispatch(
         }
         match take action {
             Next => {},
+            Admit => if list.len(callers) + 1 >= st.policy.max_activations {
+                return Error(Activations)
+            },
             Enter(target, arguments) => {
                 let depth = list.len(callers) + 1
-                let child = enter(mirror, r, mut h, mut a, mut st, depth, target, arguments)?
-                list.push(mut callers, take f)
-                f = take child
+                let mut child = enter(mirror, r, mut h, mut a, mut st, depth, target, arguments)?
+                child.covered = f.covered
+                list.push(mut callers, replace(mut f, take child))
             },
             Return(take results) => {
                 leave(r, mut h, mut a, mut st, f)?

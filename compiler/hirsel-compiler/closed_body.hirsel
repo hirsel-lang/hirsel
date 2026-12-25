@@ -2,6 +2,8 @@
 // depends on native register allocation.
 type Writer {
     normal: bool,
+    // `Indices.reference`: a word with no guest scalar is one no constant can hold.
+    reference: bool,
     compact: bool,
     core: CompactBody,
     // The pointee row a plain function or StaticFn value is held through.
@@ -45,10 +47,14 @@ type Writer {
     result_slot: u32,
     returned_local: u32,
     source_steps: bool,
+    // How many owned values a constant's body has made.
+    made: u64,
     // A core body reads a length or a static text without a step, as in an ordinary build.
     core_body: bool,
     // Core bodies pay for the turns of their loops as source bodies do.
     metered: bool,
+    // The body is part of the core operation that calls it, whose calls take no step.
+    helper: bool,
     frames: Map[u32, u32],
     move_flags: Map[u32, u32],
     alt_owners: Map[u32, (u32, u32)],
@@ -161,7 +167,7 @@ fn register(mut w: Writer, ty: u32) -> Result[u32, Issue] {
     }
     let n = w.registers
     w.registers += 1
-    ir.put_bytes(mut w.values, [0u8, tag(ty)?])
+    ir.put_bytes(mut w.values, [0u8, word_tag(w.reference, ty)?])
     Ok(n)
 }
 
@@ -239,6 +245,104 @@ fn step(mut w: Writer) {
     return
 }
 
+// How the next steps of a constant's run count.
+fn count(mut w: Writer, kind: u8) {
+    if w.reference {
+        op(mut w, source.closed_ops.OP_COUNT)
+        byte(mut w, kind)
+        failure_edge(mut w)
+    }
+    return
+}
+
+// Where a scope of a constant's run began.
+type Floor: plain {
+    registers: u32,
+    places: u32,
+    paths: u32,
+    locals: u64,
+    made: u64,
+}
+
+fn floor(w: Writer) -> Floor {
+    Floor(
+        registers: w.registers,
+        places: w.places,
+        paths: w.paths,
+        locals: list.len(w.locals),
+        made: w.made,
+    )
+}
+
+// End the scope of a constant's run that began at `from`. Its value `kept` outlives it, and so do
+// what it bound to `key` and to the locals around it.
+fn end_since(c: check.Checked, mut w: Writer, from: Floor, kept: u32, key: u32) {
+    if !w.reference || w.terminated || w.made == from.made {
+        return
+    }
+    let mut values: List[u32] = ir.empty_list()
+    let mut addresses: List[u32] = ir.empty_list()
+    if kept != check.NONE {
+        ir.push(mut values, kept)
+    }
+    for k in 0u64 .. list.len(w.locals) {
+        let bound = w.base + ir.narrow(k)
+        let at = w.locals[k]
+        if at == check.NONE || k >= from.locals && bound != key {
+            continue
+        }
+        if c.local_binding[int.widen(bound)] == check.Immutable {
+            if at >= from.registers {
+                ir.push(mut values, at)
+            }
+        } else if at >= from.paths {
+            ir.push(mut addresses, at)
+        }
+    }
+    let registers = w.registers
+    let places = w.places
+    let paths = w.paths
+    op(mut w, source.closed_ops.OP_ENDED)
+    for (low, high) in [(from.registers, registers), (from.places, places), (from.paths, paths)] {
+        id(mut w, low)
+        id(mut w, high)
+    }
+    kept_ids(mut w, values)
+    kept_ids(mut w, addresses)
+}
+
+fn kept_ids(mut w: Writer, ids: List[u32]) {
+    id(mut w, ir.narrow(list.len(ids)))
+    for at in ids {
+        id(mut w, at)
+    }
+}
+
+// Note that the owner in the slot at pointer `value` moved out, or that another is `live` there.
+fn moved_slot(mut w: Writer, value: u32, size: u64, live: bool) {
+    if w.reference && !w.terminated {
+        op(mut w, source.closed_ops.OP_MOVED)
+        id(mut w, value)
+        operand_bits(mut w, size)
+        byte(
+            mut w,
+            if live {
+                1
+            } else {
+                0
+            },
+        )
+    }
+}
+
+// The step of a core operation taken after its arguments. A constant's run took it before them.
+fn own_step(mut w: Writer) {
+    if !w.reference {
+        step(mut w)
+    }
+    return
+}
+
 fn pay_step(mut w: Writer) {
     op(mut w, 37)
     failure_edge(mut w)
@@ -295,7 +399,7 @@ fn put_address_value_type(mut w: Writer, ty: u32) -> Result[(), Issue] {
         ir.put_word_le(mut w.addresses, id)
         return Ok(())
     }
-    ir.put_bytes3(mut w.addresses, 0u8, 0, tag(ty)?)
+    ir.put_bytes3(mut w.addresses, 0u8, 0, word_tag(w.reference, ty)?)
     Ok(())
 }
 
@@ -306,7 +410,7 @@ fn put_slot_value_type(mut w: Writer, ty: u32) -> Result[(), Issue] {
         ir.put_word_le(mut w.slots, id)
         return Ok(())
     }
-    ir.put_bytes3(mut w.slots, 0u8, 0, tag(ty)?)
+    ir.put_bytes3(mut w.slots, 0u8, 0, word_tag(w.reference, ty)?)
     Ok(())
 }
 
@@ -412,6 +516,8 @@ fn slot(mut w: Writer, ty: u32) -> Result[u32, Issue] {
         1u64
     } else if ty == types.CHAR || ty == types.F32 {
         4u64
+    } else if w.reference && result.is_err(pack_export.scalar(ty)) {
+        8u64
     } else {
         types.width(ty) / 8
     }
@@ -439,6 +545,7 @@ fn write(mut w: Writer, at: u32, value: u32) {
 fn writer(base: u32, row_base: u32) -> Writer {
     Writer(
         normal: false,
+        reference: false,
         compact: false,
         core: empty_core(),
         code_rows: map.new(),
@@ -474,8 +581,10 @@ fn writer(base: u32, row_base: u32) -> Writer {
         result_slot: check.NONE,
         returned_local: check.NONE,
         source_steps: true,
+        made: 0,
         core_body: false,
         metered: true,
+        helper: false,
         frames: map.new(),
         move_flags: map.new(),
         alt_owners: map.new(),
@@ -536,6 +645,31 @@ fn clear_move_flag(mut w: Writer, key: u32) {
     write(mut w, at, zero)
 }
 
+// A result view of text or bytes is its own header over storage the caller keeps alive, and a guest
+// holds any other the same way. A hook would need its owner in place.
+fn lent_result(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    i: u64,
+) -> Result[(), Issue] {
+    let Some(result) = m.functions[i].result else {
+        return Ok(())
+    }
+    let t = c.signatures[i].result
+    let held = t == types.STRING
+        || octets(c, t)
+        || match c.tys[int.widen(t)] {
+            types.OptionViewOf(..) => true,
+            _ => false,
+        }
+    if result.anchor != source.syntax.NO_TOKEN
+        && (ids.compact || !(ids.guest || held || ids.hook && path_result(m, c, i))) {
+        return Error(Expression(m.functions[i].body.index))
+    }
+    Ok(())
+}
+
 fn emit_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -543,28 +677,7 @@ fn emit_body(
     function: u32,
 ) -> Result[Bytes, Issue] {
     let i: u64 = int.widen(function)
-    // A result view of text or bytes is its own header over storage the
-    // caller keeps alive. Any other view would need the owner in place.
-    if let Some(result) = m.functions[i].result {
-        let res_ty = c.signatures[i].result
-        let view_opt = match c.tys[int.widen(res_ty)] {
-            types.OptionViewOf(..) => true,
-            _ => false,
-        }
-        if result.anchor != source.syntax.NO_TOKEN
-            && (
-                ids.compact
-                    || !(
-                        ids.guest
-                            || ids.hook && path_result(m, c, i)
-                            || res_ty == types.STRING
-                            || octets(c, res_ty)
-                            || view_opt
-                    )
-            ) {
-            return Error(Expression(m.functions[i].body.index))
-        }
-    }
+    lent_result(m, c, ids, i)?
     body_at(
         m,
         c,
@@ -673,6 +786,7 @@ fn lower_body(
 ) -> Result[Writer, Issue] {
     let mut w = writer(base, next_row(ids))
     w.normal = normal
+    w.reference = ids.reference
     w.code_rows = ir.dup(ids.code_rows)
     w.fallible = ir.dup(ids.fallible)
     if ids.compact {
@@ -774,6 +888,25 @@ fn lower_body(
         w.source_steps = source_body(m, number, ids)
         w.core_body = m.units[int.widen(ids.units[int.widen(number)])].package == check.CORE_PACKAGE
         w.metered = ids.steps[int.widen(number)].turns
+    }
+    if ids.reference {
+        let known = if lifted == None {
+            ir.dup(ids.steps[int.widen(number)])
+        } else {
+            check.BodySteps(entry: false, caller: false, turns: true, probe: false)
+        }
+        w.helper = lifted == None && known.turns && !known.entry
+        let covered = !known.turns && !known.probe
+            || lifted == None
+                && check.rows_only(
+                    m,
+                    m.functions[int.widen(ids.member_functions[int.widen(number)])],
+                )
+        if covered {
+            count(mut w, source.closed_ops.COUNT_COVERED)
+        } else if !known.entry {
+            count(mut w, source.closed_ops.COUNT_OPEN)
+        }
     }
     if w.source_steps && !unchecked {
         op(
@@ -967,6 +1100,9 @@ fn prepared_call_at(
     if kind != 0 || pays_entry(ids, w, callee) {
         let unwind = cleanup_target(mut w)
         w.call_cleanup = unwind
+        if kind != 0 {
+            count(mut w, source.closed_ops.COUNT_OWN)
+        }
         op(mut w, 37)
         failure_edge(mut w)
     }
@@ -1377,7 +1513,7 @@ fn expression_value(
     }
     if c.kind[i] == check.VARIANT
         || c.kind[i] == check.RECORD
-        || w.normal && c.kind[i] == check.CORE_RECORD {
+        || (w.normal || w.reference) && c.kind[i] == check.CORE_RECORD {
         return construct(m, c, ids, mut w, x, output)
     }
     if c.kind[i] == check.CLOSURE {
@@ -1541,10 +1677,10 @@ fn expression_value(
         },
         Break(label: l, ..)
             | Continue(label: l, ..) if l != source.syntax.NO_TOKEN => Error(Expression(x.index)),
-        Break(value: None, ..) => leave_iteration(mut w, x, false),
+        Break(value: None, ..) => leave_iteration(c, mut w, x, false),
         Break(value: Some(v), ..) if w.normal => break_value(m, c, ids, mut w, x, v),
         Break(value: Some(v), ..) if ids.hook => hook_break(m, c, ids, mut w, x, v),
-        Continue(..) => leave_iteration(mut w, x, true),
+        Continue(..) => leave_iteration(c, mut w, x, true),
         Index(base: b, index: idx, ..) => {
             let mark = list.len(w.owned_text)
             let at = byte_index(m, c, ids, mut w, b, idx, false)?
@@ -1638,7 +1774,11 @@ fn expression_value(
             owned_elements(m, c, ids, mut w, t, items, elements_place(m, x, output))
         },
         Repeat(value: a, count: k, ..) => match check.repeat_count(m, k) {
-            Some(n) if scalar_list(c, ids, t) || zero_sized_list(c, ids, t) => {
+            Some(
+                n,
+            ) if scalar_list(c, ids, t)
+                || zero_sized_list(c, ids, t)
+                || w.reference && listed(c, t) => {
                 repeated_list(m, c, ids, mut w, t, a, n, elements_place(m, x, output))
             },
             _ => repeated(m, c, ids, mut w, t, a, output),
@@ -1667,7 +1807,7 @@ fn expression_value(
                     return Error(Layout(t))
                 }
                 let units = literal(mut w, types.U64, size)?
-                work_steps(mut w, ids, units, 12, 1)?
+                own_row(mut w, ids, units, 12)?
             }
             let res = clone_value(m, c, ids, mut w, t, ptr, output, input)?
             if w.terminated {
@@ -1714,10 +1854,13 @@ fn expression_value(
             take_bytes(c, mut w, arg)?
             Ok(v)
         },
-        Call(args: args, ..) if c.kind[i] == check.INTO_BYTES => {
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.INTO_BYTES || ids.reference && c.kind[i] == check.FREEZE_BYTES => {
             let arg = check.arg(m, args, 0).value
             let v = expression(m, c, ids, mut w, arg)?
-            if w.normal {
+            if w.normal || c.kind[i] == check.INTO_BYTES && ids.reference {
                 let Some(held) = declared(c, ids, c.types[i]) else {
                     return Error(Layout(c.types[i]))
                 }
@@ -1751,7 +1894,9 @@ fn expression_value(
             text_octets(ids, mut w, text)
         },
         Literal(..) if octets(c, t) => bytes_literal(ids, mut w, x, output),
-        Literal(..) if w.normal && frozen_bytes(c, t) => frozen_literal(c, ids, mut w, x),
+        Literal(
+            ..,
+        ) if (w.normal || w.reference) && frozen_bytes(c, t) => frozen_literal(c, ids, mut w, x),
         Unary(op: operator, operand: v, ..) if operator == source.syntax.NOT && t == types.BOOL => {
             let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
@@ -2122,7 +2267,7 @@ fn expression_value(
             args: args,
             ..,
         ) if c.kind[i] == check.LIST_RESERVE
-            || (w.normal || ids.hook) && c.kind[i] == check.STRING_RESERVE => {
+            || (w.normal || ids.hook || ids.reference) && c.kind[i] == check.STRING_RESERVE => {
             list_reserve_call(m, c, ids, mut w, x, args, output)
         },
         Update(source: v, fields: fs, ..) if w.normal => {

@@ -1,0 +1,451 @@
+// Constants on the shared closed evaluator (LANG-20, MEM-34): lowered as an entry of their own, run
+// in memory, and read back as checked words.
+
+/// The end of a constant's run.
+pub type ConstantAnswer =
+// The words of its value. A string or frozen buffer is its place among the buffers.
+    Value(words: List[u64], buffers: List[Bytes])
+    // The value holds a part with no words.
+    | Wordless
+    | Halted(source.closed_vm.Refusal)
+    // Its first cause: the kind, text and budget.
+    | Failed(kind: u8, text: String, budget: u64)
+    // The expression it reached that a constant cannot run.
+    | Unrun(u32)
+
+pub type ConstantEnd {
+    answer: ConstantAnswer,
+    // The expressions active where it stopped, innermost first, NONE for one outside the source.
+    trail: List[u32],
+    steps: u64,
+}
+
+// The value's words, and the parts a walk of it visits.
+const MAX_CONSTANT_WORDS: u64 = 16777216
+
+/// Run function `entry`, which holds a constant's initialiser. `ends` is `item_ends(m)`. The run ends
+/// at a read of a constant in `stopped`.
+pub fn run_constant(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ends: List[bool],
+    paths: List[String],
+    entry: u32,
+    stopped: Map[u32, ()],
+    steps: u64,
+    cap: u64,
+    activations: u64,
+) -> Result[ConstantEnd, Issue] {
+    let graph = match pack_export.walk_guest(
+        m,
+        c,
+        ends,
+        paths,
+        entry,
+        false,
+        false,
+        false,
+        true,
+        true,
+        ir.empty_list(),
+        map.new(),
+    ) {
+        Ok(take xs) => take xs,
+        Error(take e) => return Error(Admission(take e)),
+    }
+    let mut session = graph_session(m, c, take graph, paths, entry, [0u8; 32], ConstantRun)?
+    // The initializer runs on its own budget, even in a unit with fixed-cost functions.
+    let row = function_row(session.ids, entry)
+    session.ids.steps[
+        int.widen(row)
+    ] = check.BodySteps(entry: true, caller: false, turns: true, probe: false)
+    session.ids.stopped = ir.dup(stopped)
+    let program = session_program(m, c, mut session)?
+    let mut run = source.closed_vm.evaluate_constant(take program, steps, cap, activations)
+    let trail = replace(mut run.trail, ir.empty_list())
+    let spent = run.spent
+    let answer = match replace(mut run.outcome, Error(source.closed_vm.Workspace)) {
+        Ok(take v) => {
+            let mut v = take v
+            let mut words: List[u64] = ir.empty_list()
+            let mut buffers: List[Bytes] = ir.empty_list()
+            let mut visits = MAX_CONSTANT_WORDS
+            let at = v.root
+            let t = c.signatures[int.widen(entry)].result
+            match value_words(
+                m,
+                c,
+                session.ids,
+                run.code,
+                mut v,
+                at,
+                t,
+                mut visits,
+                mut words,
+                mut buffers,
+            ) {
+                Ok(_) => Value(words: take words, buffers: take buffers),
+                Error(Some(r)) => Halted(r),
+                Error(None) => Wordless,
+            }
+        },
+        Error(r) => if let Some(x) = run.refused {
+            Unrun(x)
+        } else if r != source.closed_vm.Failed {
+            Halted(r)
+        } else if let Some((kind, text, budget)) = view run.cause {
+            Failed(kind: kind, text: ir.dup(text), budget: budget)
+        } else {
+            Halted(r)
+        },
+    }
+    Ok(ConstantEnd(answer: take answer, trail: take trail, steps: spent))
+}
+
+// The bits of scalar `t` as a checked word: a signed integer fills the word with its sign.
+fn checked_bits(t: u32, bits: u64) -> u64 {
+    if !types.is_integer(t) || !types.is_signed(t) || types.width(t) == 64 {
+        return bits
+    }
+    let back = 64 - types.width(t)
+    let x: i64 = int.truncate(bits << back)
+    let by: i64 = ir.narrow(back)
+    int.truncate(x >> by)
+}
+
+// The words of the value of type `t` at `at`, in the order `types.stored_leaves` reads them. The
+// error is None for a part with no words. A repeat shares its element, so each part, empty ones
+// included, spends one of `visits`.
+fn value_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    code: Bytes,
+    mut v: source.closed_vm.Value,
+    at: source.closed_vm.Cell,
+    t: u32,
+    mut visits: u64,
+    mut words: List[u64],
+    mut buffers: List[Bytes],
+) -> Result[(), Option[source.closed_vm.Refusal]] {
+    if visits == 0 {
+        return Error(Some(source.closed_vm.Workspace))
+    }
+    visits -= 1
+    if empty_type(t) {
+        return Ok(())
+    }
+    if types.static_buffer(c.tys, t) {
+        let data = source.closed_vm.value_bytes(v, at) ?=> |r| Some(r)
+        ir.push(mut words, list.len(buffers))
+        ir.push(mut buffers, take data)
+        return Ok(())
+    }
+    if let Ok(_) = pack_export.scalar(t) {
+        let size: u64 = if t == types.BOOL {
+            1
+        } else if t == types.CHAR || t == types.F32 {
+            4
+        } else {
+            types.width(t) / 8
+        }
+        let bits = source.closed_vm.value_bits(v, at, size) ?=> |r| Some(r)
+        ir.push(mut words, checked_bits(t, bits))
+        return Ok(())
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(None)
+    }
+    let row: u64 = int.widen(layout.row)
+    if let Some((item, n)) = types.inline_parts(c.tys, t) {
+        for i in 0u64 .. n {
+            let child = source.closed_vm.value_item(code, v, at, row, i) ?=> |r| Some(r)
+            value_words(m, c, ids, code, mut v, child, item, mut visits, mut words, mut buffers)?
+        }
+        return Ok(())
+    }
+    let mut arm = 0u32
+    if !types.is_product(c.tys, t) && t != types.EXIT && t != types.CAPACITY {
+        if case_count(m, c, t) == 0 {
+            return Error(None)
+        }
+        let case = source.closed_vm.value_tag(code, mut v, at, row) ?=> |r| Some(r)
+        arm = ir.narrow(case)
+        ir.push(mut words, case)
+    }
+    let fields = layout_fields(m, c, t, arm)
+    for k in 0u64 .. list.len(fields) {
+        if empty_type(fields[k]) {
+            continue
+        }
+        let child = source.closed_vm.value_field(code, v, at, row, int.widen(arm), k)
+            ?=> |r| Some(r)
+        value_words(m, c, ids, code, mut v, child, fields[k], mut visits, mut words, mut buffers)?
+    }
+    Ok(())
+}
+
+// Lower `x`, or stop the run there when it has no lowering. A body that finds one is lowered again
+// from its start with the expression in `ids.refused`.
+fn reference_expression(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    output: u32,
+) -> Result[u32, Issue] {
+    let at: u64 = int.widen(x.index)
+    let read = c.kind[at] == check.CONSTANT
+    if !w.helper && own_call(m, c, x) {
+        count(mut w, source.closed_ops.COUNT_CALL)
+    }
+    let lowered = if option.is_some(ir.map_get(ids.refused, x.index))
+        || read && option.is_some(ir.map_get(ids.stopped, c.target[at]))
+        || unready(m, c, ids, w, x) {
+        refused_value(c, ids, mut w, x, output)
+    } else if barred(m, c, x) {
+        barred_call(m, c, ids, mut w, x, output)
+    } else if read && empty_type(c.types[at]) {
+        return Ok(check.NONE)
+    } else {
+        expression_to_body(m, c, ids, mut w, x, output)
+    }
+    match lowered {
+        Ok(v) => Ok(v),
+        Error(Refused(at)) => Error(Refused(at)),
+        Error(_) => Error(Refused(x.index)),
+    }
+}
+
+// Whether `x` calls a core operation, which counts before its arguments. A work row is part of the
+// operation it charges.
+fn own_call(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+    let kind = c.kind[int.widen(x.index)]
+    if kind == check.FUNCTION
+        || kind == check.CALL_VALUE
+        || kind == check.WORK_STEPS
+        || check.constructs(kind) {
+        return false
+    }
+    match source.syntax.expr(m, x) {
+        Call(..) => true,
+        _ => false,
+    }
+}
+
+// The core operations a constant does not run yet, as LANG-20 lists them.
+fn unrun(home: String, name: String) -> bool {
+    let names = match home {
+        "arc" => " new ",
+        "argon2" => " id ",
+        "box" => " new unbox ",
+        "bytebuf" =>
+            " try_reserve_hint with_tail from_tail append_inline view_inline append_within within append_uleb ",
+        "cell" => " new into_inner ",
+        "check" => " xxh3_short xxh3_short_inline xxh3_stripes xxh3_blocks xxh3_stripe ",
+        "clock" => " advance_common ",
+        "code" => " identity callable bind hold export_row ",
+        "columns" => " new with_capacity ",
+        "compiler" => " export_abi ",
+        "core" => " fail_causes drop replace ",
+        "core_decimal" => " add_digit shift_right shift_left push_fixed64 push_zeros write_zeros ",
+        "core_ryu" => " shortest64 shortest32 decimal_quotient parse_factor decimal_power ",
+        "crc32" => " update_bytes ",
+        "crc32c" => " update ",
+        "crc64nvme" => " update ",
+        "deque" =>
+            " reserve push_back push_back_within push_front set remove swap_remove_back swap_remove_front ",
+        "ed25519" => " verify ",
+        "hashbank" => " draft seal patch ",
+        "heap" => " push pop ",
+        "host" => " component ",
+        "inline" =>
+            " as_list from_bytes swap copy_from_slice copy_within prefetch word_le word_be set_word_le set_word_be lanes ",
+        "int" => " accumulate_digit ",
+        "list" =>
+            " with_capacity_aligned capacity lanes put_word_le put_word_be compare_bytes set_word_le set_word_be fill_slice fill_within push_within copy_from_slice copy_within prefetch ",
+        "log" => " new ",
+        "map" => " index_of include_source include_owned update update_or_insert ",
+        "mldsa65" => " verify ",
+        "mlkem" => " public_from_bytes ",
+        "option" => " copied ",
+        "p256" => " verify verify_der verify_der_sha384 verify_der_sha512 ",
+        "p384" => " verify verify_der verify_der_sha256 verify_der_sha512 ",
+        "places" => " link_bytes append_cut_id_prefix cut_id_bytes ",
+        "posted" => " new ",
+        "prof" => " enabled word mark link unit_state count memory_point memory_cache ",
+        "rc" => " new ",
+        "rsa" =>
+            " verify_pkcs1_sha256 verify_pkcs1_sha384 verify_pkcs1_sha512 verify_pss_sha256 verify_pss_sha384 verify_pss_sha512 ",
+        "runtime" => " measured_steps ",
+        "sha1" => " blocks compress block ",
+        "sha256" => " blocks block ",
+        "sha3" => " next_byte hash256 hash512 ",
+        "sha512" => " blocks block ",
+        "shared" => " new ",
+        "simd" => " splat from ",
+        "string" =>
+            " with_capacity append_base64_bytes push_base64 append_utf8_lossy lossy_utf8 lossy_utf8_range next_scalar push_fill push_within fill_within scalar_count make_ascii_upper make_ascii_lower ",
+        "task" => " set give_back ",
+        "telemetry" => " dim ",
+        _ => return false,
+    }
+    check.listed(names, name)
+}
+
+// Whether `x` is one of the forms LANG-20 refuses, or calls a listed operation, whose arguments
+// never run.
+fn unready(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    let at: u64 = int.widen(x.index)
+    let kind = c.kind[at]
+    if kind == check.FUNCTION_VALUE {
+        return true
+    }
+    if kind == check.CLOSURE {
+        return !list.is_empty(c.lifted[int.widen(c.target[at])].writes)
+    }
+    let (f, args) = match source.syntax.expr(m, x) {
+        Call(callee: f, args: args, ..) => (f, args),
+        RegionBlock(..) => return true,
+        _ => return false,
+    }
+    for i in 0u64 .. int.widen(args.len) {
+        let a = check.arg(m, args, i)
+        if a.mode == source.syntax.MUT
+            && (kind == check.CALL_VALUE || c.kind[int.widen(a.value.index)] != check.LOCAL) {
+            return true
+        }
+    }
+    if kind == check.CALL_VALUE {
+        return false
+    }
+    if kind == check.FUNCTION {
+        // The graph leaves out a function with no body to run. A listed one with a body stops
+        // where that reaches another, but formatted strings run some of the bodies in `string`.
+        let callee = view m.functions[int.widen(c.target[at])]
+        return function_row(ids, c.target[at]) == check.NONE
+            || !w.core_body
+                && m.units[int.widen(callee.unit)].name == "core.string"
+                && unrun("string", check.token_text(m, callee.name))
+    }
+    if w.core_body && runs_listed(m, ids, w.function) {
+        return false
+    }
+    if let Some((q, op)) = check.intrinsic_member(m, f) {
+        return unrun(check.token_text(m, q), check.token_text(m, op))
+    }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, f) else {
+        return false
+    }
+    // A core module names its own operations without a qualifier.
+    let home = if w.core_body {
+        let unit = view m.units[int.widen(ids.units[int.widen(w.function)])].name
+        string.from(string.slice(unit, 5, string.byte_len(unit)))
+    } else {
+        string.from("core")
+    }
+    unrun(home, check.token_text(m, t))
+}
+
+// Whether the core body in `row` runs the listed operations it calls: the text checks, the
+// decimal digits and the renderers that `is_utf8`, `push_radix` and formatted strings reach.
+fn runs_listed(m: source.syntax.Module, ids: Indices, row: u32) -> bool {
+    let f = view m.functions[int.widen(ids.member_functions[int.widen(row)])]
+    let unit = view m.units[int.widen(f.unit)].name
+    let runs = if unit == "core.string" {
+        " ascii_run ascii_block utf8_block_errors integer_field push_radix push_fill fill_reserved append_ascii_run append_run_reserved "
+    } else if unit == "core.int" {
+        " decimal_digits decimal_digits_24 "
+    } else {
+        return false
+    }
+    check.listed(runs, check.token_text(m, f.name))
+}
+
+// Whether `x` is a call on the closed list or builds a resource, which no constant does.
+fn barred(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(x.index)
+    let kind = c.kind[at]
+    if kind == check.RECORD {
+        return m.records[int.widen(c.target[at])].is_resource
+    }
+    if kind == check.FUNCTION || kind == check.CALL_VALUE {
+        return false
+    }
+    match source.syntax.expr(m, x) {
+        Call(..) => option.is_some(check.closed_call(m, x)),
+        _ => false,
+    }
+}
+
+// A closed call's arguments run first, for a failure of their own.
+fn barred_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    output: u32,
+) -> Result[u32, Issue] {
+    if c.kind[int.widen(x.index)] != check.RECORD {
+        if let Call(args: args, ..) = source.syntax.expr(m, x) {
+            for i in 0u64 .. int.widen(args.len) {
+                let _ = expression(m, c, ids, mut w, check.arg(m, args, i).value)?
+            }
+        }
+    }
+    refused_value(c, ids, mut w, x, output)
+}
+
+// Stop the run at `x`. What follows still needs a value of its type.
+fn refused_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    output: u32,
+) -> Result[u32, Issue] {
+    op(mut w, source.closed_ops.OP_REFUSE)
+    id(mut w, x.index)
+    let t = c.types[int.widen(x.index)]
+    if t == types.NEVER {
+        end(mut w, 68)
+        return Ok(check.NONE)
+    }
+    if empty_type(t) {
+        return Ok(check.NONE)
+    }
+    if let Some(layout) = declared(c, ids, t) {
+        let to = if output == check.NONE {
+            declared_slot(mut w, layout.row, layout.size)
+        } else {
+            output
+        }
+        return Ok(address_of(mut w, to, layout.row))
+    }
+    // A callable is a pointer to its code.
+    if let Some(row) = code_row(ids, t) {
+        let null = pointer_ref(mut w, row)
+        op(mut w, 0)
+        id(mut w, null)
+        operand_bits(mut w, 0u64)
+        return Ok(null)
+    }
+    // No body can hold a value of a type with no layout, so only its discard follows.
+    literal(
+        mut w,
+        if result.is_ok(pack_export.scalar(t)) {
+            t
+        } else {
+            types.U64
+        },
+        0,
+    )
+}

@@ -1,0 +1,939 @@
+// Constants run on the shared closed evaluator (LANG-20, MEM-34) before anything reads their words.
+
+type RunEnd {
+    answer: closed.ConstantAnswer,
+    // Where the run stopped and what led there, innermost first.
+    trail: List[(SiteRole, source.lex.Span)],
+    // The expression of the first of `trail`, or NONE.
+    site: u32,
+    // The constants whose own runs ended this one.
+    behind: List[u64],
+    steps: u64,
+}
+
+// A run for all targets that agree with `targets[at]` on the toolchain constants it reads.
+type ConstantRun {
+    end: RunEnd,
+    at: u64,
+    reads: u8,
+}
+
+type ConstantPlan {
+    targets: List[ConstantTarget],
+    // The tags a build bound.
+    bound: Option[(u32, u32)],
+    // Per package, its budget.
+    budgets: List[Comptime],
+    // Per package, the steps its runs so far took on each of `targets`.
+    spent: List[u64],
+    // The constants whose own runs ended the last refused run.
+    behind: List[u64],
+    reach: ConstantReach,
+    // Per node of `reach`, which toolchain constants it reads.
+    targeted: List[u8],
+    // The names of nodes `reach` does not hold.
+    named: Map[u32, List[u32]],
+    // The constants each constant's run can read.
+    needs: Map[u32, List[u32]],
+    // What a run sees of the program: the entry follows its functions, and `const_words` holds the
+    // words of each finished constant that is the same on every target.
+    view: Checked,
+    ends: List[bool],
+    paths: List[String],
+    // Runs a reader asked for ahead of their constant's turn, and those kept for one budget or target.
+    done: Map[(u32, u64, Comptime), RunEnd],
+}
+
+fn constant_plan(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    selected: Option[MemberEntry],
+    take reach: ConstantReach,
+) -> ConstantPlan {
+    let (take targets, bound) = target_plan(m, c)
+    let mut budgets: List[Comptime] = ir.empty_list()
+    for p in 0u64 .. list.len(m.packages) {
+        ir.push(mut budgets, package_budget(selected, p))
+    }
+    let mut spent: List[u64] = ir.empty_list()
+    ir.fill(mut spent, list.len(m.packages) * list.len(targets), 0)
+    let mut targeted: List[u8] = ir.empty_list()
+    ir.fill(mut targeted, list.len(reach.names), 0)
+    let mut work: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(m.constants) {
+        if target_constant(m, m.constants[k]) {
+            targeted[k] = if spelled(m, m.constants[k].name, "os") {
+                READ_OS
+            } else {
+                READ_ARCH
+            }
+            ir.push(mut work, k)
+        }
+    }
+    while let Some(at) = ir.pop(mut work) {
+        for by in reach.named_by[at] {
+            let i: u64 = int.widen(by)
+            let reads = targeted[i] | targeted[at]
+            if reads != targeted[i] {
+                targeted[i] = reads
+                ir.push(mut work, i)
+            }
+        }
+    }
+    let mut v = unset_checked()
+    instance_args(c, mut v)
+    for s in c.signatures {
+        ir.push(mut v.signatures, ir.dup(s))
+    }
+    ir.push(
+        mut v.signatures,
+        Signature(params: ir.empty_list(), modes: ir.empty_list(), result: types.UNIT),
+    )
+    for s in c.item.lifted_sigs {
+        ir.push(mut v.signatures, ir.dup(s))
+    }
+    v.local_base = ir.dup(local_base)
+    ir.push(mut v.local_base, 0)
+    v.prelude_resource = c.item.prelude_resource
+    for words in c.const_words {
+        ir.push(mut v.const_words, ir.dup(words))
+    }
+    while list.len(v.const_words) < list.len(m.constants) {
+        ir.push(mut v.const_words, ir.empty_list())
+    }
+    for k in 0u64 .. list.len(m.constants) {
+        if targeted[k] != 0 {
+            v.const_words[k] = ir.empty_list()
+        }
+    }
+    let mut paths: List[String] = ir.empty_list()
+    for u in m.units {
+        let mut path = ir.dup(m.packages[int.widen(u.package)].id)
+        for part in u.module {
+            path = ir.cat3(path, "/", part)
+        }
+        ir.push(mut paths, take path)
+    }
+    ConstantPlan(
+        targets: take targets,
+        bound: bound,
+        budgets: take budgets,
+        spent: take spent,
+        behind: ir.empty_list(),
+        reach: take reach,
+        targeted: take targeted,
+        named: map.new(),
+        needs: map.new(),
+        view: take v,
+        ends: pack_export.item_ends(m),
+        paths: take paths,
+        done: map.new(),
+    )
+}
+
+fn constant_package(m: source.syntax.Module, k: u64) -> u64 {
+    int.widen(m.units[int.widen(m.constants[k].unit)].package)
+}
+
+// Whether reading constant `k` needs a run of its own first.
+fn runs_first(m: source.syntax.Module, c: Ctx, k: u64) -> bool {
+    m.constants[k].value.index != source.syntax.NO_BODY
+        && !target_constant(m, m.constants[k])
+        && (computed_constant(m, c, k) || evaluated(m, c, k))
+}
+
+// The constants evaluating `e` can read, through the functions it names.
+fn needed(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut plan: ConstantPlan,
+    e: source.syntax.ExprId,
+) -> List[u32] {
+    let constants = plan.reach.constants
+    let mut out: List[u32] = ir.empty_list()
+    let mut seen: Map[u32, ()] = map.new()
+    let mut work = named_nodes(m, c, e)
+    while let Some(node) = ir.pop(mut work) {
+        if option.is_some(ir.map_get(seen, node)) {
+            continue
+        }
+        ir.map_insert(mut seen, node, ())
+        let at: u64 = int.widen(node)
+        if at < constants {
+            ir.push(mut out, node)
+            continue
+        }
+        if signature_only(m.functions[at - constants]) {
+            continue
+        }
+        if !list.is_empty(plan.reach.names[at]) {
+            for next in plan.reach.names[at] {
+                ir.push(mut work, next)
+            }
+            continue
+        }
+        if !map.contains(plan.named, node) {
+            ir.map_insert(mut plan.named, node, named_nodes(m, c, m.functions[at - constants].body))
+        }
+        if let Some(names) = map.get(plan.named, node) {
+            for next in names {
+                ir.push(mut work, next)
+            }
+        }
+    }
+    take out
+}
+
+fn needs_of(m: source.syntax.Module, c: Ctx, mut plan: ConstantPlan, k: u32) -> List[u32] {
+    if let Some(known) = map.get(plan.needs, k) {
+        return ir.dup(known)
+    }
+    let found = needed(m, c, mut plan, m.constants[int.widen(k)].value)
+    ir.map_insert(mut plan.needs, k, ir.dup(found))
+    take found
+}
+
+fn run_key(plan: ConstantPlan, k: u32, at: u64, b: Comptime) -> (u32, u64, Comptime) {
+    (k, representative(plan, plan.targeted[int.widen(k)], at), b)
+}
+
+// Whether the run of constant `k` that a reader within `b` needs has ended.
+fn run_ready(m: source.syntax.Module, plan: ConstantPlan, k: u32, at: u64, b: Comptime) -> bool {
+    let i: u64 = int.widen(k)
+    !list.is_empty(plan.view.const_words[i]) && plan.budgets[constant_package(m, i)] == b
+        || map.contains(plan.done, run_key(plan, k, at, b))
+}
+
+// Run the constants among `needs`, and what they need, each before its readers.
+fn run_needs(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    needs: List[u32],
+    at: u64,
+    b: Comptime,
+) -> Result[(), Refusal] {
+    let mut work = ir.dup(needs)
+    while !list.is_empty(work) {
+        let k = work[list.len(work) - 1]
+        let i: u64 = int.widen(k)
+        if !runs_first(m, c, i) || c.const_state[i] == REFUSED || run_ready(m, plan, k, at, b) {
+            let _ = ir.pop(mut work)
+            continue
+        }
+        let own = needs_of(m, c, mut plan, k)
+        let depth = list.len(work)
+        for n in own {
+            let j: u64 = int.widen(n)
+            if runs_first(m, c, j) && c.const_state[j] != REFUSED && !run_ready(m, plan, n, at, b) {
+                ir.push(mut work, n)
+            }
+        }
+        if list.len(work) != depth {
+            continue
+        }
+        let _ = ir.pop(mut work)
+        let entry = constant_entry(m, c, i)
+        let end = run_entry(mut m, mut c, mut plan, entry, own, at, b)?
+        let key = run_key(plan, k, at, b)
+        ir.map_insert(mut plan.done, key, take end)
+    }
+    Ok(())
+}
+
+type RunEntry: plain {
+    name: u32,
+    unit: u32,
+    value: source.syntax.ExprId,
+    ty: u32,
+    // The first of the locals its value binds.
+    base: u32,
+}
+
+fn constant_entry(m: source.syntax.Module, c: Ctx, k: u64) -> RunEntry {
+    let def = m.constants[k]
+    RunEntry(name: def.name, unit: def.unit, value: def.value, ty: c.const_ty[k], base: 0)
+}
+
+// Run `entry` for `targets[at]` within `b`, once each of `needs` that it can has ended.
+fn run_entry(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    entry: RunEntry,
+    needs: List[u32],
+    at: u64,
+    b: Comptime,
+) -> Result[RunEnd, Refusal] {
+    let uses = list.len(c.item.literals.uses)
+    let size = list.len(c.statics)
+    let count = c.static_count
+    let mut lent: List[u64] = ir.empty_list()
+    let mut stopped: Map[u32, ()] = map.new()
+    for k in needs {
+        let i: u64 = int.widen(k)
+        if target_constant(m, m.constants[i]) {
+            let tag = if spelled(m, m.constants[i].name, "os") {
+                plan.targets[at].os
+            } else {
+                plan.targets[at].arch
+            }
+            if tag == NONE {
+                ir.map_insert(mut stopped, k, ())
+            } else {
+                plan.view.const_words[i] = [int.widen(tag)]
+                ir.push(mut lent, i)
+            }
+            continue
+        }
+        if !runs_first(m, c, i) {
+            continue
+        }
+        if c.const_state[i] == REFUSED {
+            ir.map_insert(mut stopped, k, ())
+            continue
+        }
+        let ended = map.get(plan.done, run_key(plan, k, at, b))
+        if let Some(end) = ended {
+            if let Value(words: words, buffers: buffers) = view end.answer {
+                if list.is_empty(plan.view.const_words[i]) {
+                    plan.view.const_words[i] = lent_words(m, mut c, i, ir.dup(words), buffers)?
+                    ir.push(mut lent, i)
+                }
+            } else {
+                ir.map_insert(mut stopped, k, ())
+            }
+        }
+    }
+    let row = list.len(m.functions)
+    let none = source.syntax.Range(start: 0, len: 0)
+    ir.push(
+        mut m.functions,
+        source.syntax.Function(
+            name: entry.name,
+            generics: none,
+            params: none,
+            result: None,
+            body: entry.value,
+            visibility: 0,
+            waits: false,
+            noalloc: false,
+            source_result: false,
+            test: false,
+            codec_value: false,
+            private_kernel: false,
+            secret_fn: false,
+            outlives: none,
+            unit: entry.unit,
+        ),
+    )
+    plan.view.signatures[row].result = entry.ty
+    plan.view.local_base[row] = entry.base
+    lend_columns(mut c, mut plan.view)
+    let ran = closed.run_constant(
+        m,
+        plan.view,
+        plan.ends,
+        plan.paths,
+        ir.narrow(row),
+        stopped,
+        b.steps,
+        b.bytes,
+        int.widen(b.activations),
+    )
+    lend_columns(mut c, mut plan.view)
+    let _ = ir.pop(mut m.functions)
+    if list.len(c.item.literals.uses) != uses {
+        forget_literals(mut c, uses, size, count)
+    }
+    for i in lent {
+        plan.view.const_words[i] = ir.empty_list()
+    }
+    Ok(
+        match ran {
+            Ok(take end) => run_end(m, c, plan, take end, stopped, at, b),
+            Error(_) => {
+                let mut end = RunEnd(
+                    answer: closed.Unrun(NONE),
+                    trail: ir.empty_list(),
+                    site: NONE,
+                    behind: ir.empty_list(),
+                    steps: 0,
+                )
+                add_hop(m, mut end, StopSite, entry.value)
+                take end
+            },
+        },
+    )
+}
+
+// The words of constant `k`, with its buffers in the literal pool until the reader's run ends.
+fn lent_words(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    k: u64,
+    take words: List[u64],
+    buffers: List[Bytes],
+) -> Result[List[u64], Refusal] {
+    let mut words = take words
+    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+    let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
+    store_leaves(m, mut c, k, mut words, leaves, buffers)?
+    Ok(take words)
+}
+
+fn store_leaves(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    k: u64,
+    mut words: List[u64],
+    leaves: List[types.StaticLeaf],
+    buffers: List[Bytes],
+) -> Result[(), Refusal] {
+    for leaf in leaves {
+        let data = view buffers[words[leaf.leaf]]
+        words[leaf.leaf] = store_buffer(
+            m,
+            mut c,
+            m.constants[k].name,
+            data,
+            if leaf.frozen {
+                list.len(data)
+            } else {
+                0
+            },
+        )?
+    }
+    Ok(())
+}
+
+// A run that stopped at a read of one of `stopped` ended as that constant's own run did.
+fn run_end(
+    m: source.syntax.Module,
+    c: Ctx,
+    plan: ConstantPlan,
+    take ran: closed.ConstantEnd,
+    stopped: Map[u32, ()],
+    at: u64,
+    b: Comptime,
+) -> RunEnd {
+    let closed.ConstantEnd(answer: take answer, trail: take trail, steps: steps) = take ran
+    let mut end = RunEnd(
+        answer: take answer,
+        trail: ir.empty_list(),
+        site: NONE,
+        behind: ir.empty_list(),
+        steps: steps,
+    )
+    let mut role = StopSite
+    if let Unrun(x) = view end.answer {
+        let i: u64 = int.widen(x)
+        if x != NONE && c.item.kind[i] == CONSTANT {
+            let k = c.item.target[i]
+            if option.is_some(ir.map_get(stopped, k)) {
+                if let Some(from) = map.get(plan.done, run_key(plan, k, at, b)) {
+                    end = ir.dup(from)
+                    end.steps = steps
+                }
+                ir.push(mut end.behind, int.widen(k))
+                role = ReadSite
+            }
+        }
+    }
+    for x in trail {
+        if x != NONE {
+            add_hop(m, mut end, role, source.syntax.ExprId(index: x))
+            role = CallSite(1)
+        }
+    }
+    take end
+}
+
+// Add `e` to the trail. A failure inside core is at the call from outside it (FAIL-2), and a
+// repeated call site is counted at its innermost place.
+fn add_hop(m: source.syntax.Module, mut end: RunEnd, role: SiteRole, e: source.syntax.ExprId) {
+    let span = source.syntax.expr_span(m, e)
+    if m.units[source_file(m, span.start)].package == CORE_PACKAGE {
+        return
+    }
+    if list.is_empty(end.trail) {
+        ir.push(mut end.trail, (StopSite, span))
+        end.site = e.index
+        return
+    }
+    if role == CallSite(1) {
+        for i in 0u64 .. list.len(end.trail) {
+            let (known, at) = end.trail[i]
+            if let CallSite(n) = known {
+                if at == span {
+                    end.trail[i] = (CallSite(n + 1), span)
+                    return
+                }
+            }
+        }
+    }
+    ir.push(mut end.trail, (role, span))
+}
+
+// Run constant `k` for each target it can tell apart, in target order.
+fn constant_runs(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    k: u64,
+) -> Result[List[ConstantRun], Refusal] {
+    let b = plan.budgets[constant_package(m, k)]
+    let row: u32 = ir.narrow(k)
+    let mut runs: List[ConstantRun] = ir.empty_list()
+    for i in distinct_runs(plan, plan.targeted[k]) {
+        let key = run_key(plan, row, i, b)
+        if !map.contains(plan.done, key) {
+            let own = needs_of(m, c, mut plan, row)
+            run_needs(mut m, mut c, mut plan, own, i, b)?
+            let entry = constant_entry(m, c, k)
+            let end = run_entry(mut m, mut c, mut plan, entry, own, i, b)?
+            ir.map_insert(mut plan.done, key, take end)
+        }
+        // A later reader takes the words of a run that is the same on every target from the view.
+        let end = if plan.targeted[k] != 0 {
+            match map.get(plan.done, key) {
+                Some(e) => Some(ir.dup(e)),
+                None => None,
+            }
+        } else {
+            ir.map_remove(mut plan.done, key)
+        }
+        if let Some(take end) = end {
+            ir.push(mut runs, ConstantRun(end: take end, at: i, reads: plan.targeted[k]))
+        }
+    }
+    Ok(take runs)
+}
+
+// Run operand `x` of type `ty` within `b` for each target it can tell apart.
+fn operand_runs(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    x: source.syntax.ExprId,
+    ty: u32,
+    b: Comptime,
+) -> Result[List[ConstantRun], Refusal] {
+    let own = needed(m, c, mut plan, x)
+    let mut targeted = 0u8
+    for k in own {
+        targeted = targeted | plan.targeted[int.widen(k)]
+    }
+    let at = source.syntax.expr_span(m, x).start
+    let entry = RunEntry(
+        name: operand_start(m, x),
+        unit: ir.narrow(source_file(m, at)),
+        value: x,
+        ty: ty,
+        base: first_local(m, c, plan, x),
+    )
+    let mut runs: List[ConstantRun] = ir.empty_list()
+    for i in distinct_runs(plan, targeted) {
+        run_needs(mut m, mut c, mut plan, own, i, b)?
+        let end = run_entry(mut m, mut c, mut plan, entry, own, i, b)?
+        ir.push(mut runs, ConstantRun(end: take end, at: i, reads: targeted))
+    }
+    Ok(take runs)
+}
+
+// Where the locals of the body that holds `x` start, when `x` reads one.
+fn first_local(
+    m: source.syntax.Module,
+    c: Ctx,
+    plan: ConstantPlan,
+    x: source.syntax.ExprId,
+) -> u32 {
+    let mut least = NONE
+    for e in written_nodes(m, x).exprs {
+        let i: u64 = int.widen(e)
+        if c.item.kind[i] == LOCAL {
+            least = order.min(least, c.item.target[i])
+        }
+    }
+    let mut base = 0u32
+    if least == NONE {
+        return base
+    }
+    for at in plan.view.local_base {
+        if at <= least {
+            base = order.max(base, at)
+        }
+    }
+    base
+}
+
+// The targets to run for: the first, or each that a run which reads one can tell apart.
+fn representative(plan: ConstantPlan, reads: u8, at: u64) -> u64 {
+    for i in 0u64 .. at {
+        if same_target(plan.targets[i], plan.targets[at], reads) {
+            return i
+        }
+    }
+    at
+}
+
+fn distinct_runs(plan: ConstantPlan, reads: u8) -> List[u64] {
+    let mut out: List[u64] = [0]
+    if reads != 0 {
+        for i in 1u64 .. list.len(plan.targets) {
+            if representative(plan, reads, i) == i {
+                ir.push(mut out, i)
+            }
+        }
+    }
+    take out
+}
+
+// The run in `runs` for `targets[i]`.
+fn run_of(plan: ConstantPlan, runs: List[ConstantRun], i: u64) -> u64 {
+    for r in 0u64 .. list.len(runs) {
+        if same_target(plan.targets[runs[r].at], plan.targets[i], runs[r].reads) {
+            return r
+        }
+    }
+    0
+}
+
+// The run in `runs` for the target a build bound, or the first without one.
+fn built_run(plan: ConstantPlan, runs: List[ConstantRun]) -> u64 {
+    let Some((os, arch)) = plan.bound else {
+        return 0
+    }
+    for i in 0u64 .. list.len(plan.targets) {
+        if plan.targets[i].os == os && plan.targets[i].arch == arch {
+            return run_of(plan, runs, i)
+        }
+    }
+    0
+}
+
+fn for_target(plan: ConstantPlan, i: u64) -> String {
+    let rows = target_rows()
+    let (triple, _, _) = view rows[plan.targets[i].row]
+    ir.cat2(", for target ", triple)
+}
+
+// Refuse constant `k` for the first of `runs` that gave no value, naming its target when it
+// depends on one.
+fn runs_refused(
+    m: source.syntax.Module,
+    c: Ctx,
+    k: u64,
+    mut plan: ConstantPlan,
+    runs: List[ConstantRun],
+) -> Option[Refusal] {
+    for r in runs {
+        if let Value(..) = view r.end.answer {
+            continue
+        }
+        plan.behind = ir.dup(r.end.behind)
+        let def = m.constants[k]
+        let suffix = if plan.targeted[k] != 0 {
+            for_target(plan, r.at)
+        } else {
+            ""
+        }
+        let calls = initializer_calls(m, c, def.value)
+        return Some(run_refused(
+            m,
+            c,
+            def,
+            r.end,
+            plan.budgets[constant_package(m, k)],
+            calls,
+            suffix,
+        ))
+    }
+    None
+}
+
+// Charge `runs` of constant `k` to its package on each target; the first past its budget is
+// refused (MEM-34).
+fn charged(
+    m: source.syntax.Module,
+    mut plan: ConstantPlan,
+    k: u64,
+    runs: List[ConstantRun],
+) -> Result[(), Refusal] {
+    let b = plan.budgets[constant_package(m, k)]
+    let n = list.len(plan.targets)
+    let base = constant_package(m, k) * n
+    let mut over: Option[u64] = None
+    let mut all = true
+    for i in 0u64 .. n {
+        let steps = runs[run_of(plan, runs, i)].end.steps
+        if steps <= b.package_steps - plan.spent[base + i] {
+            plan.spent[base + i] += steps
+            all = false
+        } else if over == None {
+            over = Some(i)
+        }
+    }
+    let Some(first) = over else {
+        return Ok(())
+    }
+    let cause = ir.cat4(
+        "it exceeds its package's budget (OutOfTime, MEM-34, package_steps=",
+        ir.int_text(b.package_steps),
+        ")",
+        if all {
+            ""
+        } else {
+            for_target(plan, first)
+        },
+    )
+    Error(refuse_run(m, m.constants[k], ir.empty_list(), cause))
+}
+
+// Whether evaluating `e` calls a function, through the constants it names.
+fn initializer_calls(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let mut seen: Map[u32, ()] = map.new()
+    let mut work: List[source.syntax.ExprId] = [e]
+    while let Some(root) = ir.pop(mut work) {
+        if map.contains(seen, root.index) {
+            continue
+        }
+        map.insert(mut seen, root.index, ())
+        for x in written_nodes(m, root).exprs {
+            if calls_function(m, c, source.syntax.ExprId(index: x)) {
+                return true
+            }
+            let at: u64 = int.widen(x)
+            if c.item.kind[at] == CONSTANT {
+                let def = m.constants[int.widen(c.item.target[at])]
+                if def.value.index != source.syntax.NO_BODY {
+                    ir.push(mut work, def.value)
+                }
+            }
+        }
+    }
+    false
+}
+
+// Refuse constant `def` for `cause`, naming it and the sites its run left in `trail`.
+fn refuse_run(
+    m: source.syntax.Module,
+    def: source.syntax.Constant,
+    take trail: List[(SiteRole, source.lex.Span)],
+    cause: String,
+) -> Refusal {
+    let what = if spelled(m, def.name, "_") {
+        "assertion `const _`"
+    } else {
+        ir.cat3("constant `", token_text(m, def.name), "`")
+    }
+    let mut r = refuse(m, constant_token(m, def), "LANG-20", ir.cat3(what, " is refused: ", cause))
+    r
+        .detail = detail(Finding(
+        rule: "LANG-20",
+        at: r.span,
+        message: ir.dup(r.message),
+        declared: None,
+        required: None,
+        related: take trail,
+        shape: None,
+    ))
+    take r
+}
+
+fn constant_token(m: source.syntax.Module, def: source.syntax.Constant) -> u32 {
+    if spelled(m, def.name, "_") {
+        def.name - 1
+    } else {
+        def.name
+    }
+}
+
+// The budget that stopped a run within `b` (MEM-34), or None.
+fn run_spent(answer: closed.ConstantAnswer, b: Comptime) -> Option[String] {
+    let (kind, name, limit) = match answer {
+        closed.Halted(source.closed_vm.Steps) => ("OutOfTime", "steps", b.steps),
+        closed.Failed(kind: 7, budget: n, ..) => ("OutOfTime", "steps", n),
+        closed.Halted(
+            source.closed_vm.Activations,
+        ) => ("Activations", "activations", int.widen(b.activations)),
+        closed.Halted(source.closed_vm.Capacity) => ("Capacity", "bytes", b.bytes),
+        _ => return None,
+    }
+    worklog.alarm(ir.cat2("const.", name))
+    Some(ir.cat3(
+        ir.cat3("it exceeds its budget (", kind, ", MEM-34, "),
+        ir.cat3(name, "=", ir.int_text(limit)),
+        ")",
+    ))
+}
+
+// The host limit that stopped a run, or None. It is an implementation limit, not a language refusal.
+fn run_host(answer: closed.ConstantAnswer) -> Option[String] {
+    if let closed.Halted(source.closed_vm.Workspace) = answer {
+        worklog.alarm("const.memory")
+        return Some("host exhausted memory for this initializer")
+    }
+    None
+}
+
+// The primary cause a run failed with (FAIL-2), or None.
+fn run_cause(answer: closed.ConstantAnswer) -> Option[String] {
+    match answer {
+        closed.Failed(kind: 4, text: text, ..) => Some(ir.cat3("Fail(", quote_literal(text), ")")),
+        closed.Failed(text: text, ..) => Some(ir.dup(text)),
+        _ => None,
+    }
+}
+
+// What the run could not do at expression `site`.
+fn run_barred(m: source.syntax.Module, c: Ctx, x: u32, site: u32) -> String {
+    if x != NONE {
+        let at: u64 = int.widen(x)
+        if c.item.kind[at] == RECORD && m.records[int.widen(c.item.target[at])].is_resource {
+            let name = token_text(m, m.records[int.widen(c.item.target[at])].name)
+            return ir.cat3("it builds resource `", name, "`, which a constant cannot do yet")
+        }
+        if c.item.kind[at] != FUNCTION {
+            if let Some(name) = closed_call(m, source.syntax.ExprId(index: x)) {
+                return ir.cat3("it reaches ", name, ", on the closed list")
+            }
+        }
+    }
+    if site != NONE {
+        if let Call(callee: f, ..) = source.syntax.expr(m, source.syntax.ExprId(index: site)) {
+            if let Some(name) = callee_text(m, f) {
+                return ir.cat3("it calls `", name, "`, which a constant cannot run yet")
+            }
+        }
+    }
+    "it reaches an expression a constant cannot run yet"
+}
+
+// The name a call gives its callee, or None for a computed one.
+fn callee_text(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[String] {
+    match source.syntax.expr(m, f) {
+        Name(token: t) => Some(token_text(m, t)),
+        Explicit(callee: inner, ..) => callee_text(m, inner),
+        Field(base: b, name: op) => Some(ir.cat3(callee_text(m, b)?, ".", token_text(m, op))),
+        _ => None,
+    }
+}
+
+// Why the run of constant or assertion `def` within `b` gave no value, ending with `suffix`. An
+// initialiser that calls nothing is a manifest one, refused where it stopped.
+fn run_refused(
+    m: source.syntax.Module,
+    c: Ctx,
+    def: source.syntax.Constant,
+    end: RunEnd,
+    b: Comptime,
+    calls: bool,
+    suffix: String,
+) -> Refusal {
+    if let Some(why) = run_host(end.answer) {
+        return refuse(m, constant_token(m, def), "LANG-20", take why)
+    }
+    if let Wordless = view end.answer {
+        return refuse(m, def.name, "LANG-20", UNKNOWN_CONSTANT)
+    }
+    let cause = if let Some(take spent) = run_spent(end.answer, b) {
+        take spent
+    } else if let Some(cause) = run_cause(end.answer) {
+        ir.cat2("it fails with ", cause)
+    } else {
+        let x = match view end.answer {
+            closed.Unrun(x) => x,
+            _ => NONE,
+        }
+        run_barred(m, c, x, end.site)
+    }
+    let mut refusal = refuse_run(m, def, ir.dup(end.trail), ir.cat2(cause, suffix))
+    if !calls && list.len(end.trail) == 1 {
+        let (_, at) = end.trail[0]
+        refusal.span = at
+        refusal
+            .detail = detail(Finding(
+            rule: "LANG-20",
+            at: at,
+            message: ir.dup(refusal.message),
+            declared: None,
+            required: None,
+            related: ir.empty_list(),
+            shape: None,
+        ))
+    }
+    take refusal
+}
+
+// Run assertion `k`, charging its steps to its package.
+fn asserted(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    k: u64,
+) -> Result[(), Refusal] {
+    let runs = constant_runs(mut m, mut c, mut plan, k)?
+    if let Some(take r) = runs_refused(m, c, k, mut plan, runs) {
+        return Error(take r)
+    }
+    charged(m, mut plan, k, runs)
+}
+
+// Whether a build keeps the value of manifest constant `k`, so no read runs its initialiser.
+fn evaluated(m: source.syntax.Module, c: Ctx, k: u64) -> bool {
+    m.constants[k].value.index != source.syntax.NO_BODY
+        && aggregate_type(m, c, c.const_ty[k])
+        && !holds_vector(m, c, c.const_ty[k])
+}
+
+// Run constant `k` for its words, charging the steps of a `computed` one to its package. Each
+// string and frozen buffer in the value is the cursor of its static bytes.
+fn constant_values(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    k: u64,
+    computed: bool,
+) -> Result[List[u64], Refusal] {
+    let runs = constant_runs(mut m, mut c, mut plan, k)?
+    if let Some(take r) = runs_refused(m, c, k, mut plan, runs) {
+        return Error(take r)
+    }
+    let run = view runs[built_run(plan, runs)]
+    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+    let Value(words: words, buffers: buffers) = view run.end.answer else {
+        return Error(refuse(m, m.constants[k].name, "LANG-20", UNKNOWN_CONSTANT))
+    }
+    if types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves) == None {
+        return Error(refuse(m, m.constants[k].name, "LANG-20", UNKNOWN_CONSTANT))
+    }
+    if computed {
+        charged(m, mut plan, k, runs)?
+    }
+    let placed = placed_words(m, mut c, k, ir.dup(words), leaves, buffers)?
+    if plan.targeted[k] == 0 {
+        plan.view.const_words[k] = ir.dup(placed)
+    }
+    Ok(take placed)
+}
+
+// The words of constant `k`, with each of `leaves`, which has its place among `buffers`, as the
+// cursor of its static bytes.
+fn placed_words(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    k: u64,
+    take words: List[u64],
+    leaves: List[types.StaticLeaf],
+    buffers: List[Bytes],
+) -> Result[List[u64], Refusal] {
+    let mut words = take words
+    store_leaves(m, mut c, k, mut words, leaves, buffers)?
+    let ty = c.const_ty[k]
+    if let Some((element, _)) = types.inline_parts(c.tys, ty) && types.is_integer(element) {
+        ir.map_insert(mut c.inline_types, ir.narrow(k), ty)
+    }
+    Ok(take words)
+}

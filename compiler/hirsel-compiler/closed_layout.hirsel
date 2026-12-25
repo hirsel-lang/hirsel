@@ -84,7 +84,7 @@ fn include_type(
                 ir.map_insert(mut ids.descriptor_rows, t, ir.dup(row))
                 ir.map_insert(mut ids.code_rows, t, take row)
             },
-            types.FrozenBuffer if ids.normal => {
+            types.FrozenBuffer if ids.normal || ids.reference => {
                 let _ = measure(m, c, mut ids, t, 0)?
             },
             _ if ids.normal && option.is_some(normal_node(c, t)) => {
@@ -100,6 +100,22 @@ fn include_type(
         }
     }
     Ok(())
+}
+
+// Whether no guest value has type `t`, one a constant's bodies can name and its run never makes.
+fn unheld(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let rec = m.records[int.widen(r)]
+            rec.compact != source.syntax.NO_TOKEN || rec.is_resource || rec.finalizer != None
+        },
+        types.SumOf(s) => m.sums[int.widen(s)].compact != source.syntax.NO_TOKEN,
+        types.OptionViewOf(..)
+            | types.TupleOf(..)
+            | types.OptionOf(_)
+            | types.ResultOf(..) => false,
+        _ => !empty_type(t) && t != types.EXIT && t != types.CAPACITY && t != types.FLOAT_ERROR,
+    }
 }
 
 fn aligned(size: u64, align: u64, ty: u32) -> Result[u64, Issue] {
@@ -291,6 +307,12 @@ fn measure(
     if t == types.STRING {
         return Ok(text_layout(mut ids))
     }
+    // A guest holds a frozen buffer as it holds a text: bytes that may be static.
+    if ids.reference && frozen_bytes(c, t) {
+        let layout = text_layout(mut ids)
+        bind_layout(mut ids.fixed, t, layout)
+        return Ok(layout)
+    }
     if let Some((item, n)) = types.inline_parts(c.tys, t) {
         return array_layout(m, c, mut ids, t, item, n, depth)
     }
@@ -431,6 +453,9 @@ fn measure(
             empty_niche()
         }
         return Ok(Fixed(row: check.NONE, logical: n, size: n, align: n, spare: spare))
+    }
+    if ids.reference && unheld(m, c, t) {
+        return Ok(Fixed(row: check.NONE, size: 8, logical: 8, align: 8, spare: empty_niche()))
     }
     let tags = case_count(m, c, t)
     let cases = if tags == 0 {
@@ -786,7 +811,7 @@ fn measure(
                 ir.put_bytes2(mut ids.tables, 1u8, vt)
             } else if child == check.NONE {
                 let carrier = field_carrier(ids, row.types[j])
-                ir.put_bytes2(mut ids.tables, 0u8, tag(carrier)?)
+                ir.put_bytes2(mut ids.tables, 0u8, word_tag(ids.reference, carrier)?)
             } else if view_option {
                 ir.put_byte(mut ids.tables, 13u8)
                 ir.put_word_le(mut ids.tables, child)
@@ -869,7 +894,7 @@ fn field_place(
         ir.put_word_le(mut w.addresses, index)
     }
     if is_lane(t) {
-        ir.put_bytes3(mut w.addresses, 0u8, 0, tag(t)?)
+        ir.put_bytes3(mut w.addresses, 0u8, 0, word_tag(w.reference, t)?)
     } else if let Some(layout) = inline_layout(c, ids, t) {
         if w.normal {
             bind_item(c, mut w, t, dst, layout.row)
@@ -893,7 +918,7 @@ fn field_place(
     } else if let Some(vt) = vector_tag(c, t) {
         ir.put_bytes3(mut w.addresses, 0u8, 2u8, vt)
     } else {
-        ir.put_bytes3(mut w.addresses, 0u8, 0, tag(field_carrier(ids, t))?)
+        ir.put_bytes3(mut w.addresses, 0u8, 0, word_tag(w.reference, field_carrier(ids, t))?)
     }
     op(mut w, 11)
     id(mut w, dst)
@@ -1148,7 +1173,7 @@ fn computed_value(
     if empty_type(t) {
         return Ok(check.NONE)
     }
-    if t == types.STRING {
+    if t == types.STRING || ids.reference && frozen_bytes(c, t) {
         let Some(number) = ir.map_get(ids.literals, (check.NONE, words[at])) else {
             return Error(Layout(t))
         }
@@ -1456,8 +1481,14 @@ fn scalar_pointer(
         return Ok(())
     }
     let carrier = field_carrier(ids, t)
-    let kind = tag(carrier)?
-    let Some(size) = types.logical_size(m, c.tys, c.field_ty, carrier) else {
+    let kind = word_tag(ids.reference, carrier)?
+    let Some(size) = (
+        if ids.reference && result.is_err(pack_export.scalar(carrier)) {
+            Some(8u64)
+        } else {
+            types.logical_size(m, c.tys, c.field_ty, carrier)
+        }
+    ) else {
         return Error(Layout(t))
     }
     let row = add_row(mut ids, Plain)
@@ -1606,7 +1637,7 @@ fn mutable_place(
     if c.kind[i] == check.LOCAL && c.local_binding[int.widen(c.target[i])] != check.Immutable {
         return local(w, c.target[i])
     }
-    if w.normal {
+    if w.normal || w.reference {
         if let source.syntax.Index(base: b, index: idx, ..) = source.syntax.expr(m, x) {
             return byte_index(m, c, ids, mut w, b, idx, true)
         }

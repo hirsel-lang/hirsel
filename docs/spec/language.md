@@ -1211,7 +1211,7 @@ The functions, by module:
 - `host`: `component`;
 - `inline`: `as_list`, `from_bytes`, `swap`, `copy_from_slice`, `copy_within`, `prefetch`,
   `word_le`, `word_be`, `set_word_le`, `set_word_be`, `lanes`;
-- `int`: `accumulate_digit`, `radix_digits`;
+- `int`: `accumulate_digit`;
 - `list`: `with_capacity_aligned`, `capacity`, `lanes`, `put_word_le`, `put_word_be`,
   `compare_bytes`, `set_word_le`, `set_word_be`, `fill_slice`, `fill_within`, `push_within`,
   `copy_from_slice`, `copy_within`, `prefetch`;
