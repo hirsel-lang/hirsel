@@ -32,6 +32,120 @@ fn no_directory_check(
     Ok(())
 }
 
+// A validated checkpoint and the replay that starts from its roots.
+type DirectoryBase {
+    loaded: manifest.DiskLoaded,
+    cleanup: manifest.DirectoryCleanup,
+    owners: Map[manifest.IncomingEdge, u64],
+    initial: pager.JournalReplay,
+    stay_lazy: bool
+}
+
+fn new_directory_base(
+    id: StoreId,
+    take validated: manifest.ValidatedPageManifest,
+    take cleanup: manifest.DirectoryCleanup,
+    index_usable: bool,
+    stay_lazy: bool,
+    options: OpenPlan,
+) -> Result[DirectoryBase, Error] {
+    let loaded = history.disk_loaded_indexed(id, take validated, index_usable, stay_lazy)?
+    let (take manifested, take owners) = directory_replay_start(loaded, options)?
+    let initial = pager.journal_replay_manifest(take manifested, loaded.manifest)?
+    Ok(DirectoryBase(
+        loaded: take loaded,
+        cleanup: take cleanup,
+        owners: take owners,
+        initial: take initial,
+        stay_lazy,
+    ))
+}
+
+fn indexed_directory_base(
+    d: Dir,
+    id: StoreId,
+    mut source: manifest.CheckpointReader,
+    take page_record: manifest.PageManifest,
+    take lists: manifest.ListedPages,
+    options: OpenPlan,
+) -> Result[DirectoryBase, Error] waits {
+    let (
+        stay_lazy,
+        take validated,
+    ) = manifest.recover_indexed_with_reader(mut source, take page_record, take lists, true, true)?
+    let cleanup = manifest.directory_cleanup_plan(d, id, validated, list.new())?
+    new_directory_base(id, take validated, take cleanup, true, stay_lazy, options)
+}
+
+// The replayed journal, with its Memory charge when replay counted a lazy checkpoint.
+fn replay_directory_base(
+    d: Dir,
+    c: Clock,
+    poll_ns: u64,
+    mut loaded: manifest.DiskLoaded,
+    mut cleanup: manifest.DirectoryCleanup,
+    take from: pager.JournalReplay,
+    stay_lazy: bool,
+    take held: Option[manifest.CheckpointReader],
+    take selected: Option[DirectoryJournalPrefix],
+) -> Result[(journal.JournalRecovered, Option[u64]), Error] waits {
+    let id = loaded.store
+    let first = loaded.manifest.first_live
+    let mut initial = take from
+    if let Some(take source) = take held {
+        if stay_lazy {
+            if let Some(
+                (take done, live),
+            ) = recover_directory_single_pass_lazy(
+                d,
+                id,
+                first,
+                c,
+                poll_ns,
+                take source,
+                take initial,
+            )? {
+                list.clear(mut loaded.all)
+                manifest.directory_cleanup_add_introduced(
+                    mut cleanup,
+                    loaded.manifest,
+                    done.introduced,
+                )?
+                return Ok((take done, live))
+            }
+            // Replay shared the validated roots. Restart from those roots
+            // under the same LOCK if an introduced stamp collided.
+            let restarted = manifest.disk_allocation(
+                scoped fn() -> Result[pages.State, Error] {
+                    types.capacity(manifest.manifest_state(loaded.manifest, loaded.all))
+                },
+            )?
+            initial = pager.journal_replay_manifest(take restarted, loaded.manifest)?
+        } else {
+            manifest.close_checkpoint_reader(take source)?
+        }
+    }
+    list.clear(mut loaded.all)
+    let prefix = match take selected {
+        Some(take found) => take found,
+        None => {
+            let found = select_directory_prefix(d, id, first, c, poll_ns)?
+            let _ = catalog.stamp_after(found.high_stamp)?
+            manifest.directory_cleanup_add_introduced(
+                mut cleanup,
+                loaded.manifest,
+                found.introduced,
+            )?
+            take found
+        },
+    }
+    if stay_lazy && prefix.frames > 0 {
+        let (take done, live) = recover_directory_prefix_lazy(d, id, take prefix, take initial)?
+        return Ok((take done, Some(live)))
+    }
+    recover_directory_prefix(d, id, take prefix, take initial, None)
+}
+
 // Directory open, repairing open and operator cleanup (STORE-SPEC §3.4, §15.6).
 fn disk_start_selected(
     d: Dir,
@@ -45,258 +159,8 @@ fn disk_start_selected(
     allow_lazy: bool,
     check: DirectoryCheck,
 ) -> Result[journal.DiskStartup, Error] waits {
-    let mut repaired: Map[u64, ()] = map.new()
-    let mut loaded_bundle: (
-        manifest.DiskLoaded,
-        manifest.DirectoryCleanup,
-        Option[manifest.ManifestMirror],
-        bool,
-        Map[manifest.IncomingEdge, u64],
-        journal.JournalRecovered,
-        Option[u64],
-    ) = match take selected {
-        Ok((id, take page_record, take mirror)) => {
-            manifest.check_expected_store(options.expect, id)?
-            check_recorded_open_limits(options, page_record.limits, page_record.streams_max)?
-            let can_single_pass = list.len(sources) == 0
-                && allow_lazy
-                && option.is_none(evolution)
-                && option.is_some(page_record.checkpoint)
-                && page_record.deferred_frees.stamp == 0
-            if can_single_pass {
-                let index = option.unwrap(page_record.checkpoint)
-                let mut reader: Option[
-                    manifest.CheckpointReader,
-                ] = Some(manifest.open_checkpoint_reader(d, id, index, page_record.next_stamp)?)
-                let lists = directory_list_roots(
-                    d,
-                    id,
-                    page_record,
-                    page_record.checkpoint,
-                    mut reader,
-                    list.new(),
-                    None,
-                    mut repaired,
-                )?
-                let mut source = option.unwrap(take reader)
-                let (
-                    stay_lazy,
-                    take validated,
-                ) = match manifest.recover_indexed_with_reader(
-                    mut source,
-                    take page_record,
-                    take lists,
-                    true,
-                    true,
-                ) {
-                    Ok(pair) => pair,
-                    Error(take problem) => {
-                        let _ = manifest.close_checkpoint_reader(take source)
-                        return Error(take problem)
-                    },
-                }
-                let mut cleanup = match manifest.directory_cleanup_plan(
-                    d,
-                    id,
-                    validated,
-                    list.new(),
-                ) {
-                    Ok(take plan) => take plan,
-                    Error(take problem) => {
-                        let _ = manifest.close_checkpoint_reader(take source)
-                        return Error(take problem)
-                    },
-                }
-                let mut loaded = match history.disk_loaded_indexed(
-                    id,
-                    take validated,
-                    true,
-                    stay_lazy,
-                ) {
-                    Ok(take ld) => take ld,
-                    Error(take problem) => {
-                        let _ = manifest.close_checkpoint_reader(take source)
-                        return Error(take problem)
-                    },
-                }
-                let (take manifested, take owners) = match directory_replay_start(loaded, options) {
-                    Ok(take pair) => take pair,
-                    Error(take problem) => {
-                        let _ = manifest.close_checkpoint_reader(take source)
-                        return Error(take problem)
-                    },
-                }
-                let initial = match pager.journal_replay_manifest(
-                    take manifested,
-                    loaded.manifest,
-                ) {
-                    Ok(take init) => take init,
-                    Error(take problem) => {
-                        let _ = manifest.close_checkpoint_reader(take source)
-                        return Error(take problem)
-                    },
-                }
-                if stay_lazy {
-                    let single = recover_directory_single_pass_lazy(
-                        d,
-                        id,
-                        loaded.manifest.first_live,
-                        c,
-                        options.lock_poll_ns,
-                        take source,
-                        take initial,
-                    )?
-                    if let Some((take done, live_account)) = take single {
-                        list.clear(mut loaded.all)
-                        manifest.directory_cleanup_add_introduced(
-                            mut cleanup,
-                            loaded.manifest,
-                            done.introduced,
-                        )?
-                        (
-                            take loaded,
-                            take cleanup,
-                            take mirror,
-                            true,
-                            take owners,
-                            take done,
-                            live_account,
-                        )
-                    } else {
-                        let prefix = select_directory_prefix(
-                            d,
-                            id,
-                            loaded.manifest.first_live,
-                            c,
-                            options.lock_poll_ns,
-                        )?
-                        let _ = catalog.stamp_after(prefix.high_stamp)?
-                        manifest.directory_cleanup_add_introduced(
-                            mut cleanup,
-                            loaded.manifest,
-                            prefix.introduced,
-                        )?
-                        // Replay shared the validated roots. Restart from those roots
-                        // under the same LOCK if an introduced stamp collided.
-                        let re_manifested = manifest.disk_allocation(
-                            scoped fn() -> Result[pages.State, Error] {
-                                types.capacity(manifest.manifest_state(loaded.manifest, loaded.all))
-                            },
-                        )?
-                        list.clear(mut loaded.all)
-                        let re_initial = pager.journal_replay_manifest(
-                            take re_manifested,
-                            loaded.manifest,
-                        )?
-                        let (
-                            take done,
-                            live_account,
-                        ) = recover_directory_prefix_lazy(d, id, take prefix, take re_initial)?
-                        (
-                            take loaded,
-                            take cleanup,
-                            take mirror,
-                            true,
-                            take owners,
-                            take done,
-                            Some(live_account),
-                        )
-                    }
-                } else {
-                    list.clear(mut loaded.all)
-                    manifest.close_checkpoint_reader(take source)?
-                    let prefix = select_directory_prefix(
-                        d,
-                        id,
-                        loaded.manifest.first_live,
-                        c,
-                        options.lock_poll_ns,
-                    )?
-                    let _ = catalog.stamp_after(prefix.high_stamp)?
-                    manifest.directory_cleanup_add_introduced(
-                        mut cleanup,
-                        loaded.manifest,
-                        prefix.introduced,
-                    )?
-                    let done = recover_directory_prefix(d, id, take prefix, take initial)?
-                    (take loaded, take cleanup, take mirror, false, take owners, take done, None)
-                }
-            } else {
-                let (
-                    filtered_images,
-                    read_pack_file,
-                ): (
-                    List[RepairSource],
-                    Option[
-                        fn(
-                            Dir,
-                            BackupOpen,
-                            String,
-                            u64,
-                        ) -> Result[Option[Bytes], manifest.BackupOpError] waits,
-                    ],
-                ) = match repair_hooks {
-                    Some(
-                        hooks,
-                    ) if list.len(sources)
-                        != 0 => ((hooks.filter_images)(sources, id), Some(hooks.read_pack_file)),
-                    _ => (list.new(), None),
-                }
-                let (
-                    take validated,
-                    take prefix,
-                    take cleanup,
-                    stay_lazy,
-                ) = select_page_manifest_repairing(
-                    d,
-                    id,
-                    take page_record,
-                    c,
-                    options.lock_poll_ns,
-                    filtered_images,
-                    read_pack_file,
-                    mut repaired,
-                    allow_lazy && option.is_none(evolution),
-                )?
-                let index_usable = match validated.manifest.checkpoint {
-                    Some(root) => !map.contains(repaired, root.pack),
-                    None => false,
-                }
-                let mut loaded = history.disk_loaded_indexed(
-                    id,
-                    take validated,
-                    index_usable,
-                    stay_lazy,
-                )?
-                let (take manifested, take owners) = directory_replay_start(loaded, options)?
-                list.clear(mut loaded.all)
-                let initial = pager.journal_replay_manifest(take manifested, loaded.manifest)?
-                let (take done, lazy_live) = if stay_lazy && prefix.frames > 0 {
-                    let (
-                        take recovered_done,
-                        live_account,
-                    ) = recover_directory_prefix_lazy(d, loaded.store, take prefix, take initial)?
-                    (take recovered_done, Some(live_account))
-                } else {
-                    let recovered_done = recover_directory_prefix(
-                        d,
-                        loaded.store,
-                        take prefix,
-                        take initial,
-                    )?
-                    (take recovered_done, None)
-                }
-                (
-                    take loaded,
-                    take cleanup,
-                    take mirror,
-                    stay_lazy,
-                    take owners,
-                    take done,
-                    lazy_live,
-                )
-            }
-        },
+    let (id, take page_record, take mirror) = match take selected {
+        Ok(take found) => take found,
         Error(Io(NotFound)) => {
             if let Some(_) = options.expect {
                 return Error(NotFound)
@@ -338,15 +202,111 @@ fn disk_start_selected(
         },
         Error(take problem) => return Error(take problem),
     }
-    let (
-        take loaded,
-        take cleanup,
-        take mirror,
+    let mut repaired: Map[u64, ()] = map.new()
+    manifest.check_expected_store(options.expect, id)?
+    check_recorded_open_limits(options, page_record.limits, page_record.streams_max)?
+    let can_single_pass = list.len(sources) == 0
+        && allow_lazy
+        && option.is_none(evolution)
+        && option.is_some(page_record.checkpoint)
+        && page_record.deferred_frees.stamp == 0
+    // A single pass replays while it selects the prefix, through the reader
+    // that validated the checkpoint. Repair selects its prefix first.
+    let mut held: Option[manifest.CheckpointReader] = None
+    let mut selected_prefix: Option[DirectoryJournalPrefix] = None
+    let base = if can_single_pass {
+        let index = option.unwrap(page_record.checkpoint)
+        let mut reader: Option[
+            manifest.CheckpointReader,
+        ] = Some(manifest.open_checkpoint_reader(d, id, index, page_record.next_stamp)?)
+        let lists = directory_list_roots(
+            d,
+            id,
+            page_record,
+            page_record.checkpoint,
+            mut reader,
+            list.new(),
+            None,
+            mut repaired,
+        )?
+        let mut source = option.unwrap(take reader)
+        match indexed_directory_base(d, id, mut source, take page_record, take lists, options) {
+            Ok(take found) => {
+                held = Some(take source)
+                take found
+            },
+            Error(take problem) => {
+                let _ = manifest.close_checkpoint_reader(take source)
+                return Error(take problem)
+            },
+        }
+    } else {
+        let (
+            filtered_images,
+            read_pack_file,
+        ): (
+            List[RepairSource],
+            Option[
+                fn(
+                    Dir,
+                    BackupOpen,
+                    String,
+                    u64,
+                ) -> Result[Option[Bytes], manifest.BackupOpError] waits,
+            ],
+        ) = match repair_hooks {
+            Some(
+                hooks,
+            ) if list.len(sources)
+                != 0 => ((hooks.filter_images)(sources, id), Some(hooks.read_pack_file)),
+            _ => (list.new(), None),
+        }
+        let (
+            take validated,
+            take prefix,
+            take planned,
+            lazy,
+        ) = select_page_manifest_repairing(
+            d,
+            id,
+            take page_record,
+            c,
+            options.lock_poll_ns,
+            filtered_images,
+            read_pack_file,
+            mut repaired,
+            allow_lazy && option.is_none(evolution),
+        )?
+        let index_usable = match validated.manifest.checkpoint {
+            Some(root) => !map.contains(repaired, root.pack),
+            None => false,
+        }
+        selected_prefix = Some(take prefix)
+        new_directory_base(id, take validated, take planned, index_usable, lazy, options)?
+    }
+    let DirectoryBase(
+        loaded: take base_loaded,
+        cleanup: take planned_cleanup,
+        owners: take owners,
+        initial: take initial,
         stay_lazy,
-        take owners,
+    ) = take base
+    let mut loaded = take base_loaded
+    let mut cleanup = take planned_cleanup
+    let (
         take recovered,
         lazy_live,
-    ) = take loaded_bundle
+    ) = replay_directory_base(
+        d,
+        c,
+        options.lock_poll_ns,
+        mut loaded,
+        mut cleanup,
+        take initial,
+        stay_lazy,
+        take held,
+        take selected_prefix,
+    )?
     let journal.JournalRecovered(
         replay: take replay,
         seq: last_seq,

@@ -182,6 +182,42 @@ fn select_directory_prefix_with(
     poll_ns: u64,
     allow_absent_genesis: bool,
 ) -> Result[DirectoryJournalPrefix, Error] waits {
+    scan_directory_prefix(
+        d,
+        id,
+        first,
+        c,
+        poll_ns,
+        allow_absent_genesis,
+        scoped fn(
+            mut input: format.JournalInput,
+            path: String,
+            header: format.DiskHeader,
+            boundary: Option[u64],
+            last: bool,
+            mut prefix: DirectoryJournalPrefix,
+        ) -> Result[(u64, u64), Error] waits {
+            select_directory_segment(mut input, path, header, boundary, last, mut prefix)
+        },
+    )
+}
+
+fn scan_directory_prefix(
+    d: Dir,
+    id: StoreId,
+    first: u64,
+    c: Clock,
+    poll_ns: u64,
+    allow_absent_genesis: bool,
+    scan: scoped fn(
+        mut format.JournalInput,
+        String,
+        format.DiskHeader,
+        Option[u64],
+        bool,
+        mut DirectoryJournalPrefix,
+    ) -> Result[(u64, u64), Error] waits,
+) -> Result[DirectoryJournalPrefix, Error] waits {
     let mut seq = first
     let mut prefix = DirectoryJournalPrefix(
         first: first,
@@ -212,7 +248,7 @@ fn select_directory_prefix_with(
                 boundary: Option[u64],
                 last: bool,
             ) -> Result[(u64, u64), Error] waits {
-                select_directory_segment(mut input, path, header, boundary, last, mut prefix)
+                scan(mut input, path, header, boundary, last, mut prefix)
             },
         )
         prefix.deferred_sync_seq = deferred_seq
@@ -245,23 +281,35 @@ fn select_directory_prefix_with(
     }
 }
 
-fn journal_recover(
-    d: Dir,
-    id: StoreId,
-    first: u64,
-    c: Clock,
-    take initial: pager.JournalReplay,
-) -> Result[journal.JournalRecovered, Error] waits {
-    let prefix = select_directory_prefix(d, id, first, c, DEFAULT_LOCK_POLL_NS)?
-    recover_directory_prefix(d, id, take prefix, take initial)
-}
-
 type RecoverAcc {
     replay: pager.JournalReplay,
     frames: u64,
+    // The checkpoint that resolves Cold pages. Absent when every page is resident.
+    source: Option[manifest.CheckpointReader],
+    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
     roots_slot: core.Cell[Option[pages.Roots]],
     binding_slot: core.Cell[Option[Bytes]],
-    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]]
+    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
+    missed: core.Cell[Option[page_layout.PagePtr]],
+    // A single pass met a direct stamp that replay had already passed.
+    collided: bool
+}
+
+fn new_recover_acc(
+    take replay: pager.JournalReplay,
+    take source: Option[manifest.CheckpointReader],
+) -> RecoverAcc {
+    RecoverAcc(
+        replay: take replay,
+        frames: 0u64,
+        source: take source,
+        loaded_pages: map.new(),
+        roots_slot: cell.new(None),
+        binding_slot: cell.new(None),
+        zstd_slot: cell.new(None),
+        missed: cell.new(None),
+        collided: false,
+    )
 }
 
 fn canonicalize_replay_state(
@@ -290,284 +338,13 @@ fn canonicalize_replay_state(
     Ok(())
 }
 
-fn recover_directory_segment(
-    d: Dir,
-    id: StoreId,
-    mut input: format.JournalInput,
-    path: String,
-    seq: u64,
-    boundary: u64,
-    mut state: RecoverAcc,
-) -> Result[(), Error] waits {
-    let header = manifest.disk_read_header(
-        path,
-        manifest.journal_prefix(mut input, path, 0, 72)?,
-        2,
-        Some(seq),
-        Some(id),
-    )?
-    let file_size = format.journal_input_size(input)
-    if boundary < 72 || boundary > file_size {
-        return Error(format.disk_fault(path, file_size, Truncated))
-    }
-    let resident_load = fn(
-        _ptr: page_layout.PagePtr,
-    ) -> Result[Arc[page_layout.Page], page_layout.Error] {
-        Error(MalformedPage)
-    }
-    let mut at = 72u64
-    let mut accepted = 0u64
-    let mut op_cursor = 0u64
-    let mut byte_cursor = 0u64
-    while at < boundary limit boundary {
-        if !state.replay.immutable {
-            let pos = format.journal_input_contiguous(mut input, path, at, 16)?
-            if option.is_some(pos) {
-                let mut frames = state.frames
-                let chunk_stop = txn.journal_apply_raw_chunk_in_place(
-                    path,
-                    header.context,
-                    format.journal_input_chunk(input),
-                    format.journal_input_base(input),
-                    file_size,
-                    boundary,
-                    boundary,
-                    false,
-                    true,
-                    mut state.replay,
-                    mut at,
-                    mut accepted,
-                    mut frames,
-                    mut op_cursor,
-                    mut byte_cursor,
-                    state.roots_slot,
-                    state.binding_slot,
-                    state.zstd_slot,
-                    resident_load,
-                )?
-                state.frames = frames
-                match take chunk_stop {
-                    ChunkDone => {
-                        if at >= boundary {
-                            break
-                        }
-                        let refill_size: Option[u64] = {
-                            let fpos = at - format.journal_input_base(input)
-                            let chunk = format.journal_input_chunk(input)
-                            if fpos + 16 <= list.len(chunk) {
-                                let fh = manifest.disk_read_frame_head(
-                                    path,
-                                    list.slice(chunk, fpos, fpos + 16),
-                                    at,
-                                )?
-                                if 16 + fh.size <= list.capacity(chunk) {
-                                    Some(16 + fh.size)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                Some(0u64)
-                            }
-                        }
-                        if let Some(need) = refill_size {
-                            if need > 0 {
-                                let _ = format.journal_input_contiguous(mut input, path, at, need)?
-                            }
-                            continue
-                        }
-                    },
-                    NeedFallback => (),
-                    ChunkFault(take problem) => return Error(take problem),
-                }
-            }
-        }
-        let mut frame_end = at
-        let mut consumer_err: Option[Error] = None
-        let mut resume_op = op_cursor
-        let mut zstd = match cell.replace(state.zstd_slot, None) {
-            Some(take z) => take z,
-            None => manifest.journal_zstd_scratch(),
-        }
-        let step = manifest.journal_with_frame_zstd(
-            mut input,
-            path,
-            header.context,
-            at,
-            false,
-            mut zstd,
-            scoped fn(
-                kind: u16,
-                end: u64,
-                has_payload: bool,
-                raw: Bytes,
-            ) -> Result[(), Error] waits {
-                if end > boundary {
-                    return Error(format.disk_fault(path, at, Truncated))
-                }
-                if has_payload {
-                    state.frames += 1u64
-                    let decoded = manifest.disk_allocation(
-                        scoped fn() -> Result[format.JournalEvent, Error] {
-                            journal_decode(path, kind, raw)
-                        },
-                    )
-                    let event = match take decoded {
-                        Ok(take ev) => take ev,
-                        Error(take problem) => {
-                            consumer_err = Some(take problem)
-                            return Ok(())
-                        },
-                    }
-                    let ready = match capture_directory_event(d, id, None, take event) {
-                        Ok(take ev) => take ev,
-                        Error(take problem) => {
-                            consumer_err = Some(take problem)
-                            return Ok(())
-                        },
-                    }
-                    match take ready {
-                        Commit(take commit) => {
-                            if let Error(
-                                take problem,
-                            ) = txn.journal_apply_commit_in_place(
-                                path,
-                                mut state.replay,
-                                commit,
-                                true,
-                                mut resume_op,
-                                state.roots_slot,
-                                resident_load,
-                            ) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                        },
-                        Fork(take encoded) => {
-                            if let Error(
-                                take problem,
-                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                            if let Error(
-                                take problem,
-                            ) = journal_apply(path, mut state.replay, Fork(take encoded)) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                        },
-                        Activation(take act) => {
-                            if let Error(
-                                take problem,
-                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                            if let Error(
-                                take problem,
-                            ) = journal_apply(path, mut state.replay, Activation(take act)) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                        },
-                    }
-                    accepted += end - at
-                }
-                frame_end = end
-                Ok(())
-            },
-        )
-        let _ = cell.replace(state.zstd_slot, Some(take zstd))
-        step?
-        if let Some(take problem) = take consumer_err {
-            return Error(take problem)
-        }
-        at = frame_end
-        op_cursor = 0u64
-        byte_cursor = 0u64
-    }
-    Ok(())
-}
-
-fn recover_directory_prefix(
-    d: Dir,
-    id: StoreId,
-    take prefix: DirectoryJournalPrefix,
-    take initial: pager.JournalReplay,
-) -> Result[journal.JournalRecovered, Error] waits {
-    let mut replay_init = take initial
-    replay_init.next_node = order.max(replay_init.next_node, prefix.high_stamp)
-    let mut acc = RecoverAcc(
-        replay: take replay_init,
-        frames: 0u64,
-        roots_slot: cell.new(None),
-        binding_slot: cell.new(None),
-        zstd_slot: cell.new(None),
-    )
-    let segments_replayed = list.len(prefix.ends)
-    let mut seq = prefix.first - 1
-    let mut end = 0u64
-    if prefix.frames == 0 {
-        if segments_replayed != 0 {
-            let Some(last) = int.checked_add(prefix.first, segments_replayed - 1) else {
-                return Error(Limit(Ids))
-            }
-            seq = last
-            end = prefix.ends[segments_replayed - 1]
-        }
-    } else {
-        for boundary in prefix.ends {
-            let Some(next_seq) = int.checked_add(seq, 1u64) else {
-                return Error(Limit(Ids))
-            }
-            seq = next_seq
-            if boundary == 72 {
-                end = boundary
-                continue
-            }
-            let path = manifest.journal_path(seq, "")?
-            let file = manifest.disk_io(host.open(d, path, Read))?
-            let mut input = journal.journal_input(take file, false)?
-            recover_directory_segment(d, id, mut input, path, seq, boundary, mut acc)?
-            (manifest.disk_io(host.close(format.take_journal_file(take input))))?
-            end = boundary
-        }
-    }
-    let RecoverAcc(
-        replay: take mut_replay,
-        frames: frames_replayed,
-        roots_slot: take roots_slot,
-        ..,
-    ) = take acc
-    let mut replay = take mut_replay
-    canonicalize_replay_state(mut replay, roots_slot)?
-    let DirectoryJournalPrefix(
-        introduced: take introduced,
-        uncovered,
-        deferred_sync_seq,
-        ..,
-    ) = take prefix
-    Ok(journal.JournalRecovered(
-        replay: take replay,
-        seq: seq,
-        end: end,
-        uncovered,
-        introduced: take introduced,
-        segments_replayed,
-        frames_replayed,
-        deferred_sync_seq,
-    ))
-}
-
 fn lazy_load_page_cached(
     mut source: manifest.CheckpointReader,
     mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
     ptr: page_layout.PagePtr,
 ) -> Result[Arc[page_layout.Page], Error] waits {
-    if let Some((cached_ptr, page)) = map.get(loaded_pages, ptr.stamp) {
-        if cached_ptr == ptr {
-            return Ok(arc.share(page))
-        }
+    if let Some(page) = lazy_held_page(loaded_pages, ptr) {
+        return Ok(take page)
     }
     let loaded = manifest.reader_load_collection_page(mut source, ptr)?
     types.capacity(map.try_reserve(mut loaded_pages, 1))?
@@ -575,115 +352,99 @@ fn lazy_load_page_cached(
     Ok(take loaded)
 }
 
-fn lazy_load_blob_cached(
-    mut source: manifest.CheckpointReader,
-    mut loaded_blobs: Map[u64, Arc[Bytes]],
-    body: page_layout.BlobRef,
-) -> Result[Arc[Bytes], Error] waits {
-    if let Some(existing) = map.get(loaded_blobs, body.stamp) {
-        return Ok(arc.share(existing))
+fn lazy_held_page(
+    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+    ptr: page_layout.PagePtr,
+) -> Option[Arc[page_layout.Page]] {
+    match map.get(loaded_pages, ptr.stamp) {
+        Some((held, page)) if held == ptr => Some(arc.share(page)),
+        _ => None,
     }
-    let loaded = manifest.reader_load_blob(mut source, body)?
-    types.capacity(map.try_reserve(mut loaded_blobs, 1))?
-    map.insert(mut loaded_blobs, body.stamp, arc.share(loaded))
-    Ok(take loaded)
 }
 
-type LazyFrameSource = HotFrame(Arc[page_layout.Page]) | ColdFrame(page_layout.PagePtr, u8, u64)
-
-type LazyFrame {
-    source: LazyFrameSource,
-    slot: u64,
-    whole: bool,
-    lo: Bytes,
-    hi: Option[Bytes]
+type LazySubtree {
+    edge: page_layout.Slot,
+    level: u8,
+    charge: u64,
+    low: Bytes
 }
 
+// page_walk for a tree whose pages may be Cold. It stands on row `slot` of
+// `leaf`, or else on the whole last subtree of `rest`. `rest` lists the
+// subtrees still ahead with the nearest last, so each one ends where the entry
+// before it starts.
 type LazyWalk {
-    path: List[LazyFrame]
+    rest: List[LazySubtree],
+    leaf: Option[Arc[page_layout.Page]],
+    slot: u64
 }
 
-fn lazy_frame_for_child(
-    parent: Arc[page_layout.Page],
-    parent_lo: Bytes,
-    parent_hi: Option[Bytes],
-    slot: u64,
-) -> LazyFrame {
-    let image = page_layout.image_of(parent)
-    let lo = if slot == 0 {
-        clone(parent_lo)
-    } else {
-        let mut sep: Bytes = list.new()
-        let _ = page_layout.key_at(mut sep, image, slot)
-        take sep
-    }
-    let hi = if slot + 1 < page_layout.count(image) {
-        let mut sep: Bytes = list.new()
-        let _ = page_layout.key_at(mut sep, image, slot + 1)
-        Some(take sep)
-    } else {
-        clone(parent_hi)
-    }
-    let edge = clone(option.unwrap(page_layout.child_slot(parent, slot)))
-    match take edge {
-        HotPage(
-            take kid,
-        ) => LazyFrame(source: HotFrame(take kid), slot: 0, whole: true, lo: take lo, hi: take hi),
-        ColdPage(ptr) => {
-            let row = option.unwrap(page_layout.entry(image, slot))
-            let Child(link) = view row.cell else {
-                fail("store: expected branch entry for child slot")
-            }
-            LazyFrame(
-                source: ColdFrame(ptr, page_layout.level(image) - 1, link.charge),
-                slot: 0,
-                whole: true,
-                lo: take lo,
-                hi: take hi,
-            )
-        },
+fn lazy_slot_stamp(edge: page_layout.Slot) -> u64 {
+    match edge {
+        HotPage(page) => page_layout.stamp(page_layout.image_of(page)),
+        ColdPage(ptr) => ptr.stamp,
     }
 }
 
-fn lazy_walk_key(walk: LazyWalk) -> Option[Bytes] {
-    let Some(top) = list.last(walk.path) else {
-        return None
+fn lazy_slot_page(
+    mut source: manifest.CheckpointReader,
+    mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+    edge: page_layout.Slot,
+) -> Result[Arc[page_layout.Page], Error] waits {
+    match edge {
+        HotPage(page) => Ok(arc.share(page)),
+        ColdPage(ptr) => lazy_load_page_cached(mut source, mut loaded_pages, ptr),
     }
-    if top.whole {
-        return Some(clone(top.lo))
+}
+
+fn lazy_walk_begin(
+    mut source: manifest.CheckpointReader,
+    mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+    edge: page_layout.Slot,
+) -> Result[LazyWalk, Error] waits {
+    let mut walk = LazyWalk(rest: list.new(), leaf: None, slot: 0)
+    if let ColdPage(ptr) = edge {
+        if ptr.stamp == 0 {
+            return Ok(take walk)
+        }
     }
-    let HotFrame(page) = view top.source else {
-        return None
+    let root = lazy_slot_page(mut source, mut loaded_pages, edge)?
+    if page_layout.count(page_layout.image_of(root)) != 0 {
+        let level = page_layout.level(page_layout.image_of(root))
+        let (_, charge) = page_layout.totals(root)
+        list.push(
+            mut walk.rest,
+            LazySubtree(edge: HotPage(take root), level, charge, low: list.new()),
+        )
     }
-    let mut out: Bytes = list.new()
-    if page_layout.key_at(mut out, page_layout.image_of(page), top.slot) {
-        Some(take out)
-    } else {
+    Ok(take walk)
+}
+
+fn lazy_walk_subtree(walk: LazyWalk) -> Option[View[LazySubtree]] in walk {
+    if option.is_some(walk.leaf) {
         None
+    } else {
+        list.last(walk.rest)
     }
+}
+
+fn lazy_walk_ends_by(walk: LazyWalk, key: Bytes) -> bool {
+    let n = list.len(walk.rest)
+    n > 1 && walk.rest[n - 2].low <= key
 }
 
 fn lazy_walk_frontier(mut ready: Heap[(Bytes, u64)], walks: List[LazyWalk], slot: u64) {
-    if let Some(take key) = lazy_walk_key(walks[slot]) {
-        heap.push(mut ready, (take key, slot))
+    let mut key: Bytes = list.new()
+    if let Some(page) = view walks[slot].leaf {
+        if !page_layout.key_at(mut key, page_layout.image_of(page), walks[slot].slot) {
+            return ()
+        }
+    } else if let Some(top) = list.last(walks[slot].rest) {
+        list.append(mut key, top.low)
+    } else {
+        return ()
     }
-}
-
-fn lazy_walk_subtree(walk: LazyWalk) -> Option[(u64, u8, u64)] {
-    let Some(top) = list.last(walk.path) else {
-        return None
-    }
-    if !top.whole {
-        return None
-    }
-    match view top.source {
-        HotFrame(page) => {
-            let image = page_layout.image_of(page)
-            let (_, charge) = page_layout.totals(page)
-            Some((page_layout.stamp(image), page_layout.level(image), charge))
-        },
-        ColdFrame(ptr, lvl, charge) => Some((ptr.stamp, lvl, charge)),
-    }
+    heap.push(mut ready, (take key, slot))
 }
 
 fn lazy_walk_expand(
@@ -691,135 +452,94 @@ fn lazy_walk_expand(
     mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
     mut walk: LazyWalk,
 ) -> Result[(), Error] waits {
-    let n = list.len(walk.path)
-    if n == 0 {
+    let Some(take top) = list.pop(mut walk.rest) else {
         return Ok(())
     }
-    let top = n - 1
-    let page = match view walk.path[top].source {
-        HotFrame(p) => arc.share(p),
-        ColdFrame(ptr, _, _) => {
-            let loaded = lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
-            let shared = arc.share(loaded)
-            walk.path[top].source = HotFrame(take loaded)
-            take shared
-        },
+    let page = lazy_slot_page(mut source, mut loaded_pages, top.edge)?
+    let level = page_layout.level(page_layout.image_of(page))
+    if level == 0 {
+        walk.leaf = Some(take page)
+        walk.slot = 0
+        return Ok(())
     }
-    walk.path[top].whole = false
-    if page_layout.level(page_layout.image_of(page)) != 0 {
-        let child = lazy_frame_for_child(page, walk.path[top].lo, walk.path[top].hi, 0)
-        walk.path[top].slot = 1
-        list.push(mut walk.path, take child)
+    let mut at = page_layout.count(page_layout.image_of(page))
+    while at != 0 limit at {
+        at -= 1
+        let row = option.unwrap(page_layout.entry(page_layout.image_of(page), at))
+        let Child(link) = view row.cell else {
+            fail("store: expected branch entry for child slot")
+        }
+        let edge = clone(option.unwrap(page_layout.child_slot(page, at)))
+        let charge = match view edge {
+            HotPage(kid) => {
+                let (_, held) = page_layout.totals(kid)
+                held
+            },
+            ColdPage(_) => link.charge,
+        }
+        let low: Bytes = if at == 0 {
+            clone(top.low)
+        } else {
+            clone(row.key)
+        }
+        list.push(
+            mut walk.rest,
+            LazySubtree(edge: take edge, level: level - 1, charge, low: take low),
+        )
     }
     Ok(())
 }
 
 fn lazy_walk_next(mut walk: LazyWalk) {
-    let n = list.len(walk.path)
-    if n == 0 {
-        return
+    let rows = match view walk.leaf {
+        Some(page) => page_layout.count(page_layout.image_of(page)),
+        None => 0u64,
     }
-    let top = n - 1
-    if !walk.path[top].whole {
-        walk.path[top].slot += 1
-        let page = match view walk.path[top].source {
-            HotFrame(p) => arc.share(p),
-            ColdFrame(_, _, _) => fail("store: missing leaf lazy page"),
-        }
-        if walk.path[top].slot < page_layout.count(page_layout.image_of(page)) {
-            return
-        }
+    if rows == 0 {
+        let _ = list.pop(mut walk.rest)
+        return ()
     }
-    let _ = list.pop(mut walk.path)
-    while list.len(walk.path) != 0 forever {
-        let parent = list.len(walk.path) - 1
-        let slot = walk.path[parent].slot
-        let page = match view walk.path[parent].source {
-            HotFrame(p) => arc.share(p),
-            ColdFrame(_, _, _) => fail("store: missing parent lazy page"),
-        }
-        if slot < page_layout.count(page_layout.image_of(page)) {
-            let child = lazy_frame_for_child(page, walk.path[parent].lo, walk.path[parent].hi, slot)
-            walk.path[parent].slot += 1
-            list.push(mut walk.path, take child)
-            return ()
-        }
-        let _ = list.pop(mut walk.path)
+    walk.slot += 1
+    if walk.slot == rows {
+        walk.leaf = None
     }
 }
 
-fn lazy_min_hi(take a: Option[Bytes], take b: Option[Bytes]) -> Option[Bytes] {
-    match (take a, take b) {
-        (Some(take x), Some(take y)) => if x <= y {
-            Some(take x)
-        } else {
-            Some(take y)
-        },
-        (Some(take x), None) => Some(take x),
-        (None, Some(take y)) => Some(take y),
-        (None, None) => None,
+fn lazy_row_blob(walk: LazyWalk) -> u64 {
+    if let Some(page) = view walk.leaf {
+        if let Some(
+            BlobEdge(body),
+        ) = page_layout.owning_edge(page_layout.image_of(page), walk.slot) {
+            return body.stamp
+        }
     }
+    0
 }
 
-fn lazy_count_row_versions(
+fn lazy_row_value(
     mut source: manifest.CheckpointReader,
     mut loaded_blobs: Map[u64, Arc[Bytes]],
-    walks: List[LazyWalk],
-    group: List[u64],
-    key_width: u64,
-) -> Result[u64, Error] waits {
-    if list.len(group) == 1 {
-        let top = option.unwrap(list.last(walks[group[0u64]].path))
-        let HotFrame(page) = view top.source else {
-            fail("store: missing single lazy leaf page")
-        }
-        let prior = page_layout.slot_prior(page_layout.image_of(page), top.slot)
-        let val_len: u64 = int.widen(prior) - 1
-        return Ok(62 + format.round8(key_width) + format.round8(val_len))
+    walk: LazyWalk,
+) -> Result[Arc[Bytes], Error] waits {
+    let Some(page) = view walk.leaf else {
+        fail("store: row value outside a leaf")
     }
-    // Fast path: all versions share the same non-zero blob stamp.
-    let mut common_blob: Option[(u64, u64)] = None
-    let mut all_same_blob = true
-    for slot in group {
-        let top = option.unwrap(list.last(walks[slot].path))
-        let HotFrame(page) = view top.source else {
-            fail("store: missing grouped lazy leaf page")
-        }
-        if let Some(
-            BlobEdge(edge),
-        ) = page_layout.owning_edge(page_layout.image_of(page), top.slot) {
-            match common_blob {
-                None => {
-                    common_blob = Some((edge.stamp, edge.len))
-                },
-                Some((stamp, _)) => if stamp != edge.stamp {
-                    all_same_blob = false
-                    break
-                },
+    let row = page_inline.read_row(page, walk.slot)
+    match option.unwrap(row) {
+        ResidentValue(data) => Ok(arc.new(clone(data))),
+        ExternalValue(body) => {
+            if let Some(held) = map.get(loaded_blobs, body.stamp) {
+                return Ok(arc.share(held))
             }
-        } else {
-            all_same_blob = false
-            break
-        }
+            let loaded = manifest.reader_load_blob(mut source, body)?
+            types.capacity(map.try_reserve(mut loaded_blobs, 1))?
+            map.insert(mut loaded_blobs, body.stamp, arc.share(loaded))
+            Ok(take loaded)
+        },
     }
-    if all_same_blob {
-        if let Some((_, val_len)) = common_blob {
-            return Ok(62 + format.round8(key_width) + format.round8(val_len))
-        }
-    }
-    let mut values: List[Arc[Bytes]] = list.with_capacity(list.len(group))
-    for slot in group {
-        let top = option.unwrap(list.last(walks[slot].path))
-        let HotFrame(page) = view top.source else {
-            fail("store: missing value lazy leaf page")
-        }
-        let raw = match page_inline.read_row(page, top.slot) {
-            Some(ResidentValue(data)) => arc.new(clone(data)),
-            Some(ExternalValue(body)) => lazy_load_blob_cached(mut source, mut loaded_blobs, body)?,
-            None => fail("store: missing lazy row version"),
-        }
-        list.push(mut values, take raw)
-    }
+}
+
+fn distinct_row_charge(mut values: List[Arc[Bytes]], key_width: u64) -> u64 {
     list.sort(
         mut values,
         fn(a: Arc[Bytes], b: Arc[Bytes]) -> Order {
@@ -831,13 +551,49 @@ fn lazy_count_row_versions(
         if i == 0 || values[i - 1] != values[i] {
             charge = int.saturating_add(
                 charge,
-                62 + format.round8(key_width) + format.round8(list.len(values[i])),
+                page_layout.row_charge(key_width, list.len(values[i])),
             )
         }
     }
-    Ok(charge)
+    charge
 }
 
+fn lazy_count_row_versions(
+    mut source: manifest.CheckpointReader,
+    mut loaded_blobs: Map[u64, Arc[Bytes]],
+    walks: List[LazyWalk],
+    group: List[u64],
+    key_width: u64,
+) -> Result[u64, Error] waits {
+    let first = view walks[group[0u64]]
+    let stamp = lazy_row_blob(first)
+    // One version, or one shared body, needs only its stored width.
+    if list.len(group) == 1
+        || (
+            stamp != 0
+                && std.list.all(
+                    group,
+                    scoped fn(slot: u64) -> bool {
+                        lazy_row_blob(walks[slot]) == stamp
+                    },
+                )
+        ) {
+        let Some(page) = view first.leaf else {
+            fail("store: row width outside a leaf")
+        }
+        let prior = page_layout.slot_prior(page_layout.image_of(page), first.slot)
+        let width: u64 = int.widen(prior) - 1
+        return Ok(page_layout.row_charge(key_width, width))
+    }
+    let mut values: List[Arc[Bytes]] = list.with_capacity(list.len(group))
+    for slot in group {
+        list.push(mut values, lazy_row_value(mut source, mut loaded_blobs, walks[slot])?)
+    }
+    Ok(distinct_row_charge(mut values, key_width))
+}
+
+// pages.row_version_union over roots with distinct stamps, reading a Cold page
+// only where the versions diverge.
 fn lazy_row_version_union(
     mut source: manifest.CheckpointReader,
     mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
@@ -847,40 +603,11 @@ fn lazy_row_version_union(
 ) -> Result[u64, Error] waits {
     let mut walks: List[LazyWalk] = list.with_capacity(list.len(roots))
     let mut ready: Heap[(Bytes, u64)] = heap.new()
-    let mut seen: Map[u64, ()] = map.new()
     for edge in roots {
-        let page = match edge {
-            HotPage(p) => arc.share(p),
-            ColdPage(ptr) => {
-                if ptr.stamp == 0 {
-                    continue
-                }
-                lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
-            },
-        }
-        let stamp = page_layout.stamp(page_layout.image_of(page))
-        if stamp == 0 || map.contains(seen, stamp) {
-            continue
-        }
-        map.insert(mut seen, stamp, ())
-        let slot = list.len(walks)
-        let mut path: List[LazyFrame] = list.new()
-        if page_layout.count(page_layout.image_of(page)) != 0 {
-            list.push(
-                mut path,
-                LazyFrame(
-                    source: HotFrame(take page),
-                    slot: 0,
-                    whole: true,
-                    lo: list.new(),
-                    hi: None,
-                ),
-            )
-        }
-        list.push(mut walks, LazyWalk(path: take path))
-        lazy_walk_frontier(mut ready, walks, slot)
+        list.push(mut walks, lazy_walk_begin(mut source, mut loaded_pages, edge)?)
+        lazy_walk_frontier(mut ready, walks, list.len(walks) - 1)
     }
-    // The paths own their pages. Share reads across walkers at one
+    // The walks own their pages. Share reads across walkers at one
     // frontier without retaining the pages and values of earlier keys.
     map.clear(mut loaded_pages)
     let mut group: List[u64] = list.new()
@@ -899,37 +626,37 @@ fn lazy_row_version_union(
             let (_, slot) = option.unwrap(heap.pop(mut ready))
             list.push(mut group, slot)
         }
-        let mut shared = lazy_walk_subtree(walks[first])
+        let mut shared: Option[(u64, u64)] = match lazy_walk_subtree(walks[first]) {
+            Some(span) => Some((lazy_slot_stamp(span.edge), span.charge)),
+            None => None,
+        }
         let mut highest: Option[u8] = None
-        let mut common_hi: Option[Bytes] = None
         for slot in group {
-            if let Some((stamp, level, _)) = lazy_walk_subtree(walks[slot]) {
-                if let Some((common_stamp, _, _)) = shared {
-                    if common_stamp != stamp {
-                        shared = None
-                    }
-                }
-                let top = option.unwrap(list.last(walks[slot].path))
-                let prev_hi = replace(mut common_hi, None)
-                common_hi = lazy_min_hi(take prev_hi, clone(top.hi))
-                let lvl = match highest {
-                    Some(prior) => order.max(prior, level),
-                    None => level,
-                }
-                highest = Some(lvl)
-            } else {
+            let Some(span) = lazy_walk_subtree(walks[slot]) else {
                 shared = None
+                continue
+            }
+            if let Some((stamp, _)) = shared {
+                if stamp != lazy_slot_stamp(span.edge) {
+                    shared = None
+                }
+            }
+            highest = match highest {
+                Some(prior) => Some(order.max(prior, span.level)),
+                None => Some(span.level),
             }
         }
-        if let Some((_, _, subtree_charge)) = shared {
-            let overlaps = match heap.peek(ready) {
-                Some((following, _)) => match view common_hi {
-                    Some(upper) => following < upper,
-                    None => true,
-                },
-                None => false,
+        if let Some((_, subtree_charge)) = shared {
+            let alone = match heap.peek(ready) {
+                Some((following, _)) => std.list.any(
+                    group,
+                    scoped fn(slot: u64) -> bool {
+                        lazy_walk_ends_by(walks[slot], following)
+                    },
+                ),
+                None => true,
             }
-            if !overlaps {
+            if alone {
                 charge = int.saturating_add(charge, subtree_charge)
                 for slot in group {
                     lazy_walk_next(mut walks[slot])
@@ -940,10 +667,12 @@ fn lazy_row_version_union(
         }
         if let Some(top_level) = highest {
             for slot in group {
-                if let Some((_, level, _)) = lazy_walk_subtree(walks[slot]) {
-                    if level == top_level {
-                        lazy_walk_expand(mut source, mut loaded_pages, mut walks[slot])?
-                    }
+                let expands = match lazy_walk_subtree(walks[slot]) {
+                    Some(span) => span.level == top_level,
+                    None => false,
+                }
+                if expands {
+                    lazy_walk_expand(mut source, mut loaded_pages, mut walks[slot])?
                 }
                 lazy_walk_frontier(mut ready, walks, slot)
             }
@@ -979,128 +708,60 @@ fn lazy_cell_value(
     if let Some(raw) = pages.inline_cell(descriptor) {
         return Ok(Some(arc.new(clone(raw))))
     }
-    let root = match edge {
-        HotPage(page) => arc.share(page),
-        ColdPage(ptr) => {
-            if ptr.stamp == 0 {
-                return Ok(None)
-            }
-            lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
-        },
+    let mut walk = lazy_walk_begin(mut source, mut loaded_pages, edge)?
+    while option.is_some(lazy_walk_subtree(walk)) forever {
+        lazy_walk_expand(mut source, mut loaded_pages, mut walk)?
     }
-    if page_layout.count(page_layout.image_of(root)) == 0 {
+    if option.is_none(walk.leaf) {
         return Ok(None)
     }
-    let mut page = take root
-    while page_layout.level(page_layout.image_of(page)) != 0 forever {
-        let next_edge = clone(option.unwrap(page_layout.child_slot(page, 0)))
-        page = match take next_edge {
-            HotPage(take kid) => take kid,
-            ColdPage(ptr) => lazy_load_page_cached(mut source, mut loaded_pages, ptr)?,
-        }
-    }
-    match page_inline.read_row(page, 0) {
-        Some(ResidentValue(data)) => Ok(Some(arc.new(clone(data)))),
-        Some(
-            ExternalValue(body),
-        ) => Ok(Some(lazy_load_blob_cached(mut source, mut loaded_blobs, body)?)),
-        None => Ok(None),
-    }
-}
-
-fn lazy_slot_stamp(edge: page_layout.Slot) -> u64 {
-    match edge {
-        HotPage(page) => page_layout.stamp(page_layout.image_of(page)),
-        ColdPage(ptr) => ptr.stamp,
-    }
+    Ok(Some(lazy_row_value(mut source, mut loaded_blobs, walk)?))
 }
 
 type LazyAccount {
     charge: u64,
-    collections: Map[u32, List[(page_layout.Slot, u64)]],
-    cells: Map[u32, List[(page_layout.Slot, Bytes)]]
+    // Every version of each Memory collection, with its descriptor.
+    collections: Map[u32, List[(page_layout.Slot, Bytes)]]
 }
 
-// Build the resident part together. The row unions allocate their own walks,
-// frontiers and groups. Only the remaining collection and cell reads can wait.
+// Account the resident trees together. Only the collections left can wait.
 fn lazy_account_resident(state: pages.State) -> Result[LazyAccount, Error] {
-    let roots = types.capacity(pages.state_roots(state))?
+    let mut roots = types.capacity(pages.state_roots(state))?
+    let mut collections: Map[u32, List[(page_layout.Slot, Bytes)]] = map.new()
     if list.len(roots) == 1 {
         return Ok(LazyAccount(
             charge: pages.one_page_account(roots[0u64]),
-            collections: map.new(),
-            cells: map.new(),
+            collections: take collections,
         ))
     }
-    let mut streams: List[Arc[page_layout.Page]] = list.with_capacity(list.len(roots))
-    let mut catalog_roots: List[Arc[page_layout.Page]] = list.with_capacity(list.len(roots))
-    let mut collections: Map[u32, List[(page_layout.Slot, u64)]] = map.new()
-    let mut cells: Map[u32, List[(page_layout.Slot, Bytes)]] = map.new()
     let mut descriptors: Map[u32, ()] = map.new()
-    for participating in roots {
-        list.push(mut streams, arc.share(participating.streams.root))
-        list.push(mut catalog_roots, arc.share(participating.catalog.root))
-        let mut cursor = page_layout.cursor_open(participating.collections.root, None, true, false)
+    for at in 0 .. list.len(roots) {
+        let tree = replace(mut roots[at].collections, pages.new_page_tree(CollectionMap, 0))
+        let mut cursor = page_layout.cursor_open(tree.root, None, true, false)
         let mut key: Bytes = list.new()
         while let Some(_) = page_layout.cursor_next_key(mut cursor, mut key, b"") forever {
             let id: u32 = list.word_be(key, 0)
             map.insert(mut descriptors, id, ())
-            if let Some(
-                (edge, descriptor),
-            ) = page_layout.collection_slot(participating.collections.root, key) {
-                let fields = pages.collection_descriptor(descriptor)
-                if fields.residency == ResidentMemory {
-                    if fields.kind == CellCollection {
-                        let copied_desc = clone(descriptor)
-                        let owned_edge = clone(edge)
-                        map.update_or_insert(
-                            mut cells,
-                            id,
-                            list.new(),
-                            scoped fn(mut group: List[(page_layout.Slot, Bytes)]) {
-                                list.push(mut group, (clone(owned_edge), clone(copied_desc)))
-                            },
-                        )
-                    } else {
-                        let owned_edge = clone(edge)
-                        let row_bytes = fields.row_bytes
-                        map.update_or_insert(
-                            mut collections,
-                            id,
-                            list.new(),
-                            scoped fn(mut group: List[(page_layout.Slot, u64)]) {
-                                list.push(mut group, (clone(owned_edge), row_bytes))
-                            },
-                        )
-                    }
-                }
+            let (edge, descriptor) = option.unwrap(page_layout.collection_slot(tree.root, key))
+            if pages.collection_descriptor(descriptor).residency == ResidentMemory {
+                let version = (clone(edge), clone(descriptor))
+                map.update_or_insert(
+                    mut collections,
+                    id,
+                    list.new(),
+                    scoped fn(mut group: List[(page_layout.Slot, Bytes)]) {
+                        list.push(mut group, clone(version))
+                    },
+                )
             }
             list.clear(mut key)
         }
     }
-    let mut charge = int.saturating_add(
-        pages.row_version_union(streams, 0),
-        pages.row_version_union(catalog_roots, 0),
+    let charge = int.saturating_add(
+        pages.page_row_account(roots),
+        int.saturating_mul(map.len(descriptors), 126),
     )
-    if std.list.any(
-        roots,
-        fn(root: pages.PageRoots) -> bool {
-            option.is_some(root.keyed)
-        },
-    ) {
-        let mut versions: List[Arc[page_layout.Page]] = list.with_capacity(list.len(roots))
-        for slot in 0 .. pages.KEYED_TREE_COUNT {
-            for root in roots {
-                if let Some(keyed) = root.keyed {
-                    list.push(mut versions, arc.share(pages.keyed_tree_slot(keyed, slot).root))
-                }
-            }
-            charge = int.saturating_add(charge, pages.row_version_union(versions, 0))
-            list.clear(mut versions)
-        }
-    }
-    charge = int.saturating_add(charge, int.saturating_mul(map.len(descriptors), 126))
-    Ok(LazyAccount(charge, collections: take collections, cells: take cells))
+    Ok(LazyAccount(charge, collections: take collections))
 }
 
 fn lazy_state_account(
@@ -1117,55 +778,46 @@ fn lazy_state_account(
     loaded_pages = map.new()
     let mut charge = account.charge
     for (_, group) in account.collections {
+        let mut cells: List[Arc[Bytes]] = list.new()
         let mut seen: Map[u64, ()] = map.new()
         let mut distinct: List[page_layout.Slot] = list.new()
-        let mut single_charge = 0u64
-        for (edge, row_bytes) in group {
-            let stamp = lazy_slot_stamp(edge)
-            if stamp == 0 || map.contains(seen, stamp) {
-                continue
-            }
-            map.insert(mut seen, stamp, ())
-            list.push(mut distinct, clone(edge))
-            single_charge = row_bytes
-        }
-        if list.len(distinct) == 1 {
-            charge = int.saturating_add(charge, single_charge)
-        } else if list.len(distinct) > 1 {
-            charge = int.saturating_add(
-                charge,
-                lazy_row_version_union(
+        let mut row_bytes = 0u64
+        for (edge, descriptor) in group {
+            let fields = pages.collection_descriptor(descriptor)
+            if fields.kind == CellCollection {
+                if let Some(
+                    take raw,
+                ) = lazy_cell_value(
                     mut source,
                     mut loaded_pages,
                     mut loaded_blobs,
-                    distinct,
-                    4,
-                )?,
-            )
-        }
-    }
-    for (_, group) in account.cells {
-        let mut versions: List[Arc[Bytes]] = list.new()
-        for (edge, desc) in group {
-            if let Some(
-                take raw,
-            ) = lazy_cell_value(mut source, mut loaded_pages, mut loaded_blobs, edge, desc)? {
-                list.push(mut versions, take raw)
+                    edge,
+                    descriptor,
+                )? {
+                    list.push(mut cells, take raw)
+                }
+                continue
+            }
+            let stamp = lazy_slot_stamp(edge)
+            if stamp != 0 && !map.contains(seen, stamp) {
+                map.insert(mut seen, stamp, ())
+                list.push(mut distinct, clone(edge))
+                row_bytes = fields.row_bytes
             }
         }
         map.clear(mut loaded_pages)
         map.clear(mut loaded_blobs)
-        list.sort(
-            mut versions,
-            fn(a: Arc[Bytes], b: Arc[Bytes]) -> Order {
-                list.compare_bytes(a, b)
-            },
-        )
-        for i in 0 .. list.len(versions) {
-            if i == 0 || versions[i - 1] != versions[i] {
-                charge = int.saturating_add(charge, 70 + format.round8(list.len(versions[i])))
-            }
+        charge = int.saturating_add(charge, distinct_row_charge(mut cells, 4))
+        if list.len(distinct) > 1 {
+            row_bytes = lazy_row_version_union(
+                mut source,
+                mut loaded_pages,
+                mut loaded_blobs,
+                distinct,
+                4,
+            )?
         }
+        charge = int.saturating_add(charge, row_bytes)
     }
     Ok(charge)
 }
@@ -1184,49 +836,34 @@ fn find_lazy_backing(state: pages.State) -> Option[Arc[pages.DirectoryTree]] {
     None
 }
 
-fn refresh_lazy_caches(mut state: pages.State, cache: Arc[pages.CheckpointCache]) {
-    for i in 0 .. list.len(state.tips) {
-        let updated: Option[
-            Arc[pages.DirectoryTree],
-        ] = match view state.tips[i].roots.collections.checkpoint {
-            Some(
-                tree,
-            ) => Some(arc
-                .new(pages.DirectoryTree(
-                store: tree.store,
-                index: tree.index,
-                next_stamp: tree.next_stamp,
-                root: tree.root,
-                cache: Some(arc.share(cache)),
-                lease: clone(tree.lease),
-            ))),
-            None => None,
-        }
-        if let Some(take replacement) = take updated {
-            state.tips[i].roots.collections.checkpoint = Some(take replacement)
-        }
+fn refresh_lazy_cache(mut roots: pages.Roots, cache: Arc[pages.CheckpointCache]) {
+    let refreshed = match view roots.collections.checkpoint {
+        Some(
+            tree,
+        ) => arc
+            .new(pages.DirectoryTree(
+            store: tree.store,
+            index: tree.index,
+            next_stamp: tree.next_stamp,
+            root: tree.root,
+            cache: Some(arc.share(cache)),
+            lease: clone(tree.lease),
+        )),
+        None => return (),
     }
-    for i in 0 .. list.len(state.pins) {
-        let updated: Option[
-            Arc[pages.DirectoryTree],
-        ] = match view state.pins[i].roots.collections.checkpoint {
-            Some(
-                tree,
-            ) => Some(arc
-                .new(pages.DirectoryTree(
-                store: tree.store,
-                index: tree.index,
-                next_stamp: tree.next_stamp,
-                root: tree.root,
-                cache: Some(arc.share(cache)),
-                lease: clone(tree.lease),
-            ))),
-            None => None,
-        }
-        if let Some(take replacement) = take updated {
-            state.pins[i].roots.collections.checkpoint = Some(take replacement)
-        }
+    roots.collections.checkpoint = Some(take refreshed)
+}
+
+fn lazy_resolve_page(
+    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+    missed: core.Cell[Option[page_layout.PagePtr]],
+    ptr: page_layout.PagePtr,
+) -> Result[Arc[page_layout.Page], page_layout.Error] {
+    if let Some(page) = lazy_held_page(loaded_pages, ptr) {
+        return Ok(take page)
     }
+    cell.set(missed, Some(ptr))
+    Error(MalformedPage)
 }
 
 fn lazy_apply_commit_once(
@@ -1246,78 +883,21 @@ fn lazy_apply_commit_once(
         mut op_start,
         roots_slot,
         scoped fn(ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
-            if let Some((cached_ptr, page)) = map.get(loaded_pages, ptr.stamp) {
-                if cached_ptr == ptr {
-                    return Ok(arc.share(page))
-                }
-            }
-            cell.set(missed, Some(ptr))
-            Error(MalformedPage)
+            lazy_resolve_page(loaded_pages, missed, ptr)
         },
     )
 }
 
-fn lazy_apply_chunk_once(
-    path: String,
-    context: format.DiskContext,
-    chunk: Bytes,
-    chunk_base: u64,
-    file_size: u64,
-    durable_end: u64,
-    stop: u64,
-    verify_checksum: bool,
-    mut replay: pager.JournalReplay,
-    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
-    mut at: u64,
-    mut accepted: u64,
-    mut frames: u64,
-    mut op_cursor: u64,
-    mut byte_cursor: u64,
-    roots_slot: core.Cell[Option[pages.Roots]],
-    binding_slot: core.Cell[Option[Bytes]],
-    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
-    missed: core.Cell[Option[page_layout.PagePtr]],
-) -> Result[txn.RawChunkStop, Error] {
-    txn.journal_apply_raw_chunk_in_place(
-        path,
-        context,
-        chunk,
-        chunk_base,
-        file_size,
-        durable_end,
-        stop,
-        verify_checksum,
-        true,
-        mut replay,
-        mut at,
-        mut accepted,
-        mut frames,
-        mut op_cursor,
-        mut byte_cursor,
-        roots_slot,
-        binding_slot,
-        zstd_slot,
-        scoped fn(ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
-            if let Some((cached_ptr, page)) = map.get(loaded_pages, ptr.stamp) {
-                if cached_ptr == ptr {
-                    return Ok(arc.share(page))
-                }
-            }
-            cell.set(missed, Some(ptr))
-            Error(MalformedPage)
-        },
-    )
-}
-
-type LazyRecoverAcc {
-    replay: pager.JournalReplay,
-    frames: u64,
-    source: manifest.CheckpointReader,
-    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
-    roots_slot: core.Cell[Option[pages.Roots]],
-    binding_slot: core.Cell[Option[Bytes]],
-    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
-    missed: core.Cell[Option[page_layout.PagePtr]]
+// Whether the last apply stopped at a Cold page that is now loaded.
+fn load_missed_page(mut state: RecoverAcc) -> Result[bool, Error] waits {
+    let Some(ptr) = cell.replace(state.missed, None) else {
+        return Ok(false)
+    }
+    if let Some(mut source) = state.source {
+        let _ = lazy_load_page_cached(mut source, mut state.loaded_pages, ptr)?
+        return Ok(true)
+    }
+    Ok(false)
 }
 
 fn collect_single_pass_direct(
@@ -1338,7 +918,74 @@ fn collect_single_pass_direct(
     Ok(true)
 }
 
-fn recover_directory_segment_lazy(
+fn recover_directory_event(
+    d: Dir,
+    id: StoreId,
+    path: String,
+    kind: u16,
+    raw: Bytes,
+    single_pass: bool,
+    mut state: RecoverAcc,
+    mut introduced: List[Arc[format.DirectBlob]],
+    mut resume_op: u64,
+) -> Result[(), Error] waits {
+    let event = manifest.disk_allocation(
+        scoped fn() -> Result[format.JournalEvent, Error] {
+            journal_decode(path, kind, raw)
+        },
+    )?
+    if single_pass {
+        if let Commit(commit) = view event {
+            if !collect_single_pass_direct(commit, mut state.replay.next_node, mut introduced)? {
+                state.collided = true
+                return Error(format.disk_fault(path, 0, Order))
+            }
+        }
+    }
+    state.frames += 1u64
+    match capture_directory_event(d, id, None, take event)? {
+        Commit(take commit) => loop forever {
+            let applied = lazy_apply_commit_once(
+                path,
+                mut state.replay,
+                state.loaded_pages,
+                commit,
+                mut resume_op,
+                state.roots_slot,
+                state.missed,
+            )
+            let Error(take problem) = take applied else {
+                return Ok(())
+            }
+            if !load_missed_page(mut state)? {
+                return Error(take problem)
+            }
+        },
+        take other => {
+            canonicalize_replay_state(mut state.replay, state.roots_slot)?
+            journal_apply(path, mut state.replay, take other)
+        },
+    }
+}
+
+// Ok when `problem` is the unfinished tail of the last segment, where replay ends.
+fn end_at_torn_tail(
+    take problem: Error,
+    final_item: bool,
+    at: u64,
+    durable_end: u64,
+) -> Result[(), Error] {
+    if let Corrupt(fault) = view problem {
+        if manifest.journal_is_torn_tail(final_item, at, durable_end, fault.why) {
+            return Ok(())
+        }
+    }
+    Error(take problem)
+}
+
+// A single pass also verifies each frame and collects the introduced direct
+// blobs. Otherwise the prefix selection has already done both.
+fn recover_directory_segment(
     d: Dir,
     id: StoreId,
     mut input: format.JournalInput,
@@ -1346,10 +993,9 @@ fn recover_directory_segment_lazy(
     header: format.DiskHeader,
     boundary: Option[u64],
     final_item: bool,
-    verify_checksum: bool,
-    mut state: LazyRecoverAcc,
+    single_pass: bool,
+    mut state: RecoverAcc,
     mut introduced: List[Arc[format.DirectBlob]],
-    mut restart_two_pass: bool,
 ) -> Result[(u64, u64), Error] waits {
     let durable_end = match boundary {
         Some(b) => b,
@@ -1367,7 +1013,7 @@ fn recover_directory_segment_lazy(
     if stop == 72 {
         return Ok((72u64, 0u64))
     }
-    if verify_checksum && state.frames == 0 {
+    if single_pass && state.frames == 0 {
         let scratch = types.capacity(format.new_check_scratch())?
         let _ = cell.replace(state.binding_slot, Some(take scratch))
     }
@@ -1377,20 +1023,17 @@ fn recover_directory_segment_lazy(
     let mut byte_cursor = 0u64
     while at < stop limit stop {
         if !state.replay.immutable {
-            let refill = format.journal_input_contiguous(mut input, path, at, 16)
-            let has_chunk = match take refill {
+            let has_chunk = match format.journal_input_contiguous(mut input, path, at, 16) {
                 Ok(pos) => option.is_some(pos),
-                Error(Corrupt(take fault)) => {
-                    if !final_item || at < durable_end || !format.journal_torn(fault.why) {
-                        return Error(Corrupt(take fault))
-                    }
+                Error(take problem) => {
+                    end_at_torn_tail(take problem, final_item, at, durable_end)?
                     break
                 },
-                Error(take problem) => return Error(take problem),
             }
             if has_chunk {
-                let mut frames = state.frames
-                let chunk_stop = lazy_apply_chunk_once(
+                let loaded_pages = view state.loaded_pages
+                let missed = view state.missed
+                let chunk_stop = txn.journal_apply_raw_chunk_in_place(
                     path,
                     header.context,
                     format.journal_input_chunk(input),
@@ -1398,101 +1041,53 @@ fn recover_directory_segment_lazy(
                     file_size,
                     durable_end,
                     stop,
-                    verify_checksum,
+                    single_pass,
+                    true,
                     mut state.replay,
-                    state.loaded_pages,
                     mut at,
                     mut accepted,
-                    mut frames,
+                    mut state.frames,
                     mut op_cursor,
                     mut byte_cursor,
                     state.roots_slot,
                     state.binding_slot,
                     state.zstd_slot,
-                    state.missed,
+                    scoped fn(
+                        ptr: page_layout.PagePtr,
+                    ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                        lazy_resolve_page(loaded_pages, missed, ptr)
+                    },
                 )?
-                state.frames = frames
                 match take chunk_stop {
                     ChunkDone => {
                         if at >= stop {
                             break
                         }
-                        let refill_size: Option[u64] = {
-                            let fpos = at - format.journal_input_base(input)
-                            let chunk = format.journal_input_chunk(input)
-                            if fpos + 16 <= list.len(chunk) {
-                                let fh_res = manifest.disk_read_frame_head(
-                                    path,
-                                    list.slice(chunk, fpos, fpos + 16),
-                                    at,
-                                )
-                                match take fh_res {
-                                    Ok(fh) => if fh.size > file_size - at - 16 {
-                                        if !final_item || at < durable_end {
-                                            return Error(format.disk_fault(path, at, Truncated))
-                                        }
-                                        Some(file_size + 1)
-                                    } else if 16 + fh.size <= list.capacity(chunk) {
-                                        Some(16 + fh.size)
-                                    } else {
-                                        None
-                                    },
-                                    Error(Corrupt(take fault)) => {
-                                        if !final_item
-                                            || at < durable_end
-                                            || !format.journal_torn(fault.why) {
-                                            return Error(Corrupt(take fault))
-                                        }
-                                        Some(file_size + 1)
-                                    },
-                                    Error(take problem) => return Error(take problem),
-                                }
-                            } else {
-                                Some(0u64)
-                            }
-                        }
-                        if let Some(need) = refill_size {
-                            if need > file_size {
+                        let refill = next_chunk_width(input, path, at, file_size)
+                        let width = match take refill {
+                            Ok(found) => found,
+                            Error(take problem) => {
+                                end_at_torn_tail(take problem, final_item, at, durable_end)?
                                 break
-                            }
-                            if need > 0 {
-                                match format.journal_input_contiguous(mut input, path, at, need) {
-                                    Ok(_) => (),
-                                    Error(Corrupt(take fault)) => {
-                                        if !final_item
-                                            || at < durable_end
-                                            || !format.journal_torn(fault.why) {
-                                            return Error(Corrupt(take fault))
-                                        }
-                                        break
-                                    },
-                                    Error(take problem) => return Error(take problem),
-                                }
+                            },
+                        }
+                        if let Some(need) = width {
+                            if let Error(
+                                take problem,
+                            ) = format.journal_input_contiguous(mut input, path, at, need) {
+                                end_at_torn_tail(take problem, final_item, at, durable_end)?
+                                break
                             }
                             continue
                         }
                     },
                     NeedFallback => (),
                     ChunkFault(take problem) => {
-                        if let Some(ptr) = cell.replace(state.missed, None) {
-                            let _ = lazy_load_page_cached(
-                                mut state.source,
-                                mut state.loaded_pages,
-                                ptr,
-                            )?
+                        if load_missed_page(mut state)? {
                             continue
                         }
-                        match take problem {
-                            Corrupt(take fault) => {
-                                if final_item
-                                    && at >= durable_end
-                                    && format.journal_torn(fault.why) {
-                                    break
-                                }
-                                return Error(Corrupt(take fault))
-                            },
-                            take other => return Error(take other),
-                        }
+                        end_at_torn_tail(take problem, final_item, at, durable_end)?
+                        break
                     },
                 }
             }
@@ -1500,7 +1095,6 @@ fn recover_directory_segment_lazy(
         let mut frame_end = at
         let mut consumer_err: Option[Error] = None
         let mut resume_op = op_cursor
-        let frame_verify = verify_checksum && op_cursor == 0
         let mut zstd = match cell.replace(state.zstd_slot, None) {
             Some(take z) => take z,
             None => manifest.journal_zstd_scratch(),
@@ -1510,7 +1104,7 @@ fn recover_directory_segment_lazy(
             path,
             header.context,
             at,
-            frame_verify,
+            single_pass && op_cursor == 0,
             mut zstd,
             scoped fn(
                 kind: u16,
@@ -1522,107 +1116,21 @@ fn recover_directory_segment_lazy(
                     return Error(format.disk_fault(path, at, Truncated))
                 }
                 if has_payload {
-                    let decoded = manifest.disk_allocation(
-                        scoped fn() -> Result[format.JournalEvent, Error] {
-                            journal_decode(path, kind, raw)
-                        },
-                    )
-                    let event = match take decoded {
-                        Ok(take ev) => take ev,
-                        Error(take problem) => {
-                            consumer_err = Some(take problem)
-                            return Ok(())
-                        },
-                    }
-                    if verify_checksum {
-                        if let Commit(ref_commit) = view event {
-                            match collect_single_pass_direct(
-                                ref_commit,
-                                mut state.replay.next_node,
-                                mut introduced,
-                            ) {
-                                Ok(true) => (),
-                                Ok(false) => {
-                                    restart_two_pass = true
-                                    return Ok(())
-                                },
-                                Error(take problem) => {
-                                    consumer_err = Some(take problem)
-                                    return Ok(())
-                                },
-                            }
-                        }
-                    }
-                    state.frames += 1u64
-                    let ready = match capture_directory_event(d, id, None, take event) {
-                        Ok(take ev) => take ev,
-                        Error(take problem) => {
-                            consumer_err = Some(take problem)
-                            return Ok(())
-                        },
-                    }
-                    match take ready {
-                        Fork(take encoded) => {
-                            if let Error(
-                                take problem,
-                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                            if let Error(
-                                take problem,
-                            ) = txn.journal_apply(path, mut state.replay, Fork(take encoded)) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                        },
-                        Activation(take act) => {
-                            if let Error(
-                                take problem,
-                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                            if let Error(
-                                take problem,
-                            ) = txn.journal_apply(path, mut state.replay, Activation(take act)) {
-                                consumer_err = Some(take problem)
-                                return Ok(())
-                            }
-                        },
-                        Commit(take commit) => {
-                            loop forever {
-                                let applied = lazy_apply_commit_once(
-                                    path,
-                                    mut state.replay,
-                                    state.loaded_pages,
-                                    commit,
-                                    mut resume_op,
-                                    state.roots_slot,
-                                    state.missed,
-                                )
-                                match take applied {
-                                    Ok(()) => break,
-                                    Error(take problem) => {
-                                        if let Some(ptr) = cell.replace(state.missed, None) {
-                                            if let Error(
-                                                take load_err,
-                                            ) = lazy_load_page_cached(
-                                                mut state.source,
-                                                mut state.loaded_pages,
-                                                ptr,
-                                            ) {
-                                                consumer_err = Some(take load_err)
-                                                return Ok(())
-                                            }
-                                            continue
-                                        }
-                                        consumer_err = Some(take problem)
-                                        return Ok(())
-                                    },
-                                }
-                            }
-                        },
+                    if let Error(
+                        take problem,
+                    ) = recover_directory_event(
+                        d,
+                        id,
+                        path,
+                        kind,
+                        raw,
+                        single_pass,
+                        mut state,
+                        mut introduced,
+                        mut resume_op,
+                    ) {
+                        consumer_err = Some(take problem)
+                        return Ok(())
                     }
                     accepted += end - at
                 }
@@ -1631,28 +1139,43 @@ fn recover_directory_segment_lazy(
             },
         )
         let _ = cell.replace(state.zstd_slot, Some(take zstd))
-        match take step {
-            Ok(()) => {
-                if restart_two_pass {
-                    return Ok((at, accepted))
-                }
-                if let Some(take problem) = take consumer_err {
-                    return Error(take problem)
-                }
-                at = frame_end
-                op_cursor = 0u64
-                byte_cursor = 0u64
-            },
-            Error(Corrupt(take fault)) => {
-                if !manifest.journal_is_torn_tail(final_item, at, durable_end, fault.why) {
-                    return Error(Corrupt(take fault))
-                }
-                break
-            },
-            Error(take problem) => return Error(take problem),
+        if let Error(take problem) = take step {
+            end_at_torn_tail(take problem, final_item, at, durable_end)?
+            break
         }
+        // A frame that decodes but does not apply is never a torn tail.
+        if let Some(take problem) = take consumer_err {
+            return Error(take problem)
+        }
+        at = frame_end
+        op_cursor = 0u64
+        byte_cursor = 0u64
     }
     Ok((at, accepted))
+}
+
+// The bytes to hold before the next chunk pass, or None for a frame that needs
+// its own read.
+fn next_chunk_width(
+    input: format.JournalInput,
+    path: String,
+    at: u64,
+    file_size: u64,
+) -> Result[Option[u64], Error] {
+    let pos = at - format.journal_input_base(input)
+    let chunk = format.journal_input_chunk(input)
+    if pos + 16 > list.len(chunk) {
+        return Ok(Some(16))
+    }
+    let head = manifest.disk_read_frame_head(path, list.slice(chunk, pos, pos + 16), at)?
+    if head.size > file_size - at - 16 {
+        return Error(format.disk_fault(path, at, Truncated))
+    }
+    if 16 + head.size <= list.capacity(chunk) {
+        Ok(Some(16 + head.size))
+    } else {
+        Ok(None)
+    }
 }
 
 fn close_middle_input(
@@ -1694,81 +1217,85 @@ fn close_retained(mut retained: Option[(HostFile, format.DiskHeader)]) -> Result
     Ok(())
 }
 
-fn finish_lazy_recovery(
-    take acc: LazyRecoverAcc,
-    take scan_fault: Option[Error],
-    seq: u64,
-    end: u64,
-    uncovered: u64,
-    take introduced: List[Arc[format.DirectBlob]],
-    segments_replayed: u64,
-    deferred_sync_seq: Option[u64],
+fn finish_directory_recovery(
+    take acc: RecoverAcc,
+    take scanned: Result[DirectoryJournalPrefix, Error],
     skip_empty_account: bool,
 ) -> Result[(journal.JournalRecovered, Option[u64]), Error] waits {
-    let LazyRecoverAcc(
-        replay: take mut_replay,
+    let RecoverAcc(
+        replay: take replayed,
         frames: frames_replayed,
-        source: take mut_source,
-        loaded_pages: take mut_loaded_pages,
+        source: take held,
+        loaded_pages: take loaded,
         roots_slot: take roots_slot,
         ..,
     ) = take acc
-    let mut replay = take mut_replay
-    let mut reader = take mut_source
-    let mut loaded_pages = take mut_loaded_pages
-    if let Some(take problem) = take scan_fault {
-        let _ = manifest.close_checkpoint_reader(take reader)
-        return Error(take problem)
+    let mut replay = take replayed
+    let mut source = take held
+    let mut loaded_pages = take loaded
+    let settled = if result.is_ok(scanned) && !(skip_empty_account && frames_replayed == 0) {
+        settle_replay(mut replay, roots_slot, mut source, mut loaded_pages)
+    } else {
+        Ok(None)
     }
-    if skip_empty_account && frames_replayed == 0 {
-        let closed_reader = manifest.close_checkpoint_reader(take reader)
-        closed_reader?
-        return Ok((
-            journal.JournalRecovered(
-                replay: take replay,
-                seq,
-                end,
-                uncovered,
-                introduced: take introduced,
-                segments_replayed,
-                frames_replayed,
-                deferred_sync_seq,
-            ),
-            None,
-        ))
+    let closed = match take source {
+        Some(take reader) => manifest.close_checkpoint_reader(take reader),
+        None => Ok(()),
     }
-    if let Error(take problem) = canonicalize_replay_state(mut replay, roots_slot) {
-        let _ = manifest.close_checkpoint_reader(take reader)
-        return Error(take problem)
-    }
-    let refreshed = manifest.reader_checkpoint_cache(reader)
-    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
-    let live_res = match view refreshed {
-        Ok(cache) => {
-            refresh_lazy_caches(mut replay.state, cache)
-            lazy_state_account(mut reader, mut loaded_pages, mut loaded_blobs, replay.state)
-        },
-        Error(_) => Ok(0u64),
-    }
-    let closed_reader = manifest.close_checkpoint_reader(take reader)
-    let _ = refreshed?
-    let live_bytes = live_res?
-    closed_reader?
+    let DirectoryJournalPrefix(
+        first,
+        ends: take ends,
+        introduced: take introduced,
+        uncovered,
+        deferred_sync_seq,
+        ..,
+    ) = (take scanned)?
+    let live = settled?
+    closed?
+    let segments_replayed = list.len(ends)
     Ok((
         journal.JournalRecovered(
             replay: take replay,
-            seq,
-            end,
+            seq: first - 1 + segments_replayed,
+            end: match list.last(ends) {
+                Some(end) => end,
+                None => 0u64,
+            },
             uncovered,
             introduced: take introduced,
             segments_replayed,
             frames_replayed,
             deferred_sync_seq,
         ),
-        Some(live_bytes),
+        live,
     ))
 }
 
+// The Memory charge of a replay over a lazy checkpoint, or None when resident.
+fn settle_replay(
+    mut replay: pager.JournalReplay,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    mut source: Option[manifest.CheckpointReader],
+    mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+) -> Result[Option[u64], Error] waits {
+    canonicalize_replay_state(mut replay, roots_slot)?
+    if let Some(mut reader) = source {
+        let cache = manifest.reader_checkpoint_cache(reader)?
+        for i in 0 .. list.len(replay.state.tips) {
+            refresh_lazy_cache(mut replay.state.tips[i].roots, cache)
+        }
+        for i in 0 .. list.len(replay.state.pins) {
+            refresh_lazy_cache(mut replay.state.pins[i].roots, cache)
+        }
+        let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
+        return Ok(Some(
+            lazy_state_account(mut reader, mut loaded_pages, mut loaded_blobs, replay.state)?,
+        ))
+    }
+    Ok(None)
+}
+
+// None when an introduced stamp collides with replay, which needs the prefix first.
 fn recover_directory_single_pass_lazy(
     d: Dir,
     id: StoreId,
@@ -1778,108 +1305,99 @@ fn recover_directory_single_pass_lazy(
     take source: manifest.CheckpointReader,
     take initial: pager.JournalReplay,
 ) -> Result[Option[(journal.JournalRecovered, Option[u64])], Error] waits {
-    let mut acc = LazyRecoverAcc(
-        replay: take initial,
-        frames: 0u64,
-        source: take source,
-        loaded_pages: map.new(),
-        roots_slot: cell.new(None),
-        binding_slot: cell.new(None),
-        zstd_slot: cell.new(None),
-        missed: cell.new(None),
+    let mut acc = new_recover_acc(take initial, Some(take source))
+    let scanned = scan_directory_prefix(
+        d,
+        id,
+        first,
+        c,
+        poll_ns,
+        false,
+        scoped fn(
+            mut input: format.JournalInput,
+            path: String,
+            header: format.DiskHeader,
+            boundary: Option[u64],
+            last: bool,
+            mut prefix: DirectoryJournalPrefix,
+        ) -> Result[(u64, u64), Error] waits {
+            recover_directory_segment(
+                d,
+                id,
+                mut input,
+                path,
+                header,
+                boundary,
+                last,
+                true,
+                mut acc,
+                mut prefix.introduced,
+            )
+        },
     )
-    let mut introduced: List[Arc[format.DirectBlob]] = list.new()
-    let mut seq = first
-    let mut last_seq = first - 1
-    let mut end = 0u64
-    let mut uncovered = 0u64
-    let mut segments_replayed = 0u64
-    let mut restart_two_pass = false
-    let mut scan_fault: Option[Error] = None
-    let mut retained: Option[(HostFile, format.DiskHeader)] = None
-    let mut deferred_sync_seq: Option[u64] = None
-    loop forever {
-        let scanned = scan_directory_segment(
-            d,
-            id,
-            first,
-            seq,
-            false,
-            c,
-            poll_ns,
-            mut retained,
-            mut deferred_sync_seq,
-            scoped fn(
-                mut input: format.JournalInput,
-                path: String,
-                header: format.DiskHeader,
-                boundary: Option[u64],
-                last: bool,
-            ) -> Result[(u64, u64), Error] waits {
-                recover_directory_segment_lazy(
-                    d,
-                    id,
-                    mut input,
-                    path,
-                    header,
-                    boundary,
-                    last,
-                    true,
-                    mut acc,
-                    mut introduced,
-                    mut restart_two_pass,
-                )
-            },
-        )
-        if restart_two_pass {
-            break
-        }
-        let (seg_end, seg_bytes, final_item) = match take scanned {
-            Ok(Some(pair)) => pair,
-            Ok(None) => break,
-            Error(take problem) => {
-                scan_fault = Some(take problem)
-                break
-            },
-        }
-        last_seq = seq
-        end = seg_end
-        segments_replayed += 1u64
-        uncovered = int.saturating_add(uncovered, seg_bytes)
-        if final_item {
-            break
-        }
-        let Some(next_seq) = int.checked_add(seq, 1u64) else {
-            scan_fault = Some(Limit(Ids))
-            break
-        }
-        seq = next_seq
-    }
-    if restart_two_pass {
-        let LazyRecoverAcc(source: take reader, ..) = take acc
-        let _ = manifest.close_checkpoint_reader(take reader)
-        close_retained(mut retained)?
+    if acc.collided {
+        let RecoverAcc(source: take held, ..) = take acc
+        let _ = manifest.close_checkpoint_reader(option.unwrap(take held))
         return Ok(None)
     }
-    if option.is_none(scan_fault) {
-        if let Error(take problem) = close_retained(mut retained) {
-            scan_fault = Some(take problem)
-        }
-    } else {
-        let _ = close_retained(mut retained)
+    Ok(Some(finish_directory_recovery(take acc, take scanned, true)?))
+}
+
+fn replay_directory_prefix(
+    d: Dir,
+    id: StoreId,
+    take selected: DirectoryJournalPrefix,
+    mut acc: RecoverAcc,
+) -> Result[DirectoryJournalPrefix, Error] waits {
+    let mut prefix = take selected
+    if prefix.frames == 0 {
+        return Ok(take prefix)
     }
-    let done = finish_lazy_recovery(
-        take acc,
-        take scan_fault,
-        last_seq,
-        end,
-        uncovered,
-        take introduced,
-        segments_replayed,
-        deferred_sync_seq,
-        true,
-    )?
-    Ok(Some(take done))
+    for i in 0 .. list.len(prefix.ends) {
+        let boundary = prefix.ends[i]
+        if boundary == 72 {
+            continue
+        }
+        let seq = prefix.first + i
+        let path = manifest.journal_path(seq, "")?
+        let file = manifest.disk_io(host.open(d, path, Read))?
+        let mut input = journal.journal_input(take file, false)?
+        let scanned = match directory_segment_header(mut input, path, id, seq) {
+            Ok(
+                header,
+            ) => recover_directory_segment(
+                d,
+                id,
+                mut input,
+                path,
+                header,
+                Some(boundary),
+                false,
+                false,
+                mut acc,
+                mut prefix.introduced,
+            ),
+            Error(take problem) => Error(take problem),
+        }
+        let closed = manifest.disk_io(host.close(format.take_journal_file(take input)))
+        let _ = scanned?
+        closed?
+    }
+    Ok(take prefix)
+}
+
+// `source` resolves the Cold pages of a lazy checkpoint and gives the Memory charge.
+fn recover_directory_prefix(
+    d: Dir,
+    id: StoreId,
+    take prefix: DirectoryJournalPrefix,
+    take initial: pager.JournalReplay,
+    take source: Option[manifest.CheckpointReader],
+) -> Result[(journal.JournalRecovered, Option[u64]), Error] waits {
+    let mut acc = new_recover_acc(take initial, take source)
+    acc.replay.next_node = order.max(acc.replay.next_node, prefix.high_stamp)
+    let replayed = replay_directory_prefix(d, id, take prefix, mut acc)
+    finish_directory_recovery(take acc, take replayed, false)
 }
 
 fn recover_directory_prefix_lazy(
@@ -1888,125 +1406,19 @@ fn recover_directory_prefix_lazy(
     take prefix: DirectoryJournalPrefix,
     take initial: pager.JournalReplay,
 ) -> Result[(journal.JournalRecovered, u64), Error] waits {
-    let Some(backing) = find_lazy_backing(initial.state) else {
-        let recovered = recover_directory_prefix(d, id, take prefix, take initial)?
-        let live = journal.journal_account(recovered.replay)?
-        return Ok((take recovered, live))
+    let source = match find_lazy_backing(initial.state) {
+        Some(tree) => Some(manifest.open_checkpoint_reader_for(d, tree)?),
+        None => None,
     }
-    let mut replay_init = take initial
-    replay_init.next_node = order.max(replay_init.next_node, prefix.high_stamp)
-    let source = manifest.open_checkpoint_reader_for(d, backing)?
-    let mut acc = LazyRecoverAcc(
-        replay: take replay_init,
-        frames: 0u64,
-        source: take source,
-        loaded_pages: map.new(),
-        roots_slot: cell.new(None),
-        binding_slot: cell.new(None),
-        zstd_slot: cell.new(None),
-        missed: cell.new(None),
-    )
-    let mut unused_introduced: List[Arc[format.DirectBlob]] = list.new()
-    let mut unused_restart = false
-    let segments_replayed = list.len(prefix.ends)
-    let mut seq = prefix.first - 1
-    let mut end = 0u64
-    let mut scan_fault: Option[Error] = None
-    if prefix.frames == 0 {
-        if segments_replayed != 0 {
-            match int.checked_add(prefix.first, segments_replayed - 1) {
-                Some(last) => {
-                    seq = last
-                    end = prefix.ends[segments_replayed - 1]
-                },
-                None => {
-                    scan_fault = Some(Limit(Ids))
-                },
-            }
-        }
-    } else {
-        for boundary in prefix.ends {
-            let Some(next_seq) = int.checked_add(seq, 1u64) else {
-                scan_fault = Some(Limit(Ids))
-                break
-            }
-            seq = next_seq
-            if boundary == 72 {
-                end = boundary
-                continue
-            }
-            let path = match manifest.journal_path(seq, "") {
-                Ok(take p) => take p,
-                Error(take problem) => {
-                    scan_fault = Some(take problem)
-                    break
-                },
-            }
-            let file = match manifest.disk_io(host.open(d, path, Read)) {
-                Ok(take f) => take f,
-                Error(take problem) => {
-                    scan_fault = Some(take problem)
-                    break
-                },
-            }
-            let mut input = match journal.journal_input(take file, false) {
-                Ok(take inp) => take inp,
-                Error(take problem) => {
-                    scan_fault = Some(take problem)
-                    break
-                },
-            }
-            let scanned = match directory_segment_header(mut input, path, id, seq) {
-                Ok(
-                    header,
-                ) => recover_directory_segment_lazy(
-                    d,
-                    id,
-                    mut input,
-                    path,
-                    header,
-                    Some(boundary),
-                    false,
-                    false,
-                    mut acc,
-                    mut unused_introduced,
-                    mut unused_restart,
-                ),
-                Error(take problem) => Error(take problem),
-            }
-            let closed_input = manifest.disk_io(host.close(format.take_journal_file(take input)))
-            if let Error(take problem) = take scanned {
-                scan_fault = Some(take problem)
-                break
-            }
-            if let Error(take problem) = take closed_input {
-                scan_fault = Some(take problem)
-                break
-            }
-            end = boundary
-        }
-    }
-    let DirectoryJournalPrefix(
-        introduced: take introduced,
-        uncovered,
-        deferred_sync_seq,
-        ..,
-    ) = take prefix
     let (
         take recovered,
-        live_opt,
-    ) = finish_lazy_recovery(
-        take acc,
-        take scan_fault,
-        seq,
-        end,
-        uncovered,
-        take introduced,
-        segments_replayed,
-        deferred_sync_seq,
-        false,
-    )?
-    Ok((take recovered, option.unwrap(live_opt)))
+        charge,
+    ) = recover_directory_prefix(d, id, take prefix, take initial, take source)?
+    let live = match charge {
+        Some(found) => found,
+        None => journal.journal_account(recovered.replay)?,
+    }
+    Ok((take recovered, live))
 }
 
 fn capture_scan(
@@ -2091,29 +1503,10 @@ fn capture_scan(
     Ok((take replay, replayed))
 }
 
-fn journal_apply_commit(
-    file: String,
-    mut replay: pager.JournalReplay,
-    commit: format.JournalCommit,
-) -> Result[(), Error] {
-    txn.journal_apply_commit(file, mut replay, commit)
-}
-
 fn journal_apply(
     file: String,
     mut replay: pager.JournalReplay,
     take event: format.JournalEvent,
 ) -> Result[(), Error] {
     txn.journal_apply(file, mut replay, take event)
-}
-
-fn journal_apply_ops(
-    file: String,
-    mut ids: u64,
-    mut tree: pages.PageTree,
-    ops: List[format.JournalOp],
-    mut account: pager.ReplayTieredAccount,
-    immutable: bool,
-) -> Result[(), Error] {
-    txn.journal_apply_ops(file, mut ids, mut tree, ops, mut account, immutable)
 }
