@@ -42,12 +42,6 @@ function carrier(s) {
     if (s == "Value") return "ValueLayout"
     if (s == "Layout") return "TaskLayout"
     if (s == "Entry" || s == "Body") return "fn(u64,u64,u64)->u8"
-    if (s ~ /^(Catch|Growth|PostedSnapshot|ReceiveOutcome|Resize|StaticFrozen|SharedNew|TryJoin|LatestNew|IsolateEnter)$/) return "Pair"
-    if (s == "PostedNew") return "Posted"
-    if (s == "SpawnUnit") return "UnitSpawn"
-    if (s == "IsolateCatch") return "Catch"
-    if (s == "ChannelNew" || s == "ConnNew") return "Channel"
-    if (s == "ReceiveUntil" || s == "SendOutcome") return "Transfer"
     if (s == "void") return ""
     return s
 }

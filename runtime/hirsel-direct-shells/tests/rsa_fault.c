@@ -871,5 +871,6 @@ int main(int argc, char **argv) {
     printf("control: %lu refused, %lu refused after a stray store, %lu without effect, %lu crashed or hung, %lu spoilt after the check, %lu revealing\n",
            shared->control[REFUSED], shared->control[STRAY], shared->control[EXACT], shared->control[ABNORMAL], shared->control[SPOILT], revealing);
     printf("refused through the runtime: %lu signatures, %lu TLS 1.3 handshakes without CertificateVerify\n", shared->entry, shared->handshakes);
+    assert(shared->entry > 0 && shared->handshakes > 0);
     return revealing != 0;
 }

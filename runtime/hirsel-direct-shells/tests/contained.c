@@ -21,7 +21,7 @@ typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { Word ptr, requested, available; } Allocation;
-typedef struct { Word first, second; } Pair;
+typedef struct { bool caught; Word site; } Catch;
 typedef struct { Word data, length, capacity; } Buffer;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_os_run_without_digest(Word *, Word, Word, Entry);
@@ -35,7 +35,7 @@ extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 extern bool hirsel_core_step_enter(Word, Word, Word);
 extern void hirsel_core_step_leave(Word);
-extern Pair hirsel_core_step_catch(Word);
+extern Catch hirsel_core_step_catch(Word);
 extern Word hirsel_core_step_remaining(Word);
 extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
@@ -312,10 +312,10 @@ static Word spend(Word ctx, Word steps, uint8_t expected, Word op, Word a, Word 
     assert(hirsel_core_step_enter(ctx, (Word)bound1, steps));
     uint8_t status = run(ctx, &act_task, 0, &out, op, a, b);
     Word left = hirsel_core_step_remaining(ctx);
-    Pair caught = hirsel_core_step_catch(ctx);
+    Catch caught = hirsel_core_step_catch(ctx);
     assert(!((Word *)ctx)[25]);
-    if (caught.first) {
-        assert(status == 1 && !left && caught.second == 9);
+    if (caught.caught) {
+        assert(status == 1 && !left && caught.site == 9);
         return TRAP_WORD;
     }
     assert(status == expected);

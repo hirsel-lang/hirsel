@@ -9,7 +9,7 @@ typedef uint8_t (*Entry)(Word, Word, Word);
 typedef uint8_t (*Body)(Word, Word *, Word *);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
-typedef struct { Word caught, site; } Catch;
+typedef struct { bool caught; Word site; } Catch;
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;

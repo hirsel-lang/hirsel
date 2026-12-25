@@ -323,9 +323,10 @@ fn memory_budget(ctx: u64, p: u64, available: u64) noalloc {
 @private_kernel
 fn memory_plain_entry(ctx: u64) -> bool noalloc {
     let config = rt.load64(ctx + 160)
-    let plain = config != 0 && rt.load64(config) == 0
+    let plain = config != 0 && rt.borrow(KernelConfig, config).root_limit == 0
     if plain {
-        rt.store64(config, 67108864)
+        let base = rt.borrow_mut(KernelConfig, config)
+        base.root_limit = 67108864
         rt.store64(rt.load64(ctx), 0xffffffffffffffff)
     }
     plain

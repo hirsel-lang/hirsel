@@ -2,7 +2,7 @@
 #include <stdbool.h>
 
 typedef struct { Word ptr, requested, available; } Allocation;
-typedef struct { Word caught, site; } Catch;
+typedef struct { bool caught; Word site; } Catch;
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern bool hirsel_core_step_enter(Word, Word, Word);

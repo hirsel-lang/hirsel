@@ -22,7 +22,7 @@ fn registered_time(ctx: u64, op: u8, site: u64) -> Outcome noalloc {
 // only the size of one adds frames.
 @private_kernel
 fn registered_terminal(ctx: u64, sizing: u64, mode: u8, site: u64) -> Outcome noalloc {
-    let fd = rt.load32(rt.load64(config_of(ctx) + 48) + 48)
+    let fd = rt.load32(rt.borrow(LiveConfig, config_of(ctx)).base.input + 48)
     let known = c.hirsel_core_tape_terminal(ctx)
     if mode != 8u8 || sizing > 1 || !granted(ctx, 5) {
         denied()

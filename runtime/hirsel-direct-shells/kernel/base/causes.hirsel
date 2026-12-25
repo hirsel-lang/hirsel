@@ -1,5 +1,25 @@
 struct Cause { data: u64, length: u64, cap: u64, site: u64 }
-struct Catch { head: u64, status: u8 }
+struct CauseNode {
+    cause: Cause,
+    next: u64,
+    root_limit: u64,
+    detail_len: u64
+}
+
+@private_kernel
+fn cause_kind_start() -> u64 noalloc { 0x8000000000000000 }
+
+@private_kernel
+fn cause_unwrap() -> u64 noalloc { 0x8000000000000003 }
+
+@private_kernel
+fn cause_cancelled() -> u64 noalloc { 0x8000000000000005 }
+
+@private_kernel
+fn cause_capacity() -> u64 noalloc { 0x8000000000000006 }
+
+@private_kernel
+fn cause_out_of_time() -> u64 noalloc { 0x8000000000000007 }
 
 @private_kernel
 pub fn hirsel_core_causes_take(ctx: u64) -> u64 noalloc {
@@ -21,7 +41,7 @@ fn set_causes(ctx: u64, head: u64) noalloc {
 fn last_link(ctx: u64) -> u64 noalloc {
     let known = rt.load64(ctx + 632)
     let mut at = if known != 0 { known } else { ctx + 200 }
-    while rt.load64(at) != 0 { at = rt.load64(at) + 32 }
+    while rt.load64(at) != 0 { at = rt.load64(at) + rt.offset_of(CauseNode, next) }
     rt.store64(ctx + 632, at)
     at
 }
@@ -30,10 +50,11 @@ fn last_link(ctx: u64) -> u64 noalloc {
 pub fn hirsel_core_causes_drop(head: u64) noalloc {
     let mut p = head
     while p != 0 {
-        let next = rt.load64(p + 32)
-        let cap = rt.load64(p + 16)
-        if cap != 0 && cap < 0x8000000000000000 {
-            hirsel_core_free(rt.load64(p), aligned(cap, 8))
+        let node = rt.borrow(CauseNode, p)
+        let next = node.next
+        let cap = node.cause.cap
+        if cap != 0 && cap < cause_kind_start() {
+            hirsel_core_free(node.cause.data, aligned(cap, 8))
         }
         hirsel_core_free(p, rt.load64(p - 16))
         p = next
@@ -52,29 +73,29 @@ pub fn hirsel_core_fail_causes(ctx: u64, head: u64) -> u8 noalloc {
 fn own_causes(ctx: u64, state: u64) -> u64 noalloc {
     let last = if state != 0 && rt.load64(state) != 0 { rt.load64(state + 48) } else { 0 }
     let mut p = if last != 0 { rt.load64(ctx + 200) } else { 0 }
-    while p != 0 && p != last { p = rt.load64(p + 32) }
-    if p != 0 { p + 32 } else { ctx + 200 }
+    while p != 0 && p != last { p = rt.borrow(CauseNode, p).next }
+    if p != 0 { p + rt.offset_of(CauseNode, next) } else { ctx + 200 }
 }
 
 // Records a cause with `extra` bytes of its own text behind it.
 @private_kernel
 fn record_cause_at(ctx: u64, cause: Cause, extra: u64, prepend: bool) -> u64 noalloc {
-    let p = block(ctx, 0, 48 + extra, 8, 0)
+    let p = block(ctx, 0, bytes[CauseNode] + extra, 8, 0)
     let state = rt.load64(ctx + 184)
     if state != 0 && rt.load64(state + 32) != 0 {
         rt.store64(p - 8, rt.load64(state - 8))
         rt.store64(p - 16, 32)
         rt.store64(state + 32, 0)
     }
-    rt.store64(p, cause.data)
-    rt.store64(p + 8, cause.length)
-    rt.store64(p + 16, cause.cap)
-    rt.store64(p + 24, cause.site)
-    rt.zero(p + 32, 16)
+    rt.zero(p, bytes[CauseNode])
+    let node = rt.borrow_mut(CauseNode, p)
+    node.cause = cause
     if prepend {
         let at = own_causes(ctx, state)
-        rt.store64(p + 32, rt.load64(at))
+        node.next = rt.load64(at)
         rt.store64(at, p)
+        // A prepend at the end of the chain invalidates any cached tail link.
+        rt.store64(ctx + 632, 0)
     } else {
         let status = hirsel_core_fail_causes(ctx, p)
     }
@@ -97,17 +118,18 @@ pub fn hirsel_core_raise_builtin(ctx: u64, kind: u8, site: u64) noalloc {
     // @record if kind == 255u8 { refuse_operation(ctx) }
     let prepend = (kind & 128u8) != 0u8
     let base = rt.u64(kind & 127u8)
-    let p = record_cause_at(ctx, Cause(data: 0, length: 0, cap: 0x8000000000000000 + base, site: site), 0, prepend)
+    let p = record_cause_at(ctx, Cause(data: 0, length: 0, cap: cause_kind_start() + base, site: site), 0, prepend)
 }
 
 @private_kernel
 pub fn hirsel_core_raise_capacity(ctx: u64, site: u64, requested: u64, available: u64) noalloc {
-    let p = record_cause(ctx, Cause(data: requested, length: available, cap: 0x8000000000000006, site: site), 0)
+    let p = record_cause(ctx, Cause(data: requested, length: available, cap: cause_capacity(), site: site), 0)
     let slot = rt.load64(ctx)
     if slot != 0 && rt.load64(slot + 56) == 0 && rt.load64(ctx + 136) == 0 {
         let config = rt.load64(ctx + 160)
         if config != 0 {
-            rt.store64(p + 40, rt.load64(config))
+            let node = rt.borrow_mut(CauseNode, p)
+            node.root_limit = rt.borrow(KernelConfig, config).root_limit
         }
     }
 }
@@ -122,8 +144,9 @@ pub fn hirsel_core_raise_string(ctx: u64, site: u64, data: u64, len: u64, capaci
         let text = block(ctx, 0, 8, 8, 0)
         rt.store64(text, 0x747265737361)
         let p = record_cause(ctx, Cause(data: text, length: 6, cap: 8, site: site), len)
-        rt.store64(p + 40, len)
-        rt.copy(p + 48, data, len)
+        let node = rt.borrow_mut(CauseNode, p)
+        node.detail_len = len
+        rt.copy(p + bytes[CauseNode], data, len)
     } else {
         hirsel_core_raise(ctx, Cause(data: data, length: len, cap: capacity, site: site))
     }
@@ -184,14 +207,17 @@ pub fn hirsel_core_reserve_drop(ctx: u64, p: u64) noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_isolate_enter(ctx: u64) -> Pair noalloc {
+pub fn hirsel_core_isolate_enter(ctx: u64) -> IsolateEnter noalloc {
     let p = if rt.load64(ctx + 640) == 0 { ctx + 640 } else { hirsel_core_reserve_new(ctx) }
     let payer = take_charge(ctx, 32)
     rt.store64(p, payer)
     let r = if payer != 0 { Pair(first: 1, second: 0) } else { hirsel_core_reserve_refill(ctx, p) }
-    if r.first != 0 { hirsel_core_reserve_enter(ctx, p) } else {
+    if r.first != 0 {
+        let entered = hirsel_core_reserve_enter(ctx, p)
+        IsolateEnter(entered: entered.first != 0, available: entered.second)
+    } else {
         isolate_drop(ctx, p)
-        r
+        IsolateEnter(entered: false, available: r.second)
     }
 }
 
@@ -214,26 +240,27 @@ pub fn hirsel_core_isolate_leave(ctx: u64) noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_reserve_catch(ctx: u64, p: u64) -> Catch noalloc {
+pub fn hirsel_core_reserve_catch(ctx: u64, p: u64) -> IsolateCatch noalloc {
     let head = hirsel_core_causes_take(ctx)
     hirsel_core_reserve_leave(ctx, p)
-    let kind = rt.load64(head + 16)
+    let node = rt.borrow(CauseNode, head)
+    let kind = node.cause.cap
     let mut b = rt.load64(ctx + 224)
-    while b != 0 && rt.load64(b + 32) != rt.load64(head + 8) { b = rt.load64(b) }
-    if kind == 0x8000000000000005 || (kind == 0x8000000000000007 && b != 0) {
-        Catch(head: 0, status: hirsel_core_fail_causes(ctx, head))
+    while b != 0 && rt.load64(b + 32) != node.cause.length { b = rt.load64(b) }
+    if kind == cause_cancelled() || (kind == cause_out_of_time() && b != 0) {
+        IsolateCatch(causes: 0, status: hirsel_core_fail_causes(ctx, head))
     } else {
         if rt.load64(head - 8) == 0 {
             rt.store64(head - 8, rt.load64(p))
             rt.store64(head - 16, 32)
             rt.store64(p, 0)
         }
-        Catch(head: head, status: 0u8)
+        IsolateCatch(causes: head, status: 0u8)
     }
 }
 
 @private_kernel
-pub fn hirsel_core_isolate_catch(ctx: u64) -> Catch noalloc {
+pub fn hirsel_core_isolate_catch(ctx: u64) -> IsolateCatch noalloc {
     let p = rt.load64(ctx + 216)
     let result = hirsel_core_reserve_catch(ctx, p)
     isolate_drop(ctx, p)
@@ -261,9 +288,10 @@ pub fn hirsel_core_raise_unwrap(ctx: u64, site: u64, value: u64, program: u64, n
             rt.store8(text + size + 2, 46)
             size = size + 3
         }
-        let p = record_cause(ctx, Cause(data: 0, length: size, cap: 0x8000000000000003, site: site), size)
-        rt.store64(p, p + 48)
-        rt.copy(p + 48, text, size)
+        let p = record_cause(ctx, Cause(data: 0, length: size, cap: cause_unwrap(), site: site), size)
+        let node = rt.borrow_mut(CauseNode, p)
+        node.cause.data = p + bytes[CauseNode]
+        rt.copy(p + bytes[CauseNode], text, size)
         discard(text)
     }
 }

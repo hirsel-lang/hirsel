@@ -37,7 +37,6 @@ struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate:
     // @record local_task: u64, unit_tape: u64,
 }
 struct UnitEntry { bridge: fn(u64, u64, u64) -> u8, adapter: u64, layout: TaskLayout }
-struct UnitSpawn { task: u64, requested: u64, available: u64, status: u8 }
 
 extern fn calloc(n: u64, width: u64) -> u64 noalloc
 extern fn free(p: u64) noalloc

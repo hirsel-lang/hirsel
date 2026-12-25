@@ -32,7 +32,8 @@ extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, 
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
-typedef struct { Word kind, causes; } Pair;
+typedef struct { uint8_t kind; Word causes; } TryJoin;
+typedef struct { bool caught; Word site; } Catch;
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 extern void hirsel_core_free_value(Word, Word, Word);
 typedef struct { Word kind, limit; } Grant;
@@ -56,7 +57,7 @@ extern Allocation hirsel_core_cores_split(Word, Word, uint32_t);
 extern void hirsel_core_cores_drop(Word, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
-extern Pair hirsel_core_try_join(Word, Word, Word *);
+extern TryJoin hirsel_core_try_join(Word, Word, Word *);
 extern uint8_t hirsel_core_task_drop(Word, Word);
 extern void hirsel_core_cancel(Word, Word);
 extern bool hirsel_core_direct_yield(Word);
@@ -82,7 +83,7 @@ extern int __real_pthread_join(pthread_t, void **);
 extern bool hirsel_core_step_enter(Word, Word, Word);
 extern Word hirsel_core_step_remaining(Word);
 extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
-extern Pair hirsel_core_step_catch(Word);
+extern Catch hirsel_core_step_catch(Word);
 extern void hirsel_core_step_leave(Word);
 extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
@@ -425,7 +426,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     assert(completion(ctx, 4, &set).value == 3);
     assert(completion(ctx, 2, (Word[]){set, 1}).written == s.task);
     assert(!completion(ctx, 7, (Word *)set).value && !hirsel_core_cores_available(root));
-    Pair j = hirsel_core_try_join(ctx, s.task, &owner);
+    TryJoin j = hirsel_core_try_join(ctx, s.task, &owner);
     assert(j.kind == 3 && !hirsel_core_cores_available(root));
     hirsel_core_cancel(ctx, s.task);
     do { j = hirsel_core_try_join(ctx, s.task, &owner); } while (j.kind == 3);
@@ -585,8 +586,8 @@ static uint8_t stepped(Word ctx, Word *result, Word *input) {
     assert(hirsel_core_direct_yield(ctx) && hirsel_core_step_remaining(ctx) == 3);
     assert(!hirsel_core_work_steps(ctx, 3, 0, 0, 312));
     assert(hirsel_core_work_steps(ctx, 1, 0, 0, 313) == 1);
-    Pair p = hirsel_core_step_catch(ctx);
-    assert(p.kind == 1 && p.causes == 313);
+    Catch p = hirsel_core_step_catch(ctx);
+    assert(p.caught && p.site == 313);
     *result = *input;
     return 0;
 }

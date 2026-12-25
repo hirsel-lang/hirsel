@@ -146,17 +146,18 @@ fn adopt_configured(
 
 @private_kernel
 fn socket_adopt(row: u64, fd: u64, kind: u64, net: u64, opts: u64, charge: u64) -> Outcome noalloc {
-    rt.atomic_store64(row + 16, kind, Release)
-    rt.atomic_store64(row + 24, fd, Release)
-    rt.atomic_store64(row + 40, net, Release)
-    rt.store64(row + 112, charge)
+    rt.atomic_store64(row + rt.offset_of(SocketRow, kind), kind, Release)
+    rt.atomic_store64(row + rt.offset_of(SocketRow, fd), fd, Release)
+    rt.atomic_store64(row + rt.offset_of(SocketRow, net), net, Release)
+    rt.store64(row + rt.offset_of(SocketRow, charge), charge)
     if opts != 0 {
         if kind == 1 {
-            rt.atomic_store64(row + 48, 40, Release)
+            rt.atomic_store8(row + rt.offset_of(SocketRow, has_options), 1, Release)
         }
+        let dst = row + rt.offset_of(SocketRow, options)
         let mut i = 0
         while i < 40 {
-            rt.atomic_store64(row + 72 + i, rt.load64(opts + i), Release)
+            rt.atomic_store64(dst + i, rt.load64(opts + i), Release)
             i = i + 8
         }
     }
@@ -174,14 +175,15 @@ fn descriptor_with_options(ctx: u64, key: u64, kind: u64, part: u64, opts: u64) 
     let row = socket_row(ctx, key, kind, part)
     let mut fd = 0 - 1
     if row != 0 {
-        fd = rt.atomic_load64(row + 24, Acquire)
-        if opts != 0 && rt.atomic_load64(row + 48, Acquire) == 40 {
+        fd = rt.atomic_load64(row + rt.offset_of(SocketRow, fd), Acquire)
+        if opts != 0 && rt.atomic_load8(row + rt.offset_of(SocketRow, has_options), Acquire) != 0 {
+            let src = row + rt.offset_of(SocketRow, options)
             let mut i = 0
             while i < 40 {
-                rt.store64(opts + i, rt.atomic_load64(row + 72 + i, Acquire))
+                rt.store64(opts + i, rt.atomic_load64(src + i, Acquire))
                 i = i + 8
             }
-            rt.store64(opts + 40, rt.atomic_load64(row + 40, Acquire))
+            rt.store64(opts + 40, rt.atomic_load64(row + rt.offset_of(SocketRow, net), Acquire))
         }
         if !socket_serves(row, key, part) {
             fd = 0 - 1
@@ -196,7 +198,7 @@ fn row_descriptor(row: u64, key: u64, part: u64) -> u64 noalloc {
     let fd = if row == 0 {
         0 - 1
     } else {
-        rt.atomic_load64(row + 24, Acquire)
+        rt.atomic_load64(row + rt.offset_of(SocketRow, fd), Acquire)
     }
     if row != 0 && socket_serves(row, key, part) {
         fd
@@ -210,7 +212,7 @@ fn row_transport(row: u64) -> u64 noalloc {
     if row == 0 {
         0
     } else {
-        rt.atomic_load64(row + 56, Acquire)
+        rt.atomic_load64(row + rt.offset_of(SocketRow, transport), Acquire)
     }
 }
 
@@ -239,37 +241,39 @@ pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
     }
     // Until its closing state clears, the other half cannot close the descriptor.
     if row != 0 && socket_move(row, key, part, part << 6) {
+        let s = rt.borrow(SocketRow, row)
+        let state = row + rt.offset_of(SocketRow, state)
         let others = 0xffffffff ^ (part << 6)
         if part == 2
             && (
-                (rt.atomic_load64(row + 32, Acquire) & others) != 0
+                (rt.atomic_load64(state, Acquire) & others) != 0
                     || (
-                        rt.load64(row + 56) != 0
-                            && rt.borrow(TlsStream, rt.load64(row + 56)).outer != 0
+                        s.transport != 0
+                            && rt.borrow(TlsStream, s.transport).outer != 0
                     )
             ) {
             // NET-7 releases a reader without SHUT_RD. A synthetic read hangup
             // can otherwise complete the remaining writer's poll prematurely.
-            if rt.load64(row + 56) != 0 {
-                tls_close_write(rt.load64(row + 56))
+            if s.transport != 0 {
+                tls_close_write(s.transport)
             }
-            let rc = c.hirsel_core_host_shutdown(rt.load64(row + 24), 1)
+            let rc = c.hirsel_core_host_shutdown(s.fd, 1)
         }
-        let word = rt.atomic_fetch_and64(row + 32, 0xffffffffffffffff ^ (part << 6), AcqRel)
+        let word = rt.atomic_fetch_and64(state, 0xffffffffffffffff ^ (part << 6), AcqRel)
         if (word & others) == 0 {
-            let pool = if rt.load64(row + 16) == 3 {
-                rt.load64(row + 56)
+            let pool = if s.kind == 3 {
+                s.transport
             } else {
                 0
             }
             if pool != 0 && rt.load64(pool + rt.offset_of(UdpPool, members)) > 1 {
                 let head = shared_heads(ctx) + rt.offset_of(SharedHeads, retired_udp)
-                rt.store64(row, rt.load64(head))
-                rt.store64(row + 8, 0)
+                rt.store64(row + rt.offset_of(SocketRow, waits), rt.load64(head))
+                rt.store8(row + rt.offset_of(SocketRow, abandoned), 0)
                 rt.store64(head, row)
                 c_void.hirsel_core_shared_pending(ctx)
             } else {
-                if rt.load64(row + 16) == 1 || rt.load64(row + 16) == 2 {
+                if s.kind == 1 || s.kind == 2 {
                     c_void.hirsel_core_io_closed(ctx, row)
                 }
                 socket_destroy(table, row)
@@ -282,7 +286,13 @@ pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
 fn transition(ctx: u64, key: u64, before: u64, after: u64) -> bool noalloc {
     let row = socket_row(ctx, key, 2, 0)
     let word = socket_word(key, before)
-    row != 0 && rt.atomic_cas64(row + 32, word, socket_word(key, after), AcqRel) == word
+    row != 0
+        && rt.atomic_cas64(
+            row + rt.offset_of(SocketRow, state),
+            word,
+            socket_word(key, after),
+            AcqRel,
+        ) == word
 }
 
 @private_kernel
@@ -299,8 +309,8 @@ pub fn hirsel_core_live_net_join(ctx: u64, read: u64, write: u64, site: u64) -> 
     let row = tls_row(ctx, read, 1)
     if row != 0
         && write == read + 1
-        && rt.load64(row + 56) == 0
-        && rt.load64(row + 64) != 0
+        && rt.borrow(SocketRow, row).transport == 0
+        && rt.borrow(SocketRow, row).endpoint_slot != 0
         && transition(ctx, read - 1, 3, 4) {
         result(read - 1, 0, 0)
     } else {
@@ -849,7 +859,7 @@ pub fn hirsel_core_live_recv_bounded(
                     pending = true
                 } else if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = (rt.load64(row + 120) & 1) != 0
+                    let outside = rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire) != 0
                     answer = wait_work(ctx, key, 1, kind, clock, at, site, 0, true, outside)
                     answer = row_waited(row, key, 1, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
@@ -922,7 +932,7 @@ pub fn hirsel_core_live_send_pair(
                     pending = true
                 } else if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = (rt.load64(row + 120) & 1) != 0
+                    let outside = rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire) != 0
                     answer = wait_work(ctx, key, 4, kind, clock, at, site, 0, true, outside)
                     answer = row_waited(row, key, 2, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
@@ -943,8 +953,13 @@ pub fn hirsel_core_live_send_pair(
 
 @private_kernel
 fn sent_bytes(row: u64, key: u64, n: u64) -> Outcome noalloc {
-    if socket_serves(row, key, 2) && (rt.load64(row + 72) & 960) != 0 {
-        rt.atomic_store64(row + 48, (rt.load64(row + 48) + n) & 0xffffffff, Release)
+    let s = rt.borrow(SocketRow, row)
+    if socket_serves(row, key, 2) && (rt.load64(row + rt.offset_of(SocketRow, options)) & 960) != 0 {
+        rt.atomic_store64(
+            row + rt.offset_of(SocketRow, sent_bytes),
+            (s.sent_bytes + n) & 0xffffffff,
+            Release,
+        )
     }
     result(n, 0, n)
 }
@@ -1046,7 +1061,7 @@ fn send_file_ready(
                     site,
                     0,
                     true,
-                    (rt.load64(row + 120) & 1) != 0,
+                    rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire) != 0,
                 )
                 answer = row_waited(row, key, 2, answer)
             } else {

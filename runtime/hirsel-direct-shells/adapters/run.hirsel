@@ -21,22 +21,26 @@ fn config_of(ctx: u64) -> u64 noalloc {
 @private_kernel
 fn granted(ctx: u64, handle: u64) -> bool noalloc {
     let cfg = config_of(ctx)
-    let count = if cfg == 0 { 0 } else { rt.load64(cfg + 32) }
-    let mut i = 0
-    while i < count && rt.load64(rt.load64(cfg + 24) + 8 * i) != handle { i = i + 1 }
-    i < count
+    if cfg == 0 {
+        false
+    } else {
+        let live = rt.borrow(LiveConfig, cfg)
+        let mut i = 0
+        while i < live.base.grants_len && rt.load64(live.base.grants + 8 * i) != handle {
+            i = i + 1
+        }
+        i < live.base.grants_len
+    }
 }
 
-// The kernel passes the same Config to child tasks. The trailing words
-// belong to this launch and outlive every joined or cancelled child.
 @private_kernel
 fn acquire(cfg: u64) noalloc {
-    c_void.hirsel_core_mutex_lock(cfg + 80)
+    c_void.hirsel_core_mutex_lock(cfg + rt.offset_of(LiveConfig, run_lock))
 }
 
 @private_kernel
 fn release(cfg: u64) noalloc {
-    c_void.hirsel_core_mutex_unlock(cfg + 80)
+    c_void.hirsel_core_mutex_unlock(cfg + rt.offset_of(LiveConfig, run_lock))
 }
 
 // Linked records contain next, designation, kind, fd/length, parts/refs,
@@ -45,11 +49,16 @@ fn release(cfg: u64) noalloc {
 @private_kernel
 fn insert(cfg: u64, p: u64) -> u64 noalloc {
     let kind = rt.load64(p + 16)
-    c_void.hirsel_core_index_lock(cfg + 248, cfg + 80, 1)
+    c_void.hirsel_core_index_lock(
+        cfg + rt.offset_of(LiveConfig, handle_index),
+        cfg + rt.offset_of(LiveConfig, run_lock),
+        1,
+    )
     let mut id = p
     if kind < 11 || kind > 13 {
-        id = rt.load64(cfg + 96) + 4
-        rt.store64(cfg + 96, id)
+        let live = rt.borrow_mut(LiveConfig, cfg)
+        id = live.next_handle + 4
+        live.next_handle = id
     }
     rt.store64(p + 8, id)
     register_record(cfg, p)
@@ -57,18 +66,21 @@ fn insert(cfg: u64, p: u64) -> u64 noalloc {
     id
 }
 
-// The list at 88 retains teardown order. Its incoming links are indexed
-// in the last word of the common 256-byte launcher prefix.
 @private_kernel
 fn register_record(cfg: u64, p: u64) noalloc {
-    c_void.hirsel_core_index_push(cfg + 248, cfg + 88, p, 0)
+    c_void.hirsel_core_index_push(
+        cfg + rt.offset_of(LiveConfig, handle_index),
+        cfg + rt.offset_of(LiveConfig, handles),
+        p,
+        0,
+    )
 }
 
 const missing_record: u64 = 0
 
 @private_kernel
 fn find_link(cfg: u64, id: u64) -> u64 noalloc {
-    let link = c.hirsel_core_index_get(cfg + 248, id, 0)
+    let link = c.hirsel_core_index_get(cfg + rt.offset_of(LiveConfig, handle_index), id, 0)
     if link == 0 {
         rt.global(missing_record)
     } else {
@@ -78,7 +90,7 @@ fn find_link(cfg: u64, id: u64) -> u64 noalloc {
 
 @private_kernel
 fn unlink_record(cfg: u64, link: u64) noalloc {
-    c_void.hirsel_core_index_unlink(cfg + 248, link)
+    c_void.hirsel_core_index_unlink(cfg + rt.offset_of(LiveConfig, handle_index), link)
 }
 
 @private_kernel
@@ -121,9 +133,10 @@ fn release_record(p: u64, kind: u64) noalloc {
 
 @private_kernel
 fn clear_run(cfg: u64) noalloc {
-    inherited_close(rt.load64(cfg + 440))
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    inherited_close(live.sockets)
     clear_sockets(cfg)
-    let mut p = rt.load64(cfg + 88)
+    let mut p = live.handles
     while p != 0 {
         let next = rt.load64(p)
         if rt.load64(p + 16) == 6 {
@@ -132,8 +145,8 @@ fn clear_run(cfg: u64) noalloc {
         destroy(p)
         p = next
     }
-    rt.store64(cfg + 88, 0)
-    c_void.hirsel_core_index_clear(cfg + 248)
+    live.handles = 0
+    c_void.hirsel_core_index_clear(cfg + rt.offset_of(LiveConfig, handle_index))
     tls_cache_close(cfg)
     clear_send_keys(cfg)
 }
@@ -234,8 +247,8 @@ fn epoll_mode(mode: u64) -> bool noalloc {
 
 @private_kernel
 fn reactor_test_entry(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
-    let entry = rt.borrow(PlacesEntry, cfg + 152)
-    if c.hirsel_core_test_reactor(ctx, cfg + 344) {
+    let entry = rt.borrow(PlacesEntry, cfg + rt.offset_of(LiveConfig, entry))
+    if c.hirsel_core_test_reactor(ctx, cfg + rt.offset_of(LiveConfig, reactor_report)) {
         entry.run(ctx, cfg, out)
     } else {
         1u8
@@ -337,25 +350,24 @@ fn run_launch(
     }
 }
 
-struct LiveConfig { words: Inline[u64, 58] }
-
 // The private fault shells also start from this configuration.
 @private_kernel
 fn config_init(cfg: u64, input: u64, launch: u64, sockets: u64, grants: u64) noalloc {
     rt.zero(cfg, bytes[LiveConfig])
     rt.zero(launch, bytes[Launch])
     rt.zero(sockets, bytes[SocketTable])
-    rt.store64(cfg, rt.load64(input))
-    rt.store64(cfg + 24, grants)
-    rt.store64(cfg + 32, rt.load64(input + 64))
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    live.base.root_limit = rt.load64(input)
+    live.base.grants = grants
+    live.base.grants_len = rt.load64(input + 64)
     // Identify the extended handle list to the test kernel. Base shells have only Config.
-    rt.store64(cfg + 40, cfg + 88)
-    rt.store64(cfg + 48, input)
-    rt.store64(cfg + 72, launch + rt.offset_of(Launch, settings))
+    live.base.provider = cfg + rt.offset_of(LiveConfig, handles)
+    live.base.input = input
+    live.base.settings = launch + rt.offset_of(Launch, settings)
     // The first record is 32, past the fixed grant handles through ControllingTerminal (29).
-    rt.store64(cfg + 96, 28)
-    rt.store64(cfg + 336, launch)
-    rt.store64(cfg + 440, sockets)
+    live.next_handle = 28
+    live.launch = launch
+    live.sockets = sockets
 }
 
 @private_kernel
@@ -399,7 +411,9 @@ fn admitted_run(
         )
     }
     config_init(cfg, input, launch, sockets, grants)
-    rt.store64(cfg + 456, names)
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    live.grant_names = names
+    live.live_launch = true
     // Take inherited rights before any grant can open a file in a stale fd slot.
     let listener = if (mask & 2) != 0 {
         inherited_receive()
@@ -419,17 +433,17 @@ fn admitted_run(
         0
     }
     let places = places_stream(launch + rt.offset_of(Launch, namespace))
-    rt.store64(cfg + 144, places)
-    rt.store64(cfg + 152, rt.ptr(entry))
+    live.places_fd = places
+    live.entry.run = entry
     let compiler = compiler_stream_take()
-    rt.store64(cfg + 416, compiler)
+    live.compiler_fd = compiler
     let captured = launcher_capture(rights, places, compiler)
     let held = rt.stack_alloc(bytes[ServingStart], 8)
     rt.zero(held, bytes[ServingStart])
     let hosted = serving_capture(held, rights, places, compiler)
     let serving = hosted == 1
     if serving {
-        rt.store64(cfg + 424, held)
+        live.serving_start = held
     }
     let table = secret_table(secrets, secret_count, count)
     let mut ok = commands
@@ -499,7 +513,7 @@ fn admitted_run(
         i = i + 1
     }
     if lent {
-        rt.store64(cfg + 408, c.calloc(count, 8))
+        live.entry_roots = c.calloc(count, 8)
         ok = hirsel_core_launch_roots(cfg) != 0
     }
     let sources = if ok && !describe && custody == 0 && names_file(secrets, secret_count) {
@@ -640,7 +654,7 @@ fn admitted_run(
         let placed = serving || rt.load64(rights + rt.offset_of(LauncherRights, session)) != 0
         ok = launch_resolver(cfg, input, names, (seen & 2) != 0, unserved, placed)
     }
-    let resolver = rt.load64(cfg + 104)
+    let resolver = live.resolver_fd
     if resolver != 0 && (places == resolver || compiler == resolver) {
         ok = false
     }
@@ -655,7 +669,7 @@ fn admitted_run(
     if ok {
         ok = launcher_confirm(rights, (seen & 2) != 0)
         if ok {
-            rt.store64(cfg + 328, rights)
+            live.launcher_rights = rights
         }
     }
     if ok && (seen & 2) != 0 {
@@ -682,7 +696,7 @@ fn admitted_run(
             || serving
             || describe
             || report_dir != 0
-            || rt.load64(cfg + 16) + rt.load64(launch + rt.offset_of(Launch, given))
+            || live.base.args_len + rt.load64(launch + rt.offset_of(Launch, given))
                 != rt.load64(input + 16)
         ok = command_bind(cfg, command, seen, mask, launched)
     }
@@ -720,10 +734,10 @@ fn admitted_run(
     if reload {
         c_void.hirsel_core_reload_close()
     }
-    if rt.load64(cfg + 104) == 4 {
+    if live.resolver_fd == 4 {
         let closed = c.hirsel_core_host_close(4)
     }
-    if places != 0 && places != 0xffffffffffffffff && places != rt.load64(cfg + 104) {
+    if places != 0 && places != 0xffffffffffffffff && places != live.resolver_fd {
         let closed = c.hirsel_core_host_close(places)
     }
     if compiler != 0
@@ -739,12 +753,13 @@ fn admitted_run(
     close_unix_roots(cfg)
     clear_run(cfg)
     command_unbind(command)
-    c_void.free(rt.load64(cfg + 8))
+    c_void.free(live.base.args)
     c_void.free(rt.load64(launch + rt.offset_of(Launch, bucket)))
     c_void.free(rt.load64(launch + rt.offset_of(Launch, old)))
     c_void.free(grants)
     if report_dir != 0 && report_dir != 0 - 1 {
-        let published = hirsel_core_reactor_publish(report_dir, cfg + 344)
+        let published =
+            hirsel_core_reactor_publish(report_dir, cfg + rt.offset_of(LiveConfig, reactor_report))
         ok = ok && published
     }
     if report_dir != 0 && !ok {
@@ -931,7 +946,7 @@ pub fn hirsel_core_live_io(
             cancelled()
         }
     } else if (op == 12u8 && handle == 5) || (op == 13u8 && handle == 6) {
-        let fd = rt.load32(rt.load64(config_of(ctx) + 48) + 48 + (handle - 5) * 4)
+        let fd = rt.load32(rt.borrow(LiveConfig, config_of(ctx)).base.input + 48 + (handle - 5) * 4)
         let n = rt.load64(operand + 8)
         let mut done = 0
         let mut error = if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
