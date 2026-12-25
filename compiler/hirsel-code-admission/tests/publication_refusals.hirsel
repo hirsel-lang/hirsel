@@ -133,8 +133,7 @@ fn refusal_entry_unit_and_exit_status_shape() -> Result[(), String] waits {
     let _ = receive_fixture(ok_frame, ok_root, limits, no_index) ?=> |e| publication_error(e)
 
     // Refusal 1: unit entry with an error description in the entry annex.
-    f.recipe.launch.unit = true
-    f.recipe.launch.exit_status = false
+    f.recipe.launch.result = source.recipe_grants.EntryUnit
     let (r1, fr1) = publication_fixture(f)
     let Error(Binding(why1)) = receive_fixture(fr1, r1, limits, no_index) else {
         return Error("expected unit entry result shape refusal")
@@ -142,8 +141,7 @@ fn refusal_entry_unit_and_exit_status_shape() -> Result[(), String] waits {
     assert(why1 == "unit entry differs from its result shape")
 
     // Refusal 2: non-unit entry claiming exit_status=true when body returns ().
-    f.recipe.launch.unit = false
-    f.recipe.launch.exit_status = true
+    f.recipe.launch.result = source.recipe_grants.EntryExit
     let (r2, fr2) = publication_fixture(f)
     let Error(Binding(why2)) = receive_fixture(fr2, r2, limits, no_index) else {
         return Error("expected entry exit status shape refusal")
@@ -423,7 +421,7 @@ fn refusal_foreign_archive_grant_slot_signature_and_callback() -> Result[(), Str
     )
     f.recipe.archives = [clone(archive)]
     f.recipe.foreign_modules = [take leaf]
-    f.recipe.launch.grants = [Grant(ordinal: 0, kind: 12, values: ["app@1/native/I"], archive: Some(clone(archive)), policy: None)]
+    f.recipe.launch.grants = [ForeignGrant(interface: "app@1/native/I", archive: Some(clone(archive)))]
 
     let mut d = box_debit()
     // Control: matching archive grant passes.
@@ -431,7 +429,7 @@ fn refusal_foreign_archive_grant_slot_signature_and_callback() -> Result[(), Str
         return Error("control archive_grants should pass")
     }
     // Refusal 1: missing archive on grant.
-    f.recipe.launch.grants[0].archive = None
+    f.recipe.launch.grants = [ForeignGrant(interface: "app@1/native/I", archive: None)]
     let Error(Binding(grant_err)) = archive_grants(f.recipe, mut d) else {
         return Error("expected foreign function has no matching archive grant")
     }
@@ -798,6 +796,116 @@ fn refusal_member_abi_half_populated_slot_bindings() -> Result[(), String] {
         return Error("expected (None, Some) slot to be rejected")
     }
     assert(e4 == "prepared library layout")
+
+    Ok(())
+}
+
+@test
+fn refusal_recipe_launch_round_trip_and_wire_boundaries() -> Result[(), String] {
+    let base = sc_leaf_fixture().recipe
+    let archive_ref = ObjectRef(hash: [0x5au8; 32], len: 128)
+    let policy_pin: Inline[u8, 32] = [0x9cu8; 32]
+
+    // 1. Round-trip every GrantSpec variant, both LaunchBackends, and all 3 EntryResults,
+    //    verifying byte-identical re-encoding.
+    for backend in [source.recipe_grants.Cranelift, source.recipe_grants.Llvm] {
+        for entry_res in [
+            source.recipe_grants.EntryUnit,
+            source.recipe_grants.EntryExit,
+            source.recipe_grants.EntryError,
+        ] {
+            let mut r = clone(base)
+            r.launch.backend = backend
+            r.launch.result = entry_res
+            r.launch.grants = [
+                StandardGrant(kind: launch_grant.Dir, values: ["data"]),
+                ForeignGrant(interface: "app@1/native/I", archive: Some(clone(archive_ref))),
+                ForeignGrant(interface: "app@1/native/J", archive: None),
+                ExecGrant(Some(ExecRequest(
+                    path: "exec.hdata",
+                    profiles: ["tool", "fmt"],
+                    policy: policy_pin,
+                ))),
+                ExecGrant(None),
+                LoaderGrant(pool: "Pool.1-a"),
+                RefGrant(entry: Some("entry_1")),
+                RefGrant(entry: None),
+                StandardGrant(kind: launch_grant.Cores, values: ["2"]),
+                StandardGrant(kind: launch_grant.Handover, values: ["Handover"]),
+            ]
+            let raw = sc_encode_recipe(r)
+            let mut d = debit(sc_control_limits(), sc_recipe_root(raw))
+            let Ok(decoded) = decode_recipe(raw, mut d) else {
+                return Error("expected valid HIRRECIP round-trip to decode")
+            }
+            assert(decoded.launch.backend == backend)
+            assert(decoded.launch.result == entry_res)
+            assert(list.len(decoded.launch.grants) == list.len(r.launch.grants))
+            assert(sc_encode_recipe(decoded) == raw)
+        }
+    }
+
+    // Helper: compute byte offsets of backend, unit, exit_status, and grant[0].kind on a
+    // single-grant recipe with empty sizing.
+    let mut single = clone(base)
+    single.launch.result = source.recipe_grants.EntryUnit
+    single.launch.grants = [StandardGrant(kind: launch_grant.Clock, values: [])]
+    let wire = sc_encode_recipe(single)
+    // Layout of the launch suffix before trailing 0u8 (None sizing):
+    //   backend (1) | target_len (1) | target (N) | root_limit (8) | n_place (8)
+    //   unit (1) | exit_status (1) | accepts_place_links (1)
+    //   grant_count=1 (1) | ordinal=0 (1) | kind=2 (1) | argc=0 (1) | sizing=0 (1)
+    let end = list.len(wire)
+    let target_len = string.byte_len(single.launch.target)
+    let kind_at = end - 3
+    let ordinal_at = end - 4
+    let exit_at = end - 7
+    let unit_at = end - 8
+    let backend_at = end - 26 - target_len
+    assert(wire[backend_at] == 0u8)
+    assert(wire[unit_at] == 1u8 && wire[exit_at] == 0u8)
+    assert(wire[ordinal_at] == 0u8 && wire[kind_at] == 2u8)
+
+    // 2. Reject invalid backend tags (2, 255).
+    for bad_backend in [2u8, 255u8] {
+        let mut bad = clone(wire)
+        bad[backend_at] = bad_backend
+        let mut d = debit(sc_control_limits(), sc_recipe_root(bad))
+        let Error(Malformed(why)) = decode_recipe(bad, mut d) else {
+            return Error("expected invalid backend tag to be rejected")
+        }
+        assert(why == "unknown recipe backend tag")
+    }
+
+    // 3. Reject retired grant tag 22 and out-of-range tags (25, 255).
+    for bad_kind in [22u8, 25u8, 255u8] {
+        let mut bad = clone(wire)
+        bad[kind_at] = bad_kind
+        let mut d = debit(sc_control_limits(), sc_recipe_root(bad))
+        let Error(Malformed(why)) = decode_recipe(bad, mut d) else {
+            return Error("expected retired/unknown grant tag to be rejected")
+        }
+        assert(why == "unknown grant kind tag")
+    }
+
+    // 4. Reject impossible (unit=true, exit_status=true) wire bytes.
+    let mut bad_result = clone(wire)
+    bad_result[unit_at] = 1u8
+    bad_result[exit_at] = 1u8
+    let mut d_res = debit(sc_control_limits(), sc_recipe_root(bad_result))
+    let Error(Malformed(why_res)) = decode_recipe(bad_result, mut d_res) else {
+        return Error("expected (unit=true, exit_status=true) to be rejected")
+    }
+    assert(why_res == "a unit entry cannot carry Exit status")
+
+    // 5. Reject shifted/non-contiguous grant ordinal at the decode boundary with Binding.
+    let mut bad_ord = clone(wire)
+    bad_ord[ordinal_at] = 1u8
+    let mut d_ord = debit(sc_control_limits(), sc_recipe_root(bad_ord))
+    let Error(Binding(why_ord)) = decode_recipe(bad_ord, mut d_ord) else {
+        return Error("expected shifted grant ordinal to be rejected with Binding")
+    }
+    assert(why_ord == "launch grant ordinals differ from entry parameters")
 
     Ok(())
 }

@@ -3,8 +3,7 @@
 // Compiled into unit `app_review_core`.
 
 pub type RecipeGrant {
-    ordinal: u32,
-    kind: u8,
+    kind: launch_grant.GrantKind,
     values: List[String],
     has_archive: bool,
     has_policy: bool,
@@ -680,8 +679,7 @@ pub fn decode_recipe_summary(raw: Bytes) -> Result[RecipeSummary, String] {
     }
 
     // launch
-    let backend = read_u8(raw, mut at)?
-    if backend > 1u8 {
+    let Some(_) = source.recipe_grants.backend_from_wire(read_u8(raw, mut at)?) else {
         return Error("unknown recipe backend tag")
     }
     let target = read_text(raw, mut at)?
@@ -692,7 +690,7 @@ pub fn decode_recipe_summary(raw: Bytes) -> Result[RecipeSummary, String] {
     at += 16u64
     let unit = read_flag(raw, mut at)?
     let exit_status = read_flag(raw, mut at)?
-    if unit && exit_status {
+    let Some(_) = source.recipe_grants.entry_result_from_wire(unit, exit_status) else {
         return Error("a unit entry cannot carry Exit status")
     }
     let _ = read_flag(raw, mut at)?
@@ -700,13 +698,17 @@ pub fn decode_recipe_summary(raw: Bytes) -> Result[RecipeSummary, String] {
     // grants
     let gn = read_count(raw, mut at, 4096u64)?
     let mut grants: List[RecipeGrant] = list.new()
+    let mut prev_ordinal = 0u32
     for i in 0u64 .. gn {
         let ordinal = read_recipe_u32_idx(raw, mut at)?
-        if i > 0u64 && grants[i - 1u64].ordinal >= ordinal {
+        if i > 0u64 && prev_ordinal >= ordinal {
             return Error("unordered grant ordinals")
         }
-        let kind = read_u8(raw, mut at)?
-        if kind > 24u8 || kind == 22u8 {
+        if int.widen(ordinal) != i {
+            return Error("launch grant ordinals differ from entry parameters")
+        }
+        prev_ordinal = ordinal
+        let Some(kind) = source.recipe_grants.from_wire(read_u8(raw, mut at)?) else {
             return Error("unknown grant kind tag")
         }
         let vn = read_count(raw, mut at, 4096u64)?
@@ -714,13 +716,13 @@ pub fn decode_recipe_summary(raw: Bytes) -> Result[RecipeSummary, String] {
         for _ in 0u64 .. vn {
             list.push(mut vals, read_text(raw, mut at)?)
         }
-        let has_archive = if kind == 12u8 && read_flag(raw, mut at)? {
+        let has_archive = if kind == launch_grant.Foreign && read_flag(raw, mut at)? {
             let _ = skip_object_ref(raw, mut at)?
             true
         } else {
             false
         }
-        let has_policy = if kind == 13u8 && !list.is_empty(vals) {
+        let has_policy = if kind == launch_grant.Exec && !list.is_empty(vals) {
             let _ = read_digest(raw, mut at)?
             true
         } else {
@@ -729,7 +731,6 @@ pub fn decode_recipe_summary(raw: Bytes) -> Result[RecipeSummary, String] {
         list.push(
             mut grants,
             RecipeGrant(
-                ordinal: ordinal,
                 kind: kind,
                 values: take vals,
                 has_archive: has_archive,
@@ -903,37 +904,6 @@ pub fn verified_rights(summary: CheckedPlanSummary, key: String) -> Result[List[
     Ok(clone(effective))
 }
 
-// Grant names by recipe kind. An empty name is a kind no recipe may carry.
-fn recipe_grant_names() -> List[String] {
-    [
-        "Dir",
-        "Net",
-        "Clock",
-        "Random",
-        "Stdout",
-        "Stderr",
-        "Stdin",
-        "Env",
-        "Process",
-        "Tasks",
-        "Args",
-        "Secret",
-        "Foreign",
-        "Exec",
-        "Cred",
-        "Compiler",
-        "Loader",
-        "Places",
-        "Seed",
-        "Telemetry",
-        "TelemetrySource",
-        "Ref",
-        "",
-        "Cores",
-        "Handover",
-    ]
-}
-
 /// Whether a declared grant names one a program manifest may request.
 fn known_grant(g: String) -> bool {
     let raw = string.as_bytes(g)
@@ -945,7 +915,7 @@ fn known_grant(g: String) -> bool {
     if end == 0 {
         return false
     }
-    list.contains(recipe_grant_names(), name)
+    option.is_some(source.recipe_grants.from_name(name))
         || list.contains(
             [
                 "ReadOnlyDir",
@@ -960,12 +930,11 @@ fn known_grant(g: String) -> bool {
 }
 
 fn recipe_right(g: RecipeGrant) -> Result[String, String] {
-    let names = recipe_grant_names()
-    if int.widen(g.kind) >= list.len(names) || string.is_empty(names[int.widen(g.kind)]) || g.has_archive || g.has_policy {
+    if g.has_archive || g.has_policy {
         return Error("unsupported recipe grant")
     }
-    let name = view names[int.widen(g.kind)]
-    if g.kind == 0 && list.len(g.values) == 1 {
+    let name = source.recipe_grants.name(g.kind)
+    if g.kind == launch_grant.Dir && list.len(g.values) == 1 {
         let path = view g.values[0]
         for (prefix, form) in [("\0ro:\0install:", "InstalledDir"), ("\0ro:", "ReadOnlyDir")] {
             if string.starts_with(path, prefix) {
@@ -977,7 +946,7 @@ fn recipe_right(g: RecipeGrant) -> Result[String, String] {
         return Ok("Dir(\(std.json.quote(path)))")
     }
     if list.is_empty(g.values) || list.len(g.values) == 1 && g.values[0] == name {
-        return Ok(clone(name))
+        return Ok(take name)
     }
     Error("unverified recipe grant parameters")
 }
@@ -1064,11 +1033,11 @@ pub fn check_recipe_core(
     let mut remaining = clone(expected_effective_grants)
     for rg in recipe.launch_grants {
         let mut needs: List[String] = []
-        if rg.kind == 1 {
+        if rg.kind == launch_grant.Net {
             for rule in rg.values {
                 list.push(mut needs, source.app_manifest.net_grant(rule))
             }
-        } else if rg.kind == 7 {
+        } else if rg.kind == launch_grant.Env {
             needs = env_rights(rg, expected_effective_grants)
         } else {
             list.push(mut needs, recipe_right(rg)?)
@@ -1093,7 +1062,7 @@ pub fn check_recipe_core(
                 )
             }
         }
-        if rg.kind == 12u8 || rg.kind == 13u8 {
+        if rg.kind == launch_grant.Foreign || rg.kind == launch_grant.Exec {
             return Error("App Exec and Foreign grants require verified policy and archive bindings")
         }
     }

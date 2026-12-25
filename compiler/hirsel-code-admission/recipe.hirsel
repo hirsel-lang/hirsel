@@ -30,23 +30,64 @@ pub type GroupMember {
     slots: List[Binding],
 }
 
-pub type Grant {
-    ordinal: u32,
-    kind: u8,
-    values: List[String],
-    archive: Option[ObjectRef],
-    policy: Option[Inline[u8, 32]],
+pub type ExecRequest {
+    path: String,
+    profiles: List[String],
+    policy: Inline[u8, 32],
+}
+
+pub type GrantSpec =
+    ForeignGrant(interface: String, archive: Option[ObjectRef])
+    | ExecGrant(Option[ExecRequest])
+    | LoaderGrant(pool: String)
+    | RefGrant(entry: Option[String])
+    | StandardGrant(kind: launch_grant.GrantKind, values: List[String])
+
+pub fn grant_kind(g: GrantSpec) -> launch_grant.GrantKind noalloc {
+    match g {
+        ForeignGrant(..) => launch_grant.Foreign,
+        ExecGrant(_) => launch_grant.Exec,
+        LoaderGrant(..) => launch_grant.Loader,
+        RefGrant(..) => launch_grant.Ref,
+        StandardGrant(kind, ..) => kind,
+    }
+}
+
+pub fn grant_wire_tag(g: GrantSpec) -> u8 noalloc {
+    source.recipe_grants.to_wire(grant_kind(g))
+}
+
+pub fn grant_kind_name(kind: launch_grant.GrantKind) -> String {
+    source.recipe_grants.name(kind)
+}
+
+pub fn grant_values(g: GrantSpec) -> List[String] {
+    match g {
+        ForeignGrant(interface, ..) => [clone(interface)],
+        ExecGrant(Some(req)) => {
+            let mut out: List[String] = list.with_capacity(list.len(req.profiles) + 1)
+            list.push(mut out, clone(req.path))
+            for profile in req.profiles {
+                list.push(mut out, clone(profile))
+            }
+            take out
+        },
+        ExecGrant(None) => list.new(),
+        LoaderGrant(pool) => [clone(pool)],
+        RefGrant(entry: Some(entry)) => [clone(entry)],
+        RefGrant(entry: None) => list.new(),
+        StandardGrant(values, ..) => clone(values),
+    }
 }
 
 pub type Launch {
-    backend: u8,
+    backend: source.recipe_grants.LaunchBackend,
     target: String,
     root_limit: u64,
     n_place: u64,
-    unit: bool,
-    exit_status: bool,
+    result: source.recipe_grants.EntryResult,
     accepts_place_links: bool,
-    grants: List[Grant],
+    grants: List[GrantSpec],
     sizing: Option[Bytes],
 }
 
@@ -319,51 +360,86 @@ fn exec_values(values: List[String]) -> bool {
     true
 }
 
-fn grants(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Grant], AdmissionError] {
+fn grants(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[GrantSpec], AdmissionError] {
     let n = vector(raw, mut at, d, 2)?
-    let mut out: List[Grant] = list.new()
+    let mut out: List[GrantSpec] = list.new()
+    let mut prev_ordinal = 0u32
+    let mut ordinals_contiguous = true
     for i in 0u64 .. n {
         let ordinal = index(raw, mut at)?
-        if i > 0 && out[i - 1].ordinal >= ordinal {
+        if i > 0 && prev_ordinal >= ordinal {
             return Error(Malformed("unordered grant ordinals"))
         }
-        let kind = byte(raw, mut at)?
-        if kind > 24 || kind == 22 {
+        if int.widen(ordinal) != i {
+            ordinals_contiguous = false
+        }
+        prev_ordinal = ordinal
+        let Some(kind) = source.recipe_grants.from_wire(byte(raw, mut at)?) else {
             return Error(Malformed("unknown grant kind tag"))
         }
         let args = strings(raw, mut at, mut d, 3)?
         let argc = list.len(args)
-        if kind == 16 && (argc != 1 || !grant_name(args[0], true)) {
-            return Error(Malformed("a Loader grant takes one pool name"))
-        }
-        if kind == 21 && argc > 0 && (argc != 1 || !grant_name(args[0], false)) {
-            return Error(Malformed("a Ref grant takes one entry name"))
-        }
-        if kind == 12 && (argc != 1 || args[0] == "") {
-            return Error(Malformed("a Foreign grant takes one interface"))
-        }
-        let archive = if kind == 12 && flag(raw, mut at)? {
-            Some(object_ref(raw, mut at)?)
-        } else {
-            None
-        }
-        let policy = if kind == 13 && argc > 0 {
-            if !exec_values(args) {
-                return Error(Malformed("invalid Exec launch request"))
-            }
-            Some(digest(raw, mut at)?)
-        } else {
-            None
+        let spec = match kind {
+            launch_grant.Loader => {
+                if argc != 1 || !grant_name(args[0], true) {
+                    return Error(Malformed("a Loader grant takes one pool name"))
+                }
+                LoaderGrant(pool: clone(args[0]))
+            },
+            launch_grant.Ref => {
+                if argc > 0 && (argc != 1 || !grant_name(args[0], false)) {
+                    return Error(Malformed("a Ref grant takes one entry name"))
+                }
+                let entry = if argc == 1 {
+                    Some(clone(args[0]))
+                } else {
+                    None
+                }
+                RefGrant(entry: take entry)
+            },
+            launch_grant.Foreign => {
+                if argc != 1 || args[0] == "" {
+                    return Error(Malformed("a Foreign grant takes one interface"))
+                }
+                let archive = if flag(raw, mut at)? {
+                    Some(object_ref(raw, mut at)?)
+                } else {
+                    None
+                }
+                ForeignGrant(interface: clone(args[0]), archive: take archive)
+            },
+            launch_grant.Exec => {
+                if argc > 0 {
+                    if !exec_values(args) {
+                        return Error(Malformed("invalid Exec launch request"))
+                    }
+                    let policy = digest(raw, mut at)?
+                    let mut profiles: List[String] = list.with_capacity(argc - 1)
+                    for j in 1u64 .. argc {
+                        list.push(mut profiles, clone(args[j]))
+                    }
+                    ExecGrant(Some(ExecRequest(
+                        path: clone(args[0]),
+                        profiles: take profiles,
+                        policy: policy,
+                    )))
+                } else {
+                    ExecGrant(None)
+                }
+            },
+            _ => StandardGrant(kind: kind, values: take args),
         }
         row(mut d, i, 112)?
-        list.push(mut out, Grant(ordinal: ordinal, kind: kind, values: take args, archive: take archive, policy: policy))
+        list.push(mut out, take spec)
+    }
+    if !ordinals_contiguous {
+        return Error(Binding("launch grant ordinals differ from entry parameters"))
     }
     Ok(take out)
 }
 
 fn launch(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Launch, AdmissionError] {
-    let backend = byte(raw, mut at)?
-    if backend > 1 {
+    let Some(backend) = source.recipe_grants.backend_from_wire(byte(raw, mut at)?) else {
         return Error(Malformed("unknown recipe backend tag"))
     }
     let target = text(raw, mut at, mut d)?
@@ -371,7 +447,7 @@ fn launch(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Launch, AdmissionErro
     let n_place: u64 = list.word_le(raw, span(raw, mut at, 8)?)
     let unit = flag(raw, mut at)?
     let status = flag(raw, mut at)?
-    if unit && status {
+    let Some(result) = source.recipe_grants.entry_result_from_wire(unit, status) else {
         return Error(Malformed("a unit entry cannot carry Exit status"))
     }
     let links = flag(raw, mut at)?
@@ -391,7 +467,7 @@ fn launch(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Launch, AdmissionErro
     }
     Ok(Launch(
         backend: backend, target: take target, root_limit: root_limit, n_place: n_place,
-        unit: unit, exit_status: status, accepts_place_links: links, grants: take assigned, sizing: take sizing,
+        result: result, accepts_place_links: links, grants: take assigned, sizing: take sizing,
     ))
 }
 
