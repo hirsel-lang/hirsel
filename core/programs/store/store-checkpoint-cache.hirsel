@@ -111,9 +111,9 @@ fn is_blob_frame(frame: format.TieredFrame) -> bool noalloc {
 pkg type CheckpointReadCache: shareable + send {
     store: store.StoreId,
     index: page_layout.CheckpointRoot,
-    head: page_layout.CheckpointHead,
-    packs_raw: Map[u64, Arc[Bytes]],
-    nodes: Map[(u64, u64), Arc[CheckpointCacheNode]],
+    // Immutable checkpoint head, raw packs and index nodes shared across
+    // frame-only publishes so unchanged metadata is never copied.
+    meta: Arc[CheckpointCache],
     // The decoded Collection pages and BLOBs by pack and offset, in the form a
     // call's pins hold, so an attempt reads this map in place.
     decoded: Map[(u64, u64), Arc[format.TieredFrame]],
@@ -128,12 +128,16 @@ pkg type CheckpointReadCache: shareable + send {
 pkg fn empty_checkpoint_read_cache() -> CheckpointReadCache {
     let zero_extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
     let absent = page_layout.CheckpointRoot(pack: 0, node: zero_extent)
-    CheckpointReadCache(
-        store: store.StoreId(hi: 0, lo: 0),
-        index: absent,
+    let meta = arc
+        .new(CheckpointCache(
         head: page_layout.CheckpointHead(packs: absent, files: absent),
         packs_raw: map.new(),
         nodes: map.new(),
+    ))
+    CheckpointReadCache(
+        store: store.StoreId(hi: 0, lo: 0),
+        index: absent,
+        meta: take meta,
         decoded: map.new(),
         cached_bytes: 0,
         scan_bytes: 0,
@@ -246,12 +250,12 @@ pkg fn seed_checkpoint_read_cache(
             total_bytes += charge
         }
     }
+    let meta = arc
+        .new(CheckpointCache(head: initial.head, packs_raw: take packs_raw, nodes: take nodes))
     CheckpointReadCache(
         store,
         index,
-        head: initial.head,
-        packs_raw: take packs_raw,
-        nodes: take nodes,
+        meta: take meta,
         decoded: map.new(),
         cached_bytes: int.narrow(total_bytes),
         scan_bytes: 0,
@@ -286,7 +290,7 @@ fn checkpoint_read_cache_admits_any(
     }
     for (seq, raw) in new_packs {
         match checkpoint_read_cache_bytes_admission(
-            held.packs_raw,
+            held.meta.packs_raw,
             seq,
             raw,
             CACHED_PACK_MAX_BYTES,
@@ -299,7 +303,7 @@ fn checkpoint_read_cache_admits_any(
         }
     }
     for (key, node) in new_nodes {
-        match checkpoint_read_cache_node_admission(held.nodes, key, node.raw, cached, limit) {
+        match checkpoint_read_cache_node_admission(held.meta.nodes, key, node.raw, cached, limit) {
             Admit(_) => return true,
             Skip => continue,
             Stop => break,
@@ -350,24 +354,36 @@ pkg fn publish_checkpoint_read_cache(
     if matched && !checkpoint_read_cache_admits_any(held, limit, new_packs, new_nodes, new_frames) {
         return ()
     }
-    let mut merged = if matched {
-        let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
+    let before: u64 = if matched {
+        int.widen(held.cached_bytes)
+    } else {
+        0
+    }
+    let mut cached = before
+    let mut changed = !matched
+    let share_meta = matched && map.len(new_packs) == 0 && map.len(new_nodes) == 0
+    let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
+    let mut nodes: Map[(u64, u64), Arc[CheckpointCacheNode]] = map.new()
+    if matched && !share_meta {
         if let Error(
             _,
-        ) = map.try_reserve(mut packs_raw, map.len(held.packs_raw) + map.len(new_packs)) {
+        ) = map.try_reserve(mut packs_raw, map.len(held.meta.packs_raw) + map.len(new_packs)) {
             return ()
         }
-        for (seq, raw) in held.packs_raw {
+        for (seq, raw) in held.meta.packs_raw {
             map.insert(mut packs_raw, seq, arc.share(raw))
         }
-        let mut nodes: Map[(u64, u64), Arc[CheckpointCacheNode]] = map.new()
-        if let Error(_) = map.try_reserve(mut nodes, map.len(held.nodes) + map.len(new_nodes)) {
+        if let Error(
+            _,
+        ) = map.try_reserve(mut nodes, map.len(held.meta.nodes) + map.len(new_nodes)) {
             return ()
         }
-        for (key, node) in held.nodes {
+        for (key, node) in held.meta.nodes {
             map.insert(mut nodes, key, arc.share(node))
         }
-        let mut decoded: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+    }
+    let mut decoded: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+    if matched {
         if let Error(
             _,
         ) = map.try_reserve(mut decoded, map.len(held.decoded) + map.len(new_frames)) {
@@ -376,68 +392,44 @@ pkg fn publish_checkpoint_read_cache(
         for (key, frame) in held.decoded {
             map.insert(mut decoded, key, arc.share(frame))
         }
-        CheckpointReadCache(
-            store,
-            index,
-            head: held.head,
-            packs_raw: take packs_raw,
-            nodes: take nodes,
-            decoded: take decoded,
-            cached_bytes: held.cached_bytes,
-            scan_bytes: held.scan_bytes,
-            retired: false,
-        )
-    } else {
-        CheckpointReadCache(
-            store,
-            index,
-            head,
-            packs_raw: map.new(),
-            nodes: map.new(),
-            decoded: map.new(),
-            cached_bytes: 0,
-            scan_bytes: 0,
-            retired: false,
-        )
     }
-    let before: u64 = int.widen(merged.cached_bytes)
-    let mut cached = before
-    let mut changed = !matched
-    for (seq, pack_raw) in new_packs {
-        let charge = match checkpoint_read_cache_bytes_admission(
-            merged.packs_raw,
-            seq,
-            pack_raw,
-            CACHED_PACK_MAX_BYTES,
-            cached,
-            limit,
-        ) {
-            Admit(charge) => charge,
-            Skip => continue,
-            Stop => break,
+    if !share_meta {
+        for (seq, pack_raw) in new_packs {
+            let charge = match checkpoint_read_cache_bytes_admission(
+                packs_raw,
+                seq,
+                pack_raw,
+                CACHED_PACK_MAX_BYTES,
+                cached,
+                limit,
+            ) {
+                Admit(charge) => charge,
+                Skip => continue,
+                Stop => break,
+            }
+            if let Ok(()) = map.try_reserve(mut packs_raw, 1) {
+                map.insert(mut packs_raw, seq, arc.share(pack_raw))
+                cached += charge
+                changed = true
+            }
         }
-        if let Ok(()) = map.try_reserve(mut merged.packs_raw, 1) {
-            map.insert(mut merged.packs_raw, seq, arc.share(pack_raw))
-            cached += charge
-            changed = true
-        }
-    }
-    for (key, node) in new_nodes {
-        let charge = match checkpoint_read_cache_node_admission(
-            merged.nodes,
-            key,
-            node.raw,
-            cached,
-            limit,
-        ) {
-            Admit(charge) => charge,
-            Skip => continue,
-            Stop => break,
-        }
-        if let Ok(()) = map.try_reserve(mut merged.nodes, 1) {
-            map.insert(mut merged.nodes, key, arc.share(node))
-            cached += charge
-            changed = true
+        for (key, node) in new_nodes {
+            let charge = match checkpoint_read_cache_node_admission(
+                nodes,
+                key,
+                node.raw,
+                cached,
+                limit,
+            ) {
+                Admit(charge) => charge,
+                Skip => continue,
+                Stop => break,
+            }
+            if let Ok(()) = map.try_reserve(mut nodes, 1) {
+                map.insert(mut nodes, key, arc.share(node))
+                cached += charge
+                changed = true
+            }
         }
     }
     for blobs in [false, true] {
@@ -446,7 +438,7 @@ pkg fn publish_checkpoint_read_cache(
                 continue
             }
             let charge = match checkpoint_read_cache_frame_admission(
-                merged.decoded,
+                decoded,
                 key,
                 frame,
                 cached,
@@ -456,18 +448,48 @@ pkg fn publish_checkpoint_read_cache(
                 Skip => continue,
                 Stop => break,
             }
-            if let Ok(()) = map.try_reserve(mut merged.decoded, 1) {
-                map.insert(mut merged.decoded, key, arc.share(frame))
+            if let Ok(()) = map.try_reserve(mut decoded, 1) {
+                map.insert(mut decoded, key, arc.share(frame))
                 cached += charge
                 changed = true
             }
         }
     }
-    merged.cached_bytes = int.narrow(cached)
-    if scan {
-        merged.scan_bytes += int.narrow(cached - before)
+    if !changed {
+        return ()
     }
-    if changed {
-        latest.publish(slot, arc.new(take merged))
+    let scan_bytes: u32 = if matched {
+        if scan {
+            held.scan_bytes + int.narrow(cached - before)
+        } else {
+            held.scan_bytes
+        }
+    } else if scan {
+        int.narrow(cached)
+    } else {
+        0
     }
+    let meta = if share_meta {
+        arc.share(held.meta)
+    } else {
+        let meta_head = if matched {
+            held.meta.head
+        } else {
+            head
+        }
+        arc.new(CheckpointCache(head: meta_head, packs_raw: take packs_raw, nodes: take nodes))
+    }
+    latest.publish(
+        slot,
+        arc
+            .new(CheckpointReadCache(
+            store,
+            index,
+            meta: take meta,
+            decoded: take decoded,
+            cached_bytes: int.narrow(cached),
+            scan_bytes,
+            retired: false,
+        )),
+    )
 }

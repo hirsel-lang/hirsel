@@ -1410,22 +1410,45 @@ fn cache_law_slot(held: u64, room: u64) -> Latest[pages.CheckpointReadCache] {
     cache_law_scanned_slot(held, room, 0)
 }
 
-// As `cache_law_slot`, with `scanned` of the held bytes admitted by scans.
-fn cache_law_scanned_slot(held: u64, room: u64, scanned: u64) -> Latest[pages.CheckpointReadCache] {
+// `meta_held` 64-byte packs and nodes and `decoded_held` pages and BLOBs,
+// charged so `room` bytes remain, with `scanned` bytes admitted by scans.
+fn cache_law_split_slot(
+    meta_held: u64,
+    decoded_held: u64,
+    room: u64,
+    scanned: u64,
+) -> Latest[pages.CheckpointReadCache] {
     let mut cache = pages.empty_checkpoint_read_cache()
     cache.store = cache_law_store()
     cache.index = cache_law_root(1)
     let raw = arc.new(cache_law_bytes(64, 1))
-    for i in 0 .. held {
+    let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
+    let mut nodes: Map[(u64, u64), Arc[pages.CheckpointCacheNode]] = map.new()
+    for i in 0 .. meta_held {
         let k = CACHE_LAW_HELD_KEY + i
-        map.insert(mut cache.packs_raw, k, arc.share(raw))
-        map.insert(mut cache.nodes, (CACHE_LAW_INDEX, k), cache_law_node(64))
+        map.insert(mut packs_raw, k, arc.share(raw))
+        map.insert(mut nodes, (CACHE_LAW_INDEX, k), cache_law_node(64))
+    }
+    cache
+        .meta = arc
+        .new(pages.CheckpointCache(
+        head: cache.meta.head,
+        packs_raw: take packs_raw,
+        nodes: take nodes,
+    ))
+    for i in 0 .. decoded_held {
+        let k = CACHE_LAW_HELD_KEY + i
         cache_law_decode(mut cache.decoded, 1, k, TieredImage(page_layout.empty(0, k, Collection)))
         cache_law_decode(mut cache.decoded, 2, k, TieredValue(arc.share(raw)))
     }
     cache.cached_bytes = int.narrow(pages.CHECKPOINT_READ_CACHE_MAX_BYTES - room)
     cache.scan_bytes = int.narrow(scanned)
     latest.new(arc.new(take cache))
+}
+
+// As `cache_law_slot`, with `scanned` of the held bytes admitted by scans.
+fn cache_law_scanned_slot(held: u64, room: u64, scanned: u64) -> Latest[pages.CheckpointReadCache] {
+    cache_law_split_slot(held, held, room, scanned)
 }
 
 fn cache_law_publish(slot: Latest[pages.CheckpointReadCache], root: u64, batch: CacheLawBatch) {
@@ -1491,20 +1514,23 @@ fn cache_law_under[V](m: Map[(u64, u64), V], pack: u64) -> Map[u64, ()] {
     take out
 }
 
-fn cache_law_view(slot: Latest[pages.CheckpointReadCache]) -> CacheLawView {
-    let c = latest.read(slot)
+fn cache_law_view_of(c: pages.CheckpointReadCache) -> CacheLawView {
     CacheLawView(
         cached: int.widen(c.cached_bytes),
         root: c.index.pack,
-        held: cache_law_held_count(c.packs_raw)
-            + cache_law_held_count(cache_law_under(c.nodes, CACHE_LAW_INDEX))
+        held: cache_law_held_count(c.meta.packs_raw)
+            + cache_law_held_count(cache_law_under(c.meta.nodes, CACHE_LAW_INDEX))
             + cache_law_held_count(cache_law_under(c.decoded, 1))
             + cache_law_held_count(cache_law_under(c.decoded, 2)),
-        packs: cache_law_fresh(c.packs_raw),
-        nodes: cache_law_fresh(cache_law_under(c.nodes, CACHE_LAW_INDEX)),
+        packs: cache_law_fresh(c.meta.packs_raw),
+        nodes: cache_law_fresh(cache_law_under(c.meta.nodes, CACHE_LAW_INDEX)),
         pages: cache_law_fresh(cache_law_under(c.decoded, 1)),
         blobs: cache_law_fresh(cache_law_under(c.decoded, 2)),
     )
+}
+
+fn cache_law_view(slot: Latest[pages.CheckpointReadCache]) -> CacheLawView {
+    cache_law_view_of(latest.read(slot))
 }
 
 fn cache_law_keys(a: u64) -> List[u64] {
@@ -1543,10 +1569,11 @@ const CACHE_LAW_MANY: u64 = 256
 
 const CACHE_LAW_STEPS: u64 = 1000000000
 
-// Steps one publish of `batch` takes on a fresh matching slot holding `held`
-// entries per map. Building the batch costs the same for every `held`.
-fn cache_law_steps(held: u64, room: u64, batch: CacheLawBatch) -> u64 {
-    let slot = cache_law_slot(held, room)
+// Steps one publish of `batch` takes on a fresh matching slot holding
+// `meta_held` packs/nodes and `decoded_held` pages/BLOBs. Building the batch
+// costs the same for every count.
+fn cache_law_meta_steps(meta_held: u64, decoded_held: u64, room: u64, batch: CacheLawBatch) -> u64 {
+    let slot = cache_law_split_slot(meta_held, decoded_held, room, 0)
     let publish: scoped[view] fn() -> () = scoped fn() -> () {
         cache_law_publish(slot, 1, batch)
     }
@@ -1554,6 +1581,12 @@ fn cache_law_steps(held: u64, room: u64, batch: CacheLawBatch) -> u64 {
         fail("checkpoint read cache: measured publish did not finish")
     }
     CACHE_LAW_STEPS - left
+}
+
+// Steps one publish of `batch` takes on a fresh matching slot holding `held`
+// entries per map. Building the batch costs the same for every `held`.
+fn cache_law_steps(held: u64, room: u64, batch: CacheLawBatch) -> u64 {
+    cache_law_meta_steps(held, held, room, batch)
 }
 
 // A batch the matching cache refuses copies no held map, so its publish costs
@@ -1568,13 +1601,15 @@ fn cache_law_flat(name: String, room: u64, batch: CacheLawBatch) {
     }
 }
 
-// Retained contents per case, and flat cost for refused batches. Expected
-// sets follow the cache rules by hand: packs and BLOBs skip what
-// they cannot take, nodes and pages stop their class, held keys are skipped,
-// only an unbound slot takes a checkpoint it does not hold, and scans stop
-// at their share of the allowance. A refused batch on a matching cache
-// costs the same over few or many held entries; an admitted one copies every
-// held entry, at least one step each.
+// Retained contents per case, flat cost for refused batches, and flat metadata
+// cost for frame-only publishes. Expected sets follow the cache rules by hand:
+// packs and BLOBs skip what they cannot take, nodes and pages stop their class,
+// held keys are skipped, only an unbound slot takes a checkpoint it does not
+// hold, and scans stop at their share of the allowance. A refused batch on a
+// matching cache costs the same over few or many held entries; an admitted
+// frame-only publish shares unchanged metadata so its steps stay flat as
+// metadata alone grows while still copying decoded entries and leaving prior
+// snapshots unchanged; a mixed publish with incoming metadata copies metadata.
 @test
 fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[(), Error] {
     let max = pages.CHECKPOINT_READ_CACHE_MAX_BYTES
@@ -1620,8 +1655,11 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     )
     cache_law_flat("duplicates", 65536, b)
 
-    // Exact fit fills the allowance.
+    // Exact fit fills the allowance. A frame-only publish shares unchanged
+    // metadata via Arc, so steps stay flat as metadata alone grows (with fixed
+    // decoded set) and the previous snapshot remains untouched.
     let slot = cache_law_slot(held, 8192)
+    let before_exact = latest.read(slot)
     let mut b = cache_law_batch()
     list.push(mut b.blobs, (1, 8192))
     cache_law_publish(slot, 1, b)
@@ -1636,11 +1674,28 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         cache_law_keys(1),
     )
-    let few = cache_law_steps(CACHE_LAW_FEW, 8192, b)
-    let many = cache_law_steps(CACHE_LAW_MANY, 8192, b)
-    if many < few + 4 * (CACHE_LAW_MANY - CACHE_LAW_FEW) {
+    cache_law_expect(
+        "exact fit prior snapshot",
+        cache_law_view_of(before_exact),
+        max - 8192,
+        1,
+        all_held,
+        list.new(),
+        list.new(),
+        list.new(),
+        list.new(),
+    )
+    let few = cache_law_meta_steps(CACHE_LAW_FEW, CACHE_LAW_FEW, 8192, b)
+    let many_meta = cache_law_meta_steps(CACHE_LAW_MANY, CACHE_LAW_FEW, 8192, b)
+    if many_meta != few {
         fail(
-            "checkpoint read cache: admitted publish took \(few) steps over \(CACHE_LAW_FEW) held entries and \(many) over \(CACHE_LAW_MANY), too few to have copied them",
+            "checkpoint read cache: frame-only publish took \(few) steps over \(CACHE_LAW_FEW) metadata entries and \(many_meta) over \(CACHE_LAW_MANY), expected flat steps",
+        )
+    }
+    let many_decoded = cache_law_meta_steps(CACHE_LAW_FEW, CACHE_LAW_MANY, 8192, b)
+    if many_decoded < few + 2 * (CACHE_LAW_MANY - CACHE_LAW_FEW) {
+        fail(
+            "checkpoint read cache: frame-only publish took \(few) steps over \(CACHE_LAW_FEW) decoded entries and \(many_decoded) over \(CACHE_LAW_MANY), too few to have copied decoded",
         )
     }
 
@@ -1648,6 +1703,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     // small node behind it stays out, the large BLOB is skipped and the
     // small one behind it fits.
     let slot = cache_law_slot(held, 9216)
+    let before_mixed = latest.read(slot)
     let mut b = cache_law_batch()
     list.push(mut b.packs, (1, 8192))
     list.push(mut b.nodes, (1, 4096))
@@ -1666,6 +1722,24 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
         cache_law_keys(2),
     )
+    cache_law_expect(
+        "mixed prior snapshot",
+        cache_law_view_of(before_mixed),
+        max - 9216,
+        1,
+        all_held,
+        list.new(),
+        list.new(),
+        list.new(),
+        list.new(),
+    )
+    let mixed_few = cache_law_meta_steps(CACHE_LAW_FEW, CACHE_LAW_FEW, 9216, b)
+    let mixed_many = cache_law_meta_steps(CACHE_LAW_MANY, CACHE_LAW_FEW, 9216, b)
+    if mixed_many < mixed_few + 2 * (CACHE_LAW_MANY - CACHE_LAW_FEW) {
+        fail(
+            "checkpoint read cache: mixed publish took \(mixed_few) steps over \(CACHE_LAW_FEW) metadata entries and \(mixed_many) over \(CACHE_LAW_MANY), too few to have copied metadata",
+        )
+    }
 
     // Only a late candidate fits: a stopped node class and a skipped BLOB
     // come first, and the second BLOB is still admitted.
