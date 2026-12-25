@@ -1552,15 +1552,19 @@
     syscall
     add rsp, 24
     mov r12, rax
+    test rax, rax
+    js .Lpoint_resident
     mov rdi, rax
     lea rsi, [rbx + POINT_RESIDENT + 8]
     mov edx, 64
     xor eax, eax
     syscall
-    mov [rbx + POINT_RESIDENT], rax
     mov rdi, r12
+    mov r12, rax
     mov eax, 3
     syscall
+.Lpoint_resident:
+    mov [rbx + POINT_RESIDENT], r12
     mov rcx, [rbx + POINT_CACHES]
     shl rcx, 6
     lea r12, [rcx + POINT_ROWS + 8]

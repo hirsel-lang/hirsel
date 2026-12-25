@@ -1,12 +1,19 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "hirsel_rt.h"
@@ -398,7 +405,57 @@ static void secret_tape(const char *path) {
     assert(!unlink(path) && !unlink("proof.key"));
 }
 
+/* The compiler's `memory_point` without a free descriptor for /proc/self/statm. A system call on
+ * the refused open's errno kills the child, and the point must say that the read failed. */
+__asm__(".section .text.memory_point,\"ax\"\nmemory_point:\n"
+        ".include \"../compiler/hirsel-compiler/native_heap.s\"\n.att_syntax\n.text\n");
+
+static void unread_resident(void) {
+    word *state = mmap((void *)0x3ff000,4096,3,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+    word *page = mmap(NULL,4096,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(state == (void *)0x3ff000 && page != MAP_FAILED);
+    const int out = memfd_create("points",MFD_CLOEXEC);
+    assert(out >= 0);
+    page[256] = out;
+    state[2272/8] = (word)page;
+    state[2312/8] = 1;
+    __asm__("movq %%fs:0, %0" : "=r"(state[2320/8]));
+    struct sock_filter rows[] = {
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_read,1,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_close,0,2),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args)),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,0x80000000,1,0),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_KILL_PROCESS),
+    };
+    const struct sock_fprog filter = {sizeof rows/sizeof *rows,rows};
+    for (int full=0; full<2; ++full) {
+        const pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            const struct rlimit none = {0,0};
+            if ((full && setrlimit(RLIMIT_NOFILE,&none)) || prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)
+                || prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter)) _exit(1);
+            const word words[3] = {(word)"point",5,1}, *given = words;
+            __asm__ volatile("subq $128,%%rsp\n\tcall memory_point\n\taddq $128,%%rsp" : "+D"(given) : :
+                             "rax","rbx","rcx","rdx","rsi","r8","r9","r10","r11","r12","r13","r14",
+                             "r15","xmm0","cc","memory");
+            _exit(0);
+        }
+        int status;
+        word row[36] = {0};
+        assert(waitpid(child,&status,0) == child && status == 0);
+        assert(pread(out,row,sizeof row,full*sizeof row) == sizeof row);
+        const int64_t got = (int64_t)row[26];
+        assert(full ? got == -EMFILE : got > 0 && got <= 64);
+    }
+    assert(!close(out) && !munmap(page,4096) && !munmap(state,4096));
+}
+
 void core_checks(void) {
+    unread_resident();
+    puts("memory point without a descriptor passed");
     assert(hirsel_core_prof_runtime == 1 && hirsel_core_sim_world_runtime == 1 && hirsel_core_isa_level >= 2);
     assert(hirsel_embed_net_ops[1] && hirsel_embed_secret_ops[2] && hirsel_embed_exec_ops[0]);
     word id = hirsel_core_dest_id();
