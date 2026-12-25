@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "store_crash.h"
 
@@ -14,6 +15,20 @@ static uint64_t issue(uint8_t op, uint8_t mode, uint64_t id, const char *path, s
         (const uint8_t *)path, strlen(path), buf, len, sizeof buf);
     assert(!r.error.tag && !r.status && r.written == len);
     return r.value;
+}
+
+// Each of the three fields is required and holds a number.
+static void incomplete_metadata(void) {
+    static const char *const kept[] = {
+        "floor=17\nevents=91\n", "acked=1\nevents=91\n", "acked=1\nfloor=17\n",
+        "acked=1\nfloor=17\nevents=9x\n",
+    };
+    assert(!mkdir("partial", 0700) && !mkdir("partial/fs", 0700));
+    for (size_t i = 0; i < sizeof kept / sizeof *kept; ++i) {
+        FILE *f = fopen("partial/meta.txt", "w");
+        assert(f && fputs(kept[i], f) >= 0 && !fclose(f));
+        assert(!hirsel_core_store_crash_load_snapshot(state, "partial", 7));
+    }
 }
 
 int main(void) {
@@ -39,6 +54,7 @@ int main(void) {
     assert(!unsetenv("HIRSEL_W2_DUMP_DIR"));
     state = hirsel_core_store_crash_new(UINT64_MAX);
     assert(!hirsel_core_store_crash_load_snapshot(state, "bad", 3));
+    incomplete_metadata();
     assert(hirsel_core_store_crash_load_snapshot(state, "good", 4));
     hirsel_core_snapshot_phase(state, 2);
     assert(hirsel_core_store_crash_acked(state) && hirsel_core_store_crash_floor(state) == 17 && hirsel_core_store_crash_events(state) == 91);
@@ -46,5 +62,5 @@ int main(void) {
     assert(issue(1, 0, id, "", 0) == 5 && !memcmp(buf, "saved", 5));
     issue(3, 0, id, "", 0);
     hirsel_core_store_crash_free(state);
-    puts("Store ABI: cut before sync restored old bytes, refused symlink, recovered nested snapshot");
+    puts("Store ABI: cut before sync restored old bytes, refused symlink and incomplete metadata, recovered nested snapshot");
 }

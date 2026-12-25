@@ -19,7 +19,8 @@ job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
 ```
 
 * `serve` runs as root in the launcher's delegated cgroup. Its working directory is the
-  root-owned 0700 directory that holds the attempt records. Only CONTROL_UID may connect.
+  root-owned 0700 directory that holds the attempt records. Only CONTROL_UID may connect. Others are
+  disconnected without a process. 256 connections are served at once, and later ones wait.
   Before it listens, `serve` creates the job delegation root under its own unit's cgroup and
   exits 78 if it cannot. The name is `hirsel-` and the SHA-256 of the working directory's
   absolute path, without a newline. That directory and each job's group are root-owned with
@@ -31,7 +32,8 @@ job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
 * `request` is what the Compute worker runs, as CONTROL_UID. SOCKET must be absolute. It
   writes byte 1 once the launcher holds the shared lease, reads a u64 length and the
   request from standard input, then writes the broker's last packet. Closing it cancels the
-  attempt. It exits 0 with an answer, 75 without one and 78 for bad arguments.
+  attempt. It exits 0 with an answer, 75 without one, also when the broker cannot start
+  a process for it, and 78 for bad arguments.
 * `publish` runs as that role's publisher account and starts PUBLISHER once per result. The
   test role then writes the checked result to `OUTBOX/ID` for the Compute worker. A build
   has no outbox because its result is the signed Depot record.
@@ -96,8 +98,9 @@ cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_launcher "$out/launcher
 cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_broker "$out/broker.o" -o "$out/job-broker"
 ```
 
-The `host` mode of the [native driver](../hirsel-native-tests/README.md) runs the holder laws
-each night. They need no privilege. The second run is in another PID namespace, so the
+The `host` mode of the [native driver](../hirsel-native-tests/README.md) runs these laws
+each night. They cover the lease holders, who may connect, the connection limit and the
+wait for a publisher. They need no privilege. The second run is in another PID namespace, so the
 host must let users create one. A container has its own and serves as well.
 
 ```bash
