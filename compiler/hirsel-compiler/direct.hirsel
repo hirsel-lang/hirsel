@@ -830,6 +830,7 @@ fn import_out(b: ir.Body) -> u64 {
 type Builder {
     edge_mb: List[u64],
     fail_mb: List[u64],
+    ovf_mb: List[u64],
     searches: Searches,
     // The machine block of the first part of `searches`.
     search_mb: u64,
@@ -1088,7 +1089,7 @@ fn inst_ops(
                     }
                     ir.push(mut ops, machine.Arith(op: kind, dst: dst, src: src))
                 }
-                ir.Div | ir.Rem => divide(mut ops, ty, f, k, stub, op == ir.Rem)?,
+                ir.Div | ir.Rem => divide(mut ops, ty, f, k, stub, bl.ovf_mb[k], op == ir.Rem)?,
                 ir.Add | ir.Sub | ir.Mul => {
                     let kind = if op == ir.Add {
                         machine.Add
@@ -1709,27 +1710,64 @@ fn divide(
     f: Option[ir.BlockId],
     k: u64,
     stub: u64,
+    ovf: u64,
     rem: bool,
 ) -> Result[(), SelectError] {
+    let narrow = width_of(ty) <= 32
     if f == None {
         if signed(ty) {
-            ir.push(mut ops, machine.Wide(op: machine.SDiv))
-        } else {
-            ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
-            ir.push(mut ops, machine.Wide(op: machine.UDiv))
-        }
-        if rem {
             ir.push(
                 mut ops,
-                machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
+                machine.Wide(
+                    op: if narrow {
+                        machine.SDiv32
+                    } else {
+                        machine.SDiv
+                    },
+                ),
             )
+            if narrow {
+                ir.push(
+                    mut ops,
+                    machine.Extend(
+                        dst: machine.RAX,
+                        src: if rem {
+                            machine.RDX
+                        } else {
+                            machine.RAX
+                        },
+                        width: 4,
+                        signed: true,
+                    ),
+                )
+            } else if rem {
+                ir.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
+                )
+            }
+        } else {
+            ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+            ir.push(
+                mut ops,
+                machine.Wide(
+                    op: if narrow {
+                        machine.UDiv32
+                    } else {
+                        machine.UDiv
+                    },
+                ),
+            )
+            if rem {
+                ir.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
+                )
+            }
         }
         return Ok(())
     }
     if signed(ty) {
-        if !rem {
-            ir.push(mut ops, machine.Status(code: DIVISION))
-        }
         ir.push(mut ops, machine.Test(machine.R10))
         ir.push(mut ops, machine.Branch(cond: machine.Equal, to: stub))
         ir.push(mut ops, machine.Imm(dst: machine.R11, bits: 18446744073709551615))
@@ -1739,22 +1777,35 @@ fn divide(
         ir.push(mut ops, machine.Select(cond: machine.NonZero, dst: machine.R11, src: machine.RDX))
         ir.push(mut ops, machine.Wide(op: machine.SDiv))
         if rem {
-            ir.push(
-                mut ops,
-                machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
-            )
+            if narrow {
+                ir.push(
+                    mut ops,
+                    machine.Extend(dst: machine.RAX, src: machine.RDX, width: 4, signed: true),
+                )
+            } else {
+                ir.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
+                )
+            }
             return Ok(())
         }
-        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: machine.Reg(machine.R11)))
-        ir.push(mut ops, machine.Status(code: OVERFLOW))
-        checked(mut ops, machine.Mul, ty, f, k, stub, machine.RAX, machine.R10)?
-        ir.push(mut ops, machine.Status(code: 0))
+        checked(mut ops, machine.Mul, ty, f, k, ovf, machine.RAX, machine.R11)?
         return Ok(())
     }
     ir.push(mut ops, machine.Test(machine.R10))
     ir.push(mut ops, machine.Branch(cond: machine.Equal, to: stub))
     ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
-    ir.push(mut ops, machine.Wide(op: machine.UDiv))
+    ir.push(
+        mut ops,
+        machine.Wide(
+            op: if narrow {
+                machine.UDiv32
+            } else {
+                machine.UDiv
+            },
+        ),
+    )
     if rem {
         ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)))
     }
@@ -2041,6 +2092,7 @@ fn plan_noted(
     let mut clear = !internal && !contained
     let mut exits = !internal && !contained
     let mut fail_mb: List[u64] = list.with_capacity(list.len(b.insts))
+    let mut ovf_mb: List[u64] = list.with_capacity(list.len(b.insts))
     for k in 0u64 .. list.len(b.insts) {
         if has_stub(b, k) {
             if ir.fail_of(b, b.insts[k]) == None {
@@ -2055,6 +2107,14 @@ fn plan_noted(
             ir.push(mut fail_mb, 0)
         }
     }
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Binary(op: ir.Div, ty: ty, fail: Some(_), ..) = b.insts[k] && signed(ty) {
+            ir.push(mut ovf_mb, next)
+            next += 1
+        } else {
+            ir.push(mut ovf_mb, 0)
+        }
+    }
     let consts = body_consts(b)
     let nonzero = nonzero_bit_counts(b, consts)
     let found = searches(b, edge_mb)
@@ -2063,6 +2123,7 @@ fn plan_noted(
     let bl = Builder(
         edge_mb: take edge_mb,
         fail_mb: take fail_mb,
+        ovf_mb: take ovf_mb,
         searches: take found,
         search_mb: search_mb,
         exit: next,
@@ -2171,10 +2232,7 @@ fn plan_noted(
         }
         let mut ops: List[machine.Op] = ir.empty_list()
         match b.insts[k] {
-            ir.Binary(op: ir.Div, ty: t, ..) => if !signed(t) {
-                ir.push(mut ops, machine.Status(code: DIVISION))
-            },
-            ir.Binary(op: ir.Rem, ..) => ir.push(mut ops, machine.Status(code: DIVISION)),
+            ir.Binary(op: ir.Div | ir.Rem, ..) => ir.push(mut ops, machine.Status(code: DIVISION)),
             ir.Binary(..) => ir.push(mut ops, machine.Status(code: OVERFLOW)),
             _ if machine.inline_narrow(b, k) => ir.push(mut ops, machine.Status(code: OVERFLOW)),
             ir.Tick(..) => ir.push(
@@ -2197,6 +2255,19 @@ fn plan_noted(
                 machine.Move(dst: machine.Slot(h.status), src: machine.Reg(machine.RDX)),
             ),
         }
+        get_words(h, h.loads.stubs, k, mut ops)
+        if k < list.len(b.origins) && b.origins[k].site != 0 {
+            ir.push(mut ops, failure_site(b, b.origins[k].site))
+        }
+        ir.push(mut ops, machine.Jump(to: fail_target(bl, ir.fail_of(b, b.insts[k]))))
+        ir.push(mut blocks, machine.MBlock(kind: machine.Fail(inst: k), ops: take ops))
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if bl.ovf_mb[k] == 0 {
+            continue
+        }
+        let mut ops: List[machine.Op] = ir.empty_list()
+        ir.push(mut ops, machine.Status(code: OVERFLOW))
         get_words(h, h.loads.stubs, k, mut ops)
         if k < list.len(b.origins) && b.origins[k].site != 0 {
             ir.push(mut ops, failure_site(b, b.origins[k].site))

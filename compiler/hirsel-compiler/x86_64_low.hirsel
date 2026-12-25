@@ -714,3 +714,581 @@ fn elide_narrow_store_extend(mut p: machine.Plan, mut ins: List[u64], mut scratc
     }
     scratch.tail.block = int.U64_MAX
 }
+
+fn adjust32(mut a: Asm, r: u8, group: u8, n: i32) -> Result[(), EncodeFault] {
+    start(mut a)
+    if r >= 8 {
+        byte(mut a, rex(false, 0, r))?
+    }
+    byte(
+        mut a,
+        if short_imm(n) {
+            0x83
+        } else {
+            0x81
+        },
+    )?
+    byte(mut a, modrm(3, group, r))?
+    immediate(mut a, n)
+}
+
+type Checked32Form =
+    Op32
+    | MulImm32(src: u8, imm: i32)
+    | SumReg32(a: u8, b: u8)
+    | SumImm32(a: u8, imm: i32)
+
+type Checked32 {
+    end: u64,
+    dst: u8,
+    signed: bool,
+    to: u64,
+    form: Checked32Form,
+}
+
+fn checked32(ops: List[machine.Op], j: u64) -> Option[Checked32] {
+    let mut at = j + 1
+    let mut d = 0u8
+    let mut form = Op32
+    let mut allow_unsigned = false
+    match ops[j] {
+        machine.Arith(op: ao, dst: dst, ..)
+            | machine.ArithSlot(
+                op: ao,
+                dst: dst,
+                ..,
+            ) if ao == machine.Add || ao == machine.Sub || ao == machine.Mul => {
+            d = dst
+            allow_unsigned = ao == machine.Add || ao == machine.Sub
+        }
+        machine.ArithImm(
+            op: ao,
+            dst: dst,
+            imm: imm,
+        ) if ao == machine.Add || ao == machine.Sub || ao == machine.Mul => {
+            d = dst
+            allow_unsigned = (ao == machine.Add || ao == machine.Sub) && imm >= 0
+        }
+        machine.Move(dst: machine.Reg(dst), src: machine.Reg(src)) if dst < 16 && src < 16 => {
+            let k = next_op(ops, mut at)?
+            let machine.ArithImm(op: machine.Mul, dst: r, imm: imm) = ops[k] else {
+                return None
+            }
+            if r != dst {
+                return None
+            }
+            d = dst
+            form = MulImm32(src: src, imm: imm)
+        }
+        machine.Address(
+            dst: dst,
+            at: s,
+        ) if s.base != machine.NO_REG && s.base < 16 && s.shift == 0 => {
+            if s.index != machine.NO_REG && s.index < 16 && s.offset == 0 {
+                d = dst
+                form = SumReg32(a: s.base, b: s.index)
+                allow_unsigned = true
+            } else if s.index == machine.NO_REG {
+                d = dst
+                form = SumImm32(a: s.base, imm: s.offset)
+                allow_unsigned = s.offset >= 0
+            } else {
+                return None
+            }
+        }
+        _ => return None,
+    }
+    if d >= 16 || d == machine.R10 {
+        return None
+    }
+    let k1 = next_op(ops, mut at)?
+    let machine.Extend(dst: er, src: es, width: 4, signed: signed) = ops[k1] else {
+        return None
+    }
+    if er != machine.R10 || es != d || (!signed && !allow_unsigned) {
+        return None
+    }
+    let k2 = next_op(ops, mut at)?
+    let machine.Cmp(left: cl, right: cr) = ops[k2] else {
+        return None
+    }
+    if cl != machine.R10 || cr != d {
+        return None
+    }
+    let k3 = next_op(ops, mut at)?
+    let machine.Branch(cond: machine.NonZero, to: to) = ops[k3] else {
+        return None
+    }
+    Some(Checked32(end: at, dst: d, signed: signed, to: to, form: form))
+}
+
+fn elide_sext32(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    end: u64,
+    d: u8,
+) -> bool {
+    let ops = view p.blocks[i].ops
+    let mut at = end
+    let Some(mut k) = next_op(ops, mut at) else {
+        return false
+    }
+    if let Some(
+        nc,
+    ) = checked32(ops, k) && nc.to < list.len(p.blocks) && d != machine.RBP && d != machine.RSP {
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        let bit = reg_bit(d)
+        if ins[nc.to] & bit != 0 {
+            return false
+        }
+        return nc.dst == d || live_at(p, ins, mut scratch.tail, i, nc.end) & bit == 0
+    }
+    if let machine.Field(base: r, ..) = ops[k] {
+        if r == d {
+            return false
+        }
+        let Some(next) = next_op(ops, mut at) else {
+            return false
+        }
+        let machine.StoreNarrow(width: w, src: s) = ops[next] else {
+            return false
+        }
+        if w > 4 || s != d || d == machine.R10 {
+            return false
+        }
+        k = next
+    } else {
+        let ok = match ops[k] {
+            machine.StoreNarrow(width: w, src: s) => w <= 4 && s == d && d != machine.R10,
+            machine.StoreAt(width: w, src: s, at: s_at) => {
+                w <= 4 && s == d && s_at.base != d && s_at.index != d
+            }
+            machine.Extend(dst: ed, src: es, width: ew, ..) => {
+                if ew <= 4 && es == d {
+                    if ed == d {
+                        return true
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    if list.is_empty(ins) {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    live_at(p, ins, mut scratch.tail, i, k + 1) & reg_bit(d) == 0
+}
+
+fn emit_checked32(
+    mut a: Asm,
+    p: machine.Plan,
+    i: u64,
+    j: u64,
+    c: Checked32,
+    v3: bool,
+    starts: List[u64],
+    stubs: Map[(u64, u64), u64],
+    prefix_max: List[u64],
+    rem_max: u64,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) -> Result[(), EncodeFault] {
+    let blk = view p.blocks[i]
+    if c.to >= list.len(p.blocks) {
+        return Error(Shape(block: i, op: j))
+    }
+    let at = At(block: i, op: j)
+    match c.form {
+        Op32 => {
+            let from = list.len(a.bytes)
+            op(mut a, p, at, blk.ops[j])?
+            drop_wide(mut a, from)
+        }
+        MulImm32(src: s, imm: imm) => {
+            mul_imm_op(mut a, c.dst, s, imm, false)?
+        }
+        SumReg32(a: x, b: y) => {
+            if c.dst == x {
+                low_op(mut a, [0x01], y, c.dst, false, false)?
+            } else if c.dst == y {
+                low_op(mut a, [0x01], x, c.dst, false, false)?
+            } else {
+                low_op(mut a, [0x89], x, c.dst, false, false)?
+                low_op(mut a, [0x01], y, c.dst, false, false)?
+            }
+        }
+        SumImm32(a: x, imm: imm) => {
+            if c.dst != x {
+                low_op(mut a, [0x89], x, c.dst, false, false)?
+            }
+            adjust32(mut a, c.dst, 0, imm)?
+        }
+    }
+    let need_sext = c.signed && !elide_sext32(p, mut ins, mut scratch, i, c.end, c.dst)
+    let mut skipped = 0u64
+    for k in j + 1 .. c.end {
+        skipped += target_max(blk.ops[k], v3)
+    }
+    let rem_after = rem_max -
+        skipped
+        + if need_sext {
+            3u64
+        } else {
+            0u64
+        }
+    let cond = if c.signed {
+        machine.Overflow
+    } else {
+        machine.Below
+    }
+    if let Some(
+        short,
+    ) = branch_short(p, i, c.to, list.len(a.bytes), starts, stubs, prefix_max, rem_after) {
+        if let machine.Fail(inst: k) = p.blocks[c.to].kind {
+            ir.push(mut a.fails, member.FailSite(insn: list.len(a.bytes), site: k))
+        }
+        start(mut a)
+        byte(mut a, 0x70 + cond_code(cond))?
+        match short {
+            Some(imm) => byte(mut a, imm)?,
+            None => short_label(mut a, c.to)?,
+        }
+    } else {
+        op(mut a, p, at, machine.Branch(cond: cond, to: c.to))?
+    }
+    if need_sext {
+        extend_op(mut a, at, c.dst, c.dst, 4, true)?
+    }
+    Ok(())
+}
+
+type FastDiv {
+    end: u64,
+    rem: bool,
+    width: u8,
+    dst: u8,
+    cmp_reg: u8,
+    ovf: u64,
+    guarded: bool,
+}
+
+type Neg1Stub {
+    at: At,
+    rem: bool,
+    width: u8,
+    dst: u8,
+    ovf: u64,
+    row: u32,
+    field: u64,
+    back: u64,
+}
+
+fn fast_signed_div(ops: List[machine.Op], j: u64) -> Option[FastDiv] {
+    if let machine.Wide(op: machine.SDiv) = ops[j] {
+        let mut at = j + 1
+        let k = next_op(ops, mut at)?
+        if let machine.Extend(
+            dst: d,
+            src: s,
+            width: 4,
+            signed: true,
+        ) = ops[k] && d < 16 && s == machine.RDX {
+            return Some(FastDiv(
+                end: at,
+                rem: true,
+                width: 4,
+                dst: d,
+                cmp_reg: machine.R10,
+                ovf: 0,
+                guarded: false,
+            ))
+        }
+        return None
+    }
+    let mut at = j + 1
+    let mut has_r11 = false
+    let mut cmp_reg = machine.R10
+    match ops[j] {
+        machine.Imm(dst: r, bits: 18446744073709551615) if r == machine.R11 => {
+            has_r11 = true
+            let k1 = next_op(ops, mut at)?
+            match ops[k1] {
+                machine.Cmp(left: l, right: rr) if l < 16 && rr == machine.R11 => {
+                    cmp_reg = l
+                }
+                machine.CmpImm(left: l, imm: -1) if l < 16 => {
+                    cmp_reg = l
+                }
+                _ => return None,
+            }
+        }
+        machine.CmpImm(left: l, imm: -1) if l < 16 => {
+            cmp_reg = l
+        }
+        _ => return None,
+    }
+    let k2 = next_op(ops, mut at)?
+    let machine.Imm(dst: d2, bits: 1) = ops[k2] else {
+        return None
+    }
+    if d2 != machine.RDX {
+        return None
+    }
+    let k3 = next_op(ops, mut at)?
+    let machine.Select(cond: machine.Equal, dst: d3, src: s3) = ops[k3] else {
+        return None
+    }
+    if d3 != machine.R10 || s3 != machine.RDX {
+        return None
+    }
+    let mut k_div = next_op(ops, mut at)?
+    let mut has_r11_sel = false
+    if let machine.Select(cond: machine.NonZero, dst: d4, src: s4) = ops[k_div] {
+        if d4 != machine.R11 || s4 != machine.RDX {
+            return None
+        }
+        has_r11_sel = true
+        k_div = next_op(ops, mut at)?
+    }
+    let machine.Wide(op: machine.SDiv) = ops[k_div] else {
+        return None
+    }
+    let k6 = next_op(ops, mut at)?
+    match ops[k6] {
+        machine.Extend(dst: d, src: s, width: 4, signed: true) if d < 16 && s == machine.RDX => {
+            Some(FastDiv(
+                end: at,
+                rem: true,
+                width: 4,
+                dst: d,
+                cmp_reg: cmp_reg,
+                ovf: 0,
+                guarded: true,
+            ))
+        }
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d < 16 && s == machine.RDX => {
+            Some(FastDiv(
+                end: at,
+                rem: true,
+                width: 8,
+                dst: d,
+                cmp_reg: cmp_reg,
+                ovf: 0,
+                guarded: true,
+            ))
+        }
+        machine.Arith(
+            op: machine.Mul,
+            dst: d,
+            src: s,
+        ) if has_r11 && has_r11_sel && d == machine.RAX && s == machine.R11 => {
+            let k7 = next_op(ops, mut at)?
+            match ops[k7] {
+                machine.Branch(cond: machine.Overflow, to: ovf) => {
+                    Some(FastDiv(
+                        end: at,
+                        rem: false,
+                        width: 8,
+                        dst: machine.RAX,
+                        cmp_reg: cmp_reg,
+                        ovf: ovf,
+                        guarded: true,
+                    ))
+                }
+                machine.Extend(
+                    dst: ed,
+                    src: es,
+                    width: w,
+                    signed: true,
+                ) if ed == machine.R10 && es == machine.RAX && (w == 1 || w == 2 || w == 4) => {
+                    let k8 = next_op(ops, mut at)?
+                    let machine.Cmp(left: cl, right: cr) = ops[k8] else {
+                        return None
+                    }
+                    if cl != machine.R10 || cr != machine.RAX {
+                        return None
+                    }
+                    let k9 = next_op(ops, mut at)?
+                    let machine.Branch(cond: machine.NonZero, to: ovf) = ops[k9] else {
+                        return None
+                    }
+                    Some(FastDiv(
+                        end: at,
+                        rem: false,
+                        width: w,
+                        dst: machine.RAX,
+                        cmp_reg: cmp_reg,
+                        ovf: ovf,
+                        guarded: true,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn open_fast_div(
+    mut a: Asm,
+    p: machine.Plan,
+    i: u64,
+    j: u64,
+    fd: FastDiv,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    mut neg1s: List[Neg1Stub],
+) -> Result[(), EncodeFault] {
+    let at = At(block: i, op: j)
+    if !fd.guarded {
+        start(mut a)
+        byte(mut a, 0x99)?
+        start(mut a)
+        byte(mut a, rex(false, 0, machine.R10))?
+        byte(mut a, 0xF7)?
+        byte(mut a, modrm(3, 7, machine.R10))?
+        return extend_op(mut a, at, fd.dst, machine.RDX, 4, true)
+    }
+    if !fd.rem && fd.ovf >= list.len(p.blocks) {
+        return Error(Shape(block: i, op: j))
+    }
+    let row = a.rows[list.len(a.rows) - 1].at
+    let narrow = fd.width <= 4
+    if narrow {
+        adjust32(mut a, fd.cmp_reg, 7, -1)?
+    } else {
+        adjust(mut a, fd.cmp_reg, 7, -1)?
+    }
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x84)?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    if narrow {
+        start(mut a)
+        byte(mut a, 0x99)?
+        start(mut a)
+        byte(mut a, rex(false, 0, machine.R10))?
+        byte(mut a, 0xF7)?
+        byte(mut a, modrm(3, 7, machine.R10))?
+        if fd.rem {
+            extend_op(mut a, at, fd.dst, machine.RDX, 4, true)?
+            let back = list.len(a.bytes)
+            ir.push(
+                mut neg1s,
+                Neg1Stub(
+                    at: at,
+                    rem: true,
+                    width: fd.width,
+                    dst: fd.dst,
+                    ovf: fd.ovf,
+                    row: row,
+                    field: field,
+                    back: back,
+                ),
+            )
+            return Ok(())
+        }
+        let back = list.len(a.bytes)
+        ir.push(
+            mut neg1s,
+            Neg1Stub(
+                at: at,
+                rem: false,
+                width: fd.width,
+                dst: fd.dst,
+                ovf: fd.ovf,
+                row: row,
+                field: field,
+                back: back,
+            ),
+        )
+        if !elide_sext32(p, mut ins, mut scratch, i, fd.end, machine.RAX) {
+            extend_op(mut a, at, machine.RAX, machine.RAX, 4, true)?
+        }
+        return Ok(())
+    }
+    start(mut a)
+    byte(mut a, 0x48)?
+    byte(mut a, 0x99)?
+    start(mut a)
+    byte(mut a, rex(true, 0, machine.R10))?
+    byte(mut a, 0xF7)?
+    byte(mut a, modrm(3, 7, machine.R10))?
+    if fd.rem && fd.dst != machine.RDX {
+        reg_op(mut a, 0x89, machine.RDX, fd.dst)?
+    }
+    let back = list.len(a.bytes)
+    ir.push(
+        mut neg1s,
+        Neg1Stub(
+            at: at,
+            rem: fd.rem,
+            width: fd.width,
+            dst: fd.dst,
+            ovf: fd.ovf,
+            row: row,
+            field: field,
+            back: back,
+        ),
+    )
+    Ok(())
+}
+
+fn close_neg1_stub(mut a: Asm, p: machine.Plan, s: Neg1Stub) -> Result[(), EncodeFault] {
+    let target = list.len(a.bytes)
+    let Some(t): Option[i64] = int.try_narrow(target) else {
+        return Error(Reach(block: s.at.block))
+    }
+    let Some(next): Option[i64] = int.try_narrow(s.field + 4) else {
+        return Error(Reach(block: s.at.block))
+    }
+    let Some(bits) = rel32(t - next) else {
+        return Error(Reach(block: s.at.block))
+    }
+    ir.set_word_le(mut a.bytes, s.field, bits)
+    member.mark_row(mut a.rows, target, s.row)
+    if s.rem {
+        start(mut a)
+        if s.dst >= 8 {
+            byte(mut a, rex(false, s.dst, s.dst))?
+        }
+        byte(mut a, 0x31)?
+        byte(mut a, modrm(3, s.dst, s.dst))?
+        return jump_back(mut a, s.back)
+    }
+    if s.width == 8 {
+        start(mut a)
+        byte(mut a, 0x48)?
+        byte(mut a, 0xF7)?
+        byte(mut a, modrm(3, 3, machine.RAX))?
+        op(mut a, p, s.at, machine.Branch(cond: machine.Overflow, to: s.ovf))?
+    } else if s.width == 4 {
+        start(mut a)
+        byte(mut a, 0xF7)?
+        byte(mut a, modrm(3, 3, machine.RAX))?
+        op(mut a, p, s.at, machine.Branch(cond: machine.Overflow, to: s.ovf))?
+    } else {
+        start(mut a)
+        byte(mut a, 0xF7)?
+        byte(mut a, modrm(3, 3, machine.RAX))?
+        let bound: i32 = if s.width == 1 {
+            128
+        } else {
+            32768
+        }
+        adjust32(mut a, machine.RAX, 7, bound)?
+        op(mut a, p, s.at, machine.Branch(cond: machine.Equal, to: s.ovf))?
+    }
+    jump_back(mut a, s.back)
+}

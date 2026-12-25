@@ -572,6 +572,7 @@ fn parts_for(
     let mut offsets: Map[u32, u64] = map.new()
     let mut tails: Map[u64, u64] = map.new()
     let mut tags: Map[(u64, SiteStatus), u64] = map.new()
+    let mut neg1s: List[ArmNeg1Stub] = ir.empty_list()
     for i in 0u64 .. list.len(p.blocks) {
         if let Some((_, _, label)) = ready && labels[i] == label {
             continue
@@ -584,6 +585,7 @@ fn parts_for(
         member.mark_row(mut rows, list.len(a.words) * 4, member.block_place(origins, blk.kind))
         let mut address: Option[(u8, u64)] = None
         let (start, site_at, source) = site_status(blk.ops, p.frame, p.status)
+        let mut resume = 0u64
         for j in 0u64 .. list.len(blk.ops) {
             if let Some((exit, end, label)) = ready && i == exit && j == end {
                 placed(aarch64.bind(mut a, label), i, j)?
@@ -591,8 +593,60 @@ fn parts_for(
             if let Origin(inst: k) = blk.ops[j] {
                 member.mark_row(mut rows, list.len(a.words) * 4, member.inst_place(origins, k))
             }
-            if j >= start && j < site_at {
+            if j < resume || (j >= start && j < site_at) {
                 continue
+            }
+            if address == None {
+                if let Some((width, bound, ovf)) = arm_fast_div(blk.ops, j) {
+                    if ovf >= list.len(p.blocks) {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    let neg1_label = aarch64.label(mut a)
+                    let back_label = aarch64.label(mut a)
+                    let row = rows[list.len(rows) - 1].at
+                    placed(
+                        aarch64.emit(
+                            mut a,
+                            aarch64.ArithImm(
+                                op: aarch64.Adds,
+                                width: width,
+                                rd: aarch64.ZR,
+                                rn: T1,
+                                imm: 1,
+                            ),
+                        ),
+                        i,
+                        j,
+                    )?
+                    placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Eq), neg1_label), i, j)?
+                    placed(
+                        aarch64.emit(
+                            mut a,
+                            aarch64.Divide(signed: true, width: width, rd: T0, rn: T0, rm: T1),
+                        ),
+                        i,
+                        j,
+                    )?
+                    placed(aarch64.bind(mut a, back_label), i, j)?
+                    if width == aarch64.W32 {
+                        placed(aarch64.emit(mut a, extend(T0, T0, ir.I32)), i, j)?
+                    }
+                    ir.push(
+                        mut neg1s,
+                        ArmNeg1Stub(
+                            block: i,
+                            op: j,
+                            width: width,
+                            bound: bound,
+                            ovf: ovf,
+                            row: row,
+                            label: neg1_label,
+                            back: back_label,
+                        ),
+                    )
+                    resume = j + 6
+                    continue
+                }
             }
             let at = list.len(a.words) * 4
             match blk.ops[j] {
@@ -1109,6 +1163,72 @@ fn parts_for(
             placed(append_words(mut a, [0x94000000u32, 0xd4200000]), 0, 0)?
         }
     }
+    let tail_row = rows[list.len(rows) - 1].at
+    for s in neg1s {
+        placed(aarch64.bind(mut a, s.label), s.block, s.op)?
+        member.mark_row(mut rows, list.len(a.words) * 4, s.row)
+        if s.bound == 0 {
+            placed(
+                aarch64.emit(
+                    mut a,
+                    aarch64.ArithReg(
+                        op: aarch64.Subs,
+                        width: s.width,
+                        rd: T0,
+                        rn: aarch64.ZR,
+                        rm: T0,
+                        shift: aarch64.Lsl,
+                        amount: 0,
+                    ),
+                ),
+                s.block,
+                s.op,
+            )?
+            if let machine.Fail(inst: k) = p.blocks[s.ovf].kind {
+                ir.push(mut fails, member.FailSite(insn: list.len(a.words) * 4, site: k))
+            }
+            placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Vs), labels[s.ovf]), s.block, s.op)?
+        } else {
+            placed(
+                aarch64.emit(
+                    mut a,
+                    aarch64.ArithReg(
+                        op: aarch64.Sub,
+                        width: aarch64.W32,
+                        rd: T0,
+                        rn: aarch64.ZR,
+                        rm: T0,
+                        shift: aarch64.Lsl,
+                        amount: 0,
+                    ),
+                ),
+                s.block,
+                s.op,
+            )?
+            placed(
+                aarch64.emit(
+                    mut a,
+                    aarch64.ArithImm(
+                        op: aarch64.Subs,
+                        width: aarch64.W32,
+                        rd: aarch64.ZR,
+                        rn: T0,
+                        imm: s.bound,
+                    ),
+                ),
+                s.block,
+                s.op,
+            )?
+            if let machine.Fail(inst: k) = p.blocks[s.ovf].kind {
+                ir.push(mut fails, member.FailSite(insn: list.len(a.words) * 4, site: k))
+            }
+            placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Eq), labels[s.ovf]), s.block, s.op)?
+        }
+        placed(aarch64.branch(mut a, aarch64.Jump, s.back), s.block, s.op)?
+    }
+    if !list.is_empty(neg1s) {
+        member.mark_row(mut rows, list.len(a.words) * 4, tail_row)
+    }
     let (take image, take wide) = match aarch64.finish_layout(a) {
         Ok(take layout) => take layout,
         Error(aarch64.Placed(fault: aarch64.Full, ..)) => return Error(Full),
@@ -1483,13 +1603,113 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
     result_to(mut ops, s, res, dst)
 }
 
+type ArmNeg1Stub {
+    block: u64,
+    op: u64,
+    width: aarch64.Width,
+    bound: u64,
+    ovf: u64,
+    row: u32,
+    label: u64,
+    back: u64,
+}
+
+fn arm_fast_div(ops: List[Op], j: u64) -> Option[(aarch64.Width, u64, u64)] {
+    if j + 5 >= list.len(ops) {
+        return None
+    }
+    let Do(
+        aarch64.ArithImm(op: aarch64.Add, width: width, rd: rd0, rn: rn0, imm: 1),
+    ) = ops[j] else {
+        return None
+    }
+    if rd0 != aarch64.IP0 || rn0 != T1 {
+        return None
+    }
+    let bound: u64 = match ops[j + 1] {
+        Do(
+            aarch64.LogicImm(
+                op: aarch64.Eor,
+                width: aarch64.X64,
+                rd: rd1,
+                rn: rn1,
+                mask: 0x8000000000000000,
+            ),
+        ) if width == aarch64.X64 && rd1 == aarch64.IP1 && rn1 == T0 => 0,
+        Do(
+            aarch64.LogicImm(
+                op: aarch64.Eor,
+                width: aarch64.W32,
+                rd: rd1,
+                rn: rn1,
+                mask: 0x80000000,
+            ),
+        ) if width == aarch64.W32 && rd1 == aarch64.IP1 && rn1 == T0 => 0,
+        Do(
+            aarch64.ArithImm(op: aarch64.Add, width: aarch64.W32, rd: rd1, rn: rn1, imm: n),
+        ) if width == aarch64.W32
+            && rd1 == aarch64.IP1
+            && rn1 == T0
+            && (n == 128 || n == 32768) => n,
+        _ => return None,
+    }
+    let Do(
+        aarch64.LogicReg(
+            op: aarch64.Orr,
+            invert: false,
+            width: w2,
+            rd: rd2,
+            rn: rn2,
+            rm: rm2,
+            shift: aarch64.Lsl,
+            amount: 0,
+        ),
+    ) = ops[j + 2] else {
+        return None
+    }
+    if w2 != width || rd2 != aarch64.IP0 || rn2 != aarch64.IP0 || rm2 != aarch64.IP1 {
+        return None
+    }
+    let Goto(
+        toward: aarch64.IfZero(nonzero: false, width: w3, rt: rt3),
+        to: ovf,
+    ) = ops[j + 3] else {
+        return None
+    }
+    if w3 != width || rt3 != aarch64.IP0 {
+        return None
+    }
+    let Do(aarch64.Divide(signed: true, width: w4, rd: rd4, rn: rn4, rm: rm4)) = ops[j + 4] else {
+        return None
+    }
+    if w4 != width || rd4 != T2 || rn4 != T0 || rm4 != T1 {
+        return None
+    }
+    let tail_ok = if width == aarch64.W32 {
+        ops[j + 5] == Do(extend(T0, T2, ir.I32))
+    } else {
+        ops[j + 5] == Do(aarch64.mov(T0, T2))
+    }
+    if !tail_ok {
+        return None
+    }
+    Some((width, bound, ovf))
+}
+
 // MSUB gives zero even for MIN % -1. Only a zero divisor can fail.
 fn remainder(mut ops: List[Op], ty: ir.Int, dst: u8, lhs: u8, rhs: u8) {
-    emit(
-        mut ops,
-        aarch64.Divide(signed: direct.signed(ty), width: aarch64.X64, rd: T2, rn: lhs, rm: rhs),
-    )
-    emit(mut ops, aarch64.MulAdd(sub: true, width: aarch64.X64, rd: dst, rn: T2, rm: rhs, ra: lhs))
+    let narrow = direct.width_of(ty) <= 32
+    let signed = direct.signed(ty)
+    let width = if narrow {
+        aarch64.W32
+    } else {
+        aarch64.X64
+    }
+    emit(mut ops, aarch64.Divide(signed: signed, width: width, rd: T2, rn: lhs, rm: rhs))
+    emit(mut ops, aarch64.MulAdd(sub: true, width: width, rd: dst, rn: T2, rm: rhs, ra: lhs))
+    if narrow && signed {
+        emit(mut ops, extend(dst, dst, ir.I32))
+    }
 }
 
 fn variable_shift(mut ops: List[Op], op: ir.BinaryOp, ty: ir.Int, dst: u8, lhs: u8, rhs: u8) {

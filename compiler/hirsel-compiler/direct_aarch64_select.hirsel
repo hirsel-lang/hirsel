@@ -29,6 +29,7 @@ type Sel {
     saved: List[u8],
     edge_mb: List[u64],
     fail_mb: List[u64],
+    ovf_mb: List[u64],
     searches: direct.Searches,
     // The machine block of the first part of `searches`.
     search_mb: u64,
@@ -476,8 +477,21 @@ fn checked(
         return Ok(())
     }
     if op != ir.Mul {
-        emit(mut ops, reg3(sum_kind(op), T0, lhs, rhs))
+        emit(mut ops, reg3_w(sum_kind(op), sum_width(ty), T0, lhs, rhs))
         check_sum(mut ops, op, ty, stub)
+    } else if ty == ir.U32 {
+        emit(mut ops, mul(T0, lhs, rhs))
+        emit(
+            mut ops,
+            aarch64.LogicImm(
+                op: aarch64.Ands,
+                width: aarch64.X64,
+                rd: aarch64.ZR,
+                rn: T0,
+                mask: 0xFFFFFFFF00000000u64,
+            ),
+        )
+        ir.push(mut ops, if_cond(aarch64.Ne, stub))
     } else if !word {
         emit(mut ops, mul(T0, lhs, rhs))
         check_extension(mut ops, ty, stub)
@@ -519,8 +533,30 @@ fn sum_kind(op: ir.BinaryOp) -> aarch64.ArithOp {
     }
 }
 
+fn sum_width(ty: ir.Int) -> aarch64.Width {
+    if ty == ir.I32 || ty == ir.U32 {
+        aarch64.W32
+    } else {
+        aarch64.X64
+    }
+}
+
+fn reg3_w(op: aarch64.ArithOp, width: aarch64.Width, rd: u8, rn: u8, rm: u8) -> aarch64.Insn {
+    aarch64.ArithReg(op: op, width: width, rd: rd, rn: rn, rm: rm, shift: aarch64.Lsl, amount: 0)
+}
+
 fn check_sum(mut ops: List[Op], op: ir.BinaryOp, ty: ir.Int, stub: u64) {
-    if direct.width_of(ty) < 64 {
+    if ty == ir.U32 {
+        let cond = if op == ir.Add {
+            aarch64.Hs
+        } else {
+            aarch64.Lo
+        }
+        ir.push(mut ops, if_cond(cond, stub))
+    } else if ty == ir.I32 {
+        ir.push(mut ops, if_cond(aarch64.Vs, stub))
+        emit(mut ops, extend(T0, T0, ir.I32))
+    } else if direct.width_of(ty) < 64 {
         check_extension(mut ops, ty, stub)
     } else {
         let cond = if direct.signed(ty) {
@@ -534,48 +570,85 @@ fn check_sum(mut ops: List[Op], op: ir.BinaryOp, ty: ir.Int, stub: u64) {
     }
 }
 
-// Hardware division never traps. Keep Division for zero and Overflow
-// for signed MIN / -1 or a narrow quotient outside its type.
 fn divide(
     mut ops: List[Op],
     s: Sel,
     ty: ir.Int,
     f: Option[ir.BlockId],
-    _k: u64,
+    k: u64,
 ) -> Result[(), SelectFault] {
     let signed = direct.signed(ty)
+    let narrow = direct.width_of(ty) <= 32
+    let width = if narrow {
+        aarch64.W32
+    } else {
+        aarch64.X64
+    }
     if f == None {
-        emit(mut ops, aarch64.Divide(signed: signed, width: aarch64.X64, rd: T2, rn: T0, rm: T1))
-        emit(mut ops, aarch64.mov(T0, T2))
+        emit(mut ops, aarch64.Divide(signed: signed, width: width, rd: T2, rn: T0, rm: T1))
+        if narrow && signed {
+            emit(mut ops, extend(T0, T2, ir.I32))
+        } else {
+            emit(mut ops, aarch64.mov(T0, T2))
+        }
         return Ok(())
     }
-    let stub = s.fail_mb[_k]
+    let stub = s.fail_mb[k]
+    ir.push(mut ops, Goto(toward: aarch64.IfZero(nonzero: false, width: width, rt: T1), to: stub))
     if signed {
-        status(mut ops, s, direct.DIVISION)?
-    }
-    ir.push(mut ops, zero_branch(T1, false, stub))
-    if signed {
-        status(mut ops, s, direct.OVERFLOW)?
+        let ovf = s.ovf_mb[k]
         emit(
             mut ops,
-            aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: aarch64.IP0, rn: T1, imm: 1),
+            aarch64.ArithImm(op: aarch64.Add, width: width, rd: aarch64.IP0, rn: T1, imm: 1),
         )
-        emit(
-            mut ops,
-            aarch64.LogicImm(
-                op: aarch64.Eor,
-                width: aarch64.X64,
-                rd: aarch64.IP1,
-                rn: T0,
-                mask: 0x8000000000000000,
+        match ty {
+            ir.I64 => emit(
+                mut ops,
+                aarch64.LogicImm(
+                    op: aarch64.Eor,
+                    width: aarch64.X64,
+                    rd: aarch64.IP1,
+                    rn: T0,
+                    mask: 0x8000000000000000,
+                ),
             ),
-        )
+            ir.I32 => emit(
+                mut ops,
+                aarch64.LogicImm(
+                    op: aarch64.Eor,
+                    width: aarch64.W32,
+                    rd: aarch64.IP1,
+                    rn: T0,
+                    mask: 0x80000000,
+                ),
+            ),
+            ir.I16 => emit(
+                mut ops,
+                aarch64.ArithImm(
+                    op: aarch64.Add,
+                    width: aarch64.W32,
+                    rd: aarch64.IP1,
+                    rn: T0,
+                    imm: 32768,
+                ),
+            ),
+            _ => emit(
+                mut ops,
+                aarch64.ArithImm(
+                    op: aarch64.Add,
+                    width: aarch64.W32,
+                    rd: aarch64.IP1,
+                    rn: T0,
+                    imm: 128,
+                ),
+            ),
+        }
         emit(
             mut ops,
             aarch64.LogicReg(
                 op: aarch64.Orr,
                 invert: false,
-                width: aarch64.X64,
+                width: width,
                 rd: aarch64.IP0,
                 rn: aarch64.IP0,
                 rm: aarch64.IP1,
@@ -585,19 +658,14 @@ fn divide(
         )
         ir.push(
             mut ops,
-            Goto(
-                toward: aarch64.IfZero(nonzero: false, width: aarch64.X64, rt: aarch64.IP0),
-                to: stub,
-            ),
+            Goto(toward: aarch64.IfZero(nonzero: false, width: width, rt: aarch64.IP0), to: ovf),
         )
     }
-    emit(mut ops, aarch64.Divide(signed: signed, width: aarch64.X64, rd: T2, rn: T0, rm: T1))
-    emit(mut ops, aarch64.mov(T0, T2))
-    if signed {
-        if direct.width_of(ty) < 64 {
-            check_extension(mut ops, ty, stub)
-        }
-        status(mut ops, s, 0)?
+    emit(mut ops, aarch64.Divide(signed: signed, width: width, rd: T2, rn: T0, rm: T1))
+    if narrow && signed {
+        emit(mut ops, extend(T0, T2, ir.I32))
+    } else {
+        emit(mut ops, aarch64.mov(T0, T2))
     }
     Ok(())
 }
@@ -1007,7 +1075,18 @@ fn inst_ops(
                     let rhs = operand(mut ops, s, T1, ir.value_name(x))
                     if op == ir.Rem {
                         if f != None {
-                            ir.push(mut ops, zero_branch(rhs, false, stub))
+                            let width = if direct.width_of(ty) <= 32 {
+                                aarch64.W32
+                            } else {
+                                aarch64.X64
+                            }
+                            ir.push(
+                                mut ops,
+                                Goto(
+                                    toward: aarch64.IfZero(nonzero: false, width: width, rt: rhs),
+                                    to: stub,
+                                ),
+                            )
                         }
                         remainder(mut ops, ty, dst, lhs, rhs)
                     } else {
@@ -1676,10 +1755,7 @@ fn failure_site(b: ir.Body, id: u32) -> Op {
 fn stub_ops(b: ir.Body, s: Sel, k: u64, mut ops: List[Op]) -> Result[(), SelectFault] {
     let at = sp_offset(s.homes.frame, s.homes.status)
     match b.insts[k] {
-        ir.Binary(op: ir.Div, ty: t, ..) => if !direct.signed(t) {
-            status(mut ops, s, direct.DIVISION)?
-        },
-        ir.Binary(op: ir.Rem, ..) => status(mut ops, s, direct.DIVISION)?,
+        ir.Binary(op: ir.Div | ir.Rem, ..) => status(mut ops, s, direct.DIVISION)?,
         ir.Binary(..) => status(mut ops, s, direct.OVERFLOW)?,
         _ if machine.inline_narrow(b, k) => status(mut ops, s, direct.OVERFLOW)?,
         ir.Tick(..) => status(mut ops, s, direct.STEPS)?,
@@ -1868,12 +1944,21 @@ fn select_with_noted(
         }
     }
     let mut fail_mb: List[u64] = ir.empty_list()
+    let mut ovf_mb: List[u64] = ir.empty_list()
     for k in 0u64 .. list.len(b.insts) {
         if stubbed(b, k) {
             ir.push(mut fail_mb, next)
             next += 1
         } else {
             ir.push(mut fail_mb, 0)
+        }
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Binary(op: ir.Div, ty: ty, fail: Some(_), ..) = b.insts[k] && direct.signed(ty) {
+            ir.push(mut ovf_mb, next)
+            next += 1
+        } else {
+            ir.push(mut ovf_mb, 0)
         }
     }
     let found = direct.searches(b, edge_mb)
@@ -1885,6 +1970,7 @@ fn select_with_noted(
         saved: take saved,
         edge_mb: take edge_mb,
         fail_mb: take fail_mb,
+        ovf_mb: take ovf_mb,
         searches: take found,
         search_mb: search_mb,
         exit: next,
@@ -1952,6 +2038,19 @@ fn select_with_noted(
         }
         let mut ops: List[Op] = ir.empty_list()
         stub_ops(b, s, k, mut ops)?
+        ir.push(mut blocks, Block(kind: machine.Fail(inst: k), ops: take ops))
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if s.ovf_mb[k] == 0 {
+            continue
+        }
+        let mut ops: List[Op] = ir.empty_list()
+        status(mut ops, s, direct.OVERFLOW)?
+        get_words(s, s.homes.loads.stubs, k, mut ops)?
+        if k < list.len(b.origins) && b.origins[k].site != 0 {
+            ir.push(mut ops, failure_site(b, b.origins[k].site))
+        }
+        ir.push(mut ops, jump(fail_target(s, ir.fail_of(b, b.insts[k]))))
         ir.push(mut blocks, Block(kind: machine.Fail(inst: k), ops: take ops))
     }
     for part in view s.searches.parts {
