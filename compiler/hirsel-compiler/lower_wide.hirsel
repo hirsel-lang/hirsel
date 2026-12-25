@@ -249,7 +249,7 @@ fn bind_words(mut l: Lower, local: u64, take xs: List[ir.ValueId]) {
         i += n
     }
     let row = bind_local(mut l, local)
-    l.locals[row].words = take xs
+    l.locals[row].home = LocalWords(words: take xs, origin: None)
     l.locals[row].kept = kept
 }
 
@@ -1249,8 +1249,10 @@ fn retire_owner(
     local: u64,
 ) -> bool {
     let at = binding(l, local).held
-    let slot = binding(l, local).slot
-    let error_slot = binding(l, local).error_slot
+    let (slot, error_slot) = match binding(l, local).home {
+        LocalSlot(slot: s, error_slot: err) => (Some(s), err),
+        _ => (None, false),
+    }
     if at == NO_MARK
         || at < l.floor
         || error_slot
@@ -1275,21 +1277,24 @@ fn retire_owner(
     let _ = pop_hold(m, c, mut l)
     ir.push(mut l.scope, Gone)
     restore_holds(mut l, mut keep)
-    let n = words(m, c, c.local_ty[local])
-    let mut claims: List[(u32, u64)] = ir.empty_list()
-    for row in l.claims {
-        if row != (slot, n) {
-            ir.push(mut claims, row)
+    if let Some(s) = slot {
+        let n = words(m, c, c.local_ty[local])
+        let mut claims: List[(u32, u64)] = ir.empty_list()
+        for row in l.claims {
+            if row != (s, n) {
+                ir.push(mut claims, row)
+            }
         }
+        l.claims = take claims
     }
-    l.claims = take claims
     true
 }
 
 // No assignment or loan can change an immutable plain local, even one that a closure holds.
 fn steady_local(m: source.syntax.Module, c: check.Checked, l: Lower, local: u64) -> bool {
-    binding(l, local).shared
-        || c.local_binding[local] == check.Immutable && types.plain(m, c.tys, c.field_ty, c.local_ty[local])
+    is_shared_ptr(l, local)
+        || c.local_binding[local] == check.Immutable
+            && types.plain(m, c.tys, c.field_ty, c.local_ty[local])
 }
 
 fn names_whole(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
@@ -1303,7 +1308,7 @@ fn names_whole(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
 // An immutable `local` that `e` may lend its value to follows the loan back through `e`.
 fn lend(c: check.Checked, mut l: Lower, local: u64, e: source.syntax.ExprId) {
     if c.local_binding[local] == check.Immutable {
-        l.locals[l.program.positions[local]].lender = e.index
+        l.locals[l.program.positions[local]].loan = SingleLoan(expr: e)
     }
 }
 
@@ -1476,11 +1481,9 @@ fn lent_over(
 ) -> bool {
     let mut at = other
     loop {
-        let lender = binding(l, at).lender
-        if lender == check.NONE || lender == CALLER {
+        let Some(e) = loan_expr(binding(l, at).loan) else {
             return false
         }
-        let e = source.syntax.ExprId(index: lender)
         let Some(from) = lending_root(m, c, mut l.program, e) else {
             return true
         }
@@ -1516,7 +1519,7 @@ fn loan_stays(
         }
         for i in 1u64 .. list.len(l.locals) {
             let other = l.locals[i].id
-            if l.locals[i].lender != check.NONE
+            if is_lent(l.locals[i].loan)
                 && c.local_binding[other] != check.Immutable
                 && other != at
                 && lent_over(m, c, mut l, other, at, place)
@@ -1525,14 +1528,20 @@ fn loan_stays(
             }
         }
         let b = binding(l, at)
-        if b.outliving || b.lender == CALLER {
+        if b.outliving {
             return true
         }
         let indirect = indirect_root(m, c, l, at)
-        if b.lender == check.NONE || !indirect && c.local_binding[at] == check.Immutable {
-            return !indirect
+        place = match b.loan {
+            CallerLoan => return true,
+            Unlent => return !indirect,
+            SingleLoan(expr: e) | AltLoans(subject: e, ..) => {
+                if !indirect && c.local_binding[at] == check.Immutable {
+                    return true
+                }
+                e
+            }
         }
-        place = source.syntax.ExprId(index: b.lender)
         let Some(from) = lending_root(m, c, mut l.program, place) else {
             return false
         }
@@ -1557,7 +1566,7 @@ fn args_leave_local(
     // A record of views passed whole lies in its own slot, whatever its views name.
     let whole = names_whole(m, e) && !binding(l, local).borrowed && !c.local_view[local]
     if !whole && indirect_root(m, c, l, local) && reads_as_copy(m, c, type_at(c, e))
-        || c.local_binding[local] != check.Immutable && binding(l, local).lender != check.NONE {
+        || c.local_binding[local] != check.Immutable && is_lent(binding(l, local).loan) {
         return loan_stays(m, c, mut l, args, sig, surface, own, e, local)
     }
     if steady_local(m, c, l, local) {
@@ -1584,7 +1593,7 @@ fn argument_copy(
         return None
     }
     let count = words(m, c, type_at(c, e))
-    if count < SHARED_ARGUMENT && !(binding(l, local).shared && shared_width(l, count)) {
+    if count < SHARED_ARGUMENT && !(is_shared_ptr(l, local) && shared_width(l, count)) {
         return None
     }
     let src = value(mut l)
@@ -1617,18 +1626,17 @@ fn lent_words(
         return None
     }
     let (local, offset) = local_field(m, c, e)?
-    let (origin, ptr) = (binding(l, local).origin, binding(l, local).ptr)
-    let at = if origin != check.NONE && safe {
-        origin
-    } else if ptr != check.NONE
-        && safe
-        && !l.program.captured[local]
-        && can_borrow_place(m, c, mut l, e, local) {
-        ptr
-    } else {
-        return None
+    let at = match binding(l, local).home {
+        LocalWords(origin: Some(origin), ..) if safe => origin,
+        LocalPtr(ptr: ptr, ..) if safe && !l.program.captured[local] => {
+            if !can_borrow_place(m, c, mut l, e, local) {
+                return None
+            }
+            ptr
+        }
+        _ => return None,
     }
-    Some(Place(local: local, at: Some(ir.ValueId(id: at)), offset: offset, packed: types.NO_TYPE))
+    Some(Place(local: local, at: Some(at), offset: offset, packed: types.NO_TYPE))
 }
 
 fn argument_place(
@@ -1762,8 +1770,7 @@ fn take_home(
         return None
     }
     let n = words(m, c, c.local_ty[local])
-    let slot = binding(l, local).slot
-    if binding(l, local).ptr == check.NONE {
+    if let Some(slot) = local_slot(l, local) {
         return Some(run_words(mut l, slot, n))
     }
     let from = home(mut l, local, 0)
@@ -1787,12 +1794,14 @@ fn rename_home(
     let Some(from) = wide_local(m, c, x, c.local_ty[local]) else {
         return false
     }
-    let ptr = binding(l, from).ptr
-    if ptr == check.NONE || !retire_owner(m, c, mut l, v, from) {
+    let Some(ptr) = local_ptr(l, from) else {
+        return false
+    }
+    if !retire_owner(m, c, mut l, v, from) {
         return false
     }
     let row = bind_local(mut l, local)
-    l.locals[row].ptr = ptr
+    l.locals[row].home = LocalPtr(ptr: ptr, shared: false)
     hold_owner(mut l, local)
     true
 }
@@ -1986,8 +1995,7 @@ fn lend_binding(
     let mark = list.len(l.scope)
     if let Some(at) = chosen_address(m, c, mut l, v)? {
         let row = bind_local(mut l, local)
-        l.locals[row].ptr = at.id
-        l.locals[row].shared = true
+        l.locals[row].home = LocalPtr(ptr: at, shared: true)
     }
     close_to(m, c, mut l, mark)
     Ok(true)
@@ -2047,14 +2055,17 @@ fn reuse_home(
         || !types.plain(m, c.tys, c.field_ty, t) {
         return false
     }
-    let mut slot = binding(l, from).slot
-    if slot == check.NONE {
-        let Some(first) = whole_run(l, binding(l, from).words) else {
-            return false
+    let slot = match binding(l, from).home {
+        LocalSlot(slot: s, ..) => s,
+        LocalWords(words: ws, ..) => {
+            let Some(first) = whole_run(l, ws) else {
+                return false
+            }
+            first
         }
-        slot = first
+        Unbound | LocalPtr(..) => return false,
     }
     let row = bind_local(mut l, local)
-    l.locals[row].slot = slot
+    l.locals[row].home = LocalSlot(slot: slot, error_slot: false)
     true
 }

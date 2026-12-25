@@ -122,8 +122,8 @@ type Lower {
     opened: List[Opened],
     // The ends of branching values that this body never reaches.
     dead: List[u32],
-    // The expression that lends the subject being tested, or `NONE` when the match owns it.
-    lender: u32,
+    // The expression that lends the subject being tested, or `None` when the match owns it.
+    lender: Option[source.syntax.ExprId],
     own: List[(u32, u64)],
     first_helper: u64,
     view_ok: bool,
@@ -144,14 +144,21 @@ type Opened {
     opened: List[Opened]
 }
 
+type LocalHome =
+    Unbound
+    | LocalWords(words: List[ir.ValueId], origin: Option[ir.ValueId])
+    | LocalSlot(slot: u32, error_slot: bool)
+    | LocalPtr(ptr: ir.ValueId, shared: bool)
+
+type LoanSource =
+    Unlent
+    | CallerLoan
+    | SingleLoan(expr: source.syntax.ExprId)
+    | AltLoans(subject: source.syntax.ExprId, alts: List[Option[source.syntax.ExprId]])
+
 type Local {
     id: u64,
-    words: List[ir.ValueId],
-    slot: u32,
-    ptr: u32,
-    // `ptr` names the caller's argument copy of an immutable parameter, which nothing
-    // changes until this body returns.
-    shared: bool,
+    home: LocalHome,
     borrowed: bool,
     // The local's address or handle backing outlives the enclosing `view_ptr` body.
     outliving: bool,
@@ -159,40 +166,23 @@ type Local {
     rooted: bool,
     // This names a part of a `match` subject that a temporary holds.
     part: u32,
-    // Where the caller keeps an immutable parameter whose words were read on entry.
-    origin: u32,
-    // Returning this local transfers only the error. A zero tag cancels its cleanup.
-    error_slot: bool,
     held: u64,
     // How deep in loops this immutable local got slots that no earlier binding names.
     kept: u32,
-    // The expression that lent what this local names, or `CALLER` for a parameter that the
-    // caller keeps unchanged until this body returns.
-    lender: u32,
-    // Every expression that may have lent it, when the alternatives of its pattern differ in that.
-    // `lender` is then the subject that they all test.
-    lenders: List[u32]
+    loan: LoanSource
 }
-
-const CALLER: u32 = 4294967294
 
 fn empty_local(id: u64) -> Local {
     Local(
         id: id,
-        words: ir.empty_list(),
-        slot: check.NONE,
-        ptr: check.NONE,
-        shared: false,
+        home: Unbound,
         borrowed: false,
         outliving: false,
         rooted: false,
         part: check.NONE,
-        origin: check.NONE,
-        error_slot: false,
         held: NO_MARK,
         kept: check.NONE,
-        lender: check.NONE,
-        lenders: ir.empty_list(),
+        loan: Unlent,
     )
 }
 
@@ -203,8 +193,67 @@ fn binding(l: Lower, id: u64) -> View[Local] in l {
 }
 
 fn has_home(l: Lower, id: u64) -> bool {
-    let b = binding(l, id)
-    b.slot != check.NONE || b.ptr != check.NONE
+    match binding(l, id).home {
+        LocalSlot(..) | LocalPtr(..) => true,
+        Unbound | LocalWords(..) => false,
+    }
+}
+
+fn local_slot(l: Lower, id: u64) -> Option[u32] {
+    match binding(l, id).home {
+        LocalSlot(slot: s, ..) => Some(s),
+        _ => None,
+    }
+}
+
+fn local_ptr(l: Lower, id: u64) -> Option[ir.ValueId] {
+    match binding(l, id).home {
+        LocalPtr(ptr: p, ..) => Some(p),
+        _ => None,
+    }
+}
+
+fn is_shared_ptr(l: Lower, id: u64) -> bool {
+    match binding(l, id).home {
+        LocalPtr(shared: s, ..) => s,
+        _ => false,
+    }
+}
+
+fn is_error_slot(l: Lower, id: u64) -> bool {
+    match binding(l, id).home {
+        LocalSlot(error_slot: e, ..) => e,
+        _ => false,
+    }
+}
+
+fn backing_addr(b: Local) -> Option[ir.ValueId] {
+    match b.home {
+        LocalPtr(ptr: p, ..) => Some(p),
+        LocalWords(origin: o, ..) => o,
+        _ => None,
+    }
+}
+
+fn loan_of(lender: Option[source.syntax.ExprId]) -> LoanSource {
+    match lender {
+        Some(expr) => SingleLoan(expr: expr),
+        None => Unlent,
+    }
+}
+
+fn loan_expr(loan: LoanSource) -> Option[source.syntax.ExprId] {
+    match loan {
+        SingleLoan(expr: e) | AltLoans(subject: e, ..) => Some(e),
+        Unlent | CallerLoan => None,
+    }
+}
+
+fn is_lent(loan: LoanSource) -> bool {
+    match loan {
+        Unlent => false,
+        CallerLoan | SingleLoan(..) | AltLoans(..) => true,
+    }
 }
 
 fn bind_local(mut l: Lower, id: u64) -> u64 {
@@ -218,13 +267,28 @@ fn bind_local(mut l: Lower, id: u64) -> u64 {
     next
 }
 
-// The local `id`, about to be bound. A body lowered again keeps the row of the last time, whose
-// lender may not be the one of this time.
+// The local `id`, about to be bound. A body lowered again keeps the row of the last time,
+// so reset the entire binding cleanly.
 fn bind_anew(mut l: Lower, id: u32) -> u64 {
     let local: u64 = int.widen(id)
-    l.locals[l.program.positions[local]].lender = check.NONE
-    l.locals[l.program.positions[local]].lenders = ir.empty_list()
+    let pos = l.program.positions[local]
+    if pos != 0 {
+        l.locals[pos] = empty_local(local)
+    }
     local
+}
+
+fn reset_pattern_locals(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: source.syntax.PatId,
+) {
+    let mut bound: List[u32] = ir.empty_list()
+    patterns.bound(m, c, p, mut bound)
+    for id in bound {
+        let _ = bind_anew(mut l, id)
+    }
 }
 
 fn frame_index(m: source.syntax.Module, l: Lower, label: u32) -> u64 {
