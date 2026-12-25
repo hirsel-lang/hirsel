@@ -7,7 +7,8 @@ type SlotRelease: plain {
     call: u64,
     slot: u32,
     words: u64,
-    ty: u32
+    ty: u32,
+    inline_option: bool
 }
 
 // A loop that stores zero into the `words` slots from `slot` down: its block, and the block it
@@ -542,6 +543,8 @@ fn drop_vacant(
     let mut unplaced: List[bool] = ir.empty_list()
     ir.fill(mut unplaced, na, false)
     let mut uses: List[u64] = ir.empty_list()
+    let mut incoming: List[u64] = ir.empty_list()
+    let mut pred: List[u64] = ir.empty_list()
     let mut changed = false
     let emptied = vc_emptied(b, v, u, known, kind, effects, starts)
     for t in 0u64 .. nb {
@@ -557,7 +560,33 @@ fn drop_vacant(
             let ir.Call(call: id) = b.insts[e.inst] else {
                 continue
             }
-            if r.words <= 2 {
+            if r.inline_option {
+                if list.is_empty(uses) {
+                    uses = pr_uses(b)
+                }
+                if list.is_empty(incoming) {
+                    let (take c_in, take c_pred) = vc_incoming(b)
+                    incoming = take c_in
+                    pred = take c_pred
+                }
+                let Some(
+                    (head, no_edge),
+                ) = vc_inline_option(b, uses, incoming, pred, effects, starts, t, i, r, id) else {
+                    continue
+                }
+                let h_end = ir.end(b.blocks[head].insts)
+                let h_eff_end = starts[head + 1]
+                for j in 0u64 .. 2 {
+                    let r_inst = h_end - 2 * (2 - j) + 1
+                    let eff_at = h_eff_end - (2 - j)
+                    if let ir.Read(address: addr, ..) = b.insts[r_inst] {
+                        gone[r_inst] = true
+                        unplaced[int.widen(addr.id)] = true
+                        effects[eff_at].kind = VC_GONE
+                    }
+                }
+                b.blocks[head].term = ir.Jump(no_edge)
+            } else if r.words <= 2 {
                 if list.is_empty(uses) {
                     uses = pr_uses(b)
                 }
@@ -611,6 +640,141 @@ fn drop_vacant(
     pr_apply(mut b, ir.empty_list(), gone)
     let to = compact_calls(mut b)
     renumber_results(mut u.results, to)
+}
+
+// Count incoming control edges (entry, terminators, and failing instructions) for each block,
+// recording the last seen predecessor block.
+fn vc_incoming(b: ir.Body) -> (List[u64], List[u64]) {
+    let nb = list.len(b.blocks)
+    let mut count: List[u64] = ir.empty_list()
+    let mut pred: List[u64] = ir.empty_list()
+    ir.fill(mut count, nb, 0)
+    ir.fill(mut pred, nb, VC_NONE)
+    if nb > 0 {
+        count[0] = 1
+    }
+    let mut next: List[u64] = ir.empty_list()
+    for u in 0u64 .. nb {
+        ir.clear(mut next)
+        ir.successors(b, u, mut next)
+        for s in next {
+            count[s] += 1
+            pred[s] = u
+        }
+        let r = b.blocks[u].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                let s: u64 = int.widen(f.id)
+                count[s] += 1
+                pred[s] = u
+            }
+        }
+    }
+    (take count, take pred)
+}
+
+// Whether an emptied inline `Option[Box]` release in block `some` at `effects[i]` has the exact
+// two-block shape: `head` ends with two dedicated non-failing Place/Read pairs for `r.slot` and
+// `r.slot - 1` (one use each), branches on the tag to `some` (sole incoming edge including
+// failures) or `done` with no edge arguments, and `some` holds only the payload release call
+// followed by a jump to `done` with no edge arguments.
+fn vc_inline_option(
+    b: ir.Body,
+    uses: List[u64],
+    incoming: List[u64],
+    pred: List[u64],
+    effects: List[VacantEffect],
+    starts: List[u64],
+    some: u64,
+    i: u64,
+    r: SlotRelease,
+    id: ir.CallId,
+) -> Option[(u64, ir.EdgeId)] {
+    if r.words != 2 {
+        return None
+    }
+    let s_blk = b.blocks[some]
+    let call_inst = effects[i].inst
+    if s_blk.params.len != 0
+        || s_blk.insts.len != 1
+        || call_inst != int.widen(s_blk.insts.start)
+        || i != starts[some]
+        || incoming[some] != 1 {
+        return None
+    }
+    let head = pred[some]
+    if head == VC_NONE || head == some {
+        return None
+    }
+    let ir.Jump(some_jump) = s_blk.term else {
+        return None
+    }
+    let jump_row = b.edges[int.widen(some_jump.id)]
+    if jump_row.args.len != 0 {
+        return None
+    }
+    let done: u64 = int.widen(jump_row.target.id)
+    if done == some || done == head || b.blocks[done].params.len != 0 {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    if row.results.len != 0 || row.args.len != 1 {
+        return None
+    }
+    let ir.ByValue(payload_val) = b.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let h_blk = b.blocks[head]
+    let ir.Branch(condition: tag_val, yes: yes_edge, no: no_edge) = h_blk.term else {
+        return None
+    }
+    let yes_row = b.edges[int.widen(yes_edge.id)]
+    let no_row = b.edges[int.widen(no_edge.id)]
+    if int.widen(yes_row.target.id) != some
+        || yes_row.args.len != 0
+        || int.widen(no_row.target.id) != done
+        || no_row.args.len != 0 {
+        return None
+    }
+    let h_start: u64 = int.widen(h_blk.insts.start)
+    let h_end = ir.end(h_blk.insts)
+    let h_eff_start = starts[head]
+    let h_eff_end = starts[head + 1]
+    if h_end < h_start + 4 || h_eff_end < h_eff_start + 2 {
+        return None
+    }
+    for j in 0u64 .. 2 {
+        let p_inst = h_end - 2 * (2 - j)
+        let r_inst = p_inst + 1
+        let eff_at = h_eff_end - (2 - j)
+        let want_val = if j == 0 {
+            tag_val
+        } else {
+            payload_val
+        }
+        let ir.Place(address: p_addr, fail: None) = b.insts[p_inst] else {
+            return None
+        }
+        let ir.Read(result: got, address: addr) = b.insts[r_inst] else {
+            return None
+        }
+        if got != want_val || p_addr != addr {
+            return None
+        }
+        let Some(slot) = addr_slot(b, addr) else {
+            return None
+        }
+        if int.widen(slot) + j != int.widen(r.slot) {
+            return None
+        }
+        if uses[ir.value_name(want_val)] != 1 || uses[ir.address_name(b, addr)] != 1 {
+            return None
+        }
+        if effects[eff_at].kind != VC_USE || effects[eff_at].inst != r_inst {
+            return None
+        }
+    }
+    Some((head, no_edge))
 }
 
 // Whether call `effects[i].inst` in its block is a by-value release of 1-2 words fed directly
@@ -873,7 +1037,15 @@ fn vc_emptied(
                     let top: u64 = int.widen(r.slot)
                     out[e.from] = !v.escaped[v.group[top]]
                     for j in 0u64 .. r.words {
-                        if known.frees[kind[e.from]][j] && !rs_has_bit(cur, 0, v.bit[top - j]) {
+                        if r.inline_option {
+                            let bit = v.bit[top - j]
+                            if !known.reads[kind[e.from]][j]
+                                || bit == VC_NONE
+                                || !rs_has_bit(cur, 0, bit) {
+                                out[e.from] = false
+                            }
+                        } else if known.frees[kind[e.from]][j]
+                            && !rs_has_bit(cur, 0, v.bit[top - j]) {
                             out[e.from] = false
                         }
                     }

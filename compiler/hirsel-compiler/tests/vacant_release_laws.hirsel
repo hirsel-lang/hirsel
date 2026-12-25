@@ -54,6 +54,11 @@ fn vl_types() -> List[VlType] {
         VlType(name: "TwoPair", made: "TwoPair(note: note(out, $i), tag: $i)", seen: "$v.tag"),
         VlType(name: "Note", made: "note(out, $i)", seen: "1"),
         VlType(name: "OneList", made: "[$i, $i + 1]", seen: "list.len($v)"),
+        VlType(
+            name: "OptBox",
+            made: "if $i % 2 == 0 { Some(box.new(note(out, $i))) } else { None }",
+            seen: "match $v { Some(_) => 1, None => 0 }",
+        ),
     ]
 }
 
@@ -68,6 +73,7 @@ const VL_DECLS: String =
     #|type TwoSum = One(List[Note]) | Two(Note)
     #|type TwoPair { note: Note, tag: u64 }
     #|type OneList = List[u64]
+    #|type OptBox = Option[Box[Note]]
     #|type Pair[T] { left: T, right: T }
     #|fn text(n: u64) -> String { "text \(n)" }
     #|resource type Sign { out: Stdout, id: u64 } drop(s) { let _ = stdout.write(s.out, "+\(s.id);") }
@@ -274,6 +280,7 @@ fn a_one_or_two_word_value_moved_through_any_forms_is_released_once_whichever_st
     vl_moved(7, 60)
     vl_moved(8, 60)
     vl_moved(9, 60)
+    vl_moved(10, 60)
 }
 
 fn vl_bodies(code: String) -> (List[ir.Body], u64) {
@@ -324,6 +331,16 @@ fn vl_zero_slot_stores(b: ir.Body) -> u64 {
             if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
                 n += 1
             }
+        }
+    }
+    n
+}
+
+fn vl_branches(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for blk in b.blocks {
+        if let ir.Branch(..) = blk.term {
+            n += 1
         }
     }
     n
@@ -466,4 +483,238 @@ fn proven_empty_small_releases_are_elided_while_live_secret_and_escaped_stay() {
         }
     }
     assert(seen == 8 + 28)
+}
+
+@test
+fn proven_empty_inline_option_box_releases_are_elided_while_live_secret_and_escaped_stay() {
+    // Unconditionally moved Option[Box] (both None and Some) drops its dead tag check,
+    // Box release call, and unread move-clear stores, while mixed live/moved joins keep them.
+    let loop_code =
+        #|type Tree = Leaf(List[u64]) | Branch(List[Tree])
+        #|fn moved_none_loop(n: u64) -> List[Option[Box[Tree]]] {
+        #|    let mut out: List[Option[Box[Tree]]] = list.with_capacity(n)
+        #|    for _ in 0u64 .. n {
+        #|        let leaf: Option[Box[Tree]] = None
+        #|        list.push(mut out, take leaf)
+        #|    }
+        #|    take out
+        #|}
+        #|fn moved_some_loop(n: u64) -> List[Option[Box[Tree]]] {
+        #|    let mut out: List[Option[Box[Tree]]] = list.with_capacity(n)
+        #|    for i in 0u64 .. n {
+        #|        let leaf: Option[Box[Tree]] = Some(box.new(Leaf([i])))
+        #|        list.push(mut out, take leaf)
+        #|    }
+        #|    take out
+        #|}
+        #|fn mixed_opt_loop(n: u64, keep: bool) -> List[Option[Box[Tree]]] {
+        #|    let mut out: List[Option[Box[Tree]]] = list.with_capacity(n)
+        #|    for i in 0u64 .. n {
+        #|        let leaf: Option[Box[Tree]] = Some(box.new(Leaf([i])))
+        #|        if keep {
+        #|            list.push(mut out, take leaf)
+        #|        }
+        #|    }
+        #|    take out
+        #|}
+        #|
+    let (bs, fn_count) = vl_bodies(loop_code)
+    // moved_none_loop drops both dead Option[Box] slot releases (loop exit + grow-fail) and both
+    // unread move-clear stores, keeping only live `out` / in-flight Temp cleanups.
+    assert(vl_release_calls(bs[0], fn_count) == 3)
+    assert(vl_release_calls(bs[0], fn_count) + 2 <= vl_release_calls(bs[2], fn_count))
+    assert(vl_branches(bs[0]) < vl_branches(bs[2]))
+    assert(vl_zero_slot_stores(bs[0]) == 3)
+    assert(vl_release_calls(bs[1], fn_count) < vl_release_calls(bs[2], fn_count))
+    assert(vl_branches(bs[1]) < vl_branches(bs[2]))
+
+    // Option[Box[Secret[Bytes]]] must keep its release, tag check, and both move-clear stores.
+    let secret_code =
+        #|fn eat_opt(take x: Option[Box[Secret[Bytes]]]) { drop(take x) }
+        #|fn move_secret_opt(take s: Secret[Bytes]) {
+        #|    for _ in 0u64 .. 1 {
+        #|        let local: Option[Box[Secret[Bytes]]] = Some(box.new(take s))
+        #|        eat_opt(take local)
+        #|        return
+        #|    }
+        #|}
+        #|
+    let (sbs, sfn) = vl_bodies(secret_code)
+    assert(vl_release_calls(sbs[1], sfn) > 0)
+    assert(vl_branches(sbs[1]) > 0)
+    assert(vl_zero_slot_stores(sbs[1]) >= 2)
+
+    // Failure cleanup runs exactly once on live Option[Box[Note]], and mixed joins / escaped
+    // closures / shared loops stay balanced with zero leaks.
+    let mut runtime_code = clone(VL_DECLS)
+    string.push(
+        mut runtime_code,
+        #|fn live_opt_fail(out: Stdout, at: u64) -> u64 {
+        #|    let mut xs: List[OptBox] = list.new()
+        #|    for i in 0u64 .. 4 {
+        #|        let leaf: OptBox = if i % 2 == 0 { Some(box.new(note(out, i + 1))) } else { None }
+        #|        trip(at, i * 2 + 1)
+        #|        list.push(mut xs, take leaf)
+        #|        trip(at, i * 2 + 2)
+        #|    }
+        #|    list.len(xs)
+        #|}
+        #|fn mixed_opt_join(out: Stdout, at: u64, keep: bool) -> u64 {
+        #|    let mut xs: List[OptBox] = list.new()
+        #|    for i in 0u64 .. 3 {
+        #|        let leaf: OptBox = if i % 2 == 0 { Some(box.new(note(out, 200 + i))) } else { None }
+        #|        if keep {
+        #|            list.push(mut xs, take leaf)
+        #|        }
+        #|        trip(at, i + 1)
+        #|    }
+        #|    list.len(xs)
+        #|}
+        #|fn escaped_opt_box(out: Stdout, at: u64, take_it: bool) -> u64 {
+        #|    let mut item: OptBox = Some(box.new(note(out, 300)))
+        #|    let mut touch = scoped fn(id: u64) {
+        #|        trip(at, id)
+        #|        item = Some(box.new(note(out, id)))
+        #|    }
+        #|    touch(301)
+        #|    let mut sink: List[OptBox] = list.new()
+        #|    if take_it {
+        #|        list.push(mut sink, take item)
+        #|    }
+        #|    trip(at, 302)
+        #|    list.len(sink)
+        #|}
+        #|fn shared_opt_loop(out: Stdout, at: u64, flag: bool) -> u64 {
+        #|    let mut xs: List[OptBox] = list.new()
+        #|    let mut cur: OptBox = Some(box.new(note(out, 400)))
+        #|    for i in 0u64 .. 3 {
+        #|        let seen: u64 = match cur { Some(_) => 1, None => 0 }
+        #|        trip(at, i * 2 + 1)
+        #|        if flag || seen == 0 {
+        #|            list.push(mut xs, take cur)
+        #|            cur = if i % 2 == 0 { Some(box.new(note(out, 401 + i))) } else { None }
+        #|        } else {
+        #|            let next: OptBox = Some(box.new(note(out, 411 + i)))
+        #|            cur = take next
+        #|        }
+        #|        trip(at, i * 2 + 2)
+        #|    }
+        #|    list.len(xs)
+        #|}
+        #|fn main(out: Stdout) -> u64 {
+        #|    for at in 0u64 .. 10 {
+        #|        let n = match isolate(fn() -> u64 { live_opt_fail(out, at) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=OL \(at) \(n)\n")
+        #|    }
+        #|    for at in 0u64 .. 5 {
+        #|        let a = match isolate(fn() -> u64 { mixed_opt_join(out, at, true) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=MT \(at) \(a)\n")
+        #|        let b = match isolate(fn() -> u64 { mixed_opt_join(out, at, false) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=MF \(at) \(b)\n")
+        #|    }
+        #|    for at in 0u64 .. 6 {
+        #|        let a = match isolate(fn() -> u64 { escaped_opt_box(out, at, true) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=OET \(at) \(a)\n")
+        #|        let b = match isolate(fn() -> u64 { escaped_opt_box(out, at, false) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=OEF \(at) \(b)\n")
+        #|    }
+        #|    for at in 0u64 .. 8 {
+        #|        let a = match isolate(fn() -> u64 { shared_opt_loop(out, at, true) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=ST \(at) \(a)\n")
+        #|        let b = match isolate(fn() -> u64 { shared_opt_loop(out, at, false) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=SF \(at) \(b)\n")
+        #|    }
+        #|    7
+        #|}
+        #|
+        ,
+    )
+    let mut vm = rn_vm()
+    vm.fuel = 100 * RN_FUEL
+    let ran = rn_run_in(runtime_code, take vm)
+    if ran.result != Some([7u64]) || ran.leaked != 0 {
+        fail("inline option box live/escaped test leaves \(ran.leaked) blocks")
+    }
+    let mut seen = 0u64
+    let mut at = 0u64
+    while let Some((run, next)) = string.next_split(ran.out, at, "\n") {
+        at = next
+        if run == "" {
+            continue
+        }
+        seen += 1
+        if !vl_balanced(run) {
+            fail("unbalanced inline option box run: \(run)")
+        }
+    }
+    assert(seen == 10 + 10 + 12 + 16)
+
+    // Sweep every 8-byte allocation/growth limit boundary across list.push growth while a live
+    // Option[Box[Tick]] is held (must clean up exactly once) and right after `take` (no double
+    // free or leak). `Tick`'s drop writes a static literal so it allocates zero bytes under limit.
+    let grow_code =
+        #|resource type Sign { out: Stdout } drop(s) { let _ = stdout.write(s.out, "+;") }
+        #|resource type Tick { out: Stdout } drop(t) { let _ = stdout.write(t.out, "-;") }
+        #|type OptTick = Option[Box[Tick]]
+        #|fn make_tick(out: Stdout) -> Option[Box[Tick]] {
+        #|    match Sign(out: out) {
+        #|        Ok(_s) => {},
+        #|        Error(_) => return None,
+        #|    }
+        #|    match Tick(out: out) {
+        #|        Ok(take t) => Some(box.new(take t)),
+        #|        Error(_) => core.fail("tick"),
+        #|    }
+        #|}
+        #|fn grow_work(out: Stdout, take_before: bool) -> u64 {
+        #|    let mut xs: List[OptTick] = list.new()
+        #|    for _ in 0u64 .. 6 {
+        #|        let live: OptTick = make_tick(out)
+        #|        if take_before {
+        #|            list.push(mut xs, take live)
+        #|        } else {
+        #|            let empty: OptTick = None
+        #|            list.push(mut xs, take empty)
+        #|            let _ = take live
+        #|        }
+        #|    }
+        #|    list.len(xs)
+        #|}
+        #|fn main(out: Stdout) -> u64 {
+        #|    let a = match isolate(fn() -> u64 { grow_work(out, true) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|    let _ = stdout.write(out, "=GT\n")
+        #|    let b = match isolate(fn() -> u64 { grow_work(out, false) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|    let _ = stdout.write(out, "=GF\n")
+        #|    if a == 6 && b == 6 { 7 } else { 1 }
+        #|}
+        #|
+    let (gc, gbodies) = rn_lowered(grow_code)
+    let mut room = 0u64
+    let mut saw_refusal = false
+    loop {
+        let mut gvm = rn_vm()
+        gvm.fuel = 100 * RN_FUEL
+        rn_store(mut gvm, native.LIMIT, RN_NONE - room)
+        let gran = rn_start_in(take gvm, gc, gbodies)
+        if gran.leaked != 0 {
+            fail("growth failure at room \(room) leaked \(gran.leaked) blocks")
+        }
+        let mut gat = 0u64
+        while let Some((run, next)) = string.next_split(gran.out, gat, "\n") {
+            gat = next
+            if run == "" {
+                continue
+            }
+            if !vl_balanced(run) {
+                fail("unbalanced growth failure at room \(room): \(run)")
+            }
+        }
+        if gran.result == Some([7u64]) {
+            break
+        }
+        saw_refusal = true
+        room += 8
+        assert(room < 16384)
+    }
+    assert(saw_refusal)
 }
