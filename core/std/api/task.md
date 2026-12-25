@@ -28,115 +28,57 @@ program that joins a failed or cancelled task and reports why. `Fail(m)` reads
 reads its name: `Overflow`, `Bounds`, `Division`, `Unwrap`, `Cancelled`,
 `OutOfTime`, `Stack`. Causes added during cleanup are not rendered.
 
-## Grouped starts and first success
+## Joining and bounded fan-out
 
-`task.spawn_each(tasks, bytes n, take inputs, f)` reserves a handle list and tries
-one local child per input, in order, each with its own `n` byte grant. It returns
-`Ok(jobs)` or, at the first refusal, `Error((capacity, started, remaining))`.
-The caller owns both the started handles and the unstarted inputs, starting
-with the refused input. Earlier effects stand. Use a separate gate if work
-must wait for all participants.
+`task.value(take h)` joins a child and returns its value. If the child failed
+or was cancelled, the caller raises the child's entire cause chain, including
+the original sites and any cleanup failures. Use `task.join` when you need
+to inspect the outcome yourself.
 
 ```hirsel
-fn choose(tasks: Tasks, c: Clock, end: u64) -> u64 waits {
-    let a = task.spawn(tasks, bytes 4096, 1u64, read)
-    let b = task.spawn(tasks, bytes 4096, 2u64, read)
-    let report = task.join_first_ok([take a, take b], At(c, end))
-    result.unwrap(task.winner(take report))
-}
-
-fn read(take n: u64) -> Result[u64, u64] {
-    if n == 1 { Error(n) } else { Ok(n) }
-}
+pub fn task.value[R: send](take h: Task[R]) -> R waits
+pub fn task.map[X, R: send](
+    width: u64,
+    take inputs: List[X],
+    start: scoped fn(take X) -> Task[R] waits,
+) -> List[R] waits
+pub fn task.all[X, T: send, E: send](
+    width: u64,
+    take inputs: List[X],
+    start: scoped fn(take X) -> Task[Result[T, E]] waits,
+) -> Result[List[T], E] waits
 ```
 
-`task.join_first_ok(take jobs, until)` accepts local, helper and dedicated
-handles returning `Result[T, E]`. Empty input raises `Bounds`. It reserves the
-set and outcome storage before waiting, registers in input order and selects
-the first joined application success. Its `Race[Result[T, E]]` has two fields.
+Both functions call `start` in input order. It runs in the caller, so it can
+borrow local state and choose the budget and placement for each child.
+Only the values you pass to a spawn need to cross that spawn's boundary.
+At most `width` children are registered at once. Any completion frees a slot
+for the next input, even while the first child is still running.
 
-- `decision` is `Won(i)` for the zero-based winning input, `Exhausted` after
-  every child has lost, or `TimedOut` when the deadline wins.
-- `outcomes[i]` owns that input's complete join result, including application
-  errors, cancellation and all causes added by cleanup.
+- `map` returns every value in input order. Use it with a worker returning
+  `Result[T, E]` to collect all successes and errors in that order.
+- `all` returns `Ok(values)` in input order if every child succeeds. The first
+  `Error(e)` observed in completion order stops further starts. The operation
+  cancels the remaining children and waits for their cleanup under shield
+  before returning `Error(e)`. Which error wins may depend on scheduling.
+- Either operation cancels and drains its remaining children if a joined
+  child fails or is cancelled, then raises that child's causes as `value` does.
+  A failure in `start` also unwinds the set under shield.
 
-The decision is final before outstanding children are cancelled together and
-drained. A late success stays in the report. The deadline bounds selection
-only. Close any dependency requiring the caller before entering this operation.
-A compute-only child can delay return or exhaust shared steps. Give it a bound
-and explicit cancellation points. Caller cancellation at a wait aborts collection
-and cleans up the remaining work.
-
-`task.winner(take report)` moves the winner into `Ok(value)` and drops the other
-outcomes. On exhaustion or timeout it returns `Error(report)` intact.
-
-## Ordered fan-out
-
-```
-pub type Work[X] { budget: u64, input: X }
-pub type FanError[E] = Spawn(u64, Capacity) | Join(u64, JoinError) | Sink(u64, E)
-pub fn task.each_ordered[X: cross, R: cross, E](tasks: Tasks, width: u64, next: scoped fn() -> Option[Work[X]] waits, f: fn(take X) -> R waits, sink: scoped fn(take R) -> Result[(), E] waits) -> Result[u64, FanError[E]] waits
-pub fn task.map_ordered[X: cross, R: cross](tasks: Tasks, width: u64, take work: List[Work[X]], f: fn(take X) -> R waits) -> Result[List[R], FanError[Never]] waits
-pub fn task.part_range(n: u64, parts: u64, i: u64) -> (u64, u64)
-```
-
-`task.each_ordered` runs `f` on each item `next` yields, each in its own unit
-(`task.try_spawn_unit` with the item's `budget` as `bytes n`), with at most `width` units
-running at once, and hands each result to `sink` in the order `next` yielded the items.
-It returns how many results `sink` took. `task.map_ordered` does the same over a list and
-returns the results in the list's order. `task.part_range(n, parts, i)` is the `i`-th of
-`parts` contiguous ranges covering `0 .. n`, for splitting rows or blocks among units.
-
-- **Order.** Results reach `sink` in item order, whatever order the units finish in: the
-  oldest unit is joined first. With the same inputs the sink sees the same sequence at every
-  width, so a program's output does not depend on the width or the scheduler.
-- **Bound.** `next` is called only while fewer than `width` units run, so at most `width`
-  payloads, units and results are live. Each running unit holds its budget reserved from the
-  caller's limit (CONC-3, MEM-19) until it is joined, so `width` times the largest budget
-  must fit. `sink` runs in the caller while later items run. A `width` of 0 fails with `Fail`.
-- **Errors.** The first refused spawn (`Spawn(i, c)`, the item's payload dropped), unit that
-  ended `Failed` or `Cancelled` (`Join(i, e)`, with its cause chain) or sink error
-  (`Sink(i, e)`) stops the fan-out. `i` is the item's index. Every unit still running is
-  cancelled, then all are joined, before the error returns, and `next` is not called again.
-  `map_ordered` has no sink, so its `FanError[Never]` is never `Sink`.
-- **Ranges.** Each of `part_range`'s parts holds `n / parts` items, and the first
-  `n % parts` hold one more. Consecutive parts tile `0 .. n`. It never overflows, even at
-  `n` = u64 MAX. `parts` of 0 or `i >= parts` fails with `Fail`.
-- **Authority.** `tasks` alone. **Charging.** A deque of at most `width` handles, plus each
-  unit's reservation while it runs; `map_ordered` adds its result list.
+Width zero raises `Fail`. With a positive width, empty inputs return `[]` or
+`Ok([])` without creating a set. For `n` inputs, the set has capacity
+`min(width, n)`. The output and its ordering indices each have `n` slots.
 
 ```hirsel
-type Strip: cross {
-    first: u64,
-    rows: u64
-}
+fn square(take x: u64) -> u64 { x * x }
 
-fn render(take s: Strip) -> Bytes {
-    let mut out: Bytes = list.with_capacity(s.rows)
-    for row in s.first .. s.first + s.rows {
-        list.push(mut out, int.truncate(row % 251))
-    }
-    out
-}
-
-// Sixteen strips, four rendering at once, written in row order.
-fn render_rows(tasks: Tasks, out: Stdout, rows: u64) -> Result[u64, task.FanError[WriteError]] waits {
-    let mut part: u64 = 0
-    task.each_ordered(
-        tasks,
-        4,
-        fn() -> Option[task.Work[Strip]] waits {
-            if part == 16 {
-                return None
-            }
-            let (start, end) = task.part_range(rows, 16, part)
-            part += 1
-            Some(task.Work(budget: 65536 + end - start, input: Strip(first: start, rows: end - start)))
-        },
-        render,
-        fn(take pixels: Bytes) -> Result[(), WriteError] waits {
-            stdout.write_bytes(out, pixels)
-        },
-    )
+fn squares(tasks: Tasks, take xs: List[u64]) -> List[u64] waits {
+    task.map(4, take xs, fn(take x) {
+        task.spawn_unit(tasks, bytes 65536, x, square)
+    })
 }
 ```
+
+`task.part_range(n, parts, i)` gives the half-open interval for part `i` of
+`0 .. n`. The first `n % parts` intervals have one extra item. It raises
+`Fail` for zero parts or an index outside `0 .. parts`.

@@ -1,12 +1,6 @@
-// Prices `std.task.each_ordered` and prints one JSON object.
-//
-//   run WIDTH ITEMS ROUNDS            hand every result to the sink in order.
-//   stop WIDTH ITEMS ROUNDS AT        the sink refuses item AT. Later items wait until cancelled.
-//   check WIDTH ITEMS ROUNDS [AT]     the same, with a connection in each item that shows how it ended.
-//
-// Early items of every eight take longer, so units on several CPUs finish out of order.
-// Every mode checks the order, the width, the calls to the sink and the refund.
-
+// Prices ordered collection and fail-fast cancellation. In stop mode the prefix
+// completes before the failing batch starts so completion order cannot change
+// the number of admitted items or the checksum.
 const BUDGET: u64 = 65536
 
 /// More than the fan-out's own charges, and less than one more unit would need.
@@ -20,7 +14,6 @@ const WRITE: u8 = 74u8
 
 type Item: cross {
     id: u64,
-    wait: bool,
     ended: Option[Client[u64]]
 }
 
@@ -39,9 +32,6 @@ fn never() waits {
 }
 
 fn work(take item: Item) -> u64 waits {
-    if item.wait {
-        never()
-    }
     let value = mix(item.id)
     if let Some(to) = item.ended {
         result.unwrap(conn.try_send(to, item.id))
@@ -56,65 +46,90 @@ fn unused() -> u64 {
     }
 }
 
+fn room() -> u64 {
+    match (
+        bound bytes 1000000000 {
+            ()
+        }
+    ) {
+        Error(c) => c.available,
+        Ok(_) => fail("expected a bounded fan-out"),
+    }
+}
+
 type Tally: plain {
     admitted: u64,
     accepted: u64,
     peak: u64,
     order: u64,
-    refused: bool
+}
+
+fn stop_batch(take item: Item, at: u64) -> Result[u64, u64] waits {
+    if item.id != at {
+        never()
+    }
+    Error(work(take item))
+}
+
+fn ids(first: u64, end: u64) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(end - first)
+    for i in first .. end {
+        list.push(mut out, i)
+    }
+    out
 }
 
 fn fan(t: Tasks, width: u64, items: u64, at: u64, mut starts: List[Client[u64]]) -> Tally waits {
-    let state = cell.new(Tally(admitted: 0, accepted: 0, peak: 0, order: 0, refused: false))
-    let ran = bound bytes width * BUDGET + SLACK {
-        std.task.each_ordered(
-            t,
+    let count = std.order.min(items, at)
+    let prefix = ids(0, count)
+    let mut n = Tally(admitted: 0, accepted: 0, peak: 0, order: 0)
+    let ran = bound bytes width * BUDGET + SLACK + 16 * count {
+        let mut baseline = 0u64
+        let rows = std.task.map(
             width,
-            fn() -> Option[std.task.Work[Item]] waits {
-                let mut n = cell.get(state)
-                if n.refused {
-                    fail("asked for work after the sink failed")
+            take prefix,
+            fn(take id) {
+                assert(id == n.admitted)
+                if id == 0 {
+                    baseline = room()
                 }
-                if n.admitted == items {
-                    return None
-                }
-                let id = n.admitted
                 n.admitted += 1
-                n.peak = std.order.max(n.peak, n.admitted - n.accepted)
-                cell.set(state, n)
-                let ended = list.pop(mut starts)
-                Some(std.task.Work(
-                    budget: BUDGET,
-                    input: Item(id: id, wait: id > at, ended: take ended),
-                ))
-            },
-            work,
-            fn(take value: u64) -> Result[(), u64] waits {
-                let mut n = cell.get(state)
-                if n.refused {
-                    fail("called the sink after it failed")
+                let item = Item(id, ended: list.pop(mut starts))
+                let h = task.spawn_unit(t, bytes BUDGET, take item, work)
+                if n.admitted == std.order.min(width, count) {
+                    n.peak = (baseline - room()) / BUDGET
                 }
-                if n.accepted == at {
-                    n.refused = true
-                    cell.set(state, n)
-                    return Error(value)
-                }
-                n.accepted += 1
-                n.order = (n.order * 31 + value % 4294967296) % 4294967296
-                cell.set(state, n)
-                Ok(())
+                take h
             },
         )
+        for value in rows {
+            n.accepted += 1
+            n.order = (n.order * 31 + value % 4294967296) % 4294967296
+        }
     }
-    let n = cell.get(state)
-    match result.unwrap(take ran) {
-        Ok(done) => assert(!n.refused && done == items && n.accepted == items),
-        Error(
-            Sink(i, value),
-        ) => assert(n.refused && i == at && n.accepted == at && value == mix(at)),
-        Error(_) => fail("a unit was refused or failed"),
+    result.unwrap(take ran)
+    assert(n.accepted == count && n.admitted == count)
+    if at < items {
+        let tail = ids(at, items)
+        let stopped = bound bytes width * BUDGET + SLACK + 16 * (items - at) {
+            std.task.all(
+                width,
+                take tail,
+                fn(take id) {
+                    assert(id == n.admitted)
+                    n.admitted += 1
+                    n.peak = std.order.max(n.peak, n.admitted - at)
+                    let item = Item(id, ended: list.pop(mut starts))
+                    task.spawn_unit(t, bytes BUDGET, take item, at, stop_batch)
+                },
+            )
+        }
+        let Error(value) = result.unwrap(take stopped) else {
+            fail("missed the failed item")
+        }
+        assert(value == mix(at) && n.admitted - at == std.order.min(width, items - at))
     }
-    assert(n.peak <= width && n.admitted - n.accepted <= width)
+    assert(n.peak <= width)
     n
 }
 
@@ -180,7 +195,7 @@ pub fn main(argv: Args, t: Tasks, out: Stdout) -> Result[(), Exit] waits {
         ("stop", Some(at)) | ("check", Some(at)) if at < items => at,
         _ => return Error(Exit(status: USAGE)),
     }
-    let mut last = Tally(admitted: 0, accepted: 0, peak: 0, order: 0, refused: false)
+    let mut last = Tally(admitted: 0, accepted: 0, peak: 0, order: 0)
     let mut stopped = 0u64
     let before = unused()
     for _ in 0u64 .. rounds {

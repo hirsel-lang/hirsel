@@ -239,11 +239,23 @@ inbox order and appends them to the ready queue. This gives no global order acro
 units. A wake alone transfers no result or credit. Removing and reusing a slot
 cannot deliver an old end to its new occupant.
 
-The standard library extends `task` with [grouped starts and first success](../../core/std/api/task.md)
-and two convenience helpers
-([`std.task`](../../core/std/api/task.md)): `task.cancel_join(take h: Task[R]) -> Result[R, JoinError] waits`
-requests cancellation and joins `h` in one call, and `task.causes_text(causes: Causes) -> String`
-formats a `Causes` chain as a single readable line.
+The [standard task library](../../core/std/api/task.md) adds `task.value(take h)`,
+which joins and returns the child value or raises the child's full cause chain.
+`task.cancel_join(take h)` requests cancellation before joining and returns
+the outcome. `task.causes_text(cs)` formats the primary cause.
+
+`task.map(width, take inputs, start)` calls the scoped function `start` in input
+order and registers the task it returns. Any completion can release a slot.
+The result list follows input order. `task.all` takes children returning
+`Result[T, E]` and returns `Ok` of the ordered values or the first `Error`
+observed by `next`. To collect all errors in input order, use `map`.
+Width zero raises `Fail`. Positive widths reserve at most the input count
+in slots, with no set or starts for empty input.
+
+On the first observed child failure or cancellation, both operations stop
+starting children, cancel the rest and raise the original cause chain.
+`all` also stops and cancels on an application error. Set cleanup joins the
+remaining children under shield (CONC-8) before control returns to the caller.
 
 ```hirsel
 fn total(tasks: Tasks, take a: List[String]) -> Result[u64, JoinError] waits {

@@ -155,8 +155,8 @@ In `runtime`, the engines of these rows are variants of one loop or fan-out, so 
 |---|---|
 | `steps-sum` | The sum of 0 through 65,535 in a plain loop: `none` without a step bound, `fixed` with room to spare, `exact` with just enough steps, `short` with one too few, and `setup` for the part every engine pays before its loop |
 | `steps-codec` | The same, with a record encoded and decoded for each number |
-| `fanout` | `std.task.each_ordered` over 4,096 items at widths 1, 4 and 8 |
-| `fanout-stop` | The same, with a sink that refuses item 2,048 |
+| `fanout` | `std.task.map` over 4,096 items at widths 1, 4 and 8 |
+| `fanout-stop` | Collect 2,048 items with `std.task.map`, then use `std.task.all` to cancel the next batch on its first error |
 
 A change that moves `steps-sum` and not `steps-codec` is in the code of the loop. These rows
 count `instructions:u` on one CPU, and the same names with `-time` measure wall time. The

@@ -32,99 +32,103 @@ pub fn causes_text(cs: Causes) -> String {
     string.from("")
 }
 
-/// One item of an ordered fan-out: the child unit's byte limit (`spawn_unit`'s `bytes n`)
-/// and the payload moved into it.
-pub type Work[X] {
-    budget: u64,
-    input: X
-}
-
-/// Why an ordered fan-out stopped, with the index of the item it stopped at. `Spawn`: that
-/// item's unit was refused (its payload is dropped). `Join`: that item's unit ended `Failed`
-/// or `Cancelled`. `Sink`: the sink refused that item's result. Every unit still running is
-/// cancelled and joined before the error returns.
-pub type FanError[E] = Spawn(u64, Capacity) | Join(u64, JoinError) | Sink(u64, E)
-
-/// Runs f on each item next yields, each in its own unit (`task.try_spawn_unit` with the item's
-/// budget), with at most width units running at once, and hands each result to sink in the
-/// order next yielded the items. Returns how many results sink took. next is called only while
-/// fewer than width units run, so at most width payloads and results are live; sink runs in
-/// the caller while later items run. On the first refused spawn, failed unit or sink error,
-/// every running unit is cancelled and joined and next is not called again.
-/// Fails: Fail when width is 0. Alloc: a deque of at most width handles.
-/// Ex: `task.each_ordered(tasks, 4, next_block, render, write_block)?`
-pub fn each_ordered[X: cross, R: cross, E](
-    tasks: Tasks,
-    width: u64,
-    next: scoped fn() -> Option[Work[X]] waits,
-    f: fn(take X) -> R waits,
-    sink: scoped fn(take R) -> Result[(), E] waits,
-) -> Result[u64, FanError[E]] waits {
-    assert(width >= 1)
-    let mut running: Deque[Task[R]] = deque.with_capacity(width)
-    let mut spawned: u64 = 0
-    let mut done: u64 = 0
-    let mut more = true
-    loop {
-        while more && deque.len(running) < width {
-            let Some(take w) = next() else {
-                more = false
-                break
-            }
-            let Work(budget: n, input: take x) = take w
-            match task.try_spawn_unit(tasks, bytes n, take x, f) {
-                Ok(take h) => deque.push_back(mut running, take h),
-                Error((c, _)) => {
-                    stop(mut running)
-                    return Error(Spawn(spawned, c))
-                },
-            }
-            spawned += 1
-        }
-        let Some(take h) = deque.pop_front(mut running) else {
-            return Ok(done)
-        }
-        match task.join(take h) {
-            Ok(take r) => {
-                if let Error(take e) = sink(take r) {
-                    stop(mut running)
-                    return Error(Sink(done, take e))
-                }
-            },
-            Error(take j) => {
-                stop(mut running)
-                return Error(Join(done, take j))
-            },
-        }
-        done += 1
+/// Joins h, raising the child's full cause chain on failure or cancellation.
+pub fn value[R: send](take h: Task[R]) -> R waits {
+    match task.join(take h) {
+        Ok(take r) => take r,
+        Error(Failed(take cs)) | Error(Cancelled(take cs)) => fail_causes(take cs),
     }
 }
 
-/// Runs f on each item of work as each_ordered does, at most width units at once, and returns
-/// the results in work's order. Errors are each_ordered's; there is no sink, so never `Sink`.
-/// Fails: Fail when width is 0. Alloc: the result list, plus each_ordered's.
-/// Ex: `let sums = task.map_ordered(tasks, 8, take jobs, count_trees)?`
-pub fn map_ordered[X: cross, R: cross](
-    tasks: Tasks,
+/// Starts at most width children at once, refilling on any completion. Returns
+/// all values in input order, including any application errors. Width must be positive.
+pub fn map[X, R: send](
     width: u64,
-    take work: List[Work[X]],
-    f: fn(take X) -> R waits,
-) -> Result[List[R], FanError[Never]] waits {
-    let mut pending = take work
-    list.reverse(mut pending)
-    let mut out: List[R] = list.with_capacity(list.len(pending))
-    each_ordered(
-        tasks,
+    take inputs: List[X],
+    start: scoped fn(take X) -> Task[R] waits,
+) -> List[R] waits {
+    let rows: Result[
+        List[R],
+        Never,
+    ] = collect(
         width,
-        fn() -> Option[Work[X]] waits {
-            list.pop(mut pending)
+        take inputs,
+        start,
+        fn(take r: R) -> Result[R, Never] {
+            Ok(take r)
         },
-        f,
-        fn(take r: R) -> Result[(), Never] waits {
-            list.push(mut out, take r)
-            Ok(())
+    )
+    result.unwrap(take rows)
+}
+
+/// Like map, but the first observed Error cancels the group and is returned
+/// after cleanup. A failed or cancelled child raises its own causes in either operation.
+pub fn all[X, T: send, E: send](
+    width: u64,
+    take inputs: List[X],
+    start: scoped fn(take X) -> Task[Result[T, E]] waits,
+) -> Result[List[T], E] waits {
+    collect(
+        width,
+        take inputs,
+        start,
+        fn(take r: Result[T, E]) -> Result[T, E] {
+            take r
         },
-    )?
+    )
+}
+
+fn collect[X, R: send, T, E](
+    width: u64,
+    take inputs: List[X],
+    start: scoped fn(take X) -> Task[R] waits,
+    accept: scoped fn(take R) -> Result[T, E],
+) -> Result[List[T], E] waits {
+    assert(width > 0)
+    let n = list.len(inputs)
+    if n == 0 {
+        return Ok([])
+    }
+    let room = order.min(width, n)
+    let mut ids: List[u64] = list.with_capacity(n)
+    let mut out: List[T] = list.with_capacity(n)
+    list.reverse(mut inputs)
+    let mut pending: TaskSet[R] = result.unwrap(task.set(room))
+    while list.len(out) < n {
+        while task.len(pending) < room {
+            let Some(take x) = list.pop(mut inputs) else {
+                break
+            }
+            let _ = task.add(mut pending, start(take x))
+        }
+        let Done(id, take row) = task.next(mut pending, Never) else {
+            fail("missing task completion")
+        }
+        let accepted = match row {
+            Ok(take r) => accept(take r),
+            Error(Failed(take cs)) | Error(Cancelled(take cs)) => {
+                task.cancel_all(mut pending)
+                fail_causes(take cs)
+            },
+        }
+        match accepted {
+            Ok(take r) => {
+                list.push(mut ids, id)
+                list.push(mut out, take r)
+            },
+            Error(take e) => {
+                task.cancel_all(mut pending)
+                return Error(take e)
+            },
+        }
+    }
+    for i in 0u64 .. n {
+        while ids[i] != i {
+            let j = ids[i]
+            list.swap(mut ids, i, j)
+            list.swap(mut out, i, j)
+        }
+    }
     Ok(take out)
 }
 
@@ -148,121 +152,4 @@ pub fn part_range(n: u64, parts: u64, i: u64) -> (u64, u64) noalloc {
         start + size
     }
     (start, end)
-}
-
-// Cancels every running unit, then joins each, so they wind down together.
-fn stop[R: send](mut running: Deque[Task[R]]) waits {
-    for _ in 0 .. deque.len(running) {
-        let Some(take h) = deque.pop_front(mut running) else {
-            return
-        }
-        let mut c = take h
-        task.cancel(mut c)
-        deque.push_back(mut running, take c)
-    }
-    while let Some(take h) = deque.pop_front(mut running) {
-        let _ = task.join(take h)
-    }
-}
-
-/// Starts one local child per input, reserving n bytes for each. A refusal
-/// returns the running prefix and the unstarted suffix, both in input order.
-pub fn spawn_each[X: send, R: send](
-    tasks: Tasks,
-    bytes n: u64,
-    take inputs: List[X],
-    f: fn(take X) -> R waits,
-) -> Result[List[Task[R]], (Capacity, List[Task[R]], List[X])] {
-    let mut jobs: List[Task[R]] = list.with_capacity(list.len(inputs))
-    list.reverse(mut inputs)
-    while let Some(take x) = list.pop(mut inputs) {
-        match task.try_spawn(tasks, bytes n, take x, f) {
-            Ok(take h) => list.push(mut jobs, take h),
-            Error((cap, take back)) => {
-                list.push(mut inputs, take back)
-                list.reverse(mut inputs)
-                return Error((cap, take jobs, take inputs))
-            },
-        }
-    }
-    Ok(take jobs)
-}
-
-pub type Decision = Won(u64) | Exhausted | TimedOut
-
-pub type Race[R] {
-    decision: Decision,
-    outcomes: List[Result[R, JoinError]]
-}
-
-/// Selects the first joined Ok. The deadline bounds selection. Cancels the
-/// remaining children together, then collects every outcome in input order.
-/// An empty list raises Bounds.
-pub fn join_first_ok[T: send, E: send](
-    take jobs: List[Task[Result[T, E]]],
-    until: Until,
-) -> Race[Result[T, E]] waits {
-    let n = list.len(jobs)
-    let mut pending: TaskSet[Result[T, E]] = result.unwrap(task.set(n))
-    let mut indices: List[u64] = list.with_capacity(n)
-    let mut outcomes: List[Result[Result[T, E], JoinError]] = list.with_capacity(n)
-    for take h in take jobs {
-        let _ = task.add(mut pending, take h)
-    }
-    let mut decision: Decision = Exhausted
-    loop {
-        match task.next(mut pending, until) {
-            Done(i, take row) => {
-                let won = if let Ok(Ok(_)) = view row {
-                    true
-                } else {
-                    false
-                }
-                list.push(mut indices, i)
-                list.push(mut outcomes, take row)
-                if won {
-                    decision = Won(i)
-                    break
-                }
-            },
-            TimedOut => {
-                decision = TimedOut
-                break
-            },
-            Empty => break,
-        }
-    }
-    task.cancel_all(mut pending)
-    while let Done(i, take row) = task.next(mut pending, Never) {
-        list.push(mut indices, i)
-        list.push(mut outcomes, take row)
-    }
-    for i in 0u64 .. n {
-        while indices[i] != i {
-            let j = indices[i]
-            list.swap(mut indices, i, j)
-            list.swap(mut outcomes, i, j)
-        }
-    }
-    Race(decision: take decision, outcomes: take outcomes)
-}
-
-/// Moves the winning value out and drops the losing outcomes. If no child
-/// won, returns the complete report.
-pub fn winner[T, E](take report: Race[Result[T, E]]) -> Result[T, Race[Result[T, E]]] {
-    let Won(index) = report.decision else {
-        return Error(take report)
-    }
-    let mut i = index
-    let Race(decision: _, outcomes: take rows) = take report
-    for take row in take rows {
-        if i == 0 {
-            let Ok(Ok(take x)) = take row else {
-                fail("inconsistent race")
-            }
-            return Ok(take x)
-        }
-        i -= 1
-    }
-    fail("missing winner")
 }

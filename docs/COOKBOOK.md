@@ -530,56 +530,37 @@ Each served `transact` call is a `wire.call` span with a `store.txn` child per a
 
 ## 5. Task fan-out over channels and isolated units
 
-Tasks within a unit share nothing except values moved through `task.spawn`, channels, and
-`Arc`. For separate memory budgets, use `task.spawn_unit` with `cross` payload and result
-types. Use `Shared[T]` to share immutable values between units.
+Use `task.map` to collect every answer in input order. For workers returning
+`Result`, use `task.all` when one error makes the other answers useless.
+The first error observed cancels the remaining children and waits for their
+cleanup. A later input can finish first. Either way, any completion frees a
+slot, so a slow first child doesn't hold up the rest.
 
 ```hirsel
-fn worker(take input: Receiver[u64], take output: Sender[u64]) -> u64 waits {
-  let mut done: u64 = 0
-  while let Ok(x) = channel.receive(input) {
-    match channel.send(output, x * x) {
-      Ok(()) => { done += 1 },
-      Error(_) => break,
-    }
-  }
-  done
-}
-
-fn sum_unit(take xs: List[u64]) -> u64 {
-  let mut total: u64 = 0
-  for x in xs { total += x }
-  total
+fn square(take x: u64) -> Result[u64, String] {
+  if x > 4294967295 { return Error("square too large") }
+  Ok(x * x)
 }
 
 @test
-fn fan_out_and_unit(tasks: Tasks) -> Result[(), ()] waits {
-  let (tx_in, rx_in): (Sender[u64], Receiver[u64]) = channel.new(4)
-  let (tx_out, rx_out): (Sender[u64], Receiver[u64]) = channel.new(4)
-  let h = task.spawn(tasks, bytes 8192, take rx_in, take tx_out, worker)
+fn fan_out_and_unit(tasks: Tasks) -> Result[(), String] waits {
+  let squares = task.all(2, [1u64, 2, 3, 4], fn(take x) {
+    task.spawn(tasks, bytes 8192, x, square)
+  })?
+  assert(squares == [1u64, 4, 9, 16])
 
-  for n in 1u64 .. 5 {
-    result.unwrap(channel.send(tx_in, n))
-  }
-  drop(take tx_in)
-
-  let mut squares: List[u64] = list.new()
-  while let Ok(v) = channel.receive(rx_out) {
-    list.push(mut squares, v)
-  }
-  if result.unwrap(task.join(take h)) != 4 {
-    fail("expected 4 items")
-  }
-
-  let helper = task.spawn_unit(tasks, bytes 8192, take squares, sum_unit)
-  if result.unwrap(task.join(take helper)) != 30 {
-    fail("expected 1 + 4 + 9 + 16 = 30")
-  }
+  let answers = task.map(2, [2u64, 4294967296, 3], fn(take x) {
+    task.spawn_unit(tasks, bytes 8192, x, square)
+  })
+  assert(answers == [Ok(4u64), Error("square too large"), Ok(9u64)])
   Ok(())
 }
 ```
 
-For the channel fan-out recipe, list `Tasks` in `tests`'s `grants` in `hirsel.hdata`, then run `hirsel test --all --grant Tasks`.
+List `Tasks` in the test grants and run `hirsel test --all --grant Tasks`.
+Choose a positive width. The callback runs in the caller and sets each child's
+budget and placement. For a single child, `task.value(take h)` returns its
+value or raises its original causes, including any from cleanup.
 
 ### What crosses between units
 
@@ -626,7 +607,7 @@ fn accept_and_hand_off(
     let _ = conn.send(worker_tx, take s)
   }
   drop(take worker_tx)
-  Ok(result.unwrap(task.join(take worker)))
+  Ok(task.value(take worker))
 }
 ```
 
@@ -641,15 +622,13 @@ fn byte_len_unit(take buf: Shared[Bytes]) -> u64 {
 
 fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 waits {
   let shared_buf: Shared[Bytes] = shared.new(take payload)
-  let mut handles: List[Task[u64]] = list.new()
-  for _ in 0u64 .. workers {
-    let h = task.spawn_unit(tasks, bytes 4096, shared.share(shared_buf), byte_len_unit)
-    list.push(mut handles, take h)
-  }
+  let mut inputs: List[()] = []
+  for _ in 0u64 .. workers { list.push(mut inputs, ()) }
+  let sizes = task.map(4, take inputs, fn(take _) {
+    task.spawn_unit(tasks, bytes 4096, shared.share(shared_buf), byte_len_unit)
+  })
   let mut total: u64 = 0
-  for take h in handles {
-    total += result.unwrap(task.join(take h))
-  }
+  for size in sizes { total += size }
   total
 }
 ```

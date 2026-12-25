@@ -1313,9 +1313,10 @@ the parent's take applies the end, with its identity, result or causes,
 survivor charges and residual steps. These visits have no settled tape
 encoding. With recording active the shell refuses `task.set`, `add`,
 `remove`, `cancel_all`, `try_next`, `next`, `join_until` and set cleanup as
-unsupported before touching operands. Consequently `task.join_first_ok`
-cannot start selection. `task.spawn_each` uses ordinary `try_spawn` calls
-under their existing rules. No other recording or replay coverage changes.
+unsupported before touching operands. Thus `task.map` and `task.all` with
+nonempty inputs are refused at set creation, before the first call to
+`start`. Empty inputs need no set. `task.value` follows the recording rules
+for an ordinary join.
 
 The native runtime drains the mailbox at these sites, each with its kind:
 

@@ -18,7 +18,7 @@ raised it:
 | cause | raised by |
 |---|---|
 | `Overflow` | checked integer arithmetic, conversion and shift counts ([SEM-1](semantics.md#sem-1-integers)) |
-| `Bounds` | indexing and slicing out of range; `channel.new(0)`, a zero-capacity task set, `task.add` on a full set or an empty `task.join_first_ok` input; `conn.new` with `cap` 0, and a connection send whose item's content charge exceeds the connection's room ([CONC-17](tasks.md#conc-17-connections)) |
+| `Bounds` | indexing and slicing out of range; `channel.new(0)`, a zero-capacity task set or `task.add` on a full set; `conn.new` with `cap` 0, and a connection send whose item's content charge exceeds the connection's room ([CONC-17](tasks.md#conc-17-connections)) |
 | `Division` | integer division or remainder by zero |
 | `Unwrap` | [`option.unwrap`](../../core/core/option.hirsel) of `None`, [`result.unwrap`](../../core/core/result.hirsel) of `Error` ([core](core.md#contracts-the-signatures-do-not-state)) |
 | `Fail(text)` | `fail(msg)`, which has type `Never`; `assert(cond)` when `cond` is false, with the fixed text `assert` ([core](core.md#contracts-the-signatures-do-not-state)); a loop limit reached, with the fixed text `loop limit` at its `limit` ([LANG-16](language.md#lang-16-loops)); a foreign call refused by its handle checks, with one of the fixed texts `foreign handle released`, `foreign handle in use`, `foreign handle of another kind` and `foreign pointer already held` ([FFI-6](foreign.md#ffi-6-handles)), or `foreign call needs a host Dir` (the `sqlite` package's slice 2); for contained code, `foreign instance discarded`, `contained loans exceed linear memory`, `contained loan area out of bounds` and, on unbounded fuel exhaustion, `contained trap: out of fuel` ([FFI-12](foreign.md#ffi-12-the-contained-abi) to [FFI-14](foreign.md#ffi-14-determinism-traps-and-replay)) |
@@ -161,6 +161,9 @@ the next value. The chain is delivered whole to the joiner (FAIL-14). Cleaning n
 replaces the primary cause, and no cause is dropped.
 
 `core.fail_causes(take cs)` consumes a delivered `Causes` value and raises the chain again. It preserves the order, sites, messages and funding of its cells and has type `Never`.
+`std.task.value`, `std.task.map` and `std.task.all` use this operation for a
+failed or cancelled child. An application `Error(e)` is an ordinary value
+for `map` and causes `all` to return that error after sibling cleanup.
 
 A cause is stored in a **cause cell**. Propagating a failure moves the existing chain and
 reserves nothing. A cell is reserved only with an obligation that can add a cause: each
