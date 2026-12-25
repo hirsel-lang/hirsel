@@ -687,17 +687,19 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     for (unsigned round = 0; round < GROUPS; ++round) {
         Word opts[4] = {16UL | (2048UL << 32), 262144UL | (262144UL << 32)};
         Buffer keys = {members, 0, UNITS};
+        int fd = next_descriptor();
         Address a = hirsel_core_host_udp_bind_group(ctx, 2, 0, 0, HOST, 0, opts, UNITS, 0, &keys, 0);
         assert(!a.status && !a.error && a.port && keys.len == UNITS);
+        struct sockaddr_in addr;
+        socklen_t len = sizeof addr;
+        assert(!getsockname(fd, (void *)&addr, &len));
+        assert(addr.sin_family == AF_INET && addr.sin_addr.s_addr == htonl(HOST) && addr.sin_port == htons(a.port));
         group_port = a.port;
         memset(seen, 0, sizeof seen);
         together(ctx, datagrams);
         assert(!hirsel_core_live_sockets(cfg));
-        // The last member closed the shared descriptor, so the port is free again.
-        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        struct sockaddr_in addr = loopback(a.port);
-        assert(fd >= 0 && !bind(fd, (void *)&addr, sizeof addr));
-        close(fd);
+        // Another process may already own the port. Check the shared descriptor itself.
+        assert(getsockname(fd, (void *)&addr, &len) == -1 && errno == EBADF);
     }
     Word opts[4] = {16UL | (2048UL << 32), 262144UL | (262144UL << 32)};
     Buffer keys = {members, 0, UNITS};
