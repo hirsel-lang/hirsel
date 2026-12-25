@@ -1,5 +1,6 @@
 import Places.Bindings
 import Places.RecipeFixtures
+import Places.RelayPolicy
 import Lean.Elab.Command
 
 /-! The build fails when a theorem here rests on more than Lean's own three axioms. -/
@@ -10,7 +11,19 @@ run_cmd do
   let env ← getEnv
   for name in [`Places.Recipe.walk_exact, `Places.Recipe.Input.accepted_exact,
       `Places.Recipe.Input.sharing_preserves_all, `Places.Recipe.Input.accepted_slots,
-      `Places.Recipe.distinct_assemblies] do
+      `Places.Recipe.distinct_assemblies,
+      `Places.under_refl, `Places.under_trans, `Places.delegation_chain_monotone,
+      `Places.delegation_closure_monotone, `Places.absent_right_never_regained,
+      `Places.revoked_grant_cannot_delegate,
+      `Places.RelayPolicy.asciiLower_idem, `Places.RelayPolicy.stripSensitive_idem,
+      `Places.RelayPolicy.relayRequest_strips_sensitive,
+      `Places.RelayPolicy.relayRequest_preserves_safe,
+      `Places.RelayPolicy.relayResponse_strips_origin_state,
+      `Places.RelayPolicy.relay_compose_boundary,
+      `Places.RelayPolicy.request_predicate_leaks_set_cookie,
+      `Places.RelayPolicy.response_predicate_leaks_cookie,
+      `Places.RelayPolicy.case_sensitive_strip_leaks_mixed_case,
+      `Places.RelayPolicy.unvalidated_post_strip_addition_leaks] do
     unless (env.find? name).any (·.isTheorem) do throwError "missing theorem {name}"
   let mut theorems : Nat := 0
   for (name, info) in env.constants.toList do

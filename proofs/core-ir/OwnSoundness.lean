@@ -3,6 +3,7 @@ import OwnSoundness.ProgFixture
 import OwnSoundness.Statements
 import OwnSoundness.Correspondence
 import OwnSoundness.ShippingBinding
+import OwnSoundness.ParallelBorrow
 
 /-!
 # Soundness of an ownership analysis over CoreIR-shaped bodies, joins included
@@ -61,6 +62,9 @@ analysis that passes every check, over tables that pass the checks of `Prog.wf`.
 * `FieldBorrow`: field paths, named parts, permission containment, and live
   view preservation and invalidation. `ShippingBinding.fieldAnchor` enumerates
   the cases checked against the compiler by `shipping_field_cases`.
+* `ParallelBorrow`: simultaneous field borrows and partitioned mutable splits,
+  pointer-lifetime containment against `.staleBorrow`, and an unbounded lexical
+  scope stack (`ScopeStack.run_preserves`, `ScopeStack.outer_drop_dangles`).
 
 ## Axioms
 
@@ -345,5 +349,47 @@ info: 'Hirsel.CoreIR.Own.ShippingBinding.field_refused_faults' depends on axioms
 -/
 #guard_msgs in
 #print axioms ShippingBinding.field_refused_faults
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.parallel_disjoint_writes' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.parallel_disjoint_writes
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.parallel_overlap_fault' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.parallel_overlap_fault
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.split_borrows_disjoint' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.split_borrows_disjoint
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.scope_pointer_lifo_safe' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.scope_pointer_lifo_safe
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.scope_pointer_escape_fault' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.scope_pointer_escape_fault
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.ScopeStack.run_preserves' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.ScopeStack.run_preserves
+
+/--
+info: 'Hirsel.CoreIR.Own.ParallelBorrow.ScopeStack.outer_drop_dangles' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ParallelBorrow.ScopeStack.outer_drop_dangles
 
 end Hirsel.CoreIR.Own

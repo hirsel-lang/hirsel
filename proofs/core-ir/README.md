@@ -46,6 +46,7 @@ theorem of "What is proved" is removed or its statement changes (`OwnSoundness/S
 | `OwnSoundness/ProgFixture.lean` | Frozen bodies read off the earlier analysis, with their verdicts. Nothing regenerates it. |
 | `OwnSoundness/Correspondence.lean` | Source bodies over one resource, their `Prog`s, verdicts and source-rule refusals, and the table the shipping agreement law runs. |
 | `OwnSoundness/FieldBorrow.lean` | Static record fields, permissions and result paths for a single receiver, and proofs for a loan followed by mutation and use. |
+| `OwnSoundness/ParallelBorrow.lean` | Simultaneous disjoint field borrows, partitioned mutable splits, scope-pointer LIFO lifetime containment against `.staleBorrow`, and unbounded lexical `ScopeStack` safety. |
 | `OwnSoundness/ShippingBinding.lean` | Pointer joins (`joins := [0]`), anchor rewrites and view holds (OWN-20, R3), field cases (`fieldAnchor`), failing-path finalization, and checked-body/revision evidence binding (`CheckedBinding`). |
 | `OwnSoundness/ExplicitDrop.lean` | One slot under explicit drop and its source rule. |
 | `OwnSoundness/Statements.lean` | The full statement of each theorem under "What is proved", proved by the theorem. |
@@ -88,6 +89,8 @@ from the entry of the body to the configuration `c`.
 | `ShippingBinding.field_accepted_sound`, `field_refused_faults` | Each field program with no expected fault is `Accepted` and fault-free. Each expected fault is reachable and implies `¬ Accepted`. |
 | `ShippingBinding.fail_path_accepted_sound`, `fail_path_refused_faults` | Failing-path cleanup CFG cases: accepted cases are `Accepted` and finalize exact-once on both normal and error paths; refused cases reach `.doubleDrop`/`.useAfterDrop` and are `¬ Accepted`. |
 | `ShippingBinding.binding_matches_iff` | A well-formed `CheckedBinding` matches iff selector, `sourcesSha256`, `bodySha256`, `codeSha256`, `imageSha256`, `producerSha256`, and `memberRevision` all agree; unanchored or stale bindings are rejected. |
+| `ParallelBorrow.parallel_disjoint_writes`, `parallel_overlap_fault`, `split_borrows_disjoint` | Two simultaneous disjoint field borrows admit independent writes without faulting (`Accepted`); any overlap between either borrow and either write reaches `.danglingView` and rules out `Accepted`; apart mutable partitions never alias and admit bidirectional disjoint writes. |
+| `ParallelBorrow.scope_pointer_lifo_safe`, `scope_pointer_escape_fault`, `ScopeStack.run_preserves`, `ScopeStack.outer_drop_dangles` | Walking a slot-anchored pointer before `dead` is `Accepted` and fault-free while walking after `dead` reaches `.staleBorrow` (`¬ Accepted`); arbitrary nested LIFO `ScopeStack` operations preserve lifetime containment (`anchorDepth ≤ holderDepth < depth`), whereas dropping an outer slot out of order breaks `WellScoped`. |
 
 All rest on `propext`, `Classical.choice` and `Quot.sound` at most.
 

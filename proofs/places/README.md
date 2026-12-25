@@ -49,9 +49,18 @@ alone. `Places/AxiomAudit.lean` fails the build if a theorem here depends on any
 - **Identity.** `one_birth_per_key`, `retired_for_ever`,
   `late_retry_is_gone`, `reuse_is_a_fresh_birth`,
   `restored_store_refuses_old_requests`.
-- **Attenuation.** `delegation_restricts`, `descendants_share_one_budget`,
-  `revocation_reaches_descendants`, `revocation_spares_a_sibling`,
-  `authority_is_never_made`, `bytes_confer_nothing`.
+- **Attenuation.** `delegation_restricts`, `under_refl`, `under_trans`,
+  `delegation_chain_monotone`, `delegation_closure_monotone`,
+  `absent_right_never_regained`, `revoked_grant_cannot_delegate`,
+  `descendants_share_one_budget`, `revocation_reaches_descendants`,
+  `revocation_spares_a_sibling`, `authority_is_never_made`, `bytes_confer_nothing`.
+- **Relay header policy.** `Places/RelayPolicy.lean` proves request-vs-response
+  header-redaction predicate separation (`relayRequest_strips_sensitive`,
+  `relayRequest_preserves_safe`, `relayResponse_strips_origin_state`,
+  `relay_compose_boundary`, `asciiLower_idem`, `stripSensitive_idem`) and
+  negative controls (`request_predicate_leaks_set_cookie`,
+  `response_predicate_leaks_cookie`, `case_sensitive_strip_leaks_mixed_case`,
+  `unvalidated_post_strip_addition_leaks`).
 - **Typed references.** `bound_reference_is_exact`,
   `reference_reaches_only_its_birth`, `retired_reference_never_rebinds`.
 - **Bindings.** `binding_never_moves`, `another_birth_closes`,

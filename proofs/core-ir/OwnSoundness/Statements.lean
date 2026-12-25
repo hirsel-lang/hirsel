@@ -2,6 +2,7 @@ import OwnSoundness.Sound
 import OwnSoundness.Exec
 import OwnSoundness.ExplicitDrop
 import OwnSoundness.ShippingBinding
+import OwnSoundness.ParallelBorrow
 
 /-!
 # The statements of the headline theorems
@@ -355,5 +356,61 @@ example (dedicated : Bool) :
   · cases dedicated <;> decide +kernel
 
 end ShippingBinding.Transfer
+
+open FieldBorrow ParallelBorrow in
+example {origin1 origin2 : Pl} {target1 target2 : FieldPath}
+    (h11 : overlap origin1 (place target1) = false)
+    (h12 : overlap origin1 (place target2) = false)
+    (h21 : overlap origin2 (place target1) = false)
+    (h22 : overlap origin2 (place target2) = false) :
+    Accepted (parallelProgram origin1 origin2 target1 target2) ∧
+    ∀ k, ¬ Reachable (parallelProgram origin1 origin2 target1 target2) (.fault k) :=
+  parallel_disjoint_writes h11 h12 h21 h22
+
+open FieldBorrow ParallelBorrow in
+example {origin1 origin2 target1 target2 : FieldPath}
+    (h : overlap (place origin1) (place target1) = true ∨
+      overlap (place origin1) (place target2) = true ∨
+      overlap (place origin2) (place target1) = true ∨
+      overlap (place origin2) (place target2) = true) :
+    Reachable (parallelProgram (place origin1) (place origin2) target1 target2)
+      (.fault .danglingView) ∧
+    ¬ Accepted (parallelProgram (place origin1) (place origin2) target1 target2) :=
+  parallel_overlap_fault h
+
+open FieldBorrow ParallelBorrow in
+example {w1 w2 : List FieldPath} {p1 p2 : FieldPath}
+    (sep : apart w1 w2 = true)
+    (hp1 : covers w1 (place p1) = true) (hp2 : covers w2 (place p2) = true) :
+    overlap (place p1) (place p2) = false ∧
+    Accepted (FieldBorrow.program (place p1) p2 .write) ∧
+    (∀ k, ¬ Reachable (FieldBorrow.program (place p1) p2 .write) (.fault k)) ∧
+    Accepted (FieldBorrow.program (place p2) p1 .write) ∧
+    (∀ k, ¬ Reachable (FieldBorrow.program (place p2) p1 .write) (.fault k)) :=
+  split_borrows_disjoint sep hp1 hp2
+
+open ParallelBorrow in
+example :
+    Accepted (scopePointerProg true) ∧
+    ∀ k, ¬ Reachable (scopePointerProg true) (.fault k) :=
+  scope_pointer_lifo_safe
+
+open ParallelBorrow in
+example :
+    Reachable (scopePointerProg false) (.fault .staleBorrow) ∧
+    ¬ Accepted (scopePointerProg false) :=
+  scope_pointer_escape_fault
+
+open ParallelBorrow in
+example {s : ScopeStack} (h : ScopeStack.WellScoped s) (ops : List ScopeStack.ScopeOp) :
+    ScopeStack.WellScoped (s.run ops) :=
+  ScopeStack.run_preserves h ops
+
+open ParallelBorrow in
+example :
+    let s := ScopeStack.empty.run [.enter, .alloc, .enter, .lend ⟨0, 0⟩]
+    let broken := { s with slots := s.slots.filter (fun sl => sl.id ≠ 0) }
+    ScopeStack.WellScoped s ∧ ¬ ScopeStack.WellScoped broken :=
+  ScopeStack.outer_drop_dangles
 
 end Hirsel.CoreIR.Own
