@@ -281,6 +281,7 @@ fn reach(
         let (
             core_direct.Unit(graph: g, drops: generated, recipes: callbacks),
             take prepared,
+            take forwarded,
         ) = projected_body(a, name, id, d, raw, index, refused, target, allow, mut leaves)?
         // The entire ordered group binds local references, including cycles.
         let mut state = hirsel_mod.framed(b"hirsel.direct.recipes.v1")
@@ -357,6 +358,9 @@ fn reach(
                     None,
                 )?,
             )
+        }
+        for target in forwarded {
+            list.push(mut drops, clone(target))
         }
         let mut next = callees(a, g, drops)?
         let Some(lb) = view a.module.functions[d.function].body else {
@@ -631,12 +635,13 @@ fn fixed_descriptor(
 // any order.
 fn passed(name: String, take g: hcompiler.ir.Body) -> Result[hcompiler.ir.Body, String] {
 
-    Ok(
-        hcompiler.lower.settle_recipe(take g, false)
-            ?=> |take why| {
-                "\(name): \(hcompiler.lower.rewrite_diagnostic(take why))"
-            },
-    )
+    let mut b = hcompiler.lower.settle_recipe(take g, false)
+        ?=> |take why| "\(name): \(hcompiler.lower.rewrite_diagnostic(take why))"
+    if sink_carry(mut b) {
+        hcompiler.ir.validate(b, hcompiler.ir.After)
+            ?=> |take why| "\(name): \(hcompiler.lower.rewrite_diagnostic(take why))"
+    }
+    Ok(take b)
 }
 
 // Select and check while the one decoded body is live. Function calls and
@@ -1171,10 +1176,35 @@ fn project_link(
     Ok(take image)
 }
 
+const FORWARD_CALLS: u64 = 3
+
 type Leaf {
+    // Call row and closed identity in the wrapper's module.
+    forward: List[(u64, String, Hash)],
     body: hcompiler.ir.Body,
     first: u64,
     drops: List[(u32, hcompiler.ir.Body)],
+}
+
+fn forwarding(a: Admitted, g: hcompiler.ir.Body) -> Option[Leaf] {
+    if list.is_empty(g.calls)
+        || list.len(g.calls) > FORWARD_CALLS
+        || !hcompiler.lower.recipe_leaf(g, 0, list.len(a.module.functions)) {
+        return None
+    }
+    // All direct rows have to name members here. The other leaf form
+    // accepts only generated cleanup indices, never a mixture of the two.
+    let mut next: List[(u64, String, Hash)] = []
+    for k in 0u64 .. list.len(g.calls) {
+        let hcompiler.ir.Direct(j) = g.calls[k].callee else {
+            continue
+        }
+        let Ok((take name, id)) = instance(a.module, int.widen(j)) else {
+            return None
+        }
+        list.push(mut next, (k, take name, id))
+    }
+    Some(Leaf(forward: take next, body: clone(g), first: 0, drops: []))
 }
 
 // reach releases the raw body once its last definition is visited. Cache
@@ -1192,7 +1222,7 @@ fn remember_leaf(
     let leaf = if eligible
         && list.is_empty(unit.recipes)
         && hcompiler.lower.recipe_leaf(unit.graph, first, list.len(unit.drops)) {
-        Some(Leaf(body: clone(unit.graph), first: first, drops: clone(unit.drops)))
+        Some(Leaf(forward: [], body: clone(unit.graph), first: first, drops: clone(unit.drops)))
     } else {
         None
     }
@@ -1210,9 +1240,10 @@ fn projected_body(
     target: Target,
     allow: bool,
     mut leaves: Map[Hash, Option[Leaf]],
-) -> Result[(core_direct.Unit, Option[PackedBody]), String] {
+) -> Result[(core_direct.Unit, Option[PackedBody], List[(String, Hash)]), String] {
     let sites = resolve_sites(raw, d.body, d.function)
     let mut unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
+    let mut extra: List[(String, Hash)] = []
     if allow
         && d.inline != LeafBody
         && splice_calls(
@@ -1224,6 +1255,7 @@ fn projected_body(
             mut leaves,
             mut unit.drops,
             d.inline != Wrapper,
+            mut extra,
         )? {
         let written = replace(mut unit.graph, hcompiler.ir.empty())
         if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
@@ -1231,8 +1263,11 @@ fn projected_body(
             if d.inline == Wrapper {
                 remember_leaf(mut leaves, id, list.len(a.module.functions), unit, true)
             }
-            if let Ok(take code) = packed_plan(target, name, unit.graph, 0, false, true) {
-                return Ok((take unit, Some(take code)))
+            let threaded = thread_constants(mut unit.graph)
+            if !threaded || result.is_ok(hcompiler.ir.validate(unit.graph, hcompiler.ir.After)) {
+                if let Ok(take code) = packed_plan(target, name, unit.graph, 0, false, true) {
+                    return Ok((take unit, Some(take code), take extra))
+                }
             }
         }
         // An expanded frame or graph may exceed a limit the original caller met.
@@ -1240,10 +1275,13 @@ fn projected_body(
     }
     let written = replace(mut unit.graph, hcompiler.ir.empty())
     unit.graph = passed(name, take written)?
+    if allow && d.inline == Wrapper && list.is_empty(unit.recipes) && !map.contains(leaves, id) {
+        map.insert(mut leaves, id, forwarding(a, unit.graph))
+    }
     if allow && d.inline != NoInline {
         remember_leaf(mut leaves, id, list.len(a.module.functions), unit, d.inline == LeafBody)
     }
-    Ok((take unit, None))
+    Ok((take unit, None, []))
 }
 
 fn small_leaf(
@@ -1266,11 +1304,23 @@ fn small_leaf(
     }
     let mut body = take g
     let mut generated = take drops
-    // Only raw leaves are eligible inside a wrapper. After compaction
-    // recipe_leaf rejects any surviving direct call except local cleanup.
+    // A wrapper can absorb raw leaves or forward its original calls.
+    // Never expand another wrapper while preparing one.
     let leaf = if d.inline == Wrapper {
-        if !splice_calls(mut body, a, raw, index, refused, mut leaves, mut generated, false)? {
-            return Ok(None)
+        let mut extra: List[(String, Hash)] = []
+        if !splice_calls(
+            mut body,
+            a,
+            raw,
+            index,
+            refused,
+            mut leaves,
+            mut generated,
+            false,
+            mut extra,
+        )? {
+            let g = passed(name, take body)?
+            return Ok(forwarding(a, g))
         }
         let Ok(take settled) = hcompiler.lower.settle_recipe(take body, true) else {
             return Ok(None)
@@ -1283,7 +1333,7 @@ fn small_leaf(
     if !hcompiler.lower.recipe_leaf(leaf, first, list.len(generated)) {
         return Ok(None)
     }
-    Ok(Some(Leaf(body: take leaf, first: first, drops: take generated)))
+    Ok(Some(Leaf(forward: [], body: take leaf, first: first, drops: take generated)))
 }
 
 fn splice_calls(
@@ -1295,6 +1345,7 @@ fn splice_calls(
     mut leaves: Map[Hash, Option[Leaf]],
     mut generated: List[(u32, hcompiler.ir.Body)],
     wrappers: bool,
+    mut extra: List[(String, Hash)],
 ) -> Result[bool, String] {
     let size = list.len(b.insts)
     if size >= 2048
@@ -1313,6 +1364,7 @@ fn splice_calls(
         384u64
     }
     let mut changed = false
+    let mut pending: List[u64] = []
     let blocks = list.len(b.blocks)
     for i in 0u64 .. blocks {
         let r = b.blocks[i].insts
@@ -1362,9 +1414,14 @@ fn splice_calls(
                 continue
             }
             let drops = list.len(a.module.functions) + list.len(generated)
+            let at = list.len(b.calls)
             if let Some(
                 after,
             ) = hcompiler.lower.splice_leaf(mut b, block, k, g, leaf.first, drops) {
+                for (offset, name, key) in leaf.forward {
+                    list.push(mut pending, at + offset)
+                    list.push(mut extra, (clone(name), key))
+                }
                 for glue in leaf.drops {
                     list.push(mut generated, clone(glue))
                 }
@@ -1374,5 +1431,208 @@ fn splice_calls(
             }
         }
     }
+    // Finalize forwarded indices after the last splice has added its
+    // cleanup rows, before settle_recipe compacts the call table.
+    let base = list.len(a.module.functions) + list.len(generated)
+    for i in 0u64 .. list.len(pending) {
+        b.calls[pending[i]].callee = hcompiler.ir.Direct(int.narrow(base + i))
+    }
     Ok(changed)
+}
+
+// Branch just this incoming edge of an inlined result test. Keep its
+// parameter bindings and defined words for either continuation. Other
+// predecessors, including failures, still run the original test.
+fn thread_constants(mut g: hcompiler.ir.Body) -> bool {
+    let n = list.len(g.blocks)
+    let mut changed = false
+    for i in 0u64 .. n {
+        let block = g.blocks[i]
+        let hcompiler.ir.Jump(j) = block.term else {
+            continue
+        }
+        let edge = g.edges[int.widen(j.id)]
+        if block.insts.len == 0 || edge.args.len == 0 {
+            continue
+        }
+        let hcompiler.ir.Const(
+            result: v,
+            bits: bits,
+        ) = g.insts[hcompiler.ir.end(block.insts) - 1] else {
+            continue
+        }
+        let target: u64 = int.widen(edge.target.id)
+        let entry = g.blocks[target]
+        if entry.params.len != edge.args.len {
+            continue
+        }
+        let mut test = entry
+        if let hcompiler.ir.Jump(mid) = entry.term && entry.insts.len == 0 {
+            let onward = g.edges[int.widen(mid.id)]
+            let blk = g.blocks[int.widen(onward.target.id)]
+            if blk.params.len != 0 {
+                continue
+            }
+            test = blk
+        }
+        let hcompiler.ir.Branch(condition: c, yes: yes, no: no) = test.term else {
+            continue
+        }
+        let mut arg = c
+        let mut take_yes = bits != 0
+        if test.insts.len == 2 {
+            let k: u64 = int.widen(test.insts.start)
+            let hcompiler.ir.Const(result: a, bits: other) = g.insts[k] else {
+                continue
+            }
+            let hcompiler.ir.Compare(
+                op: op,
+                ty: hcompiler.ir.U64,
+                result: r,
+                left: x,
+                right: y,
+            ) = g.insts[k + 1] else {
+                continue
+            }
+            if r != c || y != a || x == a || (op != hcompiler.ir.Ne && op != hcompiler.ir.Eq) {
+                continue
+            }
+            arg = x
+            take_yes = (bits == other) == (op == hcompiler.ir.Eq)
+        } else if test.insts.len != 0 {
+            continue
+        }
+        let mut found = false
+        for k in 0u64 .. int.widen(entry.params.len) {
+            if hcompiler.ir.param(g, target, k) == arg {
+                if found || g.pool[int.widen(edge.args.start) + k] != v {
+                    found = false
+                    break
+                }
+                found = true
+            }
+        }
+        if !found {
+            continue
+        }
+        let to = if take_yes {
+            yes
+        } else {
+            no
+        }
+        let jump = hcompiler.ir.EdgeId(id: int.narrow(list.len(g.edges)))
+        let pass = g.edges[int.widen(to.id)]
+        list.push(mut g.edges, pass)
+        let clone_id = hcompiler.ir.BlockId(id: int.narrow(list.len(g.blocks)))
+        let at: u32 = int.narrow(list.len(g.insts))
+        for k in int.widen(test.insts.start) .. hcompiler.ir.end(test.insts) {
+            let inst = if k == int.widen(test.insts.start) {
+                g.insts[k]
+            } else {
+                hcompiler.ir.Const(
+                    result: c,
+                    bits: if take_yes {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )
+            }
+            let origin = g.origins[k]
+            list.push(mut g.insts, inst)
+            list.push(mut g.origins, origin)
+        }
+        let insts = hcompiler.ir.Range(start: at, len: test.insts.len)
+        list.push(
+            mut g.blocks,
+            hcompiler.ir.Block(params: entry.params, insts: insts, term: hcompiler.ir.Jump(jump)),
+        )
+        list.push(mut g.raises, 0)
+        g.blocks[i].term = hcompiler.ir.Jump(hcompiler.ir.EdgeId(id: int.narrow(list.len(g.edges))))
+        list.push(mut g.edges, hcompiler.ir.Edge(target: clone_id, args: edge.args))
+        changed = true
+    }
+    changed
+}
+
+// A single push uses len >= capacity for the decision. Keep its separate
+// carry calculation only on the edge that computes a new capacity.
+fn sink_carry(mut b: hcompiler.ir.Body) -> bool {
+    for i in 1u64 .. list.len(b.blocks) {
+        let prev = b.blocks[i - 1]
+        if prev.insts.len < 2 || b.blocks[i].params.len != 0 {
+            continue
+        }
+        let hcompiler.ir.Branch(condition: c, yes: y, no: n) = prev.term else {
+            continue
+        }
+        if int.widen(b.edges[int.widen(y.id)].target.id) != i {
+            continue
+        }
+        let k = hcompiler.ir.end(prev.insts) - 2
+        let hcompiler.ir.Compare(
+            op: hcompiler.ir.Lt,
+            ty: hcompiler.ir.U64,
+            result: carry,
+            left: next,
+            right: len,
+        ) = b.insts[k] else {
+            continue
+        }
+        let hcompiler.ir.Compare(
+            op: hcompiler.ir.Ge,
+            ty: hcompiler.ir.U64,
+            result: ge,
+            left: old,
+            right: cap,
+        ) = b.insts[k + 1] else {
+            continue
+        }
+        if c != ge
+            || old != len
+            || c == next
+            || c == len
+            || c == carry
+            || carry == len
+            || carry == cap {
+            continue
+        }
+        let mut uses: List[u64] = []
+        hcompiler.ir.terminator_uses(b, i - 1, mut uses)
+        if list.contains(uses, hcompiler.ir.value_name(carry)) {
+            continue
+        }
+        let mut successors: List[u64] = []
+        for j in 0u64 .. list.len(b.blocks) {
+            hcompiler.ir.successors(b, j, mut successors)
+        }
+        let mut count = 0u64
+        for to in successors {
+            if to == i {
+                count += 1
+            }
+        }
+        if count != 1 {
+            return false
+        }
+        for inst in b.insts {
+            if let Some(to) = hcompiler.ir.fail_of(b, inst) && int.widen(to.id) == i {
+                return false
+            }
+        }
+        let Ok(live) = hcompiler.liveness.live_after(b, []) else {
+            return false
+        }
+        let other: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+        if hcompiler.liveness.has(live.entry, other * live.words, hcompiler.ir.value_name(carry)) {
+            return false
+        }
+        list.swap(mut b.insts, k, k + 1)
+        list.swap(mut b.origins, k, k + 1)
+        b.blocks[i - 1].insts.len -= 1
+        b.blocks[i].insts.start -= 1
+        b.blocks[i].insts.len += 1
+        return true
+    }
+    false
 }
