@@ -101,17 +101,27 @@ pub type PhysicalBytes: codec + key + shareable + send {
     unknown: Option[String]
 }
 
+/// Live serving-state holders and policy on an active Directory or Bucket Place.
+pub type HorizonServingInfo: codec + key + shareable + send {
+    head: u64,
+    policy: Option[HorizonPolicyInfo],
+    pins: List[HorizonPinInfo],
+    forks: List[HorizonForkInfo],
+    holds: List[HorizonHoldInfo]
+}
+
+/// Lifecycle state of an inspected Store lineage: either actively serving
+/// (carrying head, policy, pins, forks, and CAC-4 holds) or retired (carrying
+/// its optional retirement receipt).
+pub type HorizonState: codec + key + shareable + send =
+    HorizonServing(HorizonServingInfo)
+    | HorizonRetired(Option[HorizonRetirementInfo])
+
 /// Complete read-only erasure-horizon report for one Store lineage.
 pub type HorizonReport: codec + key + shareable + send {
     store: StoreId,
-    head: u64,
-    retired: bool,
+    state: HorizonState,
     now_ms: u64,
-    policy: Option[HorizonPolicyInfo],
-    retirement: Option[HorizonRetirementInfo],
-    pins: List[HorizonPinInfo],
-    forks: List[HorizonForkInfo],
-    holds: List[HorizonHoldInfo],
     tapes: List[HorizonTapeInfo],
     leases: List[HorizonLeaseInfo],
     versioning: HorizonBucketVersioning,
@@ -330,14 +340,14 @@ fn directory_horizon_attempt(
     let holds = read_only_publication_holds(ro)?
     Ok(Some(HorizonReport(
         store: store_rep,
-        head: head_version,
-        retired: false,
+        state: HorizonServing(HorizonServingInfo(
+            head: head_version,
+            policy: None,
+            pins: take pins,
+            forks: take forks,
+            holds: take holds,
+        )),
         now_ms: host.wall_ms(c),
-        policy: None,
-        retirement: None,
-        pins: take pins,
-        forks: take forks,
-        holds: take holds,
         tapes: list.new(),
         leases: list.new(),
         versioning: NotApplicable,
@@ -518,14 +528,8 @@ pub fn inspect_bucket_horizon(
         }
         return Ok(HorizonReport(
             store: store_id,
-            head: 0u64,
-            retired: true,
+            state: HorizonRetired(take retirement),
             now_ms: host.wall_ms(c),
-            policy: None,
-            retirement: take retirement,
-            pins: list.new(),
-            forks: list.new(),
-            holds: list.new(),
             tapes: list.new(),
             leases: list.new(),
             versioning: take versioning,
@@ -570,14 +574,14 @@ pub fn inspect_bucket_horizon(
     }
     Ok(HorizonReport(
         store: head.store,
-        head: head_version,
-        retired: false,
+        state: HorizonServing(HorizonServingInfo(
+            head: head_version,
+            policy: take policy,
+            pins: take pins,
+            forks: take forks,
+            holds: list.new(),
+        )),
         now_ms: host.wall_ms(c),
-        policy: take policy,
-        retirement: None,
-        pins: take pins,
-        forks: take forks,
-        holds: list.new(),
         tapes: list.new(),
         leases: list.new(),
         versioning: take versioning,
@@ -603,39 +607,45 @@ pub fn horizon_evaluate(report: HorizonReport) -> HorizonVerdict {
             list.push(mut unbounded, "stream replay and saved replies")
         }
     }
-    if let Some(p) = view report.policy {
-        if p.time_ms == 0 && (p.days != 0 || list.len(p.residuals) != 0) {
-            list.push(mut unbounded, "horizon policy (no Fleet time)")
-        }
-    }
-    if let Some(ret) = view report.retirement {
-        if ret.end_ms == None {
-            list.push(
-                mut unbounded,
-                "retirement receipt (retired_at_ms unknown without Fleet state)",
-            )
-        }
-    }
-    if list.len(report.pins) != 0 {
-        list.push(mut unbounded, "live pins")
-    }
-    if list.len(report.forks) != 0 {
-        list.push(mut unbounded, "live forks")
-    }
-    let mut has_incident_hold = false
-    let mut has_pub_hold = false
-    for h in report.holds {
-        if h.kind == 7 {
-            has_incident_hold = true
-        } else {
-            has_pub_hold = true
-        }
-    }
-    if has_incident_hold {
-        list.push(mut unbounded, "CAC-4 incident holds")
-    }
-    if has_pub_hold {
-        list.push(mut unbounded, "CAC-4 publication holds")
+    match view report.state {
+        HorizonServing(serving) => {
+            if let Some(p) = view serving.policy {
+                if p.time_ms == 0 && (p.days != 0 || list.len(p.residuals) != 0) {
+                    list.push(mut unbounded, "horizon policy (no Fleet time)")
+                }
+            }
+            if list.len(serving.pins) != 0 {
+                list.push(mut unbounded, "live pins")
+            }
+            if list.len(serving.forks) != 0 {
+                list.push(mut unbounded, "live forks")
+            }
+            let mut has_incident_hold = false
+            let mut has_pub_hold = false
+            for h in serving.holds {
+                if h.kind == 7 {
+                    has_incident_hold = true
+                } else {
+                    has_pub_hold = true
+                }
+            }
+            if has_incident_hold {
+                list.push(mut unbounded, "CAC-4 incident holds")
+            }
+            if has_pub_hold {
+                list.push(mut unbounded, "CAC-4 publication holds")
+            }
+        },
+        HorizonRetired(retirement) => {
+            if let Some(ret) = view retirement {
+                if ret.end_ms == None {
+                    list.push(
+                        mut unbounded,
+                        "retirement receipt (retired_at_ms unknown without Fleet state)",
+                    )
+                }
+            }
+        },
     }
     let mut has_unbounded_tape = false
     for t in report.tapes {
@@ -650,18 +660,24 @@ pub fn horizon_evaluate(report: HorizonReport) -> HorizonVerdict {
         return HorizonUnbounded(take unbounded)
     }
     let mut store_max: Option[u64] = None
-    if let Some(p) = view report.policy {
-        if let Some(u) = p.policy_until_ms {
-            store_max = horizon_max_opt(store_max, u)
-        }
-        for q in p.residuals {
-            store_max = horizon_max_opt(store_max, q.until_ms)
-        }
-    }
-    if let Some(ret) = view report.retirement {
-        if let Some(e) = ret.end_ms {
-            store_max = horizon_max_opt(store_max, e)
-        }
+    match view report.state {
+        HorizonServing(serving) => {
+            if let Some(p) = view serving.policy {
+                if let Some(u) = p.policy_until_ms {
+                    store_max = horizon_max_opt(store_max, u)
+                }
+                for q in p.residuals {
+                    store_max = horizon_max_opt(store_max, q.until_ms)
+                }
+            }
+        },
+        HorizonRetired(retirement) => {
+            if let Some(ret) = view retirement {
+                if let Some(e) = ret.end_ms {
+                    store_max = horizon_max_opt(store_max, e)
+                }
+            }
+        },
     }
     for l in report.leases {
         store_max = horizon_max_opt(store_max, l.expires_ms)
@@ -699,64 +715,69 @@ fn horizon_pin_owner_text(owner: u64) -> String {
 pub fn horizon_format(report: HorizonReport) -> String {
     let mut out = string.from("store ")
     string.push(mut out, "\(report.store.hi:016x)\(report.store.lo:016x)")
-    if report.retired {
-        string.push(mut out, " retired\n")
-    } else {
-        string.push(mut out, " head \(report.head)\n")
-    }
-    if let Some(p) = view report.policy {
-        string.push(
-            mut out, "horizon policy: revision \(p.revision), days \(p.days), T \(p.time_ms), from \(p.from), reclaimed \(p.reclaimed)",
-        )
-        if let Some(c) = p.cutoff_ms {
-            string.push(mut out, ", cutoff \(c)")
-        }
-        if let Some(u) = p.policy_until_ms {
-            string.push(mut out, ", until \(u)")
-        }
-        string.push(mut out, "\n")
-        for q in p.residuals {
-            string.push(
-                mut out, "horizon residual: days \(q.days), end \(q.end_ms), until \(q.until_ms)\n",
-            )
-        }
-    } else if !report.retired && report.versioning != NotApplicable {
-        string.push(mut out, "horizon policy: none\n")
-    }
-    if let Some(ret) = view report.retirement {
-        string.push(
-            mut out, "retirement receipt: \(ret.receipt_key), epoch \(ret.epoch), signed_at \(ret.signed_at_ms), final_revision \(ret.final_revision)",
-        )
-        match ret.final_days {
-            Some(d) => string.push(mut out, ", final_days \(d)"),
-            None => string.push(mut out, ", final_days none"),
-        }
-        match ret.retired_at_ms {
-            Some(r_ms) => string.push(mut out, ", retired_at \(r_ms)"),
-            None => string.push(mut out, ", retired_at unknown"),
-        }
-        match ret.end_ms {
-            Some(e_ms) => string.push(mut out, ", end \(e_ms)\n"),
-            None => string.push(mut out, ", end unknown\n"),
-        }
-    }
-    if list.len(report.pins) == 0 {
-        string.push(mut out, "live pins: none\n")
-    } else {
-        for p in report.pins {
-            string.push(
-                mut out, "live pin: \(horizon_pin_owner_text(p.owner)) \(p.name) branch \(p.branch) version \(p.version) (unbounded)\n",
-            )
-        }
-    }
-    if list.len(report.forks) == 0 {
-        string.push(mut out, "live forks: none\n")
-    } else {
-        for f in report.forks {
-            string.push(
-                mut out, "live fork: \(f.name) id \(f.id) parent \(f.parent) forked_at \(f.forked_at) version \(f.version) (unbounded)\n",
-            )
-        }
+    match view report.state {
+        HorizonRetired(retirement) => {
+            string.push(mut out, " retired\n")
+            if let Some(ret) = view retirement {
+                string.push(
+                    mut out, "retirement receipt: \(ret.receipt_key), epoch \(ret.epoch), signed_at \(ret.signed_at_ms), final_revision \(ret.final_revision)",
+                )
+                match ret.final_days {
+                    Some(d) => string.push(mut out, ", final_days \(d)"),
+                    None => string.push(mut out, ", final_days none"),
+                }
+                match ret.retired_at_ms {
+                    Some(r_ms) => string.push(mut out, ", retired_at \(r_ms)"),
+                    None => string.push(mut out, ", retired_at unknown"),
+                }
+                match ret.end_ms {
+                    Some(e_ms) => string.push(mut out, ", end \(e_ms)\n"),
+                    None => string.push(mut out, ", end unknown\n"),
+                }
+            }
+            string.push(mut out, "live pins: none\n")
+            string.push(mut out, "live forks: none\n")
+        },
+        HorizonServing(serving) => {
+            string.push(mut out, " head \(serving.head)\n")
+            if let Some(p) = view serving.policy {
+                string.push(
+                    mut out, "horizon policy: revision \(p.revision), days \(p.days), T \(p.time_ms), from \(p.from), reclaimed \(p.reclaimed)",
+                )
+                if let Some(c) = p.cutoff_ms {
+                    string.push(mut out, ", cutoff \(c)")
+                }
+                if let Some(u) = p.policy_until_ms {
+                    string.push(mut out, ", until \(u)")
+                }
+                string.push(mut out, "\n")
+                for q in p.residuals {
+                    string.push(
+                        mut out, "horizon residual: days \(q.days), end \(q.end_ms), until \(q.until_ms)\n",
+                    )
+                }
+            } else if report.versioning != NotApplicable {
+                string.push(mut out, "horizon policy: none\n")
+            }
+            if list.len(serving.pins) == 0 {
+                string.push(mut out, "live pins: none\n")
+            } else {
+                for p in serving.pins {
+                    string.push(
+                        mut out, "live pin: \(horizon_pin_owner_text(p.owner)) \(p.name) branch \(p.branch) version \(p.version) (unbounded)\n",
+                    )
+                }
+            }
+            if list.len(serving.forks) == 0 {
+                string.push(mut out, "live forks: none\n")
+            } else {
+                for f in serving.forks {
+                    string.push(
+                        mut out, "live fork: \(f.name) id \(f.id) parent \(f.parent) forked_at \(f.forked_at) version \(f.version) (unbounded)\n",
+                    )
+                }
+            }
+        },
     }
     if list.len(report.tapes) == 0 {
         if report.state_inspected {
@@ -775,21 +796,22 @@ pub fn horizon_format(report: HorizonReport) -> String {
     for l in report.leases {
         string.push(mut out, "lease: \(l.label) until \(l.expires_ms)\n")
     }
-    if list.len(report.holds) == 0 {
-        string.push(mut out, "CAC-4 holds: none\n")
-    } else {
-        for h in report.holds {
-            let kind_label = if h.kind == 7 {
-                "incident"
-            } else {
-                "publication"
+    match view report.state {
+        HorizonServing(serving) if list.len(serving.holds) != 0 => {
+            for h in serving.holds {
+                let kind_label = if h.kind == 7 {
+                    "incident"
+                } else {
+                    "publication"
+                }
+                let mut hex_digest = string.new()
+                string.push(mut hex_digest, "\(h.digest:x)")
+                string.push(
+                    mut out, "CAC-4 \(kind_label) hold: version \(h.version), kind \(h.kind), digest \(hex_digest), members \(h.members), bytes \(h.held_bytes) (unbounded)\n",
+                )
             }
-            let mut hex_digest = string.new()
-            string.push(mut hex_digest, "\(h.digest:x)")
-            string.push(
-                mut out, "CAC-4 \(kind_label) hold: version \(h.version), kind \(h.kind), digest \(hex_digest), members \(h.members), bytes \(h.held_bytes) (unbounded)\n",
-            )
-        }
+        },
+        _ => string.push(mut out, "CAC-4 holds: none\n"),
     }
     match view report.versioning {
         NotApplicable => (),

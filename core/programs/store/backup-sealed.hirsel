@@ -28,9 +28,7 @@ pub type BackupOpenChunkFn = fn(
 pub type BackupShareSecretFn = fn(Secret[Bytes]) -> Secret[Bytes] noalloc
 
 pub type BackupSeal: send {
-    deployment: Bytes,
-    tenant: Bytes,
-    signer: Bytes,
+    scope: backup.CheckpointScope,
     recipients: List[Bytes],
     epoch: u64,
     key: Secret[Bytes],
@@ -38,9 +36,7 @@ pub type BackupSeal: send {
 }
 
 pub type BackupOpen: send {
-    deployment: Bytes,
-    tenant: Bytes,
-    signer: Bytes,
+    scope: backup.CheckpointScope,
     opener: Secret[Bytes],
     recipient: BackupRecipientFn,
     open_object: BackupOpenObjectFn,
@@ -54,9 +50,7 @@ pub type BackupOpen: send {
 pkg fn share_backup_open(g: BackupOpen) -> BackupOpen {
     let share = g.share_secret
     BackupOpen(
-        deployment: clone(g.deployment),
-        tenant: clone(g.tenant),
-        signer: clone(g.signer),
+        scope: clone(g.scope),
         opener: share(g.opener),
         recipient: g.recipient,
         open_object: g.open_object,
@@ -65,6 +59,73 @@ pkg fn share_backup_open(g: BackupOpen) -> BackupOpen {
         expect: g.expect,
         ledger: g.ledger,
         random: g.random,
+    )
+}
+
+type SealedBackupDraft {
+    scope: backup.CheckpointScope,
+    purpose: backup.BackupPurpose,
+    store: store.StoreId,
+    attempt: Inline[u8, 16],
+    head: u64,
+    activation: u64,
+    release: Inline[u8, 32],
+    opened: u64,
+    terminal: u64,
+    end: u64,
+    suite: backup.BackupSuite,
+    epoch: u64,
+    sequence: u64,
+    previous: Inline[u8, 48],
+    objects: u32
+}
+
+fn sealed_draft_finalize(
+    take draft: SealedBackupDraft,
+    rows: Inline[u8, 48],
+) -> backup.BackupManifest {
+    let SealedBackupDraft(
+        scope: take scope,
+        purpose,
+        store: store_id,
+        attempt,
+        head,
+        activation,
+        release,
+        opened,
+        terminal,
+        end,
+        suite,
+        epoch,
+        sequence,
+        previous,
+        objects,
+    ) = take draft
+    let backup.CheckpointScope(
+        signer: take signer,
+        deployment: take deployment,
+        tenant: take tenant,
+    ) = take scope
+    backup.BackupManifest(
+        signer: take signer,
+        deployment: take deployment,
+        tenant: take tenant,
+        purpose: backup.backup_purpose_tag(purpose),
+        store_hi: store_id.hi,
+        store_lo: store_id.lo,
+        attempt,
+        head,
+        activation,
+        release,
+        opened,
+        terminal,
+        end,
+        suite: backup.backup_suite_tag(suite),
+        epoch,
+        sequence,
+        previous,
+        objects,
+        rows,
     )
 }
 
@@ -95,24 +156,35 @@ pkg fn backup_clear_dir(d: Dir) -> Result[(), IoError] waits {
     host.sync_dir(d)
 }
 
-fn backup_hse1_object(manifest: backup.BackupManifest, ordinal: u32) -> hse1.Object {
+fn backup_hse1_object_parts(
+    deployment: Bytes,
+    tenant: Bytes,
+    store_id: store.StoreId,
+    attempt: Inline[u8, 16],
+    ordinal: u32,
+) -> hse1.Object {
     let purpose: hse1.Purpose = if ordinal == 0 {
         Checkpoint
     } else {
         Chunks
     }
     hse1.Object(
-        deployment: clone(manifest.deployment),
-        tenant: clone(manifest.tenant),
+        deployment: clone(deployment),
+        tenant: clone(tenant),
         namespace: b"hirsel.store.backup",
-        object: backup.backup_object_id(
-            manifest.store_hi,
-            manifest.store_lo,
-            manifest.attempt,
-            ordinal,
-        ),
+        object: backup.backup_object_id(store_id.hi, store_id.lo, attempt, ordinal),
         purpose,
         generation: backup.BACKUP_GENERATION,
+    )
+}
+
+fn backup_hse1_object(manifest: backup.BackupManifest, ordinal: u32) -> hse1.Object {
+    backup_hse1_object_parts(
+        manifest.deployment,
+        manifest.tenant,
+        backup.backup_manifest_store(manifest),
+        manifest.attempt,
+        ordinal,
     )
 }
 
@@ -189,12 +261,10 @@ fn backup_read_file_bounded(
 // V1: read and verify BACKUP against signer, deployment and tenant (§15.3).
 pkg fn backup_read_manifest(
     source: Dir,
-    signer: Bytes,
-    deployment: Bytes,
-    tenant: Bytes,
+    expected: backup.CheckpointScope,
 ) -> Result[backup.BackupManifest, BackupOpError] waits {
     let raw = backup_read_file_bounded(source, "BACKUP", backup.BACKUP_MANIFEST_MAX_BYTES, false)?
-    match backup.verify_backup_manifest_bytes(raw, signer, deployment, tenant) {
+    match backup.verify_backup_manifest_bytes(raw, expected) {
         Ok(take signed) => {
             let backup.SignedBackupManifest(manifest: take m, ..) = take signed
             Ok(take m)
@@ -205,23 +275,39 @@ pkg fn backup_read_manifest(
 
 fn backup_seal_buffer_object(
     target: Dir,
-    manifest: backup.BackupManifest,
+    draft: SealedBackupDraft,
     ordinal: u32,
     recipients: List[Bytes],
     plain: Bytes,
     r: Random,
 ) -> Result[backup.BackupObjectRow, BackupOpError] waits {
     let plain_len = list.len(plain)
-    let obj = backup_hse1_object(manifest, ordinal)
+    let obj = backup_hse1_object_parts(
+        draft.scope.deployment,
+        draft.scope.tenant,
+        draft.store,
+        draft.attempt,
+        ordinal,
+    )
     let mut headers: Bytes = list.with_capacity(backup.BACKUP_HEADER_MAX_BYTES)
-    let mut sealer = match hse1.seal(obj, manifest.epoch, recipients, plain_len, r, mut headers) {
+    let mut sealer = match hse1.seal(obj, draft.epoch, recipients, plain_len, r, mut headers) {
         Ok(take s) => take s,
         Error(Capacity(cap)) => return Error(BackupAlloc(cap)),
         Error(_) => return Error(BackupMismatch),
     }
     let Some(
         (d, rec_digest),
-    ) = backup.backup_hse1_header_commitments(headers, manifest, ordinal, plain_len) else {
+    ) = backup.backup_hse1_header_commitments_parts(
+        headers,
+        draft.scope.deployment,
+        draft.scope.tenant,
+        draft.store,
+        draft.attempt,
+        draft.suite,
+        draft.epoch,
+        ordinal,
+        plain_len,
+    ) else {
         return Error(BackupMismatch)
     }
     disk_write_synced(target, backup.backup_object_header_name(ordinal), headers)
@@ -364,23 +450,39 @@ fn capture_stream_read(
 fn backup_seal_stream_object(
     capture: Dir,
     target: Dir,
-    manifest: backup.BackupManifest,
+    draft: SealedBackupDraft,
     ordinal: u32,
     recipients: List[Bytes],
     obj_len: u64,
     r: Random,
     mut cursor: CaptureStreamCursor,
 ) -> Result[backup.BackupObjectRow, BackupOpError] waits {
-    let obj = backup_hse1_object(manifest, ordinal)
+    let obj = backup_hse1_object_parts(
+        draft.scope.deployment,
+        draft.scope.tenant,
+        draft.store,
+        draft.attempt,
+        ordinal,
+    )
     let mut headers: Bytes = list.with_capacity(backup.BACKUP_HEADER_MAX_BYTES)
-    let mut sealer = match hse1.seal(obj, manifest.epoch, recipients, obj_len, r, mut headers) {
+    let mut sealer = match hse1.seal(obj, draft.epoch, recipients, obj_len, r, mut headers) {
         Ok(take s) => take s,
         Error(Capacity(cap)) => return Error(BackupAlloc(cap)),
         Error(_) => return Error(BackupMismatch),
     }
     let Some(
         (d, rec_digest),
-    ) = backup.backup_hse1_header_commitments(headers, manifest, ordinal, obj_len) else {
+    ) = backup.backup_hse1_header_commitments_parts(
+        headers,
+        draft.scope.deployment,
+        draft.scope.tenant,
+        draft.store,
+        draft.attempt,
+        draft.suite,
+        draft.epoch,
+        ordinal,
+        obj_len,
+    ) else {
         return Error(BackupMismatch)
     }
     disk_write_synced(target, backup.backup_object_header_name(ordinal), headers)
@@ -453,8 +555,7 @@ pkg fn backup_seal_capture(
     target: Dir,
     seal: BackupSeal,
     current: Option[backup.BackupAnchor],
-    stamp_store_hi: u64,
-    stamp_store_lo: u64,
+    stamp_store: store.StoreId,
     stamp_attempt: Inline[u8, 16],
     stamp_head: u64,
     stamp_activation: u64,
@@ -468,11 +569,11 @@ pkg fn backup_seal_capture(
     if slice_bytes == 0 || slice_bytes > backup.BACKUP_SLICE_BYTES {
         return Error(BackupMismatch)
     }
-    if list.len(seal.signer) != 32 {
+    if !backup.checkpoint_scope_valid(seal.scope) {
         return Error(BackupRefused(Unsigned))
     }
-    if list.len(seal.deployment) > 255
-        || list.len(seal.tenant) > 255
+    if list.len(seal.scope.deployment) > 255
+        || list.len(seal.scope.tenant) > 255
         || list.len(seal.recipients) == 0
         || list.len(seal.recipients) > 64 {
         return Error(BackupMismatch)
@@ -482,7 +583,7 @@ pkg fn backup_seal_capture(
             if seal.epoch < anchor.epoch {
                 return Error(BackupRefused(Epoch))
             }
-            if anchor.store_hi != stamp_store_hi || anchor.store_lo != stamp_store_lo {
+            if anchor.store != stamp_store {
                 return Error(BackupRefused(Moved))
             }
             if anchor.sequence == 0xffffffffffffffffu64 {
@@ -534,13 +635,10 @@ pkg fn backup_seal_capture(
     if total_objects > 0xffffffffu64 {
         return Error(BackupMismatch)
     }
-    let draft = backup.BackupManifest(
-        signer: clone(seal.signer),
-        deployment: clone(seal.deployment),
-        tenant: clone(seal.tenant),
-        purpose: backup.BACKUP_OBJECT_PURPOSE,
-        store_hi: stamp_store_hi,
-        store_lo: stamp_store_lo,
+    let draft = SealedBackupDraft(
+        scope: clone(seal.scope),
+        purpose: BackupObject,
+        store: stamp_store,
         attempt: stamp_attempt,
         head: stamp_head,
         activation: stamp_activation,
@@ -548,12 +646,11 @@ pkg fn backup_seal_capture(
         opened: stamp_opened,
         terminal: stamp_terminal,
         end: stamp_end,
-        suite: backup.BACKUP_HSE1_SUITE,
+        suite: BackupHse1(),
         epoch: seal.epoch,
         sequence,
         previous,
         objects: int.truncate(total_objects),
-        rows: [0u8; 48],
     )
     let mut rows: List[backup.BackupObjectRow] = list.with_capacity(total_objects)
     let row0 = backup_seal_buffer_object(target, draft, 0u32, seal.recipients, table_bytes, r)?
@@ -599,8 +696,7 @@ pkg fn backup_seal_capture(
     if let Error(err) = host.sync_dir(target) {
         return Error(BackupIo(err))
     }
-    let mut final_manifest = take draft
-    final_manifest.rows = rows_digest
+    let final_manifest = sealed_draft_finalize(take draft, rows_digest)
     let message = backup.backup_manifest_message(final_manifest)
     let sign = seal.sign
     let signature = match sign(seal.key, r, message) {
@@ -608,7 +704,7 @@ pkg fn backup_seal_capture(
         Error(Capacity(cap)) => return Error(BackupAlloc(cap)),
         Error(_) => return Error(BackupRefused(Unsigned)),
     }
-    if list.len(signature) != 64 || !ed25519.verify(seal.signer, message, signature) {
+    if list.len(signature) != 64 || !ed25519.verify(seal.scope.signer, message, signature) {
         return Error(BackupRefused(Unsigned))
     }
     let signed = backup.SignedBackupManifest(
@@ -640,12 +736,12 @@ fn backup_verify_v1_v3(
     source: Dir,
     grant: BackupOpen,
 ) -> Result[(backup.BackupManifest, List[backup.BackupObjectRow]), BackupOpError] waits {
-    let manifest = backup_read_manifest(source, grant.signer, grant.deployment, grant.tenant)?
+    let manifest = backup_read_manifest(source, grant.scope)?
     if backup.backup_pointer(manifest) != grant.expect {
         return Error(BackupRefused(Stale))
     }
-    if manifest.purpose != backup.BACKUP_OBJECT_PURPOSE
-        || manifest.suite != backup.BACKUP_HSE1_SUITE
+    if backup.backup_purpose_from_tag(manifest.purpose) != Some(BackupObject)
+        || backup.backup_suite_from_tag(manifest.suite) != Some(BackupHse1())
         || manifest.objects < 2 {
         return Error(BackupRefused(Damaged))
     }

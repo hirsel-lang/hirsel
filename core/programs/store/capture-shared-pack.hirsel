@@ -158,9 +158,6 @@ fn finalize_backing(
     resident_bytes: u64,
     directory: Option[Dir],
     manifest_digest: Inline[u8, 32],
-    generation: u64,
-    next_stamp: u64,
-    has_tiered: bool,
     collections_root: u32,
     streams_root: u32,
     catalog_root: u32,
@@ -169,20 +166,13 @@ fn finalize_backing(
     kids_in: List[u32],
     blobs_in: List[SharedSpan],
     take slab_bufs: List[Bytes],
-    tiered_packs_in: List[SharedTieredPack],
-    tiered_overlays_in: List[SharedTieredOverlay],
-    tiered_entries_in: List[SharedTieredEntry],
-    tiered_trims_in: List[SharedTieredTrim],
+    tiered_in: Option[SharedTieredData],
 ) -> Result[SharedState, store.Error] {
     let (take slabs, slab_shift, slab_charge) = build_slab_tree(take slab_bufs)?
     let keyed_roots = exact_copy(keyed_roots_in)?
     let pages = exact_copy(pages_in)?
     let kids = exact_copy(kids_in)?
     let blobs = exact_copy(blobs_in)?
-    let tiered_packs = exact_copy(tiered_packs_in)?
-    let tiered_overlays = exact_copy(tiered_overlays_in)?
-    let tiered_entries = exact_copy(tiered_entries_in)?
-    let tiered_trims = exact_copy(tiered_trims_in)?
 
     let outer_node = option.unwrap(charge.shared(bytes[SharedBacking]))
     let mut total = outer_node
@@ -191,13 +181,34 @@ fn finalize_backing(
     total = add_charge(total, seq_charge(bytes[SharedPageEntry], list.capacity(pages))?)?
     total = add_charge(total, seq_charge(bytes[u32], list.capacity(kids))?)?
     total = add_charge(total, seq_charge(bytes[SharedSpan], list.capacity(blobs))?)?
-    total = add_charge(total, seq_charge(bytes[SharedTieredPack], list.capacity(tiered_packs))?)?
-    total = add_charge(
-        total,
-        seq_charge(bytes[SharedTieredOverlay], list.capacity(tiered_overlays))?,
-    )?
-    total = add_charge(total, seq_charge(bytes[SharedTieredEntry], list.capacity(tiered_entries))?)?
-    total = add_charge(total, seq_charge(bytes[SharedTieredTrim], list.capacity(tiered_trims))?)?
+
+    let tiered = match view tiered_in {
+        None => None,
+        Some(data) => {
+            let packs = exact_copy(data.packs)?
+            let overlays = exact_copy(data.overlays)?
+            let entries = exact_copy(data.entries)?
+            let trims = exact_copy(data.trims)?
+            total = add_charge(total, seq_charge(bytes[SharedTieredPack], list.capacity(packs))?)?
+            total = add_charge(
+                total,
+                seq_charge(bytes[SharedTieredOverlay], list.capacity(overlays))?,
+            )?
+            total = add_charge(
+                total,
+                seq_charge(bytes[SharedTieredEntry], list.capacity(entries))?,
+            )?
+            total = add_charge(total, seq_charge(bytes[SharedTieredTrim], list.capacity(trims))?)?
+            Some(SharedTieredData(
+                generation: data.generation,
+                next_stamp: data.next_stamp,
+                packs: take packs,
+                overlays: take overlays,
+                entries: take entries,
+                trims: take trims,
+            ))
+        },
+    }
 
     let backing = SharedBacking(
         capture_id: unique.new(),
@@ -209,9 +220,6 @@ fn finalize_backing(
         backing_bytes: total,
         directory,
         manifest_digest,
-        generation,
-        next_stamp,
-        has_tiered,
         collections_root,
         streams_root,
         catalog_root,
@@ -221,10 +229,7 @@ fn finalize_backing(
         blobs: take blobs,
         slabs: take slabs,
         slab_shift,
-        tiered_packs: take tiered_packs,
-        tiered_overlays: take tiered_overlays,
-        tiered_entries: take tiered_entries,
-        tiered_trims: take tiered_trims,
+        tiered: take tiered,
         empty_bytes: list.new(),
     )
     let shared_backing = types.capacity(
@@ -459,10 +464,17 @@ pkg fn pack_validated_shared(
         }
         write_span(mut slab_bufs, bspan, body)
     }
-    let tiered_packs = if work.has_tiered {
-        pack_tiered_inventory_map(validated.inventory)?
+    let tiered = if work.has_tiered {
+        Some(SharedTieredData(
+            generation: validated.manifest.generation,
+            next_stamp: validated.manifest.next_stamp,
+            packs: pack_tiered_inventory_map(validated.inventory)?,
+            overlays: list.new(),
+            entries: list.new(),
+            trims: list.new(),
+        ))
     } else {
-        list.new()
+        None
     }
     finalize_backing(
         store,
@@ -472,9 +484,6 @@ pkg fn pack_validated_shared(
         resident,
         Some(directory),
         manifest_digest,
-        validated.manifest.generation,
-        validated.manifest.next_stamp,
-        work.has_tiered,
         collections_root,
         streams_root,
         catalog_root,
@@ -483,10 +492,7 @@ pkg fn pack_validated_shared(
         work.kids,
         work.blobs,
         take slab_bufs,
-        tiered_packs,
-        list.new(),
-        list.new(),
-        list.new(),
+        tiered,
     )
 }
 
@@ -642,58 +648,29 @@ fn pack_tiered_replay(
             let kspan = plan_span(mut plan, list.len(k))?
             types.capacity(list.try_reserve(mut extra_bytes, 1))?
             list.push(mut extra_bytes, (clone(k), kspan))
-            let (kind, vspan, ds, dl, dc, dp, doff, de, dpl, dd) = match r.now {
-                ReplayAbsent => (
-                    0u8,
-                    SharedSpan(slab: SHARED_NONE, offset: 0, len: 0),
-                    0u64,
-                    0u64,
-                    0u64,
-                    0u64,
-                    0u64,
-                    0u64,
-                    0u64,
-                    0u64,
-                ),
+            let value: SharedEntryValue = match r.now {
+                ReplayAbsent => SharedAbsent,
                 ReplayPut(body) => {
                     let vs = plan_span(mut plan, list.len(body))?
                     types.capacity(list.try_reserve(mut extra_bytes, 1))?
                     list.push(mut extra_bytes, (clone(body), vs))
-                    (1u8, vs, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    SharedPut(vs)
                 },
                 ReplayDirect(
                     place,
-                ) => (
-                    2u8,
-                    SharedSpan(slab: SHARED_NONE, offset: 0, len: 0),
-                    place.stamp,
-                    place.len,
-                    place.checksum,
-                    place.pack,
-                    place.offset,
-                    place.epoch,
-                    place.pack_len,
-                    place.digest,
-                ),
+                ) => SharedDirect(SharedDirectBlob(
+                    stamp: place.stamp,
+                    len: place.len,
+                    checksum: place.checksum,
+                    pack: place.pack,
+                    offset: place.offset,
+                    epoch: place.epoch,
+                    pack_len: place.pack_len,
+                    digest: place.digest,
+                )),
             }
             types.capacity(list.try_reserve(mut entries, 1))?
-            list.push(
-                mut entries,
-                SharedTieredEntry(
-                    key: kspan,
-                    base: r.base,
-                    kind,
-                    value: vspan,
-                    direct_stamp: ds,
-                    direct_len: dl,
-                    direct_checksum: dc,
-                    direct_pack: dp,
-                    direct_offset: doff,
-                    direct_epoch: de,
-                    direct_pack_len: dpl,
-                    direct_digest: dd,
-                ),
-            )
+            list.push(mut entries, SharedTieredEntry(key: kspan, base: r.base, value))
         }
         let entries_len = shared_u32(list.len(entries) - int.widen(entries_start))?
         let trims_start = shared_u32(list.len(trims))?
@@ -706,14 +683,6 @@ fn pack_tiered_replay(
             )
         }
         let trims_len = shared_u32(list.len(trims) - int.widen(trims_start))?
-        let (has_cold_next, cold_next) = match ov.cold_next {
-            Some(v) => (true, v),
-            None => (false, 0u64),
-        }
-        let (has_floor, floor) = match ov.floor {
-            Some(v) => (true, v),
-            None => (false, 0u64),
-        }
         types.capacity(list.try_reserve(mut overlays, 1))?
         list.push(
             mut overlays,
@@ -723,10 +692,8 @@ fn pack_tiered_replay(
                 entries_len,
                 trims_start,
                 trims_len,
-                has_cold_next,
-                cold_next,
-                has_floor,
-                floor,
+                cold_next: ov.cold_next,
+                floor: ov.floor,
                 ids: ov.ids,
                 charged: ov.charged,
             ),
@@ -790,6 +757,18 @@ pkg fn pack_roots_shared(
     for (raw, span) in extra_bytes {
         write_span(mut slab_bufs, span, raw)
     }
+    let tiered = if work.has_tiered || list.len(tiered_overlays) != 0 {
+        Some(SharedTieredData(
+            generation,
+            next_stamp,
+            packs: take tiered_packs,
+            overlays: take tiered_overlays,
+            entries: take tiered_entries,
+            trims: take tiered_trims,
+        ))
+    } else {
+        None
+    }
     finalize_backing(
         store,
         branch,
@@ -798,9 +777,6 @@ pkg fn pack_roots_shared(
         resident,
         directory,
         manifest_digest,
-        generation,
-        next_stamp,
-        work.has_tiered,
         collections_root,
         streams_root,
         catalog_root,
@@ -809,10 +785,7 @@ pkg fn pack_roots_shared(
         work.kids,
         work.blobs,
         take slab_bufs,
-        tiered_packs,
-        tiered_overlays,
-        tiered_entries,
-        tiered_trims,
+        tiered,
     )
 }
 
@@ -820,12 +793,12 @@ pkg fn shared_tiered_inventory(
     state: SharedState,
 ) -> Result[Option[Arc[pages.TieredReadInventory]], store.Error] {
     let b = view state.backing
-    if !b.has_tiered {
+    let Some(tiered) = view b.tiered else {
         return Ok(None)
     }
     let mut packs: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
     let mut ids = 0u64
-    for p in b.tiered_packs {
+    for p in tiered.packs {
         let pack = pages.PagePack(
             class: p.class,
             frames: p.frames,
@@ -849,8 +822,8 @@ pkg fn shared_tiered_inventory(
         checkpoint: None,
         directory: Some((b.store, b.manifest_digest)),
         packs: take packs,
-        generation: b.generation,
-        next_stamp: b.next_stamp,
+        generation: tiered.generation,
+        next_stamp: tiered.next_stamp,
     ))))
 }
 
@@ -858,36 +831,39 @@ pkg fn shared_tiered_replay(
     state: SharedState,
 ) -> Result[Option[Arc[pages.ReplayBranch]], store.Error] {
     let b = view state.backing
-    if list.len(b.tiered_overlays) == 0 {
+    let Some(tiered) = view b.tiered else {
+        return Ok(None)
+    }
+    if list.len(tiered.overlays) == 0 {
         return Ok(None)
     }
     let mut collections: std.omap.OMap[u32, Arc[pages.ReplayOverlay]] = std.omap.new()
     let mut branch_ids = 0u64
     let mut branch_charged = 0u64
-    for ov in b.tiered_overlays {
+    for ov in tiered.overlays {
         let mut entries: std.omap.OMap[Bytes, pages.ReplayRow] = std.omap.new()
         let mut e_ids = 0u64
         let e_start: u64 = int.widen(ov.entries_start)
         let e_end = e_start + int.widen(ov.entries_len)
         for i in e_start .. e_end {
-            let e = view b.tiered_entries[i]
+            let e = view tiered.entries[i]
             let key = clone(span_bytes(b, e.key))
-            let now: pages.ReplayValue = if e.kind == 0u8 {
-                ReplayAbsent
-            } else if e.kind == 1u8 {
-                ReplayPut(arc.new(clone(span_bytes(b, e.value))))
-            } else {
-                ReplayDirect(arc
+            let now: pages.ReplayValue = match e.value {
+                SharedAbsent => ReplayAbsent,
+                SharedPut(span) => ReplayPut(arc.new(clone(span_bytes(b, span)))),
+                SharedDirect(
+                    direct,
+                ) => ReplayDirect(arc
                     .new(format.DirectBlob(
-                    stamp: e.direct_stamp,
-                    len: e.direct_len,
-                    checksum: e.direct_checksum,
-                    pack: e.direct_pack,
-                    offset: e.direct_offset,
-                    epoch: e.direct_epoch,
-                    pack_len: e.direct_pack_len,
-                    digest: e.direct_digest,
-                )))
+                    stamp: direct.stamp,
+                    len: direct.len,
+                    checksum: direct.checksum,
+                    pack: direct.pack,
+                    offset: direct.offset,
+                    epoch: direct.epoch,
+                    pack_len: direct.pack_len,
+                    digest: direct.digest,
+                ))),
             }
             let (
                 take revised,
@@ -905,7 +881,7 @@ pkg fn shared_tiered_replay(
         let t_start: u64 = int.widen(ov.trims_start)
         let t_end = t_start + int.widen(ov.trims_len)
         for i in t_start .. t_end {
-            let t = view b.tiered_trims[i]
+            let t = view tiered.trims[i]
             let (
                 take revised,
                 _,
@@ -920,16 +896,8 @@ pkg fn shared_tiered_replay(
         let overlay = arc
             .new(pages.ReplayOverlay(
             entries: take entries,
-            cold_next: if ov.has_cold_next {
-                Some(ov.cold_next)
-            } else {
-                None
-            },
-            floor: if ov.has_floor {
-                Some(ov.floor)
-            } else {
-                None
-            },
+            cold_next: ov.cold_next,
+            floor: ov.floor,
             trims: take trims,
             ids: ov.ids,
             charged: ov.charged,
@@ -1026,7 +994,7 @@ pkg fn shared_materialize_catalog_roots(state: SharedState) -> Result[pages.Root
 /// inventory/replay when a `SharedCapture` holds Tiered collections; for pure
 /// Memory captures, returns empty placeholder roots with zero catalog/data copy.
 pkg fn shared_read_only_roots(state: SharedState) -> Result[pages.Roots, store.Error] {
-    if !state.backing.has_tiered {
+    if option.is_none(state.backing.tiered) {
         return Ok(pages.empty_roots())
     }
     let b = view state.backing

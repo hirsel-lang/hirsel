@@ -11,7 +11,7 @@ type StreamServiceInput: send {
     clock: Clock,
     plan: ServicePlan,
     dir: String,
-    authority_kind: u8,
+    authority_kind: format.AuthorityKind,
     holder: store.HolderId,
     op_ms: u64,
     control: Receiver[ServiceControl],
@@ -199,7 +199,7 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
     }
     let pool_control = s3.pool_control(pool)
     let rows = 2 * slot_count
-    let built = stream_lane(plan.sid, authority_kind, rows, holder)
+    let built = stream_lane(plan.sid, format.authority_tag(authority_kind), rows, holder)
     let mut lane = match take built {
         Ok(take made) => take made,
         Error(take e) => {
@@ -413,7 +413,7 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, store.Error] wai
             Ok(DrainForkPlace(place, take answers)) => {
                 if let Some(mut f) = s.fork {
                     if f.writer_place == Some(place) {
-                        f.ending = true
+                        f.phase = fork_begin_ending(f.phase)
                     }
                 }
                 stream_sync_fork_links(mut s)
@@ -426,7 +426,7 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, store.Error] wai
             Ok(EndForkLinks(take answers)) => {
                 if let Some(take running) = replace(mut s.fork, None) {
                     let mut f = take running
-                    f.ending = true
+                    f.phase = fork_begin_ending(f.phase)
                     s.fork = Some(take f)
                 }
                 stream_sync_fork_links(mut s)
@@ -1323,14 +1323,59 @@ pkg const FORK_TERMS_BYTES: u64 = 1048576
 
 const FORK_NAME_BYTES: u64 = 1024
 
-type ForkTransfer {
-    writer_place: Option[u64],
+type ClosingLink: shareable = EndPending(s3.LinkId) | EndSent(s3.LinkId)
+
+type ForkActiveLinks: shareable {
     place: s3.LinkId,
     code: Option[s3.LinkId],
-    until_ns: u64,
-    ending: bool,
-    place_end_sent: bool,
-    code_end_sent: bool
+    until_ns: u64
+}
+
+type ForkEndingLinks: shareable {
+    place: ClosingLink,
+    code: Option[ClosingLink]
+}
+
+type ForkPhase: shareable = ForkActive(ForkActiveLinks) | ForkEnding(ForkEndingLinks)
+
+type ForkTransfer {
+    writer_place: Option[u64],
+    phase: ForkPhase
+}
+
+fn fork_begin_ending(phase: ForkPhase) -> ForkPhase noalloc {
+    match phase {
+        ForkActive(
+            active,
+        ) => ForkEnding(ForkEndingLinks(
+            place: EndPending(active.place),
+            code: match active.code {
+                Some(link) => Some(EndPending(link)),
+                None => None,
+            },
+        )),
+        ForkEnding(ending) => ForkEnding(ending),
+    }
+}
+
+fn fork_step_closing_link(
+    mut pool: s3.LanePool,
+    pool_control: s3.PoolControl,
+    link: ClosingLink,
+) -> (ClosingLink, bool) {
+    let next = match link {
+        EndPending(id) => if s3.end_link(pool_control, id) {
+            EndSent(id)
+        } else {
+            EndPending(id)
+        },
+        EndSent(id) => EndSent(id),
+    }
+    let open = match next {
+        EndPending(_) => true,
+        EndSent(id) => s3.link_open(mut pool, id),
+    }
+    (next, open)
 }
 
 // A canonical relative name: 1 to 1,024 bytes, no `/` at either end, and no
@@ -1631,33 +1676,25 @@ fn stream_serve_fork(
         Ok(link) => link,
         Error(_) => return Error(ForkPool),
     }
-    let mut transfer = ForkTransfer(
-        writer_place,
-        place: first,
-        code: None,
-        until_ns,
-        ending: false,
-        place_end_sent: false,
-        code_end_sent: false,
-    )
     let mut served = true
-    if let Some(take socket) = take code {
-        let Some(take terms) = take code_terms else {
-            fail("stream_serve_fork: a code socket without code terms")
-        }
-        let (take code_in, take code_out) = (s.links.split)(take socket)
-        match (s.links.serve_link_stream)(mut s.pool, take terms, take code_in, take code_out) {
-            Ok(link) => {
-                transfer.code = Some(link)
-            },
-            Error(_) => {
-                // The place link ends before the refusal: none is served.
-                transfer.ending = true
-                served = false
-            },
-        }
+    let phase = match take code {
+        None => ForkActive(ForkActiveLinks(place: first, code: None, until_ns)),
+        Some(take socket) => {
+            let Some(take terms) = take code_terms else {
+                fail("stream_serve_fork: a code socket without code terms")
+            }
+            let (take code_in, take code_out) = (s.links.split)(take socket)
+            match (s.links.serve_link_stream)(mut s.pool, take terms, take code_in, take code_out) {
+                Ok(link) => ForkActive(ForkActiveLinks(place: first, code: Some(link), until_ns)),
+                Error(_) => {
+                    // The place link ends before the refusal: none is served.
+                    served = false
+                    ForkEnding(ForkEndingLinks(place: EndPending(first), code: None))
+                },
+            }
+        },
     }
-    s.fork = Some(take transfer)
+    s.fork = Some(ForkTransfer(writer_place, phase))
     stream_sync_fork_links(mut s)
     if served {
         Ok(())
@@ -1673,29 +1710,33 @@ fn stream_sync_fork_links(mut s: StreamService) {
         return
     }
     let mut f = take running
-    if !f.ending {
-        let code_ended = match f.code {
+    if let ForkActive(active) = f.phase {
+        let code_ended = match active.code {
             Some(link) => !s3.link_open(mut s.pool, link),
             None => false,
         }
-        if host.mono_ns(s.clock) >= f.until_ns || code_ended || !s3.link_open(mut s.pool, f.place) {
-            f.ending = true
+        if host.mono_ns(s.clock) >= active.until_ns
+            || code_ended
+            || !s3.link_open(mut s.pool, active.place) {
+            f.phase = fork_begin_ending(f.phase)
         }
     }
-    if f.ending {
-        if !f.place_end_sent {
-            f.place_end_sent = s3.end_link(s.pool_control, f.place)
+    if let ForkEnding(ending) = f.phase {
+        let (
+            next_place,
+            place_open,
+        ) = fork_step_closing_link(mut s.pool, s.pool_control, ending.place)
+        let (next_code, code_open) = match ending.code {
+            Some(link) => {
+                let (next, is_open) = fork_step_closing_link(mut s.pool, s.pool_control, link)
+                (Some(next), is_open)
+            },
+            None => (None, false),
         }
-        let mut open = !f.place_end_sent || s3.link_open(mut s.pool, f.place)
-        if let Some(link) = f.code {
-            if !f.code_end_sent {
-                f.code_end_sent = s3.end_link(s.pool_control, link)
-            }
-            open = open || !f.code_end_sent || s3.link_open(mut s.pool, link)
-        }
-        if !open {
+        if !place_open && !code_open {
             return
         }
+        f.phase = ForkEnding(ForkEndingLinks(place: next_place, code: next_code))
     }
     s.fork = Some(take f)
 }
@@ -1703,7 +1744,7 @@ fn stream_sync_fork_links(mut s: StreamService) {
 // When the service must wake to end the fork transfer's links.
 fn stream_fork_due(s: StreamService) -> Option[u64] {
     match s.fork {
-        Some(f) if !f.ending => Some(f.until_ns),
+        Some(ForkTransfer(phase: ForkActive(active), ..)) => Some(active.until_ns),
         _ => None,
     }
 }

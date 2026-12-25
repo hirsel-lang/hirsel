@@ -85,21 +85,30 @@ fn admit_pin_slot(raw: u8) -> Result[PinSlot, Error] {
     }
 }
 
-// Checked internal owner of published coverage: pin slot in {0, 1} and a
-// nonempty contiguous generation chain starting at 0. Coverage position is
-// derived in O(1) as the final generation's `to`.
+// Active work on a published image: idle, a pass (whole or delta), an open
+// merge of older published generations, or a pass running while an older merge
+// is paused across quanta (`law_projector_disk`).
+type PublishedWork: key =
+    PublishedIdle
+    | PublishedPass(Pass)
+    | PublishedMerge(Merge)
+    | PublishedPassOverMerge(Pass, Merge)
+
+// Checked internal owner of published coverage: pin slot in {0, 1}, a
+// nonempty contiguous generation chain starting at 0, and any open work.
+// Coverage position is derived in O(1) as the final generation's `to`.
 type PublishedImage: key {
     slot: PinSlot,
-    generations: List[Generation]
+    generations: List[Generation],
+    work: PublishedWork
 }
 
-type PublishedState: key = UnpublishedCoverage | PublishedCoverage(PublishedImage)
+// Unpublished coverage can never hold a Merge or a delta Pass.
+type PublishedState: key = UnpublishedCoverage(Option[Pass]) | PublishedCoverage(PublishedImage)
 
 type AdmittedProjection: key {
     binding: Option[Binding],
     published: PublishedState,
-    pass: Option[Pass],
-    merge: Option[Merge],
     retiring: List[u32],
     next: u32,
     again: bool
@@ -109,15 +118,86 @@ fn published_position(img: PublishedImage) -> u64 noalloc {
     img.generations[list.len(img.generations) - 1].to
 }
 
+fn admitted_pass(row: AdmittedProjection) -> Option[Pass] {
+    match view row.published {
+        UnpublishedCoverage(pass) => clone(pass),
+        PublishedCoverage(img) => match view img.work {
+            PublishedPass(pass) | PublishedPassOverMerge(pass, _) => Some(clone(pass)),
+            PublishedIdle | PublishedMerge(_) => None,
+        },
+    }
+}
+
+fn admitted_merge(row: AdmittedProjection) -> Option[Merge] {
+    match view row.published {
+        UnpublishedCoverage(_) => None,
+        PublishedCoverage(img) => match view img.work {
+            PublishedMerge(merge) | PublishedPassOverMerge(_, merge) => Some(clone(merge)),
+            PublishedIdle | PublishedPass(_) => None,
+        },
+    }
+}
+
+fn admitted_set_pass(mut row: AdmittedProjection, take next: Option[Pass]) {
+    match row.published {
+        UnpublishedCoverage(_) => {
+            row.published = UnpublishedCoverage(take next)
+        },
+        PublishedCoverage(mut img) => {
+            let current = replace(mut img.work, PublishedIdle)
+            img.work = match (take current, take next) {
+                (PublishedIdle | PublishedPass(_), None) => PublishedIdle,
+                (PublishedMerge(take m) | PublishedPassOverMerge(_, take m), None) => {
+                    PublishedMerge(take m)
+                },
+                (PublishedIdle | PublishedPass(_), Some(take p)) => PublishedPass(take p),
+                (PublishedMerge(take m) | PublishedPassOverMerge(_, take m), Some(take p)) => {
+                    PublishedPassOverMerge(take p, take m)
+                },
+            }
+        },
+    }
+}
+
+fn admitted_set_merge(mut row: AdmittedProjection, take next: Option[Merge]) -> Result[(), Error] {
+    match row.published {
+        UnpublishedCoverage(_) => match take next {
+            None => Ok(()),
+            Some(_) => Error(pages.malformed(0)),
+        },
+        PublishedCoverage(mut img) => {
+            let current = replace(mut img.work, PublishedIdle)
+            img.work = match (take current, take next) {
+                (PublishedIdle | PublishedMerge(_), None) => PublishedIdle,
+                (PublishedPass(take p) | PublishedPassOverMerge(take p, _), None) => {
+                    PublishedPass(take p)
+                },
+                (PublishedIdle | PublishedMerge(_), Some(take m)) => PublishedMerge(take m),
+                (PublishedPass(take p) | PublishedPassOverMerge(take p, _), Some(take m)) => {
+                    PublishedPassOverMerge(take p, take m)
+                },
+            }
+            Ok(())
+        },
+    }
+}
+
 fn admit_published(
     image: Option[Image],
     take generations: List[Generation],
+    take pass: Option[Pass],
+    take merge: Option[Merge],
 ) -> Result[PublishedState, Error] {
     let Some(img) = image else {
-        if list.len(generations) != 0 {
+        if list.len(generations) != 0 || option.is_some(merge) {
             return Error(pages.malformed(0))
         }
-        return Ok(UnpublishedCoverage)
+        if let Some(p) = view pass {
+            if p.delta {
+                return Error(pages.malformed(0))
+            }
+        }
+        return Ok(UnpublishedCoverage(take pass))
     }
     let slot = admit_pin_slot(img.slot)?
     let valid = maintenance.generations_contiguous(
@@ -130,7 +210,17 @@ fn admit_published(
     if !valid {
         return Error(pages.malformed(0))
     }
-    Ok(PublishedCoverage(PublishedImage(slot: slot, generations: take generations)))
+    let work: PublishedWork = match (take pass, take merge) {
+        (None, None) => PublishedIdle,
+        (Some(take p), None) => PublishedPass(take p),
+        (None, Some(take m)) => PublishedMerge(take m),
+        (Some(take p), Some(take m)) => PublishedPassOverMerge(take p, take m),
+    }
+    Ok(PublishedCoverage(PublishedImage(
+        slot: slot,
+        generations: take generations,
+        work: take work,
+    )))
 }
 
 fn admit_projection(take row: Projection) -> Result[AdmittedProjection, Error] {
@@ -144,12 +234,10 @@ fn admit_projection(take row: Projection) -> Result[AdmittedProjection, Error] {
         next: next,
         again: again,
     ) = take row
-    let published = admit_published(image, take generations)?
+    let published = admit_published(image, take generations, take pass, take merge)?
     Ok(AdmittedProjection(
         binding: binding,
         published: take published,
-        pass: take pass,
-        merge: take merge,
         retiring: take retiring,
         next: next,
         again: again,
@@ -160,18 +248,27 @@ fn project_projection(take state: AdmittedProjection) -> Projection {
     let AdmittedProjection(
         binding: binding,
         published: take published,
-        pass: take pass,
-        merge: take merge,
         retiring: take retiring,
         next: next,
         again: again,
     ) = take state
-    let (image, take generations): (Option[Image], List[Generation]) = match take published {
-        UnpublishedCoverage => (None, list.new()),
+    let (
+        image,
+        take generations,
+        take pass,
+        take merge,
+    ): (Option[Image], List[Generation], Option[Pass], Option[Merge]) = match take published {
+        UnpublishedCoverage(take pass) => (None, list.new(), take pass, None),
         PublishedCoverage(take img) => {
             let at = published_position(img)
-            let PublishedImage(slot: slot, generations: take gens) = take img
-            (Some(Image(position: at, slot: pin_slot_byte(slot))), take gens)
+            let PublishedImage(slot: slot, generations: take gens, work: take work) = take img
+            let (take pass, take merge): (Option[Pass], Option[Merge]) = match take work {
+                PublishedIdle => (None, None),
+                PublishedPass(take p) => (Some(take p), None),
+                PublishedMerge(take m) => (None, Some(take m)),
+                PublishedPassOverMerge(take p, take m) => (Some(take p), Some(take m)),
+            }
+            (Some(Image(position: at, slot: pin_slot_byte(slot))), take gens, take pass, take merge)
         },
     }
     Projection(
@@ -189,9 +286,7 @@ fn project_projection(take state: AdmittedProjection) -> Projection {
 fn admitted_projection_empty() -> AdmittedProjection {
     AdmittedProjection(
         binding: None,
-        published: UnpublishedCoverage,
-        pass: None,
-        merge: None,
+        published: UnpublishedCoverage(None),
         retiring: list.new(),
         next: 0,
         again: false,
@@ -509,7 +604,9 @@ pub fn live(row: Projection, b: Binding) -> Option[Live] {
     if row.binding != Some(b) {
         return None
     }
-    let Ok(PublishedCoverage(take img)) = admit_published(row.image, clone(row.generations)) else {
+    let Ok(
+        PublishedCoverage(take img),
+    ) = admit_published(row.image, clone(row.generations), clone(row.pass), clone(row.merge)) else {
         return None
     }
     let at = published_position(img)
@@ -724,7 +821,7 @@ fn pin_projection_target[K, V](
 ) -> Result[Option[PinSlot], Error] {
     let slot = match view row.published {
         PublishedCoverage(image) => other_pin_slot(image.slot),
-        UnpublishedCoverage => Slot0,
+        UnpublishedCoverage(_) => Slot0,
     }
     let Local = p.from else {
         return Ok(Some(Slot0))
@@ -848,8 +945,7 @@ fn publish_merge(mut row: AdmittedProjection, merge: Merge) -> Result[(), Error]
     for j in 0 .. span {
         list.push(mut row.retiring, merge.inputs[j])
     }
-    row.merge = None
-    Ok(())
+    admitted_set_merge(mut row, None)
 }
 
 // One page of a pass. `paged` is the row the commit writes instead when the
@@ -921,19 +1017,21 @@ fn write_projection[K, V, E: inert + send, A](
             }
             if taken < n {
                 let mut stopped: AdmittedProjection = clone(page.paged)
-                stopped
-                    .pass = Some(Pass(
-                    generation: page.generation,
-                    delta: page.delta,
-                    target: page.at,
-                    rows: int.saturating_add(page.folded, taken),
-                    resume: Some(clone(page.changes[taken].tree_key)),
-                ))
+                admitted_set_pass(
+                    mut stopped,
+                    Some(Pass(
+                        generation: page.generation,
+                        delta: page.delta,
+                        target: page.at,
+                        rows: int.saturating_add(page.folded, taken),
+                        resume: Some(clone(page.changes[taken].tree_key)),
+                    )),
+                )
                 replacement = take stopped
             }
         },
         MergePage(limits) => {
-            let opened: Option[Merge] = clone(work.replacement.merge)
+            let opened: Option[Merge] = admitted_merge(work.replacement)
             let Some(take merge) = take opened else {
                 return Error(ProjectionFailed(Store(pages.malformed(0))))
             }
@@ -941,7 +1039,11 @@ fn write_projection[K, V, E: inert + send, A](
                 ?=> |problem| ProjectionFailed(Apply(take problem))
             match take resumed {
                 Some(take key) => {
-                    replacement.merge = Some(take merge with { resume: Some(take key) })
+                    admitted_set_merge(
+                        mut replacement,
+                        Some(take merge with { resume: Some(take key) }),
+                    )
+                        ?=> |problem| ProjectionFailed(Store(take problem))
                 },
                 None => publish_merge(mut replacement, merge)
                     ?=> |problem| ProjectionFailed(Store(take problem)),
@@ -1023,7 +1125,7 @@ fn discard_projection_pass[K, V, E: inert + send, A](
     fold: Fold[E, K, V, A],
 ) -> Result[Stepped, ProjectError[A]] waits {
     let mut ready: AdmittedProjection = clone(row)
-    ready.pass = None
+    admitted_set_pass(mut ready, None)
     list.push(mut ready.retiring, pass.generation)
     ready.again = row.again || !pass.delta
     let _ = project_commit(mut p, mut db, row, take ready, SetProjection, fold)?
@@ -1038,7 +1140,7 @@ fn discard_merge[K, V, E: inert + send, A](
     fold: Fold[E, K, V, A],
 ) -> Result[Stepped, ProjectError[A]] waits {
     let mut ready: AdmittedProjection = clone(row)
-    ready.merge = None
+    admitted_set_merge(mut ready, None) ?=> Store
     list.push(mut ready.retiring, merge.into)
     let _ = project_commit(mut p, mut db, row, take ready, SetProjection, fold)?
     Ok(forget_projector(mut p))
@@ -1066,11 +1168,21 @@ fn rebind_projection[K, V, E: inert + send, A](
     limits: Limits,
     fold: Fold[E, K, V, A],
 ) -> Result[Stepped, ProjectError[A]] waits {
-    if let Some(pass) = row.pass {
-        return discard_projection_pass(mut p, mut db, row, pass, fold)
-    }
-    if let Some(merge) = row.merge {
-        return discard_merge(mut p, mut db, row, merge, fold)
+    match view row.published {
+        UnpublishedCoverage(Some(pass)) => {
+            return discard_projection_pass(mut p, mut db, row, clone(pass), fold)
+        },
+        PublishedCoverage(PublishedImage(work: PublishedPass(pass), ..)) => {
+            return discard_projection_pass(mut p, mut db, row, clone(pass), fold)
+        },
+        PublishedCoverage(PublishedImage(work: PublishedPassOverMerge(pass, _), ..)) => {
+            return discard_projection_pass(mut p, mut db, row, clone(pass), fold)
+        },
+        PublishedCoverage(PublishedImage(work: PublishedMerge(merge), ..)) => {
+            return discard_merge(mut p, mut db, row, clone(merge), fold)
+        },
+        UnpublishedCoverage(None)
+            | PublishedCoverage(PublishedImage(work: PublishedIdle, ..)) => (),
     }
     if list.len(row.retiring) > 0 {
         return retire_projection(mut p, mut db, row, row.retiring[0], limits, fold)
@@ -1082,7 +1194,7 @@ fn rebind_projection[K, V, E: inert + send, A](
             list.push(mut ready.retiring, published.generations[k].id)
         }
     }
-    ready.published = UnpublishedCoverage
+    ready.published = UnpublishedCoverage(None)
     let _ = project_commit(mut p, mut db, row, take ready, SetProjection, fold)?
     Ok(forget_projector(mut p))
 }
@@ -1118,17 +1230,19 @@ fn publish_projection_page[K, V, E: inert + send, A](
         }
     }
     let mut paged: AdmittedProjection = clone(ready)
-    paged.pass = None
+    admitted_set_pass(mut paged, None)
     let mut published_slot: Option[PinSlot] = None
     let advanced: Stepped = if let Some(take key) = take resume {
-        ready
-            .pass = Some(Pass(
-            generation: generation,
-            delta: delta,
-            target: at,
-            rows: rows,
-            resume: Some(take key),
-        ))
+        admitted_set_pass(
+            mut ready,
+            Some(Pass(
+                generation: generation,
+                delta: delta,
+                target: at,
+                rows: rows,
+                resume: Some(take key),
+            )),
+        )
         Paged(n)
     } else {
         let Some(slot) = pin_projection_target(p, mut db, row, target) ?=> Store else {
@@ -1138,7 +1252,7 @@ fn publish_projection_page[K, V, E: inert + send, A](
             return Ok(Paged(0))
         }
         published_slot = Some(slot)
-        ready.pass = None
+        admitted_set_pass(mut ready, None)
         if delta {
             if let PublishedCoverage(mut img) = ready.published {
                 let from = published_position(img)
@@ -1162,13 +1276,17 @@ fn publish_projection_page[K, V, E: inert + send, A](
                     list.push(mut ready.retiring, old_img.generations[k].id)
                 }
             }
-            if let Some(merge) = row.merge {
+            if let Some(merge) = admitted_merge(row) {
                 list.push(mut ready.retiring, merge.into)
             }
-            ready.merge = None
             let mut only: List[Generation] = list.new()
             list.push(mut only, Generation(id: generation, from: 0, to: at, rows: rows))
-            ready.published = PublishedCoverage(PublishedImage(slot: slot, generations: take only))
+            ready
+                .published = PublishedCoverage(PublishedImage(
+                slot: slot,
+                generations: take only,
+                work: PublishedIdle,
+            ))
         }
         if delta {
             Folded(rows)
@@ -1191,7 +1309,7 @@ fn publish_projection_page[K, V, E: inert + send, A](
     // A page the postings stopped early leaves its pass open (TEND-3); a pin
     // it took of the other image slot is replaced when the pass publishes.
     let stopped = match p.observed {
-        Some(current) => match current.pass {
+        Some(current) => match admitted_pass(current) {
             Some(pending) if pending.generation == generation => Some(pending.rows - folded),
             _ => None,
         },
@@ -1270,7 +1388,7 @@ fn merge_projection[K, V, E: inert + send, A](
     fold: Fold[E, K, V, A],
 ) -> Result[Stepped, ProjectError[A]] waits {
     let mut ready: AdmittedProjection = clone(row)
-    if row.merge == None {
+    if option.is_none(admitted_merge(row)) {
         let PublishedCoverage(published) = view row.published else {
             return Error(Store(pages.malformed(0)))
         }
@@ -1281,16 +1399,14 @@ fn merge_projection[K, V, E: inert + send, A](
         for k in start .. list.len(published.generations) {
             list.push(mut inputs, published.generations[k].id)
         }
-        ready
-            .merge = Some(Merge(
-            inputs: take inputs,
-            into: row.next,
-            masks: start > 0,
-            resume: None,
-        ))
+        admitted_set_merge(
+            mut ready,
+            Some(Merge(inputs: take inputs, into: row.next, masks: start > 0, resume: None)),
+        )
+            ?=> Store
         ready.next = next_generation
     }
-    let into = match ready.merge {
+    let into = match admitted_merge(ready) {
         Some(merge) => merge.into,
         None => return Error(Store(pages.malformed(0))),
     }
@@ -1298,7 +1414,7 @@ fn merge_projection[K, V, E: inert + send, A](
         return Ok(forget_projector(mut p))
     }
     match p.observed {
-        Some(current) if current.merge == None => Ok(Merged(into)),
+        Some(current) if option.is_none(admitted_merge(current)) => Ok(Merged(into)),
         _ => Ok(Merging),
     }
 }
@@ -1312,7 +1428,7 @@ fn tend_projection[K, V, E: inert + send, A](
     limits: Limits,
     fold: Fold[E, K, V, A],
 ) -> Result[Stepped, ProjectError[A]] waits {
-    if row.merge != None {
+    if option.is_some(admitted_merge(row)) {
         return merge_projection(mut p, mut db, row, 0, limits, fold)
     }
     if let PublishedCoverage(published) = view row.published {
@@ -1369,7 +1485,7 @@ fn step_projector[K, V, E: inert + send, A](
             }
         }
     }
-    if let Some(pass) = row.pass {
+    if let Some(pass) = admitted_pass(row) {
         return continue_projection(mut p, mut db, row, source_binding, pass, limits, fold)
     }
     let target = project_target(mut p, db) ?=> Store

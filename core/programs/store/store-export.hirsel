@@ -31,13 +31,13 @@ pub opaque type ExportCopy: send {
     lease: Arc[manifest.ExportLease],
 }
 
+fn export_stamp_store(stamp: ExportStamp) -> StoreId noalloc {
+    StoreId(hi: stamp.store_hi, lo: stamp.store_lo)
+}
+
 fn export_bytes(stamp: ExportStamp) -> Result[Bytes, Error] {
     let codec: std.codec.Codec[ExportStamp] = std.codec.of()
-    let ctx = format.DiskContext(
-        store: StoreId(hi: stamp.store_hi, lo: stamp.store_lo),
-        role: 5,
-        seq: stamp.opened,
-    )
+    let ctx = format.DiskContext(store: export_stamp_store(stamp), role: 5, seq: stamp.opened)
     let mut raw = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
     let mut body: Bytes = list.new()
     std.codec.encode(codec, mut body, stamp) ?=> |_| Limit(Value)
@@ -45,7 +45,7 @@ fn export_bytes(stamp: ExportStamp) -> Result[Bytes, Error] {
     Ok(take raw)
 }
 
-fn charge_export_stamp(stamp: ExportStamp, mut room: u64) -> Result[(), DeployError] {
+fn charge_export_stamp(stamp: ExportStamp, mut room: Option[u64]) -> Result[(), DeployError] {
     let codec: std.codec.Codec[ExportStamp] = std.codec.of()
     let size = std.codec.encoded_len(codec, stamp) ?=> |_| ExportMismatch
     restore_spend(mut room, 88)?
@@ -61,7 +61,7 @@ pub fn export_fork_directory(
 }
 
 fn admit_directory_export(job: ExportCopy, allowance: u64) -> Result[(), DeployError] waits {
-    let mut room = allowance
+    let mut room = Some(allowance)
     restore_spend(mut room, 16384 + 4096)? // transfer window and job workspace
     restore_spend(mut room, int.saturating_mul(list.capacity(job.lease.packs), bytes[u64]))?
     let CopyLog(from, raw) = view job.source else {
@@ -73,7 +73,7 @@ fn admit_directory_export(job: ExportCopy, allowance: u64) -> Result[(), DeployE
     restore_spend(mut room, list.len(raw))?
     restore_spend(mut room, list.len(raw))?
     restore_spend(mut room, format.round8(list.len(raw)))? // lease still holds source bytes
-    let id = StoreId(hi: job.stamp.store_hi, lo: job.stamp.store_lo)
+    let id = export_stamp_store(job.stamp)
     let terminal = job.stamp.terminal
     let end = job.stamp.end
     for pack in job.lease.packs {
@@ -218,7 +218,7 @@ fn begin_copy(
     transfer.deploy_result(durable(mut db, final_item))?
     let from = transfer.deploy_result(log_directory(db))?
     if let Some(granted) = allowance {
-        let mut left = granted
+        let mut left = Some(granted)
         restore_charge_manifest_slots(from, mut left)?
         let state = disk_state(db).packs
         let pack_count = int.saturating_add(
@@ -326,12 +326,18 @@ type ExportTailRunner: send =
         own[send] fn(Dir, StoreId, u64, u64, u64, u64) -> Result[u64, DeployError] waits,
     )
 
+type ExportCursor: key + send {
+    terminal: u64,
+    end: u64
+}
+
 pub opaque type ExportTail: send {
     frame_batch: u64,
     source: ExportTailRunner,
+    // End cursor and metadata for the advanced export round.
     stamp: ExportStamp,
-    terminal: u64,
-    end: u64,
+    // Start cursor of the tail delta copied from the previous lease boundary.
+    from: ExportCursor,
     steps: List[transfer.ExportStep],
 }
 
@@ -464,8 +470,7 @@ pub fn advance_export(
         frame_batch: disk_state(db).options.frame_batch,
         source: TailDir(from),
         stamp: take stamp,
-        terminal: lease.terminal,
-        end: lease.end,
+        from: ExportCursor(terminal: lease.terminal, end: lease.end),
         steps: take steps,
     )))
 }
@@ -476,16 +481,25 @@ pub fn copy_export_tail(take tail: ExportTail, to: Dir) -> Result[u64, DeployErr
         frame_batch,
         source: take source,
         stamp: take stamp,
-        terminal: terminal,
-        end: end,
+        from: start_cursor,
         steps: take steps,
     ) = take tail
-    let id = StoreId(hi: stamp.store_hi, lo: stamp.store_lo)
+    let id = export_stamp_store(stamp)
     let total = match take source {
         TailDir(
             from,
-        ) => transfer.copy_tail(from, to, id, terminal, end, stamp.terminal, stamp.end)?,
-        TailObjectRun(run_tail) => run_tail(to, id, terminal, end, stamp.terminal, stamp.end)?,
+        ) => transfer.copy_tail(
+            from,
+            to,
+            id,
+            start_cursor.terminal,
+            start_cursor.end,
+            stamp.terminal,
+            stamp.end,
+        )?,
+        TailObjectRun(
+            run_tail,
+        ) => run_tail(to, id, start_cursor.terminal, start_cursor.end, stamp.terminal, stamp.end)?,
     }
     transfer
         .scratch_result(transfer.write_steps(

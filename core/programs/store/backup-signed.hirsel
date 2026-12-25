@@ -37,6 +37,51 @@ const BACKUP_HSE1_RECIPIENT_LEN: u64 = 1672
 
 const BACKUP_HSE1_HEADER_TAIL: u64 = 44
 
+pkg type BackupPurpose: codec + key + shareable + send = BackupObject | BackupTablePurpose
+
+pkg type BackupSuite: codec + key + shareable + send = BackupHse1()
+
+pkg fn backup_purpose_tag(purpose: BackupPurpose) -> u8 noalloc {
+    match purpose {
+        BackupObject => BACKUP_OBJECT_PURPOSE,
+        BackupTablePurpose => BACKUP_TABLE_PURPOSE,
+    }
+}
+
+pkg fn backup_purpose_from_tag(tag: u8) -> Option[BackupPurpose] noalloc {
+    if tag == BACKUP_OBJECT_PURPOSE {
+        Some(BackupObject)
+    } else if tag == BACKUP_TABLE_PURPOSE {
+        Some(BackupTablePurpose)
+    } else {
+        None
+    }
+}
+
+pkg fn backup_suite_tag(suite: BackupSuite) -> u8 noalloc {
+    match suite {
+        BackupHse1() => BACKUP_HSE1_SUITE,
+    }
+}
+
+pkg fn backup_suite_from_tag(tag: u8) -> Option[BackupSuite] noalloc {
+    if tag == BACKUP_HSE1_SUITE {
+        Some(BackupHse1())
+    } else {
+        None
+    }
+}
+
+pub type CheckpointScope: codec + key + shareable + send {
+    signer: Bytes,
+    deployment: Bytes,
+    tenant: Bytes
+}
+
+pkg fn checkpoint_scope_valid(scope: CheckpointScope) -> bool noalloc {
+    list.len(scope.signer) == 32
+}
+
 pub type BackupRefusal: codec + key + shareable + send + cross =
     Unsigned
     | Stale
@@ -79,11 +124,22 @@ pub type BackupPointer: codec + key + shareable + send {
 }
 
 pub type BackupAnchor: codec + key + shareable + send {
-    store_hi: u64,
-    store_lo: u64,
+    store: store.StoreId,
     sequence: u64,
     epoch: u64,
     manifest: Inline[u8, 48]
+}
+
+pub fn backup_manifest_store(manifest: BackupManifest) -> store.StoreId noalloc {
+    store.StoreId(hi: manifest.store_hi, lo: manifest.store_lo)
+}
+
+pkg fn backup_manifest_scope(manifest: BackupManifest) -> CheckpointScope {
+    CheckpointScope(
+        signer: clone(manifest.signer),
+        deployment: clone(manifest.deployment),
+        tenant: clone(manifest.tenant),
+    )
 }
 
 pkg type BackupObjectRow: codec + key + shareable + send {
@@ -112,18 +168,11 @@ pkg fn checkpoint_signed_message[T: codec](domain: String, record: T) -> Bytes {
     take body
 }
 
-fn pinned_checkpoint_scope(
-    signer: Bytes,
-    signed_signer: Bytes,
-    deployment: Bytes,
-    signed_deployment: Bytes,
-    tenant: Bytes,
-    signed_tenant: Bytes,
-) -> bool noalloc {
-    list.len(signer) == 32
-        && signed_signer == signer
-        && signed_deployment == deployment
-        && signed_tenant == tenant
+fn pinned_checkpoint_scope(expected: CheckpointScope, signed: CheckpointScope) -> bool noalloc {
+    checkpoint_scope_valid(expected)
+        && signed.signer == expected.signer
+        && signed.deployment == expected.deployment
+        && signed.tenant == expected.tenant
 }
 
 // Verify a Store checkpoint-key signature after comparing signer and scope
@@ -132,23 +181,12 @@ pkg fn checkpoint_record_verified[T: codec](
     domain: String,
     record: T,
     signature: Bytes,
-    signer: Bytes,
-    signed_signer: Bytes,
-    deployment: Bytes,
-    signed_deployment: Bytes,
-    tenant: Bytes,
-    signed_tenant: Bytes,
+    expected: CheckpointScope,
+    signed: CheckpointScope,
 ) -> bool {
-    pinned_checkpoint_scope(
-        signer,
-        signed_signer,
-        deployment,
-        signed_deployment,
-        tenant,
-        signed_tenant,
-    )
+    pinned_checkpoint_scope(expected, signed)
         && list.len(signature) == 64
-        && ed25519.verify(signer, checkpoint_signed_message(domain, record), signature)
+        && ed25519.verify(expected.signer, checkpoint_signed_message(domain, record), signature)
 }
 
 pkg fn backup_manifest_message(manifest: BackupManifest) -> Bytes {
@@ -156,31 +194,20 @@ pkg fn backup_manifest_message(manifest: BackupManifest) -> Bytes {
 }
 
 // V1 signature and scope verification over a decoded SignedBackupManifest.
-pkg fn backup_manifest_verified(
-    signed: SignedBackupManifest,
-    signer: Bytes,
-    deployment: Bytes,
-    tenant: Bytes,
-) -> bool {
+pkg fn backup_manifest_verified(signed: SignedBackupManifest, expected: CheckpointScope) -> bool {
     checkpoint_record_verified(
         "hirsel store backup manifest v1",
         signed.manifest,
         signed.signature,
-        signer,
-        signed.manifest.signer,
-        deployment,
-        signed.manifest.deployment,
-        tenant,
-        signed.manifest.tenant,
+        expected,
+        backup_manifest_scope(signed.manifest),
     )
 }
 
 // V1 verification over raw BACKUP file bytes (§15.3).
 pkg fn verify_backup_manifest_bytes(
     raw: Bytes,
-    signer: Bytes,
-    deployment: Bytes,
-    tenant: Bytes,
+    expected: CheckpointScope,
 ) -> Result[SignedBackupManifest, BackupRefusal] {
     if list.len(raw) > BACKUP_MANIFEST_MAX_BYTES {
         return Error(Unsigned)
@@ -189,7 +216,7 @@ pkg fn verify_backup_manifest_bytes(
     let Ok(signed) = std.codec.decode(codec, raw) else {
         return Error(Unsigned)
     }
-    if !backup_manifest_verified(signed, signer, deployment, tenant) {
+    if !backup_manifest_verified(signed, expected) {
         return Error(Unsigned)
     }
     Ok(take signed)
@@ -254,24 +281,21 @@ pkg fn parse_backup_pointer(text: String) -> Option[BackupPointer] {
 pkg fn backup_anchor_step(
     current: Option[BackupAnchor],
     signed: SignedBackupManifest,
-    signer: Bytes,
-    deployment: Bytes,
-    tenant: Bytes,
+    expected: CheckpointScope,
 ) -> Result[BackupAnchor, BackupRefusal] {
-    if !backup_manifest_verified(signed, signer, deployment, tenant) {
+    if !backup_manifest_verified(signed, expected) {
         return Error(Unsigned)
     }
+    let store_id = backup_manifest_store(signed.manifest)
     let digest = backup_manifest_digest(signed.manifest)
     match current {
         Some(anchor) => {
-            if signed.manifest.store_hi == anchor.store_hi
-                && signed.manifest.store_lo == anchor.store_lo
+            if store_id == anchor.store
                 && signed.manifest.sequence == anchor.sequence
                 && digest == anchor.manifest {
                 return Ok(anchor)
             }
-            if signed.manifest.store_hi != anchor.store_hi
-                || signed.manifest.store_lo != anchor.store_lo
+            if store_id != anchor.store
                 || signed.manifest.previous != anchor.manifest
                 || signed.manifest.sequence <= anchor.sequence
                 || signed.manifest.sequence - anchor.sequence != 1 {
@@ -281,8 +305,7 @@ pkg fn backup_anchor_step(
                 return Error(Epoch)
             }
             Ok(BackupAnchor(
-                store_hi: signed.manifest.store_hi,
-                store_lo: signed.manifest.store_lo,
+                store: store_id,
                 sequence: signed.manifest.sequence,
                 epoch: signed.manifest.epoch,
                 manifest: digest,
@@ -294,8 +317,7 @@ pkg fn backup_anchor_step(
                 return Error(Moved)
             }
             Ok(BackupAnchor(
-                store_hi: signed.manifest.store_hi,
-                store_lo: signed.manifest.store_lo,
+                store: store_id,
                 sequence: signed.manifest.sequence,
                 epoch: signed.manifest.epoch,
                 manifest: digest,
@@ -380,11 +402,13 @@ pkg fn backup_rows_verified(
 }
 
 pkg fn backup_object_purpose(ordinal: u32) -> u8 noalloc {
-    if ordinal == 0 {
-        BACKUP_TABLE_PURPOSE
-    } else {
-        BACKUP_OBJECT_PURPOSE
-    }
+    backup_purpose_tag(
+        if ordinal == 0 {
+            BackupTablePurpose
+        } else {
+            BackupObject
+        },
+    )
 }
 
 pkg fn backup_object_id(
@@ -459,26 +483,42 @@ fn push_hse1_vec(mut out: Bytes, value: Bytes) {
 }
 
 // Canonical HSE1 immutable header prefix (wire::header_prefix) for a backup object.
-pkg fn backup_hse1_header_prefix(manifest: BackupManifest, ordinal: u32) -> Option[Bytes] {
-    if manifest.suite != BACKUP_HSE1_SUITE
-        || list.len(manifest.deployment) > BACKUP_HSE1_MAX_ID
-        || list.len(manifest.tenant) > BACKUP_HSE1_MAX_ID {
+pkg fn backup_hse1_header_prefix_parts(
+    deployment: Bytes,
+    tenant: Bytes,
+    store_id: store.StoreId,
+    attempt: Inline[u8, 16],
+    suite: BackupSuite,
+    ordinal: u32,
+) -> Option[Bytes] {
+    if list.len(deployment) > BACKUP_HSE1_MAX_ID || list.len(tenant) > BACKUP_HSE1_MAX_ID {
         return None
     }
     let mut out: Bytes = list.with_capacity(160)
     list.append(mut out, b"HSE1")
-    list.push(mut out, manifest.suite)
-    push_hse1_vec(mut out, manifest.deployment)
-    push_hse1_vec(mut out, manifest.tenant)
+    list.push(mut out, backup_suite_tag(suite))
+    push_hse1_vec(mut out, deployment)
+    push_hse1_vec(mut out, tenant)
     push_hse1_vec(mut out, b"hirsel.store.backup")
-    push_hse1_vec(
-        mut out,
-        backup_object_id(manifest.store_hi, manifest.store_lo, manifest.attempt, ordinal),
-    )
+    push_hse1_vec(mut out, backup_object_id(store_id.hi, store_id.lo, attempt, ordinal))
     list.push(mut out, backup_object_purpose(ordinal))
     list.put_word_be(mut out, BACKUP_GENERATION)
     push_hse1_vec(mut out, b"store_restore")
     Some(take out)
+}
+
+pkg fn backup_hse1_header_prefix(manifest: BackupManifest, ordinal: u32) -> Option[Bytes] {
+    let Some(suite) = backup_suite_from_tag(manifest.suite) else {
+        return None
+    }
+    backup_hse1_header_prefix_parts(
+        manifest.deployment,
+        manifest.tenant,
+        backup_manifest_store(manifest),
+        manifest.attempt,
+        suite,
+        ordinal,
+    )
 }
 
 // Canonical HSE1 immutable header H = header_prefix || nonce || chunk_size || plaintext_len.
@@ -524,18 +564,13 @@ fn digest_less(a: Inline[u8, 48], b: Inline[u8, 48]) -> bool noalloc {
     false
 }
 
-// Verify an object's `.h` file (H || R || MAC) against the manifest, ordinal and
-// committed OBJECTS row (V4), returning its strictly sorted recipient IDs (for V5).
-pkg fn backup_hse1_header_recipients(
+fn backup_hse1_header_recipients_with_prefix(
     header_file: Bytes,
-    manifest: BackupManifest,
-    ordinal: u32,
+    prefix: Bytes,
+    epoch: u64,
     row: BackupObjectRow,
 ) -> Option[List[Inline[u8, 48]]] {
     if list.len(header_file) > BACKUP_HEADER_MAX_BYTES || row.plaintext_len > BACKUP_SLICE_BYTES {
-        return None
-    }
-    let Some(prefix) = backup_hse1_header_prefix(manifest, ordinal) else {
         return None
     }
     let prefix_len = list.len(prefix)
@@ -559,7 +594,7 @@ pkg fn backup_hse1_header_recipients(
         return None
     }
     let seen_epoch: u64 = list.word_be(header_file, header_end)
-    if seen_epoch != manifest.epoch {
+    if seen_epoch != epoch {
         return None
     }
     let raw_count: u16 = list.word_be(header_file, header_end + 8)
@@ -595,6 +630,20 @@ pkg fn backup_hse1_header_recipients(
         return None
     }
     Some(take recipients)
+}
+
+// Verify an object's `.h` file (H || R || MAC) against the manifest, ordinal and
+// committed OBJECTS row (V4), returning its strictly sorted recipient IDs (for V5).
+pkg fn backup_hse1_header_recipients(
+    header_file: Bytes,
+    manifest: BackupManifest,
+    ordinal: u32,
+    row: BackupObjectRow,
+) -> Option[List[Inline[u8, 48]]] {
+    let Some(prefix) = backup_hse1_header_prefix(manifest, ordinal) else {
+        return None
+    }
+    backup_hse1_header_recipients_with_prefix(header_file, prefix, manifest.epoch, row)
 }
 
 fn add_inline48(mut h: std.sha384.Sha384, digest: Inline[u8, 48]) noalloc {
@@ -786,17 +835,31 @@ pkg fn backup_merkle_proof_bytes(leaves: List[Inline[u8, 48]], index: u64) -> Op
 }
 
 // Extract (D, recipient_digest) from `hse1.seal`'s H || R || MAC output, verifying
-// its structure against the manifest's immutable prefix, ordinal and length.
-pkg fn backup_hse1_header_commitments(
+// its structure against the immutable prefix, epoch, ordinal and length.
+pkg fn backup_hse1_header_commitments_parts(
     header_file: Bytes,
-    manifest: BackupManifest,
+    deployment: Bytes,
+    tenant: Bytes,
+    store_id: store.StoreId,
+    attempt: Inline[u8, 16],
+    suite: BackupSuite,
+    epoch: u64,
     ordinal: u32,
     plaintext_len: u64,
 ) -> Option[(Inline[u8, 48], Inline[u8, 48])] {
     if list.len(header_file) > BACKUP_HEADER_MAX_BYTES || plaintext_len > BACKUP_SLICE_BYTES {
         return None
     }
-    let Some(prefix) = backup_hse1_header_prefix(manifest, ordinal) else {
+    let Some(
+        prefix,
+    ) = backup_hse1_header_prefix_parts(
+        deployment,
+        tenant,
+        store_id,
+        attempt,
+        suite,
+        ordinal,
+    ) else {
         return None
     }
     let header_end = list.len(prefix) + BACKUP_HSE1_HEADER_TAIL
@@ -814,10 +877,32 @@ pkg fn backup_hse1_header_commitments(
         payload_root: [0u8; 48],
         plaintext_len,
     )
-    let Some(_) = backup_hse1_header_recipients(header_file, manifest, ordinal, row) else {
+    let Some(_) = backup_hse1_header_recipients_with_prefix(header_file, prefix, epoch, row) else {
         return None
     }
     Some((d, rec))
+}
+
+pkg fn backup_hse1_header_commitments(
+    header_file: Bytes,
+    manifest: BackupManifest,
+    ordinal: u32,
+    plaintext_len: u64,
+) -> Option[(Inline[u8, 48], Inline[u8, 48])] {
+    let Some(suite) = backup_suite_from_tag(manifest.suite) else {
+        return None
+    }
+    backup_hse1_header_commitments_parts(
+        header_file,
+        manifest.deployment,
+        manifest.tenant,
+        backup_manifest_store(manifest),
+        manifest.attempt,
+        suite,
+        manifest.epoch,
+        ordinal,
+        plaintext_len,
+    )
 }
 
 pkg fn backup_recipient_present(
