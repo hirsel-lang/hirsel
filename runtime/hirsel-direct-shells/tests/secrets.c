@@ -475,7 +475,9 @@ static void mlkem1024(Word ctx) {
 static void aead(Word ctx) {
     static const char *const uses[] = {"aead(chacha20-poly1305)", "aead(aes128-gcm)", "aead(aes256-gcm)"};
     static uint8_t raw[32], text[1000], sealed[1016], opened[1000], iv[12] = {1};
-    for (Word alg = 0; alg < 3; alg++) for (Word n = 0; n <= sizeof text; n = n * 5 + 200) {
+    static const Word sizes[] = {0, 16, 127, 200};
+    for (Word alg = 0; alg < 3; alg++) for (Word i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        Word n = sizes[i];
         draw(raw, 32);
         draw(text, sizeof text);
         Word key = seal(ctx, raw, alg == 1 ? 16 : 32, uses[alg]);
@@ -485,8 +487,11 @@ static void aead(Word ctx) {
         publish(sealed, n + 16);
         key = narrowed(ctx, key, uses[alg]);
         assert(ok(CALL(hirsel_core_secret_aead_open(ctx, key, alg, 0, &nonce, 0, 0, &aad, &out, &back, 0))) == n);
-        sealed[n] ^= 1;
+        back.len = 0;
+        sealed[n + (i & 1 ? 15 : 0)] ^= 1;
         refused(CALL(hirsel_core_secret_aead_open(ctx, key, alg, 0, &nonce, 0, 0, &aad, &out, &back, 0)), 3);
+        assert(back.len == 0);
+        for (Word j = 0; j < n; j++) assert(opened[j] == 0);
         hirsel_core_secret_drop(ctx, key);
     }
 }
