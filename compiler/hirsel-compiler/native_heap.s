@@ -3,6 +3,7 @@
 .equ LIMIT, STATE+24
 .equ BOUND, STATE+32
 .equ EPOCH, STATE+40
+.equ HEAP_SCRATCH_1, 48
 .equ WORKER_CHUNKS, 56
 .equ FREE, STATE+64
 .equ CAUSE_REQ, STATE+2224
@@ -23,10 +24,13 @@
 
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 # bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
-# Only the boot thread keeps any, so the bound is the process's.
+# Only the boot thread keeps any. HEAP_SCRATCH_1 tracks the one larger mapping a growing
+# list may take until it reaches that size. The entire mapping still counts against the cap.
 .equ CACHE, 1552
 .equ CACHE_FULL, 512
-.equ CACHE_LIMIT, 33554432
+.equ CACHE_LIMIT, 96 << 20
+.equ SYS_mremap, 25
+.equ MREMAP_MAYMOVE, 1
 
 # Whole pages inside free blocks of 8 KiB or more go back to the system once enough of them
 # were freed and the heap holds four times what is charged. A free block's first word is its
@@ -279,9 +283,36 @@
     mov rax, r8
 .endm
 
+# LIMIT is the complement of the remaining credit. The outermost bound saves the root's.
+.macro cache_room state, room, frame
+    mov \room, [\state + 24]
+    mov \frame, [\state + 32]
+.Loutermost\@:
+    test \frame, \frame
+    je .Lroom\@
+    mov \room, [\frame]
+    mov \frame, [\frame + 8]
+    jmp .Loutermost\@
+.Lroom\@:
+    not \room
+.endm
+
+# r8 is the state, rdx the nonzero slot byte count.
+.macro flush_cache
+.Lflush\@:
+    mov rdi, [r8 + rdx + CACHE]
+    mov rsi, [r8 + rdx + CACHE + 8]
+    mov eax, 11
+    syscall
+    sub rdx, 16
+    jne .Lflush\@
+    mov [r8 + CACHE], rdx
+    mov [r8 + CACHE + 8], rdx
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
-.macro allocate charge, denied, caller=0, zero=1
+.macro allocate charge, denied, caller=0, zero=1, grow=0
     load_state rdi, rax, rcx, rdx
     add rsi, 15
     jc .Lalloc_ovf\@
@@ -468,7 +499,7 @@
     jc \denied
     and r8, -4096
     cmp r8, CACHE_LIMIT
-    ja .Lmap\@
+    ja .Ldirect_ready\@
     # Round up in eighths of a power of two, so that near sizes share mappings.
     lea rax, [r8 - 1]
     bsr rcx, rax
@@ -477,6 +508,11 @@
     add rax, 1
     shl rax, cl
     mov r8, rax
+.Ldirect_ready\@:
+    .if \grow
+    resize_list .Lseek_first\@, .Lcommit\@, \caller
+.Lseek_first\@:
+    .endif
     mov rcx, [rdi + CACHE]
 .Lseek\@:
     test rcx, rcx
@@ -484,7 +520,23 @@
     lea rdx, [rdi + rcx + CACHE]
     sub rcx, 16
     cmp [rdx + 8], r8
+    .if \grow
+    # A growing list can use the same backing through successive logical doublings.
+    jb .Lseek\@
+    je .Ltake_mapping\@
+    mov rax, [r15]
+    test rax, rax
+    je .Lseek\@
+    mov rax, [rdi + HEAP_SCRATCH_1]
+    test rax, rax
     jne .Lseek\@
+    mov rax, [rdx]
+    mov [rdi + HEAP_SCRATCH_1], rax
+    mov r8, [rdx + 8]
+    .else
+    jne .Lseek\@
+    .endif
+.Ltake_mapping\@:
     mov rax, [rdx]
     sub [rdi + CACHE + 8], r8
     mov rcx, [rdi + CACHE]
@@ -499,6 +551,7 @@
     add rdx, 16
     jmp .Lclose\@
 .Lclosed\@:
+    mov qword ptr [rax + 8], 1
     add rax, 16
     mov r9d, DIRECT_CLASS
     jmp .Lreused\@
@@ -508,21 +561,12 @@
     mov rdx, [r8 + CACHE]
     test rdx, rdx
     je 99f
-.Lflush\@:
-    mov rdi, [r8 + rdx + CACHE]
-    mov rsi, [r8 + rdx + CACHE + 8]
-    mov eax, 11
-    syscall
-    sub rdx, 16
-    jne .Lflush\@
-    mov [r8 + CACHE], rdx
-    mov [r8 + CACHE + 8], rdx
+    flush_cache
     mov rdi, r8
     mov rsi, [rdi + 16]
     jmp .Ladmit\@
 .Lmap\@:
     mov [rdi + 16], rsi
-    mov [rdi + 48], r8
     mov rsi, r8
     push rdi
     xor edi, edi
@@ -536,9 +580,9 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
-    mov r8, [rdi + 48]
+    mov [rax], rsi
     mov rsi, [rdi + 16]
-    mov [rax], r8
+    mov qword ptr [rax + 8], 1
     add rax, 16
     mov r11, [rdi + 24]
     add r11, \charge
@@ -560,6 +604,17 @@
     add rax, 16
     mov [rdi + 24], r11
     observe rax, rsi, r9, \caller
+    mov rdx, [rdi + CACHE]
+    test rdx, rdx
+    je .Lallocated\@
+    cache_room rdi, r10, rcx
+    cmp [rdi + CACHE + 8], r10
+    jbe .Lallocated\@
+    mov r8, rdi
+    mov r10, rax
+    flush_cache
+    mov rax, r10
+.Lallocated\@:
 .endm
 
 # rdx is the count at FREED and r11 the state. The heap must hold 1 << \times times its charge.
@@ -689,16 +744,42 @@
 .Lgiven\@:
 .endm
 
-# The low byte names the size class. An allocation predating a still-open
-# bound refunds through that bound's saved parent word. Closed frames are gone.
+# Refund the charge at rdi + 8 to the payer of epoch rsi in state r11.
+.macro refund
+    mov rcx, [rdi + 8]
+    test rcx, rcx
+    je .Lrefunded\@
+    lea rdx, [r11 + 24]
+    mov r10, [r11 + 32]
+    test r10, r10
+    je .Lrefund\@
+    and rsi, -256
+    shl rsi, 8
+.Lpayer\@:
+    mov r8, [r10 + 16]
+    shl r8, 8
+    cmp rsi, r8
+    jae .Lrefund\@
+    mov rdx, r10
+    mov r10, [r10 + 8]
+    test r10, r10
+    jne .Lpayer\@
+.Lrefund\@:
+    mov r8, [rdx]
+    sub r8, rcx
+    jae .Lstore\@
+    xor r8d, r8d
+.Lstore\@:
+    mov [rdx], r8
+.Lrefunded\@:
+.endm
+
 # Only a release with give=1 looks whether to give pages back. The others count for it.
 .macro release known=0, give=0
     .if \known == 0
     test rdi, rdi
     je .Ldone\@
     .endif
-    mov r8d, 256
-    observe rdi, r8, r8, 0
     sub rdi, 16
 .ifdef HIRSEL_DEBUG_HEAP
     debug_live rdi
@@ -732,32 +813,18 @@
 .Lrel_own\@:
     mov rsi, rax
     movzx eax, al
-    mov rcx, [rdi + 8]
-    test rcx, rcx
-    je .Lrefunded\@
-    lea rdx, [r11 + 24]
-    mov r10, [r11 + 32]
-    test r10, r10
-    je .Lrefund\@
-    and rsi, -256
-    shl rsi, 8
-.Lpayer\@:
-    mov r8, [r10 + 16]
-    shl r8, 8
-    cmp rsi, r8
-    jae .Lrefund\@
-    mov rdx, r10
-    mov r10, [r10 + 8]
-    test r10, r10
-    jne .Lpayer\@
-.Lrefund\@:
-    mov r8, [rdx]
-    sub r8, rcx
-    jae .Lstore\@
-    xor r8d, r8d
-.Lstore\@:
-    mov [rdx], r8
-.Lrefunded\@:
+    mov edx, DIRECT_CLASS
+    cmp rax, rdx
+    jne .Lretire\@
+    mov rdx, [rdi - 8]
+    sub rdx, 1
+    mov [rdi - 8], rdx
+    jne .Ldone\@
+.Lretire\@:
+    lea rdx, [rdi + 16]
+    mov r8d, 256
+    observe rdx, r8, r8, 0
+    refund
     mov r10d, RETURN_CLASS
     cmp rax, r10
     jae .Llarge\@
@@ -805,14 +872,27 @@
     mov eax, STATE
     cmp r11, rax
     jne .Lreturn\@
-    cmp rsi, CACHE_LIMIT
-    ja .Lreturn\@
     mov r8, r11
+    cmp [r8 + HEAP_SCRATCH_1], rdi
+    jne .Lkeep\@
+    xor ecx, ecx
+    mov [r8 + HEAP_SCRATCH_1], rcx
 .Lkeep\@:
+    cache_room r8, rax, rcx
+    mov ecx, CACHE_LIMIT
+    mov rdx, [r8 + HEAP_SCRATCH_1]
+    test rdx, rdx
+    je .Lcapacity\@
+    sub rcx, [rdx]
+.Lcapacity\@:
+    cmp rax, rcx
+    cmova rax, rcx
+    cmp rsi, rax
+    ja .Lreturn\@
     mov rcx, [r8 + CACHE]
     mov rdx, [r8 + CACHE + 8]
     add rdx, rsi
-    cmp rdx, CACHE_LIMIT
+    cmp rdx, rax
     ja .Levict\@
     cmp rcx, CACHE_FULL
     je .Levict\@
@@ -957,6 +1037,81 @@
     allocate r15, .Lmap_denied, 8
     finish .Lmap_denied, r15
 
+# A direct backing starts with (mapping bytes, references), then (epoch/class, charge).
+# The full new charge has passed admission. Neither counter changes until the resize succeeds.
+.macro resize_list fallback, commit, caller
+    mov rax, [r15]
+    test rax, rax
+    je \fallback
+    movzx edx, byte ptr [rax - 16]
+    cmp edx, DIRECT_CLASS
+    jne \fallback
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_live rax-16
+.endif
+    # The header's owner was checked on entry. During dispatch a boot backing is borrowed.
+    mov edx, STATE
+    mov rdx, [rdx + MT_FLAG]
+    test rdx, rdx
+    je .Lexclusive\@
+    movzx edx, byte ptr [rax - 9]
+    cmp edx, 64
+    jb \fallback
+    cmp edx, 192
+    jb .Lres_trap
+    cmp [r15 - 9], dl
+    jne .Lres_trap
+.Lexclusive\@:
+    mov rdx, [rax - 24]
+    cmp rdx, 1
+    jne \fallback
+    sub rax, 32
+    cmp [rax], r8
+    ja .Lresized\@
+    je .Lfilled\@
+    mov r9, rdi
+    mov rdi, rax
+    push rsi
+    mov rsi, [rax]
+    mov rdx, r8
+    mov r10d, MREMAP_MAYMOVE
+    mov eax, SYS_mremap
+    syscall
+    pop rsi
+    mov rdi, r9
+    mov r11, [rdi + 24]
+    add r11, rbx
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja \fallback
+    mov [rax], r8
+.Lfilled\@:
+    mov rdx, [r15]
+    sub rdx, 32
+    cmp [rdi + HEAP_SCRATCH_1], rdx
+    jne .Lresized\@
+    xor edx, edx
+    mov [rdi + HEAP_SCRATCH_1], rdx
+.Lresized\@:
+    mov [rdi + 24], r11
+    mov r11, rdi
+    mov rdx, [r15]
+    mov r8d, 256
+    observe rdx, r8, r8, \caller
+    add rax, 16
+    lea rdi, [rax + 16]
+    mov [r15], rdi
+    mov rdi, rax
+    push rsi
+    mov rsi, [rdi]
+    refund
+    pop rsi
+    mov rdi, r11
+    mov r11, [rdi + 24]
+    mov r9d, DIRECT_CLASS
+    jmp \commit
+.endm
+
 .section .text.list_reserve,"ax"
     # With room for them, the items go in place and no register is saved.
     mov eax, STATE
@@ -1012,9 +1167,11 @@
     and rax, -8
     push rbx
     mov rbx, rax
-    allocate rbx, .Lrestore_denied, 40, zero=0
+    allocate rbx, .Lrestore_denied, 40, zero=0, grow=1
     pop rbx
     mov r9, rax
+    cmp rax, [r15]
+    je .Linstall
     mov rdi, rax
     mov rsi, [r15]
     mov rcx, r12
@@ -1054,6 +1211,7 @@
     mov rdi, [r15]
     release
     mov [r15], r9
+.Linstall:
     mov [r15 + 16], r13
     mov rax, [r15]
     add rax, r12

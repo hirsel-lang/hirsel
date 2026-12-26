@@ -2,14 +2,19 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -48,6 +53,8 @@ enum {
     FREE_W = 64 / 8,
     HEADER_CLASS = 2,
     HEADER_FREE_W = FREE_W + HEADER_CLASS,
+    CAUSE_REQ_W = 2224 / 8,
+    ROOT_LIMIT_W = 2248 / 8,
     OBSERVE_W = 2304 / 8,
     MT_FLAG_W = 2312 / 8,
     BOOT_TID_W = 2320 / 8,
@@ -59,6 +66,7 @@ enum {
 /* The rest of the page that the heap of more than one thread uses. */
 enum {
     EPOCH_W = 40 / 8,
+    OVERSIZE_W = 48 / 8,
     CHUNKS_W = 56 / 8,
     CACHE_W = 1552 / 8,
     FREED_W = 2080 / 8,
@@ -143,7 +151,7 @@ enum {
     RETURN_CLASS = 144,
     SLAB_LIMIT = 262144,
     ARENA = 64 << 20,
-    KEPT = 32 << 20,
+    KEPT = 96 << 20,
 };
 
 /* The pages of workers 1 to 8, whose numbers end in the worker's number. A trapped child's
@@ -206,12 +214,18 @@ static struct Object take(Word size, Word charge, Word first) {
 
 static void push(struct Object *o, Word more) {
     const Word words = o->stride / 8;
+    Word capacity = o->at[2];
+    if (o->items + more > capacity) {
+        capacity *= 2;
+        if (capacity < o->items + more) capacity = o->items + more;
+        if (capacity < 4) capacity = 4;
+    }
     struct Out got = list_reserve(o->at, o->stride, more, o->width, 4);
     assert(got.status == 0);
     assert(got.value == o->at[0] + o->items * o->stride);
     stamp((Word *)got.value, more * words, o->first + o->items * words);
     o->items += more;
-    assert(o->at[1] == o->items && o->at[2] >= o->items);
+    assert(o->at[1] == o->items && o->at[2] == capacity && !(o->at[0] % 16));
     o->charge = rounded(o->at[2] * o->width, 8);
 }
 
@@ -320,6 +334,7 @@ static void audit(Word id, const struct Object *held, Word count) {
         assert(items[-1] == o->charge);
         if ((items[-2] & 255) == 255) {
             assert(items[-2] >> 56 == (id ? 192 | id : 0));
+            assert(items[-3] == 1 && items[-4] % 4096 == 0);
             continue;
         }
         assert(block_at(blocks, n, (Word)(items - 2))->live);
@@ -420,6 +435,17 @@ static void *contending(void *raw) {
         if (held[i].at) drop(held + i);
     audit(id, held, SLOTS);
     reuse_every_class(id);
+    for (Word round = 0; round < 12; round++) {
+        struct Object o = take_list(24, 13, id << 56 | round << 32);
+        push(&o, 11000 + next_random(&seed) % 4096);
+        for (int i = 0; i < 3; i++) {
+            audit(id, &o, 1);
+            check(&o);
+            push(&o, o.items);
+        }
+        drop(&o);
+        assert(!worker_page(id)[LIMIT_W] && !worker_page(id)[CACHE_W]);
+    }
     /* The dispatch unmaps a worker's heap, so none of it goes back before. */
     free_large(id);
     assert(!worker_page(id)[AWAY_W]);
@@ -507,7 +533,7 @@ static void contend(Word workers) {
     empty_boot();
 }
 
-/* Only the boot thread keeps freed mappings: at most 32 of them and 32 MiB, the newest. */
+/* Only the boot thread keeps freed mappings: at most 32 of them and KEPT bytes, the newest. */
 static void keep(Word many, Word size, Word mapped, Word kept) {
     struct Object o[40];
     Word base[40];
@@ -534,14 +560,204 @@ static void kept_mappings(void) {
     reset_state(state);
     keep(40, 300000, 327680, 32);
     empty_boot();
-    keep(12, 4000000, 4194304, KEPT / 4194304);
+    keep(KEPT / 4194304 + 2, 4000000, 4194304, KEPT / 4194304);
     Word before[512];
     memcpy(before, state, 4096);
-    struct Object huge = take(KEPT + 1, 0, 1);
-    drop(&huge);
-    before[2] = state[2]; /* The size asked for and the mapping's, saved over the call. */
-    before[6] = state[6];
+    struct Out huge = map_alloc(KEPT + 1, 0);
+    assert(!huge.status && !heap_free((void *)huge.value).status);
+    before[2] = state[2]; /* The size saved over mmap. */
     assert(!memcmp(before, state, 4096));
+    empty_boot();
+}
+
+static void unmapped(Word base) {
+    unsigned char resident;
+    assert(mincore((void *)base, 4096, &resident) == -1 && errno == ENOMEM);
+}
+
+static void growth_charges(void) {
+    reset_state(state);
+    state[EPOCH_W] = 0x100;
+    const Word items = 16385, old = rounded(items * 13, 8), needed = rounded(2 * items * 13, 8);
+    state[ROOT_LIMIT_W] = old + needed - 1;
+    state[LIMIT_W] = ~state[ROOT_LIMIT_W];
+    struct Object o = take_list(24, 13, 33);
+    push(&o, items);
+    Word *data = (Word *)o.at[0];
+    Word before[4];
+    memcpy(before, data - 4, sizeof before);
+    assert(list_reserve(o.at, o.stride, 1, o.width, 4).status == 7);
+    assert(o.at[0] == (Word)data && o.at[1] == o.items && o.at[2] == o.items);
+    assert(!memcmp(before, data - 4, sizeof before));
+    assert(state[CAUSE_REQ_W] == needed && state[CAUSE_REQ_W + 1] == needed - 1);
+    assert(state[LIMIT_W] == ~(needed - 1));
+    check(&o);
+    Word outer[] = {state[LIMIT_W], 0, 0x200}, inner[] = {101, (Word)outer, 0x300};
+    state[BOUND_W] = (Word)inner;
+    state[EPOCH_W] = 0x300;
+    assert(list_reserve(o.at, o.stride, 1, o.width, 4).status == 7);
+    assert(state[LIMIT_W] == ~(needed - 1) && inner[0] == 101 && outer[0] == state[LIMIT_W]);
+    assert(o.at[0] == (Word)data && !memcmp(before, data - 4, sizeof before));
+    state[LIMIT_W] = ~needed;
+    push(&o, 1);
+    data = (Word *)o.at[0];
+    assert(data[-4] >= 32 + o.at[2] * o.stride && data[-3] == 1);
+    assert(data[-2] == 0x3ff && data[-1] == needed);
+    assert(state[LIMIT_W] == UINT64_MAX && inner[0] == 101 && outer[0] == ~state[ROOT_LIMIT_W]);
+    drop(&o);
+    assert(state[LIMIT_W] == ~needed && inner[0] == 101 && outer[0] == ~state[ROOT_LIMIT_W]);
+    empty_boot();
+}
+
+static void shared_growth(void) {
+    struct Object a = take_list(16, 8, 41), b = take_list(16, 8, 41);
+    push(&a, 32768);
+    memcpy(b.at, a.at, 3 * sizeof(Word));
+    b.items = a.items;
+    b.charge = a.charge;
+    Word *old = (Word *)b.at[0];
+    assert(old[-3] == 1);
+    old[-3]++;
+    push(&a, 1);
+    assert(a.at[0] != b.at[0] && old[-3] == 1 && ((Word *)a.at[0])[-3] == 1);
+    assert(state[LIMIT_W] == a.charge + b.charge && !state[CACHE_W]);
+    check(&a);
+    ((Word *)a.at[0])[1]++;
+    check(&b);
+    ((Word *)a.at[0])[1]--;
+    drop(&a);
+    assert(state[LIMIT_W] == b.charge);
+    drop(&b);
+    assert(!state[LIMIT_W] && state[CACHE_W] == 32);
+    empty_boot();
+}
+
+/* With no cache, successful growth must use mremap when mmap fails and copy when
+ * mremap fails. Only copying leaves the old mapping in the cache. */
+static void refuse_syscall(int nr) {
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct Object o = take_list(8, 5, 23);
+        push(&o, 65536);
+        Word base = o.at[0] - 32;
+        struct sock_filter rows[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOMEM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        const struct sock_fprog filter = {sizeof rows / sizeof *rows, rows};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+        assert(!prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter));
+        push(&o, 1);
+        assert(state[LIMIT_W] == o.charge && ((Word *)o.at[0])[-1] == o.charge);
+        if (nr == SYS_mmap) {
+            assert(!state[CACHE_W]);
+            if (o.at[0] != base + 32) unmapped(base);
+        } else {
+            assert(o.at[0] != base + 32 && state[CACHE_W] == 16 && state[CACHE_W + 2] == base);
+        }
+        drop(&o);
+        assert(!state[LIMIT_W]);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+}
+
+static void mapping_pressure(void) {
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct Object o = take(8 << 20, 0, 1);
+        drop(&o);
+        assert(state[CACHE_W + 1] > (8 << 20));
+        FILE *statm = fopen("/proc/self/statm", "r");
+        unsigned long pages;
+        assert(statm && fscanf(statm, "%lu", &pages) == 1 && !fclose(statm));
+        struct rlimit limit;
+        assert(!getrlimit(RLIMIT_AS, &limit));
+        limit.rlim_cur = pages * 4096;
+        assert(!setrlimit(RLIMIT_AS, &limit));
+        /* A different class must flush the idle mapping to get any address space. */
+        struct Object smaller = take(4 << 20, 11, 5);
+        assert(!state[CACHE_W] && !state[CACHE_W + 1] && state[LIMIT_W] == 11);
+        drop(&smaller);
+        assert(!state[LIMIT_W]);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+}
+
+static void bounded_spare(void) {
+    struct Out medium = map_alloc(16 << 20, 0), large = map_alloc(64 << 20, 0);
+    assert(!medium.status && !large.status);
+    heap_free((void *)medium.value);
+    heap_free((void *)large.value);
+    assert(state[CACHE_W] == 32 && state[CACHE_W + 1] <= KEPT);
+    struct Object a = take_list(8, 8, 1), b = take_list(8, 8, 2);
+    push(&a, 1);
+    push(&b, 1);
+    push(&a, 65535);
+    push(&b, 65535);
+    assert(a.at[0] == large.value && state[OVERSIZE_W] == large.value - 32);
+    assert(b.at[0] != medium.value && ((Word *)b.at[0])[-4] < (1 << 20));
+    struct Out extra = map_alloc(32 << 20, 0);
+    assert(!extra.status && !heap_free((void *)extra.value).status);
+    unmapped(extra.value - 32);
+    drop(&b);
+    assert(state[CACHE_W + 1] + ((Word *)a.at[0])[-4] <= KEPT);
+    drop(&a);
+    assert(!state[OVERSIZE_W] && state[CACHE_W + 1] <= KEPT && !state[LIMIT_W]);
+    empty_boot();
+}
+
+static void reuse_large_list(void) {
+    const Word limit = 64 << 20;
+    state[ROOT_LIMIT_W] = limit;
+    state[LIMIT_W] = ~limit;
+    Word base = 0;
+    struct rusage warm, after;
+    for (Word round = 0; round < 4; round++) {
+        struct Object o = take_list(24, 12, 1 + (round << 32));
+        push(&o, 4);
+        for (Word count = 16384; count <= 2097152; count *= 2) {
+            push(&o, count - o.items);
+            assert(state[LIMIT_W] == ~limit + o.charge);
+            if (round) assert(o.at[0] == base + 32);
+        }
+        assert(!state[OVERSIZE_W]);
+        base = o.at[0] - 32;
+        drop(&o);
+        assert(state[LIMIT_W] == ~limit && state[CACHE_W] == 16);
+        assert(state[CACHE_W + 2] == base && state[CACHE_W + 1] == *(Word *)base);
+        assert(state[CACHE_W + 1] >= (48 << 20) && state[CACHE_W + 1] <= limit);
+        if (!round) assert(!getrusage(RUSAGE_SELF, &warm));
+    }
+    assert(!getrusage(RUSAGE_SELF, &after));
+    assert(after.ru_minflt - warm.ru_minflt < (48 << 20) / 4096 / 8);
+
+    /* A nested bound does not supply the root's headroom. */
+    Word outer[] = {state[LIMIT_W], 0, 0x100};
+    state[BOUND_W] = (Word)outer;
+    state[EPOCH_W] = 0x100;
+    state[LIMIT_W] = ~(Word)16;
+    struct Object small = take(16, 16, 3);
+    drop(&small);
+    assert(state[CACHE_W] == 16);
+    state[BOUND_W] = 0;
+    state[LIMIT_W] = outer[0];
+    small = take(16, 20 << 20, 7);
+    assert(!state[CACHE_W] && !state[CACHE_W + 1]);
+    unmapped(base);
+    struct Out large = map_alloc(48 << 20, 0);
+    assert(!large.status && !heap_free((void *)large.value).status);
+    assert(!state[CACHE_W]);
+    unmapped(large.value - 32);
+    drop(&small);
+    assert(state[LIMIT_W] == ~limit);
     empty_boot();
 }
 
@@ -611,6 +827,31 @@ static void find_page(void) {
 
 static void become_boot(void) {
     state[BOOT_TID_W] = self();
+}
+
+static void borrowed_growth(void) {
+    struct Object owner = take_list(24, 12, 12);
+    push(&owner, 16384);
+    Word *data = (Word *)owner.at[0];
+    assert(!mprotect(data - 4, data[-4], PROT_READ));
+    open_worker(1);
+    become(1);
+    struct Object o = take_list(owner.stride, owner.width, owner.first);
+    memcpy(o.at, owner.at, 3 * sizeof(Word));
+    o.items = owner.items;
+    push(&o, 1);
+    Word base = o.at[0] - 32;
+    assert(o.at[0] != owner.at[0] && data[-3] == 1 && state[LIMIT_W] == owner.charge);
+    audit(1, &o, 1);
+    drop(&o);
+    assert(!worker_page(1)[CACHE_W] && !worker_page(1)[LIMIT_W]);
+    unmapped(base);
+    Word *chunk = (Word *)worker_page(1)[CHUNKS_W];
+    assert(!chunk[0] && !munmap(chunk, chunk[1]));
+    state[MT_FLAG_W] = 0;
+    assert(!mprotect(data - 4, data[-4], PROT_READ | PROT_WRITE));
+    drop(&owner);
+    empty_boot();
 }
 
 static void *ask(void *raw) {
@@ -720,6 +961,17 @@ static void boot_reserves_worker(void) {
     become_boot();
     arm();
     list_reserve(theirs, 8, 1, 8, 4);
+}
+
+static void grow_foreign_backing(void) {
+    become(1);
+    struct Object o = take_list(8, 8, 1);
+    push(&o, 65536);
+    become(2);
+    Word *mine = (Word *)list_new().value;
+    memcpy(mine, o.at, 3 * sizeof(Word));
+    arm();
+    list_reserve(mine, 8, 1, 8, 4);
 }
 
 static void worker_twice(void) {
@@ -846,6 +1098,7 @@ static void misuse(void) {
         CASE(reserve_foreign),
         CASE(reserve_other_worker),
         CASE(boot_reserves_worker),
+        CASE(grow_foreign_backing),
         CASE(worker_twice),
 #ifdef HIRSEL_DEBUG_HEAP
         CASE(twice_empty),
@@ -887,7 +1140,8 @@ static void misuse(void) {
         int trapped = WIFSIGNALED(status) && WTERMSIG(status) == SIGILL;
         /* The trap comes before any change to a worker's lists or charge. */
         if (cases[i].run == other_worker_small || cases[i].run == other_worker_large
-            || cases[i].run == other_worker_list || cases[i].run == worker_on_boot)
+            || cases[i].run == other_worker_list || cases[i].run == worker_on_boot
+            || cases[i].run == grow_foreign_backing)
             for (Word id = 1; id < 3; id++)
                 trapped &= !memcmp(fate->pages[id], worker_page(id), 8 * HINTS_W);
         if (!trapped || !fate->armed || fate->passed) {
@@ -1080,12 +1334,35 @@ int main(void) {
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
     assert(hdr_block[0] == HEADER_CLASS + DEAD);
 
+    reset_state(state);
+    struct Object traced = take_list(24, 12, 31);
+    push(&traced, 16384);
+    const Word old = traced.at[0];
+    state[OBSERVE_W] = 0x10000000ULL;
+    push(&traced, 1);
+    got = read_full(pfd[0], recs, 2 * sizeof *recs);
+    assert(got == 2 * sizeof *recs);
+    assert(recs[0].ptr == old && recs[0].cls == 256 && recs[0].size == 256);
+    assert(recs[1].ptr == traced.at[0] && recs[1].cls == 255);
+    assert(recs[1].size == 32768 * traced.stride && recs[0].caller == recs[1].caller);
+    assert(read(pfd[0], &extra, 1) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    state[OBSERVE_W] = 0;
+    drop(&traced);
+    empty_boot();
     close(198);
     close(pfd[0]);
     close(pfd[1]);
 
     open_workers();
     kept_mappings();
+    growth_charges();
+    shared_growth();
+    refuse_syscall(SYS_mmap);
+    refuse_syscall(SYS_mremap);
+    mapping_pressure();
+    bounded_spare();
+    reuse_large_list();
+    borrowed_growth();
     returned_pages();
     find_page();
     contend(4);
