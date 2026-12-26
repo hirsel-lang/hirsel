@@ -1847,6 +1847,92 @@ fn read_keep_alive_body(
     Ok(take body)
 }
 
+fn echo_capture(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Body,
+    _state: EchoState,
+) -> Result[std.http.Outcome, std.http.ResponseError] waits {
+    let segments = std.http.segments(req)
+    assert(list.len(segments) == 2 && segments[0] == "seg")
+    let value = string.from(segments[1])
+    Ok(Reply(std.http.response(200, string.into_bytes(take value), false)?))
+}
+
+// A fresh split and the server's replacement of a previous capture must agree.
+// Change the spelling on every request so a repeated route cannot skip the split.
+@test
+fn http_path_materialization(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let mut routes: std.router.Builder[EchoState] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/seg/{id}", std.router.raw(echo_capture)))
+    let mut cfg = test_config()
+    cfg.body_max = 64
+    cfg.body_inline = 64
+    let (
+        server,
+        addr,
+    ) = listen_with_routes(
+        n,
+        c,
+        tasks,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        262144,
+        None,
+    )
+    let mut escaped = string.new()
+    let mut plain = string.new()
+    for _ in 0u64 .. 64 {
+        string.push(mut escaped, "%61%2F%25%62")
+        string.push(mut plain, "a/%b")
+    }
+    let cases: List[
+        (String, String),
+    ] = [
+        ("initial-long-capture", "initial-long-capture"),
+        ("%252e+%2f", "%2e+/"),
+        ("a%2Fb%25", "a/b%"),
+        ("%C3%a9", "\u{e9}"),
+        ("...", "..."),
+        (take escaped, take plain),
+        ("x", "x"),
+    ]
+    let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    let until = after_ms(host.mono_ns(c), 200)
+    let mut buf: Bytes = list.with_capacity(2048)
+    for (wire, value) in cases {
+        let path = "/seg/\(wire)"
+        let mut fresh: List[String] = list.new()
+        result.unwrap(std.router.request_segments(mut fresh, string.as_bytes(path)))
+        assert(list.len(fresh) == 2 && fresh[0] == "seg" && fresh[1] == value)
+        let head = "GET \(path) HTTP/1.1\r\nHost: a\r\n\r\n"
+        assert(client_send(mut output, string.as_bytes(head), At(c, until)))
+        assert(read_keep_alive_body(mut input, mut buf, c, until)? == value)
+    }
+    let mut kept: List[String] = ["kept"]
+    for tail in ["%", "%0", "%g0", "%0g", "%2e", ".%2E", "%c3", "%c0%af", "%FF", "x//y"] {
+        let path = "/seg/\(tail)"
+        assert(std.router.request_segments(mut kept, string.as_bytes(path)) == Error(BadTarget))
+        assert(kept == ["kept"])
+    }
+    let refused = bound bytes 0 {
+        std.router.request_segments(mut kept, b"/%61%2f")
+    }
+    assert(
+        match refused {
+            Ok(Error(TargetCapacity(needed, available))) => needed > available,
+            _ => false,
+        },
+    )
+    assert(kept == ["kept"])
+    let bad = b"GET /seg/%2e. HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert(client_send(mut output, bad, At(c, until)))
+    assert(client_head(mut input, mut buf, c, until) == 400)
+    Ok(())
+}
+
 // Per-connection reused head, segments, and body channels must never leak data
 // across requests on one keep-alive connection.
 @test
