@@ -632,6 +632,10 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.StoreAt(..) => 10,
         machine.Count(..) => 23,
         machine.Call(member.Slot(_), _) => 6,
+        machine.Call(
+            member.Runtime(id),
+            _,
+        ) if id == direct.F32_MUL_ADD || id == direct.F64_MUL_ADD => 56,
         machine.Call(sym, _) => if save_directory_context(sym) {
             13
         } else {
@@ -1603,21 +1607,21 @@ fn byte_pair(mut a: Asm, opcode: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
     byte(mut a, modrm(3, x, y))
 }
 
-fn ssse3_probe_cmp(mut a: Asm, value: u8) -> Result[(), EncodeFault] {
+fn probe_cmp(mut a: Asm, address: u64, value: u8) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0x83)?
     byte(mut a, 0x3C)?
     byte(mut a, 0x25)?
-    le32(mut a, ir.narrow(native.SSSE3_PROBE))?
+    le32(mut a, ir.narrow(address))?
     byte(mut a, value)
 }
 
-fn ssse3_probe_store(mut a: Asm) -> Result[(), EncodeFault] {
+fn probe_store(mut a: Asm, address: u64) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0x89)?
     byte(mut a, 0x04)?
     byte(mut a, 0x25)?
-    le32(mut a, ir.narrow(native.SSSE3_PROBE))
+    le32(mut a, ir.narrow(address))
 }
 
 // `pshufb` where the processor has it, which SSSE3_PROBE's cached answer of 3 tells, and a
@@ -1629,7 +1633,7 @@ fn vec_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
     }
     let mut done = 0u64
     if a.lookup == Cached {
-        ssse3_probe_cmp(mut a, 3)?
+        probe_cmp(mut a, native.SSSE3_PROBE, 3)?
         let slow = skip(mut a, 0x75)?
         byte_pair(mut a, 0, x, y)?
         start(mut a)
@@ -1644,14 +1648,14 @@ fn vec_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
     insn(mut a, b"\x48\x89\x54\x24\x40")?
     insn(mut a, b"\x48\x89\x5c\x24\x48")?
     if a.lookup == Cached {
-        ssse3_probe_cmp(mut a, 0)?
+        probe_cmp(mut a, native.SSSE3_PROBE, 0)?
         let known = skip(mut a, 0x75)?
         insn(mut a, b"\xb8\x01\x00\x00\x00")?
         insn(mut a, b"\x0f\xa2")?
         insn(mut a, b"\xc1\xe9\x09")?
         insn(mut a, b"\x83\xe1\x01")?
         insn(mut a, b"\x8d\x44\x09\x01")?
-        ssse3_probe_store(mut a)?
+        probe_store(mut a, native.SSSE3_PROBE)?
         land(mut a, known)
     }
     xmm_field_op(mut a, 0x7F, x, machine.RSP, 0)?
@@ -3144,6 +3148,7 @@ fn encode_entry_with(
     }
     let mut gathered = false
     let mut refills: List[Refill] = ir.empty_list()
+    let mut fmas: List[FmaStub] = ir.empty_list()
     let mut guards: List[GuardStub] = ir.empty_list()
     let mut neg1s: List[Neg1Stub] = ir.empty_list()
     let mut nans: List[NanStub] = ir.empty_list()
@@ -3948,6 +3953,41 @@ fn encode_entry_with(
                 continue
             }
             match blk.ops[j] {
+                machine.Call(
+                    member.Runtime(id),
+                    _,
+                ) if (a.v3 || a.lookup == Cached)
+                    && (id == direct.F32_MUL_ADD || id == direct.F64_MUL_ADD) => {
+                    open_fma(
+                        mut a,
+                        At(block: i, op: j),
+                        id == direct.F64_MUL_ADD,
+                        None,
+                        0,
+                        mut fmas,
+                        mut nans,
+                    )?
+                    continue
+                }
+                machine.Pack(op: fo, dst: d, left: l, right: r, ..) if machine.pack_fma(fo) => {
+                    let mut keep = 0u64
+                    if !a.v3 {
+                        if list.is_empty(ins) {
+                            find_live_ins(p, mut ins, mut scratch)
+                        }
+                        keep = live_at(p, ins, mut scratch.tail, i, j + 1)
+                    }
+                    open_fma(
+                        mut a,
+                        At(block: i, op: j),
+                        fo == machine.PackMulAddF64,
+                        Some((d, l, r)),
+                        keep,
+                        mut fmas,
+                        mut nans,
+                    )?
+                    continue
+                }
                 machine.Float(op: fo, wide: w, dst: d, left: l, right: r) => {
                     emit_float_stubbed(
                         mut a,
@@ -3994,7 +4034,11 @@ fn encode_entry_with(
     for s in u64_floats {
         close_u64_float_stub(mut a, s)?
     }
-    if !list.is_empty(guards)
+    for s in fmas {
+        close_fma(mut a, p, s)?
+    }
+    if !list.is_empty(fmas)
+        || !list.is_empty(guards)
         || !list.is_empty(neg1s)
         || !list.is_empty(nans)
         || !list.is_empty(u64_floats) {

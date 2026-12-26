@@ -1115,3 +1115,147 @@ fn x86_v3_emits_vex_packed_instructions_and_full_v3_gate() -> Result[(), ()] {
     assert(saw_vpmulld && saw_vpcmpgtq && saw_vpackusdw && saw_vpshufb && saw_vbroadcast)
     Ok(())
 }
+
+fn check_fma_guard(
+    code: Bytes,
+    insns: List[direct_check.Insn],
+    i: u64,
+    m: member.Member,
+    wide: bool,
+) {
+    let mut j = i
+    while j > 0 && insns[j].opcode != 0x0F85 {
+        j -= 1
+    }
+    assert(j > 0 && i - j <= 4)
+    let cmp = insns[j - 1].at
+    assert(insns[j - 1].opcode == 0x83 && code[cmp + 7] == 3)
+    assert(int.widen::[u32, u64](ir.word_le(code, cmp + 3)) == native.FMA_PROBE)
+    let offset: u64 = int.narrow(option.unwrap(insns[j].rel))
+    let cold = insns[j].at + insns[j].len + offset
+    assert(code[cold] == 0x83 && code[cold + 7] == 1 && code[cold + 8] == 0x74)
+    assert(int.widen::[u32, u64](ir.word_le(code, cold + 3)) == native.FMA_PROBE)
+    let software = cold + 10 + int.widen::[u8, u64](code[cold + 9])
+    let probe = clone(list.slice(code, cold + 10, software))
+    assert(xf_has_bytes(probe, b"\x0f\xa2\x81\xe1\x00\x10\x00\x18\x81\xf9\x00\x10\x00\x18\x75"))
+    assert(xf_has_bytes(probe, b"\x31\xc9\x0f\x01\xd0\x83\xe0\x06\x83\xf8\x06\x75"))
+    let helper = if wide {
+        direct.F64_MUL_ADD
+    } else {
+        direct.F32_MUL_ADD
+    }
+    for r in m.refs {
+        if r.insn >= software {
+            assert(r.target == member.Runtime(helper) && r.kind == member.CallRel32)
+            assert(r.insn - software < 256)
+            for x in insns {
+                if x.at >= software && x.at < r.insn {
+                    assert(code[x.at] != 0xC4 && code[x.at] != 0xC5)
+                }
+            }
+            return
+        }
+    }
+    fail("missing software FMA")
+}
+
+@test
+fn x86_fma_is_gated_for_scalar_and_packed_widths() -> Result[(), ()] {
+    let mut slots = native.native_state_slots()
+    list.push(
+        mut slots,
+        native.StateSlot(
+            name: "FMA_PROBE",
+            offset: native.FMA_PROBE - native.STATE,
+            size: 4,
+            align: 4,
+            scope: native.X86_64LinuxRw,
+        ),
+    )
+    assert(result.is_ok(native.check_state_page_layout(slots)))
+    assert(
+        int.widen::[u32, u64](direct.F32_MUL_ADD - direct.FIRST_RUNTIME)
+            == runtime_index("f32_mul_add"),
+    )
+    assert(
+        int.widen::[u32, u64](direct.F64_MUL_ADD - direct.FIRST_RUNTIME)
+            == runtime_index("f64_mul_add"),
+    )
+    let src =
+        #|fn kernel(x: f32, y: f64, a: Simd[f32, 4], b: Simd[f64, 2]) -> u64 {
+        #|    let p = simd.mul_add(a, simd.splat(x), a)
+        #|    let q = simd.mul_add(b, simd.splat(y), b)
+        #|    let s = float.mul_add(x, simd.extract(p, 1), x)
+        #|    let d = float.mul_add(y, simd.extract(q, 0), y)
+        #|    float.to_bits64(d) ^ int.widen(float.to_bits32(s))
+        #|}
+        #|fn main() -> i64 {
+        #|    int.truncate(kernel(2.0f32, 3.0f64, simd.splat(1.0f32), simd.splat(4.0f64)))
+        #|}
+        #|
+    let (m, c) = st_check_source(src)?
+    let mut compute = lower.program(m, c)
+    compute.addressing = lower.NamedRoom
+    let lower.Core(body: b, ..) = lower.core(m, c, 0, mut compute) ?=> |_| ()
+    assert(count_calls(b, "f32_mul_add") == 5 && count_calls(b, "f64_mul_add") == 3)
+    for v3 in [false, true] {
+        let mut sx = native.session()
+        sx.x86_v3 = v3
+        if let Error(why) = native.standalone_target(mut sx, m, c, [], member.X86_64Linux) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(sx) else {
+            fail("missing FMA link")
+        }
+        if v3 {
+            assert(xf_has_bytes(
+                link.members[0].bytes,
+                b"\x81\xe1\x00\x12\x98\x18\x81\xf9\x00\x12\x98\x18",
+            ))
+        }
+        let mut forms = 0u64
+        for item in link.members {
+            let member.Function(_) = item.header.origin else {
+                continue
+            }
+            if v3 {
+                for r in item.refs {
+                    assert(r.target != member.Runtime(direct.F32_MUL_ADD))
+                    assert(r.target != member.Runtime(direct.F64_MUL_ADD))
+                }
+            }
+            for sec in item.sections {
+                if sec.role != member.Code {
+                    continue
+                }
+                let code = clone(list.slice(item.bytes, sec.start, sec.start + sec.len))
+                let Ok(insns) = direct_check.decode(code) else {
+                    fail("undecodable FMA")
+                }
+                for i in 0u64 .. list.len(insns) {
+                    let at = insns[i].at
+                    if code[at] != 0xC4 || code[at + 1] & 31 != 2 || code[at + 3] & 0xFE != 0xA8 {
+                        continue
+                    }
+                    assert(code[at + 2] & 7 == 1)
+                    let wide = code[at + 2] & 128 != 0
+                    let form: u64 = int.widen(code[at + 3] & 1)
+                    forms |= 1u64
+                        << (
+                            form
+                                + if wide {
+                                    2u64
+                                } else {
+                                    0u64
+                                }
+                        )
+                    if !v3 {
+                        check_fma_guard(code, insns, i, item, wide)
+                    }
+                }
+            }
+        }
+        assert(forms == 15)
+    }
+    Ok(())
+}
