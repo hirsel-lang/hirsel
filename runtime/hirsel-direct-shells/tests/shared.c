@@ -72,6 +72,7 @@ extern void hirsel_core_free(Word, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
+extern uint8_t hirsel_core_channel_kind(Word);
 
 #define PARKED 221
 #define OTHER(code) (8 | (Word)(code) << 32)
@@ -102,6 +103,80 @@ static void turn(Word ctx) {
     assert(!s.status && s.task);
     Join j = hirsel_core_join(ctx, s.task, &done, 0);
     assert(!j.kind && !j.status && !j.causes && done == 5);
+}
+
+static void channel_kinds_and_layout(Word ctx, Word set) {
+    Word cross[] = {8, 0, 0};
+    Channel plain8 = hirsel_core_channel_new(ctx, 3, word, 0);
+    Channel plain16 = hirsel_core_channel_new(ctx, 2, (Value){16, 8, 16, 0}, 0);
+    Channel conn = hirsel_core_conn_new(ctx, 2, 777, cross, 8, 0);
+    assert(plain8.sender && !plain8.status);
+    assert(plain16.sender && !plain16.status);
+    assert(conn.sender && !conn.status);
+
+    // Kernel channel kind accessor distinguishes null, note, plain, and connection channels.
+    assert(hirsel_core_channel_kind(0) == 0);
+    assert(hirsel_core_channel_kind(plain8.sender) == 1);
+    assert(hirsel_core_channel_kind(plain16.sender) == 2);
+    assert(hirsel_core_channel_kind(conn.sender) == 3);
+
+    // SharedReceive note-channel binding rejects null, non-word plain channels, and connections.
+    Outcome r = hirsel_core_host_shared_receive(ctx, 0, 1, 0);
+    assert(r.error == 1 && !r.value && !r.status);
+    r = hirsel_core_host_shared_receive(ctx, plain16.sender, 1, 0);
+    assert(r.error == 1 && !r.value && !r.status);
+    r = hirsel_core_host_shared_receive(ctx, conn.sender, 1, 0);
+    assert(r.error == 1 && !r.value && !r.status);
+
+    // Parked-set binding uses the same note_channel check.
+    r = hirsel_core_host_io(ctx, 221, 0, (Word[]){1, 1}, 25, 0);
+    assert(r.error == 1 && !r.value && !r.status);
+    r = hirsel_core_host_io(ctx, 221, plain16.sender, (Word[]){1, 1}, 25, 0);
+    assert(r.error == 1 && !r.value && !r.status);
+    r = hirsel_core_host_io(ctx, 221, conn.sender, (Word[]){1, 1}, 25, 0);
+    assert(r.error == 1 && !r.value && !r.status);
+
+    // Local inbox-watch (21) and room-wait (22) reject null and plain channels.
+    assert(IO(21, 0, 91).error == OTHER(22));
+    assert(IO(21, plain8.receiver, 92).error == OTHER(22));
+    assert(IO(21, plain16.receiver, 93).error == OTHER(22));
+    assert(IO(22, 0, 8, 94).error == OTHER(22));
+    assert(IO(22, plain8.sender, 8, 95).error == OTHER(22));
+    assert(IO(22, plain16.sender, 8, 96).error == OTHER(22));
+
+    // Compiler-pinned PlainChannel offsets (16, 24, 40, 48, items at +128).
+    Word *pw = (Word *)plain8.sender;
+    assert(pw[2] == 3 && pw[3] == 8 && pw[5] == 0 && pw[6] == 0);
+    Word a = 0x111, b = 0x222, c = 0x333, d = 0x444, got = 0;
+    assert(!hirsel_core_try_send(plain8.sender, &a));
+    assert(!hirsel_core_try_send(plain8.sender, &b));
+    assert(pw[5] == 2 && pw[6] == 2);
+    assert(*(Word *)(plain8.sender + 128) == a && *(Word *)(plain8.sender + 136) == b);
+    assert(!hirsel_core_try_receive(plain8.receiver, &got) && got == a);
+    assert(!hirsel_core_try_send(plain8.sender, &c));
+    assert(!hirsel_core_try_send(plain8.sender, &d));
+    assert(pw[5] == 3 && pw[6] == 1);
+    assert(*(Word *)(plain8.sender + 128) == d);
+
+    // ConnChannel places `limit` at offset 48 (no stale zero `tail`) and wraps via (head + depth).
+    Word *cw = (Word *)conn.sender;
+    assert(cw[2] == 2 && cw[6] == 777);
+    assert(!hirsel_core_conn_send(ctx, conn.sender, &a, 0, false).kind);
+    assert(!hirsel_core_conn_send(ctx, conn.sender, &b, 0, false).kind);
+    assert(cw[5] == 2 && cw[6] == 777);
+    assert(!hirsel_core_conn_receive(ctx, conn.receiver, &got, 0, false).first && got == a);
+    assert(!hirsel_core_conn_send(ctx, conn.sender, &c, 0, false).kind);
+    assert(cw[5] == 2 && cw[6] == 777);
+    assert(!hirsel_core_conn_receive(ctx, conn.receiver, &got, 0, false).first && got == b);
+    assert(!hirsel_core_conn_receive(ctx, conn.receiver, &got, 0, false).first && got == c);
+    assert(cw[5] == 0 && cw[6] == 777);
+
+    hirsel_core_sender_drop(plain8.sender);
+    assert(!hirsel_core_receiver_drop(ctx, plain8.receiver));
+    hirsel_core_sender_drop(plain16.sender);
+    assert(!hirsel_core_receiver_drop(ctx, plain16.receiver));
+    hirsel_core_client_drop(ctx, conn.sender);
+    assert(!hirsel_core_inbox_drop(ctx, conn.receiver));
 }
 
 static void connections(Word ctx, Word set, Channel ch) {
@@ -1544,6 +1619,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     unread_socket(ctx);
     parking(ctx);
     blocked_writer(ctx, set, ch);
+    channel_kinds_and_layout(ctx, set);
     connections(ctx, set, ch);
     unread_note(ctx, set, ch);
     live(ctx, set);
