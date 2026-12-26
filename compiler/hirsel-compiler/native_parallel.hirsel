@@ -1118,8 +1118,8 @@ fn restore_helpers(mut body: ir.Body, base: u64, remap: List[u32]) {
     }
 }
 
-// Only move expensive jobs to the shared final wave. Straight-line bodies
-// can finish on the discovering worker without a second IR codec round trip.
+// Keep the cost of one eager compile small relative to a worker's queue.
+// Short frontiers still move outliers to the shared final wave.
 const COLD_DEFER_COST: u64 = 3072
 
 fn deferred_cost(b: ir.Body) -> u64 {
@@ -1141,6 +1141,7 @@ fn cold_body(
     mut spans: Spans,
     mut scratch: BackendScratch,
     discover: bool,
+    defer_at: u64,
     saved: Option[View[DeferredBody]],
     remaps: List[List[u32]],
     q: u64,
@@ -1185,7 +1186,7 @@ fn cold_body(
     }
     lap(mut at, mut spans.lower)
     ir.truncate(mut wp.helpers, start)
-    if discover && deferred_cost(core.body) >= COLD_DEFER_COST {
+    if discover && deferred_cost(core.body) >= defer_at {
         wr32(mut buf, i)
         ir.put_word_le(mut buf, deferred_cost(core.body))
         wr32(mut buf, list.len(core.helpers))
@@ -1334,15 +1335,22 @@ fn renumber(f: u32, n: u64, from: List[(u8, u32)], to: List[(u8, u32)]) -> Optio
     if id - n >= list.len(from) {
         return None
     }
+    if id - n < list.len(to) && to[id - n] == from[id - n] {
+        return Some(f)
+    }
     let (kind, ty) = from[id - n]
     let slot = helper_slot(to, kind, ty)?
     Some(ir.narrow(n + slot))
 }
 
-fn has_helper(ids: List[u32], n: u64) -> bool {
+fn needs_renumbering(ids: List[u32], n: u64, from: List[(u8, u32)], to: List[(u8, u32)]) -> bool {
     for f in ids {
-        if f < LITERAL_SLOT && int.widen::[u32, u64](f) >= n {
-            return true
+        let id: u64 = int.widen(f)
+        if f < LITERAL_SLOT && id >= n {
+            let i = id - n
+            if i >= list.len(from) || i >= list.len(to) || from[i] != to[i] {
+                return true
+            }
         }
     }
     false
@@ -1375,7 +1383,7 @@ fn take_cold(
     id: u32,
     n: u64,
     mut p: lower.Program,
-    target: member.Target,
+    mut batch: Batch,
 ) -> Option[ColdMember] {
     let own = renumber(id, n, p.helpers, ready.helpers)?
     let slot = ir.map_get(ready.index, own)?
@@ -1383,7 +1391,7 @@ fn take_cold(
     ready.consumed += 1
     let start = list.len(p.helpers)
     for pair in row.additions {
-        let _ = intern_wave_helper(mut p, pair.0, pair.1)
+        let _ = intern_batch_helper(mut p, mut batch, pair.0, pair.1)
     }
     let placed = place_cold(
         mut row,
@@ -1394,10 +1402,10 @@ fn take_cold(
         p.helpers,
         p.placed_literals,
         p.ranks,
-        target,
+        batch.target,
     )
     if option.is_none(placed) {
-        ir.truncate(mut p.helpers, start)
+        forget_helpers(mut p, mut batch, start)
         return None
     }
     Some(take row)
@@ -1414,9 +1422,9 @@ fn place_cold(
     ranks: List[u32],
     target: member.Target,
 ) -> Option[()] {
-    // Ordinary function and literal IDs are already final. Avoid copying
-    // either vector when there is no helper to translate.
-    if own == id && !has_helper(row.edges, n) && !has_helper(row.callees, n) {
+    if own == id
+        && !needs_renumbering(row.edges, n, from, to)
+        && !needs_renumbering(row.callees, n, from, to) {
         return Some(())
     }
     let edges = renumbered(row.edges, n, from, to)?
@@ -1475,10 +1483,20 @@ fn cold_workers(
     } else {
         par_width(count, None)
     }
+    let mut defer_at = int.U64_MAX
     let plan = if discover {
         let mut costs: List[u64] = list.with_capacity(count)
+        let mut total = 0u64
         for id in jobs {
-            list.push(mut costs, lowering_cost(m, c, int.widen(id)))
+            let cost = lowering_cost(m, c, int.widen(id))
+            list.push(mut costs, cost)
+            total += cost
+        }
+        if let ByEncoding(..) = fingerprint {
+            defer_at = total / (4 * workers)
+            if defer_at < COLD_DEFER_COST {
+                defer_at = COLD_DEFER_COST
+            }
         }
         schedule(costs, workers, m.visits, BySize)
     } else {
@@ -1509,6 +1527,7 @@ fn cold_workers(
                     mut timed,
                     mut scratch,
                     discover,
+                    defer_at,
                     if discover {
                         None
                     } else {
@@ -1704,10 +1723,10 @@ fn read_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
 // Each discovering worker starts this body at the wave's helper base.
 // Its digest uses canonical callee slots. Resolve the worker-local IDs
 // in queue order before following edges or publishing the compiled member.
-fn place_discovery(mut row: ColdMember, mut p: lower.Program, n: u64, base: u64) {
+fn place_discovery(mut row: ColdMember, mut p: lower.Program, mut batch: Batch, n: u64, base: u64) {
     let mut remap: List[u32] = list.with_capacity(list.len(row.additions))
     for (kind, ty) in row.additions {
-        let k = intern_wave_helper(mut p, kind, ty)
+        let k = intern_batch_helper(mut p, mut batch, kind, ty)
         list.push(mut remap, ir.narrow(n + k))
     }
     for j in 0u64 .. list.len(row.edges) {
@@ -1781,7 +1800,7 @@ fn cold_members(
             if let Some(slot) = ir.map_get(ready.index, id) {
                 if let Some(mut item) = ready.rows[slot] {
                     if !list.is_empty(item.additions) {
-                        place_discovery(mut item, mut p, n, h_base)
+                        place_discovery(mut item, mut p, mut batch, n, h_base)
                         while list.len(reached) < n + list.len(p.helpers) {
                             list.push(mut reached, false)
                         }
@@ -1811,7 +1830,7 @@ fn cold_members(
             } else if let Some(row) = map.get(discovered, id) {
                 let mut remap: List[u32] = []
                 for pair in row.additions {
-                    let k = intern_wave_helper(mut p, pair.0, pair.1)
+                    let k = intern_batch_helper(mut p, mut batch, pair.0, pair.1)
                     list.push(mut remap, ir.narrow(n + k))
                 }
                 while list.len(reached) < n + list.len(p.helpers) {
@@ -1861,7 +1880,7 @@ fn cold_members(
     }
     ready.helpers = ir.dup(p.helpers)
     // The ordered walk lowers any outstanding rows in the caller's program.
-    if list.len(deferred) < PARALLEL_MIN_JOBS {
+    if list.len(deferred) < 2 {
         return take ready
     }
     let p_index2 = match view batch.next.prior {
@@ -1972,7 +1991,7 @@ fn lower_slots(
         let mut prepared = if selected {
             None
         } else {
-            take_cold(mut ready, id, n, mut p, batch.target)
+            take_cold(mut ready, id, n, mut p, mut batch)
         }
         if option.is_none(view prepared) && !selected {
             match replay_member_discovery(
@@ -2037,6 +2056,9 @@ fn lower_slots(
                     }
                     let target = batch.target
                     let omit_frames = batch.omit_frames
+                    // Discovery and ordered replay can assign different helper IDs.
+                    let saved_slots = replace(mut batch.helper_slots, map.new())
+                    let saved_count = replace(mut batch.helper_synced, 0)
                     ready = cold_members(
                         s,
                         mut batch,
@@ -2054,6 +2076,8 @@ fn lower_slots(
                         mut lidx,
                     )
                     ir.truncate(mut p.helpers, p_start)
+                    batch.helper_slots = take saved_slots
+                    batch.helper_synced = saved_count
                     batch.spans.lower += ready.spans.lower
                     batch.spans.compile += ready.spans.compile
                     batch.spans.facts += ready.spans.facts
@@ -2062,7 +2086,7 @@ fn lower_slots(
                     if ready.consumed == list.len(ready.rows) {
                         cold = None
                     } else {
-                        prepared = take_cold(mut ready, id, n, mut p, batch.target)
+                        prepared = take_cold(mut ready, id, n, mut p, mut batch)
                     }
                 }
             }
