@@ -45,7 +45,7 @@ type AssignmentRow: codec + send {
     stream_due: Option[u64] = None,
 }
 
-type Accepted: send = AcceptedOnly | AcceptedSeat | AcceptedStart(GroupRow, u64, Option[(u64, u64)])
+type Accepted: send = AcceptedOnly | AcceptedSeat | AcceptedStart(GroupRow, u64)
 
 type StreamGrantRow: codec + send {
     generation: u64,
@@ -949,20 +949,19 @@ fn note_start_stream_need(
     t: Tables,
     stream_plan: Option[(u64, Bytes, String, u64, u64)],
     name: String,
-    already_due: bool,
-) -> Result[Option[(u64, u64)], Refused] {
-    if already_due {
-        return Ok(None)
-    }
+) -> Result[(), Refused] {
     let Some((node, root_key, root, hi, lo)) = stream_plan else {
-        return Ok(None)
+        return Ok(())
     }
     let Some(mut a) = st(store.fetch(tx, t.assignments, name))? else {
-        return Ok(None)
+        return Ok(())
+    }
+    if option.is_some(a.stream_due) {
+        return Ok(())
     }
     if let Some(floor) = st(store.fetch(tx, t.genesis_floors, a.place))? {
         if a.generation < floor {
-            return Ok(None)
+            return Ok(())
         }
     }
     let entry = operator.StreamEntry(
@@ -975,19 +974,36 @@ fn note_start_stream_need(
     )
     if let Some(row) = st(store.fetch(tx, t.stream_grants, clone(entry)))? {
         if root_authorized_stream(root_key, row, entry, a.generation) {
-            return Ok(None)
+            return Ok(())
         }
     }
     let seq = next_due_seq(mut tx, t)?
-    let place = a.place
     a.stream_due = Some(seq)
     st(store.put(mut tx, t.assignments, name, a))?
-    Ok(Some((place, seq)))
+    Ok(())
 }
 
 fn want_stream_place(mut h: Host, place: u64) waits {
-    if place == 0u64 || map.contains(h.due_streams, place) || h.failed {
+    if place == 0u64 || h.failed {
         return
+    }
+    if let Ok(reader) = store.reader(h.db) {
+        if let Ok(
+            take scanned,
+        ) = store.find(
+            reader,
+            store.snapshot(h.db),
+            h.t.assignment_places,
+            Included(place),
+            Included(place),
+        ) {
+            let mut rows = take scanned
+            match store.next(reader, mut rows) {
+                Ok(Some((_, a))) if option.is_some(a.stream_due) => return,
+                Ok(None) => return,
+                _ => (),
+            }
+        }
     }
     let made = {
         let t = view h.t
@@ -995,7 +1011,7 @@ fn want_stream_place(mut h: Host, place: u64) waits {
             mut h.db,
             None,
             (store.copy_env(t), place),
-            fn(mut tx, env) -> Result[Option[u64], Refused] {
+            fn(mut tx, env) -> Result[bool, Refused] {
                 let found = {
                     let mut rows = store.lookup(
                         tx,
@@ -1007,17 +1023,19 @@ fn want_stream_place(mut h: Host, place: u64) waits {
                     st(store.next_indexed(mut rows))?
                 }
                 let Some((name, mut a)) = take found else {
-                    return Ok(None)
+                    return Ok(false)
+                }
+                if option.is_some(a.stream_due) {
+                    return Ok(false)
                 }
                 let seq = next_due_seq(mut tx, env.0)?
                 a.stream_due = Some(seq)
                 st(store.put(mut tx, env.0.assignments, name, a))?
-                Ok(Some(seq))
+                Ok(true)
             },
         )
     }
-    if let Ok(Some(seq)) = decided_route_neutral(mut h, take made) {
-        due_stream_recorded(mut h, place, seq)
+    if let Ok(true) = decided_route_neutral(mut h, take made) {
         let _ = synced(mut h)
     }
 }
@@ -1103,61 +1121,33 @@ fn group_stream_need(
     Ok(Some((take entry, a.generation)))
 }
 
-fn place_stream_need(
-    mut h: Host,
-    reader: store.Reader,
-    snap: store.Snapshot,
-    node: u64,
-    root_key: Bytes,
-    root: String,
-    hi: u64,
-    lo: u64,
-    place: u64,
-) -> Result[Option[(operator.StreamEntry, u64)], Refused] waits {
-    let mut rows = st(store.find(
-        reader,
-        snap,
-        h.t.assignment_places,
-        Included(place),
-        Included(place),
-    ))?
-    let Some((name, _)) = st(store.next(reader, mut rows))? else {
-        return Ok(None)
-    }
-    group_stream_need(mut h, reader, snap, node, root_key, root, hi, lo, place, name)
-}
-
-fn drop_stale_due_streams(mut h: Host, take stale: List[(u64, u64)]) waits {
+fn drop_stale_due_streams(mut h: Host, take stale: List[(u64, String)]) waits {
     let made = {
         let t = view h.t
         store.run(
             mut h.db,
             None,
             (store.copy_env(t), take stale),
-            fn(mut tx, env) -> Result[(), Refused] {
-                for (seq, place) in env.1 {
-                    let found = {
-                        let mut rows = store.lookup(
-                            tx,
-                            env.0.assignment_places,
-                            Included(place),
-                            Included(place),
-                        )
-                            ?=> |e| Store(take e)
-                        st(store.next_indexed(mut rows))?
-                    }
-                    if let Some((name, mut a)) = take found {
+            fn(mut tx, env) -> Result[List[String], Refused] {
+                let mut cleared: List[String] = list.new()
+                for (seq, name) in env.1 {
+                    if let Some(mut a) = st(store.fetch(tx, env.0.assignments, name))? {
                         if a.stream_due == Some(seq) {
                             a.stream_due = None
                             st(store.put(mut tx, env.0.assignments, name, a))?
+                            list.push(mut cleared, string.from(name))
                         }
                     }
                 }
-                Ok(())
+                Ok(take cleared)
             },
         )
     }
-    let _ = decided_route_neutral(mut h, take made)
+    if let Ok(cleared) = decided_route_neutral(mut h, take made) {
+        for name in cleared {
+            reconsider(mut h, name)
+        }
+    }
 }
 
 fn stream_pool_offer(
@@ -1222,45 +1212,28 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
     }
     let snap = store.snapshot(h.db)
     let reader = st(store.reader(h.db))?
-    let mut stale: List[(u64, u64)] = list.new()
+    let mut stale: List[(u64, String)] = list.new()
     let mut due_found: Option[(operator.StreamEntry, u64)] = None
-    if let Some((seq, place)) = next_due_stream(h) {
-        match place_stream_need(mut h, reader, snap, node, seed.fleet_key, root, hi, lo, place)? {
-            Some((take entry, generation)) => {
-                h.scheduler.stream_due_after = seq
-                due_found = Some((take entry, generation))
-            },
-            None => {
-                due_stream_cleared(mut h, place)
-                list.push(mut stale, (seq, place))
-            },
+    let after_seq = h.scheduler.stream_due_after
+    let ranges: List[
+        (store.Bound[u64], store.Bound[u64]),
+    ] = [(Excluded(after_seq), Unbounded), (Unbounded, Included(after_seq))]
+    for (lo_bound, hi_bound) in ranges {
+        if option.is_some(due_found) {
+            break
         }
-    }
-    if option.is_none(due_found) && map.len(h.due_streams) != 0u64 {
-        let after_seq = h.scheduler.stream_due_after
-        let mut above: List[(u64, u64)] = list.new()
-        let mut below: List[(u64, u64)] = list.new()
-        for (place, seq) in h.due_streams {
-            if seq > after_seq {
-                list.push(mut above, (seq, place))
-            } else {
-                list.push(mut below, (seq, place))
+        let mut due_rows = st(store.find(
+            reader,
+            snap,
+            h.t.assignment_stream_due,
+            lo_bound,
+            hi_bound,
+        ))?
+        while let Some((name, row)) = st(store.next(reader, mut due_rows))? {
+            let Some(seq) = row.stream_due else {
+                continue
             }
-        }
-        list.sort(
-            mut above,
-            fn(a: (u64, u64), b: (u64, u64)) -> Order {
-                order.compare(a.0, b.0)
-            },
-        )
-        list.sort(
-            mut below,
-            fn(a: (u64, u64), b: (u64, u64)) -> Order {
-                order.compare(a.0, b.0)
-            },
-        )
-        for (seq, place) in above {
-            match place_stream_need(
+            match group_stream_need(
                 mut h,
                 reader,
                 snap,
@@ -1269,7 +1242,8 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
                 root,
                 hi,
                 lo,
-                place,
+                row.place,
+                name,
             )? {
                 Some((take entry, generation)) => {
                     h.scheduler.stream_due_after = seq
@@ -1277,34 +1251,8 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
                     break
                 },
                 None => {
-                    due_stream_cleared(mut h, place)
-                    list.push(mut stale, (seq, place))
+                    list.push(mut stale, (seq, string.from(name)))
                 },
-            }
-        }
-        if option.is_none(due_found) {
-            for (seq, place) in below {
-                match place_stream_need(
-                    mut h,
-                    reader,
-                    snap,
-                    node,
-                    seed.fleet_key,
-                    root,
-                    hi,
-                    lo,
-                    place,
-                )? {
-                    Some((take entry, generation)) => {
-                        h.scheduler.stream_due_after = seq
-                        due_found = Some((take entry, generation))
-                        break
-                    },
-                    None => {
-                        due_stream_cleared(mut h, place)
-                        list.push(mut stale, (seq, place))
-                    },
-                }
             }
         }
     }
@@ -1395,14 +1343,6 @@ fn stream_granted(
         },
         None => true,
     }
-    let due_seq: Option[u64] = if clears_due {
-        match map.get(h.due_streams, grant.entry.place) {
-            Some(seq) => Some(seq),
-            None => None,
-        }
-    } else {
-        None
-    }
     let written = store.run(
         mut h.db,
         None,
@@ -1411,11 +1351,11 @@ fn stream_granted(
             (clone(grant) : operator.StreamGrant),
             take assignments,
             take assignment_places,
-            due_seq,
+            clears_due,
         ),
-        fn(mut tx, env) -> Result[bool, Refused] {
-            let mut cleared = false
-            if let Some(seq) = env.4 {
+        fn(mut tx, env) -> Result[Option[String], Refused] {
+            let mut cleared: Option[String] = None
+            if env.4 {
                 let place = env.1.entry.place
                 let found = {
                     let mut rows = store.lookup(tx, env.3, Included(place), Included(place))
@@ -1423,10 +1363,10 @@ fn stream_granted(
                     st(store.next_indexed(mut rows))?
                 }
                 if let Some((name, mut a)) = take found {
-                    if a.stream_due == Some(seq) {
+                    if option.is_some(a.stream_due) {
                         a.stream_due = None
                         st(store.put(mut tx, env.2, name, a))?
-                        cleared = true
+                        cleared = Some(take name)
                     }
                 }
             }
@@ -1436,7 +1376,7 @@ fn stream_granted(
                     || (
                         prior.generation == env.1.generation && prior.signature == env.1.signature
                     ) {
-                    return Ok(cleared)
+                    return Ok(take cleared)
                 }
                 used = prior.used
             }
@@ -1451,11 +1391,11 @@ fn stream_granted(
                     used,
                 ),
             ))?
-            Ok(cleared)
+            Ok(take cleared)
         },
     )
-    if decided_route_neutral(mut h, take written)? {
-        due_stream_cleared(mut h, grant.entry.place)
+    if let Some(name) = decided_route_neutral(mut h, take written)? {
+        reconsider(mut h, name)
     }
     if let Some(seed) = pinned_seed(h) {
         cache_verified_stream_grant(
@@ -1714,7 +1654,6 @@ fn accept(
         stream_due: None,
     )
     let stream_plan = active_stream_plan(h)
-    let stream_due = map.contains(h.due_streams, a.place)
     let development = dev_group(h, a.group)
     let made = {
         let t = view h.t
@@ -1728,7 +1667,7 @@ fn accept(
                 store.copy_env(t),
                 store.copy_env(claim),
                 credentials,
-                (store.copy_env(stream_plan), stream_due),
+                store.copy_env(stream_plan),
                 development,
             ),
             fn(mut tx, call_env) -> Result[Accepted, Refused] {
@@ -1873,14 +1812,8 @@ fn accept(
                     st(store.put(mut tx, call_env.3.groups, call_env.0, clone(g)))?
                 }
                 pin_start(mut tx, call_env.3, g, gen, g.assembly, call_env.2)?
-                let queued_stream = note_start_stream_need(
-                    mut tx,
-                    call_env.3,
-                    call_env.6.0,
-                    call_env.0,
-                    call_env.6.1,
-                )?
-                Ok(AcceptedStart(g, gen, queued_stream))
+                note_start_stream_need(mut tx, call_env.3, call_env.6, call_env.0)?
+                Ok(AcceptedStart(g, gen))
             },
         )
     }
@@ -1888,15 +1821,9 @@ fn accept(
     node_inventory_apply_assignment(mut h, a.group, a.place, a.incarnation, a.generation)
     scheduler_drops(mut h, mut out)
     let (g, gen) = match accepted {
-        AcceptedStart(g, gen, queued_stream) => {
-            if let Some((place, seq)) = queued_stream {
-                due_stream_recorded(mut h, place, seq)
-            }
-            (g, gen)
-        },
+        AcceptedStart(g, gen) => (g, gen),
         AcceptedOnly => return Ok(take out),
         AcceptedSeat => {
-            due_register_added(mut h, a.group)
             let mut v = vol_read(h, a.group)
             v.failing = false
             v.retry_at = None

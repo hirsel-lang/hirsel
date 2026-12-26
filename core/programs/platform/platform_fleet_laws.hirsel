@@ -2030,6 +2030,44 @@ fn compare_cold_scan(mut h: Host) waits {
     }
 }
 
+fn law_set_durable_register_due(mut h: Host, name: String, place: u64, seq: Option[u64]) waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(name), place, seq),
+            fn(mut tx, env) -> Result[bool, Refused] {
+                let Some(mut row) = st(store.fetch(tx, env.0.assignments, env.1))? else {
+                    let Some(due) = env.3 else {
+                        return Ok(false)
+                    }
+                    let created = AssignmentRow(
+                        place: env.2,
+                        incarnation: 1u64,
+                        generation: 1u64,
+                        group_incarnation: env.2,
+                        journal_store: None,
+                        seated_at: 1u64,
+                        scope: scope_of(env.1),
+                        register_due: Some(due),
+                        stream_due: None,
+                    )
+                    st(store.put(mut tx, env.0.assignments, env.1, created))?
+                    return Ok(false)
+                }
+                let cleared = option.is_some(row.register_due) && option.is_none(env.3)
+                row.register_due = env.3
+                st(store.put(mut tx, env.0.assignments, env.1, row))?
+                Ok(cleared)
+            },
+        )
+    }
+    if must(decided_route_neutral(mut h, take made), "set durable register_due") {
+        reconsider(mut h, name)
+    }
+}
+
 @test
 fn randomized_cold_turns_match_full_scan(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let mut r = rig(c, rnd, 32u64)
@@ -2048,7 +2086,8 @@ fn randomized_cold_turns_match_full_scan(c: Clock, rnd: Random) -> Result[(), ()
 
     let mut draw = std.rand.new(9578u64, 33u64)
     for turn in 0 .. 512u64 {
-        let name = "cold-\(std.rand.below(mut draw, 12u64))"
+        let idx = std.rand.below(mut draw, 12u64)
+        let name = "cold-\(idx)"
         match std.rand.below(mut draw, 10u64) {
             0u64 => vol_put(mut r.h, name, empty_vol()),
             1u64 => {
@@ -2058,8 +2097,8 @@ fn randomized_cold_turns_match_full_scan(c: Clock, rnd: Random) -> Result[(), ()
             },
             2u64 => enqueue(mut r.h, name, turn),
             3u64 => dequeue(mut r.h, name),
-            4u64 => due_register_added(mut r.h, name),
-            5u64 => due_register_removed(mut r.h, name),
+            4u64 => law_set_durable_register_due(mut r.h, name, idx + 1u64, Some(turn + 1u64)),
+            5u64 => law_set_durable_register_due(mut r.h, name, idx + 1u64, None),
             6u64 => {
                 let child = child_of(name, 1u64, turn)
                 list.push(mut r.h.journal.offers, (turn, take child))
@@ -2125,5 +2164,128 @@ fn operator_socket_parks_link_wait_and_wakes_on_change(
         }
     }
     expect(woke_v > first_v, "non-quiet turn did not wake parked operator LinkWaitAsk")
+    Ok(())
+}
+
+@test
+fn seat_erase_done_allows_cold_eviction_on_reused_group_name(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = bucket_rig(c, rnd)
+    must(enroll(mut r.h, 7u64, join_seed()), "enroll")
+    enable_fleet_journal(mut r.h)
+    let _ = event(mut r.h, JournalConnected(5u64), r.now)
+    let Done = law_journal(mut r.h, Plan("streams", 9u64, 254u64, None)) else {
+        fail("the catalog did not take its helper's plan")
+    }
+    add(mut r, "reuse", "t")
+    let conn = order_place(mut r, rnd, "reuse", 20u64)
+    expect(option.is_none(error_on(r, conn)), "assign failed")
+    answer_opened(mut r, "reuse", 1u64)
+    idle_stop(mut r, "reuse", None)
+    law_set_durable_register_due(mut r.h, "reuse", 20u64, Some(77u64))
+    let _ = turned(mut r.h, list.new())
+    expect(
+        map.contains(r.h.vol, "reuse") && law_node_hot(mut r) == 1u64,
+        "group with durable register_due and stream_due went cold prematurely",
+    )
+    let assignment = Assignment(
+        group: "reuse",
+        place: 20u64,
+        node: 7u64,
+        incarnation: 1u64,
+        generation: 2u64,
+        scope: scope_of("reuse"),
+    )
+    let encoded = law_erase_claim(2u64, FinishErase)
+    let sig = fleet_signed_by_key(rnd, remove_message(assignment, encoded))
+    let remove_ask: operator.Ask = RemoveAsk(
+        "reuse",
+        20u64,
+        7u64,
+        1u64,
+        2u64,
+        clone(encoded),
+        take sig,
+    )
+    let out = link_asked(mut r.h, 70u64, operator.ask_bytes(remove_ask), r.now)
+    let mut dispatched = false
+    for req in out {
+        if let EraseSeat(20u64, 2u64, _, _) = req {
+            dispatched = true
+        }
+    }
+    expect(dispatched, "remove did not dispatch EraseSeat")
+    let _ = event(mut r.h, SeatStoreDeleted(20u64, 2u64, clone(encoded)), r.now)
+    let (stale_need, stale_cur) = law_stream_need_at(mut r.h, 71u64, 0u64, r.now)
+    expect(
+        option.is_none(stale_need) && stale_cur == 0u64,
+        "erased seat generated stale stream_need churn",
+    )
+    add(mut r, "reuse", "t")
+    let conn2 = order_place(mut r, rnd, "reuse", 21u64)
+    expect(option.is_none(error_on(r, conn2)), "reused group assign failed")
+    answer_opened(mut r, "reuse", 1u64)
+    idle_stop(mut r, "reuse", None)
+    law_grant(mut r.h, 72u64, law_stream_grant_for(rnd, 21u64, 9u64, 254u64), r.now)
+    expect(
+        vol_quiescent(r.h, "reuse", empty_vol())
+            && !map.contains(r.h.vol, "reuse")
+            && law_node_hot(mut r) == 0u64,
+        "reused group name stayed wedged after seat_erase_done",
+    )
+    Ok(())
+}
+
+@test
+fn drop_stale_due_streams_wakes_reconsider(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = bucket_rig(c, rnd)
+    must(enroll(mut r.h, 7u64, join_seed()), "enroll")
+    add(mut r, "g10", "t")
+    let conn = order_place(mut r, rnd, "g10", 10u64)
+    expect(option.is_none(error_on(r, conn)), "assign failed")
+    answer_opened(mut r, "g10", 1u64)
+    idle_stop(mut r, "g10", None)
+    enable_fleet_journal(mut r.h)
+    let _ = event(mut r.h, JournalConnected(5u64), r.now)
+    let Done = law_journal(mut r.h, Plan("streams", 9u64, 254u64, None)) else {
+        fail("the catalog did not take its helper's plan")
+    }
+    law_grant(mut r.h, 60u64, law_stream_grant_for(rnd, 10u64, 9u64, 254u64), r.now)
+    let seeded = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            store.copy_env(t),
+            fn(mut tx, tbl) -> Result[(), Refused] {
+                let mut a = st(store.fetch(tx, tbl.assignments, "g10"))? ?=> |_| Unknown
+                a.stream_due = Some(42u64)
+                st(store.put(mut tx, tbl.assignments, "g10", a))?
+                Ok(())
+            },
+        )
+    }
+    let _ = must(decided(mut r.h, take seeded), "seed stale stream_due")
+    vol_put(mut r.h, "g10", empty_vol())
+    let _ = turned(mut r.h, list.new())
+    expect(
+        map.contains(r.h.vol, "g10") && law_node_hot(mut r) == 1u64,
+        "group with durable stream_due was evicted before cleanup",
+    )
+    r.h.eviction_candidates = map.new()
+    let (need, cur) = law_stream_need_at(mut r.h, 61u64, 0u64, r.now)
+    expect(option.is_none(need) && cur == 0u64, "covered stream_due was not dropped as stale")
+    let reader = must(st(store.reader(r.h.db)), "reader")
+    let snap = store.snapshot(r.h.db)
+    let Some(after_row) = must(st(store.get(reader, snap, r.h.t.assignments, "g10")), "read") else {
+        fail("assignment missing after stale drop")
+    }
+    expect(option.is_none(after_row.stream_due), "stale stream_due was not cleared")
+    expect(
+        !map.contains(r.h.vol, "g10") && law_node_hot(mut r) == 0u64,
+        "drop_stale_due_streams did not wake reconsider to evict the cold group",
+    )
     Ok(())
 }
