@@ -59,7 +59,11 @@ pub fn holds_skipped(fs: Fs) -> u64 noalloc {
     fs.scheduled.skipped
 }
 
-type Work = Deferred(Call[DirOp]) | Owed(Issued)
+const NONE_IDX: u64 = 18446744073709551615u64
+
+const INDEX_THRESHOLD: u64 = 24u64
+
+type Work = Deferred(Call[DirOp]) | Owed(Issued) | Done
 
 type Entry {
     order: u64,
@@ -72,6 +76,35 @@ type Entry {
     work: Work
 }
 
+type SpanNode {
+    at: u64,
+    end: u64,
+    slot: u64,
+    max_end: u64,
+    min_slot: u64,
+    max_slot: u64,
+    prio: u64,
+    left: u64,
+    right: u64
+}
+
+type ScheduleIndex {
+    active: bool,
+    ready_heap: List[(u64, u64)],
+    timer_heap: List[(u64, u64)],
+    hold_slots: Map[u64, u64],
+    handle_counts: Map[u64, u64],
+    has_handle_counts: bool,
+    hot_node: u64,
+    hot_root: u64,
+    node_roots: Map[u64, u64],
+    span_nodes: List[SpanNode],
+    span_free: List[u64],
+    blocked_by: List[u64],
+    wait_head: List[u64],
+    wait_next: List[u64]
+}
+
 type Scheduler {
     tasks: Tasks,
     wake: Dir,
@@ -81,16 +114,18 @@ type Scheduler {
     entries: List[Entry],
     // Closes and releases of handles that still have waiting requests.
     closing: List[(u64, Call[DirOp])],
-    done_tx: Sender[(u64, bool)],
-    done_rx: Receiver[(u64, bool)],
+    done: Option[(Sender[(u64, bool)], Receiver[(u64, bool)])],
     next: u64,
     timer_at: u64,
-    helpers: List[Task[()]]
+    helpers: List[Task[()]],
+    live: u64,
+    held_count: u64,
+    min_ready_at: u64,
+    index: Option[List[ScheduleIndex]]
 }
 
 fn scheduler(take sch: Schedule) -> Scheduler {
     let Schedule(tasks, wake, holds: take holds, limit) = take sch
-    let (done_tx, done_rx): (Sender[(u64, bool)], Receiver[(u64, bool)]) = channel.new(256)
     Scheduler(
         tasks,
         wake,
@@ -99,11 +134,14 @@ fn scheduler(take sch: Schedule) -> Scheduler {
         limit,
         entries: list.new(),
         closing: list.new(),
-        done_tx: take done_tx,
-        done_rx: take done_rx,
+        done: None,
         next: 0,
-        timer_at: 18446744073709551615,
+        timer_at: NONE_IDX,
         helpers: list.new(),
+        live: 0,
+        held_count: 0,
+        min_ready_at: NONE_IDX,
+        index: None,
     )
 }
 
@@ -194,6 +232,18 @@ fn holds_write(session: Session, scope: HoldScope, op: DirOp) -> bool {
     }
 }
 
+fn ensure_done_tx(mut q: Scheduler) -> Sender[(u64, bool)] {
+    if option.is_none(q.done) {
+        let (done_tx, done_rx): (Sender[(u64, bool)], Receiver[(u64, bool)]) = channel.new(256)
+        q.done = Some((take done_tx, take done_rx))
+    }
+    let Some((tx, _)) = view q.done else {
+        let (done_tx, _): (Sender[(u64, bool)], Receiver[(u64, bool)]) = channel.new(1)
+        return take done_tx
+    }
+    channel.sender(tx)
+}
+
 fn spawn_waiter(mut fs: Fs, mut q: Scheduler, take hold: Hold) -> u64 {
     let Hold(release: take release, ..) = take hold
     let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -205,25 +255,575 @@ fn spawn_waiter(mut fs: Fs, mut q: Scheduler, take hold: Hold) -> u64 {
     fs.scheduled.applied += 1
     q.next += 1
     let id = q.next
-    let waiter = task.spawn(
-        q.tasks,
-        bytes 0u64,
-        id,
-        take wait,
-        channel.sender(q.done_tx),
-        q.wake,
-        hold_waiter,
-    )
+    let done_tx = ensure_done_tx(mut q)
+    let waiter = task.spawn(q.tasks, bytes 0u64, id, take wait, take done_tx, q.wake, hold_waiter)
     list.push(mut q.helpers, take waiter)
     id
 }
 
+fn heap_less(a: (u64, u64), b: (u64, u64)) -> bool noalloc {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+fn heap_push(mut h: List[(u64, u64)], item: (u64, u64)) {
+    let mut i = list.len(h)
+    list.push(mut h, item)
+    while i > 0 {
+        let p = (i - 1) >> 1
+        if heap_less(h[i], h[p]) {
+            list.swap(mut h, i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+fn heap_drop(mut h: List[(u64, u64)]) noalloc {
+    let n = list.len(h)
+    if n <= 1 {
+        let _ = list.pop(mut h)
+        return
+    }
+    list.swap(mut h, 0, n - 1)
+    let _ = list.pop(mut h)
+    let rem = n - 1
+    let mut i = 0u64
+    loop {
+        let l = (i << 1) + 1
+        if l >= rem {
+            break
+        }
+        let r = l + 1
+        let best = if r < rem && heap_less(h[r], h[l]) {
+            r
+        } else {
+            l
+        }
+        if heap_less(h[best], h[i]) {
+            list.swap(mut h, i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+}
+
+fn span_prio(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn span_less(a_at: u64, a_slot: u64, b_at: u64, b_slot: u64) -> bool noalloc {
+    a_at < b_at || (a_at == b_at && a_slot < b_slot)
+}
+
+fn span_pull(mut nodes: List[SpanNode], u: u64) noalloc {
+    let mut max_end = nodes[u].end
+    let mut min_slot = nodes[u].slot
+    let mut max_slot = nodes[u].slot
+    let left = nodes[u].left
+    if left != NONE_IDX {
+        max_end = order.max(max_end, nodes[left].max_end)
+        min_slot = order.min(min_slot, nodes[left].min_slot)
+        max_slot = order.max(max_slot, nodes[left].max_slot)
+    }
+    let right = nodes[u].right
+    if right != NONE_IDX {
+        max_end = order.max(max_end, nodes[right].max_end)
+        min_slot = order.min(min_slot, nodes[right].min_slot)
+        max_slot = order.max(max_slot, nodes[right].max_slot)
+    }
+    nodes[u].max_end = max_end
+    nodes[u].min_slot = min_slot
+    nodes[u].max_slot = max_slot
+}
+
+fn span_split(mut nodes: List[SpanNode], u: u64, at: u64, slot: u64) -> (u64, u64) noalloc {
+    if u == NONE_IDX {
+        return (NONE_IDX, NONE_IDX)
+    }
+    if span_less(nodes[u].at, nodes[u].slot, at, slot) {
+        let (l, r) = span_split(mut nodes, nodes[u].right, at, slot)
+        nodes[u].right = l
+        span_pull(mut nodes, u)
+        (u, r)
+    } else {
+        let (l, r) = span_split(mut nodes, nodes[u].left, at, slot)
+        nodes[u].left = r
+        span_pull(mut nodes, u)
+        (l, u)
+    }
+}
+
+fn span_merge(mut nodes: List[SpanNode], a: u64, b: u64) -> u64 noalloc {
+    if a == NONE_IDX {
+        return b
+    }
+    if b == NONE_IDX {
+        return a
+    }
+    if nodes[a].prio >= nodes[b].prio {
+        let right = span_merge(mut nodes, nodes[a].right, b)
+        nodes[a].right = right
+        span_pull(mut nodes, a)
+        a
+    } else {
+        let left = span_merge(mut nodes, a, nodes[b].left)
+        nodes[b].left = left
+        span_pull(mut nodes, b)
+        b
+    }
+}
+
+fn span_insert(
+    mut nodes: List[SpanNode],
+    mut free: List[u64],
+    root: u64,
+    at: u64,
+    end: u64,
+    slot: u64,
+) -> u64 {
+    let node = SpanNode(
+        at,
+        end,
+        slot,
+        max_end: end,
+        min_slot: slot,
+        max_slot: slot,
+        prio: span_prio(slot),
+        left: NONE_IDX,
+        right: NONE_IDX,
+    )
+    let idx = if let Some(reused) = list.pop(mut free) {
+        let _ = list.set(mut nodes, reused, node)
+        reused
+    } else {
+        let next_idx = list.len(nodes)
+        list.push(mut nodes, node)
+        next_idx
+    }
+    let (left, right) = span_split(mut nodes, root, at, slot)
+    let merged = span_merge(mut nodes, left, idx)
+    span_merge(mut nodes, merged, right)
+}
+
+fn span_remove(
+    mut nodes: List[SpanNode],
+    mut free: List[u64],
+    root: u64,
+    at: u64,
+    slot: u64,
+) -> u64 {
+    let (left, rest) = span_split(mut nodes, root, at, slot)
+    let (mid, right) = span_split(mut nodes, rest, at, slot + 1)
+    if mid != NONE_IDX {
+        list.push(mut free, mid)
+    }
+    span_merge(mut nodes, left, right)
+}
+
+fn span_has_overlap(nodes: List[SpanNode], root: u64, start: u64, end: u64) -> bool noalloc {
+    let mut u = root
+    while u != NONE_IDX {
+        if nodes[u].max_end <= start {
+            return false
+        }
+        if nodes[u].at >= end {
+            u = nodes[u].left
+        } else {
+            if start < nodes[u].end {
+                return true
+            }
+            let left = nodes[u].left
+            if left != NONE_IDX && nodes[left].max_end > start {
+                return true
+            }
+            u = nodes[u].right
+        }
+    }
+    false
+}
+
+fn span_find_blocker(
+    nodes: List[SpanNode],
+    u: u64,
+    at: u64,
+    end: u64,
+    before_slot: u64,
+    best_plus_1: u64,
+) -> u64 noalloc {
+    if u == NONE_IDX {
+        return best_plus_1
+    }
+    let n = nodes[u]
+    if n.max_end <= at || n.min_slot >= before_slot || n.max_slot + 1 <= best_plus_1 {
+        return best_plus_1
+    }
+    if n.at >= end {
+        return span_find_blocker(nodes, n.left, at, end, before_slot, best_plus_1)
+    }
+    let mut best = best_plus_1
+    if n.slot < before_slot && n.slot + 1 > best && at < n.end {
+        best = n.slot + 1
+    }
+    let left_max = if n.left != NONE_IDX {
+        nodes[n.left].max_slot + 1
+    } else {
+        0u64
+    }
+    let right_max = if n.right != NONE_IDX {
+        nodes[n.right].max_slot + 1
+    } else {
+        0u64
+    }
+    if left_max >= right_max {
+        if left_max > best {
+            best = span_find_blocker(nodes, n.left, at, end, before_slot, best)
+        }
+        if right_max > best {
+            best = span_find_blocker(nodes, n.right, at, end, before_slot, best)
+        }
+    } else {
+        if right_max > best {
+            best = span_find_blocker(nodes, n.right, at, end, before_slot, best)
+        }
+        if left_max > best {
+            best = span_find_blocker(nodes, n.left, at, end, before_slot, best)
+        }
+    }
+    best
+}
+
+fn map_get_or(m: Map[u64, u64], k: u64, default: u64) -> u64 noalloc {
+    match map.get(m, k) {
+        Some(v) => v + 0,
+        None => default,
+    }
+}
+
+fn inc_count(mut counts: Map[u64, u64], k: u64) {
+    let cur = map_get_or(counts, k, 0u64)
+    map.insert(mut counts, k, cur + 1)
+}
+
+fn dec_count(mut counts: Map[u64, u64], k: u64) {
+    let cur = map_get_or(counts, k, 0u64)
+    if cur == 0 {
+        return
+    }
+    if cur == 1 {
+        let _ = map.remove(mut counts, k)
+    } else {
+        map.insert(mut counts, k, cur - 1)
+    }
+}
+
+fn entry_alive(e: Entry) -> bool noalloc {
+    match view e.work {
+        Done => false,
+        _ => true,
+    }
+}
+
+fn new_schedule_index() -> ScheduleIndex {
+    ScheduleIndex(
+        active: false,
+        ready_heap: list.new(),
+        timer_heap: list.new(),
+        hold_slots: map.new(),
+        handle_counts: map.new(),
+        has_handle_counts: false,
+        hot_node: NONE_IDX,
+        hot_root: NONE_IDX,
+        node_roots: map.new(),
+        span_nodes: list.new(),
+        span_free: list.new(),
+        blocked_by: list.new(),
+        wait_head: list.new(),
+        wait_next: list.new(),
+    )
+}
+
+fn clear_schedule_index(mut idx: ScheduleIndex) {
+    idx.active = false
+    list.clear(mut idx.ready_heap)
+    list.clear(mut idx.timer_heap)
+    if map.len(idx.hold_slots) != 0 {
+        map.clear(mut idx.hold_slots)
+    }
+    if idx.has_handle_counts {
+        map.clear(mut idx.handle_counts)
+        idx.has_handle_counts = false
+    }
+    idx.hot_node = NONE_IDX
+    idx.hot_root = NONE_IDX
+    if map.len(idx.node_roots) != 0 {
+        map.clear(mut idx.node_roots)
+    }
+    list.clear(mut idx.span_nodes)
+    list.clear(mut idx.span_free)
+    list.clear(mut idx.blocked_by)
+    list.clear(mut idx.wait_head)
+    list.clear(mut idx.wait_next)
+}
+
+fn get_node_root(idx: ScheduleIndex, node: u64) -> u64 noalloc {
+    if idx.hot_node == node {
+        return idx.hot_root
+    }
+    map_get_or(idx.node_roots, node, NONE_IDX)
+}
+
+fn set_node_root(mut idx: ScheduleIndex, node: u64, root: u64) {
+    if idx.hot_node == node {
+        idx.hot_root = root
+        return
+    }
+    if idx.hot_node == NONE_IDX && root != NONE_IDX {
+        idx.hot_node = node
+        idx.hot_root = root
+        return
+    }
+    if root == NONE_IDX {
+        let _ = map.remove(mut idx.node_roots, node)
+    } else {
+        map.insert(mut idx.node_roots, node, root)
+    }
+}
+
+fn ensure_handle_counts(entries: List[Entry], mut idx: ScheduleIndex) {
+    if idx.has_handle_counts {
+        return
+    }
+    idx.has_handle_counts = true
+    for i in 0 .. list.len(entries) {
+        if entry_alive(entries[i]) {
+            inc_count(mut idx.handle_counts, handle_of(entries[i].op))
+        }
+    }
+}
+
+fn is_indexed(q: Scheduler) -> bool noalloc {
+    match view q.index {
+        Some(box_idx) => box_idx[0].active,
+        None => false,
+    }
+}
+
+fn clear_index(mut q: Scheduler) {
+    if let Some(mut box_idx) = q.index {
+        if box_idx[0].active {
+            clear_schedule_index(mut box_idx[0])
+        }
+    }
+}
+
+fn reset_empty(mut q: Scheduler) {
+    list.clear(mut q.entries)
+    q.held_count = 0
+    q.min_ready_at = NONE_IDX
+    clear_index(mut q)
+}
+
+fn compact_entries(mut q: Scheduler) {
+    let n = list.len(q.entries)
+    let mut w = 0u64
+    for r in 0 .. n {
+        if entry_alive(q.entries[r]) {
+            if w != r {
+                list.swap(mut q.entries, w, r)
+            }
+            w += 1
+        }
+    }
+    list.truncate(mut q.entries, w)
+}
+
+fn index_add_slot(entries: List[Entry], mut idx: ScheduleIndex, slot: u64) {
+    list.push(mut idx.blocked_by, NONE_IDX)
+    list.push(mut idx.wait_head, NONE_IDX)
+    list.push(mut idx.wait_next, NONE_IDX)
+    let op = entries[slot].op
+    let hold = entries[slot].hold
+    let ready_at = entries[slot].ready_at
+    if idx.has_handle_counts {
+        inc_count(mut idx.handle_counts, handle_of(op))
+    }
+    if hold != 0 {
+        map.insert(mut idx.hold_slots, hold, slot)
+    }
+    let owed_info: Option[(u64, u64, u64)] = match view entries[slot].work {
+        Owed(w) => Some((w.node, w.at, w.at + w.len)),
+        _ => None,
+    }
+    if let Some((node, at, end)) = owed_info {
+        let root = get_node_root(idx, node)
+        let blocker_plus_1 = span_find_blocker(idx.span_nodes, root, at, end, slot, 0)
+        if blocker_plus_1 != 0 {
+            let b = blocker_plus_1 - 1
+            idx.blocked_by[slot] = b
+            idx.wait_next[slot] = idx.wait_head[b]
+            idx.wait_head[b] = slot
+        }
+        let new_root = span_insert(mut idx.span_nodes, mut idx.span_free, root, at, end, slot)
+        set_node_root(mut idx, node, new_root)
+    }
+    if hold == 0 {
+        if idx.blocked_by[slot] == NONE_IDX {
+            heap_push(mut idx.ready_heap, (ready_at, slot))
+        } else if ready_at != 0 {
+            heap_push(mut idx.timer_heap, (ready_at, slot))
+        }
+    }
+}
+
+fn build_index(mut q: Scheduler) {
+    if q.live != list.len(q.entries) {
+        compact_entries(mut q)
+    }
+    if let Some(mut box_idx) = q.index {
+        clear_schedule_index(mut box_idx[0])
+    } else {
+        let mut box_idx: List[ScheduleIndex] = list.with_capacity(1)
+        list.push(mut box_idx, new_schedule_index())
+        q.index = Some(take box_idx)
+    }
+    if let Some(mut box_idx) = q.index {
+        box_idx[0].active = true
+        let n = list.len(q.entries)
+        for slot in 0 .. n {
+            index_add_slot(q.entries, mut box_idx[0], slot)
+        }
+    }
+}
+
+fn index_remove_slot(
+    entries: List[Entry],
+    mut idx: ScheduleIndex,
+    slot: u64,
+    op: DirOp,
+    owed_info: Option[(u64, u64)],
+) {
+    if idx.has_handle_counts {
+        dec_count(mut idx.handle_counts, handle_of(op))
+    }
+    let Some((node, at)) = owed_info else {
+        return
+    }
+    let root = get_node_root(idx, node)
+    let mut cur_root = NONE_IDX
+    if root != NONE_IDX {
+        cur_root = span_remove(mut idx.span_nodes, mut idx.span_free, root, at, slot)
+        set_node_root(mut idx, node, cur_root)
+    }
+    let mut w_slot = idx.wait_head[slot]
+    idx.wait_head[slot] = NONE_IDX
+    while w_slot != NONE_IDX {
+        let next_w = idx.wait_next[w_slot]
+        idx.wait_next[w_slot] = NONE_IDX
+        let span: Option[(u64, u64)] = match view entries[w_slot].work {
+            Owed(ww) => Some((ww.at, ww.at + ww.len)),
+            _ => None,
+        }
+        if let Some((w_at, w_end)) = span {
+            let blocker_plus_1 = span_find_blocker(idx.span_nodes, cur_root, w_at, w_end, w_slot, 0)
+            if blocker_plus_1 != 0 {
+                let b = blocker_plus_1 - 1
+                idx.blocked_by[w_slot] = b
+                idx.wait_next[w_slot] = idx.wait_head[b]
+                idx.wait_head[b] = w_slot
+            } else {
+                idx.blocked_by[w_slot] = NONE_IDX
+                if entries[w_slot].hold == 0 {
+                    heap_push(mut idx.ready_heap, (entries[w_slot].ready_at, w_slot))
+                }
+            }
+        }
+        w_slot = next_w
+    }
+}
+
+fn pop_due_indexed(entries: List[Entry], mut idx: ScheduleIndex, now: u64) -> u64 {
+    while list.len(idx.ready_heap) != 0 {
+        let (ready_at, slot) = idx.ready_heap[0]
+        if !entry_alive(entries[slot])
+            || entries[slot].hold != 0
+            || idx.blocked_by[slot] != NONE_IDX
+            || entries[slot].ready_at != ready_at {
+            heap_drop(mut idx.ready_heap)
+            continue
+        }
+        if ready_at <= now {
+            heap_drop(mut idx.ready_heap)
+            return slot
+        }
+        break
+    }
+    NONE_IDX
+}
+
+fn next_timer_indexed(entries: List[Entry], mut idx: ScheduleIndex, now: u64) -> u64 {
+    let mut next = if list.len(idx.ready_heap) != 0 {
+        idx.ready_heap[0].0
+    } else {
+        NONE_IDX
+    }
+    while list.len(idx.timer_heap) != 0 {
+        let (ready_at, slot) = idx.timer_heap[0]
+        if !entry_alive(entries[slot])
+            || entries[slot].hold != 0
+            || entries[slot].ready_at != ready_at
+            || ready_at <= now {
+            heap_drop(mut idx.timer_heap)
+            continue
+        }
+        if ready_at < next {
+            next = ready_at
+        }
+        break
+    }
+    next
+}
+
+fn compact_if_sparse(mut q: Scheduler) {
+    if q.live == 0 {
+        reset_empty(mut q)
+        return
+    }
+    let total = list.len(q.entries)
+    if is_indexed(q) && total >= 128 && q.live * 4 <= total {
+        if q.live <= INDEX_THRESHOLD {
+            compact_entries(mut q)
+            clear_index(mut q)
+        } else {
+            build_index(mut q)
+        }
+    }
+}
+
 fn enqueue(mut q: Scheduler, ready_at: u64, hold: u64, held: bool, op: DirOp, take work: Work) {
     q.next += 1
+    let slot = list.len(q.entries)
     list.push(
         mut q.entries,
         Entry(order: q.next, ready_at, hold, held, released: !held, op, work: take work),
     )
+    q.live += 1
+    if hold != 0 {
+        q.held_count += 1
+    } else if ready_at < q.min_ready_at {
+        q.min_ready_at = ready_at
+    }
+    if is_indexed(q) {
+        if let Some(mut box_idx) = q.index {
+            index_add_slot(q.entries, mut box_idx[0], slot)
+        }
+    } else if q.live > INDEX_THRESHOLD {
+        build_index(mut q)
+    }
 }
 
 fn refuse_full(mut fs: Fs, mut s: Served[DirOp], op: DirOp, take call: Call[DirOp]) {
@@ -254,7 +854,7 @@ fn admit(
         _ => false,
     }
     if closes {
-        if waiting_on(q, handle) {
+        if waiting_on(mut q, handle) {
             list.push(mut q.closing, (handle, take call))
         } else {
             dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
@@ -293,7 +893,7 @@ fn admit(
         dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
         return
     }
-    if list.len(q.entries) >= q.limit {
+    if q.live >= q.limit {
         refuse_full(mut fs, mut s, op, take call)
         return
     }
@@ -333,9 +933,18 @@ fn admit(
     }
 }
 
-fn waiting_on(q: Scheduler, handle: u64) -> bool {
-    for e in q.entries {
-        if handle_of(e.op) == handle {
+fn waiting_on(mut q: Scheduler, handle: u64) -> bool {
+    if q.live == 0 {
+        return false
+    }
+    if let Some(mut box_idx) = q.index {
+        if box_idx[0].active {
+            ensure_handle_counts(q.entries, mut box_idx[0])
+            return map.contains(box_idx[0].handle_counts, handle)
+        }
+    }
+    for i in 0 .. list.len(q.entries) {
+        if handle_of(q.entries[i].op) == handle {
             return true
         }
     }
@@ -346,6 +955,9 @@ fn waiting_on(q: Scheduler, handle: u64) -> bool {
 // same inode; it must then queue to complete after it. An append's offset is
 // not known until it is served, so it overlaps every owed write on its inode.
 fn behind_owed(q: Scheduler, session: Session, op: DirOp) -> bool {
+    if q.live == 0 {
+        return false
+    }
     let (id, at, len): (u64, Option[u64], u64) = match op {
         Write(file: id, len: len, ..) => (id, None, len),
         WriteAt(file: id, at: at, len: len, ..) => (id, Some(at), len),
@@ -356,11 +968,20 @@ fn behind_owed(q: Scheduler, session: Session, op: DirOp) -> bool {
     }
     let (start, end) = match at {
         Some(at) => (at, int.saturating_add(at, len)),
-        None if f.append => (0u64, 18446744073709551615u64),
+        None if f.append => (0u64, NONE_IDX),
         None => (f.cursor, int.saturating_add(f.cursor, len)),
     }
-    for e in q.entries {
-        if let Owed(w) = view e.work {
+    if let Some(box_idx) = view q.index {
+        if box_idx[0].active {
+            let root = get_node_root(box_idx[0], f.node)
+            if root == NONE_IDX {
+                return false
+            }
+            return span_has_overlap(box_idx[0].span_nodes, root, start, end)
+        }
+    }
+    for i in 0 .. list.len(q.entries) {
+        if let Owed(w) = view q.entries[i].work {
             if w.node == f.node && w.at < end && start < w.at + w.len {
                 return true
             }
@@ -371,7 +992,7 @@ fn behind_owed(q: Scheduler, session: Session, op: DirOp) -> bool {
 
 // An issued write completes after every earlier issued write that overlaps
 // it on the same inode, so persistence follows issue order per range.
-fn blocked(q: Scheduler, i: u64) -> bool {
+fn blocked_from(q: Scheduler, i: u64) -> bool {
     let Owed(w) = view q.entries[i].work else {
         return false
     }
@@ -385,16 +1006,18 @@ fn blocked(q: Scheduler, i: u64) -> bool {
     false
 }
 
-fn complete(
+fn complete_work(
     mut fs: Fs,
     mut session: Session,
     mut plan: sim.world.Plan,
     c: Clock,
     mut s: Served[DirOp],
     mut st: ServeState,
-    take e: Entry,
+    op: DirOp,
+    held: bool,
+    released: bool,
+    take work: Work,
 ) waits {
-    let Entry(op, held, released, work: take work, ..) = take e
     match take work {
         Deferred(take call) => {
             if held && (!released || st.stopped || !write_call_live(call, op)) {
@@ -404,6 +1027,68 @@ fn complete(
             }
         },
         Owed(take w) => finish(mut fs, mut session, mut s, take w, st.stopped || !released),
+        Done => (),
+    }
+}
+
+fn reap_helpers(mut q: Scheduler) {
+    let mut i = 0u64
+    while i < list.len(q.helpers) {
+        let h = list.swap_remove(mut q.helpers, i)
+        if let Error(take still) = task.try_join(take h) {
+            list.push(mut q.helpers, take still)
+            let last = list.len(q.helpers) - 1
+            if i != last {
+                list.swap(mut q.helpers, i, last)
+            }
+            i += 1
+        }
+    }
+}
+
+fn drain_all_closing(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    mut s: Served[DirOp],
+    mut st: ServeState,
+    mut q: Scheduler,
+) waits {
+    let mut old = replace(mut q.closing, list.new())
+    list.reverse(mut old)
+    while let Some((_, take call)) = list.pop(mut old) {
+        let op = provide.dir_op(call)
+        dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+    }
+}
+
+fn drain_ready_closing(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    mut s: Served[DirOp],
+    mut st: ServeState,
+    mut q: Scheduler,
+) waits {
+    let mut old = replace(mut q.closing, list.new())
+    list.reverse(mut old)
+    while let Some((handle, take call)) = list.pop(mut old) {
+        if waiting_on(mut q, handle) {
+            list.push(mut q.closing, (handle, take call))
+        } else {
+            let op = provide.dir_op(call)
+            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+        }
+    }
+}
+
+fn arm_timer(mut q: Scheduler, c: Clock, now: u64, next: u64) {
+    if next != NONE_IDX && (q.timer_at <= now || next < q.timer_at) {
+        q.timer_at = next
+        let t = task.spawn(q.tasks, bytes 0u64, next, c, q.wake, timer)
+        list.push(mut q.helpers, take t)
     }
 }
 
@@ -419,61 +1104,226 @@ fn advance(
     mut st: ServeState,
     mut q: Scheduler,
 ) waits {
-    while let Ok((id, apply)) = channel.try_receive(q.done_rx) {
-        for i in 0 .. list.len(q.entries) {
-            if q.entries[i].hold == id {
-                q.entries[i].hold = 0
-                q.entries[i].released = apply
-                q.entries[i].ready_at = 0
+    if q.live == 0 {
+        if list.len(q.helpers) != 0 {
+            reap_helpers(mut q)
+        }
+        if list.len(q.closing) != 0 {
+            drain_all_closing(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
+        }
+        return
+    }
+    if q.held_count != 0 {
+        if let Some((_, done_rx)) = view q.done {
+            while let Ok((id, apply)) = channel.try_receive(done_rx) {
+                if let Some(mut box_idx) = q.index {
+                    if box_idx[0].active {
+                        if let Some(slot) = map.remove(mut box_idx[0].hold_slots, id) {
+                            q.entries[slot].hold = 0
+                            q.entries[slot].released = apply
+                            q.entries[slot].ready_at = 0
+                            q.held_count -= 1
+                            q.min_ready_at = 0
+                            if box_idx[0].blocked_by[slot] == NONE_IDX {
+                                heap_push(mut box_idx[0].ready_heap, (0u64, slot))
+                            }
+                        }
+                        continue
+                    }
+                }
+                for i in 0 .. list.len(q.entries) {
+                    if q.entries[i].hold == id {
+                        q.entries[i].hold = 0
+                        q.entries[i].released = apply
+                        q.entries[i].ready_at = 0
+                        q.held_count -= 1
+                        q.min_ready_at = 0
+                        break
+                    }
+                }
             }
         }
     }
-    let mut old = replace(mut q.helpers, list.new())
-    while let Some(take h) = list.pop(mut old) {
-        if let Error(take still) = task.try_join(take h) {
-            list.push(mut q.helpers, take still)
-        }
+    if list.len(q.helpers) != 0 {
+        reap_helpers(mut q)
     }
+    let mut now = host.mono_ns(c)
+    if q.min_ready_at > now {
+        arm_timer(mut q, c, now, q.min_ready_at)
+        return
+    }
+    if !is_indexed(q) {
+        if q.live == 1 {
+            if q.entries[0].hold == 0 && q.entries[0].ready_at <= now {
+                if let Some(take e) = list.pop(mut q.entries) {
+                    let Entry(op, held, released, work: take work, ..) = take e
+                    q.live = 0
+                    q.held_count = 0
+                    q.min_ready_at = NONE_IDX
+                    complete_work(
+                        mut fs,
+                        mut session,
+                        mut plan,
+                        c,
+                        mut s,
+                        mut st,
+                        op,
+                        held,
+                        released,
+                        take work,
+                    )
+                    if list.len(q.closing) != 0 {
+                        drain_all_closing(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
+                    }
+                }
+                return
+            }
+            let next = if q.entries[0].hold == 0 && q.entries[0].ready_at > now {
+                q.entries[0].ready_at
+            } else {
+                NONE_IDX
+            }
+            q.min_ready_at = next
+            arm_timer(mut q, c, now, next)
+            return
+        }
+        let mut completed = 0u64
+        let mut next = NONE_IDX
+        loop {
+            let n = list.len(q.entries)
+            let mut due = n
+            let mut best_ready = NONE_IDX
+            next = NONE_IDX
+            for i in 0 .. n {
+                let e = view q.entries[i]
+                if e.hold == 0 {
+                    if e.ready_at <= now {
+                        if (due == n || e.ready_at < best_ready) && !blocked_from(q, i) {
+                            due = i
+                            best_ready = e.ready_at
+                        }
+                    } else if e.ready_at < next {
+                        next = e.ready_at
+                    }
+                }
+            }
+            if due == n {
+                if completed != 0 && next != NONE_IDX {
+                    let refreshed = host.mono_ns(c)
+                    if refreshed > now {
+                        now = refreshed
+                        if next <= now {
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+            let Entry(op, held, released, work: take work, ..) = list.remove(mut q.entries, due)
+            q.live -= 1
+            completed += 1
+            complete_work(
+                mut fs,
+                mut session,
+                mut plan,
+                c,
+                mut s,
+                mut st,
+                op,
+                held,
+                released,
+                take work,
+            )
+            if q.live == 0 {
+                break
+            }
+        }
+        if q.live == 0 {
+            q.held_count = 0
+            q.min_ready_at = NONE_IDX
+            if list.len(q.closing) != 0 {
+                drain_all_closing(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
+            }
+            return
+        }
+        if completed != 0 && list.len(q.closing) != 0 {
+            drain_ready_closing(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
+        }
+        q.min_ready_at = next
+        arm_timer(mut q, c, now, next)
+        return
+    }
+    let mut completed = 0u64
     loop {
-        let now = host.mono_ns(c)
-        let mut due = list.len(q.entries)
-        for i in 0 .. list.len(q.entries) {
-            let e = view q.entries[i]
-            if e.hold == 0
-                && e.ready_at <= now
-                && !blocked(q, i)
-                && (due == list.len(q.entries) || e.ready_at < q.entries[due].ready_at) {
-                due = i
-            }
+        let due = if let Some(mut box_idx) = q.index {
+            pop_due_indexed(q.entries, mut box_idx[0], now)
+        } else {
+            NONE_IDX
         }
-        if due == list.len(q.entries) {
+        if due == NONE_IDX {
+            if completed != 0 {
+                let refreshed = host.mono_ns(c)
+                if refreshed > now {
+                    now = refreshed
+                    let has_due = if let Some(box_idx) = view q.index {
+                        list.len(box_idx[0].ready_heap) != 0 && box_idx[0].ready_heap[0].0 <= now
+                    } else {
+                        false
+                    }
+                    if has_due {
+                        continue
+                    }
+                }
+            }
             break
         }
-        let e = list.remove(mut q.entries, due)
-        complete(mut fs, mut session, mut plan, c, mut s, mut st, take e)
-    }
-    let mut i = 0u64
-    while i < list.len(q.closing) {
-        if waiting_on(q, q.closing[i].0) {
-            i += 1
-        } else {
-            let (_, take call) = list.remove(mut q.closing, i)
-            let op = provide.dir_op(call)
-            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+        let op = q.entries[due].op
+        let held = q.entries[due].held
+        let released = q.entries[due].released
+        let work = replace(mut q.entries[due].work, Done)
+        let owed_info: Option[(u64, u64)] = match view work {
+            Owed(w) => Some((w.node, w.at)),
+            _ => None,
+        }
+        q.live -= 1
+        completed += 1
+        if let Some(mut box_idx) = q.index {
+            index_remove_slot(q.entries, mut box_idx[0], due, op, owed_info)
+        }
+        complete_work(
+            mut fs,
+            mut session,
+            mut plan,
+            c,
+            mut s,
+            mut st,
+            op,
+            held,
+            released,
+            take work,
+        )
+        if q.live == 0 {
+            break
         }
     }
-    let now = host.mono_ns(c)
-    let mut next = 18446744073709551615u64
-    for e in q.entries {
-        if e.hold == 0 && e.ready_at > now {
-            next = order.min(next, e.ready_at)
+    if q.live == 0 {
+        reset_empty(mut q)
+        if list.len(q.closing) != 0 {
+            drain_all_closing(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
         }
+        return
     }
-    if next != 18446744073709551615 && (q.timer_at <= now || next < q.timer_at) {
-        q.timer_at = next
-        let t = task.spawn(q.tasks, bytes 0u64, next, c, q.wake, timer)
-        list.push(mut q.helpers, take t)
+    if completed != 0 && list.len(q.closing) != 0 {
+        drain_ready_closing(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
     }
+    let next = if let Some(mut box_idx) = q.index {
+        next_timer_indexed(q.entries, mut box_idx[0], now)
+    } else {
+        NONE_IDX
+    }
+    compact_if_sparse(mut q)
+    q.min_ready_at = next
+    arm_timer(mut q, c, now, next)
 }
 
 // At mount end a waiting request is answered `Closed`; an issued write stays
@@ -495,17 +1345,28 @@ fn unschedule(
             fs.scheduled.skipped += 1
         }
     }
-    while list.len(q.entries) != 0 {
-        let Entry(op, work: take work, ..) = list.remove(mut q.entries, 0)
-        match take work {
-            Deferred(take call) => answer_closed(mut s, op, take call),
-            Owed(take w) => finish(mut fs, mut session, mut s, take w, true),
+    if q.live != 0 {
+        let mut entries = replace(mut q.entries, list.new())
+        q.live = 0
+        q.held_count = 0
+        q.min_ready_at = NONE_IDX
+        list.reverse(mut entries)
+        while let Some(take e) = list.pop(mut entries) {
+            let Entry(op, work: take work, ..) = take e
+            match take work {
+                Deferred(take call) => answer_closed(mut s, op, take call),
+                Owed(take w) => finish(mut fs, mut session, mut s, take w, true),
+                Done => (),
+            }
         }
     }
-    while list.len(q.closing) != 0 {
-        let (_, take call) = list.remove(mut q.closing, 0)
-        let op = provide.dir_op(call)
-        dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+    if list.len(q.closing) != 0 {
+        let mut closing = replace(mut q.closing, list.new())
+        list.reverse(mut closing)
+        while let Some((_, take call)) = list.pop(mut closing) {
+            let op = provide.dir_op(call)
+            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+        }
     }
     while let Some(take h) = list.pop(mut q.helpers) {
         let mut t = take h
