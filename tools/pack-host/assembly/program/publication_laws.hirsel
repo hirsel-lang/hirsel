@@ -1497,6 +1497,253 @@ fn assembly_record_enforces_version_kind_and_tail_invariants() {
     )))
 }
 
+fn upload_object(c: hcompiler.release.Publication, digest: Bytes) -> Bytes {
+    for object in c.objects {
+        if raw_hash(object.digest) == digest {
+            return clone(object.data)
+        }
+    }
+    fail("host requested an object outside the publication")
+}
+
+fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String] {
+    if verb == "assemble-packed" {
+        let mut at = 0u64
+        let head: RequestHead = result.unwrap(std.codec.take_with(data, mut at, std.codec.of()))
+        let (recipe, size, debit, tools, policy, compiler, coreir, _) = head
+        assert(recipe == root && coreir == root && tools != root)
+        let module = packed.hirsel_mod.Image(
+            header: packed.hirsel_mod.Header(
+                target: 0,
+                backend: packed.hirsel_mod.DIRECT,
+                density: packed.hirsel_mod.PACKED,
+                policy,
+                abi: packed.hirsel_mod.abi(),
+                compiler,
+                coreir,
+                text_align: 64,
+                data_align: 64,
+            ),
+            text: [],
+            data: list.filled(packed.hirsel_mod.slot_bytes(), 0u8),
+            imports: [],
+            text_fixups: [],
+            data_fixups: [],
+            entries: [],
+            spans: [],
+            names: [],
+            cfi: [],
+            sites: [],
+        )
+        let packed.hirsel_mod.Written(raw: take image, digest) = packed.hirsel_mod.encode(module)?
+        let record = packed.hirsel_mod.packed_record(recipe, size, tools, debit, digest)?
+        let reply: packed.cli.PackedReply = Assembled(
+            toolchain: tools,
+            key: packed.hirsel_mod.build_key(recipe, tools),
+            module: digest,
+            record: clone(record.raw),
+            record_identity: record.identity,
+            hmod: take image,
+        )
+        return Ok(encoded(reply))
+    }
+    assert(verb == "describe-packed")
+    let request: packed.cli.DescribeRequest = read(data)?
+    assert(request.release.root == root && request.release.packed && request.n_place == 64)
+    assert(packed.hirsel_mod.read(request.image)?.header.coreir == root)
+    assert(packed.hirsel_mod.digest(request.image) == request.digest)
+    let description = runner.Describe(
+        digest: raw_hash(request.digest),
+        target: "x86_64-unknown-linux-gnu",
+        n_place: request.n_place,
+        revision: raw_hash(root),
+        exported: [],
+        tables: [],
+        bindings: [],
+        hooks: [],
+        host_entries: [],
+        sizing: None,
+    )
+    let reply: packed.cli.DescribeReply = Described(packed.describe_packed.Evaluated(
+        status: 0,
+        stdout: result.unwrap(runner.encode_describe(description)),
+        stderr: [],
+    ))
+    Ok(encoded(reply))
+}
+
+fn upload_place(tasks: Tasks, dedicated: bool, complete: bool) waits {
+    let c = place_case(dedicated)
+    let (clock, hand) = provide.clock(0, 1000)
+    let (root, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let ctx = Context(
+        root,
+        clock,
+        tasks,
+        compiler: scoped fn(
+            _: u64,
+            _: String,
+            words: List[String],
+        ) -> Result[String, Failure] waits {
+            Ok(linked(root, words) ?=> |why| Unassembled(take why))
+        },
+        packed: scoped fn(_: u64, verb: String, take data: Bytes) -> Result[Bytes, String] waits {
+            packed_answer(c.root, verb, data)
+        },
+        toolchain: [0; 32],
+        packed_compiler: [0; 32],
+        log: scoped fn(_: String) waits {},
+        observe: scoped fn(
+            _: AdmissionPoint,
+            _: Attempt,
+            _: Reservations,
+            _: Transfers,
+            _: List[ObjectKey],
+        ) waits {},
+    )
+    let mut s = session()
+    let mut a = admissions(limits())
+    let mut packages = packages()
+    let mut ready: Map[u64, Ready] = map.new()
+    let mut uploads = Transfers(rows: map.new())
+    let id = attempt(77)
+    let recipe = upload_object(c, raw_hash(c.root))
+    let first = result
+        .unwrap(perform(
+        ctx,
+        mut s,
+        mut a,
+        mut packages,
+        mut ready,
+        mut uploads,
+        Admit(
+            platform.launcher.Group(name: "place", incarnation: 1),
+            id,
+            Attested(raw_hash(c.root), take recipe),
+            approval(),
+            60000,
+        ),
+    ))
+    assert(list.len(first) == 1)
+    let Need(got, keys, true) = view first[0] else {
+        fail("expected object request")
+    }
+    assert(got == id && !list.is_empty(keys))
+    let mut data: Bytes = []
+    for key in keys {
+        let (tag, _, digest) = option.unwrap(platform.launcher.code_object(key))
+        let payload = upload_object(c, digest)
+        list.push(mut data, tag)
+        list.append(mut data, digest)
+        list.put_word_le(mut data, list.len(payload))
+        list.append(mut data, payload)
+    }
+    if complete {
+        list.push(mut data, 0u8)
+    }
+    let sent = result
+        .unwrap(perform(
+        ctx,
+        mut s,
+        mut a,
+        mut packages,
+        mut ready,
+        mut uploads,
+        AdmitData(id, take data),
+    ))
+    assert(list.is_empty(sent))
+    let mut scratch = ""
+    for (_, transfer) in uploads.rows {
+        scratch = clone(transfer.scratch)
+    }
+    assert(result.is_ok(host.stat(root, scratch)))
+    let done = result
+        .unwrap(perform(ctx, mut s, mut a, mut packages, mut ready, mut uploads, AdmitEnd(id)))
+    assert(list.len(done) == 1 && map.len(uploads.rows) == 0)
+    let Error(NotFound) = host.stat(root, scratch) else {
+        fail("staging survived admission")
+    }
+    if complete {
+        let Admitted(owner, hash, report, _) = view done[0] else {
+            fail("Place refused")
+        }
+        assert(owner == id && hash == raw_hash(c.root) && report.n_place == 64)
+        let release = result.unwrap(checked(root, c.root))
+        assert(facts_of(release).serves_place && option.is_some(report.dedicated) == dedicated)
+        let seat = platform.launcher.Seat(endpoint: "", aws_region: "", bucket: "", prefix: "")
+        let prefix = platform.launcher.CodePrefix(seat: take seat, prior: [])
+        let request: platform.launcher.Request = if dedicated {
+            Assemble(id, Some(take prefix))
+        } else {
+            AssembleDescribe(id, Some(take prefix))
+        }
+        let assembled = result
+            .unwrap(perform(ctx, mut s, mut a, mut packages, mut ready, mut uploads, take request))
+        assert(list.len(assembled) == 2)
+        let CodeListed(listed, members, Some(head)) = view assembled[0] else {
+            fail("missing listing")
+        }
+        assert(listed == id && head.recipe == hash && list.len(members) == list.len(keys))
+        let (key, digest) = match view assembled[1] {
+            Assembled(built, key, image, ..) => {
+                assert(dedicated && built == id)
+                (clone(key), clone(image))
+            },
+            DescribedAssembly(built, key, image, _, _, _, raw) => {
+                let description = result.unwrap(runner.decode_description(raw))
+                assert(!dedicated && built == id && description.digest == image)
+                (clone(key), clone(image))
+            },
+            _ => fail("missing assembly"),
+        }
+        let record = result.unwrap(read_record(root, result.unwrap(hash_of(key))))
+        assert(record.recipe == c.root && raw_hash(record.image) == digest)
+    } else {
+        let AdmissionFailed(owner, Invalid(why)) = view done[0] else {
+            fail("incomplete upload accepted")
+        }
+        assert(owner == id && why == "Malformed(missing end tag)")
+        for object in c.objects {
+            let Error(NotFound) = host.stat(root, object_path(object.kind, object.digest)) else {
+                fail("failed admission published an object")
+            }
+        }
+    }
+    assert(map.len(ready) == 0 && map.len(a.workers) == 0)
+    drop(ctx.root)
+    let _ = task.join(take disk)
+    drop(take hand)
+}
+
+@test
+fn attested_place_upload_admits_lists_and_assembles(tasks: Tasks) waits {
+    upload_place(tasks, true, true)
+}
+
+@test
+fn admitted_place_describe_binds_runner_launch_hooks() waits {
+    let c = place_case(false)
+    let mut limits = publication_limits()
+    limits.decoded_bytes = 16777216
+    let mut d = admission.publication.debit(limits, c.root)
+    let frame = hcompiler.release.closure(c)
+    let candidate = result.unwrap(admission.publication.decode_recipe_bundle(take frame, mut d))
+    let release = result.unwrap(verify_candidate(candidate, c.root))
+    let answer = result
+        .unwrap(packed.describe_packed.evaluate_description(release, [37; 32], limits))
+    assert(answer.status == 0 && answer.stdout == [37u8, 64])
+}
+
+@test
+fn attested_packed_place_binds_describe_to_the_recipe(tasks: Tasks) waits {
+    upload_place(tasks, false, true)
+}
+
+@test
+fn unfinished_attested_place_upload_discards_staged_objects(tasks: Tasks) waits {
+    upload_place(tasks, false, false)
+}
+
 // Growing the buffer by doubling needs twice the request; reserving it needs one, plus the
 // body in hand.
 @test
