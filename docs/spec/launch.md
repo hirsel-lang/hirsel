@@ -3675,6 +3675,7 @@ or backing. Approved but unavailable code is `Unpublished`; unauthorized code is
 `Denied`. Definitive pre-pin failures do not register a child; an irretrievably failed
 pinned intent keeps its refusal under the same key and cannot silently select again.
 `Full(ForkPhysicalBytes)` refuses before exceeding the physical work allowance.
+`SourceStopped` means the source stopped during each of 3 captures.
 
 `places.resolve_cut(p, parent_key, expected_source, at, mode, intent)` (management request tag 7) resolves a
 selector on `parent_key` into a fixed 101-byte little-endian `CutId` carrying the Store

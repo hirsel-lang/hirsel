@@ -600,6 +600,9 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     assert(!hirsel_core_place_reply(16, "\x07", 1) && !hirsel_core_place_reply(20, "\x0b", 1));
     assert(hirsel_core_place_reply(6, "\x00\x01", 2) && hirsel_core_place_reply(6, "\x19", 1));
     assert(!hirsel_core_place_reply(6, "\x07", 1) && !hirsel_core_place_reply(6, "\x08", 1));
+    // resolve_cut (op 7) takes every fork refusal: 13 to 26, but no tag above them.
+    assert(hirsel_core_place_reply(7, "\x0d", 1) && hirsel_core_place_reply(7, "\x1a", 1));
+    assert(!hirsel_core_place_reply(7, "\x1b", 1));
     unsigned char msg12[12] = {12};
     field(msg12 + 1, "bad", 3);
     assert(hirsel_core_place_reply(6, msg12, sizeof msg12));

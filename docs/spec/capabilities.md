@@ -432,7 +432,7 @@ pub type CutMode: codec + send = EvaluateOnly | Promotable(u64, u64)
 pub type ForkAt: codec + send = Latest | Version(u64) | At(u64) | Cut(CutId)
 pub type TargetMiss: codec + send = Past | Future | NoData | InGap | BelowFloor | VersionAbsent
 pub type ForkLimit: codec + send = Limit(Limit) | ForkPhysicalBytes | CutBudget
-pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding | InDoubt
+pub type ForkRefused: codec + send = Full(ForkLimit) | Conflict | Gone | Denied | Unpublished | Busy | Unavailable | SourceMissing | NoHistory | Target(TargetMiss) | Unverified | Damaged | Unsupported | CutMismatch | CutExpired | UnheldGeneration | UnheldBinding | InDoubt | SourceStopped
 pub opaque type Template: codec + key + send
 pub type Tree: codec + send { package: String, grants: List[String], files: List[TreeFile], assets: Option[AssetSet] = None }
 pub type TreeFile: codec + send { path: String, content: Bytes }
@@ -488,7 +488,8 @@ children of its own class. `Ref` is plain and `send`. It has no codec, so a prog
 store one or send one to another Place: `delegate` is the only way to give another birth a grant. `Denied` means the grant was narrowed past this call
 ([CAP-7](#cap-7-attenuation)). `Unavailable` means the host gave no answer. The call changed
 the catalog or it did not, and calling again with the same arguments is safe. `InDoubt`
-means that the request was sent and its answer was lost. Repeat it with the same `Intent`. `Busy` means the host
+means that the request was sent and its answer was lost. Repeat it with the same `Intent`.
+`SourceStopped` ends a fork whose source stopped during each of 3 captures. `Busy` means the host
 refused the call for now, and `RequestTooLarge` that the request exceeds the frame the
 `places` stream carries.
 
