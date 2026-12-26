@@ -165,12 +165,24 @@ fn join_flow(mut work: Worklist, target: u64, mut state: Flow, mut d: Debit) -> 
     settle_rows(mut state.rows, mut d)?
     let mut changed = false
     if let Some(mut acc) = work.incoming[target] {
-        if union_bits(mut acc.missing, state.missing) { changed = true }
-        if union_bits(mut acc.slots, state.slots) { changed = true }
-        if union_words(mut acc.anchors, state.anchors) { changed = true }
-        if union_bits(mut acc.derived, state.derived) { changed = true }
-        if union_bits(mut acc.active, state.active) { changed = true }
-        if union_bits(mut acc.consumed, state.consumed) { changed = true }
+        if union_bits(mut acc.missing, state.missing) {
+            changed = true
+        }
+        if union_bits(mut acc.slots, state.slots) {
+            changed = true
+        }
+        if union_anchors(mut acc.anchors, state.anchors) {
+            changed = true
+        }
+        if union_bits(mut acc.derived, state.derived) {
+            changed = true
+        }
+        if union_bits(mut acc.active, state.active) {
+            changed = true
+        }
+        if union_bits(mut acc.consumed, state.consumed) {
+            changed = true
+        }
         if acc.loans != state.loans {
             for i in 0u64 .. list.len(acc.loans) {
                 let id = or_rows(mut state.rows, acc.loans[i], state.loans[i])
@@ -358,6 +370,34 @@ fn contains_slot(bits: List[u64], base: u64, slot: u64) -> bool {
     (bits[i/64] & (1u64 << (i%64))) != 0
 }
 
+type SlotCursor {
+    words: u64,
+    pending: u64,
+}
+
+fn slot_cursor() -> SlotCursor {
+    SlotCursor(words: 0, pending: 0)
+}
+
+// Visit set bits in slot order. The last word can contain the destination
+// slot or other byte-packed rows, so enforce the caller's exact bound.
+fn next_slot(bits: List[u64], base: u64, limit: u64, mut scan: SlotCursor) -> Option[u64] {
+    while scan.pending == 0 {
+        if scan.words * 64 >= limit {
+            return None
+        }
+        scan.pending = bits[base / 64 + scan.words] >> (base % 64)
+        scan.words += 1
+    }
+    let slot = (scan.words - 1) * 64 + int.widen(int.trailing_zeros(scan.pending))
+    scan.pending = scan.pending & (scan.pending - 1)
+    if slot < limit {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
 fn insert_slot(mut bits: List[u64], base: u64, slot: u64) {
     let i = base+slot
     bits[i/64] = bits[i/64] | (1u64 << (i%64))
@@ -374,8 +414,32 @@ fn set_short_row(mut bits: List[u64], base: u64, v: u64) {
 }
 
 fn clear_slots(mut bits: List[u64], base: u64, width: u64) {
-    if width == 8 { set_short_row(mut bits, base, 0) }
-    else { list.fill_slice(mut bits, base/64, width/64, 0u64) }
+    if list.is_empty(bits) {
+        return
+    }
+    if width == 8 {
+        set_short_row(mut bits, base, 0)
+    } else {
+        list.fill_slice(mut bits, base / 64, width / 64, 0u64)
+    }
+}
+
+// The state charge always includes the full matrix. Until the first
+// direct anchor, an empty vector represents all zero words.
+fn union_anchors(mut dest: List[u64], src: List[u64]) -> bool {
+    if list.is_empty(src) {
+        return false
+    }
+    if !list.is_empty(dest) {
+        return union_words(mut dest, src)
+    }
+    for word in src {
+        if word != 0 {
+            dest = clone(src)
+            return true
+        }
+    }
+    false
 }
 
 fn join_origins(mut o: List[u64], n: u64, to: u64, from: u64) -> bool {
@@ -464,18 +528,29 @@ fn check_place(dg: DropGuards, b: LocalBody, now: Flow, o: List[u64], r: Referen
     check_drop_hits(dg, now, local_id(b, r), r.id, f, bi, dropping)
 }
 
+fn ended_slot(slots: Bytes, origins: List[u64], id: u64, mut scan: SlotCursor) -> Option[u64] {
+    let n = list.len(slots)
+    let pos = id * row_bits(n)
+    while let Some(s) = next_slot(origins, pos, n - 1, mut scan) {
+        if (slots[s] & 2) != 0 {
+            return Some(s)
+        }
+    }
+    None
+}
+
 fn check_slots(b: LocalBody, now: Flow, o: List[u64], r: Reference, f: u64, bi: u64) -> Result[(), AdmissionError] {
-    let n = list.len(now.slots)
-    let id = local_id(b, r)
-    let pos = id*row_bits(n)
-    for s in 0u64 .. n-1 {
-        if !contains_slot(o, pos, s) { continue }
-        if (now.slots[s] & 2) != 0 { return Error(invalid_block(f, bi, "s\(s) is used after its storage ends")) }
+    let mut scan = slot_cursor()
+    if let Some(s) = ended_slot(now.slots, o, local_id(b, r), mut scan) {
+        return Error(invalid_block(f, bi, "s\(s) is used after its storage ends"))
     }
     Ok(())
 }
 
 fn invalidate_anchors(mut now: Flow, slot: u64) {
+    if list.is_empty(now.anchors) {
+        return
+    }
     let n = list.len(now.slots)
     for s in 0u64 .. n {
         if !contains_slot(now.anchors, s*row_bits(n), slot) { continue }
@@ -560,8 +635,8 @@ fn write_place(dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], r: Ref
     let index = routed_index(names, id)
     if let Some(k) = case { retag_place(dg, b, mut now, r, k, mut spent)? } else { rewrite_place(dg, b, mut now, r, mut spent)? }
     let flag = flag_slot(names, id, dg.flag_slots)
-    for slot in 0u64 .. n {
-        if !contains_slot(o, pos, slot) { continue }
+    let mut scan = slot_cursor()
+    while let Some(slot) = next_slot(o, pos, n, mut scan) {
         if slot < list.len(b.slots) && dg.flag_slots[slot] != 0 {
             guard_write_flag(dg, mut now, slot, if flag == Some(slot) { flag_val } else { None }, mut spent)?
         }
@@ -582,14 +657,20 @@ fn keep_from(
     carried: bool,
 ) {
     let n = list.len(now.slots)
-    let to = local_id(b, dest)*row_bits(n)
-    let from = local_id(b, source)*row_bits(n)
-    for k in 0u64 .. n {
-        if !contains_slot(o, to, k) { continue }
-        for s in 0u64 .. n {
-            if !contains_slot(o, from, s) { continue }
-            let width = row_bits(n)
+    if carried && list.is_empty(now.anchors) {
+        return
+    }
+    let width = row_bits(n)
+    let to = local_id(b, dest) * width
+    let from = local_id(b, source) * width
+    let mut targets = slot_cursor()
+    while let Some(k) = next_slot(o, to, n, mut targets) {
+        let mut sources = slot_cursor()
+        while let Some(s) = next_slot(o, from, n, mut sources) {
             if !carried {
+                if list.is_empty(now.anchors) {
+                    now.anchors = zeros(slot_words(n, n))
+                }
                 insert_slot(mut now.anchors, k * width, s)
             }
             if width == 8 {
@@ -920,6 +1001,21 @@ fn unused_frame(raw: Bytes, b: LocalBody, bi: u64) -> Option[u64] {
     frame_slot(raw, b.addresses[int.widen(inst.operands.refs[0].id)])
 }
 
+fn anchored_local(now: Flow, owned: Bytes) -> bool {
+    if list.is_empty(now.anchors) {
+        return false
+    }
+    let n = list.len(now.slots)
+    let base = (n - 1) * row_bits(n)
+    let mut scan = slot_cursor()
+    while let Some(k) = next_slot(now.anchors, base, n - 1, mut scan) {
+        if owned[k] != 0 {
+            return true
+        }
+    }
+    false
+}
+
 fn terminate_flow(raw: Bytes, m: Module, modes: List[PointerMode], sig: SignatureRow, p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], mut work: Worklist, f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
     let term = view b.blocks[bi].term
@@ -975,10 +1071,12 @@ fn terminate_flow(raw: Bytes, m: Module, modes: List[PointerMode], sig: Signatur
             send_last(mut work, target, mut now.rows, take next, mut d)?
         } else if term.opcode == 3 {
             let pos = local_id(b, r)*row_bits(n)
-            for k in 0u64 .. n-1 {
-                if contains_slot(o, pos, k) {
-                    return Error(invalid_block(f, bi, "v\(r.id): returns a pointer into local slot s\(k)"))
-                }
+            let mut scan = slot_cursor()
+            if let Some(k) = next_slot(o, pos, n - 1, mut scan) {
+                return Error(invalid_block(
+                    f,
+                    bi, "v\(r.id): returns a pointer into local slot s\(k)",
+                ))
             }
         }
     }
@@ -999,25 +1097,25 @@ fn terminate_flow(raw: Bytes, m: Module, modes: List[PointerMode], sig: Signatur
                 "result does not derive from the parameter's borrowed input",
             ))
         }
-        if let Returns(values: returns, dest: dest) = view sig.outcome {
+        if let Returns(values: returns, ..) = view sig.outcome {
             for i in 0u64 .. list.len(returns) {
                 if returns[i].mode == 1 { owner_use(p, modes, mut now, term.row.refs[i].id, true, f, bi)? }
             }
-            for k in 0u64 .. n-1 {
-                if dg.local_owned[k] != 0 && contains_slot(now.anchors, (n-1)*row_bits(n), k) { return Error(invalid_block(f, bi, "returns a view anchored on a local slot")) }
-            }
-            if option.is_some(dest) {
-                for q in 0u64 .. list.len(dg.names.tracked) {
-                    if let DropEntryParam(0) = drop_root(dg.names.words, dg.names.tracked[q]) {
-                        if may_drop(dg, now, q) {
-                            return Error(invalid_block(f, bi, "returns a dest view whose anchor may be dropped"))
-                        }
+        }
+        if anchored_local(now, dg.local_owned) {
+            return Error(invalid_block(f, bi, "returns a view anchored on a local slot"))
+        }
+        if option.is_some(sig_dest(sig)) {
+            for q in 0u64 .. list.len(dg.names.tracked) {
+                if let DropEntryParam(0) = drop_root(dg.names.words, dg.names.tracked[q]) {
+                    if may_drop(dg, now, q) {
+                        return Error(invalid_block(
+                            f,
+                            bi,
+                            "returns a dest view whose anchor may be dropped",
+                        ))
                     }
                 }
-            }
-        } else {
-            for k in 0u64 .. n-1 {
-                if dg.local_owned[k] != 0 && contains_slot(now.anchors, (n-1)*row_bits(n), k) { return Error(invalid_block(f, bi, "returns a view anchored on a local slot")) }
             }
         }
         if (now.slots[n-1] & 1) != 0 { return Error(invalid_block(f, bi, "returns a dest view whose anchor may be dropped")) }
@@ -1082,7 +1180,7 @@ fn ordered_flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: SignatureRo
         slots: filled(n, 0),
         derived: filled(list.len(dg.names.tracked), 0),
         active: filled(list.len(dg.borrows), 0),
-        anchors: zeros(anchor_words),
+        anchors: list.new(),
         guards: filled(list.len(dg.flags), 3),
         stale_reads: filled(list.len(dg.read_flag)+dg.loaded.count, 1),
         links: list.new(),
