@@ -252,6 +252,18 @@ static void zero_tail(Word base, Word used, Word cap) {
 extern void *__real_calloc(size_t, size_t) __attribute__((weak));
 static size_t refuse_size;
 
+extern uint8_t __real_hirsel_core_cancel_visible(Word) __attribute__((weak));
+static _Thread_local Stream *cancel_batch;
+static _Thread_local unsigned send_checks;
+
+uint8_t __wrap_hirsel_core_cancel_visible(Word ctx) {
+    if (cancel_batch && cancel_batch->pending && ++send_checks == 2) {
+        cancel_batch = NULL;
+        return 1;
+    }
+    return __real_hirsel_core_cancel_visible(ctx);
+}
+
 static void batch_cycles(Word ctx, Word reader, Stream *tx, Stream *rx) {
     static unsigned char payload[65536 + 127], data[sizeof payload];
     const size_t splits[] = {16380, 0, 16384, 32769, 65536, 65535};
@@ -262,7 +274,12 @@ static void batch_cycles(Word ctx, Word reader, Stream *tx, Stream *rx) {
         Buffer first = {payload, split, 0}, second = {payload + split, sizeof payload - split, 0};
         Buffer empty = {0}, dst = {data, 0, sizeof data};
         if (round == 2) tx->update = 1;
+        if (round == 3 && __real_hirsel_core_cancel_visible) {
+            send_checks = 0;
+            cancel_batch = tx;
+        }
         Outcome r = hirsel_core_host_send_pair(ctx, client_read + 1, &first, &second, 1,3,1,0);
+        assert(!cancel_batch);
         assert(ok(r) == 65536 && r.written == 65536 && tx->pending == 65536 + 4 * 22);
         assert(tx->sent && tx->sent < tx->pending && !tx->update);
         Word wire = tx->outgoing;
