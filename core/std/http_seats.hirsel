@@ -9,21 +9,25 @@ pkg opaque type Seats[C, P] {
     vacant: SlotSet,
     offered: SlotSet,
     sockets: u64,
+    resting: u64,
+    first_phase: u64,
     // Connections that serve and have no source yet.
     unnamed: u64,
     sources: Map[Ip, u64]
 }
 
-pkg type SeatPhase: key = Serving | Offered | Claimed | Retiring | Promoted
+pkg type SeatPhase: key = Serving | Resting | Offered | Claimed | Retiring | Promoted
 
 pkg type Seat[C] {
     ip: Option[Ip],
     phase: SeatPhase,
+    first: bool,
     held: C
 }
 
 pkg type Owner[P] {
     ip: Option[Ip],
+    first: bool,
     held: P
 }
 
@@ -39,7 +43,7 @@ fn connection_share[C](slot: Option[Seat[C]]) -> Share noalloc {
             Some(ip) => From(ip),
             None => Socket,
         },
-        Serving | Offered | Claimed => match seat.ip {
+        Serving | Resting | Offered | Claimed => match seat.ip {
             Some(ip) => From(ip),
             None => Unnamed,
         },
@@ -123,6 +127,8 @@ pkg fn new[C, P](connections: u64, promoted: u64) -> Seats[C, P] {
         vacant: slot_set(connections, true),
         offered: slot_set(connections, false),
         sockets: 0,
+        resting: 0,
+        first_phase: 0,
         unnamed: 0,
         sources: take sources,
     )
@@ -166,6 +172,14 @@ pkg fn sockets[C, P](s: Seats[C, P]) -> u64 noalloc {
     s.sockets
 }
 
+pkg fn resting[C, P](s: Seats[C, P]) -> u64 noalloc {
+    s.resting
+}
+
+pkg fn first_phase[C, P](s: Seats[C, P]) -> u64 noalloc {
+    s.first_phase
+}
+
 /// The sockets that count for a source. `None` asks for connections still without one.
 pkg fn from_source[C, P](s: Seats[C, P], source: Option[Ip]) -> u64 noalloc {
     match source {
@@ -178,20 +192,60 @@ fn occupy[C, P](mut s: Seats[C, P], slot: u64, take seat: Seat[C]) -> bool {
     if option.is_some(s.connections[slot]) {
         return false
     }
+    let is_resting = seat.phase == Resting
+    let is_first = seat.first
     s.connections[slot] = Some(take seat)
     put_slot(mut s.vacant, slot, false)
+    if is_resting {
+        s.resting += 1
+    }
+    if is_first {
+        s.first_phase += 1
+    }
     let after = connection_share(s.connections[slot])
     recount(mut s, Nothing, after)
     true
 }
 
 pkg fn admit[C, P](mut s: Seats[C, P], slot: u64, ip: Option[Ip], take held: C) -> bool {
-    occupy(mut s, slot, Seat(ip, phase: Serving, held: take held))
+    occupy(mut s, slot, Seat(ip, phase: Serving, first: true, held: take held))
+}
+
+pkg fn admit_resting[C, P](mut s: Seats[C, P], slot: u64, ip: Option[Ip], take held: C) -> bool {
+    occupy(mut s, slot, Seat(ip, phase: Resting, first: true, held: take held))
 }
 
 /// Seats the retirement of a connection that has ended.
 pkg fn retire[C, P](mut s: Seats[C, P], slot: u64, ip: Option[Ip], take held: C) -> bool {
-    occupy(mut s, slot, Seat(ip, phase: Retiring, held: take held))
+    occupy(mut s, slot, Seat(ip, phase: Retiring, first: false, held: take held))
+}
+
+pkg fn park[C, P](mut s: Seats[C, P], slot: u64, take held: C) -> Option[C] {
+    let old = if let Some(mut seat) = s.connections[slot] {
+        if seat.phase != Serving {
+            return None
+        }
+        seat.phase = Resting
+        replace(mut seat.held, take held)
+    } else {
+        return None
+    }
+    s.resting += 1
+    Some(take old)
+}
+
+pkg fn resume[C, P](mut s: Seats[C, P], slot: u64, take held: C) -> Option[C] {
+    let old = if let Some(mut seat) = s.connections[slot] {
+        if seat.phase != Resting {
+            return None
+        }
+        seat.phase = Serving
+        replace(mut seat.held, take held)
+    } else {
+        return None
+    }
+    s.resting -= 1
+    Some(take old)
 }
 
 pkg fn end[C, P](mut s: Seats[C, P], slot: u64) -> Option[Seat[C]] {
@@ -201,9 +255,57 @@ pkg fn end[C, P](mut s: Seats[C, P], slot: u64) -> Option[Seat[C]] {
         if seat.phase == Offered {
             put_slot(mut s.offered, slot, false)
         }
+        if seat.phase == Resting {
+            s.resting -= 1
+        }
+        if seat.first {
+            s.first_phase -= 1
+        }
         recount(mut s, connection_share(ended), Nothing)
     }
     take ended
+}
+
+pkg fn end_resting[C, P](mut s: Seats[C, P], slot: u64) -> Option[Seat[C]] {
+    let is_resting = match s.connections[slot] {
+        Some(seat) => seat.phase == Resting,
+        None => false,
+    }
+    if !is_resting {
+        return None
+    }
+    end(mut s, slot)
+}
+
+pkg fn finish_first[C, P](mut s: Seats[C, P], slot: u64) -> bool noalloc {
+    if let Some(mut seat) = s.connections[slot] {
+        match seat.phase {
+            Serving | Resting | Offered | Claimed => {
+                if !seat.first {
+                    return false
+                }
+                seat.first = false
+            },
+            Retiring | Promoted => return false,
+        }
+    } else {
+        return false
+    }
+    s.first_phase -= 1
+    true
+}
+
+pkg fn finish_owner_first[C, P](mut s: Seats[C, P], slot: u64) -> bool noalloc {
+    if let Some(mut owner) = s.promoted[slot] {
+        if !owner.first {
+            return false
+        }
+        owner.first = false
+    } else {
+        return false
+    }
+    s.first_phase -= 1
+    true
 }
 
 pkg fn name[C, P](mut s: Seats[C, P], slot: u64, ip: Ip) -> bool {
@@ -253,20 +355,31 @@ pkg fn next_offered[C, P](s: Seats[C, P], from: u64) -> Option[u64] noalloc {
 }
 
 /// Moves a connection's socket to a promoted owner in the vacant slot `to`.
-pkg fn promote[C, P](mut s: Seats[C, P], slot: u64, to: u64, take held: P) -> bool {
+pkg fn promote[C, P](
+    mut s: Seats[C, P],
+    slot: u64,
+    to: u64,
+    keep_first: bool,
+    take held: P,
+) -> bool {
     if option.is_some(s.promoted[to]) {
         return false
     }
-    let ip = if let Some(mut seat) = s.connections[slot] {
+    let (ip, was_first) = if let Some(mut seat) = s.connections[slot] {
         if seat.phase != Serving {
             return false
         }
+        let had_first = replace(mut seat.first, false)
         seat.phase = Promoted
-        seat.ip
+        (seat.ip, had_first)
     } else {
         return false
     }
-    s.promoted[to] = Some(Owner(ip, held: take held))
+    let owner_first = was_first && keep_first
+    if was_first && !keep_first {
+        s.first_phase -= 1
+    }
+    s.promoted[to] = Some(Owner(ip, first: owner_first, held: take held))
     if ip == None {
         s.unnamed -= 1
     }
@@ -278,14 +391,19 @@ pkg fn retire_owner[C, P](mut s: Seats[C, P], slot: u64, take held: P) -> bool {
     if option.is_some(s.promoted[slot]) {
         return false
     }
-    s.promoted[slot] = Some(Owner(ip: None, held: take held))
+    s.promoted[slot] = Some(Owner(ip: None, first: false, held: take held))
     s.sockets += 1
     true
 }
 
 pkg fn end_owner[C, P](mut s: Seats[C, P], slot: u64) -> Option[Owner[P]] {
     let ended = replace(mut s.promoted[slot], None)
-    recount(mut s, owner_share(ended), Nothing)
+    if let Some(owner) = ended {
+        if owner.first {
+            s.first_phase -= 1
+        }
+        recount(mut s, owner_share(ended), Nothing)
+    }
     take ended
 }
 
