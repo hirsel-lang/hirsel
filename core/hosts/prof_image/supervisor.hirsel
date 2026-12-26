@@ -1,10 +1,8 @@
 pub type Command =
     Rings(RingsQuery)
     | Capture(CaptureCommand)
-    | Query(QueryCommand)
-    | Diff(DiffCommand)
-    | Annotate(AnnotateCommand)
-    | Export(ExportCommand)
+    | Query(QuerySpec)
+    | Auxiliary(AuxiliaryCommand)
     | Symbolize(SymbolizeCommand)
     | Snapshot(SnapshotCommand)
 
@@ -12,26 +10,34 @@ pub type RingsQuery {
     args: List[String]
 }
 
-pub type QueryCommand {
+pub type QuerySpec {
+    sub: String,
+    input: Bytes,
+    output: Bytes,
+    format: QueryFormat,
+    limit: u64,
+    by_inclusive: bool,
+    by_instance: bool,
+    event: Option[String],
+    filter: String,
+    depth: u32,
+    min_delta_x100: u64,
+    target: Option[String],
+    code: bool,
+    debug: Option[String],
+    units: Option[String],
+    base_units: Option[String],
+    head_units: Option[String],
+}
+
+pub type QueryFormat: key = TextReport | JsonReport | JsonEnvelope
+
+pub type AuxiliaryCommand {
     op: String,
     input: Bytes,
     output: Bytes,
     args: List[String],
     json: bool
-}
-
-pub type DiffCommand {
-    base: QueryCommand,
-    head: Bytes
-}
-
-pub type AnnotateCommand {
-    query: QueryCommand,
-    debug: Option[Bytes]
-}
-
-pub type ExportCommand {
-    query: QueryCommand
 }
 
 pub type SymbolizeCommand {
@@ -680,16 +686,257 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
     Ok(Capture(take r))
 }
 
+fn parse_pct_x100(raw: String) -> Option[u64] noalloc {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    let mut whole: u64 = 0
+    let mut frac: u64 = 0
+    let mut frac_digits: u64 = 0
+    let mut seen_dot = false
+    let mut seen_digit = false
+    for i in 0u64 .. n {
+        let c = b[i]
+        if c == 46 {
+            if seen_dot {
+                return None
+            }
+            seen_dot = true
+        } else if std.int.is_ascii_digit(c) {
+            seen_digit = true
+            let d: u64 = int.widen(c - 48)
+            if !seen_dot {
+                let Some(next) = int.checked_mul(whole, 10) else {
+                    return None
+                }
+                let Some(sum) = int.checked_add(next, d) else {
+                    return None
+                }
+                whole = sum
+            } else if frac_digits == 0 {
+                frac = d * 10
+                frac_digits = 1
+            } else if frac_digits == 1 {
+                frac += d
+                frac_digits = 2
+            } else if frac_digits == 2 {
+                if d >= 5 {
+                    frac += 1
+                }
+                frac_digits = 3
+            }
+        } else {
+            return None
+        }
+    }
+    if !seen_digit {
+        return None
+    }
+    let Some(scaled) = int.checked_mul(whole, 100) else {
+        return None
+    }
+    int.checked_add(scaled, frac)
+}
+
+pub fn parse_query_spec(
+    sub: String,
+    input: String,
+    args: List[String],
+    direct: bool,
+) -> Result[QuerySpec, String] {
+    let report = sub == "summary" || sub == "causes"
+    let related = sub == "callers" || sub == "callees"
+    let diff = sub == "diff"
+    let target_required = related || diff || sub == "annotate"
+    let supports_text = report || diff || sub == "costs" || sub == "stages"
+    if !supports_text
+        && !target_required
+        && sub != "top"
+        && sub != "tail"
+        && sub != "schema"
+        && sub != "peak-mem"
+        && sub != "units"
+        && sub != "losses"
+        && sub != "remarks" {
+        return Error("unknown query subcommand")
+    }
+    let mut q = QuerySpec(
+        sub: clone(sub),
+        input: clone(string.as_bytes(input)),
+        output: [],
+        format: JsonReport,
+        limit: 20,
+        by_inclusive: false,
+        by_instance: false,
+        event: None,
+        filter: "*",
+        depth: 5,
+        min_delta_x100: 100,
+        target: None,
+        code: false,
+        debug: None,
+        units: None,
+        base_units: None,
+        head_units: None,
+    )
+    let mut saw_json = false
+    let mut saw_text = false
+    let mut i = 0u64
+    while i < list.len(args) {
+        let w = view args[i]
+        i += 1
+        if w == "--json" {
+            saw_json = true
+            continue
+        }
+        if w == "--text" {
+            saw_text = true
+            continue
+        }
+        if w == "--code" && sub == "annotate" {
+            q.code = true
+            continue
+        }
+        if w == "--" || !string.starts_with(w, "-") {
+            if !target_required || option.is_some(q.target) || (w == "--" && i == list.len(args)) {
+                return Error("unexpected argument to \(sub)")
+            }
+            if w == "--" {
+                q.target = Some(clone(args[i]))
+                i += 1
+            } else {
+                q.target = Some(clone(w))
+            }
+            continue
+        }
+        let allowed = match w {
+            "-o" | "--out" => !direct,
+            "--limit" => sub != "schema",
+            "--by" | "--group" => sub == "top" || diff,
+            "--event" => sub == "top",
+            "--filter" => sub == "top" || sub == "costs",
+            "--depth" => related,
+            "--min-delta-pct" | "--work-units-base" | "--work-units-head" => diff,
+            "--work-units" => report,
+            "--debug" => sub == "annotate",
+            _ => false,
+        }
+        if !allowed {
+            return Error("\(w) is not applicable to \(sub)")
+        }
+        if i >= list.len(args) || string.starts_with(args[i], "--") || args[i] == "-o" {
+            return Error("missing value for \(w)")
+        }
+        let value = view args[i]
+        i += 1
+        match w {
+            "-o" | "--out" => {
+                if string.is_empty(value) || !list.is_empty(q.output) {
+                    return Error("expected one output path")
+                }
+                q.output = clone(string.as_bytes(value))
+            },
+            "--limit" => {
+                q.limit = int.parse_uint(value, 10) ?=> |_| "invalid --limit value"
+                if q.limit == 0 {
+                    return Error("--limit must be positive")
+                }
+            },
+            "--by" => {
+                if value != "self" && value != "inclusive" {
+                    return Error("invalid --by value, expected self or inclusive")
+                }
+                q.by_inclusive = value == "inclusive"
+            },
+            "--group" => {
+                if value != "instance" && value != "def_path" {
+                    return Error("invalid --group value, expected def_path or instance")
+                }
+                q.by_instance = value == "instance"
+            },
+            "--event" => {
+                q.event = Some(clone(value))
+            },
+            "--filter" => {
+                q.filter = clone(value)
+            },
+            "--depth" => {
+                let depth = int.parse_uint(value, 10) ?=> |_| "invalid --depth value"
+                if depth > 4294967295 {
+                    return Error("invalid --depth value")
+                }
+                q.depth = int.truncate(depth)
+            },
+            "--min-delta-pct" => {
+                let Some(v) = parse_pct_x100(value) else {
+                    return Error("invalid --min-delta-pct value")
+                }
+                q.min_delta_x100 = v
+            },
+            "--debug" => {
+                if string.is_empty(value) || option.is_some(q.debug) {
+                    return Error("expected one debug file")
+                }
+                q.debug = Some(clone(value))
+            },
+            _ => {
+                let _ = prof_query.parse_work(value)?
+                if w == "--work-units" && option.is_none(q.units) {
+                    q.units = Some(clone(value))
+                } else if w == "--work-units-base" && option.is_none(q.base_units) {
+                    q.base_units = Some(clone(value))
+                } else if w == "--work-units-head" && option.is_none(q.head_units) {
+                    q.head_units = Some(clone(value))
+                } else {
+                    return Error("duplicate \(w)")
+                }
+            },
+        }
+    }
+    if saw_text && saw_json {
+        return Error("--text conflicts with --json")
+    }
+    if saw_text && !supports_text {
+        return Error("--text is not applicable to \(sub)")
+    }
+    if option.is_some(q.debug) && !q.code {
+        return Error("--debug requires --code")
+    }
+    if target_required && option.is_none(q.target) {
+        if diff {
+            return Error("diff requires head.hprof")
+        }
+        return Error("\(sub) requires target")
+    }
+    if saw_text || (!direct && !saw_json && supports_text && !diff) {
+        q.format = TextReport
+    } else if !direct && saw_json {
+        q.format = JsonEnvelope
+    }
+    Ok(take q)
+}
+
 fn offline(words: List[String]) -> Result[Command, String] {
     let op = view words[0]
-    let mut q = QueryCommand(
+    if op != "symbolize"
+        && op != "snapshot"
+        && op != "export"
+        && op != "memory"
+        && op != "timeline"
+        && op != "view" {
+        return Ok(Query(
+            parse_query_spec(op, words[1], list.slice(words, 2, list.len(words)), false)?,
+        ))
+    }
+    let mut q = AuxiliaryCommand(
         op: clone(op),
         input: clone(string.as_bytes(words[1])),
         output: [],
         args: [],
         json: false,
     )
-    let mut second: Option[Bytes] = None
     let mut i = 2u64
     if op == "symbolize" {
         if list.len(words) != 3 || string.is_empty(words[1]) || string.is_empty(words[2]) {
@@ -699,13 +946,6 @@ fn offline(words: List[String]) -> Result[Command, String] {
             trace: clone(q.input),
             image: clone(string.as_bytes(words[2])),
         )))
-    }
-    if op == "diff" {
-        if i >= list.len(words) {
-            return Error("diff needs two profiles")
-        }
-        second = Some(clone(string.as_bytes(words[i])))
-        i += 1
     }
     while i < list.len(words) {
         let w = view words[i]
@@ -718,12 +958,6 @@ fn offline(words: List[String]) -> Result[Command, String] {
             }
             q.output = clone(string.as_bytes(words[i]))
             i += 1
-        } else if op == "annotate" && w == "--debug" {
-            if i == list.len(words) || string.is_empty(words[i]) || option.is_some(second) {
-                return Error("expected one debug file")
-            }
-            second = Some(clone(string.as_bytes(words[i])))
-            i += 1
         } else {
             list.push(mut q.args, clone(w))
         }
@@ -732,16 +966,13 @@ fn offline(words: List[String]) -> Result[Command, String] {
         return Error("missing profile output path")
     }
     match op {
-        "diff" => Ok(Diff(DiffCommand(base: take q, head: option.unwrap(take second)))),
-        "annotate" => Ok(Annotate(AnnotateCommand(query: take q, debug: take second))),
-        "export" => Ok(Export(ExportCommand(query: take q))),
         "snapshot" => {
             if !list.is_empty(q.args) {
                 return Error("unexpected snapshot argument")
             }
             Ok(Snapshot(SnapshotCommand(input: clone(q.input), json: q.json)))
         },
-        _ => Ok(Query(take q)),
+        _ => Ok(Auxiliary(take q)),
     }
 }
 
@@ -840,16 +1071,19 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
     list.put_word_le(mut b, PLAN_LAYOUT)
     let Capture(r) = command else {
         let (first, second, output): (Bytes, Bytes, Bytes) = match command {
-            Query(q) => (clone(q.input), [], clone(q.output)),
-            Diff(x) => (clone(x.base.input), clone(x.head), clone(x.base.output)),
-            Annotate(
-                x,
-            ) => (
-                clone(x.query.input),
-                option.unwrap_or(clone(x.debug), []),
-                clone(x.query.output),
-            ),
-            Export(x) => (clone(x.query.input), [], clone(x.query.output)),
+            Query(q) => {
+                let second = if q.sub == "diff" {
+                    view q.target
+                } else {
+                    view q.debug
+                }
+                let path = match second {
+                    Some(s) => clone(string.as_bytes(s)),
+                    None => [],
+                }
+                (clone(q.input), take path, clone(q.output))
+            },
+            Auxiliary(q) => (clone(q.input), [], clone(q.output)),
             Snapshot(x) => (clone(x.input), [], []),
             Symbolize(x) => (clone(x.trace), clone(x.image), []),
             _ => return Error("invalid profiler command"),
