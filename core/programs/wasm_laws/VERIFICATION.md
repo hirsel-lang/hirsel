@@ -77,6 +77,17 @@ exports the following inner Wasm signatures. The Hirsel headers wrap each result
 - `loan_area(n)`, which in mode 0 returns the address of a static 4,096-byte area, and traps
   when `n` is larger.
 
+The owned guest in `named.wat` exports its memory as `heap`. Its initializer `seed` calls the
+host to increment the initial byte from 1 to 2. Adding that value to the first byte of
+`ABC` gives `C` on the first call and `D` on the second. The explicit `reserve` function
+places the loans at 64 while the prefix shorthand `n_loan_area` returns 32. The guest checks
+each offset and length before writing the result and two noncanonical NaNs.
+
+The initializer in `trapping.wat` always traps. Four attempts must fit the budget for one
+page and one instance handle because each failed initialization releases both. Rebuild either
+fixture with WABT 1.0.36 using `wat2wasm NAME.wat -o NAME.wasm` and update its SHA-256 in
+`hirsel.hdata`.
+
 `box.wasm` declares an initial memory of 2 pages and no maximum, and one table of 4 elements.
 At instantiation they are charged 131,072 + 32 = 131,104 bytes (FFI-13 Bytes).
 
