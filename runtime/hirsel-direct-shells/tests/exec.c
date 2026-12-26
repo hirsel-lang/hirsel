@@ -452,6 +452,8 @@ static uint8_t terminals(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t sessions(Word ctx, Word cfg, Word out);
+
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(!prctl(PR_GET_DUMPABLE));
@@ -491,6 +493,11 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(terminal(ctx,80,24).outcome.error == 1);
     cancelled_entry(ctx,0,14);
     no_children();
+    return sessions(ctx,cfg,out);
+}
+
+static uint8_t sessions(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
     Process p = launch(ctx,14,"echo",7);
     Word proc = ok(p.outcome);
     assert(resize(ctx,proc,80,24).error == (4 | (Word)ENOTTY << 32));
@@ -557,6 +564,9 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(send_bytes(ctx,p.input,&data,&data).error == 5);
     hirsel_core_socket_drop(ctx,p.input);
     hirsel_core_media_drop(ctx,proc);
+    // A checked-out session still needs a fresh grant check. A refusal must
+    // retire its private stream without affecting the next pair of launches.
+    assert(launch(ctx,14,"denied",7).outcome.error == 1);
     p = launch(ctx,14,"echo",3);
     Process other = launch(ctx,14,"echo",3);
     proc = ok(p.outcome);
@@ -897,6 +907,19 @@ int main(void) {
         assert(!encoded_binding[32] && !memcmp(encoded_binding+33,forms[i].header,embed_header-1));
         assert(!hirsel_core_os_run(input,0,embedded));
         no_children();
+        pid_t standalone = fork();
+        assert(standalone >= 0);
+        if (!standalone) {
+            input[5] |= 1UL << 58;
+            assert(signal(SIGPIPE,SIG_IGN) != SIG_ERR && signal(SIGINT,SIG_IGN) != SIG_ERR);
+            assert(!hirsel_core_os_run(input,0,sessions));
+            no_children();
+            assert(kill(descendant,0) == -1 && errno == ESRCH);
+            assert(n == fd_count());
+            _exit(0);
+        }
+        int status;
+        assert(waitpid(standalone,&status,0) == standalone && WIFEXITED(status) && !WEXITSTATUS(status));
 #ifdef __x86_64__
         refuse_call(input,SYS_memfd_create,ENOSYS,staged);
         refuse_call(input,SYS_memfd_create,EACCES,staged);

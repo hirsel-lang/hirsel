@@ -584,11 +584,11 @@ descriptor state of its own:
 
 1. It places its standard descriptors on 0, 1 and 2. Every descriptor the setup still
    needs that sits on 0, 1 or 2 is first moved above 2: each standard source, the cwd, and
-   the error channel. Placing a descriptor on an occupied number would close that number's
+   the verified image. Placing a descriptor on an occupied number would close that number's
    occupant.
 2. It enters the resolved cwd by its descriptor.
-3. It closes every descriptor except 0, 1, 2, the verified image and the error channel. Both
-   stay close-on-exec and open until `execveat` runs the image from its descriptor.
+3. It closes every descriptor except 0, 1, 2 and the verified image. The image
+   stays close-on-exec and open until `execveat` runs it from its descriptor.
 4. It creates a new session before unblocking signals, discards any terminal
    interrupt, quit or suspend signal pending from that group, and restores the default dispositions and
    an empty mask. It sets no-new-privileges. It arms the
@@ -605,11 +605,11 @@ The child checks its parent and the peer on descriptor 3, marks that descriptor
 close-on-exec, acquires the terminal, then executes the checked image with the same PID.
 A setup error retains direct-child custody through reap.
 
-A failure at any step writes the step and `errno` to the error channel, and the child exits.
-The parent reaps that child before it delivers `Other(errno)`. When the channel closes with
-no report, the child is returned as a `Proc`. That close shows only that no setup step
-reported a failure. It does not show that the image reached its own code. `wait` reports how
-the child actually ended.
+On Linux the supervisor waits in `clone` until the child executes the image or exits.
+A failed setup step writes its number and `errno` to a shared error word and exits.
+The parent reaps that child before it delivers `Other(errno)`. A clear word returns
+a `Proc`. It shows only that no setup step reported a failure. The child may have
+ended before the image reached its own code. `wait` reports how the child actually ended.
 
 For each `Piped` stream the result holds the run's end, a `WriteHalf` for stdin and a
 `ReadHalf` for stdout and stderr, and `None` for each `Discard`. These are the halves of

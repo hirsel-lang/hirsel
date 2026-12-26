@@ -49,8 +49,12 @@ digits, least significant first.
 Linux uses clone with CLONE_PIDFD and SIGCHLD, which container filters
 that refuse clone3 still allow. The helper probes confined opens,
 credentials, close_range, no-new-privileges and pidfd waits before READY.
-It runs as a subreaper, checks procfs for adopted children and sets
-PDEATHSIG on the direct child before checking its parent again.
+It blocks signals and resets their dispositions before READY. It runs as a
+subreaper, checks procfs for adopted children on SIGCHLD and release, and sets
+PDEATHSIG on the direct child before checking its parent again. For a launch,
+CLONE_VM and CLONE_VFORK suspend the single supervisor thread until exec or
+exit. The child has a private descriptor table and writes setup failures
+into shared scratch. The supervisor reaps a failed launch before replying.
 Darwin uses posix_spawn, a setsid and SETEXEC child for a PTY,
 and kqueue SIGCHLD notifications with waitid. The embedder supplies
 POSIX_SPAWN_CLOEXEC_DEFAULT. Darwin custody covers the process group.

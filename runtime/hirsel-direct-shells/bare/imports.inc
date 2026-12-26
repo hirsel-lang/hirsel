@@ -72,7 +72,8 @@ extern fn hirsel_core_grow_small_bytes(ctx: u64, buf: u64, capacity: u64, charge
 struct ExecLoader {
     version: u64, prepare: fn(u64, u64, u64, u64) -> u64, finish: fn(u64)
 }
-struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64, nofile: u64 }
+extern fn hirsel_core_host_exec_ready() -> u64 noalloc
+struct ExecPlan { channel: u32, reusable: bool, cwd: u64, body: u64, length: u64, token: u64, nofile: u64 }
 
 // A secret record is one designation: the common header, its policy, then this
 // view. The record that admitted the bytes continues with their backing, the
@@ -92,7 +93,8 @@ struct SecretBacking {
 // A native Proc retains a partially received exit frame across withdrawals.
 struct ExecResource {
     next: u64, key: u64, kind: u64, port: u64, target: u64, cached: u64,
-    id: u64, have: u64, wait_error: u64, loader: u64, token: u64, frame: Inline[u64,4], host: u64
+    id: u64, have: u64, wait_error: u64, loader: u64, token: u64, frame: Inline[u64,4], host: u64,
+    pool: u64
 }
 extern fn hirsel_core_provide_exec(ctx: u64, n: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_call_secret(ctx: u64, id: u64, i: u64, site: u64) -> Outcome noalloc

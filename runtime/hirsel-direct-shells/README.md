@@ -1902,21 +1902,31 @@ padding or terminators.
   order. Bit 3 alone asks for a terminal, with the columns in bits 8 to 23 and
   the rows in bits 24 to 39. The loader must
   verify the grant, argument form, environment, image file and cwd beneath
-  the chosen root. Nonzero refuses the call and leaves ownership with the
-  loader. All ones is `Denied`: the policy or the caller's data refuses it.
-  Any other value is the errno that the runtime returns as `Other(errno)`. Zero transfers a fresh connected Unix stream to the runtime.
-* The first five plan words are the stream fd, borrowed cwd fd, body pointer,
-  byte length and loader token. The runtime sets the sixth before `prepare`: the soft
+  the chosen root on every launch. On refusal the loader releases its temporary
+  resources and the runtime closes and reaps any session it supplied.
+  All ones is `Denied` when the policy or the caller's data refuses the call.
+  Any other nonzero value is the errno that the runtime returns as `Other(errno)`.
+  Zero gives the runtime exclusive use of a connected Unix stream.
+* The first plan word holds the 32-bit stream fd and a byte for `reusable` at
+  offset 4. The next four words hold the borrowed cwd fd, body pointer,
+  byte length and loader token. The runtime sets the sixth before `prepare` to the soft
   open-file limit that the helper and its children start with, plus one, or zero to inherit it. Both descriptors must be above 2. The
   body is the [helper](../hirsel-exec-helper/README.md) spawn tail starting
   with the length-prefixed 88-byte pin, then image, argv and envp. The runtime
-  checks READY and supplies the request id and stream fields. Only byte
+  checks READY once per connection and supplies a new request id and stream fields. Only byte
   zero carries rights, one cwd on send and one fd per set mask bit in
   ascending order on success.
+* A standalone Linux process (mask bit 58) sets the plan's `reusable` flag and
+  may supply an idle stream and token. The loader clears the flag for a helper
+  named by path. Hosts embedding a run and Darwin launches always use fresh sessions.
 * The runtime calls `finish(plan)` after the handshake, including failure, to
-  release the body and cwd. Only the wait token survives. After closing
-  the private stream, the runtime calls `finish` with that token and five zero
-  words to reap the helper. Each Proc owns its own session.
+  release the body and cwd. Each live Proc owns its session exclusively. Once
+  the exit is observed and the release is fully sent, the run may retain the
+  stream and wait token in one of 16 idle slots. The helper processes the
+  release and scans for adopted children before handling the next launch.
+  A short send, an unobserved exit or a full pool closes the session. Run
+  teardown closes all idle streams. Each close is followed by `finish` with
+  just the token to reap the helper.
 
 Bit 54 of the grant mask marks a program that was assembled from a recipe. The address and
 length of its image record follow the 64-byte entry. Before the check above, the run calls
@@ -1927,7 +1937,7 @@ record that is missing or malformed. The
 checks its own images and leaves bit 54 clear, so each line appears once. No recipe is linked for
 macOS, where that call accepts no image.
 
-Each spawn starts its own helper from an embedded image. Linux writes the image
+When starting a helper from an embedded image, Linux writes the image
 to a sealed memory file and executes that descriptor. If the system refuses to
 create or execute it with ENOSYS, EACCES or EPERM, the loader writes a 0500 file
 with a random name in `$TMPDIR`, or `/tmp` unless that is an absolute path.
