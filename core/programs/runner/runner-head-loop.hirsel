@@ -1759,6 +1759,17 @@ fn turn_origin(
     batch_work: Option[SessionWork],
     call: CrossCall,
 ) -> Origin {
+    let mut cached_queue: Option[(u64, Option[Arc[store.QueueOwner]])] = None
+    turn_origin_cached(ports, row_id, batch_work, call, mut cached_queue)
+}
+
+fn turn_origin_cached(
+    ports: HeadPorts,
+    row_id: u64,
+    batch_work: Option[SessionWork],
+    call: CrossCall,
+    mut cached_queue: Option[(u64, Option[Arc[store.QueueOwner]])],
+) -> Origin {
     let CrossCall(position, recovered, ordered, ..) = call
     match ordered {
         Some(
@@ -1768,9 +1779,20 @@ fn turn_origin(
             refusal,
             route: {
                 let meta = CrossQueueDeliveryMeta(row_id, send_id, queue_id, position)
-                let owner = match cross_queue(ports, meta) {
-                    Some(held) => Some(keep_queue_owner(held)),
-                    None => None,
+                let reuse = match view cached_queue {
+                    Some((prior_id, _)) => prior_id == queue_id,
+                    None => false,
+                }
+                if !reuse {
+                    let found = match cross_queue(ports, meta) {
+                        Some(held) => Some(arc.share(held)),
+                        None => None,
+                    }
+                    cached_queue = Some((queue_id, take found))
+                }
+                let owner = match view cached_queue {
+                    Some((_, Some(held))) => Some(keep_queue_owner(held)),
+                    _ => None,
                 }
                 CrossQueueRoute(take meta, take owner)
             },
@@ -1933,6 +1955,8 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
     clock: Clock,
     timeline: bool,
     mut last_stream: Option[(StreamId, Bytes)],
+    mut run_owner: u64,
+    mut session_queue: Option[store.QueueOwner],
 ) -> Result[bool, store.Error] waits {
     let mut origin = take accepted
     let hold = writes_delayed(state)
@@ -1980,12 +2004,19 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
         }
         return Ok(true)
     }
-    let owner = owner_number(mut hd, dest.identity, mut dest.seed)
-    if !latest.read(dest.live).active {
-        if prof.enabled() {
-            request_dropped(prof.value(arrival))
+    let owner = if run_owner != 0u64 {
+        run_owner
+    } else {
+        let had_seed = option.is_some(dest.seed)
+        let minted = owner_number(mut hd, dest.identity, mut dest.seed)
+        if had_seed && option.is_none(dest.seed) && !latest.read(dest.live).active {
+            if prof.enabled() {
+                request_dropped(prof.value(arrival))
+            }
+            return Ok(true)
         }
-        return Ok(true)
+        run_owner = minted
+        minted
     }
     if cached.number != owner {
         note_port(mut hd.ports, owner, dest.to, dest.live)
@@ -2042,7 +2073,15 @@ fn consume_turn_call[G: send, H: shareable + inert + send](
             arg: view arg,
             activation: call.activation,
         )
-        execute_local_in_turn(mut hd, mut queued, take input, owner, entry, mut cached.now_ns)?
+        execute_local_in_turn(
+            mut hd,
+            mut queued,
+            take input,
+            owner,
+            entry,
+            mut cached.now_ns,
+            mut session_queue,
+        )?
     }
     Ok(true)
 }
@@ -2080,12 +2119,17 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
         let key = turn_key(turn.payload, i)
         let entry = writer_binding(hd.r, key, run.ordinal, mut state.bindings)
         let mut last_stream: Option[(StreamId, Bytes)] = None
+        let mut run_owner = 0u64
+        let mut run_queue: Option[(u64, Option[Arc[store.QueueOwner]])] = None
+        let mut session_queue: Option[store.QueueOwner] = None
         while turn.next < run.end && turn.next < until && !hd.cut {
             let at = turn.next
             let call = turn.payload.calls[at].call
             let arg = turn_argument(turn.payload, i, at)
             if !store.turn_batch_active(hd.db) {
                 cached.queue = None
+                cached.now_ns = None
+                session_queue = None
                 if at + 1u64 < until
                     && turn_batchable(call)
                     && turn_batchable(turn.payload.calls[at + 1u64].call)
@@ -2093,8 +2137,13 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
                     let _ = store.begin_turn_batch(mut hd.db)?
                 }
             }
-            cached.now_ns = None
-            let mut origin = turn_origin(hd.ports, run.row_id, turn.destinations[i].work, call)
+            let mut origin = turn_origin_cached(
+                hd.ports,
+                run.row_id,
+                turn.destinations[i].work,
+                call,
+                mut run_queue,
+            )
             let mut arrival = prof.word(NO_REQUEST)
             if prof.enabled() {
                 arrival = turn_profile_start(call, mut state.arrived, mut origin, mut hd.db)
@@ -2115,6 +2164,8 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
                 turn.clock,
                 timeline,
                 mut last_stream,
+                mut run_owner,
+                mut session_queue,
             )
             if prof.enabled() {
                 end_head_run(arrival, ran)
@@ -2243,6 +2294,7 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
                     activation,
                     ..,
                 ) = take req
+                let mut no_session_queue: Option[store.QueueOwner] = None
                 execute_local_in_turn(
                     mut head,
                     mut queued_batch,
@@ -2260,6 +2312,7 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
                     owner,
                     entry,
                     mut cached_owner.now_ns,
+                    mut no_session_queue,
                 )?
                 return Ok(true)
             }

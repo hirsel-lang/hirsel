@@ -47,6 +47,7 @@ type FrontRow {
     granted: CreditAmount,
     spent: CreditAmount,
     credit: u64,
+    shared_credit_left: u64,
     backlog: Deque[(u8, Bytes)],
     uncovered: u64,
     unit_held: u64,
@@ -711,11 +712,6 @@ fn front_needs_credit(row: Box[FrontRow]) -> bool noalloc {
         && (map.len(row.hashes.partial) != 0u64 || row.stated && deque.len(row.backlog) != 0u64)
 }
 
-type FrontPieceRead =
-    MoreBytes(Option[FrontSharedKey])
-    | PausedBytes(Option[FrontSharedKey])
-    | DrainBytes(Option[(std.websocket.Event, CreditAmount)])
-
 fn front_row_bytes(
     mut group: EdgeTransportLoop,
     mut site: PlaceFrontLoop,
@@ -723,67 +719,34 @@ fn front_row_bytes(
     data: Bytes,
     source: FrontPieceSource,
 ) -> bool waits {
-    let clock = group.clock
-    let mut spare = site.table.scratch_left
-    let mut cursor = 0u64
-    let mut sampled: Option[u64] = None
-    let read = {
-        let deadlines = view site.table.deadlines
-        map.update(
-            mut site.table.rows,
-            session,
-            scoped fn(mut row: Box[FrontRow]) -> FrontPieceRead {
-                let Some(raw_i) = row.timer else {
-                    return DrainBytes(None)
-                }
-                if row_state(row) != Live {
-                    return DrainBytes(None)
-                }
-                let now = host.mono_ns(clock)
-                sampled = Some(now)
-                if now >= deadlines[int.widen(raw_i)].0 {
-                    return DrainBytes(None)
-                }
-                let (take event, remaining) = front_row_next(mut row, data, mut cursor, mut spare)
-                if let Need = event {
-                    if std.websocket.incomplete(row.decoder) {
-                        if front_needs_credit(row) {
-                            row.paused_piece = Some(box.new((source, list.new(), 0u64)))
-                            return PausedBytes(front_row_shared_key(row))
-                        }
-                        return MoreBytes(front_row_shared_key(row))
-                    }
-                }
-                DrainBytes(Some((take event, remaining)))
-            },
-        )
+    let Some(take held) = map.remove(mut site.table.rows, session) else {
+        return true
     }
-    site.table.scratch_left = spare
-    let first = match take read {
-        None => return true,
-        Some(PausedBytes(key)) => return front_pause_read(mut group, key, source),
-        Some(MoreBytes(key)) => return front_next_piece(mut group, mut site, session, key, source),
-        Some(DrainBytes(take ready)) => take ready,
+    let mut row = take held
+    if let SharedPiece = source {
+        row.shared_credit_left = int.saturating_sub(row.shared_credit_left, list.len(data))
     }
-    let mut row = option.unwrap(map.remove(mut site.table.rows, session))
     let id = row.connection
-    let kept = front_row_decode(
-        mut group,
-        mut site,
-        session,
-        mut row,
-        data,
-        mut cursor,
-        sampled,
-        take first,
-    )
+    let mut cursor = 0u64
+    let kept = front_row_decode(mut group, mut site, session, mut row, data, mut cursor, None, None)
     let key = front_row_shared_key(row)
     let pause = kept == Some(true) && front_needs_credit(row)
+    let mut refill_shared = false
     if pause {
         // Keep only the unread suffix of this loan. Resume it before renewing socket credit.
         row
             .paused_piece = Some(box
             .new((source, clone(list.slice(data, cursor, list.len(data))), 0u64)))
+        if let SharedPiece = source {
+            row.shared_credit_left = 0u64
+        }
+    } else if kept == Some(true) {
+        if let SharedPiece = source {
+            if row.shared_credit_left < std.wsock.RECEIVE_LOAN_BYTES / 2u64 {
+                row.shared_credit_left = std.wsock.RECEIVE_LOAN_BYTES
+                refill_shared = true
+            }
+        }
     }
     map.insert(mut site.table.rows, session, take row)
     match kept {
@@ -792,7 +755,15 @@ fn front_row_bytes(
         Some(true) => if pause {
             front_pause_read(mut group, key, source)
         } else {
-            front_next_piece(mut group, mut site, session, key, source)
+            match source {
+                SharedPiece => if refill_shared {
+                    front_next_piece(mut group, mut site, session, key, source)
+                } else {
+                    true
+                },
+                RelayedPiece
+                    | LocalPiece => front_next_piece(mut group, mut site, session, key, source),
+            }
         },
     }
 }
@@ -907,6 +878,7 @@ fn front_close_flushed(
     }
     if let ViaLink(mut site) = dest {
         let mut row = option.unwrap(map.remove(mut site.table.rows, session))
+        row.shared_credit_left = std.wsock.RECEIVE_LOAN_BYTES
         front_start_close_wait(mut group, mut site, session, mut row)
         map.insert(mut site.table.rows, session, take row)
     }
@@ -1148,6 +1120,7 @@ fn front_framed(
             granted: NO_CREDIT,
             spent: NO_CREDIT,
             credit: 0u64,
+            shared_credit_left: 0u64,
             backlog: deque.new(),
             uncovered: 0u64,
             unit_held: 0u64,
@@ -1286,6 +1259,9 @@ fn front_row_credit(
             if front_needs_credit(row) {
                 row.paused_piece = Some(box.new((source, take data, cursor)))
             } else {
+                if let SharedPiece = source {
+                    row.shared_credit_left = std.wsock.RECEIVE_LOAN_BYTES
+                }
                 resume = Some(source)
             }
         }
@@ -1520,11 +1496,21 @@ fn front_gate_unit(
     if generation != group.limits.generation {
         return true
     }
-    if let Error(healthy) = front_hold_unit(mut group, mut site, session, data) {
-        return healthy
+    let (id, close_ms, dismissed) = match front_hold_unit(mut group, mut site, session, data) {
+        Ok(found) => found,
+        Error(healthy) => return healthy,
     }
     if deque.len(site.flow.staged) == 0u64 && dep <= site.watermark {
-        return front_write_unit(mut group, mut site, session, release, take data)
+        return front_write_unit_to(
+            mut group,
+            mut site,
+            session,
+            id,
+            close_ms,
+            dismissed,
+            release,
+            take data,
+        )
     }
     deque.push_back(mut site.flow.staged, StagedUnit(session, dep, release, take data))
     front_stage_note(mut site, session)

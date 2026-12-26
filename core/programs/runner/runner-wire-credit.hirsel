@@ -558,28 +558,22 @@ fn reply_slots_max(reply_bounds: List[u64]) -> u64 {
     maximum
 }
 
-fn credit_price_slot(mut book: PlaceCredit, epoch: u64, slot_index: u32) -> u64 {
-    let (
-        maximum,
-        refund,
-    ) = option
-        .unwrap(seat_change(
-        mut book.peers,
-        epoch,
-        scoped fn(mut peer: CreditPeer) -> (u64, u64) {
-            let index: u64 = int.widen(slot_index)
-            let maximum = if index < list.len(peer.reply_bounds) {
-                peer.reply_bounds[index]
-            } else {
-                REFUSAL_ROW_BYTES
-            }
-            let refund = peer.maximum - maximum
-            peer.backing -= refund
-            (maximum, refund)
-        },
-    ))
+fn credit_price_slot_at(mut book: PlaceCredit, i: u64, slot_index: u32) -> u64 noalloc {
+    let index: u64 = int.widen(slot_index)
+    let maximum = if index < list.len(book.peers.rows[i].1.reply_bounds) {
+        book.peers.rows[i].1.reply_bounds[index]
+    } else {
+        REFUSAL_ROW_BYTES
+    }
+    let refund = book.peers.rows[i].1.maximum - maximum
+    book.peers.rows[i].1.backing -= refund
     book.backing -= refund
     maximum
+}
+
+fn credit_price_slot(mut book: PlaceCredit, epoch: u64, slot_index: u32) -> u64 {
+    let i = option.unwrap(seat_position(book.peers, epoch))
+    credit_price_slot_at(mut book, i, slot_index)
 }
 
 fn window_demand(want: WindowWant) -> CreditAmount noalloc {
@@ -745,42 +739,41 @@ fn credit_waiting(peer: CreditPeer, floor: CreditAmount) -> bool {
         || (head != 0u64 && (unused.calls == 0u64 || unused.byte_count < head))
 }
 
+fn credit_wait_status_at(book: PlaceCredit, i: u64) -> (bool, bool, Option[u64], bool) {
+    let peer = view book.peers.rows[i].1
+    (
+        credit_waiting(peer, credit_floor_of(book, peer)),
+        credit_head_need(peer.window) != NO_CREDIT,
+        peer.wait_since,
+        peer.waits_for_head,
+    )
+}
+
 fn credit_wait_status(book: PlaceCredit, epoch: u64) -> (bool, bool, Option[u64], bool) {
-    match seat_value(book.peers, epoch) {
-        Some(
-            peer,
-        ) => (
-            credit_waiting(peer, credit_floor_of(book, peer)),
-            credit_head_need(peer.window) != NO_CREDIT,
-            peer.wait_since,
-            peer.waits_for_head,
-        ),
+    match seat_position(book.peers, epoch) {
+        Some(i) => credit_wait_status_at(book, i),
         None => (false, false, None, false),
     }
 }
 
-fn credit_mark_waiting(mut book: PlaceCredit, epoch: u64) {
-    let (waiting, needs_head, marked, was_head) = credit_wait_status(book, epoch)
+fn credit_mark_waiting_at(mut book: PlaceCredit, i: u64, epoch: u64) {
+    let (waiting, needs_head, marked, was_head) = credit_wait_status_at(book, i)
     if let Some(_) = marked {
         if waiting && needs_head == was_head {
             return
         }
-        credit_unmark(mut book, epoch)
+        book.peers.rows[i].1.wait_since = None
+        book.peers.rows[i].1.waits_for_head = false
+        book.waiters -= 1u64
     }
     if waiting {
         book.next_wait += 1u64
         let stamp = book.next_wait
-        let _ = seat_change(
-            mut book.peers,
-            epoch,
-            scoped fn(mut changed: CreditPeer) {
-                changed.wait_since = Some(stamp)
-                changed.waits_for_head = needs_head
-                if needs_head {
-                    changed.fifo_age = stamp
-                }
-            },
-        )
+        book.peers.rows[i].1.wait_since = Some(stamp)
+        book.peers.rows[i].1.waits_for_head = needs_head
+        if needs_head {
+            book.peers.rows[i].1.fifo_age = stamp
+        }
         book.waiters += 1u64
         if needs_head {
             deque.push_back(mut book.head_waiting, (stamp, epoch))
@@ -788,6 +781,12 @@ fn credit_mark_waiting(mut book: PlaceCredit, epoch: u64) {
             deque.push_back(mut book.plain_waiting, (stamp, epoch))
         }
         credit_compact_waiting(mut book)
+    }
+}
+
+fn credit_mark_waiting(mut book: PlaceCredit, epoch: u64) {
+    if let Some(i) = seat_position(book.peers, epoch) {
+        credit_mark_waiting_at(mut book, i, epoch)
     }
 }
 
@@ -959,12 +958,17 @@ fn credit_finished(mut book: PlaceCredit, epoch: u64, amount: CreditAmount, maxi
     credit_return(mut book.peers.rows[i].1.window, amount)
     credit_subtract(mut book.held, mut book.callers, book.peers.rows[i].1.caller, amount)
     if book.peers.rows[i].1.live {
-        credit_mark_waiting(mut book, epoch)
+        credit_mark_waiting_at(mut book, i, epoch)
+        if option.is_some(book.worker) {
+            return_lease_at(mut book, i, epoch)
+        }
     } else if credit_outstanding(book.peers.rows[i].1.window) == NO_CREDIT {
         let _ = seat_remove(mut book.peers, epoch)
-    }
-    if option.is_some(book.worker) {
-        return_lease(mut book, epoch)
+        if option.is_some(book.worker) {
+            queue_lease_left(mut book.requests, epoch)
+        }
+    } else if option.is_some(book.worker) {
+        return_lease_at(mut book, i, epoch)
     }
 }
 
@@ -1120,16 +1124,10 @@ fn credit_floor_admit(mut book: PlaceCredit) {
     }
 }
 
-fn credit_floor_touch(mut book: PlaceCredit, epoch: u64) {
+fn credit_floor_touch_at(mut book: PlaceCredit, i: u64, epoch: u64) {
     book.next_wait += 1u64
     let stamp = book.next_wait
-    let _ = seat_change(
-        mut book.peers,
-        epoch,
-        scoped fn(mut peer: CreditPeer) {
-            peer.floor_touched = stamp
-        },
-    )
+    book.peers.rows[i].1.floor_touched = stamp
     let same_holder = match deque.back(book.floor_idle) {
         Some(last) => last.2 == epoch,
         None => false,
@@ -1152,6 +1150,12 @@ fn credit_floor_touch(mut book: PlaceCredit, epoch: u64) {
     }
 }
 
+fn credit_floor_touch(mut book: PlaceCredit, epoch: u64) {
+    if let Some(i) = seat_position(book.peers, epoch) {
+        credit_floor_touch_at(mut book, i, epoch)
+    }
+}
+
 fn credit_floor_current(book: PlaceCredit, stamp: u64, epoch: u64) -> bool noalloc {
     match seat_value(book.peers, epoch) {
         Some(peer) => peer.floor && peer.floor_touched == stamp,
@@ -1159,29 +1163,19 @@ fn credit_floor_current(book: PlaceCredit, stamp: u64, epoch: u64) -> bool noall
     }
 }
 
-fn credit_floor_arrived(mut book: PlaceCredit, epoch: u64, now: u64) {
+fn credit_floor_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, now: u64) {
     if book.floor_cap == 0u64 {
         return
     }
     book.floor_now = order.max(book.floor_now, now)
-    let Some(
-        (holds, queued),
-    ) = seat_change(
-        mut book.peers,
-        epoch,
-        scoped fn(mut peer: CreditPeer) -> (bool, bool) {
-            let queued = peer.floor_queued
-            if !peer.floor {
-                peer.floor_queued = true
-            }
-            (peer.floor, queued)
-        },
-    ) else {
-        return
+    let queued = book.peers.rows[i].1.floor_queued
+    let holds = book.peers.rows[i].1.floor
+    if !holds {
+        book.peers.rows[i].1.floor_queued = true
     }
     if holds {
-        credit_floor_touch(mut book, epoch)
-        credit_mark_waiting(mut book, epoch)
+        credit_floor_touch_at(mut book, i, epoch)
+        credit_mark_waiting_at(mut book, i, epoch)
         book.floor_raise = true
     } else if !queued {
         book.floor_waiting += 1u64
@@ -1198,6 +1192,15 @@ fn credit_floor_arrived(mut book: PlaceCredit, epoch: u64, now: u64) {
         credit_floor_admit(mut book)
     }
     credit_floor_sweep(mut book)
+}
+
+fn credit_floor_arrived(mut book: PlaceCredit, epoch: u64, now: u64) {
+    if book.floor_cap == 0u64 {
+        return
+    }
+    if let Some(i) = seat_position(book.peers, epoch) {
+        credit_floor_arrived_at(mut book, i, epoch, now)
+    }
 }
 
 fn credit_floor_waits(book: PlaceCredit, epoch: u64) -> bool noalloc {
@@ -1335,11 +1338,11 @@ fn credit_window_update(
             queue_lease_want(mut book.requests, epoch, next_leased)
         }
         if unused != NO_CREDIT {
-            return_lease(mut book, epoch)
+            return_lease_at(mut book, i, epoch)
         }
     }
     if demand == next {
-        credit_mark_waiting(mut book, epoch)
+        credit_mark_waiting_at(mut book, i, epoch)
     } else if credit_change_demand(mut book, epoch, demand, next) {
         return DividedWindow
     }
@@ -1353,10 +1356,7 @@ fn credit_available(book: PlaceCredit, epoch: u64) -> CreditAmount noalloc {
     }
 }
 
-fn credit_arrived(mut book: PlaceCredit, epoch: u64, amount: CreditAmount) -> bool {
-    let Some(i) = seat_position(book.peers, epoch) else {
-        return false
-    }
+fn credit_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, amount: CreditAmount) -> bool {
     if !book.peers.rows[i].1.live || !credit_spend(mut book.peers.rows[i].1.window, amount) {
         return false
     }
@@ -1368,6 +1368,13 @@ fn credit_arrived(mut book: PlaceCredit, epoch: u64, amount: CreditAmount) -> bo
         queue_lease_want(mut book.requests, epoch, next_want)
     }
     true
+}
+
+fn credit_arrived(mut book: PlaceCredit, epoch: u64, amount: CreditAmount) -> bool {
+    let Some(i) = seat_position(book.peers, epoch) else {
+        return false
+    }
+    credit_arrived_at(mut book, i, epoch, amount)
 }
 
 type CreditRestore: shareable + key + send {
@@ -2325,11 +2332,7 @@ fn queue_lease_left(mut requests: Deque[LeaseCommand], epoch: u64) {
     }
 }
 
-fn return_lease(mut book: PlaceCredit, epoch: u64) {
-    let Some(i) = seat_position(book.peers, epoch) else {
-        queue_lease_left(mut book.requests, epoch)
-        return
-    }
+fn return_lease_at(mut book: PlaceCredit, i: u64, epoch: u64) {
     let peer = view book.peers.rows[i].1
     let current = option.unwrap(peer.lease)
     let target = if peer.live {
@@ -2342,6 +2345,14 @@ fn return_lease(mut book: PlaceCredit, epoch: u64) {
         book.peers.rows[i].1.lease = Some(credit_left(current, release))
         queue_lease_return(mut book.requests, epoch, release)
     }
+}
+
+fn return_lease(mut book: PlaceCredit, epoch: u64) {
+    let Some(i) = seat_position(book.peers, epoch) else {
+        queue_lease_left(mut book.requests, epoch)
+        return
+    }
+    return_lease_at(mut book, i, epoch)
 }
 
 fn install_lease(mut book: PlaceCredit, grant: LeaseGrant) -> bool {
@@ -2377,7 +2388,7 @@ fn install_lease(mut book: PlaceCredit, grant: LeaseGrant) -> bool {
             }
         }
     }
-    return_lease(mut book, grant.epoch)
-    credit_mark_waiting(mut book, grant.epoch)
+    return_lease_at(mut book, i, grant.epoch)
+    credit_mark_waiting_at(mut book, i, grant.epoch)
     true
 }
