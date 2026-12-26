@@ -5548,7 +5548,7 @@ arrives as `HIRSEL_PLACES=<fd>:1`, where 1 is the harness's only namespace gener
 installation without the pinned helper refuses such a test. `hirsel dev` starts a harness the
 first time an image needs one. Each start of the program gets a new stream to it, so the
 session's Places outlive a restart. A request's configuration is the program's `Places`
-parameter at its position. The harness accepts only `Packed` Places. It registers each Place
+parameter at its position. Each parameter accepts only `Packed` by default. The harness registers each Place
 and never starts it, so a call or link to one answers `Unavailable`. Its `Reach.base` is the
 Place's Front route alone.
 
@@ -5563,8 +5563,14 @@ Each `Places` parameter pins its code in the harness by default: `publish` answe
 `Denied("the Places configuration pins its code")`, and `upgrade` answers `Denied`. A named
 `TestRun` can open specific parameters with `open_places: Some(["apps"])`. Those accept
 `publish` for a tree that holds `hirsel.lock` and requests no grants. The harness names the
-template by the tree's hash and does not compile it. A test with a `Cred`
-parameter whose grant source is `sealed:<name>` can supply its fixture JSON file in its
+template by the tree's hash and does not compile it.
+
+Room selection is independent of publication. In a named `TestRun`,
+`process_places: Some(["agents"])` makes `agents` accept only `Process`. Other `Places`
+parameters still accept only `Packed`. The catalog refuses a new birth in the wrong room
+with `Denied`.
+
+A test with a `Cred` parameter whose grant source is `sealed:<name>` can supply its fixture JSON file in its
 named `TestRun` with `sealed_creds: Some([("credential",
 "fixtures/cred.json")])`; the test runner delivers each fixture over `HIRSEL_SECRET_RIGHTS`
 as `ENTRY_CRED` without opening a socket or baking the bytes into the test binary.

@@ -532,11 +532,12 @@ Use `ReplaceAll(List[Grant])` to replace every grant,
 Both compare complete typed entries before interpreting the grants.
 A test with a `places.Seed` parameter may choose its child's application key and seed body
 with `TestRun.place_seed: Option[PlaceSeed]`. Both fields are `Bytes` and default to empty
-when the test omits `place_seed`, and `places.seed_place` then fails the test. A test with
-one or more `places.Places` parameters may
-let named parameters accept `publish` in the test harness with
-`TestRun.open_places: Option[List[String]]`; an omitted parameter pins its code, and
-naming an unknown parameter is refused. See [the places service](launch.md#launcher-services).
+when the test omits `place_seed`, and `places.seed_place` then fails the test.
+For each `places.Places` parameter, the harness pins the code and selects the `Packed` room
+by default. `TestRun.open_places: Option[List[String]]` lets the named parameters accept
+`publish`. Independently, `TestRun.process_places: Option[List[String]]` selects the `Process`
+room for the named parameters. Each list must name distinct `places.Places` parameters of the
+test. See [the places service](launch.md#launcher-services).
 `TestRun.group: Option[String]` puts the test in a named group. An ordinary run leaves it out
 ([Test groups](cli-tools.md#test-groups)).
 A test with a `sealed:` source supplies a fixture for each bound `Cred` or `Secret`
