@@ -83,13 +83,14 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 | 04 | u64 id to join after an exit or wait failure | none |
 | 81 / 82 | READY identity string / refusal reason string | none |
 | 83 | u64 id, u8 stdio mask | parent ends in mask order |
-| 84 / 86 / 87 | u64 id, u64 errno for spawn / wait / signal or join (zero on control success) | none |
+| 84 / 86 / 87 | u64 id, u64 errno for spawn / wait / signal (zero on signal success) | none |
 | 85 | u64 id, u8 signalled, u8 code or signal number | none |
+| 88 | u64 id, u64 peak resident bytes from the leader's wait4, zero if unavailable | none |
 
 Stream words are three booleans. Terminal mode 2 uses u16 columns and
 rows and returns one master in bit zero.
 
-The READY identity is `0.1.0-e063e2773168f889`. The [Exec test](../hirsel-native-tests/exec.hirsel)
+The READY identity is `0.2.0-cd8ff04e955a6929`. The [Exec test](../hirsel-native-tests/exec.hirsel)
 passes these 22 bytes to the [client](tests/client.hirsel) for comparison
 with the helper's first frame. Change the protocol identity, helper and
 [supervisor](../tests/fullstack/supervise.hirsel) together, with the
@@ -100,4 +101,4 @@ The session reserves 8 MiB per incoming frame including its prefix and
 4096 outstanding children fit in the registry. Exhaustion replies ENOMEM.
 Exit reports retain the process group leader with WNOWAIT until release.
 Release, JOIN and EOF kill the group and reap the leader. JOIN replies
-with tag 87 after cleanup. An unknown or premature JOIN ends the session.
+with tag 88 after cleanup. An unknown or premature JOIN ends the session.

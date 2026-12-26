@@ -723,9 +723,21 @@ pub type Termination = Exited(u8) | Signalled(u8)
 pub type Signal = SigInt | SigTerm | SigKill
 
 pub fn wait(mut p: Proc, until: Until) -> Result[Termination, ExecError] waits
+pub fn release(take p: Proc) -> u64 waits
 pub fn signal(mut p: Proc, s: Signal) -> Result[(), ExecError] waits
 pub fn resize(mut p: Proc, size: TermSize) -> Result[(), ExecError] waits
 ```
+
+`std.process.wait_with_usage(take p, until)` waits and releases the group. It returns
+`Result[std.process.ChildUsage, ExecError]`. Success carries `termination: Termination`
+and `peak_rss_bytes: u64`. A timeout or error also releases the group. To keep the
+group for retries or signals, use `wait` and finish with `exec.release(take p)`.
+
+`release` performs the same cleanup as dropping the Proc. After a successful wait
+it returns the peak resident size reported by the host for that child at reap
+(`wait4`'s `ru_maxrss`, converted from KiB on Linux and already in bytes on macOS).
+This is the host's high-water mark, not a sum across the group. Served children and
+hosts without a measurement return zero.
 
 `std.process.wait(mut p, until)` uses this wait, and `std.process.kill(mut p)`
 requests `SigKill` through this signal operation. Both borrow the owning handle.

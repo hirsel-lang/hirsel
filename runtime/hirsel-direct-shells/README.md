@@ -1966,7 +1966,9 @@ Success returns the Proc in `value`. A failure leaves the three pipe words
 unchanged. Every handle is owned: use `hirsel_core_exec_wait` and
 `hirsel_core_exec_signal`, drop the Proc with `hirsel_core_media_drop`, and use the pipe
 exports of [Exec](#served-exec-and-places-prefixes). The wait value is the
-exit status, or 256 plus the signal number.
+exit status, or 256 plus the signal number. Wait kinds 0 and 1 retain the
+leader. Kind 2 consumes the Proc and releases the group. Its value after a
+successful wait is the peak resident size in bytes, or zero when unavailable.
 
 | `error` | Cause |
 |---|---|

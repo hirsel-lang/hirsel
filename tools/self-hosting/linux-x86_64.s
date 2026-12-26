@@ -1463,26 +1463,41 @@
 
 .section .text.exec_drop,"ax"
     keep rbx
+    sub rsp, 144
     mov rbx, rdi
     mov edi, edi
     neg rdi
     mov esi, 9
     mov eax, 62
     syscall
-    mov rdi, rbx
+    mov edi, ebx
     xor esi, esi
     xor edx, edx
-    xor r10d, r10d
+    mov r10, rsp
 .Ldrop_wait:
     mov eax, 61
     syscall
     cmp rax, -4
     je .Ldrop_wait
+    xor r8d, r8d
+    cmp rax, rdi
+    jne .Ldrop_close
+    mov rax, [rsp+32]
+    mov ecx, 54
+    shr rax, cl
+    test rax, rax
+    jne .Ldrop_close
+    mov r8, [rsp+32]
+    mov ecx, 10
+    shl r8, cl
+.Ldrop_close:
+    add rsp, 144
     mov rdi, rbx
     mov ecx, 32
     shr rdi, cl
     mov eax, 3
     syscall
+    mov rax, r8
     finish rbx
 
 .macro pipe_start
