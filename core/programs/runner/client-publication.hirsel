@@ -6,7 +6,8 @@ type Sub {
     validate: Validator,
     row_checks: List[runner.RowCheck],
     value: Option[Bytes],
-    rows: Map[(u16, Bytes), runner.Row],
+    rows: List[runner.Row],
+    head: u64,
     changed_at: u64,
 }
 
@@ -127,65 +128,584 @@ fn validate_reply(
     Ok(true)
 }
 
+type IndexedRow {
+    row: runner.Row,
+    index: u64,
+}
+
+type RowOrder = StrictAsc | StrictDesc | Unsorted
+
+fn empty_row() -> runner.Row noalloc {
+    runner.Row(slot: 0u16, key: list.new(), value: None)
+}
+
+fn row_order(a: runner.Row, b: runner.Row) -> Order noalloc {
+    if a.slot == b.slot {
+        list.compare_bytes(a.key, b.key)
+    } else if a.slot < b.slot {
+        Less
+    } else {
+        Greater
+    }
+}
+
+fn find_row_from(
+    rows: List[runner.Row],
+    start: u64,
+    slot: u16,
+    key: Bytes,
+) -> Result[u64, u64] noalloc {
+    let mut lo = start
+    let mut hi = list.len(rows)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let row = view rows[mid]
+        let cmp = if row.slot == slot {
+            list.compare_bytes(row.key, key)
+        } else if row.slot < slot {
+            Less
+        } else {
+            Greater
+        }
+        match cmp {
+            Less => {
+                lo = mid + 1u64
+            },
+            Greater => {
+                hi = mid
+            },
+            Equal => return Ok(mid),
+        }
+    }
+    Error(lo)
+}
+
+fn compact_rows(mut rows: List[runner.Row], mut head: u64) {
+    let n = list.len(rows)
+    if head == 0u64 {
+        return
+    }
+    if head >= n {
+        rows = list.new()
+        head = 0u64
+        return
+    }
+    if head * 2u64 < n {
+        return
+    }
+    let live = n - head
+    let mut dst = 0u64
+    let mut src = head
+    while src < n {
+        list.swap(mut rows, dst, src)
+        dst += 1u64
+        src += 1u64
+    }
+    list.truncate(mut rows, live)
+    head = 0u64
+    if list.capacity(rows) > order.max(live * 4u64, 16u64) {
+        let mut shrunk: List[runner.Row] = list.with_capacity(live)
+        for i in 0u64 .. live {
+            list.push(mut shrunk, list.set(mut rows, i, empty_row()))
+        }
+        rows = take shrunk
+    }
+}
+
+fn clone_live_rows(rows: List[runner.Row], head: u64) -> List[runner.Row] {
+    if head == 0u64 {
+        return clone(rows)
+    }
+    let n = list.len(rows)
+    if head >= n {
+        return list.new()
+    }
+    let mut out: List[runner.Row] = list.with_capacity(n - head)
+    for i in head .. n {
+        list.push(mut out, clone(rows[i]))
+    }
+    take out
+}
+
+fn take_live_rows(mut rows: List[runner.Row], mut head: u64) -> List[runner.Row] {
+    let offset = replace(mut head, 0u64)
+    if offset == 0u64 {
+        return replace(mut rows, list.new())
+    }
+    let n = list.len(rows)
+    if offset >= n {
+        rows = list.new()
+        return list.new()
+    }
+    let live = n - offset
+    let mut dst = 0u64
+    let mut src = offset
+    while src < n {
+        list.swap(mut rows, dst, src)
+        dst += 1u64
+        src += 1u64
+    }
+    list.truncate(mut rows, live)
+    replace(mut rows, list.new())
+}
+
+fn rows_order(rows: List[runner.Row], drop_tombstones: bool) -> RowOrder noalloc {
+    let n = list.len(rows)
+    if n == 0u64 {
+        return StrictAsc
+    }
+    if drop_tombstones && rows[0u64].value == None {
+        return Unsorted
+    }
+    if n == 1u64 {
+        return StrictAsc
+    }
+    if drop_tombstones && rows[1u64].value == None {
+        return Unsorted
+    }
+    match row_order(rows[0u64], rows[1u64]) {
+        Less => {
+            let mut i = 2u64
+            while i < n {
+                let cur = view rows[i]
+                if drop_tombstones && cur.value == None {
+                    return Unsorted
+                }
+                if row_order(rows[i - 1u64], cur) != Less {
+                    return Unsorted
+                }
+                i += 1u64
+            }
+            StrictAsc
+        },
+        Greater => {
+            let mut i = 2u64
+            while i < n {
+                let cur = view rows[i]
+                if drop_tombstones && cur.value == None {
+                    return Unsorted
+                }
+                if row_order(rows[i - 1u64], cur) != Greater {
+                    return Unsorted
+                }
+                i += 1u64
+            }
+            StrictDesc
+        },
+        Equal => Unsorted,
+    }
+}
+
+fn sort_incoming(take incoming: List[runner.Row], drop_tombstones: bool) -> List[runner.Row] {
+    let n = list.len(incoming)
+    let mut indexed: List[IndexedRow] = list.with_capacity(n)
+    let mut idx = 0u64
+    for take row in take incoming {
+        list.push(mut indexed, IndexedRow(row: take row, index: idx))
+        idx += 1u64
+    }
+    std.list.sort(
+        mut indexed,
+        fn(a: IndexedRow, b: IndexedRow) -> Order {
+            let c = row_order(a.row, b.row)
+            if c == Equal {
+                if a.index < b.index {
+                    Less
+                } else if a.index > b.index {
+                    Greater
+                } else {
+                    Equal
+                }
+            } else {
+                c
+            }
+        },
+    )
+    let mut out: List[runner.Row] = list.with_capacity(n)
+    let mut pending: Option[runner.Row] = None
+    for take item in take indexed {
+        let IndexedRow(row: take row, ..) = take item
+        if let Some(take prev) = replace(mut pending, None) {
+            if (prev.slot != row.slot || prev.key != row.key)
+                && (!drop_tombstones || prev.value != None) {
+                list.push(mut out, take prev)
+            }
+        }
+        pending = Some(take row)
+    }
+    if let Some(take last) = take pending {
+        if !drop_tombstones || last.value != None {
+            list.push(mut out, take last)
+        }
+    }
+    take out
+}
+
+fn apply_one_row(mut current: List[runner.Row], mut head: u64, take row: runner.Row) {
+    match find_row_from(current, head, row.slot, row.key) {
+        Ok(idx) => {
+            if row.value != None {
+                let _ = list.set(mut current, idx, take row)
+            } else if idx == head {
+                let _ = list.set(mut current, head, empty_row())
+                head += 1u64
+                compact_rows(mut current, mut head)
+            } else if idx + 1u64 == list.len(current) {
+                let _ = list.pop(mut current)
+                compact_rows(mut current, mut head)
+            } else {
+                let _ = std.list.remove(mut current, idx)
+                compact_rows(mut current, mut head)
+            }
+        },
+        Error(idx) => {
+            if row.value != None {
+                if idx == list.len(current) {
+                    compact_rows(mut current, mut head)
+                    list.push(mut current, take row)
+                } else if idx == head && head > 0u64 {
+                    head -= 1u64
+                    let _ = list.set(mut current, head, take row)
+                } else {
+                    std.list.insert(mut current, idx, take row)
+                }
+            }
+        },
+    }
+}
+
+fn merge_sorted_rows(
+    mut current: List[runner.Row],
+    mut head: u64,
+    take incoming: List[runner.Row],
+) {
+    let mut delta = take incoming
+    let total = list.len(current)
+    let n = total - head
+    let m = list.len(delta)
+    if n == m {
+        let mut same = true
+        let mut k = 0u64
+        while k < n {
+            if delta[k].value == None
+                || current[head + k].slot != delta[k].slot
+                || current[head + k].key != delta[k].key {
+                same = false
+                break
+            }
+            k += 1u64
+        }
+        if same {
+            current = take delta
+            head = 0u64
+            return
+        }
+    }
+    let mut out: List[runner.Row] = list.with_capacity(order.max(n, m))
+    let mut i = head
+    let mut j = 0u64
+    while i < total && j < m {
+        match row_order(current[i], delta[j]) {
+            Less => {
+                list.push(mut out, list.set(mut current, i, empty_row()))
+                i += 1u64
+            },
+            Greater => {
+                if delta[j].value != None {
+                    list.push(mut out, list.set(mut delta, j, empty_row()))
+                }
+                j += 1u64
+            },
+            Equal => {
+                if delta[j].value != None {
+                    list.push(mut out, list.set(mut delta, j, empty_row()))
+                }
+                i += 1u64
+                j += 1u64
+            },
+        }
+    }
+    while i < total {
+        list.push(mut out, list.set(mut current, i, empty_row()))
+        i += 1u64
+    }
+    while j < m {
+        if delta[j].value != None {
+            list.push(mut out, list.set(mut delta, j, empty_row()))
+        }
+        j += 1u64
+    }
+    current = take out
+    head = 0u64
+}
+
+fn apply_sorted_rows(
+    mut current: List[runner.Row],
+    mut head: u64,
+    take incoming: List[runner.Row],
+) {
+    let mut delta = take incoming
+    let m = list.len(delta)
+    let mut j = 0u64
+    while j < m && delta[j].value == None && head < list.len(current) {
+        match row_order(delta[j], current[head]) {
+            Less => {
+                j += 1u64
+            },
+            Equal => {
+                let _ = list.set(mut current, head, empty_row())
+                head += 1u64
+                j += 1u64
+            },
+            Greater => break,
+        }
+    }
+    if j == m {
+        compact_rows(mut current, mut head)
+        return
+    }
+    if head >= list.len(current) {
+        current = list.new()
+        head = 0u64
+        while j < m {
+            if delta[j].value != None {
+                list.push(mut current, list.set(mut delta, j, empty_row()))
+            }
+            j += 1u64
+        }
+        return
+    }
+    if row_order(delta[j], current[list.len(current) - 1u64]) == Greater {
+        compact_rows(mut current, mut head)
+        while j < m {
+            if delta[j].value != None {
+                list.push(mut current, list.set(mut delta, j, empty_row()))
+            }
+            j += 1u64
+        }
+        return
+    }
+    let rem = m - j
+    if rem == 1u64 {
+        apply_one_row(mut current, mut head, list.set(mut delta, j, empty_row()))
+        return
+    }
+    if rem * 8u64 < list.len(current) - head {
+        let mut lo = head
+        while j < m {
+            if delta[j].value != None {
+                if let Ok(idx) = find_row_from(current, lo, delta[j].slot, delta[j].key) {
+                    let _ = list.set(mut current, idx, list.set(mut delta, j, empty_row()))
+                    lo = idx + 1u64
+                    j += 1u64
+                    continue
+                }
+            }
+            break
+        }
+        if j == m {
+            compact_rows(mut current, mut head)
+            return
+        }
+        if row_order(delta[j], current[list.len(current) - 1u64]) == Greater {
+            compact_rows(mut current, mut head)
+            while j < m {
+                if delta[j].value != None {
+                    list.push(mut current, list.set(mut delta, j, empty_row()))
+                }
+                j += 1u64
+            }
+            return
+        }
+        if j + 1u64 == m {
+            apply_one_row(mut current, mut head, list.set(mut delta, j, empty_row()))
+            return
+        }
+    }
+    let rest = if j == 0u64 {
+        take delta
+    } else {
+        let mut tail: List[runner.Row] = list.with_capacity(m - j)
+        while j < m {
+            list.push(mut tail, list.set(mut delta, j, empty_row()))
+            j += 1u64
+        }
+        take tail
+    }
+    merge_sorted_rows(mut current, mut head, take rest)
+}
+
+fn apply_unsorted_rows(
+    mut current: List[runner.Row],
+    mut head: u64,
+    take incoming: List[runner.Row],
+) {
+    let mut delta = take incoming
+    let m = list.len(delta)
+    let mut k = 0u64
+    while k < m {
+        if delta[k].value != None {
+            if let Ok(idx) = find_row_from(current, head, delta[k].slot, delta[k].key) {
+                let _ = list.set(mut current, idx, list.set(mut delta, k, empty_row()))
+                k += 1u64
+                continue
+            }
+        }
+        break
+    }
+    if k == m {
+        return
+    }
+    if k + 1u64 == m {
+        apply_one_row(mut current, mut head, list.set(mut delta, k, empty_row()))
+        return
+    }
+    let rest = if k == 0u64 {
+        take delta
+    } else {
+        let mut tail: List[runner.Row] = list.with_capacity(m - k)
+        while k < m {
+            list.push(mut tail, list.set(mut delta, k, empty_row()))
+            k += 1u64
+        }
+        take tail
+    }
+    let sorted = sort_incoming(take rest, false)
+    let sorted_len = list.len(sorted)
+    if sorted_len == 0u64 {
+        return
+    }
+    if sorted_len == 1u64 {
+        let mut one = take sorted
+        if let Some(take row) = list.pop(mut one) {
+            apply_one_row(mut current, mut head, take row)
+        }
+        return
+    }
+    apply_sorted_rows(mut current, mut head, take sorted)
+}
+
+fn apply_rows(mut current: List[runner.Row], mut head: u64, take incoming: List[runner.Row]) {
+    let incoming_len = list.len(incoming)
+    if incoming_len == 0u64 {
+        return
+    }
+    if head >= list.len(current) {
+        head = 0u64
+        match rows_order(incoming, true) {
+            StrictAsc => {
+                current = take incoming
+            },
+            StrictDesc => {
+                let mut rev = take incoming
+                std.list.reverse(mut rev)
+                current = take rev
+            },
+            Unsorted => {
+                current = sort_incoming(take incoming, true)
+            },
+        }
+        return
+    }
+    if incoming_len == 1u64 {
+        let mut one = take incoming
+        if let Some(take row) = list.pop(mut one) {
+            apply_one_row(mut current, mut head, take row)
+        }
+        return
+    }
+    match rows_order(incoming, false) {
+        StrictAsc => {
+            apply_sorted_rows(mut current, mut head, take incoming)
+        },
+        StrictDesc => {
+            let mut rev = take incoming
+            std.list.reverse(mut rev)
+            apply_sorted_rows(mut current, mut head, take rev)
+        },
+        Unsorted => {
+            apply_unsorted_rows(mut current, mut head, take incoming)
+        },
+    }
+}
+
 fn apply(mut images: PublicationState, version: u64, take groups: List[runner.Group]) {
     for take group in take groups {
         let Some(sub) = map.get(images.handles, runner.group_sub(group)) else {
             continue
         }
-        let Some(take held) = map.remove(mut images.subs, sub) else {
-            continue
+        if let Delta(_, None, rows, _, _) = view group {
+            if list.len(rows) == 0u64 {
+                continue
+            }
         }
-        let mut s = take held
-        let rows = match take group {
-            Complete(_, take value, take rows, _) => {
-                s.value = Some(take value)
-                s.rows = map.new()
-                s.changed_at = version
-                take rows
-            },
-            Delta(_, take value, take rows, _, _) => {
-                if let Some(take raw_value) = take value {
-                    s.value = Some(take raw_value)
+        let mut pending = Some(take group)
+        let _ = map.update(
+            mut images.subs,
+            sub,
+            scoped fn(mut s: Sub) -> () {
+                let Some(take g) = replace(mut pending, None) else {
+                    return
+                }
+                let rows = match take g {
+                    Complete(_, take value, take rows, _) => {
+                        s.value = Some(take value)
+                        s.rows = list.new()
+                        s.head = 0u64
+                        s.changed_at = version
+                        take rows
+                    },
+                    Delta(_, take value, take rows, _, _) => {
+                        if let Some(take raw_value) = take value {
+                            s.value = Some(take raw_value)
+                            s.changed_at = version
+                        }
+                        take rows
+                    },
+                }
+                if list.len(rows) > 0u64 {
                     s.changed_at = version
                 }
-                take rows
+                apply_rows(mut s.rows, mut s.head, take rows)
             },
-        }
-        if list.len(rows) > 0u64 {
-            s.changed_at = version
-        }
-        project(mut s.rows, take rows)
-        map.insert(mut images.subs, sub, take s)
+        )
     }
     images.version = version
 }
 
 pub fn project(mut image: Map[(u16, Bytes), runner.Row], take rows: List[runner.Row]) {
     for take row in take rows {
-        let key: (u16, Bytes) = (row.slot, clone(row.key))
-        if row.value != None {
-            map.insert(mut image, take key, take row)
+        let runner.Row(slot, key: take key, value: take value) = take row
+        if value != None {
+            let map_key: (u16, Bytes) = (slot, clone(key))
+            map.insert(mut image, take map_key, runner.Row(slot, key: take key, value: take value))
         } else {
-            let _ = map.remove(mut image, key)
+            let _ = map.remove(mut image, (slot, take key))
         }
     }
 }
 
 pub fn ordered_rows(image: Map[(u16, Bytes), runner.Row]) -> List[runner.Row] {
-    let mut rows: List[runner.Row] = list.with_capacity(map.len(image))
+    let n = map.len(image)
+    if n == 0u64 {
+        return list.new()
+    }
+    let mut rows: List[runner.Row] = list.with_capacity(n)
     for (_, row) in image {
         list.push(mut rows, clone(row))
     }
-    std.list.sort(
-        mut rows,
-        fn(a: runner.Row, b: runner.Row) -> Order {
-            if a.slot == b.slot {
-                list.compare_bytes(a.key, b.key)
-            } else {
-                std.order.compare(a.slot, b.slot)
-            }
-        },
-    )
+    if n > 1u64 {
+        std.list.sort(
+            mut rows,
+            fn(a: runner.Row, b: runner.Row) -> Order {
+                if a.slot == b.slot {
+                    list.compare_bytes(a.key, b.key)
+                } else {
+                    std.order.compare(a.slot, b.slot)
+                }
+            },
+        )
+    }
     take rows
 }
 
@@ -322,7 +842,8 @@ fn track[R](
             validate: take validate,
             row_checks: clone(row_checks),
             value: None,
-            rows: map.new(),
+            rows: list.new(),
+            head: 0u64,
             changed_at: 0u64,
         ),
     )
@@ -361,7 +882,7 @@ pub fn publication_rows(
     let Some(sub) = map.get(images.subs, id) else {
         return Error(gone(images, id))
     }
-    Ok(ordered_rows(sub.rows))
+    Ok(clone_live_rows(sub.rows, sub.head))
 }
 
 pub type EventOccurrence {
@@ -384,7 +905,8 @@ fn clear_images(mut images: PublicationState, ids: List[u32], include_queries: b
                         None => include_queries,
                     }
                 sub.value = None
-                sub.rows = map.new()
+                sub.rows = list.new()
+                sub.head = 0u64
                 sub.changed_at = 0u64
                 established
             },
@@ -454,17 +976,19 @@ fn validate_groups(
             },
         }
     }
-    list.sort(
-        mut events,
-        fn(a: EventOccurrence, b: EventOccurrence) -> Order {
-            if a.order == b.order {
-                // Live wire IDs follow logical IDs, including every ordered resubscription.
-                std.order.compare(a.sub, b.sub)
-            } else {
-                std.order.compare(a.order, b.order)
-            }
-        },
-    )
+    if list.len(events) > 1u64 {
+        list.sort(
+            mut events,
+            fn(a: EventOccurrence, b: EventOccurrence) -> Order {
+                if a.order == b.order {
+                    // Live wire IDs follow logical IDs, including every ordered resubscription.
+                    std.order.compare(a.sub, b.sub)
+                } else {
+                    std.order.compare(a.order, b.order)
+                }
+            },
+        )
+    }
     Ok(take events)
 }
 
