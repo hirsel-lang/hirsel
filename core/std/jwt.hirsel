@@ -258,27 +258,72 @@ fn p256_add(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] {
         sum[i] = limb & 0xffffffff
         carry = limb >> 32
     }
-    if carry == 0 && p256_below_p(sum) {
-        return sum
+    if carry != 0 || !p256_below_p(sum) {
+        p256_subtract_p(mut sum)
     }
+    sum
+}
+
+fn p256_subtract_p(mut sum: Inline[u64, 8]) {
     let mut borrow = 0u64
     for i in 0u64 .. 8 {
         let limb = (1u64 << 32) + sum[i] - P256_P[i] - borrow
         sum[i] = limb & 0xffffffff
         borrow = 1 - (limb >> 32)
     }
-    sum
 }
 
-// a * b mod p by double-and-add over b's bits; a public key is not secret.
 fn p256_mul(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] {
-    let mut out: Inline[u64, 8] = [0; 8]
-    for i in 0u64 .. 256 {
-        let bit = 255 - i
-        out = p256_add(out, out)
-        if ((b[bit / 32] >> (bit % 32)) & 1) == 1 {
-            out = p256_add(out, a)
+    let mut product: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. 4 {
+        let x = a[2 * i] | (a[2 * i + 1] << 32)
+        let mut carry = 0u64
+        for j in 0u64 .. 4 {
+            let y = b[2 * j] | (b[2 * j + 1] << 32)
+            let (hi, lo) = int.mul_wide(x, y)
+            let (partial, c1) = int.add_carry(lo, product[i + j], false)
+            let (word, c2) = int.add_carry(partial, carry, false)
+            product[i + j] = word
+            let (upper, _) = int.add_carry(hi, 0, c1)
+            let (next, _) = int.add_carry(upper, 0, c2)
+            carry = next
         }
+        product[i + 4] = carry
+    }
+
+    // For r = 2^32, r^8 = r^7 - r^6 - r^3 + 1 (mod p).
+    let mut limbs: Inline[i64, 16] = [0; 16]
+    for i in 0u64 .. 8 {
+        limbs[2 * i] = int.narrow(product[i] & 0xffffffff)
+        limbs[2 * i + 1] = int.narrow(product[i] >> 32)
+    }
+    for i in 0u64 .. 8 {
+        let k = 15 - i
+        let high = limbs[k]
+        limbs[k - 1] += high
+        limbs[k - 2] -= high
+        limbs[k - 5] -= high
+        limbs[k - 8] += high
+    }
+    let mut out: Inline[u64, 8] = [0; 8]
+    loop {
+        let mut carry = 0i64
+        for i in 0u64 .. 8 {
+            let n = limbs[i] + carry
+            carry = int.div_floor(n, 4294967296)
+            limbs[i] = n - carry * 4294967296
+            out[i] = int.narrow(limbs[i])
+        }
+        if carry == 0 {
+            break
+        }
+        limbs[7] += carry
+        limbs[6] -= carry
+        limbs[3] -= carry
+        limbs[0] += carry
+    }
+    if !p256_below_p(out) {
+        p256_subtract_p(mut out)
     }
     out
 }
@@ -441,7 +486,6 @@ fn decode_object[T](
     if !object_start(text) {
         return Error(Malformed(NotObject))
     }
-    let _ = json.size(text) ?=> json_fault
     Ok(json.decode(text, read) ?=> json_fault)
 }
 
@@ -976,14 +1020,19 @@ fn minimum_signature_len(alg: Alg) -> u64 noalloc {
     }
 }
 
-fn check_token_size(header_len: u64, payload_len: u64, sig_len: u64) -> Result[(), Error] noalloc {
-    if header_len > MAX_TOKEN
-        || payload_len > MAX_TOKEN
-        || encoded_len(header_len) + encoded_len(payload_len) + encoded_len(sig_len) + 2
-            > MAX_TOKEN {
+fn checked_token_len(
+    header_len: u64,
+    payload_len: u64,
+    sig_len: u64,
+) -> Result[u64, Error] noalloc {
+    if header_len > MAX_TOKEN || payload_len > MAX_TOKEN {
         return Error(Malformed(Size))
     }
-    Ok(())
+    let size = encoded_len(header_len) + encoded_len(payload_len) + encoded_len(sig_len) + 2
+    if size > MAX_TOKEN {
+        return Error(Malformed(Size))
+    }
+    Ok(size)
 }
 
 /// Signs payload under the given protected header text, which must parse as
@@ -994,16 +1043,23 @@ pub fn sign_jws(s: Signer, mut out: String, header: String, payload: Bytes) -> R
     let header_len = string.byte_len(header)
     let payload_len = list.len(payload)
     let minimum = minimum_signature_len(s.alg)
-    check_token_size(header_len, payload_len, minimum)?
+    let size = checked_token_len(header_len, payload_len, minimum)?
     let parsed = parse_header(header)?
     if parsed.alg != s.alg {
         return Error(WrongKey)
     }
+    sign_checked(s, mut out, header, payload, size)
+}
+
+fn sign_checked(
+    s: Signer,
+    mut out: String,
+    header: String,
+    payload: Bytes,
+    size: u64,
+) -> Result[(), Error] {
     let from = string.byte_len(out)
-    string.reserve(
-        mut out,
-        encoded_len(header_len) + encoded_len(payload_len) + encoded_len(minimum) + 2,
-    )
+    string.reserve(mut out, size)
     if let Error(e) = push_token(s, mut out, from, header, payload) {
         string.truncate(mut out, from)
         return Error(e)
@@ -1023,7 +1079,7 @@ fn push_token(
     string.push(mut out, ".")
     base64.encode_url(mut out, payload, false)
     let sig = sign_bytes(s, string.as_bytes(string.slice(out, from, string.byte_len(out))))?
-    check_token_size(string.byte_len(header), list.len(payload), list.len(sig))?
+    let _ = checked_token_len(string.byte_len(header), list.len(payload), list.len(sig))?
     string.push(mut out, ".")
     base64.encode_url(mut out, sig, false)
     Ok(())
@@ -1042,7 +1098,8 @@ pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error]
         }
         header_len += string.byte_len(",\"kid\":\"\"") + kid_len
     }
-    check_token_size(header_len, string.byte_len(claims), minimum_signature_len(s.alg))?
+    let minimum = minimum_signature_len(s.alg)
+    let mut size = checked_token_len(header_len, string.byte_len(claims), minimum)?
     let _ = parse_claims(claims)?
     let mut header = string.from("{\"alg\":\"")
     string.push(mut header, alg)
@@ -1055,7 +1112,10 @@ pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error]
         None => {},
     }
     string.push(mut header, "}")
-    sign_jws(s, mut out, header, string.as_bytes(claims))
+    if string.byte_len(header) != header_len {
+        size = checked_token_len(string.byte_len(header), string.byte_len(claims), minimum)?
+    }
+    sign_checked(s, mut out, header, string.as_bytes(claims), size)
 }
 
 type JwkSeen {
@@ -1072,7 +1132,28 @@ type JwkSeen {
     k: Option[String],
     private: bool,
     dup: bool,
-    names: set.Set[String]
+    seen: u32,
+    unknown: UnknownNames
+}
+
+fn jwk_private_bit(key: String) -> u32 noalloc {
+    if key == "d" {
+        1u32 << 11
+    } else if key == "p" {
+        1u32 << 12
+    } else if key == "q" {
+        1u32 << 13
+    } else if key == "dp" {
+        1u32 << 14
+    } else if key == "dq" {
+        1u32 << 15
+    } else if key == "qi" {
+        1u32 << 16
+    } else if key == "oth" {
+        1u32 << 17
+    } else {
+        0
+    }
 }
 
 fn read_jwk_seen(s: String, mut c: json.Cursor) -> Result[JwkSeen, json.Error] {
@@ -1090,7 +1171,8 @@ fn read_jwk_seen(s: String, mut c: json.Cursor) -> Result[JwkSeen, json.Error] {
         k: None,
         private: false,
         dup: false,
-        names: set.new(),
+        seen: 0,
+        unknown: unknown_names(),
     )
     json.record_of(
         s,
@@ -1102,43 +1184,53 @@ fn read_jwk_seen(s: String, mut c: json.Cursor) -> Result[JwkSeen, json.Error] {
             mut v: json.Cursor,
             mut j: JwkSeen,
         ) -> Result[(), json.Error] {
-            if !set.insert(mut j.names, clone(key)) {
-                j.dup = true
-            }
-            if key == "kty" {
+            let bit: u32 = if key == "kty" {
                 j.kty = Some(read_text(input, mut v)?)
+                1u32 << 0
             } else if key == "crv" {
                 j.crv = Some(read_text(input, mut v)?)
+                1u32 << 1
             } else if key == "alg" {
                 j.alg = Some(read_text(input, mut v)?)
+                1u32 << 2
             } else if key == "use" {
                 j.usage = Some(read_text(input, mut v)?)
+                1u32 << 3
             } else if key == "key_ops" {
                 j.ops = Some(text_list(input, mut v)?)
+                1u32 << 4
             } else if key == "kid" {
                 j.kid = Some(read_text(input, mut v)?)
+                1u32 << 5
             } else if key == "x" {
                 j.x = Some(read_text(input, mut v)?)
+                1u32 << 6
             } else if key == "y" {
                 j.y = Some(read_text(input, mut v)?)
+                1u32 << 7
             } else if key == "n" {
                 j.n = Some(read_text(input, mut v)?)
+                1u32 << 8
             } else if key == "e" {
                 j.e = Some(read_text(input, mut v)?)
+                1u32 << 9
             } else if key == "k" {
                 j.k = Some(read_text(input, mut v)?)
-            } else if key == "d"
-                || key == "p"
-                || key == "q"
-                || key == "dp"
-                || key == "dq"
-                || key == "qi"
-                || key == "oth" {
-                j.private = true
-                json.skip_value(input, mut v)?
+                1u32 << 10
             } else {
+                let private_bit = jwk_private_bit(key)
+                if private_bit != 0 {
+                    j.private = true
+                } else if !record_unknown(mut j.unknown, key) {
+                    j.dup = true
+                }
                 json.skip_value(input, mut v)?
+                private_bit
             }
+            if j.seen & bit != 0 {
+                j.dup = true
+            }
+            j.seen |= bit
             Ok(())
         },
     )
@@ -1239,7 +1331,8 @@ fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey]
         k: _,
         private: _,
         dup: _,
-        names: _,
+        seen: _,
+        unknown: _,
     ) = take j
     let material = if is(kty, "RSA") {
         rsa_material(member(n)?, member(e)?)?
@@ -1287,7 +1380,8 @@ fn jwk_hmac_key(take j: JwkSeen) -> Result[Option[HmacKey], Error] {
         k: k,
         private: _,
         dup: _,
-        names: _,
+        seen: _,
+        unknown: _,
     ) = take j
     let raw = member(k)?
     let min_len = match pin {
@@ -1337,11 +1431,12 @@ pub fn jwk_hmac(text: String) -> Result[HmacKey, Error] {
 type SetSeen {
     keys: Option[List[JwkSeen]],
     dup: bool,
-    names: set.Set[String]
+    seen: u32,
+    unknown: UnknownNames
 }
 
 fn read_set_seen(s: String, mut c: json.Cursor) -> Result[SetSeen, json.Error] {
-    let seed = SetSeen(keys: None, dup: false, names: set.new())
+    let seed = SetSeen(keys: None, dup: false, seen: 0, unknown: unknown_names())
     json.record_of(
         s,
         mut c,
@@ -1352,14 +1447,18 @@ fn read_set_seen(s: String, mut c: json.Cursor) -> Result[SetSeen, json.Error] {
             mut v: json.Cursor,
             mut st: SetSeen,
         ) -> Result[(), json.Error] {
-            if !set.insert(mut st.names, clone(key)) {
-                st.dup = true
-            }
             if key == "keys" {
+                if st.seen & 1 != 0 {
+                    st.dup = true
+                }
+                st.seen |= 1
                 let mut keys: List[JwkSeen] = list.new()
                 json.list_of(mut keys, input, mut v, read_jwk_seen)?
                 st.keys = Some(take keys)
             } else {
+                if !record_unknown(mut st.unknown, key) {
+                    st.dup = true
+                }
                 json.skip_value(input, mut v)?
             }
             Ok(())
@@ -1375,7 +1474,7 @@ fn read_jwks[T](
         return Error(Malformed(Size))
     }
     let seen = decode_object(text, read_set_seen)?
-    let SetSeen(keys: raw, dup: dup, names: _) = take seen
+    let SetSeen(keys: raw, dup: dup, seen: _, unknown: _) = take seen
     if dup {
         return Error(Malformed(Duplicate))
     }
