@@ -340,6 +340,30 @@ fn typed_native_calls_preserve_runner_hooks() {
 }
 
 @test
+fn typed_native_dynamic_fail_messages_keep_their_owned_bytes() {
+    let source =
+        #|fn message(n: u64) -> String { "unit \(n)" }
+        #|fn formatted(n: u64) { fail("boom \(n)") }
+        #|fn returned(n: u64) { fail(message(n)) }
+        #|fn checked(n: u64) { assert(n == 0, message(n)) }
+        #|fn moved(take text: String) { fail(take text) }
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    formatted(42)
+        #|    returned(42)
+        #|    checked(42)
+        #|    moved(message(42))
+        #|    Ok(())
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(source)
+    for name in ["formatted", "returned", "checked", "moved"] {
+        let body = view bodies[wf_fn_index(m, name)]
+        assert(vr_has_runtime_call(body, "task_raise_owned"), name)
+        assert(vr_has_runtime_call(body, "task_raise_string"), name)
+    }
+}
+
+@test
 fn typed_native_consumer_matches_vm_and_replays_one_edit(d: Dir) -> Result[(), String] waits {
     window_assertion_detail()
     let body = typed_native_source(d)?
@@ -1353,6 +1377,93 @@ fn typed_native_plain_result_reads_fields_after_the_counted_header() {
 }
 
 @test
+fn typed_native_nested_match_borrows_preserve_the_enclosing_owner() {
+    let source =
+        #|type Source = Remote(String, String, Option[String]) | Local
+        #|fn inspect(have: bool) -> Result[(Source, u64), ()] {
+        #|    let dir = if have { Some(clone("subdir")) } else { None }
+        #|    let loc = Remote(clone("url"), clone("revision"), take dir)
+        #|    let mut size = 0u64
+        #|    match loc {
+        #|        Remote(url, rev, path) => {
+        #|            if let Some(name) = path {
+        #|                size = string.byte_len(name)
+        #|            }
+        #|        },
+        #|        Local => return Error(()),
+        #|    }
+        #|    Ok((take loc, size))
+        #|}
+        #|fn check(have: bool) -> u64 {
+        #|    let Ok((take loc, size)) = inspect(have) else { return 0 }
+        #|    match loc {
+        #|        Remote(url, rev, path) => {
+        #|            if url != "url" || rev != "revision" { return 0 }
+        #|            match path {
+        #|                Some(name) => if name == "subdir" { size } else { 0 },
+        #|                None => 36,
+        #|            }
+        #|        },
+        #|        Local => 0,
+        #|    }
+        #|}
+        #|fn main() -> u64 { check(true) + check(false) }
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "inspect")
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+@test
+fn typed_native_match_reads_the_counted_tag_and_its_payload() {
+    let source =
+        #|type Node: plain = Leaf(u64) | Branch(u64, u64)
+        #|fn direct(node: Arc[Node]) -> u64 noalloc {
+        #|    match node { Leaf(n) => n, Branch(a, b) => a + b }
+        #|}
+        #|fn optional(root: Option[Arc[Node]]) -> u64 noalloc {
+        #|    match root {
+        #|        Some(node) => match node { Leaf(n) => n, Branch(a, b) => a + b },
+        #|        None => 0,
+        #|    }
+        #|}
+        #|fn main() -> u64 {
+        #|    let a = arc.new(Leaf(5))
+        #|    let b = arc.new(Branch(7, 9))
+        #|    direct(a) + direct(b) + optional(Some(arc.share(a))) + optional(Some(arc.share(b))) + optional(None)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "direct")
+    assert_typed_function(m, c, "optional")
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+@test
+fn typed_native_switch_skips_unit_in_scoped_captures() {
+    let source =
+        #|fn use(a: u64, session: (), b: u64) -> u64 { a + b }
+        #|fn visit(a: u64, session: (), b: u64, mode: u64) -> u64 {
+        #|    match mode {
+        #|        0 => 0,
+        #|        1 => 1,
+        #|        _ => {
+        #|            let f = scoped fn() -> u64 { use(a, session, b) }
+        #|            f()
+        #|        },
+        #|    }
+        #|}
+        #|fn main() -> u64 { visit(37, (), 5, 2) }
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "visit")
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+@test
 fn typed_native_empty_capture_keeps_neighboring_environment_offsets() {
     let source =
         #|fn use(a:u64, unused:(), b:u64) -> u64 {a + b}
@@ -1461,6 +1572,38 @@ fn typed_native_resource_refusal_returns_fields_and_destructure_refunds_the_gran
     vm.budget = 128
     let ran = rn_start_in(take vm, c, bodies)
     assert(ran.result == Some([42]) && ran.out == "|BA." && ran.leaked == 0)
+}
+
+@test
+fn typed_native_unwind_appends_finalizer_failures_after_the_body() {
+    let source =
+        #|resource type R { d: u64 } drop(r) { let _ = 100 / r.d }
+        #|fn both(d: u64) -> u64 {
+        #|    match R(d: d) {
+        #|        Ok(r) => r.d - 1,
+        #|        Error(_) => 0,
+        #|    }
+        #|}
+        #|fn main() -> u64 {
+        #|    let Ok(Error(take causes)) = isolate(fn() -> u64 { both(0) }) else { return 0 }
+        #|    let mut trace = 0u64
+        #|    for cause in causes {
+        #|        trace = trace * 10 + match cause.kind {
+        #|            Overflow => 1,
+        #|            Division => 2,
+        #|            _ => 9,
+        #|        }
+        #|    }
+        #|    trace
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "both")
+    let ran = rn_start(c, bodies)
+    let Some(trace) = ran.result else {
+        fail("unexpected failure")
+    }
+    assert(trace[0] == 12 && ran.leaked == 0, "trace \(trace[0]), leaked \(ran.leaked)")
 }
 
 @test
