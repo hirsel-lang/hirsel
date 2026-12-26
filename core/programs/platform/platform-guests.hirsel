@@ -185,7 +185,7 @@ fn retire_guests(mut h: Host) waits {
 
 fn withdrawn_guest_call(h: Host) -> bool {
     for (_, call) in h.calls.apps {
-        if call.guest && !map.contains(h.guests, call.grant) {
+        if call.kind != OwnerInvoke && !map.contains(h.guests, call.grant) {
             return true
         }
     }
@@ -244,12 +244,14 @@ fn guest_issue_request(
     Ok(AppRequestAnswer(take request))
 }
 
+type GuestOperation = GuestPull | GuestWatch | GuestWrite(Bytes)
+
 fn guest_dispatch(
     mut h: Host,
     principal: OperatorIdentity,
     conn: u64,
     handle: operator.AppGuest,
-    request: Option[Bytes],
+    operation: GuestOperation,
     args: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), DeploymentError] waits {
@@ -262,11 +264,11 @@ fn guest_dispatch(
     let selection = clone(guest.selection)
     let grant = clone(guest.grant)
     let deadline = guest.deadline
-    let binding = match request {
-        Some(id) if guest_can_write(guest, offer) => {
+    let binding = match operation {
+        GuestWrite(id) if guest_can_write(guest, offer) => {
             app_bound_request(h, id, grant, selection, GUEST_SINCE, args)?
         },
-        None if offer.kind == Query => {
+        GuestPull | GuestWatch if offer.kind == Query => {
             store.GrantReceipt(
                 operation: fresh_nonce(h),
                 grant: clone(grant.grant),
@@ -280,7 +282,10 @@ fn guest_dispatch(
         mut h,
         grant,
         deadline,
-        true,
+        match operation {
+            GuestWatch => GuestSubscribe,
+            _ => GuestInvoke,
+        },
         conn,
         None,
         selection,
@@ -289,4 +294,72 @@ fn guest_dispatch(
         args,
         mut out,
     )
+}
+
+// A subscription owns its operator connection. Other connections using the
+// same approval have independent tickets, including one-shot reads.
+fn guest_subscription(h: Host, conn: u64) -> Option[runner.HubTicket] {
+    for (ticket, call) in h.calls.apps {
+        if call.kind == GuestSubscribe && call.conn == conn {
+            return Some(ticket)
+        }
+    }
+    None
+}
+
+fn guest_unsubscribe(
+    mut h: Host,
+    principal: OperatorIdentity,
+    conn: u64,
+    handle: operator.AppGuest,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, DeploymentError] {
+    let _ = guest_owned(h, principal, handle) ?=> |_| app_denied()
+    let ticket = guest_subscription(h, conn) ?=> |_| app_denied()
+    let call = map.get(h.calls.apps, ticket) ?=> |_| app_denied()
+    if call.grant != handle.id {
+        return Error(app_denied())
+    }
+    list.push(mut out, Command(clone(call.target), HostCallCancel(ticket)))
+    let _ = map.remove(mut h.calls.apps, ticket)
+    Ok(AppGuestUnsubscribedAnswer)
+}
+
+fn guest_frame_received(
+    mut h: Host,
+    child: launcher.Child,
+    ticket: runner.HubTicket,
+    take frame: runner.Frame,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(call) = map.get(h.calls.apps, ticket) else {
+        return
+    }
+    if call.kind != GuestSubscribe || !launcher.same_child(child, call.target) {
+        return
+    }
+    let conn = call.conn
+    if !app_pending_current(h, call) {
+        let _ = map.remove(mut h.calls.apps, ticket)
+        list.push(mut out, Command(clone(child), HostCallCancel(ticket)))
+        deployment_refuse(mut h, conn, app_denied())
+        return
+    }
+    say(mut h, conn, AppGuestFrameAnswer(take frame), false)
+}
+
+// A slow operator may still have frames waiting for a previous write.
+pub fn guest_can_emit(h: Host, conn: u64, now: Now) -> bool waits {
+    let Some(ticket) = guest_subscription(h, conn) else {
+        return false
+    }
+    let Some(call) = map.get(h.calls.apps, ticket) else {
+        return false
+    }
+    let Some(guest) = map.get(h.guests, call.grant) else {
+        return false
+    }
+    now.wall_ms < guest.grant.until_ms
+        && now.mono_ns < call.deadline
+        && app_pending_current(h, call)
 }

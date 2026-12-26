@@ -143,6 +143,14 @@ fn browser_guest_write_fences_pending_and_new_requests(
 }
 
 fn guest_runner(take launch: PermissionLaunch) -> Result[(), runner.StartError] waits {
+    guest_fixture_runner(take launch, guest_write_register, guest_write_description())
+}
+
+fn guest_fixture_runner(
+    take launch: PermissionLaunch,
+    register: StaticFn[fn(mut runner.Registry[(), Law14Rows]) -> Result[(), runner.RegisterError]],
+    desc: runner.Describe,
+) -> Result[(), runner.StartError] waits {
     let PermissionLaunch(
         dir,
         tasks,
@@ -158,9 +166,9 @@ fn guest_runner(take launch: PermissionLaunch) -> Result[(), runner.StartError] 
         ?=> |take e| Open(Store(take e))
     runner.fixture_child(
         take db,
-        guest_write_register,
+        register,
         law14_schema,
-        guest_write_description(),
+        desc,
         generation,
         take stream,
         dir,
@@ -377,4 +385,195 @@ fn browser_guest_recovers_one_write_and_cancels_the_next(
     assert(store.get(reader, snap, rows, 43)? == Some(1u64))
     child_receipt(db, pending, false)?
     store.close(take db)
+}
+
+fn guest_count_view(
+    tx: store.Tx,
+    rows: Law14Rows,
+    caller: runner.Caller,
+    take item: u64,
+) -> Result[runner.Answer[u64], Capacity] {
+    let grant = option.unwrap(store.bound_grant(tx))
+    assert(caller == runner.permission_caller_for(grant.issuer, grant.caller))
+    let count = option.unwrap_or(result.unwrap(store.fetch(tx, rows, item)), 0u64)
+    Ok(runner.Answer(value: count, covers: runner.covers()))
+}
+
+fn guest_count_allowed(
+    context: runner.PermissionContext,
+    offer: runner.PermissionOffer,
+    args: Bytes,
+) -> bool {
+    offer.member == "api"
+        && list.len(args) == 8
+        && (
+            (context.offer == 0 && offer.key == "read" && offer.kind == Query)
+                || (context.offer == 1 && offer.key == "write" && offer.kind == Transact)
+        )
+}
+
+fn guest_count_register(
+    mut reg: runner.Registry[(), Law14Rows],
+) -> Result[(), runner.RegisterError] {
+    runner.on_permission(mut reg, guest_count_allowed)?
+    runner.query_as(mut reg, guest_count_view, runner.slots(), 131072, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut reg, child_count, 65536, runner.DEFAULT_STEPS)
+}
+
+fn guest_count_description() -> runner.Describe {
+    let release = runner.ReleaseImage(digest: image_two(), revision: image(), target: "t")
+    let raw = result
+        .unwrap(runner.describe_release(take release, 262144, guest_count_register, law14_schema))
+    result.unwrap(runner.decode_description(raw))
+}
+
+fn guest_count_runner(take launch: PermissionLaunch) -> Result[(), runner.StartError] waits {
+    guest_fixture_runner(take launch, guest_count_register, guest_count_description())
+}
+
+fn guest_count_reply(mut r: Rig, mut child: PermissionChild) waits {
+    let Some(raw) = launcher.read_frame(mut child.input, child.until) else {
+        fail("missing live child reply")
+    }
+    let reply: runner.HostReply = result.unwrap(std.codec.decode(std.codec.of(), raw))
+    feed(mut r, [Placed(clone(child.target), take reply)])
+}
+
+@test
+fn browser_guest_live_query_follows_owner_write(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 8)
+    r.now = Now(wall_ms: host.wall_ms(c), mono_ns: host.mono_ns(c))
+    r.h.calls.origin = runner.lifecycle_origin(c)
+    let key = fleet_key()
+    let OperatorKeyAnswer(_, true) = set_operator_key(mut r.h, key, true) else {
+        fail("missing installation owner")
+    }
+    let owner: OperatorIdentity = Key(take key)
+    let desc = guest_count_description()
+    let plan = consent_plan_for(r, 100, None, desc)
+    let conn = pairing_as(mut r, owner, DeploymentSaveAsk(clone(plan)))
+    let _ = deployment_law_saved(r, conn)
+    consent_launch(mut r, plan, desc)
+    let page = option.unwrap(consent_observe(mut r, "api"))
+    let read = consent_selection(page, 0)
+    let write = consent_selection(page, 1)
+    let recipient = operator.AppRecipient(authority: b"issuer", subject: b"reader")
+    let now = r.now.wall_ms
+    let guest = result
+        .unwrap(browser.guest_reader(
+        read,
+        recipient,
+        now + 60000,
+        now,
+        scoped fn(take ask: operator.Ask) -> Option[operator.Answer] waits {
+            browser_rig_exchange(mut r, owner, take ask)
+        },
+    ))
+    let subject = result
+        .unwrap(browser.guest_subject(guest.issuer, read.scope.install_id, recipient))
+    let mut label = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut label))
+    let (
+        take connected,
+        ready,
+    ) = child_connect(r, "\(plan.name)-api", dir, n, tasks, c, rnd, tel, guest_count_runner)
+    let mut child = take connected
+    assert(ready.version == read.scope.activation)
+    child_send(mut child, HostStoreAccepted)
+    let mut stream = 0u64
+    let first = result
+        .unwrap(browser.subscribe_guest(
+        guest,
+        plan_bytes(7u64),
+        now,
+        scoped fn(take ask: operator.Ask) -> Option[operator.Answer] waits {
+            let from = list.len(r.asked)
+            stream = pairing_as(mut r, owner, ask)
+            let (to, id, context) = guest_subscription_delivery(r, from)
+            assert(
+                launcher.same_child(to, child.target)
+                    && context.grant == guest.id
+                    && runner.permission_caller(context).subject == subject,
+            )
+            let call = option.unwrap(map.get(r.h.calls.apps, id))
+            assert(call.deadline == std.clock.deadline_after_ms(r.now.mono_ns, 60000))
+            for i in from .. list.len(r.asked) {
+                if let Command(_, cmd) = view r.asked[i] {
+                    if let HostAppDelivery(ticket, _, _) = cmd {
+                        assert(ticket == id)
+                        child_send(mut child, cmd)
+                    }
+                }
+            }
+            guest_count_reply(mut r, mut child)
+            Some(clone(got_on(r, stream)[0]))
+        },
+    ))
+    let Batch(start, Holder, 0, groups, ..) = view first else {
+        fail("missing initial guest batch")
+    }
+    let Complete(1, empty, ..) = view groups[0] else {
+        fail("missing initial guest image")
+    }
+    assert(empty == plan_bytes(0u64))
+    let ticket = option.unwrap(guest_subscription(r.h, stream))
+    let grant = child_approve(mut r, write)
+    let call = child_queue(mut r, mut child, grant, write, 7)
+    result.unwrap(channel.send(child.release, ()))
+    guest_count_reply(mut r, mut child)
+    guest_count_reply(mut r, mut child)
+    let OperatorReply(writer) = view call.recipient else {
+        fail("missing owner connection")
+    }
+    let AppResultAnswer(raw) = got_on(r, writer)[0] else {
+        fail("owner transaction was not delivered")
+    }
+    let codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
+    let Answer(
+        Batch(version, Holder, _, _, done, ..),
+    ) = result.unwrap(std.codec.decode_at(codec, raw, 1)) else {
+        fail("missing owner result")
+    }
+    assert(version > start && done[0].stream == call.stream.id)
+    let Returned(body) = view done[0].outcome else {
+        fail("owner transaction failed")
+    }
+    child_one(body)
+    let replies = got_on(r, stream)
+    assert(list.len(replies) == 2)
+    let update = result.unwrap(browser.guest_frame(clone(replies[1])))
+    let Batch(at, Holder, 0, changed, ..) = view update else {
+        fail("missing guest update")
+    }
+    let Delta(1, Some(data), ..) = view changed[0] else {
+        fail("owner write did not publish a delta")
+    }
+    assert(at == version && data == plan_bytes(1u64))
+    let mark = list.len(r.asked)
+    let CloseConfirmed = browser.unsubscribe_guest(
+        guest,
+        scoped fn(take ask: operator.Ask) -> Option[operator.Answer] waits {
+            let mut out = asked(mut r.h, stream, owner, operator.ask_bytes(ask), r.now)
+            hang_ups(mut r, mut out)
+            pump(mut r, take out)
+            Some(clone(got_on(r, stream)[2]))
+        },
+    ) else {
+        fail("unsubscribe was not confirmed")
+    }
+    assert(guest_cancelled(r, mark, child.target, ticket))
+    assert(map.contains(r.h.guests, guest.id) && !map.contains(r.h.calls.apps, ticket))
+    child_send(mut child, HostCallCancel(ticket))
+    guest_count_reply(mut r, mut child)
+    assert(list.len(got_on(r, stream)) == 3)
+    child_stop(take child)
+    unplug(mut r)
+    Ok(())
 }

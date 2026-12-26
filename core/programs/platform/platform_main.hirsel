@@ -333,6 +333,7 @@ const READER_BYTES: u64 = 17825792u64
 type Conn {
     wire_key: Option[Bytes],
     disclosure: Option[Bytes],
+    guest: bool,
     reading: Option[Task[()]],
     frames: Option[Sender[Bytes]],
     writing: Option[Task[()]],
@@ -350,7 +351,7 @@ fn stop_reading(mut c: Conn) waits {
 }
 
 fn send_pending(mut h: platform.Host, mut c: Conn, clock: Clock) waits {
-    if option.is_some(c.disclosure) {
+    if option.is_some(c.disclosure) || c.guest {
         if c.busy {
             return
         }
@@ -437,6 +438,14 @@ fn queue_answer(mut c: Conn, reply: operator.Answer, reply_bytes: u64) -> bool {
     true
 }
 
+fn guest_writable(h: platform.Host, conn: u64, clock: Clock) -> bool waits {
+    platform.guest_can_emit(
+        h,
+        conn,
+        platform.Now(wall_ms: host.wall_ms(clock), mono_ns: host.mono_ns(clock)),
+    )
+}
+
 fn answer(
     mut h: platform.Host,
     mut conns: Map[u64, Conn],
@@ -455,7 +464,17 @@ fn answer(
         if let TriggeredAnswer(receipt) = view sent.answer {
             live.disclosure = Some(clone(receipt.revision))
         }
-        if !queue_answer(mut live, sent.answer, reply_bytes) {
+        if let AppGuestFrameAnswer(_) = view sent.answer {
+            live.guest = true
+        }
+        // A launcher write may have delayed the outbox past the guest deadline.
+        let interrupted = live.guest
+            && if sent.close {
+                live.queued_bytes != 0
+            } else {
+                !live.busy && !guest_writable(h, sent.conn, clock)
+            }
+        if interrupted || !queue_answer(mut live, sent.answer, reply_bytes) {
             stop_reading(mut live)
             let Conn(writing: take writer, ..) = take live
             if let Some(take w) = take writer {
@@ -857,6 +876,7 @@ fn serve_catalog(
                     Conn(
                         wire_key: Some(take key),
                         disclosure: None,
+                        guest: false,
                         reading: None,
                         frames: Some(take frames),
                         writing: None,
@@ -874,6 +894,20 @@ fn serve_catalog(
                     let mut open = take live
                     open.queued_bytes -= written
                     open.busy = false
+                    if open.guest
+                        && !open.closing
+                        && open.queued_bytes != 0
+                        && !guest_writable(h, conn, c) {
+                        stop_reading(mut open)
+                        let Conn(writing: take writer, ..) = take open
+                        if let Some(take w) = take writer {
+                            let _ = task.cancel_join(take w)
+                        }
+                        for take req in platform.detach(mut h, conn) {
+                            sent = sent && queue_launcher(launcher_tx, take req)
+                        }
+                        continue
+                    }
                     send_pending(mut h, mut open, c)
                     map.insert(mut conns, conn, take open)
                 }
@@ -1012,6 +1046,7 @@ fn serve_catalog(
                     Conn(
                         wire_key: take wire_key,
                         disclosure: None,
+                        guest: false,
                         reading: Some(take reader),
                         frames: Some(take frames),
                         writing: Some(take writer),
@@ -1032,6 +1067,10 @@ fn serve_catalog(
                 if let Some(take live) = map.remove(mut conns, conn) {
                     let mut open = take live
                     open.closing = true
+                    if open.guest {
+                        list.clear(mut open.ready)
+                        list.clear(mut open.incoming)
+                    }
                     send_pending(mut h, mut open, c)
                     map.insert(mut conns, conn, take open)
                 }

@@ -501,8 +501,8 @@ Origin must match the initiating Origin. The browser needs no
 operator key or machine enrollment. The in-memory approval survives
 operator disconnect and is independent of every owner App session.
 
-The cookie grants no Wire operations. For an approved Query, the issuer
-can serve a recipient's subscription one pull at a time after the handoff.
+The cookie grants no Wire operations. After redemption the issuer can
+read or subscribe to the approved Query for that recipient.
 For a hosted member without a child site, call
 `browser.guest_reader(selection, recipient, until_ms, now_ms, exchange)`
 after redeeming the invitation. Its `AppGuestReaderAsk(selection, recipient,
@@ -510,13 +510,43 @@ until_ms)` returns `AppGuestReaderAnswer(guest)` only for a checked Query
 on a direct member of the owner's installation. It issues no code or
 cookie and cannot select a published child. The five-minute limit applies.
 
-Authenticate the recipient on each pull and look up its retained handle.
+Authenticate the recipient before each read or subscription and look up
+its retained handle.
 `browser.query_guest(guest, args, now_ms, exchange)` sends
 `AppGuestQueryAsk(guest, args)` and decodes the single Runner view in
 `AppResultAnswer`. The host selects the original offer and supplies the
 Runner permission Caller. Its issuer is 2 and its stable subject is
 `browser.guest_subject(guest.issuer, selection.scope.install_id, recipient)`.
 The recipient cannot supply a different offer or Caller.
+
+For live delivery dedicate one authenticated operator connection to
+`browser.subscribe_guest(guest, args, now_ms, exchange)`. Keep it open
+after `AppGuestSubscribeAsk(guest, args)`. The first
+`AppGuestFrameAnswer(frame)` supplies a Holder Batch with one
+`Complete` for sub 1. Pass each subsequent answer on that connection to
+`browser.guest_frame(answer)` for a matching `Delta` or replacement
+`Complete` in release order. No further read request is needed.
+With an `OperatorClient`, use `operator.open_guest_stream(client, until)`
+with a deadline covering the stream. Supply
+`operator.guest_exchange(mut stream, take ask)` as both exchange callbacks
+and read updates with `operator.next_guest_answer(mut stream)`. The
+one-shot `operator.exchange` closes after a single reply.
+
+The host sends Runner a Query-only `SubscribePermission` under the same
+guest subject and exact selection. It matches each `PlacePermissionFrame`
+to its child and ticket and rechecks the owner key, approval, installation,
+birth, activation, generation, offer and any site review before forwarding.
+The stream ends at the earlier of grant or review expiry, bounded by the
+original monotonic deadline. A lost binding or withdrawn grant cancels the
+ticket and discards late frames. Clear the image on terminal `ErrorAnswer`
+or disconnect. A new subscription starts with a fresh image.
+
+To stop one stream, call `browser.unsubscribe_guest(guest, exchange)` on
+that connection. Send `AppGuestUnsubscribeAsk(guest)`, discard any
+intervening frames and return `AppGuestUnsubscribedAnswer` to the helper.
+Finish with `operator.close_guest_stream(take stream)`. Closing without
+unsubscribing also cancels its ticket. Other subscriptions and the guest
+grant remain usable.
 
 For a browser handoff selecting a recovered transaction, the issuer can
 submit a recipient's action after redemption. Verify the recipient before
@@ -545,8 +575,8 @@ host. `AppGuestEndAsk(guest)` requires the same owner key and returns
 is lost. Withdrawal, expiry, owner key or site revocation, replacement of
 the checked binding and host restart invalidate outstanding codes and
 cookies. The host closes in-flight Front exchanges and cancels pending
-queries and transactions. The host refuses further issuance, dispatch
-and receipt recovery under the withdrawn grant. A late reply cannot
+queries, subscriptions and transactions. The host refuses further
+issuance, dispatch and receipt recovery under the withdrawn grant. A late reply cannot
 resume delivery. A transaction already committed remains committed.
 Other live approvals remain independent.
 

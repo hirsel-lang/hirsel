@@ -948,6 +948,61 @@ fn guest_read_once(mut r: Rig, f: GuestFixture, guest: operator.AppGuest) waits 
     assert(body == b"event")
 }
 
+fn guest_subscription_delivery(
+    r: Rig,
+    from: u64,
+) -> (launcher.Child, runner.HubTicket, runner.PermissionContext) {
+    let mut found: Option[(launcher.Child, runner.HubTicket, runner.PermissionContext)] = None
+    for i in from .. list.len(r.asked) {
+        if let Command(child, HostAppDelivery(ticket, _, raw)) = view r.asked[i] {
+            let codec: std.codec.Codec[runner.FrontDelivery] = std.codec.of()
+            let delivery = result.unwrap(std.codec.decode(codec, raw))
+            let SubscribePermission(context, _, _) = view delivery.request else {
+                fail("guest subscription did not use SubscribePermission")
+            }
+            expect(option.is_none(found), "guest subscription was delivered twice")
+            found = Some((clone(child), ticket, clone(context)))
+        }
+    }
+    option.unwrap(take found)
+}
+
+fn guest_live_frame(version: u64, take body: Bytes) -> runner.Frame {
+    let frame: runner.Frame = Batch(
+        version,
+        Holder,
+        0,
+        [Complete(1, take body, [], [])],
+        [],
+        [],
+        [],
+        None,
+        None,
+    )
+    frame
+}
+
+fn guest_frame_count(r: Rig, conn: u64) -> u64 {
+    let mut count = 0u64
+    for answer in got_on(r, conn) {
+        if let AppGuestFrameAnswer(_) = answer {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn guest_cancelled(r: Rig, mark: u64, target: launcher.Child, ticket: runner.HubTicket) -> bool {
+    for i in mark .. list.len(r.asked) {
+        if let Command(child, HostCallCancel(id)) = view r.asked[i] {
+            if ticket == id && launcher.same_child(child, target) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 type GuestStop =
     EndGuest
     | RevokeReview
@@ -970,6 +1025,9 @@ fn guest_stop_case(c: Clock, rnd: Random, stop: GuestStop, transact: bool) waits
     let birth = view site.birth.name
     let (guest, form) = guest_issue(mut r, f, 5000)
     let (other, pending) = guest_issue(mut r, f, 5000)
+    let watch = operator.AppGuestSubscribeAsk(clone(guest), plan_bytes(8u64))
+    let early = pairing_as(mut r, f.owner, watch)
+    assert(errored(r, early, DeniedClass))
     let cookie = browser_law_http(mut r, f.hub, birth, site.authority, site.publication, form.code)
     assert(result
         .is_err(browser_authorize(mut r.h, birth, BrowserAsset, "https://other.example", cookie)))
@@ -1014,6 +1072,18 @@ fn guest_stop_case(c: Clock, rnd: Random, stop: GuestStop, transact: bool) waits
     let from = list.len(r.asked)
     let waiting = pairing_as(mut r, f.owner, ask)
     let (target, ticket, _) = hosted_delivery(r, from)
+    let start = list.len(r.asked)
+    let stream = pairing_as(mut r, f.owner, watch)
+    let live = if transact {
+        assert(errored(r, stream, DeniedClass))
+        None
+    } else {
+        let (to, id, context) = guest_subscription_delivery(r, start)
+        assert(launcher.same_child(to, target) && id != ticket && context.grant == guest.id)
+        feed(mut r, [Placed(take to, PlacePermissionFrame(id, guest_live_frame(1, b"live")))])
+        assert(guest_frame_count(r, stream) == 1 && guest_can_emit(r.h, stream, r.now))
+        Some(id)
+    }
     let mark = list.len(r.asked)
     match stop {
         EndGuest => {
@@ -1074,6 +1144,19 @@ fn guest_stop_case(c: Clock, rnd: Random, stop: GuestStop, transact: bool) waits
             } else {
                 r.now.mono_ns = std.clock.deadline_after_ms(r.now.mono_ns, 5000)
             }
+            if let Some(id) = live {
+                assert(!guest_can_emit(r.h, stream, r.now))
+                feed(
+                    mut r,
+                    [
+                        Placed(
+                            clone(target),
+                            PlacePermissionFrame(id, guest_live_frame(2, b"expired")),
+                        ),
+                    ],
+                )
+                assert(guest_cancelled(r, mark, target, id))
+            }
             let orders = tick(mut r.h, r.now)
             pump(mut r, take orders)
         },
@@ -1099,6 +1182,12 @@ fn guest_stop_case(c: Clock, rnd: Random, stop: GuestStop, transact: bool) waits
             BrowserReply(4, ..) => fail("late asset escaped"),
             _ => (),
         }
+    }
+    if let Some(id) = live {
+        assert(guest_cancelled(r, mark, target, id) && !map.contains(r.h.calls.apps, id))
+        assert(!guest_can_emit(r.h, stream, r.now))
+        feed(mut r, [Placed(clone(target), PlacePermissionFrame(id, guest_live_frame(3, b"late")))])
+        assert(guest_frame_count(r, stream) == 1 && errored(r, stream, DeniedClass))
     }
     assert(released && cancelled && !map.contains(r.h.calls.apps, ticket))
     assert(consult_cancelled && head_closed && !map.contains(r.h.front_relay_tickets, consult))
@@ -1141,7 +1230,17 @@ fn browser_guest_withdrawal_cancels_reads_and_queries(
 ) -> Result[(), ()] waits {
     let stops: List[
         GuestStop,
-    ] = [EndGuest, RevokeReview, RevokeOwner, ReplaceGeneration, WallExpiry, MonoExpiry]
+    ] = [
+        EndGuest,
+        RevokeReview,
+        RevokeOwner,
+        ReplaceGeneration,
+        ReplaceBirth,
+        ReplaceActivation,
+        ReplaceOffer,
+        WallExpiry,
+        MonoExpiry,
+    ]
     for stop in stops {
         guest_stop_case(c, rnd, stop, false)
     }
@@ -1193,6 +1292,40 @@ fn browser_guest_reader_binds_one_hosted_query(c: Clock, rnd: Random) -> Result[
             && runner.permission_caller(context).subject == subject,
     )
     assert(map.len(r.h.sessions) == 0 && map.len(r.h.browser_tokens) == 0)
+    let watch = operator.AppGuestSubscribeAsk(clone(guest), plan_bytes(7u64))
+    let denied = pairing_as(mut r, Uid(1001u32), watch)
+    assert(errored(r, denied, DeniedClass))
+    let mark = list.len(r.asked)
+    let first = pairing_as(mut r, owner, watch)
+    let (_, a, _) = guest_subscription_delivery(r, mark)
+    let mark = list.len(r.asked)
+    let second = pairing_as(mut r, owner, watch)
+    let (_, b, _) = guest_subscription_delivery(r, mark)
+    let mut wrong = clone(child)
+    wrong.group.incarnation += 1
+    feed(
+        mut r,
+        [
+            Placed(take wrong, PlacePermissionFrame(a, guest_live_frame(1, b"wrong child"))),
+            Placed(clone(child), PlacePermissionFrame(ticket, guest_live_frame(1, b"one shot"))),
+        ],
+    )
+    assert(guest_frame_count(r, first) == 0 && guest_frame_count(r, waiting) == 0)
+    let mark = list.len(r.asked)
+    hang_up(mut r, first)
+    assert(guest_cancelled(r, mark, child, a) && !guest_cancelled(r, mark, child, b))
+    assert(!map.contains(r.h.calls.apps, a) && map.contains(r.h.calls.apps, ticket))
+    feed(
+        mut r,
+        [
+            Placed(clone(child), PlacePermissionFrame(a, guest_live_frame(2, b"late"))),
+            Placed(clone(child), PlacePermissionFrame(b, guest_live_frame(2, b"sibling"))),
+            Placed(clone(child), PlaceCallAnswer(b, b"\x04")),
+            Placed(clone(child), PlacePermissionFrame(b, guest_live_frame(3, b"late"))),
+        ],
+    )
+    assert(guest_frame_count(r, first) == 0 && guest_frame_count(r, second) == 1)
+    assert(!map.contains(r.h.calls.apps, b) && errored(r, second, BusyClass))
     let end = pairing_as(mut r, owner, AppGuestEndAsk(clone(guest)))
     let AppAcceptedAnswer = got_on(r, end)[0] else {
         fail("guest withdrawal refused")
