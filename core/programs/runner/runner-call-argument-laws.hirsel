@@ -37,9 +37,10 @@ fn empty_argument(
 fn argument_law_slots[A: codec](
     mut rig: W3cRig,
     f: StaticFn[fn(mut store.Tx, W3cHandles, Caller, take A) -> Result[u64, u32]],
+    allowance: u64,
 ) -> Bytes {
-    result.unwrap(transact_recovered(mut rig.head.r, f, 65536, DEFAULT_STEPS))
-    result.unwrap(transact_unrecovered(mut rig.head.r, f, 65536, DEFAULT_STEPS))
+    result.unwrap(transact_recovered(mut rig.head.r, f, allowance, DEFAULT_STEPS))
+    result.unwrap(transact_unrecovered(mut rig.head.r, f, allowance, DEFAULT_STEPS))
     let count = list.len(rig.head.r.t.exported)
     let key = http_law_key(rig.head.r.t.exported[count - 2])
     wire_know(mut rig.owner, rig.head.r, clone(key))
@@ -147,8 +148,8 @@ fn law_call_argument_bounds(
     trace_sink: Telemetry,
 ) -> bool waits {
     let mut rig = w3c_rig(tasks, clock, random, trace_sink)
-    let empty = argument_law_slots(mut rig, empty_argument)
-    let sized_entry = argument_law_slots(mut rig, argument_size)
+    let empty = argument_law_slots(mut rig, empty_argument, 65536)
+    let sized_entry = argument_law_slots(mut rig, argument_size, 65536)
     rig.owner.budget = ARG_LAW_LIMIT
     for n in [0u64, ARG_LAW_LIMIT - 1, ARG_LAW_LIMIT, ARG_LAW_LIMIT + 1] {
         let raw = argument_law_bytes(n)
@@ -254,6 +255,125 @@ fn call_argument_bounds(
     }
 }
 
+fn nested_argument_count(
+    mut tx: store.Tx,
+    h: W3cHandles,
+    author: Caller,
+    take items: List[ArgumentLawInput],
+) -> Result[u64, u32] {
+    w3c_put(mut tx, h, author, int.narrow(list.len(items)))
+}
+
+fn ordered_argument_refusal(rig: W3cRig, key: Bytes, raw: Bytes) -> Option[Refusal] {
+    let item = QueueCallItem(
+        handle: 1u64,
+        epoch: 1u64,
+        position: 0u64,
+        key: clone(key),
+        slot: 4u32,
+        arg: clone(raw),
+        trace: None,
+        deadline_ms: 10000u32,
+    )
+    let digest = store.request_digest(key, raw)
+    let plan = result
+        .unwrap(wire_plan_ordered_at(
+        rig.owner,
+        rig.head.r,
+        w3c_stream(rig, 1u32),
+        false,
+        take item,
+        Some(digest),
+        0u64,
+        0u64,
+    ))
+    let PlannedOrdered(1u64, QueueCall(take sent), take why) = take plan else {
+        fail("missing ordered call")
+    }
+    assert(sent.arg == raw)
+    take why
+}
+
+@test
+fn nested_argument_validation_budget(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, trace_sink)
+    let allowance = 8388608u64
+    let key = argument_law_slots(mut rig, nested_argument_count, allowance)
+    let http = http_reg_data(rig.head.r)
+    let budget = rig.owner.budget
+    let mut encoded: Bytes = list.new()
+    std.codec.put_u32(mut encoded, 80u32)
+    for _ in 0u64 .. 80u64 {
+        list.append(mut encoded, argument_law_bytes(8192u64))
+    }
+    let mut raw = option.unwrap(chunked_argument(clock, encoded, budget)?)
+    let size = list.len(raw)
+    assert(size > rig.owner.origin.frame_max && size < budget)
+    let before = store.version(store.snapshot(rig.head.db))
+    let codec: std.codec.Codec[List[ArgumentLawInput]] = std.codec.of()
+    let small = checked_argument(codec, size, DEFAULT_STEPS)
+    let Some(Budget(room)) = validate_argument(small, raw, budget) else {
+        return Error("the registered validation allowance must constrain the decoder")
+    }
+    assert(room.requested > room.available)
+    rig.owner.budget = size
+    let last = rig.owner.seat.last
+    let refused = w3c_send(mut rig, 1u32, 0u64, 4u32, clone(raw))
+    assert(w3c_answer(refused, last, w3c_stream(rig, 1u32), 0u64, Refused(Budget(room))))
+    let Some(Budget(short)) = ordered_argument_refusal(rig, key, raw) else {
+        return Error("ordered validation must respect the session budget")
+    }
+    assert(short.requested == room.requested && short.available == room.available)
+    let local = argument_law_local(mut rig, 5u32, clone(raw))
+    let Batch(_, _, _, _, _, locals, _, _, _) = view local else {
+        return Error("missing local refusal")
+    }
+    let Refused(Budget(local_room)) = locals[0].outcome else {
+        return Error("local validation must respect the session budget")
+    }
+    assert(local_room.requested == room.requested && local_room.available == room.available)
+    assert(store.version(store.snapshot(rig.head.db)) == before)
+    rig.owner.budget = budget
+    let context = admitted(law_caller(1), None, [clone(key)], 0, 0, budget, size)
+    result.unwrap(http_reg_validate_call(http, context, key, raw, 10000))
+    assert(option.is_none(ordered_argument_refusal(rig, key, raw)))
+    let answer = w3c_send(mut rig, 2u32, 0u64, 4u32, clone(raw))
+    assert(w3c_answer(answer, before + 1, w3c_stream(rig, 2u32), 0u64, w3c_ok(before + 1)))
+    let after = before + 2
+    let committed = argument_law_local(mut rig, 5u32, clone(raw))
+    let Batch(at, _, _, _, _, replies, _, _, _) = view committed else {
+        return Error("missing local answer")
+    }
+    let Returned(_) = view replies[0].outcome else {
+        return Error("local validation refused a funded argument")
+    }
+    assert(at == after)
+    let reader = result.unwrap(store.reader(rig.head.db))
+    assert(
+        result.unwrap(store.get(reader, store.snapshot(rig.head.db), rig.head.h.data, 0))
+            == Some(80u32),
+    )
+    list.push(mut raw, 0u8)
+    let Error(Budget(over)) = http_reg_validate_call(http, context, key, raw, 10000) else {
+        return Error("HTTP must check argument length before decoding")
+    }
+    assert(over.requested == size + 1 && over.available == size)
+    rig.owner.budget = size
+    let oversized = w3c_send(mut rig, 3u32, 0u64, 4u32, clone(raw))
+    assert(w3c_answer(oversized, after, w3c_stream(rig, 3u32), 0u64, Refused(Budget(over))))
+    rig.owner.budget = budget
+    let malformed = w3c_send(mut rig, 4u32, 0u64, 4u32, take raw)
+    let trailing = Bad(kind: 4u32, at: size)
+    assert(w3c_answer(malformed, after, w3c_stream(rig, 4u32), 0u64, Refused(Malformed(trailing))))
+    w3c_close(take rig)
+    Ok(())
+}
+
 fn argument_claim_key(n: u64) -> store.ClaimKey {
     let mut token = string.from("case-")
     string.push(mut token, "\(n)")
@@ -313,8 +433,8 @@ fn argument_disk_entries(mut rig: W3cRig) -> (Bytes, Bytes) {
         caller = arc.new(law_caller(1))
     }
     rig.head.publish_images = false
-    let empty = argument_law_slots(mut rig, empty_argument)
-    let sized_entry = argument_law_slots(mut rig, argument_size)
+    let empty = argument_law_slots(mut rig, empty_argument, 65536)
+    let sized_entry = argument_law_slots(mut rig, argument_size, 65536)
     argument_law_binding(mut rig.head.r, empty, true)
     argument_law_binding(mut rig.head.r, sized_entry, false)
     (take empty, take sized_entry)
@@ -571,6 +691,17 @@ fn call_argument_crash_recovery(
 
 @test
 fn native_chunked_argument_grant(clock: Clock) -> Result[(), String] waits {
+    let inline_max = WIRE_FRAME_MAX - CALL_FRAME_HEADER_BYTES - CALL_ITEM_HEADER_BYTES
+    let logical = 4u64 * 1024u64 * 1024u64
+    for length in [inline_max, inline_max + 1u64, logical, logical + 1u64] {
+        let assembled = chunked_argument(clock, argument_law_bytes(length), logical)?
+        assert(option.is_some(assembled) == (length <= logical))
+    }
+    Ok(())
+}
+
+fn chunked_argument(clock: Clock, raw: Bytes, logical: u64) -> Result[Option[Bytes], String] waits {
+    let length = list.len(raw)
     let frame_max = WIRE_FRAME_MAX
     let inline_max = frame_max - CALL_FRAME_HEADER_BYTES - CALL_ITEM_HEADER_BYTES
     let mut keys: Bytes = list.new()
@@ -578,131 +709,124 @@ fn native_chunked_argument_grant(clock: Clock) -> Result[(), String] waits {
     list.append(mut keys, b"key")
     let mode: DigestIngress = BoundSlots(box
         .new(DigestSlots(activation: 0u64, keys: arc.new(take keys), offsets: [0u64])))
-    let logical = 4u64 * 1024u64 * 1024u64
-    for length in [inline_max, inline_max + 1u64, logical, logical + 1u64] {
-        let raw = argument_law_bytes(length)
-        let expected = store.request_digest(b"key", raw)
-        let charge = client_start_cost(length, CALL_ITEM_HEADER_BYTES, frame_max)
-        let room = CreditAmount(calls: 1u64, byte_count: charge)
-        let mut ledger = place_credit(room, 1u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
-        let want = WindowWant(calls: 1u32, byte_count: charge, head_bytes: int.narrow(charge))
-        let epoch = credit_join(mut ledger, b"caller", want, one_reply_bound(DEFAULT_REPLY_MAX))
-        let _ = credit_raises(mut ledger)
-        let (
-            to,
-            frames,
-        ): (Sender[wire_client.Command], Receiver[wire_client.Command]) = channel.new(32u64)
-        let window = wire_client.ClientWindow(
-            epoch,
-            grant: credit_totals(option.unwrap(seat_value(ledger.peers, epoch)).window),
-            frame_max: int.narrow(frame_max),
-            argument_max: int.narrow(length),
-            item_max: int.narrow(charge),
-            spent_calls: 0u64,
-            spent_bytes: 0u64,
-            reported: want,
-        )
-        let start = inline_stream(CallItem(
-            stream: store.StreamId(t: 123u64, n: 1u64),
-            p: 0u64,
-            slot: 0u32,
-            deadline_ms: 60000u32,
-            arg: clone(raw),
-            trace: None,
-        ))
-        assert(wire_client.send_starts(to, [take start], window))
-        let Send(take start_frame) = result.unwrap(channel.try_receive(frames)) else {
-            return Error("missing Start")
-        }
-        let packet = link_law_frame(start_frame)
-        assert(list.len(packet) == frame_max)
-        assert(result
-            .is_err(wire_call_cost(
-            packet,
-            CreditAmount(calls: 1u64, byte_count: charge - 1u64),
-            frame_max,
-        )))
-        let mut hashes = argument_hashes()
-        let trailer = result.unwrap(call_digest_trailer(packet, mode, mut hashes))
-        let (
-            release,
-            returned,
-        ): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(2u64)
-        let Some(
-            Decoded(take frame, at, take parts, take backing),
-        ) = result
-            .unwrap(wire_message(
-            packet,
-            trailer,
-            frame_max,
-            0u64,
-            clock,
-            epoch,
-            release,
-            None,
-            mut ledger,
-        )) else {
-            return Error("Start did not consume the grant")
-        }
-        assert(credit_available(ledger, epoch) == NO_CREDIT)
-        let mut partial: Map[u64, HeldArgument] = map.new()
-        let mut draining: Map[u64, (u32, u32)] = map.new()
-        let assembled = assemble_starts(
-            map.new(),
-            mut partial,
-            charge,
-            logical,
-            take frame,
-            at,
-            take parts,
-            take backing,
-        )
-        if length > logical {
-            if let Error(1008u16) = take assembled {} else {
-                return Error("over-limit Start was admitted")
-            }
-            assert(map.len(partial) == 0u64)
-            continue
-        }
-        let mut completed = result.unwrap(take assembled)
-        let mut offset = inline_max
-        while offset < length {
-            if let Some(Fragment) = completed {} else {
-                return Error("incomplete input escaped")
-            }
-            if let Error(Empty) = channel.try_receive(returned) {} else {
-                return Error("early credit return")
-            }
-            let Send(take piece) = result.unwrap(channel.try_receive(frames)) else {
-                return Error("missing piece")
-            }
-            let CallPiece(0u64, start_at, bytes_in_piece) = view piece else {
-                return Error("wrong send ID")
-            }
-            assert(int.widen(start_at) == offset)
-            let size = list.len(bytes_in_piece)
-            offset += size
-            let payload = link_law_frame(piece)
-            assert(size == frame_max - CALL_PIECE_HEADER_BYTES || offset == length)
-            let stamp = result.unwrap(piece_digest_trailer(payload, frame_max, mut hashes))
-            completed = result
-                .unwrap(assemble_piece(mut draining, mut partial, payload, stamp, frame_max, 1u64))
-        }
-        let Some(Decoded(Call(starts, _), 0u64, take parts, _)) = take completed else {
-            return Error("missing complete call")
-        }
-        let StreamStart(declared, item) = view starts[0u64] else {
-            return Error("wrong call kind")
-        }
-        assert(int.widen(declared) == length && item.arg == raw)
-        assert(map.len(partial) == 0u64 && map.len(hashes.partial) == 0u64)
-        let held = option.unwrap(deque.get(parts, 0u64))
-        assert(held.digest == Some(expected) && int.widen(held.owner.byte_count) == charge)
-        if let Error(Empty) = channel.try_receive(frames) {} else {
-            return Error("extra piece")
-        }
+    let expected = store.request_digest(b"key", raw)
+    let charge = client_start_cost(length, CALL_ITEM_HEADER_BYTES, frame_max)
+    let room = CreditAmount(calls: 1u64, byte_count: charge)
+    let mut ledger = place_credit(room, 1u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+    let want = WindowWant(calls: 1u32, byte_count: charge, head_bytes: int.narrow(charge))
+    let epoch = credit_join(mut ledger, b"caller", want, one_reply_bound(DEFAULT_REPLY_MAX))
+    let _ = credit_raises(mut ledger)
+    let (
+        to,
+        frames,
+    ): (Sender[wire_client.Command], Receiver[wire_client.Command]) = channel.new(32u64)
+    let window = wire_client.ClientWindow(
+        epoch,
+        grant: credit_totals(option.unwrap(seat_value(ledger.peers, epoch)).window),
+        frame_max: int.narrow(frame_max),
+        argument_max: int.narrow(length),
+        item_max: int.narrow(charge),
+        spent_calls: 0u64,
+        spent_bytes: 0u64,
+        reported: want,
+    )
+    let start = inline_stream(CallItem(
+        stream: store.StreamId(t: 123u64, n: 1u64),
+        p: 0u64,
+        slot: 0u32,
+        deadline_ms: 60000u32,
+        arg: clone(raw),
+        trace: None,
+    ))
+    assert(wire_client.send_starts(to, [take start], window))
+    let Send(take start_frame) = result.unwrap(channel.try_receive(frames)) else {
+        return Error("missing Start")
     }
-    Ok(())
+    let packet = link_law_frame(start_frame)
+    assert(list.len(packet) == frame_max)
+    assert(result
+        .is_err(wire_call_cost(
+        packet,
+        CreditAmount(calls: 1u64, byte_count: charge - 1u64),
+        frame_max,
+    )))
+    let mut hashes = argument_hashes()
+    let trailer = result.unwrap(call_digest_trailer(packet, mode, mut hashes))
+    let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(2u64)
+    let Some(
+        Decoded(take frame, at, take parts, take backing),
+    ) = result
+        .unwrap(wire_message(
+        packet,
+        trailer,
+        frame_max,
+        0u64,
+        clock,
+        epoch,
+        release,
+        None,
+        mut ledger,
+    )) else {
+        return Error("Start did not consume the grant")
+    }
+    assert(credit_available(ledger, epoch) == NO_CREDIT)
+    let mut partial: Map[u64, HeldArgument] = map.new()
+    let mut draining: Map[u64, (u32, u32)] = map.new()
+    let assembled = assemble_starts(
+        map.new(),
+        mut partial,
+        charge,
+        logical,
+        take frame,
+        at,
+        take parts,
+        take backing,
+    )
+    if length > logical {
+        if let Error(1008u16) = take assembled {} else {
+            return Error("over-limit Start was admitted")
+        }
+        assert(map.len(partial) == 0u64)
+        return Ok(None)
+    }
+    let mut completed = result.unwrap(take assembled)
+    let mut offset = inline_max
+    while offset < length {
+        if let Some(Fragment) = completed {} else {
+            return Error("incomplete input escaped")
+        }
+        if let Error(Empty) = channel.try_receive(returned) {} else {
+            return Error("early credit return")
+        }
+        let Send(take piece) = result.unwrap(channel.try_receive(frames)) else {
+            return Error("missing piece")
+        }
+        let CallPiece(0u64, start_at, bytes_in_piece) = view piece else {
+            return Error("wrong send ID")
+        }
+        assert(int.widen(start_at) == offset)
+        let size = list.len(bytes_in_piece)
+        offset += size
+        let payload = link_law_frame(piece)
+        assert(size == frame_max - CALL_PIECE_HEADER_BYTES || offset == length)
+        let stamp = result.unwrap(piece_digest_trailer(payload, frame_max, mut hashes))
+        completed = result
+            .unwrap(assemble_piece(mut draining, mut partial, payload, stamp, frame_max, 1u64))
+    }
+    let Some(Decoded(Call(starts, _), 0u64, take parts, _)) = take completed else {
+        return Error("missing complete call")
+    }
+    let StreamStart(declared, item) = view starts[0u64] else {
+        return Error("wrong call kind")
+    }
+    assert(int.widen(declared) == length && item.arg == raw)
+    assert(map.len(partial) == 0u64 && map.len(hashes.partial) == 0u64)
+    let held = option.unwrap(deque.get(parts, 0u64))
+    assert(held.digest == Some(expected) && int.widen(held.owner.byte_count) == charge)
+    if let Error(Empty) = channel.try_receive(frames) {} else {
+        return Error("extra piece")
+    }
+    Ok(Some(clone(item.arg)))
 }
 
 @test
