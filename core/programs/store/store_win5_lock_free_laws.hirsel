@@ -148,6 +148,152 @@ fn win5_shared_unit_worker(take req: Win5UnitReq) -> Result[(), Error] waits {
     Ok(())
 }
 
+fn win5_long_key(i: u64) -> Bytes {
+    let widths: Inline[u64, 3] = [9, 17, 73]
+    let family = i / 64
+    let mut key: Bytes = list.with_capacity(128)
+    list.fill(mut key, widths[family], int.truncate(0x61u64 + family))
+    list.put_word_be(mut key, splitmix64(i / 8))
+    list.put_word_be(mut key, 0u64)
+    list.put_word_be(mut key, i * 2)
+    take key
+}
+
+fn win5_long_value(i: u64, pass: u64) -> Bytes {
+    win5_payload(
+        i * 3 + pass,
+        if i % 13 == 0 {
+            1550u64
+        } else {
+            124u64
+        },
+    )
+}
+
+fn win5_verify_long_keys(
+    r: Reader,
+    s: Snapshot,
+    rows: Table[Bytes, Bytes],
+    pass: u64,
+) -> Result[(), Error] waits {
+    assert(count_at(r, s, rows, Unbounded, Unbounded)? == 192)
+    with_bound_table(
+        r,
+        s,
+        rows,
+        scoped fn(bound: BoundTable[Bytes, Bytes]) -> Result[(), Error] waits {
+            for j in 0u64 .. 192 {
+                let i = (j * 73) % 192
+                let mut key = win5_long_key(i)
+                let want = Some(win5_long_value(
+                    i,
+                    if i < 8 {
+                        pass
+                    } else {
+                        0u64
+                    },
+                ))
+                assert(get_bound(bound, key)? == want)
+                assert(
+                    visit_bound_bytes(
+                        bound,
+                        key,
+                        scoped fn(value: Option[View[Bytes]]) -> bool {
+                            win5_eq_oracle(want, value)
+                        },
+                    )?,
+                )
+                assert(get(r, s, rows, key)? == want)
+                let last = list.len(key) - 1
+                key[last] += 1
+                assert(get_bound(bound, key)? == None)
+                assert(
+                    visit_bound_bytes(
+                        bound,
+                        key,
+                        scoped fn(value: Option[View[Bytes]]) -> bool {
+                            option.is_none(value)
+                        },
+                    )?,
+                )
+            }
+            Ok(())
+        },
+    )
+}
+
+fn win5_long_reads(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, win2_open_options())?
+    let _ = law_table(mut db, "prefixes", std.codec.key_bytes(), std.codec.of_bytes())?
+    let rows = table(mut db, "prefixes", std.codec.key_bytes(), std.codec.of_bytes())?
+    let main = main_branch(db)
+    let mut previous: Option[SharedCapture] = None
+    for pass in 0u64 .. 2 {
+        let chunks = if pass == 0 {
+            24u64
+        } else {
+            1u64
+        }
+        for chunk in 0 .. chunks {
+            let committed = run(
+                mut db,
+                None,
+                (copy_env(rows), chunk, pass),
+                fn(mut tx: Tx, env: (Table[Bytes, Bytes], u64, u64)) -> Result[(), Error] {
+                    for j in 0u64 .. 8 {
+                        let i = if env.2 == 0 {
+                            ((env.1 * 8 + j) * 73) % 192
+                        } else {
+                            j
+                        }
+                        let key = win5_long_key(i)
+                        put(mut tx, env.0, key, b"overwrite")?
+                        put(mut tx, env.0, key, win5_long_value(i, env.2))?
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = committed else {
+                fail("long-key batch refused")
+            }
+            let live = if chunk + 1 == chunks {
+                db_share_after(
+                    mut db,
+                    main,
+                    match view previous {
+                        Some(old) => Some(view old),
+                        None => None,
+                    },
+                )?
+            } else {
+                continue
+            }
+            assert(ticket_acknowledged(db, done.ticket)?)
+            if pass != 0 {
+                assert(capture.shared_reused_leaves(live.inner) != 0)
+            }
+            let same = db_share_after(mut db, main, Some(view live))?
+            assert(capture.shared_reused_leaves(same.inner) != 0)
+            assert(capture.shared_capture_id(same.inner) != capture.shared_capture_id(live.inner))
+            win5_verify_long_keys(reader(db)?, snapshot(db), rows, pass)?
+            let restored = open_shared(dir, c, read_only_opening(dir)?)?
+            for held in [take same, take restored] {
+                let ro = shared_read_only(held)?
+                win5_verify_long_keys(read_only_reader(ro, 0)?, read_only_snapshot(ro), rows, pass)?
+            }
+            if let Some(first) = view previous {
+                let ro = shared_read_only(first)?
+                win5_verify_long_keys(read_only_reader(ro, 0)?, read_only_snapshot(ro), rows, 0)?
+            }
+            previous = Some(take live)
+            let cut = checkpoint(mut db)?
+            durable(mut db, cut)?
+        }
+    }
+    close(take db)
+}
+
 @test
 fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
     d: Dir,
@@ -155,6 +301,7 @@ fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] waits {
+    win5_long_reads(d, c, r, tasks)?
     let dir = disk_test_directory(d)
     let options = win2_open_options()
     let mut db = open_funded(tasks, dir, c, r, clone(options))?
@@ -485,8 +632,9 @@ fn win5_checkpoint_cache_and_loaded_trees_retired_soundness_s03_1_l4(
     win2_verify_snapshot(old_r, old_snap, rows2, oracle_v1, 48u64, string.from("win5 L4 old_snap"))?
     drop(take old_r)
     // Leave a journal suffix. The capture itself must fence its last frame.
+    let pre_tail = db_share(mut db2, main)?
     let tail = win2_apply_step(mut db2, rows2, mut oracle_v2, 35, 48)?
-    let before_crash = db_share(mut db2, main)?
+    let before_crash = db_share_after(mut db2, main, Some(view pre_tail))?
     if !ticket_acknowledged(db2, tail)? {
         fail("win5 L4: shared head did not fence the last commit")
     }
@@ -506,6 +654,7 @@ fn win5_checkpoint_cache_and_loaded_trees_retired_soundness_s03_1_l4(
     let s3 = snapshot_of(db3, main_branch(db3))?
     win2_verify_snapshot(r3, s3, rows3, oracle_v2, 48u64, string.from("win5 L4 reopen"))?
     let fresh = db_share_after(mut db3, main, Some(view before_crash))?
+    assert(capture.shared_reused_leaves(fresh.inner) == 0)
     if shared_version(held) >= s3.head
         || shared_version(fresh) != s3.head
         || shared_version(before_crash) != s3.head {

@@ -274,6 +274,7 @@ pub fn db_share_after(
         catalog.stamp_after(pages.holder_next_node(db.holders))?,
         head.roots,
         open_token(db),
+        scrub_lock_inode(journal.directory(dir_state(disk_state(db)))),
         match previous {
             Some(prior) => Some(view prior.inner),
             None => None,
@@ -737,7 +738,9 @@ pub opaque scoped type BoundTable[K, V] {
     reader: View[Reader],
     snapshot: View[Snapshot],
     table: View[Table[K, V]],
-    source: BoundSource
+    source: BoundSource,
+    byte_values: bool,
+    key_buffer: View[core.Cell[Bytes]]
 }
 
 fn bound_source(s: Snapshot, id: u32) -> BoundSource in s {
@@ -776,32 +779,84 @@ pub fn with_bound_table[K, V, R](
     body: scoped[view] fn(BoundTable[K, V]) -> Result[R, Error] waits,
 ) -> Result[R, Error] waits {
     check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key)?
-    body(BoundTable(reader: view r, snapshot: view s, table: view t, source: bound_source(s, t.id)))
+    let key_buffer: core.Cell[Bytes] = cell.new(list.new())
+    body(BoundTable(
+        reader: view r,
+        snapshot: view s,
+        table: view t,
+        source: bound_source(s, t.id),
+        byte_values: std.codec.same_decoder(t.readers.codec, std.codec.of_bytes()),
+        key_buffer: view key_buffer,
+    ))
+}
+
+fn bound_lookup[K, V](bound: BoundTable[K, V], k: K) -> Result[Option[View[Bytes]], ()] in bound {
+    if !prof.enabled() {
+        return match bound.source {
+            BoundPaged => Error(()),
+            BoundEmpty => Ok(None),
+            _ => {
+                let mut key = cell.replace(bound.key_buffer, list.new())
+                if list.capacity(key) == 0 {
+                    let mut scratch: Inline[u8, 64] = [0; 64]
+                    let mut used = 0u64
+                    let Some(
+                        take spill,
+                    ) = std.codec.encode_key_inline(
+                        bound.table.key,
+                        mut scratch,
+                        mut used,
+                        k,
+                    ) else {
+                        return bound_table_row(bound.source, bytebuf.view_inline(scratch, 0, used))
+                    }
+                    key = take spill
+                } else {
+                    list.clear(mut key)
+                    std.codec.encode_key(bound.table.key, mut key, k)
+                }
+                let stored = bound_table_row(bound.source, key)
+                cell.set(bound.key_buffer, take key)
+                stored
+            },
+        }
+    }
+    Error(())
 }
 
 pub fn get_bound[K, V](bound: BoundTable[K, V], k: K) -> Result[Option[V], Error] waits {
     let t = bound.table
-    if !prof.enabled() {
-        match bound.source {
-            BoundPaged => (),
-            BoundEmpty => return Ok(None),
-            _ => {
-                let mut scratch: Inline[u8, 64] = [0; 64]
-                let mut used = 0u64
-                let spilled = std.codec.encode_key_inline(t.key, mut scratch, mut used, k)
-                let stored = match spilled {
-                    None => bound_table_row(bound.source, bytebuf.view_inline(scratch, 0, used)),
-                    Some(key) => bound_table_row(bound.source, key),
-                }
-                match stored {
-                    Ok(Some(raw)) => return Ok(Some(row_value(t.readers, t.id, raw)?)),
-                    Ok(None) => return Ok(None),
-                    Error(()) => (),
-                }
-            },
-        }
+    match bound_lookup(bound, k) {
+        Ok(Some(raw)) => Ok(Some(row_value(t.readers, t.id, raw)?)),
+        Ok(None) => Ok(None),
+        Error(()) => get_validated(bound.reader, bound.snapshot, t, k),
     }
-    get_validated(bound.reader, bound.snapshot, t, k)
+}
+
+/// Lend a byte value for the duration of a point read. Older writers and
+/// custom decoders still materialize the value using the table's reader.
+pub fn visit_bound_bytes[K, R](
+    bound: BoundTable[K, Bytes],
+    k: K,
+    visit: scoped fn(Option[View[Bytes]]) -> R,
+) -> Result[R, Error] waits {
+    let t = bound.table
+    let value = match bound_lookup(bound, k) {
+        Ok(Some(raw)) => {
+            if bound.byte_values && current_row_writer(raw)? == t.readers.current {
+                return Ok(visit(Some(current_byte_value(raw)?)))
+            }
+            row_value(t.readers, t.id, raw)?
+        },
+        Ok(None) => return Ok(visit(None)),
+        Error(()) => {
+            let Some(take decoded) = get_validated(bound.reader, bound.snapshot, t, k)? else {
+                return Ok(visit(None))
+            }
+            take decoded
+        },
+    }
+    Ok(visit(Some(view value)))
 }
 
 pub fn get[K, V](r: Reader, s: Snapshot, t: Table[K, V], k: K) -> Result[Option[V], Error] waits {
@@ -2073,22 +2128,7 @@ fn bound_table_row(source: BoundSource, key: Bytes) -> Result[Option[View[Bytes]
         BoundPaged => Error(()),
         BoundEmpty => Ok(None),
         BoundShared(state, root) => Ok(capture.shared_lookup_table_row(state, root, key)),
-        BoundResident(root) => resident_table_row(root, key),
-    }
-}
-
-fn resident_table_row(
-    root: Arc[page_layout.Page],
-    key: Bytes,
-) -> Result[Option[View[Bytes]], ()] in root {
-    match page_layout.lookup_mixed_leaf(root, key) {
-        Ok(None) => Ok(None),
-        Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
-            Some(ResidentValue(data)) => Ok(Some(data)),
-            Some(ExternalValue(_)) => Error(()),
-            None => Ok(None),
-        },
-        Error(_) => Error(()),
+        BoundResident(root) => page_layout.lookup_resident_row(root, key),
     }
 }
 
@@ -2097,7 +2137,7 @@ fn resident_point_fast(
     logical: Bytes,
 ) -> Result[Option[View[Bytes]], ()] in tree {
     if pages.tree_domain(tree) != CollectionMap {
-        return resident_table_row(tree.root, logical)
+        return page_layout.lookup_resident_row(tree.root, logical)
     }
     if list.len(logical) < 4 {
         return Ok(None)
@@ -2121,7 +2161,9 @@ fn resident_point_fast(
     }
     match edge {
         ColdPage(_) => Error(()),
-        HotPage(root) => resident_table_row(root, list.slice(logical, 4, list.len(logical))),
+        HotPage(
+            root,
+        ) => page_layout.lookup_resident_row(root, list.slice(logical, 4, list.len(logical))),
     }
 }
 

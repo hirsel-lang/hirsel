@@ -274,7 +274,20 @@ fn finalize_backing(
     tiered_in: Option[SharedTieredData],
 ) -> Result[SharedState, store.Error] {
     let keyed_roots = exact_copy(keyed_roots_in)?
-    let pages = exact_copy(pages_in)?
+    let mut pages = exact_copy(pages_in)?
+    let mut heads: List[u64] = list.new()
+    for i in 0 .. list.len(pages) {
+        let span = SharedSpan(offset: pages[i].offset, len: pages[i].len)
+        if span.offset < LEAF_TAG {
+            let raw = arena_slice(arena, span)
+            let n = page_layout.raw_count(raw)
+            if n >= 2 && result.is_ok(list.try_reserve(mut heads, n)) {
+                pages[i].heads_start = list.len(heads)
+                pages[i].heads_len = int.truncate(n)
+                page_layout.append_heads(raw, mut heads)
+            }
+        }
+    }
     let kids = exact_copy(kids_in)?
     let blobs = exact_copy(blobs_in)?
     let collections = build_collection_index(collections_root, pages, kids, blobs, arena)?
@@ -298,7 +311,10 @@ fn finalize_backing(
     for leaf in live.leaves {
         total = add_charge(total, option.unwrap(charge.shared(bytes[SharedLeaf])))?
         total = add_charge(total, seq_charge(bytes[u8], list.capacity(leaf.data))?)?
+        total = add_charge(total, seq_charge(bytes[u64], list.capacity(leaf.heads))?)?
+        total = add_charge(total, seq_charge(bytes[u32], list.capacity(leaf.body_ends))?)?
     }
+    total = add_charge(total, seq_charge(bytes[u64], list.capacity(heads))?)?
     total = add_charge(total, seq_charge(bytes[u32], list.capacity(keyed_roots))?)?
     total = add_charge(total, seq_charge(bytes[SharedPageEntry], list.capacity(pages))?)?
     total = add_charge(total, seq_charge(bytes[u32], list.capacity(kids))?)?
@@ -341,7 +357,6 @@ fn finalize_backing(
     }
 
     let backing = SharedBacking(
-        capture_id: unique.new(),
         store,
         branch,
         version,
@@ -355,14 +370,15 @@ fn finalize_backing(
         catalog_root,
         keyed_roots: take keyed_roots,
         pages: take pages,
+        heads: take heads,
         kids: take kids,
         blobs: take blobs,
         arena: take arena,
         live_open: live.opened,
+        lock_inode: live.lock_inode,
         leaves: take leaves,
         leaf_shift,
         leaf_count,
-        reused: live.reused,
         collections: take collections,
         catalog_entries: take catalog_entries,
         tiered: take tiered,
@@ -373,7 +389,7 @@ fn finalize_backing(
             shared.new(take backing)
         },
     )?
-    Ok(SharedState(backing: take shared_backing))
+    Ok(SharedState(capture_id: unique.new(), reused: live.reused, backing: take shared_backing))
 }
 
 type DirectPackWork {
@@ -467,6 +483,8 @@ fn direct_plan_page(
     list.push(
         mut work.pages,
         SharedPageEntry(
+            heads_start: 0,
+            heads_len: 0,
             offset: span.offset,
             len: span.len,
             domain: domain_to_u8(domain),
@@ -640,6 +658,7 @@ pkg fn pack_validated_shared(
 }
 
 type LiveLeaves {
+    lock_inode: u64,
     opened: Option[store.OpenToken],
     prior: Map[u64, Shared[SharedLeaf]],
     leaves: List[Shared[SharedLeaf]],
@@ -647,7 +666,7 @@ type LiveLeaves {
 }
 
 fn empty_live_leaves() -> LiveLeaves {
-    LiveLeaves(opened: None, prior: map.new(), leaves: list.new(), reused: 0)
+    LiveLeaves(lock_inode: 0, opened: None, prior: map.new(), leaves: list.new(), reused: 0)
 }
 
 fn leaf_directory(
@@ -722,30 +741,6 @@ fn leaf_directory(
     )
 }
 
-// Stamps select candidates only. Compare the entire page and each resident
-// body before reuse, even for a directory copied with the same store and
-// journal epoch. No stale pack, path, or previous descriptor is retained.
-fn same_live_leaf(page: Arc[page_layout.Page], data: Bytes, size: u64) -> bool {
-    let raw = page_layout.payload(page_layout.image_of(page))
-    let mut at = list.len(raw)
-    if list.len(data) != size || list.slice(data, 0, at) != raw {
-        return false
-    }
-    let mut i = 0u16
-    while let Some(blob) = page_layout.blob_slot(page, i) forever {
-        let HotBlob(body) = blob else {
-            return false
-        }
-        let end = at + list.len(body)
-        if list.compare_bytes(list.slice(data, at, end), body) != Equal {
-            return false
-        }
-        at = end
-        i += 1
-    }
-    true
-}
-
 fn freeze_live_leaf(
     page: Arc[page_layout.Page],
     mut live: LiveLeaves,
@@ -759,7 +754,22 @@ fn freeze_live_leaf(
         return Error(Limit(Ids))
     }
     let offset = LEAF_TAG | (index << 32)
+    types.capacity(list.try_reserve(mut live.leaves, 1))?
+    if let Some(take old) = map.remove(mut live.prior, stamp) {
+        let span = SharedSpan(offset, len: old.raw_len)
+        let mut start = span.len
+        types.capacity(list.try_reserve(mut spans, list.len(old.body_ends)))?
+        for end in old.body_ends {
+            list.push(mut spans, SharedSpan(offset: offset + int.widen(start), len: end - start))
+            start = end
+        }
+        live.reused += 1
+        list.push(mut live.leaves, take old)
+        return Ok(span)
+    }
+    let span = SharedSpan(offset, len: shared_u32(list.len(raw))?)
     let mut size = list.len(raw)
+    let mut body_ends: List[u32] = list.new()
     let mut i = 0u16
     while let Some(blob) = page_layout.blob_slot(page, i) forever {
         let HotBlob(body) = blob else {
@@ -768,20 +778,14 @@ fn freeze_live_leaf(
         types.capacity(list.try_reserve(mut spans, 1))?
         list.push(mut spans, SharedSpan(offset: offset + size, len: shared_u32(list.len(body))?))
         size = add_charge(size, list.len(body))?
-        let _ = shared_u32(size)?
+        types.capacity(list.try_reserve(mut body_ends, 1))?
+        list.push(mut body_ends, shared_u32(size)?)
         i += 1
     }
-    let span = SharedSpan(offset, len: shared_u32(list.len(raw))?)
-    types.capacity(list.try_reserve(mut live.leaves, 1))?
-    if let Some(take old) = map.remove(mut live.prior, stamp) {
-        if same_live_leaf(page, old.data, size) {
-            live.reused += 1
-            list.push(mut live.leaves, take old)
-            return Ok(span)
-        }
-    }
+    let heads = page_layout.resident_heads(page)
     let node = option.unwrap(charge.shared(bytes[SharedLeaf]))
-    let room = add_charge(node, seq_charge(bytes[u8], size)?)?
+    let index_charge = seq_charge(bytes[u64], list.len(heads))?
+    let room = add_charge(add_charge(node, index_charge)?, seq_charge(bytes[u8], size)?)?
     let slab = types.capacity(
         bound bytes room {
             let mut data: Bytes = list.with_capacity(size)
@@ -792,7 +796,14 @@ fn freeze_live_leaf(
                 }
                 list.append(mut data, body)
             }
-            shared.new(SharedLeaf(stamp, data: take data))
+            shared
+                .new(SharedLeaf(
+                stamp,
+                raw_len: span.len,
+                heads: clone(heads),
+                body_ends: take body_ends,
+                data: take data,
+            ))
         },
     )?
     list.push(mut live.leaves, take slab)
@@ -888,6 +899,8 @@ fn roots_plan_page(
     list.push(
         mut work.pages,
         SharedPageEntry(
+            heads_start: 0,
+            heads_len: 0,
             offset: span.offset,
             len: span.len,
             domain: domain_to_u8(domain),
@@ -1034,6 +1047,35 @@ pkg fn pack_roots_shared(
     )
 }
 
+fn root_matches(backing: SharedBacking, idx: u32, root: Arc[page_layout.Page]) -> bool noalloc {
+    let image = page_layout.image_of(root)
+    if idx == SHARED_NONE {
+        return page_layout.count(image) == 0
+    }
+    let prior: u64 = list.word_le(page_raw_at(backing, idx), 8)
+    prior != 0 && prior == page_layout.stamp(image)
+}
+
+fn same_live_roots(backing: SharedBacking, roots: pages.Roots) -> bool {
+    if !root_matches(backing, backing.collections_root, roots.collections.root)
+        || !root_matches(backing, backing.streams_root, roots.streams.root)
+        || !root_matches(backing, backing.catalog_root, roots.catalog.root) {
+        return false
+    }
+    let Some(keyed) = view roots.keyed else {
+        return list.len(backing.keyed_roots) == 0
+    }
+    if list.len(backing.keyed_roots) != pages.KEYED_TREE_COUNT {
+        return false
+    }
+    for i in 0 .. pages.KEYED_TREE_COUNT {
+        if !root_matches(backing, backing.keyed_roots[i], pages.keyed_tree_slot(keyed, i).root) {
+            return false
+        }
+    }
+    true
+}
+
 pkg fn pack_live_shared(
     store: store.StoreId,
     branch: u32,
@@ -1041,13 +1083,26 @@ pkg fn pack_live_shared(
     watermark: u64,
     roots: pages.Roots,
     opened: store.OpenToken,
+    lock_inode: u64,
     previous: Option[View[SharedState]],
 ) -> Result[SharedState, store.Error] {
     let mut live = empty_live_leaves()
     live.opened = Some(opened)
+    live.lock_inode = lock_inode
     if let Some(old) = previous {
         let b = view old.backing
-        if b.store == store && b.branch == branch && b.live_open == Some(opened) {
+        if b.store == store
+            && b.branch == branch
+            && b.live_open == Some(opened)
+            && lock_inode != 0
+            && b.lock_inode == lock_inode {
+            if b.version == version && b.watermark == watermark && same_live_roots(b, roots) {
+                return Ok(SharedState(
+                    capture_id: unique.new(),
+                    reused: b.leaf_count,
+                    backing: shared.share(old.backing),
+                ))
+            }
             if let Some(directory) = view b.leaves {
                 types.capacity(map.try_reserve(mut live.prior, b.leaf_count))?
                 for i in 0 .. b.leaf_count {

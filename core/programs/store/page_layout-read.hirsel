@@ -87,7 +87,7 @@ pkg fn lookup_mixed_leaf(
 ) -> Result[Option[(View[Arc[Page]], u64)], PagePtr] in root noalloc {
     let raw = view root.image.raw
     let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = search_slots(raw, key, fields)
+    let (at, hit) = indexed_search(raw, root.heads, key, fields)
     if fields & 255 == 0 {
         if hit {
             return Ok(Some((view root, at)))
@@ -102,7 +102,7 @@ pkg fn lookup_mixed_leaf(
     } else {
         at - 1
     }
-    match root.kids[child] {
+    match view root.kids[child] {
         HotPage(kid) => lookup_mixed_leaf(kid, key),
         ColdPage(ptr) => Error(ptr),
     }
@@ -335,6 +335,166 @@ fn suffix_word(b: Bytes, width: u64) -> u64 noalloc {
     word << padding
 }
 
+// Only resident pages and verified shared backings carry this directory.
+// An absent directory (including an unsuccessful reservation) uses the wire slots.
+fn fill_heads(raw: Bytes, mut heads: List[u64]) {
+    list.clear(mut heads)
+    let n = raw_count(raw)
+    if n < 2 || list.capacity(heads) < n {
+        return ()
+    }
+    append_heads(raw, mut heads)
+}
+
+pkg fn append_heads(raw: Bytes, mut heads: List[u64]) {
+    let n = raw_count(raw)
+    let base = list.len(raw) - 2 * n
+    for slot in 0 .. n {
+        let start = u16_at(raw, base + 2 * slot)
+        let width = u16_at(raw, start)
+        let at = start + 2
+        let head: u64 = if width >= 8 {
+            list.word_be(raw, at)
+        } else if width == 0 {
+            0u64
+        } else {
+            let tail: u64 = list.word_be(raw, at + width - 8)
+            tail << (64 - 8 * width)
+        }
+        list.push(mut heads, head)
+    }
+}
+
+pkg fn raw_heads(raw: Bytes) -> List[u64] {
+    let n = raw_count(raw)
+    if n < 2 {
+        return list.new()
+    }
+    let room = option.unwrap(charge.seq(bytes[u64], n))
+    let Ok(take reserved) = (
+        bound bytes room {
+            let words: List[u64] = list.with_capacity(n)
+            take words
+        }
+    ) else {
+        return list.new()
+    }
+    let mut heads = take reserved
+    append_heads(raw, mut heads)
+    take heads
+}
+
+fn refresh_heads(mut page: Page) {
+    let n = count(page.image)
+    if n > list.capacity(page.heads) {
+        let extra = n - list.len(page.heads)
+        let _ = list.try_reserve(mut page.heads, extra)
+    }
+    fill_heads(page.image.raw, mut page.heads)
+}
+
+pkg fn search_with_heads(raw: Bytes, heads: List[u64], key: Bytes) -> (u64, bool) noalloc {
+    indexed_search(raw, heads, key, list.word_le(raw, 0))
+}
+
+fn indexed_search(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> (u64, bool) noalloc {
+    let p = (fields >> 32) & 65535
+    let n = list.len(heads)
+    let width = list.len(key)
+    if n == 0 || width < p + 8 {
+        return search_slots(raw, key, fields)
+    }
+    let mut lo = first_key_slot(int.truncate(fields))
+    if p != 0 {
+        if p <= 8 {
+            let shift = 64 - p * 8
+            let stored: u64 = list.word_be(raw, HEADER + p - 8)
+            let needle: u64 = list.word_be(key, 0)
+            let prefix = stored << shift
+            let wanted = (needle >> shift) << shift
+            if prefix < wanted {
+                return (n, false)
+            }
+            if prefix > wanted {
+                return (lo, false)
+            }
+        } else {
+            match list.compare_bytes(list.slice(raw, HEADER, HEADER + p), list.slice(key, 0, p)) {
+                Less => return (n, false),
+                Greater => return (lo, false),
+                Equal => (),
+            }
+        }
+    }
+    let wanted: u64 = list.word_be(key, p)
+    let mut remaining = n - lo + 1
+    while remaining > 1 forever {
+        let half = remaining / 2
+        let next = lo + half
+        lo = if heads[next - 1] < wanted {
+            next
+        } else {
+            lo
+        }
+        remaining -= half
+    }
+    if lo == n || heads[lo] != wanted {
+        return (lo, false)
+    }
+    let at = u16_at(raw, list.len(raw) - 2 * (n - lo))
+    let tail = u16_at(raw, at)
+    if tail >= 8 {
+        match list.compare_bytes(
+            list.slice(raw, at + 10, at + 2 + tail),
+            list.slice(key, p + 8, width),
+        ) {
+            Less => (),
+            Greater => return (lo, false),
+            Equal => return (lo, true),
+        }
+    }
+    lo += 1
+    if lo == n || heads[lo] != wanted {
+        return (lo, false)
+    }
+    search_long_slots(raw, key, p, list.len(raw) - 2 * n, lo, n)
+}
+
+pkg fn lookup_resident_row(
+    root: Arc[Page],
+    key: Bytes,
+) -> Result[Option[View[Bytes]], ()] in root noalloc {
+    let raw = view root.image.raw
+    let fields: u64 = list.word_le(raw, 0)
+    let (at, hit) = indexed_search(raw, root.heads, key, fields)
+    if fields & 255 != 0 {
+        if at == 0 {
+            return Ok(None)
+        }
+        let child = if hit {
+            at
+        } else {
+            at - 1
+        }
+        return match view root.kids[child] {
+            HotPage(kid) => lookup_resident_row(kid, key),
+            ColdPage(_) => Error(()),
+        }
+    }
+    if !hit {
+        return Ok(None)
+    }
+    let cell = raw_cell_offset(raw, at)
+    if let Some(value) = raw_inline_value(raw, cell) {
+        return Ok(Some(value))
+    }
+    let slot: u16 = list.word_le(raw, cell + 41)
+    match view root.blobs[int.widen(slot)] {
+        HotBlob(contents) => Ok(Some(view contents)),
+        ColdBlob(_) => Error(()),
+    }
+}
+
 // Against a suffix of at most five bytes, the first five stored bytes
 // (zero padded) and the full suffix length settle even a prefix tie.
 fn short_order(raw: Bytes, start: u64, slot: u64) -> u64 noalloc {
@@ -562,7 +722,7 @@ pkg fn walk_position(
 ) -> Option[(View[Arc[Page]], u64, u64)] in root noalloc {
     let raw = view root.image.raw
     let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = search_slots(raw, key, fields)
+    let (at, hit) = indexed_search(raw, root.heads, key, fields)
     if fields & 255 == 0 {
         if !hit {
             return None
