@@ -2725,6 +2725,264 @@ fn sure_edge(b: ir.Body, u: Turned, settled: List[Option[bool]], t: u64) -> Opti
     }
 }
 
+// A hardware divide needs hi < d. The explicit rejection may already be gone when
+// hi is the high half of x * k with k <= d and d nonzero.
+fn division_fits(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    entry: u64,
+    hi: ir.ValueId,
+    d: ir.ValueId,
+) -> bool {
+    if let Some(limit) = bits_made(b, defs, ir.value_name(d)) && limit != 0 {
+        let at = defs[ir.value_name(hi)]
+        if at != PR_NONE && machine.inline_mul_wide(b, at) {
+            let ir.Call(call: c) = b.insts[at] else {
+                return false
+            }
+            let call = b.calls[int.widen(c.id)]
+            if b.pool[int.widen(call.results.start)] == hi {
+                for i in 0u64 .. 2 {
+                    if let Some(k) = bits_made(b, defs, pk_arg(b, call, i)) && k <= limit {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if entry == 0 || f.exc[entry] || list.len(f.preds[entry]) != 1 {
+        return false
+    }
+    let ir.Branch(condition: v, no: no, ..) = b.blocks[f.preds[entry][0]].term else {
+        return false
+    }
+    let at = defs[ir.value_name(v)]
+    int.widen::[u32, u64](b.edges[int.widen(no.id)].target.id) == entry
+        && at != PR_NONE
+        && b.insts[at] == ir.Compare(op: ir.Ge, ty: ir.U64, result: v, left: hi, right: d)
+}
+
+fn division_word(
+    inst: ir.Inst,
+    op: ir.BinaryOp,
+    a: ir.ValueId,
+    b: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let ir.Binary(op: actual, ty: ir.I64, result: r, left: x, right: y, fail: None) = inst else {
+        return None
+    }
+    if actual == op && a == x && b == y {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+type DivisionLoop: plain {
+    divisor: ir.ValueId,
+    join: u64,
+    exit: ir.EdgeId
+}
+
+// Recognize the restoring divide recurrence. Only the two words at the join can
+// escape the loop. Each other name must have exactly the uses matched here.
+fn division_loop(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    t: u64,
+) -> Option[DivisionLoop] {
+    let h = b.blocks[t]
+    let ir.Branch(condition: choose, yes: yes, no: no) = h.term else {
+        return None
+    }
+    let step: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
+    let skip = b.edges[int.widen(no.id)]
+    let join: u64 = int.widen(skip.target.id)
+    let a = b.blocks[step]
+    let j = b.blocks[join]
+    if step == 0
+        || join == 0
+        || f.exc[t]
+        || f.exc[step]
+        || f.exc[join]
+        || list.len(f.preds[t]) != 2
+        || list.len(f.preds[step]) != 1
+        || list.len(f.preds[join]) != 2
+        || a.params.len != 0
+        || j.params.len != 2
+        || a.insts.len != 2
+        || j.insts.len != 2 {
+        return None
+    }
+    let ir.Jump(out) = a.term else {
+        return None
+    }
+    let adjusted = b.edges[int.widen(out.id)]
+    let ir.Branch(condition: more, yes: again, no: exit) = j.term else {
+        return None
+    }
+    let back = b.edges[int.widen(again.id)]
+    if adjusted.target != skip.target || int.widen::[u32, u64](back.target.id) != t {
+        return None
+    }
+    let entry = if f.preds[t][0] == join {
+        f.preds[t][1]
+    } else {
+        f.preds[t][0]
+    }
+    let ir.Jump(first) = b.blocks[entry].term else {
+        return None
+    }
+    let args = b.edges[int.widen(first.id)].args
+    let start: u64 = int.widen(args.start)
+    if bits_made(b, defs, ir.value_name(b.pool[start + 2])) != Some(64u64) {
+        return None
+    }
+    let r = ir.param(b, t, 0)
+    let q = ir.param(b, t, 1)
+    let n = ir.param(b, t, 2)
+    let i: u64 = int.widen(h.insts.start)
+    let ir.Binary(
+        op: ir.Shr,
+        ty: ir.U64,
+        result: carry,
+        left: x,
+        right: top,
+        fail: None,
+    ) = b.insts[i] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Shr,
+        ty: ir.U64,
+        result: bit,
+        left: y,
+        right: shift,
+        fail: None,
+    ) = b.insts[i + 1] else {
+        return None
+    }
+    if x != r || y != q || top != shift || bits_made(b, defs, ir.value_name(top)) != Some(63u64) {
+        return None
+    }
+    let twice = division_word(b.insts[i + 2], ir.Add, r, r)?
+    let moved = division_word(b.insts[i + 3], ir.Add, twice, bit)?
+    let shifted = division_word(b.insts[i + 4], ir.Add, q, q)?
+    let ir.Compare(
+        op: ir.Eq,
+        ty: ir.U64,
+        result: wide,
+        left: high,
+        right: one,
+    ) = b.insts[i + 5] else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Ge,
+        ty: ir.U64,
+        result: fits,
+        left: value,
+        right: d,
+    ) = b.insts[i + 6] else {
+        return None
+    }
+    if high != carry
+        || value != moved
+        || bits_made(b, defs, ir.value_name(one)) != Some(1u64)
+        || b.insts[i + 7]
+            != ir.Binary(
+                op: ir.BitOr,
+                ty: ir.U64,
+                result: choose,
+                left: wide,
+                right: fits,
+                fail: None,
+            ) {
+        return None
+    }
+    let k: u64 = int.widen(a.insts.start)
+    let less = division_word(b.insts[k], ir.Sub, moved, d)?
+    let plus = division_word(b.insts[k + 1], ir.Add, shifted, one)?
+    let l: u64 = int.widen(j.insts.start)
+    let left = division_word(b.insts[l], ir.Sub, n, one)?
+    if b.insts[l + 1] != ir.Compare(op: ir.Ge, ty: ir.U64, result: more, left: left, right: one)
+        || ir.slice_list(b.pool, int.widen(skip.args.start), ir.end(skip.args)) != [moved, shifted]
+        || ir.slice_list(b.pool, int.widen(adjusted.args.start), ir.end(adjusted.args))
+            != [less, plus]
+        || ir.slice_list(b.pool, int.widen(back.args.start), ir.end(back.args))
+            != [ir.param(b, join, 0), ir.param(b, join, 1), left] {
+        return None
+    }
+    for v in [carry, bit, twice, wide, fits, choose, less, plus, more, n] {
+        if uses[ir.value_name(v)] != 1 {
+            return None
+        }
+    }
+    if uses[ir.value_name(r)] != 3
+        || uses[ir.value_name(q)] != 3
+        || uses[ir.value_name(moved)] != 3
+        || uses[ir.value_name(shifted)] != 2
+        || uses[ir.value_name(left)] != 2
+        || !division_fits(b, f, defs, entry, b.pool[start], d) {
+        return None
+    }
+    Some(DivisionLoop(divisor: d, join: join, exit: exit))
+}
+
+fn wide_divisions(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0 || b.packed.len != 0 || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.is_empty(f.headers) {
+        return None
+    }
+    let mut defs: List[u64] = []
+    let mut uses: List[u64] = []
+    let mut plans: List[(u64, DivisionLoop)] = []
+    for t in f.order {
+        if t == 0 || !f.headers[t] || b.blocks[t].params.len != 3 || b.blocks[t].insts.len != 8 {
+            continue
+        }
+        if list.is_empty(defs) {
+            defs = bound_defs(b, f)?
+            uses = pr_uses(b)
+        }
+        if let Some(plan) = division_loop(b, f, defs, uses, t) {
+            ir.push(mut plans, (t, plan))
+        }
+    }
+    if list.is_empty(plans) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let callee = intrinsic_name(mut w, "u64_div_wide")
+    for (t, plan) in plans {
+        let q = fresh_value(mut w)
+        let r = fresh_value(mut w)
+        let call = intrinsic_call(
+            mut w,
+            callee,
+            [ir.param(b, t, 0), ir.param(b, t, 1), plan.divisor],
+            [q, r],
+        )
+        let start = list.len(w.insts)
+        ir.push(mut w.insts, call)
+        ir.push(mut w.origins, b.origins[int.widen(b.blocks[t].insts.start)])
+        w.blocks[t].insts = pk_range(start, start + 1)
+        let to = fresh_edge(mut w, plan.join, [r, q])
+        w.blocks[t].term = ir.Jump(to)
+        w.blocks[plan.join].insts.len = 0
+        w.blocks[plan.join].term = ir.Jump(plan.exit)
+    }
+    without_unreached(w, mut known)
+}
+
 fn fresh_edge(mut w: ir.Body, to: u64, args: List[ir.ValueId]) -> ir.EdgeId {
     let range = pk_pool(mut w, args)
     ir.push(mut w.edges, ir.Edge(target: ir.BlockId(id: ir.narrow(to)), args: range))

@@ -4865,6 +4865,187 @@ fn check_scalar_predicates(t: String, ty: ir.Int, samples: List[u64], floating: 
 }
 
 @test
+fn invariant_flags_leave_the_loop_and_keep_state_on_every_exit() {
+    let raw = cost_bodies(
+        #|fn visit(mut log: List[u64], xs: Bytes, trace: bool, stop: u64) -> u64 {
+        #|    let mut sum = 1u64
+        #|    for i in 0u64 .. list.len(xs) {
+        #|        let x: u64 = int.widen(xs[i])
+        #|        if trace { list.push(mut log, x) }
+        #|        sum = int.wrapping_add(sum, x)
+        #|        if x == stop { return sum }
+        #|        if trace { list.push(mut log, sum) }
+        #|        sum = int.wrapping_mul(sum, 33)
+        #|    }
+        #|    sum
+        #|}
+        #|fn main() -> u64 { 0 }
+        ,
+    )
+    let done = led_loops(raw)
+    let b = view done[0]
+    let flag = ir.param(b, 0, 2)
+    let mut n = 0u64
+    let succs = cfg_succs(b)
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Branch(condition: v, ..) = b.blocks[t].term && v == flag {
+            n += 1
+            for src in 0u64 .. list.len(b.blocks) {
+                for dst in succs[src] {
+                    if dominates_block(succs, dst, src) {
+                        assert(!natural_loop_blocks_for(succs, dst, src)[t], graph.print(b))
+                    }
+                }
+            }
+        }
+    }
+    assert(n == 1, graph.print(b))
+    for len in 0u64 .. 20 {
+        let mut data: Bytes = []
+        for i in 0u64 .. len {
+            list.push(mut data, int.narrow(i))
+        }
+        for trace in [0u64, 1u64] {
+            for stop in [0u64, 7u64, 18u64, 100u64] {
+                let mut a = rn_vm()
+                let mut b = rn_vm()
+                let x = rn_make_bytes(mut a, data)
+                let y = rn_make_bytes(mut b, data)
+                let left = rn_alloc_words(mut a, [0, 0, 0])
+                let right = rn_alloc_words(mut b, [0, 0, 0])
+                let log_a = rn_alloc_words(mut a, [left])
+                let log_b = rn_alloc_words(mut b, [right])
+                let result = rn_body(mut a, raw, 0, [log_a, x, trace, stop])
+                assert(rn_body(mut b, done, 0, [log_b, y, trace, stop]) == result)
+                assert(a.status == 0 && b.status == 0)
+                let left = rn_load(a, log_a)
+                let right = rn_load(b, log_b)
+                let size = rn_load(a, left + 8)
+                assert(size == rn_load(b, right + 8))
+                for i in 0u64 .. size {
+                    assert(
+                        rn_load(a, rn_load(a, left) + 8 * i)
+                            == rn_load(b, rn_load(b, right) + 8 * i),
+                    )
+                }
+            }
+        }
+    }
+}
+
+const RESTORING_WORDS: String =
+    #|fn words(h: u64, l: u64, d: u64) -> u64 {
+    #|    match int.div_wide(h, l, d) { Some((q, r)) => q ^ r, None => 77 }
+    #|}
+    #|fn scaled(x: u64) -> u64 {
+    #|    let (h, l) = int.mul_wide(x, 1099511627771u64)
+    #|    match int.div_wide(h, l, 1099511627791u64) { Some((q, r)) => int.wrapping_sub(q, r), None => 88 }
+    #|}
+    #|fn main() -> u64 { 0 }
+    #|
+
+@test
+fn restoring_division_keeps_the_rejection_and_both_words() {
+    let raw = cost_bodies(RESTORING_WORDS)
+    let done = led_loops(raw)
+    for k in 0u64 .. 2 {
+        assert(!calls_runtime(raw[k], "u64_div_wide"))
+        assert(calls_runtime(done[k], "u64_div_wide"), graph.print(done[k]))
+    }
+    let mut state = 0xA13F3893DCEB91A1u64
+    for i in 0u64 .. 64 {
+        let _ = next_random(mut state)
+        for d in [0u64, 1u64 << i, state, int.U64_MAX] {
+            for h in [0u64, int.saturating_sub(d, 1), d, int.U64_MAX] {
+                for l in [0u64, state, int.U64_MAX] {
+                    let mut a = rn_vm()
+                    let mut b = rn_vm()
+                    let expected = rn_body(mut a, raw, 0, [h, l, d])
+                    assert(rn_body(mut b, done, 0, [h, l, d]) == expected)
+                    assert(a.status == 0 && b.status == 0)
+                    if h >= d {
+                        assert(expected == Some([77]))
+                    }
+                }
+            }
+            let mut a = rn_vm()
+            let mut b = rn_vm()
+            assert(rn_body(mut a, raw, 1, [d]) == rn_body(mut b, done, 1, [d]))
+            assert(a.status == 0 && b.status == 0)
+        }
+    }
+}
+
+@test
+fn incomplete_divides_and_weaker_guards_keep_their_loop() {
+    let raw = cost_bodies(RESTORING_WORDS)
+    for shorter in [true, false] {
+        let mut b = clone(raw[0])
+        let mut changed = false
+        for i in 0u64 .. list.len(b.insts) {
+            if shorter {
+                if let ir.Const(result: v, bits: 64) = b.insts[i] {
+                    b.insts[i] = ir.Const(result: v, bits: 63)
+                    changed = true
+                    break
+                }
+            } else if let ir.Compare(
+                op: ir.Ge,
+                ty: ir.U64,
+                result: v,
+                left: h,
+                right: d,
+            ) = b.insts[i] {
+                b.insts[i] = ir.Compare(op: ir.Gt, ty: ir.U64, result: v, left: h, right: d)
+                changed = true
+                break
+            }
+        }
+        let before: List[ir.Body] = [take b]
+        let after = led_loops(before)
+        assert(changed && !calls_runtime(after[0], "u64_div_wide"))
+        for h in [0u64, 7u64, 8u64] {
+            let args: List[u64] = [h, int.U64_MAX, 7u64]
+            let mut a = rn_vm()
+            let mut b = rn_vm()
+            assert(rn_body(mut a, before, 0, args) == rn_body(mut b, after, 0, args))
+            assert(a.status == 0 && b.status == 0)
+        }
+    }
+}
+
+@test
+fn word_differences_recover_either_addend_without_losing_traps() {
+    let raw = cost_bodies(
+        #|fn left(x: u64, y: u64) -> u64 { int.wrapping_sub(int.wrapping_add(x, y), x) }
+        #|fn right(x: u64, y: u64) -> u64 { int.wrapping_sub(int.wrapping_add(x, y), y) }
+        #|fn checked(x: u64, y: u64) -> u64 { int.wrapping_sub(x + y, x) }
+        #|fn underflow(x: u64, y: u64) -> u64 { int.wrapping_add(x, y) - y }
+        #|fn other(x: u64, y: u64) -> u64 { int.wrapping_sub(int.wrapping_add(x, y), x ^ y) }
+        #|fn main() -> u64 { 0 }
+        ,
+    )
+    let done = led_loops(raw)
+    for k in 0u64 .. 5 {
+        if k < 2 {
+            for inst in done[k].insts {
+                if let ir.Binary(..) = inst {
+                    fail("addend recomputed")
+                }
+            }
+        }
+        for x in [0u64, 1u64, 257u64, 1u64 << 63, int.U64_MAX] {
+            for y in [0u64, 1u64, 19u64, 1u64 << 63, int.U64_MAX] {
+                let mut a = rn_vm()
+                let mut b = rn_vm()
+                let want = rn_body(mut a, raw, k, [x, y])
+                assert(rn_body(mut b, done, k, [x, y]) == want && a.status == b.status)
+            }
+        }
+    }
+}
+
+@test
 fn single_order_predicates_after_closure_inlining() {
     let max = int.U64_MAX
     check_scalar_predicates("i8", ir.I8, [max - 127, max, 0, 1, 127], false)
