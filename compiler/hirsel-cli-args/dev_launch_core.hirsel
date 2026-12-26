@@ -1,5 +1,5 @@
 // Pure `hirsel dev token`, `hirsel launcher run`, and `hirsel dev` validation,
-// JWT minting, ELF64 `.hirsel_launch` inspection, registry-readiness rewriting,
+// JWT minting, ELF64 and Mach-O launch inspection, registry-readiness rewriting,
 // App session/class evaluation, and v2 NDJSON stream-end formatting shared by
 // `prepared_dev_token.hirsel`, `prepared_launcher_run.hirsel`, `prepared_dev.hirsel`,
 // and native Hirsel @test laws.
@@ -412,8 +412,9 @@ pub fn split_parent_leaf(path: String) -> Option[(String, String)] {
     Some((take parent, take leaf))
 }
 
-pub type ElfLaunchInfo {
+pub type LaunchInfo {
     valid_elf: bool,
+    valid_macho: bool,
     has_launch_section: bool,
     has_host_names: bool,
     has_atom_data: bool,
@@ -497,10 +498,10 @@ fn elf_note_backed(image: Bytes, phoff: u64, phnum: u64, addr: u64, off: u64, le
     !has_pt_note
 }
 
-pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
-    let n = list.len(image)
-    let empty = ElfLaunchInfo(
+fn empty_launch_info() -> LaunchInfo {
+    LaunchInfo(
         valid_elf: false,
+        valid_macho: false,
         has_launch_section: false,
         has_host_names: false,
         has_atom_data: false,
@@ -510,6 +511,11 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
         atom_data: list.new(),
         build_note: None,
     )
+}
+
+pub fn inspect_elf_sections(image: Bytes) -> LaunchInfo {
+    let n = list.len(image)
+    let empty = empty_launch_info()
     if n < 64u64 {
         return empty
     }
@@ -634,8 +640,9 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
     if max_end != n || (has_launch && has_atom_data && list.len(launch_data) != 8u64) {
         return empty
     }
-    ElfLaunchInfo(
+    LaunchInfo(
         valid_elf: true,
+        valid_macho: false,
         has_launch_section: has_launch,
         has_host_names: has_host_names,
         has_atom_data: has_atom_data,
@@ -645,6 +652,249 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
         atom_data: take atom_data,
         build_note,
     )
+}
+
+fn macho_word(image: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](image, at))
+}
+
+fn signing_word(image: Bytes, at: u64) -> u64 {
+    int.widen(list.word_be::[u32](image, at))
+}
+
+// Both the linker and codesign cover the executable up to the signature. Their
+// CodeDirectories can have different page sizes, identifiers and special slots.
+fn signed_pages(image: Bytes, blob: u64) -> bool {
+    let size = list.len(image) - blob
+    if size < 20 || signing_word(image, blob) != 0xfade0cc0 {
+        return false
+    }
+    let used = signing_word(image, blob + 4)
+    let count = signing_word(image, blob + 8)
+    if used > size || used < 20 || count == 0 || count > (used - 12) / 8 {
+        return false
+    }
+    let mut directory = 0u64
+    for i in 0u64 .. count {
+        let slot = blob + 12 + i * 8
+        let off = signing_word(image, slot + 4)
+        if off < 12 + count * 8 || off > used - 8 {
+            return false
+        }
+        let length = signing_word(image, blob + off + 4)
+        if length < 8 || length > used - off {
+            return false
+        }
+        if signing_word(image, slot) == 0 {
+            if directory != 0 || length < 44 {
+                return false
+            }
+            directory = blob + off
+        }
+    }
+    let cd = directory
+    if cd == 0
+        || signing_word(image, cd) != 0xfade0c02
+        || signing_word(image, cd + 32) != blob
+        || image[cd + 36] != 32
+        || image[cd + 37] != 2 {
+        return false
+    }
+    let shift = image[cd + 39]
+    if shift != 12 && shift != 14 {
+        return false
+    }
+    let page = 1u64 << int.widen::[u8, u64](shift)
+    let hashes = signing_word(image, cd + 16)
+    let pages = signing_word(image, cd + 28)
+    if hashes < 44 + 32 * signing_word(image, cd + 24)
+        || pages != (blob + page - 1) / page
+        || hashes + 32 * pages > signing_word(image, cd + 4) {
+        return false
+    }
+    for i in 0u64 .. pages {
+        let start = i * page
+        let digest = std.sha256.hash(list.slice(image, start, std.order.min(start + page, blob)))
+        let at = cd + hashes + i * 32
+        if inline.as_list(digest) != list.slice(image, at, at + 32) {
+            return false
+        }
+    }
+    true
+}
+
+fn macho_name(image: Bytes, at: u64, name: String) -> bool {
+    let n = string.byte_len(name)
+    if list.slice(image, at, at + n) != string.as_bytes(name) {
+        return false
+    }
+    for i in n .. 16 {
+        if image[at + i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+// Darwin places the grant record in __TEXT,__hirsel_policy and relocates its
+// runtime data into ordinary Mach-O sections. There is no ELF atom pool.
+fn macho_launch(image: Bytes) -> bool {
+    let n = list.len(image)
+    if !compiler_flags_core.executable_header("aarch64-apple-darwin", image) {
+        return false
+    }
+    let count = macho_word(image, 16)
+    let end = 32 + macho_word(image, 20)
+    if end > n || count > (end - 32) / 8 {
+        return false
+    }
+    let mut at = 32u64
+    let mut file_end = 0u64
+    let mut vm_end = 0u64
+    let mut text = false
+    let mut code = 0u64
+    let mut code_end = 0u64
+    let mut policy = false
+    let mut entry = 0u64
+    let mut linkedit = 0u64
+    let mut signature = 0u64
+    for _ in 0u64 .. count {
+        if end - at < 8 {
+            return false
+        }
+        let cmd = macho_word(image, at)
+        let size = macho_word(image, at + 4)
+        if size < 8 || size % 8 != 0 || size > end - at {
+            return false
+        }
+        if cmd == 0x19 { // LC_SEGMENT_64
+            if size < 72 || linkedit != 0 {
+                return false
+            }
+            let vm = read_u64_le(image, at + 24)
+            let span = read_u64_le(image, at + 32)
+            let file = read_u64_le(image, at + 40)
+            let len = read_u64_le(image, at + 48)
+            let prot = macho_word(image, at + 60)
+            let sections = macho_word(image, at + 64)
+            if size != 72 + 80 * sections
+                || file < file_end
+                || file % 4096 != 0
+                || file > n
+                || len > n - file
+                || len > span
+                || vm < vm_end
+                || vm % 4096 != 0
+                || span > 0xffffffffffffffffu64 - vm
+                || (macho_word(image, at + 68) & 1) != 0
+                || (prot & macho_word(image, at + 56)) != prot {
+                return false
+            }
+            file_end = file + len
+            vm_end = vm + span
+            let is_text = macho_name(image, at + 8, "__TEXT")
+            if is_text {
+                if text || file != 0 || len < end || prot != 5 {
+                    return false
+                }
+                text = true
+            } else if macho_name(image, at + 8, "__LINKEDIT") {
+                if file < end || sections != 0 || prot != 1 || file_end != n {
+                    return false
+                }
+                linkedit = file
+            }
+            let mut next = vm
+            for i in 0u64 .. sections {
+                let sec = at + 72 + 80 * i
+                let addr = read_u64_le(image, sec + 32)
+                let extent = read_u64_le(image, sec + 40)
+                let off = macho_word(image, sec + 48)
+                let align = macho_word(image, sec + 52)
+                let flags = macho_word(image, sec + 64)
+                let kind = flags & 0xff
+                if list.slice(image, sec + 16, sec + 32) != list.slice(image, at + 8, at + 24)
+                    || addr < next
+                    || addr > vm_end
+                    || align > 31
+                    || addr % (1u64 << align) != 0
+                    || extent > vm_end - addr {
+                    return false
+                }
+                next = addr + extent
+                // S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL
+                // have no file backing. They cannot carry launch metadata.
+                if kind == 1 || kind == 12 || kind == 18 {
+                    if off != 0 {
+                        return false
+                    }
+                } else if off < end
+                    || off < file
+                    || off > file_end
+                    || extent > file_end - off
+                    || addr - vm != off - file {
+                    return false
+                }
+                if is_text && macho_name(image, sec, "__text") {
+                    if code != 0
+                        || kind != 0
+                        || (flags & 0x80000000) == 0
+                        || off % 4 != 0
+                        || extent % 4 != 0 {
+                        return false
+                    }
+                    code = off
+                    code_end = off + extent
+                }
+                if list.slice(image, sec, sec + 9) == b"__hirsel_" {
+                    if policy
+                        || !is_text
+                        || !macho_name(image, sec, "__hirsel_policy")
+                        || flags != 0
+                        || off % 8 != 0
+                        || extent < 64
+                        || extent > 1048576
+                        || list.slice(image, off, off + 8) != b"HRSLPOL\0"
+                        || macho_word(image, off + 8) != 1
+                        || macho_word(image, off + 12) != extent
+                        || list.slice(image, off + 16, off + 32) != b"\x0c\0\0\0darwin-arm64" {
+                        return false
+                    }
+                    let digest_at = off + extent - 32
+                    let hash = std.sha256.hash(list.slice(image, off, digest_at))
+                    if inline.as_list(hash) != list.slice(image, digest_at, off + extent) {
+                        return false
+                    }
+                    policy = true
+                }
+            }
+        } else if cmd == 0x80000028 { // LC_MAIN
+            if size != 24 || entry != 0 {
+                return false
+            }
+            entry = read_u64_le(image, at + 8)
+            if entry < end || entry % 4 != 0 {
+                return false
+            }
+        } else if cmd == 0x1d { // LC_CODE_SIGNATURE
+            if size != 16 || signature != 0 {
+                return false
+            }
+            signature = macho_word(image, at + 8)
+            if signature < end || signature + macho_word(image, at + 12) != n {
+                return false
+            }
+        }
+        at += size
+    }
+    at == end
+        && policy
+        && code != 0
+        && entry >= code
+        && entry < code_end
+        && linkedit != 0
+        && signature >= linkedit
+        && signed_pages(image, signature)
 }
 
 fn json_is_non_empty_array(fields: IndexedSpan[std.json.Member], key: String) -> bool {
@@ -959,7 +1209,15 @@ fn check_atom_grants(arm64: bool, data: Bytes) -> Result[(), String] {
     Ok(())
 }
 
-pub fn validate_launch_image(image_bytes: Bytes) -> Result[ElfLaunchInfo, String] {
+pub fn validate_launch_image(image_bytes: Bytes) -> Result[LaunchInfo, String] {
+    if list.len(image_bytes) >= 4 && macho_word(image_bytes, 0) == 0xfeedfacf {
+        if !macho_launch(image_bytes) {
+            return Error("launcher run requires a built Hirsel executable")
+        }
+        let mut info = empty_launch_info()
+        info.valid_macho = true
+        return Ok(take info)
+    }
     if list.len(image_bytes) >= 64u64
         && image_bytes[0u64] == 0x7fu8
         && image_bytes[1u64] == b'E'
@@ -986,10 +1244,104 @@ pub fn validate_launch_image(image_bytes: Bytes) -> Result[ElfLaunchInfo, String
     Ok(take info)
 }
 
+// The compiler splits each Net scope into socket rules and Resolve patterns in
+// the policy. Keep the order within each row, just as standalone.net_rows does.
+fn matches_net(scope: String, granted: List[String]) -> bool {
+    let mut rules: List[String] = []
+    let mut names: List[String] = []
+    let mut at = 0u64
+    while let Some((rule, next)) = std.string.next_split(scope, at, ";") {
+        at = next
+        if let Some(name) = string.strip_prefix(rule, "Resolve ") {
+            if string.is_empty(name) {
+                return false
+            }
+            list.push(mut names, clone(name))
+        } else if string.is_empty(rule) {
+            return false
+        } else {
+            list.push(mut rules, clone(rule))
+        }
+    }
+    if list.is_empty(names) && list.is_empty(rules) {
+        return false
+    }
+    for (kind, parts) in [("Net=", take rules), ("Resolve=", take names)] {
+        if !list.is_empty(parts) {
+            let mut required = clone(kind)
+            string.join(mut required, parts, ";")
+            if !list.contains(granted, required) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn check_launcher_grants(
+    commands: List[table.Command],
+    request: parse.Request,
+    granted: List[String],
+) -> Result[(), String] {
+    for opt in request.options {
+        let flag = table.option_name(commands[request.command], opt.option)
+        let Some(value) = view opt.value else {
+            return Error("missing launch grant")
+        }
+        let required = if flag == "--dir" {
+            "Dir=\(value)"
+        } else {
+            clone(value)
+        }
+        let matches = if let Some(scope) = string.strip_prefix(required, "Net=") {
+            matches_net(scope, granted)
+        } else {
+            list.contains(granted, required)
+        }
+        if !matches {
+            return Error("\(flag) does not match a grant built into the executable")
+        }
+    }
+    Ok(())
+}
+
+// On Darwin the policy names the same host-only services the ELF grant
+// table identifies by numeric kind and source address.
+pub fn check_macho_services(granted: List[String]) -> Result[(), String] {
+    let mut required: List[String] = []
+    let mut places = false
+    let mut sealed = false
+    for grant in granted {
+        if grant == "places.Places"
+            || grant == "places.Seed"
+            || string.starts_with(grant, "places.Ref[") {
+            places = true
+        }
+        if string.starts_with(grant, "Secret:") || string.starts_with(grant, "Cred:") {
+            if let Some((_, scope)) = string.split_once(grant, "=") {
+                sealed = sealed || scope == "sealed" || string.starts_with(scope, "sealed ")
+            }
+        }
+    }
+    if places {
+        list.push(mut required, "Places harness")
+    }
+    if sealed {
+        list.push(mut required, "host sealed secrets")
+    }
+    if !list.is_empty(required) {
+        return Error(standalone_services_error(required))
+    }
+    Ok(())
+}
+
 const COMPILER_GRANT_KIND: u64 = 15
 
 /// Whether a built image's grant table names a Compiler. The launcher reads the same table.
-pub fn image_compiles(image: Bytes, info: ElfLaunchInfo) -> bool {
+pub fn image_compiles(image: Bytes, info: LaunchInfo) -> bool {
+    if info.valid_macho {
+        return false
+    }
     let data = view info.atom_data
     let Ok(Some(at)) = atom_grant_pool(read_u16_le(image, 18u64) == 183u64, data) else {
         return false
