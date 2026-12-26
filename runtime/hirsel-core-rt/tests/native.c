@@ -64,7 +64,7 @@ static void decode(HirselCoreContext *ctx) {
     byte data = 77;
     Buffer w = {(byte *)envelope, 65, 0}, in = {&data, 1, 0};
     word *out = NULL;
-    word unguarded[64] = {0}, payer[8] = {65536};
+    word unguarded[96] = {0}, payer[8] = {65536};
     unguarded[0] = (word)payer;
     unguarded[2] = 65536;
     assert(__hirsel_decode_bound((HirselCoreContext *)unguarded, &w, &in, limits, &out, 1, component) && !out && !decoded);
@@ -147,9 +147,46 @@ static void flow_merge_order(HirselCoreContext *ctx) {
     assert(!hirsel_core_flow(ctx, g, 8, NULL, &out, 1) && !out[0]);
 }
 
+static void check_local_context(HirselCoreContext *ctx, word limit) {
+    assert(!((word)ctx & 15));
+    assert(hirsel_core_frame_admit(ctx, 64, false).pointer == ctx);
+    HirselCoreAllocation block = hirsel_core_alloc(ctx, NULL, 32, 8, 32, false, 0);
+    assert(block.pointer);
+    HirselCoreAllocation refused = hirsel_core_frame_admit(ctx, limit, false);
+    assert(!refused.pointer && refused.capacity.requested == limit && refused.capacity.available == limit - 96);
+
+    hirsel_core_raise_capacity(ctx, 17, refused.capacity.requested, refused.capacity.available);
+    hirsel_core_raise_builtin(ctx, 1, 18);
+    HirselCoreCauseCell *head = hirsel_core_causes_take(ctx);
+    assert(head && hirsel_core_cause_value(head)->site == 17);
+    const HirselCoreCauseCell *next = hirsel_core_cause_next(head);
+    assert(next && hirsel_core_cause_value(next)->site == 18 && !hirsel_core_cause_next(next));
+    hirsel_core_causes_drop(head);
+
+    hirsel_core_free(block.pointer, 32);
+    hirsel_core_refunds_drain(ctx);
+    hirsel_core_frame_refund(ctx, 64);
+    assert(hirsel_core_frame_admit(ctx, limit, false).pointer == ctx);
+    hirsel_core_frame_refund(ctx, limit);
+}
+
+static byte local_entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    check_local_context(ctx, cfg->root_limit - 288);
+    out->kind = 2;
+    out->exit = 42;
+    return 0;
+}
+
+static void local_flow(word ctx, word state) {
+    check_local_context((HirselCoreContext *)ctx, 4096);
+    ++*(word *)state;
+}
+
 static unsigned transformed;
 static byte transform(word *ctx, word *code, word *state, word key, word *in, word *out, byte *present, word site) {
     assert(ctx[2] == 50 && *code == 200 && site == 9);
+    check_local_context((HirselCoreContext *)ctx, 4096);
+    assert(*state == 10 + transformed);
     transformed++;
     *out = *in + (*state)++;
     *present = key != 1;
@@ -558,6 +595,11 @@ void core_checks(void) {
     HirselCoreProcessConfig cfg = {.root_limit=65536, .args=&arg, .args_len=1};
     HirselCoreOsConfig os = {.root_limit=65536};
     assert(hirsel_core_run(&cfg, exercise) == 42);
+    assert(hirsel_core_test_run_scripted(&cfg, local_entry, 0) == 42);
+    word flows = 0;
+    hirsel_core_test_flow_run(true, 4096, (word)&flows, local_flow);
+    hirsel_core_test_flow_run_pool(2, 4096, (word)&flows, local_flow);
+    assert(flows == 2);
     puts("process, containment, providers, flow and decode passed");
     embed(&os);
     embed_grants();
