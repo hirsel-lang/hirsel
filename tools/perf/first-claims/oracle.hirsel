@@ -1,0 +1,189 @@
+type Input: codec {
+    mode: String,
+    callers: u64,
+    ops: u64,
+    warmup: u64,
+    seed: u64,
+    max_keys: u64,
+    refuse_at: u64
+}
+
+type Counts: plain + key {
+    claimed: u64,
+    repeated: u64,
+    refused: u64,
+    win_xor: u64,
+    win_sum: u64
+}
+
+type Expected {
+    total: Counts,
+    rotations: u64,
+    waves: List[Counts]
+}
+
+fn empty() -> Counts {
+    Counts(claimed: 0, repeated: 0, refused: 0, win_xor: 0, win_sum: 0)
+}
+
+fn add(mut total: Counts, part: Counts) {
+    total.claimed += part.claimed
+    total.repeated += part.repeated
+    total.refused += part.refused
+    total.win_xor = total.win_xor ^ part.win_xor
+    total.win_sum = int.wrapping_add(total.win_sum, part.win_sum)
+}
+
+fn mix(x: u64) -> u64 {
+    let a = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    let b = int.wrapping_mul(a ^ (a >> 30), 0xbf58476d1ce4e5b9u64)
+    let c = int.wrapping_mul(b ^ (b >> 27), 0x94d049bb133111ebu64)
+    c ^ (c >> 31)
+}
+
+fn fingerprint(seed: u64, domain: u64, lane: u64, index: u64) -> Counts {
+    let salt = mix(seed ^ 0x2222222222222222u64)
+    let tag = mix(domain ^ salt ^ 0x6b65792f76310001u64)
+    let a = mix(lane ^ tag)
+    let b = mix(index ^ a)
+    let c = mix(a ^ ((b << 13) | (b >> 51)))
+    let d = mix(b ^ c ^ 0x55aa55aa55aa55aau64)
+    let mut key: Bytes = list.with_capacity(48)
+    list.append(mut key, b"claim/k/")
+    for word in [a, b, c, d, mix(c ^ d)] {
+        list.put_word_le(mut key, word)
+    }
+    let mut x = 0xcbf29ce484222325u64
+    let mut y = 0x84222325cbf29ce4u64
+    for i in 0u64 .. (24 + tag % 25) {
+        let v: u64 = int.widen(key[i])
+        x = int.wrapping_mul(x ^ v, 0x100000001b3u64)
+        y = int.wrapping_mul(y ^ v, 0x100000001b3u64)
+    }
+    Counts(claimed: 1, repeated: 0, refused: 0, win_xor: x, win_sum: y)
+}
+
+fn skew(callers: u64, width: u64, seed: u64, pressure: bool) -> Input {
+    Input(
+        mode: "skew",
+        callers,
+        ops: 9 * width,
+        warmup: 32,
+        seed,
+        max_keys: width,
+        refuse_at: if pressure {
+            2 * width
+        } else {
+            0u64
+        },
+    )
+}
+
+fn wave_expectations(p: Input) -> Expected {
+    let w = p.max_keys
+    let n = p.callers * w
+    let mut groups = [empty(), empty(), empty()]
+    let mut nonce = 0u64
+    for i in 0u64 .. (3 * w) {
+        loop {
+            let item = fingerprint(p.seed, 5, i, nonce)
+            nonce += 1
+            if (item.win_xor & 15) == 0 && (mix(item.win_xor) & 15) == 0 {
+                add(mut groups[i / w], item)
+                break
+            }
+        }
+    }
+    for i in 0u64 .. 3u64 {
+        groups[i].repeated = n - w
+    }
+    let mut one = empty()
+    one.repeated = n
+    let mut two = one
+    two.repeated = 2 * n
+    let mut missing = empty()
+    missing.refused = n
+    let mut partial = missing
+    partial.repeated = n
+    let pressure = p.refuse_at != 0
+    let waves: List[Counts] = if pressure {
+        [groups[0], one, groups[1], two, missing, partial, one]
+    } else {
+        [groups[0], one, groups[1], two, groups[2], two, groups[0]]
+    }
+    let mut total = empty()
+    for part in waves {
+        add(mut total, part)
+    }
+    Expected(
+        total,
+        rotations: if pressure {
+            1u64
+        } else {
+            3u64
+        },
+        waves: take waves,
+    )
+}
+
+fn mixed_id(p: Input, caller: u64, i: u64) -> (u64, u64, u64) {
+    let choice = mix(
+        p.seed
+            ^ int.wrapping_mul(caller + 1, 0x9e3779b185ebca87u64)
+            ^ int.wrapping_mul(i, 0xc2b2ae3d27d4eb4fu64),
+    )
+        % 100
+    if choice < 35 {
+        let wave = i / 16
+        let slot = mix(
+            p.seed
+                ^ int.wrapping_mul(wave, 0x94d049bb133111ebu64)
+                ^ int.wrapping_mul(caller, 0xbf58476d1ce4e5b9u64)
+                ^ i,
+        )
+        return (1, wave, slot % order.max(p.callers, 4))
+    }
+    if choice < 65 {
+        let u = mix(p.seed ^ (caller * 1315423911) ^ (i * 2654435761)) % 100
+        return (
+            2,
+            0,
+            if u < 60 {
+                u % 8
+            } else {
+                8 + u % 56
+            },
+        )
+    }
+    (3, caller, i)
+}
+
+fn expected(p: Input) -> Expected {
+    if p.mode == "skew" {
+        return wave_expectations(p)
+    }
+    let mut total = empty()
+    let mut seen: Map[(u64, u64, u64), bool] = map.new()
+    let lanes = if p.mode == "shared-keys" {
+        1u64
+    } else {
+        p.callers
+    }
+    for caller in 0u64 .. lanes {
+        for i in 0u64 .. p.ops {
+            let (domain, lane, index) = if p.mode == "mixed" {
+                let id = mixed_id(p, caller, i)
+                if map.contains(seen, id) {
+                    continue
+                }
+                map.insert(mut seen, id, true)
+                id
+            } else {
+                (3u64, caller, i)
+            }
+            add(mut total, fingerprint(p.seed, domain, lane, index))
+        }
+    }
+    total.repeated = p.callers * p.ops - total.claimed
+    Expected(total, rotations: (total.claimed - 1) / p.max_keys, waves: [])
+}

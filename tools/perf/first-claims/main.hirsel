@@ -1,0 +1,211 @@
+const ROUNDS: u64 = 5
+
+type Row: codec {
+    round: u64,
+    owner_policy: String,
+    raw: String,
+    sample: Sample
+}
+
+type Median: codec {
+    owner_policy: String,
+    ops_per_second: f64,
+    paired_throughput_vs_parked: f64,
+    first_p99_ns: u64,
+    repeat_p99_ns: u64,
+    overlap_passes: u64
+}
+
+type Comparison: codec {
+    input: Input,
+    oversubscribed: bool,
+    rows: List[Row],
+    medians: List[Median]
+}
+
+type Report: codec {
+    schema: String,
+    diagnostic: bool,
+    path: String,
+    consumer_sha256: String,
+    shared_cpus: String,
+    caller_policy: String,
+    comparisons: List[Comparison]
+}
+
+fn suite() -> List[Input] {
+    let mut cases: List[Input] = []
+    for mode in ["all-new", "mixed", "shared-keys"] {
+        list.push(
+            mut cases,
+            Input(
+                mode: clone(mode),
+                callers: 32,
+                ops: 8192,
+                warmup: 500,
+                seed: 42,
+                max_keys: 262144,
+                refuse_at: 0,
+            ),
+        )
+    }
+    let mut rotate = clone(cases[0])
+    rotate.max_keys = 16384
+    list.push(mut cases, take rotate)
+    list.push(mut cases, skew(3, 256, 42, false))
+    take cases
+}
+
+fn median(mut values: List[u64]) -> u64 {
+    list.sort_ordered(mut values)
+    values[ROUNDS / 2]
+}
+
+fn summarize(p: Input, rows: List[Row], policy: String) -> Median {
+    let mut spans: List[u64] = []
+    let mut ratios: List[u64] = []
+    let mut first: List[u64] = []
+    let mut repeat: List[u64] = []
+    let mut covered = 0u64
+    for row in rows {
+        if row.owner_policy != policy {
+            continue
+        }
+        let base = (row.round - 1) * 3
+            + (
+                if row.round % 2 == 0 {
+                    2u64
+                } else {
+                    0u64
+                }
+            )
+        assert(rows[base].round == row.round && rows[base].owner_policy == "parked")
+        let parked = rows[base].sample.span_ns
+        list.push(mut ratios, parked * 1000000 / row.sample.span_ns)
+        list.push(mut spans, row.sample.span_ns)
+        list.push(mut first, row.sample.first.p99_ns)
+        list.push(mut repeat, row.sample.repeat.p99_ns)
+        if row.sample.overlap_pass {
+            covered += 1
+        }
+    }
+    Median(
+        owner_policy: clone(policy),
+        ops_per_second: float.from_int(p.ops * p.callers)
+            * 1000000000.0
+            / float.from_int(median(mut spans)),
+        paired_throughput_vs_parked: float.from_int(median(mut ratios)) / 1000000.0,
+        first_p99_ns: median(mut first),
+        repeat_p99_ns: median(mut repeat),
+        overlap_passes: covered,
+    )
+}
+
+fn save(root: Dir, path: String, data: String) -> Result[(), String] waits {
+    std.file.write(root, path, string.as_bytes(data)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn compare(d: Driver, root: Dir, p: Input) -> Result[Comparison, String] waits {
+    let want = expected(p)
+    let policies = ["parked", "fixed-poll", "adaptive-poll"]
+    let mut rows: List[Row] = []
+    for i in 0u64 .. ROUNDS {
+        let round = i + 1
+        for slot in 0u64 .. 3u64 {
+            let at = if round % 2 == 0 {
+                2 - slot
+            } else {
+                slot
+            }
+            let owner = view policies[at]
+            let raw = "raw/\(p.mode)-\(p.max_keys)-\(round)-\(owner)"
+            save(
+                root, "\(raw).argv.json",
+                std.json.text(arguments(p, owner)) ?=> |_| "cannot encode argv",
+            )?
+            let t = run(d, p, owner) ?=> |e| "\(raw): \(e)"
+            save(root, "\(raw).stdout", t.stdout)?
+            save(root, "\(raw).stderr", t.stderr)?
+            let sample = verify(p, owner, want, t) ?=> |e| "\(raw): \(e)"
+            list.push(
+                mut rows,
+                Row(round, owner_policy: clone(owner), raw: take raw, sample: take sample),
+            )
+        }
+    }
+    let mut medians: List[Median] = []
+    for owner in policies {
+        list.push(mut medians, summarize(p, rows, owner))
+    }
+    Ok(Comparison(
+        input: clone(p),
+        oversubscribed: p.callers + 1 > 4,
+        rows: take rows,
+        medians: take medians,
+    ))
+}
+
+fn affinity(proc: Dir) -> Result[String, String] waits {
+    let mut data = string.new()
+    std.file.read_string_bounded(proc, mut data, "status", 65536)
+        ?=> |_| "cannot read process status"
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(data, at) {
+        at = next
+        if let Some(value) = string.strip_prefix(line, "Cpus_allowed_list:") {
+            let cpus = string.trim(value)
+            let parts = string.split(cpus, "-")
+            let (Some(a), Some(b)) = (string.piece(parts, 0), string.piece(parts, 1)) else {
+                break
+            }
+            let lo = int.parse_uint(a, 10) ?=> |_| "invalid first CPU"
+            let hi = int.parse_uint(b, 10) ?=> |_| "invalid last CPU"
+            if string.piece_count(parts) == 2 && hi == lo + 3 {
+                return Ok(clone(cpus))
+            }
+        }
+    }
+    Error("use taskset to select four consecutive CPUs")
+}
+
+fn digest(root: Dir) -> Result[String, String] waits {
+    let mut image: Bytes = []
+    std.file.read(root, mut image, "claims") ?=> |_| "cannot read claims binary"
+    Ok(std.sha256.hex(image))
+}
+
+pub fn main(
+    root: Dir,
+    proc: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    exec: Exec,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let d = Driver(tasks, clock, exec)
+    let cpus = affinity(proc)?
+    let hash = digest(root)?
+    std.dir.create_dir(root, "raw") ?=> |_| "need a fresh run directory"
+    let mut comparisons: List[Comparison] = []
+    for p in suite() {
+        list.push(mut comparisons, compare(d, root, p)?)
+    }
+    if digest(root)? != hash || affinity(proc)? != cpus {
+        return Error("consumer binary or CPU placement changed")
+    }
+    let report = Report(
+        schema: "first-claims/v1",
+        diagnostic: true,
+        path: "owner",
+        consumer_sha256: take hash,
+        shared_cpus: take cpus,
+        caller_policy: "parked",
+        comparisons: take comparisons,
+    )
+    let format: std.json.Format[Report] = std.json.interop(RejectUnknown) ?=> |_| "invalid schema"
+    let mut data = string.new()
+    std.json.push_typed(mut data, format, report) ?=> |_| "cannot encode report"
+    stdout.write(out, data) ?=> |_| "cannot write report"
+    Ok(())
+}

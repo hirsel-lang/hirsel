@@ -1,0 +1,276 @@
+type Latency: codec {
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    p999_ns: u64,
+    max_ns: u64
+}
+
+type Waits: codec {
+    scans: u64,
+    hits: u64,
+    misses: u64,
+    receives: u64
+}
+
+type Sample: codec {
+    issued: u64,
+    claimed: u64,
+    repeated: u64,
+    refused: u64,
+    retired: u64,
+    rotations: u64,
+    replies: u64,
+    span_ns: u64,
+    gate_ns: u64,
+    ops_per_second: f64,
+    first: Latency,
+    repeat: Latency,
+    owner_wait: Waits,
+    overlap_ns: u64,
+    common_replies: u64,
+    common_wins: u64,
+    overlap_pass: bool
+}
+
+fn fields(line: String) -> Result[Map[String, String], String] {
+    let mut row: Map[String, String] = map.new()
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(line, at, " ") {
+        at = next
+        let pair = string.split(word, "=")
+        let (Some(k), Some(v)) = (string.piece(pair, 0), string.piece(pair, 1)) else {
+            return Error("missing field in \(line)")
+        }
+        if string.piece_count(pair) != 2 || map.contains(row, k) {
+            return Error("invalid field \(word)")
+        }
+        map.insert(mut row, clone(k), clone(v))
+    }
+    Ok(take row)
+}
+
+fn num(row: Map[String, String], key: String) -> Result[u64, String] {
+    let Some(value) = map.get(row, key) else {
+        return Error("missing \(key)")
+    }
+    Ok(int.parse_uint(value, 10) ?=> |_| "invalid number for \(key)")
+}
+
+fn latency(row: Map[String, String], kind: String, count: u64) -> Result[Latency, String] {
+    let l = Latency(
+        p50_ns: num(row, "\(kind)_p50_ns")?,
+        p95_ns: num(row, "\(kind)_p95_ns")?,
+        p99_ns: num(row, "\(kind)_p99_ns")?,
+        p999_ns: num(row, "\(kind)_p999_ns")?,
+        max_ns: num(row, "\(kind)_max_ns")?,
+    )
+    if l.p50_ns > l.p95_ns
+        || l.p95_ns > l.p99_ns
+        || l.p99_ns > l.p999_ns
+        || l.p999_ns > l.max_ns
+        || (l.max_ns == 0) != (count == 0) {
+        return Error("inconsistent \(kind) latency")
+    }
+    Ok(take l)
+}
+
+fn waits_for(row: Map[String, String], policy: String, n: u64) -> Result[Waits, String] {
+    let w = Waits(
+        scans: num(row, "scans")?,
+        hits: num(row, "hits")?,
+        misses: num(row, "misses")?,
+        receives: num(row, "receives")?,
+    )
+    if w.hits + w.misses != w.scans
+        || w.hits + w.receives != n
+        || (policy == "parked" && w.scans != 0)
+        || (policy != "parked" && w.scans < n)
+        || (policy == "fixed-poll" && w.scans > 64 * n)
+        || w.scans > 256 * n {
+        return Error("invalid \(policy) wait counts")
+    }
+    Ok(take w)
+}
+
+fn verify(p: Input, owner: String, want: Expected, t: Transcript) -> Result[Sample, String] {
+    let Some(raw) = string.strip_prefix(t.stdout, "READY\nDONE\nRESULT ") else {
+        return Error("missing RESULT")
+    }
+    let r = fields(string.trim(raw))?
+    if !t.success
+        || map.get(r, "arm") != Some("hirsel")
+        || map.get(r, "path") != Some("owner")
+        || map.get(r, "owner_policy") != Some(view owner)
+        || map.get(r, "caller_policy") != Some("parked")
+        || map.get(r, "mode") != Some(view p.mode)
+        || num(r, "owners")? != 1
+        || num(r, "shards")? != 1
+        || num(r, "dedicated")? != 0
+        || num(r, "ops")? != p.ops
+        || num(r, "callers")? != p.callers
+        || num(r, "seed")? != p.seed
+        || num(r, "warmup")? != p.warmup
+        || num(r, "max_keys")? != p.max_keys
+        || num(r, "refuse_at")? != p.refuse_at {
+        return Error("unexpected consumer or arguments")
+    }
+    let issued = p.ops * p.callers
+    let claimed = num(r, "first_wins")?
+    let repeated = num(r, "repeats")?
+    let refused = num(r, "refused")?
+    let rotations = num(r, "rotations")?
+    let replies = num(r, "service_replies")?
+    let actual = Counts(
+        claimed,
+        repeated,
+        refused,
+        win_xor: num(r, "win_xor")?,
+        win_sum: num(r, "win_sum")?,
+    )
+    if num(r, "errors")? != 0
+        || num(r, "total_ops")? != issued
+        || issued != claimed + repeated + refused
+        || actual != want.total
+        || num(r, "service_requests")? != issued
+        || replies != issued
+        || num(r, "service_wins")? != claimed
+        || num(r, "service_repeats")? != repeated
+        || num(r, "service_refused")? != refused
+        || rotations != want.rotations {
+        return Error("claim, reply, generation or winner checksum mismatch")
+    }
+    let mut waves: List[Counts] = []
+    for _ in want.waves {
+        list.push(mut waves, empty())
+    }
+    let mut seen: Map[(String, u64, u64), bool] = map.new()
+    let mut owner_wait: Option[Waits] = None
+    let mut first = 18446744073709551615u64
+    let mut last = 0u64
+    let mut latest = 0u64
+    let mut earliest = first
+    let mut wins = 0u64
+    let mut common_replies = 0u64
+    let mut common_wins = 0u64
+    let mut covered = true
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(t.stderr, at) {
+        at = next
+        let Some((tag, offset)) = string.next_split(line, 0, " ") else {
+            return Error("missing caller record")
+        }
+        if offset > string.byte_len(line) {
+            return Error("invalid record \(line)")
+        }
+        let row = fields(string.slice(line, offset, string.byte_len(line)))?
+        if tag == "OWNER_WAIT" && option.is_none(owner_wait) {
+            owner_wait = Some(waits_for(row, owner, issued)?)
+            continue
+        }
+        let id = num(row, "id")?
+        let wave = if tag == "SKEW_CALLER" {
+            num(row, "wave")?
+        } else {
+            0u64
+        }
+        let key = (clone(tag), id, wave)
+        if id >= p.callers || map.contains(seen, key) {
+            return Error("duplicate or unknown caller")
+        }
+        map.insert(mut seen, take key, true)
+        if tag == "CALLER_WAIT" {
+            let _ = waits_for(row, "parked", p.ops)?
+        } else if tag == "SKEW_CALLER" && wave < list.len(waves) {
+            let part = Counts(
+                claimed: num(row, "first")?,
+                repeated: num(row, "rep")?,
+                refused: num(row, "ref")?,
+                win_xor: num(row, "xor")?,
+                win_sum: num(row, "sum")?,
+            )
+            let width = if wave == 3 || wave == 5 {
+                2 * p.max_keys
+            } else {
+                p.max_keys
+            }
+            if part.claimed + part.repeated + part.refused != width {
+                return Error("short skew wave")
+            }
+            add(mut waves[wave], part)
+        } else if tag == "CALLER" {
+            let start = num(row, "start")?
+            let finish = num(row, "finish")?
+            let inside = num(row, "common_replies")?
+            let won = num(row, "wins")?
+            let inside_wins = num(row, "common_wins")?
+            if start >= finish
+                || num(row, "replies")? != p.ops
+                || inside > p.ops
+                || won > p.ops
+                || inside_wins > won
+                || inside_wins > inside {
+                return Error("bad caller report")
+            }
+            wins += won
+            first = order.min(first, start)
+            last = order.max(last, finish)
+            latest = order.max(latest, start)
+            earliest = order.min(earliest, finish)
+            common_replies += inside
+            common_wins += inside_wins
+            covered = covered && inside * 5 >= p.ops * 4
+        } else {
+            return Error("unexpected \(tag) record")
+        }
+    }
+    let Some(take owner_wait) = take owner_wait else {
+        return Error("missing owner waits")
+    }
+    if map.len(seen) != (2 + list.len(waves)) * p.callers
+        || wins != claimed
+        || waves != want.waves
+        || common_replies != num(r, "common_replies")?
+        || common_wins != num(r, "common_wins")? {
+        return Error("caller totals or per-wave dispositions and checksums disagree")
+    }
+    let span = last - first
+    let overlap = int.saturating_sub(earliest, latest)
+    let positive = if overlap > 0 {
+        1u64
+    } else {
+        0u64
+    }
+    if num(r, "min_start_ns")? != first
+        || num(r, "max_end_ns")? != last
+        || num(r, "max_start_ns")? != latest
+        || num(r, "min_end_ns")? != earliest
+        || num(r, "span_ns")? != span
+        || span > t.gate_ns
+        || num(r, "overlap_ns")? != overlap
+        || num(r, "overlap_ok")? != positive {
+        return Error("invalid timing boundaries")
+    }
+    Ok(Sample(
+        issued,
+        claimed,
+        repeated,
+        refused,
+        retired: int.saturating_sub(rotations, 1) * p.max_keys,
+        rotations,
+        replies,
+        span_ns: span,
+        gate_ns: t.gate_ns,
+        ops_per_second: float.from_int(issued) * 1000000000.0 / float.from_int(span),
+        first: latency(r, "first", claimed)?,
+        repeat: latency(r, "repeat", repeated)?,
+        owner_wait: take owner_wait,
+        overlap_ns: overlap,
+        common_replies,
+        common_wins,
+        overlap_pass: overlap > 0
+            && covered
+            && overlap * 5 >= span * 4
+            && common_wins * 5 >= claimed * 4,
+    ))
+}
