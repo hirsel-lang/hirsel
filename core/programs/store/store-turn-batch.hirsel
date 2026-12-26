@@ -8,6 +8,12 @@ type OrderedScratch {
 // was created in this turn and so has nothing beneath it to delete.
 type TurnEntry = u64
 
+type ResidentTurn {
+    root: u64,
+    catalog: u64,
+    generation: u64
+}
+
 type TurnBatch {
     active: bool,
     // Counts activated batches and turns run outside one: the profiling Batch
@@ -27,6 +33,7 @@ type TurnBatch {
     // The place after the last entry put before others. A queue settles in
     // order, so its next settled reply usually goes here.
     settle_place: u64,
+    last_header: u64,
     stream_copy_bound: u64,
     group_base_size: u64,
     group_limit: u64,
@@ -35,6 +42,8 @@ type TurnBatch {
     staged_last_seq: u64,
     follower_dirty: bool,
     scratch: Option[OrderedScratch],
+    resident: Option[ResidentTurn],
+    trims: List[txn.StreamTrim],
     // The last call key and the form its window entries store.
     call_text: Bytes,
     call_key: Bytes
@@ -52,6 +61,7 @@ fn empty_turn_batch() -> TurnBatch {
         stream_edits: list.new(),
         stream_entries: list.new(),
         settle_place: 0u64,
+        last_header: 0u64,
         stream_copy_bound: 0u64,
         group_base_size: 0u64,
         group_limit: 0u64,
@@ -60,6 +70,8 @@ fn empty_turn_batch() -> TurnBatch {
         staged_last_seq: 0u64,
         follower_dirty: false,
         scratch: None,
+        resident: None,
+        trims: list.new(),
         call_text: list.new(),
         call_key: list.new(),
     )
@@ -67,6 +79,43 @@ fn empty_turn_batch() -> TurnBatch {
 
 pub fn turn_batch_active(db: Db) -> bool noalloc {
     db.turn_batch.active
+}
+
+fn turn_captures_tiered(mut db: Db) -> bool {
+    let prior = replace(mut db.turn_batch.resident, None)
+    if let Some(known) = prior {
+        let roots = view pages.holder_heads(db.holders)[0].roots
+        if option.is_none(pages.holder_bases(db.holders))
+            && option.is_none(roots.collections.checkpoint)
+            && pages.tree_stamp(roots.collections) == known.root
+            && pages.tree_stamp(roots.catalog) == known.catalog
+            && txn.tree_generation(roots.collections) == known.generation {
+            return false
+        }
+    }
+    call_captures_tiered(db, 0)
+}
+
+// Inline edits preserve collection residency. Only carry that fact to the
+// exact root installed by this successful commit.
+fn remember_inline_turn(mut db: Db, draft: RanDraft) {
+    if !db.turn_batch.active || option.is_some(pages.holder_bases(db.holders)) {
+        return
+    }
+    let InlineRan(_) = view draft.pages else {
+        return
+    }
+    let roots = view pages.holder_heads(db.holders)[0].roots
+    let root = pages.tree_stamp(roots.collections)
+    if root != 0 && option.is_none(roots.collections.checkpoint) {
+        db
+            .turn_batch
+            .resident = Some(ResidentTurn(
+            root,
+            catalog: pages.tree_stamp(roots.catalog),
+            generation: txn.tree_generation(roots.collections),
+        ))
+    }
 }
 
 // The profiling Batch a turn stages into: the active batch, or a serial of its
@@ -237,6 +286,9 @@ fn flush_turn_batch_inner(
     list.clear(mut db.turn_batch.stream_edits)
     list.clear(mut db.turn_batch.stream_entries)
     db.turn_batch.settle_place = 0u64
+    db.turn_batch.last_header = 0u64
+    db.turn_batch.resident = None
+    list.clear(mut db.turn_batch.trims)
     db.turn_batch.active = false
     db.turn_batch.dir_journal = false
     db.turn_batch.has_followers = false
@@ -436,9 +488,14 @@ fn coalesce_turn_stream_edits(mut tb: TurnBatch, take replies: pages.DataRows) {
         let format.DataOp(key: take key, value: take value, ..) = pages.take_data_row(mut rows, i)
         let next = list.len(tb.stream_edits)
         if !format.stream_entry_index(key) {
-            if let Some(slot) = option.copied(map.get(tb.stream_index, key)) {
+            let last = tb.last_header
+            if last < next && tb.stream_edits[last].key == key {
+                tb.stream_edits[last].value = take value
+            } else if let Some(slot) = option.copied(map.get(tb.stream_index, key)) {
+                tb.last_header = slot
                 tb.stream_edits[slot].value = take value
             } else {
+                tb.last_header = next
                 map.insert(mut tb.stream_index, clone(key), next)
                 list.push(
                     mut tb.stream_edits,
@@ -563,6 +620,31 @@ fn materialize_ordered_completion(
     Ok(take complete)
 }
 
+fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), Error] waits {
+    let Some(raw) = view frame else {
+        return Ok(())
+    }
+    let size = format.frame_length(raw)
+    if size == 0 {
+        return Ok(())
+    }
+    let directory = dir_state(disk_state(db))
+    if journal.trace_active(directory) {
+        journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
+    }
+    db.turn_batch.staged_frames += 1u32
+    db.turn_batch.staged_bytes += size
+    db.turn_batch.staged_last_seq = db.frame_seq
+    if db.turn_batch.group_base_size + db.turn_batch.staged_bytes >= db.turn_batch.group_limit {
+        flush_turn_batch_inner(mut db, 0u64, false)?
+        let _ = seal_dir_group(mut db, true, 0u64)?
+        relieve_journal(mut db)?
+    } else if cut_forced(db, db.turn_batch.staged_bytes) {
+        flush_turn_batch(mut db)?
+    }
+    Ok(())
+}
+
 fn finish_ordered_in_turn(
     mut db: Db,
     take accepted: Ran[Bytes, ServeReply],
@@ -583,7 +665,8 @@ fn finish_ordered_in_turn(
     }
     let mut accepted = take draft
     let mut reserves = empty_inline_reserves()
-    let ready = serve_before(settle_and_prepare(mut db, 0u64, mut accepted, mut reserves))?
+    let ready = settle_and_prepare(mut db, 0u64, mut accepted, mut reserves)
+        ?=> |take problem| Before(take problem, None)
     let res: Result[TurnOrderedResult, ServeError] = match take ready {
         OverLimit(problem) => {
             let _ = replace(mut accepted.pages, NoRanPages)
@@ -596,6 +679,7 @@ fn finish_ordered_in_turn(
         },
         Ready(take publication) => {
             let room = match accepted.frame {
+                Some(_) if db.turn_batch.dir_journal => None,
                 Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
                     Ok(take entry) => take entry,
                     Error(problem) => {
@@ -624,58 +708,23 @@ fn finish_ordered_in_turn(
                 serve_before(seal_commit_prefix(mut db, accepted.frame))?
             }
             let (
-                take committed,
+                ticket,
+                _,
+                _,
                 take frame,
-            ) = commit_prepared(
-                mut db,
-                0u64,
-                take value,
-                mut accepted,
-                take publication,
-                mut reserves,
-            )
-            if db.turn_batch.active && db.turn_batch.dir_journal {
-                let frame_len = match frame {
-                    Some(raw) => format.frame_length(raw),
-                    None => 0u64,
-                }
-                if frame_len > 0u64 {
-                    {
-                        let directory = dir_state(disk_state(db))
-                        if journal.trace_active(directory) {
-                            journal.trace_event(
-                                directory,
-                                Enqueued(db.frame_seq, host.mono_ns(db.clock)),
-                            )
-                        }
-                    }
-                    db.turn_batch.staged_frames += 1u32
-                    db.turn_batch.staged_bytes += frame_len
-                    db.turn_batch.staged_last_seq = db.frame_seq
-                    let group_limit = db.turn_batch.group_limit
-                    let used = db.turn_batch.group_base_size + db.turn_batch.staged_bytes
-                    if used >= group_limit {
-                        serve_after(flush_turn_batch_inner(mut db, 0u64, false))?
-                        match seal_dir_group(mut db, true, 0u64) {
-                            Ok(_) => (),
-                            Error(take problem) => return Error(After(take problem)),
-                        }
-                        serve_after(relieve_journal(mut db))?
-                    } else if cut_forced(db, db.turn_batch.staged_bytes) {
-                        serve_after(flush_turn_batch(mut db))?
-                    }
-                }
+            ) = commit_prepared_draft(mut db, 0u64, mut accepted, take publication, mut reserves)
+            remember_inline_turn(mut db, accepted)
+            if db.turn_batch.dir_journal {
+                serve_after(stage_turn_frame(mut db, frame))?
             } else {
                 serve_after(handoff_relieved(mut db, take frame, take room))?
             }
             let version = main_commit_version(db)
-            match take committed {
-                Committed(
-                    Done(value: take output, ticket: committed_at, ..),
-                ) => Ok(TurnCommitted(Receipt(ticket: committed_at, reply: take output), version)),
-                Aborted(
-                    Undone(value: KeptReply(take output), ticket: Some(committed_at)),
-                ) => Ok(TurnKept(Receipt(ticket: committed_at, reply: take output), version)),
+            match take value {
+                Ok(take output) => Ok(TurnCommitted(Receipt(ticket, reply: take output), version)),
+                Error(
+                    KeptReply(take output),
+                ) => Ok(TurnKept(Receipt(ticket, reply: take output), version)),
                 _ => fail("store: staged ordered reply was lost"),
             }
         },
@@ -703,7 +752,7 @@ pub fn serve_ordered_in_turn(
     plan: Plan,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    serve_before(settle_writer_cut(mut db, 0))?
+    settle_writer_cut(mut db, 0) ?=> |take problem| Before(take problem, None)
     let wall = if db.turn_batch.active {
         db.turn_batch.wall_ms
     } else {
@@ -712,6 +761,7 @@ pub fn serve_ordered_in_turn(
         collect_released_streams(mut db)
         host.wall_ms(db.clock)
     }
+    let mut trims = replace(mut db.turn_batch.trims, list.new())
     let Some(live) = current_live_queue(db, owner) else {
         return Ok(TurnLost)
     }
@@ -719,7 +769,8 @@ pub fn serve_ordered_in_turn(
     let stream = view owner.stream
     let birth_t: u64 = list.word_be(stream, list.len(stream) - 16u64)
     let time = order.max(wall, pages.holder_heads(db.holders)[0u64].at)
-    let expiry_floor = serve_before(stream_control(db))?.expiry_floor
+    let control = stream_control(db) ?=> |take problem| Before(take problem, None)
+    let expiry_floor = control.expiry_floor
     if txn.stream_at_or_below(birth_t, expiry_floor)
         || txn.stream_at_or_below(
             birth_t,
@@ -788,22 +839,28 @@ pub fn serve_ordered_in_turn(
     let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
     let maximum = txn.window_entry_charge(stream, key_size, reply_max)
     let limits = db.call_streams.window_limits
-    let mut trims: List[txn.StreamTrim] = list.new()
     let mut cursor = header.cursor
     let mut caller_trim = 0u64
     let mut place_trim = 0u64
-    if let Some(take own) = serve_before(eligible_trim(db, stream, live))? {
-        cursor = Some(own.through)
-        caller_trim = own.charge
-        place_trim = own.charge
-        list.push(mut trims, take own)
+    if let Some(
+        (through, charge),
+    ) = prepare_queue_trim(db, stream, live, mut trims, 0)
+        ?=> |take problem| Before(take problem, None) {
+        cursor = Some(through)
+        caller_trim = charge
+        place_trim = charge
+    } else {
+        list.clear(mut trims)
     }
     let first = option.unwrap(txn.next_position(cursor))
     if p - first >= limits.count
         || int.saturating_add(header.retained_bytes - caller_trim, maximum) > limits.bytes {
         return Ok(TurnBusy)
     }
-    let (caller_room, place_room) = serve_before(queue_room(db, stream))?
+    let (
+        caller_room,
+        place_room,
+    ) = queue_room(db, stream) ?=> |take problem| Before(take problem, None)
     if int.saturating_sub(maximum, caller_trim) > caller_room
         || int.saturating_sub(maximum, place_trim) > place_room {
         for (other, donor) in db.call_streams.queues {
@@ -815,12 +872,15 @@ pub fn serve_ordered_in_turn(
             if other == stream || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
                 continue
             }
-            if let Some(take trim) = serve_before(eligible_trim(db, other, donor))? {
+            let slot = list.len(trims)
+            if let Some(
+                (_, charge),
+            ) = prepare_queue_trim(db, other, donor, mut trims, slot)
+                ?=> |take problem| Before(take problem, None) {
                 if same {
-                    caller_trim += trim.charge
+                    caller_trim += charge
                 }
-                place_trim += trim.charge
-                list.push(mut trims, take trim)
+                place_trim += charge
             }
         }
     }
@@ -843,7 +903,7 @@ pub fn serve_ordered_in_turn(
         trims: take trims,
     )
     // Tiered stores delegate to the parkable drive_served path after flushing 1..k-1.
-    if call_captures_tiered(db, 0u64) {
+    if turn_captures_tiered(mut db) {
         serve_before(flush_turn_batch(mut db))?
         let complete = serve_before(materialize_ordered_completion(
             mut db,
@@ -886,11 +946,17 @@ pub fn serve_ordered_in_turn(
     } else {
         None
     }
-    if db.turn_batch.call_text != entry {
+    let long_key = list.len(entry) > txn.WINDOW_CALL_KEY_MAX
+    if long_key && db.turn_batch.call_text != entry {
         db.turn_batch.call_key = txn.window_call_key(entry)
         db.turn_batch.call_text = clone(entry)
     }
-    let call_key = replace(mut db.turn_batch.call_key, list.new())
+    let cached = replace(mut db.turn_batch.call_key, list.new())
+    let call_key = if long_key {
+        view cached
+    } else {
+        view entry
+    }
     let mut step = run_ordered_in_turn_once(
         mut db,
         stream,
@@ -906,17 +972,18 @@ pub fn serve_ordered_in_turn(
         take span,
         body,
     )
-    db.turn_batch.call_key = take call_key
     // Exact n_e boundary parity: if conservative stream_copy_bound caused OutOfBytes
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
     if let OrderedRetryExact = view step {
-        serve_before(flush_turn_batch(mut db))?
+        if let Error(take problem) = flush_turn_batch(mut db) {
+            db.turn_batch.call_key = take cached
+            return Error(Before(take problem, None))
+        }
         let retry_span = if option.is_some(plan.trace) {
             open_attempt(plan, ci.trace, 1u64)
         } else {
             None
         }
-        let call_key = replace(mut db.turn_batch.call_key, list.new())
         step = run_ordered_in_turn_once(
             mut db,
             stream,
@@ -932,10 +999,16 @@ pub fn serve_ordered_in_turn(
             take retry_span,
             body,
         )
-        db.turn_batch.call_key = take call_key
     }
+    db.turn_batch.call_key = take cached
     match take step {
-        OrderedDone(take result) => take result,
+        OrderedDone(take result) => {
+            if db.turn_batch.active && list.len(grant.trims) <= 1 {
+                let txn.WindowGrant(trims: take used, ..) = take grant
+                db.turn_batch.trims = take used
+            }
+            take result
+        },
         OrderedRetryExact => fail("store: unexpected second exact retry"),
         OrderedBefore(take problem) => {
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
@@ -977,6 +1050,7 @@ fn finish_draft_in_turn[R, A](
         },
         Ready(take publication) => {
             let room = match accepted.frame {
+                Some(_) if db.turn_batch.dir_journal => None,
                 Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
                     Ok(take entry) => take entry,
                     Error(problem) => {
@@ -1005,48 +1079,18 @@ fn finish_draft_in_turn[R, A](
                 seal_commit_prefix(mut db, accepted.frame)?
             }
             let (
-                take committed,
+                ticket,
+                ci,
+                take seen,
                 take frame,
-            ) = commit_prepared(
-                mut db,
-                0u64,
-                take value,
-                mut accepted,
-                take publication,
-                mut reserves,
-            )
-            if db.turn_batch.active && db.turn_batch.dir_journal {
-                let frame_len = match frame {
-                    Some(raw) => format.frame_length(raw),
-                    None => 0u64,
-                }
-                if frame_len > 0u64 {
-                    {
-                        let directory = dir_state(disk_state(db))
-                        if journal.trace_active(directory) {
-                            journal.trace_event(
-                                directory,
-                                Enqueued(db.frame_seq, host.mono_ns(db.clock)),
-                            )
-                        }
-                    }
-                    db.turn_batch.staged_frames += 1u32
-                    db.turn_batch.staged_bytes += frame_len
-                    db.turn_batch.staged_last_seq = db.frame_seq
-                    let group_limit = db.turn_batch.group_limit
-                    let used = db.turn_batch.group_base_size + db.turn_batch.staged_bytes
-                    if used >= group_limit {
-                        flush_turn_batch_inner(mut db, 0u64, false)?
-                        let _ = seal_dir_group(mut db, true, 0u64)?
-                        relieve_journal(mut db)?
-                    } else if cut_forced(db, db.turn_batch.staged_bytes) {
-                        flush_turn_batch(mut db)?
-                    }
-                }
+            ) = commit_prepared_draft(mut db, 0u64, mut accepted, take publication, mut reserves)
+            remember_inline_turn(mut db, accepted)
+            if db.turn_batch.dir_journal {
+                stage_turn_frame(mut db, frame)?
             } else {
                 handoff_relieved(mut db, take frame, take room)?
             }
-            Ok(take committed)
+            Ok(committed_outcome(take value, ticket, ci, take seen))
         },
     }
 }
@@ -1075,18 +1119,18 @@ fn run_draft_in_turn_once[R, A](
         let local_cache = view scratch.cache
         txn.reserve_prepared(scratch.prepared)
         txn.reset_tx_track(track)
-        txn.reset_tx_local_cache(local_cache)
         let perform: scoped[view] fn() -> (
             Finished[R, A],
             u64,
         ) = scoped fn() -> (Finished[R, A], u64) {
-            let mut staged = draft_with_cache(
+            let head = view pages.holder_heads(db.holders)[0]
+            let staged = draft_with_cache(
                 tx_start(db),
                 pages.holder_bases(db.holders),
                 db.accounting.tiered,
                 indexes.index_registry(db.indexes),
-                pages.holder_heads(db.holders)[0u64].roots,
-                pages.holder_heads(db.holders)[0u64].bank,
+                head.roots,
+                head.bank,
                 ci,
                 None,
                 None,
@@ -1096,47 +1140,34 @@ fn run_draft_in_turn_once[R, A](
                 no_pins,
                 body,
             )
-            let result = if let Prepared(_, mut prepared) = staged {
-                prepare_writer_pages(
-                    db,
-                    pages.holder_heads(db.holders)[0u64].roots,
-                    track,
-                    None,
-                    no_pins,
-                    mut prepared,
-                )
-            } else {
-                Ok(())
-            }
-            if let Error(take failure) = take result {
-                staged = match take failure {
-                    Full(problem) => RolledBack(Refused(problem)),
-                    take problem => DraftFault(take problem),
-                }
-            }
-            staged = match take staged {
-                Prepared(
-                    take v,
-                    take prepared,
-                ) => match frame_draft(
-                    db,
-                    pages.holder_heads(db.holders)[0u64].roots.collections,
-                    ci,
-                    false,
-                    take prepared,
-                ) {
-                    Ok(take framed) => Prepared(take v, take framed),
-                    Error(problem) => RolledBack(Refused(Allocation(problem))),
+            let finished: Finished[R, A] = match take staged {
+                Prepared(take value, take draft) => {
+                    let mut prepared = take draft
+                    match prepare_writer_pages(db, head.roots, track, None, no_pins, mut prepared) {
+                        Ok(
+                            (),
+                        ) => match frame_draft(
+                            db,
+                            head.roots.collections,
+                            ci,
+                            false,
+                            take prepared,
+                        ) {
+                            Ok(take framed) => Prepared(take value, take framed),
+                            Error(problem) => RolledBack(Refused(Allocation(problem))),
+                        },
+                        Error(Full(problem)) => RolledBack(Refused(problem)),
+                        Error(take problem) => DraftFault(take problem),
+                    }
                 },
                 take other => take other,
             }
-            (take staged, txn.tx_track_issued(track))
+            (take finished, txn.tx_track_issued(track))
         }
         let ran = run_attempt_steps(steps, perform)
         txn.reset_tx_local_cache(local_cache)
         take ran
     }
-    let mut next_id = pages.holder_next_node(db.holders)
     match take caught {
         Error(problem) => Ok(Refused(Allocation(problem))),
         Ok(Error(take causes)) => match manifest.raised_capacity(causes) {
@@ -1147,10 +1178,9 @@ fn run_draft_in_turn_once[R, A](
             Ok(Error(limit)),
         ) => Ok(Stopped(OutOfTime(steps: option.unwrap(steps), site: limit.site))),
         Ok(Ok(Ok((take result, high)))) => {
-            if high > next_id {
-                next_id = high
+            if high > pages.holder_next_node(db.holders) {
+                pages.set_next_node(mut db.holders, high)
             }
-            pages.set_next_node(mut db.holders, next_id)
             match take result {
                 Prepared(take outcome, take prepared) => {
                     let accepted: Ran[
@@ -1208,7 +1238,7 @@ pub fn run_draft_in_turn[R, A](
         collect_released_streams(mut db)
         host.wall_ms(db.clock)
     }
-    if call_captures_tiered(db, 0u64)
+    if turn_captures_tiered(mut db)
         || has_lazy_checkpoint(db)
         || is_overlay(db)
         || (is_disk(db) && !directory_journal(db)) {

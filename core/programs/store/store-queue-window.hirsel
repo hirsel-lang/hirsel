@@ -1088,44 +1088,64 @@ fn queue_pinned(db: Db, stream: Bytes) -> bool {
     false
 }
 
-fn eligible_trim(
+fn prepare_queue_trim(
     db: Db,
     stream: Bytes,
     live: txn.LiveQueue,
-) -> Result[Option[txn.StreamTrim], Error] {
+    mut trims: List[txn.StreamTrim],
+    slot: u64,
+) -> Result[Option[(u64, u64)], Error] {
     let Some(through) = live.acknowledged else {
-        return Ok(None)
-    }
-    if stream_admit_held(db, stream) || queue_pinned(db, stream) {
         return Ok(None)
     }
     let header = live.header
     if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(through)) {
         return Ok(None)
     }
-    let first = option.unwrap(txn.next_position(header.cursor))
-    let trim_count = through - first + 1u64
-    let first_slot = txn.charge_ring_slot_at(live.entry_charges, 0u64)
-    let mut extra_slots: List[txn.ChargeSlot] = list.new()
-    let mut charge = txn.unpack_entry_charge(first_slot)
-    if trim_count > 1u64 {
-        (types.capacity(list.try_reserve(mut extra_slots, trim_count - 1u64)))?
-        for i in 1u64 .. trim_count {
-            let slot = txn.charge_ring_slot_at(live.entry_charges, i)
-            charge += txn.unpack_entry_charge(slot)
-            list.push(mut extra_slots, slot)
-        }
+    if stream_admit_held(db, stream) || queue_pinned(db, stream) {
+        return Ok(None)
     }
-    Ok(Some(txn.StreamTrim(
-        stream: clone(stream),
-        epoch: live.epoch,
-        base: header.cursor,
-        through,
-        charge,
-        first_slot,
-        extra_slots: take extra_slots,
-        header,
-    )))
+    let first = option.unwrap(txn.next_position(header.cursor))
+    let first_slot = txn.charge_ring_slot_at(live.entry_charges, 0)
+    let mut charge = txn.unpack_entry_charge(first_slot)
+    if slot == list.len(trims) {
+        list.push(
+            mut trims,
+            txn.StreamTrim(
+                stream: clone(stream),
+                epoch: live.epoch,
+                base: header.cursor,
+                through,
+                charge,
+                first_slot,
+                extra_slots: list.new(),
+                header,
+            ),
+        )
+    } else {
+        if trims[slot].stream != stream {
+            list.clear(mut trims[slot].stream)
+            list.append(mut trims[slot].stream, stream)
+        }
+        trims[slot].epoch = live.epoch
+        trims[slot].base = header.cursor
+        trims[slot].through = through
+        trims[slot].charge = charge
+        trims[slot].first_slot = first_slot
+        trims[slot].header = header
+        list.clear(mut trims[slot].extra_slots)
+    }
+    let extra = through - first
+    if extra > 0 {
+        types.capacity(list.try_reserve(mut trims[slot].extra_slots, extra))?
+        for i in 0u64 .. extra {
+            let item = txn.charge_ring_slot_at(live.entry_charges, i + 1)
+            charge += txn.unpack_entry_charge(item)
+            list.push(mut trims[slot].extra_slots, item)
+        }
+        trims[slot].charge = charge
+    }
+    Ok(Some((through, charge)))
 }
 
 pub fn admit_queue(
@@ -1214,11 +1234,10 @@ pub fn admit_queue(
     let mut place_trim = 0u64
     {
         let live = option.unwrap(map.get(db.call_streams.queues, stream))
-        if let Some(take own) = eligible_trim(db, stream, live)? {
-            cursor = Some(own.through)
-            caller_trim = own.charge
-            place_trim = own.charge
-            list.push(mut trims, take own)
+        if let Some((through, charge)) = prepare_queue_trim(db, stream, live, mut trims, 0)? {
+            cursor = Some(through)
+            caller_trim = charge
+            place_trim = charge
         }
     }
     let first = option.unwrap(txn.next_position(cursor))
@@ -1236,12 +1255,12 @@ pub fn admit_queue(
         if other == stream || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
             continue
         }
-        if let Some(take trim) = eligible_trim(db, other, donor)? {
+        let slot = list.len(trims)
+        if let Some((_, charge)) = prepare_queue_trim(db, other, donor, mut trims, slot)? {
             if same {
-                caller_trim += trim.charge
+                caller_trim += charge
             }
-            place_trim += trim.charge
-            list.push(mut trims, take trim)
+            place_trim += charge
         }
     }
     let caller_debit = int.saturating_sub(maximum, caller_trim)

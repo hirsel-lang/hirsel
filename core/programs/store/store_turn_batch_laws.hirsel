@@ -1371,3 +1371,193 @@ fn turn_batch_settles_its_own_replies(c: Clock) -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+@test
+fn turn_batch_transfer_key_patterns(c: Clock) -> Result[(), Error] waits {
+    for repeat in [false, true] {
+        let mut serial = test_db(c, 67108864)
+        let mut batched = test_db(c, 67108864)
+        let birth = keyed_time(serial)
+        let (a, owners_a) = settling_queues(mut serial, birth)?
+        let (b, owners_b) = settling_queues(mut batched, birth)?
+        for round in 0u64 .. 4 {
+            let _ = begin_turn_batch(mut batched)?
+            for i in 0u64 .. 4 {
+                let src = if repeat {
+                    1u64
+                } else {
+                    2 * i + 1
+                }
+                let op: TbCallKind = TbTransfer(src, src + 1, types.key_word(round * 4 + i))
+                if i % 2 == 0 {
+                    let Committed(
+                        expected,
+                    ) = run_draft_scoped(
+                        mut serial,
+                        None,
+                        scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[Bytes, Bytes] {
+                            tb_run_body(mut d, w, a, op)
+                        },
+                    )? else {
+                        fail("serial transfer refused")
+                    }
+                    let Committed(
+                        actual,
+                    ) = run_draft_in_turn(
+                        mut batched,
+                        None,
+                        scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[Bytes, Bytes] {
+                            tb_run_body(mut d, w, b, op)
+                        },
+                    )? else {
+                        fail("batched transfer refused")
+                    }
+                    assert(actual.value == expected.value)
+                } else {
+                    let q = i / 2
+                    let spec = TbCallSpec(
+                        q,
+                        p: round,
+                        ack: None,
+                        entry: prior_fixture_value(31 + round),
+                        reply_max: 64,
+                        n_e: 131072,
+                        s_e: 1u64 << 24,
+                        kind: take op,
+                    )
+                    let (expected, _, _) = tb_run_single(mut serial, a, owners_a[q], spec)?
+                    let (actual, _, _) = tb_run_batched(mut batched, b, owners_b[q], spec)?
+                    let TbCommitted(_, _) = actual else {
+                        fail("ordered transfer refused")
+                    }
+                    assert(tb_outcomes_equal(expected, actual))
+                }
+            }
+            flush_turn_batch(mut batched)?
+            let sa = snapshot(serial)
+            let sb = snapshot(batched)
+            assert(version(sa) == version(sb))
+            for id in 1u64 ..= 8 {
+                assert(tb_read_account(serial, sa, a, id)? == tb_read_account(batched, sb, b, id)?)
+            }
+            tb_check_queue_parity(serial, batched)?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn turn_batch_refused_prefix_and_reply_debt(c: Clock) -> Result[(), Error] waits {
+    for width in [1u64, 32u64, 33u64, 320u64] {
+        let mut db = test_db(c, 67108864)
+        let birth = keyed_time(db)
+        let (rows, owners) = settling_queues(mut db, birth)?
+        let owner = view owners[0]
+        let entry = prior_fixture_value(width)
+        let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
+        let _ = begin_turn_batch(mut db)?
+        let start = main_commit_version(db)
+        for p in 0u64 .. 3 {
+            let op: TbCallKind = TbTransfer(1, 2, types.key_word(p))
+            let digest = request_digest(entry, types.key_word(p))
+            let TurnCommitted(
+                receipt,
+                v,
+            ) = result
+                .unwrap(serve_ordered_in_turn(
+                mut db,
+                owner,
+                p,
+                digest,
+                entry,
+                64,
+                plan,
+                scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[Bytes, Bytes] {
+                    tb_run_body(mut d, w, rows, op)
+                },
+            )) else {
+                fail("prefix refused")
+            }
+            assert(receipt.reply == types.key_word(p) && v == start + p + 1)
+        }
+        let digest = request_digest(entry, b"retry")
+        let too_large: TbCallKind = TbTransfer(1, 2, prior_fixture_value(65))
+        let TurnFailed(
+            take pending,
+            ReplyMax(_),
+        ) = result
+            .unwrap(serve_ordered_in_turn(
+            mut db,
+            owner,
+            3,
+            digest,
+            entry,
+            64,
+            plan,
+            scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[Bytes, Bytes] {
+                tb_run_body(mut d, w, rows, too_large)
+            },
+        )) else {
+            fail("oversize reply did not stop the transfer")
+        }
+        assert(!turn_batch_active(db) && main_commit_version(db) == start + 3)
+        {
+            let snap = snapshot(db)
+            assert(tb_read_account(db, snap, rows, 1)? == 99997)
+            assert(tb_read_account(db, snap, rows, 2)? == 100003)
+        }
+        assert(queue_completion_active(db, pending.completion, owner, 3, digest, entry)?)
+        let wrong = request_digest(entry, b"other")
+        let QueueMismatch = admit_queue(mut db, owner, 3, wrong, entry, 64)? else {
+            fail("joined a different fingerprint")
+        }
+        let QueueJoined = admit_queue(mut db, owner, 3, digest, entry, 64)? else {
+            fail("lost retry reservation")
+        }
+        let Pending(completion: take complete) = take pending
+        let retry: TbCallKind = TbTransfer(1, 2, types.key_word(3))
+        let Committed(
+            done,
+        ) = result
+            .unwrap(serve_draft_scoped(
+            mut db,
+            take complete,
+            plan,
+            scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[Bytes, Bytes] {
+                tb_run_body(mut d, w, rows, retry)
+            },
+        )) else {
+            fail("retry refused")
+        }
+        assert(done.reply == types.key_word(3))
+        for p in 0u64 .. 4 {
+            let expected = if p == 3 {
+                digest
+            } else {
+                request_digest(entry, types.key_word(p))
+            }
+            let QueueMismatch = admit_queue(mut db, owner, p, wrong, entry, 64)? else {
+                fail("accepted a different fingerprint")
+            }
+            let QueueDuplicate(0, raw) = admit_queue(mut db, owner, p, expected, entry, 64)? else {
+                fail("lost retained prefix")
+            }
+            assert(raw == types.key_word(p))
+        }
+        let snap = snapshot(db)
+        assert(main_commit_version(db) == start + 4)
+        assert(tb_read_account(db, snap, rows, 1)? == 99996)
+        assert(tb_read_account(db, snap, rows, 2)? == 100004)
+        let mut bounds: Map[Bytes, u64] = map.new()
+        map.insert(mut bounds, clone(entry), 63u64)
+        let Owed(debt) = assess_replies(db, bounds)? else {
+            fail("lost retained reply debt")
+        }
+        assert(debt.entry == entry && debt.owed == 64 && debt.proposed == 63)
+        map.insert(mut bounds, clone(entry), 64u64)
+        let Allowed(_) = assess_replies(db, bounds)? else {
+            fail("full reply bound refused")
+        }
+    }
+    Ok(())
+}
