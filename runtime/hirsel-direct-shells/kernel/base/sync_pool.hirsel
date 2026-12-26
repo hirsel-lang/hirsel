@@ -1,0 +1,98 @@
+// A separate FIFO and threads keep a blocked foreign call from holding up its
+// own durable reply. The run lock, cancellation slot and closing flag are shared.
+type SyncPool {
+    queue: ForeignQueue,
+    pending: u64,
+    started: u64,
+    threads: Inline[u64, 8]
+}
+
+@private_kernel
+fn finish_sync(root: u64) noalloc {
+    let pool = root_state(root) + rt.offset_of(DirectRootState, sync_pool)
+    let p = rt.borrow(SyncPool, pool)
+    if p.started != 0 {
+        notify_workers(pool + rt.offset_of(ForeignQueue, ticket))
+        let mut i = 0
+        while i < p.started {
+            join_thread(rt.load64(pool + rt.offset_of(SyncPool, threads) + 8 * i))
+            i = i + 1
+        }
+    }
+}
+
+// Only dequeue commits the operation. Cancellation unlinks an unissued job
+// under the same lock, and park_foreign shields the caller's frame until done.
+@private_kernel
+pub fn hirsel_core_sync_wait(ctx: u64, invoke: fn(u64) -> u64, arg: u64, site: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let root = cx.root
+    let mutex = foreign_pool(ctx)
+    let pool = root_state(root) + rt.offset_of(DirectRootState, sync_pool)
+    let p = rt.borrow_mut(SyncPool, pool)
+    let job = rt.stack_alloc(bytes[ForeignJob], 8)
+    let wait = rt.stack_alloc(bytes[ForeignWait], 8)
+    let j = rt.borrow_mut(ForeignJob, job)
+    rt.zero(wait, bytes[ForeignWait])
+    rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
+    j.call.invoke = invoke
+    j.call.args = arg
+    j.call.tag = 0
+    j.wait = wait
+    j.queue = pool
+    j.cancel_slot = if cx.finalizer_state == 0 {
+        foreign_state(ctx)
+    } else {
+        0
+    }
+    j.next = 0
+    lock(mutex)
+    if j.cancel_slot != 0 && hirsel_core_cancel_visible(ctx) != 0u8 {
+        unlock(mutex)
+        rt.u64(hirsel_core_poll_cancel(ctx, site))
+    } else if !threaded() || solitary_root(ctx, mutex) {
+        unlock(mutex)
+        invoke(arg)
+    } else {
+        if p.started == 0 {
+            p.queue.pool = mutex
+        }
+        let mut failure = 0
+        if p.started <= p.pending && p.started < 8 {
+            let thread = pool + rt.offset_of(SyncPool, threads) + 8 * p.started
+            let rc = hirsel_core_thread_start(thread, 262144, foreign_helper, pool)
+            if rc == 0 {
+                p.started = p.started + 1
+            } else if p.started == 0 {
+                failure = rc
+            }
+        }
+        if failure != 0 {
+            unlock(mutex)
+            0 - failure
+        } else {
+            p.pending = p.pending + 1
+            j.prev = p.queue.last
+            if j.prev == 0 {
+                p.queue.first = job
+            } else {
+                rt.store64(j.prev + rt.offset_of(ForeignJob, next), job)
+            }
+            p.queue.last = job
+            if j.cancel_slot != 0 {
+                rt.store64(j.cancel_slot, job)
+            }
+            unlock(mutex)
+            notify_helper(pool + rt.offset_of(ForeignQueue, ticket))
+            park_foreign(ctx, wait)
+            lock(mutex)
+            p.pending = p.pending - 1
+            unlock(mutex)
+            if rt.load64(wait) == 2 {
+                rt.u64(hirsel_core_poll_cancel(ctx, site))
+            } else {
+                j.call.value
+            }
+        }
+    }
+}

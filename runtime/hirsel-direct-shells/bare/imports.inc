@@ -1,3 +1,5 @@
+// A sync returns zero or a negative errno. Positive one is cancellation before issue.
+extern fn hirsel_core_sync_wait(ctx: u64, invoke: fn(u64) -> u64, arg: u64, site: u64) -> u64 noalloc
 extern fn hirsel_core_mutex_lock(p: u64) noalloc
 extern fn hirsel_core_mutex_unlock(p: u64) noalloc
 extern fn hirsel_core_memory_controls() -> bool noalloc

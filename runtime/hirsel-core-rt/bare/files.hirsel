@@ -72,6 +72,76 @@ fn stat_result(p: u64, inode: u64) -> Outcome noalloc {
         kind: if kind == 0x8000 { 0u8 } else if kind == 0x4000 { 1u8 } else if kind == 0xa000 { 2u8 } else { 3u8 })
 }
 
+type SyncRequest {
+    fd: u64,
+    path: u64,
+    mode: u64,
+    data: u64,
+    size: u64,
+    answer: Outcome
+}
+
+@private_kernel
+fn run_sync(arg: u64) -> u64 noalloc {
+    let r = rt.borrow_mut(SyncRequest, arg)
+    if r.path != 0 {
+        r.answer = io_result(sync_directory(r.fd, r.path))
+    } else if r.mode == 5 || r.mode == 6 {
+        r.answer = write_file(r.fd, r.data, r.size, r.mode)
+    } else {
+        r.answer = io_result(hirsel_core_host_sync(r.fd))
+    }
+    0
+}
+
+@private_kernel
+fn wait_sync(ctx: u64, state: u64, arg: u64, site: u64) -> Outcome noalloc {
+    let cx = rt.borrow(Context, ctx)
+    let pool = state + rt.offset_of(TapeRun, sync_pool)
+    if hirsel_core_check_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if ctx == cx.root && cx.pool == 0 && cx.live_tasks == 0 {
+        let done = run_sync(arg)
+        rt.borrow(SyncRequest, arg).answer
+    } else if wait_helper(ctx, pool, run_sync, arg, 0u8, rt.stack_alloc(8, 8), site, false) != 0u8 {
+        cancelled()
+    } else {
+        rt.borrow(SyncRequest, arg).answer
+    }
+}
+
+@private_kernel
+fn write_or_sync(ctx: u64, state: u64, handle: u64, op: u8, operand: u64, site: u64) -> Outcome noalloc {
+    let file = hold_file(state, handle, false)
+    let mut result = denied()
+    if file != 0 {
+        let f = rt.borrow(OpenFile, file)
+        let arg = rt.stack_alloc(bytes[SyncRequest], 8)
+        rt.zero(arg, bytes[SyncRequest])
+        let r = rt.borrow_mut(SyncRequest, arg)
+        r.fd = f.fd
+        if op == 16u8 {
+            result = wait_sync(ctx, state, arg, site)
+        } else if operand != 0 {
+            let data = rt.load64(operand)
+            let n = rt.load64(operand + 8)
+            let cap = rt.load64(operand + 16)
+            if valid_span(data, n) && (cap == 0 || n <= cap) {
+                if f.mode == 5 || f.mode == 6 {
+                    r.mode = f.mode
+                    r.data = data
+                    r.size = n
+                    result = wait_sync(ctx, state, arg, site)
+                } else {
+                    result = write_file(f.fd, data, n, f.mode)
+                }
+            }
+        }
+        let closed = drop_file(file)
+    }
+    result
+}
+
 // This archive has no positioned writes, so a Direct handle stays buffered
 // O_DSYNC, which keeps its completion contract.
 @private_kernel
@@ -169,8 +239,6 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
                 result = if rc == 0 { success(1, 0) }
                     else if op != 5u8 && rt.sys_errno(rc) == lock_busy_error() { success(0, 0) }
                     else { io_error(rc) }
-            } else if op == 16u8 {
-                result = io_result(hirsel_core_host_sync(fd))
             } else if op == 82u8 {
                 let rc = file_info(fd, meta)
                 let info = rt.borrow(FileInfo, meta)
@@ -189,8 +257,6 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
                         rt.store64(operand + 8, n + got)
                         result = success(got, 0)
                     } else { result = io_error(got) }
-                } else if op == 2u8 && valid_span(data, n) && (cap == 0 || n <= cap) {
-                    result = write_file(fd, data, n, f.mode)
                 }
             }
             if op != 3u8 { let closed = drop_file(p) }
@@ -216,10 +282,12 @@ fn tape_host_op(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64
     let state = core_state(ctx)
     let mut result = denied()
     if state != 0 && rt.load64(state) == 0 {
-        if (op <= 5u8 || op == 172u8 || op == 16u8) && mode <= 7u8 {
+        if (op == 2u8 || op == 16u8) && mode == 0u8 {
+            result = write_or_sync(ctx, state, handle, op, operand, site)
+        } else if (op <= 5u8 || op == 172u8) && mode <= 7u8 {
             result = file_operation(state, op, handle, operand, rt.u64(mode), 0)
         } else if mode == 0u8 {
-            result = directory_operation(state, op, handle, operand)
+            result = directory_operation(ctx, state, op, handle, operand, site)
         }
     }
     result
