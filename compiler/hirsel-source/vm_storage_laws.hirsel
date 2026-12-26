@@ -8,9 +8,9 @@ fn resource_origin_requires_the_live_base() -> Result[(), ()] {
 
 fn resource_origin_guard() -> Result[(), Refusal] {
     let mut h = empty_heap()
-    let p = allocate(mut h, zeros(8)?, false, 40)?
-    assert(result.is_err(local_resource(h, p, 0)))
-    h.blocks[0].resource_row = Some(0)
+    let local = allocate(mut h, zeros(8)?, LIVE_SLOT, 0)?
+    assert(result.is_err(local_resource(h, local, 0)))
+    let p = allocate(mut h, zeros(8)?, ResourceBlock(row: 0, reclaiming: false), 40)?
     local_resource(h, p, 0)?
     assert(result.is_err(local_resource(h, p, 1)))
     assert(result.is_err(local_resource(h, plus(p, 1)?, 0)))
@@ -30,12 +30,11 @@ fn compact_windows_keep_their_holder_and_region() -> Result[(), ()] {
 fn window_guard() -> Result[(), Refusal] {
     for width in [2u64, 4u64, 8u64] {
         let mut h = empty_heap()
-        let owner = allocate(mut h, zeros(8)?, false, 64)?
-        let block = allocate(mut h, zeros(32)?, false, 32)?
-        h.blocks[1].owner = owner.bits
+        let owner = allocate(mut h, list.new(), RegionArena, 0)?
+        let block = allocate(mut h, zeros(32)?, RegionBlock(owner.bits), 32)?
         store(mut h, block, 8, number(16))?
         store(mut h, plus(block, 8)?, 8, number(width))?
-        let p = allocate(mut h, zeros(32)?, false, 0)?
+        let p = allocate(mut h, zeros(32)?, LIVE_SLOT, 0)?
         let data = plus(block, 20)?
         put_window(mut h, p, data, 12, 4, width)?
         let window = locator(h, p)?
@@ -58,9 +57,298 @@ fn window_guard() -> Result[(), Refusal] {
         put_window(mut h, p, data, 12, 13, width)?
         assert(result.is_err(locator(h, p)))
         put_window(mut h, p, data, 12, 4, width)?
-        assert(discard(mut h, owner)? == 64)
+        assert(discard(mut h, owner)? == 0)
         assert(result.is_err(locator(h, p)))
     }
+    Ok(())
+}
+
+type StorageRun {
+    code: Bytes,
+    rule: Rule,
+    h: Heap,
+    a: Account,
+    st: ExecState,
+    f: Frame,
+}
+
+fn storage_run() -> Result[StorageRun, Refusal] {
+    let code = budget_code(false, budget_image(10))
+    let mut rules = sections(code, ScalarEntry)?
+    rules[0].decoded[0].slot_sizes = [8]
+    let Some(r) = list.pop(mut rules) else {
+        return Error(Malformed(0))
+    }
+    let mut h = empty_heap()
+    let mut a = account(128, 256, false)
+    let mut st = exec_state(ComptimePolicy, 256)
+    let mut f = enter(guest_steps, r, mut h, mut a, mut st, 0, 0, [])?
+    f.values[2] = number(8)
+    f.values[3] = number(0)
+    Ok(StorageRun(code: take code, rule: take r, h: take h, a: take a, st: take st, f: take f))
+}
+
+fn storage_step(mut v: StorageRun, op: closed_ops.Inst) -> Result[(), Refusal] {
+    let Next = execute(
+        guest_steps,
+        v.code,
+        v.rule,
+        v.rule.decoded[0],
+        mut v.h,
+        mut v.a,
+        mut v.st,
+        mut v.f,
+        op,
+    )? else {
+        fail("storage operation changed control flow")
+    }
+    Ok(())
+}
+
+fn storage_create(kind: closed_ops.CreateKind, site: closed_ops.CreateSite) -> closed_ops.Inst {
+    closed_ops.Create(
+        0,
+        1,
+        Some(4),
+        kind,
+        site,
+        closed_ops.ChargeSpec(amount: 3, overflow: None),
+        false,
+        2,
+        0,
+    )
+}
+
+fn lend_op() -> closed_ops.Inst {
+    storage_create(closed_ops.CreateSeq(4, 0, 0), closed_ops.SiteLent(0))
+}
+
+fn refuse_slot(mut v: StorageRun, p: Cell) -> Result[(), Refusal] {
+    let i = storage_index(v.h, p)?
+    let kind = v.h.blocks[i].kind
+    let charge = v.h.blocks[i].charge
+    let slot = replace(mut v.f.slots[0], p)
+    let addr = replace(mut v.f.addresses[0], p)
+    let price = replace(mut v.f.values[3], number(16))
+    let used = v.a.bytes.used
+    for op in [closed_ops.SlotLive(0), closed_ops.SlotDead(0), lend_op()] {
+        let Error(Malformed(_)) = storage_step(mut v, op) else {
+            fail("accepted a non-slot")
+        }
+    }
+    assert(end_slot(mut v.h, p) == Error(Malformed(p.bits)))
+    assert(storage_index(v.h, p)? == i && v.h.blocks[i].kind == kind)
+    assert(v.h.blocks[i].charge == charge && v.a.bytes.used == used)
+    v.f.slots[0] = slot
+    v.f.addresses[0] = addr
+    v.f.values[3] = price
+    Ok(())
+}
+
+fn slot_transitions(mut v: StorageRun) -> Result[(), Refusal] {
+    let p = v.f.slots[0]
+    let mut jobs: List[Job] = []
+    assert(release_once(mut v.h, mut jobs, p) == Error(Malformed(p.bits)))
+    assert(result.is_err(region_block(v.h, cell(p.bits, 5))))
+    refuse_slot(mut v, plus(p, 1)?)?
+    v.f.addresses[0] = p
+    let counted = storage_create(closed_ops.CreateSeq(6, 0, 0), closed_ops.SiteLent(0))
+    assert(storage_step(mut v, counted) == Error(Malformed(3)))
+    for price in [0u64, 16u64] {
+        storage_step(mut v, closed_ops.SlotLive(0))?
+        assert(load(v.h, p, 8, false)? == number(0))
+        assert(list.is_empty(v.h.blocks[0].pointers))
+        store(mut v.h, p, 8, p)?
+        v.f.values[3] = number(price)
+        storage_step(mut v, lend_op())?
+        assert(v.f.values[0] == p && v.a.bytes.used == price)
+        refuse_slot(mut v, p)?
+        release_once(mut v.h, mut jobs, p)?
+        assert(release_once(mut v.h, mut jobs, p) == Error(Malformed(p.bits)))
+        let Some(Free(q)) = list.pop(mut jobs) else {
+            fail("missing release")
+        }
+        assert(q == p && list.is_empty(jobs))
+        storage_step(mut v, closed_ops.Moved(0, 8, false))?
+        let end = closed_ops.ScopeEnd(
+            values: (0, 0),
+            addresses: (0, 0),
+            slots: (0, 1),
+            kept_values: [],
+            kept_addresses: [],
+        )
+        storage_step(mut v, closed_ops.Ended(take end))?
+        let moved = price == 0
+        assert(
+            v.h.blocks[0].kind == LocalLent(size: 8, ended: true, moved: moved, reclaiming: true),
+        )
+        storage_step(mut v, closed_ops.Discard(0, 3))?
+        assert(v.h.blocks[0].kind == LocalLive(ended: true, moved: moved))
+        assert(v.h.blocks[0].charge == 0 && v.a.bytes.used == 0)
+        storage_step(mut v, lend_op())?
+        assert(
+            v.h.blocks[0].kind == LocalLent(size: 8, ended: true, moved: moved, reclaiming: false),
+        )
+        storage_step(mut v, closed_ops.Discard(0, 3))?
+    }
+    storage_step(mut v, closed_ops.SlotDead(0))?
+    assert(v.h.blocks[0].kind == LocalDead && list.is_empty(v.h.blocks[0].pointers))
+    assert(access(v.h, p, 0, 1, false) == Error(Malformed(p.bits)))
+    assert(discard(mut v.h, p) == Error(Malformed(p.bits)))
+    assert(release_once(mut v.h, mut jobs, p) == Error(Malformed(p.bits)))
+    v.f.values[3] = number(0)
+    assert(storage_step(mut v, lend_op()) == Error(Malformed(p.bits)))
+    storage_step(mut v, closed_ops.SlotLive(0))?
+    assert(v.h.blocks[0].kind == LIVE_SLOT && load(v.h, p, 8, false)? == number(0))
+    end_slot(mut v.h, p)?
+    let dead = allocate(mut v.h, [], LocalDead, 0)?
+    end_slot(mut v.h, dead)?
+    assert(list.is_empty(v.h.blocks) && list.is_empty(jobs))
+    Ok(())
+}
+
+fn owned_transitions(mut v: StorageRun) -> Result[(), Refusal] {
+    let mut jobs: List[Job] = []
+    let heap = HeapBlock(reclaiming: false)
+    for (
+        kind,
+        pending,
+    ) in [
+        (heap, HeapBlock(reclaiming: true)),
+        (CountedBlock(tag: 6, reclaiming: false), CountedBlock(tag: 6, reclaiming: true)),
+        (CountedBlock(tag: 11, reclaiming: false), CountedBlock(tag: 11, reclaiming: true)),
+        (ResourceBlock(row: 7, reclaiming: false), ResourceBlock(row: 7, reclaiming: true)),
+    ] {
+        let p = allocate(mut v.h, zeros(8)?, kind, 0)?
+        refuse_slot(mut v, p)?
+        let interior = plus(p, 1)?
+        assert(release_once(mut v.h, mut jobs, interior) == Error(Malformed(interior.bits)))
+        release_once(mut v.h, mut jobs, p)?
+        assert(v.h.blocks[storage_index(v.h, p)?].kind == pending)
+        assert(release_once(mut v.h, mut jobs, p) == Error(Malformed(p.bits)))
+        let Some(Free(q)) = list.pop(mut jobs) else {
+            fail("missing free")
+        }
+        assert(q == p && list.is_empty(jobs))
+        assert(discard(mut v.h, q)? == 0 && result.is_err(storage_index(v.h, q)))
+    }
+    let fixed = allocate(mut v.h, zeros(8)?, FixedBlock, 0)?
+    assert(load(v.h, fixed, 8, false)? == number(0))
+    assert(discard(mut v.h, fixed) == Error(Malformed(fixed.bits)))
+    storage_step(mut v, closed_ops.RegionOpen(5))?
+    let arena = v.f.values[5]
+    let owner = region_block(v.h, arena)?
+    for p in [fixed, owner] {
+        refuse_slot(mut v, p)?
+        assert(release_once(mut v.h, mut jobs, p) == Error(Malformed(p.bits)))
+    }
+    v.f.values[3] = number(8)
+    for ordinal in 0u64 .. 2 {
+        let op = storage_create(closed_ops.CreateRegionBuf, closed_ops.SiteRegion(5))
+        storage_step(mut v, op)?
+        let p = v.f.values[0]
+        assert(v.f.values[4] == number(ordinal))
+        assert(v.h.blocks[storage_index(v.h, p)?].kind == RegionBlock(arena.bits))
+        refuse_slot(mut v, p)?
+        assert(release_once(mut v.h, mut jobs, p) == Error(Malformed(p.bits)))
+    }
+    assert(v.a.bytes.used == 16 && list.is_empty(jobs))
+    storage_step(mut v, closed_ops.RegionClose(5))?
+    assert(v.a.bytes.used == 0 && result.is_err(region_block(v.h, arena)))
+    assert(list.len(v.h.blocks) == 1 && load(v.h, fixed, 8, false)? == number(0))
+    v.f.values[3] = number(0)
+    storage_step(mut v, storage_create(closed_ops.CreateSeq(4, 0, 0), closed_ops.SiteHeap(8)))?
+    let empty = v.f.values[0]
+    let i = storage_index(v.h, empty)?
+    assert(v.h.blocks[i].kind == heap && list.is_empty(v.h.blocks[i].bytes))
+    assert(discard(mut v.h, empty)? == 0)
+    Ok(())
+}
+
+fn reclaim_roots(mut f: Frame) -> Result[(), Refusal] {
+    let heap = HeapBlock(reclaiming: false)
+    let lent = LocalLent(size: 8, ended: false, moved: false, reclaiming: false)
+    let ended = LocalLive(ended: true, moved: false)
+    let ended_lent = LocalLent(size: 8, ended: true, moved: false, reclaiming: false)
+    let moved = LocalLive(ended: false, moved: true)
+    let moved_lent = LocalLent(size: 8, ended: false, moved: true, reclaiming: false)
+    for (
+        kind,
+        price,
+        register,
+        keep,
+        keep_child,
+    ) in [
+        (heap, 0u64, false, true, true),
+        (heap, 16u64, false, false, false),
+        (heap, 16u64, true, true, true),
+        (HeapBlock(reclaiming: true), 16u64, false, true, true),
+        (CountedBlock(tag: 7, reclaiming: false), 16u64, false, true, true),
+        (ResourceBlock(row: 0, reclaiming: false), 16u64, false, true, true),
+        (RegionBlock(1u64 << 32), 16u64, false, true, true),
+        (FixedBlock, 0u64, false, true, true),
+        (LIVE_SLOT, 0u64, false, true, true),
+        (lent, 16u64, false, true, true),
+        (ended, 0u64, false, true, false),
+        (ended_lent, 16u64, false, true, false),
+        (ended, 0u64, true, true, true),
+        (ended_lent, 16u64, true, true, true),
+        (moved, 0u64, true, true, false),
+        (moved_lent, 0u64, true, true, false),
+    ] {
+        let mut h = empty_heap()
+        let mut a = account(128, 256, false)
+        assert(meter.reserve(mut a.bytes, 8 + price))
+        let arena = allocate(mut h, [], RegionArena, 0)?
+        let dead = allocate(mut h, [], LocalDead, 0)?
+        let child = allocate(mut h, zeros(8)?, heap, 8)?
+        let p = allocate(mut h, zeros(8)?, LIVE_SLOT, 0)?
+        store(mut h, p, 8, child)?
+        let i = storage_index(h, p)?
+        h.blocks[i].kind = kind
+        h.blocks[i].charge = price
+        f.values[0] = if register {
+            p
+        } else {
+            number(0)
+        }
+        reclaim(mut h, mut a, [], f)
+        assert(result.is_ok(storage_index(h, p)) == keep)
+        assert(result.is_ok(storage_index(h, child)) == keep_child)
+        assert(h.blocks[storage_index(h, arena)?].kind == RegionArena)
+        assert(h.blocks[storage_index(h, dead)?].kind == LocalDead)
+        let retained = if keep {
+            price
+        } else {
+            0u64
+        }
+        assert(
+            a.bytes.used
+                == retained
+                    + (
+                        if keep_child {
+                            8u64
+                        } else {
+                            0u64
+                        }
+                    ),
+        )
+    }
+    Ok(())
+}
+
+/// bug: A non-slot could be lent or reset, and a live local queued for release.
+/// oracle: Only a local can lend and recover its identity. Each root keeps its charged child
+/// until the last reference ends, and a moved value never keeps its old pointers alive.
+@test
+fn storage_transition_matrix() -> Result[(), ()] {
+    assert(bytes[BlockKind] == 19 && bytes[Storage] == 83)
+    let Ok(mut v) = storage_run() else {
+        fail("could not enter the test frame")
+    }
+    assert(result.is_ok(reclaim_roots(mut v.f)))
+    assert(result.is_ok(slot_transitions(mut v)))
+    assert(result.is_ok(owned_transitions(mut v)))
     Ok(())
 }
 
@@ -165,7 +453,7 @@ fn fast_places() -> Result[(), Refusal] {
     ]
     for (n, answer) in prefixes {
         let mut h = empty_heap()
-        let p = allocate(mut h, zeros(24)?, false, 24)?
+        let p = allocate(mut h, zeros(24)?, HeapBlock(reclaiming: false), 24)?
         for i in 0u64 .. n {
             store(mut h, plus(p, i)?, 1, number(int.widen(text[i])))?
         }
@@ -208,7 +496,7 @@ fn hosted_argon(
     let parts: List[Bytes] = [clone(password), clone(salt), clone(key), clone(data)]
     for take part in parts {
         let n = list.len(part)
-        list.push(mut args, allocate(mut h, take part, false, 0)?)
+        list.push(mut args, allocate(mut h, take part, LIVE_SLOT, 0)?)
         list.push(mut args, number(n))
     }
     for i in 0u64 .. 3 {
@@ -216,8 +504,8 @@ fn hosted_argon(
     }
     let mut spare = zeros(len + 1)?
     spare[0] = 0x42
-    let room = allocate(mut h, take spare, false, 0)?
-    let out = allocate(mut h, zeros(24)?, false, 0)?
+    let room = allocate(mut h, take spare, LIVE_SLOT, 0)?
+    let out = allocate(mut h, zeros(24)?, LIVE_SLOT, 0)?
     store(mut h, out, 8, room)?
     store(mut h, plus(out, 8)?, 8, number(1))?
     store(mut h, plus(out, 16)?, 8, number(len + 1))?

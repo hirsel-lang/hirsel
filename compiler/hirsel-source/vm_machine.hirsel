@@ -356,7 +356,7 @@ fn enter(
     }
     let mut slots: List[Cell] = list.with_capacity(list.len(db.slot_sizes))
     for sz in db.slot_sizes {
-        let p = allocate(mut h, zeros(sz)?, false, 0)?
+        let p = allocate(mut h, zeros(sz)?, LIVE_SLOT, 0)?
         list.push(mut slots, p)
     }
     let values = cells(list.len(db.code.values))
@@ -595,14 +595,15 @@ fn locate(
                             return Error(Malformed(dst))
                         }
                         let id = access(h, p, 8, 8, false)?
-                        if h.blocks[id].counted
-                            != (
-                                if repr == 10 {
-                                    11u8
-                                } else {
-                                    edge
-                                }
-                            ) {
+                        let CountedBlock(tag: tag, ..) = h.blocks[id].kind else {
+                            return Error(Malformed(dst))
+                        }
+                        let expected = if repr == 10 {
+                            11u8
+                        } else {
+                            edge
+                        }
+                        if tag != expected {
                             return Error(Malformed(dst))
                         }
                         if which == 1 {
@@ -836,7 +837,7 @@ fn make_cause_item(
     if cause_row >= list.len(r.layouts) {
         return Error(Malformed(cause_row))
     }
-    let p = allocate(mut h, zeros(stride(src, r, cause_row))?, false, 0)?
+    let p = allocate(mut h, zeros(stride(src, r, cause_row))?, LIVE_SLOT, 0)?
     let (kind_off, kind_field_at) = member(src, r, cause_row, 0, 0)?
     let kind_row = row_at(src, r, kind_field_at)?
     let kind_ptr = plus(p, kind_off)?
@@ -848,7 +849,7 @@ fn make_cause_item(
         list.append(mut raw, string.as_bytes(entry.msg))
         let n = list.len(raw)
         if n > 0 {
-            let data = allocate(mut h, take raw, true, 0)?
+            let data = allocate(mut h, take raw, FixedBlock, 0)?
             store(mut h, str_ptr, 8, data)?
             store(mut h, plus(str_ptr, 8)?, 8, number(n))?
             store(mut h, plus(str_ptr, 16)?, 8, number(0))?
@@ -1082,24 +1083,16 @@ fn execute(
         closed_ops.SlotLive(slot_id) => {
             let slot: u64 = int.widen(slot_id)
             let p = read(f.slots, slot)?
-            let i = storage_index(h, p)?
-            if h.blocks[i].lent != None {
-                return Error(Malformed(slot))
-            }
-            h.blocks[i].dead = false
-            h.blocks[i].ended = false
-            h.blocks[i].moved = false
+            let i = slot_index(h, p)?
             h.blocks[i].bytes = zeros(db.slot_sizes[slot])?
             h.blocks[i].pointers = list.new()
+            h.blocks[i].kind = LIVE_SLOT
         },
         closed_ops.SlotDead(slot_id) => {
             let slot: u64 = int.widen(slot_id)
             let p = read(f.slots, slot)?
-            let i = storage_index(h, p)?
-            if h.blocks[i].lent != None {
-                return Error(Malformed(slot))
-            }
-            h.blocks[i].dead = true
+            let i = slot_index(h, p)?
+            h.blocks[i].kind = LocalDead
             h.blocks[i].bytes = list.new()
             h.blocks[i].pointers = list.new()
         },
@@ -1234,7 +1227,7 @@ fn execute(
             )?
         },
         closed_ops.RegionOpen(dst_id) => {
-            let p = allocate(mut h, list.new(), false, 0)?
+            let p = allocate(mut h, list.new(), RegionArena, 0)?
             f.values[int.widen(dst_id)] = cell(p.bits, 5)
         },
         closed_ops.RegionClose(arena_id) => {
@@ -1249,7 +1242,7 @@ fn execute(
             let now = reg_bits(f.values, int.widen(now_id))?
             let i = access(h, data, 0, 1, true)?
             if offset(data) != 0
-                || h.blocks[i].owner != arena.bits
+                || h.blocks[i].kind != RegionBlock(arena.bits)
                 || h.blocks[i].charge != was
                 || was < now {
                 return Error(Malformed(data.bits))
@@ -1515,7 +1508,7 @@ fn execute(
             if empty {
                 f.values[dst] = cell(0, 2)
             } else {
-                let p = allocate(mut h, zeros(16)?, false, 0)?
+                let p = allocate(mut h, zeros(16)?, LIVE_SLOT, 0)?
                 store(mut h, p, 8, number(chain_id))?
                 store(mut h, plus(p, 8)?, 8, number(0))?
                 f.values[dst] = p
@@ -1575,7 +1568,7 @@ fn execute(
             }
             let next_idx = idx + 1
             if next_idx < list.len(st.cause_chains[chain_id].entries) {
-                let p = allocate(mut h, zeros(16)?, false, 0)?
+                let p = allocate(mut h, zeros(16)?, LIVE_SLOT, 0)?
                 store(mut h, p, 8, number(chain_id))?
                 store(mut h, plus(p, 8)?, 8, number(next_idx))?
                 f.values[dst] = p
@@ -1607,8 +1600,14 @@ fn execute(
             if p.kind == 2 && offset(p) == 0 {
                 let i = storage_index(h, p)?
                 let whole = list.len(h.blocks[i].bytes) == size
-                if whole && h.blocks[i].charge == 0 && !h.blocks[i].fixed {
-                    h.blocks[i].moved = !live
+                if whole && h.blocks[i].charge == 0 {
+                    h.blocks[i].kind = match h.blocks[i].kind {
+                        LocalLive(ended: e, ..) => LocalLive(ended: e, moved: !live),
+                        LocalLent(size: n, ended: e, reclaiming: rec, ..) => {
+                            LocalLent(size: n, ended: e, moved: !live, reclaiming: rec)
+                        },
+                        other => other,
+                    }
                 }
             }
         },
@@ -1661,7 +1660,14 @@ fn end_scope(e: closed_ops.ScopeEnd, mut h: Heap, mut f: Frame) -> Result[(), Re
     leave_cells(mut f.addresses, e.addresses, e.kept_addresses)
     for s in e.slots.0 .. e.slots.1 {
         let i = storage_index(h, f.slots[int.widen(s)])?
-        h.blocks[i].ended = true
+        h.blocks[i].kind = match h.blocks[i].kind {
+            LocalLive(moved: m, ..) => LocalLive(ended: true, moved: m),
+            LocalLent(size: n, moved: m, reclaiming: rec, ..) => {
+                LocalLent(size: n, ended: true, moved: m, reclaiming: rec)
+            },
+            LocalDead => continue,
+            _ => return Error(Malformed(int.widen(s))),
+        }
     }
     Ok(())
 }
@@ -1698,13 +1704,7 @@ fn wants_room(
 
 // Charged storage that ends with its last owner. The rest lasts until the run ends.
 fn reclaimable(b: Storage) -> bool {
-    b.charge != 0
-        && b.owner == 0
-        && b.counted == 0
-        && !b.fixed
-        && !b.reclaiming
-        && b.lent == None
-        && b.resource_row == None
+    b.charge != 0 && b.kind == HeapBlock(reclaiming: false)
 }
 
 type Reach {
@@ -1740,7 +1740,11 @@ fn reclaim(mut h: Heap, mut a: Account, callers: List[Frame], f: Frame) {
     let mut to = Reach(rows: map.new(), held: list.new(), pending: list.new())
     for i in 0u64 .. list.len(h.blocks) {
         let b = view h.blocks[i]
-        let root = !b.ended && !b.moved && !reclaimable(b)
+        let root = match b.kind {
+            LocalLive(ended: e, moved: m) | LocalLent(ended: e, moved: m, ..) => !e && !m,
+            LocalDead => false,
+            _ => !reclaimable(b),
+        }
         map.insert(mut to.rows, b.id, i)
         list.push(mut to.held, root)
         if root {
@@ -1755,8 +1759,9 @@ fn reclaim(mut h: Heap, mut a: Account, callers: List[Frame], f: Frame) {
     }
     while let Some(i) = list.pop(mut to.pending) {
         let b = view h.blocks[i]
-        if b.moved {
-            continue
+        match b.kind {
+            LocalLive(moved: true, ..) | LocalLent(moved: true, ..) | LocalDead => continue,
+            _ => (),
         }
         for patch in b.pointers {
             let bits: u64 = list.word_le(b.bytes, patch.at)
@@ -1767,11 +1772,7 @@ fn reclaim(mut h: Heap, mut a: Account, callers: List[Frame], f: Frame) {
     while i != 0 {
         i -= 1
         if !to.held[i] && reclaimable(h.blocks[i]) {
-            let last = list.len(h.blocks) - 1
-            list.swap(mut h.blocks, i, last)
-            if let Some(b) = list.pop(mut h.blocks) {
-                meter.release(mut a.bytes, b.charge)
-            }
+            meter.release(mut a.bytes, remove_block(mut h, i))
         }
     }
 }
@@ -1912,12 +1913,12 @@ pub type Run: send {
 
 fn image(mut h: Heap, mut blocks: List[Block]) -> Result[Cell, Refusal] {
     if list.len(blocks) == 0 {
-        return allocate(mut h, list.new(), false, 0)
+        return allocate(mut h, list.new(), LIVE_SLOT, 0)
     }
     let mut places: List[Cell] = list.new()
     for i in 0u64 .. list.len(blocks) {
         let data = replace(mut blocks[i].bytes, list.new())
-        let p = allocate(mut h, take data, false, 0)?
+        let p = allocate(mut h, take data, LIVE_SLOT, 0)?
         if i != 0 {
             let at = plus(read(places, blocks[i].parent)?, blocks[i].offset)?
             store(mut h, at, 8, p)?
@@ -2211,10 +2212,10 @@ fn run_bytes_rule(
     }
     let mut h = empty_heap()
     install(src, r, mut h)?
-    let dest = allocate(mut h, zeros(24)?, false, 0)?
-    let arg = allocate(mut h, zeros(24)?, false, 0)?
+    let dest = allocate(mut h, zeros(24)?, LIVE_SLOT, 0)?
+    let arg = allocate(mut h, zeros(24)?, LIVE_SLOT, 0)?
     if n != 0 {
-        let data = allocate(mut h, take input, true, 0)?
+        let data = allocate(mut h, take input, FixedBlock, 0)?
         store(mut h, arg, 8, data)?
         store(mut h, plus(arg, 8)?, 8, number(n))?
         store(mut h, plus(arg, 16)?, 8, number(n))?
