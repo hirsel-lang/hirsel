@@ -508,7 +508,7 @@ fn scan_facts(
     let mut facts = UnitFacts(tuple: 0, arrays: [], repeats: [], vectors: [], names: [])
     for i in low(expr_rows) .. high(expr_rows) {
         let tag = expr_tag(exprs, i)
-        if tag == LITERAL_TAG || tag == NAME_TAG || tag == CALL_TAG || tag == FIELD_TAG {
+        if tag != ELEMENTS_TAG && tag != REPEAT_TAG && tag != TUPLE_TAG {
             continue
         }
         match expr_row(exprs, i) {
@@ -909,7 +909,7 @@ fn unchanged(prior: Prior, u: u64, name: String, piece: Bytes, limit: u64, stage
         && list.slice(m.source, unit.start, unit.start + unit.len) == piece
 }
 
-fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: Held, base: u32) {
+fn append_tokens(mut toks: List[lex.Token], saved: Held, base: u32) {
     let at = list.len(toks)
     list.append(mut toks, saved.tokens)
     if base != saved.start {
@@ -917,6 +917,10 @@ fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: Held, b
             toks[i] = lex.moved(toks[i], saved.start, base)
         }
     }
+}
+
+fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: Held, base: u32) {
+    append_tokens(mut toks, saved, base)
     let count = list.len(saved.tokens)
     if list.len(saved.first) == count {
         list.append(mut first, saved.first)
@@ -1122,6 +1126,9 @@ pub fn drop_projection(mut m: Module, mut next: Reads) {
         )
     }
     next.projecting = false
+    if is_resident(next) {
+        next.projected_from = None
+    }
     next.projected_at = None
     next.end = Some(b)
 }
@@ -1234,6 +1241,7 @@ pub fn resume_units(
         prior,
         mut next,
     )?
+    finish_resident(mut next, list.len(ends))
     next.projection = None
     next.projected_from = None
     next.projected_at = None
@@ -1251,6 +1259,16 @@ fn projection_hit(
     limit: u64,
     staged: bool,
 ) -> bool {
+    if next.projecting && is_resident(next) {
+        for slot in next.originals .. list.len(next.units) {
+            if unchanged(saved_units(next), slot, name, piece, limit, staged) {
+                next.projected_from = Some(slot)
+                next.projected_at = Some(u)
+                return true
+            }
+        }
+        return false
+    }
     if next.projecting {
         for slot in prior.reads.originals .. held_units(prior) {
             if unchanged(prior, slot, name, piece, limit, staged) {
@@ -1304,6 +1322,8 @@ fn append_scanned_units(
 ) -> Result[(), Fault] {
     fits(ends)?
     let prepared = list.len(hits)
+    let resident = is_resident(next)
+    let mut need_first = !resident
     let mut rows = 0u64
     let mut begin = if prepared == 0 {
         0u64
@@ -1313,13 +1333,30 @@ fn append_scanned_units(
     for u in prepared .. list.len(ends) {
         let piece = list.slice(source, begin, ends[u])
         let staged = u < list.len(signatures) && signatures[u]
-        let hit = !next.projecting && unchanged(prior, u, names[u], piece, max_bytes, staged)
+        let hit = if resident {
+            !next.projecting
+                && unchanged(saved_units(next), u, names[u], piece, max_bytes, staged)
+                && (
+                    !staged
+                        || if let Some(old) = view next.units[u] {
+                            old.core == (owners[u].package == 0)
+                        } else {
+                            false
+                        }
+                )
+        } else {
+            !next.projecting && unchanged(prior, u, names[u], piece, max_bytes, staged)
+        }
         if !hit
             && u >= originals
             && projection_hit(prior, mut next, u, names[u], piece, max_bytes, staged) {
             let Some(saved) = (
                 if let Some(slot) = next.projected_from {
-                    held_rows(prior, slot)
+                    if resident {
+                        held_rows(saved_units(next), slot)
+                    } else {
+                        held_rows(prior, slot)
+                    }
                 } else {
                     unit_held(next.projection)
                 }
@@ -1327,22 +1364,34 @@ fn append_scanned_units(
                 fail("missing projection")
             }
             rows += list.len(saved.tokens)
+            need_first = true
             list.push(mut hits, false)
             begin = ends[u]
             continue
         }
         list.push(mut hits, hit)
         if hit {
-            if let Some(saved) = held_rows(prior, u) {
+            if let Some(saved) = (
+                if resident {
+                    held_rows(saved_units(next), u)
+                } else {
+                    held_rows(prior, u)
+                }
+            ) {
                 rows += list.len(saved.tokens)
+                need_first = need_first || saved.base.type_args == 0
             }
         } else {
+            need_first = true
             rows += (ends[u] - begin) / 3 + 16
         }
         begin = ends[u]
     }
     make_room(mut toks, rows)
-    list.reserve(mut first, rows)
+    if need_first {
+        list.reserve(mut first, list.len(toks) - list.len(first) + rows)
+        list.fill(mut first, list.len(toks) - list.len(first), false)
+    }
     let from = list.len(units)
     begin = if from == 0 {
         0u64
@@ -1356,7 +1405,11 @@ fn append_scanned_units(
         if next.projected_at == Some(u) {
             let Some(saved) = (
                 if let Some(slot) = next.projected_from {
-                    held_rows(prior, slot)
+                    if resident {
+                        held_rows(saved_units(next), slot)
+                    } else {
+                        held_rows(prior, slot)
+                    }
                 } else {
                     unit_held(next.projection)
                 }
@@ -1365,10 +1418,20 @@ fn append_scanned_units(
             }
             append_saved(mut toks, mut first, saved, base)
         } else if u >= prepared && hits[u] {
-            let Some(saved) = held_rows(prior, u) else {
+            let Some(saved) = (
+                if resident {
+                    held_rows(saved_units(next), u)
+                } else {
+                    held_rows(prior, u)
+                }
+            ) else {
                 fail("missing parse")
             }
-            append_saved(mut toks, mut first, saved, base)
+            if need_first {
+                append_saved(mut toks, mut first, saved, base)
+            } else {
+                append_tokens(mut toks, saved, base)
+            }
         } else if u >= prepared {
             if u < originals {
                 next.work.scanned += 1
@@ -1409,6 +1472,44 @@ fn append_scanned_units(
     Ok(())
 }
 
+fn save_tail(
+    mut next: Reads,
+    u: u64,
+    unit: Unit,
+    staged: bool,
+    max_bytes: u64,
+    before: Bases,
+    owner: u32,
+    p: Parser,
+    functions: List[Function],
+    clones: List[Function],
+    constants: List[Constant],
+    items: Items,
+) {
+    let wire = WireRows(
+        unit: owner,
+        chunks: save_chunks(p.exprs, int.widen(before.exprs)),
+        facts: UnitFacts(tuple: 0, arrays: [], repeats: [], vectors: [], names: []),
+    )
+    while list.len(next.units) <= u {
+        list.push(mut next.units, None)
+    }
+    next.units[
+        u
+    ] = Some(save_rows(
+        unit,
+        staged,
+        max_bytes,
+        before,
+        p,
+        functions,
+        clones,
+        constants,
+        items,
+        Some(take wire),
+    ))
+}
+
 fn append_parsed_units(
     mut p: Parser,
     mut functions: List[Function],
@@ -1435,10 +1536,16 @@ fn append_parsed_units(
         let temporary = next.projecting && u >= originals
         if projected || hits[u] {
             let Some(saved) = (
-                if !projected {
+                if !projected && is_resident(next) {
+                    held_rows(saved_units(next), u)
+                } else if !projected {
                     held_rows(prior, u)
                 } else if let Some(slot) = next.projected_from {
-                    held_rows(prior, slot)
+                    if is_resident(next) {
+                        held_rows(saved_units(next), slot)
+                    } else {
+                        held_rows(prior, slot)
+                    }
                 } else {
                     unit_held(next.projection)
                 }
@@ -1459,6 +1566,22 @@ fn append_parsed_units(
                     mut constants,
                     mut items,
                 )
+                if is_resident(next) && !temporary && (projected || before != saved.base) {
+                    save_tail(
+                        mut next,
+                        u,
+                        units[u],
+                        staged,
+                        max_bytes,
+                        before,
+                        unit,
+                        p,
+                        functions,
+                        clones,
+                        constants,
+                        items,
+                    )
+                }
                 next.work.replayed += 1
                 if next.keep && !temporary {
                     if projected {
@@ -1542,7 +1665,25 @@ fn append_parsed_units(
             )?
         }
         p.at += 1
-        if next.keep || temporary {
+        if is_resident(next) && !temporary {
+            if next.work.derived_units == 0 {
+                next.derivation = None
+            }
+            save_tail(
+                mut next,
+                u,
+                units[u],
+                staged,
+                max_bytes,
+                before,
+                unit,
+                p,
+                functions,
+                clones,
+                constants,
+                items,
+            )
+        } else if next.keep || temporary {
             let row = save_unit(
                 units[u],
                 staged,
@@ -1596,7 +1737,6 @@ fn finish_units(
     if count < list.len(ends) {
         let mut hits: List[bool] = list.with_capacity(list.len(ends))
         list.fill(mut hits, count, false)
-        list.fill(mut p.first, p.at, false)
         append_scanned_units(
             p.src,
             names,

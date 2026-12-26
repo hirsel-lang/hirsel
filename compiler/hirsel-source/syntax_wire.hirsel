@@ -163,6 +163,12 @@ fn r_opt_via(
     Some(CodecVia(token: tok, wire: wire, to: to, from: from))
 }
 
+const ELEMENTS_TAG: u8 = 20
+
+const REPEAT_TAG: u8 = 21
+
+const TUPLE_TAG: u8 = 23
+
 pub const LITERAL_TAG: u8 = 0
 
 pub const NAME_TAG: u8 = 1
@@ -319,12 +325,12 @@ fn encode_expr(mut out: Bytes, e: Expr) {
             w_u32(mut out, c)
         },
         Elements(items: a, token: b) => {
-            list.push(mut out, 20u8);
+            list.push(mut out, ELEMENTS_TAG);
             w_range(mut out, a);
             w_u32(mut out, b)
         },
         Repeat(value: a, count: b, token: c) => {
-            list.push(mut out, 21u8);
+            list.push(mut out, REPEAT_TAG);
             w_u32(mut out, a.index);
             w_u32(mut out, b);
             w_u32(mut out, c)
@@ -335,7 +341,7 @@ fn encode_expr(mut out: Bytes, e: Expr) {
             w_u32(mut out, b)
         },
         Tuple(items: a, token: b) => {
-            list.push(mut out, 23u8);
+            list.push(mut out, TUPLE_TAG);
             w_range(mut out, a);
             w_u32(mut out, b)
         },
@@ -851,7 +857,16 @@ pub fn parse_unit_wire(
     let mut prev_start = 0u32
     for t in p.toks {
         let at = lex.span_of(t)
-        list.push(mut out, lex.kind_of(t))
+        let kind = lex.kind_of(t)
+        if at.start >= prev_start && at.start - prev_start < 255 && at.len < 255 {
+            let pair: u16 = int.widen::[u8, u16](kind)
+                | (int.narrow::[u32, u16](at.start - prev_start) << 8)
+            list.put_word_le(mut out, pair)
+            list.push(mut out, int.narrow(at.len))
+            prev_start = at.start
+            continue
+        }
+        list.push(mut out, kind)
         let d = if at.start >= prev_start {
             at.start - prev_start
         } else {
@@ -1619,6 +1634,176 @@ fn decode_unit_into(
 
 // A resident read keeps these slices in its ParsedUnit instead of keeping worker pages.
 // The offsets in each slice still refer to the chunk it came from.
+type Derivation {
+    complete: bool,
+    packages: List[Package],
+    owners: List[Owner],
+    outputs: List[String],
+    flags: List[bool],
+    first: u64,
+    tuples: u64,
+    inline: String,
+}
+
+// The names reached by std, declaration token numbers, tuple and array shapes,
+// repeat counts, type arguments and field defaults all affect generated code.
+// Only expression literal spellings may differ, with the same tokenization.
+fn same_derive_input(
+    saved: Option[ParsedUnit],
+    unit: Unit,
+    staged: bool,
+    limit: u64,
+    base: Bases,
+    p: Parser,
+) -> bool {
+    let Some(old) = saved else {
+        return false
+    }
+    let from: u64 = int.widen(base.tokens)
+    if old.name != unit.name
+        || old.limit != limit
+        || old.staged != staged
+        || list.len(old.tokens) != p.at - from {
+        return false
+    }
+    if old.text == list.slice(p.src, unit.start, unit.start + unit.len) {
+        return true
+    }
+    let mut before = 0u64
+    let mut after = unit.start
+    let mut literal = int.widen::[u32, u64](base.exprs)
+    for i in 0u64 .. list.len(old.tokens) {
+        let a = old.tokens[i]
+        let b = p.toks[from + i]
+        if lex.kind_of(a) != lex.kind_of(b) {
+            return false
+        }
+        let x = lex.span_of(a)
+        let y = lex.span_of(b)
+        let lo: u64 = int.widen(x.start - old.start)
+        let hi: u64 = int.widen(y.start)
+        if lo < before
+            || hi < after
+            || list.slice(old.text, before, lo) != list.slice(p.src, after, hi) {
+            return false
+        }
+        before = lo + int.widen(x.len)
+        after = lex.end(y)
+        if list.slice(old.text, lo, before) == list.slice(p.src, hi, after) {
+            continue
+        }
+        let kind = lex.kind_of(b)
+        if kind != lex.INTEGER && kind != lex.STRING && kind != lex.BYTES {
+            return false
+        }
+        loop {
+            if literal == p.exprs.len {
+                return false
+            }
+            literal += 1
+            if let Literal(
+                token: t,
+            ) = expr_row(p.exprs, literal - 1) && int.widen::[u32, u64](t) == from + i {
+                break
+            }
+        }
+    }
+    list.slice(old.text, before, list.len(old.text))
+        == list.slice(p.src, after, unit.start + unit.len)
+}
+
+pub fn remember_derivation(
+    mut r: Reads,
+    packages: List[Package],
+    owners: List[Owner],
+    take outputs: List[String],
+    take flags: List[bool],
+    first: u64,
+    tuples: u64,
+    inline: String,
+) {
+    if is_resident(r) {
+        r
+            .derivation = Some(Derivation(
+            complete: false,
+            packages: clone(packages),
+            owners: clone(owners),
+            outputs: take outputs,
+            flags: take flags,
+            first: first,
+            tuples: tuples,
+            inline: clone(inline),
+        ))
+    }
+}
+
+pub fn same_derivation(
+    r: Reads,
+    packages: List[Package],
+    owners: List[Owner],
+    outputs: List[String],
+    flags: List[bool],
+) -> bool {
+    let Some(d) = view r.derivation else {
+        return false
+    }
+    d.first == list.len(owners)
+        && d.flags == flags
+        && d.outputs == outputs
+        && d.packages == packages
+        && list.slice(d.owners, 0, d.first) == owners
+        && list.len(d.owners) <= list.len(r.units)
+}
+
+pub fn replay_derivation(
+    r: Reads,
+    mut all: Bytes,
+    mut names: List[String],
+    mut owners: List[Owner],
+    mut ends: List[u64],
+    mut tuples: u64,
+    mut inline: String,
+) {
+    let Some(d) = view r.derivation else {
+        fail("missing derivation")
+    }
+    for i in d.first .. list.len(d.owners) {
+        let Some(row) = view r.units[i] else {
+            fail("missing derived unit")
+        }
+        list.append(mut all, row.text)
+        list.push(mut names, clone(row.name))
+        list.push(mut owners, clone(d.owners[i]))
+        list.push(mut ends, list.len(all))
+    }
+    tuples = d.tuples
+    inline = clone(d.inline)
+}
+
+pub fn finish_resident(mut r: Reads, count: u64) {
+    if is_resident(r) {
+        list.truncate(mut r.units, count)
+        if let Some(mut d) = r.derivation {
+            d.complete = r.work.projected || r.work.supplied
+        }
+    }
+}
+
+pub fn source_buffer(r: Reads, text: Bytes) -> Bytes {
+    let mut extra = 0u64
+    for i in r.originals .. list.len(r.units) {
+        if let Some(row) = view r.units[i] {
+            extra += list.len(row.text)
+        }
+    }
+    if extra == 0 {
+        extra = order.min(list.len(text) / 8, 2097152u64)
+    }
+    let mut out: Bytes = list.with_capacity(list.len(text) + extra + 4096)
+    list.append(mut out, text)
+    take out
+}
+
 type WireRows {
     unit: u32,
     chunks: List[(Bytes, Bytes)],
@@ -1648,19 +1833,27 @@ pub fn reuse_parallel(
     let Some(uses) = view r.resident else {
         return None
     }
-    if u < list.len(uses)
-        && uses[u].0 == body
-        && unchanged(saved_units(r), u, name, piece, limit, staged) {
-        let Some(old) = view r.units[u] else {
-            fail("missing parse")
+    if u < list.len(uses) && uses[u].0 == body {
+        if unchanged(saved_units(r), u, name, piece, limit, staged) {
+            let Some(old) = view r.units[u] else {
+                fail("missing parse")
+            }
+            if !changed_before || old.base.type_args != 0 {
+                return Some((uses[u].1, uses[u].2))
+            }
         }
-        // A zero type-argument base cannot distinguish the two empty ranges after a shift.
-        if !changed_before || old.base.type_args != 0 {
-            return Some((uses[u].1, uses[u].2))
-        }
+    } else {
+        r.derivation = None
     }
     if u < list.len(r.units) {
-        r.units[u] = None
+        if option.is_some(view r.derivation) {
+            while list.len(r.changed) <= u {
+                list.push(mut r.changed, false)
+            }
+            r.changed[u] = true
+        } else {
+            r.units[u] = None
+        }
     }
     None
 }
@@ -1793,12 +1986,21 @@ pub fn assemble_prefix(
     fits(ends)?
     let saved = replace(mut next.units, [])
     let uses = replace(mut next.resident, None)
+    let changed = replace(mut next.changed, [])
+    let previous = next.originals
+    let derivation = replace(mut next.derivation, None)
     next = reads(false)
+    next.originals = pre_count
     next.resident = take uses
     if let Some(mut rows) = next.resident {
         list.truncate(mut rows, pre_count)
         next.units = take saved
-        list.truncate(mut next.units, pre_count)
+        if previous != pre_count {
+            list.truncate(mut next.units, order.min(previous, pre_count))
+        } else if let Some(mut d) = take derivation && d.complete {
+            d.complete = false
+            next.derivation = Some(take d)
+        }
         while list.len(next.units) < pre_count {
             list.push(mut next.units, None)
         }
@@ -1842,8 +2044,8 @@ pub fn assemble_prefix(
     let mut n_su = 0u64;
     let mut n_al = 0u64
     let mut ok = true
-    for u in 0u64 .. pre_count {
-        if let Some(Some(row)) = list.get(next.units, u) {
+    for u in 0u64 .. order.max(pre_count, list.len(next.units)) {
+        if let Some(Some(row)) = list.get(next.units, u) && !(u < list.len(changed) && changed[u]) {
             n_tok += list.len(row.tokens)
             n_st += list.len(row.stmts)
             n_ar += list.len(row.args)
@@ -1863,6 +2065,9 @@ pub fn assemble_prefix(
             n_rc += list.len(row.records)
             n_su += list.len(row.sums)
             n_al += list.len(row.aliases)
+            continue
+        }
+        if u >= pre_count {
             continue
         }
         let b = view bufs[unit_owners[u]]
@@ -1896,9 +2101,11 @@ pub fn assemble_prefix(
     } else {
         list.len(source) - ends[pre_count - 1]
     }
-    // Match append_scanned_units' reservation and leave space for the generated library
-    // when resume_units appends it. Avoid copying all original tokens at either boundary.
-    let extra = order.min(n_tok / 8, 131072u64)
+    let extra = if list.len(next.units) > pre_count {
+        0u64
+    } else {
+        order.min(n_tok / 6, 262144u64)
+    }
     let tail_toks = tail_bytes / 3 + 16 * (total_units - pre_count) + 64 + extra
     let mut p = Parser(
         recover: false,
@@ -1947,7 +2154,9 @@ pub fn assemble_prefix(
         let unit = index_unit(mut paths, int.narrow(u), units[u], staged)
         let now = bases(p, functions, clones, constants, items)
         list.push(mut starts, now)
-        if let Some(row) = held_rows(saved_units(next), u) {
+        if let Some(
+            row,
+        ) = held_rows(saved_units(next), u) && !(u < list.len(changed) && changed[u]) {
             let Some(w) = row.wire else {
                 fail("missing worker rows")
             }
@@ -1971,7 +2180,7 @@ pub fn assemble_prefix(
             )
             list.push(mut facts, replay_facts(w.facts, row.base, now))
             next.reused += 1
-            if now == row.base && start == row.start && unit == w.unit {
+            if now == row.base && unit == w.unit {
                 continue
             }
         } else {
@@ -1989,6 +2198,10 @@ pub fn assemble_prefix(
             )
             if !ok_u {
                 fail("corrupt parallel parse buffer")
+            }
+            if option.is_some(view next.derivation)
+                && !same_derive_input(next.units[u], units[u], staged, max_bytes, now, p) {
+                next.derivation = None
             }
         }
         if is_resident(next) {
