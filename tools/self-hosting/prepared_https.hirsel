@@ -1642,35 +1642,20 @@ fn open_record_in(
     }
 }
 
-fn blob_name(hash: Inline[u8, 32]) -> String {
-    "hbin-\(std.sha256.hex_of(hash))"
-}
-
 fn history_object(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
     ref: Blob,
 ) -> Option[Bytes] waits {
-    if ref.1 > HISTORY_OBJECT_BYTES {
+    let Some(mut snapshot) = replace(mut reader, None) else {
         return None
     }
-    if let Some(mut snapshot) = replace(mut reader, None) {
-        let data = hbin_get(mut snapshot, ref, false)
-        reader = Some(take snapshot)
-        return take data
+    let data = hbin_get(mut snapshot, ref)
+    if option.is_none(view data) && hbin_address(snapshot.index, ref) != None {
+        hbin_reject(store, snapshot.index.generation, ref)
     }
-    let hex = std.sha256.hex_of(ref.0)
-    let path = "\(history_rel(store))/\(string.slice(hex, 0, 2))/page-\(hex)"
-    let Ok(take raw) = self_host.read_regular_bounded(store.workspace, clone(path), ref.1) else {
-        return None
-    }
-    if list.len(raw) == ref.1 && std.sha256.hash(raw) == ref.0 {
-        return Some(take raw)
-    }
-    if !store.lent {
-        let _ = std.file.remove(store.workspace, path)
-    }
-    None
+    reader = Some(take snapshot)
+    take data
 }
 
 fn load_range(
@@ -1849,12 +1834,7 @@ fn history_pages(
 }
 
 fn object_exists(dir: Dir, name: String) -> bool waits {
-    let file = if string.starts_with(name, "hbin-") {
-        HBIN
-    } else {
-        clone(name)
-    }
-    if let Ok(Stat(kind: File, ..)) = host.stat(dir, file) {
+    if let Ok(Stat(kind: File, ..)) = host.stat(dir, clone(name)) {
         return true
     }
     false
@@ -1868,14 +1848,20 @@ fn read_index(
     let Some(take snapshot) = history_reader(store) else {
         return (0, [])
     }
-    let Ok(HbinRoot(sealed: take sealed, ..)) = hbin_root(snapshot.index) else {
-        return (0, [])
-    }
-    let Some(take raw) = hbin_unseal(store, take sealed) else {
+    hbin_revisions(store, snapshot.index, reading, mut timed)
+}
+
+fn hbin_revisions(
+    store: self_host.BuildCache,
+    index: HbinIndex,
+    reading: bool,
+    mut timed: compile_stats.Sections,
+) -> (u64, List[Revision]) {
+    let Some(take raw) = hbin_unseal(store, index.manifest) else {
         return (0, [])
     }
     let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let Ok((total, shard, mut rows)) = std.codec.decode(codec, raw) else {
+    let Ok((total, shard, take rows)) = std.codec.decode(codec, raw) else {
         return (0, [])
     }
     for row in view rows {
@@ -1886,19 +1872,6 @@ fn read_index(
     compile_stats.handled(mut timed, list.len(rows), list.len(raw))
     if reading && total > store.capacity {
         return (0, [])
-    }
-    if !reading {
-        for i in 0u64 .. list.len(rows) {
-            if let TestPrograms(programs) = view rows[i].pages {
-                let mut known: List[Blob] = []
-                for program in programs {
-                    for page in program.pages {
-                        list.push(mut known, page.0)
-                    }
-                }
-                rows[i].members = take known
-            }
-        }
     }
     (shard, take rows)
 }
@@ -1933,11 +1906,25 @@ pub fn revisions(
     others: u64,
     mut timed: compile_stats.Sections,
 ) -> List[Revision] waits {
+    let reader = history_reader(store)
+    history_revisions(store, reader, identity, others, mut timed)
+}
+
+fn history_revisions(
+    store: self_host.BuildCache,
+    reader: Option[Hbin],
+    identity: Bytes,
+    others: u64,
+    mut timed: compile_stats.Sections,
+) -> List[Revision] {
+    let Some(snapshot) = view reader else {
+        return []
+    }
     let mut own: List[Revision] = []
     let mut lent: List[Revision] = []
     let checker = list.slice(identity, 0, CHECKER_BYTES)
     compile_stats.enter(mut timed)
-    let (_, take all) = read_index(store, true, mut timed)
+    let (_, take all) = hbin_revisions(store, snapshot.index, true, mut timed)
     compile_stats.leave(mut timed, "history_read")
     let writer = writer_identity()
     let mut same_writer = false
@@ -1989,7 +1976,7 @@ pub fn exact_artifact(
             (saved, runtime, reach, read, objects, image),
         ) = clone(rows[i].output) && saved == key {
             compile_stats.enter(mut timed)
-            let found = hbin_image(store, image)
+            let found = read_object(store, image)
             if let Some(binary) = view found {
                 compile_stats.handled(mut timed, 1, list.len(binary))
             }
@@ -2020,6 +2007,7 @@ const COMPARED: u64 = 32
 // compared only when every other lacks more than an eighth of the bodies.
 fn nearest(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     rows: List[Revision],
     root: String,
     next: check.Checkpoint,
@@ -2033,7 +2021,6 @@ fn nearest(
             return i
         }
     }
-    let mut reader = history_reader(store)
     let wanted = wanted_bodies(next)
     let few = 2 + list.len(next.bodies) / 1024
     let all = in_common(wanted, next.bodies)
@@ -2077,17 +2064,17 @@ fn nearest(
 // is not worth reading.
 fn read_checkpoint(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     row: PageDirectory,
     next: check.Checkpoint,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
-    let mut reader = history_reader(store)
     let take bodies = history_keys(store, mut reader, row.tables[INPUT_KEYS], mut timed)?
     if row.guard != next.guard && in_common(wanted_bodies(next), bodies) * 16 < list.len(bodies) {
         return None
     }
-    let mut cp = load_checkpoint(store, row, take bodies, false, mut timed)?
-    if !request_ranges(store, row, mut cp, next, mut timed) {
+    let mut cp = load_checkpoint(store, mut reader, row, take bodies, false, mut timed)?
+    if !request_ranges(store, mut reader, row, mut cp, next, mut timed) {
         return None
     }
     Some(take cp)
@@ -2095,6 +2082,7 @@ fn read_checkpoint(
 
 fn read_names(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     pages: List[Blob],
     mut cp: check.Checkpoint,
     mut timed: compile_stats.Sections,
@@ -2102,7 +2090,7 @@ fn read_names(
     if list.is_empty(pages) {
         return true
     }
-    let Some(take raw) = read_pages(store, pages) else {
+    let Some(take raw) = history_pages(store, mut reader, pages) else {
         return false
     }
     compile_stats.handled(mut timed, list.len(pages), list.len(raw))
@@ -2112,17 +2100,6 @@ fn read_names(
     }
     cp.names = take names
     true
-}
-
-fn read_row_pages(
-    store: self_host.BuildCache,
-    row: PageDirectory,
-    mut cp: check.Checkpoint,
-    sparse: bool,
-    mut timed: compile_stats.Sections,
-) -> bool waits {
-    let mut reader = history_reader(store)
-    history_rows(store, mut reader, row, mut cp, sparse, mut timed)
 }
 
 fn history_rows(
@@ -2214,6 +2191,7 @@ fn index_count(root: check.PageRoot) -> u64 {
 
 fn request_ranges(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     row: PageDirectory,
     mut cp: check.Checkpoint,
     next: check.Checkpoint,
@@ -2228,7 +2206,6 @@ fn request_ranges(
         || list.len(row.tables[ROW_STREAMS]) != list.len(cp.checked_pages.ranges) {
         return false
     }
-    let mut reader = history_reader(store)
     let mut slot = 0u64
     load_ranges(store, mut reader, refs, mut slot, mut cp.region, INDEX_WIDTH, mut timed)
     load_ranges(store, mut reader, refs, mut slot, mut cp.checked_pages, INDEX_WIDTH, mut timed)
@@ -2286,12 +2263,12 @@ fn history_keys(
 
 fn load_checkpoint(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     row: PageDirectory,
     take bodies: BodyHashes,
     sparse: bool,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
-    let mut reader = history_reader(store)
     let data = history_pages(store, mut reader, row.tables[OUTLINE])?
     compile_stats.handled(mut timed, list.len(row.tables[OUTLINE]), list.len(data))
     let saved: std.codec.Codec[check.Checkpoint] = std.codec.of()
@@ -2312,7 +2289,7 @@ fn load_checkpoint(
     let lengths = page_lengths(row.tables[BODY_VALUES])
     let need = check.proof_pages(cp, lengths, [])?
     if !sparse {
-        if !read_names(store, row.tables[DECLARATIONS], mut cp, mut timed) {
+        if !read_names(store, mut reader, row.tables[DECLARATIONS], mut cp, mut timed) {
             return None
         }
         if !list.is_empty(lengths) {
@@ -2351,12 +2328,27 @@ pub fn saved_lowering(
     guard: Inline[u32, 8],
     mut timed: compile_stats.Sections,
 ) -> native.Lowering waits {
+    if chosen == None {
+        return native.no_lowering()
+    }
+    let mut reader = history_reader(store)
+    history_lowering(store, mut reader, rows, chosen, guard, mut timed)
+}
+
+fn history_lowering(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    rows: List[Revision],
+    chosen: Option[u64],
+    guard: Inline[u32, 8],
+    mut timed: compile_stats.Sections,
+) -> native.Lowering waits {
     let Some(i) = chosen else {
         return native.no_lowering()
     }
     if let RegionPages(pages) = view rows[i].pages && pages.guard == guard {
         compile_stats.enter(mut timed)
-        let saved = read_lowering(store, pages, mut timed)
+        let saved = read_lowering(store, mut reader, pages, mut timed)
         compile_stats.leave(mut timed, "code_read")
         if let Some(take facts) = take saved {
             return take facts
@@ -2377,15 +2369,19 @@ pub fn prior_check_revision(
         return (None, UncheckedRevision)
     }
     compile_stats.enter(mut stats.sections)
-    let chosen = nearest(store, rows, root, next, mut stats.sections)
+    let mut reader = history_reader(store)
+    let chosen = nearest(store, mut reader, rows, root, next, mut stats.sections)
     compile_stats.leave(mut stats.sections, "body_hash_read")
     let row = view rows[chosen]
     if let RegionPages(pages) = view row.pages && !list.is_empty(next.bodies) {
         compile_stats.enter(mut stats.sections)
-        let loaded = read_checkpoint(store, pages, next, mut stats.sections)
+        let loaded = read_checkpoint(store, mut reader, pages, next, mut stats.sections)
         let mut alone: Bytes = []
         if program && option.is_some(view loaded) {
-            alone = option.unwrap_or(read_pages(store, pages.tables[STANDALONE_ROWS]), [])
+            alone = option.unwrap_or(
+                history_pages(store, mut reader, pages.tables[STANDALONE_ROWS]),
+                [],
+            )
             compile_stats.handled(
                 mut stats.sections,
                 list.len(pages.tables[STANDALONE_ROWS]),
@@ -2395,7 +2391,14 @@ pub fn prior_check_revision(
         compile_stats.leave(mut stats.sections, "checkpoint_read")
         if let Some(take saved) = take loaded {
             let facts = if store.lent {
-                saved_lowering(store, rows, Some(chosen), next.guard, mut stats.sections)
+                history_lowering(
+                    store,
+                    mut reader,
+                    rows,
+                    Some(chosen),
+                    next.guard,
+                    mut stats.sections,
+                )
             } else {
                 native.no_lowering()
             }
@@ -2417,13 +2420,18 @@ pub fn prior_members(
             list.push(mut wanted, (page, 0))
         }
     }
-    read_code(store, wanted, mut timed)
+    if list.is_empty(wanted) {
+        return (native.empty_members(), [])
+    }
+    let mut reader = history_reader(store)
+    read_code(store, mut reader, wanted, mut timed)
 }
 
 // The pages that can be read, in order, and their code. The functions of any other page are
 // compiled again.
 fn read_code(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     wanted: List[CodePage],
     mut timed: compile_stats.Sections,
 ) -> (native.Members, List[CodePage]) waits {
@@ -2433,7 +2441,6 @@ fn read_code(
         return (take members, take loaded)
     }
     compile_stats.enter(mut timed)
-    let mut reader = history_reader(store)
     for page in wanted {
         if let Some(take raw) = history_object(store, mut reader, page.0) {
             compile_stats.handled(mut timed, 1, list.len(raw))
@@ -2612,6 +2619,7 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
 
 fn add_proofs(
     mut objects: Objects,
+    mut image: ImageSave,
     take checkpoint: check.Checkpoint,
     take facts: native.Lowering,
     alone: Bytes,
@@ -2711,7 +2719,7 @@ fn add_proofs(
         list.append(mut pages.tables[PROOF_VALUES], add_chunks(mut objects, proofs, at))
     }
     pages.tables[STANDALONE_ROWS] = add_chunks(mut objects, alone, 0)
-    if !add_lowering(mut objects, mut pages, take facts, mut timed) {
+    if !add_lowering(mut objects, mut pages, mut image, take facts, mut timed) {
         return NoPages
     }
     RegionPages(take pages)
@@ -2720,11 +2728,11 @@ fn add_proofs(
 fn add_lowering(
     mut objects: Objects,
     mut pages: PageDirectory,
+    mut pending: ImageSave,
     take saved: native.Lowering,
     mut timed: compile_stats.Sections,
 ) -> bool {
     if !native.has_lowering(saved) {
-        hbin_batch(mut objects, pages)
         return true
     }
     let bitmap: std.codec.Codec[List[bool]] = std.codec.of()
@@ -2778,16 +2786,18 @@ fn add_lowering(
     }
     pages.tables[PROBE_ROWS] = store_chunks(mut objects, replace(mut data, []))
     if let Some(mut table) = take image {
-        if !hbin_save_rows(mut objects, mut pages.tables[IMAGE_SLOTS], table.rows) {
-            return false
+        if let Some(meta) = view table.pages {
+            let known: Option[Inline[u8, 32]] = inline.from_bytes(table.sha256)
+            if let Some(hash) = known {
+                pending.digest = Some((hash, meta.size))
+            }
         }
-        table.rows = []
+        pending.rows = replace(mut table.rows, [])
         if let Error(_) = std.codec.encode(layout, mut data, table) {
             return false
         }
         pages.tables[IMAGE_LAYOUT] = store_chunks(mut objects, take data)
     }
-    hbin_batch(mut objects, pages)
     true
 }
 
@@ -2818,13 +2828,13 @@ pub fn deferred_index(
 
 fn read_lowering(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     pages: PageDirectory,
     mut timed: compile_stats.Sections,
 ) -> Option[native.Lowering] waits {
     if list.is_empty(pages.tables[LOWERING_INDEX]) {
         return None
     }
-    let mut reader = history_reader(store)
     let header: std.codec.Codec[native.LoweringRoot] = std.codec.of()
     let probes: std.codec.Codec[lower.Probes] = std.codec.of()
     let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
@@ -2849,7 +2859,8 @@ fn read_lowering(
     }
     let mut image: Option[native.SavedImage] = None
     if !list.is_empty(pages.tables[IMAGE_LAYOUT]) {
-        if let Some(take raw) = history_pages(store, mut reader, pages.tables[IMAGE_LAYOUT]) {
+        let raw_layout = history_pages(store, mut reader, pages.tables[IMAGE_LAYOUT])
+        if let Some(take raw) = take raw_layout {
             compile_stats.handled(mut timed, list.len(pages.tables[IMAGE_LAYOUT]), list.len(raw))
             if let Ok(mut table) = std.codec.decode(layout, raw) {
                 if hbin_read_rows(
@@ -2877,29 +2888,8 @@ fn read_lowering(
     Some(take saved)
 }
 
-fn write_record(
-    store: self_host.BuildCache,
-    dir: Dir,
-    _name: String,
-    key: Bytes,
-    data: Bytes,
-) -> Result[(), String] waits {
-    let sealed = cache_auth.seal_record(
-        store.master,
-        history_scope(),
-        key,
-        data,
-        cache_auth.MAX_PACK_BYTES,
-    )?
-    hbin_publish(store, dir, data, take sealed)
-}
-
 // Makes the shard folder that `name` starts with, if it has one.
 fn publish_object(dir: Dir, name: String, data: Bytes) -> Result[(), String] waits {
-    if let Some(key) = string.strip_prefix(name, "hbin-") {
-        let hash = std.hex.decode_fixed32(key) ?=> |_| "invalid history address"
-        return hbin_stage(dir, hash, data)
-    }
     if let Some((shard, _)) = string.split_once(name, "/") {
         match private_dir(dir, shard) {
             Ok(()) | Error(Exists) => {},

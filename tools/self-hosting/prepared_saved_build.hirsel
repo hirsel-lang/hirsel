@@ -390,9 +390,6 @@ pub fn save_parse_cache(
 
 const SHARDS: u64 = 256
 
-// What one save spends at most on removing files that earlier saves left.
-const DROPPED_FILES: u64 = 1024
-
 const STRAY_FILES: u64 = 64
 
 const RETIRED_FILES: u64 = 256
@@ -459,20 +456,6 @@ fn some_entries(dir: Dir, at: Option[String], limit: u64) -> List[Found] waits {
         }
     }
     take found
-}
-
-fn drop_files(dir: Dir, dropped: List[Revision], live: Map[String, bool]) waits {
-    let mut gone: Map[String, bool] = map.new()
-    for row in dropped {
-        let _ = charge_revision(mut gone, row)
-    }
-    let mut room = DROPPED_FILES
-    for (name, _) in gone {
-        if room > 0 && !map.contains(live, name) {
-            let _ = std.file.remove(dir, clone(name))
-            room -= 1
-        }
-    }
 }
 
 fn modified(dir: Dir, path: String) -> Option[i64] waits {
@@ -576,8 +559,7 @@ fn shard_name(shard: u64) -> String {
     "\(string.slice(digits, shard / 16, shard / 16 + 1))\(string.slice(digits, shard % 16, shard % 16 + 1))"
 }
 
-// Saves that were stopped and rows past `DROPPED_FILES` leave files behind. Each save looks at
-// the next shard, so that none lists the whole history.
+// A stopped parse save can leave files behind. Visit one shard per commit.
 fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) waits {
     let Some(now) = modified(dir, INDEX_NAME) else {
         return
@@ -664,8 +646,7 @@ fn empty_folder(root: Dir, at: String, room: u64) -> u64 waits {
     left
 }
 
-// The files that both indexes of a history name, as `blob_name` spells them, and when either was
-// last written. None unless every index there can be read.
+// Only parses live in shards. The old, flat history also names individual code files.
 fn named_files(
     store: self_host.BuildCache,
     at: String,
@@ -681,6 +662,10 @@ fn named_files(
             Ok(stat) => stat.modified_ns,
             Error(NotFound) => continue,
             Error(_) => return None,
+        }
+        if sharded && name == INDEX_NAME {
+            newest = Some(order.max(option.unwrap_or(newest, written), written))
+            continue
         }
         let limit = cache_auth.MAX_PACK_BYTES
         let Ok(take raw) = self_host.read_regular_bounded(store.workspace, path, limit) else {
@@ -698,22 +683,17 @@ fn named_files(
             }
             let _ = charge_parses(mut live, rows)
         } else {
-            let mut rows: List[Revision] = []
-            if sharded {
-                let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-                let Ok((_, _, take found)) = std.codec.decode(codec, data) else {
-                    return None
-                }
-                rows = take found
-            } else {
-                let codec: std.codec.Codec[(u64, List[Revision])] = std.codec.of()
-                let Ok((_, take found)) = std.codec.decode(codec, data) else {
-                    return None
-                }
-                rows = take found
+            let codec: std.codec.Codec[(u64, List[Revision])] = std.codec.of()
+            let Ok((_, take rows)) = std.codec.decode(codec, data) else {
+                return None
             }
+            let mut blobs: HbinLive = map.new()
             for row in rows {
-                let _ = charge_revision(mut live, row)
+                let _ = charge_revision(mut blobs, row)
+            }
+            for (hash, _) in blobs {
+                let hex = std.sha256.hex_of(hash)
+                map.insert(mut live, "\(string.slice(hex, 0, 2))/direct-\(hex)", true)
             }
         }
         newest = Some(order.max(option.unwrap_or(newest, written), written))
@@ -861,11 +841,9 @@ const KEPT_CHECKS: u64 = 16
 // The most checks past that a save drops, so that no save pays for a long backlog.
 const DROPPED_CHECKS: u64 = 4
 
-// Whether a row is a member's own check. Its builds and its test runs keep one row each.
-fn charge_blob(mut live: Map[String, bool], mut size: u64, blob: Blob) {
-    let name = blob_name(blob.0)
-    if !map.contains(live, name) {
-        map.insert(mut live, take name, true)
+fn charge_blob(mut live: HbinLive, mut size: u64, blob: Blob) {
+    if !map.contains(live, blob.0) {
+        map.insert(mut live, blob.0, blob.1)
         size = int.saturating_add(size, blob.1)
     }
 }
@@ -881,13 +859,13 @@ fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
     )
 }
 
-fn charge_blobs(mut live: Map[String, bool], mut size: u64, blobs: List[Blob]) {
+fn charge_blobs(mut live: HbinLive, mut size: u64, blobs: List[Blob]) {
     for blob in blobs {
         charge_blob(mut live, mut size, blob)
     }
 }
 
-fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
+fn charge_revision(mut live: HbinLive, row: Revision) -> u64 {
     let mut size = 0u64
     charge_blobs(mut live, mut size, row.component)
     if let Some((_, _, _, _, _, image)) = view row.output {
@@ -964,15 +942,14 @@ fn last_save(programs: List[TestProgram]) -> u64 {
 // Joins the program in `row` to `others`, which other builds may have saved since this one read
 // them. Leaves out the code pages that `objects` lacks and another build has dropped.
 fn join_programs(
-    dir: Dir,
+    index: HbinIndex,
     objects: Objects,
     mut row: Revision,
     take others: List[TestProgram],
-    known: Map[Inline[u8, 32], bool],
-) waits {
+) {
     let mut members: List[Blob] = []
     for blob in row.members {
-        if map.contains(known, blob.0) || is_kept(dir, objects, blob) {
+        if is_kept(index, objects, blob) {
             list.push(mut members, blob)
         }
     }
@@ -984,7 +961,7 @@ fn join_programs(
             let mut held: Map[Inline[u8, 32], bool] = map.new()
             let mut pages: List[CodePage] = []
             for page in mine.pages {
-                if map.contains(known, page.0.0) || is_kept(dir, objects, page.0) {
+                if is_kept(index, objects, page.0) {
                     map.insert(mut held, page.0.0, true)
                     // A new page has the last number until it is saved.
                     list.push(mut pages, (page.0, std.order.min(page.1, mine.save)))
@@ -1019,14 +996,11 @@ fn join_programs(
     }
 }
 
-fn is_kept(dir: Dir, objects: Objects, blob: Blob) -> bool waits {
-    if map.contains(objects, blob.0) {
-        return true
+fn is_kept(index: HbinIndex, objects: Objects, blob: Blob) -> bool {
+    if let Some(data) = map.get(objects, blob.0) {
+        return list.len(data) == blob.1
     }
-    if let Ok(Stat(kind: File, size: n, ..)) = host.stat(dir, blob_name(blob.0)) {
-        return n == blob.1
-    }
-    false
+    hbin_address(index, blob) != None
 }
 
 fn is_check(row: Revision) -> bool {
@@ -1039,13 +1013,12 @@ fn is_check(row: Revision) -> bool {
 }
 
 // Takes out the oldest checks of the member whose check was just put first.
-fn old_checks(mut rows: List[Revision], limit: u64) -> List[Revision] {
-    let mut old: List[Revision] = []
+fn old_checks(mut rows: List[Revision], limit: u64) {
     if list.is_empty(rows) || !is_check(rows[0]) {
-        return take old
+        return
     }
     let mut own: List[u64] = []
-    let mut live: Map[String, bool] = map.new()
+    let mut live: HbinLive = map.new()
     let mut size = charge_revision(mut live, rows[0])
     let mut keep = 0u64
     for i in 1u64 .. list.len(rows) {
@@ -1061,76 +1034,50 @@ fn old_checks(mut rows: List[Revision], limit: u64) -> List[Revision] {
             }
         }
     }
-    while list.len(own) > keep && list.len(old) < DROPPED_CHECKS {
-        list.push(mut old, list.remove(mut rows, option.unwrap(list.pop(mut own))))
-    }
-    take old
-}
-
-fn publish_pages(
-    store: self_host.BuildCache,
-    objects: Objects,
-    mut timed: compile_stats.Sections,
-) -> Result[HostFile, String] waits {
-    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native pages"
-    let mut pending: List[Inline[u8, 32]] = []
-    for (hash, _) in objects {
-        list.push(mut pending, hash)
-    }
-    let mut retries = 0u64
-    loop {
-        for hash in pending {
-            let Some(data) = map.get(objects, hash) else {
-                return Error("missing page")
-            }
-            let name = blob_name(hash)
-            if let Ok(
-                Stat(kind: File, size: n, ..),
-            ) = host.stat(dir, clone(name)) && n == list.len(data) {
-                continue
-            }
-            publish_object(dir, name, data)?
-            compile_stats.handled(mut timed, 1, list.len(data))
-        }
-        compile_stats.leave(mut timed, "object_write")
-        compile_stats.enter(mut timed)
-        let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
-        compile_stats.leave(mut timed, "history_lock")
-        pending = []
-        for (hash, _) in objects {
-            if !object_exists(dir, blob_name(hash)) {
-                list.push(mut pending, hash)
-            }
-        }
-        if list.is_empty(pending) {
-            return Ok(take lock)
-        }
-        self_host.release_lock(take lock)
-        retries += 1
-        if retries == 4 {
-            return Error("page evicted during publication")
-        }
-        compile_stats.enter(mut timed)
+    for _ in 0u64 .. order.min(list.len(own) - keep, DROPPED_CHECKS) {
+        let _ = list.remove(mut rows, option.unwrap(list.pop(mut own)))
     }
 }
 
 fn commit_revision(
     store: self_host.BuildCache,
     take row: Revision,
-    take pending: Objects,
+    take objects: Objects,
+    slots: List[layout.Slot],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    compile_stats.enter(mut timed)
+    let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
+    compile_stats.leave(mut timed, "history_lock")
+    let result = write_revision(store, take row, take objects, slots, mut notes, mut timed)
+    self_host.release_lock(take lock)
+    take result
+}
+
+fn write_revision(
+    store: self_host.BuildCache,
+    take row: Revision,
+    take objects: Objects,
+    slots: List[layout.Slot],
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     compile_stats.enter(mut timed)
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
+    let mut arena = hbin_lock(dir)?
     let saved_parses = read_parse_index(store, mut timed)
-    let (shard, take candidates) = read_index(store, false, mut timed)
+    let (shard, take candidates) = hbin_revisions(store, arena.index, false, mut timed)
     compile_stats.leave(mut timed, "history_read")
     compile_stats.enter(mut timed)
     let mut rows: List[Revision] = []
-    let mut live: Map[String, bool] = map.new()
-    let parses = option.unwrap_or(clone(saved_parses), [])
-    let mut used = charge_parses(mut live, parses)
+    let mut live: HbinLive = map.new()
+    let mut files: Map[String, bool] = map.new()
+    let mut used = if let Some(parses) = view saved_parses {
+        charge_parses(mut files, parses)
+    } else {
+        0u64
+    }
     let codec: std.codec.Codec[List[Revision]] = std.codec.of()
     let single: std.codec.Codec[Revision] = std.codec.of()
     let mut index_len = std.codec.encoded_len(codec, rows) ?=> |_| "cannot measure native index"
@@ -1144,12 +1091,14 @@ fn commit_revision(
     }
     let mut total = 0u64
     let mut others: List[TestProgram] = []
-    let mut known: Map[Inline[u8, 32], bool] = map.new()
-    let objects = take pending
+    let mut prior: List[Blob] = []
     for other in view candidates {
-        if other.identity == row.identity {
-            for member in other.members {
-                map.insert(mut known, member.0, true)
+        if !list.is_empty(slots)
+            && list.is_empty(prior)
+            && other.identity == row.identity
+            && other.writer == row.writer {
+            if let RegionPages(index) = view other.pages {
+                prior = clone(index.tables[IMAGE_SLOTS])
             }
         }
         if same_revision(row, other) {
@@ -1160,13 +1109,27 @@ fn commit_revision(
         }
     }
     let mut row = take row
-    join_programs(dir, objects, mut row, take others, known)
+    let mut objects = take objects
+    if !list.is_empty(slots) {
+        let RegionPages(mut index) = replace(mut row.pages, NoPages) else {
+            return Error("missing image layout")
+        }
+        let carried = hbin_save_rows(
+            mut arena,
+            mut objects,
+            mut index.tables[IMAGE_SLOTS],
+            slots,
+            prior,
+        )?
+        timed.carried_pages += carried
+        row.pages = RegionPages(take index)
+    }
+    join_programs(arena.index, objects, mut row, take others)
     list.insert(mut candidates, 0, take row)
-    let mut dropped = old_checks(mut candidates, capacity)
+    old_checks(mut candidates, capacity)
     let mut full = false
     for take entry in candidates {
-        if full || !list.is_empty(rows) && same_revision(rows[0], entry) {
-            list.push(mut dropped, take entry)
+        if !list.is_empty(rows) && same_revision(rows[0], entry) {
             continue
         }
         let n = std.codec.encoded_len(single, entry) ?=> |_| "cannot measure native revision"
@@ -1185,45 +1148,30 @@ fn commit_revision(
             return Ok(())
         } else {
             full = true
-            list.push(mut dropped, take entry)
+            break
         }
     }
     if full {
         // Only a rejected candidate charged files that the index does not keep.
         live = map.new()
-        let _ = charge_parses(mut live, parses)
         for entry in view rows {
             let _ = charge_revision(mut live, entry)
         }
     }
-    if list.is_empty(rows) {
-        compile_stats.leave(mut timed, "history_write")
-        return Ok(())
-    } else {
-        compile_stats.leave(mut timed, "history_write")
-        compile_stats.enter(mut timed)
-        if let RegionPages(index) = view rows[0].pages {
-            for table in view index.tables {
-                for page in table {
-                    if !is_kept(dir, objects, page) {
-                        return Error("a retained page was evicted")
-                    }
-                }
-            }
-        }
-        compile_stats.leave(mut timed, "object_verify")
-        compile_stats.enter(mut timed)
-        let kept = list.len(rows)
-        let mut encoded: Bytes = []
-        std.codec.encode(index_codec, mut encoded, (total, (shard + 1) % SHARDS, take rows))
-            ?=> |_| "cannot encode native index"
-        compile_stats.handled(mut timed, kept, list.len(encoded))
-        write_record(store, dir, INDEX_NAME, history_scope(), encoded)?
-    }
-    // The index is written, so a save that stops here only leaves files that no index names.
+    let kept = list.len(rows)
+    let mut encoded: Bytes = []
+    std.codec.encode(index_codec, mut encoded, (total, (shard + 1) % SHARDS, take rows))
+        ?=> |_| "cannot encode native index"
+    compile_stats.handled(mut timed, kept, list.len(encoded))
+    let manifest = hbin_manifest(store, arena.index.generation, encoded)?
+    compile_stats.leave(mut timed, "history_write")
+    compile_stats.enter(mut timed)
+    hbin_commit(dir, mut arena, live, objects, take manifest, capacity, mut timed)?
+    compile_stats.leave(mut timed, "object_write")
+    drop(take arena)
+    compile_stats.enter(mut timed)
     if option.is_some(saved_parses) {
-        drop_files(dir, dropped, live)
-        clean_shard(dir, shard % SHARDS, live)
+        clean_shard(dir, shard % SHARDS, files)
     }
     clean_other_versions(store, dir)
     compile_stats.leave(mut timed, "history_write")
@@ -1239,6 +1187,7 @@ fn empty_pages() -> PageDirectory {
 }
 
 pub opaque type HeldCheck {
+    reader: Option[Hbin],
     pages: PageDirectory,
     bodies: BodyHashes,
     files: BodyHashes,
@@ -1250,6 +1199,7 @@ pub opaque type HeldCheck {
 
 pub fn no_held_check() -> HeldCheck {
     HeldCheck(
+        reader: None,
         pages: empty_pages(),
         bodies: [],
         files: [],
@@ -1367,27 +1317,8 @@ fn save_using(
         members: [],
     )
     let MemberPages(pages: take pages, old: take kept) = take members
-    let mut pages = take pages
-    let mut output: Option[(Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes])] = None
-    if let Some((take key, take runtime, reach, read, take published, take image)) = take artifact {
-        if list.len(image) + 1024 <= HISTORY_OBJECT_BYTES {
-            output = Some((take key, take runtime, reach, read, take published))
-            list.push(mut pages, take image)
-        } else {
-            string.push(
-                mut notes,
-                build_report.unsaved("the executable", list.len(image), HISTORY_OBJECT_BYTES),
-            )
-        }
-    }
+    let mut pending = ImageSave(digest: None, rows: [])
     let hashes = member_hashes(pages)
-    if let Some((take key, take runtime, reach, read, take published)) = take output {
-        let image = option.unwrap(list.pop(mut pages))
-        let hash = hashes[list.len(pages)]
-        let blob = (hash, list.len(image))
-        map.insert(mut objects, hash, take image)
-        row.output = Some((take key, take runtime, reach, read, take published, blob))
-    }
     let mut code: List[CodePage] = []
     for take page in pages {
         let blob = (hashes[list.len(code)], list.len(page))
@@ -1403,7 +1334,15 @@ fn save_using(
             take checkpoint,
             take lowering,
             alone,
-        ) => add_proofs(mut objects, take checkpoint, take lowering, alone, held, mut timed),
+        ) => add_proofs(
+            mut objects,
+            mut pending,
+            take checkpoint,
+            take lowering,
+            alone,
+            held,
+            mut timed,
+        ),
         TestRevision(tag, seen, base, take linked) => {
             let codec: std.codec.Codec[native.ProgramProofs] = std.codec.of()
             let mut data: Bytes = []
@@ -1437,13 +1376,29 @@ fn save_using(
         LoweredRevision(guard, take lowering) => {
             let mut pages = empty_pages()
             pages.guard = guard
-            if !add_lowering(mut objects, mut pages, take lowering, mut timed) {
+            if !add_lowering(mut objects, mut pages, mut pending, take lowering, mut timed) {
                 return Error("cannot encode native lowering")
             }
             RegionPages(take pages)
         },
     }
     drop(take held)
+    if let Some((take key, take runtime, reach, read, take published, take image)) = take artifact {
+        if list.len(image) + 1024 <= HISTORY_OBJECT_BYTES {
+            let hash = match pending.digest {
+                Some((digest, size)) if size == list.len(image) => digest,
+                _ => std.sha256.hash(image),
+            }
+            let blob = (hash, list.len(image))
+            map.insert(mut objects, hash, take image)
+            row.output = Some((take key, take runtime, reach, read, take published, blob))
+        } else {
+            string.push(
+                mut notes,
+                build_report.unsaved("the executable", list.len(image), HISTORY_OBJECT_BYTES),
+            )
+        }
+    }
     for page in code {
         list.push(mut row.members, page.0)
     }
@@ -1451,11 +1406,7 @@ fn save_using(
         compile_stats.handled(mut timed, 1, list.len(data))
     }
     compile_stats.leave(mut timed, "history_encode")
-    compile_stats.enter(mut timed)
-    let lock = publish_pages(store, objects, mut timed)?
-    let result = commit_revision(store, take row, take objects, mut notes, mut timed)
-    self_host.release_lock(take lock)
-    take result
+    commit_revision(store, take row, take objects, pending.rows, mut notes, mut timed)
 }
 
 // The proofs a test run's checks start from, and where the member's checks keep them.
@@ -1819,7 +1770,14 @@ pub fn last_build_check(
     mut held: HeldCheck,
     mut stats: compile_stats.CheckStats,
 ) -> Option[check.Checkpoint] waits {
-    let rows = revisions(store, checks, driver_call.OTHER_CHECKS, mut stats.sections)
+    let mut reader = history_reader(store)
+    let rows = history_revisions(
+        store,
+        reader,
+        checks,
+        driver_call.OTHER_CHECKS,
+        mut stats.sections,
+    )
     if list.len(rows) != 1 || rows[0].root != SHARED_PROOFS {
         return None
     }
@@ -1827,13 +1785,15 @@ pub fn last_build_check(
         return None
     }
     compile_stats.enter(mut stats.sections)
-    let loaded = if let Some(take bodies) = read_hashes(store, pages, mut stats.sections) {
-        load_checkpoint(store, pages, take bodies, true, mut stats.sections)
+    let keys = history_keys(store, mut reader, pages.tables[INPUT_KEYS], mut stats.sections)
+    let loaded = if let Some(take bodies) = take keys {
+        load_checkpoint(store, mut reader, pages, take bodies, true, mut stats.sections)
     } else {
         None
     }
     compile_stats.leave(mut stats.sections, "checkpoint_read")
     if option.is_some(view loaded) {
+        held.reader = take reader
         held.pages = clone(pages)
     }
     take loaded
@@ -1847,10 +1807,15 @@ pub fn prior_code(
     mut timed: compile_stats.Sections,
 ) -> (u64, native.Lowering) waits {
     compile_stats.enter(mut timed)
-    let at = nearest(store, own, root, next, mut timed)
+    let mut reader = if store.lent || list.len(own) > 1 {
+        history_reader(store)
+    } else {
+        None
+    }
+    let at = nearest(store, mut reader, own, root, next, mut timed)
     compile_stats.leave(mut timed, "body_hash_read")
     let lowering = if store.lent {
-        saved_lowering(store, own, Some(at), next.guard, mut timed)
+        history_lowering(store, mut reader, own, Some(at), next.guard, mut timed)
     } else {
         native.no_lowering()
     }
@@ -1970,40 +1935,11 @@ fn in_common(wanted: Map[Inline[u32, 8], bool], saved: BodyHashes) -> u64 {
     shared
 }
 
-fn read_hashes(
-    store: self_host.BuildCache,
-    row: PageDirectory,
-    mut timed: compile_stats.Sections,
-) -> Option[BodyHashes] waits {
-    read_keys(store, row.tables[INPUT_KEYS], mut timed)
-}
-
 const KEY_COUNT: u64 = 512
 
 const ROW_COUNT: u64 = 128
 
 const CHUNK_BYTES: u64 = 1048576
-
-fn read_keys(
-    store: self_host.BuildCache,
-    pages: List[Blob],
-    mut timed: compile_stats.Sections,
-) -> Option[BodyHashes] waits {
-    let codec: std.codec.Codec[BodyHashes] = std.codec.of()
-    let mut out: BodyHashes = []
-    for page in pages {
-        let data = read_object(store, page)?
-        compile_stats.handled(mut timed, 1, list.len(data))
-        let Ok(take group) = std.codec.decode(codec, data) else {
-            return None
-        }
-        if list.len(group) > KEY_COUNT {
-            return None
-        }
-        list.append(mut out, group)
-    }
-    Some(take out)
-}
 
 fn page_lengths(pages: List[Blob]) -> List[u64] {
     let mut lengths: List[u64] = []
@@ -2015,6 +1951,7 @@ fn page_lengths(pages: List[Blob]) -> List[u64] {
 
 fn read_cold(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     pages: List[Blob],
     mut cp: check.Checkpoint,
     wanted: List[bool],
@@ -2030,7 +1967,7 @@ fn read_cold(
     let mut data: List[Bytes] = []
     for i in 0u64 .. list.len(pages) {
         if need[i] {
-            let Some(take raw) = read_object(store, pages[i]) else {
+            let Some(take raw) = history_object(store, mut reader, pages[i]) else {
                 return false
             }
             compile_stats.handled(mut timed, 1, list.len(raw))
@@ -2053,7 +1990,7 @@ pub fn ready_proofs(
     if list.is_empty(held.pages.tables[OUTLINE]) {
         return true
     }
-    if !request_ranges(store, held.pages, mut cp, next, mut timed) {
+    if !request_ranges(store, mut held.reader, held.pages, mut cp, next, mut timed) {
         return false
     }
     if cp.build == next.build
@@ -2065,9 +2002,12 @@ pub fn ready_proofs(
         && (list.is_empty(held.pages.tables[BODY_VALUES]) || !list.is_empty(deferred)) {
         return true
     }
-    let ok = (!held.pages.local_rows || read_row_pages(store, held.pages, mut cp, false, mut timed))
-        && read_names(store, held.pages.tables[DECLARATIONS], mut cp, mut timed)
-        && read_cold(store, held.pages.tables[BODY_VALUES], mut cp, [], mut timed)
+    let ok = (
+        !held.pages.local_rows
+            || history_rows(store, mut held.reader, held.pages, mut cp, false, mut timed)
+    )
+        && read_names(store, mut held.reader, held.pages.tables[DECLARATIONS], mut cp, mut timed)
+        && read_cold(store, mut held.reader, held.pages.tables[BODY_VALUES], mut cp, [], mut timed)
     held = no_held_check()
     ok
 }
@@ -2087,7 +2027,7 @@ pub fn restore_columns(
     }
     // Loading columns changes page-relative offsets.
     held.matching = []
-    read_cold(store, held.pages.tables[BODY_VALUES], mut cp, wanted, mut timed)
+    read_cold(store, mut held.reader, held.pages.tables[BODY_VALUES], mut cp, wanted, mut timed)
 }
 
 fn bytes_held(pages: List[Blob]) -> u64 {
@@ -2109,10 +2049,16 @@ fn prepare_save(
         return true
     }
     if list.is_empty(cp.names.rows)
-        && !read_names(store, reuse.pages.tables[DECLARATIONS], mut cp, mut timed) {
+        && !read_names(
+            store,
+            mut reuse.reader,
+            reuse.pages.tables[DECLARATIONS],
+            mut cp,
+            mut timed,
+        ) {
         return false
     }
-    if !read_cold(store, reuse.pages.tables[BODY_VALUES], mut cp, [], mut timed) {
+    if !read_cold(store, mut reuse.reader, reuse.pages.tables[BODY_VALUES], mut cp, [], mut timed) {
         return false
     }
     reuse = no_held_check()
@@ -2128,6 +2074,7 @@ fn prepare_save(
 // be read is lost alone.
 fn saved_bases(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     programs: List[TestProgram],
     tag: Inline[u8, 32],
     mut progress: Progress,
@@ -2147,7 +2094,8 @@ fn saved_bases(
     let codec: std.codec.Codec[native.ProgramProofs] = std.codec.of()
     compile_stats.enter(mut timed)
     for blob in blobs {
-        if let Some(take data) = read_object(store, blob) {
+        let loaded = history_object(store, mut reader, blob)
+        if let Some(take data) = take loaded {
             compile_stats.handled(mut timed, 1, list.len(data))
             if let Ok(take saved) = std.codec.decode(codec, data) {
                 list.push(mut bases, take saved)
@@ -2197,7 +2145,8 @@ fn resumed_code(
     mut progress: Progress,
 ) -> (native.Session, Bytes) waits {
     let mut timed = compile_stats.sections(observing(progress.observed))
-    let rows = revisions(saving.store, saving.identity, 0, mut timed)
+    let mut reader = history_reader(saving.store)
+    let rows = history_revisions(saving.store, reader, saving.identity, 0, mut timed)
     let mut wanted: List[CodePage] = []
     let mut bases: List[native.ProgramProofs] = []
     let mut first = true
@@ -2215,12 +2164,12 @@ fn resumed_code(
             let (
                 new,
                 take left,
-            ) = saved_bases(saving.store, programs, saving.tag, mut progress, mut timed)
+            ) = saved_bases(saving.store, mut reader, programs, saving.tag, mut progress, mut timed)
             first = new
             bases = take left
         }
     }
-    let (take members, take loaded) = read_code(saving.store, wanted, mut timed)
+    let (take members, take loaded) = read_code(saving.store, mut reader, wanted, mut timed)
     saving.loaded = take loaded
     let mut code = native.encoded_incremental(
         code.describe(driver_call.encode_body_key),
@@ -2230,9 +2179,11 @@ fn resumed_code(
     let mut previous: Bytes = []
     if let Some((table, image)) = prior {
         let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
-        if let Some(take raw) = read_object(saving.store, table) {
+        let encoded = history_object(saving.store, mut reader, table)
+        if let Some(take raw) = take encoded {
             if let Ok(take saved) = std.codec.decode(codec, raw) {
-                if let Some(take binary) = read_object(saving.store, image) {
+                let previous_image = history_object(saving.store, mut reader, image)
+                if let Some(take binary) = take previous_image {
                     code.saved_image = Some(take saved)
                     previous = take binary
                 }

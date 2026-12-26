@@ -20,10 +20,9 @@ type HbinIndex {
 type Hbin {
     file: HostFile,
     index: HbinIndex,
-    verify: bool,
 }
 
-type HbinSpans = Map[Inline[u8, 32], (u64, u64)]
+type HbinLive = Map[Inline[u8, 32], u64]
 
 fn hbin_empty() -> HbinIndex {
     HbinIndex(generation: 0, end: HBIN_START, count: 0, live_bytes: 0, table: [], manifest: [])
@@ -31,7 +30,7 @@ fn hbin_empty() -> HbinIndex {
 
 fn hbin_read(mut file: HostFile, off: u64, size: u64) -> Option[Bytes] waits {
     let mut out: Bytes = []
-    if let Error(_) = list.try_reserve(mut out, size) {
+    if result.is_err(list.try_reserve(mut out, size)) {
         return None
     }
     while list.len(out) < size {
@@ -126,7 +125,8 @@ fn hbin_index(mut file: HostFile, size: u64) -> Option[HbinIndex] waits {
     }
     for i in [first, 1 - first] {
         let slot = list.slice(slots, i * HBIN_SLOT, (i + 1) * HBIN_SLOT)
-        if let Some(take index) = hbin_candidate(mut file, size, slot, i) {
+        let opened = hbin_candidate(mut file, size, slot, i)
+        if let Some(take index) = take opened {
             return Some(take index)
         }
     }
@@ -141,7 +141,7 @@ fn hbin_open(dir: Dir, path: String) -> Option[Hbin] waits {
         return None
     }
     let index = hbin_index(mut file, size)?
-    Some(Hbin(file: take file, index: take index, verify: false))
+    Some(Hbin(file: take file, index: take index))
 }
 
 fn history_reader(store: self_host.BuildCache) -> Option[Hbin] waits {
@@ -180,34 +180,18 @@ fn hbin_address(index: HbinIndex, blob: Blob) -> Option[u64] {
     Some(off)
 }
 
-fn hbin_get(mut reader: Hbin, blob: Blob, verify: bool) -> Option[Bytes] waits {
+fn hbin_get(mut reader: Hbin, blob: Blob) -> Option[Bytes] waits {
     let off = hbin_address(reader.index, blob)?
     let data = hbin_read(mut reader.file, off, blob.1)?
-    if (verify || reader.verify) && std.sha256.hash(data) != blob.0 {
+    if std.sha256.hash(data) != blob.0 {
         return None
     }
     Some(take data)
 }
 
-fn hbin_entries(index: HbinIndex) -> HbinSpans {
-    let mut entries: HbinSpans = map.new()
-    for i in 0u64 .. list.len(index.table) / HBIN_STRIDE {
-        let at = i * HBIN_STRIDE
-        let off: u64 = list.word_le(index.table, at + 32)
-        if off != 0 {
-            let hash: Inline[
-                u8,
-                32,
-            ] = option.unwrap(inline.from_bytes(list.slice(index.table, at, at + 32)))
-            map.insert(mut entries, hash, (off, list.word_le(index.table, at + 40)))
-        }
-    }
-    take entries
-}
-
-fn hbin_table(entries: HbinSpans) -> Result[Bytes, String] {
+fn hbin_table(count: u64) -> Result[Bytes, String] {
     let mut cap = 4u64
-    while cap * 2 < map.len(entries) * 3 {
+    while cap * 2 < count * 3 {
         cap *= 2
     }
     if cap > HBIN_MAX_SLOTS {
@@ -215,12 +199,6 @@ fn hbin_table(entries: HbinSpans) -> Result[Bytes, String] {
     }
     let mut table: Bytes = list.with_capacity(cap * HBIN_STRIDE)
     list.fill(mut table, cap * HBIN_STRIDE, 0)
-    for (hash, (off, len)) in entries {
-        let at = option.unwrap(hbin_probe(table, hash))
-        list.copy_from_slice(mut table, at, inline.as_list(hash))
-        list.set_word_le(mut table, at + 32, off)
-        list.set_word_le(mut table, at + 40, len)
-    }
     Ok(take table)
 }
 
@@ -231,7 +209,7 @@ fn hbin_lock(dir: Dir) -> Result[Hbin, String] waits {
         let current = host.stat(dir, HBIN) ?=> |_| "cannot stat history"
         if current.inode == here.inode {
             let index = option.unwrap_or(hbin_index(mut file, here.size), hbin_empty())
-            return Ok(Hbin(file: take file, index: take index, verify: false))
+            return Ok(Hbin(file: take file, index: take index))
         }
         self_host.release_lock(take file)
     }
@@ -242,13 +220,13 @@ fn hbin_write(mut file: HostFile, at: u64, data: Bytes) -> Result[(), String] wa
     Ok(())
 }
 
+// Publication is a cache hint. A torn slot, table or manifest fails hbin_candidate.
+// Reordered writes to object bodies are caught independently by hbin_get before use.
 fn hbin_flip(mut file: HostFile, index: HbinIndex) -> Result[(), String] waits {
     let off = index.end - list.len(index.table)
     hbin_write(mut file, off - list.len(index.manifest), index.manifest)?
     hbin_write(mut file, off, index.table)?
-    host.sync(mut file) ?=> |_| "cannot sync history pages"
     hbin_write(mut file, (index.generation - 1) % 2 * HBIN_SLOT, hbin_slot(index))?
-    host.sync(mut file) ?=> |_| "cannot sync history generation"
     Ok(())
 }
 
@@ -290,191 +268,94 @@ fn hbin_compact(dir: Dir, mut source: HostFile, mut index: HbinIndex) -> Result[
     if result.is_ok(copied)
         && result.is_ok(closed)
         && result.is_ok(host.rename(dir, clone(tmp), HBIN)) {
-        host.sync_dir(dir) ?=> |_| "cannot sync history directory"
         return Ok(())
     }
     let _ = host.remove(dir, take tmp)
     Error("cannot compact history")
 }
 
+const HBIN_RECLAIM: u64 = 268435456
+
 fn hbin_commit(
     dir: Dir,
     mut arena: Hbin,
-    take retained: HbinSpans,
-    added: HbinSpans,
-    data: Bytes,
+    live: HbinLive,
+    objects: Objects,
     take manifest: Bytes,
     limit: u64,
+    mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     if arena.index.generation == int.U64_MAX || list.len(manifest) > cache_auth.MAX_PACK_BYTES {
         return Error("history generation too large")
     }
-    let mut entries = take retained
+    let mut table = hbin_table(map.len(live))?
     let mut tail = arena.index.end
-    let mut delta: Bytes = []
-    for (hash, (from, n)) in added {
-        if n > HISTORY_OBJECT_BYTES || from > list.len(data) || n > list.len(data) - from {
+    let mut live_bytes = 0u64
+    for (hash, n) in live {
+        if n > HISTORY_OBJECT_BYTES {
             return Error("invalid history page")
         }
-        if let Some(off) = hbin_address(arena.index, (hash, n)) {
-            map.insert(mut entries, hash, (off, n))
+        let off = if let Some(at) = hbin_address(arena.index, (hash, n)) {
+            at
         } else {
-            map.insert(mut entries, hash, (tail, n))
-            list.append(mut delta, list.slice(data, from, from + n))
+            let Some(data) = map.get(objects, hash) else {
+                return Error("a retained page was evicted")
+            }
+            if list.len(data) != n {
+                return Error("invalid history page")
+            }
+            hbin_write(mut arena.file, tail, data)?
+            compile_stats.handled(mut timed, 1, n)
             tail += n
+            tail - n
         }
-    }
-    if tail == arena.index.end
-        && map.len(entries) == arena.index.count
-        && manifest == arena.index.manifest
-        && arena.index.generation != 0 {
-        return Ok(())
-    }
-    let mut live_bytes = 0u64
-    for (_, (_, n)) in entries {
+        let at = option.unwrap(hbin_probe(table, hash))
+        list.copy_from_slice(mut table, at, inline.as_list(hash))
+        list.set_word_le(mut table, at + 32, off)
+        list.set_word_le(mut table, at + 40, n)
         live_bytes += n
     }
-    let table = hbin_table(entries)?
     let end = tail + list.len(table) + list.len(manifest)
     let mut index = HbinIndex(
         generation: arena.index.generation + 1,
         end,
-        count: map.len(entries),
+        count: map.len(live),
         live_bytes,
         table: take table,
         manifest: take manifest,
     )
-    if !list.is_empty(delta) {
-        hbin_write(mut arena.file, arena.index.end, delta)?
-    }
-    let dead = end - HBIN_START - live_bytes - list.len(index.table) - list.len(index.manifest)
-    if dead > 0 && (dead > end / 100 * 35 || end >= limit - limit / 10) {
+    let dead = tail - HBIN_START - live_bytes
+    let pressure = end >= limit - limit / 10
+    let reclaim = live_bytes < 1048576 || dead >= order.min(HBIN_RECLAIM, limit / 4)
+    if dead > 0 && (pressure || reclaim && dead > end / 100 * 35) {
         return hbin_compact(dir, mut arena.file, mut index)
     }
-    hbin_flip(mut arena.file, index)?
-    if arena.index.generation == 0 {
-        host.sync_dir(dir) ?=> |_| "cannot sync new history"
-    }
-    Ok(())
+    hbin_flip(mut arena.file, index)
 }
 
-fn hbin_batch(mut objects: Objects, pages: PageDirectory) {
-    let mut batch: Bytes = []
-    let pending = replace(mut objects, map.new())
-    for (hash, data) in pending {
-        list.append(mut batch, inline.as_list(hash))
-        list.put_word_le(mut batch, list.len(data))
-        list.append(mut batch, data)
-        map.insert(mut objects, hash, [])
-    }
-    for table in view pages.tables {
-        for page in table {
-            map.insert(mut objects, page.0, [])
-        }
-    }
-    if !list.is_empty(batch) {
-        map.insert(mut objects, [0; 32], take batch)
-    }
-}
-
-type HbinRoot {
-    sealed: Bytes,
-    revision: u64,
-    pending: Map[Inline[u8, 32], (u64, u64)],
-}
-
-fn hbin_root(index: HbinIndex) -> Result[HbinRoot, String] {
-    let raw = view index.manifest
-    if list.is_empty(raw) {
-        return Ok(HbinRoot(sealed: [], revision: 0, pending: map.new()))
-    }
-    if list.len(raw) < 24 {
-        return Error("cannot open history manifest")
-    }
-    let revision: u64 = list.word_le(raw, 0)
-    let sealed_len: u64 = list.word_le(raw, 8)
-    let count: u64 = list.word_le(raw, 16)
-    if sealed_len > list.len(raw) - 24 {
-        return Error("cannot open history manifest")
-    }
-    let sealed = clone(list.slice(raw, 24, 24 + sealed_len))
-    let mut at = 24 + sealed_len
-    let rest = list.len(raw) - at
-    if count > rest / 48 || count * 48 != rest {
-        return Error("cannot open history manifest")
-    }
-    let mut pending: Map[Inline[u8, 32], (u64, u64)] = map.new()
-    for _ in 0u64 .. count {
-        let Some(
-            key,
-        ): Option[Inline[u8, 32]] = inline.from_bytes(list.slice(raw, at, at + 32)) else {
-            return Error("cannot open history manifest")
-        }
-        let pins: u64 = list.word_le(raw, at + 32)
-        let since: u64 = list.word_le(raw, at + 40)
-        map.insert(mut pending, key, (pins, since))
-        at += 48
-    }
-    Ok(HbinRoot(sealed: take sealed, revision: revision, pending: take pending))
-}
-
-fn hbin_encode(root: HbinRoot) -> Result[Bytes, String] {
-    let mut raw: Bytes = list.with_capacity(24 + list.len(root.sealed) + map.len(root.pending) * 48)
-    list.put_word_le(mut raw, root.revision)
-    list.put_word_le(mut raw, list.len(root.sealed))
-    list.put_word_le(mut raw, map.len(root.pending))
-    list.append(mut raw, root.sealed)
-    for (key, (pins, since)) in root.pending {
-        list.append(mut raw, inline.as_list(key))
-        list.put_word_le(mut raw, pins)
-        list.put_word_le(mut raw, since)
-    }
+fn hbin_manifest(
+    store: self_host.BuildCache,
+    generation: u64,
+    data: Bytes,
+) -> Result[Bytes, String] {
+    let scope = history_scope()
+    let sealed = cache_auth.seal_record(
+        store.master,
+        scope,
+        scope,
+        data,
+        cache_auth.MAX_PACK_BYTES,
+    )?
+    let mut raw: Bytes = list.with_capacity(24 + list.len(sealed))
+    list.put_word_le(mut raw, generation)
+    list.put_word_le(mut raw, list.len(sealed))
+    list.put_word_le(mut raw, 0u64)
+    list.append(mut raw, sealed)
     Ok(take raw)
 }
 
-fn hbin_stage(dir: Dir, hash: Inline[u8, 32], data: Bytes) -> Result[(), String] waits {
-    let mut added: HbinSpans = map.new()
-    if hash == [0; 32] {
-        let mut at = 0u64
-        while at < list.len(data) {
-            if list.len(data) - at < 40 {
-                return Error("short history batch")
-            }
-            let key: Inline[
-                u8,
-                32,
-            ] = option.unwrap(inline.from_bytes(list.slice(data, at, at + 32)))
-            let n: u64 = list.word_le(data, at + 32)
-            at += 40
-            if n > list.len(data) - at {
-                return Error("short history body")
-            }
-            map.insert(mut added, key, (at, n))
-            at += n
-        }
-    } else {
-        if list.is_empty(data) && hash != std.sha256.hash(b"") {
-            return Ok(())
-        }
-        map.insert(mut added, hash, (0, list.len(data)))
-    }
-    let mut arena = hbin_lock(dir)?
-    let retained = hbin_entries(arena.index)
-    let mut root = hbin_root(arena.index)?
-    for (key, _) in added {
-        let n = if let Some((pins, _)) = map.get(root.pending, key) {
-            pins
-        } else {
-            0u64
-        }
-        map.insert(mut root.pending, key, (n + 1, root.revision))
-    }
-    let manifest = hbin_encode(root)?
-    hbin_commit(dir, mut arena, take retained, added, data, take manifest, int.U64_MAX)
-}
-
-fn hbin_unseal(store: self_host.BuildCache, take sealed: Bytes) -> Option[Bytes] {
-    if list.is_empty(sealed) {
+fn hbin_unseal(store: self_host.BuildCache, raw: Bytes) -> Option[Bytes] {
+    if list.len(raw) < 24 || list.word_le(raw, 8) != list.len(raw) - 24 {
         return None
     }
     let scope = history_scope()
@@ -482,7 +363,7 @@ fn hbin_unseal(store: self_host.BuildCache, take sealed: Bytes) -> Option[Bytes]
         store.master,
         scope,
         scope,
-        take sealed,
+        clone(list.slice(raw, 24, list.len(raw))),
         cache_auth.MAX_PACK_BYTES,
     ) {
         Ok(take raw) => Some(take raw),
@@ -490,105 +371,144 @@ fn hbin_unseal(store: self_host.BuildCache, take sealed: Bytes) -> Option[Bytes]
     }
 }
 
-fn hbin_publish(
-    store: self_host.BuildCache,
-    dir: Dir,
-    data: Bytes,
-    take sealed: Bytes,
-) -> Result[(), String] waits {
-    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let (_, _, take rows) = std.codec.decode(codec, data) ?=> |_| "cannot open history rows"
-    let mut live: Map[String, bool] = map.new()
-    let mut head: Map[String, bool] = map.new()
+fn hbin_reject(store: self_host.BuildCache, generation: u64, blob: Blob) waits {
+    if store.lent {
+        return
+    }
+    let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) else {
+        return
+    }
+    let Ok(mut writer) = hbin_lock(dir) else {
+        return
+    }
+    if writer.index.generation != generation || hbin_address(writer.index, blob) == None {
+        return
+    }
+    let mut timed = compile_stats.sections(false)
+    let _ = hbin_commit(dir, mut writer, map.new(), map.new(), [], store.capacity, mut timed)
+}
+
+type ImageSave {
+    digest: Option[Blob],
+    rows: List[layout.Slot],
+}
+
+fn slot_list_matches[T: key + codec](
+    raw: Bytes,
+    mut at: u64,
+    values: List[T],
+) -> Result[bool, std.codec.DecodeError] {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    if std.codec.take_count(raw, mut at, std.codec.least(codec))? != list.len(values) {
+        return Ok(false)
+    }
+    for value in values {
+        if std.codec.take_with(raw, mut at, codec)? != value {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn slot_digest_matches(raw: Bytes, mut at: u64, digest: Inline[u32, 8]) -> bool {
+    if list.len(raw) - at < 32 {
+        return false
+    }
+    for i in 0u64 .. 8 {
+        if list.word_le(raw, at + i * 4) != digest[i] {
+            return false
+        }
+    }
+    at += 32
+    true
+}
+
+// Walk Slot in codec order, comparing the lists in place instead of allocating an old image.
+fn same_slots(raw: Bytes, rows: List[layout.Slot]) -> Result[bool, std.codec.DecodeError] {
+    let symbol: std.codec.Codec[member.Symbol] = std.codec.of()
+    let fde: std.codec.Codec[(u64, u64)] = std.codec.of()
+    let mut at = 0u64
+    if std.codec.take_count(raw, mut at, 1)? != list.len(rows) {
+        return Ok(false)
+    }
     for row in rows {
-        let _ = charge_revision(mut live, row)
-    }
-    if !list.is_empty(rows) {
-        let _ = charge_revision(mut head, rows[0])
-    }
-    let mut arena = hbin_lock(dir)?
-    let mut root = hbin_root(arena.index)?
-    let mut retained: HbinSpans = map.new()
-    let mut found = 0u64
-    for (hash, span) in hbin_entries(arena.index) {
-        let name = blob_name(hash)
-        if map.contains(live, name) {
-            map.insert(mut retained, hash, span)
-            found += 1
+        if std.codec.take_with(raw, mut at, symbol)? != row.origin
+            || std.codec.take_u64(raw, mut at)? != row.code_off
+            || std.codec.take_u64(raw, mut at)? != row.code_len
+            || std.codec.take_u64(raw, mut at)? != row.slot_cap
+            || !slot_digest_matches(raw, mut at, row.digest)
+            || !slot_digest_matches(raw, mut at, row.code_key)
+            || !slot_digest_matches(raw, mut at, row.lines)
+            || !slot_list_matches(raw, mut at, row.sections)?
+            || !slot_list_matches(raw, mut at, row.definitions)?
+            || !slot_list_matches(raw, mut at, row.patches)? {
+            return Ok(false)
         }
-        // A page may be staged by several writers before any of them publishes its row.
-        if let Some((pins, since)) = map.remove(mut root.pending, hash) {
-            let spent = if map.contains(head, name) {
-                1u64
-            } else {
-                0u64
+        let present = std.codec.take_tag(raw, mut at, 2)? == 1
+        if let Some(fields) = view row.rel32 {
+            if !present || !slot_list_matches(raw, mut at, fields)? {
+                return Ok(false)
             }
-            if pins > spent && root.revision - since < 32 {
-                map.insert(mut root.pending, hash, (pins - spent, since))
-                map.insert(mut retained, hash, span)
-            }
+        } else if present {
+            return Ok(false)
+        }
+        if !slot_list_matches(raw, mut at, row.literals)?
+            || std.codec.take_u64(raw, mut at)? != row.frame
+            || std.codec.take_bool(raw, mut at)? != row.guarded
+            || std.codec.take_u64(raw, mut at)? != row.cpu_features
+            || std.codec.take_bool(raw, mut at)? != row.has_opens_point
+            || std.codec.take_option(raw, mut at, fde)? != row.fde
+            || std.codec.take_option(raw, mut at, std.codec.of_u64())? != row.cu_idx {
+            return Ok(false)
         }
     }
-    if found != map.len(live) {
-        return Error("history page evicted before publication")
-    }
-    root.revision += 1
-    root.sealed = take sealed
-    let manifest = hbin_encode(root)?
-    let limit = if store.shared {
-        store.capacity / STORE_SHARE
-    } else {
-        store.capacity
-    }
-    hbin_commit(dir, mut arena, take retained, map.new(), [], take manifest, limit)
+    Ok(at == list.len(raw))
 }
 
-fn hbin_image(store: self_host.BuildCache, blob: Blob) -> Option[Bytes] waits {
-    let Some(mut reader) = history_reader(store) else {
-        return read_object(store, blob)
-    }
-    let data = hbin_get(mut reader, blob, false)?
-    if std.sha256.hash(data) == blob.0 {
-        return Some(take data)
-    }
-    if !store.lent {
-        if let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) {
-            if let Ok(mut writer) = hbin_lock(dir) {
-                if writer.index.generation == reader.index.generation {
-                    let mut retained = hbin_entries(writer.index)
-                    let _ = map.remove(mut retained, blob.0)
-                    let _ = hbin_commit(
-                        dir,
-                        mut writer,
-                        take retained,
-                        map.new(),
-                        [],
-                        [],
-                        store.capacity,
-                    )
-                }
-            }
-        }
-    }
-    None
-}
-
-fn hbin_save_rows[T: codec](mut objects: Objects, mut refs: List[Blob], rows: List[T]) -> bool {
-    let codec: std.codec.Codec[List[T]] = std.codec.of()
+fn hbin_save_rows(
+    mut arena: Hbin,
+    mut objects: Objects,
+    mut refs: List[Blob],
+    rows: List[layout.Slot],
+    prior: List[Blob],
+) -> Result[u64, String] waits {
+    let codec: std.codec.Codec[List[layout.Slot]] = std.codec.of()
+    let mut carried = 0u64
     let mut first = 0u64
     while first < list.len(rows) {
         let end = order.min(first + 128, list.len(rows))
+        let part = list.slice(rows, first, end)
+        let at = first / 128
+        // Compare in place under the writer lock. This path can only keep the existing
+        // address. A consumer always checks its bytes against that address in hbin_get.
+        if at < list.len(prior) {
+            let page = prior[at]
+            if let Some(off) = hbin_address(arena.index, page) {
+                let old = hbin_read(mut arena.file, off, page.1)
+                if let Some(raw) = view old && result.unwrap_or(same_slots(raw, part), false) {
+                    list.push(mut refs, page)
+                    carried += 1
+                    first = end
+                    continue
+                }
+            }
+        }
         let mut raw: Bytes = []
-        if let Error(_) = std.codec.encode(codec, mut raw, list.slice(rows, first, end)) {
-            return false
-        }
+        std.codec.encode(codec, mut raw, part) ?=> |_| "cannot encode image slots"
         if list.len(raw) > HISTORY_OBJECT_BYTES {
-            return false
+            return Error("image slots too large")
         }
-        list.push(mut refs, add_object(mut objects, take raw))
+        let page = add_object(mut objects, take raw)
+        if at < list.len(prior) && prior[at] == page {
+            // Different bytes at the right address. Force the commit to append the repair.
+            if let Some(field) = hbin_probe(arena.index.table, page.0) {
+                list.set_word_le(mut arena.index.table, field + 40, int.U64_MAX)
+            }
+        }
+        list.push(mut refs, page)
         first = end
     }
-    true
+    Ok(carried)
 }
 
 fn hbin_read_rows[T: codec](
@@ -598,20 +518,30 @@ fn hbin_read_rows[T: codec](
     mut rows: List[T],
     mut timed: compile_stats.Sections,
 ) -> bool waits {
-    let codec: std.codec.Codec[List[T]] = std.codec.of()
+    let codec: std.codec.Codec[T] = std.codec.of()
+    if !list.is_empty(rows) || result.is_err(list.try_reserve(mut rows, list.len(refs) * 128)) {
+        return false
+    }
     for page in refs {
         let Some(take raw) = history_object(store, mut reader, page) else {
             return false
         }
         compile_stats.handled(mut timed, 1, list.len(raw))
-        let Ok(take part) = std.codec.decode(codec, raw) else {
+        let mut at = 0u64
+        let Ok(n) = std.codec.take_count(raw, mut at, std.codec.least(codec)) else {
             return false
         }
-        if list.is_empty(part) || list.len(part) > 128 {
+        if n == 0 || n > 128 {
             return false
         }
-        for take row in part {
+        for _ in 0u64 .. n {
+            let Ok(take row) = std.codec.take_with(raw, mut at, codec) else {
+                return false
+            }
             list.push(mut rows, take row)
+        }
+        if at != list.len(raw) {
+            return false
         }
     }
     true
