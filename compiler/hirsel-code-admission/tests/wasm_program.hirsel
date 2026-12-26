@@ -341,11 +341,8 @@ fn typed_program() -> Result[(), String] {
         || p.bodies[0].operands != 3 {
         return Error("typed frame")
     }
-    if !p.globals[0].literal
-        || p.globals[0].value != 9
-        || p.globals[1].literal
-        || !p.globals[1].mutable
-        || p.globals[1].value != 7 {
+    if p.module.globals[0] != WasmGlobal(ty: WasmI32, init: GlobalLiteral(value: 9))
+        || p.module.globals[1] != WasmGlobal(ty: WasmI64, init: GlobalMutable(value: 7)) {
         return Error("typed globals")
     }
     let Active(table: 0, offset: 1) = p.elements[0].mode else {
@@ -532,4 +529,138 @@ fn decoded_program() -> Result[(), String] {
     typed_program()?
     meter_program()?
     trap_sets()
+}
+
+@test
+fn wasm_typed_memory_exports_and_globals() -> Result[(), String] {
+    // 1. WasmMemoryDecl covers NoMemory, MemoryDefined, and MemoryImported without invalid states.
+    let no_mem_raw = engine_build([
+        (1u8, b"\x01\x60\x00\x00"),
+        (3, b"\x01\x00"),
+        (10, engine_code([b"\x00\x0b"])),
+    ])
+    let no_mem = match program_of(no_mem_raw) {
+        Ok(take p) => take p,
+        Error(_) => return Error("no-memory module refused"),
+    }
+    assert(no_mem.module.memory == NoMemory)
+    assert(wasm_memory_limits(no_mem.module.memory) == None)
+    assert(!wasm_has_memory(no_mem.module.memory))
+    assert(wasm_program_memory(no_mem) == None)
+
+    let def_mem_raw = engine_build([
+        (1u8, b"\x01\x60\x00\x00"),
+        (3, b"\x01\x00"),
+        (4, b"\x01\x70\x00\x02"),
+        (5, b"\x01\x01\x01\x04"),
+        (
+            6,
+            b"\x05\x7f\x00\x41\x09\x0b\x7f\x00\x41\x03\x41\x04\x6a\x0b\x7d\x00\x43\x00\x00\x80\x3f\x0b\x7c\x00\x44\x00\x00\x00\x00\x00\x00\xf0\x3f\x0b\x7e\x01\x42\x05\x0b",
+        ),
+        (7, b"\x04\x03tbl\x01\x00\x03mem\x02\x00\x04glob\x03\x01\x02fn\x00\x00"),
+        (
+            10,
+            engine_code([
+                // Uses global 0 (GlobalLiteral(9), <= 128 => k0), global 1 (GlobalConstExpr(7) => k1),
+                // and global 4 (GlobalMutable(5) => k1) as memory.fill lengths.
+                b"\x00\x41\x00\x41\x01\x23\x00\xfc\x0b\x00\x41\x00\x41\x02\x23\x01\xfc\x0b\x00\x41\x00\x41\x03\x23\x04\xa7\xfc\x0b\x00\x0b",
+            ]),
+        ),
+    ])
+    let def_mem = match program_of(def_mem_raw) {
+        Ok(take p) => take p,
+        Error(_) => return Error("defined-memory module refused"),
+    }
+    assert(def_mem.module.memory == MemoryDefined(limits: WasmMemoryLimits(initial: 1, maximum: 4)))
+    assert(wasm_has_memory(def_mem.module.memory))
+    assert(wasm_program_memory(def_mem) == Some(WasmMemoryLimits(initial: 1, maximum: 4)))
+
+    // 2. Typed WasmExportKind + binary search via pub wasm_export_get over sorted exports.
+    assert(wasm_export_get(def_mem.module, "fn") == Some((ExportFunction, 0)))
+    assert(wasm_export_get(def_mem.module, "glob") == Some((ExportGlobal, 1)))
+    assert(wasm_export_get(def_mem.module, "mem") == Some((ExportMemory, 0)))
+    assert(wasm_export_get(def_mem.module, "tbl") == Some((ExportTable, 0)))
+    assert(wasm_export_get(def_mem.module, "aaa") == None)
+    assert(wasm_export_get(def_mem.module, "hhh") == None)
+    assert(wasm_export_get(def_mem.module, "zzz") == None)
+
+    // Invalid raw export kind byte (4) is rejected.
+    let bad_export = engine_build([
+        (1u8, b"\x01\x60\x00\x00"),
+        (3, b"\x01\x00"),
+        (7, b"\x01\x01x\x04\x00"),
+        (10, engine_code([b"\x00\x0b"])),
+    ])
+    assert(result.is_err(program_of(bad_export)))
+
+    // 3. Typed WasmValType + WasmGlobalInit parsed once in WasmModule.globals.
+    assert(list.len(def_mem.module.globals) == 5)
+    assert(def_mem.module.globals[0] == WasmGlobal(ty: WasmI32, init: GlobalLiteral(value: 9)))
+    assert(def_mem.module.globals[1] == WasmGlobal(ty: WasmI32, init: GlobalConstExpr(value: 7)))
+    assert(
+        def_mem.module.globals[2]
+            == WasmGlobal(ty: WasmF32, init: GlobalConstExpr(value: 0x3f800000)),
+    )
+    assert(
+        def_mem.module.globals[3]
+            == WasmGlobal(ty: WasmF64, init: GlobalConstExpr(value: 0x3ff0000000000000)),
+    )
+    assert(def_mem.module.globals[4] == WasmGlobal(ty: WasmI64, init: GlobalMutable(value: 5)))
+    assert(!wasm_global_mutable(def_mem.module.globals[0]))
+    assert(!wasm_global_mutable(def_mem.module.globals[1]))
+    assert(wasm_global_mutable(def_mem.module.globals[4]))
+
+    // Verify GlobalLiteral folds into unchecked bulk fill (k == 0), while GlobalConstExpr
+    // and GlobalMutable stay checked (k == 1).
+    let mut fill_checks: List[u8] = list.new()
+    for o in def_mem.bodies[0].code {
+        if o.op == 267 {
+            list.push(mut fill_checks, o.k)
+        }
+    }
+    assert(fill_checks == [0u8, 1u8, 1u8])
+
+    // Invalid raw global value type (0x7b v128) is rejected.
+    let bad_global_ty = engine_build([(6u8, b"\x01\x7b\x00\x41\x00\x0b")])
+    assert(result.is_err(program_of(bad_global_ty)))
+
+    // 4. Single section-6 parse: wasm_machine and wasm_reset initialize/restore globals from m.globals.
+    let mut_raw = engine_build([
+        (1u8, b"\x01\x60\x00\x01\x7f"),
+        (3, b"\x01\x00"),
+        (6, b"\x01\x7f\x01\x41\x2a\x0b"),
+        (7, b"\x01\x04bump\x00\x00"),
+        (10, engine_code([b"\x00\x23\x00\x41\x01\x6a\x24\x00\x23\x00\x0b"])),
+    ])
+    let mut d = box_debit()
+    let mm = match wasm_module(mut_raw, mut d) {
+        Ok(take m) => take m,
+        Error(_) => return Error("mutable global module refused"),
+    }
+    let Some((ExportFunction, bump_fn)) = wasm_export_get(mm, "bump") else {
+        return Error("missing bump export")
+    }
+    let mut w = match wasm_machine(mut_raw, mm, 1048576, mut d) {
+        Ok(take w) => take w,
+        Error(_) => return Error("mutable global machine refused"),
+    }
+    wasm_set_fuel(mut w, 1000)
+    let WasmReturned(r1) = wasm_call(mut w, bump_fn, list.new()) else {
+        return Error("first bump failed")
+    }
+    assert(r1 == [43u64])
+    wasm_set_fuel(mut w, 1000)
+    let WasmReturned(r2) = wasm_call(mut w, bump_fn, list.new()) else {
+        return Error("second bump failed")
+    }
+    assert(r2 == [44u64])
+    let Ok(()) = wasm_reset(mut w, mut_raw, mm, mut d) else {
+        return Error("reset failed")
+    }
+    wasm_set_fuel(mut w, 1000)
+    let WasmReturned(r3) = wasm_call(mut w, bump_fn, list.new()) else {
+        return Error("post-reset bump failed")
+    }
+    assert(r3 == [43u64])
+    Ok(())
 }
