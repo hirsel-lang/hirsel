@@ -340,8 +340,6 @@ fn reply_head_error(
 
 const INPUT_START: u64 = 2048
 
-// Every field of the connection's block that belongs to one exchange. The rest holds for the
-// whole connection, so a new field must be set here unless it does too.
 fn begin_exchange(
     mut b: WireBody,
     frame: Framing,
@@ -356,26 +354,19 @@ fn begin_exchange(
 ) {
     let head_bytes = head_end - b.input_at
     b.input_at = head_end
-    if b.held == 0 {
-        list.clear(mut b.scratch)
-        b.scratch_at = 0
+    if let BodyStage(buf: mut buf, at: mut at) = b.scratch {
+        list.clear(mut buf)
+        at = 0
     }
     next_body(mut b.decoder, frame, head_bytes, head_count, body_max)
-    b.accepts_trailers = accepts_trailers
-    b.expect_continue = expect_continue
-    b.relay_end = relay_end
-    b.handler_deadline = handler_deadline
-    b.may_hold = may_hold
-    b.fault = None
-    b.committed = false
-    b.handed = false
-    b.route_claimed = false
-    b.abandoned_upload = false
-    b.output_failed = false
-    b.upload_disconnected = false
-    b.status = 0
-    b.response_bytes = 0
-    b.binding = Unattempted
+    b
+        .exchange = fresh_exchange(
+        accepts_trailers,
+        expect_continue,
+        relay_end,
+        handler_deadline,
+        may_hold,
+    )
 }
 
 // Apart from the loop, so the record's fields take no room on a waiting connection's stack.
@@ -389,7 +380,7 @@ cold fn open_wire(
     take control: ReadControl,
     turn: u64,
     take stop: Option[DrainSignal],
-    take exchange: Option[ExchangeNotice],
+    take notice: Option[ExchangeNotice],
 ) -> Box[WireBody] {
     box
         .new(WireBody(
@@ -397,34 +388,18 @@ cold fn open_wire(
         input_at: 0,
         reader: take r,
         writer: take w,
-        scratch: take scratch,
-        scratch_at: 0,
+        scratch: BodyStage(buf: take scratch, at: 0),
         decoder: decoder_for(Empty, 0, 0, cfg.body_max, cfg.head_max, cfg.fields_max),
-        accepts_trailers: false,
         clock: c,
         stop: take stop,
         body_idle_ms: cfg.body_ms,
-        relay_end: 0,
-        handler_deadline: 0,
         write_ms: cfg.write_ms,
         pipeline_max: cfg.pipeline_max,
-        expect_continue: false,
         read_control: take control,
         turn,
-        fault: None,
-        committed: false,
-        handed: false,
-        held: 0,
-        may_hold: false,
         active: false,
-        route_claimed: false,
-        abandoned_upload: false,
-        output_failed: false,
-        upload_disconnected: false,
-        status: 0,
-        response_bytes: 0,
-        binding: Unattempted,
-        exchange: take exchange,
+        notice: take notice,
+        exchange: fresh_exchange(false, false, 0, 0, false),
     ))
 }
 
@@ -499,9 +474,10 @@ cold fn rest[S: send, E: send](
         stop: take stop,
         read_control: take control,
         turn,
-        exchange: take exchange,
+        notice: take notice,
         ..,
     ) = box.unbox(take b)
+    let scratch_buf = take_scratch_buf(take scratch)
     let slot = control.slot
     let (take reader, take writer) = match net.join(take r, take w) {
         Ok(take socket) => match parked {
@@ -513,7 +489,7 @@ cold fn rest[S: send, E: send](
                         let _ = channel.try_send(tx, (slot, take held))
                     }
                     if warm_worker {
-                        stash_buffers(mut pool, take input, take scratch)
+                        stash_buffers(mut pool, take input, take scratch_buf)
                     }
                     completion.slot = RestedChild(slot)
                     return None
@@ -526,7 +502,7 @@ cold fn rest[S: send, E: send](
     }
     Some(open_wire(
         take input,
-        take scratch,
+        take scratch_buf,
         take reader,
         take writer,
         c,
@@ -534,7 +510,7 @@ cold fn rest[S: send, E: send](
         take control,
         turn,
         take stop,
-        take exchange,
+        take notice,
     ))
 }
 
@@ -546,7 +522,7 @@ cold fn refuse_batch(
     mut at: u64,
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> bool waits {
-    if b.held == 0 && h.end == list.len(b.input) {
+    if !scratch_has_held(b.scratch) && h.end == list.len(b.input) {
         if !can_hold_refusal(b.input, h) {
             reply_head_error(mut b, 503, first, mut claim_rx)
             return false
@@ -611,7 +587,7 @@ cold fn close_wire[S: send](
         ..,
     ) = box.unbox(take b)
     if warm_worker {
-        stash_buffers(mut pool, take input, take scratch)
+        stash_buffers(mut pool, take input, take_scratch_buf(take scratch))
     }
     let mut reader = take r
     let mut writer = take w
@@ -1023,8 +999,12 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             && !send_held(mut b) {
             break
         }
-        if need_scratch && list.capacity(b.scratch) < 8192 {
-            b.scratch = list.with_capacity(8192)
+        if need_scratch {
+            if let BodyStage(buf: mut buf, ..) = b.scratch {
+                if list.capacity(buf) < 8192 {
+                    buf = list.with_capacity(8192)
+                }
+            }
         }
         let accepts_trailers = !policy.upgrade_requested
             && !policy.connect
@@ -1138,13 +1118,13 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             active
                 .facts = RequestFacts(
                 route: active.facts.route,
-                status: b.status,
+                status: output_status(b.exchange.output),
                 request_bytes: b.decoder.decoded,
-                response_bytes: b.response_bytes,
-                binding: b.binding,
+                response_bytes: output_bytes(b.exchange.output),
+                binding: b.exchange.binding,
             )
         }
-        let trace_end = if b.upload_disconnected {
+        let trace_end = if b.exchange.upload_disconnected {
             PeerLost
         } else {
             ending
@@ -1162,7 +1142,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 writer: take writer,
                 scratch: take scratch,
                 input_at,
-                scratch_at,
                 ..,
             ) = box.unbox(take b)
             if let Some(head_state) = binding {
@@ -1189,7 +1168,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         run,
                         pre_head: deadline,
                     ) = take offered
-                    discard(take scratch)
+                    discard(take_scratch_buf(take scratch))
                     let exchange_notice = match take exchange_target {
                         Some(ExchangeTarget(notice: take notice, ..)) => Some(take notice),
                         None => None,
@@ -1219,9 +1198,13 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     )
                 },
                 ToStream(take offered) => {
-                    let buffered = (list.len(input) - input_at) + (list.len(scratch) - scratch_at)
+                    let stage_unread = match scratch {
+                        BodyStage(buf, at) => list.len(buf) - at,
+                        HeldReplies(..) => 0,
+                    }
+                    let buffered = (list.len(input) - input_at) + stage_unread
                     discard(take input)
-                    discard(take scratch)
+                    discard(take_scratch_buf(take scratch))
                     let transfer = stream.Transfer(
                         reader: take reader,
                         writer: take writer,
@@ -1255,15 +1238,16 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
             }
         }
-        if !reuse && !b.handed {
+        let handed = output_handed(b.exchange.output)
+        if !reuse && !handed {
             break
         }
         if let Some(reusable_exchange) = exchange_target {
-            if b.route_claimed {
+            if b.exchange.route_claimed {
                 let _ = channel.send(inbox, Finished(slot, turn, false))
             }
             // Both the response and the drained request have reached their HTTP boundary.
-            if !b.handed {
+            if !handed {
                 let _ = exchange_decided(reusable_exchange.notice, Reuse)
             }
             return
@@ -1273,17 +1257,19 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         if stop_deadline(signal) != None {
             break
         }
-        if b.route_claimed || option.is_some(signal) {
+        if b.exchange.route_claimed || option.is_some(signal) {
             if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
                 break
             }
         }
-        if b.scratch_at < list.len(b.scratch) {
+        if has_unread_stage(b.scratch) {
             let mut input = trade_input(mut b.input, list.new())
             list.drop_prefix(mut input, b.input_at)
             b.input_at = 0
             widen_input(mut input, cfg)
-            let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
+            if let BodyStage(buf, at) = b.scratch {
+                let _ = list.append(mut input, list.slice(buf, at, list.len(buf)))
+            }
             let _ = trade_input(mut b.input, take input)
         }
         just_woke = false

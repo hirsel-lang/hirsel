@@ -246,7 +246,7 @@ fn read_head(
             HeadNeeds => {},
         }
         // A partial head may now be complete, so its reply can join the batch.
-        if wire.held != 0 {
+        if scratch_has_held(wire.scratch) {
             if let Ok(more) = receive_arrived(mut wire.reader, mut b, c, cfg) {
                 if more != 0 {
                     now = host.mono_ns(c)
@@ -265,7 +265,7 @@ fn read_head(
             ) {
             return PeerClosed
         }
-        if wire.held != 0 && !send_held(mut wire) {
+        if scratch_has_held(wire.scratch) && !send_held(mut wire) {
             return PeerClosed
         }
         match receive_head(mut wire.reader, mut b, c, until, cfg) {
@@ -417,7 +417,7 @@ fn trailer_refusal(b: WireBody) -> Option[u16] noalloc {
         _ => false,
     }
     if terminal {
-        if let Some(e) = b.fault {
+        if let Some(e) = b.exchange.fault {
             if e.status == 400 || e.status == 431 {
                 return Some(e.status)
             }
@@ -440,7 +440,7 @@ const HELD_BYTES: u64 = 8192
 // Replies wait only while the connection has something to do without waiting itself. Every
 // wait, and every write that is not a held reply, comes after this.
 fn send_held(mut b: WireBody) -> bool waits {
-    if b.held == 0 {
+    if !scratch_has_held(b.scratch) {
         return true
     }
     let mut at = host.mono_ns(b.clock)
@@ -451,10 +451,17 @@ fn send_held(mut b: WireBody) -> bool waits {
 
 // Also says whether any byte was sent.
 fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) waits {
+    let mut buf = match replace(mut b.scratch, empty_stage()) {
+        HeldReplies(buf: take held) => take held,
+        BodyStage(buf: take stage, at) => {
+            b.scratch = BodyStage(buf: take stage, at)
+            return (true, false)
+        },
+    }
     let mut started = false
     let sent = write_succeeded(http_writer.write_fixed_at(
         mut b.writer,
-        b.scratch,
+        buf,
         b"",
         b.clock,
         mut at,
@@ -463,9 +470,8 @@ fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) wai
         None,
         mut started,
     ))
-    b.held = 0
-    list.clear(mut b.scratch)
-    b.scratch_at = 0
+    list.clear(mut buf)
+    b.scratch = BodyStage(buf: take buf, at: 0)
     (sent, started)
 }
 
@@ -485,19 +491,13 @@ fn plain_reply(r: Response) -> bool noalloc {
     }
 }
 
-// Only while no reply is held and no body byte in `scratch` is unread.
-fn open_held(mut b: WireBody, room: u64) {
-    b.scratch_at = 0
-    list.clear(mut b.scratch)
-    if list.capacity(b.scratch) < room {
-        b.scratch = list.with_capacity(room)
+fn take_stage_for_held(mut s: ScratchBuffer, room: u64) -> Bytes {
+    let mut buf = take_scratch_buf(replace(mut s, empty_stage()))
+    list.clear(mut buf)
+    if list.capacity(buf) < room {
+        buf = list.with_capacity(room)
     }
-}
-
-// Everything in `scratch` is now finished replies.
-fn note_held(mut b: WireBody) noalloc {
-    b.held = list.len(b.scratch)
-    b.scratch_at = b.held
+    take buf
 }
 
 const KEPT_REFUSAL_503: String =
@@ -561,16 +561,21 @@ fn hold_refusal(mut b: WireBody, h: http1.Head) -> bool waits {
     if !can_hold_refusal(b.input, h) {
         return false
     }
-    if b.held == 0 || !lay_refusal(mut b.scratch) {
-        if !send_held(mut b) {
-            return false
-        }
-        open_held(mut b, HELD_BYTES)
-        if !lay_refusal(mut b.scratch) {
-            return false
+    if let HeldReplies(buf: mut buf) = b.scratch {
+        if lay_refusal(mut buf) {
+            b.input_at = h.end
+            return true
         }
     }
-    note_held(mut b)
+    if !send_held(mut b) {
+        return false
+    }
+    let mut buf = take_stage_for_held(mut b.scratch, HELD_BYTES)
+    if !lay_refusal(mut buf) {
+        b.scratch = BodyStage(buf: take buf, at: 0)
+        return false
+    }
+    b.scratch = HeldReplies(buf: take buf)
     b.input_at = h.end
     true
 }
@@ -593,9 +598,9 @@ fn lay_reply(
     mut cache: http_writer.DateCache,
 ) -> Option[OutputResult] waits {
     if !plain_reply(r)
-        || option.is_some(b.exchange)
-        || b.fault != None
-        || b.scratch_at != list.len(b.scratch) {
+        || option.is_some(b.notice)
+        || b.exchange.fault != None
+        || has_unread_stage(b.scratch) {
         return None
     }
     let body = if !has_payload {
@@ -607,12 +612,13 @@ fn lay_reply(
             _ => return None,
         }
     }
-    let more = b.may_hold
+    let more = b.exchange.may_hold
         && !close
-        && !b.route_claimed
+        && !b.exchange.route_claimed
         && b.decoder.state == Finished
         && b.input_at < list.len(b.input)
-    let max = if more || b.held != 0 {
+    let held = scratch_held_len(b.scratch)
+    let max = if more || held != 0 {
         HELD_BYTES
     } else {
         LONE_REPLY_BYTES
@@ -623,7 +629,7 @@ fn lay_reply(
     }
     let need = head + list.len(body)
     let until = clock.deadline_after_ms(at, cfg.write_ms)
-    if need > HELD_BYTES - b.held {
+    if need > HELD_BYTES - held {
         at = host.mono_ns(b.clock)
         let flush_end = clock.deadline_after_ms(at, b.write_ms)
         let (sent, _) = send_held_until(mut b, mut at, flush_end)
@@ -631,43 +637,54 @@ fn lay_reply(
             return Some(FinalReply(false))
         }
     }
-    if b.held == 0 {
-        open_held(
-            mut b,
-            if more {
+    let prev_held = scratch_held_len(b.scratch)
+    let mut buf = match replace(mut b.scratch, empty_stage()) {
+        HeldReplies(buf: take existing) => take existing,
+        BodyStage(buf: take stage, ..) => {
+            let mut stage_buf = take stage
+            list.clear(mut stage_buf)
+            let room = if more {
                 HELD_BYTES
             } else {
                 LONE_REPLY_BYTES
-            },
-        )
+            }
+            if list.capacity(stage_buf) < room {
+                stage_buf = list.with_capacity(room)
+            }
+            take stage_buf
+        },
     }
-    if let Error(_) = response_head(mut b.scratch, r, version, close, b.clock, at, mut cache) {
-        list.truncate(mut b.scratch, b.held)
+    if let Error(_) = response_head(mut buf, r, version, close, b.clock, at, mut cache) {
+        list.truncate(mut buf, prev_held)
+        b.scratch = if prev_held == 0 {
+            BodyStage(buf: take buf, at: 0)
+        } else {
+            HeldReplies(buf: take buf)
+        }
         return None
     }
-    let _ = list.append(mut b.scratch, body)
-    note_held(mut b)
+    let _ = list.append(mut buf, body)
+    b.scratch = HeldReplies(buf: take buf)
     let sent = if more {
-        b.committed = true
+        b.exchange.output = Committed(status: r.status, written: list.len(body))
         true
     } else {
         let (done, started) = send_held_until(mut b, mut at, until)
-        b.committed = started
+        if done {
+            b.exchange.output = Committed(status: r.status, written: list.len(body))
+        } else if started {
+            b.exchange.output = Failed(status: r.status, written: 0)
+        }
         done
     }
-    if b.committed {
-        b.status = r.status
-    }
-    if sent {
-        b.response_bytes = list.len(body)
-    } else if host.mono_ns(b.clock) >= until {
+    if !sent && host.mono_ns(b.clock) >= until {
         return Some(EndedReply(false, TimedOut))
     }
     Some(FinalReply(sent))
 }
 
 fn reject(mut b: WireBody, status: u16) -> Step waits {
-    if b.committed || b.output_failed {
+    if !output_pending(b.exchange.output) {
         return CloseConnection(PeerLost)
     }
     let mut one: Option[Receiver[ClaimReply]] = None
@@ -685,7 +702,7 @@ fn reject(mut b: WireBody, status: u16) -> Step waits {
         b.stop,
     ) {
         Ok(()) => {
-            b.status = status
+            b.exchange.output = Committed(status, written: 0)
             RepliedAndClose(
                 if status == 408 || status == 503 {
                     TimedOut
@@ -717,7 +734,7 @@ fn send_response(
     let checks = take_checks(mut r)
     let mut out: Bytes = list.with_capacity(head_bytes(r, cfg.out_cap))
     let header = if option.is_some(response_plan(r))
-        && (version != 1 || suppress || !b.accepts_trailers) {
+        && (version != 1 || suppress || !b.exchange.accepts_trailers) {
         Error(InvalidStream)
     } else {
         response_head(mut out, r, version, close, b.clock, host.mono_ns(b.clock), mut cache)
@@ -726,7 +743,6 @@ fn send_response(
         if let HeadTooLarge(n) = e {
             return OutputRefused(OutputBytes(n))
         }
-        b.committed = true
         let sent = write_succeeded(http_writer.reply_error_until(
             mut b.writer,
             500,
@@ -734,8 +750,10 @@ fn send_response(
             clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms),
             b.stop,
         ))
-        if sent {
-            b.status = 500
+        b.exchange.output = if sent {
+            Committed(status: 500, written: 0)
+        } else {
+            Failed(status: 0, written: 0)
         }
         return ClosingReply(sent)
     }
@@ -743,7 +761,6 @@ fn send_response(
     let until = clock.deadline_after_ms(at, cfg.write_ms)
     if stream_watch.revoked(checks.auth_guard, b.clock)
         || stream.auth_lapsed(b.clock, checks.auth_end) {
-        b.committed = true
         let sent = write_succeeded(http_writer.reply_error_until(
             mut b.writer,
             401,
@@ -751,8 +768,10 @@ fn send_response(
             until,
             b.stop,
         ))
-        if sent {
-            b.status = 401
+        b.exchange.output = if sent {
+            Committed(status: 401, written: 0)
+        } else {
+            Failed(status: 0, written: 0)
         }
         return EndedReply(sent, AuthExpired)
     }
@@ -760,6 +779,7 @@ fn send_response(
     if let Some(release) = checks.release {
         if !read_fence(release.round, release.fence, release.version) {
             let end = clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms)
+            let mut started = false
             let sent = write_succeeded(http_writer.reply_reset_until(
                 mut b.writer,
                 suppress,
@@ -767,20 +787,24 @@ fn send_response(
                 b.clock,
                 end,
                 b.stop,
-                mut b.committed,
+                mut started,
             ))
-            if b.committed {
-                b.status = 503
+            let body_bytes = if sent && !suppress {
+                19u64
+            } else {
+                0u64
             }
-            if sent && !suppress {
-                b.response_bytes = 19
+            if sent {
+                b.exchange.output = Committed(status: 503, written: body_bytes)
+            } else if started {
+                b.exchange.output = Failed(status: 503, written: 0)
             }
             return ClosingReply(sent)
         }
     }
     // HTTP-19: the front learns of the declaration before the head it covers.
     if r.secret_free {
-        if let Some(notice) = view b.exchange {
+        if let Some(notice) = view b.notice {
             let _ = exchange_decided(notice, SecretFreeReply)
         }
     }
@@ -792,20 +816,21 @@ fn send_response(
     let length = response_length(r)
     let chunked = version == 1 && length == None
     if version == 1 && !close && hand_over_reply(b, mut out, r, checks, has_payload) {
-        b.committed = true
-        b.handed = true
-        b.status = r.status
-        if has_payload {
-            b.response_bytes = option.unwrap_or(length, 0)
+        let body_bytes = if has_payload {
+            option.unwrap_or(length, 0)
+        } else {
+            0
         }
+        b.exchange.output = HandedOff(status: r.status, written: body_bytes)
         return FinalReply(true)
     }
-    if option.is_some(b.exchange)
+    if option.is_some(b.notice)
         || option.is_some(checks.auth_guard)
         || option.is_some(checks.auth_end)
         || option.is_some(checks.release) {
         at = host.mono_ns(b.clock)
     }
+    let mut started = false
     let sent = if !has_payload {
         write_succeeded(http_writer.write_fixed_at(
             mut b.writer,
@@ -816,7 +841,7 @@ fn send_response(
             write_end,
             b.stop,
             checks.auth_guard,
-            mut b.committed,
+            mut started,
         ))
     } else {
         match r.body {
@@ -831,7 +856,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
-                mut b.committed,
+                mut started,
             )),
             SharedBody(
                 data,
@@ -844,7 +869,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
-                mut b.committed,
+                mut started,
             )),
             JsonBody(
                 binary,
@@ -862,7 +887,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
-                mut b.committed,
+                mut started,
             ),
             FileBody(
                 span,
@@ -874,10 +899,18 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
-                mut b.committed,
+                mut started,
             )),
             WorkerBody(..) => if let Some(active) = pipe {
-                write_worker_body(active, mut b, mut out, chunked, write_end, checks.auth_guard)
+                write_worker_body(
+                    active,
+                    mut b,
+                    mut out,
+                    r.status,
+                    chunked,
+                    write_end,
+                    checks.auth_guard,
+                )
             } else {
                 false
             },
@@ -893,7 +926,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
-                mut b.committed,
+                mut started,
             ),
             RelayBody(..) | TrailerBody(..) => false,
         }
@@ -906,12 +939,34 @@ fn send_response(
             },
         }
     }
-    if b.committed {
-        b.status = r.status
-    }
-    if sent && has_payload {
-        if let Some(n) = length {
-            b.response_bytes = n
+    if sent {
+        match b.exchange.output {
+            Committed(written, ..) => {
+                let body_bytes = if has_payload {
+                    option.unwrap_or(length, written)
+                } else {
+                    0
+                }
+                b.exchange.output = Committed(status: r.status, written: body_bytes)
+            },
+            _ => {
+                let body_bytes = if has_payload {
+                    option.unwrap_or(length, 0)
+                } else {
+                    0
+                }
+                b.exchange.output = Committed(status: r.status, written: body_bytes)
+            },
+        }
+    } else {
+        match b.exchange.output {
+            Committed(status, written) => {
+                b.exchange.output = Failed(status, written)
+            },
+            Pending if started => {
+                b.exchange.output = Failed(status: r.status, written: 0)
+            },
+            _ => {},
         }
     }
     if !sent {
@@ -936,12 +991,12 @@ fn hand_over_reply(
     checks: WriteChecks,
     has_payload: bool,
 ) -> bool waits {
-    let Some(notice) = view b.exchange else {
+    let Some(notice) = view b.notice else {
         return false
     }
     if notice.whole_max == 0
         || b.decoder.state != Finished
-        || b.fault != None
+        || b.exchange.fault != None
         || option.is_some(checks.auth_guard)
         || option.is_some(checks.auth_end)
         || stop_deadline(b.stop) != None {
@@ -1028,10 +1083,9 @@ fn send_relayed(
     let end = stream.release_deadline(
         b.clock,
         checks.auth_end,
-        clamp_deadline(b.stop, order.min(b.relay_end, limit)),
+        clamp_deadline(b.stop, order.min(b.exchange.relay_end, limit)),
     )
     if host.mono_ns(b.clock) >= end {
-        b.committed = true
         let sent = write_succeeded(http_writer.reply_error_until(
             mut b.writer,
             503,
@@ -1039,8 +1093,10 @@ fn send_relayed(
             clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms),
             b.stop,
         ))
-        if sent {
-            b.status = 503
+        b.exchange.output = if sent {
+            Committed(status: 503, written: 0)
+        } else {
+            Failed(status: 0, written: 0)
         }
         return EndedReply(sent, TimedOut)
     }
@@ -1050,6 +1106,7 @@ fn send_relayed(
     } else {
         http1.Span(start: 0, end: 0)
     }
+    let mut started = false
     if let Error(
         e,
     ) = http_writer.write_guarded_progress(
@@ -1060,15 +1117,14 @@ fn send_relayed(
         order.min(write_end, end),
         b.stop,
         checks.auth_guard,
-        mut b.committed,
+        mut started,
     ) {
-        if b.committed {
-            b.status = r.status
+        if started {
+            b.exchange.output = Failed(status: r.status, written: 0)
         }
         return EndedReply(false, relay_cause(b, checks, e))
     }
-    b.status = r.status
-    b.response_bytes = first.end - first.start
+    b.exchange.output = Committed(status: r.status, written: first.end - first.start)
     let chunked = payload && version == 1 && length == None
     let mut prefix: Bytes = if chunked {
         list.with_capacity(http_writer.CHUNK_PREFIX_BYTES)
@@ -1080,16 +1136,28 @@ fn send_relayed(
             match http_client.relay_next(mut upstream, idle_ms, end) {
                 Ok(Some(piece)) => Some(piece),
                 Ok(None) => break,
-                Error(Deadline) => return EndedReply(false, relay_cause(b, checks, TimedOut)),
-                Error(_) => return EndedReply(false, relay_cause(b, checks, Reset)),
+                Error(Deadline) => {
+                    fail_committed(mut b.exchange.output)
+                    return EndedReply(false, relay_cause(b, checks, TimedOut))
+                },
+                Error(_) => {
+                    fail_committed(mut b.exchange.output)
+                    return EndedReply(false, relay_cause(b, checks, Reset))
+                },
             }
         } else {
             list.clear(mut out)
             match http_client.relay_read(mut upstream, mut out, idle_ms, end) {
                 Ok(0) => break,
                 Ok(_) => None,
-                Error(Deadline) => return EndedReply(false, relay_cause(b, checks, TimedOut)),
-                Error(_) => return EndedReply(false, relay_cause(b, checks, Reset)),
+                Error(Deadline) => {
+                    fail_committed(mut b.exchange.output)
+                    return EndedReply(false, relay_cause(b, checks, TimedOut))
+                },
+                Error(_) => {
+                    fail_committed(mut b.exchange.output)
+                    return EndedReply(false, relay_cause(b, checks, Reset))
+                },
             }
         }
         let block = match span {
@@ -1109,9 +1177,12 @@ fn send_relayed(
             checks.auth_guard,
             Some(cfg.write_ms),
         ) {
+            fail_committed(mut b.exchange.output)
             return EndedReply(false, relay_cause(b, checks, e))
         }
-        b.response_bytes += list.len(block)
+        if let Committed(written: mut written, ..) = b.exchange.output {
+            written += list.len(block)
+        }
     }
     let last = order.min(end, clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms))
     if !http_writer.end_blocks(mut b.writer, chunked, b.clock, last, b.stop, checks.auth_guard) {
@@ -1120,6 +1191,7 @@ fn send_relayed(
         } else {
             Reset
         }
+        fail_committed(mut b.exchange.output)
         return EndedReply(false, relay_cause(b, checks, failed))
     }
     if let Some(take give_back) = take recycle {
@@ -1707,10 +1779,12 @@ fn write_worker_body(
     pipe: WriterPipe,
     mut b: WireBody,
     mut out: Bytes,
+    status: u16,
     chunked: bool,
     deadline: u64,
     check: Option[stream_watch.Guard],
 ) -> bool waits {
+    let mut started = false
     if let Error(
         _,
     ) = http_writer.write_guarded_progress(
@@ -1721,12 +1795,17 @@ fn write_worker_body(
         deadline,
         b.stop,
         check,
-        mut b.committed,
+        mut started,
     ) {
+        if started {
+            b.exchange.output = Failed(status, written: 0)
+        }
         return false
     }
+    b.exchange.output = Committed(status, written: 0)
     list.clear(mut out)
     if let Error(_) = channel.send(pipe.answers, RenderBuffer(replace(mut out, list.new()))) {
+        fail_committed(mut b.exchange.output)
         return false
     }
     let mut prefix: Bytes = if chunked {
@@ -1750,20 +1829,24 @@ fn write_worker_body(
                         check,
                     ))
                     if ok {
-                        b.response_bytes += list.len(block)
+                        if let Committed(written: mut written, ..) = b.exchange.output {
+                            written += list.len(block)
+                        }
                     }
                 }
                 if let Error(_) = channel.send(pipe.answers, Accepted(ok)) {
+                    fail_committed(mut b.exchange.output)
                     return false
                 }
             },
             Written(take buffer, completed, take terminals) => {
                 out = take buffer
                 if !ok || !completed {
+                    fail_committed(mut b.exchange.output)
                     return false
                 }
-                if list.len(terminals) != 0 {
-                    return write_succeeded(http_writer.write_trailer_block(
+                let finished = if list.len(terminals) != 0 {
+                    write_succeeded(http_writer.write_trailer_block(
                         mut b.writer,
                         terminals,
                         b.clock,
@@ -1771,19 +1854,21 @@ fn write_worker_body(
                         b.stop,
                         check,
                     ))
+                } else {
+                    http_writer.end_blocks(mut b.writer, chunked, b.clock, deadline, b.stop, check)
                 }
-                return http_writer.end_blocks(
-                    mut b.writer,
-                    chunked,
-                    b.clock,
-                    deadline,
-                    b.stop,
-                    check,
-                )
+                if !finished {
+                    fail_committed(mut b.exchange.output)
+                }
+                return finished
             },
-            _ => return false,
+            _ => {
+                fail_committed(mut b.exchange.output)
+                return false
+            },
         }
     }
+    fail_committed(mut b.exchange.output)
     false
 }
 
@@ -1895,8 +1980,8 @@ fn answer_direct[S: send, E: send](
                         peer,
                         attributed_ip,
                         inline_body: buffered_body(b.input, held.head.end, meta, frame, cfg),
-                        deadline: b.handler_deadline,
-                        relay_end: b.relay_end,
+                        deadline: b.exchange.handler_deadline,
+                        relay_end: b.exchange.relay_end,
                         stop: share_signal(b.stop),
                         state_max: cfg.state_max,
                         out_cap: cfg.out_cap,
@@ -1917,7 +2002,8 @@ fn answer_direct[S: send, E: send](
         Error(c) => WorkerAdmission(c),
     }
     note = Some(Selected(arc.share(entry.name), Some(max), take why))
-    let status: u16 = if host.mono_ns(b.clock) >= clamp_deadline(b.stop, b.handler_deadline) {
+    let status: u16 = if host.mono_ns(b.clock)
+        >= clamp_deadline(b.stop, b.exchange.handler_deadline) {
         503
     } else {
         500
@@ -2219,7 +2305,7 @@ fn handle[S: send, E: send, P: shareable + send](
         ) {
             Granted => {
                 b.active = true
-                b.route_claimed = counted
+                b.exchange.route_claimed = counted
             },
             RouteFull => {
                 b.active = true
@@ -2344,13 +2430,13 @@ fn handle[S: send, E: send, P: shareable + send](
         meta,
         frame,
         body_max: effective,
-        relay_end: b.relay_end,
+        relay_end: b.exchange.relay_end,
         normalized: take normalized,
         routes: arc.share(routes),
         index,
         peer,
         attributed_ip,
-        deadline: b.handler_deadline,
+        deadline: b.exchange.handler_deadline,
     ))
     let worker_head = option.unwrap(replace(mut pool.head, None))
     let worker_state = option.unwrap(replace(mut state, None))
@@ -2359,7 +2445,7 @@ fn handle[S: send, E: send, P: shareable + send](
         job: take job,
         state: take worker_state,
         allowance: bytes_left,
-        holding: b.held != 0,
+        holding: scratch_has_held(b.scratch),
     )
     let mut reuse: Option[(Sender[HandlerWork[S, E]], Receiver[ChildDone[S, E]])] = None
     let started = if let Some(n) = entry.route.steps {
@@ -2413,7 +2499,7 @@ fn handle[S: send, E: send, P: shareable + send](
         let next = if option.is_some(rendered) {
             channel.receive_until(commands, Never)
         } else {
-            let end = clamp_deadline(b.stop, b.handler_deadline)
+            let end = clamp_deadline(b.stop, b.exchange.handler_deadline)
             channel.receive_until(commands, At(b.clock, end))
         }
         if let Ok(HandlerDone) = next {
@@ -2426,18 +2512,18 @@ fn handle[S: send, E: send, P: shareable + send](
                 break
             }
         }
-        if b.held != 0 && !send_held(mut b) {
-            b.output_failed = true
+        if scratch_has_held(b.scratch) && !send_held(mut b) {
+            b.exchange.output = Failed(status: 0, written: 0)
             task.cancel(mut child)
             break
         }
         let command = match take next {
             Ok(take command) => take command,
             Error(Empty) => {
-                let end = clamp_deadline(b.stop, b.handler_deadline)
+                let end = clamp_deadline(b.stop, b.exchange.handler_deadline)
                 timed_out = true
                 timed_out_at = host.mono_ns(b.clock)
-                timed_out_by_handler = end == b.handler_deadline
+                timed_out_by_handler = end == b.exchange.handler_deadline
                 task.cancel(mut child)
                 break
             },
@@ -2465,7 +2551,7 @@ fn handle[S: send, E: send, P: shareable + send](
                 }
                 let loan_clock = b.clock
                 let loan_stop = share_signal(b.stop)
-                let loan_deadline = b.handler_deadline
+                let loan_deadline = b.exchange.handler_deadline
                 let mut source = take loan
                 source.body = Some(take b)
                 // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
@@ -2482,7 +2568,9 @@ fn handle[S: send, E: send, P: shareable + send](
                     },
                     Error(_) => result.unwrap(channel.receive(restored)),
                 }
-                b.abandoned_upload = b.abandoned_upload || b.decoder.state != Finished
+                b
+                    .exchange
+                    .abandoned_upload = b.exchange.abandoned_upload || b.decoder.state != Finished
                 if timed_out {
                     break
                 }
@@ -2496,7 +2584,7 @@ fn handle[S: send, E: send, P: shareable + send](
             Read(take buffer) => {
                 let mut data = take buffer
                 let count = pull_body(mut b, mut data)
-                let terminals: Option[TrailerRead] = match (count, b.fault) {
+                let terminals: Option[TrailerRead] = match (count, b.exchange.fault) {
                     (Ok(0), _) => Some(complete_trailers(mut b.decoder)),
                     (Error(_), Some(e)) => {
                         discard_trailers(mut b.decoder)
@@ -2515,11 +2603,11 @@ fn handle[S: send, E: send, P: shareable + send](
                     break
                 }
                 // The 413 goes out once the handler returns.
-                if let Some(BodyError(status: 413u16, ..)) = b.fault {
+                if let Some(BodyError(status: 413u16, ..)) = b.exchange.fault {
                     let _ = channel.send(answers, Skip)
                     break
                 }
-                b.binding = binding
+                b.exchange.binding = binding
                 let mut reply = take boxed
                 permit = take_read_permit(mut reply)
                 let pipe = WriterPipe(commands: view commands, answers: view answers)
@@ -2565,7 +2653,7 @@ fn handle[S: send, E: send, P: shareable + send](
         if let Ok(
             ChildDone(head: take returned_head, job: take done, state: take back, ..),
         ) = take joined {
-            b.binding = done.binding
+            b.exchange.binding = done.binding
             state = Some(take back)
             pool.head = Some(take returned_head)
         }
@@ -2582,7 +2670,7 @@ fn handle[S: send, E: send, P: shareable + send](
         if timed_out_by_handler {
             let reason: http_diagnostics.HandlerBudget = HandlerTime(int.saturating_add(
                 cfg.handler_ms,
-                int.saturating_sub(timed_out_at, b.handler_deadline) / 1000000,
+                int.saturating_sub(timed_out_at, b.exchange.handler_deadline) / 1000000,
             ))
             note = Some(Selected(arc.share(entry.name), entry.route.steps, Refused(reason)))
             return (BudgetRefused(reason), take b)
@@ -2593,7 +2681,7 @@ fn handle[S: send, E: send, P: shareable + send](
         Ok(
             ChildDone(head: take returned_head, job: take returned_job, state: take back, answer),
         ) => {
-            b.binding = returned_job.binding
+            b.exchange.binding = returned_job.binding
             state = Some(take back)
             pool.head = Some(take returned_head)
             (take returned_job, answer)
@@ -2601,13 +2689,13 @@ fn handle[S: send, E: send, P: shareable + send](
         Error(Cancelled(_)) => return (CloseConnection(PeerLost), take b),
         Error(Failed(take causes)) => {
             note = Some(Selected(arc.share(entry.name), entry.route.steps, Trapped(take causes)))
-            if b.output_failed {
+            if output_failed(b.exchange.output) {
                 return (CloseConnection(PeerLost), take b)
             }
             if let Some(status) = trailer_refusal(b) {
                 return (reject(mut b, status), take b)
             }
-            if let Some(e) = b.fault {
+            if let Some(e) = b.exchange.fault {
                 if e.status == 413 {
                     let reason = body_refusal(b, entry.admission.chunk_work.credit)
                     note = Some(Selected(arc.share(entry.name), entry.route.steps, Refused(reason)))
@@ -2617,7 +2705,7 @@ fn handle[S: send, E: send, P: shareable + send](
                     return (reject(mut b, e.status), take b)
                 }
             }
-            if host.mono_ns(b.clock) >= clamp_deadline(b.stop, b.handler_deadline) {
+            if host.mono_ns(b.clock) >= clamp_deadline(b.stop, b.exchange.handler_deadline) {
                 return (reject(mut b, 503), take b)
             }
             return (reject(mut b, 500), take b)
@@ -2633,7 +2721,7 @@ fn handle[S: send, E: send, P: shareable + send](
         }
         read_done(take active_permit)
     }
-    if b.output_failed {
+    if option.is_none(rendered) && output_failed(b.exchange.output) {
         return (CloseConnection(PeerLost), take b)
     }
     if option.is_none(rendered) {
@@ -2641,14 +2729,14 @@ fn handle[S: send, E: send, P: shareable + send](
             return (reject(mut b, status), take b)
         }
     }
-    if let Some(BodyError(status: 413u16, ..)) = b.fault {
+    if let Some(BodyError(status: 413u16, ..)) = b.exchange.fault {
         let reason = body_refusal(b, entry.admission.chunk_work.credit)
         note = Some(Selected(arc.share(entry.name), entry.route.steps, Refused(reason)))
         return (BudgetRefused(reason), take b)
     }
     pass_buffered(mut b, head_end, meta, frame, cfg)
     let mut job = take done
-    if b.held != 0 {
+    if scratch_has_held(b.scratch) {
         let moves = match answer {
             Ok(Switch) | Ok(StreamReply(..)) => true,
             _ => false,
@@ -2675,19 +2763,20 @@ fn handle[S: send, E: send, P: shareable + send](
         } else {
             fail("missing reply")
         },
-        Ok(Switch) => if let Some(e) = b.fault {
+        Ok(Switch) => if let Some(e) = b.exchange.fault {
             Ok(reject(mut b, e.status))
         } else {
-            b.status = if meta.connect {
+            let status: u16 = if meta.connect {
                 200
             } else {
                 101
             }
+            b.exchange.output = Committed(status, written: 0)
             let offer = option.unwrap(replace(mut job.switch, None))
             moved = Some(SocketMove(route: route_lease(entry), offer: ToUpgrade(take offer)))
             Ok(MoveSocket)
         },
-        Ok(StreamReply(at, max)) => if let Some(e) = b.fault {
+        Ok(StreamReply(at, max)) => if let Some(e) = b.exchange.fault {
             Ok(reject(mut b, e.status))
         } else if let Some(Ok(Stream(take spec))) = replace(mut job.reply, None) {
             let status = stream.status(spec)
@@ -2699,8 +2788,8 @@ fn handle[S: send, E: send, P: shareable + send](
                 version,
                 suppress,
                 at,
-                b.handler_deadline,
-                b.decoder.state == Finished || b.abandoned_upload,
+                b.exchange.handler_deadline,
+                b.decoder.state == Finished || b.exchange.abandoned_upload,
                 mut cache,
             ) {
                 Ok(take offer) => {
@@ -2709,7 +2798,7 @@ fn handle[S: send, E: send, P: shareable + send](
                         if required > max {
                             BudgetRefused(StreamBytes(max, required))
                         } else {
-                            b.status = status
+                            b.exchange.output = Committed(status, written: 0)
                             moved = Some(SocketMove(
                                 route: route_lease(entry),
                                 offer: ToStream(take offer),
@@ -2759,15 +2848,15 @@ fn handle[S: send, E: send, P: shareable + send](
 
 // The step of a request whose time is up at `now`, whatever its handler made.
 fn expired_step(mut b: WireBody, now: u64, cfg: Config) -> Option[Step] waits {
-    if now < clamp_deadline(b.stop, b.handler_deadline) {
+    if now < clamp_deadline(b.stop, b.exchange.handler_deadline) {
         return None
     }
-    if now < b.handler_deadline {
+    if now < b.exchange.handler_deadline {
         return Some(reject(mut b, 503))
     }
     Some(BudgetRefused(HandlerTime(int.saturating_add(
         cfg.handler_ms,
-        (now - b.handler_deadline) / 1000000,
+        (now - b.exchange.handler_deadline) / 1000000,
     ))))
 }
 
@@ -2819,7 +2908,7 @@ fn handle_reply[S: send, E: send](
     pipe: Option[WriterPipe],
 ) -> Step waits {
     let returned = host.mono_ns(b.clock)
-    if let Some(e) = b.fault {
+    if let Some(e) = b.exchange.fault {
         if e.status == 408 || e.status == 503 {
             return reject(mut b, e.status)
         }
@@ -2827,11 +2916,11 @@ fn handle_reply[S: send, E: send](
     if let Some(take late) = expired_step(mut b, returned, cfg) {
         return take late
     }
-    let close = b.abandoned_upload
+    let close = b.exchange.abandoned_upload
         || request_close
         || stop_deadline(b.stop) != None
         || reply.close
-        || b.fault != None
+        || b.exchange.fault != None
         || undrainable(b, cfg.drain_max)
         || close_delimited(reply, version, suppress)
     let has_payload = !suppress && http_writer.has_body(reply.status)
@@ -2868,7 +2957,7 @@ fn handle_reply[S: send, E: send](
             Keep(
                 at,
                 order.min(
-                    b.handler_deadline,
+                    b.exchange.handler_deadline,
                     clock.deadline_after_ms(returned, order.min(cfg.body_ms, cfg.drain_ms)),
                 ),
             )

@@ -2226,3 +2226,191 @@ fn mixed_clients(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 fn http_mixed_connection_progress(tasks: Tasks) waits {
     network.simulated_whole(tasks, mixed_clients)
 }
+
+fn wire_body_interleave_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut b: std.http.Responder,
+    _state: EchoState,
+) -> Result[std.http.Outcome, std.http.ResponseError] waits {
+    let raw_path = std.http.path(req)
+    if raw_path == b"/echo" {
+        let mut out: Bytes = list.with_capacity(256)
+        if let Some(inline) = std.http.inline_body(req) {
+            let _ = list.append(mut out, inline)
+        } else {
+            loop {
+                match std.http.read(mut b, mut out) {
+                    Ok(0) => break,
+                    Ok(_) => {},
+                    Error(_) => break,
+                }
+            }
+        }
+        return Ok(Reply(std.http.response(200, take out, false)?))
+    }
+    let body = std.http.copy_bytes(raw_path)
+    Ok(Reply(std.http.response(200, take body, false)?))
+}
+
+fn pipelined_held_replies_and_body_stage_interleaving(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> bool waits {
+    let mut cfg = test_config()
+    cfg.body_inline = 8
+    cfg.body_max = 16384
+    cfg.pipeline_max = 8192
+    cfg.head_max = 8192
+    cfg.idle_ms = 500
+    cfg.handler_ms = 200
+    cfg.body_ms = 200
+    let mut routes: std.router.Builder[EchoState] = std.router.builder()
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/{tail...}",
+        std.router.raw(wire_body_interleave_route),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/echo",
+        std.router.raw(wire_body_interleave_route),
+    ))
+    let (
+        take server,
+        addr,
+    ) = listen_with_routes(
+        n,
+        c,
+        tasks,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        524288,
+        None,
+    )
+    let end = after_ms(host.mono_ns(c), 400)
+    let (r, w) = net.split(result.unwrap(host.connect(n, addr, At(c, end))))
+    let mut input = take r
+    let mut output = take w
+    let mut buf: Bytes = list.with_capacity(8192)
+    assert(client_send(mut output, b"GET /prime HTTP/1.1\r\nHost: a\r\n\r\n", At(c, end)))
+    let (s0, b0) = read_response_body(mut input, mut buf, c, end)
+    assert(s0 == 200 && b0 == b"/prime")
+    let burst1 =
+        b"GET /h1 HTTP/1.1\r\nHost: a\r\n\r\nGET /h2 HTTP/1.1\r\nHost: a\r\n\r\nPOST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert(client_send(mut output, burst1, At(c, end)))
+    let (s1, b1) = read_response_body(mut input, mut buf, c, end)
+    let (s2, b2) = read_response_body(mut input, mut buf, c, end)
+    assert(s1 == 200 && b1 == b"/h1" && s2 == 200 && b2 == b"/h2")
+    let burst2 =
+        b"10\r\n0123456789abcdef\r\n0\r\n\r\nGET /h3 HTTP/1.1\r\nHost: a\r\n\r\nGET /h4 HTTP/1.1\r\nHost: a\r\n\r\nPOST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert(client_send(mut output, burst2, At(c, end)))
+    let (s3, b3) = read_response_body(mut input, mut buf, c, end)
+    let (s4, b4) = read_response_body(mut input, mut buf, c, end)
+    let (s5, b5) = read_response_body(mut input, mut buf, c, end)
+    assert(
+        s3 == 200
+            && b3 == b"0123456789abcdef"
+            && s4 == 200
+            && b4 == b"/h3"
+            && s5 == 200
+            && b5 == b"/h4",
+    )
+    let burst3 =
+        b"8\r\nhello-12\r\n8\r\nworld-34\r\n0\r\n\r\nGET /h5 HTTP/1.1\r\nHost: a\r\n\r\nGET /h6 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    assert(client_send(mut output, burst3, At(c, end)))
+    let (s6, b6) = read_response_body(mut input, mut buf, c, end)
+    let (s7, b7) = read_response_body(mut input, mut buf, c, end)
+    let (s8, b8) = read_response_body(mut input, mut buf, c, end)
+    assert(
+        s6 == 200
+            && b6 == b"hello-12world-34"
+            && s7 == 200
+            && b7 == b"/h5"
+            && s8 == 200
+            && b8 == b"/h6",
+    )
+    assert(list.is_empty(buf) && client_end(mut input, mut buf, At(c, end)) && list.is_empty(buf))
+    let _ = std.task.cancel_join(take server)
+    true
+}
+
+@test
+fn http_pipelined_held_replies_and_body_stage_interleaving(tasks: Tasks) waits {
+    network.simulated_whole(tasks, pipelined_held_replies_and_body_stage_interleaving)
+}
+
+fn warm_worker_stashes_and_reuses_scratch_buffers(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = test_config()
+    cfg.sockets_max = 1
+    cfg.http_max = 1
+    cfg.conns_max = 1
+    cfg.ip_sockets_max = 1
+    cfg.idle_ms = 500
+    cfg.handler_ms = 200
+    let mut routes: std.router.Builder[EchoState] = std.router.builder()
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/{tail...}",
+        std.router.raw(wire_body_interleave_route),
+    ))
+    let (
+        take server,
+        addr,
+    ) = listen_with_routes(
+        n,
+        c,
+        tasks,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        1048576,
+        None,
+    )
+    let end = after_ms(host.mono_ns(c), 1000)
+    let mut buf: Bytes = list.with_capacity(4096)
+    for round in 0u64 .. 10 {
+        let (r, w) = net.split(result.unwrap(host.connect(n, addr, At(c, end))))
+        let mut input = take r
+        let mut output = take w
+        list.clear(mut buf)
+        if round == 4 {
+            assert(client_send(mut output, b"GET /p0 HTTP/1.1\r\nHost: a\r\n\r\n", At(c, end)))
+            let (s0, b0) = read_response_body(mut input, mut buf, c, end)
+            assert(s0 == 200 && b0 == b"/p0")
+            assert(client_send(
+                mut output,
+                b"GET /p1 HTTP/1.1\r\nHost: a\r\n\r\nGET /p2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                At(c, end),
+            ))
+            let (s1, b1) = read_response_body(mut input, mut buf, c, end)
+            let (s2, b2) = read_response_body(mut input, mut buf, c, end)
+            assert(s1 == 200 && b1 == b"/p1" && s2 == 200 && b2 == b"/p2")
+        } else {
+            let req = string.as_bytes("GET /r\(round) HTTP/1.1\r\nHost: a\r\n\r\n")
+            assert(client_send(mut output, req, At(c, end)))
+            let (s1, b1) = read_response_body(mut input, mut buf, c, end)
+            assert(s1 == 200 && b1 == string.as_bytes("/r\(round)"))
+            let close_req = string.as_bytes(
+                "GET /c\(round) HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            )
+            assert(client_send(mut output, close_req, At(c, end)))
+            let (s2, b2) = read_response_body(mut input, mut buf, c, end)
+            assert(s2 == 200 && b2 == string.as_bytes("/c\(round)"))
+        }
+        assert(client_end(mut input, mut buf, At(c, end)) && list.is_empty(buf))
+    }
+    let _ = std.task.cancel_join(take server)
+    true
+}
+
+@test
+fn http_warm_worker_stashes_and_reuses_scratch_buffers(tasks: Tasks) waits {
+    network.simulated_whole(tasks, warm_worker_stashes_and_reuses_scratch_buffers)
+}

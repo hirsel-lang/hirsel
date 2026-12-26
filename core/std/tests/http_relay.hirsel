@@ -1920,3 +1920,172 @@ fn http_relay_normalizes_bare_lf_to_strict_upstream_law(tasks: Tasks) -> Result[
     network.simulated(tasks, http_relay_normalizes_bare_lf_to_strict_upstream)
     Ok(())
 }
+
+fn early_reject_then_accept_upstream(take held: Listener, c: Clock) -> u64 waits {
+    let mut listener = take held
+    let end = after_ms(host.mono_ns(c), 1000)
+    let mut handled = 0u64
+    // Connection 1: immediately send 100 Continue, read head, then reply 422 before body finishes.
+    let (s1, _) = result.unwrap(host.accept(mut listener, At(c, end)))
+    let (r1, w1) = net.split(take s1)
+    let mut in1 = take r1
+    let mut out1 = take w1
+    let _ = option.unwrap(upstream_request(mut in1, c))
+    result.unwrap(std.http.write_wire(mut out1, b"HTTP/1.1 100 Continue\r\n\r\n", b"", c, end))
+    result
+        .unwrap(std.http.write_wire(
+        mut out1,
+        b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        b"early",
+        c,
+        end,
+    ))
+    handled += 1
+    // Connections 2 & 3: complete uploads on a fresh keep-alive client connection.
+    for _ in 0u64 .. 2 {
+        let (s, _) = result.unwrap(host.accept(mut listener, At(c, end)))
+        let (r, w) = net.split(take s)
+        let mut inp = take r
+        let mut outp = take w
+        let raw = option.unwrap(upstream_request(mut inp, c))
+        let mut head = std.http1.head()
+        assert(std.http1.request(raw, mut head) == Complete)
+        let framing = result.unwrap(std.http.framing(raw, view head, 64))
+        result.unwrap(std.http.write_wire(mut outp, b"HTTP/1.1 100 Continue\r\n\r\n", b"", c, end))
+        let want = match framing {
+            ContentLength(n) => n,
+            _ => 0u64,
+        }
+        let mut body: Bytes = list.with_capacity(64)
+        let _ = list.append(mut body, list.slice(raw, head.end, list.len(raw)))
+        while list.len(body) < want {
+            let n = result
+                .unwrap(host.recv_bounded(mut inp, mut body, want - list.len(body), At(c, end)))
+            assert(n > 0)
+        }
+        let mut hdr = string.from("HTTP/1.1 200 OK\r\nContent-Length: ")
+        string.push(mut hdr, "\(list.len(body))")
+        string.push(mut hdr, "\r\nConnection: close\r\n\r\n")
+        result.unwrap(std.http.write_wire(mut outp, string.as_bytes(hdr), body, c, end))
+        handled += 1
+    }
+    handled
+}
+
+fn abandoned_lend_body_closes_and_keeps_server_healthy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> bool waits {
+    let local = std.net.localhost(0)
+    let (take up_listener, up_addr) = result.unwrap(host.listen(n, local, 8))
+    let up_task = task.spawn(
+        tasks,
+        bytes 65536,
+        take up_listener,
+        c,
+        early_reject_then_accept_upstream,
+    )
+    let (take proxy_listener, proxy_addr) = result.unwrap(host.listen(n, local, 8))
+    let state = Relay(
+        tasks,
+        net: n,
+        clock: c,
+        upstream: up_addr,
+        head_ms: 500,
+        idle_ms: 500,
+        total_ms: None,
+    )
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        take proxy_listener,
+        c,
+        tasks,
+        relay_config(),
+        state,
+        serve_proxy,
+    )
+    let end = after_ms(host.mono_ns(c), 1000)
+    let until = At(c, end)
+
+    // Client 1: keep-alive POST with Content-Length: 64, sends only 8 bytes before early 422.
+    let (take r1, take w1) = net.split(result.unwrap(host.connect(n, proxy_addr, until)))
+    let mut in1 = take r1
+    let mut out1 = take w1
+    result
+        .unwrap(std.http.write_wire(
+        mut out1,
+        b"POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n",
+        b"",
+        c,
+        end,
+    ))
+    assert(option.unwrap(upstream_request(mut in1, c)) == b"HTTP/1.1 100 Continue\r\n\r\n")
+    result.unwrap(std.http.write_wire(mut out1, b"12345678", b"", c, end))
+    let mut wire1: Bytes = list.with_capacity(512)
+    while result.unwrap(host.recv_bounded(mut in1, mut wire1, 512 - list.len(wire1), until)) != 0 {}
+    let mut h1 = std.http1.head()
+    assert(std.http1.response(wire1, mut h1) == Complete && h1.status == 422)
+    assert(list.slice(wire1, h1.end, list.len(wire1)) == b"early")
+    let mut saw_close = false
+    for i in 0u64 .. h1.count {
+        let f = h1.fields[i]
+        if std.http1.equal_ascii(list.slice(wire1, f.name.start, f.name.end), b"connection")
+            && std.http1.equal_ascii(
+                std.http1.trim_ows(list.slice(wire1, f.value.start, f.value.end)),
+                b"close",
+            ) {
+            saw_close = true
+        }
+    }
+    assert(saw_close)
+
+    // Client 2: fresh keep-alive connection executes two full uploads sequentially.
+    let (take r2, take w2) = net.split(result.unwrap(host.connect(n, proxy_addr, until)))
+    let mut in2 = take r2
+    let mut out2 = take w2
+    result
+        .unwrap(std.http.write_wire(
+        mut out2,
+        b"POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        b"",
+        c,
+        end,
+    ))
+    assert(option.unwrap(upstream_request(mut in2, c)) == b"HTTP/1.1 100 Continue\r\n\r\n")
+    result.unwrap(std.http.write_wire(mut out2, b"alpha", b"", c, end))
+    let mut wire2: Bytes = list.with_capacity(512)
+    assert(read_reply(mut in2, mut wire2, 0, false, until) == Whole)
+    let mut h2 = std.http1.head()
+    assert(std.http1.response(wire2, mut h2) == Complete && h2.status == 200)
+    assert(list.slice(wire2, h2.end, list.len(wire2)) == b"alpha")
+
+    result
+        .unwrap(std.http.write_wire(
+        mut out2,
+        b"POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        b"",
+        c,
+        end,
+    ))
+    assert(option.unwrap(upstream_request(mut in2, c)) == b"HTTP/1.1 100 Continue\r\n\r\n")
+    result.unwrap(std.http.write_wire(mut out2, b"beta", b"", c, end))
+    let mut wire3: Bytes = list.with_capacity(512)
+    assert(read_reply(mut in2, mut wire3, 0, false, until) == Whole)
+    let mut h3 = std.http1.head()
+    assert(std.http1.response(wire3, mut h3) == Complete && h3.status == 200)
+    assert(list.slice(wire3, h3.end, list.len(wire3)) == b"beta")
+
+    assert(result.unwrap(task.join(take up_task)) == 3)
+    let _ = std.task.cancel_join(take server)
+    true
+}
+
+@test
+fn http_abandoned_lend_body_closes_and_keeps_server_healthy_law(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    network.simulated(tasks, abandoned_lend_body_closes_and_keeps_server_healthy)
+    Ok(())
+}

@@ -805,3 +805,347 @@ fn http_handler_deadline_cancels_waiting_handler(tasks: Tasks) waits {
     let text = result.unwrap(string.from_utf8(result.unwrap(task.join(take collector))))
     assert(std.string.contains(text, "GET /slow knob=handler_ms limit=50 amount="))
 }
+
+fn continue_echo_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut b: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.ResponseError] waits {
+    let mut out: Bytes = list.with_capacity(32)
+    loop {
+        match std.http.read(mut b, mut out) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => break,
+        }
+    }
+    Ok(Reply(std.http.response(200, take out, false)?))
+}
+
+fn serve_continue_failure_net(take port: Served[NetOp], take done: Sender[(u64, u64)]) waits {
+    let mut served = take port
+    let mut accept_step = 0u64
+    let mut recv2_step = 0u64
+    let mut recv3_step = 0u64
+    let mut send2_count = 0u64
+    let mut resp3: Bytes = list.with_capacity(1024)
+    let mut parked_accept: Option[Call[NetOp]] = None
+    let mut sent_sock3 = false
+    let mut notified = false
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.net_op(c) {
+            Listen(addr: addr, ..) => {
+                let _ = provide.reply(mut served, take c, provide.net_reply(Listener(1, addr)))
+            },
+            Accept(listener: 1) => {
+                if accept_step == 0 {
+                    accept_step = 1
+                    let _ = provide.reply(
+                        mut served,
+                        take c,
+                        provide.net_reply(Socket(2, std.net.localhost(41001))),
+                    )
+                } else if accept_step == 1 {
+                    accept_step = 2
+                    parked_accept = Some(take c)
+                } else {
+                    parked_accept = Some(take c)
+                }
+            },
+            Recv(socket: 2, ..) => {
+                if recv2_step == 0 {
+                    recv2_step = 1
+                    let req =
+                        b"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+                    let took = provide.fill(mut served, mut c, req)
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(took)))
+                } else {
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
+                }
+            },
+            Recv(socket: 3, ..) => {
+                if recv3_step == 0 {
+                    recv3_step = 1
+                    let req = b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n"
+                    let took = provide.fill(mut served, mut c, req)
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(took)))
+                } else if recv3_step == 1 {
+                    recv3_step = 2
+                    let req = b"GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                    let took = provide.fill(mut served, mut c, req)
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(took)))
+                } else {
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
+                }
+            },
+            Send(socket: 2, ..) => {
+                send2_count += 1
+                let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Reset)))
+            },
+            Send(socket: 3, prefix: p, tail: t) => {
+                provide.payload(c, 1, mut resp3)
+                provide.payload(c, 2, mut resp3)
+                let _ = provide.reply(mut served, take c, provide.net_reply(Count(p + t)))
+                let ok_count = count_204_responses(resp3)
+                if !notified && ok_count == 2 {
+                    notified = true
+                    let _ = channel.try_send(done, (send2_count, ok_count))
+                }
+            },
+            Released(id: id, ..) => {
+                if id == 1 {
+                    let _ = replace(mut parked_accept, None)
+                }
+                let _ = provide.reply(mut served, take c, provide.net_reply(Done))
+                if id == 2 && !sent_sock3 {
+                    if let Some(take waiting) = replace(mut parked_accept, None) {
+                        sent_sock3 = true
+                        let _ = provide.reply(
+                            mut served,
+                            take waiting,
+                            provide.net_reply(Socket(3, std.net.localhost(41002))),
+                        )
+                    }
+                }
+            },
+            _ => {
+                let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Denied)))
+            },
+        }
+    }
+    let _ = replace(mut parked_accept, None)
+}
+
+@test
+fn http_continue_write_failure_closes_without_double_reply(tasks: Tasks) waits {
+    let (c, _) = provide.clock(1000u64, 0u64)
+    let (n, port) = provide.net(bytes 65536)
+    let (done_tx, done_rx): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(1)
+    let net_task = task.spawn(
+        tasks,
+        bytes 262144,
+        take port,
+        take done_tx,
+        serve_continue_failure_net,
+    )
+    let mut builder: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "POST", "/echo", std.router.raw(continue_echo_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/ok", std.router.raw(reply_ok)))
+    let (take listener, _) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        IngressServer(
+            ingress: Listeners(take listeners, None),
+            clock: c,
+            tasks,
+            config: ingress_config(),
+            routes: result.unwrap(std.router.build(take builder)),
+            stop: take stop,
+        ),
+        serve_for_result,
+    )
+    let (send2_count, keep_alive_ok) = result.unwrap(channel.receive(done_rx))
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    let outcome = result.unwrap(task.join(take server))
+    let _ = std.task.cancel_join(take net_task)
+    assert(result.is_ok(outcome))
+    assert(send2_count == 1)
+    assert(keep_alive_ok == 2)
+}
+
+fn handed_off_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.ResponseError] {
+    if std.http.path(req) == b"/large" {
+        let mut big: Bytes = list.with_capacity(1024)
+        list.fill(mut big, 1024, b'L')
+        return Ok(Reply(std.http.response(200, take big, false)?))
+    }
+    Ok(Reply(std.http.response(200, std.http.copy_bytes(b"handed-body"), false)?))
+}
+
+fn record_exchange_decision(
+    _session: u64,
+    responses: Sender[Bytes],
+    decision: std.http.ExchangeDecision,
+) -> bool waits {
+    let tag: Bytes = match decision {
+        Reuse => std.http.copy_bytes(b"reuse"),
+        Switched => std.http.copy_bytes(b"switched"),
+        SecretFreeReply => std.http.copy_bytes(b"secret_free"),
+    }
+    result.is_ok(channel.send(responses, take tag))
+}
+
+fn take_whole_exchange_reply(
+    _session: u64,
+    responses: Sender[Bytes],
+    head: Bytes,
+    body: Bytes,
+) -> bool waits {
+    let mut joined: Bytes = list.with_capacity(6 + list.len(head) + list.len(body))
+    let _ = list.append(mut joined, b"whole:")
+    let _ = list.append(mut joined, head)
+    let _ = list.append(mut joined, body)
+    result.is_ok(channel.send(responses, take joined))
+}
+
+@test
+fn http_exchanges_handed_off_and_stream_fallback(tasks: Tasks) waits {
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_timeout_world)
+    let net_task = task.spawn(tasks, bytes 4194304, take port, c, tasks, n, sim_net_worker)
+    let mut builder: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "GET", "/small", std.router.raw(handed_off_route)))
+    result.unwrap(std.router.add(mut builder, "GET", "/large", std.router.raw(handed_off_route)))
+    let (
+        routes_tx,
+        routes_rx,
+    ): (Sender[List[(String, String)]], Receiver[List[(String, String)]]) = channel.new(1)
+    let (
+        exchanges_tx,
+        exchanges_rx,
+    ): (Sender[std.http.Exchange], Receiver[std.http.Exchange]) = channel.new(4)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        IngressServer(
+            ingress: Exchanges(take routes_tx, take exchanges_rx, None),
+            clock: c,
+            tasks,
+            config: ingress_config(),
+            routes: result.unwrap(std.router.build(take builder)),
+            stop: take stop,
+        ),
+        serve_for_result,
+    )
+    let _ = result.unwrap(channel.receive(routes_rx))
+    let (take pair_listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let mut listener = take pair_listener
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
+    let (resp_tx, resp_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(8)
+
+    // Exchange 1: fits whole_max=512 -> HandedOff without writing to socket or sending Reuse.
+    let client1 = result.unwrap(host.connect(n, addr, until))
+    let (take served1, peer1) = result.unwrap(host.accept(mut listener, until))
+    result
+        .unwrap(channel.send(
+        exchanges_tx,
+        std.http.Exchange(
+            peer: peer1,
+            target: std.http.ExchangeTarget(
+                method: std.http.copy_bytes(b"GET"),
+                target: std.http.copy_bytes(b"/small"),
+                notice: std.http.ExchangeNotice(
+                    session: 1,
+                    responses: channel.sender(resp_tx),
+                    acknowledge: record_exchange_decision,
+                    whole_max: 512,
+                    reply: take_whole_exchange_reply,
+                ),
+            ),
+            stream: take served1,
+            accepted_ns: host.mono_ns(c),
+        ),
+    ))
+    let (take r1, take w1) = net.split(take client1)
+    let mut out1 = take w1
+    let mut in1 = take r1
+    result.unwrap(std.net.send_all(mut out1, b"GET /small HTTP/1.1\r\nHost: a\r\n\r\n", b"", until))
+    let handed1 = result.unwrap(channel.receive(resp_rx))
+    assert(list.slice(handed1, 0, 6) == b"whole:")
+    let mut h1 = std.http1.head()
+    let raw1 = list.slice(handed1, 6, list.len(handed1))
+    assert(std.http1.response(raw1, mut h1) == Complete && h1.status == 200)
+    assert(list.slice(raw1, h1.end, list.len(raw1)) == b"handed-body")
+    let mut sock1: Bytes = list.with_capacity(64)
+    assert(result.unwrap(host.recv_bounded(mut in1, mut sock1, 64, until)) == 0)
+    assert(list.is_empty(sock1))
+    assert(result.is_err(channel.try_receive(resp_rx)))
+
+    // Exchange 2: exceeds whole_max=512 -> falls back to stream write and reports Reuse.
+    let client2 = result.unwrap(host.connect(n, addr, until))
+    let (take served2, peer2) = result.unwrap(host.accept(mut listener, until))
+    result
+        .unwrap(channel.send(
+        exchanges_tx,
+        std.http.Exchange(
+            peer: peer2,
+            target: std.http.ExchangeTarget(
+                method: std.http.copy_bytes(b"GET"),
+                target: std.http.copy_bytes(b"/large"),
+                notice: std.http.ExchangeNotice(
+                    session: 2,
+                    responses: channel.sender(resp_tx),
+                    acknowledge: record_exchange_decision,
+                    whole_max: 512,
+                    reply: take_whole_exchange_reply,
+                ),
+            ),
+            stream: take served2,
+            accepted_ns: host.mono_ns(c),
+        ),
+    ))
+    let (take r2, take w2) = net.split(take client2)
+    let mut out2 = take w2
+    let mut in2 = take r2
+    result.unwrap(std.net.send_all(mut out2, b"GET /large HTTP/1.1\r\nHost: a\r\n\r\n", b"", until))
+    let mut sock2: Bytes = list.with_capacity(2048)
+    while result.unwrap(host.recv_bounded(mut in2, mut sock2, 2048 - list.len(sock2), until))
+        != 0 {}
+    let mut h2 = std.http1.head()
+    assert(std.http1.response(sock2, mut h2) == Complete && h2.status == 200)
+    assert(list.len(sock2) - h2.end == 1024)
+    let decision2 = result.unwrap(channel.receive(resp_rx))
+    assert(decision2 == b"reuse")
+
+    // Exchange 3: subsequent HandedOff succeeds cleanly on the same server.
+    let client3 = result.unwrap(host.connect(n, addr, until))
+    let (take served3, peer3) = result.unwrap(host.accept(mut listener, until))
+    result
+        .unwrap(channel.send(
+        exchanges_tx,
+        std.http.Exchange(
+            peer: peer3,
+            target: std.http.ExchangeTarget(
+                method: std.http.copy_bytes(b"GET"),
+                target: std.http.copy_bytes(b"/small"),
+                notice: std.http.ExchangeNotice(
+                    session: 3,
+                    responses: channel.sender(resp_tx),
+                    acknowledge: record_exchange_decision,
+                    whole_max: 512,
+                    reply: take_whole_exchange_reply,
+                ),
+            ),
+            stream: take served3,
+            accepted_ns: host.mono_ns(c),
+        ),
+    ))
+    let (take r3, take w3) = net.split(take client3)
+    let mut out3 = take w3
+    let mut in3 = take r3
+    result.unwrap(std.net.send_all(mut out3, b"GET /small HTTP/1.1\r\nHost: a\r\n\r\n", b"", until))
+    let handed3 = result.unwrap(channel.receive(resp_rx))
+    assert(list.slice(handed3, 0, 6) == b"whole:")
+    let mut sock3: Bytes = list.with_capacity(64)
+    assert(result.unwrap(host.recv_bounded(mut in3, mut sock3, 64, until)) == 0)
+    assert(result.is_err(channel.try_receive(resp_rx)))
+
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    let outcome = result.unwrap(task.join(take server))
+    let _ = std.task.cancel_join(take net_task)
+    let _ = std.task.cancel_join(take driver)
+    assert(result.is_ok(outcome))
+}

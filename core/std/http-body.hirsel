@@ -68,46 +68,140 @@ pub fn exchange_decided(notice: ExchangeNotice, decision: ExchangeDecision) -> b
     (notice.acknowledge)(notice.session, notice.responses, decision)
 }
 
+type ScratchBuffer: send = BodyStage(buf: Bytes, at: u64) | HeldReplies(buf: Bytes)
+
+type OutputState: send =
+    Pending
+    | Committed(status: u16, written: u64)
+    | Failed(status: u16, written: u64)
+    | HandedOff(status: u16, written: u64)
+
+type ExchangeState: send {
+    accepts_trailers: bool,
+    expect_continue: bool,
+    relay_end: u64,
+    handler_deadline: u64,
+    may_hold: bool,
+    fault: Option[BodyError],
+    output: OutputState,
+    route_claimed: bool,
+    abandoned_upload: bool,
+    upload_disconnected: bool,
+    binding: RequestBinding,
+}
+
+fn fresh_exchange(
+    accepts_trailers: bool,
+    expect_continue: bool,
+    relay_end: u64,
+    handler_deadline: u64,
+    may_hold: bool,
+) -> ExchangeState noalloc {
+    ExchangeState(
+        accepts_trailers,
+        expect_continue,
+        relay_end,
+        handler_deadline,
+        may_hold,
+        fault: None,
+        output: Pending,
+        route_claimed: false,
+        abandoned_upload: false,
+        upload_disconnected: false,
+        binding: Unattempted,
+    )
+}
+
+fn empty_stage() -> ScratchBuffer noalloc {
+    BodyStage(buf: list.new(), at: 0)
+}
+
+fn scratch_held_len(s: ScratchBuffer) -> u64 noalloc {
+    match s {
+        HeldReplies(buf) => list.len(buf),
+        BodyStage(..) => 0,
+    }
+}
+
+fn scratch_has_held(s: ScratchBuffer) -> bool noalloc {
+    match s {
+        HeldReplies(..) => true,
+        BodyStage(..) => false,
+    }
+}
+
+fn has_unread_stage(s: ScratchBuffer) -> bool noalloc {
+    match s {
+        BodyStage(buf, at) => at < list.len(buf),
+        HeldReplies(..) => false,
+    }
+}
+
+fn take_scratch_buf(take s: ScratchBuffer) -> Bytes noalloc {
+    match take s {
+        BodyStage(buf: take buf, ..) => take buf,
+        HeldReplies(buf: take buf) => take buf,
+    }
+}
+
+fn output_pending(o: OutputState) -> bool noalloc {
+    match o {
+        Pending => true,
+        _ => false,
+    }
+}
+
+fn output_failed(o: OutputState) -> bool noalloc {
+    match o {
+        Failed(..) => true,
+        _ => false,
+    }
+}
+
+fn output_handed(o: OutputState) -> bool noalloc {
+    match o {
+        HandedOff(..) => true,
+        _ => false,
+    }
+}
+
+fn output_status(o: OutputState) -> u16 noalloc {
+    match o {
+        Pending => 0,
+        Committed(status, ..) | Failed(status, ..) | HandedOff(status, ..) => status,
+    }
+}
+
+fn output_bytes(o: OutputState) -> u64 noalloc {
+    match o {
+        Pending => 0,
+        Committed(written, ..) | Failed(written, ..) | HandedOff(written, ..) => written,
+    }
+}
+
+fn fail_committed(mut o: OutputState) noalloc {
+    if let Committed(status, written) = o {
+        o = Failed(status, written)
+    }
+}
+
 type WireBody: send {
     input: Arc[Bytes],
     input_at: u64,
     reader: ReadHalf,
     writer: WriteHalf,
-    scratch: Bytes,
-    scratch_at: u64,
+    scratch: ScratchBuffer,
     decoder: Decoder,
-    accepts_trailers: bool,
     clock: Clock,
     stop: Option[DrainSignal],
     body_idle_ms: u64,
-    relay_end: u64,
-    handler_deadline: u64,
     write_ms: u64,
     pipeline_max: u64,
-    expect_continue: bool,
     read_control: ReadControl,
     turn: u64,
-    fault: Option[BodyError],
-    committed: bool,
-    // The exchange's owner took the whole reply, so nothing of it uses the stream.
-    handed: bool,
-    // While not zero, all of `scratch` is this many bytes of finished replies that wait to be
-    // sent with the next one. No request needs `scratch` meanwhile, and none of it is unread.
-    held: u64,
-    // Nothing outside the connection learns when a reply of this exchange ends.
-    may_hold: bool,
-    // The supervisor lets this exchange finish when the server stops.
     active: bool,
-    route_claimed: bool,
-    abandoned_upload: bool,
-    output_failed: bool,
-    upload_disconnected: bool,
-    status: u16,
-    response_bytes: u64,
-    binding: RequestBinding,
-    // The front exchange this connection serves, which receives a
-    // secret-free declaration ahead of the reply head.
-    exchange: Option[ExchangeNotice]
+    notice: Option[ExchangeNotice],
+    exchange: ExchangeState,
 }
 
 pub type Responder = Body
@@ -214,7 +308,7 @@ pub fn hold_send_credit(mut reply: Response, take credit: SendCredit) -> Result[
 
 fn body_fault(mut b: WireBody, status: u16) -> BodyError noalloc {
     let error = failure(status)
-    b.fault = Some(error)
+    b.exchange.fault = Some(error)
     error
 }
 
@@ -226,19 +320,21 @@ type BodyPiece =
     | BodyFailed(BodyError)
 
 fn body_piece(mut b: WireBody, max: u64) -> BodyPiece noalloc {
-    if let Some(e) = b.fault {
+    if let Some(e) = b.exchange.fault {
         return BodyFailed(e)
     }
-    let piece = staged_piece(
-        mut b.decoder,
-        b.input,
-        mut b.input_at,
-        b.scratch,
-        mut b.scratch_at,
-        max,
-    )
+    let piece = match b.scratch {
+        BodyStage(
+            buf,
+            at: mut at,
+        ) => staged_piece(mut b.decoder, b.input, mut b.input_at, buf, mut at, max),
+        HeldReplies(..) => {
+            let mut empty_at = 0u64
+            staged_piece(mut b.decoder, b.input, mut b.input_at, b"", mut empty_at, max)
+        },
+    }
     if let BodyFailed(e) = piece {
-        b.fault = Some(e)
+        b.exchange.fault = Some(e)
     }
     piece
 }
@@ -253,12 +349,19 @@ fn refill_body(
     if host.mono_ns(b.clock) >= until {
         return Error(body_fault(mut b, timeout_status))
     }
-    match receive_staged(mut b.reader, mut b.scratch, mut b.scratch_at, max, At(b.clock, until)) {
+    let received = match b.scratch {
+        BodyStage(
+            buf: mut buf,
+            at: mut at,
+        ) => receive_staged(mut b.reader, mut buf, mut at, max, At(b.clock, until)),
+        HeldReplies(..) => fail("refill_body while replies are held"),
+    }
+    match received {
         Ok(0) => match body_eof(mut b.decoder) {
             Ok(()) => Ok(()),
             Error(e) => {
-                b.upload_disconnected = true
-                b.fault = Some(e)
+                b.exchange.upload_disconnected = true
+                b.exchange.fault = Some(e)
                 Error(e)
             },
         },
@@ -266,11 +369,11 @@ fn refill_body(
         Error(TimedOut) => Error(body_fault(mut b, timeout_status)),
         Error(Aborted) => {
             task.check_cancel()
-            b.upload_disconnected = true
+            b.exchange.upload_disconnected = true
             Error(body_fault(mut b, 400))
         },
         Error(_) => {
-            b.upload_disconnected = true
+            b.exchange.upload_disconnected = true
             Error(body_fault(mut b, 400))
         },
     }
@@ -342,14 +445,14 @@ pub fn read(mut b: Body, mut into: Bytes) -> Result[u64, BodyError] waits {
 }
 
 fn begin_body(mut b: WireBody) -> Result[(u64, u16), BodyError] waits {
-    if let Some(e) = b.fault {
+    if let Some(e) = b.exchange.fault {
         return Error(e)
     }
-    let handler = clamp_deadline(b.stop, b.handler_deadline)
+    let handler = clamp_deadline(b.stop, b.exchange.handler_deadline)
     if host.mono_ns(b.clock) >= handler {
         return Error(body_fault(mut b, 503))
     }
-    if b.expect_continue {
+    if b.exchange.expect_continue {
         let write_end = order.min(
             handler,
             clock.deadline_after_ms(host.mono_ns(b.clock), b.write_ms),
@@ -362,9 +465,9 @@ fn begin_body(mut b: WireBody) -> Result[(u64, u16), BodyError] waits {
             write_end,
             b.stop,
         )
-        b.expect_continue = false
+        b.exchange.expect_continue = false
         if let Error(_) = result {
-            b.output_failed = true
+            b.exchange.output = Failed(status: 0, written: 0)
             return Error(body_fault(mut b, 408))
         }
     }
@@ -384,10 +487,10 @@ fn begin_body(mut b: WireBody) -> Result[(u64, u16), BodyError] waits {
 }
 
 fn pull_body(mut b: WireBody, mut into: Bytes) -> Result[u64, BodyError] waits {
-    if b.abandoned_upload {
+    if b.exchange.abandoned_upload {
         return Error(failure(400))
     }
-    if let Some(e) = b.fault {
+    if let Some(e) = b.exchange.fault {
         return Error(e)
     }
     let room = list.capacity(into) - list.len(into)
@@ -403,13 +506,16 @@ fn pull_body(mut b: WireBody, mut into: Bytes) -> Result[u64, BodyError] waits {
                 return Ok(s.end - s.start)
             },
             Received(s) => {
-                let _ = list.append(mut into, part(b.scratch, s))
+                let BodyStage(buf, ..) = b.scratch else {
+                    fail("body piece from held replies")
+                }
+                let _ = list.append(mut into, part(buf, s))
                 return Ok(s.end - s.start)
             },
             BodyDone => return Ok(0),
             BodyFailed(e) => return Error(e),
             NeedBytes => {
-                if b.input_at == list.len(b.input) && b.scratch_at == list.len(b.scratch) {
+                if b.input_at == list.len(b.input) && !has_unread_stage(b.scratch) {
                     let max = order.min(8192, b.pipeline_max + 1)
                     refill_body(mut b, max, until, timeout_status)?
                 }
@@ -445,14 +551,14 @@ pub fn read_body(mut b: Body, mut out: Bytes) -> Result[(), BodyError] waits {
 fn undrainable(b: WireBody, max: u64) -> bool {
     match b.decoder.state {
         Finished | ChunkEnd(_) => false,
-        Fixed(left) => b.expect_continue || left > max,
-        _ => b.expect_continue,
+        Fixed(left) => b.exchange.expect_continue || left > max,
+        _ => b.exchange.expect_continue,
     }
 }
 
 fn drain(mut b: WireBody, remaining: u64, deadline: u64) -> bool waits {
     discard_trailers(mut b.decoder)
-    if b.fault != None {
+    if b.exchange.fault != None {
         return false
     }
     if b.decoder.state == Finished {
@@ -470,9 +576,16 @@ fn drain(mut b: WireBody, remaining: u64, deadline: u64) -> bool waits {
         }
     loop {
         let input_at = b.input_at
-        let scratch_at = b.scratch_at
+        let scratch_at = match b.scratch {
+            BodyStage(at, ..) => at,
+            HeldReplies(..) => 0,
+        }
         let result = body_piece(mut b, budget)
-        budget -= (b.input_at - input_at) + (b.scratch_at - scratch_at)
+        let next_scratch_at = match b.scratch {
+            BodyStage(at, ..) => at,
+            HeldReplies(..) => 0,
+        }
+        budget -= (b.input_at - input_at) + (next_scratch_at - scratch_at)
         match result {
             BodyDone => return true,
             BodyFailed(_) => return false,
@@ -480,7 +593,7 @@ fn drain(mut b: WireBody, remaining: u64, deadline: u64) -> bool waits {
                 if budget == 0 || reads == 0 {
                     return false
                 }
-                if b.input_at == list.len(b.input) && b.scratch_at == list.len(b.scratch) {
+                if b.input_at == list.len(b.input) && !has_unread_stage(b.scratch) {
                     let max = order.min(budget, order.min(8192, b.pipeline_max + 1))
                     if let Error(_) = refill_body(mut b, max, deadline, 408) {
                         return false
