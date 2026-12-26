@@ -29,7 +29,8 @@ type Catalog {
 
 type Shelved {
     path: String,
-    index: depot_pack.Index,
+    index: Bytes,
+    layout: depot_pack.Layout,
 }
 
 /// One native member of a program: its content fingerprint and its encoding.
@@ -251,22 +252,23 @@ fn load_index(
     write: bool,
     space: String,
     key: Bytes,
+    dir: String,
     listed: depot_pack.Listed,
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
-) -> Result[Option[depot_pack.Index], String] waits {
+) -> Result[Option[Shelved], String] waits {
     let size = listed.size - listed.index
     if size > r.settings.limits.work_bytes {
         return Ok(None)
     }
-    let dir = kept_dir(r, space, key)
+    let path = pack_path(space, listed.digest)
     let name = kept_index(listed)
-    if let Some(data) = read_kept(r, "\(dir)/\(name)", size) {
-        if let Some(take index) = depot_pack.open_index(data, listed.size, key) {
-            return Ok(Some(take index))
+    if let Some(take data) = read_kept(r, "\(dir)/\(name)", size) {
+        if let Some(layout) = depot_pack.check_index(data, listed.size, key) {
+            return Ok(Some(Shelved(path: take path, index: take data, layout)))
         }
     }
     let answer = ask(Ask(
-        path: pack_path(space, listed.digest),
+        path: clone(path),
         range: Some((listed.index, listed.size)),
         when: Always,
         body: None,
@@ -275,16 +277,17 @@ fn load_index(
     if answer.status != 206 || list.len(answer.body) != size {
         return Ok(None)
     }
-    let Some(take index) = depot_pack.open_index(answer.body, listed.size, key) else {
+    let Some(layout) = depot_pack.check_index(answer.body, listed.size, key) else {
         return Ok(None)
     }
-    if index.listing {
+    if layout.listing {
         return Ok(None)
     }
     if write {
         write_kept(r, dir, name, answer.body)
     }
-    Ok(Some(take index))
+    let Answer(body: take index, ..) = take answer
+    Ok(Some(Shelved(path: take path, index: take index, layout)))
 }
 
 fn forget_unlisted(r: Remote, dir: String, packs: List[depot_pack.Listed]) waits {
@@ -315,24 +318,33 @@ fn shelve(
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[Catalog, String] waits {
     let catalog = refresh(r, write, space, key, ask)?
+    let dir = kept_dir(r, space, key)
     for pack in catalog.packs {
-        if let Some(take index) = load_index(r, write, space, key, pack, ask)? {
-            list.push(mut shelf, Shelved(path: pack_path(space, pack.digest), index: take index))
+        if let Some(take loaded) = load_index(r, write, space, key, dir, pack, ask)? {
+            list.push(mut shelf, take loaded)
         }
     }
     if write {
-        forget_unlisted(r, kept_dir(r, space, key), catalog.packs)
+        forget_unlisted(r, dir, catalog.packs)
     }
     Ok(take catalog)
 }
 
-fn find(index: depot_pack.Index, name: Bytes) -> Option[u64] {
-    result.ok(std.list.binary_search_by(
-        index.entries,
-        scoped fn(row: depot_pack.Placed) -> Order {
-            list.compare_bytes(row.name, name)
-        },
-    ))
+fn find(pack: Shelved, name: Bytes) -> Option[u64] {
+    let (mut lo, mut hi) = depot_pack.bucket_range(pack.index, pack.layout, name)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match list.compare_bytes(depot_pack.row_name(pack.index, mid), name) {
+            Less => {
+                lo = mid + 1
+            },
+            Equal => return Some(mid),
+            Greater => {
+                hi = mid
+            },
+        }
+    }
+    None
 }
 
 // The records at the given rows of one pack, each checked against its signed digest. A refused
@@ -347,7 +359,7 @@ fn read_rows(
 ) -> Result[(), String] waits {
     let mut wanted: List[(u64, u64)] = []
     for (row, slot) in rows {
-        let size = pack.index.entries[row].size
+        let size = depot_pack.row_size(pack.index, row)
         if size <= limits.record_bytes && size <= budget {
             budget -= size
             list.push(mut wanted, (row, slot))
@@ -361,15 +373,17 @@ fn read_rows(
     )
     let mut first = 0u64
     while first < list.len(wanted) {
-        let start = pack.index.entries[wanted[first].0].at
-        let mut end = start + pack.index.entries[wanted[first].0].size
+        let start = depot_pack.row_at(pack.index, wanted[first].0)
+        let mut end = start + depot_pack.row_size(pack.index, wanted[first].0)
         let mut next = first + 1
         while next < list.len(wanted) {
-            let row = view pack.index.entries[wanted[next].0]
-            if row.at - end > GAP || row.at + row.size - start > limits.work_bytes {
+            let row = wanted[next].0
+            let at = depot_pack.row_at(pack.index, row)
+            let limit = at + depot_pack.row_size(pack.index, row)
+            if at - end > GAP || limit - start > limits.work_bytes {
                 break
             }
-            end = row.at + row.size
+            end = limit
             next += 1
         }
         let answer = ask(Ask(
@@ -381,9 +395,10 @@ fn read_rows(
         ))?
         if answer.status == 206 && list.len(answer.body) == end - start {
             for i in first .. next {
-                let row = view pack.index.entries[wanted[i].0]
-                let data = list.slice(answer.body, row.at - start, row.at - start + row.size)
-                if depot_pack.digest(data) == row.hash {
+                let row = wanted[i].0
+                let at = depot_pack.row_at(pack.index, row) - start
+                let data = list.slice(answer.body, at, at + depot_pack.row_size(pack.index, row))
+                if depot_pack.digest(data) == depot_pack.row_hash(pack.index, pack.layout, row) {
                     found[wanted[i].1] = Some(clone(data))
                 }
             }
@@ -412,13 +427,15 @@ fn newest(shelf: List[Shelved], p: Program) -> Option[(u64, u64)] {
     let mut best: Option[(u64, u64)] = None
     let mut rank = (false, 0u64)
     for i in 0u64 .. list.len(shelf) {
-        let rows = view shelf[i].index.entries
-        for j in 0u64 .. list.len(rows) {
-            if list.slice(rows[j].name, 0, 16) != list.slice(name, 0, 16) {
+        let pack = view shelf[i]
+        let (lo, hi) = depot_pack.bucket_range(pack.index, pack.layout, name)
+        for j in lo .. hi {
+            let row = depot_pack.row_name(pack.index, j)
+            if list.slice(row, 0, 16) != list.slice(name, 0, 16) {
                 continue
             }
-            let same = list.slice(rows[j].name, 16, 24) == list.slice(name, 16, 24)
-            let at: u64 = list.word_be(rows[j].name, 24)
+            let same = list.slice(row, 16, 24) == list.slice(name, 16, 24)
+            let at: u64 = list.word_be(row, 24)
             if best == None || same && !rank.0 || same == rank.0 && at > rank.1 {
                 best = Some((i, j))
                 rank = (same, at)
@@ -483,7 +500,7 @@ pub fn receive_members(
         map.insert(mut seen, clone(fingerprint), true)
         let name = member_name(program, fingerprint)
         for j in 0u64 .. list.len(shelf) {
-            if let Some(at) = find(shelf[j].index, name) {
+            if let Some(at) = find(shelf[j], name) {
                 list.push(mut places[j], (at, list.len(wanted)))
                 list.push(mut wanted, clone(fingerprint))
                 list.push(mut found, None)
@@ -528,7 +545,7 @@ fn missing(
             && !std.list.any(
                 shelf,
                 scoped fn(pack: Shelved) -> bool {
-                    option.is_some(find(pack.index, name))
+                    option.is_some(find(pack, name))
                 },
             ) {
             list.push(mut entries, depot_pack.Entry(name: take name, payload: clone(part.data)))
@@ -536,7 +553,7 @@ fn missing(
     }
     let mut name = program_name(program)
     let recorded = match newest(shelf, program) {
-        Some((i, j)) => list.slice(shelf[i].index.entries[j].name, 0, 24) == name,
+        Some((i, j)) => list.slice(depot_pack.row_name(shelf[i].index, j), 0, 24) == name,
         None => false,
     }
     let mut rows: Bytes = []
