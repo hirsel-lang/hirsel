@@ -2014,6 +2014,145 @@ pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] 
     }
 }
 
+// Reuse address-taken classification for saved members whose authenticated
+// page and slot metadata are unchanged. Only recompiled members need to walk
+// their references. A changed source can still mark an unchanged target, so
+// those references are folded into the cached classification below.
+pkg fn shared_bodies_reuse(
+    inputs: Inputs,
+    members: List[member.Member],
+    old: Option[View[layout.Prior]],
+    facts: List[layout.BodyFacts],
+) -> List[u64] {
+    let Some(old) = old else {
+        return shared_bodies(inputs, members)
+    }
+    let n = list.len(members)
+    if old.rebound
+        || list.len(old.rows) != n
+        || list.len(old.addressed) != n
+        || member.symbol_count(old.old_by_origin) != n {
+        return shared_bodies(inputs, members)
+    }
+    for i in 0u64 .. n {
+        if member.symbol_get(old.old_by_origin, members[i].header.origin) != Some(i) {
+            return shared_bodies(inputs, members)
+        }
+    }
+    let places = places_of(inputs.index)
+    let mut addressed: List[bool] = []
+    ir.fill(mut addressed, n, false)
+    for i in 0u64 .. n {
+        if i < list.len(facts) && facts[i].same_slot {
+            addressed[i] = old.addressed[i]
+            continue
+        }
+        for r in members[i].refs {
+            if direct_branch(r.kind) {
+                continue
+            }
+            if let Some(slot) = function_place(places, inputs.index, r.target) && slot + 1 < n {
+                addressed[slot + 1] = true
+            }
+        }
+    }
+    let mut classes: List[u64] = list.with_capacity(n)
+    let mut heads: List[u64] = []
+    let mut chain: List[u64] = []
+    ir.fill(mut heads, n, n)
+    ir.fill(mut chain, n, n)
+    let mut candidates: List[u64] = []
+    for i in 0u64 .. n {
+        let item = view members[i]
+        let sym = item.header.origin
+        ir.push(mut classes, i)
+        let member.Function(_) = sym else {
+            continue
+        }
+        let Some(slot) = function_place(places, inputs.index, sym) else {
+            continue
+        }
+        if slot + 1 != i
+            || addressed[i]
+            || list.len(item.defs) != 1
+            || item.defs[0].symbol != sym
+            || item.defs[0].section != 0
+            || item.defs[0].offset != 0
+            || item.defs[0].extent != list.len(item.bytes)
+            || list.len(item.sections) != 1 {
+            continue
+        }
+        let family = view inputs.rows[slot].definition
+        let tag: u64 = match view family {
+            Named(
+                unit: unit,
+                name: name,
+            ) => int
+                .widen(crc32c.update(
+                crc32c.update(0, string.as_bytes(unit)),
+                string.as_bytes(name),
+            )),
+            Helper(action: a, ..) => int.widen(a),
+            _ => continue,
+        }
+        let key = (tag + list.len(item.bytes) * 31 + list.len(item.refs)) % n
+        let mut j = heads[key]
+        while j != n {
+            if list.len(item.bytes) == list.len(members[j].bytes)
+                && list.len(item.refs) == list.len(members[j].refs)
+                && same_family(family, inputs.rows[j - 1].definition) {
+                classes[i] = j
+                ir.push(mut candidates, i)
+                break
+            }
+            j = chain[j]
+        }
+        if j == n {
+            chain[i] = heads[key]
+            heads[key] = i
+        }
+    }
+    if list.is_empty(candidates) {
+        return []
+    }
+    list.fill_slice(mut heads, 0, n, n)
+    list.fill_slice(mut chain, 0, n, n)
+    loop {
+        let mut changes: List[(u64, u64)] = []
+        for i in candidates {
+            let first = classes[i]
+            if first == i {
+                continue
+            }
+            let mut j = if heads[first] == n {
+                first
+            } else {
+                heads[first]
+            }
+            let head = j
+            while j != n && !same_body(places, inputs.index, classes, members[i], members[j]) {
+                j = chain[j]
+            }
+            if j == n {
+                heads[first] = i
+                chain[i] = head
+                j = i
+            }
+            if j != first {
+                ir.push(mut changes, (i, j))
+            }
+        }
+        if list.is_empty(changes) {
+            return take classes
+        }
+        for (i, j) in changes {
+            heads[classes[i]] = n
+            chain[i] = n
+            classes[i] = j
+        }
+    }
+}
+
 // Where the code was written does not decide what it does, so `source` stays out.
 fn same_exec(a: member.Exec, b: member.Exec) -> bool {
     a.entry == b.entry
@@ -2079,8 +2218,13 @@ fn update_link(
     mut relink: u64,
 ) -> Result[Work, String] {
     let members = direct_check.proved(proved)
+    let prior = if let Some(old) = view s.old_link {
+        Some(view old)
+    } else {
+        None
+    }
     let owners = if inputs.object {
-        shared_bodies(inputs, members)
+        shared_bodies_reuse(inputs, members, prior, s.features)
     } else {
         []
     }
