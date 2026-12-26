@@ -425,7 +425,7 @@ fn raw_authority_reach(
 
 fn build_authority_diff_json(
     export_keys: List[String],
-    old_cards: Option[List[(String, hcompiler.check.RawLibraryCard)]],
+    old_cards: List[(String, hcompiler.check.RawLibraryCard)],
     new_cards: List[(String, hcompiler.check.RawLibraryCard)],
 ) -> Result[(String, bool), String] {
     let mut keys = clone(export_keys)
@@ -439,10 +439,7 @@ fn build_authority_diff_json(
         let Some(after) = find_card_opt(new_cards, key) else {
             continue
         }
-        let before = match old_cards {
-            Some(c) => find_card_opt(c, key),
-            None => None
-        }
+        let before = find_card_opt(old_cards, key)
         let before_kinds = match before {
             Some(b) => b.kinds,
             None => 0u32
@@ -572,12 +569,48 @@ type ProposeResult =
     PropOk(ProposalItem)
     | PropDiag(code: String, message: String, diagnostics_json: String)
 
+fn check_baseline(
+    req: dp_types.DpRequest,
+    baseline: dp_types.ResolvedGraph,
+    lock_path: String,
+    tests: bool,
+) -> Result[dp_check.CheckedWorkspace, String] {
+    let lock = dp_workspace.encode_lock_named(baseline.rows, lock_path)
+    let include_tests = tests || !dp_workspace.declares_test_dependencies(baseline.workspace)
+    let (prod_lock, test_lock) = if lock_path == "hirsel.test.lock" {
+        let prod = dp_workspace.resolve_workspace(
+            baseline.workspace,
+            req.pins,
+            false,
+            req.has_policy,
+        )?
+        (dp_workspace.encode_lock_named(prod.rows, "hirsel.lock"), Some(take lock))
+    } else {
+        (take lock, None)
+    }
+    match dp_check.check_workspace(
+        baseline,
+        req.files,
+        req.pins,
+        prod_lock,
+        test_lock,
+        include_tests,
+        req.std_capture,
+    )? {
+        dp_check.CheckOk(take c) => Ok(take c),
+        dp_check.CheckFailed(..) => {
+            Ok(dp_check.CheckedWorkspace(api: map.new(), cards: [], violations: []))
+        },
+    }
+}
+
 fn propose_one(
     req: dp_types.DpRequest,
     edited_files: List[(String, Bytes)],
     before_ws: dp_types.ParsedWorkspace,
     after_ws: dp_types.ParsedWorkspace,
     tests: bool,
+    mut original: Option[dp_check.CheckedWorkspace],
 ) -> Result[ProposeResult, String] {
     let lock_path = dp_workspace.lock_file_name(after_ws, tests)
     let baseline = dp_workspace.resolve_workspace(before_ws, req.pins, tests, req.has_policy)?
@@ -617,7 +650,7 @@ fn propose_one(
     }
 
     // Check trial workspace & CAP-10 authority ceilings.
-    let trial_checked = match dp_check.check_workspace(
+    let trial_checked = match dp_check.check_plan_workspace(
         trial,
         edited_files,
         req.pins,
@@ -625,6 +658,7 @@ fn propose_one(
         trial_test_lock,
         include_tests,
         req.std_capture,
+        false,
     )? {
         dp_check.CheckOk(take c) => take c,
         dp_check.CheckFailed(code: take c, message: take m, diagnostics_json: take dj) => {
@@ -640,31 +674,12 @@ fn propose_one(
         return Ok(PropDiag(code: take code, message: take msg, diagnostics_json: take diag_json))
     }
 
-    // Check baseline workspace for authority diff (ignore package check failures on baseline).
-    let base_lock_text = dp_workspace.encode_lock_named(baseline.rows, lock_path)
-    let base_include_tests = tests || !dp_workspace.declares_test_dependencies(baseline.workspace)
-    let (base_prod_lock, base_test_lock) = if lock_path == "hirsel.test.lock" {
-        let bprod_res = dp_workspace.resolve_workspace(before_ws, req.pins, false, req.has_policy)?
-        (dp_workspace.encode_lock_named(bprod_res.rows, "hirsel.lock"), Some(clone(base_lock_text)))
-    } else {
-        (clone(base_lock_text), None)
+    if option.is_none(original) && edited_files != req.files {
+        original = Some(check_baseline(req, baseline, lock_path, tests)?)
     }
-    let (
-        take old_cards,
-        take old_api,
-    ) = match dp_check.check_workspace(
-        baseline,
-        req.files,
-        req.pins,
-        base_prod_lock,
-        base_test_lock,
-        base_include_tests,
-        req.std_capture,
-    )? {
-        dp_check.CheckOk(
-            dp_check.CheckedWorkspace(cards: take cards, api: take api, ..),
-        ) => (Some(take cards), take api),
-        dp_check.CheckFailed(..) => (None, map.new::[String, source.api.Surface]()),
+    let old = match original {
+        Some(checked) => view checked,
+        None => view trial_checked,
     }
 
     // Build `files` and `bindings` diffs.
@@ -793,11 +808,11 @@ fn propose_one(
     let (
         exports_json,
         export_keys,
-    ) = build_exports_diff(old_rows, baseline, trial, old_api, trial_checked.api)
+    ) = build_exports_diff(old_rows, baseline, trial, old.api, trial_checked.api)
     let (
         authority_json,
         expanded,
-    ) = build_authority_diff_json(export_keys, old_cards, trial_checked.cards)?
+    ) = build_authority_diff_json(export_keys, old.cards, trial_checked.cards)?
 
     let mut plan_json = string.from("{\"workspace\":\"\",\"member\":")
     let mem_opt = match before_ws.selected_id {
@@ -880,7 +895,8 @@ pub fn serve_dp(
     let has_tests = dp_workspace.declares_test_dependencies(after_ws)
 
     let mut proposals: List[ProposalItem] = list.new()
-    match propose_one(req, edited_files, before_ws, after_ws, false)
+    let mut original: Option[dp_check.CheckedWorkspace] = None
+    match propose_one(req, edited_files, before_ws, after_ws, false, mut original)
         ?=> |take e| wire.Rejected(take e) {
         PropOk(take p) => list.push(mut proposals, take p),
         PropDiag(code: c, message: m, diagnostics_json: dj) => {
@@ -892,11 +908,10 @@ pub fn serve_dp(
         },
     }
     if has_tests {
-        let before2 = dp_workspace.parse_workspace(req.files, req.member, req.max_packages)
-            ?=> |take e| wire.Rejected(take e)
-        let after2 = dp_workspace.parse_workspace(edited_files, req.member, req.max_packages)
-            ?=> |take e| wire.Rejected(take e)
-        match propose_one(req, edited_files, before2, after2, true)
+        if dp_workspace.declares_test_dependencies(before_ws) {
+            original = None
+        }
+        match propose_one(req, edited_files, before_ws, after_ws, true, mut original)
             ?=> |take e| wire.Rejected(take e) {
             PropOk(take p) => list.push(mut proposals, take p),
             PropDiag(code: c, message: m, diagnostics_json: dj) => {
