@@ -16,7 +16,8 @@ type EmbedExit: plain {
     block: u32,
     result: u32,
     scope: u64,
-    target: u64
+    target: u64,
+    receiver: Option[source.syntax.ExprId],
 }
 
 fn in_exits(exits: List[EmbedExit], target: u64) -> bool {
@@ -457,7 +458,23 @@ fn profitable_inline(
     values: List[List[ir.ValueId]],
     indirect: List[bool],
 ) -> bool {
+    if pending_receiver(c, l, target) != None {
+        return true
+    }
     let facts = leaf_facts(m, c, mut l.program, target)
+    if facts & LEAF_EMBEDS == 0 {
+        let Some(x) = callback_consumer(m, c, mut l, target) else {
+            return false
+        }
+        let Some(cost) = callback_inline_cost(m, c, mut l, target, x) else {
+            return false
+        }
+        if l.growth + cost > INLINE_GROWTH {
+            return false
+        }
+        l.growth += cost
+        return true
+    }
     let tier: u64 = int.widen(facts / LEAF_COST)
     let mut limit = 44u64
     if facts & LEAF_SINGLE != 0 {
@@ -600,6 +617,214 @@ fn profitable_inline(
     false
 }
 
+fn pending_receiver(c: check.Checked, l: Lower, f: u64) -> Option[source.syntax.ExprId] {
+    if list.is_empty(l.exits) {
+        return None
+    }
+    let x = l.exits[list.len(l.exits) - 1].receiver?
+    if int.widen::[u32, u64](c.target[int.widen(x.index)]) == f {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+fn callback_consumer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    f: u64,
+) -> Option[source.syntax.ExprId] {
+    if l.program.tasks
+        || l.program.component_headers != None
+        || map.is_empty(l.program.callbacks)
+        || f >= list.len(m.functions)
+        || !list.is_empty(l.exits)
+        || check.inline_unread(m, c, f)
+        || check.runs_check(c, f) {
+        return None
+    }
+    let sig = signature_of(c, mut l.program, f)
+    if !types.is_integer(sig.result) || list.len(sig.params) > machine.ARGS {
+        return None
+    }
+    let def = view m.functions[f]
+    if check.signature_only(def)
+        || def.waits
+        || def.test
+        || def.codec_value
+        || def.generics.len != 0
+        || !check.embeds_calls(m, def)
+        || check.free_turns(m, def)
+        || check.native_unit(m, def.unit) {
+        return None
+    }
+    let body = embedded_body(m, mut l.program, f)
+    let Block(stmts: stmts, tail: Some(tail), ..) = source.syntax.expr(m, body) else {
+        return None
+    }
+    let Match(subject: x, arms: arms, ..) = source.syntax.expr(m, tail) else {
+        return None
+    }
+    let at: u64 = int.widen(x.index)
+    if stmts.len != 0
+        || arms.len > 8
+        || arms_have_guard(m, arms)
+        || c.kind[at] != check.FUNCTION
+        || !types.plain(m, c.tys, c.field_ty, c.types[at]) {
+        return None
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    for j in check.low(args) .. check.high(args) {
+        let arg = m.args[j]
+        let kind = c.kind[int.widen(arg.value.index)]
+        if arg.mode != source.syntax.PLAIN
+            || !(kind == check.LOCAL || kind == check.FUNCTION_VALUE) {
+            return None
+        }
+    }
+    let _ = callback_slot(m, c, mut l, c.target[at], args)?
+    Some(x)
+}
+
+fn callback_input(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if types.is_integer(t) {
+        return true
+    }
+    if !is_slice_param(c, t) {
+        return false
+    }
+    let Some(el) = types.element(c.tys, t) else {
+        return false
+    }
+    types.plain(m, c.tys, c.field_ty, el)
+}
+
+// Price both bodies together. The normal trial would leave the variant out of line,
+// hiding its loop and charging the caller only for the match.
+fn callback_inline_cost(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    caller: u64,
+    x: source.syntax.ExprId,
+) -> Option[u64] {
+    let f: u64 = int.widen(c.target[int.widen(x.index)])
+    if f >= list.len(m.functions)
+        || f == l.law_caller
+        || check.inline_unread(m, c, f)
+        || check.runs_check(c, f)
+        || on_cycle(mut l.program, f)
+        || on_cycle(mut l.program, caller)
+        || is_view_ptr(mut l.program, f)
+        || list.len(l.inlined) + 2 > INLINE_ROWS
+        || !numbered(m, c, mut l, caller)
+        || !numbered(m, c, mut l, f) {
+        return None
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let sig = signature_of(c, mut l.program, f)
+    let n = words(m, c, sig.result)
+    if n <= 2 || n > 16 || int.widen::[u32, u64](args.len) != list.len(sig.params) {
+        return None
+    }
+    for target in [caller, f] {
+        let s = signature_of(c, mut l.program, target)
+        for i in 0u64 .. list.len(s.params) {
+            if s.modes[i] != source.syntax.PLAIN {
+                return None
+            }
+            let t = s.params[i]
+            if target == f && types.scoped_callable(c.tys, t) {
+                if c.kind[int.widen(check.arg(m, args, i).value.index)] != check.FUNCTION_VALUE {
+                    return None
+                }
+            } else if !callback_input(m, c, t) {
+                return None
+            }
+        }
+    }
+    let outer = check.checkpoint_nodes(m, caller)
+    let nodes = check.checkpoint_nodes(m, f)
+    let cost = list.len(outer.exprs)
+        + list.len(outer.pats)
+        + list.len(nodes.exprs)
+        + list.len(nodes.pats)
+    if cost > INLINE_GROWTH || !list.is_empty(outer.stmts) {
+        return None
+    }
+    for id in outer.exprs {
+        match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
+            Block(..) | Match(..) | Name(..) | Literal(..) | Binary(..) => {}
+            Call(
+                args: r,
+                ..,
+            ) if id == x.index || c.kind[int.widen(id)] == check.FAIL && r.len == 1 => {}
+            _ => return None,
+        }
+    }
+    for id in nodes.stmts {
+        let k: u64 = int.widen(id)
+        match m.stmts[k] {
+            Let(..) => {
+                if c.binds[k] == check.NONE
+                    || !types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(c.binds[k])]) {
+                    return None
+                }
+            }
+            Assign(target: dest, ..) => {
+                if c.kind[int.widen(dest.index)] != check.LOCAL
+                    || !types.plain(m, c.tys, c.field_ty, type_at(c, dest)) {
+                    return None
+                }
+            }
+            Eval(..) => {}
+        }
+    }
+    for id in nodes.exprs {
+        let k: u64 = int.widen(id)
+        match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
+            Name(..)
+                | Literal(..)
+                | Block(..)
+                | For(..)
+                | Interval(..)
+                | Binary(..)
+                | Tuple(..)
+                | If(..)
+                | Return(..)
+                | Field(..) => {}
+            Index(..) if types.plain(m, c.tys, c.field_ty, c.types[k]) => {}
+            Call(args: r, ..) => {
+                for j in check.low(r) .. check.high(r) {
+                    if m.args[j].mode != source.syntax.PLAIN {
+                        return None
+                    }
+                }
+                let op = c.kind[k]
+                if op != check.VARIANT
+                    && op != check.LIST_IS_EMPTY
+                    && op != check.LIST_LEN
+                    && op != check.LIST_SLICE
+                    && op != check.SAME_WORDS
+                    && op != check.WRAPPING
+                    && !(
+                        (op == check.CALL_VALUE || op == check.FUNCTION)
+                            && types.plain(m, c.tys, c.field_ty, c.types[k])
+                    ) {
+                    return None
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(cost)
+}
+
 // Whether this call is lowered as the callee's body.
 fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
     if !l.embed || c.observe_laws || l.fail != None {
@@ -653,6 +878,13 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         return false
     }
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
+        if !lifted
+            && (
+                pending_receiver(c, l, target) != None
+                    || callback_consumer(m, c, mut l, target) != None
+            ) {
+            return true
+        }
         if l.program.forward.trace {
             let (why, blocker) = check.inline_refusal(m, c, target)
             note_inline_refusal(m, c, mut l, target, why, blocker)
@@ -877,11 +1109,40 @@ fn embedded_with_env(
         }
     }
     let scope = list.len(l.scope)
+    let receiver = if !lifted
+        && list.is_empty(l.exits)
+        && !map.is_empty(l.program.callbacks)
+        && embeddable(m, c, mut l.program, target) == None {
+        callback_consumer(m, c, mut l, target)
+    } else {
+        None
+    }
+    if let Some(x) = pending_receiver(c, l, target) {
+        if let Call(args: args, ..) = source.syntax.expr(m, x) {
+            l.callback_base = ir.narrow(base)
+            l.callback_args = check.callback_arguments(m, c, args, sig, check.NONE, [])
+        }
+    }
     ir.push(
         mut l.exits,
-        EmbedExit(block: check.NONE, result: sig.result, scope: scope, target: target),
+        EmbedExit(
+            block: check.NONE,
+            result: sig.result,
+            scope: scope,
+            target: target,
+            receiver: receiver,
+        ),
     )
-    let res = sub(m, c, mut l, body)
+    let res = if let Some(x) = receiver {
+        let f = c.target[int.widen(x.index)]
+        // Suppress only this variant lookup so the matched call reaches embedded_with_env.
+        let plan = option.unwrap(ir.map_remove(mut l.program.callbacks, f))
+        let result = sub(m, c, mut l, body)
+        ir.map_insert(mut l.program.callbacks, f, take plan)
+        take result
+    } else {
+        sub(m, c, mut l, body)
+    }
     let exit = option.unwrap(ir.pop(mut l.exits))
     l.callback_base = prev_cb_base
     l.callback_args = take prev_cb_args

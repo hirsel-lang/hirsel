@@ -1367,6 +1367,259 @@ fn mask_fits(b: ir.Body, defs: List[u64], q: MaskBound, t: u64) -> Option[bool] 
     }
 }
 
+fn small_increment(b: ir.Body, defs: List[u64], v: ir.ValueId) -> bool {
+    let source = match mask_inst(b, defs, v) {
+        Some(ir.Binary(op: ir.Shr, ty: ir.U8 | ir.U16 | ir.U32 | ir.U64, left: x, ..)) => x,
+        _ => v,
+    }
+    match mask_inst(b, defs, source) {
+        Some(ir.Const(bits: n, ..)) => n <= 4294967295,
+        Some(ir.Read(address: a, ..)) => {
+            let steps = b.addresses[int.widen(a.id)].steps
+            if steps.len == 0 {
+                return false
+            }
+            match b.steps[ir.end(steps) - 1] {
+                ir.Byte(_) => true,
+                ir.Lane(width: w, signed: false, ..) => w <= 4,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+// Every checked addition must complete on the incoming edge. A positive term
+// makes the whole advance strict. Four u32 increments plus one more fit in u64.
+fn checked_advance(
+    b: ir.Body,
+    defs: List[u64],
+    insts: ir.Range,
+    value: ir.ValueId,
+) -> Option[(ir.ValueId, bool)] {
+    let mut v = value
+    let mut small = true
+    for _ in 0u64 .. 4 {
+        let at = defs[ir.value_name(v)]
+        if at < int.widen(insts.start) || at >= ir.end(insts) {
+            return None
+        }
+        let ir.Binary(
+            op: ir.Add,
+            ty: ir.U64,
+            left: base,
+            right: delta,
+            fail: Some(_),
+            ..,
+        ) = b.insts[at] else {
+            return None
+        }
+        small = small && small_increment(b, defs, delta)
+        if let Some(ir.Const(bits: n, ..)) = mask_inst(b, defs, delta) && n > 0 {
+            return Some((base, small))
+        }
+        v = base
+    }
+    None
+}
+
+fn advance_base(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[(ir.ValueId, bool)] {
+    if t == 0
+        || f.exc[t]
+        || list.len(f.preds[t]) < 2
+        || list.len(f.preds[t]) > 16
+        || !list.is_empty(f.headers) && f.headers[t] {
+        return None
+    }
+    let mut bounded = true
+    let mut base: Option[ir.ValueId] = None
+    for p in f.preds[t] {
+        let ir.Jump(out) = b.blocks[p].term else {
+            return None
+        }
+        let edge = b.edges[int.widen(out.id)]
+        if edge.args.len != 1 || int.widen::[u32, u64](edge.target.id) != t {
+            return None
+        }
+        let v = b.pool[int.widen(edge.args.start)]
+        if let Some(ir.Const(bits: 0, ..)) = mask_inst(b, defs, v) {
+            continue
+        }
+        let (start, small) = checked_advance(b, defs, b.blocks[p].insts, v)?
+        bounded = bounded && small
+        if base != None && base != Some(start) {
+            return None
+        }
+        base = Some(start)
+    }
+    // A parameter dominating the join has the same value along every incoming path.
+    let v = base?
+    let mut at = f.idom[t]
+    while at != PR_NONE && at != t {
+        if pr_param_index(b, at, v) != PR_NONE {
+            return Some((v, bounded))
+        }
+        if f.idom[at] == at {
+            break
+        }
+        at = f.idom[at]
+    }
+    None
+}
+
+fn fold_advance(
+    mut b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    start: u64,
+    base: ir.ValueId,
+    end: ir.ValueId,
+    bounded: bool,
+) {
+    let mut last: Option[(ir.ValueId, ir.ValueId)] = None
+    let mut index: Option[ir.ValueId] = None
+    for u in f.order {
+        if !pr_dominates(f.idom, start, u) {
+            continue
+        }
+        let insts = b.blocks[u].insts
+        for k in int.widen(insts.start) .. ir.end(insts) {
+            match b.insts[k] {
+                ir.Compare(op: op, ty: ir.U64, result: r, left: a, right: z) => {
+                    if op == ir.Le && a == base && z == end {
+                        b.insts[k] = ir.Const(result: r, bits: 1)
+                    } else if op == ir.Lt && last == Some((a, z)) {
+                        b.insts[k] = ir.Const(result: r, bits: 1)
+                        if uses[ir.value_name(a)] == 2 {
+                            index = Some(a)
+                        }
+                    }
+                }
+                ir.Binary(
+                    op: op,
+                    ty: ir.U64,
+                    result: r,
+                    left: len,
+                    right: delta,
+                    fail: Some(_),
+                ) => {
+                    let Some(
+                        ir.Binary(op: ir.Sub, ty: ir.I64, left: z, right: a, fail: None, ..),
+                    ) = mask_inst(b, defs, len) else {
+                        continue
+                    }
+                    if z != end || a != base {
+                        continue
+                    }
+                    if op == ir.Sub {
+                        let Some(ir.Const(bits: 1, ..)) = mask_inst(b, defs, delta) else {
+                            continue
+                        }
+                        last = Some((r, len))
+                    } else if op != ir.Add || !bounded || !small_increment(b, defs, delta) {
+                        continue
+                    }
+                    b.insts[k] = word_op(op, r, len, delta)
+                }
+                ir.Binary(
+                    op: ir.Add,
+                    ty: ir.I64,
+                    result: r,
+                    left: ptr,
+                    right: i,
+                    fail: None,
+                ) if index == Some(i) => {
+                    let Some(
+                        ir.Binary(
+                            op: ir.Add,
+                            ty: ir.I64,
+                            left: data,
+                            right: offset,
+                            fail: None,
+                            ..,
+                        ),
+                    ) = mask_inst(b, defs, ptr) else {
+                        continue
+                    }
+                    if offset != base {
+                        continue
+                    }
+                    // The comparison was the only other use. Rebase the index and
+                    // address together: (data + base) + ((end - base) - 1).
+                    let at = defs[ir.value_name(i)]
+                    let ir.Binary(right: one, ..) = b.insts[at] else {
+                        continue
+                    }
+                    b.insts[at] = word_op(ir.Sub, i, end, one)
+                    b.insts[k] = word_op(ir.Add, r, data, i)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn advance_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64], tests: List[u64]) -> bool {
+    let mut uses = pr_uses(b)
+    for t in tests {
+        let Some((param, op, ir.U64, 0)) = pr_literal_test(b, t) else {
+            continue
+        }
+        if op != ir.Eq && op != ir.Ne {
+            continue
+        }
+        let Some((base, bounded)) = advance_base(b, f, defs, t) else {
+            continue
+        }
+        let ir.Branch(condition: cond, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let (zero, more) = if op == ir.Eq {
+            (y, n)
+        } else {
+            (n, y)
+        }
+        let edge = b.edges[int.widen(more.id)]
+        let start: u64 = int.widen(edge.target.id)
+        if start == 0
+            || !f.tested[start]
+            || b.blocks[start].params.len != 1
+            || edge.args.len != 1
+            || b.pool[int.widen(edge.args.start)] != param
+            || b.edges[int.widen(zero.id)].args.len != 0 {
+            continue
+        }
+        let ir.Const(result: lit, ..) = b.insts[int.widen(b.blocks[t].insts.start)] else {
+            continue
+        }
+        if uses[ir.value_name(param)] != 2
+            || uses[ir.value_name(lit)] != 1
+            || uses[ir.value_name(cond)] != 1 {
+            continue
+        }
+        let end = ir.param(b, start, 0)
+        fold_advance(mut b, f, defs, uses, start, base, end, bounded)
+        for p in f.preds[t] {
+            let ir.Jump(out) = b.blocks[p].term else {
+                continue
+            }
+            let e: u64 = int.widen(out.id)
+            let incoming = b.edges[e]
+            let v = b.pool[int.widen(incoming.args.start)]
+            let dest = if let Some(ir.Const(bits: 0, ..)) = mask_inst(b, defs, v) {
+                zero
+            } else {
+                more
+            }
+            let bypass = pr_bypass(mut b, mut uses, incoming, t, dest)
+            b.edges[e] = bypass
+        }
+        return true
+    }
+    false
+}
+
 fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
     if b.source == 0 || list.len(b.origins) != list.len(b.insts) {
         return false
@@ -1377,6 +1630,7 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
     let mut end = PR_NONE
     let mut checked = false
     let mut masked = false
+    let mut subtract = false
     for inst in b.insts {
         match inst {
             ir.Binary(op: ir.Add, ty: ir.U64, result: r, fail: Some(_), ..) => {
@@ -1384,6 +1638,9 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
             }
             ir.Compare(op: ir.Le, ty: ir.U64, left: l, ..) if ir.value_name(l) == end => {
                 checked = true
+            }
+            ir.Binary(op: ir.Sub, ty: ir.U64, fail: Some(_), ..) => {
+                subtract = true
             }
             ir.Binary(op: ir.BitAnd, ty: ir.U64, ..) => {
                 masked = true
@@ -1394,10 +1651,24 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
             break
         }
     }
-    if !checked || !masked {
+    let mut tests: List[u64] = []
+    if end != PR_NONE && subtract {
+        for t in f.order {
+            if let Some((_, ir.Eq | ir.Ne, ir.U64, 0)) = pr_literal_test(b, t) {
+                ir.push(mut tests, t)
+            }
+        }
+    }
+    if (!checked || !masked) && list.is_empty(tests) {
         return false
     }
     let Some(take defs) = bound_defs(b, f) else {
+        return false
+    }
+    if !list.is_empty(tests) && advance_bounds(mut b, f, defs, tests) {
+        return true
+    }
+    if !checked || !masked {
         return false
     }
     let mut bounds: List[MaskBound] = []
