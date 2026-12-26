@@ -43,7 +43,7 @@ pub opaque type TrailerCapture: key + send {
 /// Rows have 20 bytes, padded with spaces (not token bytes). '*' marks a prefix.
 const TRAILER_DENY: u64 = 0x1fffffff
 
-fn deny_step(mask: u64, at: u64, byte: u8) -> u64 noalloc {
+fn deny_later(mask: u64, at: u64, byte: u8) -> u64 noalloc {
     if at >= 20 {
         return mask & 7
     }
@@ -440,6 +440,51 @@ fn discard_trailers(mut d: Decoder) noalloc {
     }
 }
 
+const FIRST_BYTE_DENY: Inline[
+    u64,
+    26,
+] = [
+    0x200,
+    0,
+    0x10a1e0,
+    0,
+    0x10,
+    0,
+    0,
+    0xa,
+    0x5,
+    0,
+    0x200000,
+    0x20000,
+    0x8000000,
+    0,
+    0,
+    0x10401400,
+    0,
+    0xc0000,
+    0x4000,
+    0x3800000,
+    0x4000000,
+    0x10000,
+    0x800,
+    0,
+    0,
+    0,
+]
+
+fn deny_step(mask: u64, at: u64, byte: u8) -> u64 noalloc {
+    if mask == 0 {
+        return 0
+    }
+    if at == 0 {
+        if byte < b'a' || byte > b'z' {
+            return 0
+        }
+        return FIRST_BYTE_DENY[byte - b'a']
+    }
+    deny_later(mask, at, byte)
+}
+
 fn scan_name_byte(mut scan: TrailerScan, capture: Option[TrailerCapture], c: u8) noalloc {
     let byte = int.to_ascii_lower(c)
     scan.deny = deny_step(scan.deny, scan.at, byte)
@@ -483,23 +528,58 @@ fn scan_colon(mut scan: TrailerScan, mut capture: Option[TrailerCapture]) -> u16
     0
 }
 
-fn scan_value_byte(scan: TrailerScan, mut capture: Option[TrailerCapture], c: u8) -> bool noalloc {
+fn scan_trailer_slice(
+    scan: TrailerScan,
+    mut capture: Option[TrailerCapture],
+    input: Bytes,
+    start: u64,
+    stop_at: u64,
+) -> u64 noalloc {
+    let mut limit = stop_at
+    if let Some(_) = scan.matched {
+        if let Some(cap) = capture {
+            limit = start + order.min(stop_at - start, cap.limits.bytes - cap.used)
+        }
+    }
+    let mut end = start
+    if limit - end >= 32 {
+        let space: Simd[u8, 32] = simd.splat(32)
+        let del: Simd[u8, 32] = simd.splat(127)
+        while limit - end >= 32 {
+            let chunk: Simd[u8, 32] = list.lanes(input, end)
+            let stop = simd.bitmask(simd.lt(chunk, space) | simd.eq(chunk, del))
+            if stop != 0 {
+                end += int.widen(int.trailing_zeros(stop))
+                break
+            }
+            end += 32
+        }
+    }
+    while end < limit && http_connection_fields.field_value(input[end]) {
+        end += 1
+    }
     if let Some(_) = scan.matched {
         if let Some(mut cap) = capture {
-            if cap.used == cap.limits.bytes {
-                return false
+            cap.used += end - start
+            let mut first = start
+            if cap.start == list.len(cap.data.slab) {
+                while first < end && http_connection_fields.whitespace(input[first]) {
+                    first += 1
+                }
             }
-            cap.used += 1
-            let ows = http_connection_fields.whitespace(c)
-            if c != 13 && (!ows || cap.start != list.len(cap.data.slab)) {
-                let _ = list.push_within(mut cap.data.slab, c)
-                if !ows {
-                    cap.end = list.len(cap.data.slab)
+            if first < end {
+                let _ = list.append_within(mut cap.data.slab, list.slice(input, first, end))
+                let mut last = end
+                while last > first && http_connection_fields.whitespace(input[last - 1]) {
+                    last -= 1
+                }
+                if last > first {
+                    cap.end = list.len(cap.data.slab) - (end - last)
                 }
             }
         }
     }
-    true
+    end - start
 }
 
 fn scan_line_end(scan: TrailerScan, mut capture: Option[TrailerCapture]) -> bool noalloc {
@@ -566,14 +646,21 @@ fn scan_trailer(
             }
         },
         TrailerValue => {
-            if c == 13 {
-                scan.phase = TrailerLf
-            } else if !http_connection_fields.field_value(c) {
-                return Error(400)
-            }
-            if !scan_value_byte(scan, mut capture, c) {
+            if c != 13 {
+                if !http_connection_fields.field_value(c) {
+                    return Error(400)
+                }
                 return Error(431)
             }
+            if let Some(_) = scan.matched {
+                if let Some(mut cap) = capture {
+                    if cap.used == cap.limits.bytes {
+                        return Error(431)
+                    }
+                    cap.used += 1
+                }
+            }
+            scan.phase = TrailerLf
         },
         TrailerLf => {
             if c != 10 {
