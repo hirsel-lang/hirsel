@@ -2164,6 +2164,152 @@ fn serve_requests_a_linux_shell_and_defers_without_one() waits {
     }
 }
 
+// What `code`, the binder's native text, leaves in each word it writes: the function whose
+// descriptor it stores there.
+fn bound_words(image: hirsel_mod.Image, start: u64, code: Bytes, arm: bool) -> List[(u64, String)] {
+    let described = scoped fn(at: u64) -> Option[String] {
+        for f in image.text_fixups {
+            if int.widen::[u32, u64](f.site) != start + at {
+                continue
+            }
+            for d in image.data_fixups {
+                if int.widen::[u32, u64](d.site) != f.addend || d.kind != 7 {
+                    continue
+                }
+                for i in 0u64 .. list.len(image.spans) {
+                    if int.widen::[u32, u64](image.spans[i].start) == d.addend {
+                        return Some(result.unwrap(std.string.from_utf8(clone(image.names[i]))))
+                    }
+                }
+            }
+        }
+        None
+    }
+    let mut held: Map[u64, String] = map.new()
+    let mut out: List[(u64, String)] = []
+    if arm {
+        // Constants, and the addresses made by adding one to a pointer.
+        let mut known: Map[u64, u64] = map.new()
+        for i in 0u64 .. list.len(code) / 4 {
+            let word: u32 = list.word_le(code, i * 4)
+            let rd: u64 = int.widen(word & 31)
+            let rn: u64 = int.widen(word >> 5 & 31)
+            let rm: u64 = int.widen(word >> 16 & 31)
+            if let Some(take name) = described(i * 4) {
+                map.insert(mut held, rd, take name)
+            } else if word & 0xFFE0FFE0 == 0xAA0003E0 {
+                // mov
+                if let Some(name) = map.get(held, rm) {
+                    let moved = clone(name)
+                    map.insert(mut held, rd, take moved)
+                } else {
+                    let _ = map.remove(mut held, rd)
+                }
+            } else if word & 0xFFE00000 == 0xD2800000 {
+                // movz
+                map.insert(mut known, rd, int.widen(word >> 5 & 0xFFFF))
+            } else if word & 0xFFE0FC00 == 0x8B000000 {
+                // add
+                if let Some(by) = option.copied(map.get(known, rm)) {
+                    map.insert(mut known, rd, by)
+                }
+            } else if word & 0xFFC00000 == 0xF9400000 {
+                // ldr
+                let _ = map.remove(mut known, rd)
+                let _ = map.remove(mut held, rd)
+            } else if word & 0xFFC00000 == 0xF9000000 {
+                // str
+                if let Some(name) = map.get(held, rd) {
+                    let base = option.unwrap_or(option.copied(map.get(known, rn)), 0)
+                    let field: u64 = int.widen((word >> 10 & 0xFFF) * 8)
+                    list.push(mut out, (base + field, clone(name)))
+                }
+            }
+        }
+        return take out
+    }
+    for x in result.unwrap(hcompiler.direct_check.decode(code)) {
+        if x.opcode != 0x89 && x.opcode != 0x8D || code[x.at] & 0xF8 != 0x48 {
+            continue
+        }
+        let form = code[x.at + 2]
+        let register: u64 = int.widen((code[x.at] & 4) << 1 | form >> 3 & 7)
+        if x.opcode == 0x8D {
+            if let Some(take name) = described(x.at + 3) {
+                map.insert(mut held, register, take name)
+            }
+        } else if let Some(name) = map.get(held, register) {
+            let end = x.at + x.len
+            let offset: u64 = match form >> 6 {
+                0 => 0,
+                1 => int.widen(code[end - 1]),
+                2 => int.widen(list.word_le::[u32](code, end - 4)),
+                _ => fail("a descriptor moved between registers"),
+            }
+            list.push(mut out, (offset, clone(name)))
+        }
+    }
+    take out
+}
+
+// Runner's own accessors hold zero until the binder's wrapper replaces them, and the shell
+// refuses a zero word as NoEntry before it enters the Place.
+@test
+fn a_dedicated_binder_leaves_both_accessors_in_its_table() {
+    for (
+        triple,
+        arm,
+    ) in [("x86_64-unknown-linux-gnu", false), ("aarch64-unknown-linux-gnu", true)] {
+        let mut opts = recipe_options()
+        opts.target = clone(triple)
+        let source = serve_capture(
+            "fn serve(clock: Clock, _tasks: Tasks, entry: places.ServingEntry) -> Result[(), Exit] waits { Ok(()) }",
+            "configure",
+            "let _ = runner.store_place()",
+        )
+        let plan = result.unwrap(hcompiler.release.prepare(source, "app", b"", opts))
+        let groups = result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry))
+        let publication = result
+            .unwrap(hcompiler.release.emit_recipe_from_normalized(plan, take groups, b""))
+        let mut d = admission.publication.debit(place_limits(), publication.root)
+        let candidate = result
+            .unwrap(admission.publication.decode_recipe_bundle(
+            hcompiler.release.closure(publication),
+            mut d,
+        ))
+        let held = result.unwrap(checked_objects(candidate))
+        let mut picks: Option[hcompiler.native.RecipeCode] = None
+        let process = match runtime_process(held, [], false, mut picks, mut d) {
+            Ok(take process) => take process,
+            Error(take why) => fail(error_text(why)),
+        }
+        let a = option.unwrap(process.activation)
+        let image = view process.image
+        let mut words: List[(u64, String)] = []
+        for span in image.spans {
+            if span.start == a.binder {
+                let start: u64 = int.widen(span.start)
+                let code = list.slice(image.text, start, start + int.widen(span.length))
+                words = bound_words(image, start, code, arm)
+            }
+        }
+        for (at, name) in [(a.fact, "bound_fact"), (a.release, "bound_release")] {
+            let mut stored: List[String] = []
+            for (offset, function) in words {
+                if offset == at {
+                    list.push(mut stored, clone(function))
+                }
+            }
+            assert(
+                list.len(stored) == 1
+                    && string.contains(
+                        stored[0], "/\(name)%24",
+                    ), "\(triple): \(name) is not the only word stored at \(at)",
+            )
+        }
+    }
+}
+
 @test
 fn a_serve_root_publishes_its_place_and_admission_admits_it() waits {
     let mut plan = serve_plan(
