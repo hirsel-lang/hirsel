@@ -549,9 +549,11 @@ fn a_release_edit_leaves_cached_columns_unread() {
 fn card_edit(
     mut prior: check.Checkpoint,
     text: String,
-) -> (String, List[(String, source.lex.Span, check.Finding)]) {
+    allowed: check.GrantSet,
+) -> (String, List[(String, source.lex.Span, check.Finding)], Option[Inline[u32, 8]]) {
     let mut m = read_resumed(text)
     let mut row = resumed_entry(m, 16777216)
+    row.ceilings[0].allowed = allowed
     row.ceilings[0].span = source.lex.Span(start: 17, len: 5)
     let next = check.checkpoint_input(m, Some(clone(row)))
     let mut made = check.no_checkpoint()
@@ -589,20 +591,22 @@ fn card_edit(
     } else {
         "new"
     }
-    (take path, take refusals)
+    (take path, take refusals, stats.proof_digest)
 }
 
 @test
 fn dependency_cards_follow_replaced_calls_and_function_values_through_recovery() {
     let start =
-        #|pub fn main() -> Result[(), Exit] { Ok(()) }
+        #|pub fn main() -> Result[(), Exit] { let _ = same(2u64); Ok(()) }
+        #|fn same[T](x: T) -> u64 { 8 }
         #|// far
         #|pub fn exported() -> u64 { relay() }
+        #|pub fn companion() -> u64 { 13 }
         #|fn relay() -> u64 { leaf() }
         #|fn leaf() -> u64 { 2 }
         #|
     let mut prior = check.no_checkpoint()
-    let (_, first) = card_edit(mut prior, start)
+    let (_, first, _) = card_edit(mut prior, start, check.no_grants())
     assert(list.is_empty(first))
     let clean = swap(start, "{ 2 }", "{ 3 }")
     let denied = "{ let _ = provide.clock(0, 0); 3 }"
@@ -610,6 +614,7 @@ fn dependency_cards_follow_replaced_calls_and_function_values_through_recovery()
     let detached = swap(clean, "{ leaf() }", "{ 7 }")
     let hidden = swap(detached, "{ 3 }", denied)
     let reference = swap(hidden, "{ 7 }", "{ let f: fn() -> u64 = leaf; f() }")
+    let captured = swap(hidden, "{ 7 }", "{ let f: fn() -> u64 = leaf; let _ = f; 7 }")
     for (
         text,
         refuses,
@@ -621,17 +626,20 @@ fn dependency_cards_follow_replaced_calls_and_function_values_through_recovery()
         (clone(hidden), false),
         (clone(direct), true),
         (clone(reference), true),
+        (clone(captured), true),
         (clone(hidden), false),
         (clone(detached), false),
         (clone(clean), false),
     ] {
         let mut fresh = check.no_checkpoint()
-        let (_, expected) = card_edit(mut fresh, text)
-        let (path, actual) = card_edit(mut prior, text)
+        let (_, expected, clean_digest) = card_edit(mut fresh, text, check.no_grants())
+        let replay = replay_dependency_edit(prior, text)
+        let (path, actual, digest) = card_edit(mut prior, text, check.no_grants())
         if expected != actual {
             fail("different findings after \(text) on \(path)")
         }
         if refuses {
+            assert(replay == Error("dependency_refusal"))
             if path != "refused" {
                 fail("expected ceiling refusal, got \(path)")
             }
@@ -649,6 +657,11 @@ fn dependency_cards_follow_replaced_calls_and_function_values_through_recovery()
             if !list.is_empty(actual) || path != "reused" {
                 fail("expected reuse, got \(path) after \(text)")
             }
+            let Ok(saved) = view replay else {
+                fail("dependency replay fell back after \(text)")
+            }
+            assert(check.facts_part(prior.facts, 6) == Some(clone(saved)))
+            assert(digest != None && digest == clean_digest)
             same_proofs(prior, fresh, text)
             assert(list.len(prior.proofs) == list.len(fresh.proofs))
         }
@@ -656,14 +669,62 @@ fn dependency_cards_follow_replaced_calls_and_function_values_through_recovery()
     let mut damaged = clone(prior)
     let last = list.len(damaged.facts) - 1
     damaged.facts[last] = damaged.facts[last] ^ 1
-    let (why, broken) = card_edit(mut damaged, direct)
+    let (why, broken, _) = card_edit(mut damaged, direct, check.no_grants())
     assert(why == "PageDamaged" && list.len(broken) == 1 && broken[0].2.rule == "CAP-10")
 
     // A checkpoint with just the ordinary facts is not proof of an empty reach.
     let own = option.unwrap(check.facts_part(prior.facts, 0))
     list.truncate(mut prior.facts, 48 + list.len(own))
-    let (path, missing) = card_edit(mut prior, direct)
+    let (path, missing, _) = card_edit(mut prior, direct, check.no_grants())
     assert(path == "PageDamaged" && list.len(missing) == 1 && missing[0].2.rule == "CAP-10")
+}
+
+fn replay_dependency_edit(prior: check.Checkpoint, text: String) -> Result[Bytes, String] {
+    let mut m = read_resumed(text)
+    let mut row = resumed_entry(m, 16777216)
+    let next = check.checkpoint_input(m, Some(clone(row)))
+    let declared = list.len(m.functions)
+    let mut changed: List[bool] = []
+    for i in 0u64 .. declared {
+        list.push(mut changed, next.bodies[i] != prior.bodies[i])
+    }
+    let ceilings = replace(mut row.ceilings, [])
+    let Ok(c) = check.check_entry(mut m, Some(row)) else {
+        fail("could not check dependency without the ceiling")
+    }
+    assert(list.len(m.functions) > declared)
+    check.replay_card_rows(
+        m,
+        c.kind,
+        c.target,
+        c.unread,
+        c.spans,
+        ceilings,
+        changed,
+        declared,
+        prior.facts,
+    )
+}
+
+@test
+fn dependency_cards_recheck_changed_grants_even_without_a_body_edit() {
+    let text =
+        #|pub fn main() -> Result[(), Exit] { Ok(()) }
+        #|// far
+        #|pub fn exported() -> u64 { relay() }
+        #|fn relay() -> u64 { let _ = provide.clock(0, 0); 3 }
+        #|
+    let mut prior = check.no_checkpoint()
+    let grant = check.grant_of(check.GrantClock)
+    let (_, first, _) = card_edit(mut prior, text, grant)
+    assert(list.is_empty(first))
+    let mut fresh = check.no_checkpoint()
+    let (_, expected, _) = card_edit(mut fresh, text, check.no_grants())
+    let (_, actual, _) = card_edit(mut prior, text, check.no_grants())
+    assert(list.len(actual) == 1 && actual == expected)
+    assert(actual[0].2.rule == "CAP-10" && actual[0].2.at == source.lex.Span(start: 17, len: 5))
+    let (_, recovered, _) = card_edit(mut prior, text, grant)
+    assert(list.is_empty(recovered))
 }
 
 type ProofAnswer: key {

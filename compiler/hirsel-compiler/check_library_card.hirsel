@@ -67,7 +67,7 @@ const ALL_CARD_GRANTS_BITS: u64 = 0x7ffffff
 
 const CARD_GRANTS: u64 = 27
 
-const CARD_FORMAT_VERSION: u64 = 2
+const CARD_FORMAT_VERSION: u64 = 3
 
 pub type CardCarried: plain + key {
     grants: CardGrantSet,
@@ -255,7 +255,7 @@ type CardGraph {
 }
 
 // Graph-local BFS scratch reused across `card_reach` calls on one `CardGraph`.
-// Invariant between calls: `seen` is all false, `parent` is all `NONE`, `queue` and `hops` are empty.
+// Between calls the queue names the last reach, with all seen and parent entries reset.
 type CardReachScratch {
     parent: List[u32],
     seen: List[bool],
@@ -296,162 +296,145 @@ fn dependency_refusal(
     }
     let graph = card_graph(m, c.item.kind, c.item.target, c.unread, c.spans, card_table(), roots)
     let mut scratch = card_reach_scratch(graph)
-    card_refusal(m, graph, ceilings, mut scratch)?
+    let reached = card_refusal(m, graph, ceilings, mut scratch, save)?
     if save {
-        cards = save_cards(m, graph, roots, c.generic.functions)
+        cards = save_cards(m, ceilings, graph, reached)
     }
     Ok(())
 }
 
-// The same frame and guard as OWN_PART bind the declarations and ceiling rows.
-// Only the full walk needs operation names and witness paths. Its accepted graph
-// keeps the package and direct kinds of each row, and every edge, including
-// function values, generic copies and finalizers.
+// same_slots binds the outline and copy schedule, but not the grants. The
+// index addresses function, copy and finalizer rows in that settled order.
 const CARD_PART: u64 = 6
 
-type SavedCard {
-    declaration: u32,
-    package: u32,
-    kinds: Option[CardGrantSet],
+fn card_frame(m: source.syntax.Module, ceilings: List[DependencyCeiling]) -> Bytes {
+    let mut buf: Bytes = []
+    put_var(mut buf, CARD_FORMAT_VERSION)
+    put_var(mut buf, list.len(m.functions))
+    put_var(mut buf, list.len(m.records))
+    put_var(mut buf, list.len(ceilings))
+    for edge in view ceilings {
+        put_row(mut buf, edge.target)
+        put_var(mut buf, edge.allowed.bits)
+    }
+    take buf
+}
+
+type SavedCard: key {
+    kinds: CardGrantSet,
     exec_profile: bool,
     children: List[u32]
 }
 
 fn put_card(
     mut buf: Bytes,
-    declaration: u32,
-    package: u32,
-    kinds: Option[CardGrantSet],
+    index: u64,
+    row: u32,
+    kinds: CardGrantSet,
     exec_profile: bool,
     children: List[u32],
 ) {
-    put_row(mut buf, declaration)
-    put_row(mut buf, package)
-    let mut flags = 0u64
-    if option.is_some(kinds) {
-        flags = flags | 1
-    }
-    if exec_profile {
-        flags = flags | 2
-    }
-    put_var(mut buf, flags)
-    if let Some(k) = kinds {
-        put_var(mut buf, k.bits)
-    }
+    let offset: u32 = ir.narrow(list.len(buf))
+    ir.set_word_le(mut buf, index + 4 * int.widen::[u32, u64](row), offset)
+    put_row(mut buf, row)
+    put_var(mut buf, kinds.bits)
+    put_bool(mut buf, exec_profile)
     put_rows(mut buf, children)
 }
 
-fn save_cards(m: source.syntax.Module, graph: CardGraph, roots: List[u32], declared: u64) -> Bytes {
-    let mut buf: Bytes = []
-    put_var(mut buf, CARD_FORMAT_VERSION)
-    put_var(mut buf, list.len(roots))
-    for i in roots {
-        put_row(mut buf, graph.slot[int.widen(i)])
-    }
-    put_var(mut buf, list.len(graph.nodes))
-    for k in 0u64 .. list.len(graph.nodes) {
-        let i = graph.rows[k]
-        let (unit, _) = card_item(m, i)
-        let node = view graph.nodes[k]
-        let mut children: List[u32] = list.with_capacity(list.len(node.children))
-        for child in node.children {
-            ir.push(mut children, graph.slot[int.widen(child)])
+fn save_cards(
+    m: source.syntax.Module,
+    ceilings: List[DependencyCeiling],
+    graph: CardGraph,
+    reached: List[List[u32]],
+) -> Bytes {
+    let mut buf = card_frame(m, ceilings)
+    let index = list.len(buf)
+    ir.fill(mut buf, 4 * (list.len(graph.slot) + 1), 0u8)
+    for rows in view reached {
+        for row in rows {
+            if card_offset(buf, index, row) == 0 {
+                let node = view graph.nodes[int.widen(graph.slot[int.widen(row)])]
+                put_card(mut buf, index, row, node.kinds, node.exec_profile, node.children)
+            }
         }
-        put_card(
-            mut buf,
-            if int.widen(i) < declared {
-                i
-            } else {
-                NONE
-            },
-            m.units[int.widen(unit)].package,
-            if option.is_some(node.unresolved) {
-                None
-            } else {
-                Some(node.kinds)
-            },
-            node.exec_profile,
-            children,
-        )
     }
+    put_card_reaches(mut buf, index, list.len(graph.slot), reached)
     take buf
 }
 
-fn read_cards(
-    buf: Bytes,
-    declared: u64,
-    packages: u64,
-) -> Option[(List[u32], List[u32], List[SavedCard])] {
-    let mut pos = 0u64
-    let mut ok = true
-    let version = rd_var(buf, mut pos, mut ok)
-    if !ok || version != CARD_FORMAT_VERSION {
-        return None
+fn put_card_reaches(mut buf: Bytes, index: u64, n: u64, reached: List[List[u32]]) {
+    let offset: u32 = ir.narrow(list.len(buf))
+    ir.set_word_le(mut buf, index + 4 * n, offset)
+    for rows in view reached {
+        put_rows(mut buf, rows)
     }
-    let roots = rd_rows(buf, mut pos, mut ok)
-    let n = rd_count(buf, mut pos, mut ok)
-    if !ok {
-        return None
-    }
-    for root in roots {
-        if int.widen(root) >= n {
-            return None
-        }
-    }
-    let mut slot: List[u32] = []
-    ir.fill(mut slot, declared, NONE)
-    let mut cards: List[SavedCard] = list.with_capacity(n)
-    for k in 0u64 .. n {
-        let i = rd_row(buf, mut pos, mut ok)
-        let package = rd_row(buf, mut pos, mut ok)
-        let flags = rd_var(buf, mut pos, mut ok)
-        if !ok || flags > 3 {
-            return None
-        }
-        let kinds = if (flags & 1) != 0 {
-            let raw = rd_var(buf, mut pos, mut ok)
-            if !ok || !card_grants_valid(raw) {
-                return None
-            }
-            Some(CardGrantSet(bits: raw))
-        } else {
-            None
-        }
-        let exec_profile = (flags & 2) != 0
-        let children = rd_rows(buf, mut pos, mut ok)
-        if !ok || int.widen(package) >= packages {
-            return None
-        }
-        for child in children {
-            if int.widen(child) >= n {
-                return None
-            }
-        }
-        if i != NONE {
-            if int.widen(i) >= declared || slot[int.widen(i)] != NONE {
-                return None
-            }
-            slot[int.widen(i)] = ir.narrow(k)
-        }
-        ir.push(
-            mut cards,
-            SavedCard(
-                declaration: i,
-                package: package,
-                kinds: kinds,
-                exec_profile: exec_profile,
-                children: take children,
-            ),
-        )
-    }
-    if pos != list.len(buf) {
-        return None
-    }
-    Some((take roots, take slot, take cards))
 }
 
-// Replace the changed rows only when all their edges still use the
-// settled numbering. Otherwise reconstruct the graph and its witnesses.
+fn card_offset(buf: Bytes, index: u64, row: u32) -> u64 {
+    int.widen(ir.word_le::[u32](buf, index + 4 * int.widen::[u32, u64](row)))
+}
+
+fn read_card(
+    buf: Bytes,
+    index: u64,
+    n: u64,
+    row: u32,
+    changes: Map[u32, SavedCard],
+) -> Option[SavedCard] {
+    if let Some(node) = map.get(changes, row) {
+        return Some(ir.dup(node))
+    }
+    let mut pos = card_offset(buf, index, row)
+    let end = card_offset(buf, index, ir.narrow(n))
+    if pos < index + 4 * (n + 1) || pos >= end {
+        return None
+    }
+    let mut ok = true
+    let found = rd_row(buf, mut pos, mut ok)
+    let bits = rd_var(buf, mut pos, mut ok)
+    let profile = par_rd_u8(buf, mut pos, mut ok)
+    let children = rd_rows(buf, mut pos, mut ok)
+    if !ok || pos > end || found != row || !card_grants_valid(bits) || profile > 1 {
+        return None
+    }
+    for child in children {
+        if int.widen(child) >= n {
+            return None
+        }
+    }
+    Some(SavedCard(
+        kinds: CardGrantSet(bits: bits),
+        exec_profile: profile == 1,
+        children: take children,
+    ))
+}
+
+fn edited_card(
+    m: source.syntax.Module,
+    kind: List[u8],
+    target: List[u32],
+    unread: Unread,
+    spans: Spans,
+    table: Map[String, String],
+    i: u64,
+    mut nodes: BodyNodes,
+) -> Result[SavedCard, String] {
+    if i < list.len(m.functions) && m.functions[i].generics.len > 0 && !m.functions[i].codec_value {
+        return Error("cards_missing")
+    }
+    let instances: Map[u32, List[u32]] = map.new()
+    let node = card_node(m, kind, target, unread, spans, table, instances, i, mut nodes)
+    if option.is_some(node.unresolved) {
+        return Error("dependency_refusal")
+    }
+    Ok(SavedCard(
+        kinds: node.kinds,
+        exec_profile: node.exec_profile,
+        children: ir.dup(node.children),
+    ))
+}
+
 fn replay_cards(
     m: source.syntax.Module,
     c: Ctx,
@@ -460,131 +443,145 @@ fn replay_cards(
     declared: u64,
     previous: Bytes,
 ) -> Result[Bytes, String] {
+    replay_card_rows(
+        m,
+        c.item.kind,
+        c.item.target,
+        c.unread,
+        c.spans,
+        ceilings,
+        read,
+        declared,
+        previous,
+    )
+}
+
+// The first changed row on any newly gained or lost path was in the old
+// reach. Revisit just those ceilings, including when several edges change.
+pkg fn replay_card_rows(
+    m: source.syntax.Module,
+    kind: List[u8],
+    target: List[u32],
+    unread: Unread,
+    spans: Spans,
+    ceilings: List[DependencyCeiling],
+    read: List[bool],
+    declared: u64,
+    previous: Bytes,
+) -> Result[Bytes, String] {
     if list.is_empty(ceilings) {
         return Ok([])
+    }
+    if list.len(read) != declared || declared > list.len(m.functions) {
+        return Error("cards_missing")
     }
     let Some(take buf) = facts_part(previous, CARD_PART) else {
         return Error("record_damaged")
     }
-    if !ceilings_touched(m, ceilings, read) {
-        return Ok(take buf)
+    let frame = card_frame(m, ceilings)
+    let index = list.len(frame)
+    let n = list.len(m.functions) + list.len(m.records)
+    let start = index + 4 * (n + 1)
+    if list.len(buf) < start || ir.slice_list(buf, 0, index) != frame {
+        return Error("cards_missing")
     }
-    let Some(
-        (take roots, take slot, take saved),
-    ) = read_cards(buf, declared, list.len(m.packages)) else {
+    let mut pos = card_offset(buf, index, ir.narrow(n))
+    if pos < start || pos >= list.len(buf) {
         return Error("record_damaged")
     }
-    let mut cards = take saved
+    let mut changes: Map[u32, SavedCard] = map.new()
     let mut nodes = bare_nodes(0)
-    let table = card_table()
-    let instances: Map[u32, List[u32]] = map.new()
-    let mut changed = false
+    let mut table: Map[String, String] = map.new()
     for i in 0u64 .. list.len(read) {
-        if !read[i] {
+        if !read[i] || !has_body(m.functions[i]) || card_offset(buf, index, ir.narrow(i)) == 0 {
             continue
         }
-        if i >= declared || !has_body(m.functions[i]) || slot[i] == NONE {
-            return Error("cards_missing")
+        let Some(old) = read_card(buf, index, n, ir.narrow(i), changes) else {
+            return Error("record_damaged")
         }
-        let k: u64 = int.widen(slot[i])
-        let node = card_node(
-            m,
-            c.item.kind,
-            c.item.target,
-            c.unread,
-            c.spans,
-            table,
-            instances,
-            i,
-            mut nodes,
-        )
-        if option.is_some(node.unresolved) {
-            return Error("dependency_refusal")
+        if map.len(table) == 0 {
+            table = card_table()
         }
-        let mut children: List[u32] = []
-        for child in node.children {
-            if int.widen(child) >= declared || slot[int.widen(child)] == NONE {
-                return Error("cards_missing")
-            }
-            ir.push(mut children, slot[int.widen(child)])
-        }
-        for child in cards[k].children {
-            if cards[int.widen(child)].declaration == NONE {
-                return Error("cards_missing")
-            }
-        }
-        if Some(node.kinds) != cards[k].kinds
-            || node.exec_profile != cards[k].exec_profile
-            || children != cards[k].children {
-            changed = true
-            cards[k].kinds = Some(node.kinds)
-            cards[k].exec_profile = node.exec_profile
-            cards[k].children = take children
+        let current = edited_card(m, kind, target, unread, spans, table, i, mut nodes)?
+        if current != old {
+            ir.map_insert(mut changes, ir.narrow(i), take current)
         }
     }
-    if !changed {
+    if map.len(changes) == 0 {
         return Ok(take buf)
     }
-    if !cards_allowed(m, ceilings, roots, cards) {
-        return Error("dependency_refusal")
+    let mut reached: List[List[u32]] = []
+    let mut ok = true
+    for edge in view ceilings {
+        let rows = rd_rows(buf, mut pos, mut ok)
+        if !ok {
+            return Error("record_damaged")
+        }
+        let mut affected = false
+        for row in rows {
+            if int.widen(row) >= n {
+                return Error("record_damaged")
+            }
+            if map.contains(changes, row) {
+                affected = true
+            }
+        }
+        if affected {
+            let home = card_closure(m, edge.target)
+            let mut queue = card_exports(m, edge.target)
+            let mut seen: List[bool] = []
+            ir.fill(mut seen, n, false)
+            let mut fresh: List[u32] = []
+            let mut kinds = no_card_grants()
+            let mut profile = false
+            while let Some(row) = ir.pop(mut queue) {
+                let k: u64 = int.widen(row)
+                if seen[k] {
+                    continue
+                }
+                seen[k] = true
+                let (unit, _) = card_item(m, row)
+                if !home[int.widen(m.units[int.widen(unit)].package)] {
+                    continue
+                }
+                ir.push(mut fresh, row)
+                if card_offset(buf, index, row) == 0 && !map.contains(changes, row) {
+                    let child = edited_card(m, kind, target, unread, spans, table, k, mut nodes)?
+                    ir.map_insert(mut changes, row, take child)
+                }
+                let Some(node) = read_card(buf, index, n, row, changes) else {
+                    return Error("record_damaged")
+                }
+                kinds = card_grants_union(kinds, node.kinds)
+                profile = profile || node.exec_profile
+                ir.extend(mut queue, node.children)
+            }
+            if !card_grants_subset(card_kinds(kinds, profile), card_allowed(edge.allowed)) {
+                return Error("dependency_refusal")
+            }
+            ir.push(mut reached, take fresh)
+        } else {
+            ir.push(mut reached, take rows)
+        }
     }
-    let mut out: Bytes = []
-    put_var(mut out, CARD_FORMAT_VERSION)
-    put_rows(mut out, roots)
-    put_var(mut out, list.len(cards))
-    for node in view cards {
-        put_card(
-            mut out,
-            node.declaration,
-            node.package,
-            node.kinds,
-            node.exec_profile,
-            node.children,
-        )
+    if pos != list.len(buf) {
+        return Error("record_damaged")
     }
+    let mut out = take frame
+    ir.fill(mut out, 4 * (n + 1), 0u8)
+    for rows in view reached {
+        for row in rows {
+            if card_offset(out, index, row) != 0 {
+                continue
+            }
+            let Some(node) = read_card(buf, index, n, row, changes) else {
+                return Error("record_damaged")
+            }
+            put_card(mut out, index, row, node.kinds, node.exec_profile, node.children)
+        }
+    }
+    put_card_reaches(mut out, index, n, reached)
     Ok(take out)
-}
-
-fn cards_allowed(
-    m: source.syntax.Module,
-    ceilings: List[DependencyCeiling],
-    roots: List[u32],
-    cards: List[SavedCard],
-) -> bool {
-    for edge in ceilings {
-        let home = card_closure(m, edge.target)
-        let mut seen: List[bool] = []
-        ir.fill(mut seen, list.len(cards), false)
-        let mut stack: List[u32] = []
-        for root in roots {
-            if cards[int.widen(root)].package == edge.target {
-                ir.push(mut stack, root)
-            }
-        }
-        let mut reached = no_card_grants()
-        let mut exec_profile = false
-        while let Some(i) = ir.pop(mut stack) {
-            let k: u64 = int.widen(i)
-            if seen[k] {
-                continue
-            }
-            seen[k] = true
-            let node = view cards[k]
-            if !home[int.widen(node.package)] {
-                continue
-            }
-            let Some(node_kinds) = node.kinds else {
-                return false
-            }
-            reached = card_grants_union(reached, node_kinds)
-            exec_profile = exec_profile || node.exec_profile
-            ir.extend(mut stack, node.children)
-        }
-        if !card_grants_subset(card_kinds(reached, exec_profile), card_allowed(edge.allowed)) {
-            return false
-        }
-    }
-    true
 }
 
 // Whether a function that `read` marks is in a package that a row of `ceilings` answers for.
@@ -635,7 +632,7 @@ pub fn library_card(
         roots,
     )
     let mut scratch = card_reach_scratch(graph)
-    card_refusal(m, graph, ceilings, mut scratch)?
+    let _ = card_refusal(m, graph, ceilings, mut scratch, false)?
     let home = card_closure(m, package)
     let mut exports: List[ExportCard] = ir.empty_list()
     let mut unresolved = false
@@ -1967,6 +1964,7 @@ fn card_reach(
     roots: List[u32],
     mut scratch: CardReachScratch,
 ) -> CardReach {
+    ir.clear(mut scratch.queue)
     let mut r = CardReach(
         kinds: no_card_grants(),
         operations: ir.empty_list(),
@@ -2047,7 +2045,6 @@ fn card_reach(
         scratch.seen[idx] = false
         scratch.parent[idx] = NONE
     }
-    ir.clear(mut scratch.queue)
     ir.clear(mut scratch.hops)
     // A process belongs to what started it, so a `HostExec` alone answers for its operations.
     let kinds = card_kinds(r.kinds, exec_profile)
@@ -2097,7 +2094,9 @@ fn card_refusal(
     g: CardGraph,
     ceilings: List[DependencyCeiling],
     mut scratch: CardReachScratch,
-) -> Result[(), Refusal] {
+    save: bool,
+) -> Result[List[List[u32]], Refusal] {
+    let mut reached: List[List[u32]] = []
     let mut message = ir.empty_text()
     let mut first: Option[DependencyCeiling] = None
     for edge in ceilings {
@@ -2108,6 +2107,13 @@ fn card_refusal(
             card_exports(m, edge.target),
             mut scratch,
         )
+        if save {
+            let mut rows: List[u32] = list.with_capacity(list.len(scratch.queue))
+            for slot in scratch.queue {
+                ir.push(mut rows, g.rows[int.widen(slot)])
+            }
+            ir.push(mut reached, take rows)
+        }
         let allowed = card_allowed(edge.allowed)
         let row = ir.cat5(
             edge.manifest,
@@ -2158,7 +2164,7 @@ fn card_refusal(
         ir.put_text(mut message, text)
     }
     let Some(edge) = first else {
-        return Ok(())
+        return Ok(take reached)
     }
     let mut r = refuse(m, 0, "CAP-1", ir.dup(message))
     r
