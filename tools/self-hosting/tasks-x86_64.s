@@ -484,6 +484,31 @@
 .Liso_ok:
     ret
 
+.section .text.task_reserve_pair
+    mov rsi, rdi
+    mov rdi, r14
+    sub rsp, 8
+    IMPORT
+    mov r11, rdx
+    xor edx, edx
+    add rsp, 8
+    ret
+
+.section .text.task_reserve_catch
+    push rsi
+    mov rdx, rdi
+    FINISH
+    mov rsi, [rsp]
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+    movzx edx, dl
+    test edx, edx
+    je .Lreserve_ok
+    mov edx, 255
+.Lreserve_ok:
+    ret
+
 .section .text.task_fail_causes
     STATUS_CALL
 

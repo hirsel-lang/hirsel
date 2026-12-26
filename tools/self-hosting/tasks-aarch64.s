@@ -478,6 +478,22 @@
     ldr x30, [sp], #16
     STATUS
 
+.section .text.task_reserve_pair
+    CONTEXT
+    CALL
+    mov x2, x1
+    RETURN
+
+.section .text.task_reserve_catch
+    stp x30, x1, [sp, #-16]!
+    mov x1, x0
+    FINISH
+    ldr x1, [sp, #8]
+    mov x0, x28
+    IMPORT
+    ldr x30, [sp], #16
+    STATUS
+
 .section .text.task_fail_causes
     CHECK
 

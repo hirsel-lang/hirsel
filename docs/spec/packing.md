@@ -1350,7 +1350,7 @@ identity equality and its role in codec derivation stay as specified. It cannot
 denote an entry looked up by key, nor can an unloadable descriptor or bare callable
 escape its image's lifetime, including inside another value.
 
-**Prepared steps.** These operations are not built yet, and a call of one is refused, LANG-11.
+**Prepared steps.**
 `code.prepare[M, I, O](take entry, step_limit)`, with
 `entry: Code[fn(M, I) -> (M, O) noalloc]` and `M`, `I`, `O` plain and inert, returns
 `Result[Prepared[M, I, O], Capacity]`. It pays everything a step can need before any step
