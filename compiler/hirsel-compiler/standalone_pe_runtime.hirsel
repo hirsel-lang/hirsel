@@ -1,0 +1,3257 @@
+// Minimal Win32 x86-64 direct-shell runtime and full multi-function PE32+
+// executable emitter for `x86_64-pc-windows-msvc`.
+//
+// Zero external toolchain is required on Linux hosts: this file emits the
+// Win32 direct-shell runtime (heap allocator, console stdout/stderr I/O,
+// command-line argv bridge, monotonic QPC clock, string/list/bytes helpers,
+// and ExitProcess teardown), lowers compiled Hirsel IR bodies under the
+// Microsoft x64 ABI, and links a 5-section ASLR-safe PE32+ console executable
+// importing `kernel32.dll`.
+
+const DIRECT_IAT_GET_PROCESS_HEAP: u64 = 0
+
+const DIRECT_IAT_HEAP_ALLOC: u64 = 1
+
+const DIRECT_IAT_HEAP_REALLOC: u64 = 2
+
+const DIRECT_IAT_HEAP_FREE: u64 = 3
+
+const DIRECT_IAT_GET_STD_HANDLE: u64 = 4
+
+const DIRECT_IAT_WRITE_FILE: u64 = 5
+
+const DIRECT_IAT_GET_COMMAND_LINE_A: u64 = 6
+
+const DIRECT_IAT_QUERY_PERFORMANCE_COUNTER: u64 = 7
+
+const DIRECT_IAT_QUERY_PERFORMANCE_FREQUENCY: u64 = 8
+
+const DIRECT_IAT_EXIT_PROCESS: u64 = 9
+
+// `.data` runtime globals block (all accessed RIP-relatively for ASLR safety).
+const DATA_HEAP: u64 = 0
+
+const DATA_STDOUT: u64 = 8
+
+const DATA_STDERR: u64 = 16
+
+const DATA_QPF: u64 = 24
+
+const DATA_CMDLINE: u64 = 32
+
+const DATA_STATIC_END: u64 = 40
+
+const DATA_CAUSE_HDR: u64 = 48
+
+const DATA_CAUSE_FLAGS: u64 = 56
+
+const DATA_STATICS_START: u64 = 64
+
+// Fixed function indices inside a direct Windows PE32+ executable.
+const FN_START: u64 = 0
+
+const FN_RT_INIT: u64 = 1
+
+const FN_STATIC_BASE: u64 = 2
+
+const FN_HEAP_ALLOC: u64 = 3
+
+const FN_HEAP_REALLOC: u64 = 4
+
+const FN_HEAP_FREE: u64 = 5
+
+const FN_LIST_NEW: u64 = 6
+
+const FN_LIST_RESERVE: u64 = 7
+
+const FN_LIST_AT: u64 = 8
+
+const FN_FREE: u64 = 9
+
+const FN_FREE_LIST: u64 = 10
+
+const FN_MAP_ALLOC: u64 = 11
+
+const FN_MOVE_BYTES: u64 = 12
+
+const FN_SAME_BYTES: u64 = 13
+
+const FN_NARROW: u64 = 14
+
+const FN_UTF8_VALID: u64 = 15
+
+const FN_WRITE_BYTES: u64 = 16
+
+const FN_MONO_NS: u64 = 17
+
+const FN_ARG_TEXT: u64 = 18
+
+const FN_CT_BARRIER: u64 = 19
+
+const FN_HEX_BYTES: u64 = 20
+
+const FN_FIRST_USER: u64 = 21
+
+pub fn win32_kernel32_imports() -> List[String] {
+    [
+        "GetProcessHeap",
+        "HeapAlloc",
+        "HeapReAlloc",
+        "HeapFree",
+        "GetStdHandle",
+        "WriteFile",
+        "GetCommandLineA",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+        "ExitProcess",
+    ]
+}
+
+pub type Win64DirectRelocTarget: key =
+    DirectIat(u64)
+    | DirectRdata(u64)
+    | DirectData(u64)
+    | DirectFn(u64)
+
+pub type Win64DirectReloc: key {
+    site: u64,
+    target: Win64DirectRelocTarget,
+}
+
+pub type Win64DirectFunction {
+    name: String,
+    frame: Win64FramePlan,
+    code: Bytes,
+    relocs: List[Win64DirectReloc],
+}
+
+type Win64StaticEntry: key {
+    ordinal: u32,
+    payload_off: u64,
+    len: u64,
+    cap: u64,
+    header_data_off: u64,
+}
+
+type Win64StaticsPlan {
+    entries: List[Win64StaticEntry],
+    rdata: Bytes,
+    desc_table_off: u64,
+    data_size: u64,
+}
+
+type Win64EntryArgKind: key = EntryArgs | EntryClock | EntryHiddenOut
+
+type Win64EntryExitKind: key = ExitInt | ExitUnit | ExitResultExit | ExitResultOther
+
+type Win64EntryPlan {
+    entry_fn_idx: u64,
+    arg_kinds: List[Win64EntryArgKind],
+    hidden_out: bool,
+    exit_kind: Win64EntryExitKind,
+}
+
+type Win64DirectFrameLayout {
+    plan: Win64FramePlan,
+    values_count: u64,
+    addrs_count: u64,
+    slot_disps: List[i64],
+    edge_scratch_base: u64,
+    status_disp: i64,
+}
+
+// ============================================================================
+// Low-level x86-64 Win64 instruction encoders
+// ============================================================================
+
+fn emit_modrm_mem(mut code: Bytes, reg: u8, base: u8, disp: i64) {
+    let rm = base & 7u8
+    if disp == 0i64 && rm != 5u8 {
+        ir.push(mut code, win64_modrm(0, reg, rm))
+        if rm == 4u8 {
+            ir.push(mut code, 0x24u8)
+        }
+    } else if disp >= -128i64 && disp <= 127i64 {
+        ir.push(mut code, win64_modrm(1, reg, rm))
+        if rm == 4u8 {
+            ir.push(mut code, 0x24u8)
+        }
+        ir.push(mut code, int.truncate(disp))
+    } else {
+        ir.push(mut code, win64_modrm(2, reg, rm))
+        if rm == 4u8 {
+            ir.push(mut code, 0x24u8)
+        }
+        put_u32_le(mut code, int.truncate(disp))
+    }
+}
+
+fn emit_lea_rbp(mut code: Bytes, dst: u8, disp: i64) {
+    ir.push(mut code, win64_rex(true, dst, 0, machine.RBP))
+    ir.push(mut code, 0x8du8)
+    emit_disp_rbp(mut code, dst, disp)
+}
+
+fn emit_load_mem64(mut code: Bytes, dst: u8, base: u8, disp: i64) {
+    ir.push(mut code, win64_rex(true, dst, 0, base))
+    ir.push(mut code, 0x8bu8)
+    emit_modrm_mem(mut code, dst, base, disp)
+}
+
+fn emit_store_mem64(mut code: Bytes, base: u8, disp: i64, src: u8) {
+    ir.push(mut code, win64_rex(true, src, 0, base))
+    ir.push(mut code, 0x89u8)
+    emit_modrm_mem(mut code, src, base, disp)
+}
+
+fn emit_load_mem(mut code: Bytes, dst: u8, base: u8, disp: i64, width: u8, signed: bool) {
+    if width == 8 {
+        emit_load_mem64(mut code, dst, base, disp)
+    } else if width == 4 {
+        if signed {
+            ir.push(mut code, win64_rex(true, dst, 0, base))
+            ir.push(mut code, 0x63u8)
+            emit_modrm_mem(mut code, dst, base, disp)
+        } else {
+            let rex = win64_rex(false, dst, 0, base)
+            if rex != 0x40u8 {
+                ir.push(mut code, rex)
+            }
+            ir.push(mut code, 0x8bu8)
+            emit_modrm_mem(mut code, dst, base, disp)
+        }
+    } else if width == 2 {
+        ir.push(mut code, win64_rex(true, dst, 0, base))
+        ir.push(mut code, 0x0fu8)
+        ir.push(
+            mut code,
+            if signed {
+                0xbfu8
+            } else {
+                0xb7u8
+            },
+        )
+        emit_modrm_mem(mut code, dst, base, disp)
+    } else {
+        ir.push(mut code, win64_rex(true, dst, 0, base))
+        ir.push(mut code, 0x0fu8)
+        ir.push(
+            mut code,
+            if signed {
+                0xbeu8
+            } else {
+                0xb6u8
+            },
+        )
+        emit_modrm_mem(mut code, dst, base, disp)
+    }
+}
+
+fn emit_store_mem(mut code: Bytes, base: u8, disp: i64, src: u8, width: u8) {
+    if width == 8 {
+        emit_store_mem64(mut code, base, disp, src)
+    } else if width == 4 {
+        let rex = win64_rex(false, src, 0, base)
+        if rex != 0x40u8 {
+            ir.push(mut code, rex)
+        }
+        ir.push(mut code, 0x89u8)
+        emit_modrm_mem(mut code, src, base, disp)
+    } else if width == 2 {
+        ir.push(mut code, 0x66u8)
+        let rex = win64_rex(false, src, 0, base)
+        if rex != 0x40u8 {
+            ir.push(mut code, rex)
+        }
+        ir.push(mut code, 0x89u8)
+        emit_modrm_mem(mut code, src, base, disp)
+    } else {
+        // Always emit REX for byte stores so SPL/BPL/SIL/DIL are encoded cleanly.
+        ir.push(mut code, win64_rex(false, src, 0, base))
+        ir.push(mut code, 0x88u8)
+        emit_modrm_mem(mut code, src, base, disp)
+    }
+}
+
+fn emit_cmp_rr(mut code: Bytes, lhs: u8, rhs: u8) {
+    ir.push(mut code, win64_rex(true, rhs, 0, lhs))
+    ir.push(mut code, 0x39u8)
+    ir.push(mut code, win64_modrm(3, rhs, lhs))
+}
+
+fn emit_test_rr(mut code: Bytes, a: u8, b: u8) {
+    ir.push(mut code, win64_rex(true, b, 0, a))
+    ir.push(mut code, 0x85u8)
+    ir.push(mut code, win64_modrm(3, b, a))
+}
+
+fn emit_test_r32(mut code: Bytes, reg: u8) {
+    let rex = win64_rex(false, reg, 0, reg)
+    if rex != 0x40u8 {
+        ir.push(mut code, rex)
+    }
+    ir.push(mut code, 0x85u8)
+    ir.push(mut code, win64_modrm(3, reg, reg))
+}
+
+fn emit_add_imm32(mut code: Bytes, dst: u8, imm: i32) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0x81u8)
+    ir.push(mut code, win64_modrm(3, 0, dst))
+    put_u32_le(mut code, int.truncate(imm))
+}
+
+fn emit_sub_imm32(mut code: Bytes, dst: u8, imm: i32) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0x81u8)
+    ir.push(mut code, win64_modrm(3, 5, dst))
+    put_u32_le(mut code, int.truncate(imm))
+}
+
+fn emit_cmp_imm32(mut code: Bytes, dst: u8, imm: i32) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0x81u8)
+    ir.push(mut code, win64_modrm(3, 7, dst))
+    put_u32_le(mut code, int.truncate(imm))
+}
+
+fn emit_shl_imm8(mut code: Bytes, dst: u8, count: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0xc1u8)
+    ir.push(mut code, win64_modrm(3, 4, dst))
+    ir.push(mut code, count)
+}
+
+fn emit_shr_imm8(mut code: Bytes, dst: u8, count: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0xc1u8)
+    ir.push(mut code, win64_modrm(3, 5, dst))
+    ir.push(mut code, count)
+}
+
+fn emit_cmovcc(mut code: Bytes, cc: u8, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0x40u8 + cc)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_cqo(mut code: Bytes) {
+    ir.push(mut code, 0x48u8)
+    ir.push(mut code, 0x99u8)
+}
+
+fn emit_mul_u64_rax(mut code: Bytes, src: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, src))
+    ir.push(mut code, 0xf7u8)
+    ir.push(mut code, win64_modrm(3, 4, src))
+}
+
+fn emit_div_u64_rax(mut code: Bytes, src: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, src))
+    ir.push(mut code, 0xf7u8)
+    ir.push(mut code, win64_modrm(3, 6, src))
+}
+
+fn emit_idiv_i64_rax(mut code: Bytes, src: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, src))
+    ir.push(mut code, 0xf7u8)
+    ir.push(mut code, win64_modrm(3, 7, src))
+}
+
+fn emit_bswap64(mut code: Bytes, reg: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, reg))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0xc8u8 + (reg & 7u8))
+}
+
+fn emit_call_reg(mut code: Bytes, reg: u8) {
+    if reg >= 8 {
+        ir.push(mut code, 0x41u8)
+    }
+    ir.push(mut code, 0xffu8)
+    ir.push(mut code, win64_modrm(3, 2, reg))
+}
+
+fn emit_movsx_r64_r8(mut code: Bytes, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0xbeu8)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_movsx_r64_r16(mut code: Bytes, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0xbfu8)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_movsxd_r64_r32(mut code: Bytes, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x63u8)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_movzx_r64_r8(mut code: Bytes, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0xb6u8)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_movzx_r64_r16(mut code: Bytes, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0xb7u8)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_mov_r32_r32(mut code: Bytes, dst: u8, src: u8) {
+    let rex = win64_rex(false, src, 0, dst)
+    if rex != 0x40u8 {
+        ir.push(mut code, rex)
+    }
+    ir.push(mut code, 0x89u8)
+    ir.push(mut code, win64_modrm(3, src, dst))
+}
+
+fn emit_direct_call_iat(mut code: Bytes, mut relocs: List[Win64DirectReloc], slot: u64) {
+    ir.push(mut code, 0xffu8)
+    ir.push(mut code, 0x15u8)
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectIat(slot)))
+}
+
+fn emit_direct_call_fn(mut code: Bytes, mut relocs: List[Win64DirectReloc], fn_idx: u64) {
+    ir.push(mut code, 0xe8u8)
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectFn(fn_idx)))
+}
+
+fn emit_direct_lea_fn(mut code: Bytes, mut relocs: List[Win64DirectReloc], dst: u8, fn_idx: u64) {
+    ir.push(mut code, win64_rex(true, dst, 0, 0))
+    ir.push(mut code, 0x8du8)
+    ir.push(mut code, win64_modrm(0, dst, 5))
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectFn(fn_idx)))
+}
+
+fn emit_direct_lea_rdata(
+    mut code: Bytes,
+    mut relocs: List[Win64DirectReloc],
+    dst: u8,
+    rdata_off: u64,
+) {
+    ir.push(mut code, win64_rex(true, dst, 0, 0))
+    ir.push(mut code, 0x8du8)
+    ir.push(mut code, win64_modrm(0, dst, 5))
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectRdata(rdata_off)))
+}
+
+fn emit_direct_lea_data(
+    mut code: Bytes,
+    mut relocs: List[Win64DirectReloc],
+    dst: u8,
+    data_off: u64,
+) {
+    ir.push(mut code, win64_rex(true, dst, 0, 0))
+    ir.push(mut code, 0x8du8)
+    ir.push(mut code, win64_modrm(0, dst, 5))
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectData(data_off)))
+}
+
+fn emit_direct_load_data(
+    mut code: Bytes,
+    mut relocs: List[Win64DirectReloc],
+    dst: u8,
+    data_off: u64,
+) {
+    ir.push(mut code, win64_rex(true, dst, 0, 0))
+    ir.push(mut code, 0x8bu8)
+    ir.push(mut code, win64_modrm(0, dst, 5))
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectData(data_off)))
+}
+
+fn emit_direct_store_data(
+    mut code: Bytes,
+    mut relocs: List[Win64DirectReloc],
+    data_off: u64,
+    src: u8,
+) {
+    ir.push(mut code, win64_rex(true, src, 0, 0))
+    ir.push(mut code, 0x89u8)
+    ir.push(mut code, win64_modrm(0, src, 5))
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64DirectReloc(site, target: DirectData(data_off)))
+}
+
+fn patch_local_rel32(mut code: Bytes, site: u64, target: u64) {
+    let next = site + 4
+    let delta: i64 = match signed_diff(target, next) {
+        Some(d) => d,
+        None => 0i64,
+    }
+    set_u32(mut code, site, int.truncate(delta))
+}
+
+// ============================================================================
+// Win32 Direct-Shell Runtime Routines (kernel32.dll)
+// ============================================================================
+
+fn emit_win32_rt_init(statics: Win64StaticsPlan) -> Result[Win64DirectFunction, String] {
+    // Locals: 8 bytes for QueryPerformanceFrequency output.
+    let plan = win64_plan_frame(
+        [machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        8,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let qpf_disp: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+
+    // 1. GetProcessHeap() -> [DATA_HEAP]
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_PROCESS_HEAP)
+    emit_direct_store_data(mut code, mut relocs, DATA_HEAP, machine.RAX)
+
+    // 2. GetStdHandle(STD_OUTPUT_HANDLE = -11) -> [DATA_STDOUT]
+    emit_mov_imm32_dword(mut code, machine.RCX, 0xfffffff5u32)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_STD_HANDLE)
+    emit_direct_store_data(mut code, mut relocs, DATA_STDOUT, machine.RAX)
+
+    // 3. GetStdHandle(STD_ERROR_HANDLE = -12) -> [DATA_STDERR]
+    emit_mov_imm32_dword(mut code, machine.RCX, 0xfffffff4u32)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_STD_HANDLE)
+    emit_direct_store_data(mut code, mut relocs, DATA_STDERR, machine.RAX)
+
+    // 4. QueryPerformanceFrequency(&qpf_local) -> [DATA_QPF] (fallback 1)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_store_rbp(mut code, qpf_disp, machine.RAX)
+    emit_lea_rbp(mut code, machine.RCX, qpf_disp)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_QUERY_PERFORMANCE_FREQUENCY)
+    emit_load_rbp(mut code, machine.RAX, qpf_disp)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let qpf_ok = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    patch_local_rel32(mut code, qpf_ok, list.len(code))
+    emit_direct_store_data(mut code, mut relocs, DATA_QPF, machine.RAX)
+
+    // 5. GetCommandLineA() -> [DATA_CMDLINE]
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_COMMAND_LINE_A)
+    emit_direct_store_data(mut code, mut relocs, DATA_CMDLINE, machine.RAX)
+
+    // 6. Populate ASLR-safe static literal headers in `.data` from `.rdata` descriptors.
+    emit_direct_lea_data(mut code, mut relocs, machine.R12, DATA_STATICS_START)
+    let count = list.len(statics.entries)
+    if count > 0 {
+        emit_direct_lea_rdata(mut code, mut relocs, machine.R13, 0)
+        emit_direct_lea_rdata(mut code, mut relocs, machine.R14, statics.desc_table_off)
+        emit_mov_imm64(mut code, machine.R15, count)
+        let loop_head = list.len(code)
+        emit_load_mem64(mut code, machine.RAX, machine.R14, 0)
+        emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.R13)
+        emit_store_mem64(mut code, machine.R12, 0, machine.RAX)
+        emit_load_mem64(mut code, machine.RAX, machine.R14, 8)
+        emit_store_mem64(mut code, machine.R12, 8, machine.RAX)
+        emit_load_mem64(mut code, machine.RAX, machine.R14, 16)
+        emit_store_mem64(mut code, machine.R12, 16, machine.RAX)
+        emit_add_imm32(mut code, machine.R12, 24i32)
+        emit_add_imm32(mut code, machine.R14, 24i32)
+        emit_sub_imm32(mut code, machine.R15, 1i32)
+        let loop_back = emit_jcc_rel32(mut code, 0x05u8)
+        patch_local_rel32(mut code, loop_back, loop_head)
+    }
+    emit_direct_store_data(mut code, mut relocs, DATA_STATIC_END, machine.R12)
+
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_rt_init",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_static_base() -> Result[Win64DirectFunction, String] {
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    emit_direct_lea_data(mut code, mut relocs, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_static_base",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_heap_alloc() -> Result[Win64DirectFunction, String] {
+    // Args: rcx = bytes. Calls HeapAlloc(hHeap, HEAP_ZERO_MEMORY=8, max(1, bytes)).
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_mov_rr(mut code, machine.R8, machine.RCX)
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let non_zero = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.R8, 1)
+    patch_local_rel32(mut code, non_zero, list.len(code))
+
+    emit_direct_load_data(mut code, mut relocs, machine.RCX, DATA_HEAP)
+    emit_mov_imm64(mut code, machine.RDX, 8)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_HEAP_ALLOC)
+
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let ok_alloc = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+    let done_jmp = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ok_alloc, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    patch_local_rel32(mut code, done_jmp, list.len(code))
+
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_heap_alloc",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_heap_realloc() -> Result[Win64DirectFunction, String] {
+    // Args: rcx = ptr, rdx = bytes.
+    // If ptr == 0, delegates to win32_heap_alloc(bytes).
+    // Otherwise calls HeapReAlloc(hHeap, HEAP_ZERO_MEMORY=8, ptr, max(1, bytes)).
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_test_rr(mut code, machine.RCX, machine.RCX)
+    let has_ptr = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.RCX, machine.RDX)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    let finish_alloc = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, has_ptr, list.len(code))
+    emit_mov_rr(mut code, machine.R8, machine.RCX)
+    emit_mov_rr(mut code, machine.R9, machine.RDX)
+    emit_test_rr(mut code, machine.R9, machine.R9)
+    let non_zero = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.R9, 1)
+    patch_local_rel32(mut code, non_zero, list.len(code))
+
+    emit_direct_load_data(mut code, mut relocs, machine.RCX, DATA_HEAP)
+    emit_mov_imm64(mut code, machine.RDX, 8)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_HEAP_REALLOC)
+
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let ok_realloc = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+    let done_jmp = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ok_realloc, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    patch_local_rel32(mut code, done_jmp, list.len(code))
+    patch_local_rel32(mut code, finish_alloc, list.len(code))
+
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_heap_realloc",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_heap_free() -> Result[Win64DirectFunction, String] {
+    // Args: rcx = ptr. Ignores null and pointers inside static `.data` headers.
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_test_rr(mut code, machine.RCX, machine.RCX)
+    let done_null = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_direct_lea_data(mut code, mut relocs, machine.RAX, 0)
+    emit_cmp_rr(mut code, machine.RCX, machine.RAX)
+    let below_data = emit_jcc_rel32(mut code, 0x02u8)
+    emit_direct_load_data(mut code, mut relocs, machine.RAX, DATA_STATIC_END)
+    emit_cmp_rr(mut code, machine.RCX, machine.RAX)
+    let in_static = emit_jcc_rel32(mut code, 0x02u8)
+
+    patch_local_rel32(mut code, below_data, list.len(code))
+    emit_mov_rr(mut code, machine.R8, machine.RCX)
+    emit_direct_load_data(mut code, mut relocs, machine.RCX, DATA_HEAP)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_HEAP_FREE)
+
+    patch_local_rel32(mut code, done_null, list.len(code))
+    patch_local_rel32(mut code, in_static, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_heap_free",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_list_new() -> Result[Win64DirectFunction, String] {
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    emit_mov_imm64(mut code, machine.RCX, 24)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_list_new",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_list_reserve() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=ptr, rdx=stride, r8=count, r9=logical, [rbp+0x30]=floor, [rbp+0x38]=align
+    // Extends list length by `count`, growing backing store if needed, and
+    // returns `data + old_len * stride` in RAX (RDX=0 on ok, RDX=7 on capacity failure).
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        24,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_new_len: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+    let disp_new_cap: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 16))
+    let disp_new_data: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 24))
+
+    emit_mov_rr(mut code, machine.RBX, machine.RCX) // rbx = ptr
+    emit_mov_rr(mut code, machine.R12, machine.RDX) // r12 = stride
+    emit_mov_rr(mut code, machine.R13, machine.R8) // r13 = count
+    emit_load_rbp(mut code, machine.R14, 0x30i64) // r14 = floor
+
+    emit_load_mem64(mut code, machine.RDI, machine.RBX, 0) // rdi = old_data
+    emit_load_mem64(mut code, machine.R15, machine.RBX, 8) // r15 = old_len
+    emit_load_mem64(mut code, machine.RSI, machine.RBX, 16) // rsi = old_cap
+
+    // new_len = old_len + count (unsigned overflow -> fail_cap)
+    emit_mov_rr(mut code, machine.RAX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.R13)
+    let ovf_len = emit_jcc_rel32(mut code, 0x02u8)
+    emit_store_rbp(mut code, disp_new_len, machine.RAX)
+
+    // Fast path: if new_len <= old_cap && (old_data != 0 || new_len == 0)
+    emit_cmp_rr(mut code, machine.RAX, machine.RSI)
+    let need_grow_cap = emit_jcc_rel32(mut code, 0x07u8) // ja
+    emit_test_rr(mut code, machine.RDI, machine.RDI)
+    let fast_ok1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let need_grow_null = emit_jcc_rel32(mut code, 0x05u8)
+
+    patch_local_rel32(mut code, fast_ok1, list.len(code))
+    emit_store_mem64(mut code, machine.RBX, 8, machine.RAX)
+    emit_mov_rr(mut code, machine.RAX, machine.R15)
+    emit_imul_rr(mut code, machine.RAX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RDI)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let fast_done = emit_jmp_rel32(mut code)
+
+    // Slow path: compute new_cap = max(old_cap * 2, new_len, floor, 1)
+    patch_local_rel32(mut code, need_grow_cap, list.len(code))
+    patch_local_rel32(mut code, need_grow_null, list.len(code))
+    emit_mov_rr(mut code, machine.RAX, machine.RSI)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RSI)
+    let dbl_ovf = emit_jcc_rel32(mut code, 0x02u8)
+    let dbl_ok = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, dbl_ovf, list.len(code))
+    emit_load_rbp(mut code, machine.RAX, disp_new_len)
+    patch_local_rel32(mut code, dbl_ok, list.len(code))
+
+    emit_load_rbp(mut code, machine.RCX, disp_new_len)
+    emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+    emit_cmovcc(mut code, 0x02u8, machine.RAX, machine.RCX) // cmovb rax, new_len
+
+    emit_cmp_rr(mut code, machine.RAX, machine.R14)
+    emit_cmovcc(mut code, 0x02u8, machine.RAX, machine.R14) // cmovb rax, floor
+
+    emit_mov_imm64(mut code, machine.RCX, 1)
+    emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+    emit_cmovcc(mut code, 0x02u8, machine.RAX, machine.RCX) // cmovb rax, 1
+
+    emit_store_rbp(mut code, disp_new_cap, machine.RAX)
+
+    // new_bytes = new_cap * stride (unsigned overflow -> fail_cap)
+    emit_mul_u64_rax(mut code, machine.R12)
+    let ovf_bytes = emit_jcc_rel32(mut code, 0x00u8) // jo (RDX != 0)
+
+    // If old_data != 0 && old_cap != 0 -> realloc; else fresh alloc + copy
+    emit_test_rr(mut code, machine.RDI, machine.RDI)
+    let do_alloc_null = emit_jcc_rel32(mut code, 0x04u8)
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let do_alloc_static = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Realloc existing heap backing store
+    emit_mov_rr(mut code, machine.RCX, machine.RDI)
+    emit_mov_rr(mut code, machine.RDX, machine.RAX)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_REALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let realloc_fail = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.RDI, machine.RAX)
+    let commit_hdr = emit_jmp_rel32(mut code)
+
+    // Fresh allocation (empty list or static `.rdata` backing with cap == 0)
+    patch_local_rel32(mut code, do_alloc_null, list.len(code))
+    patch_local_rel32(mut code, do_alloc_static, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.RAX)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let alloc_fail = emit_jcc_rel32(mut code, 0x05u8)
+    emit_store_rbp(mut code, disp_new_data, machine.RAX)
+
+    emit_test_rr(mut code, machine.RDI, machine.RDI)
+    let skip_copy1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_test_rr(mut code, machine.R15, machine.R15)
+    let skip_copy2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_mov_rr(mut code, machine.R8, machine.R15)
+    emit_imul_rr(mut code, machine.R8, machine.R12)
+    emit_load_rbp(mut code, machine.RCX, disp_new_data)
+    emit_mov_rr(mut code, machine.RDX, machine.RDI)
+    emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
+
+    patch_local_rel32(mut code, skip_copy1, list.len(code))
+    patch_local_rel32(mut code, skip_copy2, list.len(code))
+    emit_load_rbp(mut code, machine.RDI, disp_new_data)
+
+    // Commit header {rdi, new_len, new_cap} and return rdi + old_len * stride
+    patch_local_rel32(mut code, commit_hdr, list.len(code))
+    emit_store_mem64(mut code, machine.RBX, 0, machine.RDI)
+    emit_load_rbp(mut code, machine.RAX, disp_new_len)
+    emit_store_mem64(mut code, machine.RBX, 8, machine.RAX)
+    emit_load_rbp(mut code, machine.RAX, disp_new_cap)
+    emit_store_mem64(mut code, machine.RBX, 16, machine.RAX)
+
+    emit_mov_rr(mut code, machine.RAX, machine.R15)
+    emit_imul_rr(mut code, machine.RAX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RDI)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let slow_done = emit_jmp_rel32(mut code)
+
+    // Failure exit: status = 7 (Capacity)
+    patch_local_rel32(mut code, ovf_len, list.len(code))
+    patch_local_rel32(mut code, ovf_bytes, list.len(code))
+    patch_local_rel32(mut code, realloc_fail, list.len(code))
+    patch_local_rel32(mut code, alloc_fail, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+
+    patch_local_rel32(mut code, fast_done, list.len(code))
+    patch_local_rel32(mut code, slow_done, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_list_reserve",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_list_at() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=l, rdx=index, r8=size
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_load_mem64(mut code, machine.RAX, machine.RCX, 8)
+    emit_cmp_rr(mut code, machine.RDX, machine.RAX)
+    let oob = emit_jcc_rel32(mut code, 0x03u8) // jae
+
+    emit_mov_rr(mut code, machine.RAX, machine.RDX)
+    emit_imul_rr(mut code, machine.RAX, machine.R8)
+    emit_load_mem64(mut code, machine.R9, machine.RCX, 0)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.R9)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, oob, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 3)
+
+    patch_local_rel32(mut code, done, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_list_at",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_free() -> Result[Win64DirectFunction, String] {
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(name: "win32_free", frame: plan, code: take code, relocs: take relocs))
+}
+
+fn emit_win32_free_list() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=l. Guards null & static `.data` headers; frees data iff cap != 0.
+    let plan = win64_plan_frame([machine.RBX], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_test_rr(mut code, machine.RCX, machine.RCX)
+    let done_null = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_direct_lea_data(mut code, mut relocs, machine.RAX, 0)
+    emit_cmp_rr(mut code, machine.RCX, machine.RAX)
+    let below_data = emit_jcc_rel32(mut code, 0x02u8)
+    emit_direct_load_data(mut code, mut relocs, machine.RAX, DATA_STATIC_END)
+    emit_cmp_rr(mut code, machine.RCX, machine.RAX)
+    let in_static = emit_jcc_rel32(mut code, 0x02u8)
+
+    patch_local_rel32(mut code, below_data, list.len(code))
+    emit_mov_rr(mut code, machine.RBX, machine.RCX)
+    emit_load_mem64(mut code, machine.RAX, machine.RBX, 16) // cap
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let skip_data = emit_jcc_rel32(mut code, 0x04u8)
+    emit_load_mem64(mut code, machine.RCX, machine.RBX, 0) // data
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+
+    patch_local_rel32(mut code, skip_data, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.RBX)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+
+    patch_local_rel32(mut code, done_null, list.len(code))
+    patch_local_rel32(mut code, in_static, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_free_list",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_map_alloc() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=size, rdx=charge. Returns zeroed heap block.
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_map_alloc",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_move_bytes() -> Result[Win64DirectFunction, String] {
+    // Overlap-safe memmove(rcx=dst, rdx=src, r8=n).
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let done_empty = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_rr(mut code, machine.RCX, machine.RDX)
+    let done_same = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Backward copy if dst > src && dst < src + n
+    emit_cmp_rr(mut code, machine.RCX, machine.RDX)
+    let do_fwd1 = emit_jcc_rel32(mut code, 0x02u8) // jb
+    emit_mov_rr(mut code, machine.R9, machine.RDX)
+    emit_alu_rr(mut code, 0x01u8, machine.R9, machine.R8)
+    emit_cmp_rr(mut code, machine.RCX, machine.R9)
+    let do_fwd2 = emit_jcc_rel32(mut code, 0x03u8) // jae
+
+    // Backward loop: rcx = dst + n, rdx = src + n
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.R8)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R8)
+    let bwd_loop = list.len(code)
+    emit_sub_imm32(mut code, machine.RCX, 1i32)
+    emit_sub_imm32(mut code, machine.RDX, 1i32)
+    emit_load_mem(mut code, machine.RAX, machine.RDX, 0, 1, false)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_sub_imm32(mut code, machine.R8, 1i32)
+    let bwd_back = emit_jcc_rel32(mut code, 0x05u8)
+    patch_local_rel32(mut code, bwd_back, bwd_loop)
+    let done_bwd = emit_jmp_rel32(mut code)
+
+    // Forward loop
+    patch_local_rel32(mut code, do_fwd1, list.len(code))
+    patch_local_rel32(mut code, do_fwd2, list.len(code))
+    let fwd_loop = list.len(code)
+    emit_load_mem(mut code, machine.RAX, machine.RDX, 0, 1, false)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_add_imm32(mut code, machine.RCX, 1i32)
+    emit_add_imm32(mut code, machine.RDX, 1i32)
+    emit_sub_imm32(mut code, machine.R8, 1i32)
+    let fwd_back = emit_jcc_rel32(mut code, 0x05u8)
+    patch_local_rel32(mut code, fwd_back, fwd_loop)
+
+    patch_local_rel32(mut code, done_empty, list.len(code))
+    patch_local_rel32(mut code, done_same, list.len(code))
+    patch_local_rel32(mut code, done_bwd, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_move_bytes",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_same_bytes() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=a, rdx=b, r8=elem_size -> 1 if equal, 0 otherwise
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_load_mem64(mut code, machine.R9, machine.RCX, 8)
+    emit_load_mem64(mut code, machine.RAX, machine.RDX, 8)
+    emit_cmp_rr(mut code, machine.R9, machine.RAX)
+    let diff_len = emit_jcc_rel32(mut code, 0x05u8)
+
+    emit_imul_rr(mut code, machine.R9, machine.R8)
+    emit_test_rr(mut code, machine.R9, machine.R9)
+    let eq_empty = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.R10, machine.RCX, 0)
+    emit_load_mem64(mut code, machine.R11, machine.RDX, 0)
+    let cmp_loop = list.len(code)
+    emit_load_mem(mut code, machine.RAX, machine.R10, 0, 1, false)
+    emit_load_mem(mut code, machine.RCX, machine.R11, 0, 1, false)
+    emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+    let diff_byte = emit_jcc_rel32(mut code, 0x05u8)
+    emit_add_imm32(mut code, machine.R10, 1i32)
+    emit_add_imm32(mut code, machine.R11, 1i32)
+    emit_sub_imm32(mut code, machine.R9, 1i32)
+    let cmp_back = emit_jcc_rel32(mut code, 0x05u8)
+    patch_local_rel32(mut code, cmp_back, cmp_loop)
+
+    patch_local_rel32(mut code, eq_empty, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    let done = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, diff_len, list.len(code))
+    patch_local_rel32(mut code, diff_byte, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, done, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_same_bytes",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_narrow() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=value, rdx=bound -> ok if value <= bound else status 1
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_cmp_rr(mut code, machine.RCX, machine.RDX)
+    let bad = emit_jcc_rel32(mut code, 0x07u8) // ja
+    emit_mov_rr(mut code, machine.RAX, machine.RCX)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 1)
+
+    patch_local_rel32(mut code, done, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_narrow",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_utf8_valid() -> Result[Win64DirectFunction, String] {
+    // Args: rcx = list header -> 1 if valid RFC 3629 UTF-8, 0 otherwise.
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_load_mem64(mut code, machine.R8, machine.RCX, 0) // ptr
+    emit_load_mem64(mut code, machine.R9, machine.RCX, 8) // len
+    emit_mov_imm64(mut code, machine.R10, 0) // i = 0
+
+    let mut invalid_jumps: List[u64] = ir.empty_list()
+
+    let loop_head = list.len(code)
+    emit_cmp_rr(mut code, machine.R10, machine.R9)
+    let all_ok = emit_jcc_rel32(mut code, 0x03u8) // jae
+
+    // b0 = ptr[i]
+    emit_mov_rr(mut code, machine.R11, machine.R8)
+    emit_alu_rr(mut code, 0x01u8, machine.R11, machine.R10)
+    emit_load_mem(mut code, machine.RAX, machine.R11, 0, 1, false)
+
+    // ASCII: b0 < 0x80
+    emit_cmp_imm32(mut code, machine.RAX, 0x80i32)
+    let not_ascii = emit_jcc_rel32(mut code, 0x03u8) // jae
+    emit_add_imm32(mut code, machine.R10, 1i32)
+    let back1 = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, back1, loop_head)
+
+    // 2-byte: 0xC2 <= b0 <= 0xDF
+    patch_local_rel32(mut code, not_ascii, list.len(code))
+    emit_cmp_imm32(mut code, machine.RAX, 0xc2i32)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x02u8)) // jb -> invalid
+    emit_cmp_imm32(mut code, machine.RAX, 0xdfi32)
+    let not_2b = emit_jcc_rel32(mut code, 0x07u8) // ja
+    // need i + 2 <= len
+    emit_mov_rr(mut code, machine.RCX, machine.R10)
+    emit_add_imm32(mut code, machine.RCX, 2i32)
+    emit_cmp_rr(mut code, machine.RCX, machine.R9)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x07u8))
+    // check continuation b1
+    emit_load_mem(mut code, machine.RDX, machine.R11, 1, 1, false)
+    emit_mov_imm64(mut code, machine.RCX, 0xc0)
+    emit_alu_rr(mut code, 0x21u8, machine.RDX, machine.RCX)
+    emit_cmp_imm32(mut code, machine.RDX, 0x80i32)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x05u8))
+    emit_add_imm32(mut code, machine.R10, 2i32)
+    let back2 = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, back2, loop_head)
+
+    // 3-byte: 0xE0 <= b0 <= 0xEF
+    patch_local_rel32(mut code, not_2b, list.len(code))
+    emit_cmp_imm32(mut code, machine.RAX, 0xefi32)
+    let not_3b = emit_jcc_rel32(mut code, 0x07u8) // ja
+    emit_mov_rr(mut code, machine.RCX, machine.R10)
+    emit_add_imm32(mut code, machine.RCX, 3i32)
+    emit_cmp_rr(mut code, machine.RCX, machine.R9)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x07u8))
+    emit_load_mem(mut code, machine.RDX, machine.R11, 1, 1, false) // b1
+    // low bound: 0xA0 if b0 == 0xE0 else 0x80
+    emit_mov_imm64(mut code, machine.RCX, 0x80)
+    emit_cmp_imm32(mut code, machine.RAX, 0xe0i32)
+    let not_e0 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RCX, 0xa0)
+    patch_local_rel32(mut code, not_e0, list.len(code))
+    emit_cmp_rr(mut code, machine.RDX, machine.RCX)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x02u8))
+    // high bound: 0x9F if b0 == 0xED else 0xBF
+    emit_mov_imm64(mut code, machine.RCX, 0xbf)
+    emit_cmp_imm32(mut code, machine.RAX, 0xedi32)
+    let not_ed = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RCX, 0x9f)
+    patch_local_rel32(mut code, not_ed, list.len(code))
+    emit_cmp_rr(mut code, machine.RDX, machine.RCX)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x07u8))
+    // check continuation b2
+    emit_load_mem(mut code, machine.RDX, machine.R11, 2, 1, false)
+    emit_mov_imm64(mut code, machine.RCX, 0xc0)
+    emit_alu_rr(mut code, 0x21u8, machine.RDX, machine.RCX)
+    emit_cmp_imm32(mut code, machine.RDX, 0x80i32)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x05u8))
+    emit_add_imm32(mut code, machine.R10, 3i32)
+    let back3 = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, back3, loop_head)
+
+    // 4-byte: 0xF0 <= b0 <= 0xF4
+    patch_local_rel32(mut code, not_3b, list.len(code))
+    emit_cmp_imm32(mut code, machine.RAX, 0xf4i32)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x07u8))
+    emit_mov_rr(mut code, machine.RCX, machine.R10)
+    emit_add_imm32(mut code, machine.RCX, 4i32)
+    emit_cmp_rr(mut code, machine.RCX, machine.R9)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x07u8))
+    emit_load_mem(mut code, machine.RDX, machine.R11, 1, 1, false) // b1
+    // low bound: 0x90 if b0 == 0xF0 else 0x80
+    emit_mov_imm64(mut code, machine.RCX, 0x80)
+    emit_cmp_imm32(mut code, machine.RAX, 0xf0i32)
+    let not_f0 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RCX, 0x90)
+    patch_local_rel32(mut code, not_f0, list.len(code))
+    emit_cmp_rr(mut code, machine.RDX, machine.RCX)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x02u8))
+    // high bound: 0x8F if b0 == 0xF4 else 0xBF
+    emit_mov_imm64(mut code, machine.RCX, 0xbf)
+    emit_cmp_imm32(mut code, machine.RAX, 0xf4i32)
+    let not_f4 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RCX, 0x8f)
+    patch_local_rel32(mut code, not_f4, list.len(code))
+    emit_cmp_rr(mut code, machine.RDX, machine.RCX)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x07u8))
+    // check continuations b2 and b3
+    emit_load_mem(mut code, machine.RDX, machine.R11, 2, 1, false)
+    emit_mov_imm64(mut code, machine.RCX, 0xc0)
+    emit_alu_rr(mut code, 0x21u8, machine.RDX, machine.RCX)
+    emit_cmp_imm32(mut code, machine.RDX, 0x80i32)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x05u8))
+    emit_load_mem(mut code, machine.RDX, machine.R11, 3, 1, false)
+    emit_mov_imm64(mut code, machine.RCX, 0xc0)
+    emit_alu_rr(mut code, 0x21u8, machine.RDX, machine.RCX)
+    emit_cmp_imm32(mut code, machine.RDX, 0x80i32)
+    ir.push(mut invalid_jumps, emit_jcc_rel32(mut code, 0x05u8))
+    emit_add_imm32(mut code, machine.R10, 4i32)
+    let back4 = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, back4, loop_head)
+
+    patch_local_rel32(mut code, all_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    let done = emit_jmp_rel32(mut code)
+
+    let invalid_at = list.len(code)
+    for site in invalid_jumps {
+        patch_local_rel32(mut code, site, invalid_at)
+    }
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, done, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_utf8_valid",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_write_bytes() -> Result[Win64DirectFunction, String] {
+    // Args: rcx = list header, rdx = fd (1 = stdout, 2 = stderr).
+    // Returns (RAX = 0 on ok or -errno on error, R11 = committed bytes, RDX = 0).
+    let plan = win64_plan_frame(
+        [machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        8,
+        5,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let written_disp: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+
+    emit_load_mem64(mut code, machine.R13, machine.RCX, 0) // data ptr
+    emit_load_mem64(mut code, machine.R14, machine.RCX, 8) // total len
+    emit_mov_imm64(mut code, machine.R15, 0) // written = 0
+
+    // Select Win32 console handle
+    emit_cmp_imm32(mut code, machine.RDX, 1i32)
+    let not_stdout = emit_jcc_rel32(mut code, 0x05u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R12, DATA_STDOUT)
+    let got_handle = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, not_stdout, list.len(code))
+    emit_cmp_imm32(mut code, machine.RDX, 2i32)
+    let bad_fd = emit_jcc_rel32(mut code, 0x05u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R12, DATA_STDERR)
+
+    patch_local_rel32(mut code, got_handle, list.len(code))
+    // Check handle != 0 && handle != -1 (INVALID_HANDLE_VALUE)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_h0 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R12, -1i32)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x04u8)
+
+    let loop_head = list.len(code)
+    emit_cmp_rr(mut code, machine.R15, machine.R14)
+    let done_ok = emit_jcc_rel32(mut code, 0x03u8) // jae
+
+    // chunk = min(total - written, 0x40000000)
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.R15) // sub r8, r15
+    emit_mov_imm64(mut code, machine.RAX, 0x40000000)
+    emit_cmp_rr(mut code, machine.R8, machine.RAX)
+    emit_cmovcc(mut code, 0x07u8, machine.R8, machine.RAX) // cmova r8, max_chunk
+
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, written_disp, machine.RAX)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX) // lpOverlapped = NULL
+
+    emit_mov_rr(mut code, machine.RCX, machine.R12) // hFile
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R15) // lpBuffer = data + written
+    emit_lea_rbp(mut code, machine.R9, written_disp) // lpNumberOfBytesWritten
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_WRITE_FILE)
+
+    emit_test_r32(mut code, machine.RAX)
+    let io_fail1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_load_mem(mut code, machine.RAX, machine.RBP, written_disp, 4, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let io_fail2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_alu_rr(mut code, 0x01u8, machine.R15, machine.RAX)
+    let back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, back, loop_head)
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_rr(mut code, machine.R11, machine.R15)
+    let done = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_fd, list.len(code))
+    patch_local_rel32(mut code, bad_h0, list.len(code))
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9 (EBADF)
+    emit_mov_rr(mut code, machine.R11, machine.R15)
+    let done_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, io_fail1, list.len(code))
+    patch_local_rel32(mut code, io_fail2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffffbu64) // -5 (EIO)
+    emit_mov_rr(mut code, machine.R11, machine.R15)
+
+    patch_local_rel32(mut code, done, list.len(code))
+    patch_local_rel32(mut code, done_ebadf, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_write_bytes",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_mono_ns() -> Result[Win64DirectFunction, String] {
+    // Calls QueryPerformanceCounter(&ticks) and computes overflow-free nanoseconds:
+    // (ticks / freq) * 1_000_000_000 + ((ticks % freq) * 1_000_000_000) / freq.
+    let plan = win64_plan_frame([machine.RBX], [], 8, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let qpc_disp: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, qpc_disp, machine.RAX)
+    emit_lea_rbp(mut code, machine.RCX, qpc_disp)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_QUERY_PERFORMANCE_COUNTER)
+
+    emit_load_rbp(mut code, machine.RAX, qpc_disp) // ticks
+    emit_direct_load_data(mut code, mut relocs, machine.RCX, DATA_QPF) // freq
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_div_u64_rax(mut code, machine.RCX) // rax = secs, rdx = rem_ticks
+
+    emit_mov_imm64(mut code, machine.R8, 1000000000)
+    emit_imul_rr(mut code, machine.RAX, machine.R8)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX) // rbx = secs * 1e9
+
+    emit_mov_rr(mut code, machine.RAX, machine.RDX) // rem_ticks
+    emit_mul_u64_rax(mut code, machine.R8) // rdx:rax = rem_ticks * 1e9
+    emit_div_u64_rax(mut code, machine.RCX) // rax = rem_ns
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RBX)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_mono_ns",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=stack (ignored on Windows), rdx=skip.
+    // Parses [DATA_CMDLINE] (from GetCommandLineA) into List[String], skipping
+    // argv[0] + `skip` arguments.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        24,
+        6,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_skip_rem: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+    let disp_str_hdr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 16))
+    let disp_tok_len: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 24))
+
+    // skip_rem = skip + 1 (always skip argv[0])
+    emit_mov_rr(mut code, machine.RAX, machine.RDX)
+    emit_add_imm32(mut code, machine.RAX, 1i32)
+    emit_store_rbp(mut code, disp_skip_rem, machine.RAX)
+
+    // rbx = outer List[String]
+    emit_direct_call_fn(mut code, mut relocs, FN_LIST_NEW)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let fail_outer = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX)
+
+    // r12 = cursor into GetCommandLineA()
+    emit_direct_load_data(mut code, mut relocs, machine.R12, DATA_CMDLINE)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let done_null_cmd = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Outer token loop: skip spaces/tabs
+    let skip_ws = list.len(code)
+    emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let done_nul = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x20i32) // ' '
+    let is_sp = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x09i32) // '\t'
+    let not_ws = emit_jcc_rel32(mut code, 0x05u8)
+    patch_local_rel32(mut code, is_sp, list.len(code))
+    emit_add_imm32(mut code, machine.R12, 1i32)
+    let ws_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ws_back, skip_ws)
+
+    // Token start: check if double-quoted
+    patch_local_rel32(mut code, not_ws, list.len(code))
+    emit_cmp_imm32(mut code, machine.RAX, 0x22i32) // '"'
+    let unquoted = emit_jcc_rel32(mut code, 0x05u8)
+
+    // Quoted token: skip opening quote, scan until closing quote or NUL
+    emit_add_imm32(mut code, machine.R12, 1i32)
+    emit_mov_rr(mut code, machine.R13, machine.R12) // r13 = tok_start
+    let q_loop = list.len(code)
+    emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let q_end_nul = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x22i32)
+    let q_end_quote = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.R12, 1i32)
+    let q_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, q_back, q_loop)
+
+    patch_local_rel32(mut code, q_end_quote, list.len(code))
+    emit_mov_rr(mut code, machine.R14, machine.R12) // r14 = tok_end
+    emit_add_imm32(mut code, machine.R12, 1i32) // advance past closing '"'
+    let have_tok_q = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, q_end_nul, list.len(code))
+    emit_mov_rr(mut code, machine.R14, machine.R12)
+    let have_tok_qn = emit_jmp_rel32(mut code)
+
+    // Unquoted token: scan until space, tab, or NUL
+    patch_local_rel32(mut code, unquoted, list.len(code))
+    emit_mov_rr(mut code, machine.R13, machine.R12)
+    let u_loop = list.len(code)
+    emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let u_end1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x20i32)
+    let u_end2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x09i32)
+    let u_end3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.R12, 1i32)
+    let u_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, u_back, u_loop)
+
+    patch_local_rel32(mut code, u_end1, list.len(code))
+    patch_local_rel32(mut code, u_end2, list.len(code))
+    patch_local_rel32(mut code, u_end3, list.len(code))
+    emit_mov_rr(mut code, machine.R14, machine.R12)
+
+    // Token [r13 .. r14) ready; check skip_rem
+    patch_local_rel32(mut code, have_tok_q, list.len(code))
+    patch_local_rel32(mut code, have_tok_qn, list.len(code))
+    emit_load_rbp(mut code, machine.RAX, disp_skip_rem)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let keep_tok = emit_jcc_rel32(mut code, 0x04u8)
+    emit_sub_imm32(mut code, machine.RAX, 1i32)
+    emit_store_rbp(mut code, disp_skip_rem, machine.RAX)
+    let skipped_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, skipped_next, skip_ws)
+
+    // Keep token: build String header and push onto outer List[String]
+    patch_local_rel32(mut code, keep_tok, list.len(code))
+    emit_mov_rr(mut code, machine.RAX, machine.R14)
+    emit_alu_rr(mut code, 0x29u8, machine.RAX, machine.R13)
+    emit_store_rbp(mut code, disp_tok_len, machine.RAX)
+
+    emit_direct_call_fn(mut code, mut relocs, FN_LIST_NEW)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let fail_str = emit_jcc_rel32(mut code, 0x05u8)
+    emit_store_rbp(mut code, disp_str_hdr, machine.RAX)
+
+    emit_load_rbp(mut code, machine.R8, disp_tok_len)
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let empty_tok = emit_jcc_rel32(mut code, 0x04u8)
+
+    // list_reserve(str_hdr, 1, tok_len, 1, 16, 1)
+    emit_mov_imm64(mut code, machine.RAX, 16)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE + 8, machine.RAX)
+    emit_load_rbp(mut code, machine.RCX, disp_str_hdr)
+    emit_mov_imm64(mut code, machine.RDX, 1)
+    emit_mov_imm64(mut code, machine.R9, 1)
+    emit_direct_call_fn(mut code, mut relocs, FN_LIST_RESERVE)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let fail_str_res = emit_jcc_rel32(mut code, 0x05u8)
+
+    // move_bytes(dst, r13, tok_len)
+    emit_mov_rr(mut code, machine.RCX, machine.RAX)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_load_rbp(mut code, machine.R8, disp_tok_len)
+    emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
+
+    patch_local_rel32(mut code, empty_tok, list.len(code))
+    // Push str_hdr onto outer list: list_reserve(rbx, 8, 1, 8, 8, 8)
+    emit_mov_imm64(mut code, machine.RAX, 8)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE + 8, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.RBX)
+    emit_mov_imm64(mut code, machine.RDX, 8)
+    emit_mov_imm64(mut code, machine.R8, 1)
+    emit_mov_imm64(mut code, machine.R9, 8)
+    emit_direct_call_fn(mut code, mut relocs, FN_LIST_RESERVE)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let fail_outer_res = emit_jcc_rel32(mut code, 0x05u8)
+    emit_load_rbp(mut code, machine.RCX, disp_str_hdr)
+    emit_store_mem64(mut code, machine.RAX, 0, machine.RCX)
+
+    let next_tok = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, next_tok, skip_ws)
+
+    patch_local_rel32(mut code, done_null_cmd, list.len(code))
+    patch_local_rel32(mut code, done_nul, list.len(code))
+    emit_mov_rr(mut code, machine.RAX, machine.RBX)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let ok_done = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, fail_outer, list.len(code))
+    patch_local_rel32(mut code, fail_str, list.len(code))
+    patch_local_rel32(mut code, fail_str_res, list.len(code))
+    patch_local_rel32(mut code, fail_outer_res, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+
+    patch_local_rel32(mut code, ok_done, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_arg_text",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_ct_barrier() -> Result[Win64DirectFunction, String] {
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    emit_mov_rr(mut code, machine.RAX, machine.RCX)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_ct_barrier",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_hex_bytes() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=dst, rdx=src, r8=n -> writes 2*n lowercase ASCII hex bytes
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let done_empty = emit_jcc_rel32(mut code, 0x04u8)
+
+    let loop_head = list.len(code)
+    emit_load_mem(mut code, machine.R9, machine.RDX, 0, 1, false)
+    // high nibble
+    emit_mov_rr(mut code, machine.RAX, machine.R9)
+    emit_shr_imm8(mut code, machine.RAX, 4)
+    emit_cmp_imm32(mut code, machine.RAX, 10i32)
+    let hi_digit = emit_jcc_rel32(mut code, 0x02u8)
+    emit_add_imm32(mut code, machine.RAX, 87i32) // 'a' - 10
+    let hi_store = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, hi_digit, list.len(code))
+    emit_add_imm32(mut code, machine.RAX, 48i32) // '0'
+    patch_local_rel32(mut code, hi_store, list.len(code))
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+
+    // low nibble
+    emit_mov_imm64(mut code, machine.R10, 0x0f)
+    emit_alu_rr(mut code, 0x21u8, machine.R9, machine.R10)
+    emit_cmp_imm32(mut code, machine.R9, 10i32)
+    let lo_digit = emit_jcc_rel32(mut code, 0x02u8)
+    emit_add_imm32(mut code, machine.R9, 87i32)
+    let lo_store = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, lo_digit, list.len(code))
+    emit_add_imm32(mut code, machine.R9, 48i32)
+    patch_local_rel32(mut code, lo_store, list.len(code))
+    emit_store_mem(mut code, machine.RCX, 1, machine.R9, 1)
+
+    emit_add_imm32(mut code, machine.RCX, 2i32)
+    emit_add_imm32(mut code, machine.RDX, 1i32)
+    emit_sub_imm32(mut code, machine.R8, 1i32)
+    let back = emit_jcc_rel32(mut code, 0x05u8)
+    patch_local_rel32(mut code, back, loop_head)
+
+    patch_local_rel32(mut code, done_empty, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_hex_bytes",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+// ============================================================================
+// Entry point `_start` trampoline for compiled Hirsel programs
+// ============================================================================
+
+fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, String] {
+    let arg_count = list.len(entry.arg_kinds)
+    let max_args = if arg_count > 4 {
+        arg_count
+    } else {
+        4u64
+    }
+    // Locals: arg_count * 8 bytes for prepared args + 256 bytes for optional hidden result buffer.
+    let args_bytes = arg_count * 8
+    let out_bytes = if entry.hidden_out {
+        256u64
+    } else {
+        0u64
+    }
+    let plan = win64_plan_frame(
+        [machine.R12, machine.R13],
+        [],
+        args_bytes + out_bytes,
+        max_args,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    // Initialize Win32 heap, stdio handles, QPF frequency, command line, and static literals.
+    emit_direct_call_fn(mut code, mut relocs, FN_RT_INIT)
+
+    let out_buf_disp: i64 = -(
+        int.truncate::[u64, i64](plan.locals_top_offset + args_bytes + out_bytes)
+    )
+
+    // Zero the hidden result buffer if used.
+    if entry.hidden_out {
+        emit_mov_imm64(mut code, machine.RAX, 0)
+        for w in 0u64 .. 32 {
+            emit_store_rbp(mut code, out_buf_disp + int.truncate::[u64, i64](w * 8), machine.RAX)
+        }
+    }
+
+    // Prepare entry arguments into local slots first so nested calls cannot clobber them.
+    for i in 0u64 .. arg_count {
+        let slot_disp: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + (i + 1) * 8))
+        match entry.arg_kinds[i] {
+            EntryHiddenOut => {
+                emit_lea_rbp(mut code, machine.RAX, out_buf_disp)
+                emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+            EntryArgs => {
+                emit_mov_imm64(mut code, machine.RCX, 0)
+                emit_mov_imm64(mut code, machine.RDX, 0)
+                emit_direct_call_fn(mut code, mut relocs, FN_ARG_TEXT)
+                emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+            EntryClock => {
+                emit_mov_imm64(mut code, machine.RAX, 0)
+                emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+        }
+    }
+
+    // Marshal prepared entry arguments into Win64 argument registers / stack slots.
+    for i in 0u64 .. arg_count {
+        let slot_disp: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + (i + 1) * 8))
+        match win64_arg_location(i, Win64Int) {
+            Win64Reg(reg) => emit_load_rbp(mut code, reg, slot_disp),
+            Win64Xmm(_) => return Error("unexpected XMM arg in Windows entry"),
+            Win64Stack(caller_offset: dst_off, callee_rbp_offset: _) => {
+                emit_load_rbp(mut code, machine.RAX, slot_disp)
+                emit_store_rsp(mut code, dst_off, machine.RAX)
+            },
+        }
+    }
+
+    // Call compiled Hirsel `main` entry.
+    emit_direct_call_fn(mut code, mut relocs, entry.entry_fn_idx)
+
+    // Uncaught failure (RDX != 0) exits with status 101.
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let uncaught = emit_jcc_rel32(mut code, 0x05u8)
+
+    match entry.exit_kind {
+        ExitInt => {
+            emit_mov_r32_r32(mut code, machine.RCX, machine.RAX)
+        },
+        ExitUnit => {
+            emit_mov_imm32_dword(mut code, machine.RCX, 0u32)
+        },
+        ExitResultExit => {
+            if entry.hidden_out {
+                emit_load_rbp(mut code, machine.RAX, out_buf_disp)
+                emit_load_rbp(mut code, machine.R11, out_buf_disp + 8i64)
+            }
+            emit_test_rr(mut code, machine.RAX, machine.RAX)
+            let is_err = emit_jcc_rel32(mut code, 0x05u8)
+            emit_mov_imm32_dword(mut code, machine.RCX, 0u32)
+            let exit_ok = emit_jmp_rel32(mut code)
+            patch_local_rel32(mut code, is_err, list.len(code))
+            emit_mov_r32_r32(mut code, machine.RCX, machine.R11)
+            patch_local_rel32(mut code, exit_ok, list.len(code))
+        },
+        ExitResultOther => {
+            if entry.hidden_out {
+                emit_load_rbp(mut code, machine.RAX, out_buf_disp)
+            }
+            emit_test_rr(mut code, machine.RAX, machine.RAX)
+            let is_err = emit_jcc_rel32(mut code, 0x05u8)
+            emit_mov_imm32_dword(mut code, machine.RCX, 0u32)
+            let exit_ok = emit_jmp_rel32(mut code)
+            patch_local_rel32(mut code, is_err, list.len(code))
+            emit_mov_imm32_dword(mut code, machine.RCX, 1u32)
+            patch_local_rel32(mut code, exit_ok, list.len(code))
+        },
+    }
+    let do_exit = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, uncaught, list.len(code))
+    emit_mov_imm32_dword(mut code, machine.RCX, 101u32)
+
+    patch_local_rel32(mut code, do_exit, list.len(code))
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_EXIT_PROCESS)
+    emit_ud2(mut code)
+
+    Ok(Win64DirectFunction(name: "_start", frame: plan, code: take code, relocs: take relocs))
+}
+
+// ============================================================================
+// Full Win64 IR Body Lowering (all Hirsel IR instructions & Win32 runtime calls)
+// ============================================================================
+
+fn direct_val_disp(layout: Win64DirectFrameLayout, v: ir.ValueId) -> i64 {
+    let idx: u64 = int.widen(v.id)
+    -(int.truncate::[u64, i64](layout.plan.locals_top_offset + (idx + 1) * 8))
+}
+
+fn direct_addr_disp(layout: Win64DirectFrameLayout, a: ir.AddressId) -> i64 {
+    let idx: u64 = layout.values_count + int.widen(a.id)
+    -(int.truncate::[u64, i64](layout.plan.locals_top_offset + (idx + 1) * 8))
+}
+
+fn direct_edge_disp(layout: Win64DirectFrameLayout, idx: u64) -> i64 {
+    -(int.truncate::[u64, i64](layout.edge_scratch_base + (idx + 1) * 8))
+}
+
+fn lookup_direct_fn(fn_map: List[(u32, u64)], fid: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(fn_map) {
+        if fn_map[i].0 == fid {
+            return Some(fn_map[i].1)
+        }
+    }
+    None
+}
+
+fn lookup_static_header_off(statics: Win64StaticsPlan, ordinal: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(statics.entries) {
+        if statics.entries[i].ordinal == ordinal {
+            return Some(statics.entries[i].header_data_off)
+        }
+    }
+    None
+}
+
+fn runtime_spelling(b: ir.Body, r: ir.Range) -> String {
+    let have = string.as_bytes(b.spelling)
+    let mut raw: Bytes = ir.empty_list()
+    for i in int.widen(r.start) .. ir.end(r) {
+        ir.push(mut raw, have[i])
+    }
+    match string.from_utf8(take raw) {
+        Ok(take s) => take s,
+        Error(_) => "<invalid>",
+    }
+}
+
+fn lookup_win32_runtime_fn(name: String) -> Option[u64] {
+    if name == "static_base" {
+        Some(FN_STATIC_BASE)
+    } else if name == "list_new" {
+        Some(FN_LIST_NEW)
+    } else if name == "list_reserve" {
+        Some(FN_LIST_RESERVE)
+    } else if name == "list_at" {
+        Some(FN_LIST_AT)
+    } else if name == "free" {
+        Some(FN_FREE)
+    } else if name == "free_list" {
+        Some(FN_FREE_LIST)
+    } else if name == "map_alloc" {
+        Some(FN_MAP_ALLOC)
+    } else if name == "move_bytes" {
+        Some(FN_MOVE_BYTES)
+    } else if name == "same_bytes" {
+        Some(FN_SAME_BYTES)
+    } else if name == "narrow" {
+        Some(FN_NARROW)
+    } else if name == "utf8_valid" {
+        Some(FN_UTF8_VALID)
+    } else if name == "write_bytes" {
+        Some(FN_WRITE_BYTES)
+    } else if name == "mono_ns" || name == "boot_ns" {
+        Some(FN_MONO_NS)
+    } else if name == "arg_text" {
+        Some(FN_ARG_TEXT)
+    } else if name == "ct_barrier" {
+        Some(FN_CT_BARRIER)
+    } else if name == "hex_bytes" {
+        Some(FN_HEX_BYTES)
+    } else {
+        None
+    }
+}
+
+fn int_bit_width(ty: ir.Int) -> u8 {
+    match ty {
+        ir.I8 | ir.U8 => 8u8,
+        ir.I16 | ir.U16 => 16u8,
+        ir.I32 | ir.U32 => 32u8,
+        ir.I64 | ir.U64 => 64u8,
+    }
+}
+
+fn int_signed_min(ty: ir.Int) -> u64 {
+    match ty {
+        ir.I8 => 0xffffffffffffff80u64,
+        ir.I16 => 0xffffffffffff8000u64,
+        ir.I32 => 0xffffffff80000000u64,
+        ir.I64 => 0x8000000000000000u64,
+        ir.U8 | ir.U16 | ir.U32 | ir.U64 => 0u64,
+    }
+}
+
+fn emit_narrow_check_or_wrap(mut code: Bytes, ty: ir.Int, checked: bool, mut ovf_sites: List[u64]) {
+    let bits = int_bit_width(ty)
+    if bits == 64 {
+        return
+    }
+    if is_signed_int(ty) {
+        if bits == 8 {
+            emit_movsx_r64_r8(mut code, machine.R10, machine.RAX)
+        } else if bits == 16 {
+            emit_movsx_r64_r16(mut code, machine.R10, machine.RAX)
+        } else {
+            emit_movsxd_r64_r32(mut code, machine.R10, machine.RAX)
+        }
+        if checked {
+            emit_cmp_rr(mut code, machine.RAX, machine.R10)
+            ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x05u8))
+        }
+        emit_mov_rr(mut code, machine.RAX, machine.R10)
+    } else {
+        if bits == 8 {
+            emit_movzx_r64_r8(mut code, machine.R10, machine.RAX)
+        } else if bits == 16 {
+            emit_movzx_r64_r16(mut code, machine.R10, machine.RAX)
+        } else {
+            emit_mov_r32_r32(mut code, machine.R10, machine.RAX)
+        }
+        if checked {
+            emit_cmp_rr(mut code, machine.RAX, machine.R10)
+            ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x05u8))
+        }
+        emit_mov_rr(mut code, machine.RAX, machine.R10)
+    }
+}
+
+fn emit_direct_edge_copies(
+    mut code: Bytes,
+    layout: Win64DirectFrameLayout,
+    b: ir.Body,
+    edge: ir.Edge,
+) {
+    let dst_block = view b.blocks[int.widen(edge.target.id)]
+    let count: u64 = int.widen(edge.args.len)
+    // Two-phase copy through edge_scratch prevents clobbering on parallel cycles.
+    for i in 0u64 .. count {
+        let src_val = b.pool[int.widen(edge.args.start) + i]
+        emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, src_val))
+        emit_store_rbp(mut code, direct_edge_disp(layout, i), machine.RAX)
+    }
+    for i in 0u64 .. count {
+        let dst_val = b.pool[int.widen(dst_block.params.start) + i]
+        emit_load_rbp(mut code, machine.RAX, direct_edge_disp(layout, i))
+        emit_store_rbp(mut code, direct_val_disp(layout, dst_val), machine.RAX)
+    }
+}
+
+fn emit_direct_fail_branch(
+    mut code: Bytes,
+    layout: Win64DirectFrameLayout,
+    status_reg: u8,
+    fail_opt: Option[ir.BlockId],
+    mut block_fixups: List[(u64, u64)],
+    mut fail_exit_fixups: List[u64],
+) {
+    emit_store_rbp(mut code, layout.status_disp, status_reg)
+    match fail_opt {
+        Some(target) => {
+            let site = emit_jmp_rel32(mut code)
+            ir.push(mut block_fixups, (site, int.widen(target.id)))
+        },
+        None => {
+            let site = emit_jmp_rel32(mut code)
+            ir.push(mut fail_exit_fixups, site)
+        },
+    }
+}
+
+fn emit_direct_arg_load(mut code: Bytes, layout: Win64DirectFrameLayout, arg: ir.Arg, dst: u8) {
+    match arg {
+        ir.ByValue(v) => emit_load_rbp(mut code, dst, direct_val_disp(layout, v)),
+        ir.ByAddress(a) => emit_load_rbp(mut code, dst, direct_addr_disp(layout, a)),
+    }
+}
+
+fn compile_win64_direct_body(
+    name: String,
+    b: ir.Body,
+    fn_map: List[(u32, u64)],
+    statics: Win64StaticsPlan,
+) -> Result[Win64DirectFunction, String] {
+    let mut max_call_args = 0u64
+    let mut makes_calls = false
+    for call in b.calls {
+        makes_calls = true
+        let n: u64 = int.widen(call.args.len)
+        if n > max_call_args {
+            max_call_args = n
+        }
+    }
+    let mut max_edge_args = 0u64
+    for edge in b.edges {
+        let n: u64 = int.widen(edge.args.len)
+        if n > max_edge_args {
+            max_edge_args = n
+        }
+    }
+    let mut max_slot_count = list.len(b.slot_words)
+    for addr in b.addresses {
+        if let ir.SlotBase(s) = addr.base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > max_slot_count {
+                max_slot_count = need
+            }
+        }
+    }
+    let values_count: u64 = int.widen(b.values)
+    let addrs_count = list.len(b.addresses)
+    let mut total_slot_words = 0u64
+    for s in 0u64 .. max_slot_count {
+        let w: u64 = if s < list.len(b.slot_words) && b.slot_words[s] > 0 {
+            int.widen(b.slot_words[s])
+        } else {
+            1u64
+        }
+        total_slot_words += w
+    }
+    let locals_bytes = (values_count + addrs_count + total_slot_words + max_edge_args + 1) * 8
+    let plan = win64_plan_frame([], [], locals_bytes, max_call_args, makes_calls)?
+
+    let mut slot_disps: List[i64] = ir.empty_list()
+    let mut cursor = plan.locals_top_offset + (values_count + addrs_count) * 8
+    for s in 0u64 .. max_slot_count {
+        let w: u64 = if s < list.len(b.slot_words) && b.slot_words[s] > 0 {
+            int.widen(b.slot_words[s])
+        } else {
+            1u64
+        }
+        cursor += w * 8
+        ir.push(mut slot_disps, -(int.truncate::[u64, i64](cursor)))
+    }
+    let edge_scratch_base = cursor
+    cursor += max_edge_args * 8
+    let status_disp: i64 = -(int.truncate::[u64, i64](cursor + 8))
+
+    let layout = Win64DirectFrameLayout(
+        plan: plan,
+        values_count: values_count,
+        addrs_count: addrs_count,
+        slot_disps: take slot_disps,
+        edge_scratch_base: edge_scratch_base,
+        status_disp: status_disp,
+    )
+
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, layout.plan)
+
+    // Initialize local failure status word to 0.
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, layout.status_disp, machine.RAX)
+
+    // Spill entry block parameters from Win64 argument locations.
+    if !list.is_empty(b.blocks) {
+        let entry_params = b.blocks[0].params
+        for i in 0u64 .. int.widen(entry_params.len) {
+            let param = b.pool[int.widen(entry_params.start) + i]
+            let dst_disp = direct_val_disp(layout, param)
+            match win64_arg_location(i, Win64Int) {
+                Win64Reg(reg) => emit_store_rbp(mut code, dst_disp, reg),
+                Win64Xmm(_) => return Error("unexpected XMM parameter in Windows direct body"),
+                Win64Stack(caller_offset: _, callee_rbp_offset: src_off) => {
+                    emit_load_rbp(mut code, machine.RAX, int.truncate::[u64, i64](src_off))
+                    emit_store_rbp(mut code, dst_disp, machine.RAX)
+                },
+            }
+        }
+    }
+
+    let mut block_offsets: List[u64] = ir.empty_list()
+    ir.fill(mut block_offsets, list.len(b.blocks), 0u64)
+    let mut block_fixups: List[(u64, u64)] = ir.empty_list()
+    let mut fail_exit_fixups: List[u64] = ir.empty_list()
+
+    for bi in 0u64 .. list.len(b.blocks) {
+        block_offsets[bi] = list.len(code)
+        let blk = view b.blocks[bi]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            match b.insts[k] {
+                ir.Const(result: res, bits: bits) => {
+                    emit_mov_imm64(mut code, machine.RAX, bits)
+                    emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                },
+                ir.Literal(result: res, literal: lit, placed: placed) => {
+                    if lit >= lower.FUNCTION_NUMBER {
+                        let target_fid = lit ^ lower.FUNCTION_NUMBER
+                        let num: u64 = match lookup_direct_fn(fn_map, target_fid) {
+                            Some(idx) => idx,
+                            None => int.widen(placed),
+                        }
+                        emit_mov_imm64(mut code, machine.RAX, num)
+                    } else {
+                        let Some(off) = lookup_static_header_off(statics, lit) else {
+                            return Error("Windows direct emitter missing static literal \(lit)")
+                        }
+                        emit_mov_imm64(mut code, machine.RAX, off)
+                    }
+                    emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                },
+                ir.Binary(op: op, ty: ty, result: res, left: lhs, right: rhs, fail: fail_opt) => {
+                    emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, lhs))
+                    emit_load_rbp(mut code, machine.RCX, direct_val_disp(layout, rhs))
+                    let signed = is_signed_int(ty)
+                    let checked = fail_opt != None
+                    let mut ovf_sites: List[u64] = ir.empty_list()
+                    let mut div_zero_sites: List[u64] = ir.empty_list()
+                    match op {
+                        ir.Add => {
+                            emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RCX)
+                            if checked && int_bit_width(ty) == 64 {
+                                let cc = if signed {
+                                    0x00u8 // jo
+                                } else {
+                                    0x02u8 // jc
+                                }
+                                ir.push(mut ovf_sites, emit_jcc_rel32(mut code, cc))
+                            } else {
+                                emit_narrow_check_or_wrap(mut code, ty, checked, mut ovf_sites)
+                            }
+                        },
+                        ir.Sub => {
+                            emit_alu_rr(mut code, 0x29u8, machine.RAX, machine.RCX)
+                            if checked && int_bit_width(ty) == 64 {
+                                let cc = if signed {
+                                    0x00u8
+                                } else {
+                                    0x02u8
+                                }
+                                ir.push(mut ovf_sites, emit_jcc_rel32(mut code, cc))
+                            } else {
+                                emit_narrow_check_or_wrap(mut code, ty, checked, mut ovf_sites)
+                            }
+                        },
+                        ir.Mul => {
+                            if checked && !signed && int_bit_width(ty) == 64 {
+                                emit_mul_u64_rax(mut code, machine.RCX)
+                                ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x00u8))
+                            } else {
+                                emit_imul_rr(mut code, machine.RAX, machine.RCX)
+                                if checked {
+                                    ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x00u8))
+                                }
+                                emit_narrow_check_or_wrap(mut code, ty, checked, mut ovf_sites)
+                            }
+                        },
+                        ir.Div | ir.Rem => {
+                            emit_test_rr(mut code, machine.RCX, machine.RCX)
+                            ir.push(mut div_zero_sites, emit_jcc_rel32(mut code, 0x04u8))
+                            if signed {
+                                // Check MIN / -1 overflow
+                                emit_cmp_imm32(mut code, machine.RCX, -1i32)
+                                let not_neg1 = emit_jcc_rel32(mut code, 0x05u8)
+                                emit_mov_imm64(mut code, machine.R10, int_signed_min(ty))
+                                emit_cmp_rr(mut code, machine.RAX, machine.R10)
+                                ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x04u8))
+                                patch_local_rel32(mut code, not_neg1, list.len(code))
+                                emit_cqo(mut code)
+                                emit_idiv_i64_rax(mut code, machine.RCX)
+                            } else {
+                                emit_mov_imm64(mut code, machine.RDX, 0)
+                                emit_div_u64_rax(mut code, machine.RCX)
+                            }
+                            if op == ir.Rem {
+                                emit_mov_rr(mut code, machine.RAX, machine.RDX)
+                            }
+                        },
+                        ir.Shl => {
+                            if checked {
+                                emit_mov_imm64(mut code, machine.R10, int.widen(int_bit_width(ty)))
+                                emit_cmp_rr(mut code, machine.RCX, machine.R10)
+                                ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x03u8))
+                            }
+                            emit_shift_cl(mut code, 4, machine.RAX)
+                            emit_narrow_check_or_wrap(mut code, ty, false, mut ovf_sites)
+                        },
+                        ir.Shr => {
+                            if checked {
+                                emit_mov_imm64(mut code, machine.R10, int.widen(int_bit_width(ty)))
+                                emit_cmp_rr(mut code, machine.RCX, machine.R10)
+                                ir.push(mut ovf_sites, emit_jcc_rel32(mut code, 0x03u8))
+                            }
+                            emit_shift_cl(
+                                mut code,
+                                if signed {
+                                    7
+                                } else {
+                                    5
+                                },
+                                machine.RAX,
+                            )
+                        },
+                        ir.BitAnd => emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX),
+                        ir.BitOr => emit_alu_rr(mut code, 0x09u8, machine.RAX, machine.RCX),
+                        ir.BitXor => emit_alu_rr(mut code, 0x31u8, machine.RAX, machine.RCX),
+                        ir.Min => {
+                            emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+                            let cc = if signed {
+                                0x0fu8 // cmovg
+                            } else {
+                                0x07u8 // cmova
+                            }
+                            emit_cmovcc(mut code, cc, machine.RAX, machine.RCX)
+                        },
+                        ir.Max => {
+                            emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+                            let cc = if signed {
+                                0x0cu8 // cmovl
+                            } else {
+                                0x02u8 // cmovb
+                            }
+                            emit_cmovcc(mut code, cc, machine.RAX, machine.RCX)
+                        },
+                    }
+                    let done_ok = if !list.is_empty(ovf_sites) || !list.is_empty(div_zero_sites) {
+                        Some(emit_jmp_rel32(mut code))
+                    } else {
+                        None
+                    }
+                    if !list.is_empty(ovf_sites) {
+                        let ovf_at = list.len(code)
+                        for s in ovf_sites {
+                            patch_local_rel32(mut code, s, ovf_at)
+                        }
+                        emit_mov_imm64(mut code, machine.RDX, int.widen(direct.OVERFLOW))
+                        emit_direct_fail_branch(
+                            mut code,
+                            layout,
+                            machine.RDX,
+                            fail_opt,
+                            mut block_fixups,
+                            mut fail_exit_fixups,
+                        )
+                    }
+                    if !list.is_empty(div_zero_sites) {
+                        let dz_at = list.len(code)
+                        for s in div_zero_sites {
+                            patch_local_rel32(mut code, s, dz_at)
+                        }
+                        emit_mov_imm64(mut code, machine.RDX, int.widen(direct.DIVISION))
+                        emit_direct_fail_branch(
+                            mut code,
+                            layout,
+                            machine.RDX,
+                            fail_opt,
+                            mut block_fixups,
+                            mut fail_exit_fixups,
+                        )
+                    }
+                    if let Some(site) = done_ok {
+                        patch_local_rel32(mut code, site, list.len(code))
+                    }
+                    emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                },
+                ir.Compare(op: op, ty: ty, result: res, left: lhs, right: rhs) => {
+                    emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, lhs))
+                    emit_load_rbp(mut code, machine.RCX, direct_val_disp(layout, rhs))
+                    emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+                    emit_mov_imm64(mut code, machine.RAX, 0)
+                    emit_mov_imm64(mut code, machine.RDX, 1)
+                    emit_cmovcc(mut code, cmp_cc(op, is_signed_int(ty)), machine.RAX, machine.RDX)
+                    emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                },
+                ir.Place(address: a, fail: _) => {
+                    let row = b.addresses[int.widen(a.id)]
+                    match row.base {
+                        ir.SlotBase(s) => {
+                            emit_lea_rbp(mut code, machine.RAX, layout.slot_disps[int.widen(s.id)])
+                        },
+                        ir.ValueBase(v) => {
+                            emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, v))
+                        },
+                        ir.BaseAddress(base_a) => {
+                            emit_load_rbp(mut code, machine.RAX, direct_addr_disp(layout, base_a))
+                        },
+                        ir.FunctionBase(fid) => {
+                            let Some(idx) = lookup_direct_fn(fn_map, fid) else {
+                                return Error("Windows direct emitter missing function base \(fid)")
+                            }
+                            emit_direct_lea_fn(mut code, mut relocs, machine.RAX, idx)
+                        },
+                        ir.DataBase(off) => {
+                            emit_direct_lea_data(
+                                mut code,
+                                mut relocs,
+                                machine.RAX,
+                                DATA_CAUSE_HDR + int.widen(off),
+                            )
+                        },
+                        ir.StackBase => {
+                            emit_mov_rr(mut code, machine.RAX, machine.RSP)
+                        },
+                        ir.ContextBase => {
+                            return Error(
+                                "task ContextBase is not supported on target x86_64-pc-windows-msvc",
+                            )
+                        },
+                    }
+                    for si in int.widen(row.steps.start) .. ir.end(row.steps) {
+                        match b.steps[si] {
+                            ir.Field(n) => {
+                                if n != 0 {
+                                    emit_mov_imm64(mut code, machine.RCX, int.widen(n) * 8)
+                                    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RCX)
+                                }
+                            },
+                            ir.Lane(offset: off, width: _, signed: _) => {
+                                if off != 0 {
+                                    emit_mov_imm64(mut code, machine.RCX, int.widen(off))
+                                    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RCX)
+                                }
+                            },
+                            ir.Byte(v) | ir.Element(v) => {
+                                emit_load_rbp(mut code, machine.RCX, direct_val_disp(layout, v))
+                                emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RCX)
+                            },
+                            ir.Index(v) => {
+                                emit_load_rbp(mut code, machine.RCX, direct_val_disp(layout, v))
+                                emit_shl_imm8(mut code, machine.RCX, 3)
+                                emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RCX)
+                            },
+                            ir.Deref => {
+                                emit_load_mem64(mut code, machine.RAX, machine.RAX, 0)
+                            },
+                        }
+                    }
+                    emit_store_rbp(mut code, direct_addr_disp(layout, a), machine.RAX)
+                },
+                ir.Read(result: res, address: a) => {
+                    let (width, signed) = direct.access(b, a)
+                    emit_load_rbp(mut code, machine.R10, direct_addr_disp(layout, a))
+                    emit_load_mem(mut code, machine.RAX, machine.R10, 0, width, signed)
+                    emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                },
+                ir.Locate(result: res, address: a) => {
+                    emit_load_rbp(mut code, machine.RAX, direct_addr_disp(layout, a))
+                    emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                },
+                ir.Store(address: a, value: v) => {
+                    let (width, _) = direct.access(b, a)
+                    emit_load_rbp(mut code, machine.R10, direct_addr_disp(layout, a))
+                    emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, v))
+                    emit_store_mem(mut code, machine.R10, 0, machine.RAX, width)
+                },
+                ir.Drop(address: a, fail: fail_opt) => {
+                    emit_load_rbp(mut code, machine.RCX, direct_addr_disp(layout, a))
+                    emit_direct_call_fn(mut code, mut relocs, FN_FREE)
+                    if fail_opt != None {
+                        emit_test_rr(mut code, machine.RDX, machine.RDX)
+                        let ok = emit_jcc_rel32(mut code, 0x04u8)
+                        emit_direct_fail_branch(
+                            mut code,
+                            layout,
+                            machine.RDX,
+                            fail_opt,
+                            mut block_fixups,
+                            mut fail_exit_fixups,
+                        )
+                        patch_local_rel32(mut code, ok, list.len(code))
+                    }
+                },
+                ir.Tick(stack: _, fail: _) => {},
+                ir.Call(call: call_id) => {
+                    let call = b.calls[int.widen(call_id.id)]
+                    let arg_count: u64 = int.widen(call.args.len)
+                    let res_count: u64 = int.widen(call.results.len)
+                    let mut handled_inline = false
+                    if let ir.Runtime(r) = call.callee {
+                        let rname = runtime_spelling(b, r)
+                        if rname == "select" && arg_count == 3 && res_count == 1 {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RCX,
+                            )
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start) + 1],
+                                machine.RDX,
+                            )
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start) + 2],
+                                machine.RAX,
+                            )
+                            emit_test_rr(mut code, machine.RCX, machine.RCX)
+                            emit_cmovcc(mut code, 0x05u8, machine.RAX, machine.RDX)
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "mul_wide" && arg_count == 2 && res_count == 2 {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RAX,
+                            )
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start) + 1],
+                                machine.RCX,
+                            )
+                            emit_mul_u64_rax(mut code, machine.RCX)
+                            let r0 = b.pool[int.widen(call.results.start)]
+                            let r1 = b.pool[int.widen(call.results.start) + 1]
+                            emit_store_rbp(mut code, direct_val_disp(layout, r0), machine.RAX)
+                            emit_store_rbp(mut code, direct_val_disp(layout, r1), machine.RDX)
+                            handled_inline = true
+                        } else if rname == "u64_leading_zeros" && arg_count == 1 && res_count == 1 {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RCX,
+                            )
+                            emit_test_rr(mut code, machine.RCX, machine.RCX)
+                            let nz = emit_jcc_rel32(mut code, 0x05u8)
+                            emit_mov_imm64(mut code, machine.RAX, 64)
+                            let done = emit_jmp_rel32(mut code)
+                            patch_local_rel32(mut code, nz, list.len(code))
+                            // bsr rax, rcx; xor rax, 63
+                            ir.put_bytes(mut code, b"\x48\x0f\xbd\xc1\x48\x83\xf0\x3f")
+                            patch_local_rel32(mut code, done, list.len(code))
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "u64_trailing_zeros"
+                            && arg_count == 1
+                            && res_count == 1 {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RCX,
+                            )
+                            emit_test_rr(mut code, machine.RCX, machine.RCX)
+                            let nz = emit_jcc_rel32(mut code, 0x05u8)
+                            emit_mov_imm64(mut code, machine.RAX, 64)
+                            let done = emit_jmp_rel32(mut code)
+                            patch_local_rel32(mut code, nz, list.len(code))
+                            // bsf rax, rcx
+                            ir.put_bytes(mut code, b"\x48\x0f\xbc\xc1")
+                            patch_local_rel32(mut code, done, list.len(code))
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "u64_count_ones" && arg_count == 1 && res_count == 1 {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RCX,
+                            )
+                            emit_mov_imm64(mut code, machine.RAX, 0)
+                            emit_test_rr(mut code, machine.RCX, machine.RCX)
+                            let done = emit_jcc_rel32(mut code, 0x04u8)
+                            let lp = list.len(code)
+                            emit_mov_rr(mut code, machine.RDX, machine.RCX)
+                            emit_sub_imm32(mut code, machine.RDX, 1i32)
+                            emit_alu_rr(mut code, 0x21u8, machine.RCX, machine.RDX)
+                            emit_add_imm32(mut code, machine.RAX, 1i32)
+                            emit_test_rr(mut code, machine.RCX, machine.RCX)
+                            let back = emit_jcc_rel32(mut code, 0x05u8)
+                            patch_local_rel32(mut code, back, lp)
+                            patch_local_rel32(mut code, done, list.len(code))
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "u64_swap_bytes" && arg_count == 1 && res_count == 1 {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RAX,
+                            )
+                            emit_bswap64(mut code, machine.RAX)
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "prefetch_t0" {
+                            handled_inline = true
+                        } else if rname == "stack_pointer" && res_count == 1 {
+                            emit_mov_rr(mut code, machine.RAX, machine.RSP)
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "fail_status" && res_count == 1 {
+                            emit_load_rbp(mut code, machine.RAX, layout.status_disp)
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "task_tick" || rname == "task_stack_check" {
+                            handled_inline = true
+                        }
+                    }
+                    if !handled_inline {
+                        // Marshal stack args (>= 4) first, then register args (0..3).
+                        for ai in 4u64 .. arg_count {
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start) + ai],
+                                machine.RAX,
+                            )
+                            match win64_arg_location(ai, Win64Int) {
+                                Win64Stack(caller_offset: dst_off, callee_rbp_offset: _) => {
+                                    emit_store_rsp(mut code, dst_off, machine.RAX)
+                                },
+                                Win64Reg(_) | Win64Xmm(_) => {},
+                            }
+                        }
+                        let reg_count = if arg_count < 4 {
+                            arg_count
+                        } else {
+                            4u64
+                        }
+                        for ai in 0u64 .. reg_count {
+                            match win64_arg_location(ai, Win64Int) {
+                                Win64Reg(reg) => {
+                                    emit_direct_arg_load(
+                                        mut code,
+                                        layout,
+                                        b.args[int.widen(call.args.start) + ai],
+                                        reg,
+                                    )
+                                },
+                                Win64Xmm(_) | Win64Stack(..) => {},
+                            }
+                        }
+                        match call.callee {
+                            ir.Direct(target_fid) => {
+                                let Some(idx) = lookup_direct_fn(fn_map, target_fid) else {
+                                    return Error(
+                                        "Windows direct emitter missing callee \(target_fid)",
+                                    )
+                                }
+                                emit_direct_call_fn(mut code, mut relocs, idx)
+                            },
+                            ir.Runtime(r) => {
+                                let rname = runtime_spelling(b, r)
+                                let Some(rt_idx) = lookup_win32_runtime_fn(rname) else {
+                                    return Error(
+                                        "runtime operation `\(rname)` is not yet supported on target x86_64-pc-windows-msvc",
+                                    )
+                                }
+                                emit_direct_call_fn(mut code, mut relocs, rt_idx)
+                            },
+                            ir.Indirect(fn_val) => {
+                                emit_load_rbp(
+                                    mut code,
+                                    machine.R10,
+                                    direct_val_disp(layout, fn_val),
+                                )
+                                emit_call_reg(mut code, machine.R10)
+                            },
+                            ir.Closure(addr) => {
+                                emit_load_rbp(mut code, machine.R10, direct_addr_disp(layout, addr))
+                                emit_load_mem64(mut code, machine.R10, machine.R10, 0)
+                                emit_call_reg(mut code, machine.R10)
+                            },
+                            ir.TaskEntry(_) => {
+                                return Error(
+                                    "Tasks are not yet supported on target x86_64-pc-windows-msvc",
+                                )
+                            },
+                            ir.Import(..) => {
+                                return Error(
+                                    "foreign imports are not yet supported on target x86_64-pc-windows-msvc",
+                                )
+                            },
+                        }
+                        // Check callee failure status in RDX.
+                        emit_test_rr(mut code, machine.RDX, machine.RDX)
+                        let call_ok = emit_jcc_rel32(mut code, 0x04u8)
+                        emit_direct_fail_branch(
+                            mut code,
+                            layout,
+                            machine.RDX,
+                            call.fail,
+                            mut block_fixups,
+                            mut fail_exit_fixups,
+                        )
+                        patch_local_rel32(mut code, call_ok, list.len(code))
+
+                        if res_count >= 1 {
+                            let r0 = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, r0), machine.RAX)
+                        }
+                        if res_count >= 2 {
+                            let r1 = b.pool[int.widen(call.results.start) + 1]
+                            emit_store_rbp(mut code, direct_val_disp(layout, r1), machine.R11)
+                        }
+                        if res_count > 2 {
+                            return Error("call with >2 direct return words in Windows direct body")
+                        }
+                    }
+                },
+            }
+        }
+        match blk.term {
+            ir.Return(vals) => {
+                if vals.len >= 1 {
+                    emit_load_rbp(
+                        mut code,
+                        machine.RAX,
+                        direct_val_disp(layout, b.pool[int.widen(vals.start)]),
+                    )
+                } else {
+                    emit_mov_imm64(mut code, machine.RAX, 0)
+                }
+                if vals.len >= 2 {
+                    emit_load_rbp(
+                        mut code,
+                        machine.R11,
+                        direct_val_disp(layout, b.pool[int.widen(vals.start) + 1]),
+                    )
+                }
+                emit_mov_imm64(mut code, machine.RDX, 0)
+                emit_win64_epilogue(mut code, layout.plan)
+            },
+            ir.Jump(edge_id) => {
+                let edge = b.edges[int.widen(edge_id.id)]
+                emit_direct_edge_copies(mut code, layout, b, edge)
+                let site = emit_jmp_rel32(mut code)
+                ir.push(mut block_fixups, (site, int.widen(edge.target.id)))
+            },
+            ir.Branch(condition: cond, yes: yes_id, no: no_id) => {
+                let yes_edge = b.edges[int.widen(yes_id.id)]
+                let no_edge = b.edges[int.widen(no_id.id)]
+                emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, cond))
+                emit_test_rr(mut code, machine.RAX, machine.RAX)
+                let to_no = emit_jcc_rel32(mut code, 0x04u8)
+                emit_direct_edge_copies(mut code, layout, b, yes_edge)
+                let to_yes = emit_jmp_rel32(mut code)
+                ir.push(mut block_fixups, (to_yes, int.widen(yes_edge.target.id)))
+                patch_local_rel32(mut code, to_no, list.len(code))
+                emit_direct_edge_copies(mut code, layout, b, no_edge)
+                let to_no_target = emit_jmp_rel32(mut code)
+                ir.push(mut block_fixups, (to_no_target, int.widen(no_edge.target.id)))
+            },
+            ir.Switch(value: val, arms: arms, otherwise: other_id) => {
+                for ai in int.widen(arms.start) .. ir.end(arms) {
+                    let arm = b.arms[ai]
+                    let edge = b.edges[int.widen(arm.edge.id)]
+                    emit_load_rbp(mut code, machine.RAX, direct_val_disp(layout, val))
+                    emit_mov_imm64(mut code, machine.RCX, arm.key)
+                    emit_cmp_rr(mut code, machine.RAX, machine.RCX)
+                    let miss = emit_jcc_rel32(mut code, 0x05u8)
+                    emit_direct_edge_copies(mut code, layout, b, edge)
+                    let hit = emit_jmp_rel32(mut code)
+                    ir.push(mut block_fixups, (hit, int.widen(edge.target.id)))
+                    patch_local_rel32(mut code, miss, list.len(code))
+                }
+                let other_edge = b.edges[int.widen(other_id.id)]
+                emit_direct_edge_copies(mut code, layout, b, other_edge)
+                let to_other = emit_jmp_rel32(mut code)
+                ir.push(mut block_fixups, (to_other, int.widen(other_edge.target.id)))
+            },
+            ir.Raise(cause: cause, cleanup: cleanup) => {
+                emit_mov_imm64(mut code, machine.RDX, int.widen(direct.cause_code(cause)))
+                emit_direct_fail_branch(
+                    mut code,
+                    layout,
+                    machine.RDX,
+                    cleanup,
+                    mut block_fixups,
+                    mut fail_exit_fixups,
+                )
+            },
+            ir.Propagate => {
+                let site = emit_jmp_rel32(mut code)
+                ir.push(mut fail_exit_fixups, site)
+            },
+            ir.Unreachable => {
+                emit_ud2(mut code)
+            },
+        }
+    }
+
+    // Shared failure return exit: loads stored status into RDX and returns.
+    let fail_exit_at = list.len(code)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_load_rbp(mut code, machine.RDX, layout.status_disp)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let has_status = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RDX, 1)
+    patch_local_rel32(mut code, has_status, list.len(code))
+    emit_win64_epilogue(mut code, layout.plan)
+
+    for (site, target_bi) in block_fixups {
+        patch_local_rel32(mut code, site, block_offsets[target_bi])
+    }
+    for site in fail_exit_fixups {
+        patch_local_rel32(mut code, site, fail_exit_at)
+    }
+
+    let Win64DirectFrameLayout(plan: take saved_plan, ..) = take layout
+    Ok(Win64DirectFunction(
+        name: ir.dup(name),
+        frame: take saved_plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+// ============================================================================
+// Reachability, Static Literal Table, Entry Inspection, and 5-Section PE32+ Linker
+// ============================================================================
+
+fn collect_reachable_direct(bodies: List[ir.Body], entry_id: u32) -> List[u32] {
+    let mut visited: List[u32] = ir.empty_list()
+    let mut work: List[u32] = [entry_id]
+    while !list.is_empty(work) {
+        let cur = work[list.len(work) - 1]
+        list.truncate(mut work, list.len(work) - 1)
+        let mut seen = false
+        for v in visited {
+            if v == cur {
+                seen = true
+            }
+        }
+        if seen || int.widen(cur) >= list.len(bodies) {
+            continue
+        }
+        ir.push(mut visited, cur)
+        let body = view bodies[int.widen(cur)]
+        for call in body.calls {
+            if let ir.Direct(callee) = call.callee {
+                ir.push(mut work, callee)
+            }
+        }
+        for addr in body.addresses {
+            if let ir.FunctionBase(fid) = addr.base {
+                ir.push(mut work, fid)
+            }
+        }
+        for inst in body.insts {
+            if let ir.Literal(
+                result: _,
+                literal: lit,
+                placed: _,
+            ) = inst && lit >= lower.FUNCTION_NUMBER {
+                ir.push(mut work, lit ^ lower.FUNCTION_NUMBER)
+            }
+        }
+    }
+    visited
+}
+
+fn collect_static_offsets(statics: Bytes) -> List[u64] {
+    let mut starts: List[u64] = ir.empty_list()
+    let mut at = 0u64
+    while at < list.len(statics) {
+        ir.push(mut starts, at)
+        let next = check.next_static(statics, at)
+        if next <= at {
+            break
+        }
+        at = next
+    }
+    starts
+}
+
+fn plan_win64_statics(
+    c: check.Checked,
+    bodies: List[ir.Body],
+    reachable: List[u32],
+) -> Result[Win64StaticsPlan, String] {
+    let starts = collect_static_offsets(c.statics)
+    let mut referenced: List[u32] = ir.empty_list()
+    for fid in reachable {
+        let body = view bodies[int.widen(fid)]
+        for inst in body.insts {
+            if let ir.Literal(
+                result: _,
+                literal: lit,
+                placed: _,
+            ) = inst && lit < lower.FUNCTION_NUMBER {
+                let mut seen = false
+                for existing in referenced {
+                    if existing == lit {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    ir.push(mut referenced, lit)
+                }
+            }
+        }
+    }
+
+    let mut rdata: Bytes = ir.empty_list()
+    let mut entries: List[Win64StaticEntry] = ir.empty_list()
+    for i in 0u64 .. list.len(referenced) {
+        let ordinal = referenced[i]
+        let ord_u64: u64 = int.widen(ordinal)
+        if ord_u64 >= list.len(starts) {
+            return Error("static literal \(ordinal) out of bounds")
+        }
+        let at = starts[ord_u64]
+        let len: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+        let cap: u64 = int.widen(ir.word_le::[u32](c.statics, at + 4))
+        // Align each literal payload to 8 bytes in `.rdata`.
+        while list.len(rdata) % 8 != 0 {
+            ir.push(mut rdata, 0u8)
+        }
+        let payload_off = list.len(rdata)
+        for bi in 0u64 .. len {
+            ir.push(mut rdata, c.statics[at + 8 + bi])
+        }
+        // Always include a trailing NUL byte so empty payloads have a distinct address.
+        ir.push(mut rdata, 0u8)
+        ir.push(
+            mut entries,
+            Win64StaticEntry(
+                ordinal: ordinal,
+                payload_off: payload_off,
+                len: len,
+                cap: cap,
+                header_data_off: DATA_STATICS_START + i * 24,
+            ),
+        )
+    }
+
+    while list.len(rdata) % 8 != 0 {
+        ir.push(mut rdata, 0u8)
+    }
+    let desc_table_off = list.len(rdata)
+    for entry in entries {
+        put_u64_le(mut rdata, entry.payload_off)
+        put_u64_le(mut rdata, entry.len)
+        put_u64_le(mut rdata, entry.cap)
+    }
+    if list.is_empty(rdata) {
+        put_u64_le(mut rdata, 0)
+    }
+
+    let data_size = DATA_STATICS_START + list.len(entries) * 24
+    Ok(Win64StaticsPlan(
+        entries: take entries,
+        rdata: take rdata,
+        desc_table_off: desc_table_off,
+        data_size: data_size,
+    ))
+}
+
+fn plan_win64_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    grants: List[native.Grant],
+    entry_id: u32,
+    entry_body: ir.Body,
+) -> Result[Win64EntryPlan, String] {
+    let sig = view c.signatures[int.widen(entry_id)]
+    let mut explicit_args: List[Win64EntryArgKind] = ir.empty_list()
+    let mut grant_idx = 0u64
+    for i in 0u64 .. list.len(sig.params) {
+        let ty = sig.params[i]
+        if types.is_stream(ty) {
+            if check.served_has(c.served, check.ServedStreams) {
+                return Error(
+                    "served stream capabilities require Tasks, which is not yet supported on target x86_64-pc-windows-msvc",
+                )
+            }
+            continue
+        }
+        if types.is_args(ty) {
+            ir.push(mut explicit_args, EntryArgs)
+            continue
+        }
+        if ty == types.CLOCK {
+            if !list.is_empty(grants) {
+                if grant_idx >= list.len(grants)
+                    || native.parameter_kind(grants[grant_idx].kind) != check.launch_grant(c, ty) {
+                    return Error("entry capability requires a matching grant")
+                }
+                grant_idx += 1
+            }
+            ir.push(mut explicit_args, EntryClock)
+            continue
+        }
+        let kind_name = if ty == types.DIR {
+            "Dir"
+        } else if ty == types.ENV {
+            "Env"
+        } else if ty == types.EXEC {
+            "Exec"
+        } else if ty == types.TASKS {
+            "Tasks"
+        } else if ty == types.RANDOM {
+            "Random"
+        } else if ty == types.PROCESS {
+            "Process"
+        } else if check.foreign_entry(m, c, ty) {
+            "Foreign"
+        } else {
+            "unsupported capability"
+        }
+        return Error(
+            "entry capability \(kind_name) is not yet supported on target x86_64-pc-windows-msvc",
+        )
+    }
+    if !list.is_empty(grants) && grant_idx != list.len(grants) {
+        return Error("unused entry grant for target x86_64-pc-windows-msvc")
+    }
+
+    let ir_params: u64 = if list.is_empty(entry_body.blocks) {
+        0u64
+    } else {
+        int.widen(entry_body.blocks[0].params.len)
+    }
+    let hidden_out = if ir_params == list.len(explicit_args) + 1 {
+        true
+    } else if ir_params == list.len(explicit_args) {
+        false
+    } else {
+        return Error(
+            "Windows entry parameter arity mismatch: expected \(list.len(explicit_args)), body has \(ir_params)",
+        )
+    }
+
+    let mut arg_kinds: List[Win64EntryArgKind] = ir.empty_list()
+    if hidden_out {
+        ir.push(mut arg_kinds, EntryHiddenOut)
+    }
+    for kind in explicit_args {
+        ir.push(mut arg_kinds, kind)
+    }
+
+    let exit_kind = match c.tys[int.widen(sig.result)] {
+        types.ResultOf(ok: ok_ty, err: err_ty) if ok_ty == types.UNIT => {
+            if err_ty == types.EXIT {
+                ExitResultExit
+            } else {
+                ExitResultOther
+            }
+        },
+        _ => if sig.result == types.UNIT {
+            ExitUnit
+        } else if sig.result == types.I64
+            || sig.result == types.U64
+            || sig.result == types.I32
+            || sig.result == types.U32
+            || sig.result == types.U16
+            || sig.result == types.I16
+            || sig.result == types.U8
+            || sig.result == types.I8 {
+            ExitInt
+        } else {
+            return Error("unsupported entry return type for target x86_64-pc-windows-msvc")
+        },
+    }
+
+    Ok(Win64EntryPlan(
+        entry_fn_idx: FN_FIRST_USER,
+        arg_kinds: take arg_kinds,
+        hidden_out: hidden_out,
+        exit_kind: exit_kind,
+    ))
+}
+
+fn build_kernel32_idata(idata_rva: u64) -> (Bytes, u64, u64, u64) {
+    let imports = win32_kernel32_imports()
+    let count = list.len(imports)
+    let dir_size = 40u64 // 1 IMAGE_IMPORT_DESCRIPTOR + 1 null descriptor
+    let ilt_off = align_up(dir_size, 16)
+    let table_bytes = (count + 1) * 8
+    let iat_off = align_up(ilt_off + table_bytes, 16)
+    let dll_name_off = align_up(iat_off + table_bytes, 16)
+    let dll_name = b"kernel32.dll\0"
+    let mut cursor = align_up(dll_name_off + list.len(dll_name), 2)
+
+    let mut hint_offs: List[u64] = ir.empty_list()
+    for imp in imports {
+        ir.push(mut hint_offs, cursor)
+        cursor += 2 + string.byte_len(imp) + 1
+        cursor = align_up(cursor, 2)
+    }
+    let virtual_size = cursor
+    let raw_size = align_up(virtual_size, FILE_ALIGNMENT)
+    let mut idata: Bytes = ir.empty_list()
+    ir.fill(mut idata, raw_size, 0u8)
+
+    // IMAGE_IMPORT_DESCRIPTOR for kernel32.dll
+    set_u32(mut idata, 0, int.narrow(idata_rva + ilt_off))
+    set_u32(mut idata, 12, int.narrow(idata_rva + dll_name_off))
+    set_u32(mut idata, 16, int.narrow(idata_rva + iat_off))
+
+    for i in 0u64 .. count {
+        let entry_rva = idata_rva + hint_offs[i]
+        set_u64(mut idata, ilt_off + i * 8, entry_rva)
+        set_u64(mut idata, iat_off + i * 8, entry_rva)
+        put(mut idata, hint_offs[i] + 2, string.as_bytes(imports[i]))
+    }
+    put(mut idata, dll_name_off, dll_name)
+    (take idata, virtual_size, iat_off, table_bytes)
+}
+
+pub fn link_win64_direct_pe_image(
+    functions: List[Win64DirectFunction],
+    entry_index: u64,
+    rdata_payload: Bytes,
+    data_virtual_size: u64,
+) -> Result[Bytes, String] {
+    if list.is_empty(functions) || entry_index >= list.len(functions) {
+        return Error("invalid Windows direct PE entry function index")
+    }
+    // Lay out `.text` with 16-byte alignment between functions.
+    let mut fn_offsets: List[u64] = ir.empty_list()
+    let mut text: Bytes = ir.empty_list()
+    for i in 0u64 .. list.len(functions) {
+        while list.len(text) % 16 != 0 {
+            ir.push(mut text, 0xccu8)
+        }
+        ir.push(mut fn_offsets, list.len(text))
+        ir.put_bytes(mut text, functions[i].code)
+    }
+    let text_virtual_size = list.len(text)
+    let text_raw_size = align_up(text_virtual_size, FILE_ALIGNMENT)
+
+    let rdata_virtual_size = if list.is_empty(rdata_payload) {
+        1u64
+    } else {
+        list.len(rdata_payload)
+    }
+    let rdata_raw_size = align_up(rdata_virtual_size, FILE_ALIGNMENT)
+
+    let data_vsize = if data_virtual_size < 64 {
+        64u64
+    } else {
+        data_virtual_size
+    }
+    let data_raw_size = align_up(data_vsize, FILE_ALIGNMENT)
+
+    let rdata_rva = TEXT_RVA + align_up(text_virtual_size, SECTION_ALIGNMENT)
+    let rdata_file = TEXT_FILE + text_raw_size
+
+    let data_rva = rdata_rva + align_up(rdata_virtual_size, SECTION_ALIGNMENT)
+    let data_file = rdata_file + rdata_raw_size
+
+    let idata_rva = data_rva + align_up(data_vsize, SECTION_ALIGNMENT)
+    let idata_file = data_file + data_raw_size
+
+    let (take idata_bytes, idata_virtual_size, iat_off, iat_size) = build_kernel32_idata(idata_rva)
+    let idata_raw_size = list.len(idata_bytes)
+
+    let reloc_rva = idata_rva + align_up(idata_virtual_size, SECTION_ALIGNMENT)
+    let reloc_file = idata_file + idata_raw_size
+    let reloc_raw_size = FILE_ALIGNMENT
+
+    let size_of_image = reloc_rva + SECTION_ALIGNMENT
+    let total_file_size = reloc_file + reloc_raw_size
+
+    let mut image: Bytes = ir.empty_list()
+    ir.fill(mut image, total_file_size, 0u8)
+
+    // DOS header + stub
+    put(mut image, 0, b"MZ")
+    set_u16(mut image, 2, 0x0090u16)
+    set_u16(mut image, 4, 3u16)
+    set_u16(mut image, 8, 4u16)
+    set_u16(mut image, 12, 0xffffu16)
+    set_u16(mut image, 16, 0x00b8u16)
+    set_u16(mut image, 24, 0x0040u16)
+    set_u32(mut image, 0x3c, 0x80u32)
+    put(mut image, 0x40, b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21")
+    put(mut image, 0x4e, b"This program cannot be run in DOS mode.\r\n$")
+
+    // PE signature & COFF header (5 sections: .text, .rdata, .data, .idata, .reloc)
+    let pe = 0x80u64
+    put(mut image, pe, b"PE\0\0")
+    set_u16(mut image, pe + 4, IMAGE_FILE_MACHINE_AMD64)
+    set_u16(mut image, pe + 6, 5u16)
+    set_u16(mut image, pe + 20, 0x00f0u16)
+    set_u16(mut image, pe + 22, 0x0022u16)
+
+    // PE32+ Optional Header
+    let oh = pe + 24
+    set_u16(mut image, oh, IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    image[oh + 2] = 14u8
+    set_u32(mut image, oh + 4, int.narrow(text_raw_size))
+    set_u32(
+        mut image,
+        oh + 8,
+        int.narrow(rdata_raw_size + data_raw_size + idata_raw_size + reloc_raw_size),
+    )
+    set_u32(mut image, oh + 16, int.narrow(TEXT_RVA + fn_offsets[entry_index]))
+    set_u32(mut image, oh + 20, int.narrow(TEXT_RVA))
+    set_u64(mut image, oh + 24, IMAGE_BASE)
+    set_u32(mut image, oh + 32, int.narrow(SECTION_ALIGNMENT))
+    set_u32(mut image, oh + 36, int.narrow(FILE_ALIGNMENT))
+    set_u16(mut image, oh + 40, 6u16)
+    set_u16(mut image, oh + 48, 6u16)
+    set_u32(mut image, oh + 56, int.narrow(size_of_image))
+    set_u32(mut image, oh + 60, int.narrow(HEADERS_SIZE))
+    set_u16(mut image, oh + 68, IMAGE_SUBSYSTEM_WINDOWS_CUI)
+    set_u16(mut image, oh + 70, IMAGE_DLL_CHARACTERISTICS)
+    set_u64(mut image, oh + 72, 0x100000u64)
+    set_u64(mut image, oh + 80, 0x1000u64)
+    set_u64(mut image, oh + 88, 0x100000u64)
+    set_u64(mut image, oh + 96, 0x1000u64)
+    set_u32(mut image, oh + 108, 16u32)
+
+    // Data Directories: Import(1), BaseReloc(5), IAT(12)
+    let dd = oh + 112
+    set_u32(mut image, dd + 1 * 8, int.narrow(idata_rva))
+    set_u32(mut image, dd + 1 * 8 + 4, 40u32)
+    set_u32(mut image, dd + 5 * 8, int.narrow(reloc_rva))
+    set_u32(mut image, dd + 5 * 8 + 4, int.narrow(RELOC_VIRTUAL_SIZE))
+    set_u32(mut image, dd + 12 * 8, int.narrow(idata_rva + iat_off))
+    set_u32(mut image, dd + 12 * 8 + 4, int.narrow(iat_size))
+
+    // Section Table (5 * 40 = 200 bytes; ends at 0x250 <= 0x400 HEADERS_SIZE)
+    let sh = oh + 0xf0
+    // 0: .text
+    put(mut image, sh, b".text\0\0\0")
+    set_u32(mut image, sh + 8, int.narrow(text_virtual_size))
+    set_u32(mut image, sh + 12, int.narrow(TEXT_RVA))
+    set_u32(mut image, sh + 16, int.narrow(text_raw_size))
+    set_u32(mut image, sh + 20, int.narrow(TEXT_FILE))
+    set_u32(mut image, sh + 36, 0x60000020u32)
+
+    // 1: .rdata
+    let sh1 = sh + 40
+    put(mut image, sh1, b".rdata\0\0")
+    set_u32(mut image, sh1 + 8, int.narrow(rdata_virtual_size))
+    set_u32(mut image, sh1 + 12, int.narrow(rdata_rva))
+    set_u32(mut image, sh1 + 16, int.narrow(rdata_raw_size))
+    set_u32(mut image, sh1 + 20, int.narrow(rdata_file))
+    set_u32(mut image, sh1 + 36, 0x40000040u32)
+
+    // 2: .data
+    let sh2 = sh + 80
+    put(mut image, sh2, b".data\0\0\0")
+    set_u32(mut image, sh2 + 8, int.narrow(data_vsize))
+    set_u32(mut image, sh2 + 12, int.narrow(data_rva))
+    set_u32(mut image, sh2 + 16, int.narrow(data_raw_size))
+    set_u32(mut image, sh2 + 20, int.narrow(data_file))
+    set_u32(mut image, sh2 + 36, 0xc0000040u32)
+
+    // 3: .idata
+    let sh3 = sh + 120
+    put(mut image, sh3, b".idata\0\0")
+    set_u32(mut image, sh3 + 8, int.narrow(idata_virtual_size))
+    set_u32(mut image, sh3 + 12, int.narrow(idata_rva))
+    set_u32(mut image, sh3 + 16, int.narrow(idata_raw_size))
+    set_u32(mut image, sh3 + 20, int.narrow(idata_file))
+    set_u32(mut image, sh3 + 36, 0xc0000040u32)
+
+    // 4: .reloc
+    let sh4 = sh + 160
+    put(mut image, sh4, b".reloc\0\0")
+    set_u32(mut image, sh4 + 8, int.narrow(RELOC_VIRTUAL_SIZE))
+    set_u32(mut image, sh4 + 12, int.narrow(reloc_rva))
+    set_u32(mut image, sh4 + 16, int.narrow(reloc_raw_size))
+    set_u32(mut image, sh4 + 20, int.narrow(reloc_file))
+    set_u32(mut image, sh4 + 36, 0x42000040u32)
+
+    // Emit sections and resolve RIP-relative relocations.
+    put(mut image, TEXT_FILE, text)
+    for fi in 0u64 .. list.len(functions) {
+        let base_off = fn_offsets[fi]
+        let rels = view functions[fi].relocs
+        for ri in 0u64 .. list.len(rels) {
+            let rel = rels[ri]
+            let site_off = base_off + rel.site
+            let site_rva = TEXT_RVA + site_off
+            let target_rva = match rel.target {
+                DirectIat(slot) => idata_rva + iat_off + slot * 8,
+                DirectRdata(off) => rdata_rva + off,
+                DirectData(off) => data_rva + off,
+                DirectFn(idx) => {
+                    if idx >= list.len(fn_offsets) {
+                        return Error("Windows direct relocation target function out of range")
+                    }
+                    TEXT_RVA + fn_offsets[idx]
+                },
+            }
+            set_rel32_at(mut image, TEXT_FILE + site_off, site_rva, target_rva)
+        }
+    }
+
+    if !list.is_empty(rdata_payload) {
+        put(mut image, rdata_file, rdata_payload)
+    }
+    put(mut image, idata_file, idata_bytes)
+
+    // Minimal valid `.reloc` block (ABSOLUTE padding entries; code is 100% RIP-relative).
+    set_u32(mut image, reloc_file, int.narrow(TEXT_RVA))
+    set_u32(mut image, reloc_file + 4, int.narrow(RELOC_VIRTUAL_SIZE))
+
+    Ok(take image)
+}
+
+// Compile a checked Hirsel module into a standalone runnable Windows x86-64
+// PE32+ executable with the minimal Win32 direct-shell runtime (`kernel32.dll`).
+pub fn compile_win64_standalone(
+    m: source.syntax.Module,
+    c: check.Checked,
+    grants: List[native.Grant],
+) -> Result[Bytes, String] {
+    let Some(root_id) = c.entry else {
+        return Error("missing program entry for target x86_64-pc-windows-msvc")
+    }
+    let bodies = native.bodies(m, c, member.X86_64Windows)?
+    if int.widen(root_id) >= list.len(bodies) {
+        return Error("program entry body out of range for target x86_64-pc-windows-msvc")
+    }
+    let reachable = collect_reachable_direct(bodies, root_id)
+    let mut fn_map: List[(u32, u64)] = ir.empty_list()
+    for i in 0u64 .. list.len(reachable) {
+        ir.push(mut fn_map, (reachable[i], FN_FIRST_USER + i))
+    }
+    let statics = plan_win64_statics(c, bodies, reachable)?
+    let entry_plan = plan_win64_entry(m, c, grants, root_id, bodies[int.widen(root_id)])?
+
+    let mut functions: List[
+        Win64DirectFunction,
+    ] = [
+        emit_win32_entry_start(entry_plan)?,
+        emit_win32_rt_init(statics)?,
+        emit_win32_static_base()?,
+        emit_win32_heap_alloc()?,
+        emit_win32_heap_realloc()?,
+        emit_win32_heap_free()?,
+        emit_win32_list_new()?,
+        emit_win32_list_reserve()?,
+        emit_win32_list_at()?,
+        emit_win32_free()?,
+        emit_win32_free_list()?,
+        emit_win32_map_alloc()?,
+        emit_win32_move_bytes()?,
+        emit_win32_same_bytes()?,
+        emit_win32_narrow()?,
+        emit_win32_utf8_valid()?,
+        emit_win32_write_bytes()?,
+        emit_win32_mono_ns()?,
+        emit_win32_arg_text()?,
+        emit_win32_ct_barrier()?,
+        emit_win32_hex_bytes()?,
+    ]
+
+    for i in 0u64 .. list.len(reachable) {
+        let fid = reachable[i]
+        let fn_name = if int.widen(fid) < list.len(m.functions) {
+            check.token_text(m, m.functions[int.widen(fid)].name)
+        } else {
+            "__helper_\(fid)"
+        }
+        let compiled = compile_win64_direct_body(fn_name, bodies[int.widen(fid)], fn_map, statics)?
+        ir.push(mut functions, take compiled)
+    }
+
+    link_win64_direct_pe_image(functions, FN_START, statics.rdata, statics.data_size)
+}
+
+// Deterministic direct Windows shell identity bytes used by `hirsel build
+// --target x86_64-pc-windows-msvc` without requiring staged Windows artifacts.
+pub fn windows_direct_shell() -> Bytes {
+    windows_smoke_image()
+}
+
+pub fn windows_direct_shell_descriptor() -> Bytes {
+    sha256_bytes(windows_direct_shell())
+}

@@ -361,3 +361,223 @@ fn windows_target_plumbing_and_unified_cache_key_separation() -> Result[(), Stri
     assert(string.contains(standalone.target_descriptor(), "section=4096"))
     Ok(())
 }
+
+fn check_windows_program_module(
+    src: String,
+) -> Result[(source.syntax.Module, check.Checked), String] {
+    let raw = ir.dup(string.as_bytes(src))
+    let end = list.len(raw)
+    let mut m = check.read_units(take raw, ["main"], [end], 1048576)
+        ?=> |_| "failed to parse Windows standalone source"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    Ok((take m, take c))
+}
+
+@test
+fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe() -> Result[
+    (),
+    String,
+] {
+    let src =
+        #|fn sum_five(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        #|    a + b + c + d + e
+        #|}
+        #|
+        #|fn build_report(count: u64) -> String {
+        #|    let mut nums: List[u64] = list.new()
+        #|    let mut i = 0u64
+        #|    while i < count {
+        #|        list.push(mut nums, sum_five(i, 1, 2, 3, 4))
+        #|        i += 1
+        #|    }
+        #|    let mut total = 0u64
+        #|    for n in nums {
+        #|        total += n
+        #|    }
+        #|    let mut out = clone("win32-direct-sum=")
+        #|    string.push(mut out, "\(total)\r\n")
+        #|    take out
+        #|}
+        #|
+        #|pub fn main(out: Stdout, argv: Args, clk: Clock) -> Result[(), Exit] {
+        #|    let t0 = host.mono_ns(clk)
+        #|    let t1 = host.mono_ns(clk)
+        #|    let extra = args.len(argv)
+        #|    let line = build_report(20 + extra)
+        #|    let _ = stdout.write(out, line)
+        #|    if t1 >= t0 {
+        #|        Error(Exit(status: 42))
+        #|    } else {
+        #|        Error(Exit(status: 99))
+        #|    }
+        #|}
+        #|
+    let (m, c) = check_windows_program_module(src)?
+    let shell = standalone.windows_direct_shell()
+    let desc = standalone.windows_direct_shell_descriptor()
+    let pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s1 = native.one_shot()
+    let image = standalone.compile_standalone(mut s1, m, c, [], shell, pin)
+        ?=> |f| "windows compile_standalone failed: \(standalone.fault_text(f))"
+
+    let (m2, c2) = check_windows_program_module(src)?
+    let mut s2 = native.one_shot()
+    let pin2 = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let second = standalone.compile_standalone(mut s2, m2, c2, [], shell, pin2)
+        ?=> |f| "second windows compile_standalone failed: \(standalone.fault_text(f))"
+    assert(image == second)
+
+    // Verify PE32+ headers and 5-section layout: .text, .rdata, .data, .idata, .reloc.
+    assert(standalone.pe32_plus_header_valid(image))
+    assert(standalone.shell_target(image) == member.X86_64Windows)
+    assert(standalone.shell_triple(image) == "x86_64-pc-windows-msvc")
+    assert(u16(image, 0x84) == 0x8664)
+    assert(u16(image, 0x86) == 5)
+    assert(u16(image, 0x98) == 0x20b)
+    assert(u16(image, 0x98 + 68) == 3)
+    assert(u16(image, 0x98 + 70) == 0x8160)
+
+    let table = 0x188u64
+    assert(list.slice(image, table, table + 5) == b".text")
+    assert(list.slice(image, table + 40, table + 46) == b".rdata")
+    assert(list.slice(image, table + 80, table + 85) == b".data")
+    assert(list.slice(image, table + 120, table + 126) == b".idata")
+    assert(list.slice(image, table + 160, table + 166) == b".reloc")
+
+    let text_vsize = u32(image, table + 8)
+    let text_rva = u32(image, table + 12)
+    let text_file = u32(image, table + 20)
+    let rdata_vsize = u32(image, table + 40 + 8)
+    let rdata_file = u32(image, table + 40 + 20)
+    let idata_rva = u32(image, table + 120 + 12)
+    let idata_file = u32(image, table + 120 + 20)
+    let idata_raw = u32(image, table + 120 + 16)
+    let reloc_rva = u32(image, table + 160 + 12)
+
+    assert(text_rva == 0x1000 && text_file == 0x400 && text_vsize > 512)
+    // Data directories: Import(1), BaseReloc(5), IAT(12)
+    assert(u32(image, 0x98 + 120) == idata_rva && u32(image, 0x98 + 124) == 40)
+    assert(u32(image, 0x98 + 152) == reloc_rva && u32(image, 0x98 + 156) == 12)
+    let iat_rva = u32(image, 0x98 + 208)
+    let iat_size = u32(image, 0x98 + 212)
+    assert(iat_size == 88)
+    assert(iat_rva > idata_rva)
+
+    // `.rdata` holds the compiled program's static string literals.
+    let rdata = list.slice(image, rdata_file, rdata_file + rdata_vsize)
+    assert(option.is_some(win_pe_find_bytes(rdata, b"win32-direct-sum=")))
+
+    // `.idata` holds kernel32.dll and all 10 required Win32 API imports.
+    let idata = list.slice(image, idata_file, idata_file + idata_raw)
+    assert(option.is_some(win_pe_find_bytes(idata, b"kernel32.dll\0")))
+    let imports = standalone.win32_kernel32_imports()
+    assert(list.len(imports) == 10)
+    for imp in imports {
+        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
+    }
+
+    // Every RIP-relative `call [rip+disp32]` (ff 15) in `.text` lands on a valid
+    // 8-byte aligned IAT slot, and all 10 kernel32.dll imports are targeted.
+    let text = list.slice(image, text_file, text_file + text_vsize)
+    let mut hit_slots: List[bool] = ir.empty_list()
+    ir.fill(mut hit_slots, 10, false)
+    let iat_start: i64 = int.truncate::[u64, i64](iat_rva)
+    let iat_end: i64 = iat_start + 80i64
+    for i in 0u64 .. text_vsize - 6 {
+        if text[i] == 0xff && text[i + 1] == 0x15 {
+            let target = 0x1000i64 + int.truncate::[u64, i64](i + 6) + win_pe_i32_at(text, i + 2)
+            if target >= iat_start && target < iat_end && (target - iat_start) % 8i64 == 0i64 {
+                let slot: u64 = int.truncate::[i64, u64]((target - iat_start) / 8i64)
+                hit_slots[slot] = true
+            }
+        }
+    }
+    for slot in 0u64 .. 10 {
+        assert(hit_slots[slot])
+    }
+    Ok(())
+}
+
+@test
+fn windows_direct_standalone_honest_refusals() -> Result[(), String] {
+    let ok_src =
+        #|pub fn main() -> i64 {
+        #|    7
+        #|}
+        #|
+    let (m, c) = check_windows_program_module(ok_src)?
+    let shell = standalone.windows_direct_shell()
+    let desc = standalone.windows_direct_shell_descriptor()
+
+    // Bad shell digest is refused with PinShellDigest.
+    let bad_pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(b"0123456789abcdef0123456789abcdef"),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s_bad = native.one_shot()
+    assert(
+        standalone.compile_standalone(mut s_bad, m, c, [], shell, bad_pin)
+            == Error(standalone.PinShellDigest),
+    )
+
+    // Recording mode is refused honestly.
+    let mut s_rec = native.one_shot()
+    s_rec.recording = true
+    let good_pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    match standalone.compile_standalone(mut s_rec, m, c, [], shell, good_pin) {
+        Error(standalone.CompileFailed(reason: why)) => {
+            assert(string.contains(why, "recording"))
+        },
+        _ => fail("expected Windows recording refusal"),
+    }
+
+    // Unsupported entry capabilities (Dir) are refused honestly.
+    let dir_src =
+        #|pub fn main(d: Dir) -> Result[(), Exit] {
+        #|    let _ = d
+        #|    Ok(())
+        #|}
+        #|
+    let (m_dir, c_dir) = check_windows_program_module(dir_src)?
+    let mut s_dir = native.one_shot()
+    let dir_pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    match standalone.compile_standalone(mut s_dir, m_dir, c_dir, [], shell, dir_pin) {
+        Error(standalone.CompileFailed(reason: why)) => {
+            assert(string.contains(why, "Dir") && string.contains(why, "x86_64-pc-windows-msvc"))
+        },
+        _ => fail("expected Windows Dir capability refusal"),
+    }
+    Ok(())
+}
