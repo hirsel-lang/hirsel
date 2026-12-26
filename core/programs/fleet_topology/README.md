@@ -103,8 +103,7 @@ free of invitation bytes, secrets and application data.
   After `Restarted`, supply `Reconciled` with the Catalog revision and the full
   result under the original key, including absence or refusal. Keep `Delivered`
   separate even for matching late replies. Receipt aliases are scoped by Catalog.
-* The [worker credit checks](pool_laws.hirsel) and
-  [placement recovery checks](../fleet/topology_placement_laws.hirsel) consume
+* The [placement recovery checks](../fleet/topology_placement_laws.hirsel) consume
   the shared Compute pool codec. The controller fixture checks both the exact
   per-Place slot deltas and the balances after reopening the controller.
   Supply initial funding independently and retain the observer across crashes.
