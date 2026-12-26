@@ -70,6 +70,106 @@ fn choice_arm(b: ir.Body, f: PrFlow, e: ir.EdgeId, mut def: List[u64]) -> Option
     ))
 }
 
+type ShiftChoice: plain {
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    input: ir.ValueId,
+    count: u64,
+    mask: u64,
+    on_yes: bool
+}
+
+// Two arms compute the same in-range shift. Only one xors a constant into it.
+fn shift_choice(b: ir.Body, defs: List[u64], a: ChoiceArm, d: ChoiceArm) -> Option[ShiftChoice] {
+    if list.is_empty(defs) || a.block == PR_NONE || d.block == PR_NONE {
+        return None
+    }
+    let yes = b.blocks[a.block].insts.len >= 3
+    let (masked, plain) = if yes {
+        (a, d)
+    } else {
+        (d, a)
+    }
+    let r = b.blocks[masked.block].insts
+    let s = b.blocks[plain.block].insts
+    if r.len < 3 || s.len != 2 {
+        return None
+    }
+    let i: u64 = int.widen(r.start)
+    let j: u64 = int.widen(s.start)
+    let ir.Const(result: n, bits: count) = b.insts[i] else {
+        return None
+    }
+    let ir.Binary(
+        op: op,
+        ty: ty,
+        result: shifted,
+        left: input,
+        right: by,
+        fail: None,
+    ) = b.insts[i + 1] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.BitXor,
+        ty: xt,
+        result: out,
+        left: l,
+        right: p,
+        fail: None,
+    ) = b.insts[ir.end(r) - 1] else {
+        return None
+    }
+    let mask = bits_made(b, defs, ir.value_name(p))?
+    let ir.Const(result: m, bits: other) = b.insts[j] else {
+        return None
+    }
+    if op != ir.Shr && op != ir.Shl
+        || count >= rw_width(ty)
+        || count != other
+        || by != n
+        || b.insts[j + 1]
+            != ir.Binary(op: op, ty: ty, result: plain.value, left: input, right: m, fail: None)
+        || xt != ty
+        || out != masked.value
+        || l != shifted {
+        return None
+    }
+    Some(ShiftChoice(op: op, ty: ty, input: input, count: count, mask: mask, on_yes: yes))
+}
+
+fn select_shift(
+    mut w: ir.Body,
+    x: ShiftChoice,
+    callee: ir.Callee,
+    condition: ir.ValueId,
+    result: ir.ValueId,
+    origin: ir.Origin,
+) {
+    let count = fresh_value(mut w)
+    let word = fresh_value(mut w)
+    let mask = fresh_value(mut w)
+    let zero = fresh_value(mut w)
+    let chosen = fresh_value(mut w)
+    let (y, n) = if x.on_yes {
+        (mask, zero)
+    } else {
+        (zero, mask)
+    }
+    let select = pk_call(mut w, callee, [condition, y, n], chosen)
+    for inst in [
+        ir.Const(result: count, bits: x.count),
+        ir.Binary(op: x.op, ty: x.ty, result: word, left: x.input, right: count, fail: None),
+        ir.Const(result: mask, bits: x.mask),
+        ir.Const(result: zero, bits: 0),
+        select,
+        ir.Binary(op: ir.BitXor, ty: x.ty, result: result, left: word, right: chosen, fail: None),
+    ] {
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, origin)
+    }
+}
+
 pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 || !know_flow(b, mut known) {
         return None
@@ -109,6 +209,7 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     let mut w = ir.dup(b)
+    let bulk = crc_streams(b, f, def, mut found, mut w)
     let tables = crc_choices(b, f, def, found, mut w)
     let callee = intrinsic_name(mut w, machine.SELECT_WORD)
     for (t, v, a, d) in found {
@@ -117,8 +218,9 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         let start = list.len(w.insts)
         let mut origin = ir.origin(0, false, 0)
+        let shift = shift_choice(b, def, a, d)
         for block in [t, a.block, d.block] {
-            if block == PR_NONE {
+            if block == PR_NONE || block != t && option.is_some(shift) {
                 continue
             }
             let r = b.blocks[block].insts
@@ -129,9 +231,13 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
         let result = ir.param(b, a.join, 0)
-        let op = pk_call(mut w, callee, [v, a.value, d.value], result)
-        ir.push(mut w.insts, op)
-        ir.push(mut w.origins, origin)
+        if let Some(x) = shift {
+            select_shift(mut w, x, callee, v, result, origin)
+        } else {
+            let op = pk_call(mut w, callee, [v, a.value, d.value], result)
+            ir.push(mut w.insts, op)
+            ir.push(mut w.origins, origin)
+        }
         w.blocks[t].insts = pk_range(start, list.len(w.insts))
         let out = fresh_edge(mut w, a.join, ir.empty_list())
         w.blocks[t].term = ir.Jump(out)
@@ -141,7 +247,7 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         crc_entry(mut w, tables)
     }
     let mut clean = without_unreached(w, mut known)?
-    if !list.is_empty(tables) && know_flow(clean, mut known) {
+    if (bulk || !list.is_empty(tables)) && know_flow(clean, mut known) {
         if let Some(flow) = view known.flow {
             let _ = drop_unused(mut clean, flow)
         }

@@ -42,3 +42,252 @@ fn rn_checksum(vm: RnVm, name: String, args: List[u64]) -> Option[u64] {
     }
     Some(crc ^ mask)
 }
+
+fn reflected_source(width: u64, poly: u64) -> String {
+    swap(crc_kernel(width, poly, true), "(byte << 0u\(width))", "byte")
+}
+
+fn crc_linked_table(text: String, width: u64, poly: u64) -> Bytes {
+    let source = "\(text)fn main() -> i64 { if update(1, b\"abc\") == 0 { 1 } else { 0 } }\n"
+    let mut m = read_single(source)
+    let c = result.unwrap(check.check(mut m))
+    let mut data: Bytes = []
+    for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
+        let mut s = native.session()
+        if let Error(why) = native.standalone_target(mut s, m, c, [], target) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(s) else {
+            fail("missing link")
+        }
+        let mut found = false
+        for item in link.members {
+            if item.header.origin == member.Runtime(direct.CRC_TABLE_FIRST) {
+                assert(!found && item.sections[1].len == width * 32)
+                let raw = member.section_bytes(item, 1)
+                if !list.is_empty(data) {
+                    assert(data == raw)
+                }
+                data = take raw
+                found = true
+            }
+        }
+        if !found {
+            fail("no table for \(poly)")
+        }
+    }
+    take data
+}
+
+fn crc_eval(mut vm: RnVm, b: ir.Body, data: u64, len: u64, seed: u64) -> u64 {
+    rn_store(mut vm, RN_CONTEXT, data)
+    rn_store(mut vm, RN_CONTEXT + 8, len)
+    rn_store(mut vm, RN_CONTEXT + 16, len)
+    let Some(value) = rn_exec(mut vm, [], b, [seed, RN_CONTEXT]) else {
+        fail("CRC failed")
+    }
+    value[0]
+}
+
+fn crc_differential(width: u64, poly: u64, routine: String) {
+    let source = reflected_source(width, poly)
+    let bodies = cost_bodies(source)
+    let Ok((Some(take body), _)) = lower.noted_body(bodies[0]) else {
+        fail("missing rewrite")
+    }
+    let mut b = take body
+    let table = string.is_empty(routine)
+    let expected = if table {
+        "crc_table_\(width)_\(poly)"
+    } else {
+        clone(routine)
+    }
+    if list.len(b.calls) != 1 {
+        fail(graph.print(b))
+    }
+    let ir.Runtime(name) = b.calls[0].callee else {
+        fail("missing intrinsic")
+    }
+    assert(ir.spelled(b, name, expected))
+    assert(has_cycle(b) == table)
+    let mut vm = rn_vm()
+    if table {
+        // Resolve the zero-argument static address accessor to the VM's
+        // read-only mapping of the bytes taken from the target images.
+        vm.payloads = (0x20000000, crc_linked_table(source, width, poly))
+        let ptr = b.pool[int.widen(b.calls[0].results.start)]
+        for k in 0u64 .. list.len(b.insts) {
+            if let ir.Call(..) = b.insts[k] {
+                b.insts[k] = ir.Const(result: ptr, bits: vm.payloads.0)
+            }
+        }
+    }
+    let base = 0x30000000u64
+    let mask = int.U64_MAX >> (64 - width)
+    let mut random = 0xb800face3412abcdu64
+    for i in 0u64 .. 4112 {
+        random = int.wrapping_add(int.wrapping_mul(random, 6364136223846793005), 1)
+        rn_put_byte(mut vm, base + i, random >> 56)
+    }
+    for n in [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 63u64, 64u64, 257u64, 4096u64] {
+        for off in [0u64, 1u64, 7u64, 15u64] {
+            let at = base + off
+            let seed = if off == 0 {
+                0u64
+            } else if off == 1 {
+                mask
+            } else {
+                (random ^ n ^ off) & mask
+            }
+            let mut answer = seed
+            for i in 0u64 .. n {
+                answer ^= rn_byte(vm, at + i)
+                for _ in 0u64 .. 8 {
+                    answer = if answer & 1 == 1 {
+                        (answer >> 1) ^ poly
+                    } else {
+                        answer >> 1
+                    }
+                }
+            }
+            assert(crc_eval(mut vm, b, at, n, seed) == answer)
+            let split = n / 3
+            let prior = crc_eval(mut vm, b, at, split, seed)
+            assert(crc_eval(mut vm, b, at + split, n - split, prior) == answer)
+        }
+    }
+}
+
+@test
+fn reflected_crc_reductions() {
+    crc_differential(32, 0xedb88320, "crc32")
+    crc_differential(32, 0x82f63b78, "crc32c")
+    crc_differential(64, 0x9a6c9329ac4bc9b5, "crc64nvme")
+    crc_differential(32, 0xa833982b, "")
+    crc_differential(64, 0xc96c5795d7870f42, "")
+    crc_differential(64, 0xedb88320, "")
+    crc_near_matches()
+    crc_relink()
+}
+
+// A reused caller may get a different table number after another caller
+// changes polynomial. Compare the entire warm image to a one-shot link.
+fn crc_relink() {
+    let mut warm = native.session()
+    let common = reflected_source(32, 0xa833982b)
+    let other = swap(reflected_source(64, 0xa833982b), "update", "wide")
+    for poly in [0xa833982bu64, 0x13572468u64, 0xa833982bu64] {
+        let first = swap(reflected_source(32, poly), "update", "first")
+        let main =
+            #|fn main() -> i64 {
+            #|    let a = first(0, b"abc")
+            #|    let b = update(a, b"123")
+            #|    if wide(int.widen(b), b"xyz") == 0 { 1 } else { 0 }
+            #|}
+            #|
+        let mut m = read_single("\(first)\(common)\(other)\(main)")
+        let c = result.unwrap(check.check(mut m))
+        let mut once = native.one_shot()
+        let _ = result.unwrap(native.standalone_link(mut once, m, c, []))
+        let _ = result.unwrap(native.standalone_link(mut warm, m, c, []))
+        let Some(expected) = native.checked_link(once) else {
+            fail("missing one-shot image")
+        }
+        let Some(actual) = native.checked_link(warm) else {
+            fail("missing warm image")
+        }
+        assert(actual.image == expected.image)
+        let mut count = 0u64
+        for item in actual.members {
+            if let member.Runtime(
+                id,
+            ) = item.header.origin && id >= direct.CRC_TABLE_FIRST && id < direct.HOST_FIRST {
+                count += 1
+            }
+        }
+        assert(
+            count
+                == if poly == 0xa833982b {
+                    2u64
+                } else {
+                    3u64
+                },
+        )
+    }
+}
+
+fn crc_observe(b: ir.Body, steps: u64) -> (Option[List[u64]], u64, u64, u64) {
+    let mut vm = rn_vm()
+    let data = 0x30000000u64
+    let header = data + 8
+    let seen = header + 24
+    rn_store(mut vm, data, 0x8173)
+    rn_store(mut vm, header, data)
+    rn_store(mut vm, header + 8, 2)
+    rn_store(mut vm, header + 16, 2)
+    rn_store(mut vm, RN_WINDOW, steps)
+    rn_store(mut vm, RN_STEPS, steps)
+    let mut args: List[u64] = [0x80000007, header]
+    if b.blocks[0].params.len == 3 {
+        args = [seen, 0x80000007, header]
+    }
+    let value = rn_exec(mut vm, [], b, args)
+    (take value, vm.status, rn_load(vm, seen), rn_load(vm, RN_STEPS))
+}
+
+fn crc_declines(source: String, task: bool, trap: bool, writes: u64) {
+    let main = if task {
+        "fn main(tasks: Tasks) -> u64 waits { let _ = tasks\n update(0, b\"ab\") }\n"
+    } else {
+        ""
+    }
+    let bodies = cost_bodies("\(source)\(main)")
+    let raw = view bodies[0]
+    assert((raw.task_base != 0) == task)
+    let (take made, _) = result.unwrap(lower.noted_body(raw))
+    let b = option.unwrap_or(take made, clone(raw))
+    for call in b.calls {
+        if let ir.Runtime(r) = call.callee {
+            let name = ir.slice_text(b.spelling, int.widen(r.start), ir.end(r))
+            assert(!ir.starts_with(name, "crc") && name != "task_work_steps")
+        }
+    }
+    let original = crc_observe(raw, 100)
+    if option.is_none(original.0) != trap || original.2 != writes {
+        fail(
+            "unexpected original with status \(original.1), writes \(original.2) for \(source)\n\(graph.print(raw))",
+        )
+    }
+    assert(original == crc_observe(b, 100))
+    if task {
+        assert(original.3 < 100)
+        for budget in 1u64 .. 21 {
+            assert(crc_observe(raw, budget) == crc_observe(b, budget))
+        }
+    }
+}
+
+fn crc_near_matches() {
+    let src = reflected_source(64, 0x9a6c9329ac4bc9b5)
+    crc_declines(src, true, false, 0)
+    crc_declines(swap(src, "8u32", "7u32"), false, false, 0)
+    crc_declines(swap(src, "8u32", "9u32"), false, false, 0)
+    crc_declines(swap(swap(src, ">>", "<<"), ">>", "<<"), false, false, 0)
+    crc_declines(swap(src, "& 1u64", "& 2u64"), false, false, 0)
+    crc_declines(swap(src, "!= 0", "== 0"), false, false, 0)
+    crc_declines(swap(src, "\(0x9a6c9329ac4bc9b5u64)u64", "seed"), false, false, 0)
+    let observed = swap(src, "data: Bytes", "data: Bytes, mut count: u64")
+    crc_declines(swap(observed, "acc = if", "count += 1\n            acc = if"), false, false, 16)
+    crc_declines(
+        swap(src, "acc = if", "acc += 18446744073709551615u64\n            acc = if"),
+        false,
+        true,
+        0,
+    )
+    crc_declines(
+        swap(src, "acc = if", "acc ^= int.widen(data[list.len(data)])\n            acc = if"),
+        false,
+        true,
+        0,
+    )
+}
