@@ -25,7 +25,9 @@ type DrainMode =
     | Worklist
     | FixedNode(Map[u64, Join])
     | YieldNode(Join)
-    | Elements(child: Option[u32], recursive: Option[(u64, u32)])
+    | Elements
+    | ElementsOwning(u32)
+    | ElementsResuming(field: u64, after: u32)
 
 pkg type RecipeKind: key = Resume(Bytes) | Buffer | Resource | Clean | Task | Field
 
@@ -36,21 +38,27 @@ pkg type Recipe {
 
 fn drain_ref(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
+    mut requests: List[Request],
     request: DrainRequest,
 ) -> hcompiler.ir.ValueId {
-    recipe_ref(mut b, mut out, Drain(request))
+    recipe_ref(mut b, mut out, mut requests, Drain(request))
 }
 
 // Callback references count down from the top of the index space. Admission
 // bounds ordinary instruction and function indices below this range.
-fn recipe_ref(mut b: hcompiler.ir.Body, mut out: Out, request: Request) -> hcompiler.ir.ValueId {
+fn recipe_ref(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    mut requests: List[Request],
+    request: Request,
+) -> hcompiler.ir.ValueId {
     let mut i = 0u64
-    while i < list.len(out.requests) && out.requests[i] != request {
+    while i < list.len(requests) && requests[i] != request {
         i += 1
     }
-    if i == list.len(out.requests) {
-        list.push(mut out.requests, request)
+    if i == list.len(requests) {
+        list.push(mut requests, request)
     }
     let id = 0xffffffffu32 - count(i)
     let v = fresh(mut out)
@@ -249,7 +257,7 @@ fn resume_point(
     join: Join,
     done: u32,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
 ) -> hcompiler.ir.ValueId {
     b.edges[int.widen(join.edge.id)].target = hcompiler.ir.BlockId(id: done)
     let next = constant(mut b, mut out, join.ordinal)
@@ -264,11 +272,17 @@ fn stage_buffer(
     charge: hcompiler.ir.ValueId,
     done: u32,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
+    mut requests: List[Request],
     c: Cursor,
 ) {
     let next = resume_point(join, done, mut b, mut out)
-    let recipe = drain_ref(mut b, mut out, DrainBuffer(field: join.field, owner: Some(join.owner)))
+    let recipe = drain_ref(
+        mut b,
+        mut out,
+        mut requests,
+        DrainBuffer(field: join.field, owner: Some(join.owner)),
+    )
     import_call(
         mut b,
         row_of("hirsel_core_release_buffer_enqueue"),
@@ -280,7 +294,7 @@ fn stage_buffer(
     recipe_return(mut b, mut out, c, 0)
 }
 
-fn recipe_return(mut b: hcompiler.ir.Body, mut out: Out, c: Cursor, done: u64) {
+fn recipe_return(mut b: hcompiler.ir.Body, mut out: RawOut, c: Cursor, done: u64) {
     let v = constant(mut b, mut out, done)
     let results = pool_values(mut b, [v])
     complete(mut b, mut out, c, hcompiler.ir.Return(results))
@@ -291,7 +305,8 @@ fn release_fixed(
     boxed: bool,
     node: hcompiler.ir.ValueId,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: CleanupOut,
+    mut requests: List[Request],
     c: Cursor,
     done: u32,
 ) {
@@ -300,12 +315,12 @@ fn release_fixed(
     } else {
         Fixed(ty: t, env: false)
     }
-    let descriptor = drain_ref(mut b, mut out, request)
-    let zero = constant(mut b, mut out, 0)
+    let descriptor = drain_ref(mut b, mut out.raw, mut requests, request)
+    let zero = constant(mut b, mut out.raw, 0)
     // An element hands over only its counted child: the cursor has already passed it.
     let handoff = match out.drain {
-        YieldNode(join) if join.owner == t => Some(resume_point(join, done, mut b, mut out)),
-        Elements(child: Some(owner), ..) if owner == t && !boxed => Some(zero),
+        YieldNode(join) if join.owner == t => Some(resume_point(join, done, mut b, mut out.raw)),
+        ElementsOwning(owner) if owner == t && !boxed => Some(zero),
         _ => None,
     }
     if let Some(point) = handoff {
@@ -313,19 +328,19 @@ fn release_fixed(
         store_word(mut b, work, 8, node)
         store_word(mut b, work, 16, descriptor)
         store_word(mut b, work, 24, point)
-        recipe_return(mut b, mut out, c, 0)
+        recipe_return(mut b, mut out.raw, c, 0)
         return
     }
     // Any other child has a worklist of its own.
     let row = row_of("hirsel_core_release")
     if tracks_failure(out.drain) {
-        let failed = fresh(mut out)
+        let failed = fresh(mut out.raw)
         import_call(mut b, row, true, false, [node, descriptor, zero], [failed])
         merge_failure(mut b, mut out, failed)
     } else {
         import_call(mut b, row, true, false, [node, descriptor, zero], [])
     }
-    jump(mut b, mut out, c, done)
+    jump(mut b, mut out.raw, c, done)
 }
 
 fn resume(
@@ -349,23 +364,7 @@ fn resume(
         Drain(d) => d,
     }
     let mut b = hcompiler.ir.empty()
-    let mut out = Out(
-        raw_blocks: 1,
-        propagate: None,
-        late: [],
-        fresh: 4,
-        slot_address: 0,
-        rows: memory_rows(),
-        preludes: [],
-        null_stop: None,
-        frames: map.new(),
-        drops: [],
-        requests: clone(requests),
-        drain: Worklist,
-        packets: no_packets(),
-        site: 0,
-        arith_sites: map.new(),
-    )
+    let mut out = CleanupOut(raw: raw_out(1, 4), site: 0, drain: Worklist)
     let p = hcompiler.ir.ValueId(id: 1)
     let cursor = hcompiler.ir.ValueId(id: 2)
     let params = pool_values(
@@ -373,7 +372,7 @@ fn resume(
         [hcompiler.ir.ValueId(id: 0), p, cursor, hcompiler.ir.ValueId(id: 3)],
     )
     let entry = Cursor(id: 0, start: 0, params: params)
-    let index = load_word(mut b, mut out, cursor, 0)
+    let index = load_word(mut b, mut out.raw, cursor, 0)
     let mut open: List[u32] = []
     let kind = match action {
         Fixed(ty: t, ..) | BoxResume(t) => {
@@ -411,7 +410,7 @@ fn resume(
             }
             let (points, _) = suspension_points(raw, shapes, placements, t)?
             let mut joins: Map[u64, Join] = map.new()
-            let first = new_block(mut out)
+            let first = new_block(mut out.raw)
             let otherwise = edge_to(mut b, first)
             let start = list.len(b.arms)
             for i in 0u64 .. list.len(points) {
@@ -432,22 +431,33 @@ fn resume(
             let arms = hcompiler.ir.Range(start: count(start), len: count(list.len(points)))
             complete(
                 mut b,
-                mut out,
+                mut out.raw,
                 entry,
                 hcompiler.ir.Switch(value: index, arms: arms, otherwise: otherwise),
             )
             let mut c = begin(b, first)
-            clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
-            recipe_return(mut b, mut out, c, 1)
+            clean_shape(
+                raw,
+                shapes,
+                placements,
+                t,
+                p,
+                mut b,
+                mut out,
+                mut requests,
+                mut c,
+                mut open,
+            )?
+            recipe_return(mut b, mut out.raw, c, 1)
             Resume(take descriptor)
         },
         DrainClean(t) => {
-            let next = cleanup_pointer(mut b, mut out, index, 1)
+            let next = cleanup_pointer(mut b, mut out.raw, index, 1)
             store_word(mut b, cursor, 0, next)
-            let done = new_block(mut out)
+            let done = new_block(mut out.raw)
             let first = split_on(
                 mut b,
-                mut out,
+                mut out.raw,
                 entry.id,
                 entry.params,
                 entry.start,
@@ -456,10 +466,21 @@ fn resume(
                 done,
             )
             let mut c = begin(b, first)
-            clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
-            jump(mut b, mut out, c, done)
+            clean_shape(
+                raw,
+                shapes,
+                placements,
+                t,
+                p,
+                mut b,
+                mut out,
+                mut requests,
+                mut c,
+                mut open,
+            )?
+            jump(mut b, mut out.raw, c, done)
             let end = begin(b, done)
-            recipe_return(mut b, mut out, end, 1)
+            recipe_return(mut b, mut out.raw, end, 1)
             Clean
         },
         DrainResource(t) => {
@@ -470,87 +491,114 @@ fn resume(
             let mut c = entry
             if let Some(f) = row.hooks.drop {
                 import_call(mut b, row_of("hirsel_core_finalizer_begin"), true, false, [p], [])
-                let failed = new_block(mut out)
-                let settle = new_block(mut out)
+                let failed = new_block(mut out.raw)
+                let settle = new_block(mut out.raw)
                 let args = hcompiler.ir.Range(start: count(list.len(b.args)), len: 1)
                 list.push(mut b.args, hcompiler.ir.ByValue(p))
-                let on = Fails(Some(hcompiler.ir.BlockId(id: failed)))
-                push_call(mut b, mut out, hcompiler.ir.Direct(f), args, empty_range(), on)
-                jump(mut b, mut out, c, settle)
+                emit_call(
+                    mut b,
+                    hcompiler.ir.Direct(f),
+                    args,
+                    empty_range(),
+                    Some(hcompiler.ir.BlockId(id: failed)),
+                )
+                jump(mut b, mut out.raw, c, settle)
                 let bad = begin(b, failed)
-                let one = constant(mut b, mut out, 1)
+                let one = constant(mut b, mut out.raw, 1)
                 let status = memory_at(mut b, hcompiler.ir.ValueId(id: 3), 40, 1)
                 list.push(mut b.insts, hcompiler.ir.Store(address: status, value: one))
-                jump(mut b, mut out, bad, settle)
+                jump(mut b, mut out.raw, bad, settle)
                 c = begin(b, settle)
                 import_call(mut b, row_of("hirsel_core_finalizer_end"), true, false, [p], [])
             }
             list.push(mut open, t)
-            clean_row(raw, shapes, placements, int.widen(t), 0, p, mut b, mut out, mut c, mut open)?
-            recipe_return(mut b, mut out, c, 1)
+            clean_row(
+                raw,
+                shapes,
+                placements,
+                int.widen(t),
+                0,
+                p,
+                mut b,
+                mut out,
+                mut requests,
+                mut c,
+                mut open,
+            )?
+            recipe_return(mut b, mut out.raw, c, 1)
             Resource
         },
         DrainBuffer(field: ft, owner: owner) => {
-            let child = if let Some(t) = owner && staged_element(raw, shapes, ft + 1, t) {
-                Some(t)
-            } else {
-                None
-            }
             // A live nonempty element occupies at least one byte, so the
             // high cursor bit is free under the native address-space bound.
             let mut resume_at: Option[hcompiler.ir.ValueId] = None
             // Only an element that queued a child suspends the walk.
-            let head = new_block(mut out)
+            let head = new_block(mut out.raw)
             let enter = jump_with(mut b, head, [index])
-            complete(mut b, mut out, entry, enter)
-            let current = fresh(mut out)
+            complete(mut b, mut out.raw, entry, enter)
+            let current = fresh(mut out.raw)
             let state = pool_values(mut b, [current])
             let walk = Cursor(id: head, start: list.len(b.insts), params: state)
             let element_index = if recursive_list(raw, shapes, ft + 1, ft) {
-                let mask = constant(mut b, mut out, 0x7fffffffffffffff)
-                let position = wrapping(mut b, mut out, hcompiler.ir.BitAnd, current, mask)
-                let returning = compare_words(mut b, mut out, hcompiler.ir.Ne, position, current)
+                let mask = constant(mut b, mut out.raw, 0x7fffffffffffffff)
+                let position = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, current, mask)
+                let returning = compare_words(
+                    mut b,
+                    mut out.raw,
+                    hcompiler.ir.Ne,
+                    position,
+                    current,
+                )
                 resume_at = Some(returning)
                 position
             } else {
                 current
             }
-            let n = load_word(mut b, mut out, p, 8)
-            let more = compare_words(mut b, mut out, hcompiler.ir.Lt, element_index, n)
-            let item = new_block(mut out)
-            let done = branch_on(mut b, mut out, walk.id, walk.params, walk.start, more, item)
+            let n = load_word(mut b, mut out.raw, p, 8)
+            let more = compare_words(mut b, mut out.raw, hcompiler.ir.Lt, element_index, n)
+            let item = new_block(mut out.raw)
+            let done = branch_on(mut b, mut out.raw, walk.id, walk.params, walk.start, more, item)
             let mut c = begin(b, item)
-            let data = load_word(mut b, mut out, p, 0)
-            let stride = constant(mut b, mut out, element_size(raw, shapes, placements, ft + 1)?)
-            let offset = wrapping(mut b, mut out, hcompiler.ir.Mul, element_index, stride)
-            let element = wrapping(mut b, mut out, hcompiler.ir.Add, data, offset)
-            let next = cleanup_pointer(mut b, mut out, element_index, 1)
+            let data = load_word(mut b, mut out.raw, p, 0)
+            let stride = constant(
+                mut b,
+                mut out.raw,
+                element_size(raw, shapes, placements, ft + 1)?,
+            )
+            let offset = wrapping(mut b, mut out.raw, hcompiler.ir.Mul, element_index, stride)
+            let element = wrapping(mut b, mut out.raw, hcompiler.ir.Add, data, offset)
+            let next = cleanup_pointer(mut b, mut out.raw, element_index, 1)
             store_word(mut b, cursor, 0, next)
-            let recursive = if let Some(back) = resume_at {
-                let after = new_block(mut out)
-                let initial = branch_on(mut b, mut out, c.id, c.params, c.start, back, after)
+            out.drain = if let Some(back) = resume_at {
+                let after = new_block(mut out.raw)
+                let initial = branch_on(mut b, mut out.raw, c.id, c.params, c.start, back, after)
                 c = begin(b, initial)
-                Some((ft, after))
+                ElementsResuming(field: ft, after: after)
+            } else if let Some(t) = owner && staged_element(raw, shapes, ft + 1, t) {
+                ElementsOwning(t)
             } else {
-                None
+                Elements
             }
-            out.drain = Elements(child: child, recursive: recursive)
-            clean_field(raw, shapes, placements, ft + 1, element, mut b, mut out, mut c, mut open)?
+            clean_field(
+                raw,
+                shapes,
+                placements,
+                ft + 1,
+                element,
+                mut b,
+                mut out,
+                mut requests,
+                mut c,
+                mut open,
+            )?
             let again = jump_with(mut b, head, [next])
-            complete(mut b, mut out, c, again)
+            complete(mut b, mut out.raw, c, again)
             let end = begin(b, done)
-            recipe_return(mut b, mut out, end, 1)
+            recipe_return(mut b, mut out.raw, end, 1)
             Buffer
         },
     }
-    for x in out.late {
-        let Some(block) = x else {
-            return Error("unfinished recipe")
-        }
-        list.push(mut b.blocks, block)
-    }
-    b.values = out.fresh
-    requests = clone(out.requests)
+    finish_blocks(mut b, out.raw)?
     Ok(Recipe(graph: take b, kind: take kind))
 }
 
@@ -595,36 +643,38 @@ fn tracks_failure(mode: DrainMode) -> bool {
     }
 }
 
-fn merge_failure(mut b: hcompiler.ir.Body, mut out: Out, status: hcompiler.ir.ValueId) {
+fn merge_failure(mut b: hcompiler.ir.Body, mut out: CleanupOut, status: hcompiler.ir.ValueId) {
     let a = match out.drain {
         LocalCleanup(None) => return,
         LocalCleanup(Some(p)) => memory_at(mut b, p, 0, 8),
         Worklist
             | FixedNode(_)
             | YieldNode(_)
-            | Elements(..) => memory_at(mut b, hcompiler.ir.ValueId(id: 3), 40, 1),
+            | Elements
+            | ElementsOwning(_)
+            | ElementsResuming(..) => memory_at(mut b, hcompiler.ir.ValueId(id: 3), 40, 1),
     }
-    let old = fresh(mut out)
+    let old = fresh(mut out.raw)
     list.push(mut b.insts, hcompiler.ir.Read(result: old, address: a))
-    let mask = constant(mut b, mut out, 255)
-    let failed = wrapping(mut b, mut out, hcompiler.ir.BitAnd, status, mask)
-    let both = wrapping(mut b, mut out, hcompiler.ir.BitOr, old, failed)
+    let mask = constant(mut b, mut out.raw, 255)
+    let failed = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, status, mask)
+    let both = wrapping(mut b, mut out.raw, hcompiler.ir.BitOr, old, failed)
     list.push(mut b.insts, hcompiler.ir.Store(address: a, value: both))
 }
 
 fn clean_closure(
     p: hcompiler.ir.ValueId,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: CleanupOut,
     mut c: Cursor,
 ) -> Result[(), String] {
-    let env = load_word(mut b, mut out, p, 8)
-    let done = new_block(mut out)
-    let owned = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, env, done)
+    let env = load_word(mut b, mut out.raw, p, 8)
+    let done = new_block(mut out.raw)
+    let owned = split_on(mut b, mut out.raw, c.id, c.params, c.start, hcompiler.ir.Eq, env, done)
     let start = begin(b, owned)
-    let descriptor = load_word(mut b, mut out, env, 0)
-    let site = constant(mut b, mut out, 0)
-    let failed = fresh(mut out)
+    let descriptor = load_word(mut b, mut out.raw, env, 0)
+    let site = constant(mut b, mut out.raw, 0)
+    let failed = fresh(mut out.raw)
     import_call(
         mut b,
         row_of("hirsel_core_release"),
@@ -634,7 +684,7 @@ fn clean_closure(
         [failed],
     )
     merge_failure(mut b, mut out, failed)
-    jump(mut b, mut out, start, done)
+    jump(mut b, mut out.raw, start, done)
     c = begin(b, done)
     Ok(())
 }

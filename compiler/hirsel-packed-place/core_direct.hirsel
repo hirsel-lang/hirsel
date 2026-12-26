@@ -18,13 +18,24 @@ type Shapes = List[admission.publication.ShapeRow]
 
 type Placements = List[Option[admission.publication.Placement]]
 
-// The names a translation adds to the body: fresh values, then blocks numbered from
-// `raw_blocks`, which `late` holds once each is complete.
-type Out {
+// Shared block and value counter state across all direct lowering phases.
+type RawOut {
     raw_blocks: u64,
-    propagate: Option[u32],
     late: List[Option[hcompiler.ir.Block]],
     fresh: u32,
+}
+
+// Cleanup lowering builder for `glue`, `resume`, and inline `Release`/`Truncate` splits.
+type CleanupOut {
+    raw: RawOut,
+    site: u64,
+    drain: DrainMode,
+}
+
+// Full Core IR body lowering state; worklist cleanup modes never live here.
+type BodyOut {
+    raw: RawOut,
+    propagate: Option[u32],
     slot_address: u32,
     rows: Rows,
     preludes: List[List[Piece]],
@@ -32,10 +43,41 @@ type Out {
     frames: Map[u32, hcompiler.ir.SlotId],
     drops: List[(u32, hcompiler.ir.Body)],
     requests: List[Request],
-    drain: DrainMode,
     packets: Packets,
     site: u64,
     arith_sites: Map[u64, u64],
+}
+
+fn raw_out(raw_blocks: u64, fresh: u32) -> RawOut {
+    RawOut(raw_blocks: raw_blocks, late: list.new(), fresh: fresh)
+}
+
+fn body_out(raw_blocks: u64, fresh: u32, slot_address: u32, take packets: Packets) -> BodyOut {
+    BodyOut(
+        raw: raw_out(raw_blocks, fresh),
+        propagate: None,
+        slot_address: slot_address,
+        rows: memory_rows(),
+        preludes: list.new(),
+        null_stop: None,
+        frames: map.new(),
+        drops: [],
+        requests: [],
+        packets: take packets,
+        site: 0,
+        arith_sites: map.new(),
+    )
+}
+
+fn finish_blocks(mut b: hcompiler.ir.Body, raw: RawOut) -> Result[(), String] {
+    for x in raw.late {
+        let Some(blk) = x else {
+            return Error("an added block was never completed")
+        }
+        list.push(mut b.blocks, blk)
+    }
+    b.values = raw.fresh
+    Ok(())
 }
 
 // What projecting an address does before its own place: an instruction, or a stop when
@@ -367,7 +409,7 @@ fn checked_op(op: hcompiler.ir.BinaryOp) -> bool {
 }
 
 // A new block, numbered after every block so far.
-fn new_block(mut out: Out) -> u32 {
+fn new_block(mut out: RawOut) -> u32 {
     list.push(mut out.late, None)
     count(out.raw_blocks + list.len(out.late) - 1)
 }
@@ -376,7 +418,7 @@ fn new_block(mut out: Out) -> u32 {
 // `pointer` compares `op` to zero and to a new block, returned, otherwise.
 fn split_on(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     id: u32,
     params: hcompiler.ir.Range,
     start: u64,
@@ -403,7 +445,7 @@ fn split_on(
 // otherwise to a new block, which it returns.
 fn branch_on(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     id: u32,
     params: hcompiler.ir.Range,
     start: u64,
@@ -423,30 +465,30 @@ fn branch_on(
 }
 
 // The block that stops the run on a null pointer, completed once the body is.
-fn null_stop(mut out: Out) -> u32 {
+fn null_stop(mut out: BodyOut) -> u32 {
     if let Some(id) = out.null_stop {
         return id
     }
-    let id = new_block(mut out)
+    let id = new_block(mut out.raw)
     out.null_stop = Some(id)
     id
 }
 
-fn propagate(b: hcompiler.ir.Body, mut out: Out) -> Option[hcompiler.ir.BlockId] {
+fn propagate(b: hcompiler.ir.Body, mut out: BodyOut) -> Option[hcompiler.ir.BlockId] {
     if let Some(id) = out.propagate {
         return Some(hcompiler.ir.BlockId(id: id))
     }
-    let id = new_block(mut out)
+    let id = new_block(mut out.raw)
     let none = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
     let empty = hcompiler.ir.Range(start: count(list.len(b.insts)), len: 0)
-    out.late[
-        list.len(out.late) - 1
+    out.raw.late[
+        list.len(out.raw.late) - 1
     ] = Some(hcompiler.ir.Block(params: none, insts: empty, term: hcompiler.ir.Propagate))
     out.propagate = Some(id)
     Some(hcompiler.ir.BlockId(id: id))
 }
 
-fn fresh(mut out: Out) -> hcompiler.ir.ValueId {
+fn fresh(mut out: RawOut) -> hcompiler.ir.ValueId {
     let v = hcompiler.ir.ValueId(id: out.fresh)
     out.fresh += 1
     v
@@ -457,7 +499,7 @@ fn unary(
     lb: Admission,
     refs: List[Reference],
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: BodyOut,
 ) -> Result[hcompiler.ir.Inst, String] {
     let o = raw[refs[0].end]
     let lane = lane_of(lb, refs[1])
@@ -471,7 +513,7 @@ fn unary(
         } else {
             named
         }
-        let zero = constant(mut b, mut out, 0)
+        let zero = constant(mut b, mut out.raw, 0)
         return Ok(hcompiler.ir.Binary(
             op: hcompiler.ir.Sub,
             ty: ty,
@@ -498,7 +540,7 @@ fn unary(
             _ => 0xffffffffffffffffu64,
         },
     }
-    let x = constant(mut b, mut out, mask)
+    let x = constant(mut b, mut out.raw, mask)
     Ok(hcompiler.ir.Binary(
         op: hcompiler.ir.BitXor,
         ty: hcompiler.ir.U64,
@@ -511,7 +553,7 @@ fn unary(
 
 fn locate(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     a: hcompiler.ir.AddressId,
 ) -> hcompiler.ir.ValueId {
     let v = fresh(mut out)
@@ -548,7 +590,7 @@ fn lane_address(
 
 fn load_word(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     p: hcompiler.ir.ValueId,
     offset: u32,
 ) -> hcompiler.ir.ValueId {
@@ -560,7 +602,7 @@ fn load_word(
 
 fn wrapping(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     op: hcompiler.ir.BinaryOp,
     left: hcompiler.ir.ValueId,
     right: hcompiler.ir.ValueId,
@@ -584,7 +626,7 @@ fn wrapping(
 // The runtime keeps the boundary step: paying it may yield or refuse.
 fn work_step(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     c: Cursor,
     row: u32,
     units: hcompiler.ir.ValueId,
@@ -629,7 +671,7 @@ fn work_step(
 
 fn unless_zero(
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
     test: hcompiler.ir.ValueId,
     v: hcompiler.ir.ValueId,
 ) -> hcompiler.ir.ValueId {
@@ -655,7 +697,7 @@ fn variant(
     refs: List[Reference],
     read: bool,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: RawOut,
 ) -> Result[(), String] {
     let addr = view refs[
         if read {
@@ -769,7 +811,7 @@ fn binary(
     lb: Admission,
     refs: List[Reference],
     b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: BodyOut,
 ) -> Result[hcompiler.ir.Inst, String] {
     let op = binary_op(raw[refs[0].end])?
     let lane = lane_of(lb, refs[0])
@@ -823,7 +865,7 @@ fn compare(raw: Bytes, lb: Admission, refs: List[Reference]) -> Result[hcompiler
 }
 
 // A constant word appended to the body.
-fn constant(mut b: hcompiler.ir.Body, mut out: Out, bits: u64) -> hcompiler.ir.ValueId {
+fn constant(mut b: hcompiler.ir.Body, mut out: RawOut, bits: u64) -> hcompiler.ir.ValueId {
     let v = fresh(mut out)
     list.push(mut b.insts, hcompiler.ir.Const(result: v, bits: bits))
     v
@@ -965,7 +1007,7 @@ fn instruction(
     places: List[Option[u8]],
     guard_buffers: bool,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: BodyOut,
 ) -> Result[Option[Split], String] {
     let shapes = view m.tables.shapes
     let t = inst.opcode
@@ -1007,11 +1049,11 @@ fn instruction(
                 value(refs[1]),
                 value(refs[2]),
                 value(refs[0]),
-                out.fresh,
+                out.raw.fresh,
                 fail,
             )
             list.append(mut b.insts, ops)
-            out.fresh = next
+            out.raw.fresh = next
             None
         },
         5 if lane_of(lb, refs[0]) == 10 || lane_of(lb, refs[0]) == 11 => {
@@ -1047,10 +1089,10 @@ fn instruction(
                 value(refs[1]),
                 value(refs[2]),
                 value(refs[0]),
-                out.fresh,
+                out.raw.fresh,
             )
             list.append(mut b.insts, ops)
-            out.fresh = next
+            out.raw.fresh = next
             None
         },
         6 => Some(compare(raw, lb, refs)?),
@@ -1061,9 +1103,9 @@ fn instruction(
                 let (
                     ops,
                     next,
-                ) = reinterpret(lane_of(lb, refs[n]), value(refs[n]), value(refs[0]), out.fresh)
+                ) = reinterpret(lane_of(lb, refs[n]), value(refs[n]), value(refs[0]), out.raw.fresh)
                 list.append(mut b.insts, ops)
-                out.fresh = next
+                out.raw.fresh = next
                 return Ok(None)
             }
             if mode == 3 || mode == 4 || mode == 6 {
@@ -1082,11 +1124,11 @@ fn instruction(
                     value(refs[n]),
                     value(refs[0]),
                     status,
-                    out.fresh,
+                    out.raw.fresh,
                     fail,
                 )?
                 list.append(mut b.insts, ops)
-                out.fresh = next
+                out.raw.fresh = next
                 return Ok(None)
             }
             if mode > 2 && mode != 7 {
@@ -1126,11 +1168,11 @@ fn instruction(
                 value(refs[n]),
                 value(refs[0]),
                 flag,
-                out.fresh,
+                out.raw.fresh,
                 fail,
             )
             list.append(mut b.insts, ops)
-            out.fresh = next
+            out.raw.fresh = next
             None
         },
         10 => {
@@ -1153,9 +1195,12 @@ fn instruction(
                 return Ok(None)
             }
             let fail = propagate(b, mut out)
-            let (ops, next) = scalar_bits(o, ty, value(refs[1]), value(refs[0]), out.fresh, fail)
+            let (
+                ops,
+                next,
+            ) = scalar_bits(o, ty, value(refs[1]), value(refs[0]), out.raw.fresh, fail)
             list.append(mut b.insts, ops)
-            out.fresh = next
+            out.raw.fresh = next
             None
         },
         8 => {
@@ -1188,10 +1233,10 @@ fn instruction(
                 value(refs[n]),
                 value(refs[n + 1]),
                 fail,
-                out.fresh,
+                out.raw.fresh,
             )?
             list.append(mut b.insts, insts)
-            out.fresh = next
+            out.raw.fresh = next
             None
         },
         11 => {
@@ -1204,12 +1249,12 @@ fn instruction(
         },
         12 if lane_of(lb, refs[0]) > 12 => {
             let to = halves(lb, refs[0], mut b, mut out)?
-            let src = locate(mut b, mut out, address(refs[1]))
+            let src = locate(mut b, mut out.raw, address(refs[1]))
             load_packet(mut b, src, to)
             None
         },
         13 if lane_of(lb, refs[1]) > 12 => {
-            let dst = locate(mut b, mut out, address(refs[0]))
+            let dst = locate(mut b, mut out.raw, address(refs[0]))
             let from = halves(lb, refs[1], mut b, mut out)?
             store_packet(mut b, dst, from)
             None
@@ -1217,7 +1262,7 @@ fn instruction(
         12 => {
             let mode = raw[refs[1].end]
             if mode >= 2 {
-                read_relative(mut b, mut out, mode, address(refs[1]), value(refs[0]))
+                read_relative(mut b, mut out.raw, mode, address(refs[1]), value(refs[0]))
                 return Ok(None)
             }
             if places[int.widen(refs[1].id)] == None {
@@ -1240,12 +1285,12 @@ fn instruction(
                 1
             }
             if words == 1 {
-                let zero = constant(mut b, mut out, 0)
+                let zero = constant(mut b, mut out.raw, 0)
                 list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
                 Some(hcompiler.ir.Store(address: a, value: zero))
             } else {
                 list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
-                let p = fresh(mut out)
+                let p = fresh(mut out.raw)
                 list.push(mut b.insts, hcompiler.ir.Locate(result: p, address: a))
                 clear_block(mut b, mut out, p, words * 8)
                 None
@@ -1261,7 +1306,7 @@ fn instruction(
             mut out,
         ),
         54 => {
-            let dst = locate(mut b, mut out, address(refs[0]))
+            let dst = locate(mut b, mut out.raw, address(refs[0]))
             for i in 0u64 .. 2 {
                 let a = memory_at(mut b, dst, count(i * 8), 8)
                 list.push(mut b.insts, hcompiler.ir.Store(address: a, value: value(refs[i + 1])))
@@ -1276,7 +1321,7 @@ fn instruction(
         29 => {
             admit(
                 mut b,
-                mut out,
+                mut out.raw,
                 "hirsel_core_limit_enter",
                 [value(refs[2])],
                 value(refs[0]),
@@ -1294,7 +1339,7 @@ fn instruction(
         },
         45 | 46 | 47 => return frame(raw, t, refs, mut b, mut out),
         19 => return Ok(Some(alloc(raw, shapes, placements, inst, mut b, mut out)?)),
-        23 => return Ok(Some(grow(raw, shapes, placements, lb, refs, mut b, mut out)?)),
+        23 => return Ok(Some(grow(raw, shapes, placements, lb, refs, mut b, mut out.raw)?)),
         22 | 44 => {
             copy_bytes(raw, lb, shapes, placements, refs, mut b, mut out)?
             None
@@ -1303,13 +1348,13 @@ fn instruction(
             if let Some(ty) = resource_block(raw, m, lb, refs[0]) {
                 // The kernel frees a resource block with its funded state when
                 // no recipe runs, so a whole destructure skips the finalizer.
-                let none = constant(mut b, mut out, 0)
+                let none = constant(mut b, mut out.raw, 0)
                 let storage = constant(
                     mut b,
-                    mut out,
+                    mut out.raw,
                     logical_storage(raw, shapes, placements, int.widen(ty))?,
                 )
-                let failed = fresh(mut out)
+                let failed = fresh(mut out.raw)
                 import_call(
                     mut b,
                     row_of("hirsel_core_resource_release"),
@@ -1324,22 +1369,22 @@ fn instruction(
             None
         },
         24 | 25 => {
-            variant(raw, lb, placements, refs, t == 24, mut b, mut out)?
+            variant(raw, lb, placements, refs, t == 24, mut b, mut out.raw)?
             None
         },
         38 => {
             if let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[0]) {
                 if raw[ft] == 3 {
-                    let p = locate(mut b, mut out, address(refs[0]))
-                    let data = load_word(mut b, mut out, p, 0)
-                    let len = load_word(mut b, mut out, p, 8)
-                    let cap = load_word(mut b, mut out, p, 16)
+                    let p = locate(mut b, mut out.raw, address(refs[0]))
+                    let data = load_word(mut b, mut out.raw, p, 0)
+                    let len = load_word(mut b, mut out.raw, p, 8)
+                    let cap = load_word(mut b, mut out.raw, p, 16)
                     let stride = constant(
                         mut b,
-                        mut out,
+                        mut out.raw,
                         element_size(raw, shapes, placements, ft + 1)?,
                     )
-                    let promoted = fresh(mut out)
+                    let promoted = fresh(mut out.raw)
                     import_call(
                         mut b,
                         row_of("hirsel_core_promote_frame_list"),
@@ -1395,8 +1440,8 @@ fn instruction(
                         return Error("unplaced buffer")
                     }
                     if place.cases[0][0] == 0 {
-                        let p = locate(mut b, mut out, address(refs[0]))
-                        let cap = load_word(mut b, mut out, p, 16)
+                        let p = locate(mut b, mut out.raw, address(refs[0]))
+                        let cap = load_word(mut b, mut out.raw, p, 16)
                         return Ok(Some(DropBuffer(cap: cap, callee: glue, args: args)))
                     }
                 }
@@ -1406,10 +1451,10 @@ fn instruction(
         },
         32 | 34 => {
             let node = value(refs[1])
-            let atomic = constant(mut b, mut out, int.widen(raw[refs[1].end]))
+            let atomic = constant(mut b, mut out.raw, int.widen(raw[refs[1].end]))
             if t == 32 {
                 import_call(mut b, row_of("hirsel_core_share"), false, false, [node, atomic], [])
-                let zero = constant(mut b, mut out, 0)
+                let zero = constant(mut b, mut out.raw, 0)
                 Some(hcompiler.ir.Binary(
                     op: hcompiler.ir.Add,
                     ty: hcompiler.ir.I64,
@@ -1419,7 +1464,7 @@ fn instruction(
                     fail: None,
                 ))
             } else {
-                let v = fresh(mut out)
+                let v = fresh(mut out.raw)
                 import_call(
                     mut b,
                     row_of("hirsel_core_try_unwrap"),
@@ -1428,7 +1473,7 @@ fn instruction(
                     [node, atomic],
                     [v],
                 )
-                let one = constant(mut b, mut out, 1)
+                let one = constant(mut b, mut out.raw, 1)
                 Some(hcompiler.ir.Binary(
                     op: hcompiler.ir.BitAnd,
                     ty: hcompiler.ir.U64,
@@ -1448,7 +1493,7 @@ fn instruction(
             let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[0]) else {
                 return Error("missing truncated carrier")
             }
-            let p = locate(mut b, mut out, address(refs[0]))
+            let p = locate(mut b, mut out.raw, address(refs[0]))
             return Ok(Some(Truncate(ft: ft, p: p, to: value(refs[1]), fail: named_fail(refs))))
         },
         56 | 57 | 58 | 59 => {
@@ -1456,11 +1501,11 @@ fn instruction(
             None
         },
         26 | 27 => {
-            region_scope(lb, t, value(refs[0]), mut b, mut out)?
+            region_scope(lb, t, value(refs[0]), mut b, mut out.raw)?
             None
         },
         28 => {
-            let held = load_word(mut b, mut out, value(refs[1]), 0)
+            let held = load_word(mut b, mut out.raw, value(refs[1]), 0)
             let words: List[
                 hcompiler.ir.ValueId,
             ] = [held, value(refs[2]), value(refs[3]), value(refs[4])]
@@ -1471,7 +1516,7 @@ fn instruction(
         49 => return Ok(Some(StackCheck(named_fail(refs)))),
         55 => {
             let words = carrier_words(index, raw, shapes, placements, lb, refs, mut b, mut out)?
-            let dst = locate(mut b, mut out, address(refs[0]))
+            let dst = locate(mut b, mut out.raw, address(refs[0]))
             for i in 0u64 .. list.len(words) {
                 let a = memory_at(mut b, dst, count(i * 8), 8)
                 list.push(mut b.insts, hcompiler.ir.Store(address: a, value: words[i]))
@@ -1496,7 +1541,7 @@ fn copy_bytes(
     placements: Placements,
     refs: List[Reference],
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: BodyOut,
 ) -> Result[(), String] {
     let tag = raw[refs[1].end]
     let n = if tag == 0 {
@@ -1504,7 +1549,7 @@ fn copy_bytes(
             whole,
             _,
         ) = place_layout(raw, shapes, placements, lb.addresses[int.widen(refs[0].id)].place_at)?
-        constant(mut b, mut out, whole)
+        constant(mut b, mut out.raw, whole)
     } else {
         let lane = lane_of(lb, refs[2])
         if lane != 5 && lane != 9 {
@@ -1518,8 +1563,8 @@ fn copy_bytes(
         if stride == 1 {
             value(refs[2])
         } else {
-            let k = constant(mut b, mut out, stride)
-            let n = fresh(mut out)
+            let k = constant(mut b, mut out.raw, stride)
+            let n = fresh(mut out.raw)
             list.push(
                 mut b.insts,
                 hcompiler.ir.Binary(
@@ -1534,8 +1579,8 @@ fn copy_bytes(
             n
         }
     }
-    let to = fresh(mut out)
-    let from = fresh(mut out)
+    let to = fresh(mut out.raw)
+    let from = fresh(mut out.raw)
     list.push(mut b.insts, hcompiler.ir.Locate(result: to, address: address(refs[0])))
     list.push(mut b.insts, hcompiler.ir.Locate(result: from, address: address(refs[1])))
     match recent_constant(b, n) {
@@ -1555,7 +1600,7 @@ fn terminator(
     term: admission.publication.Terminator,
     contained: bool,
     mut b: hcompiler.ir.Body,
-    mut out: Out,
+    mut out: BodyOut,
 ) -> Result[hcompiler.ir.Terminator, String] {
     let refs = view term.row.refs
     match term.opcode {
@@ -1591,7 +1636,7 @@ fn terminator(
 }
 
 // Block `id` complete: an admitted block in order, or one the translation added.
-fn finish(mut b: hcompiler.ir.Body, mut out: Out, id: u32, blk: hcompiler.ir.Block) {
+fn finish(mut b: hcompiler.ir.Body, mut out: RawOut, id: u32, blk: hcompiler.ir.Block) {
     let i: u64 = int.widen(id)
     if i < out.raw_blocks {
         list.push(mut b.blocks, blk)
@@ -1629,22 +1674,11 @@ fn body(
     }
     vectors_stay(lb)?
     let mut b = hcompiler.ir.empty()
-    let mut out = Out(
-        raw_blocks: list.len(lb.blocks),
-        propagate: None,
-        late: list.new(),
-        fresh: count(list.len(lb.values)),
-        slot_address: count(list.len(lb.addresses)),
-        rows: memory_rows(),
-        preludes: list.new(),
-        null_stop: None,
-        frames: map.new(),
-        drops: [],
-        requests: [],
-        drain: LocalCleanup(None),
-        packets: packets(raw, lb)?,
-        site: 0,
-        arith_sites: map.new(),
+    let mut out = body_out(
+        list.len(lb.blocks),
+        count(list.len(lb.values)),
+        count(list.len(lb.addresses)),
+        packets(raw, lb)?,
     )
     let lanes = places(raw, m, lb, placements, address_values(m, f, lb), mut b, mut out)?
     for e in lb.edges {
@@ -1658,7 +1692,7 @@ fn body(
         admission.publication.Diverges => view empty_returns,
     }
     let returns = list.len(sig_returns)
-    let taken = entry_values(raw, lb.blocks[0].params.refs, sig_returns, mut out)
+    let taken = entry_values(raw, lb.blocks[0].params.refs, sig_returns, mut out.raw)
     let homes = list.slice(taken, list.len(lb.blocks[0].params.refs), list.len(taken))
     let (keep, returned, words) = call_shape(list.len(taken), returns)
     let mut spill: Option[hcompiler.ir.ValueId] = None
@@ -1674,7 +1708,7 @@ fn body(
         let mut start = list.len(b.insts)
         if i == 0 {
             if words > 0 {
-                let p = fresh(mut out)
+                let p = fresh(mut out.raw)
                 spill = Some(p)
                 list.push(mut b.pool, p)
                 params.len += 1
@@ -1713,14 +1747,23 @@ fn body(
             }
             match split {
                 Zeroed(block: p, size: n, moved: moved, counted: counted, env: env) => {
-                    let fill = new_block(mut out)
-                    let join = split_on(mut b, mut out, id, params, start, hcompiler.ir.Ne, p, fill)
+                    let fill = new_block(mut out.raw)
+                    let join = split_on(
+                        mut b,
+                        mut out.raw,
+                        id,
+                        params,
+                        start,
+                        hcompiler.ir.Ne,
+                        p,
+                        fill,
+                    )
                     start = list.len(b.insts)
                     clear_new(mut b, mut out, p, n, moved)
                     if let Some(atomic) = counted {
                         let flag = constant(
                             mut b,
-                            mut out,
+                            mut out.raw,
                             if atomic {
                                 1
                             } else {
@@ -1737,7 +1780,12 @@ fn body(
                         )
                     }
                     if let Some(t) = env {
-                        let descriptor = drain_ref(mut b, mut out, Fixed(ty: t, env: true))
+                        let descriptor = drain_ref(
+                            mut b,
+                            mut out.raw,
+                            mut out.requests,
+                            Fixed(ty: t, env: true),
+                        )
                         store_word(mut b, p, 0, descriptor)
                     }
                     let done = edge_to(mut b, join)
@@ -1747,7 +1795,7 @@ fn body(
                         insts: insts_from(b, start),
                         term: hcompiler.ir.Jump(done),
                     )
-                    finish(mut b, mut out, fill, zeroing)
+                    finish(mut b, mut out.raw, fill, zeroing)
                     id = join
                     params = none
                     start = list.len(b.insts)
@@ -1765,11 +1813,12 @@ fn body(
                     let mut c = Cursor(id: id, params: params, start: start)
                     let mut open: List[u32] = []
                     let mut seen: List[u32] = []
-                    begin_cleanup(
+                    let mut clean = begin_cleanup(
                         reaches(raw, m.tables.shapes, ty, None, mut seen),
                         list.len(lb.slots),
+                        out.site,
+                        replace(mut out.raw, raw_out(0, 0)),
                         mut b,
-                        mut out,
                     )?
                     clean_counted(
                         raw,
@@ -1779,11 +1828,12 @@ fn body(
                         atomic,
                         node,
                         mut b,
-                        mut out,
+                        mut clean,
+                        mut out.requests,
                         mut c,
                         mut open,
                     )?
-                    finish_cleanup(mut b, mut out, mut c, None)
+                    out.raw = finish_cleanup(mut b, take clean, mut c, None)
                     id = c.id
                     params = c.params
                     start = c.start
@@ -1792,15 +1842,16 @@ fn body(
                     let mut c = Cursor(id: id, params: params, start: start)
                     let mut open: List[u32] = []
                     let mut seen: List[u32] = []
-                    begin_cleanup(
+                    let mut clean = begin_cleanup(
                         depends_on(raw, m.tables.shapes, ft, None, mut seen),
                         list.len(lb.slots),
+                        out.site,
+                        replace(mut out.raw, raw_out(0, 0)),
                         mut b,
-                        mut out,
                     )?
-                    let old = load_word(mut b, mut out, p, 8)
+                    let old = load_word(mut b, mut clean.raw, p, 8)
                     store_word(mut b, p, 8, to)
-                    let data = load_word(mut b, mut out, p, 0)
+                    let data = load_word(mut b, mut clean.raw, p, 0)
                     if raw[ft] != 3 && raw[ft] != 13 {
                         return Error("column truncation")
                     }
@@ -1819,27 +1870,28 @@ fn body(
                         to,
                         old,
                         mut b,
-                        mut out,
+                        mut clean,
+                        mut out.requests,
                         mut c,
                         mut open,
                     )?
-                    finish_cleanup(mut b, mut out, mut c, fail)
+                    out.raw = finish_cleanup(mut b, take clean, mut c, fail)
                     id = c.id
                     params = c.params
                     start = c.start
                 },
                 WorkStep(row: row, units: units, shift: shift, fail: fail) => {
                     let c = Cursor(id: id, params: params, start: start)
-                    id = work_step(mut b, mut out, c, row, units, shift, fail)
+                    id = work_step(mut b, mut out.raw, c, row, units, shift, fail)
                     start = list.len(b.insts)
                     params = empty_range()
                 },
                 DropBuffer(cap: cap, callee: callee, args: args) => {
-                    let release = new_block(mut out)
-                    let join = branch_on(mut b, mut out, id, params, start, cap, release)
+                    let release = new_block(mut out.raw)
+                    let join = branch_on(mut b, mut out.raw, id, params, start, cap, release)
                     let side = begin(b, release)
-                    push_call(mut b, mut out, callee, args, empty_range(), NeverFails)
-                    jump(mut b, mut out, side, join)
+                    emit_call(mut b, callee, args, empty_range(), None)
+                    jump(mut b, mut out.raw, side, join)
                     id = join
                     params = empty_range()
                     start = list.len(b.insts)
@@ -1860,10 +1912,10 @@ fn body(
                     )
                 },
                 ReplaceFrame(flag: flag, slot: slot, charge: charge) => {
-                    let update = new_block(mut out)
-                    let join = branch_on(mut b, mut out, id, params, start, flag, update)
+                    let update = new_block(mut out.raw)
+                    let join = branch_on(mut b, mut out.raw, id, params, start, flag, update)
                     start = list.len(b.insts)
-                    refund(mut b, mut out, slot)
+                    refund(mut b, mut out.raw, slot)
                     store_word(mut b, slot, 0, charge)
                     let done = edge_to(mut b, join)
                     params = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
@@ -1872,7 +1924,7 @@ fn body(
                         insts: insts_from(b, start),
                         term: hcompiler.ir.Jump(done),
                     )
-                    finish(mut b, mut out, update, block)
+                    finish(mut b, mut out.raw, update, block)
                     id = join
                     start = list.len(b.insts)
                 },
@@ -1884,7 +1936,7 @@ fn body(
                                 let stop = null_stop(mut out)
                                 id = split_on(
                                     mut b,
-                                    mut out,
+                                    mut out.raw,
                                     id,
                                     params,
                                     start,
@@ -1896,10 +1948,10 @@ fn body(
                                 start = list.len(b.insts)
                             },
                             Failed(status) => {
-                                let raise = new_block(mut out)
+                                let raise = new_block(mut out.raw)
                                 id = split_on(
                                     mut b,
-                                    mut out,
+                                    mut out.raw,
                                     id,
                                     params,
                                     start,
@@ -1917,11 +1969,11 @@ fn body(
                                         cleanup: fail,
                                     ),
                                 )
-                                finish(mut b, mut out, raise, failed)
+                                finish(mut b, mut out.raw, raise, failed)
                             },
                             Bounded(index: v, ty: ty, n: len) => {
-                                let limit = constant(mut b, mut out, len)
-                                let outside = fresh(mut out)
+                                let limit = constant(mut b, mut out.raw, len)
+                                let outside = fresh(mut out.raw)
                                 list.push(
                                     mut b.insts,
                                     hcompiler.ir.Compare(
@@ -1932,8 +1984,16 @@ fn body(
                                         right: limit,
                                     ),
                                 )
-                                let raise = new_block(mut out)
-                                id = branch_on(mut b, mut out, id, params, start, outside, raise)
+                                let raise = new_block(mut out.raw)
+                                id = branch_on(
+                                    mut b,
+                                    mut out.raw,
+                                    id,
+                                    params,
+                                    start,
+                                    outside,
+                                    raise,
+                                )
                                 let none = hcompiler.ir.Range(
                                     start: count(list.len(b.pool)),
                                     len: 0,
@@ -1954,7 +2014,7 @@ fn body(
                                         cleanup: fail,
                                     ),
                                 )
-                                finish(mut b, mut out, raise, bounds)
+                                finish(mut b, mut out.raw, raise, bounds)
                                 params = none
                                 start = list.len(b.insts)
                             },
@@ -1982,7 +2042,7 @@ fn body(
         }
         let insts = insts_from(b, start)
         let last = hcompiler.ir.Block(params: params, insts: insts, term: term)
-        finish(mut b, mut out, id, last)
+        finish(mut b, mut out.raw, id, last)
     }
     out.site = 0
     if let Some(stop) = out.null_stop {
@@ -1994,25 +2054,20 @@ fn body(
             insts: insts_from(b, start),
             term: hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None),
         )
-        finish(mut b, mut out, stop, blk)
+        finish(mut b, mut out.raw, stop, blk)
     }
     if contained {
         record_arithmetic(mut b, mut out)
     }
-    for x in out.late {
-        let Some(blk) = x else {
-            fail("an added block was never completed")
-        }
-        list.push(mut b.blocks, blk)
-    }
-    number_wholes(mut b, out.fresh, out.packets.made)
+    finish_blocks(mut b, out.raw)?
+    number_wholes(mut b, out.raw.fresh, out.packets.made)
     let mut recipes: List[Recipe] = []
     while list.len(recipes) < list.len(out.requests) {
         let request = out.requests[list.len(recipes)]
         let recipe = resume(raw, m.tables.shapes, placements, request, mut out.requests)?
         list.push(mut recipes, take recipe)
     }
-    let Out(drops: drops, ..) = take out
+    let BodyOut(drops: drops, ..) = take out
     Ok(Unit(graph: take b, drops: take drops, recipes: take recipes))
 }
 
