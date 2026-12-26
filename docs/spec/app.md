@@ -591,6 +591,34 @@ call intent. The original selection and arguments recover the same request
 after a lost issue reply. Changing either after issuance conflicts.
 Removing and later approving the selection again does not revive that request.
 
+### Calls from a serving Place
+
+The host opens the caller's session with `AppHostedSessionAsk` and approves the
+selection with a consent edit. The standalone CLI currently reports
+`unavailable` for `call --instance` without operator context and host socket services.
+
+The caller needs an existing `places.Places` parameter bound by the App. Consent
+does not create that grant. Narrow it to [`Hosted`](capabilities.md#cap-7-attenuation)
+before passing it to the client. The host checks the sending Place, birth, serving
+generation and live session on every call. No operator credentials enter the Place.
+
+```hirsel
+let p = places.restrict(repos, [places.Hosted])
+let exchange = scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+    places.hosted_exchange(p, frame)
+}
+let seen = platform.hosted.observe(exchange)?
+let selected = view seen.offers[0]
+let schema = platform.hosted.schema(selected, exchange)?
+let issued = platform.hosted.issue(operation, selected, args, exchange)?
+let answer = platform.hosted.dispatch(issued, exchange)?
+```
+
+This example assumes one approved offer. Choose an offer from the returned list,
+encode the arguments using its schema and save the selection, arguments and a
+16-byte operation ID before issuance. Repeat an uncertain issuance with that record.
+Dispatch performs one exchange and never retries automatically.
+
 ### Publication input
 
 `hirsel inspect ARCHIVE.hpkg --member KEY --offline --json` selects a

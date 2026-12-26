@@ -540,6 +540,14 @@ capacity, never a widening.
 `ensure_only` keeps `Ensure` and `List`. An excluded call answers `Error(Denied)` before any
 frame is sent. `Refer` allows `places.ref`, `Link` allows `places.wire`, and `List` also
 allows `inspect`.
+
+`Hosted` allows [hosted App calls](app.md#calls-from-a-serving-place) on the serving Place's own
+channel. Use `places.restrict(p, [places.Hosted])` to pass only that operation. A nonempty
+key prefix or a missing `Hosted` bit returns the denial frame `Some(b"\x04")` locally.
+`hosted_exchange` accepts only opcode 21 followed by one nonempty field with its exact
+little-endian u64 length. It returns the status byte followed by the answer body,
+or `None` for invalid framing or a lost answer.
+
 `within` keeps only application keys that start with `prefix`. This applies to both the
 new and parent keys of `ensure_from`; it also applies to `inspect`, `resolve_cut`, `ensure`, `remove`, `upgrade`
 and the children returned by `list`. Narrowing twice keeps both prefixes and never
@@ -561,7 +569,8 @@ unanswered calls. Revoking a `Ref` closes it and every `Ref` made from it, and l
 one it came from open ([Place references](launch.md#place-references)).
 
 ```hirsel signatures core/places
-pub type Operation: key + send = Ensure | List | Remove | Publish | Upgrade | Fork | Expose | Grant | End | Status | Control | Link | Refer
+pub type Operation: key + send = Ensure | List | Remove | Publish | Upgrade | Fork | Expose | Grant | End | Status | Control | Link | Refer | Hosted
+pub fn hosted_exchange(p: Places, request: Bytes) -> Option[Bytes] waits
 pub fn restrict(p: Places, operations: List[Operation]) -> Places
 pub fn ensure_only(p: Places) -> Places
 pub fn within(p: Places, prefix: Bytes) -> Places

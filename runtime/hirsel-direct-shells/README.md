@@ -1053,7 +1053,7 @@ every frame.
 #### Places management
 
 Mode 2 takes a Places handle, a borrowed request View and an empty reply
-Buffer. A request is a u8 opcode, the u64 namespace generation bound to the
+Buffer. A namespace request is a u8 opcode, the u64 namespace generation bound to the
 handle and the fields below. Any other generation returns tag 4 unsent. A field is a u64 length and its bytes. The runtime appends the
 trailer: u64 parameter index, u64 prefix count, each prefix as a field, then
 nine zero bytes.
@@ -1072,6 +1072,7 @@ nine zero bytes.
 | 18 | end | 256 | body |
 | 19 | status | 512 | body |
 | 20 | control | 1024 | body |
+| 21 | hosted App exchange | 8192 | body only, without generation or trailer |
 
 Right 2048 opens links and 4096 makes a Ref. Keys, seeds and bodies are
 length-prefixed. Births and operations are not. Bodies need a handle with

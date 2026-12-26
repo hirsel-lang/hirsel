@@ -130,7 +130,7 @@ static uint8_t unbound(Word ctx, Word cfg, Word out) {
 // is lost: 24 or 25 for a change that may have happened, 5 for a read.
 static const struct { unsigned char op, lost; } losses[] = {
     {1,24}, {2,24}, {3,5}, {5,25}, {6,25}, {7,25}, {8,25}, {14,24}, {15,5},
-    {16,24}, {17,24}, {18,24}, {19,24}, {20,24}
+    {16,24}, {17,24}, {18,24}, {19,24}, {20,24}, {21,24}
 };
 
 static void management(Word ctx, Places *root, Places *a, Places *empty) {
@@ -182,7 +182,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
             if (rows[i].op == 6) n += field(req + n, "", 0);
             if (rows[i].op == 1) n += template(req + n, i);
         }
-        assert(manage(ctx, restricted(ctx, root, 8191 & ~rows[i].right), req, n, &output) == 4);
+        assert(manage(ctx, restricted(ctx, root, 16383 & ~rows[i].right), req, n, &output) == 4);
         assert(manage(ctx, restricted(ctx, root, rows[i].right), req, n - 1, &output) == 4);
         silent();
         answer("\004", 1);
@@ -195,6 +195,25 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
             silent();
         }
     }
+
+    unsigned char hosted[] = {21, 1, 0, 0, 0, 0, 0, 0, 0, 42};
+    Places *only = restricted(ctx, root, 8192);
+    for (Word n = 0; n < sizeof hosted; ++n)
+        assert(manage(ctx, only, hosted, n, &output) == 4);
+    for (Word n = 0; n < 3; ++n) {
+        word(hosted + 1, n == 2 ? UINT64_MAX : n * 2);
+        assert(manage(ctx, only, hosted, sizeof hosted, &output) == 4);
+    }
+    word(hosted + 1, 1);
+    assert(manage(ctx, a, hosted, sizeof hosted, &output) == 4);
+    assert(manage(ctx, restricted(ctx, root, 8191), hosted, sizeof hosted, &output) == 4);
+    assert(manage(ctx, only, stage, sizeof stage, &output) == 4);
+    silent();
+    answer("\000ok", 3);
+    assert(!manage(ctx, only, hosted, sizeof hosted, &output));
+    assert(output.len == 2 && !memcmp(response, "ok", 2));
+    request(frame, sizeof hosted);
+    assert(!memcmp(frame, hosted, sizeof hosted));
 
     // Offsets are from the template: its flag, its length and its hash.
     unsigned char bad[88] = {1, 7};
@@ -236,6 +255,7 @@ static Word question(unsigned char *q, unsigned char op) {
     static const char place[] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     Word n = 9;
     q[0] = op;
+    if (op == 21) return 1 + field(q + 1, "x", 1);
     q[1] = 7;
     if (op == 3) return n + 9;
     n += field(q + n, "k", 1);
@@ -283,7 +303,7 @@ static uint8_t lost(Word ctx, Word cfg, Word out) {
     }
     assert(output.len == (loss.point == ANSWERED ? replied - 1 : 0));
     if (loss.point != UNSENT) {
-        request(frame, n + 25);
+        request(frame, op == 21 ? n : n + 25);
         assert(!memcmp(frame, ask, n));
     }
     if (loss.point < ANSWERED) assert(manage(ctx, root, ask, n, &output) == 5);
@@ -357,7 +377,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(!getenv("HIRSEL_PLACES"));
     Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
     Places *second = (Places *)hirsel_core_entry_grant(cfg, 17, 1);
-    assert(root && root->param == 0 && root->provider == (Word)channel[0] && root->operations == 8191);
+    assert(root && root->param == 0 && root->provider == (Word)channel[0] && root->operations == 16383);
     assert(second && second != root && second->param == 1);
 
     unsigned char raw[] = {'a', 0, 'b'};
@@ -371,11 +391,11 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(deep->strongest == deep && deep->operations == root->operations);
     Places *disjoint = within(ctx, empty, "a\0d", 3);
     assert(!disjoint->operations && !within(ctx, disjoint, "a\0b", 3)->operations);
-    assert(within(ctx, root, "z", 1)->operations == 8191 && a->operations == 8191);
+    assert(within(ctx, root, "z", 1)->operations == 16383 && a->operations == 16383);
 
     Places *reader = restricted(ctx, a, 2);
-    assert(reader->operations == 2 && reader->strongest == a && !restricted(ctx, reader, 8189)->operations);
-    assert(hirsel_core_host_io(ctx, 231, (Word)a, 8192, 1, 7).error == 1);
+    assert(reader->operations == 2 && reader->strongest == a && !restricted(ctx, reader, 16381)->operations);
+    assert(hirsel_core_host_io(ctx, 231, (Word)a, 16384, 1, 7).error == 1);
 
     Bytes b = {"a", 1, 1};
     Word other = hirsel_core_host_io(ctx, 230, 0, 0, 0, 7).value;
@@ -389,7 +409,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Outcome full = hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 0, 7);
     assert(!full.status && full.error == 2 && full.value == 41 && full.written == 32);
     hirsel_core_limit_exit(ctx);
-    assert(within(ctx, a, NULL, 0)->operations == 8191);
+    assert(within(ctx, a, NULL, 0)->operations == 16383);
     generations(ctx, root, empty);
     management(ctx, root, a, empty);
     return 0;
