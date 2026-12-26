@@ -214,15 +214,6 @@ type Cycle {
     dirty: bool,
 }
 
-type ResidentWorkspace {
-    state: driver_call.ResidentCompiler,
-    current: Option[Cycle],
-}
-
-fn workspace() -> ResidentWorkspace {
-    ResidentWorkspace(state: driver_call.resident_compiler(), current: None)
-}
-
 type Parent {
     dir: Dir,
     manifest: Snapshot,
@@ -553,13 +544,14 @@ fn next_cycle(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     inner: parse.Request,
-    mut session: ResidentWorkspace,
+    mut state: driver_call.ResidentCompiler,
+    mut current: Option[Cycle],
     enabled: bool,
     now: u64,
     commit: bool,
 ) -> (Cycle, Result[String, render.Output]) waits {
     let mut before: Option[Cycle] = None
-    if let Some(take previous) = replace(mut session.current, None) {
+    if let Some(take previous) = replace(mut current, None) {
         let mut kept = take previous
         if enabled && replay(d, driver.requested_package(commands, inner), mut kept, now) {
             return (take kept, Ok(""))
@@ -590,12 +582,12 @@ fn next_cycle(
         cycle.replan = false
     }
     if let Some(previous) = view before && !same_selection(previous, cycle) {
-        driver_call.invalidate(mut session.state)
+        driver_call.invalidate(mut state)
     }
     (take cycle, take committed)
 }
 
-fn simple(commands: List[table.Command], request: parse.Request) -> bool {
+pub fn simple(commands: List[table.Command], request: parse.Request) -> bool {
     if !list.contains(["check", "test", "build"], commands[request.command].name)
         || !list.is_empty(request.app_programs)
         || !list.is_empty(request.arguments)
@@ -609,6 +601,9 @@ fn simple(commands: List[table.Command], request: parse.Request) -> bool {
             ["--offline", "--frozen", "--locked", "--package-store", "--json", "--report-phases"],
             flag,
         ) {
+            continue
+        }
+        if command.name == "check" && flag == "--watch" {
             continue
         }
         if command.name == "test"
@@ -759,22 +754,23 @@ fn compile_item(
         ),
         None => return None,
     }
-    let key = if let Check(_, _, report) = view goal && !observe {
-        prepared_run.check_key(
-            named,
-            item.planned.capture,
-            driver_call.check_request_key(
-                store,
-                item.planned.standard,
-                name,
-                report.request,
-                report.entry,
-                report.root_limit,
-                [],
-            ),
+    let request_key = if let Check(_, _, report) = view goal {
+        driver_call.check_request_key(
+            store,
+            item.planned.standard,
+            name,
+            report.request,
+            report.entry,
+            report.root_limit,
+            [],
         )
     } else {
         None
+    }
+    let key = if observe {
+        None
+    } else {
+        prepared_run.check_key(named, item.planned.capture, request_key)
     }
     if let Some(key) = view key && !refreshed {
         if let Some((status, take out, take err)) = prepared_run.check_answer(named, key) {
@@ -802,6 +798,13 @@ fn compile_item(
         mut item.planned.hashes,
         item.planned.standard,
         driver_call.with_observe(take target, observe),
+        request.native,
+        if observe {
+            take request_key
+        } else {
+            None
+        },
+        refreshed,
     )
     prepared_run.end_compile("write")
     if let Build(_, _, opts) = view goal {
@@ -836,73 +839,7 @@ fn compile_item(
     let Check(_, _, check_report) = view goal else {
         return None
     }
-    let report = check_report.report
-    let mut answer = result
-        .ok(driver_call.reported(check_report.cwd, report, None, None, take answer))?
-    let mut extra = ""
-    if let driver_call.Accepted(counts, _) = view answer && observe {
-        extra = if json {
-            let (_, phases, work) = driver_call.report_json(counts, report)
-            "\(phases)\(work)"
-        } else {
-            driver_call.report_text(counts, report)
-        }
-    }
-    let notes = if let driver_call.Accepted(mut counts, _) = answer {
-        replace(mut counts.notes, "")
-    } else {
-        ""
-    }
-    let reusable = match view answer {
-        driver_call.Accepted(..) | driver_call.Refused(..) => true,
-        _ => false,
-    }
-    let mut shown = driver.check_output(named, take answer, json)
-    if !string.is_empty(extra) {
-        if json {
-            shown.out = reported_check(shown.out, extra)?
-        } else {
-            string.push(mut shown.out, extra)
-        }
-    }
-    if let Some(key) = view key && reusable {
-        prepared_run.check_record(named, key, shown.status, shown.out, shown.err)
-    }
-    shown.err = "\(notes)\(shown.err)"
-    Some(driver.Shown(take shown))
-}
-
-// Keep the driver's envelope and diagnostic rendering. Only the successful
-// check's result object receives the measured fields.
-fn reported_check(text: String, fields: String) -> Option[String] {
-    let mut end = 0u64
-    let _ = result
-        .ok(std.json.decode(
-        text,
-        scoped fn(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
-            std.json.visit_object(
-                s,
-                mut c,
-                scoped fn(
-                    key: String,
-                    s: String,
-                    mut c: std.json.Cursor,
-                ) -> Result[std.json.VisitControl, std.json.Error] {
-                    if key == "result" && std.json.peek(s, c)? == std.json.JsonObject {
-                        let span = std.json.read_raw_span(s, mut c)?
-                        end = span.end - 1
-                        return Ok(Stop)
-                    }
-                    std.json.skip_value(s, mut c)?
-                    Ok(Continue)
-                },
-            )
-        },
-    ))?
-    if end == 0 {
-        return None
-    }
-    Some("\(string.slice(text, 0, end))\(fields)\(string.slice(text, end, string.byte_len(text)))")
+    Some(driver.Shown(driver.captured_check(named, take answer, json, check_report, key)))
 }
 
 fn local_tests(
@@ -1056,7 +993,8 @@ pub fn serve(
     }
     let mut replanned = false
     let resident = enabled(launcher) && simple(commands, inner)
-    let mut session = workspace()
+    let mut state = driver_call.resident_compiler()
+    let mut current: Option[Cycle] = None
     let mut parents = if resident {
         enclosing(operand)
     } else {
@@ -1065,7 +1003,7 @@ pub fn serve(
     let base = generation_platform.directory_scope(d)
     loop {
         let mut keep = clone(base)
-        keep_cycle(mut keep, session.current)
+        keep_cycle(mut keep, current)
         generation_platform.release_directories(take keep, d)
         if prepared_run.watch_stopped() {
             return Error(Exit(status: 130))
@@ -1078,7 +1016,8 @@ pub fn serve(
             launcher,
             commands,
             inner,
-            mut session,
+            mut state,
+            mut current,
             resident,
             host.wall_ms(clock),
             true,
@@ -1099,7 +1038,7 @@ pub fn serve(
                     launcher,
                     commands,
                     inner,
-                    mut session.state,
+                    mut state,
                     mut cycle,
                     !string.is_empty(note),
                     mut fixtures,
@@ -1111,7 +1050,7 @@ pub fn serve(
             return Error(Exit(status: 130))
         }
         if changed(d, mut cycle, host.wall_ms(clock)) {
-            session.current = Some(take cycle)
+            current = Some(take cycle)
             continue
         }
         let output = match take action {
@@ -1131,11 +1070,11 @@ pub fn serve(
                     return Error(Exit(status: 130))
                 }
                 let Some(take output) = take result else {
-                    session.current = Some(take cycle)
+                    current = Some(take cycle)
                     continue
                 }
                 if changed(d, mut cycle, host.wall_ms(clock)) {
-                    session.current = Some(take cycle)
+                    current = Some(take cycle)
                     continue
                 }
                 take output
@@ -1169,7 +1108,7 @@ pub fn serve(
                 break
             }
         }
-        session.current = Some(take cycle)
+        current = Some(take cycle)
     }
 }
 
@@ -1305,19 +1244,10 @@ fn peer_plan(
     if kind != ask.kind {
         return None
     }
-    if kind >= 2 {
-        request
-            .native = Some(
-            result
-                .ok(driver_call.resolve_build(
-                d,
-                t,
-                commands,
-                request,
-                prepared_run.host_triple(),
-            ))?,
-        )
-    }
+    request
+        .native = Some(
+        result.ok(driver_call.resolve_build(d, t, commands, request, prepared_run.host_triple()))?,
+    )
     if kind >= 3 {
         let dir = result.ok(driver.open_operand(d, ask.path))?
         let Error(NotFound) = host.stat(dir, "app.hirsel") else {
@@ -1385,15 +1315,21 @@ type PeerAnswer = Display(u8, String, String) | Tests(Bytes)
 type Service {
     operand: String,
     parents: List[Parent],
-    sessions: List[ResidentWorkspace],
+    state: driver_call.ResidentCompiler,
+    cycles: List[Option[Cycle]],
     settings: List[String],
 }
 
 fn service(path: String) -> Service waits {
     Service(
         operand: clone(path),
-        parents: enclosing(path),
-        sessions: [workspace(), workspace(), workspace()],
+        parents: if path == "" {
+            []
+        } else {
+            enclosing(path)
+        },
+        state: driver_call.resident_compiler(),
+        cycles: [None, None, None],
         settings: ["", "", ""],
     )
 }
@@ -1422,14 +1358,24 @@ fn peer_answer(
     if peer.operand != path || moved_workspace(mut peer.parents, now) {
         peer = service(path)
     }
-    if peer.settings[slot] != ask.settings || option.is_none(view peer.sessions[slot].current) {
-        peer.sessions[slot] = workspace()
+    if peer.settings[slot] != ask.settings {
+        peer.cycles[slot] = None
         peer.settings[slot] = clone(ask.settings)
     }
     let (
         take mut cycle,
         _,
-    ) = next_cycle(d, launcher, commands, request, mut peer.sessions[slot], true, now, false)
+    ) = next_cycle(
+        d,
+        launcher,
+        commands,
+        request,
+        mut peer.state,
+        mut peer.cycles[slot],
+        true,
+        now,
+        false,
+    )
     if cycle.replan {
         return None
     }
@@ -1442,7 +1388,7 @@ fn peer_answer(
             launcher,
             commands,
             request,
-            mut peer.sessions[slot].state,
+            mut peer.state,
             mut cycle,
             ask.refreshed,
         )
@@ -1513,12 +1459,12 @@ fn peer_answer(
                 take counts
             }
             let shown = driver.build_saved(output, image, take notes, json, report, take measured)
-            driver_call.retain_image(mut peer.sessions[slot].state, take image)
+            driver_call.retain_image(mut peer.state, take image)
             Display(shown.status, clone(shown.out), clone(shown.err))
         },
         _ => return None,
     }
-    peer.sessions[slot].current = Some(take cycle)
+    peer.cycles[slot] = Some(take cycle)
     Some(take answer)
 }
 
@@ -1625,19 +1571,17 @@ pub fn daemon(
             return
         }
         let base = generation_platform.directory_scope(d)
-        let mut peer = Service(operand: "", parents: [], sessions: [], settings: [])
+        let mut peer = service("")
         while let Some(pid) = generation_platform.resident_accept(idle) {
             let delivered = respond(d, t, clock, named, commands, key, pid, input, err, mut peer)
             generation_platform.resident_disconnect()
-            for i in 0u64 .. list.len(peer.sessions) {
-                driver_call.flush_resident(mut peer.sessions[i].state, delivered)
-            }
+            driver_call.flush_resident(mut peer.state, delivered)
             let mut keep = clone(base)
             for parent in peer.parents {
                 generation_platform.keep_directory(mut keep, parent.dir)
             }
-            for session in view peer.sessions {
-                keep_cycle(mut keep, session.current)
+            for cycle in view peer.cycles {
+                keep_cycle(mut keep, cycle)
             }
             generation_platform.release_directories(take keep, d)
         }

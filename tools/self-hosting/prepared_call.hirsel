@@ -144,6 +144,10 @@ pub fn resolve_build(
     host: String,
 ) -> Result[compiler_flags_core.NativePlan, String] waits {
     let mut plan = compiler_flags_core.require_native(commands, request, host)?
+    if commands[request.command].name == "check"
+        && !parse.has_option(commands, request, "--show-settings") {
+        return Ok(take plan)
+    }
     plan.tools = prepared_run.native_tools()
     if plan.runtime == "recording" {
         let pin = prepared_run.recording_pin()?
@@ -654,9 +658,8 @@ pub opaque type ResidentCompiler {
     shell: Option[ShellInput],
     live: Option[ShellInput],
     member: Option[ResidentMember],
-    parses: check.SourceReads,
-    program: check.Checkpoint,
-    tests: check.Checkpoint,
+    program: ResidentClosure,
+    tests: ResidentClosure,
     build: Option[ResidentBuild],
     pending: Option[PendingSave],
     retired: List[(SourceRequest, check.Checked, native.Session)],
@@ -664,9 +667,18 @@ pub opaque type ResidentCompiler {
     edits: u64,
 }
 
+// Parsed unit positions and proof rows belong to a source closure, not to a CLI command.
+type ResidentClosure {
+    parses: check.SourceReads,
+    checkpoint: check.Checkpoint,
+}
+
+fn empty_closure() -> ResidentClosure {
+    ResidentClosure(parses: check.source_reads(false), checkpoint: check.no_checkpoint())
+}
+
 type ResidentBuild {
     identity: Bytes,
-    checkpoint: check.Checkpoint,
     lowering: native.Lowering,
     members: native.Members,
     artifact: Option[prepared_run.ArtifactInfo],
@@ -707,9 +719,8 @@ pub fn resident_compiler() -> ResidentCompiler {
         shell: None,
         live: None,
         member: None,
-        parses: check.source_reads(false),
-        program: check.no_checkpoint(),
-        tests: check.no_checkpoint(),
+        program: empty_closure(),
+        tests: empty_closure(),
         build: None,
         pending: None,
         retired: [],
@@ -720,9 +731,8 @@ pub fn resident_compiler() -> ResidentCompiler {
 
 pub fn invalidate(mut hot: ResidentCompiler) {
     hot.member = None
-    hot.parses = check.source_reads(false)
-    hot.program = check.no_checkpoint()
-    hot.tests = check.no_checkpoint()
+    hot.program = empty_closure()
+    hot.tests = empty_closure()
     hot.build = None
     hot.retired = []
     hot.edits = 0
@@ -986,6 +996,9 @@ pub fn resident_request(
     mut hashes: check.SourceHashes,
     standard: bool,
     take target: PackageTarget,
+    plan: Option[compiler_flags_core.NativePlan],
+    take request_key: Option[Bytes],
+    refreshed: bool,
 ) -> PackageOutcome waits {
     rotate(mut hot)
     let mut library = if standard {
@@ -993,7 +1006,7 @@ pub fn resident_request(
     } else {
         given_library([])
     }
-    let mut reads = check.resident_reads(mut hot.parses)
+    let mut reads = check.resident_reads(mut hot.program.parses)
     check.captured_hashes(mut reads, replace(mut hashes, map.new()))
     let mut state = Some(replace(mut hot, resident_compiler()))
     let answer = compile_workspace(
@@ -1004,8 +1017,9 @@ pub fn resident_request(
         capture,
         mut library,
         take target,
-        None,
-        false,
+        plan,
+        take request_key,
+        refreshed,
         mut state,
         mut reads,
     )
@@ -1014,7 +1028,7 @@ pub fn resident_request(
         hot.standard = Some(replace(mut library.data, []))
     }
     hashes = check.take_captured_hashes(mut reads)
-    hot.parses = take reads
+    hot.program.parses = take reads
     take answer
 }
 
@@ -1099,6 +1113,7 @@ pub fn compile_request(
         capture,
         mut library,
         take target,
+        None,
         take request_key,
         refreshed,
         mut state,
@@ -1114,6 +1129,7 @@ fn compile_workspace(
     capture: Bytes,
     mut library: Library,
     take target: PackageTarget,
+    plan: Option[compiler_flags_core.NativePlan],
     take request_key: Option[Bytes],
     refreshed: bool,
     mut hot: Option[ResidentCompiler],
@@ -1254,6 +1270,7 @@ fn compile_workspace(
                 [],
                 None,
                 ParentCheck,
+                plan,
                 mut hot,
                 mut shared,
                 mut reads,
@@ -1341,6 +1358,11 @@ fn compile_workspace(
         Some(image) => image.plan.write_cache,
         None => true,
     }
+    if let Some(mut state) = hot && tests {
+        let mut extended = check.resident_reads(mut state.tests.parses)
+        check.captured_hashes(mut extended, check.take_captured_hashes(mut reads))
+        state.program.parses = replace(mut reads, take extended)
+    }
     let outcome = compile_input(
         tools,
         dirs,
@@ -1365,6 +1387,7 @@ fn compile_workspace(
         } else {
             StandaloneCheck
         },
+        plan,
         mut hot,
         mut shared,
         mut reads,
@@ -1373,6 +1396,11 @@ fn compile_workspace(
         census,
         observe,
     )
+    if let Some(mut state) = hot && tests {
+        let mut program = replace(mut state.program.parses, check.source_reads(false))
+        check.captured_hashes(mut program, check.take_captured_hashes(mut reads))
+        state.tests.parses = replace(mut reads, take program)
+    }
     if checking {
         let checked = compute_checked(take outcome, capture, member, library.data)
         let accepted = accepted_check(check_key, checked, shared)
@@ -1412,6 +1440,7 @@ fn compile_input(
     take grants: List[native.Grant],
     take exec: Option[native.Grant],
     part: CheckPart,
+    plan: Option[compiler_flags_core.NativePlan],
     mut hot: Option[ResidentCompiler],
     mut shared: SharedProofs,
     mut next_reads: check.SourceReads,
@@ -1525,12 +1554,6 @@ fn compile_input(
         }
     } else {
         None
-    }
-    if let (
-        Some(store),
-        Some(identity),
-    ) = (view storage, view proofs) && checking && !shared.loaded {
-        history = prepared_run.revisions(store, identity, OTHER_CHECKS, mut sections)
     }
     let record = resident && checking
         || option.is_some(view proofs)
@@ -1839,8 +1862,9 @@ fn compile_input(
             return Refused(unit_counts(input.units, root_hex), [refusal_diag(m, capture, r)])
         }
     }
-    // The module has its own copy.
-    input.text = list.new()
+    if !checking || !resident {
+        input.text = []
+    }
     m.visits = visits
     let parsed_at = prepared_run.enter_phase("check", mut sections)
     let mut counts = module_counts(m, input.units, root_hex)
@@ -1892,25 +1916,36 @@ fn compile_input(
         && charge_report == None
         && m.visits == None {
         build = resumed_inputs(plan, input)
+    } else if let Some(front) = view plan && checking {
+        build = resumed_inputs(front, input)
     }
     let mut last = check.no_checkpoint()
     let mut prior: Option[ResidentBuild] = None
     if let Some(mut held) = hot && list.is_empty(m.faults) {
-        if checking {
-            last = if part == ParentCheck {
-                replace(mut held.program, check.no_checkpoint())
-            } else {
-                replace(mut held.tests, check.no_checkpoint())
-            }
-        } else if let Some((_, identity)) = view revision {
+        last = if tests {
+            replace(mut held.tests.checkpoint, check.no_checkpoint())
+        } else {
+            replace(mut held.program.checkpoint, check.no_checkpoint())
+        }
+        if let Some((_, identity)) = view revision {
             if let Some(take saved) = replace(mut held.build, None) && saved.identity == identity {
-                let mut saved = take saved
-                last = replace(mut saved.checkpoint, check.no_checkpoint())
                 prior = Some(take saved)
             }
         }
     }
-    let resume = option.is_some(view prior) || resident && checking
+    let retained = !list.is_empty(last.proofs)
+    if let (
+        Some(store),
+        Some(identity),
+    ) = (view storage, view proofs) && checking && !retained && !shared.loaded {
+        history = prepared_run.revisions(store, identity, OTHER_CHECKS, mut stats.sections)
+    }
+    // The store loads body pages for the requested outline. A production read cannot
+    // supply the pages for a saved test closure.
+    if let Some(held) = view hot && tests && !retained && list.is_empty(history) {
+        last = clone(held.program.checkpoint)
+    }
+    let resume = option.is_some(view prior) || checking && !list.is_empty(last.proofs)
     let mut held_check = prepared_run.no_held_check()
     if let (
         Some(store),
@@ -1918,7 +1953,11 @@ fn compile_input(
     ) = (
         view storage,
         view proofs,
-    ) && !resume && release && build != None && list.is_empty(m.faults) {
+    ) && !resume
+        && list.is_empty(last.proofs)
+        && release
+        && build != None
+        && list.is_empty(m.faults) {
         if let Some(
             take cp,
         ) = prepared_run.last_build_check(store, identity, mut held_check, mut stats) {
@@ -2004,7 +2043,10 @@ fn compile_input(
         checkpoint = lend_proofs(mut shared, part)
     }
     let guard = next.guard
-    let deferred = if let Some(store) = view storage && !resume && release && !checking {
+    let incremental = next.build != None && (checking || release && next.build == checkpoint.build)
+    let deferred = if checking && incremental {
+        list.filled(list.len(checkpoint.proofs), true)
+    } else if let Some(store) = view storage && !resume && release && !checking {
         prepared_run.deferred_index(store, history, chosen_rev, guard)
     } else {
         native.deferred_bodies(lowering)
@@ -2038,12 +2080,11 @@ fn compile_input(
             Ok((take checked, _)) => Ok(take checked),
             Error(take refusals) => Error(take refusals),
         }
-    } else if release
-        && record
-        && !checking
-        && next.build != None
-        && next.build == checkpoint.build {
-        check.check_build(
+    } else if incremental {
+        if checking && !observe {
+            stats = compile_stats.check_stats(true)
+        }
+        let walk = check.check_build(
             mut checkpoint,
             mut made,
             take next,
@@ -2053,6 +2094,31 @@ fn compile_input(
             mut counts.rechecked,
             mut stats,
         )
+        if checking && result.is_err(view walk) {
+            // The build walk stops at the first refusal and rewrites its syntax.
+            // Collect the complete diagnostic set from the original captured text.
+            let mut diagnostic = check.diagnostic_reads()
+            let Ok(
+                take original,
+            ) = check.read_member(
+                input,
+                MAX_REQUEST_BYTES,
+                check.source_reads(false),
+                mut diagnostic,
+            ) else {
+                return Failed(65, "could not read the checked capture")
+            }
+            m = take original
+            if !list.is_empty(m.clones) {
+                if let Error(r) = check.install_clone_bodies(mut m) {
+                    return Refused(take counts, [refusal_diag(m, capture, r)])
+                }
+            }
+            stats = compile_stats.check_stats(observe)
+            check.check_refusals_observed(mut m, Some(entry), true, mut counts.rechecked, mut stats)
+        } else {
+            take walk
+        }
     } else if record && list.is_empty(m.faults) {
         check.check_checkpoint_handed(
             mut checkpoint,
@@ -2075,7 +2141,13 @@ fn compile_input(
             // Repeated renderings of one declaration finding show once.
             let mut diags: List[diagnostic.Diagnostic] = list.new()
             let mut shown: List[String] = list.new()
-            if !resident {
+            if let Some(mut held) = hot {
+                if tests {
+                    held.tests.checkpoint = take checkpoint
+                } else {
+                    held.program.checkpoint = take checkpoint
+                }
+            } else {
                 settle_proofs(mut shared, part, mut checkpoint, mut made, 0)
             }
             if checking {
@@ -2095,15 +2167,20 @@ fn compile_input(
         },
     }
     if checking {
+        input.text = []
+        checked.stats.enabled = observe
         if let Some(mut held) = hot {
-            if part != ParentCheck && option.is_some(view storage) {
+            if part != ParentCheck
+                && !retained
+                && counts.rechecked > 0
+                && option.is_some(view storage) {
                 let mut disk = clone(made)
                 settle_proofs(mut shared, part, mut checkpoint, mut disk, counts.rechecked)
             }
-            if part == ParentCheck {
-                held.program = take made
+            if tests {
+                held.tests.checkpoint = take made
             } else {
-                held.tests = take made
+                held.program.checkpoint = take made
             }
         } else {
             settle_proofs(mut shared, part, mut checkpoint, mut made, counts.rechecked)
@@ -2761,10 +2838,10 @@ fn compile_input(
                             } else {
                                 Some(EmittedBytes([]))
                             }
+                            held.program.checkpoint = replace(mut checkpoint, check.no_checkpoint())
                             held
                                 .build = Some(ResidentBuild(
                                 identity: clone(identity),
-                                checkpoint: replace(mut checkpoint, check.no_checkpoint()),
                                 lowering: replace(mut saved_lowering, native.no_lowering()),
                                 members: take retained,
                                 artifact: None,
