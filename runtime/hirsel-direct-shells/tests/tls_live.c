@@ -216,6 +216,7 @@ typedef struct {
     Word name[32], offers[3], bound, binding[4], session, offer, transcript[5], keys[270];
     Word in_pos, received, start, left, close_state, close_error, spent, sent, pending, update;
     Word incoming, plain, plain_cap, outgoing, outgoing_cap;
+    Word outgoing_wipe;
 } Stream;
 
 static Stream *stream_at(void *name) {
@@ -237,7 +238,7 @@ static Stream *client_stream(Word ctx, Word writer) {
 static void idle(const Stream *s) {
     assert(!s->incoming && !s->received && !s->in_pos);
     assert(!s->plain && !s->start && !s->left && !s->plain_cap);
-    assert(!s->outgoing && !s->pending && !s->sent && !s->outgoing_cap);
+    assert(!s->outgoing && !s->pending && !s->sent && !s->outgoing_cap && !s->outgoing_wipe);
 }
 
 static Stream *server_stream;
@@ -266,7 +267,7 @@ static void record_cycles(Word ctx, Word reader) {
     tx->fd = pair[0];
     rx->fd = pair[1];
     tx->key = rx->key = 0;
-    static unsigned char payload[16384], data[16384];
+    static unsigned char payload[65536], data[65536];
     send_text(ctx, client_read + 1, "first");
     unsigned char frame[64];
     ssize_t n = recv(rx->fd, frame, sizeof frame, 0);
@@ -289,9 +290,16 @@ static void record_cycles(Word ctx, Word reader) {
         src.len = sizeof payload - 2048 * round;
         for (size_t i = 0; i < sizeof payload; i++) payload[i] = (i + round) % 251;
         Buffer dst = {data, 0, sizeof data};
-        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 1,3,1,0)) == src.len);
+        Buffer first = src, second = empty;
+        if (round == 2) tx->update = 1;
+        if (round == 0) {
+            first.len = 16380;
+            second.data = payload + first.len;
+            second.len = src.len - first.len;
+        }
+        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &first, &second, 1,3,1,0)) == src.len);
         assert(tx->outgoing && tx->sent && tx->sent < tx->pending);
-        zero_tail(tx->outgoing, tx->pending, 16648);
+        if (tx->outgoing_wipe) zero_tail(tx->outgoing, tx->pending, tx->outgoing_cap);
         Word wire = tx->outgoing, partial = 0;
         while (tx->pending) {
             assert(tx->outgoing == wire);
