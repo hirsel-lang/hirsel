@@ -1,0 +1,130 @@
+fn batch_compiled(raw: ir.Body) -> ir.Body {
+    let mut work = lower.no_passes()
+    let done = match lower.compiled_body(raw, mut work, still_clock) {
+        Ok(take body) => option.unwrap_or(take body, clone(raw)),
+        Error(take fault) => fail(ir.diagnostic(take fault)),
+    }
+    assert(direct_check.plan(done, plan_of(done)) == Ok(()))
+    take done
+}
+
+fn batch_shape(m: source.syntax.Module, b: ir.Body, guards: u64, branches: u64) {
+    let main = wf_fn_index(m, "main")
+    for call in b.calls {
+        match call.callee {
+            ir.Direct(id) if int.widen::[u32, u64](id) <= main => {
+                let name = m.functions[int.widen(id)].name
+                assert(
+                    check.spelled(m, name, "wire")
+                        || check.spelled(m, name, "check"), "reader call \(id)",
+                )
+            }
+            ir.Indirect(..) | ir.Closure(..) => fail("indirect batch callback"),
+            _ => {}
+        }
+    }
+    let mut seen: List[bool] = []
+    list.fill(mut seen, ir.names(b), false)
+    let mut tests = 0u64
+    for block in b.blocks {
+        if let ir.Branch(condition: v, ..) = block.term {
+            let i = ir.value_name(v)
+            assert(!seen[i], "repeated branch on v\(i)")
+            seen[i] = true
+            tests += 1
+        }
+    }
+    assert(tests <= branches, "\(tests) batch branches")
+    assert(bounds_count(b) <= guards, "\(bounds_count(b)) batch bounds checks")
+    let mut word = false
+    for step in b.steps {
+        if let ir.Lane(width: 2, ..) = step {
+            word = true
+        }
+    }
+    assert(word, "missing two-byte reader")
+}
+
+@test
+fn batch_readers_keep_checked_lanes_and_scoped_folds_inline(d: Dir) -> Result[(), String] waits {
+    for (path, wide) in [("wide-batch/main.hirsel", true), ("short-batch/main.hirsel", false)] {
+        let mut text = string.new()
+        std.file.read_string(d, mut text, path) ?=> |_| "cannot read \(path)"
+        let (m, _, bodies) = wf_lower(text)
+        let main = batch_compiled(bodies[wf_fn_index(m, "main")])
+        if wide {
+            batch_shape(m, main, 4, 43)
+            let scan = batch_compiled(bodies[wf_fn_index(m, "check")])
+            batch_shape(m, scan, 0, 20)
+            assert(list.is_empty(scan.calls))
+        } else {
+            batch_shape(m, main, 2, 26)
+        }
+        let reduce = batch_compiled(bodies[wf_fn_index(m, "reduce")])
+        let first = if wide {
+            4u8
+        } else {
+            1u8
+        }
+        let mut vm = rn_vm()
+        let prefixes: List[(Bytes, u64)] = [([4u8], 1u64), ([1u8, 1], 64), ([2u8, 0, 1, 0], 16384)]
+        for (prefix, size) in prefixes {
+            if !wide && size > 64 {
+                continue
+            }
+            let mut record: Bytes = [first]
+            list.append(mut record, prefix)
+            list.fill(mut record, size, 9)
+            let input = rn_make_bytes(mut vm, record)
+            assert(
+                rn_exec(mut vm, bodies, reduce, [input, 3])
+                    == Some([33 + list.len(prefix) + size + 9]),
+            )
+            let _ = list.pop(mut record)
+            let short = rn_make_bytes(mut vm, record)
+            assert(rn_exec(mut vm, bodies, reduce, [short, 3]) == Some([260]))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn batch_bounds_keep_wrapped_indices_and_zero_width_joins_checked() {
+    let source =
+        #|fn read(xs: Bytes, i: u64) -> u64 {
+        #|    if int.wrapping_add(i, 1) >= list.len(xs) { return 0 }
+        #|    let word: u16 = list.word_le(xs, i)
+        #|    int.widen(word)
+        #|}
+        #|fn last(start: u64, kind: u64, extra: u64) -> u64 {
+        #|    let end = if kind == 0 { 0 } else if kind == 1 { start + 1 } else {
+        #|        let width: u64 = if kind == 2 { 0 } else { extra }
+        #|        start + width
+        #|    }
+        #|    if end == 0 { return 7 }
+        #|    (end - start) - 1
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(source)
+    let read = batch_compiled(bodies[wf_fn_index(m, "read")])
+    let last = batch_compiled(bodies[wf_fn_index(m, "last")])
+    let mut vm = rn_vm()
+    let data = rn_make_bytes(mut vm, [1, 2, 3])
+    assert(rn_exec(mut vm, bodies, read, [data, 1]) == Some([770]))
+    assert(rn_exec(mut vm, bodies, read, [data, 2]) == Some([0]))
+    assert(rn_exec(mut vm, bodies, read, [data, int.U64_MAX]) == None)
+    assert(vm.status == int.widen(direct.cause_code(ir.Bounds)))
+    let raw = view bodies[wf_fn_index(m, "last")]
+    for start in [0u64, 1u64, int.U64_MAX] {
+        for kind in 0u64 .. 4 {
+            for n in [0u64, 1u64, 4u64, int.U64_MAX] {
+                let mut a = rn_vm()
+                let mut b = rn_vm()
+                let args: List[u64] = [start, kind, n]
+                let before = rn_exec(mut a, bodies, raw, args)
+                let after = rn_exec(mut b, bodies, last, args)
+                assert(before == after && a.status == b.status, "advance \(start) \(kind) \(n)")
+            }
+        }
+    }
+}

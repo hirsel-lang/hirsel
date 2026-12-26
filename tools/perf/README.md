@@ -630,3 +630,9 @@ one it states is refused with the reason, and so is a row whose package does not
 build. The others are recorded. Only `churn_bytes` is compared with the base.
 `leaked_bytes_per_1000` and `slack_bytes` are shown, and the bound judges them:
 `bounds_missed` is 0 on every run that is recorded.
+
+# Batch record readers
+
+The [short and wide batch probes](batch/README.md) measure a scoped fold over
+complete and truncated records. The wide probe also measures validation without
+a callback. Compiler laws lower these same sources and check their loop shapes.
