@@ -8,6 +8,8 @@ pub type Slot: key + codec {
     lines: Inline[u32, 8],
     sections: List[member.Section],
     definitions: List[(member.Symbol, u64)],
+    page: Bytes,
+    packed: Option[PatchSpan],
     patches: List[member.Reference],
     rel32: Option[List[u32]],
     frame: u64,
@@ -16,6 +18,282 @@ pub type Slot: key + codec {
     has_opens_point: bool,
     fde: Option[(u64, u64)],
     cu_idx: Option[u64],
+}
+
+// A page is owned by its first slot. Spans are relative to that page and
+// stay valid when any slot, including its owner, gets new code.
+pub const SLOT_PAGE: u64 = 128
+
+pub type PatchSpan: key + codec {
+    start: u64,
+    count: u64,
+    end: u64,
+}
+
+pub fn slot_page(rows: List[Slot], i: u64) -> View[Bytes] in rows {
+    view rows[i - i % SLOT_PAGE].page
+}
+
+pub fn put_patches(mut raw: Bytes, refs: List[member.Reference], fields: Option[List[u32]]) {
+    list.put_word_le(mut raw, int.narrow::[u64, u32](list.len(refs)))
+    for r in refs {
+        let (tag, id) = match r.target {
+            member.Function(id) => (0u8, id),
+            member.Pool(id) => (1u8, id),
+            member.Runtime(id) => (2u8, id),
+            member.Slot(id) => (3u8, id),
+        }
+        list.push(mut raw, tag)
+        list.put_word_le(mut raw, id)
+    }
+    for r in refs {
+        list.push(
+            mut raw,
+            match r.kind {
+                member.CallRel32 => 0u8,
+                member.JumpRel32 => 1u8,
+                member.Call26 => 2u8,
+                member.Jump26 => 3u8,
+                member.Page21 => 4u8,
+                member.Low12Add => 5u8,
+                member.Low12Load => 6u8,
+                member.SlotRel32 => 7u8,
+                member.AddressRel32 => 8u8,
+            },
+        )
+        list.push(
+            mut raw,
+            match r.pc {
+                member.FieldStart => 0u8,
+                member.InstructionStart => 1u8,
+            },
+        )
+        list.put_word_le(mut raw, r.section)
+        list.put_word_le(mut raw, r.insn)
+        list.put_word_le(mut raw, r.field)
+        list.put_word_le(mut raw, r.width)
+        list.put_word_le(mut raw, r.addend)
+    }
+    if let Some(values) = view fields {
+        list.put_word_le(mut raw, int.narrow::[u64, u32](list.len(values)))
+        for v in values {
+            list.put_word_le(mut raw, v)
+        }
+    } else {
+        list.put_word_le(mut raw, int.U32_MAX)
+    }
+}
+
+fn relative_start(span: PatchSpan) -> u64 {
+    span.start + 4 + span.count * 47
+}
+
+pub fn patch_span(raw: Bytes, start: u64) -> Option[PatchSpan] {
+    if start > list.len(raw) || list.len(raw) - start < 8 {
+        return None
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, start))
+    if count > 65536 || count * 47 > list.len(raw) - start - 8 {
+        return None
+    }
+    let targets = start + 4
+    let records = targets + 5 * count
+    for i in 0u64 .. count {
+        let at = records + 42 * i
+        if raw[targets + 5 * i] > 3 || raw[at] > 8 || raw[at + 1] > 1 {
+            return None
+        }
+    }
+    let fields = records + 42 * count
+    let n: u32 = list.word_le(raw, fields)
+    let mut end = fields + 4
+    if n != int.U32_MAX {
+        if n > 65536 {
+            return None
+        }
+        end += 4 * int.widen::[u32, u64](n)
+        if end > list.len(raw) {
+            return None
+        }
+    }
+    Some(PatchSpan(start: start, count: count, end: end))
+}
+
+fn packed_target(page: Bytes, at: u64) -> member.Symbol {
+    let id: u32 = list.word_le(page, at + 1)
+    match page[at] {
+        0 => member.Function(id),
+        1 => member.Pool(id),
+        2 => member.Runtime(id),
+        _ => member.Slot(id),
+    }
+}
+
+fn packed_ref(page: Bytes, span: PatchSpan, i: u64) -> member.Reference {
+    let at = span.start + 4 + span.count * 5 + i * 42
+    member.Reference(
+        kind: match page[at] {
+            0 => member.CallRel32,
+            1 => member.JumpRel32,
+            2 => member.Call26,
+            3 => member.Jump26,
+            4 => member.Page21,
+            5 => member.Low12Add,
+            6 => member.Low12Load,
+            7 => member.SlotRel32,
+            _ => member.AddressRel32,
+        },
+        pc: if page[at + 1] == 0 {
+            member.FieldStart
+        } else {
+            member.InstructionStart
+        },
+        section: list.word_le(page, at + 2),
+        insn: list.word_le(page, at + 10),
+        field: list.word_le(page, at + 18),
+        width: list.word_le(page, at + 26),
+        addend: list.word_le(page, at + 34),
+        target: packed_target(page, span.start + 4 + 5 * i),
+    )
+}
+
+pub fn same_references(
+    page: Bytes,
+    span: PatchSpan,
+    refs: List[member.Reference],
+    targets: bool,
+) -> bool {
+    if span.count != list.len(refs) {
+        return false
+    }
+    if targets {
+        let mut at = span.start + 4
+        for r in refs {
+            if packed_target(page, at) != r.target {
+                return false
+            }
+            at += 5
+        }
+    } else {
+        for i in 0u64 .. span.count {
+            if packed_ref(page, span, i) != refs[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn same_fields(page: Bytes, span: PatchSpan, fields: Option[List[u32]]) -> bool {
+    let first = relative_start(span)
+    let n: u32 = list.word_le(page, first)
+    let Some(values) = view fields else {
+        return n == int.U32_MAX
+    }
+    if int.widen(n) != list.len(values) {
+        return false
+    }
+    for i in 0u64 .. list.len(values) {
+        if list.word_le(page, first + 4 + 4 * i) != values[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn materialize(mut rows: List[Slot], i: u64) {
+    let Some(span) = rows[i].packed else {
+        return
+    }
+    let page = slot_page(rows, i)
+    let mut refs: List[member.Reference] = list.with_capacity(span.count)
+    for k in 0u64 .. span.count {
+        list.push(mut refs, packed_ref(page, span, k))
+    }
+    let first = relative_start(span)
+    let n: u32 = list.word_le(page, first)
+    let mut rel32: Option[List[u32]] = None
+    if n != int.U32_MAX {
+        let count: u64 = int.widen(n)
+        let mut fields: List[u32] = list.with_capacity(count)
+        for k in 0u64 .. count {
+            list.push(mut fields, list.word_le(page, first + 4 + 4 * k))
+        }
+        rel32 = Some(take fields)
+    }
+    rows[i].patches = take refs
+    rows[i].rel32 = take rel32
+    rows[i].packed = None
+}
+
+pkg fn patch_count(row: Slot) -> u64 {
+    match row.packed {
+        Some(span) => span.count,
+        None => list.len(row.patches),
+    }
+}
+
+pkg fn patch_at(rows: List[Slot], i: u64, k: u64) -> member.Reference {
+    if let Some(span) = rows[i].packed {
+        return packed_ref(slot_page(rows, i), span, k)
+    }
+    rows[i].patches[k]
+}
+
+pkg fn patch_target(rows: List[Slot], i: u64, k: u64) -> member.Symbol {
+    if let Some(span) = rows[i].packed {
+        return packed_target(slot_page(rows, i), span.start + 4 + 5 * k)
+    }
+    rows[i].patches[k].target
+}
+
+pkg fn same_patches(
+    rows: List[Slot],
+    i: u64,
+    refs: List[member.Reference],
+    from_page: bool,
+) -> bool {
+    let row = view rows[i]
+    if let Some(span) = row.packed {
+        return same_references(slot_page(rows, i), span, refs, from_page)
+    }
+    if !from_page {
+        return row.patches == refs
+    }
+    if list.len(row.patches) != list.len(refs) {
+        return false
+    }
+    for k in 0u64 .. list.len(refs) {
+        if row.patches[k].target != refs[k].target {
+            return false
+        }
+    }
+    true
+}
+
+fn field_count(row: Slot, page: Bytes) -> Option[u64] {
+    if let Some(span) = row.packed {
+        let n: u32 = list.word_le(page, relative_start(span))
+        return if n == int.U32_MAX {
+            None
+        } else {
+            Some(int.widen(n))
+        }
+    }
+    let Some(fields) = view row.rel32 else {
+        return None
+    }
+    Some(list.len(fields))
+}
+
+fn field_at(row: Slot, page: Bytes, i: u64) -> u32 {
+    if let Some(span) = row.packed {
+        return list.word_le(page, relative_start(span) + 4 + 4 * i)
+    }
+    let Some(fields) = view row.rel32 else {
+        fail("missing relative fields")
+    }
+    fields[i]
 }
 
 pub type BodyFacts: key {
@@ -69,6 +347,14 @@ pkg fn prior_range(
             || row.code_len > row.slot_cap && row.slot_cap != 0 {
             return None
         }
+        if let Some(span) = row.packed {
+            let page = slot_page(rows, i)
+            if !list.is_empty(row.patches)
+                || option.is_some(view row.rel32)
+                || patch_span(page, span.start) != Some(span) {
+                return None
+            }
+        }
         member.symbol_set(mut index, row.origin, i)
     }
     Some(Prior(
@@ -106,14 +392,21 @@ pkg fn symbols_at(item: member.Member) -> List[(member.Symbol, u64)] {
     take defs
 }
 
-fn unchanged(row: Slot, item: member.Member, i: u64, facts: List[BodyFacts]) -> bool {
+fn unchanged(
+    rows: List[Slot],
+    k: u64,
+    item: member.Member,
+    i: u64,
+    facts: List[BodyFacts],
+) -> bool {
+    let row = view rows[k]
     if row.sections != item.sections {
         return false
     }
     if i > 0 && i < list.len(facts) {
         facts[i].matches
     } else {
-        row.digest == check.digest_bytes(item.bytes) && row.patches == item.refs
+        row.digest == check.digest_bytes(item.bytes) && same_patches(rows, k, item.refs, false)
     }
 }
 
@@ -241,8 +534,11 @@ fn slide(
         }
         let row = view old.rows[i]
         let item = view members[i]
-        if row.origin != item.header.origin
-            || list.len(row.definitions) != list.len(item.defs)
+        let same = i < list.len(facts) && facts[i].same_slot
+        if !same
+            && (
+                row.origin != item.header.origin || list.len(row.definitions) != list.len(item.defs)
+            )
             || (cells[i] == 0) != (row.slot_cap == 0) {
             return Ok(None)
         }
@@ -258,12 +554,14 @@ fn slide(
         let write = cells[i] != 0
             && (
                 cells[i] * plan.cell != row.slot_cap
-                    || !(i < list.len(facts) && facts[i].same_slot)
-                        && !unchanged(row, item, i, facts)
+                    || !same && !unchanged(old.rows, i, item, i, facts)
             )
         ir.push(mut dirty, write)
         if write {
             rewritten += 1
+        }
+        if same && cut == before && shift == LIMIT {
+            continue
         }
         for j in 0u64 .. list.len(item.defs) {
             let d = item.defs[j]
@@ -309,7 +607,9 @@ fn slide(
         }
         let item = view members[i]
         if i + 12 < n && delta != LIMIT {
-            if let Some(fields) = view old.rows[i + 12].rel32 {
+            if let Some(span) = old.rows[i + 12].packed {
+                list.prefetch(slot_page(old.rows, i + 12), relative_start(span))
+            } else if let Some(fields) = view old.rows[i + 12].rel32 {
                 list.prefetch(fields, 0)
             }
             list.prefetch(image, starts[i + 12])
@@ -338,7 +638,7 @@ fn slide(
             write_window(mut image, plan, members, dest, cells, i)
         } else if delta == LIMIT {
             continue
-        } else if let Some(fields) = view row.rel32 && !arm {
+        } else if let Some(count) = field_count(row, slot_page(old.rows, i)) && !arm {
             let prefix = row.code_off < cut
             let change = if prefix {
                 delta
@@ -349,7 +649,9 @@ fn slide(
             let add = int.wrapping_sub(step, ir.narrow(LIMIT))
             let base: u32 = ir.narrow(row.code_off + 4)
             let boundary: u32 = ir.narrow(cut)
-            for field in fields {
+            let page = slot_page(old.rows, i)
+            for k in 0u64 .. count {
+                let field = field_at(row, page, k)
                 let at = start + int.widen::[u32, u64](field)
                 let v: u32 = ir.word_le(image, at)
                 let to = int.wrapping_add(v, base + field)
@@ -510,7 +812,8 @@ fn link_members(
                 continue
             }
             let row = view old.rows[indices[i]]
-            if row.slot_cap != cells[i] * plan.cell || !unchanged(row, members[i], i, facts) {
+            if row.slot_cap != cells[i] * plan.cell
+                || !unchanged(old.rows, indices[i], members[i], i, facts) {
                 continue
             }
             if end != row.code_off || list.len(image) + (end - begin) != starts[i] {

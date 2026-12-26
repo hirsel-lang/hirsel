@@ -464,7 +464,7 @@ type ImageSave {
 
 // Slot pages have their own wire version so a stale cache page is rejected and
 // rebuilt instead of being decoded as a different layout.
-const IMAGE_SLOTS_VERSION: u64 = 2
+const IMAGE_SLOTS_VERSION: u64 = 3
 
 fn slot_put_count(mut raw: Bytes, n: u64) {
     let count: u32 = int.narrow(n)
@@ -594,81 +594,7 @@ fn slot_take_definitions(
     Ok(take out)
 }
 
-fn slot_put_references(mut raw: Bytes, refs: List[member.Reference]) {
-    slot_put_count(mut raw, list.len(refs))
-    for x in refs {
-        list.push(
-            mut raw,
-            match x.kind {
-                member.CallRel32 => 0u8,
-                member.JumpRel32 => 1u8,
-                member.Call26 => 2u8,
-                member.Jump26 => 3u8,
-                member.Page21 => 4u8,
-                member.Low12Add => 5u8,
-                member.Low12Load => 6u8,
-                member.SlotRel32 => 7u8,
-                member.AddressRel32 => 8u8,
-            },
-        )
-        list.put_word_le(mut raw, x.section)
-        list.put_word_le(mut raw, x.insn)
-        list.put_word_le(mut raw, x.field)
-        list.put_word_le(mut raw, x.width)
-        list.put_word_le(mut raw, x.addend)
-        list.push(
-            mut raw,
-            match x.pc {
-                member.FieldStart => 0u8,
-                member.InstructionStart => 1u8
-            },
-        )
-        slot_put_symbol(mut raw, x.target)
-    }
-}
-
-fn slot_take_references(
-    raw: Bytes,
-    mut at: u64,
-) -> Result[List[member.Reference], std.codec.DecodeError] {
-    let n: u64 = int.widen(std.codec.take_u32(raw, mut at)?)
-    if n > 65536 {
-        return Error(std.codec.Value(at))
-    }
-    let mut out: List[member.Reference] = list.with_capacity(n)
-    for _ in 0u64 .. n {
-        let kind = std.codec.take_u8(raw, mut at)?
-        let reference = member.Reference(
-            kind: match kind {
-                0 => member.CallRel32,
-                1 => member.JumpRel32,
-                2 => member.Call26,
-                3 => member.Jump26,
-                4 => member.Page21,
-                5 => member.Low12Add,
-                6 => member.Low12Load,
-                7 => member.SlotRel32,
-                8 => member.AddressRel32,
-                _ => return Error(std.codec.Invalid(at - 1)),
-            },
-            section: std.codec.take_u64(raw, mut at)?,
-            insn: std.codec.take_u64(raw, mut at)?,
-            field: std.codec.take_u64(raw, mut at)?,
-            width: std.codec.take_u64(raw, mut at)?,
-            addend: std.codec.take_i64(raw, mut at)?,
-            pc: match std.codec.take_u8(raw, mut at)? {
-                0 => member.FieldStart,
-                1 => member.InstructionStart,
-                _ => return Error(std.codec.Invalid(at - 1)),
-            },
-            target: slot_take_symbol(raw, mut at)?,
-        )
-        list.push(mut out, take reference)
-    }
-    Ok(take out)
-}
-
-fn slot_put_row(mut raw: Bytes, row: layout.Slot) {
+fn slot_put_row(mut raw: Bytes, row: layout.Slot, page: Bytes) {
     slot_put_symbol(mut raw, row.origin)
     list.put_word_le(mut raw, row.code_off)
     list.put_word_le(mut raw, row.code_len)
@@ -678,16 +604,10 @@ fn slot_put_row(mut raw: Bytes, row: layout.Slot) {
     slot_put_digest(mut raw, row.lines)
     slot_put_sections(mut raw, row.sections)
     slot_put_definitions(mut raw, row.definitions)
-    slot_put_references(mut raw, row.patches)
-    match view row.rel32 {
-        Some(fields) => {
-            list.push(mut raw, 1u8);
-            slot_put_count(mut raw, list.len(fields));
-            for field in fields {
-                list.put_word_le(mut raw, field)
-            }
-        },
-        None => list.push(mut raw, 0u8),
+    if let Some(span) = row.packed {
+        list.append(mut raw, list.slice(page, span.start, span.end))
+    } else {
+        layout.put_patches(mut raw, row.patches, row.rel32)
     }
     list.put_word_le(mut raw, row.frame)
     list.push(
@@ -724,6 +644,14 @@ fn slot_put_row(mut raw: Bytes, row: layout.Slot) {
     }
 }
 
+fn slot_take_bool(raw: Bytes, mut at: u64) -> Result[bool, std.codec.DecodeError] {
+    match std.codec.take_u8(raw, mut at)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Error(std.codec.Invalid(at - 1)),
+    }
+}
+
 fn slot_take_row(raw: Bytes, mut at: u64) -> Result[layout.Slot, std.codec.DecodeError] {
     let origin = slot_take_symbol(raw, mut at)?
     let row = layout.Slot(
@@ -736,26 +664,20 @@ fn slot_take_row(raw: Bytes, mut at: u64) -> Result[layout.Slot, std.codec.Decod
         lines: slot_take_digest(raw, mut at)?,
         sections: slot_take_sections(raw, mut at)?,
         definitions: slot_take_definitions(raw, mut at)?,
-        patches: slot_take_references(raw, mut at)?,
-        rel32: match std.codec.take_u8(raw, mut at)? {
-            0 => None,
-            1 => {
-                let n: u64 = int.widen(std.codec.take_u32(raw, mut at)?)
-                if n > 65536 {
-                    return Error(std.codec.Value(at))
-                }
-                let mut fields: List[u32] = list.with_capacity(n)
-                for _ in 0u64 .. n {
-                    list.push(mut fields, std.codec.take_u32(raw, mut at)?)
-                }
-                Some(take fields)
-            },
-            _ => return Error(std.codec.Invalid(at - 1)),
+        page: [],
+        packed: {
+            let Some(span) = layout.patch_span(raw, at) else {
+                return Error(std.codec.Invalid(at))
+            }
+            at = span.end
+            Some(span)
         },
+        patches: [],
+        rel32: None,
         frame: std.codec.take_u64(raw, mut at)?,
-        guarded: std.codec.take_u8(raw, mut at)? == 1,
+        guarded: slot_take_bool(raw, mut at)?,
         cpu_features: std.codec.take_u64(raw, mut at)?,
-        has_opens_point: std.codec.take_u8(raw, mut at)? == 1,
+        has_opens_point: slot_take_bool(raw, mut at)?,
         fde: match std.codec.take_u8(raw, mut at)? {
             0 => None,
             1 => Some((std.codec.take_u64(raw, mut at)?, std.codec.take_u64(raw, mut at)?)),
@@ -866,85 +788,7 @@ fn slot_match_definitions(raw: Bytes, mut at: u64, want: List[(member.Symbol, u6
     true
 }
 
-fn slot_match_references(raw: Bytes, mut at: u64, want: List[member.Reference]) -> bool {
-    let Ok(count) = std.codec.take_u32(raw, mut at) else {
-        return false
-    }
-    if int.widen(count) != list.len(want) {
-        return false
-    }
-    for reference in want {
-        let Ok(kind) = std.codec.take_u8(raw, mut at) else {
-            return false
-        }
-        let expected_kind = match reference.kind {
-            member.CallRel32 => 0u8,
-            member.JumpRel32 => 1u8,
-            member.Call26 => 2u8,
-            member.Jump26 => 3u8,
-            member.Page21 => 4u8,
-            member.Low12Add => 5u8,
-            member.Low12Load => 6u8,
-            member.SlotRel32 => 7u8,
-            member.AddressRel32 => 8u8,
-        }
-        if kind != expected_kind {
-            return false
-        }
-        let Ok(section) = std.codec.take_u64(raw, mut at) else {
-            return false
-        }
-        let Ok(insn) = std.codec.take_u64(raw, mut at) else {
-            return false
-        }
-        let Ok(field) = std.codec.take_u64(raw, mut at) else {
-            return false
-        }
-        let Ok(width) = std.codec.take_u64(raw, mut at) else {
-            return false
-        }
-        let Ok(addend) = std.codec.take_i64(raw, mut at) else {
-            return false
-        }
-        let Ok(pc) = std.codec.take_u8(raw, mut at) else {
-            return false
-        }
-        let expected_pc = match reference.pc {
-            member.FieldStart => 0u8,
-            member.InstructionStart => 1u8
-        }
-        if section != reference.section
-            || insn != reference.insn
-            || field != reference.field
-            || width != reference.width
-            || addend != reference.addend
-            || pc != expected_pc
-            || !slot_match_symbol(raw, mut at, reference.target) {
-            return false
-        }
-    }
-    true
-}
-
-fn slot_match_u32s(raw: Bytes, mut at: u64, want: List[u32]) -> bool {
-    let Ok(count) = std.codec.take_u32(raw, mut at) else {
-        return false
-    }
-    if int.widen(count) != list.len(want) {
-        return false
-    }
-    for value in want {
-        let Ok(got) = std.codec.take_u32(raw, mut at) else {
-            return false
-        }
-        if got != value {
-            return false
-        }
-    }
-    true
-}
-
-fn slot_match_row(raw: Bytes, mut at: u64, row: layout.Slot) -> bool {
+fn slot_match_row(raw: Bytes, mut at: u64, row: layout.Slot, page: Bytes) -> bool {
     if !slot_match_symbol(raw, mut at, row.origin) {
         return false
     }
@@ -964,24 +808,25 @@ fn slot_match_row(raw: Bytes, mut at: u64, row: layout.Slot) -> bool {
         || !slot_match_digest(raw, mut at, row.code_key)
         || !slot_match_digest(raw, mut at, row.lines)
         || !slot_match_sections(raw, mut at, row.sections)
-        || !slot_match_definitions(raw, mut at, row.definitions)
-        || !slot_match_references(raw, mut at, row.patches) {
+        || !slot_match_definitions(raw, mut at, row.definitions) {
         return false
     }
-    let Ok(rel32_present) = std.codec.take_u8(raw, mut at) else {
-        return false
-    }
-    match view row.rel32 {
-        Some(fields) => {
-            if rel32_present != 1 || !slot_match_u32s(raw, mut at, fields) {
-                return false
-            }
-        },
-        None => {
-            if rel32_present != 0 {
-                return false
-            }
-        },
+    if let Some(span) = row.packed {
+        let size = span.end - span.start
+        if !slot_has(raw, at, size)
+            || list.slice(raw, at, at + size) != list.slice(page, span.start, span.end) {
+            return false
+        }
+        at += size
+    } else {
+        let Some(span) = layout.patch_span(raw, at) else {
+            return false
+        }
+        if !layout.same_references(raw, span, row.patches, false)
+            || !layout.same_fields(raw, span, row.rel32) {
+            return false
+        }
+        at = span.end
     }
     let Ok(frame) = std.codec.take_u64(raw, mut at) else {
         return false
@@ -1053,7 +898,7 @@ fn slot_match_row(raw: Bytes, mut at: u64, row: layout.Slot) -> bool {
     true
 }
 
-// Compare the v2 wire bytes directly. This path deliberately allocates no Slot,
+// Compare the wire bytes directly. This path deliberately allocates no Slot,
 // patch list, or rel32 list while deciding whether a page can be carried forward.
 fn same_slots(raw: Bytes, rows: List[layout.Slot]) -> Result[bool, std.codec.DecodeError] {
     if list.len(raw) < 8 || list.word_le(raw, 0) != IMAGE_SLOTS_VERSION {
@@ -1065,7 +910,7 @@ fn same_slots(raw: Bytes, rows: List[layout.Slot]) -> Result[bool, std.codec.Dec
         return Ok(false)
     }
     for row in rows {
-        if !slot_match_row(raw, mut at, row) {
+        if !slot_match_row(raw, mut at, row, rows[0].page) {
             return Ok(false)
         }
     }
@@ -1082,9 +927,9 @@ fn hbin_save_rows(
     let mut carried = 0u64
     let mut first = 0u64
     while first < list.len(rows) {
-        let end = order.min(first + 128, list.len(rows))
+        let end = order.min(first + layout.SLOT_PAGE, list.len(rows))
         let part = list.slice(rows, first, end)
-        let at = first / 128
+        let at = first / layout.SLOT_PAGE
         // Compare in place under the writer lock. This path can only keep the existing
         // address. A consumer always checks its bytes against that address in hbin_get.
         if at < list.len(prior) {
@@ -1103,7 +948,7 @@ fn hbin_save_rows(
         list.put_word_le(mut raw, IMAGE_SLOTS_VERSION)
         slot_put_count(mut raw, list.len(part))
         for row in part {
-            slot_put_row(mut raw, row)
+            slot_put_row(mut raw, row, part[0].page)
         }
         if list.len(raw) > HISTORY_OBJECT_BYTES {
             return Error("image slots too large")
@@ -1140,7 +985,8 @@ fn hbin_decode_rows(
     mut rows: List[layout.Slot],
     mut timed: compile_stats.Sections,
 ) -> bool {
-    if !list.is_empty(rows) || result.is_err(list.try_reserve(mut rows, list.len(refs) * 128)) {
+    if !list.is_empty(rows)
+        || result.is_err(list.try_reserve(mut rows, list.len(refs) * layout.SLOT_PAGE)) {
         return false
     }
     let mut base = 0u64
@@ -1159,9 +1005,10 @@ fn hbin_decode_rows(
             return false
         }
         let n: u64 = int.widen(n32)
-        if n == 0 || n > 128 {
+        if n == 0 || n > layout.SLOT_PAGE || end != list.len(batch) && n != layout.SLOT_PAGE {
             return false
         }
+        let first = list.len(rows)
         for _ in 0u64 .. n {
             let Ok(take row) = slot_take_row(raw, mut at) else {
                 return false
@@ -1171,6 +1018,7 @@ fn hbin_decode_rows(
         if at != list.len(raw) {
             return false
         }
+        rows[first].page = clone(raw)
         base = end
     }
     base == list.len(batch)

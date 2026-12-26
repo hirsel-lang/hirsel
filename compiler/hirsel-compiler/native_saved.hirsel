@@ -257,11 +257,16 @@ fn reuse_body_stops(
     inputs: Inputs,
     mut members: List[member.Member],
     id: u32,
+    next: u64,
 ) -> bool {
-    let Some(slot) = map.get(inputs.index, id) else {
-        return false
+    let k = if next < list.len(members) {
+        next
+    } else {
+        let Some(slot) = map.get(inputs.index, id) else {
+            return false
+        }
+        slot + 1
     }
-    let k = slot + 1
     if k >= list.len(members) || members[k].header.origin != member.Function(id) {
         return false
     }
@@ -285,13 +290,30 @@ fn reuse_body_stops(
 // Leave only unplaced stops for the ordinary resolver. Restore the full
 // served list before publishing the batch, including its original order.
 fn reuse_stops(mut sources: StopSources, mut inputs: Inputs, mut members: List[member.Member]) {
-    if inputs.checked != inputs.served {
+    if list.is_empty(inputs.checked) {
         return
     }
+    let all = inputs.checked == inputs.served
+    let mut checked = member.symbol_table()
+    if !all {
+        for id in inputs.checked {
+            member.symbol_set(mut checked, member.Function(id), 0)
+        }
+    }
     let mut pending: List[u32] = []
+    let mut k = 1u64
     for id in inputs.served {
-        if !reuse_body_stops(sources, inputs, mut members, id) {
+        // Delta walks publish the served IDs in image order. Unserved
+        // wrappers and edited bodies can appear between adjacent hits.
+        while k < list.len(members) && members[k].header.origin != member.Function(id) {
+            k += 1
+        }
+        if !all && member.symbol_get(checked, member.Function(id)) == None
+            || !reuse_body_stops(sources, inputs, mut members, id, k) {
             ir.push(mut pending, id)
+        }
+        if k < list.len(members) {
+            k += 1
         }
     }
     sources.served = Some(replace(mut inputs.served, take pending))
@@ -360,23 +382,6 @@ fn line_key(item: member.Member) -> Digest {
     check.digest_bytes(buf)
 }
 
-// Canonical member pages encode each relocation in full. Only its target
-// can be rebound while decoding a page (callee number or the local pool).
-fn same_patches(row: layout.Slot, item: member.Member, from_page: bool) -> bool {
-    if !from_page {
-        return row.patches == item.refs
-    }
-    if list.len(row.patches) != list.len(item.refs) {
-        return false
-    }
-    for i in 0u64 .. list.len(item.refs) {
-        if row.patches[i].target != item.refs[i].target {
-            return false
-        }
-    }
-    true
-}
-
 // A check can renumber specializations without moving a single body. Rename
 // the whole saved graph together, including incoming edges. Only a bijection
 // of single-definition functions preserves the old resolution at every site.
@@ -430,10 +435,11 @@ pkg fn rename_slots(mut old: layout.Prior, members: List[member.Member], inputs:
             old.rows[i].origin = sym
             old.rows[i].definitions[0] = (sym, old.rows[i].definitions[0].1)
         }
-        for j in 0u64 .. list.len(old.rows[i].patches) {
-            let target = old.rows[i].patches[j].target
+        for j in 0u64 .. layout.patch_count(old.rows[i]) {
+            let target = layout.patch_target(old.rows, i, j)
             if let member.Function(_) = target {
                 if let Some(id) = member.symbol_get(renamed, target) {
+                    layout.materialize(mut old.rows, i)
                     old.rows[i].patches[j].target = member.Function(ir.narrow(id))
                 }
             }
@@ -506,6 +512,39 @@ fn rebind_rows(mut old: layout.Prior, members: List[member.Member], keys: List[D
     }
 }
 
+// Resolve the definition offsets once, alongside the parallel page checks.
+// A body can keep its bytes when its definitions or stack contract change.
+fn same_slot(row: layout.Slot, item: member.Member) -> bool {
+    if row.origin != item.header.origin
+        || row.frame != item.exec.frame
+        || row.guarded != item.exec.guarded
+        || row.sections != item.sections
+        || list.is_empty(item.defs)
+        || list.len(row.definitions) != list.len(item.defs)
+        || item.defs[0].symbol != row.origin {
+        return false
+    }
+    for j in 0u64 .. list.len(item.defs) {
+        let d = item.defs[j]
+        let (symbol, off) = row.definitions[j]
+        if d.symbol != symbol
+            || off >= row.code_len
+            || d.section >= list.len(item.sections)
+            || off != item.sections[d.section].start + d.offset {
+            return false
+        }
+    }
+    true
+}
+
+fn prefetch_patches(rows: List[layout.Slot], i: u64) {
+    if let Some(span) = rows[i].packed {
+        list.prefetch(layout.slot_page(rows, i), span.start)
+    } else {
+        list.prefetch(rows[i].patches, 0)
+    }
+}
+
 fn retained_pages(
     old: layout.Prior,
     members: List[member.Member],
@@ -528,16 +567,15 @@ fn retained_pages(
             list.reserve(mut hits, end - n * w / workers)
             for i in n * w / workers .. end {
                 if i + 12 < end {
-                    list.prefetch(old.rows[i + 12].patches, 0)
+                    prefetch_patches(old.rows, i + 12)
                     list.prefetch(members[i + 12].refs, 0)
                     list.prefetch(members[i + 12].exec.source.stops, 0)
                 }
                 let item = view members[i]
                 let row = view old.rows[i]
-                let hit = row.origin == item.header.origin
-                    && same_page(code_key(inputs, item), item, old, i, checked)
-                    && same_patches(row, item, true)
-                    && row.sections == item.sections
+                let hit = same_page(code_key(inputs, item), item, old, i, checked)
+                    && layout.same_patches(old.rows, i, item.refs, true)
+                    && same_slot(row, item)
                 ir.push(
                     mut hits,
                     if hit {
@@ -624,7 +662,7 @@ fn link_features(
         if let Some(
             old,
         ) = view s.old_link && i + 12 < list.len(members) && i + 12 < list.len(old.rows) {
-            list.prefetch(old.rows[i + 12].patches, 0)
+            prefetch_patches(old.rows, i + 12)
             list.prefetch(members[i + 12].refs, 0)
             list.prefetch(members[i + 12].exec.source.stops, 0)
         }
@@ -672,7 +710,7 @@ fn link_features(
         ) = view s
             .old_link && k < list.len(old.rows)
             && (from_page || old.rows[k].digest == digest)
-            && same_patches(old.rows[k], item, from_page) {
+            && layout.same_patches(old.rows, k, item.refs, from_page) {
             (old.rows[k].cpu_features, old.rows[k].has_opens_point, true)
         } else {
             (member_features(item, target, ops), opens_point(item, names), false)
@@ -693,8 +731,7 @@ fn link_features(
                     && k == i
                     && i > 0
                     && if let Some(old) = view s.old_link {
-                        old.rows[i].origin == item.header.origin
-                            && old.rows[i].sections == item.sections
+                        same_slot(old.rows[i], item)
                     } else {
                         false
                     },
@@ -713,11 +750,19 @@ fn demand_runtime(mut roots: Map[u32, bool], refs: List[member.Reference]) {
     }
 }
 
+fn saved_demand(mut roots: Map[u32, bool], rows: List[layout.Slot], i: u64) {
+    for k in 0u64 .. layout.patch_count(rows[i]) {
+        if let member.Runtime(id) = layout.patch_target(rows, i, k) {
+            ir.map_insert(mut roots, id, true)
+        }
+    }
+}
+
 fn same_routines(rows: List[layout.Slot], members: List[member.Member]) -> bool {
     let mut before: Map[u32, bool] = map.new()
     let mut now: Map[u32, bool] = map.new()
     for i in 0u64 .. list.len(members) {
-        demand_runtime(mut before, rows[i].patches)
+        saved_demand(mut before, rows, i)
         demand_runtime(mut now, members[i].refs)
     }
     same_demand(before, now)
@@ -753,8 +798,8 @@ fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
             continue
         }
         if old.rows[i].origin != members[i].header.origin
-            || old.rows[i].patches != members[i].refs {
-            demand_runtime(mut before, old.rows[i].patches)
+            || !layout.same_patches(old.rows, i, members[i].refs, false) {
+            saved_demand(mut before, old.rows, i)
             demand_runtime(mut now, members[i].refs)
         }
     }
@@ -764,7 +809,7 @@ fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
     for i in 0u64 .. list.len(table.runtime) {
         let routine = view table.runtime[i]
         let row = view old.rows[first + i]
-        if row.patches != routine.metadata.refs {
+        if !layout.same_patches(old.rows, first + i, routine.metadata.refs, false) {
             ir.truncate(mut members, first)
             return false
         }
@@ -847,22 +892,14 @@ pkg fn save_image(
             && i > 0
             && i < list.len(s.features)
             && s.features[i].same_slot {
-            rows[i].code_key = s.features[i].code_key
-            rows[i].lines = s.features[i].lines
+            if !s.features[i].from_page {
+                rows[i].code_key = s.features[i].code_key
+                rows[i].lines = s.features[i].lines
+            }
             rows[i].code_off = link.starts[i]
             rows[i].slot_cap = link.cells[i] * link.plan.cell
-            rows[i].frame = item.exec.frame
-            rows[i].guarded = item.exec.guarded
             rows[i].fde = None
             rows[i].cu_idx = None
-            if list.len(item.defs) != list.len(rows[i].definitions) {
-                rows[i].definitions = layout.symbols_at(item)
-            } else {
-                for j in 0u64 .. list.len(item.defs) {
-                    let d = item.defs[j]
-                    rows[i].definitions[j] = (d.symbol, item.sections[d.section].start + d.offset)
-                }
-            }
             continue
         }
         let (features, points, code_digest) = if i > 0 && i < list.len(s.features) {
@@ -901,6 +938,12 @@ pkg fn save_image(
             },
             definitions: layout.symbols_at(item),
             sections: ir.dup(item.sections),
+            page: if i < list.len(rows) && i % layout.SLOT_PAGE == 0 {
+                replace(mut rows[i].page, [])
+            } else {
+                []
+            },
+            packed: None,
             patches: ir.dup(item.refs),
             rel32: layout.relative_fields(item),
             frame: item.exec.frame,
