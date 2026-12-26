@@ -881,35 +881,51 @@ fn planned_from[H](
     ))
 }
 
+// What the release that last activated the store declares for a name.
+type PriorCollection: send {
+    id: u32,
+    kind: catalog.CatalogKind,
+    key: Bytes,
+    next: u16,
+    value: Option[Bytes]
+}
+
 // The reverse classification (§1.2 "The rollback verdict"): the release the
 // store last activated declared the `before` catalog, and its value schema
 // for a collection is the last number `before` lists. It is refused a
-// collection it does not name, and each value schema the plan appends must
-// resolve against its own. Schema bytes carry no defaults, so a field only
-// it has decides `Depends`.
+// collection it does not name and one whose kind or key is not its own, and
+// each value schema the plan appends must resolve against its own. Schema
+// bytes carry no defaults, so a field only it has decides `Depends`. An index
+// or a collection only it has is not a refusal: its `Migrate` drops the
+// indexes it does not declare, rebuilds the ones that differ or are missing,
+// and creates a missing collection.
 fn rollback_verdict(before: pages.PageTree, after: pages.PageTree) -> Result[Rollback, Error] {
-    // A catalog name is scoped by its CatalogKind.  Looking up by the display
-    // name alone lets a Table incarnation accidentally match a Cell, Log,
-    // Sequence, or Index with the same name.
-    let mut names: List[(catalog.CatalogKind, String, u32)] = list.new()
-    let mut latest: Map[u32, Bytes] = map.new()
-    let mut numbers: Map[u32, u16] = map.new()
-    let mut keys: Map[u32, Bytes] = map.new()
-    let mut matched: Map[u32, ()] = map.new()
+    let mut prior: Map[String, PriorCollection] = map.new()
     let mut old_rows = pages.open_page_range(before, None, true, false, None)?
     while let Some((key, raw)) = catalog.next_page_range(mut old_rows)? forever {
+        let kind = catalog.checked_kind(key, raw)?
+        // An index name is scoped to its table and may equal a collection's.
+        if kind == IndexKind {
+            continue
+        }
         let stored = decode_catalog(raw)?
-        list.push(
-            mut names,
-            (catalog.checked_kind(key, raw)?, catalog.catalog_collection_name(key)?, stored.id),
-        )
-        map.insert(mut numbers, stored.id, stored.next)
-        map.insert(mut keys, stored.id, clone(stored.key))
+        let mut value: Option[Bytes] = None
         for schema in stored.schemas {
             if schema.number + 1 == stored.next {
-                map.insert(mut latest, stored.id, clone(schema.schema))
+                value = Some(clone(schema.schema))
             }
         }
+        map.insert(
+            mut prior,
+            catalog.catalog_collection_name(key)?,
+            PriorCollection(
+                id: stored.id,
+                kind: kind,
+                key: clone(stored.key),
+                next: stored.next,
+                value: take value,
+            ),
+        )
     }
     let mut refused: List[EvolutionRefusal] = list.new()
     let mut depends: List[EvolutionRefusal] = list.new()
@@ -918,32 +934,27 @@ fn rollback_verdict(before: pages.PageTree, after: pages.PageTree) -> Result[Rol
         let stored = decode_catalog(raw)?
         let name = catalog.catalog_collection_name(key)?
         let kind = catalog.checked_kind(key, raw)?
-        if std.string.starts_with(name, "hirsel.") {
+        if kind == IndexKind || std.string.starts_with(name, "hirsel.") {
             continue
         }
         // A table written as a new incarnation keeps its name under a new id (I3),
         // and every number it lists is new.
-        let mut earlier: Option[u32] = None
-        for i in 0 .. list.len(names) {
-            if names[i].0 == kind && names[i].1 == name {
-                earlier = Some(names[i].2)
-            }
+        let earlier = map.get(prior, name)
+        let whole: Option[RefusalReason] = match earlier {
+            None => Some(CollectionNotDeclared),
+            Some(held) => if held.kind != kind {
+                Some(KindChanged)
+            } else if held.key != stored.key {
+                Some(KeyChanged)
+            } else {
+                None
+            },
         }
-        let Some(old_id) = earlier else {
-            let mut changed_kind = false
-            for entry in names {
-                if entry.1 == name && entry.0 != kind {
-                    changed_kind = true
-                }
-            }
+        if let Some(take reason) = take whole {
             list.push(
                 mut refused,
                 EvolutionRefusal(
-                    reason: if changed_kind {
-                        KindChanged
-                    } else {
-                        CollectionNotDeclared
-                    },
+                    reason: take reason,
                     collection: take name,
                     index: None,
                     path: string.new(),
@@ -955,41 +966,14 @@ fn rollback_verdict(before: pages.PageTree, after: pages.PageTree) -> Result[Rol
             )
             continue
         }
-        map.insert(mut matched, old_id, ())
-        let Some(previous) = map.get(latest, old_id) else {
+        let Some(held) = earlier else {
             continue
         }
-        let Some(previous_key) = map.get(keys, old_id) else {
+        let Some(previous) = held.value else {
             continue
         }
-        if previous_key != stored.key {
-            let mut shown_previous = string.new()
-            string.push(mut shown_previous, "key:")
-            string.push(mut shown_previous, "\(previous_key:x)")
-            let mut shown_stored = string.new()
-            string.push(mut shown_stored, "key:")
-            string.push(mut shown_stored, "\(stored.key:x)")
-            list.push(
-                mut refused,
-                EvolutionRefusal(
-                    reason: KeyChanged,
-                    collection: clone(name),
-                    index: if kind == IndexKind {
-                        Some(clone(name))
-                    } else {
-                        None
-                    },
-                    path: string.new(),
-                    schema: None,
-                    rows: 0,
-                    stored: take shown_previous,
-                    declared: take shown_stored,
-                ),
-            )
-            continue
-        }
-        let first_new = if old_id == stored.id {
-            schema_count(numbers, old_id)
+        let first_new: u16 = if held.id == stored.id {
+            held.next
         } else {
             0
         }
@@ -1006,30 +990,6 @@ fn rollback_verdict(before: pages.PageTree, after: pages.PageTree) -> Result[Rol
                 }
             }
         }
-    }
-    // A previous-release collection or index that disappeared from the new
-    // catalog cannot be opened during rollback.  Account for drops explicitly.
-    for entry in names {
-        if std.string.starts_with(entry.1, "hirsel.") || map.contains(matched, entry.2) {
-            continue
-        }
-        list.push(
-            mut refused,
-            EvolutionRefusal(
-                reason: CollectionNotDeclared,
-                collection: clone(entry.1),
-                index: if entry.0 == IndexKind {
-                    Some(string.from("index"))
-                } else {
-                    None
-                },
-                path: string.new(),
-                schema: None,
-                rows: 0,
-                stored: string.new(),
-                declared: string.new(),
-            ),
-        )
     }
     if list.len(refused) != 0 {
         return Ok(Refused(take refused))
