@@ -115,12 +115,25 @@ fn number(buf: Bytes, mut pos: u64, mut ok: bool) -> u64 {
     0
 }
 
-// Each row as the distance from the one before and its site.
-fn put_source(mut out: Bytes, s: member.CodeSource) {
-    ir.put_word_le(mut out, s.base)
+fn put_source(mut out: Bytes, s: member.CodeSource, slots: Option[View[List[u32]]]) -> bool {
+    if let Some(callees) = slots && s.base != 0 {
+        let Some(slot) = callee_slot(callees, source_slot(s.base)) else {
+            return false
+        }
+        ir.put_word_le(mut out, int.widen::[u32, u64](slot))
+    } else {
+        ir.put_word_le(mut out, s.base)
+    }
     wr32(mut out, list.len(s.inlined))
     for i in s.inlined {
-        ir.put_word_le(mut out, i.base)
+        if let Some(callees) = slots {
+            let Some(slot) = callee_slot(callees, source_slot(i.base)) else {
+                return false
+            }
+            ir.put_word_le(mut out, int.widen::[u32, u64](slot))
+        } else {
+            ir.put_word_le(mut out, i.base)
+        }
         wr32(mut out, int.widen(i.call))
     }
     wr32(mut out, list.len(s.stops))
@@ -135,6 +148,7 @@ fn put_source(mut out: Bytes, s: member.CodeSource) {
         put_number(mut out, int.widen(r.at))
         prev = r.insn
     }
+    true
 }
 
 fn code_source(buf: Bytes, mut pos: u64, mut ok: bool) -> member.CodeSource {
@@ -208,12 +222,24 @@ fn code_source(buf: Bytes, mut pos: u64, mut ok: bool) -> member.CodeSource {
     member.CodeSource(base: base, inlined: take inlined, rows: take rows, stops: take stops)
 }
 
-fn put_literals(mut out: Bytes, uses: List[member.LiteralUse]) {
+fn put_literals(
+    mut out: Bytes,
+    uses: List[member.LiteralUse],
+    slots: Option[View[List[u32]]],
+) -> bool {
     wr32(mut out, list.len(uses))
     for u in uses {
         wr32(mut out, u.field)
-        ir.put_word_le(mut out, u.literal)
+        if let Some(callees) = slots {
+            let Some(slot) = callee_slot(callees, literal_callee(u.literal)) else {
+                return false
+            }
+            ir.put_word_le(mut out, slot)
+        } else {
+            ir.put_word_le(mut out, u.literal)
+        }
     }
+    true
 }
 
 fn literal_uses(buf: Bytes, mut pos: u64, mut ok: bool) -> List[member.LiteralUse] {
@@ -313,6 +339,20 @@ fn encode_member(mut out: Bytes, m: member.Member) {
     let e = view m.exec
     ir.put_word_le(mut out, e.frame)
     ir.put_word_le(mut out, e.status)
+    put_execution_offsets(mut out, e)
+    if !put_source(mut out, e.source, None) || !put_literals(mut out, e.literals, None) {
+        fail("unmapped member source")
+    }
+}
+
+fn put_execution_offsets(mut out: Bytes, e: member.Exec) {
+    list.reserve(
+        mut out,
+        16
+            + list.len(e.insns)
+            + 4 * (list.len(e.calls) + list.len(e.returns))
+            + 8 * list.len(e.fails),
+    )
     wr32(mut out, list.len(e.insns))
     let mut prev = 0u64
     for v in e.insns {
@@ -337,8 +377,83 @@ fn encode_member(mut out: Bytes, m: member.Member) {
         wr32(mut out, f.insn)
         wr32(mut out, f.site)
     }
-    put_source(mut out, e.source)
-    put_literals(mut out, e.literals)
+}
+
+// Each swizzle widens four successive prefix bytes into little-endian words.
+const STEP_LOW: Inline[
+    u64,
+    4,
+] = [0xFFFFFFFFFFFFFF00, 0xFFFFFFFFFFFFFF01, 0xFFFFFFFFFFFFFF02, 0xFFFFFFFFFFFFFF03]
+
+const STEP_HIGH: Inline[
+    u64,
+    4,
+] = [0xFFFFFFFFFFFFFF04, 0xFFFFFFFFFFFFFF05, 0xFFFFFFFFFFFFFF06, 0xFFFFFFFFFFFFFF07]
+
+fn instruction_offsets(buf: Bytes, mut at: u64, end: u64, mut ok: bool) -> List[u64] {
+    let n = rd32(buf, mut at, mut ok)
+    if !ok || end > list.len(buf) || at > end || n > end - at {
+        ok = false
+        return []
+    }
+    let mut insns: List[u64] = list.with_capacity(n)
+    let mut off = 0u64
+    let mut left = n
+    let pick_low: Simd[u8, 32] = simd.cast(simd.from(STEP_LOW))
+    let pick_high: Simd[u8, 32] = simd.cast(simd.from(STEP_HIGH))
+    while left >= 8 {
+        let steps: u64 = ir.word_le(buf, at)
+        if steps & 0xE0E0E0E0E0E0E0E0 != 0 {
+            break
+        }
+        // Eight deltas of at most 31 sum to less than 256, so no carry crosses a byte.
+        let sums = int.wrapping_mul(steps, 0x0101010101010101u64)
+        let packed: Simd[u64, 2] = simd.splat(sums)
+        let steps8: Simd[u8, 16] = simd.cast(packed)
+        let low: Simd[u64, 4] = simd.cast(simd.swizzle(steps8, pick_low))
+        let high: Simd[u64, 4] = simd.cast(simd.swizzle(steps8, pick_high))
+        let base: Simd[u64, 4] = simd.splat(off)
+        list.put_lanes(mut insns, simd.wrapping_add(base, low), 4)
+        list.put_lanes(mut insns, simd.wrapping_add(base, high), 4)
+        off += sums >> 56
+        at += 8
+        left -= 8
+    }
+    while left != 0 {
+        if at >= end {
+            ok = false
+            return []
+        }
+        let step = buf[at]
+        at += 1
+        if step == 255 {
+            if end - at < 4 {
+                ok = false
+                return []
+            }
+            off = int.widen(ir.word_le::[u32](buf, at))
+            at += 4
+        } else {
+            off += int.widen(step)
+        }
+        list.push(mut insns, off)
+        left -= 1
+    }
+    take insns
+}
+
+fn member_offsets(buf: Bytes, mut at: u64, end: u64, mut ok: bool) -> List[u64] {
+    let n = rd32(buf, mut at, mut ok)
+    if !ok || end > list.len(buf) || at > end || n > (end - at) / 4 {
+        ok = false
+        return []
+    }
+    let mut out: List[u64] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.widen(ir.word_le::[u32](buf, at)))
+        at += 4
+    }
+    take out
 }
 
 fn decode_member(
@@ -412,7 +527,9 @@ fn decode_member(
         }
     }
     let rlen = rd32(buf, mut pos, mut ok)
-    let mut refs: List[member.Reference] = ir.empty_list()
+    let mut refs: List[
+        member.Reference,
+    ] = list.with_capacity(rows_left(rlen, pos, list.len(buf), 29))
     for _ in 0u64 .. rlen {
         let b = rd8(buf, mut pos, mut ok)
         let kb = b & 15u8
@@ -496,31 +613,13 @@ fn decode_member(
     }
     let frame = rd64(buf, mut pos, mut ok)
     let status = rd64(buf, mut pos, mut ok)
-    let ilen = rd32(buf, mut pos, mut ok)
-    let mut insns: List[u64] = list.with_capacity(ilen)
-    let mut prev = 0u64
-    for _ in 0u64 .. ilen {
-        let d = rd8(buf, mut pos, mut ok)
-        let v = if d < 255 {
-            prev + int.widen(d)
-        } else {
-            rd32(buf, mut pos, mut ok)
-        }
-        ir.push(mut insns, v)
-        prev = v
-    }
-    let clen = rd32(buf, mut pos, mut ok)
-    let mut calls: List[u64] = ir.empty_list()
-    for _ in 0u64 .. clen {
-        ir.push(mut calls, rd32(buf, mut pos, mut ok))
-    }
-    let retlen = rd32(buf, mut pos, mut ok)
-    let mut returns: List[u64] = ir.empty_list()
-    for _ in 0u64 .. retlen {
-        ir.push(mut returns, rd32(buf, mut pos, mut ok))
-    }
+    let insns = instruction_offsets(buf, mut pos, list.len(buf), mut ok)
+    let calls = member_offsets(buf, mut pos, list.len(buf), mut ok)
+    let returns = member_offsets(buf, mut pos, list.len(buf), mut ok)
     let flen = rd32(buf, mut pos, mut ok)
-    let mut fails: List[member.FailSite] = ir.empty_list()
+    let mut fails: List[
+        member.FailSite,
+    ] = list.with_capacity(rows_left(flen, pos, list.len(buf), 8))
     for _ in 0u64 .. flen {
         let insn = rd32(buf, mut pos, mut ok)
         let site = rd32(buf, mut pos, mut ok)
@@ -642,8 +741,13 @@ fn placed_source(take s: member.CodeSource, callees: List[u32], mut ok: bool) ->
 }
 
 fn canonicalize_body(body: ir.Body, id: u32) -> (ir.Body, List[u32]) {
-    let mut callees: List[u32] = [id]
     let mut canon = ir.dup(body)
+    let callees = number_body(mut canon, id)
+    (take canon, take callees)
+}
+
+fn number_body(mut canon: ir.Body, id: u32) -> List[u32] {
+    let mut callees: List[u32] = [id]
     for k in 0u64 .. list.len(canon.calls) {
         match canon.calls[k].callee {
             ir.Direct(f) => {
@@ -676,7 +780,7 @@ fn canonicalize_body(body: ir.Body, id: u32) -> (ir.Body, List[u32]) {
         }
     }
     number_sources(mut canon, mut callees)
-    (take canon, take callees)
+    take callees
 }
 
 // A member of a kernel module is stored under the approval it was built with, so a link under
@@ -690,7 +794,20 @@ fn canonical_digest(
     id: u32,
     target: u8,
 ) -> Option[(Digest, List[u32])] {
-    let (take canon, take callees) = canonicalize_body(body, id)
+    let mut canon = ir.dup(body)
+    let callees = number_body(mut canon, id)
+    Some((numbered_digest(m, c, key, canon, queries, id, target)?, take callees))
+}
+
+fn numbered_digest(
+    m: source.syntax.Module,
+    c: check.Checked,
+    key: MemberKey,
+    canon: ir.Body,
+    queries: List[u32],
+    id: u32,
+    target: u8,
+) -> Option[Digest] {
     let mut digest = member_digest(key, canon, target)?
     if !list.is_empty(queries) {
         let mut observed: Bytes = [66, 78, 68, 1]
@@ -704,7 +821,7 @@ fn canonical_digest(
     if i < list.len(m.functions) && check.bound_kernels(m, int.widen(m.functions[i].unit)) {
         digest = check.approved_digest(c.approval, digest)
     }
-    Some((digest, take callees))
+    Some(digest)
 }
 
 fn callee_slot(callees: List[u32], f: u32) -> Option[u32] {
@@ -840,44 +957,12 @@ fn encode_canonical_member(mut out: Bytes, m: member.Member, id: u32, callees: L
     let e = view m.exec
     ir.put_word_le(mut out, e.frame)
     ir.put_word_le(mut out, e.status)
-    wr32(mut out, list.len(e.insns))
-    let mut prev = 0u64
-    for v in e.insns {
-        if v >= prev && v - prev < 255 {
-            ir.push(mut out, ir.narrow(v - prev))
-        } else {
-            ir.put_byte(mut out, 255u8)
-            wr32(mut out, v)
-        }
-        prev = v
-    }
-    wr32(mut out, list.len(e.calls))
-    for v in e.calls {
-        wr32(mut out, v)
-    }
-    wr32(mut out, list.len(e.returns))
-    for v in e.returns {
-        wr32(mut out, v)
-    }
-    wr32(mut out, list.len(e.fails))
-    for f in e.fails {
-        wr32(mut out, f.insn)
-        wr32(mut out, f.site)
-    }
-    let Some(source) = slotted_source(e.source, callees) else {
+    put_execution_offsets(mut out, e)
+    if !put_source(mut out, e.source, Some(view callees))
+        || !put_literals(mut out, e.literals, Some(view callees)) {
         ir.truncate(mut out, start)
         return false
     }
-    put_source(mut out, source)
-    let mut uses = ir.dup(e.literals)
-    for k in 0u64 .. list.len(uses) {
-        let Some(slot) = callee_slot(callees, literal_callee(uses[k].literal)) else {
-            ir.truncate(mut out, start)
-            return false
-        }
-        uses[k].literal = slot
-    }
-    put_literals(mut out, uses)
     true
 }
 
@@ -1073,29 +1158,9 @@ fn decode_canonical_member(
     }
     let frame = rd64(buf, mut pos, mut ok)
     let status = rd64(buf, mut pos, mut ok)
-    let ilen = rd32(buf, mut pos, mut ok)
-    let mut insns: List[u64] = list.with_capacity(rows_left(ilen, pos, end, 1))
-    let mut prev = 0u64
-    for _ in 0u64 .. ilen {
-        let d = rd8(buf, mut pos, mut ok)
-        let v = if d < 255 {
-            prev + int.widen(d)
-        } else {
-            rd32(buf, mut pos, mut ok)
-        }
-        ir.push(mut insns, v)
-        prev = v
-    }
-    let clen = rd32(buf, mut pos, mut ok)
-    let mut calls: List[u64] = list.with_capacity(rows_left(clen, pos, end, 4))
-    for _ in 0u64 .. clen {
-        ir.push(mut calls, rd32(buf, mut pos, mut ok))
-    }
-    let retlen = rd32(buf, mut pos, mut ok)
-    let mut returns: List[u64] = list.with_capacity(rows_left(retlen, pos, end, 4))
-    for _ in 0u64 .. retlen {
-        ir.push(mut returns, rd32(buf, mut pos, mut ok))
-    }
+    let insns = instruction_offsets(buf, mut pos, end, mut ok)
+    let calls = member_offsets(buf, mut pos, end, mut ok)
+    let returns = member_offsets(buf, mut pos, end, mut ok)
     let flen = rd32(buf, mut pos, mut ok)
     let mut fails: List[member.FailSite] = list.with_capacity(rows_left(flen, pos, end, 8))
     for _ in 0u64 .. flen {
@@ -1327,11 +1392,23 @@ fn row_key(digest: Digest, m: member.Member) -> Digest {
 
 // The key of the row that holds the code of `digest` in the form this build uses.
 fn saved_key(index: Map[Digest, MemberRef], digest: Digest, omit_frames: bool) -> Option[Digest] {
+    if map.is_empty(index) {
+        return None
+    }
+    if map.contains(index, digest) {
+        return Some(digest)
+    }
+    let leaf = leaf_key(digest, omit_frames)
+    if map.contains(index, leaf) {
+        return Some(leaf)
+    }
     let guarded = guarded_key(digest)
-    for key in [digest, leaf_key(digest, omit_frames), guarded, leaf_key(guarded, omit_frames)] {
-        if map.contains(index, key) {
-            return Some(key)
-        }
+    if map.contains(index, guarded) {
+        return Some(guarded)
+    }
+    let both = guarded_key(leaf)
+    if map.contains(index, both) {
+        return Some(both)
     }
     None
 }

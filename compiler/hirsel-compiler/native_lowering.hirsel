@@ -127,8 +127,6 @@ type PreparedMember {
 }
 
 type FactCache {
-    delta: Option[DeltaWork],
-    walk: Option[(Batch, List[member.Member])],
     prepared: Map[u32, PreparedMember],
     has_saved: bool,
     same_layout: bool,
@@ -163,8 +161,6 @@ type FactCache {
 
 fn empty_fact_cache() -> FactCache {
     FactCache(
-        delta: None,
-        walk: None,
         prepared: map.new(),
         has_saved: false,
         same_layout: false,
@@ -2851,6 +2847,38 @@ fn rebind_linked(batch: Batch, row: PlannedMember, mut item: member.Member) -> b
     true
 }
 
+fn packed_observation(
+    facts: SavedFacts,
+    raw: Bytes,
+    cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    mut marks: check.TypeMarks,
+) -> Option[Option[Digest]] {
+    let pool = after_list(raw, after_list(raw, OUTSIDE_AT, READ_WIDTH), 4)
+    let site = after_list(raw, pool, 32)
+    let mut embedded: List[u64] = []
+    for k in 0u64 .. count_at(raw, OUTSIDE_AT) {
+        let read = packed_fact(facts, raw, k)?
+        if read.kind == lower.EMBEDDED {
+            ir.push(mut embedded, int.widen(read.slot))
+        }
+    }
+    if count_at(raw, site) != 0 {
+        let expected = ir.slice_list(raw, site + 8, after_list(raw, site + 4, 1))
+        if option.is_none(string.view_utf8(expected))
+            || !site_matches(cache, m, c, i, expected, embedded, mut marks) {
+            return None
+        }
+    }
+    if count_at(raw, pool) == 1 {
+        Some(Some(digest_at(raw, pool + 4)))
+    } else {
+        Some(None)
+    }
+}
+
 fn delta_columns(
     mut s: Session,
     m: source.syntax.Module,
@@ -2974,8 +3002,31 @@ fn delta_columns(
         for id in plan.observed {
             let n = list.len(c.signatures)
             let mut i: u64 = int.widen(id)
-            let proof = if i < n {
-                delta_proof(s.inputs, i)?
+            let pool = if i < n {
+                if let Some(proof) = view s.inputs.fn_proofs[i] {
+                    if let Some(expected) = view proof.site {
+                        let mut embedded: List[u64] = []
+                        for read in proof.outside {
+                            if read.kind == lower.EMBEDDED {
+                                ir.push(mut embedded, int.widen(read.slot))
+                            }
+                        }
+                        if !site_matches(
+                            cache,
+                            m,
+                            c,
+                            i,
+                            string.as_bytes(expected),
+                            embedded,
+                            mut marks,
+                        ) {
+                            return None
+                        }
+                    }
+                    proof.pool_digest
+                } else {
+                    packed_observation(facts, proof_bytes(facts, i)?, cache, m, c, i, mut marks)?
+                }
             } else {
                 if i - n >= list.len(p.helpers) {
                     return None
@@ -2986,27 +3037,14 @@ fn delta_columns(
                     return None
                 }
                 i = int.widen(helper.1)
-                unpack_discovery(facts, raw)?
+                packed_observation(facts, raw, cache, m, c, i, mut marks)?
             }
-            if let Some(pool) = proof.pool_digest {
-                if check.statics_pool_digest(c, mut idx) != pool {
-                    // Re-lower this observer and verify its canonical code
-                    // and operands before keeping its slot.
+            if let Some(expected) = pool {
+                if check.statics_pool_digest(c, mut idx) != expected {
                     if int.widen::[u32, u64](id) >= n || check.left_unread(m, c, i) {
                         return None
                     }
                     edited_ids[i] = 3
-                }
-            }
-            if let Some(expected) = view proof.site {
-                let mut embedded: List[u64] = []
-                for read in proof.outside {
-                    if read.kind == lower.EMBEDDED {
-                        ir.push(mut embedded, int.widen(read.slot))
-                    }
-                }
-                if !site_matches(cache, m, c, i, string.as_bytes(expected), embedded, mut marks) {
-                    return None
                 }
             }
         }
@@ -3108,7 +3146,7 @@ fn delta_columns(
                     lower.is_finalizer_helper(p.helpers[i - n].0)
                         || lower.is_fn_helper(p.helpers[i - n].0)
                 ) {
-            let Ok(take core) = lower.core(m, c, row.id, mut p) else {
+            let Ok(mut core) = lower.core(m, c, row.id, mut p) else {
                 return None
             }
             if !list.is_empty(core.helpers) || lower.has_needed_bodies(p.needed_bodies) {
@@ -3117,10 +3155,8 @@ fn delta_columns(
             let Some((encoder, _)) = view batch.next.prior else {
                 return None
             }
-            let (
-                key,
-                callees,
-            ) = canonical_digest(
+            let callees = number_body(mut core.body, row.id)
+            let key = numbered_digest(
                 m,
                 c,
                 encoder,
@@ -3163,27 +3199,19 @@ fn delta_columns(
     ir.push(mut breaks, list.len(plan.order))
     lower.return_plan(mut p, mut plan.columns)
     lap(mut at, mut spans.discover)
-    let base = plan.base
-    let mut cache = empty_fact_cache()
-    cache
-        .delta = Some(DeltaWork(
+    let work = DeltaWork(
         plan: take plan,
         dirty: take dirty,
         clean: take clean,
         breaks: take breaks,
         checked: replace(mut batch.next.checked, []),
         spans: take spans,
-    ))
+    )
     Some(ColumnPlan(
-        cache: take cache,
-        facts: no_saved_facts(),
-        decoded: 0,
         target: batch.target,
         object: batch.next.object,
-        base: Some(base),
-        program: take p,
-        index: take idx,
-        probes: lower.probes(),
+        check_all: p.check_all,
+        work: SettledDelta(take p, take work),
     ))
 }
 
@@ -3219,15 +3247,24 @@ fn walk_slot(plan: LoweringPlanSummary, slot: u64) -> u64 {
 // The placement walk follows the ordered targets in the final machine
 // code. A changed lowering can have the same edges but emit different
 // calls, so compare those targets before retaining the permutation.
-fn same_targets(batch: Batch, old: PlannedMember, item: member.Member) -> bool {
-    let Some(take previous) = planned_code(batch, old) else {
-        return false
+fn same_targets(previous: member.Member, item: member.Member) -> bool {
+    let mut next = 0u64
+    for r in item.refs {
+        if let member.Function(_) = r.target {
+            while next < list.len(previous.refs) {
+                if let member.Function(_) = previous.refs[next].target {
+                    break
+                }
+                next += 1
+            }
+            if next == list.len(previous.refs) || previous.refs[next].target != r.target {
+                return false
+            }
+            next += 1
+        }
     }
-    if list.len(previous.refs) != list.len(item.refs) {
-        return false
-    }
-    for i in 0u64 .. list.len(item.refs) {
-        if previous.refs[i].target != item.refs[i].target {
+    for k in next .. list.len(previous.refs) {
+        if let member.Function(_) = previous.refs[k].target {
             return false
         }
     }
@@ -3370,7 +3407,16 @@ fn compile_delta(
                 lap(mut at, mut batch.spans.compile)
                 take made
             }
-            placed = placed && same_targets(batch, plan.order[k], item)
+            if placed {
+                if linked {
+                    let old = view members[first + slot]
+                    placed = old.header.origin == member.Function(id) && same_targets(old, item)
+                } else if let Some(take old) = planned_code(batch, plan.order[k]) {
+                    placed = same_targets(old, item)
+                } else {
+                    placed = false
+                }
+            }
             plan.order[k].fingerprint = proof.fingerprint
             plan.order[k].callees = take callees
             plan.order[k].frame = item.exec.frame
