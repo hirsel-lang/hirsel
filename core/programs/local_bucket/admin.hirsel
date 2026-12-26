@@ -324,6 +324,7 @@ pub fn dispatch(
         headers: take req_headers,
         body: take req_body,
     ) = take req
+    remove_retired(mut engine)
     let bytes_in = list.len(req_body)
     if is_streaming_aws4(req_headers) {
         let resp = s3_error(501u16, "NotImplemented")
@@ -662,7 +663,6 @@ fn past_retention(retention_ms: Option[u64], retired_ms: u64, now_ms: u64) -> bo
 pub fn expire_noncurrent(
     mut engine: Engine,
     now_ms: u64,
-    preserve_branches: List[String],
 ) -> Result[ExpireStats, EngineError] waits {
     let retention_ms = match noncurrent_days_for(engine.config.protection) {
         Some(days) => Some(int.saturating_mul(int.widen(days), MS_PER_DAY)),
@@ -723,17 +723,13 @@ pub fn expire_noncurrent(
     let (expired_versions, expired_markers) = match outcome {
         Ok(Committed(done)) => {
             sync_ticket(mut engine.db, engine.config.fsync, done.ticket)?
+            retire_unreferenced(mut engine, done.ticket)
             done.value
         },
         Ok(_) => return Error(InvalidConfig(string.from("expire_noncurrent failed"))),
         Error(take e) => return Error(Store(take e)),
     }
-    let gc = gc_orphan_blobs(mut engine, preserve_branches)?
-    Ok(ExpireStats(
-        expired_versions: expired_versions,
-        expired_markers: expired_markers,
-        deleted_blobs: gc.deleted_blobs,
-    ))
+    Ok(ExpireStats(expired_versions: expired_versions, expired_markers: expired_markers))
 }
 
 pub fn snapshot(mut engine: Engine, name: String) -> Result[(), EngineError] waits {
@@ -930,6 +926,7 @@ pub fn rewind(mut engine: Engine, snapshot_name: String) -> Result[(), EngineErr
         Ok(Committed(done)) => {
             sync_ticket(mut engine.db, engine.config.fsync, done.ticket)?
             engine.branch = main
+            retire_unreferenced(mut engine, done.ticket)
             Ok(())
         },
         Ok(_) => Error(InvalidConfig(string.from("rewind write failed"))),
@@ -955,7 +952,9 @@ pub fn delete_snapshot(mut engine: Engine, name: String) -> Result[(), EngineErr
         Ok(t) => t,
         Error(take e) => return Error(Store(take e)),
     }
-    sync_ticket(mut engine.db, engine.config.fsync, ticket)
+    sync_ticket(mut engine.db, engine.config.fsync, ticket)?
+    retire_unreferenced(mut engine, ticket)
+    Ok(())
 }
 
 fn collect_branch_blobs(
@@ -1010,17 +1009,10 @@ fn collect_branch_blobs(
     }
 }
 
-pub fn gc_orphan_blobs(
-    mut engine: Engine,
-    preserve_branches: List[String],
-) -> Result[GcStats, EngineError] waits {
-    // All live branches and snapshots in `engine.db` are preserved as GC roots;
-    // `preserve_branches` is retained for API compatibility.
-    let _ = list.len(preserve_branches)
-    let mut live: Map[String, ()] = map.new()
-    for b in store.branches(engine.db) {
-        collect_branch_blobs(mut engine.db, b, engine.tables, mut live)?
-    }
+// Every blob that no row of any branch names. A snapshot is a branch, and an upload's
+// parts are rows of its branch. Commands run one at a time and a new row only ever names
+// a new blob or one a branch already holds, so a blob listed here stays unreferenced.
+fn unreferenced_blobs(mut engine: Engine) -> Result[(u64, List[String]), EngineError] waits {
     let mut entries: List[std.dir.Entry] = list.new()
     match std.dir.list(engine.blobs_dir, mut entries, None) {
         Ok(()) => {},
@@ -1029,21 +1021,189 @@ pub fn gc_orphan_blobs(
             NotUtf8,
         ) => return Error(InvalidConfig(string.from("blobs_dir contains non-utf8 entry"))),
     }
-    let mut scanned = 0u64
-    let mut deleted = 0u64
+    let mut unlisted: List[String] = list.new()
     for e in entries {
-        if string.starts_with(e.name, TMP_PREFIX) {
-            continue
+        if string.starts_with(e.name, BLOB_PREFIX) {
+            list.push(mut unlisted, string.from(e.name))
         }
-        scanned += 1
-        if !map.contains(live, e.name) {
-            if let Ok(()) = host.remove(engine.blobs_dir, e.name) {
-                deleted += 1
-            }
+    }
+    let scanned = list.len(unlisted)
+    // Blobs beside an index that never took a write point to a lost index, not to garbage.
+    if scanned == 0u64 || !index_written(mut engine)? {
+        return Ok((scanned, list.new()))
+    }
+    let mut live: Map[String, ()] = map.new()
+    for b in store.branches(engine.db) {
+        collect_branch_blobs(mut engine.db, b, engine.tables, mut live)?
+    }
+    let mut out: List[String] = list.new()
+    for id in unlisted {
+        if !map.contains(live, id) {
+            list.push(mut out, clone(id))
+        }
+    }
+    Ok((scanned, take out))
+}
+
+fn index_written(mut engine: Engine) -> Result[bool, EngineError] waits {
+    let main = store.main_branch(engine.db)
+    let out = store.run_on(
+        mut engine.db,
+        main,
+        None,
+        clone(engine.tables),
+        fn(mut tx: store.Tx, t: Tables) -> Result[bool, store.Error] {
+            Ok(option.is_some(store.cell_fetch(tx, t.meta)?))
+        },
+    )
+    match out {
+        Ok(Committed(done)) => Ok(done.value),
+        Ok(_) => Error(InvalidConfig(string.from("gc scan failed"))),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+/// Removes what a crash left between a blob's rename and its row's commit, or between a
+/// commit that dropped a blob and its removal. Only for an engine that serves nothing
+/// yet: a response in flight may still have to open its blob.
+pub fn gc_orphan_blobs(mut engine: Engine) -> Result[GcStats, EngineError] waits {
+    let (scanned, orphans) = unreferenced_blobs(mut engine)?
+    let mut deleted = 0u64
+    for id in orphans {
+        if let Ok(()) = host.remove(engine.blobs_dir, id) {
+            deleted += 1
         }
     }
     if deleted > 0u64 && engine.config.fsync {
         let _ = host.sync_dir(engine.blobs_dir)
     }
     Ok(GcStats(scanned_blobs: scanned, deleted_blobs: deleted))
+}
+
+type DroppedEnv {
+    tables: Tables,
+    blob: DroppedBlob,
+}
+
+// Whether a branch still names the blob. A row keeps its bucket and key for life, so only
+// the rows at the blob's own site can.
+fn names_blob_tx(tx: store.Tx, e: DroppedEnv) -> Result[bool, store.Error] {
+    match view e.blob.site {
+        PartSite(at) => {
+            if let Some(take row) = store.fetch(tx, e.tables.parts, clone(at))? {
+                if let Blob(id) = view row.payload {
+                    return Ok(id == e.blob.id)
+                }
+            }
+        },
+        ObjectSite(at) => {
+            if let Some(take row) = store.fetch(tx, e.tables.objects, clone(at))? {
+                if let Blob(id) = view row.payload {
+                    if id == e.blob.id {
+                        return Ok(true)
+                    }
+                }
+            }
+            let lo: store.Bound[
+                VersionKey,
+            ] = Included(VersionKey(bucket: clone(at.bucket), key: clone(at.key), seq: 0u64))
+            let mut rows = store.range(tx, e.tables.versions, lo, Unbounded)?
+            while let Some((take vk, take row)) = store.next_in(tx, mut rows)? {
+                if vk.bucket != at.bucket || vk.key != at.key {
+                    break
+                }
+                if let Retired(payload: Blob(id), ..) = view row.kind {
+                    if id == e.blob.id {
+                        return Ok(true)
+                    }
+                }
+            }
+        },
+    }
+    Ok(false)
+}
+
+// A branch that cannot be read counts as naming the blob.
+fn still_named(mut engine: Engine, blob: DroppedBlob) -> bool waits {
+    for b in store.branches(engine.db) {
+        let out = store.run_on(
+            mut engine.db,
+            b,
+            None,
+            DroppedEnv(tables: clone(engine.tables), blob: clone(blob)),
+            fn(mut tx: store.Tx, e: DroppedEnv) -> Result[bool, store.Error] {
+                names_blob_tx(tx, e)
+            },
+        )
+        match out {
+            Ok(Committed(done)) if !done.value => (),
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn retire_blob(mut engine: Engine, take id: String, ticket: store.Ticket, grace_ms: u64) {
+    if list.len(engine.retired) - engine.retired_head < RETIRED_MAX {
+        let after = std.clock.deadline_after_ms(host.mono_ns(engine.clock), grace_ms)
+        list.push(mut engine.retired, RetiredBlob(id: take id, ticket: ticket, after: after))
+    }
+}
+
+// Call with the ticket of the commit that dropped the rows.
+fn release_dropped(mut engine: Engine, dropped: List[DroppedBlob], ticket: store.Ticket) waits {
+    for blob in dropped {
+        if still_named(mut engine, blob) {
+            continue
+        }
+        match view blob.site {
+            // Only the engine reads a part, so nothing waits for its file.
+            PartSite(
+                _,
+            ) if engine.config.fsync => remove_blob_best_effort(engine.blobs_dir, blob.id),
+            PartSite(_) => retire_blob(mut engine, clone(blob.id), ticket, 0u64),
+            ObjectSite(_) => retire_blob(mut engine, clone(blob.id), ticket, READER_GRACE_MS),
+        }
+    }
+    remove_retired(mut engine)
+}
+
+// For an operation that drops rows in bulk. What it cannot list waits for the next open.
+fn retire_unreferenced(mut engine: Engine, ticket: store.Ticket) waits {
+    if let Ok((_, take orphans)) = unreferenced_blobs(mut engine) {
+        for id in orphans {
+            retire_blob(mut engine, clone(id), ticket, READER_GRACE_MS)
+        }
+    }
+}
+
+// Removes the retired blobs whose grace is over and whose commit is durable: a crash must
+// not bring back a row without its blob.
+fn remove_retired(mut engine: Engine) waits {
+    let total = list.len(engine.retired)
+    if engine.retired_head == total {
+        return
+    }
+    let now = host.mono_ns(engine.clock)
+    if engine.retired[engine.retired_head].after > now {
+        return
+    }
+    let _ = store.acknowledge(mut engine.db)
+    while engine.retired_head < total && engine.retired[engine.retired_head].after <= now {
+        let Ok(
+            true,
+        ) = store.ticket_acknowledged(engine.db, engine.retired[engine.retired_head].ticket) else {
+            break
+        }
+        remove_blob_best_effort(engine.blobs_dir, engine.retired[engine.retired_head].id)
+        engine.retired_head += 1
+    }
+    if engine.retired_head * 2u64 >= total {
+        let mut rest: List[RetiredBlob] = list.with_capacity(total - engine.retired_head)
+        for i in engine.retired_head .. total {
+            list.push(mut rest, clone(engine.retired[i]))
+        }
+        engine.retired = take rest
+        engine.retired_head = 0u64
+    }
 }

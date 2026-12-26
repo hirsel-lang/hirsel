@@ -27,6 +27,8 @@ pub opaque type Engine {
     ledger_bytes: u64,
     ledger_total: u64,
     next_req_seq: u64,
+    retired: List[RetiredBlob],
+    retired_head: u64,
 }
 
 fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -89,7 +91,6 @@ pub fn open(
     let index_dir = ensure_dir(root, "index")?
     let blobs_root = ensure_dir(root, "blobs")?
     let tmp_dir = ensure_dir(root, "tmp")?
-    let _ = sweep_staging_orphans(blobs_root, tmp_dir)?
 
     let share = if config.store_share == 0u64 {
         DEFAULT_STORE_SHARE
@@ -125,8 +126,10 @@ pub fn open(
         return Error(take e)
     }
 
+    // The Store's writer lock is held from here on, so no other engine owns a staged file.
+    let _ = sweep_staging_orphans(blobs_root, tmp_dir)?
     let main = store.main_branch(db)
-    Ok(Engine(
+    let mut engine = Engine(
         db: take db,
         branch: main,
         tables: take tables,
@@ -147,7 +150,12 @@ pub fn open(
         ledger_bytes: 0u64,
         ledger_total: 0u64,
         next_req_seq: 1u64,
-    ))
+        retired: list.new(),
+        retired_head: 0u64,
+    )
+    // A sweep that fails keeps its blobs for the next open.
+    let _ = gc_orphan_blobs(mut engine)
+    Ok(take engine)
 }
 
 pub fn close(take engine: Engine) -> Result[(), EngineError] waits {
@@ -474,12 +482,13 @@ fn retire_current_tx(
     key_bytes: Bytes,
     versioned: bool,
     now_ms: u64,
-) -> Result[Option[ObjectRow], store.Error] {
+    mut dropped: List[DroppedBlob],
+) -> Result[(), store.Error] {
     let obj_key = ObjectKey(bucket: string.from(bucket), key: clone(key_bytes))
     let Some(take old) = store.fetch(tx, tables.objects, clone(obj_key))? else {
-        return Ok(None)
+        return Ok(())
     }
-    let _ = store.delete(mut tx, tables.objects, obj_key)?
+    let _ = store.delete(mut tx, tables.objects, clone(obj_key))?
     if versioned {
         let seq = meta.next_seq
         meta.next_seq += 1
@@ -494,8 +503,10 @@ fn retire_current_tx(
             VersionKey(bucket: string.from(bucket), key: clone(key_bytes), seq: seq),
             vrow,
         )?
+    } else if let Blob(id) = view old.payload {
+        list.push(mut dropped, DroppedBlob(id: string.from(id), site: ObjectSite(take obj_key)))
     }
-    Ok(Some(take old))
+    Ok(())
 }
 
 fn check_write_conditions_tx(
@@ -510,6 +521,7 @@ fn check_write_conditions_tx(
     versioned: bool,
     now_ms: u64,
     fault: s3.sim.Fault,
+    mut dropped: List[DroppedBlob],
 ) -> Result[Option[(u16, String)], store.Error] {
     match fault {
         Conflict if option.is_some(if_match) => {
@@ -518,7 +530,7 @@ fn check_write_conditions_tx(
         DeleteConflict if option.is_some(if_none_match) => {
             let obj_key = ObjectKey(bucket: string.from(bucket), key: clone(key_bytes))
             if store.contains(tx, tables.objects, obj_key)? {
-                let _ = retire_current_tx(
+                retire_current_tx(
                     mut tx,
                     tables,
                     mut meta,
@@ -526,6 +538,7 @@ fn check_write_conditions_tx(
                     key_bytes,
                     versioned,
                     now_ms,
+                    mut dropped,
                 )?
                 if versioned {
                     let seq = meta.next_seq
@@ -616,7 +629,8 @@ fn commit_put_object(
         engine.branch,
         None,
         env,
-        fn(mut tx: store.Tx, e: PutEnv) -> Result[CasResult, store.Error] {
+        fn(mut tx: store.Tx, e: PutEnv) -> Result[(CasResult, List[DroppedBlob]), store.Error] {
+            let mut dropped: List[DroppedBlob] = list.new()
             let mut m = read_meta_tx(tx, e.tables.meta)?
             if let Some(
                 (status, code),
@@ -632,11 +646,12 @@ fn commit_put_object(
                 e.versioned,
                 e.now_ms,
                 e.fault,
+                mut dropped,
             )? {
                 store.cell_set(mut tx, e.tables.meta, m)?
-                return Ok(CasErr(status: status, code: take code))
+                return Ok((CasErr(status: status, code: take code), take dropped))
             }
-            let _ = retire_current_tx(
+            retire_current_tx(
                 mut tx,
                 e.tables,
                 mut m,
@@ -644,6 +659,7 @@ fn commit_put_object(
                 e.key_bytes,
                 e.versioned,
                 e.now_ms,
+                mut dropped,
             )?
             let etag = format_etag(m.next_etag, e.digest)
             m.next_etag += 1
@@ -670,13 +686,14 @@ fn commit_put_object(
                 row,
             )?
             store.cell_set(mut tx, e.tables.meta, m)?
-            Ok(CasOk(etag: take etag, version: take version))
+            Ok((CasOk(etag: take etag, version: take version), take dropped))
         },
     )
     match take outcome {
         Ok(Committed(take done)) => {
-            let store.Done(value: take res, ticket: ticket, ..) = take done
+            let store.Done(value: (take res, take dropped), ticket: ticket, ..) = take done
             sync_ticket(mut engine.db, engine.config.fsync, ticket)?
+            release_dropped(mut engine, dropped, ticket)
             match take res {
                 CasOk(etag: take tag, version: take ver) => {
                     let mut resp = wire_response_text(200u16, "")
@@ -700,12 +717,8 @@ fn commit_put_object(
             }
             Ok(s3_error(500u16, "InternalError"))
         },
-        Error(take e) => {
-            if let Some(id) = view staged_blob {
-                remove_blob_best_effort(engine.blobs_dir, id)
-            }
-            Error(Store(take e))
-        },
+        // The row may have reached the journal: the staged blob waits for the next open's sweep.
+        Error(take e) => Error(Store(take e)),
     }
 }
 
@@ -865,9 +878,10 @@ fn handle_delete_plain(
         engine.branch,
         None,
         env,
-        fn(mut tx: store.Tx, e: DeleteEnv) -> Result[String, store.Error] {
+        fn(mut tx: store.Tx, e: DeleteEnv) -> Result[(String, List[DroppedBlob]), store.Error] {
+            let mut dropped: List[DroppedBlob] = list.new()
             let mut m = read_meta_tx(tx, e.tables.meta)?
-            let _ = retire_current_tx(
+            retire_current_tx(
                 mut tx,
                 e.tables,
                 mut m,
@@ -875,6 +889,7 @@ fn handle_delete_plain(
                 e.key_bytes,
                 e.versioned,
                 e.now_ms,
+                mut dropped,
             )?
             let marker_id = if e.versioned {
                 let seq = m.next_seq
@@ -892,13 +907,14 @@ fn handle_delete_plain(
                 string.new()
             }
             store.cell_set(mut tx, e.tables.meta, m)?
-            Ok(take marker_id)
+            Ok((take marker_id, take dropped))
         },
     )
     match take outcome {
         Ok(Committed(take done)) => {
-            let store.Done(value: take marker_id, ticket: ticket, ..) = take done
+            let store.Done(value: (take marker_id, take dropped), ticket: ticket, ..) = take done
             sync_ticket(mut engine.db, engine.config.fsync, ticket)?
+            release_dropped(mut engine, dropped, ticket)
             let mut resp = wire_response_text(204u16, "")
             if string.byte_len(marker_id) > 0u64 {
                 map.insert(
@@ -915,7 +931,10 @@ fn handle_delete_plain(
     }
 }
 
-type PurgeOutcome: send = PurgeDeleted(String) | PurgeNotFound | PurgeCurrentUnsupported
+type PurgeOutcome: send =
+    PurgeDeleted(String, List[DroppedBlob])
+    | PurgeNotFound
+    | PurgeCurrentUnsupported
 
 type PurgeEnv {
     tables: Tables,
@@ -954,6 +973,7 @@ fn handle_delete_version(
                 }
             }
             let mut found_seq: Option[u64] = None
+            let mut dropped: List[DroppedBlob] = list.new()
             {
                 let lo: store.Bound[
                     VersionKey,
@@ -976,6 +996,16 @@ fn handle_delete_version(
                     }
                     if vrow.version == e.version_id {
                         found_seq = Some(vk.seq)
+                        if let Retired(payload: Blob(id), ..) = view vrow.kind {
+                            let site = ObjectKey(
+                                bucket: string.from(e.bucket),
+                                key: clone(e.key_bytes),
+                            )
+                            list.push(
+                                mut dropped,
+                                DroppedBlob(id: string.from(id), site: ObjectSite(take site)),
+                            )
+                        }
                         break
                     }
                 }
@@ -988,7 +1018,7 @@ fn handle_delete_version(
                 e.tables.versions,
                 VersionKey(bucket: string.from(e.bucket), key: clone(e.key_bytes), seq: seq),
             )?
-            Ok(PurgeDeleted(string.from(e.version_id)))
+            Ok(PurgeDeleted(string.from(e.version_id), take dropped))
         },
     )
     match take outcome {
@@ -996,7 +1026,8 @@ fn handle_delete_version(
             let store.Done(value: take res, ticket: ticket, ..) = take done
             sync_ticket(mut engine.db, engine.config.fsync, ticket)?
             match take res {
-                PurgeDeleted(take vid) => {
+                PurgeDeleted(take vid, take dropped) => {
+                    release_dropped(mut engine, dropped, ticket)
                     let mut resp = wire_response_text(204u16, "")
                     map.insert(mut resp.headers, string.from("x-amz-version-id"), take vid)
                     Ok(take resp)

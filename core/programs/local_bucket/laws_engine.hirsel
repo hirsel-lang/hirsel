@@ -1179,13 +1179,11 @@ fn law_faults_ledger_snapshot_rewind_and_expiry(
     list.append(mut expected_multi, part2_data)
     assert(result.unwrap(local_bucket.materialize_body(eng, r_mget.body)) == expected_multi)
 
-    let mut keep_branches: List[String] = list.new()
-    list.push(mut keep_branches, string.from("s1"))
     let future_ms = int.saturating_add(
         host.wall_ms(c),
         int.saturating_mul(8u64, local_bucket.MS_PER_DAY),
     )
-    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, future_ms, keep_branches))
+    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, future_ms))
     assert(exp.expired_versions >= 2u64)
     assert(exp.expired_markers >= 1u64)
 
@@ -1592,7 +1590,7 @@ fn lifecycle_case(
         host.wall_ms(c),
         int.saturating_mul(400u64, local_bucket.MS_PER_DAY),
     )
-    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, later, list.new()))
+    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, later))
     result.unwrap(local_bucket.close(take eng))
     if rule != (versions > 0u64) || sweeps != (markers > 0u64) {
         return Error(
@@ -1670,8 +1668,7 @@ fn law_blob_ids_survive_restart_and_rewind(root: Dir, c: Clock, r: Random, tasks
     ))
     assert(read.status == 200u16)
     assert(result.unwrap(local_bucket.materialize_body(reopened, read.body)) == body)
-    let stats = result.unwrap(local_bucket.gc_orphan_blobs(mut reopened, ["saved"]))
-    assert(stats.scanned_blobs == 1025 && stats.deleted_blobs == 1024)
+    assert(stored_blobs(dir) == 1u64)
     result.unwrap(local_bucket.close(take reopened))
 }
 
@@ -1774,7 +1771,7 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
     cfg.fsync = false
     let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take cfg))
 
-    // (a) Put > 64 KiB object, snapshot "s1", overwrite and delete on main, run GC & expiry with [].
+    // (a) Put > 64 KiB object, snapshot "s1", overwrite, delete and expire on main, then reopen.
     let orig = filled_bytes(70000u64, 41u8)
     let replacement = filled_bytes(70000u64, 99u8)
     let put1 = result
@@ -1799,16 +1796,17 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
     ))
     assert(del_main.status == 204u16)
 
-    let gc1 = result.unwrap(local_bucket.gc_orphan_blobs(mut eng, []))
-    assert(gc1.deleted_blobs == 0u64)
-
     let future_ms = int.saturating_add(
         host.wall_ms(c),
         int.saturating_mul(30u64, local_bucket.MS_PER_DAY),
     )
-    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, future_ms, []))
+    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, future_ms))
     assert(exp.expired_versions >= 2u64)
-    assert(exp.deleted_blobs == 1u64)
+    result.unwrap(local_bucket.close(take eng))
+    let mut again = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    again.fsync = false
+    let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take again))
+    assert(stored_blobs(dir) == 1u64)
 
     result.unwrap(local_bucket.rewind(mut eng, "s1"))
     let read_back = result
@@ -1827,8 +1825,335 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
     cfg2.fsync = false
     let mut eng2 = result.unwrap(local_bucket.open(tasks, bad_dir, c, r, take cfg2))
     result.unwrap(std.dir.remove_all(bad_dir, "blobs"))
-    let Error(_) = local_bucket.gc_orphan_blobs(mut eng2, []) else {
+    let Error(_) = local_bucket.gc_orphan_blobs(mut eng2) else {
         fail("gc_orphan_blobs must propagate blobs_dir listing errors instead of Ok(GcStats(0, 0))")
     }
     result.unwrap(local_bucket.close(take eng2))
+}
+
+fn stored_blobs(root: Dir) -> u64 waits {
+    let blobs = result.unwrap(host.open_dir(root, "blobs"))
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(blobs, mut entries, None))
+    let mut n = 0u64
+    for e in entries {
+        if string.starts_with(e.name, "b-") {
+            n += 1
+        }
+    }
+    n
+}
+
+// The rows a branch should hold. Each stored body has its own number, which also seeds its
+// bytes, so the numbers reachable from any branch count the files that must exist.
+type ModelUpload {
+    id: String,
+    key: u64,
+    parts: Map[u64, (u64, String)]
+}
+
+type ModelBranch {
+    name: String,
+    objects: Map[u64, (u64, List[u64])],
+    uploads: List[ModelUpload]
+}
+
+type BlobStep: key =
+    Put
+    | Delete
+    | Begin
+    | Part
+    | Abort
+    | Complete
+    | Fork
+    | Switch
+    | Rewind
+    | Drop
+    | Reopen
+
+fn blob_steps() -> List[BlobStep] {
+    [Put, Delete, Begin, Part, Abort, Complete, Fork, Switch, Rewind, Drop, Reopen]
+}
+
+fn model_body(seeds: List[u64]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for seed in seeds {
+        list.append(
+            mut out,
+            filled_bytes(local_bucket.INLINE_MAX_BYTES + 1, int.narrow(seed % 251u64)),
+        )
+    }
+    take out
+}
+
+fn model_blobs(branches: List[ModelBranch]) -> u64 {
+    let mut live: Map[u64, ()] = map.new()
+    for b in branches {
+        for (_, (number, _)) in b.objects {
+            map.insert(mut live, number, ())
+        }
+        for u in b.uploads {
+            for (_, (number, _)) in u.parts {
+                map.insert(mut live, number, ())
+            }
+        }
+    }
+    map.len(live)
+}
+
+fn blob_config(key: Secret[Bytes]) -> local_bucket.Config {
+    let mut cfg = local_bucket.default_config("bkt", "us-east-1", "AKIABLOBS", secret.share(key))
+    cfg.protection = VersioningOff
+    take cfg
+}
+
+fn blob_ask(
+    mut eng: local_bucket.Engine,
+    key: Secret[Bytes],
+    method: String,
+    target: String,
+    take body: Bytes,
+) -> local_bucket.WireResponse waits {
+    let wire = signed_wire("AKIABLOBS", key, "us-east-1", method, target, [], take body)
+    result.unwrap(local_bucket.dispatch(mut eng, take wire))
+}
+
+fn body_is(
+    eng: local_bucket.Engine,
+    body: local_bucket.ResponseBody,
+    seeds: List[u64],
+) -> bool waits {
+    match local_bucket.materialize_body(eng, body) {
+        Ok(data) => data == model_body(seeds),
+        Error(_) => false,
+    }
+}
+
+fn check_objects(
+    mut eng: local_bucket.Engine,
+    key: Secret[Bytes],
+    branch: ModelBranch,
+) -> Result[(), String] waits {
+    for k in 0u64 .. 2 {
+        let got = blob_ask(mut eng, key, "GET", "/bkt/k\(k)", [])
+        match map.get(branch.objects, k) {
+            Some((_, seeds)) => match local_bucket.materialize_body(eng, got.body) {
+                Ok(data) if got.status == 200 && data == model_body(seeds) => (),
+                _ => return Error("\(branch.name) lost the body of k\(k)"),
+            },
+            None if got.status == 404 => (),
+            None => return Error("\(branch.name) still serves k\(k)"),
+        }
+    }
+    Ok(())
+}
+
+fn complete_upload(
+    mut eng: local_bucket.Engine,
+    key: Secret[Bytes],
+    u: ModelUpload,
+    mut seeds: List[u64],
+) -> local_bucket.WireResponse waits {
+    let mut xml = string.from("<CompleteMultipartUpload>")
+    for (n, (number, etag)) in u.parts {
+        string.push(mut xml, "<Part><PartNumber>\(n)</PartNumber><ETag>\(etag)</ETag></Part>")
+        list.push(mut seeds, number)
+    }
+    string.push(mut xml, "</CompleteMultipartUpload>")
+    blob_ask(mut eng, key, "POST", "/bkt/k\(u.key)?uploadId=\(u.id)", string.into_bytes(take xml))
+}
+
+// Completes every open upload of a throwaway fork, which reads each part back.
+fn check_branches(
+    mut eng: local_bucket.Engine,
+    key: Secret[Bytes],
+    branches: List[ModelBranch],
+) -> Result[(), String] waits {
+    for b in branches {
+        result.unwrap(local_bucket.use_branch(mut eng, b.name))
+        check_objects(mut eng, key, b)?
+        for u in b.uploads {
+            if map.len(u.parts) == 0 {
+                continue
+            }
+            result.unwrap(local_bucket.fork_branch(mut eng, b.name, "probe"))
+            result.unwrap(local_bucket.use_branch(mut eng, "probe"))
+            let mut seeds: List[u64] = list.new()
+            let done = complete_upload(mut eng, key, u, mut seeds)
+            let got = blob_ask(mut eng, key, "GET", "/bkt/k\(u.key)", [])
+            if done.status != 200 || !body_is(eng, got.body, seeds) {
+                return Error("\(b.name) lost a part of upload \(u.id)")
+            }
+            result.unwrap(local_bucket.use_branch(mut eng, b.name))
+            result.unwrap(local_bucket.delete_snapshot(mut eng, "probe"))
+        }
+    }
+    Ok(())
+}
+
+fn blob_case(take case: std.prop.Case[List[(u64, u64, u64)], ()]) -> Result[(), String] waits {
+    let std.prop.Case(value: take steps, tasks, ..) = take case
+    let (c, take ticks) = provide.clock(0, 1796644800000)
+    let mut hand = take ticks
+    let r = provide.random(7)
+    let (root, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 33554432)
+    let key = make_secret("local-bucket-secret-key-blobs-01")
+    let mut eng = result.unwrap(local_bucket.open(tasks, root, c, r, blob_config(key)))
+    let mut model: List[
+        ModelBranch,
+    ] = [ModelBranch(name: "main", objects: map.new(), uploads: list.new())]
+    let all_steps = blob_steps()
+    let mut at = 0u64
+    let mut fresh = 0u64
+    let mut now = 0u64
+    let mut written = false
+    let mut spare = 0u64
+    for (op, a, b) in steps {
+        let step = all_steps[op]
+        let k = a % 2
+        let old = clone(model[at].objects)
+        let mut held: List[(u64, local_bucket.ResponseBody)] = list.new()
+        for (seen, _) in old {
+            let got = blob_ask(mut eng, key, "GET", "/bkt/k\(seen)", [])
+            let local_bucket.WireResponse(body: take body, ..) = take got
+            list.push(mut held, (seen, take body))
+        }
+        let uploads = list.len(model[at].uploads)
+        let mut reopen = false
+        written = written || step == Put || step == Delete || step == Begin
+        match step {
+            Put => {
+                fresh += 1
+                let put = blob_ask(mut eng, key, "PUT", "/bkt/k\(k)", model_body([fresh]))
+                assert(put.status == 200)
+                map.insert(mut model[at].objects, k, (fresh, [fresh]))
+            },
+            Delete => {
+                let gone = blob_ask(mut eng, key, "DELETE", "/bkt/k\(k)", [])
+                assert(gone.status == 204)
+                let _ = map.remove(mut model[at].objects, k)
+            },
+            Begin => {
+                let begun = blob_ask(mut eng, key, "POST", "/bkt/k\(k)?uploads=", [])
+                let text = body_text(eng, begun)
+                let (_, rest) = option.unwrap(string.split_once(text, "<UploadId>"))
+                let (id, _) = option.unwrap(string.split_once(rest, "</UploadId>"))
+                list.push(
+                    mut model[at].uploads,
+                    ModelUpload(id: string.from(id), key: k, parts: map.new()),
+                )
+            },
+            Part if uploads > 0 => {
+                fresh += 1
+                let u = a % uploads
+                let target = "/bkt/k\(model[at].uploads[u].key)?partNumber=\(b + 1)&uploadId=\(model[at].uploads[u].id)"
+                let sent = blob_ask(mut eng, key, "PUT", target, model_body([fresh]))
+                assert(sent.status == 200)
+                map.insert(
+                    mut model[at].uploads[u].parts,
+                    b + 1,
+                    (fresh, map_str(sent.headers, "ETag")),
+                )
+            },
+            Abort if uploads > 0 => {
+                let u = list.remove(mut model[at].uploads, a % uploads)
+                let gone = blob_ask(mut eng, key, "DELETE", "/bkt/k\(u.key)?uploadId=\(u.id)", [])
+                assert(gone.status == 204)
+            },
+            Complete if uploads > 0 && map.len(model[at].uploads[a % uploads].parts) > 0 => {
+                let u = list.remove(mut model[at].uploads, a % uploads)
+                let mut seeds: List[u64] = list.new()
+                let done = complete_upload(mut eng, key, u, mut seeds)
+                assert(done.status == 200)
+                fresh += 1
+                map.insert(mut model[at].objects, u.key, (fresh, take seeds))
+            },
+            Fork => {
+                fresh += 1
+                let name = "s\(fresh)"
+                result.unwrap(local_bucket.snapshot(mut eng, name))
+                let mut twin = clone(model[at])
+                twin.name = take name
+                list.push(mut model, take twin)
+            },
+            Switch => {
+                at = a % list.len(model)
+                result.unwrap(local_bucket.use_branch(mut eng, model[at].name))
+            },
+            Rewind if list.len(model) > 1 => {
+                let from = 1 + a % (list.len(model) - 1)
+                result.unwrap(local_bucket.rewind(mut eng, model[from].name))
+                let mut twin = clone(model[from])
+                twin.name = string.from("main")
+                model[0] = take twin
+                at = 0
+                written = true
+                spare = 0
+            },
+            Drop if list.len(model) > 1 => {
+                let gone = 1 + a % (list.len(model) - 1)
+                if gone != at {
+                    result.unwrap(local_bucket.delete_snapshot(mut eng, model[gone].name))
+                    let _ = list.remove(mut model, gone)
+                    if written {
+                        spare = 0
+                    }
+                    if at > gone {
+                        at -= 1
+                    }
+                }
+            },
+            Reopen => {
+                reopen = true
+            },
+            _ => (),
+        }
+        // A response that left the engine before the step still reads its whole body.
+        for (seen, body) in held {
+            let (_, seeds) = option.unwrap(map.get(old, seen))
+            if !body_is(eng, body, seeds) {
+                return Error("a step cut off a running GET of k\(seen)")
+            }
+        }
+        if reopen {
+            // Dropped objects are still in their grace, and a crash hit a PUT after its rename.
+            result.unwrap(local_bucket.close(take eng))
+            let blobs = result.unwrap(host.open_dir(root, "blobs"))
+            result.unwrap(local_bucket.write_blob(blobs, "b-crashed", b"x", true))
+            eng = result.unwrap(local_bucket.open(tasks, root, c, r, blob_config(key)))
+            // An index that never took a write may have replaced a lost one, so it proves nothing.
+            spare = if written {
+                0
+            } else {
+                1
+            }
+            if stored_blobs(root) != model_blobs(model) + spare {
+                return Error("open left \(stored_blobs(root)) blobs for \(model_blobs(model))")
+            }
+            check_branches(mut eng, key, model)?
+            result.unwrap(local_bucket.use_branch(mut eng, model[at].name))
+        }
+        now += local_bucket.READER_GRACE_MS * 1000000
+        clock.advance_to(mut hand, now)
+        check_objects(mut eng, key, model[at])?
+        if stored_blobs(root) != model_blobs(model) + spare {
+            return Error("\(stored_blobs(root)) blobs stored for \(model_blobs(model))")
+        }
+    }
+    check_branches(mut eng, key, model)?
+    result.unwrap(local_bucket.close(take eng))
+    drop(take root)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn law_blob_files_follow_the_rows_of_every_branch(tasks: Tasks) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 120
+    cfg.max_shrinks = 100
+    cfg.case_bytes = 335544320
+    cfg.case_steps = 100000000000
+    let step = std.prop.triple(std.prop.u64_in(0, 10), std.prop.u64_in(0, 5), std.prop.u64_in(0, 2))
+    std.prop.check_tasks(tasks, (), cfg, std.prop.list_of(take step, 1, 40), blob_case)
 }

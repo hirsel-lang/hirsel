@@ -242,7 +242,10 @@ fn handle_upload_part(
         engine.branch,
         None,
         env,
-        fn(mut tx: store.Tx, e: UploadPartEnv) -> Result[Option[String], store.Error] {
+        fn(
+            mut tx: store.Tx,
+            e: UploadPartEnv,
+        ) -> Result[Option[(String, List[DroppedBlob])], store.Error] {
             let Some(
                 upload,
             ) = store.fetch(
@@ -258,18 +261,28 @@ fn handle_upload_part(
             let mut m = read_meta_tx(tx, e.tables.meta)?
             let etag = format_etag(m.next_etag, e.digest)
             m.next_etag += 1
+            let part_key = PartKey(
+                bucket: string.from(e.bucket),
+                upload_id: string.from(e.upload_id),
+                part_number: e.part_num,
+            )
+            let mut dropped: List[DroppedBlob] = list.new()
+            if let Some(take old) = store.fetch(tx, e.tables.parts, clone(part_key))? {
+                if let Blob(id) = view old.payload {
+                    list.push(
+                        mut dropped,
+                        DroppedBlob(id: string.from(id), site: PartSite(clone(part_key))),
+                    )
+                }
+            }
             store.put(
                 mut tx,
                 e.tables.parts,
-                PartKey(
-                    bucket: string.from(e.bucket),
-                    upload_id: string.from(e.upload_id),
-                    part_number: e.part_num,
-                ),
+                part_key,
                 PartRow(etag: clone(etag), size: e.size, payload: clone(e.payload)),
             )?
             store.cell_set(mut tx, e.tables.meta, m)?
-            Ok(Some(take etag))
+            Ok(Some((take etag, take dropped)))
         },
     )
     match take outcome {
@@ -277,7 +290,8 @@ fn handle_upload_part(
             let store.Done(value: take res, ticket: ticket, ..) = take done
             sync_ticket(mut engine.db, engine.config.fsync, ticket)?
             match take res {
-                Some(take tag) => {
+                Some((take tag, take dropped)) => {
+                    release_dropped(mut engine, dropped, ticket)
                     let mut resp = wire_response_text(200u16, "")
                     map.insert(mut resp.headers, string.from("ETag"), take tag)
                     Ok(take resp)
@@ -296,12 +310,8 @@ fn handle_upload_part(
             }
             Ok(s3_error(500u16, "InternalError"))
         },
-        Error(take e) => {
-            if let Some(id) = view staged_blob {
-                remove_blob_best_effort(engine.blobs_dir, id)
-            }
-            Error(Store(take e))
-        },
+        // The row may have reached the journal: the staged blob waits for the next open's sweep.
+        Error(take e) => Error(Store(take e)),
     }
 }
 
@@ -378,6 +388,7 @@ fn delete_upload_and_parts_tx(
     tables: Tables,
     bucket: String,
     upload_id: String,
+    mut dropped: List[DroppedBlob],
 ) -> Result[(), store.Error] {
     let _ = store.delete(
         mut tx,
@@ -401,11 +412,14 @@ fn delete_upload_and_parts_tx(
             part_number: 18446744073709551615u64,
         ))
         let mut rows = store.range(tx, tables.parts, lo, hi)?
-        while let Some((take pk, _)) = store.next_in(tx, mut rows)? {
+        while let Some((take pk, take row)) = store.next_in(tx, mut rows)? {
             if pk.bucket != bucket || pk.upload_id != upload_id {
                 break
             }
             list.push(mut pnums, pk.part_number)
+            if let Blob(id) = view row.payload {
+                list.push(mut dropped, DroppedBlob(id: string.from(id), site: PartSite(take pk)))
+            }
         }
     }
     for n in pnums {
@@ -442,7 +456,7 @@ fn handle_abort_upload(
         engine.branch,
         None,
         env,
-        fn(mut tx: store.Tx, e: AbortUploadEnv) -> Result[bool, store.Error] {
+        fn(mut tx: store.Tx, e: AbortUploadEnv) -> Result[Option[List[DroppedBlob]], store.Error] {
             let Some(
                 upload,
             ) = store.fetch(
@@ -450,20 +464,22 @@ fn handle_abort_upload(
                 e.tables.uploads,
                 UploadKey(bucket: string.from(e.bucket), upload_id: string.from(e.upload_id)),
             )? else {
-                return Ok(false)
+                return Ok(None)
             }
             if upload.key != e.key {
-                return Ok(false)
+                return Ok(None)
             }
-            delete_upload_and_parts_tx(mut tx, e.tables, e.bucket, e.upload_id)?
-            Ok(true)
+            let mut dropped: List[DroppedBlob] = list.new()
+            delete_upload_and_parts_tx(mut tx, e.tables, e.bucket, e.upload_id, mut dropped)?
+            Ok(Some(take dropped))
         },
     )
     match take outcome {
         Ok(Committed(take done)) => {
-            let store.Done(value: ok, ticket: ticket, ..) = take done
+            let store.Done(value: take gone, ticket: ticket, ..) = take done
             sync_ticket(mut engine.db, engine.config.fsync, ticket)?
-            if ok {
+            if let Some(take dropped) = take gone {
+                release_dropped(mut engine, dropped, ticket)
                 Ok(wire_response_text(204u16, ""))
             } else {
                 Ok(s3_error(404u16, "NoSuchUpload"))
@@ -644,7 +660,11 @@ fn handle_complete_upload(
         engine.branch,
         None,
         env_commit,
-        fn(mut tx: store.Tx, e: CompleteCommitEnv) -> Result[CasResult, store.Error] {
+        fn(
+            mut tx: store.Tx,
+            e: CompleteCommitEnv,
+        ) -> Result[(CasResult, List[DroppedBlob]), store.Error] {
+            let mut dropped: List[DroppedBlob] = list.new()
             let Some(
                 u,
             ) = store.fetch(
@@ -652,10 +672,10 @@ fn handle_complete_upload(
                 e.tables.uploads,
                 UploadKey(bucket: string.from(e.bucket), upload_id: string.from(e.upload_id)),
             )? else {
-                return Ok(CasErr(status: 404u16, code: string.from("NoSuchUpload")))
+                return Ok((CasErr(status: 404u16, code: string.from("NoSuchUpload")), take dropped))
             }
             if u.key != e.key {
-                return Ok(CasErr(status: 404u16, code: string.from("NoSuchUpload")))
+                return Ok((CasErr(status: 404u16, code: string.from("NoSuchUpload")), take dropped))
             }
             let kbytes: Bytes = clone(string.as_bytes(e.key))
             let mut m = read_meta_tx(tx, e.tables.meta)?
@@ -673,11 +693,12 @@ fn handle_complete_upload(
                 e.versioned,
                 e.now_ms,
                 e.fault,
+                mut dropped,
             )? {
                 store.cell_set(mut tx, e.tables.meta, m)?
-                return Ok(CasErr(status: status, code: take code))
+                return Ok((CasErr(status: status, code: take code), take dropped))
             }
-            let _ = retire_current_tx(
+            retire_current_tx(
                 mut tx,
                 e.tables,
                 mut m,
@@ -685,6 +706,7 @@ fn handle_complete_upload(
                 kbytes,
                 e.versioned,
                 e.now_ms,
+                mut dropped,
             )?
             let etag = format_etag(m.next_etag, e.digest)
             m.next_etag += 1
@@ -709,15 +731,16 @@ fn handle_complete_upload(
                     payload: clone(e.payload),
                 ),
             )?
-            delete_upload_and_parts_tx(mut tx, e.tables, e.bucket, e.upload_id)?
+            delete_upload_and_parts_tx(mut tx, e.tables, e.bucket, e.upload_id, mut dropped)?
             store.cell_set(mut tx, e.tables.meta, m)?
-            Ok(CasOk(etag: take etag, version: take version))
+            Ok((CasOk(etag: take etag, version: take version), take dropped))
         },
     )
     match take outcome {
         Ok(Committed(take done)) => {
-            let store.Done(value: take res, ticket: ticket, ..) = take done
+            let store.Done(value: (take res, take dropped), ticket: ticket, ..) = take done
             sync_ticket(mut engine.db, engine.config.fsync, ticket)?
+            release_dropped(mut engine, dropped, ticket)
             match take res {
                 CasOk(etag: take tag, version: take ver) => {
                     let mut xml = string.from("<CompleteMultipartUploadResult>")
@@ -749,11 +772,7 @@ fn handle_complete_upload(
             }
             Ok(s3_error(500u16, "InternalError"))
         },
-        Error(take e) => {
-            if let Some(id) = view staged_blob {
-                remove_blob_best_effort(engine.blobs_dir, id)
-            }
-            Error(Store(take e))
-        },
+        // The row may have reached the journal: the staged blob waits for the next open's sweep.
+        Error(take e) => Error(Store(take e)),
     }
 }
