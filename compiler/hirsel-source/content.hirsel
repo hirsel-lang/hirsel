@@ -163,8 +163,7 @@ pub type ForeignArchive {
 }
 
 /// Native archives or System plans on one thread rule (0 any, 1 own, 2 initial), or one
-/// Wasm module with its imports. `binding` is the range of the host binding of revision 3,
-/// empty for revision 1.
+/// Wasm module with its imports and host binding.
 pub type ForeignCode =
     Native(thread: u64, archives: List[ForeignArchive])
     | System(thread: u8, targets: List[system_plan.SystemTargetRow])
@@ -174,8 +173,72 @@ pub type ForeignCode =
         start: u64,
         len: u64,
         imports: List[(String, List[String])],
-        binding: (u64, u64),
+        binding: WasmBinding,
     )
+
+pub type WasmBinding: key {
+    instances: u8,
+    exports: List[(String, String)],
+    results: List[(String, u8, u32)],
+    imported: Option[(String, String, u32, u32)],
+}
+
+pub fn default_wasm() -> WasmBinding {
+    WasmBinding(instances: 0, exports: [], results: [], imported: None)
+}
+
+pub fn guest_symbol(binding: WasmBinding, prefix: String, name: String) -> String {
+    for (header, symbol) in binding.exports {
+        if header == name {
+            return clone(symbol)
+        }
+    }
+    "\(prefix)\(name)"
+}
+
+pub fn guest_bytes(binding: WasmBinding, name: String) -> Option[(u8, u32)] {
+    for (header, layout, cap) in binding.results {
+        if header == name {
+            return Some((layout, cap))
+        }
+    }
+    None
+}
+
+fn binding_text(mut out: Bytes, value: String) {
+    bytebuf.append_uleb(mut out, string.byte_len(value))
+    list.append(mut out, string.as_bytes(value))
+}
+
+pub fn write_wasm_binding(mut out: Bytes, binding: WasmBinding, recipe: bool) {
+    list.push(mut out, binding.instances)
+    list.append(mut out, b"\x00\x00\x00")
+    bytebuf.append_uleb(mut out, list.len(binding.exports))
+    for (name, value) in binding.exports {
+        binding_text(mut out, name)
+        binding_text(mut out, value)
+    }
+    bytebuf.append_uleb(mut out, list.len(binding.results))
+    for (name, layout, cap) in binding.results {
+        binding_text(mut out, name)
+        list.push(mut out, layout)
+        if recipe {
+            list.put_word_le(mut out, cap)
+        } else {
+            bytebuf.append_uleb(mut out, int.widen(cap))
+        }
+    }
+    if let Some((ns, field, initial, maximum)) = view binding.imported {
+        list.push(mut out, 1)
+        binding_text(mut out, ns)
+        binding_text(mut out, field)
+        bytebuf.append_uleb(mut out, int.widen(initial))
+        bytebuf.append_uleb(mut out, int.widen(maximum))
+    } else {
+        list.push(mut out, 0)
+    }
+    list.push(mut out, 0)
+}
 
 /// One foreign module: its components, symbol prefix and code.
 pub type Foreign {
@@ -906,63 +969,66 @@ fn system_library(
 
 // Revision 3 adds the Wasm host binding after its imports. A default
 // binding must use the shorter revision 1 encoding.
-fn wasm_binding(mut r: Reader) -> Result[(), String] {
+fn wasm_binding(mut r: Reader) -> Result[WasmBinding, String] {
     let instances = number(mut r, 2)?
     let memory = text(mut r)?
     let initialize = text(mut r)?
     let loans = text(mut r)?
     let exports = count(mut r)?
+    let mut symbols: Map[String, bool] = map.new()
+    let mut export_rows: List[(String, String)] = list.new()
     let mut last = string.new()
     for _ in 0u64 .. exports {
         let key = text(mut r)?
         let value = text(mut r)?
-        if !before(last, key) || string.is_empty(value) {
+        if !before(last, key) || string.is_empty(value) || option.is_some(map.get(symbols, value)) {
             return Error("invalid Wasm export map")
         }
         last = take key
+        map.insert(mut symbols, clone(value), true)
+        list.push(mut export_rows, (clone(last), take value))
     }
     let results = count(mut r)?
+    let mut result_rows: List[(String, u8, u32)] = list.new()
     last = string.new()
     for _ in 0u64 .. results {
         let key = text(mut r)?
         if !before(last, key) {
             return Error("invalid Wasm byte result map")
         }
-        number(mut r, 1)?
-        small(mut r)?
+        let layout: u8 = int.narrow(number(mut r, 1)?)
+        let cap = small(mut r)?
         last = take key
+        list.push(mut result_rows, (clone(last), layout, cap))
     }
     let imported = number(mut r, 1)?
+    let mut imported_memory: Option[(String, String, u32, u32)] = None
     if imported == 1 {
-        text(mut r)?
-        text(mut r)?
-        small(mut r)?
-        let _ = small(mut r)?
+        let namespace = text(mut r)?
+        let field = text(mut r)?
+        let initial = small(mut r)?
+        let maximum = small(mut r)?
+        if string.is_empty(namespace)
+            || string.is_empty(field)
+            || initial > maximum
+            || maximum > 65536 {
+            return Error("invalid Wasm imported memory limits")
+        }
+        imported_memory = Some((take namespace, take field, initial, maximum))
     }
     let allocator = number(mut r, 1)?
-    if allocator == 1 {
-        small(mut r)?
-        text(mut r)?
-        small(mut r)?
-        number(mut r, 4294967296)?
-        small(mut r)?
-        let place = number(mut r, 1)?
-        number(mut r, 1)?
-        if place == 1 && !string.is_empty(loans) {
-            return Error("conflicting loan allocators")
-        }
+    if allocator == 1 || memory != "" || initialize != "" || loans != "" {
+        return Error("unsupported Wasm host binding")
     }
-    if instances == 0
-        && string.is_empty(memory)
-        && string.is_empty(initialize)
-        && string.is_empty(loans)
-        && exports == 0
-        && results == 0
-        && imported == 0
-        && allocator == 0 {
+    if instances == 0 && exports == 0 && results == 0 && imported == 0 {
         return Error("redundant Wasm binding")
     }
-    Ok(())
+    Ok(WasmBinding(
+        instances: int.narrow(instances),
+        exports: take export_rows,
+        results: take result_rows,
+        imported: take imported_memory,
+    ))
 }
 
 fn foreign_modules(
@@ -1094,9 +1160,10 @@ fn foreign_modules(
                 let from = module(mut r)?
                 list.push(mut imports, (take namespace, take from))
             }
-            let binding = r.at
-            if code == 3 {
+            let binding = if code == 3 {
                 wasm_binding(mut r)?
+            } else {
+                default_wasm()
             }
             Wasm(
                 path: take path,
@@ -1104,7 +1171,7 @@ fn foreign_modules(
                 start: start,
                 len: len,
                 imports: take imports,
-                binding: (binding, r.at),
+                binding: take binding,
             )
         }
         list.push(mut modules, Foreign(module: take m, prefix: take symbols, code: take row))

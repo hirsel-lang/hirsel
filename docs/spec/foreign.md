@@ -1143,12 +1143,11 @@ foreign: Some([
   select the instance lifetime (FFI-13). These declarations, together with the
   import bindings, belong to canonical package content and the recipe.
 
-The current compiler reads rows with `symbols`, `file`, `sha256`, `imports` and
-`instances: Some(Task)`. Checking or packing the package, or a package that depends
-on it, refuses every other field at the row before any header is checked:
-`foreign.M: Wasm field F is not supported yet`, or
-`foreign.M: Wasm instances other than Task are not supported yet`. Other
-members of its workspace are unaffected.
+The current compiler reads `symbols`, `file`, `sha256`, `imports`, `instances`,
+`export`, `byte_results` and `imported_memory`. Explicit `memory`, `initialize`,
+`loans` and `allocator` settings still produce
+`foreign.M: Wasm field F is not supported yet` when checking or packing that
+package or a dependent package. Other workspace members are unaffected.
 
 The [Wasm fixture build](../../core/programs/wasm_laws/build.sh) shows how to produce
 a pinned module. The generated `hirsel inspect --foreign-header P` header uses 32-bit

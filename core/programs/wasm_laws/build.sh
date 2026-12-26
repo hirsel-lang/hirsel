@@ -28,9 +28,10 @@ build() {
         "$stage/box.o" "$stage/box_traps.o" -o "$stage/box.wasm"
     "$objcopy" --add-section=hirsel_abi="$stage/abi.txt" "$stage/box.wasm"
     pin=$(sha256sum "$stage/box.wasm" | cut -d' ' -f1)
-    # Require exactly one pin in the fixture before replacing either file.
+    # Update only the guest built here. Other rows have independent pins.
     awk -v pin="$pin" '
-        /^[[:space:]]*sha256: "[0-9a-f]+",$/ { sub(/"[0-9a-f]+"/, "\"" pin "\""); ++pins }
+        /^[[:space:]]*file:/ { box = ($2 == "\"box.wasm\",") }
+        box && /^[[:space:]]*sha256: "[0-9a-f]+",$/ { sub(/"[0-9a-f]+"/, "\"" pin "\""); ++pins }
         { print }
         END { if (pins != 1) exit 1 }
     ' "$dir/hirsel.hdata" > "$stage/hirsel.hdata"

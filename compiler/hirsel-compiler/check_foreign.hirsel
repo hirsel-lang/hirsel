@@ -40,6 +40,7 @@ pub type ContainedModule {
     file: String,
     sha256: String,
     imports: List[(String, List[String])],
+    binding: source.content.WasmBinding,
     refusal: Option[String],
     data: Option[Bytes]
 }
@@ -107,6 +108,7 @@ fn rooted_code(dir: String, code: ForeignCode) -> ForeignCode {
             file: member_file(dir, wasm.file),
             sha256: ir.dup(wasm.sha256),
             imports: ir.dup(wasm.imports),
+            binding: clone(wasm.binding),
             refusal: ir.dup(wasm.refusal),
             data: ir.dup(wasm.data),
         )),
@@ -171,14 +173,12 @@ pub fn library_foreign(
                 for (_, module) in imports {
                     library_module(module)?
                 }
-                if binding.0 != binding.1 {
-                    return Error("Wasm bindings are not supported yet in store packages")
-                }
                 ContainedCode(ContainedModule(
                     prefix: ir.dup(row.prefix),
                     file: ir.dup(path),
                     sha256: library_pin(encoded, pin),
                     imports: ir.dup(imports),
+                    binding: clone(binding),
                     refusal: None,
                     data: Some(ir.dup(ir.slice_list(encoded, start, start + len))),
                 ))
@@ -262,6 +262,118 @@ fn wasm_imports(
         ir.push(mut out, (ir.dup(namespace), take module))
     }
     Ok(take out)
+}
+
+fn wasm_export_settings(
+    doc: source.hdata.Document,
+    value: source.hdata.NodeId,
+    site: String,
+) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = []
+    let mut mapped: Map[String, bool] = map.new()
+    let Some(node) = cfg_option(doc, value, "export")? else {
+        return Ok(take out)
+    }
+    for (name, raw) in cfg_pairs_of(doc, node, "export")? {
+        let guest = cfg_text(doc, raw)?
+        if string.is_empty(name) || string.is_empty(guest) {
+            return Error(ir.cat2(site, ": Wasm export names must be nonempty"))
+        }
+        if !list.is_empty(out) && order.compare(out[list.len(out) - 1].0, name) != Less {
+            return Error(ir.cat4(site, ": Wasm export names are not in order at `", name, "`"))
+        }
+        if option.is_some(map.get(mapped, guest)) {
+            return Error("\(site): duplicate Wasm export mapping at \(name)")
+        }
+        map.insert(mut mapped, clone(guest), true)
+        ir.push(mut out, (ir.dup(name), take guest))
+    }
+    Ok(take out)
+}
+
+fn wasm_byte_results(
+    doc: source.hdata.Document,
+    value: source.hdata.NodeId,
+    site: String,
+) -> Result[List[(String, u8, u32)], String] {
+    let mut out: List[(String, u8, u32)] = ir.empty_list()
+    let Some(node) = cfg_option(doc, value, "byte_results")? else {
+        return Ok(take out)
+    }
+    for (name, raw) in cfg_pairs_of(doc, node, "byte_results")? {
+        if string.is_empty(name) {
+            return Error(ir.cat2(site, ": Wasm byte result name is empty"))
+        }
+        if !list.is_empty(out) && order.compare(out[list.len(out) - 1].0, name) != Less {
+            return Error(ir.cat4(site, ": Wasm byte result names are not in order at `", name, "`"))
+        }
+        if !cfg_is(doc, raw, source.hdata.CALL, "ByteResult") {
+            return Error(ir.cat4(site, ": Wasm byte result `", name, "` is not ByteResult"))
+        }
+        if let Error(why) = cfg_fields(doc, raw, ["layout", "max_bytes"]) {
+            return Error(ir.cat3(site, ": ", why))
+        }
+        let layout = cfg_get(doc, raw, "layout")?
+        let layout = if cfg_is(doc, layout, source.hdata.NAME, "OffsetLow") {
+            0u8
+        } else if cfg_is(doc, layout, source.hdata.NAME, "LengthLow") {
+            1u8
+        } else {
+            return Error(ir.cat4(site, ": Wasm byte result `", name, "` has an invalid layout"))
+        }
+        let cap = cfg_uint(doc, cfg_get(doc, raw, "max_bytes")?, source.number.U32)?
+        ir.push(mut out, (ir.dup(name), layout, ir.narrow(cap)))
+    }
+    Ok(take out)
+}
+
+fn wasm_imported_memory(
+    doc: source.hdata.Document,
+    value: source.hdata.NodeId,
+    site: String,
+) -> Result[Option[(String, String, u32, u32)], String] {
+    let Some(raw) = cfg_option(doc, value, "imported_memory")? else {
+        return Ok(None)
+    }
+    if !cfg_is(doc, raw, source.hdata.CALL, "PrivateMemory") {
+        return Error(ir.cat2(site, ": imported_memory must be PrivateMemory"))
+    }
+    if let Error(why) = cfg_fields(doc, raw, ["namespace", "field", "initial", "maximum"]) {
+        return Error(ir.cat3(site, ": ", why))
+    }
+    let namespace = cfg_text(doc, cfg_get(doc, raw, "namespace")?)?
+    let field = cfg_text(doc, cfg_get(doc, raw, "field")?)?
+    let initial = cfg_uint(doc, cfg_get(doc, raw, "initial")?, source.number.U32)?
+    let maximum = cfg_uint(doc, cfg_get(doc, raw, "maximum")?, source.number.U32)?
+    if string.is_empty(namespace) || string.is_empty(field) {
+        return Error(ir.cat2(site, ": imported memory namespace and field must be nonempty"))
+    }
+    // Core memory32 admits at most 65536 pages. Keep the explicit limits inside
+    // that bound and require the declared initial to fit its maximum.
+    if initial > maximum || maximum > 65536 {
+        return Error(ir.cat2(site, ": imported memory page limits are invalid"))
+    }
+    Ok(Some((take namespace, take field, ir.narrow(initial), ir.narrow(maximum))))
+}
+
+fn wasm_instances(
+    doc: source.hdata.Document,
+    value: source.hdata.NodeId,
+    site: String,
+) -> Result[u8, String] {
+    let Some(raw) = cfg_option(doc, value, "instances")? else {
+        return Ok(0u8)
+    }
+    if cfg_is(doc, raw, source.hdata.NAME, "Task") {
+        return Ok(0u8)
+    }
+    if cfg_is(doc, raw, source.hdata.NAME, "PerCall") {
+        return Ok(1u8)
+    }
+    if cfg_is(doc, raw, source.hdata.NAME, "Owned") {
+        return Ok(2u8)
+    }
+    Error(ir.cat2(site, ": instances is Task, PerCall or Owned"))
 }
 
 // The module paths `Package.foreign` lists, each with its code, checked against `sources`,
@@ -367,31 +479,15 @@ pub fn foreign_modules(
         ir.push(mut prefixes, (ir.dup(key), ir.dup(symbols)))
         if contained {
             let mut refusal: Option[String] = None
-            for name in [
-                "export",
-                "byte_results",
-                "imported_memory",
-                "allocator",
-                "loans",
-                "memory",
-                "initialize",
-            ] {
+            for name in ["allocator", "loans", "memory", "initialize"] {
                 if refusal == None && option.is_some(cfg_option(doc, value, name)?) {
                     refusal = Some(ir.cat4(site, ": Wasm field `", name, "` is not supported yet"))
                 }
             }
-            if let Some(
-                mode,
-            ) = cfg_option(
-                doc,
-                value,
-                "instances",
-            )? && refusal == None && !cfg_is(doc, mode, source.hdata.NAME, "Task") {
-                refusal = Some(ir.cat2(
-                    site,
-                    ": Wasm instances other than Task are not supported yet",
-                ))
-            }
+            let export = wasm_export_settings(doc, value, site)?
+            let byte_results = wasm_byte_results(doc, value, site)?
+            let imported_memory = wasm_imported_memory(doc, value, site)?
+            let instances = wasm_instances(doc, value, site)?
             // FFI-10's file rule; the module's own shape is FFI-11's, checked when it builds.
             let file = cfg_text(doc, cfg_get(doc, value, "file")?)?
             if !valid_member_path(file, ".wasm") {
@@ -422,6 +518,12 @@ pub fn foreign_modules(
                         file: take file,
                         sha256: take digest,
                         imports: take imports,
+                        binding: source.content.WasmBinding(
+                            exports: take export,
+                            results: take byte_results,
+                            imported: take imported_memory,
+                            instances: instances,
+                        ),
                         refusal: take refusal,
                         data: None,
                     )),
@@ -898,12 +1000,56 @@ fn member_foreign_headers(
 
 // FFI-4..6 on the resolved headers of every foreign function.
 // FFI-7: every function of a pinned interface is declared `waits`.
+fn guest_declarations(m: source.syntax.Module, row: ForeignUnit) -> Result[(), Refusal] {
+    let owned = row.binding.instances == 2
+    let mut names: Map[String, bool] = map.new()
+    let mut symbols: Map[String, bool] = map.new()
+    let mut site = 0u32
+    let mut constructor = false
+    for f in m.functions {
+        if f.unit != row.unit {
+            continue
+        }
+        site = f.name
+        let name = token_text(m, f.name)
+        if owned && name == "instantiate" {
+            constructor = true
+            continue
+        }
+        let symbol = source.content.guest_symbol(row.binding, row.prefix, name)
+        if option.is_some(map.get(symbols, symbol)) {
+            return Error(refuse(m, site, "FFI-10", "duplicate Wasm export mapping for \(symbol)"))
+        }
+        map.insert(mut symbols, take symbol, true)
+        map.insert(mut names, take name, true)
+    }
+    if owned && !constructor {
+        return Error(refuse(m, site, "FFI-13", "an Owned module requires instantiate"))
+    }
+    for (name, _) in row.binding.exports {
+        if option.is_none(map.get(names, name)) {
+            return Error(refuse(m, site, "FFI-10", "export names no guest header \(name)"))
+        }
+    }
+    for (name, _, _) in row.binding.results {
+        if option.is_none(map.get(names, name)) {
+            return Error(refuse(m, site, "FFI-12", "byte_results names no guest header \(name)"))
+        }
+    }
+    Ok(())
+}
+
 // FFI-12: a contained function returns Result[T, foreign.GuestStop] and takes no Dir.
 fn foreign_headers(
     m: source.syntax.Module,
     c: Ctx,
     units: List[ForeignUnit],
 ) -> Result[(), Refusal] {
+    for row in units {
+        if row.contained {
+            guest_declarations(m, row)?
+        }
+    }
     let mut interfaces: List[MarkerUse] = ir.empty_list()
     let mut kinds: List[MarkerUse] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
@@ -960,6 +1106,48 @@ fn foreign_headers(
         }
         let mut release = false
         let mut operands = 1u64
+        let mut instances = 0u8
+        let mut packed_result = false
+        let mut stateful = false
+        for binding in units {
+            if binding.unit != f.unit || !binding.contained {
+                continue
+            }
+            instances = binding.binding.instances
+            let name = token_text(m, f.name)
+            let value = guest_value(m, c, sig.result)
+            packed_result = option.is_some(source.content.guest_bytes(binding.binding, name))
+            if instances == 2 && name == "instantiate" {
+                if list.len(sig.params) != 1
+                    || option.is_none(value)
+                    || marker_argument(m, c, option.unwrap(value), "core.foreign", "Instance")
+                        != Some(interface) {
+                    return Error(refuse(
+                        m,
+                        f.name,
+                        "FFI-13",
+                        "instantiate takes Foreign[I] and returns Result[foreign.Instance[I], foreign.GuestStop]",
+                    ))
+                }
+            } else if instances == 2 {
+                if list.len(sig.params) < 2
+                    || sig.modes[1] != source.syntax.MUT
+                    || marker_argument(m, c, sig.params[1], "core.foreign", "Instance")
+                        != Some(interface) {
+                    return Error(refuse(
+                        m,
+                        f.name,
+                        "FFI-13",
+                        "an Owned function takes mut foreign.Instance[I] after Foreign[I]",
+                    ))
+                }
+                operands = 2
+            }
+        }
+        if instances == 2 && spelled(m, f.name, "instantiate") {
+            continue
+        }
+        let state_at = operands
         for binding in units {
             if binding.unit != f.unit || list.is_empty(binding.callbacks) {
                 continue
@@ -1003,9 +1191,9 @@ fn foreign_headers(
                             "host state must be mutable owned data",
                         ))
                     }
-                    if list.len(sig.params) < 2
-                        || sig.params[1] != s
-                        || sig.modes[1] != source.syntax.MUT {
+                    if list.len(sig.params) <= state_at
+                        || sig.params[state_at] != s
+                        || sig.modes[state_at] != source.syntax.MUT {
                         return Error(refuse(
                             m,
                             f.name,
@@ -1013,7 +1201,8 @@ fn foreign_headers(
                             "a stateful header takes matching mutable host state after Foreign",
                         ))
                     }
-                    operands = 2
+                    stateful = true
+                    operands = state_at + 1
                 }
                 if m.functions[int.widen(target)].waits && !f.waits {
                     return Error(refuse(
@@ -1035,8 +1224,14 @@ fn foreign_headers(
             if system && t == types.DIR {
                 return Error(refuse(m, at, "FFI-5", "a System function takes no Dir"))
             }
+            if wasm && option.is_some(marker_argument(m, c, t, "core.foreign", "Instance")) {
+                return Error(refuse(m, at, "FFI-13", "unexpected instance operand"))
+            }
             if let Some(kind) = marker_argument(m, c, t, "core.foreign", "Ptr") {
-                if operands == 2 {
+                if instances == 1 {
+                    return Error(refuse(m, at, "FFI-13", "PerCall takes no handles"))
+                }
+                if stateful {
                     return Error(refuse(m, at, "FFI-12", "a stateful interface has no handles"))
                 }
                 if mode != source.syntax.PLAIN && mode != source.syntax.TAKE {
@@ -1079,12 +1274,35 @@ fn foreign_headers(
                 ))
             }
             r = value
+            if option.is_some(marker_argument(m, c, r, "core.foreign", "Instance")) {
+                return Error(refuse(
+                    m,
+                    f.name,
+                    "FFI-13",
+                    "only Owned instantiate returns an instance",
+                ))
+            }
+            if packed_result != (types.element(c.tys, r) == Some(types.U8)) {
+                return Error(refuse(
+                    m,
+                    result_at,
+                    "FFI-12",
+                    "a Bytes header requires a matching byte_results declaration",
+                ))
+            }
         }
-        if int.widen(r) >= types.FIRST_COMPOSITE {
+        if packed_result {
+            if release {
+                return Error(refuse(m, result_at, "FFI-12", "a release cannot return Bytes"))
+            }
+        } else if int.widen(r) >= types.FIRST_COMPOSITE {
             let types.OptionOf(p) = c.tys[int.widen(r)] else {
                 return Error(refuse(m, result_at, "FFI-5", "result is not a foreign ABI type"))
             }
-            if operands == 2 {
+            if instances == 1 {
+                return Error(refuse(m, result_at, "FFI-13", "PerCall makes no handles"))
+            }
+            if stateful {
                 return Error(refuse(m, result_at, "FFI-12", "a stateful interface has no handles"))
             }
             let Some(kind) = marker_argument(m, c, p, "core.foreign", "Ptr") else {
@@ -1094,7 +1312,7 @@ fn foreign_headers(
         } else if r != types.UNIT && !abi_scalar(r) {
             return Error(refuse(m, result_at, "FFI-5", "result is not a foreign ABI type"))
         }
-        if release && (list.len(sig.params) != 2 || option.is_some(made)) {
+        if release && (list.len(sig.params) != operands + 1 || option.is_some(made)) {
             return Error(refuse(
                 m,
                 f.name,
@@ -1127,7 +1345,7 @@ fn foreign_headers(
                 break
             }
         }
-        let headers = module_headers(m, c, row.unit, "", false, 1)
+        let headers = module_headers(m, c, row.unit, "", false, 1, row.binding)
             ?=> |why| refuse(m, site, "FFI-5", clone(why))
         let system = library_system(row.prefix, data) ?=> |why| refuse(m, site, "FFI-2", clone(why))
         source.system_plan.check(system.targets, headers)
@@ -1846,6 +2064,8 @@ fn foreign_function(
     }
     let result = if r == types.UNIT {
         source.foreign_header.Unit
+    } else if types.element(tys, r) == Some(types.U8) {
+        source.foreign_header.ByteResult
     } else if let types.OptionOf(p) = tys[int.widen(r)] {
         source.foreign_header.NewHandle(handle_identity(m, tys, kind_of(p))?)
     } else {
@@ -1975,7 +2195,15 @@ pub fn inspect_foreign(
             }
         }
     }
-    let functions = module_headers(m, c, ir.narrow(unit), prefix, contained, first)?
+    let settings = if let ContainedCode(wasm) = view code {
+        clone(wasm.binding)
+    } else {
+        source.content.default_wasm()
+    }
+    if settings.instances == 2 {
+        first += 1
+    }
+    let functions = module_headers(m, c, ir.narrow(unit), prefix, contained, first, settings)?
     let Ok(
         take rendered,
     ) = ir
@@ -2000,6 +2228,7 @@ fn module_headers(
     prefix: String,
     contained: bool,
     first: u64,
+    settings: source.content.WasmBinding,
 ) -> Result[List[source.foreign_header.Function], String] {
     let mut functions: List[source.foreign_header.Function] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
@@ -2016,21 +2245,24 @@ fn module_headers(
             } else {
                 sig.result
             }
-            ir.push(
-                mut functions,
-                foreign_function(
-                    m,
-                    c.tys,
-                    sig,
-                    i,
-                    prefix,
-                    result,
-                    first,
-                    scoped fn(t: u32) -> Option[u32] {
-                        marker_argument(m, c, t, "core.foreign", "Ptr")
-                    },
-                )?,
-            )
+            let name = token_text(m, m.functions[i].name)
+            if settings.instances == 2 && name == "instantiate" {
+                continue
+            }
+            let mut header = foreign_function(
+                m,
+                c.tys,
+                sig,
+                i,
+                prefix,
+                result,
+                first,
+                scoped fn(t: u32) -> Option[u32] {
+                    marker_argument(m, c, t, "core.foreign", "Ptr")
+                },
+            )?
+            header.symbol = source.content.guest_symbol(settings, prefix, name)
+            ir.push(mut functions, take header)
         }
     }
     list.sort(mut functions, foreign_order)
@@ -2116,6 +2348,7 @@ fn one_initial(input: MemberInput, claims: List[u64]) -> Result[(), String] {
 // module's pin, a native archive table or a System binding table. They are absent for a
 // workspace archive, whose length only its file gives.
 pub type ForeignUnit: key {
+    binding: source.content.WasmBinding,
     unit: u32,
     pinned: bool,
     contained: bool,
@@ -2137,6 +2370,7 @@ pub fn foreign_row(unit: u32, code: ForeignCode) -> ForeignUnit {
         NativeCode(
             native,
         ) => ForeignUnit(
+            binding: source.content.default_wasm(),
             callbacks: [],
             unit: unit,
             pinned: native.thread != "any",
@@ -2147,6 +2381,7 @@ pub fn foreign_row(unit: u32, code: ForeignCode) -> ForeignUnit {
         SystemCode(
             system,
         ) => ForeignUnit(
+            binding: source.content.default_wasm(),
             callbacks: [],
             unit: unit,
             pinned: system.thread != "any",
@@ -2158,6 +2393,7 @@ pub fn foreign_row(unit: u32, code: ForeignCode) -> ForeignUnit {
             let mut pin: Bytes = ir.empty_list()
             put_pin(mut pin, wasm.sha256)
             ForeignUnit(
+                binding: clone(wasm.binding),
                 callbacks: [],
                 unit: unit,
                 pinned: false,
@@ -2242,6 +2478,9 @@ fn put_foreign_units(mut buf: Bytes, units: List[ForeignUnit]) {
         put_u32(mut buf, row.unit)
         put_bool(mut buf, row.pinned)
         put_bool(mut buf, row.contained)
+        if row.contained {
+            source.content.write_wasm_binding(mut buf, row.binding, true)
+        }
         put_str(mut buf, row.prefix)
         put_u64(mut buf, list.len(row.callbacks))
         for (space, field, target) in row.callbacks {

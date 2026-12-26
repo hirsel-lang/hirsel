@@ -8,7 +8,12 @@ pub type GuestArg =
     | Loan(tag: u8, exclusive: bool)
     | Handle(kind: u32, release: bool)
 
-pub type GuestReturn = Nothing() | Value(tag: u8) | NewHandle(kind: u32)
+pub type GuestReturn =
+    Nothing()
+    | Value(tag: u8)
+    | NewHandle(kind: u32)
+    | PackedBytes(layout: u8, cap: u32)
+    | Instantiate
 
 // A foreign function header: the export it calls and the name in its refusals.
 pub type GuestHeader {
@@ -35,6 +40,13 @@ fn guest_lane(tag: u8) -> u8 {
     }
 }
 
+fn is_constructor(r: GuestReturn) -> bool {
+    if let Instantiate = r {
+        return true
+    }
+    false
+}
+
 fn result_tag(r: GuestReturn) -> u8 {
     match r {
         Nothing => 0,
@@ -43,6 +55,8 @@ fn result_tag(r: GuestReturn) -> u8 {
         Value(tag: 9) => 4,
         Value(..) => 1,
         NewHandle(..) => 5,
+        PackedBytes(layout: layout, ..) => 6 + layout,
+        Instantiate => 8,
     }
 }
 
@@ -57,7 +71,8 @@ fn guest_export(h: GuestHeader) -> admission.publication.GuestExport {
     }
     let mut results: Bytes = list.new()
     match h.result {
-        Nothing => {},
+        Nothing | Instantiate => {},
+        PackedBytes(..) => list.push(mut results, 126),
         Value(tag: tag) => list.push(mut results, guest_lane(tag)),
         NewHandle(..) => list.push(mut results, 127),
     }
@@ -98,6 +113,7 @@ fn admitted_program(
     prefix: String,
     headers: List[GuestHeader],
     bindings: List[admission.publication.GuestBinding],
+    policy: admission.publication.GuestPolicy,
     mut d: admission.publication.Debit,
 ) -> Result[(admission.publication.WasmProgram, bool), String] {
     let mut loans = false
@@ -108,14 +124,25 @@ fn admitted_program(
                 loans = true
             }
         }
-        list.push(mut calls, guest_export(h))
+        if !is_constructor(h.result) {
+            list.push(mut calls, guest_export(h))
+        }
     }
     let needed = if loans {
         Some("\(prefix)loan_area")
     } else {
         None
     }
-    match admission.publication.guest_program(raw, hash, leaf, calls, needed, bindings, mut d) {
+    match admission.publication.guest_program(
+        raw,
+        hash,
+        leaf,
+        calls,
+        needed,
+        bindings,
+        policy,
+        mut d,
+    ) {
         Ok(take p) => Ok((take p, loans)),
         Error(why) => Error(admission.publication.publication_error(why)),
     }
@@ -129,9 +156,10 @@ pub fn admit(
     prefix: String,
     headers: List[GuestHeader],
     bindings: List[admission.publication.GuestBinding],
+    policy: admission.publication.GuestPolicy,
     mut d: admission.publication.Debit,
 ) -> Result[(), String] {
-    let _ = admitted_program(raw, hash, leaf, prefix, headers, bindings, mut d)?
+    let _ = admitted_program(raw, hash, leaf, prefix, headers, bindings, policy, mut d)?
     Ok(())
 }
 
@@ -145,14 +173,20 @@ pub fn place(
     prefix: String,
     headers: List[GuestHeader],
     bindings: List[admission.publication.GuestBinding],
+    policy: admission.publication.GuestPolicy,
     mut d: admission.publication.Debit,
 ) -> Result[Contained, String] {
     let area = "\(prefix)loan_area"
-    let (take p, loans) = admitted_program(raw, hash, leaf, prefix, headers, bindings, mut d)?
+    let (
+        take p,
+        loans,
+    ) = admitted_program(raw, hash, leaf, prefix, headers, bindings, policy, mut d)?
     // The functions the runtime looks up by name.
     let mut names: Map[String, bool] = map.new()
     for h in headers {
-        map.insert(mut names, clone(h.symbol), true)
+        if !is_constructor(h.result) {
+            map.insert(mut names, clone(h.symbol), true)
+        }
     }
     if loans {
         map.insert(mut names, clone(area), true)
@@ -214,7 +248,7 @@ pub fn place(
         put_address(mut out, false, imports)
     }
     put_word(mut out, list.len(bindings))
-    put_word(mut out, 0)
+    put_word(mut out, int.widen(policy.instances))
     put_address(mut out, false, memory_at)
     put_word(mut out, 6)
     put_address(mut out, false, initialize_at)
@@ -275,7 +309,13 @@ pub fn place(
             Some(at) => put_address(mut out, false, at),
             None => put_word(mut out, 0),
         }
-        let flags: u64 = int.widen(result_tag(h.result))
+        let mut flags: u64 = int.widen(result_tag(h.result))
+        if let PackedBytes(cap: cap, ..) = h.result {
+            flags = flags | (int.widen::[u32, u64](cap) << 32)
+        }
+        if policy.instances == 2 {
+            flags = flags | 65536
+        }
         put_word(
             mut out,
             if option.is_some(released) {

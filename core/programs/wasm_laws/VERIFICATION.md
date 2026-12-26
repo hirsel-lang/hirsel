@@ -128,6 +128,16 @@ The [state guest](state.wasm) calls `env.alloc(8)`, saves the returned offset, c
 alternates two caller-owned states on one instance and checks each allocation cursor and
 write count. The allocator is an ordinary bound function using the existing memory.
 
+The [owned guest](owned.wasm) imports `env.ram` with limits 1 and 3 and
+`env.alloc` from the state module. The manifest supplies 1 page with a maximum
+of 2. Header `next` selects `tick`, which increments byte 0, stores the old
+allocation cursor returned by `env.alloc(1)` in byte 1 and returns `2 << 32`.
+The first two copies from the instance starting at 11 must contain [1, 11]
+and [2, 12]. A second instance starting at 41 yields [1, 41]. The prefix
+selects `own_slice`, which echoes a packed LengthLow argument, and `own_stop`,
+which executes `unreachable`. The tests check copy independence, range and
+length limits, trap isolation and repeated destruction within the root limit.
+
 `build.sh` also builds the same C sources without the two imports for the
 [`contained`](../ffi_laws/VERIFICATION.md) package, which has every function above except `clock`
 and `tgrow`.
