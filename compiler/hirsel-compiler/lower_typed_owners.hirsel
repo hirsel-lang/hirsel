@@ -394,7 +394,7 @@ fn native_owned_body(
         )
     }
     let body = m.functions[index].body
-    let result = native_as(m, c, ids, mut w, body, sig.result)?
+    let result = native_as(m, c, ids, mut w, body, sig.result, None)?
     if !lends_result(m, c, ids, ir.narrow(index))
         && types.owns(m, c.tys, c.field_ty, sig.result, 0)
         && !w.terminated
@@ -490,6 +490,7 @@ fn native_block(
     stmts: source.syntax.Range,
     tail: Option[source.syntax.ExprId],
     expected: u32,
+    lend: Option[u64],
 ) -> Result[NativeValue, Issue] {
     let mark = list.len(w.owned_text)
     for k in check.low(stmts) .. check.high(stmts) {
@@ -742,7 +743,7 @@ fn native_block(
         }
     }
     let result = if let Some(x) = tail && !w.terminated {
-        native_as(m, c, ids, mut w, x, expected)?
+        native_as(m, c, ids, mut w, x, expected, lend)?
     } else {
         native_read(check.NONE)
     }
@@ -1701,8 +1702,9 @@ fn native_as(
     mut w: Writer,
     x: source.syntax.ExprId,
     expected: u32,
+    lend: Option[u64],
 ) -> Result[NativeValue, Issue] {
-    let v = native_eval(m, c, ids, mut w, x)?
+    let v = native_use(m, c, ids, mut w, x, false, lend)?
     let actual = c.types[int.widen(x.index)]
     if w.terminated
         || actual == expected
@@ -1736,9 +1738,29 @@ fn native_value(
     x: source.syntax.ExprId,
     borrow: bool,
 ) -> Result[NativeValue, Issue] {
+    native_use(m, c, ids, mut w, x, borrow, None)
+}
+
+// A borrowed result can select an existing owner or a fresh temporary.
+// Carry the cleanup depth through result positions only. Owners introduced
+// inside the expression still have to escape their arm and be released.
+fn native_use(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    borrow: bool,
+    outer: Option[u64],
+) -> Result[NativeValue, Issue] {
+    let lend = if outer == None && ir.map_contains(ids.read_operands, x.index) {
+        Some(list.len(w.owned_text))
+    } else {
+        outer
+    }
     let site = w.site
     w.site = source.syntax.expr_span(m, x).start
-    let out = native_eval_at(m, c, ids, mut w, x, borrow)
+    let out = native_eval_at(m, c, ids, mut w, x, borrow, lend)
     w.site = site
     out
 }
@@ -1854,6 +1876,7 @@ fn native_eval_at(
     mut w: Writer,
     x: source.syntax.ExprId,
     borrow: bool,
+    lend: Option[u64],
 ) -> Result[NativeValue, Issue] {
     let i: u64 = int.widen(x.index)
     let t = c.types[i]
@@ -1867,6 +1890,18 @@ fn native_eval_at(
         }
         let v = local_value(m, c, ids, mut w, x, check.NONE)?
         let flag = option.unwrap_or(row_for(w.move_flags, c.target[i]), check.NONE)
+        if let Some(depth) = lend && flag != check.NONE {
+            let mut inside = false
+            for k in depth .. list.len(w.owned_text) {
+                if row_for(w.move_guards, w.owned_text[k]) == Some(flag) {
+                    inside = true
+                    break
+                }
+            }
+            if !inside {
+                return Ok(native_read(v))
+            }
+        }
         let held = NativeValue(id: v, guard: flag)
         if flag != check.NONE && ir.map_contains(ids.moves, x.index) {
             let Some(layout) = declared(c, ids, t) else {
@@ -2019,7 +2054,7 @@ fn native_eval_at(
         Block(stmts: stmts, tail: tail, label: label, ..) => {
             if label != source.syntax.NO_TOKEN {
                 let mark = list.len(w.owned_text)
-                let j = native_join(m, c, ids, mut w, x)?
+                let j = native_join(m, c, ids, mut w, x, false)?
                 let depth = list.len(w.yields)
                 let frame = Iteration(
                     head: check.NONE,
@@ -2036,7 +2071,7 @@ fn native_eval_at(
                     LoopTarget(label: label, body: x.index, frame: Some(frame), yield_at: depth),
                 )
                 ir.push(mut w.yields, Yield(site: x.index, first: w.base, join: j))
-                let value = native_block(m, c, ids, mut w, stmts, tail, t)?
+                let value = native_block(m, c, ids, mut w, stmts, tail, t, None)?
                 if !w.terminated {
                     native_yield(m, c, ids, mut w, depth, frame, value)?
                 }
@@ -2050,10 +2085,10 @@ fn native_eval_at(
             if let Some(y) = tail && w.returned_local == x.index {
                 w.returned_local = y.index
             }
-            native_block(m, c, ids, mut w, stmts, tail, t)
+            native_block(m, c, ids, mut w, stmts, tail, t, lend)
         },
         Tuple(..) => native_construct(m, c, ids, mut w, x),
-        Match(subject: v, arms: arms, ..) => native_match(m, c, ids, mut w, x, v, arms),
+        Match(subject: v, arms: arms, ..) => native_match(m, c, ids, mut w, x, v, arms, lend),
         Unary(op: op, operand: a, ..) => {
             let input = if op == source.syntax.NOT {
                 native_truth(m, c, ids, mut w, a)?
@@ -2091,7 +2126,7 @@ fn native_eval_at(
             native_apply(m, c, ids, mut w, x, slot, tail, x)
         },
         Call(args: args, ..) => native_invoke(m, c, ids, mut w, x, args, NativeAuto),
-        Ascribe(value: a, ..) => native_eval(m, c, ids, mut w, a),
+        Ascribe(value: a, ..) => native_use(m, c, ids, mut w, a, borrow, lend),
         Entered(body: a, ..) => {
             let Some(frame) = w.iteration else {
                 return Error(Expression(x.index))
@@ -2290,7 +2325,7 @@ fn native_eval_at(
                     && cursor_tail(m, c, int.widen::[u32, u64](ids.member_functions[0])) {
                     w.returned_local = y.index
                 }
-                let v = native_as(m, c, ids, mut w, y, w.result)?
+                let v = native_as(m, c, ids, mut w, y, w.result, None)?
                 w.returned_local = prior
                 v
             } else {
@@ -2307,15 +2342,20 @@ fn native_eval_at(
         If(condition: a, yes: b, no: other, ..) => {
             if let Some(kept) = lower.build_decides(m, c, a) {
                 if kept {
-                    return native_eval(m, c, ids, mut w, b)
+                    return native_use(m, c, ids, mut w, b, false, lend)
                 }
                 if let Some(z) = other {
-                    return native_eval(m, c, ids, mut w, z)
+                    return native_use(m, c, ids, mut w, z, false, lend)
                 }
                 return Ok(native_read(check.NONE))
             }
             let forward = native_forward(m, c, w, x)
-            let mut j = native_join(m, c, ids, mut w, x)?
+            let mut j = native_join(m, c, ids, mut w, x, lend != None)?
+            let guard = if lend != None {
+                owner_guard(mut w, 0)?
+            } else {
+                check.NONE
+            }
             let mark = list.len(w.owned_text)
             let test = native_truth(m, c, ids, mut w, a)?
             native_finish(mut w, mark)
@@ -2363,7 +2403,7 @@ fn native_eval_at(
                     if forward {
                         w.returned_local = y.index
                     }
-                    native_eval(m, c, ids, mut w, y)?
+                    native_use(m, c, ids, mut w, y, false, lend)?
                 } else {
                     native_read(check.NONE)
                 }
@@ -2380,7 +2420,10 @@ fn native_eval_at(
                     } else {
                         false
                     }
-                    if joined && owns != owned {
+                    if guard != check.NONE {
+                        native_loan_arm(mut w, guard, v)?
+                        owns = owns || owned
+                    } else if joined && owns != owned {
                         if !literal && !constant_text {
                             return Error(Expression(x.index))
                         }
@@ -2420,6 +2463,9 @@ fn native_eval_at(
                 }
                 let out = w.output
                 return Ok(native_read(address_of(mut w, out, layout.row)))
+            }
+            if guard != check.NONE && owns && !w.terminated {
+                return native_loan_result(c, ids, mut w, t, result, guard)
             }
             if owns && !w.terminated {
                 let Some(layout) = declared(c, ids, t) else {

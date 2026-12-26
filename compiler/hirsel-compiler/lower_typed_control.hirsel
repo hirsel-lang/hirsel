@@ -693,14 +693,45 @@ fn native_forward(
         && types.plain(m, c.tys, c.field_ty, w.result)
 }
 
+// A loan joins addresses. Only an arm producing an owner sets the
+// cleanup flag, including the conditional flag of a nested join.
+fn native_loan_arm(mut w: Writer, guard: u32, v: NativeValue) -> Result[(), Issue] {
+    if v.guard != check.NONE {
+        let live = if v.guard == NATIVE_TEMP {
+            literal(mut w, types.BOOL, 1)?
+        } else {
+            read(mut w, v.guard, types.BOOL)?
+        }
+        write(mut w, guard, live)
+    }
+    Ok(())
+}
+
+fn native_loan_result(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ty: u32,
+    out: u32,
+    guard: u32,
+) -> Result[NativeValue, Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let at = native_home(mut w, out, layout.row)
+    track_guarded(mut w, check.NONE, out, at, layout.row, guard)
+    Ok(NativeValue(id: out, guard: guard))
+}
+
 fn native_join(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
     x: source.syntax.ExprId,
+    lending: bool,
 ) -> Result[Join, Issue] {
-    if ir.map_contains(ids.given_views, x.index) {
+    if lending || ir.map_contains(ids.given_views, x.index) {
         if let Some(layout) = declared(c, ids, c.types[int.widen(x.index)]) {
             return Ok(scalar_join(None, pointer(mut w, layout.row)))
         }
@@ -832,10 +863,16 @@ fn native_match(
     x: source.syntax.ExprId,
     subject: source.syntax.ExprId,
     arms: source.syntax.Range,
+    lend: Option[u64],
 ) -> Result[NativeValue, Issue] {
     let t = c.types[int.widen(x.index)]
     let forward = native_forward(m, c, w, x)
-    let mut j = native_join(m, c, ids, mut w, x)?
+    let mut j = native_join(m, c, ids, mut w, x, lend != None)?
+    let guard = if lend != None {
+        owner_guard(mut w, 0)?
+    } else {
+        check.NONE
+    }
     let before = list.len(w.owned_text)
     let mut payload: Option[(u32, u32)] = None
     let v = if let Some((args, layout)) = native_option_payload(m, c, ids, subject, arms) {
@@ -853,7 +890,7 @@ fn native_match(
         return Ok(native_read(check.NONE))
     }
     let mutable = native_may_write(m, c, subject)
-    let mut owns = types.owns(m, c.tys, c.field_ty, t, 0)
+    let mut owns = lend == None && types.owns(m, c.tys, c.field_ty, t, 0)
     let mut joined = false
     let mut split_owner = false
     let mark = list.len(w.owned_text)
@@ -995,15 +1032,17 @@ fn native_match(
         if forward {
             w.returned_local = arm.body.index
         }
-        let result = native_eval(m, c, ids, mut w, arm.body)?
+        let result = native_use(m, c, ids, mut w, arm.body, false, lend)?
         if !w.terminated {
-            if joined && owns != (result.guard != check.NONE) {
+            if guard != check.NONE {
+                native_loan_arm(mut w, guard, result)?
+            } else if joined && owns != (result.guard != check.NONE) {
                 if types.result_parts(c.tys, t) == None {
                     return Error(Expression(x.index))
                 }
                 split_owner = true
             }
-            owns = split_owner || result.guard != check.NONE
+            owns = guard != check.NONE && owns || split_owner || result.guard != check.NONE
             joined = true
             if result.guard != check.NONE {
                 split_owner = split_owner || split_parts(w, result.id) != None
@@ -1032,6 +1071,9 @@ fn native_match(
         }
         let dest = w.output
         return Ok(native_read(address_of(mut w, dest, layout.row)))
+    }
+    if guard != check.NONE && owns && !w.terminated {
+        return native_loan_result(c, ids, mut w, t, out, guard)
     }
     if owns && split_owner && !w.terminated {
         let Some(layout) = declared(c, ids, t) else {
