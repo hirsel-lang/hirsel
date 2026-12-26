@@ -217,9 +217,11 @@ fn host_symbol(host: u16, receipt: bool) -> Result[String, String] {
                 | 299
                 | 300
                 | 302
+                | 303
                 | 305 => "host_io",
             298 => "secret_ticket_key",
             301 => "net_local_addr",
+            304 => "host_dir_entry",
             _ => return Error("unsupported host row \(host)"),
         },
         _ => return Error("unsupported host row \(host)"),
@@ -242,6 +244,8 @@ fn provider_request(host: u16) -> Option[u64] {
         239 => Some(214),
         240 => Some(215),
         261 => Some(82),
+        303 => Some(245),
+        304 => Some(246),
         _ if host <= 14
             || (host >= 16 && host <= 18)
             || host == 37
@@ -392,6 +396,12 @@ type HostUnpack: plain + key =
     | DialledTls(block: hcompiler.ir.ValueId, receipt_out: hcompiler.ir.ValueId)
     | ReadyTake(block: hcompiler.ir.ValueId)
     | BoundSocket(block: hcompiler.ir.ValueId)
+    | PathReply(
+        header: hcompiler.ir.ValueId,
+        used: hcompiler.ir.ValueId,
+        room: hcompiler.ir.ValueId,
+        block: hcompiler.ir.ValueId,
+    )
 
 fn pack_words(
     words: List[hcompiler.ir.ValueId],
@@ -634,6 +644,23 @@ fn marshal_host_call(
             args = [constant(mut b, mut out, 246), args[0], block, constant(mut b, mut out, 8)]
             BoundSocket(block: block)
         },
+        303 => {
+            let header = args[1]
+            let data = load_word(mut b, mut out, header, 0)
+            let used = load_word(mut b, mut out, header, 8)
+            let cap = load_word(mut b, mut out, header, 16)
+            let end = wrapping(mut b, mut out, hcompiler.ir.Add, data, used)
+            let mut e = Emit(insts: [], next: out.fresh, fail: None)
+            let spare = wrap(mut e, hcompiler.ir.Sub, cap, used, None)
+            let writable = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, cap, used, None)
+            let mask = spread(mut e, writable)
+            let room = bits(mut e, hcompiler.ir.BitAnd, spare, mask, None)
+            list.append(mut b.insts, e.insts)
+            out.fresh = e.next
+            let block = pack_words([end, room], 0, 2, 16, slots, mut b, mut out)?
+            args[1] = block
+            PathReply(header: header, used: used, room: room, block: block)
+        },
         44 => {
             // The provider lists the folder itself when it is given no path.
             let given = fresh(mut out)
@@ -845,6 +872,7 @@ fn host_call(
             | AddressResult
             | StatResult
             | ExecSpawn
+            | PathReply(..)
             | AlpnOffers(..)
             | DialledTls(..)
             | ReadyTake(..)
@@ -866,6 +894,7 @@ fn host_call(
             | AddressResult
             | StatResult
             | ExecSpawn
+            | PathReply(..)
             | LinkReply(..)
             | AlpnOffers(..)
             | DialledTls(..)
@@ -919,7 +948,12 @@ fn host_call(
             }
             None
         },
-        DialledTls(..) | ReadyTake(..) | BoundSocket(..) | NetJoin | LinkReply(..) => None,
+        DialledTls(..)
+            | ReadyTake(..)
+            | BoundSocket(..)
+            | NetJoin
+            | LinkReply(..)
+            | PathReply(..) => None,
         Standard(..) | AlpnOffers(..) => {
             if answered > 4 {
                 for j in 4u64 .. answered {
@@ -974,7 +1008,13 @@ fn host_call(
             list.push(mut b.insts, hcompiler.ir.Read(result: port_word, address: a3))
             Some((family, port_word))
         },
-        Standard(..) | AddressResult | StatResult | NetJoin | ExecSpawn | LinkReply(..) => None,
+        Standard(..)
+            | AddressResult
+            | StatResult
+            | NetJoin
+            | ExecSpawn
+            | LinkReply(..)
+            | PathReply(..) => None,
     }
     let fail = propagate(b, mut out)
     let mut e = Emit(insts: [], next: out.raw.fresh, fail: fail)
@@ -1004,7 +1044,7 @@ fn host_call(
                 let _ = bits(mut e, hcompiler.ir.BitAnd, first, back, Some(value(refs[i + 3])))
                 let _ = bits(mut e, hcompiler.ir.BitAnd, written, back, Some(value(refs[i + 4])))
             },
-            LinkReply(..) => {},
+            LinkReply(..) | PathReply(..) => {},
             Standard(returned_holder: returned_holder, invert_keep: invert_keep) => {
                 if !list.is_empty(held) {
                     emit_held_masks(
@@ -1054,6 +1094,7 @@ fn host_call(
             | NetJoin
             | ExecSpawn
             | LinkReply(..)
+            | PathReply(..)
             | AlpnOffers(..)
             | DialledTls(..)
             | ReadyTake(..) => {},
@@ -1062,6 +1103,22 @@ fn host_call(
     list.append(mut b.insts, e.insts)
     out.raw.fresh = e.next
     match unpack {
+        PathReply(header: header, used: used, room: room, block: block) => {
+            // A size query or failure must not write even the old length to a static header.
+            let mut update = Emit(insts: [], next: out.raw.fresh, fail: None)
+            let zero = word(mut update, 0)
+            let error = bits(mut update, hcompiler.ir.BitOr, status, value(refs[i + 1]), None)
+            let good = cmp(mut update, hcompiler.ir.Eq, hcompiler.ir.U64, error, zero, None)
+            let filled = cmp(mut update, hcompiler.ir.Ne, hcompiler.ir.U64, first, zero, None)
+            let fits = cmp(mut update, hcompiler.ir.Le, hcompiler.ir.U64, first, room, None)
+            let wrote = bits(mut update, hcompiler.ir.BitAnd, filled, fits, None)
+            let commit = bits(mut update, hcompiler.ir.BitAnd, good, wrote, None)
+            let dest = choose(mut update, commit, header, block, None)
+            let length = wrap(mut update, hcompiler.ir.Add, used, first, None)
+            list.append(mut b.insts, update.insts)
+            out.raw.fresh = update.next
+            store_word(mut b, dest, 8, length)
+        },
         LinkReply(buffer: buffer) => {
             let slot = temporary(mut b, list.len(lb.slots), 8)?
             link_ordinal(
