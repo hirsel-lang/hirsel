@@ -1,7 +1,7 @@
-fn opt_programs(
+fn opt_session(
     text: String,
     emission: Emission,
-) -> (source.closed_ops.TypedProgram, source.closed_ops.TypedProgram) {
+) -> Result[(source.syntax.Module, check.Checked, TypedSession), String] {
     let Ok(
         take parsed,
     ) = check.read_units(
@@ -10,15 +10,30 @@ fn opt_programs(
         [string.byte_len(text)],
         1048576,
     ) else {
-        fail("parse")
+        return Error("parse")
     }
     let mut m = take parsed
     let c = match check.check(mut m) {
         Ok(take checked) => take checked,
-        Error(e) => fail("check: \(e.message)"),
+        Error(e) => return Error("check: \(e.message)"),
     }
-    let Ok(take session) = emitted_session(m, c, ["app@1/app"], 0, [0u8; 32], emission) else {
-        fail("session")
+    if list.is_empty(m.functions) || m.functions[0].unit != 0 {
+        return Error("missing entry")
+    }
+    let session = match emitted_session(m, c, ["app@1/app"], 0, [0u8; 32], emission) {
+        Ok(take s) => take s,
+        Error(issue) => return Error(normal_issue(m, c, issue)),
+    }
+    Ok((take m, take c, take session))
+}
+
+fn opt_programs(
+    text: String,
+    emission: Emission,
+) -> (source.closed_ops.TypedProgram, source.closed_ops.TypedProgram) {
+    let (take m, take c, take session) = match opt_session(text, emission) {
+        Ok(take parts) => take parts,
+        Error(reason) => fail(reason),
     }
     let mut s = take session
     let mut originals: List[source.closed_ops.TypedBody] = list.new()
@@ -445,4 +460,442 @@ fn typed_body_opt_never_expands_a_conversion_with_two_live_outputs() {
             }
         }
     }
+}
+
+type BodyMismatch =
+    InstructionAt(u64, u64, Option[source.closed_ops.Inst], Option[source.closed_ops.Inst])
+    | TerminatorAt(u64, source.closed_ops.Term, source.closed_ops.Term)
+    | FieldAt(String, u64)
+
+type BodyChange = Exact | RepresentationOnly | Unexplained(BodyMismatch) | Unavailable(String)
+
+type BodyComparison {
+    definitions: List[(String, BodyChange)],
+    before: source.closed_vm.TypedScalarRun,
+    after: source.closed_vm.TypedScalarRun,
+}
+
+fn comparison_program(text: String) -> Result[source.closed_ops.TypedProgram, String] {
+    let (take m, take c, take session) = opt_session(text, Guest)?
+    let mut s = take session
+    let sig = view c.signatures[0]
+    if !list.is_empty(sig.params) || result.is_err(tag(sig.result)) || m.functions[0].waits {
+        return Error("comparison needs a zero-argument scalar entry")
+    }
+    if list.len(s.graph.members) != session_body_count(s) {
+        return Error("no unique source definition for an adapter or closure")
+    }
+    for i in 0u64 .. list.len(s.graph.members) {
+        let f = view m.functions[int.widen(s.graph.members[i])]
+        s.names[i] = match definition(m, ["app@1/app"], f.unit, f.name) {
+            Ok(take name) => take name,
+            Error(issue) => return Error(normal_issue(m, c, issue)),
+        }
+    }
+    match session_program(m, c, mut s) {
+        Ok(take program) => Ok(take program),
+        Error(issue) => Error(normal_issue(m, c, issue)),
+    }
+}
+
+fn comparison_ids(size: u64) -> OptNames {
+    let mut ids: List[u32] = list.with_capacity(size)
+    for i in 0u64 .. size {
+        list.push(mut ids, ir.narrow(i))
+    }
+    opt_names(take ids)
+}
+
+fn comparison_body(input: source.closed_ops.TypedBody) -> source.closed_ops.TypedBody {
+    let mut values = numbering()
+    for block in input.blocks {
+        for v in block.params {
+            let _ = number_row(mut values, v)
+        }
+        for inst in block.insts {
+            if let Ended(_) = inst {
+                return clone(input)
+            }
+            if let Some(v) = opt_dst(inst) {
+                let _ = number_row(mut values, v)
+            }
+        }
+    }
+    let mut ids = OptMap(
+        values: comparison_ids(list.len(input.values)),
+        addresses: comparison_ids(list.len(input.addresses)),
+        blocks: comparison_ids(list.len(input.blocks)),
+    )
+    let mut body = clone(input)
+    for i in 0u64 .. list.len(input.values) {
+        let new = number_row(mut values, ir.narrow(i))
+        ids.values.rank[i] = new
+        body.values[int.widen(new)] = input.values[i]
+    }
+    for i in 0u64 .. list.len(body.addresses) {
+        opt_spec(mut ids, mut body.addresses[i])
+    }
+    for i in 0u64 .. list.len(body.blocks) {
+        opt_ids(mut ids.values, mut body.blocks[i].params)
+        for j in 0u64 .. list.len(body.blocks[i].insts) {
+            body.blocks[i].insts[j] = opt_inst(mut ids, clone(input.blocks[i].insts[j]))
+        }
+        body.blocks[i].term = opt_term(mut ids, clone(input.blocks[i].term))
+    }
+    take body
+}
+
+fn same_edge(a: source.closed_ops.Edge, b: source.closed_ops.Edge) -> bool {
+    a.target == b.target && a.args == b.args
+}
+
+fn same_term(a: source.closed_ops.Term, b: source.closed_ops.Term) -> bool {
+    match (a, b) {
+        (Jump(x), Jump(y)) => same_edge(x, y),
+        (Branch(v, x, y), Branch(w, p, q)) => v == w && same_edge(x, p) && same_edge(y, q),
+        (Switch(v, xs, x), Switch(w, ys, y)) => {
+            if v != w || list.len(xs) != list.len(ys) || !same_edge(x, y) {
+                return false
+            }
+            for i in 0u64 .. list.len(xs) {
+                if xs[i].value != ys[i].value || !same_edge(xs[i].edge, ys[i].edge) {
+                    return false
+                }
+            }
+            true
+        },
+        (Return(xs), Return(ys)) => xs == ys,
+        (Raise(c, x), Raise(d, y)) => c == d && x == y,
+        (Unreachable, Unreachable) | (Propagate, Propagate) => true,
+        _ => false,
+    }
+}
+
+fn instruction_bytes(inst: source.closed_ops.Inst) -> Bytes {
+    let mut data: Bytes = list.new()
+    source.closed_ops.put_inst(mut data, inst, false)
+    take data
+}
+
+fn first_changed_row[T: key](a: List[T], b: List[T]) -> Option[u64] {
+    let common = order.min(list.len(a), list.len(b))
+    for i in 0u64 .. common {
+        if a[i] != b[i] {
+            return Some(i)
+        }
+    }
+    if list.len(a) != list.len(b) {
+        Some(common)
+    } else {
+        None
+    }
+}
+
+fn first_body_mismatch(
+    a: source.closed_ops.TypedBody,
+    b: source.closed_ops.TypedBody,
+) -> Option[BodyMismatch] {
+    if a.signature != b.signature {
+        return Some(FieldAt("signature", 0))
+    }
+    let common = order.min(list.len(a.blocks), list.len(b.blocks))
+    for i in 0u64 .. common {
+        let x = view a.blocks[i]
+        let y = view b.blocks[i]
+        if x.params != y.params {
+            return Some(FieldAt("block parameters", i))
+        }
+        let count = order.min(list.len(x.insts), list.len(y.insts))
+        for j in 0u64 .. count {
+            if instruction_bytes(x.insts[j]) != instruction_bytes(y.insts[j]) {
+                return Some(InstructionAt(i, j, Some(clone(x.insts[j])), Some(clone(y.insts[j]))))
+            }
+        }
+        if list.len(x.insts) > count {
+            return Some(InstructionAt(i, count, Some(clone(x.insts[count])), None))
+        }
+        if list.len(y.insts) > count {
+            return Some(InstructionAt(i, count, None, Some(clone(y.insts[count]))))
+        }
+        if !same_term(x.term, y.term) {
+            return Some(TerminatorAt(i, clone(x.term), clone(y.term)))
+        }
+    }
+    if list.len(a.blocks) != list.len(b.blocks) {
+        return Some(FieldAt("block", common))
+    }
+    let paths = order.min(list.len(a.addresses), list.len(b.addresses))
+    for i in 0u64 .. paths {
+        let x = view a.addresses[i]
+        let y = view b.addresses[i]
+        if x.base_kind != y.base_kind
+            || x.base_id != y.base_id
+            || x.ty != y.ty
+            || x.steps != y.steps {
+            return Some(FieldAt("address", i))
+        }
+    }
+    if list.len(a.addresses) != list.len(b.addresses) {
+        return Some(FieldAt("address", paths))
+    }
+    if let Some(i) = first_changed_row(a.values, b.values) {
+        return Some(FieldAt("value type", i))
+    }
+    if let Some(i) = first_changed_row(a.slots, b.slots) {
+        return Some(FieldAt("slot type", i))
+    }
+    if a.frame_bytes != b.frame_bytes {
+        return Some(FieldAt("frame charge", 0))
+    }
+    if let Some(i) = first_changed_row(a.inst_sites, b.inst_sites) {
+        return Some(FieldAt("instruction sites", i))
+    }
+    if let Some(i) = first_changed_row(a.term_sites, b.term_sites) {
+        return Some(FieldAt("terminator site", i))
+    }
+    None
+}
+
+fn body_change(a: source.closed_ops.TypedBody, b: source.closed_ops.TypedBody) -> BodyChange {
+    if option.is_none(first_body_mismatch(a, b)) {
+        return Exact
+    }
+    match first_body_mismatch(comparison_body(a), comparison_body(b)) {
+        Some(take mismatch) => Unexplained(take mismatch),
+        None => RepresentationOnly,
+    }
+}
+
+fn body_index(names: List[String]) -> Map[String, u32] {
+    let mut index: Map[String, u32] = map.new()
+    for i in 0u64 .. list.len(names) {
+        let slot = if option.is_some(ir.map_get(index, names[i])) {
+            check.NONE
+        } else {
+            ir.narrow(i)
+        }
+        ir.map_insert(mut index, clone(names[i]), slot)
+    }
+    take index
+}
+
+fn compare_scalar_programs(
+    take before: source.closed_ops.TypedProgram,
+    take after: source.closed_ops.TypedProgram,
+) -> BodyComparison {
+    let left = body_index(before.names)
+    let right = body_index(after.names)
+    let mut definitions: List[(String, BodyChange)] = list.new()
+    let same_bindings = before.names == after.names && before.meta == after.meta
+    for name in before.names {
+        let change = match (ir.map_get(left, name), ir.map_get(right, name)) {
+            (_, None) => Unavailable("absent after"),
+            (Some(i), Some(j)) if i != check.NONE && j != check.NONE => {
+                let delta = body_change(before.bodies[int.widen(i)], after.bodies[int.widen(j)])
+                match take delta {
+                    Exact
+                        | RepresentationOnly if !same_bindings => Unexplained(FieldAt(
+                        "program bindings",
+                        0,
+                    )),
+                    other => take other,
+                }
+            },
+            _ => Unavailable("ambiguous definition"),
+        }
+        list.push(mut definitions, (clone(name), take change))
+    }
+    for name in after.names {
+        if ir.map_get(left, name) == None {
+            list.push(mut definitions, (clone(name), Unavailable("absent before")))
+        }
+    }
+    BodyComparison(
+        definitions: take definitions,
+        before: source.closed_vm.eval_typed_scalar(take before, GuestPolicy, 10000, 1048576),
+        after: source.closed_vm.eval_typed_scalar(take after, GuestPolicy, 10000, 1048576),
+    )
+}
+
+fn compare_scalar_sources(before: String, after: String) -> Result[BodyComparison, String] {
+    let a = match comparison_program(before) {
+        Ok(take p) => take p,
+        Error(reason) => return Error("before unavailable: \(reason)"),
+    }
+    let b = match comparison_program(after) {
+        Ok(take p) => take p,
+        Error(reason) => return Error("after unavailable: \(reason)"),
+    }
+    Ok(compare_scalar_programs(take a, take b))
+}
+
+fn compared_sources(before: String, after: String) -> BodyComparison {
+    match compare_scalar_sources(before, after) {
+        Ok(take report) => take report,
+        Error(reason) => fail(reason),
+    }
+}
+
+fn comparison_detail(change: BodyChange) -> String {
+    match change {
+        Exact => "exact",
+        RepresentationOnly => "representation only",
+        Unavailable(why) => clone(why),
+        Unexplained(FieldAt(field, i)) => "\(field) at \(i)",
+        Unexplained(TerminatorAt(i, ..)) => "block \(i) terminator",
+        Unexplained(InstructionAt(i, j, a, b)) => {
+            let old = match a {
+                Some(x) => "opcode \(instruction_bytes(x)[0])",
+                None => "absent",
+            }
+            let new = match b {
+                Some(x) => "opcode \(instruction_bytes(x)[0])",
+                None => "absent",
+            }
+            "block \(i) instruction \(j) changed from \(old) to \(new)"
+        },
+    }
+}
+
+fn comparison_renumbering() {
+    let source_text =
+        "fn compute() -> u64 { diff(44, 2) }\nfn diff(a: u64, b: u64) -> u64 { a - b }\n"
+    let split =
+        "fn compute() -> u64 { diff(44, 2) }\nfn diff(a: u64, b: u64) -> u64 { let tmp = a\n tmp - b }\n"
+    let same = compared_sources(source_text, split)
+    assert(same.before.outcome == Ok(42) && same.after.outcome == Ok(42))
+    assert(
+        same.definitions[0].0 == "app@1/app/compute" && same.definitions[1].0 == "app@1/app/diff",
+    )
+    let Exact = view same.definitions[0].1 else {
+        fail("caller changed")
+    }
+    let Exact = view same.definitions[1].1 else {
+        fail(comparison_detail(same.definitions[1].1))
+    }
+    let (_, take emitted) = opt_programs(source_text, Guest)
+    let mut renamed = clone(emitted)
+    list.swap(mut renamed.bodies[1].blocks[0].params, 0, 1)
+    let mut found = false
+    for j in 0u64 .. list.len(emitted.bodies[1].blocks[0].insts) {
+        if let Binary(d, kind, a, b, edge) = view emitted.bodies[1].blocks[0].insts[j] {
+            renamed.bodies[1].blocks[0].insts[j] = source.closed_ops.Binary(d, kind, b, a, edge)
+            found = true
+        }
+    }
+    assert(found)
+    let pair = compare_scalar_programs(take emitted, take renamed)
+    let RepresentationOnly = view pair.definitions[1].1 else {
+        fail("consistent parameter and operand renumbering")
+    }
+    assert(pair.before.outcome == Ok(42) && pair.after.outcome == Ok(42))
+    assert(pair.before.spent == pair.after.spent && pair.before.peak == pair.after.peak)
+}
+
+fn comparison_order() {
+    let prefix = "fn compute() -> u64 { probe() }\nfn probe() -> u64 {\nlet xs: Bytes = [0]\n"
+    let bounds = "let _ = xs[3]\n"
+    let divide = "let x = 0u64\nlet _ = 10 / x\n"
+    let checks = compared_sources(
+        "\(prefix)\(bounds)\(divide)42\n}\n", "\(prefix)\(divide)\(bounds)42\n}\n",
+    )
+    assert(checks.definitions[1].0 == "app@1/app/probe")
+    let Exact = view checks.definitions[0].1 else {
+        fail("caller changed")
+    }
+    let Unexplained(InstructionAt(..)) = view checks.definitions[1].1 else {
+        fail(comparison_detail(checks.definitions[1].1))
+    }
+    assert(checks.before.outcome == Error(Failed) && checks.before.causes == ["Bounds"])
+    assert(checks.after.outcome == Error(Failed) && checks.after.causes == ["Division"])
+
+    let start = "fn compute() -> u64 { probe() }\nfn probe() -> u64 {\n"
+    let owner = "let mut ys: Bytes = list.new()\nlist.push(mut ys, 1)\n"
+    let end = "read(n)\n}\nfn read(n: u64) -> u64 { n + 41 }\n"
+    let drops = compared_sources(
+        "\(start)let n = {\n\(owner)list.len(ys)\n}\n\(end)", "\(start)\(owner)let n = list.len(ys)\n\(end)",
+    )
+    let Unexplained(InstructionAt(_, _, Some(Drop(..)), _)) = view drops.definitions[1].1 else {
+        fail(comparison_detail(drops.definitions[1].1))
+    }
+    assert(drops.before.outcome == Ok(42) && drops.after.outcome == Ok(42))
+}
+
+fn comparison_metering() {
+    let (
+        _,
+        take emitted,
+    ) = opt_programs(
+        "fn compute() -> u64 { let mut n = 0u64\nwhile n < 7 { n += 1 }\nn }\n",
+        ConstantRun,
+    )
+    let body = view emitted.bodies[0]
+    for i in 0u64 .. list.len(body.blocks) {
+        for j in 0u64 .. list.len(body.blocks[i].insts) {
+            if let Step(edge) = view body.blocks[i].insts[j] {
+                let mut changed = clone(body)
+                let other = if edge == None {
+                    Some(0u32)
+                } else {
+                    None
+                }
+                changed.blocks[i].insts[j] = source.closed_ops.Step(other)
+                let Unexplained(
+                    InstructionAt(block, at, Some(Step(x)), Some(Step(y))),
+                ) = body_change(body, changed) else {
+                    fail("lost step failure edge")
+                }
+                assert(block == i && at == j && x == edge && y == other)
+                changed.blocks[i].insts[j] = source.closed_ops.Step(edge)
+                changed.frame_bytes += 8
+                let Unexplained(FieldAt(field, _)) = body_change(body, changed) else {
+                    fail("lost frame charge")
+                }
+                assert(field == "frame charge")
+                return
+            }
+        }
+    }
+    fail("loop missing metering")
+}
+
+@test
+fn typed_body_comparison_localizes_changes_and_executes_both_sides() {
+    let (
+        take before,
+        take after,
+    ) = opt_programs("fn compute() -> u64 { let n = 7u64\nn * 6 + 0 }\n", Guest)
+    let report = compare_scalar_programs(take before, take after)
+    let Unexplained(
+        InstructionAt(0, _, Some(Const(_, 7)), Some(Const(_, 42))),
+    ) = view report.definitions[0].1 else {
+        fail(comparison_detail(report.definitions[0].1))
+    }
+    assert(report.before.outcome == Ok(42) && report.after.outcome == Ok(42))
+    assert(report.after.peak < report.before.peak)
+    comparison_renumbering()
+    comparison_order()
+    comparison_metering()
+    let missing = compared_sources(
+        "fn compute() -> u64 { old() }\nfn old() -> u64 { 1 }\n",
+        "fn compute() -> u64 { new() }\nfn new() -> u64 { 2 }\n",
+    )
+    assert(
+        missing.definitions[1].0 == "app@1/app/old" && missing.definitions[2].0 == "app@1/app/new",
+    )
+    let Unavailable(_) = view missing.definitions[1].1 else {
+        fail("removed")
+    }
+    let Unavailable(_) = view missing.definitions[2].1 else {
+        fail("added")
+    }
+    let Unexplained(_) = view missing.definitions[0].1 else {
+        fail("changed binding was confused with its old row")
+    }
+    assert(missing.before.outcome == Ok(1) && missing.after.outcome == Ok(2))
+    assert(result
+        .is_err(compare_scalar_sources(
+        "fn compute() -> u64 { 1 }\n",
+        "fn compute() -> u64 { false }\n",
+    )))
 }
