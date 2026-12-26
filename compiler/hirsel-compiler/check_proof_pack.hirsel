@@ -95,13 +95,14 @@ fn rd_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
 const COLUMN_NAME: u64 = 6
 
 type NamePool {
-    slots: Map[(u64, String), u32],
+    slots: List[u32],
+    indexed: u64,
     prefix: u64,
     names: List[(u64, String)]
 }
 
 fn string_pool(take names: List[(u64, String)]) -> NamePool {
-    NamePool(slots: map.new(), prefix: list.len(names), names: take names)
+    NamePool(slots: [], indexed: 0, prefix: list.len(names), names: take names)
 }
 
 // Most names of a replacement body already occur in its old front.
@@ -131,39 +132,99 @@ fn index_previous_front(mut pool: NamePool, blob: Bytes, row: ProofRow) {
         let id = par_rd_u32(data, mut at, mut ok)
         let i: u64 = int.widen(id)
         if i < pool.prefix {
-            ir.map_insert(mut pool.slots, ir.dup(pool.names[i]), id)
+            index_pool_name(mut pool, i)
         }
     }
 }
 
-fn pool_id(mut pool: NamePool, kind: u64, name: String) -> u32 {
-    let key = (kind, ir.dup(name))
-    if let Some(slot) = ir.map_get(pool.slots, key) {
-        return slot
+// Keep only indices into the ordered pool. A hit compares the full kind
+// and spelling there, without copying an owned map key for every reference.
+fn pool_position(pool: NamePool, kind: u64, name: String) -> u64 {
+    let text = string.as_bytes(name)
+    let n = list.len(text)
+    let mut hash = mixed_literal(kind, n)
+    let mut i = 0u64
+    while i + 8 <= n {
+        hash = mixed_literal(hash, ir.word_le(text, i))
+        i += 8
     }
-    if pool.prefix > 0 {
-        if map.len(pool.slots) >= 8 {
-            for i in 0u64 .. pool.prefix {
-                ir.map_insert(mut pool.slots, ir.dup(pool.names[i]), ir.narrow(i))
-            }
-            pool.prefix = 0
-            if let Some(slot) = ir.map_get(pool.slots, key) {
-                return slot
-            }
-        } else {
-            for i in 0u64 .. pool.prefix {
-                if pool.names[i] == key {
-                    let slot: u32 = ir.narrow(i)
-                    ir.map_insert(mut pool.slots, take key, slot)
-                    return slot
-                }
+    while i < n {
+        hash = mixed_literal(hash, int.widen(text[i]))
+        i += 1
+    }
+    let mask = list.len(pool.slots) - 1
+    let mut pos = hash & mask
+    while pool.slots[pos] != NONE {
+        let row = view pool.names[int.widen(pool.slots[pos])]
+        if row.0 == kind && row.1 == name {
+            break
+        }
+        pos = (pos + 1) & mask
+    }
+    pos
+}
+
+fn place_pool_name(mut pool: NamePool, i: u64) {
+    let pos = pool_position(pool, pool.names[i].0, pool.names[i].1)
+    if pool.slots[pos] == NONE {
+        pool.indexed += 1
+        pool.slots[pos] = ir.narrow(i)
+    }
+}
+
+fn index_pool_name(mut pool: NamePool, i: u64) {
+    let n = list.len(pool.slots)
+    if (pool.indexed + 1) * 10 >= n * 7 {
+        let old = replace(mut pool.slots, [])
+        ir.fill(mut pool.slots, order.max(16u64, 2 * n), NONE)
+        pool.indexed = 0
+        for slot in old {
+            if slot != NONE {
+                place_pool_name(mut pool, int.widen(slot))
             }
         }
     }
-    let id = ir.narrow::[u64, u32](list.len(pool.names))
-    ir.map_insert(mut pool.slots, take key, id)
+    place_pool_name(mut pool, i)
+}
+
+fn pool_id(mut pool: NamePool, kind: u64, name: String) -> u32 {
+    let n = list.len(pool.names)
+    if pool.indexed == 0 && pool.prefix == 0 && n < 8 {
+        for i in 0u64 .. n {
+            if pool.names[i].0 == kind && pool.names[i].1 == name {
+                return ir.narrow(i)
+            }
+        }
+        ir.push(mut pool.names, (kind, ir.dup(name)))
+        return ir.narrow(n)
+    }
+    if pool.indexed != 0 {
+        let slot = pool.slots[pool_position(pool, kind, name)]
+        if slot != NONE {
+            return slot
+        }
+    }
+    // A replacement body normally finds all its names in the previous
+    // front. Build the full index only once a lookup misses that front.
+    if pool.prefix > 0 || pool.indexed == 0 {
+        let mut cap = 16u64
+        while (n + 1) * 10 >= cap * 7 {
+            cap *= 2
+        }
+        refill(mut pool.slots, cap, NONE)
+        pool.indexed = 0
+        pool.prefix = 0
+        for i in 0u64 .. n {
+            place_pool_name(mut pool, i)
+        }
+        let slot = pool.slots[pool_position(pool, kind, name)]
+        if slot != NONE {
+            return slot
+        }
+    }
     ir.push(mut pool.names, (kind, ir.dup(name)))
-    id
+    index_pool_name(mut pool, n)
+    ir.narrow(n)
 }
 
 fn put_name(mut pool: NamePool, mut buf: Bytes, name: String) {
@@ -771,7 +832,29 @@ fn callable_site(
     ir.push(mut sites, int.wrapping_sub(token, nodes.first_token))
 }
 
-fn pack_proof(m: source.syntax.Module, nodes: BodyNodes, b: CachedBody) -> (Bytes, List[u32]) {
+fn entry_operands(m: source.syntax.Module, nodes: BodyNodes) -> List[u32] {
+    let mut operands: List[u32] = []
+    for (id, fields, _) in nodes.formats {
+        ir.push(mut operands, id)
+        for k in low(fields) .. high(fields) {
+            ir.push(mut operands, m.args[k].value.index)
+        }
+    }
+    for s in nodes.stmts {
+        if let Let(name: n, value: v, ..) = m.stmts[int.widen(s)] && spelled(m, n, "_") {
+            ir.push(mut operands, v.index)
+        }
+    }
+    take operands
+}
+
+fn pack_proof(
+    m: source.syntax.Module,
+    c: Ctx,
+    i: u64,
+    nodes: BodyNodes,
+    b: CachedBody,
+) -> (Bytes, List[u32]) {
     let mut sites: List[u32] = []
     let mut pool = string_pool([])
     let mut buf: Bytes = ir.empty_list()
@@ -810,10 +893,31 @@ fn pack_proof(m: source.syntax.Module, nodes: BodyNodes, b: CachedBody) -> (Byte
     // Finish the ordered prefix before the independently readable columns.
     par_put_bytes(mut buf, b.statics)
     put_var(mut buf, b.static_count)
+    let store = m.packages[int.widen(m.units[int.widen(m.functions[i].unit)].package)].id
+        == "store@1"
+    let selection = needs_entry_sites(m, c, nodes, store)
+    let operands = if selection {
+        entry_operands(m, nodes)
+    } else {
+        []
+    }
     put_var(mut buf, list.len(b.exprs))
     for j in 0u64 .. list.len(b.exprs) {
         let e = view b.exprs[j]
-        if e.kind == CLOSURE || e.kind == FUNCTION_VALUE {
+        if e.kind == CLOSURE
+            || e.kind == FUNCTION_VALUE
+            || selection
+                && (
+                    e.kind == FUNCTION
+                        || e.kind == HOST_CALL
+                        || e.kind == HANDLE_TAKE
+                        || e.kind == HANDLE_CALL
+                        || e.kind == LIBRARY_CALL
+                        || e.kind == VARIANT
+                        || e.kind == STDIN_READ
+                        || store && store_operand(c, int.widen(nodes.exprs[j]))
+                        || list.contains(operands, nodes.exprs[j])
+                ) {
             callable_site(m, nodes, mut sites, ir.narrow(j), ir.narrow(list.len(buf)))
         }
         pack_expr(mut pool, mut buf, e)
@@ -851,13 +955,21 @@ fn pack_proof(m: source.syntax.Module, nodes: BodyNodes, b: CachedBody) -> (Byte
     ir.extend(mut out, buf)
     // Sharing names rewrites only the front. Distances from the end
     // survive compaction as well as an edit earlier in the proof page.
-    if !list.is_empty(sites) || !list.is_empty(b.lifted) || !list.is_empty(b.called) {
+    if selection
+        || b.program_box
+        || b.prelude_resource_off != None
+        || !list.is_empty(sites)
+        || !list.is_empty(b.lifted)
+        || !list.is_empty(b.called) {
         for j in 0u64 .. list.len(sites) / 4 {
             let at = 4 * j + 1
             sites[at] = ir.narrow(list.len(buf)) - sites[at]
         }
         for row in view b.lifted {
             callable_site(m, nodes, mut sites, row.body_ord, 0)
+        }
+        if selection {
+            ir.push(mut sites, NONE)
         }
         ir.push(mut sites, ir.narrow(list.len(buf) - locals))
     }
@@ -886,7 +998,7 @@ fn share_front(
         } else {
             let kind = rd_var(data, mut pos, mut ok)
             let size = rd_count(data, mut pos, mut ok)
-            let Ok(take name) = ir.from_utf8(ir.dup(ir.slice_list(data, pos, pos + size))) else {
+            let Some(name) = string.view_utf8(ir.slice_list(data, pos, pos + size)) else {
                 fail("proof name")
             }
             pos += size

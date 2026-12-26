@@ -21,6 +21,8 @@ pub type Unread {
     doubts: List[(u32, u32)],
     // The functions that the revisions this program can ask for are made of, when none is in doubt.
     linked: List[bool],
+    // Entry selection walks restored operations as well as direct calls.
+    selecting: bool,
     needs_facts: bool,
     doubted: bool
 }
@@ -55,10 +57,25 @@ fn quiet_calls_end(quiet: List[u32]) -> Option[u64] {
         return Some(n)
     }
     let size: u64 = int.widen(quiet[n - 1])
-    if size % 4 != 1 || size >= n - UNREAD_CALLS {
+    if size >= n - UNREAD_CALLS || (size % 4 != 1 && size % 4 != 2) {
+        return None
+    }
+    // Callable offsets come in groups of four. A second trailer word
+    // distinguishes entry operands from a callable-only summary.
+    if size % 4 == 2
+        && (
+            quiet[n - 3] != NONE
+                || quiet[4] & (ORDERED_PREFIX | NEEDS_FACTS) != (ORDERED_PREFIX | NEEDS_FACTS)
+        ) {
         return None
     }
     Some(n - size - 1)
+}
+
+fn entry_sites(quiet: List[u32]) -> bool {
+    list.len(quiet) > UNREAD_CALLS
+        && quiet[4] & CALLABLE_SITES != 0
+        && quiet[list.len(quiet) - 1] % 4 == 2
 }
 
 fn held_grant_bit(t: u32) -> u32 {
@@ -77,6 +94,7 @@ fn no_unread() -> Unread {
         advice: ir.empty_list(),
         doubts: ir.empty_list(),
         linked: ir.empty_list(),
+        selecting: false,
         needs_facts: false,
         doubted: false,
     )
@@ -86,6 +104,11 @@ fn no_unread() -> Unread {
 // columns are filled.
 fn unread_calls(u: Unread, body: source.syntax.ExprId) -> Option[View[List[u32]]] in u {
     let at: u64 = int.widen(ir.map_get(u.rows, body.index)?)
+    // The local-columns bit is free in the in-memory flags. It marks
+    // the bodies that must expose their sites to the entry walk.
+    if u.selecting && u.saved[at + 4] & LOCAL_COLUMNS != 0 {
+        return None
+    }
     let first = at + UNREAD_CALLS
     Some(ir.slice_list(u.saved, first, first + int.widen(u.saved[at + 3])))
 }
@@ -210,6 +233,7 @@ fn leave_unread(
         map.reserve(mut c.unread.rows, list.len(r.previous.proofs))
         list.reserve(mut c.unread.saved, UNREAD_CALLS * list.len(r.previous.proofs))
     }
+    let mut locals = 0u64
     let mut left = 0u64
     for slot in 0u64 .. list.len(r.previous.proofs) {
         let row = view r.previous.proofs[slot]
@@ -251,6 +275,23 @@ fn leave_unread(
             }
         }
         let i: u64 = int.widen(quiet[0])
+        // The native entry may embed an edited callee even though its
+        // own checked proof still holds. Settle that root before handing
+        // off a resident checkpoint. Other readers are requested by plan.
+        if build && row.start < PROOF_STRIDE && list.contains(r.next.entries, quiet[0]) {
+            let mut edited = false
+            for j in UNREAD_CALLS .. end {
+                let target: u64 = int.widen(quiet[j])
+                if target < list.len(r.next.bodies)
+                    && r.next.bodies[target] != r.previous.bodies[target] {
+                    edited = true
+                    break
+                }
+            }
+            if edited && list.contains(r.deferred, true) {
+                continue
+            }
+        }
         if !build && (row.asks || (quiet[4] & ~INLINE_HINT) >> 3 != 0) {
             continue
         }
@@ -293,15 +334,27 @@ fn leave_unread(
         ir.push(mut c.unread.saved, ir.narrow(slot))
         ir.push(mut c.unread.saved, quiet[1])
         ir.push(mut c.unread.saved, ir.narrow(end - UNREAD_CALLS))
-        ir.push(mut c.unread.saved, quiet[4] & ~(LOCAL_COLUMNS | ORDERED_PREFIX))
+        let flags = quiet[4] & ~(LOCAL_COLUMNS | ORDERED_PREFIX)
+        ir.push(
+            mut c.unread.saved,
+            if entry_sites(quiet) {
+                flags | LOCAL_COLUMNS
+            } else {
+                flags
+            },
+        )
         ir.extend(mut c.unread.saved, ir.slice_list(quiet, UNREAD_CALLS, end))
         c.unread.encoded += int.widen(row.quiet[2])
         c.unread.count += int.widen(row.quiet[3])
+        locals += int.widen(quiet[1])
         r.kept[i] = true
         settled[i] = true
         compile_stats.replayed(mut stats, i)
         left += 1
     }
+    list.reserve(mut c.item.local_ty, locals)
+    list.reserve(mut c.item.local_binding, locals)
+    list.reserve(mut c.item.local_view, locals)
     left
 }
 
@@ -503,26 +556,7 @@ fn note_grant(t: u32, mut calls: List[u32]) -> bool {
     true
 }
 
-// Adds each function body `i` calls to `calls`. False when anything else it does may concern a
-// pass after checking. What is not known to be harmless counts as such.
-fn only_calls(
-    m: source.syntax.Module,
-    c: Ctx,
-    i: u64,
-    nodes: BodyNodes,
-    locals: (u64, u64),
-    mut h: Harmless,
-    mut calls: List[u32],
-) -> bool {
-    let f = view m.functions[i]
-    if f.generics.len > 0 || f.secret_fn || signature_only(f) {
-        return false
-    }
-    for j in locals.0 .. locals.1 {
-        if harmful_type(c, h, c.item.local_ty[j]) && !note_grant(c.item.local_ty[j], mut calls) {
-            return false
-        }
-    }
+fn discarded_host_result(m: source.syntax.Module, c: Ctx, nodes: BodyNodes) -> bool {
     for s in nodes.stmts {
         // A discarded cleanup is advised on after the check.
         if let Let(name: n, value: v, ..) = m.stmts[int.widen(s)] && spelled(m, n, "_") {
@@ -545,10 +579,79 @@ fn only_calls(
                     c.tys,
                     c.item.types[int.widen(v.index)],
                 ) && host_error(m, c.tys, err) {
-                    return false
+                    return true
                 }
             }
         }
+    }
+    false
+}
+
+fn selects_service(m: source.syntax.Module, c: Ctx, e: u32) -> bool {
+    let at: u64 = int.widen(e)
+    let k = c.item.kind[at]
+    if k == FUNCTION || k == FUNCTION_VALUE {
+        return false
+    }
+    needs_call_selection(m, c, at)
+        || (k == HANDLE_CALL || k == HANDLE_TAKE || k == LIBRARY_CALL)
+            && (
+                delivery_call(m, k, e, "")
+                    || delivery_call(m, k, e, "stdin")
+                    || compiler_worker_call(m, e)
+                    || library_requirements(m, e, true) != (false, false, false)
+            )
+}
+
+fn store_operand(c: Ctx, at: u64) -> bool {
+    let t = c.item.types[at]
+    c.item.kind[at] == HOST_CALL || t == types.DIR || t == types.HOST_FILE
+}
+
+fn needs_entry_sites(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, store: bool) -> bool {
+    for e in nodes.exprs {
+        let k = c.item.kind[int.widen(e)]
+        if store && store_operand(c, int.widen(e)) {
+            return true
+        }
+        if (
+            k == HOST_CALL
+                || k == HANDLE_CALL
+                || k == HANDLE_TAKE
+                || k == LIBRARY_CALL
+                || k == STDIN_READ
+                || k == VARIANT
+        )
+            && selects_service(m, c, e) {
+            return true
+        }
+    }
+    discarded_host_result(m, c, nodes)
+}
+
+// Adds each function body `i` calls to `calls`. False when anything else it does may concern a
+// pass after checking. What is not known to be harmless counts as such.
+fn only_calls(
+    m: source.syntax.Module,
+    c: Ctx,
+    i: u64,
+    nodes: BodyNodes,
+    locals: (u64, u64),
+    mut h: Harmless,
+    selection: bool,
+    mut calls: List[u32],
+) -> bool {
+    let f = view m.functions[i]
+    if f.generics.len > 0 || f.secret_fn || signature_only(f) {
+        return false
+    }
+    for j in locals.0 .. locals.1 {
+        if harmful_type(c, h, c.item.local_ty[j]) && !note_grant(c.item.local_ty[j], mut calls) {
+            return false
+        }
+    }
+    if selection {
+        calls[4] |= NEEDS_FACTS
     }
     let from = list.len(calls)
     for (id, _, _) in nodes.formats {
@@ -562,10 +665,24 @@ fn only_calls(
             ir.push(mut calls, helper)
         }
     }
-    let direct = list.len(calls)
-    if direct - from > int.widen::[u32, u64](0xFFFFFFFFu32 >> HELPER_SHIFT) {
-        return false
+    let limit: u64 = int.widen::[u32, u64](0xFFFFFFFFu32 >> HELPER_SHIFT)
+    if list.len(calls) - from > limit {
+        // Reach walks visit a helper just once. Preserve that order and
+        // require the sealed facts for the original sequence of edges.
+        let mut next = from
+        for j in from .. list.len(calls) {
+            if !list.contains(ir.slice_list(calls, from, next), calls[j]) {
+                if next - from == limit {
+                    return false
+                }
+                calls[next] = calls[j]
+                next += 1
+            }
+        }
+        ir.truncate(mut calls, next)
+        calls[4] |= NEEDS_FACTS
     }
+    let direct = list.len(calls)
     calls[UNREAD_CALLS - 1] |= ir.narrow::[u64, u32](direct - from) << HELPER_SHIFT
     for e in nodes.exprs {
         let at: u64 = int.widen(e)
@@ -578,6 +695,7 @@ fn only_calls(
                 && k != HANDLE_TAKE
                 && k != LIBRARY_CALL
                 && k != WRITE_BYTES
+                && !(selection && k == STDIN_READ)
                 && k != STDIN_TRY_READ
                 && k != ARGS_LEN
                 && k != ARGS_GET
@@ -589,7 +707,8 @@ fn only_calls(
         if harmful_type(c, h, c.item.types[at]) && !note_grant(c.item.types[at], mut calls) {
             return false
         }
-        if (k == HOST_CALL || c.item.types[at] == types.DIR)
+        if !selection
+            && store_operand(c, at)
             && m.packages[int.widen(m.units[int.widen(f.unit)].package)].id == "store@1" {
             return false
         }
@@ -618,18 +737,7 @@ fn only_calls(
             }
             continue
         }
-        if needs_call_selection(m, c, at) {
-            return false
-        }
-        // The entry walk may select a service on these calls even when
-        // their ordinary authority facts are already certified.
-        if (k == HANDLE_CALL || k == HANDLE_TAKE || k == LIBRARY_CALL)
-            && (
-                delivery_call(m, k, e, "")
-                    || delivery_call(m, k, e, "stdin")
-                    || compiler_worker_call(m, e)
-                    || library_requirements(m, e, true) != (false, false, false)
-            ) {
+        if selects_service(m, c, e) && (!selection || k == HANDLE_TAKE && seals_secret(m, e)) {
             return false
         }
         if k == RECORD {

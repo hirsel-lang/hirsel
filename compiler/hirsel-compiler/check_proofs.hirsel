@@ -18,6 +18,8 @@ pub type ProofRow: codec + key {
     // Names the proof with what the ownership pass says of the body, for lowering to tell that it
     // is the same.
     digest: Digest,
+    // One word alone identifies a resident, eagerly read body for sparse
+    // name recovery. It never suffices to leave the body unread.
     // What stands for the proof of a body that does nothing a later pass looks for except call:
     // its function, its number of locals, the bytes and the number of its literals, whether it
     // uses a type that no revision can hold (bit 0), has only local columns (bit 1),
@@ -152,11 +154,11 @@ fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
 // are behind the one before, and `slots` is made only for one that is not.
 fn find_rows(m: source.syntax.Module, idx: RevIndex, mut r: Recording) {
     ir.clear(mut r.rows)
+    list.reserve(mut r.rows, list.len(idx.fn_names))
     let n = list.len(r.previous.proofs)
     if r.ordered || outline_differs(r.next, r.previous) == None {
         for k in 0u64 .. n {
-            if r.previous.proofs[k].name == ""
-                && list.len(r.previous.proofs[k].quiet) >= UNREAD_CALLS {
+            if r.previous.proofs[k].name == "" && !list.is_empty(r.previous.proofs[k].quiet) {
                 let i: u64 = int.widen(r.previous.proofs[k].quiet[0])
                 if i < list.len(idx.fn_names) && (r.ordered || i < list.len(r.next.bodies)) {
                     ir.push(mut r.restored_names, ir.narrow(k))
@@ -1142,21 +1144,16 @@ fn inspect_recorded(
         view order
     }
     if let Some(take body) = capture_body(m, c, mut idx, cap, None, declared, visits) {
-        let (take packed, take sites) = pack_proof(m, cap.nodes, body)
+        let (take packed, take sites) = pack_proof(m, c, i, cap.nodes, body)
         put_u32(mut out, ir.narrow(i))
         put_digest(mut out, key)
         let asks = !list.is_empty(body.visits)
-        let mut flags = if body.prelude_resource_off == None && !body.program_box {
-            if !asks
-                && list.is_empty(body.type_pool)
-                && list.is_empty(body.statics)
-                && list.is_empty(sites) {
-                ir.narrow::[u32, u8](LOCAL_COLUMNS)
-            } else {
-                ir.narrow::[u32, u8](LOCAL_COLUMNS | ORDERED_PREFIX)
-            }
-        } else {
-            0u8
+        let mut flags = ir.narrow::[u32, u8](LOCAL_COLUMNS)
+        if asks
+            || !list.is_empty(body.type_pool)
+            || !list.is_empty(body.statics)
+            || !list.is_empty(sites) {
+            flags |= ir.narrow::[u32, u8](ORDERED_PREFIX)
         }
         if asks {
             flags |= 1
@@ -1383,6 +1380,9 @@ fn finish_proofs(
         || same_slots(r) && map.len(r.changes.by_name) == 0 && r.next.names == r.previous.names
     let nf = list.len(m.functions)
     let mut found: List[(u64, u64, u64)] = []
+    if list.is_empty(r.previous.proofs) {
+        list.reserve(mut found, nf)
+    }
     let mut size = 0u64
     for s in 0u64 .. list.len(r.fresh) {
         let mut pos = 0u64
@@ -1529,7 +1529,19 @@ fn finish_proofs(
                     int.widen::[u32, u64](row.quiet[3]),
                 )
                 let columns = row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX)
-                let mut summary = note_calls(m, c, i, nodes, local_base, mut h, numbers)
+                let mut summary = note_calls(
+                    m,
+                    c,
+                    i,
+                    nodes,
+                    local_base,
+                    mut h,
+                    numbers,
+                    entry_sites(row.quiet),
+                )
+                if !entry_sites(row.quiet) && discarded_host_result(m, c, nodes) {
+                    ir.clear(mut summary)
+                }
                 if !list.is_empty(summary) {
                     summary[4] |= columns
                     if row.quiet[4] & CALLABLE_SITES != 0 {
@@ -1545,6 +1557,9 @@ fn finish_proofs(
                 }
                 row.quiet = take summary
                 walked_facts(m, c, i, nodes, mut spare, mut w)
+            }
+            if list.len(row.quiet) < UNREAD_CALLS && row.start < PROOF_STRIDE {
+                row.quiet = [ir.narrow(i)]
             }
             if !stays {
                 if row.start >= PROOF_STRIDE {
@@ -1717,13 +1732,25 @@ fn fresh_row(
     let constants = share_front(data, pos - n, pos, [], false, mut pool, mut blob)
     let mut quiet: List[u32] = []
     if !asks || flags & ir.narrow::[u32, u8](LOCAL_COLUMNS) != 0 {
-        quiet = note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
+        quiet = note_calls(
+            m,
+            c,
+            i,
+            nodes,
+            local_base,
+            mut h,
+            (locals, encoded, count),
+            list.len(sites) % 4 == 2,
+        )
         let columns = int.widen::[u8, u32](flags) & (LOCAL_COLUMNS | ORDERED_PREFIX)
         // A build's native review reads kernel expressions after checking.
         if columns & LOCAL_COLUMNS != 0 && !list.is_empty(quiet) && !m.functions[i].private_kernel {
             quiet[4] |= columns
             save_callable_sites(mut quiet, sites)
         }
+    }
+    if list.is_empty(quiet) {
+        ir.push(mut quiet, ir.narrow(i))
     }
     ProofRow(
         name: ir.dup(idx.fn_names[i]),
@@ -1750,10 +1777,11 @@ fn note_calls(
     local_base: List[u32],
     mut h: Harmless,
     numbers: (u32, u64, u64),
+    selection: bool,
 ) -> List[u32] {
     let (locals, encoded, count) = numbers
     let first: u64 = int.widen(local_base[i])
-    let mut out: List[u32] = ir.empty_list()
+    let mut out: List[u32] = list.with_capacity(UNREAD_CALLS + 2)
     if !statics_fit(encoded, count) {
         return take out
     }
@@ -1769,7 +1797,7 @@ fn note_calls(
     if list.is_empty(h.kinds) {
         h = harmless(m, c)
     }
-    if !only_calls(m, c, i, nodes, (first, first + int.widen(locals)), mut h, mut out) {
+    if !only_calls(m, c, i, nodes, (first, first + int.widen(locals)), mut h, selection, mut out) {
         ir.clear(mut out)
         return take out
     }
@@ -2101,13 +2129,12 @@ pub fn restore_proofs(
 // unchanged declaration and copy order gives each name back by function number.
 pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
     for row in view rows {
-        if row.start < PROOF_STRIDE
-            || row.asks
-            || !list.is_empty(row.views)
-            || !list.is_empty(row.lent)
+        if row.name == ""
             || list.len(row.quiet) < UNREAD_CALLS
-            || row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) != LOCAL_COLUMNS
-            || row.name == "" {
+                && !(list.len(row.quiet) == 1 && row.start < PROOF_STRIDE && row.prefix == 0)
+            || row.len == 0
+            || row.len >= PROOF_STRIDE
+            || row.min_durability > HIGH {
             return None
         }
     }
@@ -2118,7 +2145,29 @@ pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
         put_u64(mut data, row.start)
         put_u32(mut data, ir.narrow(row.len))
         put_u32(mut data, ir.narrow(list.len(row.quiet)))
-        put_u8(mut data, row.min_durability)
+        let mut flags = row.min_durability
+        if row.asks {
+            flags |= 128
+        }
+        if row.prefix != 0 {
+            flags |= 64
+        }
+        if !list.is_empty(row.views) {
+            flags |= 32
+        }
+        if !list.is_empty(row.lent) {
+            flags |= 16
+        }
+        put_u8(mut data, flags)
+        if row.prefix != 0 {
+            put_u64(mut data, row.prefix)
+        }
+        if !list.is_empty(row.views) {
+            put_rows(mut data, row.views)
+        }
+        if !list.is_empty(row.lent) {
+            put_rows(mut data, row.lent)
+        }
         put_rows(mut data, row.constants)
         for v in row.quiet {
             put_u32(mut data, v)
@@ -2143,15 +2192,30 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
         let start: u64 = ir.word_le(data, pos + 64)
         let len: u32 = ir.word_le(data, pos + 72)
         let n: u64 = int.widen::[u32, u64](ir.word_le(data, pos + 76))
-        let tier = data[pos + 80]
+        let flags = data[pos + 80]
+        let tier = flags & 15
         pos += 81
         let mut ok = true
+        let prefix = if flags & 64 != 0 {
+            par_rd_u64(data, mut pos, mut ok)
+        } else {
+            0u64
+        }
+        let views = if flags & 32 != 0 {
+            rd_rows(data, mut pos, mut ok)
+        } else {
+            []
+        }
+        let lent = if flags & 16 != 0 {
+            rd_rows(data, mut pos, mut ok)
+        } else {
+            []
+        }
         let constants = rd_rows(data, mut pos, mut ok)
         if !ok
             || tier > HIGH
-            || start < PROOF_STRIDE
             || len == 0
-            || n < UNREAD_CALLS
+            || n < UNREAD_CALLS && !(n == 1 && start < PROOF_STRIDE && prefix == 0)
             || n > (list.len(data) - pos) / 4 {
             return false
         }
@@ -2160,7 +2224,10 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
             ir.push(mut quiet, ir.word_le(data, pos))
             pos += 4
         }
-        if quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) != LOCAL_COLUMNS {
+        let external = start >= PROOF_STRIDE
+        if external && quiet[4] & LOCAL_COLUMNS == 0
+            || (external && quiet[4] & ORDERED_PREFIX != 0) != (prefix != 0)
+            || option.is_none(quiet_calls_end(quiet)) {
             return false
         }
         ir.push(
@@ -2168,14 +2235,14 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
             ProofRow(
                 name: "",
                 key: key,
-                asks: false,
+                asks: flags & 128 != 0,
                 min_durability: tier,
                 constants: take constants,
-                views: [],
-                lent: [],
+                views: take views,
+                lent: take lent,
                 start: start,
                 len: int.widen(len),
-                prefix: 0,
+                prefix: prefix,
                 digest: digest,
                 quiet: take quiet,
             ),
@@ -2518,8 +2585,17 @@ fn number_callables(
     let Some(start) = quiet_calls_end(quiet) else {
         return false
     }
-    let end = list.len(quiet) - 2
-    let size: u64 = int.widen(quiet[end])
+    let selection = entry_sites(quiet)
+    let tail = list.len(quiet) - 2
+    let end = if selection {
+        tail - 1
+    } else {
+        tail
+    }
+    if selection && quiet[end] != NONE {
+        return false
+    }
+    let size: u64 = int.widen(quiet[tail])
     if size >= list.len(data) {
         return false
     }
@@ -2545,8 +2621,12 @@ fn number_callables(
     // The ordered checkpoint fixes the body text and the instance schedule.
     // Rebase just its callable sites, checking their source tokens. A tree
     // with a different syntax layout can still use the ordinary walk.
+    if selection {
+        nodes = checkpoint_nodes(m, i)
+        nodes.first_token = token_of(m, root)
+    }
     let mut next = start
-    while next < end {
+    while !selection && next < end {
         let ord: u64 = int.widen(quiet[next])
         let id = int.wrapping_add(root.index, quiet[next + 2])
         let token = int.wrapping_add(nodes.first_token, quiet[next + 3])
@@ -2586,12 +2666,18 @@ fn number_callables(
         }
         ir.push(mut c.item.called, (id, remap_saved_type(remapped, ty)))
     }
-    if rd_row(data, mut pos, mut ok) != NONE
-        || par_rd_bool(data, mut pos, mut ok)
-        || !ok
-        || pos != list.len(data) {
+    let first_use = rd_row(data, mut pos, mut ok)
+    let boxed = par_rd_bool(data, mut pos, mut ok)
+    if !ok || pos != list.len(data) {
         return false
     }
+    if first_use != NONE && c.item.prelude_resource == NONE {
+        if int.widen::[u32, u64](nodes.first_token) + int.widen(first_use) >= list.len(m.tokens) {
+            return false
+        }
+        c.item.prelude_resource = nodes.first_token + first_use
+    }
+    c.item.program_box = c.item.program_box || boxed
     let mut values: List[u32] = []
     let mut j = start
     while j < end {
@@ -2614,11 +2700,13 @@ fn number_callables(
         }
         let at: u64 = int.widen(nodes.exprs[ord])
         let id = match view e.target {
-            FunctionTarget(name) if e.kind == FUNCTION_VALUE => {
+            FunctionTarget(name) if e.kind == FUNCTION_VALUE || selection && e.kind == FUNCTION => {
                 let Some(f) = name_index(idx.fn_by_name, name) else {
                     return false
                 }
-                ir.push(mut values, f)
+                if e.kind == FUNCTION_VALUE {
+                    ir.push(mut values, f)
+                }
                 f
             },
             ClosureTarget(off) if e.kind == CLOSURE && int.widen(off) < count => {
@@ -2626,13 +2714,45 @@ fn number_callables(
                 ir.push(mut values, ir.narrow(list.len(m.functions) + k))
                 ir.narrow(k)
             },
+            RawTarget(raw) if selection => raw,
+            TypeTarget(t) if selection => remap_saved_type(remapped, t),
+            LocalTarget(off) if selection => ir.narrow(base + int.widen(off)),
+            ConstantTarget(name) if selection => {
+                let Some(id) = name_index(idx.const_by_name, name) else {
+                    return false
+                }
+                id
+            },
+            RecordTarget(name) if selection => {
+                let Some(id) = name_index(idx.rec_by_name, name) else {
+                    return false
+                }
+                id
+            },
             _ => return false,
         }
         c.item.kind[at] = e.kind
         c.item.types[at] = remap_saved_type(remapped, e.ty)
         c.item.target[at] = id
         c.item.constant[at] = e.constant
-        c.item.bits[at] = e.bits
+        c.item.bits[at] = if e.is_static_bits {
+            let Some(cursors) = view map.get(c.unread.literals, i) else {
+                return false
+            }
+            if e.bits >= list.len(cursors) {
+                return false
+            }
+            cursors[e.bits]
+        } else {
+            e.bits
+        }
+    }
+    if selection {
+        for (id, fields, token) in nodes.formats {
+            if let Error(_) = plan_format(m, mut c, id, fields, token, true) {
+                return false
+            }
+        }
     }
     ir.map_insert(mut c.unread.callables, m.functions[i].body.index, (lift, take values))
     true
