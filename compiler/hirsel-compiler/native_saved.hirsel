@@ -124,6 +124,7 @@ type StopRow: key {
 type StopSources {
     rows: List[Option[StopRow]],
     image: Bytes,
+    backing: Option[Arc[Bytes]],
     served: Option[List[u32]],
 }
 
@@ -143,7 +144,14 @@ fn stop_sources(mut s: Session, m: source.syntax.Module, c: check.Checked) -> Op
     let text = table.text.off + table.prefix
     for unit in table.units {
         let b = view unit.bindings
-        if list.len(b) < 17 || list.len(b) % 8 != 1 || b[0] != 1 {
+        if list.len(b) < 17 || list.len(b) % 8 != 1 {
+            continue
+        }
+        let header = if b[0] == 1 {
+            9u64
+        } else if b[0] == 2 && list.len(b) >= 49 {
+            41u64
+        } else {
             continue
         }
         let file: u64 = ir.word_le(b, 1)
@@ -155,9 +163,9 @@ fn stop_sources(mut s: Session, m: source.syntax.Module, c: check.Checked) -> Op
             continue
         }
         let u = view m.units[file]
-        for j in 0u64 .. (list.len(b) - 9) / 8 {
-            let k: u64 = int.widen(ir.word_le::[u32](b, 9 + j * 8))
-            let body: u64 = int.widen(ir.word_le::[u32](b, 13 + j * 8))
+        for j in 0u64 .. (list.len(b) - header) / 8 {
+            let k: u64 = int.widen(ir.word_le::[u32](b, header + j * 8))
+            let body: u64 = int.widen(ir.word_le::[u32](b, header + 4 + j * 8))
             if k >= list.len(old.rows) || body >= u.len {
                 continue
             }
@@ -194,7 +202,16 @@ fn stop_sources(mut s: Session, m: source.syntax.Module, c: check.Checked) -> Op
     if list.is_empty(rows) {
         return None
     }
-    Some(StopSources(rows: take rows, image: replace(mut s.old_image, []), served: None))
+    let backing = match view old.backing {
+        Some(held) => Some(arc.share(held)),
+        None => None,
+    }
+    Some(StopSources(
+        rows: take rows,
+        image: replace(mut s.old_image, []),
+        backing: take backing,
+        served: None,
+    ))
 }
 
 // Both encoders put the stops in the trailing data section. The checked
@@ -241,6 +258,16 @@ fn reuse_body_stops(
     mut members: List[member.Member],
     id: u32,
 ) -> bool {
+    let Some(slot) = map.get(inputs.index, id) else {
+        return false
+    }
+    let k = slot + 1
+    if k >= list.len(members) || members[k].header.origin != member.Function(id) {
+        return false
+    }
+    if list.is_empty(members[k].exec.source.stops) {
+        return true
+    }
     let i: u64 = int.widen(id)
     if i >= list.len(sources.rows) {
         return false
@@ -248,14 +275,11 @@ fn reuse_body_stops(
     let Some(row) = view sources.rows[i] else {
         return false
     }
-    let Some(slot) = map.get(inputs.index, id) else {
-        return false
-    }
-    let k = slot + 1
-    k < list.len(members)
-        && members[k].header.origin == member.Function(id)
-        && code_key(inputs, members[k]) == row.key
-        && copy_stops(sources.image, row, mut members[k])
+    code_key(inputs, members[k]) == row.key
+        && match view sources.backing {
+            Some(held) => copy_stops(held, row, mut members[k]),
+            None => copy_stops(sources.image, row, mut members[k]),
+        }
 }
 
 // Leave only unplaced stops for the ordinary resolver. Restore the full
@@ -295,12 +319,13 @@ fn same_page(
     } else {
         4u64
     }
+    let text = layout.previous_text(old)
     for u in item.exec.literals {
         let at = row.code_off + u.field
         if u.field > row.code_len
             || width > row.code_len - u.field
             || ir.slice_list(item.bytes, u.field, u.field + width)
-                != ir.slice_list(old.text, at, at + width) {
+                != ir.slice_list(text, at, at + width) {
             return false
         }
     }
@@ -312,7 +337,7 @@ fn same_page(
             }
         }
         if ir.slice_list(item.bytes, first, row.code_len)
-            != ir.slice_list(old.text, row.code_off + first, row.code_off + row.code_len) {
+            != ir.slice_list(text, row.code_off + first, row.code_off + row.code_len) {
             return false
         }
     }
@@ -513,6 +538,13 @@ fn link_features(
         },
     )
     for i in 0u64 .. list.len(members) {
+        if let Some(
+            old,
+        ) = view s.old_link && i + 12 < list.len(members) && i + 12 < list.len(old.rows) {
+            list.prefetch(old.rows[i + 12].patches, 0)
+            list.prefetch(members[i + 12].refs, 0)
+            list.prefetch(members[i + 12].exec.source.stops, 0)
+        }
         let item = view members[i]
         if s.build_flags == None {
             mask = mask | member_features(item, target, ops)
@@ -605,6 +637,10 @@ fn same_routines(rows: List[layout.Slot], members: List[member.Member]) -> bool 
         demand_runtime(mut before, rows[i].patches)
         demand_runtime(mut now, members[i].refs)
     }
+    same_demand(before, now)
+}
+
+fn same_demand(before: Map[u32, bool], now: Map[u32, bool]) -> bool {
     if map.len(now) != map.len(before) {
         return false
     }
@@ -627,18 +663,19 @@ fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
     if first != list.len(members) || first + list.len(table.runtime) != list.len(old.rows) {
         return false
     }
-    let mut changed = false
+    let mut before: Map[u32, bool] = map.new()
+    let mut now: Map[u32, bool] = map.new()
     for i in 0u64 .. first {
         if i > 0 && i < list.len(s.features) && s.features[i].same_slot {
             continue
         }
         if old.rows[i].origin != members[i].header.origin
             || old.rows[i].patches != members[i].refs {
-            changed = true
-            break
+            demand_runtime(mut before, old.rows[i].patches)
+            demand_runtime(mut now, members[i].refs)
         }
     }
-    if changed && !same_routines(old.rows, members) {
+    if !same_demand(before, now) && !same_routines(old.rows, members) {
         return false
     }
     for i in 0u64 .. list.len(table.runtime) {
@@ -649,7 +686,13 @@ fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
             return false
         }
         let mut item = ir.dup(routine.metadata)
-        item.bytes = ir.dup(ir.slice_list(old.text, row.code_off, row.code_off + row.code_len))
+        item
+            .bytes = ir
+            .dup(ir.slice_list(
+            layout.previous_text(old),
+            row.code_off,
+            row.code_off + row.code_len,
+        ))
         for k in 0u64 .. list.len(item.refs) {
             let r = item.refs[k]
             ir.set_word_le(

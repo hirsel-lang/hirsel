@@ -34,13 +34,29 @@ pub type Prior {
     cell: u64,
     rows: List[Slot],
     text: Bytes,
+    backing: Option[Arc[Bytes]],
+    base: u64,
+    size: u64,
+    bound: List[(u64, u32)],
     old_by_origin: member.SymbolTable,
     rebound: bool,
 }
 
 pkg fn prior(cell: u64, take rows: List[Slot], take text: Bytes) -> Option[Prior] {
-    let mut index = member.symbol_table()
     let size = list.len(text)
+    prior_range(cell, take rows, take text, 0, size, None, [])
+}
+
+pkg fn prior_range(
+    cell: u64,
+    take rows: List[Slot],
+    take text: Bytes,
+    base: u64,
+    size: u64,
+    take backing: Option[Arc[Bytes]],
+    take bound: List[(u64, u32)],
+) -> Option[Prior] {
+    let mut index = member.symbol_table()
     if cell == 0 {
         return None
     }
@@ -60,9 +76,27 @@ pkg fn prior(cell: u64, take rows: List[Slot], take text: Bytes) -> Option[Prior
         cell: cell,
         rows: take rows,
         text: take text,
+        base: base,
+        size: size,
+        backing: take backing,
+        bound: take bound,
         old_by_origin: take index,
         rebound: false,
     ))
+}
+
+pkg fn previous_text(old: Prior) -> View[Bytes] in old {
+    if let Some(image) = view old.backing {
+        return ir.slice_list(image, old.base, old.base + old.size)
+    }
+    view old.text
+}
+
+fn full_text(mut old: Prior) -> Bytes {
+    if option.is_some(view old.backing) {
+        return ir.dup(previous_text(old))
+    }
+    replace(mut old.text, [])
 }
 
 pkg fn symbols_at(item: member.Member) -> List[(member.Symbol, u64)] {
@@ -194,7 +228,7 @@ fn slide(
         return Ok(None)
     }
     let arm = member.is_arm64(members[0].header.target)
-    let before = list.len(old.text)
+    let before = old.size
     let delta = LIMIT + size - before
     let mut cut = before
     let mut dirty: List[bool] = list.with_capacity(n)
@@ -250,14 +284,21 @@ fn slide(
     if rewritten >= n || cut == before && size < before {
         return Ok(None)
     }
-    let mut image = replace(mut old.text, [])
+    let sparse = delta == LIMIT && option.is_some(view old.backing)
+    let mut image = if sparse {
+        []
+    } else {
+        full_text(mut old)
+    }
     if size > before {
         ir.fill(mut image, size - before, plan.fill)
     }
     if cut < before {
         list.copy_within(mut image, cut, cut + delta - LIMIT, before - cut)
     }
-    ir.truncate(mut image, size)
+    if !sparse {
+        ir.truncate(mut image, size)
+    }
     let mut symbols = member.symbol_table()
     let mut bindings: List[Binding] = []
     let mut patched = 0u64
@@ -276,7 +317,11 @@ fn slide(
         }
         let start = starts[i]
         if start > last {
-            list.fill_slice(mut image, last, start - last, plan.fill)
+            if sparse {
+                ir.fill(mut image, start - last, plan.fill)
+            } else {
+                list.fill_slice(mut image, last, start - last, plan.fill)
+            }
             changed_range(mut changes, last, start)
         }
         last = start + cells[i] * plan.cell
@@ -285,8 +330,13 @@ fn slide(
         if dirty[i] || moved {
             changed_range(mut changes, start, last)
         }
+        let dest = if sparse {
+            list.len(image)
+        } else {
+            start
+        }
         if dirty[i] {
-            write_window(mut image, plan, members, starts, cells, i)
+            write_window(mut image, plan, members, dest, cells, i)
         } else if delta == LIMIT {
             continue
         } else if let Some(fields) = view row.rel32 && !arm {
@@ -318,7 +368,7 @@ fn slide(
             let x = item.refs[r]
             if external_field(x) {
                 if dirty[i] {
-                    write_value(mut image, item, start, r, 0)
+                    write_value(mut image, item, dest, r, 0)
                 }
                 continue
             }
@@ -359,7 +409,11 @@ fn slide(
                     && members[t].defs[0].role == member.Code {
                     let pc = start + item.sections[x.section].start + x.field + 4
                     let addr: u32 = ir.narrow(starts[t])
-                    ir.set_word_le(mut image, pc - 4, int.wrapping_sub(addr, ir.narrow(pc)))
+                    ir.set_word_le(
+                        mut image,
+                        dest + (pc - start - 4),
+                        int.wrapping_sub(addr, ir.narrow(pc)),
+                    )
                     if !dirty[i] && !moved {
                         changed_range(mut changes, pc - 4, pc)
                     }
@@ -390,7 +444,7 @@ fn slide(
                     == ir.word_le::[u32](image, start + item.sections[x.section].start + x.field) {
                 continue
             }
-            write_value(mut image, item, start, r, value)
+            write_value(mut image, item, dest, r, value)
             if !dirty[i] && !moved {
                 let at = start + item.sections[x.section].start + x.field
                 changed_range(mut changes, at, at + 4)
@@ -415,12 +469,24 @@ fn link_members(
         if let Some(
             (take image, rewritten, patches, take changes),
         ) = slide(plan, mut old, members, starts, cells, size, facts)? {
+            let (
+                take full,
+                take delta,
+            ): (
+                Bytes,
+                Option[(u64, Bytes)],
+            ) = if option.is_some(view old.backing) && size == old.size {
+                ([], Some((size, take image)))
+            } else {
+                (take image, None)
+            }
             return Ok(Link(
                 plan: plan,
                 starts: take starts,
                 cells: take cells,
                 members: take members,
-                image: take image,
+                image: take full,
+                delta: take delta,
                 changed: Some(take changes),
                 rewritten: rewritten,
                 patches: patches,
@@ -435,6 +501,7 @@ fn link_members(
     let mut copied: List[u64] = []
     let mut reused = false
     if let Some(old) = view previous && plan.cell == old.cell {
+        let text = previous_text(old)
         moved = shifts(old, members, starts, mut offsets, mut indices)
         ir.fill(mut copied, n, 0u64)
         let mut begin = 0u64
@@ -448,7 +515,7 @@ fn link_members(
                 continue
             }
             if end != row.code_off || list.len(image) + (end - begin) != starts[i] {
-                ir.put_bytes(mut image, ir.slice_list(old.text, begin, end))
+                ir.put_bytes(mut image, ir.slice_list(text, begin, end))
                 ir.fill(mut image, starts[i] - list.len(image), plan.fill)
                 begin = row.code_off
             }
@@ -456,7 +523,7 @@ fn link_members(
             copied[i] = LIMIT + starts[i] - row.code_off
             reused = true
         }
-        ir.put_bytes(mut image, ir.slice_list(old.text, begin, end))
+        ir.put_bytes(mut image, ir.slice_list(text, begin, end))
     }
     let mut symbols = member.symbol_table()
     let mut bindings: List[Binding] = []
@@ -472,7 +539,7 @@ fn link_members(
             0u64
         }
         if shift == 0 {
-            write_window(mut image, plan, members, starts, cells, i)
+            write_window(mut image, plan, members, starts[i], cells, i)
             rewritten += 1
         } else if !moved {
             continue
@@ -505,6 +572,7 @@ fn link_members(
         cells: take cells,
         members: take members,
         image: take image,
+        delta: None,
         changed: None,
         rewritten: rewritten,
         patches: patched,
