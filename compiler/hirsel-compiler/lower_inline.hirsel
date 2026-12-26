@@ -463,11 +463,20 @@ fn profitable_inline(
     }
     let facts = leaf_facts(m, c, mut l.program, target)
     if facts & LEAF_EMBEDS == 0 {
-        let Some(x) = callback_consumer(m, c, mut l, target) else {
-            return false
-        }
-        let Some(cost) = callback_inline_cost(m, c, mut l, target, x) else {
-            return false
+        let cost = if bound_builder(m, c, mut l, target) {
+            let body = embedded_body_of(m, c, mut l.program, target)
+            let Some((n, _)) = callback_body_cost(m, c, body, None) else {
+                return false
+            }
+            n
+        } else {
+            let Some(x) = callback_consumer(m, c, mut l, target) else {
+                return false
+            }
+            let Some(n) = callback_inline_cost(m, c, mut l, target, x) else {
+                return false
+            }
+            n
         }
         if l.growth + cost > INLINE_GROWTH {
             return false
@@ -629,6 +638,18 @@ fn pending_receiver(c: check.Checked, l: Lower, f: u64) -> Option[source.syntax.
     }
 }
 
+fn callback_function(m: source.syntax.Module, f: u64) -> bool {
+    let def = view m.functions[f]
+    !check.signature_only(def)
+        && !def.waits
+        && !def.test
+        && !def.codec_value
+        && def.generics.len == 0
+        && check.embeds_calls(m, def)
+        && !check.free_turns(m, def)
+        && !check.native_unit(m, def.unit)
+}
+
 fn callback_consumer(
     m: source.syntax.Module,
     c: check.Checked,
@@ -645,65 +666,67 @@ fn callback_consumer(
         return None
     }
     let sig = signature_of(c, mut l.program, f)
-    if !types.is_integer(sig.result) || list.len(sig.params) > machine.ARGS {
-        return None
-    }
-    let def = view m.functions[f]
-    if check.signature_only(def)
-        || def.waits
-        || def.test
-        || def.codec_value
-        || def.generics.len != 0
-        || !check.embeds_calls(m, def)
-        || check.free_turns(m, def)
-        || check.native_unit(m, def.unit) {
+    if !(types.is_integer(sig.result) || sig.result == types.UNIT)
+        || list.len(sig.params) > machine.ARGS
+        || !callback_function(m, f) {
         return None
     }
     let body = embedded_body(m, mut l.program, f)
-    let Block(stmts: stmts, tail: Some(tail), ..) = source.syntax.expr(m, body) else {
+    let Block(stmts: stmts, tail: tail, ..) = source.syntax.expr(m, body) else {
         return None
     }
-    let Match(subject: x, arms: arms, ..) = source.syntax.expr(m, tail) else {
+    if int.widen::[u32, u64](stmts.len) > INLINE_GROWTH {
         return None
     }
-    let at: u64 = int.widen(x.index)
-    if stmts.len != 0
-        || arms.len > 8
-        || arms_have_guard(m, arms)
-        || c.kind[at] != check.FUNCTION
-        || !types.plain(m, c.tys, c.field_ty, c.types[at]) {
-        return None
-    }
-    let Call(args: args, ..) = source.syntax.expr(m, x) else {
-        return None
-    }
-    for j in check.low(args) .. check.high(args) {
-        let arg = m.args[j]
-        let kind = c.kind[int.widen(arg.value.index)]
-        if arg.mode != source.syntax.PLAIN
-            || !(kind == check.LOCAL || kind == check.FUNCTION_VALUE) {
+    let mut found: Option[source.syntax.ExprId] = None
+    for i in check.low(stmts) .. check.high(stmts) + 1 {
+        let x = if i == check.high(stmts) {
+            let Some(t) = tail else {
+                break
+            }
+            if let Match(subject: subject, arms: arms, ..) = source.syntax.expr(m, t) {
+                if arms.len > 8 || arms_have_guard(m, arms) {
+                    return None
+                }
+                subject
+            } else {
+                t
+            }
+        } else {
+            let Eval(e) = m.stmts[i] else {
+                continue
+            }
+            e
+        }
+        let at: u64 = int.widen(x.index)
+        if c.kind[at] != check.FUNCTION {
+            continue
+        }
+        let Call(args: args, ..) = source.syntax.expr(m, x) else {
+            continue
+        }
+        if callback_slot(m, c, mut l, c.target[at], args) == None {
+            continue
+        }
+        if found != None || !types.plain(m, c.tys, c.field_ty, c.types[at]) {
             return None
         }
+        found = Some(x)
     }
-    let _ = callback_slot(m, c, mut l, c.target[at], args)?
-    Some(x)
+    found
 }
 
 fn callback_input(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
-    if types.is_integer(t) {
+    if t == types.STRING || types.plain(m, c.tys, c.field_ty, t) {
         return true
     }
-    if !is_slice_param(c, t) {
-        return false
+    if let Some(el) = types.element(c.tys, t) {
+        return types.plain(m, c.tys, c.field_ty, el)
     }
-    let Some(el) = types.element(c.tys, t) else {
-        return false
-    }
-    types.plain(m, c.tys, c.field_ty, el)
+    false
 }
 
-// Price both bodies together. The normal trial would leave the variant out of line,
-// hiding its loop and charging the caller only for the match.
+// Price both bodies together. A normal trial would leave the callback variant out of line.
 fn callback_inline_cost(
     m: source.syntax.Module,
     c: check.Checked,
@@ -729,44 +752,116 @@ fn callback_inline_cost(
     }
     let sig = signature_of(c, mut l.program, f)
     let n = words(m, c, sig.result)
-    if n <= 2 || n > 16 || int.widen::[u32, u64](args.len) != list.len(sig.params) {
+    if (sig.result != types.UNIT && (n <= 2 || n > 16))
+        || !callback_function(m, f)
+        || int.widen::[u32, u64](args.len) != list.len(sig.params) {
         return None
     }
+    let mut cost = 0u64
     for target in [caller, f] {
         let s = signature_of(c, mut l.program, target)
         for i in 0u64 .. list.len(s.params) {
-            if s.modes[i] != source.syntax.PLAIN {
+            let mode = s.modes[i]
+            if mode != source.syntax.PLAIN && mode != source.syntax.MUT {
                 return None
             }
             let t = s.params[i]
             if target == f && types.scoped_callable(c.tys, t) {
-                if c.kind[int.widen(check.arg(m, args, i).value.index)] != check.FUNCTION_VALUE {
+                let kind = c.kind[int.widen(check.arg(m, args, i).value.index)]
+                if mode != source.syntax.PLAIN
+                    || kind != check.FUNCTION_VALUE && kind != check.CLOSURE {
                     return None
                 }
             } else if !callback_input(m, c, t) {
                 return None
             }
         }
-    }
-    let outer = check.checkpoint_nodes(m, caller)
-    let nodes = check.checkpoint_nodes(m, f)
-    let cost = list.len(outer.exprs)
-        + list.len(outer.pats)
-        + list.len(nodes.exprs)
-        + list.len(nodes.pats)
-    if cost > INLINE_GROWTH || !list.is_empty(outer.stmts) {
-        return None
-    }
-    for id in outer.exprs {
-        match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
-            Block(..) | Match(..) | Name(..) | Literal(..) | Binary(..) => {}
-            Call(
-                args: r,
-                ..,
-            ) if id == x.index || c.kind[int.widen(id)] == check.FAIL && r.len == 1 => {}
-            _ => return None,
+        let body = embedded_body(m, mut l.program, target)
+        let receiver = if target == caller {
+            Some(x)
+        } else {
+            None
+        }
+        let (price, invoked) = callback_body_cost(m, c, body, receiver)?
+        if target == f && sig.result == types.UNIT && !invoked {
+            return None
+        }
+        cost += price
+        if cost > INLINE_GROWTH {
+            return None
         }
     }
+    Some(cost)
+}
+
+// A specialized receiver already knows its callback, even when it stays out of line.
+fn bound_builder(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
+    if list.is_empty(l.callback_args)
+        || l.program.tasks
+        || l.program.component_headers != None
+        || list.len(l.inlined) >= INLINE_ROWS {
+        return false
+    }
+    let mut bound = false
+    for (_, id) in l.callback_args {
+        if int.widen::[u32, u64](id) == target {
+            bound = true
+            break
+        }
+    }
+    if !bound
+        || check.inline_unread(m, c, target)
+        || check.runs_check(c, target)
+        || on_cycle(mut l.program, target)
+        || on_cycle(mut l.program, l.law_caller)
+        || check.runs_check(c, l.law_caller)
+        || !numbered(m, c, mut l, target) {
+        return false
+    }
+    let sig = signature_of(c, mut l.program, target)
+    if sig.result != types.UNIT || !list.contains(sig.modes, source.syntax.MUT) {
+        return false
+    }
+    let lifted = target >= list.len(m.functions)
+    let owner = if lifted {
+        let Some(id) = check.literal_owner(m, c, target) else {
+            return false
+        }
+        let literal = lifted_of(m, c, mut l.program, target - list.len(m.functions))
+        if !types.scoped_callable(c.tys, literal.ty) || types.callable_waits(c.tys, literal.ty) {
+            return false
+        }
+        id
+    } else {
+        target
+    }
+    if !callback_function(m, owner) {
+        return false
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        if lifted && i == 0 {
+            continue
+        }
+        if (sig.modes[i] != source.syntax.PLAIN && sig.modes[i] != source.syntax.MUT)
+            || !callback_input(m, c, sig.params[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn callback_body_cost(
+    m: source.syntax.Module,
+    c: check.Checked,
+    body: source.syntax.ExprId,
+    receiver: Option[source.syntax.ExprId],
+) -> Option[(u64, bool)] {
+    let nodes = check.written_nodes(m, body)
+    let cost = list.len(nodes.exprs) + list.len(nodes.pats)
+    if cost > INLINE_GROWTH {
+        return None
+    }
+    let mut invoked = false
     for id in nodes.stmts {
         let k: u64 = int.widen(id)
         match m.stmts[k] {
@@ -777,7 +872,12 @@ fn callback_inline_cost(
                 }
             }
             Assign(target: dest, ..) => {
-                if c.kind[int.widen(dest.index)] != check.LOCAL
+                let root = if let Field(base: base, ..) = source.syntax.expr(m, dest) {
+                    base
+                } else {
+                    dest
+                }
+                if c.kind[int.widen(root.index)] != check.LOCAL
                     || !types.plain(m, c.tys, c.field_ty, type_at(c, dest)) {
                     return None
                 }
@@ -789,6 +889,8 @@ fn callback_inline_cost(
         let k: u64 = int.widen(id)
         match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
             Name(..)
+                | Unit(..)
+                | Unary(..)
                 | Literal(..)
                 | Block(..)
                 | For(..)
@@ -798,15 +900,39 @@ fn callback_inline_cost(
                 | If(..)
                 | Return(..)
                 | Field(..) => {}
+            Match(arms: arms, ..) if arms.len <= 8 && !arms_have_guard(m, arms) => {}
+            Closure(
+                ..,
+            ) if c.kind[k] == check.CLOSURE && types.scoped_callable(c.tys, c.types[k]) => {}
             Index(..) if types.plain(m, c.tys, c.field_ty, c.types[k]) => {}
             Call(args: r, ..) => {
                 for j in check.low(r) .. check.high(r) {
-                    if m.args[j].mode != source.syntax.PLAIN {
+                    let arg = m.args[j]
+                    if arg.mode != source.syntax.PLAIN
+                        && (
+                            arg.mode != source.syntax.MUT
+                                || c.kind[int.widen(arg.value.index)] != check.LOCAL
+                        ) {
                         return None
                     }
                 }
                 let op = c.kind[k]
+                if let Some(x) = receiver {
+                    if id == x.index {
+                        continue
+                    }
+                    if op == check.FUNCTION && c.target[k] == c.target[int.widen(x.index)] {
+                        return None
+                    }
+                }
+                if op == check.CALL_VALUE {
+                    invoked = true
+                }
                 if op != check.VARIANT
+                    && op != check.FAIL
+                    && !(op == check.RECORD && types.plain(m, c.tys, c.field_ty, c.types[k]))
+                    && op != check.LIST_PUSH
+                    && op != check.LIST_APPEND
                     && op != check.LIST_IS_EMPTY
                     && op != check.LIST_LEN
                     && op != check.LIST_SLICE
@@ -822,7 +948,7 @@ fn callback_inline_cost(
             _ => return None,
         }
     }
-    Some(cost)
+    Some((cost, invoked))
 }
 
 // Whether this call is lowered as the callee's body.
@@ -878,11 +1004,12 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         return false
     }
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
-        if !lifted
-            && (
-                pending_receiver(c, l, target) != None
-                    || callback_consumer(m, c, mut l, target) != None
-            ) {
+        if bound_builder(m, c, mut l, target)
+            || !lifted
+                && (
+                    pending_receiver(c, l, target) != None
+                        || callback_consumer(m, c, mut l, target) != None
+                ) {
             return true
         }
         if l.program.forward.trace {
