@@ -242,7 +242,7 @@ fn app_permissions(
     alias: String,
     member: String,
 ) -> Result[Option[operator.AppPermissions], DeploymentError] waits {
-    let Some((page, _)) = app_target(h, tenant, alias, member)? else {
+    let Some((page, _)) = app_target(h, tenant, alias, member, None)? else {
         return Ok(None)
     }
     Ok(Some(take page))
@@ -280,6 +280,7 @@ fn app_target(
     tenant: String,
     alias: String,
     member: String,
+    owner: Option[Bytes],
 ) -> Result[Option[(operator.AppPermissions, String)], DeploymentError] waits {
     if h.failed || !h.binds_sent || option.is_some(h.unsynced) {
         return Ok(None)
@@ -302,6 +303,13 @@ fn app_target(
         return Error(DeploymentStore(Missing("installation")))
     }
     let plan = view saved.plan
+    if let Some(manager) = view owner {
+        let current = st(store.get(rd, snap, h.t.deployment_heads, revision.name))
+            ?=> |e| DeploymentStore(take e)
+        if saved.owner != manager || current != Some(clone(head)) {
+            return Ok(None)
+        }
+    }
     if plan.tenant != tenant
         || plan.alias != alias
         || !install_children_done_in(h, rd, snap, head, true)? {
@@ -382,6 +390,11 @@ type AppCaller: codec + send =
     | PairedCaller(ref_id: Bytes, install_id: Bytes)
     | HostedCaller(operator.AppHostedCaller)
 
+type HostedOrigin: codec + key + send {
+    revision: Bytes,
+    activation: u64,
+}
+
 type AppSession {
     grant: operator.AppGrant,
     expires_ns: u64,
@@ -390,6 +403,7 @@ type AppSession {
     edits: List[AppEdit],
     manager: Bytes,
     caller: AppCaller,
+    hosted_origin: Option[HostedOrigin],
     minted: u64,
 }
 
@@ -430,7 +444,7 @@ fn app_session(
     principal: OperatorIdentity,
     until_ms: u64,
 ) -> Result[operator.Answer, Refused] waits {
-    app_issue(mut h, principal, plan_bytes(principal), until_ms, DirectCaller)
+    app_issue(mut h, principal, plan_bytes(principal), until_ms, DirectCaller, None)
 }
 
 fn app_issue(
@@ -439,6 +453,7 @@ fn app_issue(
     take caller: Bytes,
     until_ms: u64,
     take binding: AppCaller,
+    take hosted_origin: Option[HostedOrigin],
 ) -> Result[operator.Answer, Refused] waits {
     expire_sessions(mut h, None)
     if until_ms <= h.observed_ms || !h.binds_sent || h.failed {
@@ -464,6 +479,7 @@ fn app_issue(
         AppSession(
             manager: plan_bytes(principal),
             caller: take binding,
+            hosted_origin: take hosted_origin,
             grant: clone(grant),
             expires_ns,
             revision: 0,
@@ -489,8 +505,28 @@ fn app_checked_offer(
     h: Host,
     selection: operator.AppSelection,
 ) -> Result[Option[(runner.PermissionProjection, u64, Bytes, String)], DeploymentError] waits {
+    app_scoped_offer(h, selection, None)
+}
+
+fn app_session_offer(
+    h: Host,
+    session: AppSession,
+    selection: operator.AppSelection,
+) -> Result[Option[(runner.PermissionProjection, u64, Bytes, String)], DeploymentError] waits {
+    let owner = match view session.caller {
+        HostedCaller(_) => Some(clone(session.manager)),
+        _ => None,
+    }
+    app_scoped_offer(h, selection, owner)
+}
+
+fn app_scoped_offer(
+    h: Host,
+    selection: operator.AppSelection,
+    owner: Option[Bytes],
+) -> Result[Option[(runner.PermissionProjection, u64, Bytes, String)], DeploymentError] waits {
     let scope = view selection.scope
-    let Some((page, name)) = app_target(h, scope.tenant, scope.alias, scope.member)? else {
+    let Some((page, name)) = app_target(h, scope.tenant, scope.alias, scope.member, owner)? else {
         return Ok(None)
     }
     if plan_bytes(scope) != plan_bytes(page.scope) {
@@ -526,6 +562,11 @@ fn app_consent_edit(
     mut session: AppSession,
     edit: operator.AppConsentEdit,
 ) -> Result[(u64, Option[List[Bytes]]), DeploymentError] waits {
+    if let HostedCaller(caller) = view session.caller {
+        if !app_hosted_current(h, session, caller) {
+            return Error(app_denied())
+        }
+    }
     if list.len(edit.edit) != 16 || list.len(edit.set) != 16 {
         return Error(DeploymentInvalid("consent edit and set ids must be 16 bytes"))
     }
@@ -554,7 +595,7 @@ fn app_consent_edit(
     }
     for choice in edit.selections {
         let id = digest_of(plan_bytes(choice))
-        if map.contains(accepted, id) || option.is_none(app_offer(h, choice)?) {
+        if map.contains(accepted, id) || option.is_none(app_session_offer(h, session, choice)?) {
             return Error(app_denied())
         }
         let since = match map.get(session.selections, id) {
@@ -562,10 +603,7 @@ fn app_consent_edit(
             None => revision,
         }
         match view session.caller {
-            DirectCaller => (),
-            HostedCaller(caller) => if choice.scope.install_id != caller.install_id {
-                return Error(app_denied())
-            },
+            DirectCaller | HostedCaller(_) => (),
             PairedCaller(ref_id: ref_id, install_id: owner) => {
                 let (_, manager) = app_pairing(h, ref_id)?
                 if choice.scope.install_id != owner || session.manager != manager {
@@ -638,7 +676,7 @@ fn app_dispatch(
         return Error(app_denied())
     }
     let binding = app_bound_request(h, request, session.grant, selection, since, args)?
-    let Some(take target) = app_checked_offer(h, selection)? else {
+    let Some(take target) = app_session_offer(h, session, selection)? else {
         let _ = map.remove(mut session.selections, id)
         return Error(app_denied())
     }
@@ -751,13 +789,24 @@ fn app_live(h: Host, session: AppSession, grant: operator.AppGrant) -> bool {
         && grant.until_ms == session.grant.until_ms
 }
 
-fn app_since(h: Host, id: Bytes, selection: operator.AppSelection) -> Option[u64] waits {
+fn app_selected_offer(
+    h: Host,
+    id: Bytes,
+    selection: operator.AppSelection,
+) -> Option[(u64, runner.PermissionOffer, String)] waits {
     let session = map.get(h.sessions, id)?
     let choice = map.get(session.selections, digest_of(plan_bytes(selection)))?
-    match app_offer(h, selection) {
-        Ok(Some(_)) => Some(choice.since),
+    match app_session_offer(h, session, selection) {
+        Ok(
+            Some((checked, index, _, take name)),
+        ) => Some((choice.since, clone(checked.offers[index]), take name)),
         _ => None,
     }
+}
+
+fn app_since(h: Host, id: Bytes, selection: operator.AppSelection) -> Option[u64] waits {
+    let (since, _, _) = app_selected_offer(h, id, selection)?
+    Some(since)
 }
 
 fn app_selected(h: Host, id: Bytes, selection: operator.AppSelection) -> bool waits {
@@ -914,7 +963,15 @@ fn app_pending_current(h: Host, call: AppCall) -> bool waits {
             }
             row.install_id == install && session.manager == manager
         },
-        HostedCaller(caller) => app_hosted_current(h, caller),
+        HostedCaller(caller) => {
+            let Some((child, _)) = view call.place else {
+                return false
+            }
+            let Serving(gen) = child.role else {
+                return false
+            }
+            run_gen(h, caller.place) == Some(gen) && app_hosted_current(h, session, caller)
+        },
     }
 }
 

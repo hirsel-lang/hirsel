@@ -569,9 +569,19 @@ application limits. Sharing a key across entries or members grants no
 additional access. MCP accepts at most one selection per entry.
 A changed installation, birth, activation or offer requires a fresh selection.
 
-The installation owner can grant a hosted Place five minutes of consent
-for one selection. Supply the caller's physical Place name and current
-birth. The installation ID comes from the selected offer.
+For a hosted Place, `AppHostedCaller.install_id` names the installation
+that owns the **caller** (A). Supply its physical Place name and current
+birth. The host checks both against A, including the attachment when
+applications share a Hub. Only A's owner can open this session.
+
+The owner may explicitly approve an exact `AppSelection` on A or on
+another installation B on the same host that the same operator owns.
+`selection.scope.install_id` names the **target**. For example, a Place born
+under A can use one approved entry in B without gaining access to B's other
+offers. A paired caller remains limited to its paired installation.
+
+With operator context and host socket services, the five-minute hosted
+consent command takes the caller's Place and birth and one target selection.
 
 ```sh
 hirsel call --tenant test --instance notes --member api --allow "$SELECTION" --hosted-caller "$PLACE@$BIRTH"
@@ -581,6 +591,14 @@ The command reads back consent and prints the caller and expiry. It takes
 no entry arguments. Only the serving Place can issue and dispatch under
 this session. To recover a lost consent reply, repeat the same selection
 and caller with the original `--request-id`.
+
+The host checks the caller's revision, birth, activation and serving
+generation and the target's current owner and exact offer on each use,
+including request recovery. Removing the selection or ending the session
+withdraws consent. Replacing, retiring or transferring either installation,
+replacing the caller or target birth, or cutting over either activation
+also stops reuse. The host cancels pending calls. A replacement needs new
+consent and cannot recover the old request.
 
 For a recovered transaction, keep the same `--request-id` (32 hex digits)
 when retrying an interrupted call while the session is live. Before sending

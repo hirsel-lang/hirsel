@@ -57,10 +57,7 @@ fn app_mint(
     args: Bytes,
 ) -> Result[operator.Answer, DeploymentError] waits {
     app_check_operation(operation)?
-    let Some(since) = app_since(h, grant.grant, selection) else {
-        return Error(app_denied())
-    }
-    let Some((offer, _, _)) = app_offer(h, selection)? else {
+    let Some((since, offer, _)) = app_selected_offer(h, grant.grant, selection) else {
         return Error(app_denied())
     }
     let session = map.get(h.sessions, grant.grant) ?=> |_| app_denied()
@@ -312,32 +309,101 @@ fn app_paired_mint(
     app_mint(mut h, grant, operation, selection, args)
 }
 
-fn app_hosted_current(h: Host, caller: operator.AppHostedCaller) -> bool waits {
-    let Ok(Some(row)) = group_row(h, caller.place) else {
+fn app_hosted_origin(
+    h: Host,
+    caller: operator.AppHostedCaller,
+    manager: Bytes,
+) -> Result[Option[HostedOrigin], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let name = "app-\(caller.install_id:x)"
+    let Some(head) = st(store.get(rd, snap, h.t.deployment_heads, name))? else {
+        return Ok(None)
+    }
+    let Some(revision) = st(store.get(rd, snap, h.t.deployment_revisions, head))? else {
+        return Ok(None)
+    }
+    let Some(state) = view revision.installation else {
+        return Ok(None)
+    }
+    let key = install_key(state.plan.tenant, state.plan.alias)
+    if state.owner != manager
+        || state.plan.install_id != caller.install_id
+        || st(store.get(rd, snap, h.t.installations, key))? != Some(clone(head)) {
+        return Ok(None)
+    }
+    let Some(row) = st(store.get(rd, snap, h.t.groups, caller.place))? else {
+        return Ok(None)
+    }
+    if row.incarnation != caller.birth
+        || option.is_some(row.retiring)
+        || option.is_some(row.recovery)
+        || row.activation == 0 {
+        return Ok(None)
+    }
+    let mut root = clone(caller.place)
+    if let Some(place) = view row.place {
+        let Some(birth) = named_birth(caller.place) else {
+            return Ok(None)
+        }
+        let at = place_identity(place.config.generation, birth)
+        let Some(
+            PlaceRecord(state: PlaceLive, ..),
+        ) = st(store.get(rd, snap, h.t.places.records, at))? else {
+            return Ok(None)
+        }
+        let index = attachment_key(place.config, place.key)
+        if let Some(held) = st(store.get(rd, snap, h.t.attachments, index))? {
+            let Some(binding) = view state.plan.attachment else {
+                return Ok(None)
+            }
+            let Some(child) = view held.child else {
+                return Ok(None)
+            }
+            if held.retired
+                || binding.retire
+                || held.revision != head
+                || child.name != caller.place
+                || child.incarnation != caller.birth {
+                return Ok(None)
+            }
+            return Ok(Some(HostedOrigin(revision: take head, activation: row.activation)))
+        }
+        root = clone(place.config.root)
+    }
+    if st(store.get(rd, snap, h.t.install_members, root))? != Some(clone(caller.install_id)) {
+        return Ok(None)
+    }
+    for member in state.plan.members {
+        if root == "\(name)-\(member)" {
+            return Ok(Some(HostedOrigin(revision: take head, activation: row.activation)))
+        }
+    }
+    Ok(None)
+}
+
+fn app_hosted_ready(h: Host, caller: operator.AppHostedCaller, origin: HostedOrigin) -> bool {
+    let Some(v) = map.get(h.vol, caller.place) else {
         return false
     }
-    if row.incarnation != caller.birth || option.is_some(row.retiring) {
+    let Some(run) = view v.run else {
         return false
     }
-    let prefix = "app-\(caller.install_id:x)-"
-    match view row.place {
-        Some(
-            place,
-        ) => match deployment_get(h, h.t.attachments, attachment_key(place.config, place.key)) {
-            Ok(Some(held)) => {
-                let Ok(deployment) = deployment_current(h, held.revision) else {
-                    return false
-                }
-                let Some(state) = view deployment.installation else {
-                    return false
-                }
-                !held.retired && state.plan.install_id == caller.install_id
-            },
-            Ok(None) => string.starts_with(place.config.root, prefix),
-            Error(_) => false,
-        },
-        None => string.starts_with(caller.place, prefix),
+    run.incarnation == caller.birth
+        && run.selected.activation == origin.activation
+        && option.is_none(v.cut)
+        && option.is_none(v.deposed)
+}
+
+fn app_hosted_current(
+    h: Host,
+    session: AppSession,
+    caller: operator.AppHostedCaller,
+) -> bool waits {
+    let Ok(Some(origin)) = app_hosted_origin(h, caller, session.manager) else {
+        return false
     }
+    app_hosted_ready(h, caller, origin) && session.hosted_origin == Some(take origin)
 }
 
 fn app_hosted_session(
@@ -347,21 +413,28 @@ fn app_hosted_session(
     until_ms: u64,
 ) -> Result[operator.Answer, DeploymentError] waits {
     expire_sessions(mut h, None)
-    let head = deployment_get(h, h.t.deployment_heads, "app-\(caller.install_id:x)")?
-        ?=> |_| app_denied()
-    let revision = deployment_get(h, h.t.deployment_revisions, head)? ?=> |_| app_denied()
-    let Some(state) = view revision.installation else {
+    let Some(
+        origin,
+    ) = app_hosted_origin(h, caller, plan_bytes(principal)) ?=> |e| DeploymentStore(take e) else {
         return Error(app_denied())
     }
-    if state.owner != plan_bytes(principal) || !app_hosted_current(h, caller) {
+    if !app_hosted_ready(h, caller, origin) {
         return Error(app_denied())
     }
-    for (_, session) in h.sessions {
+    let mut stale: List[Bytes] = list.new()
+    for (id, session) in h.sessions {
         if let HostedCaller(held) = view session.caller {
             if held.place == caller.place && held.birth == caller.birth {
-                return Error(DeploymentConflict("hosted caller already holds a session"))
+                if session.hosted_origin == Some(clone(origin)) {
+                    return Error(DeploymentConflict("hosted caller already holds a session"))
+                }
+                list.push(mut stale, clone(id))
             }
         }
+    }
+    app_forget(mut h, stale) ?=> |e| DeploymentStore(take e)
+    for id in stale {
+        let _ = map.remove(mut h.sessions, id)
     }
     let reply = app_issue(
         mut h,
@@ -369,6 +442,7 @@ fn app_hosted_session(
         plan_bytes(("hirsel.app-hosted.v1", clone(caller))),
         until_ms,
         HostedCaller(clone(caller)),
+        Some(take origin),
     )
         ?=> |e| DeploymentStore(take e)
     Ok(take reply)
@@ -426,7 +500,7 @@ fn app_hosted(
             if caller.place == c.group.name
                 && caller.birth == c.group.incarnation
                 && app_live(h, session, session.grant)
-                && app_hosted_current(h, caller) {
+                && app_hosted_current(h, session, caller) {
                 found = Some(clone(id))
             }
         }
@@ -437,12 +511,14 @@ fn app_hosted(
             let session = map.get(h.sessions, id) ?=> |_| app_denied()
             let mut offers: List[operator.AppHostedOffer] = list.new()
             for (_, choice) in session.selections {
-                if let Some((offer, _, _)) = app_offer(h, choice.selection)? {
+                if let Some(
+                    (checked, index, _, _),
+                ) = app_session_offer(h, session, choice.selection)? {
                     list.push(
                         mut offers,
                         operator.AppHostedOffer(
                             selection: clone(choice.selection),
-                            offer: take offer,
+                            offer: clone(checked.offers[index]),
                         ),
                     )
                 }
@@ -507,10 +583,7 @@ fn app_schema(
     id: Bytes,
     selection: operator.AppSelection,
 ) -> Result[operator.AppSchema, DeploymentError] waits {
-    if !app_selected(h, id, selection) {
-        return Error(app_denied())
-    }
-    let Some((offer, _, name)) = app_offer(h, selection)? else {
+    let Some((_, offer, name)) = app_selected_offer(h, id, selection) else {
         return Error(app_denied())
     }
     let group = deployment_get(h, h.t.groups, name)? ?=> |_| DeploymentUnknown
@@ -682,12 +755,12 @@ fn app_acquire_write(
         }
         if !app_live(h, session, session.grant)
             || choice.since != bound.since
-            || option.is_none(app_offer(h, choice.selection)?) {
+            || option.is_none(app_session_offer(h, session, choice.selection)?) {
             return Ok(HoldDenied)
         }
         match view session.caller {
             DirectCaller => (),
-            HostedCaller(caller) => if !app_hosted_current(h, caller) {
+            HostedCaller(caller) => if !app_hosted_current(h, session, caller) {
                 return Ok(HoldDenied)
             },
             PairedCaller(ref_id: ref_id, install_id: install) => {
