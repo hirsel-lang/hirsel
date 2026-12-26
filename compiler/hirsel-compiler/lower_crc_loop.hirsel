@@ -1,0 +1,379 @@
+type CrcBit: plain {
+    test: u64,
+    state: ir.ValueId,
+    next: ir.ValueId,
+    ty: ir.Int,
+    reflected: bool,
+    poly: u64
+}
+
+fn crc_def(b: ir.Body, def: List[u64], v: ir.ValueId) -> Option[ir.Inst] {
+    let k = def[ir.value_name(v)]
+    if k == PR_NONE {
+        return None
+    }
+    Some(b.insts[k])
+}
+
+fn crc_constant_pair(
+    b: ir.Body,
+    def: List[u64],
+    x: ir.ValueId,
+    y: ir.ValueId,
+) -> Option[(ir.ValueId, u64)] {
+    if let Some(c) = bits_made(b, def, ir.value_name(y)) {
+        return Some((x, c))
+    }
+    Some((y, bits_made(b, def, ir.value_name(x))?))
+}
+
+fn crc_bit(
+    b: ir.Body,
+    def: List[u64],
+    t: u64,
+    v: ir.ValueId,
+    yes: ChoiceArm,
+    no: ChoiceArm,
+) -> Option[CrcBit] {
+    let ir.Compare(op: test, left: l, right: r, ..) = crc_def(b, def, v)? else {
+        return None
+    }
+    let (masked, cmp) = crc_constant_pair(b, def, l, r)?
+    let ir.Binary(
+        op: ir.BitAnd,
+        left: x,
+        right: y,
+        fail: None,
+        ..,
+    ) = crc_def(b, def, masked)? else {
+        return None
+    }
+    let (state, mask) = crc_constant_pair(b, def, x, y)?
+    if (test != ir.Ne && test != ir.Eq) || (cmp != 0 && cmp != mask) {
+        return None
+    }
+    let (set, clear) = if (test == ir.Ne) == (cmp == 0) {
+        (yes.value, no.value)
+    } else {
+        (no.value, yes.value)
+    }
+    let ir.Binary(op: ir.BitXor, left: a, right: d, fail: None, ..) = crc_def(b, def, set)? else {
+        return None
+    }
+    let (mixed, poly) = crc_constant_pair(b, def, a, d)?
+    let ir.Binary(
+        op: op,
+        ty: ty,
+        left: input,
+        right: by,
+        fail: None,
+        ..,
+    ) = crc_def(b, def, clear)? else {
+        return None
+    }
+    let (signed, limit) = unroll_type_limit(ty)
+    let reflected = op == ir.Shr
+    let bit = if reflected {
+        1u64
+    } else {
+        1u64 << (rw_width(ty) - 1)
+    }
+    if signed
+        || (!reflected && op != ir.Shl)
+        || mask != bit
+        || input != state
+        || poly > limit
+        || bits_made(b, def, ir.value_name(by)) != Some(1) {
+        return None
+    }
+    let ir.Binary(
+        op: other,
+        ty: width,
+        left: from,
+        right: n,
+        fail: None,
+        ..,
+    ) = crc_def(b, def, mixed)? else {
+        return None
+    }
+    if other != op
+        || width != ty
+        || from != state
+        || bits_made(b, def, ir.value_name(n)) != Some(1) {
+        return None
+    }
+    Some(CrcBit(
+        test: t,
+        state: state,
+        next: ir.param(b, yes.join, 0),
+        ty: ty,
+        reflected: reflected,
+        poly: poly,
+    ))
+}
+
+fn crc_body(b: ir.Body, f: PrFlow, q: Turning, bit: CrcBit, plan: UnrollPlan) -> bool {
+    if plan.trip != 8
+        || !natural_loop(f, q)
+        || bit.test == q.head
+        || ir.param(b, q.head, 1 - plan.at) != bit.state {
+        return false
+    }
+    let args = b.edges[q.back[0]].args
+    if b.pool[int.widen(args.start) + (1 - plan.at)] != bit.next {
+        return false
+    }
+    for t in q.blocks {
+        if t != q.head {
+            if t != bit.test {
+                let ir.Jump(_) = b.blocks[t].term else {
+                    return false
+                }
+            }
+            for x in f.succs[t] {
+                if !q.inside[x] {
+                    return false
+                }
+            }
+        }
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if !guard_pure_head_inst(b.insts[k]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Eight steps are linear over XOR. Each half of the outgoing byte contributes
+// independently of the other half and of the bits that simply shift through.
+fn crc_contribution(bit: CrcBit, index: u64) -> u64 {
+    let (_, limit) = unroll_type_limit(bit.ty)
+    let top = rw_width(bit.ty) - 1
+    let mut x = if bit.reflected {
+        index
+    } else {
+        index << (top - 7)
+    }
+    for _ in 0u64 .. 8 {
+        let set = if bit.reflected {
+            x & 1
+        } else {
+            x >> top
+        }
+        x = if bit.reflected {
+            x >> 1
+        } else {
+            (x << 1) & limit
+        }
+        if set != 0 {
+            x ^= bit.poly
+        }
+    }
+    x
+}
+
+fn crc_table(mut w: ir.Body, bit: CrcBit, mut init: List[ir.Inst]) -> u64 {
+    let wide = bit.ty == ir.U64
+    let words = if wide {
+        32u32
+    } else {
+        16u32
+    }
+    let slot = pr_slots(w)
+    while list.len(w.slot_words) < slot {
+        ir.push(mut w.slot_words, 1u32)
+    }
+    ir.push(mut w.slot_words, words)
+    let addr = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(
+            base: ir.SlotBase(ir.SlotId(id: ir.narrow(slot))),
+            steps: ir.Range(start: 0, len: 0),
+        ),
+    )
+    let ptr = fresh_value(mut w)
+    ir.push(mut init, ir.Place(address: addr, fail: None))
+    ir.push(mut init, ir.Locate(result: ptr, address: addr))
+    let base = ir.value_name(ptr)
+    for i in 0u64 .. int.widen(words) {
+        let bits = if wide {
+            crc_contribution(
+                bit,
+                if i < 16 {
+                    i
+                } else {
+                    (i - 16) << 4
+                },
+            )
+        } else {
+            crc_contribution(bit, i) | (crc_contribution(bit, i << 4) << 32)
+        }
+        let v = fresh_value(mut w)
+        let at = word_place(mut w, base, ir.narrow(i * 8))
+        ir.push(mut init, ir.Const(result: v, bits: bits))
+        ir.push(mut init, ir.Place(address: at, fail: None))
+        ir.push(mut init, ir.Store(address: at, value: v))
+    }
+    base
+}
+
+fn crc_entry(mut w: ir.Body, init: List[ir.Inst]) {
+    let old = w.blocks[0].insts
+    let start = list.len(w.insts)
+    ir.extend(mut w.insts, init)
+    ir.fill(mut w.origins, list.len(init), ir.origin(0, false, 0))
+    for k in int.widen(old.start) .. ir.end(old) {
+        let inst = w.insts[k]
+        let origin = w.origins[k]
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, origin)
+    }
+    w.blocks[0].insts = pk_range(start, list.len(w.insts))
+}
+
+fn crc_lookup(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    input: u64,
+    bit: u64,
+    mask: u64,
+    wide: bool,
+    high: bool,
+) -> u64 {
+    let index = if bit < 3 {
+        let by = front_constant(mut w, mut g, 3 - bit)
+        front_word(mut w, mut g, ir.Shl, input, by)
+    } else {
+        let by = front_constant(mut w, mut g, bit - 3)
+        front_word(mut w, mut g, ir.Shr, input, by)
+    }
+    let offset = front_word(mut w, mut g, ir.BitAnd, index, mask)
+    let ptr = front_word(mut w, mut g, ir.Add, base, offset)
+    let start = list.len(w.steps)
+    let lane = ir.Lane(
+        offset: if !high {
+            0
+        } else if wide {
+            128
+        } else {
+            4
+        },
+        width: if wide {
+            8
+        } else {
+            4
+        },
+        signed: false,
+    )
+    ir.push(mut w.steps, lane)
+    let addr = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(base: ir.ValueBase(value_of(ptr)), steps: pk_range(start, start + 1)),
+    )
+    let v = fresh_value(mut w)
+    ir.push(mut g.insts, ir.Place(address: addr, fail: None))
+    ir.push(mut g.insts, ir.Read(result: v, address: addr))
+    ir.value_name(v)
+}
+
+fn crc_byte(b: ir.Body, mut w: ir.Body, q: Turning, plan: UnrollPlan, bit: CrcBit, base: u64) {
+    let mut g = fresh_front(b, q)
+    let params: List[ir.ValueId] = [fresh_value(mut w), fresh_value(mut w)]
+    let input = ir.value_name(params[1 - plan.at])
+    let opening = pk_pool(mut w, params)
+    w.blocks[q.head].params = opening
+    let start = list.len(w.insts)
+    let at = if bit.reflected {
+        0u64
+    } else {
+        rw_width(bit.ty) - 8
+    }
+    let mask = front_constant(mut w, mut g, 15u64 << 3)
+    let wide = bit.ty == ir.U64
+    let lo = crc_lookup(mut w, mut g, base, input, at, mask, wide, false)
+    let hi = crc_lookup(mut w, mut g, base, input, at + 4, mask, wide, true)
+    let both = front_word(mut w, mut g, ir.BitXor, lo, hi)
+    let eight = front_constant(mut w, mut g, 8)
+    let rest = if bit.reflected {
+        front_word(mut w, mut g, ir.Shr, input, eight)
+    } else {
+        let shifted = front_word(mut w, mut g, ir.Shl, input, eight)
+        let (_, limit) = unroll_type_limit(bit.ty)
+        let keep = front_constant(mut w, mut g, limit)
+        front_word(mut w, mut g, ir.BitAnd, shifted, keep)
+    }
+    ir.push(
+        mut g.insts,
+        ir.Binary(
+            op: ir.BitXor,
+            ty: bit.ty,
+            result: bit.state,
+            left: value_of(both),
+            right: value_of(rest),
+            fail: None,
+        ),
+    )
+    ir.push(
+        mut g.insts,
+        ir.Const(result: value_of(plan.count), bits: plan.start + plan.step * plan.trip),
+    )
+    ir.extend(mut w.insts, g.insts)
+    ir.fill(mut w.origins, list.len(g.insts), g.origin)
+    let head = b.blocks[q.head].insts
+    for k in int.widen(head.start) .. ir.end(head) {
+        ir.push(mut w.insts, b.insts[k])
+        ir.push(mut w.origins, b.origins[k])
+    }
+    w.blocks[q.head].insts = pk_range(start, list.len(w.insts))
+    w.blocks[q.head].term = ir.Jump(ir.EdgeId(id: ir.narrow(plan.leave)))
+}
+
+fn crc_choices(
+    b: ir.Body,
+    f: PrFlow,
+    def: List[u64],
+    found: List[(u64, ir.ValueId, ChoiceArm, ChoiceArm)],
+    mut w: ir.Body,
+) -> List[ir.Inst] {
+    let mut init: List[ir.Inst] = ir.empty_list()
+    if b.task_base != 0 || list.is_empty(def) {
+        return take init
+    }
+    let mut bits: List[CrcBit] = ir.empty_list()
+    for (t, v, a, d) in found {
+        if let Some(bit) = crc_bit(b, def, t, v, a, d) {
+            ir.push(mut bits, bit)
+        }
+    }
+    if list.is_empty(bits) {
+        return take init
+    }
+    let mut s = bare_sums(b)
+    follow_sums(b, f, mut s)
+    let mut notes: Option[Asker] = None
+    for q in turning_loops(b, f, s, true, false) {
+        if b.blocks[q.head].params.len != 2 || list.len(q.back) != 1 {
+            continue
+        }
+        for bit in bits {
+            if !q.inside[bit.test] {
+                continue
+            }
+            let u = turned(b, s, q)
+            let Some(plan) = unroll_plan(b, s, q, u, mut notes) else {
+                continue
+            }
+            if crc_body(b, f, q, bit, plan) {
+                let base = crc_table(mut w, bit, mut init)
+                crc_byte(b, mut w, q, plan, bit, base)
+                break
+            }
+        }
+    }
+    take init
+}

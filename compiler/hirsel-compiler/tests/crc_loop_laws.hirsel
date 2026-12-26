@@ -1,0 +1,171 @@
+fn crc_kernel(width: u64, poly: u64, reflected: bool) -> String {
+    let dir = if reflected {
+        ">>"
+    } else {
+        "<<"
+    }
+    let bit = if reflected {
+        1u64
+    } else {
+        1u64 << (width - 1)
+    }
+    let shifted = "(acc \(dir) 1u\(width))"
+    let mixed = "\(shifted) ^ \(poly)u\(width)"
+    let choose = if reflected {
+        "if acc & \(bit)u\(width) != 0 { \(mixed) } else { \(shifted) }"
+    } else {
+        "if acc & \(bit)u\(width) == 0 { \(shifted) } else { \(mixed) }"
+    }
+    let by = if reflected {
+        0u64
+    } else {
+        width - 8
+    }
+    let byte = if width == 8 {
+        "v"
+    } else {
+        "int.widen(v)"
+    }
+    let mut src = "fn update(seed: u\(width), data: Bytes) -> u\(width) {\n"
+    src = "\(src)    let mut acc = seed\n    for v in data {\n"
+    src = "\(src)        let byte: u\(width) = \(byte)\n"
+    src = "\(src)        acc = acc ^ (byte << \(by)u\(width))\n"
+    src = "\(src)        for _ in 0 .. 8u32 {\n            acc = \(choose)\n        }\n"
+    "\(src)    }\n    acc\n}\n"
+}
+
+fn crc_run(
+    bodies: List[ir.Body],
+    seed: u64,
+    align: u64,
+    first: u64,
+    len: u64,
+    windows: u64,
+) -> (Option[List[u64]], u64, u64, u64) {
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_WINDOW, 7)
+    rn_store(mut vm, RN_STEPS, 7)
+    rn_store(mut vm, RN_WINDOWS, windows)
+    let data = rn_alloc(mut vm, align + len + 1)
+    for i in 0u64 .. len {
+        rn_put_byte(mut vm, data + align + i, ((first + i) * 157 + 23) & 255)
+    }
+    let input = loop_list(mut vm, data + align, len)
+    let result = rn_body(mut vm, bodies, 0, [seed, input])
+    (take result, vm.status, rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+}
+
+fn crc_near(bodies: List[ir.Body], i: u64, seed: u64, by: u64) -> (Option[List[u64]], u64, u64) {
+    let mut vm = rn_vm()
+    let slot = rn_alloc_words(mut vm, [17])
+    let result = rn_body(mut vm, bodies, i, [slot, seed, by])
+    (take result, vm.status, rn_load(vm, slot))
+}
+
+@test
+fn byte_crc_loops_preserve_updates_effects_and_faults() {
+    let cases: List[
+        (u64, u64, bool),
+    ] = [
+        (32, 0xedb88320, true),
+        (32, 0x82f63b78, true),
+        (32, 0x04c11db7, false),
+        (32, 0x15df8031, false),
+        (16, 0x1021, false),
+        (8, 0x8c, true),
+        (64, 0x42f0e1eba9ea3693, false),
+        (64, 0x9a6c9329ac4bc9b5, true),
+    ]
+    let mut random = 0x0dc00351u64
+    for (width, poly, reflected) in cases {
+        let raw = cost_bodies(crc_kernel(width, poly, reflected))
+        let fast = led_loops(raw)
+        if !list.contains(
+            fast[0].slot_words,
+            if width == 64 {
+                32u32
+            } else {
+                16u32
+            },
+        ) {
+            let b = match result.unwrap(lower.simplify(raw[0])).body {
+                Some(take w) => take w,
+                None => clone(raw[0]),
+            }
+            fail("missed \(width)-bit polynomial \(poly)\n\(graph.print(b))")
+        }
+        let max = int.U64_MAX >> (64 - width)
+        for len in [0u64, 1u64, 2u64, 7u64, 8u64, 15u64, 16u64, 31u64, 65u64, 256u64] {
+            for seed in [0u64, max, next_random(mut random) & max] {
+                let align = next_random(mut random) & 7
+                let split = next_random(mut random) % (len + 1)
+                let want = crc_run(raw, seed, align, 0, len, 0)
+                let whole = crc_run(fast, seed, align, 0, len, 0)
+                assert(whole == want)
+                let (Some(take prefix), 0, _, _) = crc_run(fast, seed, align, 0, split, 0) else {
+                    fail("prefix failed")
+                }
+                assert(crc_run(fast, prefix[0], (align + split) & 7, split, len - split, 0) == want)
+            }
+        }
+    }
+
+    let mut src = ""
+    for (
+        n,
+        rounds,
+        mask,
+        shift,
+        poly,
+        action,
+    ) in [
+        ("seven", 7u64, 1u64, "1u32", "23u32", ""),
+        ("nine", 9u64, 1u64, "1u32", "23u32", ""),
+        ("wrong_bit", 8u64, 2u64, "1u32", "23u32", ""),
+        ("different_shifts", 8u64, 1u64, "2u32", "23u32", ""),
+        ("dynamic_poly", 8u64, 1u64, "1u32", "arg", ""),
+        ("writes", 8u64, 1u64, "1u32", "23u32", "out = out ^ acc"),
+        ("can_fail", 8u64, 0x80000000u64, "arg", "23u32", "out = acc"),
+        ("leaves", 8u64, 1u64, "1u32", "23u32", "if acc == arg { return acc }"),
+        ("guarded", 8u64, 1u64, "1u32", "23u32", "let _ = acc << arg"),
+    ] {
+        let dir = if n == "can_fail" {
+            "<<"
+        } else {
+            ">>"
+        }
+        src = "\(src)fn \(n)(seed: u32, arg: u32, mut out: u32) -> u32 {\n"
+        src = "\(src)    let mut acc = seed\n    for _ in 0 .. \(rounds)u32 {\n"
+        src = "\(src)        \(action)\n        acc = if acc & \(mask)u32 != 0 { (acc \(dir) \(shift)) ^ \(poly) } else { acc \(dir) 1u32 }\n"
+        src = "\(src)    }\n    acc\n}\n"
+    }
+    let raw = cost_bodies(src)
+    let fast = led_loops(raw)
+    for i in 0u64 .. list.len(raw) {
+        assert(!list.contains(fast[i].slot_words, 16u32))
+        for seed in [0u64, 1u64, 32u64, 0x972d8a23u64, 0xffffffffu64] {
+            for by in [1u64, 7u64, 31u64, 32u64, 33u64] {
+                assert(crc_near(fast, i, seed, by) == crc_near(raw, i, seed, by))
+            }
+        }
+    }
+    assert(calls_runtime(fast[0], machine.SELECT_WORD))
+    assert(crc_near(fast, 6, 0x80000000, 32) == (None, 1, 0x80000000))
+    assert(crc_near(fast, 6, 0, 32) == (Some([0]), 0, 0))
+    assert(crc_near(fast, 8, 1, 32) == (None, 1, 17))
+
+    let task =
+        #|fn work(n: u64) -> u64 { n }
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let h = task.spawn(tasks, bytes 65536, 1u64, work)
+        #|    match task.join(take h) { Ok(n) => n, Error(_) => 0 }
+        #|}
+        #|
+    let raw = cost_bodies("\(crc_kernel(32, 0xedb88320, true))\(task)")
+    let fast = led_loops(raw)
+    assert(raw[0].task_base != 0 && !list.contains(fast[0].slot_words, 16u32))
+    for windows in [0u64, 1u64, 5u64, 64u64] {
+        let want = crc_run(raw, 0, 1, 0, 12, windows)
+        assert(crc_run(fast, 0, 1, 0, 12, windows) == want)
+    }
+}
