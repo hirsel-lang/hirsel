@@ -47,18 +47,14 @@ fn path_order(a: Named, b: Named) -> Order {
 
 // The index of a complete tape has no parent cycle and no missing parent.
 fn named_units(index: Index) -> List[Named] {
-    let all = units(index)
-    let mut rows: Map[u32, Unit] = map.new()
-    for unit in all {
-        map.insert(mut rows, unit.stream, unit)
-    }
     let mut out: List[Named] = []
-    for unit in all {
+    for unit in units(index) {
         let mut up: List[u64] = []
-        let mut next = unit
-        while next.stream != 0 {
-            list.push(mut up, next.spawn)
-            next = option.unwrap(option.copied(map.get(rows, next.parent)))
+        let mut next = unit.stream
+        while next != 0 {
+            let row = option.unwrap(option.copied(map.get(index.streams, next)))
+            list.push(mut up, row.spawn)
+            next = row.parent
         }
         let mut name = "root"
         let mut path: List[u64] = []
@@ -176,14 +172,13 @@ pub type Shown {
 
 // Without `full`, shows program identity, sizes and counts, and no recorded bytes or digests.
 pub fn offline_inspect(data: Bytes, full: bool) -> Result[Shown, String] {
-    intact(data)?
-    let index = scan(data) ?=> fault_text
-    let h = header(index)
-    let histories = histories(data) ?=> fault_text
-    let mut found: Map[u32, u64] = map.new()
-    for i in 0u64 .. list.len(histories) {
-        map.insert(mut found, histories[i].0, i)
+    let index = read_index(data) ?=> fault_text
+    let mut retained = KeepFrames(map.new())
+    intact_index(data, index, mut retained)?
+    let KeepFrames(take histories) = take retained else {
+        return Error(fault_text(Corrupt))
     }
+    let h = view index.header
     let kind = kind_name(h.kind)
     let identity = string.lossy_utf8(h.identity)
     let mut text = "This recording is credential-bearing. Treat it as a secret.\nformat 36  kind \(kind)\nidentity \(identity)\nrevision \(std.hex.encode(h.revision))\ntape_id \(std.hex.encode(h.id))\nlimit \(h.limit)  charge_policy \(h.policy)  bound \(h.bound)  chooser \(h.chooser)  arg_bytes \(list.len(h.argument))  grant_bytes \(list.len(h.grants))\n"
@@ -202,8 +197,8 @@ pub fn offline_inspect(data: Bytes, full: bool) -> Result[Shown, String] {
         }
         string.push(mut text, "\(row.name) \(state)")
         string.push(mut json, "{\"unit\":\"\(row.name)\",\"state\":\"\(state)\",\"frames\":{")
-        if let Some(at) = option.copied(map.get(found, row.unit.stream)) {
-            let counts = frame_counts(histories[at].1)
+        if let Some(frames) = map.get(histories, row.unit.stream) {
+            let counts = frame_counts(frames)
             for k in 0u64 .. list.len(counts) {
                 let (name, n) = counts[k]
                 if k != 0 {
@@ -214,7 +209,7 @@ pub fn offline_inspect(data: Bytes, full: bool) -> Result[Shown, String] {
             }
             string.push(mut text, "\n")
             if full {
-                push_frames(mut text, row.unit.stream, histories[at].1)?
+                push_frames(mut text, row.unit.stream, frames)?
             }
         } else {
             string.push(mut text, "\n")
@@ -399,7 +394,13 @@ fn unusable(state: Report) -> Option[String] {
 
 // Inspect and prune show or copy only a tape that verifies.
 fn intact(data: Bytes) -> Result[Report, String] {
-    let state = verify(data) ?=> fault_text
+    let index = read_index(data) ?=> fault_text
+    let mut retained = Discard
+    intact_index(data, index, mut retained)
+}
+
+fn intact_index(data: Bytes, index: Index, mut retained: Retained) -> Result[Report, String] {
+    let state = verify_collect(data, index, mut retained) ?=> fault_text
     if let Some(why) = unusable(state) {
         return Error("an undamaged recording is needed: \(why)")
     }
@@ -440,44 +441,37 @@ pub fn offline_verify(data: Bytes) -> Result[Verified, String] {
 }
 
 // Epochs are chosen before named units are dropped, so both choices refer to the given tape.
-fn without(data: Bytes, names: List[String], keep: Option[u64]) -> Result[Bytes, String] {
-    let index = scan(data) ?=> fault_text
-    let named = named_units(index)
-    let mut streams: List[u32] = []
-    for name in names {
-        let mut found: Option[u32] = None
+fn without(
+    data: Bytes,
+    index: Index,
+    named: List[Named],
+    names: List[String],
+    keep: Option[u64],
+    take refs: Map[u32, List[Bytes]],
+) -> Result[Bytes, String] {
+    let mut drop_set: Map[u32, bool] = map.new()
+    if !list.is_empty(names) {
+        let mut by_name: Map[String, Unit] = map.new()
         for row in named {
-            if row.name == name {
-                if row.unit.stream == 0 {
-                    return Error("cannot drop root")
-                }
-                if row.unit.flags == 8 {
-                    return Error("cannot drop the opaque unit \(name)")
-                }
-                found = Some(row.unit.stream)
+            map.insert(mut by_name, clone(row.name), row.unit)
+        }
+        for name in names {
+            let Some(unit) = option.copied(map.get(by_name, name)) else {
+                return Error("unknown unit \(name)")
             }
-        }
-        let Some(stream) = found else {
-            return Error("unknown unit \(name)")
-        }
-        list.push(mut streams, stream)
-    }
-    let mut out = if let Some(n) = keep {
-        keep_epochs(data, n) ?=> fault_text
-    } else {
-        clone(data)
-    }
-    for stream in streams {
-        match prune(out, stream) {
-            Ok(take next) => {
-                out = take next
-            },
-            // An earlier drop already removed this unit with its ancestor.
-            Error(CannotPrune(_)) => {},
-            Error(why) => return Error(fault_text(why)),
+            if unit.stream == 0 {
+                return Error("cannot drop root")
+            }
+            if unit.flags == 8 {
+                return Error("cannot drop the opaque unit \(name)")
+            }
+            map.insert(mut drop_set, unit.stream, true)
         }
     }
-    Ok(take out)
+    if let Some(n) = keep {
+        drop_epochs(index, n, mut drop_set)
+    }
+    Ok(compact(data, index, take drop_set, Some(take refs)) ?=> fault_text)
 }
 
 pub type PrunedTape {
@@ -493,25 +487,38 @@ pub fn offline_prune(
     names: List[String],
     keep: Option[u64],
 ) -> Result[PrunedTape, String] {
-    let before = intact(data)?
-    let raw = without(data, names, keep)?
-    let after = verify(raw) ?=> fault_text
+    let old_index = read_index(data) ?=> fault_text
+    let mut retained = KeepRefs(map.new())
+    let before = intact_index(data, old_index, mut retained)?
+    let KeepRefs(take refs) = take retained else {
+        return Error(fault_text(Corrupt))
+    }
+    if list.is_empty(names) && option.is_none(keep) {
+        return Ok(prune_result(clone(data), before, before, [], old_index))
+    }
+    let named = named_units(old_index)
+    let raw = without(data, old_index, named, names, keep, take refs)?
+    let new_index = read_index(raw) ?=> fault_text
+    let after = verify_index(raw, new_index) ?=> fault_text
     if let Some(why) = unusable(after) {
         return Error("pruning would leave a tape that does not verify: \(why)")
     }
+    Ok(prune_result(take raw, before, after, named, new_index))
+}
+
+fn prune_result(
+    take raw: Bytes,
+    before: Report,
+    after: Report,
+    named: List[Named],
+    new_index: Index,
+) -> PrunedTape {
     let was = totals(before)
     let now = totals(after)
-    let old_index = scan(data) ?=> fault_text
-    let new_index = scan(raw) ?=> fault_text
-    let mut kept: Map[u32, u8] = map.new()
-    for unit in units(new_index) {
-        map.insert(mut kept, unit.stream, unit.flags)
-    }
     let mut dropped = "["
     let mut n = 0u64
-    for row in named_units(old_index) {
-        if row.unit.flags != 16
-            && option.copied(map.get(kept, row.unit.stream)) != Some(row.unit.flags) {
+    for row in named {
+        if row.unit.flags != 16 && !matches_flags(new_index, row.unit) {
             if n != 0 {
                 string.push(mut dropped, ",")
             }
@@ -521,11 +528,18 @@ pub fn offline_prune(
     }
     string.push(mut dropped, "]")
     let blobs = before.blobs - after.blobs
-    Ok(PrunedTape(
+    PrunedTape(
         data: take raw,
         text: "dropped \(n) units and \(blobs) blobs",
         members: "\"kept_recorded\":\(after.sealed),\"opaque\":\(now.opaque),\"pruned_now\":\(int.saturating_sub(now.pruned, was.pruned)),\"pruned_total\":\(now.pruned),\"blobs_before\":\(before.blobs),\"blobs_kept\":\(after.blobs),\"blobs_dropped\":\(blobs),\"dropped_units\":\(dropped)",
-    ))
+    )
+}
+
+fn matches_flags(index: Index, unit: Unit) -> bool {
+    if let Some(row) = map.get(index.streams, unit.stream) {
+        return row.flags == unit.flags
+    }
+    false
 }
 
 /// Accepts a recording with an intact, supported header, even one that a crash cut short.

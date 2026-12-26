@@ -23,15 +23,15 @@ fn operands(b: Bytes, mut at: u64) -> Result[(), Fault] {
     if n > 17 {
         return Error(Corrupt)
     }
-    let _ = fixed(
-        b,
-        mut at,
-        if n == 17 {
-            8u64
-        } else {
-            n
-        },
-    )?
+    let size = if n == 17 {
+        8u64
+    } else {
+        n
+    }
+    if size > list.len(b) - at {
+        return Error(Short)
+    }
+    at += size
     Ok(())
 }
 
@@ -152,8 +152,8 @@ fn operation(b: Bytes, mut at: u64, op: u8) -> Result[u64, Fault] {
     ) {
         return Ok(0)
     }
-    let chunk = read_field(b, mut at)?
-    let n = list.len(chunk)
+    let n = skip_field(b, mut at)?
+    let chunk = list.slice(b, at - n, at)
     if n > 65536 || (carried && ((n == 0) != (size == 0))) || (op == 59 && written == 1 && n < 72) {
         return Error(Corrupt)
     }
@@ -215,13 +215,22 @@ fn operation(b: Bytes, mut at: u64, op: u8) -> Result[u64, Fault] {
     Ok(total - n)
 }
 
+fn skip_field(b: Bytes, mut at: u64) -> Result[u64, Fault] {
+    let n = varint(b, mut at)?
+    if n > list.len(b) - at {
+        return Error(Short)
+    }
+    at += n
+    Ok(n)
+}
+
 fn carrier(b: Bytes, mut at: u64) -> Result[u64, Fault] {
     let total = varint(b, mut at)?
-    let first = read_field(b, mut at)?
-    if list.is_empty(first) || list.len(first) > 65536 || list.len(first) > total {
+    let first = skip_field(b, mut at)?
+    if first == 0 || first > 65536 || first > total {
         return Error(Corrupt)
     }
-    Ok(total - list.len(first))
+    Ok(total - first)
 }
 
 fn grant(b: Bytes, mut at: u64) -> Result[u64, Fault] {
@@ -300,6 +309,13 @@ fn observation(b: Bytes, mut at: u64) -> Result[(), Fault] {
     Ok(())
 }
 
+type FrameRead {
+    refs_only: bool,
+    position: u64,
+    tag: u8,
+    carried: Bytes,
+}
+
 fn frame_block(
     b: Bytes,
     helper: bool,
@@ -309,6 +325,7 @@ fn frame_block(
     mut frames: List[Frame],
     mut issued: Map[u64, u8],
     mut remaining: u64,
+    mut reading: FrameRead,
 ) -> Result[(), Fault] {
     let mut task: Option[u64] = None
     let mut at = 0u64
@@ -340,11 +357,14 @@ fn frame_block(
             if choices < 2 || n == 0 || n > MAX - count {
                 return Error(Corrupt)
             }
-            let pair = list.len(frames) - 2
-            for i in 0u64 .. n {
-                let item = clone(frames[pair + i % 2])
-                list.push(mut frames, take item)
+            if !reading.refs_only {
+                let pair = list.len(frames) - 2
+                for i in 0u64 .. n {
+                    let item = clone(frames[pair + i % 2])
+                    list.push(mut frames, take item)
+                }
             }
+            reading.position += n
             choices = 0
             count += n
             continue
@@ -359,25 +379,42 @@ fn frame_block(
             0u64
         }
         if kind == 9 {
-            let part = read_field(b, mut at)?
-            if list.is_empty(part) || list.len(part) > 65536 || list.len(part) > remaining {
+            let n = skip_field(b, mut at)?
+            if n == 0 || n > 65536 || n > remaining {
                 return Error(Corrupt)
             }
-            remaining -= list.len(part)
-            let i = list.len(frames) - 1
-            if frames[i].tag == 7 || frames[i].tag == 10 || frames[i].tag == 0 {
-                list.append(mut frames[i].request, list.slice(b, start, at))
+            remaining -= n
+            let tag = reading.tag
+            if reading.refs_only {
+                if tag == 0 || tag == 10 || (tag & 15) == 14 {
+                    list.append(mut reading.carried, list.slice(b, start, at))
+                }
             } else {
-                list.append(mut frames[i].answer, list.slice(b, start, at))
+                let i = list.len(frames) - 1
+                if tag == 7 || tag == 10 || tag == 0 {
+                    list.append(mut frames[i].request, list.slice(b, start, at))
+                } else {
+                    list.append(mut frames[i].answer, list.slice(b, start, at))
+                }
             }
             if remaining == 0 {
-                if frames[i].tag == 10 {
+                if tag == 10 {
                     if !last || at != list.len(b) {
                         return Error(Corrupt)
                     }
                     ended = true
                 }
-                check_carrier(frames[i], mut sends, mut issued, mut refs)?
+                if reading.refs_only {
+                    check_carrier(tag, reading.carried, mut sends, mut issued, mut refs)?
+                    list.clear(mut reading.carried)
+                } else {
+                    let f = frames[list.len(frames) - 1]
+                    if tag == 0 || tag == 10 {
+                        check_carrier(tag, f.request, mut sends, mut issued, mut refs)?
+                    } else {
+                        check_carrier(tag, f.answer, mut sends, mut issued, mut refs)?
+                    }
+                }
             }
             continue
         }
@@ -442,18 +479,7 @@ fn frame_block(
                 }
                 map.insert(mut issued, id, op)
                 if op == 165 {
-                    map.insert(
-                        mut sends,
-                        list.len(frames)
-                            + (
-                                if helper {
-                                    0u64
-                                } else {
-                                    1u64
-                                }
-                            ),
-                        id,
-                    )
+                    map.insert(mut sends, reading.position, id)
                 }
             } else {
                 remaining = operation(b, mut at, op)?
@@ -521,18 +547,37 @@ fn frame_block(
         } else if kind != 5 && kind != 11 && kind != 15 {
             return Error(UnsupportedFrame(head))
         }
-        list.push(
-            mut frames,
-            Frame(
-                tag: head & 239,
-                gap,
-                task: id,
-                request: clone(list.slice(b, body, split)),
-                answer: clone(list.slice(b, split, at)),
-            ),
-        )
-        if remaining == 0 && (kind == 14 || (helper && kind == 10)) {
-            check_carrier(frames[list.len(frames) - 1], mut sends, mut issued, mut refs)?
+        reading.position += 1
+        reading.tag = head & 239
+        if !reading.refs_only {
+            list.push(
+                mut frames,
+                Frame(
+                    tag: reading.tag,
+                    gap,
+                    task: id,
+                    request: clone(list.slice(b, body, split)),
+                    answer: clone(list.slice(b, split, at)),
+                ),
+            )
+        }
+        if kind == 14 || (helper && kind == 10) {
+            let from = if kind == 14 {
+                split
+            } else {
+                body
+            }
+            if remaining == 0 {
+                check_carrier(
+                    reading.tag,
+                    list.slice(b, from, at),
+                    mut sends,
+                    mut issued,
+                    mut refs,
+                )?
+            } else if reading.refs_only {
+                list.append(mut reading.carried, list.slice(b, from, at))
+            }
         }
     }
     if last != ended {
@@ -542,13 +587,14 @@ fn frame_block(
 }
 
 fn check_carrier(
-    f: Frame,
+    tag: u8,
+    data: Bytes,
     mut sends: Map[u64, u64],
     mut issued: Map[u64, u8],
     mut refs: List[Bytes],
 ) -> Result[(), Fault] {
-    if (f.tag & 15) == 14 {
-        let body = join_body(f.answer, 0)?
+    if (tag & 15) == 14 {
+        let body = join_body(data, 0)?
         if let Some(pos) = arrival(body, mut refs)? {
             let Some(task) = map.remove(mut sends, pos) else {
                 return Error(Corrupt)
@@ -557,17 +603,17 @@ fn check_carrier(
                 return Error(Corrupt)
             }
         }
-    } else if f.tag == 0 || f.tag == 10 {
+    } else if tag == 0 || tag == 10 {
         let mut at = 0u64
         let body = join_body(
-            f.request,
-            if f.tag == 0 {
+            data,
+            if tag == 0 {
                 12u64
             } else {
                 2u64
             },
         )?
-        if f.tag == 0 {
+        if tag == 0 {
             descriptor(body, mut at)?
             let _ = fixed(body, mut at, 8)?
             if flag(body, mut at, 1)? == 1 {
@@ -575,7 +621,7 @@ fn check_carrier(
             }
             value_body(body, mut at, true, mut refs)?
         } else {
-            outcome_body(body, mut at, f.request[1], false, mut refs)?
+            outcome_body(body, mut at, data[1], false, mut refs)?
         }
         if at != list.len(body) {
             return Error(Corrupt)
@@ -584,37 +630,70 @@ fn check_carrier(
     Ok(())
 }
 
+fn add_block(mut groups: Map[u32, List[Block]], loc: Block) {
+    map.update_or_insert(
+        mut groups,
+        loc.stream,
+        [],
+        scoped fn(mut group: List[Block]) {
+            list.push(mut group, loc)
+        },
+    )
+}
+
+pkg fn block_groups(index: Index) -> Map[u32, List[Block]] {
+    let mut groups: Map[u32, List[Block]] = map.new()
+    map.reserve(mut groups, map.len(index.streams))
+    for loc in index.blocks {
+        if loc.stream != BLOB {
+            add_block(mut groups, loc)
+        }
+    }
+    take groups
+}
+
+pkg fn grouped_frames(
+    b: Bytes,
+    groups: Map[u32, List[Block]],
+    stream: u32,
+    mut refs: List[Bytes],
+) -> Result[List[Frame], Fault] {
+    let Some(group) = map.get(groups, stream) else {
+        return Error(Incomplete)
+    }
+    stream_frames(b, group, stream, mut refs, false)
+}
+
 pkg fn history_frames(
     b: Bytes,
     index: Index,
     stream: u32,
     mut refs: List[Bytes],
 ) -> Result[List[Frame], Fault] {
-    let Cursor(frames: take frames, ..) = stream_frames(b, index, stream, mut refs)?
-    Ok(take frames)
-}
-
-fn stream_frames(
-    b: Bytes,
-    index: Index,
-    stream: u32,
-    mut refs: List[Bytes],
-) -> Result[Cursor, Fault] {
-    let Some(row) = option.copied(map.get(index.streams, stream)) else {
-        return Error(Incomplete)
-    }
-    if row.flags != 2 {
-        return Error(Incomplete)
-    }
     let mut locations: List[Block] = []
     for loc in index.blocks {
         if loc.stream == stream {
             list.push(mut locations, loc)
         }
     }
+    stream_frames(b, locations, stream, mut refs, false)
+}
+
+fn stream_frames(
+    b: Bytes,
+    locations: List[Block],
+    stream: u32,
+    mut refs: List[Bytes],
+    refs_only: bool,
+) -> Result[List[Frame], Fault] {
+    if list.is_empty(locations) || locations[list.len(locations) - 1].flags != 2 {
+        return Error(Incomplete)
+    }
     let mut frames: List[Frame] = []
     let mut sequence = 0u64
-    if let Error(why) = read_frames(b, locations, stream, mut refs, mut frames, mut sequence) {
+    if let Error(
+        why,
+    ) = read_frames(b, locations, stream, mut refs, mut frames, mut sequence, refs_only) {
         return Error(
             if why == ZeroRepeat {
                 Corrupt
@@ -623,7 +702,7 @@ fn stream_frames(
             },
         )
     }
-    Ok(Cursor(frames: take frames, pos: 0, verified: 0, fault: None))
+    Ok(take frames)
 }
 
 fn read_frames(
@@ -633,7 +712,9 @@ fn read_frames(
     mut refs: List[Bytes],
     mut frames: List[Frame],
     mut sequence: u64,
+    refs_only: bool,
 ) -> Result[(), Fault] {
+    let mut reading = FrameRead(refs_only, position: 1, tag: 0, carried: [])
     let mut issued: Map[u64, u8] = map.new()
     let mut sends: Map[u64, u64] = map.new()
     let mut remaining = 0u64
@@ -647,12 +728,16 @@ fn read_frames(
                 if at != list.len(payload) {
                     return Error(Corrupt)
                 }
-                list.push(
-                    mut frames,
-                    Frame(tag: 0, gap: 0, task: 0, request: clone(payload), answer: []),
-                )
+                if !refs_only {
+                    list.push(
+                        mut frames,
+                        Frame(tag: 0, gap: 0, task: 0, request: clone(payload), answer: []),
+                    )
+                }
                 if remaining == 0 {
-                    check_carrier(frames[0], mut sends, mut issued, mut refs)?
+                    check_carrier(0, payload, mut sends, mut issued, mut refs)?
+                } else if refs_only {
+                    list.append(mut reading.carried, payload)
                 }
             }
         } else {
@@ -665,6 +750,7 @@ fn read_frames(
                 mut frames,
                 mut issued,
                 mut remaining,
+                mut reading,
             )?
         }
     }
@@ -681,25 +767,17 @@ pub fn histories(b: Bytes) -> Result[List[(u32, List[Frame])], Fault] {
     if index.status != Complete {
         return Error(Incomplete)
     }
-    let mut groups: Map[u32, List[Block]] = map.new()
-    for loc in index.blocks {
-        if loc.stream != BLOB {
-            let mut group = option.unwrap_or(map.remove(mut groups, loc.stream), [])
-            list.push(mut group, loc)
-            map.insert(mut groups, loc.stream, take group)
-        }
-    }
-    let mut out: List[(u32, List[Frame])] = []
-    for unit in units(index) {
-        if unit.flags != 2 {
+    let groups = block_groups(index)
+    let mut out: List[(u32, List[Frame])] = list.with_capacity(map.len(groups))
+    for take (stream, group) in groups {
+        if group[list.len(group) - 1].flags != 2 {
             continue
         }
-        let group = option.unwrap(map.remove(mut groups, unit.stream))
         let mut refs: List[Bytes] = []
         let mut frames: List[Frame] = []
         let mut sequence = 0u64
-        read_frames(b, group, unit.stream, mut refs, mut frames, mut sequence)?
-        list.push(mut out, (unit.stream, take frames))
+        read_frames(b, group, stream, mut refs, mut frames, mut sequence, false)?
+        list.push(mut out, (stream, take frames))
     }
     Ok(take out)
 }
@@ -713,9 +791,9 @@ pub fn decode_stream(b: Bytes, expected: Header, stream: u32) -> Result[Cursor, 
         return Error(Incomplete)
     }
     let mut refs: List[Bytes] = []
-    let cursor = stream_frames(b, index, stream, mut refs)?
+    let frames = history_frames(b, index, stream, mut refs)?
     let _ = reachable(index, take refs)?
-    Ok(take cursor)
+    Ok(Cursor(frames: take frames, pos: 0, verified: 0, fault: None))
 }
 
 pub fn decode(b: Bytes, expected: Header) -> Result[Cursor, Fault] {
@@ -735,7 +813,7 @@ pub fn root_prefix_length(b: Bytes) -> Result[u64, Fault] {
     let mut frames: List[Frame] = []
     let mut refs: List[Bytes] = []
     let mut sequence = 0u64
-    read_frames(b, locations, 0, mut refs, mut frames, mut sequence)?
+    read_frames(b, locations, 0, mut refs, mut frames, mut sequence, false)?
     Ok(list.len(frames))
 }
 

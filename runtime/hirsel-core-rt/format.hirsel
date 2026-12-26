@@ -331,10 +331,12 @@ pub fn blob_payloads(kind: u8, body: Bytes) -> Result[List[Bytes], Fault] {
     std.sha256.add_byte(mut state, kind)
     std.sha256.add(mut state, body, 0, list.len(body))
     let digest = std.sha256.finish(state)
+    Ok(blob_rows_for(kind, body, inline.as_list(digest)))
+}
+
+fn blob_rows_for(kind: u8, body: Bytes, digest: Bytes) -> List[Bytes] {
     let mut row: Bytes = [1]
-    for i in 0u64 .. 32 {
-        list.push(mut row, digest[i])
-    }
+    list.append(mut row, digest)
     list.push(mut row, kind)
     put(mut row, list.len(body))
     let mut out: List[Bytes] = []
@@ -353,7 +355,7 @@ pub fn blob_payloads(kind: u8, body: Bytes) -> Result[List[Bytes], Fault] {
         }
         row = [2]
     }
-    Ok(take out)
+    take out
 }
 
 type OpenBlob {
@@ -381,7 +383,6 @@ fn chunks(
             }
             pending.kind = kind
             pending.remaining = varint(b, mut at)?
-            pending.body = []
         } else if tag != 2 || pending.remaining == 0 {
             return Error(Corrupt)
         }
@@ -389,8 +390,11 @@ fn chunks(
         if n > 65536 || n > pending.remaining || (n == 0 && pending.remaining != 0) {
             return Error(Corrupt)
         }
-        let chunk = fixed(b, mut at, n)?
-        list.append(mut pending.body, chunk)
+        if n > list.len(b) - at {
+            return Error(Short)
+        }
+        list.append(mut pending.body, list.slice(b, at, at + n))
+        at += n
         pending.remaining -= n
         if pending.remaining == 0 {
             let mut state = std.sha256.start()
@@ -408,9 +412,9 @@ fn chunks(
             list.push(
                 mut blobs,
                 StoredBlob(
-                    digest: clone(pending.digest),
+                    digest: replace(mut pending.digest, []),
                     kind: pending.kind,
-                    body: clone(pending.body),
+                    body: replace(mut pending.body, []),
                 ),
             )
         }
@@ -652,7 +656,7 @@ pub fn prune(b: Bytes, unit: u32) -> Result[Bytes, Fault] {
     }
     let mut drop_set: Map[u32, bool] = map.new()
     map.insert(mut drop_set, unit, true)
-    compact(b, index, drop_set)
+    compact(b, index, take drop_set, None)
 }
 
 pub fn keep_epochs(b: Bytes, count: u64) -> Result[Bytes, Fault] {
@@ -660,44 +664,95 @@ pub fn keep_epochs(b: Bytes, count: u64) -> Result[Bytes, Fault] {
     if index.status != Complete {
         return Error(Incomplete)
     }
+    let mut drop_set: Map[u32, bool] = map.new()
+    drop_epochs(index, count, mut drop_set)
+    compact(b, index, take drop_set, None)
+}
+
+fn drop_epochs(index: Index, count: u64, mut drop_set: Map[u32, bool]) {
     let mut epochs: List[Bytes] = []
-    for loc in index.blocks {
-        if loc.stream == 0 || loc.stream == BLOB || loc.sequence != 0 {
-            continue
-        }
-        let row = option.unwrap(option.copied(map.get(index.streams, loc.stream)))
-        if row.parent == 0 && row.flags == 2 {
+    for (stream, row) in index.streams {
+        if stream != 0 && row.parent == 0 && row.flags == 2 {
             let mut key: Bytes = []
             list.put_word_be(mut key, row.spawn)
-            list.put_word_be(mut key, loc.stream)
+            list.put_word_be(mut key, stream)
             list.push(mut epochs, take key)
         }
     }
     list.sort_stable(mut epochs, bytes_order)
-    let mut drop_set: Map[u32, bool] = map.new()
     if count < list.len(epochs) {
         for i in 0u64 .. (list.len(epochs) - count) {
             map.insert(mut drop_set, list.word_be::[u32](epochs[i], 8), true)
         }
     }
-    compact(b, index, drop_set)
 }
 
-fn compact(b: Bytes, index: Index, drop_set: Map[u32, bool]) -> Result[Bytes, Fault] {
-    let mut out: Bytes = []
+fn drop_descendants(index: Index, mut drop_set: Map[u32, bool]) {
+    if map.is_empty(drop_set) {
+        return
+    }
+    let mut kept: Map[u32, bool] = map.new()
+    let mut path: List[u32] = []
+    for (stream, row) in index.streams {
+        if row.parent == 0 {
+            continue
+        }
+        let mut parent = row.parent
+        while parent != 0 && !map.contains(kept, parent) && !map.contains(drop_set, parent) {
+            list.push(mut path, parent)
+            parent = option.unwrap(option.copied(map.get(index.streams, parent))).parent
+        }
+        if parent != 0 && map.contains(drop_set, parent) {
+            map.insert(mut drop_set, stream, false)
+            for child in path {
+                map.insert(mut drop_set, child, false)
+            }
+        } else {
+            for child in path {
+                map.insert(mut kept, child, true)
+            }
+        }
+        list.clear(mut path)
+    }
+}
+
+fn compact(
+    b: Bytes,
+    index: Index,
+    take selected: Map[u32, bool],
+    take verified: Option[Map[u32, List[Bytes]]],
+) -> Result[Bytes, Fault] {
+    let mut drop_set = take selected
+    drop_descendants(index, mut drop_set)
     let mut refs: List[Bytes] = []
+    if let Some(take recorded) = verified {
+        for take (stream, hashes) in take recorded {
+            if !map.contains(drop_set, stream) {
+                for take hash in take hashes {
+                    list.push(mut refs, take hash)
+                }
+            }
+        }
+    } else {
+        let mut groups: Map[u32, List[Block]] = map.new()
+        for loc in index.blocks {
+            if loc.stream != BLOB && !map.contains(drop_set, loc.stream) {
+                add_block(mut groups, loc)
+            }
+        }
+        for take (stream, group) in groups {
+            if group[0].flags == 0 {
+                let _ = stream_frames(b, group, stream, mut refs, true)?
+            }
+        }
+    }
+    let mut out: Bytes = []
     for loc in index.blocks {
         if loc.stream == BLOB {
             continue
         }
-        let mut next = loc.stream
-        while next != 0 && !option.is_some(map.get(drop_set, next)) {
-            next = option.unwrap(option.copied(map.get(index.streams, next))).parent
-        }
-        if next == 0 {
-            if loc.sequence == 0 && loc.flags == 0 {
-                let _ = stream_frames(b, index, loc.stream, mut refs)?
-            }
+        let drop = option.copied(map.get(drop_set, loc.stream))
+        if option.is_none(drop) {
             if loc.stream == 0 && loc.flags == 2 {
                 let hashes = reachable(index, take refs)?
                 let mut seq = 0u64
@@ -706,7 +761,7 @@ fn compact(b: Bytes, index: Index, drop_set: Map[u32, bool]) -> Result[Bytes, Fa
                         return Error(Corrupt)
                     }
                     let entry = view index.blobs[blob_idx]
-                    let rows = blob_payloads(entry.kind, entry.body)?
+                    let rows = blob_rows_for(entry.kind, entry.body, entry.digest)
                     for payload in rows {
                         let row_bytes = block(index.header.id, 0, BLOB, seq, payload)?
                         list.append(mut out, row_bytes)
@@ -716,11 +771,11 @@ fn compact(b: Bytes, index: Index, drop_set: Map[u32, bool]) -> Result[Bytes, Fa
                 refs = []
             }
             list.append(mut out, list.slice(b, loc.offset, loc.offset + 28 + loc.size))
-        } else if loc.stream == next && loc.sequence == 0 {
+        } else if drop == Some(true) && loc.sequence == 0 {
             let tombstone = block(
                 index.header.id,
                 16,
-                next,
+                loc.stream,
                 0,
                 list.slice(b, loc.offset + 20, loc.offset + 32),
             )?
