@@ -164,10 +164,7 @@ fn load(v: ScoreView) -> u64 {
     if v.headroom.metadata_bytes < fleet_resources.vector.PLACE_METADATA_BYTES {
         return int.U64_MAX
     }
-    let Some(used) = fleet_resources.vector.debit(v.funded, v.headroom) else {
-        return int.U64_MAX
-    }
-    order.max(v.pressure_ppm, resources.pressure(used, v.funded))
+    order.max(v.pressure_ppm, resources.pressure_from_headroom(v.headroom, v.funded))
 }
 
 pub fn feasible(
@@ -176,11 +173,23 @@ pub fn feasible(
     eligible: Map[survival.Target, bool],
     now: u64,
 ) -> bool {
+    feasible_target(plan, target, eligible, now, false)
+}
+
+fn feasible_target(
+    plan: Plan,
+    target: survival.Target,
+    eligible: Map[survival.Target, bool],
+    now: u64,
+    known_eligible: bool,
+) -> bool {
     let Some(site) = map.get(plan.sites, target) else {
         return false
     }
-    if !map.get_or(eligible, target, false)
-        || survival.assess(plan.policy, site, target, now, None) != Feasible {
+    if !known_eligible && !map.get_or(eligible, target, false) {
+        return false
+    }
+    if survival.assess(plan.policy, site, target, now, None) != Feasible {
         return false
     }
     if let Some(_) = view plan.policy.host_loss {
@@ -291,8 +300,12 @@ pub fn domains_fit(
     eligible: Map[survival.Target, bool],
     now: u64,
 ) -> bool {
-    option.is_none(plan.domains) && option.is_none(plan.policy.host_loss)
-        || losses_fit(plan, views, eligible, now)
+    if let None = view plan.domains {
+        if let None = view plan.policy.host_loss {
+            return true
+        }
+    }
+    losses_fit(plan, views, eligible, now, None)
 }
 
 fn losses_fit(
@@ -300,13 +313,14 @@ fn losses_fit(
     views: List[ScoreView],
     eligible: Map[survival.Target, bool],
     now: u64,
+    loads: Option[View[List[u64]]],
 ) -> bool {
-    let mut by_domain: Map[roster.Domain, bool] = map.new()
     let mut survivors: List[ScoreView] = list.new()
     let mut seen: Map[u64, u64] = map.new()
     let mut names: Map[u64, roster.Domain] = map.new()
     let mut ids: Map[roster.Domain, u64] = map.new()
-    for v in views {
+    for i in 0u64 .. list.len(views) {
+        let v = view views[i]
         let target = survival.Target(node: v.node, incarnation: v.incarnation)
         if !map.get_or(eligible, target, false) {
             continue
@@ -324,32 +338,48 @@ fn losses_fit(
             let Some(id) = site.domain else {
                 return false
             }
-            if map.get_or(names, id, domain) != domain || map.get_or(ids, domain, id) != id {
-                return false
+            if let Some(name) = map.get(names, id) {
+                if name != domain {
+                    return false
+                }
+            } else {
+                if map.contains(ids, domain) {
+                    return false
+                }
+                map.insert(mut names, id, domain)
+                map.insert(mut ids, domain, id)
             }
-            map.insert(mut names, id, domain)
-            map.insert(mut ids, domain, id)
+        } else {
+            map.insert(mut ids, domain, 0)
         }
-        if map.contains(seen, v.node) || load(v) == int.U64_MAX {
+        if map.contains(seen, v.node) {
+            return false
+        }
+        let invalid = match loads {
+            Some(scores) => scores[i] == int.U64_MAX,
+            None => v.pressure_ppm == int.U64_MAX
+                || v.headroom.metadata_bytes < fleet_resources.vector.PLACE_METADATA_BYTES
+                || !resources.covers(v.funded, v.headroom),
+        }
+        if invalid {
             return false
         }
         map.insert(mut seen, v.node, list.len(survivors))
         if option.is_some(plan.domains) {
-            map.insert(mut by_domain, domain, true)
             list.push(mut survivors, v)
         }
     }
     if let Some(goal) = view plan.domains {
         for required in goal.mandatory {
-            if !map.contains(by_domain, required) {
+            if !map.contains(ids, required) {
                 return false
             }
         }
-        if map.len(by_domain) == 0 {
+        if map.len(ids) == 0 {
             return false
         }
         let rows = eligibility(goal.eligible_targets, survivors, seen)
-        for (domain, _) in by_domain {
+        for (domain, _) in ids {
             if !loss_fit(plan, survivors, goal, rows, ids, [domain], now) {
                 return false
             }
@@ -398,6 +428,51 @@ pub fn choose(views: List[ScoreView], limits: Limits, plan: Option[Plan], now: u
     Some(target.node)
 }
 
+fn priority(v: ScoreView, score: u64, limits: Limits) -> u64 noalloc {
+    let anchor = if v.preferred_anchor {
+        2u64
+    } else {
+        0u64
+    }
+    let reuse = if v.shares_pool && score < limits.prefer_ppm {
+        1u64
+    } else {
+        0u64
+    }
+    anchor + reuse
+}
+
+fn by_load(views: List[ScoreView], limits: Limits, project: bool) -> Evaluation {
+    let mut candidates: List[survival.Target] = list.new()
+    let mut best: Option[Rank] = None
+    for v in views {
+        let score = load(v)
+        if score >= limits.max_ppm {
+            continue
+        }
+        let target = survival.Target(node: v.node, incarnation: v.incarnation)
+        if project {
+            list.push(mut candidates, target)
+        }
+        let tier = priority(v, score, limits)
+        let row = Rank(tier, cost: int.U64_MAX, score, target)
+        if let Some(prior) = best {
+            if prior.tier > tier || (prior.tier == tier && !lighter(row, prior)) {
+                continue
+            }
+        }
+        best = Some(row)
+    }
+    if project {
+        std.list.sort_ordered(mut candidates)
+    }
+    let target = match best {
+        Some(row) => Some(row.target),
+        None => None,
+    }
+    Evaluation(target, basis: Load, candidates: take candidates)
+}
+
 // Keep both minima. A late missing sample must be able to undo an earlier
 // cost comparison, but missing observations in a lower tier have no effect.
 pub fn evaluate(
@@ -407,11 +482,18 @@ pub fn evaluate(
     now: u64,
     project: bool,
 ) -> Evaluation {
+    let Some(evidence) = view plan else {
+        return by_load(views, limits, project)
+    }
     let mut candidates: List[survival.Target] = list.new()
     let mut eligible: Map[survival.Target, bool] = map.new()
-    if let Some(evidence) = view plan {
+    let mut loads: List[u64] = list.new()
+    if option.is_some(evidence.domains) || option.is_some(evidence.policy.host_loss) {
+        list.reserve(mut loads, list.len(views))
         for v in views {
-            if load(v) < limits.max_ppm {
+            let score = load(v)
+            list.push(mut loads, score)
+            if score < limits.max_ppm {
                 map.insert(
                     mut eligible,
                     survival.Target(node: v.node, incarnation: v.incarnation),
@@ -419,37 +501,28 @@ pub fn evaluate(
                 )
             }
         }
-        if !domains_fit(evidence, views, eligible, now) {
+        if !losses_fit(evidence, views, eligible, now, Some(view loads)) {
             return Evaluation(target: None, basis: Load, candidates: take candidates)
         }
     }
     let mut light: Option[Rank] = None
     let mut fast: Option[Rank] = None
-    let mut comparable = true
-    for v in views {
+    for i in 0u64 .. list.len(views) {
+        let v = view views[i]
         let target = survival.Target(node: v.node, incarnation: v.incarnation)
-        let score = load(v)
+        let score = if list.is_empty(loads) {
+            load(v)
+        } else {
+            loads[i]
+        }
         if score >= limits.max_ppm {
             continue
         }
-        let anchor = if v.preferred_anchor {
-            2u64
-        } else {
-            0u64
+        let tier = priority(v, score, limits)
+        if !feasible_target(evidence, target, eligible, now, true) {
+            continue
         }
-        let reuse = if v.shares_pool && score < limits.prefer_ppm {
-            1u64
-        } else {
-            0u64
-        }
-        let tier = anchor + reuse
-        let mut cost = int.U64_MAX
-        if let Some(evidence) = view plan {
-            if !feasible(evidence, target, eligible, now) {
-                continue
-            }
-            cost = cost_ns(evidence, target, now)
-        }
+        let cost = cost_ns(evidence, target, now)
         if project {
             list.push(mut candidates, target)
         }
@@ -464,7 +537,9 @@ pub fn evaluate(
                 if lighter(row, prior) {
                     light = Some(row)
                 }
-                if let Some(best) = fast {
+                if cost == int.U64_MAX {
+                    fast = None
+                } else if let Some(best) = fast {
                     if cost < best.cost || (cost == best.cost && lighter(row, best)) {
                         fast = Some(row)
                     }
@@ -472,28 +547,23 @@ pub fn evaluate(
             },
             None | Some(..) => {
                 light = Some(row)
-                fast = Some(row)
-                comparable = true
+                fast = if cost == int.U64_MAX {
+                    None
+                } else {
+                    Some(row)
+                }
             },
         }
-        comparable = comparable && cost != int.U64_MAX
-    }
-    let best = if comparable {
-        fast
-    } else {
-        light
     }
     if project {
         std.list.sort_ordered(mut candidates)
     }
-    let target = match best {
+    if let Some(row) = fast {
+        return Evaluation(target: Some(row.target), basis: Completion, candidates: take candidates)
+    }
+    let target = match light {
         Some(row) => Some(row.target),
         None => None,
     }
-    let basis: Basis = if comparable && target != None {
-        Completion
-    } else {
-        Load
-    }
-    Evaluation(target, basis, candidates: take candidates)
+    Evaluation(target, basis: Load, candidates: take candidates)
 }
