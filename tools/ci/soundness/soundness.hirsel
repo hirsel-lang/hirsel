@@ -51,6 +51,11 @@ const STDTESTS: String = "core/std/tests"
 
 const KIT_REVISION: String = "/home/sam/.cache/hirsel/self-host/revision"
 
+// Remote test-worker child cgroups enforce a 2 GiB memory ceiling with no swap.
+// Splitting large law sets into bounded batches keeps each invocation well under
+// that cap so compiler/hirsel-compiler never trips worker OOM -> HTTP 422.
+const MAX_REMOTE_BATCH: u64 = 100
+
 type State {
     last_checked_sha: String,
     failing_tests: List[String],
@@ -174,6 +179,137 @@ fn std_skip(kit: String, latest: String, ancestor_code: u64) -> Option[String] {
     Some("cannot compare installed kit \(short(kit)) with core/std/ commit \(short(latest))")
 }
 
+fn is_infra_text(raw: String) -> bool {
+    let mut lower = string.new()
+    string.push_lower(mut lower, raw)
+    for needle in [
+        "attempt refused",
+        "coordinator refused",
+        "coordinator unavailable",
+        "runner unavailable",
+        "remote release refused",
+        "remote pool unavailable",
+        "remote transport failed",
+        "remote snapshot exceeds",
+        "remote test pool",
+        "no trusted remote client",
+        "no pool settings found",
+        "hit its worker limit",
+        "failed on the worker",
+        "worker unavailable",
+        "worker reservation expired",
+        "worker cannot start",
+        "attempt custody",
+        "attempt acceptance unknown",
+        "attempt interrupted",
+        "selected generation",
+        "approved generation",
+        "(http ",
+        "http 408",
+        "http 413",
+        "http 422",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connection timed out",
+        "broken pipe",
+        "unexpected eof",
+        "tls handshake",
+        "tls error",
+        "socket error",
+        "socket closed",
+        "transport error",
+        "transport failed",
+        "network unreachable",
+        "host unreachable",
+        "no route to host",
+        "dns resolution",
+        "name resolution",
+        "connect timeout",
+        "read timeout",
+        "write timeout",
+        "request timeout",
+        "request timed out",
+        "timed out connecting",
+        "timed out waiting",
+    ] {
+        if string.contains(lower, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_infra_error(msg: String) -> bool {
+    string.starts_with(msg, "remote pool unavailable")
+        || string.contains(msg, "launch or timeout failure")
+        || is_infra_text(msg)
+}
+
+fn is_infra_marker(id: String) -> bool {
+    string.starts_with(id, "COMPILE_ERROR:") && is_infra_text(id)
+}
+
+fn check_bisectable(delta: List[String]) -> Result[(), String] {
+    for id in delta {
+        if is_infra_marker(id) {
+            return Error("remote pool unavailable: refusing to bisect \(id)")
+        }
+    }
+    Ok(())
+}
+
+fn bisect_probe_outcome(found: Result[Option[String], String]) -> Result[String, String] {
+    match found {
+        Ok(Some(sha)) => Ok(clone(sha)),
+        Ok(None) => Ok(string.new()),
+        Error(msg) => {
+            if is_infra_error(msg) {
+                return Error(clone(msg))
+            }
+            Ok(string.new())
+        },
+    }
+}
+
+fn chunk_ids(ids: List[String], max_size: u64) -> List[List[String]] {
+    let limit = if max_size == 0 {
+        1u64
+    } else {
+        max_size
+    }
+    let mut out: List[List[String]] = []
+    let n = list.len(ids)
+    let mut i = 0u64
+    while i < n {
+        let end = if n - i > limit {
+            i + limit
+        } else {
+            n
+        }
+        let mut part: List[String] = []
+        for j in i .. end {
+            list.push(mut part, clone(ids[j]))
+        }
+        list.push(mut out, take part)
+        i = end
+    }
+    take out
+}
+
+fn merge_report(mut acc: Report, part: Report) -> bool {
+    acc.ran += part.ran
+    for e in part.errors {
+        list.push(mut acc.errors, clone(e))
+    }
+    part.ran == 0 && !list.is_empty(part.errors)
+}
+
 fn parse(
     pkg: String,
     expected: List[String],
@@ -181,21 +317,37 @@ fn parse(
     raw: String,
     err: String,
 ) -> Result[Report, String] {
-    if code == 75 {
+    if code == 75 || (code != 0 && is_infra_text(err)) {
         return Error("remote pool unavailable \(excerpt(err)) \(excerpt(raw))")
     }
     let mut errors: List[(String, String)] = []
     let mut seen: List[String] = []
     region r {
         let Ok(doc) = std.json.parse(r, raw) else {
+            if code != 0 && is_infra_text(raw) {
+                return Error("remote pool unavailable \(excerpt(raw))")
+            }
             if code != 0 && string.trim(err) != "" {
                 return Ok(Report(ran: 0, errors: [(marker(pkg, err), excerpt(err))]))
             }
             return Error("\(pkg) invalid test JSON")
         }
+        let mut transport_diag = false
+        if let Ok(Arr(diags)) = std.json.array_field(doc, "diagnostics") {
+            for d in diags {
+                if std.json.text_field(d, "kind") == Ok("transport") {
+                    transport_diag = true
+                }
+            }
+        }
         let Ok(payload) = std.json.object_field(doc, "result") else {
             let error = std.json.object_field(doc, "error") ?=> |_| "missing test error"
             let message = std.json.text_field(error, "message") ?=> |_| "missing test diagnostic"
+            let blocked = std.json.text_field(error, "exit_class") == Ok("blocked")
+                || std.json.text_field(error, "code") == Ok("unavailable")
+            if transport_diag || blocked || is_infra_text(message) {
+                return Error("remote pool unavailable \(excerpt(message))")
+            }
             if code == 0 {
                 return Error("missing results for \(pkg)")
             }
@@ -227,6 +379,11 @@ fn parse(
         if code != 0 && list.is_empty(errors) {
             let e = std.json.object_field(doc, "error") ?=> |_| "unexplained nonzero test exit"
             let msg = std.json.text_field(e, "message") ?=> |_| "missing diagnostic"
+            let blocked = std.json.text_field(e, "exit_class") == Ok("blocked")
+                || std.json.text_field(e, "code") == Ok("unavailable")
+            if transport_diag || blocked || is_infra_text(msg) {
+                return Error("remote pool unavailable \(excerpt(msg))")
+            }
             list.push(mut errors, (marker(pkg, msg), excerpt(msg)))
         } else if list.is_empty(seen) || list.len(seen) != list.len(expected) {
             return Error("\(pkg) incomplete run \(list.len(seen))/\(list.len(expected))")
@@ -469,7 +626,7 @@ fn selected(h: Host, pkg: String) -> Result[List[String], String] waits {
     Ok(take names)
 }
 
-fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
+fn tests_once(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
     let mut args: List[
         String,
     ] = [
@@ -498,9 +655,33 @@ fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] wait
         list.push(mut args, clone(id))
     }
     let reply = run(h, "hirsel", args)?
-    let report = parse(pkg, ids, reply.code, reply.out, reply.err)?
-    log(h, "\(pkg) executed \(report.ran)/\(list.len(ids)), failures \(list.len(report.errors))")
-    Ok(report)
+    parse(pkg, ids, reply.code, reply.out, reply.err)
+}
+
+fn tests_batch(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
+    let first = tests_once(h, pkg, ids)
+    if let Error(e) = view first {
+        if is_infra_error(e) {
+            log(
+                h, "retrying \(pkg) batch (\(list.len(ids)) laws) after transient infra error: \(e)",
+            )
+            return tests_once(h, pkg, ids)
+        }
+    }
+    take first
+}
+
+fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
+    let batches = chunk_ids(ids, MAX_REMOTE_BATCH)
+    let mut total = Report(ran: 0, errors: [])
+    for batch in batches {
+        let part = tests_batch(h, pkg, batch)?
+        if merge_report(mut total, part) {
+            break
+        }
+    }
+    log(h, "\(pkg) executed \(total.ran)/\(list.len(ids)), failures \(list.len(total.errors))")
+    Ok(take total)
 }
 
 fn suite(h: Host, take pkg: String) -> Result[Report, String] waits {
@@ -513,7 +694,7 @@ fn after_join(
     take done: Result[Report, String],
 ) -> Result[Report, String] waits {
     if let Error(e) = done {
-        if string.starts_with(e, "remote pool unavailable") {
+        if is_infra_error(e) {
             log(h, "retrying \(pkg) after concurrent pool refusal")
             return suite(h, clone(pkg))
         }
@@ -547,7 +728,7 @@ fn all(h: Host, std_ran: bool) -> Result[Report, String] waits {
     }
     report.ran += lsp.ran
     if std_ran {
-        let std = after_join(h, STDTESTS, suite(h, STDTESTS))?
+        let std = suite(h, STDTESTS)?
         for e in std.errors {
             list.push(mut report.errors, clone(e))
         }
@@ -588,6 +769,7 @@ fn locate(
     id: String,
     mut budget: u64,
 ) -> Result[Option[String], String] waits {
+    check_bisectable([clone(id)])?
     if list.is_empty(commits) {
         return Ok(None)
     }
@@ -661,6 +843,7 @@ fn alert(
     delta: List[String],
     report: Report,
 ) -> Result[(), String] waits {
+    check_bisectable(delta)?
     let commits: List[String] = if base == "" {
         []
     } else {
@@ -674,14 +857,10 @@ fn alert(
         if before != budget {
             move_to(h, head)?
         }
-        let rev = match found {
-            Ok(Some(sha)) => clone(sha),
-            Error(msg) => {
-                log(h, "probe failed \(msg)");
-                string.new()
-            },
-            _ => string.new(),
+        if let Error(msg) = view found && !is_infra_error(msg) {
+            log(h, "probe failed \(msg)")
         }
+        let rev = bisect_probe_outcome(found)?
         let mut existing = false
         for i in 0u64 .. list.len(groups) {
             if groups[i].0 == rev {
