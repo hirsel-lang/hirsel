@@ -1256,6 +1256,54 @@ fn plan_edit_cases() -> List[(String, List[String])] {
 }
 
 @test
+fn checked_plan_rows_recover_the_entire_member_and_reject_truncation() {
+    let mut m = read_single(
+        "fn changed(x: i64) -> i64 { return x + 7 }\nfn main() -> i64 { changed(9) }\n",
+    )
+    let Ok(c) = check.check(mut m) else {
+        fail("plan code fixture")
+    }
+    let mut s = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        native.empty_members(),
+    )
+    let _ = result.unwrap(native.executable_session(mut s, m, c))
+    let saved = native.checkpoint(s)
+    let id: u32 = int.narrow(wf_fn_index(m, "main"))
+    let Some((_, callees)) = map.get(s.inputs.slots, id) else {
+        fail("entry operands")
+    }
+    let link = option.unwrap(native.checked_link(s))
+    let mut matched = false
+    for (_, loc) in saved.index {
+        let start: u64 = int.widen(loc.offset)
+        let end = start + int.widen::[u32, u64](loc.len)
+        let page = view saved.pages[int.widen(loc.page)]
+        let Some(
+            decoded,
+        ) = native.plan_code(ir.slice_list(page, start, end), id, callees, [], []) else {
+            continue
+        }
+        for item in view link.members {
+            if item.header.origin == member.Function(id) && item == decoded {
+                matched = true
+                assert(!list.is_empty(item.exec.insns) && !list.is_empty(item.refs))
+                assert(option
+                    .is_none(native.plan_code(
+                    ir.slice_list(page, start, end - 1),
+                    id,
+                    callees,
+                    [],
+                    [],
+                )))
+            }
+        }
+    }
+    assert(matched)
+}
+
+@test
 fn delta_plan_preserves_members_and_executables_across_reachability_and_embedding_edits() {
     let cases = plan_edit_cases()
     for release in [true, false] {
@@ -1677,6 +1725,104 @@ fn deferred_types_keep_numbering_and_only_requested_columns_are_filled() {
     assert(c.stats.words[opened] == before + 1 && map.len(c.unread.rows) == 64)
     assert(check.load_columns(m, mut c, made, []))
     barrier_parity(c, cold)
+}
+
+@test
+fn clean_interpolations_can_be_opened_one_at_a_time() {
+    let mut source = "fn identity(s: String) -> String { clone(s) }\n"
+    string.push(
+        mut source,
+        "fn hold(d: Dir) -> u64 { 7 }\nfn moves(d: Dir) waits { let _ = host.rename(d, \"from\", \"to\") }\n",
+    )
+    for i in 0u64 .. 64 {
+        string.push(
+            mut source, "fn show\(i)(s: String) -> String { let _ = identity(s)\n \"tag\(i) \\(s)\" }\n",
+        )
+    }
+    string.push(
+        mut source,
+        "pub fn main() -> Result[(), Exit] { assert(show0(\"hi\") == \"tag0 hi\")\n Ok(()) }\n",
+    )
+    let mut before = read_single(source)
+    let mut saved = check.no_checkpoint()
+    let _ = barrier_turn(mut saved, mut before)
+    let edit = swap(source, "tag0 hi", "tag0 bye")
+    let mut warm = read_single(edit)
+    let mut cold = read_single(edit)
+    let mut empty = check.no_checkpoint()
+    let fresh = barrier_turn(mut empty, mut cold)
+    let entry = resumed_entry(warm, 16777216)
+    let input = check.build_input(warm, Some(clone(entry)), Some([1; 8]), saved)
+    let mut made = check.no_checkpoint()
+    let mut count = 0u64
+    let mut stats = compile_stats.check_stats(true)
+    let mut c = match check.check_build(
+        mut saved,
+        mut made,
+        take input,
+        mut warm,
+        entry,
+        list.filled(list.len(before.functions), false),
+        mut count,
+        mut stats,
+    ) {
+        Ok(take x) => take x,
+        Error(rows) => fail(rows[0].message),
+    }
+    assert(count == 1)
+    let first = wf_fn_index(warm, "show0")
+    let last = wf_fn_index(warm, "show63")
+    assert(check.left_unread(warm, c, wf_fn_index(warm, "hold")))
+    assert(!check.left_unread(warm, c, wf_fn_index(warm, "moves")))
+    for i in first .. last + 1 {
+        assert(check.left_unread(warm, c, i))
+    }
+    let mut want = list.filled(list.len(warm.functions), false)
+    want[last] = true
+    let plans = map.len(c.formats)
+    assert(check.load_columns(warm, mut c, made, want))
+    assert(check.left_unread(warm, c, first) && !check.left_unread(warm, c, last))
+    assert(map.len(c.formats) == plans + 1)
+    assert(check.load_columns(warm, mut c, made, []))
+    assert(map.len(c.formats) == map.len(fresh.formats))
+    for (id, plan) in fresh.formats {
+        let Some(got) = map.get(c.formats, id) else {
+            fail("lost format")
+        }
+        assert(check.format_helpers(got) == check.format_helpers(plan))
+    }
+    barrier_parity(c, fresh)
+}
+
+@test
+fn reused_source_numbers_follow_the_owner_of_each_function_literal() {
+    let mut source = ""
+    for i in 0u64 .. 1025 {
+        string.push(mut source, "fn spare\(i)() -> u64 { \(i) }\n")
+    }
+    let with_literal = "let f = fn() -> u64 { 7 }\n f()"
+    let main = "pub fn main() -> Result[(), Exit] { assert(first() + second() == 14)\n Ok(()) }\n"
+    let base = "\(source)fn first() -> u64 { \(with_literal) }\nfn second() -> u64 { 7 }\n\(main)"
+    let edit = swap(base, "== 14", "== 15")
+    let moved = "\(source)fn first() -> u64 { 7 }\nfn second() -> u64 { \(with_literal) }\n\(main)"
+    let mut saved = check.no_checkpoint()
+    let mut before = read_single(base)
+    let _ = barrier_turn(mut saved, mut before)
+    for text in [clone(edit), moved] {
+        let mut warm = read_single(text)
+        let mut cold = read_single(text)
+        let mut empty = check.no_checkpoint()
+        let c = barrier_turn(mut saved, mut warm)
+        let fresh = barrier_turn(mut empty, mut cold)
+        let mut restored = false
+        for stage in c.stats.sections.done {
+            restored = restored || stage.name == "resumed_numbering"
+        }
+        assert(restored == (text == edit))
+        assert(c.source_numbers.numbers == fresh.source_numbers.numbers)
+        assert(c.source_numbers.rows == fresh.source_numbers.rows)
+        barrier_parity(c, fresh)
+    }
 }
 
 @test

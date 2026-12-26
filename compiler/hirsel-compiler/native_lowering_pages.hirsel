@@ -683,6 +683,224 @@ fn replay_packed(
     Ok((take item, replace(mut calls[0], [])))
 }
 
+// The common direct x86 row is one code section with rel32 references
+// and byte deltas. Bound each column once. Other encodings and all
+// externally supplied rows go through the general canonical reader.
+pkg fn plan_code(
+    buf: Bytes,
+    origin: u32,
+    callees: List[u32],
+    placed: List[u32],
+    ranks: List[u32],
+) -> Option[member.Member] {
+    let end = list.len(buf)
+    if end < 41 {
+        return None
+    }
+    let size: u64 = int.widen(ir.word_le::[u32](buf, 8))
+    if size > end - 41 {
+        return None
+    }
+    let head = 12 + size
+    let flags = buf[head]
+    if flags & 7 != 0 || int.widen::[u32, u64](ir.word_le(buf, head + 1)) != size {
+        return None
+    }
+    let count: u64 = int.widen(ir.word_le::[u32](buf, head + 5))
+    let mut at = head + 9
+    if count > (end - at - 20) / 29 {
+        return None
+    }
+    let mut refs: List[member.Reference] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let tag = buf[at]
+        let insn: u64 = int.widen(ir.word_le::[u32](buf, at + 5))
+        let slot: u32 = ir.word_le(buf, at + 25)
+        if (tag != 32 && tag != 33 && tag != 160)
+            || ir.word_le::[u32](buf, at + 1) != 0
+            || int.widen::[u32, u64](ir.word_le(buf, at + 9)) != insn + 1
+            || ir.word_le::[u32](buf, at + 13) != 4
+            || ir.word_le::[u64](buf, at + 17) != 4 {
+            return None
+        }
+        let target = if tag == 160 {
+            member.Runtime(slot)
+        } else if int.widen(slot) < list.len(callees) {
+            member.Function(callees[int.widen(slot)])
+        } else {
+            return None
+        }
+        list.push(
+            mut refs,
+            member.Reference(
+                kind: if tag == 33 {
+                    member.JumpRel32
+                } else {
+                    member.CallRel32
+                },
+                section: 0,
+                insn: insn,
+                field: insn + 1,
+                width: 4,
+                addend: -4,
+                pc: member.FieldStart,
+                target: target,
+            ),
+        )
+        at += 29
+    }
+    let frame: u64 = ir.word_le(buf, at)
+    let status: u64 = ir.word_le(buf, at + 8)
+    let n: u64 = int.widen(ir.word_le::[u32](buf, at + 16))
+    at += 20
+    if n > end - at {
+        return None
+    }
+    let mut insns: List[u64] = list.with_capacity(n)
+    let mut off = 0u64
+    for step in ir.slice_list(buf, at, at + n) {
+        if step == 255 {
+            return None
+        }
+        off += int.widen(step)
+        list.push(mut insns, off)
+    }
+    at += n
+    let mut ok = true
+    let calls = plan_offsets(buf, mut at)?
+    let returns = plan_offsets(buf, mut at)?
+    let failures = rd32(buf, mut at, mut ok)
+    if !ok || failures > (end - at) / 8 {
+        return None
+    }
+    let mut fails: List[member.FailSite] = list.with_capacity(failures)
+    for _ in 0u64 .. failures {
+        let insn = rd32(buf, mut at, mut ok)
+        let site = rd32(buf, mut at, mut ok)
+        list.push(mut fails, member.FailSite(insn: insn, site: site))
+    }
+    let source = placed_source(code_source(buf, mut at, mut ok), callees, mut ok)
+    let mut literals = literal_uses(buf, mut at, mut ok)
+    if !ok || at != end {
+        return None
+    }
+    let mut code = ir.dup(ir.slice_list(buf, 12, head))
+    for j in 0u64 .. list.len(literals) {
+        let k: u64 = int.widen(literals[j].literal)
+        if k >= list.len(callees) || callees[k] >= SOURCE_SLOT {
+            return None
+        }
+        let id = callees[k]
+        let word = if id < LITERAL_SLOT && int.widen::[u32, u64](id) < list.len(ranks) {
+            literals[j].literal = lower.FUNCTION_NUMBER | id
+            ranks[int.widen(id)]
+        } else if id >= LITERAL_SLOT
+            && int.widen::[u32, u64](id ^ LITERAL_SLOT) < list.len(placed) {
+            literals[j].literal = id ^ LITERAL_SLOT
+            placed[int.widen(id ^ LITERAL_SLOT)]
+        } else {
+            return None
+        }
+        if !member.place_literal(mut code, member.X86_64Linux, literals[j].field, word) {
+            return None
+        }
+    }
+    let sym = member.Function(origin)
+    let align = if flags & 8 == 0 {
+        16u64
+    } else {
+        32u64
+    }
+    Some(member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: member.X86_64Linux,
+            backend: member.DIRECT,
+            origin: sym,
+            revision: 0,
+            sections: 1,
+            limit: ir.word_le(buf, 0),
+        ),
+        bytes: take code,
+        sections: [member.Section(role: member.Code, align: align, start: 0, len: size, zero: 0)],
+        defs: [
+            member.Def(
+                symbol: sym,
+                revision: 0,
+                visibility: member.Exported,
+                section: 0,
+                offset: 0,
+                extent: size,
+                role: member.Code,
+            ),
+        ],
+        refs: take refs,
+        exec: member.Exec(
+            entry: 0,
+            frame: frame,
+            status: status,
+            leaf: flags & 16 != 0,
+            guarded: flags & 32 != 0,
+            counted: flags & 64 != 0,
+            insns: take insns,
+            calls: take calls,
+            returns: take returns,
+            fails: take fails,
+            source: take source,
+            literals: take literals,
+        ),
+    ))
+}
+
+fn plan_offsets(buf: Bytes, mut at: u64) -> Option[List[u64]] {
+    let mut ok = true
+    let n = rd32(buf, mut at, mut ok)
+    if !ok || n > (list.len(buf) - at) / 4 {
+        return None
+    }
+    let mut out: List[u64] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.widen(ir.word_le::[u32](buf, at)))
+        at += 4
+    }
+    Some(take out)
+}
+
+fn planned_code(batch: Batch, row: PlannedMember) -> Option[member.Member] {
+    if batch.target != member.X86_64Linux {
+        return None
+    }
+    let (_, prior) = view batch.next.prior?
+    let mut key = row.fingerprint
+    if row.guarded {
+        key = guarded_key(key)
+    }
+    if row.leaf {
+        key = leaf_key(key, batch.omit_frames)
+    }
+    let loc = map.get(prior.index, key)?
+    let page: u64 = int.widen(loc.page)
+    if !loc.checked || page >= list.len(prior.pages) {
+        return None
+    }
+    let at: u64 = int.widen(loc.offset)
+    let end = at + int.widen::[u32, u64](loc.len)
+    if end > list.len(prior.pages[page]) {
+        return None
+    }
+    let item = plan_code(
+        ir.slice_list(prior.pages[page], at, end),
+        row.id,
+        row.callees,
+        batch.literals,
+        batch.ranks,
+    )?
+    if row_key(row.fingerprint, item) != key {
+        return None
+    }
+    Some(take item)
+}
+
 // The walk order is the one before place_by_calls. Keep the physical
 // reference numbers with it so replay needs neither name resolution nor BFS.
 type PlannedMember: codec {

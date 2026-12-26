@@ -2,13 +2,14 @@
 // nothing the passes after checking look for except call other functions, and those are saved
 // beside its proof. A pass that needs more of one decodes it first.
 pub type Unread {
+    names: Option[RevIndex],
     // Where `saved` describes a body, by its outermost expression.
     rows: Map[u32, u32],
     // Literal positions are assigned in proof order, before a later body
     // can intern the same text. A late read fills columns from these ids.
     literals: Map[u64, List[u64]],
     // For each body its function, its proof, its locals, how many functions it calls, whether it uses
-    // a type that no revision can hold, and those functions.
+    // a type that no revision can hold, held grants, the count of implicit helpers and those functions.
     saved: List[u32],
     // The text its literals would have added to the pool, before any is shared.
     encoded: u64,
@@ -26,8 +27,17 @@ const UNREAD_CALLS: u64 = 5
 
 const LOCAL_COLUMNS: u32 = 2
 
+// The plain grants from Stdout through Exec fit in bits 3 through 24.
+// Holding one is a set union. Operations on them still need a full walk.
+const HELPER_SHIFT: u32 = 3 + types.EXEC - types.STDOUT + 1
+
+fn held_grant_bit(t: u32) -> u32 {
+    1u32 << (3 + t - types.STDOUT)
+}
+
 fn no_unread() -> Unread {
     Unread(
+        names: None,
         rows: map.new(),
         literals: map.new(),
         saved: ir.empty_list(),
@@ -46,6 +56,18 @@ fn unread_calls(u: Unread, body: source.syntax.ExprId) -> Option[View[List[u32]]
     let at: u64 = int.widen(ir.map_get(u.rows, body.index)?)
     let first = at + UNREAD_CALLS
     Some(ir.slice_list(u.saved, first, first + int.widen(u.saved[at + 3])))
+}
+
+fn unread_flags(u: Unread, body: source.syntax.ExprId) -> u32 {
+    let Some(row) = ir.map_get(u.rows, body.index) else {
+        return 0
+    }
+    u.saved[int.widen::[u32, u64](row) + 4]
+}
+
+fn explicit_calls(u: Unread, body: source.syntax.ExprId) -> Option[View[List[u32]]] in u {
+    let calls = unread_calls(u, body)?
+    Some(ir.slice_list(calls, int.widen(unread_flags(u, body) >> HELPER_SHIFT), list.len(calls)))
 }
 
 pub fn any_unread(c: Checked) -> bool {
@@ -135,17 +157,46 @@ fn leave_unread(
     if build && !r.ordered {
         return 0
     }
+    if build {
+        map.reserve(mut c.unread.rows, list.len(r.previous.proofs))
+        list.reserve(mut c.unread.saved, UNREAD_CALLS * list.len(r.previous.proofs))
+    }
     let mut left = 0u64
     for slot in 0u64 .. list.len(r.previous.proofs) {
         let row = view r.previous.proofs[slot]
         // Generic requests may only be deferred after their complete ordered
         // schedule matched. In that case number_unread_inputs replays the
         // request prefix before any later body can use the copy.
-        if list.len(row.quiet) < UNREAD_CALLS || row.asks && !build {
+        if list.len(row.quiet) < UNREAD_CALLS || !build && (row.asks || row.quiet[4] >> 3 != 0) {
             continue
         }
-        let Some(take quiet) = quiet_now(r, row.quiet) else {
+        let mut moved: List[u32] = []
+        if !r.ordered {
+            let Some(take found) = quiet_now(r, row.quiet) else {
+                continue
+            }
+            moved = take found
+        }
+        let quiet = if r.ordered {
+            view row.quiet
+        } else {
+            view moved
+        }
+        if int.widen::[u32, u64](quiet[0]) >= list.len(r.unchanged)
+            || int.widen::[u32, u64](quiet[4] >> HELPER_SHIFT) > list.len(quiet) - UNREAD_CALLS {
             continue
+        }
+        if r.ordered {
+            let mut valid = true
+            for j in UNREAD_CALLS .. list.len(quiet) {
+                if int.widen::[u32, u64](quiet[j]) >= list.len(m.functions) {
+                    valid = false
+                    break
+                }
+            }
+            if !valid {
+                continue
+            }
         }
         let i: u64 = int.widen(quiet[0])
         // Even a function with no native member (inlined or unreachable)
@@ -182,7 +233,7 @@ fn leave_unread(
         ir.push(mut c.unread.saved, ir.narrow(slot))
         ir.push(mut c.unread.saved, quiet[1])
         ir.push(mut c.unread.saved, ir.narrow(list.len(quiet) - UNREAD_CALLS))
-        ir.push(mut c.unread.saved, quiet[4] & 1)
+        ir.push(mut c.unread.saved, quiet[4] & ~(LOCAL_COLUMNS | ORDERED_PREFIX))
         ir.extend(mut c.unread.saved, ir.slice_list(quiet, UNREAD_CALLS, list.len(quiet)))
         c.unread.encoded += int.widen(row.quiet[2])
         c.unread.count += int.widen(row.quiet[3])
@@ -305,6 +356,17 @@ fn harmful_type(c: Ctx, h: Harmless, t: u32) -> bool {
     }
 }
 
+fn note_grant(t: u32, mut calls: List[u32]) -> bool {
+    if t < types.STDOUT
+        || t > types.EXEC
+        || !types.is_grant(t)
+        || authority_use_empty(reached_authority(t)) {
+        return false
+    }
+    calls[UNREAD_CALLS - 1] |= held_grant_bit(t)
+    true
+}
+
 // Adds each function body `i` calls to `calls`. False when anything else it does may concern a
 // pass after checking. What is not known to be harmless counts as such.
 fn only_calls(
@@ -321,26 +383,56 @@ fn only_calls(
         return false
     }
     for j in locals.0 .. locals.1 {
-        if harmful_type(c, h, c.item.local_ty[j]) {
+        if harmful_type(c, h, c.item.local_ty[j]) && !note_grant(c.item.local_ty[j], mut calls) {
             return false
         }
-    }
-    if !list.is_empty(nodes.formats) {
-        return false
     }
     for s in nodes.stmts {
         // A discarded cleanup is advised on after the check.
         if let Let(name: n, value: v, ..) = m.stmts[int.widen(s)] && spelled(m, n, "_") {
-            if let Call(..) = source.syntax.expr(m, v) {
+            if let Call(
+                callee: callee,
+                ..,
+            ) = source.syntax.expr(
+                m,
+                v,
+            ) && waiting_call(
+                m,
+                c.item.kind,
+                c.item.target,
+                int.widen(v.index),
+                int.widen(callee.index),
+            ) {
                 return false
             }
         }
     }
     let from = list.len(calls)
+    for (id, _, _) in nodes.formats {
+        let Some(plan) = map.get(c.item.formats, id) else {
+            return false
+        }
+        if c.item.types[int.widen(id)] != types.STRING {
+            return false
+        }
+        for helper in format_helpers(plan) {
+            ir.push(mut calls, helper)
+        }
+    }
+    let direct = list.len(calls)
+    if direct - from > int.widen::[u32, u64](0xFFFFFFFFu32 >> HELPER_SHIFT) {
+        return false
+    }
+    calls[UNREAD_CALLS - 1] |= ir.narrow::[u64, u32](direct - from) << HELPER_SHIFT
     for e in nodes.exprs {
         let at: u64 = int.widen(e)
         let k = c.item.kind[at]
-        if !h.kinds[int.widen(k)] || harmful_type(c, h, c.item.types[at]) {
+        if !h.kinds[int.widen(k)]
+            || harmful_type(c, h, c.item.types[at]) && !note_grant(c.item.types[at], mut calls) {
+            return false
+        }
+        if c.item.types[at] == types.DIR
+            && m.packages[int.widen(m.units[int.widen(f.unit)].package)].id == "store@1" {
             return false
         }
         if k == FUNCTION {
@@ -360,7 +452,7 @@ fn only_calls(
                 return false
             }
             let mut known = false
-            for j in from .. list.len(calls) {
+            for j in direct .. list.len(calls) {
                 known = known || calls[j] == t
             }
             if !known {
