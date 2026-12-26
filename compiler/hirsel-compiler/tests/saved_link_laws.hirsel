@@ -1042,6 +1042,7 @@ type LinkRevision {
     checkpoint: check.Checkpoint,
     image: Bytes,
     table: Bytes,
+    body: (u64, u64),
 }
 
 fn empty_link_revision() -> LinkRevision {
@@ -1051,10 +1052,35 @@ fn empty_link_revision() -> LinkRevision {
         checkpoint: check.no_checkpoint(),
         image: [],
         table: [],
+        body: (0, 0),
     )
 }
 
-fn compile_revision(text: String, take revision: LinkRevision) -> LinkRevision {
+// A checker can give a specialization a different number on the next
+// check, leaving its slot, instructions and every call to it unchanged.
+fn shift_entry(mut table: native.SavedImage, entry: u32) {
+    let before = member.Function(entry)
+    let after = member.Function(50000)
+    let mut renamed = false
+    let mut called = false
+    for i in 0u64 .. list.len(table.rows) {
+        assert(table.rows[i].origin != after)
+        if table.rows[i].origin == before {
+            renamed = true
+            table.rows[i].origin = after
+            table.rows[i].definitions[0] = (after, 0)
+        }
+        for j in 0u64 .. list.len(table.rows[i].patches) {
+            if table.rows[i].patches[j].target == before {
+                called = true
+                table.rows[i].patches[j].target = after
+            }
+        }
+    }
+    assert(renamed && called)
+}
+
+fn compile_revision(text: String, tasks: bool, take revision: LinkRevision) -> LinkRevision {
     let LinkRevision(
         pages: take pages,
         prior: take prior,
@@ -1062,11 +1088,19 @@ fn compile_revision(text: String, take revision: LinkRevision) -> LinkRevision {
         image: take image,
         ..,
     ) = take revision
-    let mut main = "pub fn main() -> i64 { let mut n = lib.run(12)\n"
+    let mut main = if tasks {
+        "pub fn main(t: Tasks) -> Result[(), Exit] waits { let mut n = lib.run(12)\n"
+    } else {
+        "pub fn main() -> i64 { let mut n = lib.run(12)\n"
+    }
     for i in 0u64 .. 20 {
         string.push(mut main, "n = (n * 7 + \(i)) % 983\n")
     }
-    string.push(mut main, "return n }\n")
+    if tasks {
+        string.push(mut main, "let _ = t\nassert(n < 983)\nOk(()) }\n")
+    } else {
+        string.push(mut main, "return n }\n")
+    }
     let mut m = inc_read_units([("lib", clone(text)), ("main", take main)])
     let input = check.build_input(m, None, Some([1; 8]), checkpoint)
     let mut count = 0u64
@@ -1086,25 +1120,54 @@ fn compile_revision(text: String, take revision: LinkRevision) -> LinkRevision {
     s.stored = true
     s.omit_frames = true
     native.resume_lowering(mut s, c, take prior)
+    if tasks {
+        if let Some(mut old) = s.saved_image {
+            shift_entry(mut old, option.unwrap(c.entry))
+        }
+    }
     native.incremental_image(mut s, "release", take image)
-    let raw = sd_noted_shell(member.X86_64Linux)
-    let shell = result.unwrap(standalone.read_shell(member.X86_64Linux, raw))
+    let mut grants: List[native.Grant] = []
+    let raw = if tasks {
+        ir.push(mut grants, option.unwrap(native.grant("Tasks")))
+        sd_task_shell()
+    } else {
+        sd_noted_shell(member.X86_64Linux)
+    }
+    let shell = match standalone.read_shell(member.X86_64Linux, raw) {
+        Ok(take read) => take read,
+        Error(why) => fail(standalone.fault_text(why)),
+    }
     let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
     let (
         take exe,
         take digest,
-    ) = result.unwrap(standalone.compile_for_launch(mut s, m, c, [], raw, pin, None))
+    ) = match standalone.compile_for_launch(mut s, m, c, grants, raw, pin, None) {
+        Ok(take built) => take built,
+        Error(why) => fail(standalone.fault_text(why)),
+    }
     assert(digest == standalone.sha256_bytes(exe))
     let Some(table) = view s.saved_image else {
         fail("missing image table")
     }
     assert(table.sha256 == digest && !list.is_empty(table.stack.roles))
+    assert(table.tasks == tasks && table.frames.1 > 0 && !list.is_empty(table.units))
+    if tasks {
+        assert(table.plan.sources.1 > 8 && !map.is_empty(table.task_sources))
+        assert(standalone.verify_filled(raw, pin, exe) == Ok(()))
+    }
     assert(!list.is_empty(table.plan.layout) && list.len(table.plan.files) >= 2)
+    let link = option.unwrap(native.checked_link(s))
+    let slot = find_origin(link.members, member.Function(0))
+    let body = (table.rows[slot].code_len, table.rows[slot].slot_cap)
     if !list.is_empty(pages) {
-        let link = option.unwrap(native.checked_link(s))
         let entry = find_origin(link.members, member.Function(option.unwrap(c.entry)))
-        assert(!list.is_empty(link.members[entry].exec.source.stops))
+        if tasks {
+            assert(!list.is_empty(link.members[entry].exec.source.rows))
+        } else {
+            assert(!list.is_empty(link.members[entry].exec.source.stops))
+        }
         assert(s.features[entry].from_page && s.features[entry].same_slot)
+        assert(link.reused && option.is_some(view link.changed))
         assert(list.contains(s.inputs.served, option.unwrap(c.entry)))
         assert(!list.is_empty(native.kept_pages(s)))
     }
@@ -1128,12 +1191,16 @@ fn compile_revision(text: String, take revision: LinkRevision) -> LinkRevision {
         checkpoint: take checkpoint,
         image: take exe,
         table: take wire,
+        body: body,
     )
 }
 
-fn saved_stop_edits() {
+fn saved_stop_edits(tasks: bool) {
     let mut last = empty_link_revision()
     let mut original: Bytes = []
+    let mut grew = false
+    let mut spill = false
+    let mut sizes = ""
     for (
         add,
         gap,
@@ -1141,6 +1208,8 @@ fn saved_stop_edits() {
     ) in [
         (11u64, "", 8u64),
         (12u64, "", 8u64),
+        (128u64, "", 8u64),
+        (4294967296u64, "", 8u64),
         (13u64, "\n", 8u64),
         (14u64, "\n", 64u64),
         (15u64, "  ", 8u64),
@@ -1157,19 +1226,32 @@ fn saved_stop_edits() {
             string.push(mut text, "n = (n * 5 + \(i)) % 991\n")
         }
         string.push(mut text, "return n }\n")
-        let cold = compile_revision(text, empty_link_revision())
-        last = compile_revision(text, take last)
+        let cold = compile_revision(text, tasks, empty_link_revision())
+        let (len, cap) = last.body
+        last = compile_revision(text, tasks, take last)
         assert(last.image == cold.image && last.table == cold.table)
+        if add == 12 {
+            assert(last.body == (len, cap))
+        }
+        let (next, limit) = last.body
+        string.push(mut sizes, " \(next)/\(limit)")
+        grew = grew || next > len && limit == cap
+        spill = spill || cap > 0 && next > cap
         if list.is_empty(original) {
             original = clone(last.image)
         }
     }
     assert(last.image == original)
+    if !grew || !spill {
+        fail(sizes)
+    }
 }
 
 @test
 fn saved_link_laws() -> Result[(), ()] {
-    saved_stop_edits()
+    saved_stop_edits(false)
+    saved_stop_edits(true)
+    saved_link_release_splits_and_refolds_generic_bodies()?
     for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
         saved_member_edits(target)
         if member.is_arm64(target) {
