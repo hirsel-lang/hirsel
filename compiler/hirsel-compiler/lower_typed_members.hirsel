@@ -1139,12 +1139,12 @@ fn typed_primitive(
             } else {
                 Some([values[0], values[2], values[1]])
             }
-        } else if kind == check.HANDLE_TAKE && library_member(m, e, "task", "spawn") {
+        } else if kind == check.HANDLE_TAKE && spawn_member(m, e) {
             if !l.program.tasks {
                 refuse(m, e, ir.cat2(callee_text(m, e), "library call outside the native subset"))?
             } else {
                 let cb = m.args[check.high(source_args) - 1].value
-                typed_spawn(m, c, mut l, cb, values)?
+                typed_spawn(m, c, mut l, e, cb, t, values)?
             }
         } else if kind == check.HANDLE_TAKE && library_member(m, e, "task", "join") {
             let types.TaskOf(item) = c.tys[int.widen(first)] else {
@@ -1861,6 +1861,8 @@ pkg fn typed_handle(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
         ),
         "runtime" => check.listed(" root_limit remaining_steps return_idle_memory ", op),
         "task" => check.listed(" cancel check_cancel widen give_back ", op),
+        "posted" => check.listed(" new reader read publish read_if_newer ", op),
+        "latest" => check.listed(" new handle read publish ", op),
         "net" => check.listed(
             " narrow denials permits_connect split join local_addr peer_addr listener_addr ",
             op,
@@ -1872,9 +1874,9 @@ pkg fn typed_handle(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
             op,
         )
             || shared_mode(op) != None,
-        "clock" => op == "advance_to",
+        "clock" => op == "advance_to" || op == "advance_to_with_boot",
         "crc64nvme" => op == "update",
-        "cores" => op == "available",
+        "cores" => op == "available" || op == "split",
         "prof" => true,
         "compiler" => check.listed(" open_call open_library_input ", op),
         "places" => check.listed(
@@ -2037,6 +2039,12 @@ fn typed_service(
         let cell = clock_cell(mut l, values[0])
         return single_result(read_word(mut l, cell, 2))
     }
+    if unit == "latest" {
+        return typed_latest(m, c, mut l, e, first, ty, name, values)
+    }
+    if unit == "posted" && l.program.tasks {
+        return typed_posted(mut l, name, values)
+    }
     if unit == "conn" && !l.program.tasks && l.program.connections != NoConnections {
         return typed_plain_connection(m, c, mut l, e, first, ty, values)
     }
@@ -2092,6 +2100,13 @@ fn typed_service(
     let site = task_site(mut l)
     if unit == "cores" {
         let zero = constant(mut l, 0)
+        if name == "split" {
+            let out = tls_io(mut l, "cores_io", 249, 1, values[0], values[1], site)
+            let got = read_words(mut l, out, 0, 3)
+            let failed = compare(mut l, ir.Eq, types.U64, got[0], zero)
+            let value = select(mut l, failed, got[1], got[0])
+            return Ok(Some([failed, value, select(mut l, failed, got[2], zero)]))
+        }
         let out = tls_io(mut l, "cores_io", 249, 0, values[0], zero, site)
         return single_result(read_word(mut l, out, 0))
     }
@@ -2146,6 +2161,89 @@ fn typed_service(
         return Ok(Some(ir.empty_list()))
     }
     single_result(read_word(mut l, out, 0))
+}
+
+fn typed_latest(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    first: u32,
+    ty: u32,
+    name: String,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let root = values[0]
+    if name == "new" {
+        let price = constant(mut l, 32)
+        if l.program.tasks {
+            let clean = callback_address(mut l, TASK_CLEAN, first)
+            let site = task_site(mut l)
+            let got = runtime2(mut l, "task_latest_new", root, clean, 2, false)
+            let null = constant(mut l, 0)
+            let ok = compare(mut l, ir.Ne, types.U64, got[0], null)
+            provider_capacity(mut l, ok, site, price, got[1])
+            return single_result(got[0])
+        }
+        let ptr = one(runtime2(mut l, "map_alloc", price, price, 1, true))
+        let _ = runtime1(mut l, "arc_init", ptr, 0, false)
+        store_word(mut l, ptr, 1, root)
+        return single_result(ptr)
+    }
+    if name == "handle" {
+        if l.program.tasks {
+            return Ok(Some(runtime1(mut l, "task_latest_handle", root, 1, false)))
+        }
+        let _ = runtime1(mut l, "latest_handle", root, 0, false)
+        return single_result(root)
+    }
+    if name == "read" {
+        if l.program.tasks {
+            return Ok(Some(runtime1(mut l, "task_latest_read", root, 1, false)))
+        }
+        let node = read_word(mut l, root, 1)
+        share_node(c, mut l, ty, node)
+        return single_result(node)
+    }
+    if l.program.tasks {
+        let _ = runtime2(mut l, "task_latest_publish", root, values[1], 0, false)
+    } else {
+        let Call(args: args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing latest.publish operand")
+        }
+        let old = read_word(mut l, root, 1)
+        store_word(mut l, root, 1, values[1])
+        drop_value(m, c, mut l, type_at(c, check.arg(m, args, 1).value), [old])
+    }
+    Ok(Some(ir.empty_list()))
+}
+
+fn typed_posted(mut l: Lower, name: String, values: List[ir.ValueId]) -> Result[Values, String] {
+    let root = values[0]
+    if name == "new" {
+        let out = scratch_words(mut l, 3)
+        let _ = runtime2(mut l, "task_posted_new", out, root, 0, false)
+        let publisher = read_word(mut l, out, 0)
+        let reader = read_word(mut l, out, 1)
+        let available = read_word(mut l, out, 2)
+        let price = constant(mut l, option.unwrap(charge.posted()))
+        let site = task_site(mut l)
+        provider_capacity(mut l, publisher, site, price, available)
+        return pair_result(publisher, reader)
+    }
+    if name == "reader" {
+        return Ok(Some(runtime1(mut l, "task_posted_reader", root, 1, false)))
+    }
+    if name == "read" {
+        return Ok(Some(runtime1(mut l, "task_posted_read", root, 2, false)))
+    }
+    if name == "publish" {
+        return Ok(Some(runtime2(mut l, "task_posted_publish", root, values[1], 1, false)))
+    }
+    let got = runtime2(mut l, "task_posted_read_if_newer", root, values[1], 2, false)
+    let zero = constant(mut l, 0)
+    let newer = compare(mut l, ir.Ne, types.U64, got[0], zero)
+    Ok(Some([newer, got[0], got[1]]))
 }
 
 fn typed_net_policy(
@@ -2718,39 +2816,169 @@ fn typed_stream(
     Ok(Some(get_at(m, c, mut l, values[0], values[1], payload, words(m, c, t))))
 }
 
+pkg fn spawn_member(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    let Some((q, op)) = check.handle_call_target(m, e.index) else {
+        return false
+    }
+    check.spelled(m, q, "task")
+        && check.listed(
+            " spawn try_spawn spawn_unit spawn_unit_on try_spawn_unit try_spawn_unit_on ",
+            check.token_text(m, op),
+        )
+}
+
 fn typed_spawn(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
+    e: source.syntax.ExprId,
     cb: source.syntax.ExprId,
+    ty: u32,
     values: List[ir.ValueId],
 ) -> Result[Values, String] {
+    let Some((_, op)) = check.handle_call_target(m, e.index) else {
+        return Error("missing spawn operation")
+    }
+    let name = check.token_text(m, op)
+    let dedicated = name == "spawn_unit_on" || name == "try_spawn_unit_on"
+    let unit = dedicated || name == "spawn_unit" || name == "try_spawn_unit"
+    let attempt = check.listed(" try_spawn try_spawn_unit try_spawn_unit_on ", name)
     let target: u64 = int.widen(c.target[int.widen(cb.index)])
-    let input = check.task_payload(c.tys, type_at(c, cb))
-    let result = signature_of(c, mut l.program, target).result
-    let size = list.len(values) - 1
-    let data = spilled(mut l, slice(values, 1, size))
-    let entry = scratch_words(mut l, 8)
-    let _ = task_layout(m, c, mut l, entry, 0, input, size, 0)?
-    let cost = task_layout(m, c, mut l, entry, 4, result, words(m, c, result), TASK_CLEAN)?
-    let body = task_adapter(mut l, target, false)
+    let input_ty = check.task_payload(c.tys, type_at(c, cb))
+    let result_ty = signature_of(c, mut l.program, target).result
+    let grant = values[0]
+    let cores = if dedicated {
+        Some(values[1])
+    } else {
+        None
+    }
+    let start_input: u64 = if dedicated {
+        3
+    } else {
+        2
+    }
+    let budget = values[start_input - 1]
+    let input = ir.slice_list(values, start_input, list.len(values))
+    let input_plan = if unit {
+        unit_plan(m, c, l.program.network_run, input_ty, true)?
+    } else {
+        ConnLayout(size: list.len(input) + 1, rows: ir.empty_list())
+    }
+    let result_plan = if unit {
+        unit_plan(m, c, l.program.network_run, result_ty, false)?
+    } else {
+        ConnLayout(size: words(m, c, result_ty), rows: ir.empty_list())
+    }
+    let data = scratch_words(mut l, input_plan.size)
+    let mut payload: List[ir.ValueId] = [budget]
+    ir.extend(mut payload, input)
+    store_words(mut l, data, 0, payload)
+    let headers = input_plan.size > list.len(payload)
+    if headers {
+        connection_headers(
+            mut l,
+            input_plan.rows,
+            0,
+            list.len(input_plan.rows),
+            data,
+            payload,
+            PackItem,
+        )
+    }
+    let entry = scratch_words(
+        mut l,
+        if unit {
+            20u64
+        } else {
+            8u64
+        },
+    )
+    let start = if unit {
+        2u64
+    } else {
+        0u64
+    }
+    let _ = task_layout(m, c, mut l, entry, start, input_ty, input_plan.size, 0)?
+    let clean = if unit {
+        UNIT_CLEAN
+    } else {
+        TASK_CLEAN
+    }
+    let size = task_layout(m, c, mut l, entry, start + 4, result_ty, result_plan.size, clean)?
+    let body = task_adapter(mut l, target, unit)
     let site = task_site(mut l)
     task_tick(mut l)
-    let budget = values[1]
-    let got = runtime(mut l, "task_spawn", [values[0], budget, data, body, entry, site], 2, true)
-    let admitted = block(mut l, 0)
-    let refused = block(mut l, 0)
-    branch(mut l, got[0], admitted, refused)
-    l.cur = Some(refused)
-    let fixed = constant(mut l, 288 + cost)
-    let total = wrap(mut l, ir.Add, budget, fixed)
-    let overflow = compare(mut l, ir.Lt, types.U64, total, budget)
-    let max = constant(mut l, 18446744073709551615)
-    let requested = select(mut l, overflow, max, total)
-    let _ = runtime3(mut l, "task_raise_capacity", site, requested, got[1], 0, true)
-    close(mut l, ir.Unreachable)
-    l.cur = Some(admitted)
-    Ok(Some([got[0]]))
+    let got: List[ir.ValueId] = if unit {
+        // TaskEntry is already the C bridge. No separate adapter is needed.
+        let zero = constant(mut l, 0)
+        store_words(mut l, entry, 0, [body, zero])
+        unit_cross(mut l, entry, 10, input_plan)
+        unit_cross(mut l, entry, 15, result_plan)
+        let out = if let Some(pool) = cores {
+            let request = scratch_words(mut l, 4)
+            store_words(mut l, request, 0, [grant, budget, data, entry])
+            tls_io(mut l, "cores_io", 249, 3, pool, request, site)
+        } else {
+            let ptr = scratch_words(mut l, 4)
+            let _ = runtime(
+                mut l,
+                "task_spawn_unit",
+                [ptr, grant, budget, data, entry, site],
+                0,
+                true,
+            )
+            ptr
+        }
+        let reply = read_words(mut l, out, 0, 3)
+        [reply[0], reply[2], reply[1]]
+    } else {
+        runtime(mut l, "task_spawn", [grant, budget, data, body, entry, site], 2, true)
+    }
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = join_block(mut l, words(m, c, ty))
+    branch(mut l, got[0], ok, no)
+    l.cur = Some(ok)
+    // Only success has moved the backing storage. Refusal returns the original headers.
+    if headers {
+        connection_headers(
+            mut l,
+            input_plan.rows,
+            0,
+            list.len(input_plan.rows),
+            data,
+            payload,
+            ReleaseHeaders,
+        )
+    }
+    let out = if attempt {
+        variant_value(m, c, mut l, ty, 0, [got[0]])
+    } else {
+        [got[0]]
+    }
+    jump(mut l, done, out)
+    l.cur = Some(no)
+    let requested = if unit {
+        got[2]
+    } else {
+        let fixed = constant(mut l, 288 + size)
+        let total = wrap(mut l, ir.Add, budget, fixed)
+        let overflow = compare(mut l, ir.Lt, types.U64, total, budget)
+        let max = constant(mut l, 18446744073709551615)
+        select(mut l, overflow, max, total)
+    }
+    if attempt {
+        let mut back: List[ir.ValueId] = [requested, got[1]]
+        ir.extend(mut back, input)
+        let refused = variant_value(m, c, mut l, ty, 1, back)
+        jump(mut l, done, refused)
+    } else {
+        // A failed spawn still owns its inputs on the typed unwind edge.
+        let _ = runtime3(mut l, "task_raise_capacity", site, requested, got[1], 0, true)
+        close(mut l, ir.Unreachable)
+    }
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
 }
 
 fn typed_build_stream(
