@@ -340,3 +340,154 @@ pub fn encode_typed_program(p: source.closed_ops.TypedProgram) -> Bytes {
     }
     section_bytes(row)
 }
+
+fn scalar_call(kind: u8, target: u32) -> bool {
+    if kind == check.WRAPPING {
+        return target == int.widen(source.syntax.ADD)
+            || target == int.widen(source.syntax.SUB)
+            || target == int.widen(source.syntax.MUL)
+    }
+    scalar_intrinsic(kind)
+        || kind == check.SATURATING
+        || kind == check.SAME_WORDS
+        || kind == check.TRUNCATE
+        || kind == check.NARROW
+        || kind == check.LEADING_ZEROS
+        || kind == check.TRAILING_ZEROS
+        || kind == check.COUNT_ONES
+        || kind == check.REVERSE
+}
+
+pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
+    let sig = view c.signatures[index]
+    if result.is_err(pack_export.scalar(sig.result)) {
+        return false
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] != source.syntax.PLAIN || result.is_err(pack_export.scalar(sig.params[k])) {
+            return false
+        }
+    }
+    let mut pending: List[source.syntax.ExprId] = [m.functions[index].body]
+    while let Some(x) = list.pop(mut pending) {
+        let i: u64 = int.widen(x.index)
+        let t = c.types[i]
+        if (t != types.UNIT && result.is_err(pack_export.scalar(t)))
+            || map.len(c.coverage) != 0 && map.contains(c.coverage, x.index) {
+            return false
+        }
+        if c.kind[i] == check.LOCAL || c.constant[i] && c.kind[i] != check.NARROW {
+            continue
+        }
+        match source.syntax.expr(m, x) {
+            Unit(..) => {}
+            Block(
+                stmts: stmts,
+                tail: tail,
+                label: label,
+                ..,
+            ) if label == source.syntax.NO_TOKEN => {
+                if let Some(v) = tail {
+                    list.push(mut pending, v)
+                }
+                for k in check.low(stmts) .. check.high(stmts) {
+                    match m.stmts[k] {
+                        Let(value: v, ..) | Eval(v) => list.push(mut pending, v),
+                        Assign(target: a, value: v, ..) => {
+                            if c.kind[int.widen(a.index)] != check.LOCAL {
+                                return false
+                            }
+                            list.push(mut pending, a)
+                            list.push(mut pending, v)
+                        },
+                    }
+                }
+            },
+            Ascribe(value: v, ..) | Unary(operand: v, ..) => list.push(mut pending, v),
+            Binary(left: a, right: b, ..) => {
+                list.push(mut pending, a)
+                list.push(mut pending, b)
+            },
+            If(condition: a, yes: b, no: other, ..) => {
+                list.push(mut pending, a)
+                list.push(mut pending, b)
+                if let Some(v) = other {
+                    list.push(mut pending, v)
+                }
+            },
+            While(condition: a, body: b, limit: None, ..) => {
+                list.push(mut pending, a)
+                list.push(mut pending, b)
+            },
+            For(pattern: p, iter: r, body: b, ..) => {
+                let Interval(low: lo, high: hi, ..) = source.syntax.expr(m, r) else {
+                    return false
+                }
+                let at: u64 = int.widen(p.index)
+                if c.pat_kind[at] != patterns.P_WILD
+                    && (
+                        c.pat_kind[at] != patterns.P_BIND
+                            || c.local_binding[int.widen(c.pat_target[at])] != check.Immutable
+                    ) {
+                    return false
+                }
+                list.push(mut pending, lo)
+                list.push(mut pending, hi)
+                list.push(mut pending, b)
+            },
+            Match(subject: v, arms: arms, ..) => {
+                let subject = c.types[int.widen(v.index)]
+                if !types.is_integer(subject) && subject != types.BOOL && subject != types.CHAR {
+                    return false
+                }
+                list.push(mut pending, v)
+                for k in check.low(arms) .. check.high(arms) {
+                    let arm = m.arms[k]
+                    let p = c.pat_kind[int.widen(arm.pattern.index)]
+                    if p != patterns.P_VALUE && p != patterns.P_WILD && p != patterns.P_RANGE {
+                        return false
+                    }
+                    if let Some(g) = arm.guard {
+                        list.push(mut pending, g)
+                    }
+                    list.push(mut pending, arm.body)
+                }
+            },
+            Call(args: args, ..) if scalar_call(c.kind[i], c.target[i]) => {
+                for k in check.low(args) .. check.high(args) {
+                    list.push(mut pending, m.args[k].value)
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+pkg fn typed_scalar_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    index: u64,
+    take steps: check.BodySteps,
+) -> Result[source.closed_ops.TypedBody, String] {
+    let mut graph = pack_export.empty_graph()
+    let id: u32 = ir.narrow(index)
+    list.push(mut graph.members, id)
+    let mut ids = body_indices(m, graph, EvalRun, ir.empty_list())
+    list.push(mut ids.units, m.functions[index].unit)
+    list.push(mut ids.steps, take steps)
+    let w = lower_body(
+        m,
+        c,
+        ids,
+        m.functions[index].body,
+        c.local_base[index],
+        c.signatures[index],
+        0,
+        None,
+        false,
+        true,
+    )
+        ?=> |issue| normal_issue(m, c, issue)
+    Ok(writer_typed_body(take w, id, true) ?=> |issue| normal_issue(m, c, issue))
+}

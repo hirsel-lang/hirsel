@@ -1,0 +1,324 @@
+fn typed_word(f: source.closed_ops.TypedBody, id: u32) -> u32 {
+    let source.closed_ops.ScalarVal(s) = f.values[int.widen(id)] else {
+        fail("non-scalar in scalar body")
+    }
+    match s {
+        0 => types.BOOL,
+        1 => types.CHAR,
+        2 => types.I8,
+        3 => types.I16,
+        4 => types.I32,
+        5 => types.I64,
+        6 => types.U8,
+        7 => types.U16,
+        8 => types.U32,
+        9 => types.U64,
+        10 => types.F32,
+        11 => types.F64,
+        _ => fail("unknown scalar type"),
+    }
+}
+
+fn typed_operator(code: u8) -> u8 {
+    match code {
+        0 => source.syntax.ADD,
+        1 => source.syntax.SUB,
+        2 => source.syntax.MUL,
+        3 => source.syntax.DIV,
+        4 => source.syntax.REM,
+        5 => source.syntax.SHL,
+        6 => source.syntax.SHR,
+        7 => source.syntax.BIT_AND,
+        8 => source.syntax.BIT_OR,
+        9 => source.syntax.BIT_XOR,
+        _ => fail("unknown scalar binary operation"),
+    }
+}
+
+fn typed_inst(
+    mut l: Lower,
+    f: source.closed_ops.TypedBody,
+    inst: source.closed_ops.Inst,
+    mut vs: List[ir.ValueId],
+    slots: List[u32],
+) -> Result[(), String] {
+    match inst {
+        Const(dst, bits) => {
+            let t = typed_word(f, dst)
+            let word = if types.is_integer(t) {
+                rw_extend(bits, int_type(t))
+            } else {
+                bits
+            }
+            vs[int.widen(dst)] = constant(mut l, word)
+        },
+        Unary(dst, kind, a, None) => {
+            let t = typed_word(f, dst)
+            let x = vs[int.widen(a)]
+            vs[int.widen(dst)] = match kind {
+                0 => negate(mut l, t, x),
+                1 => {
+                    let zero = constant(mut l, 0)
+                    compare(mut l, ir.Eq, types.BOOL, x, zero)
+                },
+                2 => {
+                    let mask = constant(mut l, check.invert_mask(t))
+                    binary_op(mut l, ir.BitXor, t, x, mask)
+                },
+                _ => return Error("unsupported scalar unary operation"),
+            }
+        },
+        Binary(dst, kind, a, b, None) => {
+            let x = vs[int.widen(a)]
+            let y = vs[int.widen(b)]
+            vs[int.widen(dst)] = arithmetic(mut l, typed_operator(kind), typed_word(f, dst), x, y)
+        },
+        Compare(dst, kind, a, b) => {
+            let t = typed_word(f, a)
+            let x = vs[int.widen(a)]
+            let y = vs[int.widen(b)]
+            let op = source.syntax.EQ + kind
+            vs[int.widen(dst)] = if types.is_float(t) && kind <= 1 {
+                let same = scalar_float(mut l, t, "eq", [x, y])
+                equality(mut l, op, same)
+            } else {
+                relation(mut l, op, t, x, y)
+            }
+        },
+        Convert(dst, flag, a, mode) => {
+            let t = typed_word(f, dst)
+            let x = vs[int.widen(a)]
+            let result = match (mode, flag) {
+                (0, None) => x,
+                (1, None) => truncate(mut l, x, t),
+                (2, Some(ok)) => {
+                    let pair = try_narrow(mut l, x, typed_word(f, a), t)
+                    vs[int.widen(ok)] = pair[0]
+                    pair[1]
+                },
+                _ => return Error("unsupported scalar conversion"),
+            }
+            vs[int.widen(dst)] = result
+        },
+        IntOp(dst, None, kind, mode, a, b) => {
+            let x = vs[int.widen(a)]
+            let y = vs[int.widen(b)]
+            let op = typed_operator(kind)
+            let t = typed_word(f, dst)
+            vs[int.widen(dst)] = match mode {
+                0 => {
+                    let wide = wrap(mut l, arith(op), x, y)
+                    truncate(mut l, wide, t)
+                },
+                1 => saturating(mut l, op, t, x, y),
+                _ => return Error("unsupported scalar integer operation"),
+            }
+        },
+        ScalarUnary(dst, kind, a) => {
+            let x = vs[int.widen(a)]
+            let t = typed_word(f, a)
+            vs[int.widen(dst)] = match kind {
+                7 => leading_zeros(mut l, x, t),
+                8 => trailing_zeros(mut l, x, t),
+                9 => count_ones(mut l, x, t),
+                10 => reverse_groups(mut l, t, x, 8),
+                11 => reverse_groups(mut l, t, x, 1),
+                _ => return Error("unsupported scalar bit operation"),
+            }
+        },
+        SlotLive(_) | SlotDead(_) | Locate(_, None) => {}
+        Load(dst, at, 0) => {
+            let a = slot_address(mut l, slots[int.widen(at)])
+            vs[int.widen(dst)] = load(mut l, a)
+        },
+        Store(at, x) => {
+            let a = slot_address(mut l, slots[int.widen(at)])
+            emit(mut l, ir.Store(address: a, value: vs[int.widen(x)]))
+        },
+        Step(None) => task_tick(mut l),
+        _ => return Error("unsupported instruction in scalar body"),
+    }
+    Ok(())
+}
+
+fn typed_edge(
+    mut l: Lower,
+    e: source.closed_ops.Edge,
+    vs: List[ir.ValueId],
+    blocks: List[u32],
+    mut pending: List[u32],
+) -> ir.EdgeId {
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for a in e.args {
+        ir.push(mut args, vs[int.widen(a)])
+    }
+    ir.push(mut pending, e.target)
+    edge(mut l, blocks[int.widen(e.target)], args)
+}
+
+fn project_scalar(
+    mut l: Lower,
+    f: source.closed_ops.TypedBody,
+    inputs: List[ir.ValueId],
+) -> Result[ir.ValueId, String] {
+    let Some(entry) = l.cur else {
+        return Error("missing native scalar entry")
+    }
+    let mut vs: List[ir.ValueId] = ir.empty_list()
+    ir.fill(mut vs, list.len(f.values), ir.ValueId(id: check.NONE))
+    let mut blocks: List[u32] = [entry]
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(f.blocks), false)
+    for k in 0u64 .. list.len(f.blocks) {
+        let params = view f.blocks[k].params
+        if k == 0 {
+            if list.len(params) != list.len(inputs) {
+                return Error("wrong native scalar arity")
+            }
+            for j in 0u64 .. list.len(inputs) {
+                vs[int.widen(params[j])] = inputs[j]
+            }
+        } else {
+            let id = block(mut l, list.len(params))
+            ir.push(mut blocks, id)
+            let args = params_of(l, id)
+            for j in 0u64 .. list.len(params) {
+                vs[int.widen(params[j])] = args[j]
+            }
+        }
+    }
+    let mut homes: List[u32] = ir.empty_list()
+    for slot in f.slots {
+        let ValueSlot(ScalarVal(_)) = slot else {
+            return Error("non-scalar slot in scalar body")
+        }
+        ir.push(mut homes, slots_for(mut l, 1))
+    }
+    let mut slots: List[u32] = ir.empty_list()
+    for addr in f.addresses {
+        if addr.base_kind != 0 || !list.is_empty(addr.steps) {
+            return Error("non-local address in scalar body")
+        }
+        ir.push(mut slots, homes[int.widen(addr.base_id)])
+    }
+    let at = l.at
+    let site = l.site
+    let sited = at != 0 && !list.is_empty(f.inst_sites)
+    let named = sited && site == check.NONE
+    let mut pending: List[u32] = [0u32]
+    let mut exit: Option[(u32, ir.ValueId)] = None
+    while let Some(next) = ir.pop(mut pending) {
+        let k: u64 = int.widen(next)
+        if seen[k] {
+            continue
+        }
+        seen[k] = true
+        l.cur = Some(blocks[k])
+        let b = view f.blocks[k]
+        for j in 0u64 .. list.len(b.insts) {
+            if sited {
+                l.at = at
+                let inside = written_from(mut l, f.inst_sites[k][j])
+                l.site = if l.program.tasks && inside {
+                    l.at
+                } else {
+                    site
+                }
+            }
+            typed_inst(mut l, f, b.insts[j], mut vs, slots)?
+            if named && l.site != check.NONE {
+                l.site_offsets[int.widen(l.site) - 1] = l.at
+            }
+        }
+        match b.term {
+            Jump(e) => {
+                let target = typed_edge(mut l, e, vs, blocks, mut pending)
+                close(mut l, ir.Jump(target))
+            },
+            Branch(test, yes, no) => {
+                let a = typed_edge(mut l, yes, vs, blocks, mut pending)
+                let b = typed_edge(mut l, no, vs, blocks, mut pending)
+                close(mut l, ir.Branch(condition: vs[int.widen(test)], yes: a, no: b))
+            },
+            Switch(test, arms, other) => {
+                let start: u32 = ir.narrow(list.len(l.arms))
+                for arm in arms {
+                    let e = typed_edge(mut l, arm.edge, vs, blocks, mut pending)
+                    ir.push(mut l.arms, ir.Arm(key: arm.value, edge: e))
+                }
+                let fallback = typed_edge(mut l, other, vs, blocks, mut pending)
+                let range = ir.Range(start: start, len: ir.narrow(list.len(arms)))
+                close(
+                    mut l,
+                    ir.Switch(value: vs[int.widen(test)], arms: range, otherwise: fallback),
+                )
+            },
+            Unreachable => close(mut l, ir.Unreachable),
+            Return(xs) => {
+                if list.len(xs) != 1 || exit != None {
+                    return Error("expected one scalar return")
+                }
+                let Some(end) = l.cur else {
+                    return Error("missing scalar return block")
+                }
+                exit = Some((end, vs[int.widen(xs[0])]))
+            },
+            _ => return Error("unsupported terminator in scalar body"),
+        }
+    }
+    let Some((end, result)) = exit else {
+        return Error("missing scalar return")
+    }
+    l.cur = Some(end)
+    l.at = at
+    l.site = site
+    Ok(result)
+}
+
+fn typed_function(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    index: u64,
+    base: u64,
+) -> Result[ir.ValueId, String] {
+    let steps = if l.program.tasks {
+        declared_steps(m, mut l.program, index)
+    } else {
+        check.BodySteps(entry: false, caller: false, turns: true, probe: false)
+    }
+    let body = closed.typed_scalar_body(m, c, index, take steps)?
+    let mut inputs: List[ir.ValueId] = ir.empty_list()
+    for k in 0u64 .. list.len(body.blocks[0].params) {
+        let word = one(local_words(mut l, base + k, 0, 1))
+        ir.push(mut inputs, word)
+    }
+    let before = list.len(l.sites)
+    let site = l.site
+    if c.entry != None && !l.program.tasks {
+        l.site = check.NONE
+    }
+    let value = project_scalar(mut l, body, inputs)?
+    l.site = site
+    if !l.program.tasks {
+        for k in before .. list.len(l.sites) {
+            let offset = l.site_offsets[k]
+            if offset > 0 {
+                let pos = l.program.source_start + (offset - 1)
+                l.sites[k] = check.source_site(m, mut l.program.lines, pos)
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn typed_intrinsic(
+    mut l: Lower,
+    kind: u8,
+    ty: u32,
+    target: u32,
+    inputs: List[ir.ValueId],
+) -> Result[ir.ValueId, String] {
+    let body = closed.typed_intrinsic(kind, ty, target)?
+    project_scalar(mut l, body, inputs)
+}
