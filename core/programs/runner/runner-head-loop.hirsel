@@ -67,14 +67,18 @@ type HeadBatch {
 
 // Fill each consumed slot from the tail. Once the two meet, the prefix
 // already holds the rest in pop order, including across turn boundaries.
-fn next_head_item(mut batch: HeadBatch) -> HeadIn {
-    let last = option.unwrap(list.pop(mut batch.items))
-    if batch.next >= list.len(batch.items) {
+fn pop_head_fifo[T](mut items: List[T], mut next: u64) -> T {
+    let last = option.unwrap(list.pop(mut items))
+    if next >= list.len(items) {
         return take last
     }
-    let i = batch.next
-    batch.next += 1u64
-    list.set(mut batch.items, i, take last)
+    let i = next
+    next += 1u64
+    list.set(mut items, i, take last)
+}
+
+fn next_head_item(mut batch: HeadBatch) -> HeadIn {
+    pop_head_fifo(mut batch.items, mut batch.next)
 }
 
 fn head_in_batchable(item: HeadIn) -> bool noalloc {
@@ -146,6 +150,7 @@ type HeadLoop {
     mailbox_next_ns: u64,
     waiting: Deque[HeadBatch],
     buffered: List[HeadInput],
+    buffered_next: u64,
     bindings: TurnBindings,
     turn: HeadTurn,
     clocked: bool,
@@ -224,6 +229,7 @@ fn head_loop(serving: u64) -> HeadLoop {
         mailbox_next_ns: 0u64,
         waiting: deque.new(),
         buffered: list.with_capacity(8u64),
+        buffered_next: 0u64,
         bindings: TurnBindings(activation: None, slots: list.new()),
         turn: PreferInbox,
         clocked: false,
@@ -354,13 +360,15 @@ fn next_head_turn(
             Some(take next) => Some(take next),
             None => {
                 if list.is_empty(state.buffered) {
-                    let n = channel.try_receive_many(inbox, mut state.buffered)
-                    if n > 1u64 {
-                        list.reverse(mut state.buffered)
-                    }
+                    state.buffered_next = 0u64
+                    let _ = channel.try_receive_many(inbox, mut state.buffered)
                 }
-                turn = list.is_empty(state.buffered) && deque.len(state.waiting) != 0u64
-                list.pop(mut state.buffered)
+                if list.is_empty(state.buffered) {
+                    turn = deque.len(state.waiting) != 0u64
+                    None
+                } else {
+                    Some(pop_head_fifo(mut state.buffered, mut state.buffered_next))
+                }
             },
         }
     }
@@ -1858,20 +1866,6 @@ fn turn_first(turn: CrossTurn, i: u64) -> u64 noalloc {
     }
 }
 
-fn turn_key(turn: CrossTurn, i: u64) -> View[Bytes] in turn {
-    let run = cross_run_at(turn, i)
-    list.slice(turn.data, run.subject_end, run.key_end)
-}
-
-fn turn_argument(turn: CrossTurn, i: u64, index: u64) -> View[Bytes] in turn {
-    let start = if index == turn_first(turn, i) {
-        cross_run_at(turn, i).key_end
-    } else {
-        turn.calls[index - 1u64].arg_end
-    }
-    list.slice(turn.data, start, turn.calls[index].arg_end)
-}
-
 fn retain_turn_item(
     mut dest: TurnDestination,
     caller: Caller,
@@ -2161,15 +2155,23 @@ fn consume_turn_runs[G: send, H: shareable + inert + send](
             }
         }
         let caller = arc.share(turn.destinations[i].caller)
-        let key = turn_key(turn.payload, i)
+        let key = list.slice(turn.payload.data, run.subject_end, run.key_end)
+        let mut start = if turn.next == turn_first(turn.payload, i) {
+            run.key_end
+        } else {
+            turn.payload.calls[turn.next - 1u64].arg_end
+        }
+        let stop = order.min(run.end, until)
         let entry = writer_binding(hd.r, key, run.ordinal, mut state.bindings)
         let mut last_stream: Option[(StreamId, Bytes)] = None
         let mut run_owner = 0u64
         cached.queue = None
-        while turn.next < run.end && turn.next < until && !hd.cut {
+        while turn.next < stop && !hd.cut {
             let at = turn.next
-            let call = turn.payload.calls[at].call
-            let arg = turn_argument(turn.payload, i, at)
+            let span = view turn.payload.calls[at]
+            let call = view span.call
+            let arg = list.slice(turn.payload.data, start, span.arg_end)
+            start = span.arg_end
             if !store.turn_batch_active(hd.db) {
                 cached.now_ns = None
                 if at + 1u64 < until
@@ -2232,7 +2234,9 @@ fn consume_writer_turn[G: send, H: shareable + inert + send](
 ) -> Result[(), store.Error] waits {
     let mut turn = take incoming
     if turn.next == 0u64 {
-        accept_cross_queue_cursors_batch(mut hd, replace(mut turn.cursors, list.new()))?
+        if !list.is_empty(turn.cursors) {
+            accept_cross_queue_cursors_batch(mut hd, replace(mut turn.cursors, list.new()))?
+        }
         count_turn_demand(mut state, turn.payload, mailbox)
     }
     let count = list.len(turn.payload.calls) - turn.next

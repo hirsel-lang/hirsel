@@ -305,6 +305,20 @@ fn cross_session_noop_disconnect(
     Ok(())
 }
 
+fn turn_key(turn: CrossTurn, i: u64) -> View[Bytes] in turn {
+    let run = cross_run_at(turn, i)
+    list.slice(turn.data, run.subject_end, run.key_end)
+}
+
+fn turn_argument(turn: CrossTurn, i: u64, index: u64) -> View[Bytes] in turn {
+    let start = if index == turn_first(turn, i) {
+        cross_run_at(turn, i).key_end
+    } else {
+        turn.calls[index - 1u64].arg_end
+    }
+    list.slice(turn.data, start, turn.calls[index].arg_end)
+}
+
 fn turn_caller(turn: CrossTurn, i: u64) -> Caller {
     let run = cross_run_at(turn, i)
     let first = turn_first(turn, i)
@@ -326,7 +340,12 @@ fn cross_turn(
     for batch in batches {
         append_cross_run(mut turn, batch.row_id, batch.session, batch.items, capacity)
     }
-    encode_turn_control(mut turn, take cursors, take checks)
+    for row in cursors {
+        append_turn_cursors(mut turn, row.row_id, row.cursors)
+    }
+    for take row in checks {
+        append_turn_check(mut turn, take row)
+    }
     take turn
 }
 
@@ -1425,7 +1444,7 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock, random: Ran
 }
 
 @test
-fn cross_retry_keeps_history_and_departure_order() waits {
+fn cross_retry_keeps_history_and_departure_order(clock: Clock) waits {
     let (
         to,
         inbox,
@@ -1459,9 +1478,9 @@ fn cross_retry_keeps_history_and_departure_order() waits {
             stage_cross_posts(1u64, mut outbox, 7, None, [take item], 10)
         } else {
             stage_cross_posts((), mut outbox, 7, None, [take item], 10)
-            assert(!flush_cross_turn_batch((), mut outbox, 1))
+            assert(!flush_cross_turn_batch_clock((), mut outbox, clock))
         }
-        queue_cross_departure(mut outbox, Left(7), 2)
+        queue_cross_departure_clock(mut outbox, Left(7), clock)
         assert(
             outbox.staged_items == 0 && outbox.staged_bytes == 0 && list.is_empty(outbox.turn.data),
         )
@@ -2433,4 +2452,71 @@ fn private_worker_encodes_mixed_queue_outcomes(clock: Clock, random: Random) wai
         let row = view visible.ordered[i]
         assert(row.send_id == i && row.version == 91 && row.payload == expected[i])
     }
+}
+
+@test
+fn writer_resumes_at_the_next_argument_inside_one_run(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    result.unwrap(transact_unrecovered(mut rig.head.r, w3c_put, 65536u64, DEFAULT_STEPS))
+    let entry = list.len(rig.head.r.t.exported) - 1u64
+    let key = http_law_key(rig.head.r.t.exported[entry])
+    let caller = group_caller(rig)
+    let mut items: List[CrossHeadItem] = list.new()
+    for i in 0u64 .. 6u64 {
+        let mut item = release_call(
+            i,
+            caller.issuer,
+            clone(caller.subject),
+            clone(key),
+            w3c_arg(21u32 + int.narrow(i)),
+        )
+        item.call.ordinal = None
+        item.call.deadline = int.U64_MAX
+        list.push(mut items, take item)
+    }
+    let mut batch = empty_cross_turn()
+    append_cross_run(mut batch, 11u64, None, items, 0u64)
+    assert(cross_run_count(batch) == 1u64)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (
+        serve,
+        _answers,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes 4096u64))
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    assert(cross_turn_ingress(
+        (),
+        0,
+        take batch,
+        mut rows,
+        to,
+        ReplyRoutes(workers: [take serve]),
+        clock,
+    ))
+    let before = store.main_commit_version(rig.head.db)
+    let mut next = Some(result.unwrap(channel.try_receive(inbox)))
+    let mut state = head_loop(0u64)
+    let mut done = 0u64
+    for budget in [2u64, 1u64, 3u64] {
+        let Some(RunTurn(take turn)) = replace(mut next, None) else {
+            fail("missing partially consumed turn")
+        }
+        assert(turn.run == 0u64 && turn.next == done)
+        state.project_left = budget
+        result
+            .unwrap(consume_writer_turn(mut rig.head, mut state, take turn, None, false, mut next))
+        done += budget
+        assert(store.main_commit_version(rig.head.db) == before + done)
+        let reader = result.unwrap(store.reader(rig.head.db))
+        assert(
+            result.unwrap(store.get(reader, store.snapshot(rig.head.db), rig.head.h.data, 0u64))
+                == Some(20u32 + int.narrow(done)),
+        )
+    }
+    assert(option.is_none(next) && deque.len(state.waiting) == 0u64)
+    w3c_close(take rig)
 }

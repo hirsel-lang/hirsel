@@ -22,9 +22,7 @@ type ServeCrossOutbox {
     head_lost: bool,
     pub_lost: bool,
     pub_retry_at: Option[u64],
-    staged_cursors: List[CrossRowCursors],
     turn: CrossTurn,
-    staged_checks: List[CrossRowCheck],
     staged_items: u64,
     staged_bytes: u64,
     staged_limit: u64,
@@ -48,9 +46,7 @@ fn new_serve_cross_outbox(
         head_lost: false,
         pub_lost: false,
         pub_retry_at: None,
-        staged_cursors: list.new(),
         turn: empty_cross_turn(),
-        staged_checks: list.new(),
         staged_items: 0u64,
         staged_bytes: 0u64,
         staged_limit,
@@ -135,88 +131,55 @@ fn append_cross_run(
     }
 }
 
-fn encode_turn_control(
-    mut turn: CrossTurn,
-    take cursors: List[CrossRowCursors],
-    take checks: List[CrossRowCheck],
-) {
-    if !list.is_empty(cursors) {
-        let mut cursor_count = 0u64
-        let mut subject_bytes = 0u64
-        for row in cursors {
-            cursor_count += list.len(row.cursors)
-            for item in row.cursors {
-                subject_bytes += list.len(item.caller.subject)
-            }
-        }
-        list.reserve(mut turn.cursors, cursor_count)
-        list.reserve(mut turn.cursor_subjects, subject_bytes)
-        for take row in cursors {
-            let CrossRowCursors(row_id, cursors: take items) = take row
-            for item in items {
-                list.append(mut turn.cursor_subjects, item.caller.subject)
-                list.push(
-                    mut turn.cursors,
-                    CrossCursorSpan(
-                        row_id,
-                        queue_id: item.queue_id,
-                        settled: item.settled,
-                        issuer: item.caller.issuer,
-                        subject_end: list.len(turn.cursor_subjects),
-                    ),
-                )
-            }
-        }
-    }
-    if !list.is_empty(checks) {
-        let mut item_count = 0u64
-        for row in checks {
-            item_count += list.len(row.items)
-        }
-        list.reserve(mut turn.check_rows, list.len(checks))
-        list.reserve(mut turn.check_items, item_count)
-        for take row in checks {
-            let CrossRowCheck(row_id, check_id, reset, items: take items) = take row
-            for item in items {
-                list.push(mut turn.check_items, item)
-            }
-            list.push(
-                mut turn.check_rows,
-                CrossCheckRowSpan(row_id, check_id, reset, end: list.len(turn.check_items)),
-            )
-        }
+fn append_turn_cursors(mut turn: CrossTurn, row_id: u64, cursors: List[CrossQueueCursorItem]) {
+    list.reserve(mut turn.cursors, list.len(cursors))
+    for item in cursors {
+        list.append(mut turn.cursor_subjects, item.caller.subject)
+        list.push(
+            mut turn.cursors,
+            CrossCursorSpan(
+                row_id,
+                queue_id: item.queue_id,
+                settled: item.settled,
+                issuer: item.caller.issuer,
+                subject_end: list.len(turn.cursor_subjects),
+            ),
+        )
     }
 }
 
-fn try_send_to_head(mut outbox: ServeCrossOutbox, take msg: ServeToHead, now: u64) -> bool {
-    match conn.try_send(outbox.to_head, take msg) {
-        Ok(()) => true,
-        Error(Full(take back)) => {
-            outbox.held_to_head = Some(take back)
-            outbox.held_retry_at = Some(std.clock.deadline_after_ms(now, 2u64))
-            false
-        },
-        Error(_) => {
-            outbox.head_lost = true
-            outbox.held_retry_at = None
-            false
-        },
+fn append_turn_check(mut turn: CrossTurn, take row: CrossRowCheck) {
+    let CrossRowCheck(row_id, check_id, reset, items: take items) = take row
+    if list.is_empty(turn.check_items) {
+        turn.check_items = take items
+    } else {
+        list.append(mut turn.check_items, items)
     }
+    list.push(
+        mut turn.check_rows,
+        CrossCheckRowSpan(row_id, check_id, reset, end: list.len(turn.check_items)),
+    )
 }
 
-fn try_send_to_head_clock(
+type HeadRetryTime = RetryAt(u64) | RetryClock(Clock)
+
+fn try_send_to_head(
     mut outbox: ServeCrossOutbox,
     take msg: ServeToHead,
-    clock: Clock,
+    time: HeadRetryTime,
 ) -> bool {
     match conn.try_send(outbox.to_head, take msg) {
         Ok(()) => true,
         Error(Full(take back)) => {
+            let now = match time {
+                RetryAt(at) => at,
+                RetryClock(clock) => host.mono_ns(clock),
+            }
             outbox.held_to_head = Some(take back)
-            outbox.held_retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(clock), 2u64))
+            outbox.held_retry_at = Some(std.clock.deadline_after_ms(now, 2u64))
             false
         },
-        Error(_) => {
+        Error(Closed(_)) => {
             outbox.head_lost = true
             outbox.held_retry_at = None
             false
@@ -224,18 +187,18 @@ fn try_send_to_head_clock(
     }
 }
 
-fn drain_pending_departures(mut outbox: ServeCrossOutbox, now: u64) -> bool {
-    while let Some(take departure) = deque.pop_front(mut outbox.pending_departures) {
-        if !try_send_to_head(mut outbox, departure_message(take departure), now) {
+fn flush_head_backlog(mut outbox: ServeCrossOutbox, time: HeadRetryTime) -> bool {
+    if outbox.head_lost {
+        return false
+    }
+    if let Some(take held) = replace(mut outbox.held_to_head, None) {
+        if !try_send_to_head(mut outbox, take held, time) {
             return false
         }
+        outbox.held_retry_at = None
     }
-    true
-}
-
-fn drain_pending_departures_clock(mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
     while let Some(take departure) = deque.pop_front(mut outbox.pending_departures) {
-        if !try_send_to_head_clock(mut outbox, departure_message(take departure), clock) {
+        if !try_send_to_head(mut outbox, departure_message(take departure), time) {
             return false
         }
     }
@@ -243,80 +206,26 @@ fn drain_pending_departures_clock(mut outbox: ServeCrossOutbox, clock: Clock) ->
 }
 
 fn try_flush_held_to_head(mut outbox: ServeCrossOutbox, now: u64) -> bool {
-    if outbox.head_lost {
-        return false
-    }
-    if let Some(take held) = replace(mut outbox.held_to_head, None) {
-        if !try_send_to_head(mut outbox, take held, now) {
-            return false
-        }
-        outbox.held_retry_at = None
-    }
-    drain_pending_departures(mut outbox, now)
-}
-
-fn try_flush_held_to_head_clock(mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
-    if outbox.head_lost {
-        return false
-    }
-    if let Some(take held) = replace(mut outbox.held_to_head, None) {
-        if !try_send_to_head_clock(mut outbox, take held, clock) {
-            return false
-        }
-        outbox.held_retry_at = None
-    }
-    drain_pending_departures_clock(mut outbox, clock)
-}
-
-fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox, now: u64) -> bool {
-    if !try_flush_held_to_head(mut outbox, now) {
-        return false
-    }
-    if list.len(outbox.staged_cursors) == 0u64
-        && list.is_empty(outbox.turn.calls)
-        && list.len(outbox.staged_checks) == 0u64 {
-        return true
-    }
-    outbox.staged_items = 0u64
-    outbox.staged_bytes = 0u64
-    let mut turn = replace(mut outbox.turn, empty_cross_turn())
-    encode_turn_control(
-        mut turn,
-        replace(mut outbox.staged_cursors, list.new()),
-        replace(mut outbox.staged_checks, list.new()),
-    )
-    let msg = if bytes[M] == bytes[()] {
-        CrossTurnBatch(take turn)
-    } else {
-        let open = match view outbox.history {
-            Some(front) => front.open,
-            None => 0u64,
-        }
-        CrossHistoryTurn(open, take turn)
-    }
-    if !try_send_to_head(mut outbox, take msg, now) {
-        return false
-    }
-    drain_pending_departures(mut outbox, now)
+    flush_head_backlog(mut outbox, RetryAt(now))
 }
 
 fn flush_cross_turn_batch_clock[M](_mode: M, mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
-    if !try_flush_held_to_head_clock(mut outbox, clock) {
+    if outbox.head_lost {
         return false
     }
-    if list.len(outbox.staged_cursors) == 0u64
-        && list.is_empty(outbox.turn.calls)
-        && list.len(outbox.staged_checks) == 0u64 {
+    if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_departures) != 0u64 {
+        if !flush_head_backlog(mut outbox, RetryClock(clock)) {
+            return false
+        }
+    }
+    if list.is_empty(outbox.turn.calls)
+        && list.is_empty(outbox.turn.cursors)
+        && list.is_empty(outbox.turn.check_rows) {
         return true
     }
     outbox.staged_items = 0u64
     outbox.staged_bytes = 0u64
-    let mut turn = replace(mut outbox.turn, empty_cross_turn())
-    encode_turn_control(
-        mut turn,
-        replace(mut outbox.staged_cursors, list.new()),
-        replace(mut outbox.staged_checks, list.new()),
-    )
+    let turn = replace(mut outbox.turn, empty_cross_turn())
     let msg = if bytes[M] == bytes[()] {
         CrossTurnBatch(take turn)
     } else {
@@ -326,10 +235,7 @@ fn flush_cross_turn_batch_clock[M](_mode: M, mut outbox: ServeCrossOutbox, clock
         }
         CrossHistoryTurn(open, take turn)
     }
-    if !try_send_to_head_clock(mut outbox, take msg, clock) {
-        return false
-    }
-    drain_pending_departures_clock(mut outbox, clock)
+    try_send_to_head(mut outbox, take msg, RetryClock(clock))
 }
 
 fn sync_cross_retry_due(mut outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
@@ -385,7 +291,7 @@ fn collect_row_cross_outbox[C: send, M](
         return false
     }
     if option.is_some(outbox.held_to_head) {
-        let _ = try_flush_held_to_head_clock(mut outbox, clock)
+        let _ = flush_head_backlog(mut outbox, RetryClock(clock))
     }
     if outbox.head_lost {
         if !transport_closing(row.transport) {
@@ -415,7 +321,7 @@ fn collect_row_cross_outbox[C: send, M](
         let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
         let mut raw: Bytes = list.new()
         result.unwrap(std.codec.encode(codec, mut raw, box.unbox(take claim)))
-        let sent = try_send_to_head_clock(mut outbox, CrossClaimQueue(id, take raw), clock)
+        let sent = try_send_to_head(mut outbox, CrossClaimQueue(id, take raw), RetryClock(clock))
         cleared_gate = true
         if !sent {
             if outbox.head_lost {
@@ -480,7 +386,7 @@ fn collect_row_cross_outbox[C: send, M](
     }
     if cursor_count != 0u64 {
         let cursors = replace(mut row.work.state.requests.cross_queue_cursors, list.new())
-        list.push(mut outbox.staged_cursors, CrossRowCursors(row_id: id, cursors: take cursors))
+        append_turn_cursors(mut outbox.turn, id, cursors)
         cleared_gate = true
     }
     if post_count != 0u64 {
@@ -523,8 +429,8 @@ fn collect_row_cross_outbox[C: send, M](
     }
     if let Some(mut wire) = row.work.state.retained.ordered {
         if let Some((check_id, take items)) = take_ordered_check(mut wire) {
-            list.push(
-                mut outbox.staged_checks,
+            append_turn_check(
+                mut outbox.turn,
                 CrossRowCheck(row_id: id, check_id, reset: false, items: take items),
             )
         }
@@ -559,24 +465,6 @@ fn stage_cross_posts[M](
     append_cross_run(mut outbox.turn, id, session, posts, data)
 }
 
-fn queue_cross_departure(mut outbox: ServeCrossOutbox, take departure: CrossDeparture, now: u64) {
-    // A departure may flush a turn before the normal end-of-turn path. Keep
-    // flight-recording mode when history numbering is active.
-    if option.is_some(outbox.history) {
-        let _ = flush_cross_turn_batch(1u64, mut outbox, now)
-    } else {
-        let _ = flush_cross_turn_batch((), mut outbox, now)
-    }
-    if outbox.head_lost {
-        return
-    }
-    if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_departures) != 0u64 {
-        deque.push_back(mut outbox.pending_departures, take departure)
-    } else {
-        let _ = try_send_to_head(mut outbox, departure_message(take departure), now)
-    }
-}
-
 fn queue_cross_departure_clock(
     mut outbox: ServeCrossOutbox,
     take departure: CrossDeparture,
@@ -595,7 +483,7 @@ fn queue_cross_departure_clock(
     if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_departures) != 0u64 {
         deque.push_back(mut outbox.pending_departures, take departure)
     } else {
-        let _ = try_send_to_head_clock(mut outbox, departure_message(take departure), clock)
+        let _ = try_send_to_head(mut outbox, departure_message(take departure), RetryClock(clock))
     }
 }
 
