@@ -289,20 +289,28 @@ fn skip_rest_of_array(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
 /// Each call receives the decoded key, the input string, and the cursor positioned at
 /// the member value's first byte. Returning `Ok(Stop)` stops invoking `member` and
 /// validates and skips any remaining members through the closing `}`.
+/// Continue must consume the current value. Stop may leave it unread, in
+/// which case the visitor validates and skips that value too. Callback
+/// errors propagate immediately without reading the rest of the object.
 pub fn visit_object(
     s: String,
     mut c: Cursor,
     member: scoped fn(String, String, mut Cursor) -> Result[VisitControl, Error],
 ) -> Result[(), Error] {
+    begin_object_visit(s, mut c)?
+    let outcome = visit_object_items(s, mut c, member)
+    c.depth -= 1
+    outcome
+}
+
+fn begin_object_visit(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
     let (_, after_open) = expect_kind(s, c.at, JsonObject)?
     if c.depth == MAX_DEPTH {
         return Error(Depth)
     }
     c.at = after_open
     c.depth += 1
-    let outcome = visit_object_items(s, mut c, member)
-    c.depth -= 1
-    outcome
+    Ok(())
 }
 
 fn visit_object_items(
@@ -315,28 +323,18 @@ fn visit_object_items(
     }
     loop {
         let (start, end, width) = member_name(s, mut c.at)?
-        let next = next_byte(s, mut c.at)
-        let value_start_at = c.at
-        if next == 0 || next == b'}' || next == b',' {
-            return Error(Syntax(value_start_at))
-        }
+        let value_start_at = member_value_start(s, mut c)?
         let control = if end - start == width {
             member(string.slice(s, start, end), s, mut c)?
         } else {
             let key = decode_string(s, start)?
             member(key, s, mut c)?
         }
-        match control {
-            Continue => if c.at == value_start_at {
-                return Error(Syntax(value_start_at))
-            },
-            Stop => {
-                if c.at == value_start_at {
-                    let (_, after) = sized_value_at(s, value_start_at, c.depth)?
-                    c.at = after
-                }
-                return skip_rest_of_object(s, mut c)
-            },
+        if control == Stop {
+            return stop_object(s, mut c, value_start_at)
+        }
+        if c.at == value_start_at {
+            return Error(Syntax(value_start_at))
         }
         if after_item(s, mut c.at, b'}')? {
             return Ok(())
@@ -344,14 +342,16 @@ fn visit_object_items(
     }
 }
 
-fn skip_rest_of_object(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
+fn stop_object(s: String, mut c: Cursor, start: u64) -> Result[(), Error] noalloc {
+    if c.at == start {
+        skip_value(s, mut c)?
+    }
     loop {
         if after_item(s, mut c.at, b'}')? {
             return Ok(())
         }
         let _ = member_name(s, mut c.at)?
-        let (_, after) = sized_value_at(s, c.at, c.depth)?
-        c.at = after
+        skip_value(s, mut c)?
     }
 }
 
@@ -1790,4 +1790,182 @@ fn ascii(x: u8) -> char noalloc {
         Some(c) => c,
         None => fail("json: an ASCII byte is a scalar"),
     }
+}
+
+/// Like visit_object, but calls member only for names in keys. Each occurrence
+/// in the input is visited once, in wire order, even for escaped or repeated
+/// names. Unselected values and the tail after Stop are still validated.
+pub fn visit_selected(
+    s: String,
+    mut c: Cursor,
+    keys: List[String],
+    member: scoped fn(String, String, mut Cursor) -> Result[VisitControl, Error],
+) -> Result[(), Error] {
+    begin_object_visit(s, mut c)?
+    let outcome = visit_selected_items(s, mut c, keys, member)
+    c.depth -= 1
+    outcome
+}
+
+fn visit_selected_items(
+    s: String,
+    mut c: Cursor,
+    keys: List[String],
+    member: scoped fn(String, String, mut Cursor) -> Result[VisitControl, Error],
+) -> Result[(), Error] {
+    if ends(s, mut c.at, b'}') {
+        return Ok(())
+    }
+    loop {
+        let (start, end, width) = member_name(s, mut c.at)?
+        let selected = if end - start == width {
+            selected_plain(keys, string.as_bytes(s), start, width)
+        } else {
+            let key = decode_string(s, start)?
+            list.position(
+                keys,
+                scoped fn(name: String) -> bool {
+                    name == key
+                },
+            )
+        }
+        if let Some(index) = selected {
+            let at = member_value_start(s, mut c)?
+            let control = member(keys[index], s, mut c)?
+            if control == Stop {
+                return stop_object(s, mut c, at)
+            }
+            if c.at == at {
+                return Error(Syntax(at))
+            }
+        } else {
+            skip_value(s, mut c)?
+        }
+        if after_item(s, mut c.at, b'}')? {
+            return Ok(())
+        }
+    }
+}
+
+fn selected_plain(keys: List[String], raw: Bytes, start: u64, width: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(keys) {
+        let target = string.as_bytes(keys[i])
+        if list.len(target) == width && direct_word_eq(raw, start, target, width) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn member_value_start(s: String, mut c: Cursor) -> Result[u64, Error] noalloc {
+    let next = next_byte(s, mut c.at)
+    if next == 0 || next == b'}' || next == b',' {
+        return Error(Syntax(c.at))
+    }
+    Ok(c.at)
+}
+
+/// Offsets from the beginning of the retained input. No bytes are borrowed.
+pub opaque type FrameCursor: plain + send {
+    first: u64,
+    scanned: u64,
+    depth: u64,
+    quoted: bool,
+}
+
+pub type Frame: plain + key + send = FrameEmpty | FrameNeedMore | FrameValue(Span)
+
+/// Starts a stream of adjacent or whitespace-separated JSON values.
+pub fn frame_cursor() -> FrameCursor noalloc {
+    FrameCursor(first: 0, scanned: 0, depth: 0, quoted: false)
+}
+
+/// Finds one lexical boundary. On FrameNeedMore retain buf[start..], append
+/// more bytes and resume with its new start. FrameEmpty permits dropping all
+/// whitespace. FrameValue gives absolute offsets and resets the cursor.
+/// Decode the span before advancing. An unexpected separator gives an empty
+/// span, and EOF returns even an unfinished value for the decoder to reject.
+pub fn next_frame(buf: Bytes, start: u64, eof: bool, mut c: FrameCursor) -> Frame noalloc {
+    let n = list.len(buf)
+    let mut i = start + c.scanned
+    if c.scanned == 0 {
+        if i >= n {
+            return FrameEmpty
+        }
+        if json_space(buf[i]) {
+            let _ = next_byte_slow(buf, n, mut i)
+            if i == n {
+                return FrameEmpty
+            }
+        }
+        c.first = i - start
+        if buf[i] == b'{' || buf[i] == b'[' {
+            c.depth = 1
+            i += 1
+        } else if buf[i] == b'"' {
+            c.quoted = true
+            i += 1
+        }
+    }
+    let lo = start + c.first
+    if c.depth == 0 && !c.quoted {
+        while i < n && !frame_delimiter(buf[i]) {
+            i += 1
+        }
+        if i < n {
+            c = frame_cursor()
+            return FrameValue(Span(start: lo, end: i))
+        }
+    } else {
+        while i < n {
+            if c.quoted {
+                i = json_scan.next_quote_escape(buf, i, n)
+                if i == n {
+                    break
+                }
+                if buf[i] == b'\\' {
+                    // A final backslash carries the skip into the next chunk.
+                    i += 2
+                    continue
+                }
+                c.quoted = buf[i] != b'"'
+                i += 1
+            } else {
+                let b = buf[i]
+                i += 1
+                if b == b'"' {
+                    c.quoted = true
+                } else if b == b'{' || b == b'[' {
+                    c.depth += 1
+                } else if b == b'}' || b == b']' {
+                    c.depth -= 1
+                }
+            }
+            if c.depth == 0 && !c.quoted {
+                c = frame_cursor()
+                return FrameValue(Span(start: lo, end: i))
+            }
+        }
+    }
+    if eof {
+        c = frame_cursor()
+        return FrameValue(Span(start: lo, end: n))
+    }
+    c.scanned = i - start
+    FrameNeedMore
+}
+
+fn frame_delimiter(b: u8) -> bool noalloc {
+    json_space(b)
+        || b == b','
+        || b == b':'
+        || b == b'"'
+        || b == b'{'
+        || b == b'}'
+        || b == b'['
+        || b == b']'
+}
+
+fn json_space(b: u8) -> bool noalloc {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
