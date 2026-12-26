@@ -538,9 +538,10 @@ export is `fn(I) -> O` with no `waits`. An export that has the pinned signature 
 not such a function is refused at its declaration under the checker's rule. The worker adds a source member
 `hirsel_evaluate.hirsel` to the head package whose `run(input: Bytes) -> Bytes`
 calls `std.guest.adapt` with the export; a guest that submits that path is refused
-with a `PACK-3` diagnostic. The worker checks the guest without that member and compares the
-export with the pinned signature, then checks the two together, so a refusal never
-stands in the adapter and a guest cannot call it. It then admits the
+with a `PACK-3` diagnostic. The worker checks the two together. If that check refuses, or a
+source of the head package spells `hirsel_evaluate`, it checks the guest without that member
+and compares the export with the pinned signature, so a refusal never stands in the adapter and
+a guest cannot call it. It then admits the
 adapter's whole call graph, the export, its codecs and everything they reach, under the
 [closed call graph rule](hdata.md#hdata-validate-1-witnessed-document-validation)
 of validation hooks: an entry that reaches a closed-list function other than
