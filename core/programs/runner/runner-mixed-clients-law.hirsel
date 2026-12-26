@@ -1,0 +1,1095 @@
+const MX_WINDOW_CALLS: u64 = 4096u64
+
+const MX_WINDOW_BYTES: u64 = 786432u64
+
+const MX_POOL: u64 = 33554432u64
+
+const MX_WAIT_MS: u64 = 10000u64
+
+const MX_LANE: u64 = 1000u64
+
+const MX_BIG_REPLY: u64 = 7168u64
+
+const MX_OPS_AT: u64 = 1000000u64
+
+const MX_LANES_AT: u64 = 2000000u64
+
+pub type MxAsk: codec + send {
+    op: u64,
+    lane: u64,
+    reply: u64,
+    body: Bytes,
+}
+
+pub type MxSeen: codec + send {
+    op: u64,
+    serial: u64,
+    before: u64,
+    applied: u64,
+    sum: u64,
+    who: Bytes,
+    body: Bytes,
+}
+
+fn mx_body(op: u64, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    for i in 0u64 .. size {
+        list.push(mut out, int.truncate(op * 31u64 + i * 7u64 + i / 251u64))
+    }
+    take out
+}
+
+fn mx_sum(body: Bytes) -> u64 {
+    let mut sum = list.len(body)
+    for b in body {
+        sum = (sum * 257u64 + int.widen(b)) % 1000000007u64
+    }
+    sum
+}
+
+fn mx_cell(tx: store.Tx, h: W31Hd, key: u64) -> Result[u64, u32] {
+    match store.fetch(tx, h.t, key) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Ok(0u64),
+        Error(_) => Error(1u32),
+    }
+}
+
+fn mx_set(mut tx: store.Tx, h: W31Hd, key: u64, value: u64) -> Result[(), u32] {
+    match store.put(mut tx, h.t, key, value) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(2u32),
+    }
+}
+
+fn mx_step(
+    mut tx: store.Tx,
+    h: W31Hd,
+    author: runner.Caller,
+    take ask: MxAsk,
+) -> Result[MxSeen, u32] {
+    let serial = mx_cell(tx, h, 0u64)? + 1u64
+    let before = mx_cell(tx, h, MX_LANES_AT + ask.lane)?
+    let applied = mx_cell(tx, h, MX_OPS_AT + ask.op)? + 1u64
+    mx_set(mut tx, h, 0u64, serial)?
+    mx_set(mut tx, h, MX_LANES_AT + ask.lane, ask.op)?
+    mx_set(mut tx, h, MX_OPS_AT + ask.op, applied)?
+    Ok(MxSeen(
+        op: ask.op,
+        serial,
+        before,
+        applied,
+        sum: mx_sum(ask.body),
+        who: clone(author.subject),
+        body: mx_body(ask.op, ask.reply),
+    ))
+}
+
+fn mx_read(mut tx: store.Tx, h: W31Hd, _author: runner.Caller, take key: u64) -> Result[u64, u32] {
+    mx_cell(tx, h, key)
+}
+
+fn mx_place(mut r: runner.Registry[(), W31Hd]) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, code.describe(mx_step), 1048576u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(mx_read), 32768u64, runner.DEFAULT_STEPS)
+}
+
+fn mx_step_key() -> Bytes {
+    let f: StaticFn[
+        fn(mut store.Tx, W31Hd, runner.Caller, take MxAsk) -> Result[MxSeen, u32],
+    ] = code.describe(mx_step)
+    let arg_c: std.codec.Codec[MxAsk] = std.codec.of()
+    let rep_c: std.codec.Codec[Result[MxSeen, u32]] = std.codec.of()
+    result.unwrap(runner.transact_key(f, Recovered, arg_c, rep_c))
+}
+
+fn mx_read_key() -> Bytes {
+    let f: StaticFn[
+        fn(mut store.Tx, W31Hd, runner.Caller, take u64) -> Result[u64, u32],
+    ] = code.describe(mx_read)
+    let arg_c: std.codec.Codec[u64] = std.codec.of()
+    let rep_c: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+    result.unwrap(runner.transact_key(f, Recovered, arg_c, rep_c))
+}
+
+fn mx_keys() -> List[Bytes] {
+    [mx_step_key(), mx_read_key()]
+}
+
+type MxSpec: shareable + send {
+    op: u64,
+    lane: u64,
+    position: u64,
+    argument: u64,
+    reply: u64,
+    who: u8,
+}
+
+// What the clients asked for, in submission order, and the first exact reply to each.
+type MxJournal {
+    specs: List[MxSpec],
+    replies: Map[u64, Bytes],
+}
+
+fn mx_journal() -> MxJournal {
+    MxJournal(specs: list.new(), replies: map.new())
+}
+
+fn mx_op(lane: u64, position: u64) -> u64 noalloc {
+    lane * MX_LANE + position + 1u64
+}
+
+type MxSession {
+    conn: wire_client.Conn,
+    who: u8,
+    lane: u64,
+    stream: runner.StreamId,
+    binding: store.QueueBinding,
+    handle: u64,
+    epoch: u64,
+    next: u64,
+    due: u64,
+    told: u64,
+    open: Map[u64, u64],
+    want: runner.WindowWant,
+    reads: u64,
+    read: Option[Bytes],
+    ready: Option[runner.QueuePlacementStatus],
+    revoked: bool,
+    ended: bool,
+}
+
+fn mx_dial(
+    place: W31RunningPlace,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    who: u8,
+    lane: u64,
+) -> Result[MxSession, String] waits {
+    let conn = wire_client.connect_dial(
+        tasks,
+        client.worker_cost(SocketWorkers),
+        std.wsock.copy_dialer(place.dialer),
+        clock,
+        random,
+        mx_keys(),
+        Some(fixture.token([who])),
+        clone(place.socket),
+    )
+        ?=> |_| "lane \(lane) could not connect"
+    if conn.caller != store.Caller(issuer: 2u8, subject: [who]) {
+        return Error("lane \(lane) bound to another caller")
+    }
+    let tag: u8 = int.truncate(lane)
+    Ok(MxSession(
+        conn: take conn,
+        who,
+        lane,
+        stream: wire_client.mint_stream(random, host.wall_ms(clock)),
+        binding: store.queue_binding([tag; 16], [who; 16]),
+        handle: 0u64,
+        epoch: 0u64,
+        next: 0u64,
+        due: 0u64,
+        told: 0u64,
+        open: map.new(),
+        want: wire_client.IDLE_WINDOW,
+        reads: 0u64,
+        read: None,
+        ready: None,
+        revoked: false,
+        ended: false,
+    ))
+}
+
+fn mx_close(take s: MxSession) waits {
+    let MxSession(conn: take conn, ..) = take s
+    let _ = wire_client.close(take conn)
+}
+
+fn mx_unspent(s: MxSession) -> (u64, u64) {
+    let w = cell.get(s.conn.window)
+    (w.grant.calls - w.spent_calls, w.grant.byte_count - w.spent_bytes)
+}
+
+fn mx_report(mut s: MxSession, want: runner.WindowWant, keep: runner.WindowWant) waits {
+    s.want = want
+    let mut w = cell.get(s.conn.window)
+    if wire_client.window_news(w, want, keep) {
+        let news = wire_client.report_window(mut w, want, keep)
+        cell.set(s.conn.window, w)
+        wire_client.send_frame(s.conn, take news)
+    }
+}
+
+fn mx_credit(mut s: MxSession, epoch: u64, g: runner.CallCredit) -> Result[(), String] waits {
+    let mut w = cell.get(s.conn.window)
+    if epoch != w.epoch {
+        return Ok(())
+    }
+    if g.calls < w.grant.calls || g.byte_count < w.grant.byte_count {
+        return Error("lane \(s.lane) saw a cumulative grant shrink")
+    }
+    wire_client.grant(mut w, epoch, g)
+    cell.set(s.conn.window, w)
+    let head = runner.WindowWant(
+        calls: order.min(s.want.calls, 1u32),
+        byte_count: int.widen(s.want.head_bytes),
+        head_bytes: s.want.head_bytes,
+    )
+    let want = s.want
+    mx_report(mut s, want, head)
+    Ok(())
+}
+
+fn mx_reply(mut s: MxSession, mut j: MxJournal, r: runner.QueueReply) -> Result[(), String] {
+    if s.revoked {
+        return Error("lane \(s.lane) got position \(r.position) after its owner was revoked")
+    }
+    if r.handle != s.handle || r.epoch != s.epoch {
+        return Error("lane \(s.lane) got a reply for handle \(r.handle) epoch \(r.epoch)")
+    }
+    if r.position != s.due || r.position >= s.next {
+        return Error("lane \(s.lane) got position \(r.position) while \(s.due) was due")
+    }
+    if map.remove(mut s.open, r.send_id) != Some(r.position) {
+        return Error("lane \(s.lane) position \(r.position) answered send \(r.send_id)")
+    }
+    let Decided(Returned(raw)) = view r.result else {
+        return Error("lane \(s.lane) position \(r.position) was not returned")
+    }
+    s.due += 1u64
+    let op = mx_op(s.lane, r.position)
+    if let Some(first) = map.get(j.replies, op) {
+        if first != raw {
+            return Error("op \(op) was answered twice with different bytes")
+        }
+        return Ok(())
+    }
+    let _ = map.insert(mut j.replies, op, clone(raw))
+    Ok(())
+}
+
+// Reads one frame. False means nothing arrived in `ms`. A session nobody calls this on
+// leaves its bytes unread, so the Place sees a stalled peer.
+fn mx_hear(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    ms: u64,
+) -> Result[bool, String] waits {
+    if s.ended {
+        return Ok(false)
+    }
+    if !cell.get(s.conn.read_pending) {
+        // try_send-drop-ok: a full or closed gate already lets the reader run or end
+        let _ = channel.try_send(s.conn.credit, ())
+        cell.set(s.conn.read_pending, true)
+    }
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ms))
+    let frame = match channel.receive_until(s.conn.from, until) {
+        Ok(Got(take f, _)) => take f,
+        Ok(Woke(_)) => return Ok(true),
+        Ok(Gone) => {
+            s.ended = true
+            return Ok(true)
+        },
+        Error(_) => return Ok(false),
+    }
+    cell.set(s.conn.read_pending, false)
+    match take frame {
+        Credit(epoch, g) => mx_credit(mut s, epoch, g)?,
+        Batch(_, _, _, _, take done, _, take replies, credit, _) => {
+            if let Some(g) = credit {
+                let epoch = cell.get(s.conn.window).epoch
+                mx_credit(mut s, epoch, g)?
+            }
+            for r in replies {
+                mx_reply(mut s, mut j, r)?
+            }
+            for d in done {
+                let Returned(raw) = view d.outcome else {
+                    return Error("lane \(s.lane) read \(d.p) was not returned")
+                }
+                if d.stream != s.conn.stream || d.p + 1u64 != s.reads || option.is_some(s.read) {
+                    return Error("lane \(s.lane) got an answer to a read it does not await")
+                }
+                s.read = Some(clone(raw))
+            }
+        },
+        QueueReady(stream, epoch, take status) => {
+            if stream != s.stream || epoch != s.epoch || option.is_some(s.ready) {
+                return Error("lane \(s.lane) got another queue's claim")
+            }
+            s.ready = Some(take status)
+        },
+        Revoked(id) => {
+            if option.is_none(map.remove(mut s.open, id)) {
+                return Error("lane \(s.lane) had send \(id) revoked after it ended")
+            }
+            s.revoked = true
+        },
+        WindowRefused(
+            _,
+            size,
+            limit,
+        ) => return Error("lane \(s.lane) was refused \(size) B within its declared \(limit) B"),
+        _ => (),
+    }
+    Ok(true)
+}
+
+fn mx_must_hear(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    what: String,
+) -> Result[(), String] waits {
+    if !mx_hear(mut s, mut j, clock, MX_WAIT_MS)? {
+        return Error("lane \(s.lane) heard nothing while waiting for \(what)")
+    }
+    if s.ended {
+        let code = option.unwrap_or(wire_client.shut_code(s.conn), 0u16)
+        return Error("lane \(s.lane) closed with \(code) while waiting for \(what)")
+    }
+    Ok(())
+}
+
+fn mx_encoded(spec: MxSpec) -> Bytes {
+    let codec: std.codec.Codec[MxAsk] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let ask = MxAsk(
+        op: spec.op,
+        lane: spec.lane,
+        reply: spec.reply,
+        body: mx_body(spec.op, spec.argument),
+    )
+    result.unwrap(std.codec.encode(codec, mut out, ask))
+    take out
+}
+
+fn mx_spec(j: MxJournal, op: u64) -> Option[MxSpec] {
+    for spec in j.specs {
+        if spec.op == op {
+            return Some(spec)
+        }
+    }
+    None
+}
+
+fn mx_amount(argument: u64) -> u64 {
+    let probe = MxSpec(op: 0u64, lane: 0u64, position: 0u64, argument, reply: 0u64, who: 0u8)
+    runner.QUEUE_ITEM_HEADER_BYTES + list.len(mx_step_key()) + list.len(mx_encoded(probe))
+}
+
+fn mx_can_send(s: MxSession, amount: u64) -> bool {
+    wire_client.can_send(cell.get(s.conn.window), amount)
+}
+
+// Sends one position on credit the session already holds.
+fn mx_send_at(
+    mut s: MxSession,
+    mut j: MxJournal,
+    position: u64,
+    argument: u64,
+    reply: u64,
+) -> Result[(), String] waits {
+    let op = mx_op(s.lane, position)
+    let spec = match mx_spec(j, op) {
+        Some(old) => old,
+        None => {
+            let fresh = MxSpec(op, lane: s.lane, position, argument, reply, who: s.who)
+            list.push(mut j.specs, fresh)
+            fresh
+        },
+    }
+    let arg = mx_encoded(spec)
+    let amount = runner.QUEUE_ITEM_HEADER_BYTES + list.len(mx_step_key()) + list.len(arg)
+    if !mx_can_send(s, amount) {
+        return Error("lane \(s.lane) sent position \(position) without credit")
+    }
+    let mut w = cell.get(s.conn.window)
+    let _ = map.insert(mut s.open, w.spent_calls, position)
+    w.spent_calls += 1u64
+    w.spent_bytes += amount
+    cell.set(s.conn.window, w)
+    let size: u32 = int.narrow(list.len(arg))
+    let item = runner.QueueCallItem(
+        handle: s.handle,
+        epoch: s.epoch,
+        key: mx_step_key(),
+        position,
+        slot: wire_client.slot(mx_keys(), mx_step_key()),
+        deadline_ms: 60000u32,
+        arg: take arg,
+        trace: None,
+    )
+    let cursors: List[runner.SettledCursor] = if s.due == s.told {
+        list.new()
+    } else {
+        [runner.SettledCursor(handle: s.handle, epoch: s.epoch, through: s.due - 1u64)]
+    }
+    s.told = s.due
+    wire_client.send_frame(s.conn, Call([NumberedStart(size, take item)], take cursors))
+    s.next = order.max(s.next, position + 1u64)
+    Ok(())
+}
+
+fn mx_fund(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    calls: u64,
+    each: u64,
+) -> Result[(), String] waits {
+    let want = runner.WindowWant(
+        calls: int.narrow(calls),
+        byte_count: calls * each,
+        head_bytes: int.narrow(each),
+    )
+    mx_report(mut s, want, want)
+    loop {
+        let (have_calls, have_bytes) = mx_unspent(s)
+        if have_calls >= calls && have_bytes >= calls * each {
+            break
+        }
+        mx_must_hear(mut s, mut j, clock, "credit")?
+    }
+    mx_report(mut s, wire_client.IDLE_WINDOW, want)
+    Ok(())
+}
+
+// Funds and sends positions [from, to), reading only what credit needs.
+fn mx_burst(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    from: u64,
+    to: u64,
+    reply: u64,
+) -> Result[(), String] waits {
+    mx_fund(mut s, mut j, clock, to - from, mx_amount(64u64))?
+    for p in from .. to {
+        mx_send_at(mut s, mut j, p, p % 64u64, reply)?
+    }
+    Ok(())
+}
+
+fn mx_settle(mut s: MxSession, mut j: MxJournal, clock: Clock) -> Result[(), String] waits {
+    while s.due < s.next {
+        mx_must_hear(mut s, mut j, clock, "a reply")?
+    }
+    Ok(())
+}
+
+// Claims the lane's queue and returns the durable prefix the Place reports for it.
+fn mx_claim(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    place: W31RunningPlace,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+) -> Result[Option[u64], String] waits {
+    let Some(active) = view latest.read(place.status).activated else {
+        return Error("the place is not active")
+    }
+    let (hi, lo) = active.store_id
+    let mut pending: List[runner.QueuePendingSize] = list.new()
+    let first = match settled {
+        Some(p) => p + 1u64,
+        None => 0u64,
+    }
+    if let Some(last) = allocated {
+        for p in first .. last + 1u64 {
+            if let Some(spec) = mx_spec(j, mx_op(s.lane, p)) {
+                let size = list.len(mx_encoded(spec))
+                list.push(
+                    mut pending,
+                    runner.QueuePendingSize(
+                        slot: wire_client.slot(mx_keys(), mx_step_key()),
+                        argument_bytes: int.narrow(size),
+                        request_bytes: 69u64 + list.len(mx_step_key()) + size,
+                    ),
+                )
+            }
+        }
+    }
+    s.epoch = epoch
+    wire_client.send_frame(
+        s.conn,
+        QueueResume(runner.ResumeQueue(
+            history: store.StoreId(hi, lo),
+            branch: 0u32,
+            stream: s.stream,
+            binding: s.binding,
+            epoch,
+            settled,
+            allocated,
+            genesis: epoch == 1u64,
+            pending: take pending,
+        )),
+    )
+    while option.is_none(s.ready) {
+        mx_must_hear(mut s, mut j, clock, "a queue claim")?
+    }
+    let Some(Owned(handle, cursor, durable)) = replace(mut s.ready, None) else {
+        return Error("lane \(s.lane) epoch \(epoch) was refused its claim")
+    }
+    if cursor != settled {
+        return Error("lane \(s.lane) epoch \(epoch) resumed at another cursor")
+    }
+    s.handle = handle
+    s.due = first
+    s.told = first
+    s.next = first
+    Ok(durable)
+}
+
+// One recovered call on the session's ordinary stream, beside its numbered lane.
+fn mx_ask(mut s: MxSession, mut j: MxJournal, clock: Clock, key: u64) -> Result[u64, String] waits {
+    let arg = w3_1_u64_arg(key)
+    let amount = runner.CALL_ITEM_HEADER_BYTES + list.len(arg)
+    if !mx_can_send(s, amount) {
+        mx_fund(mut s, mut j, clock, 1u64, amount)?
+    }
+    let mut w = cell.get(s.conn.window)
+    w.spent_calls += 1u64
+    w.spent_bytes += amount
+    cell.set(s.conn.window, w)
+    let p = s.reads
+    s.reads += 1u64
+    let slot = wire_client.slot(mx_keys(), mx_read_key())
+    wire_client.send_frame(s.conn, runner.single_call(s.conn.stream, p, slot, 60000u32, take arg))
+    while option.is_none(s.read) {
+        mx_must_hear(mut s, mut j, clock, "a read")?
+    }
+    let raw = option.unwrap(replace(mut s.read, None))
+    let codec: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+    match std.codec.decode(codec, raw) {
+        Ok(Ok(v)) => Ok(v),
+        _ => Error("lane \(s.lane) could not read key \(key)"),
+    }
+}
+
+// SS3.1 "The place window W": a grant a client holds unspent is outstanding at the Place,
+// so what all clients hold at one instant never exceeds W.
+fn mx_held(sessions: List[MxSession]) -> Result[u64, String] {
+    let mut calls = 0u64
+    let mut held = 0u64
+    for s in sessions {
+        let (c, b) = mx_unspent(s)
+        calls += c
+        held += b
+    }
+    if calls > MX_WINDOW_CALLS || held > MX_WINDOW_BYTES {
+        return Error("clients hold \(calls) calls and \(held) B, more than the place window")
+    }
+    Ok(held)
+}
+
+// Everything granted came back: a lone client is granted the whole window and no more.
+fn mx_window_whole(
+    place: W31RunningPlace,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    who: u8,
+) -> Result[(), String] waits {
+    let mut j = mx_journal()
+    let mut s = mx_dial(place, tasks, clock, random, who, 99u64)?
+    let want = runner.WindowWant(calls: 64u32, byte_count: MX_WINDOW_BYTES, head_bytes: 1024u32)
+    mx_report(mut s, want, want)
+    loop {
+        let (_, held) = mx_unspent(s)
+        if held == MX_WINDOW_BYTES {
+            break
+        }
+        if held > MX_WINDOW_BYTES {
+            return Error("a lone client holds \(held) B")
+        }
+        if !mx_hear(mut s, mut j, clock, MX_WAIT_MS)? || s.ended {
+            return Error("departed clients kept credit: a lone client holds only \(held) B")
+        }
+    }
+    mx_close(take s)
+    Ok(())
+}
+
+// Replays the clients' whole history through a sequential model. Every reply names the serial
+// its call ran at, so a lost, repeated, reordered or misrouted call breaks the chain.
+fn mx_verify(j: MxJournal) -> Result[(), String] {
+    let codec: std.codec.Codec[Result[MxSeen, u32]] = std.codec.of()
+    let total = list.len(j.specs)
+    let mut ran: List[Option[(MxSpec, u64)]] = list.filled(total + 1u64, None)
+    for spec in j.specs {
+        let Some(raw) = map.get(j.replies, spec.op) else {
+            return Error("op \(spec.op) was never answered")
+        }
+        let Ok(Ok(take seen)) = std.codec.decode(codec, raw) else {
+            return Error("op \(spec.op) did not return its result")
+        }
+        if seen.op != spec.op || seen.who != [spec.who] {
+            return Error("op \(spec.op) got the reply of op \(seen.op)")
+        }
+        if seen.applied != 1u64 {
+            return Error("op \(spec.op) ran \(seen.applied) times")
+        }
+        if seen.sum != mx_sum(mx_body(spec.op, spec.argument))
+            || seen.body != mx_body(spec.op, spec.reply) {
+            return Error("op \(spec.op) lost argument or reply bytes")
+        }
+        if seen.serial == 0u64 || seen.serial > total {
+            return Error("op \(spec.op) ran at serial \(seen.serial) of \(total)")
+        }
+        if option.is_some(ran[seen.serial]) {
+            return Error("two calls ran at serial \(seen.serial)")
+        }
+        ran[seen.serial] = Some((spec, seen.before))
+    }
+    let mut last: Map[u64, u64] = map.new()
+    for serial in 1u64 .. total + 1u64 {
+        let Some((spec, before)) = ran[serial] else {
+            return Error("no call ran at serial \(serial)")
+        }
+        let model = option.unwrap_or(option.copied(map.get(last, spec.lane)), 0u64)
+        let expected = if spec.position == 0u64 {
+            0u64
+        } else {
+            spec.op - 1u64
+        }
+        if before != model || before != expected {
+            return Error("op \(spec.op) followed op \(before), not op \(expected)")
+        }
+        let _ = map.insert(mut last, spec.lane, spec.op)
+    }
+    Ok(())
+}
+
+fn mx_audit(mut s: MxSession, mut j: MxJournal, clock: Clock) -> Result[(), String] waits {
+    let total = mx_ask(mut s, mut j, clock, 0u64)?
+    if total != list.len(j.specs) {
+        return Error("the Store ran \(total) calls; the clients made \(list.len(j.specs))")
+    }
+    let specs = clone(j.specs)
+    for spec in specs {
+        if mx_ask(mut s, mut j, clock, MX_OPS_AT + spec.op)? != 1u64 {
+            return Error("the Store does not hold op \(spec.op) exactly once")
+        }
+    }
+    Ok(())
+}
+
+fn mx_await_applied(
+    mut watcher: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    op: u64,
+) -> Result[(), String] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), MX_WAIT_MS)
+    while mx_ask(mut watcher, mut j, clock, MX_OPS_AT + op)? == 0u64 {
+        if host.mono_ns(clock) > until {
+            return Error("op \(op) never ran behind its stalled reader")
+        }
+    }
+    Ok(())
+}
+
+fn mx_start(
+    dir: Option[Dir],
+    reopen: bool,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+) -> Result[W31RunningPlace, String] waits {
+    w3_1_start_registered(
+        mx_place,
+        dir,
+        reopen,
+        clock,
+        random,
+        tasks,
+        net,
+        sink,
+        6u64,
+        MX_POOL,
+        runner.Stop(lag_ms: 0u64, grace_ms: 60000u64),
+        None,
+        true,
+    )
+}
+
+fn mx_stop(take place: W31RunningPlace) -> Result[(), String] waits {
+    let _ = channel.send(place.stop, ())
+    match w3_1_join_place(take place) {
+        Ok(Ok(Stopped(_))) => Ok(()),
+        _ => Error("the place did not stop cleanly"),
+    }
+}
+
+const MX_FLOORS: u64 = 4u64 * 4096u64
+
+// SS3.1 divides the window among callers before connections, so with everyone asking for all
+// of it, caller 7's two reading lanes together settle at no more than caller 8's one lane.
+fn mx_equal_callers(
+    mut all: List[MxSession],
+    mut j: MxJournal,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let want = runner.WindowWant(calls: 1024u32, byte_count: MX_WINDOW_BYTES, head_bytes: 1024u32)
+    let keep = runner.WindowWant(calls: 1u32, byte_count: 1024u64, head_bytes: 1024u32)
+    for i in 1u64 .. 4u64 {
+        mx_report(mut all[i], want, keep)
+    }
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), MX_WAIT_MS)
+    loop {
+        let two = cell.get(all[1].conn.window).grant.share_bytes
+        let three = cell.get(all[2].conn.window).grant.share_bytes
+        let four = cell.get(all[3].conn.window).grant.share_bytes
+        if two + three <= four + MX_FLOORS && four >= MX_WINDOW_BYTES / 4u64 {
+            return Ok(())
+        }
+        if host.mono_ns(clock) > until {
+            return Error("one caller's lanes share \(two) + \(three) B; the other's lane \(four) B")
+        }
+        for i in 1u64 .. 4u64 {
+            let _ = mx_hear(mut all[i], mut j, clock, 5u64)?
+            let _ = mx_held(all)?
+        }
+    }
+}
+
+const MX_STALLED: u64 = 48u64
+
+const MX_QUOTA: u64 = 60u64
+
+const MX_LARGE_AT: u64 = 8u64
+
+const MX_STARVED: u64 = 2000u64
+
+// Lanes 1 to 3 share caller 7 and lane 4 is caller 8. Lane 1 never reads its replies, lane 3
+// sends one call near the frame limit, and every healthy lane asks for the whole window.
+@test
+fn mixed_clients_share_one_window_past_a_stalled_reader(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let place = mx_start(None, false, clock, random, tasks, net, trace_sink)?
+    let mut j = mx_journal()
+    let mut all: List[MxSession] = list.new()
+    for (who, lane) in [(7u8, 1u64), (7u8, 2u64), (7u8, 3u64), (8u8, 4u64)] {
+        let mut s = mx_dial(place, tasks, clock, random, who, lane)?
+        let _ = mx_claim(mut s, mut j, clock, place, 1u64, None, None)?
+        list.push(mut all, take s)
+    }
+    mx_burst(mut all[0], mut j, clock, 0u64, MX_STALLED, MX_BIG_REPLY)?
+    let stalled_at = all[0].due
+
+    let window = cell.get(all[2].conn.window)
+    let overhead = mx_amount(0u64)
+    let limit = order.min(
+        int.widen(window.item_max),
+        int.widen(window.frame_max) - runner.CALL_FRAME_HEADER_BYTES,
+    )
+    let cursor = 24u64
+    let large = limit - cursor - overhead
+    if large < 100000u64 {
+        return Error("the declared item budget left no large call")
+    }
+    let mut peak = 0u64
+    let mut while_waiting = 0u64
+    loop {
+        let mut quiet = true
+        for i in 1u64 .. 4u64 {
+            while all[i].next - all[i].due < 4u64 {
+                let p = all[i].next
+                let is_large = i == 2u64 && p == MX_LARGE_AT
+                if p >= MX_QUOTA && (i == 2u64 || all[2].due > MX_LARGE_AT) {
+                    break
+                }
+                let argument = if is_large {
+                    large
+                } else {
+                    p * 37u64 % 512u64
+                }
+                let amount = overhead + argument
+                let head: u32 = if is_large {
+                    int.narrow(amount)
+                } else {
+                    1024u32
+                }
+                let want = runner.WindowWant(
+                    calls: 1024u32,
+                    byte_count: MX_WINDOW_BYTES,
+                    head_bytes: head,
+                )
+                let keep = runner.WindowWant(
+                    calls: 1u32,
+                    byte_count: int.widen(head),
+                    head_bytes: head,
+                )
+                mx_report(mut all[i], want, keep)
+                if !mx_can_send(all[i], amount) {
+                    break
+                }
+                mx_send_at(mut all[i], mut j, p, argument, p * 53u64 % 700u64)?
+                if i != 2u64 && all[2].next == MX_LARGE_AT {
+                    while_waiting += 1u64
+                }
+            }
+            if all[i].due < all[i].next {
+                mx_must_hear(mut all[i], mut j, clock, "a healthy reply")?
+                quiet = false
+            } else if mx_hear(mut all[i], mut j, clock, 0u64)? {
+                quiet = false
+            }
+            peak = order.max(peak, mx_held(all)?)
+        }
+        if while_waiting > MX_STARVED {
+            return Error("\(while_waiting) small calls overtook the approved large call")
+        }
+        let mut done = true
+        for i in 1u64 .. 4u64 {
+            if all[i].due < MX_QUOTA {
+                done = false
+            }
+        }
+        if done {
+            break
+        }
+        if quiet {
+            for i in 1u64 .. 4u64 {
+                if all[i].due < MX_QUOTA {
+                    mx_must_hear(mut all[i], mut j, clock, "credit")?
+                }
+            }
+        }
+    }
+    if peak < MX_WINDOW_BYTES / 2u64 {
+        return Error("the clients never contended for the window: they held \(peak) B")
+    }
+    if all[0].due != stalled_at {
+        return Error("the stalled lane read a reply")
+    }
+    for i in 1u64 .. 4u64 {
+        mx_settle(mut all[i], mut j, clock)?
+    }
+    mx_equal_callers(mut all, mut j, clock)?
+    mx_await_applied(mut all[3], mut j, clock, mx_op(1u64, MX_STALLED - 1u64))?
+    mx_settle(mut all[0], mut j, clock)?
+    mx_verify(j)?
+    mx_audit(mut all[3], mut j, clock)?
+    while let Some(take s) = list.pop(mut all) {
+        mx_close(take s)
+    }
+    mx_window_whole(place, tasks, clock, random, 7u8)?
+    mx_stop(take place)
+}
+
+const MX_STAGED: u64 = 62u64
+
+// Replies past one frame, so some are still staged when the lane is claimed.
+const MX_RECORDED: u64 = 48u64
+
+// Fills the lane with replies nobody reads, then sends one call past a gap in its positions.
+fn mx_stage(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    last: u64,
+) -> Result[(), String] waits {
+    let from = s.next
+    mx_fund(mut s, mut j, clock, last - from + 1u64, mx_amount(64u64))?
+    for p in from .. last - 1u64 {
+        mx_send_at(mut s, mut j, p, p % 64u64, MX_BIG_REPLY)?
+    }
+    let gap = last - 1u64
+    list.push(
+        mut j.specs,
+        MxSpec(
+            op: mx_op(s.lane, gap),
+            lane: s.lane,
+            position: gap,
+            argument: 9u64,
+            reply: 9u64,
+            who: s.who,
+        ),
+    )
+    mx_send_at(mut s, mut j, last, 11u64, 11u64)
+}
+
+// What an owner leaves behind for the next one.
+type MxTenure {
+    who: u8,
+    lane: u64,
+    stream: runner.StreamId,
+    epoch: u64,
+    due: u64,
+}
+
+fn mx_tenure(s: MxSession) -> MxTenure {
+    MxTenure(who: s.who, lane: s.lane, stream: s.stream, epoch: s.epoch, due: s.due)
+}
+
+// Claims a lane for a new owner and checks what ran before any retry. The claim's durable
+// prefix is exactly what the Store holds, and it covers every reply the old owner read.
+fn mx_take_over(
+    place: W31RunningPlace,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    mut j: MxJournal,
+    old: MxTenure,
+    last: u64,
+) -> Result[(MxSession, u64), String] waits {
+    let mut s = mx_dial(place, tasks, clock, random, old.who, old.lane)?
+    let mut ran = 0u64
+    s.stream = old.stream
+    let settled = if old.due == 0u64 {
+        None
+    } else {
+        Some(old.due - 1u64)
+    }
+    let durable = mx_claim(mut s, mut j, clock, place, old.epoch + 1u64, settled, Some(last))?
+    for p in 0u64 .. last + 1u64 {
+        let recorded = p < old.due
+            || match durable {
+                Some(d) => p <= d,
+                None => false,
+            }
+        let expected = if recorded {
+            1u64
+        } else {
+            0u64
+        }
+        let applied = mx_ask(mut s, mut j, clock, MX_OPS_AT + mx_op(old.lane, p))?
+        if applied != expected {
+            return Error(
+                "lane \(old.lane) position \(p) ran \(applied) times; its claim records \(expected)",
+            )
+        }
+        ran += applied
+    }
+    Ok((take s, ran))
+}
+
+fn mx_retry(
+    mut s: MxSession,
+    mut j: MxJournal,
+    clock: Clock,
+    last: u64,
+) -> Result[(), String] waits {
+    let from = s.next
+    mx_fund(mut s, mut j, clock, last + 1u64 - from, mx_amount(64u64))?
+    for p in from .. last + 1u64 {
+        mx_send_at(mut s, mut j, p, 0u64, 0u64)?
+    }
+    mx_settle(mut s, mut j, clock)
+}
+
+fn mx_takeovers(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let place = mx_start(Some(dir), false, clock, random, tasks, net, sink)?
+    let mut j = mx_journal()
+    let mut all: List[MxSession] = list.new()
+    for (who, lane) in [(8u8, 2u64), (7u8, 1u64)] {
+        let mut s = mx_dial(place, tasks, clock, random, who, lane)?
+        let _ = mx_claim(mut s, mut j, clock, place, 1u64, None, None)?
+        mx_burst(mut s, mut j, clock, 0u64, 4u64, 20u64)?
+        mx_settle(mut s, mut j, clock)?
+        list.push(mut all, take s)
+    }
+
+    // The old owner keeps its socket and reads nothing until the new owner has every reply.
+    let first = 4u64 + MX_STAGED
+    mx_stage(mut all[1], mut j, clock, first)?
+    mx_await_applied(mut all[0], mut j, clock, mx_op(1u64, 3u64 + MX_RECORDED))?
+    let old = mx_tenure(all[1])
+    let (take heir, recorded) = mx_take_over(place, tasks, clock, random, mut j, old, first)?
+    list.push(mut all, take heir)
+    let _ = mx_held(all)?
+    mx_retry(mut all[2], mut j, clock, first)?
+    let _ = mx_held(all)?
+    while map.len(all[1].open) > 0u64 {
+        mx_must_hear(mut all[1], mut j, clock, "the end of a stale send")?
+    }
+    // The session stays good for other calls, and no staged reply follows the revocation.
+    let _ = mx_ask(mut all[1], mut j, clock, 0u64)?
+    if all[1].due >= recorded {
+        return Error("a stale owner read every reply staged when its lane was claimed")
+    }
+    mx_burst(mut all[0], mut j, clock, 4u64, 8u64, 30u64)?
+    mx_settle(mut all[0], mut j, clock)?
+
+    // This owner's socket closes with its replies staged.
+    let second = first + MX_STAGED
+    mx_stage(mut all[2], mut j, clock, second)?
+    mx_await_applied(mut all[0], mut j, clock, mx_op(1u64, first + MX_RECORDED))?
+    let left = option.unwrap(list.pop(mut all))
+    let old = mx_tenure(left)
+    mx_close(take left)
+    let (take heir, _) = mx_take_over(place, tasks, clock, random, mut j, old, second)?
+    list.push(mut all, take heir)
+    mx_retry(mut all[2], mut j, clock, second)?
+    let _ = mx_held(all)?
+
+    // The Place dies with both lanes in flight and one of them staged.
+    let third = second + MX_STAGED
+    mx_stage(mut all[2], mut j, clock, third)?
+    mx_burst(mut all[0], mut j, clock, 8u64, 40u64, 30u64)?
+    mx_must_hear(mut all[0], mut j, clock, "a reply before the crash")?
+    w3_1_cancel_place(take place)
+    let mut lost: List[(MxTenure, u64)] = list.new()
+    while let Some(take s) = list.pop(mut all) {
+        if !s.revoked {
+            list.push(mut lost, (mx_tenure(s), s.next - 1u64))
+        }
+        mx_close(take s)
+    }
+
+    let again = mx_start(Some(dir), true, clock, random, tasks, net, sink)?
+    for (old, last) in lost {
+        let (take heir, _) = mx_take_over(again, tasks, clock, random, mut j, old, last)?
+        list.push(mut all, take heir)
+    }
+    for i in 0u64 .. list.len(all) {
+        mx_retry(mut all[i], mut j, clock, lost[i].1)?
+    }
+    let _ = mx_held(all)?
+    mx_verify(j)?
+    mx_audit(mut all[0], mut j, clock)?
+    while let Some(take s) = list.pop(mut all) {
+        mx_close(take s)
+    }
+    mx_window_whole(again, tasks, clock, random, 7u8)?
+    mx_stop(take again)
+}
+
+@test
+fn staged_replies_stay_with_their_owner_across_takeover_close_and_crash(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    parent: Dir,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let done = mx_takeovers(dir, clock, random, tasks, net, trace_sink)
+    let _ = std.dir.remove_all(parent, name)
+    take done
+}
