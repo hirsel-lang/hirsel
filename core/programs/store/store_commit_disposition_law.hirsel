@@ -92,6 +92,102 @@ fn disposition_stream(
     Ok(())
 }
 
+fn disposition_snapshot(
+    rd: Reader,
+    snap: Snapshot,
+    rows: Table[u64, u64],
+    current: u64,
+    head: u64,
+) -> Result[(), Error] waits {
+    let point = catalog.logical_key(rows.id, types.key_word(0u64))?
+    let missing = catalog.logical_key(rows.id, types.key_word(1u64))?
+    let at = option.unwrap(commit_time(snap)) + 1
+    let bounds: Inline[Option[u64], 2] = [None, Some(10000000u64)]
+    for bound in bounds {
+        let Seen(
+            done,
+        ) = look_scoped(
+            rd,
+            snap,
+            bound,
+            scoped fn(tx: Tx) -> Result[List[Option[u64]], Error] {
+                let found = fetch_many(tx, rows, [0u64, 1u64, 0u64])?
+                assert(!is_due(tx, at)?)
+                Ok(take found)
+            },
+        )? else {
+            fail("snapshot read failed")
+        }
+        let Ok(found) = done.value else {
+            fail("snapshot lookup failed")
+        }
+        assert(found == [Some(current), None, Some(current)])
+        assert(done.version == head && list.len(done.reads) == 4)
+        assert(same_read(done.reads[0], Point(clone(point))))
+        assert(same_read(done.reads[1], Point(clone(missing))))
+        assert(same_read(done.reads[2], Point(clone(point))))
+        assert(same_read(done.reads[3], Point(clock_key(at))))
+    }
+    let Stopped(limit, seen) = look_scoped(
+        rd,
+        snap,
+        Some(65536u64),
+        scoped fn(tx: Tx) -> () {
+            assert(result.unwrap(fetch(tx, rows, 0u64)) == Some(current))
+            loop forever {}
+        },
+    )? else {
+        fail("unbounded read escaped step limit")
+    }
+    assert(limit.steps == 65536 && list.len(seen) == 1 && same_read(seen[0], Point(clone(point))))
+    Ok(())
+}
+
+fn disposition_after_turn(
+    mut db: Db,
+    rows: Table[u64, u64],
+    current: u64,
+    head: u64,
+) -> Result[(), Error] waits {
+    let before = snapshot(db)
+    let failed = run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            let _ = info(mut tx)
+            put(mut tx, rows, 0u64, int.wrapping_add(current, 1u64))?
+            fail("discard this version")
+        },
+    )?
+    let Failed(Raised(_)) = failed else {
+        fail("missing isolated failure")
+    }
+    let key = catalog.logical_key(rows.id, types.key_word(0u64))?
+    let bounds: Inline[Option[u64], 2] = [None, Some(10000000u64)]
+    for bound in bounds {
+        let Committed(
+            done,
+        ) = run_scoped(
+            mut db,
+            bound,
+            scoped fn(mut tx: Tx) -> Result[Option[u64], Error] {
+                fetch(tx, rows, 0u64)
+            },
+        )? else {
+            fail("read after discarded draft failed")
+        }
+        assert(done.value == Some(current) && option.is_none(done.info))
+        assert(list.len(done.reads) == 1 && same_read(done.reads[0], Point(clone(key))))
+        let Journal(_, 0, version) = done.ticket.mark else {
+            fail("missing read version")
+        }
+        assert(version == head && main_commit_version(db) == head)
+        durable(mut db, done.ticket)?
+    }
+    assert(tb_read_account(db, before, rows, 0u64)? == current)
+    Ok(())
+}
+
 fn disposition_sequence(mut db: Db, seed: u64) -> Result[(), Error] waits {
     let _ = law_table(mut db, "counter", std.codec.key_u64(), std.codec.of_u64())?
     let rows = table(mut db, "counter", std.codec.key_u64(), std.codec.of_u64())?
@@ -121,6 +217,9 @@ fn disposition_sequence(mut db: Db, seed: u64) -> Result[(), Error] waits {
     )? else {
         fail("queue setup failed")
     }
+    let first = snapshot(db)
+    let initial_head = main_commit_version(db)
+    let rd = reader(db)?
     let mut model = seed
     let mut head = main_commit_version(db)
     let mut state = seed
@@ -187,6 +286,9 @@ fn disposition_sequence(mut db: Db, seed: u64) -> Result[(), Error] waits {
         }
         flush_turn_batch(mut db)?
         assert(tb_read_account(db, snapshot(db), rows, 0u64)? == model)
+        disposition_after_turn(mut db, rows, model, head)?
+        disposition_snapshot(rd, snapshot(db), rows, model, head)?
+        disposition_snapshot(rd, first, rows, seed, initial_head)?
         state = tb_mix_step(state)
         disposition_stream(mut db, owner, rows, p, state)?
         head += 1
@@ -201,6 +303,18 @@ fn disposition_sequence(mut db: Db, seed: u64) -> Result[(), Error] waits {
 fn test_commit_disposition_and_pool_differential(tasks: Tasks) -> Result[(), Error] waits {
     let (clock, _) = provide.clock(4000u64, 4000u64)
     let mut memory = test_db(clock, 16777216)
+    let refused = bound bytes LAW_ISOLATE_ENTRY_BYTES {
+        run_scoped(
+            mut memory,
+            None,
+            scoped fn(mut _tx: Tx) -> Result[(), Error] {
+                Ok(())
+            },
+        )
+    }
+    let Ok(Ok(Refused(Allocation(_)))) = refused else {
+        fail("initial scratch allocation escaped isolation")
+    }
     disposition_sequence(mut memory, 0x51a7u64)?
     close(take memory)?
     let (
