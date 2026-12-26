@@ -1025,7 +1025,24 @@ fn apple_catalog(d: Dir, catalog: String) waits {
         String,
     ] = ["AppKit", "CoreFoundation", "CoreGraphics", "Foundation", "Metal", "QuartzCore", "objc"]
     let mut libraries: List[String] = clone(names)
-    list.push(mut libraries, "CoreAudio")
+    for extra in [
+        "AVFoundation",
+        "AVKit",
+        "AuthenticationServices",
+        "CoreAudio",
+        "CoreImage",
+        "CoreMedia",
+        "CoreVideo",
+        "LocalAuthentication",
+        "MapKit",
+        "PDFKit",
+        "QuickLookUI",
+        "UniformTypeIdentifiers",
+        "UserNotifications",
+        "WebKit",
+    ] {
+        list.push(mut libraries, clone(extra))
+    }
     let table = reviewed_lists(d, "aarch64-apple-darwin", libraries)
     catalog_dispatch(table, catalog, libraries)
     rejected_direct(table, catalog, "AppKit.NSView.bounds", ["AppKit", "objc"])
@@ -1729,4 +1746,464 @@ fn mixed_calls_keep_archive_definitions_and_system_release_descriptors_separate(
     assert(result.is_err(system_calls(mut p, bad, bindings, link, "mixed", mut d)))
     map.insert(mut p.symbols, b"xkb_context_new", InText(0))
     assert(result.is_err(system_calls(mut p, functions, bindings, link, "mixed", mut d)))
+}
+
+fn darwin_plan_of(p: Placement, data: Bytes, call_offset: u64) -> u64 {
+    let start = list.word_le::[u64](data, call_offset) - TEXT()
+    for fixup in p.fixups {
+        if let Field(site: site, target: InData(to), addend: 0) = fixup {
+            if site == start + 4 {
+                return to
+            }
+        }
+    }
+    fail("missing darwin arm64 plan")
+}
+
+@test
+fn darwin_ui_system_abi_laws(tools: Dir) waits {
+    let catalog = reviewed_text(tools, "system-abi.json")
+    let all_libs: List[
+        String,
+    ] = [
+        "AVFoundation",
+        "AVKit",
+        "AppKit",
+        "AuthenticationServices",
+        "CoreFoundation",
+        "CoreGraphics",
+        "CoreImage",
+        "CoreMedia",
+        "CoreVideo",
+        "Foundation",
+        "LocalAuthentication",
+        "MapKit",
+        "PDFKit",
+        "QuartzCore",
+        "QuickLookUI",
+        "UniformTypeIdentifiers",
+        "UserNotifications",
+        "WebKit",
+        "objc",
+    ]
+    let table = reviewed_lists(tools, "aarch64-apple-darwin", all_libs)
+
+    // 1. Least-privilege per-capability check: darwin.local_auth.typed + structural CustomSession.
+    let la_link = reviewed_link(
+        table,
+        catalog,
+        [
+            SystemRow(
+                context: "local_auth",
+                system: ["Foundation", "LocalAuthentication", "objc"],
+                bindings: ["objc.session.open", "darwin.local_auth.typed", "objc.session.release"],
+            ),
+        ],
+    )
+    let mut la_bindings: Map[u64, String] = map.new()
+    map.insert(mut la_bindings, 0, "objc.session.open")
+    map.insert(mut la_bindings, 1, "darwin.local_auth.typed")
+    map.insert(mut la_bindings, 2, "objc.session.release")
+    let la_needed = result.unwrap(system_needed(la_link, [1, 1, 1], la_bindings))
+    for (_, path) in la_needed {
+        assert(!string.contains(path, "Metal"))
+        assert(!string.contains(path, "AppKit"))
+        assert(!string.contains(path, "WebKit"))
+        assert(!string.contains(path, "ImageIO"))
+        assert(!string.contains(path, "CoreText"))
+    }
+    let la_fns: List[
+        NativeFunction,
+    ] = [
+        NativeFunction(
+            symbol: b"la_open",
+            args: [],
+            result: NewHandle(kind: "CustomSession"),
+            waits: true,
+            lane: 0,
+        ),
+        NativeFunction(
+            symbol: b"la_call",
+            args: [
+                Handle(kind: "CustomSession", release: false),
+                Word(float: 0, width: 4),
+                Word(float: 0, width: 8),
+                Loan,
+                Loan,
+                Loan,
+                Loan,
+            ],
+            result: Integer(width: 4, signed: true),
+            waits: true,
+            lane: 0,
+        ),
+        NativeFunction(
+            symbol: b"la_close",
+            args: [Handle(kind: "CustomSession", release: true)],
+            result: NoResult,
+            waits: true,
+            lane: 0,
+        ),
+    ]
+    let mut la_p = apple_placement()
+    let mut budget = roomy()
+    let la_calls = result
+        .unwrap(system_calls(mut la_p, la_fns, la_bindings, la_link, "local_auth", mut budget))
+    let (la_text, la_data) = linked(la_p)
+    let la_open_plan = darwin_plan_of(la_p, la_data, la_calls[0])
+    let la_typed_plan = darwin_plan_of(la_p, la_data, la_calls[1])
+    let la_close_plan = darwin_plan_of(la_p, la_data, la_calls[2])
+    assert(list.word_le::[u64](la_data, la_open_plan) == 7)
+    assert(list.word_le::[u64](la_data, la_typed_plan) == 45)
+    assert(list.word_le::[u64](la_data, la_close_plan) == 8)
+    // Verify per-capability class allowlist: LAContext allowed, WKWebView/NSWindow absent.
+    let la_cases = list.word_le::[u64](la_data, la_typed_plan + 8)
+    let mut saw_la = false
+    let mut saw_wk = false
+    let mut saw_win = false
+    for cid in 1u64 .. la_cases + 1 {
+        let at = la_typed_plan + 576 + cid * 64
+        if la_data[at + 33] == 3 {
+            let names = list.word_le::[u64](la_data, at + 56) - DATA()
+            let count = int.widen::[u8, u64](la_data[at + 35])
+            for idx in 0u64 .. count {
+                let name_addr = list.word_le::[u64](la_data, names + idx * 8)
+                if bytes_at(la_text, la_data, name_addr, 10) == b"LAContext\0" {
+                    saw_la = true
+                }
+                if bytes_at(la_text, la_data, name_addr, 10) == b"WKWebView\0" {
+                    saw_wk = true
+                }
+                if bytes_at(la_text, la_data, name_addr, 9) == b"NSWindow\0" {
+                    saw_win = true
+                }
+            }
+        }
+    }
+    assert(saw_la && !saw_wk && !saw_win)
+
+    // 2. All 15 Darwin UI typed/storage bindings emit valid ops 40..54 with zero Metal/ImageIO/CoreText.
+    let typed_specs: List[
+        (String, u64, List[String]),
+    ] = [
+        (
+            "darwin.appkit.typed",
+            40,
+            [
+                "AppKit",
+                "CoreFoundation",
+                "CoreGraphics",
+                "CoreImage",
+                "CoreVideo",
+                "Foundation",
+                "QuartzCore",
+                "objc",
+            ],
+        ),
+        ("darwin.webkit.typed", 41, ["AppKit", "Foundation", "WebKit", "objc"]),
+        (
+            "darwin.av.typed",
+            42,
+            ["AVFoundation", "AVKit", "AppKit", "CoreMedia", "CoreVideo", "Foundation", "objc"],
+        ),
+        ("darwin.map.typed", 43, ["AppKit", "Foundation", "MapKit", "objc"]),
+        ("darwin.pdf.typed", 44, ["AppKit", "Foundation", "PDFKit", "QuickLookUI", "objc"]),
+        ("darwin.local_auth.typed", 45, ["Foundation", "LocalAuthentication", "objc"]),
+        ("darwin.notifications.typed", 46, ["AppKit", "Foundation", "UserNotifications", "objc"]),
+        (
+            "darwin.documents.typed",
+            47,
+            [
+                "AppKit",
+                "CoreFoundation",
+                "CoreGraphics",
+                "Foundation",
+                "QuickLookUI",
+                "UniformTypeIdentifiers",
+                "objc",
+            ],
+        ),
+        ("darwin.images.typed", 48, ["AppKit", "CoreGraphics", "CoreImage", "Foundation", "objc"]),
+        (
+            "darwin.text.typed",
+            49,
+            ["AppKit", "CoreFoundation", "CoreGraphics", "Foundation", "objc"],
+        ),
+        ("darwin.storage", 50, ["Foundation", "objc"]),
+        ("darwin.preferences.typed", 51, ["CoreFoundation", "Foundation", "objc"]),
+        ("darwin.foundation.typed", 52, ["Foundation", "objc"]),
+        ("darwin.bundle.typed", 53, ["Foundation", "objc"]),
+        ("darwin.external.typed", 54, ["AppKit", "Foundation", "objc"]),
+    ]
+    for (binding, expected_op, libs) in typed_specs {
+        let link = reviewed_link(
+            table,
+            catalog,
+            [
+                SystemRow(
+                    context: "cap",
+                    system: clone(libs),
+                    bindings: ["objc.session.open", clone(binding), "objc.session.release"],
+                ),
+            ],
+        )
+        let mut bmap: Map[u64, String] = map.new()
+        map.insert(mut bmap, 0, "objc.session.open")
+        map.insert(mut bmap, 1, clone(binding))
+        map.insert(mut bmap, 2, "objc.session.release")
+        for (_, lib_path) in result.unwrap(system_needed(link, [1, 1, 1], bmap)) {
+            assert(!string.contains(lib_path, "Metal"))
+            assert(!string.contains(lib_path, "ImageIO"))
+            assert(!string.contains(lib_path, "CoreText"))
+        }
+        let mut p = apple_placement()
+        let mut d = roomy()
+        let offs = result.unwrap(system_calls(mut p, la_fns, bmap, link, "cap", mut d))
+        let (_, data) = linked(p)
+        let plan = darwin_plan_of(p, data, offs[1])
+        assert(list.word_le::[u64](data, plan) == expected_op)
+        assert(list.word_le::[u64](data, plan + 8) > 0)
+    }
+
+    // 3. darwin.auth_session.{start,poll,cancel,release} emits ops 60..63.
+    let auth_link = reviewed_link(
+        table,
+        catalog,
+        [
+            SystemRow(
+                context: "auth",
+                system: ["AppKit", "AuthenticationServices", "Foundation", "objc"],
+                bindings: [
+                    "darwin.auth_session.start",
+                    "darwin.auth_session.poll",
+                    "darwin.auth_session.cancel",
+                    "darwin.auth_session.release",
+                ],
+            ),
+        ],
+    )
+    let mut auth_b: Map[u64, String] = map.new()
+    map.insert(mut auth_b, 0, "darwin.auth_session.start")
+    map.insert(mut auth_b, 1, "darwin.auth_session.poll")
+    map.insert(mut auth_b, 2, "darwin.auth_session.cancel")
+    map.insert(mut auth_b, 3, "darwin.auth_session.release")
+    let auth_fns: List[
+        NativeFunction,
+    ] = [
+        NativeFunction(
+            symbol: b"auth_start",
+            args: [
+                Word(float: 0, width: 8),
+                Word(float: 0, width: 8),
+                Loan,
+                Word(float: 0, width: 4),
+                Loan,
+                Loan,
+                Word(float: 0, width: 4),
+                Loan,
+            ],
+            result: NewHandle(kind: "AuthSess"),
+            waits: true,
+            lane: 0,
+        ),
+        NativeFunction(
+            symbol: b"auth_poll",
+            args: [Handle(kind: "AuthSess", release: false), Loan, Loan],
+            result: Integer(width: 4, signed: true),
+            waits: true,
+            lane: 0,
+        ),
+        NativeFunction(
+            symbol: b"auth_cancel",
+            args: [Handle(kind: "AuthSess", release: false)],
+            result: Integer(width: 4, signed: true),
+            waits: true,
+            lane: 0,
+        ),
+        NativeFunction(
+            symbol: b"auth_release",
+            args: [Handle(kind: "AuthSess", release: true)],
+            result: NoResult,
+            waits: true,
+            lane: 0,
+        ),
+    ]
+    let mut auth_p = apple_placement()
+    let mut auth_d = roomy()
+    let auth_offs = result
+        .unwrap(system_calls(mut auth_p, auth_fns, auth_b, auth_link, "auth", mut auth_d))
+    let (_, auth_data) = linked(auth_p)
+    for i in 0u64 .. 4u64 {
+        let plan = darwin_plan_of(auth_p, auth_data, auth_offs[i])
+        assert(list.word_le::[u64](auth_data, plan) == 60 + i)
+    }
+    let mut saw_as_session = false
+    let mut saw_as_cb = false
+    for (sym, _) in auth_p.imports {
+        if sym == b"_OBJC_CLASS_$_ASWebAuthenticationSession" {
+            saw_as_session = true
+        }
+        if sym == b"_OBJC_CLASS_$_ASWebAuthenticationSessionCallback" {
+            saw_as_cb = true
+        }
+    }
+    assert(saw_as_session && saw_as_cb)
+
+    // 4. All 18 darwin.plugin.open.<cap> embed exact cap_id (1..18) and fixed happle_<Name>V1\0 class literal,
+    // plus shared plugin ops 71..75 and Google-only ops 76..77.
+    let plugin_caps: List[
+        (String, u64, Bytes),
+    ] = [
+        ("camera", 1, b"happle_CameraV1\0"),
+        ("microphone", 2, b"happle_MicrophoneV1\0"),
+        ("audio", 3, b"happle_AudioV1\0"),
+        ("screen", 4, b"happle_ScreenCaptureV1\0"),
+        ("location", 5, b"happle_LocationV1\0"),
+        ("bluetooth", 6, b"happle_BluetoothV1\0"),
+        ("contacts", 7, b"happle_ContactsV1\0"),
+        ("contact_exchange", 8, b"happle_ContactExchangeV1\0"),
+        ("resolver", 9, b"happle_ResolverV1\0"),
+        ("registration", 10, b"happle_RegistrationV1\0"),
+        ("calendar", 11, b"happle_CalendarV1\0"),
+        ("spotlight", 12, b"happle_SpotlightV1\0"),
+        ("icloud", 13, b"happle_ICloudV1\0"),
+        ("hotkeys", 14, b"happle_HotKeysV1\0"),
+        ("store", 15, b"happle_StoreV1\0"),
+        ("keychain", 16, b"happle_KeychainV1\0"),
+        ("google", 17, b"happle_GoogleV1\0"),
+        ("photos", 18, b"happle_PhotosV1\0"),
+    ]
+    for (cap_name, cap_id, expected_cls) in plugin_caps {
+        let mut open_id = "darwin.plugin.open."
+        string.push(mut open_id, cap_name)
+        let mut row_bindings: List[
+            String,
+        ] = [
+            clone(open_id),
+            "darwin.plugin.invoke",
+            "darwin.plugin.cancel",
+            "darwin.plugin.poll",
+            "darwin.plugin.frame",
+            "darwin.plugin.release",
+        ]
+        if cap_id == 17 {
+            list.push(mut row_bindings, "darwin.plugin.google.scheme")
+            list.push(mut row_bindings, "darwin.plugin.google.handle_url")
+        }
+        let plink = reviewed_link(
+            table,
+            catalog,
+            [
+                SystemRow(
+                    context: "plug",
+                    system: ["CoreVideo", "objc"],
+                    bindings: take row_bindings,
+                ),
+            ],
+        )
+        let mut pb: Map[u64, String] = map.new()
+        map.insert(mut pb, 0, clone(open_id))
+        map.insert(mut pb, 1, "darwin.plugin.invoke")
+        map.insert(mut pb, 2, "darwin.plugin.cancel")
+        map.insert(mut pb, 3, "darwin.plugin.poll")
+        map.insert(mut pb, 4, "darwin.plugin.frame")
+        map.insert(mut pb, 5, "darwin.plugin.release")
+        let mut pfns: List[
+            NativeFunction,
+        ] = [
+            NativeFunction(
+                symbol: b"p_open",
+                args: [Loan],
+                result: NewHandle(kind: "Plug"),
+                waits: true,
+                lane: 0,
+            ),
+            NativeFunction(
+                symbol: b"p_invoke",
+                args: [
+                    Handle(kind: "Plug", release: false),
+                    Word(float: 0, width: 4),
+                    Word(float: 0, width: 8),
+                    Word(float: 0, width: 8),
+                    Word(float: 0, width: 8),
+                    Loan,
+                ],
+                result: Integer(width: 4, signed: true),
+                waits: true,
+                lane: 0,
+            ),
+            NativeFunction(
+                symbol: b"p_cancel",
+                args: [Handle(kind: "Plug", release: false), Word(float: 0, width: 8)],
+                result: Integer(width: 4, signed: true),
+                waits: true,
+                lane: 0,
+            ),
+            NativeFunction(
+                symbol: b"p_poll",
+                args: [Handle(kind: "Plug", release: false), Loan, Loan],
+                result: Integer(width: 4, signed: true),
+                waits: true,
+                lane: 0,
+            ),
+            NativeFunction(
+                symbol: b"p_frame",
+                args: [
+                    Handle(kind: "Plug", release: false),
+                    Word(float: 0, width: 4),
+                    Word(float: 0, width: 4),
+                    Word(float: 0, width: 4),
+                    Loan,
+                    Loan,
+                ],
+                result: Integer(width: 4, signed: true),
+                waits: true,
+                lane: 0,
+            ),
+            NativeFunction(
+                symbol: b"p_release",
+                args: [Handle(kind: "Plug", release: true)],
+                result: NoResult,
+                waits: true,
+                lane: 0,
+            ),
+        ]
+        if cap_id == 17 {
+            map.insert(mut pb, 6, "darwin.plugin.google.scheme")
+            map.insert(mut pb, 7, "darwin.plugin.google.handle_url")
+            list.push(
+                mut pfns,
+                NativeFunction(
+                    symbol: b"g_scheme",
+                    args: [Handle(kind: "Plug", release: false), Loan, Loan],
+                    result: Integer(width: 4, signed: true),
+                    waits: true,
+                    lane: 0,
+                ),
+            )
+            list.push(
+                mut pfns,
+                NativeFunction(
+                    symbol: b"g_handle",
+                    args: [Handle(kind: "Plug", release: false), Loan],
+                    result: Integer(width: 4, signed: true),
+                    waits: true,
+                    lane: 0,
+                ),
+            )
+        }
+        let mut pp = apple_placement()
+        let mut pd = roomy()
+        let poffs = result.unwrap(system_calls(mut pp, pfns, pb, plink, "plug", mut pd))
+        let (ptext, pdata) = linked(pp)
+        let open_plan = darwin_plan_of(pp, pdata, poffs[0])
+        assert(list.word_le::[u64](pdata, open_plan) == 70)
+        assert(list.word_le::[u64](pdata, open_plan + 8) == cap_id)
+        let cls_addr = list.word_le::[u64](pdata, open_plan + 16)
+        assert(bytes_at(ptext, pdata, cls_addr, list.len(expected_cls)) == expected_cls)
+        for i in 1u64 .. list.len(poffs) {
+            let plan = darwin_plan_of(pp, pdata, poffs[i])
+            assert(list.word_le::[u64](pdata, plan) == 70 + i)
+        }
+    }
 }
