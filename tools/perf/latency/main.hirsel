@@ -1,0 +1,259 @@
+const PAUSE_NS: u64 = 5000000
+
+type Sample: codec {
+    i: u64,
+    op: String,
+    response_ns: u64,
+    lag_ns: u64,
+    service_ns: u64
+}
+
+type Impact: codec {
+    op: String,
+    followers: u64,
+    lag_area_ns: u64
+}
+
+type Window: codec {
+    pause: Sample,
+    backlogged: bool,
+    nested_pauses: u64,
+    followers: u64,
+    lag_area_ns: u64,
+    by_class: List[Impact],
+    observed_drain_ns: u64,
+    censored: bool
+}
+
+type Class: codec {
+    ops: u64,
+    total_lag_ns: u64,
+    delayed: Impact,
+    response_p99: Sample
+}
+
+type Report: codec {
+    ops: u64,
+    pause_ns: u64,
+    total_lag_ns: u64,
+    followers: u64,
+    lag_area_ns: u64,
+    censored_windows: u64,
+    classes: List[Class],
+    windows: List[Window]
+}
+
+fn name(op: u64) -> String {
+    match op {
+        0 => "read",
+        1 => "update",
+        2 => "insert",
+        3 => "scan",
+        _ => "rmw",
+    }
+}
+
+fn sample(rows: List[Row], i: u64) -> Sample {
+    let r = rows[i]
+    Sample(
+        i: i,
+        op: name(r.op),
+        response_ns: r.end - r.due,
+        lag_ns: r.start - r.due,
+        service_ns: r.end - r.start,
+    )
+}
+
+fn impact(op: u64) -> Impact {
+    Impact(op: name(op), followers: 0, lag_area_ns: 0)
+}
+
+fn window(rows: List[Row], i: u64) -> Window {
+    let mut by_class: List[Impact] = list.new()
+    for op in 0u64 .. 5 {
+        list.push(mut by_class, impact(op))
+    }
+    let mut j = i + 1
+    let mut area = 0u64
+    let mut nested = 0u64
+    while j < list.len(rows) && rows[j].due < rows[j - 1].end {
+        let r = rows[j]
+        let lag = r.start - r.due
+        by_class[r.op].followers += 1
+        by_class[r.op].lag_area_ns += lag
+        area += lag
+        if r.end - r.start >= PAUSE_NS {
+            nested += 1
+        }
+        j += 1
+    }
+    Window(
+        pause: sample(rows, i),
+        backlogged: i > 0 && rows[i].due < rows[i - 1].end,
+        nested_pauses: nested,
+        followers: j - i - 1,
+        lag_area_ns: area,
+        by_class: take by_class,
+        observed_drain_ns: rows[j - 1].end - rows[i].end,
+        censored: j == list.len(rows),
+    )
+}
+
+fn reduce(rows: List[Row]) -> Result[Report, String] {
+    let mut total_lag = 0u64
+    for r in rows {
+        let Some(sum) = int.checked_add(total_lag, r.start - r.due) else {
+            return Error("start lag sum exceeds u64")
+        }
+        total_lag = sum
+    }
+    let mut report = Report(
+        ops: list.len(rows),
+        pause_ns: PAUSE_NS,
+        total_lag_ns: total_lag,
+        followers: 0,
+        lag_area_ns: 0,
+        censored_windows: 0,
+        classes: list.new(),
+        windows: list.new(),
+    )
+    let mut i = 0u64
+    while i < list.len(rows) {
+        if rows[i].end - rows[i].start >= PAUSE_NS {
+            let w = window(rows, i)
+            report.followers += w.followers
+            report.lag_area_ns += w.lag_area_ns
+            if w.censored {
+                report.censored_windows += 1
+            }
+            i += w.followers
+            list.push(mut report.windows, take w)
+        }
+        i += 1
+    }
+    for op in 0u64 .. 5 {
+        let mut indices: List[u64] = list.new()
+        let mut lag = 0u64
+        for k in 0u64 .. list.len(rows) {
+            if rows[k].op == op {
+                list.push(mut indices, k)
+                lag += rows[k].start - rows[k].due
+            }
+        }
+        let n = list.len(indices)
+        if n == 0 {
+            continue
+        }
+        list.sort_stable(
+            mut indices,
+            scoped fn(a: u64, b: u64) -> Order {
+                order.compare(rows[a].end - rows[a].due, rows[b].end - rows[b].due)
+            },
+        )
+        let mut delayed = impact(op)
+        for w in report.windows {
+            delayed.followers += w.by_class[op].followers
+            delayed.lag_area_ns += w.by_class[op].lag_area_ns
+        }
+        list.push(
+            mut report.classes,
+            Class(
+                ops: n,
+                total_lag_ns: lag,
+                delayed: take delayed,
+                response_p99: sample(rows, indices[n - 1 - n / 100]),
+            ),
+        )
+    }
+    Ok(take report)
+}
+
+fn evidence(report: Report) -> String {
+    let mut largest = 0u64
+    for i in 1u64 .. list.len(report.windows) {
+        if report.windows[i].lag_area_ns > report.windows[largest].lag_area_ns {
+            largest = i
+        }
+    }
+    let w = report.windows[largest]
+    let p = w.pause
+    let mut text = "\(report.followers) followers, \(report.lag_area_ns) ns start lag across \(list.len(report.windows)) disjoint windows, \(report.censored_windows) censored. Largest by lag starts at \(p.op) #\(p.i) with \(p.service_ns) ns service, \(w.followers) followers, \(w.lag_area_ns) ns lag, \(w.observed_drain_ns) ns observed drain, backlogged=\(w.backlogged), nested=\(w.nested_pauses), censored=\(w.censored)."
+    for c in report.classes {
+        let s = c.response_p99
+        string.push(
+            mut text, " \(s.op) has \(c.delayed.followers)/\(c.ops) followers. Response p99 #\(s.i) is \(s.response_ns) ns (\(s.lag_ns) lag + \(s.service_ns) service).",
+        )
+    }
+    take text
+}
+
+type Lead: codec {
+    id: String,
+    kind: String,
+    family: String,
+    consumer: String,
+    owner: String,
+    evidence: String,
+    source: String,
+    revision: String,
+    next: String,
+    status: String,
+    measurements: Report
+}
+
+fn render(
+    pass: String,
+    revision: String,
+    source: String,
+    take report: Report,
+) -> Result[String, String] {
+    if string.trim(pass) == "" || string.trim(revision) == "" || string.trim(source) == "" {
+        return Error("pass, revision and source must be nonempty")
+    }
+    for b in string.as_bytes(pass) {
+        if !(b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'.') {
+            return Error("use a stable lowercase pass name such as f-open")
+        }
+    }
+    if report.followers == 0 {
+        return Ok("")
+    }
+    let lead = Lead(
+        id: "store.ycsb.\(pass).delayed-neighbors",
+        kind: "tail",
+        family: "delayed neighbors",
+        consumer: "Store YCSB \(pass)",
+        owner: "Store and Runner",
+        evidence: evidence(report),
+        source: clone(source),
+        revision: clone(revision),
+        next: "Compare transaction and durability intervals at the largest window against a matched replay. Check for prior backlog and nested pauses before assigning a cause.",
+        status: "lead",
+        measurements: take report,
+    )
+    let mut out = string.new()
+    std.json.push_typed(mut out, result.unwrap(std.json.interop(RejectUnknown)), lead)
+        ?=> |_| "cannot encode latency observations"
+    Ok(take out)
+}
+
+pub fn main(a: Args, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    if args.len(a) != 5 {
+        return Error("usage: hirsel-latency lat|csv OPS PASS REVISION SOURCE < trace")
+    }
+    let format = option.unwrap(args.get(a, 0))
+    let expected: u64 = int.parse(option.unwrap(args.get(a, 1))) ?=> |_| "invalid operation count"
+    let mut data: Bytes = list.new()
+    std.io.read_all(input, mut data) ?=> |_| "cannot read latency trace"
+    let rows = decode(format, expected, take data)?
+    let line = render(
+        option.unwrap(args.get(a, 2)),
+        option.unwrap(args.get(a, 3)),
+        option.unwrap(args.get(a, 4)),
+        reduce(rows)?,
+    )?
+    if line != "" {
+        stdout.write_line(out, line) ?=> |_| "cannot write latency lead"
+    }
+    Ok(())
+}
