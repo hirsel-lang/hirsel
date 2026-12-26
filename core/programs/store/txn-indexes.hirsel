@@ -7,16 +7,20 @@ pkg type IndexStop: send = Duplicate(String) | Drifted(String, List[(u32, u32)])
 fn take_drift[Event: inert + shareable + send](
     mut tx: TxState[Event],
 ) -> Option[(String, List[(u32, u32)])] {
-    let drifted = match tx.owned.abort {
-        IndexAborted(Drifted(_, _)) => true,
+    let drifted = match view tx.owned.abort {
+        IndexAborted(stop) => match view stop {
+            Drifted(_, _) => true,
+            Duplicate(_) => false,
+        },
         _ => false,
     }
     if !drifted {
         return None
     }
-    let IndexAborted(
-        Drifted(take name, take evidence),
-    ) = replace(mut tx.owned.abort, NoAbort) else {
+    let IndexAborted(take stop) = replace(mut tx.owned.abort, NoAbort) else {
+        return None
+    }
+    let Drifted(take name, take evidence) = box.unbox(take stop) else {
         return None
     }
     Some((take name, take evidence))
@@ -209,7 +213,10 @@ pkg fn drift_stop[Event: inert + shareable + send](
         Error(take problem) => return take problem,
     }
     let mut existing: Option[List[(u32, u32)]] = match replace(mut tx.owned.abort, NoAbort) {
-        IndexAborted(Drifted(_, take prev)) => Some(take prev),
+        IndexAborted(take stop) => match box.unbox(take stop) {
+            Drifted(_, take prev) => Some(take prev),
+            Duplicate(_) => None,
+        },
         _ => None,
     }
     indexes.stage_drift(mut existing, take seen)
@@ -217,7 +224,7 @@ pkg fn drift_stop[Event: inert + shareable + send](
         Some(take all) => take all,
         None => list.new(),
     }
-    tx.owned.abort = IndexAborted(Drifted(clone(name), take evidence))
+    tx.owned.abort = IndexAborted(box.new(Drifted(clone(name), take evidence)))
     Drift(take name)
 }
 
@@ -283,10 +290,11 @@ fn beyond_right_edge(mut held: TxCollection, key: Bytes) -> bool {
     // past the last slot denotes the rightmost leaf until a hit moves it.
     if let Some(cur) = view held.cursor {
         if cur.last_slot == cur.count {
+            let count: u64 = int.widen(cur.count)
             return page_inline.compare_key(
                 page_layout.payload(page_layout.image_of(cur.leaf)),
-                cur.count,
-                cur.count - 1,
+                count,
+                count - 1,
                 key,
             )
                 == Less
@@ -301,7 +309,8 @@ fn beyond_right_edge(mut held: TxCollection, key: Bytes) -> bool {
         || page_inline.compare_key(page_layout.payload(image), count, count - 1, key) != Less {
         return false
     }
-    held.cursor = Some(TxLeafCursor(leaf: arc.share(leaf), count, last_slot: count))
+    let count32: u32 = int.truncate(count)
+    held.cursor = Some(TxLeafCursor(leaf: arc.share(leaf), count: count32, last_slot: count32))
     true
 }
 
@@ -351,7 +360,7 @@ pkg fn put_typed[Event: inert + shareable + send, V](
     id: u32,
     schema: u16,
     codec: std.codec.Codec[V],
-    bound_records: List[(u64, indexes.Catalog)],
+    bound_records: Option[List[(u64, indexes.Catalog)]],
     take p: Bytes,
     v: V,
     tail: bool,
@@ -359,7 +368,7 @@ pkg fn put_typed[Event: inert + shareable + send, V](
 ) -> Result[(), store.Error] {
     let size = types.SCHEMA_PREFIX_BYTES + (std.codec.encoded_len(codec, v) ?=> |_| Limit(Value))
     let inline_limit = tx_collections_inline(tx)
-    if list.len(bound_records) == 0 && size <= inline_limit {
+    if option.is_none(bound_records) && size <= inline_limit {
         let frame = put_frame_len(tx, p, size, tx.owned.frame_bytes)?
         // Frame pricing already looked through every layer. Only an absent
         // edit grows the frame by the entire encoded put.
@@ -367,7 +376,11 @@ pkg fn put_typed[Event: inert + shareable + send, V](
             (Some(before), Some(after)) => after == before + 13 + list.len(p) + size,
             _ => option.is_none(pages.op_slot(tx.owned.ops, p)),
         }
-        if fresh && list.len(tx.owned.ops.rows.arena) + size <= 4294967295u64 {
+        let arena_len = match view tx.owned.ops.rows.arena {
+            Some(arena) => list.len(arena),
+            None => 0u64,
+        }
+        if fresh && arena_len + size <= 4294967295u64 {
             let direct = pages.data_row_count(tx.owned.ops.rows) >= pages.SCANNED_OPS
                 && list.is_empty(tx.owned.below)
                 && option.is_none(tx.shared)
@@ -384,24 +397,37 @@ pkg fn put_typed[Event: inert + shareable + send, V](
                 put_charge(mut tx, p)?
             }
             let _ = reserve_ids(mut tx, height)?
-            let start = list.len(tx.owned.ops.rows.arena)
-            if direct && list.len(tx.owned.ops.rows.rest) == 64 {
-                let _ = list.try_reserve(mut tx.owned.ops.rows.rest, 256 - 64)
-            }
-            if start + size > list.capacity(tx.owned.ops.rows.arena) {
-                let reserve = if direct && start == 64 * size {
-                    order.min(32768u64, 192 * size)
-                } else {
-                    size
-                }
-                if let Error(_) = list.try_reserve(mut tx.owned.ops.rows.arena, reserve) {
-                    types.capacity(list.try_reserve(mut tx.owned.ops.rows.arena, size))?
+            let start = arena_len
+            if direct {
+                if let Some(mut rest) = tx.owned.ops.rows.rest {
+                    if list.len(rest) == 64 {
+                        let _ = list.try_reserve(mut rest, 256 - 64)
+                    }
                 }
             }
-            list.put_word_le(mut tx.owned.ops.rows.arena, schema)
-            if let Error(_) = std.codec.encode(codec, mut tx.owned.ops.rows.arena, v) {
-                list.truncate(mut tx.owned.ops.rows.arena, start)
-                return Error(Limit(Value))
+            if option.is_none(tx.owned.ops.rows.arena) {
+                let mut fresh_arena: Bytes = list.new()
+                types.capacity(list.try_reserve(mut fresh_arena, size))?
+                tx.owned.ops.rows.arena = Some(take fresh_arena)
+            }
+            if let Some(mut arena) = tx.owned.ops.rows.arena {
+                if start + size > list.capacity(arena) {
+                    let reserve = if direct && start == 64 * size {
+                        order.min(32768u64, 192 * size)
+                    } else {
+                        size
+                    }
+                    if let Error(_) = list.try_reserve(mut arena, reserve) {
+                        types.capacity(list.try_reserve(mut arena, size))?
+                    }
+                }
+                list.put_word_le(mut arena, schema)
+                if let Error(_) = std.codec.encode(codec, mut arena, v) {
+                    list.truncate(mut arena, start)
+                    return Error(Limit(Value))
+                }
+            } else {
+                fail("store: missing row arena")
             }
             let span = format.PageSpan(int.truncate(start), int.truncate(size))
             let (slot_order, replaced): (u64, Option[u64]) = if direct {
@@ -410,7 +436,9 @@ pkg fn put_typed[Event: inert + shareable + send, V](
                 match save_table_op(mut tx, take p, Some(take span), prior) {
                     Ok(out) => out,
                     Error(take problem) => {
-                        list.truncate(mut tx.owned.ops.rows.arena, start)
+                        if let Some(mut arena) = tx.owned.ops.rows.arena {
+                            list.truncate(mut arena, start)
+                        }
                         return Error(take problem)
                     },
                 }
@@ -440,14 +468,19 @@ pkg fn put_encoded[Event: inert + shareable + send](
     registry: indexes.IndexRows,
     id: u32,
     schema: u16,
-    bound_records: List[(u64, indexes.Catalog)],
+    bound_records: Option[List[(u64, indexes.Catalog)]],
     take p: Bytes,
     take raw: Bytes,
     tail: bool,
     point_event: fn(take Bytes) -> Event,
 ) -> Result[(), store.Error] {
     let mut frame = put_frame(tx, p, raw, tx.owned.frame_bytes)?
-    if list.len(bound_records) == 0 {
+    let Some(records) = bound_records else {
+        apply_put(mut tx, take p, take raw, tail)?
+        tx.owned.frame_bytes = frame
+        return Ok(())
+    }
+    if list.len(records) == 0 {
         apply_put(mut tx, take p, take raw, tail)?
     } else {
         let mut edits = {
@@ -459,7 +492,7 @@ pkg fn put_encoded[Event: inert + shareable + send](
                 rest: list.new(),
             )
             let primary = list.slice(p, 4, list.len(p))
-            for (_, ix) in bound_records {
+            for (_, ix) in records {
                 let bound_index = registered_index(registry, id, schema, ix)?
                 if indexes.has_scalar_extract(bound_index) {
                     let (
@@ -536,7 +569,7 @@ pkg fn put_encoded[Event: inert + shareable + send](
         }
         match take probed {
             Error(Conflict(take name)) => {
-                tx.owned.abort = IndexAborted(Duplicate(clone(name)))
+                tx.owned.abort = IndexAborted(box.new(Duplicate(clone(name))))
                 return Error(Conflict(take name))
             },
             Error(take problem) => return Error(take problem),
@@ -556,7 +589,7 @@ pkg fn bound_indexes[Event: inert + shareable + send](
     registry: indexes.IndexRows,
     table_id: u32,
     schema: u16,
-) -> Result[List[(u64, indexes.Catalog)], store.Error] {
+) -> Result[Option[List[(u64, indexes.Catalog)]], store.Error] {
     let stamp = if option.is_none(tx.shared) {
         match tx_catalog_resident_stamp(tx) {
             Some(s) => s,
@@ -566,7 +599,7 @@ pkg fn bound_indexes[Event: inert + shareable + send](
         0u64
     }
     if stamp != 0 && lookup_cached_no_indexes(tx, stamp, table_id) {
-        return Ok(list.new())
+        return Ok(None)
     }
     let records = indexes.index_catalog_in(tx_catalog(tx), table_id)?
     if list.len(records) == 0 {
@@ -580,7 +613,7 @@ pkg fn bound_indexes[Event: inert + shareable + send](
             )
             cell.with(tx_local_cache(tx), (stamp, entry), cache_catalog_entry)
         }
-        return Ok(list.new())
+        return Ok(None)
     }
     let mut bound_records: List[(u64, indexes.Catalog)] = list.new()
     for take record in take records {
@@ -593,7 +626,7 @@ pkg fn bound_indexes[Event: inert + shareable + send](
             order.compare(a.0, b.0)
         },
     )
-    Ok(take bound_records)
+    Ok(Some(take bound_records))
 }
 
 // `schema` is the table's current value schema, which names the extractors
@@ -603,12 +636,12 @@ pkg fn delete_impl[Event: inert + shareable + send](
     registry: indexes.IndexRows,
     table_id: u32,
     schema: u16,
-    bound_records: List[(u64, indexes.Catalog)],
+    bound_records: Option[List[(u64, indexes.Catalog)]],
     key: Bytes,
     point_event: fn(take Bytes) -> Event,
 ) -> Result[bool, store.Error] {
     let p = catalog.logical_key(table_id, key)?
-    if list.len(bound_records) == 0 {
+    if option.is_none(bound_records) {
         let Some(refund) = delete_refund(tx, p)? else {
             return Ok(false)
         }
@@ -640,7 +673,7 @@ pkg fn plan_delete[Event: inert + shareable + send](
     registry: indexes.IndexRows,
     table_id: u32,
     schema: u16,
-    bound_records: List[(u64, indexes.Catalog)],
+    bound_records: Option[List[(u64, indexes.Catalog)]],
     p: Bytes,
     old: Bytes,
 ) -> Result[indexes.DeletePlan, store.Error] {
@@ -653,38 +686,37 @@ pkg fn plan_delete[Event: inert + shareable + send](
         first: None,
         rest: list.new(),
     )
-    for (_, ix) in bound_records {
-        let bound_index = registered_index(registry, table_id, schema, ix)?
-        if indexes.has_scalar_extract(bound_index) {
-            let (take row, _) = indexes.extract_row_one(bound_index, old, key)?
-            append_index_remove(tx, mut pending, ix, key, take row, mut frame)?
-            continue
-        }
-        let removed = indexes.extract_row(bound_index, old, key)?
-        if let Grouped(encoding) = indexes.catalog_index(ix)?.form {
-            plan_aggregate_edit(
-                tx,
-                mut pending,
-                mut frame,
-                ix,
-                encoding,
-                key,
-                Some(take removed),
-                None,
-            )?
-            continue
-        }
-        let indexes.IndexValue(keys: take keys, ..) = take removed
-        for take row in take keys {
-            append_index_remove(tx, mut pending, ix, key, take row, mut frame)?
+    let mut indexed = false
+    if let Some(records) = bound_records {
+        indexed = list.len(records) != 0
+        for (_, ix) in records {
+            let bound_index = registered_index(registry, table_id, schema, ix)?
+            if indexes.has_scalar_extract(bound_index) {
+                let (take row, _) = indexes.extract_row_one(bound_index, old, key)?
+                append_index_remove(tx, mut pending, ix, key, take row, mut frame)?
+                continue
+            }
+            let removed = indexes.extract_row(bound_index, old, key)?
+            if let Grouped(encoding) = indexes.catalog_index(ix)?.form {
+                plan_aggregate_edit(
+                    tx,
+                    mut pending,
+                    mut frame,
+                    ix,
+                    encoding,
+                    key,
+                    Some(take removed),
+                    None,
+                )?
+                continue
+            }
+            let indexes.IndexValue(keys: take keys, ..) = take removed
+            for take row in take keys {
+                append_index_remove(tx, mut pending, ix, key, take row, mut frame)?
+            }
         }
     }
-    Ok(indexes.DeletePlan(
-        edits: take pending,
-        refund: refund,
-        frame: frame,
-        indexed: list.len(bound_records) != 0,
-    ))
+    Ok(indexes.DeletePlan(edits: take pending, refund: refund, frame: frame, indexed: indexed))
 }
 
 pkg fn apply_delete_plan[Event: inert + shareable + send](

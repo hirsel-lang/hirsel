@@ -126,18 +126,16 @@ fn stage_reply(
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[Bytes, ServeReply] {
     let answer = body(mut draft, writes)
-    if let Some(mut tx) = draft.state {
-        save_staged_reply(
-            mut tx,
-            draft.info.at,
-            complete,
-            reply_max,
-            credit,
-            streams_max,
-            take answer,
-        )
-    } else {
-        fail("store: transaction body has no active draft")
+    let at = draft.info.at
+    with_draft_tx(
+        mut draft,
+        scoped fn(mut tx: txn.TxState[Read]) -> Result[(), ServeReply] {
+            save_staged_reply(mut tx, at, complete, reply_max, credit, streams_max, answer)
+        },
+    )?
+    match take answer {
+        Ok(take output) => Ok(take output),
+        Error(take output) => Error(KeptReply(take output)),
     }
 }
 
@@ -148,23 +146,25 @@ fn save_staged_reply(
     reply_max: u64,
     credit: Option[format.KeyedCredit],
     streams_max: u64,
-    take returned: Result[Bytes, Bytes],
-) -> Result[Bytes, ServeReply] {
+    returned: Result[Bytes, Bytes],
+) -> Result[(), ServeReply] {
     match txn.take_tx_refusal(mut tx) {
         Some(Memory(problem)) => return Error(BodyStop(OutOfBytes(problem))),
         Some(Reply(problem)) => return Error(BodyStop(ReplyMax(problem))),
         None => (),
     }
-    let (success, take output) = match take returned {
-        Ok(take payload) => {
+    let (success, output) = match view returned {
+        Ok(payload) => {
             match txn.tx_abort(tx) {
-                IndexAborted(Duplicate(name)) => return Error(BodyStop(Conflict(clone(name)))),
-                IndexAborted(Drifted(name, _)) => return Error(StoreFailure(Drift(clone(name)))),
-                _ => (),
+                IndexAborted(stop) => match view stop {
+                    Duplicate(name) => return Error(BodyStop(Conflict(clone(name)))),
+                    Drifted(name, _) => return Error(StoreFailure(Drift(clone(name)))),
+                },
+                NoAbort | RefusedBody(_) => (),
             }
-            (true, take payload)
+            (true, payload)
         },
-        Error(take payload) => (false, take payload),
+        Error(payload) => (false, payload),
     }
     if list.len(output) > reply_max {
         return Error(BodyStop(ReplyMax(Capacity(
@@ -178,14 +178,9 @@ fn save_staged_reply(
         1u8
     }
     match save_reply(mut tx, at, complete, output, disposition, credit, streams_max) {
-        Ok(()) => (),
-        Error(Full(Allocation(problem))) => return Error(BodyStop(OutOfBytes(problem))),
-        Error(take problem) => return Error(StoreFailure(take problem)),
-    }
-    if success {
-        Ok(take output)
-    } else {
-        Error(KeptReply(take output))
+        Ok(()) => Ok(()),
+        Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
+        Error(take problem) => Error(StoreFailure(take problem)),
     }
 }
 
@@ -202,55 +197,55 @@ fn stage_ordered_reply(
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[Bytes, ServeReply] {
     let answer = body(mut draft, writes)
-    // The body has returned its state. Stage the reply directly on that state
+    // The body has returned its owned state. Stage the reply directly on that state
     // without moving it through another Tx or capturing the answer in a Cell.
-    if let Some(mut tx) = draft.state {
-        match txn.take_tx_refusal(mut tx) {
-            Some(Memory(problem)) => return Error(BodyStop(OutOfBytes(problem))),
-            Some(Reply(problem)) => return Error(BodyStop(ReplyMax(problem))),
-            None => (),
-        }
-        let (disposition, take output) = match take answer {
-            Ok(take payload) => {
-                match txn.tx_abort(tx) {
-                    IndexAborted(Duplicate(name)) => return Error(BodyStop(Conflict(clone(name)))),
-                    IndexAborted(
-                        Drifted(name, _),
-                    ) => return Error(StoreFailure(Drift(clone(name)))),
-                    _ => (),
-                }
-                (0u8, take payload)
-            },
-            Error(take payload) => (1u8, take payload),
-        }
-        if list.len(output) > reply_max {
-            return Error(BodyStop(ReplyMax(Capacity(
-                requested: list.len(output),
-                available: reply_max,
-            ))))
-        }
-        match txn.append_window(
-            mut tx,
-            stream,
-            grant,
-            p,
-            digest.b,
-            entry,
-            bound,
-            disposition,
-            output,
-        ) {
-            Ok(()) => (),
-            Error(Full(Allocation(problem))) => return Error(BodyStop(OutOfBytes(problem))),
-            Error(take problem) => return Error(StoreFailure(take problem)),
-        }
-        if disposition == 0 {
-            Ok(take output)
-        } else {
-            Error(KeptReply(take output))
-        }
-    } else {
-        fail("store: transaction body has no active draft")
+    with_draft_tx(
+        mut draft,
+        scoped fn(mut tx: txn.TxState[Read]) -> Result[(), ServeReply] {
+            match txn.take_tx_refusal(mut tx) {
+                Some(Memory(problem)) => return Error(BodyStop(OutOfBytes(problem))),
+                Some(Reply(problem)) => return Error(BodyStop(ReplyMax(problem))),
+                None => (),
+            }
+            let (disposition, output) = match view answer {
+                Ok(payload) => {
+                    match txn.tx_abort(tx) {
+                        IndexAborted(stop) => match view stop {
+                            Duplicate(name) => return Error(BodyStop(Conflict(clone(name)))),
+                            Drifted(name, _) => return Error(StoreFailure(Drift(clone(name)))),
+                        },
+                        NoAbort | RefusedBody(_) => (),
+                    }
+                    (0u8, payload)
+                },
+                Error(payload) => (1u8, payload),
+            }
+            if list.len(output) > reply_max {
+                return Error(BodyStop(ReplyMax(Capacity(
+                    requested: list.len(output),
+                    available: reply_max,
+                ))))
+            }
+            match txn.append_window(
+                mut tx,
+                stream,
+                grant,
+                p,
+                digest.b,
+                entry,
+                bound,
+                disposition,
+                output,
+            ) {
+                Ok(()) => Ok(()),
+                Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
+                Error(take problem) => Error(StoreFailure(take problem)),
+            }
+        },
+    )?
+    match take answer {
+        Ok(take output) => Ok(take output),
+        Error(take output) => Error(KeptReply(take output)),
     }
 }
 
@@ -311,24 +306,18 @@ fn stage_conclusion(
         keep,
         false,
         scoped fn(mut draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, ServeReply] {
-            if let Some(mut tx) = draft.state {
-                let saved: Bytes = clone(output)
-                match save_reply(
-                    mut tx,
-                    draft.info.at,
-                    complete,
-                    output,
-                    2u8,
-                    credit,
-                    streams_max,
-                ) {
-                    Ok(()) => Ok(take saved),
-                    Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
-                    Error(take problem) => Error(StoreFailure(take problem)),
-                }
-            } else {
-                fail("store: transaction body has no active draft")
-            }
+            let at = draft.info.at
+            with_draft_tx(
+                mut draft,
+                scoped fn(mut tx: txn.TxState[Read]) -> Result[Bytes, ServeReply] {
+                    let saved: Bytes = clone(output)
+                    match save_reply(mut tx, at, complete, output, 2u8, credit, streams_max) {
+                        Ok(()) => Ok(take saved),
+                        Error(Full(Allocation(problem))) => Error(BodyStop(OutOfBytes(problem))),
+                        Error(take problem) => Error(StoreFailure(take problem)),
+                    }
+                },
+            )
         },
     )
 }

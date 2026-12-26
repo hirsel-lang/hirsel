@@ -1687,6 +1687,121 @@ fn copy_branch_range(
     at += span
 }
 
+fn leaf_pair_common_prefix(a: Image, sa: u64, b: Image, sb: u64) -> u64 noalloc {
+    let a_raw = view a.raw
+    let b_raw = view b.raw
+    let pa = u16_at(a_raw, 4)
+    let pb = u16_at(b_raw, 4)
+    let ea = entry_at(a, sa)
+    let eb = entry_at(b, sb)
+    let la = pa + u16_at(a_raw, ea)
+    let lb = pb + u16_at(b_raw, eb)
+    let limit_len = order.min(la, lb)
+    let mut i = 0u64
+    let p_min = order.min(pa, pb)
+    if p_min != 0 {
+        let m = common_prefix(
+            list.slice(a_raw, HEADER, HEADER + p_min),
+            list.slice(b_raw, HEADER, HEADER + p_min),
+        )
+        if m < p_min {
+            return m
+        }
+        i = p_min
+    }
+    if i < limit_len && pa != pb {
+        if pa > pb {
+            let mid = order.min(pa, limit_len)
+            let m = common_prefix(
+                list.slice(a_raw, HEADER + i, HEADER + mid),
+                list.slice(b_raw, eb + 2 + (i - pb), eb + 2 + (mid - pb)),
+            )
+            if m < mid - i {
+                return i + m
+            }
+            i = mid
+        } else {
+            let mid = order.min(pb, limit_len)
+            let m = common_prefix(
+                list.slice(a_raw, ea + 2 + (i - pa), ea + 2 + (mid - pa)),
+                list.slice(b_raw, HEADER + i, HEADER + mid),
+            )
+            if m < mid - i {
+                return i + m
+            }
+            i = mid
+        }
+    }
+    if i < limit_len {
+        i += common_prefix(
+            list.slice(a_raw, ea + 2 + (i - pa), ea + 2 + (limit_len - pa)),
+            list.slice(b_raw, eb + 2 + (i - pb), eb + 2 + (limit_len - pb)),
+        )
+    }
+    i
+}
+
+fn leaves_fit(left: Image, right: Image) -> bool noalloc {
+    let na = count(left)
+    let nb = count(right)
+    let n = na + nb
+    let width = uncompressed_width(left) + uncompressed_width(right)
+    let p = leaf_pair_common_prefix(left, 0, right, nb - 1)
+    legal(0, n, compressed(width, n, p))
+}
+
+fn can_skip_leaf_merge(
+    root: Page,
+    size: u64,
+    touched: List[(u64, List[PagePiece])],
+    t: u64,
+    piece_idx: u64,
+) -> bool noalloc {
+    let item = view touched[t]
+    let slot = item.0
+    let piece_img = view item.1[piece_idx].root.image
+    if piece_idx + 1 < list.len(item.1) {
+        return !leaves_fit(piece_img, item.1[piece_idx + 1].root.image)
+    }
+    let mut s = slot + 1
+    let mut nt = t + 1
+    while s < size limit size {
+        if nt < list.len(touched) && touched[nt].0 == s {
+            if list.len(touched[nt].1) != 0 {
+                return !leaves_fit(piece_img, touched[nt].1[0u64].root.image)
+            }
+            nt += 1
+            s += 1
+        } else {
+            return match view root.kids[s] {
+                HotPage(kid) => !leaves_fit(piece_img, kid.image),
+                ColdPage(_) => false,
+            }
+        }
+    }
+    if piece_idx > 0 {
+        return !leaves_fit(item.1[piece_idx - 1].root.image, piece_img)
+    }
+    let mut ps = slot
+    let mut pt = t
+    while ps > 0 limit size {
+        ps -= 1
+        if pt > 0 && touched[pt - 1].0 == ps {
+            pt -= 1
+            let pn = list.len(touched[pt].1)
+            if pn != 0 {
+                return !leaves_fit(touched[pt].1[pn - 1].root.image, piece_img)
+            }
+        } else {
+            return match view root.kids[ps] {
+                HotPage(kid) => !leaves_fit(kid.image, piece_img),
+                ColdPage(_) => false,
+            }
+        }
+    }
+    false
+}
+
 fn edit_batch_branch(
     root: Arc[Page],
     touched: List[(u64, List[PagePiece])],
@@ -1710,12 +1825,30 @@ fn edit_batch_branch(
         }
     }
     let p = u16_at(old_raw, 4)
+    let old_heap = u32_at(old_raw, 16)
     let mut width = list.len(old_raw)
     let mut edges = size
+    let mut all_single = true
+    let mut has_shrunk_leaf = false
     for item in touched {
+        let slot = item.0
         let n = list.len(item.1)
-        if n == 0 || (n > 1 && size < 2) {
-            return Ok(None)
+        if n == 0 {
+            if slot <= 1 || slot + 1 >= size {
+                return Ok(None)
+            }
+            all_single = false
+            let src_off = u16_at(old_raw, old_heap + 2 * slot)
+            let suf = u16_at(old_raw, src_off)
+            edges -= 1
+            width -= 4 + BRANCH_BYTES + suf
+            continue
+        }
+        if n > 1 {
+            if size < 2 {
+                return Ok(None)
+            }
+            all_single = false
         }
         for i in 0 .. n {
             let piece = view item.1[i]
@@ -1726,9 +1859,12 @@ fn edit_batch_branch(
                 }
                 // Greedy packing filled each child up to the next key, so middle
                 // split pieces and a rightmost tail can never join a neighbor.
-                let no_merge_piece = i != 0 && (i + 1 < n || item.0 + 1 == size)
+                let no_merge_piece = i != 0 && (i + 1 < n || slot + 1 == size)
                 if !no_merge_piece && stamp(image) >= first && sealed_size(image) < TARGET / 4 {
-                    return Ok(None)
+                    if child_level != 0 {
+                        return Ok(None)
+                    }
+                    has_shrunk_leaf = true
                 }
             }
             if i != 0 {
@@ -1745,15 +1881,32 @@ fn edit_batch_branch(
                 }
                 edges += 1
                 width += 4 + BRANCH_BYTES + list.len(piece.separator) - p
-                if !legal(lvl, edges, width) {
+            }
+        }
+    }
+    if (edges < 2 && size >= 2) || !legal(lvl, edges, width) {
+        return Ok(None)
+    }
+    if has_shrunk_leaf {
+        for t in 0 .. list.len(touched) {
+            let item = view touched[t]
+            let slot = item.0
+            let n = list.len(item.1)
+            for i in 0 .. n {
+                let image = view item.1[i].root.image
+                let no_merge_piece = i != 0 && (i + 1 < n || slot + 1 == size)
+                if !no_merge_piece
+                    && stamp(image) >= first
+                    && sealed_size(image) < TARGET / 4
+                    && !can_skip_leaf_merge(root, size, touched, t, i) {
                     return Ok(None)
                 }
             }
         }
     }
     let id = take_stamp(mut next)?
-    // Fast in-place child replacement when no child split.
-    if edges == size {
+    // Fast in-place child replacement when every touched child stayed single.
+    if all_single {
         let mut draft = copy_with_exact_stamp(root, id)
         option.unwrap(arc.with_unique(
             mut draft,
@@ -1785,7 +1938,7 @@ fn edit_batch_branch(
         ))
         return Ok(Some(one_trim_piece(draft)))
     }
-    // Single-pass branch emit when one or more children split within TARGET.
+    // Single-pass branch emit when children split or empty within TARGET.
     let slot_start = width - 2 * edges
     let mut raw: Bytes = list.with_capacity(width)
     list.fill(mut raw, width, 0)
@@ -1801,7 +1954,6 @@ fn edit_batch_branch(
     let mut old_removed_charge = 0u64
     let mut new_added_rows = 0u64
     let mut new_added_charge = 0u64
-    let old_heap = u32_at(old_raw, 16)
     for item in touched {
         let slot = item.0
         if slot > cur {
@@ -1809,7 +1961,6 @@ fn edit_batch_branch(
             out_slot += slot - cur
             cur = slot
         }
-        // Copy slot's original key suffix and write P_0's updated Branch cell.
         let src_off = u16_at(old_raw, old_heap + 2 * slot)
         let suf = u16_at(old_raw, src_off)
         let old_cell = src_off + 2 + suf
@@ -1821,6 +1972,11 @@ fn edit_batch_branch(
             old_removed_charge,
             list.word_le(old_raw, old_cell + PTR_BYTES + 8),
         )
+        if list.len(item.1) == 0 {
+            cur = slot + 1
+            continue
+        }
+        // Copy slot's original key suffix and write P_0's updated Branch cell.
         put16(mut raw, slot_start + 2 * out_slot, at)
         list.copy_from_slice(mut raw, at, list.slice(old_raw, src_off, old_cell))
         let p0 = view item.1[0u64].root

@@ -21,9 +21,9 @@ type WriterScratch {
     // Profiling identities span batches and turns run outside one.
     serial: prof.Word,
     linked_serial: prof.Word,
-    trims: List[txn.StreamTrim],
-    call_text: Bytes,
-    call_key: Bytes,
+    trims: Option[List[txn.StreamTrim]],
+    call_text: Option[Bytes],
+    call_key: Option[Bytes],
 }
 
 fn empty_writer_scratch() -> WriterScratch {
@@ -31,9 +31,9 @@ fn empty_writer_scratch() -> WriterScratch {
         scratch: None,
         serial: prof.word(0u64),
         linked_serial: prof.word(0u64),
-        trims: list.new(),
-        call_text: list.new(),
-        call_key: list.new(),
+        trims: None,
+        call_text: None,
+        call_key: None,
     )
 }
 
@@ -76,10 +76,10 @@ type ActiveTurnBatch {
     resident: Option[ResidentTurn],
 }
 
-type TurnBatch = BatchIdle(TurnStreamPool) | BatchActive(ActiveTurnBatch)
+type TurnBatch = BatchIdle(Option[TurnStreamPool]) | BatchActive(ActiveTurnBatch)
 
-fn empty_turn_batch() -> TurnBatch {
-    BatchIdle(TurnStreamPool(edits: list.new(), order: list.new()))
+fn empty_turn_batch() -> TurnBatch noalloc {
+    BatchIdle(None)
 }
 
 fn clear_into_pool(take streams: TurnStreamIndex) -> TurnStreamPool {
@@ -235,10 +235,12 @@ pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
     } else {
         NoFollowers
     }
-    let BatchIdle(
-        TurnStreamPool(edits: take edits, order: take slots),
-    ) = replace(mut db.turn_batch, empty_turn_batch()) else {
+    let BatchIdle(take maybe_pool) = replace(mut db.turn_batch, empty_turn_batch()) else {
         fail("store: turn batch already active")
+    }
+    let (take edits, take slots) = match take maybe_pool {
+        Some(TurnStreamPool(edits: take e, order: take s)) => (take e, take s),
+        None => (list.new(), list.new()),
     }
     db
         .turn_batch = BatchActive(ActiveTurnBatch(
@@ -317,11 +319,15 @@ fn flush_turn_batch_inner(
             }
             let group = journal.draft_group(directory)
             let buffer = journal.group_buffer(group)
-            let mut active = cell.replace(buffer, list.new())
-            if list.len(active) > keep_end {
-                list.truncate(mut active, keep_end)
-            }
-            cell.set(buffer, take active)
+            cell.with(
+                buffer,
+                keep_end,
+                fn(mut active: Bytes, take end: u64) {
+                    if list.len(active) > end {
+                        list.truncate(mut active, end)
+                    }
+                },
+            )
             if staged_frames > 0u32 {
                 journal.publish_batch_mark(group, staged_frames, staged_bytes, staged_last_seq)
             }
@@ -361,7 +367,7 @@ fn flush_turn_batch_inner(
     ) = replace(mut db.turn_batch, empty_turn_batch()) else {
         fail("store: active batch lost during flush")
     }
-    db.turn_batch = BatchIdle(clear_into_pool(take streams))
+    db.turn_batch = BatchIdle(Some(clear_into_pool(take streams)))
     if prof.enabled() {
         prof.mark(
             prof.STAGE_STORE,
@@ -575,8 +581,8 @@ fn coalesce_turn_stream_edits(mut tb: TurnStreamIndex, mut replies: pages.DataRo
     for i in 0u64 .. order.min(count, 2u64) {
         coalesce_turn_stream_edit(mut tb, pages.take_data_row(mut replies, i))
     }
-    if count > 2u64 {
-        for take row in replace(mut replies.rest, list.new()) {
+    if let Some(take rest) = replace(mut replies.rest, None) {
+        for take row in take rest {
             coalesce_turn_stream_edit(mut tb, take row)
         }
     }
@@ -900,7 +906,10 @@ pub fn serve_ordered_in_turn(
     if reply_max > types.FORMAT_VALUE_MAX {
         return Ok(TurnBusy)
     }
-    let mut trims = replace(mut db.writer_scratch.trims, list.new())
+    let mut trims = match replace(mut db.writer_scratch.trims, None) {
+        Some(take held) => take held,
+        None => list.new(),
+    }
     list.clear(mut trims)
     let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
     let maximum = txn.window_entry_charge(stream, key_size, reply_max)
@@ -1015,15 +1024,22 @@ pub fn serve_ordered_in_turn(
         None
     }
     let long_key = list.len(entry) > txn.WINDOW_CALL_KEY_MAX
-    if long_key && db.writer_scratch.call_text != entry {
-        db.writer_scratch.call_key = txn.window_call_key(entry)
-        db.writer_scratch.call_text = clone(entry)
-    }
-    let cached = replace(mut db.writer_scratch.call_key, list.new())
-    let call_key = if long_key {
-        view cached
+    let cached = if long_key {
+        let same_text = match view db.writer_scratch.call_text {
+            Some(prev) => prev == entry,
+            None => false,
+        }
+        if !same_text {
+            db.writer_scratch.call_key = Some(txn.window_call_key(entry))
+            db.writer_scratch.call_text = Some(clone(entry))
+        }
+        replace(mut db.writer_scratch.call_key, None)
     } else {
-        view entry
+        None
+    }
+    let call_key = match view cached {
+        Some(k) => k,
+        None => view entry,
     }
     let mut step = run_ordered_in_turn_once(
         mut db,
@@ -1044,7 +1060,9 @@ pub fn serve_ordered_in_turn(
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
     if let OrderedRetryExact = view step {
         if let Error(take problem) = flush_turn_batch(mut db) {
-            db.writer_scratch.call_key = take cached
+            if let Some(take held) = take cached {
+                db.writer_scratch.call_key = Some(take held)
+            }
             return Error(Before(take problem, None))
         }
         let retry_span = if option.is_some(plan.trace) {
@@ -1068,12 +1086,14 @@ pub fn serve_ordered_in_turn(
             body,
         )
     }
-    db.writer_scratch.call_key = take cached
+    if let Some(take held) = take cached {
+        db.writer_scratch.call_key = Some(take held)
+    }
     match take step {
         OrderedDone(take result) => {
             if turn_batch_active(db) && list.len(grant.trims) <= 1 {
                 let txn.WindowGrant(trims: take used, ..) = take grant
-                db.writer_scratch.trims = take used
+                db.writer_scratch.trims = Some(take used)
             }
             take result
         },
@@ -1222,7 +1242,7 @@ fn run_draft_in_turn_once[R, A](
                         CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
                         take outcome,
                         take prepared,
-                        list.new(),
+                        None,
                         match view db.writer_scratch.scratch {
                             Some(s) => Some(view s.prepared),
                             None => None,
