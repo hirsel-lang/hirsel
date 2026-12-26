@@ -1591,6 +1591,8 @@ static uint8_t indexed_idle(Word ctx, Word config, Word out) {
 enum { RING_UNITS = 4, RING_ROUNDS = 12, RING_HOPS = 200, FAIR_SIBLINGS = 8, FAIR_MAX = 4000 };
 static Channel ring_ch[RING_UNITS];
 static Channel fair_ab, fair_ba, fair_ready;
+static Channel replies[2];
+static atomic_uint reply_order;
 static Channel pre_req, pre_rep;
 static Channel flush_ch;
 static atomic_uint fair_fifo_done, fair_ping_rounds, fair_rounds_at_fifo, fair_held;
@@ -1625,6 +1627,14 @@ static uint8_t ring_relay(Word ctx, Word *result, Word *input) {
         assert(hirsel_core_send(ctx, ring_ch[(idx + 1) % RING_UNITS].sender, &next_v, 0).kind == 1);
     }
     *result = idx;
+    return 0;
+}
+
+static uint8_t wait_reply(Word ctx, Word *result, Word *input) {
+    Word i = *input, v = i;
+    assert(hirsel_core_send(ctx, fair_ready.sender, &v, 0).kind == 1);
+    assert(hirsel_core_receive(ctx, replies[i].receiver, &v, 0).kind == 1 && v == i);
+    *result = atomic_fetch_add(&reply_order, 1);
     return 0;
 }
 
@@ -1688,11 +1698,11 @@ static uint8_t fair_sibling(Word ctx, Word *result, Word *input) {
 // starve ready units. Every other worker is held while the pair runs, so one
 // worker must also reach the units queued on its peers. The round count then
 // depends on the scheduler alone, never on when the system runs a thread.
-static uint8_t lifo_handoff_test(Word ctx, Word config, Word out) {
+static uint8_t handoff_test(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     // Phase 0: root thread sends a wake to a parked pool unit BEFORE the root
     // has ever yielded and been published to the pool. Must never hijack worker
-    // 0's private LIFO slot while worker 0 is sleeping.
+    // 0's private handoffs while worker 0 is sleeping.
     pre_req = hirsel_core_channel_new(ctx, 1, words.input, 0);
     pre_rep = hirsel_core_channel_new(ctx, 1, words.input, 0);
     assert(pre_req.sender && pre_rep.sender);
@@ -1742,6 +1752,30 @@ static uint8_t lifo_handoff_test(Word ctx, Word config, Word out) {
     assert(width <= 5);
     for (Word i = 1; i < width; ++i) holders[i - 1] = launch(ctx, fair_hold, i, 4096);
     while (atomic_load(&fair_held) + 1 < width) sched_yield();
+    // The only available worker parks both callers and sends both replies.
+    // A second reply must not send the first to a held peer. Repeat so a
+    // periodic steal coinciding with the first wake cannot mask a reversal.
+    for (unsigned wave = 0; wave < 2; ++wave) {
+        Word callers[2];
+        atomic_store(&reply_order, 0);
+        for (Word i = 0; i < 2; ++i) {
+            replies[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+            assert(replies[i].sender && replies[i].receiver);
+            callers[i] = launch(ctx, wait_reply, i, 4096);
+            Word v;
+            assert(hirsel_core_receive(ctx, fair_ready.receiver, &v, 0).kind == 1 && v == i);
+            await_park(callers[i]);
+        }
+        for (Word i = 0; i < 2; ++i) {
+            Word v = i;
+            assert(hirsel_core_send(ctx, replies[i].sender, &v, 0).kind == 1);
+        }
+        for (Word i = 0; i < 2; ++i) {
+            assert(collect(ctx, callers[i]) == i);
+            hirsel_core_sender_drop(replies[i].sender);
+            assert(!hirsel_core_receiver_drop(ctx, replies[i].receiver));
+        }
+    }
     Word pong = launch(ctx, fair_pong, 0, 8192);
     Word ping = launch(ctx, fair_ping, 0, 8192);
     Word go = 0;
@@ -1765,7 +1799,7 @@ static uint8_t lifo_handoff_test(Word ctx, Word config, Word out) {
     assert(!hirsel_core_receiver_drop(ctx, fair_ba.receiver));
     assert(!hirsel_core_receiver_drop(ctx, fair_ready.receiver));
 
-    // Phase 3 (multi-worker): waking a parked peer into private lifo_slot and
+    // Phase 3 (multi-worker): waking a parked peer into a private handoff and
     // then continuing without parking must flush the peer to an idle worker
     // after the turn so a busy unit cannot hold a woken peer hostage.
     if (width > 1) {
@@ -1825,7 +1859,7 @@ int main(void) {
         width = input[35] = w;
         created = joined = 0;
         cancel_at = monotonic() + 20000000000UL;
-        assert(!hirsel_core_os_run(input, 0, lifo_handoff_test));
+        assert(!hirsel_core_os_run(input, 0, handoff_test));
         assert(created == width && joined == width);
         created = joined = 0;
         assert(!hirsel_core_os_run(input, 0, indexed_idle));

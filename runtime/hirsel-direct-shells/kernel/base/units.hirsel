@@ -2,7 +2,7 @@
 // spills directly to ready, never dropping a wake.
 // Line 0 holds all shared queue state under `mutex`; Line 1 holds immutable
 // identity fields; Line 2 holds strictly worker-private hot fields so remote
-// posts never false-share with LIFO/PRNG/cursor updates.
+// posts never false-share with handoff/PRNG/cursor updates.
 type Worker {
     mutex: u64,
     ready: u64,
@@ -11,14 +11,15 @@ type Worker {
     last: u64,
     depth: u64,
     queued: u64,
-    queue_padding: u64,
+    alternate: u64,
     pool: u64,
     index: u64,
     thread: u64,
     read_padding: Inline[u64, 5],
-    alternate: u64,
-    lifo_slot: u64,
-    lifo_budget: u64,
+    handoffs: u64,
+    handoff_tail: u64,
+    handoff_depth: u32,
+    handoff_budget: u32,
     rng: u64,
     spawn_cursor: u64,
     running: u64,
@@ -558,55 +559,36 @@ fn returning_worker(unit: u64) -> u64 noalloc {
     out
 }
 
+// Keep a burst of parked wakes in order on the dispatcher that made them
+// ready. Sending the first to a peer on the second wake lets later replies
+// run ahead of it repeatedly. The existing handoff limit bounds both the
+// private FIFO and the number of turns before checking competing work.
 @private_kernel
-fn flush_lifo_to_peer(pool: u64, w: u64, slot: u64) noalloc {
-    let rv = rt.borrow_mut(Worker, w)
-    rv.lifo_slot = 0
-    rv.lifo_budget = 32
-    let count = rt.load64(pool + rt.offset_of(Pool, count))
-    let flush_w = if count <= 1 {
-        w
-    } else {
-        let mut idx = rv.spawn_cursor
-        if idx >= count || idx == rv.index {
-            idx = if rv.index + 1 < count {
-                rv.index + 1
-            } else {
-                0
-            }
-        }
-        let next = idx + 1
-        rv.spawn_cursor = if next >= count {
-            0
-        } else {
-            next
-        }
-        worker_at(pool, idx)
-    }
-    spin_lock(flush_w)
-    post_transit_unit(flush_w, slot, count > 1)
-    spin_unlock(flush_w)
+fn handoff_limit() -> u32 noalloc {
+    32u32
 }
 
-// Evaluates LIFO handoff eligibility for a parked wake from `returning`.
-// Returns: 0 = FIFO (no extra wake), 1 = LIFO handoff, 2 = fan-out flushed
-// a prior LIFO slot to a peer worker (caller must wake the pool).
+// The dispatcher owns the private list and holds its public queue lock.
 @private_kernel
-fn prepare_lifo(pool: u64, returning: u64) -> u64 noalloc {
-    let mut mode = 0
-    if rt.load64(returning + rt.offset_of(Worker, pool)) == pool {
-        let prev_lifo = rt.load64(returning + rt.offset_of(Worker, lifo_slot))
-        if prev_lifo != 0 {
-            // Fan-out exhausts the handoff budget and makes both units stealable.
-            flush_lifo_to_peer(pool, returning, prev_lifo)
-            if rt.load64(pool + rt.offset_of(Pool, count)) > 1 {
-                mode = 2
-            }
-        } else if rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) == 0 {
-            mode = 1
-        }
+fn publish_handoffs(w: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let count = rt.u64(a.handoff_depth)
+    while a.handoffs != 0 {
+        let task = unlink_head(w + rt.offset_of(Worker, handoffs))
+        post_transit_unit(w, task, false)
     }
-    mode
+    a.handoff_depth = 0u32
+    count
+}
+
+// A dispatcher continuing with runnable work cannot keep earlier wakes
+// private. Publish them before its next task turn and wake available peers.
+@private_kernel
+fn share_handoffs(w: u64, pool: u64) noalloc {
+    spin_lock(w)
+    let count = publish_handoffs(w)
+    spin_unlock(w)
+    wake_pool_n(pool, count)
 }
 
 @private_kernel
@@ -625,30 +607,30 @@ fn claim_parked(pool: u64, task: u64, claim_slot: u64, claim: u64, next: u64) ->
 fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
     let claim_slot = task + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
     let mut claim = rt.atomic_load64(claim_slot, Acquire)
-    let lifo_mode = if returning != 0 && (claim & (1 << 19)) != 0 {
-        prepare_lifo(pool, returning)
-    } else {
-        0
-    }
-    let use_lifo = lifo_mode == 1
-    let mut owed = if lifo_mode == 2 {
-        pool
-    } else {
-        0
-    }
+    let handoff = returning != 0
+        && (claim & (1 << 19)) != 0
+        && rt.borrow(Worker, returning).pool == pool
+        && rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) == 0
+    let mut owed = 0
     let mut retry = true
     while retry {
         if (claim & ((1 << 16) | (1 << 18))) == ((1 << 16) | (1 << 18)) {
             // Pair with the exchange on transit -> running or queued.
             rt.fence(SeqCst)
             retry = rt.atomic_load64(claim_slot, Acquire) != claim
-        } else if use_lifo && (claim & (1 << 19)) != 0 {
+        } else if handoff && (claim & (1 << 19)) != 0 {
             let r = rt.borrow_mut(Worker, returning)
             let next = (claim & 0xfffffffffff00000) | (1 << 16) | (1 << 18) | r.index
             retry = !claim_parked(pool, task, claim_slot, claim, next)
             if !retry {
-                r.lifo_slot = task
-                if rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) != 0 {
+                link_unit(returning + rt.offset_of(Worker, handoffs), task)
+                r.handoff_depth = r.handoff_depth + 1u32
+                if r.handoff_depth == handoff_limit() {
+                    spin_lock(returning)
+                    let published = publish_handoffs(returning)
+                    spin_unlock(returning)
+                    owed = pool
+                } else if rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) != 0 {
                     owed = pool
                 }
             }
@@ -657,7 +639,7 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
             spin_lock(w)
             if (claim & (1 << 19)) != 0 {
                 // The sole dispatcher already holds the queue lock and is
-                // itself the only possible private-slot producer. Otherwise
+                // itself the only possible handoff producer. Otherwise
                 // a handoff can take this generation without the queue lock.
                 let sole = w == returning && rt.load64(pool + rt.offset_of(Pool, count)) == 1
                 retry = if sole && (claim & (1 << 18)) == 0 {
@@ -746,7 +728,7 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
             retry = rt.atomic_cas64(claim_slot, running, waiting, AcqRel) != running
         }
     }
-    let mut flushed = false
+    let mut flushed = 0
     while retry {
         retry = false
         spin_lock(w)
@@ -758,12 +740,7 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
         let mut size = 0
         if deadline == 0 {
             post_unit(w, t, false)
-            let stray = rt.load64(w + rt.offset_of(Worker, lifo_slot))
-            if stray != 0 {
-                rt.store64(w + rt.offset_of(Worker, lifo_slot), 0)
-                post_transit_unit(w, stray, false)
-                flushed = true
-            }
+            flushed = publish_handoffs(w)
         } else if deadline == 0xffffffffffffffff {
             rt.atomic_store64(claim_slot, waiting, Release)
         } else {
@@ -787,8 +764,8 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
             grow_timers(timers, size)
         }
     }
-    if flushed {
-        notify_pool(pool)
+    if flushed != 0 {
+        wake_pool_n(pool, flushed)
     }
     // Another worker may already have run the unit to its end.
     if has_idling(rt.load64(pool)) {
@@ -1014,32 +991,27 @@ fn ready_after_wake(pool: u64) -> bool noalloc {
 // Bounds consecutive handoffs while any worker's queue holds a unit, since the
 // peer that owns it can still be waiting for a core.
 @private_kernel
-fn pop_lifo(w: u64, pool: u64, timers: u64) -> u64 noalloc {
+fn pop_handoff(w: u64, pool: u64, timers: u64) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
-    let slot = a.lifo_slot
-    a.lifo_slot = 0
-    if a.lifo_budget == 32
+    if a.handoff_budget == handoff_limit()
         && rt.atomic_load64(ready_map(pool), Acquire) == 0
         && first_timer(timers) == 0 {
-        a.lifo_budget = 0
+        a.handoff_budget = 0u32
     }
-    if a.lifo_budget < 32 {
-        a.lifo_budget = a.lifo_budget + 1
+    if a.handoff_budget < handoff_limit() {
+        a.handoff_budget = a.handoff_budget + 1u32
+        let slot = unlink_head(w + rt.offset_of(Worker, handoffs))
+        a.handoff_depth = a.handoff_depth - 1u32
         let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
         let gen = (rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000) + (1 << 20)
-        // SeqCst exchange pairs with notify_claim's Dekker fence on READY_LIFO.
+        // SeqCst exchange pairs with notify_claim's Dekker fence on READY_TRANSIT.
         let prev = rt.atomic_exchange64(claim_slot, gen | (1 << 17) | a.index, SeqCst)
         slot
     } else {
-        a.lifo_budget = 0
-        // Claim the older unit before this one joins the queue behind it.
+        a.handoff_budget = 0u32
+        // Give older public work its turn before publishing this batch.
         let t = find_unit(w, pool, a.index)
-        spin_lock(w)
-        post_transit_unit(w, slot, false)
-        spin_unlock(w)
-        if t != 0 {
-            notify_pool(pool)
-        }
+        share_handoffs(w, pool)
         t
     }
 }
