@@ -4,28 +4,36 @@
 // MEM-24 reserves the initial task and its primary cause cell before main.
 pub const ENTRY_CHARGE: u64 = 256 + 32
 
-const EDGE_PATH: u8 = 0
+type PublishedSource =
+    StoreSource
+    | ArchiveSource(String)
+    | UrlSource(String)
+    | RegistrySource(String)
+    | GitSource(url: String, rev: String, dir: Option[String])
 
-const EDGE_TOOLCHAIN: u8 = 1
-
-const EDGE_PUBLISHED: u8 = 2
-
-const EDGE_OPEN: u8 = 3
+type MemberEdgeKind =
+    ToolchainEdge(id: String, name: String)
+    | OpenEdge
+    | PathEdge(
+        id: String,
+        name: String,
+        base: String,
+        path: String,
+        auth: GrantSet,
+        auth_span: source.lex.Span,
+    )
+    | PublishedEdge(
+        id: String,
+        name: String,
+        root: String,
+        source: PublishedSource,
+        auth: GrantSet,
+        auth_span: source.lex.Span,
+    )
 
 type MemberEdge {
     alias: String,
-    id: String,
-    name: String,
-    path: String,
-    // The directory `path` is relative to: the declaring member's, or `.` for
-    // a binding inherited from the workspace's `dependencies`.
-    base: String,
-    root: String,
-    git: Option[source.lock.LockSource],
-    remote: Option[source.lock.LockSource],
-    kind: u8,
-    auth: GrantSet,
-    auth_span: source.lex.Span
+    kind: MemberEdgeKind,
 }
 
 pub type DirGrant: key {
@@ -1121,26 +1129,41 @@ fn frozen_members(
     for i in 0u64 .. list.len(rows) {
         let mut aliases: List[source.syntax.Binding] = ir.empty_list()
         for e in rows[i].edges {
-            if e.kind == EDGE_PATH {
-                let (_, p) = edge_target(rows, by_id, e.base, e.id, e.path)?
-                ir.push(mut aliases, source.syntax.Binding(alias: ir.dup(e.alias), package: p))
-            } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
-                ir.push(
-                    mut aliases,
-                    source.syntax.Binding(alias: ir.dup(e.alias), package: STD_PACKAGE),
-                )
+            match view e.kind {
+                PathEdge(id: id, base: base, path: path, ..) => {
+                    let (_, p) = edge_target(rows, by_id, base, id, path)?
+                    ir.push(mut aliases, source.syntax.Binding(alias: ir.dup(e.alias), package: p))
+                },
+                ToolchainEdge(id: id, ..) => {
+                    if id == "std@1" {
+                        ir.push(
+                            mut aliases,
+                            source.syntax.Binding(alias: ir.dup(e.alias), package: STD_PACKAGE),
+                        )
+                    }
+                },
+                PublishedEdge(..) | OpenEdge => {},
             }
         }
         if test && i == head {
             for e in rows[i].test_edges {
-                if e.kind == EDGE_PATH {
-                    let (_, p) = edge_target(rows, by_id, e.base, e.id, e.path)?
-                    ir.push(mut aliases, source.syntax.Binding(alias: ir.dup(e.alias), package: p))
-                } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
-                    ir.push(
-                        mut aliases,
-                        source.syntax.Binding(alias: ir.dup(e.alias), package: STD_PACKAGE),
-                    )
+                match view e.kind {
+                    PathEdge(id: id, base: base, path: path, ..) => {
+                        let (_, p) = edge_target(rows, by_id, base, id, path)?
+                        ir.push(
+                            mut aliases,
+                            source.syntax.Binding(alias: ir.dup(e.alias), package: p),
+                        )
+                    },
+                    ToolchainEdge(id: id, ..) => {
+                        if id == "std@1" {
+                            ir.push(
+                                mut aliases,
+                                source.syntax.Binding(alias: ir.dup(e.alias), package: STD_PACKAGE),
+                            )
+                        }
+                    },
+                    PublishedEdge(..) | OpenEdge => {},
                 }
             }
         }
@@ -1348,33 +1371,32 @@ fn workspace_paths(data: Bytes, include_root: bool) -> Result[Option[List[String
 
 // One row for each package, then one for each further archive path that a member names for it.
 fn record_published(
-    edge: MemberEdge,
+    id: String,
+    root: String,
+    path: String,
     mut required: List[PublishedArchive],
     mut idx: Map[String, u64],
 ) -> Result[(), String] {
-    if let Some(k) = name_index(idx, edge.id) {
-        if required[k].root != edge.root {
+    if let Some(k) = name_index(idx, id) {
+        if required[k].root != root {
             return Error("conflicting published root")
         }
-        if string.is_empty(edge.path) {
+        if string.is_empty(path) {
             return Ok(())
         }
         if string.is_empty(required[k].path) {
-            required[k].path = ir.dup(edge.path)
+            required[k].path = ir.dup(path)
             return Ok(())
         }
         for row in required {
-            if row.id == edge.id && row.path == edge.path {
+            if row.id == id && row.path == path {
                 return Ok(())
             }
         }
     } else {
-        index_name(mut idx, ir.dup(edge.id), list.len(required))
+        index_name(mut idx, ir.dup(id), list.len(required))
     }
-    ir.push(
-        mut required,
-        PublishedArchive(id: ir.dup(edge.id), root: ir.dup(edge.root), path: ir.dup(edge.path)),
-    )
+    ir.push(mut required, PublishedArchive(id: ir.dup(id), root: ir.dup(root), path: ir.dup(path)))
     Ok(())
 }
 
@@ -1513,75 +1535,102 @@ fn member_plan_located(
             }
         }
         for edge in all_edges {
-            if edge.kind == EDGE_PUBLISHED {
-                if !allow_published {
-                    return Error(ir.cat2(cfg, ":1: expected Path or Toolchain binding"))
-                }
-                if let Some(loc) = view edge.git {
-                    let Some(pin) = source.lock.parse_root_str(edge.root) else {
-                        return Error("invalid Git package root")
-                    }
-                    ir.push(mut git, (ir.dup(loc), pin))
-                }
-                record_published(edge, mut published, mut pub_idx)
-                    ?=> |why| ir.cat3(cfg, ":1: ", why)
-                ir.push(
-                    mut pub_ceilings,
-                    PublishedCeiling(
-                        manifest: ir.dup(cfg),
-                        alias: ir.dup(edge.alias),
-                        target_id: ir.dup(edge.id),
-                        allowed: edge.auth,
-                        span: edge.auth_span,
-                    ),
-                )
-            } else if edge.kind == EDGE_TOOLCHAIN {
-                if edge.id == "std@1" {
-                    needs_std = true
-                } else {
+            match view edge.kind {
+                PublishedEdge(
+                    id: id,
+                    root: root,
+                    source: src,
+                    auth: auth,
+                    auth_span: auth_span,
+                    ..,
+                ) => {
                     if !allow_published {
-                        return Error(ir.cat2(cfg, ":1: unsupported toolchain binding"))
+                        return Error(ir.cat2(cfg, ":1: expected Path or Toolchain binding"))
                     }
-                    if !is_toolchain_member_name(edge.name) {
-                        return Error(ir.cat6(
-                            cfg,
-                            ":1: dependencies.",
-                            edge.alias,
-                            ": ",
-                            edge.name,
-                            " is not a toolchain package",
-                        ))
+                    let archive = match src {
+                        GitSource(url: url, rev: rev, dir: dir) => {
+                            let Some(pin) = source.lock.parse_root_str(root) else {
+                                return Error("invalid Git package root")
+                            }
+                            ir.push(
+                                mut git,
+                                (
+                                    source.lock.Git(
+                                        url: ir.dup(url),
+                                        rev: ir.dup(rev),
+                                        dir: ir.dup(dir),
+                                    ),
+                                    pin,
+                                ),
+                            )
+                            ir.empty_text()
+                        },
+                        ArchiveSource(path) => ir.dup(path),
+                        StoreSource | UrlSource(_) | RegistrySource(_) => ir.empty_text(),
                     }
-                    if edge.id != ir.cat2(edge.name, "@1") {
-                        return Error(ir.cat7(
-                            cfg,
-                            ":1: dependencies.",
-                            edge.alias,
-                            ": the toolchain has ",
-                            edge.name,
-                            "@1, not ",
-                            edge.id,
-                        ))
-                    }
-                    record_published(edge, mut published, mut pub_idx)
+                    record_published(id, root, archive, mut published, mut pub_idx)
                         ?=> |why| ir.cat3(cfg, ":1: ", why)
-                }
-            } else if edge.kind == EDGE_OPEN {
-                return Error(ir.cat2(cfg, ":1: expected Path or Toolchain binding"))
-            } else {
-                if let Some(j) = name_index(by_id, edge.id) {
-                    let k = j + 2
                     ir.push(
-                        mut ceilings,
-                        DependencyCeiling(
+                        mut pub_ceilings,
+                        PublishedCeiling(
                             manifest: ir.dup(cfg),
                             alias: ir.dup(edge.alias),
-                            target: ir.narrow(k),
-                            allowed: edge.auth,
-                            span: edge.auth_span,
+                            target_id: ir.dup(id),
+                            allowed: auth,
+                            span: auth_span,
                         ),
                     )
-                }
+                },
+                ToolchainEdge(id: id, name: name) => {
+                    if id == "std@1" {
+                        needs_std = true
+                    } else {
+                        if !allow_published {
+                            return Error(ir.cat2(cfg, ":1: unsupported toolchain binding"))
+                        }
+                        if !is_toolchain_member_name(name) {
+                            return Error(ir.cat6(
+                                cfg,
+                                ":1: dependencies.",
+                                edge.alias,
+                                ": ",
+                                name,
+                                " is not a toolchain package",
+                            ))
+                        }
+                        if id != ir.cat2(name, "@1") {
+                            return Error(ir.cat7(
+                                cfg,
+                                ":1: dependencies.",
+                                edge.alias,
+                                ": the toolchain has ",
+                                name,
+                                "@1, not ",
+                                id,
+                            ))
+                        }
+                        record_published(id, "", "", mut published, mut pub_idx)
+                            ?=> |why| ir.cat3(cfg, ":1: ", why)
+                    }
+                },
+                OpenEdge => {
+                    return Error(ir.cat2(cfg, ":1: expected Path or Toolchain binding"))
+                },
+                PathEdge(id: id, auth: auth, auth_span: auth_span, ..) => {
+                    if let Some(j) = name_index(by_id, id) {
+                        let k = j + 2
+                        ir.push(
+                            mut ceilings,
+                            DependencyCeiling(
+                                manifest: ir.dup(cfg),
+                                alias: ir.dup(edge.alias),
+                                target: ir.narrow(k),
+                                allowed: auth,
+                                span: auth_span,
+                            ),
+                        )
+                    }
+                },
             }
         }
         if p == head + 2 {
@@ -2118,23 +2167,49 @@ fn attach_published(
     for p in order {
         let row = view rows[p - 2]
         for e in row.edges {
-            if e.kind == EDGE_PUBLISHED || (e.kind == EDGE_TOOLCHAIN && e.id != "std@1") {
-                let pkg: u32 = ir.narrow(base + option.unwrap(name_index(by_id, e.id)))
-                ir.push(
-                    mut packages[p].aliases,
-                    source.syntax.Binding(alias: ir.dup(e.alias), package: pkg),
-                )
+            match view e.kind {
+                PublishedEdge(id: id, ..) => {
+                    let pkg: u32 = ir.narrow(base + option.unwrap(name_index(by_id, id)))
+                    ir.push(
+                        mut packages[p].aliases,
+                        source.syntax.Binding(alias: ir.dup(e.alias), package: pkg),
+                    )
+                },
+                ToolchainEdge(id: id, ..) => {
+                    if id != "std@1" {
+                        let pkg: u32 = ir.narrow(base + option.unwrap(name_index(by_id, id)))
+                        ir.push(
+                            mut packages[p].aliases,
+                            source.syntax.Binding(alias: ir.dup(e.alias), package: pkg),
+                        )
+                    }
+                },
+                PathEdge(..) | OpenEdge => {},
             }
         }
         if p == head + 2 {
             if test_mode {
                 for e in row.test_edges {
-                    if e.kind == EDGE_PUBLISHED || (e.kind == EDGE_TOOLCHAIN && e.id != "std@1") {
-                        let pkg: u32 = ir.narrow(base + option.unwrap(name_index(by_id, e.id)))
-                        ir.push(
-                            mut packages[p].aliases,
-                            source.syntax.Binding(alias: ir.dup(e.alias), package: pkg),
-                        )
+                    match view e.kind {
+                        PublishedEdge(id: id, ..) => {
+                            let pkg: u32 = ir.narrow(base + option.unwrap(name_index(by_id, id)))
+                            ir.push(
+                                mut packages[p].aliases,
+                                source.syntax.Binding(alias: ir.dup(e.alias), package: pkg),
+                            )
+                        },
+                        ToolchainEdge(id: id, ..) => {
+                            if id != "std@1" {
+                                let pkg: u32 = ir.narrow(
+                                    base + option.unwrap(name_index(by_id, id)),
+                                )
+                                ir.push(
+                                    mut packages[p].aliases,
+                                    source.syntax.Binding(alias: ir.dup(e.alias), package: pkg),
+                                )
+                            }
+                        },
+                        PathEdge(..) | OpenEdge => {},
                     }
                 }
             }
