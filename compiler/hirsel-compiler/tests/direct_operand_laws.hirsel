@@ -15,6 +15,288 @@ fn edge_words() -> List[u64] {
     out
 }
 
+fn word_sequence(take ops: List[machine.Op]) -> machine.Plan {
+    let mut p = frame_plan(0, 0)
+    p.blocks[0].ops = [machine.Jump(to: 1)]
+    p.blocks[1].ops = take ops
+    list.push(mut p.blocks[1].ops, machine.Imm(dst: machine.RDX, bits: 0))
+    list.push(mut p.blocks[1].ops, machine.Ret)
+    take p
+}
+
+fn placed_words(p: machine.Plan) -> machine.Plan {
+    let mut out = clone(p)
+    x86_64.lay_out(mut out, [1])
+    take out
+}
+
+fn word_result(code: Bytes, x: u64, y: u64) -> u64 {
+    let insns = result.unwrap(x86_model.decode(code))
+    let mut t = bdd.table()
+    let data = x86_model.placed(mut t, list.len(code), 0)
+    let mut entry = x86_model.unbound(mut t)
+    entry.registers[int.widen(machine.RDI)] = bdd.constant(x)
+    entry.registers[int.widen(machine.RSI)] = bdd.constant(y)
+    let after = result.unwrap(x86_model.run(mut t, insns, data, take entry))
+    bdd.value(t, after.registers[0], [])
+}
+
+@test
+fn x86_zero_shifts_leave_the_word_and_comparison_flags_intact() {
+    for op in [machine.ShiftLeft, machine.ShiftRight, machine.ShiftArith] {
+        for variable in [false, true] {
+            let shift = if variable {
+                machine.Shift(op: op, dst: machine.RAX)
+            } else {
+                machine.ShiftImm(op: op, dst: machine.RAX, count: 0)
+            }
+            let p = word_sequence([
+                br_move(machine.RAX, machine.RDI),
+                machine.Cmp(left: machine.RDI, right: machine.RSI),
+                machine.Imm(dst: machine.RCX, bits: 0),
+                shift,
+                machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.RSI),
+            ])
+            let q = placed_words(p)
+            for code in [code_of(encoded(p, 0, 0)), code_of(encoded(q, 0, 0))] {
+                for insn in result.unwrap(x86_model.decode(code)) {
+                    if let x86_model.Shift(..) = insn.op {
+                        fail("shift by zero survived")
+                    }
+                }
+                for (x, y) in [(0u64, 1u64), (int.U64_MAX, 0u64), (5u64, 5u64)] {
+                    let want = if x < y {
+                        y
+                    } else {
+                        x
+                    }
+                    assert(word_result(code, x, y) == want)
+                    assert(x86_run(q, [x, y]) == (want, 0))
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_only_drops_extensions_proved_by_the_last_writer() {
+    let at = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 0)
+    for loaded in [1u8, 2u8, 4u8, 8u8] {
+        for width in [1u8, 2u8, 4u8] {
+            for signed in [true, false] {
+                let p = word_sequence([
+                    machine.StoreAt(src: machine.RSI, at: at, width: 8),
+                    machine.LoadAt(dst: machine.RAX, at: at, width: loaded, signed: signed),
+                    machine.Origin(inst: 0),
+                    machine.Extend(dst: machine.RAX, src: machine.RAX, width: width, signed: false),
+                ])
+                let q = placed_words(p)
+                let code = code_of(encoded(q, 0, 0))
+                let extra = match width {
+                    1 => has_bytes(code, b"\x0f\xb6\xc0"),
+                    2 => has_bytes(code, b"\x0f\xb7\xc0"),
+                    _ => has_bytes(code, b"\x89\xc0"),
+                }
+                assert(extra == (signed || loaded > width))
+                for x in [0x8000000080008080u64, 0xDEADBEEF12345678u64, int.U64_MAX, 0u64] {
+                    let args: List[u64] = [X86_RBP - 4096, x]
+                    let low = x & (int.U64_MAX >> (64 - int.widen(loaded) * 8))
+                    let v = if signed && loaded != 8 {
+                        sign_of(low, int.widen(loaded) * 8)
+                    } else {
+                        low
+                    }
+                    let want = v & (int.U64_MAX >> (64 - int.widen(width) * 8))
+                    assert(x86_run(p, args) == (want, 0))
+                    assert(x86_run(q, args) == (want, 0))
+                }
+            }
+        }
+    }
+    let low = machine.Extend(dst: machine.RAX, src: machine.RAX, width: 4, signed: false)
+    let add = machine.ArithImm(op: machine.Add, dst: machine.RAX, imm: 1)
+    let p = word_sequence([br_move(machine.RAX, machine.RDI), add, low, low])
+    let code = code_of(encoded(placed_words(p), 0, 0))
+    assert(!has_bytes(code, b"\x89\xc0"))
+    assert(has_bytes(code, b"\x83\xc0\x01"))
+    for x in edge_words() {
+        assert(word_result(code, x, 0) == int.wrapping_add(x, 1) & 0xFFFFFFFF)
+    }
+    for (w, m) in [(1u8, 255i32), (2u8, 65535i32)] {
+        let copied = word_sequence([
+            machine.ArithImm(op: machine.And, dst: machine.RDI, imm: m),
+            machine.Extend(dst: machine.RAX, src: machine.RDI, width: w, signed: false),
+        ])
+        let moved = code_of(encoded(placed_words(copied), 0, 0))
+        assert(has_bytes(moved, b"\x89\xf8"))
+        for x in edge_words() {
+            assert(word_result(moved, x, 0) == x86_run(copied, [x]).0)
+        }
+        let mask = machine.ArithImm(op: machine.And, dst: machine.RAX, imm: m)
+        for dirty in [true, false] {
+            let change = if dirty {
+                br_move(machine.RAX, machine.RSI)
+            } else {
+                machine.Term
+            }
+            for sign in [true, false] {
+                let extend = machine.Extend(
+                    dst: machine.RAX,
+                    src: machine.RAX,
+                    width: w,
+                    signed: sign,
+                )
+                let seq = word_sequence([br_move(machine.RAX, machine.RDI), mask, change, extend])
+                let encoded_mask = code_of(encoded(placed_words(seq), 0, 0))
+                let mut extended = false
+                for insn in result.unwrap(x86_model.decode(encoded_mask)) {
+                    if let x86_model.Extend(signed: s, ..) = insn.op {
+                        assert(s == sign)
+                        extended = true
+                    }
+                }
+                assert(extended == (dirty || sign))
+                for x in [0xFFFF8000FFFF80FFu64, 0u64, 0x7Fu64] {
+                    let y = ~x
+                    assert(word_result(encoded_mask, x, y) == x86_run(seq, [x, y]).0)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_scaled_operands_consume_only_a_dead_index_and_dead_flags() {
+    let at = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 8)
+    let indexed = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 0, offset: 0)
+    let shift = machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RSI, count: 1)
+    let load_word = machine.LoadAt(dst: machine.RAX, at: indexed, width: 8, signed: false)
+    let flags = word_sequence([
+        machine.StoreAt(src: machine.RCX, at: at, width: 8),
+        shift,
+        load_word,
+        machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.RDX),
+    ])
+    let stored = word_sequence([
+        shift,
+        machine.StoreAt(src: machine.RSI, at: indexed, width: 8),
+        machine.LoadAt(dst: machine.RAX, at: at, width: 8, signed: false),
+    ])
+    for (p, want) in [(flags, 27u64), (stored, 8u64)] {
+        let q = placed_words(p)
+        assert(has_bytes(code_of(encoded(q, 0, 0)), b"\x48\xc1\xe6\x01"))
+        let args: List[u64] = [X86_RBP - 4096, 0x8000000000000004, 27, 11]
+        assert(x86_run(p, args) == (want, 0))
+        assert(x86_run(q, args) == (want, 0))
+    }
+    for n in [1u8, 2u8, 3u8] {
+        let w = 1u8 << n
+        for store in [true, false] {
+            for masked in [true, false] {
+                for live in [true, false] {
+                    let mut ops: List[
+                        machine.Op,
+                    ] = [
+                        machine.StoreAt(src: machine.RCX, at: at, width: 8),
+                        br_move(machine.R9, machine.RDI),
+                        machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RSI, count: n),
+                    ]
+                    if masked {
+                        list.push(
+                            mut ops,
+                            machine.ArithImm(op: machine.And, dst: machine.RSI, imm: 30),
+                        )
+                    }
+                    list.push(
+                        mut ops,
+                        machine.Arith(op: machine.Add, dst: machine.RDI, src: machine.RSI),
+                    )
+                    list.push(mut ops, machine.Field(base: machine.RDI, offset: 0))
+                    if store {
+                        list.push(
+                            mut ops,
+                            if w == 8 {
+                                machine.Store(src: machine.RDX)
+                            } else {
+                                machine.StoreNarrow(src: machine.RDX, width: w)
+                            },
+                        )
+                        let reread = machine.Sum(
+                            base: machine.R9,
+                            index: machine.NO_REG,
+                            shift: 0,
+                            offset: 8,
+                        )
+                        list.push(
+                            mut ops,
+                            machine.LoadAt(dst: machine.RAX, at: reread, width: 8, signed: false),
+                        )
+                    } else {
+                        list.push(
+                            mut ops,
+                            if w == 8 {
+                                machine.Load(dst: machine.RAX)
+                            } else {
+                                machine.LoadNarrow(dst: machine.RAX, width: w, signed: false)
+                            },
+                        )
+                    }
+                    if live {
+                        list.push(
+                            mut ops,
+                            machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RSI),
+                        )
+                    }
+                    let p = word_sequence(take ops)
+                    let mut q = clone(p)
+                    x86_64.tighten(mut q)
+                    x86_64.lay_out(mut q, [1])
+                    let code = code_of(encoded(q, 0, 0))
+                    let mut scaled = false
+                    let mut shift = false
+                    for insn in decoded(code) {
+                        if insn.opcode == 0xC1 {
+                            shift = true
+                        }
+                        if insn.opcode == 0x89 || insn.opcode == 0x8B || insn.opcode == 0x0FB7 {
+                            let end = insn.at + insn.len
+                            if insn.len >= 4
+                                && code[end - 2] & 0xC7 == 4
+                                && code[end - 1] >> 6 == n
+                                && code[end - 1] & 63 == 0x37 {
+                                scaled = true
+                            }
+                        }
+                    }
+                    assert(shift == live && scaled != live)
+                    let idx = (8u64 >> int.widen(n))
+                        | if masked {
+                            0xFFFFFFFFFFFFFFF0u64
+                        } else {
+                            0
+                        }
+                    let original = 0x1020304050607080u64
+                    let value = 0xF9FAFBFCFDFEFF00u64
+                    let args: List[u64] = [X86_RBP - 4096, idx, value, original]
+                    let keep = int.U64_MAX >> (64 - int.widen(w) * 8)
+                    let read = if store {
+                        original & ~keep | value & keep
+                    } else {
+                        original & keep
+                    }
+                    let want = if live {
+                        read ^ 8
+                    } else {
+                        read
+                    }
+                    assert(x86_run(p, args) == (want, 0))
+                    assert(x86_run(q, args) == (want, 0))
+                }
+            }
+        }
+    }
+}
+
 fn host_word(op: String, a: u64, b: u64) -> Option[u64] {
     let x: i64 = int.truncate(a)
     let y: i64 = int.truncate(b)

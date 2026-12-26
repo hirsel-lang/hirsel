@@ -371,6 +371,7 @@ fn flags_dead(ops: List[machine.Op], after: u64) -> bool {
     for k in after + 1 .. list.len(ops) {
         match ops[k] {
             machine.Select(..) | machine.SetBit(..) | machine.Branch(..) => return false,
+            machine.Shift(..) => continue,
             _ => {}
         }
         if sets_flags(ops[k]) {
@@ -378,6 +379,60 @@ fn flags_dead(ops: List[machine.Op], after: u64) -> bool {
         }
     }
     true
+}
+
+fn unchanged_word(p: machine.Plan, ops: List[machine.Op], j: u64) -> bool {
+    match ops[j] {
+        machine.ShiftImm(count: 0, ..) => true,
+        machine.Shift(..) => bits_clear(p, ops, j, machine.RCX, 63),
+        machine.Extend(
+            dst: d,
+            src: s,
+            width: w,
+            signed: false,
+        ) if d == s && (w == 1 || w == 2 || w == 4) => {
+            bits_clear(p, ops, j, s, int.U64_MAX << (int.widen(w) * 8))
+        }
+        _ => false,
+    }
+}
+
+fn bits_clear(p: machine.Plan, ops: List[machine.Op], j: u64, src: u8, bits: u64) -> bool {
+    let mut r = src
+    let mut k = j
+    while k > 0 && j - k < 24 {
+        k -= 1
+        let o = ops[k]
+        if silent(o) {
+            continue
+        }
+        if reg_effect(p, ops, k).1 & reg_bit(r) == 0 {
+            continue
+        }
+        match o {
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d == r && s < 16 => {
+                r = s
+            }
+            machine.Imm(dst: d, bits: n) if d == r => return n & bits == 0,
+            machine.LoadNarrow(dst: d, width: w, signed: false)
+                | machine.LoadAt(dst: d, width: w, signed: false, ..)
+                | machine.Extend(dst: d, width: w, signed: false, ..) => {
+                return d == r
+                    && w > 0
+                    && w <= 4
+                    && (int.U64_MAX >> (64 - int.widen(w) * 8)) & bits == 0
+            }
+            machine.ArithImm(op: machine.And, dst: d, imm: n) => {
+                let mask: u64 = int.truncate(int.widen::[i32, i64](n))
+                return d == r && mask & bits == 0
+            }
+            machine.ShiftImm(op: machine.ShiftRight, dst: d, count: n) => {
+                return d == r && n < 64 && (int.U64_MAX >> int.widen(n)) & bits == 0
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 // The frame slot whose word r10 still holds after `o`, given that it held slot `held`
@@ -2308,7 +2363,30 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             byte(mut a, 0x90 + cond_code(c))?
             byte(mut a, modrm(3, 0, d))?
         }
-        machine.Extend(dst: d, src: s, width: w, signed: x) => extend_op(mut a, at, d, s, w, x)?,
+        machine.Extend(dst: d, src: s, width: w, signed: x) => {
+            let plain_move = d != s
+                && !x
+                && (w == 1 || w == 2)
+                && bits_clear(
+                    p,
+                    p.blocks[at.block].ops,
+                    at.op,
+                    s,
+                    int.U64_MAX << (int.widen(w) * 8),
+                )
+            extend_op(
+                mut a,
+                at,
+                d,
+                s,
+                if plain_move {
+                    4
+                } else {
+                    w
+                },
+                x,
+            )?
+        }
         machine.Address(dst: d, at: x) => sum_op(mut a, (false, true, [0x8Du8]), d, x)?,
         machine.LoadAt(dst: d, at: x, width: w, signed: signed) => {
             load_at_op(mut a, d, x, w, signed)?
@@ -3210,6 +3288,9 @@ fn encode_entry_with(
                         tail_jump(mut a, p, i, s)?
                         break
                     }
+                }
+                if !native && unchanged_word(p, blk.ops, j) {
+                    continue
                 }
                 if v3 {
                     if let machine.BitCount(

@@ -2,6 +2,141 @@
 // loop that crosses one more window than it needs runs at a rate its placement decides.
 pkg const LOOP_ALIGN: u64 = 32
 
+fn read_home(o: machine.Op) -> Option[u64] {
+    match o {
+        machine.Move(dst: machine.Reg(_), src: machine.Slot(s))
+            | machine.ArithSlot(slot: s, ..)
+            | machine.CmpSlot(slot: s, ..)
+            | machine.CmpSlotImm(slot: s, ..) => Some(s),
+        _ => None,
+    }
+}
+
+fn from_register(o: machine.Op, r: u8) -> machine.Op {
+    match o {
+        machine.Move(dst: d, ..) => machine.Move(dst: d, src: machine.Reg(r)),
+        machine.ArithSlot(op: op, dst: d, ..) => machine.Arith(op: op, dst: d, src: r),
+        machine.CmpSlot(reg: d, first: true, ..) => machine.Cmp(left: r, right: d),
+        machine.CmpSlot(reg: d, first: false, ..) => machine.Cmp(left: d, right: r),
+        machine.CmpSlotImm(imm: n, ..) => machine.CmpImm(left: r, imm: n),
+        _ => o,
+    }
+}
+
+fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64) -> Option[u64] {
+    let mut before: Option[u64] = None
+    for i in head .. last + 1 {
+        let mut edge = scratch.links[i].first
+        while edge != int.U64_MAX {
+            let pred = scratch.edges[edge].pred
+            if pred < head || pred > last {
+                if i != head || before != None {
+                    return None
+                }
+                before = Some(pred)
+            }
+            edge = scratch.edges[edge].next
+        }
+    }
+    before
+}
+
+fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre: u64, at: u64) {
+    let mut busy = ins[head]
+    let mut slots: List[u64] = []
+    let mut changed: Map[u64, bool] = map.new()
+    for i in head .. last + 1 {
+        let ops = view p.blocks[i].ops
+        for j in 0u64 .. list.len(ops) {
+            let o = ops[j]
+            if loop_op_forbidden(o) {
+                return
+            }
+            if silent(o) {
+                continue
+            }
+            let (reads, writes) = reg_effect(p, ops, j)
+            busy = busy | reads | writes
+            match o {
+                machine.Branch(to: t, ..) | machine.Jump(to: t) => {
+                    busy = busy | entry_live(ins, t)
+                }
+                machine.Move(dst: machine.Slot(s), ..) => ir.map_insert(mut changed, s, true),
+                machine.MovePack(dst: machine.Slot(s), ..) => {
+                    ir.map_insert(mut changed, s, true)
+                    ir.map_insert(mut changed, s - 8, true)
+                }
+                machine.Lea(..) => return,
+                _ => if let Some(s) = read_home(o) && s != p.status && s < p.frame {
+                    ir.push(mut slots, s)
+                },
+            }
+        }
+    }
+    let regs = machine.passes(machine.ARGS)
+        | reg_bit(machine.RBX)
+        | reg_bit(machine.R12)
+        | reg_bit(machine.R13)
+    let mut free = regs & ~busy
+    if free == 0 || list.is_empty(slots) {
+        return
+    }
+    let mut held: Map[u64, u8] = map.new()
+    for s in slots {
+        if free == 0 {
+            break
+        }
+        if map.contains(changed, s) || map.contains(held, s) {
+            continue
+        }
+        let r: u8 = ir.narrow(int.trailing_zeros(free))
+        free = free & (free - 1)
+        ir.map_insert(mut held, s, r)
+        list.insert(
+            mut p.blocks[pre].ops,
+            at,
+            machine.Move(dst: machine.Reg(r), src: machine.Slot(s)),
+        )
+    }
+    for i in head .. last + 1 {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let o = p.blocks[i].ops[j]
+            if let Some(s) = read_home(o) {
+                if let Some(r) = ir.map_get(held, s) {
+                    p.blocks[i].ops[j] = from_register(o, r)
+                }
+            }
+        }
+    }
+}
+
+fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScratch) {
+    let heads = tight_loops(p)
+    for head in 1u64 .. list.len(p.blocks) {
+        if !heads[head] {
+            continue
+        }
+        let mut last = head
+        let mut edge = scratch.links[head].first
+        while edge != int.U64_MAX {
+            let from = scratch.edges[edge].pred
+            if from > last {
+                last = from
+            }
+            edge = scratch.edges[edge].next
+        }
+        if last - head > 32 {
+            continue
+        }
+        let Some(pre) = loop_predecessor(scratch, head, last) else {
+            continue
+        }
+        if let Some(at) = preheader_insert_at(p.blocks[pre].ops, head, false) {
+            promote_homes(mut p, ins, head, last, pre, at)
+        }
+    }
+}
+
 // The first blocks of innermost loops that make no calls.
 fn tight_loops(p: machine.Plan) -> List[bool] {
     let n = list.len(p.blocks)
