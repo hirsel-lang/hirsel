@@ -154,12 +154,32 @@ type HeadPool {
     results_rx: Receiver[HeadResult]
 }
 
+pub type HotDelivery {
+    row: Delivery,
+    sent_at: u64,
+    moved_at: u64,
+    local_inflight_generation: Option[u64],
+    move_sigs: Map[(u64, u64, u64, fleet_kernel.move_kernel.Id16), (Bytes, Bytes)]
+}
+
 pub type HotPlace {
     row: PlaceRow,
-    hosted: bool,
     read_at: u64,
     sent_at: u64,
-    reading: Option[u64]
+    reading: Option[u64],
+    delivery: Option[HotDelivery]
+}
+
+pub type ActivePlace = Staging | Hot(HotPlace)
+
+pub fn hot_delivery(take row: Delivery) -> HotDelivery {
+    HotDelivery(
+        row: take row,
+        sent_at: 0,
+        moved_at: 0,
+        local_inflight_generation: None,
+        move_sigs: map.new(),
+    )
 }
 
 pub type Control {
@@ -179,8 +199,7 @@ pub type Control {
     policy: fleet_kernel.move_kernel.Policy,
     me: u64,
     tables: ControlTables,
-    hot: Map[u64, HotPlace],
-    staging: Map[u64, bool],
+    places: Map[u64, ActivePlace],
     erases: Map[u64, u64],
     erases_sent_ns: u64,
     erase_backoff: Map[u64, EraseBackoff],
@@ -496,9 +515,9 @@ fn held_pin(
 }
 
 fn hot_row(c: Control, place: u64) -> Option[PlaceRow] {
-    match map.get(c.hot, place) {
-        Some(entry) => Some(clone(entry.row)),
-        None => None,
+    match map.get(c.places, place) {
+        Some(Hot(entry)) => Some(clone(entry.row)),
+        _ => None,
     }
 }
 
@@ -524,32 +543,28 @@ fn open_row(
     Ok(take saved)
 }
 
-fn put_hot_row(mut c: Control, place: u64, take row: PlaceRow, hosted_if_new: bool) {
-    let next = match map.remove(mut c.hot, place) {
-        Some(take prev) => {
+fn put_hot_row(mut c: Control, place: u64, take row: PlaceRow) {
+    let next = match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
             let mut entry = take prev
             entry.row = take row
             take entry
         },
-        None => HotPlace(
-            row: take row,
-            hosted: hosted_if_new,
-            read_at: 0,
-            sent_at: 0,
-            reading: None,
-        ),
+        _ => HotPlace(row: take row, read_at: 0, sent_at: 0, reading: None, delivery: None),
     }
-    map.insert(mut c.hot, place, take next)
+    map.insert(mut c.places, place, Hot(take next))
 }
 
 fn ordered_hot_places(c: Control, after: u64) -> List[u64] {
     let mut above: List[u64] = list.new()
     let mut rest: List[u64] = list.new()
-    for (place, _) in c.hot {
-        if place > after {
-            list.push(mut above, place)
-        } else {
-            list.push(mut rest, place)
+    for (place, active) in c.places {
+        if let Hot(_) = active {
+            if place > after {
+                list.push(mut above, place)
+            } else {
+                list.push(mut rest, place)
+            }
         }
     }
     std.list.sort_ordered(mut above)
@@ -559,21 +574,29 @@ fn ordered_hot_places(c: Control, after: u64) -> List[u64] {
 }
 
 fn set_reading(mut c: Control, place: u64, ticket: Option[u64], read_at: Option[u64]) {
-    if let Some(take prev) = map.remove(mut c.hot, place) {
-        let mut entry = take prev
-        entry.reading = ticket
-        if let Some(at) = read_at {
-            entry.read_at = at
-        }
-        map.insert(mut c.hot, place, take entry)
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            entry.reading = ticket
+            if let Some(at) = read_at {
+                entry.read_at = at
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
     }
 }
 
 fn set_sent_at(mut c: Control, place: u64, at: u64) {
-    if let Some(take prev) = map.remove(mut c.hot, place) {
-        let mut entry = take prev
-        entry.sent_at = at
-        map.insert(mut c.hot, place, take entry)
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            entry.sent_at = at
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
     }
 }
 
@@ -678,8 +701,7 @@ pub fn control_open(
         policy,
         me,
         tables: take tables,
-        hot: map.new(),
-        staging: map.new(),
+        places: map.new(),
         erases: take erases,
         erases_sent_ns: 0,
         erase_backoff: map.new(),
@@ -774,16 +796,12 @@ pub fn control_open(
     ))
 }
 
-pub fn places_open(mut c: Control, mut d: Deliveries, db: store.Db) -> Result[(), MoveError] waits {
-    c.hot = map.new()
+pub fn places_open(mut c: Control, d: Deliveries, db: store.Db) -> Result[(), MoveError] waits {
+    c.places = map.new()
     c.load = map.new()
     c.pool_members = map.new()
     c.hard_out = map.new()
     c.hard_in = map.new()
-    d.hot = map.new()
-    d.sent_at = map.new()
-    d.moved_at = map.new()
-    d.move_sigs = map.new()
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
     let mut holds = store.scan(reader, snap, c.tables.fork_holds, Unbounded, Unbounded)
@@ -831,14 +849,20 @@ pub fn places_open(mut c: Control, mut d: Deliveries, db: store.Db) -> Result[()
                 || list.len(saved.kernel.open_permits) != 0,
         }
         if hot {
-            let hosted = order != None
-            if let Some(take ord) = take order {
-                map.insert(mut d.hot, place, take ord)
+            let delivery = match take order {
+                Some(take ord) => Some(hot_delivery(take ord)),
+                None => None,
             }
             map.insert(
-                mut c.hot,
+                mut c.places,
                 place,
-                HotPlace(row: take saved, hosted, read_at: 0, sent_at: 0, reading: None),
+                Hot(HotPlace(
+                    row: take saved,
+                    read_at: 0,
+                    sent_at: 0,
+                    reading: None,
+                    delivery: take delivery,
+                )),
             )
         }
     }
@@ -850,15 +874,14 @@ pub fn places_open(mut c: Control, mut d: Deliveries, db: store.Db) -> Result[()
 
 pub fn load_place(
     mut c: Control,
-    mut d: Deliveries,
+    d: Deliveries,
     db: store.Db,
     place: u64,
 ) -> Result[bool, MoveError] waits {
-    if map.contains(c.hot, place) {
-        return Ok(true)
-    }
-    if map.contains(c.staging, place) {
-        return Ok(false)
+    match map.get(c.places, place) {
+        Some(Hot(_)) => return Ok(true),
+        Some(Staging) => return Ok(false),
+        None => (),
     }
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
@@ -870,22 +893,31 @@ pub fn load_place(
     }
     let saved = open_row(c.policy, entry)?
     let order = store.get(reader, snap, d.tables.orders, place) ?=> |_| Storage
-    let hosted = order != None
-    if let Some(take ord) = take order {
-        map.insert(mut d.hot, place, take ord)
+    let delivery = match take order {
+        Some(take ord) => Some(hot_delivery(take ord)),
+        None => None,
     }
     map.insert(
-        mut c.hot,
+        mut c.places,
         place,
-        HotPlace(row: take saved, hosted, read_at: 0, sent_at: 0, reading: None),
+        Hot(HotPlace(
+            row: take saved,
+            read_at: 0,
+            sent_at: 0,
+            reading: None,
+            delivery: take delivery,
+        )),
     )
     Ok(true)
 }
 
-pub fn control_settle(mut c: Control, mut d: Deliveries, hub: host_links.HostLinks) {
+pub fn control_settle(mut c: Control, hub: host_links.HostLinks) {
     let mut evict: List[u64] = list.new()
-    for (place, h) in c.hot {
-        if !h.hosted {
+    for (place, active) in c.places {
+        let Hot(h) = active else {
+            continue
+        }
+        let Some(hd) = view h.delivery else {
             continue
         }
         if let Some(m) = host_links.member(hub, h.row.kernel.incumbent_node) {
@@ -893,10 +925,7 @@ pub fn control_settle(mut c: Control, mut d: Deliveries, hub: host_links.HostLin
                 continue
             }
         }
-        let Some(sent) = map.get(d.hot, place) else {
-            continue
-        }
-        if sent.outcome == None
+        if hd.row.outcome == None
             || h.row.head_store == None
             || h.reading != None
             || list.len(h.row.kernel.open_permits) != 0 {
@@ -905,10 +934,7 @@ pub fn control_settle(mut c: Control, mut d: Deliveries, hub: host_links.HostLin
         list.push(mut evict, place)
     }
     for place in evict {
-        let _ = map.remove(mut c.hot, place)
-        let _ = map.remove(mut d.hot, place)
-        let _ = map.remove(mut d.sent_at, place)
-        let _ = map.remove(mut d.moved_at, place)
+        let _ = map.remove(mut c.places, place)
     }
 }
 
@@ -960,7 +986,7 @@ fn save(
         },
     )?
     let _ = store.durable(mut db, ticket) ?=> |_| Storage
-    put_hot_row(mut c, place, take row, false)
+    put_hot_row(mut c, place, take row)
     Ok(())
 }
 
@@ -1065,7 +1091,7 @@ pub fn assign(
     if option.is_some(
         store.get(reader, store.snapshot(db), c.tables.fork_holds, place) ?=> |_| Storage,
     )
-        || load_place(mut c, mut d, db, place)? {
+        || load_place(mut c, d, db, place)? {
         return Error(Busy)
     }
     let unread = fleet_kernel.move_kernel.HeadView(
@@ -1096,14 +1122,18 @@ pub fn assign(
 }
 
 pub fn route(c: Control, db: store.Db, place: u64) -> Option[(u64, u64)] waits {
-    if let Some(entry) = map.get(c.hot, place) {
-        if entry.row.head_store != None {
-            return Some((entry.row.kernel.incumbent_node, entry.row.kernel.known_head.pair.epoch))
-        }
-        return None
-    }
-    if map.contains(c.staging, place) {
-        return None
+    match map.get(c.places, place) {
+        Some(Hot(entry)) => {
+            if entry.row.head_store != None {
+                return Some((
+                    entry.row.kernel.incumbent_node,
+                    entry.row.kernel.known_head.pair.epoch,
+                ))
+            }
+            return None
+        },
+        Some(Staging) => return None,
+        None => (),
     }
     let Ok(reader) = store.reader(db) else {
         return None
@@ -1148,7 +1178,7 @@ fn prepare_move(
     target: u64,
 ) -> Result[PlaceRow, MoveError] waits {
     permit_admission(mut c, mut db, hub)?
-    if !load_place(mut c, mut d, db, place)? {
+    if !load_place(mut c, d, db, place)? {
         return Error(UnknownPlace)
     }
     let Some(before_row) = hot_row(c, place) else {
@@ -1272,11 +1302,12 @@ fn recovery_target(
 }
 
 pub fn settled(c: Control, db: store.Db, place: u64) -> bool waits {
-    if let Some(entry) = map.get(c.hot, place) {
-        return entry.row.head_store != None && list.len(entry.row.kernel.open_permits) == 0
-    }
-    if map.contains(c.staging, place) {
-        return false
+    match map.get(c.places, place) {
+        Some(Hot(entry)) => {
+            return entry.row.head_store != None && list.len(entry.row.kernel.open_permits) == 0
+        },
+        Some(Staging) => return false,
+        None => (),
     }
     let Ok(reader) = store.reader(db) else {
         return false
@@ -1314,7 +1345,10 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
     let m = host_links.member(hub, node)?
     let mut transfer_places: List[u64] = list.new()
     let mut on_node_places: List[u64] = list.new()
-    for (place, entry) in c.hot {
+    for (place, active) in c.places {
+        let Hot(entry) = active else {
+            continue
+        }
         let r = view entry.row
         if r.kernel.incumbent_node == node {
             if list.len(r.kernel.open_permits) == 0 {
@@ -1341,7 +1375,7 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
         if list.len(places) >= DRAIN_LIST {
             break
         }
-        let Some(entry) = map.get(c.hot, place) else {
+        let Some(Hot(entry)) = map.get(c.places, place) else {
             continue
         }
         let r = view entry.row
@@ -1694,7 +1728,7 @@ pub fn operator(
             Ok((node, bound_to)) => Deployed(node, bound_to),
             Error(e) => DeployRefused(e),
         },
-        DeployRecord(place) => match delivery(d, db, place) {
+        DeployRecord(place) => match delivery(c, d, db, place) {
             Some(take row) => DeployRecorded(clone(row.order), clone(row.outcome)),
             None => NoDeploy(place),
         },
@@ -1767,9 +1801,9 @@ pub fn control_pump_at(
         }
         match cold {
             None => {
-                let matching = match map.get(c.hot, place) {
-                    Some(h) => h.reading == Some(ticket),
-                    None => false,
+                let matching = match map.get(c.places, place) {
+                    Some(Hot(h)) => h.reading == Some(ticket),
+                    _ => false,
                 }
                 if matching {
                     set_reading(mut c, place, None, None)
@@ -1784,13 +1818,13 @@ pub fn control_pump_at(
                 }
                 if let Some((id, head)) = seen {
                     if expect_store != Some(id) || head != expect_head {
-                        if load_place(mut c, mut d, db, place)? {
-                            let unchanged = match map.get(c.hot, place) {
+                        if load_place(mut c, d, db, place)? {
+                            let unchanged = match map.get(c.places, place) {
                                 Some(
-                                    h,
+                                    Hot(h),
                                 ) => h.row.head_store == expect_store
                                     && h.row.kernel.known_head == expect_head,
-                                None => false,
+                                _ => false,
                             }
                             if unchanged {
                                 head_seen(mut c, mut db, place, id, head)?
@@ -1803,9 +1837,11 @@ pub fn control_pump_at(
     }
     let stamp_now = std.order.max(now, 1u64)
     for place in ordered_hot_places(c, c.read_from) {
-        let (row0, hosted, read_at, sent_at, reading) = match map.get(c.hot, place) {
-            Some(h) => (clone(h.row), h.hosted, h.read_at, h.sent_at, h.reading),
-            None => continue,
+        let (row0, hosted, read_at, sent_at, reading) = match map.get(c.places, place) {
+            Some(
+                Hot(h),
+            ) => (clone(h.row), option.is_some(h.delivery), h.read_at, h.sent_at, h.reading),
+            _ => continue,
         }
         let needs_head = row0.head_store == None
             || list.len(row0.kernel.open_permits) != 0
@@ -1906,11 +1942,11 @@ pub fn control_message(
             send(mut hub, from, 0, RegistrationAck(digest, next))
         },
         MoveOpened(place, attempt) => {
-            if !load_place(mut c, mut d, db, place)? {
+            if !load_place(mut c, d, db, place)? {
                 return Ok(())
             }
             let mut permitted = false
-            if let Some(entry) = map.get(c.hot, place) {
+            if let Some(Hot(entry)) = map.get(c.places, place) {
                 for permit in entry.row.kernel.open_permits {
                     if permit.attempt == attempt
                         && permit.target_node == from

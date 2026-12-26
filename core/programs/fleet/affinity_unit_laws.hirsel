@@ -57,7 +57,7 @@ pub fn fixture_unit_place(
         core_allowances: None,
     )
     charge_affinity(mut c, row, true)
-    put_hot_row(mut c, place, take row, true)
+    put_hot_row(mut c, place, take row)
 }
 
 fn expect_unit(c: Control, db: store.Db, seed: u64, want: List[u64], take why: String) waits {
@@ -79,7 +79,7 @@ fn hard_unit_places_spans_live_cycles_and_dense_stars(
     put_unit_place(mut c, 20, 30)
     put_unit_place(mut c, 30, 0)
     put_unit_place(mut c, 40, 50)
-    map.insert(mut c.staging, 50u64, true)
+    map.insert(mut c.places, 50u64, Staging)
     put_unit_place(mut c, 63, 61)
     put_unit_place(mut c, 62, 63)
     put_unit_place(mut c, 61, 62)
@@ -103,6 +103,308 @@ fn hard_unit_places_spans_live_cycles_and_dense_stars(
     expect_unit(c, db, 70, [70u64], "an absent anchor is not live")
     expect_unit(c, db, 1000, [], "an absent seed has no unit")
     expect_unit(c, db, 356, star, "a dense star must be complete and sorted")
+    Ok(())
+}
+
+fn unit_control_and_deliveries(
+    clock: Clock,
+    random: Random,
+) -> (store.Db, Control, Deliveries) waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 16777216u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let c_tables = result.unwrap(control_declare(mut decl))
+    let d_tables = result.unwrap(delivery_declare(mut decl, store.snapshot(db)))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let c = result
+        .unwrap(control_open(
+        db,
+        0,
+        take c_tables,
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        test_coordinates(),
+    ))
+    let key_hex =
+        "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    let pub_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let key = result
+        .unwrap(secret.seal(result.unwrap(std.hex.decode_string(key_hex)), "sign(ed25519)"))
+    let public = result.unwrap(std.hex.decode_string(pub_hex))
+    let signs = option.unwrap(signer(take key, take public, random))
+    let d = result.unwrap(delivery_open(db, c.tables.removals, take d_tables, take signs))
+    (take db, take c, take d)
+}
+
+fn unit_row(place: u64, node: u64, incarnation: u64, generation: u64, with_head: bool) -> PlaceRow {
+    let head = fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: if with_head {
+                1u64
+            } else {
+                0u64
+            },
+            holder: fleet_kernel.move_kernel.id16_zero(),
+        ),
+        origin: None,
+    )
+    let (
+        take kernel,
+        _,
+    ) = fleet_kernel.move_kernel.step(
+        fleet_kernel.move_kernel.init_state(place, 1, node, incarnation, head),
+        DesiredEdit(node, generation),
+    )
+    PlaceRow(
+        kernel: take kernel,
+        head_store: if with_head {
+            Some(store.StoreId(hi: 1, lo: place))
+        } else {
+            None
+        },
+        scope: Some(b"root"),
+        pool: None,
+        room: Process,
+        affinity: None,
+        net_allowances: None,
+        core_allowances: None,
+    )
+}
+
+fn unit_delivery(
+    place: u64,
+    node: u64,
+    incarnation: u64,
+    generation: u64,
+    outcome: Option[Outcome],
+) -> Delivery {
+    Delivery(
+        order: Order(group: "g", place, node, incarnation, generation, scope: b"root"),
+        signature: b"sig",
+        outcome: clone(outcome),
+    )
+}
+
+@test
+fn staging_place_is_invisible_until_atomic_publish_and_move_preserves_delivery(
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (take db0, take c0, take d0) = unit_control_and_deliveries(clock, random)
+    let mut db = take db0
+    let mut c = take c0
+    let d = take d0
+    let place = 77u64
+    let row = unit_row(place, 1u64, 1u64, 1u64, true)
+    let ord = unit_delivery(place, 1u64, 1u64, 1u64, None)
+    // Commit Place + Delivery to Store while marking the working-set entry as Staging.
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(c.tables.places),
+            store.copy_env(d.tables.orders),
+            store.copy_env(row),
+            store.copy_env(ord),
+        ),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, 77u64, clone(e.2))?
+            store.put(mut tx, e.1, 77u64, clone(e.3))
+        },
+    ))
+    let Committed(done) = take ran else {
+        fail("fixture: commit failed")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    map.insert(mut c.places, place, Staging)
+    // Every read path must treat Staging as invisible even though Store already holds the rows.
+    assert(!result.unwrap(load_place(mut c, d, db, place)))
+    assert(route(c, db, place) == None)
+    assert(!settled(c, db, place))
+    assert(result.unwrap(live_place_row(c, db, place)) == None)
+    assert(delivery(c, d, db, place) == None)
+    assert(result.unwrap(settled_tenure(c, db, place)) == None)
+    // Atomic publish turns Staging directly into Hot with its Delivery and makes every read see it.
+    let placed = Placed(
+        ticket: None,
+        place,
+        edit: Some(PlacementEdit(
+            row: clone(row),
+            delivery: Some(clone(ord)),
+            target: (1u64, 1u64),
+        )),
+        verdict: Ok((1u64, 1u64)),
+        want: None,
+    )
+    assert(result.unwrap(placement_publish(mut c, mut db, take placed)) == (1u64, 1u64))
+    assert(result.unwrap(load_place(mut c, d, db, place)))
+    assert(route(c, db, place) == Some((1u64, 1u64)))
+    assert(settled(c, db, place))
+    assert(result.unwrap(live_place_row(c, db, place)) == Some(clone(row)))
+    assert(delivery(c, d, db, place) == Some(clone(ord)))
+    // Publish a move edit (delivery: None) and confirm existing HotDelivery state is preserved.
+    set_delivery_sent_at(mut c, place, 12345u64)
+    set_local_inflight(mut c, place, 1u64)
+    let moved_row = unit_row(place, 1u64, 1u64, 2u64, true)
+    let move_placed = Placed(
+        ticket: None,
+        place,
+        edit: Some(PlacementEdit(row: clone(moved_row), delivery: None, target: (2u64, 1u64))),
+        verdict: Ok((2u64, 1u64)),
+        want: None,
+    )
+    assert(result.unwrap(placement_publish(mut c, mut db, take move_placed)) == (2u64, 1u64))
+    let Some(Hot(after_move)) = map.get(c.places, place) else {
+        fail("move publish dropped HotPlace")
+    }
+    assert(after_move.row == moved_row)
+    let Some(hd) = view after_move.delivery else {
+        fail("move publish dropped HotDelivery")
+    }
+    assert(hd.row == ord && hd.sent_at == 12345u64 && hd.local_inflight_generation == Some(1u64))
+    // places_open clears any leftover Staging entries atomically.
+    map.insert(mut c.places, 999u64, Staging)
+    result.unwrap(places_open(mut c, d, db))
+    assert(!map.contains(c.places, 999u64))
+    Ok(())
+}
+
+@test
+fn stale_generation_local_delivery_result_does_not_clear_newer_inflight(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take db0, take c0, take d0) = unit_control_and_deliveries(clock, random)
+    let mut db = take db0
+    let mut c = take c0
+    let mut d = take d0
+    let place = 88u64
+    let row = unit_row(place, 0u64, 2u64, 2u64, false)
+    let ord = unit_delivery(place, 0u64, 2u64, 2u64, None)
+    let mut hd = hot_delivery(clone(ord))
+    hd.local_inflight_generation = Some(2u64)
+    map.insert(
+        mut c.places,
+        place,
+        Hot(HotPlace(
+            row: take row,
+            read_at: 0,
+            sent_at: 0,
+            reading: None,
+            delivery: Some(take hd),
+        )),
+    )
+    // Direct helper check: stale generation 1 cannot clear inflight generation 2.
+    clear_local_inflight_if_matching(mut c, place, 1u64)
+    let Some(Hot(HotPlace(delivery: Some(after_stale), ..))) = map.get(c.places, place) else {
+        fail("place missing after stale clear")
+    }
+    assert(after_stale.local_inflight_generation == Some(2u64))
+    // End-to-end delivery_pump check: inject a stale generation-1 LocalDeliveryResult on the worker
+    // channel and verify delivery_pump neither clears generation 2's inflight marker nor marks Taken.
+    let (
+        jobs_tx,
+        _jobs_rx,
+    ): (Sender[LocalDeliveryJob], Receiver[LocalDeliveryJob]) = channel.new(4u64)
+    let (
+        res_tx,
+        res_rx,
+    ): (Sender[LocalDeliveryResult], Receiver[LocalDeliveryResult]) = channel.new(4u64)
+    let dummy_task = task.spawn(tasks, bytes 65536u64, fn() {})
+    d
+        .local_delivery_worker = Some(LocalDeliveryWorker(
+        jobs: take jobs_tx,
+        results: take res_rx,
+        task: take dummy_task,
+    ))
+    let _ = channel.try_send(
+        res_tx,
+        LocalDeliveryResult(
+            place,
+            generation: 1u64,
+            incarnation: 1u64,
+            outcome: LocalDeliveryTaken,
+        ),
+    )
+    let mut point: Bytes = list.with_capacity(65)
+    let id_key = result.unwrap(secret.sign_key(P256, random, "tls_serve sign(p256)", mut point))
+    let start = option.unwrap(std.time.from_unix(1704067200, 0))
+    let end = option.unwrap(std.time.from_unix(2524608000, 0))
+    let mut cert: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.self_signed_p256(
+        mut cert,
+        id_key,
+        random,
+        point,
+        1,
+        "fleet",
+        start,
+        end,
+    ))
+    let mut chain: List[Bytes] = list.new()
+    list.push(mut chain, take cert)
+    let key_pair = quic.handshake.Identity(chain: take chain, key: take id_key, alg: P256)
+    let mut roster = fleet_kernel.roster.empty()
+    let id_pin = result.unwrap(host_links.identity_pin(key_pair))
+    result
+        .unwrap(fleet_kernel.roster.apply(
+        mut roster,
+        fleet_kernel.roster.Member(
+            node: 0u64,
+            incarnation: 2u64,
+            pin: id_pin,
+            listen: fleet_kernel.roster.listen_addr(std.net.localhost(9000)),
+            revision: 1u64,
+            status: Serving,
+            compute_egress_bps: None,
+            compute_ingress_bps: None,
+            failure_domain: None,
+        ),
+    ))
+    let mut hub = result
+        .unwrap(host_links.open_links(
+        clock,
+        random,
+        0u64,
+        2u64,
+        0u64,
+        take key_pair,
+        take roster,
+        host_links.transport_defaults(),
+        host_links.compute_transport_defaults(),
+    ))
+    result.unwrap(delivery_pump(mut d, mut c, mut db, mut hub, clock))
+    let Some(Hot(HotPlace(delivery: Some(after_pump), ..))) = map.get(c.places, place) else {
+        fail("place missing after stale pump")
+    }
+    assert(after_pump.local_inflight_generation == Some(2u64))
+    assert(after_pump.row.outcome == None)
+    // Now deliver a matching generation-2 retry result and confirm the inflight marker clears.
+    let _ = channel.try_send(
+        res_tx,
+        LocalDeliveryResult(
+            place,
+            generation: 2u64,
+            incarnation: 2u64,
+            outcome: LocalDeliveryRetry,
+        ),
+    )
+    result.unwrap(delivery_pump(mut d, mut c, mut db, mut hub, clock))
+    let Some(Hot(HotPlace(delivery: Some(after_match), ..))) = map.get(c.places, place) else {
+        fail("place missing after matching pump")
+    }
+    assert(after_match.local_inflight_generation == None)
+    assert(after_match.row.outcome == None)
     Ok(())
 }
 

@@ -122,10 +122,14 @@ pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
         && c.scheduler.sweep.next_at > 0u64 {
         due = order.min(due, c.scheduler.sweep.next_at)
     }
-    for (place, h) in c.hot {
+    for (_, active) in c.places {
+        let Hot(h) = active else {
+            continue
+        }
         let row = view h.row
         let has_permits = list.len(row.kernel.open_permits) != 0u64
-        let needs_head = row.head_store == None || has_permits || !h.hosted
+        let hosted = option.is_some(h.delivery)
+        let needs_head = row.head_store == None || has_permits || !hosted
         if needs_head && h.reading == None {
             let at = if h.read_at == 0u64 {
                 now
@@ -136,7 +140,7 @@ pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
         }
         if row.head_store != None {
             if !has_permits {
-                if !h.hosted {
+                if !hosted {
                     let at = if h.sent_at == 0u64 {
                         now
                     } else {
@@ -151,15 +155,15 @@ pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
                     int.saturating_add(h.sent_at, RESEND_NS)
                 }
                 due = order.min(due, claim_at)
-                if map.contains(d.hot, place) {
-                    due = order.min(due, resend_due(stamp(d.moved_at, place), now))
+                if let Some(hd) = view h.delivery {
+                    due = order.min(due, resend_due(hd.moved_at, now))
                 }
             }
         }
-    }
-    for (place, row) in d.hot {
-        if row.outcome == None {
-            due = order.min(due, resend_due(stamp(d.sent_at, place), now))
+        if let Some(hd) = view h.delivery {
+            if hd.row.outcome == None {
+                due = order.min(due, resend_due(hd.sent_at, now))
+            }
         }
     }
     if map.len(c.erases) > 0u64 {
@@ -329,7 +333,6 @@ pub type Deliveries {
     time_source: TimeSource,
     local_catalog_net: Option[Net],
     local_delivery_worker: Option[LocalDeliveryWorker],
-    local_delivery_inflight: Map[u64, bool],
     founder_desk: FounderDesk,
     /// Whether the last stream need request went unanswered, and how often answers resumed.
     catalog_silent: bool,
@@ -342,12 +345,7 @@ pub type Deliveries {
     stream_asked_ns: u64,
     wants: List[QueuedWant],
     place_asked_ns: u64,
-    hot: Map[u64, Delivery],
-    staging: Map[u64, bool],
-    sent_at: Map[u64, u64],
-    moved_at: Map[u64, u64],
     horizon_policy_cache: Map[Bytes, (u64, Bytes)],
-    move_sigs: Map[(u64, u64, u64, u64, fleet_kernel.move_kernel.Id16), (Bytes, Bytes)],
     horizon_answered: Map[u64, (u64, u64, List[HorizonTimeEntry])],
     fork_source_cursor: Option[Bytes],
     cut_pin_cursor: Option[Bytes],
@@ -526,7 +524,6 @@ pub fn delivery_open(
         time_source: ClockUnsynchronized,
         local_catalog_net: None,
         local_delivery_worker: None,
-        local_delivery_inflight: map.new(),
         founder_desk: founder_desk_new(),
         catalog_silent: false,
         catalog_returns: 0,
@@ -538,12 +535,7 @@ pub fn delivery_open(
         stream_asked_ns: 0,
         wants: list.new(),
         place_asked_ns: 0,
-        hot: map.new(),
-        staging: map.new(),
-        sent_at: map.new(),
-        moved_at: map.new(),
         horizon_policy_cache: map.new(),
-        move_sigs: map.new(),
         horizon_answered: map.new(),
         fork_source_cursor: None,
         cut_pin_cursor: None,
@@ -556,12 +548,16 @@ pub fn delivery_open(
     ))
 }
 
-pub fn delivery(d: Deliveries, db: store.Db, place: u64) -> Option[Delivery] waits {
-    if let Some(row) = map.get(d.hot, place) {
-        return Some(clone(row))
-    }
-    if map.contains(d.staging, place) {
-        return None
+pub fn delivery(c: Control, d: Deliveries, db: store.Db, place: u64) -> Option[Delivery] waits {
+    match map.get(c.places, place) {
+        Some(Hot(h)) => {
+            return match view h.delivery {
+                Some(hd) => Some(clone(hd.row)),
+                None => None,
+            }
+        },
+        Some(Staging) => return None,
+        None => (),
     }
     let Ok(reader) = store.reader(db) else {
         return None
@@ -579,18 +575,47 @@ pub fn delivery(d: Deliveries, db: store.Db, place: u64) -> Option[Delivery] wai
     found
 }
 
-fn delivery_places(d: Deliveries) -> List[u64] {
-    let mut out: List[u64] = list.new()
-    for (place, _) in d.hot {
-        list.push(mut out, place)
+fn set_delivery_sent_at(mut c: Control, place: u64, at: u64) {
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            if let Some(mut hd) = entry.delivery {
+                hd.sent_at = at
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
     }
-    out
 }
 
-fn stamp(m: Map[u64, u64], place: u64) -> u64 {
-    match map.get(m, place) {
-        Some(n) => n,
-        None => 0,
+fn set_local_inflight(mut c: Control, place: u64, generation: u64) {
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            if let Some(mut hd) = entry.delivery {
+                hd.local_inflight_generation = Some(generation)
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
+    }
+}
+
+fn clear_local_inflight_if_matching(mut c: Control, place: u64, generation: u64) {
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            if let Some(mut hd) = entry.delivery {
+                if hd.local_inflight_generation == Some(generation) {
+                    hd.local_inflight_generation = None
+                }
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
     }
 }
 
@@ -608,7 +633,8 @@ fn put_delivery(
 }
 
 fn save_delivery(
-    mut d: Deliveries,
+    mut c: Control,
+    d: Deliveries,
     mut db: store.Db,
     place: u64,
     take row: Delivery,
@@ -626,7 +652,19 @@ fn save_delivery(
         return Error(Storage)
     }
     let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
-    map.insert(mut d.hot, place, take row)
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            if let Some(mut hd) = entry.delivery {
+                hd.row = take row
+            } else {
+                entry.delivery = Some(hot_delivery(take row))
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
+    }
     Ok(())
 }
 
@@ -653,9 +691,9 @@ fn assignment_rows(
     if room_len > c.room_bytes {
         return Error(InvalidRequest)
     }
-    let earlier = match map.get(d.hot, place) {
-        Some(row) => Some(clone(row)),
-        None => {
+    let earlier = match map.get(c.places, place) {
+        Some(Hot(HotPlace(delivery: Some(hd), ..))) => Some(clone(hd.row)),
+        _ => {
             let reader = store.reader(db) ?=> |_| Storage
             store.get(reader, store.snapshot(db), d.tables.orders, place) ?=> |_| Storage
         },
@@ -779,9 +817,22 @@ fn resign_order(
         },
     )?
     let _ = store.durable(mut db, ticket) ?=> |_| Storage
-    put_hot_row(mut c, place, take seated, true)
-    map.insert(mut d.hot, place, clone(renewed))
-    map.insert(mut d.sent_at, place, 0)
+    let next = match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            entry.row = take seated
+            entry.delivery = Some(hot_delivery(clone(renewed)))
+            take entry
+        },
+        _ => HotPlace(
+            row: take seated,
+            read_at: 0,
+            sent_at: 0,
+            reading: None,
+            delivery: Some(hot_delivery(clone(renewed))),
+        ),
+    }
+    map.insert(mut c.places, place, Hot(take next))
     Ok(Some(take renewed))
 }
 
@@ -795,15 +846,18 @@ pub fn delivery_pump(
     let mut completed: List[LocalDeliveryResult] = list.new()
     if let Some(w) = view d.local_delivery_worker {
         while let Ok(take res) = channel.try_receive(w.results) {
-            let _ = map.remove(mut d.local_delivery_inflight, res.place)
+            clear_local_inflight_if_matching(mut c, res.place, res.generation)
             list.push(mut completed, take res)
         }
     }
     for take res in take completed {
         let LocalDeliveryResult(place, generation, incarnation, outcome: take outcome) = take res
-        let mut row = match map.get(d.hot, place) {
-            Some(stored) => clone(stored),
-            None => continue,
+        let mut row = match map.get(c.places, place) {
+            Some(Hot(h)) => match view h.delivery {
+                Some(hd) => clone(hd.row),
+                None => continue,
+            },
+            _ => continue,
         }
         if row.outcome != None
             || row.order.generation != generation
@@ -816,7 +870,7 @@ pub fn delivery_pump(
             },
             LocalDeliveryTaken => {
                 row.outcome = Some(Taken)
-                save_delivery(mut d, mut db, place, take row)?
+                save_delivery(mut c, d, mut db, place, take row)?
             },
             LocalDeliveryRefused(take words) => {
                 if host_requested_place(c, db, place)? {
@@ -828,10 +882,23 @@ pub fn delivery_pump(
         }
     }
     let now = host.mono_ns(clock)
-    for place in delivery_places(d) {
-        let mut row = match map.get(d.hot, place) {
-            Some(stored) => clone(stored),
-            None => continue,
+    let mut pending_places: List[u64] = list.new()
+    for (place, active) in c.places {
+        if let Hot(h) = active {
+            if let Some(hd) = view h.delivery {
+                if hd.row.outcome == None {
+                    list.push(mut pending_places, place)
+                }
+            }
+        }
+    }
+    for place in pending_places {
+        let (mut row, sent, inflight) = match map.get(c.places, place) {
+            Some(Hot(h)) => match view h.delivery {
+                Some(hd) => (clone(hd.row), hd.sent_at, hd.local_inflight_generation),
+                None => continue,
+            },
+            _ => continue,
         }
         if row.outcome != None {
             continue
@@ -847,12 +914,11 @@ pub fn delivery_pump(
             let Some(net) = d.local_catalog_net else {
                 continue
             }
-            let sent = stamp(d.sent_at, place)
             if sent != 0 && now - sent < ASSIGN_RESEND_NS {
                 continue
             }
             if option.is_some(c.heads.wake) && option.is_some(c.heads.tasks) {
-                if map.contains(d.local_delivery_inflight, place) {
+                if inflight == Some(row.order.generation) {
                     continue
                 }
                 if option.is_none(d.local_delivery_worker) {
@@ -890,7 +956,7 @@ pub fn delivery_pump(
                         task: take handle,
                     ))
                 }
-                map.insert(mut d.sent_at, place, now)
+                set_delivery_sent_at(mut c, place, now)
                 let policies = order_horizon_policies(c, mut d, db, row.order.scope)?
                 let job = LocalDeliveryJob(
                     place,
@@ -901,7 +967,7 @@ pub fn delivery_pump(
                 )
                 if let Some(w) = view d.local_delivery_worker {
                     if let Ok(()) = channel.try_send(w.jobs, take job) {
-                        map.insert(mut d.local_delivery_inflight, place, true)
+                        set_local_inflight(mut c, place, row.order.generation)
                     }
                 }
                 continue
@@ -932,7 +998,7 @@ pub fn delivery_pump(
             if incarnation != row.order.incarnation {
                 continue
             }
-            map.insert(mut d.sent_at, place, now)
+            set_delivery_sent_at(mut c, place, now)
             let policies = order_horizon_policies(c, mut d, db, row.order.scope)?
             if list.len(policies) > 0u64 {
                 let delivered = platform.operator.exchange(
@@ -967,7 +1033,7 @@ pub fn delivery_pump(
             if let Some(NodeAnswer(node)) = answer {
                 if node.enrolled == Some(m.node) && node.incarnation == incarnation {
                     row.outcome = Some(Taken)
-                    save_delivery(mut d, mut db, place, take row)?
+                    save_delivery(mut c, d, mut db, place, take row)?
                 }
             } else if let Some(ErrorAnswer(class, words)) = answer {
                 if platform.operator.order_refusal_final(class)
@@ -978,6 +1044,7 @@ pub fn delivery_pump(
             }
         } else {
             let incarnation = m.incarnation
+            let mut sent_at = sent
             if incarnation > row.order.incarnation {
                 let Some(
                     take renewed,
@@ -985,12 +1052,13 @@ pub fn delivery_pump(
                     continue
                 }
                 row = take renewed
+                sent_at = 0
             }
             if incarnation != row.order.incarnation
-                || now - stamp(d.sent_at, place) < ASSIGN_RESEND_NS {
+                || (sent_at != 0 && now - sent_at < ASSIGN_RESEND_NS) {
                 continue
             }
-            map.insert(mut d.sent_at, place, now)
+            set_delivery_sent_at(mut c, place, now)
             let policies = order_horizon_policies(c, mut d, db, row.order.scope)?
             send_order(
                 mut hub,
@@ -1028,18 +1096,6 @@ fn order_horizon_policies(
     Ok(take raw)
 }
 
-fn forget_move_sigs(mut d: Deliveries, place: u64) {
-    let mut stale: List[(u64, u64, u64, u64, fleet_kernel.move_kernel.Id16)] = list.new()
-    for (key, _) in d.move_sigs {
-        if key.0 == place {
-            list.push(mut stale, key)
-        }
-    }
-    for key in stale {
-        let _ = map.remove(mut d.move_sigs, key)
-    }
-}
-
 fn send_order(
     mut hub: host_links.HostLinks,
     node: u64,
@@ -1059,69 +1115,110 @@ fn send_order(
 
 pub fn move_pump(
     mut d: Deliveries,
-    c: Control,
+    mut c: Control,
     db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
 ) -> Result[(), MoveError] waits {
     let now = host.mono_ns(clock)
-    for place in delivery_places(d) {
-        let (take dep_group, take dep_scope) = match map.get(d.hot, place) {
-            Some(deployed) => (clone(deployed.order.group), clone(deployed.order.scope)),
-            None => continue,
-        }
-        let Some(hot_entry) = map.get(c.hot, place) else {
+    let mut to_clear: List[u64] = list.new()
+    let mut to_send: List[u64] = list.new()
+    for (place, active) in c.places {
+        let Hot(h) = active else {
             continue
         }
-        let row = view hot_entry.row
-        if list.len(row.kernel.open_permits) == 0 {
-            if map.len(d.move_sigs) > 0 {
-                forget_move_sigs(mut d, place)
+        let Some(hd) = view h.delivery else {
+            continue
+        }
+        if list.len(h.row.kernel.open_permits) == 0 {
+            if map.len(hd.move_sigs) > 0 {
+                list.push(mut to_clear, place)
             }
             continue
         }
-        if now - stamp(d.moved_at, place) < ASSIGN_RESEND_NS {
+        if hd.moved_at != 0 && now - hd.moved_at < ASSIGN_RESEND_NS {
             continue
         }
-        map.insert(mut d.moved_at, place, now)
+        list.push(mut to_send, place)
+    }
+    for place in to_clear {
+        match map.remove(mut c.places, place) {
+            Some(Hot(take prev)) => {
+                let mut entry = take prev
+                if let Some(mut hd) = entry.delivery {
+                    hd.move_sigs = map.new()
+                }
+                map.insert(mut c.places, place, Hot(take entry))
+            },
+            Some(Staging) => map.insert(mut c.places, place, Staging),
+            None => (),
+        }
+    }
+    for place in to_send {
+        let (take dep_group, take dep_scope, take outbox) = match map.get(c.places, place) {
+            Some(Hot(h)) => match view h.delivery {
+                Some(
+                    hd,
+                ) => (
+                    clone(hd.row.order.group),
+                    clone(hd.row.order.scope),
+                    clone(h.row.kernel.outbox),
+                ),
+                None => continue,
+            },
+            _ => continue,
+        }
         let policies = order_horizon_policies(c, mut d, db, dep_scope)?
-        for entry in row.kernel.outbox {
-            let IssueClaim(target, inc, generation, auth) = entry.cmd else {
-                continue
+        let Some(Hot(take prev)) = map.remove(mut c.places, place) else {
+            continue
+        }
+        let mut entry = take prev
+        let mut sign_err = false
+        if let Some(mut hd) = entry.delivery {
+            hd.moved_at = now
+            for out in outbox {
+                let IssueClaim(target, inc, generation, auth) = out.cmd else {
+                    continue
+                }
+                let Some(m) = host_links.member(hub, target) else {
+                    continue
+                }
+                if m.incarnation != inc || m.status != Serving {
+                    continue
+                }
+                let order = Order(
+                    group: clone(dep_group),
+                    place,
+                    node: target,
+                    incarnation: inc,
+                    generation,
+                    scope: clone(dep_scope),
+                )
+                let sig_key = (target, inc, generation, auth.attempt)
+                let (take claim, take signature) = match map.get(hd.move_sigs, sig_key) {
+                    Some((cached_claim, cached_sig)) => (clone(cached_claim), clone(cached_sig)),
+                    None => {
+                        let claim = claim_envelope(auth)
+                        let Some(take sig) = sign_bytes(d.signer, move_message(order, claim)) else {
+                            sign_err = true
+                            break
+                        }
+                        map.insert(mut hd.move_sigs, sig_key, (clone(claim), clone(sig)))
+                        (take claim, take sig)
+                    },
+                }
+                send_order(
+                    mut hub,
+                    target,
+                    order.scope,
+                    clone(policies),
+                    Move(place, clone(order), take claim, take signature),
+                )
             }
-            let Some(m) = host_links.member(hub, target) else {
-                continue
-            }
-            if m.incarnation != inc || m.status != Serving {
-                continue
-            }
-            let order = Order(
-                group: clone(dep_group),
-                place,
-                node: target,
-                incarnation: inc,
-                generation,
-                scope: clone(dep_scope),
-            )
-            let sig_key = (place, target, inc, generation, auth.attempt)
-            let (take claim, take signature) = match map.get(d.move_sigs, sig_key) {
-                Some((cached_claim, cached_sig)) => (clone(cached_claim), clone(cached_sig)),
-                None => {
-                    let claim = claim_envelope(auth)
-                    let Some(take sig) = sign_bytes(d.signer, move_message(order, claim)) else {
-                        return Error(Storage)
-                    }
-                    map.insert(mut d.move_sigs, sig_key, (clone(claim), clone(sig)))
-                    (take claim, take sig)
-                },
-            }
-            send_order(
-                mut hub,
-                target,
-                order.scope,
-                clone(policies),
-                Move(place, clone(order), take claim, take signature),
-            )
+        }
+        map.insert(mut c.places, place, Hot(take entry))
+        if sign_err {
+            return Error(Storage)
         }
     }
     Ok(())
@@ -1153,12 +1250,15 @@ pub fn delivery_message(
     let Assigned(place, generation, take outcome) = take msg else {
         return Ok(())
     }
-    if !load_place(mut c, mut d, db, place)? {
+    if !load_place(mut c, d, db, place)? {
         return Ok(())
     }
-    let row = match map.get(d.hot, place) {
-        Some(stored) => clone(stored),
-        None => return Ok(()),
+    let (take held_row, take row) = match map.get(c.places, place) {
+        Some(Hot(held)) => match view held.delivery {
+            Some(hd) => (clone(held.row), clone(hd.row)),
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
     }
     if row.outcome != None
         || from != row.order.node
@@ -1170,10 +1270,7 @@ pub fn delivery_message(
         Refusal(_) => true,
         Taken => false,
     }
-    let frees = match map.get(c.hot, place) {
-        Some(held) => refused && untouched(held.row, row.order),
-        None => false,
-    }
+    let frees = refused && untouched(held_row, row.order)
     let answered = Delivery(
         order: clone(row.order),
         signature: clone(row.signature),
@@ -1183,7 +1280,7 @@ pub fn delivery_message(
         return order_refused(mut d, mut c, mut db, place, take answered)
     }
     if !frees {
-        return save_delivery(mut d, mut db, place, take answered)
+        return save_delivery(mut c, d, mut db, place, take answered)
     }
     order_refused(mut d, mut c, mut db, place, take answered)
 }
@@ -1210,7 +1307,7 @@ fn order_refused(
         if let Error(Storage) = removal {
             return Error(Storage)
         }
-        return save_delivery(mut d, mut db, place, take answered)
+        return save_delivery(mut c, d, mut db, place, take answered)
     }
     let env = (store.copy_env(d.tables.orders), place, store.copy_env(answered))
     let (
@@ -1227,11 +1324,7 @@ fn order_refused(
         },
     )?
     let _ = store.durable(mut db, ticket) ?=> |_| Storage
-    let _ = map.remove(mut c.hot, place)
-    let _ = map.remove(mut d.hot, place)
-    let _ = map.remove(mut d.sent_at, place)
-    let _ = map.remove(mut d.moved_at, place)
-    forget_move_sigs(mut d, place)
+    let _ = map.remove(mut c.places, place)
     Ok(())
 }
 

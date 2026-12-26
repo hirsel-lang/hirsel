@@ -261,18 +261,19 @@ fn plan_placement(
     ) {
         return Error(Busy)
     }
-    let exists = load_place(mut c, mut d, db, command.place)?
+    let exists = load_place(mut c, d, db, command.place)?
     if command.move_existing {
         if !exists {
             return Error(UnknownPlace)
         }
-        let Some(current) = hot_row(c, command.place) else {
+        let Some(Hot(held)) = map.get(c.places, command.place) else {
             return Error(UnknownPlace)
         }
-        match map.get(d.hot, command.place) {
+        let current = clone(held.row)
+        match view held.delivery {
             Some(
-                sent,
-            ) if sent.order.group == command.group && sent.order.scope == command.scope => (),
+                hd,
+            ) if hd.row.order.group == command.group && hd.row.order.scope == command.scope => (),
             Some(_) => return Error(PlacementConflict),
             None => return Error(UnknownPlace),
         }
@@ -571,8 +572,7 @@ fn placement_commit(
         },
     )?
     if is_new {
-        map.insert(mut c.staging, command.place, true)
-        map.insert(mut d.staging, command.place, true)
+        map.insert(mut c.places, command.place, Staging)
     }
     Ok(Placed(
         ticket: Some(ticket),
@@ -585,26 +585,27 @@ fn placement_commit(
 
 fn placement_publish(
     mut c: Control,
-    mut d: Deliveries,
     mut db: store.Db,
     take placed: Placed,
 ) -> Result[(u64, u64), MoveError] waits {
     let Placed(place: place, edit: take edit, verdict: take verdict, ..) = take placed
-    let _ = map.remove(mut c.staging, place)
-    let _ = map.remove(mut d.staging, place)
     if let Some(take plan) = take edit {
         let PlacementEdit(row: take row, delivery: take pending, ..) = take plan
         if let Some(take order) = take pending {
             map.insert(
-                mut c.hot,
+                mut c.places,
                 place,
-                HotPlace(row: take row, hosted: true, read_at: 0, sent_at: 0, reading: None),
+                Hot(HotPlace(
+                    row: take row,
+                    read_at: 0,
+                    sent_at: 0,
+                    reading: None,
+                    delivery: Some(hot_delivery(take order)),
+                )),
             )
-            map.insert(mut d.hot, place, take order)
-            map.insert(mut d.sent_at, place, 0)
             let _ = observe(mut c, mut db, place)?
         } else {
-            put_hot_row(mut c, place, take row, true)
+            put_hot_row(mut c, place, take row)
             set_sent_at(mut c, place, 0)
         }
     }
@@ -626,7 +627,6 @@ fn place_stage(
 
 fn place_finish(
     mut c: Control,
-    mut d: Deliveries,
     mut db: store.Db,
     take turn: PlaceTurn,
 ) -> Result[TurnDone, MoveError] waits {
@@ -644,7 +644,7 @@ fn place_finish(
     let mut answers: List[WantAnswer] = list.new()
     for take p in take placed {
         let want = clone(p.want)
-        let verdict = placement_publish(mut c, mut d, mut db, take p)
+        let verdict = placement_publish(mut c, mut db, take p)
         if let Error(Storage) = verdict {
             return Error(Storage)
         }
@@ -667,8 +667,8 @@ fn place_release(
     let TurnDone(
         verdicts: take verdicts,
         answers: take answers,
-    ) = place_finish(mut c, mut d, mut db, take turn)?
-    place_answer(mut d, store.copy_env(c.tables.places), db, mut hub, clock, take answers)?
+    ) = place_finish(mut c, mut db, take turn)?
+    place_answer(mut c, d, db, mut hub, clock, take answers)?
     Ok(take verdicts)
 }
 
@@ -779,7 +779,7 @@ pub fn place_command(
 ) -> Result[(u64, u64), MoveError] waits {
     let mut turn = place_turn()
     place_stage(mut c, mut d, mut db, hub, mut turn, command)?
-    let mut done = place_finish(mut c, mut d, mut db, take turn)?
+    let mut done = place_finish(mut c, mut db, take turn)?
     list.remove(mut done.verdicts, 0)
 }
 
@@ -1098,8 +1098,7 @@ fn want_commit(
             Ok(option.is_some(grant_entry(mut tx, e.0, e.1, e.4, e.5, e.6)?))
         },
     )?
-    map.insert(mut c.staging, place, true)
-    map.insert(mut d.staging, place, true)
+    map.insert(mut c.places, place, Staging)
     let target = (queued.from, queued.incarnation)
     Ok(Some(Placed(
         ticket: Some(ticket),
@@ -1111,8 +1110,8 @@ fn want_commit(
 }
 
 fn place_answer(
-    mut d: Deliveries,
-    places: store.Table[u64, PlaceRow],
+    mut c: Control,
+    d: Deliveries,
     db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
@@ -1157,8 +1156,12 @@ fn place_answer(
             }
             continue
         }
-        let Some(row) = map.get(d.hot, entry.place) else {
-            continue
+        let row = match map.get(c.places, entry.place) {
+            Some(Hot(h)) => match view h.delivery {
+                Some(hd) => clone(hd.row),
+                None => continue,
+            },
+            _ => continue,
         }
         if row.outcome != None
             || row.order.node != from
@@ -1167,7 +1170,7 @@ fn place_answer(
         }
         let pin: Option[
             Bytes,
-        ] = match store.get(reader, snap, places, entry.place) ?=> |_| Storage {
+        ] = match store.get(reader, snap, c.tables.places, entry.place) ?=> |_| Storage {
             Some(placed) => clone(placed.pool),
             None => None,
         }
@@ -1203,14 +1206,14 @@ fn place_answer(
                     )
                 }
             }
-            map.insert(mut d.sent_at, entry.place, 0)
+            set_delivery_sent_at(mut c, entry.place, 0)
             continue
         }
         if let Some(take granted) = take grant {
             send_stream(mut hub, from, StreamGranted(take granted))
         }
         send(mut hub, from, 0, Assign(entry.place, clone(row.order), clone(row.signature)))
-        map.insert(mut d.sent_at, entry.place, now)
+        set_delivery_sent_at(mut c, entry.place, now)
     }
     Ok(())
 }
