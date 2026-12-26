@@ -132,16 +132,146 @@ fn all_members(actual: Image, clean: Image) {
     assert(actual.compiled == 0 && actual.reused == clean.compiled)
 }
 
+const STABLE: String = "main.hirsel.stable_helper"
+
+fn branch_source(d: Dir, helper: u64, variant: String) -> Result[(), String] waits {
+    let code = "fn stable_helper(n: u64) -> u64 { if n == 0 { \(helper)u64 } else { stable_helper(n - 1) } }\nfn variant(n: u64) -> u64 { if n == 0 { return \(variant) }\n    variant(n - 1)\n}\npub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let answer = stable_helper(1) + variant(1)\n    stdout.write_line(out, \"\\(answer)\") ?=> |_| Exit(status: 74)\n    Ok(())\n}\n"
+    std.file.write(d, "main.hirsel", string.as_bytes(code)) ?=> |_| "cannot write branch source"
+    Ok(())
+}
+
+fn branch(x: Exec, root: Dir, work: String) -> Result[Dir, String] waits {
+    let parent = host.open_dir(root, work) ?=> |_| "missing branch parent"
+    std.dir.create_dir_all(parent, "branch") ?=> |_| "cannot create branch"
+    let d = host.open_dir(parent, "branch") ?=> |_| "cannot open branch"
+    std.file.write(d, "hirsel.hdata", string.as_bytes(MANIFEST)) ?=> |_| "cannot write manifest"
+    branch_source(d, 40, "1u64")?
+    let _ = invoke(x, "shared", work, [b"lock", b"branch"], 0)?
+    clear_image(parent, "other")?
+    Ok(d)
+}
+
+fn branch_args(store: String) -> List[Bytes] {
+    arguments("branch", store, "other", [b"--grant", b"Stdout"])
+}
+
+fn start_branch(x: Exec, work: String, store: String) -> (Proc, ReadHalf) waits {
+    let launch = Launch(
+        program: "shared",
+        args: branch_args(store),
+        env: [],
+        dir: clone(work),
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let Ok(Spawned(take child, _, Some(take output), _)) = exec.spawn(x, launch) else {
+        fail("cannot start build in \(work)")
+    }
+    (take child, take output)
+}
+
+fn check_branch(reply: String) -> Result[(), String] {
+    assert(number(reply, "/result/native/compiled")? == 1, reply)
+    assert(text_at(reply, "/result/native/recomputed/0/name")? == "main.hirsel.variant", reply)
+    region reg {
+        let doc = std.json.parse(reg, reply) ?=> |_| "invalid build JSON"
+        let Some(names) = std.json.pointer(doc, "/result/native/reused_sample") else {
+            return Error("missing reuse sample")
+        }
+        let mut i = 0u64
+        while let Some(Str(name)) = std.json.array_get(names, i) {
+            if text.as_string(name) == STABLE {
+                return Ok(())
+            }
+            i += 1
+        }
+        return Error("unchanged \(STABLE) missing from \(reply)")
+    }
+}
+
+fn first_edits(root: Dir, x: Exec, store: String) -> Result[(), String] waits {
+    let plain = host.open_dir(root, "plain") ?=> |_| "missing seed directory"
+    let a = branch(x, root, "plain")?
+    let mut original: Bytes = []
+    std.file.read(a, mut original, "main.hirsel") ?=> |_| "cannot read seed"
+    let seed = build_member(x, plain, "plain", "shared", 0, "seed", "other", branch_args(store))?
+    assert(seed.reused == 0 && seed.stdout == "41\n")
+
+    let b = branch(x, root, "left")?
+    let c = branch(x, root, "right")?
+    branch_source(b, 40, "true")?
+    branch_source(c, 40, "3u64")?
+    let refused = invoke(x, "shared", "left", branch_args(store), 1)?
+    region reg {
+        let doc = std.json.parse(reg, refused) ?=> |_| "invalid diagnostic JSON"
+        let Some(errors) = std.json.pointer(doc, "/diagnostics") else {
+            return Error("missing diagnostics")
+        }
+        assert(std.json.array_len(errors) == Some(1), refused)
+    }
+    assert(text_at(refused, "/diagnostics/0/rule")? == "LANG-11", refused)
+    assert(string.contains(text_at(refused, "/diagnostics/0/primary/line_text")?, "true"), refused)
+    std.file.write(b, "failed.json", string.as_bytes(refused)) ?=> |_| "cannot save failure"
+    let left = host.open_dir(root, "left") ?=> |_| "missing left directory"
+    let Error(NotFound) = host.stat(left, "other") else {
+        return Error("failed first edit left an executable")
+    }
+
+    branch_source(b, 40, "2u64")?
+    let (take bp, take bout) = start_branch(x, "left", store)
+    let (take cp, take cout) = start_branch(x, "right", store)
+    let repaired = finish(take bp, take bout, "shared", "left", 0)?
+    let divergent = finish(take cp, take cout, "shared", "right", 0)?
+    check_branch(repaired)?
+    check_branch(divergent)?
+    assert(invoke(x, "run", "left", [b"--", b"./other"], 0)? == "42\n")
+    std.file.write(b, "repaired.json", string.as_bytes(repaired)) ?=> |_| "cannot save B report"
+    assert(invoke(x, "run", "right", [b"--", b"./other"], 0)? == "43\n")
+    std.file.write(c, "divergent.json", string.as_bytes(divergent)) ?=> |_| "cannot save C report"
+
+    branch_source(b, 50, "2u64")?
+    let changed = build_member(
+        x,
+        left,
+        "left",
+        "shared",
+        0,
+        "changed",
+        "other",
+        branch_args(store),
+    )?
+    assert(changed.stdout == "52\n")
+    assert(!list.contains(changed.reused_sample, STABLE))
+    assert(list.contains(changed.recomputed, (STABLE, "OwnInputChanged", None)))
+
+    holds(a, "main.hirsel", original)?
+    holds(plain, "other", seed.bytes)?
+    let replay = build_member(
+        x,
+        plain,
+        "plain",
+        "shared",
+        0,
+        "replay_seed",
+        "other",
+        branch_args(store),
+    )?
+    warm_hit(replay, seed)
+    assert(replay.stdout == seed.stdout)
+    Ok(())
+}
+
 @test
 fn release_shared_store_tracks_divergent_roots(root: Dir, x: Exec) -> Result[(), String] waits {
-    let left = project(x, root, "left")?
-    let right = project(x, root, "right")?
     let mut path: Bytes = []
     std.file.read(root, mut path, "shared.path") ?=> |_| "missing shared store path"
     let location = string.from_utf8(take path) ?=> |_| "invalid shared store path"
     let store = string.trim(location)
     assert(string.starts_with(store, "/"))
 
+    first_edits(root, x, "\(store)-branches")?
+    let left = project(x, root, "left")?
+    let right = project(x, root, "right")?
     let first = build(x, left, "left", "shared", store, 11, "first")?
     assert(first.reused == 0)
     let other = build(x, right, "right", "shared", store, 11, "other")?
