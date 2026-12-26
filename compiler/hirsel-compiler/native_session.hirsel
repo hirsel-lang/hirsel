@@ -328,8 +328,7 @@ pub type Inputs {
     kept: List[u64],
     // The bytes of those pages, unless the session is `stored`.
     held: List[Bytes],
-    // The index of `held` when every prior page remained named. Keeping it avoids rebuilding the
-    // index of unchanged rows when a resident edit adds one delta page.
+    // The index can move intact for a retained prefix, after removing keys of its dropped suffix.
     held_index: Option[Map[Digest, MemberRef]],
     // The keys of its code, and whether one of those pages holds it.
     saved: Map[Digest, bool],
@@ -339,6 +338,8 @@ pub type Inputs {
     served: List[u32],
     // Those of them whose code an earlier link of this compiler checked.
     checked: List[u32],
+    stops_started: u64,
+    stops_done: u64,
     reused: u64,
     recomputed: List[(String, ReuseReason)],
     reasons: List[RecomputeSummary],
@@ -545,6 +546,7 @@ pub type Session {
     build_flags: Option[Digest],
     runtime_start: u64,
     features: List[layout.BodyFacts],
+    places: List[u64],
     stack: StackGraph,
     function_count: u64,
     partition: Option[ReleasePartition],
@@ -577,6 +579,7 @@ pub type Session {
     work: Work,
     marks: Marks,
     spans: Spans,
+    link_ends: List[(String, u64)],
     store_reason: Option[ReuseReason]
 }
 
@@ -660,6 +663,8 @@ fn inputs(object: bool) -> Inputs {
         carried: [],
         served: ir.empty_list(),
         checked: ir.empty_list(),
+        stops_started: 0,
+        stops_done: 0,
         reused: 0,
         recomputed: ir.empty_list(),
         reasons: ir.empty_list(),
@@ -680,6 +685,7 @@ pub fn session() -> Session {
         build_flags: None,
         runtime_start: 0,
         features: [],
+        places: [],
         stack: no_stack_graph(),
         function_count: 0,
         partition: None,
@@ -702,6 +708,7 @@ pub fn session() -> Session {
         work: Work(full: false, rewritten: 0, kept: 0),
         marks: unmarked(),
         spans: no_spans(),
+        link_ends: [],
         store_reason: None,
     )
 }
@@ -939,6 +946,51 @@ pub fn checkpoint(s: Session) -> Members {
     take next
 }
 
+// A single new row needs no whole-program deduplication table. A previous row
+// with its base or derived key could suppress it, so defer aliases to the full walk.
+fn checkpoint_delta(s: Session, members: List[member.Member]) -> Option[List[CheckpointJob]] {
+    if !list.is_empty(s.inputs.carried) || map.is_empty(s.inputs.saved) {
+        return None
+    }
+    let mut missing: Option[(u32, u64)] = None
+    for (id, slot) in s.inputs.index {
+        let i = slot + 1
+        if i >= list.len(s.features)
+            || i >= list.len(members)
+            || members[i].header.origin != member.Function(id)
+            || s.features[i].code_key == [0; 8] {
+            return None
+        }
+        if !is_saved(s.inputs.saved, s.features[i].code_key) {
+            if missing != None {
+                return None
+            }
+            missing = Some((id, i))
+        }
+    }
+    let Some((id, i)) = missing else {
+        return Some([])
+    }
+    let Some((digest, cs)) = map.get(s.inputs.slots, id) else {
+        return None
+    }
+    let key = row_key(digest, members[i])
+    if key != s.features[i].code_key {
+        return None
+    }
+    for (other, (base, _)) in s.inputs.slots {
+        if other != id && base == digest {
+            return None
+        }
+    }
+    for (other, slot) in s.inputs.index {
+        if other != id && s.features[slot + 1].code_key == digest {
+            return None
+        }
+    }
+    Some([CheckpointJob(id: id, slot: i, fingerprint: key, callees: ir.dup(cs), row: [])])
+}
+
 /// Takes the saved member pages and returns the pages newly encoded by this link separately. When
 /// all prior pages remain named, their index can move directly into the next checkpoint. A sparse
 /// or overfull history falls back to the original checked merge path so dropped page references are
@@ -953,7 +1005,10 @@ pub fn take_checkpoint(mut s: Session) -> (Members, List[Bytes]) {
     let Some(link) = checked_link(s) else {
         return (take next, [])
     }
-    let jobs = checkpoint_jobs(s, link.members)
+    let jobs = match checkpoint_delta(s, link.members) {
+        Some(take delta) => take delta,
+        None => checkpoint_jobs(s, link.members),
+    }
     let mut page: Bytes = []
     for idx in placed_jobs(jobs) {
         let job = view jobs[idx]
@@ -1077,6 +1132,7 @@ fn split_pages(mut pages: List[Bytes], data: Bytes, limit: u64) -> bool {
 /// Free the linked program and its proofs once they are saved. Reports read them.
 pub fn release_program(mut s: Session) {
     s.link = None
+    s.places = []
     s.inputs.slots = map.new()
     s.inputs.facts = no_saved_facts()
     s.inputs.fn_proofs = ir.empty_list()
@@ -1822,6 +1878,9 @@ fn publish(
     ) = take batch
     let mut spans = timed
     let mut at = clock_ns()
+    if marks.timed {
+        ir.push(mut s.link_ends, ("link_stack", at))
+    }
     let work = update_link(mut s, next, take members, mut spans.relink)?
     lap(mut at, mut spans.layout)
     let mut ready = take next
@@ -1850,9 +1909,11 @@ fn publish(
     // A saved row that this link did not take over is not its code, so its page does not count.
     let mut known: Map[Digest, bool] = map.new()
     let mut prior = replace(mut ready.prior, None)
-    if let Some((_, members)) = view prior && s.stored && !s.inputs.carry {
+    if let Some((_, members)) = view prior && (s.stored || s.resident_sparse) && !s.inputs.carry {
         if keep_link_pages(mut ready, members, s.features) {
-            prior = None
+            if let Some((_, take held)) = replace(mut prior, None) && !s.stored {
+                hold_link_pages(mut ready, take held)
+            }
         }
     }
     if let Some((_, members)) = view prior {
@@ -1891,7 +1952,51 @@ fn publish(
     s.work = work
     s.marks = marks
     s.spans = spans
-    confirm_assembly(mut s)
+    confirm_assembly(mut s)?
+    if marks.timed {
+        ir.push(mut s.link_ends, ("link_publish", clock_ns()))
+    }
+    Ok(())
+}
+
+// A replaced delta often leaves only the last page dead. The index names the
+// first copy of each key, so dropping a suffix never changes any retained offset.
+pkg fn hold_link_pages(mut ready: Inputs, take members: Members) {
+    let Members(pages: take pages, index: take mut index) = take members
+    ready.held_index = None
+    let mut prefix = true
+    let mut k = 0u64
+    let mut i = 0u64
+    for take page in pages {
+        if k < list.len(ready.kept) && ready.kept[k] == i {
+            ir.push(mut ready.held, take page)
+            k += 1
+        } else if k < list.len(ready.kept) {
+            prefix = false
+        } else if prefix {
+            let mut at = 0u64
+            while at < list.len(page) {
+                if list.len(page) - at < CHECKPOINT_ROW_HEADER {
+                    prefix = false
+                    break
+                }
+                let len: u64 = ir.word_le(page, at + 32)
+                if len == 0 || len > list.len(page) - at - CHECKPOINT_ROW_HEADER {
+                    prefix = false
+                    break
+                }
+                let key = digest_at(page, at)
+                if let Some(loc) = map.get(index, key) && int.widen::[u32, u64](loc.page) == i {
+                    let _ = map.remove(mut index, key)
+                }
+                at += CHECKPOINT_ROW_HEADER + len
+            }
+        }
+        i += 1
+    }
+    if prefix {
+        ready.held_index = Some(take index)
+    }
 }
 
 // The same page selection as `keep_pages`, retaining the existing index when no page is dropped.
@@ -1928,28 +2033,13 @@ fn keep_pages_index(
         }
     }
     ready.saved = take saved
-    let mut all = true
-    for selected in view keep {
-        if !selected {
-            all = false
-            break
+    for i in 0u64 .. list.len(keep) {
+        if keep[i] {
+            ir.push(mut ready.kept, i)
         }
     }
-    let Members(pages: take pages, index: take index) = take members
-    if all && !stored {
-        ready.held_index = Some(take index)
-    } else {
-        ready.held_index = None
-    }
-    let mut at = 0u64
-    for take page in pages {
-        if keep[at] {
-            ir.push(mut ready.kept, at)
-            if !stored {
-                ir.push(mut ready.held, take page)
-            }
-        }
-        at += 1
+    if !stored {
+        hold_link_pages(mut ready, take members)
     }
 }
 
@@ -2041,7 +2131,7 @@ fn places_of(index: Map[u32, u64]) -> List[u64] {
     take out
 }
 
-fn function_place(places: List[u64], index: Map[u32, u64], sym: member.Symbol) -> Option[u64] {
+pkg fn function_place(places: List[u64], index: Map[u32, u64], sym: member.Symbol) -> Option[u64] {
     let member.Function(id) = sym else {
         return None
     }
@@ -2076,6 +2166,7 @@ fn sharing_rows(
     inputs: Inputs,
     members: List[member.Member],
     places: List[u64],
+    facts: List[layout.BodyFacts],
     start: u64,
     end: u64,
 ) -> Bytes {
@@ -2121,7 +2212,12 @@ fn sharing_rows(
             Helper(action: a, ..) => int.widen(a),
             _ => continue,
         }
-        let key = (tag + list.len(item.bytes) * 31 + list.len(item.refs)) % n
+        let hash = if list.len(facts) > list.len(inputs.rows) && i < list.len(facts) {
+            int.widen::[u32, u64](facts[i].digest[0])
+        } else {
+            0u64
+        }
+        let key = (hash + tag + list.len(item.bytes) * 31 + list.len(item.refs)) % n
         ir.set_word_le(mut rows, (i - start) * 8, key + 1)
     }
     take rows
@@ -2130,17 +2226,25 @@ fn sharing_rows(
 // Each worker appends address uses after its own fixed-width bucket numbers.
 // Collect every use before admitting any member to a sharing class.
 pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] {
+    sharing_classes(inputs, members, places_of(inputs.index), [])
+}
+
+fn sharing_classes(
+    inputs: Inputs,
+    members: List[member.Member],
+    places: List[u64],
+    facts: List[layout.BodyFacts],
+) -> List[u64] {
     let n = list.len(members)
-    let places = places_of(inputs.index)
     let workers = par_width(n / 512, None)
     let groups = match par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
-            sharing_rows(inputs, members, places, n * w / workers, n * (w + 1) / workers)
+            sharing_rows(inputs, members, places, facts, n * w / workers, n * (w + 1) / workers)
         },
     ) {
         Some(take rows) => take rows,
-        None => [sharing_rows(inputs, members, places, 0, n)],
+        None => [sharing_rows(inputs, members, places, facts, 0, n)],
     }
     let mut keys: Bytes = list.with_capacity(8 * n)
     for w in 0u64 .. list.len(groups) {
@@ -2301,10 +2405,18 @@ fn update_link(
     mut relink: u64,
 ) -> Result[Work, String] {
     let members = direct_check.proved(proved)
-    let owners = if inputs.object {
-        shared_bodies(inputs, members)
+    let places = if inputs.object {
+        places_of(inputs.index)
     } else {
         []
+    }
+    let owners = if inputs.object {
+        sharing_classes(inputs, members, places, s.features)
+    } else {
+        []
+    }
+    if s.marks.timed {
+        ir.push(mut s.link_ends, ("link_shared_bodies", clock_ns()))
     }
     let plan = layout.Plan(cell: 16, fill: 0xCC)
     let target = if list.is_empty(members) {
@@ -2329,6 +2441,9 @@ fn update_link(
         }
     }
     lap(mut at, mut relink)
+    if s.marks.timed {
+        ir.push(mut s.link_ends, ("link_placement", at))
+    }
     if link.starts[0] != 0 {
         let where_s = match target {
             Some(t) => ir.cat2(direct_error.target_text(t), ": "),
@@ -2346,6 +2461,7 @@ fn update_link(
         rewritten: link.rewritten,
         kept: list.len(link.members) - link.rewritten,
     )
+    s.places = take places
     s.link = Some(CheckedLink(value: take link))
     Ok(work)
 }
