@@ -506,6 +506,116 @@ fn send_steps(data: Bytes) -> List[Step] {
     take steps
 }
 
+type PoolProbe: send {
+    n: Net,
+    c: Clock,
+    origin: Addr,
+    returned: Sender[Box[std.http_client.Connection]]
+}
+
+fn pooled_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    s: PoolProbe,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let end = after_ms(host.mono_ns(s.c), 500)
+    let mut up = result.unwrap(std.http_client.open_relay(s.n, s.origin, "up.test", s.c, end))
+    let ask = std.http_client.Request(
+        method: "GET",
+        target: "/",
+        headers: list.new(),
+        body: Fixed(0),
+    )
+    result.unwrap(std.http_client.start(mut up, ask, end))
+    result.unwrap(std.http_client.finish_request(mut up, 8192))
+    let mut reply = std.http.response_pooled(
+        200,
+        box.new(take up),
+        200,
+        channel.sender(s.returned),
+    )?
+    std.http.limit_relay(mut reply, end)?
+    Ok(Reply(take reply))
+}
+
+fn pooled_server(take listener: Listener, tasks: Tasks, take s: PoolProbe) waits {
+    let mut cfg = relay_config()
+    cfg.handler_bytes = 131072
+    let mut routes: std.router.Builder[PoolProbe] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/relay", std.router.raw(pooled_route)))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let (err, _sink) = std.sim.io.capture_stderr(bytes 1024, None)
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        s.c,
+        tasks,
+        err,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> PoolProbe {
+            PoolProbe(n: s.n, c: s.c, origin: s.origin, returned: channel.sender(s.returned))
+        },
+        None,
+    ))
+}
+
+fn pooled_framing(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for (
+        wire,
+        chunked,
+        whole,
+    ) in [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest", false, true),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ntest", false, false),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nt\r\n3\r\nest\r\n0\r\n\r\n",
+            true,
+            true,
+        ),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\nz\r\n", true, false),
+    ] {
+        let local = std.net.localhost(0)
+        let (backend, origin) = result.unwrap(host.listen(n, local, 2))
+        let (listener, addr) = result.unwrap(host.listen(n, local, 2))
+        let (tx, _rx): (Sender[RelayReport], Receiver[RelayReport]) = channel.new(1)
+        let script = one_script(send_steps(wire))
+        let up = task.spawn(tasks, bytes 65536, take backend, c, take script, take tx, upstream)
+        let (
+            returned,
+            leases,
+        ): (
+            Sender[Box[std.http_client.Connection]],
+            Receiver[Box[std.http_client.Connection]],
+        ) = channel.new(1)
+        let s = PoolProbe(n, c, origin, returned: take returned)
+        let serving = task.spawn(tasks, bytes 2097152, take listener, tasks, take s, pooled_server)
+        let (take reply, ending) = exchange_ending(n, c, addr, 750)
+        if whole {
+            assert(ending == Whole)
+            if chunked {
+                assert(kept_chunked(reply, b"test"))
+            } else {
+                let mut h = std.http1.head()
+                assert(std.http1.response(reply, mut h) == Complete && h.status == 200)
+                assert(list.slice(reply, h.end, list.len(reply)) == b"test")
+            }
+            let lease = result
+                .unwrap(channel.receive_until(leases, At(c, after_ms(host.mono_ns(c), 100))))
+            assert(std.http_client.drained(lease) && std.http_client.keeps_alive(lease))
+        } else {
+            assert(ending == Eof)
+        }
+        let _ = std.task.cancel_join(take serving)
+        result.unwrap(task.join(take up))
+        assert(channel.depth(leases) == 0)
+    }
+    true
+}
+
 // The upstream's 429 and its fields are the client's, before any 200 could be
 // committed. Hop-by-hop fields, a field Connection names, Content-Length and
 // the upstream Date are dropped; the writer frames the body with the length

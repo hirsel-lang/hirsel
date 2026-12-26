@@ -978,6 +978,29 @@ fn hand_over_reply(
     taken
 }
 
+pub type RelayReturn = Sender[Box[http_client.Connection]]
+
+/// Relays a fresh persistent response directly from its receive buffer. After
+/// the last successful write, offers the drained connection to the return
+/// channel without waiting. Unread payload, surplus input, a full or closed
+/// channel and failures drop the lease.
+pub fn response_pooled(
+    status: u16,
+    take upstream: Box[http_client.Connection],
+    idle_ms: u64,
+    take recycle: RelayReturn,
+) -> Result[Response, ResponseError] {
+    if idle_ms == 0 || !http_client.fresh_response(upstream) || !http_client.keeps_alive(upstream) {
+        return Error(InvalidRelay)
+    }
+    let length = http_client.relay_length(upstream)
+    response_with(
+        status,
+        RelayBody(take upstream, length, idle_ms, 18446744073709551615u64, Some(take recycle)),
+        false,
+    )
+}
+
 // HTTP-10: the head as one output unit, then one upstream block at a time. Each
 // read has its own idle bound and each delivered byte renews `write_ms`; the relay
 // lifetime caps both. Only upstream's clean end earns the last chunk. The upstream
@@ -997,10 +1020,11 @@ fn send_relayed(
         length,
         idle_ms,
         limit,
+        take recycle,
     ) = replace(mut r.body, WorkerBody(None, None)) else {
         fail("relayed body changed")
     }
-    let mut upstream = box.unbox(take boxed)
+    let mut upstream = take boxed
     let end = stream.release_deadline(
         b.clock,
         checks.auth_end,
@@ -1020,12 +1044,18 @@ fn send_relayed(
         }
         return EndedReply(sent, TimedOut)
     }
+    let payload = !suppress && http_writer.has_body(r.status)
+    let first = if payload && option.is_some(recycle) {
+        http_client.relay_prefix(mut upstream)
+    } else {
+        http1.Span(start: 0, end: 0)
+    }
     if let Error(
         e,
     ) = http_writer.write_guarded_progress(
         mut b.writer,
         out,
-        b"",
+        http_client.relay_bytes(upstream, first),
         b.clock,
         order.min(write_end, end),
         b.stop,
@@ -1038,31 +1068,40 @@ fn send_relayed(
         return EndedReply(false, relay_cause(b, checks, e))
     }
     b.status = r.status
-    if suppress || !http_writer.has_body(r.status) {
-        return FinalReply(true)
-    }
-    let chunked = version == 1 && length == None
+    b.response_bytes = first.end - first.start
+    let chunked = payload && version == 1 && length == None
     let mut prefix: Bytes = if chunked {
         list.with_capacity(http_writer.CHUNK_PREFIX_BYTES)
     } else {
         list.new()
     }
-    loop {
-        list.clear(mut out)
-        let n = match http_client.relay_read(mut upstream, mut out, idle_ms, end) {
-            Ok(n) => n,
-            Error(Deadline) => return EndedReply(false, relay_cause(b, checks, TimedOut)),
-            Error(_) => return EndedReply(false, relay_cause(b, checks, Reset)),
+    while payload {
+        let span = if option.is_some(recycle) {
+            match http_client.relay_next(mut upstream, idle_ms, end) {
+                Ok(Some(piece)) => Some(piece),
+                Ok(None) => break,
+                Error(Deadline) => return EndedReply(false, relay_cause(b, checks, TimedOut)),
+                Error(_) => return EndedReply(false, relay_cause(b, checks, Reset)),
+            }
+        } else {
+            list.clear(mut out)
+            match http_client.relay_read(mut upstream, mut out, idle_ms, end) {
+                Ok(0) => break,
+                Ok(_) => None,
+                Error(Deadline) => return EndedReply(false, relay_cause(b, checks, TimedOut)),
+                Error(_) => return EndedReply(false, relay_cause(b, checks, Reset)),
+            }
         }
-        if n == 0 {
-            break
+        let block = match span {
+            Some(piece) => http_client.relay_bytes(upstream, piece),
+            None => view out,
         }
         if let Error(
             e,
         ) = http_writer.write_piece(
             mut b.writer,
             mut prefix,
-            out,
+            block,
             chunked,
             b.clock,
             end,
@@ -1072,7 +1111,7 @@ fn send_relayed(
         ) {
             return EndedReply(false, relay_cause(b, checks, e))
         }
-        b.response_bytes += n
+        b.response_bytes += list.len(block)
     }
     let last = order.min(end, clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms))
     if !http_writer.end_blocks(mut b.writer, chunked, b.clock, last, b.stop, checks.auth_guard) {
@@ -1082,6 +1121,11 @@ fn send_relayed(
             Reset
         }
         return EndedReply(false, relay_cause(b, checks, failed))
+    }
+    if let Some(take give_back) = take recycle {
+        if http_client.end_empty(mut upstream) && http_client.drained(upstream) {
+            let _ = channel.try_send(give_back, take upstream)
+        }
     }
     FinalReply(true)
 }

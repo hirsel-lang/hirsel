@@ -1015,6 +1015,28 @@ fn http11() -> List[String] {
     take alpn
 }
 
+/// Opens a plain HTTP/1.1 connection with a full HEAD_MAX receive window
+/// for direct relays. Its read storage stays charged to the dialing task.
+pub fn open_relay(
+    n: Net,
+    address: Addr,
+    authority: String,
+    clock: Clock,
+    deadline_ns: u64,
+) -> Result[Connection, Error] waits {
+    let socket = connect_socket(n, address, clock, deadline_ns)?
+    let (take input, take output) = net.split(take socket)
+    buffered_connection(
+        take input,
+        take output,
+        authority,
+        clock,
+        deadline_ns,
+        false,
+        http1.HEAD_MAX,
+    )
+}
+
 /// Opens and verifies a TLS stream without writing an HTTP request.
 pub fn open_tls(
     n: Net,
@@ -1081,11 +1103,31 @@ fn idle_connection(
     deadline_ns: u64,
     authenticated_end: bool,
 ) -> Result[Connection, Error] {
+    buffered_connection(
+        take input,
+        take output,
+        authority,
+        clock,
+        deadline_ns,
+        authenticated_end,
+        HEAD_BYTES,
+    )
+}
+
+fn buffered_connection(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    authority: String,
+    clock: Clock,
+    deadline_ns: u64,
+    authenticated_end: bool,
+    input_bytes: u64,
+) -> Result[Connection, Error] {
     if string.byte_len(authority) > HEAD_BYTES {
         return Error(FieldsTooLarge)
     }
     let stored = string.from(authority)
-    let wire = wire_buffer(8192)
+    let wire = wire_buffer(input_bytes)
     let raw: Bytes = list.with_capacity(http1.HEAD_MAX)
     let encoding: Bytes = list.with_capacity(HEAD_BYTES)
     Ok(Connection(
@@ -1917,6 +1959,22 @@ pub fn quiet(mut c: Connection) -> bool waits {
     }
 }
 
+/// Claims an idle connection only if the previous message ended cleanly
+/// and no unsolicited byte, error or EOF has arrived. A failed claim retires it.
+pub fn checkout_idle(mut c: Connection) -> bool waits {
+    if keeps_alive(c) && drained(c) && !c.wire.eof {
+        compact_wire(mut c.wire)
+        let now = host.mono_ns(c.clock)
+        if let Error(
+            TimedOut,
+        ) = host.recv_bounded(mut c.input, mut c.wire.input, 1, At(c.clock, now + 1)) {
+            return true
+        }
+    }
+    close_connection(mut c)
+    false
+}
+
 /// Ends a response whose body has no byte left to receive, as a read of its end
 /// would, and returns true. A body with bytes to come is left as it was.
 pub fn end_empty(mut c: Connection) -> bool noalloc {
@@ -2097,6 +2155,55 @@ pkg fn relay_length(c: Connection) -> Option[u64] noalloc {
         }
     } else {
         http.fixed_remaining(d.decoder)
+    }
+}
+
+pkg fn relay_bytes(c: Connection, span: http1.Span) -> View[Bytes] in c noalloc {
+    list.slice(c.wire.input, span.start, span.end)
+}
+
+pkg fn relay_prefix(mut c: Connection) -> http1.Span noalloc {
+    let start = c.wire.at
+    if let Download(mut d) = c.state {
+        if let Some(left) = http.fixed_remaining(d.decoder) {
+            let n = order.min(left, list.len(c.wire.input) - start)
+            if n > 0 {
+                http.advance_body_payload(mut d.decoder, n)
+                c.wire.at += n
+            }
+        }
+    }
+    http1.Span(start, end: c.wire.at)
+}
+
+pkg fn relay_next(
+    mut c: Connection,
+    idle_ms: u64,
+    end: u64,
+) -> Result[Option[http1.Span], Error] waits {
+    loop {
+        let start = c.wire.at
+        let input = list.slice(c.wire.input, start, list.len(c.wire.input))
+        let step = if let Download(mut d) = c.state {
+            let progress = http.decode(mut d.decoder, input)
+            c.wire.at += d.decoder.used
+            progress
+        } else {
+            return Error(State)
+        }
+        match step {
+            Data(
+                span,
+            ) => return Ok(Some(http1.Span(start: start + span.start, end: start + span.end))),
+            Done => return Ok(None),
+            Failed(e) => return Error(framing_error(e)),
+            More => {},
+        }
+        if c.wire.eof {
+            return Error(PrematureEof)
+        }
+        c.deadline = order.min(end, clock.deadline_after_ms(host.mono_ns(c.clock), idle_ms))
+        receive_staged(mut c, http1.HEAD_MAX)?
     }
 }
 
