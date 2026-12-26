@@ -658,7 +658,7 @@ static void verify_extended_bins_and_slabs(void) {
         memset(held[i], (int)i + 1, SMALL);
     }
 
-    // 1. Slab classes: 96, 224, 574 (1024), 1024, 2240, 2241 (4096), 4096.
+    // Slab classes on both sides of a transfer-size boundary.
     const size_t slab_sizes[] = {96, 224, 574, 1024, 2240, 2241, 4096};
     for (size_t s = 0; s < sizeof(slab_sizes) / sizeof(slab_sizes[0]); ++s) {
         size_t n = slab_sizes[s];
@@ -803,23 +803,28 @@ static void verify_new_blocks_are_zero(void) {
 }
 
 #ifndef NO_EMITTERS
-// The largest request of one class and the smallest of the next. After its 256-byte header a
-// 16 KiB slab has 16,128 bytes: seven slots of 2,304 or three of 4,160. A block's payload
-// starts 64 bytes into its slot, so 2,240 bytes end exactly where the next slot starts.
+// Fill two slabs on both sides of each wide-class boundary.
 static void verify_class_edges(void) {
-    static const struct { size_t n, slots, stride; } edges[] = {{2240, 7, 2304}, {2241, 3, 4160}};
-    enum { MOST = 14 };
-    for (size_t e = 0; e < sizeof(edges) / sizeof(edges[0]); ++e) {
-        size_t n = edges[e].n, count = 2 * edges[e].slots;
+    static const struct { size_t last, stride; } classes[] = {
+        {256, 288}, {320, 352}, {384, 416}, {448, 480}, {512, 544},
+        {544, 608}, {608, 672}, {672, 736}, {736, 800}, {800, 864}, {928, 992}, {1024, 1088},
+        {1280, 1344}, {1536, 1600}, {1728, 1792}, {1952, 2016}, {2240, 2304},
+        {2624, 2688}, {3136, 3200}, {3968, 4032}, {4096, 4160},
+    };
+    enum { MOST = 2 * (16128 / 288) };
+    for (size_t edge = 0; edge < 2 * sizeof(classes) / sizeof(classes[0]); ++edge) {
+        size_t e = edge / 2;
+        size_t n = edge % 2 ? classes[e].last : (e ? classes[e - 1].last + 1 : 225);
+        size_t slots = 16128 / classes[e].stride, count = 2 * slots;
         unsigned char *blocks[MOST];
         Context *ctx = block_context(1UL << 20);
         hirsel_core_task_bind(ctx);
         for (size_t i = 0; i < count; ++i) {
             blocks[i] = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
             assert(blocks[i]);
-            unsigned char *first = blocks[i - i % edges[e].slots];
-            assert(((uintptr_t)first & 4095) == 256 + 64);
-            assert(blocks[i] == first + i % edges[e].slots * edges[e].stride);
+            unsigned char *first = blocks[i - i % slots];
+            assert(((uintptr_t)first & 4095) == 256 + (n <= 512 ? 32 : 64));
+            assert(blocks[i] == first + i % slots * classes[e].stride);
             for (size_t k = 0; k < n; ++k) assert(!blocks[i][k]);
             memset(blocks[i], (int)i + 1, n);
         }
@@ -854,13 +859,13 @@ enum { HEADER = 32 };
 
 static size_t charge_of(size_t n) { return n == HEADER ? 0 : n; }
 
-// One payload for each slab class, and a list's header.
+// Exercise short, tiny, ordinary, wide and transferable blocks.
 #ifdef NO_EMITTERS
 static const size_t slab_payloads[] = {224};
 enum { CLASSES = 1, SLAB = 65536, MOST_SLOTS = SLAB / 256, FREERS = 2 };
 #else
 static const size_t slab_payloads[] = {HEADER, 64, 224, 256, 512, 1024, 2240, 4096};
-enum { CLASSES = 8, SLAB = 16384, MOST_SLOTS = SLAB / 128, FREERS = 2 };
+enum { CLASSES = 8, SLAB = 16384, MOST_SLOTS = SLAB / 64, FREERS = 2 };
 #endif
 
 static uintptr_t page_of(const uint64_t *p) { return (uintptr_t)p & ~(uintptr_t)4095; }
@@ -888,6 +893,17 @@ static void *free_batch(void *arg) {
     struct Batch *b = arg;
     if (b->start) pthread_barrier_wait(b->start);
     for (size_t i = b->from; i < b->to; i += b->step) free_stamped(b->blocks[i], b->n, i);
+    return NULL;
+}
+
+// Only a run installs per-thread reports. Before that, root teardown
+// shares one report and only unbound workers may race the owner.
+static void *bound_free_batch(void *arg) {
+    Context *ctx = hirsel_core_context_new(65536);
+    assert(ctx);
+    hirsel_core_task_bind(ctx);
+    free_batch(arg);
+    hirsel_core_context_free(ctx);
     return NULL;
 }
 
@@ -1016,7 +1032,8 @@ static void verify_close_during_returns(const size_t *slots) {
     static uint64_t *blocks[6 * MOST_SLOTS];
     uint64_t *spared[SPARED] = {NULL, NULL};
     size_t n = 0;
-    for (size_t round = 0; round <= ROUNDS; ++round) {
+    size_t rounds = SHORT_PATH && !observed ? 2 * ROUNDS : ROUNDS;
+    for (size_t round = 0; round <= rounds; ++round) {
         uint64_t *before[SPARED] = {spared[0], spared[1]};
         Context *ctx = block_context(16UL << 20);
         hirsel_core_task_bind(ctx);
@@ -1031,7 +1048,8 @@ static void verify_close_during_returns(const size_t *slots) {
         struct Batch batches[FREERS];
         for (size_t i = 0; i < FREERS; ++i) {
             batches[i] = (struct Batch){blocks, 1 + i, count, FREERS, n, &start};
-            assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+            void *(*drop)(void *) = round >= ROUNDS && rounds > ROUNDS && i % 2 ? bound_free_batch : free_batch;
+            assert(!pthread_create(&threads[i], NULL, drop, &batches[i]));
         }
         pthread_barrier_wait(&start);
         for (size_t i = count; i < count + more; ++i) blocks[i] = stamped(ctx, n, i);
@@ -1075,7 +1093,8 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
     enum { ROUNDS = 16, STRESS_FREERS = 4 };
     static uint64_t *stress_blocks[4 * MOST_SLOTS];
     static uint64_t *owner_blocks[2 * MOST_SLOTS];
-    for (size_t round = 0; round < ROUNDS; ++round) {
+    size_t rounds = SHORT_PATH && !observed ? 2 * ROUNDS : ROUNDS;
+    for (size_t round = 0; round < rounds; ++round) {
         size_t n = slab_payloads[round % CLASSES];
         size_t charge = charge_of(n);
         if (!charge) {
@@ -1097,7 +1116,8 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
         struct Batch batches[STRESS_FREERS];
         for (size_t i = 0; i < STRESS_FREERS; ++i) {
             batches[i] = (struct Batch){stress_blocks, i, count, STRESS_FREERS, n, &start};
-            assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+            void *(*drop)(void *) = round >= ROUNDS && rounds > ROUNDS && i % 2 ? bound_free_batch : free_batch;
+            assert(!pthread_create(&threads[i], NULL, drop, &batches[i]));
         }
         pthread_barrier_wait(&start);
         // Allocate across multiple slabs (forcing replace_slab/reopen_slab) and

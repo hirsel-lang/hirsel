@@ -28,145 +28,6 @@ fn discard_frame(p: u64) noalloc {
     discard(p)
 }
 
-// A miss leaves both the active slab and the payer unchanged. Keep the
-// local list on CL0 and the x86-64 leaf helpers within the inliner budget.
-@private_kernel
-pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
-    let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
-    let mut slot = 0
-    if n <= 224
-        && charge <= rt.load64(p + rt.offset_of(DirectPayer, room))
-        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
-        let owner = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
-        let mut s = rt.load64(owner + rt.offset_of(DirectContext, tiny_slab))
-        if n > 96 || s == 0 {
-            s = rt.load64(owner + rt.offset_of(DirectContext, slab))
-        }
-        if s != 0 {
-            slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
-            if slot != 0 {
-                rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
-                rt.store64(slot, s)
-            } else {
-                slot = bump_slot(s)
-            }
-        }
-    }
-    if slot != 0 {
-        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
-        rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
-        rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
-        if charge != 0 {
-            let outstanding = charge_balance(p, charge)
-            if p == rt.load64(ctx + rt.offset_of(DirectContext, root_payer)) {
-                let amount = outstanding
-                    + rt.load64(
-                        ctx
-                            + rt.offset_of(DirectContext, charge)
-                            + rt.offset_of(DirectCharge, frame),
-                    )
-                if amount
-                    > rt.load64(
-                        ctx
-                            + rt.offset_of(DirectContext, charge)
-                            + rt.offset_of(DirectCharge, phase_peak),
-                    ) {
-                    raise_peak(ctx, amount)
-                }
-                memory_charge(ctx)
-            }
-        }
-        slot = slot + bytes[BlockHeader]
-        if n <= 32 {
-            rt.zero(slot, 32)
-        } else if n <= 64 {
-            rt.zero(slot, 64)
-        } else {
-            rt.zero(slot, 96)
-            let mut at = 96
-            while at < n {
-                rt.zero(slot + at, 32)
-                at = at + 32
-            }
-        }
-    }
-    slot
-}
-
-// An uncharged header can name the read-only zero payer.
-@private_kernel
-pub fn hirsel_core_alloc(
-    ctx: u64,
-    reserved: u64,
-    n: u64,
-    a: u64,
-    charge: u64,
-    overflow: bool,
-    kind: u8,
-) -> Allocation noalloc {
-    let mut slot = 0
-    if n <= 224
-        && a <= 32
-        && !overflow
-        && charge
-            <= rt.load64(
-                rt.load64(ctx + rt.offset_of(DirectContext, payer))
-                    + rt.offset_of(DirectPayer, room),
-            )
-        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
-        let owner = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
-        let mut s = rt.load64(owner + rt.offset_of(DirectContext, tiny_slab))
-        if n > 96 || s == 0 {
-            s = rt.load64(owner + rt.offset_of(DirectContext, slab))
-        }
-        if s != 0 {
-            slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
-            if slot != 0 {
-                rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
-                rt.store64(slot, s)
-            } else {
-                slot = bump_slot(s)
-            }
-        }
-    }
-    if slot != 0 {
-        let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
-        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
-        rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
-        rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
-        if charge != 0 {
-            let outstanding = charge_balance(p, charge)
-            if p == rt.load64(ctx + rt.offset_of(DirectContext, root_payer)) {
-                let amount = outstanding
-                    + rt.load64(
-                        ctx
-                            + rt.offset_of(DirectContext, charge)
-                            + rt.offset_of(DirectCharge, frame),
-                    )
-                if amount
-                    > rt.load64(
-                        ctx
-                            + rt.offset_of(DirectContext, charge)
-                            + rt.offset_of(DirectCharge, phase_peak),
-                    ) {
-                    raise_peak(ctx, amount)
-                }
-                memory_charge(ctx)
-            }
-        }
-        let ptr = slot + bytes[BlockHeader]
-        rt.zero(ptr, 32)
-        let mut at = 32
-        while at < n {
-            rt.zero(ptr + at, 32)
-            at = at + 32
-        }
-        Allocation(ptr: ptr, requested: 0, available: 0)
-    } else {
-        alloc_wide(ctx, n, a, charge, overflow, rt.frame_pointer())
-    }
-}
-
 @private_kernel
 pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
@@ -443,16 +304,15 @@ fn take_charge(ctx: u64, n: u64) -> u64 noalloc {
 }
 
 // The emitter owns available and outstanding while the task is running.
-// A different task posts credit under the slot lock. Closing drains the
-// inbox before forwarding, so only outstanding charges pin a closed slot.
+// The first credit opens a batch under the slot lock. Later returns may
+// join it until this exchange, including when closing before forwarding.
 @private_kernel
 fn drain_slot(p: u64) noalloc {
-    let n = rt.borrow(DirectPayer, p).refunds
+    let n = rt.atomic_exchange64(p + rt.offset_of(DirectPayer, refunds), 0, AcqRel)
     if n > rt.borrow(DirectPayer, p).outstanding {
         stop(102)
     }
     credit_balance(p, n)
-    rt.store64(p + rt.offset_of(DirectPayer, refunds), 0)
     memory_payer(p)
 }
 
@@ -476,12 +336,12 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
         } else {
             let tls = rt.tls_get()
             if account.closed == 0 && tls != account.owner {
-                account.refunds = account.refunds + n
                 let flag = account.refund_flag
                 if tls == 0 {
                     rt.atomic_store8(flag + 1, 1, Release)
                 }
                 rt.atomic_store8(flag, 1, Release)
+                let prior = rt.atomic_fetch_add64(p + rt.offset_of(DirectPayer, refunds), n, AcqRel)
             } else {
                 if n > account.outstanding {
                     stop(102)

@@ -1,4 +1,7 @@
 @private_kernel
+fn trace_block(ctx: u64, ptr: u64, n: u64) noalloc {}
+
+@private_kernel
 fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 noalloc {
     let obs = if ctx == 0 {
         0
@@ -95,49 +98,6 @@ fn discard(p: u64) noalloc {
         } else {
             release_pages(s, n)
         }
-    }
-}
-
-// The classes over 224 bytes. Over 512, a slot holds a mapping's header too.
-@private_kernel
-fn alloc_wide(
-    ctx: u64,
-    n: u64,
-    a: u64,
-    charge: u64,
-    overflow: bool,
-    fp: u64,
-) -> Allocation noalloc {
-    let p = if n > 224 && n <= 4096 && a != 0 && a <= 32 && !overflow {
-        take_charge(ctx, charge)
-    } else {
-        0
-    }
-    if p != 0 {
-        let slot = take_slot(
-            ctx,
-            if n <= 512 {
-                n
-            } else {
-                n + bytes[BlockHeader]
-            },
-        )
-        let ptr = if n <= 512 {
-            slot + bytes[BlockHeader]
-        } else {
-            slot + 2 * bytes[BlockHeader]
-        }
-        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
-        if n > 512 {
-            describe_block(slot + rt.offset_of(ExtendedBlockHeader, block), ptr, n, a, 0)
-        }
-        let header = rt.borrow_mut(BlockHeader, ptr - bytes[BlockHeader])
-        header.charge = charge
-        header.payer = p
-        rt.zero(ptr, n)
-        Allocation(ptr: ptr, requested: 0, available: 0)
-    } else {
-        alloc_fp(ctx, n, a, charge, overflow, fp)
     }
 }
 
@@ -261,7 +221,9 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
         && rt.load64(slot + rt.offset_of(BlockHeader, flags)) == 0 {
         let s = rt.load64(slot + rt.offset_of(BlockHeader, base))
         let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
-        if unit == rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
+        let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
+        if unit != 0
+            && (owner == unit || owner == unit + 2)
             && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
             let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
             if charge == 0
@@ -277,12 +239,29 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
                         )
                         && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding))
                 ) {
-                if charge != 0 {
+                if owner == unit {
+                    rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
+                    rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
+                    freed = true
+                } else {
+                    // This unit alone can reopen or close this full slab.
+                    // Leave both visits and a racing remote return to free_miss.
+                    let addr = s + rt.offset_of(DirectSlab, inbox)
+                    let inbox = rt.atomic_load64(addr, Acquire)
+                    let slots = 256 - rt.load64(s + rt.offset_of(DirectSlab, fresh))
+                    let returned = (inbox >> 56) + 1
+                    if returned != slots && returned != reuse_point(slots) {
+                        rt.store64(slot, inbox_first(inbox))
+                        freed = rt.atomic_cas64(addr, inbox, push_inbox(inbox, slot), AcqRel)
+                            == inbox
+                        if !freed {
+                            rt.store64(slot, s)
+                        }
+                    }
+                }
+                if freed && charge != 0 {
                     credit_balance(payer, charge)
                 }
-                rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
-                rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
-                freed = true
             }
         }
     }

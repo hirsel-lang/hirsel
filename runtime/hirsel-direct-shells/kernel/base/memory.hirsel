@@ -30,7 +30,11 @@ fn aligned(p: u64, a: u64) -> u64 noalloc {
 fn clear_payload(p: u64, n: u64) noalloc {
     let mut at = p
     let end = p + n
-    while at + 32 < end {
+    while at + 96 < end {
+        rt.zero(at, 128)
+        at = at + 128
+    }
+    if at + 32 < end {
         rt.zero(at, 64)
         at = at + 64
     }
@@ -42,11 +46,7 @@ fn clear_payload(p: u64, n: u64) noalloc {
 @private_kernel
 fn slab_block(ctx: u64, n: u64) -> u64 noalloc {
     let slot = take_slot(ctx, n)
-    if n <= 224 {
-        clear_payload(slot + bytes[BlockHeader], n)
-    } else {
-        rt.zero(slot + bytes[BlockHeader], n)
-    }
+    clear_payload(slot + bytes[BlockHeader], n)
     rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
     slot + bytes[BlockHeader]
 }
@@ -87,6 +87,154 @@ fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
 @private_kernel
 fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     block_fp(ctx, payer, n, a, charge, rt.frame_pointer())
+}
+
+// The classes over 224 bytes. Over 512, a slot holds a mapping's header too.
+@private_kernel
+fn alloc_wide(
+    ctx: u64,
+    n: u64,
+    a: u64,
+    charge: u64,
+    overflow: bool,
+    fp: u64,
+) -> Allocation noalloc {
+    let p = if n > 224 && n <= 4096 && a != 0 && a <= 32 && !overflow {
+        take_charge(ctx, charge)
+    } else {
+        0
+    }
+    if p != 0 {
+        let slot = take_slot(
+            ctx,
+            if n <= 512 {
+                n
+            } else {
+                n + bytes[BlockHeader]
+            },
+        )
+        let ptr = if n <= 512 {
+            slot + bytes[BlockHeader]
+        } else {
+            slot + 2 * bytes[BlockHeader]
+        }
+        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+        if n > 512 {
+            describe_block(slot + rt.offset_of(ExtendedBlockHeader, block), ptr, n, a, 0)
+        }
+        let header = rt.borrow_mut(BlockHeader, ptr - bytes[BlockHeader])
+        header.charge = charge
+        header.payer = p
+        trace_block(ctx, ptr, n)
+        clear_payload(ptr, n)
+        Allocation(ptr: ptr, requested: 0, available: 0)
+    } else {
+        alloc_fp(ctx, n, a, charge, overflow, fp)
+    }
+}
+
+// A miss leaves both the active slab and the payer unchanged. Keep the
+// local list on CL0 and the x86-64 leaf helpers within the inliner budget.
+@private_kernel
+pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
+    let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
+    let mut slot = 0
+    if n <= 512
+        && charge <= rt.load64(p + rt.offset_of(DirectPayer, room))
+        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
+        let owner = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        let mut s = 0
+        if n <= 32 {
+            s = rt.load64(owner + rt.offset_of(DirectContext, short_slab))
+        }
+        if n <= 96 && s == 0 {
+            s = rt.load64(owner + rt.offset_of(DirectContext, tiny_slab))
+        }
+        if s == 0 {
+            s = if n <= 224 {
+                rt.load64(owner + rt.offset_of(DirectContext, slab))
+            } else {
+                rt.load64(slab_heads(owner) + (compact_class(n) << 3))
+            }
+        }
+        if s != 0 {
+            slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
+            if slot != 0 {
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
+                rt.store64(slot, s)
+            } else {
+                slot = bump_slot(s)
+            }
+        }
+    }
+    if slot != 0 {
+        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+        rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
+        rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
+        if charge != 0 {
+            let outstanding = charge_balance(p, charge)
+            if p == rt.load64(ctx + rt.offset_of(DirectContext, root_payer)) {
+                let amount = outstanding
+                    + rt.load64(
+                        ctx
+                            + rt.offset_of(DirectContext, charge)
+                            + rt.offset_of(DirectCharge, frame),
+                    )
+                if amount
+                    > rt.load64(
+                        ctx
+                            + rt.offset_of(DirectContext, charge)
+                            + rt.offset_of(DirectCharge, phase_peak),
+                    ) {
+                    raise_peak(ctx, amount)
+                }
+                memory_charge(ctx)
+            }
+        }
+        slot = slot + bytes[BlockHeader]
+        trace_block(ctx, slot, n)
+        if n <= 32 {
+            rt.zero(slot, 32)
+        } else if n <= 64 {
+            rt.zero(slot, 64)
+        } else {
+            let mut at = 0
+            while at + 96 < n {
+                rt.zero(slot + at, 128)
+                at = at + 128
+            }
+            if at + 32 < n {
+                rt.zero(slot + at, 64)
+                at = at + 64
+            }
+            if at < n {
+                rt.zero(slot + at, 32)
+            }
+        }
+    }
+    slot
+}
+
+@private_kernel
+pub fn hirsel_core_alloc(
+    ctx: u64,
+    reserved: u64,
+    n: u64,
+    a: u64,
+    charge: u64,
+    overflow: bool,
+    kind: u8,
+) -> Allocation noalloc {
+    let ptr = if n <= 512 && a <= 32 && !overflow && (a != 0 || n <= 224) {
+        hirsel_core_alloc_small(ctx, n, charge)
+    } else {
+        0
+    }
+    if ptr != 0 {
+        Allocation(ptr: ptr, requested: 0, available: 0)
+    } else {
+        alloc_wide(ctx, n, a, charge, overflow, rt.frame_pointer())
+    }
 }
 
 @private_kernel

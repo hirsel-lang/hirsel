@@ -1,3 +1,5 @@
+extern fn dlsym(handle: u64, name: u64) -> u64 noalloc
+extern fn strlen(path: u64) -> u64 noalloc
 extern fn pthread_create(id: u64, attr: u64, main: fn(u64) -> u64, arg: u64) -> i32 noalloc
 extern fn pthread_join(id: u64, result: u64) -> i32 noalloc
 extern fn pthread_detach(id: u64) -> i32 noalloc

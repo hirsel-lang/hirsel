@@ -1,10 +1,33 @@
-// One active 16 KiB slab per payload class (96, 224, 256, 512, 1056, 2272,
-// 4128). The three largest leave room for a full block header. At most
-// 112 KiB of warm storage per context, apart from full slabs. A context
-// maps a slab only when fewer than an eighth of the slots of each full slab
-// in that class have returned. The five heads over 224 follow the idle task.
-// A context opens the 96 class only once its 224 slab is full, so a short
-// task pins one slab.
+// Wide strides include the 32-byte slot header. Medium blocks request
+// another 32 bytes for their transferable header. Above 1088, pack
+// twelve to three slots in the 16128 bytes after the slab metadata.
+const wide_strides: Inline[
+    u64,
+    21,
+] = [
+    288,
+    352,
+    416,
+    480,
+    544,
+    608,
+    672,
+    736,
+    800,
+    864,
+    992,
+    1088,
+    1344,
+    1600,
+    1792,
+    2016,
+    2304,
+    2688,
+    3200,
+    4032,
+    4160,
+]
+
 @private_kernel
 fn slab_heads(ctx: u64) -> u64 noalloc {
     ctx + rt.offset_of(DirectContext, wide_slabs)
@@ -17,29 +40,51 @@ fn slab_lock(ctx: u64) -> u64 noalloc {
     ctx + rt.offset_of(DirectContext, slab_lock)
 }
 
-// The head for a payload over 224 bytes, in the order of wide_stride.
+@private_kernel
+fn compact_class(n: u64) -> u64 noalloc {
+    (n - 193) >> 6
+}
+
+@private_kernel
+fn wide_class(n: u64) -> u64 noalloc {
+    if n <= 832 {
+        compact_class(n)
+    } else if n <= 1056 {
+        10 + ((n - 833) >> 7)
+    } else if n <= 1984 {
+        if n <= 1568 {
+            12 + ((n - 1057) >> 8)
+        } else if n <= 1760 {
+            14
+        } else {
+            15
+        }
+    } else if n <= 2656 {
+        if n <= 2272 {
+            16
+        } else {
+            17
+        }
+    } else if n <= 3168 {
+        18
+    } else if n <= 4000 {
+        19
+    } else {
+        20
+    }
+}
+
 @private_kernel
 fn wide_head(ctx: u64, n: u64) -> u64 noalloc {
-    slab_heads(ctx)
-        + (
-            if n <= 256 {
-                0
-            } else if n <= 512 {
-                8
-            } else if n <= 1056 {
-                16
-            } else if n <= 2272 {
-                24
-            } else {
-                32
-            }
-        )
+    slab_heads(ctx) + wide_class(n) * 8
 }
 
 // The head for a payload of at most 224 bytes.
 @private_kernel
 fn small_head(ctx: u64, n: u64) -> u64 noalloc {
-    if n <= 96 && rt.borrow(DirectContext, ctx).tiny_slab != 0 {
+    if n <= 32 && rt.borrow(DirectContext, ctx).short_slab != 0 {
+        ctx + rt.offset_of(DirectContext, short_slab)
+    } else if n <= 96 && rt.borrow(DirectContext, ctx).tiny_slab != 0 {
         ctx + rt.offset_of(DirectContext, tiny_slab)
     } else {
         ctx + rt.offset_of(DirectContext, slab)
@@ -62,22 +107,15 @@ fn watch_blocks(ctx: u64) noalloc {
 // The slab class for a payload over 224 bytes.
 @private_kernel
 fn wide_stride(n: u64) -> u64 noalloc {
-    if n <= 256 {
-        288
-    } else if n <= 512 {
-        544
-    } else if n <= 1056 {
-        1088
-    } else if n <= 2272 {
-        2304
-    } else {
-        4160
-    }
+    rt.load64(rt.global(wide_strides) + wide_class(n) * 8)
 }
 
 @private_kernel
 fn observed_size(s: u64, slot: u64) -> u64 noalloc {
-    let shift = if rt.borrow(DirectSlab, s).stride == 128 {
+    let stride = rt.borrow(DirectSlab, s).stride
+    let shift = if stride == 64 {
+        6
+    } else if stride == 128 {
         7
     } else {
         8
@@ -85,26 +123,22 @@ fn observed_size(s: u64, slot: u64) -> u64 noalloc {
     s + bytes[DirectSlab] + (((slot - s) >> shift) << 1)
 }
 
-// The first 64 bytes hold the owner's pins on fresh slots, local list, cursor,
-// observation, owner and stride. The next 64 hold the ring's next and
-// previous slabs, the head and visits under slab_lock, then the remote inbox and pins. The next 128 hold
-// one observed size per 256-byte interval, as starts are at least 256 apart. The
-// 128-byte stride takes 256 bytes, one size per 128-byte interval. The six bits
-// above a size number the interval between memory points that allocated it. Slots
-// are cleared as they are handed out, so a reused slab clears only its header
-// here. It leaves the other pages alone, as an idle task may never use them.
+// Reserve one 16-bit observation per interval of min(stride, 256).
+// Only the header needs clearing when a slab is reused.
 @private_kernel
 fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
     let cx = rt.borrow(DirectContext, ctx)
     let root = cx.root
     let obs = cx.block_observer
     let s = map_slab(root, obs)
-    // Reserve the owner's pin and enough for any class (at most 125 slots).
-    rt.store64(s + rt.offset_of(DirectSlab, pins), 128)
-    rt.store64(s + rt.offset_of(DirectSlab, fresh), 128)
+    // The densest class has 246 slots and one owner.
+    rt.store64(s + rt.offset_of(DirectSlab, pins), 256)
+    rt.store64(s + rt.offset_of(DirectSlab, fresh), 256)
     rt.store64(
         s + rt.offset_of(DirectSlab, cursor),
-        if stride == 128 {
+        if stride == 64 {
+            640
+        } else if stride == 128 {
             384
         } else {
             256
@@ -139,11 +173,16 @@ fn release_slab(s: u64, pins: u64) noalloc {
     }
 }
 
-// An inbox counts its slots in the top seven bits, names the newest below them, and
+// An inbox counts its slots in the top byte, names the newest in 8-byte units, and
 // has bit 1 set while its slab is full and off its head. A closed inbox is 1.
 @private_kernel
 fn inbox_first(inbox: u64) -> u64 noalloc {
-    inbox & 0x1ffffffffffffe0
+    (inbox & 0xfffffffffffffc) << 3
+}
+
+@private_kernel
+fn push_inbox(inbox: u64, slot: u64) -> u64 noalloc {
+    (inbox & 0xff00000000000002) + (slot >> 3) + 0x100000000000000
 }
 
 // The returned slots at which a full slab with this many slots is reused.
@@ -171,7 +210,7 @@ fn return_slot(s: u64, slot: u64) noalloc {
         let prior = rt.atomic_cas64(
             s + rt.offset_of(DirectSlab, inbox),
             inbox,
-            inbox - first + slot + 0x200000000000000,
+            push_inbox(inbox, slot),
             AcqRel,
         )
         published = prior == inbox
@@ -180,8 +219,8 @@ fn return_slot(s: u64, slot: u64) noalloc {
     if !published {
         release_slab(s, 1)
     } else if (inbox & 2) != 0 {
-        let returned = (inbox >> 57) + 1
-        let slots = 128 - fresh
+        let returned = (inbox >> 56) + 1
+        let slots = 256 - fresh
         if returned == slots || returned == reuse_point(slots) {
             visit_slab(s)
         }
@@ -198,7 +237,7 @@ fn visit_slab(s: u64) noalloc {
     let visits = rt.atomic_load32(s + rt.offset_of(DirectSlab, visits), Acquire) + 1
     rt.atomic_store32(s + rt.offset_of(DirectSlab, visits), visits, Release)
     let inbox = rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire)
-    let empty = (inbox >> 57) == 128 - rt.borrow(DirectSlab, s).fresh
+    let empty = (inbox >> 56) == 256 - rt.borrow(DirectSlab, s).fresh
     let done = empty && visits == 2
     if inbox == 1 {
         wake_one(s + rt.offset_of(DirectSlab, visits))
@@ -211,7 +250,7 @@ fn visit_slab(s: u64) noalloc {
     }
     unlock(guard)
     if done {
-        release_slab(s, 128)
+        release_slab(s, 256)
     }
 }
 
@@ -236,10 +275,10 @@ fn unlink_slab(s: u64) noalloc {
 // and its last visitor is about to release it.
 @private_kernel
 fn reopen_slab(ctx: u64, s: u64) -> bool noalloc {
-    let slots = 128 - rt.borrow(DirectSlab, s).fresh
+    let slots = 256 - rt.borrow(DirectSlab, s).fresh
     let mut inbox = rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire)
     let mut taken = false
-    while !taken && (inbox >> 57) != slots {
+    while !taken && (inbox >> 56) != slots {
         let prior = rt.atomic_cas64(s + rt.offset_of(DirectSlab, inbox), inbox, 0, AcqRel)
         taken = prior == inbox
         if !taken {
@@ -284,8 +323,8 @@ fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
     rt.store64(head, active)
     rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), ctx + 2, Release)
     rt.store64(s + rt.offset_of(DirectSlab, head), head)
-    let returned = rt.atomic_fetch_add64(s + rt.offset_of(DirectSlab, inbox), 2, AcqRel) >> 57
-    let slots = 128 - rt.borrow(DirectSlab, s).fresh
+    let returned = rt.atomic_fetch_add64(s + rt.offset_of(DirectSlab, inbox), 2, AcqRel) >> 56
+    let slots = 256 - rt.borrow(DirectSlab, s).fresh
     // Slots returned since the refill began came without a visit.
     let visited = returned >= reuse_point(slots)
     if visited {
@@ -297,7 +336,7 @@ fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
     }
     unlock(guard)
     if returned == slots {
-        release_slab(s, 128)
+        release_slab(s, 256)
     }
 }
 
@@ -325,7 +364,7 @@ fn collect_slots(s: u64, closing: bool) noalloc {
         release_slab(
             s,
             rt.borrow(DirectSlab, s).fresh
-                + (inbox >> 57)
+                + (inbox >> 56)
                 + listed(rt.borrow(DirectSlab, s).local_free),
         )
     } else {
@@ -360,8 +399,8 @@ fn close_ring(active: u64) noalloc {
     }
     s = rt.borrow(DirectSlab, active).next
     while s != active {
-        let returned = rt.borrow(DirectSlab, s).closed_inbox >> 57
-        let slots = 128 - rt.borrow(DirectSlab, s).fresh
+        let returned = rt.borrow(DirectSlab, s).closed_inbox >> 56
+        let slots = 256 - rt.borrow(DirectSlab, s).fresh
         let due = if returned == slots {
             2
         } else if returned >= reuse_point(slots) {
@@ -384,7 +423,7 @@ fn close_ring(active: u64) noalloc {
         rt.atomic_store64(s + rt.offset_of(DirectSlab, owner), 0, Release)
         release_slab(
             s,
-            rt.borrow(DirectSlab, s).fresh + (rt.borrow(DirectSlab, s).closed_inbox >> 57),
+            rt.borrow(DirectSlab, s).fresh + (rt.borrow(DirectSlab, s).closed_inbox >> 56),
         )
         s = next
     }
@@ -403,15 +442,14 @@ fn close_slabs(ctx: u64) noalloc {
         collect_slots(tiny, true)
         cx.tiny_slab = 0
     }
-    let mut i = 0
-    while i < 5 {
-        let head = slab_heads(ctx) + i * 8
+    let mut head = ctx + rt.offset_of(DirectContext, short_slab)
+    while head < slab_lock(ctx) {
         let s = rt.load64(head)
         if s != 0 {
             collect_slots(s, true)
             rt.store64(head, 0)
         }
-        i = i + 1
+        head = head + 8
     }
 }
 
@@ -484,6 +522,9 @@ fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
         )
     } else if rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Acquire) != 0 {
         collect_slots(s, false)
+    } else if n <= 32 && head != ctx + rt.offset_of(DirectContext, short_slab) {
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        cx.short_slab = fresh_slab(ctx, 64)
     } else if n <= 96 && head == ctx + rt.offset_of(DirectContext, slab) {
         let cx = rt.borrow_mut(DirectContext, ctx)
         cx.tiny_slab = fresh_slab(ctx, 128)
@@ -506,6 +547,15 @@ fn recycle_slot(s: u64, slot: u64) noalloc {
     }
 }
 
+@private_kernel
+fn drain_active_slab(s: u64) noalloc {
+    if s != 0
+        && rt.borrow(DirectSlab, s).local_free == 0
+        && rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
+        collect_slots(s, false)
+    }
+}
+
 // Reclaim active-slab remote inboxes after an unbound thread (`tls == 0`) posted
 // a refund (signaled in byte 1 of `refund_flag`) without touching CL1 on local or
 // same-unit traffic.
@@ -513,28 +563,12 @@ fn recycle_slot(s: u64, slot: u64) noalloc {
 fn drain_slab_inboxes(owner_ctx: u64) noalloc {
     if bound_unit() == owner_ctx {
         let owner = rt.borrow(DirectContext, owner_ctx)
-        let small = owner.slab
-        if small != 0
-            && rt.borrow(DirectSlab, small).local_free == 0
-            && rt.atomic_load64(small + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
-            collect_slots(small, false)
-        }
-        let tiny = owner.tiny_slab
-        if tiny != 0
-            && rt.borrow(DirectSlab, tiny).local_free == 0
-            && rt.atomic_load64(tiny + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
-            collect_slots(tiny, false)
-        }
-        let heads = slab_heads(owner_ctx)
-        let mut i = 0
-        while i < 5 {
-            let s = rt.load64(heads + i * 8)
-            if s != 0
-                && rt.borrow(DirectSlab, s).local_free == 0
-                && rt.atomic_load64(s + rt.offset_of(DirectSlab, inbox), Relaxed) != 0 {
-                collect_slots(s, false)
-            }
-            i = i + 1
+        drain_active_slab(owner.slab)
+        drain_active_slab(owner.tiny_slab)
+        let mut head = owner_ctx + rt.offset_of(DirectContext, short_slab)
+        while head < slab_lock(owner_ctx) {
+            drain_active_slab(rt.load64(head))
+            head = head + 8
         }
     }
 }
