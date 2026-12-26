@@ -1,0 +1,274 @@
+pub type OwnershipTrace {
+    function: u64,
+    point: Option[u64],
+    selected: Option[OwnershipStep],
+    steps: List[OwnershipStep],
+    complete: bool
+}
+
+pub type OwnershipStep {
+    expr: source.syntax.ExprId,
+    phase: String,
+    slots: List[OwnershipSlot],
+    loans: List[OwnershipLoan]
+}
+
+pub type OwnershipSlot {
+    id: u64,
+    name: u32,
+    owning: bool,
+    state: String,
+    moved: Option[source.lex.Span]
+}
+
+pub type OwnershipLoan: key {
+    holder: u32,
+    place: String,
+    origin: u32,
+    reason: String,
+    later: u32
+}
+
+fn replay_ownership(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    bodies: List[Option[BodyNodes]],
+    bases: List[u32],
+    mut query: Option[OwnershipTrace],
+) {
+    let Some(q) = view query else {
+        return
+    }
+    let i = q.function
+    if i >= list.len(bases)
+        || i >= list.len(bodies)
+        || option.is_none(view bodies[i])
+        || m.functions[i].generics.len != 0
+        || signature_only(m.functions[i]) {
+        return
+    }
+    let base: u64 = int.widen(bases[i])
+    let end: u64 = if i + 1 == list.len(bases) {
+        list.len(c.item.local_ty)
+    } else {
+        int.widen(bases[i + 1])
+    }
+    let body = m.functions[i].body
+    let _ = with_moves(
+        mut c,
+        ItemMoves(unit: m.functions[i].unit, body: Some(body)),
+        fn(mut ctx) {
+            ctx.session.demand = SolvedDemand(body: body, tables: analyze_loans(m, ctx, body))
+            ctx.session.ownership = replace(mut query, None)
+            let mut w = empty_flow()
+            let walked = moves_body(mut w, m, mut ctx, i, base, end)
+            if let Some(take trace) = replace(mut ctx.session.ownership, None) {
+                let mut answer = take trace
+                answer.complete = result.is_ok(walked)
+                query = Some(take answer)
+            }
+            walked
+        },
+    )
+}
+
+fn ownership_name(w: Flow, id: u32) -> u32 {
+    let slot: u64 = int.widen(id)
+    if slot < w.base || slot - w.base >= list.len(w.names) {
+        return source.syntax.NO_TOKEN
+    }
+    w.names[slot - w.base]
+}
+
+fn ownership_place(m: source.syntax.Module, c: Ctx, w: Flow, f: Frozen) -> String {
+    if f.name != source.syntax.NO_TOKEN {
+        return token_text(m, f.name)
+    }
+    let Some(path) = view f.field_path else {
+        return shown(m, f.place)
+    }
+    let name = ownership_name(w, f.local)
+    if name == source.syntax.NO_TOKEN {
+        return "_"
+    }
+    let mut place = token_text(m, name)
+    let mut ty = c.item.local_ty[int.widen(f.local)]
+    for index in path {
+        let types.RecordOf(r) = c.tys[int.widen(ty)] else {
+            return "\(place).?"
+        }
+        let fields = m.records[int.widen(r)].fields
+        if index >= fields.len {
+            return "\(place).?"
+        }
+        let k = low(fields) + int.widen(index)
+        string.push(mut place, ".\(token_text(m, m.fields[k].name))")
+        ty = c.field_ty[k]
+    }
+    take place
+}
+
+fn ownership_loan(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: Flow,
+    f: Frozen,
+    holder: u32,
+    later: Option[u32],
+    mut loans: List[OwnershipLoan],
+) {
+    let origin = if f.name != source.syntax.NO_TOKEN {
+        source.lex.span_of(source.syntax.token(m, f.name)).start
+    } else {
+        source.syntax.expr_span(m, f.place).start
+    }
+    let reason = match later {
+        None => "no later read",
+        Some(t) if t == source.syntax.NO_TOKEN => "held by contract",
+        Some(_) => "later read",
+    }
+    let row = OwnershipLoan(
+        holder: ownership_name(w, holder),
+        place: ownership_place(m, c, w, f),
+        origin: origin,
+        reason: take reason,
+        later: option.unwrap_or(later, source.syntax.NO_TOKEN),
+    )
+    if !list.contains(loans, row) {
+        ir.push(mut loans, take row)
+    }
+}
+
+fn ownership_snapshot(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: Flow,
+    e: source.syntax.ExprId,
+    phase: String,
+) -> OwnershipStep {
+    let mut slots: List[OwnershipSlot] = []
+    for id in w.active {
+        let local: u64 = int.widen(id)
+        let name = ownership_name(w, id)
+        if name == source.syntax.NO_TOKEN {
+            continue
+        }
+        let k = local - w.base
+        let now = slot_state(w, k)
+        let state = match now {
+            Live => "live",
+            Unset => "unset",
+            MaybeUnset => "maybe unset",
+            Moved(_) => "moved",
+            MaybeMoved(_) => "maybe moved",
+        }
+        ir.push(
+            mut slots,
+            OwnershipSlot(
+                id: local,
+                name: name,
+                owning: slot_flag(w, k, SLOT_OWNS),
+                state: take state,
+                moved: moved_from(now),
+            ),
+        )
+    }
+    let mut loans: List[OwnershipLoan] = []
+    for f in c.session.frozen {
+        if f.carried {
+            continue
+        }
+        if f.pattern && f.holder != NONE {
+            let mut ids: List[u32] = []
+            pattern_slots(m, c, source.syntax.PatId(index: f.holder), mut ids)
+            for id in ids {
+                let mut part = clone(f)
+                part.pattern = false
+                part.holder = id
+                ownership_loan(m, c, w, part, id, held_until(m, c, part, e, None), mut loans)
+            }
+        } else {
+            ownership_loan(m, c, w, f, f.holder, held_until(m, c, f, e, None), mut loans)
+        }
+    }
+    for h in w.held {
+        if h.carried || !retained_loan(m, c, w, h) {
+            continue
+        }
+        let mut f = loan(ir.narrow(w.base + h.local), h.place)
+        f.field_path = clone(h.field_path)
+        let id = if h.holder == int.widen(NONE) {
+            NONE
+        } else {
+            ir.narrow(w.base + h.holder)
+        }
+        ownership_loan(m, c, w, f, id, Some(source.syntax.NO_TOKEN), mut loans)
+    }
+    OwnershipStep(expr: e, phase: clone(phase), slots: take slots, loans: take loans)
+}
+
+fn ownership_step(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    w: Flow,
+    e: source.syntax.ExprId,
+    phase: String,
+) {
+    let row = ownership_snapshot(m, c, w, e, phase)
+    if let Some(mut q) = c.session.ownership {
+        if phase == "point" {
+            q.selected = Some(take row)
+        } else {
+            ir.push(mut q.steps, take row)
+        }
+    }
+}
+
+fn ownership_before(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.ExprId) {
+    let Some(q) = view c.session.ownership else {
+        return
+    }
+    if let Some(at) = q.point {
+        let span = source.syntax.expr_span(m, e)
+        let start: u64 = int.widen(span.start)
+        if at >= start && at - start < int.widen(span.len) {
+            if let Block(..) = source.syntax.expr(m, e) && at != start {
+                return
+            }
+            if let Some(
+                previous,
+            ) = view q.selected && source.syntax.expr_span(m, previous.expr).len < span.len {
+                return
+            }
+            ownership_step(m, mut c, w, e, "point")
+        }
+    } else if let Call(..) = source.syntax.expr(m, e) {
+        ownership_step(m, mut c, w, e, "call")
+    }
+}
+
+fn ownership_after(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.ExprId) {
+    let phase = match source.syntax.expr(m, e) {
+        Call(..) if c.item.kind[int.widen(e.index)] == DROP => "explicit drop",
+        Call(
+            callee: f,
+            ..,
+        ) => if waiting_call(
+            m,
+            c.item.kind,
+            c.item.target,
+            int.widen(e.index),
+            int.widen(f.index),
+        ) {
+            "wait"
+        } else {
+            "arguments"
+        },
+        Try(..) | TryMap(..) => "propagate",
+        Return(..) => "return",
+        Break(..) => "break",
+        Continue(..) => "continue",
+        _ => return,
+    }
+    ownership_step(m, mut c, w, e, phase)
+}

@@ -12,6 +12,43 @@ Open a `.hirsel` or `.hdata` file in a workspace. `hirsel lsp` provides diagnost
 
 The Hirsel status bar item shows the language server state; click it to open the Hirsel output channel. The extension searches `PATH`, `~/.local/bin`, `~/.cargo/bin`, then `~/.hirsel/bin` on Linux and macOS. To select a specific executable, set `hirsel.executable` to its absolute path in your user settings.
 
+## Inspect ownership
+
+From a package directory, ask about one function or a position inside its body.
+
+```sh
+hirsel inspect --ownership run
+hirsel inspect --ownership main.hirsel:4:5 --json
+```
+
+The function name must be unique in the package. CLI lines and Unicode character
+columns start at 1. Put the cursor on the operation, for example on `list.push`
+in a function that still reads a view of the list. The report names the holder,
+the place it views and the later read that keeps it borrowed. A loan with no
+later read at the operation is reported as such.
+
+An editor can send the custom LSP request `hirsel/ownership` for an open document.
+Positions use the negotiated encoding and start at 0. Supply the document version
+to reject a request sent for an older revision.
+
+```json
+{"textDocument":{"uri":"file:///workspace/main.hirsel","version":7},"position":{"line":3,"character":4}}
+```
+
+The LSP result and the CLI JSON `result` have the same fields. Read `text` for
+display or use `steps` for slot states, move sites and loans. A `point` shows
+the state entering an expression. A `wait` shows the state after passing the
+arguments of a waiting call. Loan witnesses refer to the continuation of the
+operation. `cleanup` lists named owners in release order, including pending
+cleanup at the point, scope exits, returns, loop exits, propagation through
+`?` and call unwinding where available. A moved slot is skipped. A conditional
+drop depends on which branch ran. Compiler temporaries are omitted.
+
+Check `status` and `unknown` before using the result. A rejected body can
+still show the checker’s observations up to the refusal. Incomplete checks
+and unavailable lowering give `cleanup: null`. A stale document cannot supply
+an earlier cleanup plan. The query never changes the source or a lifetime.
+
 ## Neovim
 
 Use Neovim 0.11 or later. From a clone of [hirsel-lang/editors](https://github.com/hirsel-lang/editors), build the Tree-sitter parsers with Git, Python 3.11 or later, and a C compiler:

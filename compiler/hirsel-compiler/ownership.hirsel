@@ -1,0 +1,355 @@
+pub type OwnershipAt = FunctionNamed(String) | SourceByte(file: String, offset: u64)
+
+pub type OwnershipAnswer {
+    text: String,
+    json: String,
+}
+
+fn ownership_quote(s: String) -> String {
+    let mut out = ""
+    ir.json_quoted(mut out, s)
+    take out
+}
+
+pub fn ownership_unknown(why: String) -> OwnershipAnswer {
+    let text = "Ownership unknown. \(why)\n"
+    let json = "{\"mode\":\"ownership\",\"status\":\"unknown\",\"unknown\":[\(ownership_quote(why))],\"steps\":[],\"cleanup\":null,\"text\":\(ownership_quote(text))}"
+    OwnershipAnswer(text: take text, json: take json)
+}
+
+fn ownership_target(
+    m: source.syntax.Module,
+    package: u32,
+    at: OwnershipAt,
+) -> Result[(u64, Option[u64]), String] {
+    let mut found: Option[(u64, Option[u64])] = None
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.body.index == source.syntax.NO_BODY {
+            continue
+        }
+        let unit = view m.units[int.widen(f.unit)]
+        if unit.package != package {
+            continue
+        }
+        let mut point: Option[u64] = None
+        match at {
+            FunctionNamed(name) => if check.token_text(m, f.name) != name {
+                continue
+            },
+            SourceByte(file: file, offset: offset) => {
+                if unit.name != file || offset >= unit.len {
+                    continue
+                }
+                let span = source.syntax.expr_span(m, f.body)
+                let start: u64 = int.widen(span.start)
+                let byte = unit.start + offset
+                if byte < start || byte - start >= int.widen(span.len) {
+                    continue
+                }
+                point = Some(byte)
+            },
+        }
+        if found != None {
+            return Error("Ambiguous function. Choose a position in its body.")
+        }
+        found = Some((i, point))
+    }
+    let Some(target) = found else {
+        return Error("No current function body at this location.")
+    }
+    Ok(target)
+}
+
+type OwnershipOutput {
+    lines: List[check.FileLines],
+    text: String,
+    steps: String,
+    exits: String,
+}
+
+fn ownership_site(m: source.syntax.Module, mut out: OwnershipOutput, token: u32) -> String {
+    if token == source.syntax.NO_TOKEN {
+        return ""
+    }
+    check.source_site(m, mut out.lines, source.lex.span_of(source.syntax.token(m, token)).start)
+}
+
+fn ownership_row(m: source.syntax.Module, mut out: OwnershipOutput, step: check.OwnershipStep) {
+    let site = check.source_site(m, mut out.lines, source.syntax.expr_span(m, step.expr).start)
+    if !string.is_empty(out.steps) {
+        string.push(mut out.steps, ",")
+    }
+    string.push(
+        mut out.steps, "{\"phase\":\"\(step.phase)\",\"at\":\(ownership_quote(site)),\"slots\":[",
+    )
+    string.push(mut out.text, "\n\(site)  \(step.phase)\n")
+    for k in 0u64 .. list.len(step.slots) {
+        let slot = view step.slots[k]
+        let name = check.token_text(m, slot.name)
+        let at = ownership_site(m, mut out, slot.name)
+        let owning = if slot.owning {
+            "true"
+        } else {
+            "false"
+        }
+        let mut moved = "null"
+        let mut reason = ""
+        if let Some(span) = slot.moved {
+            let from = check.source_site(m, mut out.lines, span.start)
+            moved = ownership_quote(from)
+            reason = " at \(from)"
+        }
+        if k != 0 {
+            string.push(mut out.steps, ",")
+        }
+        string.push(
+            mut out
+                .steps, "{\"name\":\(ownership_quote(name)),\"declared\":\(ownership_quote(at)),\"owning\":\(owning),\"state\":\"\(slot.state)\",\"movedAt\":\(moved)}",
+        )
+        if slot.owning || slot.state != "live" {
+            string.push(mut out.text, "  \(name)  \(slot.state)\(reason)\n")
+        }
+    }
+    string.push(mut out.steps, "],\"loans\":[")
+    for k in 0u64 .. list.len(step.loans) {
+        let row = view step.loans[k]
+        let who = if row.holder == source.syntax.NO_TOKEN {
+            "unknown"
+        } else {
+            check.token_text(m, row.holder)
+        }
+        let origin = check.source_site(m, mut out.lines, row.origin)
+        let later = ownership_site(m, mut out, row.later)
+        let why = if string.is_empty(later) {
+            clone(row.reason)
+        } else {
+            "\(row.reason) at \(later)"
+        }
+        if k != 0 {
+            string.push(mut out.steps, ",")
+        }
+        string.push(
+            mut out
+                .steps, "{\"holder\":\(ownership_quote(who)),\"place\":\(ownership_quote(row.place)),\"origin\":\(ownership_quote(origin)),\"reason\":\(ownership_quote(row.reason)),\"later\":\(ownership_quote(later))}",
+        )
+        let verb = if row.reason == "no later read" {
+            "viewed"
+        } else {
+            "views"
+        }
+        string.push(mut out.text, "  \(who) \(verb) \(row.place) from \(origin) (\(why))\n")
+    }
+    string.push(mut out.steps, "]}")
+}
+
+fn ownership_exit_step(
+    q: check.OwnershipTrace,
+    event: lower.CleanupEvent,
+) -> Option[View[check.OwnershipStep]] in q {
+    if event.exit == "pending" {
+        if let Some(step) = view q.selected && step.expr == event.expr {
+            return Some(view step)
+        }
+        return None
+    }
+    for i in 0u64 .. list.len(q.steps) {
+        let row = view q.steps[i]
+        if row.expr != event.expr {
+            continue
+        }
+        if row.phase == event.exit
+            || event.exit == "unwind"
+                && (
+                    row.phase == "arguments" || row.phase == "wait" || row.phase == "explicit drop"
+                ) {
+            return Some(view row)
+        }
+    }
+    None
+}
+
+fn cleanup_name(
+    m: source.syntax.Module,
+    q: check.OwnershipTrace,
+    event: lower.CleanupEvent,
+    id: u64,
+    action: String,
+) -> (String, String, u32) {
+    if let Some(step) = ownership_exit_step(q, event) {
+        for slot in step.slots {
+            if slot.id != id {
+                continue
+            }
+            let what = if action != "drop" {
+                clone(action)
+            } else if slot.state == "moved" {
+                "skip moved"
+            } else if slot.state == "unset" {
+                "skip unset"
+            } else if slot.state != "live" {
+                "drop if live"
+            } else {
+                "drop"
+            }
+            return (check.token_text(m, slot.name), take what, slot.name)
+        }
+    }
+    for step in q.steps {
+        for slot in step.slots {
+            if slot.id == id {
+                return (check.token_text(m, slot.name), "unknown", slot.name)
+            }
+        }
+    }
+    ("unknown", "unknown", source.syntax.NO_TOKEN)
+}
+
+fn ownership_exit(
+    m: source.syntax.Module,
+    mut out: OwnershipOutput,
+    q: check.OwnershipTrace,
+    event: lower.CleanupEvent,
+) {
+    if list.is_empty(event.actions) && event.exit == "scope" {
+        return
+    }
+    if event.exit == "unwind" && option.is_none(ownership_exit_step(q, event)) {
+        return
+    }
+    let site = check.source_site(m, mut out.lines, source.syntax.expr_span(m, event.expr).start)
+    if !string.is_empty(out.exits) {
+        string.push(mut out.exits, ",")
+    }
+    string.push(
+        mut out.exits, "{\"exit\":\"\(event.exit)\",\"at\":\(ownership_quote(site)),\"actions\":[",
+    )
+    string.push(mut out.text, "\n\(site)  \(event.exit)")
+    if list.is_empty(event.actions) {
+        string.push(mut out.text, "  no named cleanup")
+    }
+    for k in 0u64 .. list.len(event.actions) {
+        let (id, what) = view event.actions[k]
+        let (name, action, token) = cleanup_name(m, q, event, id, what)
+        let at = ownership_site(m, mut out, token)
+        if k != 0 {
+            string.push(mut out.exits, ",")
+        }
+        string.push(
+            mut out
+                .exits, "{\"name\":\(ownership_quote(name)),\"declared\":\(ownership_quote(at)),\"action\":\(ownership_quote(action))}",
+        )
+        string.push(mut out.text, "  \(action) \(name)")
+    }
+    string.push(mut out.text, "\n")
+    string.push(mut out.exits, "]}")
+}
+
+pub fn ownership(
+    take session: check.Session,
+    take tree: source.syntax.Module,
+    entry: Option[check.MemberEntry],
+    package: u32,
+    at: OwnershipAt,
+) -> OwnershipAnswer {
+    let mut m = take tree
+    let mut s = take session
+    let (i, point) = match ownership_target(m, package, at) {
+        Ok(target) => target,
+        Error(why) => return ownership_unknown(why),
+    }
+    let name = check.token_text(m, m.functions[i].name)
+    let mut query = Some(check.OwnershipTrace(
+        function: i,
+        point: point,
+        selected: None,
+        steps: [],
+        complete: false,
+    ))
+    let mut count = 0u64
+    let result = check.session_query(mut s, mut m, entry, check.InspectAll, mut count, mut query)
+    let Some(take q) = take query else {
+        return ownership_unknown("Missing ownership evidence.")
+    }
+    let mut out = OwnershipOutput(lines: [], text: "", steps: "", exits: "")
+    let mut status = "accepted"
+    let mut diagnostic = ""
+    let mut unknown: List[String] = []
+    let mut cleanup = "null"
+    if !q.complete {
+        ir.push(mut unknown, "Ownership evidence is incomplete. Only visited sites are shown.")
+    }
+    if point != None && option.is_none(view q.selected) {
+        ir.push(mut unknown, "The checker did not reach this point.")
+    }
+    match view result {
+        Error(r) => {
+            status = "rejected"
+            diagnostic = clone(r.message)
+        },
+        Ok((check.Rejected(refusals: rows, ..), _)) => {
+            status = "rejected"
+            for (item, r) in rows {
+                if let check.FunctionItem(index) = item && index == i {
+                    diagnostic = clone(r.message)
+                    break
+                }
+                if string.is_empty(diagnostic) {
+                    diagnostic = clone(r.message)
+                }
+            }
+        },
+        Ok((check.Accepted(c), _)) => if q.complete && list.is_empty(m.faults) {
+            let selected = match view q.selected {
+                Some(step) => Some(step.expr),
+                None => None
+            }
+            match lower.ownership_cleanup(m, c, i, selected) {
+                Error(why) => ir.push(mut unknown, "Lowering unavailable. \(why)"),
+                Ok(events) => {
+                    let mut pending = false
+                    for event in events {
+                        if event.exit == "pending" {
+                            pending = true
+                        }
+                        ownership_exit(m, mut out, q, event)
+                    }
+                    if point != None && !pending {
+                        ir.push(mut unknown, "Pending cleanup at this point is unknown.")
+                    }
+                    cleanup = "[\(out.exits)]"
+                }
+            }
+        },
+    }
+    if !list.is_empty(m.faults) {
+        status = "rejected"
+    }
+    if cleanup == "null" {
+        ir.push(mut unknown, "Exit cleanup is unknown. No complete accepted lowering.")
+    }
+    let exits = replace(mut out.text, "\(name)  \(status)\n")
+    if !string.is_empty(diagnostic) {
+        string.push(mut out.text, "\(diagnostic)\n")
+    }
+    let mut gaps = ""
+    for why in unknown {
+        if !string.is_empty(gaps) {
+            string.push(mut gaps, ",")
+        }
+        ir.json_quoted(mut gaps, why)
+        string.push(mut out.text, "\(why)\n")
+    }
+    if let Some(step) = view q.selected {
+        ownership_row(m, mut out, step)
+    }
+    for step in q.steps {
+        if step.phase == "arguments" || step.phase == "scope" && list.is_empty(step.slots) {
+            continue
+        }
+        ownership_row(m, mut out, step)
+    }
+    string.push(mut out.text, exits)
+    let json = "{\"mode\":\"ownership\",\"function\":\(ownership_quote(name)),\"status\":\"\(status)\",\"diagnostic\":\(ownership_quote(diagnostic)),\"unknown\":[\(gaps)],\"steps\":[\(out.steps)],\"cleanup\":\(cleanup),\"text\":\(ownership_quote(out.text))}"
+    OwnershipAnswer(text: replace(mut out.text, ""), json: take json)
+}
