@@ -28,6 +28,9 @@ pub fn component_hit(
     report: bool,
     started: u64,
     fingerprint: native.Fingerprint,
+    mut hot: Option[driver_call.ResidentCompiler],
+    mut flight: Option[HostFile],
+    defer: bool,
     mut timed: compile_stats.Sections,
 ) -> Option[driver_call.PackageOutcome] waits {
     let Some(want) = view exact else {
@@ -119,21 +122,18 @@ pub fn component_hit(
         ) = take built
         spans.discover += discover
         let read = (counts.files, counts.source_bytes)
-        let artifact: Artifact = (
-            clone(want),
-            clone(runtime),
-            reach,
-            read,
-            take published,
-            clone(image),
-        )
+        let artifact: ArtifactInfo = (clone(want), clone(runtime), reach, read, take published)
         let linked = compile_stats.instant(mut timed)
         at = linked
-        let _ = save_revision(
+        let _ = driver_call.save_build(
+            mut hot,
+            mut flight,
+            defer,
             store,
             identity,
             root,
             Some(take artifact),
+            image,
             (no_pages(), UncheckedRevision),
             Some(take state),
             mut counts.notes,
@@ -1043,6 +1043,7 @@ fn commit_revision(
     store: self_host.BuildCache,
     take row: Revision,
     take objects: Objects,
+    image: Bytes,
     slots: List[layout.Slot],
     mut notes: String,
     mut timed: compile_stats.Sections,
@@ -1050,7 +1051,7 @@ fn commit_revision(
     compile_stats.enter(mut timed)
     let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
     compile_stats.leave(mut timed, "history_lock")
-    let result = write_revision(store, take row, take objects, slots, mut notes, mut timed)
+    let result = write_revision(store, take row, take objects, image, slots, mut notes, mut timed)
     self_host.release_lock(take lock)
     take result
 }
@@ -1059,6 +1060,7 @@ fn write_revision(
     store: self_host.BuildCache,
     take row: Revision,
     take objects: Objects,
+    image: Bytes,
     slots: List[layout.Slot],
     mut notes: String,
     mut timed: compile_stats.Sections,
@@ -1160,13 +1162,23 @@ fn write_revision(
     }
     let kept = list.len(rows)
     let mut encoded: Bytes = []
-    std.codec.encode(index_codec, mut encoded, (total, (shard + 1) % SHARDS, take rows))
-        ?=> |_| "cannot encode native index"
+    let index = (total, (shard + 1) % SHARDS, take rows)
+    std.codec.encode(index_codec, mut encoded, index) ?=> |_| "cannot encode native index"
     compile_stats.handled(mut timed, kept, list.len(encoded))
     let manifest = hbin_manifest(store, arena.index.generation, encoded)?
     compile_stats.leave(mut timed, "history_write")
     compile_stats.enter(mut timed)
-    hbin_commit(dir, mut arena, live, objects, take manifest, capacity, mut timed)?
+    hbin_commit(
+        dir,
+        mut arena,
+        live,
+        objects,
+        index.2[0].output,
+        image,
+        take manifest,
+        capacity,
+        mut timed,
+    )?
     compile_stats.leave(mut timed, "object_write")
     drop(take arena)
     compile_stats.enter(mut timed)
@@ -1244,7 +1256,8 @@ pub fn save_revision(
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
-    take artifact: Option[Artifact],
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
     take saved: (MemberPages, RevisionFacts),
     take component: Option[standalone.ComponentState],
     mut notes: String,
@@ -1255,6 +1268,7 @@ pub fn save_revision(
         identity,
         root,
         take artifact,
+        image,
         take saved,
         take component,
         no_held_check(),
@@ -1278,6 +1292,7 @@ pub fn save_checked(
         identity,
         root,
         None,
+        [],
         (no_pages(), take facts),
         None,
         no_held_check(),
@@ -1287,11 +1302,23 @@ pub fn save_checked(
     )
 }
 
+pub fn image_fits(image: Bytes, mut notes: String) -> bool {
+    if list.len(image) + 1024 <= HISTORY_OBJECT_BYTES {
+        return true
+    }
+    string.push(
+        mut notes,
+        build_report.unsaved("the executable", list.len(image), HISTORY_OBJECT_BYTES),
+    )
+    false
+}
+
 fn save_using(
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
-    take artifact: Option[Artifact],
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
     take saved: (MemberPages, RevisionFacts),
     take component: Option[standalone.ComponentState],
     take held: HeldCheck,
@@ -1383,19 +1410,15 @@ fn save_using(
         },
     }
     drop(take held)
-    if let Some((take key, take runtime, reach, read, take published, take image)) = take artifact {
-        if list.len(image) + 1024 <= HISTORY_OBJECT_BYTES {
+    if let Some((take key, take runtime, reach, read, take published)) = take artifact {
+        if image_fits(image, mut notes) {
             let full = match pending.digest {
                 Some((digest, size)) if size == list.len(image) => Some((digest, size)),
                 _ => None,
             }
-            let image = add_image(mut objects, full, image)
-            row.output = Some((take key, take runtime, reach, read, take published, image))
-        } else {
-            string.push(
-                mut notes,
-                build_report.unsaved("the executable", list.len(image), HISTORY_OBJECT_BYTES),
-            )
+            let linked = add_image(full, image)
+            compile_stats.handled(mut timed, list.len(linked.1), list.len(image))
+            row.output = Some((take key, take runtime, reach, read, take published, take linked))
         }
     }
     for page in code {
@@ -1405,7 +1428,7 @@ fn save_using(
         compile_stats.handled(mut timed, 1, list.len(data))
     }
     compile_stats.leave(mut timed, "history_encode")
-    commit_revision(store, take row, take objects, pending.rows, mut notes, mut timed)
+    commit_revision(store, take row, take objects, image, pending.rows, mut notes, mut timed)
 }
 
 // The proofs a test run's checks start from, and where the member's checks keep them.
@@ -1477,6 +1500,7 @@ fn keep_check(
         identity,
         SHARED_PROOFS,
         None,
+        [],
         (no_pages(), take facts),
         None,
         mut notes,
@@ -1878,6 +1902,7 @@ pub fn keep_build_check(
         checks,
         SHARED_PROOFS,
         None,
+        [],
         (no_pages(), take facts),
         None,
         take reuse,
@@ -2232,6 +2257,7 @@ fn keep_code(
         saving.identity,
         "",
         None,
+        [],
         (take members, take facts),
         None,
         mut notes,

@@ -657,6 +657,7 @@ pub opaque type ResidentCompiler {
     program: check.Checkpoint,
     tests: check.Checkpoint,
     build: Option[ResidentBuild],
+    pending: Option[PendingSave],
     profile: Option[bool],
     edits: u64,
 }
@@ -669,6 +670,19 @@ type ResidentBuild {
     image: Option[Bytes],
 }
 
+type PendingImage = AwaitingEmission | RetainedImage | ReplayImage(Bytes)
+
+type PendingSave {
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    artifact: Option[prepared_run.ArtifactInfo],
+    saved: (prepared_run.MemberPages, prepared_run.RevisionFacts),
+    component: Option[standalone.ComponentState],
+    flight: Option[HostFile],
+    image: PendingImage,
+}
+
 pub fn resident_compiler() -> ResidentCompiler {
     ResidentCompiler(
         standard: None,
@@ -678,6 +692,7 @@ pub fn resident_compiler() -> ResidentCompiler {
         program: check.no_checkpoint(),
         tests: check.no_checkpoint(),
         build: None,
+        pending: None,
         profile: None,
         edits: 0,
     )
@@ -711,7 +726,108 @@ fn resident_live(hot: Option[ResidentCompiler]) -> Option[View[ShellInput]] in h
 pub fn retain_image(mut hot: ResidentCompiler, take image: Bytes) {
     if let Some(mut build) = hot.build && option.is_none(view build.image) {
         build.image = Some(take image)
+        if let Some(mut pending) = hot.pending {
+            pending.image = RetainedImage
+        }
+    } else if let Some(mut pending) = hot.pending {
+        pending.image = ReplayImage(take image)
     }
+}
+
+pub fn save_build(
+    mut hot: Option[ResidentCompiler],
+    mut flight: Option[HostFile],
+    defer: bool,
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    take artifact: Option[prepared_run.ArtifactInfo],
+    image: Bytes,
+    take saved: (prepared_run.MemberPages, prepared_run.RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    if let Some(mut held) = hot && defer {
+        if option.is_some(view artifact) || option.is_some(view component) {
+            if option.is_some(view artifact) {
+                let _ = prepared_run.image_fits(image, mut notes)
+            }
+            held
+                .pending = Some(PendingSave(
+                store: clone(store),
+                identity: clone(identity),
+                root: clone(root),
+                artifact: take artifact,
+                saved: take saved,
+                component: take component,
+                flight: replace(mut flight, None),
+                image: AwaitingEmission,
+            ))
+        }
+        return Ok(())
+    }
+    prepared_run.save_revision(
+        store,
+        identity,
+        root,
+        take artifact,
+        image,
+        take saved,
+        take component,
+        mut notes,
+        mut timed,
+    )
+}
+
+// A following CLI waits on the same flight until the new root is visible. An
+// abandoned emission has no image, so it only releases the flight.
+pub fn flush_resident(mut hot: ResidentCompiler) waits {
+    let Some(mut pending) = replace(mut hot.pending, None) else {
+        return
+    }
+    let flight = replace(mut pending.flight, None)
+    match replace(mut pending.image, AwaitingEmission) {
+        RetainedImage => {
+            if let Some(build) = view hot.build {
+                if let Some(image) = view build.image {
+                    flush_image(take pending, image)
+                }
+            }
+        },
+        ReplayImage(take image) => flush_image(take pending, image),
+        AwaitingEmission => {
+            hot.build = None
+        },
+    }
+    if let Some(take lock) = take flight {
+        self_host.release_lock(take lock)
+    }
+}
+
+fn flush_image(take pending: PendingSave, image: Bytes) waits {
+    let PendingSave(
+        store: take store,
+        identity: take identity,
+        root: take root,
+        artifact: take artifact,
+        saved: take saved,
+        component: take component,
+        ..,
+    ) = take pending
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    let _ = prepared_run.save_revision(
+        store,
+        identity,
+        root,
+        take artifact,
+        image,
+        take saved,
+        take component,
+        mut notes,
+        mut timed,
+    )
 }
 
 pub fn resident_target(
@@ -1451,6 +1567,10 @@ fn compile_input(
                             report_reach,
                             started,
                             prepared_run.fingerprint(),
+                            mut hot,
+                            mut flight,
+                            store.capacity >= root_state.DEFAULT_CAPACITY
+                                && option.is_none(view remote),
                             mut sections,
                         ) {
                             return match take hit {
@@ -2436,25 +2556,26 @@ fn compile_input(
                             },
                             (counts.files, counts.source_bytes),
                             take published,
-                            clone(image),
                         ))
                     } else {
                         None
                     }
-                    if !retain || option.is_some(view artifact) || option.is_some(view saved) {
-                        let result = prepared_run.save_revision(
-                            store,
-                            identity,
-                            root_hex,
-                            take artifact,
-                            (take members, take facts),
-                            take saved,
-                            mut counts.notes,
-                            mut stats.sections,
-                        )
-                        if let Error(why) = result && required {
-                            return Failed(65, "hirsel: --code-store: \(why)")
-                        }
+                    let result = save_build(
+                        mut hot,
+                        mut flight,
+                        retain && !required,
+                        store,
+                        identity,
+                        root_hex,
+                        take artifact,
+                        image,
+                        (take members, take facts),
+                        take saved,
+                        mut counts.notes,
+                        mut stats.sections,
+                    )
+                    if let Error(why) = result && required {
+                        return Failed(65, "hirsel: --code-store: \(why)")
                     }
                 }
             }

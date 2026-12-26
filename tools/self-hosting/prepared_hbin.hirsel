@@ -189,11 +189,6 @@ fn hbin_get(mut reader: Hbin, blob: Blob) -> Option[Bytes] waits {
     Some(take data)
 }
 
-fn hbin_get_unchecked(mut reader: Hbin, blob: Blob) -> Option[Bytes] waits {
-    let off = hbin_address(reader.index, blob)?
-    hbin_read(mut reader.file, off, blob.1)
-}
-
 fn hbin_table(count: u64) -> Result[Bytes, String] {
     let mut cap = 4u64
     while cap * 2 < count * 3 {
@@ -281,11 +276,65 @@ fn hbin_compact(dir: Dir, mut source: HostFile, mut index: HbinIndex) -> Result[
 
 const HBIN_RECLAIM: u64 = 268435456
 
+fn hbin_slot_at(mut table: Bytes, at: u64, hash: Inline[u8, 32], off: u64, n: u64) {
+    let lo: Simd[u8, 16] = inline.lanes(hash, 0)
+    let hi: Simd[u8, 16] = inline.lanes(hash, 16)
+    list.set_lanes(mut table, at, lo)
+    list.set_lanes(mut table, at + 16, hi)
+    list.set_word_le(mut table, at + 32, off)
+    list.set_word_le(mut table, at + 40, n)
+}
+
+// Keep new chunks in image order. Only the locked index can decide which ones to reuse.
+fn hbin_image(
+    mut arena: Hbin,
+    mut table: Bytes,
+    chunks: List[Blob],
+    image: Bytes,
+    mut timed: compile_stats.Sections,
+) -> Result[u64, String] waits {
+    let mut tail = arena.index.end
+    let mut start = 0u64
+    let mut pos = 0u64
+    for blob in chunks {
+        let at = option.unwrap(hbin_probe(table, blob.0))
+        if blob.1 > list.len(image) - pos {
+            return Error("invalid image chunk")
+        }
+        if list.word_le(table, at + 32) == 0u64 {
+            if let Some(off) = hbin_address(arena.index, blob) {
+                hbin_slot_at(mut table, at, blob.0, off, blob.1)
+            } else {
+                hbin_slot_at(mut table, at, blob.0, tail + (pos - start), blob.1)
+                compile_stats.handled(mut timed, 1, blob.1)
+                pos += blob.1
+                continue
+            }
+        }
+        if start < pos {
+            hbin_write(mut arena.file, tail, list.slice(image, start, pos))?
+            tail += pos - start
+        }
+        pos += blob.1
+        start = pos
+    }
+    if pos != list.len(image) {
+        return Error("invalid image size")
+    }
+    if start < pos {
+        hbin_write(mut arena.file, tail, list.slice(image, start, pos))?
+        tail += pos - start
+    }
+    Ok(tail)
+}
+
 fn hbin_commit(
     dir: Dir,
     mut arena: Hbin,
     live: HbinLive,
     objects: Objects,
+    output: Option[OutputRef],
+    image: Bytes,
     take manifest: Bytes,
     limit: u64,
     mut timed: compile_stats.Sections,
@@ -294,11 +343,20 @@ fn hbin_commit(
         return Error("history generation too large")
     }
     let mut table = hbin_table(map.len(live))?
-    let mut tail = arena.index.end
+    let mut tail = if let Some(saved) = view output {
+        hbin_image(mut arena, mut table, saved.5.1, image, mut timed)?
+    } else {
+        arena.index.end
+    }
     let mut live_bytes = 0u64
     for (hash, n) in live {
         if n > HISTORY_OBJECT_BYTES {
             return Error("invalid history page")
+        }
+        live_bytes += n
+        let at = option.unwrap(hbin_probe(table, hash))
+        if list.word_le(table, at + 32) != 0u64 {
+            continue
         }
         let off = if let Some(at) = hbin_address(arena.index, (hash, n)) {
             at
@@ -314,11 +372,7 @@ fn hbin_commit(
             tail += n
             tail - n
         }
-        let at = option.unwrap(hbin_probe(table, hash))
-        list.copy_from_slice(mut table, at, inline.as_list(hash))
-        list.set_word_le(mut table, at + 32, off)
-        list.set_word_le(mut table, at + 40, n)
-        live_bytes += n
+        hbin_slot_at(mut table, at, hash, off, n)
     }
     let end = tail + list.len(table) + list.len(manifest)
     let mut index = HbinIndex(
@@ -390,7 +444,17 @@ fn hbin_reject(store: self_host.BuildCache, generation: u64, blob: Blob) waits {
         return
     }
     let mut timed = compile_stats.sections(false)
-    let _ = hbin_commit(dir, mut writer, map.new(), map.new(), [], store.capacity, mut timed)
+    let _ = hbin_commit(
+        dir,
+        mut writer,
+        map.new(),
+        map.new(),
+        None,
+        [],
+        [],
+        store.capacity,
+        mut timed,
+    )
 }
 
 type ImageSave {

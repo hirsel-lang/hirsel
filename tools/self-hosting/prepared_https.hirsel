@@ -1561,6 +1561,8 @@ type Objects = Map[Inline[u8, 32], Bytes]
 
 pub type Artifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Bytes)
 
+pub type ArtifactInfo = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes])
+
 const INDEX_NAME: String = "state.hbin"
 
 const HISTORY_OBJECT_BYTES: u64 = 67108864
@@ -1825,53 +1827,181 @@ fn image_root(chunks: List[Blob]) -> Inline[u8, 32] {
     std.sha256.hash(raw)
 }
 
-fn read_image(store: self_host.BuildCache, image: ImageRef) -> Option[Bytes] waits {
-    let (full, chunks, root, checksums) = image
-    if image_root(clone(chunks)) != root
-        || bytes_held(clone(chunks)) > HISTORY_OBJECT_BYTES
-        || list.len(chunks) != list.len(checksums) {
-        return None
-    }
-    if let Some(full) = full && bytes_held(clone(chunks)) != full.1 {
-        return None
-    }
-    let mut reader = history_reader(store)
-    let Some(mut snapshot) = replace(mut reader, None) else {
-        return None
-    }
-    let mut data: Bytes = list.with_capacity(bytes_held(clone(chunks)))
+fn image_runs(index: HbinIndex, chunks: List[Blob]) -> Option[List[(u64, u64)]] {
+    let mut runs: List[(u64, u64)] = []
     for i in 0u64 .. list.len(chunks) {
         let chunk = chunks[i]
-        let Some(take part) = hbin_get_unchecked(mut snapshot, chunk) else {
+        if chunk.1 == 0
+            || chunk.1 > IMAGE_CHUNK_BYTES
+            || i + 1 < list.len(chunks) && chunk.1 != IMAGE_CHUNK_BYTES {
             return None
         }
-        if std.crc32.hash(part) != checksums[i] {
-            hbin_reject(store, snapshot.index.generation, chunk)
-            return None
+        let off = hbin_address(index, chunk)?
+        let n = list.len(runs)
+        if n > 0 && runs[n - 1].0 + runs[n - 1].1 == off {
+            runs[n - 1].1 += chunk.1
+        } else {
+            list.push(mut runs, (off, chunk.1))
         }
+    }
+    Some(take runs)
+}
+
+// A sparse edit leaves the unmodified runs at the same displacement. Read that
+// span once, then replace only the gaps before checking every chunk.
+fn image_span(runs: List[(u64, u64)], total: u64, end: u64) -> Option[u64] {
+    let mut pos = 0u64
+    let mut longest = 0u64
+    let mut base = 0u64
+    for (off, size) in runs {
+        if size > longest && off >= HBIN_START + pos && total - pos <= end - off {
+            longest = size
+            base = off - pos
+        }
+        pos += size
+    }
+    if longest == 0 {
+        return None
+    }
+    let mut aligned = 0u64
+    pos = 0
+    for (off, size) in runs {
+        if base + pos == off {
+            aligned += size
+        }
+        pos += size
+    }
+    if aligned >= total - total / 4 {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn read_runs(mut snapshot: Hbin, runs: List[(u64, u64)], total: u64) -> Option[Bytes] waits {
+    let end = snapshot.index.end -
+        list.len(snapshot.index.table) -
+        list.len(snapshot.index.manifest)
+    if let Some(base) = image_span(runs, total, end) {
+        let mut data = hbin_read(mut snapshot.file, base, total)?
+        let mut pos = 0u64
+        for (off, size) in runs {
+            if off != base + pos {
+                let part = hbin_read(mut snapshot.file, off, size)?
+                list.copy_from_slice(mut data, pos, part)
+            }
+            pos += size
+        }
+        return Some(take data)
+    }
+    let mut data: Bytes = []
+    if result.is_err(list.try_reserve(mut data, total)) {
+        return None
+    }
+    for (off, size) in runs {
+        let part = hbin_read(mut snapshot.file, off, size)?
         list.append(mut data, part)
     }
-    reader = Some(take snapshot)
+    Some(take data)
+}
+
+fn bad_chunk(data: Bytes, sums: List[u32], start: u64, step: u64) -> u64 {
+    let mut i = start
+    while i < list.len(sums) {
+        let pos = i * IMAGE_CHUNK_BYTES
+        let end = order.min(pos + IMAGE_CHUNK_BYTES, list.len(data))
+        if std.crc32.hash(list.slice(data, pos, end)) != sums[i] {
+            return i
+        }
+        i += step
+    }
+    list.len(sums)
+}
+
+fn verify_image(data: Bytes, sums: List[u32]) -> u64 {
+    let n = list.len(sums)
+    if n < 64 {
+        return bad_chunk(data, sums, 0, 1)
+    }
+    let workers = native.par_width(n, Some(4))
+    if let Some(take rows) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut out: Bytes = []
+            list.put_word_le(mut out, bad_chunk(data, sums, w, workers))
+            take out
+        },
+    ) {
+        let mut first = n
+        for row in rows {
+            first = order.min(first, list.word_le(row, 0))
+        }
+        return first
+    }
+    bad_chunk(data, sums, 0, 1)
+}
+
+fn read_image(store: self_host.BuildCache, image: ImageRef) -> Option[Bytes] waits {
+    let (full, chunks, root, checksums) = view image
+    let total = bytes_held(chunks)
+    if total > HISTORY_OBJECT_BYTES
+        || list.len(chunks) != list.len(checksums)
+        || image_root(chunks) != root {
+        return None
+    }
+    if let Some(full) = view full && total != full.1 {
+        return None
+    }
+    let mut snapshot = history_reader(store)?
+    let runs = image_runs(snapshot.index, chunks)?
+    let data = read_runs(mut snapshot, runs, total)?
+    let bad = verify_image(data, checksums)
+    if bad < list.len(chunks) {
+        hbin_reject(store, snapshot.index.generation, chunks[bad])
+        return None
+    }
     Some(take data)
 }
 
 const IMAGE_CHUNK_BYTES: u64 = 65536
 
-fn add_image(mut objects: Objects, full: Option[Blob], image: Bytes) -> ImageRef {
-    let mut chunks: List[Blob] = []
-    let mut checksums: List[u32] = []
-    let mut at = 0u64
-    while at < list.len(image) {
-        let end = order.min(at + IMAGE_CHUNK_BYTES, list.len(image))
-        let data = clone(list.slice(image, at, end))
-        let blob = (std.sha256.hash(data), list.len(data))
-        let checksum = std.crc32.hash(data)
-        map.insert(mut objects, blob.0, take data)
-        list.push(mut chunks, blob)
-        list.push(mut checksums, checksum)
-        at = end
+fn image_hashes(image: Bytes, start: u64, step: u64) -> Bytes {
+    let mut out: Bytes = []
+    let mut pos = start * IMAGE_CHUNK_BYTES
+    while pos < list.len(image) {
+        let end = order.min(pos + IMAGE_CHUNK_BYTES, list.len(image))
+        let part = list.slice(image, pos, end)
+        let hash = std.sha256.hash(part)
+        list.append(mut out, inline.as_list(hash))
+        list.put_word_le(mut out, std.crc32.hash(part))
+        pos += step * IMAGE_CHUNK_BYTES
     }
-    let root = image_root(clone(chunks))
+    take out
+}
+
+fn add_image(full: Option[Blob], image: Bytes) -> ImageRef {
+    let n = (list.len(image) + IMAGE_CHUNK_BYTES - 1) / IMAGE_CHUNK_BYTES
+    let workers = native.par_width(n / 16, None)
+    let rows = match native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            image_hashes(image, w, workers)
+        },
+    ) {
+        Some(take rows) => take rows,
+        None => [image_hashes(image, 0, 1)],
+    }
+    let mut chunks: List[Blob] = list.with_capacity(n)
+    let mut checksums: List[u32] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let buf = view rows[i % list.len(rows)]
+        let at = i / list.len(rows) * 36
+        let hash: Inline[u8, 32] = option.unwrap(inline.from_bytes(list.slice(buf, at, at + 32)))
+        let size = order.min(IMAGE_CHUNK_BYTES, list.len(image) - i * IMAGE_CHUNK_BYTES)
+        list.push(mut chunks, (hash, size))
+        list.push(mut checksums, list.word_le(buf, at + 32))
+    }
+    let root = image_root(chunks)
     (full, take chunks, root, take checksums)
 }
 
@@ -2043,7 +2173,7 @@ pub fn exact_artifact(
     for i in 0u64 .. list.len(rows) {
         if let Some(
             (saved, runtime, reach, read, objects, image),
-        ) = clone(rows[i].output) && saved == key {
+        ) = view rows[i].output && saved == key {
             compile_stats.enter(mut timed)
             let found = read_image(store, image)
             if let Some(binary) = view found {
