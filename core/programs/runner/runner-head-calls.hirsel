@@ -1832,19 +1832,32 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         store.flush_turn_batch(mut hd.db)?
         return begin_ordered(mut hd, retain_turn_request(take q), ordinal, maximum)
     }
-    let now = match turn_now {
-        Some(t) => t,
-        None => {
-            let t = host.mono_ns(store.claim_clock(hd.db))
-            if store.turn_batch_active(hd.db) {
-                turn_now = Some(t)
-            }
-            t
-        },
+    // Probe admission without consulting the deadline. QueueRun identifies a
+    // fresh position, while duplicate, settled, mismatch, and gap are durable
+    // replay decisions. A fresh probe is released by ending the current turn
+    // before the real fused execution below.
+    let current_owner = match view q.origin {
+        Ordered(route) => option.unwrap(recipient_owner(route)),
+        _ => fail("runner: ordered admission without a queue"),
     }
-    if now >= q.deadline {
+    let fresh = match store.admit_queue(mut hd.db, current_owner, q.p, q.digest, q.key, maximum) {
+        Ok(QueueRun(take complete)) => {
+            drop(take complete)
+            true
+        },
+        _ => false,
+    }
+    if fresh {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
+    }
+    let now = host.mono_ns(store.claim_clock(hd.db))
+    if store.turn_batch_active(hd.db) {
+        turn_now = Some(now)
+    } else {
+        turn_now = None
+    }
+    if fresh && now >= q.deadline {
         turn_now = None
         return commitless(mut hd, retain_turn_request(take q), Refused(Deadline))
     }
@@ -1913,9 +1926,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 ticket,
                 version,
             )?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, Returned, 0, version)
-            }
+            end_call(hd.tel.t, take span, facts, Returned, 0, version)
         },
         Ok(TurnKept(store.Receipt(ticket, reply: take raw), version)) => {
             stage_turn_queue_reply(
@@ -1927,26 +1938,20 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 ticket,
                 version,
             )?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, Returned, 0, 0)
-            }
+            end_call(hd.tel.t, take span, facts, Returned, 0, 0)
         },
         Ok(TurnFailed(take pending_run, stop)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             let (tag, number) = stop_tag(stop)
             reply_only(mut hd, retain_turn_request(take q), take pending_run, failed_stop(stop)?)?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, tag, number, 0)
-            }
+            end_call(hd.tel.t, take span, facts, tag, number, 0)
         },
         Ok(TurnNoRoom(_)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
-            }
+            end_call(hd.tel.t, take span, facts, Refused, 2, 0)
         },
         Ok(TurnParked(take parked_call)) => {
             flush_queued_batch(mut hd, mut queued_batch)
@@ -1969,6 +1974,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             store.flush_turn_batch(mut hd.db)?
             if list.len(exact) + DONE_POSITION_BYTES > bound {
                 commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
+                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
             } else {
                 if prof.enabled() {
                     runner_mark_retry_reconcile(
@@ -1979,6 +1985,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 }
                 let answer = duplicate_queue_answer(hd.db, retain_turn_request(take q), take exact)?
                 publish_selected_answer(mut hd, take answer)?
+                end_call(hd.tel.t, take span, facts, Returned, 0, 0)
             }
         },
         Ok(TurnSettled(cursor)) => {
@@ -1991,44 +1998,49 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 fail("runner: missing queue recipient")
             }
             publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new(), None))?
+            end_call(hd.tel.t, take span, facts, Returned, 0, 0)
         },
         Ok(TurnLost) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             commitless(mut hd, retain_turn_request(take q), Refused(NotAllowed))?
+            end_call(hd.tel.t, take span, facts, Refused, 0, 0)
         },
         Ok(TurnMismatch) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             commitless(mut hd, retain_turn_request(take q), Refused(RequestMismatch))?
+            end_call(hd.tel.t, take span, facts, Refused, 0, 0)
         },
         Ok(TurnBusy) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
+            end_call(hd.tel.t, take span, facts, Refused, 2, 0)
         },
         Ok(TurnGap(_)) | Ok(TurnJoined) => {
             list.push(
                 mut hd.waiting,
                 Waiting(req: retain_turn_request(take q), parked: true, held_by_pause: false),
             )
+            end_call(hd.tel.t, take span, facts, Refused, 0, 0)
         },
         Error(Before(Full(_), _)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
-            }
+            end_call(hd.tel.t, take span, facts, Refused, 2, 0)
         },
         Error(Before(take problem, _)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
+            end_call(hd.tel.t, take span, facts, Raised, 0, 0)
             return Error(take problem)
         },
         Error(After(take problem)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
+            end_call(hd.tel.t, take span, facts, Raised, 0, 0)
             return Error(take problem)
         },
     }
