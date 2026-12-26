@@ -1271,6 +1271,238 @@ fn tb_mix_step(state: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
+// The reference queue retains [first, next). Position p on queue q always
+// replies with the word 8*p + q, independent of turn and journal boundaries.
+type ModelWindow {
+    first: u64,
+    next: u64
+}
+
+fn model_predecessor(n: u64) -> Option[u64] {
+    if n == 0 {
+        None
+    } else {
+        Some(n - 1)
+    }
+}
+
+fn check_turn_windows(
+    db: Db,
+    streams: List[Bytes],
+    base: List[ModelWindow],
+    windows: List[ModelWindow],
+) -> Result[(), Error] {
+    let batch = view db.turn_batch
+    let mut pending = 0u64
+    for q in 0 .. list.len(streams) {
+        let stream = view streams[q]
+        let w = windows[q]
+        let changed = w.next != base[q].next
+        assert(option.is_some(turn_stream_slot(batch, stream)) == changed)
+        if changed {
+            pending += 1
+        }
+        let header = format.read_queue_window(option.unwrap(history_stream(db, stream)))?
+        assert(header.cursor == model_predecessor(w.first))
+        assert(txn.latest_position(header) == model_predecessor(w.next))
+        let mut charge = 0u64
+        for p in 0 .. w.next + 1 {
+            let key = format.stream_entry_key(stream, p, 0)
+            let was_live = base[q].first <= p && p < base[q].next
+            let live = w.first <= p && p < w.next
+            // A new entry trimmed before publication leaves no tombstone.
+            assert(option.is_some(turn_stream_slot(batch, key)) == (was_live != live))
+            if was_live != live {
+                pending += 1
+            }
+            let found = history_stream(db, key)
+            if !live {
+                assert(option.is_none(found))
+                continue
+            }
+            let raw = option.unwrap(found)
+            let word = types.key_word(8 * p + q)
+            let digest = request_digest(b"model", word)
+            assert(format.valid_window_entry(raw) && raw[0] == 0)
+            assert(list.slice(raw, 1, 33) == bytebuf.view_inline(digest.b, 0, 32))
+            if p + 1 == w.next {
+                assert(header.latest == Some((p, digest.b)))
+            }
+            assert(list.word_le(raw, 33) == 64u64)
+            assert(list.word_le(raw, 41) == 5u32 && list.word_le(raw, 45) == 8u32)
+            assert(list.slice(raw, format.WINDOW_ENTRY_HEADER, list.len(raw) - 8) == b"model")
+            assert(list.slice(raw, list.len(raw) - 8, list.len(raw)) == word)
+            charge += capture.stored_row_charge(list.len(key), list.len(raw))
+        }
+        assert(header.retained_bytes == charge)
+    }
+    assert(list.len(batch.stream_edits) == pending && list.len(batch.stream_order) == pending)
+    for i in 1u64 .. pending {
+        let left = batch.stream_order[i - 1]
+        let right = batch.stream_order[i]
+        assert(
+            list.compare_bytes(batch.stream_edits[left].key, batch.stream_edits[right].key) == Less,
+        )
+    }
+    Ok(())
+}
+
+fn run_turn_windows(
+    mut db: Db,
+    streams: List[Bytes],
+    mut windows: List[ModelWindow],
+    epoch: u64,
+    seed: u64,
+) -> Result[(), Error] waits {
+    let disk = manage_journal_groups(mut db)
+    let binding = queue_binding([7u8; 16], [9u8; 16])
+    let mut owners: List[QueueOwner] = list.new()
+    for q in 0 .. list.len(streams) {
+        let name = option.unwrap(format.parse_stream_key(streams[q]))
+        let cursor = model_predecessor(windows[q].first)
+        let latest = model_predecessor(windows[q].next)
+        let QueueReady(
+            owner,
+            settled,
+            last,
+        ) = resume_queue(mut db, name, binding, epoch, q + 1, cursor, latest, epoch == 1)? else {
+            fail("model queue failed to resume")
+        }
+        assert(cursor == settled && latest == last)
+        for p in windows[q].first .. windows[q].next {
+            let word = types.key_word(8 * p + q)
+            let QueueDuplicate(
+                0,
+                reply,
+            ) = admit_queue(mut db, owner, p, request_digest(b"model", word), b"model", 64)? else {
+                fail("reopened queue lost a reply")
+            }
+            assert(reply == word)
+            let issue = queue_issue(db, owner, p)?
+            assert(queue_issued(mut db, issue)?)
+        }
+        list.push(mut owners, take owner)
+    }
+    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let mut state = seed
+    for _ in 0u64 .. 10 {
+        let durable_base = clone(windows)
+        let mut base = clone(windows)
+        let _ = begin_turn_batch(mut db)?
+        state = tb_mix_step(state)
+        let count = 1 + state % 17
+        for i in 0 .. count {
+            state = tb_mix_step(state)
+            let q = state % list.len(streams)
+            let owner = view owners[q]
+            let p = windows[q].next
+            let issued = if disk {
+                durable_base[q].next
+            } else {
+                p
+            }
+            let first = windows[q].first
+            let trim = (state >> 16) % (issued - first + 1)
+            if trim != 0 {
+                windows[q].first += trim
+                assert(queue_cursor(mut db, owner, Some(first + trim - 1))?)
+            }
+            let word = types.key_word(8 * p + q)
+            let TurnCommitted(
+                receipt,
+                _,
+            ) = result
+                .unwrap(serve_ordered_in_turn(
+                mut db,
+                owner,
+                p,
+                request_digest(b"model", word),
+                b"model",
+                64,
+                plan,
+                scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+                    Ok(clone(word))
+                },
+            )) else {
+                fail("model append refused")
+            }
+            assert(receipt.reply == word && turn_batch_active(db))
+            if !disk {
+                assert(
+                    queue_issued(mut db, queue_issue_committed(clone(owner), p, receipt.ticket))?,
+                )
+            }
+            windows[q].next += 1
+            check_turn_windows(db, streams, base, windows)?
+            if i + 1 < count && (state >> 32) % 4 == 0 {
+                // An unissued duplicate flushes the prefix of this journal
+                // group. An issued memory reply must stay in the open turn.
+                let TurnDuplicate(
+                    0,
+                    reply,
+                ) = retry_turn_position(
+                    mut db,
+                    owner,
+                    p,
+                    request_digest(b"model", word),
+                    b"model",
+                    plan,
+                ) else {
+                    fail("model duplicate lost a reply")
+                }
+                assert(reply == word && turn_batch_active(db) != disk)
+                if disk {
+                    base = clone(windows)
+                    check_turn_windows(db, streams, base, windows)?
+                    let _ = begin_turn_batch(mut db)?
+                }
+            }
+        }
+        flush_turn_batch(mut db)?
+        assert(!turn_batch_active(db))
+        check_turn_windows(db, streams, windows, windows)?
+        if disk {
+            let _ = submit_journal_group(mut db, true)?
+            let end = current_journal(db)
+            durable(mut db, end)?
+            for q in 0 .. list.len(streams) {
+                for p in durable_base[q].next .. windows[q].next {
+                    let issue = queue_issue(db, owners[q], p)?
+                    assert(queue_issued(mut db, issue)?)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn ordered_turn_window_model(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let mut memory = test_db(c, 16777216)
+    let birth = keyed_time(memory)
+    let mut streams: List[Bytes] = list.new()
+    let mut windows: List[ModelWindow] = list.new()
+    for q in 0u64 .. 5 {
+        list.push(mut streams, law_stream_bytes(types.key_word(q), birth))
+        list.push(mut windows, ModelWindow(first: 0, next: 0))
+    }
+    let mut immediate = clone(windows)
+    run_turn_windows(mut memory, streams, mut immediate, 1, 0x541a9)?
+    close(take memory)?
+    let dir = disk_test_directory(d)
+    let mut opts = journal_crash_options()
+    opts.pack_bytes = 1048576
+    opts.group_commits = 64
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    run_turn_windows(mut db, streams, mut windows, 1, 0x329bb)?
+    close_without_cut(take db)?
+    opts.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, opts)?
+    check_turn_windows(reopened, streams, windows, windows)?
+    run_turn_windows(mut reopened, streams, mut windows, 2, 0x7e025)?
+    close(take reopened)
+}
+
 fn tb_mix_draft_op(
     mut draft: BodyDraft,
     writes: WriteIndexes,
