@@ -396,7 +396,7 @@ fn w3_1_ordered_release_keeps_companions() -> Result[(), String] waits {
                 result.unwrap(keep_private(mut pending, i, ordinary))
             }
             result.unwrap(approve_private(mut pending, release_law_approval(i, count), mark))
-            list.push(mut batch.publications, (0, i))
+            list.push(mut batch.publications, (0, Confirmed(i)))
         }
         flush_publications(mut batch, None, version)
         let Ok(ReleasedBatch(None, Some(round), _, _, take body)) = conn.receive(inbox) else {
@@ -405,11 +405,13 @@ fn w3_1_ordered_release_keeps_companions() -> Result[(), String] waits {
         assert(round == version)
         let body = match take body {
             ReleasedPublication(take ids) => {
-                pending.visible = Some((round, take ids))
+                let visible = result.unwrap(publication_ids(mut pending, take ids, mark))
+                pending.visible = Some((round, take visible))
                 ReleaseOnly
             },
             ReleasedPublicationGroup(take ids, take raw) => {
-                pending.visible = Some((round, take ids))
+                let visible = result.unwrap(publication_ids(mut pending, take ids, mark))
+                pending.visible = Some((round, take visible))
                 ReleasedGroup(take raw)
             },
             take other => other,
@@ -1349,18 +1351,20 @@ fn cross_small_release_preserves_order() -> Result[(), String] waits {
         result.unwrap(keep_private(mut pending, 1, release_cross_delivery(take row, list.new())))
     }
     result.unwrap(approve_private(mut pending, release_law_approval(1, 0), mark))
-    list.push(mut batch.publications, (0, 1))
+    list.push(mut batch.publications, (0, Confirmed(1)))
     flush_publications(mut batch, None, 21)
     let Ok(ReleasedBatch(None, Some(21u64), _, _, take body)) = conn.receive(inbox) else {
         return Error("missing order")
     }
     let body = match take body {
         ReleasedPublication(take ids) => {
-            pending.visible = Some((21u64, take ids))
+            let visible = result.unwrap(publication_ids(mut pending, take ids, mark))
+            pending.visible = Some((21u64, take visible))
             ReleaseOnly
         },
         ReleasedPublicationGroup(take ids, take raw) => {
-            pending.visible = Some((21u64, take ids))
+            let visible = result.unwrap(publication_ids(mut pending, take ids, mark))
+            pending.visible = Some((21u64, take visible))
             ReleasedGroup(take raw)
         },
         take other => other,
@@ -2184,4 +2188,158 @@ fn staged_release_requires_exact_publication_and_live_fence() {
     assert(!write_round_valid(check))
     latest.publish(check.round, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
     assert(!write_round_valid(check))
+}
+
+@test
+fn registered_workers_keep_interleaved_turns_and_publications(clock: Clock) waits {
+    let (
+        a,
+        left,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(4u64, bytes 65536u64))
+    let (
+        b,
+        right,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(4u64, bytes 65536u64))
+    let routes = ReplyRoutes(primary: conn.client(a), other: Some(conn.client(b)))
+    let mut leases: Map[u64, RootRowLease] = map.new()
+    let mut next = 0u64
+    let mut batches: List[CrossRowPosts] = list.new()
+    let owners: List[u64] = [1u64, 1u64, 0u64, 1u64, 0u64, 0u64]
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    for i in 0 .. list.len(owners) {
+        let (
+            take reply,
+            assigned,
+        ): (core.Client[u64], Inbox[u64]) = result.unwrap(conn.new(1u64, bytes 0u64))
+        register_session_row(mut leases, mut next, owners[i], take reply)
+        let row_id = result.unwrap(conn.try_receive(assigned))
+        assert(row_id == i)
+        list.push(
+            mut batches,
+            CrossRowPosts(
+                row_id,
+                session: None,
+                items: [release_call(i, 2u8, b"caller", b"k", b"v")],
+            ),
+        )
+    }
+    let mut ports = head_ports()
+    for round in 1u64 .. 10u64 {
+        let turn = cross_turn(batches, 48u64, list.new(), list.new())
+        assert(cross_turn_ingress((), 0, take turn, mut leases, to, routes, clock))
+        let Ok(RunTurn(take held)) = channel.try_receive(inbox) else {
+            fail("worker turn missing")
+        }
+        let mut batch = new_cross_pub_batch(Some(conn.client(a)))
+        for i in 0 .. list.len(owners) {
+            let dest = view held.destinations[i]
+            let Some(CrossPort(row, target)) = view dest.to else {
+                fail("row has no return link")
+            }
+            assert(row == i && dest.worker == owners[i])
+            reserve_destination_at(mut ports, row, dest.worker, target)
+            let id = round * 10u64 + row
+            result
+                .unwrap(conn.try_send(
+                target,
+                PrepareReplies(
+                    id,
+                    ReleasedOrdered(private_queue_row(
+                        CrossQueueDeliveryMeta(
+                            row_id: row,
+                            send_id: id,
+                            queue_id: 23,
+                            position: id,
+                        ),
+                        CrossPosNumbered,
+                        [int.truncate(id)],
+                        7,
+                    )),
+                ),
+            ))
+            let worker = option.unwrap(option.copied(map.get(ports.row_routes, row)))
+            list.push(mut batch.publications, (worker, ConfirmOnRelease(id, 8, 7, 1)))
+        }
+        batch.fenced_sessions = [(0u64, round), (3u64, round)]
+        flush_publications(mut batch, routes.other, round)
+        for worker in 0u64 .. 2u64 {
+            let mut pending = private_replies()
+            let mark = release_law_mark(round)
+            for i in 0 .. 3u64 {
+                let message = if worker == 0 {
+                    conn.try_receive(left)
+                } else {
+                    conn.try_receive(right)
+                }
+                let Ok(PrepareReplies(id, take body)) = take message else {
+                    fail("missing private preparation")
+                }
+                result.unwrap(keep_private_owned(mut pending, id, take body))
+            }
+            let message = if worker == 0 {
+                conn.try_receive(left)
+            } else {
+                conn.try_receive(right)
+            }
+            let Ok(
+                ReleasedBatch(_, Some(at), _, take fences, ReleasedPublication(take tickets)),
+            ) = take message else {
+                fail("worker publication lost or carried reply data")
+            }
+            assert(
+                list.len(fences) == 2 && fences[0] == (0u64, round) && fences[1] == (3u64, round),
+            )
+            let ids = result.unwrap(publication_ids(mut pending, take tickets, mark))
+            assert(at == round && list.len(ids) == 3u64)
+            pending.visible = Some((at, take ids))
+            let delivery = result
+                .unwrap(complete_publication(mut pending, Some(at), mark, ReleaseOnly))
+            let mut n = 0u64
+            for i in 0 .. list.len(owners) {
+                if owners[i] == worker {
+                    let row = view delivery.ordered[n]
+                    let id = 10u64 * round + i
+                    assert(
+                        row.row_id == i && row.send_id == id && row.payload == [int.truncate(id)],
+                    )
+                    n += 1
+                }
+            }
+            assert(n == list.len(delivery.ordered) && map.len(pending.batches) == 0)
+        }
+    }
+}
+
+@test
+fn publication_ticket_requires_generation_count_and_unique_approval() {
+    for fault in 0u64 .. 5u64 {
+        let mut pending = private_replies()
+        let mut mark = release_law_mark(5)
+        result
+            .unwrap(keep_private_owned(mut pending, 17, ReleasedOrdered(release_law_row(9, 8, 9))))
+        let mut tickets: List[PublicationTicket] = [ConfirmOnRelease(17, 8, 7, 1)]
+        match fault {
+            0 => {
+                mark.halted = true
+            },
+            1 => {
+                mark.generation += 1
+            },
+            2 => {
+                tickets = [ConfirmOnRelease(17, 8, 7, 2)]
+            },
+            3 => list.push(mut tickets, ConfirmOnRelease(17, 8, 7, 1)),
+            _ => {
+                tickets = [ConfirmOnRelease(18, 8, 7, 1)]
+            },
+        }
+        assert(result.is_err(publication_ids(mut pending, take tickets, mark)))
+        assert(option.is_none(pending.visible))
+    }
 }

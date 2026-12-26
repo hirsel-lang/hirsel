@@ -1833,3 +1833,95 @@ fn edge_window(total: operator.Window, edge: u64) -> operator.Window noalloc {
         reclaim_ns: total.reclaim_ns,
     )
 }
+
+type EdgePlan: cross + shareable + send {
+    pool: u64,
+    grant: u64,
+}
+
+fn edge_fixed_grant[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    edge: u64,
+    pool: u64,
+) -> Result[u64, Capacity] {
+    let c = view start.core
+    let mut config = from_cross_wire_config(c.wire_config)
+    config.n_pool = pool
+    config.socket.pending_max = edge_share(config.socket.pending_max, edge)
+    let owners = edge_share(c.limit, edge)
+    let parked = parked_wire_service_bytes(
+        bytes[Option[ParkedWireService[G]]],
+        bytes[WireCallState[G]],
+    )
+    let wire = room_serving_bytes(
+        config,
+        bytes[WireSession[G]],
+        Some(parked),
+        owners,
+        no_rooms(),
+        None,
+        0u64,
+        true,
+    )?
+    let front = place_front_bytes(owners, 0u64, config.socket.max_frame)?
+    let extra = serve_unit_grant_extra(config, start.n_place)?
+    add_place_bytes(add_place_bytes(wire - owners * config.n_granted, front)?, extra)
+}
+
+fn balanced_edges[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    total: u64,
+) -> Option[(EdgePlan, EdgePlan)] {
+    let c = view start.core
+    let ServeBindNetwork(..) = view c.attach else {
+        return None
+    }
+    if c.limit < 2u64
+        || c.sockets_max < 2u64
+        || c.window.calls < 2u64
+        || c.window.byte_count / 2u64 < WIRE_FRAME_MAX
+        || c.wire_config.socket.pending_max < 2u64
+        || c.rooms.has_hooks
+        || c.admission != NoAdmission
+        || c.has_watch_probes
+        || c.replace_front
+        || c.routes_to_readers
+        || option.is_some(c.links)
+        || option.is_some(c.idle)
+        || option.is_some(c.shared_routes) {
+        return None
+    }
+    let config = from_cross_wire_config(c.wire_config)
+    let inbox = head_to_serve_bytes(config.socket.max_frame, config.n_pool)
+    let control = 1048576u64 + 2u64 * inbox + 2u64 * SERVE_CONTROL_BYTES
+    let mut available = int.saturating_sub(total, control)
+    for edge in 0u64 .. 2u64 {
+        let Ok(cost) = edge_fixed_grant(start, edge, config.n_pool / 2u64) else {
+            return None
+        }
+        let fixed = cost - config.n_pool / 2u64
+        available = int.saturating_sub(
+            available,
+            option.unwrap(charge.task(bytes[ServeUnitExit], fixed)),
+        )
+    }
+    let pool = order.min(available, config.n_pool) / 2u64
+    for edge in 0u64 .. 2u64 {
+        if option
+            .is_some(wire_credit_budget(
+            config,
+            pool,
+            edge_share(c.limit, edge),
+            edge_window(c.window, edge),
+        )) {
+            return None
+        }
+    }
+    let Ok(a) = edge_fixed_grant(start, 0u64, pool) else {
+        return None
+    }
+    let Ok(b) = edge_fixed_grant(start, 1u64, pool) else {
+        return None
+    }
+    Some((EdgePlan(pool, grant: a), EdgePlan(pool, grant: b)))
+}

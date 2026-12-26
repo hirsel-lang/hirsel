@@ -1,4 +1,5 @@
 type RootRowLease: send {
+    worker: u64,
     row_id: u64,
     live: Latest[HeadLife],
     identity: Latest[OwnerNumber],
@@ -70,6 +71,7 @@ fn root_row_lease(
         mut rows,
         row_id,
         RootRowLease(
+            worker: 0u64,
             row_id,
             live: take live,
             identity: take identity,
@@ -104,13 +106,19 @@ fn root_row_session_work(
 }
 
 type RootHelpers {
+    next_row: u64,
     pending: TaskSet[()],
     active: u64,
     capacity: u64
 }
 
 fn root_helpers(capacity: u64) -> RootHelpers {
-    RootHelpers(pending: result.unwrap(task.set::[()](capacity)), active: 0, capacity)
+    RootHelpers(
+        next_row: 0u64,
+        pending: result.unwrap(task.set::[()](capacity)),
+        active: 0,
+        capacity,
+    )
 }
 
 fn track_root_helper(mut helpers: RootHelpers, take h: Task[()]) {
@@ -136,7 +144,39 @@ fn start_root_helper[X: send](
     Ok(())
 }
 
+fn register_session_row(
+    mut rows: Map[u64, RootRowLease],
+    mut next: u64,
+    worker: u64,
+    take reply: core.Client[u64],
+) waits {
+    let row_id = next
+    next += 1u64
+    if let Ok(()) = conn.send(reply, row_id) {
+        map.insert(
+            mut rows,
+            row_id,
+            RootRowLease(
+                worker,
+                row_id,
+                live: latest.new(arc.new(HeadLife(active: true))),
+                identity: latest.new(arc.new(OwnerNumber(number: 0u64))),
+                seed: Some(arc.new(OwnerNumber(number: 0u64))),
+                session_work: None,
+            ),
+        )
+    }
+}
+
+fn row_worker(rows: Map[u64, RootRowLease], row: u64) -> u64 {
+    match map.get(rows, row) {
+        Some(lease) => lease.worker,
+        None => 0u64,
+    }
+}
+
 fn ingress_destination(
+    rows: Map[u64, RootRowLease],
     routes: ReplyRoutes,
     msg: ServeToHead,
 ) -> View[core.Client[HeadToServe]] in routes {
@@ -150,7 +190,7 @@ fn ingress_destination(
             | CrossGrantedCallAsk(id, ..) => id,
         _ => 0u64,
     }
-    reply_route(routes, row)
+    reply_route(routes, row_worker(rows, row))
 }
 
 fn root_head_ingress[G: send, H: shareable + inert + send](
@@ -281,6 +321,7 @@ fn valid_cross_turn(payload: CrossTurn) -> bool noalloc {
 }
 
 type TurnDestination: send {
+    worker: u64,
     live: Latest[HeadLife],
     identity: Latest[OwnerNumber],
     seed: Option[Arc[OwnerNumber]],
@@ -370,7 +411,7 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
         }
         helpers.active -= 1
     }
-    let to_serve = ingress_destination(routes, msg)
+    let to_serve = ingress_destination(rows, routes, msg)
     match take msg {
         CrossTurnBatch(
             take payload,
@@ -379,6 +420,12 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             open,
             take payload,
         ) => return cross_turn_ingress(1u64, open, take payload, mut rows, head_to, routes, clock),
+        CrossRegisterRow(worker, take reply) => {
+            if worker > 1u64 || option.is_none(routes.other) {
+                return false
+            }
+            register_session_row(mut rows, mut helpers.next_row, worker, take reply)
+        },
         CrossClaimQueue(row_id, take payload) => {
             let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
             let Ok(take claim) = std.codec.decode(codec, payload) else {
@@ -391,6 +438,7 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 head_to,
                 CrossHeadClaimQueue(box
                     .new(CrossHeadClaimRequest(
+                    worker: row_worker(rows, row_id),
                     row_id,
                     claim: take claim,
                     live: take live,
@@ -405,6 +453,7 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
         CrossOwnerLeft(row_id) => {
             if let Some(take entry) = map.remove(mut rows, row_id) {
                 let RootRowLease(
+                    worker,
                     row_id: _,
                     live: take live,
                     identity: take identity,
@@ -429,6 +478,7 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                             mut rows,
                             row_id,
                             RootRowLease(
+                                worker,
                                 row_id,
                                 live: take live,
                                 identity: take identity,
@@ -488,6 +538,7 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             let mut pending_work: Option[Receiver[()]] = None
             if let Some(take entry) = map.remove(mut rows, row_id) {
                 let RootRowLease(
+                    worker,
                     row_id: _,
                     live: take live,
                     identity: take identity,
@@ -507,6 +558,7 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                         mut rows,
                         row_id,
                         RootRowLease(
+                            worker,
                             row_id,
                             live: take live,
                             identity: take identity,
@@ -977,6 +1029,7 @@ type CrossHeadCursorBatch: send {
 }
 
 type CrossHeadClaimRequest: send {
+    worker: u64,
     row_id: u64,
     claim: CrossQueueClaimPayload,
     live: Latest[HeadLife],
@@ -1000,13 +1053,13 @@ fn run_root_pub_relay(
 ) waits {
     while let Ok(take msg) = conn.receive(from_serve) {
         let forwarded: Option[PubIn] = match take msg {
-            CrossPubJoin(row_id, take first_raw) => {
+            CrossPubJoin(row_id, worker, take first_raw) => {
                 let first = match take first_raw {
                     Some(raw) => decode_cross_join_first(raw),
                     None => None,
                 }
                 Some(Joined(Join(
-                    to: CrossPort(row_id, conn.client(reply_route(to_serve, row_id))),
+                    to: CrossPort(row_id, conn.client(reply_route(to_serve, worker))),
                     told: None,
                     mark: None,
                     closed: None,
@@ -1138,7 +1191,7 @@ fn cross_turn_ingress[M](
                 cursors: take cursors,
                 live: take live,
                 identity: take identity,
-                to_serve: conn.client(reply_route(routes, row_id)),
+                to_serve: conn.client(reply_route(routes, row_worker(rows, row_id))),
             ),
         )
     }
@@ -1151,7 +1204,8 @@ fn cross_turn_ingress[M](
             Some(id) => Some(root_row_session_work(mut rows, run.row_id, id)),
             None => None,
         }
-        let mut to = CrossPort(run.row_id, conn.client(reply_route(routes, run.row_id)))
+        let worker = row_worker(rows, run.row_id)
+        let mut to = CrossPort(run.row_id, conn.client(reply_route(routes, worker)))
         if bytes[M] != bytes[()] {
             if let Some(
                 take route,
@@ -1159,7 +1213,7 @@ fn cross_turn_ingress[M](
                 run.row_id,
                 open,
                 list.slice(payload.calls, first, run.end),
-                reply_route(routes, run.row_id),
+                reply_route(routes, worker),
             ) {
                 to = HistoryPort(take route)
             }
@@ -1167,6 +1221,7 @@ fn cross_turn_ingress[M](
         list.push(
             mut destinations,
             TurnDestination(
+                worker,
                 live: take live,
                 identity: take identity,
                 seed: take seed,
@@ -1203,7 +1258,7 @@ fn cross_turn_ingress[M](
                 check_id,
                 reset,
                 items: take items,
-                to_serve: conn.client(reply_route(routes, row_id)),
+                to_serve: conn.client(reply_route(routes, row_worker(rows, row_id))),
             ))),
         ) {
             return false
