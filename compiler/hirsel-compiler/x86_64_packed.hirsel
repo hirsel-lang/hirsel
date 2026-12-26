@@ -180,7 +180,7 @@ fn pack_insns(
     right: u8,
 ) -> Result[(), EncodeFault] {
     if a.v3 {
-        return pack_insns_v3(mut a, at, op, count, dst, left, right)
+        return pack_insns_v3(mut a, at, op, count, dst, left, right, 0)
     }
     if pack_insns_sse2_ext(mut a, op, dst, left, right)? {
         return Ok(())
@@ -1487,5 +1487,212 @@ fn forward_pack_scratch(mut p: machine.Plan, mut ins: List[u64], mut scratch: Ba
     }
     if changed {
         list.clear(mut ins)
+    }
+}
+
+// A checked sum must still fail at the first overflowing addition. Replace
+// the private Inline materialization and its four loads, leaving all three
+// additions, failure edges and sign extensions in their original order.
+type LaneRead {
+    block: u64,
+    first: u64,
+    index: u64,
+    dst: u8,
+}
+
+fn stored_half(ops: List[machine.Op], mut at: u64, r: u8) -> Option[u64] {
+    let a = next_op(ops, mut at)?
+    let machine.Lea(dst: d, slot: off) = ops[a] else {
+        return None
+    }
+    let b = next_op(ops, mut at)?
+    let machine.Store(src: s) = ops[b] else {
+        return None
+    }
+    if d == machine.R10 && s == r {
+        Some(off)
+    } else {
+        None
+    }
+}
+
+fn lane_read(
+    ops: List[machine.Op],
+    block: u64,
+    mut at: u64,
+    base: u8,
+    offset: u32,
+) -> Option[LaneRead] {
+    let first = next_op(ops, mut at)?
+    let d = match ops[first] {
+        machine.LoadAt(
+            dst: dst,
+            at: x,
+            width: 4,
+            signed: true,
+        ) if x.base == base && x.index == machine.NO_REG && x.offset == ir.narrow(offset) => dst,
+        machine.Field(base: b, offset: o) if b == base && o == offset => {
+            let k = next_op(ops, mut at)?
+            let machine.LoadNarrow(dst: dst, width: 4, signed: true) = ops[k] else {
+                return None
+            }
+            dst
+        }
+        _ => return None,
+    }
+    if d >= 16 || d == machine.R10 || offset < 12 && d == base {
+        return None
+    }
+    Some(LaneRead(block: block, first: first, index: at - 1, dst: d))
+}
+
+fn reduction_slot(p: machine.Plan, block: u64, first: u64, end: u64, off: u64) -> bool {
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        for k in 0u64 .. list.len(ops) {
+            if i == block && k >= first && k < end {
+                continue
+            }
+            match ops[k] {
+                machine.Lea(slot: s, ..) => if s == off || s == off - 8 {
+                    return false
+                },
+                _ => if op_reads_slot(ops[k], off) || op_reads_slot(ops[k], off - 8) {
+                    return false
+                },
+            }
+        }
+    }
+    true
+}
+
+fn reduction_reads(
+    p: machine.Plan,
+    ins: List[u64],
+    scratch: BackendScratch,
+    i: u64,
+    j: u64,
+) -> Option[(u8, u64, List[LaneRead])] {
+    let ops = view p.blocks[i].ops
+    let machine.Pack(op: machine.PackLow, dst: lo, left: x, ..) = ops[j] else {
+        return None
+    }
+    let mut at = j + 1
+    let h = next_op(ops, mut at)?
+    let machine.Pack(op: machine.PackHigh, dst: hi, left: y, ..) = ops[h] else {
+        return None
+    }
+    if x != y || x < 18 || lo >= 16 || hi >= 16 || lo == hi {
+        return None
+    }
+    let off = stored_half(ops, mut at, lo)?
+    if off < 8 || stored_half(ops, mut at, hi)? != off - 8 {
+        return None
+    }
+    let k = next_op(ops, mut at)?
+    let machine.Lea(dst: base, slot: slot) = ops[k] else {
+        return None
+    }
+    if slot != off || base == machine.R10 || base >= 16 {
+        return None
+    }
+    let end = at
+    let mut tail = no_live_tail()
+    let live = live_at(p, ins, mut tail, i, at)
+    if live & (reg_bit(lo) | reg_bit(hi)) & ~reg_bit(base) != 0 {
+        return None
+    }
+    let mut reads: List[LaneRead] = []
+    let mut block = i
+    for lane in 0u64 .. 4 {
+        let row = view p.blocks[block].ops
+        let read = lane_read(row, block, mut at, base, ir.narrow(lane * 4))?
+        ir.push(mut reads, read)
+        if lane == 0 {
+            continue
+        }
+        let add = next_op(row, mut at)?
+        let machine.Arith(op: machine.Add, dst: dst, src: src) = row[add] else {
+            return None
+        }
+        let c = checked32(row, add)?
+        if !c.signed || c.to >= list.len(ins) || ins[c.to] & reg_bit(base) != 0 {
+            return None
+        }
+        if lane == 3 {
+            if read.dst != base {
+                return None
+            }
+            break
+        }
+        if dst == base || src == base {
+            return None
+        }
+        at = past(row, c.end)
+        if at < list.len(row) {
+            if let machine.Jump(to: to) = row[at] {
+                if to >= list.len(ins) || to <= block || at + 1 != list.len(row) {
+                    return None
+                }
+                let edge = scratch.links[to].first
+                if edge == int.U64_MAX
+                    || scratch.edges[edge].next != int.U64_MAX
+                    || scratch.edges[edge].pred != block {
+                    return None
+                }
+                block = to
+                at = 0
+            }
+        }
+    }
+    if !reduction_slot(p, i, j, end, off) {
+        return None
+    }
+    Some((x, end, take reads))
+}
+
+fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut ins: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.Pack(op: machine.PackLow, ..) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            let Some((x, end, take reads)) = reduction_reads(p, ins, scratch, i, j) else {
+                continue
+            }
+            for k in j .. end {
+                if !silent(p.blocks[i].ops[k]) {
+                    p.blocks[i].ops[k] = machine.Term
+                }
+            }
+            for n in 0u64 .. 4 {
+                let lane = 3 - n
+                let read = reads[lane]
+                let d = read.dst
+                let half = if lane < 2 {
+                    machine.PackLow
+                } else {
+                    machine.PackHigh
+                }
+                let get = machine.Pack(op: half, count: None, dst: d, left: x, right: x)
+                let extend = if lane % 2 == 0 {
+                    machine.Extend(dst: d, src: d, width: 4, signed: true)
+                } else {
+                    machine.ShiftImm(op: machine.ShiftArith, dst: d, count: 32)
+                }
+                p.blocks[read.block].ops[read.index] = extend
+                if read.first == read.index {
+                    list.insert(mut p.blocks[read.block].ops, read.index, get)
+                } else {
+                    p.blocks[read.block].ops[read.first] = get
+                }
+            }
+            list.clear(mut ins)
+            break
+        }
     }
 }
