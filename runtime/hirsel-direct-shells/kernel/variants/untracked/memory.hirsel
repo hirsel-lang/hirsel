@@ -80,146 +80,6 @@ pub fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc {
     }
 }
 
-// `exits` means the process ends as soon as this root's run returns, so its stack, cached
-// pages, slabs and account go with the process, and only an attached observer can still
-// read its memory report, so an observed run still closes its slabs. Secret blocks were
-// wiped when freed. Only the generator state still needs a wipe.
-@private_kernel
-fn free_context(ctx: u64, exits: bool) noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
-    if cx.shared_sets != 0 {
-        let closed = c.hirsel_core_shared_poll(ctx, 2)
-    }
-    if cx.root == ctx {
-        withdraw_scope(ctx, 0)
-    }
-    retire_readers(ctx)
-    finish_instances(ctx)
-    if cx.root == ctx {
-        finish_foreign(ctx)
-        finish_sync(ctx)
-    }
-    flush_steps(ctx)
-    release_account(cx.step_account)
-    hirsel_core_glue_cut(ctx, 0)
-    if cx.frame_record != 0 {
-        discard(cx.frame_record)
-    }
-    if cx.root == ctx {
-        // An idle worker's deadlock check reads the poller, and the poll thread
-        // wakes units through the pool. Join the workers before freeing the
-        // poller, and free the pool only after the poll thread has ended.
-        let pool = if cx.owns_pool != 0 {
-            cx.pool
-        } else {
-            0
-        }
-        if pool != 0 {
-            stop_workers(pool, rt.load64(pool + rt.offset_of(Pool, count)))
-        }
-        let poller = rt.atomic_load64(poll_location(ctx), Acquire)
-        if poller != 0 {
-            poll_destroy(poller)
-        }
-        if pool != 0 {
-            rt.atomic_store64(ctx + rt.offset_of(DirectContext, pool), 0, Release)
-            free_pool(pool, rt.load64(pool + rt.offset_of(Pool, count)))
-        }
-        drop_adopted_bindings(ctx)
-        drop_providers(ctx)
-        drop_net_scopes(ctx)
-    }
-    if rt.tls_get() == ctx {
-        rt.tls_set(0)
-    }
-    hirsel_core_causes_drop(cx.causes)
-    if (!exits || cx.block_observer != 0) && cx.unit_root == ctx {
-        close_slabs(ctx)
-    }
-    if cx.root == ctx {
-        let p = cx.payer
-        hirsel_core_refund(p, cx.start_charge)
-        if !exits || cx.block_observer != 0 {
-            save_report(ctx)
-        }
-        if cx.test_run != 0 {
-            hirsel_core_refunds_drain(ctx)
-            rt.store64(
-                cx.test_run + rt.offset_of(TestRun, available),
-                rt.borrow(DirectPayer, p).room,
-            )
-        }
-        if exits {
-            rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
-        } else {
-            settle(p, 0, true)
-            drain_mappings(ctx)
-            unmap(ctx, root_size())
-        }
-    } else {
-        rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
-        recycle_slot(
-            rt.borrow(BlockHeader, ctx - bytes[BlockHeader]).base,
-            ctx - bytes[BlockHeader],
-        )
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let r = debit(cx.payer, 288, false)
-    if r.ptr != 0 {
-        cx.start_charge = 288
-    }
-    if r.ptr == 0 {
-        r
-    } else {
-        Allocation(ptr: ctx, requested: 0, available: 0)
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let payer = take_charge(ctx, n)
-    let r = if payer != 0 {
-        Allocation(ptr: payer, requested: 0, available: 0)
-    } else {
-        debit_kind(cx.payer, n, false, 2)
-    }
-    if r.ptr != 0 {
-        cx.payer = funded(ctx, n, r.ptr)
-        cx.limit_depth = cx.limit_depth + 1
-    }
-    if r.ptr == 0 {
-        r
-    } else {
-        Allocation(ptr: ctx, requested: 0, available: 0)
-    }
-}
-
-@private_kernel
-pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let p = cx.payer
-    if (rt.borrow(DirectPayer, p).provider_cells | cx.owned_cells) != 0 {
-        withdraw_scope(ctx, p)
-    }
-    let parent = rt.borrow(DirectPayer, p).parent
-    cx.payer = parent
-    cx.limit_depth = cx.limit_depth - 1
-    if rt.borrow(DirectPayer, p).outstanding == 0 {
-        // Without an open charge no other task knows the slot, so it needs no lock.
-        let room = rt.borrow(DirectPayer, p).room
-        rt.store64(p + rt.offset_of(DirectPayer, unit), 2)
-        recycle_slot(rt.borrow(DirectPayer, p).slab, p - bytes[BlockHeader])
-        hirsel_core_refund(parent, room)
-    } else {
-        settle(p, 0, true)
-    }
-}
-
 // Only the owner writes open balances. A worker checkpoint can read
 // the root charge once a pool exists, so serialize that snapshot.
 @private_kernel
@@ -280,61 +140,6 @@ fn take_charge(ctx: u64, n: u64) -> u64 noalloc {
     }
 }
 
-@private_kernel
-fn settle(first: u64, amount: u64, close: bool) noalloc {
-    let mut p = first
-    let mut n = amount
-    let mut closing = close
-    while p != 0 {
-        let mutex = p + rt.offset_of(DirectPayer, mutex)
-        lock(mutex)
-        let account = rt.borrow_mut(DirectPayer, p)
-        let parent = account.parent
-        if closing {
-            closing = false
-            drain_slot(p)
-            rt.atomic_store64(p + rt.offset_of(DirectPayer, unit), 2, Release)
-            rt.atomic_store64(p + rt.offset_of(DirectPayer, closed), 1, Release)
-            n = account.room
-            account.room = 0
-        } else {
-            let tls = rt.tls_get()
-            if account.closed == 0 && tls != account.owner {
-                let flag = account.refund_flag
-                if tls == 0 {
-                    rt.atomic_store8(flag + 1, 1, Release)
-                }
-                rt.atomic_store8(flag, 1, Release)
-                let prior = rt.atomic_fetch_add64(p + rt.offset_of(DirectPayer, refunds), n, AcqRel)
-            } else {
-                if n > account.outstanding {
-                    stop(102)
-                }
-                account.outstanding = account.outstanding - n
-                if account.closed == 0 {
-                    account.room = account.room + n
-                }
-            }
-        }
-        let closed = account.closed != 0
-        let dead = closed && account.outstanding == 0
-        unlock(mutex)
-        if dead {
-            let slab = account.slab
-            if slab == 0 {
-                release_pages(p, bytes[DirectPayer])
-            } else {
-                recycle_slot(slab, p - bytes[BlockHeader])
-            }
-        }
-        p = if closed && n != 0 && parent != 0 && !owner_credit(parent, n) {
-            parent
-        } else {
-            0
-        }
-    }
-}
-
 // The running owner of an open payer credits it without the slot lock, as the emitter
 // owns available and outstanding. False, with nothing changed, sends the credit to settle.
 @private_kernel
@@ -379,52 +184,6 @@ fn alloc_trace_emit(ks: u64, address: u64, size: u64, class: u64, pc: u64) noall
 }
 
 @private_kernel
-fn begin_observation(ctx: u64, report: bool) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let p = pages(bytes[Observation])
-    cx.charge.observation = p
-    let key = rt.stack_alloc(32, 8)
-    rt.store64(key + 0, 0x4c5f4c4553524948)
-    rt.store64(key + 8, 0x435f4c414349474f)
-    rt.store64(key + 16, 0x414d5f4547524148)
-    rt.store64(key + 24, 0x4b52)
-    let value = c.getenv(key)
-    // The run always owns Net scopes and send counters. Only observers
-    // attach the record to blocks, which can survive their allocating task.
-    let process = process_observation()
-    let points = take_points()
-    if process != 0 {
-        cx.block_observer = process
-        watch_blocks(ctx)
-    } else if report || value != 0 || points != 0 {
-        if points != 0 {
-            begin_points(p, points)
-        }
-        cx.block_observer = p
-        watch_blocks(ctx)
-        let name = rt.stack_alloc(16, 8)
-        rt.store64(name, 0x726174735f6e7572)
-        rt.store8(name + 8, 116)
-        record_phase(ctx, name, 9, 0)
-    }
-    if value != 0 {
-        let obs = rt.borrow_mut(Observation, p)
-        if rt.load8(value) == 109
-            && rt.load8(value + 1) == 97
-            && rt.load8(value + 2) == 105
-            && rt.load8(value + 3) == 110
-            && rt.load8(value + 4) == 0 {
-            obs.mode = 1
-            cx.mark_cancel = 1
-        } else if parse_worker_number(value, p + rt.offset_of(Observation, bound)) {
-            obs.mode = 2
-        } else {
-            obs.mode = 3
-        }
-    }
-}
-
-@private_kernel
 fn region_slack(r: u64, added: u64, used: u64) noalloc {
     let p = rt.load64(r + 104)
     if p != 0 {
@@ -442,3 +201,20 @@ fn region_slack(r: u64, added: u64, used: u64) noalloc {
         unlock(p)
     }
 }
+
+@private_kernel
+fn memory_begin(ctx: u64) noalloc {}
+
+@private_kernel
+fn memory_end(ctx: u64) noalloc {}
+
+@private_kernel
+fn memory_plain_entry(ctx: u64) -> bool noalloc {
+    false
+}
+
+@private_kernel
+fn memory_limit(p: u64, n: u64, tag: u64) noalloc {}
+
+@private_kernel
+fn memory_payer(p: u64) noalloc {}

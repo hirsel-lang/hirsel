@@ -185,3 +185,102 @@ pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
         }
     }
 }
+
+@private_kernel
+pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let payer = take_charge(ctx, n)
+    let r = if payer != 0 {
+        Allocation(ptr: payer, requested: 0, available: 0)
+    } else {
+        debit_kind(cx.payer, n, false, 2)
+    }
+    if r.ptr != 0 {
+        cx.payer = funded(ctx, n, r.ptr)
+        memory_limit(cx.payer, n, 269)
+        cx.limit_depth = cx.limit_depth + 1
+    }
+    if r.ptr == 0 {
+        r
+    } else {
+        Allocation(ptr: ctx, requested: 0, available: 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
+    if (rt.borrow(DirectPayer, p).provider_cells | cx.owned_cells) != 0 {
+        withdraw_scope(ctx, p)
+    }
+    memory_limit(p, rt.borrow(DirectPayer, p).room, 270)
+    let parent = rt.borrow(DirectPayer, p).parent
+    cx.payer = parent
+    cx.limit_depth = cx.limit_depth - 1
+    if rt.borrow(DirectPayer, p).outstanding == 0 {
+        // Without an open charge no other task knows the slot, so it needs no lock.
+        let room = rt.borrow(DirectPayer, p).room
+        rt.store64(p + rt.offset_of(DirectPayer, unit), 2)
+        recycle_slot(rt.borrow(DirectPayer, p).slab, p - bytes[BlockHeader])
+        hirsel_core_refund(parent, room)
+    } else {
+        settle(p, 0, true)
+    }
+}
+
+@private_kernel
+fn settle(first: u64, amount: u64, close: bool) noalloc {
+    let mut p = first
+    let mut n = amount
+    let mut closing = close
+    while p != 0 {
+        let mutex = p + rt.offset_of(DirectPayer, mutex)
+        lock(mutex)
+        let account = rt.borrow_mut(DirectPayer, p)
+        let parent = account.parent
+        if closing {
+            closing = false
+            drain_slot(p)
+            rt.atomic_store64(p + rt.offset_of(DirectPayer, unit), 2, Release)
+            rt.atomic_store64(p + rt.offset_of(DirectPayer, closed), 1, Release)
+            n = account.room
+            account.room = 0
+        } else {
+            let tls = rt.tls_get()
+            if account.closed == 0 && tls != account.owner {
+                let flag = account.refund_flag
+                if tls == 0 {
+                    rt.atomic_store8(flag + 1, 1, Release)
+                }
+                rt.atomic_store8(flag, 1, Release)
+                let prior = rt.atomic_fetch_add64(p + rt.offset_of(DirectPayer, refunds), n, AcqRel)
+            } else {
+                if n > account.outstanding {
+                    stop(102)
+                }
+                account.outstanding = account.outstanding - n
+                if account.closed == 0 {
+                    account.room = account.room + n
+                }
+                memory_payer(p)
+            }
+        }
+        let closed = account.closed != 0
+        let dead = closed && account.outstanding == 0
+        unlock(mutex)
+        if dead {
+            let slab = account.slab
+            if slab == 0 {
+                release_pages(p, bytes[DirectPayer])
+            } else {
+                recycle_slot(slab, p - bytes[BlockHeader])
+            }
+        }
+        p = if closed && n != 0 && parent != 0 && !owner_credit(parent, n) {
+            parent
+        } else {
+            0
+        }
+    }
+}
