@@ -526,20 +526,9 @@ fn open_row(
     entry: PlaceRow,
 ) -> Result[PlaceRow, MoveError] {
     let mut saved: PlaceRow = clone(entry)
-    if list.len(saved.kernel.outbox) > fleet_kernel.move_kernel.outbox_limit(policy) {
-        return Error(MoveSetting("place.move.max_outbox"))
-    }
-    let keep = fleet_kernel.move_kernel.history_limit(policy)
-    let count = list.len(saved.kernel.settled_attempts)
-    if count > keep {
-        saved
-            .kernel
-            .settled_attempts = clone(list.slice(
-            saved.kernel.settled_attempts,
-            count - keep,
-            count,
-        ))
-    }
+    let take admitted = fleet_kernel.move_kernel.admit(policy, saved.kernel)
+        ?=> |name| MoveSetting(clone(name))
+    saved.kernel = take admitted
     Ok(take saved)
 }
 
@@ -1032,27 +1021,34 @@ fn head_seen(
     Ok(())
 }
 
-fn observe(mut c: Control, mut db: store.Db, place: u64) -> Result[bool, MoveError] waits {
-    let Some(take row) = hot_row(c, place) else {
-        return Ok(false)
-    }
-    let Some(take held) = take_turn_client(mut c, place) else {
-        return Ok(false)
-    }
-    let mut client = take held
-    let found = place_head(mut client, row.head_store, HEAD_OP_MS)
+fn read_place_head(
+    mut c: Control,
+    place: u64,
+    expected: Option[store.StoreId],
+) -> Option[(store.StoreId, fleet_kernel.move_kernel.HeadView)] waits {
+    let mut client = take_turn_client(mut c, place)?
+    let found = place_head(mut client, expected, HEAD_OP_MS)
     return_turn_client(mut c, take client)
-    let (id, head) = match found {
+    match found {
         Ok(read) => {
             platform.bucket_succeeded(mut c.failures)
-            read
+            Some(read)
         },
         Error(e) => {
-            if let Some(class) = head_failure_class(row.head_store, e) {
+            if let Some(class) = head_failure_class(expected, e) {
                 platform.bucket_failed(mut c.failures, class, place, None)
             }
-            return Ok(false)
+            None
         },
+    }
+}
+
+fn observe(mut c: Control, mut db: store.Db, place: u64) -> Result[bool, MoveError] waits {
+    let Some(row) = hot_row(c, place) else {
+        return Ok(false)
+    }
+    let Some((id, head)) = read_place_head(mut c, place, row.head_store) else {
+        return Ok(false)
     }
     head_seen(mut c, mut db, place, id, head)?
     Ok(true)
@@ -1163,10 +1159,52 @@ pub fn request_move(
     place: u64,
     target: u64,
 ) -> Result[fleet_kernel.move_kernel.Id16, MoveError] waits {
-    let row = prepare_move(mut c, mut d, mut db, hub, place, target)?
-    let attempt = row.kernel.open_permits[0].attempt
+    let (take row, attempt) = prepare_move(mut c, mut d, mut db, hub, place, target)?
     save(mut c, mut db, place, take row, None)?
     Ok(attempt)
+}
+
+fn stage_move_head(mut c: Control, mut row: PlaceRow) -> Result[(), MoveError] waits {
+    let Some((id, head)) = read_place_head(mut c, row.kernel.place_id, row.head_store) else {
+        return Error(NoHead)
+    }
+    if !fleet_kernel.move_kernel.valid_head_view(head)
+        || head.pair.epoch < row.kernel.known_head.pair.epoch {
+        return Error(NoHead)
+    }
+    let (take kernel, _) = fleet_kernel.move_kernel.step_with(c.policy, row.kernel, HeadRead(head))
+    row.head_store = Some(id)
+    row.kernel = take kernel
+    Ok(())
+}
+
+fn authorize_move(
+    policy: fleet_kernel.move_kernel.Policy,
+    mut row: PlaceRow,
+    authority: fleet_kernel.move_kernel.MoveAuthority,
+    target: u64,
+    incarnation: u64,
+) -> Result[fleet_kernel.move_kernel.Id16, MoveError] {
+    let generation = row.kernel.desired_generation + 1
+    match fleet_kernel.move_kernel.request_permit(
+        policy,
+        mut row.kernel,
+        authority,
+        target,
+        incarnation,
+        generation,
+    ) {
+        Authorized(id) => Ok(id),
+        Denied(MovesFrozen) => Error(DisruptionFrozen),
+        Denied(ControllerCrashed)
+            | Denied(TakeoverPending)
+            | Denied(PermitPending)
+            | Denied(OutboxFull)
+            | Denied(AlreadyIncumbent)
+            | Denied(NoPrimary)
+            | Denied(RecoveryPending)
+            | Denied(SameContender) => Error(Busy),
+    }
 }
 
 fn prepare_move(
@@ -1176,15 +1214,16 @@ fn prepare_move(
     hub: host_links.HostLinks,
     place: u64,
     target: u64,
-) -> Result[PlaceRow, MoveError] waits {
-    permit_admission(mut c, mut db, hub)?
+) -> Result[(PlaceRow, fleet_kernel.move_kernel.Id16), MoveError] waits {
+    let _ = permit_admission(mut c, mut db, hub)?
     if !load_place(mut c, d, db, place)? {
         return Error(UnknownPlace)
     }
-    let Some(before_row) = hot_row(c, place) else {
+    let Some(take loaded) = hot_row(c, place) else {
         return Error(UnknownPlace)
     }
-    check_move_affinity(c, db, place, before_row, target, [place])?
+    let mut row = take loaded
+    check_move_affinity(c, db, place, row, target, [place])?
     let Some(m) = host_links.member(hub, target) else {
         return Error(TargetNotServing)
     }
@@ -1197,35 +1236,20 @@ fn prepare_move(
     let Some(seen) = fresh_witness(c, hub, target) else {
         return Error(TargetUnhealthy)
     }
-    if before_row.kernel.incumbent_node == target {
+    if row.kernel.incumbent_node == target {
         return Error(Busy)
     }
-    let demand = effective_net_allowances(before_row.net_allowances)
-    if !cores_fit(c, target, seen.cores, platform.operator.dedicated(before_row.core_allowances)) {
+    let demand = effective_net_allowances(row.net_allowances)
+    if !cores_fit(c, target, seen.cores, platform.operator.dedicated(row.core_allowances)) {
         return Error(CoreAllowance)
     }
     check_net_eligibility(c, target, seen.net, demand)?
     if option
-        .is_none(move_room(
-        c,
-        seen,
-        demand,
-        platform.operator.dedicated(before_row.core_allowances),
-        1,
-    )) {
+        .is_none(move_room(c, seen, demand, platform.operator.dedicated(row.core_allowances), 1)) {
         return Error(TargetFull)
     }
-    if !observe(mut c, mut db, place)? {
-        return Error(NoHead)
-    }
-    let Some(take row) = hot_row(c, place) else {
-        return Error(UnknownPlace)
-    }
-    if row.head_store == None {
-        return Error(NoHead)
-    }
-    check_move_affinity(c, db, place, clone(row), target, [place])?
-    permit_admission(mut c, mut db, hub)?
+    stage_move_head(mut c, mut row)?
+    let authority = permit_admission(mut c, mut db, hub)?
     let Some(seen2) = fresh_witness(c, hub, target) else {
         return Error(TargetUnhealthy)
     }
@@ -1243,29 +1267,8 @@ fn prepare_move(
     )) {
         return Error(TargetFull)
     }
-    let mut admitted = clone(row.kernel)
-    admitted.frozen = false
-    let (
-        take kernel,
-        _,
-    ) = fleet_kernel.move_kernel.step_with(
-        c.policy,
-        admitted,
-        RequestMove(target, m.incarnation, row.kernel.desired_generation + 1, 0),
-    )
-    if list.len(kernel.open_permits) != 1 || list.len(row.kernel.open_permits) != 0 {
-        return Error(Busy)
-    }
-    Ok(PlaceRow(
-        kernel: take kernel,
-        head_store: row.head_store,
-        scope: clone(row.scope),
-        pool: clone(row.pool),
-        room: clone(row.room),
-        affinity: clone(row.affinity),
-        net_allowances: clone(row.net_allowances),
-        core_allowances: clone(row.core_allowances),
-    ))
+    let attempt = authorize_move(c.policy, mut row, authority, target, m.incarnation)?
+    Ok((take row, attempt))
 }
 
 fn fresh_witness(c: Control, hub: host_links.HostLinks, node: u64) -> Option[Witness] {
@@ -1882,17 +1885,16 @@ pub fn control_pump_at(
                 let Some(m) = host_links.member(hub, target) else {
                     continue
                 }
-                let (
-                    take next,
-                    _,
-                ) = fleet_kernel.move_kernel.step_with(
+                match fleet_kernel.move_kernel.request_permit(
                     c.policy,
-                    row.kernel,
-                    RequestRecovery(target, m.incarnation, primary.generation, 0),
-                )
-                if list.len(next.open_permits) == 2 {
-                    row.kernel = take next
-                    save(mut c, mut db, place, clone(row), None)?
+                    mut row.kernel,
+                    RecoverPrimary,
+                    target,
+                    m.incarnation,
+                    primary.generation,
+                ) {
+                    Authorized(_) => save(mut c, mut db, place, clone(row), None)?,
+                    Denied(_) => (),
                 }
             }
         }

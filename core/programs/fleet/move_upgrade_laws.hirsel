@@ -1,0 +1,460 @@
+type MoveRevision: key = Unchanged | Upgrade | RecomputeRetry
+
+type FlightEvent: key =
+    Seed
+    | Reopen
+    | CancelIntent
+    | Retry
+    | Install(u64)
+    | Acknowledge(u64)
+    | ForeignAck
+    | RefuseMove
+
+type Flight: key {
+    row: PlaceRow,
+    promised_deadline: u64,
+    promised_attempts: List[fleet_kernel.move_kernel.Id16],
+    reopened: bool,
+    installed: Option[(u64, fleet_kernel.move_kernel.HeadView)],
+    settled: bool,
+    observed: bool
+}
+
+fn flight_settings(rule: MoveRevision) -> fleet_kernel.move_kernel.Settings {
+    match rule {
+        Unchanged => fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        Upgrade
+            | RecomputeRetry => fleet_kernel.move_kernel.Settings(
+            max_outbox: Some(2),
+            max_history: Some(1),
+            barrier_window_ms: Some(100),
+        ),
+    }
+}
+
+fn saved_flight(clock: Clock, random: Random, rule: MoveRevision) -> PlaceRow waits {
+    let (take db0, take control, take deliveries) = unit_control_and_deliveries(clock, random)
+    let mut db = take db0
+    let mut c = take control
+    let mut row = unit_row(42, 1, 4, 41, true)
+    let previous = fleet_kernel.move_kernel.Id16(hi: 42, lo: 6)
+    row.kernel.settled_attempts = [fleet_kernel.move_kernel.Id16(hi: 42, lo: 5), previous]
+    row.kernel.next_attempt_seq = 7
+    row.kernel.next_outbox_id = 21
+    let primary = result.unwrap(authorize_move(c.policy, mut row, RespectFreeze, 2, 5))
+    let Authorized(
+        recovery,
+    ) = fleet_kernel.move_kernel.request_permit(
+        c.policy,
+        mut row.kernel,
+        RecoverPrimary,
+        3,
+        8,
+        42,
+    ) else {
+        fail("recovery contender missing")
+    }
+    assert(primary == fleet_kernel.move_kernel.Id16(hi: 42, lo: 7))
+    assert(recovery == fleet_kernel.move_kernel.Id16(hi: 42, lo: 8))
+    result.unwrap(save(mut c, mut db, 42, clone(row), None))
+    let mut candidate = result
+        .unwrap(control_open(db, 0, clone(c.tables), flight_settings(rule), test_coordinates()))
+    result.unwrap(places_open(mut candidate, deliveries, db))
+    let hot = option.unwrap(hot_row(candidate, 42))
+    let mut expected = clone(row)
+    if rule != Unchanged {
+        expected.kernel.settled_attempts = [previous]
+    }
+    assert(hot == expected)
+    assert(load_of(candidate, 2).incoming == 1 && load_of(candidate, 3).incoming == 1)
+    let reader = result.unwrap(store.reader(db))
+    let saved = option
+        .unwrap(result.unwrap(store.get(reader, store.snapshot(db), c.tables.places, 42u64)))
+    assert(saved == row)
+    if rule != Unchanged {
+        let (
+            take blocked,
+            _,
+        ) = fleet_kernel.move_kernel.step(row.kernel, ClaimOutcome(primary, ClaimUndecided))
+        row.kernel = take blocked
+        assert(list.len(row.kernel.outbox) == 3)
+        result.unwrap(save(mut c, mut db, 42, take row, None))
+        assert(
+            places_open(mut candidate, deliveries, db)
+                == Error(MoveSetting("place.move.max_outbox")),
+        )
+        let again = option
+            .unwrap(result.unwrap(store.get(reader, store.snapshot(db), c.tables.places, 42u64)))
+        assert(
+            again.kernel.open_permits == saved.kernel.open_permits
+                && list.len(again.kernel.outbox) == 3,
+        )
+    }
+    result.unwrap(store.close(take db))
+    take saved
+}
+
+fn flight_choices(s: Flight, mut choices: List[FlightEvent]) {
+    if !s.reopened {
+        list.push(mut choices, Reopen)
+        return
+    }
+    list.push(mut choices, CancelIntent)
+    list.push(mut choices, Retry)
+    list.push(mut choices, RefuseMove)
+    list.push(mut choices, ForeignAck)
+    for i in 0u64 .. 2 {
+        if s.installed == None {
+            list.push(mut choices, Install(i))
+        } else {
+            list.push(mut choices, Acknowledge(i))
+        }
+    }
+}
+
+fn flight_step(
+    rule: MoveRevision,
+    policy: fleet_kernel.move_kernel.Policy,
+    permits: List[fleet_kernel.move_kernel.PermitRow],
+    s: Flight,
+    event: FlightEvent,
+) -> Flight {
+    let mut next = clone(s)
+    let command: fleet_kernel.move_kernel.Event = match event {
+        Seed => return take next,
+        Reopen => {
+            let codec: std.codec.Codec[PlaceRow] = std.codec.of()
+            let mut raw: Bytes = list.new()
+            result.unwrap(std.codec.encode(codec, mut raw, s.row))
+            next.row = result.unwrap(open_row(policy, result.unwrap(std.codec.decode(codec, raw))))
+            next.reopened = true
+            return take next
+        },
+        CancelIntent => DesiredEdit(1, 43),
+        Retry => {
+            if rule == RecomputeRetry && !s.settled {
+                let IssueClaim(node, inc, _, auth) = next.row.kernel.outbox[0].cmd else {
+                    fail("missing primary claim")
+                }
+                next.row.kernel.outbox[0]
+                    .cmd = IssueClaim(node, inc, s.row.kernel.desired_generation, auth)
+            }
+            Restart
+        },
+        Install(i) => {
+            let IssueClaim(_, _, _, auth) = s.row.kernel.outbox[i].cmd else {
+                fail("missing claim")
+            }
+            let holder = fleet_kernel.move_kernel.Id16(hi: 19, lo: 70 + i)
+            let head = result
+                .unwrap(fleet_kernel.move_kernel.claim_head(s.row.kernel.known_head, auth, holder))
+            next.installed = Some((i, head))
+            return take next
+        },
+        Acknowledge(i) => {
+            let (winner, head) = option.unwrap(s.installed)
+            let id = permits[i].attempt
+            if winner == i {
+                next.settled = true
+                ClaimOutcome(id, ClaimWon(head))
+            } else {
+                ClaimOutcome(id, ClaimSuperseded(head.pair))
+            }
+        },
+        ForeignAck => ClaimOutcome(fleet_kernel.move_kernel.Id16(hi: 43, lo: 7), ClaimUndecided),
+        RefuseMove => RequestMove(
+            s.row.kernel.incumbent_node,
+            s.row.kernel.incumbent_incarnation,
+            44,
+            0,
+        ),
+    }
+    let (
+        take kernel,
+        actions,
+    ) = fleet_kernel.move_kernel.step_with(policy, next.row.kernel, command)
+    next.row.kernel = take kernel
+    next.observed = match event {
+        Seed | Reopen | Install(_) => fail("expected a kernel event"),
+        CancelIntent => next.row.kernel.desired_generation == 43
+            && next.row.kernel.desired_node == 1,
+        Retry => {
+            let mut expected: List[fleet_kernel.move_kernel.Action] = list.new()
+            for item in s.row.kernel.outbox {
+                list.push(mut expected, EmitOutbox(item))
+            }
+            list.push(mut expected, Observe(ObsCrashRecovered(list.len(s.row.kernel.outbox))))
+            actions == expected && next.row == s.row
+        },
+        RefuseMove => {
+            let reason: fleet_kernel.move_kernel.MoveRefusal = if s.settled {
+                AlreadyIncumbent
+            } else {
+                PermitPending
+            }
+            actions == [Observe(ObsMoveRefused(s.row.kernel.incumbent_node, reason))]
+                && next.row == s.row
+        },
+        ForeignAck => actions
+            == [Observe(ObsOutcomeIgnored(fleet_kernel.move_kernel.Id16(hi: 43, lo: 7)))]
+            && next.row == s.row,
+        Acknowledge(i) => {
+            let (winner, head) = option.unwrap(s.installed)
+            if s.settled {
+                let id = permits[i].attempt
+                actions == [Observe(ObsOutcomeIgnored(id))] && next.row == s.row
+            } else if winner != i {
+                let room = list.len(s.row.kernel.outbox)
+                    < fleet_kernel.move_kernel.outbox_limit(policy)
+                list.len(next.row.kernel.outbox)
+                    == list.len(s.row.kernel.outbox)
+                        + if room {
+                            1u64
+                        } else {
+                            0u64
+                        }
+            } else {
+                let mut expected: List[fleet_kernel.move_kernel.Action] = list.new()
+                for j in 0u64 .. 2 {
+                    let id = permits[j].attempt
+                    if j == winner {
+                        list.push(
+                            mut expected,
+                            Observe(ObsSettledWon(id, head.pair.epoch, head.pair)),
+                        )
+                    } else {
+                        list.push(mut expected, Observe(ObsSettledDead(id, head.pair)))
+                    }
+                }
+                list.push(mut expected, PersistState)
+                actions == expected
+            }
+        },
+    }
+    take next
+}
+
+fn flight_preserved(promised: PlaceRow, s: Flight) -> bool {
+    let k = view s.row.kernel
+    if !s.observed
+        || s.promised_deadline != 6000
+        || s.promised_attempts
+            != [promised.kernel.open_permits[0].attempt, promised.kernel.open_permits[1].attempt]
+        || s.row.head_store != promised.head_store
+        || k.place_id != 42
+        || k.next_attempt_seq != 9 {
+        return false
+    }
+    if !s.settled {
+        return k.known_head == promised.kernel.known_head
+            && k.incumbent_node == 1
+            && k.incumbent_incarnation == 4
+            && k.open_permits == promised.kernel.open_permits
+            && list.len(k.outbox) >= 2
+            && k.outbox[0] == promised.kernel.outbox[0]
+            && k.outbox[1] == promised.kernel.outbox[1]
+    }
+    let (winner, head) = option.unwrap(s.installed)
+    let target = promised.kernel.open_permits[winner]
+    for entry in k.outbox {
+        let ReadHead(42) = entry.cmd else {
+            return false
+        }
+    }
+    k.known_head == head
+        && k.incumbent_node == target.target_node
+        && k.incumbent_incarnation == target.target_incarnation
+        && list.len(k.open_permits) == 0
+        && option.unwrap(head.origin).permit_attempt == target.attempt
+}
+
+fn flight_model(promised: PlaceRow, rule: MoveRevision) -> std.model.Model[Flight, FlightEvent] {
+    let policy = result.unwrap(fleet_kernel.move_kernel.resolve(flight_settings(rule), 4096))
+    let permits = clone(promised.kernel.open_permits)
+    let original = clone(promised)
+    std.model.Model(
+        init: [
+            Flight(
+                row: clone(promised),
+                promised_deadline: 6000,
+                promised_attempts: [
+                    promised.kernel.open_permits[0].attempt,
+                    promised.kernel.open_permits[1].attempt,
+                ],
+                reopened: false,
+                installed: None,
+                settled: false,
+                observed: true,
+            ),
+        ],
+        start: Seed,
+        actions: flight_choices,
+        step: fn(s: Flight, event: FlightEvent) -> Flight {
+            flight_step(rule, policy, permits, s, event)
+        },
+        done: fn(s: Flight) -> bool {
+            s.settled
+        },
+        always: [
+            std.model.Always(
+                label: "IssuedClaimsSurvive",
+                holds: fn(_before: Flight, _event: FlightEvent, after: Flight) -> bool {
+                    flight_preserved(original, after)
+                },
+            ),
+        ],
+        sometimes: [
+            std.model.Sometimes(
+                label: "primary settled",
+                holds: fn(s: Flight) -> bool {
+                    s.settled && s.row.kernel.incumbent_node == 2
+                },
+            ),
+            std.model.Sometimes(
+                label: "recovery settled",
+                holds: fn(s: Flight) -> bool {
+                    s.settled && s.row.kernel.incumbent_node == 3
+                },
+            ),
+        ],
+        sometimes_step: [
+            std.model.SometimesStep(
+                label: "duplicate confirmation after withdrawal",
+                holds: fn(before: Flight, event: FlightEvent, after: Flight) -> bool {
+                    before.settled
+                        && before.row.kernel.desired_generation == 43
+                        && event == Acknowledge(option.unwrap(before.installed).0)
+                        && before == after
+                },
+            ),
+        ],
+        show: fn(event: FlightEvent, mut out: String) {
+            string.push(
+                mut out,
+                match event {
+                    Seed => "saved",
+                    Reopen => "reopen",
+                    CancelIntent => "withdraw",
+                    Retry => "retry",
+                    Install(i) => "install \(i)",
+                    Acknowledge(i) => "ack \(i)",
+                    RefuseMove => "refuse",
+                    ForeignAck => "foreign ack",
+                },
+            )
+        },
+    )
+}
+
+fn flight_bounds() -> std.model.Bounds {
+    std.model.Bounds(depth: 16, states: 128, step_steps: 200000, step_bytes: 1048576)
+}
+
+fn close_flight(promised: PlaceRow, rule: MoveRevision, out: Stdout) waits {
+    let m = flight_model(promised, rule)
+    let b = flight_bounds()
+    match std.model.explore(m, b, Examples) {
+        Closed(stats) => {
+            for (_, n) in stats.witnessed {
+                assert(n > 0)
+            }
+            let _ = stdout.write(
+                out, "movement: \(stats.states) states, \(stats.edges) edges, depth \(stats.depth)\n",
+            )
+        },
+        ToDepth(_, _, _) => fail("incomplete movement graph"),
+        Failed(f) => {
+            let mut reason = string.new()
+            std.model.report(f, mut reason)
+            fail(take reason)
+        },
+    }
+    for i in 0u64 .. 2 {
+        let FollowedTrace(
+            _,
+        ) = std.model.follow(
+            m,
+            b,
+            [
+                Reopen,
+                Install(i),
+                Acknowledge(1 - i),
+                CancelIntent,
+                RefuseMove,
+                Retry,
+                ForeignAck,
+                Acknowledge(i),
+                Acknowledge(i),
+            ],
+        ) else {
+            fail("loser first")
+        }
+        let FollowedTrace(
+            _,
+        ) = std.model.follow(
+            m,
+            b,
+            [
+                Reopen,
+                Install(i),
+                Acknowledge(i),
+                CancelIntent,
+                Acknowledge(1 - i),
+                Retry,
+                Acknowledge(i),
+                RefuseMove,
+            ],
+        ) else {
+            fail("winner first")
+        }
+    }
+}
+
+@test
+fn move_same_revision(clock: Clock, random: Random, out: Stdout) waits {
+    close_flight(saved_flight(clock, random, Unchanged), Unchanged, out)
+}
+
+@test
+fn move_inherited_permits(clock: Clock, random: Random, out: Stdout) waits {
+    close_flight(saved_flight(clock, random, Upgrade), Upgrade, out)
+}
+
+@test
+fn move_retry_mutation_replays(clock: Clock, random: Random, out: Stdout) waits {
+    let promised = saved_flight(clock, random, RecomputeRetry)
+    let bad = flight_model(promised, RecomputeRetry)
+    let b = flight_bounds()
+    let Failed(f) = std.model.explore(bad, b, Examples) else {
+        fail("recomputing generation on retry passed")
+    }
+    assert(std.model.kind(f) == Violated("IssuedClaimsSurvive") && std.model.depth(f) == 3)
+    let FollowFailed(
+        3,
+        FollowViolated("IssuedClaimsSurvive"),
+    ) = std.model.follow(bad, b, [Reopen, CancelIntent, Retry]) else {
+        fail("wrong failing prefix")
+    }
+    let mut token = string.new()
+    std.model.token(f, mut token)
+    let Reproduced(again) = std.model.replay(bad, b, token) else {
+        fail("missing retry counterexample")
+    }
+    let mut replayed = string.new()
+    std.model.token(again, mut replayed)
+    assert(
+        token == replayed
+            && std.model.kind(again) == std.model.kind(f)
+            && std.model.depth(again) == 3,
+    )
+    let NoLongerFails = std.model.replay(flight_model(promised, Upgrade), b, token) else {
+        fail("healthy retry lost inherited claim")
+    }
+    let mut report = string.new()
+    std.model.report(f, mut report)
+    let _ = stdout.write(out, report)
+}

@@ -257,6 +257,63 @@ fn barrier_freeze_codec_keys_and_k13_outcomes() -> Result[(), ()] {
     Ok(())
 }
 
+fn denied_move(
+    state: move_kernel.State,
+    authority: move_kernel.MoveAuthority,
+    node: u64,
+    reason: move_kernel.MoveRefusal,
+) {
+    let mut row = clone(state)
+    assert(
+        move_kernel.request_permit(move_kernel.defaults(), mut row, authority, node, 1, 7)
+            == Denied(reason),
+    )
+    assert(row == state)
+    let event: move_kernel.Event = match authority {
+        RespectFreeze => RequestMove(node, 1, 7, 0),
+        LiveBreakerClear => return,
+        RecoverPrimary => RequestRecovery(node, 1, 7, 0),
+    }
+    let (next, actions) = move_kernel.step(state, event)
+    assert(next == state && actions == [Observe(ObsMoveRefused(node, reason))])
+}
+
+@test
+fn move_authority_and_refusals() {
+    let initial = move_kernel.init_state(42, 1, 1, 1, genesis_head())
+    denied_move(initial, RespectFreeze, 1, AlreadyIncumbent)
+    denied_move(initial, RecoverPrimary, 2, NoPrimary)
+    let (frozen, _) = move_kernel.step(initial, DisruptionFreeze(true))
+    denied_move(frozen, RespectFreeze, 2, MovesFrozen)
+    denied_move(frozen, LiveBreakerClear, 1, AlreadyIncumbent)
+    let (blocked, _) = move_kernel.step(frozen, ControllerTakeover(2, 1, genesis_head()))
+    denied_move(blocked, LiveBreakerClear, 2, TakeoverPending)
+    denied_move(blocked, RespectFreeze, 2, TakeoverPending)
+    let (crashed, _) = move_kernel.step(frozen, Crash)
+    denied_move(crashed, LiveBreakerClear, 2, ControllerCrashed)
+    let mut full = clone(frozen)
+    let limit = move_kernel.outbox_limit(move_kernel.defaults())
+    list.fill(mut full.outbox, limit, move_kernel.OutboxEntry(id: 1, cmd: ReadHead(42)))
+    denied_move(full, LiveBreakerClear, 2, OutboxFull)
+    let mut primary = clone(frozen)
+    let policy = move_kernel.defaults()
+    let id = move_kernel.Id16(hi: 42, lo: 1)
+    assert(
+        move_kernel.request_permit(policy, mut primary, LiveBreakerClear, 2, 1, 7)
+            == Authorized(id),
+    )
+    let (ordinary, _) = move_kernel.step(initial, RequestMove(2, 1, 7, 0))
+    assert(primary == ordinary && !primary.frozen)
+    let (pending, _) = move_kernel.step(primary, DisruptionFreeze(true))
+    denied_move(pending, LiveBreakerClear, 3, PermitPending)
+    denied_move(pending, RecoverPrimary, 2, SameContender)
+    let (competing, _) = move_kernel.step(pending, RequestRecovery(3, 1, 7, 0))
+    assert(competing.frozen && list.len(competing.open_permits) == 2)
+    assert(competing.open_permits[0] == primary.open_permits[0])
+    assert(competing.open_permits[1].expect == primary.open_permits[0].expect)
+    denied_move(competing, RecoverPrimary, 4, RecoveryPending)
+}
+
 fn outbox_ids(outbox: List[move_kernel.OutboxEntry]) -> List[u64] {
     let mut ids: List[u64] = list.new()
     for entry in outbox {
@@ -500,6 +557,14 @@ fn apply_register(
     mut c: RegSut,
     i: register_model.RegInput,
 ) -> std.model.StepResult[register_model.RegOut] {
+    apply_register_with(move_kernel.defaults(), mut c, i)
+}
+
+fn apply_register_with(
+    policy: move_kernel.Policy,
+    mut c: RegSut,
+    i: register_model.RegInput,
+) -> std.model.StepResult[register_model.RegOut] {
     match i {
         Authorize(node) => {
             let event: move_kernel.Event = if list.len(c.kernel.open_permits) == 0 {
@@ -507,12 +572,16 @@ fn apply_register(
             } else {
                 RequestRecovery(node, 1, c.kernel.desired_generation, 1)
             }
-            let (take next, actions) = move_kernel.step(c.kernel, event)
-            c.kernel = take next
+            let (take next, actions) = move_kernel.step_with(policy, c.kernel, event)
             let Some(auth) = find_issued_claim(actions) else {
-                assert(list.contains(actions, Observe(ObsMoveRefused(node))))
+                assert(next == c.kernel && list.len(actions) == 1)
+                let Observe(ObsMoveRefused(refused, _)) = actions[0] else {
+                    fail("refusal had a business effect")
+                }
+                assert(refused == node)
                 return Refused
             }
+            c.kernel = take next
             let expect = option.unwrap(auth.expect)
             list.push(mut c.issued, (auth.attempt.lo, expect.epoch, expect.holder.lo))
             list.push(mut c.flights, (auth, c.holder, node))
@@ -559,7 +628,8 @@ fn apply_register(
                         let (
                             take next,
                             _,
-                        ) = move_kernel.step(
+                        ) = move_kernel.step_with(
+                            policy,
                             c.kernel,
                             LocalRestartObserved(node, c.kernel.incumbent_incarnation, head),
                         )
@@ -585,7 +655,7 @@ fn apply_register(
             ))
         },
         Settle => {
-            let (take next, actions) = move_kernel.step(c.kernel, HeadRead(c.head))
+            let (take next, actions) = move_kernel.step_with(policy, c.kernel, HeadRead(c.head))
             c.kernel = take next
             let mut won = false
             let mut dead = false
@@ -599,7 +669,22 @@ fn apply_register(
                         assert(pair == c.head.pair)
                         dead = true
                     },
-                    _ => {},
+                    Observe(ObsSettledOpen(_, _)) | PersistState => (),
+                    EmitOutbox(_)
+                        | ArmTimer(_, _)
+                        | Observe(ObsMoveAuthorized(_, _, _))
+                        | Observe(ObsRecoveryAuthorized(_, _, _))
+                        | Observe(ObsMoveRefused(_, _))
+                        | Observe(ObsBarrierEntered(_, _))
+                        | Observe(ObsBarrierCleared(_))
+                        | Observe(ObsFreezeChanged(_))
+                        | Observe(ObsDeposed(_, _))
+                        | Observe(ObsOutcomeIgnored(_))
+                        | Observe(ObsBoundExhausted)
+                        | Observe(ObsLocalRestart(_, _))
+                        | Observe(ObsOrderResigned(_, _, _))
+                        | Observe(ObsDesiredUpdated(_, _))
+                        | Observe(ObsCrashRecovered(_)) => fail("unexpected settlement effect"),
                 }
             }
             if !won && !dead {
@@ -706,6 +791,63 @@ fn register_model_kernel_conforms(tasks: Tasks, out: Stdout) -> Result[(), ()] w
         fail("move after continuation")
     }
     Ok(())
+}
+
+fn candidate_policy() -> move_kernel.Policy {
+    result
+        .unwrap(move_kernel.resolve(
+        move_kernel.Settings(
+            max_outbox: Some(2),
+            max_history: Some(0),
+            barrier_window_ms: Some(100),
+        ),
+        4096,
+    ))
+}
+
+@test
+fn register_model_inherits_permit(tasks: Tasks, out: Stdout) waits {
+    let mut m = register_model.register_model(3, 3)
+    m.init = [register_model.reg_step(register_model.initial_state(3, 3), AuthPermit(2))]
+    let mut d = register_driver(tasks)
+    d.reset = fn(mut c: RegSut, s: register_model.RegState) {
+        c = fresh_register(s.max_epoch, s.max_nodes)
+        let Applied(_) = apply_register(mut c, Authorize(2)) else {
+            fail("old controller failed to grant the permit")
+        }
+        let codec: std.codec.Codec[move_kernel.State] = std.codec.of()
+        let mut encoded: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut encoded, c.kernel))
+        let mut reopened = result.unwrap(std.codec.decode(codec, encoded))
+        let take admitted = result.unwrap(move_kernel.admit(candidate_policy(), reopened))
+        assert(admitted == c.kernel)
+        c.kernel = take admitted
+    }
+    d
+        .apply = fn(
+        mut c: RegSut,
+        i: register_model.RegInput,
+    ) -> std.model.StepResult[register_model.RegOut] {
+        apply_register_with(candidate_policy(), mut c, i)
+    }
+    let outcome = std.model.drive_snapshot(
+        m,
+        d,
+        register_snapshot(),
+        register_bounds(),
+        fresh_register(3, 3),
+    )
+    std.model.drive_check(outcome)
+    let Verified(stats) = outcome else {
+        fail("reopened register did not close")
+    }
+    assert(stats.refusals > 0)
+    for (_, count) in stats.witnessed {
+        assert(count > 0)
+    }
+    let _ = stdout.write(
+        out, "inherited: \(stats.states) states, \(stats.transitions) transitions, \(stats.refusals) refusals\n",
+    )
 }
 
 @test
