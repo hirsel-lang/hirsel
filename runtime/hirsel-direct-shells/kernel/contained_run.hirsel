@@ -1,9 +1,28 @@
 // A guest entry is a coroutine of its task. Generated code runs on the
 // contained stack and switches back here to return, trap, settle fuel or
 // call an import. Growth and bulk helpers run in place. They never schedule.
-struct GuestEntry { run: fn(u64, u64) }
+type GuestEntry {
+    run: fn(u64, u64)
+}
 
-const guest_helpers: Inline[u64, 13] = [guest_trap, guest_checkpoint, guest_memory_grow, guest_table_grow, guest_memory_fill, guest_memory_copy, guest_memory_init, guest_data_drop, guest_table_fill, guest_table_copy, guest_table_init, guest_elem_drop, guest_import]
+const guest_helpers: Inline[
+    u64,
+    13,
+] = [
+    guest_trap,
+    guest_checkpoint,
+    guest_memory_grow,
+    guest_table_grow,
+    guest_memory_fill,
+    guest_memory_copy,
+    guest_memory_init,
+    guest_data_drop,
+    guest_table_fill,
+    guest_table_copy,
+    guest_table_init,
+    guest_elem_drop,
+    guest_import,
+]
 
 @private_kernel
 fn park_guest(vm: u64, reason: u64, first: u64, second: u64) noalloc {
@@ -261,14 +280,14 @@ fn arm_fuel(ctx: u64, inst: u64) noalloc {
         let left = hirsel_core_step_remaining(ctx)
         let room = 0xfffffffffffffffd - i.used
         let credit = 16 * i.paid - i.used
-        i.armed = 1
-            + (
-                if left > 0xfffffffffffffff || 16 * left + credit < credit || 16 * left + credit > room {
-                    room
-                } else {
-                    16 * left + credit
-                }
-            )
+        let units = if left > 0xfffffffffffffff
+            || 16 * left + credit < credit
+            || 16 * left + credit > room {
+            room
+        } else {
+            16 * left + credit
+        }
+        i.armed = 1 + units
     }
 }
 
@@ -424,19 +443,27 @@ fn canonical_lane(lane: u64, bits: u64) -> u64 noalloc {
     }
 }
 
-struct ImportWrapper { invoke: fn(u64, u64, u64, u64, u64, u64) -> u8 }
+type ImportWrapper {
+    invoke: fn(u64, u64, u64, u64, u64, u64) -> u8
+}
 
 @private_kernel
 fn call_import(ctx: u64, inst: u64, index: u64, words: u64) -> u8 noalloc {
     let i = rt.borrow_mut(Contained, inst)
-    let rows = rt.load64(i.module + 40)
-    let count = rt.load64(i.module + 48)
+    let module = rt.borrow(GuestModule, i.module)
+    let rows = module.imports
+    let count = module.import_count
     let row = rows + 64 * masked_index(index, count)
     if hirsel_core_work_steps(ctx, 0, 0, 1, i.site) != 0u8 {
         1u8
     } else if index >= count {
         contained_fail(ctx, i.site, rt.global(text_import), 27)
-    } else if rt.load8(row + 49) > 1 || (rt.load64(row + 48) >> 16) != 0 {
+    } else if rows == 0
+        || rt.load64(row + 56) == 0
+        || (rt.load64(row + 40) != 0 && (rt.load64(row + 32) == 0 || words == 0))
+        || (rt.load8(row + 48) != 0 && words == 0)
+        || rt.load8(row + 49) > 1
+        || (rt.load64(row + 48) >> 16) != 0 {
         contained_fail(ctx, i.site, rt.global(text_row), 28)
     } else {
         let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
@@ -489,11 +516,15 @@ fn call_import(ctx: u64, inst: u64, index: u64, words: u64) -> u8 noalloc {
     }
 }
 
-struct GuestBytes { data: u64, length: u64, capacity: u64 }
+type GuestBytes {
+    data: u64,
+    length: u64,
+    capacity: u64
+}
 
 // Zero refuses the access. Its cause or bounds stop belongs to the import.
 @private_kernel
-fn guest_access(ctx: u64, token: u64, at: u64, n: u64, site: u64) -> u64 noalloc {
+fn guest_access(ctx: u64, token: u64, at: u64, n: u64, valid: bool, site: u64) -> u64 noalloc {
     let current = rt.tls_get()
     let owner = if current == 0 || (current & 1) != 0 {
         0
@@ -504,14 +535,19 @@ fn guest_access(ctx: u64, token: u64, at: u64, n: u64, site: u64) -> u64 noalloc
     if owner != 0 {
         let task = rt.borrow_mut(ContainedTask, owner)
         if task.access < 2 {
-            if task.access == 0 || ctx != current || token != task.token {
+            if !valid
+                || task.access == 0
+                || task.active == 0
+                || ctx != current
+                || token != task.token {
                 let failed = contained_fail(current, site, rt.global(text_memory), 30)
                 if task.access != 0 {
                     task.access = 3
                 }
             } else {
                 let vm = guest_context(task.active)
-                if at > rt.load64(vm + 8) || n > rt.load64(vm + 8) - at {
+                let size = rt.borrow(GuestContext, vm).size
+                if at > size || n > size - at {
                     task.access = 2
                 } else if hirsel_core_work_steps(ctx, n, 14, 0, site) != 0u8 {
                     task.access = 3
@@ -528,7 +564,7 @@ fn guest_access(ctx: u64, token: u64, at: u64, n: u64, site: u64) -> u64 noalloc
 
 @private_kernel
 pub fn hirsel_core_guest_size(ctx: u64, token: u64, out: u64, site: u64) -> u8 noalloc {
-    let vm = guest_access(ctx, token, 0, 0, site)
+    let vm = guest_access(ctx, token, 0, 0, out != 0, site)
     if vm == 0 {
         1u8
     } else {
@@ -538,10 +574,16 @@ pub fn hirsel_core_guest_size(ctx: u64, token: u64, out: u64, site: u64) -> u8 n
 }
 
 @private_kernel
-pub fn hirsel_core_guest_read(ctx: u64, token: u64, at: u32, n: u32, out: u64, site: u64) -> u8 noalloc {
+pub fn hirsel_core_guest_read(
+    ctx: u64,
+    token: u64,
+    at: u32,
+    n: u32,
+    out: u64,
+    site: u64,
+) -> u8 noalloc {
     let length = rt.u64(n)
-    let vm = guest_access(ctx, token, rt.u64(at), length, site)
-    let b = rt.borrow_mut(GuestBytes, out)
+    let vm = guest_access(ctx, token, rt.u64(at), length, out != 0, site)
     let mut status = 1u8
     if vm != 0 {
         let r = if length == 0 {
@@ -552,9 +594,13 @@ pub fn hirsel_core_guest_read(ctx: u64, token: u64, at: u32, n: u32, out: u64, s
         }
         if r.ptr == 0 && length != 0 {
             hirsel_core_raise_capacity(ctx, site, r.requested, r.available)
-            rt.store64(rt.borrow(DirectContext, ctx).contained_task + rt.offset_of(ContainedTask, access), 3)
+            rt.store64(
+                rt.borrow(DirectContext, ctx).contained_task + rt.offset_of(ContainedTask, access),
+                3,
+            )
         } else {
             rt.copy(r.ptr, rt.load64(vm) + rt.u64(at), length)
+            let b = rt.borrow_mut(GuestBytes, out)
             b.data = r.ptr
             b.length = length
             b.capacity = length
@@ -565,32 +611,54 @@ pub fn hirsel_core_guest_read(ctx: u64, token: u64, at: u32, n: u32, out: u64, s
 }
 
 @private_kernel
-pub fn hirsel_core_guest_read_into(ctx: u64, token: u64, at: u32, dst: u64, site: u64) -> u8 noalloc {
-    let b = rt.borrow(GuestBytes, dst)
-    let vm = guest_access(ctx, token, rt.u64(at), b.length, site)
+fn transfer_guest(
+    ctx: u64,
+    token: u64,
+    at: u32,
+    buffer: u64,
+    write: bool,
+    site: u64,
+) -> u8 noalloc {
+    let length = if buffer == 0 {
+        0
+    } else {
+        rt.borrow(GuestBytes, buffer).length
+    }
+    let valid = buffer != 0 && (length == 0 || rt.borrow(GuestBytes, buffer).data != 0)
+    let vm = guest_access(ctx, token, rt.u64(at), length, valid, site)
     if vm == 0 {
         1u8
     } else {
-        rt.copy(b.data, rt.load64(vm) + rt.u64(at), b.length)
+        let data = rt.borrow(GuestBytes, buffer).data
+        let address = rt.borrow(GuestContext, vm).memory + rt.u64(at)
+        if write {
+            rt.copy(address, data, length)
+        } else {
+            rt.copy(data, address, length)
+        }
         0u8
     }
+}
+
+@private_kernel
+pub fn hirsel_core_guest_read_into(
+    ctx: u64,
+    token: u64,
+    at: u32,
+    dst: u64,
+    site: u64,
+) -> u8 noalloc {
+    transfer_guest(ctx, token, at, dst, false, site)
 }
 
 @private_kernel
 pub fn hirsel_core_guest_write(ctx: u64, token: u64, at: u32, src: u64, site: u64) -> u8 noalloc {
-    let b = rt.borrow(GuestBytes, src)
-    let vm = guest_access(ctx, token, rt.u64(at), b.length, site)
-    if vm == 0 {
-        1u8
-    } else {
-        rt.copy(rt.load64(vm) + rt.u64(at), b.data, b.length)
-        0u8
-    }
+    transfer_guest(ctx, token, at, src, true, site)
 }
 
 @private_kernel
 pub fn hirsel_core_load_u32(ctx: u64, token: u64, at: u32, out: u64, site: u64) -> u8 noalloc {
-    let vm = guest_access(ctx, token, rt.u64(at), 4, site)
+    let vm = guest_access(ctx, token, rt.u64(at), 4, out != 0, site)
     if vm == 0 {
         1u8
     } else {
@@ -601,7 +669,7 @@ pub fn hirsel_core_load_u32(ctx: u64, token: u64, at: u32, out: u64, site: u64) 
 
 @private_kernel
 pub fn hirsel_core_load_u64(ctx: u64, token: u64, at: u32, out: u64, site: u64) -> u8 noalloc {
-    let vm = guest_access(ctx, token, rt.u64(at), 8, site)
+    let vm = guest_access(ctx, token, rt.u64(at), 8, out != 0, site)
     if vm == 0 {
         1u8
     } else {
@@ -612,7 +680,7 @@ pub fn hirsel_core_load_u64(ctx: u64, token: u64, at: u32, out: u64, site: u64) 
 
 @private_kernel
 pub fn hirsel_core_store_u32(ctx: u64, token: u64, at: u32, value: u32, site: u64) -> u8 noalloc {
-    let vm = guest_access(ctx, token, rt.u64(at), 4, site)
+    let vm = guest_access(ctx, token, rt.u64(at), 4, true, site)
     if vm == 0 {
         1u8
     } else {
@@ -623,7 +691,7 @@ pub fn hirsel_core_store_u32(ctx: u64, token: u64, at: u32, value: u32, site: u6
 
 @private_kernel
 pub fn hirsel_core_store_u64(ctx: u64, token: u64, at: u32, value: u64, site: u64) -> u8 noalloc {
-    let vm = guest_access(ctx, token, rt.u64(at), 8, site)
+    let vm = guest_access(ctx, token, rt.u64(at), 8, true, site)
     if vm == 0 {
         1u8
     } else {

@@ -1,0 +1,161 @@
+type ServerTicket {
+    ready: u64,
+    clock: u64,
+    deadline: u64,
+    ctx: u64
+}
+
+// With no stack word the waiter is a shared member ticket. Replies,
+// withdrawal and port closure all hold the registry lock.
+@private_kernel
+pub fn hirsel_core_call_wake(waiter: u64, word: u64) noalloc {
+    if waiter != 0 {
+        if word == 0 {
+            let ticket = rt.borrow(SharedTicket, waiter)
+            if ticket.prev == 0 {
+                dlist_push(ticket.head, waiter, rt.offset_of(SharedTicket, prev))
+                signal_shared_wait(ticket.unit)
+            }
+        } else {
+            signal_predicate(waiter, word)
+        }
+    }
+}
+
+// The registry lock keeps both the parked server and every caller's row
+// in place. A row is unlinked under it before its caller resumes.
+@private_kernel
+fn wake_server(p: u64) noalloc {
+    let ticket = rt.borrow(Cell, p).parked
+    if ticket != 0 {
+        signal_predicate(rt.borrow(ServerTicket, ticket).ctx, ticket)
+    }
+}
+
+@private_kernel
+fn wake_port(p: u64) noalloc {
+    let cell = rt.borrow(Cell, p)
+    wake_server(p)
+    let mut at = cell.pending
+    while at != 0 {
+        let row = rt.borrow(RequestRow, at)
+        hirsel_core_call_wake(row.waiter, row.wake)
+        at = row.next
+    }
+    at = cell.held
+    while at != 0 {
+        let row = rt.borrow(RequestRow, at)
+        hirsel_core_call_wake(row.waiter, row.wake)
+        at = row.next
+    }
+}
+
+// A descriptor wait keeps the run live, so an empty port has nothing to
+// decide until a request arrives, the port closes or that wait retires.
+@private_kernel
+fn park_server(ctx: u64, p: u64) noalloc {
+    let cell = rt.borrow_mut(Cell, p)
+    let idle = rt.atomic_load64(poll_location(ctx), Acquire) + rt.offset_of(DirectPoll, idle)
+    let waiting = idle + rt.offset_of(PollIdle, waiting)
+    let ticket = rt.stack_alloc(bytes[ServerTicket], 8)
+    rt.zero(ticket, bytes[ServerTicket])
+    let server = rt.borrow_mut(ServerTicket, ticket)
+    server.ctx = ctx
+    let mutex = rt.borrow(DirectContext, ctx).root + rt.offset_of(DirectContext, providers_lock)
+    lock(mutex)
+    cell.parked = ticket
+    let empty = cell.pending == 0 && cell.closed == 0
+    unlock(mutex)
+    let entered = rt.atomic_fetch_add64(waiting, 1, SeqCst)
+    let rounds = rt.atomic_load64(idle + rt.offset_of(PollIdle, rounds), SeqCst)
+    rt.fence(SeqCst)
+    if empty && active_io(ctx) {
+        park_predicate(ctx, ticket, idle, rounds + 1)
+    }
+    let left = rt.atomic_fetch_sub64(waiting, 1, SeqCst)
+    lock(mutex)
+    cell.parked = 0
+    unlock(mutex)
+}
+
+@private_kernel
+pub fn hirsel_core_port_next(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
+    let p = hirsel_core_provider_pin(ctx, hand)
+    let mut r = c.hirsel_core_poll_port(ctx, hand, site)
+    let mut done = false
+    while !done && r.status == 0u8 && r.written == 0 {
+        if test_sim(ctx) == 0 && active_io(ctx) {
+            park_server(ctx, p)
+        } else {
+            done = if test_sim(ctx) == 0 {
+                park_idling(ctx, 2, p)
+            } else {
+                quiet_round(ctx, true)
+            }
+        }
+        let status = hirsel_core_poll_cancel(ctx, site)
+        r = if status == 0u8 {
+            c.hirsel_core_poll_port(ctx, hand, site)
+        } else {
+            outcome(0, 0, status)
+        }
+    }
+    if r.written != 0 {
+        progress(ctx)
+    } else if r.status != 0u8
+        && (
+            if p == 0 {
+                issued(hand)
+            } else {
+                port_withdrawn(p)
+            }
+        ) {
+        r.status = bounds(ctx, site)
+    }
+    hirsel_core_provider_unpin(p)
+    r
+}
+
+@private_kernel
+fn dlist_push(head: u64, node: u64, prev_off: u64) noalloc {
+    let first = rt.load64(head)
+    rt.store64(node, 0)
+    if first == 0 {
+        rt.store64(node + prev_off, node)
+        rt.store64(head, node)
+    } else {
+        let last = rt.load64(first + prev_off)
+        rt.store64(last, node)
+        rt.store64(node + prev_off, last)
+        rt.store64(first + prev_off, node)
+    }
+}
+
+@private_kernel
+fn dlist_unlink(head: u64, node: u64, prev_off: u64) noalloc {
+    let prev = rt.load64(node + prev_off)
+    if prev != 0 {
+        let first = rt.load64(head)
+        let next = rt.load64(node)
+        if node == first {
+            rt.store64(head, next)
+            if next != 0 {
+                rt.store64(next + prev_off, prev)
+            }
+        } else {
+            rt.store64(prev, next)
+            if next != 0 {
+                rt.store64(next + prev_off, prev)
+            } else {
+                rt.store64(first + prev_off, prev)
+            }
+        }
+        rt.store64(node, 0)
+        rt.store64(node + prev_off, 0)
+    }
+}
+
+@private_kernel
+fn unlink_request(head: u64, row: u64) noalloc {
+    dlist_unlink(head, row, rt.offset_of(RequestRow, prev))
+}

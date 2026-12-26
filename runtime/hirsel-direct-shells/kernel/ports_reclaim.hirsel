@@ -1,0 +1,165 @@
+// Take back the rows a sealed port owns: notices and withdrawn calls that no
+// server will read. The registry lock is held.
+@private_kernel
+fn purge_sealed(ctx: u64, p: u64) -> Pair noalloc {
+    let mut retired = 0
+    let mut states = 0
+    let cell = rt.borrow_mut(Cell, p)
+    let mut at = cell.pending
+    while at != 0 {
+        let row = rt.borrow(RequestRow, at)
+        let next = row.next
+        if row.reply == 0 {
+            if row.dst != 0 {
+                if cell.kind == 6 {
+                    let state = rt.borrow(NetPortSlot, row.dst).state
+                    rt.store64(state, states)
+                    states = state
+                }
+                rt.zero(row.dst, bytes[DirHandle])
+                if cell.kind <= 7 {
+                    let table = rt.borrow_mut(SlotTable, p + rt.offset_of(SlottedPort, table))
+                    table.occupied_bytes = table.occupied_bytes - bytes[DirHandle]
+                    let sentinel_off = if cell.kind == 6 {
+                        0
+                    } else {
+                        8
+                    }
+                    while table.extent_bytes >= bytes[DirHandle]
+                        && rt.load64(
+                            table.slots + table.extent_bytes - bytes[DirHandle] + sentinel_off,
+                        )
+                            == 0 {
+                        table.extent_bytes = table.extent_bytes - bytes[DirHandle]
+                    }
+                }
+            }
+            unlink_request(p + rt.offset_of(Cell, pending), at)
+            rt.store64(at, retired)
+            retired = at
+        }
+        at = next
+    }
+    let mut link = p + rt.offset_of(Cell, held)
+    while rt.load64(link) != 0 {
+        at = rt.load64(link)
+        if rt.borrow(RequestRow, at).reply == 0 {
+            hirsel_core_index_unlink(hirsel_core_call_index(ctx), link)
+            rt.store64(at, retired)
+            retired = at
+        } else {
+            link = at
+        }
+    }
+    Pair(first: retired, second: states)
+}
+
+// Return a sealed port's room to its payer once no caller, staged byte or
+// owned handle can reach it. Every path that removes one of these calls here
+// after unlocking. The header and its price stay until the limit ends, since
+// the provider still answers Closed. So do opened Dir ids. A withdrawn port's
+// whole charge belongs to withdraw_scope.
+@private_kernel
+pub fn hirsel_core_port_reclaim(ctx: u64, port: u64) noalloc {
+    let p = hirsel_core_provider_pin(ctx, port)
+    if p != 0 {
+        reclaim_port(ctx, p)
+    }
+    hirsel_core_provider_unpin(p)
+}
+
+@private_kernel
+fn reclaim_port(ctx: u64, p: u64) noalloc {
+    let state = p + rt.offset_of(Cell, closed)
+    if rt.atomic_load64(state, Acquire) == 1 {
+        let cell = rt.borrow_mut(Cell, p)
+        let mutex = rt.borrow(DirectContext, ctx).root + rt.offset_of(DirectContext, providers_lock)
+        let mut slots = 0
+        let mut payer = 0
+        let mut room = 0
+        let mut fresh = 0
+        let mut capacity = 0
+        let mut retired = Pair(first: 0, second: 0)
+        lock(mutex)
+        if rt.atomic_load64(state, Acquire) == 1 {
+            retired = purge_sealed(ctx, p)
+        }
+        let mut retry = true
+        while retry && rt.atomic_load64(state, Acquire) == 1 {
+            retry = false
+            let mut kept = 0
+            let mut i = 0
+            if cell.kind == 5 {
+                let table = rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table))
+                while i < table.extent_bytes {
+                    let h = rt.borrow(DirHandle, table.slots + i)
+                    if h.peer != 0 && h.kind == 7 {
+                        kept = kept + bytes[DirHandle]
+                    }
+                    i = i + bytes[DirHandle]
+                }
+            }
+            let occupied = if cell.kind <= 7 {
+                rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table)).occupied_bytes
+            } else {
+                0
+            }
+            if cell.pending == 0
+                && cell.held == 0
+                && cell.staged_bytes == 0
+                && occupied == kept
+                && cell.limit != kept {
+                if kept != 0 && kept != capacity {
+                    unlock(mutex)
+                    if fresh != 0 {
+                        discard(fresh)
+                    }
+                    fresh = block(ctx, 0, kept, 8, 0)
+                    capacity = kept
+                    lock(mutex)
+                    retry = true
+                } else {
+                    if cell.kind <= 7 {
+                        let table = rt.borrow_mut(SlotTable, p + rt.offset_of(SlottedPort, table))
+                        slots = table.slots
+                        table.slots = 0
+                        if kept != 0 {
+                            table.slots = fresh
+                            fresh = 0
+                            let mut to = table.slots
+                            i = 0
+                            while i < table.extent_bytes {
+                                if rt.borrow(DirHandle, slots + i).peer != 0 {
+                                    rt.copy(to, slots + i, bytes[DirHandle])
+                                    to = to + bytes[DirHandle]
+                                }
+                                i = i + bytes[DirHandle]
+                            }
+                        }
+                        table.extent_bytes = kept
+                    }
+                    room = cell.limit - kept
+                    cell.limit = kept
+                    let header = rt.borrow_mut(BlockHeader, p - bytes[BlockHeader])
+                    payer = header.payer
+                    header.charge = header.charge - room
+                }
+            }
+        }
+        unlock(mutex)
+        if fresh != 0 {
+            discard(fresh)
+        }
+        free_requests(retired.first)
+        let mut pending = retired.second
+        while pending != 0 {
+            let next = rt.load64(pending)
+            hirsel_core_free(pending, rt.borrow(BlockHeader, pending - bytes[BlockHeader]).charge)
+            pending = next
+        }
+        if slots != 0 {
+            discard(slots)
+        }
+        hirsel_core_refund(payer, room)
+    }
+}

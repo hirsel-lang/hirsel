@@ -1,0 +1,299 @@
+// Owners are indexed by run-local ordinals. The linked list is newest
+// first, protected by `root.foreign.lock`. Never hold that lock over a call. A row
+// ends with the contained instance and its generation, zero for native
+// owners. A generation of all ones marks an orphan of a discarded instance.
+type ForeignOwner {
+    next: u64,
+    ordinal: u64,
+    pointer: u64,
+    kind: u64,
+    busy: u64,
+    instance: u64,
+    generation: u64,
+}
+
+type ForeignArg {
+    value: u64,
+    pointer: u64,
+}
+
+type ForeignPath {
+    offset: u64,
+    count: u64,
+}
+
+type ForeignTest {
+    offset: u64,
+    width: u64,
+    expected: u64,
+    dataful: u64,
+    first: u64,
+    last: u64,
+    base: u64,
+}
+
+type ForeignKind {
+    invoke: fn(u64) -> u64,
+    waits: u8,
+    lane: u32,
+}
+
+@private_kernel
+fn owner_link(root: u64, ordinal: u64) -> u64 noalloc {
+    let mut link = root
+        + rt.offset_of(DirectContext, foreign)
+        + rt.offset_of(ForeignRegistry, owners)
+    while rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).ordinal != ordinal {
+        link = rt.load64(link)
+    }
+    link
+}
+
+// A row's busy word is zero when live, one during a call, or the head of
+// the releases waiting for that call.
+@private_kernel
+fn wait_handle(ctx: u64, root: u64, row: u64) noalloc {
+    let wait = rt.stack_alloc(bytes[ForeignWait], 8)
+    rt.zero(wait, bytes[ForeignWait])
+    rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
+    let owner = rt.borrow_mut(ForeignOwner, row)
+    rt.store64(wait + rt.offset_of(ForeignWait, next), owner.busy)
+    owner.busy = wait
+    let mutex = root + rt.offset_of(DirectContext, foreign) + rt.offset_of(ForeignRegistry, lock)
+    unlock(mutex)
+    park_foreign(ctx, wait)
+    lock(mutex)
+}
+
+// Returns an error, or the busy row that a release must wait for.
+@private_kernel
+fn preflight(
+    ctx: u64,
+    root: u64,
+    params: u64,
+    args: u64,
+    count: u64,
+    releasing: bool,
+) -> u64 noalloc {
+    let mut i = 0
+    let mut error = 0
+    while i < count && error == 0 {
+        let param = rt.borrow(ForeignParam, params + i * bytes[ForeignParam])
+        let kind = param.kind
+        let form = rt.u64(param.directory)
+        if form != 0 {
+            if !c.hirsel_core_host_dir_fd(
+                ctx,
+                form,
+                rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value,
+                0,
+            ) {
+                error = 6
+            }
+        } else if kind != 0 {
+            let id = rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value
+            let row = rt.load64(owner_link(root, id))
+            if row == 0 {
+                error = 2
+            } else if rt.borrow(ForeignOwner, row).kind != kind {
+                error = 4
+            } else if rt.borrow(ForeignOwner, row).busy != 0 {
+                error = if releasing {
+                    row
+                } else {
+                    3
+                }
+            } else {
+                let mut j = 0
+                while j < i {
+                    if rt.borrow(ForeignParam, params + j * bytes[ForeignParam]).kind != 0
+                        && rt.borrow(ForeignArg, args + j * bytes[ForeignArg]).value == id {
+                        error = 3
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    error
+}
+
+@private_kernel
+fn mark_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut owed = 0
+    while i < count {
+        if rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).kind != 0 {
+            let row = rt
+                .load64(owner_link(root, rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value))
+            let owner = rt.borrow_mut(ForeignOwner, row)
+            let mut wait = owner.busy
+            owner.busy = busy
+            while wait > 1 {
+                let next = rt.load64(wait + rt.offset_of(ForeignWait, next))
+                let woken = signal_foreign(wait, 1)
+                if woken != 0 {
+                    owed = woken
+                }
+                wait = next
+            }
+            if busy != 0 {
+                let arg = rt.borrow_mut(ForeignArg, args + i * bytes[ForeignArg])
+                arg.pointer = owner.pointer
+            }
+        }
+        i = i + 1
+    }
+    owed
+}
+
+@private_kernel
+fn deliver_owner(root: u64, row: u64, kind: u64, pointer: u64, instance: u64) -> u64 noalloc {
+    let reg = rt.borrow_mut(ForeignRegistry, root + rt.offset_of(DirectContext, foreign))
+    let mut prev = reg.owners
+    while prev != 0
+        && (
+            rt.borrow(ForeignOwner, prev).pointer != pointer
+                || rt.borrow(ForeignOwner, prev).instance != instance
+        ) {
+        prev = rt.load64(prev)
+    }
+    if prev != 0 {
+        0
+    } else {
+        let id = reg.serial + 1
+        if id == 0 {
+            stop(102)
+        }
+        reg.serial = id
+        let owner = rt.borrow_mut(ForeignOwner, row)
+        owner.next = reg.owners
+        owner.ordinal = id
+        owner.pointer = pointer
+        owner.kind = kind
+        owner.busy = 0
+        owner.instance = instance
+        owner.generation = if instance == 0 {
+            0
+        } else {
+            1
+        }
+        reg.owners = row
+        id
+    }
+}
+
+@private_kernel
+fn release_foreign(ctx: u64, id: u64) noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let mutex = root + rt.offset_of(DirectContext, foreign) + rt.offset_of(ForeignRegistry, lock)
+    lock(mutex)
+    let mut link = owner_link(root, id)
+    let contained = rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).generation != 0
+    while !contained && rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).busy != 0 {
+        wait_handle(ctx, root, rt.load64(link))
+        link = owner_link(root, id)
+    }
+    let row = rt.load64(link)
+    if contained {
+        let owner = rt.borrow(ForeignOwner, row)
+        let kind = owner.kind
+        let instance = owner.instance
+        let generation = owner.generation
+        unlock(mutex)
+        release_contained(ctx, id, kind, instance, generation)
+    } else if row == 0 {
+        unlock(mutex)
+    } else {
+        rt.store64(link, rt.load64(row))
+        unlock(mutex)
+        let kind = rt.borrow(ForeignOwner, row).kind
+        let thunk = rt.borrow(ForeignKind, kind)
+        if thunk.waits != 0u8 {
+            let result = rt.stack_alloc(8, 8)
+            let status = wait_foreign(
+                ctx,
+                rt.u64(thunk.lane),
+                thunk.invoke,
+                row + rt.offset_of(ForeignOwner, ordinal),
+                0u8,
+                result,
+                0,
+                true,
+            )
+        } else {
+            let result = hirsel_core_foreign_stack(
+                thunk.invoke,
+                row + rt.offset_of(ForeignOwner, ordinal),
+                0u8,
+            )
+        }
+        discard(row)
+    }
+}
+
+@private_kernel
+fn active_handle(value: u64, test: u64) -> bool noalloc {
+    let check = rt.borrow(ForeignTest, test)
+    let slot = value + check.offset
+    let width = check.width
+    let raw = if width == 1 {
+        rt.load8(slot)
+    } else if width == 2 {
+        rt.load16(slot)
+    } else if width == 4 {
+        rt.load32(slot)
+    } else {
+        rt.load64(slot)
+    }
+    let dataful = check.dataful
+    let mut tag = raw
+    if dataful != 0xffffffffffffffff {
+        let mask = if width == 8 {
+            0xffffffffffffffff
+        } else {
+            (1 << (width * 8)) - 1
+        }
+        let rel = (raw - check.base) & mask
+        let first = check.first
+        tag = if rel <= check.last - first {
+            first + rel
+        } else {
+            dataful
+        }
+    }
+    tag == check.expected
+}
+
+@private_kernel
+pub fn hirsel_core_foreign_cleanup(ctx: u64, value: u64, paths: u64, words: u64) noalloc {
+    let mut before = 0
+    let mut more = true
+    while more {
+        let mut path = paths
+        let mut best = 0
+        while path < paths + words * 8 {
+            let header = rt.borrow(ForeignPath, path)
+            let slot = value + header.offset
+            let end = path + bytes[ForeignPath] + bytes[ForeignTest] * header.count
+            path = path + bytes[ForeignPath]
+            let mut active = true
+            while path < end {
+                active = active && active_handle(value, path)
+                path = path + bytes[ForeignTest]
+            }
+            if active {
+                let id = rt.load64(slot)
+                if id > best && (before == 0 || id < before) {
+                    best = id
+                }
+            }
+        }
+        more = best != 0
+        if more {
+            release_foreign(ctx, best)
+        }
+        before = best
+    }
+}

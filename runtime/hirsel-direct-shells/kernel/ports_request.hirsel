@@ -1,0 +1,326 @@
+// The issuing fiber owns the request and all borrowed data. Detach it
+// from either list before resuming the caller on cancellation or close.
+@private_kernel
+pub fn hirsel_core_serve(
+    ctx: u64,
+    handle: u64,
+    kind: u64,
+    words: u64,
+    payload: u64,
+    reply: u64,
+    clock: u64,
+    deadline: u64,
+    site: u64,
+) -> u8 noalloc {
+    if kind == 5 {
+        serve_dir(ctx, handle, words, payload, reply, site)
+    } else {
+        let p = hirsel_core_provider_pin(ctx, handle)
+        let status = if p == 0 && issued(handle) {
+            serve_withdrawn(ctx, kind, words, site)
+        } else {
+            serve_request(ctx, p, kind, words, payload, reply, clock, deadline, site)
+        }
+        hirsel_core_provider_unpin(p)
+        status
+    }
+}
+
+// A socket call cancelled before issue still answers cancellation, and a Released
+// notice has no server left to take it.
+@private_kernel
+fn serve_withdrawn(ctx: u64, kind: u64, words: u64, site: u64) -> u8 noalloc {
+    let closing = kind == 6 && rt.load64(words) == 8
+    if closing {
+        4u8
+    } else if kind == 6 && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        1u8
+    } else {
+        port_bounds(ctx, kind, site)
+    }
+}
+
+// An Exec call that ends with status 1 answers Aborted, so its withdrawal is a
+// status of its own.
+@private_kernel
+fn port_bounds(ctx: u64, kind: u64, site: u64) -> u8 noalloc {
+    let ended = bounds(ctx, site)
+    if kind == 7 {
+        5u8
+    } else {
+        ended
+    }
+}
+
+@private_kernel
+fn request_cancel(ctx: u64, typed: bool, site: u64) -> u8 noalloc {
+    if typed {
+        hirsel_core_cancel_visible(ctx)
+    } else {
+        hirsel_core_poll_cancel(ctx, site)
+    }
+}
+
+@private_kernel
+fn wait_request(
+    ctx: u64,
+    p: u64,
+    at: u64,
+    clock: u64,
+    live_clock: bool,
+    typed: bool,
+    site: u64,
+) -> u8 noalloc {
+    let cell = rt.borrow(Cell, p)
+    let row = rt.borrow(RequestRow, at)
+    let reply = row.reply
+    let word = row.wake
+    let timer = row.timer
+    let deadline = row.deadline
+    let ticket = rt.stack_alloc(24, 8)
+    if timer != 0 {
+        arm(timer, ticket, deadline, ctx)
+    }
+    let mut status = request_cancel(ctx, typed, site)
+    while rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff
+        && status == 0u8
+        && cell.closed == 0 {
+        if (
+            timer != 0
+                && (clock_withdrawn(timer) || rt.atomic_load64(timer + 24, Acquire) >= deadline)
+        )
+            || (live_clock && clock_read(ctx, clock, 11u8) >= deadline) {
+            status = 3u8
+        } else {
+            // Consume a spurious wake before reading the reply again.
+            rt.atomic_store64(word, 0, SeqCst)
+            rt.fence(SeqCst)
+            if rt.load64(queue(ctx)) == 0 && rt.borrow(DirectContext, ctx).task == 0 {
+                status = 2u8
+            } else if rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff
+                && rt.atomic_load64(p + rt.offset_of(Cell, closed), Acquire) == 0 {
+                if live_clock {
+                    // Host time can still end this call, so the run
+                    // is not quiet while it waits.
+                    park_word(ctx, word, deadline)
+                } else {
+                    park_predicate(
+                        ctx,
+                        word,
+                        timer,
+                        if timer == 0 {
+                            0xffffffffffffffff
+                        } else {
+                            deadline
+                        },
+                    )
+                }
+            }
+        }
+        if status == 0u8 && rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+            status = if timer != 0 && rt.atomic_load64(ticket + 16, Acquire) == 1 {
+                3u8
+            } else {
+                request_cancel(ctx, typed, site)
+            }
+        }
+    }
+    if timer != 0 {
+        retire(timer, ticket)
+    }
+    progress(ctx)
+    status
+}
+
+@private_kernel
+fn finish_request(
+    ctx: u64,
+    p: u64,
+    at: u64,
+    kind: u64,
+    words: u64,
+    op: u64,
+    payload: u64,
+    site: u64,
+    result: u8,
+) -> u8 noalloc {
+    let cell = rt.borrow_mut(Cell, p)
+    let row = rt.borrow(RequestRow, at)
+    let reply = row.reply
+    let dir = kind == 5
+    let net = kind == 6
+    let exec = kind == 7
+    let dir_close = 18
+    let udp_recv = 23
+    let udp_try_recv = 29
+    let handshake = 6
+    let verify = 28
+    let mut status = result
+    let mutex = rt.borrow(DirectContext, ctx).root + rt.offset_of(DirectContext, providers_lock)
+    let mut saved = 0
+    lock(mutex)
+    if row.id != 0 && rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+        unlock(mutex)
+        saved = block(ctx, 0, bytes[RequestRow], 8, 0)
+        rt.zero(saved, bytes[RequestRow])
+        lock(mutex)
+    }
+    if dir && rt.load64(words) == dir_close {
+        rt.store64(reply + 40, row.id)
+    }
+    if net && (op == udp_recv || op == udp_try_recv) {
+        cell.staged_bytes = cell.staged_bytes - 64 * rt.load64(payload + 16)
+    }
+    if row.room != 0 {
+        cell.staged_bytes = cell.staged_bytes - row.written
+        // Secured uses all four trailing reply words for the peer digest.
+        if !dir && !(net && (op == handshake || op == verify)) {
+            rt.store64(reply + 48, row.written)
+        }
+    }
+    if rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+        unlink_request(p + rt.offset_of(Cell, pending), at)
+        if row.id != 0 {
+            let slot = hirsel_core_call_index(ctx)
+            let link = hirsel_core_index_get(slot, row.id, 0)
+            if link != 0 && rt.load64(link) == at {
+                // The server can still inspect the operation after withdrawal. No borrowed pointers survive.
+                rt.copy(saved, at, rt.offset_of(RequestRow, data))
+                rt.store64(link, saved)
+                set_incoming(slot, row.next, saved)
+                saved = 0
+            }
+        }
+        if net && status == 1u8 {
+            // A failed SendSecret must still mark the writer spent.
+            rt.store64(reply + 8, 7)
+            rt.store64(reply, 1)
+            status = 0u8
+        } else if status == 0u8 {
+            status = if cell.closed == 2 {
+                port_bounds(ctx, kind, site)
+            } else if cell.closed != 0 {
+                4u8
+            } else {
+                2u8
+            }
+        }
+    } else if net || exec {
+        // A reply committed under the port lock wins the race.
+        status = 0u8
+    }
+    if rt.borrow(DirectContext, ctx).test_run != 0 {
+        test_port_answer(ctx, p, cell.id, kind, at, status)
+    }
+    unlock(mutex)
+    if saved != 0 {
+        discard(saved)
+    }
+    reclaim_port(ctx, p)
+    status
+}
+
+// The caller has pinned the port `p`.
+@private_kernel
+fn serve_request(
+    ctx: u64,
+    p: u64,
+    kind: u64,
+    words: u64,
+    payload: u64,
+    reply: u64,
+    clock: u64,
+    deadline: u64,
+    site: u64,
+) -> u8 noalloc {
+    let dir = kind == 5
+    let net = kind == 6
+    let exec = kind == 7
+    let released = 8
+    let udp_bind = 22
+    let connect_with = 31
+    let listen_with = 32
+    let live_clock = (net || exec) && clock == 3 && granted(ctx, clock)
+    let timer = if clock == 0 || live_clock {
+        0
+    } else {
+        find_clock(ctx, clock)
+    }
+    let valid = clock == 0 || live_clock || timer != 0
+    let mut status = 2u8
+    if valid && p != 0 && rt.borrow(Cell, p).family == 0x636f7265 {
+        let cell = rt.borrow_mut(Cell, p)
+        let op = rt.load64(words)
+        let closing = net && op == released
+        // A socket call cancelled after issue returns NetError.Aborted.
+        // Released has no reply to wait for.
+        let aborts = net && !closing
+        // Refuse an already cancelled or expired call before the server can
+        // see it. After enqueue a failed SendSecret spends the writer.
+        if cell.kind != kind {
+            status = 2u8
+        } else if aborts && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            status = 1u8
+        } else if cell.closed >= 2 && !closing {
+            status = port_bounds(ctx, kind, site)
+        } else if cell.closed != 0 {
+            status = 4u8
+        } else if closing {
+            // Released has no reply. A peer holding a withdrawn Send may
+            // itself be waiting for this task to finish before taking it.
+            let notice = block(ctx, 0, bytes[RequestRow], 8, 0)
+            rt.zero(notice, bytes[RequestRow])
+            rt.copy(notice + rt.offset_of(RequestRow, words), words, 24)
+            if rt.borrow(DirectContext, ctx).test_run != 0 {
+                test_port_issue(ctx, p, notice, 0, 0)
+            }
+            append_request(ctx, p, notice)
+            progress(ctx)
+            status = 0u8
+        } else if net
+            && (
+                (timer != 0 && rt.atomic_load64(timer + 24, Acquire) >= deadline)
+                    || (live_clock && clock_read(ctx, clock, 11u8) >= deadline)
+            ) {
+            status = 3u8
+        } else {
+            let at = rt.stack_alloc(bytes[RequestRow], 8)
+            rt.zero(at, bytes[RequestRow])
+            let row = rt.borrow_mut(RequestRow, at)
+            let wide = net && (op == udp_bind || op == connect_with || op == listen_with)
+            let size = if wide {
+                88
+            } else {
+                72
+            }
+            rt.copy(at + rt.offset_of(RequestRow, words), words, size)
+            if dir {
+                stage_dir_request(at, op, words, payload)
+            } else if net {
+                stage_net_request(at, op, words, payload)
+            } else if exec {
+                stage_exec_request(at, op, words, payload, reply)
+            } else if payload != 0 {
+                row.data = rt.load64(payload)
+                row.length = rt.load64(payload + 8)
+            }
+            row.reply = reply
+            rt.store64(reply, 0xffffffffffffffff)
+            let word = rt.stack_alloc(24, 8)
+            rt.zero(word, 24)
+            row.waiter = ctx
+            row.wake = word
+            row.timer = timer
+            row.deadline = deadline
+            if rt.borrow(DirectContext, ctx).test_run != 0 {
+                test_port_issue(ctx, p, at, clock, deadline)
+            }
+            append_request(ctx, p, at)
+            progress(ctx)
+            let result = wait_request(ctx, p, at, clock, live_clock, exec || net, site)
+            status = finish_request(ctx, p, at, kind, words, op, payload, site, result)
+        }
+    }
+    hirsel_core_provider_unpin(timer)
+    status
+}

@@ -49,6 +49,7 @@ extern uint8_t hirsel_core_contained_drop_v4(Word, const void *, const Word *, W
 extern Word hirsel_core_contained_own_v4(Word, const void *, const Word *, Word);
 extern uint8_t hirsel_core_guest_size(Word, Word, Word *, Word);
 extern uint8_t hirsel_core_guest_read(Word, Word, uint32_t, uint32_t, Buffer *, Word);
+extern uint8_t hirsel_core_guest_read_into(Word, Word, uint32_t, Buffer *, Word);
 extern uint8_t hirsel_core_guest_write(Word, Word, uint32_t, Buffer *, Word);
 extern uint8_t hirsel_core_load_u32(Word, Word, uint32_t, uint32_t *, Word);
 extern uint8_t hirsel_core_store_u64(Word, Word, uint32_t, uint64_t, Word);
@@ -106,11 +107,16 @@ GUEST Word descend(Vm *vm, Word depth) {
     return n;
 }
 
-enum { RAISE, LOAD, DESCEND, BURN, BURN_TRAP, GROW, BULK, TABLES, OUTSIDE, CALLBACK, COUNT, IMPORT };
+enum { RAISE, LOAD, DESCEND, BURN, BURN_TRAP, GROW, BULK, TABLES, OUTSIDE, CALLBACK, COUNT, IMPORT, BUS };
 GUEST void act(Vm *vm, Word *words) {
     Word a = words[1], b = words[2];
     switch (words[0]) {
     case RAISE: vm->trap(vm, a);
+    case BUS:
+        // A mapping beyond EOF faults with SIGBUS inside the guest reservation.
+        assert(mmap(vm->memory, vm->size, PROT_READ, MAP_PRIVATE | MAP_FIXED, (int)a, 0) == vm->memory);
+        words[0] = *(volatile uint8_t *)vm->memory;
+        break;
     case LOAD: words[0] = ((volatile uint8_t *)vm->memory)[a + b]; break;
     case DESCEND: words[0] = descend(vm, a); break;
     case BURN:
@@ -210,7 +216,8 @@ static const Word astray[][3] = {{65536, (Word)"\5", 1}};
 static const Image image = IMAGE(segments, 2), broken = IMAGE(astray, 1);
 
 static Word state_seen, token_seen, context;
-static unsigned callbacks, faults;
+static unsigned callbacks;
+static volatile sig_atomic_t faults;
 static volatile Word hole = 16;
 static Word fetch(Word ctx) { return *(Word *)*(Word *)ctx; }
 
@@ -245,6 +252,21 @@ static uint8_t memory(Word ctx, Word state, Word token, Word *words, Word *out, 
     uint32_t word;
     Buffer read, source = {(Word)"hello", 5, 5};
     assert(!hirsel_core_guest_size(ctx, token, &size, site) && size == 65536);
+    if (words[0] >= 2) {
+        Buffer null = {0, 1, 1};
+        switch (words[0]) {
+        case 2: assert(hirsel_core_guest_write(ctx, token, 0, &null, site) == 1); break;
+        case 3: assert(hirsel_core_guest_read_into(ctx, token, 0, NULL, site) == 1); break;
+        case 4: assert(hirsel_core_guest_read(ctx, token, 0, 1, NULL, site) == 1); break;
+        case 5: assert(hirsel_core_load_u32(ctx, token, 0, NULL, site) == 1); break;
+        case 6: assert(hirsel_core_guest_size(ctx, token, NULL, site) == 1); break;
+        }
+        assert(hirsel_core_guest_size(ctx, token, &size, site) == 1);
+        return 0;
+    }
+    Buffer empty = {0};
+    assert(!hirsel_core_guest_write(ctx, token, 65536, &empty, site));
+    assert(!hirsel_core_guest_read_into(ctx, token, 65536, &empty, site));
     assert(!hirsel_core_guest_write(ctx, token, 65531, &source, site));
     assert(!hirsel_core_guest_read(ctx, token, 65531, 5, &read, site));
     assert(read.length == 5 && read.capacity == 5 && !memcmp((void *)read.data, "hello", 5) && fetch(ctx) == before - 8);
@@ -354,6 +376,65 @@ static void stop_cases(Word ctx) {
     int sig = sigsetjmp(outside, 1);
     if (!sig) *(volatile int *)hole = 1;
     assert(sig == SIGSEGV && faults == 1);
+}
+
+static void refusal_cases(Word ctx) {
+    const char *invalid = "invalid contained descriptor";
+    Word before = fetch(ctx), key[2] = {23, 42}, out = 0x5a5a;
+    Module bad = owned;
+    bad.artifact = 0;
+    assert(hirsel_core_contained_instantiate_v4(ctx, &bad, key, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_contained_instantiate_v4(ctx, NULL, key, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_contained_instantiate_v4(ctx, &owned, NULL, 9) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_contained_drop_v4(ctx, &owned, NULL, 9) == 1 && said(ctx, invalid, 9));
+    assert(!hirsel_core_contained_own_v4(ctx, &owned, NULL, 9) && said(ctx, invalid, 9));
+    assert(run(ctx, NULL, NULL, &out, COUNT, 0, 0) == 1 && said(ctx, invalid, 9));
+    assert(hirsel_core_contained_call_v4(ctx, &act_once, 0, NULL, NULL, &out, 9) == 1 && said(ctx, invalid, 9));
+    assert(key[0] == 23 && key[1] == 42 && out == 0x5a5a && fetch(ctx) == before);
+
+    bad = per_call;
+    bad.area = (Word)"gone";
+    Call loans = measure;
+    loans.module = (Word)&bad;
+    Word args[4] = {0};
+    assert(hirsel_core_contained_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
+    // Nothing ran in the guest, so an owned instance stays usable.
+    Word live[2];
+    bad = owned;
+    bad.area = (Word)"gone";
+    Call count = act_owned;
+    count.module = (Word)&bad;
+    assert(!hirsel_core_contained_instantiate_v4(ctx, &bad, live, 9));
+    assert(hirsel_core_contained_call_v4(ctx, &loans, 0, live, args, &out, 9) == 1 && said(ctx, invalid, 9) && out == 0x5a5a);
+    assert(!run(ctx, &count, live, &out, COUNT, 0, 0));
+    assert(!hirsel_core_contained_drop_v4(ctx, &bad, live, 9) && fetch(ctx) == before);
+    out = 0x5a5a;
+    bad = per_call;
+    Word row[8] = {0};
+    bad.imports = (Word)row;
+    bad.import_count = 1;
+    Call callback = act_once;
+    callback.module = (Word)&bad;
+    assert(run(ctx, &callback, NULL, &out, IMPORT, 0, 0) == 1 && said(ctx, "invalid contained import row", 9));
+    for (Word i = 2; i <= 6; ++i) {
+        assert(run(ctx, &act_once, NULL, &out, IMPORT, 2, i) == 1 && said(ctx, "invalid contained guest memory", 9));
+        assert(out == 0x5a5a && fetch(ctx) == before);
+    }
+}
+
+static void fault_cleanup(Word ctx) {
+    Word before = fetch(ctx), key[2], out;
+    FILE *empty = tmpfile();
+    assert(empty);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!hirsel_core_contained_instantiate_v4(ctx, &owned, key, 9));
+        assert(run(ctx, &act_owned, key, &out, i ? BUS : LOAD, i ? fileno(empty) : 65536, 0) == 2);
+        assert(out == 1 && !((Word *)ctx)[25] && fetch(ctx) == before);
+        assert(!hirsel_core_contained_drop_v4(ctx, &owned, key, 9) && fetch(ctx) == before);
+        assert(run(ctx, &act_owned, key, &out, COUNT, 0, 0) == 1 && said(ctx, "foreign instance discarded", 9));
+        assert(!run(ctx, &act_once, NULL, &out, COUNT, 0, 0) && out == 61 && fetch(ctx) == before);
+    }
+    assert(!fclose(empty));
 }
 
 static void fuel_cases(Word ctx) {
@@ -507,6 +588,8 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     fuel_cases(ctx);
     assert(callbacks == 6 && state_seen == 0x1234);
     stop_cases(ctx);
+    refusal_cases(ctx);
+    fault_cleanup(ctx);
     memory_cases(ctx);
     loan_cases(ctx);
     handle_cases(ctx);

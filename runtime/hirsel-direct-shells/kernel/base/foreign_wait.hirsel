@@ -1,0 +1,193 @@
+@private_kernel
+fn unlink_foreign(job: u64) noalloc {
+    let j = rt.borrow(ForeignJob, job)
+    let q = rt.borrow_mut(ForeignQueue, j.queue)
+    if j.prev == 0 {
+        q.first = j.next
+    } else {
+        rt.store64(j.prev + rt.offset_of(ForeignJob, next), j.next)
+    }
+    if j.next == 0 {
+        q.last = j.prev
+    } else {
+        rt.store64(j.next + rt.offset_of(ForeignJob, prev), j.prev)
+    }
+    if j.cancel_slot != 0 {
+        rt.store64(j.cancel_slot, 0)
+    }
+}
+
+// A request cannot end an issued call, so it must not make the task
+// runnable. An empty cleanup state hides it until the predicate is set.
+@private_kernel
+fn park_foreign(ctx: u64, wait: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let cleanup = cx.finalizer_state
+    let shield = wait + rt.offset_of(ForeignWait, cleanup)
+    // A drained refund still reaches the payers of the finalizers behind the shield.
+    rt.store64(shield + 40, cleanup)
+    cx.finalizer_state = shield
+    wait_for(ctx, wait, 0, 2)
+    while rt.atomic_load64(wait, Acquire) == 0 {
+        park_word(ctx, wait, 0xffffffffffffffff)
+    }
+    end_wait(ctx)
+    cx.finalizer_state = cleanup
+}
+
+// Returns the worker pool to notify once the caller's lock is free.
+@private_kernel
+fn signal_foreign(wait: u64, ready: u64) -> u64 noalloc {
+    let ctx = rt.load64(wait + rt.offset_of(ForeignWait, ctx))
+    rt.atomic_store64(wait, ready, Release)
+    notify_ready(ctx, 0)
+}
+
+@private_kernel
+fn cancel_task(child: u64) noalloc {
+    let pool = foreign_pool(child)
+    lock(pool)
+    rt.atomic_store8(child + rt.offset_of(DirectContext, cancel_flag), 1, Release)
+    let job = rt.load64(foreign_state(child))
+    let owed = if job == 0 {
+        notify_ready(child, 0)
+    } else {
+        unlink_foreign(job)
+        signal_foreign(rt.load64(job + rt.offset_of(ForeignJob, wait)), 2)
+    }
+    unlock(pool)
+    if owed != 0 {
+        notify_pool(owed)
+    }
+    promote_task(child)
+}
+
+// A root that is alone in its run has nothing to keep running while C blocks,
+// so its call needs no helper. A sibling counts even while it sleeps, because
+// a timer, a socket or a completion can wake it. The worker pool starts with the
+// first unit, which only a task on this thread can spawn. While `pool` is zero,
+// every task of the run is therefore on this thread, and none can start before
+// C returns. Once set, it stays set until the root has ended. The caller holds
+// the pool lock.
+@private_kernel
+fn solitary_root(ctx: u64, pool: u64) -> bool noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let p = rt.borrow(ForeignPool, pool)
+    let config = cx.config
+    cx.root == ctx
+        && rt.atomic_load64(ctx + rt.offset_of(DirectContext, pool), Acquire) == 0
+        && config != 0
+        && rt.borrow(KernelConfig, config).input != 0
+        && cx.test_run == 0
+        && p.initial == 0
+        && p.ended == 0
+        && p.stack == 8388608
+        && p.shared.first == 0
+        && rt.load64(idle_task(ctx)) == 0
+        && rt.load64(queue(ctx)) == 0
+        && rt.atomic_load64(active_timers(ctx), Acquire) == 0
+        && !active_io(ctx)
+        && !shared_pending(ctx)
+}
+
+@private_kernel
+fn wait_foreign(
+    ctx: u64,
+    lane: u64,
+    thunk: fn(u64) -> u64,
+    args: u64,
+    tag: u8,
+    out: u64,
+    site: u64,
+    shield: bool,
+) -> u8 noalloc {
+    let pool = foreign_pool(ctx)
+    let p = rt.borrow_mut(ForeignPool, pool)
+    let queue = foreign_queue(ctx, lane)
+    let q = rt.borrow_mut(ForeignQueue, queue)
+    if q.mode == 2 && p.initial == 0 {
+        rt.store64(out, hirsel_core_foreign_stack(thunk, args, tag))
+        0u8
+    } else {
+        let job = rt.stack_alloc(bytes[ForeignJob], 8)
+        let j = rt.borrow_mut(ForeignJob, job)
+        j.call.invoke = thunk
+        j.call.args = args
+        j.call.tag = rt.u64(tag)
+        let wait = rt.stack_alloc(bytes[ForeignWait], 8)
+        rt.zero(wait, bytes[ForeignWait])
+        rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
+        j.wait = wait
+        j.queue = queue
+        j.cancel_slot = if shield || rt.borrow(DirectContext, ctx).finalizer_state != 0 {
+            0
+        } else {
+            foreign_state(ctx)
+        }
+        j.next = 0
+        lock(pool)
+        if j.cancel_slot != 0 && hirsel_core_cancel_visible(ctx) != 0u8 {
+            unlock(pool)
+            hirsel_core_poll_cancel(ctx, site)
+        } else if lane == 0 && solitary_root(ctx, pool) {
+            unlock(pool)
+            rt.store64(out, hirsel_core_foreign_stack(thunk, args, tag))
+            0u8
+        } else {
+            if lane == 0 && p.started == 0 {
+                let rc = start_helpers(pool)
+                if rc != 0 {
+                    claim_refusal()
+                    let reported = foreign_started(
+                        rt.borrow(DirectContext, rt.borrow(DirectContext, ctx).root).config,
+                        rc,
+                    )
+                    stop(102)
+                }
+            }
+            j.prev = q.last
+            if q.last == 0 {
+                q.first = job
+            } else {
+                rt.store64(q.last + rt.offset_of(ForeignJob, next), job)
+            }
+            q.last = job
+            if j.cancel_slot != 0 {
+                rt.store64(j.cancel_slot, job)
+            }
+            unlock(pool)
+            if q.mode == 2 {
+                notify_parked(q.signal)
+            } else if p.solo != 0 {
+                notify_helper(queue + rt.offset_of(ForeignQueue, ticket))
+            } else {
+                notify_workers(queue + rt.offset_of(ForeignQueue, ticket))
+            }
+            park_foreign(ctx, wait)
+            lock(pool)
+            unlock(pool)
+            if rt.load64(wait) == 2 {
+                hirsel_core_poll_cancel(ctx, site)
+            } else {
+                rt.store64(out, j.call.value)
+                0u8
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_foreign_wait(
+    ctx: u64,
+    thunk: fn(u64) -> u64,
+    args: u64,
+    tag: u8,
+    out: u64,
+    site: u64,
+) -> u8 noalloc {
+    if hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        1u8
+    } else {
+        wait_foreign(ctx, 0, thunk, args, tag, out, site, false)
+    }
+}

@@ -1,0 +1,295 @@
+// The task owns its frame through delivery. The run lock serializes
+// cancellation, dequeue and completion. Shielded releases never publish
+// a cancellation slot.
+type ForeignJob {
+    call: ForeignInvocation,
+    wait: u64,
+    cancel_slot: u64,
+    prev: u64,
+    next: u64,
+    queue: u64
+}
+
+// The first three words are a wait predicate with no clock. The producer
+// signals it under a lock that the waiter takes before leaving its frame.
+type ForeignWait {
+    ready: u64,
+    clock: u64,
+    deadline: u64,
+    ctx: u64,
+    next: u64,
+    cleanup: Inline[u64, 6]
+}
+
+// Mode 0 is the shared pool, 1 a lane with its own thread and 2 the lane
+// of the initial thread, whose dispatcher waits on signal.
+type ForeignQueue {
+    pool: u64,
+    ticket: u64,
+    first: u64,
+    last: u64,
+    mode: u64,
+    thread: u64,
+    signal: u64
+}
+
+// Lanes follow the interface table of the launch configuration. Initial is
+// the lane the initial thread serves now, or zero. Ended is set once the
+// root has finished and only its remaining releases run. Solo is 1 when the
+// process may use a single CPU.
+type ForeignPool {
+    lock: u64,
+    closing: u64,
+    started: u64,
+    lanes: u64,
+    count: u64,
+    pinned: u64,
+    initial: u64,
+    threads: u64,
+    width: u64,
+    stack: u64,
+    wasm_stack: u64,
+    ended: u64,
+    solo: u64,
+    shared: ForeignQueue
+}
+
+type ForeignState {
+    queued: u64
+}
+
+@private_kernel
+fn foreign_state(ctx: u64) -> u64 noalloc {
+    ctx + rt.offset_of(DirectContext, foreign_state)
+}
+
+@private_kernel
+fn foreign_pool(ctx: u64) -> u64 noalloc {
+    root_state(rt.borrow(DirectContext, ctx).root) + rt.offset_of(DirectRootState, foreign_pool)
+}
+
+@private_kernel
+fn foreign_queue(ctx: u64, lane: u64) -> u64 noalloc {
+    let pool = foreign_pool(ctx)
+    let p = rt.borrow(ForeignPool, pool)
+    if lane > p.count {
+        stop(102)
+    }
+    if lane == 0 {
+        pool + rt.offset_of(ForeignPool, shared)
+    } else {
+        p.lanes + (lane - 1) * bytes[ForeignQueue]
+    }
+}
+
+// Runs the oldest call of a queue and says whether there was one.
+@private_kernel
+fn run_foreign(queue: u64) -> bool noalloc {
+    let q = rt.borrow(ForeignQueue, queue)
+    let pool = q.pool
+    lock(pool)
+    let job = q.first
+    if job != 0 {
+        unlink_foreign(job)
+    }
+    unlock(pool)
+    if job != 0 {
+        invoke_foreign(job)
+        lock(pool)
+        let owed = signal_foreign(rt.load64(job + rt.offset_of(ForeignJob, wait)), 1)
+        unlock(pool)
+        if owed != 0 {
+            notify_pool(owed)
+        }
+    }
+    job != 0
+}
+
+@private_kernel
+fn foreign_helper(queue: u64) -> u64 noalloc {
+    let q = rt.borrow(ForeignQueue, queue)
+    let signal = queue + rt.offset_of(ForeignQueue, ticket)
+    let closing = q.pool + rt.offset_of(ForeignPool, closing)
+    let mut live = true
+    while live {
+        let ticket = rt.atomic_load32(signal, Acquire)
+        let last = rt.atomic_load64(closing, Acquire) != 0
+        if !run_foreign(queue) {
+            live = !last
+            if live {
+                park_worker(signal, ticket)
+            }
+        }
+    }
+    0
+}
+
+@private_kernel
+fn default_foreign(root: u64) noalloc {
+    if !direct_layout_ok() {
+        stop(102)
+    }
+    let pool = foreign_pool(root)
+    let p = rt.borrow_mut(ForeignPool, pool)
+    p.width = 4
+    p.stack = 8388608
+    p.wasm_stack = 1048576
+    rt.store64(pool + rt.offset_of(ForeignPool, shared), pool)
+}
+
+// Returns an errno. finish_helpers joins the threads of a partial start.
+@private_kernel
+fn start_helpers(pool: u64) -> u64 noalloc {
+    let p = rt.borrow_mut(ForeignPool, pool)
+    let queue = pool + rt.offset_of(ForeignPool, shared)
+    let mut rc = 0
+    p.threads = c.calloc(p.width, 8)
+    if p.threads == 0 {
+        rc = 12
+    }
+    p.solo = rt.u64(single_cpu())
+    while rc == 0 && p.started < p.width {
+        rc = hirsel_core_thread_start(p.threads + 8 * p.started, p.stack, foreign_helper, queue)
+        if rc == 0 {
+            p.started = p.started + 1
+        }
+    }
+    rc
+}
+
+// Starts a thread for each lane that owns one. Returns an errno.
+@private_kernel
+fn start_lanes(ctx: u64, modes: u64, n: u64) -> u64 noalloc {
+    let pool = foreign_pool(ctx)
+    let p = rt.borrow_mut(ForeignPool, pool)
+    let size = n * bytes[ForeignQueue]
+    let lanes = block(0, 0, size, 8, 0)
+    rt.zero(lanes, size)
+    p.lanes = lanes
+    p.count = n
+    let mut rc = 0
+    let mut i = 0
+    while i < n && rc == 0 {
+        let queue = lanes + i * bytes[ForeignQueue]
+        let mut q = rt.borrow_mut(ForeignQueue, queue)
+        q.pool = pool
+        q.mode = rt.load8(modes + i)
+        if q.mode != 0 {
+            p.pinned = p.pinned + 1
+        }
+        if q.mode == 2 {
+            q.signal = queue + rt.offset_of(ForeignQueue, ticket)
+            p.initial = queue
+        }
+        if q.mode == 1 {
+            let thread = queue + rt.offset_of(ForeignQueue, thread)
+            rc = hirsel_core_thread_start(thread, p.stack, foreign_helper, queue)
+            if rc != 0 {
+                q.thread = 0
+            }
+        }
+        i = i + 1
+    }
+    rc
+}
+
+// Reports the errno of a helper thread that did not start.
+@private_kernel
+fn foreign_started(config: u64, rc: u64) -> bool noalloc {
+    if rc != 0 {
+        let buf = rt.stack_alloc(120, 8)
+        fixed_text(buf, 120)
+        literal(buf, 0x206e676965726f66, 8)
+        literal(buf, 0x3a737265706c6568, 8)
+        literal(buf, 0x206f6e72726520, 7)
+        digits(buf, rc, 10)
+        literal(buf, 10, 1)
+        diagnostic(config, rt.load64(buf), rt.load64(buf + 8))
+    }
+    rc == 0
+}
+
+// A configured pool starts before main, so a host that cannot fund it
+// refuses the run instead of stopping it at the first call.
+@private_kernel
+fn prepare_foreign(ctx: u64, config: u64) -> bool noalloc {
+    let settings = rt.borrow(LaunchSettings, rt.borrow(KernelConfig, config).settings)
+    let pool = foreign_pool(ctx)
+    let p = rt.borrow_mut(ForeignPool, pool)
+    if settings.helper_width != 0 {
+        p.width = settings.helper_width
+    }
+    if settings.helper_stack != 0 {
+        p.stack = settings.helper_stack
+    }
+    if settings.wasm_stack != 0 {
+        p.wasm_stack = settings.wasm_stack
+    }
+    let mut rc = 0
+    if (settings.helper_width | settings.helper_stack) != 0
+        && config_granted(config, 13)
+        && rt.borrow(DirectContext, ctx).test_run == 0 {
+        rc = start_helpers(pool)
+    }
+    foreign_started(config, rc)
+}
+
+@private_kernel
+fn finish_helpers(ctx: u64) noalloc {
+    let pool = foreign_pool(ctx)
+    let p = rt.borrow_mut(ForeignPool, pool)
+    rt.atomic_store64(pool + rt.offset_of(ForeignPool, closing), 1, Release)
+    let shared = pool + rt.offset_of(ForeignPool, shared)
+    if p.started != 0 {
+        notify_workers(shared + rt.offset_of(ForeignQueue, ticket))
+    }
+    let mut i = 0
+    while i < p.started {
+        join_thread(rt.load64(p.threads + 8 * i))
+        i = i + 1
+    }
+    c_void.free(p.threads)
+    p.threads = 0
+    p.started = 0
+    i = 0
+    while i < p.count {
+        let queue = p.lanes + i * bytes[ForeignQueue]
+        let thread = rt.load64(queue + rt.offset_of(ForeignQueue, thread))
+        if thread != 0 {
+            notify_workers(queue + rt.offset_of(ForeignQueue, ticket))
+            join_thread(thread)
+        }
+        i = i + 1
+    }
+    if p.count != 0 {
+        discard(p.lanes)
+        p.count = 0
+    }
+}
+
+// The initial thread runs calls of its lane until the root has finished.
+// Afterwards it runs the remaining releases as their only caller.
+@private_kernel
+fn serve_initial(ctx: u64, signal: u64, done: u64) noalloc {
+    let p = rt.borrow_mut(ForeignPool, foreign_pool(ctx))
+    let queue = p.initial
+    let mut ticket = rt.atomic_load32(signal, Acquire)
+    while rt.atomic_load64(done, Acquire) == 0 {
+        if !run_foreign(queue) {
+            park_dispatcher(rt.borrow(DirectContext, ctx).root, signal, ticket, 0xffffffffffffffff)
+        }
+        ticket = rt.atomic_load32(signal, Acquire)
+    }
+    p.initial = 0
+}
+
+@private_kernel
+fn finish_foreign(ctx: u64) noalloc {
+    let p = rt.borrow_mut(ForeignPool, foreign_pool(ctx))
+    p.ended = 1
+    let owners = ctx + rt.offset_of(DirectContext, foreign) + rt.offset_of(ForeignRegistry, owners)
+    while rt.load64(owners) != 0 {
+        release_foreign(ctx, rt.borrow(ForeignOwner, rt.load64(owners)).ordinal)
+    }
+    finish_helpers(ctx)
+}
