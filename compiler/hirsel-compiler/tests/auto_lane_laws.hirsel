@@ -688,6 +688,157 @@ fn run_lane_map(link: layout.Link, dst: u64, src: u64, room: u64, n: u64) -> (u6
     (status, clone(list.slice(c.mem, 1024, 1184)))
 }
 
+fn float_lane_run(
+    link: layout.Link,
+    width: u64,
+    n: u64,
+    room: u64,
+    distance: u64,
+    scalar: bool,
+) -> (u64, List[u64]) {
+    let words: List[u64] = if width == 8 {
+        [
+            MIN,
+            0,
+            1,
+            MIN + 1,
+            0x7ff0000000000000,
+            0xfff0000000000000,
+            0xfff0000000000017,
+            0x7ff8000000000034,
+            0x3ff8000000000000,
+            0xbfe0000000000000,
+            0x7fefffffffffffff,
+        ]
+    } else {
+        [
+            0x80000000,
+            0,
+            1,
+            0x80000001,
+            0x7f800000,
+            0xff800000,
+            0xff800017,
+            0x7fc00034,
+            0x3fc00000,
+            0xbf000000,
+            0x7f7fffff,
+        ]
+    }
+    let base = STACK_TOP - 8192
+    let data = base + distance
+    let headers: List[u64] = [HEAP + 8, data, room, base, n]
+    let by = if scalar {
+        words[9]
+    } else {
+        HEAP + 24
+    }
+    let mut c = cpu(link.image, headers, [], link.starts[0], [HEAP, by], 1000, 2048)
+    for i in 0u64 .. n {
+        let y = if i < 2 {
+            words[1 - i]
+        } else {
+            words[(i + 3) % list.len(words)]
+        }
+        store_at(mut c, base + width * i, width, y)
+        store_at(mut c, data + width * i, width, words[i % list.len(words)])
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    (status, clone(list.slice(c.mem, 1023, 1130)))
+}
+
+@test
+fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
+    for (
+        ty,
+        width,
+        canon,
+    ) in [("f32", 4u64, machine.PackCanonicalF32), ("f64", 8u64, machine.PackCanonicalF64)] {
+        for (
+            expr,
+            single,
+            double,
+            scalar,
+        ) in [
+            ("x + b[i]", machine.PackAddF32, machine.PackAddF64, false),
+            ("b[i] - x", machine.PackSubF32, machine.PackSubF64, false),
+            ("x * b[i]", machine.PackMulF32, machine.PackMulF64, false),
+            ("x * b", machine.PackMulF32, machine.PackMulF64, true),
+            ("x * x", machine.PackMulF32, machine.PackMulF64, true),
+            ("b / x", machine.PackDivF32, machine.PackDivF64, true),
+            ("if float.lt(x, k) { x } else { k }", machine.PackMinF32, machine.PackMinF64, true),
+            ("if float.lt(k, x) { x } else { k }", machine.PackMaxF32, machine.PackMaxF64, true),
+            ("if float.lt(x, y) { x } else { y }", machine.PackLtF32, machine.PackLtF64, false),
+            ("if float.le(y, x) { x } else { y }", machine.PackLeF32, machine.PackLeF64, false),
+        ] {
+            let (arg, len) = if scalar {
+                (clone(ty), "a")
+            } else {
+                ("List[\(ty)]", "b")
+            }
+            let select = single == machine.PackLtF32 || single == machine.PackLeF32
+            let read = if select {
+                "let y = b[i]\n"
+            } else {
+                ""
+            }
+            let text = "fn f(mut a: List[\(ty)], b: \(arg)) {\nlet k = 1.5\(ty)\nfor i in 0u64 .. list.len(\(len)) {\nlet x = a[i]\n\(read)a[i] = \(expr)\n}\n}\n"
+            let raw = cost_bodies(text)
+            let body = auto_body(raw[0])
+            let op = if width == 8 {
+                double
+            } else {
+                single
+            }
+            let canonical = if select {
+                0u64
+            } else {
+                2u64
+            }
+            if width == 8 && scalar {
+                assert(body.packed.len == 0, graph.print(body))
+            } else if packs(body, op) != 2 || packs(body, canon) != canonical {
+                fail("missing canonical packed \(ty) \(expr)\n\(graph.print(body))")
+            }
+            let slow = lane_image(raw[0])
+            let fast = lane_image(body)
+            for n in 0u64 .. 36 {
+                let want = float_lane_run(slow, width, n, n, 448, scalar)
+                let got = float_lane_run(fast, width, n, n, 448, scalar)
+                if want.0 != 0 || got != want {
+                    fail("\(ty) \(expr) differs at \(n)")
+                }
+            }
+            if !scalar {
+                for (room, gap) in [(35u64, 0u64), (35u64, width), (29u64, 448u64)] {
+                    let want = float_lane_run(slow, width, 35, room, gap, false)
+                    assert((want.0 != 0) == (room < 35))
+                    assert(float_lane_run(fast, width, 35, room, gap, false) == want)
+                }
+            }
+        }
+        let control = cost_bodies(
+            "fn sum(xs: List[\(ty)]) -> \(ty) {\nlet mut x = 0.0\(ty)\nfor y in xs { x = x + y }\nx\n}\n",
+        )
+        assert(auto_body(control[0]).packed.len == 0)
+    }
+}
+
+@test
+fn unmetered_task_bodies_keep_their_identity_and_scalar_tail() {
+    let raw = cost_bodies(AUTO_LANES)
+    let mut b = clone(raw[2])
+    b.task_base = lower.task_base(2)
+    let body = auto_body(b)
+    assert(body.task_base == b.task_base && count_task_ticks(body) == 0)
+    assert(packs(body, machine.PackMulI32) == 2, graph.print(body))
+    let slow = lane_image(b)
+    let fast = lane_image(body)
+    for n in 0u64 .. 36 {
+        assert(lane_map_memory(slow, 4, n, 3) == lane_map_memory(fast, 4, n, 3))
+    }
+}
+
 @test
 fn two_stream_maps_match_scalar_memory_and_faults() {
     let text =

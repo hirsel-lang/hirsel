@@ -3,13 +3,38 @@ type LaneStream: plain + key {
     width: u64
 }
 
-type LaneInput: plain = BroadcastLane(u64) | ReadLanes(u64) | ShiftBy(u64)
+type LaneInput: plain = BroadcastLane(u64) | ReadLanes(u64) | SameLanes | ShiftBy(u64)
+
+type LaneMap: plain =
+    IntegerMap(op: ir.BinaryOp, ty: ir.Int)
+    | FloatMap(op: machine.FloatOp, reverse: bool)
+    | LimitMap(maximum: bool)
+    | ChooseFloat(inclusive: bool, reverse: bool, take_left: bool)
 
 type LaneWork: plain =
     FoldLanes(op: ir.BinaryOp, ty: ir.Int)
     | CountLanes(test: ir.CompareOp, signed: bool, limit: u64)
     | FillLanes(value: u64, second: u64)
-    | MapLanes(op: ir.BinaryOp, ty: ir.Int, input: LaneInput)
+    | MapLanes(math: LaneMap, input: LaneInput)
+
+// The task splitter requires a closing tick. Use its ordinary range checks for a
+// body with no step effects, retaining the task identity on the emitted body.
+fn unmetered_task_lanes(b: ir.Body, s: Sums, mut known: Known) -> Option[ir.Body] {
+    if b.task_base == 0 || !s.reads && !s.stores {
+        return None
+    }
+    for inst in view b.insts {
+        if !still_inst(b, s, inst) || step_access(b, inst) {
+            return None
+        }
+    }
+    let mut plain = ir.dup(b)
+    plain.task_base = 0
+    let mut starts: List[(u64, u64)] = []
+    let mut out = split_loops(plain, mut known, mut starts)?
+    out.task_base = b.task_base
+    Some(take out)
+}
 
 fn lane_def(b: ir.Body, u: Turned, v: u64) -> Option[ir.Inst] {
     if u.def[v] == PR_NONE {
@@ -198,6 +223,100 @@ fn lane_fold(
     Some(FoldLanes(op: op, ty: ty))
 }
 
+fn lane_input(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    g: Front,
+    other: Option[(LaneStream, u64)],
+    rhs: u64,
+) -> Option[LaneInput] {
+    if let Some((source, value)) = other {
+        if rhs != value {
+            return None
+        }
+        return Some(ReadLanes(source.base))
+    }
+    if !steady(b, s, u, g, rhs, LOOP_DEPTH) {
+        return None
+    }
+    Some(BroadcastLane(rhs))
+}
+
+fn numeric_limit(s: Sums, rhs: u64, wide: bool) -> bool {
+    if s.root[rhs] != PR_NONE {
+        return false
+    }
+    let bits = s.offset[rhs]
+    if wide {
+        let magnitude = bits & 0x7fffffffffffffff
+        magnitude > 0 && magnitude <= 0x7ff0000000000000
+    } else {
+        let magnitude = bits & 0x7fffffff
+        magnitude > 0 && magnitude <= 0x7f800000
+    }
+}
+
+fn float_map(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    width: u64,
+    read: u64,
+    store: u64,
+) -> Option[(LaneMap, u64)] {
+    let ir.Call(call: id) = lane_def(b, u, store)? else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    let select = machine.inline_select(b, u.def[store])
+    let k = if select {
+        u.def[pk_arg(b, row, 0)]
+    } else {
+        u.def[store]
+    }
+    if k == PR_NONE {
+        return None
+    }
+    let (op, wide) = machine.inline_float(b, k)?
+    if (wide && width != 8 || !wide && width != 4) || machine.float_operands(op) != 2 {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return None
+    }
+    let args = b.calls[int.widen(call.id)]
+    let l = pk_arg(b, args, 0)
+    let r = pk_arg(b, args, 1)
+    if l != read && r != read {
+        return None
+    }
+    let rhs = if l == read {
+        r
+    } else {
+        l
+    }
+    if select {
+        let yes = pk_arg(b, row, 1)
+        let no = pk_arg(b, row, 2)
+        if op != machine.FLt && op != machine.FLe || !(yes == l && no == r || yes == r && no == l) {
+            return None
+        }
+        // A numeric, nonzero fallback agrees with min/max on unordered inputs and ties.
+        if no == rhs && numeric_limit(s, rhs, wide) {
+            return Some((LimitMap(maximum: r == read), rhs))
+        }
+        return Some((
+            ChooseFloat(inclusive: op == machine.FLe, reverse: r == read, take_left: yes == l),
+            rhs,
+        ))
+    }
+    if op != machine.FAdd && op != machine.FSub && op != machine.FMul && op != machine.FDiv {
+        return None
+    }
+    Some((FloatMap(op: op, reverse: r == read), rhs))
+}
+
 fn lane_work(
     b: ir.Body,
     s: Sums,
@@ -211,7 +330,7 @@ fn lane_work(
     let FixedStep(1) = c.step else {
         return None
     }
-    if b.task_base != 0 || c.lead != 1 || c.wraps || list.len(q.back) != 1 {
+    if c.lead != 1 || c.wraps || list.len(q.back) != 1 {
         return None
     }
     let ir.Branch(condition: v, ..) = b.blocks[q.head].term else {
@@ -231,6 +350,9 @@ fn lane_work(
         }
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
+            if g.bound != PR_NONE && is_tick(b, k) {
+                continue
+            }
             if ir.fail_of(b, inst) != None && settled[k] == None {
                 return None
             }
@@ -282,7 +404,9 @@ fn lane_work(
                     store = ir.value_name(x)
                     stream = Some(target)
                 }
-                ir.Call(..) if machine.inline_select(b, k) => {}
+                ir.Call(
+                    ..,
+                ) if machine.inline_select(b, k) || machine.inline_float(b, k) != None => {}
                 ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(fail: None, ..) => {}
                 _ => return None,
@@ -302,7 +426,19 @@ fn lane_work(
     if read == PR_NONE && steady(b, s, u, g, store, LOOP_DEPTH) {
         return Some((place, FillLanes(value: store, second: second)))
     }
+    if let Some((math, rhs)) = float_map(b, s, u, place.width, read, store) {
+        if place.width == 8 && other == None {
+            return None
+        }
+        let input = if rhs == read && other == None {
+            SameLanes
+        } else {
+            lane_input(b, s, u, g, other, rhs)?
+        }
+        return Some((place, MapLanes(math: math, input: input)))
+    }
     let (op, ty, l, r) = lane_math(b, s, u, store)?
+    let math = IntegerMap(op: op, ty: ty)
     let commutes = op == ir.Add
         || op == ir.Mul
         || op == ir.BitAnd
@@ -322,7 +458,7 @@ fn lane_work(
         if other != None || s.root[rhs] != PR_NONE || s.offset[rhs] >= rw_width(ty) {
             return None
         }
-        return Some((place, MapLanes(op: op, ty: ty, input: ShiftBy(s.offset[rhs]))))
+        return Some((place, MapLanes(math: math, input: ShiftBy(s.offset[rhs]))))
     }
     if op != ir.Add
         && op != ir.Sub
@@ -332,18 +468,8 @@ fn lane_work(
         && !(op == ir.Mul && place.width < 8) {
         return None
     }
-    let input = if let Some((source, value)) = other {
-        if rhs != value {
-            return None
-        }
-        ReadLanes(source.base)
-    } else {
-        if !steady(b, s, u, g, rhs, LOOP_DEPTH) {
-            return None
-        }
-        BroadcastLane(rhs)
-    }
-    Some((place, MapLanes(op: op, ty: ty, input: input)))
+    let input = lane_input(b, s, u, g, other, rhs)?
+    Some((place, MapLanes(math: math, input: input)))
 }
 
 type LanePair: plain {
@@ -421,6 +547,64 @@ fn lane_name(op: ir.BinaryOp, ty: ir.Int) -> String {
             _ => "add_i64",
         },
     }
+}
+
+fn lane_apply(
+    mut w: ir.Body,
+    mut g: Front,
+    math: LaneMap,
+    width: u64,
+    x: LanePair,
+    factor: LanePair,
+) -> LanePair {
+    let suffix = if width == 8 {
+        "_f64"
+    } else {
+        "_f32"
+    }
+    let name = match math {
+        IntegerMap(
+            op: op,
+            ty: ty,
+        ) => return lane_binary(mut w, mut g, lane_name(op, ty), x, factor),
+        FloatMap(op: op, ..) => match op {
+            machine.FAdd => "add",
+            machine.FSub => "sub",
+            machine.FMul => "mul",
+            machine.FDiv => "div",
+            _ => fail("unsupported float lane operation"),
+        },
+        LimitMap(maximum: maximum) => if maximum {
+            "max"
+        } else {
+            "min"
+        },
+        ChooseFloat(inclusive: inclusive, reverse: reverse, take_left: take_left) => {
+            let (left, right) = if reverse {
+                (factor, x)
+            } else {
+                (x, factor)
+            }
+            let test = if inclusive {
+                "le"
+            } else {
+                "lt"
+            }
+            let mask = lane_binary(mut w, mut g, ir.cat2(test, suffix), left, right)
+            let (yes, no) = if take_left {
+                (left, right)
+            } else {
+                (right, left)
+            }
+            let a = lane_binary(mut w, mut g, "and", mask, yes)
+            let d = lane_binary(mut w, mut g, "andnot", mask, no)
+            return lane_binary(mut w, mut g, "or", a, d)
+        }
+    }
+    if let FloatMap(reverse: true, ..) = math {
+        return lane_binary(mut w, mut g, ir.cat2(name, suffix), factor, x)
+    }
+    lane_binary(mut w, mut g, ir.cat2(name, suffix), x, factor)
 }
 
 fn lane_memory(mut w: ir.Body, mut g: Front, base: u64, offset: u32, pair: LanePair, store: bool) {
@@ -600,7 +784,7 @@ fn vector_prefix(
             let word = carry(b, s, u, mut g, mut w, v)
             factor = lane_broadcast(mut w, mut g, word, stream.width)
         }
-        MapLanes(op: op, input: ShiftBy(n), ..) => {
+        MapLanes(math: IntegerMap(op: op, ..), input: ShiftBy(n)) => {
             shift = front_constant(mut w, mut g, n)
             if stream.width == 1 {
                 let mask = if op == ir.Shl {
@@ -612,7 +796,7 @@ fn vector_prefix(
                 factor = lane_broadcast(mut w, mut g, word, 1)
             }
         }
-        MapLanes(input: ReadLanes(_), ..) => {}
+        MapLanes(..) => {}
     }
     if list.len(g.params) == 2 {
         let identity = front_constant(
@@ -667,7 +851,7 @@ fn vector_prefix(
                 let mask = lane_mask(mut w, mut g, test, x, factor, extra, signed)
                 running[i] = lane_binary(mut w, mut g, "sub_i32", running[i], mask)
             }
-            MapLanes(op: op, ty: ty, input: ShiftBy(n)) => {
+            MapLanes(math: IntegerMap(op: op, ty: ty), input: ShiftBy(n)) => {
                 let mut out = lane_op2(
                     mut w,
                     mut g,
@@ -684,12 +868,14 @@ fn vector_prefix(
                 }
                 lane_memory(mut w, mut g, address, off, out, true)
             }
-            MapLanes(op: op, ty: ty, ..) => {
+            MapLanes(math: math, input: input) => {
                 if other != PR_NONE {
                     factor = lane_pair(mut w)
                     lane_memory(mut w, mut g, other, off, factor, false)
+                } else if let SameLanes = input {
+                    factor = x
                 }
-                let out = lane_binary(mut w, mut g, lane_name(op, ty), x, factor)
+                let out = lane_apply(mut w, mut g, math, stream.width, x, factor)
                 lane_memory(mut w, mut g, address, off, out, true)
             }
             FillLanes(..) => {}
@@ -706,7 +892,8 @@ fn vector_prefix(
     let again = fresh_edge(mut w, turn, args)
     let mut left = clone(g.params)
     left[c.at] = value_of(next)
-    let done = if list.is_empty(running) {
+    let metered = g.bound != PR_NONE
+    let done = if list.is_empty(running) && !metered {
         fresh_edge(mut w, g.home, left)
     } else {
         fresh_edge(mut w, turn + 1, ir.empty_list())
@@ -726,6 +913,15 @@ fn vector_prefix(
             running[1],
         )
         left[pos] = value_of(result)
+    }
+    if metered {
+        let tail = fresh_edge(mut w, g.home, left)
+        if !list.is_empty(running) {
+            let flush = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+            close_block(mut w, mut g, ir.Jump(flush))
+        }
+        flush_turns(mut w, next, count, 1, g.origin, tail)
+    } else if !list.is_empty(running) {
         let tail = fresh_edge(mut w, g.home, left)
         close_block(mut w, mut g, ir.Jump(tail))
     }

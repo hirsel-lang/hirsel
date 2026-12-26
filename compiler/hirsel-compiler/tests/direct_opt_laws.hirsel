@@ -4297,6 +4297,215 @@ fn nested_task_turns_hold_steps_through_empty_and_taken_inner_loops() {
     assert(list.contains(guarded, 1) && list.contains(guarded, 2))
 }
 
+@test
+fn task_float_reload_keeps_invariants_across_calls_before_the_loop() {
+    let text =
+        #|graph v1
+        #|values 10
+        #|b0(v0, v1, v2):
+        #|  v3 = const 4609434218613702656
+        #|  v4 = const 1
+        #|  v5 = call f1 (v2) fail b4
+        #|  jump b1(v1, v0)
+        #|b1(v6, v7):
+        #|  branch v6, b2, b3
+        #|b2:
+        #|  v8 = call rt.f64_mul (v7, v3)
+        #|  v9 = sub v6, v4
+        #|  jump b1(v9, v8)
+        #|b3:
+        #|  return v7
+        #|b4:
+        #|  propagate
+        #|
+    for tick in [false, true] {
+        let mut b = if tick {
+            load(swap(text, "b2:\n", "b2:\n  step fail b4\n"))
+        } else {
+            load(text)
+        }
+        b.task_base = lower.task_base(0)
+        let (p, homes, live) = result.unwrap(direct.native_selection(b))
+        assert(direct.survives(b, live, homes))
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        assert(homes.floats[3] == !tick)
+        if !tick {
+            for x in doubles() {
+                let mut want = x
+                for n in 0u64 .. 4 {
+                    assert(x86_run(p, [x, n, 1]) == (want, 0))
+                    want = host_binary64(2, want, float.to_bits64(1.5))
+                }
+            }
+        }
+    }
+}
+
+fn task_loop_image(b: ir.Body) -> layout.Link {
+    let (plan, _, _) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, plan) == Ok(()))
+    let arm = arm_plan_of(b)
+    assert(direct_check.arm_plan(b, arm) == Ok(()))
+    let code = result.unwrap(direct_aarch64.encode(arm, 0, 0))
+    let mut ids: List[u32] = []
+    for r in code.refs {
+        if let member.Runtime(id) = r.target && !list.contains(ids, id) {
+            list.push(mut ids, id)
+        }
+    }
+    let mut members: List[member.Member] = [take code]
+    for id in ids {
+        list.push(mut members, arm_code([0u32], member.Runtime(id)))
+    }
+    clean(take members)
+}
+
+fn task_loop_result(
+    link: layout.Link,
+    fold: bool,
+    room: u64,
+    left: u64,
+    refills: u64,
+) -> (u64, u64, u64, List[u64], List[u64]) {
+    let data = STACK_TOP - 8192
+    let context = data - 128
+    let input = if fold {
+        HEAP + 8
+    } else {
+        HEAP
+    }
+    let mut c = cpu(
+        link.image,
+        [HEAP + 8, data, room, data + 512, 39],
+        [],
+        link.starts[0],
+        [input, 39, HEAP + 24],
+        context,
+        2048,
+    )
+    store_at(mut c, context + 16, 8, left)
+    store_at(mut c, context + 24, 8, 0)
+    for i in 0u64 .. 40 {
+        store_at(mut c, data + i * 8, 8, 0x3ff0000000000000 + i)
+        store_at(mut c, data + 512 + i * 8, 8, 0x3ff8000000000000 + i)
+    }
+    let mut sites: List[u64] = []
+    let mut status = 0u64
+    let mut value = 0u64
+    loop {
+        match execute_cpu(mut c) {
+            Returned(take x) => {
+                status = x[1]
+                if fold && status == 0 {
+                    value = x[0]
+                }
+                break
+            }
+            Trapped(pc: pc) => {
+                let mut target: Option[member.Symbol] = None
+                for i in 1u64 .. list.len(link.starts) {
+                    if pc == link.starts[i] {
+                        target = Some(link.members[i].header.origin)
+                    }
+                }
+                let Some(member.Runtime(id)) = target else {
+                    fail("unexpected task trap")
+                }
+                if id < direct.TASK_FIRST
+                    || direct.task_names()[int.widen(id - direct.TASK_FIRST)] != "task_tick" {
+                    status = int.widen(id)
+                    break
+                }
+                assert(load_at(c, context + 16, 8) == 1)
+                list.push(mut sites, c.x[0])
+                if list.len(sites) > refills {
+                    status = RN_STEPS
+                    break
+                }
+                store_at(mut c, context + 16, 8, 19)
+                c.x[1] = 0
+                c.pc = c.x[30]
+            }
+        }
+    }
+    (status, value, load_at(c, context + 16, 8), take sites, clone(list.slice(c.mem, 1024, 1064)))
+}
+
+@test
+fn task_loop_prefixes_and_unroll_preserve_steps_faults_and_stores() {
+    let text =
+        #|fn scale(mut a: List[f64], n: u64) {
+        #|    for i in 0u64 .. n { a[i] = a[i] * 1.5 }
+        #|}
+        #|fn sum(a: List[u64], n: u64) -> u64 {
+        #|    let mut total = 17u64
+        #|    for i in 0u64 .. n { total = int.wrapping_add(total, a[i]) }
+        #|    total
+        #|}
+        #|fn stamp(mut a: List[u64], n: u64) {
+        #|    for i in 0u64 .. 4 { a[i] = n + i }
+        #|}
+        #|fn combine(mut a: List[f64], n: u64, b: List[f64]) {
+        #|    for i in 0u64 .. n { a[i] = a[i] * b[i] }
+        #|}
+        #|fn scale32(mut a: List[f32], n: u64) {
+        #|    for i in 0u64 .. n { a[i] = a[i] * 1.5f32 }
+        #|}
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let _ = tasks
+        #|    0
+        #|}
+    let raw = cost_bodies(text)
+    let scale32 = auto_body(raw[4])
+    assert(scale32.task_base != 0 && packs(scale32, machine.PackMulF32) == 2, graph.print(scale32))
+    assert(packs(scale32, machine.PackCanonicalF32) == 2)
+    for i in 0u64 .. 4 {
+        let b = view raw[i]
+        assert(b.task_base != 0 && count_task_ticks(b) > 0)
+        let body = auto_body(b)
+        if i == 0 {
+            assert(body.packed.len == 0, graph.print(body))
+        } else if i == 3 {
+            assert(packs(body, machine.PackMulF64) == 2, graph.print(body))
+            assert(packs(body, machine.PackCanonicalF64) == 2)
+        } else if i == 1 {
+            assert(packs(body, machine.PackAddI64) > 0, graph.print(body))
+        } else {
+            assert(has_cycle(b) && !has_cycle(body), graph.print(body))
+        }
+        let scalar = task_loop_image(b)
+        let fast = task_loop_image(body)
+        let all = task_loop_result(fast, i == 1, 39, 41, 0)
+        assert(
+            all.0 == 0
+                && all.2
+                    == (
+                        if i == 2 {
+                            36
+                        } else {
+                            1
+                        }
+                    ),
+        )
+        assert(task_loop_result(fast, i == 1, 39, 1, 0).0 == RN_STEPS)
+        let short = task_loop_result(fast, i == 1, 2, 41, 0)
+        assert(short.0 != 0 && short.0 != RN_STEPS && short.2 == 38)
+        for room in [2u64, 18u64, 38u64, 39u64] {
+            for left in [1u64, 3u64, 4u64, 16u64, 17u64, 19u64, 33u64, 39u64, 40u64] {
+                for refills in [0u64, 2u64] {
+                    let want = task_loop_result(scalar, i == 1, room, left, refills)
+                    let got = task_loop_result(fast, i == 1, room, left, refills)
+                    if got != want {
+                        fail(
+                            "loop \(i) room \(room) left \(left) refills \(refills) status \(got.0)/\(want.0) counter \(got.2)/\(want.2)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn nested_turn_run(
     bodies: List[ir.Body],
     groups: List[u64],
