@@ -812,3 +812,244 @@ fn typed_native_nested_record_fields_after_string_arguments() {
         assert(ran.result == Some([42u64]) && ran.leaked == 0)
     }
 }
+
+@test
+fn typed_native_wide_rows_keep_their_owners_on_both_result_edges() {
+    let source =
+        #|type Row { data: Inline[u64,72], names: List[String] }
+        #|type Refusal { messages: List[String] }
+        #|fn prepare(n:u64) -> Result[Row,Refusal] {
+        #|    let names: List[String] = ["entry \(n)", "other \(n)"]
+        #|    if n == 0 {return Error(Refusal(messages: take names))}
+        #|    Ok(Row(data:[n;72],names:take names))
+        #|}
+        #|fn deliver(n:u64) -> Result[Row,Refusal] {
+        #|    let keep: List[u64] = [n, n+1]
+        #|    let mut row = prepare(n)?
+        #|    row.data[71] += keep[1]
+        #|    Ok(take row)
+        #|}
+        #|fn measure(n:u64) -> Result[u64,String] {
+        #|    let row = deliver(n) ?=> |r| clone(r.messages[0])
+        #|    let mut total = row.data[71]
+        #|    for name in row.names {total += string.byte_len(name)}
+        #|    Ok(total)
+        #|}
+        #|fn read(n:u64) -> u64 {
+        #|    match measure(n) {Ok(x) => x, Error(take text) => string.byte_len(text)}
+        #|}
+        #|fn main() -> u64 { read(0) + read(3) }
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["prepare", "deliver", "measure", "read"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([28u64]))
+}
+
+@test
+fn typed_native_branch_moves_keep_sibling_and_refusal_cleanup_distinct() {
+    let source =
+        #|type Parcel { names: List[String], n: u64 }
+        #|fn choose(n:u64) -> Parcel {
+        #|    let first = Parcel(names:["one \(n)"],n:n)
+        #|    if n == 0 {first} else {
+        #|        let mut names = clone(first.names)
+        #|        list.push(mut names, "two \(n)")
+        #|        Parcel(names:take names,n:n+1)
+        #|    }
+        #|}
+        #|fn read(take p:Parcel) -> u64 { list.len(p.names) + p.n }
+        #|fn main() -> u64 {
+        #|    match isolate(fn() -> u64 { read(choose(0)) + read(choose(1)) }) {
+        #|        Ok(Ok(n)) => n,
+        #|        Ok(Error(take causes)) => {drop(take causes); 1},
+        #|        Error(_) => 2,
+        #|    }
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["choose", "read"] {
+        assert_typed_function(m, c, name)
+    }
+    for i in 0u64 .. 1024 {
+        let mut vm = rn_vm()
+        rn_store(mut vm, native.LIMIT, RN_NONE - i * 8)
+        let ran = rn_start_in(take vm, c, bodies)
+        assert(ran.leaked == 0, "leak with \(i*8) bytes")
+        if ran.result == Some([5u64]) {
+            return
+        }
+    }
+    fail("no successful branch transfer")
+}
+
+@test
+fn typed_native_wide_nested_projection_and_value_loop_survive_rewrite() {
+    let source =
+        #|type Tile: plain { values: Inline[u64,80], last: u64 }
+        #|type Rack { tiles: List[Tile] }
+        #|fn create(n:u64) -> Tile { Tile(values:[n;80],last:79) }
+        #|fn change(mut r:Rack,i:u64) { r.tiles[i].values[79] += 3 }
+        #|fn sum(r:View[Rack]) -> u64 {
+        #|    let mut total = 0u64
+        #|    for t in r.tiles { total += t.values[t.last] }
+        #|    loop {if total >= 20 {break total}; total += 4}
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut r = Rack(tiles:[create(5),create(6)])
+        #|    change(mut r,0)
+        #|    sum(view r)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["create", "change", "sum"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([22u64]))
+    let rewritten = do_rewrite_bodies("wide projection", bodies)
+    let after = rn_start(c, rewritten)
+    assert(after.leaked == 0 && after.result == ran.result)
+}
+
+@test
+fn typed_native_early_return_cannot_overwrite_a_live_result_owner() {
+    let source =
+        #|fn make(n:u64) -> List[u64] { [n,n+1] }
+        #|fn select(n:u64) -> List[u64] {
+        #|    let mut items = make(n)
+        #|    if n == 0 {return [11,12]}
+        #|    if n == 1 {return make(17)}
+        #|    list.push(mut items,23)
+        #|    items
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut n = 0u64
+        #|    for i in 0u64 .. 3 {
+        #|        for x in select(i) { n += x }
+        #|    }
+        #|    n
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["make", "select", "main"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([86u64]))
+}
+
+@test
+fn typed_native_anchored_header_survives_generic_borrows_and_text_patterns() {
+    let source =
+        #|const FALLBACK: String = "spare"
+        #|type Page { key: u64, title: String }
+        #|fn label(p: Page) -> View[String] in p { view p.title }
+        #|fn identity[T: plain](t:T) -> T {t}
+        #|fn classify(s:String) -> u64 {
+        #|    match s { "page 5" => 1, "spare" => 2, _ => 3 }
+        #|}
+        #|fn main() -> u64 {
+        #|    let key = identity(5u64)
+        #|    let p = Page(key:key,title:"page \(key)")
+        #|    classify(label(p)) + classify(FALLBACK) + string.byte_len(label(p))
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["label", "classify", "main"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([9u64]))
+}
+
+@test
+fn typed_native_replacement_rearms_the_local_drop_guard() {
+    let source =
+        #|fn rewrite(n:u64) -> List[String] {
+        #|    let mut names: List[String] = ["data \(n)"]
+        #|    if n == 1 {names = ["new \(n)","end"]}
+        #|    if n == 2 {return names}
+        #|    list.push(mut names, "more")
+        #|    names
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut total = 0u64
+        #|    for n in 0u64 .. 3 {
+        #|        let items = rewrite(n)
+        #|        total += list.len(items)
+        #|    }
+        #|    total
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "rewrite")
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([6u64]))
+}
+
+@test
+fn typed_native_inline_and_omitted_owning_fields_drop_once() {
+    let source =
+        #|type Row {names: Inline[String,2], spare: List[u64]}
+        #|fn label(n:u64) -> String {
+        #|    let row = Row(names:["left \(n)","right \(n)"], spare:[n])
+        #|    match take row {
+        #|        Row(names: take words, ..) => clone(words[1])
+        #|    }
+        #|}
+        #|fn main() -> u64 {string.byte_len(label(7))}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "label")
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([7u64]))
+}
+
+@test
+fn typed_native_never_parameter_cannot_feed_a_wide_return() {
+    let source =
+        #|type Writer { output: String, depth: u64 }
+        #|fn visit(x: Never, mut _s: Writer) -> Result[(), u64] { x }
+        #|fn main() -> u64 { 7 }
+        #|
+    let (m, c, _) = wf_lower(source)
+    let mut p = lower.program(m, c)
+    let mut projected = false
+    let index = wf_fn_index(m, "visit")
+    let Ok(take body) = lower.lower_with_source(m, c, index, false, [], mut p, mut projected) else {
+        fail("uninhabited argument could not be lowered")
+    }
+    assert(projected && body.blocks[0].term == ir.Unreachable)
+}
+
+@test
+fn typed_native_loop_reads_the_initialized_tag_in_a_reused_result_buffer() {
+    let source =
+        #|fn choose(n: u64) -> Option[(u64,u64,u64)] {
+        #|    let mut best: Option[(u64,u64,u64)] = None
+        #|    let mut i = 0u64
+        #|    loop {
+        #|        if i >= n { break }
+        #|        let better = match best { None => true, Some((k,_,_)) => i > k }
+        #|        if better {best = Some((i,i+2,i+3))}
+        #|        i += 1
+        #|    }
+        #|    best
+        #|}
+        #|fn main() -> u64 {7}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "choose")
+    let f = wf_fn_index(m, "choose")
+    let mut vm = rn_vm()
+    let out = rn_alloc(mut vm, 32)
+    rn_store(mut vm, out, 99)
+    assert(rn_body(mut vm, bodies, f, [out, 3]) == Some([]))
+    assert(rn_load(vm, out) == 1 && rn_load(vm, out + 8) == 2 && rn_load(vm, out + 24) == 5)
+    assert(rn_body(mut vm, bodies, f, [out, 0]) == Some([]))
+    assert(rn_load(vm, out) == 0)
+    rn_free(mut vm, out)
+}
