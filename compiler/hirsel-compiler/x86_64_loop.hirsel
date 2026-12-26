@@ -158,6 +158,225 @@ pkg fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScra
     }
 }
 
+// Every read of this spill must follow a store in the same straight-line block.
+// The frame may be reused on either side, but no exit can observe a missing store.
+fn local_spills(
+    p: machine.Plan,
+    ins: List[u64],
+    facts: SlotFacts,
+    i: u64,
+    slot: u64,
+) -> List[(u64, u64, u8)] {
+    let ops = view p.blocks[i].ops
+    let bank = machine.passes(machine.ARGS)
+        | reg_bit(machine.RAX)
+        | reg_bit(machine.R10)
+        | reg_bit(machine.R11)
+    let mut free = bank
+    let mut live = entry_live(ins, i + 1)
+    let mut reads = 0u64
+    let mut last = int.U64_MAX
+    let mut changes: List[(u64, u64, u8)] = []
+    let mut j = list.len(ops)
+    while j > 0 {
+        j -= 1
+        let o = ops[j]
+        live = live_before(p, ins, ops, j, live)
+        if let machine.Move(dst: machine.Slot(s), src: machine.Reg(r)) = o && s == slot {
+            let choices = free & ~live
+            if last != int.U64_MAX && choices != 0 && r < machine.XMM0 {
+                ir.push(mut changes, (j, last, ir.narrow(int.trailing_zeros(choices))))
+            }
+            last = int.U64_MAX
+            free = bank
+            continue
+        }
+        if last != int.U64_MAX {
+            free = free & ~(live | writes_of(p, ops, j))
+        }
+        if let Some((s, _)) = read_home(o) && s == slot {
+            reads += 1
+            if last == int.U64_MAX {
+                last = j
+                free = free & ~live
+            }
+            if let machine.Move(dst: machine.Reg(d), ..) = o {
+                if d >= machine.XMM0 {
+                    free = 0
+                }
+            }
+        }
+    }
+    if last != int.U64_MAX || reads == 0 || ir.map_get(facts.reads, slot) != Some(reads) {
+        return []
+    }
+    take changes
+}
+
+pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut candidates: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        if list.len(ops) < 32 {
+            continue
+        }
+        let mut writes = 0u64
+        for o in ops {
+            if let machine.Move(dst: machine.Slot(_), ..) = o {
+                writes += 1
+                if writes == 3 {
+                    ir.push(mut candidates, i)
+                    break
+                }
+            }
+        }
+    }
+    if list.is_empty(candidates) {
+        return
+    }
+    let facts = slot_facts(p)
+    if facts.addressed {
+        return
+    }
+    let mut ins: List[u64] = []
+    find_live_ins(p, mut ins, mut scratch)
+    for i in candidates {
+        spill_block(mut p, ins, facts, i)
+    }
+}
+
+fn spill_copies(mut p: machine.Plan, ins: List[u64], i: u64) {
+    let mut after = entry_live(ins, i + 1)
+    let mut end = list.len(p.blocks[i].ops)
+    while end != 0 {
+        end -= 1
+        let ops = view p.blocks[i].ops
+        let live = after
+        after = live_before(p, ins, ops, end, live)
+        let machine.Move(dst: out, src: machine.Reg(tmp)) = ops[end] else {
+            continue
+        }
+        if tmp >= machine.XMM0 || live & reg_bit(tmp) != 0 {
+            continue
+        }
+        let Some(at) = preceding_op(ops, end) else {
+            continue
+        }
+        let Some(first) = preceding_op(ops, at) else {
+            continue
+        }
+        if let machine.Move(dst: machine.Reg(t), src: machine.Slot(s)) = ops[first] {
+            let machine.Arith(op: op, dst: d, src: r) = ops[at] else {
+                continue
+            }
+            if t != tmp
+                || d != tmp
+                || r == tmp
+                || live & reg_bit(r) != 0
+                || r == machine.RSP
+                || r == machine.RBP
+                || s == p.status
+                || !(
+                    op == machine.Or || op == machine.And || op == machine.Xor || op == machine.Add
+                ) {
+                continue
+            }
+            let machine.Slot(to) = out else {
+                continue
+            }
+            if to == p.status {
+                continue
+            }
+            p.blocks[i].ops[first] = machine.Term
+            p.blocks[i].ops[at] = machine.ArithSlot(op: op, dst: r, slot: s)
+            p.blocks[i].ops[end] = machine.Move(dst: out, src: machine.Reg(r))
+            after = live | reg_bit(r)
+            continue
+        }
+        let Some((t, src)) = word_move(ops, first) else {
+            continue
+        }
+        if t != tmp {
+            continue
+        }
+        let dst = match out {
+            machine.Reg(r) if r < machine.XMM0 => r,
+            machine.Slot(s) if s != p.status && live & reg_bit(src) == 0 => src,
+            _ => continue,
+        }
+        if dst == machine.RSP || dst == machine.RBP || dst == tmp {
+            continue
+        }
+        let op = match ops[at] {
+            machine.ShiftImm(op: op, dst: d, count: n) if d == tmp => {
+                machine.ShiftImm(op: op, dst: dst, count: n)
+            }
+            machine.Shift(
+                op: op,
+                dst: d,
+            ) if d == tmp && dst != machine.RCX && tmp != machine.RCX => {
+                machine.Shift(op: op, dst: dst)
+            }
+            machine.Arith(
+                op: op,
+                dst: d,
+                src: r,
+            ) if d == tmp && r != tmp && r != dst => machine.Arith(op: op, dst: dst, src: r),
+            _ => continue,
+        }
+        p.blocks[i].ops[first] = if dst == src {
+            machine.Term
+        } else {
+            machine.Move(dst: machine.Reg(dst), src: machine.Reg(src))
+        }
+        p.blocks[i].ops[at] = op
+        p.blocks[i].ops[end] = if out == machine.Reg(dst) {
+            machine.Term
+        } else {
+            machine.Move(dst: out, src: machine.Reg(dst))
+        }
+        after = live | reg_bit(dst)
+    }
+}
+
+fn spill_block(mut p: machine.Plan, ins: List[u64], facts: SlotFacts, i: u64) {
+    let mut slots: List[u64] = []
+    for o in view p.blocks[i].ops {
+        if loop_op_forbidden(o) {
+            return
+        }
+        match o {
+            machine.MovePack(..) | machine.Pack(..) | machine.Field(..) => return,
+            machine.Move(
+                dst: machine.Slot(s),
+                src: machine.Reg(_),
+            ) if s != p.status && s < p.frame => {
+                if list.len(slots) < 16 && !list.contains(slots, s) {
+                    ir.push(mut slots, s)
+                }
+            }
+            _ => {}
+        }
+    }
+    spill_copies(mut p, ins, i)
+    for s in slots {
+        let changes = local_spills(p, ins, facts, i, s)
+        for (start, last, r) in changes {
+            let ops = view p.blocks[i].ops
+            let machine.Move(src: src, ..) = ops[start] else {
+                continue
+            }
+            p.blocks[i].ops[start] = machine.Move(dst: machine.Reg(r), src: src)
+            for j in start + 1 .. last + 1 {
+                let o = p.blocks[i].ops[j]
+                if let Some((x, _)) = read_home(o) && x == s {
+                    p.blocks[i].ops[j] = from_register(o, r)
+                }
+            }
+        }
+    }
+}
+
 // The first blocks of innermost loops that make no calls.
 fn tight_loops(p: machine.Plan) -> List[bool] {
     let n = list.len(p.blocks)

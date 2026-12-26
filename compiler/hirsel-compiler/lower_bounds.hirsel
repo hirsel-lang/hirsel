@@ -138,6 +138,13 @@ fn bound_binary(
     let mut w = unconstrained()
     let x = s.words[l]
     let y = s.words[r]
+    if op == ir.Rem
+        && y.nonzero
+        && y.top > 0
+        && (ty == ir.U64 || ty == ir.I64 && more(x.top, y.top) <= 9223372036854775807) {
+        w.top = fewer(x.top, y.top - 1)
+        return w
+    }
     if ty != ir.U64 && !(ty == ir.I64 && !checked) {
         return w
     }
@@ -1224,6 +1231,17 @@ fn mask_bound(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[MaskBoun
     let ir.Const(bits: width, ..) = mask_inst(b, defs, count)? else {
         return None
     }
+    list_bound(b, defs, success, mask, width, n)
+}
+
+fn list_bound(
+    b: ir.Body,
+    defs: List[u64],
+    success: u64,
+    mask: ir.ValueId,
+    width: u64,
+    n: ir.ValueId,
+) -> Option[MaskBound] {
     let ir.Read(address: a, ..) = mask_inst(b, defs, n)? else {
         return None
     }
@@ -1620,6 +1638,122 @@ fn advance_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64], tests: List[u64]) 
     false
 }
 
+fn index_check(b: ir.Body, defs: List[u64], t: u64) -> Option[(ir.ValueId, ir.ValueId, u64)] {
+    let ir.Branch(condition: v, yes: y, ..) = b.blocks[t].term else {
+        return None
+    }
+    let ir.Compare(op: ir.Lt, ty: ir.U64, left: i, right: n, ..) = mask_inst(b, defs, v)? else {
+        return None
+    }
+    Some((i, n, int.widen(b.edges[int.widen(y.id)].target.id)))
+}
+
+// On the normal exit of a unit-stride loop, every back edge has carried a
+// successful check on the counter. Its last value before the exit was limit - 1.
+fn completed_bounds(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    s: Sums,
+    q: Turning,
+    mut bounds: List[MaskBound],
+) {
+    let Some(c) = counted(b, s, q, turned(b, s, q)) else {
+        return
+    }
+    let FixedStep(1) = c.step else {
+        return
+    }
+    if c.wraps || c.lead != 1 || s.root[c.limit] != PR_NONE {
+        return
+    }
+    let size = s.offset[c.limit]
+    for e in q.into {
+        let start = arg_of(b, e, c.at)
+        if s.root[start] != PR_NONE || s.offset[start] >= size {
+            return
+        }
+    }
+    let ir.Branch(yes: y, no: n, ..) = b.blocks[q.head].term else {
+        return
+    }
+    let leave = if int.widen(y.id) == c.stay {
+        n
+    } else {
+        y
+    }
+    let exit: u64 = int.widen(b.edges[int.widen(leave.id)].target.id)
+    if exit == 0 || !f.tested[exit] {
+        return
+    }
+    for t in q.blocks {
+        let Some((i, length, ok)) = index_check(b, defs, t) else {
+            continue
+        }
+        if ir.value_name(i) != c.count || !f.tested[ok] || !q.inside[ok] || ok == q.head {
+            continue
+        }
+        let mut every = true
+        for e in q.back {
+            every = every && pr_dominates(f.idom, ok, f.src[e])
+        }
+        if every {
+            if let Some(bound) = list_bound(b, defs, exit, i, size, length) {
+                ir.push(mut bounds, bound)
+            }
+        }
+    }
+}
+
+fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64]) -> bool {
+    let mut probes: List[(u64, u64, u64)] = []
+    for t in f.order {
+        let Some((i, n, _)) = index_check(b, defs, t) else {
+            continue
+        }
+        let Some(ir.Binary(op: ir.Rem, ty: ir.U64, right: d, ..)) = mask_inst(b, defs, i) else {
+            continue
+        }
+        let Some(k) = order_const(b, defs, d) else {
+            continue
+        }
+        let Some(ir.Read(address: a, ..)) = mask_inst(b, defs, n) else {
+            continue
+        }
+        if let Some(handle) = mask_field(b, a, 1) && k != 0 {
+            ir.push(mut probes, (t, handle, k))
+        }
+    }
+    if list.is_empty(probes) {
+        return false
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let mut bounds: List[MaskBound] = []
+    for q in turning_loops(b, f, s, true, false) {
+        completed_bounds(b, f, defs, s, q, mut bounds)
+    }
+    if list.is_empty(bounds) {
+        return false
+    }
+    let used = uses_of(b, s, defs)
+    let mut changed = false
+    for q in bounds {
+        if !mask_stable(b, s, used, defs, q) {
+            continue
+        }
+        for (t, handle, k) in probes {
+            if k <= q.width
+                && pr_dominates(f.idom, q.success, t)
+                && mask_handle(b, defs, q, handle) {
+                rw_apply(mut b, Decide(block: t, taken: true))
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
 fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
     if b.source == 0 || list.len(b.origins) != list.len(b.insts) {
         return false
@@ -1631,6 +1765,7 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
     let mut checked = false
     let mut masked = false
     let mut subtract = false
+    let mut remainder = false
     for inst in b.insts {
         match inst {
             ir.Binary(op: ir.Add, ty: ir.U64, result: r, fail: Some(_), ..) => {
@@ -1645,9 +1780,12 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
             ir.Binary(op: ir.BitAnd, ty: ir.U64, ..) => {
                 masked = true
             }
+            ir.Binary(op: ir.Rem, ty: ir.U64, ..) => {
+                remainder = !list.is_empty(f.headers)
+            }
             _ => {}
         }
-        if checked && masked {
+        if checked && masked && (remainder || list.is_empty(f.headers)) {
             break
         }
     }
@@ -1659,11 +1797,14 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
             }
         }
     }
-    if (!checked || !masked) && list.is_empty(tests) {
+    if !remainder && (!checked || !masked) && list.is_empty(tests) {
         return false
     }
     let Some(take defs) = bound_defs(b, f) else {
         return false
+    }
+    if remainder && remainder_bounds(mut b, f, defs) {
+        return true
     }
     if !list.is_empty(tests) && advance_bounds(mut b, f, defs, tests) {
         return true
