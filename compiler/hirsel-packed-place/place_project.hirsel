@@ -43,8 +43,6 @@ pub type Toolchain {
 
 const ALIGN: u32 = 64
 
-const REL32_DATA: u8 = 3
-
 type Hash = Inline[u8, 32]
 
 type InlineKind: key = NoInline | LeafBody | Wrapper
@@ -446,9 +444,6 @@ fn index_of(ids: Map[Hash, u32], name: String, id: Hash) -> Result[u32, String] 
     Error("\(name) was not reached")
 }
 
-// A pointer in the data section to a byte of the data section.
-const DATA_POINTER: u8 = 2
-
 type Constants {
     pins: Map[Hash, Pinned],
     native: Map[Hash, u32],
@@ -456,7 +451,7 @@ type Constants {
     literals: Map[(u32, Bytes), u32],
     tables: Map[Bytes, u32],
     descriptors: Map[u32, (u32, Bytes)],
-    code: List[(u32, u32, u8)],
+    code: List[(u32, u32, hirsel_mod.DataFixupKind)],
     fixed: Map[u32, u32],
 }
 
@@ -541,7 +536,7 @@ fn table_offset(
     let offset = aligned(mut pool.data, int.widen(align))?
     list.append(mut pool.data, payload)
     for (site, target) in sites {
-        list.push(mut pool.code, (offset + site, target, DATA_POINTER))
+        list.push(mut pool.code, (offset + site, target, hirsel_mod.Abs64Data))
     }
     map.insert(mut pool.tables, take key, offset)
     Ok(offset)
@@ -609,7 +604,7 @@ fn descriptor_offset(
     } else {
         list.fill(mut pool.data, 40, 0u8)
     }
-    list.push(mut pool.code, (offset, target, 7u8))
+    list.push(mut pool.code, (offset, target, hirsel_mod.Rel64Text))
     map.insert(mut pool.descriptors, target, (offset, clone(payload)))
     Ok(offset)
 }
@@ -636,7 +631,7 @@ fn fixed_descriptor(
     }
     let offset = aligned(mut pool.data, 8)?
     list.append(mut pool.data, payload)
-    list.push(mut pool.code, (offset, target, 1u8))
+    list.push(mut pool.code, (offset, target, hirsel_mod.Abs64Text))
     map.insert(mut pool.fixed, target, offset)
     Ok(offset)
 }
@@ -893,7 +888,7 @@ fn entry(
     r: Root,
     id: Hash,
     ids: Map[Hash, u32],
-    spans: List[hirsel_mod.Span],
+    spans: List[hirsel_mod.NamedSpan],
 ) -> Result[hirsel_mod.Entry, String] {
     let pinned = pinned_role(r.role)
     if pinned != option.is_some(r.descriptor) {
@@ -931,23 +926,22 @@ pub fn project(
     for i in 0u64 .. list.len(bodies) {
         define(bodies[i].module, i, mut index)?
     }
-    project_with(empty_bodies(), bodies, index, roots, t, Bare)
+    project_with(empty_bodies(), bodies, index, roots, Bare(toolchain: t))
 }
 
 type DedicatedOutput {
+    image: ProcessImage,
+    entry: u32,
     activation: Option[Activation],
     publication: Option[PublicationCall],
     opens: bool,
 }
 
-type Projected {
-    image: hirsel_mod.Image,
-    dedicated: Option[DedicatedOutput],
-}
+type Projected = PackedImage(hirsel_mod.Image) | DedicatedImage(DedicatedOutput)
 
 type LinkTarget =
-    BareLink
-    | PackedPoolLink(adapter: Option[Hash])
+    BareLink(toolchain: Toolchain)
+    | PackedPoolLink(toolchain: Toolchain, adapter: Option[Hash])
     | DedicatedLink(installed: bool, place: Option[DedicatedPlace])
 
 fn project_with(
@@ -955,15 +949,30 @@ fn project_with(
     bodies: List[Admitted],
     index: Index,
     roots: List[Root],
-    t: Toolchain,
     take mode: ProjectionMode,
 ) -> Result[hirsel_mod.Image, String] {
     let mut picks: Option[hcompiler.native.RecipeCode] = None
-    let Projected(
-        image: take image,
-        ..,
-    ) = project_link(take source, bodies, index, roots, t, take mode, mut picks)?
+    let PackedImage(
+        take image,
+    ) = project_link(take source, bodies, index, roots, take mode, mut picks)? else {
+        return Error("expected packed module image")
+    }
     Ok(take image)
+}
+
+fn linked_data_fixups(
+    code: List[(u32, u32, hirsel_mod.DataFixupKind)],
+    spans: List[hirsel_mod.NamedSpan],
+) -> List[hirsel_mod.DataFixup] {
+    let mut out: List[hirsel_mod.DataFixup] = list.with_capacity(list.len(code))
+    for (offset, target, kind) in code {
+        let start = match kind {
+            hirsel_mod.Abs64Data => target,
+            hirsel_mod.Abs64Text | hirsel_mod.Rel64Text => spans[int.widen(target)].start,
+        }
+        list.push(mut out, hirsel_mod.DataFixup(site: offset, kind: kind, addend: int.widen(start)))
+    }
+    out
 }
 
 fn project_link(
@@ -971,7 +980,6 @@ fn project_link(
     bodies: List[Admitted],
     index: Index,
     roots: List[Root],
-    t: Toolchain,
     take mode: ProjectionMode,
     mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[Projected, String] {
@@ -1015,14 +1023,16 @@ fn project_link(
         raw = empty_bodies()
     }
     let (pins, link): (Map[Hash, Pinned], LinkTarget) = match take mode {
-        Bare => (map.new(), BareLink),
+        Bare(toolchain: t) => (map.new(), BareLink(toolchain: t)),
         PackedPool(
+            toolchain: t,
             pins: take pins,
             place: take place,
             ..,
         ) => (
             take pins,
             PackedPoolLink(
+                toolchain: t,
                 adapter: match place {
                     Some(pl) => Some(pl.adapter),
                     None => None,
@@ -1048,41 +1058,75 @@ fn project_link(
     )
     let Text(
         bytes: take text,
-        spans: take spans,
+        spans: mut spans,
         imports: take imported,
-        fixups: take fixups,
+        relocs: take relocs,
     ) = packed_text(pages, reached, ids, mut pool, packed, target_is_arm(image_target))?
     note_starts(mut picks, reached, spans)
-    let dedicated = match view link {
-        BareLink | PackedPoolLink(..) => None,
-        DedicatedLink(installed, place) => {
-            let publication = if installed {
-                Some(publication_call(raw, index, ids, pool.native, reached, pages, spans)?)
-            } else {
-                None
-            }
-            let activation = if let Some(pl) = view place {
-                let b_idx = external_index(ids, pool.native, pl.binder_name, pl.binder)?
-                let f_idx = external_index(ids, pool.native, pl.factory_name, pl.factory)?
-                Some(Activation(
-                    binder: spans[int.widen(b_idx)].start,
-                    factory: spans[int.widen(f_idx)].start,
-                    size: pl.layout.size,
-                    align: pl.layout.align,
-                    fact: pl.layout.fact,
-                    release: pl.layout.release,
-                ))
-            } else {
-                None
-            }
-            Some(DedicatedOutput(activation: activation, publication: publication, opens: opens))
-        },
+    if let DedicatedLink(installed, place) = view link {
+        let publication = if installed {
+            Some(publication_call(raw, index, ids, pool.native, reached, pages, spans)?)
+        } else {
+            None
+        }
+        let activation = if let Some(pl) = view place {
+            let b_idx = external_index(ids, pool.native, pl.binder_name, pl.binder)?
+            let f_idx = external_index(ids, pool.native, pl.factory_name, pl.factory)?
+            Some(Activation(
+                binder: spans[int.widen(b_idx)].start,
+                factory: spans[int.widen(f_idx)].start,
+                size: pl.layout.size,
+                align: pl.layout.align,
+                fact: pl.layout.fact,
+                release: pl.layout.release,
+            ))
+        } else {
+            None
+        }
+        drop(take pages)
+        drop(take raw)
+        if list.len(roots) != 1 {
+            return Error("dedicated projection expects a single root")
+        }
+        let root = view roots[0]
+        let key = rooted_ids[0].1
+        let mut entry_start = entry(root, key, ids, spans)?.text
+        if let Some(index) = map.get(pool.native, key) {
+            entry_start = spans[int.widen(index)].start
+        }
+        let data_fixups = linked_data_fixups(pool.code, spans)
+        let Constants(data, ..) = take pool
+        return Ok(DedicatedImage(DedicatedOutput(
+            image: ProcessImage(
+                target: image_target,
+                text: take text,
+                data: take data,
+                imports: take imported,
+                text_relocs: take relocs,
+                data_fixups: take data_fixups,
+                spans: take spans,
+            ),
+            entry: entry_start,
+            activation: activation,
+            publication: publication,
+            opens: opens,
+        )))
     }
     drop(take pages)
     drop(take raw)
-    let mut names: List[Bytes] = list.with_capacity(list.len(reached))
-    for i in 0u64 .. list.len(reached) {
-        list.push(mut names, clone(string.as_bytes(reached[i].name)))
+    let X86TextRelocs(take x86_relocs) = take relocs else {
+        return Error("ARM dedicated relocations are not valid .hirsel-mod text fixups")
+    }
+    let mut text_fixups: List[hirsel_mod.TextFixup] = list.with_capacity(list.len(x86_relocs))
+    for r in x86_relocs {
+        list.push(
+            mut text_fixups,
+            hirsel_mod.TextFixup(
+                site: r.site,
+                kind: hirsel_mod.Rel32Data(hirsel_mod.Bias4),
+                addend: r.addend,
+            ),
+        )
     }
     let mut entries: List[(hirsel_mod.Entry, Option[Pinned])] = list.new()
     for i in 0u64 .. list.len(roots) {
@@ -1090,8 +1134,8 @@ fn project_link(
         let key = rooted_ids[i].1
         let mut e = entry(root, key, ids, spans)?
         match view link {
-            BareLink => list.push(mut entries, (e, clone(root.descriptor))),
-            PackedPoolLink(adapter) => {
+            BareLink(..) => list.push(mut entries, (e, clone(root.descriptor))),
+            PackedPoolLink(adapter, ..) => {
                 if let Some(index) = map.get(pool.native, key) {
                     e.text = spans[int.widen(index)].start
                 }
@@ -1112,26 +1156,10 @@ fn project_link(
                 }
                 list.push(mut entries, (e, None))
             },
-            DedicatedLink(..) => {
-                if let Some(index) = map.get(pool.native, key) {
-                    e.text = spans[int.widen(index)].start
-                }
-                list.push(mut entries, (e, None))
-            },
+            DedicatedLink(..) => return Error("unexpected dedicated link"),
         }
     }
-    let mut data_fixups: List[hirsel_mod.Fixup] = list.new()
-    for (offset, target, kind) in pool.code {
-        let start = if kind == DATA_POINTER {
-            target
-        } else {
-            spans[int.widen(target)].start
-        }
-        list.push(
-            mut data_fixups,
-            hirsel_mod.Fixup(site: offset, kind: kind, bias: 0, addend: int.widen(start)),
-        )
-    }
+    let data_fixups = linked_data_fixups(pool.code, spans)
     let Constants(data, ..) = take pool
     list.sort(
         mut entries,
@@ -1144,10 +1172,10 @@ fn project_link(
             return Error("two roots share an identity")
         }
     }
-    let is_packed_pool = if let PackedPoolLink(..) = view link {
-        true
-    } else {
-        false
+    let (t, is_packed_pool) = match view link {
+        BareLink(toolchain) => (toolchain, false),
+        PackedPoolLink(toolchain, ..) => (toolchain, true),
+        DedicatedLink(..) => return Error("unexpected dedicated link"),
     }
     for (e, _) in entries {
         if is_packed_pool && e.role == hirsel_mod.Activation {
@@ -1165,20 +1193,19 @@ fn project_link(
         }
         for i in 0u64 .. list.len(spans) {
             if spans[i].start == e.text {
-                names[i] = clone(string.as_bytes(symbol))
+                spans[i].name = clone(string.as_bytes(symbol))
             }
         }
     }
     let header = hirsel_mod.Header(
-        target: target_code(image_target),
-        backend: hirsel_mod.DIRECT,
-        density: hirsel_mod.PACKED,
+        target: hirsel_mod.X86_64Linux,
+        codegen: hirsel_mod.DirectPacked,
         policy: t.policy,
         abi: hirsel_mod.abi(),
         compiler: t.compiler,
         coreir: t.coreir,
-        text_align: ALIGN,
-        data_align: ALIGN,
+        text_align: hirsel_mod.align_64(),
+        data_align: hirsel_mod.align_64(),
     )
     let mut rows: List[hirsel_mod.Entry] = list.new()
     for (e, _) in entries {
@@ -1189,11 +1216,10 @@ fn project_link(
         text: take text,
         data: take data,
         imports: take imported,
-        text_fixups: take fixups,
+        text_fixups: take text_fixups,
         data_fixups: take data_fixups,
         entries: take rows,
         spans: take spans,
-        names: take names,
         cfi: list.new(),
         sites: list.new(),
     )
@@ -1202,7 +1228,7 @@ fn project_link(
             hirsel_mod.append_descriptor(mut image, i, (clone(pin.identity), pin.revision))?
         }
     }
-    Ok(Projected(image: take image, dedicated: take dedicated))
+    Ok(PackedImage(take image))
 }
 
 const FORWARD_CALLS: u64 = 3

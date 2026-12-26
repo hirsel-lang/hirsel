@@ -1,28 +1,33 @@
 fn check_fixups(
-    target: u32,
+    target: Target,
     text: u64,
     data: u64,
     slots: u64,
-    tf: List[Fixup],
-    df: List[Fixup],
+    tf: List[TextFixup],
+    df: List[DataFixup],
 ) -> Result[(), String] {
     let mut free: u64 = 0
     for f in tf {
         let p: u64 = int.widen(f.site)
-        let bias: u64 = int.widen(f.bias)
         if p < free || f.addend > data {
             return Error("text fixup extent")
         }
-        if target == 0 {
-            if f.kind != 3 || bias < 4 || bias > 8 {
-                return Error("rel32")
-            }
-            free = p + bias
-        } else {
-            if f.kind < 4 || f.kind > 6 || bias != 0 || p % 4 != 0 {
-                return Error("arm fixup")
-            }
-            free = p + 4
+        match target {
+            X86_64Linux => match f.kind {
+                Rel32Data(bias) => {
+                    free = p + rel32_bias_u64(bias)
+                },
+                PageData | Low12AddData | Low12LoadData => return Error("rel32"),
+            },
+            Aarch64Linux | Aarch64Darwin | Aarch64Ios | Aarch64IosSim => match f.kind {
+                PageData | Low12AddData | Low12LoadData => {
+                    if p % 4 != 0 {
+                        return Error("arm fixup")
+                    }
+                    free = p + 4
+                },
+                Rel32Data(_) => return Error("arm fixup"),
+            },
         }
         if free > text {
             return Error("text fixup site")
@@ -31,15 +36,11 @@ fn check_fixups(
     free = slots
     for f in df {
         let p: u64 = int.widen(f.site)
-        if f.kind != 1 && f.kind != 2 && f.kind != 7 {
-            return Error("data fixup")
+        let limit = match f.kind {
+            Abs64Data => data,
+            Abs64Text | Rel64Text => text,
         }
-        let limit = if f.kind == 2 {
-            data
-        } else {
-            text
-        }
-        if p < free || p + 8 > data || f.bias != 0 || f.addend > limit {
+        if p < free || p + 8 > data || f.addend > limit {
             return Error("data fixup extent")
         }
         free = p + 8
@@ -54,32 +55,43 @@ fn delta(to: u64, base: u64, bound: u64) -> Result[u32, String] {
     Ok(int.truncate(int.wrapping_sub(to, base)))
 }
 
-fn arm(kind: u8, old: u32, pc: u64, to: u64) -> Result[u32, String] {
+fn arm(kind: TextFixupKind, old: u32, pc: u64, to: u64) -> Result[u32, String] {
     if pc % 4 != 0 {
         return Error("unaligned instruction")
     }
     let low: u32 = int.narrow(to & 4095)
-    if kind == 4 && old & 0x9f000000 == 0x90000000 {
-        let pages = delta(to >> 12, pc >> 12, 1048576)? & 0x1fffff
-        return Ok((old & 0x9f00001f) | ((pages & 3) << 29) | ((pages >> 2) << 5))
-    }
-    if kind == 5 && old & 0x7fc00000 == 0x11000000 {
-        return Ok((old & 0xffc003ff) | (low << 10))
-    }
-    if kind == 6 && old & 0x3b000000 == 0x39000000 {
-        let mut scale = old >> 30
-        if old & 0x04800000 == 0x04800000 {
-            if scale != 0 {
-                return Error("vector scale")
+    match kind {
+        PageData => {
+            if old & 0x9f000000 == 0x90000000 {
+                let pages = delta(to >> 12, pc >> 12, 1048576)? & 0x1fffff
+                return Ok((old & 0x9f00001f) | ((pages & 3) << 29) | ((pages >> 2) << 5))
             }
-            scale = 4
-        }
-        if low & ((1u32 << scale) - 1) != 0 {
-            return Error("load alignment")
-        }
-        return Ok((old & 0xffc003ff) | ((low >> scale) << 10))
+            Error("instruction form")
+        },
+        Low12AddData => {
+            if old & 0x7fc00000 == 0x11000000 {
+                return Ok((old & 0xffc003ff) | (low << 10))
+            }
+            Error("instruction form")
+        },
+        Low12LoadData => {
+            if old & 0x3b000000 == 0x39000000 {
+                let mut scale = old >> 30
+                if old & 0x04800000 == 0x04800000 {
+                    if scale != 0 {
+                        return Error("vector scale")
+                    }
+                    scale = 4
+                }
+                if low & ((1u32 << scale) - 1) != 0 {
+                    return Error("load alignment")
+                }
+                return Ok((old & 0xffc003ff) | ((low >> scale) << 10))
+            }
+            Error("instruction form")
+        },
+        Rel32Data(_) => Error("instruction form"),
     }
-    Error("instruction form")
 }
 
 pub type Sections {
@@ -88,12 +100,12 @@ pub type Sections {
 }
 
 pub fn relocate(
-    target: u32,
+    target: Target,
     take sections: Sections,
     t: u64,
     d: u64,
-    tf: List[Fixup],
-    df: List[Fixup],
+    tf: List[TextFixup],
+    df: List[DataFixup],
 ) -> Result[Sections, String] {
     let mut s = take sections
     let nt = list.len(s.text)
@@ -106,27 +118,29 @@ pub fn relocate(
     check_fixups(target, nt, nd, 0, tf, df)?
     for f in tf {
         let p: u64 = int.widen(f.site)
-        let bias: u64 = int.widen(f.bias)
         let to = d + f.addend
-        let mut value: u32 = 0
-        if target == 0 {
-            if p == 0 || s.text[p - 1] & 0xc7 != 5 {
-                return Error("RIP relative form")
-            }
-            value = delta(to, t + p + bias, 2147483648)?
-        } else {
-            value = arm(f.kind, list.word_le(s.text, p), t + p, to)?
+        let value = match target {
+            X86_64Linux => {
+                let Rel32Data(bias) = f.kind else {
+                    return Error("rel32")
+                }
+                if p == 0 || s.text[p - 1] & 0xc7 != 5 {
+                    return Error("RIP relative form")
+                }
+                delta(to, t + p + rel32_bias_u64(bias), 2147483648)?
+            },
+            Aarch64Linux | Aarch64Darwin | Aarch64Ios | Aarch64IosSim => {
+                arm(f.kind, list.word_le(s.text, p), t + p, to)?
+            },
         }
         list.set_word_le(mut s.text, p, value)
     }
     for f in df {
         let p: u64 = int.widen(f.site)
-        let value = if f.kind == 2 {
-            d + f.addend
-        } else if f.kind == 7 {
-            int.wrapping_sub(t + f.addend, d + p)
-        } else {
-            t + f.addend
+        let value = match f.kind {
+            Abs64Data => d + f.addend,
+            Rel64Text => int.wrapping_sub(t + f.addend, d + p),
+            Abs64Text => t + f.addend,
         }
         list.set_word_le(mut s.data, p, value)
     }
