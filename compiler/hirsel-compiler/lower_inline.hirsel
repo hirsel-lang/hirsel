@@ -491,7 +491,17 @@ fn profitable_inline(
     }
     let facts = leaf_facts(m, c, mut l.program, target)
     if facts & LEAF_EMBEDS == 0 {
-        let cost = if bound_builder(m, c, mut l, target) {
+        let cost = if vector_helper(m, c, l, target) {
+            let body = embedded_body(m, mut l.program, target)
+            let Some(n) = vector_leaf_cost(m, c, body) else {
+                return false
+            }
+            if list.is_empty(l.loops) {
+                n * 3
+            } else {
+                n
+            }
+        } else if bound_builder(m, c, mut l, target) {
             let body = embedded_body_of(m, c, mut l.program, target)
             let Some((n, _)) = callback_body_cost(m, c, body, None) else {
                 return false
@@ -666,7 +676,7 @@ fn pending_receiver(c: check.Checked, l: Lower, f: u64) -> Option[source.syntax.
     }
 }
 
-fn callback_function(m: source.syntax.Module, f: u64) -> bool {
+fn ordinary_helper(m: source.syntax.Module, f: u64) -> bool {
     let def = view m.functions[f]
     !check.signature_only(def)
         && !def.waits
@@ -676,6 +686,118 @@ fn callback_function(m: source.syntax.Module, f: u64) -> bool {
         && check.embeds_calls(m, def)
         && !check.free_turns(m, def)
         && !check.native_unit(m, def.unit)
+}
+
+fn vector_helper(m: source.syntax.Module, c: check.Checked, l: Lower, f: u64) -> bool {
+    if l.program.tasks
+        || l.program.component_headers != None
+        || !list.is_empty(l.exits)
+        || list.len(l.inlined) >= INLINE_ROWS
+        || f >= list.len(m.functions) {
+        return false
+    }
+    let sig = view c.signatures[f]
+    if list.is_empty(sig.params) || list.len(sig.params) > machine.ARGS {
+        return false
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        if types.simd_parts(c.tys, sig.params[i]) == None
+            || (sig.modes[i] != source.syntax.PLAIN && sig.modes[i] != source.syntax.MUT) {
+            return false
+        }
+    }
+    (sig.result == types.UNIT || types.simd_parts(c.tys, sig.result) != None)
+        && map.is_empty(c.coverage)
+        && !check.inline_unread(m, c, f)
+        && !check.runs_check(c, f)
+        && ordinary_helper(m, f)
+}
+
+fn vector_operand(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    mut left: u64,
+) -> bool {
+    let k: u64 = int.widen(e.index)
+    if c.kind[k] == check.LOCAL {
+        return true
+    }
+    if left == 0 {
+        return false
+    }
+    left -= 1
+    let Some((lane, _)) = types.simd_parts(c.tys, c.types[k]) else {
+        return false
+    }
+    match source.syntax.expr(m, e) {
+        Binary(op: op, left: a, right: b, ..) => {
+            if !vector_operand(m, c, a, mut left) {
+                return false
+            }
+            if op == source.syntax.SHL || op == source.syntax.SHR {
+                let i: u64 = int.widen(b.index)
+                return c.constant[i] && c.bits[i] < types.width(lane)
+            }
+            (
+                op == source.syntax.BIT_AND
+                    || op == source.syntax.BIT_OR
+                    || op == source.syntax.BIT_XOR
+            )
+                && vector_operand(m, c, b, mut left)
+        }
+        Call(callee: f, args: args, ..) if c.kind[k] == check.SIMD_CALL => {
+            let op = check.token_text(m, check.token_of(m, f))
+            if !vector_covers(op, lane) {
+                return false
+            }
+            for i in check.low(args) .. check.high(args) {
+                if !vector_operand(m, c, m.args[i].value, mut left) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+const VECTOR_LEAF_OPS: u64 = 24
+
+// Use the leaf tiers of eight operations, counting each packed operation once.
+fn vector_leaf_cost(
+    m: source.syntax.Module,
+    c: check.Checked,
+    body: source.syntax.ExprId,
+) -> Option[u64] {
+    let Block(stmts: stmts, tail: tail, ..) = source.syntax.expr(m, body) else {
+        return None
+    }
+    if stmts.len > 16 {
+        return None
+    }
+    let mut left = VECTOR_LEAF_OPS
+    for i in check.low(stmts) .. check.high(stmts) {
+        let v = match m.stmts[i] {
+            Assign(
+                op: op,
+                target: x,
+                value: v,
+                ..,
+            ) if op == source.syntax.SET && c.kind[int.widen(x.index)] == check.LOCAL => v,
+            Let(value: v, ..) if c.binds[i] != check.NONE => v,
+            _ => return None,
+        }
+        if !vector_operand(m, c, v, mut left) {
+            return None
+        }
+    }
+    if let Some(x) = tail {
+        if !vector_operand(m, c, x, mut left) {
+            return None
+        }
+    }
+    Some(1 + (VECTOR_LEAF_OPS - left) / 8)
 }
 
 fn callback_consumer(
@@ -696,7 +818,7 @@ fn callback_consumer(
     let sig = signature_of(c, mut l.program, f)
     if !(types.is_integer(sig.result) || sig.result == types.UNIT)
         || list.len(sig.params) > machine.ARGS
-        || !callback_function(m, f) {
+        || !ordinary_helper(m, f) {
         return None
     }
     let body = embedded_body(m, mut l.program, f)
@@ -781,7 +903,7 @@ fn callback_inline_cost(
     let sig = signature_of(c, mut l.program, f)
     let n = words(m, c, sig.result)
     if (sig.result != types.UNIT && (n <= 2 || n > 16))
-        || !callback_function(m, f)
+        || !ordinary_helper(m, f)
         || int.widen::[u32, u64](args.len) != list.len(sig.params) {
         return None
     }
@@ -863,7 +985,7 @@ fn bound_builder(m: source.syntax.Module, c: check.Checked, mut l: Lower, target
     } else {
         target
     }
-    if !callback_function(m, owner) {
+    if !ordinary_helper(m, owner) {
         return false
     }
     for i in 0u64 .. list.len(sig.params) {
@@ -1033,7 +1155,8 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         return false
     }
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
-        if bound_builder(m, c, mut l, target)
+        if vector_helper(m, c, l, target)
+            || bound_builder(m, c, mut l, target)
             || !lifted
                 && (
                     pending_receiver(c, l, target) != None
@@ -1138,6 +1261,95 @@ fn bind_embedded_local(
     }
 }
 
+// A straight-line vector leaf cannot observe its intermediate writes. Keep the
+// current packets in SSA and update each caller place once at the end.
+fn embedded_vector(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    body: source.syntax.ExprId,
+) -> Result[List[ir.ValueId], String] {
+    let Block(stmts: stmts, tail: tail, ..) = source.syntax.expr(m, body) else {
+        return Error("missing vector body")
+    }
+    let mut writes: List[(u64, ir.ValueId)] = []
+    for i in check.low(stmts) .. check.high(stmts) {
+        let (id, x) = match m.stmts[i] {
+            Assign(target: dest, value: v, ..) => {
+                let id: u64 = int.widen(c.target[int.widen(dest.index)])
+                if let Some(ptr) = local_ptr(l, id) {
+                    ir.push(mut writes, (id, ptr))
+                }
+                (id, v)
+            }
+            Let(value: v, ..) => (int.widen(c.binds[i]), v),
+            _ => return Error("unexpected vector statement"),
+        }
+        let xs = sub(m, c, mut l, x)?
+        bind_words(mut l, id, take xs)
+    }
+    let out = match tail {
+        Some(x) => sub(m, c, mut l, x)?,
+        None => ir.empty_list(),
+    }
+    for (id, ptr) in writes {
+        let xs = local_words(mut l, id, 0, words(m, c, c.local_ty[id]))
+        store_words(mut l, ptr, 0, xs)
+    }
+    Ok(take out)
+}
+
+// A direct call's private result already holds these words contiguously.
+// Only reuse a complete result read immediately after its defining call.
+fn vector_result(l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
+    let n = list.len(xs)
+    if n <= 2 || list.is_empty(l.slot_results) {
+        return None
+    }
+    let code = view l.drafts[int.widen(l.cur?)].insts
+    for i in 0u64 .. list.len(code) {
+        let ir.Read(result: r, ..) = code[i] else {
+            continue
+        }
+        if r != xs[0] {
+            continue
+        }
+        if i < 2 || i + 2 * n - 1 > list.len(code) {
+            return None
+        }
+        let ir.Call(call: id) = code[i - 2] else {
+            return None
+        }
+        let call = l.calls[int.widen(id.id)]
+        if call.args.len == 0 || !list.contains(l.slot_results, (id.id, n)) {
+            return None
+        }
+        let ir.ByAddress(a) = l.args[int.widen(call.args.start)] else {
+            return None
+        }
+        let out = l.addresses[int.widen(a.id)]
+        let ir.SlotBase(slot) = out.base else {
+            return None
+        }
+        if out.steps.len != 0 || int.widen(slot.id) + 1 < n {
+            return None
+        }
+        for j in 0u64 .. n {
+            let ir.Read(result: x, address: address) = code[i + 2 * j] else {
+                return None
+            }
+            let row = l.addresses[int.widen(address.id)]
+            if x != xs[j]
+                || row.steps.len != 0
+                || row.base != ir.SlotBase(ir.SlotId(id: slot.id - ir.narrow(j))) {
+                return None
+            }
+        }
+        return Some(slot.id)
+    }
+    None
+}
+
 fn embedded_with_env(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1150,6 +1362,7 @@ fn embedded_with_env(
 ) -> Result[List[ir.ValueId], String] {
     let sig = signature_of(c, mut l.program, target)
     let base = embedded_base(m, c, mut l.program, target)
+    let vector = vector_helper(m, c, l, target)
     let nf = list.len(m.functions)
     let lifted = target >= nf && target - nf < list.len(c.lifted)
     let skip: u64 = if lifted {
@@ -1165,7 +1378,14 @@ fn embedded_with_env(
         let n = words(m, c, sig.params[k])
         let shared = shared_width(l, n) || shared_partial_parameter(c, sig, target, k)
         if !indirect[i] {
-            if sig.modes[k] != source.syntax.MUT && shared {
+            let held = if vector {
+                vector_result(l, values[i])
+            } else {
+                None
+            }
+            if let Some(slot) = held {
+                local.home = LocalPtr(ptr: slot_addr(mut l, slot), shared: true)
+            } else if sig.modes[k] != source.syntax.MUT && shared {
                 let first = argument_slot(mut l, values[i])
                 let a = slot_address(mut l, first)
                 let at = value(mut l)
@@ -1182,7 +1402,7 @@ fn embedded_with_env(
                 }
                 return Error("a `mut` argument without a home")
             }
-            if sig.modes[k] != source.syntax.MUT && !shared {
+            if sig.modes[k] != source.syntax.MUT && !shared && !vector {
                 let mut ws: List[ir.ValueId] = ir.empty_list()
                 for j in 0u64 .. n {
                     let a = spot(mut l, p, j)
@@ -1297,7 +1517,9 @@ fn embedded_with_env(
     let prev_view_ok = replace(mut l.view_ok, false)
     let prev_view_ptr = replace(mut l.view_ptr, false)
     let prev_slots = replace(mut l.result_slots, source.syntax.Range(start: 0, len: 0))
-    let res = if let Some(x) = receiver {
+    let res = if vector {
+        embedded_vector(m, c, mut l, body)
+    } else if let Some(x) = receiver {
         let f = c.target[int.widen(x.index)]
         // Suppress only this variant lookup so the matched call reaches embedded_with_env.
         let plan = option.unwrap(ir.map_remove(mut l.program.callbacks, f))
