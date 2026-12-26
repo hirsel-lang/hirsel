@@ -182,7 +182,7 @@ fn browse(
     ) {
         Ok(take page) => Page(take page),
         Error(Full(Allocation(c))) => return Error(c),
-        Error(_) => ReadFailed,
+        Error(Full(Journal(_) | Resident(_) | Cache(_) | Slots(_) | Pins(_) | Register(_) | OpeningShare(_) | Workspace(_) | Lanes(_)) | Held | NotFound | Corrupt(_) | Unsupported(_) | Io(_) | Poisoned(_) | JournalStopped(_) | Limit(_) | Schema(_) | Stale(_) | Decode(_) | Exists(_) | Missing(_) | Changed(_) | Conflict(_) | Undeclared(_) | NoLevel(_) | Behind(_) | Gone(_) | Unseen(_) | Diverged(_) | Foreign | MigrationFault | BelowFloor | ExportDirectory | Fenced(_) | Lost | Superseded(_, _, _) | Undecided | Declared(_) | NotCurrent(_) | Endpoint(_) | HistoryMissing(_, _) | Reclaimed(_) | Retired | PlaceRemoved | Remote(_) | Missed | Tiered(_) | NotReady(_) | Drift(_) | LimitsDiffer(_) | Attached(_) | Stream(_) | Latched(_) | UnsupportedDescribeVersion(_, _) | PlanMismatch(_) | ValidationFailed(_) | NewStore(_) | WindowsBacked(_) | WindowOpen(_) | IndexRevision(_)) => ReadFailed,
     }
     Ok(runner.Answer(value: take value, covers: take selected))
 }

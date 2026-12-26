@@ -647,7 +647,7 @@ fn status(e: Exec, out: Stdout, until: Until) -> Result[u64, ExecError] waits {
   let mut proc = take p
   match exec.wait(mut proc, until)? {
     Exited(0) => Ok(total),
-    _ => Error(Other(1)),
+    Signalled(_) => Error(Other(1)),
   }
 }
 ```

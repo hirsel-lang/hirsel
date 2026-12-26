@@ -269,7 +269,7 @@ Classes, weakest first, for each family:
 - A `std.model` walk cannot be vacuous, because `init` is never empty and every model has
   a state witness (`sometimes`) or a transition witness (`sometimes_step`).
 
-A swallowed result shows in its row. A law with a catch-all arm, `_ => Ok(())`, that
+A swallowed result shows in its row. A law with an arm for `Truncated(_, _)` that
 receives `Truncated` passes, but its row is `truncated`. A law that never reaches its
 engine call has no row at that site.
 
@@ -377,7 +377,7 @@ Run the cases with `hirsel test` on small packages.
 
 | # | Package test | Expected row | Bug it catches |
 |---|---|---|---|
-| L1 | `all(c, u64_in(0, 9), ok)` with `cases = 5`, arm `_ => Ok(())` | test `ok`, row `truncated (run 5, discarded 0; cases=5)` | a catch-all arm passing as `held` |
+| L1 | `all(c, u64_in(0, 9), ok)` with `cases = 5`, arm `Truncated(_, _) => Ok(())` | test `ok`, row `truncated (run 5, discarded 0; cases=5)` | an explicit truncation arm passing as `held` |
 | L2 | `all(c, filter(u64_in(0, 3), never), ok)`, arm `Held(_, _) => Ok(())` | `vacuous (Held(0, 4))` | an all-discarded run reported as `held` |
 | L3 | `all(c, u64_in(0, 9), ok)` with `cases = 100`, and again with `cases = 10` | `held (run 10, discarded 0)` both times (prop: reaching the case limit on the final leaf still returns `Held`) | a wrong count, or the final leaf at the limit reported as `truncated` |
 | L5 | a test calling `sometimes("big", x > 100)` over `u64_in(0, 9)` | `sometimes big 0` | a lost witness reported as witnessed |

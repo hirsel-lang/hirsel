@@ -36,7 +36,7 @@ fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
 }
 
 fn requested(causes: Causes) -> u64 {
-  for c in causes { match c.kind { Capacity(k) => return k.requested, _ => {} } }
+  for c in causes { match c.kind { Capacity(k) => return k.requested, Overflow | Bounds | Division | Unwrap | Fail(_) | Cancelled | OutOfTime(_) | Stack => {} } }
   0
 }
 
@@ -179,7 +179,7 @@ fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
 }
 
 fn requested(causes: Causes) -> u64 {
-  for c in causes { match c.kind { Capacity(k) => return k.requested, _ => {} } }
+  for c in causes { match c.kind { Capacity(k) => return k.requested, Overflow | Bounds | Division | Unwrap | Fail(_) | Cancelled | OutOfTime(_) | Stack => {} } }
   0
 }
 
@@ -205,7 +205,7 @@ fn fill(limit: u64) -> Result[u64, Capacity] {
 fn first_refused(limit: u64) -> u64 {
   match isolate(fn() -> Result[u64, Capacity] { fill(limit) }) {
     Ok(Error(causes)) => requested(causes),
-    _ => 0,
+    Ok(Ok(_)) | Error(_) => 0,
   }
 }
 
@@ -475,7 +475,7 @@ pub fn main(out: Stdout, tasks: Tasks) -> Result[(), AppError] waits {
     Ok(_) => put(out, "sum fits\n")?,
     Error(Failed(take causes)) => {
       for c in causes {
-        match c.kind { Overflow => put(out, "child failed: Overflow\n")?, _ => put(out, "child failed\n")? }
+        match c.kind { Overflow => put(out, "child failed: Overflow\n")?, Bounds | Division | Unwrap | Fail(_) | Cancelled | Capacity(_) | OutOfTime(_) | Stack => put(out, "child failed\n")? }
       }
     }
     Error(Cancelled(_)) => put(out, "child cancelled\n")?,
@@ -544,7 +544,7 @@ fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
 }
 
 fn requested(causes: Causes) -> u64 {
-  for c in causes { match c.kind { Capacity(k) => return k.requested, _ => {} } }
+  for c in causes { match c.kind { Capacity(k) => return k.requested, Overflow | Bounds | Division | Unwrap | Fail(_) | Cancelled | OutOfTime(_) | Stack => {} } }
   0
 }
 
@@ -635,7 +635,7 @@ fn parse(r: Region, s: String) -> Result[Json in r, AppError] {
 }
 
 fn total(j: Json) -> u64 {
-  match j { Num(v) => v, Arr(xs) => { let mut t: u64 = 0; for x in xs { t += total(x) }; t }, _ => 0 }
+  match j { Num(v) => v, Arr(xs) => { let mut t: u64 = 0; for x in xs { t += total(x) }; t }, Null | False | True | Str(_) => 0 }
 }
 
 fn needs(s: String, limit: u64) -> u64 {
@@ -643,7 +643,7 @@ fn needs(s: String, limit: u64) -> u64 {
     bound bytes limit { region r { let _ = parse(r, s); 0 } }
   }) {
     Ok(Error(causes)) => requested(causes),
-    _ => 0,
+    Ok(Ok(_)) | Error(_) => 0,
   }
 }
 
@@ -657,10 +657,10 @@ pub fn main(out: Stdout) -> Result[(), AppError] waits {
         say(out, "items ", seq.len(xs))?
         match indexed.get(xs, 1) {
           Some(Str(t)) => { put(out, "item 1 ")?; put(out, text.as_string(t))?; put(out, "\n")? },
-          _ => {},
+          Some(Null | False | True | Num(_) | Arr(_)) | None => {},
         }
       },
-      _ => {},
+      Null | False | True | Num(_) | Str(_) => {},
     }
   }
   say(out, "needs ", needs(input, 72))

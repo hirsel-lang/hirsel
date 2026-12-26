@@ -614,10 +614,10 @@ fn run() -> Result[u64, Wire] waits {
   loop {
     match flow.next(mut f, s) {
       Item(key: _, from: _, x: x) => { sum += x },
-      _ => break,
+      Dropped(_, _) | End | Stalled => break,
     }
   }
-  match flow.finish(take f) { _ => () }
+  match flow.finish(take f) { Ok(()) | Error(_) => () }
   Ok(sum)                                                  // 42, at every worker count
 }
 ```

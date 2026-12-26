@@ -81,7 +81,7 @@ fn bounded_copy(input: String, limit: u64) -> bool {
     bound bytes limit { string.from(input) }
   }) {
     Ok(Ok(Ok(_))) => true,
-    _ => false,
+    Ok(Ok(Error(_))) | Ok(Error(_)) | Error(_) => false,
   }
 }
 
@@ -94,11 +94,11 @@ fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
   }
   match write_and_read(files, greeting, 17) {
     Error(Read(TooLarge(17))) => {},
-    _ => fail("expected TooLarge(17)"),
+    Ok(_) | Error(Setup(_) | Read(TooLarge(_) | ReadError(_))) => fail("expected TooLarge(17)"),
   }
   match write_and_read(files, b"\xff", 1) {
     Error(Read(ReadError(NotUtf8))) => {},
-    _ => fail("expected NotUtf8"),
+    Ok(_) | Error(Setup(_) | Read(TooLarge(_) | ReadError(Io(_)))) => fail("expected NotUtf8"),
   }
   if !bounded_copy(text, 256) || bounded_copy(text, 8) {
     fail("unexpected byte bound verdict")
@@ -919,11 +919,11 @@ fn simd_and_step_budget() -> Result[(), ()] {
   }
   match bounded_count(sample, 1000) {
     Ok(17) => {},
-    _ => fail("expected bounded count to finish"),
+    Ok(_) | Error(OutOfTime(_)) => fail("expected bounded count to finish"),
   }
   match bounded_count(sample, 2) {
     Error(OutOfTime(..)) => Ok(()),
-    _ => fail("expected OutOfTime under 2 steps"),
+    Ok(_) => fail("expected OutOfTime under 2 steps"),
   }
 }
 ```

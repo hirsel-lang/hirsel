@@ -868,7 +868,7 @@ fn k(take b: Box[Option[String]]) -> String {
 ```
 ```hirsel
 fn f(take o: Option[String]) -> String {
-  match o { Some(s) if string.byte_len(s) > 0 => take s, _ => string.new() }  // refused: OWN-15
+  match o { Some(s) if string.byte_len(s) > 0 => take s, Some(_) | None => string.new() }  // refused: OWN-15
 }
 ```
 ```hirsel
@@ -884,14 +884,14 @@ fn first_text(mut xs: List[Source]) {
 type Source = Text(String) | Count(u64)
 fn long(src: Source) -> bool { match src { Text(s) => string.byte_len(s) > 3, Count(_) => false } }
 fn bump_long(mut src: Source) {
-  match src { Text(mut s) if long(src) && string.byte_len(s) > 3 => string.push(mut s, "!"), _ => {} }
+  match src { Text(mut s) if long(src) && string.byte_len(s) > 3 => string.push(mut s, "!"), Count(_) => {} }
 }
 ```
 ```hirsel
 type Source = Text(String) | Count(u64)
 fn grew(mut s: String) -> bool { string.push(mut s, "!"); true }
 fn lend_early(mut src: Source) {
-  match src { Text(mut s) if grew(mut s) => {}, _ => {} }   // refused: LANG-17, a guard lends mut
+  match src { Text(mut s) if grew(mut s) => {}, Count(_) => {} }   // refused: LANG-17, a guard lends mut
 }
 ```
 ```hirsel
@@ -903,7 +903,7 @@ fn bump_view(src: Source) {
 ```hirsel
 type Pair = Both(String, Option[String])
 fn mixed(mut p: Pair) {
-  match p { Both(mut a, Some(take b)) => {}, _ => {} }   // refused: OWN-15, takes and lends
+  match p { Both(mut a, Some(take b)) => {}, Both(_, None) => {} }   // refused: OWN-15, takes and lends
 }
 ```
 ```hirsel

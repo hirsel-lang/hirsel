@@ -689,7 +689,7 @@ fn tries(n: u64) -> Result[u64, OutOfTime] {
   bound steps 1000 {
     match isolate(fn() -> u64 { let mut i: u64 = 0; while i < n { i += 1 }; i }) {
       Ok(Ok(i)) => i,
-      _ => 0,                          // never reached by the bound's OutOfTime, which passes this isolate
+      Ok(Error(_)) | Error(_) => 0,     // never reached by the bound's OutOfTime, which passes this isolate
     }
   }                                    // Error(OutOfTime(steps: 1000)) when the loop runs out
 }

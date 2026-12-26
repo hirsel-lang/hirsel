@@ -500,7 +500,7 @@ fn ten() -> u64 { spend(steps 10) }
 ```
 ```hirsel
 type Source = Text(String) | Count(u64)
-fn bump(mut src: Source) { match src { Count(mut n) => { n += 1 }, _ => {} } }
+fn bump(mut src: Source) { match src { Count(mut n) => { n += 1 }, Text(_) => {} } }
 ```
 ```hirsel
 fn run(f: scoped[view] fn() -> u64) -> u64 { f() }

@@ -63,7 +63,7 @@ fn check(f: Foreign[api.Acc]) {
     let mut s = host.Tally(n: 12)
     match native.push(f, mut s, 9) {
         Error(RequestedExit(code)) => assert(code == 7 && s.n == 21),
-        _ => fail("expected a requested exit"),
+        Ok(_) | Error(Unreachable | MemoryOutOfBounds | TableOutOfBounds | IndirectCallToNull | BadSignature | IntegerOverflow | IntegerDivisionByZero | BadConversionToInteger | StackOverflow | RequestedTrap) => fail("expected a requested exit"),
     }
 }
 ```

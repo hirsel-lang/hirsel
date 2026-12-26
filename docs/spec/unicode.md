@@ -135,7 +135,7 @@ fn is_symbol(c: char) -> bool {
         Sc => true,
         Sk => true,
         So => true,
-        _ => false,
+        Lu | Ll | Lt | Lm | Lo | Mn | Mc | Me | Nd | Nl | No | Pc | Pd | Ps | Pe | Pi | Pf | Po | Zs | Zl | Zp | Cc | Cf | Co | Cn => false,
     }
 }
 ```

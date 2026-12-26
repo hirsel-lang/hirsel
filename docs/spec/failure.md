@@ -398,7 +398,7 @@ fn run(db: Map[u64, u64], step: own fn(Map[u64, u64], mut Map[u64, u64])) -> Res
 fn copy_or_empty(s: String) -> String {
   match isolate(fn() -> String { string.from(s) }) {   // a refused copy is caught here
     Ok(Ok(t)) => t,
-    _ => string.new(),
+    Ok(Error(_)) | Error(_) => string.new(),
   }
 }
 ```
@@ -432,7 +432,7 @@ fn count(xs: List[u64]) -> u64 {
 fn guard(f: scoped fn() -> u64) -> u64 {
   match isolate(fn() -> u64 { f() }) {            // refused: FAIL-16, f's descriptor is not known here
     Ok(Ok(v)) => v,
-    _ => 0,
+    Ok(Error(_)) | Error(_) => 0,
   }
 }
 ```
@@ -596,11 +596,11 @@ fn depth_or_half(n: u64) -> u64 {
           Stack => match isolate(fn() -> u64 { depth(n / 2) }) {
             Ok(Ok(d)) => return d,
             Ok(Error(second)) => {
-              for b in second { match b.kind { Stack => return 0, _ => {} } }
+              for b in second { match b.kind { Stack => return 0, Overflow | Bounds | Division | Unwrap | Fail(_) | Cancelled | Capacity(_) | OutOfTime(_) => {} } }
             },
             Error(_) => {},
           },
-          _ => {},
+          Overflow | Bounds | Division | Unwrap | Fail(_) | Cancelled | Capacity(_) | OutOfTime(_) => {},
         }
       }
       0
