@@ -212,6 +212,9 @@ pub opaque type WorkerProcess[P] {
     released: bool
 }
 
+/// The largest pinned compiler that the host seals: the resident or `packed-place`.
+pub const COMPILER_IMAGE_MAX: u64 = 268435456
+
 pub fn sealed(
     f: Foreign[ops.pack.Host],
     input: Descriptor,
@@ -225,11 +228,61 @@ pub fn sealed(
         || expected.size > limit {
         return Error("unsafe worker executable")
     }
-    let data = read_image(input, expected)?
-    if std.sha256.hash(data) != digest {
+    ops.pack.checked_file(input, expected) ?=> |_| "worker metadata mismatch"
+    let mut draft = ops.pack.draft(f) ?=> |_| "worker seal failed"
+    let mut hash = std.sha256.start()
+    let mut chunk: Bytes = []
+    let mut at = 0u64
+    while at < expected.size {
+        read_chunk(input, at, expected.size, mut chunk)?
+        ops.pack.append(mut draft, chunk) ?=> |_| "worker seal failed"
+        std.sha256.add(mut hash, chunk, 0, list.len(chunk))
+        at += list.len(chunk)
+    }
+    ops.pack.checked_file(input, expected) ?=> |_| "worker metadata changed"
+    if std.sha256.finish(hash) != digest {
         return Error("worker digest mismatch")
     }
-    Ok(ops.pack.seal(f, data) ?=> |_| "worker seal failed")
+    seal_draft(take draft, digest)
+}
+
+/// Seals a draft and reads it back: the image must hold exactly the bytes behind `digest`.
+fn seal_draft(take draft: ops.pack.Draft, digest: Hash) -> Result[ops.pack.Image, String] waits {
+    let image = ops.pack.finish(take draft) ?=> |_| "worker seal failed"
+    let mut hash = std.sha256.start()
+    let mut chunk: Bytes = []
+    list.fill(mut chunk, 65536, 0)
+    let mut at = 0u64
+    loop {
+        let n = ops.pack.read_image(image, at, mut chunk) ?=> |_| "worker seal failed"
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut hash, chunk, 0, n)
+        at += n
+    }
+    if std.sha256.finish(hash) != digest {
+        return Error("sealed worker digest mismatch")
+    }
+    Ok(take image)
+}
+
+/// Seals bytes the host already holds.
+pub fn seal_bytes(f: Foreign[ops.pack.Host], data: Bytes) -> Result[ops.pack.Image, String] waits {
+    let mut draft = ops.pack.draft(f) ?=> |_| "worker seal failed"
+    ops.pack.append(mut draft, data) ?=> |_| "worker seal failed"
+    seal_draft(take draft, std.sha256.hash(data))
+}
+
+fn read_chunk(input: Descriptor, at: u64, size: u64, mut chunk: Bytes) -> Result[(), String] waits {
+    list.clear(mut chunk)
+    list.fill(mut chunk, std.order.min(65536u64, size - at), 0)
+    let n = ops.pack.read_at(input, at, mut chunk) ?=> |_| "worker read failed"
+    if n == 0 || n > list.len(chunk) {
+        return Error("worker read truncated")
+    }
+    list.truncate(mut chunk, n)
+    Ok(())
 }
 
 pub fn read_image(input: Descriptor, expected: ops.pack.Metadata) -> Result[Bytes, String] waits {
@@ -238,13 +291,8 @@ pub fn read_image(input: Descriptor, expected: ops.pack.Metadata) -> Result[Byte
     list.try_reserve(mut data, expected.size) ?=> |_| "worker image too large"
     let mut chunk: Bytes = []
     while list.len(data) < expected.size {
-        list.clear(mut chunk)
-        list.fill(mut chunk, std.order.min(65536u64, expected.size - list.len(data)), 0)
-        let n = ops.pack.read_at(input, list.len(data), mut chunk) ?=> |_| "worker read failed"
-        if n == 0 || n > list.len(chunk) {
-            return Error("worker read truncated")
-        }
-        list.append(mut data, list.slice(chunk, 0, n))
+        read_chunk(input, list.len(data), expected.size, mut chunk)?
+        list.append(mut data, chunk)
     }
     ops.pack.checked_file(input, expected) ?=> |_| "worker metadata changed"
     Ok(take data)
