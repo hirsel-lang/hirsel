@@ -2667,3 +2667,221 @@ fn adversarial_rfc8878_wire_fuzz_oracle() {
     result.unwrap(decode_frame(mut fdec, mut out_f, valid_csum))
     assert(out_f == b"hello zstd checksum verification payload!")
 }
+
+@test
+fn streaming_multiframe_resets_frame_last_and_tables() {
+    let mut f1: Bytes = list.new()
+    list.append(mut f1, b"\x28\xb5\x2f\xfd\x00\x00")
+    push_block_hdr(mut f1, 5, 1, true)
+    list.push(mut f1, b'A')
+
+    let mut f2: Bytes = list.new()
+    list.append(mut f2, b"\x28\xb5\x2f\xfd\x00\x00")
+    push_block(mut f2, 0, false, b"0123456789abcdef")
+    push_block_hdr(mut f2, 4, 1, false)
+    list.push(mut f2, b'Z')
+    let b3 = build_rle_compressed_block(b"!", 1, 1, 4, 1, b"\x17")
+    push_block(mut f2, 2, true, b3)
+
+    let expected_f1 = b"AAAAA"
+    let expected_f2 = b"0123456789abcdefZZZZ!1234"
+    let mut expected_both: Bytes = list.new()
+    list.append(mut expected_both, expected_f1)
+    list.append(mut expected_both, expected_f2)
+
+    let mut d = decoder(1024, 4096, None())
+    let mut out: Bytes = list.with_capacity(4096)
+    let s1 = result.unwrap(decode_step(mut d, mut out, f1, 0, list.len(f1)))
+    assert(s1.stop == Done && s1.consumed == list.len(f1) && out == expected_f1)
+    assert(d.state.frame.last)
+
+    let s2_hdr = result.unwrap(decode_step(mut d, mut out, f2, 0, 6))
+    assert(s2_hdr.stop == NeedInput && s2_hdr.consumed == 6 && s2_hdr.produced == 0)
+    assert(
+        match d.state.phase {
+            BlockHeader() => true,
+            _ => false,
+        },
+    )
+    assert(!d.state.frame.last)
+
+    let mut pos: u64 = 6
+    let mut finished = false
+    while pos < list.len(f2) {
+        let step = result.unwrap(decode_step(mut d, mut out, f2, pos, pos + 1))
+        assert(step.consumed == 1)
+        pos += step.consumed
+        if step.stop == Done {
+            finished = true
+        } else {
+            assert(step.stop == NeedInput)
+        }
+    }
+    assert(finished && out == expected_both && d.state.frame.last)
+
+    reset_decoder(mut d, 4096)
+    assert(!d.state.frame.last)
+
+    let mut wire_skip: Bytes = list.new()
+    list.append(mut wire_skip, f1)
+    list.append(mut wire_skip, b"\x50\x2a\x4d\x18\x02\x00\x00\x00hi")
+    list.append(mut wire_skip, f2)
+    let mut direct_out: Bytes = list.new()
+    result.unwrap(decode(mut direct_out, wire_skip, 4096, 1024))
+    assert(direct_out == expected_both)
+    for chunk_sz in [1u64, 2u64, 3u64, 7u64, list.len(wire_skip)] {
+        let mut sd = decoder(1024, 4096, None())
+        let mut sout: Bytes = list.with_capacity(4096)
+        let mut sc: Bytes = list.with_capacity(13)
+        let mut at: u64 = 0
+        let mut hi: u64 = 0
+        let total = list.len(wire_skip)
+        let mut frames: u64 = 0
+        while at < total {
+            if hi == at {
+                hi = smaller(total, hi + chunk_sz)
+            }
+            list.clear(mut sc)
+            let st = result.unwrap(decode_step(mut sd, mut sc, wire_skip, at, hi))
+            list.append(mut sout, sc)
+            at += st.consumed
+            match st.stop {
+                Done() => {
+                    frames += 1
+                },
+                NeedInput() => {
+                    assert(hi < total)
+                    hi = smaller(total, hi + chunk_sz)
+                },
+                NeedOutput() => {},
+            }
+        }
+        assert(frames == 3 && sout == expected_both)
+    }
+
+    let dict_wire =
+        b"\x28\xb5\x2f\xfd\x20\x46\xad\x00\x00\x18\x00\x00\x00\x04\x00\x71\x0f\x0c\x00\x00\xf0\x1a\x0c\x00\x00\xf0\x00\x10\x70\x43"
+    let mut dict_content: Bytes = list.with_capacity(33554426)
+    list.append(mut dict_content, b"abcdefghijkl")
+    list.fill(mut dict_content, 33554414, 0)
+    let dict = Dictionary(
+        state: DictionaryState(id: 0, content: take dict_content, tables: empty_tables()),
+    )
+    let mut two_dict: Bytes = list.with_capacity(list.len(dict_wire) * 2)
+    list.append(mut two_dict, dict_wire)
+    list.append(mut two_dict, dict_wire)
+    let mut expected_dict: Bytes = list.new()
+    result.unwrap(decode_with(dict, mut expected_dict, two_dict, 256, 70))
+    assert(list.len(expected_dict) == 140)
+
+    let mut dd = decoder(70, 256, Some(take dict))
+    let mut dout: Bytes = list.with_capacity(256)
+    let ds1 = result.unwrap(decode_step(mut dd, mut dout, dict_wire, 0, list.len(dict_wire)))
+    assert(ds1.stop == Done && ds1.produced == 70 && dd.state.frame.last)
+    let ds2_hdr = result.unwrap(decode_step(mut dd, mut dout, dict_wire, 0, 6))
+    assert(ds2_hdr.stop == NeedInput && ds2_hdr.consumed == 6 && !dd.state.frame.last)
+    let ds2 = result.unwrap(decode_step(mut dd, mut dout, dict_wire, 6, list.len(dict_wire)))
+    assert(ds2.stop == Done && ds2.produced == 70 && dout == expected_dict)
+}
+
+@test
+fn direct_block_arms_and_block_header_precedence() {
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, b"\x28\xb5\x2f\xfd\x00\x00")
+    push_block(mut wire, 0, false, b"")
+    push_block(mut wire, 0, false, b"raw-prefix:")
+    push_block_hdr(mut wire, 0, 1, false)
+    list.push(mut wire, b'X')
+    push_block_hdr(mut wire, 6, 1, false)
+    list.push(mut wire, b'R')
+    push_block(mut wire, 2, false, b"\x82\x00\x01\x80\x10\xaa\x01\x00")
+    push_block(mut wire, 2, false, b"\x19X\x00")
+    push_block(mut wire, 2, false, b"\x18abc\x00")
+    push_block(mut wire, 2, true, build_rle_compressed_block(b"!", 1, 1, 4, 1, b"\x17"))
+
+    let expected = b"raw-prefix:RRRRRR\x01\x00\x01\x00\x01\x00\x01\x00XXXabc!RRRR"
+    let info = result.unwrap(frame_info(wire))
+    assert(info.frame_len == list.len(wire))
+
+    let mut out_decode: Bytes = list.new()
+    result.unwrap(decode(mut out_decode, wire, 1024, 1024))
+    assert(out_decode == expected)
+
+    let mut d = decoder(1024, 1024, None())
+    let mut out_frame: Bytes = list.with_capacity(1024)
+    result.unwrap(result.unwrap(
+        bound bytes 0 {
+            decode_frame(mut d, mut out_frame, wire)
+        },
+    ))
+    assert(out_frame == expected)
+
+    for chunk_sz in [1u64, 7u64, list.len(wire)] {
+        assert(result.unwrap(stream_decode_chunks(wire, 1024, 1024, chunk_sz, 11)) == expected)
+    }
+
+    let mut cap_dec = result.unwrap(try_decoder(10, 1024, 16))
+    let mut scratch_out: Bytes = list.with_capacity(1024)
+
+    let mut reserved_oversize: Bytes = list.new()
+    list.append(mut reserved_oversize, b"\x28\xb5\x2f\xfd\x00\x00")
+    push_block_hdr(mut reserved_oversize, 2048, 3, true)
+    expect_err(frame_info(reserved_oversize), Corrupt())
+    expect_err(decode(mut scratch_out, reserved_oversize, 1024, 1024), Corrupt())
+    expect_err(decode_frame(mut cap_dec, mut scratch_out, reserved_oversize), Corrupt())
+    reset_decoder(mut cap_dec, 1024)
+    expect_zerr(
+        decode_step(
+            mut cap_dec,
+            mut scratch_out,
+            reserved_oversize,
+            0,
+            list.len(reserved_oversize),
+        ),
+        Corrupt(),
+    )
+
+    for kind in [0u64, 1u64, 2u64] {
+        let mut oversize: Bytes = list.new()
+        list.append(mut oversize, b"\x28\xb5\x2f\xfd\x00\x00")
+        push_block_hdr(mut oversize, 2048, kind, true)
+        expect_err(frame_info(oversize), BlockOversize())
+        expect_err(decode(mut scratch_out, oversize, 1024, 1024), BlockOversize())
+        expect_err(decode_frame(mut cap_dec, mut scratch_out, oversize), BlockOversize())
+        reset_decoder(mut cap_dec, 1024)
+        expect_zerr(
+            decode_step(mut cap_dec, mut scratch_out, oversize, 0, list.len(oversize)),
+            BlockOversize(),
+        )
+    }
+
+    for kind in [0u64, 2u64] {
+        let mut over_cap: Bytes = list.new()
+        list.append(mut over_cap, b"\x28\xb5\x2f\xfd\x00\x00")
+        push_block_hdr(mut over_cap, 32, kind, true)
+        list.fill(mut over_cap, 32, 0)
+        let ok_info = result.unwrap(frame_info(over_cap))
+        assert(ok_info.frame_len == list.len(over_cap))
+        expect_err(decode_frame(mut cap_dec, mut scratch_out, over_cap), TooLarge())
+        reset_decoder(mut cap_dec, 1024)
+        expect_zerr(
+            decode_step(mut cap_dec, mut scratch_out, over_cap, 0, list.len(over_cap)),
+            TooLarge(),
+        )
+    }
+
+    let mut rle_ok: Bytes = list.new()
+    list.append(mut rle_ok, b"\x28\xb5\x2f\xfd\x00\x00")
+    push_block_hdr(mut rle_ok, 32, 1, true)
+    list.push(mut rle_ok, b'k')
+    let mut expected_rle: Bytes = list.with_capacity(32)
+    list.fill(mut expected_rle, 32, b'k')
+    list.clear(mut scratch_out)
+    result.unwrap(decode_frame(mut cap_dec, mut scratch_out, rle_ok))
+    assert(scratch_out == expected_rle)
+    reset_decoder(mut cap_dec, 1024)
+    list.clear(mut scratch_out)
+    let rle_step = result
+        .unwrap(decode_step(mut cap_dec, mut scratch_out, rle_ok, 0, list.len(rle_ok)))
+    assert(rle_step.stop == Done && scratch_out == expected_rle)
+}
