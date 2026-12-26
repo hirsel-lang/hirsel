@@ -250,6 +250,10 @@ changes" section shows the comparison under way and how the last ones ended, and
 
 ## The edit loop
 
+For a single-kit measurement through executable output, see
+[edit-loop](edit-loop/README.md). It pairs no-op builds with real source edits in
+hjq, Codebase and Ramshoot and checks each answer byte for byte.
+
 The `edits` job times what a developer waits for: the first answer of a check, one selected test and,
 for the compiler's own source, a candidate that is ready to land. It compares an earlier commit with
 the last qualified one, on the same sources, with `suites/workflow/compiler.json` and

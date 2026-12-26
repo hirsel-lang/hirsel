@@ -1,0 +1,174 @@
+fn measure(
+    h: Host,
+    dir: String,
+    t: Target,
+    source: String,
+    expected: String,
+    warm: bool,
+) -> Result[Sample, String] waits {
+    let mut args: List[String] = ["build"]
+    for word in t.build_args {
+        list.push(mut args, clone(word))
+    }
+    for word in ["--release", "--locked", "--json", "--report-phases", "-o", "program"] {
+        list.push(mut args, clone(word))
+    }
+    let built = capture(h, dir, h.hirsel, args, [])?
+    if warm && t.name == "hirsel-codebase" {
+        let _ = capture(h, dir, "./program", ["init", "data", "example"], [])?
+    }
+    let run = capture(h, dir, "./program", t.argv, [])?
+    verify(expected, run.text)?
+    Ok(Sample(
+        file_sha256: std.sha256.hex(string.as_bytes(source)),
+        stdout_sha256: std.sha256.hex(string.as_bytes(run.text)),
+        oracle_pass: true,
+        build_ns: built.ns,
+        start_ns: run.ns,
+        total_ns: built.ns + run.ns,
+        report: report(built.text)?,
+    ))
+}
+
+fn benchmark(h: Host, dir: String, t: Target) -> Result[Row, String] waits {
+    let revision = unpack(h, t.archive, dir)?
+    let path = "\(dir)/\(t.file)"
+    let lock = read_text(h.root, "\(dir)/hirsel.lock")?
+    let original = read_text(h.root, path)?
+    let warm = measure(h, dir, t, original, t.original.expected, true)?
+    let mut state = clone(t.original)
+    let mut source = clone(original)
+    let mut controls: List[Sample] = []
+    let mut edits: List[Sample] = []
+    for next in t.edits {
+        let control = measure(h, dir, t, source, state.expected, false)?
+        if next.expected == state.expected {
+            return Error("unchanged edit oracle")
+        }
+        let changed = patch(source, state.source, next.source)?
+        std.file.write(h.root, path, string.as_bytes(changed)) ?=> |_| "cannot edit \(path)"
+        let edited = measure(h, dir, t, changed, next.expected, false)?
+        list.push(mut controls, take control)
+        list.push(mut edits, take edited)
+        state = clone(next)
+        source = take changed
+    }
+    let restored = patch(read_text(h.root, path)?, state.source, t.original.source)?
+    if restored != original || read_text(h.root, "\(dir)/hirsel.lock")? != lock {
+        return Error("source did not round-trip or lock changed")
+    }
+    std.file.write(h.root, path, string.as_bytes(restored)) ?=> |_| "cannot revert \(path)"
+    let noop = summarize(take controls)
+    let edit = summarize(take edits)
+    let a: f64 = float.from_int(option.unwrap(noop.total_ns).median) / 1000000.0
+    let b: f64 = float.from_int(option.unwrap(edit.total_ns).median) / 1000000.0
+    Ok(Row(
+        workload: "\(t.name)/edit",
+        metric: "wall_ms",
+        unit: "ms",
+        higher_is_better: false,
+        hirsel_num: b,
+        hirsel_display: "\(b) ms",
+        peer_name: "no-op",
+        peer_num: a,
+        peer_display: "\(a) ms",
+        ratio_display: "\(b / a)x edit / no-op",
+        target: clone(t),
+        git_sha: take revision,
+        lock_sha256: std.sha256.hex(string.as_bytes(lock)),
+        warm: take warm,
+        noop: take noop,
+        edit: take edit,
+    ))
+}
+
+fn execute(h: Host, only: String) -> Result[String, String] waits {
+    let compiler = kit(h)?
+    let initial = load1(h)?
+    let mut rows: List[Row] = []
+    for t in [hjq(), codebase(), ramshoot()] {
+        if only != "" && only != t.name {
+            continue
+        }
+        let mut dir = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 32)
+        string.push(mut dir, "edit-loop-")
+        let _ = std.dir.create_temp(h.root, mut dir) ?=> |_| "cannot create scratch directory"
+        let outcome = benchmark(h, dir, t)
+        std.dir.remove_all(h.root, dir) ?=> |_| "cannot remove \(dir)"
+        let row = outcome ?=> |why| "\(t.name): \(why)"
+        list.push(mut rows, take row)
+    }
+    if list.is_empty(rows) {
+        return Error("unknown target \(only)")
+    }
+    if kit(h)? != compiler {
+        return Error("shared kit changed during the run")
+    }
+    let driver = clone(rows[0].warm.report.native.plan.tools.driver)
+    let mut identity = string.from("edit-loop/v1")
+    let mut hits = 0u64
+    for row in rows {
+        string.push(mut identity, "/\(row.target.name)@\(row.git_sha)")
+        hits += row.edit.executable_hits
+        if row.warm.report.native.plan.tools.driver != driver {
+            return Error("driver changed between targets")
+        }
+        for series in [clone(row.noop), clone(row.edit)] {
+            for s in series.samples {
+                if s.report.native.plan.tools.driver != driver {
+                    return Error("driver changed during measurement")
+                }
+            }
+        }
+    }
+    let stamp = info(h, "date", ["-u", "+%FT%TZ %s"])?
+    let Some((utc, unix)) = std.string.split_once(stamp, " ") else {
+        return Error("expected UTC date and epoch")
+    }
+    let receipt = Receipt(
+        schema: "hirsel-perf-live/v1",
+        suite: "edit-loop",
+        tier: "coarse",
+        max_age_min: 180,
+        workload_identity: take identity,
+        host: info(h, "uname", ["-n"])?,
+        os: info(h, "uname", ["-srm"])?,
+        cpu: field(h, "/proc/cpuinfo", "model name")?,
+        cpus: field(h, "/proc/self/status", "Cpus_allowed_list")?,
+        hirsel_sha: clone(compiler.revision),
+        kit_sha256: clone(compiler.sha256),
+        driver_digest: clone(driver),
+        measured_at_utc: clone(utc),
+        measured_epoch: int.parse_uint(unix, 10) ?=> |_| "invalid epoch",
+        load1: initial,
+        load1_end: load1(h)?,
+        status: "ok",
+        qualified: false,
+        headline: "Five pairs per target, \(hits) edited executable hits across \(list.len(rows)) targets",
+        notes: "Release build --locked --json --report-phases plus command through exit. Nanoseconds. Missing phases are unreported. Emit is codegen. Relinked counts rewritten members.",
+        rows: take rows,
+    )
+    encode(receipt)
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let (Some(mode), Some(binary)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("usage: edit-loop --json /path/to/hirsel [hjq|hirsel-codebase|ramshoot]")
+    }
+    if mode != "--json" || !string.starts_with(binary, "/") || args.len(argv) > 3 {
+        return Error("expected --json, absolute path to hirsel and optional target")
+    }
+    let only = match args.get(argv, 2) {
+        Some(name) => clone(name),
+        None => "",
+    }
+    let h = Host(root: root, clock: clock, exec: exec, hirsel: clone(binary))
+    stdout.write_line(out, execute(h, only)?) ?=> |_| "cannot write receipt"
+    Ok(())
+}
