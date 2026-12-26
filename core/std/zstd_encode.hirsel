@@ -172,6 +172,15 @@ fn encode_offset_value(lit_len: u64, dist: u64, mut reps: Inline[u64, 3]) -> u64
 
 fn shared(data: Bytes, a: u64, b: u64, limit: u64) -> u64 noalloc {
     let mut n: u64 = 0
+    while int.wrapping_add(n, 32) <= limit {
+        let x: Simd[u8, 32] = list.lanes(data, int.wrapping_add(a, n))
+        let y: Simd[u8, 32] = list.lanes(data, int.wrapping_add(b, n))
+        let mask = simd.bitmask(simd.eq(x, y)) ^ 0xffffffff
+        if mask != 0 {
+            return int.wrapping_add(n, int.widen(int.trailing_zeros(mask)))
+        }
+        n = int.wrapping_add(n, 32)
+    }
     while int.wrapping_add(n, 8) <= limit {
         let x: u64 = list.word_le(data, int.wrapping_add(a, n))
         let y: u64 = list.word_le(data, int.wrapping_add(b, n))
@@ -664,17 +673,42 @@ fn encode_sequences_at(
         if pos >= max_out_len {
             return false
         }
-        let p: u64 = list.word_le(seqs, seq_off)
-        let ll = p & 0x3ffff
-        let ml = (p >> 18) & 0x3ffff
-        let ov = p >> 36
         let c32: u32 = list.word_le(seq_codes, code_at)
         let c64: u64 = int.widen(c32)
         let lc = c64 & 63
         let oc = (c64 >> 8) & 63
         let mc = (c64 >> 16) & 63
-        // Invariant: bits <= 7; FSE (<=26) + LL (<=16) brings total to <= 49.
         let nb_of = int.wrapping_add(st_of, int.widen(ct_of.delta_nb[oc])) >> 16
+        let nb_ml = int.wrapping_add(st_ml, int.widen(ct_ml.delta_nb[mc])) >> 16
+        let nb_ll = int.wrapping_add(st_ll, int.widen(ct_ll.delta_nb[lc])) >> 16
+        // LL < 16 and ML < 32 have no extra bits. If OF is zero and
+        // only ML emits state bits, no sequence payload needs to be loaded.
+        if ((c64 & 0x20ff30) | nb_of | nb_ll) == 0 {
+            st_of = int.widen(
+                ct_of.state_table[int.wrapping_add(st_of, int.widen(ct_of.delta_fs[0])) & 511],
+            )
+            st_ll = int.widen(
+                ct_ll.state_table[int.wrapping_add(st_ll, int.widen(ct_ll.delta_fs[lc])) & 511],
+            )
+            let width: u32 = int.truncate(nb_ml)
+            acc |= int.wrapping_shl(
+                st_ml & int.wrapping_sub(int.wrapping_shl(1u64, width), 1),
+                int.truncate(bits),
+            )
+            bits = int.wrapping_add(bits, nb_ml)
+            st_ml = int.widen(
+                ct_ml.state_table[
+                    int.wrapping_add(int.wrapping_shr(st_ml, width), int.widen(ct_ml.delta_fs[mc]))
+                        & 511
+                ],
+            )
+            list.set_word_le(mut block_tmp, pos, acc)
+            let nb = bits >> 3
+            pos = int.wrapping_add(pos, nb)
+            bits &= 7
+            acc = int.wrapping_shr(acc, int.truncate(nb << 3))
+            continue
+        }
         let nb_of32: u32 = int.truncate(nb_of)
         acc |= int.wrapping_shl(
             st_of & int.wrapping_sub(int.wrapping_shl(1u64, nb_of32), 1),
@@ -687,7 +721,6 @@ fn encode_sequences_at(
                     & 511
             ],
         )
-        let nb_ml = int.wrapping_add(st_ml, int.widen(ct_ml.delta_nb[mc])) >> 16
         let nb_ml32: u32 = int.truncate(nb_ml)
         acc |= int.wrapping_shl(
             st_ml & int.wrapping_sub(int.wrapping_shl(1u64, nb_ml32), 1),
@@ -700,7 +733,6 @@ fn encode_sequences_at(
                     & 511
             ],
         )
-        let nb_ll = int.wrapping_add(st_ll, int.widen(ct_ll.delta_nb[lc])) >> 16
         let nb_ll32: u32 = int.truncate(nb_ll)
         acc |= int.wrapping_shl(
             st_ll & int.wrapping_sub(int.wrapping_shl(1u64, nb_ll32), 1),
@@ -713,28 +745,33 @@ fn encode_sequences_at(
                     & 511
             ],
         )
-        let ll_e = ll_enc[lc]
-        acc |= int.wrapping_shl(int.wrapping_sub(ll, ll_e & 0xffffffff), int.truncate(bits))
-        bits = int.wrapping_add(bits, ll_e >> 32)
-        if bits >= 48 {
-            list.set_word_le(mut block_tmp, pos, acc)
-            let nb_fse = bits >> 3
-            pos = int.wrapping_add(pos, nb_fse)
-            bits &= 7
-            acc = int.wrapping_shr(acc, int.truncate(nb_fse << 3))
+        let p: u64 = list.word_le(seqs, seq_off)
+        let ov = p >> 36
+        if c64 & 0x200030 != 0 {
+            let ll = p & 0x3ffff
+            let ml = (p >> 18) & 0x3ffff
+            let ll_e = ll_enc[lc]
+            acc |= int.wrapping_shl(int.wrapping_sub(ll, ll_e & 0xffffffff), int.truncate(bits))
+            bits = int.wrapping_add(bits, ll_e >> 32)
+            if bits >= 48 {
+                list.set_word_le(mut block_tmp, pos, acc)
+                let nb_fse = bits >> 3
+                pos = int.wrapping_add(pos, nb_fse)
+                bits &= 7
+                acc = int.wrapping_shr(acc, int.truncate(nb_fse << 3))
+            }
+            // Now bits <= 47; ML (<=16) brings total to <= 63.
+            let ml_e = ml_enc[mc]
+            acc |= int.wrapping_shl(int.wrapping_sub(ml, ml_e & 0xffffffff), int.truncate(bits))
+            bits = int.wrapping_add(bits, ml_e >> 32)
+            if bits >= 36 {
+                list.set_word_le(mut block_tmp, pos, acc)
+                let nb_mid = bits >> 3
+                pos = int.wrapping_add(pos, nb_mid)
+                bits &= 7
+                acc = int.wrapping_shr(acc, int.truncate(nb_mid << 3))
+            }
         }
-        // Now bits <= 47; ML (<=16) brings total to <= 63.
-        let ml_e = ml_enc[mc]
-        acc |= int.wrapping_shl(int.wrapping_sub(ml, ml_e & 0xffffffff), int.truncate(bits))
-        bits = int.wrapping_add(bits, ml_e >> 32)
-        if bits >= 36 {
-            list.set_word_le(mut block_tmp, pos, acc)
-            let nb_mid = bits >> 3
-            pos = int.wrapping_add(pos, nb_mid)
-            bits &= 7
-            acc = int.wrapping_shr(acc, int.truncate(nb_mid << 3))
-        }
-        // Now bits <= 35; OF extra bits (oc <= 27) brings total to <= 62.
         acc |= int.wrapping_shl(
             int.wrapping_sub(ov, int.wrapping_shl(1u64, int.truncate(oc))),
             int.truncate(bits),
