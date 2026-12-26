@@ -50,6 +50,43 @@ Debian bookworm amd64 and arm64 packages `libwayland-client0 1.21.0-1`,
 `libxkbcommon0 1.5.0-1` and `libpipewire-0.3-0 0.3.65-3+deb12u1`.
 The PipeWire and SPA offsets come from the matching development headers.
 
+### PipeWire registry snapshot
+
+On both Linux targets, add `("registry_enumerate", "pipewire-0.3.registry.enumerate")`
+to the `pipewire-0.3` System row. The `miniaudio/pipewire@1` header is
+
+```hirsel
+pub fn registry_enumerate(f: Foreign[pipewire.StreamService], mut out: Bytes) -> i32 waits
+```
+
+The root package uses `Foreign[miniaudio.Audio]` for the same service.
+`pw_context_connect` selects the daemon at call time using PipeWire's runtime
+directory and remote settings. No `Net` grant is needed. The owner waits up to
+two seconds per core sync, first for globals and then for the bound `default`
+metadata object if present.
+
+Pass an initialized buffer of 20 to 1,048,576 bytes. A positive result gives
+the number of bytes written. Negative results leave the buffer untouched.
+
+| Result | Meaning |
+| --- | --- |
+| -1 | Connection unavailable, including an absent daemon |
+| -2 | Access denied, backend failure or invalid UTF-8 |
+| -3 | Invalid or short buffer |
+| -4 | Scan limit exceeded |
+| -5 | Sync timed out |
+
+Read a little-endian u32 node count. Each node has a little-endian u32
+global ID followed by eight strings in this order, `media.class`, `node.name`,
+`node.description`, `node.nick`, `object.serial`, `audio.channels`, `audio.rate`,
+`node.rate`. The snapshot includes named audio sinks and sources and their
+slash subclasses. Four subject-zero metadata strings follow the nodes in
+order, `default.audio.sink`, `default.audio.source`, `default.configured.audio.sink`,
+`default.configured.audio.source`. Each string has a little-endian u32 byte
+length followed by UTF-8 without a terminator. Missing values have length
+zero. Parse the raw metadata JSON in the package to recover the `name` field.
+The [catalog](system-abi.json) records the storage, event and field limits.
+
 ## Additional native inputs
 
 `native.lock.json` pins the AArch64-hosted Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's
