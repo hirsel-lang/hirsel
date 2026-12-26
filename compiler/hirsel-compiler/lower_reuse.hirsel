@@ -48,6 +48,8 @@ type Sums {
     led: List[bool],
     // The addresses inside the elements of a list.
     element: List[bool],
+    // The list whose elements an address reaches, when that owner is unique.
+    elem_owner: List[u64],
     // The lists whose elements the body reaches.
     list: List[bool],
     // The parameters of the body.
@@ -228,6 +230,7 @@ fn bare_sums(b: ir.Body) -> Sums {
         pause: take pause,
         led: ir.empty_list(),
         element: ir.empty_list(),
+        elem_owner: ir.empty_list(),
         list: ir.empty_list(),
         given: ir.empty_list(),
         given_ptr: ir.empty_list(),
@@ -250,6 +253,7 @@ fn bare_sums(b: ir.Body) -> Sums {
 fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     let n: u64 = int.widen(b.values)
     ir.fill(mut s.element, n, false)
+    ir.fill(mut s.elem_owner, n, PR_NONE)
     ir.fill(mut s.list, n, false)
     ir.fill(mut s.given, n, false)
     for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
@@ -290,10 +294,16 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
                 } else if ir.spelled(b, r, "list_reserve") && row.args.len > 0 {
                     found = true
                     if let ir.ByValue(ptr) = b.args[int.widen(row.args.start)] {
-                        s.list[ir.value_name(ptr)] = true
+                        let ptr = ir.value_name(ptr)
+                        s.list[ptr] = true
+                        s.list[s.base[ptr]] = true
                     }
                     if row.results.len == 1 {
-                        s.element[ir.value_name(b.pool[int.widen(row.results.start)])] = true
+                        let result = ir.value_name(b.pool[int.widen(row.results.start)])
+                        s.element[result] = true
+                        if let ir.ByValue(ptr) = b.args[int.widen(row.args.start)] {
+                            s.elem_owner[result] = s.base[ir.value_name(ptr)]
+                        }
                     }
                 }
             }
@@ -316,7 +326,10 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
             continue
         }
         if let Some(owner) = first_word_of(b, a) {
+            s.list[owner] = true
+            let owner = s.base[owner]
             s.element[v] = true
+            s.elem_owner[v] = owner
             s.list[owner] = true
             found = true
         }
@@ -328,13 +341,21 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     for i in 0u64 .. list.len(b.insts) {
         if let ir.Read(result: r, address: a) = b.insts[i] {
             if let Some(owner) = first_word_of(b, a) && s.list[owner] {
+                let owner = s.base[owner]
                 s.element[ir.value_name(r)] = true
+                s.elem_owner[ir.value_name(r)] = owner
             }
         }
     }
     for v in 0u64 .. n {
         if s.element[s.base[v]] {
             s.element[v] = true
+            if s.elem_owner[v] == PR_NONE {
+                s.elem_owner[v] = s.elem_owner[s.base[v]]
+            } else if s.elem_owner[s.base[v]] != PR_NONE
+                && s.elem_owner[v] != s.elem_owner[s.base[v]] {
+                s.elem_owner[v] = PR_NONE
+            }
         }
     }
     element_params(b, mut s, mut notes)
@@ -426,10 +447,92 @@ fn element_params(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     for v in 0u64 .. n {
         s.element[v] = s.element[v] || met[s.base[v]]
     }
+    let mut owners: List[u64] = clone(s.elem_owner)
+    for _ in 0u64 .. ELEMENT_ROUNDS {
+        let mut next: List[u64] = clone(owners)
+        let mut candidate: List[u64] = ir.empty_list()
+        let mut seen: List[bool] = ir.empty_list()
+        let mut ambiguous: List[bool] = ir.empty_list()
+        ir.fill(mut candidate, n, PR_NONE)
+        ir.fill(mut seen, n, false)
+        ir.fill(mut ambiguous, n, false)
+        for e in b.edges {
+            let params = b.blocks[int.widen(e.target.id)].params
+            for k in 0u64 .. int.widen(params.len) {
+                let p = ir.value_name(b.pool[int.widen(params.start) + k])
+                if !met[p] {
+                    continue
+                }
+                if k >= int.widen(e.args.len) {
+                    ambiguous[p] = true
+                    continue
+                }
+                let arg = ir.value_name(b.pool[int.widen(e.args.start) + k])
+                if !inside_elements(s, met, arg) {
+                    ambiguous[p] = true
+                    continue
+                }
+                let owner = element_owner_of(s, owners, arg)
+                if owner == PR_NONE {
+                    ambiguous[p] = true
+                } else if !seen[p] {
+                    candidate[p] = owner
+                    seen[p] = true
+                } else if candidate[p] != owner {
+                    ambiguous[p] = true
+                }
+            }
+        }
+        let mut stable = true
+        for v in 0u64 .. n {
+            if met[v] {
+                let owner = if !ambiguous[v] && seen[v] {
+                    candidate[v]
+                } else {
+                    PR_NONE
+                }
+                if next[v] != owner {
+                    next[v] = owner
+                    stable = false
+                }
+            } else if next[v] != owners[v] {
+                next[v] = owners[v]
+            }
+        }
+        for v in 0u64 .. n {
+            if s.element[v] && s.base[v] != v {
+                let owner = owners[s.base[v]]
+                if next[v] == PR_NONE {
+                    next[v] = owner
+                } else if owner != PR_NONE && next[v] != owner {
+                    next[v] = PR_NONE
+                }
+            }
+        }
+        owners = take next
+        if stable {
+            break
+        }
+    }
+    s.elem_owner = take owners
 }
 
 fn inside_elements(s: Sums, met: List[bool], v: u64) -> bool {
     s.element[v] || s.element[s.base[v]] || met[s.base[v]]
+}
+
+fn element_owner_of(s: Sums, owners: List[u64], v: u64) -> u64 {
+    if v >= list.len(owners) {
+        return PR_NONE
+    }
+    if owners[v] != PR_NONE {
+        return owners[v]
+    }
+    let base = s.base[v]
+    if base != v && base < list.len(owners) {
+        return owners[base]
+    }
+    PR_NONE
 }
 
 // How a body uses each value but as an address it reads or writes.
@@ -1511,6 +1614,9 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
         && !apart(s, x, y)
         && !apart(s, y, x)
         && !(own_word(s, x) && own_word(s, y) && two_lists(s, x.root, y.root))
+        && !(element_owner(s, x) != PR_NONE
+            && element_owner(s, y) != PR_NONE
+            && two_lists(s, element_owner(s, x), element_owner(s, y)))
         && !(own_word(s, x) && list_word(s, y))
         && !(own_word(s, y) && list_word(s, x))
         && !(own_word(s, x) && elsewhere(s, y, x.root))
@@ -1547,9 +1653,19 @@ fn own_word(s: Sums, x: HeldWord) -> bool {
         && x.offset < LIST_BYTES
 }
 
+fn element_owner(s: Sums, x: HeldWord) -> u64 {
+    if x.root < list.len(s.element) && s.element[x.root] {
+        return s.elem_owner[x.root]
+    }
+    PR_NONE
+}
+
 // Whether growing the list `grown` leaves a word alone: another list's own, or one that
 // holds a list where no elements lie.
 fn outgrown(s: Sums, x: HeldWord, grown: u64) -> bool {
+    if element_owner(s, x) != PR_NONE {
+        return two_lists(s, element_owner(s, x), grown)
+    }
     if own_word(s, x) {
         return two_lists(s, x.root, grown)
     }
