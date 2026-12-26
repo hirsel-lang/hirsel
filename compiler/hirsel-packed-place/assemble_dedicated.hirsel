@@ -63,41 +63,140 @@ pub fn admission_error_text(err: admission.publication.AdmissionError) -> String
     }
 }
 
-// Extract verified loose groups, bodies, and packs from an admitted bundle candidate.
+pkg opaque scoped type Checked {
+    candidate: View[admission.publication.Candidate],
+}
+
+scoped type ObjectSource =
+    Supplied(View[RecipeObjects])
+    | Frozen(View[admission.publication.Candidate])
+
+fn verify_objects(
+    c: admission.publication.Candidate,
+    visit: scoped fn(u8, Inline[u8, 32], Bytes),
+) -> Result[Checked, DedicatedError] in c {
+    for obj in c.recipe.groups {
+        let data = admission.publication.member(c, 2, obj)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
+        visit(2, obj.hash, data)
+    }
+    for obj in c.recipe.packs {
+        let data = admission.publication.member(c, 0, obj)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
+        visit(0, obj.hash, data)
+    }
+    for pair in c.recipe.bodies {
+        if pair.pack == 0 {
+            let data = admission.publication.member(c, 0, pair.body)
+                ?=> |e| AdmissionFailed(admission_error_text(e))
+            let _ = admission.publication.member(c, 1, pair.annex)
+                ?=> |e| AdmissionFailed(admission_error_text(e))
+            visit(1, pair.body.hash, data)
+        }
+    }
+    Ok(Checked(candidate: view c))
+}
+
+fn checked_objects(c: admission.publication.Candidate) -> Result[Checked, DedicatedError] in c {
+    verify_objects(c, scoped fn(_: u8, _: Inline[u8, 32], _: Bytes) {})
+}
+
 pub fn objects_from_candidate(
     c: admission.publication.Candidate,
     mut d: admission.publication.Debit,
 ) -> Result[RecipeObjects, DedicatedError] {
     let mut objects = empty_objects()
-    let r = view c.recipe
-    for i in 0u64 .. list.len(r.groups) {
-        let obj = view r.groups[i]
-        let raw = match admission.publication.member(c, 2, obj) {
-            Ok(data) => clone(data),
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        map.insert(mut objects.groups, obj.hash, take raw)
-    }
-    for i in 0u64 .. list.len(r.packs) {
-        let obj = view r.packs[i]
-        let raw = match admission.publication.member(c, 0, obj) {
-            Ok(data) => clone(data),
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        map.insert(mut objects.packs, obj.hash, take raw)
-    }
-    for i in 0u64 .. list.len(r.bodies) {
-        let pair = view r.bodies[i]
-        if pair.pack == 0 {
-            let raw = match admission.publication.member(c, 0, pair.body) {
-                Ok(data) => clone(data),
-                Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+    let _ = verify_objects(
+        c,
+        scoped fn(kind: u8, hash: Inline[u8, 32], raw: Bytes) {
+            match kind {
+                2 => map.insert(mut objects.groups, hash, clone(raw)),
+                1 => map.insert(mut objects.bodies, hash, clone(raw)),
+                _ => map.insert(mut objects.packs, hash, clone(raw)),
             }
-            map.insert(mut objects.bodies, pair.body.hash, take raw)
-        }
-    }
+        },
+    )?
     let _ = d.decoded
     Ok(take objects)
+}
+
+// A Checked borrow fixes both the verified frame and its sorted directory.
+fn checked_row(
+    held: Checked,
+    kind: u8,
+    obj: admission.publication.ObjectRef,
+) -> Result[u64, admission.publication.AdmissionError] {
+    let rows = view held.candidate.rows
+    let mut lo = 0u64
+    let mut hi = list.len(rows)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let part = view rows[mid]
+        let cmp = if part.key.kind == kind {
+            list.compare_bytes(inline.as_list(part.key.digest), inline.as_list(obj.hash))
+        } else {
+            order.compare(part.key.kind, kind)
+        }
+        match cmp {
+            Less => {
+                lo = mid + 1
+            },
+            Greater => {
+                hi = mid
+            },
+            Equal => {
+                if part.end < part.start
+                    || part.end > list.len(held.candidate.frame)
+                    || part.end - part.start != obj.len {
+                    return Error(admission
+                        .publication
+                        .Hash(admission.publication.digest_key(obj.hash)))
+                }
+                return Ok(mid)
+            },
+        }
+    }
+    Error(admission.publication.Missing(admission.publication.digest_key(obj.hash)))
+}
+
+fn row_bytes(held: Checked, i: u64) -> View[Bytes] in held {
+    let row = view held.candidate.rows[i]
+    list.slice(held.candidate.frame, row.start, row.end)
+}
+
+pkg fn checked_candidate(held: Checked) -> View[admission.publication.Candidate] in held {
+    view held.candidate
+}
+
+pkg fn checked_member(
+    held: Checked,
+    kind: u8,
+    obj: admission.publication.ObjectRef,
+) -> Result[View[Bytes], admission.publication.AdmissionError] in held {
+    Ok(row_bytes(held, checked_row(held, kind, obj)?))
+}
+
+fn group_bytes(
+    objects: ObjectSource,
+    obj: admission.publication.ObjectRef,
+) -> Result[View[Bytes], DedicatedError] in objects {
+    match view objects {
+        Frozen(
+            c,
+        ) => Ok(
+            checked_member(Checked(candidate: c), 2, obj)
+                ?=> |e| AdmissionFailed(admission_error_text(e)),
+        ),
+        Supplied(input) => {
+            let Some(raw) = map.get(input.groups, obj.hash) else {
+                return Error(MissingObject(obj.hash))
+            }
+            if list.len(raw) != obj.len || group_object_hash(raw) != obj.hash {
+                return Error(AdmissionFailed("group object hash or length mismatch"))
+            }
+            Ok(raw)
+        },
+    }
 }
 
 type ResolvedGroup {
@@ -105,29 +204,46 @@ type ResolvedGroup {
     items: List[admission.publication.GroupMember],
 }
 
+type BodyBytes = FrameRow(u64) | LooseBody(Inline[u8, 32]) | InflatedBody(Bytes)
+
+fn loose_bytes(objects: ObjectSource, body: BodyBytes) -> View[Bytes] in objects {
+    match view objects {
+        Frozen(c) => {
+            let FrameRow(i) = body else {
+                fail("missing checked frame row")
+            }
+            let row = view c.rows[i]
+            list.slice(c.frame, row.start, row.end)
+        },
+        Supplied(input) => {
+            let LooseBody(hash) = body else {
+                fail("missing loose body key")
+            }
+            let Some(raw) = map.get(input.bodies, hash) else {
+                fail("missing checked body")
+            }
+            raw
+        },
+    }
+}
+
 type MemberUnit {
-    group: u64,
-    ordinal: u64,
-    raw: Bytes,
+    targets: List[u64],
+    raw: BodyBytes,
     decoded: admission.publication.DecodedBody,
     local_ids: List[Option[u32]],
 }
 
 fn load_groups(
     recipe: admission.publication.Recipe,
-    objects: RecipeObjects,
+    objects: ObjectSource,
     mut d: admission.publication.Debit,
 ) -> Result[(List[ResolvedGroup], Map[Inline[u8, 32], (u64, u64)]), DedicatedError] {
     let total = list.len(recipe.groups) + list.len(recipe.inline_groups)
     let mut groups: List[ResolvedGroup] = list.with_capacity(total)
     for i in 0u64 .. list.len(recipe.groups) {
         let obj = view recipe.groups[i]
-        let Some(raw) = map.get(objects.groups, obj.hash) else {
-            return Error(MissingObject(obj.hash))
-        }
-        if list.len(raw) != obj.len || group_object_hash(raw) != obj.hash {
-            return Error(AdmissionFailed("group object hash or length mismatch"))
-        }
+        let raw = group_bytes(objects, obj)?
         let items = match admission.publication.decode_group(raw, mut d) {
             Ok(take rows) => take rows,
             Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
@@ -157,56 +273,87 @@ fn load_groups(
     Ok((take groups, take addr_to_loc))
 }
 
-fn load_body_bytes(
+fn pack_bytes(
+    objects: ObjectSource,
+    obj: admission.publication.ObjectRef,
+) -> Result[View[Bytes], DedicatedError] in objects {
+    match view objects {
+        Frozen(
+            c,
+        ) => Ok(
+            checked_member(Checked(candidate: c), 0, obj)
+                ?=> |e| AdmissionFailed(admission_error_text(e)),
+        ),
+        Supplied(input) => {
+            let Some(raw) = map.get(input.packs, obj.hash) else {
+                return Error(MissingObject(obj.hash))
+            }
+            if list.len(raw) != obj.len || body_object_hash(raw) != obj.hash {
+                return Error(AdmissionFailed("pack object hash or length mismatch"))
+            }
+            Ok(raw)
+        },
+    }
+}
+
+fn load_pack(
     recipe: admission.publication.Recipe,
-    ref_idx: u64,
-    objects: RecipeObjects,
+    pack_idx: u64,
+    objects: ObjectSource,
     mut packs: Map[u64, admission.publication.Pack],
     mut d: admission.publication.Debit,
-) -> Result[Bytes, DedicatedError] {
-    let pair = view recipe.bodies[ref_idx]
-    if pair.pack == 0 {
-        let Some(raw) = map.get(objects.bodies, pair.body.hash) else {
-            return Error(MissingObject(pair.body.hash))
-        }
-        if list.len(raw) != pair.body.len || body_object_hash(raw) != pair.body.hash {
-            return Error(AdmissionFailed("body object hash or length mismatch"))
-        }
-        return Ok(clone(raw))
-    }
-    let pack_idx = pair.pack - 1
+) -> Result[(), DedicatedError] {
     if pack_idx >= list.len(recipe.packs) {
         return Error(InvalidRecipe("body pack index out of range"))
     }
     if option.is_none(map.get(packs, pack_idx)) {
-        let pack_ref = view recipe.packs[pack_idx]
-        let Some(encoded) = map.get(objects.packs, pack_ref.hash) else {
-            return Error(MissingObject(pack_ref.hash))
-        }
-        if list.len(encoded) != pack_ref.len {
-            return Error(AdmissionFailed("pack length mismatch"))
-        }
-        let inflated = match admission.publication.inflate_pack(encoded, pack_ref.hash, mut d) {
-            Ok(take data) => take data,
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        let decoded_pack = match admission.publication.decode_pack(take inflated, mut d) {
-            Ok(take p) => take p,
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        map.insert(mut packs, pack_idx, take decoded_pack)
+        let obj = view recipe.packs[pack_idx]
+        let encoded = pack_bytes(objects, obj)?
+        let inflated = admission.publication.inflate_pack(encoded, obj.hash, mut d)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
+        let decoded = admission.publication.decode_pack(take inflated, mut d)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
+        map.insert(mut packs, pack_idx, take decoded)
     }
+    Ok(())
+}
+
+fn load_body_bytes(
+    recipe: admission.publication.Recipe,
+    ref_idx: u64,
+    objects: ObjectSource,
+    mut packs: Map[u64, admission.publication.Pack],
+    mut d: admission.publication.Debit,
+) -> Result[BodyBytes, DedicatedError] {
+    let pair = view recipe.bodies[ref_idx]
+    if pair.pack == 0 {
+        match view objects {
+            Frozen(c) => {
+                let i = checked_row(Checked(candidate: c), 0, pair.body)
+                    ?=> |e| AdmissionFailed(admission_error_text(e))
+                return Ok(FrameRow(i))
+            },
+            Supplied(input) => {
+                let Some(raw) = map.get(input.bodies, pair.body.hash) else {
+                    return Error(MissingObject(pair.body.hash))
+                }
+                if list.len(raw) != pair.body.len || body_object_hash(raw) != pair.body.hash {
+                    return Error(AdmissionFailed("body object hash or length mismatch"))
+                }
+                return Ok(LooseBody(pair.body.hash))
+            },
+        }
+    }
+    let pack_idx = pair.pack - 1
+    load_pack(recipe, pack_idx, objects, mut packs, mut d)?
     let Some(pack) = map.get(packs, pack_idx) else {
         return Error(InvalidRecipe("decoded pack missing from cache"))
     }
-    let entry_idx = match admission.publication.pack_entry(pack, pair.body.hash) {
-        Ok(idx) => idx,
-        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-    }
-    match admission.publication.unpack_body(pack, entry_idx, pair.body, mut d) {
-        Ok(take raw) => Ok(take raw),
-        Error(e) => Error(AdmissionFailed(admission_error_text(e))),
-    }
+    let entry = admission.publication.pack_entry(pack, pair.body.hash)
+        ?=> |e| AdmissionFailed(admission_error_text(e))
+    let raw = admission.publication.unpack_body(pack, entry, pair.body, mut d)
+        ?=> |e| AdmissionFailed(admission_error_text(e))
+    Ok(InflatedBody(take raw))
 }
 
 fn resolve_slot_target(
@@ -249,7 +396,7 @@ fn function_label(decoded: admission.publication.DecodedBody, local_idx: u64) ->
 
 fn remap_calls(
     take ir_body: hcompiler.ir.Body,
-    local_to_global: Map[u32, u32],
+    local_to_global: List[Option[u32]],
     label: String,
 ) -> Result[hcompiler.ir.Body, DedicatedError] {
     let mut body = take ir_body
@@ -257,7 +404,13 @@ fn remap_calls(
         let row = body.calls[i]
         match row.callee {
             hcompiler.ir.Direct(local_id) => {
-                let Some(global_id) = option.copied(map.get(local_to_global, local_id)) else {
+                let i_local: u64 = int.widen(local_id)
+                let target = if i_local < list.len(local_to_global) {
+                    local_to_global[i_local]
+                } else {
+                    None
+                }
+                let Some(global_id) = target else {
                     return Error(InvalidRecipe(
                         "unresolved direct call target f\(local_id) in \(label)",
                     ))
@@ -463,7 +616,7 @@ fn emit_elf64(code_image: Bytes, machine: u16) -> Result[Bytes, DedicatedError] 
 fn assemble_with_key(
     key: DedicatedKey,
     recipe: admission.publication.Recipe,
-    objects: RecipeObjects,
+    objects: ObjectSource,
     options: DedicatedOptions,
     limits: admission.publication.Limits,
 ) -> Result[AssembledExecutable, DedicatedError] {
@@ -489,7 +642,7 @@ fn assemble_with_key(
 fn link_image(
     root: Inline[u8, 32],
     recipe: admission.publication.Recipe,
-    objects: RecipeObjects,
+    objects: ObjectSource,
     options: DedicatedOptions,
     limits: admission.publication.Limits,
 ) -> Result[(u32, u64, u64, Bytes), DedicatedError] {
@@ -511,7 +664,7 @@ fn link_image(
 fn link_program(
     root: Inline[u8, 32],
     recipe: admission.publication.Recipe,
-    objects: RecipeObjects,
+    objects: ObjectSource,
     mode: DedicatedMode,
     limits: admission.publication.Limits,
     target: hcompiler.member.Target,
@@ -532,7 +685,7 @@ fn link_program(
 fn compile_members(
     root: Inline[u8, 32],
     recipe: admission.publication.Recipe,
-    objects: RecipeObjects,
+    objects: ObjectSource,
     mode: DedicatedMode,
     limits: admission.publication.Limits,
     target: hcompiler.member.Target,
@@ -583,7 +736,6 @@ fn compile_members(
     map.insert(mut loc_to_unit, entry_loc, 0u64)
     list.push(mut queue, entry_loc)
     let mut units: List[MemberUnit] = list.new()
-    let mut member_root_id: Map[(u64, u64), u32] = map.new()
     let mut next_fn_id = 0u64
     let mut cursor = 0u64
     while cursor < list.len(queue) {
@@ -596,7 +748,11 @@ fn compile_members(
             return Error(MissingObject(item.body))
         }
         let raw = load_body_bytes(recipe, ref_idx, objects, mut decoded_packs, mut d)?
-        let decoded = match admission.publication.decode_body(raw, mut d) {
+        let data = match view raw {
+            InflatedBody(b) => b,
+            _ => loose_bytes(objects, raw),
+        }
+        let decoded = match admission.publication.decode_body(data, mut d) {
             Ok(take body) => take body,
             Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
         }
@@ -641,14 +797,12 @@ fn compile_members(
                 }
                 let gid: u32 = int.truncate(next_fn_id)
                 next_fn_id += 1
-                if f_idx == 0 {
-                    map.insert(mut member_root_id, loc, gid)
-                }
                 list.push(mut local_ids, Some(gid))
             } else {
                 list.push(mut local_ids, None)
             }
         }
+        let mut targets: List[u64] = list.with_capacity(list.len(decoded.external))
         for s in 0u64 .. list.len(decoded.external) {
             let target_loc = resolve_slot_target(
                 g_idx,
@@ -656,66 +810,58 @@ fn compile_members(
                 item.slots[s],
                 addr_to_loc,
             )?
-            if option.is_none(map.get(loc_to_unit, target_loc)) {
-                map.insert(mut loc_to_unit, target_loc, list.len(queue))
+            let target_unit = if let Some(i) = option.copied(map.get(loc_to_unit, target_loc)) {
+                i
+            } else {
+                let i = list.len(queue)
+                map.insert(mut loc_to_unit, target_loc, i)
                 list.push(mut queue, target_loc)
+                i
             }
+            list.push(mut targets, target_unit)
         }
         list.push(
             mut units,
             MemberUnit(
-                group: g_idx,
-                ordinal: ord,
+                targets: take targets,
                 raw: take raw,
                 decoded: take decoded,
                 local_ids: take local_ids,
             ),
         )
     }
-    let Some(entry_fn_id) = option.copied(map.get(member_root_id, entry_loc)) else {
+    let Some(entry_fn_id) = units[0].local_ids[0] else {
         return Error(InvalidRecipe("entry function global ID missing"))
     }
     // Translate, remap direct call IDs, select, check, and encode every reachable function.
     let mut ir_bodies: List[hcompiler.ir.Body] = list.with_capacity(next_fn_id)
     let mut compiled: List[hcompiler.member.Member] = list.with_capacity(next_fn_id)
     for u_idx in 0u64 .. list.len(units) {
+        for s in 0u64 .. list.len(units[u_idx].targets) {
+            let target_unit = units[u_idx].targets[s]
+            let target_gid = units[target_unit].local_ids[0]
+            let local: u64 = int.widen(units[u_idx].decoded.external[s])
+            units[u_idx].local_ids[local] = target_gid
+        }
         let u = view units[u_idx]
-        let grp = view groups[u.group]
-        let item = view grp.items[u.ordinal]
-        let placements = match admission.publication.type_placements(
-            u.raw,
-            u.decoded.module,
-            mut d,
-        ) {
+        let raw = match view u.raw {
+            InflatedBody(b) => b,
+            _ => loose_bytes(objects, u.raw),
+        }
+        let placements = match admission.publication.type_placements(raw, u.decoded.module, mut d) {
             Ok(take p) => take p,
             Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
         }
-        let mut local_to_global: Map[u32, u32] = map.new()
         for f_idx in 0u64 .. list.len(u.local_ids) {
-            if let Some(gid) = u.local_ids[f_idx] {
-                map.insert(mut local_to_global, int.truncate(f_idx), gid)
+            if option.is_none(u.decoded.module.functions[f_idx].body) {
+                continue
             }
-        }
-        for s in 0u64 .. list.len(u.decoded.external) {
-            let ext_local = u.decoded.external[s]
-            let target_loc = resolve_slot_target(
-                u.group,
-                list.len(grp.items),
-                item.slots[s],
-                addr_to_loc,
-            )?
-            let Some(target_gid) = option.copied(map.get(member_root_id, target_loc)) else {
-                return Error(InvalidRecipe("resolved external target missing global ID"))
-            }
-            map.insert(mut local_to_global, ext_local, target_gid)
-        }
-        for f_idx in 0u64 .. list.len(u.local_ids) {
             let Some(gid) = u.local_ids[f_idx] else {
                 continue
             }
             let label = function_label(u.decoded, f_idx)
             let translated = match core_direct.freestanding(
-                u.raw,
+                raw,
                 u.decoded.module,
                 placements,
                 f_idx,
@@ -732,7 +878,7 @@ fn compile_members(
                     _ => {},
                 }
             }
-            let remapped = remap_calls(take translated, local_to_global, label)?
+            let remapped = remap_calls(take translated, u.local_ids, label)?
             let encoded = if hcompiler.member.is_arm64(target) {
                 arm_function(remapped, gid, target, label)?
             } else {
@@ -802,7 +948,7 @@ fn compile_members(
         ))),
     }
     if option.is_some(picks) {
-        replace_members(mut picks, units, ir_bodies, mut compiled)
+        replace_members(mut picks, objects, units, ir_bodies, mut compiled)
             ?=> |why| SelectionRefused(take why)
     }
     if !runs_unchecked(compiled) {
@@ -851,6 +997,7 @@ fn member_key(id: u32) -> Bytes {
 // Hands over the code that the request of `picks` names, and puts selected code in its place.
 fn replace_members(
     mut picks: Option[hcompiler.native.RecipeCode],
+    objects: ObjectSource,
     units: List[MemberUnit],
     bodies: List[hcompiler.ir.Body],
     mut compiled: List[hcompiler.member.Member],
@@ -861,6 +1008,9 @@ fn replace_members(
     }
     for u in units {
         for f in 0u64 .. list.len(u.local_ids) {
+            if option.is_none(u.decoded.module.functions[f].body) {
+                continue
+            }
             if let Some(id) = u.local_ids[f] {
                 labels[int.widen(id)] = function_label(u.decoded, f)
             }
@@ -868,6 +1018,9 @@ fn replace_members(
     }
     for u in units {
         for f in 0u64 .. list.len(u.local_ids) {
+            if option.is_none(u.decoded.module.functions[f].body) {
+                continue
+            }
             let Some(id) = u.local_ids[f] else {
                 continue
             }
@@ -882,7 +1035,11 @@ fn replace_members(
                 }
                 list.push(mut targets, (member_key(to), clone(labels[int.widen(to)])))
             }
-            let (signature, take scalars) = place_project.callable_shape(u.raw, u.decoded.module, f)
+            let raw = match view u.raw {
+                InflatedBody(b) => b,
+                _ => loose_bytes(objects, u.raw),
+            }
+            let (signature, take scalars) = place_project.callable_shape(raw, u.decoded.module, f)
             hcompiler.native.offer_recipe(
                 mut picks,
                 labels[i],
@@ -944,7 +1101,7 @@ pub fn assemble_dedicated(
     limits: admission.publication.Limits,
 ) -> Result[AssembledExecutable, DedicatedError] {
     let key = dedicated_assembly_key(recipe_root, recipe, options)?
-    assemble_with_key(key, recipe, objects, options, limits)
+    assemble_with_key(key, recipe, Supplied(view objects), options, limits)
 }
 
 // Compute the exact Dedicated cache key, check `lookup(key)`, and return a cache hit
@@ -961,7 +1118,7 @@ pub fn assemble_image_or_cached[T](
     if let Some(take hit) = lookup(key)? {
         return Ok(CacheHit(key: key, value: take hit))
     }
-    let assembled = assemble_with_key(key, recipe, objects, options, limits)?
+    let assembled = assemble_with_key(key, recipe, Supplied(view objects), options, limits)?
     Ok(Assembled(take assembled))
 }
 
@@ -969,75 +1126,12 @@ pub fn assemble_image_or_cached[T](
 // digest covers the object in transit, never the final executable record.
 pub type Product = Standalone(AssembledExecutable) | Relocatable(AssembledExecutable)
 
-fn load_body_and_annex(
-    c: admission.publication.Candidate,
-    ref_idx: u64,
-    objects: RecipeObjects,
-    mut packs: Map[u64, admission.publication.Pack],
-    mut d: admission.publication.Debit,
-) -> Result[(Bytes, Bytes), DedicatedError] {
-    let recipe = view c.recipe
-    let pair = view recipe.bodies[ref_idx]
-    if pair.pack == 0 {
-        let Some(raw) = map.get(objects.bodies, pair.body.hash) else {
-            return Error(MissingObject(pair.body.hash))
-        }
-        if list.len(raw) != pair.body.len || body_object_hash(raw) != pair.body.hash {
-            return Error(AdmissionFailed("body object hash or length mismatch"))
-        }
-        let ann = match admission.publication.member(c, 1, pair.annex) {
-            Ok(data) => clone(data),
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        return Ok((clone(raw), take ann))
-    }
-    let pack_idx = pair.pack - 1
-    if pack_idx >= list.len(recipe.packs) {
-        return Error(InvalidRecipe("body pack index out of range"))
-    }
-    if option.is_none(map.get(packs, pack_idx)) {
-        let pack_ref = view recipe.packs[pack_idx]
-        let Some(encoded) = map.get(objects.packs, pack_ref.hash) else {
-            return Error(MissingObject(pack_ref.hash))
-        }
-        if list.len(encoded) != pack_ref.len {
-            return Error(AdmissionFailed("pack length mismatch"))
-        }
-        let inflated = match admission.publication.inflate_pack(encoded, pack_ref.hash, mut d) {
-            Ok(take data) => take data,
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        let decoded_pack = match admission.publication.decode_pack(take inflated, mut d) {
-            Ok(take p) => take p,
-            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-        }
-        map.insert(mut packs, pack_idx, take decoded_pack)
-    }
-    let Some(pack) = map.get(packs, pack_idx) else {
-        return Error(InvalidRecipe("decoded pack missing from cache"))
-    }
-    let entry_idx = match admission.publication.pack_entry(pack, pair.body.hash) {
-        Ok(idx) => idx,
-        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-    }
-    let ann = match admission.publication.packed_annex(pack, entry_idx, pair.annex) {
-        Ok(data) => clone(data),
-        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-    }
-    let raw = match admission.publication.unpack_body(pack, entry_idx, pair.body, mut d) {
-        Ok(take raw) => take raw,
-        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
-    }
-    Ok((take raw, take ann))
-}
-
 // Do not retain the inflated pools alongside the reconstructed Core tables.
 fn runtime_bodies(
-    c: admission.publication.Candidate,
-    take objects: RecipeObjects,
+    held: Checked,
     mut d: admission.publication.Debit,
 ) -> Result[place_project.Bodies, DedicatedError] {
-    let r = view c.recipe
+    let r = view held.candidate.recipe
     let mut packs: Map[u64, admission.publication.Pack] = map.new()
     let mut costs: Map[u64, u64] = map.new()
     let mut last = list.filled(list.len(r.packs), 0u64)
@@ -1052,7 +1146,26 @@ fn runtime_bodies(
         let pair = view r.bodies[i]
         let first = pair.pack != 0 && option.is_none(map.get(packs, pair.pack - 1))
         let before = d.decoded
-        let (take raw, take ann) = load_body_and_annex(c, i, objects, mut packs, mut d)?
+        if pair.pack == 0 {
+            let raw = checked_member(held, 0, pair.body)
+                ?=> |e| AdmissionFailed(admission_error_text(e))
+            let ann = checked_member(held, 1, pair.annex)
+                ?=> |e| AdmissionFailed(admission_error_text(e))
+            place_project.add_body(mut bodies, raw)
+            place_project.add_annex(mut bodies, ann)
+            continue
+        }
+        let idx = pair.pack - 1
+        load_pack(r, idx, Frozen(held.candidate), mut packs, mut d)?
+        let Some(pack) = map.get(packs, idx) else {
+            return Error(InvalidRecipe("decoded pack missing from cache"))
+        }
+        let entry = admission.publication.pack_entry(pack, pair.body.hash)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
+        let ann = admission.publication.packed_annex(pack, entry, pair.annex)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
+        let raw = admission.publication.unpack_body(pack, entry, pair.body, mut d)
+            ?=> |e| AdmissionFailed(admission_error_text(e))
         place_project.add_body(mut bodies, raw)
         place_project.add_annex(mut bodies, ann)
         if first {
@@ -1067,22 +1180,22 @@ fn runtime_bodies(
 }
 
 fn runtime_process(
-    c: admission.publication.Candidate,
-    take objects: RecipeObjects,
+    held: Checked,
     take facts: List[Option[place_project.BodyFacts]],
     publication: bool,
     mut picks: Option[hcompiler.native.RecipeCode],
     mut d: admission.publication.Debit,
 ) -> Result[place_project.Process, DedicatedError] {
-    let r = view c.recipe
-    let bodies = runtime_bodies(c, take objects, mut d)?
+    let r = view held.candidate.recipe
+    let c = view held.candidate
+    let bodies = runtime_bodies(held, mut d)?
     let mut len = 0u64
     for row in c.rows {
         if row.key.kind == 3 {
             len = row.end - row.start
         }
     }
-    let closure = place_project.bind_closure(c, bodies, len, take facts, mut d)
+    let closure = place_project.bind_loaded(held, bodies, len, take facts, mut d)
         ?=> |f| AdmissionFailed(admit_serving.fault_text(f))
     let main = view r.exports[find_serve_export(r)?]
     let proc_entry = place_project.dedicated_process(
@@ -1130,14 +1243,14 @@ fn finish_object(mut o: Object, start: Startup, entry: u64, reserve: Option[u64]
 
 fn runtime_object(
     key: DedicatedKey,
-    c: admission.publication.Candidate,
-    take objects: RecipeObjects,
+    held: Checked,
     options: DedicatedOptions,
     mut d: admission.publication.Debit,
 ) -> Result[Product, DedicatedError] {
     let publication = is_publication(options.mode)
     let mut picks: Option[hcompiler.native.RecipeCode] = None
-    let proc_entry = runtime_process(c, take objects, [], publication, mut picks, mut d)?
+    let c = view held.candidate
+    let proc_entry = runtime_process(held, [], publication, mut picks, mut d)?
     let (allowance, reserve, binding) = match view options.mode {
         Serve(place_allowance, stack_reserve) => (place_allowance, stack_reserve, Plain),
         PackedInstall => (None, None, Plain),
@@ -1194,7 +1307,7 @@ pub fn assemble_candidate(
         ))
     }
     let mut d = admission.publication.debit(limits, recipe_root)
-    let objects = objects_from_candidate(candidate, mut d)?
+    let held = checked_objects(candidate)?
     let main = view r.exports[find_serve_export(r)?]
     let program = if let admission.publication.Program = view main.role {
         true
@@ -1210,7 +1323,7 @@ pub fn assemble_candidate(
         && list.is_empty(r.prepared)
         && list.is_empty(r.values)
         && !has_stack_reserve {
-        match assemble_with_key(key, r, objects, options, limits) {
+        match assemble_with_key(key, r, Frozen(held.candidate), options, limits) {
             Ok(take elf) => return Ok(Standalone(take elf)),
             Error(RuntimeRequired)
                 | Error(CoreTranslateFailed(..))
@@ -1221,5 +1334,5 @@ pub fn assemble_candidate(
     if options.mode == PackedInstall {
         return Error(UnsupportedConstruct("runtime-linked packed installer"))
     }
-    runtime_object(key, candidate, take objects, options, mut d)
+    runtime_object(key, held, options, mut d)
 }
