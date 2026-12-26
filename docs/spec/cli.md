@@ -334,10 +334,22 @@ carries no reserved tables, schema numbers or index state, and Hirsel has no
 
 Use `hirsel call --instance NAME --tenant ID --member KEY --list` with
 the owner's operator context. An optional `--context NAME` selects a
-different pinned host. The JSON page shows the current installation,
-revision, birth, activation, generation, offer digest and review text.
+different pinned host. Add `--json` for the whole page:
+
+| `result` field | Meaning |
+|---|---|
+| `tenant`, `alias`, `member`, `group` | The installed member, and its group on the host. |
+| `revision`, `install_id`, `operation`, `decision` | The saved installation revision and its identities, in hexadecimal. |
+| `root`, `declarations`, `release` | The installed App. `release` is null for an unsigned archive. |
+| `settled` | Whether every member of this revision serves. |
+| `active` | The member's `birth`, `activation`, `generation` and `offers` digest, or null before it serves. |
+| `permissions` | Each reviewed offer: `key`, `interface`, `identity`, `kind`, `recovery`, `review` and `selection`. |
+
+`selection` is null until the member is active. An unknown installation or member exits 1, and
+an installation that changed during the read exits 75.
 Listing opens no session. Select the complete `selection` string for one
 reviewed offer. A permission key alone can name multiple operations.
+The other commands in this section still report `unavailable`.
 
 ```sh
 hirsel call --instance work --tenant test --member api --allow "$SELECTION" -- main/double --arg 7

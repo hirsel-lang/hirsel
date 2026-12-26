@@ -371,37 +371,42 @@ Use `http.origin_site(app.origin("web"), owner)` for a named host and `app.regio
 For an unsigned file, verify the full portable root independently. A pinned Git source also requires a full lowercase commit ID. Neither source establishes a publisher or an update channel.
 
 ```sh
-hirsel deploy notes.hpkg --as personal --root "sha256:$APP_ROOT_HEX" --set deploy.origin.web=one.example --plan --offline --json
-hirsel deploy "github:ada/notes@$COMMIT" --as work --root "sha256:$APP_ROOT_HEX" --set deploy.origin.web=two.example --plan
+hirsel deploy notes.hpkg --as personal --root "sha256:$APP_ROOT_HEX" --plan-out review.json
 ```
 
 Sign with `pack app.hirsel --version 1.2.0 --app-name pkg.example/ada/notes --agent-key "$FINGERPRINT" -o signed.hpkg`. The owning scoped package can supply the name. The version is SemVer 2.0 of at most 255 bytes, with each prerelease or build part at most 64 bytes. `publish signed.hpkg --dry-run` verifies the file against the enrolled publisher and reports the mapping and exact unsigned closure upload intent. With a disposable HTTPS loopback registry, use `publish signed.hpkg --key PATH -o logged.hpkg` to submit that intent. The client checks the receipt, log inclusion, status and retrieved bytes, then writes a new signed file with inclusion evidence. The output must not exist. Retry the identical submission after an interrupted response. Public App submission remains disabled. A release selector such as `pkg.example/ada/notes@1` selects an eligible stable version from the verified log. An exact selector checks the complete spelling.
 
 `update --instance personal pkg.example/ada/notes@2 --plan --json` selects installation review. Combining it with customization or dependency options fails. Review requires the same publisher lineage and name and greater version precedence. Build metadata alone never advances the floor. A static offline review cannot establish the host predecessor, reserve an alias, authorize work or start a guest.
 
-For a local installation, bind locally built recipes with repeated
-`--recipe MEMBER=HASH` and supply the matching `--code-store DIR`.
-`deploy FILE.hpkg --as personal --offline --plan-out review.json` uses the
-active local host to freeze the installation, bindings, recipes and member
-preconditions. Include all required settings and recipe arguments. Adding
-`--plan` without a context selects static offline planning instead.
+#### Installing an App archive
 
-Review the JSON and its unresolved checks. Only a host review marked
-`reviewable` can proceed. For an installed App, submit the saved plan with
-`hirsel op decide @review.json --wait`. The command checks the qualified
-operation ID, installation digest, compiler, host target and limits before
-submitting the deployment revision. Even a narrower limit requires a fresh review.
-Creation and admission can each
-hold a member for its own decision. Reuse the same review after a lost
-response. The host checks the original operation before comparing the head.
-An update keeps its reviewed predecessor, including when the plan obtained
-it from the host. A mixed revision can be repaired with the same mapping,
-and rollback preserves the version floor. Use `rollback --revision REV
---plan --plan-out rollback.json` and review the result before
-`hirsel op decide @rollback.json`.
+Plan the installation on the host first, then submit that plan:
 
-**Not available in this version:** `--wait`, and submitting a saved review. `hirsel op decide` decides a request
-that the host already holds, and [approves](cli.md#deciding-a-held-deployment) the first or a later release of a group, but no change of its Place classes.
+```sh
+hirsel deploy notes.hpkg --as personal --plan-out review.json --json
+hirsel op decide @review.json --json
+```
+
+The plan asks the saved host context, or `--context NAME`, and changes nothing. It reviews the archive again from its bytes, reserves no name, and reports `result.installation`:
+
+| Field | Meaning |
+|---|---|
+| `tenant`, `alias` | The owner and the `--as` name. The pair names one installation on a host. |
+| `install_id`, `operation` | 32 hexadecimal digits each. `--request-id` sets the second. |
+| `root`, `declarations`, `release` | The App's identity, and the signed name and version, or null. |
+| `members` | Each member's group on the host, `app-INSTALL_ID-MEMBER`. |
+| `permissions` | Every reviewed offer: member, key, kind, interface, identity and review text. |
+| `inputs` | The archive with its digest, and the settings, recipes, stores and context of the plan. |
+
+`result.revision` is the whole installation as the host would save it. The settings are those of an ordinary deployment. Every member has one tenant: `deploy.tenant`, or `default` without it. Bind a locally built recipe with `--recipe MEMBER=HASH` and `--code-store DIR`. An archive that publishes a site can't be installed yet.
+
+`hirsel op decide @FILE` reads the archive again and submits exactly the planned revision. It refuses a changed archive and another host. If the host changed since the plan, it exits 75 and nothing is submitted. `--approve` takes the planned revision and changes nothing else. No limit can be narrowed here: make a new plan.
+
+Creation, admission and registration can each hold a member for [its own decision](cli.md#deciding-a-held-deployment). The command then exits 75 and names it. Decide it, then run `hirsel op decide @review.json` again. Submitting the same plan again is safe at any time, and is also the way to learn how a submission with a lost reply ended. A different plan for a taken name is refused.
+
+Read back what the host saved with [`hirsel call --instance personal --tenant default --member KEY --list --json`](cli.md#selecting-installed-app-permissions).
+
+**Not available in this version:** `--wait`, an offline plan of an archive, and installing an update or a rollback of an installed App. `hirsel op decide` [approves](cli.md#deciding-a-held-deployment) the first or a later release of a group, but no change of its Place classes.
 
 #### The archive's bytes
 
@@ -642,8 +647,9 @@ Removing and later approving the selection again does not revive that request.
 ### Calls from a serving Place
 
 The host opens the caller's session with `AppHostedSessionAsk` and approves the
-selection with a consent edit. The standalone CLI currently reports
-`unavailable` for `call --instance` without operator context and host socket services.
+selection with a consent edit. The standalone CLI lists an installed member's offers with
+`call --instance --list`. It still reports `unavailable` for the other forms of `call --instance`
+and for `mcp --instance`.
 
 A serving class child can use its own `places.Seed` in a Process or Packed
 execution. It needs no `Places` grant or child class of its own. Approve the

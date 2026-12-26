@@ -67,6 +67,14 @@ type Release {
     code_objects: Map[(u8, Bytes), Bytes],
     digests: List[List[Bytes]],
     asset_digests: List[List[Bytes]],
+    installation: Option[ReleaseInstallation],
+}
+
+/// The portable App that a release installs. `plan` has no decision until the host's Catalog and
+/// target are known.
+type ReleaseInstallation {
+    plan: platform.operator.InstallPlan,
+    compiler: Bytes,
 }
 
 fn release_words(x: std.json.Json, key: String) -> Option[List[String]] {
@@ -624,6 +632,109 @@ fn release_member(x: std.json.Json, take packages: List[Bytes]) -> Result[Releas
     ))
 }
 
+fn installed_hex(x: std.json.Json, key: String, size: Option[u64]) -> Result[Bytes, String] {
+    let invalid = "installation.\(key) is not valid"
+    let text = std.json.text_field(x, key) ?=> |_| clone(invalid)
+    let value = std.hex.decode_string(text) ?=> |_| clone(invalid)
+    match size {
+        Some(wanted) if wanted != list.len(value) => Error(take invalid),
+        Some(_) | None => Ok(take value),
+    }
+}
+
+fn installed_offer(x: std.json.Json) -> Result[runner.PermissionOffer, String] {
+    let invalid = "installation.permissions contains an invalid offer"
+    let text = scoped fn(key: String) -> Result[String, String] {
+        match std.json.text_field(x, key) {
+            Ok(value) => Ok(clone(value)),
+            Error(_) => Error(clone(invalid)),
+        }
+    }
+    let number = scoped fn(key: String) -> Result[u64, String] {
+        match std.json.u64_field(x, key) {
+            Ok(value) => Ok(value),
+            Error(_) => Error(clone(invalid)),
+        }
+    }
+    let listed = std.json.array_field(x, "identity") ?=> |_| invalid
+    let mut identity: Bytes = []
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(listed), 0) {
+        match std.json.as_u64(std.json.array_get(listed, i) ?=> |_| invalid) {
+            Some(byte) if byte < 256 => list.push(mut identity, int.narrow(byte)),
+            Some(_) | None => return Error(invalid),
+        }
+    }
+    Ok(runner.PermissionOffer(
+        key: text("key")?,
+        member: text("member")?,
+        interface: text("interface")?,
+        identity: take identity,
+        kind: match text("kind")? {
+            "Compute" => Compute,
+            "Transact" => Transact,
+            "Query" => Query,
+            "Granted" => Granted,
+            "Room" => Room,
+            "Event" => Event,
+            _ => return Error(invalid),
+        },
+        recovery: match optional_text(x, "recovery")? {
+            None => None,
+            Some("Recovered") => Some(Recovered),
+            Some("Unrecovered") => Some(Unrecovered),
+            Some("Participating") => Some(Participating),
+            Some(_) => return Error(invalid),
+        },
+        args_fp: number("args_fp")?,
+        result_fp: number("result_fp")?,
+        args_max: number("args_max")?,
+        reply_max: number("reply_max")?,
+        review: text("review")?,
+    ))
+}
+
+fn release_installation(x: std.json.Json) -> Result[ReleaseInstallation, String] {
+    let invalid = "installation is not valid"
+    let release = match std.json.field(x, "release") {
+        None | Some(std.json.Null) => None,
+        Some(
+            row,
+        ) => Some(platform.operator.InstallRelease(
+            lineage: installed_hex(row, "lineage", Some(32))?,
+            scoped_name: clone(std.json.text_field(row, "scoped_name") ?=> |_| invalid),
+            version: clone(std.json.text_field(row, "version") ?=> |_| invalid),
+            mapping: installed_hex(row, "mapping", Some(32))?,
+        )),
+    }
+    let listed = std.json.array_field(x, "permissions") ?=> |_| invalid
+    let mut permissions: List[runner.PermissionOffer] = []
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(listed), 0) {
+        list.push(mut permissions, installed_offer(std.json.array_get(listed, i) ?=> |_| invalid)?)
+    }
+    Ok(ReleaseInstallation(
+        plan: platform.operator.InstallPlan(
+            tenant: clone(std.json.text_field(x, "tenant") ?=> |_| invalid),
+            alias: clone(std.json.text_field(x, "alias") ?=> |_| invalid),
+            install_id: installed_hex(x, "install_id", Some(16))?,
+            operation: installed_hex(x, "operation", Some(16))?,
+            root: installed_hex(x, "root", Some(32))?,
+            declarations: installed_hex(x, "declarations", Some(32))?,
+            release: take release,
+            evidence: installed_hex(x, "evidence", Some(32))?,
+            bindings: installed_hex(x, "bindings", None)?,
+            members: release_words(x, "members") ?=> |_| invalid,
+            permissions: take permissions,
+            transfer: None,
+            rollback: None,
+            publications: [],
+            sites: [],
+            attachment: None,
+            decision: [],
+        ),
+        compiler: installed_hex(x, "compiler", Some(32))?,
+    ))
+}
+
 fn read_release(raw: Bytes) -> Result[Release, String] {
     let invalid = "invalid release input"
     let mut at = 0u64
@@ -704,6 +815,10 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
         if at != list.len(raw) || list.is_empty(members) {
             return Error(invalid)
         }
+        let installation = match std.json.field(doc, "installation") {
+            None => None,
+            Some(row) => Some(release_installation(row)?),
+        }
         Ok(Release(
             name: std.json.text_field(doc, "name") ?=> |_| invalid,
             previous: release_words(doc, "previous") ?=> |_| invalid,
@@ -713,6 +828,7 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
             code_objects: take code_objects,
             digests: take digests,
             asset_digests: take asset_digests,
+            installation: take installation,
         ))
     }
 }
@@ -1243,13 +1359,17 @@ fn revision_open(members: List[platform.operator.DeploymentReceipt]) -> bool {
     false
 }
 
-/// The saved plan of `digest`, when it is a plan of this same release. Saving it changed what the
-/// host reports for its groups, so only the host still knows what the plan was made from.
+/// The saved plan of `digest`, when `rebuild` makes that same plan from what it was made from.
+/// Saving it changed what the host reports for its groups, so only the host still knows that.
 fn saved_plan(
     catalog: platform.operator.CatalogStore,
     release: Release,
     digest: Bytes,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    rebuild: scoped fn(
+        Option[Bytes],
+        List[platform.operator.Precondition],
+    ) -> Result[platform.operator.DeploymentPlan, PublishRefusal],
 ) -> Result[Option[platform.operator.DeploymentPlan], PublishRefusal] waits {
     let saved = match send(InstallationIntentAsk(clone(digest))) {
         Some(InstallationIntentAnswer(take plan)) => take plan,
@@ -1268,11 +1388,71 @@ fn saved_plan(
     if list.len(subjects) != list.len(release.members) {
         return Ok(None)
     }
-    let plan = release_plan(release, saved.previous, subjects)?
+    let plan = rebuild(saved.previous, subjects)?
     if platform.operator.revision_digest(catalog, plan) != digest {
         return Ok(None)
     }
     Ok(Some(take plan))
+}
+
+fn installation_refusal(class: platform.operator.Class, other: u8) -> u8 {
+    if let ConflictClass = class {
+        CHANGED_CATALOG
+    } else {
+        other
+    }
+}
+
+/// The plan that installs `release` under a new alias. Once the host has saved it, this is that
+/// same saved plan. An alias that names any other installation is refused.
+fn resolve_installation(
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    install: ReleaseInstallation,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+    let silent = "no operator answers on STATE/operator.sock"
+    let host = send(BoundsAsk)
+    if let Some(ErrorAnswer(class, why)) = host {
+        return Error((installation_refusal(class, 75), clone(why)))
+    }
+    let Some(BoundsAnswer(bounds)) = host else {
+        return Error((75, silent))
+    }
+    let target = clone(bounds.target)
+    let installed = scoped fn(
+        previous: Option[Bytes],
+        subjects: List[platform.operator.Precondition],
+    ) -> Result[platform.operator.DeploymentPlan, PublishRefusal] {
+        let mut plan = release_plan(release, previous, subjects)?
+        let mut reviewed = clone(install.plan)
+        plan.installation = Some(clone(reviewed))
+        reviewed
+            .decision = platform.operator.installation_decision(
+            catalog,
+            plan,
+            install.compiler,
+            target,
+        )
+        plan.installation = Some(take reviewed)
+        Ok(take plan)
+    }
+    let found = send(InstallationAsk(clone(install.plan.tenant), clone(install.plan.alias)))
+    if let Some(ErrorAnswer(class, why)) = found {
+        return Error((installation_refusal(class, 1), clone(why)))
+    }
+    let Some(InstallationAnswer(saved)) = found else {
+        return Error((75, silent))
+    }
+    let Some(receipt) = saved else {
+        return installed(None, observed_subjects(release, send)?)
+    }
+    match saved_plan(catalog, release, receipt.revision, send, installed)? {
+        Some(take plan) => Ok(take plan),
+        None => Error((
+            1, "the name \(install.plan.alias) already belongs to another installation of tenant \(install.plan.tenant)",
+        )),
+    }
 }
 
 /// The plan that puts `release` on the host. While the current revision is an unfinished one of the
@@ -1284,6 +1464,9 @@ fn resolve_plan(
     known: List[Bytes],
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
 ) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+    if let Some(install) = view release.installation {
+        return resolve_installation(catalog, release, install, send)
+    }
     let mut unregistered: List[platform.operator.Precondition] = []
     for member in release.members {
         list.push(mut unregistered, empty_subject(member.name))
@@ -1311,7 +1494,13 @@ fn resolve_plan(
             continue
         }
         if revision_open(members) {
-            if let Some(take plan) = saved_plan(catalog, release, digest, send)? {
+            let rebuild = scoped fn(
+                previous: Option[Bytes],
+                subjects: List[platform.operator.Precondition],
+            ) -> Result[platform.operator.DeploymentPlan, PublishRefusal] {
+                release_plan(release, previous, subjects)
+            }
+            if let Some(take plan) = saved_plan(catalog, release, digest, send, rebuild)? {
                 return Ok(take plan)
             }
         }

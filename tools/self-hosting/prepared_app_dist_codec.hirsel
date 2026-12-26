@@ -1107,6 +1107,14 @@ fn dev_workspace(
     if own.whole != plan.root_manifest {
         return Error("hirsel.hdata changed while dev read it")
     }
+    member_parts(plan, root, own)
+}
+
+fn member_parts(
+    plan: AppPlan,
+    root: String,
+    own: dep_edit_cli.MemberWorkspace,
+) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] {
     let mut files: List[CapturedFile] = []
     for dir in own.members {
         let reached = if dir == root {
@@ -1253,7 +1261,17 @@ fn dev_app(
                 packages = release_input.lock_roots(body) ?=> |why| "\(r.key) hirsel.lock: \(why)"
             }
         }
-        let classes = live_member_classes(d, plan, facts, r.key, packages)?
+        let classes = live_member_classes(
+            scoped fn(
+                selector: String,
+            ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] waits {
+                dev_workspace(d, plan, selector)
+            },
+            plan,
+            facts,
+            r.key,
+            packages,
+        )?
         list.push(
             mut places,
             DevPlace(
@@ -2314,11 +2332,10 @@ fn live_net_allowances(
 }
 
 fn live_member_assets(
-    d: Dir,
+    input: AppSource,
     plan: AppPlan,
     key: String,
 ) -> Result[Option[release_input.Assets], String] waits {
-    let ws = view plan.checked.workspace
     let mut roots: List[String] = []
     let mut files: Map[String, Bytes] = map.new()
     for (row, _) in plan.checked.provenance {
@@ -2340,8 +2357,7 @@ fn live_member_assets(
             return Error("\(key): missing captured assets for \(directory)")
         }
         for file in captured {
-            let full = app_join_rel(ws, file.path)
-            let body = app_read_file_rel(d, full, MAX_ASSET_TOTAL_BYTES)?
+            let body = read_source_file(input, file.path, MAX_ASSET_TOTAL_BYTES)?
             if app_content_hash_bytes(body) != file.digest {
                 return Error("\(file.path) changed while deploy read it")
             }
@@ -2395,7 +2411,9 @@ fn live_delegation(
 }
 
 fn live_member_classes(
-    d: Dir,
+    workspace: scoped fn(
+        String,
+    ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] waits,
     plan: AppPlan,
     facts: List[service_commands.ReleaseFact],
     member_key: String,
@@ -2467,7 +2485,7 @@ fn live_member_classes(
                 )
             } else if let Publication(source: from) = detail {
                 if let Some(pkg) = map.get(plan.packages, from.package) {
-                    if let Ok((_, made)) = dev_workspace(d, plan, pkg.selector) {
+                    if let Ok((_, made)) = workspace(pkg.selector) {
                         let mut lock_map: Map[String, Bytes] = map.new()
                         for (mp, mb) in made {
                             map.insert(mut lock_map, clone(mp), clone(mb))
@@ -2670,14 +2688,24 @@ fn live_code_objects(
     Ok(take out)
 }
 
+/// `installed` is the portable App that this release installs, with the packages it carries.
 fn lower_live_release(
-    target: AppTarget,
+    input: AppSource,
+    workspace: scoped fn(
+        String,
+    ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] waits,
     plan: AppPlan,
     review: service_commands.ReleaseReview,
     deploy: service_commands.Deployment,
+    installed: Option[(release_input.Installation, List[(Inline[u8, 32], Bytes)])],
 ) -> Result[Bytes, String] waits {
     let facts = service_commands.release_facts(plan.checked.provenance)
-    let ws = view plan.checked.workspace
+    let group = scoped fn(key: String) -> String {
+        match view installed {
+            Some((install, _)) => service_commands.installed_group(install.install_id, key),
+            None => clone(key),
+        }
+    }
     let mut members: List[release_input.Member] = []
     for m in review.members {
         let Some(pkg_sel) = live_member_package(plan, m.key) else {
@@ -2686,14 +2714,10 @@ fn lower_live_release(
         let Some(pkg) = map.get(plan.packages, pkg_sel) else {
             return Error("no package \(pkg_sel) for \(m.key)")
         }
-        let (captured_files, made) = dev_workspace(target.dir, plan, pkg.selector)?
+        let (captured_files, made) = workspace(pkg.selector)?
         let mut files: Map[String, Bytes] = map.new()
         for file in captured_files {
-            let body = app_read_file_rel(
-                target.dir,
-                app_join_rel(ws, file.path),
-                MAX_APP_FILE_BYTES,
-            )?
+            let body = read_source_file(input, file.path, MAX_APP_FILE_BYTES)?
             if dev_stale(file, body) {
                 return Error("\(file.path) changed while deploy read it")
             }
@@ -2712,11 +2736,11 @@ fn lower_live_release(
             }
             list.push(
                 mut deps,
-                release_input.Dependency(group: clone(peer), condition, optional: false),
+                release_input.Dependency(group: group(peer), condition, optional: false),
             )
         }
-        let classes = live_member_classes(target.dir, plan, facts, m.key, packages)?
-        let assets = live_member_assets(target.dir, plan, m.key)?
+        let classes = live_member_classes(workspace, plan, facts, m.key, packages)?
+        let assets = live_member_assets(input, plan, m.key)?
         let net_allowances = live_net_allowances(plan, m.key)?
         let core_allowances = live_member_cores(pkg)
         let recipe = match view m.recipe {
@@ -2727,10 +2751,12 @@ fn lower_live_release(
             Ok(addr) if addr.port != 0u16 => release_input.place_args(m.args, m.listen),
             Ok(..) | Error(..) => clone(m.args),
         }
-        let tenant = match view m.tenant {
-            Some(t) => clone(t),
-            None => clone(m.key),
+        let tenant = match view installed {
+            Some((install, _)) => clone(install.tenant),
+            None => option.unwrap_or(clone(m.tenant), clone(m.key)),
         }
+        let name = group(m.key)
+        let desired = live_desired_json(name, plan.checked.desired_state_digest, m.recipe)
         let retention = match m.retention {
             Some(seconds) => release_input.RetainRecords(seconds, pitr_days: None),
             None => release_input.NoRetention,
@@ -2738,7 +2764,7 @@ fn lower_live_release(
         list.push(
             mut members,
             release_input.Member(
-                name: clone(m.key),
+                name: take name,
                 tenant: take tenant,
                 trusted: m.trusted,
                 listen: clone(m.listen),
@@ -2759,21 +2785,38 @@ fn lower_live_release(
                 dependencies: take deps,
                 job: m.job,
                 recipe,
-                desired: Some(live_desired_json(
-                    m.key,
-                    plan.checked.desired_state_digest,
-                    m.recipe,
-                )),
+                desired: Some(take desired),
                 files: take files,
             ),
         )
     }
-    let code_objects = live_code_objects(deploy, plan)?
+    let mut code_objects = live_code_objects(deploy, plan)?
+    let mut name = clone(plan.checked.key)
+    let mut installation: Option[release_input.Installation] = None
+    if let Some((install, libraries)) = view installed {
+        for (digest, data) in libraries {
+            let known = scoped fn(object: release_input.CodeObject) -> bool {
+                object.kind == release_input.ArchiveObject && object.digest == digest
+            }
+            if !list.any(code_objects, known) {
+                list.push(
+                    mut code_objects,
+                    release_input.CodeObject(
+                        kind: release_input.ArchiveObject,
+                        digest,
+                        data: clone(data),
+                    ),
+                )
+            }
+        }
+        name = "app-\(std.hex.encode(install.install_id))"
+        installation = Some(clone(install))
+    }
     let previous: List[String] = match service_commands.previous_revision(deploy.settings) {
         Some(hex) => [take hex],
         None => [],
     }
-    let encoded = release_input.encode(plan.checked.key, previous, members, code_objects)?
+    let encoded = release_input.encode(name, previous, members, code_objects, installation)?
     release_input.check_size(list.len(encoded))?
     Ok(take encoded)
 }
@@ -2792,24 +2835,11 @@ pub fn live_deploy(
     }
 }
 
-fn prepare_live_deploy(
-    d: Dir,
-    t: Dir,
-    launcher: prepared_run.Launcher,
-    plan_cmd: service_commands.Plan,
+/// The release that `deploy` asks of a host, unless the App needs what no host gives.
+fn host_review(
+    plan: AppPlan,
     deploy: service_commands.Deployment,
-    restored: Option[service_commands.RestoreReceipt],
-) -> Result[render.Output, AppDiag] waits {
-    let opened = open_app_target(d, deploy.target)
-        ?=> |why| app_diag("APP-SELECT", why, "", "", None)
-    let Some(target) = opened else {
-        return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
-    }
-    let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
-    let lookup = checked_recipes(target, t, deploy, mut plan)?
-    if let Error(take diag) = revalidate_plan(target.dir, plan) {
-        return Error(locate_diag(target, take diag))
-    }
+) -> Result[service_commands.ReleaseReview, AppDiag] {
     if let Some((at, why)) = service_commands.host_refusal(plan.checked.provenance) {
         let (row, site) = view plan.checked.provenance[at]
         return Error(app_plan_diag(app_review_core.diag(
@@ -2833,10 +2863,43 @@ fn prepare_live_deploy(
         prepared_run.host_triple(),
     )
         ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
+    Ok(take review)
+}
+
+fn prepare_live_deploy(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    plan_cmd: service_commands.Plan,
+    deploy: service_commands.Deployment,
+    restored: Option[service_commands.RestoreReceipt],
+) -> Result[render.Output, AppDiag] waits {
+    let opened = open_app_target(d, deploy.target)
+        ?=> |why| app_diag("APP-SELECT", why, "", "", None)
+    let Some(target) = opened else {
+        return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
+    }
+    let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
+    let lookup = checked_recipes(target, t, deploy, mut plan)?
+    if let Error(take diag) = revalidate_plan(target.dir, plan) {
+        return Error(locate_diag(target, take diag))
+    }
+    let review = host_review(plan, deploy)?
     live_enforceable_check(plan, review, lookup, deploy)?
     app_review_core.apply_release_settings(mut plan.checked, deploy.settings)
     // Lower the checked hosted App plan once before touching any host or context authority.
-    let payload = lower_live_release(target, plan, review, deploy)
+    let payload = lower_live_release(
+        DiskSource(target.dir, clone(plan.checked.workspace)),
+        scoped fn(
+            selector: String,
+        ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] waits {
+            dev_workspace(target.dir, plan, selector)
+        },
+        plan,
+        review,
+        deploy,
+        None,
+    )
         ?=> |why| app_diag("APP-CHECK", why, plan.checked.key, "", None)
     if let (AdoptGroup(adopt), Some(receipt)) = (view plan_cmd.operation, view restored) {
         if list.len(review.members) != 1
@@ -2925,6 +2988,7 @@ fn prepare_live_deploy(
         review,
         lookup.checked,
         app_json,
+        None,
         payload,
         scoped fn(context: Option[String]) -> Result[service_commands.LocalCatalog, String] waits {
             generation_platform.operator_context(context)

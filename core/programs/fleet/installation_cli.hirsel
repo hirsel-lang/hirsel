@@ -1,0 +1,200 @@
+// `fleet_ask installation json HI LO TENANT ALIAS MEMBER` prints what the host saved for one member
+// of an installation, and the selections that its running activation offers.
+
+fn installed_release(mut out: String, release: Option[platform.operator.InstallRelease]) {
+    let Some(release) = view release else {
+        string.push(mut out, ",\"release\":null")
+        return
+    }
+    string.push(mut out, ",\"release\":{\"name\":")
+    std.json.push_quoted(mut out, release.scoped_name)
+    field(mut out, "version", release.version)
+    field(mut out, "lineage", std.hex.encode(release.lineage))
+    field(mut out, "statement", std.hex.encode(release.mapping))
+    string.push(mut out, "}")
+}
+
+fn offer_kind(kind: runner.Kind) -> String {
+    match kind {
+        Compute => "compute",
+        Transact => "transact",
+        Query => "query",
+        Granted => "granted",
+        Room => "room",
+        Event => "event",
+    }
+}
+
+/// The text that selects one offer of `scope`. It names the exact activation, so it stops working
+/// when the member is replaced.
+fn app_selection(scope: platform.operator.AppScope, offer: runner.PermissionOffer) -> String {
+    let mut raw: Bytes = []
+    let selection = platform.operator.AppSelection(
+        scope: clone(scope),
+        key: clone(offer.key),
+        interface: clone(offer.interface),
+        identity: clone(offer.identity),
+    )
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, selection))
+    std.hex.encode(raw)
+}
+
+/// One JSON line for `member`. The offers come from the running activation when there is one, and
+/// from the reviewed plan otherwise. Only a running activation has selections.
+fn installation_page(
+    receipt: platform.operator.InstallationReceipt,
+    member: String,
+    live: Option[platform.operator.AppPermissions],
+) -> Result[String, (u8, String)] {
+    let plan = view receipt.plan
+    if let Some(page) = view live {
+        let scope = view page.scope
+        if scope.revision != receipt.revision
+            || scope.install_id != plan.install_id
+            || scope.member != member {
+            return Error((75, "the installation changed while it was read; run the command again"))
+        }
+    } else if !list.contains(plan.members, member) {
+        let mut members = ""
+        string.join(mut members, plan.members, ", ")
+        return Error((
+            1, "installation \(plan.alias) has no member \(member); its members are \(members)",
+        ))
+    }
+    let mut out = "{\"tenant\":"
+    std.json.push_quoted(mut out, plan.tenant)
+    field(mut out, "alias", plan.alias)
+    field(mut out, "member", member)
+    field(mut out, "group", "app-\(plan.install_id:x)-\(member)")
+    field(mut out, "revision", std.hex.encode(receipt.revision))
+    field(mut out, "install_id", std.hex.encode(plan.install_id))
+    field(mut out, "operation", std.hex.encode(plan.operation))
+    field(mut out, "root", "sha256:\(std.hex.encode(plan.root))")
+    field(mut out, "declarations", "sha256:\(std.hex.encode(plan.declarations))")
+    field(mut out, "decision", std.hex.encode(plan.decision))
+    installed_release(mut out, plan.release)
+    string.push(mut out, ",\"settled\":\(receipt.settled),\"active\":")
+    match view live {
+        None => string.push(mut out, "null"),
+        Some(page) => {
+            let scope = view page.scope
+            string.push(
+                mut out, "{\"birth\":\(scope.birth),\"activation\":\(scope.activation),\"generation\":\(scope.generation)",
+            )
+            field(mut out, "offers", std.hex.encode(scope.digest))
+            string.push(mut out, "}")
+        },
+    }
+    string.push(mut out, ",\"permissions\":[")
+    let offers = match view live {
+        Some(page) => view page.projection.offers,
+        None => view plan.permissions,
+    }
+    let mut first = true
+    for offer in offers {
+        if offer.member != member {
+            continue
+        }
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        string.push(mut out, "{\"key\":")
+        std.json.push_quoted(mut out, offer.key)
+        field(mut out, "interface", offer.interface)
+        field(mut out, "identity", std.hex.encode(offer.identity))
+        field(mut out, "kind", offer_kind(offer.kind))
+        match offer.recovery {
+            None => string.push(mut out, ",\"recovery\":null"),
+            Some(Recovered) => field(mut out, "recovery", "recovered"),
+            Some(Unrecovered) => field(mut out, "recovery", "unrecovered"),
+            Some(Participating) => field(mut out, "recovery", "participating"),
+        }
+        field(mut out, "review", offer.review)
+        match view live {
+            Some(page) => field(mut out, "selection", app_selection(page.scope, offer)),
+            None => string.push(mut out, ",\"selection\":null"),
+        }
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}\n")
+    Ok(take out)
+}
+
+fn ask_installation(
+    take route: OperatorRoute,
+    c: Clock,
+    argv: Args,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (
+        Some(hi),
+        Some(lo),
+        Some(tenant),
+        Some(alias),
+        Some(member),
+        7,
+        "json",
+    ) = (
+        zeroable_count_arg(argv, 2, int.U64_MAX),
+        zeroable_count_arg(argv, 3, int.U64_MAX),
+        argument(argv, 4),
+        argument(argv, 5),
+        argument(argv, 6),
+        args.len(argv),
+        format,
+    ) else {
+        return Error(refuse(
+            err,
+            "installation",
+            "expected a pinned catalog, a tenant, an installation and a member",
+            64,
+        ))
+    }
+    let command = "hirsel call --instance"
+    let client = operator_for(take route, platform.operator.CatalogStore(hi, lo), err)?
+    let until = within(c, ASK_MS)
+    let ask = scoped fn(
+        body: platform.operator.Ask,
+    ) -> Result[platform.operator.Answer, (u8, String)] waits {
+        let pinned = platform.operator.PinnedAsk(hi, lo, platform.operator.ask_bytes(body))
+        match platform.operator.exchange_client(client, pinned, until) {
+            Some(ErrorAnswer(class, why)) => Error(operation_refusal(
+                if let ConflictClass = class {
+                    Conflict(clone(why))
+                } else {
+                    Refusal(class, clone(why))
+                },
+            )),
+            Some(take answer) => Ok(take answer),
+            None => Error((
+                75,
+                "no complete answer came from STATE/operator.sock; check that the host is running, then run the command again",
+            )),
+        }
+    }
+    let read = scoped fn() -> Result[String, (u8, String)] waits {
+        let other = "the host's reply does not describe this installation"
+        let AppPermissionsAnswer(
+            take live,
+        ) = ask(AppPermissionsAsk(clone(tenant), clone(alias), clone(member)))? else {
+            return Error((65, other))
+        }
+        let InstallationAnswer(saved) = ask(InstallationAsk(clone(tenant), clone(alias)))? else {
+            return Error((65, other))
+        }
+        let Some(receipt) = saved else {
+            return Error((1, "tenant \(tenant) has no installation named \(alias) on this host"))
+        }
+        installation_page(receipt, member, live)
+    }
+    match read() {
+        Ok(page) => {
+            stdout.write(out, page) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error((status, why)) => Error(cli_support.refuse(err, command, why, status)),
+    }
+}
