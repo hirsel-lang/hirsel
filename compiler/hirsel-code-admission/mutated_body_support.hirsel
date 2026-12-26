@@ -1,0 +1,1116 @@
+// Shared by admission and packed-place laws. The mutation engine edits admitted
+// body bytes and keeps the admission oracle independent of translation.
+
+// Admission reads bytes from strangers. Whatever they are, it answers with an
+// admission or an AdmissionError; it never fails. These laws edit accepted
+// objects at the places a decoder reads them from.
+
+pub type MrBase {
+    name: String,
+    raw: Bytes,
+}
+
+// `doomed` names a defect that no later edit repairs.
+pub type MrMutant {
+    base: String,
+    edits: List[String],
+    raw: Bytes,
+    doomed: Option[String],
+}
+
+fn mr_debit() -> Debit {
+    let limits = Limits(
+        recipe_bytes: 1048576,
+        closure_objects: 64,
+        object_bytes: 1048576,
+        decoded_bytes: 1048576,
+        members: 64,
+        edges: 64,
+        nesting: 1024,
+    )
+    debit(limits, [0; 32])
+}
+
+fn mr_module(raw: Bytes) -> Option[Module] {
+    let mut d = mr_debit()
+    let mut at = 0u64
+    let Ok(take m) = body_payload(raw, mut at, mut d) else {
+        return None
+    }
+    if at != list.len(raw) {
+        return None
+    }
+    Some(take m)
+}
+
+fn mr_uleb(n: u64) -> Bytes {
+    let mut out: Bytes = []
+    bytebuf.append_uleb(mut out, n)
+    take out
+}
+
+fn mr_splice(raw: Bytes, from: u64, to: u64, put: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    list.append(mut out, list.slice(raw, 0, from))
+    list.append(mut out, put)
+    list.append(mut out, list.slice(raw, to, list.len(raw)))
+    take out
+}
+
+// One counted table. Its count is the varint that ends where its first row
+// starts. `kind` is what refers to its rows, if anything does by number.
+type MrRows {
+    what: String,
+    kind: Option[RefKind],
+    owner: u64,
+    rows: List[Span],
+}
+
+// A row number, the length of the table it reads, and the function that owns it.
+type MrRef {
+    to: Reference,
+    rows: u64,
+    owner: u64,
+}
+
+type MrSites {
+    tables: List[MrRows],
+    refs: List[MrRef],
+}
+
+const MR_SHARED: u64 = 0xffffffff
+
+fn mr_table(
+    mut s: MrSites,
+    take what: String,
+    take kind: Option[RefKind],
+    owner: u64,
+    take rows: List[Span],
+) {
+    if !list.is_empty(rows) {
+        list.push(
+            mut s.tables,
+            MrRows(what: take what, kind: take kind, owner: owner, rows: take rows),
+        )
+    }
+}
+
+fn mr_refs(mut s: MrSites, m: Module, owner: u64, refs: List[Reference]) {
+    for r in refs {
+        let locals = if owner == MR_SHARED {
+            0u64
+        } else {
+            match m.functions[owner].body {
+                None => 0u64,
+                Some(b) => match r.kind {
+                    BlockRef => list.len(b.blocks),
+                    ValueRef => list.len(b.values),
+                    SlotRef => list.len(b.slots),
+                    AddressRef => list.len(b.addresses),
+                    CallRef => list.len(b.calls),
+                    EdgeRef => list.len(b.edges),
+                    LayoutRef
+                        | SignatureRef
+                        | PointeeRef
+                        | ResultPtrRef
+                        | StaticRef
+                        | InstanceRef
+                        | FunctionRef => 0u64,
+                },
+            }
+        }
+        let (rows, by) = match r.kind {
+            LayoutRef => (list.len(m.tables.shapes), MR_SHARED),
+            SignatureRef => (list.len(m.tables.signatures), MR_SHARED),
+            PointeeRef | ResultPtrRef => (list.len(m.tables.pointees), MR_SHARED),
+            StaticRef => (list.len(m.statics), MR_SHARED),
+            InstanceRef => (list.len(m.tables.instances), MR_SHARED),
+            FunctionRef => (list.len(m.functions), MR_SHARED),
+            BlockRef | ValueRef | SlotRef | AddressRef | CallRef | EdgeRef => (locals, owner),
+        }
+        list.push(mut s.refs, MrRef(to: clone(r), rows: rows, owner: by))
+    }
+}
+
+fn mr_body_rows(
+    mut s: MrSites,
+    m: Module,
+    owner: u64,
+    take what: String,
+    take kind: RefKind,
+    rows: List[BodyRow],
+) {
+    let mut spans: List[Span] = []
+    for r in rows {
+        list.push(mut spans, Span(start: r.start, end: r.end))
+        mr_refs(mut s, m, owner, r.refs)
+    }
+    mr_table(mut s, take what, Some(take kind), owner, take spans)
+}
+
+fn mr_word(raw: Bytes, mut at: u64) -> u64 {
+    match number(raw, mut at) {
+        Ok(n) => n,
+        Error(_) => fail("a decoded body has an unreadable number"),
+    }
+}
+
+fn mr_index(raw: Bytes, mut at: u64, take kind: RefKind) -> Reference {
+    let start = at
+    let id = mr_word(raw, mut at)
+    Reference(kind: take kind, id: int.narrow(id), start: start, end: at)
+}
+
+// The number of a function's name and signature, and the types of its roots,
+// which decoding keeps without saying where they were.
+fn mr_heads(mut s: MrSites, raw: Bytes, m: Module) {
+    if list.is_empty(m.tables.instances) {
+        return
+    }
+    let mut at = m.tables.instances[list.len(m.tables.instances) - 1].wire.end
+    let _ = mr_word(raw, mut at)
+    let mut d = mr_debit()
+    for f in m.functions {
+        let name = mr_index(raw, mut at, InstanceRef)
+        let sig = mr_index(raw, mut at, SignatureRef)
+        mr_refs(mut s, m, MR_SHARED, [take name, take sig])
+        at += 2
+        let Some(b) = view f.body else {
+            continue
+        }
+        if list.is_empty(b.blocks) {
+            return
+        }
+        let mut root = b.blocks[list.len(b.blocks) - 1].term.row.end
+        for _ in 0u64 .. mr_word(raw, mut root) {
+            let ty = mr_index(raw, mut root, LayoutRef)
+            mr_refs(mut s, m, MR_SHARED, [take ty])
+            root += 1
+        }
+        let _ = local_body(raw, mut at, mut d)
+    }
+}
+
+fn mr_sites(raw: Bytes, m: Module) -> MrSites {
+    let mut s = MrSites(tables: [], refs: [])
+    let mut spans: List[Span] = []
+    for r in m.tables.shapes {
+        list.push(mut spans, Span(start: r.wire.start, end: r.wire.end))
+        mr_refs(mut s, m, MR_SHARED, r.wire.refs)
+    }
+    mr_table(mut s, "type", Some(LayoutRef), MR_SHARED, replace(mut spans, []))
+    for r in m.tables.signatures {
+        list.push(mut spans, Span(start: r.wire.start, end: r.wire.end))
+        mr_refs(mut s, m, MR_SHARED, r.wire.refs)
+    }
+    mr_table(mut s, "signature", Some(SignatureRef), MR_SHARED, replace(mut spans, []))
+    for r in m.tables.pointees {
+        list.push(mut spans, Span(start: r.wire.start, end: r.wire.end))
+        mr_refs(mut s, m, MR_SHARED, r.wire.refs)
+    }
+    mr_table(mut s, "pointee", Some(PointeeRef), MR_SHARED, replace(mut spans, []))
+    for r in m.statics {
+        list.push(mut spans, Span(start: r.wire.start, end: r.wire.end))
+        mr_refs(mut s, m, MR_SHARED, r.wire.refs)
+    }
+    mr_table(mut s, "static", Some(StaticRef), MR_SHARED, replace(mut spans, []))
+    for r in m.tables.instances {
+        list.push(mut spans, Span(start: r.wire.start, end: r.wire.end))
+        mr_refs(mut s, m, MR_SHARED, r.wire.refs)
+    }
+    mr_table(mut s, "instance", Some(InstanceRef), MR_SHARED, replace(mut spans, []))
+    mr_heads(mut s, raw, m)
+    for fi in 0u64 .. list.len(m.functions) {
+        let Some(b) = view m.functions[fi].body else {
+            continue
+        }
+        for block in b.blocks {
+            list.push(mut spans, Span(start: block.params.start, end: block.term.row.end))
+            mr_refs(mut s, m, fi, block.params.refs)
+            mr_refs(mut s, m, fi, block.term.row.refs)
+        }
+        mr_table(mut s, "block", Some(BlockRef), fi, replace(mut spans, []))
+        for block in b.blocks {
+            for i in block.insts.start .. block.insts.end {
+                let row = view b.instructions[i].operands
+                list.push(mut spans, Span(start: row.start, end: row.end))
+                mr_refs(mut s, m, fi, row.refs)
+            }
+            mr_table(mut s, "instruction", None, fi, replace(mut spans, []))
+        }
+        mr_body_rows(mut s, m, fi, "value", ValueRef, b.values)
+        mr_body_rows(mut s, m, fi, "slot", SlotRef, b.slots)
+        mr_body_rows(mut s, m, fi, "address", AddressRef, b.addresses)
+        for c in b.calls {
+            list.push(mut spans, Span(start: c.row.start, end: c.row.end))
+            mr_refs(mut s, m, fi, c.row.refs)
+        }
+        mr_table(mut s, "call", Some(CallRef), fi, replace(mut spans, []))
+        mr_body_rows(mut s, m, fi, "edge", EdgeRef, b.edges)
+    }
+    take s
+}
+
+// The first row a walk numbers out of turn and the number it is due, or a row
+// the walk never reaches.
+fn mr_misplaced(seen: Numbers, n: u64) -> Option[(u64, Option[u64])] {
+    if let Some((id, due)) = seen.misplaced {
+        return Some((int.widen(id), Some(due)))
+    }
+    for i in 0u64 .. n {
+        if !visited(seen, int.narrow(i)) {
+            return Some((i, None))
+        }
+    }
+    None
+}
+
+type MrMove {
+    kind: RefKind,
+    owner: u64,
+    row: u64,
+    due: Option[u64],
+}
+
+fn mr_disorder(raw: Bytes, m: Module) -> Option[MrMove] {
+    let mut d = mr_debit()
+    for fi in 0u64 .. list.len(m.functions) {
+        let Some(b) = view m.functions[fi].body else {
+            continue
+        }
+        let mut p = plan()
+        let mut local = LocalOrder(
+            slots: numbers(),
+            addresses: numbers(),
+            calls: numbers(),
+            edges: numbers(),
+        )
+        for block in b.blocks {
+            for i in block.insts.start .. block.insts.end {
+                let Ok(
+                    _,
+                ) = plan_row(m, b, b.instructions[i].operands, mut p, mut local, mut d) else {
+                    return None
+                }
+            }
+            let Ok(_) = plan_row(m, b, block.term.row, mut p, mut local, mut d) else {
+                return None
+            }
+        }
+        if let Some((row, due)) = mr_misplaced(local.slots, list.len(b.slots)) {
+            return Some(MrMove(kind: SlotRef, owner: fi, row: row, due: due))
+        }
+        if let Some((row, due)) = mr_misplaced(local.addresses, list.len(b.addresses)) {
+            return Some(MrMove(kind: AddressRef, owner: fi, row: row, due: due))
+        }
+        if let Some((row, due)) = mr_misplaced(local.calls, list.len(b.calls)) {
+            return Some(MrMove(kind: CallRef, owner: fi, row: row, due: due))
+        }
+        if let Some((row, due)) = mr_misplaced(local.edges, list.len(b.edges)) {
+            return Some(MrMove(kind: EdgeRef, owner: fi, row: row, due: due))
+        }
+    }
+    let mut p = plan()
+    let Ok(_) = walk_functions(raw, m, mut p, mut d) else {
+        return None
+    }
+    let Ok(_) = plan_roots(raw, m, mut p, mut d) else {
+        return None
+    }
+    if let Some((row, due)) = mr_misplaced(p.types, list.len(m.tables.shapes)) {
+        return Some(MrMove(kind: LayoutRef, owner: MR_SHARED, row: row, due: due))
+    }
+    if let Some((row, due)) = mr_misplaced(p.signatures, list.len(m.tables.signatures)) {
+        return Some(MrMove(kind: SignatureRef, owner: MR_SHARED, row: row, due: due))
+    }
+    if let Some((row, due)) = mr_misplaced(p.pointees, list.len(m.tables.pointees)) {
+        return Some(MrMove(kind: PointeeRef, owner: MR_SHARED, row: row, due: due))
+    }
+    if let Some((row, due)) = mr_misplaced(p.statics, list.len(m.statics)) {
+        return Some(MrMove(kind: StaticRef, owner: MR_SHARED, row: row, due: due))
+    }
+    if let Some((row, due)) = mr_misplaced(p.instances, list.len(m.tables.instances)) {
+        return Some(MrMove(kind: InstanceRef, owner: MR_SHARED, row: row, due: due))
+    }
+    None
+}
+
+// Trade a row with the one in its place, or leave out one nothing reaches.
+fn mr_move(raw: Bytes, sites: MrSites, move: MrMove) -> Option[Bytes] {
+    for t in sites.tables {
+        if t.kind != Some(clone(move.kind)) || t.owner != move.owner {
+            continue
+        }
+        let n = list.len(t.rows)
+        let mut order: List[u64] = []
+        for i in 0u64 .. n {
+            match move.due {
+                Some(due) => list.push(
+                    mut order,
+                    if i == due {
+                        move.row
+                    } else if i == move.row {
+                        due
+                    } else {
+                        i
+                    },
+                ),
+                None => if i != move.row {
+                    list.push(mut order, i)
+                },
+            }
+        }
+        let mut put: List[u64] = []
+        list.fill(mut put, n, 0u64)
+        for k in 0u64 .. list.len(order) {
+            put[order[k]] = k
+        }
+        let mut uses: List[MrUse] = []
+        for r in sites.refs {
+            let same = r.to.kind == move.kind
+                || (r.to.kind == ResultPtrRef && move.kind == PointeeRef)
+            if same && r.owner == move.owner {
+                list.push(
+                    mut uses,
+                    MrUse(start: r.to.start, end: r.to.end, id: put[int.widen(r.to.id)]),
+                )
+            }
+        }
+        list.sort_stable(mut uses, mr_use_order)
+        let mut out: Bytes = []
+        let first = t.rows[0].start
+        mr_emit(mut out, raw, 0, first - list.len(mr_uleb(n)), uses)
+        bytebuf.append_uleb(mut out, list.len(order))
+        for k in order {
+            mr_emit(mut out, raw, t.rows[k].start, t.rows[k].end, uses)
+        }
+        mr_emit(mut out, raw, t.rows[n - 1].end, list.len(raw), uses)
+        return Some(take out)
+    }
+    None
+}
+
+type MrUse {
+    start: u64,
+    end: u64,
+    id: u64,
+}
+
+fn mr_use_order(a: MrUse, b: MrUse) -> Order {
+    order.compare(a.start, b.start)
+}
+
+fn mr_emit(mut out: Bytes, raw: Bytes, from: u64, to: u64, uses: List[MrUse]) {
+    let mut at = from
+    for u in uses {
+        if u.start < from || u.end > to {
+            continue
+        }
+        list.append(mut out, list.slice(raw, at, u.start))
+        bytebuf.append_uleb(mut out, u.id)
+        at = u.end
+    }
+    list.append(mut out, list.slice(raw, at, to))
+}
+
+fn mr_uses(
+    mut uses: List[MrUse],
+    refs: List[Reference],
+    values: List[Option[u64]],
+    blocks: List[Option[u64]],
+) {
+    for r in refs {
+        if r.kind == ValueRef {
+            list.push(mut uses, MrUse(start: r.start, end: r.end, id: mr_due(values, r.id)))
+        } else if r.kind == BlockRef {
+            list.push(mut uses, MrUse(start: r.start, end: r.end, id: mr_due(blocks, r.id)))
+        }
+    }
+}
+
+fn mr_due(due: List[Option[u64]], id: u32) -> u64 {
+    match due[int.widen(id)] {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+// Number blocks and values as they are reached, so that an edit gets past the
+// check of that order. A row no block defines or reaches is left out.
+fn mr_renumber_body(mut out: Bytes, raw: Bytes, from: u64, b: LocalBody) -> u64 {
+    let start = b.blocks[0].params.start
+    let mut block_due: List[Option[u64]] = []
+    for _ in b.blocks {
+        list.push(mut block_due, None)
+    }
+    let mut value_due: List[Option[u64]] = []
+    for _ in b.values {
+        list.push(mut value_due, None)
+    }
+    let mut blocks: List[u64] = []
+    let mut values: List[u64] = []
+    let mut pending: List[u32] = [0]
+    while let Some(id) = list.pop(mut pending) {
+        let k: u64 = int.widen(id)
+        if option.is_some(block_due[k]) {
+            continue
+        }
+        block_due[k] = Some(list.len(blocks))
+        list.push(mut blocks, k)
+        let block = view b.blocks[k]
+        let mut defs: List[u32] = []
+        for p in block.params.refs {
+            list.push(mut defs, p.id)
+        }
+        let mut next: List[u32] = []
+        for i in block.insts.start .. block.insts.end {
+            for v in result_refs(b, i) {
+                list.push(mut defs, v.id)
+            }
+            let inst = view b.instructions[i]
+            let operands = if inst.opcode == 17 {
+                view b.calls[int.widen(inst.operands.refs[0].id)].row.refs
+            } else {
+                view inst.operands.refs
+            }
+            for r in operands {
+                if r.kind == BlockRef {
+                    list.push(mut next, r.id)
+                }
+            }
+        }
+        for r in block.term.row.refs {
+            if r.kind == EdgeRef {
+                list.push(mut next, b.edges[int.widen(r.id)].refs[0].id)
+            } else if r.kind == BlockRef {
+                list.push(mut next, r.id)
+            }
+        }
+        for v in defs {
+            let v: u64 = int.widen(v)
+            if option.is_none(value_due[v]) {
+                value_due[v] = Some(list.len(values))
+                list.push(mut values, v)
+            }
+        }
+        while let Some(id) = list.pop(mut next) {
+            list.push(mut pending, id)
+        }
+    }
+
+    let mut uses: List[MrUse] = []
+    for block in b.blocks {
+        mr_uses(mut uses, block.params.refs, value_due, block_due)
+        mr_uses(mut uses, block.term.row.refs, value_due, block_due)
+    }
+    for inst in b.instructions {
+        mr_uses(mut uses, inst.operands.refs, value_due, block_due)
+    }
+    for r in b.addresses {
+        mr_uses(mut uses, r.refs, value_due, block_due)
+    }
+    for c in b.calls {
+        mr_uses(mut uses, c.row.refs, value_due, block_due)
+    }
+    for r in b.edges {
+        mr_uses(mut uses, r.refs, value_due, block_due)
+    }
+    list.sort_stable(mut uses, mr_use_order)
+
+    list.append(mut out, list.slice(raw, from, start - list.len(mr_uleb(list.len(b.blocks)))))
+    bytebuf.append_uleb(mut out, list.len(blocks))
+    for k in blocks {
+        mr_emit(mut out, raw, b.blocks[k].params.start, b.blocks[k].term.row.end, uses)
+    }
+    let mut at = b.blocks[list.len(b.blocks) - 1].term.row.end
+    if !list.is_empty(b.values) {
+        list.append(
+            mut out,
+            list.slice(raw, at, b.values[0].start - list.len(mr_uleb(list.len(b.values)))),
+        )
+        bytebuf.append_uleb(mut out, list.len(values))
+        for k in values {
+            list.append(mut out, list.slice(raw, b.values[k].start, b.values[k].end))
+        }
+        at = b.values[list.len(b.values) - 1].end
+    }
+    let mut end = at
+    for u in uses {
+        if u.end > end {
+            end = u.end
+        }
+    }
+    mr_emit(mut out, raw, at, end, uses)
+    end
+}
+
+fn mr_renumber(raw: Bytes) -> Option[Bytes] {
+    let m = mr_module(raw)?
+    if list.is_empty(m.functions) {
+        return None
+    }
+    let mut out: Bytes = []
+    let mut at = 0u64
+    for f in m.functions {
+        let Some(b) = view f.body else {
+            continue
+        }
+        if list.is_empty(b.blocks) {
+            return None
+        }
+        at = mr_renumber_body(mut out, raw, at, b)
+    }
+    list.append(mut out, list.slice(raw, at, list.len(raw)))
+    for _ in 0u64 .. 64 {
+        let m = mr_module(out)?
+        let Some(move) = mr_disorder(out, m) else {
+            break
+        }
+        out = mr_move(out, mr_sites(out, m), move)?
+    }
+    Some(take out)
+}
+
+fn mr_extreme(mut s: std.prop.Source, n: u64) -> u64 {
+    let picks: List[
+        u64,
+    ] = [
+        n,
+        n + 1,
+        0x7f,
+        0x80,
+        0xffff,
+        0x7fffffff,
+        0x80000000,
+        0xffffffff,
+        0x100000000,
+        0x7fffffffffffffff,
+        0x8000000000000000,
+        0xfffffffffffffff8,
+        0xffffffffffffffff,
+    ]
+    picks[std.prop.below(mut s, list.len(picks))]
+}
+
+fn mr_kind(k: RefKind) -> String {
+    match k {
+        LayoutRef => "type",
+        SignatureRef => "signature",
+        PointeeRef => "pointee",
+        ResultPtrRef => "result pointer",
+        StaticRef => "static",
+        InstanceRef => "instance",
+        FunctionRef => "function",
+        BlockRef => "block",
+        ValueRef => "value",
+        SlotRef => "slot",
+        AddressRef => "address",
+        CallRef => "call",
+        EdgeRef => "edge",
+    }
+}
+
+// The start of a row, for a note.
+fn mr_hex(row: Bytes) -> String {
+    let mut out = ""
+    for i in 0u64 .. std.order.min(list.len(row), 12) {
+        string.push(mut out, "\(row[i]:02x)")
+    }
+    take out
+}
+
+fn mr_pick_row(mut s: std.prop.Source, t: MrRows) -> Span {
+    clone(t.rows[std.prop.below(mut s, list.len(t.rows))])
+}
+
+fn mr_edit_rows(mut s: std.prop.Source, raw: Bytes, t: MrRows) -> (String, Bytes) {
+    let n = list.len(t.rows)
+    let first = t.rows[0].start
+    let head = first - list.len(mr_uleb(n))
+    let a = std.prop.below(mut s, n)
+    let row = view t.rows[a]
+    let picked = list.slice(raw, row.start, row.end)
+    match std.prop.below(mut s, 6) {
+        0 => {
+            let b = std.prop.below(mut s, n)
+            let (lo, hi) = if a < b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+            if lo == hi {
+                return ("nothing", clone(raw))
+            }
+            let (x, y) = (view t.rows[lo], view t.rows[hi])
+            let mut out = clone(list.slice(raw, 0, x.start))
+            list.append(mut out, list.slice(raw, y.start, y.end))
+            list.append(mut out, list.slice(raw, x.end, y.start))
+            list.append(mut out, list.slice(raw, x.start, x.end))
+            list.append(mut out, list.slice(raw, y.end, list.len(raw)))
+            (
+                "swap \(t.what) \(lo) (\(mr_hex(list.slice(raw, x.start, x.end)))) and \(hi) (\(mr_hex(list.slice(raw, y.start, y.end))))",
+                take out,
+            )
+        },
+        1 => {
+            let mut out = clone(list.slice(raw, 0, head))
+            bytebuf.append_uleb(mut out, n - 1)
+            list.append(mut out, list.slice(raw, first, row.start))
+            list.append(mut out, list.slice(raw, row.end, list.len(raw)))
+            ("drop \(t.what) \(a) (\(mr_hex(picked)))", take out)
+        },
+        2 => {
+            let to = std.prop.below(mut s, n + 1)
+            let at = if to == n {
+                t.rows[n - 1].end
+            } else {
+                t.rows[to].start
+            }
+            let mut out = clone(list.slice(raw, 0, head))
+            bytebuf.append_uleb(mut out, n + 1)
+            list.append(mut out, list.slice(raw, first, at))
+            list.append(mut out, picked)
+            list.append(mut out, list.slice(raw, at, list.len(raw)))
+            ("repeat \(t.what) \(a) (\(mr_hex(picked))) at \(to)", take out)
+        },
+        3 => {
+            let under = mr_pick_row(mut s, t)
+            (
+                "copy \(t.what) \(a) (\(mr_hex(picked))) over the one at byte \(under.start)",
+                mr_splice(raw, under.start, under.end, picked),
+            )
+        },
+        4 => {
+            let to = if std.prop.weighted(mut s, 1, 2) {
+                mr_extreme(mut s, n)
+            } else {
+                std.prop.below(mut s, n + 3)
+            }
+            ("count \(n) \(t.what) rows as \(to)", mr_splice(raw, head, first, mr_uleb(to)))
+        },
+        _ => {
+            let at = row.start + std.prop.below(mut s, row.end - row.start)
+            let to: u8 = int.truncate(std.prop.below(mut s, 256))
+            (
+                "byte \(at - row.start) of \(t.what) \(a) becomes \(to)",
+                mr_splice(raw, at, at + 1, [to]),
+            )
+        },
+    }
+}
+
+// A byte to change. The frame's name and version are seldom worth it.
+fn mr_place(mut s: std.prop.Source, len: u64) -> u64 {
+    if len > 10 && !std.prop.weighted(mut s, 1, 32) {
+        10 + std.prop.below(mut s, len - 10)
+    } else {
+        std.prop.below(mut s, len)
+    }
+}
+
+fn mr_edit(mut s: std.prop.Source, mut c: MrMutant) {
+    let len = list.len(c.raw)
+    let mode = std.prop.below(mut s, 20)
+    let (note, next) = if mode < 14 {
+        let Some(m) = mr_module(c.raw) else {
+            return
+        }
+        let sites = mr_sites(c.raw, m)
+        if mode < 6 && !list.is_empty(sites.refs) {
+            let out = std.prop.weighted(mut s, 1, 12)
+            let mut pick = std.prop.below(mut s, list.len(sites.refs))
+            for _ in 0u64 .. 4 {
+                if out || sites.refs[pick].rows > 1 {
+                    break
+                }
+                pick = std.prop.below(mut s, list.len(sites.refs))
+            }
+            let r = view sites.refs[pick].to
+            let n = sites.refs[pick].rows
+            if n == 1 && !out {
+                return
+            }
+            let to = if out {
+                mr_extreme(mut s, n)
+            } else {
+                (int.widen(r.id) + 1 + std.prop.below(mut s, n - 1)) % n
+            }
+            let what = "\(mr_kind(r.kind)) \(r.id) at byte \(r.start) becomes \(to)"
+            if to >= n && option.is_none(c.doomed) {
+                c.doomed = Some(clone(what))
+            }
+            (take what, mr_splice(c.raw, r.start, r.end, mr_uleb(to)))
+        } else {
+            if list.is_empty(sites.tables) {
+                return
+            }
+            let t = std.prop.below(mut s, list.len(sites.tables))
+            mr_edit_rows(mut s, c.raw, sites.tables[t])
+        }
+    } else if mode < 17 {
+        let at = mr_place(mut s, len)
+        let to: u8 = if std.prop.weighted(mut s, 1, 2) {
+            int.truncate(std.prop.below(mut s, 8))
+        } else {
+            int.truncate(std.prop.below(mut s, 256))
+        }
+        ("byte \(at) becomes \(to)", mr_splice(c.raw, at, at + 1, [to]))
+    } else if mode == 17 {
+        let at = mr_place(mut s, len)
+        let to = mr_extreme(mut s, 0)
+        ("number \(to) at byte \(at)", mr_splice(c.raw, at, at + 1, mr_uleb(to)))
+    } else if mode == 18 {
+        let at = mr_place(mut s, len)
+        let to = mr_extreme(mut s, 0)
+        let mut word: Bytes = []
+        list.put_word_le(mut word, to)
+        ("word \(to) at byte \(at)", mr_splice(c.raw, at, std.order.min(at + 8, len), word))
+    } else if std.prop.weighted(mut s, 1, 2) {
+        let at = std.prop.below(mut s, len)
+        if option.is_some(mr_module(c.raw)) {
+            c.doomed = Some("end at byte \(at)")
+        }
+        ("end at byte \(at)", clone(list.slice(c.raw, 0, at)))
+    } else {
+        let more = 1 + std.prop.below(mut s, 3)
+        let mut out = clone(c.raw)
+        for _ in 0u64 .. more {
+            list.push(mut out, int.truncate(std.prop.below(mut s, 256)))
+        }
+        if option.is_some(mr_module(c.raw)) {
+            c.doomed = Some("\(more) bytes after the end")
+        }
+        ("\(more) bytes after the end", take out)
+    }
+    list.push(mut c.edits, take note)
+    c.raw = take next
+}
+
+pub fn mr_draw(mut s: std.prop.Source, corpus: List[MrBase]) -> MrMutant {
+    let base = view corpus[std.prop.below(mut s, list.len(corpus))]
+    let mut c = MrMutant(base: clone(base.name), edits: [], raw: clone(base.raw), doomed: None)
+    let n = 1 + std.prop.below(mut s, 3)
+    for _ in 0u64 .. n {
+        if list.is_empty(c.raw) || option.is_some(c.doomed) {
+            break
+        }
+        std.prop.span(
+            mut s,
+            0x100000000,
+            fn(mut s: std.prop.Source) {
+                mr_edit(mut s, mut c)
+            },
+        )
+    }
+    if option.is_none(c.doomed) && !std.prop.weighted(mut s, 1, 8) {
+        if let Some(take next) = mr_renumber(c.raw) {
+            if next != c.raw {
+                list.push(mut c.edits, "renumber")
+            }
+            c.raw = take next
+        }
+    }
+    take c
+}
+
+pub fn mr_show(c: MrMutant, mut out: String) {
+    string.push(mut out, "\(c.base):")
+    for e in c.edits {
+        string.push(mut out, " [\(e)]")
+    }
+    string.push(mut out, " = ")
+    for b in c.raw {
+        string.push(mut out, "\(b:02x)")
+    }
+}
+
+// An independent reading of an admitted body: within a block, nothing is read
+// before the instruction that makes it.
+fn mr_reads_follow_definitions(m: Module) -> Result[(), String] {
+    for f in m.functions {
+        let Some(b) = view f.body else {
+            continue
+        }
+        for bi in 0u64 .. list.len(b.blocks) {
+            let block = view b.blocks[bi]
+            let mut made: Map[u32, u64] = map.new()
+            for i in block.insts.start .. block.insts.end {
+                for v in result_refs(b, i) {
+                    map.insert(mut made, v.id, i)
+                }
+            }
+            for i in block.insts.start .. block.insts.end {
+                let results = result_refs(b, i)
+                for r in b.instructions[i].operands.refs {
+                    if r.kind != ValueRef {
+                        continue
+                    }
+                    let mut result = false
+                    for v in results {
+                        if v.start == r.start {
+                            result = true
+                        }
+                    }
+                    if result {
+                        continue
+                    }
+                    if let Some(at) = map.get(made, r.id) {
+                        if at >= i {
+                            return Error(
+                                "b\(bi) instruction \(i - block.insts.start) reads v\(r.id) before it is made",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Every path through an admitted body closes the byte limits it opened, and no
+// others: what a caller lets a call allocate still binds it after the call.
+fn mr_limits_close(m: Module) -> Result[(), String] {
+    for f in m.functions {
+        let Some(b) = view f.body else {
+            continue
+        }
+        let mut seen: List[(u64, u64)] = [(0, 0)]
+        let mut done = 0u64
+        while done < list.len(seen) {
+            let (bi, start) = seen[done]
+            done += 1
+            let block = view b.blocks[bi]
+            let mut open = start
+            let mut opened = false
+            for i in block.insts.start .. block.insts.end {
+                let inst = view b.instructions[i]
+                if inst.opcode == 29 {
+                    opened = true
+                } else if inst.opcode == 30 {
+                    if open == 0 {
+                        return Error("b\(bi) closes a byte limit it was called under")
+                    }
+                    open -= 1
+                }
+            }
+            let mut left = true
+            for r in block.term.row.refs {
+                let to: u64 = if r.kind == EdgeRef {
+                    int.widen(b.edges[int.widen(r.id)].refs[0].id)
+                } else if r.kind == BlockRef {
+                    int.widen(r.id)
+                } else {
+                    continue
+                }
+                let next = (
+                    to,
+                    if opened && left {
+                        open + 1
+                    } else {
+                        open
+                    },
+                )
+                left = false
+                if next.1 > 8 {
+                    return Error("b\(bi) opens byte limits without end")
+                }
+                if !list.contains(seen, next) {
+                    list.push(mut seen, next)
+                }
+            }
+            if left && block.term.opcode != 4 && open != 0 {
+                return Error("b\(bi) returns inside a byte limit")
+            }
+        }
+    }
+    Ok(())
+}
+
+// A pack keeps the rows of a body under other numbers. Taking the body out
+// again yields the bytes that went in.
+fn mr_packs(raw: Bytes, limits: Limits) -> Result[(), String] {
+    let hash = object_hash(0, raw) ?=> |e| "it has no hash: \(publication_error(e))"
+    let body = ObjectRef(hash: hash, len: list.len(raw))
+    let mut d = debit(limits, [0; 32])
+    let mut open = open()
+    let shares = pack_body(raw, [], body.hash, mut open.pools, mut open.entries, 1, mut d)
+        ?=> |e| "it does not pack: \(publication_error(e))"
+    if !shares {
+        return Ok(())
+    }
+    let mut packed = b"HIRPACK\x00\x03\x00"
+    put_pool(mut packed, open.pools.shapes)
+    put_pool(mut packed, open.pools.signatures)
+    put_pool(mut packed, open.pools.pointees)
+    put_pool(mut packed, open.pools.instances)
+    list.push(mut packed, 1u8)
+    list.append(mut packed, open.entries)
+    let mut d = debit(limits, [0; 32])
+    let pack = decode_pack(take packed, mut d)
+        ?=> |e| "its pack is refused: \(publication_error(e))"
+    let at = pack_entry(pack, body.hash) ?=> |e| "its pack lost it: \(publication_error(e))"
+    let again = unpack_body(pack, at, body, mut d)
+        ?=> |e| "it does not unpack: \(publication_error(e))"
+    if again != raw {
+        return Error("it unpacks to other bytes")
+    }
+    Ok(())
+}
+
+pub fn mr_body_law_with_limits(c: MrMutant, limits: Limits) -> Result[bool, String] {
+    let mut d = debit(limits, [0; 32])
+    let body = match verify_body(c.raw, mut d) {
+        Ok(take body) => take body,
+        Error(_) => return Ok(false),
+    }
+    if let Some(why) = view c.doomed {
+        return Error("admitted with \(why)")
+    }
+    mr_reads_follow_definitions(body.module) ?=> |why| "admitted, but \(why)"
+    mr_limits_close(body.module) ?=> |why| "admitted, but \(why)"
+    mr_packs(c.raw, limits) ?=> |why| "admitted, but \(why)"
+    Ok(true)
+}
+
+pub fn mr_body_law(c: MrMutant) -> Result[bool, String] {
+    mr_body_law_with_limits(c, Limits(
+        recipe_bytes: 1048576,
+        closure_objects: 64,
+        object_bytes: 1048576,
+        decoded_bytes: 1048576,
+        members: 64,
+        edges: 64,
+        nesting: 1024,
+    ))
+}
+
+
+
+fn mr_cp_push_u64(mut out: Bytes, v: u64) {
+    for shift in 0u64 .. 8 {
+        list.push(mut out, int.truncate((v >> (shift * 8)) & 255))
+    }
+}
+
+fn mr_cp_push_str(mut out: Bytes, s: String) {
+    let raw = string.as_bytes(s)
+    list.push(mut out, int.truncate(list.len(raw)))
+    list.append(mut out, raw)
+}
+
+fn mr_cp_push_header(mut out: Bytes) {
+    list.append(mut out, b"HIRBODY\x00\x16\x00")
+}
+
+fn mr_cp_push_record(mut out: Bytes, name: String, repr: u8, fields_raw: Bytes) {
+    mr_cp_push_str(mut out, name)
+    list.push(mut out, repr)
+    list.push(mut out, 0u8)
+    list.push(mut out, 0u8)
+    list.append(mut out, fields_raw)
+    list.push(mut out, 0u8)
+    list.push(mut out, 0u8)
+    list.push(mut out, 0u8)
+    list.push(mut out, 0u8)
+    mr_cp_push_u64(mut out, 0u64)
+    list.push(mut out, 0u8)
+}
+
+fn mr_cp_push_instance(mut out: Bytes, name: String) {
+    mr_cp_push_str(mut out, name)
+    list.push(mut out, 0u8)
+    list.push(mut out, 0u8)
+    list.push(mut out, 0u8)
+}
+
+fn mr_cr_push_rows(mut out: Bytes, rows: List[Bytes]) {
+    list.push(mut out, int.narrow::[u64, u8](list.len(rows)))
+    for item in rows {
+        list.append(mut out, item)
+    }
+}
+
+fn mr_cr_const(v: u8, bits: u64) -> Bytes {
+    let mut out: Bytes = [0, v]
+    mr_cp_push_u64(mut out, bits)
+    take out
+}
+
+pub fn mr_chain_body(n: u64) -> Bytes {
+    let mut out: Bytes = []
+    mr_cp_push_header(mut out)
+    bytebuf.append_uleb(mut out, n + 2)
+    mr_cp_push_record(mut out, "app@1/m/List", 0, b"\x01\x05items\x03\x00\x09")
+    let mut fields: Bytes = mr_uleb(n)
+    for i in 1u64 .. n + 1 {
+        mr_cp_push_str(mut fields, "f\(i)")
+        list.push(mut fields, 2u8)
+        bytebuf.append_uleb(mut fields, i + 1)
+    }
+    mr_cp_push_record(mut out, "app@1/m/All", 0, fields)
+    mr_cp_push_record(mut out, "app@1/m/R1", 0, b"\x01\x01x\x00\x09")
+    for i in 2u64 .. n + 1 {
+        let mut field: Bytes = b"\x01\x04next\x02"
+        bytebuf.append_uleb(mut field, i)
+        mr_cp_push_record(mut out, "app@1/m/R\(i)", 0, field)
+    }
+    mr_cr_push_rows(
+        mut out,
+        [
+            b"\x03\x01\x01\x00\x00\x03\x00\x01\x03\x01\x01\x00\x00\x00\x00",
+            b"\x01\x03\x01\x01\x00\x00\x00\x00",
+        ],
+    )
+    let mut last: Bytes = b"\x00\x01"
+    bytebuf.append_uleb(mut last, n + 1)
+    mr_cr_push_rows(mut out, [b"\x00\x01\x01", take last, b"\x00\x01\x00"])
+    list.append(mut out, b"\x00\x02")
+    mr_cp_push_instance(mut out, "app@1/m/run")
+    mr_cp_push_instance(mut out, "app@1/m/use")
+    list.append(mut out, b"\x02\x00\x00\x00\x01\x03\x03\x00\x01\x02")
+    mr_cr_push_rows(
+        mut out,
+        [
+            b"\x0b\x00\x00",
+            b"\x0b\x01\x00",
+            b"\x0b\x02\x00",
+            b"\x0c\x03\x01\x00",
+            b"\x0c\x04\x02\x00",
+            b"\x06\x05\x02\x03\x04",
+        ],
+    )
+    list.append(mut out, b"\x01\x05\x00\x01\x00")
+    mr_cr_push_rows(
+        mut out,
+        [
+            b"\x11\x00",
+            b"\x0e\x00",
+            b"\x0b\x03\x00",
+            mr_cr_const(6, 7),
+            b"\x0d\x03\x06",
+            b"\x38\x00\x03",
+            b"\x0f\x00",
+        ],
+    )
+    list.append(mut out, b"\x03\x00\x00\x00\x03\x00\x00")
+    mr_cr_push_rows(
+        mut out,
+        [b"\x01\x02", b"\x01\x00", b"\x01\x01", b"\x00\x09", b"\x00\x09", b"\x00\x00", b"\x00\x09"],
+    )
+    mr_cr_push_rows(mut out, [b"\x00\x00\x09"])
+    mr_cr_push_rows(
+        mut out,
+        [
+            b"\x01\x00\x00\x01\x00",
+            b"\x02\x00\x01\x06\x01\x00\x00\x09",
+            b"\x02\x00\x01\x06\x02\x00\x00\x09",
+            b"\x00\x00\x00\x00\x00\x09",
+        ],
+    )
+    list.append(
+        mut out,
+        b"\x01\x00\x01\x01\x01\x00\x02\x00\x00\x02\x01\x00\x02\x00\x01\x01\x00\x00",
+    )
+    take out
+}
