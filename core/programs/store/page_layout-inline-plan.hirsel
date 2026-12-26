@@ -33,10 +33,17 @@ type PatchRun {
     end: u32
 }
 
+type PatchEdge: plain {
+    branch: u16,
+    leaf: u16,
+    offset: u16
+}
+
 type InlineWrites =
     NoWrites
     | Edits((u32, page_inline.Fit), List[(u32, page_inline.Fit)])
     | Patches(PatchRun)
+    | Pair(u32, Inline[PatchEdge, 2])
 
 // A plan holds a unary path through its first fork or leaf. Longer paths
 // continue in children, in the order of their first edited keys.
@@ -220,6 +227,18 @@ fn fork_inline_path(mut plan: InlinePlan, depth: u64) {
     list.push(mut plan.children, take previous)
 }
 
+fn patch_child(edge: PatchEdge, row: u32, stamp: u64) -> InlinePlan noalloc {
+    let mut child = inline_plan(int.widen(edge.branch))
+    child.flags[0u64] = INLINE_FLAG_CHILDREN_FIRST
+    child.stamps[0u64] = stamp
+    let leaf: u64 = int.widen(edge.leaf)
+    let mut run = PatchRun(leaves: [0u64; 2], offsets: [(0u16, 0u16); 4], first: row, end: row + 1)
+    run.leaves[leaf >> 6] = 1u64 << (leaf & 63)
+    run.offsets[0u64] = (edge.leaf, edge.offset)
+    child.writes = Patches(run)
+    take child
+}
+
 pkg fn plan_inline_row(
     mut plan: InlinePlan,
     root: Arc[Page],
@@ -268,8 +287,16 @@ fn plan_at(
     let lvl = fields & 255
     let orig_n = (fields >> 16) & 65535
     let map_page = image.domain == CollectionMap
-    let n = list.len(plan.children)
     let plan_depth: u64 = int.widen(plan.depth)
+    if depth == plan_depth {
+        if let Pair(first, edges) = view plan.writes {
+            plan.children = list.with_capacity(2)
+            list.push(mut plan.children, patch_child(edges[0u64], first, 0))
+            list.push(mut plan.children, patch_child(edges[1u64], first + 1, 0))
+            plan.writes = NoWrites
+        }
+    }
+    let n = list.len(plan.children)
     let fresh = depth == plan_depth && n == 0 && no_writes(plan)
     if fresh {
         charge_bytes += inline_copy_charge(root)
@@ -374,6 +401,39 @@ fn plan_at(
                     remaining,
                     mut charge_bytes,
                 )
+            }
+            if depth + 1 == plan_depth && batch && !map_page && lvl == 2 && n == 0 {
+                if let Patches(run) = view plan.writes {
+                    if run.end == run.first + 1 && int.widen(run.end) == row {
+                        let mut second = inline_plan(slot)
+                        if !plan_at(
+                            mut second,
+                            0,
+                            kid,
+                            collection,
+                            key,
+                            data,
+                            inline,
+                            row,
+                            batch,
+                            siblings,
+                            remaining,
+                            mut charge_bytes,
+                        ) {
+                            return false
+                        }
+                        let Patches(right) = view second.writes else {
+                            return false
+                        }
+                        let (a, x) = run.offsets[0u64]
+                        let (b, y) = right.offsets[0u64]
+                        let left_edge = PatchEdge(branch: plan.slots[depth + 1], leaf: a, offset: x)
+                        let right_edge = PatchEdge(branch: int.truncate(slot), leaf: b, offset: y)
+                        plan.depth = int.truncate(depth)
+                        plan.writes = Pair(run.first, [left_edge, right_edge])
+                        return true
+                    }
+                }
             }
             if depth < plan_depth {
                 fork_inline_path(mut plan, depth)
@@ -572,6 +632,12 @@ pkg fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Erro
         }
         next = after
     }
+    if let Pair(_, _) = view plan.writes {
+        let Some(after) = int.checked_add(next, 4) else {
+            return Error(StampLimit)
+        }
+        next = after
+    }
     for i in 0u64 .. plan_depth + 1 {
         let at = plan_depth - i
         if plan.flags[at] & INLINE_FLAG_CHILDREN_FIRST != 0u8 {
@@ -682,6 +748,15 @@ fn visit_hot_at(
             },
         )
     }
+    if let Pair(_, edges) = view plan.writes {
+        for i in 0u64 .. 2 {
+            let branch = hot_child(root.kids[int.widen(edges[i].branch)])
+            if !visit(branch) || !visit(hot_child(branch.kids[int.widen(edges[i].leaf)])) {
+                return false
+            }
+        }
+        return true
+    }
     for kid in plan.children {
         let slot: u64 = int.widen(kid.slots[0u64])
         if !visit_hot_at(hot_child(root.kids[slot]), kid, 0, visit) {
@@ -733,11 +808,16 @@ fn visit_map_edge(
 }
 
 fn inline_copy_charge(root: Arc[Page]) -> u64 {
-    option.unwrap(charge.counted(bytes[Page]))
+    let mut total = option.unwrap(charge.counted(bytes[Page]))
         + option.unwrap(charge.seq(1, list.len(root.image.raw)))
-        + option.unwrap(charge.seq(bytes[u64], list.len(root.heads)))
-        + option.unwrap(charge.seq(bytes[Slot], list.len(root.kids)))
-        + option.unwrap(charge.seq(bytes[BlobSlot], list.len(root.blobs)))
+        + bytes[u64] * list.len(root.heads)
+    if list.len(root.kids) != 0 {
+        total += option.unwrap(charge.seq(bytes[Slot], list.len(root.kids)))
+    }
+    if list.len(root.blobs) != 0 {
+        total += option.unwrap(charge.seq(bytes[BlobSlot], list.len(root.blobs)))
+    }
+    total
 }
 
 fn reserve_inline_node(
@@ -757,6 +837,16 @@ fn reserve_inline_node(
         }
     }
     if depth > plan_depth {
+        return Ok(())
+    }
+    if let Pair(first, edges) = view plan.writes {
+        for i in 0u64 .. 2 {
+            let child = patch_child(edges[i], first + int.truncate(i), 0)
+            match page.kids[int.widen(edges[i].branch)] {
+                HotPage(mut kid) => reserve_at(mut kid, child, 0, mut step, mut reserve)?,
+                ColdPage(_) => fail("page: inline path is resident"),
+            }
+        }
         return Ok(())
     }
     if let Patches(run) = view plan.writes {
@@ -995,6 +1085,13 @@ fn apply_at(
                 }
                 match view plan.writes {
                     NoWrites => (),
+                    Pair(first, edges) => {
+                        for i in 0u64 .. 2 {
+                            let id = plan.stamps[depth] - 3 + 2 * i
+                            let child = patch_child(edges[i], first + int.truncate(i), id)
+                            apply_edge(mut page, child, 0, mut step, mut reserve, source)
+                        }
+                    },
                     Edits(first, rest) => {
                         apply_leaf_writes(mut page, first, rest, source)
                         if !inline_preserves_slots(plan) {
@@ -1035,6 +1132,8 @@ fn apply_edge(
         ColdPage(_) => fail("page: inline path is resident"),
     }
     if let Patches(_) = view plan.writes {
+        refresh_patch_edge(mut page, slot, plan.stamps[depth])
+    } else if let Pair(_, _) = view plan.writes {
         refresh_patch_edge(mut page, slot, plan.stamps[depth])
     } else if level(page.image) == 0 {
         refresh_collection(mut page, slot)

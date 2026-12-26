@@ -75,10 +75,24 @@ pkg fn lookup_leaf_slot(
     root: Arc[Page],
     key: Bytes,
 ) -> Option[(View[Arc[Page]], u64)] in root noalloc {
-    match lookup_mixed_leaf(root, key) {
-        Ok(found) => found,
-        Error(_) => fail("page: cold child requires a resolver"),
+    let raw = view root.image.raw
+    let fields: u64 = list.word_le(raw, 0)
+    let (at, hit) = indexed_search(raw, root.heads, key, fields)
+    if fields & 255 == 0 {
+        if hit {
+            return Some((view root, at))
+        }
+        return None
     }
+    if at == 0 {
+        return None
+    }
+    let child = if hit {
+        at
+    } else {
+        at - 1
+    }
+    lookup_leaf_slot(hot_child(root.kids[child]), key)
 }
 
 pkg fn lookup_mixed_leaf(
@@ -397,7 +411,136 @@ pkg fn search_with_heads(raw: Bytes, heads: List[u64], key: Bytes) -> (u64, bool
     indexed_search(raw, heads, key, list.word_le(raw, 0))
 }
 
+// A loose heap or mixed key widths can predict any slot. Confirm both
+// the length and the bytes at the directory offset before accepting it.
+fn dense_slot(raw: Bytes, p: u64, tail: u64, n: u64, word: u64) -> Option[u64] noalloc {
+    let base: u64 = list.word_be(raw, HEADER + p + 2)
+    let shift = 64 - 8 * tail
+    let slot = int.wrapping_sub(word >> shift, base >> shift)
+    if slot < n {
+        let at = u16_at(raw, list.len(raw) - 2 * (n - slot))
+        let packed: u64 = list.word_le(raw, at - 1)
+        let mask = (1u64 << (16 + 8 * tail)) - 1
+        if ((packed >> 8) & mask) == (tail | (int.swap_bytes(word) << 16)) {
+            return Some(slot)
+        }
+    }
+    None
+}
+
+fn indexed_short(
+    raw: Bytes,
+    heads: List[u64],
+    key: Bytes,
+    fields: u64,
+    p: u64,
+    width: u64,
+) -> (u64, bool) noalloc {
+    let n = list.len(heads)
+    let first = first_key_slot(int.truncate(fields))
+    let whole: u64 = if width == 4 {
+        let id: u32 = list.word_be(key, 0)
+        (int.widen(id) : u64) << 32
+    } else {
+        list.word_be(key, 0)
+    }
+    if p != 0 {
+        let shift = 64 - p * 8
+        let stored: u64 = list.word_be(raw, HEADER + p - 8)
+        let prefix = stored << shift
+        let needle = (whole >> shift) << shift
+        if prefix != needle {
+            return if prefix < needle {
+                (n, false)
+            } else {
+                (first, false)
+            }
+        }
+    }
+    let wanted = whole << (8 * p)
+    let tail = width - p
+    if first == 0 && n > 1 && tail <= 5 {
+        if let Some(slot) = dense_slot(raw, p, tail, n, wanted) {
+            return (slot, true)
+        }
+    } else if first != 0 && n >= 4 {
+        let base = heads[1u64]
+        if wanted < base {
+            return (1, false)
+        }
+        let stride = heads[2u64] - base
+        if stride != 0 {
+            let slot = (wanted - base) / stride
+            if slot < n - 1
+                && heads[slot + 1] < wanted
+                && (slot + 2 == n || heads[slot + 2] > wanted) {
+                return (slot + 2, false)
+            }
+        }
+    }
+    compact_heads(raw, heads, key, fields, first, wanted, tail)
+}
+
+fn compact_heads(
+    raw: Bytes,
+    heads: List[u64],
+    key: Bytes,
+    fields: u64,
+    first: u64,
+    wanted: u64,
+    tail: u64,
+) -> (u64, bool) noalloc {
+    let n = list.len(heads)
+    let mut lo = first
+    let mut remaining = n - lo + 1
+    while remaining > 1 forever {
+        let half = remaining / 2
+        let next = lo + half
+        lo = if heads[next - 1] < wanted {
+            next
+        } else {
+            lo
+        }
+        remaining -= half
+    }
+    if lo == n || heads[lo] != wanted {
+        return (lo, false)
+    }
+    // Padded heads tie for a key and its zero extensions.
+    let at = u16_at(raw, list.len(raw) - 2 * (n - lo))
+    let stored = u16_at(raw, at)
+    if stored >= tail {
+        return (lo, stored == tail)
+    }
+    if lo + 1 == n || heads[lo + 1] != wanted {
+        return (lo + 1, false)
+    }
+    search_slots(raw, key, fields)
+}
+
 fn indexed_search(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> (u64, bool) noalloc {
+    let width = list.len(key)
+    let p = (fields >> 32) & 65535
+    if list.len(heads) >= 2 && p < width && width < p + 8 {
+        if width == 4 || width == 8 {
+            return indexed_short(raw, heads, key, fields, p, width)
+        }
+        if width > 8 {
+            let first = first_key_slot(int.truncate(fields))
+            match list.compare_bytes(list.slice(raw, HEADER, HEADER + p), list.slice(key, 0, p)) {
+                Less => return (list.len(heads), false),
+                Greater => return (first, false),
+                Equal => (),
+            }
+            let word: u64 = list.word_be(key, width - 8)
+            let tail = width - p
+            return compact_heads(raw, heads, key, fields, first, word << (64 - tail * 8), tail)
+        }
+    }
+    indexed_wide(raw, heads, key, fields)
+}
+
+fn indexed_wide(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> (u64, bool) noalloc {
     let p = (fields >> 32) & 65535
     let n = list.len(heads)
     let width = list.len(key)
@@ -466,7 +609,7 @@ pkg fn lookup_resident_row(
 ) -> Result[Option[View[Bytes]], ()] in root noalloc {
     let raw = view root.image.raw
     let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = indexed_search(raw, root.heads, key, fields)
+    let (at, hit) = indexed_wide(raw, root.heads, key, fields)
     if fields & 255 != 0 {
         if at == 0 {
             return Ok(None)
@@ -636,26 +779,9 @@ fn search_slots(raw: Bytes, key: Bytes, fields: u64) -> (u64, bool) noalloc {
         return (lo, width == 0)
     }
     let wanted = word | tail
-    // On a packed leaf of consecutive keys the first suffix gives the
-    // slot directly. Two entries leave room for this word. Loose heaps
-    // and mixed widths may predict any slot, so check both its length
-    // and its bytes through the real slot directory.
     if lo == 0 && hi > 1 {
-        let first: u64 = list.word_be(raw, HEADER + p + 2)
-        let shift = 64 - 8 * tail
-        let base = first >> shift
-        let target = word >> shift
-        if target >= base {
-            let slot = target - base
-            if slot < hi {
-                let offset: u16 = list.word_le(raw, start + 2 * slot)
-                let at: u64 = int.widen(offset)
-                let packed: u64 = list.word_le(raw, at - 1)
-                let mask = (1u64 << (16 + 8 * tail)) - 1
-                if ((packed >> 8) & mask) == (tail | (int.swap_bytes(word) << 16)) {
-                    return (slot, true)
-                }
-            }
+        if let Some(slot) = dense_slot(raw, p, tail, hi, word) {
+            return (slot, true)
         }
     }
     // A wide branch often has regularly spaced separators. Interpolate

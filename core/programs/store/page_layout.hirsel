@@ -1731,38 +1731,52 @@ fn bulk_leaf_end(
     start: u64,
     end: u64,
     inline: u64,
-) -> Result[(u64, u64, u64), Error] {
+) -> Result[(u64, u64, u64, Option[u64]), Error] {
     let mut sum = 0u64
     let mut prefix = 0u64
-    for i in start .. end {
-        let mut fits_leaf = true
-        row_at(
-            i,
-            scoped fn(row: BulkRow) -> Result[(), Error] {
-                let width = bulk_row_width(row, inline)
-                let mut common = list.len(row.key)
-                if i != start {
-                    row_at(
-                        start,
-                        scoped fn(first: BulkRow) -> Result[(), Error] {
-                            common = common_prefix(first.key, row.key)
-                            Ok(())
-                        },
-                    )?
+    let mut hi = start + 1
+    let mut inline_charge: Option[u64] = None
+    row_at(
+        start,
+        scoped fn(first: BulkRow) -> Result[(), Error] {
+            sum = bulk_row_width(first, inline)
+            prefix = list.len(first.key)
+            if list.len(first.value) <= inline {
+                inline_charge = Some(first.charge)
+            }
+            for i in start + 1 .. end {
+                row_at(
+                    i,
+                    scoped fn(row: BulkRow) -> Result[(), Error] {
+                        let width = bulk_row_width(row, inline)
+                        let common = if prefix == 0 {
+                            0u64
+                        } else {
+                            common_prefix(first.key, row.key)
+                        }
+                        if leaf_takes(sum + width, i - start + 1, common) {
+                            sum += width
+                            prefix = common
+                            hi = i + 1
+                            if let Some(total) = inline_charge {
+                                inline_charge = if list.len(row.value) <= inline {
+                                    int.checked_add(total, row.charge)
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )?
+                if hi == i {
+                    break
                 }
-                fits_leaf = i == start || leaf_takes(sum + width, i - start + 1, common)
-                if fits_leaf {
-                    sum += width
-                    prefix = common
-                }
-                Ok(())
-            },
-        )?
-        if !fits_leaf {
-            return Ok((i, prefix, sum))
-        }
-    }
-    Ok((end, prefix, sum))
+            }
+            Ok(())
+        },
+    )?
+    Ok((hi, prefix, sum, inline_charge))
 }
 
 // `prior` is the last key of the leaf before, and becomes this leaf's.
@@ -1772,6 +1786,7 @@ fn bulk_leaf(
     hi: u64,
     p: u64,
     sum: u64,
+    inline_charge: Option[u64],
     inline: u64,
     domain: Domain,
     mut next: u64,
@@ -1781,32 +1796,36 @@ fn bulk_leaf(
     let mut refs: List[BlobRef] = list.new()
     let mut blobs: List[BlobSlot] = list.new()
     let mut charge = 0u64
-    for i in lo .. hi {
-        row_at(
-            i,
-            scoped fn(row: BulkRow) -> Result[(), Error] {
-                let Some(total) = int.checked_add(charge, row.charge) else {
-                    return Error(PageLimit)
-                }
-                charge = total
-                let width = list.len(row.value)
-                if width > inline {
-                    let blob_ordinal: u16 = int.truncate(list.len(blobs))
-                    let blob_stamp = match bulk_blobs {
-                        Some(mut sequence) => take_stamp(mut sequence)?,
-                        None => take_stamp(mut next)?,
+    if let Some(total) = inline_charge {
+        charge = total
+    } else {
+        for i in lo .. hi {
+            row_at(
+                i,
+                scoped fn(row: BulkRow) -> Result[(), Error] {
+                    let Some(total) = int.checked_add(charge, row.charge) else {
+                        return Error(PageLimit)
                     }
-                    let overflow = hot_blob_ref(blob_stamp, row.value, width, blob_ordinal)
-                    let body_contents = match row.shared {
-                        Some(backing) => arc.share(backing),
-                        None => arc.new(clone(row.value)),
+                    charge = total
+                    let width = list.len(row.value)
+                    if width > inline {
+                        let blob_ordinal: u16 = int.truncate(list.len(blobs))
+                        let blob_stamp = match bulk_blobs {
+                            Some(mut sequence) => take_stamp(mut sequence)?,
+                            None => take_stamp(mut next)?,
+                        }
+                        let overflow = hot_blob_ref(blob_stamp, row.value, width, blob_ordinal)
+                        let body_contents = match row.shared {
+                            Some(backing) => arc.share(backing),
+                            None => arc.new(clone(row.value)),
+                        }
+                        list.push(mut blobs, HotBlob(take body_contents))
+                        list.push(mut refs, overflow)
                     }
-                    list.push(mut blobs, HotBlob(take body_contents))
-                    list.push(mut refs, overflow)
-                }
-                Ok(())
-            },
-        )?
+                    Ok(())
+                },
+            )?
+        }
     }
     let id = take_stamp(mut next)?
     let n = hi - lo
@@ -1999,7 +2018,7 @@ pkg fn bulk(
     let mut prior: Option[Bytes] = None
     let mut lo = 0u64
     while lo < n forever {
-        let (hi, prefix, width) = bulk_leaf_end(row_at, lo, n, inline)?
+        let (hi, prefix, width, inline_charge) = bulk_leaf_end(row_at, lo, n, inline)?
         list.push(
             mut nodes,
             bulk_leaf(
@@ -2008,6 +2027,7 @@ pkg fn bulk(
                 hi,
                 prefix,
                 width,
+                inline_charge,
                 inline,
                 domain,
                 mut cursor,
@@ -2210,6 +2230,7 @@ fn close_leaf(mut tree: BulkTree) -> Result[(), Error] {
             n,
             tree.prefix,
             tree.sum,
+            None,
             tree.inline,
             tree.domain,
             mut next,
