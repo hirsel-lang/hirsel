@@ -1,0 +1,177 @@
+type Host {
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    pmu: String
+}
+
+type Metrics: codec {
+    elapsed_ns: u64,
+    user_ns: u64,
+    system_ns: u64,
+    instructions_u: u64,
+    cycles_u: u64,
+    ref_cycles_u: Option[u64],
+    minor_faults: u64,
+    major_faults: u64,
+    context_switches: u64,
+    migrations: u64
+}
+
+type PerDocument: codec {
+    elapsed_ns: f64,
+    cpu_ns: f64,
+    user_ns: f64,
+    system_ns: f64,
+    instructions_u: f64,
+    cycles_u: f64
+}
+
+fn normalize(m: Metrics, documents: u64) -> PerDocument {
+    let n: f64 = float.from_int(documents)
+    PerDocument(
+        elapsed_ns: float.from_int(m.elapsed_ns) / n,
+        cpu_ns: float.from_int(m.user_ns + m.system_ns) / n,
+        user_ns: float.from_int(m.user_ns) / n,
+        system_ns: float.from_int(m.system_ns) / n,
+        instructions_u: float.from_int(m.instructions_u) / n,
+        cycles_u: float.from_int(m.cycles_u) / n,
+    )
+}
+
+fn event(pmu: String, name: String) -> String {
+    if pmu == "core" {
+        "cpu_core/\(name)/u"
+    } else {
+        "\(name):u"
+    }
+}
+
+fn events(pmu: String) -> String {
+    let mut names =
+        "duration_time,user_time,system_time,minor-faults,major-faults,context-switches,cpu-migrations"
+    for name in ["instructions", "cycles", "ref-cycles"] {
+        if name != "ref-cycles" || pmu == "core" {
+            string.push(mut names, ",")
+            string.push(mut names, event(pmu, name))
+        }
+    }
+    take names
+}
+
+fn count(raw: String, name: String) -> Result[u64, String] {
+    let mut found: Option[u64] = None
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let fields = string.split(line, ";")
+        let Some(label) = string.piece(fields, 2) else {
+            continue
+        }
+        if label != name {
+            continue
+        }
+        let (Some(value), Some(runtime)) = (string.piece(fields, 0), string.piece(fields, 3)) else {
+            return Error("malformed \(name)")
+        }
+        let time = int.parse_uint(runtime, 10) ?=> |_| "bad runtime for \(name)"
+        let Some(coverage) = string.piece(fields, 4) else {
+            return Error("missing coverage")
+        }
+        if option.is_some(found) || time == 0 || coverage != "100.00" {
+            return Error("duplicate or incomplete \(name)")
+        }
+        found = Some(int.parse_uint(value, 10) ?=> |_| "invalid \(name) count")
+    }
+    let Some(value) = found else {
+        return Error("missing \(name)")
+    }
+    Ok(value)
+}
+
+fn metrics(raw: String, pmu: String) -> Result[Metrics, String] {
+    let ref_cycles = if pmu == "core" {
+        Some(count(raw, event(pmu, "ref-cycles"))?)
+    } else {
+        None
+    }
+    let m = Metrics(
+        elapsed_ns: count(raw, "duration_time")?,
+        user_ns: count(raw, "user_time")?,
+        system_ns: count(raw, "system_time")?,
+        instructions_u: count(raw, event(pmu, "instructions"))?,
+        cycles_u: count(raw, event(pmu, "cycles"))?,
+        ref_cycles_u: ref_cycles,
+        minor_faults: count(raw, "minor-faults")?,
+        major_faults: count(raw, "major-faults")?,
+        context_switches: count(raw, "context-switches")?,
+        migrations: count(raw, "cpu-migrations")?,
+    )
+    if m.elapsed_ns == 0
+        || m.user_ns == 0
+        || m.instructions_u == 0
+        || m.cycles_u == 0
+        || m.ref_cycles_u == Some(0u64)
+        || m.migrations != 0 {
+        return Error("empty or migrated measurement")
+    }
+    Ok(m)
+}
+
+fn read_text(root: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    std.file.read_string(root, mut text, path) ?=> |_| "cannot read \(path)"
+    Ok(take text)
+}
+
+fn capture(h: Host, program: String, argv: List[String], exit: u8) -> Result[String, String] waits {
+    let mut words: List[Bytes] = list.new()
+    for arg in argv {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let command = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [("LC_ALL", string.into_bytes("C"))],
+        remove: list.new(),
+        cwd: "",
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let until: Until = At(h.clock, core.host.mono_ns(h.clock) + 120000000000)
+    let spawned = if program == "perf" {
+        exec.host_search(h.exec, program, command)
+    } else {
+        exec.host_path(h.exec, program, command)
+    }
+        ?=> |_| "cannot start \(program)"
+    let Spawned(take child, _, take out, _) = take spawned
+    let mut child = take child
+    let Some(take pipe) = take out else {
+        return Error("missing stdout")
+    }
+    let mut pipe = take pipe
+    let mut data: Bytes = list.new()
+    loop {
+        if list.len(data) > 1024 {
+            return Error("oversized answer")
+        }
+        list.reserve(mut data, 1024)
+        let n = core.host.recv_bounded(mut pipe, mut data, 1024, until)
+            ?=> |_| "cannot read \(program)"
+        if n == 0 {
+            break
+        }
+    }
+    match exec.wait(mut child, until) ?=> |_| "cannot wait for \(program)" {
+        Exited(code) => {
+            if code != exit {
+                return Error("\(program) exited \(code), expected \(exit)")
+            }
+        },
+        Signalled(sig) => return Error("\(program) received signal \(sig)"),
+    }
+    Ok(string.from_utf8(take data) ?=> |_| "invalid answer encoding")
+}

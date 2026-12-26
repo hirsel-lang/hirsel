@@ -1,0 +1,220 @@
+const PIN: String = "f35aed0a61171594804a44efe9d75f1f35360700"
+
+const RAP: String = "8f84f5fdc609a6d7179089249212a39588030852719d951db2d178820b70a7d8"
+
+const TEST: String = "6101ebb2dca3289ad2f5bc47543b772fa88a17fa99c755879a55822bf07494fe"
+
+const REBENCH: String = "2b7876d1251ffcc45e04adcdc4816678504c9834accfa9b5c9a5ca451e6803a4"
+
+type Work: key + codec {
+    name: String,
+    documents: u64,
+    input_sha256: String,
+    checksum: u64
+}
+
+fn suite() -> List[Work] {
+    [
+        Work(name: "JsonPool", documents: 100, input_sha256: RAP, checksum: 156),
+        Work(
+            name: "StoragePool",
+            documents: 1000,
+            input_sha256: std.sha256.hex(string.as_bytes("7")),
+            checksum: 5461,
+        ),
+    ]
+}
+
+type Image: key + codec {
+    path: String,
+    sha256: String
+}
+
+type Answer: codec {
+    work: Work,
+    image: Image,
+    stdout: String
+}
+
+type Sample: codec {
+    round: u64,
+    slot: u64,
+    answer: Answer,
+    process: Metrics,
+    per_document: PerDocument
+}
+
+type Batch: codec {
+    schema: String,
+    upstream: String,
+    pmu: String,
+    samples: List[Sample]
+}
+
+fn verify(work: Work, image: Image, answer: Answer) -> Result[(), String] {
+    if work != answer.work
+        || image != answer.image
+        || answer.stdout != "verified checksum=\(work.checksum)\n" {
+        return Error("\(image.path) \(work.name) identity or checksum mismatch: \(answer.stdout)")
+    }
+    Ok(())
+}
+
+fn admit(work: Work, images: List[Image], round: u64, pair: List[Answer]) -> Result[(), String] {
+    if !list.contains(suite(), work)
+        || list.len(images) != 2
+        || list.len(pair) != 2
+        || images[0].path != "hirsel-pools"
+        || images[1].path != "goose-pools"
+        || images[0].sha256 == images[1].sha256 {
+        return Error("expected distinct matched document pools")
+    }
+    for slot in 0u64 .. 2 {
+        verify(work, images[(round + slot) % 2], pair[slot])?
+    }
+    Ok(())
+}
+
+fn digest(root: Dir, path: String) -> Result[String, String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(root, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(std.sha256.hex(data))
+}
+
+fn images(root: Dir) -> Result[List[Image], String] waits {
+    let mut result: List[Image] = list.new()
+    for path in ["hirsel-pools", "goose-pools"] {
+        list.push(mut result, Image(path: clone(path), sha256: digest(root, path)?))
+    }
+    if result[0].sha256 == result[1].sha256 {
+        return Error("duplicate pool image")
+    }
+    Ok(take result)
+}
+
+fn controls(h: Host, work: Work, image: Image, input: String) -> Result[(), String] waits {
+    let program = "./\(image.path)"
+    for inner in [1u64, work.documents] {
+        let line = capture(h, program, [clone(work.name), "1", "\(inner)", clone(input)], 0)?
+        verify(work, image, Answer(work: clone(work), image: clone(image), stdout: take line))?
+    }
+    let bad = if work.name == "JsonPool" {
+        "{}"
+    } else {
+        "6"
+    }
+    let expected = if work.name == "JsonPool" {
+        0u64
+    } else {
+        1365u64
+    }
+    let line = capture(h, program, [clone(work.name), "1", "1", bad], 1)?
+    if line != "failed checksum=\(expected)\n" {
+        return Error("\(program) failed refusal control for \(work.name): \(line)")
+    }
+    Ok(())
+}
+
+fn measure(
+    h: Host,
+    w: Work,
+    engines: List[Image],
+    input: String,
+    mut samples: List[Sample],
+) -> Result[(), String] waits {
+    for round in 0u64 .. 8 {
+        let mut pair: List[Answer] = list.new()
+        let mut counts: List[Metrics] = list.new()
+        for slot in 0u64 .. 2 {
+            let image = engines[(round + slot) % 2]
+            let path = "stats/\(w.name)-\(round)-\(slot)"
+            let argv: List[
+                String,
+            ] = [
+                "stat",
+                "--no-big-num",
+                "-x",
+                ";",
+                "-o",
+                clone(path),
+                "-e",
+                events(h.pmu),
+                "--", "./\(image.path)",
+                clone(w.name),
+                "1", "\(w.documents)",
+                clone(input),
+            ]
+            let line = capture(h, "perf", argv, 0)?
+            list.push(mut pair, Answer(work: clone(w), image: clone(image), stdout: take line))
+            let raw = read_text(h.root, path)?
+            list.push(mut counts, metrics(raw, h.pmu) ?=> |e| "\(path): \(e)")
+        }
+        admit(w, engines, round, pair)?
+        for slot in 0u64 .. 2 {
+            list.push(
+                mut samples,
+                Sample(
+                    round: round,
+                    slot: slot,
+                    answer: clone(pair[slot]),
+                    process: clone(counts[slot]),
+                    per_document: normalize(counts[slot], w.documents),
+                ),
+            )
+        }
+    }
+    Ok(())
+}
+
+fn execute(h: Host) -> Result[String, String] waits {
+    if digest(h.root, "test.conf")? != TEST || digest(h.root, "rebench.conf")? != REBENCH {
+        return Error("expected upstream test.conf and rebench.conf at \(PIN)")
+    }
+    let inputs = [read_text(h.root, "rap.json")?, "7"]
+    let cases = suite()
+    let engines = images(h.root)?
+    for i in 0u64 .. list.len(cases) {
+        if std.sha256.hex(string.as_bytes(inputs[i])) != cases[i].input_sha256 {
+            return Error("wrong input for \(cases[i].name)")
+        }
+        for image in engines {
+            controls(h, cases[i], image, inputs[i])?
+        }
+    }
+    std.dir.create_dir(h.root, "stats") ?=> |_| "need an unused stats directory"
+    let mut samples: List[Sample] = list.new()
+    for i in 0u64 .. list.len(cases) {
+        measure(h, cases[i], engines, inputs[i], mut samples)?
+    }
+    if images(h.root)? != engines {
+        return Error("pool image changed during measurement")
+    }
+    let batch = Batch(
+        schema: "awfy-pools/v1",
+        upstream: PIN,
+        pmu: clone(h.pmu),
+        samples: take samples,
+    )
+    let format: std.json.Format[Batch] = std.json.interop(RejectUnknown) ?=> |_| "receipt schema"
+    let mut raw = string.new()
+    std.json.push_typed(mut raw, format, batch) ?=> |_| "cannot encode receipts"
+    Ok(take raw)
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(pmu) = args.get(argv, 0) else {
+        return Error("usage: awfy-pools core|generic")
+    }
+    if args.len(argv) != 1 || (pmu != "core" && pmu != "generic") {
+        return Error("expected core or generic PMU")
+    }
+    let result = execute(Host(root: root, clock: clock, exec: exec, pmu: clone(pmu)))?
+    stdout.write_line(out, result) ?=> |_| "cannot write receipts"
+    Ok(())
+}
