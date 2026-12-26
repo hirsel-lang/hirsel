@@ -1,0 +1,210 @@
+fn put_le(mut out: Bytes, value: u64, width: u64) {
+    for i in 0u64 .. width {
+        list.push(mut out, int.truncate((value >> (8 * i)) & 0xff))
+    }
+}
+
+fn append_leb(mut out: Bytes, value: u64) {
+    let mut v = value
+    while v >= 0x80 {
+        list.push(mut out, int.truncate(v | 0x80))
+        v >>= 7
+    }
+    list.push(mut out, int.truncate(v))
+}
+
+fn append_entry(mut out: Bytes, body: Bytes) {
+    let mut padded = clone(body)
+    while (list.len(padded) % 8) != 0 {
+        list.push(mut padded, 0u8)
+    }
+    put_le(mut out, list.len(padded), 4)
+    list.append(mut out, padded)
+}
+
+fn append_cie(mut out: Bytes, arch_ra: u8, ops: Bytes) {
+    let mut body: Bytes = list.new()
+    put_le(mut body, 0, 4)
+    list.push(mut body, 1u8)
+    list.push(mut body, 0u8)
+    list.append(mut body, [0x81u8, 0, 0xf8u8, 0x7fu8])
+    list.push(mut body, arch_ra)
+    list.append(mut body, ops)
+    append_entry(mut out, body)
+}
+
+fn append_fde(mut out: Bytes, cie_offset: u64, pc: u64, size: u64, ops: Bytes) {
+    let mut body: Bytes = list.new()
+    put_le(mut body, list.len(out) + 4, 4)
+    put_le(mut body, pc, 8)
+    put_le(mut body, size, 8)
+    list.append(mut body, ops)
+    append_entry(mut out, body)
+}
+
+fn aarch64_cfa_info() -> cfi.UnwindInfo {
+    let mut cie_ops: Bytes = list.new()
+    list.append(mut cie_ops, [0x0cu8, 31u8, 16u8])
+    let mut eh: Bytes = list.new()
+    append_cie(mut eh, 30u8, cie_ops)
+    append_fde(mut eh, 0, 0x1000, 0x2000, b"")
+    list.put_word_le(mut eh, 0u32)
+    cfi.build_eh_only(object.Aarch64, 0, eh)
+}
+
+fn compact_frame_fixture() -> cfi.UnwindInfo {
+    let mut cu: Bytes = list.new()
+    put_le(mut cu, 1, 4)
+    put_le(mut cu, 28, 4)
+    put_le(mut cu, 1, 4)
+    put_le(mut cu, 32, 4)
+    put_le(mut cu, 0, 4)
+    put_le(mut cu, 32, 4)
+    put_le(mut cu, 2, 4)
+    put_le(mut cu, 0x02001000, 4)
+    put_le(mut cu, 0x1000, 4)
+    put_le(mut cu, 56, 4)
+    put_le(mut cu, 0, 4)
+    put_le(mut cu, 0x2000, 4)
+    put_le(mut cu, 0, 4)
+    put_le(mut cu, 3, 4)
+    put_le(mut cu, 12, 2)
+    put_le(mut cu, 3, 2)
+    put_le(mut cu, 24, 2)
+    put_le(mut cu, 2, 2)
+    put_le(mut cu, 0, 4)
+    put_le(mut cu, (1u64 << 24) | 0x100, 4)
+    put_le(mut cu, (2u64 << 24) | 0x200, 4)
+    put_le(mut cu, 0x03000000, 4)
+    put_le(mut cu, 0x04000000, 4)
+    cfi.build_compact_only(0x100000000, cu)
+}
+
+@test
+fn g04_aarch64_link_provenance_and_checked_frame_addresses() {
+    let info = aarch64_cfa_info()
+    let regs = cfi.Registers(
+        pc: 0x1000,
+        sp: 0x7000,
+        fp: Some(0x7100),
+        link: Some(0x2000),
+        probe: None,
+    )
+    match cfi.step(info, 0x1000, regs, 0x7000, b"", false) {
+        cfi.Caller(caller) => {
+            assert(caller.pc == 0x2000)
+            assert(caller.sp == 0x7010)
+            assert(caller.link == None)
+            match cfi.step(info, caller.pc, caller, 0x7000, b"", false) {
+                cfi.EvalError => {},
+                _ => fail("a second SameValue AArch64 frame must refuse without link provenance"),
+            }
+        },
+        _ => fail("the first AArch64 frame must unwind"),
+    }
+
+    let empty = cfi.build_unwind_info(object.Aarch64, [], None, None, 0, 0)
+    let mut stack: Bytes = list.new()
+    list.put_word_le(mut stack, 0x9000u64)
+    list.put_word_le(mut stack, 0x3000u64)
+    let fp_regs = cfi.Registers(
+        pc: 0x3000,
+        sp: 0x7000,
+        fp: Some(0x7000),
+        link: Some(0x3000),
+        probe: None,
+    )
+    match cfi.step(empty, 0x3000, fp_regs, 0x7000, stack, false) {
+        cfi.FramePointerFallback(caller) => {
+            assert(caller.link == None)
+            assert(caller.sp == 0x7010)
+        },
+        _ => fail("frame-pointer fallback must preserve absent link provenance"),
+    }
+
+    let compact = compact_frame_fixture()
+    let max_regs = cfi.Registers(
+        pc: 0x100001204,
+        sp: 0xfffffffffffffff0u64,
+        fp: Some(0xfffffffffffffff8u64),
+        link: None,
+        probe: None,
+    )
+    match cfi.step(compact, 0x100001204, max_regs, 0, b"", false) {
+        cfi.EvalError => {},
+        _ => fail("compact FRAME fp+16 overflow must refuse"),
+    }
+}
+
+@test
+fn g04_cfi_expression_and_adjacent_entry_limits_refuse() {
+    let mut cie_ops: Bytes = list.new()
+    list.push(mut cie_ops, 0x0fu8)
+    append_leb(mut cie_ops, int.U64_MAX)
+    let mut eh: Bytes = list.new()
+    append_cie(mut eh, 30u8, cie_ops)
+    let mut bad_ops: Bytes = list.new()
+    list.append(mut bad_ops, [0x03u8, 0x01u8])
+    append_fde(mut eh, 0, 0x1000, 0x10, bad_ops)
+    append_fde(mut eh, 0, 0x2000, 0x10, b"")
+    list.put_word_le(mut eh, 0u32)
+    let info = cfi.build_eh_only(object.Aarch64, 0, eh)
+    let regs = cfi.Registers(
+        pc: 0x100001204,
+        sp: 0x7000,
+        fp: Some(0x7100),
+        link: Some(0x9000),
+        probe: None,
+    )
+    match cfi.step(info, 0x1004, regs, 0x7000, b"", false) {
+        cfi.EvalError => {},
+        _ => fail("truncated CFI opcode must not read the adjacent FDE"),
+    }
+}
+
+@test
+fn g04_dwarf_v5_zero_progress_and_cu_form_bounds_refuse() {
+    let mut line: Bytes = list.new()
+    put_le(mut line, 20, 4)
+    put_le(mut line, 5, 2)
+    list.append(mut line, [8u8, 0u8])
+    put_le(mut line, 6, 4)
+    list.append(mut line, [1u8, 1u8, 1u8, 0u8, 1u8, 1u8])
+    list.push(mut line, 0u8)
+    append_leb(mut line, 0x1000000u64)
+    match dwarf_line.parse_unit(line, 0, 8, "", [], []) {
+        None => {},
+        Some(_) => fail("zero-progress DWARF v5 directory table must refuse"),
+    }
+
+    let mut abbrev: Bytes = list.new()
+    list.append(mut abbrev, [1u8, 0x11u8, 0u8, 0x11u8, 0x07u8, 0u8, 0u8])
+    let mut info: Bytes = list.new()
+    put_le(mut info, 9, 4)
+    put_le(mut info, 4, 2)
+    put_le(mut info, 0, 4)
+    list.push(mut info, 8u8)
+    list.append(mut info, [1u8, 0x00u8])
+    put_le(mut info, 6, 4)
+    put_le(mut info, 4, 2)
+    put_le(mut info, 0, 4)
+    list.push(mut info, 8u8)
+    list.append(mut info, [0u8])
+    let secs = dwarf_info.DwarfSections(
+        debug_info: take info,
+        debug_abbrev: take abbrev,
+        debug_str: [],
+        debug_str_offsets: [],
+        debug_line: [],
+        debug_line_str: [],
+        debug_ranges: [],
+        debug_rnglists: [],
+        debug_addr: [],
+    )
+    let idx = dwarf_info.index(clone(secs))
+    assert(list.is_empty(idx.ranges))
+    match dwarf_info.find_frames(secs, 0x1000) {
+        Ok(None) => {},
+        _ => fail("truncated CU form must not bleed into the next CU"),
+    }
+}
