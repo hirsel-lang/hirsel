@@ -63,6 +63,7 @@ pub type Op: key =
     | Goto(toward: aarch64.Toward, to: u64)
     // A `bl` to a symbol, patched by layout.
     | Call(member.Symbol)
+    | Count(index: u32, addr: u8)
     // Inline fast-path step/stack guard with cold runtime call and failure branch.
     // The rare call in it keeps the vectors `keep` names, v16 being bit 32.
     | TaskGuard(
@@ -291,7 +292,7 @@ pub fn encode_for(
     target: member.Target,
     origins: List[ir.Origin],
 ) -> Result[member.Member, EncodeFault] {
-    encode_selected(p, id, revision, target, origins, false, no_tables())
+    encode_selected(p, id, revision, target, origins, no_tables())
 }
 
 // The tables in a plan's pool: where body block `t`'s starts, by `t`, and the ones whose
@@ -317,7 +318,6 @@ fn encode_selected(
     revision: u64,
     target: member.Target,
     origins: List[ir.Origin],
-    inline_counts: bool,
     tables: Tables,
 ) -> Result[member.Member, EncodeFault] {
     let Parts(
@@ -326,7 +326,7 @@ fn encode_selected(
         defs: take defs,
         refs: take refs,
         exec: take exec,
-    ) = parts_for(p, id, revision, origins, inline_counts, tables)?
+    ) = parts_for(p, id, revision, origins, tables)?
     Ok(member.Member(
         header: member.Header(
             schema: member.SCHEMA,
@@ -532,7 +532,7 @@ pub fn encode_parts(
     revision: u64,
     origins: List[ir.Origin],
 ) -> Result[Parts, EncodeFault] {
-    parts_for(p, id, revision, origins, false, no_tables())
+    parts_for(p, id, revision, origins, no_tables())
 }
 
 fn parts_for(
@@ -540,11 +540,10 @@ fn parts_for(
     id: u32,
     revision: u64,
     origins: List[ir.Origin],
-    inline_counts: bool,
     tables: Tables,
 ) -> Result[Parts, EncodeFault] {
     let mut lookups: List[(u64, u64)] = ir.empty_list()
-    let mut counts = direct.CountUse(enabled: inline_counts, referenced: false)
+    let mut counted = false
     let mut overflow: List[Option[u64]] = [None, None]
     let mut a = aarch64.assembler()
     let mut labels: List[u64] = ir.empty_list()
@@ -555,13 +554,6 @@ fn parts_for(
     // A site may report different causes. Share only identical stubs, keeping each guard's FailSite.
     let mut stubs: Map[(u64, u64, Option[SiteStatus]), u64] = map.new()
     for i in 0u64 .. list.len(p.blocks) {
-        if inline_counts {
-            for op in view p.blocks[i].ops {
-                if let Call(sym) = op {
-                    direct.note_share(mut counts, sym)
-                }
-            }
-        }
         if let Some((exit, _, label)) = ready && returns_status(p, p.blocks[i], exit) {
             ir.push(mut labels, label)
             continue
@@ -955,11 +947,11 @@ fn parts_for(
                         break
                     }
                 }
+                Count(index: index, addr: addr) => {
+                    counted = true
+                    placed(count_fast(mut a, index, addr, mut overflow), i, j)?
+                }
                 Call(sym) => {
-                    if let Some(index) = direct.inline_count(mut counts, sym) {
-                        placed(count_fast(mut a, index, mut overflow), i, j)?
-                        continue
-                    }
                     ir.push(mut calls, at)
                     ir.push(mut refs, call_ref(at, sym))
                     placed(aarch64.emit(mut a, aarch64.BranchLink(offset: 0)), i, j)?
@@ -1211,9 +1203,8 @@ fn parts_for(
     for i in 0u64 .. 2 {
         if let Some(label) = overflow[i] {
             placed(aarch64.bind(mut a, label), 0, 0)?
-            placed(append_words(mut a, [0xd5033f5fu32]), 0, 0)?
             let at = list.len(a.words) * 4
-            let sym = member.Runtime(direct.COUNT_FIRST + 2 + ir.narrow::[u64, u32](i))
+            let sym = member.Runtime(direct.COUNT_STOP + ir.narrow::[u64, u32](i))
             ir.push(mut calls, at)
             ir.push(mut refs, call_ref(at, sym))
             placed(append_words(mut a, [0x94000000u32, 0xd4200000]), 0, 0)?
@@ -1433,6 +1424,7 @@ fn parts_for(
             status: p.status,
             leaf: false,
             guarded: false,
+            counted: counted,
             insns: take insns,
             calls: take calls,
             returns: take returns,
@@ -1949,17 +1941,21 @@ fn proved_arithmetic(
 fn count_fast(
     mut a: aarch64.Asm,
     index: u32,
+    addr: u8,
     mut overflow: List[Option[u64]],
 ) -> Result[(), aarch64.Placed] {
+    let base = int.widen::[u8, u32](addr) << 5
+    let load = 0xc85ffc09u32 | base
+    let store = 0xc80afc09u32 | base
     if index == 0 {
         let retry = aarch64.label(mut a)
         aarch64.bind(mut a, retry)?
-        append_words(mut a, [0xc85ffc09u32, 0xf1000529, 0xc80afc09])?
+        append_words(mut a, [load, 0xf1000529, store])?
         aarch64.branch(mut a, aarch64.IfZero(nonzero: true, width: aarch64.W32, rt: 10), retry)?
-        return append_words(mut a, [0x9a9f17e0u32, 0xd2800001])
+        return append_words(mut a, [0x9a9f17e9u32])
     }
     if index == 1 {
-        return append_words(mut a, [0xd2800029u32, 0xf9000009, 0xd2800001])
+        return append_words(mut a, [0xd2800029u32, 0xf9000009 | base])
     }
     let which: u64 = int.widen(index - 2)
     if overflow[which] == None {
@@ -1967,9 +1963,8 @@ fn count_fast(
     }
     let retry = aarch64.label(mut a)
     aarch64.bind(mut a, retry)?
-    append_words(mut a, [0xc85ffc09u32, 0xb1000529])?
+    append_words(mut a, [load, 0xb1000529])?
     aarch64.branch(mut a, aarch64.IfCond(aarch64.Hs), option.unwrap(overflow[which]))?
-    append_words(mut a, [0xc80afc09u32])?
-    aarch64.branch(mut a, aarch64.IfZero(nonzero: true, width: aarch64.W32, rt: 10), retry)?
-    append_words(mut a, [0xd2800001u32])
+    append_words(mut a, [store])?
+    aarch64.branch(mut a, aarch64.IfZero(nonzero: true, width: aarch64.W32, rt: 10), retry)
 }

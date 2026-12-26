@@ -31,6 +31,7 @@ type Group {
     term: bool,
     failed: bool,
     released: Option[u64],
+    counted: bool,
     expects: List[u64],
     defines: List[u64],
     uses: List[u64],
@@ -45,6 +46,7 @@ fn new_group() -> Group {
         term: false,
         failed: false,
         released: None,
+        counted: false,
         expects: list.with_capacity(2),
         defines: list.with_capacity(1),
         uses: list.with_capacity(2),
@@ -59,6 +61,7 @@ fn reset_group(mut g: Group, next: u64) {
     g.term = false
     g.failed = false
     g.released = None
+    g.counted = false
     ir.clear(mut g.expects)
     ir.clear(mut g.defines)
     ir.clear(mut g.uses)
@@ -627,6 +630,23 @@ fn same_multiset(mut a: List[u64], mut b: List[u64]) -> bool {
     true
 }
 
+fn check_count(b: ir.Body, mut g: Group, index: u32, node: u64) -> Result[(), CheckFault] {
+    if !g.open || g.term || g.counted || machine.inline_count(b, g.inst) != Some(index) {
+        return Error(Operands(inst: g.inst))
+    }
+    let ir.Call(call: c) = b.insts[g.inst] else {
+        return Error(Operands(inst: g.inst))
+    }
+    let ir.ByValue(v) = b.args[int.widen(b.calls[int.widen(c.id)].args.start)] else {
+        return Error(Operands(inst: g.inst))
+    }
+    if ir.value_name(v) != node {
+        return Error(Operands(inst: g.inst))
+    }
+    g.counted = true
+    Ok(())
+}
+
 fn check_release(b: ir.Body, g: Group) -> bool {
     if g.term {
         return g.released == None
@@ -677,7 +697,7 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
             return Error(FailEdge(inst: g.inst))
         }
     }
-    if !check_release(b, g) {
+    if !check_release(b, g) || !g.term && !g.counted && machine.inline_count(b, g.inst) != None {
         return Error(Operands(inst: g.inst))
     }
     if !same_multiset(mut g.expects, mut g.uses) || !same_multiset(mut g.defines, mut g.defs) {
@@ -694,6 +714,7 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
     g.open = false
     g.failed = false
     g.released = None
+    g.counted = false
     Ok(())
 }
 
@@ -1126,6 +1147,33 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                     i,
                     j,
                 )?
+            }
+            machine.Count(index: index) => {
+                let node = get(c, sc.state, machine.Reg(machine.R10), i, j)?
+                check_count(b, mut sc.group, index, node)?
+                if index == 0 {
+                    let _ = set_live(
+                        c,
+                        mut sc.state,
+                        mut sc.live,
+                        machine.Reg(machine.RAX),
+                        RESULT,
+                        i,
+                        j,
+                    )?
+                } else if index >= 2 {
+                    for r in [machine.RAX, machine.RDX] {
+                        let _ = set_live(
+                            c,
+                            mut sc.state,
+                            mut sc.live,
+                            machine.Reg(r),
+                            UNKNOWN,
+                            i,
+                            j,
+                        )?
+                    }
+                }
             }
             machine.Invoke
                 | machine.Call(..)
@@ -2184,14 +2232,18 @@ fn is_jump(m: member.Member, x: Insn) -> bool {
 
 // The 32-bit entries at code offset `at`, if they are data. Each is its way from the table.
 fn table_entries(m: member.Member, at: u64, count: u64) -> Option[List[u64]] {
-    let from = m.sections[member.code_section(m)?].start + at
+    if count > 1024 || at > list.len(m.bytes) {
+        return None
+    }
+    let from = int.checked_add(m.sections[member.code_section(m)?].start, at)?
     let mut inside = false
     for s in m.sections {
         inside = inside
             || s.role == member.Data
                 && from >= s.start
                 && s.start + s.len <= list.len(m.bytes)
-                && from + 4 * count <= s.start + s.len
+                && from <= s.start + s.len
+                && 4 * count <= s.start + s.len - from
     }
     if !inside || at % 4 != 0 {
         return None
@@ -2227,7 +2279,10 @@ fn x86_table(m: member.Member, lengths: List[u64], at: u64) -> bool {
     } else {
         0x81
     }
-    if length_at(lengths, cmp) != above - cmp
+    let index = ((rex & 2) << 2) | ((slot >> 3) & 7)
+    if index == machine.RAX
+        || index == machine.RSP
+        || length_at(lengths, cmp) != above - cmp
         || length_at(lengths, above) != 6
         || length_at(lengths, lea) != 7
         || length_at(lengths, load) != 4
@@ -2514,7 +2569,7 @@ fn is_br(w: u32) -> bool {
 
 // The same of the `br` at word `i`. Layout may have turned the guard's branch round to reach.
 fn arm_table(m: member.Member, words: List[u32], i: u64) -> bool {
-    if i < 7
+    if i < 6
         || words[i] != 0xD61F0140
         || words[i - 1] != 0x8B09014A
         || words[i - 2] & 0xFFE0FFFF != 0xB8A07949
@@ -2523,7 +2578,7 @@ fn arm_table(m: member.Member, words: List[u32], i: u64) -> bool {
         return false
     }
     let near = words[i - 5] & 0xFF00001F == 0x54000008
-    if !near && !(is_b(words[i - 5]) && words[i - 6] & 0xFF00001F == 0x54000009) {
+    if !near && !(i >= 7 && is_b(words[i - 5]) && words[i - 6] == 0x54000049) {
         return false
     }
     let cmp = if near {
@@ -2532,7 +2587,7 @@ fn arm_table(m: member.Member, words: List[u32], i: u64) -> bool {
         words[i - 7]
     }
     let index = (words[i - 2] >> 16) & 31
-    if cmp & 0xFFC0001F != 0xF100001F || (cmp >> 5) & 31 != index {
+    if index == 10 || index == 31 || cmp & 0xFFC0001F != 0xF100001F || (cmp >> 5) & 31 != index {
         return false
     }
     let adr = words[i - 4]
