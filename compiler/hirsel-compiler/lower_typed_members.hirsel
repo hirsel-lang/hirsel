@@ -1253,8 +1253,7 @@ fn typed_primitive(
             if !l.program.tasks {
                 refuse(m, e, ir.cat2(callee_text(m, e), "library call outside the native subset"))?
             } else {
-                let cb = m.args[check.high(source_args) - 1].value
-                typed_spawn(m, c, mut l, e, cb, t, values)?
+                typed_spawn(m, c, mut l, e, source_args, t, values)?
             }
         } else if kind == check.HANDLE_TAKE && library_member(m, e, "task", "join") {
             let types.TaskOf(item) = c.tys[int.widen(first)] else {
@@ -2942,7 +2941,7 @@ fn typed_spawn(
     c: check.Checked,
     mut l: Lower,
     e: source.syntax.ExprId,
-    cb: source.syntax.ExprId,
+    args: source.syntax.Range,
     ty: u32,
     values: List[ir.ValueId],
 ) -> Result[Values, String] {
@@ -2953,9 +2952,50 @@ fn typed_spawn(
     let dedicated = name == "spawn_unit_on" || name == "try_spawn_unit_on"
     let unit = dedicated || name == "spawn_unit" || name == "try_spawn_unit"
     let attempt = check.listed(" try_spawn try_spawn_unit try_spawn_unit_on ", name)
-    let target: u64 = int.widen(c.target[int.widen(cb.index)])
-    let input_ty = check.task_payload(c.tys, type_at(c, cb))
-    let result_ty = signature_of(c, mut l.program, target).result
+    let inputs = check.spawn_inputs(args, dedicated)
+    let cb = m.args[check.high(inputs)].value
+    let at: u64 = int.widen(cb.index)
+    let ft = type_at(c, cb)
+    let direct = c.kind[at] == check.FUNCTION_VALUE || c.kind[at] == check.CLOSURE
+    let targets: List[u64] = if c.kind[at] == check.FUNCTION_VALUE {
+        [int.widen::[u32, u64](c.target[at])]
+    } else if c.kind[at] == check.CLOSURE {
+        [list.len(m.functions) + int.widen::[u32, u64](c.target[at])]
+    } else {
+        if types.callable_scope(c.tys, ft) != Some(source.syntax.PLAIN) {
+            return refuse(m, e, "unsupported task callback")
+        }
+        callable_targets(m, c, mut l, ft, true)
+    }
+    if list.is_empty(targets) {
+        // A variant can contain a callback the program never constructs.
+        // Its selector has already run, including any failure edges.
+        close(mut l, ir.Unreachable)
+        return Ok(None)
+    }
+    let input_ty = check.task_payload(c.tys, ft)
+    let result_ty = signature_of(c, mut l.program, targets[0]).result
+    for target in targets {
+        let sig = signature_of(c, mut l.program, target)
+        let lifted = target >= list.len(m.functions)
+        if lifted
+            && !list.is_empty(
+                lifted_of(m, c, mut l.program, target - list.len(m.functions)).captures,
+            ) {
+            return refuse(m, e, "capturing task callback")
+        }
+        let hidden = if lifted {
+            1u64
+        } else {
+            0u64
+        }
+        if list.len(sig.params) != hidden + int.widen(inputs.len)
+            || sig.result != result_ty
+            || header_count(mut l.program, target) != 0
+            || sig.result == types.NEVER {
+            return refuse(m, e, "unsupported task callback")
+        }
+    }
     let grant = values[0]
     let cores = if dedicated {
         Some(values[1])
@@ -2968,7 +3008,12 @@ fn typed_spawn(
         2
     }
     let budget = values[start_input - 1]
-    let input = ir.slice_list(values, start_input, list.len(values))
+    let end = if direct {
+        list.len(values)
+    } else {
+        list.len(values) - words(m, c, ft)
+    }
+    let input = ir.slice_list(values, start_input, end)
     let input_plan = if unit {
         unit_plan(m, c, l.program.network_run, input_ty, true)?
     } else {
@@ -3015,7 +3060,19 @@ fn typed_spawn(
         TASK_CLEAN
     }
     let size = task_layout(m, c, mut l, entry, start + 4, result_ty, result_plan.size, clean)?
-    let body = task_adapter(mut l, target, unit)
+    let body = if direct {
+        task_adapter(mut l, targets[0], unit)
+    } else {
+        let join = block(mut l, 1)
+        let entries = callable_entries(c, mut l, values[end], targets)
+        for i in 0u64 .. list.len(targets) {
+            l.cur = Some(entries[i])
+            let adapter = task_adapter(mut l, targets[i], unit)
+            jump1(mut l, join, adapter)
+        }
+        l.cur = Some(join)
+        one(params_of(l, join))
+    }
     let site = task_site(mut l)
     task_tick(mut l)
     let got: List[ir.ValueId] = if unit {
