@@ -1362,3 +1362,559 @@ fn cancel_after_default_replacement(tasks: Tasks) -> Result[(), ()] waits {
     let _ = result.unwrap(task.join(take server))
     Ok(())
 }
+
+fn offline_release_fixture() -> (Release, Bytes) {
+    let commit_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hash = std.sha256.hex(b"compiler")
+    let raw = release_archive(
+        "{\"commit\":\"\(commit_id)\",\"hirsel_sha256\":\"\(hash)\",\"generation_lease\":1}",
+        "",
+        "",
+    )
+    let release = Release(
+        tag: "v1.2.3",
+        host: TEST_HOST,
+        commit: clone(commit_id),
+        record: [9u8; 32],
+        archive: std.sha256.hash(raw),
+        size: list.len(raw),
+    )
+    (release, raw)
+}
+
+fn offline_raw_release(identity: String) -> Bytes {
+    let registration = "{\"version\":1,\"links\":{\"\(TEST_HOST)\":\"link.json\"},\"exec_helpers\":{\"\(TEST_HOST)\":\"runtime/helper\"},\"runtimes\":[{\"target\":\"\(TEST_HOST)\",\"path\":\"runtime/runtime.a\"}]}"
+    let mut roles = "{\"version\":1,\"target\":\"\(TEST_HOST)\",\"linux_floor\":null,\"roles\":{"
+    string.push(
+        mut roles, "\"assembly\":[\"hirsel\",\"hirsel-core-toolchain.json\",\"link.json\",\"link/kit/\(TEST_HOST)/stub\",\"runtime/helper\",\"runtime/runtime.a\"],",
+    )
+    string.push(mut roles, "\"certificates\":[\"libexec/hirsel/certs_host\"],")
+    string.push(
+        mut roles,
+        "\"platform\":[\"core-packages/platform-1.hpkg\",\"hirsel\",\"libexec/hirsel/pin_reader\"],",
+    )
+    string.push(
+        mut roles,
+        "\"fleet\":[\"core-packages/claim_rule-1.hpkg\",\"core-packages/fleet_kernel-1.hpkg\",\"libexec/hirsel/fleet_ask\",\"libexec/hirsel/fleet_control\",\"libexec/hirsel/fleet_link\"],",
+    )
+    string.push(mut roles, "\"ingress\":[\"core-packages/runner-1.hpkg\",\"hirsel\"],")
+    string.push(
+        mut roles,
+        "\"storage\":[\"core-packages/claim_rule-1.hpkg\",\"core-packages/runner-1.hpkg\",\"core-packages/store-1.hpkg\",\"libexec/hirsel/bucket_tool\",\"libexec/hirsel/store_desk\",\"libexec/hirsel/store_retain\",\"libexec/hirsel/store_tool\"]}}",
+    )
+    let mut members: List[
+        Member,
+    ] = [
+        Member(path: "hirsel", payload: Regular(executable: true, data: b"compiler")),
+        file("hirsel-build.json", string.as_bytes(identity)),
+        file("hirsel-host.json", string.as_bytes(roles)),
+        file("hirsel-core-toolchain.json", string.as_bytes(registration)),
+        file("link.json", b"link"),
+        file("link/kit/\(TEST_HOST)/stub", b"kit"),
+        file("runtime/runtime.a", b"runtime"),
+    ]
+    for name in ["platform", "runner", "fleet_kernel", "claim_rule", "store"] {
+        list.push(mut members, file("core-packages/\(name)-1.hpkg", b"package"))
+    }
+    for path in [
+        "runtime/helper",
+        "libexec/hirsel/certs_host",
+        "libexec/hirsel/pin_reader",
+        "libexec/hirsel/fleet_ask",
+        "libexec/hirsel/fleet_control",
+        "libexec/hirsel/fleet_link",
+        "libexec/hirsel/bucket_tool",
+        "libexec/hirsel/store_desk",
+        "libexec/hirsel/store_retain",
+        "libexec/hirsel/store_tool",
+    ] {
+        list.push(
+            mut members,
+            Member(
+                path: clone(path),
+                payload: Regular(executable: true, data: clone(string.as_bytes(path))),
+            ),
+        )
+    }
+    result.unwrap(assemble(take members, DEFAULT))
+}
+
+fn offline_tx(
+    home: Dir,
+    release: Release,
+    action: Action,
+    access: scoped fn(Dir, String, String, FileOp, Bytes) -> Result[FileInfo, String] waits,
+    checkpoint: scoped fn(Barrier) -> Result[(), String] waits,
+) -> Result[Effect, std.failure.Failure[Problem]] waits {
+    transaction_with(
+        home,
+        "/tools",
+        release,
+        action,
+        scoped fn(
+            _dir: Dir,
+            _phase: CatalogPhase,
+            mut _f: std.failure.Failure[Problem],
+        ) -> Result[(), String] waits {
+            Ok(())
+        },
+        scoped fn(_dir: Dir, _id: String) -> Result[bool, String] waits {
+            Ok(false)
+        },
+        scoped fn(
+            _root: Dir,
+            _base: String,
+            _version: String,
+            _host: String,
+            _image: Bytes,
+        ) -> Result[(), String] waits {
+            Ok(())
+        },
+        access,
+        scoped fn(change: Current) -> Result[(), String] waits {
+            match change {
+                Stage(target) => {
+                    result.unwrap(std.file.write(home, ".current-next", string.as_bytes(target)))
+                },
+                Discard => result.unwrap(host.remove(home, ".current-next")),
+                Publish => result.unwrap(host.rename(home, ".current-next", "current")),
+            }
+            Ok(())
+        },
+        checkpoint,
+    )
+}
+
+@test
+fn offline_bad_digest_refuses_before_install_or_activation(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (home, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 262144, bytes 16777216)
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    let (release, raw) = offline_release_fixture()
+
+    let mut corrupted = clone(raw)
+    let tail = list.len(corrupted) - 1
+    corrupted[tail] = corrupted[tail] ^ 1u8
+    let Error(
+        f1,
+    ) = offline_tx(home, release, Install(take corrupted), fixture_access, proceed) else {
+        fail("accepted corrupted archive payload")
+    }
+    assert(f1.effect == std.failure.Unchanged && f1.primary.message == "archive size or checksum")
+    assert(result.unwrap(absent(home, "toolchains")))
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+
+    let wrong_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let bad_manifest_raw = offline_raw_release(
+        "{\"commit\":\"\(release.commit)\",\"hirsel_sha256\":\"\(wrong_hash)\",\"generation_lease\":1}",
+    )
+    let bad_manifest_release = Release(
+        tag: clone(release.tag),
+        host: clone(release.host),
+        commit: clone(release.commit),
+        record: [10u8; 32],
+        archive: std.sha256.hash(bad_manifest_raw),
+        size: list.len(bad_manifest_raw),
+    )
+    let Error(
+        f2,
+    ) = offline_tx(
+        home,
+        bad_manifest_release,
+        Install(take bad_manifest_raw),
+        fixture_access,
+        proceed,
+    ) else {
+        fail("accepted mismatched hirsel_sha256 in release manifest")
+    }
+    assert(
+        f2.effect == std.failure.Unchanged
+            && f2.primary.message == "compiler differs from signed release",
+    )
+    assert(result.unwrap(absent(home, "toolchains")))
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+
+    assert(
+        result.unwrap(offline_tx(home, release, Install(clone(raw)), fixture_access, proceed))
+            == Installed,
+    )
+    let inv = "inventories/\(std.sha256.hex_of(release.archive)).json"
+    result.unwrap(std.file.write(state, inv, b"corrupted-inventory"))
+    let Error(f3) = offline_tx(home, release, Activate(None), fixture_access, proceed) else {
+        fail("activated generation with corrupted inventory")
+    }
+    assert(
+        f3.effect == std.failure.Unchanged
+            && f3.primary.message == "generation history or inventory changed",
+    )
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+
+    drop(take state)
+    drop(take home)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn offline_symlink_and_non_regular_targets_fail_closed(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (
+        home,
+        server,
+    ) = result
+        .unwrap(std.sim.fs.mount_with_rights(
+        tasks,
+        clock,
+        std.sim.fs.new(),
+        [host.ReadLinkData, host.ClassifyExecutable, host.CreateExecutable, host.CreateLink],
+        262144,
+        bytes 16777216,
+    ))
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    let (release, raw) = offline_release_fixture()
+    let hash = std.sha256.hex_of(release.archive)
+
+    let bin = result.unwrap(std.dir.create_dir_all(home, "bin"))
+    let leaf = result.unwrap(std.dir.component(b"hirsel"))
+    result.unwrap(std.dir.create_link(bin, leaf, b"../outside"))
+    let mut writes = 0u64
+    let launcher_sym = publish_launcher(
+        home,
+        b"launcher",
+        scoped fn(_id: String) -> Result[Option[Inline[u8, 32]], String] waits {
+            Ok(Some(std.sha256.hash(b"launcher")))
+        },
+        scoped fn(_dir: Dir, _data: Bytes) -> Result[(), String] waits {
+            writes += 1
+            Ok(())
+        },
+    )
+    assert(launcher_sym == Error("cannot open lock") && writes == 0)
+    let Symlink = result.unwrap(host.stat(bin, "hirsel")).kind else {
+        fail("symlink launcher target changed kind")
+    }
+
+    result.unwrap(host.remove(bin, "hirsel"))
+    result.unwrap(host.mkdir(bin, "hirsel"))
+    let launcher_dir = publish_launcher(
+        home,
+        b"launcher",
+        scoped fn(_id: String) -> Result[Option[Inline[u8, 32]], String] waits {
+            Ok(Some(std.sha256.hash(b"launcher")))
+        },
+        scoped fn(_dir: Dir, _data: Bytes) -> Result[(), String] waits {
+            writes += 1
+            Ok(())
+        },
+    )
+    assert(launcher_dir == Error("cannot open lock") && writes == 0)
+    let Directory = result.unwrap(host.stat(bin, "hirsel")).kind else {
+        fail("directory launcher target changed kind")
+    }
+    result.unwrap(host.remove(bin, "hirsel"))
+
+    let parent_dir = result
+        .unwrap(std.dir.create_dir_all(home, "toolchains/\(release.tag)/\(release.host)"))
+    let gen_leaf = result.unwrap(std.dir.component(clone(string.as_bytes(hash))))
+    result.unwrap(std.dir.create_link(parent_dir, gen_leaf, b"../../../../outside"))
+    let Error(
+        f_sym_gen,
+    ) = offline_tx(home, release, Install(clone(raw)), fixture_access, proceed) else {
+        fail("installed over symlinked generation target")
+    }
+    assert(
+        f_sym_gen.effect == std.failure.Unchanged
+            && f_sym_gen.primary.message == "missing generation",
+    )
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+
+    result.unwrap(host.remove(parent_dir, hash))
+    result.unwrap(std.file.write(parent_dir, hash, b"not-a-directory"))
+    let Error(
+        f_file_gen,
+    ) = offline_tx(home, release, Install(clone(raw)), fixture_access, proceed) else {
+        fail("installed over regular-file generation target")
+    }
+    assert(
+        f_file_gen.effect == std.failure.Unchanged
+            && f_file_gen.primary.message == "missing generation",
+    )
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+    result.unwrap(host.remove(parent_dir, hash))
+
+    let Error(
+        f_stage_sym,
+    ) = offline_tx(
+        home,
+        release,
+        Install(clone(raw)),
+        fixture_access,
+        scoped fn(point: Barrier) -> Result[(), String] waits {
+            if point == ExtractAfter {
+                let stage = result.unwrap(host.open_dir(state, "staging-generation"))
+                result.unwrap(host.remove(stage, "hirsel"))
+                let h = result.unwrap(std.dir.component(b"hirsel"))
+                result.unwrap(std.dir.create_link(stage, h, b"/etc/passwd"))
+                drop(take stage)
+            }
+            Ok(())
+        },
+    ) else {
+        fail("accepted symlinked binary inside staged generation")
+    }
+    assert(
+        f_stage_sym.effect == std.failure.Unchanged
+            && f_stage_sym.primary.message == "changed generation member",
+    )
+    assert(result.unwrap(absent(state, "staging-generation")))
+    assert(result.unwrap(absent(parent_dir, hash)))
+    assert(result.unwrap(absent(state, "default.json")))
+
+    assert(
+        result.unwrap(offline_tx(home, release, Install(clone(raw)), fixture_access, proceed))
+            == Installed,
+    )
+    assert(
+        result.unwrap(offline_tx(home, release, Activate(None), fixture_access, proceed))
+            == Activated,
+    )
+    result.unwrap(host.remove(home, "current"))
+    result.unwrap(host.mkdir(home, "current"))
+    let record_hex = std.sha256.hex_of(release.record)
+    result.unwrap(std.file.write(state, "record-\(record_hex).tag", b"\"v1.2.3\""))
+    let bad_uninstall = uninstall(
+        home,
+        "/tools",
+        scoped fn(_id: String) -> Result[(Release, Option[Inline[u8, 32]]), String] waits {
+            Ok((clone(release), None))
+        },
+        fixture_access,
+    )
+    assert(result.is_err(bad_uninstall))
+    assert(!result.unwrap(absent(parent_dir, hash)))
+    assert(!result.unwrap(absent(home, ".install")))
+
+    drop(take parent_dir)
+    drop(take bin)
+    drop(take state)
+    drop(take home)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn offline_staged_binary_mismatch_refuses_publication(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (home, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 262144, bytes 16777216)
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    let (release, raw) = offline_release_fixture()
+    let hash = std.sha256.hex_of(release.archive)
+    let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
+
+    let Error(
+        f_flip,
+    ) = offline_tx(
+        home,
+        release,
+        Install(clone(raw)),
+        fixture_access,
+        scoped fn(point: Barrier) -> Result[(), String] waits {
+            if point == ExtractAfter {
+                result.unwrap(std.file.write(state, "staging-generation/hirsel", b"tampered"))
+            }
+            Ok(())
+        },
+    ) else {
+        fail("published staged binary with mismatched content")
+    }
+    assert(f_flip.effect == std.failure.Unchanged && f_flip.primary.message == "changed file")
+    assert(result.unwrap(absent(state, "staging-generation")))
+    assert(result.unwrap(absent(home, path)))
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+
+    let Error(
+        f_trunc,
+    ) = offline_tx(
+        home,
+        release,
+        Install(clone(raw)),
+        fixture_access,
+        scoped fn(point: Barrier) -> Result[(), String] waits {
+            if point == ExtractAfter {
+                result.unwrap(std.file.write(state, "staging-generation/hirsel", b"comp"))
+            }
+            Ok(())
+        },
+    ) else {
+        fail("published truncated staged binary")
+    }
+    assert(f_trunc.effect == std.failure.Unchanged && f_trunc.primary.message == "truncated file")
+    assert(result.unwrap(absent(state, "staging-generation")))
+    assert(result.unwrap(absent(home, path)))
+
+    let Error(
+        f_mode,
+    ) = offline_tx(
+        home,
+        release,
+        Install(clone(raw)),
+        scoped fn(
+            dir: Dir,
+            base: String,
+            item: String,
+            op: FileOp,
+            data: Bytes,
+        ) -> Result[FileInfo, String] waits {
+            if let FileMode(_) = op {
+                if item == "hirsel" {
+                    return Ok(Mode(false))
+                }
+            }
+            fixture_access(dir, base, item, op, data)
+        },
+        proceed,
+    ) else {
+        fail("published non-executable staged binary")
+    }
+    assert(f_mode.effect == std.failure.Unchanged && f_mode.primary.message == "changed file mode")
+    assert(result.unwrap(absent(state, "staging-generation")))
+    assert(result.unwrap(absent(home, path)))
+
+    assert(
+        result.unwrap(offline_tx(home, release, Install(clone(raw)), fixture_access, proceed))
+            == Installed,
+    )
+    assert(
+        result.unwrap(offline_tx(home, release, Activate(None), fixture_access, proceed))
+            == Activated,
+    )
+    result.unwrap(std.file.write(home, "\(path)/hirsel", b"tampered"))
+    let mut launched = false
+    let run_res = run_generation(
+        home,
+        "/tools",
+        release,
+        true,
+        scoped fn() -> Result[(), String] waits {
+            Ok(())
+        },
+        fixture_access,
+        scoped fn(_root: Dir, _image: Bytes, mut _lease: HostFile) -> Result[(), String] waits {
+            launched = true
+            Ok(())
+        },
+    )
+    assert(run_res == Error("compiler differs from signed release") && !launched)
+
+    drop(take state)
+    drop(take home)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
+
+@test
+fn offline_leftover_temp_handled_safely_without_clobbering_live_state(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (home, server) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 262144, bytes 16777216)
+    result.unwrap(std.file.write(home, ".hirsel-temp-leftover", b"stale"))
+    assert(
+        start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == Error("unowned nonempty prefix"),
+    )
+    assert(result.unwrap(absent(home, ".install")))
+    assert(result.unwrap(read(home, ".hirsel-temp-leftover", 16)) == "stale")
+    result.unwrap(host.remove(home, ".hirsel-temp-leftover"))
+
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    result.unwrap(std.file.write(home, "personal", b"keep-me"))
+    let (release, raw) = offline_release_fixture()
+    let hash = std.sha256.hex_of(release.archive)
+    let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
+
+    let stale_stage = result.unwrap(std.dir.create_dir_all(state, "staging-generation"))
+    result.unwrap(std.file.write(stale_stage, "stale-junk", b"old-temp"))
+    drop(take stale_stage)
+    assert(
+        result.unwrap(offline_tx(home, release, Install(clone(raw)), fixture_access, proceed))
+            == Installed,
+    )
+    assert(result.unwrap(absent(state, "staging-generation")))
+    assert(result.unwrap(read(home, "personal", 16)) == "keep-me")
+
+    result.unwrap(std.file.write(home, ".current-next", b"stale-pending"))
+    let Error(f_pending) = offline_tx(home, release, Activate(None), fixture_access, proceed) else {
+        fail("clobbered stale .current-next without refusal")
+    }
+    assert(
+        f_pending.effect == std.failure.Possible
+            && f_pending.primary.message == "conflicting pending activation",
+    )
+    assert(result.unwrap(read(home, ".current-next", 32)) == "stale-pending")
+    assert(result.unwrap(absent(state, "default.json")))
+    assert(result.unwrap(absent(home, "current")))
+    assert(result.unwrap(read(home, "personal", 16)) == "keep-me")
+    result.unwrap(host.remove(home, ".current-next"))
+
+    assert(
+        result.unwrap(offline_tx(home, release, Activate(None), fixture_access, proceed))
+            == Activated,
+    )
+    let partial = "partial-\(hash)-42"
+    result.unwrap(std.file.write(state, partial, b"stale-part"))
+    result.unwrap(std.file.write(state, "stale-unmanaged.tmp", b"keep"))
+    let week = 604800000000000i64
+    let cleaned = result.unwrap(maintain(home, week + 1, false, None))
+    assert(cleaned == [clone(partial)])
+    assert(result.unwrap(absent(state, partial)))
+    assert(result.unwrap(read(state, "stale-unmanaged.tmp", 16)) == "keep")
+    assert(result.unwrap(read(home, "current", 4096)) == path)
+    assert(result.unwrap(read(home, "personal", 16)) == "keep-me")
+
+    let record_hex = std.sha256.hex_of(release.record)
+    result.unwrap(std.file.write(state, "record-\(record_hex).tag", b"\"v1.2.3\""))
+    let refused_file = uninstall(
+        home,
+        "/tools",
+        scoped fn(_id: String) -> Result[(Release, Option[Inline[u8, 32]]), String] waits {
+            Ok((clone(release), None))
+        },
+        fixture_access,
+    )
+    assert(refused_file == Error("unmanaged file in manager state"))
+    assert(result.unwrap(read(home, "current", 4096)) == path)
+    assert(!result.unwrap(absent(home, path)))
+    assert(result.unwrap(read(home, "personal", 16)) == "keep-me")
+
+    result.unwrap(host.remove(state, "stale-unmanaged.tmp"))
+    let stray_dir = result.unwrap(std.dir.create_dir_all(state, "staging-generation"))
+    result.unwrap(std.file.write(stray_dir, "leftover", b"x"))
+    drop(take stray_dir)
+    let refused_dir = uninstall(
+        home,
+        "/tools",
+        scoped fn(_id: String) -> Result[(Release, Option[Inline[u8, 32]]), String] waits {
+            Ok((clone(release), None))
+        },
+        fixture_access,
+    )
+    assert(refused_dir == Error("unexpected manager object"))
+    assert(result.unwrap(read(home, "current", 4096)) == path)
+    assert(!result.unwrap(absent(home, path)))
+    assert(result.unwrap(read(home, "personal", 16)) == "keep-me")
+
+    drop(take state)
+    drop(take home)
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}

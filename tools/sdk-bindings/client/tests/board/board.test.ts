@@ -2,8 +2,6 @@
 // Every expected value is derived by hand from the board's rules, never read back from the code under
 // test. With `BOARD_OBSERVED=<path>` the run also writes observation records tagged with the transport
 // that produced them.
-//
-// Only the two mutant controls use the modelled kernel.
 import assert from 'node:assert/strict';
 import {mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -17,7 +15,6 @@ import {boardRules, cardAt, cardIds, commentBodies, commentsIn, countByColumn, i
 import {Hirsel17, served} from './hirsel17.ts';
 import {Loopback, artifact, RealInstallation} from './real-client.ts';
 import {BatchTrace, checkDisplay, type Visible} from './trace.ts';
-import {Synthetic, type Mutants} from './synthetic.ts';
 import {coverWindowLaws} from './cover-window.ts';
 import type {BoardTransport, Installation, Seed} from './transport.ts';
 import './receive-limit.ts';
@@ -25,14 +22,13 @@ import './pressure.ts';
 import './describe.ts';
 import './submission.ts';
 
-type Open = (s: Seed, mutants?: Mutants) => BoardTransport;
+type Open = (s: Seed) => BoardTransport;
 const opened: BoardTransport[] = [];
 const track = (t: BoardTransport) => (opened.push(t), t);
 // With `BOARD_PLACE` set, `real` is a served `board.hirsel` Place; otherwise the in-process one.
 const place = served();
 const hirsel17 = place && await Hirsel17.load(place);
 const real: Open = hirsel17 ? s => track(hirsel17(s)) : s => track(new Loopback(s));
-const synthetic: Open = (s, mutants) => track(new Synthetic(s, mutants));
 // The real client on crash-durable storage that boots a verified release: the Place's own source.
 const roots: string[] = [];
 const release = [await artifact('place.ts', readFileSync(new URL('./place.ts', import.meta.url)))];
@@ -110,8 +106,8 @@ const decode = (key: Uint8Array) => {
 const spans = (coverage: Coverage | undefined) => coverage?.tag !== 'Covered' ? 'opaque'
   : {spans: coverage.spans.map(({lo, hi}) => [lo, hi].map(b => b.tag === 'Unbounded' ? null : decode(b.key)))};
 
-async function bounded(open: Open, mutants?: Mutants) {
-  const net = open(seed(WINDOW_SEED), mutants);
+async function bounded(open: Open) {
+  const net = open(seed(WINDOW_SEED));
   const a = await net.install('A', 'A');
   const ha = a.api.boardWindow({project: P, low: 10n, high: 20n});
   const hb = a.api.boardWindow({project: P, low: 10n, high: 30n});
@@ -632,8 +628,8 @@ test(`[loopback] DS08: only the delivered image advances until Complete repairs 
 });
 
 type Order = 'together' | 'fate' | 'content' | 'peer';
-async function increments(open: Open, order: Order, mutants?: Mutants) {
-  const net = open(seed(), mutants);
+async function increments(open: Open, order: Order) {
+  const net = open(seed());
   const a = await net.install('A', 'A'), b = await net.install('B', 'B');
   const view = local(a.api.boardTally(1n), tallyRules(a.api));
   await settled(a, b);

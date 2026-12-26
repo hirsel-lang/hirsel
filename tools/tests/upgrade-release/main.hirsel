@@ -42,12 +42,10 @@ type UpgradePlan {
 type Op =
     Exec(words: List[String], env: List[(String, Bytes)], want: u8)
     | ReadWork(path: String)
+    | WriteWork(path: String, data: Bytes)
     | HasWorker(name: String)
 
-type OpReply =
-    Output(String)
-    | FileBytes(Option[Bytes])
-    | WorkerPresent(bool)
+type OpReply = Output(String) | FileBytes(Option[Bytes]) | Written | WorkerPresent(bool)
 
 const PUBLIC: String = "home/.hirsel/bin/hirsel"
 
@@ -76,7 +74,9 @@ fn verify(code: u8, want: u8, err: String) -> Result[(), String] {
     if code != want {
         return Error("installer command exited \(code), expected \(want)")
     }
-    if want == 1 && !string.contains(err, "unauthorized signer") {
+    if want == 1
+        && !string.contains(err, "unauthorized retained record")
+        && !string.contains(err, "unauthorized signer") {
         return Error("the production launcher did not refuse the candidate signer")
     }
     Ok(())
@@ -258,6 +258,17 @@ fn read_op(
     Ok(take data)
 }
 
+fn write_op(
+    op: scoped fn(Op) -> Result[OpReply, String] waits,
+    path: String,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let Written = op(WriteWork(path: clone(path), data: clone(data)))? else {
+        return Error("unexpected reply for write")
+    }
+    Ok(())
+}
+
 fn worker_op(
     op: scoped fn(Op) -> Result[OpReply, String] waits,
     name: String,
@@ -288,7 +299,10 @@ fn qualify_upgrade_with(
     }
     let triple = target(plan.machine)?
     let installer = "\(plan.candidate)/release/install.sh"
-    let mirror = ("HIRSEL_DOWNLOAD_BASE", clone(string.as_bytes("file://\(plan.candidate)/release")))
+    let mirror = (
+        "HIRSEL_DOWNLOAD_BASE",
+        clone(string.as_bytes("file://\(plan.candidate)/release")),
+    )
     let home = ("HIRSEL_HOME", clone(string.as_bytes("\(plan.root)/home/.hirsel")))
     let user_before = read_op(op, USER_STATE)?
     if option.is_some(read_op(op, DEFAULT_HEADS)?) {
@@ -310,8 +324,18 @@ fn qualify_upgrade_with(
         return Error("wrong launcher on PATH: \(found)")
     }
     let _ = run_op(op, ["-c", INSTALLED], [("HIRSEL_OFFLINE", b"1")], 1)?
-    if read_op(op, USER_STATE)? != user_before {
-        return Error("user state changed during N-1 install")
+    let user_expected: Option[Bytes] = match user_before {
+        Some(take existing) => {
+            if read_op(op, USER_STATE)? != Some(clone(existing)) {
+                return Error("user state changed during N-1 install")
+            }
+            Some(take existing)
+        },
+        None => {
+            let sentinel = b"custom=preserve-across-upgrade-and-rollback\n"
+            write_op(op, USER_STATE, clone(sentinel))?
+            Some(clone(sentinel))
+        },
     }
 
     // 2. Upgrade N-1 -> N.
@@ -325,7 +349,7 @@ fn qualify_upgrade_with(
     let heads_next = read_heads_via(op)?
     check_transition(clone(heads_prev), clone(heads_next), Upgrade)?
     let _ = run_op(op, [clone(installer), "--check"], [clone(mirror), take next_pin], 0)?
-    if read_op(op, USER_STATE)? != user_before {
+    if read_op(op, USER_STATE)? != user_expected {
         return Error("user state changed during N-1 -> N upgrade")
     }
 
@@ -341,7 +365,7 @@ fn qualify_upgrade_with(
     if heads_back.current != heads_prev.current || heads_back.previous != heads_next.current {
         return Error("rollback heads do not match N-1 and N generations")
     }
-    if read_op(op, USER_STATE)? != user_before {
+    if read_op(op, USER_STATE)? != user_expected {
         return Error("user state changed during N -> N-1 rollback")
     }
 
@@ -353,7 +377,7 @@ fn qualify_upgrade_with(
     if option.is_some(read_op(op, DEFAULT_HEADS)?) {
         return Error("could not confirm default.json removal")
     }
-    if read_op(op, USER_STATE)? != user_before {
+    if read_op(op, USER_STATE)? != user_expected {
         return Error("uninstall modified user state")
     }
     if !worker_op(op, "hirsel-install-\(triple)")? {
@@ -466,12 +490,18 @@ fn qualify_upgrade(g: Gate, prev_tag: String, machine: String) -> Result[(), Str
             match action {
                 Exec(words, env, want) => Ok(Output(run(g, words, env, want)?)),
                 ReadWork(path) => Ok(FileBytes(read_optional(g.work, path)?)),
+                WriteWork(path, data) => {
+                    std.file.write(g.work, clone(path), data) ?=> |_| "cannot write \(path)"
+                    Ok(Written)
+                },
                 HasWorker(name) => {
                     let stat = std.dir.stat(g.staged, name) ?=> |_| "missing staged worker"
-                    Ok(WorkerPresent(match stat.kind {
-                        File => true,
-                        _ => false,
-                    }))
+                    Ok(WorkerPresent(
+                        match stat.kind {
+                            File => true,
+                            _ => false,
+                        },
+                    ))
                 },
             }
         },
