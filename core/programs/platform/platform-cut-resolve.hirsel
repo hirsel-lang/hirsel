@@ -45,7 +45,19 @@ fn directory_job(
 }
 
 /// What became of a request to resolve a cut inside its transaction.
-type CutAsked: send = CutMissed(ForkHandoff) | CutKnown(Bytes) | CutStarted(DirectoryFork, ForkJob)
+type CutAsked: send =
+    CutMissed(ForkHandoff)
+    | CutKnown(Bytes)
+    | CutStarted(DirectoryFork, ForkJob)
+    | CutWaits(ForkHandoff)
+
+/// A cut whose capture waits for `source` to serve.
+type CutWait: send {
+    source: String,
+    name: String,
+}
+
+type CutStep: send = StepDone | StepKept | StepWake(bool) | StepStart(DirectoryFork, ForkJob)
 
 fn cut_request(
     id: PlacesId,
@@ -102,6 +114,12 @@ fn cut_asked(
             list.push(mut out, directory_fork_command(work, job, h.node.incarnation))
             Ok(place_tag(PLACE_BUSY))
         },
+        CutWaits(w) => {
+            if let Some(take wait) = cut_wait(w) {
+                await_cut_source(mut h, take wait)
+            }
+            Ok(place_tag(PLACE_BUSY))
+        },
         CutMissed(
             w,
         ) => Ok(answer_cut_miss(
@@ -150,7 +168,7 @@ fn cut_known(
         if attempt != runner.fork_attempt(name) {
             match rst(directory_work(mut tx, t, open.job, None, serving))? {
                 WorkReady(take work) => return Ok(CutStarted(take work, clone(open.job))),
-                WorkWaits => return Ok(CutKnown(place_tag(PLACE_BUSY))),
+                WorkWaits => return Ok(CutWaits(clone(open.job.handoff))),
                 WorkLost => {
                     let gone = runner.fork_refused_reply(SourceMissing)
                     rst(settle_cut_resolve(mut tx, t, name, gone))?
@@ -216,7 +234,7 @@ fn cut_started(
             return Ok(CutKnown(runner.fork_refused_reply(Unsupported)))
         }
         if option.is_none(serving) {
-            return Error(PlaceBusy)
+            return Ok(CutWaits(take w))
         }
     }
     let mut u = rst(usage_of(tx, t, root.tenant))?
@@ -351,6 +369,122 @@ fn cut_source_live(tx: store.Tx, t: Tables, job: ForkJob) -> Result[bool, Refuse
     }
 }
 
+fn cut_wait(w: ForkHandoff) -> Option[CutWait] {
+    let source = w.intent.source?
+    Some(CutWait(source: string.from(source), name: string.from(w.destination)))
+}
+
+fn await_cut_source(mut h: Host, take wait: CutWait) {
+    for held in h.scheduler.cut_waits {
+        if held.name == wait.name {
+            return
+        }
+    }
+    list.push(mut h.scheduler.cut_waits, take wait)
+}
+
+/// Takes the waiting cuts of `source`, or of every source, one step on. The
+/// turn a source starts to serve also starts its captures, so a woken source
+/// cannot stop before one. A later stop then costs one of the 3 attempts, which
+/// bounds how often a cut wakes its source.
+fn drive_waiting_cuts(
+    mut h: Host,
+    source: Option[String],
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    for wait in replace(mut h.scheduler.cut_waits, list.new()) {
+        if let Some(only) = view source {
+            if wait.source != only {
+                await_cut_source(mut h, clone(wait))
+                continue
+            }
+        }
+        match drive_waiting_cut(mut h, wait, now, mut out) {
+            Ok(false) => (),
+            Ok(true) => await_cut_source(mut h, clone(wait)),
+            Error(why) => {
+                if let Store(Poisoned(_)) = why {
+                    fail_catalog(mut h)
+                }
+                await_cut_source(mut h, clone(wait))
+            },
+        }
+    }
+}
+
+/// Starts the capture `wait` is for, or wakes its source. True while it waits.
+fn drive_waiting_cut(
+    mut h: Host,
+    wait: CutWait,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[bool, Refused] waits {
+    if option.is_some(fleet_bucket(h)) {
+        return Ok(false)
+    }
+    let serving = serving_ready(h, wait.source)
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), string.from(wait.name), serving),
+        fn(mut tx, e) -> Result[CutStep, Refused] {
+            let t = view e.0
+            let Some(open) = st(store.fetch(tx, t.cut_resolves, resolve_key(e.1)))? else {
+                // Asked while the source slept, so nothing is recorded yet.
+                return Ok(StepWake(false))
+            }
+            let ResolveSelecting = view open.state else {
+                return Ok(StepDone)
+            }
+            let job = view open.job
+            let tag = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
+            if option.is_some(st(store.fetch(tx, t.directory_forks, tag))?) {
+                return Ok(StepDone)
+            }
+            if !fork_still_approved(tx, t, job)? {
+                settle_cut_resolve(mut tx, t, e.1, place_tag(PLACE_DENIED))?
+                return Ok(StepDone)
+            }
+            match directory_work(mut tx, t, job, None, e.2)? {
+                WorkReady(take work) => Ok(StepStart(take work, clone(job))),
+                WorkLost => {
+                    settle_cut_resolve(mut tx, t, e.1, runner.fork_refused_reply(SourceMissing))?
+                    Ok(StepDone)
+                },
+                WorkWaits => if option.is_some(e.2)
+                    || fork_attempt_owed(tx, t, group_of(e.1, job.incarnation))? {
+                    Ok(StepKept)
+                } else {
+                    Ok(StepWake(true))
+                },
+            }
+        },
+    )
+    let recorded = match decided(mut h, take made)? {
+        StepDone => return Ok(false),
+        StepKept => return Ok(true),
+        StepStart(work, job) => {
+            list.push(mut out, directory_fork_command(work, job, h.node.incarnation))
+            return Ok(false)
+        },
+        StepWake(recorded) => recorded,
+    }
+    if wake_capture_source(mut h, wait.source, now, mut out)? || !recorded {
+        return Ok(recorded)
+    }
+    let ended = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), string.from(wait.name)),
+        fn(mut tx, e) -> Result[(), Refused] {
+            settle_cut_resolve(mut tx, e.0, e.1, runner.fork_refused_reply(SourceMissing))
+        },
+    )
+    decided(mut h, take ended)?
+    Ok(false)
+}
+
 fn probe_cut_disposition(mut h: Host) waits {
     let tag = match next_cut_resolution(h, h.scheduler.resolve_after) {
         Ok(Some((take key, row))) => {
@@ -374,20 +508,21 @@ fn probe_cut_disposition(mut h: Host) waits {
         mut h.db,
         None,
         (store.copy_env(h.t), take tag),
-        fn(mut tx, e) -> Result[(), Refused] {
+        fn(mut tx, e) -> Result[Option[CutWait], Refused] {
             let Some(row) = st(store.fetch(tx, e.0.cut_resolves, e.1))? else {
-                return Ok(())
+                return Ok(None)
             }
             if let ResolveDone(_) = view row.state {
-                return Ok(())
+                return Ok(None)
             }
             if !fork_still_approved(tx, e.0, row.job)? {
-                return settle_cut_resolve(
+                settle_cut_resolve(
                     mut tx,
                     e.0,
                     row.job.handoff.destination,
                     place_tag(PLACE_DENIED),
-                )
+                )?
+                return Ok(None)
             }
             let tag = bytebuf.view_inline(row.job.handoff.intent.attempt, 0, 16)
             let unstarted = match view row.state {
@@ -396,19 +531,29 @@ fn probe_cut_disposition(mut h: Host) waits {
             }
             if unstarted || option.is_some(st(store.fetch(tx, e.0.bucket_fork_sources, e.1))?) {
                 if !cut_source_live(tx, e.0, row.job)? {
-                    return settle_cut_resolve(
+                    settle_cut_resolve(
                         mut tx,
                         e.0,
                         row.job.handoff.destination,
                         runner.fork_refused_reply(SourceMissing),
-                    )
+                    )?
+                    return Ok(None)
                 }
             }
-            Ok(())
+            let restarted = row.job.handoff.intent.attempt
+                != runner.fork_attempt(row.job.handoff.destination)
+            if unstarted && restarted {
+                return Ok(cut_wait(row.job.handoff))
+            }
+            Ok(None)
         },
     )
-    if let Error(Store(Poisoned(_))) = decided_route_neutral(mut h, take made) {
-        fail_catalog(mut h)
+    match decided_route_neutral(mut h, take made) {
+        Ok(Some(take wait)) => await_cut_source(mut h, take wait),
+        Ok(None) => (),
+        Error(why) => if let Store(Poisoned(_)) = why {
+            fail_catalog(mut h)
+        },
     }
 }
 

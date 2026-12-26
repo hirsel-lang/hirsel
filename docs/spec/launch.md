@@ -3692,6 +3692,11 @@ returns `Unsupported`, including in local dev. If the source retires before sele
 the Catalog records `SourceMissing` without waiting for a retry. An issued reader keeps
 its worker and capture charges until the launcher confirms it has drained.
 
+On a Directory host a source that sleeps is woken for the capture. A recorded resolve does
+not wait for a retry: its next capture starts in the turn the source begins to serve, so a
+stop after that ends one of its 3 attempts. An ask that finds the source asleep records
+nothing, answers `Busy` and wakes the source once.
+
 #### Identity
 
 The Catalog holds every configuration and the identity of every Place under it. No Place
