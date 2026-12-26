@@ -1,16 +1,16 @@
-// A listener or stream stays registered, edge-triggered, from its first wait until its
+// A listener or stream stays registered from its first wait until its
 // descriptor closes. While its row lives, the word at 0 holds the first waiting ticket
 // in the low 56 bits, chained through `next`, and above it: bit 63 registered for reads,
 // 62 for writes, 61 a read event that no wait has used, 60 the same for writes, 59 hung
-// up, and 58 a socket that another process can hold too. Only the holder of the poll lock
-// changes the word. The registration's key is 1 << 63 | the designation, so an event of a
-// closed socket finds no row.
+// up, 58 a socket another process can hold too, 57 a registered one-shot listener,
+// and 56 its armed bit. Only the poll lock holder changes the word. The key is
+// 1 << 63 | the designation, so an event of a closed socket finds no row.
 //
 // An edge comes once. So a wait clears its mark, joins the list and then looks at the
 // descriptor if the mark was set. An event before the look is seen by the look, and a
 // later one finds the ticket. Without a mark nothing has come since the caller found the
-// socket not ready. A wait at a listener always looks: one event can stand for several
-// connections, and the waiter that used it up may take only one.
+// socket not ready. Listener waits instead rearm level readiness under the lock.
+// This also covers a connection left by another acceptor after a shared edge.
 //
 // Action 1 waits to read, 2 to write, 3 for the error queue and 4 to write or for the error
 // queue. A stream that failed is hung up too, so an error alone means queued messages.
@@ -94,7 +94,8 @@ fn poll_socket(p: u64, key: u64, flags: u64) noalloc {
         if (flags & (4 | 8)) != 0 {
             marks = marks | (1 << 59)
         }
-        rt.store64(row, (rt.load64(row) & 0xffffffffffffff) | (word & 0xff00000000000000) | marks)
+        // A one-shot event consumes the arm, even if its tickets timed out.
+        rt.store64(row, (rt.load64(row) & 0xffffffffffffff) | (word & 0xfe00000000000000) | marks)
         if (flags & socket_flags(1)) != 0 {
             socket_read_edge(row)
         }
@@ -164,23 +165,34 @@ fn poll_interest(p: u64, row: u64, key: u64, action: u64) -> u64 noalloc {
     let word = rt.load64(row)
     let fd = rt.load64(row + 24)
     let name = (1 << 63) | (key & 0xfffffffffffffffc)
-    let flags = if socket_interest(action) >> 63 != 0 {
+    let listener = action == 1 && rt.load64(row + 16) == 1
+    let flags = if listener {
+        1 | 64
+    } else if socket_interest(action) >> 63 != 0 {
         1 | 128
     } else {
         1 | 2 | 128
     }
-    let op = if word >> 63 == 0 {
+    let op = if (word & ((1 << 63) | (1 << 57))) == 0 {
         1
     } else {
         3
     }
-    let mut rc = c.hirsel_core_host_ctl(rt.load64(r + 200), op, fd, flags, name, r + 256)
+    let mut rc = if listener && (word & (1 << 56)) != 0 {
+        0
+    } else {
+        c.hirsel_core_host_ctl(rt.load64(r + 200), op, fd, flags, name, r + 256)
+    }
     // A connecting socket has waited before it had a row.
     if rc == 0 - 17 {
         rc = c.hirsel_core_host_ctl(rt.load64(r + 200), 3, fd, flags, name, r + 256)
     }
     if rc == 0 {
-        rt.store64(row, word | (1 << 63) | ((flags & 2) << 61))
+        if listener {
+            rt.store64(row, word | (1 << 57) | (1 << 56))
+        } else {
+            rt.store64(row, word | (1 << 63) | ((flags & 2) << 61))
+        }
     }
     rc
 }
@@ -216,7 +228,7 @@ pub fn hirsel_core_io_closed(ctx: u64, row: u64) noalloc {
         let word = rt.load64(row)
         let first = word & 0xffffffffffffff
         rt.store64(row, 0)
-        if word >> 63 != 0 && (word & (1 << 58)) != 0 {
+        if (word & ((1 << 63) | (1 << 57))) != 0 && (word & (1 << 58)) != 0 {
             let r = p + bytes[DirectPoll]
             let rc = c.hirsel_core_host_ctl(
                 rt.load64(r + 200),

@@ -1518,13 +1518,83 @@ static uint8_t timer_burst_test(Word ctx, Word config, Word out) {
     return 0;
 }
 
+enum { GROUPS = 4, CHILDREN = 3, EPOCHS = 48 };
+static Channel inbox[GROUPS * CHILDREN];
+static atomic_uint progress_at[GROUPS * CHILDREN];
+static Word epoch_clock;
+
+static uint8_t epoch_reader(Word ctx, Word *result, Word *input) {
+    Word index = *input;
+    for (Word r = 1; r <= EPOCHS; ++r) {
+        for (Word k = 0; k < 2; ++k) {
+            Word value = 0;
+            Transfer got = hirsel_core_receive(ctx, inbox[index].receiver, &value, 0);
+            assert(!got.status && got.kind == 1 && value == 2 * r + k);
+        }
+        atomic_store(&progress_at[index], r);
+        Outcome due = hirsel_core_host_wait_until(ctx, epoch_clock, r, 0);
+        assert(!due.status && !due.error);
+    }
+    *result = index;
+    return 0;
+}
+
+static uint8_t indexed_readers(Word ctx, Word *result, Word *input) {
+    Word tasks[CHILDREN];
+    for (Word i = 0; i < CHILDREN; ++i) {
+        Word index = *input * CHILDREN + i;
+        Spawn s = hirsel_core_spawn(ctx, 10, 8192, &index, epoch_reader, words, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    for (Word i = 0; i < CHILDREN; ++i)
+        assert(collect(ctx, tasks[i]) == *input * CHILDREN + i);
+    *result = *input;
+    return 0;
+}
+
+// Each second send races the transition back to a blocked child. A quiet
+// answer requires every message consumed and the next deadline published.
+static uint8_t indexed_idle(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word tasks[GROUPS];
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+    assert(!clock.status && clock.value && clock.written);
+    epoch_clock = clock.value;
+    for (Word i = 0; i < GROUPS * CHILDREN; ++i) {
+        inbox[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+        assert(inbox[i].sender && inbox[i].receiver);
+        atomic_store(&progress_at[i], 0);
+    }
+    for (Word i = 0; i < GROUPS; ++i) tasks[i] = launch(ctx, indexed_readers, i, 65536);
+    for (Word r = 1; r <= EPOCHS; ++r) {
+        for (Word k = 0; k < 2; ++k) {
+            for (Word i = 0; i < GROUPS * CHILDREN; ++i) {
+                Word index = (i * 5 + r) % (GROUPS * CHILDREN), value = 2 * r + k;
+                Transfer sent = hirsel_core_send(ctx, inbox[index].sender, &value, 0);
+                assert(!sent.status && sent.kind == 1);
+            }
+        }
+        Outcome next = hirsel_core_clock_idle(ctx, clock.written, 0);
+        assert(!next.status && next.written && next.value == r);
+        for (Word i = 0; i < GROUPS * CHILDREN; ++i) assert(atomic_load(&progress_at[i]) == r);
+        assert(!hirsel_core_clock_advance_to(ctx, clock.written, r, 0).status);
+    }
+    for (Word i = 0; i < GROUPS; ++i) assert(collect(ctx, tasks[i]) == i);
+    for (Word i = 0; i < GROUPS * CHILDREN; ++i) {
+        hirsel_core_sender_drop(inbox[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, inbox[i].receiver));
+    }
+    return 0;
+}
+
 enum { RING_UNITS = 4, RING_ROUNDS = 12, RING_HOPS = 200, FAIR_SIBLINGS = 8, FAIR_MAX = 4000 };
 static Channel ring_ch[RING_UNITS];
 static Channel fair_ab, fair_ba, fair_ready;
 static Channel pre_req, pre_rep;
 static Channel flush_ch;
 static atomic_uint fair_fifo_done, fair_ping_rounds, fair_rounds_at_fifo, fair_held;
-static atomic_uint flush_peer_ran;
+static atomic_uint flush_peer_ran, first_sibling_round;
 
 static uint8_t flush_peer(Word ctx, Word *result, Word *input) {
     (void)input;
@@ -1603,6 +1673,8 @@ static uint8_t fair_hold(Word ctx, Word *result, Word *input) {
 }
 
 static uint8_t fair_sibling(Word ctx, Word *result, Word *input) {
+    unsigned unseen = FAIR_MAX;
+    atomic_compare_exchange_strong(&first_sibling_round, &unseen, atomic_load(&fair_ping_rounds));
     for (int i = 0; i < 3; ++i) hirsel_core_direct_yield(ctx);
     unsigned done = atomic_fetch_add(&fair_fifo_done, 1) + 1;
     if (done == FAIR_SIBLINGS) {
@@ -1662,6 +1734,7 @@ static uint8_t lifo_handoff_test(Word ctx, Word config, Word out) {
     fair_ready = hirsel_core_channel_new(ctx, 1, words.input, 0);
     assert(fair_ab.sender && fair_ba.sender && fair_ready.sender);
     atomic_store(&fair_fifo_done, 0);
+    atomic_store(&first_sibling_round, FAIR_MAX);
     atomic_store(&fair_ping_rounds, 0);
     atomic_store(&fair_rounds_at_fifo, FAIR_MAX);
     atomic_store(&fair_held, 0);
@@ -1677,7 +1750,10 @@ static uint8_t lifo_handoff_test(Word ctx, Word config, Word out) {
     for (Word i = 0; i < FAIR_SIBLINGS; ++i) {
         siblings[i] = launch(ctx, fair_sibling, i, 4096);
     }
+    unsigned queued_at = atomic_load(&fair_ping_rounds);
     for (Word i = 0; i < FAIR_SIBLINGS; ++i) assert(collect(ctx, siblings[i]) == i);
+    // Each round needs two handoffs. Allow the round in flight at publication.
+    assert(atomic_load(&first_sibling_round) <= queued_at + 32 / 2 + 1);
     assert(!collect(ctx, ping) && !collect(ctx, pong));
     for (Word i = 1; i < width; ++i) assert(collect(ctx, holders[i - 1]) == i);
     assert(atomic_load(&fair_fifo_done) == FAIR_SIBLINGS);
@@ -1748,7 +1824,11 @@ int main(void) {
     for (unsigned w = 1; w <= 4; w += 3) {
         width = input[35] = w;
         created = joined = 0;
+        cancel_at = monotonic() + 20000000000UL;
         assert(!hirsel_core_os_run(input, 0, lifo_handoff_test));
+        assert(created == width && joined == width);
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, indexed_idle));
         assert(created == width && joined == width);
     }
     input[0] = 1048576;

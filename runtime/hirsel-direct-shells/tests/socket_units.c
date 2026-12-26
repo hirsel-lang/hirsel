@@ -575,6 +575,64 @@ static void remembered(Word ctx) {
     close(accepting);
 }
 
+static atomic_uint edge_mask;
+static Word edge_key;
+
+static uint8_t share_edge(Word ctx, Word *result, Word *input) {
+    Word event = hirsel_core_io_wait(ctx, edge_key, 1, 0, UINT64_MAX, 0, false);
+    assert(event == 1);
+    unsigned bit = 1u << *input;
+    assert(!(atomic_fetch_or(&edge_mask, bit) & bit));
+    Word until = nanos() + 10000000000;
+    while (atomic_load(&edge_mask) != (1u << (UNITS - 1)) - 1) {
+        assert(nanos() < until);
+        sched_yield();
+    }
+    *result = bit;
+    return 0;
+}
+
+// A single event must put the whole cohort on CPUs. No reader yields a
+// worker, consumes the connection or arms a timeout before every peer runs.
+static uint8_t one_edge(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Address at = hirsel_core_host_listen(ctx, 2, 0, 0, HOST, 0, 128, 0);
+    assert(!at.status && !at.error && at.port);
+    edge_key = at.value;
+    struct sockaddr_in to = loopback(at.port);
+    Unit unit = {.bridge = share_edge, .layout = words, .input = {8}, .output = {8}};
+    for (unsigned r = 0; r < 8; ++r) {
+        Word tasks[UNITS - 1];
+        atomic_store(&edge_mask, 0);
+        for (Word i = 0; i < UNITS - 1; ++i) {
+            UnitSpawn s = hirsel_core_spawn_unit(ctx, 10, 65536, &i, &unit, 0);
+            assert(s.task && !s.status);
+            tasks[i] = s.task;
+        }
+        Word until = nanos() + 10000000000;
+        for (Word i = 0; i < UNITS - 1; ++i) {
+            while (!(__atomic_load_n((Word *)(tasks[i] + 192), __ATOMIC_ACQUIRE) & (1UL << 19))) {
+                assert(nanos() < until);
+                sched_yield();
+            }
+        }
+        int peer = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert(peer >= 0 && !connect(peer, (void *)&to, sizeof to));
+        for (Word i = 0; i < UNITS - 1; ++i) {
+            Word answer = 0;
+            Join j = hirsel_core_join(ctx, tasks[i], &answer, 0);
+            assert(!j.kind && !j.status && !j.causes && answer == (1UL << i));
+        }
+        Address a = hirsel_core_host_accept(ctx, at.value, 0, 0, 0, 0);
+        assert(!a.status && !a.error);
+        hirsel_core_socket_drop(ctx, a.value);
+        close(peer);
+    }
+    hirsel_core_socket_drop(ctx, at.value);
+    assert(!hirsel_core_live_sockets(cfg));
+    return 0;
+}
+
 enum { CALLERS = 24 };
 
 static uint8_t answers(Word ctx, Word *result, Word *key) {
@@ -920,6 +978,7 @@ int main(void) {
                         {6, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {7, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)}};
     Word input[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=4, [35]=UNITS};
+    assert(!hirsel_core_os_run(input, 0, one_edge));
     assert(!hirsel_core_os_run(input, 0, burst_cohort_fairness));
     assert(!hirsel_core_os_run(input, 0, exercise));
     ended(left_open);

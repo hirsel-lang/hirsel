@@ -332,8 +332,9 @@ fn clock_generation(ctx: u64) -> u64 noalloc {
 //     `park_child` cannot run concurrently: an unparked task (`return_sp == 0`)
 //     returns with zero locks/fences/RMWs, and a ready parked task unparks
 //     directly via `make_runnable` so a following `promote_task` takes no lock.
-//   - Cross-thread wakers acquire `child_notice_lock` directly (serialized with
-//     `park_child` and `take_notices` without any extra fence).
+//   - Cross-thread wakers publish readiness before sampling the generation.
+//     The paired fences forbid both that sample and park_child's readiness
+//     check missing the other publication.
 @private_kernel
 fn post_child(ctx: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
@@ -360,14 +361,16 @@ fn post_child(ctx: u64) noalloc {
                 }
             }
         } else {
-            let list = child_notices(cx.unit_root)
-            let mutex = child_notice_lock(cx.unit_root)
-            spin_lock(mutex)
-            if rt.atomic_load64(gen_slot, Acquire) != 0
-                && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
-                dlist_push(list, q, 8)
+            rt.fence(SeqCst)
+            if rt.atomic_load64(gen_slot, Acquire) != 0 {
+                let mutex = child_notice_lock(cx.unit_root)
+                spin_lock(mutex)
+                if rt.atomic_load64(gen_slot, Acquire) != 0
+                    && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
+                    dlist_push(child_notices(cx.unit_root), q, 8)
+                }
+                spin_unlock(mutex)
             }
-            spin_unlock(mutex)
         }
     }
 }
@@ -522,22 +525,25 @@ fn park_child(q: u64, t: u64) -> bool noalloc {
     let state = rt.borrow_mut(IdleTask, idle_task(unit))
     let due = tv.wait_deadline
     let virtual = clock_child(t)
-    let mutex = child_notice_lock(unit)
-    let gen_slot = ctx
-        + rt.offset_of(DirectContext, local_queue)
-        + rt.offset_of(TaskQueue, return_sp)
-    spin_lock(mutex)
+    let notice = ctx + rt.offset_of(DirectContext, local_queue)
+    let gen_slot = notice + rt.offset_of(TaskQueue, return_sp)
     let generation = if virtual {
         rt.atomic_load64(clock_generation(ctx), Acquire) | 1
     } else {
         1
     }
+    rt.atomic_store64(gen_slot, generation, Release)
+    rt.fence(SeqCst)
     let wait = !child_ready(t)
-    if wait {
-        rt.atomic_store64(gen_slot, generation, Release)
-    }
-    spin_unlock(mutex)
-    if wait {
+    if !wait {
+        // Only this dispatcher drains notices. Undo any racing post before
+        // returning the child to its running turn.
+        let mutex = child_notice_lock(unit)
+        spin_lock(mutex)
+        dlist_unlink(child_notices(unit), notice, 8)
+        rt.atomic_store64(gen_slot, 0, Release)
+        spin_unlock(mutex)
+    } else {
         let mut next = state.blocked
         if virtual {
             next = 0

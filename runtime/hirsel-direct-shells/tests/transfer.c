@@ -338,6 +338,8 @@ static uint8_t backpressure_sender(Word ctx, Word *out, Word *input) {
     for (Word i = 0; i < args.rounds; ++i) {
         Word p = allocate(ctx, args.payload, args.payload);
         memset((void *)p, (int)((args.id * 37 + i) & 0xff), args.payload);
+        ((Word *)p)[0] = args.id;
+        ((Word *)p)[1] = i;
         Word buf[] = {p, args.payload, args.payload};
         Transfer t = hirsel_core_conn_send(ctx, args.sender, buf, 0, true);
         assert(!t.status);
@@ -403,7 +405,7 @@ static uint8_t backpressure_stress(Word ctx, Word config, Word out) {
         assert(spawned[s].task && !spawned[s].status);
     }
     // Also exercise shared_local room reservation (op 22) + cancel unlink (op 23 -> wake_room).
-    Word got = 0;
+    Word got = 0, expected[SENDERS] = {0};
     while (got < SENDERS * ROUNDS) {
         if ((got & 15) == 0) {
             Word res = hirsel_core_shared_local(ctx, 22, c.sender, PAYLOAD);
@@ -413,11 +415,16 @@ static uint8_t backpressure_stress(Word ctx, Word config, Word out) {
         Word buf[3] = {0, 0, 0};
         Pair r = hirsel_core_conn_receive(ctx, c.receiver, buf, 0, true);
         assert(r.first == 0 && buf[1] == PAYLOAD && buf[2] == PAYLOAD);
+        Word *record = (Word *)buf[0], sender = record[0];
+        assert(sender < SENDERS && record[1] == expected[sender]);
+        assert(((uint8_t *)record)[PAYLOAD - 1] == (uint8_t)(sender * 37 + record[1]));
+        ++expected[sender];
         hirsel_core_free_value(ctx, buf[0], PAYLOAD);
         ++got;
     }
     Word total_sent = 0;
     for (Word s = 0; s < SENDERS; ++s) {
+        assert(expected[s] == ROUNDS);
         Word done = 0;
         join_value(ctx, spawned[s], &done);
         total_sent += done;
