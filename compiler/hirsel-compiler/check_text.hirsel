@@ -298,11 +298,92 @@ pub fn row_literal(c: Checked, row: u64) -> Option[u64] {
     None
 }
 
+type LiteralSites {
+    heads: List[u32],
+    rows: List[(u32, u32)],
+    end: u64,
+    ids: Map[u32, Digest],
+    seen: Map[Digest, u32],
+}
+
+fn no_literal_sites() -> LiteralSites {
+    LiteralSites(heads: [], rows: [], end: 0, ids: map.new(), seen: map.new())
+}
+
+// Group possible equal values by content, not by their position. Tables
+// can refer to equal strings at different offsets, so use only their
+// common header here. The exact record digest decides every table match.
+pkg fn index_literal_sites(c: Checked, mut idx: LoweringIndex) {
+    if idx.literals_ready || c.static_count < 64 || option.is_some(view c.module_uses) {
+        return
+    }
+    ir.fill(mut idx.literal_sites.heads, int.next_power_of_two(c.static_count * 2), NONE)
+}
+
+// Only preceding records can affect the occurrence number of a literal.
+// Stop as soon as the requested row is indexed.
+fn extend_literal_sites(c: Checked, mut sites: LiteralSites, target: u64) {
+    let size = list.len(sites.heads)
+    let mut at = sites.end
+    for i in list.len(sites.rows) .. target + 1 {
+        let header: u64 = ir.word_le(c.statics, at)
+        let end = next_static(c.statics, at)
+        let payload = if end > at + 8 && (header >> 32) & STATIC_TABLE == 0 {
+            mixed_literal(
+                ir.word_le::[u64](c.statics, at + 8),
+                ir.word_le::[u64](c.statics, end - 8),
+            )
+        } else {
+            0u64
+        }
+        let bucket = mixed_literal(header, payload) & (size - 1)
+        list.push(mut sites.rows, (ir.narrow(at), sites.heads[bucket]))
+        sites.heads[bucket] = ir.narrow(i)
+        at = end
+    }
+    sites.end = at
+}
+
+// Each bucket is a chain in reverse occurrence order. Digest its
+// unvisited prefix once, oldest first. Equal values are always in the
+// same bucket. Different values sharing it still get independent counts.
+fn indexed_literal(c: Checked, mut sites: LiteralSites, literal: u32) -> Digest {
+    let mut pending: List[u32] = []
+    let mut id = literal
+    while id != NONE && !ir.map_contains(sites.ids, id) {
+        ir.push(mut pending, id)
+        id = sites.rows[int.widen(id)].1
+    }
+    let mut buf: Bytes = []
+    while let Some(row) = list.pop(mut pending) {
+        let start = sites.rows[int.widen(row)].0
+        let base = record_digest(c.statics, int.widen(start))
+        let nth = option.unwrap_or(ir.map_get(sites.seen, base), 0u32)
+        ir.map_insert(mut sites.seen, base, nth + 1)
+        let key = if nth == 0 {
+            base
+        } else {
+            duplicate_literal(base, nth, mut buf)
+        }
+        ir.map_insert(mut sites.ids, row, key)
+    }
+    option.unwrap(ir.map_get(sites.ids, literal))
+}
+
+fn duplicate_literal(base: Digest, nth: u32, mut buf: Bytes) -> Digest {
+    ir.truncate(mut buf, 0)
+    put_u8(mut buf, 0x79)
+    put_digest(mut buf, base)
+    put_u32(mut buf, nth)
+    digest_bytes(buf)
+}
+
 fn ensure_literals(c: Checked, mut idx: LoweringIndex) {
     if idx.literals_ready {
         return
     }
     idx.literals_ready = true
+    idx.literal_sites = no_literal_sites()
     number_literals(c, mut idx)
 }
 
@@ -311,7 +392,6 @@ fn number_literals(c: Checked, mut idx: LoweringIndex) {
     let mut seen: Map[Digest, u64] = map.new()
     let mut buf: Bytes = ir.empty_list()
     let mut at = 0u64
-    ir.fill(mut idx.literal_alike, c.static_count, 0u8)
     for i in 0u64 .. c.static_count {
         let base = if let Some(uses) = view c.module_uses && i < list.len(uses.literals) {
             uses.literals[i]
@@ -328,13 +408,7 @@ fn number_literals(c: Checked, mut idx: LoweringIndex) {
         let id = if nth == 0 {
             base
         } else {
-            idx.literal_alike[row >> 32] = 1
-            idx.literal_alike[i] = 1
-            ir.truncate(mut buf, 0)
-            put_u8(mut buf, 0x79)
-            put_digest(mut buf, base)
-            put_u32(mut buf, nth)
-            digest_bytes(buf)
+            duplicate_literal(base, nth, mut buf)
         }
         ir.push(mut idx.literal_ids, id)
     }
@@ -366,8 +440,20 @@ fn record_digest(statics: Bytes, at: u64) -> Digest {
 }
 
 pub fn literal_id(c: Checked, mut idx: LoweringIndex, literal: u32) -> Option[Digest] {
-    ensure_literals(c, mut idx)
     let at: u64 = int.widen(literal)
+    if !list.is_empty(idx.literal_sites.heads) {
+        if at >= c.static_count {
+            return None
+        }
+        if let Some(id) = ir.map_get(idx.literal_sites.ids, literal) {
+            return Some(id)
+        }
+        if at >= list.len(idx.literal_sites.rows) {
+            extend_literal_sites(c, mut idx.literal_sites, at)
+        }
+        return Some(indexed_literal(c, mut idx.literal_sites, literal))
+    }
+    ensure_literals(c, mut idx)
     if at < list.len(idx.literal_ids) {
         Some(idx.literal_ids[at])
     } else {
@@ -387,10 +473,9 @@ pub fn resolve_literal(c: Checked, mut idx: LoweringIndex, id: Digest) -> Option
 
 // Code that names a static record has its address filled in, so its key says only which one.
 fn put_static_cursor(mut buf: Bytes, c: Checked, mut idx: LoweringIndex, cursor: u64) {
-    ensure_literals(c, mut idx)
-    if cursor >> 32 < list.len(idx.literal_ids) {
+    if let Some(id) = literal_id(c, mut idx, ir.narrow(cursor >> 32)) {
         put_u8(mut buf, 1)
-        put_digest(mut buf, idx.literal_ids[cursor >> 32])
+        put_digest(mut buf, id)
     } else {
         put_u8(mut buf, 0)
         put_u64(mut buf, cursor)

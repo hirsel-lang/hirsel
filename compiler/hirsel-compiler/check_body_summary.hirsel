@@ -8,6 +8,7 @@ pub type Unread {
     // Literal positions are assigned in proof order, before a later body
     // can intern the same text. A late read fills columns from these ids.
     literals: Map[u64, List[u64]],
+    callables: Map[u32, (u64, List[u32])],
     // For each body its function, its proof, its locals, how many functions it calls, whether it uses
     // a type that no revision can hold, held grants, the count of implicit helpers and those functions.
     saved: List[u32],
@@ -36,7 +37,29 @@ const NEEDS_FACTS: u32 = 1u32 << FACT_SHIFT
 
 const INLINE_HINT: u32 = 1u32 << (FACT_SHIFT + 1)
 
-const HELPER_SHIFT: u32 = FACT_SHIFT + 2
+const CALLABLE_SITES: u32 = 1u32 << (FACT_SHIFT + 2)
+
+const HELPER_SHIFT: u32 = FACT_SHIFT + 3
+
+fn save_callable_sites(mut quiet: List[u32], sites: List[u32]) {
+    if !list.is_empty(sites) {
+        quiet[4] |= CALLABLE_SITES | NEEDS_FACTS | ORDERED_PREFIX
+        ir.extend(mut quiet, sites)
+        ir.push(mut quiet, ir.narrow(list.len(sites)))
+    }
+}
+
+fn quiet_calls_end(quiet: List[u32]) -> Option[u64] {
+    let n = list.len(quiet)
+    if n < UNREAD_CALLS || quiet[4] & CALLABLE_SITES == 0 {
+        return Some(n)
+    }
+    let size: u64 = int.widen(quiet[n - 1])
+    if size % 4 != 1 || size >= n - UNREAD_CALLS {
+        return None
+    }
+    Some(n - size - 1)
+}
 
 fn held_grant_bit(t: u32) -> u32 {
     1u32 << (3 + t - types.STDOUT)
@@ -47,6 +70,7 @@ fn no_unread() -> Unread {
         names: None,
         rows: map.new(),
         literals: map.new(),
+        callables: map.new(),
         saved: ir.empty_list(),
         encoded: 0,
         count: 0,
@@ -192,13 +216,16 @@ fn leave_unread(
         } else {
             view moved
         }
+        let Some(end) = quiet_calls_end(quiet) else {
+            continue
+        }
         if int.widen::[u32, u64](quiet[0]) >= list.len(r.unchanged)
-            || int.widen::[u32, u64](quiet[4] >> HELPER_SHIFT) > list.len(quiet) - UNREAD_CALLS {
+            || int.widen::[u32, u64](quiet[4] >> HELPER_SHIFT) > end - UNREAD_CALLS {
             continue
         }
         if r.ordered {
             let mut valid = true
-            for j in UNREAD_CALLS .. list.len(quiet) {
+            for j in UNREAD_CALLS .. end {
                 if int.widen::[u32, u64](quiet[j]) >= list.len(m.functions) {
                     valid = false
                     break
@@ -247,9 +274,9 @@ fn leave_unread(
         ir.push(mut c.unread.saved, quiet[0])
         ir.push(mut c.unread.saved, ir.narrow(slot))
         ir.push(mut c.unread.saved, quiet[1])
-        ir.push(mut c.unread.saved, ir.narrow(list.len(quiet) - UNREAD_CALLS))
+        ir.push(mut c.unread.saved, ir.narrow(end - UNREAD_CALLS))
         ir.push(mut c.unread.saved, quiet[4] & ~(LOCAL_COLUMNS | ORDERED_PREFIX))
-        ir.extend(mut c.unread.saved, ir.slice_list(quiet, UNREAD_CALLS, list.len(quiet)))
+        ir.extend(mut c.unread.saved, ir.slice_list(quiet, UNREAD_CALLS, end))
         c.unread.encoded += int.widen(row.quiet[2])
         c.unread.count += int.widen(row.quiet[3])
         r.kept[i] = true
@@ -436,7 +463,7 @@ fn harmful_type(c: Ctx, h: Harmless, t: u32) -> bool {
 }
 
 fn note_grant(t: u32, mut calls: List[u32]) -> bool {
-    if t == types.HOST_FILE {
+    if t == types.HOST_FILE || types.is_owned_handle(t) {
         calls[UNREAD_CALLS - 1] |= NEEDS_FACTS
         return true
     }
@@ -486,7 +513,14 @@ fn only_calls(
                 int.widen(v.index),
                 int.widen(callee.index),
             ) {
-                return false
+                if let Some(
+                    (_, err),
+                ) = types.result_parts(
+                    c.tys,
+                    c.item.types[int.widen(v.index)],
+                ) && host_error(m, c.tys, err) {
+                    return false
+                }
             }
         }
     }
@@ -512,6 +546,11 @@ fn only_calls(
         let k = c.item.kind[at]
         if !h.kinds[int.widen(k)] {
             if k != HOST_CALL
+                && k != CLOSURE
+                && k != FUNCTION_VALUE
+                && k != HANDLE_CALL
+                && k != HANDLE_TAKE
+                && k != LIBRARY_CALL
                 && k != WRITE_BYTES
                 && k != STDIN_TRY_READ
                 && k != ARGS_LEN
@@ -528,7 +567,7 @@ fn only_calls(
             && m.packages[int.widen(m.units[int.widen(f.unit)].package)].id == "store@1" {
             return false
         }
-        if k == FUNCTION {
+        if k == FUNCTION || k == FUNCTION_VALUE {
             let t = c.item.target[at]
             if int.widen(t) >= list.len(h.calls) {
                 return false
@@ -554,6 +593,17 @@ fn only_calls(
             continue
         }
         if needs_call_selection(m, c, at) {
+            return false
+        }
+        // The entry walk may select a service on these calls even when
+        // their ordinary authority facts are already certified.
+        if (k == HANDLE_CALL || k == HANDLE_TAKE || k == LIBRARY_CALL)
+            && (
+                delivery_call(m, k, e, "")
+                    || delivery_call(m, k, e, "stdin")
+                    || compiler_worker_call(m, e)
+                    || library_requirements(m, e, true) != (false, false, false)
+            ) {
             return false
         }
         if k == RECORD {

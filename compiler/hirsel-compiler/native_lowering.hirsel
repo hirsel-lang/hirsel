@@ -2721,7 +2721,8 @@ type DeltaBody {
 type DeltaWork {
     plan: LoweringPlanSummary,
     dirty: Map[u32, DeltaBody],
-    clean: List[List[member.Member]],
+    clean: List[member.Member],
+    breaks: List[u64],
     checked: List[u32],
     spans: Spans,
 }
@@ -2956,7 +2957,9 @@ fn delta_columns(
         }
         edited_ids[i] = 1
     }
-    let mut breaks: List[u64] = []
+    if plan.prefix == 0 || plan.prefix > 2 {
+        return None
+    }
     let mut seen: List[bool] = []
     if !list.is_empty(plan.image) {
         if list.len(plan.image) != list.len(plan.order) {
@@ -2964,6 +2967,20 @@ fn delta_columns(
         }
         ir.fill(mut seen, list.len(plan.image), false)
     }
+    lap(mut at, mut spans.probe)
+    let mut dirty: Map[u32, DeltaBody] = map.new()
+    for i in changed {
+        let body = prepare_delta_body(m, c, s.inputs, batch, plan.base, i, mut p, mut idx)?
+        ir.map_insert(mut dirty, ir.narrow(i), take body)
+    }
+    lap(mut at, mut spans.lower)
+    // Build the final link array directly. Leave one gap for each edit
+    // and for the entry stubs, which arrive after column discovery.
+    let mut clean: List[
+        member.Member,
+    ] = list.with_capacity(plan.prefix + list.len(plan.order) + 256)
+    let mut breaks: List[u64] = []
+    let n = list.len(c.signatures)
     for k in 0u64 .. list.len(plan.order) {
         if !list.is_empty(seen) {
             let slot: u64 = int.widen(plan.image[k])
@@ -2972,65 +2989,40 @@ fn delta_columns(
             }
             seen[slot] = true
         }
-        let item = view plan.order[walk_slot(plan, k)]
-        let i: u64 = int.widen(item.id)
-        if i < list.len(c.signatures) {
+        let row = view plan.order[walk_slot(plan, k)]
+        let i: u64 = int.widen(row.id)
+        if i < n {
             if edited_ids[i] == 2 {
                 return None
             }
             if edited_ids[i] == 1 {
                 ir.push(mut breaks, k)
                 edited_ids[i] = 2
+                continue
             }
-            continue
-        }
-        let k = i - list.len(c.signatures)
-        if k >= list.len(p.helpers) {
-            return None
-        }
-        let (action, arg) = p.helpers[k]
-        if lower.is_callback_variant(action) {
-            let (stamp, raw) = view map.get(facts.callbacks, (action, arg))?
-            if !map.contains(p.callbacks, arg)
-                || stamp != convention_digest(p, int.widen(arg))
-                || !valid_discovery(raw)
-                || digest_at(raw, 0) != plan.base
-                || !slot_matches(packed_slot(raw), ir.narrow(i)) {
+        } else {
+            let at = i - n
+            if at >= list.len(p.helpers) {
                 return None
             }
-            continue
+            let (action, arg) = p.helpers[at]
+            if lower.is_callback_variant(action) {
+                let (stamp, raw) = view map.get(facts.callbacks, (action, arg))?
+                if !map.contains(p.callbacks, arg)
+                    || stamp != convention_digest(p, int.widen(arg))
+                    || !valid_discovery(raw)
+                    || digest_at(raw, 0) != plan.base
+                    || !slot_matches(packed_slot(raw), row.id) {
+                    return None
+                }
+            } else if !lower.is_finalizer_helper(action) && !lower.is_fn_helper(action) {
+                let key = member_lowering_id(m, c, p, mut idx, i)?
+                let proof = view map.get(s.inputs.proofs, key)?
+                if proof.own_key != helper_body_key(m, c, p, mut idx, i)? {
+                    return None
+                }
+            }
         }
-        if lower.is_finalizer_helper(action) || lower.is_fn_helper(action) {
-            continue
-        }
-        let key = member_lowering_id(m, c, p, mut idx, i)?
-        let row = map.get(s.inputs.proofs, key)?
-        if row.own_key != helper_body_key(m, c, p, mut idx, i)? {
-            return None
-        }
-    }
-    if list.len(breaks) != list.len(changed) {
-        return None
-    }
-    ir.push(mut breaks, list.len(plan.order))
-    lap(mut at, mut spans.probe)
-    let mut dirty: Map[u32, DeltaBody] = map.new()
-    for i in changed {
-        let body = prepare_delta_body(m, c, s.inputs, batch, plan.base, i, mut p, mut idx)?
-        ir.map_insert(mut dirty, ir.narrow(i), take body)
-    }
-    lap(mut at, mut spans.lower)
-    let mut clean: List[List[member.Member]] = list.with_capacity(list.len(breaks))
-    let mut run: List[member.Member] = list.with_capacity(breaks[0])
-    for k in 0u64 .. list.len(plan.order) {
-        if k == breaks[list.len(clean)] {
-            list.push(mut clean, take run)
-            run = list.with_capacity(breaks[list.len(clean)] - k - 1)
-            continue
-        }
-        let row = view plan.order[walk_slot(plan, k)]
-        let i: u64 = int.widen(row.id)
-        let n = list.len(c.signatures)
         // Intrinsics and adapters have no independent discovery row. Verify
         // their lowered identity against this exact slot before using it.
         if plan_intrinsic(m, i)
@@ -3076,9 +3068,15 @@ fn delta_columns(
             || item.exec.guarded != row.guarded {
             return None
         }
-        list.push(mut run, take item)
+        while list.len(clean) < plan.prefix + k {
+            list.push(mut clean, ir.dup(item))
+        }
+        list.push(mut clean, take item)
     }
-    list.push(mut clean, take run)
+    if list.len(breaks) != list.len(changed) {
+        return None
+    }
+    ir.push(mut breaks, list.len(plan.order))
     lower.return_plan(mut p, mut plan.columns)
     lap(mut at, mut spans.discover)
     let base = plan.base
@@ -3088,6 +3086,7 @@ fn delta_columns(
         plan: take plan,
         dirty: take dirty,
         clean: take clean,
+        breaks: take breaks,
         checked: replace(mut batch.next.checked, []),
         spans: take spans,
     ))
@@ -3199,12 +3198,6 @@ fn place_plan(mut batch: Batch, mut members: List[member.Member], first: u64, mu
     }
 }
 
-fn append_replayed(mut members: List[member.Member], take run: List[member.Member]) {
-    for take item in take run {
-        list.push(mut members, take item)
-    }
-}
-
 fn compile_delta(
     mut s: Session,
     mut batch: Batch,
@@ -3218,6 +3211,7 @@ fn compile_delta(
         plan: mut plan,
         dirty: mut dirty,
         clean: mut clean,
+        breaks: take breaks,
         checked: take checked,
         spans: take spans,
     ) = take work
@@ -3230,20 +3224,28 @@ fn compile_delta(
     map.reserve(mut batch.next.slots, count)
     list.reserve(mut batch.next.rows, count)
     list.reserve(mut batch.next.served, count)
-    list.reserve(mut members, count)
     batch.spans.lower += spans.lower
     batch.spans.discover += spans.discover
     list.append(mut batch.next.checked, take checked)
     let mut changes: List[(u64, FnDiscovery)] = []
     let first = list.len(members)
     let mut run = 0u64
-    append_replayed(mut members, replace(mut clean[run], []))
+    for take entry in replace(mut members, []) {
+        if run < list.len(clean) {
+            clean[run] = take entry
+        } else {
+            list.push(mut clean, take entry)
+        }
+        run += 1
+    }
+    members = take clean
+    run = 0
     let mut placed = !list.is_empty(plan.image)
     mark_lowered(mut batch.marks)
     for slot in 0u64 .. list.len(plan.order) {
         let k = walk_slot(plan, slot)
         let id = plan.order[k].id
-        if slot == list.len(members) - first {
+        if slot == breaks[run] {
             let changed = option.unwrap(map.remove(mut dirty, id))
             let DeltaBody(body: take body, callees: take callees, proof: take proof) = take changed
             push_bare(mut batch, m, n, p, id)
@@ -3278,9 +3280,12 @@ fn compile_delta(
             plan.order[k].leaf = item.exec.leaf
             plan.order[k].guarded = item.exec.guarded
             ir.push(mut changes, (int.widen(id), take proof))
-            ir.push(mut members, take item)
+            if first + slot < list.len(members) {
+                members[first + slot] = take item
+            } else {
+                list.push(mut members, take item)
+            }
             run += 1
-            append_replayed(mut members, replace(mut clean[run], []))
         } else {
             mark_replayed(mut batch, m, n, p, id)
             ir.push(mut batch.next.served, id)

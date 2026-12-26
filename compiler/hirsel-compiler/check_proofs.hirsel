@@ -37,6 +37,7 @@ type Recording {
     copies: Bytes,
     schedule_rows: Bytes,
     bound_rows: Bytes,
+    copy_names: List[String],
     copy_inputs: Bytes,
     verified: Bytes,
     undo_rows: List[(u32, ProofRow)],
@@ -97,6 +98,7 @@ fn no_recording() -> Recording {
         copies: [],
         schedule_rows: [],
         bound_rows: [],
+        copy_names: [],
         copy_inputs: [],
         verified: [],
         undo_rows: [],
@@ -287,7 +289,8 @@ fn functions_by_name(mut places: Map[Digest, u32], cp: Checkpoint) -> Map[(u32, 
 // `quiet` with the numbers the functions have now, or None when one of them is gone.
 fn quiet_now(r: Recording, quiet: List[u32]) -> Option[List[u32]] {
     let mut out = ir.dup(quiet)
-    for j in 0u64 .. list.len(quiet) {
+    let end = quiet_calls_end(quiet)?
+    for j in 0u64 .. end {
         if j > 0 && j < UNREAD_CALLS {
             continue
         }
@@ -1139,15 +1142,15 @@ fn inspect_recorded(
         view order
     }
     if let Some(take body) = capture_body(m, c, mut idx, cap, None, declared, visits) {
-        let packed = pack_proof(body)
+        let (take packed, take sites) = pack_proof(m, cap.nodes, body)
         put_u32(mut out, ir.narrow(i))
         put_digest(mut out, key)
         let asks = !list.is_empty(body.visits)
-        let mut flags = if list.is_empty(body.lifted)
-            && list.is_empty(body.called)
-            && body.prelude_resource_off == None
-            && !body.program_box {
-            if !asks && list.is_empty(body.type_pool) && list.is_empty(body.statics) {
+        let mut flags = if body.prelude_resource_off == None && !body.program_box {
+            if !asks
+                && list.is_empty(body.type_pool)
+                && list.is_empty(body.statics)
+                && list.is_empty(sites) {
                 ir.narrow::[u32, u8](LOCAL_COLUMNS)
             } else {
                 ir.narrow::[u32, u8](LOCAL_COLUMNS | ORDERED_PREFIX)
@@ -1159,10 +1162,13 @@ fn inspect_recorded(
             flags |= 1
         }
         put_u8(mut out, flags | (proof_tier(m, c, idx, r.tiers, i, body) << 3))
-        put_u64(mut out, list.len(packed))
+        let mut extras: Bytes = []
+        put_rows(mut extras, sites)
+        put_u64(mut out, list.len(packed) + list.len(extras))
         put_u32(mut out, ir.narrow(list.len(body.local_ty)))
         put_u64(mut out, list.len(body.statics))
         put_u64(mut out, body.static_count)
+        ir.extend(mut out, extras)
         ir.extend(mut out, packed)
         compile_stats.spent(mut stats, compile_stats.BODY_CAPTURE, 1, list.len(packed))
     }
@@ -1523,10 +1529,21 @@ fn finish_proofs(
                     int.widen::[u32, u64](row.quiet[3]),
                 )
                 let columns = row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX)
-                row.quiet = note_calls(m, c, i, nodes, local_base, mut h, numbers)
-                if !list.is_empty(row.quiet) {
-                    row.quiet[4] |= columns
+                let mut summary = note_calls(m, c, i, nodes, local_base, mut h, numbers)
+                if !list.is_empty(summary) {
+                    summary[4] |= columns
+                    if row.quiet[4] & CALLABLE_SITES != 0 {
+                        if let Some(end) = quiet_calls_end(row.quiet) {
+                            save_callable_sites(
+                                mut summary,
+                                ir.slice_list(row.quiet, end, list.len(row.quiet) - 1),
+                            )
+                        } else {
+                            ir.clear(mut summary)
+                        }
+                    }
                 }
+                row.quiet = take summary
                 walked_facts(m, c, i, nodes, mut spare, mut w)
             }
             if !stays {
@@ -1685,6 +1702,9 @@ fn fresh_row(
     let locals = par_rd_u32(data, mut pos, mut ok)
     let encoded = par_rd_u64(data, mut pos, mut ok)
     let count = par_rd_u64(data, mut pos, mut ok)
+    let before = pos
+    let sites = rd_rows(data, mut pos, mut ok)
+    let n = n - (pos - before)
     card_clear(mut nodes)
     walk_expr_nodes(m, mut nodes, m.functions[i].body)
     let at = list.len(blob)
@@ -1701,6 +1721,7 @@ fn fresh_row(
         let columns = int.widen::[u8, u32](flags) & (LOCAL_COLUMNS | ORDERED_PREFIX)
         if columns & LOCAL_COLUMNS != 0 && !list.is_empty(quiet) {
             quiet[4] |= columns
+            save_callable_sites(mut quiet, sites)
         }
     }
     ProofRow(
@@ -2176,6 +2197,8 @@ fn exchange_column[T](mut a: List[T], mut b: List[T]) {
 fn exchange_columns(mut c: Ctx, mut checked: Checked) {
     let formats = replace(mut checked.formats, map.new())
     checked.formats = replace(mut c.item.formats, take formats)
+    let callables = replace(mut checked.unread.callables, map.new())
+    checked.unread.callables = replace(mut c.unread.callables, take callables)
     let literals = replace(mut checked.unread.literals, map.new())
     checked.unread.literals = replace(mut c.unread.literals, take literals)
     exchange_column(mut c.item.types, mut checked.types)
@@ -2447,6 +2470,17 @@ fn number_unread_inputs(
             c.unread.count -= count
         }
         return !missing
+            && number_callables(
+                m,
+                mut c,
+                idx,
+                i,
+                row.quiet,
+                cp.strings,
+                front.names,
+                data,
+                remapped,
+            )
     }
     let pool = unpack_pool(cp.strings, front.names, data, mut pos, mut ok)
     if !ok
@@ -2459,8 +2493,148 @@ fn number_unread_inputs(
         ) {
         return false
     }
-    let (_, missing) = intern_pool(m, mut c, idx, i, pool)
+    let (take remapped, missing) = intern_pool(m, mut c, idx, i, pool)
     !missing
+        && number_callables(m, mut c, idx, i, row.quiet, cp.strings, front.names, data, remapped)
+}
+
+// The numbering and reachability passes see every callable. Read their sites,
+// captures and signatures in body order and leave the other columns on demand.
+fn number_callables(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    i: u64,
+    quiet: List[u32],
+    strings: List[(u64, String)],
+    names: ProofNames,
+    data: Bytes,
+    remapped: List[u32],
+) -> bool {
+    if quiet[4] & CALLABLE_SITES == 0 {
+        return true
+    }
+    let Some(start) = quiet_calls_end(quiet) else {
+        return false
+    }
+    let end = list.len(quiet) - 2
+    let size: u64 = int.widen(quiet[end])
+    if size >= list.len(data) {
+        return false
+    }
+    let mut pos = list.len(data) - size
+    let mut ok = true
+    let locals = rd_rows(data, mut pos, mut ok)
+    let flags = par_rd_bytes(data, mut pos, mut ok)
+    if !ok || list.len(flags) != list.len(locals) || list.len(locals) != int.widen(quiet[1]) {
+        return false
+    }
+    let base = list.len(c.item.local_ty) - list.len(locals)
+    for j in 0u64 .. list.len(locals) {
+        c.item.local_ty[base + j] = remap_saved_type(remapped, locals[j])
+        c.item.local_binding[base + j] = flagged_binding(flags[j])
+        c.item.local_view[base + j] = flags[j] & LOCAL_VIEW != 0
+        if flags[j] & LOCAL_VIEW_LITERAL != 0 {
+            ir.map_insert(mut c.item.view_literals, ir.narrow(base + j), true)
+        }
+    }
+    let lift = list.len(c.item.lifted)
+    let root = m.functions[i].body
+    let mut nodes = bare_nodes(token_of(m, root))
+    // The ordered checkpoint fixes the body text and the instance schedule.
+    // Rebase just its callable sites, checking their source tokens. A tree
+    // with a different syntax layout can still use the ordinary walk.
+    let mut next = start
+    while next < end {
+        let ord: u64 = int.widen(quiet[next])
+        let id = int.wrapping_add(root.index, quiet[next + 2])
+        let token = int.wrapping_add(nodes.first_token, quiet[next + 3])
+        if ord >= source.syntax.expr_count(m) {
+            return false
+        }
+        if int.widen(id) >= source.syntax.expr_count(m)
+            || token_of(m, source.syntax.ExprId(index: id)) != token {
+            nodes = checkpoint_nodes(m, i)
+            nodes.first_token = token_of(m, root)
+            break
+        }
+        if ord >= list.len(nodes.exprs) {
+            ir.fill(mut nodes.exprs, ord + 1 - list.len(nodes.exprs), NONE)
+        }
+        nodes.exprs[ord] = id
+        next += 4
+    }
+    let count = rd_count(data, mut pos, mut ok)
+    for _ in 0u64 .. count {
+        let sl = unpack_lifted(data, mut pos, mut ok)
+        if !ok
+            || int.widen(sl.body_ord) >= list.len(nodes.exprs)
+            || nodes.exprs[int.widen(sl.body_ord)] == NONE {
+            return false
+        }
+        restore_lifted(mut c, sl, remapped, nodes, base)
+    }
+    for _ in 0u64 .. rd_count(data, mut pos, mut ok) {
+        let name = rd_name(strings, names, data, mut pos, mut ok)
+        let ty = rd_row(data, mut pos, mut ok)
+        let Some(id) = name_index(idx.fn_by_name, name) else {
+            return false
+        }
+        if !ok {
+            return false
+        }
+        ir.push(mut c.item.called, (id, remap_saved_type(remapped, ty)))
+    }
+    if rd_row(data, mut pos, mut ok) != NONE
+        || par_rd_bool(data, mut pos, mut ok)
+        || !ok
+        || pos != list.len(data) {
+        return false
+    }
+    let mut values: List[u32] = []
+    let mut j = start
+    while j < end {
+        let ord: u64 = int.widen(quiet[j])
+        let back: u64 = int.widen(quiet[j + 1])
+        j += 4
+        if back == 0 {
+            continue
+        }
+        if ord >= list.len(nodes.exprs)
+            || nodes.exprs[ord] == NONE
+            || back <= size
+            || back >= list.len(data) {
+            return false
+        }
+        pos = list.len(data) - back
+        let e = unpack_expr(strings, names, data, mut pos, mut ok)
+        if !ok || pos > list.len(data) - size {
+            return false
+        }
+        let at: u64 = int.widen(nodes.exprs[ord])
+        let id = match view e.target {
+            FunctionTarget(name) if e.kind == FUNCTION_VALUE => {
+                let Some(f) = name_index(idx.fn_by_name, name) else {
+                    return false
+                }
+                ir.push(mut values, f)
+                f
+            },
+            ClosureTarget(off) if e.kind == CLOSURE && int.widen(off) < count => {
+                let k = lift + int.widen(off)
+                ir.push(mut values, ir.narrow(list.len(m.functions) + k))
+                ir.narrow(k)
+            },
+            _ => return false,
+        }
+        c.item.kind[at] = e.kind
+        c.item.types[at] = remap_saved_type(remapped, e.ty)
+        c.item.target[at] = id
+        c.item.constant[at] = e.constant
+        c.item.bits[at] = e.bits
+    }
+    ir.map_insert(mut c.unread.callables, m.functions[i].body.index, (lift, take values))
+    true
 }
 
 fn read_columns(
