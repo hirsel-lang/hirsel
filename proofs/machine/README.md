@@ -58,10 +58,13 @@ of `features` there.
   Rattle's machine with several processors.
 - The checked IR in the evidence is the one the compiler lowered. See
   [checked-ir-verification.md](../../docs/checked-ir-verification.md).
-- The linker and loader put these bytes, unchanged and executable, where callers call. No theorem
-  covers that, nor the size, relocation, unwind or safepoint records that an image holds for a
-  definition. A build with `--proof` makes the records for code with no frame and compares the
-  bytes in the finished executable.
+- `HirselMachine.Placed` parses the placed little-endian x86-64 ELF section table with checked
+  ranges, extracts the selected symbol's exact `.text` bytes and file offset, and checks an actual
+  `call rel32` target against both the target symbol and an independent expected address. Its
+  checked theorem binds `Admits` to that extracted slice, while malformed, truncated, changed-byte
+  and shifted-target cases refuse. The real `worker.elf` consumer exercises these checks. The
+  loader must still map the verified bytes executable, and unwind or safepoint metadata is outside
+  this theorem.
 - `argumentRegs`, `scratchRegs` and `Returned` restate Hirsel's internal calling convention. No
   theorem ties them to the code generator.
 - A recheck trusts the checker, `leanexport`, and the reader of the statement.
