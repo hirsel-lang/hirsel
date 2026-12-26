@@ -1,22 +1,89 @@
-const DEP_KIND_TOOLCHAIN: u8 = 0u8
+pub type PublishedSource: key =
+    StoreSource
+    | RegistrySource(String)
+    | ArchiveSource(String)
+    | UrlSource(String)
+    | LocalGit(url: String, rev: String, dir: Option[String])
+    | RemoteGit(url: String, rev: String, dir: Option[String], reference: Option[String])
 
-const DEP_KIND_PATH: u8 = 1u8
+pub type DepBinding: key =
+    Toolchain(package_name: String, major: u32)
+    | Path(package_name: String, major: u32, path: String, authority_mask: u32)
+    | Published(
+        package_name: String,
+        major: u32,
+        root: Inline[u8, 32],
+        source: PublishedSource,
+        authority_mask: u32,
+    )
+    | Open
 
-const DEP_KIND_PUBLISHED: u8 = 2u8
-
-const DEP_KIND_OPEN: u8 = 4u8
-
-pub type DepEntry {
+pub type DepEntry: key {
     alias: String,
-    kind: u8,
-    package_name: String,
-    major: u32,
-    path: String,
-    root: Option[Inline[u8, 32]],
-    locator: source.lock.LockSource,
-    reference: Option[String],
-    authority_mask: u32,
+    binding: DepBinding,
     inherited: bool,
+}
+
+pub fn published_lock_source(src: PublishedSource) -> source.lock.LockSource {
+    match src {
+        StoreSource => source.lock.Store,
+        RegistrySource(origin) => source.lock.Registry(clone(origin)),
+        ArchiveSource(path) => source.lock.Archive(clone(path)),
+        UrlSource(url) => source.lock.Url(clone(url)),
+        LocalGit(
+            url: url,
+            rev: rev,
+            dir: dir,
+        ) => source.lock.Git(url: clone(url), rev: clone(rev), dir: clone(dir)),
+        RemoteGit(
+            url: url,
+            rev: rev,
+            dir: dir,
+            ..,
+        ) => source.lock.Git(url: clone(url), rev: clone(rev), dir: clone(dir)),
+    }
+}
+
+pub fn published_reference(src: PublishedSource) -> Option[String] {
+    match src {
+        StoreSource | RegistrySource(_) | ArchiveSource(_) | UrlSource(_) | LocalGit(..) => None,
+        RemoteGit(reference: reference, ..) => clone(reference),
+    }
+}
+
+pub fn dep_authority_mask(binding: DepBinding) -> u32 {
+    match binding {
+        Toolchain(..) | Open => 0u32,
+        Path(authority_mask: mask, ..) | Published(authority_mask: mask, ..) => mask,
+    }
+}
+
+fn published_source_from(
+    take loc: source.lock.LockSource,
+    take reference: Option[String],
+) -> Result[PublishedSource, String] {
+    match loc {
+        source.lock.Store => Ok(StoreSource),
+        source.lock.Registry(take origin) => Ok(RegistrySource(take origin)),
+        source.lock.Archive(take path) => Ok(ArchiveSource(take path)),
+        source.lock.Url(take url) => Ok(UrlSource(take url)),
+        source.lock.Git(url: take url, rev: take rev, dir: take dir) => {
+            if string.starts_with(url, "file:///") {
+                if option.is_some(reference) {
+                    return Error("invalid local Git URL or reference")
+                }
+                Ok(LocalGit(url: take url, rev: take rev, dir: take dir))
+            } else {
+                Ok(RemoteGit(
+                    url: take url,
+                    rev: take rev,
+                    dir: take dir,
+                    reference: take reference,
+                ))
+            }
+        },
+        source.lock.Via(_) => Error("unsupported package locator"),
+    }
 }
 
 pub type DepMember {
@@ -295,26 +362,83 @@ pub fn dep_parse_dep_list(
             let mut resolved: Option[DepEntry] = None
             for wd in ws_deps {
                 if wd.alias == alias {
-                    let mut entry = clone(wd)
-                    entry.inherited = true
-                    if entry.kind == DEP_KIND_PATH {
-                        let Some(
-                            target_dir,
-                        ) = dep_edit_core.dep_resolve_rel_from(ws_root_rel, entry.path) else {
-                            return Error("inherited path \(alias) escapes cwd")
-                        }
-                        entry.path = dep_edit_core.dep_relative_path(member_dir_rel, target_dir)
-                    } else if let Archive(arg) = clone(entry.locator) {
-                        let Some(path) = dep_edit_core.dep_resolve_rel_from(ws_root_rel, arg) else {
-                            return Error("inherited archive \(alias) escapes cwd")
-                        }
-                        entry
-                            .locator = Archive(dep_edit_core.dep_relative_path(
-                            member_dir_rel,
-                            path,
-                        ))
+                    let binding = match clone(wd.binding) {
+                        Toolchain(
+                            package_name: take pname,
+                            major: pmaj,
+                        ) => Toolchain(package_name: take pname, major: pmaj),
+                        Path(
+                            package_name: take pname,
+                            major: pmaj,
+                            path: take dpath,
+                            authority_mask: mask,
+                        ) => {
+                            let Some(
+                                target_dir,
+                            ) = dep_edit_core.dep_resolve_rel_from(ws_root_rel, dpath) else {
+                                return Error("inherited path \(alias) escapes cwd")
+                            }
+                            Path(
+                                package_name: take pname,
+                                major: pmaj,
+                                path: dep_edit_core.dep_relative_path(member_dir_rel, target_dir),
+                                authority_mask: mask,
+                            )
+                        },
+                        Published(
+                            package_name: take pname,
+                            major: pmaj,
+                            root: rd,
+                            source: take src,
+                            authority_mask: mask,
+                        ) => {
+                            let next_src = match take src {
+                                ArchiveSource(take arg) => {
+                                    let Some(
+                                        path,
+                                    ) = dep_edit_core.dep_resolve_rel_from(ws_root_rel, arg) else {
+                                        return Error("inherited archive \(alias) escapes cwd")
+                                    }
+                                    ArchiveSource(dep_edit_core.dep_relative_path(
+                                        member_dir_rel,
+                                        path,
+                                    ))
+                                },
+                                StoreSource => StoreSource,
+                                RegistrySource(take origin) => RegistrySource(take origin),
+                                UrlSource(take url) => UrlSource(take url),
+                                LocalGit(
+                                    url: take url,
+                                    rev: take rev,
+                                    dir: take dir,
+                                ) => LocalGit(url: take url, rev: take rev, dir: take dir),
+                                RemoteGit(
+                                    url: take url,
+                                    rev: take rev,
+                                    dir: take dir,
+                                    reference: take reference,
+                                ) => RemoteGit(
+                                    url: take url,
+                                    rev: take rev,
+                                    dir: take dir,
+                                    reference: take reference,
+                                ),
+                            }
+                            Published(
+                                package_name: take pname,
+                                major: pmaj,
+                                root: rd,
+                                source: take next_src,
+                                authority_mask: mask,
+                            )
+                        },
+                        Open => Open,
                     }
-                    resolved = Some(take entry)
+                    resolved = Some(DepEntry(
+                        alias: clone(wd.alias),
+                        binding: take binding,
+                        inherited: true,
+                    ))
                     break
                 }
             }
@@ -327,22 +451,7 @@ pub fn dep_parse_dep_list(
             continue
         }
         if dep_edit_core.dep_cfg_is(doc, v, source.hdata.NAME, "Open") {
-            let no_root: Option[Inline[u8, 32]] = None
-            list.push(
-                mut deps,
-                DepEntry(
-                    alias: take alias,
-                    kind: DEP_KIND_OPEN,
-                    package_name: "",
-                    major: 0u32,
-                    path: "",
-                    root: no_root,
-                    locator: Store,
-                    reference: None,
-                    authority_mask: 0u32,
-                    inherited: false,
-                ),
-            )
+            list.push(mut deps, DepEntry(alias: take alias, binding: Open, inherited: false))
             continue
         }
         let auth_mask = dep_parse_authority(doc, v, grant)?
@@ -362,19 +471,11 @@ pub fn dep_parse_dep_list(
             if alias != pname || auth_mask != 0 {
                 return Error("invalid toolchain binding \(alias)")
             }
-            let no_root: Option[Inline[u8, 32]] = None
             list.push(
                 mut deps,
                 DepEntry(
                     alias: take alias,
-                    kind: DEP_KIND_TOOLCHAIN,
-                    package_name: take pname,
-                    major: pmaj,
-                    path: "",
-                    root: no_root,
-                    locator: Store,
-                    reference: None,
-                    authority_mask: auth_mask,
+                    binding: Toolchain(package_name: take pname, major: pmaj),
                     inherited: false,
                 ),
             )
@@ -392,19 +493,16 @@ pub fn dep_parse_dep_list(
             let Some(pmaj) = dep_edit_core.dep_cfg_u32(doc, major_node) else {
                 return Error("invalid Path major")
             }
-            let no_root: Option[Inline[u8, 32]] = None
             list.push(
                 mut deps,
                 DepEntry(
                     alias: take alias,
-                    kind: DEP_KIND_PATH,
-                    package_name: take pname,
-                    major: pmaj,
-                    path: take dpath,
-                    root: no_root,
-                    locator: Store,
-                    reference: None,
-                    authority_mask: auth_mask,
+                    binding: Path(
+                        package_name: take pname,
+                        major: pmaj,
+                        path: take dpath,
+                        authority_mask: auth_mask,
+                    ),
                     inherited: false,
                 ),
             )
@@ -434,18 +532,18 @@ pub fn dep_parse_dep_list(
                 return Error("invalid Published root \(rtxt)")
             }
             let (take locator, take reference) = pkg_archive_core.locator(doc, ln2)?
+            let src = published_source_from(take locator, take reference)?
             list.push(
                 mut deps,
                 DepEntry(
                     alias: take alias,
-                    kind: DEP_KIND_PUBLISHED,
-                    package_name: take pname,
-                    major: pmaj,
-                    path: "",
-                    root: Some(rd),
-                    locator: take locator,
-                    reference: take reference,
-                    authority_mask: auth_mask,
+                    binding: Published(
+                        package_name: take pname,
+                        major: pmaj,
+                        root: rd,
+                        source: take src,
+                        authority_mask: auth_mask,
+                    ),
                     inherited: false,
                 ),
             )
@@ -586,24 +684,26 @@ fn build_lock_from(
             }
         }
         for dep in deps {
-            if dep.kind == DEP_KIND_OPEN {
-                continue
-            }
-            if dep.kind == DEP_KIND_TOOLCHAIN {
-                let tid = "\(dep.package_name)@\(dep.major)"
-                list.push(mut edges, clone(tid))
-                list.push(mut toolchain_deps, clone(tid))
-                list.push(mut pub_queue, take tid)
-            } else if dep.kind == DEP_KIND_PATH {
-                let didx = path_member(ws, m.dir_rel, dep)?
-                if ws.members[didx].id != "\(dep.package_name)@\(dep.major)" {
-                    return Error("wrong member path for \(dep.package_name)@\(dep.major)")
-                }
-                list.push(mut edges, clone(ws.members[didx].id))
-            } else if dep.kind == DEP_KIND_PUBLISHED {
-                let pid = "\(dep.package_name)@\(dep.major)"
-                list.push(mut edges, clone(pid))
-                list.push(mut pub_queue, take pid)
+            match dep.binding {
+                Open => continue,
+                Toolchain(package_name: package_name, major: major) => {
+                    let tid = "\(package_name)@\(major)"
+                    list.push(mut edges, clone(tid))
+                    list.push(mut toolchain_deps, clone(tid))
+                    list.push(mut pub_queue, take tid)
+                },
+                Path(package_name: package_name, major: major, path: path, ..) => {
+                    let didx = path_member(ws, m.dir_rel, dep.alias, path)?
+                    if ws.members[didx].id != "\(package_name)@\(major)" {
+                        return Error("wrong member path for \(package_name)@\(major)")
+                    }
+                    list.push(mut edges, clone(ws.members[didx].id))
+                },
+                Published(package_name: package_name, major: major, ..) => {
+                    let pid = "\(package_name)@\(major)"
+                    list.push(mut edges, clone(pid))
+                    list.push(mut pub_queue, take pid)
+                },
             }
         }
         source.lock.sort_ids(mut edges)?
@@ -852,58 +952,92 @@ fn resolve_pool(
             }
         }
         for dep in deps {
-            let dep_id = "\(dep.package_name)@\(dep.major)"
-            if dep.kind == DEP_KIND_TOOLCHAIN || dep.kind == DEP_KIND_PATH {
-                list.push(
-                    mut graph,
-                    GraphEdge(binder: clone(m.id), id: clone(dep_id), pin: None, toolchain: false),
-                )
-            }
-            if dep.kind == DEP_KIND_TOOLCHAIN {
-                list.push(mut toolchain_queue, take dep_id)
-                continue
-            }
-            if dep.kind != DEP_KIND_PUBLISHED {
-                continue
-            }
-            let Some(root) = dep.root else {
-                return Error("\(m.id): published dependency \(dep_id) has no pinned root")
-            }
-            if let Git(..) = view dep.locator {
-                pkg_git.require_record(store_dir_opt, dep.locator, root)?
-            }
-            let mut loc = clone(dep.locator)
-            if let Archive(arg) = view dep.locator {
-                let Some(arc_rel) = dep_edit_core.dep_resolve_rel_from(m.dir_rel, arg) else {
-                    return Error("\(m.id): archive \(arg) escapes the workspace")
-                }
-                loc = Archive(dep_edit_core.dep_relative_path(ws.root_rel, arc_rel))
-                if !offline {
-                    let Some(d) = disk else {
-                        return Error("archive dependency needs a directory")
+            match dep.binding {
+                Open => continue,
+                Toolchain(package_name: package_name, major: major) => {
+                    let dep_id = "\(package_name)@\(major)"
+                    list.push(
+                        mut graph,
+                        GraphEdge(
+                            binder: clone(m.id),
+                            id: clone(dep_id),
+                            pin: None,
+                            toolchain: false,
+                        ),
+                    )
+                    list.push(mut toolchain_queue, take dep_id)
+                },
+                Path(package_name: package_name, major: major, ..) => {
+                    list.push(
+                        mut graph,
+                        GraphEdge(
+                            binder: clone(m.id),
+                            id: "\(package_name)@\(major)",
+                            pin: None,
+                            toolchain: false,
+                        ),
+                    )
+                },
+                Published(
+                    package_name: package_name,
+                    major: major,
+                    root: root,
+                    source: src,
+                    ..,
+                ) => {
+                    let dep_id = "\(package_name)@\(major)"
+                    let mut loc = published_lock_source(clone(src))
+                    match view src {
+                        LocalGit(..) | RemoteGit(..) => {
+                            pkg_git.require_record(store_dir_opt, loc, root)?
+                        },
+                        ArchiveSource(arg) => {
+                            let Some(
+                                arc_rel,
+                            ) = dep_edit_core.dep_resolve_rel_from(m.dir_rel, arg) else {
+                                return Error("\(m.id): archive \(arg) escapes the workspace")
+                            }
+                            loc = source
+                                .lock
+                                .Archive(dep_edit_core.dep_relative_path(ws.root_rel, arc_rel))
+                            if !offline {
+                                let Some(d) = disk else {
+                                    return Error("archive dependency needs a directory")
+                                }
+                                let raw = dep_read_regular(
+                                    d,
+                                    map.new(),
+                                    arc_rel,
+                                    pkg_archive_core.ARCHIVE_LIMIT,
+                                )?
+                                admit_archive(
+                                    dep_id,
+                                    loc,
+                                    raw,
+                                    root,
+                                    ws.release,
+                                    mut pool,
+                                    mut pool_roots,
+                                )?
+                            }
+                        },
+                        StoreSource | RegistrySource(_) | UrlSource(_) => {},
                     }
-                    let raw = dep_read_regular(
-                        d,
-                        map.new(),
-                        arc_rel,
-                        pkg_archive_core.ARCHIVE_LIMIT,
-                    )?
-                    admit_archive(dep_id, loc, raw, root, ws.release, mut pool, mut pool_roots)?
-                }
+                    if loc != source.lock.Store && option.is_none(map.get(ws.by_id, dep_id)) {
+                        let rhex = pkg_archive_core.hex_of(root)
+                        if option.is_none(map.get(declared, rhex)) {
+                            map.insert(mut declared, take rhex, take loc)
+                        }
+                    }
+                    if let Some(choice) = map.get(selected, dep_id) {
+                        if choice.root != root {
+                            return Error("\(dep_id) is pinned exactly by \(m.id)")
+                        }
+                    }
+                    list.push(mut graph, exact_edge(m.id, dep_id, root))
+                    list.push(mut queue, (take dep_id, root))
+                },
             }
-            if loc != source.lock.Store && option.is_none(map.get(ws.by_id, dep_id)) {
-                let rhex = pkg_archive_core.hex_of(root)
-                if option.is_none(map.get(declared, rhex)) {
-                    map.insert(mut declared, take rhex, take loc)
-                }
-            }
-            if let Some(choice) = map.get(selected, dep_id) {
-                if choice.root != root {
-                    return Error("\(dep_id) is pinned exactly by \(m.id)")
-                }
-            }
-            list.push(mut graph, exact_edge(m.id, dep_id, root))
-            list.push(mut queue, (take dep_id, root))
         }
     }
 
@@ -1085,7 +1219,7 @@ fn resolve_pool(
                 clone(dep_id),
                 source.lock.LockRow(
                     id: take dep_id,
-                    kind: Published(Store),
+                    kind: source.lock.Published(source.lock.Store),
                     version: take version,
                     dir: "",
                     root: Some(root),
@@ -1151,9 +1285,9 @@ fn resolve_pool(
         }
         let rhex = pkg_archive_core.hex_of(root)
         if let Some(loc) = map.get(declared, rhex) {
-            out.kind = Published(clone(loc))
+            out.kind = source.lock.Published(clone(loc))
         } else if let Some(binder) = map.get(binders, rhex) {
-            out.kind = Published(Via(clone(binder)))
+            out.kind = source.lock.Published(source.lock.Via(clone(binder)))
         }
         list.push(mut rows, take out)
     }
@@ -1185,20 +1319,25 @@ pub fn ops_install_pool_to_rel_store(
     Ok(())
 }
 
-/// The listed member that Path binding `edge` of the member at `from` names. A lock names every
-/// member by its path below the workspace root.
-pub fn path_member(ws: DepWorkspace, from: String, edge: DepEntry) -> Result[u64, String] {
-    if let Some(dir) = dep_edit_core.dep_resolve_rel_from(from, edge.path) {
+/// The listed member that Path binding `alias` -> `path` of the member at `from` names.
+/// A lock names every member by its path below the workspace root.
+pub fn path_member(
+    ws: DepWorkspace,
+    from: String,
+    alias: String,
+    path: String,
+) -> Result[u64, String] {
+    if let Some(dir) = dep_edit_core.dep_resolve_rel_from(from, path) {
         if let Some(i) = option.copied(map.get(ws.by_dir, dir)) {
             return Ok(i)
         }
     }
-    Error(not_a_member(ws, from, edge))
+    Error(not_a_member(ws, from, alias, path))
 }
 
-pub fn not_a_member(ws: DepWorkspace, from: String, edge: DepEntry) -> String {
+pub fn not_a_member(ws: DepWorkspace, from: String, alias: String, path: String) -> String {
     let mut why = "resolves outside the workspace; put both packages in one workspace"
-    if let Some(dir) = dep_edit_core.dep_resolve_rel_from(from, edge.path) {
+    if let Some(dir) = dep_edit_core.dep_resolve_rel_from(from, path) {
         // A member at the root is a package on its own, with no list of members to extend.
         let below = string.is_empty(ws.root_rel) || string.starts_with(dir, "\(ws.root_rel)/")
         if below && !map.contains(ws.by_dir, ws.root_rel) {
@@ -1207,7 +1346,7 @@ pub fn not_a_member(ws: DepWorkspace, from: String, edge: DepEntry) -> String {
         }
     }
     let manifest = dep_edit_core.dep_join_rel(from, "hirsel.hdata")
-    "\(manifest): dependencies.\(edge.alias): \"\(edge.path)\" \(why)"
+    "\(manifest): dependencies.\(alias): \"\(path)\" \(why)"
 }
 
 pub fn reachable_members(ws: DepWorkspace, tests: bool) -> Result[List[u64], String] {
@@ -1242,16 +1381,18 @@ fn reachable_members_from(
             }
         }
         for edge in deps {
-            if edge.kind != DEP_KIND_PATH {
-                continue
-            }
-            let i = path_member(ws, member.dir_rel, edge)?
-            if ws.members[i].id != "\(edge.package_name)@\(edge.major)" {
-                return Error("wrong member path for \(edge.package_name)@\(edge.major)")
-            }
-            if !map.contains(seen, i) {
-                map.insert(mut seen, i, true)
-                list.push(mut queue, i)
+            match edge.binding {
+                Path(package_name: package_name, major: major, path: path, ..) => {
+                    let i = path_member(ws, member.dir_rel, edge.alias, path)?
+                    if ws.members[i].id != "\(package_name)@\(major)" {
+                        return Error("wrong member path for \(package_name)@\(major)")
+                    }
+                    if !map.contains(seen, i) {
+                        map.insert(mut seen, i, true)
+                        list.push(mut queue, i)
+                    }
+                },
+                Toolchain(..) | Published(..) | Open => {},
             }
         }
     }

@@ -327,8 +327,15 @@ pub type Placement {
     inherits: List[(String, String)],
 }
 
-fn dep_id(dep: DepEntry) -> String {
-    "\(dep.package_name)@\(dep.major)"
+fn dep_id(dep: DepEntry) -> Option[String] {
+    match dep.binding {
+        Toolchain(package_name: package_name, major: major)
+            | Path(package_name: package_name, major: major, ..)
+            | Published(package_name: package_name, major: major, ..) => {
+            Some("\(package_name)@\(major)")
+        },
+        Open => None,
+    }
 }
 
 fn find_alias(deps: List[DepEntry], alias: String) -> Option[DepEntry] {
@@ -364,21 +371,25 @@ fn from_dir(base: String, locator: source.lock.LockSource) -> source.lock.LockSo
 }
 
 fn same_source(dep: DepEntry, base: String, offer: Offer) -> bool {
-    if dep_id(dep) != offer.id {
+    if dep_id(dep) != Some(clone(offer.id)) {
         return false
     }
-    match view offer.provider {
-        FromToolchain => dep.kind == DEP_KIND_TOOLCHAIN,
-        FromMember(
-            dir,
-        ) => dep.kind == DEP_KIND_PATH
-            && dep_edit_core.dep_resolve_rel_from(base, dep.path) == Some(clone(dir)),
-        Pinned(
-            locator,
-        ) => dep.kind == DEP_KIND_PUBLISHED
-            && dep.root == offer.root
-            && dep.reference == offer.reference
-            && from_cwd(base, dep.locator) == locator,
+    match (view dep.binding, view offer.provider) {
+        (Toolchain(..), FromToolchain) => true,
+        (
+            Path(path: path, ..),
+            FromMember(dir),
+        ) => dep_edit_core.dep_resolve_rel_from(base, path) == Some(clone(dir)),
+        (
+            Published(root: root, source: src, ..),
+            Pinned(locator),
+        ) => Some(root) == offer.root
+            && published_reference(src) == offer.reference
+            && from_cwd(base, published_lock_source(src)) == locator,
+        (Toolchain(..), FromMember(_) | Pinned(_))
+            | (Path(..), FromToolchain | Pinned(_))
+            | (Published(..), FromToolchain | FromMember(_))
+            | (Open, FromToolchain | FromMember(_) | Pinned(_)) => false,
     }
 }
 
@@ -398,17 +409,40 @@ fn shown_source(ws: DepWorkspace, provider: Provider) -> String {
 }
 
 fn shown_binding(ws: DepWorkspace, dep: DepEntry, base: String) -> String {
-    let provider = if dep.kind == DEP_KIND_TOOLCHAIN {
-        FromToolchain
-    } else if dep.kind == DEP_KIND_PATH {
-        FromMember(option.unwrap_or(
-            dep_edit_core.dep_resolve_rel_from(base, dep.path),
-            clone(dep.path),
-        ))
-    } else {
-        Pinned(from_cwd(base, dep.locator))
+    match dep.binding {
+        Open => "Open",
+        Toolchain(
+            package_name: package_name,
+            major: major,
+        ) => rooted("\(package_name)@\(major)", None, shown_source(ws, FromToolchain)),
+        Path(
+            package_name: package_name,
+            major: major,
+            path: path,
+            ..,
+        ) => rooted(
+            "\(package_name)@\(major)",
+            None,
+            shown_source(
+                ws,
+                FromMember(option.unwrap_or(
+                    dep_edit_core.dep_resolve_rel_from(base, path),
+                    clone(path),
+                )),
+            ),
+        ),
+        Published(
+            package_name: package_name,
+            major: major,
+            root: root,
+            source: src,
+            ..,
+        ) => rooted(
+            "\(package_name)@\(major)",
+            Some(root),
+            shown_source(ws, Pinned(from_cwd(base, published_lock_source(src)))),
+        ),
     }
-    rooted(dep_id(dep), dep.root, shown_source(ws, provider))
 }
 
 fn source_label(provider: Provider) -> String {
@@ -474,14 +508,31 @@ pub fn commit_pin(
     dep: DepEntry,
     grants: List[String],
 ) -> Option[String] {
-    let (Git(url: url, rev: rev, dir: dir), None) = (view dep.locator, view dep.reference) else {
-        return None
+    let (url, rev, dir, hosted) = match view dep.binding {
+        Published(
+            source: LocalGit(url: url, rev: rev, dir: dir),
+            ..,
+        ) => (clone(url), clone(rev), clone(dir), false),
+        Published(
+            source: RemoteGit(url: url, rev: rev, dir: dir, reference: None),
+            ..,
+        ) => (clone(url), clone(rev), clone(dir), true),
+        Published(
+            source: StoreSource
+                | RegistrySource(_)
+                | ArchiveSource(_)
+                | UrlSource(_)
+                | RemoteGit(reference: Some(_), ..),
+            ..,
+        )
+            | Toolchain(..)
+            | Path(..)
+            | Open => return None,
     }
     let mut spec = "git+\(url)"
     if let Some(path) = view dir {
         string.push(mut spec, "?dir=\(path)")
     }
-    let hosted = string.starts_with(url, "https://")
     if !hosted {
         string.push(mut spec, "#COMMIT")
     }
@@ -525,24 +576,32 @@ pub fn commit_pin(
 }
 
 fn check_moved(
-    dep: DepEntry,
+    alias: String,
+    bound: Inline[u8, 32],
+    src: PublishedSource,
     offer: Offer,
     locator: source.lock.LockSource,
 ) -> Result[(), dep_edit_core.Refusal] {
     let (Git(url: url, rev: rev, dir: dir), Some(name)) = (locator, view offer.reference) else {
         return Ok(())
     }
-    let Git(url: old_url, rev: old_rev, dir: old_dir) = view dep.locator else {
+    let RemoteGit(
+        url: old_url,
+        rev: old_rev,
+        dir: old_dir,
+        reference: Some(old_ref),
+    ) = view src else {
         return Ok(())
     }
-    if old_url != url || old_dir != dir || dep.reference != offer.reference || old_rev == rev {
+    if old_url != url || old_dir != dir || old_ref != name || old_rev == rev {
         return Ok(())
     }
-    let (Some(bound), Some(fetched)) = (dep.root, offer.root) else {
+    let Some(fetched) = offer.root else {
         return Ok(())
     }
+    let old_loc = published_lock_source(src)
     Error(dep_edit_core.invalid(
-        "\(moved_reference(url, name)):\n  bound: \(pin_display(dep.locator, bound))\n  fetched: \(pin_display(locator, fetched))\nto take it, run: hirsel update \(dep.alias)",
+        "\(moved_reference(url, name)):\n  bound: \(pin_display(old_loc, bound))\n  fetched: \(pin_display(locator, fetched))\nto take it, run: hirsel update \(alias)",
     ))
 }
 
@@ -553,18 +612,20 @@ fn rebound(
     locator: source.lock.LockSource,
 ) -> Result[(), dep_edit_core.Refusal] {
     for dep in deps {
-        if dep.kind == DEP_KIND_PUBLISHED {
-            check_moved(dep, offer, locator)?
-        }
-        if dep.kind != DEP_KIND_PUBLISHED
-            || dep.root == offer.root
-            || from_cwd(base, dep.locator) != locator {
-            continue
-        }
-        if let (Some(bound), Some(fetched)) = (dep.root, offer.root) {
-            return Error(dep_edit_core.invalid(
-                "\(offer.given) is already bound to another root\n  bound: \(source.lock.root_display(bound))\n  fetched: \(source.lock.root_display(fetched))\nto take the fetched root, run: hirsel update \(dep.alias)",
-            ))
+        match dep.binding {
+            Published(root: bound, source: src, ..) => {
+                check_moved(dep.alias, bound, src, offer, locator)?
+                let dep_loc = published_lock_source(src)
+                if Some(bound) == offer.root || from_cwd(base, dep_loc) != locator {
+                    continue
+                }
+                if let Some(fetched) = offer.root {
+                    return Error(dep_edit_core.invalid(
+                        "\(offer.given) is already bound to another root\n  bound: \(source.lock.root_display(bound))\n  fetched: \(source.lock.root_display(fetched))\nto take the fetched root, run: hirsel update \(dep.alias)",
+                    ))
+                }
+            },
+            Toolchain(..) | Path(..) | Open => {},
         }
     }
     Ok(())
@@ -622,8 +683,12 @@ fn choose_alias(
 }
 
 fn taken(manifest: String, table: String, dep: DepEntry) -> dep_edit_core.Refusal {
+    let target = match dep_id(dep) {
+        Some(take id) => take id,
+        None => "Open",
+    }
     asks_as(
-        "\(manifest): \(table).\(dep.alias) already binds \(dep_id(dep)); pass --as to choose another alias",
+        "\(manifest): \(table).\(dep.alias) already binds \(target); pass --as to choose another alias",
     )
 }
 
@@ -640,7 +705,7 @@ fn check_other_table(
         (view m.test_deps, "tests.dependencies")
     }
     for dep in deps {
-        if dep_id(dep) == offer.id {
+        if dep_id(dep) == Some(clone(offer.id)) {
             return Error(dep_edit_core.invalid(
                 "\(m.manifest_rel): \(table).\(dep.alias) already binds \(offer.id); a test binding and a production binding need different packages",
             ))
@@ -693,10 +758,11 @@ fn place_shared(
     let root = view ws.root_manifest_rel
     let mut result = "added"
     if let Some(prior) = find_alias(ws.workspace_deps, alias) {
-        if dep_id(prior) != offer.id {
+        if dep_id(prior) != Some(clone(offer.id)) {
             return Error(taken(root, "dependencies", prior))
         }
-        result = if same_source(prior, ws.root_rel, offer) && prior.authority_mask == ceiling.mask {
+        result = if same_source(prior, ws.root_rel, offer)
+            && dep_authority_mask(prior.binding) == ceiling.mask {
             "unchanged"
         } else {
             "updated"
@@ -753,7 +819,7 @@ fn place_local(
     check_other_table(m, choice.tests, alias, offer)?
     let mut result = "added"
     if let Some(prior) = find_alias(deps, alias) {
-        if dep_id(prior) != offer.id {
+        if dep_id(prior) != Some(clone(offer.id)) {
             return Error(taken(m.manifest_rel, table, prior))
         }
         let same = same_source(prior, m.dir_rel, offer)
@@ -765,7 +831,7 @@ fn place_local(
                 "\(m.manifest_rel): \(table).\(alias) inherits the workspace binding; pass --workspace to change it for every member that inherits it, or remove { workspace = true } here first",
             ))
         }
-        if same && prior.authority_mask == ceiling.mask {
+        if same && dep_authority_mask(prior.binding) == ceiling.mask {
             return Ok("unchanged")
         }
         result = "updated"

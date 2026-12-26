@@ -104,11 +104,37 @@ fn format_owners(owners: Map[String, List[(String, Pin)]], id: String) -> String
 
 fn apply_roots(mut deps: List[DepEntry], chosen: Map[String, Pin]) {
     for i in 0u64 .. list.len(deps) {
-        if let Registry(_) = view deps[i].locator {
-            let id = "\(deps[i].package_name)@\(deps[i].major)"
-            if let Some(root) = option.copied(map.get(chosen, id)) {
-                deps[i].root = Some(root)
-            }
+        match clone(deps[i].binding) {
+            Published(
+                package_name: take package_name,
+                major: major,
+                root: _,
+                source: RegistrySource(take origin),
+                authority_mask: authority_mask,
+            ) => {
+                let id = "\(package_name)@\(major)"
+                if let Some(root) = option.copied(map.get(chosen, id)) {
+                    deps[i]
+                        .binding = Published(
+                        package_name: take package_name,
+                        major: major,
+                        root: root,
+                        source: RegistrySource(take origin),
+                        authority_mask: authority_mask,
+                    )
+                }
+            },
+            Published(
+                source: StoreSource
+                    | ArchiveSource(_)
+                    | UrlSource(_)
+                    | LocalGit(..)
+                    | RemoteGit(..),
+                ..,
+            )
+                | Toolchain(..)
+                | Path(..)
+                | Open => {},
         }
     }
 }
@@ -201,34 +227,51 @@ pub fn upgrade_mixed(
             }
         }
         for dep in deps {
-            let Registry(arg) = view dep.locator else {
-                continue
+            match dep.binding {
+                Published(
+                    package_name: package_name,
+                    major: major,
+                    root: pin,
+                    source: RegistrySource(arg),
+                    ..,
+                ) => {
+                    let id = "\(package_name)@\(major)"
+                    if let Some(other) = map.get(routes, id) {
+                        if other != arg {
+                            return Error(
+                                "conflicting registries for \(id): \(other) and \(arg) in \(m.id)",
+                            )
+                        }
+                    }
+                    map.insert(mut routes, clone(id), clone(arg))
+                    let fits = match option.copied(map.get(limits, id)) {
+                        Some(limit) => !pkg_archive_core.core_less(m.minimum, limit),
+                        None => false,
+                    }
+                    if !fits {
+                        map.insert(mut limits, clone(id), m.minimum)
+                    }
+                    if let Some(old) = option.copied(map.get(direct, id)) {
+                        if old != pin {
+                            return Error("incompatible direct pins for \(id)")
+                        }
+                        continue
+                    }
+                    map.insert(mut direct, clone(id), pin)
+                    list.push(mut initial, take id)
+                },
+                Published(
+                    source: StoreSource
+                        | ArchiveSource(_)
+                        | UrlSource(_)
+                        | LocalGit(..)
+                        | RemoteGit(..),
+                    ..,
+                )
+                    | Toolchain(..)
+                    | Path(..)
+                    | Open => {},
             }
-            let id = "\(dep.package_name)@\(dep.major)"
-            if let Some(other) = map.get(routes, id) {
-                if other != arg {
-                    return Error("conflicting registries for \(id): \(other) and \(arg) in \(m.id)")
-                }
-            }
-            map.insert(mut routes, clone(id), clone(arg))
-            let fits = match option.copied(map.get(limits, id)) {
-                Some(limit) => !pkg_archive_core.core_less(m.minimum, limit),
-                None => false,
-            }
-            if !fits {
-                map.insert(mut limits, clone(id), m.minimum)
-            }
-            let Some(pin) = dep.root else {
-                return Error("missing pin for \(id)")
-            }
-            if let Some(old) = option.copied(map.get(direct, id)) {
-                if old != pin {
-                    return Error("incompatible direct pins for \(id)")
-                }
-                continue
-            }
-            map.insert(mut direct, clone(id), pin)
-            list.push(mut initial, take id)
         }
     }
     if list.is_empty(initial) {
@@ -566,20 +609,40 @@ pub fn upgrade_majors(
             if dep.alias != alias {
                 continue
             }
-            let Registry(arg) = view dep.locator else {
-                continue
+            match dep.binding {
+                Published(
+                    package_name: package_name,
+                    major: dep_major,
+                    root: expected_root,
+                    source: RegistrySource(arg),
+                    ..,
+                ) => {
+                    if dep.inherited || major <= dep_major {
+                        return Error(
+                            "expected a direct registry binding and a higher major for \(alias)",
+                        )
+                    }
+                    let Some(history) = map.get(histories, arg) else {
+                        return Error("untrusted registry origin \(arg)")
+                    }
+                    let query = pkg_registry.query("\(package_name)@\(version)", member.minimum)?
+                    let (_, root) = pkg_registry.select_release(history, query, now)?
+                    raw = edit_pin(raw, false, false, dep.alias, expected_root, root, Some(major))?
+                    map.insert(mut changed, clone(alias), true)
+                    break
+                },
+                Published(
+                    source: StoreSource
+                        | ArchiveSource(_)
+                        | UrlSource(_)
+                        | LocalGit(..)
+                        | RemoteGit(..),
+                    ..,
+                )
+                    | Toolchain(..)
+                    | Path(..)
+                    | Open => {},
             }
-            if dep.inherited || major <= dep.major {
-                return Error("expected a direct registry binding and a higher major for \(alias)")
-            }
-            let Some(history) = map.get(histories, arg) else {
-                return Error("untrusted registry origin \(arg)")
-            }
-            let query = pkg_registry.query("\(dep.package_name)@\(version)", member.minimum)?
-            let (_, root) = pkg_registry.select_release(history, query, now)?
-            raw = edit_pin(raw, false, false, dep, root, Some(major))?
-            map.insert(mut changed, clone(alias), true)
-            break
         }
         if !map.contains(changed, alias) {
             return Error("unknown dependency \(alias)")
@@ -592,7 +655,8 @@ fn edit_pin(
     raw: Bytes,
     workspace: bool,
     tests: bool,
-    edge: DepEntry,
+    alias: String,
+    expected_root: Pin,
     root: Pin,
     major: Option[u32],
 ) -> Result[Bytes, String] {
@@ -633,7 +697,7 @@ fn edit_pin(
             return Error("invalid dependency pair")
         }
         if dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, entry, 0))
-            != Some(clone(edge.alias)) {
+            != Some(clone(alias)) {
             continue
         }
         let binding = source.hdata.child(doc, entry, 1)
@@ -641,8 +705,8 @@ fn edit_pin(
             return Error("missing published pin")
         }
         let original = pkg_archive_core.required_text(doc, binding, "root")?
-        if pkg_archive_core.parse_root_str(original) != edge.root {
-            return Error("pin changed for \(edge.alias)")
+        if pkg_archive_core.parse_root_str(original) != Some(expected_root) {
+            return Error("pin changed for \(alias)")
         }
         let span = source.hdata.node(doc, pin).span
         let mut edits: List[
@@ -670,7 +734,7 @@ fn edit_pin(
         }
         return Ok(take result)
     }
-    Error("missing dependency \(edge.alias)")
+    Error("missing dependency \(alias)")
 }
 
 fn edit_selection(raw: Bytes, id: String, root: Pin) -> Result[Bytes, String] {
@@ -705,11 +769,23 @@ pub fn upgrade_edits(
 ) -> Result[List[Edit], String] {
     for i in reachable_members(ws, tests)? {
         for dep in ws.members[i].deps {
-            let Registry(arg) = view dep.locator else {
-                continue
-            }
-            if arg != origin {
-                return Error("mixed upgrade requires all registry histories")
+            match dep.binding {
+                Published(source: RegistrySource(arg), ..) => {
+                    if arg != origin {
+                        return Error("mixed upgrade requires all registry histories")
+                    }
+                },
+                Published(
+                    source: StoreSource
+                        | ArchiveSource(_)
+                        | UrlSource(_)
+                        | LocalGit(..)
+                        | RemoteGit(..),
+                    ..,
+                )
+                    | Toolchain(..)
+                    | Path(..)
+                    | Open => {},
             }
         }
     }
@@ -743,24 +819,50 @@ pub fn mixed_edits(
         }
         for i in 0u64 .. list.len(deps) {
             let edge = view deps[i]
-            let Registry(_) = view edge.locator else {
-                continue
-            }
             if edge.inherited {
                 continue
             }
-            let id = "\(edge.package_name)@\(edge.major)"
-            let Some(pin) = option.copied(map.get(plan.roots, id)) else {
-                return Error("missing upgrade for \(id)")
+            match edge.binding {
+                Published(
+                    package_name: package_name,
+                    major: major,
+                    root: expected_root,
+                    source: RegistrySource(_),
+                    ..,
+                ) => {
+                    let id = "\(package_name)@\(major)"
+                    let Some(pin) = option.copied(map.get(plan.roots, id)) else {
+                        return Error("missing upgrade for \(id)")
+                    }
+                    if expected_root == pin {
+                        continue
+                    }
+                    let Some(take raw) = map.remove(mut staged, m.manifest_rel) else {
+                        return Error("missing staged manifest")
+                    }
+                    let edited = edit_pin(
+                        raw,
+                        false,
+                        i >= list.len(m.deps),
+                        edge.alias,
+                        expected_root,
+                        pin,
+                        None,
+                    )?
+                    map.insert(mut staged, clone(m.manifest_rel), take edited)
+                },
+                Published(
+                    source: StoreSource
+                        | ArchiveSource(_)
+                        | UrlSource(_)
+                        | LocalGit(..)
+                        | RemoteGit(..),
+                    ..,
+                )
+                    | Toolchain(..)
+                    | Path(..)
+                    | Open => {},
             }
-            if edge.root == Some(pin) {
-                continue
-            }
-            let Some(take raw) = map.remove(mut staged, m.manifest_rel) else {
-                return Error("missing staged manifest")
-            }
-            let edited = edit_pin(raw, false, i >= list.len(m.deps), edge, pin, None)?
-            map.insert(mut staged, clone(m.manifest_rel), take edited)
         }
     }
     let Some(take raw) = map.remove(mut staged, ws.root_manifest_rel) else {
@@ -768,14 +870,40 @@ pub fn mixed_edits(
     }
     let mut manifest = take raw
     for edge in ws.workspace_deps {
-        let Registry(_) = view edge.locator else {
-            continue
-        }
-        let id = "\(edge.package_name)@\(edge.major)"
-        if let Some(pin) = option.copied(map.get(plan.roots, id)) {
-            if edge.root != Some(pin) {
-                manifest = edit_pin(manifest, true, false, edge, pin, None)?
-            }
+        match edge.binding {
+            Published(
+                package_name: package_name,
+                major: major,
+                root: expected_root,
+                source: RegistrySource(_),
+                ..,
+            ) => {
+                let id = "\(package_name)@\(major)"
+                if let Some(pin) = option.copied(map.get(plan.roots, id)) {
+                    if expected_root != pin {
+                        manifest = edit_pin(
+                            manifest,
+                            true,
+                            false,
+                            edge.alias,
+                            expected_root,
+                            pin,
+                            None,
+                        )?
+                    }
+                }
+            },
+            Published(
+                source: StoreSource
+                    | ArchiveSource(_)
+                    | UrlSource(_)
+                    | LocalGit(..)
+                    | RemoteGit(..),
+                ..,
+            )
+                | Toolchain(..)
+                | Path(..)
+                | Open => {},
         }
     }
     let fixed = selections(ws)?

@@ -605,16 +605,22 @@ fn checked_audit(
     let mut need_store = false
     for m in ws.members {
         for dep in m.deps {
-            if dep.kind == AUDIT_DEP_PUBLISHED {
-                need_store = true
-                break
+            match dep.binding {
+                pkg_resolve.Published(..) => {
+                    need_store = true
+                    break
+                },
+                pkg_resolve.Toolchain(..) | pkg_resolve.Path(..) | pkg_resolve.Open => {},
             }
         }
         if include_tests && !need_store {
             for dep in m.test_deps {
-                if dep.kind == AUDIT_DEP_PUBLISHED {
-                    need_store = true
-                    break
+                match dep.binding {
+                    pkg_resolve.Published(..) => {
+                        need_store = true
+                        break
+                    },
+                    pkg_resolve.Toolchain(..) | pkg_resolve.Path(..) | pkg_resolve.Open => {},
                 }
             }
         }
@@ -645,31 +651,43 @@ fn checked_audit(
             }
         }
         for dep in deps {
-            let pid = "\(dep.package_name)@\(dep.major)"
-            if dep.kind == AUDIT_DEP_TOOLCHAIN && pid != "std@1" {
-                let rd = match audited_toolchain_root(
-                    packages,
-                    mut reference,
-                    libraries_opt,
-                    given,
-                    pid,
-                    mut content_pool,
-                ) {
-                    Ok(r) => r,
-                    Error(why) => return Error(refused(why, json)),
-                }
-                list.push(mut pub_queue, (clone(m.dir_rel), take pid, rd, Store, "toolchain"))
-            } else if dep.kind == AUDIT_DEP_PUBLISHED {
-                if let Some(rd) = dep.root {
+            match dep.binding {
+                pkg_resolve.Toolchain(package_name: package_name, major: major) => {
+                    let pid = "\(package_name)@\(major)"
+                    if pid != "std@1" {
+                        let rd = match audited_toolchain_root(
+                            packages,
+                            mut reference,
+                            libraries_opt,
+                            given,
+                            pid,
+                            mut content_pool,
+                        ) {
+                            Ok(r) => r,
+                            Error(why) => return Error(refused(why, json)),
+                        }
+                        list.push(
+                            mut pub_queue,
+                            (clone(m.dir_rel), take pid, rd, source.lock.Store, "toolchain"),
+                        )
+                    }
+                },
+                pkg_resolve.Published(
+                    package_name: package_name,
+                    major: major,
+                    root: rd,
+                    source: src,
+                    ..,
+                ) => {
+                    let pid = "\(package_name)@\(major)"
+                    let loc = pkg_resolve.published_lock_source(src)
                     let sdisp = match map.get(lock_source_by_id, pid) {
                         Some(s) => clone(s),
-                        None => source.lock.source_display(dep.locator),
+                        None => source.lock.source_display(loc),
                     }
-                    list.push(
-                        mut pub_queue,
-                        (clone(m.dir_rel), take pid, rd, clone(dep.locator), take sdisp),
-                    )
-                }
+                    list.push(mut pub_queue, (clone(m.dir_rel), take pid, rd, take loc, take sdisp))
+                },
+                pkg_resolve.Path(..) | pkg_resolve.Open => {},
             }
         }
     }
@@ -1170,22 +1188,38 @@ fn run_arch_audit(
             }
         }
         for dep in all_deps {
-            if dep.kind == AUDIT_DEP_TOOLCHAIN && dep.package_name == "std" && dep.major == 1 {
-                continue
-            }
-            let dep_target = if dep.kind == AUDIT_DEP_PATH {
-                match resolve_rel_from(m.dir_rel, dep.path) {
-                    Some(ddir) => match option.copied(map.get(ws.by_dir, ddir)) {
-                        Some(didx) => lock_dir_str(ws.root_rel, ws.members[didx].dir_rel),
-                        None => "\(dep.package_name)@\(dep.major)",
-                    },
-                    None => "\(dep.package_name)@\(dep.major)",
-                }
-            } else {
-                "\(dep.package_name)@\(dep.major)"
+            let (dep_target, authority_mask) = match dep.binding {
+                pkg_resolve.Open => continue,
+                pkg_resolve.Toolchain(package_name: package_name, major: major) => {
+                    if package_name == "std" && major == 1 {
+                        continue
+                    }
+                    ("\(package_name)@\(major)", 0u32)
+                },
+                pkg_resolve.Path(
+                    package_name: package_name,
+                    major: major,
+                    path: path,
+                    authority_mask: authority_mask,
+                ) => {
+                    let target = match resolve_rel_from(m.dir_rel, path) {
+                        Some(ddir) => match option.copied(map.get(ws.by_dir, ddir)) {
+                            Some(didx) => lock_dir_str(ws.root_rel, ws.members[didx].dir_rel),
+                            None => "\(package_name)@\(major)",
+                        },
+                        None => "\(package_name)@\(major)",
+                    }
+                    (take target, authority_mask)
+                },
+                pkg_resolve.Published(
+                    package_name: package_name,
+                    major: major,
+                    authority_mask: authority_mask,
+                    ..,
+                ) => ("\(package_name)@\(major)", authority_mask),
             }
             push_unique_str_audit(mut deps, clone(dep_target))
-            let grants = check.audit_grant_names(dep.authority_mask)
+            let grants = check.audit_grant_names(authority_mask)
             if !list.is_empty(grants) {
                 list.push(mut dep_edge_grants, (take dep_target, take grants))
             }
@@ -1661,19 +1695,23 @@ pub fn serve(
             continue
         }
         for dep in m.deps {
-            if dep.kind == AUDIT_DEP_TOOLCHAIN {
-                continue
-            }
-            let child_id = if dep.kind == AUDIT_DEP_PATH {
-                let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
-                    continue
-                }
-                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                    continue
-                }
-                clone(ws.members[didx].id)
-            } else {
-                "\(dep.package_name)@\(dep.major)"
+            let (child_id, authority_mask) = match dep.binding {
+                pkg_resolve.Toolchain(..) | pkg_resolve.Open => continue,
+                pkg_resolve.Path(path: path, authority_mask: authority_mask, ..) => {
+                    let Some(ddir) = resolve_rel_from(m.dir_rel, path) else {
+                        continue
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        continue
+                    }
+                    (clone(ws.members[didx].id), authority_mask)
+                },
+                pkg_resolve.Published(
+                    package_name: package_name,
+                    major: major,
+                    authority_mask: authority_mask,
+                    ..,
+                ) => ("\(package_name)@\(major)", authority_mask),
             }
             let mut rows_for = match map.remove(mut bindings, child_id) {
                 Some(take r) => take r,
@@ -1683,26 +1721,30 @@ pub fn serve(
                 mut rows_for,
                 AuditBindingRow(
                     row: "\(m.manifest_rel): dependencies.\(dep.alias)",
-                    authority: Some(check.audit_grant_names(dep.authority_mask)),
+                    authority: Some(check.audit_grant_names(authority_mask)),
                 ),
             )
             map.insert(mut bindings, take child_id, take rows_for)
         }
         if include_tests && option.is_some(map.get(root_set, m.id)) {
             for dep in m.test_deps {
-                if dep.kind == AUDIT_DEP_TOOLCHAIN {
-                    continue
-                }
-                let child_id = if dep.kind == AUDIT_DEP_PATH {
-                    let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
-                        continue
-                    }
-                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                        continue
-                    }
-                    clone(ws.members[didx].id)
-                } else {
-                    "\(dep.package_name)@\(dep.major)"
+                let (child_id, authority_mask) = match dep.binding {
+                    pkg_resolve.Toolchain(..) | pkg_resolve.Open => continue,
+                    pkg_resolve.Path(path: path, authority_mask: authority_mask, ..) => {
+                        let Some(ddir) = resolve_rel_from(m.dir_rel, path) else {
+                            continue
+                        }
+                        let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                            continue
+                        }
+                        (clone(ws.members[didx].id), authority_mask)
+                    },
+                    pkg_resolve.Published(
+                        package_name: package_name,
+                        major: major,
+                        authority_mask: authority_mask,
+                        ..,
+                    ) => ("\(package_name)@\(major)", authority_mask),
                 }
                 let mut rows_for = match map.remove(mut bindings, child_id) {
                     Some(take r) => take r,
@@ -1712,7 +1754,7 @@ pub fn serve(
                     mut rows_for,
                     AuditBindingRow(
                         row: "\(m.manifest_rel): tests.dependencies.\(dep.alias)",
-                        authority: Some(check.audit_grant_names(dep.authority_mask)),
+                        authority: Some(check.audit_grant_names(authority_mask)),
                     ),
                 )
                 map.insert(mut bindings, take child_id, take rows_for)
