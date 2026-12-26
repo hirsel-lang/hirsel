@@ -25,38 +25,38 @@ const guest_helpers: Inline[
 ]
 
 @private_kernel
-fn park_guest(vm: u64, reason: u64, first: u64, second: u64) noalloc {
+fn park_guest(vm: u64, event: ParkEvent) noalloc {
     let inst = vm - bytes[Contained]
-    let i = rt.borrow_mut(Contained, inst)
-    i.reason = reason
-    i.first = first
-    i.second = second
-    rt.switch_stack(inst + rt.offset_of(Contained, guest_sp), i.driver_sp)
+    let call_ptr = rt.load64(inst + rt.offset_of(Contained, active_call))
+    let call = rt.borrow_mut(ActiveCall, call_ptr)
+    call.park = event
+    rt.switch_stack(call_ptr + rt.offset_of(ActiveCall, guest_sp), call.driver_sp)
 }
 
 @private_kernel
 fn enter_guest() noalloc {
     let task = rt.borrow(DirectContext, rt.tls_get()).contained_task
     let inst = rt.load64(task + rt.offset_of(ContainedTask, active))
-    let entry = rt.borrow(GuestEntry, inst + rt.offset_of(Contained, entry))
-    entry.run(guest_context(inst), rt.load64(inst + rt.offset_of(Contained, words)))
-    park_guest(guest_context(inst), 0, 0, 0)
+    let call_ptr = rt.load64(inst + rt.offset_of(Contained, active_call))
+    let entry = rt.borrow(GuestEntry, call_ptr + rt.offset_of(ActiveCall, entry))
+    entry.run(guest_context(inst), rt.load64(call_ptr + rt.offset_of(ActiveCall, words)))
+    park_guest(guest_context(inst), ParkReturned)
     stop(102)
 }
 
 @private_kernel
 fn guest_checkpoint(vm: u64) noalloc {
-    park_guest(vm, 1, 0, 0)
+    park_guest(vm, ParkCheckpoint)
 }
 
 @private_kernel
 fn guest_import(vm: u64, index: u64, words: u64) noalloc {
-    park_guest(vm, 2, index, words)
+    park_guest(vm, ParkImport(index: index, words: words))
 }
 
 @private_kernel
 fn guest_trap(vm: u64, tag: u64) noalloc {
-    park_guest(vm, 3, tag, 0)
+    park_guest(vm, ParkTrap(tag: tag))
     stop(102)
 }
 
@@ -274,12 +274,12 @@ fn guest_elem_drop(vm: u64, segment: u64) noalloc {
 // FFI-13. A = 1 + min(16R + P, C - U), where P is the unspent part of the last
 // step. An unbounded entry keeps its balance.
 @private_kernel
-fn arm_fuel(ctx: u64, inst: u64) noalloc {
-    let i = rt.borrow_mut(Contained, inst)
-    if i.bounded != 0 {
+fn arm_fuel(ctx: u64, call_ptr: u64) noalloc {
+    let call = rt.borrow_mut(ActiveCall, call_ptr)
+    if call.bounded != 0 {
         let left = hirsel_core_step_remaining(ctx)
-        let room = 0xfffffffffffffffd - i.used
-        let credit = 16 * i.paid - i.used
+        let room = 0xfffffffffffffffd - call.used
+        let credit = 16 * call.paid - call.used
         let units = if left > 0xfffffffffffffff
             || 16 * left + credit < credit
             || 16 * left + credit > room {
@@ -287,61 +287,66 @@ fn arm_fuel(ctx: u64, inst: u64) noalloc {
         } else {
             16 * left + credit
         }
-        i.armed = 1 + units
+        call.armed = 1 + units
     }
 }
 
 @private_kernel
-fn begin_entry(ctx: u64, inst: u64) noalloc {
-    let i = rt.borrow_mut(Contained, inst)
-    i.bounded = if rt.borrow(DirectContext, ctx).step_account != 0 {
+fn begin_entry(ctx: u64, call_ptr: u64) noalloc {
+    let call = rt.borrow_mut(ActiveCall, call_ptr)
+    call.bounded = if rt.borrow(DirectContext, ctx).step_account != 0 {
         1
     } else {
         0
     }
-    i.used = 0
-    i.paid = 0
-    i.armed = 0xffffffffffffffff
-    arm_fuel(ctx, inst)
+    call.used = 0
+    call.paid = 0
+    call.armed = 0xffffffffffffffff
+    arm_fuel(ctx, call_ptr)
 }
 
 // The remaining steps go and one more is refused at the outer call.
 @private_kernel
-fn exhaust_entry(ctx: u64, inst: u64) -> u8 noalloc {
-    let i = rt.borrow(Contained, inst)
-    if i.bounded == 0 {
-        contained_fail(ctx, i.site, rt.global(text_fuel), 27)
+fn exhaust_entry(ctx: u64, call_ptr: u64) -> RunOutcome noalloc {
+    let call = rt.borrow(ActiveCall, call_ptr)
+    let failed = if call.bounded == 0 {
+        contained_fail(ctx, call.site, rt.global(text_fuel), 27)
     } else {
-        let paid = pay_row(ctx, hirsel_core_step_remaining(ctx), i.site)
+        let paid = pay_row(ctx, hirsel_core_step_remaining(ctx), call.site)
         if paid == 0u8 {
-            exhausted(ctx, i.site)
+            exhausted(ctx, call.site)
         } else {
             paid
         }
     }
-}
-
-@private_kernel
-fn poll_entry(ctx: u64, inst: u64) -> u8 noalloc {
-    let i = rt.borrow(Contained, inst)
-    if i.shield != 0 {
-        0u8
+    if failed != 0u8 {
+        OutcomeFailed
     } else {
-        hirsel_core_poll_cancel(ctx, i.site)
+        OutcomeOk
     }
 }
 
 @private_kernel
-fn settle_fuel(ctx: u64, inst: u64, left: u64, surcharge: u64) -> u8 noalloc {
-    let i = rt.borrow_mut(Contained, inst)
-    i.used = i.used + (i.armed - left)
-    i.armed = left
-    let total = if i.used + surcharge < surcharge {
+fn poll_entry(ctx: u64, call_ptr: u64) -> RunOutcome noalloc {
+    let call = rt.borrow(ActiveCall, call_ptr)
+    if call.shield != 0 || hirsel_core_poll_cancel(ctx, call.site) == 0u8 {
+        OutcomeOk
+    } else {
+        OutcomeFailed
+    }
+}
+
+@private_kernel
+fn settle_fuel(ctx: u64, call_ptr: u64, left: u64, surcharge: u64) -> RunOutcome noalloc {
+    let call = rt.borrow_mut(ActiveCall, call_ptr)
+    call.used = call.used + (call.armed - left)
+    call.armed = left
+    let total = if call.used + surcharge < surcharge {
         0xffffffffffffffff
     } else {
-        i.used + surcharge
+        call.used + surcharge
     }
-    let mut due = (total >> 4) - i.paid
+    let mut due = (total >> 4) - call.paid
     if (total & 15) != 0 {
         due = due + 1
     }
@@ -349,81 +354,97 @@ fn settle_fuel(ctx: u64, inst: u64, left: u64, surcharge: u64) -> u8 noalloc {
     if surcharge != 0 && due > room {
         due = room
     }
-    i.paid = i.paid + due
-    if hirsel_core_work_steps(ctx, 0, 0, due, i.site) != 0u8 {
-        1u8
+    call.paid = call.paid + due
+    if hirsel_core_work_steps(ctx, 0, 0, due, call.site) != 0u8 {
+        OutcomeFailed
     } else {
-        poll_entry(ctx, inst)
+        poll_entry(ctx, call_ptr)
     }
 }
 
 // Only a trap of the engine itself pays the surcharge of one granule.
 @private_kernel
-fn stop_entry(ctx: u64, inst: u64, left: u64, tag: u64) -> u8 noalloc {
-    let i = rt.borrow_mut(Contained, inst)
-    if left == 0 && i.bounded != 0 {
-        exhaust_entry(ctx, inst)
-    } else if settle_fuel(ctx, inst, left, 16384) != 0u8 {
-        1u8
+fn stop_entry(ctx: u64, call_ptr: u64, left: u64, tag: u64) -> RunOutcome noalloc {
+    let call = rt.borrow(ActiveCall, call_ptr)
+    if left == 0 && call.bounded != 0 {
+        exhaust_entry(ctx, call_ptr)
+    } else if !outcome_ok(settle_fuel(ctx, call_ptr, left, 16384)) {
+        OutcomeFailed
     } else {
-        i.first = tag
-        2u8
+        OutcomeStopped(packed: tag)
     }
 }
 
-// Zero for a return, 1 for a recorded cause and 2 for a guest stop, whose
-// packed word is left in `first`.
 @private_kernel
-fn run_guest(ctx: u64, inst: u64, entry: u64, words: u64) -> u8 noalloc {
+fn run_guest(ctx: u64, inst: u64, call_ptr: u64, entry: u64, words: u64) -> RunOutcome noalloc {
     let task = rt.borrow(DirectContext, ctx).contained_task
-    let i = rt.borrow_mut(Contained, inst)
+    let call = rt.borrow_mut(ActiveCall, call_ptr)
     let vm = guest_context(inst)
     let top = guest_stack(ctx, task) + guest_stack_size()
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_guest
-    i.guest_sp = top - switch_size()
-    i.entry = entry
-    i.words = words
+    call.guest_sp = top - switch_size()
+    call.entry = entry
+    call.words = words
     rt.store64(
         vm + rt.offset_of(GuestContext, stack),
         rt.load64(foreign_pool(ctx) + rt.offset_of(ForeignPool, wasm_stack)),
     )
-    begin_entry(ctx, inst)
+    begin_entry(ctx, call_ptr)
     rt.store64(task + rt.offset_of(ContainedTask, active), inst)
-    let mut status = 0u8
+    let mut outcome = OutcomeOk
     let mut running = true
     while running {
-        i.slice = if i.armed < 16384 {
-            i.armed
+        call.slice = if call.armed < 16384 {
+            call.armed
         } else {
             16384
         }
-        rt.store64(vm + rt.offset_of(GuestContext, fuel), 0 - i.slice)
-        rt.switch_stack(inst + rt.offset_of(Contained, driver_sp), i.guest_sp)
-        let consumed = i.slice + rt.load64(vm + rt.offset_of(GuestContext, fuel))
-        let left = if consumed >= i.armed {
+        rt.store64(vm + rt.offset_of(GuestContext, fuel), 0 - call.slice)
+        rt.switch_stack(call_ptr + rt.offset_of(ActiveCall, driver_sp), call.guest_sp)
+        let consumed = call.slice + rt.load64(vm + rt.offset_of(GuestContext, fuel))
+        let left = if consumed >= call.armed {
             0
         } else {
-            i.armed - consumed
+            call.armed - consumed
         }
-        running = i.reason == 1 || i.reason == 2
-        if i.reason == 3 {
-            status = stop_entry(ctx, inst, left, i.first)
-        } else if left == 0 && (i.bounded != 0 || running) {
-            status = exhaust_entry(ctx, inst)
-        } else {
-            status = settle_fuel(ctx, inst, left, 0)
-            if status == 0u8 && i.reason == 2 {
-                status = call_import(ctx, inst, i.first, i.second, false)
-            }
+        let mut keep_running = false
+        outcome = match call.park {
+            ParkReturned => if left == 0 && call.bounded != 0 {
+                exhaust_entry(ctx, call_ptr)
+            } else {
+                settle_fuel(ctx, call_ptr, left, 0)
+            },
+            ParkCheckpoint => {
+                keep_running = true
+                if left == 0 {
+                    exhaust_entry(ctx, call_ptr)
+                } else {
+                    settle_fuel(ctx, call_ptr, left, 0)
+                }
+            },
+            ParkImport(index: index, words: import_words) => {
+                keep_running = true
+                if left == 0 {
+                    exhaust_entry(ctx, call_ptr)
+                } else {
+                    let settled = settle_fuel(ctx, call_ptr, left, 0)
+                    if outcome_ok(settled) {
+                        call_import(ctx, inst, call_ptr, index, import_words, false)
+                    } else {
+                        settled
+                    }
+                }
+            },
+            ParkTrap(tag: tag) => stop_entry(ctx, call_ptr, left, tag),
         }
-        running = running && status == 0u8
+        running = keep_running && outcome_ok(outcome)
         if running {
-            arm_fuel(ctx, inst)
+            arm_fuel(ctx, call_ptr)
         }
     }
     rt.store64(task + rt.offset_of(ContainedTask, active), 0)
-    status
+    outcome
 }
 
 @private_kernel
@@ -448,8 +469,36 @@ type ImportWrapper {
 }
 
 @private_kernel
-fn call_allocator(ctx: u64, inst: u64, address: u64, words: u64, input: bool) -> u8 noalloc {
-    let i = rt.borrow_mut(Contained, inst)
+fn access_failed(access: CallbackAccess) -> bool noalloc {
+    match access {
+        AccessIdle => false,
+        AccessLive(token: _) => false,
+        AccessBounds => false,
+        AccessFailed => true,
+    }
+}
+
+@private_kernel
+fn access_bounds(access: CallbackAccess) -> bool noalloc {
+    match access {
+        AccessIdle => false,
+        AccessLive(token: _) => false,
+        AccessBounds => true,
+        AccessFailed => false,
+    }
+}
+
+@private_kernel
+fn call_allocator(
+    ctx: u64,
+    inst: u64,
+    call_ptr: u64,
+    address: u64,
+    words: u64,
+    input: bool,
+) -> RunOutcome noalloc {
+    let i = rt.borrow(Contained, inst)
+    let call = rt.borrow(ActiveCall, call_ptr)
     let module = rt.borrow(GuestModule, i.module)
     let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
     let wrapper = rt.borrow(ImportWrapper, address)
@@ -469,30 +518,34 @@ fn call_allocator(ctx: u64, inst: u64, address: u64, words: u64, input: bool) ->
     )
     rt.store64(args + 32, 0)
     rt.store64(args + 40, 0)
-    let mut result = 0u8
+    let mut result = OutcomeOk
     let mut running = true
     while running {
         running = false
         rt.store64(out, 0)
         let prior = last_link(ctx)
-        task.token = contained_counter(rt.offset_of(KernelState, contained_tokens))
-        task.access = 1
-        let status = wrapper.invoke(ctx, i.allocator, task.token, args, out, i.site)
+        let token = contained_counter(rt.offset_of(KernelState, contained_tokens))
+        task.access = AccessLive(token: token)
+        let status = wrapper.invoke(ctx, i.allocator, token, args, out, call.site)
         let access = task.access
-        task.access = 0
+        task.access = AccessIdle
         let packed = rt.load64(out)
         let low = packed & 0xffffffff
-        if last_link(ctx) != prior || access == 3 || poll_entry(ctx, inst) != 0u8 {
-            result = 1u8
-        } else if access == 2 {
-            i.first = 1
-            result = 2u8
+        if last_link(ctx) != prior
+            || access_failed(access)
+            || !outcome_ok(poll_entry(ctx, call_ptr)) {
+            result = OutcomeFailed
+        } else if access_bounds(access) {
+            result = OutcomeStopped(packed: 1)
         } else if status != 0u8 {
-            result = contained_fail(ctx, i.site, rt.global(text_failed), 34)
+            let failed = contained_fail(ctx, call.site, rt.global(text_failed), 34)
+            result = OutcomeFailed
         } else if (packed >> 32) == 0 {
-            result = allocator_reserve(ctx, inst, low, n, input)
-            if result == 0u8 {
+            if allocator_reserve(ctx, inst, call.site, low, n, input) != 0u8 {
+                result = OutcomeFailed
+            } else {
                 rt.store64(words, low)
+                result = OutcomeOk
             }
         } else if (packed >> 32) == 1 && module.allocator_grow != 0 && rt.load64(args + 32) == 0 {
             let previous = guest_memory_grow(guest_context(inst), low)
@@ -500,15 +553,24 @@ fn call_allocator(ctx: u64, inst: u64, address: u64, words: u64, input: bool) ->
             rt.store64(args + 40, previous)
             running = true
         } else {
-            result = contained_fail(ctx, i.site, rt.global(text_failed), 34)
+            let failed = contained_fail(ctx, call.site, rt.global(text_failed), 34)
+            result = OutcomeFailed
         }
     }
     result
 }
 
 @private_kernel
-fn call_import(ctx: u64, inst: u64, index: u64, words: u64, input: bool) -> u8 noalloc {
-    let i = rt.borrow_mut(Contained, inst)
+fn call_import(
+    ctx: u64,
+    inst: u64,
+    call_ptr: u64,
+    index: u64,
+    words: u64,
+    input: bool,
+) -> RunOutcome noalloc {
+    let i = rt.borrow(Contained, inst)
+    let call = rt.borrow(ActiveCall, call_ptr)
     let module = rt.borrow(GuestModule, i.module)
     let rows = module.imports
     let count = module.import_count
@@ -518,19 +580,21 @@ fn call_import(ctx: u64, inst: u64, index: u64, words: u64, input: bool) -> u8 n
     } else {
         i.callbacks + 8 * masked_index(index, count)
     }
-    if hirsel_core_work_steps(ctx, 0, 0, 1, i.site) != 0u8 {
-        1u8
+    if hirsel_core_work_steps(ctx, 0, 0, 1, call.site) != 0u8 {
+        OutcomeFailed
     } else if index >= count {
-        contained_fail(ctx, i.site, rt.global(text_import), 27)
+        let failed = contained_fail(ctx, call.site, rt.global(text_import), 27)
+        OutcomeFailed
     } else if rows == 0
         || rt.load64(address) == 0
         || (rt.load64(row + 40) != 0 && (rt.load64(row + 32) == 0 || words == 0))
         || (rt.load8(row + 48) != 0 && words == 0)
         || rt.load8(row + 49) > 1
         || (rt.load64(row + 48) >> 16) != 0 {
-        contained_fail(ctx, i.site, rt.global(text_row), 28)
+        let failed = contained_fail(ctx, call.site, rt.global(text_row), 28)
+        OutcomeFailed
     } else if index == module.allocator_slot {
-        call_allocator(ctx, inst, address, words, input)
+        call_allocator(ctx, inst, call_ptr, address, words, input)
     } else {
         let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
         let lanes = rt.load64(row + 32)
@@ -551,33 +615,35 @@ fn call_import(ctx: u64, inst: u64, index: u64, words: u64, input: bool) -> u8 n
             },
         )
         let prior = last_link(ctx)
-        task.token = contained_counter(rt.offset_of(KernelState, contained_tokens))
-        task.access = 1
+        let token = contained_counter(rt.offset_of(KernelState, contained_tokens))
+        task.access = AccessLive(token: token)
         let wrapper = rt.borrow(ImportWrapper, address)
-        let status = wrapper.invoke(ctx, i.state, task.token, words, out, i.site)
+        let status = wrapper.invoke(ctx, call.state, token, words, out, call.site)
         let access = task.access
-        task.access = 0
+        task.access = AccessIdle
         let packed = rt.load64(out)
-        if last_link(ctx) != prior || access == 3 || poll_entry(ctx, inst) != 0u8 {
-            1u8
-        } else if access == 2 {
-            i.first = 1
-            2u8
+        if last_link(ctx) != prior
+            || access_failed(access)
+            || !outcome_ok(poll_entry(ctx, call_ptr)) {
+            OutcomeFailed
+        } else if access_bounds(access) {
+            OutcomeStopped(packed: 1)
         } else if status == 0u8 {
             let result = rt.load8(row + 48)
             if result != 0 {
                 rt.store64(words, canonical_lane(result, packed))
             }
-            0u8
+            OutcomeOk
         } else if status == 2u8 && requesting {
             if (packed & 0xffffffff) == 9 || packed == 10 {
-                i.first = packed
-                2u8
+                OutcomeStopped(packed: packed)
             } else {
-                contained_fail(ctx, i.site, rt.global(text_request), 32)
+                let failed = contained_fail(ctx, call.site, rt.global(text_request), 32)
+                OutcomeFailed
             }
         } else {
-            contained_fail(ctx, i.site, rt.global(text_failed), 34)
+            let failed = contained_fail(ctx, call.site, rt.global(text_failed), 34)
+            OutcomeFailed
         }
     }
 }
@@ -600,27 +666,28 @@ fn guest_access(ctx: u64, token: u64, at: u64, n: u64, valid: bool, site: u64) -
     let mut p = 0
     if owner != 0 {
         let task = rt.borrow_mut(ContainedTask, owner)
-        if task.access < 2 {
-            if !valid
-                || task.access == 0
-                || task.active == 0
-                || ctx != current
-                || token != task.token {
+        match task.access {
+            AccessIdle => {
                 let failed = contained_fail(current, site, rt.global(text_memory), 30)
-                if task.access != 0 {
-                    task.access = 3
-                }
-            } else {
-                let vm = guest_context(task.active)
-                let size = rt.borrow(GuestContext, vm).size
-                if at > size || n > size - at {
-                    task.access = 2
-                } else if hirsel_core_work_steps(ctx, n, 14, 0, site) != 0u8 {
-                    task.access = 3
+            },
+            AccessLive(token: live_token) => {
+                if !valid || task.active == 0 || ctx != current || token != live_token {
+                    let failed = contained_fail(current, site, rt.global(text_memory), 30)
+                    task.access = AccessFailed
                 } else {
-                    p = vm
+                    let vm = guest_context(task.active)
+                    let size = rt.borrow(GuestContext, vm).size
+                    if at > size || n > size - at {
+                        task.access = AccessBounds
+                    } else if hirsel_core_work_steps(ctx, n, 14, 0, site) != 0u8 {
+                        task.access = AccessFailed
+                    } else {
+                        p = vm
+                    }
                 }
-            }
+            },
+            AccessBounds => (),
+            AccessFailed => (),
         }
     } else if current != 0 && (current & 1) == 0 {
         let failed = contained_fail(current, site, rt.global(text_memory), 30)
@@ -660,10 +727,8 @@ pub fn hirsel_core_guest_read(
         }
         if r.ptr == 0 && length != 0 {
             hirsel_core_raise_capacity(ctx, site, r.requested, r.available)
-            rt.store64(
-                rt.borrow(DirectContext, ctx).contained_task + rt.offset_of(ContainedTask, access),
-                3,
-            )
+            let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
+            task.access = AccessFailed
         } else {
             rt.copy(r.ptr, rt.load64(vm) + rt.u64(at), length)
             let b = rt.borrow_mut(GuestBytes, out)

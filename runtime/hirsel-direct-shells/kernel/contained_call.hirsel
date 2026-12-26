@@ -32,13 +32,6 @@ type GuestModule {
     allocator_grow: u64
 }
 
-type Loans {
-    total: u64,
-    steps: u64,
-    last: u64,
-    any: u64
-}
-
 type GuestAllocator {
     state: u64,
     input_start: u64,
@@ -92,7 +85,14 @@ fn balance_range(rows: u64, index: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn allocator_reserve(ctx: u64, inst: u64, offset: u64, n: u64, input: bool) -> u8 noalloc {
+fn allocator_reserve(
+    ctx: u64,
+    inst: u64,
+    site: u64,
+    offset: u64,
+    n: u64,
+    input: bool,
+) -> u8 noalloc {
     let i = rt.borrow(Contained, inst)
     let module = rt.borrow(GuestModule, i.module)
     let a = rt.borrow_mut(GuestAllocator, i.allocator)
@@ -108,18 +108,18 @@ fn allocator_reserve(ctx: u64, inst: u64, offset: u64, n: u64, input: bool) -> u
         || (offset & (module.allocator_alignment - 1)) != 0
         || end > rt.load64(guest_context(inst) + 8)
         || end > module.allocator_end {
-        contained_fail(ctx, i.site, rt.global(text_area), 33)
+        contained_fail(ctx, site, rt.global(text_area), 33)
     } else if n == 0 {
         0u8
-    } else if hirsel_core_work_steps(ctx, 0, 0, steps, i.site) != 0u8 {
+    } else if hirsel_core_work_steps(ctx, 0, 0, steps, site) != 0u8 {
         1u8
     } else {
-        reserve_range(ctx, inst, offset, end, input)
+        reserve_range(ctx, inst, site, offset, end, input)
     }
 }
 
 @private_kernel
-fn reserve_range(ctx: u64, inst: u64, offset: u64, end: u64, input: bool) -> u8 noalloc {
+fn reserve_range(ctx: u64, inst: u64, site: u64, offset: u64, end: u64, input: bool) -> u8 noalloc {
     let i = rt.borrow(Contained, inst)
     let a = rt.borrow_mut(GuestAllocator, i.allocator)
     let mut overlaps = offset < a.input_end && a.input_start < end
@@ -144,7 +144,7 @@ fn reserve_range(ctx: u64, inst: u64, offset: u64, end: u64, input: bool) -> u8 
         node = rt.load32(row + side)
     }
     if overlaps {
-        contained_fail(ctx, i.site, rt.global(text_area), 33)
+        contained_fail(ctx, site, rt.global(text_area), 33)
     } else if input {
         a.input_start = offset
         a.input_end = end
@@ -152,7 +152,7 @@ fn reserve_range(ctx: u64, inst: u64, offset: u64, end: u64, input: bool) -> u8 
     } else {
         let charge = hold_charge(ctx, inst, 16)
         if charge.ptr == 0 {
-            hirsel_core_raise_capacity(ctx, i.site, charge.requested, charge.available)
+            hirsel_core_raise_capacity(ctx, site, charge.requested, charge.available)
             1u8
         } else {
             insert_range(ctx, i.allocator, offset, end - offset, path, depth)
@@ -242,7 +242,10 @@ fn enter_contained(ctx: u64, module: u64, release: bool, site: u64) -> u8 noallo
     } else if m.artifact == 0
         || m.length < bytes[GuestImage]
         || !valid_guest_image(m.artifact)
-        || (m.allocator_place != 0 && m.allocator_slot >= m.import_count) {
+        || (
+            m.allocator_place != 0
+                && (m.allocator_slot == 0xffffffffffffffff || m.allocator_slot >= m.import_count)
+        ) {
         contained_fail(ctx, site, rt.global(text_image), 28)
     } else {
         0u8
@@ -280,13 +283,13 @@ fn start_guest(vm: u64, words: u64) noalloc {
 }
 
 @private_kernel
-fn instantiate_guest(ctx: u64, inst: u64) -> u8 noalloc {
+fn instantiate_guest(ctx: u64, inst: u64, call_ptr: u64) -> RunOutcome noalloc {
     let words = rt.stack_alloc(8, 8)
     let module = rt.borrow(GuestModule, rt.load64(inst + rt.offset_of(Contained, module)))
-    let status = run_guest(ctx, inst, rt.ptr(start_guest), words)
+    let status = run_guest(ctx, inst, call_ptr, rt.ptr(start_guest), words)
     let initialize = guest_export(module.artifact, module.initialize, module.initialize_length)
-    if status == 0u8 && initialize != 0 {
-        run_guest(ctx, inst, initialize, words)
+    if outcome_ok(status) && initialize != 0 {
+        run_guest(ctx, inst, call_ptr, initialize, words)
     } else {
         status
     }
@@ -306,12 +309,11 @@ fn loan_width(element: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn measure_loans(types: u64, args: u64, count: u64, out: u64) -> bool noalloc {
-    let mut l = rt.borrow_mut(Loans, out)
-    l.total = 0
-    l.steps = 0
-    l.last = 0
-    l.any = 0
+fn measure_loans(types: u64, args: u64, count: u64, call_ptr: u64) -> bool noalloc {
+    let mut total = 0
+    let mut steps = 0
+    let mut last = 0
+    let mut any = false
     let mut fits = true
     let mut k = 0
     while k < count && fits {
@@ -319,16 +321,24 @@ fn measure_loans(types: u64, args: u64, count: u64, out: u64) -> bool noalloc {
         if ty == 10 || ty == 11 {
             let width = loan_width(rt.load8(types + 2 * k + 1))
             let n = rt.load64(args + 16 * k + 8)
-            fits = (n == 0 || rt.load64(args + 16 * k) != 0) && n <= (0xfffffff8 - l.total) >> width
+            fits = (n == 0 || rt.load64(args + 16 * k) != 0) && n <= (0xfffffff8 - total) >> width
             if fits {
                 let size = n << width
-                l.any = 1
-                l.last = l.total
-                l.total = l.total + aligned(size, 8)
-                l.steps = l.steps + (((size + 16383) >> 14) << (ty - 10))
+                any = true
+                last = total
+                total = total + aligned(size, 8)
+                steps = steps + (((size + 16383) >> 14) << (ty - 10))
             }
         }
         k = k + 1
+    }
+    if fits {
+        let active = rt.borrow_mut(ActiveCall, call_ptr)
+        active.loans = if any {
+            LoansMeasured(total: rt.u32(total), last_offset: rt.u32(last), steps: steps)
+        } else {
+            LoansNone
+        }
     }
     fits
 }
@@ -523,68 +533,85 @@ fn result_bits(kind: u64, bits: u64) -> u64 noalloc {
     }
 }
 
-// Status 0 returned, 1 recorded a cause and 2 stopped the guest. 3 leaves
-// the instance usable: the loan area was refused before the function ran.
 @private_kernel
 fn run_contained(
     ctx: u64,
     inst: u64,
+    call_ptr: u64,
     call: u64,
     args: u64,
     words: u64,
     entry: u64,
-    loans: u64,
-) -> u8 noalloc {
+) -> RunOutcome noalloc {
     let d = rt.borrow(GuestCall, call)
     let i = rt.borrow(Contained, inst)
-    let l = rt.borrow(Loans, loans)
+    let active = rt.borrow_mut(ActiveCall, call_ptr)
     let module = rt.borrow(GuestModule, i.module)
     let vm = guest_context(inst)
-    let mut status = 0u8
+    let mut status = OutcomeOk
     let mut area = 0
-    if l.any != 0 {
-        rt.store64(words, l.total)
-        if module.allocator_place != 0 && module.allocator_slot != 0xffffffffffffffff {
-            let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
-            task.active = inst
-            status = call_import(ctx, inst, module.allocator_slot, words, true)
-            task.active = 0
-            area = rt.load64(words) & 0xffffffff
-        } else {
-            let allocator = guest_export(i.image, module.area, module.area_length)
-            if allocator == 0 {
-                let failed = contained_fail(ctx, i.site, rt.global(text_image), 28)
-                status = 3u8
-            } else {
-                status = run_guest(ctx, inst, allocator, words)
+    match active.loans {
+        LoansNone => (),
+        LoansMeasured(total: total_u32, last_offset: last_u32, steps: _) => {
+            let total = rt.u64(total_u32)
+            let last = rt.u64(last_u32)
+            rt.store64(words, total)
+            if module.allocator_place != 0 && module.allocator_slot != 0xffffffffffffffff {
+                let task = rt.borrow_mut(
+                    ContainedTask,
+                    rt.borrow(DirectContext, ctx).contained_task,
+                )
+                task.active = inst
+                status = call_import(ctx, inst, call_ptr, module.allocator_slot, words, true)
+                task.active = 0
                 area = rt.load64(words) & 0xffffffff
-            }
-        }
-        if status == 0u8 {
-            if area == 0
-                || (area & 7) != 0
-                || area + l.total > rt.load64(vm + 8)
-                || area + l.last > 0xffffffff {
-                status = contained_fail(ctx, i.site, rt.global(text_area), 33)
-                if i.state == 0 && module.allocator_slot == 0xffffffffffffffff {
-                    status = 3u8
-                }
             } else {
-                copy_loans_in(d.types, args, d.count, rt.load64(vm) + area)
+                let allocator = guest_export(i.image, module.area, module.area_length)
+                if allocator == 0 {
+                    let failed = contained_fail(ctx, active.site, rt.global(text_image), 28)
+                    status = OutcomeRefused
+                } else {
+                    status = run_guest(ctx, inst, call_ptr, allocator, words)
+                    area = rt.load64(words) & 0xffffffff
+                }
             }
-        }
+            if outcome_ok(status) {
+                if area == 0
+                    || (area & 7) != 0
+                    || area + total > rt.load64(vm + 8)
+                    || area + last > 0xffffffff {
+                    let failed = contained_fail(ctx, active.site, rt.global(text_area), 33)
+                    status = if active.state == 0 && module.allocator_slot == 0xffffffffffffffff {
+                        OutcomeRefused
+                    } else {
+                        OutcomeFailed
+                    }
+                } else {
+                    let host_area = rt.load64(vm) + area
+                    copy_loans_in(d.types, args, d.count, host_area)
+                    active.loans = LoansPlaced(host_area: host_area)
+                }
+            }
+        },
+        LoansPlaced(host_area: _) => (),
     }
-    if status == 0u8 {
+    if outcome_ok(status) {
         pack_arguments(d.types, args, d.count, area, words)
-        status = run_guest(ctx, inst, entry, words)
-        rt.store64(loans + rt.offset_of(Loans, last), rt.load64(vm) + area)
+        status = run_guest(ctx, inst, call_ptr, entry, words)
     }
     status
 }
 
 @private_kernel
-fn stage_guest_bytes(ctx: u64, inst: u64, flags: u64, bits: u64, staged: u64) -> u8 noalloc {
-    let i = rt.borrow_mut(Contained, inst)
+fn stage_guest_bytes(
+    ctx: u64,
+    inst: u64,
+    call_ptr: u64,
+    flags: u64,
+    bits: u64,
+    staged: u64,
+) -> RunOutcome noalloc {
+    let active = rt.borrow(ActiveCall, call_ptr)
     let g = rt.borrow(GuestContext, guest_context(inst))
     let low = bits & 0xffffffff
     let high = bits >> 32
@@ -600,10 +627,9 @@ fn stage_guest_bytes(ctx: u64, inst: u64, flags: u64, bits: u64, staged: u64) ->
         low
     }
     if n > (flags >> 32) || at > g.size || n > g.size - at {
-        i.first = 1
-        2u8
-    } else if hirsel_core_work_steps(ctx, 0, 0, (n + 16383) >> 14, i.site) != 0u8 {
-        1u8
+        OutcomeStopped(packed: 1)
+    } else if hirsel_core_work_steps(ctx, 0, 0, (n + 16383) >> 14, active.site) != 0u8 {
+        OutcomeFailed
     } else {
         let charge = aligned(n, 8)
         let r = if n == 0 {
@@ -612,17 +638,17 @@ fn stage_guest_bytes(ctx: u64, inst: u64, flags: u64, bits: u64, staged: u64) ->
             hirsel_core_alloc(ctx, 0, n, 8, charge, false, 0u8)
         }
         if n != 0 && r.ptr == 0 {
-            hirsel_core_raise_capacity(ctx, i.site, r.requested, r.available)
-            1u8
+            hirsel_core_raise_capacity(ctx, active.site, r.requested, r.available)
+            OutcomeFailed
         } else {
             if n != 0 {
                 rt.copy(r.ptr, g.memory + at, n)
             }
-            if poll_entry(ctx, inst) != 0u8 {
+            if !outcome_ok(poll_entry(ctx, call_ptr)) {
                 if r.ptr != 0 {
                     hirsel_core_free(r.ptr, charge)
                 }
-                1u8
+                OutcomeFailed
             } else {
                 let header = block(ctx, 0, 32, 8, 0)
                 rt.store64(header, r.ptr)
@@ -630,7 +656,7 @@ fn stage_guest_bytes(ctx: u64, inst: u64, flags: u64, bits: u64, staged: u64) ->
                 rt.store64(header + 16, n)
                 rt.store64(header + 24, charge)
                 rt.store64(staged, header)
-                0u8
+                OutcomeOk
             }
         }
     }
@@ -640,17 +666,20 @@ fn stage_guest_bytes(ctx: u64, inst: u64, flags: u64, bits: u64, staged: u64) ->
 fn finish_contained(
     ctx: u64,
     inst: u64,
+    call_ptr: u64,
     call: u64,
     args: u64,
     out: u64,
-    loans: u64,
     bits: u64,
 ) -> u8 noalloc {
     let d = rt.borrow(GuestCall, call)
     let i = rt.borrow(Contained, inst)
-    let site = i.site
-    if poll_entry(ctx, inst) != 0u8 {
-        3u8
+    let active = rt.borrow(ActiveCall, call_ptr)
+    let root = rt.borrow(DirectContext, ctx).root
+    let site = active.site
+    if !outcome_ok(poll_entry(ctx, call_ptr)) {
+        rollback_handles(root, call, args)
+        stop_contained(ctx, inst, out, OutcomeFailed)
     } else {
         let kind = d.flags & 255
         let result_word = if kind == 6 || kind == 7 {
@@ -661,13 +690,12 @@ fn finish_contained(
         let value = deliver_contained(ctx, call, args, i.id, result_word)
         let held = d.new_kind != 0 && value == 0xffffffffffffffff
         if !held {
-            if rt.load64(loans + rt.offset_of(Loans, any)) != 0 {
-                copy_loans_back(
-                    d.types,
-                    args,
-                    d.count,
-                    rt.load64(loans + rt.offset_of(Loans, last)),
-                )
+            match active.loans {
+                LoansNone => (),
+                LoansMeasured(total: _, last_offset: _, steps: _) => (),
+                LoansPlaced(
+                    host_area: host_area,
+                ) => copy_loans_back(d.types, args, d.count, host_area),
             }
             rt.store64(out, value)
         }
@@ -678,6 +706,8 @@ fn finish_contained(
         }
         if i.mode == 1 {
             end_instance(ctx, inst, false)
+        } else {
+            rt.store64(inst + rt.offset_of(Contained, active_call), 0)
         }
         if held {
             ffi_error(ctx, site, 5)
@@ -697,10 +727,11 @@ fn begin_contained(
     out: u64,
     site: u64,
     entry: u64,
-    loans: u64,
 ) -> u8 noalloc {
     let d = rt.borrow(GuestCall, call)
     let root = rt.borrow(DirectContext, ctx).root
+    let call_ptr = rt.stack_alloc(bytes[ActiveCall], 8)
+    rt.zero(call_ptr, bytes[ActiveCall])
     let id = if current == 0 {
         contained_counter(rt.offset_of(KernelState, contained_ids))
     } else {
@@ -709,87 +740,105 @@ fn begin_contained(
     let reason = prepare_handles(root, call, args, id)
     if reason != 0 {
         ffi_error(ctx, site, reason)
-    } else if !measure_loans(d.types, args, d.count, loans) {
+    } else if !measure_loans(d.types, args, d.count, call_ptr) {
         rollback_handles(root, call, args)
         contained_fail(ctx, site, rt.global(text_loans), 36)
-    } else if hirsel_core_work_steps(ctx, 0, 0, rt.load64(loans + rt.offset_of(Loans, steps)), site)
-        != 0u8 {
-        rollback_handles(root, call, args)
-        1u8
     } else {
-        let inst = if current == 0 {
-            new_instance(ctx, d.module, id, site)
-        } else {
-            current
+        let active = rt.borrow_mut(ActiveCall, call_ptr)
+        let loan_steps = match active.loans {
+            LoansNone => 0,
+            LoansMeasured(total: _, last_offset: _, steps: steps) => steps,
+            LoansPlaced(host_area: _) => 0,
         }
-        if inst == 0 {
+        if hirsel_core_work_steps(ctx, 0, 0, loan_steps, site) != 0u8 {
             rollback_handles(root, call, args)
             1u8
         } else {
-            let i = rt.borrow_mut(Contained, inst)
-            i.site = site
-            i.state = state
-            if i.callbacks != 0 && state != 0 {
-                let tail = args + 16 * d.count
-                i.state = rt.load64(tail)
+            let inst = if current == 0 {
+                new_instance(ctx, d.module, id, site)
+            } else {
+                current
+            }
+            if inst == 0 {
+                rollback_handles(root, call, args)
+                1u8
+            } else {
+                let i = rt.borrow_mut(Contained, inst)
+                i.active_call = call_ptr
+                active.site = site
+                active.state = state
+                if i.callbacks != 0 && state != 0 {
+                    let tail = args + 16 * d.count
+                    active.state = rt.load64(tail)
+                    if current == 0 {
+                        rt.copy(
+                            i.callbacks,
+                            tail + 8,
+                            8 * rt.borrow(GuestModule, d.module).import_count,
+                        )
+                    }
+                }
+                active.shield = (d.flags >> 8) & 255
+                let mut status = OutcomeOk
                 if current == 0 {
-                    rt.copy(
-                        i.callbacks,
-                        tail + 8,
-                        8 * rt.borrow(GuestModule, d.module).import_count,
-                    )
+                    status = instantiate_guest(ctx, inst, call_ptr)
                 }
-            }
-            i.shield = (d.flags >> 8) & 255
-            let mut status = 0u8
-            if current == 0 {
-                status = instantiate_guest(ctx, inst)
-            }
-            if status == 0u8 {
-                let size = 16 * d.count + 8
-                let words = block(ctx, 0, size, 8, 0)
-                rt.zero(words, size)
-                status = run_contained(ctx, inst, call, args, words, entry, loans)
-                i.state = 0
-                let kind = d.flags & 255
-                if status == 0u8 && (kind == 6 || kind == 7) {
-                    status = stage_guest_bytes(ctx, inst, d.flags, rt.load64(words), words)
-                }
-                let bits = rt.load64(words)
-                discard(words)
-                if status == 0u8 {
-                    status = finish_contained(ctx, inst, call, args, out, loans, bits)
-                    if status == 3u8 {
-                        rollback_handles(root, call, args)
-                        stop_contained(ctx, inst, out, 1u8)
-                    } else {
-                        status
+                if outcome_ok(status) {
+                    let size = 16 * d.count + 8
+                    let words = block(ctx, 0, size, 8, 0)
+                    rt.zero(words, size)
+                    status = run_contained(ctx, inst, call_ptr, call, args, words, entry)
+                    active.state = 0
+                    let kind = d.flags & 255
+                    if outcome_ok(status) && (kind == 6 || kind == 7) {
+                        status = stage_guest_bytes(
+                            ctx,
+                            inst,
+                            call_ptr,
+                            d.flags,
+                            rt.load64(words),
+                            words,
+                        )
                     }
-                } else if status == 3u8 {
-                    rollback_handles(root, call, args)
-                    if i.mode == 1 {
-                        end_instance(ctx, inst, false)
+                    let bits = rt.load64(words)
+                    discard(words)
+                    match status {
+                        OutcomeOk => finish_contained(ctx, inst, call_ptr, call, args, out, bits),
+                        OutcomeRefused => {
+                            rollback_handles(root, call, args)
+                            if i.mode == 1 {
+                                end_instance(ctx, inst, false)
+                            } else {
+                                i.active_call = 0
+                            }
+                            1u8
+                        },
+                        OutcomeFailed => stop_contained(ctx, inst, out, OutcomeFailed),
+                        OutcomeStopped(
+                            packed: packed,
+                        ) => stop_contained(ctx, inst, out, OutcomeStopped(packed: packed)),
                     }
-                    1u8
                 } else {
+                    rollback_handles(root, call, args)
                     stop_contained(ctx, inst, out, status)
                 }
-            } else {
-                rollback_handles(root, call, args)
-                stop_contained(ctx, inst, out, status)
             }
         }
     }
 }
 
 @private_kernel
-fn stop_contained(ctx: u64, inst: u64, out: u64, status: u8) -> u8 noalloc {
-    let packed = rt.load64(inst + rt.offset_of(Contained, first))
+fn stop_contained(ctx: u64, inst: u64, out: u64, outcome: RunOutcome) -> u8 noalloc {
     end_instance(ctx, inst, true)
-    if status == 2u8 {
-        rt.store64(out, packed)
+    match outcome {
+        OutcomeStopped(packed: packed) => {
+            rt.store64(out, packed)
+            2u8
+        },
+        OutcomeOk => 0u8,
+        OutcomeFailed => 1u8,
+        OutcomeRefused => 1u8,
     }
-    status
 }
 
 @private_kernel
@@ -806,7 +855,6 @@ fn call_contained(
     let d = rt.borrow(GuestCall, call)
     let m = rt.borrow(GuestModule, d.module)
     let mode = m.mode & 255
-    let loans = rt.stack_alloc(bytes[Loans], 8)
     let status = enter_contained(ctx, d.module, ((d.flags >> 8) & 255) != 0, site)
     if status != 0u8 {
         status
@@ -827,7 +875,7 @@ fn call_contained(
             && (inst == 0 || rt.load64(inst + rt.offset_of(Contained, module)) != d.module) {
             ffi_error(ctx, site, 7)
         } else {
-            begin_contained(ctx, call, state, inst, args, out, site, entry, loans)
+            begin_contained(ctx, call, state, inst, args, out, site, entry)
         }
     }
 }
@@ -881,10 +929,15 @@ pub fn hirsel_core_contained_call_v4(
                 if key == 0 {
                     contained_fail(ctx, site, rt.global(text_mode), 32)
                 } else {
+                    let frame = if m.operations == 1 {
+                        args
+                    } else {
+                        state
+                    }
                     call_contained(
                         ctx,
                         call,
-                        args,
+                        frame,
                         rt.load64(key),
                         rt.load64(key + 8),
                         args,
@@ -966,18 +1019,28 @@ fn create_guest(ctx: u64, module: u64, callbacks: u64, out: u64, site: u64) -> u
         if inst == 0 {
             1u8
         } else {
+            let call_ptr = rt.stack_alloc(bytes[ActiveCall], 8)
+            rt.zero(call_ptr, bytes[ActiveCall])
+            let active = rt.borrow_mut(ActiveCall, call_ptr)
+            active.site = site
             let i = rt.borrow_mut(Contained, inst)
-            i.site = site
+            i.active_call = call_ptr
             if i.callbacks != 0 && callbacks != 0 {
                 rt.copy(i.callbacks, callbacks, 8 * rt.borrow(GuestModule, module).import_count)
             }
-            let status = instantiate_guest(ctx, inst)
-            if status == 0u8 {
-                rt.store64(out, id)
-                rt.store64(out + 8, 1)
-                0u8
-            } else {
-                stop_contained(ctx, inst, out, status)
+            let status = instantiate_guest(ctx, inst, call_ptr)
+            match status {
+                OutcomeOk => {
+                    i.active_call = 0
+                    rt.store64(out, id)
+                    rt.store64(out + 8, 1)
+                    0u8
+                },
+                OutcomeFailed => stop_contained(ctx, inst, out, OutcomeFailed),
+                OutcomeStopped(
+                    packed: packed,
+                ) => stop_contained(ctx, inst, out, OutcomeStopped(packed: packed)),
+                OutcomeRefused => stop_contained(ctx, inst, out, OutcomeRefused),
             }
         }
     }

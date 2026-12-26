@@ -555,6 +555,21 @@ static void loan_cases(Word ctx) {
     assert(hirsel_core_contained_call_v4(ctx, &mix, 0, key, args[0], &out, 9) == 1 && said(ctx, "contained loans exceed linear memory", 9));
     args[6][1] = 3;
     assert(!hirsel_core_contained_call_v4(ctx, &mix, 0, key, args[0], &out, 9));
+    // Owned generated-frame call (flags & 65536) with operations == 0 stays
+    // usable after loan-area refusal instead of conflating args with state.
+    Call mix_framed = mix;
+    mix_framed.zero[0] = 1; // byte 58 bit 0 => flags & 65536
+    Word framed_args[8 * 2 + 1 + 5 + 1] = {0};
+    memcpy(framed_args, args, sizeof(args));
+    framed_args[8 * 2 + 1 + 5] = (Word)key;
+    framed_args[6 * 2 + 1] = 70000;
+    assert(hirsel_core_contained_call_v4(ctx, &mix_framed, 0, NULL, framed_args, &out, 9) == 1 && said(ctx, "contained loan area out of bounds", 9));
+    assert(!run(ctx, &act_owned, key, &out, COUNT, 0, 0) && out == 61);
+    framed_args[6 * 2 + 1] = 3;
+    floats[0] = 0x7f800001;
+    floats[1] = 0;
+    assert(!hirsel_core_contained_call_v4(ctx, &mix_framed, 0, NULL, framed_args, &out, 9) && out == 0x7ff8000000000000UL);
+    assert(floats[0] == 0x7fc00000 && floats[1] == 0x3f800000);
     // With a callback state the same refusal discards the instance.
     args[6][1] = 70000;
     assert(hirsel_core_contained_call_v4(ctx, &mix, 1, key, args[0], &out, 9) == 1 && said(ctx, "contained loan area out of bounds", 9));
