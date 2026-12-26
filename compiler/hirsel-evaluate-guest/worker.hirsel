@@ -1,7 +1,6 @@
 pub type StandardSource {
     path: String,
     module: String,
-    extends_core: bool,
     text: Bytes,
 }
 
@@ -75,6 +74,13 @@ pub fn read(take data: Bytes, limit: u64) -> Result[Submission, ReadIssue] {
         archive: at,
         archive_limit: limit - at,
     ))
+}
+
+fn first_source(s: Submission) -> String {
+    if list.is_empty(s.sources) {
+        return ""
+    }
+    clone(s.sources[0u64].path)
 }
 
 pub opaque type Job {
@@ -153,11 +159,7 @@ pub fn capture(
         module: clone(s.module),
         export: clone(s.export),
         spelling: clone(s.spelling),
-        fallback: if list.is_empty(s.sources) {
-            ""
-        } else {
-            clone(s.sources[0u64].path)
-        },
+        fallback: first_source(s),
         submission: std.sha256.finish(h),
         argument: clone(list.slice(s.data, lo, hi)),
         steps: s.steps,
@@ -178,10 +180,7 @@ pub type GuestCall {
     staged: Option[Bytes],
 }
 
-pub type GuestIssue =
-    Rejection(compiler.Diagnostic)
-    | Prepare(hcompiler.closed.PrepareIssue)
-    | Image(evaluator.hook_ops.Refusal)
+pub type GuestIssue = Rejection(compiler.Diagnostic) | Image(evaluator.hook_ops.Refusal)
 
 fn location(
     job: Job,
@@ -201,18 +200,11 @@ fn primary(job: Job, site: source.lex.Span) -> compiler.Span {
     take at
 }
 
-type Suggestion {
-    rank: (u64, u64, u64, u64),
-    at: compiler.Span,
-    text: String,
-}
-
-fn by_rank(a: Suggestion, b: Suggestion) -> Order {
-    let cmp = order.compare(a.rank, b.rank)
-    if cmp == Equal {
-        order.compare(a.text, b.text)
-    } else {
-        cmp
+// A refusal no submitted source holds stands at the beginning of the first one.
+fn located(job: Job, site: source.lex.Span) -> compiler.Span {
+    match location(job, site, CheckedToken) {
+        Some(take at) => take at,
+        None => evaluator.submission.unlocated_site(clone(job.fallback)),
     }
 }
 
@@ -234,16 +226,16 @@ fn delta(a: u64, b: u64) -> u64 {
     }
 }
 
-fn similar(written: String, name: String) -> Option[(u64, u64, u64, u64)] {
+fn distance(written: String, name: String) -> Option[(u64, u64)] {
     let mut a = string.new()
     let mut b = string.new()
     string.push_lower(mut a, written)
     string.push_lower(mut b, name)
     if a == b {
-        return Some((0, 0, 0, 0))
+        return Some((0, 0))
     }
     if string.ends_with(b, "_\(a)") {
-        return Some((1, 0, 0, 0))
+        return Some((1, 0))
     }
     let n = string.scalar_count(a)
     let limit = if n < 3 {
@@ -254,143 +246,56 @@ fn similar(written: String, name: String) -> Option[(u64, u64, u64, u64)] {
     if delta(n, string.scalar_count(b)) > limit {
         return None
     }
-    let distance = evaluator.docs_library.spelling_distance(scalars(a), scalars(b))
-    if distance > limit {
+    let d = evaluator.docs_library.spelling_distance(scalars(a), scalars(b))
+    if d > limit {
         None
     } else {
-        Some((2, distance, 0, 0))
+        Some((2, d))
     }
 }
 
-// References outside the executable closure contribute only public names.
-// The substring test skips parsing files which cannot contain this name.
-fn public_value(data: Bytes, name: String) -> Option[bool] {
-    let Some(s) = string.view_utf8(data) else {
-        return None
-    }
-    if !string.contains(s, name) {
-        return Some(false)
-    }
-    let Ok(m) = source.syntax.read(clone(data), list.len(data)) else {
-        return None
-    }
-    for f in m.functions {
-        if f.visibility == source.syntax.PUBLIC && hcompiler.check.spelled(m, f.name, name) {
-            return Some(true)
-        }
-    }
-    for k in m.constants {
-        if k.visibility == source.syntax.PUBLIC && hcompiler.check.spelled(m, k.name, name) {
-            return Some(true)
-        }
-    }
-    Some(false)
-}
-
-fn repairs(
-    job: Job,
-    take names: hcompiler.closed.ExportNames,
-    at: compiler.Span,
-    member: compiler.Span,
-    standard: List[StandardSource],
-) -> Option[List[compiler.Fix]] {
-    let mut choices: List[Suggestion] = list.new()
-    for name in names.members {
-        if let Some(rank) = similar(job.export, name) {
-            list.push(mut choices, Suggestion(rank: rank, at: clone(member), text: clone(name)))
-        }
-    }
-    let hcompiler.closed.ExportNames(
-        modules: take paths_in,
-        standard: bound,
-        shadows: take shadows,
-        ..,
-    ) = take names
-    let mut paths = take paths_in
-    if bound {
-        for file in standard {
-            let Some(found) = public_value(file.text, job.export) else {
-                return None
-            }
-            if found {
-                let path = if file.extends_core && option.is_none(map.get(shadows, file.module)) {
-                    clone(file.module)
-                } else {
-                    "std.\(file.module)"
-                }
-                list.push(mut paths, take path)
-            }
-        }
-    }
-    let mut dotted = clone(string.as_bytes(job.module))
-    for i in 0u64 .. list.len(dotted) {
-        if dotted[i] == b'/' {
-            dotted[i] = b'.'
-        }
-    }
-    let Some(written) = string.view_utf8(dotted) else {
-        return None
-    }
-    let chars = scalars(written)
-    let mut seen: Map[String, bool] = map.new()
-    for path in paths {
-        if path == written || option.is_some(map.get(seen, path)) {
+/// `; did you mean ...?` with the name closest to the written one, or nothing.
+fn suggestion(written: String, names: List[String]) -> String {
+    let mut best: Option[((u64, u64), String)] = None
+    for name in names {
+        let Some(rank) = distance(written, name) else {
             continue
         }
-        map.insert(mut seen, clone(path), true)
-        let mut segments = 1u64
-        for b in string.as_bytes(path) {
-            if b == b'.' {
-                segments += 1
-            }
+        let closer = match view best {
+            None => true,
+            Some((other, _)) => order.compare(rank, other) == Less,
         }
-        let count = string.scalar_count(path)
-        let distance = evaluator.docs_library.spelling_distance(chars, scalars(path))
-        let mut site = clone(at)
-        let mut text = clone(path)
-        if string.ends_with(path, ".\(written)") {
-            site.end_line = site.line
-            site.end_column = site.column
-            text = clone(string.slice(path, 0, string.byte_len(path) - list.len(dotted)))
+        if closer {
+            best = Some((rank, clone(name)))
         }
-        list.push(
-            mut choices,
-            Suggestion(
-                rank: (3, distance, segments, delta(list.len(chars), count)),
-                at: take site,
-                text: take text,
-            ),
-        )
     }
-    list.sort_stable(mut choices, by_rank)
-    let mut fixes: List[compiler.Fix] = list.new()
-    for choice in choices {
-        if list.len(fixes) == 3 {
-            break
-        }
-        list.push(
-            mut fixes,
-            compiler.Fix(
-                applicability: Maybe,
-                edits: [compiler.Edit(at: clone(choice.at), text: clone(choice.text))],
-            ),
-        )
+    match take best {
+        Some((_, name)) => "; did you mean `\(name)`?",
+        None => "",
     }
-    Some(take fixes)
 }
 
-fn checked_diagnostic(
-    job: Job,
-    e: hcompiler.check.Refusal,
-    take names: Option[hcompiler.closed.ExportNames],
-    standard: List[StandardSource],
-) -> Option[compiler.Diagnostic] {
-    let Some(take f) = hcompiler.check.finding(e) else {
-        return None
-    }
-    let Some(take at) = location(job, f.at, CheckedToken) else {
-        return None
-    }
+fn row(rule: String, take at: compiler.Span, take message: String) -> compiler.Diagnostic {
+    compiler.Diagnostic(
+        rule: clone(rule),
+        at: take at,
+        related: [],
+        fixes: [],
+        message: take message,
+        declared: None,
+        required: None,
+    )
+}
+
+/// The export the request pins has no declaration, so the row stands at the beginning of the
+/// first submitted source.
+fn absent(take file: String, spelling: String, take message: String) -> compiler.Diagnostic {
+    let mut out = row("PACK-14", evaluator.submission.unlocated_site(take file), take message)
+    out.required = Some(clone(spelling))
+    take out
+}
+
+fn checked_diagnostic(job: Job, f: hcompiler.check.Finding) -> compiler.Diagnostic {
     let mut related: List[compiler.Related] = list.new()
     // A declaration in `core` or `std` has no submitted path.
     if let Some(span) = hcompiler.check.related_site(f, hcompiler.check.DefinitionSite) {
@@ -408,146 +313,81 @@ fn checked_diagnostic(
             list.push(mut related, compiler.Related(at: take site, role: clone(label)))
         }
     }
-    let mut fixes: List[compiler.Fix] = list.new()
-    if let Some(take scope) = take names {
-        let Some(q) = hcompiler.check.related_site(f, hcompiler.check.QualifierSite) else {
-            return None
-        }
-        let Some(take prefix) = location(job, q, CheckedToken) else {
-            return None
-        }
-        let Some(take member) = location(job, e.span, CheckedToken) else {
-            return None
-        }
-        let Some(take edits) = repairs(job, take scope, prefix, member, standard) else {
-            return None
-        }
-        fixes = take edits
+    let mut out = row(f.rule, located(job, f.at), clone(f.message))
+    out.declared = clone(f.declared)
+    out.required = clone(f.required)
+    out.related = take related
+    take out
+}
+
+fn misfit(module: String, export: String, why: hcompiler.closed.Misfit) -> String {
+    let name = "export \(module).\(export)"
+    match why {
+        Private => "\(name) must be `pub`",
+        NotFunction => "\(name) must be a function, not a type or a constant",
+        Generic => "\(name) must not be generic: the pinned signature has no type parameters",
+        TestFunction => "\(name) must not be a `@test` function",
+        Signature => "\(name) does not have the pinned signature",
     }
-    Some(compiler.Diagnostic(
-        rule: clone(f.rule),
-        at: take at,
-        message: clone(f.message),
-        declared: clone(f.declared),
-        required: clone(f.required),
-        related: take related,
-        fixes: take fixes,
-    ))
 }
 
-fn unbuilt(take at: compiler.Span, take message: String) -> GuestIssue {
-    Rejection(compiler.Diagnostic(
-        rule: "PROG-6",
-        at: take at,
-        related: [],
-        fixes: [],
-        message: take message,
-        declared: None,
-        required: None,
-    ))
-}
-
-/// A limit can pass inside `std`, which has no submitted path. The row then
-/// stands at the beginning of the first submitted source.
-fn limited(job: Job, site: source.lex.Span, take message: String) -> GuestIssue {
-    let at = match location(job, site, CheckedToken) {
-        Some(take at) => take at,
-        None => evaluator.submission.unlocated_site(clone(job.fallback)),
-    }
-    unbuilt(take at, take message)
-}
-
-fn unparsed(job: Job, fault: source.syntax.Fault) -> Option[compiler.Diagnostic] {
-    let (site, take message) = match fault {
-        source.syntax.Lexical(r) => (r.span, source.lex.refusal_text(r.code)),
-        source.syntax.Syntax(code: code, span: span) => (span, source.syntax.fault_text(code)),
-    }
-    let at = location(job, site, CheckedToken)?
-    Some(compiler.Diagnostic(
-        rule: source.syntax.fault_rule(fault),
-        at: take at,
-        related: [],
-        fixes: [],
-        message: take message,
-        declared: None,
-        required: None,
-    ))
-}
-
-fn refusal(
-    job: Job,
-    take issue: hcompiler.closed.PrepareIssue,
-    standard: List[StandardSource],
-) -> GuestIssue {
+fn refusal(job: Job, take issue: hcompiler.closed.PrepareIssue) -> compiler.Diagnostic {
     match take issue {
-        Parse(fault) => match unparsed(job, fault) {
-            Some(take row) => Rejection(take row),
-            None => Prepare(Parse(fault)),
-        },
-        Check(take e) => {
+        Parse(fault) => {
+            let (site, take message) = match fault {
+                source.syntax.Lexical(r) => (r.span, source.lex.refusal_text(r.code)),
+                source.syntax.Syntax(
+                    code: code,
+                    span: span,
+                ) => (span, source.syntax.fault_text(code)),
+            }
+            row(source.syntax.fault_rule(fault), located(job, site), take message)
+        }
+        Check(take e) => match hcompiler.check.finding(e) {
+            Some(take f) => checked_diagnostic(job, f),
             // Only a limit has no finding: it breaks no rule.
-            if hcompiler.check.finding(e) == None {
-                return limited(job, e.span, clone(e.message))
-            }
-            if let Some(take row) = checked_diagnostic(job, e, None, standard) {
-                return Rejection(take row)
-            }
-            Prepare(Check(take e))
+            None => row("PROG-6", located(job, e.span), clone(e.message)),
+        },
+        Binding(Absent(callable: take names)) => {
+            let hint = suggestion(job.export, names)
+            absent(
+                clone(job.fallback),
+                job
+                    .spelling, "module `\(job.module)` does not declare the export `\(job.export)`\(hint)",
+            )
         }
-        Missing(take e, take names) => {
-            if let Some(take row) = checked_diagnostic(job, e, Some(take names), standard) {
-                return Rejection(take row)
-            }
-            Prepare(Check(take e))
+        Binding(Pin(site: site, misfit: why, declared: take declared)) => {
+            let mut out = row("PACK-14", primary(job, site), misfit(job.module, job.export, why))
+            out.declared = take declared
+            out.required = Some(clone(job.spelling))
+            take out
         }
-        Binding(Pin(site: site, declared: take declared)) => {
-            let at = if let Some(span) = site {
-                primary(job, span)
-            } else {
-                evaluator.submission.unlocated_site(clone(job.fallback))
+        Binding(
+            Denied(site: site, cause: take cause),
+        ) => row(
+            "PACK-3",
+            primary(job, site),
+            evaluator.submission.code_message(job.module, job.export, cause),
+        ),
+        Binding(Unfit(site: site, cause: take e)) => {
+            let at = primary(job, site)
+            let message = evaluator.submission.code_message(job.module, job.export, e.message)
+            let Some(take f) = hcompiler.check.finding(e) else {
+                return row("PROG-6", take at, take message)
             }
-            Rejection(compiler.Diagnostic(
-                rule: "PACK-14",
-                at: take at,
-                related: [],
-                fixes: [],
-                message: evaluator.submission.pin_message(job.module, job.export),
-                declared: take declared,
-                required: Some(clone(job.spelling)),
-            ))
-        }
-        Binding(Denied(site: site, cause: take cause)) => {
-            Rejection(compiler.Diagnostic(
-                rule: "PACK-3",
-                at: primary(job, site),
-                related: [],
-                fixes: [],
-                message: evaluator.submission.code_message(job.module, job.export, cause),
-                declared: None,
-                required: None,
-            ))
-        }
-        Binding(Unfit(site: site, cause: take cause)) => {
-            let Some(take f) = hcompiler.check.finding(cause) else {
-                return Prepare(Check(take cause))
-            }
-            Rejection(compiler.Diagnostic(
-                rule: clone(f.rule),
-                at: primary(job, site),
-                related: [],
-                fixes: [],
-                message: evaluator.submission.code_message(job.module, job.export, f.message),
-                declared: clone(f.declared),
-                required: clone(f.required),
-            ))
+            let mut out = row(f.rule, take at, take message)
+            out.declared = clone(f.declared)
+            out.required = clone(f.required)
+            take out
         }
         Binding(Lower(site: site, export: export, part: take part, ..)) => {
             if let Some(span) = site {
                 if let Some(take at) = location(job, span, CheckedToken) {
-                    return unbuilt(take at, "the guest evaluator does not build \(part)")
+                    return row("PROG-6", take at, "the guest evaluator does not build \(part)")
                 }
             }
-            unbuilt(
+            row(
+                "PROG-6",
                 primary(
                     job,
                     export,
@@ -555,13 +395,25 @@ fn refusal(
             )
         }
         Binding(
-            Unbuilt(_),
-        ) => unbuilt(
-            evaluator.submission.unlocated_site(
-                clone(job.fallback),
+            Unbuilt(site: site, ..),
+        ) => row(
+            "PROG-6",
+            primary(
+                job,
+                site,
             ), "the guest evaluator does not build the signature of export \(job.module).\(job.export)",
         ),
-        Binding(take e) => Prepare(Binding(take e)),
+        Binding(
+            Adapter,
+        ) => row(
+            "PROG-6",
+            evaluator.submission.unlocated_site(clone(job.fallback)),
+            evaluator.submission.code_message(
+                job.module,
+                job.export,
+                "the evaluate adapter does not reach it",
+            ),
+        ),
     }
 }
 
@@ -570,7 +422,6 @@ pub fn evaluate_code(
     take job: Job,
     accepted: Bytes,
     image_limit: u64,
-    standard: List[StandardSource],
 ) -> Result[GuestCall, GuestIssue] {
     let identity = key(job)
     let mut hit = false
@@ -581,7 +432,7 @@ pub fn evaluate_code(
         take cached
     } else {
         let code = match hcompiler.closed.compile_guest(job.request) {
-            Error(e) => return Error(refusal(job, take e, standard)),
+            Error(e) => return Error(Rejection(refusal(job, take e))),
             Ok(take section) => take section,
         }
         match evaluator.hook_ops.checked_guest(take code, identity.artifact) {

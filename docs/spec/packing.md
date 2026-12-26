@@ -489,7 +489,8 @@ made under the `Closure`, and the held bytes count against the program, not agai
 relative path. A path that names an existing Hirsel member takes that member's
 place, and a new path adds a member. A path that names a member of another
 package, or a member that is not Hirsel source, is refused with a diagnostic at
-that path. A repeated path is refused. `module` is the module path that declares
+that path. So is a repeated path, a new path whose components are not module names, one
+that collides with another member's, and one whose module would hide `std`. `module` is the module path that declares
 the export and `export` is its name there. `source_limit` bounds the summed UTF-8
 length of the texts. A request over it returns `Refused(Limit(Input))` before any
 worker starts. The guest declares no dependency: its imports resolve only to
@@ -504,9 +505,13 @@ its effects (`waits`, `noalloc`). The worker requires the export to be public an
 to have exactly that signature. A type that both sides name comes from one package
 that the host program depends on and the closure pins, so nominal identity
 ([PROG-9](programs.md#prog-9-code-descriptors)) decides whether the two signatures
-are equal. A mismatch is a `PACK-14` diagnostic at the export's declaration, or at the
-beginning of the first submitted source when the declaration is absent, with
-`required` holding the pinned signature and `declared` the export's when it exists.
+are equal. A mismatch is a `PACK-14` diagnostic at the export's declaration, with
+`required` holding the pinned signature and `declared` the export's when it has one. Its
+message says what is wrong: the export is not `pub`, is a type or a constant, is generic, is
+a `@test` function, or has another signature. When `module` or the declaration is
+absent, the `PACK-14` diagnostic is at the beginning of the first submitted source, names the
+module and the export, and suggests the closest module or public function name if one is
+close.
 
 **Diagnostics.** A checker rejection returns `Diagnostics(report)`. Each row is
 the checker's diagnostic: its rule ID ([diagnostics](diagnostics.md)), primary
@@ -517,8 +522,9 @@ row, and a refused source path or a repeated one is a `PACK-3` row at that path.
 signatures of a mismatch and are `None` otherwise. Lines are one-based and columns
 count Unicode scalars from one. A span covers `line:column` up to and excluding
 `end_line:end_column`. `file` is the submitted path for a submitted source and the
-package member path for any other member. A related site in `core` or `std` has no
-such path and is left out. The row carries no source text, which
+package member path for any other member. `core`, `std` and the adapter below have no
+such path: a related site there is left out, and a row whose primary site is there stands at
+the beginning of the first submitted source. The row carries no source text, which
 the caller cuts from the sources it submitted. Rows are in checker order. When the
 encoded rows exceed
 [`host.registry.check.diagnostics_bytes`](../operator-settings.md#host-registry-check-diagnostics-bytes),
@@ -532,7 +538,9 @@ export is `fn(I) -> O` with no `waits`. An export that has the pinned signature 
 not such a function is refused at its declaration under the checker's rule. The worker adds a source member
 `hirsel_evaluate.hirsel` to the head package whose `run(input: Bytes) -> Bytes`
 calls `std.guest.adapt` with the export; a guest that submits that path is refused
-with a `PACK-3` diagnostic. The worker checks the guest and admits the
+with a `PACK-3` diagnostic. The worker checks the guest without that member and compares the
+export with the pinned signature, then checks the two together, so a refusal never
+stands in the adapter and a guest cannot call it. It then admits the
 adapter's whole call graph, the export, its codecs and everything they reach, under the
 [closed call graph rule](hdata.md#hdata-validate-1-witnessed-document-validation)
 of validation hooks: an entry that reaches a closed-list function other than

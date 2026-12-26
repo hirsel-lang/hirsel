@@ -1,9 +1,13 @@
+pub type Misfit: key = Private | NotFunction | Generic | TestFunction | Signature
+
 // The submission owns the diagnostic text. Keep a missing declaration distinct
 // from a declaration without a callable witness and from a limit of the emitter.
 pub type BindingIssue =
-    Pin(site: Option[source.lex.Span], declared: Option[String])
+// The module declares no such name. `callable` holds the functions it could export.
+    Absent(callable: List[String])
+    | Pin(site: source.lex.Span, misfit: Misfit, declared: Option[String])
     | Denied(site: source.lex.Span, cause: String)
-    | Unbuilt(pack_export.Unbuilt)
+    | Unbuilt(site: source.lex.Span, cause: pack_export.Unbuilt)
     | Adapter
     // `part` names the operation or the type that has no guest form.
     | Lower(site: Option[source.lex.Span], export: source.lex.Span, part: String, cause: Issue)
@@ -211,15 +215,74 @@ fn lowered(
     Lower(site: site, export: export, part: take part, cause: take cause)
 }
 
-// The function a declaration names when it is public and has the pinned signature.
-fn pinned(d: pack_export.Declaration, pin: Bytes) -> Result[u32, BindingIssue] {
+fn declared_function(m: source.syntax.Module, unit: u32, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(m.functions) {
+        if m.functions[i].unit == unit && check.spelled(m, m.functions[i].name, name) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The function an export names, with its declaration, when it is public and has the pinned
+// signature.
+fn pinned(
+    m: source.syntax.Module,
+    c: check.Checked,
+    unit: u32,
+    export: String,
+    pin: Bytes,
+) -> Result[(u32, source.lex.Span), BindingIssue] {
+    let row = declared_function(m, unit, export)
+    let d = match pack_export.select(m, c, unit, export) {
+        Ok(Some(take found)) => take found,
+        Ok(None) => {
+            let mut callable: List[String] = ir.empty_list()
+            for f in m.functions {
+                if f.unit == unit
+                    && f.visibility == source.syntax.PUBLIC
+                    && f.generics.len == 0
+                    && !f.test {
+                    ir.push(mut callable, check.token_text(m, f.name))
+                }
+            }
+            return Error(Absent(callable: take callable))
+        }
+        Error(take cause) => {
+            let Some(i) = row else {
+                fail("only a function has a signature")
+            }
+            let site = source.lex.span_of(source.syntax.token(m, m.functions[i].name))
+            return Error(Unbuilt(site: site, cause: take cause))
+        }
+    }
     let Some(w) = view d.callable else {
-        return Error(Pin(site: Some(d.site), declared: None))
+        let misfit = match row {
+            None => NotFunction,
+            Some(i) => if m.functions[i].test {
+                TestFunction
+            } else {
+                Generic
+            },
+        }
+        return Error(Pin(site: d.site, misfit: misfit, declared: None))
     }
-    if d.visibility != source.syntax.PUBLIC || w.signature != pin {
-        return Error(Pin(site: Some(d.site), declared: Some(ir.dup(w.spelling))))
+    if d.visibility != source.syntax.PUBLIC {
+        return Error(Pin(site: d.site, misfit: Private, declared: Some(ir.dup(w.spelling))))
     }
-    Ok(w.function)
+    if w.signature != pin {
+        return Error(Pin(site: d.site, misfit: Signature, declared: Some(ir.dup(w.spelling))))
+    }
+    Ok((w.function, d.site))
+}
+
+// The adapter's entry ends every chain of calls. Its author did not write it.
+fn without_entry(take cause: String, adapter: String) -> String {
+    let entry = ir.cat3(" called by ", adapter, "/run")
+    if !string.ends_with(cause, entry) {
+        return take cause
+    }
+    ir.dup(ir.slice_text(cause, 0, string.byte_len(cause) - string.byte_len(entry)))
 }
 
 /// Bind the public PACK-14 selection to the checked submission adapter before
@@ -234,33 +297,33 @@ pub fn bound_guest(
     adapter: u32,
     artifact: Inline[u8, 32],
 ) -> Result[Bytes, BindingIssue] {
-    let d = match pack_export.select(m, c, unit, export) {
-        Error(e) => return Error(Unbuilt(take e)),
-        Ok(None) => return Error(Pin(site: None, declared: None)),
-        Ok(Some(take item)) => take item,
-    }
-    let function = pinned(d, pin)?
+    let (function, declaration) = pinned(m, c, unit, export, pin)?
     let sig = view c.signatures[int.widen(function)]
     let mut seen: Map[u32, bool] = map.new()
     for t in sig.params {
         if let Some(bad) = unframed(m, c, t, mut seen) {
-            return Error(lowered(m, c, None, d.site, Layout(bad)))
+            return Error(lowered(m, c, None, declaration, Layout(bad)))
         }
     }
     if let Some(bad) = unframed(m, c, sig.result, mut seen) {
-        return Error(lowered(m, c, None, d.site, Layout(bad)))
+        return Error(lowered(m, c, None, declaration, Layout(bad)))
     }
     let run = adapter_entry(m, c, paths, unit, function, adapter)?
     match guest(m, c, paths, run, artifact) {
         Ok(take image) => Ok(take image),
-        Error(Admission(Code(take why))) => Error(Denied(site: d.site, cause: take why)),
+        Error(
+            Admission(Code(take why)),
+        ) => Error(Denied(
+            site: declaration,
+            cause: without_entry(take why, paths[int.widen(adapter)]),
+        )),
         Error(e) => {
             let site = if let Expression(x) = e {
                 Some(source.syntax.expr_span(m, source.syntax.ExprId(index: x)))
             } else {
                 None
             }
-            Error(lowered(m, c, site, d.site, take e))
+            Error(lowered(m, c, site, declaration, take e))
         }
     }
 }
