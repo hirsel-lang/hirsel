@@ -1,0 +1,195 @@
+@private_kernel
+fn batch_min(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@private_kernel
+fn batch_advance(at: u64, count: u64, capacity: u64) -> u64 noalloc {
+    let left = capacity - at
+    if count < left {
+        at + count
+    } else {
+        count - left
+    }
+}
+
+// Lists pack byte and dword scalars. A channel always carries whole task words.
+@private_kernel
+fn batch_span(ring: u64, data: u64, count: u64, stride: u64, width: u64, send: bool) noalloc {
+    if width == stride {
+        if count == 1 && stride == 8 {
+            if send {
+                rt.store64(ring, rt.load64(data))
+            } else {
+                rt.store64(data, rt.load64(ring))
+            }
+        } else if send {
+            rt.copy(ring, data, count * stride)
+        } else {
+            rt.copy(data, ring, count * stride)
+        }
+    } else {
+        let mut i = 0
+        while i < count {
+            let item = ring + i * stride
+            let packed = data + i * width
+            if send {
+                if width == 1 {
+                    rt.store64(item, rt.load8(packed))
+                } else {
+                    rt.store64(item, rt.load32(packed))
+                }
+            } else if width == 1 {
+                rt.store8(packed, rt.load64(item))
+            } else {
+                rt.store32(packed, rt.load64(item))
+            }
+            i = i + 1
+        }
+    }
+}
+
+@private_kernel
+fn try_batch(p: u64, items: u64, width: u64, send: bool) -> u64 noalloc {
+    let len = rt.load64(items + 8)
+    let limit = if send {
+        len
+    } else {
+        rt.load64(items + 16) - len
+    }
+    let mut count = 0
+    if limit != 0 {
+        batch_lock(p)
+        let state = rt.borrow_mut(ChannelHeader, p)
+        if state.open != 0 {
+            let depth = rt.atomic_load64(p + rt.offset_of(ChannelHeader, depth), Acquire)
+            let cap = state.capacity
+            let stride = state.stride
+            count = batch_min(
+                limit,
+                if send {
+                    cap - depth
+                } else {
+                    depth
+                },
+            )
+            if count != 0 {
+                let at = if send {
+                    state.tail
+                } else {
+                    state.head
+                }
+                let data = rt.load64(items)
+                    + if send {
+                        0
+                    } else {
+                        len * width
+                    }
+                let first = batch_min(count, cap - at)
+                let base = p + bytes[PlainChannel]
+                batch_span(base + at * stride, data, first, stride, width, send)
+                if first != count {
+                    batch_span(base, data + first * width, count - first, stride, width, send)
+                }
+                let next = batch_advance(at, count, cap)
+                if send {
+                    state.tail = next
+                    rt.atomic_store64(
+                        p + rt.offset_of(ChannelHeader, depth),
+                        depth + count,
+                        Release,
+                    )
+                } else {
+                    state.head = next
+                    rt.atomic_store64(
+                        p + rt.offset_of(ChannelHeader, depth),
+                        depth - count,
+                        Release,
+                    )
+                }
+            }
+        }
+        finish_batch(p, send, count)
+        if count != 0 {
+            if send {
+                if count < len {
+                    let start = rt.load64(items)
+                    rt.copy(start, start + count * width, (len - count) * width)
+                }
+                rt.store64(items + 8, len - count)
+            } else {
+                rt.store64(items + 8, len + count)
+            }
+        }
+    }
+    count
+}
+
+@private_kernel
+pub fn hirsel_core_try_send_many(p: u64, items: u64, width: u64) -> u64 noalloc {
+    try_batch(p, items, width, true)
+}
+
+@private_kernel
+pub fn hirsel_core_try_receive_many(p: u64, items: u64, width: u64) -> u64 noalloc {
+    try_batch(p, items, width, false)
+}
+
+// Both rings stay locked through the last cancellation check and the two publications.
+// Each side can wrap once. The two wrap boundaries need not coincide.
+@private_kernel
+fn relay_locked(src: u64, dst: u64, limit: u64) -> u64 noalloc {
+    let from = rt.borrow_mut(ChannelHeader, src)
+    let to = rt.borrow_mut(ChannelHeader, dst)
+    let mut count = 0
+    if from.open != 0 && to.open != 0 {
+        let have = rt.atomic_load64(src + rt.offset_of(ChannelHeader, depth), Acquire)
+        let used = rt.atomic_load64(dst + rt.offset_of(ChannelHeader, depth), Acquire)
+        let ready = batch_min(limit, batch_min(have, to.capacity - used))
+        if ready != 0 && !relay_cancelled() {
+            count = ready
+            let stride = from.stride
+            let mut head = from.head
+            let mut tail = to.tail
+            let mut left = ready
+            while left != 0 {
+                let n = batch_min(left, batch_min(from.capacity - head, to.capacity - tail))
+                rt.copy(
+                    dst + bytes[PlainChannel] + tail * stride,
+                    src + bytes[PlainChannel] + head * stride,
+                    n * stride,
+                )
+                head = batch_advance(head, n, from.capacity)
+                tail = batch_advance(tail, n, to.capacity)
+                left = left - n
+            }
+            from.head = head
+            to.tail = tail
+            rt.atomic_store64(src + rt.offset_of(ChannelHeader, depth), have - count, Release)
+            rt.atomic_store64(dst + rt.offset_of(ChannelHeader, depth), used + count, Release)
+        }
+    }
+    count
+}
+
+@private_kernel
+pub fn hirsel_core_try_relay(src: u64, dst: u64, limit: u64) -> u64 noalloc {
+    let mut count = 0
+    if src != dst && limit != 0 {
+        let low = batch_min(src, dst)
+        let high = if low == src {
+            dst
+        } else {
+            src
+        }
+        batch_lock(low)
+        batch_lock(high)
+        count = relay_locked(src, dst, limit)
+        finish_relay(src, dst, count)
+    }
+    count
+}

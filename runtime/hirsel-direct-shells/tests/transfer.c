@@ -37,6 +37,10 @@ typedef struct { Word task, available; uint8_t status; } Spawn;
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
 extern Word hirsel_core_channel_sender(Word);
+typedef struct { Word *data; Word len, cap; } Batch;
+extern Word hirsel_core_try_send_many(Word, Batch *, Word);
+extern Word hirsel_core_try_receive_many(Word, Batch *, Word);
+extern Word hirsel_core_try_relay(Word, Word, Word);
 extern Transfer hirsel_core_send(Word, Word, Word *, Word);
 extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
 extern void hirsel_core_sender_drop(Word);
@@ -542,13 +546,54 @@ static uint8_t release_race_receiver(Word ctx, Word *out, Word *input) {
     return 0;
 }
 
+static uint8_t reverse_traffic(Word ctx, Word *out, Word *in) {
+    (void)ctx;
+    Word moved = 0;
+    for (unsigned i = 0; i < 4096; i++)
+        moved += hirsel_core_try_relay(in[0], in[1], 3);
+    *out = moved;
+    return 0;
+}
+
+static void opposing_relays(Word ctx) {
+    Value word = {8, 8, 8, 0};
+    Channel a = hirsel_core_channel_new(ctx, 7, word, 0);
+    Channel b = hirsel_core_channel_new(ctx, 7, word, 0);
+    Word ids[] = {0,1,2,3,4,5,6};
+    assert(hirsel_core_try_send_many(a.sender, &(Batch){ids,3,3}, 8) == 3);
+    assert(hirsel_core_try_send_many(b.sender, &(Batch){ids + 3,4,4}, 8) == 4);
+    Unit other = {
+        .bridge = reverse_traffic,
+        .layout = {{16, 8, 16, 0}, word},
+        .input = {16}, .output = {8},
+    };
+    Word endpoints[] = {b.receiver, a.sender};
+    UnitSpawn r = hirsel_core_spawn_unit(ctx, 10, 32768, endpoints, &other, 0);
+    assert(r.task && !r.status);
+    Word sent = 0, back = 0;
+    for (unsigned i = 0; i < 4096; i++)
+        sent += hirsel_core_try_relay(a.receiver, b.sender, 2);
+    join_value(ctx, r, &back);
+    assert(hirsel_core_channel_depth(a.receiver) == 3 + back - sent);
+    Batch all = {ids, 0, 7};
+    Word n = hirsel_core_try_receive_many(a.receiver, &all, 8);
+    assert(hirsel_core_try_receive_many(b.receiver, &all, 8) == 7 - n);
+    assert(all.len == 7);
+    for (Word i = 0; i < 7; i++) assert(ids[i] == (sent + i) % 7);
+    hirsel_core_sender_drop(a.sender);
+    hirsel_core_sender_drop(b.sender);
+    assert(!hirsel_core_receiver_drop(ctx, a.receiver));
+    assert(!hirsel_core_receiver_drop(ctx, b.receiver));
+}
+
 static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
     (void)config;
     (void)out;
     Word initial = available(ctx);
     Value word = {8, 8, 8, 0};
 
-    const Word caps[] = {2, 4, 8};
+    opposing_relays(ctx);
+    const Word caps[] = {1, 2, 3, 4, 7, 8, 16};
     for (unsigned ci = 0; ci < sizeof caps / sizeof *caps; ++ci) {
         Word cap = caps[ci];
         Word total_p = cap + 4;
@@ -559,7 +604,7 @@ static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
             Transfer t = hirsel_core_send(ctx, ch.sender, &v, 0);
             assert(t.kind == 1 && !t.status);
         }
-        Spawn spawned[12];
+        Spawn spawned[20];
         for (Word p = 0; p < total_p; ++p) {
             Channel ready = hirsel_core_channel_new(ctx, 1, word, 0);
             assert(ready.sender && !ready.status);
@@ -578,11 +623,10 @@ static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
         }
         hirsel_core_sender_drop(ch.sender);
         Word sum = 0;
-        for (Word i = 0; i < cap; ++i) {
-            Word v = 0;
-            Transfer tr = hirsel_core_receive(ctx, ch.receiver, &v, 0);
-            assert(tr.kind == 1 && !tr.status && v == 100 + i);
-        }
+        Word first[16];
+        Batch fill = {first, 0, cap};
+        assert(hirsel_core_try_receive_many(ch.receiver, &fill, 8) == cap);
+        for (Word i = 0; i < cap; ++i) assert(first[i] == 100 + i);
         for (Word p = 0; p < cap; ++p) {
             Word r = 0;
             Join j = hirsel_core_join(ctx, spawned[p].task, &r, 0);

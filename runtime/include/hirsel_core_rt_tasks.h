@@ -57,6 +57,9 @@ HirselCoreReceiveUntil hirsel_core_receive_until(HirselCoreContext *, HirselCore
     void *destination, uint8_t present, uint64_t clock, uint64_t deadline, uint64_t site);
 /* Empty is a poll (scheduler choice, no cancellation); Closed is terminal. */
 uint8_t hirsel_core_try_receive(HirselCoreChannel *, void *destination);
+uint64_t hirsel_core_try_receive_many(HirselCoreChannel *, void *list, uint64_t width);
+uint64_t hirsel_core_try_send_many(HirselCoreChannel *, void *list, uint64_t width);
+uint64_t hirsel_core_try_relay(HirselCoreChannel *source, HirselCoreChannel *destination, uint64_t limit);
 void hirsel_core_sender_drop(HirselCoreChannel *);
 /* Ends sends and wakes the senders that wait. The items and the hold stay with the caller. */
 void hirsel_core_receiver_close(HirselCoreChannel *);
