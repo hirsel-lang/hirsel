@@ -1,0 +1,4223 @@
+// The generated thunk receives its owner entry only from invoke_foreign.
+// The first word of each registration combines closed (bit 63) and active.
+// Words 1..7 are fixed, freestanding native bodies for the emitted entries.
+// No callback follows a pointer to a task, a grant, a loan or a runtime context.
+type SystemThunk {
+    invoke: fn(u64, fn(u64, u64) -> u64) -> u64,
+}
+
+type SysCall {
+    run: fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64
+}
+
+type SysFloat {
+    x: f32
+}
+
+type SysDouble {
+    x: f64
+}
+
+const sys_pipe_users: Inline[u64, 2] = [0, 0]
+
+const sys_serial: u64 = 0
+
+@private_kernel
+fn sys_min(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@private_kernel
+fn sys_span(p: u64, n: u64, off: u64, size: u64) -> bool noalloc {
+    p != 0 && p + n >= p && off <= n && size <= n - off
+}
+
+@private_kernel
+fn sys_loan(row: u64, width: u64, limit: u64) -> bool noalloc {
+    let n = rt.load64(row + 8)
+    let p = rt.load64(row)
+    n <= limit && (p & (width - 1)) == 0 && sys_span(p, n * width, 0, n * width)
+}
+
+@private_kernel
+fn sys_exact(row: u64, width: u64, n: u64) -> bool noalloc {
+    sys_loan(row, width, n) && rt.load64(row + 8) == n
+}
+
+@private_kernel
+fn sys_call(
+    slot: u64,
+    a: u64,
+    b: u64,
+    c0: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+) -> u64 noalloc {
+    let target = rt.borrow(SysCall, slot)
+    target.run(a, b, c0, d, e, f, g, h)
+}
+
+@private_kernel
+fn sys_slot(plan: u64, id: u64) -> u64 noalloc {
+    rt.load64(plan + 64 + id * 8)
+}
+
+@private_kernel
+fn sys_invoke(plan: u64, id: u64, a: u64, b: u64, x: u64, y: u64, e: u64, f: u64) -> u64 noalloc {
+    sys_call(sys_slot(plan, id), a, b, x, y, e, f, 0, 0)
+}
+
+@private_kernel
+fn sys_word(plan: u64, id: u64, a: u64) -> u64 noalloc {
+    sys_invoke(plan, id, a, 0, 0, 0, 0, 0)
+}
+
+@private_kernel
+fn sys_err(n: u64) -> u64 noalloc {
+    0 - n
+}
+
+@private_kernel
+fn sys_status(n: u64) -> u64 noalloc {
+    rt.u64(rt.i32(n))
+}
+
+@private_kernel
+fn sys_drain(p: u64) noalloc {
+    while (rt.atomic_load64(p, Acquire) & 0x7fffffffffffffff) != 0 {
+        rt.spin_hint()
+    }
+}
+
+@private_kernel
+fn sys_close(p: u64) noalloc {
+    let before = rt.atomic_fetch_or64(p, 0x8000000000000000, AcqRel)
+    rt.atomic_store64(p + 96, 0, Release)
+    sys_drain(p)
+}
+
+@private_kernel
+fn sys_leave(p: u64) noalloc {
+    let active = rt.atomic_fetch_sub64(p, 1, Release)
+}
+
+@private_kernel
+fn sys_new(plan: u64, kind: u64, n: u64) -> u64 noalloc {
+    let raw = c.calloc(1, n + 63)
+    let mut p = 0
+    if raw != 0 {
+        p = (raw + 63) & 0xffffffffffffffc0
+        rt.store64(p + 64, raw)
+        rt.store64(p + 72, kind)
+        rt.store64(p + 80, plan)
+        rt.store64(p + 88, rt.atomic_fetch_add64(rt.global(sys_serial), 1, Relaxed) + 1)
+        let mut i = 0
+        while i < n {
+            rt.store8(p + i, 0)
+            i = i + 4096
+        }
+    }
+    p
+}
+
+@private_kernel
+fn sys_free(p: u64) noalloc {
+    sys_drain(p)
+    rt.store64(p + 72, 0)
+    c_void.free(rt.load64(p + 64))
+}
+
+// PCM owner layout. Gate 96, loss 104, stopped 112, RT exclusion 120.
+// Each SPSC cursor is a monotone counter and a separate wrapped frame index.
+// The two writers never share a cursor cache line, even at u64 rollover.
+@private_kernel
+fn pcm_new(plan: u64, kind: u64, direction: u64, capacity: u64) -> u64 noalloc {
+    let p = sys_new(plan, kind, 2048 + capacity * 8)
+    if p != 0 {
+        rt.store64(p + 256, capacity)
+        rt.store64(p + 264, direction)
+        rt.store64(p + 272, p + 2048)
+    }
+    p
+}
+
+@private_kernel
+fn pcm_lost(p: u64) noalloc {
+    rt.atomic_store64(p + 104, 1, Release)
+    rt.atomic_store64(p + 96, 0, Release)
+}
+
+@private_kernel
+fn pcm_count(p: u64, i: u64, n: u64) noalloc {
+    let counter = p + 320 + i * 8
+    rt.atomic_store64(counter, rt.atomic_load64(counter, Relaxed) + n, Relaxed)
+}
+
+@private_kernel
+fn pcm_copy(dst: u64, src: u64, n: u64, write: bool, silence: bool) noalloc {
+    if silence {
+        rt.zero(dst, n)
+    } else if write {
+        rt.copy(dst, src, n)
+    } else {
+        rt.copy(src, dst, n)
+    }
+}
+
+@private_kernel
+fn pcm_move(p: u64, data: u64, frames: u64, write: bool, silence: bool) -> u64 noalloc {
+    let cursor = if write {
+        p + 128
+    } else {
+        p + 192
+    }
+    let own = rt.atomic_load64(cursor, Relaxed)
+    let cap = rt.load64(p + 256)
+    let room = if write {
+        cap - (own - rt.atomic_load64(p + 192, Acquire))
+    } else {
+        rt.atomic_load64(p + 128, Acquire) - own
+    }
+    let n = sys_min(frames, room)
+    let index = rt.load64(cursor + 8)
+    let ring = rt.load64(p + 272)
+    let stride = if rt.load64(p + 264) == 1 {
+        8
+    } else {
+        4
+    }
+    let first = sys_min(n, cap - index)
+    if n != 0 {
+        pcm_copy(ring + index * stride, data, first * stride, write, silence)
+        if n > first {
+            pcm_copy(ring, data + first * stride, (n - first) * stride, write, silence)
+        }
+        let next = if index + n >= cap {
+            index + n - cap
+        } else {
+            index + n
+        }
+        rt.store64(cursor + 8, next)
+        rt.atomic_store64(cursor, own + n, Release)
+    }
+    n
+}
+
+@private_kernel
+fn pcm_transfer(p: u64, row: u64, push: bool) -> u64 noalloc {
+    let stride = if push {
+        8
+    } else {
+        4
+    }
+    let len = rt.load64(row + 8)
+    let mut rc = sys_err(2)
+    if rt.load64(p + 112) != 0 {
+        rc = sys_err(1)
+    } else if !sys_loan(row, 1, 0x7fffffff) || (len & (stride - 1)) != 0 {
+        rc = sys_err(3)
+    } else if (rt.load64(p + 264) == 1) == push && rt.atomic_load64(p + 104, Acquire) == 0 {
+        let frames = if push {
+            len >> 3
+        } else {
+            len >> 2
+        }
+        rc = pcm_move(p, rt.load64(row), frames, push, false)
+        if push {
+            pcm_count(p, 0, frames - rc)
+        } else {
+            pcm_count(p, 3, frames - rc)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn pcm_snapshot(p: u64, row: u64) -> u64 noalloc {
+    let mut status = sys_err(3)
+    if rt.load64(p + 112) != 0 {
+        status = sys_err(1)
+    } else if sys_exact(row, 1, 40) {
+        let out = rt.load64(row)
+        let mut ready = false
+        while !ready {
+            let start = rt.atomic_load64(p + 312, Acquire)
+            let mut i = 0
+            while i < 40 {
+                rt.store64(out + i, rt.atomic_load64(p + 320 + i, Relaxed))
+                i = i + 8
+            }
+            rt.fence(Acquire)
+            ready = (start & 1) == 0 && start == rt.atomic_load64(p + 312, Relaxed)
+        }
+        status = rt.atomic_load64(p + 104, Acquire)
+    }
+    status
+}
+
+@private_kernel
+fn pcm_begin(p: u64) -> bool noalloc {
+    let ok = rt.atomic_cas64(p + 120, 0, 1, Acquire) == 0
+    if ok {
+        let seq = rt.atomic_fetch_add64(p + 312, 1, AcqRel)
+    } else {
+        pcm_lost(p)
+    }
+    ok
+}
+
+@private_kernel
+fn pcm_end(p: u64) noalloc {
+    let seq = rt.atomic_fetch_add64(p + 312, 1, Release)
+    rt.atomic_store64(p + 120, 0, Release)
+}
+
+@private_kernel
+fn pcm_render(p: u64, data: u64, n: u64) noalloc {
+    let used = pcm_move(p, data, n, false, false)
+    if used < n {
+        rt.zero(data + used * 8, (n - used) * 8)
+    }
+    pcm_count(p, 1, n - used)
+    pcm_count(p, 4, n)
+}
+
+@private_kernel
+fn sys_div(n: u64, d: u64) -> u64 noalloc {
+    let mut rem = n
+    let mut q = 0
+    let mut bit = 32
+    while bit != 0 {
+        bit = bit - 1
+        if rem >= d << bit {
+            rem = rem - (d << bit)
+            q = q | (1 << bit)
+        }
+    }
+    q
+}
+
+// PipeWire control is single-producer under its thread loop. The transition
+// sequence and transfer permission share a word so a racing accept cannot
+// resurrect an older format. Control storage never aliases the PCM ring.
+@private_kernel
+fn pw_notify(p: u64, tag: u64, value: u64, pod: u64) noalloc {
+    let seq = rt.atomic_load64(p + 376, Relaxed)
+    let size = if pod == 0 {
+        0
+    } else {
+        8 + rt.load32(pod)
+    }
+    rt.atomic_store64(p + 96, (seq + 1) << 1, Release)
+    if seq >= 0x7fffffffffffffff || seq - rt.atomic_load64(p + 384, Acquire) >= 32 || size > 65536 {
+        rt.atomic_store64(p + 392, 1, Release)
+        pcm_lost(p)
+    } else {
+        let rec = rt.load64(p + 368) + (seq & 31) * 65576
+        rt.store64(rec, rt.load64(p + 360))
+        rt.store64(rec + 8, seq + 1)
+        rt.store64(rec + 16, tag)
+        rt.store64(rec + 24, value & 0xffffffff)
+        rt.store64(rec + 32, size)
+        if size != 0 {
+            rt.copy(rec + 40, pod, size)
+        }
+        if tag == 1 {
+            rt.atomic_store64(p + 400, value & 0xffffffff, Relaxed)
+        }
+        if tag == 2 {
+            rt.atomic_store64(p + 408, size, Relaxed)
+        }
+        if tag == 1 && ((value & 0xffffffff) == 0xffffffff || (value & 0xffffffff) == 0) {
+            pcm_lost(p)
+        }
+        rt.atomic_store64(p + 376, seq + 1, Release)
+    }
+}
+
+@private_kernel
+fn pw_state(p: u64, old: u64, state: u64, error: u64) noalloc {
+    pw_notify(p, 1, state, 0)
+    sys_leave(p)
+}
+
+@private_kernel
+fn pw_format(p: u64, id: u64, pod: u64) noalloc {
+    if (id & 0xffffffff) == 4 {
+        pw_notify(p, 2, 0, pod)
+    }
+    sys_leave(p)
+}
+
+@private_kernel
+fn pw_error(p: u64, id: u64, seq: u64, code: u64, msg: u64) noalloc {
+    pw_notify(p, 1, 0xffffffff, 0)
+    sys_leave(p)
+}
+
+@private_kernel
+fn pw_remove(p: u64, id: u64) noalloc {
+    pw_notify(p, 3, id, 0)
+    sys_leave(p)
+}
+
+@private_kernel
+fn sys_same(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n && rt.load8(a + i) == rt.load8(b + i) {
+        i = i + 1
+    }
+    i == n
+}
+
+@private_kernel
+fn sys_equal(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    if a != 0 && b != 0 {
+        while i < n && rt.load8(a + i) != 0 && rt.load8(a + i) == rt.load8(b + i) {
+            i = i + 1
+        }
+    }
+    a != 0 && b != 0 && i < n && rt.load8(a + i) == 0 && rt.load8(b + i) == 0
+}
+
+const pw_name: Inline[u64, 1] = [0x6c6573726948]
+
+const pw_reg_type: Inline[
+    u64,
+    4,
+] = [0x6572695765706950, 0x61667265746e493a, 0x73696765523a6563, 0x797274]
+
+const pw_core_type: Inline[u64, 3] = [0x6572695765706950, 0x61667265746e493a, 0x65726f433a6563]
+
+@private_kernel
+fn pw_event(p: u64, row: u64) -> u64 noalloc {
+    let mut rc = sys_err(2)
+    if sys_exact(row, 8, 5) && sys_loan(row + 16, 1, 0xffffffff) {
+        let header = rt.load64(row)
+        rt.zero(header, 40)
+        let read = rt.atomic_load64(p + 384, Relaxed)
+        if rt.load64(p + 112) != 0 {
+            rc = sys_err(1)
+        } else if rt.atomic_load64(p + 392, Acquire) != 0 {
+            rc = sys_err(4)
+        } else if rt.atomic_load64(p + 376, Acquire) != read {
+            let rec = rt.load64(p + 368) + (read & 31) * 65576
+            let n = rt.load64(rec + 32)
+            rt.copy(header, rec, 40)
+            rc = sys_err(3)
+            if n <= rt.load64(row + 24) {
+                rt.copy(rt.load64(row + 16), rec + 40, n)
+                rt.atomic_store64(p + 384, read + 1, Release)
+                rc = 1
+            }
+        } else if rt.atomic_load64(p + 104, Acquire) == 0 {
+            rc = 0
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn pw_accept(p: u64, epoch: u64, seq: u64, run: u64) -> u64 noalloc {
+    let mut rc = sys_err(2)
+    if rt.load64(p + 112) != 0 {
+        rc = sys_err(1)
+    } else if epoch != rt.load64(p + 360) || run > 1 || seq > rt.atomic_load64(p + 384, Acquire) {
+        pcm_lost(p)
+    } else if rt.atomic_load64(p + 104, Acquire) == 0 {
+        let gate = rt.atomic_load64(p + 96, Acquire)
+        if seq != gate >> 1 || seq != rt.atomic_load64(p + 376, Acquire) {
+            rc = 2
+        } else if run == 0
+            || (
+                rt.atomic_load64(p + 400, Relaxed) == 3 && rt.atomic_load64(p + 408, Relaxed) != 0
+            ) {
+            rc = if rt.atomic_cas64(p + 96, gate, (seq << 1) | run, AcqRel) == gate {
+                0
+            } else {
+                2
+            }
+        } else if gate != rt.atomic_load64(p + 96, Acquire) {
+            rc = 2
+        } else {
+            pcm_lost(p)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn pw_capture(p: u64, data: u64, cap: u64, chunk: u64) noalloc {
+    let stride = rt.load32(chunk + 8)
+    if stride != 0 && stride != 4 {
+        pcm_lost(p)
+    } else {
+        let pos = rt.load32(chunk)
+        let offset = pos - sys_div(pos, cap) * cap
+        let flags = rt.load32(chunk + 12)
+        let n = sys_min(cap, rt.load32(chunk + 4)) >> 2
+        let mut wrote = 0
+        if (flags & 1) == 0 {
+            let first = sys_min(n, (cap - offset) >> 2)
+            let empty = (flags & 2) != 0
+            wrote = pcm_move(p, data + offset, first, true, empty)
+            if wrote == first && first < n {
+                let tail = cap - offset - first * 4
+                let mut start = 0
+                if tail != 0 {
+                    let one = rt.stack_alloc(4, 4)
+                    if !empty {
+                        rt.copy(one, data + cap - tail, tail)
+                        rt.copy(one + tail, data, 4 - tail)
+                    }
+                    wrote = wrote + pcm_move(p, one, 1, true, empty)
+                    start = 4 - tail
+                }
+                if start == 0 || wrote > first {
+                    wrote = wrote + pcm_move(p, data + start, n - wrote, true, empty)
+                }
+            }
+        }
+        pcm_count(p, 2, n - wrote)
+        pcm_count(p, 4, n)
+    }
+}
+
+@private_kernel
+fn pw_buffer(p: u64, buf: u64, gate: u64) noalloc {
+    let playback = rt.load64(p + 264) == 1
+    if playback {
+        rt.store64(buf + 16, 0)
+    }
+    let spa = rt.load64(buf)
+    if spa == 0 || rt.load32(spa + 4) == 0 || rt.load64(spa + 16) == 0 {
+        pcm_lost(p)
+    } else {
+        let item = rt.load64(spa + 16)
+        let cap = rt.load32(item + 20)
+        let data = rt.load64(item + 24)
+        let chunk = rt.load64(item + 32)
+        if playback && chunk != 0 {
+            rt.zero(chunk, 16)
+        }
+        if rt.load32(spa + 4) != 1
+            || chunk == 0
+            || data == 0
+            || cap == 0
+            || cap > 3840000
+            || playback && cap < 8 {
+            pcm_lost(p)
+        } else if (gate & 1) != 0
+            && gate == rt.atomic_load64(p + 96, Acquire)
+            && rt.atomic_load64(p + 104, Acquire) == 0 {
+            if playback {
+                let asked = rt.load64(buf + 24)
+                let n = if asked == 0 {
+                    cap >> 3
+                } else {
+                    sys_min(asked, cap >> 3)
+                }
+                pcm_render(p, data, n)
+                rt.store32(chunk + 4, n * 8)
+                rt.store32(chunk + 8, 8)
+                rt.store64(buf + 16, n)
+            } else {
+                pw_capture(p, data, cap, chunk)
+            }
+        }
+    }
+}
+
+@private_kernel
+fn pw_process(p: u64) noalloc {
+    if pcm_begin(p) {
+        let plan = rt.load64(p + 80)
+        let stream = rt.load64(p + 432)
+        let gate = rt.atomic_load64(p + 96, Acquire)
+        let buf = sys_word(plan, 10, stream)
+        if buf != 0 {
+            pw_buffer(p, buf, gate)
+            let queued = sys_invoke(plan, 14, stream, buf, 0, 0, 0, 0)
+            if (queued & 0x80000000) != 0 {
+                pcm_lost(p)
+            }
+        }
+        pcm_end(p)
+    }
+    sys_leave(p)
+}
+
+@private_kernel
+fn sys_text(data: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    while i < n && ok {
+        let c0 = rt.load8(data + i)
+        i = i + 1
+        if c0 == 0 {
+            ok = false
+        } else if c0 >= 128 {
+            let width = if c0 < 224 {
+                1
+            } else if c0 < 240 {
+                2
+            } else {
+                3
+            }
+            ok = c0 >= 194 && c0 < 245 && width <= n - i
+            if ok {
+                let b = rt.load8(data + i)
+                ok = !(
+                    c0 == 224 && b < 160
+                        || c0 == 237 && b >= 160
+                        || c0 == 240 && b < 144
+                        || c0 == 244 && b >= 144
+                )
+                let end = i + width
+                while i < end && ok {
+                    ok = (rt.load8(data + i) & 192) == 128
+                    i = i + 1
+                }
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn pw_dict(data: u64, n: u64) -> u64 noalloc {
+    let mut dict = 0
+    if n >= 4 && rt.load32(data) <= (n - 4) / 9 {
+        let count = rt.load32(data)
+        dict = c.calloc(1, 16 + count * 18 + n)
+        if dict != 0 {
+            rt.store32(dict + 4, count)
+            rt.store64(dict + 8, dict + 16)
+            let mut cursor = dict + 16 + count * 16
+            let mut pos = 4
+            let mut i = 0
+            let mut ok = true
+            while i < count * 2 && ok {
+                ok = pos + 4 <= n
+                if ok {
+                    let len = rt.load32(data + pos)
+                    pos = pos + 4
+                    ok = pos + len <= n && (len > 0 || (i & 1) == 1) && sys_text(data + pos, len)
+                    if ok {
+                        rt.copy(cursor, data + pos, len)
+                        rt.store64(dict + 16 + 8 * i, cursor)
+                        cursor = cursor + len + 1
+                        pos = pos + len
+                    }
+                }
+                i = i + 1
+            }
+            if !ok || pos != n {
+                c_void.free(dict)
+                dict = 0
+            }
+        }
+    }
+    dict
+}
+
+@private_kernel
+fn pw_user(plan: u64, add: bool) noalloc {
+    let users = rt.global(sys_pipe_users)
+    lock(users)
+    let n = rt.load64(users + 8)
+    if add {
+        if n == 0 {
+            let ignored = sys_word(plan, 5, 0)
+        }
+        rt.store64(users + 8, n + 1)
+    } else {
+        if n == 1 {
+            let ignored = sys_word(plan, 4, 0)
+        }
+        rt.store64(users + 8, n - 1)
+    }
+    unlock(users)
+}
+
+@private_kernel
+fn pw_interface(obj: u64, kind: u64, slot: u64) -> u64 noalloc {
+    let mut at = 0
+    if obj != 0 && sys_equal(rt.load64(obj), kind, 32) && rt.load32(obj + 8) >= 3 {
+        let methods = rt.load64(obj + 16)
+        if methods != 0 && rt.load32(methods) == 0 && rt.load64(methods + slot) != 0 {
+            at = methods + slot
+        }
+    }
+    at
+}
+
+@private_kernel
+fn pw_unhook(hook: u64) noalloc {
+    let next = rt.load64(hook)
+    let prev = rt.load64(hook + 8)
+    if next != 0 && prev != 0 {
+        rt.store64(prev, next)
+        rt.store64(next + 8, prev)
+        if rt.load64(hook + 32) != 0 {
+            let ignored = sys_call(hook + 32, hook, 0, 0, 0, 0, 0, 0, 0)
+        }
+        rt.zero(hook, 48)
+    }
+}
+
+@private_kernel
+fn pw_stop(p: u64) -> u64 noalloc {
+    let mut status = 0
+    if rt.load64(p + 112) == 0 {
+        sys_close(p)
+        let plan = rt.load64(p + 80)
+        let loop0 = rt.load64(p + 440)
+        let started = rt.load64(p + 472) != 0
+        if started {
+            let locked = sys_word(plan, 17, loop0)
+        }
+        let stream = rt.load64(p + 432)
+        let core = rt.load64(p + 456)
+        let registry = rt.load64(p + 464)
+        let context = rt.load64(p + 448)
+        if stream != 0 && rt.load64(p + 480) != 0 {
+            status = sys_status(sys_word(plan, 12, stream))
+            if status == 0 {
+                rt.store64(p + 480, 0)
+            }
+        }
+        if status == 0 {
+            pw_unhook(p + 512)
+            pw_unhook(p + 560)
+            pw_unhook(p + 608)
+            if stream != 0 {
+                let ignored = sys_word(plan, 11, stream)
+            }
+            if registry != 0 {
+                let ignored = sys_word(plan, 7, registry)
+            }
+            if core != 0 {
+                let ignored = sys_word(plan, 3, core)
+            }
+            if context != 0 {
+                let ignored = sys_word(plan, 1, context)
+            }
+        }
+        if started {
+            let unlocked = sys_word(plan, 21, loop0)
+        }
+        if status == 0 {
+            if started {
+                let stopped = sys_word(plan, 20, loop0)
+            }
+            if loop0 != 0 {
+                let destroyed = sys_word(plan, 15, loop0)
+            }
+            sys_drain(p)
+            pw_user(plan, false)
+            rt.store64(p + 112, 1)
+        }
+    }
+    status
+}
+
+@private_kernel
+fn pw_release(p: u64) noalloc {
+    if pw_stop(p) != 0 && pw_stop(p) != 0 {
+        stop(103)
+    } else {
+        c_void.free(rt.load64(p + 368))
+        c_void.free(rt.load64(p + 488))
+        sys_free(p)
+    }
+}
+
+@private_kernel
+fn pw_attach(p: u64, dict: u64) -> bool noalloc {
+    let plan = rt.load64(p + 80)
+    let core = rt.load64(p + 456)
+    let add = pw_interface(core, rt.global(pw_core_type), 8)
+    let get = pw_interface(core, rt.global(pw_core_type), 48)
+    let mut ok = false
+    if add != 0 && get != 0 {
+        let data = rt.load64(core + 24)
+        rt.store64(p + 688, rt.load64(plan + 32))
+        if (sys_call(add, data, p + 512, p + 656, p, 0, 0, 0, 0) & 0x80000000) == 0 {
+            let registry = sys_call(get, data, 3, 0, 0, 0, 0, 0, 0)
+            rt.store64(p + 464, registry)
+            let listen = pw_interface(registry, rt.global(pw_reg_type), 8)
+            rt.store64(p + 744, rt.load64(plan + 40))
+            if listen != 0
+                && (
+                    sys_call(listen, rt.load64(registry + 24), p + 560, p + 728, p, 0, 0, 0, 0)
+                        & 0x80000000
+                )
+                    == 0 {
+                let props = sys_word(plan, 6, dict)
+                if props != 0 {
+                    let stream = sys_invoke(plan, 13, core, rt.global(pw_name), props, 0, 0, 0)
+                    rt.store64(p + 432, stream)
+                    if stream != 0 {
+                        rt.store32(p + 752, 2)
+                        rt.store64(p + 768, rt.load64(plan + 16))
+                        rt.store64(p + 792, rt.load64(plan + 24))
+                        rt.store64(p + 816, rt.load64(plan + 8))
+                        let attached = sys_invoke(plan, 8, stream, p + 608, p + 752, p, 0, 0)
+                        ok = true
+                    }
+                }
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn pw_open(rows: u64, plan: u64) -> u64 noalloc {
+    let mut result = 0
+    if sys_exact(rows + 64, 4, 1) {
+        let status = rt.load64(rows + 64)
+        rt.store32(status, sys_err(2))
+        let cap = rt.load64(rows + 32)
+        let dir = rt.load32(rows + 16)
+        if dir <= 1 && cap > 0 && cap <= 480000 && sys_loan(rows + 48, 1, 0x100000) {
+            let dict = pw_dict(rt.load64(rows + 48), rt.load64(rows + 56))
+            if dict != 0 {
+                let p = pcm_new(plan, 10, dir, cap)
+                if p != 0 {
+                    rt.store64(p + 8, rt.ptr(pw_process))
+                    rt.store64(p + 16, rt.ptr(pw_state))
+                    rt.store64(p + 24, rt.ptr(pw_format))
+                    rt.store64(p + 32, rt.ptr(pw_error))
+                    rt.store64(p + 40, rt.ptr(pw_remove))
+                    rt.store64(p + 360, rt.load64(rows))
+                    let events = c.calloc(32, 65576)
+                    rt.store64(p + 368, events)
+                    pw_user(plan, true)
+                    let loop0 = sys_word(plan, 18, rt.global(pw_name))
+                    rt.store64(p + 440, loop0)
+                    if events != 0 && loop0 != 0 {
+                        rt.zero(events, 32 * 65576)
+                        let base = sys_word(plan, 16, loop0)
+                        let ctx = sys_word(plan, 2, base)
+                        rt.store64(p + 448, ctx)
+                        if ctx != 0 {
+                            rt.store64(p + 456, sys_word(plan, 0, ctx))
+                            if pw_attach(p, dict) && (sys_word(plan, 19, loop0) & 0x80000000) == 0 {
+                                rt.store64(p + 472, 1)
+                                rt.store32(status, 0)
+                                result = p
+                            }
+                        }
+                    }
+                    if result == 0 {
+                        pw_release(p)
+                    }
+                }
+                c_void.free(dict)
+            }
+        }
+    }
+    result
+}
+
+const pw_keys: Inline[u64, 5] = [1, 2, 0x10001, 0x10003, 0x10004]
+
+const pw_values: Inline[u64, 5] = [1, 1, 0x11b, 48000, 1]
+
+@private_kernel
+fn pw_param(data: u64, dir: u64) -> bool noalloc {
+    let mut ok = rt.load32(data) == 160
+        && rt.load32(data + 4) == 15
+        && rt.load32(data + 8) == 0x40003
+        && rt.load32(data + 12) == 3
+    let mut i = 0
+    while i < 5 && ok {
+        let a = data + 16 + i * 24
+        let key = rt.load64(rt.global(pw_keys) + i * 8)
+        let val = if i == 4 {
+            1 + dir
+        } else {
+            rt.load64(rt.global(pw_values) + i * 8)
+        }
+        let typ = if i < 3 {
+            3
+        } else {
+            4
+        }
+        ok = rt.load64(a) == key
+            && rt.load32(a + 8) == 4
+            && rt.load32(a + 12) == typ
+            && rt.load32(a + 16) == val
+        i = i + 1
+    }
+    ok
+        && rt.load64(data + 136) == 0x10005
+        && rt.load32(data + 144) == 12 + 4 * dir
+        && rt.load32(data + 148) == 13
+        && rt.load64(data + 152) == 0x300000004
+        && rt.load32(data + 160) == 2 + dir
+        && (dir == 0 || rt.load32(data + 164) == 4)
+}
+
+@private_kernel
+fn pw_connect(p: u64, row: u64) -> u64 noalloc {
+    let plan = rt.load64(p + 80)
+    let dir = rt.load64(p + 264)
+    let mut status = sys_err(2)
+    if rt.load64(p + 112) == 0
+        && rt.load64(p + 488) == 0
+        && rt.load32(row) == 0xffffffff
+        && rt.load32(row + 16) == 149
+        && sys_exact(row + 32, 1, 168)
+        && pw_param(rt.load64(row + 32), dir) {
+        let payload = c.calloc(1, 168)
+        if payload != 0 {
+            rt.copy(payload, rt.load64(row + 32), 168)
+            rt.store64(p + 488, payload)
+            let loop0 = rt.load64(p + 440)
+            let locked = sys_word(plan, 17, loop0)
+            status = sys_status(sys_invoke(
+                plan,
+                9,
+                rt.load64(p + 432),
+                dir,
+                0xffffffff,
+                149,
+                p + 488,
+                1,
+            ))
+            if status == 0 {
+                rt.store64(p + 480, 1)
+            }
+            let unlocked = sys_word(plan, 21, loop0)
+        }
+    }
+    status
+}
+
+// HAL conversion uses the package's two-sample delay line. Exact unsigned
+// conversion below 2^23 avoids any dependency on compiler conversion helpers.
+@private_kernel
+fn hal_float(bits: u64) -> f32 noalloc {
+    let a = rt.stack_alloc(4, 4)
+    rt.store32(a, bits)
+    rt.borrow(SysFloat, a).x
+}
+
+@private_kernel
+fn hal_bits(x: f32) -> u64 noalloc {
+    let a = rt.stack_alloc(4, 4)
+    let v = rt.borrow_mut(SysFloat, a)
+    v.x = x
+    rt.load32(a)
+}
+
+@private_kernel
+fn hal_mix(a: u64, b: u64, pos: u64, total: u64) -> u64 noalloc {
+    if pos == 0 {
+        a
+    } else if pos == total {
+        b
+    } else {
+        let x = hal_float(0x4b000000 + pos) - 8388608.0f32
+        let y = hal_float(0x4b000000 + total) - 8388608.0f32
+        let t = x / y
+        hal_bits(hal_float(a) * (1.0f32 - t) + hal_float(b) * t)
+    }
+}
+
+@private_kernel
+fn hal_frame(p: u64, data: u64) noalloc {
+    let rate = rt.load64(p + 368)
+    if rate == 48000 {
+        pcm_render(p, data, 1)
+    } else {
+        let mut phase = rt.load64(p + 376) + 48000
+        while phase >= rate {
+            phase = phase - rate
+            rt.store64(p + 384, rt.load64(p + 392))
+            pcm_render(p, p + 392, 1)
+        }
+        rt.store64(p + 376, phase)
+        rt.store32(data, hal_mix(rt.load32(p + 384), rt.load32(p + 392), phase, rate))
+        rt.store32(data + 4, hal_mix(rt.load32(p + 388), rt.load32(p + 396), phase, rate))
+    }
+}
+
+@private_kernel
+fn hal_input(p: u64, sample: u64) noalloc {
+    let rate = rt.load64(p + 368)
+    let mut phase = rt.load64(p + 376) + 48000
+    let frame = rt.stack_alloc(4, 4)
+    while phase >= rate {
+        phase = phase - rate
+        rt.store32(frame, hal_mix(rt.load32(p + 392), sample, 48000 - phase, 48000))
+        pcm_count(p, 2, 1 - pcm_move(p, frame, 1, true, false))
+        pcm_count(p, 4, 1)
+    }
+    rt.store32(p + 392, sample)
+    rt.store64(p + 376, phase)
+}
+
+@private_kernel
+fn hal_period(p: u64, abl: u64, output: bool) -> u64 noalloc {
+    let count = rt.load64(p + 400)
+    let mut ok = abl != 0 && rt.load32(abl) == count
+    let mut i = 0
+    let mut frames = 0
+    if ok {
+        while i < count {
+            let item = abl + 8 + 16 * i
+            let channels = rt.load32(p + 512 + 4 * i)
+            let data = rt.load64(item + 8)
+            let n = rt.load32(item + 4)
+            let stride = channels * 4
+            if !sys_span(data, n, 0, n) || n == 0 || n > stride * 16384 {
+                ok = false
+            } else {
+                if output {
+                    rt.zero(data, n)
+                }
+                if i == 0 {
+                    frames = sys_div(n, stride)
+                }
+                if rt.load32(item) != channels || n != stride * frames {
+                    ok = false
+                }
+            }
+            i = i + 1
+        }
+    }
+    if ok {
+        frames
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn hal_transfer(p: u64, abl: u64, frames: u64, output: bool) noalloc {
+    let samples = rt.stack_alloc(8, 8)
+    let stride = rt.load32(abl + 8) * 4
+    let left = rt.load64(abl + 16)
+    let separate = stride == 4 && rt.load64(p + 400) > 1
+    let right = if separate {
+        rt.load64(abl + 32)
+    } else if stride > 4 {
+        left + 4
+    } else {
+        0
+    }
+    let step = if separate {
+        rt.load32(abl + 24) * 4
+    } else {
+        stride
+    }
+    let mut i = 0
+    while i < frames {
+        let a = left + i * stride
+        let b = right + i * step
+        if output {
+            hal_frame(p, samples)
+            if right == 0 {
+                rt.store32(a, hal_mix(rt.load32(samples), rt.load32(samples + 4), 1, 2))
+            } else {
+                rt.store32(a, rt.load32(samples))
+                rt.store32(b, rt.load32(samples + 4))
+            }
+        } else {
+            let x = rt.load32(a)
+            hal_input(
+                p,
+                if right == 0 {
+                    x
+                } else {
+                    hal_mix(x, rt.load32(b), 1, 2)
+                },
+            )
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn hal_io(
+    device: u64,
+    now: u64,
+    input: u64,
+    input_time: u64,
+    out: u64,
+    out_time: u64,
+    p: u64,
+) -> u64 noalloc {
+    let output = rt.load64(p + 264) == 1
+    let abl = if output {
+        out
+    } else {
+        input
+    }
+    let active = pcm_begin(p)
+    let frames = hal_period(p, abl, output)
+    if active {
+        if (device & 0xffffffff) != rt.load64(p + 360) || frames == 0 {
+            pcm_lost(p)
+        } else if rt.atomic_load64(p + 96, Acquire) != 0
+            && rt.atomic_load64(p + 104, Acquire) == 0 {
+            hal_transfer(p, abl, frames, output)
+        }
+        pcm_end(p)
+    }
+    sys_leave(p)
+    0
+}
+
+@private_kernel
+fn hal_stop(p: u64) -> u64 noalloc {
+    let mut code = 0
+    sys_close(p)
+    if rt.load64(p + 416) != 0 {
+        code = sys_status(sys_invoke(
+            rt.load64(p + 80),
+            3,
+            rt.load64(p + 360),
+            rt.load64(p + 408),
+            0,
+            0,
+            0,
+            0,
+        ))
+        if code == 0 {
+            sys_drain(p)
+            rt.store64(p + 416, 0)
+        }
+    }
+    code
+}
+
+@private_kernel
+fn hal_destroy(p: u64) -> u64 noalloc {
+    let mut code = hal_stop(p)
+    let id = rt.load64(p + 408)
+    if code == 0 && id != 0 {
+        code = sys_status(sys_invoke(rt.load64(p + 80), 1, rt.load64(p + 360), id, 0, 0, 0, 0))
+        if code == 0 {
+            sys_drain(p)
+            rt.store64(p + 408, 0)
+            rt.store64(p + 112, 1)
+        }
+    }
+    code
+}
+
+@private_kernel
+fn hal_release(p: u64) noalloc {
+    if hal_destroy(p) != 0 && hal_destroy(p) != 0 {
+        stop(103)
+    } else {
+        sys_free(p)
+    }
+}
+
+@private_kernel
+fn hal_create(rows: u64, plan: u64) -> u64 noalloc {
+    let mut result = 0
+    if sys_exact(rows + 80, 4, 1) {
+        let status = rt.load64(rows + 80)
+        rt.store32(status, sys_err(2))
+        let device = rt.load32(rows)
+        let dir = rt.load32(rows + 16)
+        let rate = rt.load32(rows + 32)
+        let widths = rt.load64(rows + 48)
+        let count = rt.load64(rows + 56)
+        let capacity = rt.load64(rows + 64)
+        let mut valid = device != 0
+            && dir <= 1
+            && rate >= 8000
+            && rate <= 192000
+            && capacity > 0
+            && capacity <= 65536
+            && count != 0
+            && sys_loan(rows + 48, 4, 64)
+        let mut i = 0
+        let mut total = 0
+        while valid && i < count {
+            let width = rt.load32(widths + 4 * i)
+            total = total + width
+            valid = width > 0 && total <= 64
+            i = i + 1
+        }
+        if valid {
+            let p = pcm_new(plan, 20, dir, capacity)
+            if p != 0 {
+                rt.store64(p + 8, rt.ptr(hal_io))
+                rt.store64(p + 360, device)
+                rt.store64(p + 368, rate)
+                rt.store64(p + 400, count)
+                rt.copy(p + 512, widths, count * 4)
+                let code = sys_invoke(plan, 0, device, rt.load64(plan + 8), p, p + 408, 0, 0)
+                if (code & 0xffffffff) == 0 && rt.load64(p + 408) != 0 {
+                    rt.store32(status, 0)
+                    result = p
+                } else {
+                    if (code & 0xffffffff) != 0 {
+                        rt.store32(status, code)
+                    }
+                    hal_release(p)
+                }
+            }
+        }
+    }
+    result
+}
+
+@private_kernel
+fn hal_usage(p: u64, row: u64) -> u64 noalloc {
+    let addr = rt.load64(row)
+    let raw = rt.load64(row + 16)
+    let len = rt.load64(row + 24)
+    let scope = if rt.load64(p + 264) == 1 {
+        0x696e7074
+    } else {
+        0x6f757470
+    }
+    let mut code = sys_err(2)
+    if rt.load64(p + 408) != 0
+        && rt.load64(p + 416) == 0
+        && sys_exact(row, 4, 3)
+        && sys_loan(row + 16, 1, 16384)
+        && len >= 12
+        && rt.load32(addr) == 0x73757365
+        && rt.load32(addr + 4) == scope
+        && rt.load32(addr + 8) == 0
+        && len == 12 + rt.load32(raw + 8) * 4 {
+        let mut i = 12
+        while i < len && rt.load32(raw + i) == 0 {
+            i = i + 4
+        }
+        if i == len {
+            let usage = c.calloc(1, len)
+            if usage != 0 {
+                rt.store64(usage, rt.load64(p + 408))
+                rt.store32(usage + 8, rt.load32(raw + 8))
+                code = sys_status(sys_invoke(
+                    rt.load64(p + 80),
+                    4,
+                    rt.load64(p + 360),
+                    addr,
+                    0,
+                    0,
+                    len,
+                    usage,
+                ))
+                c_void.free(usage)
+            }
+        }
+    }
+    code
+}
+
+@private_kernel
+fn hal_start(p: u64) -> u64 noalloc {
+    let mut code = sys_err(2)
+    if rt.load64(p + 408) != 0
+        && rt.load64(p + 416) == 0
+        && rt.atomic_load64(p + 104, Acquire) == 0 {
+        // Reopen only a stopped and fully drained registration.
+        sys_drain(p)
+        rt.atomic_store64(p, 0, Release)
+        rt.atomic_store64(p + 96, 1, Release)
+        code = sys_status(sys_invoke(
+            rt.load64(p + 80),
+            2,
+            rt.load64(p + 360),
+            rt.load64(p + 408),
+            0,
+            0,
+            0,
+            0,
+        ))
+        if code == 0 {
+            rt.store64(p + 416, 1)
+        } else {
+            sys_close(p)
+        }
+    }
+    code
+}
+
+@private_kernel
+fn hal_property(rows: u64, plan: u64, op: u64) -> u64 noalloc {
+    let obj = rt.load32(rows)
+    let addr = rt.load64(rows + 16)
+    let size = rt.load64(rows + 32)
+    let mut result = if op == 29 {
+        0
+    } else {
+        sys_err(2)
+    }
+    if sys_exact(rows + 32, 4, 1) {
+        if op == 29 {
+            rt.store32(size, sys_err(2))
+        }
+        if sys_exact(rows + 16, 4, 3) && obj != 0 && rt.load32(addr + 8) == 0 {
+            let key = rt.load32(addr)
+            let scope = rt.load32(addr + 4)
+            let text = key == 0x6c6e616d || key == 0x75696420
+            let config = key == 0x736c6179
+            let device = key == 0x64657623 || key == 0x64496e20 || key == 0x644f7574
+            let allowed = if config || key == 0x73746d23 {
+                scope == 0x696e7074 || scope == 0x6f757470
+            } else {
+                scope == 0x676c6f62
+                    && (
+                        text
+                            || device && obj == 1
+                            || key == 0x6c69766e
+                            || key == 0x6e737274
+                            || key == 0x73666d74
+                    )
+            }
+            if allowed && op == 32 {
+                result = sys_status(sys_invoke(plan, 0, obj, addr, 0, 0, size, 0))
+                if result == 0 && rt.load32(size) > 16384 {
+                    result = sys_err(3)
+                }
+            } else if allowed && text && op == 29 {
+                let p = sys_new(plan, 29, 128)
+                if p != 0 {
+                    let bytes0 = rt.stack_alloc(4, 4)
+                    rt.store32(bytes0, 8)
+                    let code = sys_status(sys_invoke(plan, 0, obj, addr, 0, 0, bytes0, p + 120))
+                    if code == 0 && rt.load32(bytes0) == 8 && rt.load64(p + 120) != 0 {
+                        rt.store32(size, 0)
+                        result = p
+                    } else {
+                        if code != 0 {
+                            rt.store32(size, code)
+                        }
+                        sys_free(p)
+                    }
+                }
+            } else if allowed
+                && !text
+                && op == 33
+                && sys_loan(rows + 48, 1, 16384)
+                && rt.load32(size) <= rt.load64(rows + 56) {
+                let cap = rt.load32(size)
+                let buf = c.calloc(1, cap + 8)
+                if buf != 0 {
+                    result = sys_status(sys_invoke(plan, 0, obj, addr, 0, 0, size, buf))
+                    let n = rt.load32(size)
+                    if result == 0 && n > cap {
+                        result = sys_err(3)
+                    }
+                    if result == 0 && config {
+                        if n < 8 || 8 + rt.load32(buf) * 16 != n {
+                            result = sys_err(3)
+                        } else {
+                            let mut i = 16
+                            while i < n {
+                                rt.store64(buf + i, 0)
+                                i = i + 16
+                            }
+                        }
+                    }
+                    if result == 0 {
+                        rt.copy(rt.load64(rows + 48), buf, n)
+                    }
+                    c_void.free(buf)
+                }
+            }
+        }
+    }
+    result
+}
+
+// Session rows contain token, native value, kind, parent and four private
+// words. Recycling a row assigns a new serial. Logical mappings have a
+// separate nonoverlapping address space, including for offset zero.
+const sys_range: u64 = 0x4000000000000000
+
+@private_kernel
+fn gfx_case(p: u64, id: u64) -> u64 noalloc {
+    rt.load64(p + 80) + 576 + id * 80
+}
+
+@private_kernel
+fn gfx_find(p: u64, token: u64, kind: u64) -> u64 noalloc {
+    let index = token & 0x3fff
+    let row = p + 512 + index * 64
+    if token != 0
+        && index < rt.load64(p + 128)
+        && rt.load64(row) == token
+        && (kind == 0 || rt.load64(row + 16) == kind) {
+        row
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn gfx_lookup(p: u64, kind: u64, native: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut row = 0
+    while i < rt.load64(p + 128) && row == 0 {
+        let r = p + 512 + i * 64
+        if rt.load64(r + 16) == kind && (native == 0 || rt.load64(r + 8) == native) {
+            row = r
+        }
+        i = i + 1
+    }
+    row
+}
+
+@private_kernel
+fn gfx_reserve(p: u64, kind: u64, parent: u64) -> u64 noalloc {
+    let mut index = rt.load64(p + 128)
+    let mut row = rt.load64(p + 136)
+    if row != 0 {
+        rt.store64(p + 136, rt.load64(row + 56))
+        index = (row - p - 512) >> 6
+        rt.store64(row + 56, 0)
+    } else if index < 16384 {
+        row = p + 512 + index * 64
+        rt.store64(p + 128, index + 1)
+    }
+    if row != 0 {
+        let serial = rt.atomic_fetch_add64(rt.global(sys_serial), 1, Relaxed) + 1
+        rt.store64(row, (serial << 14) | index)
+        rt.store64(row + 16, kind)
+        rt.store64(row + 24, parent)
+    }
+    row
+}
+
+@private_kernel
+fn gfx_forget(p: u64, row: u64) noalloc {
+    rt.zero(row, 64)
+    rt.store64(row + 56, rt.load64(p + 136))
+    rt.store64(p + 136, row)
+}
+
+@private_kernel
+fn gfx_mapping(p: u64, kind: u64, address: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut found = 0
+    while i < rt.load64(p + 128) && found == 0 {
+        let r = p + 512 + i * 64
+        let start = rt.load64(r + 32)
+        if rt.load64(r + 16) == kind
+            && address >= start
+            && sys_span(start, rt.load64(r + 40), address - start, n) {
+            found = r
+        }
+        i = i + 1
+    }
+    found
+}
+
+@private_kernel
+fn gfx_map(row: u64, native: u64, n: u64) -> u64 noalloc {
+    let base = rt.atomic_fetch_add64(rt.global(sys_range), (n + 15) & 0xfffffffffffffff8, Relaxed)
+    rt.store64(row + 8, native)
+    rt.store64(row + 32, base)
+    rt.store64(row + 40, n)
+    base
+}
+
+@private_kernel
+fn gfx_open(plan: u64, kind: u64) -> u64 noalloc {
+    let mut p = sys_new(plan, kind, 512 + 16384 * 64)
+    if p != 0 && kind == 1 && rt.load64(plan + 8) != 0 {
+        let queue = c.calloc(64, 65632)
+        if queue == 0 {
+            sys_free(p)
+            p = 0
+        } else {
+            rt.zero(queue, 64 * 65632)
+            rt.store64(p + 8, rt.ptr(wl_dispatch))
+            rt.store64(p + 144, queue)
+            let mut id = 214
+            while id <= 221 {
+                let r = gfx_reserve(p, id, 0)
+                if id < 220 {
+                    rt.store64(r + 8, rt.load64(rt.load64(gfx_case(p, id))))
+                } else if id == 220 {
+                    rt.store64(r + 8, rt.load64(plan + 8))
+                } else {
+                    rt.store64(r + 8, p)
+                }
+                rt.store64(p + 256 + (id - 214) * 8, rt.load64(r))
+                id = id + 1
+            }
+        }
+    }
+    p
+}
+
+@private_kernel
+fn wl_event_arg(p: u64, rec: u64, kind: u64, value: u64, at: u64, nullable: bool) -> bool noalloc {
+    let mut ok = true
+    let mut word = value & 0xffffffff
+    if kind == 111 {
+        let obj = gfx_lookup(p, 213, value)
+        if value == 0 && nullable {
+            word = 0
+        } else if value == 0 || obj == 0 {
+            ok = false
+        } else {
+            word = rt.load64(obj)
+        }
+    } else if kind == 115 {
+        word = 0
+        if value == 0 {
+            ok = nullable
+        } else {
+            let mut n = 0
+            while n < 65536 && rt.load8(value + n) != 0 {
+                n = n + 1
+            }
+            ok = n <= 65535 && rt.load64(rec + 32) == 0 && sys_text(value, n)
+            if ok {
+                rt.copy(rec + 96, value, n)
+                rt.store64(rec + 32, n)
+            }
+        }
+    } else if kind == 97 {
+        word = 0
+        ok = if value == 0 {
+            nullable
+        } else {
+            rt.load64(value) <= 65535 && (rt.load64(value) == 0 || rt.load64(value + 16) != 0)
+        }
+    } else if kind == 104 {
+        ok = word <= 0x7fffffff && rt.load64(rec + 88) == 0
+        if ok {
+            rt.store64(rec + 88, word + 1)
+        }
+    } else {
+        ok = kind == 105 || kind == 117 || kind == 102
+    }
+    if ok {
+        rt.store64(rec + 40 + at * 8, word)
+    }
+    ok
+}
+
+@private_kernel
+fn wl_dispatch(p: u64, target: u64, opcode: u64, message: u64, args: u64) -> u64 noalloc {
+    let ts = rt.stack_alloc(16, 8)
+    let plan = rt.load64(p + 80)
+    let clock = sys_invoke(plan, 2, 1, ts, 0, 0, 0, 0)
+    let producer = rt.atomic_load64(p + 152, Relaxed)
+    let rec = rt.load64(p + 144) + (producer & 63) * 65632
+    let proxy = gfx_lookup(p, 213, target)
+    let full = producer - rt.atomic_load64(p + 160, Acquire) >= 64
+    let mut ok = !full && target != 0 && proxy != 0 && message != 0 && (clock & 0xffffffff) == 0
+    let mut fd = 0
+    if ok {
+        rt.zero(rec, 96)
+        rt.store64(rec, rt.load64(proxy))
+        rt.store64(rec + 8, opcode & 0xffffffff)
+        rt.store64(rec + 16, rt.load64(ts) * 1000000000 + rt.load64(ts + 8))
+        let sig = rt.load64(message + 8)
+        let mut i = 0
+        let mut count = 0
+        let mut nullable = false
+        let mut version = 0
+        ok = sig != 0
+        while ok && i < 24 && rt.load8(sig + i) != 0 {
+            let ch = rt.load8(sig + i)
+            if ch >= 48 && ch <= 57 && count == 0 && !nullable {
+                version = version * 10 + ch - 48
+                ok = version <= 1
+            } else if ch == 63 && !nullable {
+                nullable = true
+            } else {
+                ok = args != 0
+                    && count < 6
+                    && wl_event_arg(p, rec, ch, rt.load64(args + 8 * count), count, nullable)
+                nullable = false
+                count = count + 1
+            }
+            i = i + 1
+        }
+        ok = ok && i < 24 && !nullable
+        rt.store64(rec + 24, count)
+        fd = rt.load64(rec + 88)
+    }
+    if ok {
+        rt.atomic_store64(p + 152, producer + 1, Release)
+    } else {
+        if fd == 0
+            && args != 0
+            && proxy != 0
+            && rt.load64(proxy + 40) == 215
+            && (opcode & 0xffffffff) == 0 {
+            fd = rt.load32(args + 8) + 1
+        }
+        if fd != 0 && fd <= 0x80000000 {
+            let closed = sys_word(plan, 3, fd - 1)
+        }
+        rt.atomic_store64(p + 168, 1, Release)
+    }
+    sys_leave(p)
+    0
+}
+
+@private_kernel
+fn wl_next(p: u64, row: u64) -> u64 noalloc {
+    let mut status = sys_err(2)
+    if rt.load64(row) != 0
+        && rt.load64(row) == rt.load64(p + 312)
+        && sys_exact(row + 16, 8, 5)
+        && sys_loan(row + 32, 8, 0xffffffff)
+        && sys_loan(row + 48, 1, 0xffffffff) {
+        let i = rt.atomic_load64(p + 160, Relaxed)
+        let header = rt.load64(row + 16)
+        rt.zero(header, 40)
+        if rt.atomic_load64(p + 168, Acquire) != 0 {
+            status = sys_err(1)
+        } else if i == rt.atomic_load64(p + 152, Acquire) {
+            status = 0
+        } else {
+            let rec = rt.load64(p + 144) + (i & 63) * 65632
+            rt.copy(header, rec, 40)
+            let argc = rt.load64(rec + 24)
+            let n = rt.load64(rec + 32)
+            status = sys_err(3)
+            if argc <= rt.load64(row + 40) && n <= rt.load64(row + 56) {
+                let fd = rt.load64(rec + 88)
+                let held = if fd == 0 {
+                    0
+                } else {
+                    gfx_reserve(p, 101, 0)
+                }
+                if fd != 0 && held == 0 {
+                    status = sys_err(1)
+                } else {
+                    if held != 0 {
+                        rt.store64(held + 8, fd)
+                        rt.store64(held + 32, rt.load64(rec + 56))
+                        rt.store64(rec + 88, 0)
+                    }
+                    rt.copy(rt.load64(row + 32), rec + 40, argc * 8)
+                    rt.copy(rt.load64(row + 48), rec + 96, n)
+                    rt.atomic_store64(p + 160, i + 1, Release)
+                    status = 1
+                }
+            }
+        }
+    }
+    status
+}
+
+// Offsets are patched only in owned aligned copies. Consume the next
+// expected relocation, rejecting duplicates, omissions and arbitrary fields.
+type PacketLinks {
+    data: u64,
+    len: u64,
+    next: u64,
+    left: u64
+}
+
+@private_kernel
+fn gfx_link(cursor: u64, at: u64, to: u64) -> bool noalloc {
+    let l = rt.borrow_mut(PacketLinks, cursor)
+    let ok = l.left != 0
+        && rt.load64(l.next) == at
+        && at + 8 <= l.len
+        && to < l.len
+        && rt.load64(l.data + at) == to
+    if ok {
+        rt.store64(l.data + at, l.data + to)
+        l.next = l.next + 8
+        l.left = l.left - 1
+    }
+    ok
+}
+
+@private_kernel
+fn gfx_string(cursor: u64, at: u64, start: u64, signature: bool) -> u64 noalloc {
+    let l = rt.borrow(PacketLinks, cursor)
+    let mut ok = gfx_link(cursor, at, start)
+    let mut i = start
+    let mut argc = 0
+    let mut optional = false
+    while ok && i < l.len && rt.load8(l.data + i) != 0 {
+        let ch = rt.load8(l.data + i)
+        if signature {
+            if ch == 63 && !optional {
+                optional = true
+            } else {
+                ok = argc < 6
+                    && (
+                        ch == 111
+                            || !optional
+                                && (
+                                    ch == 105
+                                        || ch == 117
+                                        || ch == 110
+                                        || ch == 97
+                                        || ch == 102
+                                        || ch == 115
+                                )
+                    )
+                argc = argc + 1
+                optional = false
+            }
+        } else {
+            ok = ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 95
+        }
+        i = i + 1
+    }
+    if ok && i < l.len && !optional && (signature || i > start) {
+        i + 1
+    } else {
+        0
+    }
+}
+
+// ProtocolUpload appends each interface name, aligned message vector and
+// its strings in order. All message type vectors share six NULL entries.
+@private_kernel
+fn wl_upload(cursor: u64) -> bool noalloc {
+    let data = rt.load64(cursor)
+    let n = rt.load64(cursor + 8)
+    let mut ok = n >= 328
+    let mut next = 328
+    let mut i = 280
+    while ok && i < 328 {
+        ok = rt.load64(data + i) == 0
+        i = i + 8
+    }
+    i = 0
+    while i < 7 && ok {
+        let item = i * 40
+        next = gfx_string(cursor, item, next, false)
+        ok = next != 0 && rt.load32(data + item + 8) == 1
+        let mut side = 0
+        while ok && side < 2 {
+            let at = item + 16 + side * 16
+            let count = rt.load32(data + at - 4 - side * 4)
+            let base = (next + 7) & 0xfffffffffffffff8
+            if count == 0 {
+                ok = rt.load64(data + at) == 0
+            } else {
+                next = base + count * 24
+                ok = count <= 16 && next <= n && gfx_link(cursor, at, base)
+                let mut k = 0
+                while k < count && ok {
+                    let msg = base + k * 24
+                    next = gfx_string(cursor, msg, next, false)
+                    if next != 0 {
+                        next = gfx_string(cursor, msg + 8, next, true)
+                    }
+                    ok = next != 0 && gfx_link(cursor, msg + 16, 280)
+                    k = k + 1
+                }
+            }
+            side = side + 1
+        }
+        i = i + 1
+    }
+    ok && next == n && rt.load64(cursor + 24) == 0
+}
+
+@private_kernel
+fn gfx_call(slot: u64, a: u64) -> u64 noalloc {
+    sys_call(
+        slot,
+        rt.load64(a),
+        rt.load64(a + 8),
+        rt.load64(a + 16),
+        rt.load64(a + 24),
+        rt.load64(a + 32),
+        rt.load64(a + 40),
+        rt.load64(a + 48),
+        rt.load64(a + 56),
+    )
+}
+
+@private_kernel
+fn wl_flush(p: u64, display: u64) -> u64 noalloc {
+    let v = sys_call(rt.load64(gfx_case(p, 206)), rt.load64(display + 8), 0, 0, 0, 0, 0, 0, 0)
+        & 0xffffffff
+    let blocked = v == 0xffffffff && rt.errno() == 11
+    rt.store64(
+        display + 48,
+        if blocked {
+            1
+        } else {
+            0
+        },
+    )
+    if v == 0xffffffff && !blocked {
+        0xfffffffe
+    } else {
+        v
+    }
+}
+
+@private_kernel
+fn wl_poll(p: u64, data: u64, out: u64) -> bool noalloc {
+    let display = gfx_lookup(p, 202, 0)
+    let events = rt.load32(data + 4)
+    let plan = rt.load64(p + 80)
+    let ok = display != 0
+        && (events == 1 || events == 5)
+        && rt.load64(display + 32) == rt.load32(data) + 1
+        && rt.load64(display + 40) == 1
+    if ok {
+        let blocked = rt.load64(display + 48) != 0
+        rt.store32(
+            data + 4,
+            if blocked {
+                5
+            } else {
+                1
+            },
+        )
+        let mut code = sys_invoke(plan, 4, data, 1, 0, 0, 0, 0) & 0xffffffff
+        let flags = rt.load16(data + 6)
+        if code == 1 && (flags & 4) != 0 && blocked {
+            if wl_flush(p, display) == 0xfffffffe {
+                code = 0xffffffff
+            } else if (flags & 0x39) == 0 {
+                code = 0
+            }
+            rt.store16(data + 6, flags & 0xfffb)
+        }
+        if code == 1 && (flags & 0x39) == 1 {
+            rt.store64(display + 40, 2)
+        }
+        rt.store64(out, code)
+    }
+    ok
+}
+
+@private_kernel
+fn wl_memory(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
+    let first = rt.load64(a)
+    let n = rt.load64(a + 8)
+    let data = rt.load64(cursor)
+    let len = rt.load64(cursor + 8)
+    let plan = rt.load64(p + 80)
+    let mut ok = false
+    if id == 103 && first >= 328 && first <= 65536 && gfx_lookup(p, 103, 0) == 0 {
+        let r = gfx_reserve(p, 103, 0)
+        if r != 0 {
+            rt.store64(out, gfx_map(r, 0, first))
+            ok = true
+        }
+    } else if id == 109 && rt.load64(a + 16) == len {
+        let r = gfx_mapping(p, 103, first, len)
+        if r != 0 && rt.load64(r + 8) == 0 && rt.load64(r + 40) == len {
+            let buf = c.calloc(1, len)
+            if buf != 0 {
+                rt.copy(buf, data, len)
+                rt.store64(cursor, buf)
+                ok = wl_upload(cursor)
+                if ok {
+                    rt.store64(r + 8, buf)
+                } else {
+                    c_void.free(buf)
+                }
+                rt.store64(cursor, data)
+            }
+        }
+    } else if id == 102 || id == 106 {
+        let r = gfx_mapping(
+            p,
+            if id == 102 {
+                103
+            } else {
+                105
+            },
+            first,
+            1,
+        )
+        if r != 0 && rt.load64(r + 32) == first {
+            if id == 102 && gfx_lookup(p, 213, 0) == 0 {
+                c_void.free(rt.load64(r + 8))
+                gfx_forget(p, r)
+                ok = true
+            } else if id == 106 && n == rt.load64(r + 40) {
+                let rc = sys_invoke(plan, 6, rt.load64(r + 8), n, 0, 0, 0, 0) & 0xffffffff
+                rt.store64(out, rc)
+                if rc == 0 {
+                    gfx_forget(p, r)
+                }
+                ok = true
+            }
+        }
+    } else if id == 107 && len == 8 {
+        ok = wl_poll(p, data, out)
+    } else if id == 101 || id == 105 {
+        let fd = if id == 101 {
+            first
+        } else {
+            rt.load64(a + 32)
+        }
+        let held = gfx_lookup(p, 101, fd + 1)
+        if held != 0 && fd <= 0x7fffffff {
+            if id == 101 {
+                rt.store64(out, sys_word(plan, 3, fd) & 0xffffffff)
+                gfx_forget(p, held)
+                ok = true
+            } else if n >= 2 && n == rt.load64(held + 32) {
+                let r = gfx_reserve(p, 105, 0)
+                if r != 0 {
+                    let mapped = sys_invoke(plan, 5, 0, n, 1, 2, fd, 0)
+                    if mapped == 0xffffffffffffffff {
+                        gfx_forget(p, r)
+                        rt.store64(out, mapped)
+                    } else {
+                        rt.store64(out, gfx_map(r, mapped, n))
+                    }
+                    ok = true
+                }
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn wl_child(from: u64, op: u64, role: u64) -> bool noalloc {
+    if from == 217 {
+        op == 0 && (role == 214 || role == 218 || role == 400 || role == 403 || role == 405)
+    } else if from == 214 {
+        op == 0 && role == 219
+    } else if from == 218 {
+        op == 0 && role == 216 || op == 1 && role == 215
+    } else if from == 400 {
+        op == 2 && role == 401
+    } else if from == 401 {
+        op == 1 && role == 402
+    } else if from == 403 {
+        op == 1 && role == 404
+    } else {
+        from == 405 && op == 1 && role == 406
+    }
+}
+
+@private_kernel
+fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
+    let token = rt.load64(a + 16)
+    let op = rt.load64(a + 8)
+    let data = rt.load64(cursor)
+    let n = rt.load64(cursor + 8)
+    let mut iface = 0
+    let mut role = 0
+    if token != 0 {
+        let entry = gfx_find(p, token, 0)
+        let arena = gfx_mapping(p, 103, token, 40)
+        if entry != 0 && rt.load64(entry + 16) >= 214 && rt.load64(entry + 16) <= 219 {
+            iface = rt.load64(entry + 8)
+            role = rt.load64(entry + 16)
+        } else if arena != 0 && rt.load64(arena + 8) != 0 {
+            let offset = token - rt.load64(arena + 32)
+            if offset <= 240 && (offset / 40) * 40 == offset {
+                iface = rt.load64(arena + 8) + offset
+                role = 400 + offset / 40
+            }
+        }
+    }
+    let from = rt.load64(proxy + 40)
+    let mut ok = token == 0 || iface != 0
+    let mut sig = 0
+    if rt.load64(proxy + 16) == 202 {
+        ok = ok && op == 1 && role == 217 && n == 16 && rt.load64(data) == 0
+    } else {
+        let native = rt.load64(proxy + 32)
+        ok = ok && native != 0 && op < rt.load32(native + 12)
+        if ok {
+            sig = rt.load64(rt.load64(native + 16) + op * 24 + 8)
+            ok = sig != 0
+                && (from != 217 || op == 0 && n > 41 && iface != 0 && rt.load64(data + 16) == 1)
+        }
+    }
+    let mut i = 0
+    let mut count = 0
+    let mut has_new = false
+    let mut nullable = false
+    while ok && sig != 0 && i < 24 && rt.load8(sig + i) != 0 {
+        let ch = rt.load8(sig + i)
+        let at = data + count * 8
+        if ch == 63 {
+            nullable = true
+        } else if ch >= 48 && ch <= 57 {
+            ok = count == 0 && ch == 49
+        } else if count >= 6 || (count + 1) * 8 > n {
+            ok = false
+        } else {
+            let v = rt.load64(at)
+            if ch == 111 {
+                let obj = gfx_find(p, v, 213)
+                let need = if from == 403 || from == 405 && count == 2 {
+                    216
+                } else {
+                    219
+                }
+                ok = obj != 0 && rt.load64(obj + 40) == need || v == 0 && nullable
+                if obj != 0 {
+                    rt.store64(at, rt.load64(obj + 8))
+                }
+            } else if ch == 110 {
+                ok = !has_new && iface != 0 && v == 0 && wl_child(from, op, role)
+                has_new = true
+            } else if ch == 115 {
+                ok = v
+                    == (
+                        if from == 217 {
+                            40
+                        } else {
+                            16
+                        }
+                    )
+                    && v < n
+                    && rt.load8(data + n - 1) == 0
+                    && sys_text(data + v, n - v - 1)
+                    && gfx_link(cursor, count * 8, v)
+                if ok && from == 217 {
+                    ok = sys_equal(data + v, rt.load64(iface), n - v)
+                }
+            } else {
+                ok = ch == 105 || ch == 117 || ch == 102
+            }
+            count = count + 1
+            nullable = false
+        }
+        i = i + 1
+    }
+    ok = ok && (sig == 0 || i < 24 && has_new == (iface != 0)) && rt.load64(cursor + 24) == 0
+    if ok {
+        let child = if iface == 0 {
+            0
+        } else {
+            gfx_reserve(p, 213, proxy)
+        }
+        ok = iface == 0 || child != 0
+        if ok {
+            rt.store64(a, rt.load64(proxy + 8))
+            rt.store64(a + 16, iface)
+            let native = gfx_call(rt.load64(gfx_case(p, 213)), a)
+            if child != 0 {
+                if native == 0 {
+                    gfx_forget(p, child)
+                } else {
+                    rt.store64(child + 8, native)
+                    rt.store64(child + 32, iface)
+                    rt.store64(child + 40, role)
+                    rt.store64(out, rt.load64(child))
+                }
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn wl_call(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
+    let slot = rt.load64(gfx_case(p, id))
+    let obj = gfx_find(p, rt.load64(a), 0)
+    let kind = if obj == 0 {
+        0
+    } else {
+        rt.load64(obj + 16)
+    }
+    let mut ok = false
+    if id < 200 {
+        ok = wl_memory(p, id, a, cursor, out)
+    } else if id >= 214 && id <= 221 {
+        rt.store64(out, rt.load64(p + 256 + (id - 214) * 8))
+        ok = true
+    } else if id == 213 && (kind == 202 || kind == 213) {
+        ok = wl_marshal(p, obj, a, cursor, out)
+    } else if id == 211
+        && kind == 213
+        && rt.load64(a + 8) == rt.load64(p + 304)
+        && rt.load64(a + 16) == rt.load64(p + 312) {
+        rt.store64(
+            out,
+            sys_call(slot, rt.load64(obj + 8), rt.load64(rt.load64(p + 80) + 8), p, 0, 0, 0, 0, 0)
+                & 0xffffffff,
+        )
+        ok = true
+    } else if id == 212 && kind == 213
+        || id == 302 && kind == 301
+        || id == 304 && kind == 303
+        || id == 307 && kind == 306 {
+        let done = sys_call(slot, rt.load64(obj + 8), 0, 0, 0, 0, 0, 0, 0)
+        gfx_forget(p, obj)
+        ok = true
+    } else if id == 202 && gfx_lookup(p, 202, 0) == 0
+        || id == 301
+        || id == 303 && kind == 301
+        || id == 306 && kind == 303 {
+        ok = true
+        if obj != 0 {
+            rt.store64(a, rt.load64(obj + 8))
+        }
+        if id == 303 {
+            let address = rt.load64(a + 8)
+            let r = gfx_mapping(p, 105, address, 1)
+            ok = r != 0
+                && address == rt.load64(r + 32)
+                && rt.load64(a + 16) == rt.load64(r + 40) - 1
+            if ok {
+                rt.store64(a + 8, rt.load64(r + 8))
+            }
+        }
+        if ok {
+            let r = gfx_reserve(p, id, 0)
+            ok = r != 0
+            if ok {
+                let native = gfx_call(slot, a)
+                if native == 0 {
+                    gfx_forget(p, r)
+                } else {
+                    rt.store64(r + 8, native)
+                    rt.store64(out, rt.load64(r))
+                }
+            }
+        }
+    } else if (id == 305 || id == 308) && kind == 306 {
+        rt.store64(a, rt.load64(obj + 8))
+        rt.store64(out, gfx_call(slot, a) & 0xffffffff)
+        ok = true
+    } else if id <= 210 && kind == 202 {
+        let prepared = rt.load64(obj + 40)
+        ok = if id == 201 {
+            prepared != 0
+        } else if id == 209 {
+            prepared == 2
+        } else {
+            prepared == 0 || id == 206
+        }
+        if id == 203 && gfx_lookup(p, 213, 0) != 0 {
+            ok = false
+        }
+        if ok && id == 206 {
+            rt.store64(out, wl_flush(p, obj))
+        } else if ok {
+            let rc = sys_call(slot, rt.load64(obj + 8), 0, 0, 0, 0, 0, 0, 0) & 0xffffffff
+            if id == 201 || id == 209 {
+                rt.store64(obj + 40, 0)
+            }
+            if id == 208 && rc == 0 {
+                rt.store64(obj + 40, 1)
+            }
+            if id == 207 && rc <= 0x7fffffff {
+                rt.store64(obj + 32, rc + 1)
+            }
+            if id == 203 {
+                gfx_forget(p, obj)
+            }
+            if id != 201 && id != 203 {
+                rt.store64(out, rc)
+            }
+        }
+    }
+    ok
+}
+
+type VkBias {
+    run: fn(u64, f32, f32, f32)
+}
+
+const vk_destroyed: Inline[
+    u64,
+    17,
+] = [31, 32, 34, 35, 36, 37, 39, 40, 41, 38, 42, 43, 44, 45, 46, 48, 47]
+
+@private_kernel
+fn vk_kind(id: u64, index: u64) -> u64 noalloc {
+    if index == 0 {
+        if id == 5 || id >= 8 && id <= 30 || id == 67 || id == 87 {
+            2
+        } else if id == 36 || id >= 75 && id <= 81 {
+            68
+        } else if id == 48 || id == 57 || id == 64 || id == 68 {
+            41
+        } else if id == 85 || id == 86 {
+            72
+        } else {
+            36
+        }
+    } else if id >= 49 && id <= 65 {
+        rt.load64(rt.global(vk_destroyed) + (id - 49) * 8)
+    } else if id == 1 {
+        if index == 1 {
+            47
+        } else {
+            45
+        }
+    } else if id == 6 || id == 7 {
+        if index == 2 {
+            4
+        } else if id == 6 {
+            31
+        } else {
+            39
+        }
+    } else if id == 9 || id == 23 {
+        42
+    } else if id == 11 {
+        38
+    } else if id == 13 && index == 2 || id == 14 && index == 1 || id == 74 {
+        39
+    } else if id == 24 || id == 30 || id == 82 {
+        43
+    } else if id == 69 {
+        32
+    } else if id == 70 || id == 84 || id == 89 {
+        4
+    } else if id == 73 || id == 86 {
+        37
+    } else if id >= 78 && id <= 81 {
+        48
+    } else if id == 83 {
+        47
+    } else {
+        31
+    }
+}
+
+@private_kernel
+fn vk_ancestor(r: u64, kind: u64) -> u64 noalloc {
+    let mut at = r
+    let mut depth = 0
+    while at != 0 && rt.load64(at + 16) != kind && depth < 8 {
+        at = rt.load64(at + 24)
+        depth = depth + 1
+    }
+    if at != 0 && rt.load64(at + 16) == kind {
+        at
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn vk_project(p: u64, root: u64, at: u64, kind: u64, nullable: bool) -> bool noalloc {
+    let value = rt.load64(at)
+    let obj = gfx_find(p, value, kind)
+    let mut ok = value == 0 && nullable
+    if obj != 0 && root != 0 && vk_ancestor(obj, rt.load64(root + 16)) == root {
+        rt.store64(at, rt.load64(obj + 8))
+        ok = true
+    }
+    ok
+}
+
+@private_kernel
+fn vk_slot(p: u64, root: u64, id: u64) -> u64 noalloc {
+    let spec = gfx_case(p, id)
+    let mut slot = rt.load64(spec)
+    let wsi = id == 1
+        || id == 47
+        || id == 48
+        || id == 64
+        || id == 65
+        || id >= 78 && id <= 81
+        || id == 83
+        || id == 85
+    if root != 0
+        && rt.load64(root + 32) != 0
+        && rt.load8(spec + 79) == 1
+        && (!wsi || rt.load64(root + 40) != 0) {
+        let device = rt.load64(root + 16) == 36
+        if rt.load8(spec + 40)
+            == (
+                if device {
+                    2
+                } else {
+                    1
+                }
+            ) {
+            slot = rt.load64(root + 32) + 8 * id
+            if rt.load64(slot) == 0 {
+                let resolver = if device {
+                    1
+                } else {
+                    0
+                }
+                let proc = sys_invoke(
+                    rt.load64(p + 80),
+                    resolver,
+                    rt.load64(root + 8),
+                    rt.load64(spec + 8),
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                rt.store64(slot, proc)
+            }
+        }
+    }
+    if slot != 0 && rt.load64(slot) != 0 {
+        slot
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn vk_header(b: u64, tag: u64) -> bool noalloc {
+    rt.load32(b) == tag && rt.load64(b + 8) == 0
+}
+
+@private_kernel
+fn vk_fixed(b: u64, n: u64, end: u64, size: u64, tag: u64) -> bool noalloc {
+    n == size + 8 && end == b + size && vk_header(b, tag)
+}
+
+@private_kernel
+fn vk_name(b: u64, start: u64, end: u64) -> u64 noalloc {
+    let mut i = start
+    while i < end && rt.load8(b + i) != 0 {
+        i = i + 1
+    }
+    if i == end || i == start {
+        0
+    } else {
+        i + 1
+    }
+}
+
+const vk_surface: Inline[u64, 2] = [0x735f52484b5f4b56, 0x656361667275] // VK_KHR_surface
+
+const vk_display: Inline[
+    u64,
+    3,
+] = [0x775f52484b5f4b56, 0x735f646e616c7961, 0x656361667275] // VK_KHR_wayland_surface
+
+const vk_swapchain: Inline[
+    u64,
+    3,
+] = [0x735f52484b5f4b56, 0x6e69616863706177, 0x0] // VK_KHR_swapchain
+
+@private_kernel
+fn vk_bootstrap(id: u64, c0: u64, end: u64) -> bool noalloc {
+    let b = rt.load64(c0)
+    let n = rt.load64(c0 + 8)
+    let mut ok = n >= 136 && rt.load64(b + 40) == 0 && rt.load32(b + 32) == 0
+    if ok && id == 41 {
+        ok = end == b + 112
+            && vk_header(b, 1)
+            && vk_header(b + 64, 0)
+            && rt.load64(b + 80) == 0
+            && rt.load64(b + 96) == 0
+            && rt.load32(b + 108) == 0x403000
+            && gfx_link(c0, 24, 64)
+        if ok && rt.load32(b + 48) != 0 {
+            ok = n == 174
+                && rt.load32(b + 48) == 2
+                && gfx_link(c0, 56, 120)
+                && gfx_link(c0, 120, 136)
+                && gfx_link(c0, 128, 151)
+                && sys_same(b + 136, rt.global(vk_surface), 15)
+                && sys_same(b + 151, rt.global(vk_display), 23)
+        } else {
+            ok = ok && n == 136 && rt.load64(b + 56) == 0
+        }
+    } else if ok {
+        ok = n >= 728
+            && end + 8 == b + n
+            && rt.load32(b) == 3
+            && rt.load32(b + 20) == 1
+            && vk_header(b + 72, 2)
+            && rt.load32(b + 96) == 1
+            && gfx_link(c0, 24, 72)
+            && gfx_link(c0, 104, 112)
+        if ok && rt.load32(b + 48) != 0 {
+            ok = n == 752
+                && rt.load32(b + 48) == 1
+                && gfx_link(c0, 56, 120)
+                && gfx_link(c0, 120, 720)
+                && sys_same(b + 720, rt.global(vk_swapchain), 17)
+        } else {
+            ok = ok && n == 728 && rt.load64(b + 56) == 0
+        }
+        ok = ok
+            && rt.load32(b + 128) == 49
+            && rt.load32(b + 192) == 51
+            && vk_header(b + 400, 53)
+            && gfx_link(c0, 8, 128)
+            && gfx_link(c0, 136, 192)
+            && gfx_link(c0, 200, 400)
+            && gfx_link(c0, 64, 480)
+        // Vulkan 1.2 drawIndirectCount and 1.3 synchronization2/dynamicRendering.
+        ok = ok && rt.load32(b + 212) == 1 && rt.load32(b + 452) == 1 && rt.load32(b + 464) == 1
+    }
+    ok
+}
+
+@private_kernel
+fn vk_pipeline(p: u64, root: u64, c0: u64, end: u64, compute: bool) -> bool noalloc {
+    let b = rt.load64(c0)
+    let n = rt.load64(c0 + 8)
+    let mut ok = end + 8 == b + n
+    if compute {
+        ok = ok
+            && n > 104
+            && vk_header(b, 29)
+            && vk_header(b + 24, 18)
+            && rt.load64(b + 64) == 0
+            && rt.load64(b + 80) == 0
+            && gfx_link(c0, 56, 96)
+            && vk_name(b, 96, n - 8) != 0
+            && vk_project(p, root, b + 48, 46, false)
+            && vk_project(p, root, b + 72, 42, false)
+    } else {
+        ok = ok
+            && n > 800
+            && rt.load32(b) == 28
+            && rt.load32(b + 20) == 2
+            && rt.load64(b + 48) == 0
+            && rt.load64(b + 112) == 0
+            && rt.load64(b + 128) == 0
+        if ok {
+            let second = vk_name(b, 792, n - 8)
+            let colors = rt.load32(b + 164)
+            ok = second > 0
+                && vk_name(b, second, n - 8) != 0
+                && colors <= 1
+                && colors == rt.load32(b + 652)
+                && vk_header(b + 144, 1000044002)
+                && vk_header(b + 184, 18)
+                && vk_header(b + 232, 18)
+                && rt.load64(b + 224) == 0
+                && rt.load64(b + 272) == 0
+                && vk_header(b + 280, 19)
+                && rt.load32(b + 300) == 0
+                && rt.load64(b + 304) == 0
+                && rt.load32(b + 312) == 0
+                && rt.load64(b + 320) == 0
+                && vk_header(b + 328, 20)
+                && vk_header(b + 360, 22)
+                && rt.load32(b + 380) == 1
+                && rt.load64(b + 384) == 0
+                && rt.load32(b + 392) == 1
+                && rt.load64(b + 400) == 0
+                && vk_header(b + 408, 23)
+                && vk_header(b + 472, 24)
+                && rt.load64(b + 504) == 0
+                && vk_header(b + 520, 25)
+                && vk_header(b + 624, 26)
+                && vk_header(b + 736, 27)
+                && rt.load32(b + 756) == 5
+                && gfx_link(c0, 8, 144)
+                && gfx_link(c0, 24, 184)
+                && (
+                    if colors == 1 {
+                        gfx_link(c0, 168, 732)
+                    } else {
+                        rt.load64(b + 168) == 0
+                    }
+                )
+                && gfx_link(c0, 32, 280)
+                && gfx_link(c0, 40, 328)
+                && gfx_link(c0, 56, 360)
+                && gfx_link(c0, 64, 408)
+                && gfx_link(c0, 72, 472)
+                && gfx_link(c0, 80, 520)
+                && gfx_link(c0, 88, 624)
+                && (
+                    if colors == 1 {
+                        gfx_link(c0, 656, 680)
+                    } else {
+                        rt.load64(b + 656) == 0
+                    }
+                )
+                && gfx_link(c0, 96, 736)
+                && gfx_link(c0, 760, 768)
+                && gfx_link(c0, 216, 792)
+                && gfx_link(c0, 264, second)
+                && vk_project(p, root, b + 104, 42, false)
+                && vk_project(p, root, b + 208, 46, false)
+                && vk_project(p, root, b + 256, 46, false)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn vk_create_packet(p: u64, root: u64, id: u64, a: u64, c0: u64) -> bool noalloc {
+    let b = rt.load64(c0)
+    let n = rt.load64(c0 + 8)
+    let end = rt.load64(a + 24)
+    if id == 41 {
+        vk_bootstrap(id, c0, rt.load64(a + 16))
+    } else if id == 36 {
+        vk_bootstrap(id, c0, end)
+    } else if id == 2 {
+        vk_fixed(b, n, rt.load64(a + 16), 32, 40)
+            && rt.load32(b + 28) == 1
+            && vk_project(p, root, b + 16, 32, false)
+    } else if id == 3 {
+        vk_fixed(b, n, rt.load64(a + 16), 48, 34)
+            && rt.load32(b + 24) == 1
+            && gfx_link(c0, 32, 40)
+            && vk_project(p, root, b + 16, 34, false)
+            && vk_project(p, root, b + 40, 35, false)
+    } else if id == 4 {
+        vk_fixed(b, n, end, 32, 5)
+    } else if id == 31 {
+        vk_fixed(b, n, end, 56, 12) && rt.load32(b + 40) == 0 && rt.load64(b + 48) == 0
+    } else if id == 32 {
+        vk_fixed(b, n, end, 24, 39)
+    } else if id == 33 || id == 38 {
+        vk_pipeline(p, root, c0, rt.load64(a + 40), id == 33)
+    } else if id == 34 {
+        vk_fixed(b, n, end, 64, 33) && rt.load32(b + 24) == 3 && gfx_link(c0, 32, 40)
+    } else if id == 35 {
+        n == 160
+            && end == b + 152
+            && rt.load32(b) == 32
+            && rt.load32(b + 20) == 3
+            && vk_header(b + 32, 1000161000)
+            && rt.load32(b + 48) == 3
+            && rt.load64(b + 80) == 0
+            && rt.load64(b + 104) == 0
+            && rt.load64(b + 128) == 0
+            && gfx_link(c0, 8, 32)
+            && gfx_link(c0, 24, 64)
+            && gfx_link(c0, 56, 136)
+    } else if id == 37 {
+        vk_fixed(b, n, end, 24, 8)
+    } else if id == 39 {
+        vk_fixed(b, n, end, 88, 14) && rt.load32(b + 64) == 0 && rt.load64(b + 72) == 0
+    } else if id == 40 {
+        vk_fixed(b, n, end, 80, 15) && vk_project(p, root, b + 24, 39, false)
+    } else if id == 42 {
+        vk_fixed(b, n, end, 72, 30)
+            && rt.load32(b + 20) == 1
+            && rt.load32(b + 32) == 1
+            && gfx_link(c0, 24, 48)
+            && gfx_link(c0, 40, 56)
+            && vk_project(p, root, b + 48, 35, false)
+    } else if id == 43 {
+        vk_fixed(b, n, end, 32, 11)
+    } else if id == 44 {
+        vk_fixed(b, n, end, 80, 31)
+    } else if id == 45 {
+        vk_fixed(b, n, end, 24, 9)
+    } else if id == 46 {
+        n >= 68
+            && end + 8 == b + n
+            && vk_header(b, 16)
+            && gfx_link(c0, 32, 40)
+            && rt.load64(b + 24) >= 20
+            && rt.load64(b + 24) <= n - 48
+            && (rt.load64(b + 24) & 3) == 0
+            && rt.load32(b + 40) == 0x07230203
+    } else if id == 47 {
+        vk_fixed(b, n, end, 104, 1000001000)
+            && rt.load32(b + 64) == 0
+            && rt.load64(b + 72) == 0
+            && vk_project(p, vk_ancestor(root, 41), b + 24, 48, false)
+            && vk_project(p, root, b + 96, 47, true)
+    } else if id == 48 && vk_fixed(b, n, end, 40, 1000006000) {
+        let display = gfx_find(p, rt.load64(b + 24), 202)
+        let surface = gfx_find(p, rt.load64(b + 32), 213)
+        let ok = display != 0 && surface != 0 && rt.load64(surface + 40) == 219
+        if ok {
+            rt.store64(b + 24, rt.load64(display + 8))
+            rt.store64(b + 32, rt.load64(surface + 8))
+        }
+        ok
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn vk_layout(p: u64, root: u64, id: u64, a: u64, c0: u64) -> bool noalloc {
+    let b = rt.load64(c0)
+    let n = rt.load64(c0 + 8)
+    if id >= 2 && id <= 4 || id >= 31 && id <= 48 {
+        vk_create_packet(p, root, id, a, c0)
+    } else if id == 1 || id == 81 {
+        n == 4
+    } else if id == 5 {
+        n == 32 && vk_header(b, 42) && rt.load64(b + 24) == 0
+    } else if id == 8 {
+        n == 216
+            && vk_header(b, 1000044000)
+            && rt.load64(b + 64) == 0
+            && rt.load32(b + 44) <= 1
+            && (
+                if rt.load32(b + 44) == 1 {
+                    vk_header(b + 72, 1000044001)
+                        && gfx_link(c0, 48, 72)
+                        && vk_project(p, root, b + 88, 40, false)
+                        && vk_project(p, root, b + 104, 40, true)
+                } else {
+                    rt.load64(b + 48) == 0
+                }
+            )
+            && (
+                rt.load64(b + 56) == 0
+                    || vk_header(b + 144, 1000044001)
+                        && gfx_link(c0, 56, 144)
+                        && vk_project(p, root, b + 160, 40, false)
+                        && vk_project(p, root, b + 176, 40, true)
+            )
+    } else if id == 9 {
+        n == 8 && vk_project(p, root, b, 3, false)
+    } else if id == 12 || id == 29 || id == 71 || id == 74 {
+        n == 24
+    } else if id == 13 || id == 14 {
+        n == 56
+    } else if id == 22 {
+        n >= 112
+            && vk_header(b, 1000314003)
+            && rt.load32(b + 32) == 0
+            && rt.load64(b + 40) == 0
+            && (
+                if n == 112 {
+                    rt.load32(b + 20) == 1
+                        && rt.load32(b + 48) == 0
+                        && rt.load64(b + 56) == 0
+                        && vk_header(b + 64, 1000314000)
+                        && gfx_link(c0, 24, 64)
+                } else {
+                    n == 160
+                        && rt.load32(b + 20) == 0
+                        && rt.load64(b + 24) == 0
+                        && rt.load32(b + 48) == 1
+                        && vk_header(b + 64, 1000314002)
+                        && gfx_link(c0, 56, 64)
+                        && vk_project(p, root, b + 128, 39, false)
+                }
+            )
+    } else if id == 23 {
+        n > 0
+            && n <= 128
+            && rt.load64(a + 32) == n
+            && rt.load64(a + 24) <= 128 - n
+            && ((rt.load64(a + 24) | n) & 3) == 0
+    } else if id == 28 {
+        n == 16
+    } else if id == 68 || id == 77 || id == 79 || id == 80 || id == 83 {
+        let dst = if id == 68 || id == 77 {
+            rt.load64(a + 16)
+        } else {
+            rt.load64(a + 24)
+        }
+        let stride = if id == 77 {
+            24
+        } else if id == 80 {
+            4
+        } else {
+            8
+        }
+        if dst == 0 {
+            id == 77 && n == 4
+        } else {
+            n >= 8 && dst == b + 8 && 8 + rt.load32(b) * stride <= n
+        }
+    } else if id == 69 {
+        n == 8 && vk_project(p, root, b, 2, false)
+    } else if id == 72 || id == 84 {
+        n == 8
+    } else if id == 75 {
+        n == 520
+    } else if id == 76 {
+        n == 824
+    } else if id == 78 {
+        n == 52
+    } else if id == 82 {
+        n == 1024
+            && (rt.load64(a + 16) == 0 || rt.load64(a + 16) == 64)
+            && rt.load64(a + 24) == 64
+            && rt.load64(a + 32) == 1024
+            && rt.load64(a + 48) == 16
+            && rt.load64(a + 56) == 5
+    } else if id == 85 {
+        n == 88
+            && vk_header(b, 1000001001)
+            && rt.load32(b + 16) == 1
+            && rt.load32(b + 32) == 1
+            && rt.load64(b + 56) == 0
+            && gfx_link(c0, 24, 64)
+            && gfx_link(c0, 40, 72)
+            && gfx_link(c0, 48, 80)
+            && vk_project(p, root, b + 64, 45, false)
+            && vk_project(p, root, b + 72, 47, false)
+    } else if id == 86 {
+        n == 104
+            && vk_header(b, 4)
+            && rt.load32(b + 40) == 1
+            && gfx_link(c0, 48, 72)
+            && vk_project(p, root, b + 72, 2, false)
+            && (
+                if rt.load32(b + 16) == 0 {
+                    rt.load64(b + 24) == 0
+                        && rt.load64(b + 32) == 0
+                        && rt.load32(b + 56) == 0
+                        && rt.load64(b + 64) == 0
+                } else {
+                    rt.load32(b + 16) == 1
+                        && rt.load32(b + 56) == 1
+                        && gfx_link(c0, 24, 80)
+                        && gfx_link(c0, 32, 88)
+                        && gfx_link(c0, 64, 96)
+                        && vk_project(p, root, b + 80, 45, false)
+                        && vk_project(p, root, b + 96, 45, false)
+                }
+            )
+    } else if id == 88 || id == 91 {
+        n == 8 && vk_project(p, root, b, 37, false)
+    } else if id == 90 {
+        n == 88
+            && vk_header(b, 35)
+            && rt.load32(b + 32) == 1
+            && rt.load64(b + 56) == 0
+            && vk_project(p, root, b + 16, 3, false)
+            && (
+                if rt.load32(b + 36) == 7 {
+                    rt.load64(b + 40) == 0
+                        && gfx_link(c0, 48, 64)
+                        && vk_project(p, root, b + 64, 31, false)
+                } else {
+                    rt.load64(b + 48) == 0
+                        && gfx_link(c0, 40, 64)
+                        && (
+                            if rt.load32(b + 36) == 2 {
+                                rt.load64(b + 64) == 0 && vk_project(p, root, b + 72, 40, false)
+                            } else {
+                                rt.load32(b + 36) == 0
+                                    && rt.load64(b + 72) == 0
+                                    && vk_project(p, root, b + 64, 44, false)
+                            }
+                        )
+                }
+            )
+    } else {
+        n == 0
+    }
+}
+
+@private_kernel
+fn vk_destroyable(p: u64, obj: u64) -> bool noalloc {
+    let kind = rt.load64(obj + 16)
+    let mut ok = kind != 39 || vk_ancestor(obj, 47) == 0
+    if kind == 41 || kind == 36 {
+        let mut i = 0
+        while ok && i < rt.load64(p + 128) {
+            let r = p + 512 + 64 * i
+            let k = rt.load64(r + 16)
+            if kind == 41 && (k == 36 || k == 48) {
+                ok = vk_ancestor(r, 41) != obj
+            }
+            if kind == 36 && k != 72 && rt.load64(r + 24) == obj {
+                ok = false
+            }
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn vk_erase(p: u64, obj: u64) noalloc {
+    let kind = rt.load64(obj + 16)
+    if kind == 41 || kind == 36 {
+        c_void.free(rt.load64(obj + 32))
+    }
+    if kind == 41 || kind == 36 || kind == 47 || kind == 32 || kind == 34 {
+        let mut i = 0
+        while i < rt.load64(p + 128) {
+            let child = p + 512 + 64 * i
+            if rt.load64(child + 24) == obj {
+                gfx_forget(p, child)
+            }
+            i = i + 1
+        }
+    }
+    gfx_forget(p, obj)
+}
+
+@private_kernel
+fn vk_copy(p: u64, id: u64, a: u64, b: u64, n: u64) -> bool noalloc {
+    let address = if id == 104 {
+        rt.load64(a + 8)
+    } else {
+        rt.load64(a)
+    }
+    let mapping = gfx_mapping(p, 84, address, n)
+    let device = vk_ancestor(mapping, 36)
+    let ok = device != 0 && n > 0 && n == rt.load64(a + 16) && rt.load64(device + 48) == 0
+    if ok {
+        let ptr = rt.load64(mapping + 8) + (address - rt.load64(mapping + 32))
+        if id == 104 {
+            rt.copy(b, ptr, n)
+        } else {
+            rt.copy(ptr, b, n)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn vk_execute(p: u64, id: u64, root: u64, a: u64, cursor: u64, out: u64, rows: u64) -> u64 noalloc {
+    let b = rt.load64(cursor)
+    let n = rt.load64(cursor + 8)
+    let args = rt.load64(rows + 32)
+    let dest = rt.load64(rows + 80)
+    let slot = vk_slot(p, root, id)
+    let create = id >= 2 && id <= 4 || id >= 31 && id <= 48
+    let single = create || id == 72 || id == 84
+    let array = id == 68 || id == 83
+    let count = if array {
+        rt.load32(b)
+    } else if single {
+        1
+    } else {
+        0
+    }
+    let parent = if id == 36 {
+        gfx_find(p, rt.load64(args), 68)
+    } else if id == 2 || id == 3 {
+        gfx_find(
+            p,
+            rt.load64(dest + 16),
+            if id == 2 {
+                32
+            } else {
+                34
+            },
+        )
+    } else if id == 83 || id == 84 {
+        gfx_find(
+            p,
+            rt.load64(args + 8),
+            if id == 83 {
+                47
+            } else {
+                4
+            },
+        )
+    } else {
+        root
+    }
+    let kind = if id == 33 {
+        38
+    } else if id == 83 {
+        39
+    } else {
+        id
+    }
+    let mut ok = slot != 0 && count <= 16384
+    if id == 36 {
+        ok = ok
+            && rt.load64(parent + 40) >= 0x403000
+            && (rt.load32(b + 48) == 0 || rt.load64(root + 40) != 0)
+    }
+    if id == 53 || id == 57 {
+        ok = ok && vk_destroyable(p, root)
+    }
+    if id == 55 {
+        ok = ok && vk_destroyable(p, gfx_find(p, rt.load64(args + 8), 39))
+    }
+    if id == 69 {
+        ok = ok
+            && rt.load64(gfx_find(p, rt.load64(dest), 2) + 24)
+                == gfx_find(p, rt.load64(args + 8), 32)
+    }
+    let scratch = if count > 0 && ok {
+        c.calloc(count, 8)
+    } else {
+        0
+    }
+    if id == 84 {
+        ok = ok
+            && rt.load64(a + 24) > 0
+            && rt.load64(a + 24) <= rt.load64(parent + 40)
+            && rt.load64(parent + 48) == 0
+            && rt.load64(parent + 56) == 1
+    }
+    let mem = if id == 89 || id == 70 {
+        gfx_find(p, rt.load64(args + 8), 4)
+    } else {
+        0
+    }
+    if id == 89 {
+        ok = ok && rt.load64(mem + 48) != 0
+    }
+    if id == 70 {
+        ok = ok && rt.load64(mem + 48) == 0
+    }
+    let mut i = 0
+    while ok && i < count {
+        ok = scratch != 0
+        if ok {
+            let r = gfx_reserve(p, kind, parent)
+            ok = r != 0
+            if ok {
+                rt.store64(scratch + i * 8, r)
+                if id == 41 || id == 36 {
+                    let cache = c.calloc(128, 8)
+                    rt.store64(r + 32, cache)
+                    rt.store64(r + 40, rt.load32(b + 48))
+                    ok = cache != 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    let mut status = if slot == 0 {
+        sys_err(1)
+    } else {
+        sys_err(2)
+    }
+    let mut committed = 0
+    if ok {
+        let offset = if array {
+            8
+        } else if create {
+            if id == 41 {
+                112
+            } else {
+                n - 8
+            }
+        } else {
+            0
+        }
+        if single || array {
+            rt.zero(b + offset, count * 8)
+        }
+        let mut rc = 0
+        if id == 26 {
+            let bias = rt.borrow(VkBias, slot)
+            bias.run(
+                rt.load64(a),
+                hal_float(rt.load32(a + 8)),
+                hal_float(rt.load32(a + 16)),
+                hal_float(rt.load32(a + 24)),
+            )
+        } else {
+            let bits = gfx_call(slot, a)
+            if rt.load8(gfx_case(p, id) + 32) == 1 {
+                rc = bits & 0xffffffff
+            }
+        }
+        rt.store64(out, rc)
+        status = 0
+        if rc == 0 && (single || array) {
+            let used = if array {
+                rt.load32(b)
+            } else {
+                1
+            }
+            ok = used <= count
+            let mut k = 0
+            while k < used && ok {
+                ok = rt.load64(b + offset + k * 8) != 0
+                k = k + 1
+            }
+            if ok {
+                while committed < used {
+                    let r = rt.load64(scratch + committed * 8)
+                    let pos = offset + committed * 8
+                    let native = rt.load64(b + pos)
+                    rt.store64(r + 8, native)
+                    let mut token = rt.load64(r)
+                    if id == 84 {
+                        token = gfx_map(r, native, rt.load64(a + 24))
+                        rt.store64(parent + 48, r)
+                    } else if id == 4 {
+                        rt.store64(r + 40, rt.load64(b + 16))
+                        let index = rt.load32(b + 24)
+                        let physical = rt.load64(root + 24)
+                        if index < 32 && (rt.load64(physical + 48) & (1 << index)) != 0 {
+                            rt.store64(r + 56, 1)
+                        }
+                    }
+                    rt.store64(dest + pos, token)
+                    committed = committed + 1
+                }
+                if array {
+                    rt.store32(dest, used)
+                }
+            } else {
+                status = sys_err(2)
+            }
+        } else if !single && !array {
+            if id == 1 || id == 71 || id >= 74 && id <= 82 {
+                if id == 76 {
+                    let physical = gfx_find(p, rt.load64(args), 68)
+                    rt.store64(physical + 40, rt.load32(b))
+                }
+                if id == 75 {
+                    let physical = gfx_find(p, rt.load64(args), 68)
+                    let mut k = 0
+                    let mut flags = 0
+                    while k < rt.load32(b) && k < 32 {
+                        if (rt.load32(b + 4 + k * 8) & 6) == 6 {
+                            flags = flags | (1 << k)
+                        }
+                        k = k + 1
+                    }
+                    rt.store64(physical + 48, flags)
+                }
+                rt.copy(dest, b, n)
+            }
+            // One queue per device. Waiting on an older fence cannot
+            // retire a later submission, even when both succeeded.
+            if id == 86 && rc == 0 {
+                let serial = rt.load64(root + 56) + 1
+                rt.store64(root + 56, serial)
+                rt.store64(root + 48, serial)
+                let fence = gfx_find(p, rt.load64(args + 24), 37)
+                if fence != 0 {
+                    rt.store64(fence + 48, serial)
+                }
+            }
+            if id == 66 && rc == 0 {
+                rt.store64(root + 48, 0)
+            }
+            if (id == 73 || id == 91 || id == 88) && rc == 0 {
+                let fence = gfx_find(
+                    p,
+                    rt.load64(
+                        if id == 73 {
+                            args + 8
+                        } else {
+                            dest
+                        },
+                    ),
+                    37,
+                )
+                if id != 88 && rt.load64(fence + 48) == rt.load64(root + 48) {
+                    rt.store64(root + 48, 0)
+                }
+                rt.store64(fence + 48, 0)
+            }
+            if id == 89 {
+                gfx_forget(p, rt.load64(mem + 48))
+                rt.store64(mem + 48, 0)
+            }
+            if id == 69 {
+                gfx_forget(p, gfx_find(p, rt.load64(dest), 2))
+            }
+            if id >= 49 && id <= 65 || id == 70 {
+                let obj = if id == 53 || id == 57 {
+                    root
+                } else {
+                    gfx_find(p, rt.load64(args + 8), 0)
+                }
+                vk_erase(p, obj)
+            }
+        }
+    }
+    if scratch != 0 {
+        while committed < count {
+            let r = rt.load64(scratch + committed * 8)
+            if r != 0 {
+                vk_erase(p, r)
+            }
+            committed = committed + 1
+        }
+        c_void.free(scratch)
+    }
+    status
+}
+
+@private_kernel
+fn vk_call(p: u64, id: u64, a: u64, cursor: u64, out: u64, rows: u64, shape: u64) -> u64 noalloc {
+    let first = gfx_find(p, rt.load64(a), vk_kind(id, 0))
+    let root = vk_ancestor(
+        first,
+        if rt.load8(gfx_case(p, id) + 40) == 1 {
+            41
+        } else {
+            36
+        },
+    )
+    let mut ok = id == 41 || root != 0
+    let mut i = 0
+    while i < rt.load64(rows + 40) && ok {
+        if rt.load8(shape + i) == 104 || id == 86 && i == 3 {
+            ok = vk_project(p, root, a + i * 8, vk_kind(id, i), id == 86 && i == 3)
+        }
+        i = i + 1
+    }
+    if ok && vk_layout(p, root, id, a, cursor) && rt.load64(cursor + 24) == 0 {
+        vk_execute(p, id, root, a, cursor, out, rows)
+    } else {
+        sys_err(2)
+    }
+}
+
+@private_kernel
+fn gfx_shape(s: u64, rows: u64, a: u64, b: u64, n: u64) -> bool noalloc {
+    let count = rt.load64(rows + 40)
+    let args = rt.load64(rows + 32)
+    let mask = rt.load64(rows + 48)
+    let mut ok = s != 0
+    let mut i = 0
+    let mut seen = 0
+    while i < count && ok {
+        let ch = rt.load8(s + i)
+        let v = rt.load64(args + 8 * i)
+        rt.store64(a + i * 8, v)
+        if ch == 112 || ch == 111 {
+            ok = v < n && (v & 7) == 0 && (ch == 111 || v == 0)
+            seen = seen | (1 << i)
+            rt.store64(a + i * 8, b + v)
+        } else if ch == 117 || ch == 102 {
+            ok = v <= 0xffffffff
+        } else if ch == 104 {
+            ok = v != 0
+        } else {
+            ok = ch == 113 || ch >= 48 && ch <= 50 && v == ch - 48
+        }
+        i = i + 1
+    }
+    ok && seen == mask && rt.load8(s + count) == 0
+}
+
+@private_kernel
+fn gfx_packet(p: u64, rows: u64, op: u64) -> u64 noalloc {
+    let id = rt.load32(rows + 16)
+    let mut status = sys_err(2)
+    let family = if id >= 1 && id <= 91 || id == 104 || id == 108 {
+        3
+    } else if id >= 101 && id <= 109 || id >= 201 && id <= 221 {
+        4
+    } else if id >= 301 && id <= 308 {
+        5
+    } else {
+        0
+    }
+    if family == op
+        && sys_exact(rows + 96, 8, 1)
+        && sys_loan(rows + 32, 8, 8)
+        && sys_loan(rows + 64, 8, 65536)
+        && sys_loan(rows + 80, 1, 0xffffffff) {
+        let spec = gfx_case(p, id)
+        let out = rt.load64(rows + 96)
+        rt.store64(out, 0)
+        let n = rt.load64(rows + 88)
+        let src = rt.load64(rows + 80)
+        let count = rt.load64(rows + 72)
+        let b = c.calloc(1, n + 8)
+        if b != 0 && rt.load8(spec + 79) == 1 {
+            rt.copy(b, src, n)
+            let cursor = rt.stack_alloc(32, 8)
+            rt.store64(cursor, b)
+            rt.store64(cursor + 8, n)
+            rt.store64(cursor + 16, rt.load64(rows + 64))
+            rt.store64(cursor + 24, count)
+            let a = rt.stack_alloc(64, 8)
+            rt.zero(a, 64)
+            let mut shape = rt.load64(spec + 16)
+            let mut ok = gfx_shape(shape, rows, a, b, n)
+            if !ok && rt.load64(spec + 24) != 0 {
+                shape = rt.load64(spec + 24)
+                ok = gfx_shape(shape, rows, a, b, n)
+            }
+            if id >= 214 && id <= 221 {
+                ok = rt.load64(rows + 40) == 0 && rt.load64(rows + 48) == 0
+            }
+            if ok && id <= 91 {
+                status = vk_call(p, id, a, cursor, out, rows, shape)
+            } else if ok && (id == 104 || id == 108) && count == 0 {
+                if vk_copy(p, id, a, src, n) {
+                    status = 0
+                }
+            } else if ok
+                && (n == 0 || id == 107 || id == 109 || id == 213)
+                && (count == 0 || id == 109 || id == 213) {
+                if wl_call(p, id, a, cursor, out) {
+                    if id == 107 {
+                        rt.copy(src, b, 8)
+                    }
+                    status = 0
+                }
+            }
+        }
+        c_void.free(b)
+    }
+    status
+}
+
+// The Apple ABI assigns the FP bank independently of the integer bank.
+// Three- and four-word integer aggregates and MTLViewport are indirect.
+type ApplePair {
+    x: f64,
+    y: f64
+}
+
+type AppleRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64
+}
+
+type ApplePointCall {
+    run: fn(u64, u64, f64, f64, u64) -> ApplePair
+}
+
+type AppleRectCall {
+    run: fn(u64, u64, f64, f64, f64, f64) -> AppleRect
+}
+
+type AppleRealCall {
+    run: fn(u64, u64) -> f64
+}
+
+type AppleFloatCall {
+    run: fn(u64, u64, f64, f64, f64, f64, u64, u64, u64) -> u64
+}
+
+type AppleWarp {
+    run: fn(f64, f64) -> u64
+}
+
+type AppleWords {
+    run: fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64
+}
+
+const apple_responds: Inline[u64, 3] = [0x73646e6f70736572, 0x7463656c65536f54, 0x3a726f]
+
+@private_kernel
+fn apple_role(p: u64, id: u64, index: u64) -> u64 noalloc {
+    let mut name = rt.load64(gfx_case(p, id) + 48)
+    let mut i = 0
+    while name != 0 && i < index && rt.load8(name) != 0 {
+        while rt.load8(name) != 0 {
+            name = name + 1
+        }
+        name = name + 1
+        i = i + 1
+    }
+    if name != 0 && rt.load8(name) != 0 {
+        name
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn apple_match(p: u64, id: u64, name: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut role = apple_role(p, id, i)
+    while role != 0 && !sys_equal(role, name, 128) {
+        i = i + 1
+        role = apple_role(p, id, i)
+    }
+    role
+}
+
+@private_kernel
+fn apple_class(p: u64, s: u64) -> u64 noalloc {
+    let mut id = 27
+    let mut name = 0
+    while id <= 175 && name == 0 {
+        if rt.load8(gfx_case(p, id) + 40) == 2 {
+            name = apple_match(p, id, s)
+        }
+        id = id + 1
+    }
+    name
+}
+
+@private_kernel
+fn apple_result_role(p: u64, id: u64, r: u64) -> u64 noalloc {
+    let role = if r == 0 {
+        0
+    } else {
+        rt.load64(r + 32)
+    }
+    if id == 2 {
+        apple_role(p, 120, 0)
+    } else if id == 15 || id == 16 || id == 93 || id == 106 || id == 140 {
+        apple_role(p, 32, 0)
+    } else if id == 40 {
+        if rt.load64(r + 16) == 80 {
+            apple_role(p, 80, 0)
+        } else {
+            apple_role(p, 140, 1)
+        }
+    } else if id == 41 {
+        apple_role(p, 42, 0)
+    } else if id == 43 || id == 50 || id == 104 || id == 175 {
+        apple_role(p, id, 0)
+    } else if id == 46 || id == 108 {
+        apple_role(p, 118, 0)
+    } else if id == 57 {
+        apple_role(p, 89, 0)
+    } else if id == 60 {
+        apple_role(p, 84, 0)
+    } else if id == 62 {
+        apple_role(p, 80, 0)
+    } else if id == 80 || id == 123 {
+        apple_role(p, 39, 0)
+    } else if id == 82 {
+        apple_role(p, 41, 0)
+    } else if id == 90 {
+        apple_role(p, 59, 0)
+    } else if id == 118 || id == 133 {
+        apple_role(p, 146, 0)
+    } else if id == 120 {
+        apple_role(p, 193, 0)
+    } else if id == 130 || id == 131 {
+        apple_role(p, 144, 0)
+    } else if id == 132 {
+        apple_role(p, 145, 1)
+    } else if id == 137 {
+        apple_role(p, 141, 0)
+    } else if id == 138 || id == 139 {
+        apple_role(p, 143, 0)
+    } else if id == 141 {
+        apple_role(p, 37, 0)
+    } else if id == 176 {
+        apple_role(p, 185, 0)
+    } else if id == 177 {
+        apple_role(
+            p,
+            179,
+            if sys_equal(role, apple_role(p, 163, 0), 128) {
+                1
+            } else {
+                0
+            },
+        )
+    } else if id == 178 {
+        apple_role(
+            p,
+            179,
+            if sys_equal(role, apple_role(p, 178, 1), 128) {
+                3
+            } else if sys_equal(role, apple_role(p, 178, 2), 128) {
+                4
+            } else {
+                2
+            },
+        )
+    } else if id == 179 {
+        let mut i = 0
+        while i < 5 && !sys_equal(role, apple_role(p, 179, i), 128) {
+            i = i + 1
+        }
+        if i == 0 {
+            apple_role(p, 184, 0)
+        } else if i == 1 {
+            apple_role(p, 168, 0)
+        } else {
+            apple_role(p, 186, i - 2)
+        }
+    } else if id == 193 {
+        apple_role(p, 194, 0)
+    } else if id == 195 || id == 199 {
+        apple_role(p, 228, 0)
+    } else if id == 196 || id == 198 {
+        apple_role(p, 207, 0)
+    } else if id == 197 {
+        apple_role(p, 214, 0)
+    } else if id == 27 || id == 28 || id == 29 || id == 30 || id == 32 || id == 44 || id == 59 {
+        role
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn apple_receiver(p: u64, id: u64, r: u64) -> bool noalloc {
+    let typ = rt.load8(gfx_case(p, id) + 40)
+    let kind = if r == 0 {
+        0
+    } else {
+        rt.load64(r + 16)
+    }
+    let role = if r == 0 {
+        0
+    } else {
+        rt.load64(r + 32)
+    }
+    if typ == 0 {
+        r == 0
+    } else if r == 0 || (typ == 2) != (kind == 8) {
+        false
+    } else if id >= 29 && id <= 31 {
+        rt.load64(r + 40) == 1
+    } else if id == 206 {
+        kind >= 195 && kind <= 199
+    } else if id >= 180 && id <= 183 {
+        apple_match(p, 184, role) != 0 || apple_match(p, 185, role) != 0
+    } else {
+        apple_match(p, id, role) != 0
+    }
+}
+
+@private_kernel
+fn apple_loan(id: u64, spec: u64, rows: u64) -> bool noalloc {
+    let ret = rt.load8(spec + 32)
+    let input = rt.load64(rows + 72)
+    let out = rt.load64(rows + 88)
+    let tag = rt.load8(spec + 16)
+    if ret == 9 {
+        input > 0 && out == 0
+    } else if ret == 10 {
+        input == 0 && out > 0
+    } else if tag == 14 {
+        out == 0
+    } else if tag >= 21 {
+        out == 0
+            && input > 1
+            && input <= 128
+            && rt.load8(rt.load64(rows + 64) + input - 1) == 0
+            && sys_text(rt.load64(rows + 64), input - 1)
+    } else {
+        input == 0
+            && out
+                == (
+                    if id == 14 {
+                        8
+                    } else if ret == 5 || id == 129 {
+                        16
+                    } else if ret == 6 {
+                        32
+                    } else {
+                        0
+                    }
+                )
+    }
+}
+
+@private_kernel
+fn apple_handle(p: u64, id: u64, index: u64, r: u64) -> bool noalloc {
+    let k = if r == 0 {
+        0
+    } else {
+        rt.load64(r + 16)
+    }
+    if k == 0 || k == 8 {
+        false
+    } else if id == 11 || id == 138 {
+        k == 10
+    } else if id == 12 || id == 17 || id == 21 {
+        k == 22
+    } else if id == 13 {
+        k == 7 || k == 20
+    } else if id == 18 || id == 19 || id == 20 || id == 23 || id == 24 {
+        k == 7 || k == 20 || k == 21
+    } else if id == 44 && index == 1 {
+        k == 9
+    } else if id == 35 || id == 41 || id == 70 || id == 106 || id == 107 || id == 139 || id == 143 {
+        apple_match(p, 32, rt.load64(r + 32)) != 0
+    } else if id == 49 {
+        k == 44
+    } else if id == 56 {
+        k == 57
+    } else if id == 57 {
+        if index == 1 {
+            k == 43
+        } else {
+            k == 15
+        }
+    } else if id == 44 || id == 88 {
+        apple_match(p, 108, rt.load64(r + 32)) != 0
+    } else if id == 111 {
+        k == 2
+    } else if id == 132 {
+        apple_match(p, 148, rt.load64(r + 32)) != 0
+    } else if id == 133 {
+        apple_match(p, 153, rt.load64(r + 32)) != 0
+    } else if id == 134 {
+        apple_match(p, 173, rt.load64(r + 32)) != 0
+    } else if id == 135 {
+        apple_match(p, 163, rt.load64(r + 32)) != 0
+    } else if id == 136 || id == 165 || id == 166 {
+        k == 143
+    } else if id == 137 {
+        apple_match(p, 142, rt.load64(r + 32)) != 0
+    } else if id == 142 {
+        k == 40 && apple_match(p, 140, rt.load64(r + 32)) != 0
+    } else if id == 180 || id == 181 || id == 230 && index == 5 || id == 231 && index == 0 {
+        k == 118 || k == 133
+    } else if id == 186 {
+        k == 137
+    } else if id == 197 {
+        k == 175
+    } else if id == 198 || id == 199 {
+        sys_equal(rt.load64(r + 32), apple_role(p, 178, id - 197), 128)
+    } else if id == 205 {
+        k == 108 || k == 46
+    } else if id == 208 || id == 218 {
+        k == 118 || k == 133 || k == 130 || k == 131
+    } else if id == 207 {
+        k == 136
+    } else if id == 214 {
+        k == 135
+    } else if id == 215 {
+        k == 134
+    } else if id == 209
+        || id == 213
+        || id == 219
+        || id == 220
+        || id >= 226 && id <= 229
+        || id == 230 && index == 0
+        || id == 231 && index == 5 {
+        k == 130 || k == 131
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn apple_args(p: u64, id: u64, rows: u64, a: u64, fp: u64, aggregates: u64) -> bool noalloc {
+    let spec = gfx_case(p, id)
+    let count = rt.load64(rows + 56)
+    let words = rt.load64(rows + 48)
+    let mut i = 0
+    let mut k = 0
+    let mut j = if id <= 26 {
+        0
+    } else {
+        2
+    }
+    let mut f = 0
+    let mut ok = apple_loan(id, spec, rows)
+    while ok && i < 15 && rt.load8(spec + 16 + i) != 0 {
+        let t = rt.load8(spec + 16 + i)
+        let n = if t == 9 {
+            2
+        } else if t == 10 || t == 12 {
+            4
+        } else if t == 11 {
+            3
+        } else if t == 13 {
+            6
+        } else if t == 14 || t == 16 || t == 17 || t >= 21 {
+            0
+        } else {
+            1
+        }
+        ok = k + n <= count && j < 11
+        if ok {
+            let at = words + k * 8
+            let mut value = if n == 0 {
+                0
+            } else {
+                rt.load64(at)
+            }
+            if t == 6 {
+                let r = gfx_find(p, value, 0)
+                ok = apple_handle(p, id, i, r)
+                if ok {
+                    value = rt.load64(r + 8)
+                }
+            } else if t == 2 || t == 7 {
+                ok = value <= 0xffffffff
+            } else if t == 3 {
+                ok = value <= 1
+            } else if t == 4 {
+                ok = value <= 255
+            } else if t == 5 {
+                ok = value == 0
+            } else if t == 14 || t >= 21 {
+                value = rt.load64(rows + 64)
+                if t == 21 {
+                    ok = apple_class(p, value) != 0
+                }
+                if t == 22 {
+                    ok = sys_equal(value, rt.load64(gfx_case(p, 108) + 8), 128)
+                }
+            } else if t == 15 {
+                ok = value == rt.load64(rows + 72)
+            } else if t == 16 {
+                value = rt.load64(rows + 80)
+            } else if t == 17 {
+                value = rt.load64(rows + 80) + 8
+            } else if t == 19 {
+                let start = rt.load64(at - 8)
+                ok = start + value >= start && (id != 141 || start + value <= 64)
+            } else if t >= 11 && t <= 13 {
+                value = aggregates + k * 8
+                rt.copy(value, at, n * 8)
+            }
+            if t >= 7 && t <= 10 {
+                ok = ok && f + n <= 4
+                if ok {
+                    rt.copy(fp + f * 8, at, n * 8)
+                }
+                f = f + n
+            } else {
+                rt.store64(a + j * 8, value)
+                j = j + 1
+            }
+            k = k + n
+        }
+        i = i + 1
+    }
+    ok && k == count
+}
+
+@private_kernel
+fn apple_f64(p: u64) -> f64 noalloc {
+    rt.borrow(SysDouble, p).x
+}
+
+@private_kernel
+fn apple_dispatch(slot: u64, id: u64, spec: u64, a: u64, fp: u64, dst: u64) -> u64 noalloc {
+    let x = rt.load64(a)
+    let y = rt.load64(a + 8)
+    let result = rt.load8(spec + 32)
+    let first = rt.load8(spec + 16)
+    let mut v = 0
+    if result == 5 {
+        let pair = rt.borrow(ApplePointCall, slot).run(
+            x,
+            y,
+            apple_f64(fp),
+            apple_f64(fp + 8),
+            rt.load64(a + 16),
+        )
+        let out = rt.borrow_mut(ApplePair, dst)
+        out.x = pair.x
+        out.y = pair.y
+    } else if result == 6 {
+        let rect = rt.borrow(AppleRectCall, slot).run(
+            x,
+            y,
+            apple_f64(fp),
+            apple_f64(fp + 8),
+            apple_f64(fp + 16),
+            apple_f64(fp + 24),
+        )
+        let out = rt.borrow_mut(AppleRect, dst)
+        out.x = rect.x
+        out.y = rect.y
+        out.w = rect.w
+        out.h = rect.h
+    } else if result == 4 {
+        let bits = rt.stack_alloc(8, 8)
+        let value = rt.borrow_mut(SysDouble, bits)
+        value.x = rt.borrow(AppleRealCall, slot).run(x, y)
+        v = rt.load64(bits)
+    } else if id == 25 {
+        v = rt.borrow(AppleWarp, slot).run(apple_f64(fp), apple_f64(fp + 8))
+    } else if id == 225 {
+        let bias = rt.borrow(AppleBias, slot)
+        bias.run(
+            x,
+            y,
+            hal_float(rt.load32(fp)),
+            hal_float(rt.load32(fp + 8)),
+            hal_float(rt.load32(fp + 16)),
+        )
+    } else if first >= 8 && first <= 10 {
+        v = rt.borrow(AppleFloatCall, slot).run(
+            x,
+            y,
+            apple_f64(fp),
+            apple_f64(fp + 8),
+            apple_f64(fp + 16),
+            apple_f64(fp + 24),
+            rt.load64(a + 16),
+            rt.load64(a + 24),
+            rt.load64(a + 32),
+        )
+    } else if result == 11 {
+        v = rt.load64(rt.load64(slot))
+    } else {
+        v = rt.borrow(AppleWords, slot).run(
+            x,
+            y,
+            rt.load64(a + 16),
+            rt.load64(a + 24),
+            rt.load64(a + 32),
+            rt.load64(a + 40),
+            rt.load64(a + 48),
+            rt.load64(a + 56),
+            rt.load64(a + 64),
+            rt.load64(a + 72),
+            rt.load64(a + 80),
+        )
+    }
+    if result == 0 {
+        0
+    } else if result == 7 {
+        v & 1
+    } else if result == 8 {
+        v & 0xffff
+    } else if rt.load8(spec + 34) == 1 {
+        v & 0xffffffff
+    } else {
+        v
+    }
+}
+
+type AppleBias {
+    run: fn(u64, u64, f32, f32, f32)
+}
+
+@private_kernel
+fn apple_selector(p: u64, id: u64) -> u64 noalloc {
+    sys_word(rt.load64(p + 80), 1, rt.load64(gfx_case(p, id) + 8))
+}
+
+@private_kernel
+fn apple_copy(p: u64, id: u64, raw: u64, ptr: u64, rows: u64) -> bool noalloc {
+    let plan = rt.load64(p + 80)
+    let offset = rt.load64(rt.load64(rows + 48))
+    let len = if id == 232 {
+        rt.load64(rows + 72)
+    } else {
+        rt.load64(rows + 88)
+    }
+    let bound = if id == 36 {
+        sys_invoke(plan, 0, raw, apple_selector(p, 33), 4, 0, 0, 0)
+    } else {
+        sys_invoke(plan, 0, raw, apple_selector(p, 38), 0, 0, 0, 0)
+    }
+    let ok = sys_span(ptr, bound, offset, len)
+    if ok {
+        if id == 232 {
+            rt.copy(ptr + offset, rt.load64(rows + 64), len)
+        } else {
+            rt.copy(rt.load64(rows + 80), ptr + offset, len)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn apple_wait(p: u64, r: u64) noalloc {
+    let pending = rt.load64(r + 56)
+    if pending == 203 || pending == 47 {
+        let v = sys_invoke(
+            rt.load64(p + 80),
+            0,
+            rt.load64(r + 8),
+            apple_selector(p, pending),
+            0,
+            0,
+            0,
+            0,
+        )
+        rt.store64(r + 56, 0)
+        if pending == 203 {
+            let code = sys_invoke(
+                rt.load64(p + 80),
+                0,
+                rt.load64(r + 8),
+                apple_selector(p, 194),
+                0,
+                0,
+                0,
+                0,
+            )
+            if code != 4 {
+                rt.store64(p + 104, 1)
+            }
+        }
+    }
+}
+
+// Only a submitted command or enqueued operation can be waited on.
+// The same native object can have several tokens after retain.
+@private_kernel
+fn apple_drain(p: u64, all: bool) noalloc {
+    let mut i = 0
+    while i < rt.load64(p + 128) {
+        let r = p + 512 + 64 * i
+        if rt.load64(r) != 0 && (all || rt.load64(r + 56) == 203) {
+            apple_wait(p, r)
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn apple_drop(p: u64, r: u64) noalloc {
+    let plan = rt.load64(p + 80)
+    let mode = rt.load64(r + 40)
+    let native = rt.load64(r + 8)
+    if mode == 1 {
+        apple_wait(p, r)
+        let release = sys_word(plan, 5, native)
+    } else if mode >= 11 && mode <= 13 {
+        let release = sys_call(rt.load64(gfx_case(p, mode)), native, 0, 0, 0, 0, 0, 0, 0)
+    }
+    gfx_forget(p, r)
+}
+
+@private_kernel
+fn apple_pool(p: u64) noalloc {
+    let mut i = rt.load64(p + 128)
+    while i != 0 {
+        i = i - 1
+        let r = p + 512 + i * 64
+        if rt.load64(r + 48) != 0 {
+            apple_drop(p, r)
+        }
+    }
+}
+
+@private_kernel
+fn apple_issue(p: u64, r: u64, id: u64, rows: u64, a: u64, fp: u64) -> u64 noalloc {
+    let plan = rt.load64(p + 80)
+    let spec = gfx_case(p, id)
+    let result = rt.load64(rows + 96)
+    let raw = if r == 0 {
+        0
+    } else {
+        rt.load64(r + 8)
+    }
+    let ret = rt.load8(spec + 32)
+    let mut slot = rt.load64(spec)
+    let mut ok = slot != 0
+    if r != 0 {
+        let sel = apple_selector(p, id)
+        let probe = sys_word(plan, 1, rt.global(apple_responds))
+        ok = sel != 0 && (sys_invoke(plan, 0, raw, probe, sel, 0, 0, 0) & 1) != 0
+        rt.store64(a, raw)
+        rt.store64(a + 8, sel)
+        slot = sys_slot(plan, 0)
+    }
+    let mut status = sys_err(1)
+    if ok && (id == 232 || id == 233) {
+        apple_drain(p, false)
+        if rt.load64(p + 104) != 0 {
+            status = sys_err(3)
+            ok = false
+        }
+    }
+    if ok && id == 31 {
+        apple_wait(p, r)
+    }
+    if ok && id == 21 {
+        let count = sys_call(rt.load64(gfx_case(p, 17)), rt.load64(a), 0, 0, 0, 0, 0, 0, 0)
+        ok = rt.load64(a + 8) < count
+        status = sys_err(2)
+    }
+    if ok && (id == 34 || id == 40) {
+        let count = sys_invoke(
+            plan,
+            0,
+            raw,
+            apple_selector(
+                p,
+                if id == 34 {
+                    38
+                } else {
+                    39
+                },
+            ),
+            0,
+            0,
+            0,
+            0,
+        )
+        ok = rt.load64(a + 16) < count
+        status = sys_err(2)
+    }
+    if ok && (id == 228 || id == 229) {
+        let sel = apple_selector(p, 38)
+        let n = rt.load64(
+            a
+                + (
+                    if id == 228 {
+                        48
+                    } else {
+                        32
+                    }
+                ),
+        )
+        let size = sys_invoke(plan, 0, rt.load64(a + 16), sel, 0, 0, 0, 0)
+        ok = sys_span(1, size, rt.load64(a + 24), n)
+        if ok && id == 228 {
+            let dst = sys_invoke(plan, 0, rt.load64(a + 32), sel, 0, 0, 0, 0)
+            ok = sys_span(1, dst, rt.load64(a + 40), n)
+        }
+        status = sys_err(2)
+    }
+    if ok {
+        let object = rt.load8(spec + 33) != 0
+            || id == 2
+            || id == 7
+            || id == 8
+            || id == 9
+            || id == 10
+            || id == 15
+            || id == 16
+            || id == 20
+            || id == 21
+            || id == 22
+        let kind = if id == 30 {
+            rt.load64(r + 16)
+        } else {
+            id
+        }
+        let next = if object {
+            gfx_reserve(p, kind, 0)
+        } else {
+            0
+        }
+        if !object || next != 0 {
+            status = 0
+            let role = if id == 8 {
+                apple_class(p, rt.load64(rows + 64))
+            } else {
+                apple_result_role(p, id, r)
+            }
+            let pool = id == 28 && sys_equal(role, apple_role(p, 28, 0), 128)
+            let value = if pool || id == 29 {
+                raw
+            } else {
+                apple_dispatch(slot, id, spec, a, fp, rt.load64(rows + 80))
+            }
+            if id == 32 || id == 44 || id == 59 {
+                gfx_forget(p, r)
+            }
+            if id == 49 {
+                let op = gfx_find(p, rt.load64(rt.load64(rows + 48)), 44)
+                rt.store64(op + 56, 47)
+            }
+            if id == 204 {
+                rt.store64(r + 56, 203)
+            }
+            if id == 47 || id == 194 && value >= 4 {
+                rt.store64(r + 56, 0)
+            }
+            if id == 194 && value == 5 {
+                rt.store64(p + 104, 1)
+            }
+            if id == 29 {
+                rt.store64(r + 48, 1)
+                rt.store64(result, rt.load64(r))
+                gfx_forget(p, next)
+            } else if object {
+                if value == 0 {
+                    gfx_forget(p, next)
+                } else {
+                    rt.store64(next + 8, value)
+                    rt.store64(next + 32, role)
+                    rt.store64(result, rt.load64(next))
+                    if pool {
+                        rt.store64(next + 40, 2)
+                    } else if id == 10 {
+                        rt.store64(next + 40, 11)
+                    } else if id == 22 {
+                        rt.store64(next + 40, 12)
+                    } else if id == 7 || id == 20 {
+                        rt.store64(next + 40, 13)
+                    } else if id == 21 {
+                        let held = sys_call(rt.load64(gfx_case(p, 20)), value, 0, 0, 0, 0, 0, 0, 0)
+                        rt.store64(next + 8, held)
+                        rt.store64(next + 40, 13)
+                        rt.store64(next + 48, 1)
+                    } else if id != 8 && id != 9 {
+                        rt.store64(next + 40, 1)
+                        if !(
+                            id == 2
+                                || id == 27
+                                || id == 28
+                                || id == 30
+                                || id == 32
+                                || id == 44
+                                || id == 59
+                                || id == 120
+                                || id >= 130 && id <= 139
+                                || id == 143
+                        ) {
+                            let retained = sys_word(plan, 4, value)
+                            rt.store64(next + 48, 1)
+                        }
+                    }
+                }
+            } else if ret == 9 || ret == 10 {
+                if !apple_copy(p, id, raw, value, rows) {
+                    status = sys_err(2)
+                }
+            } else {
+                rt.store64(result, value)
+                if id == 31 {
+                    gfx_forget(p, r)
+                }
+                if id >= 11 && id <= 13 {
+                    gfx_forget(p, gfx_find(p, rt.load64(rt.load64(rows + 48)), 0))
+                }
+            }
+        }
+    }
+    status
+}
+
+@private_kernel
+fn apple_call(p: u64, rows: u64) -> u64 noalloc {
+    let id = rt.load32(rows + 16)
+    let receiver = rt.load64(rows + 32)
+    let r = gfx_find(p, receiver, 0)
+    let mut status = sys_err(2)
+    if id > 0
+        && id <= 233
+        && rt.load8(gfx_case(p, id) + 79) == 1
+        && sys_loan(rows + 48, 8, 32)
+        && sys_loan(rows + 64, 1, 0xffffffff)
+        && sys_loan(rows + 80, 1, 0xffffffff)
+        && sys_exact(rows + 96, 8, 1)
+        && (receiver == 0 || r != 0) {
+        rt.store64(rt.load64(rows + 96), 0)
+        let a = rt.stack_alloc(88, 8)
+        let fp = rt.stack_alloc(32, 8)
+        let aggregates = rt.stack_alloc(256, 16)
+        rt.zero(a, 88)
+        rt.zero(fp, 32)
+        if apple_args(p, id, rows, a, fp, aggregates) {
+            let plan = rt.load64(p + 80)
+            let pool = sys_word(plan, 2, 0)
+            if id == 31 && r != 0 && rt.load64(r + 40) == 2 {
+                apple_pool(p)
+                gfx_forget(p, r)
+                status = 0
+            } else if apple_receiver(p, id, r) {
+                status = apple_issue(p, r, id, rows, a, fp)
+            }
+            let popped = sys_word(plan, 3, pool)
+        }
+    }
+    status
+}
+
+@private_kernel
+fn vk_retire(p: u64, obj: u64, id: u64, root: u64) noalloc {
+    let slot = vk_slot(p, root, id)
+    if slot == 0 {
+        stop(103)
+    } else {
+        let issued = sys_call(
+            slot,
+            rt.load64(root + 8),
+            if obj == root {
+                0
+            } else {
+                rt.load64(obj + 8)
+            },
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        if id != 66 && id != 89 {
+            vk_erase(p, obj)
+        }
+    }
+}
+
+const vk_cleanup_order: Inline[
+    u64,
+    20,
+] = [66, 89, 58, 56, 49, 55, 65, 50, 51, 59, 52, 60, 61, 62, 54, 63, 70, 53, 64, 57]
+
+@private_kernel
+fn gfx_release(p: u64) noalloc {
+    sys_close(p)
+    let plan = rt.load64(p + 80)
+    if rt.load64(p + 72) == 7 {
+        let pool = sys_word(plan, 2, 0)
+        apple_drain(p, true)
+        let mut i = rt.load64(p + 128)
+        while i != 0 {
+            i = i - 1
+            let obj = p + 512 + 64 * i
+            if rt.load64(obj) != 0 {
+                apple_drop(p, obj)
+            }
+        }
+        let popped = sys_word(plan, 3, pool)
+    } else {
+        let mut phase = 0
+        while phase < 20 {
+            let id = rt.load64(rt.global(vk_cleanup_order) + 8 * phase)
+            let kind = if id == 66 {
+                36
+            } else if id == 89 {
+                84
+            } else if id == 70 {
+                4
+            } else {
+                rt.load64(rt.global(vk_destroyed) + (id - 49) * 8)
+            }
+            let mut i = rt.load64(p + 128)
+            while i != 0 {
+                i = i - 1
+                let obj = p + 512 + 64 * i
+                if rt.load64(obj + 16) == kind {
+                    let root = vk_ancestor(
+                        obj,
+                        if id == 64 || id == 57 {
+                            41
+                        } else {
+                            36
+                        },
+                    )
+                    if root != 0 {
+                        if id == 89 {
+                            vk_retire(p, rt.load64(obj + 24), id, root)
+                            gfx_forget(p, obj)
+                        } else if id != 55 || vk_ancestor(obj, 47) == 0 {
+                            vk_retire(p, obj, id, root)
+                        }
+                    }
+                }
+            }
+            phase = phase + 1
+        }
+        let mut i = rt.load64(p + 128)
+        while i != 0 {
+            i = i - 1
+            let r = p + 512 + 64 * i
+            let k = rt.load64(r + 16)
+            let value = rt.load64(r + 8)
+            if k == 213 || k == 301 || k == 303 || k == 306 {
+                let id = if k == 213 {
+                    212
+                } else {
+                    k + 1
+                }
+                let done = sys_call(rt.load64(gfx_case(p, id)), value, 0, 0, 0, 0, 0, 0, 0)
+            } else if k == 101 {
+                let closed = sys_word(plan, 3, value - 1)
+            } else if k == 105 {
+                let released = sys_invoke(plan, 6, value, rt.load64(r + 40), 0, 0, 0, 0)
+            }
+        }
+        let display = gfx_lookup(p, 202, 0)
+        if display != 0 {
+            let raw = rt.load64(display + 8)
+            if rt.load64(display + 40) != 0 {
+                let cancelled = sys_call(rt.load64(gfx_case(p, 201)), raw, 0, 0, 0, 0, 0, 0, 0)
+            }
+            let closed = sys_call(rt.load64(gfx_case(p, 203)), raw, 0, 0, 0, 0, 0, 0, 0)
+        }
+        sys_drain(p)
+        let arena = gfx_lookup(p, 103, 0)
+        if arena != 0 {
+            c_void.free(rt.load64(arena + 8))
+        }
+        let queue = rt.load64(p + 144)
+        let mut read = rt.atomic_load64(p + 160, Relaxed)
+        while read != rt.atomic_load64(p + 152, Acquire) {
+            let fd = rt.load64(queue + (read & 63) * 65632 + 88)
+            if fd != 0 {
+                let closed = sys_word(plan, 3, fd - 1)
+            }
+            read = read + 1
+        }
+        c_void.free(queue)
+    }
+    sys_free(p)
+}
+
+@private_kernel
+fn system_owner(rows: u64, plan: u64) -> u64 noalloc {
+    let op = rt.load64(plan)
+    let mut rc = sys_err(2)
+    if op == 1 || op == 7 {
+        rc = gfx_open(plan, op)
+    } else if op == 10 {
+        rc = pw_open(rows, plan)
+    } else if op == 20 {
+        rc = hal_create(rows, plan)
+    } else if op == 29 || op == 32 || op == 33 {
+        rc = hal_property(rows, plan, op)
+    } else if rows != 0 && rt.load64(rows) != 0 && rt.load64(rows + 8) != 0 {
+        let p = rt.load64(rows + 8)
+        let row = rows + 16
+        let kind = rt.load64(p + 72)
+        let expected = if op <= 6 {
+            1
+        } else if op <= 9 {
+            7
+        } else if op <= 18 {
+            10
+        } else if op <= 28 {
+            20
+        } else {
+            29
+        }
+        if kind == expected {
+            if op == 2 || op == 8 {
+                gfx_release(p)
+                rc = 0
+            } else if op >= 3 && op <= 5 {
+                rc = gfx_packet(p, rows, op)
+            } else if op == 6 {
+                rc = wl_next(p, row)
+            } else if op == 9 {
+                rc = apple_call(p, rows)
+            } else if op == 11 {
+                rc = pw_connect(p, row)
+            } else if op == 12 {
+                rc = pw_event(p, row)
+            } else if op == 13 {
+                rc = pw_accept(p, rt.load64(row), rt.load64(row + 16), rt.load32(row + 32))
+            } else if op == 14 || op == 25 {
+                rc = pcm_transfer(p, row, true)
+            } else if op == 15 || op == 26 {
+                rc = pcm_transfer(p, row, false)
+            } else if op == 16 || op == 27 {
+                rc = pcm_snapshot(p, row)
+            } else if op == 17 {
+                rc = pw_stop(p)
+            } else if op == 18 {
+                pw_release(p)
+                rc = 0
+            } else if op == 21 {
+                rc = hal_start(p)
+            } else if op == 22 {
+                rc = hal_stop(p)
+            } else if op == 23 {
+                rc = hal_destroy(p)
+            } else if op == 24 {
+                rc = hal_usage(p, row)
+            } else if op == 28 {
+                hal_release(p)
+                rc = 0
+            } else if op == 30 {
+                rc = 0
+                if sys_loan(row, 1, 1025) && rt.load64(row + 8) != 0 {
+                    rc = sys_invoke(
+                        rt.load64(p + 80),
+                        2,
+                        rt.load64(p + 120),
+                        rt.load64(row),
+                        rt.load64(row + 8),
+                        0x08000100,
+                        0,
+                        0,
+                    )
+                        & 1
+                }
+            } else if op == 31 {
+                let released = sys_word(rt.load64(p + 80), 1, rt.load64(p + 120))
+                sys_free(p)
+                rc = 0
+            }
+        }
+    }
+    rc
+}
