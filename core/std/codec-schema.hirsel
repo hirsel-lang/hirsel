@@ -15,15 +15,20 @@
 /// A schema being built: what a codec's schema function writes into.
 pub opaque type Schema: shareable + send {
     cur: Bytes,
-    saved: List[Bytes],
-    open: List[u64],
+    saved: List[Enclosing],
     keys: List[Bytes],
+    slots: List[u64],
     defs: List[Bytes],
     defaults: List[SchemaDefault],
     aliases: List[SchemaAlias],
     json: List[SchemaJson],
     storage: Option[codec_storage.Graph],
     can_refuse: bool
+}
+
+type Enclosing: shareable + send {
+    text: Bytes,
+    def: u64
 }
 
 pub type SchemaDefault: shareable + send {
@@ -46,7 +51,7 @@ type SchemaJson: shareable + send = WireName(u64, String, String) | Untagged(u64
 /// Records a JSON wire name on the open definition, outside every binary schema format.
 pub fn wire_name(mut s: Schema, entry: String, external: String) {
     if !storage_mode(s) {
-        let def = s.open[list.len(s.open) - 1]
+        let def = s.saved[list.len(s.saved) - 1].def
         list.push(mut s.json, WireName(def, string.from(entry), string.from(external)))
     }
 }
@@ -54,7 +59,7 @@ pub fn wire_name(mut s: Schema, entry: String, external: String) {
 /// Marks the open sum for untagged external JSON. Binary codec tags are still written.
 pub fn json_untagged(mut s: Schema) {
     if !storage_mode(s) {
-        let def = s.open[list.len(s.open) - 1]
+        let def = s.saved[list.len(s.saved) - 1].def
         list.push(mut s.json, Untagged(def))
     }
 }
@@ -374,14 +379,16 @@ pub fn schema_tuple(mut s: Schema, n: u64) -> Result[(), EncodeError] {
     codec_sink.put_count(mut s.cur, n)
 }
 
+const DEFINED_BYTES: u64 = 48
+
 /// Starts the definition of a nominal type at its path; then its type arguments
 /// (`argument`), then `record`, `sum` or `via`, its entries and `close`.
 pub fn define(mut s: Schema, path: String, arguments: u64) -> Result[(), EncodeError] {
     if storage_mode(s) {
         return Ok(())
     }
-    let parent = replace(mut s.cur, list.new())
-    push_own(mut s.saved, take parent)
+    let parent = replace(mut s.cur, list.with_capacity(string.byte_len(path) + DEFINED_BYTES))
+    list.push(mut s.saved, Enclosing(text: take parent, def: 0))
     name(mut s, path)?
     codec_sink.put_count(mut s.cur, arguments)
 }
@@ -469,7 +476,7 @@ pub fn was(mut s: Schema, entry: String, old: String) -> Result[(), EncodeError]
     if storage_mode(s) {
         return name(mut s, old)
     }
-    let def = s.open[list.len(s.open) - 1]
+    let def = s.saved[list.len(s.saved) - 1].def
     let named = string.from(entry)
     let copied = string.from(old)
     list.push(mut s.aliases, SchemaAlias(def, entry: take named, old: take copied))
@@ -482,14 +489,26 @@ pub fn via(mut s: Schema) -> Result[bool, EncodeError] {
     body(mut s, 2, 1)
 }
 
+const SCANNED_KEYS: u64 = 32
+
+const FIRST_SLOTS: u64 = 64
+
 // The definition's identity is its path and arguments, the bytes `define` began. A known
 // one is a reference in the enclosing type; a new one takes the next index, its
 // reference goes to the enclosing type and its body follows.
 fn body(mut s: Schema, kind: u8, n: u64) -> Result[bool, EncodeError] {
     let count = list.len(s.keys)
     let mut index: u64 = 0
-    while index < count && s.keys[index] != s.cur {
+    let scanned = if count < SCANNED_KEYS {
+        count
+    } else {
+        SCANNED_KEYS
+    }
+    while index < scanned && s.keys[index] != s.cur {
         index += 1
+    }
+    if index == SCANNED_KEYS {
+        index = indexed_key(mut s.slots, s.keys, s.cur)
     }
     if index < count {
         restore(mut s)
@@ -500,24 +519,83 @@ fn body(mut s: Schema, kind: u8, n: u64) -> Result[bool, EncodeError] {
     let _ = list.append(mut key, s.cur)
     push_own(mut s.keys, take key)
     push_own(mut s.defs, list.new())
-    push_plain(mut s.open, index)
-    let mut parent = replace(mut s.cur, list.new())
-    let referenced = match list.pop(mut s.saved) {
-        Some(p) => {
-            let mut q = take p
-            let wrote = reference(mut q, index)
-            let _ = list.push(mut s.saved, take q)
-            wrote
-        }
-        None => Ok(())
+    let depth = list.len(s.saved)
+    if depth == 0 {
+        list.push(mut s.saved, Enclosing(text: list.new(), def: index))
+    } else {
+        s.saved[depth - 1].def = index
+        reference(mut s.saved[depth - 1].text, index)?
     }
-    let _ = replace(mut s.cur, take parent)
-    referenced?
     opcode(mut s, kind)
     if kind != 2 {
         codec_sink.put_count(mut s.cur, n)?
     }
     Ok(false)
+}
+
+cold fn indexed_key(mut slots: List[u64], keys: List[Bytes], key: Bytes) -> u64 {
+    let count = list.len(keys)
+    if 2 * (count - SCANNED_KEYS) >= list.len(slots) {
+        widen_slots(mut slots)
+    }
+    let mask = list.len(slots) - 1
+    let hash = key_hash(key) >> 32
+    let mut at = hash & mask
+    while slots[at] != 0 {
+        let entry = slots[at]
+        if entry >> 32 == hash {
+            let index = entry & 0xffffffff
+            if keys[index] == key {
+                return index
+            }
+        }
+        at = (at + 1) & mask
+    }
+    slots[at] = hash << 32 | count
+    count
+}
+
+fn widen_slots(mut slots: List[u64]) {
+    let size = if list.is_empty(slots) {
+        FIRST_SLOTS
+    } else {
+        2 * list.len(slots)
+    }
+    let mut wider: List[u64] = list.with_capacity(size)
+    list.fill(mut wider, size, 0)
+    for entry in slots {
+        if entry != 0 {
+            let mut at = entry >> 32 & (size - 1)
+            while wider[at] != 0 {
+                at = (at + 1) & (size - 1)
+            }
+            wider[at] = entry
+        }
+    }
+    slots = take wider
+}
+
+fn key_hash(b: Bytes) -> u64 noalloc {
+    let n = list.len(b)
+    let mut h: u64 = int.wrapping_mul(n, 0x9e3779b97f4a7c15)
+    let mut i: u64 = 0
+    while n - i >= 8 {
+        h = mix_key(h ^ list.word_le(b, i))
+        i += 8
+    }
+    if i < n && n >= 8 {
+        return mix_key(h ^ list.word_le(b, n - 8))
+    }
+    while i < n {
+        h = mix_key(h ^ int.widen(b[i]))
+        i += 1
+    }
+    h
+}
+
+fn mix_key(x: u64) -> u64 noalloc {
+    let a = int.wrapping_mul(x ^ (x >> 32), 0xbf58476d1ce4e5b9)
+    a ^ (a >> 29)
 }
 
 fn reference(mut b: Bytes, index: u64) -> Result[(), EncodeError] {
@@ -528,7 +606,7 @@ fn reference(mut b: Bytes, index: u64) -> Result[(), EncodeError] {
 // The enclosing type's bytes become current again.
 fn restore(mut s: Schema) noalloc {
     let parent = match list.pop(mut s.saved) {
-        Some(p) => take p,
+        Some(Enclosing(text: take text, ..)) => take text,
         None => list.new()
     }
     let _ = replace(mut s.cur, take parent)
@@ -539,13 +617,8 @@ pub fn close(mut s: Schema) noalloc {
     if storage_mode(s) {
         return
     }
-    let index = match list.pop(mut s.open) {
-        Some(i) => i,
-        None => return
-    }
-    let parent = match list.pop(mut s.saved) {
-        Some(p) => take p,
-        None => list.new()
+    let Some(Enclosing(text: take parent, def: index)) = list.pop(mut s.saved) else {
+        return
     }
     let done = replace(mut s.cur, take parent)
     let _ = list.set(mut s.defs, index, take done)
@@ -577,7 +650,7 @@ pub fn default_value[F](mut s: Schema, path: String, c: Codec[F], v: F) -> Resul
         list.append(mut s.cur, value)
         return Ok(())
     }
-    let def = s.open[list.len(s.open) - 1]
+    let def = s.saved[list.len(s.saved) - 1].def
     let mut value: Bytes = list.new()
     encode(c, mut value, v)?
     let copied = string.from(path)
@@ -703,8 +776,8 @@ fn builder() -> Schema noalloc {
     Schema(
         cur: list.new(),
         saved: list.new(),
-        open: list.new(),
         keys: list.new(),
+        slots: list.new(),
         defs: list.new(),
         defaults: list.new(),
         aliases: list.new(),
@@ -739,7 +812,8 @@ fn finish(s: Schema, version: u8, mut out: Bytes) -> Result[(), EncodeError] {
 /// Appends the schema c writes: what a store keeps beside the bytes. An error leaves out at
 /// its entry length. Ex: `codec.schema(rows, mut out)?`
 pub fn schema[T](c: Codec[T], mut out: Bytes) -> Result[(), EncodeError] {
-    let s = built(c)?
+    let mut s = builder()
+    (code.callable(c.describer))(mut s, c)?
     finish(s, 3, mut out)
 }
 
@@ -826,8 +900,8 @@ pub fn restore_schema(
     Ok(Schema(
         cur: take expression,
         saved: list.new(),
-        open: list.new(),
         keys: list.new(),
+        slots: list.new(),
         defs: take defs,
         defaults: take defaults,
         aliases: list.new(),
