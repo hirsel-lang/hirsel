@@ -1164,3 +1164,335 @@ fn use_bounds(mut core: Core, p: Program) -> Result[(), ir.Invalid] {
     }
     Ok(())
 }
+
+type MaskBound: plain {
+    success: u64,
+    mask: ir.ValueId,
+    width: u64,
+    length: ir.ValueId,
+    handle: u64,
+    owner: u64,
+}
+
+fn mask_inst(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[ir.Inst] {
+    let k = defs[ir.value_name(v)]
+    if k == PR_NONE {
+        None
+    } else {
+        Some(b.insts[k])
+    }
+}
+
+fn mask_field(b: ir.Body, a: ir.AddressId, field: u32) -> Option[u64] {
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return None
+    }
+    if row.steps.len == 1 && b.steps[int.widen(row.steps.start)] == ir.Field(field) {
+        Some(ir.value_name(v))
+    } else {
+        None
+    }
+}
+
+fn mask_bound(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[MaskBound] {
+    let ir.Branch(condition: c, yes: y, ..) = b.blocks[t].term else {
+        return None
+    }
+    let success: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+    if success == 0 || !f.tested[success] {
+        return None
+    }
+    let ir.Compare(op: ir.Le, ty: ir.U64, left: end, right: n, ..) = mask_inst(b, defs, c)? else {
+        return None
+    }
+    let k = defs[ir.value_name(end)]
+    let range = b.blocks[t].insts
+    if k < int.widen(range.start) || k >= ir.end(range) {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.U64,
+        left: mask,
+        right: count,
+        fail: Some(_),
+        ..,
+    ) = b.insts[k] else {
+        return None
+    }
+    let ir.Const(bits: width, ..) = mask_inst(b, defs, count)? else {
+        return None
+    }
+    let ir.Read(address: a, ..) = mask_inst(b, defs, n)? else {
+        return None
+    }
+    let handle = mask_field(b, a, 1)?
+    let owner = if defs[handle] == PR_NONE {
+        handle
+    } else {
+        let ir.Read(address: at, ..) = b.insts[defs[handle]] else {
+            return None
+        }
+        first_word_of(b, at)?
+    }
+    Some(MaskBound(
+        success: success,
+        mask: mask,
+        width: width,
+        length: n,
+        handle: handle,
+        owner: owner,
+    ))
+}
+
+fn mask_handle(b: ir.Body, defs: List[u64], q: MaskBound, v: u64) -> bool {
+    if v == q.handle {
+        return true
+    }
+    if q.owner != q.handle && defs[v] != PR_NONE {
+        if let ir.Read(address: a, ..) = b.insts[defs[v]] {
+            return first_word_of(b, a) == Some(q.owner)
+        }
+    }
+    false
+}
+
+fn mask_escapes(used: Used, v: u64) -> bool {
+    used.tested[v] || used.passed[v] || used.stored[v] || used.dropped[v]
+}
+
+fn mask_stable(b: ir.Body, s: Sums, used: Used, defs: List[u64], q: MaskBound) -> bool {
+    if !s.given[q.owner]
+        || !s.param_root[q.owner]
+        || s.addr_escaped[q.owner]
+        || mask_escapes(used, q.owner) {
+        return false
+    }
+    let mut list_seen = false
+    for v in 0u64 .. list.len(s.list) {
+        if mask_handle(b, defs, q, v) {
+            if mask_escapes(used, v) {
+                return false
+            }
+            list_seen = list_seen || s.list[v]
+        }
+    }
+    if !list_seen {
+        return false
+    }
+    for inst in b.insts {
+        match inst {
+            ir.Store(address: a, value: v) => {
+                let Some(at) = touched(b, s, a, v) else {
+                    return false
+                }
+                if at.root >= SLOT_ROOTS || s.element[at.root] {
+                    continue
+                }
+                let Some(p) = param_of(s, at) else {
+                    return false
+                }
+                if p == q.owner {
+                    return false
+                }
+            }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                let grown = list_reserve_target(b, s, row)
+                if grown != PR_NONE && mask_handle(b, defs, q, grown) {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn mask_fits(b: ir.Body, defs: List[u64], q: MaskBound, t: u64) -> Option[bool] {
+    let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        return None
+    }
+    let ir.Compare(ty: ir.U64, op: op, left: l, right: r, ..) = mask_inst(b, defs, c)? else {
+        return None
+    }
+    let (
+        length,
+        size,
+        indexed,
+    ) = if let Some(ir.Const(bits: count, ..)) = mask_inst(b, defs, l) && op == ir.Le {
+        (r, count, false)
+    } else {
+        let ir.Binary(
+            op: ir.BitAnd,
+            ty: ir.U64,
+            left: x,
+            right: y,
+            ..,
+        ) = mask_inst(b, defs, l)? else {
+            return None
+        }
+        if x != q.mask && y != q.mask {
+            return None
+        }
+        if op == ir.Lt {
+            (r, 1u64, true)
+        } else if op == ir.Le {
+            let ir.Binary(
+                op: ir.Sub,
+                ty: ir.I64,
+                left: n,
+                right: width,
+                ..,
+            ) = mask_inst(b, defs, r)? else {
+                return None
+            }
+            let ir.Const(bits: count, ..) = mask_inst(b, defs, width)? else {
+                return None
+            }
+            (n, count, true)
+        } else {
+            return None
+        }
+    }
+    let ir.Read(address: a, ..) = mask_inst(b, defs, length)? else {
+        return None
+    }
+    let ptr = mask_field(b, a, 1)?
+    if size <= q.width && mask_handle(b, defs, q, ptr) {
+        Some(indexed)
+    } else {
+        None
+    }
+}
+
+fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
+    if b.source == 0 || list.len(b.origins) != list.len(b.insts) {
+        return false
+    }
+    let Some(f) = view known.flow else {
+        return false
+    }
+    let mut end = PR_NONE
+    let mut checked = false
+    let mut masked = false
+    for inst in b.insts {
+        match inst {
+            ir.Binary(op: ir.Add, ty: ir.U64, result: r, fail: Some(_), ..) => {
+                end = ir.value_name(r)
+            }
+            ir.Compare(op: ir.Le, ty: ir.U64, left: l, ..) if ir.value_name(l) == end => {
+                checked = true
+            }
+            ir.Binary(op: ir.BitAnd, ty: ir.U64, ..) => {
+                masked = true
+            }
+            _ => {}
+        }
+        if checked && masked {
+            break
+        }
+    }
+    if !checked || !masked {
+        return false
+    }
+    let Some(take defs) = bound_defs(b, f) else {
+        return false
+    }
+    let mut bounds: List[MaskBound] = []
+    for t in f.order {
+        if let Some(q) = mask_bound(b, f, defs, t) {
+            ir.push(mut bounds, q)
+        }
+    }
+    if list.is_empty(bounds) {
+        return false
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let used = uses_of(b, s, defs)
+    let dom = pr_idoms(f, list.len(b.blocks))
+    let mut to: List[u64] = []
+    pr_grow(mut to, int.widen(b.values))
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut extra: List[(u64, ir.Inst)] = []
+    let mut changed = false
+    for q in bounds {
+        let mut checks: List[u64] = []
+        let mut indexed = false
+        for t in f.order {
+            if let Some(index) = mask_fits(b, defs, q, t) && pr_dominates(dom, q.success, t) {
+                ir.push(mut checks, t)
+                indexed = indexed || index
+            }
+        }
+        if !indexed || !mask_stable(b, s, used, defs, q) {
+            continue
+        }
+        for t in checks {
+            rw_apply(mut b, Decide(block: t, taken: true))
+        }
+        changed = true
+        let mut data = PR_NONE
+        for t in f.order {
+            if !pr_dominates(dom, q.success, t) {
+                continue
+            }
+            let range = b.blocks[t].insts
+            for k in int.widen(range.start) .. ir.end(range) {
+                if gone[k] {
+                    continue
+                }
+                let ir.Read(result: r, address: a) = b.insts[k] else {
+                    continue
+                }
+                let v = ir.value_name(r)
+                if let Some(ptr) = first_word_of(b, a) && mask_handle(b, defs, q, ptr) {
+                    if data == PR_NONE {
+                        let mut reads: List[ir.Inst] = []
+                        data = fresh_read(mut b, q.handle, 0, mut reads)
+                        for inst in reads {
+                            ir.push(mut extra, (q.success, inst))
+                        }
+                    }
+                    to[v] = data
+                    gone[k] = true
+                } else if let Some(ptr) = mask_field(b, a, 1) && mask_handle(b, defs, q, ptr) {
+                    to[v] = ir.value_name(q.length)
+                    gone[k] = true
+                }
+            }
+        }
+    }
+    if !changed {
+        return false
+    }
+    let mut insts: List[ir.Inst] = []
+    let mut origins: List[ir.Origin] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        for (block, inst) in extra {
+            if block == t {
+                ir.push(mut insts, inst)
+                ir.push(mut origins, ir.origin(0, false, 0))
+            }
+        }
+        let range = b.blocks[t].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            if !gone[k] {
+                ir.push(mut insts, b.insts[k])
+                ir.push(mut origins, b.origins[k])
+            }
+        }
+        b.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    b.insts = take insts
+    b.origins = take origins
+    pr_grow(mut to, int.widen(b.values))
+    ir.clear(mut gone)
+    ir.fill(mut gone, list.len(b.insts), false)
+    pr_apply(mut b, to, gone)
+    true
+}
