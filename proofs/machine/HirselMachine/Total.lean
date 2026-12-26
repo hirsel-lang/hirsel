@@ -22,8 +22,7 @@ theorem total_lt (price first second : Nat) : total price first second < 2 ^ 64 
   have b := Nat.mul_le_mul (Nat.le_pred_of_lt p)
     (Nat.le_pred_of_lt (Nat.mod_lt second (show 0 < 2 ^ 31 by decide)))
   unfold total
-  simp only [Nat.pred_eq_sub_one] at a b
-  omega
+  exact Nat.lt_of_le_of_lt (Nat.add_le_add a b) (by decide)
 
 /-- What the code makes of a count. -/
 def count (x : U64) : U64 := Bits.zext 64 (Bits.zext 32 x &&& 0x7fffffff#32)
@@ -31,16 +30,17 @@ def count (x : U64) : U64 := Bits.zext 64 (Bits.zext 32 x &&& 0x7fffffff#32)
 theorem count_toNat (x : BitVec 64) : BitVec.toNat (count x) = BitVec.toNat x % 2 ^ 31 := by
   have low := Nat.and_two_pow_sub_one_eq_mod (BitVec.toNat x % 2 ^ 32) 31
   simp only [count, Bits.zext, BitVec.toNat_setWidth, BitVec.toNat_and, BitVec.toNat_ofNat]
-  rw [show 2147483647 % 2 ^ 32 = 2 ^ 31 - 1 by decide, low]
-  omega
+  rw [show 2147483647 % 2 ^ 32 = 2 ^ 31 - 1 by decide, low,
+    Nat.mod_mod_of_dvd _ (show 2 ^ 31 ∣ 2 ^ 32 by decide)]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide))
 
 theorem sum_toNat (x y : BitVec 64) :
     BitVec.toNat (Bits.zext 64 (Bits.zext 32 x + Bits.zext 32 y)) =
       (BitVec.toNat x + BitVec.toNat y) % 2 ^ 32 := by
   rw [Bits.zext, BitVec.toNat_setWidth]
   erw [BitVec.toNat_add]
-  rw [Bits.zext, Bits.zext, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
-  omega
+  rw [Bits.zext, Bits.zext, BitVec.toNat_setWidth, BitVec.toNat_setWidth, ← Nat.add_mod]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide))
 
 /-- The code computes `total`, by distributivity. -/
 theorem code_total (price first second : BitVec 64) :
@@ -51,7 +51,7 @@ theorem code_total (price first second : BitVec 64) :
   rw [BitVec.toNat_mul, BitVec.toNat_ofNat, total, ← Nat.mul_add]
   congr 2
   rw [sum_toNat, count_toNat, count_toNat]
-  omega
+  exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.mod_add_mod_lt _ _ (by decide)) (by decide))
 
 /-- From every entry the code returns `total` after seven instructions. -/
 theorem total_runs {M : Host} {base sp back : U64} {price first second : UInt64} {r : Regs}

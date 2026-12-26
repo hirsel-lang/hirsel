@@ -42,9 +42,10 @@ no frame and no writable memory. Other definitions need a wider `Entry` and `Ret
 ### Decoding
 
 `decode_rfl`, in [`Shared.lean`](HirselMachine/Shared.lean), proves what one instruction's bytes
-decode to by running Rattle's decoder on them, for every processor vendor and with APX on or off. The
-rest of the processor stays any. Rattle's `portableEncodingsDecode` proves the same from its encoder, but
-its proof covers every form of every instruction, and a recheck would check all of it.
+decode to by running Rattle's decoder once per vendor. Each case covers both APX settings and
+leaves the rest of the processor arbitrary. Rattle's `portableEncodingsDecode` proves the same
+from its encoder, but its proof covers every form of every instruction, and a recheck would
+check all of it.
 
 An instruction that needs a processor feature needs a case for that feature too. Split on the value
 of `features` there.
@@ -122,10 +123,10 @@ hirsel build app --release --selection power.selection --proof power.proof -o ap
 
 An export numbers its records in order, so two exports have the same bytes only up to the first name
 that differs. The names in `shared-roots` come first in every proof. The first five are the statement's
-own. The others are the lemmas in [`Shared.lean`](HirselMachine/Shared.lean) and
-[`Rules.lean`](HirselMachine/Rules.lean) that proofs about different functions use, with all they rest
-on: Rattle's decoder and instruction semantics, and the checked evaluator. No name there is about one function or
-one build's evidence.
+own. The others are lemmas used by more than one example, together with their dependencies.
+For example, all three proofs use the rule for `ret`. Only `order.total` needs the rule for
+`imul`, so Lean exports that rule with `total_runs`. The shared export still includes Rattle's
+decoder and instruction semantics and the checked evaluator.
 
 `pack` checks that the export starts with the shared one. Then it writes the shared files to the user
 cache and the others beside `power.proof`, and `power.proof` lists them.

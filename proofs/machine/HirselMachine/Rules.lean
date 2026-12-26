@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Changed for Hirsel. Selected from X86Demo/ProofInfra/Proofs/{Holds,Start}.lean,
 -- X86Demo/Proofs/Instructions.lean and X86User/Proofs/Interp.lean, which import Rattle's model of
--- Linux. `ret` is new.
+-- Linux. `ret` is new. The byte identity adapts X86/Proofs/Encode/Address.lean.
 import X86Demo.ProofInfra.Bytes
 import X86Demo.ProofInfra.Proofs.Insn
 import X86Demo.ProofInfra.Proofs.Linear
@@ -53,8 +53,19 @@ theorem PointsTo.seen {seen : Contents} (h : PointsTo space f m .read la bytes)
       List.filterMap_cons_some found, List.map_cons, same a allowed, value]
     exact congrArg _ (ih rest)
 
-theorem ofBytes_toBytes (v : U64) : Bits.ofBytes 64 v.toBytes = v :=
-  Contents.read_write_place (Table.const 0#8) (loc := List.range 8) rfl List.nodup_range v
+theorem ofBytes_toBytes (v : U64) : Bits.ofBytes 64 v.toBytes = v := by
+  have lanes (n i : Nat) : ((List.range' i n).map (v.lane 8)).foldr
+      (fun b value => b.toNat + 256 * value) 0 = v.toNat / 2 ^ (8 * i) % 2 ^ (8 * n) := by
+    induction n generalizing i with
+    | zero => exact (Nat.mod_one _).symm
+    | succ n ih =>
+      rw [List.range'_succ, List.map_cons, List.foldr_cons, ih, Bits.toNat_lane, Nat.mul_succ 8 n,
+        Nat.add_comm (8 * n), Nat.pow_add, Nat.mod_mul, Nat.div_div_eq_div_mul,
+        Nat.mul_succ 8 i, Nat.pow_add]
+  unfold Bits.ofBytes Bits.ofList Bits.toBytes
+  rw [List.range_eq_range', lanes, show 8 * (64 / 8) = 64 from rfl, Nat.div_one,
+    Nat.mod_eq_of_lt v.isLt]
+  exact BitVec.ofNat_toNat ..
 
 namespace WpEnv
 open Insn
