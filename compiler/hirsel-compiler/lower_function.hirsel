@@ -2131,10 +2131,11 @@ fn numbered_words(mut lidx: check.LoweringIndex, saved: Probe) -> Option[List[(u
     Some(take out)
 }
 
-// Only the first load from the hidden destination immediately after the call. A later
+// Only the first load from the hidden destination immediately after the call, skipping
+// pure address materialization (`Place`/`Locate`) that does not touch memory. A later
 // read, even of this same slot, need not still see the returned tag.
 fn recursive_tag(b: ir.Body, row: ir.CallRow, k: u64, end: u64) -> Option[ir.ValueId] {
-    if row.results.len != 0 || row.args.len == 0 || k + 2 >= end {
+    if row.results.len != 0 || row.args.len == 0 {
         return None
     }
     let ir.ByAddress(dest) = b.args[int.widen(row.args.start)] else {
@@ -2143,14 +2144,20 @@ fn recursive_tag(b: ir.Body, row: ir.CallRow, k: u64, end: u64) -> Option[ir.Val
     let Some(slot) = addr_slot(b, dest) else {
         return None
     }
-    let ir.Place(address: a, fail: None) = b.insts[k + 1] else {
-        return None
-    }
-    if let ir.Read(
-        result: tag,
-        address: src,
-    ) = b.insts[k + 2] && src == a && addr_slot(b, a) == Some(slot) {
-        return Some(tag)
+    let mut at = k + 1
+    while at < end {
+        match b.insts[at] {
+            ir.Place(fail: None, ..) | ir.Locate(..) => {
+                at += 1
+            },
+            ir.Read(result: tag, address: src) => {
+                if addr_slot(b, src) == Some(slot) {
+                    return Some(tag)
+                }
+                return None
+            },
+            _ => return None,
+        }
     }
     None
 }
@@ -2239,6 +2246,347 @@ fn result_exits(
     take reached
 }
 
+fn propagate_edges(b: ir.Body, mut state: List[u8], mut bits: List[u64], mut mark: List[u32]) {
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in 0u64 .. list.len(b.edges) {
+            let edge = b.edges[e]
+            let params = b.blocks[int.widen(edge.target.id)].params
+            for i in 0u64 .. int.widen(edge.args.len) {
+                let a = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+                let q = ir.value_name(b.pool[int.widen(params.start) + i])
+                if state[a] == UNSEEN || state[q] == VARIES {
+                    continue
+                }
+                if state[a] == VARIES
+                    || state[q] == SAME && (bits[q] != bits[a] || mark[q] != mark[a]) {
+                    state[q] = VARIES
+                } else if state[q] == UNSEEN {
+                    state[q] = SAME
+                    bits[q] = bits[a]
+                    mark[q] = mark[a]
+                } else {
+                    continue
+                }
+                changed = true
+            }
+        }
+    }
+}
+
+// Find a private, non-escaping local return slot pointer created in block 0 and read at a return.
+fn local_return_ptr(b: ir.Body, n: u64) -> Option[u32] {
+    if n == 0 || n >= LARGE_ARGUMENT {
+        return None
+    }
+    let mut candidate = check.NONE
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Return(r) = b.blocks[t].term else {
+            continue
+        }
+        if int.widen(r.len) != n {
+            continue
+        }
+        let v = b.pool[int.widen(r.start)]
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let ir.Read(result: res, address: a) = b.insts[k] && res == v {
+                let row = b.addresses[int.widen(a.id)]
+                if row.steps.len == 1 {
+                    if let ir.ValueBase(p) = row.base {
+                        if let ir.Field(0) = b.steps[int.widen(row.steps.start)] {
+                            candidate = p.id
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if candidate != check.NONE {
+            break
+        }
+    }
+    if candidate == check.NONE {
+        return None
+    }
+    let mut loc_addr = check.NONE
+    let mut slot = check.NONE
+    let entry = b.blocks[0]
+    for k in int.widen(entry.insts.start) .. ir.end(entry.insts) {
+        if let ir.Locate(result: r, address: a) = b.insts[k] && r.id == candidate {
+            if let Some(s) = addr_slot(b, a) {
+                loc_addr = a.id
+                slot = s
+                break
+            }
+        }
+    }
+    if slot == check.NONE || int.widen(slot) + 1 < n {
+        return None
+    }
+    let low_slot = slot - ir.narrow(n - 1)
+    for ai in 0u64 .. list.len(b.addresses) {
+        let a = ir.AddressId(id: ir.narrow(ai))
+        let row = b.addresses[ai]
+        if let ir.SlotBase(s) = row.base {
+            if s.id >= low_slot && s.id <= slot && ir.narrow(ai) != loc_addr {
+                return None
+            }
+        }
+        if addr_uses_out(b, a, candidate) {
+            let Some(f) = addr_out_field(b, a, candidate) else {
+                return None
+            }
+            if int.widen(f) >= n {
+                return None
+            }
+        }
+    }
+    for v in b.pool {
+        if v.id == candidate {
+            return None
+        }
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        let inst = b.insts[k]
+        match inst {
+            ir.Locate(result: r, address: a) => {
+                if r.id != candidate && addr_uses_out(b, a, candidate) {
+                    return None
+                }
+            },
+            ir.Place(address: a, fail: f) => {
+                if addr_uses_out(b, a, candidate) && f != None {
+                    return None
+                }
+            },
+            ir.Read(..) => {},
+            ir.Store(value: v, ..) => {
+                if v.id == candidate {
+                    return None
+                }
+            },
+            ir.Call(call: id) => {
+                let row = b.calls[int.widen(id.id)]
+                for ai in int.widen(row.args.start) .. ir.end(row.args) {
+                    match b.args[ai] {
+                        ir.ByValue(v) => if v.id == candidate {
+                            return None
+                        },
+                        ir.ByAddress(a) => if addr_uses_out(b, a, candidate) {
+                            return None
+                        },
+                    }
+                }
+            },
+            _ => {
+                let mut uses: List[u64] = ir.empty_list()
+                let mut defs: List[u64] = ir.empty_list()
+                ir.operands(b, inst, mut uses, mut defs)
+                for u in uses {
+                    if u == int.widen(candidate) {
+                        return None
+                    }
+                }
+            },
+        }
+    }
+    Some(candidate)
+}
+
+fn join_slot_word(
+    mut dst_st: List[u8],
+    mut dst_bits: List[u64],
+    mut dst_mark: List[u32],
+    at: u64,
+    src_st: u8,
+    src_bits: u64,
+    src_mark: u32,
+) -> bool {
+    if src_st == UNSEEN || dst_st[at] == VARIES {
+        return false
+    }
+    if src_st == VARIES
+        || dst_st[at] == SAME && (dst_bits[at] != src_bits || dst_mark[at] != src_mark) {
+        dst_st[at] = VARIES
+        return true
+    }
+    if dst_st[at] == UNSEEN {
+        dst_st[at] = SAME
+        dst_bits[at] = src_bits
+        dst_mark[at] = src_mark
+        return true
+    }
+    false
+}
+
+fn join_slot_block(
+    mut entry_st: List[u8],
+    mut entry_bits: List[u64],
+    mut entry_mark: List[u32],
+    target: u64,
+    n: u64,
+    cur_st: List[u8],
+    cur_bits: List[u64],
+    cur_mark: List[u32],
+) -> bool {
+    let base = target * n
+    let mut changed = false
+    for j in 0u64 .. n {
+        if join_slot_word(
+            mut entry_st,
+            mut entry_bits,
+            mut entry_mark,
+            base + j,
+            cur_st[j],
+            cur_bits[j],
+            cur_mark[j],
+        ) {
+            changed = true
+        }
+    }
+    changed
+}
+
+// Forward constant stores to a private, non-escaping return slot across cleanup branches.
+fn propagate_return_slot(
+    b: ir.Body,
+    n: u64,
+    ptr: u32,
+    mut state: List[u8],
+    mut bits: List[u64],
+    mut mark: List[u32],
+) {
+    let nb = list.len(b.blocks)
+    let mut entry_st: List[u8] = ir.empty_list()
+    let mut entry_bits: List[u64] = ir.empty_list()
+    let mut entry_mark: List[u32] = ir.empty_list()
+    ir.fill(mut entry_st, nb * n, UNSEEN)
+    ir.fill(mut entry_bits, nb * n, 0u64)
+    ir.fill(mut entry_mark, nb * n, 0u32)
+    for j in 0u64 .. n {
+        entry_st[j] = VARIES
+    }
+    let mut cur_st: List[u8] = ir.empty_list()
+    let mut cur_bits: List[u64] = ir.empty_list()
+    let mut cur_mark: List[u32] = ir.empty_list()
+    ir.fill(mut cur_st, n, UNSEEN)
+    ir.fill(mut cur_bits, n, 0u64)
+    ir.fill(mut cur_mark, n, 0u32)
+    let mut changed = true
+    while changed {
+        changed = false
+        for t in 0u64 .. nb {
+            let base = t * n
+            let mut active = false
+            for j in 0u64 .. n {
+                cur_st[j] = entry_st[base + j]
+                cur_bits[j] = entry_bits[base + j]
+                cur_mark[j] = entry_mark[base + j]
+                if cur_st[j] != UNSEEN {
+                    active = true
+                }
+            }
+            if !active {
+                continue
+            }
+            let blk = b.blocks[t]
+            for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+                let inst = b.insts[k]
+                if let ir.Store(address: a, value: v) = inst {
+                    if let Some(fj) = addr_out_field(b, a, ptr) {
+                        let j: u64 = int.widen(fj)
+                        let vn = ir.value_name(v)
+                        if state[vn] == SAME {
+                            cur_st[j] = SAME
+                            cur_bits[j] = bits[vn]
+                            cur_mark[j] = mark[vn]
+                        } else {
+                            cur_st[j] = VARIES
+                        }
+                    }
+                }
+                if let Some(ft) = ir.fail_of(b, inst) {
+                    if join_slot_block(
+                        mut entry_st,
+                        mut entry_bits,
+                        mut entry_mark,
+                        int.widen(ft.id),
+                        n,
+                        cur_st,
+                        cur_bits,
+                        cur_mark,
+                    ) {
+                        changed = true
+                    }
+                }
+            }
+            let mut succs: List[u64] = ir.empty_list()
+            ir.successors(b, t, mut succs)
+            if let ir.Raise(cleanup: Some(ct), ..) = blk.term {
+                ir.push(mut succs, int.widen(ct.id))
+            }
+            for s in succs {
+                if join_slot_block(
+                    mut entry_st,
+                    mut entry_bits,
+                    mut entry_mark,
+                    s,
+                    n,
+                    cur_st,
+                    cur_bits,
+                    cur_mark,
+                ) {
+                    changed = true
+                }
+            }
+        }
+    }
+    for t in 0u64 .. nb {
+        let base = t * n
+        let mut active = false
+        for j in 0u64 .. n {
+            cur_st[j] = entry_st[base + j]
+            cur_bits[j] = entry_bits[base + j]
+            cur_mark[j] = entry_mark[base + j]
+            if cur_st[j] != UNSEEN {
+                active = true
+            }
+        }
+        if !active {
+            continue
+        }
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let inst = b.insts[k]
+            if let ir.Store(address: a, value: v) = inst {
+                if let Some(fj) = addr_out_field(b, a, ptr) {
+                    let j: u64 = int.widen(fj)
+                    let vn = ir.value_name(v)
+                    if state[vn] == SAME {
+                        cur_st[j] = SAME
+                        cur_bits[j] = bits[vn]
+                        cur_mark[j] = mark[vn]
+                    } else {
+                        cur_st[j] = VARIES
+                    }
+                }
+            } else if let ir.Read(result: r, address: a) = inst {
+                if let Some(fj) = addr_out_field(b, a, ptr) {
+                    let j: u64 = int.widen(fj)
+                    if cur_st[j] == SAME {
+                        let rn = ir.value_name(r)
+                        state[rn] = SAME
+                        bits[rn] = cur_bits[j]
+                        mark[rn] = cur_mark[j]
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The result words, of `n`, that every return of `b` gives as one constant, or as the number
 // of one function. A block
 // parameter is constant when every edge into it passes that constant. The entry's
@@ -2285,31 +2633,10 @@ fn agreed(b: ir.Body, n: u64, result: Option[u32]) -> List[(u32, u64)] {
             vary_params(b, int.widen(x.id), mut state)
         }
     }
-    let mut changed = true
-    while changed {
-        changed = false
-        for e in 0u64 .. list.len(b.edges) {
-            let edge = b.edges[e]
-            let params = b.blocks[int.widen(edge.target.id)].params
-            for i in 0u64 .. int.widen(edge.args.len) {
-                let a = ir.value_name(b.pool[int.widen(edge.args.start) + i])
-                let q = ir.value_name(b.pool[int.widen(params.start) + i])
-                if state[a] == UNSEEN || state[q] == VARIES {
-                    continue
-                }
-                if state[a] == VARIES
-                    || state[q] == SAME && (bits[q] != bits[a] || mark[q] != mark[a]) {
-                    state[q] = VARIES
-                } else if state[q] == UNSEEN {
-                    state[q] = SAME
-                    bits[q] = bits[a]
-                    mark[q] = mark[a]
-                } else {
-                    continue
-                }
-                changed = true
-            }
-        }
+    propagate_edges(b, mut state, mut bits, mut mark)
+    if let Some(ptr) = local_return_ptr(b, n) {
+        propagate_return_slot(b, n, ptr, mut state, mut bits, mut mark)
+        propagate_edges(b, mut state, mut bits, mut mark)
     }
     let exits = match result {
         Some(f) => result_exits(b, f, state, bits, mark),
