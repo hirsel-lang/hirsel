@@ -6,6 +6,21 @@ const ARTIFACT_BYTES_LIMIT: u64 = 33554432u64
 
 const ARTIFACT_TOTAL_LIMIT: u64 = 134217728u64
 
+const INDEX_AT: u64 = 16
+
+fn should_index(queries: u64, items: u64) -> bool {
+    items >= INDEX_AT && queries >= INDEX_AT || items >= 8 && queries >= 64
+}
+
+fn string_set(items: List[String]) -> Map[String, ()] {
+    let mut set: Map[String, ()] = map.new()
+    map.reserve(mut set, list.len(items))
+    for item in items {
+        map.insert(mut set, clone(item), ())
+    }
+    take set
+}
+
 fn split_once_byte(s: String, sep: u8) -> Option[(String, String)] {
     let raw = string.as_bytes(s)
     let len = list.len(raw)
@@ -256,6 +271,46 @@ fn find_tape_len(seen: List[(String, u64)], digest: String) -> Option[u64] {
     None
 }
 
+fn validate_tapes_indexed(has_report: bool, tapes: List[(String, u64)]) -> Option[String] {
+    let mut seen_map: Option[Map[String, u64]] = None
+    let mut wire = ARTIFACT_TOTAL_LIMIT
+    for (digest, size) in tapes {
+        if !has_report || !is_hex64(digest) || size == 0u64 || size > ARTIFACT_BYTES_LIMIT {
+            return Some("invalid remote test tape descriptor")
+        }
+        let prev: Option[u64] = if let Some(index) = view seen_map {
+            match map.get(index, digest) {
+                Some(v) => Some(clone(v)),
+                None => None,
+            }
+        } else {
+            None
+        }
+        match prev {
+            Some(prev) => {
+                if prev != size {
+                    return Some("inconsistent remote test tape length")
+                }
+            },
+            None => {
+                if size > wire {
+                    return Some("remote test tapes exceed the download limit")
+                }
+                wire -= size
+                if let Some(mut index) = seen_map {
+                    map.insert(mut index, clone(digest), size)
+                } else {
+                    let mut index: Map[String, u64] = map.new()
+                    map.reserve(mut index, list.len(tapes))
+                    map.insert(mut index, clone(digest), size)
+                    seen_map = Some(take index)
+                }
+            },
+        }
+    }
+    None
+}
+
 pub fn validate_terminal(
     snapshot_id: String,
     checker: String,
@@ -306,6 +361,12 @@ pub fn validate_terminal(
         return Error((0u8, "remote test terminal result does not account for its rows"))
     }
 
+    if list.len(tapes) >= INDEX_AT {
+        return match validate_tapes_indexed(has_report, tapes) {
+            Some(message) => Error((0u8, take message)),
+            None => Ok(()),
+        }
+    }
     let mut seen: List[(String, u64)] = list.new()
     let mut wire = ARTIFACT_TOTAL_LIMIT
     let mut tape_err: Option[String] = None
@@ -400,26 +461,33 @@ pub type Comparison: key {
     uncovered: List[String],
 }
 
-fn index(graph: Graph) -> Result[Map[String, u64], String] {
+fn index(graph: Graph) -> Result[Option[Map[String, u64]], String] {
+    let n = list.len(graph.members)
+    if n == 0 {
+        return Ok(None)
+    }
     let mut ids: Map[String, u64] = map.new()
-    for i in 0u64 .. list.len(graph.members) {
+    if n >= INDEX_AT {
+        map.reserve(mut ids, n)
+    }
+    for i in 0u64 .. n {
         let id = view graph.members[i].id
-        if string.is_empty(id) || option.is_some(map.get(ids, id)) {
+        if string.is_empty(id) || map.contains(ids, id) {
             return Error("ambiguous package \(id)")
         }
         map.insert(mut ids, clone(id), i)
     }
-    Ok(take ids)
+    Ok(Some(take ids))
 }
 
 type Visit {
-    id: String,
-    path: List[String]
+    index: Option[u64],
+    path: List[String],
 }
 
 type Change {
     reason: Reason,
-    path: List[String]
+    path: List[String],
 }
 
 fn extend(path: List[String], id: String) -> List[String] {
@@ -428,67 +496,216 @@ fn extend(path: List[String], id: String) -> List[String] {
     take next
 }
 
+fn ensure_edge_set(mut cache: Option[Map[u64, Map[Edge, ()]]], index: u64, edges: List[Edge]) {
+    if let Some(sets) = view cache && map.contains(sets, index) {
+        return
+    }
+    let mut set: Map[Edge, ()] = map.new()
+    map.reserve(mut set, list.len(edges))
+    for edge in edges {
+        map.insert(mut set, clone(edge), ())
+    }
+    if let Some(mut sets) = cache {
+        map.insert(mut sets, index, take set)
+    } else {
+        let mut sets: Map[u64, Map[Edge, ()]] = map.new()
+        map.insert(mut sets, index, take set)
+        cache = Some(take sets)
+    }
+}
+
+fn seen_insert(mut seen_list: List[u64], mut seen_map: Option[Map[u64, ()]], index: u64) -> bool {
+    if let Some(mut m) = seen_map {
+        if map.contains(m, index) {
+            return false
+        }
+        map.insert(mut m, index, ())
+        return true
+    }
+    for existing in seen_list {
+        if existing == index {
+            return false
+        }
+    }
+    if list.len(seen_list) >= INDEX_AT {
+        let mut m: Map[u64, ()] = map.new()
+        map.reserve(mut m, list.len(seen_list) + 1)
+        for existing in seen_list {
+            map.insert(mut m, existing, ())
+        }
+        map.insert(mut m, index, ())
+        seen_map = Some(take m)
+    } else {
+        list.push(mut seen_list, index)
+    }
+    true
+}
+
 // Walk each actual resolution separately. Combining their edges could invent a path
 // that existed in neither revision. A dependency's own tests never enter this walk.
 fn walk(
-    owner: String,
+    owner_idx: u64,
+    other_idx: u64,
     graph: Graph,
     ids: Map[String, u64],
     other: Graph,
     prior: Map[String, u64],
+    mut other_edge_sets: Option[Map[u64, Map[Edge, ()]]],
+    mut dep_clean: List[u8],
 ) -> Change {
-    let mut seen: Map[String, bool] = map.new()
-    let mut queue: List[Visit] = [Visit(id: clone(owner), path: [clone(owner)])]
-    let mut at = 0u64
-    while at < list.len(queue) {
-        let Visit(id: take id, path: take path) = clone(queue[at])
-        at += 1
-        if option.is_some(map.get(seen, id)) {
-            continue
+    let root = view graph.members[owner_idx]
+    let root_prev = view other.members[other_idx]
+    if string.is_empty(root.production)
+        || string.is_empty(root_prev.production)
+        || string.is_empty(root.test_inputs)
+        || string.is_empty(root_prev.test_inputs) {
+        return Change(reason: Incomplete, path: [clone(root.id)])
+    }
+    let mut seen_list: List[u64] = []
+    let mut seen_map: Option[Map[u64, ()]] = None
+    let mut queue: List[Visit] = []
+    if list.len(root.edges) >= INDEX_AT && list.len(root_prev.edges) >= INDEX_AT {
+        ensure_edge_set(mut other_edge_sets, other_idx, root_prev.edges)
+    }
+    {
+        let root_prev_set = match view other_edge_sets {
+            Some(sets) => map.get(sets, other_idx),
+            None => None,
         }
-        map.insert(mut seen, clone(id), true)
-        let Some(i) = map.get(ids, id) else {
-            return Change(reason: Incomplete, path: take path)
-        }
-        let Some(j) = map.get(prior, id) else {
-            return Change(reason: Production, path: take path)
-        }
-        let m = view graph.members[i]
-        let prev = view other.members[j]
-        if string.is_empty(m.production)
-            || string.is_empty(prev.production)
-            || (
-                owner == id && (string.is_empty(m.test_inputs) || string.is_empty(prev.test_inputs))
-            ) {
-            return Change(reason: Incomplete, path: take path)
-        }
-        for edge in m.edges {
-            if edge.test_only && owner != id {
-                continue
+        for edge in root.edges {
+            let present = match root_prev_set {
+                Some(set) => map.contains(set, edge),
+                None => std.list.contains(root_prev.edges, edge),
             }
-            if !std.list.contains(prev.edges, edge) {
-                return Change(reason: Binding, path: extend(path, edge.target))
+            if !present {
+                return Change(reason: Binding, path: [clone(root.id), clone(edge.target)])
             }
             if edge.local {
-                list.push(mut queue, Visit(id: clone(edge.target), path: extend(path, edge.target)))
+                match map.get(ids, edge.target) {
+                    Some(ti) => {
+                        if ti != owner_idx && seen_insert(mut seen_list, mut seen_map, ti) {
+                            list.push(
+                                mut queue,
+                                Visit(index: Some(ti), path: [clone(root.id), clone(edge.target)]),
+                            )
+                        }
+                    },
+                    None => {
+                        list.push(
+                            mut queue,
+                            Visit(index: None, path: [clone(root.id), clone(edge.target)]),
+                        )
+                    },
+                }
+            }
+        }
+    }
+    if root.directory != root_prev.directory || root.production != root_prev.production {
+        return Change(reason: Production, path: [clone(root.id)])
+    }
+    if owner_idx < list.len(dep_clean) {
+        dep_clean[owner_idx] = 1u8
+    }
+    if root.test_inputs != root_prev.test_inputs {
+        return Change(reason: TestInputs, path: [clone(root.id)])
+    }
+    let mut at = 0u64
+    while at < list.len(queue) {
+        let Visit(index: idx, path: take path) = clone(queue[at])
+        at += 1
+        let Some(i) = idx else {
+            return Change(reason: Incomplete, path: take path)
+        }
+        let m = view graph.members[i]
+        if i < list.len(dep_clean) && dep_clean[i] == 1u8 {
+            for edge in m.edges {
+                if edge.test_only || !edge.local {
+                    continue
+                }
+                match map.get(ids, edge.target) {
+                    Some(ti) => {
+                        if ti != owner_idx && seen_insert(mut seen_list, mut seen_map, ti) {
+                            list.push(
+                                mut queue,
+                                Visit(index: Some(ti), path: extend(path, edge.target)),
+                            )
+                        }
+                    },
+                    None => {
+                        list.push(mut queue, Visit(index: None, path: extend(path, edge.target)))
+                    },
+                }
+            }
+            continue
+        }
+        let Some(j) = map.get(prior, m.id) else {
+            return Change(reason: Production, path: take path)
+        }
+        let prev = view other.members[j]
+        if string.is_empty(m.production) || string.is_empty(prev.production) {
+            return Change(reason: Incomplete, path: take path)
+        }
+        if list.len(m.edges) >= INDEX_AT && list.len(prev.edges) >= INDEX_AT {
+            ensure_edge_set(mut other_edge_sets, j, prev.edges)
+        }
+        {
+            let prev_set = match view other_edge_sets {
+                Some(sets) => map.get(sets, j),
+                None => None,
+            }
+            for edge in m.edges {
+                if edge.test_only {
+                    continue
+                }
+                let present = match prev_set {
+                    Some(set) => map.contains(set, edge),
+                    None => std.list.contains(prev.edges, edge),
+                }
+                if !present {
+                    return Change(reason: Binding, path: extend(path, edge.target))
+                }
+                if edge.local {
+                    match map.get(ids, edge.target) {
+                        Some(ti) => {
+                            if ti != owner_idx && seen_insert(mut seen_list, mut seen_map, ti) {
+                                list.push(
+                                    mut queue,
+                                    Visit(index: Some(ti), path: extend(path, edge.target)),
+                                )
+                            }
+                        },
+                        None => {
+                            list.push(
+                                mut queue,
+                                Visit(index: None, path: extend(path, edge.target)),
+                            )
+                        },
+                    }
+                }
             }
         }
         if m.directory != prev.directory || m.production != prev.production {
             return Change(reason: Production, path: take path)
         }
-        if owner == id && m.test_inputs != prev.test_inputs {
-            return Change(reason: TestInputs, path: take path)
+        if i < list.len(dep_clean) {
+            dep_clean[i] = 1u8
         }
     }
     Change(reason: Unchanged, path: [])
 }
 
 fn change(
+    head_idx: u64,
+    base_idx: Option[u64],
     id: String,
     head: Graph,
     ids: Map[String, u64],
     base: Graph,
     prior: Map[String, u64],
+    mut head_edge_sets: Option[Map[u64, Map[Edge, ()]]],
+    mut base_edge_sets: Option[Map[u64, Map[Edge, ()]]],
+    mut base_clean: List[u8],
+    mut head_clean: List[u8],
 ) -> Change {
     if string.is_empty(head.launch) || string.is_empty(base.launch) {
         return Change(reason: Incomplete, path: [clone(id)])
@@ -496,12 +713,15 @@ fn change(
     if head.launch != base.launch {
         return Change(reason: Launch, path: [clone(id)])
     }
-    if !option.is_some(map.get(prior, id)) {
+    let Some(bi) = base_idx else {
         return Change(reason: Added, path: [clone(id)])
     }
-    let old = walk(id, base, prior, head, ids)
-    let new = walk(id, head, ids, base, prior)
-    if old.reason == Incomplete || new.reason == Unchanged {
+    let old = walk(bi, head_idx, base, prior, head, ids, mut head_edge_sets, mut base_clean)
+    if old.reason == Incomplete {
+        return take old
+    }
+    let new = walk(head_idx, bi, head, ids, base, prior, mut base_edge_sets, mut head_clean)
+    if new.reason == Unchanged {
         return take old
     }
     if new.reason == Incomplete || old.reason == Unchanged {
@@ -520,52 +740,182 @@ fn change(
     }
 }
 
-pub fn compare(
+fn compare_without_base(
     scope: Scope,
-    base: Option[Graph],
     head: Graph,
     requested: List[String],
 ) -> Result[Comparison, String] {
-    let ids = index(head)?
-    let mut prior: Map[String, u64] = map.new()
-    let mut revision: Option[String] = None
-    if string.is_empty(head.revision) {
-        return Error("missing checked head")
+    let reason = if scope == All {
+        Requested
+    } else {
+        MissingBaseline
     }
-    if let Affected(want) = scope {
-        if string.is_empty(std.string.trim(want)) {
-            return Error("affected selection requires a base")
-        }
-        if let Some(b) = view base {
-            if b.revision != want {
-                return Error("baseline revision mismatch")
-            }
+    let complete = reason != MissingBaseline
+    let mut total_head_names = 0u64
+    if list.len(requested) >= 8 || list.len(head.members) >= INDEX_AT {
+        for m in head.members {
+            total_head_names += list.len(m.names)
         }
     }
-    if let Some(b) = view base {
-        if string.is_empty(b.revision) {
-            return Error("missing checked base")
-        }
-        prior = index(b)?
-        revision = Some(clone(b.revision))
+    let requested_set = if should_index(total_head_names, list.len(requested)) {
+        Some(string_set(requested))
+    } else {
+        None
     }
     let mut selected: List[String] = []
     let mut rows: List[Decision] = []
+    if total_head_names >= INDEX_AT {
+        list.reserve(mut rows, total_head_names)
+    }
+    let mut uncovered: List[String] = []
+    let mut matched = 0u64
+    let mut members: List[MemberSelection] = []
+    if list.len(head.members) >= INDEX_AT {
+        list.reserve(mut members, list.len(head.members))
+    }
+    for m in head.members {
+        if reason != Requested && list.is_empty(m.names) {
+            list.push(mut uncovered, clone(m.id))
+        }
+        let mut kept: List[String] = []
+        if let Some(req_set) = view requested_set {
+            for name in m.names {
+                let wanted = map.contains(req_set, name)
+                if wanted {
+                    matched += 1
+                    list.push(mut selected, clone(name))
+                    list.push(mut kept, clone(name))
+                }
+                list.push(
+                    mut rows,
+                    Decision(
+                        package: clone(m.id),
+                        name: clone(name),
+                        reason: reason,
+                        path: [],
+                        selected: wanted,
+                    ),
+                )
+            }
+        } else {
+            for name in m.names {
+                let wanted = std.list.contains(requested, name)
+                if wanted {
+                    matched += 1
+                    list.push(mut selected, clone(name))
+                    list.push(mut kept, clone(name))
+                }
+                list.push(
+                    mut rows,
+                    Decision(
+                        package: clone(m.id),
+                        name: clone(name),
+                        reason: reason,
+                        path: [],
+                        selected: wanted,
+                    ),
+                )
+            }
+        }
+        list.push(
+            mut members,
+            MemberSelection(
+                directory: clone(m.directory),
+                declared: list.len(m.names),
+                selected: take kept,
+            ),
+        )
+    }
+    if matched != list.len(requested) {
+        return Error("selection does not match checked tests")
+    }
+    Ok(Comparison(
+        members: take members,
+        scope: clone(scope),
+        base: None,
+        head: clone(head.revision),
+        complete: complete,
+        requested: clone(requested),
+        selected: take selected,
+        decisions: take rows,
+        uncovered: take uncovered,
+    ))
+}
+
+fn compare_with_base(
+    scope: Scope,
+    b: Graph,
+    head: Graph,
+    ids: Option[Map[String, u64]],
+    prior: Option[Map[String, u64]],
+    requested: List[String],
+) -> Result[Comparison, String] {
+    let mut total_head_names = 0u64
+    for m in head.members {
+        total_head_names += list.len(m.names)
+    }
+    let requested_set = if should_index(total_head_names, list.len(requested)) {
+        Some(string_set(requested))
+    } else {
+        None
+    }
+    let mut selected: List[String] = []
+    let mut rows: List[Decision] = []
+    if total_head_names >= INDEX_AT {
+        list.reserve(mut rows, total_head_names)
+    }
     let mut uncovered: List[String] = []
     let mut complete = true
     let mut matched = 0u64
     let mut members: List[MemberSelection] = []
-    for m in head.members {
-        let delta = match view base {
-            Some(b) => change(m.id, head, ids, b, prior),
-            None => Change(
-                reason: if scope == All {
-                    Requested
-                } else {
-                    MissingBaseline
-                },
-                path: [],
+    if list.len(head.members) >= INDEX_AT {
+        list.reserve(mut members, list.len(head.members))
+    }
+    let mut head_edge_sets: Option[Map[u64, Map[Edge, ()]]] = None
+    let mut base_edge_sets: Option[Map[u64, Map[Edge, ()]]] = None
+    let mut base_clean: List[u8] = []
+    let mut head_clean: List[u8] = []
+    if list.len(head.members) >= 4 {
+        list.fill(mut head_clean, list.len(head.members), 0u8)
+    }
+    if list.len(b.members) >= 4 {
+        list.fill(mut base_clean, list.len(b.members), 0u8)
+    }
+    for head_idx in 0u64 .. list.len(head.members) {
+        let m = view head.members[head_idx]
+        let base_idx: Option[u64] = match view prior {
+            Some(p) => match map.get(p, m.id) {
+                Some(bi) => Some(clone(bi)),
+                None => None,
+            },
+            None => None,
+        }
+        let delta = match (view ids, view prior) {
+            (
+                Some(id_map),
+                Some(p),
+            ) => change(
+                head_idx,
+                base_idx,
+                m.id,
+                head,
+                id_map,
+                b,
+                p,
+                mut head_edge_sets,
+                mut base_edge_sets,
+                mut base_clean,
+                mut head_clean,
             ),
+            _ => {
+                if string.is_empty(head.launch) || string.is_empty(b.launch) {
+                    Change(reason: Incomplete, path: [clone(m.id)])
+                } else if head.launch != b.launch {
+                    Change(reason: Launch, path: [clone(m.id)])
+                } else {
+                    Change(reason: Added, path: [clone(m.id)])
+                }
+            },
         }
         if delta.reason == MissingBaseline || delta.reason == Incomplete {
             complete = false
@@ -573,17 +923,33 @@ pub fn compare(
         if delta.reason != Requested && delta.reason != Unchanged && list.is_empty(m.names) {
             list.push(mut uncovered, clone(m.id))
         }
+        let base_names_set = match base_idx {
+            Some(bi) => {
+                let bnames = view b.members[bi].names
+                if should_index(list.len(m.names), list.len(bnames)) {
+                    Some(string_set(bnames))
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
         let mut kept: List[String] = []
         for name in m.names {
             let mut reason = delta.reason
-            if let Some(b) = view base {
-                if let Some(i) = map.get(prior, m.id) {
-                    if !std.list.contains(b.members[i].names, name) {
-                        reason = Added
-                    }
+            if let Some(bi) = base_idx {
+                let present = match view base_names_set {
+                    Some(set) => map.contains(set, name),
+                    None => std.list.contains(b.members[bi].names, name),
+                }
+                if !present {
+                    reason = Added
                 }
             }
-            let wanted = std.list.contains(requested, name)
+            let wanted = match view requested_set {
+                Some(set) => map.contains(set, name),
+                None => std.list.contains(requested, name),
+            }
             if wanted {
                 matched += 1
             }
@@ -615,31 +981,75 @@ pub fn compare(
     if matched != list.len(requested) {
         return Error("selection does not match checked tests")
     }
-    if let Some(b) = view base {
-        for m in b.members {
-            for name in m.names {
-                if let Some(i) = map.get(ids, m.id) {
-                    if std.list.contains(head.members[i].names, name) {
-                        continue
+    for m in b.members {
+        if list.is_empty(m.names) {
+            continue
+        }
+        let hi_opt: Option[u64] = match view ids {
+            Some(id_map) => match map.get(id_map, m.id) {
+                Some(hi) => Some(clone(hi)),
+                None => None,
+            },
+            None => None,
+        }
+        match hi_opt {
+            Some(hi) => {
+                let head_names = view head.members[hi].names
+                if should_index(list.len(m.names), list.len(head_names)) {
+                    let head_names_set = string_set(head_names)
+                    for name in m.names {
+                        if map.contains(head_names_set, name) {
+                            continue
+                        }
+                        list.push(
+                            mut rows,
+                            Decision(
+                                package: clone(m.id),
+                                name: clone(name),
+                                reason: Removed,
+                                path: [clone(m.id)],
+                                selected: false,
+                            ),
+                        )
+                    }
+                } else {
+                    for name in m.names {
+                        if std.list.contains(head_names, name) {
+                            continue
+                        }
+                        list.push(
+                            mut rows,
+                            Decision(
+                                package: clone(m.id),
+                                name: clone(name),
+                                reason: Removed,
+                                path: [clone(m.id)],
+                                selected: false,
+                            ),
+                        )
                     }
                 }
-                list.push(
-                    mut rows,
-                    Decision(
-                        package: clone(m.id),
-                        name: clone(name),
-                        reason: Removed,
-                        path: [clone(m.id)],
-                        selected: false,
-                    ),
-                )
-            }
+            },
+            None => {
+                for name in m.names {
+                    list.push(
+                        mut rows,
+                        Decision(
+                            package: clone(m.id),
+                            name: clone(name),
+                            reason: Removed,
+                            path: [clone(m.id)],
+                            selected: false,
+                        ),
+                    )
+                }
+            },
         }
     }
     Ok(Comparison(
         members: take members,
         scope: clone(scope),
-        base: take revision,
+        base: Some(clone(b.revision)),
         head: clone(head.revision),
         complete: complete,
         requested: clone(requested),
@@ -647,6 +1057,72 @@ pub fn compare(
         decisions: take rows,
         uncovered: take uncovered,
     ))
+}
+
+pub fn compare(
+    scope: Scope,
+    base: Option[Graph],
+    head: Graph,
+    requested: List[String],
+) -> Result[Comparison, String] {
+    let ids = index(head)?
+    if string.is_empty(head.revision) {
+        return Error("missing checked head")
+    }
+    if let Affected(want) = scope {
+        if string.is_empty(std.string.trim(want)) {
+            return Error("affected selection requires a base")
+        }
+        if let Some(b) = view base {
+            if b.revision != want {
+                return Error("baseline revision mismatch")
+            }
+        }
+    }
+    match view base {
+        Some(b) => {
+            if string.is_empty(b.revision) {
+                return Error("missing checked base")
+            }
+            let prior = index(b)?
+            if list.is_empty(head.members) && list.is_empty(b.members) {
+                if !list.is_empty(requested) {
+                    return Error("selection does not match checked tests")
+                }
+                return Ok(Comparison(
+                    members: [],
+                    scope: clone(scope),
+                    base: Some(clone(b.revision)),
+                    head: clone(head.revision),
+                    complete: true,
+                    requested: [],
+                    selected: [],
+                    decisions: [],
+                    uncovered: [],
+                ))
+            }
+            compare_with_base(scope, b, head, ids, prior, requested)
+        },
+        None => {
+            if list.is_empty(head.members) {
+                if !list.is_empty(requested) {
+                    return Error("selection does not match checked tests")
+                }
+                return Ok(Comparison(
+                    members: [],
+                    scope: clone(scope),
+                    base: None,
+                    head: clone(head.revision),
+                    complete: true,
+                    requested: [],
+                    selected: [],
+                    decisions: [],
+                    uncovered: [],
+                ))
+            }
+            compare_without_base(scope, head, requested)
+        },
+    }
 }
 
 fn hash_field(mut out: Bytes, value: String) {
