@@ -5,9 +5,9 @@
 // A failing status holds its code in the low byte and its site above. The low byte 255 says
 // the runtime has recorded the failure.
 //
-// Blocks become structured control flow along the dominator tree: a block that several
-// edges reach, or a failure edge reaches, ends a `block` its dominator opens, and every
-// other block is written in place of the edge to it.
+// Blocks become structured control flow along the dominator tree. Joins end a
+// `block` their immediate dominator opens. A natural loop branches to its own
+// header. Other backward edges resume at a join via its dominator (see children).
 
 pub const STACK: u32 = 0
 
@@ -75,19 +75,20 @@ fn place_id(mut s: Sites, place: u64) -> u32 {
 }
 
 type Work: key =
-    Node(u64)
+    Node(block: u64, back: u64)
     | Inside(u64)
-    | Follow(edge: u32, from: u64)
-    | Case(value: u32, key: u64, edge: u32, from: u64)
+    | Follow(u32)
+    | Case(value: u32, key: u64, edge: u32)
+    | Resume(selector: u32, index: u32, retry: u64)
     | Else
     | End
 
+type Header: key = Once | Natural | Reentry
+
 type Shaped {
     order: List[u64],
-    rank: List[u64],
     children: List[List[u64]],
-    labelled: List[bool],
-    header: List[bool],
+    header: List[Header],
 }
 
 type Writer {
@@ -106,8 +107,8 @@ type Writer {
     set_local: u32,
     set_value: u64,
     labels: u64,
+    // The currently enclosing label for each target, or NONE to emit it inline.
     block_at: List[u64],
-    loop_at: List[u64],
     fp: u32,
     // One past the status local, or zero before a failure needs it.
     status: u32,
@@ -174,7 +175,7 @@ fn postorder(next: List[List[u64]]) -> List[u64] {
     out
 }
 
-fn shape(b: ir.Body) -> Result[Shaped, String] {
+fn shape(b: ir.Body) -> Shaped {
     let n = list.len(b.blocks)
     let mut next: List[List[u64]] = ir.empty_list()
     for t in 0u64 .. n {
@@ -235,57 +236,50 @@ fn shape(b: ir.Body) -> Result[Shaped, String] {
         }
     }
     let mut labelled: List[bool] = ir.empty_list()
-    let mut header: List[bool] = ir.empty_list()
+    let mut header: List[Header] = ir.empty_list()
     ir.fill(mut labelled, n, false)
-    ir.fill(mut header, n, false)
-    let mut children: List[List[u64]] = ir.empty_list()
-    for _ in 0u64 .. n {
-        ir.push(mut children, ir.empty_list())
-    }
-    for i in 1u64 .. count {
-        ir.push(mut children[over[order[i]]], order[i])
-    }
+    ir.fill(mut header, n, Once)
     for t in order {
         let mut fails: List[u64] = ir.empty_list()
         let mut plain: List[u64] = ir.empty_list()
         targets(b, t, mut fails, mut plain)
         switch_direct(b, t, mut fails)
         for to in next[t] {
-            if rank[to] > rank[t] {
+            if rank[to] > rank[t] || header[to] == Reentry {
                 continue
             }
             let mut up = t
             while up != to && up != 0 {
                 up = over[up]
             }
-            if up != to {
-                return Error("irreducible control flow")
+            if up == to {
+                header[to] = Natural
+            } else {
+                header[to] = Reentry
+                labelled[to] = true
             }
-            header[to] = true
         }
         for to in fails {
             labelled[to] = true
         }
     }
-    for t in order {
+    let mut children: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. n {
+        ir.push(mut children, ir.empty_list())
+    }
+    for i in 1u64 .. count {
+        let t = order[i]
         let mut forward = 0u64
         for p in preds[t] {
             if rank[p] < rank[t] {
                 forward += 1
             }
         }
-        if forward > 1 {
-            labelled[t] = true
+        if labelled[t] || forward > 1 {
+            ir.push(mut children[over[t]], t)
         }
     }
-    labelled[0] = false
-    Ok(Shaped(
-        order: take order,
-        rank: take rank,
-        children: take children,
-        labelled: take labelled,
-        header: take header,
-    ))
+    Shaped(order: take order, children: take children, header: take header)
 }
 
 pub fn leb(mut out: Bytes, value: u64) {
@@ -1214,35 +1208,26 @@ fn instruction(
     Ok(())
 }
 
-fn go(mut w: Writer, s: Shaped, mut work: List[Work], to: u64, from: u64) {
-    if s.rank[to] <= s.rank[from] {
-        let label = w.loop_at[to]
-        branch(mut w, 0x0c, label)
-    } else if s.labelled[to] {
-        let label = w.block_at[to]
-        branch(mut w, 0x0c, label)
+fn go(mut w: Writer, mut work: List[Work], to: u64) {
+    let label = w.block_at[to]
+    if label == NONE {
+        ir.push(mut work, Node(block: to, back: NONE))
     } else {
-        ir.push(mut work, Node(to))
+        branch(mut w, 0x0c, label)
     }
 }
 
 // The label an edge without arguments may branch to directly.
-fn plain_label(w: Writer, s: Shaped, b: ir.Body, e: ir.EdgeId, from: u64) -> Option[u64] {
+fn plain_label(w: Writer, b: ir.Body, e: ir.EdgeId) -> Option[u64] {
     let edge = b.edges[int.widen(e.id)]
-    if edge.args.len != 0 {
-        return None
-    }
-    let to: u64 = int.widen(edge.target.id)
-    if s.rank[to] <= s.rank[from] {
-        return Some(w.loop_at[to])
-    }
-    if s.labelled[to] {
-        return Some(w.block_at[to])
+    let label = w.block_at[int.widen(edge.target.id)]
+    if edge.args.len == 0 && label != NONE {
+        return Some(label)
     }
     None
 }
 
-fn follow(mut w: Writer, s: Shaped, b: ir.Body, mut work: List[Work], e: u32, from: u64) {
+fn follow(mut w: Writer, b: ir.Body, mut work: List[Work], e: u32) {
     let edge = b.edges[int.widen(e)]
     let to: u64 = int.widen(edge.target.id)
     let mut set: List[u64] = ir.empty_list()
@@ -1261,7 +1246,7 @@ fn follow(mut w: Writer, s: Shaped, b: ir.Body, mut work: List[Work], e: u32, fr
     while let Some(p) = ir.pop(mut set) {
         set_name(mut w, p)
     }
-    go(mut w, s, mut work, to, from)
+    go(mut w, mut work, to)
 }
 
 fn condition(mut w: Writer, b: ir.Body, v: ir.ValueId) {
@@ -1288,10 +1273,8 @@ fn table_arms(b: ir.Body, arms: ir.Range) -> bool {
 
 fn switch(
     mut w: Writer,
-    s: Shaped,
     b: ir.Body,
     mut work: List[Work],
-    t: u64,
     v: ir.ValueId,
     arms: ir.Range,
     otherwise: ir.EdgeId,
@@ -1299,11 +1282,11 @@ fn switch(
     let mut labels: List[u64] = ir.empty_list()
     if table_arms(b, arms) {
         for i in int.widen(arms.start) .. ir.end(arms) {
-            if let Some(label) = plain_label(w, s, b, b.arms[i].edge, t) {
+            if let Some(label) = plain_label(w, b, b.arms[i].edge) {
                 ir.push(mut labels, label)
             }
         }
-        if let Some(label) = plain_label(w, s, b, otherwise, t) {
+        if let Some(label) = plain_label(w, b, otherwise) {
             ir.push(mut labels, label)
         }
     }
@@ -1324,12 +1307,12 @@ fn switch(
         return
     }
     // Written last to first, since the last pushed is written first.
-    ir.push(mut work, Follow(edge: otherwise.id, from: t))
+    ir.push(mut work, Follow(otherwise.id))
     let first: u64 = int.widen(arms.start)
     let mut i = ir.end(arms)
     while i > first {
         i -= 1
-        ir.push(mut work, Case(value: v.id, key: b.arms[i].key, edge: b.arms[i].edge.id, from: t))
+        ir.push(mut work, Case(value: v.id, key: b.arms[i].key, edge: b.arms[i].edge.id))
     }
 }
 
@@ -1337,32 +1320,31 @@ fn terminator(
     mut w: Writer,
     links: Links,
     mut sites: Sites,
-    s: Shaped,
     b: ir.Body,
     mut work: List[Work],
     t: u64,
 ) -> Result[(), String] {
     match b.blocks[t].term {
-        ir.Jump(e) => follow(mut w, s, b, mut work, e.id, t),
+        ir.Jump(e) => follow(mut w, b, mut work, e.id),
         ir.Branch(condition: c, yes: y, no: n) => {
             condition(mut w, b, c)
-            if let Some(label) = plain_label(w, s, b, y, t) {
+            if let Some(label) = plain_label(w, b, y) {
                 branch(mut w, 0x0d, label)
-                follow(mut w, s, b, mut work, n.id, t)
-            } else if let Some(label) = plain_label(w, s, b, n, t) {
+                follow(mut w, b, mut work, n.id)
+            } else if let Some(label) = plain_label(w, b, n) {
                 op1(mut w, 0x45)
                 branch(mut w, 0x0d, label)
-                follow(mut w, s, b, mut work, y.id, t)
+                follow(mut w, b, mut work, y.id)
             } else {
                 open(mut w, 0x04)
                 ir.push(mut work, End)
-                ir.push(mut work, Follow(edge: n.id, from: t))
+                ir.push(mut work, Follow(n.id))
                 ir.push(mut work, Else)
-                follow(mut w, s, b, mut work, y.id, t)
+                follow(mut w, b, mut work, y.id)
             }
         }
         ir.Switch(value: v, arms: arms, otherwise: o) => {
-            switch(mut w, s, b, mut work, t, v, arms, o)
+            switch(mut w, b, mut work, v, arms, o)
         }
         ir.Return(r) => {
             if r.len > 2 {
@@ -1401,7 +1383,7 @@ fn terminator(
                 _ => return Error("unbound failure"),
             }
             match cleanup {
-                Some(c) => go(mut w, s, mut work, int.widen(c.id), t),
+                Some(c) => go(mut w, mut work, int.widen(c.id)),
                 None => leave(mut w, 0x0c, None),
             }
         }
@@ -1411,6 +1393,56 @@ fn terminator(
     Ok(())
 }
 
+// Every predecessor of a join is inside its immediate dominator's subtree.
+// For a multi-entry loop, a later sibling can branch back to a join whose
+// forward label has already closed. Give those joins a second, outer label
+// each. It sets the selector and retries the dispatch, skipping the dominator's
+// instructions. The initial selector falls through to those instructions.
+fn children(mut w: Writer, mut work: List[Work], held: List[u64], header: List[Header]) {
+    let mut entries: List[u64] = ir.empty_list()
+    for y in held {
+        if header[y] == Reentry {
+            ir.push(mut entries, y)
+        }
+    }
+    let count = list.len(entries)
+    let mut selector = 0u32
+    if count != 0 {
+        selector = new_local(mut w, I32)
+        number32(mut w, ir.narrow(count))
+        set_temp(mut w, selector)
+        let retry = w.labels
+        open(mut w, 0x03)
+        ir.push(mut work, End)
+        for i in 0u64 .. count {
+            w.block_at[entries[i]] = w.labels
+            open(mut w, 0x02)
+            ir.push(mut work, Resume(selector, index: ir.narrow(i), retry))
+        }
+    }
+    // Children are in rank order, so the last opens the outermost forward block.
+    let mut i = list.len(held)
+    while i > 0 {
+        i -= 1
+        let y = held[i]
+        ir.push(mut work, Node(block: y, back: w.block_at[y]))
+        w.block_at[y] = w.labels
+        open(mut w, 0x02)
+        ir.push(mut work, End)
+    }
+    if count != 0 {
+        open(mut w, 0x02)
+        get_temp(mut w, selector)
+        op1(mut w, 0x0e)
+        leb(mut w.out, count)
+        for y in entries {
+            leb(mut w.out, w.labels - 1 - w.block_at[y])
+        }
+        leb(mut w.out, 0)
+        close(mut w)
+    }
+}
+
 fn tree(
     mut w: Writer,
     links: Links,
@@ -1418,49 +1450,42 @@ fn tree(
     s: Shaped,
     b: ir.Body,
 ) -> Result[(), String] {
-    let mut work: List[Work] = [Node(0)]
+    let mut work: List[Work] = [Node(block: 0, back: NONE)]
     while let Some(next) = ir.pop(mut work) {
         match next {
-            Node(t) => {
-                if s.header[t] {
-                    w.loop_at[t] = w.labels
+            Node(block: t, back: back) => {
+                w.block_at[t] = back
+                if s.header[t] == Natural {
+                    w.block_at[t] = w.labels
                     open(mut w, 0x03)
                     ir.push(mut work, End)
                 }
-                let mut held: List[u64] = ir.empty_list()
-                for y in s.children[t] {
-                    if s.labelled[y] {
-                        ir.push(mut held, y)
-                    }
-                }
-                // Children are in rank order, so the last opens the outermost block.
-                let mut i = list.len(held)
-                while i > 0 {
-                    i -= 1
-                    w.block_at[held[i]] = w.labels
-                    open(mut w, 0x02)
-                    ir.push(mut work, Node(held[i]))
-                    ir.push(mut work, End)
-                }
+                children(mut w, mut work, s.children[t], s.header)
                 ir.push(mut work, Inside(t))
+            }
+            Resume(selector: selector, index: i, retry: retry) => {
+                close(mut w)
+                number32(mut w, i)
+                set_temp(mut w, selector)
+                branch(mut w, 0x0c, retry)
             }
             Inside(t) => {
                 for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
                     instruction(mut w, links, mut sites, b, k)?
                 }
-                terminator(mut w, links, mut sites, s, b, mut work, t)?
+                terminator(mut w, links, mut sites, b, mut work, t)?
             }
-            Follow(edge: e, from: t) => follow(mut w, s, b, mut work, e, t),
-            Case(value: v, key: key, edge: e, from: t) => {
+            Follow(e) => follow(mut w, b, mut work, e),
+            Case(value: v, key: key, edge: e) => {
                 get_value(mut w, ir.ValueId(id: v))
                 i64_const(mut w.out, key)
                 op1(mut w, 0x51)
-                if let Some(label) = plain_label(w, s, b, ir.EdgeId(id: e), t) {
+                if let Some(label) = plain_label(w, b, ir.EdgeId(id: e)) {
                     branch(mut w, 0x0d, label)
                 } else {
                     open(mut w, 0x04)
                     ir.push(mut work, End)
-                    follow(mut w, s, b, mut work, e, t)
+                    follow(mut w, b, mut work, e)
                 }
             }
             Else => op1(mut w, 0x05),
@@ -1534,7 +1559,7 @@ const RECORD: u64 = 64
 
 // The code entry of body `b`, its size, locals and instructions.
 pub fn function(b: ir.Body, links: Links, mut sites: Sites) -> Result[Bytes, String] {
-    let s = shape(b)?
+    let s = shape(b)
     let names = ir.names(b)
     let homes = match direct.allocate(b, ir.empty_list()) {
         Ok(take h) => h,
@@ -1585,9 +1610,7 @@ pub fn function(b: ir.Body, links: Links, mut sites: Sites) -> Result[Bytes, Str
     }
     let params: u64 = int.widen(b.blocks[0].params.len)
     let mut block_at: List[u64] = ir.empty_list()
-    let mut loop_at: List[u64] = ir.empty_list()
     ir.fill(mut block_at, list.len(b.blocks), NONE)
-    ir.fill(mut loop_at, list.len(b.blocks), NONE)
     let mut slots: List[u64] = ir.empty_list()
     let starts = direct.slot_starts(b)
     let words = starts[list.len(starts) - 1]
@@ -1612,7 +1635,6 @@ pub fn function(b: ir.Body, links: Links, mut sites: Sites) -> Result[Bytes, Str
         set_value: NONE,
         labels: 0,
         block_at: take block_at,
-        loop_at: take loop_at,
         fp: 0,
         status: 0,
         framed: !leaf || words != 0,
