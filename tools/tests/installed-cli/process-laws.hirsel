@@ -3873,3 +3873,100 @@ fn a_workspace_member_approval_survives_relocation_and_fails_closed_on_protected
     cli.contains("narrowed mismatch", narrowed.out, "\"approval_mismatch\"")
     assert(review_digest(narrowed) != digest_a)
 }
+
+const SYSTEM_TARGET: String =
+    #|SystemTarget(target: "x86_64-unknown-linux-gnu", system: ["xkbcommon", "vulkan"], bindings: [
+    #|    ("create", "vulkan.session.open"), ("destroy", "vulkan.session.release"),
+    #|    ("open", "xkbcommon.xkb_context_new"), ("close", "xkbcommon.xkb_context_unref")
+    #|])
+
+fn system_package(s: cli.Site, mixed: bool) waits {
+    let mut sources = ""
+    let mut grants = ""
+    let mut providers = ""
+    let mut params = ""
+    let mut extra = ""
+    if mixed {
+        let native = package_files.seven_archive("stack")
+        let wasm =
+            b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x15\x02\x08gx_seven\x00\x00\x06memory\x02\x00\x0a\x06\x01\x04\x00\x42\x09\x0b"
+        cli.put_bytes(s, "app/libbox.a", native)
+        cli.put_bytes(s, "app/box.wasm", wasm)
+        cli.put(s, "app/host.hirsel", "pub fn seven(f: Foreign[main.Host]) -> u64\n")
+        cli.put(
+            s,
+            "app/guest.hirsel",
+            "pub fn seven(f: Foreign[main.Guest]) -> Result[u64, foreign.GuestStop]\n",
+        )
+        sources = ", (\"guest.hirsel\", \"guest\"), (\"host.hirsel\", \"host\")"
+        grants = ", Foreign(\"local/app@1/main/Guest\"), Foreign(\"local/app@1/main/Host\")"
+        providers = ", (\"guest\", Wasm(symbols: \"gx_\", file: \"box.wasm\", sha256: \"\(std.sha256.hex(wasm))\")), (\"host\", Native(symbols: \"fx_\", archives: [ArchiveFile(target: \"x86_64-unknown-linux-gnu\", file: \"libbox.a\", sha256: \"\(std.sha256.hex(native))\")]))"
+        params = ", guest_cap: Foreign[Guest], host_cap: Foreign[Host]"
+        extra =
+            " guest=\\(result.unwrap_or(guest.seven(guest_cap), 0)) native=\\(host.seven(host_cap))"
+    }
+    cli.put(
+        s,
+        "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"api.hirsel\", \"api\")\(sources), (\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Stdout, Foreign(\"local/app@1/main/Keys\")\(grants)]))), foreign: Some([(\"api\", System(symbols: \"key_\", targets: [\(SYSTEM_TARGET)]))\(providers)]))\n",
+    )
+    cli.put(
+        s,
+        "app/api.hirsel",
+        #|pub fn create(f: Foreign[main.Keys]) -> Option[foreign.Ptr[main.Session]] waits
+        #|pub fn destroy(f: Foreign[main.Keys], take p: foreign.Ptr[main.Session]) waits
+        #|pub fn close(f: Foreign[main.Keys], take p: foreign.Ptr[main.Context]) waits
+        #|pub fn open(f: Foreign[main.Keys], flags: u32) -> Option[foreign.Ptr[main.Context]] waits
+        #|
+        ,
+    )
+    cli.put(
+        s,
+        "app/main.hirsel", "pub opaque type Keys {}\npub opaque type Context {}\npub opaque type Session {}\npub opaque type Guest {}\npub opaque type Host {}\npub fn main(out: Stdout, keys: Foreign[Keys]\(params)) -> Result[(), Exit] waits {\n    let Some(take ctx) = api.open(keys, 0) else { return Error(Exit(status: 4)) }\n    let _ = stdout.write(out, \"open\(extra)\\n\")\n    Ok(())\n}\n",
+    )
+    let _ = cli.pass(s, "lock app")
+}
+
+@test
+fn system_links_only_retained_imports_without_an_archive(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "system-imports")
+    system_package(s, false)
+    let _ = allowed_build(s, "build app -o probe")
+    let elf = shell(s, "readelf -dW probe && strings probe | grep '^xkb_context_'")
+    cli.same("readelf \(elf.err)", "\(elf.status)", "0")
+    cli.contains("needed", elf.out, "Shared library: [libxkbcommon.so.0]")
+    cli.contains("open", elf.out, "xkb_context_new")
+    cli.contains("mechanical release", elf.out, "xkb_context_unref")
+    assert(!string.contains(elf.out, "libvulkan.so.1"))
+}
+
+@test
+fn system_preserves_mixed_foreign_ranks_across_pruned_headers(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "system-ranks")
+    system_package(s, true)
+    let _ = allowed_build(s, "build app -o probe")
+    let ran = shell(s, "./probe")
+    cli.same("mixed execution \(ran.err)", "\(ran.status)", "0")
+    cli.same("foreign ranks", ran.out, "open guest=9 native=7\n")
+}
+
+@test
+fn system_refuses_missing_targets_and_unreviewed_bindings(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "system-refusals")
+    system_package(s, false)
+    let manifest = cli.get(s, "app/hirsel.hdata")
+    for (
+        before,
+        after,
+        reason,
+    ) in [
+        ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
+        ("xkbcommon.xkb_context_new", "xkbcommon.missing", "unknown System binding"),
+        ("\"vulkan\"", "\"bogus\"", "must be exactly"),
+    ] {
+        cli.put(s, "app/hirsel.hdata", cli.replace_all(manifest, before, after))
+        let refused = cli.run(s, "build app -o refused")
+        cli.same("status \(refused.err)", "\(refused.status)", "1")
+        cli.contains("refusal", refused.err, reason)
+        cli.absent(s, "refused")
+    }
+}

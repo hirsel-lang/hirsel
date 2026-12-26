@@ -4,12 +4,11 @@ type ForeignLink {
     placement: native_archive.archive.Placement,
     functions: List[native_archive.archive.NativeFunction],
     owners: List[u64],
-    calls: List[u64],
+    calls: Map[u64, u64],
     libraries: List[(u64, String)],
     bundle: List[(u64, String, List[String])],
     members: List[(String, Bytes)],
-    // The library of each system symbol that the archives import.
-    homes: Map[Bytes, String],
+    imports: List[(Bytes, u64, String)],
 }
 
 // The archive row for `target` of each native module, as (unit, row). A module that has none
@@ -48,8 +47,9 @@ fn link_foreign(
     input: check.MemberInput,
     chosen: List[(u64, u64)],
     target: String,
+    mode: ForeignMode,
 ) -> Result[ForeignLink, String] waits {
-    match linked_archives(workspace, tools, m, c, input, chosen, target) {
+    match linked_archives(workspace, tools, m, c, input, chosen, target, mode) {
         Ok(take link) => Ok(take link),
         Error(take unnamed) => {
             let mut why = take unnamed
@@ -78,6 +78,95 @@ fn native_symbols(input: check.MemberInput, unit: u64) -> View[check.NativeSymbo
     fail("a chosen archive has no native module")
 }
 
+type ForeignMode: key = BuildForeign | PackForeign | ClosedForeign
+
+// A release can be called mechanically, without an expression naming it. Keep the
+// release for each handle kind in a retained signature, even if it is declared first.
+fn retained_handles(m: source.syntax.Module, c: check.Checked, unit: u64) -> List[u32] {
+    let mut kinds: List[u32] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if int.widen(f.unit) != unit || !check.signature_only(f) || !check.foreign_reached(c, i) {
+            continue
+        }
+        let sig = view c.signatures[i]
+        if let types.OptionOf(inner) = c.tys[int.widen(sig.result)] {
+            list.push(mut kinds, inner)
+        } else {
+            list.push(mut kinds, sig.result)
+        }
+        list.append(mut kinds, sig.params)
+    }
+    take kinds
+}
+
+// Check the whole selected row but project only retained headers into the call table.
+// Pack checks each supplied binding, including headers exclusive to another target.
+fn select_system(
+    m: source.syntax.Module,
+    c: check.Checked,
+    unit: u64,
+    symbols: check.SystemSymbols,
+    target: String,
+    mode: ForeignMode,
+    mut rows: List[native_archive.archive.SystemRow],
+    mut selected: Map[u64, String],
+) -> Result[(), String] {
+    let packing = mode == PackForeign
+    if mode == ClosedForeign
+        || !packing
+            && (unit >= list.len(c.bindings.foreign_reach) || !c.bindings.foreign_reach[unit]) {
+        return Ok(())
+    }
+    let context = "System \(m.units[unit].name) for \(target)"
+    for row in symbols.targets {
+        if row.target != target {
+            continue
+        }
+        let mut ids: List[String] = []
+        let mut names: Map[String, String] = map.new()
+        for (name, id) in row.bindings {
+            list.push(mut ids, clone(id))
+            map.insert(mut names, clone(name), clone(id))
+        }
+        let handles = retained_handles(m, c, unit)
+        for i in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[i]
+            if int.widen(f.unit) != unit || !check.signature_only(f) {
+                continue
+            }
+            let sig = view c.signatures[i]
+            let release = list.len(sig.params) == 2
+                && sig.modes[1] == source.syntax.TAKE
+                && list.contains(handles, sig.params[1])
+            if !packing && !check.foreign_reached(c, i) && !release {
+                continue
+            }
+            let name = check.token_text(m, f.name)
+            let Some(id) = map.get(names, name) else {
+                if packing {
+                    continue
+                }
+                return Error("FFI-3: \(context) has no binding for \(name)")
+            }
+            map.insert(mut selected, i, clone(id))
+        }
+        list.push(
+            mut rows,
+            native_archive.archive.SystemRow(
+                context: clone(context),
+                system: clone(row.system),
+                bindings: take ids,
+            ),
+        )
+        return Ok(())
+    }
+    if packing {
+        return Ok(())
+    }
+    Error("FFI-3: \(context) has no target row")
+}
+
 fn linked_archives(
     workspace: Dir,
     tools: Dir,
@@ -86,6 +175,7 @@ fn linked_archives(
     input: check.MemberInput,
     chosen: List[(u64, u64)],
     target: String,
+    mode: ForeignMode,
 ) -> Result[ForeignLink, String] waits {
     let mut l = native_archive.archive.ledger(0, 268435456, 0, 16777216)
     let mut raws: List[(Bytes, String)] = []
@@ -93,6 +183,8 @@ fn linked_archives(
     let mut bundle: List[(u64, String, List[String])] = []
     let mut admitted: List[native_archive.archive.NativeArchive] = []
     let mut rows: List[native_archive.archive.ImportRow] = []
+    let mut systems: List[native_archive.archive.SystemRow] = []
+    let mut selected: Map[u64, String] = map.new()
     let mut context = ""
     let apple = target == "aarch64-apple-darwin"
     for (u, row) in chosen {
@@ -137,17 +229,24 @@ fn linked_archives(
         )
         list.push(mut admitted, take archive)
     }
+    for (u, code) in input.foreign {
+        if let check.SystemCode(symbols) = view code {
+            select_system(m, c, u, symbols, target, mode, mut systems, mut selected)?
+        }
+    }
     let _ = native_archive.archive.link_archives(admitted, apple, mut l) ?=> |e| archive_failure(e)
-    let homes = check_system_imports(tools, target, admitted, rows)?
+    let imports = check_system_imports(tools, target, admitted, rows, systems)?
     let mut functions: List[native_archive.archive.NativeFunction] = []
     let mut owners: List[u64] = []
+    let mut bindings: Map[u64, String] = map.new()
+    let mut declarations: List[u64] = []
     for i in 0u64 .. list.len(m.functions) {
         let f = view m.functions[i]
         let mut linked = false
         for (u, _) in chosen {
             linked = linked || u == int.widen(f.unit)
         }
-        if !linked || !check.signature_only(f) {
+        if !check.signature_only(f) || !linked && !map.contains(selected, i) {
             continue
         }
         let (prefix, lane) = check.native_site(c, input, f.unit)
@@ -157,6 +256,10 @@ fn linked_archives(
             list.push(mut args, native_arg(c, sig.params[k], sig.modes[k]))
         }
         let symbol = "\(prefix)\(check.token_text(m, f.name))"
+        if let Some(id) = map.get(selected, i) {
+            map.insert(mut bindings, list.len(functions), clone(id))
+        }
+        list.push(mut declarations, i)
         list.push(mut owners, int.widen(f.unit))
         list.push(
             mut functions,
@@ -182,8 +285,39 @@ fn linked_archives(
         let arm = target == "aarch64-unknown-linux-gnu"
         native_archive.archive.place_elf(raws, arm, mut l) ?=> |e| archive_failure(e)
     }
-    let calls = native_archive.archive.foreign_calls(mut p, functions, context, mut l)
-        ?=> |e| archive_failure(e)
+    let (descriptors, take resolved) = match view imports {
+        SystemImports(link) => {
+            let needed = native_archive.archive.system_needed(link, owners, bindings)
+                ?=> |e| archive_failure(e)
+            for take item in needed {
+                list.push(mut libraries, take item)
+            }
+            let calls = native_archive.archive.system_calls(
+                mut p,
+                functions,
+                bindings,
+                link,
+                context,
+                mut l,
+            )
+                ?=> |e| archive_failure(e)
+            let resolved = if apple {
+                native_archive.archive.apple_imports(p, link) ?=> |e| archive_failure(e)
+            } else {
+                image_imports(p, native_archive.archive.system_homes(link))?
+            }
+            (take calls, take resolved)
+        },
+        ArchiveImports(homes) => {
+            let calls = native_archive.archive.foreign_calls(mut p, functions, context, mut l)
+                ?=> |e| archive_failure(e)
+            (take calls, image_imports(p, homes)?)
+        },
+    }
+    let mut calls: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(declarations) {
+        map.insert(mut calls, declarations[i], descriptors[i])
+    }
     Ok(ForeignLink(
         placement: take p,
         functions: take functions,
@@ -192,7 +326,7 @@ fn linked_archives(
         libraries: take libraries,
         bundle: take bundle,
         members: take members,
-        homes: take homes,
+        imports: take resolved,
     ))
 }
 
@@ -209,7 +343,7 @@ fn list_index(tools: Dir, target: String) -> Result[Bytes, String] waits {
     self_host.read_regular_bounded(tools, "\(lists_dir(target))/lists.sha256", 16777216)
 }
 
-pub fn system_artifact_key(
+fn system_artifact_key(
     tools: Dir,
     target: String,
     input: check.MemberInput,
@@ -226,10 +360,22 @@ pub fn system_artifact_key(
     if list.is_empty(providers) {
         return Ok(take build)
     }
+    let lists = list_index(tools, target)?
+    let _ = checked_catalog(tools, target, lists)?
+    Ok(system_key(
+        build,
+        target,
+        source.system_plan.ABI_SHA256,
+        source.system_plan.REGISTRY_SHA256,
+        std.sha256.hex(lists),
+        providers,
+    ))
+}
+
+fn checked_catalog(tools: Dir, target: String, lists: Bytes) -> Result[Bytes, String] waits {
     let dir = lists_dir(target)
     let abi = self_host.read_regular_bounded(tools, "\(dir)/system-abi.json", 16777216)?
     let registry = self_host.read_regular_bounded(tools, "\(dir)/system-libraries.json", 16777216)?
-    let lists = list_index(tools, target)?
     let index = std.sha256.hex(lists)
     let expected = if target == "aarch64-apple-darwin" {
         source.system_plan.DARWIN_LISTS
@@ -243,7 +389,7 @@ pub fn system_artifact_key(
         || index != expected {
         return Error("System toolchain inputs differ from the checked plans")
     }
-    Ok(system_key(build, target, catalog, libraries, index, providers))
+    Ok(take abi)
 }
 
 // FFI-3: the list of system library `name`, whose digest `lists` holds on its own line.
@@ -276,19 +422,37 @@ fn system_list(
 }
 
 // Refuses an import that no archive in `archives` and no list of `target` provides. A list
-// that is missing refuses the program too. Returns the library of each system symbol.
+// that is missing refuses the program too.
+type ForeignImports =
+    ArchiveImports(Map[Bytes, String])
+    | SystemImports(native_archive.archive.SystemLink)
+
+fn image_imports(
+    p: native_archive.archive.Placement,
+    homes: Map[Bytes, String],
+) -> Result[List[(Bytes, u64, String)], String] {
+    let mut imports: List[(Bytes, u64, String)] = []
+    for (symbol, slot) in p.imports {
+        let Some(library) = map.get(homes, symbol) else {
+            return Error("a foreign import has no library")
+        }
+        list.push(mut imports, (clone(symbol), slot, check.library_soname(library)))
+    }
+    Ok(take imports)
+}
+
 fn check_system_imports(
     tools: Dir,
     target: String,
     archives: List[native_archive.archive.NativeArchive],
     rows: List[native_archive.archive.ImportRow],
-) -> Result[Map[Bytes, String], String] waits {
-    if list.is_empty(rows) {
-        return Ok(map.new())
+    systems: List[native_archive.archive.SystemRow],
+) -> Result[ForeignImports, String] waits {
+    if list.is_empty(rows) && list.is_empty(systems) {
+        return Ok(ArchiveImports(map.new()))
     }
     let apple = target == "aarch64-apple-darwin"
-    let index = list_index(tools, target)?
-    // On Linux, all of them: an import from one that its row does not declare is refused by name.
+    // Read every Linux list so undeclared archive imports can be refused by name.
     let mut names: List[String] = if apple {
         []
     } else {
@@ -301,6 +465,14 @@ fn check_system_imports(
             }
         }
     }
+    for row in systems {
+        for name in row.system {
+            if !list.contains(names, name) {
+                list.push(mut names, clone(name))
+            }
+        }
+    }
+    let index = list_index(tools, target)?
     let mut libraries: List[(String, String)] = []
     for name in names {
         list.push(mut libraries, (clone(name), system_list(tools, target, index, name)?))
@@ -317,10 +489,23 @@ fn check_system_imports(
             libraries,
         )?
     }
-    Ok(
-        native_archive.archive.check_imports(archives, rows, map.new(), lists, apple)
-            ?=> |e| archive_failure(e),
+    if list.is_empty(systems) {
+        return Ok(ArchiveImports(
+            native_archive.archive.check_imports(archives, rows, map.new(), lists, apple)
+                ?=> |e| archive_failure(e),
+        ))
+    }
+    let catalog = checked_catalog(tools, target, index)?
+    let link = native_archive.archive.check_system_imports(
+        archives,
+        rows,
+        map.new(),
+        lists,
+        string.from_utf8(take catalog) ?=> |_| "System catalog is not UTF-8",
+        systems,
     )
+        ?=> |e| archive_failure(e)
+    Ok(SystemImports(take link))
 }
 
 // Refuses the selected package when a build for a target it has an archive for would refuse
@@ -334,21 +519,30 @@ fn admit_packed_archives(
 ) -> Result[(), String] waits {
     let mut targets: List[String] = []
     for (u, code) in input.foreign {
-        let check.NativeCode(symbols) = view code else {
-            continue
-        }
         if m.units[u].package != input.selected {
             continue
         }
-        for row in symbols.archives {
-            if !list.contains(targets, row.target) {
-                list.push(mut targets, clone(row.target))
-            }
+        match view code {
+            check.NativeCode(symbols) => {
+                for row in symbols.archives {
+                    if !list.contains(targets, row.target) {
+                        list.push(mut targets, clone(row.target))
+                    }
+                }
+            },
+            check.SystemCode(symbols) => {
+                for row in symbols.targets {
+                    if !list.contains(targets, row.target) {
+                        list.push(mut targets, clone(row.target))
+                    }
+                }
+            },
+            check.ContainedCode(_) => {},
         }
     }
     for target in targets {
         let chosen = target_archives(m, input, target, true)?
-        let _ = link_foreign(workspace, tools, m, c, input, chosen, target)?
+        let _ = link_foreign(workspace, tools, m, c, input, chosen, target, PackForeign)?
     }
     Ok(())
 }
