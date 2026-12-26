@@ -50,6 +50,60 @@ fn register_classes(m: Limits, regs: List[u8]) -> List[u64] {
     take out
 }
 
+type RegisterPool: plain {
+    all: u64,
+    saved: u64,
+    bank: u64,
+}
+
+fn native_pool(limits: Limits, regs: List[u8]) -> RegisterPool {
+    let mut pool = RegisterPool(all: 0, saved: 0, bank: 0)
+    if limits.convention == X86Native {
+        for r in regs {
+            if r >= 64 {
+                return RegisterPool(all: 0, saved: 0, bank: 0)
+            }
+            let bit = bit_of(r)
+            pool.all = pool.all | bit
+            if machine.preserved(r) {
+                pool.saved = pool.saved | bit
+            }
+            if in_bank(limits.bank, r) {
+                pool.bank = pool.bank | bit
+            }
+        }
+    }
+    pool
+}
+
+// The same constraints as available, applied to all native registers together.
+fn native_room(m: Limits, x: u64, pool: RegisterPool) -> u64 {
+    if !list.is_empty(m.bank.held) && m.bank.held[x] {
+        return pool.bank
+    }
+    if in_range(m.wides, x) {
+        return 0
+    }
+    let mut mask = pool.all & ~pool.bank
+    if !list.is_empty(m.across) && m.across[x] {
+        if list.is_empty(m.worth) || m.worth[x] == 0 {
+            return mask & pool.saved
+        }
+        mask = mask & ~(bit_of(machine.RDX) | bit_of(machine.R11))
+    } else {
+        if !list.is_empty(m.no_rdx) && m.no_rdx[x] {
+            mask = mask & ~bit_of(machine.RDX)
+        }
+        if !list.is_empty(m.no_r11) && m.no_r11[x] {
+            mask = mask & ~bit_of(machine.R11)
+        }
+    }
+    if outweighed(m, x) {
+        mask = mask & ~bit_of(machine.RCX)
+    }
+    mask
+}
+
 fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: u64) -> Crowd {
     let mut out = Crowd(
         may: ir.empty_list(),
@@ -67,7 +121,12 @@ fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: 
     // Arm keeps nine registers across calls, enough that a name counts all it may take.
     let arm = is_arm(limits.convention)
     let price = save_price(limits, 0)
-    let groups = register_classes(limits, regs)
+    let pool = native_pool(limits, regs)
+    let groups = if pool.all == 0 {
+        register_classes(limits, regs)
+    } else {
+        []
+    }
     for key in order {
         let x = key & (MAX_NAMES - 1)
         out.gain[x] = worth_of(limits, x)
@@ -75,10 +134,17 @@ fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: 
             continue
         }
         let mut may = 0u64
-        for group in groups {
-            let r: u8 = int.narrow(int.trailing_zeros(group))
-            if available(limits, x, r) && (arm || !displaced(limits, x, r, price)) {
-                may = may | group
+        if pool.all != 0 {
+            may = native_room(limits, x, pool)
+            if displaced(limits, x, machine.RAX, price) {
+                may = may & pool.saved
+            }
+        } else {
+            for group in groups {
+                let r: u8 = int.narrow(int.trailing_zeros(group))
+                if available(limits, x, r) && (arm || !displaced(limits, x, r, price)) {
+                    may = may | group
+                }
             }
         }
         if may != 0 {
@@ -266,6 +332,7 @@ fn color(
 ) -> Colors {
     let names = list.len(fixed)
     let mut locs = clone(fixed)
+    let pool = native_pool(limits, regs)
     let mut placed: Inline[u64, COLOR_WORDS] = [NEVER; 32]
     let mut waiting: Inline[u64, COLOR_WORDS] = [0; 32]
     let ColorScratch(
@@ -364,18 +431,52 @@ fn color(
             }
         }
         taken[0] = occupied
-        let share = if try_reg {
-            shared(limits, x, open & ~occupied)
-        } else {
-            0
-        }
-        let price = save_price(limits, share)
         let mut chosen: Option[u8] = None
         let mut spare: Option[u8] = None
+        let mut price = 0u64
         if try_reg {
+            let native = pool.all != 0
+            let mut may = 0u64
+            let mut avoid = 0u64
+            let share = if native {
+                may = native_room(limits, x, pool) & ~occupied
+                if rcx_cross && !list.is_empty(limits.shift_r11) && limits.shift_r11[x] {
+                    may = may & ~bit_of(machine.R11)
+                }
+                if !list.is_empty(limits.crosses) && limits.crosses[x] != 0 {
+                    avoid = bit_of(machine.RCX)
+                    if r11_shift {
+                        may = may & ~avoid
+                    }
+                }
+                if !list.is_empty(limits.across) && limits.across[x] {
+                    open & may
+                } else {
+                    0u64
+                }
+            } else {
+                shared(limits, x, open & ~occupied)
+            }
+            price = save_price(limits, share)
+            if native {
+                if share != 0 {
+                    may = may & (~pool.saved | share)
+                }
+                if displaced(limits, x, machine.RAX, price) {
+                    avoid = avoid | ~pool.saved
+                }
+            }
             let want = preferred(hints, x, locs, limits, taken, price)
+            if let Some(r) = want && native && r < 64 && may & bit_of(r) != 0 {
+                chosen = Some(r)
+            }
             let short = !list.is_empty(local) && (list.is_empty(limits.across) || !limits.across[x])
-            for r in 0u64 .. list.len(regs) {
+            let count = if chosen != None || native && may == 0 {
+                0u64
+            } else {
+                list.len(regs)
+            }
+            for r in 0u64 .. count {
                 let reg = if short {
                     local[r]
                 } else {
@@ -388,41 +489,55 @@ fn color(
                 } else {
                     taken[k / 64]
                 }
-                if used & bit != 0 {
-                    continue
-                }
-                if reg == machine.R11
-                    && rcx_cross
-                    && !list.is_empty(limits.shift_r11)
-                    && limits.shift_r11[x] {
-                    continue
-                }
-                if reg == machine.RCX
-                    && r11_shift
-                    && !list.is_empty(limits.crosses)
-                    && limits.crosses[x] != 0 {
-                    continue
-                }
-                if share != 0 && keeps(limits.convention, reg) && share & bit == 0 {
-                    continue
-                }
-                if available(limits, x, reg) {
-                    let first = if let Some(c) = chosen {
-                        yields(limits, x, c, reg, price)
-                    } else {
-                        true
+                if native {
+                    if may & bit == 0 {
+                        continue
                     }
-                    let free = coveted[k / 64] & bit == 0 && !shuns(limits, x, reg, price)
-                    if first || want == Some(reg) {
-                        chosen = Some(reg)
-                        if want == Some(reg) || want == None && free {
-                            spare = None
-                            break
+                } else {
+                    if used & bit != 0 {
+                        continue
+                    }
+                    if reg == machine.R11
+                        && rcx_cross
+                        && !list.is_empty(limits.shift_r11)
+                        && limits.shift_r11[x] {
+                        continue
+                    }
+                    if reg == machine.RCX
+                        && r11_shift
+                        && !list.is_empty(limits.crosses)
+                        && limits.crosses[x] != 0 {
+                        continue
+                    }
+                    if share != 0 && keeps(limits.convention, reg) && share & bit == 0 {
+                        continue
+                    }
+                    if !available(limits, x, reg) {
+                        continue
+                    }
+                }
+                let first = if let Some(c) = chosen {
+                    yields(limits, x, c, reg, price)
+                } else {
+                    true
+                }
+                let free = coveted[k / 64] & bit == 0
+                    && (
+                        if native {
+                            avoid & bit == 0
+                        } else {
+                            !shuns(limits, x, reg, price)
                         }
+                    )
+                if first || want == Some(reg) {
+                    chosen = Some(reg)
+                    if want == Some(reg) || want == None && free {
+                        spare = None
+                        break
                     }
-                    if spare == None && free {
-                        spare = Some(reg)
-                    }
+                }
+                if spare == None && free {
+                    spare = Some(reg)
                 }
             }
         }

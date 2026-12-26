@@ -143,12 +143,15 @@ fn decode_operands(b: ir.Body, mut o: Operands) {
     list.clear(mut o.start)
     list.clear(mut o.uses)
     list.clear(mut o.defs)
+    list.clear(mut o.failures)
     let n = list.len(b.insts)
     list.reserve(mut o.start, n + 1)
     list.reserve(mut o.uses, n)
     list.reserve(mut o.defs, n)
+    list.reserve(mut o.failures, n)
     for inst in view b.insts {
         list.push(mut o.start, (list.len(o.uses), list.len(o.defs)))
+        list.push(mut o.failures, ir.fail_of(b, inst))
         ir.operands(b, inst, mut o.uses, mut o.defs)
     }
     list.push(mut o.start, (list.len(o.uses), list.len(o.defs)))
@@ -217,7 +220,7 @@ pkg fn recycle_live(mut scratch: SelectionScratch, take live: liveness.Live) {
 fn empty_limits(b: ir.Body, convention: Convention) -> Limits {
     Limits(
         colors: cell.new(empty_colors()),
-        operands: liveness.Operands(start: [], uses: [], defs: []),
+        operands: liveness.no_operands(),
         convention: convention,
         entered: ONCE,
         across: ir.empty_list(),
@@ -269,7 +272,7 @@ fn prepare_limits(b: ir.Body, convention: Convention, mut scratch: SelectionScra
 
 fn register_limits(
     b: ir.Body,
-    live: liveness.Live,
+    mut live: liveness.Live,
     mut f: frame.Frame,
     convention: Convention,
     consts: List[Option[u64]],
@@ -289,7 +292,7 @@ fn register_limits(
     } else {
         frame.call_homes(b, mut f, words)
     }
-    let graph = flow(b)
+    let graph = flow_with_failures(b, m.operands.failures)
     let names = list.len(f.homes)
     let saving = words && !list.is_empty(f.saved)
     let up = if saving || graph.loops {
@@ -297,7 +300,7 @@ fn register_limits(
     } else {
         []
     }
-    let weight = weights_in(b, graph, up, consts, true)
+    let weight = weights_in(b, graph, up, consts, true, convention == X86Native, mut live.layout)
     let defined = count_uses(b, names, weight, internal, saving, mut m)
     if saving {
         let w = ways(b, take graph, take up, weight, take defined)
@@ -363,13 +366,13 @@ fn scratch_limits(
         let mut needs_scan = false
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
             if !native {
-                needs_scan = needs_scan || r11_clobber(b, consts, k, m.convention)
+                needs_scan = needs_scan || scratch_uses(b, consts, k, m.convention).1
                 continue
             }
             match view b.insts[k] {
                 ir.Call(
                     call: c,
-                ) if !machine.inline_call(b, k) && machine.inline_task_guard(b, k) == None => {
+                ) if !frame.inline_call(b, k) && machine.inline_task_guard(b, k) == None => {
                     let call = view b.calls[int.widen(c.id)]
                     for j in 0u64 .. int.widen(call.args.len) {
                         let x = match b.args[int.widen(call.args.start) + j] {
@@ -386,10 +389,10 @@ fn scratch_limits(
                     needs_scan = true
                 }
                 _ => {
-                    needs_scan = needs_scan
-                        || rdx_clobber(b, k)
-                        || r11_clobber(b, consts, k, m.convention)
-                        || counted(b, consts, k) != None
+                    if !needs_scan {
+                        let (dx, r11, shift, _) = scratch_uses(b, consts, k, m.convention)
+                        needs_scan = dx || r11 || shift
+                    }
                 }
             }
             let (use_start, def_start) = m.operands.start[k]
@@ -449,9 +452,9 @@ fn scratch_limits(
         let mut k = ir.end(blk.insts)
         while k > int.widen(blk.insts.start) {
             k -= 1
-            let dx = native && rdx_clobber(b, k)
-            let r11 = r11_clobber(b, consts, k, m.convention)
-            let shift = counted(b, consts, k) != None
+            // The same call decides both fixed-register restrictions and
+            // whether its arguments and results need the ABI temporaries.
+            let (dx, r11, shift, call) = scratch_uses(b, consts, k, m.convention)
             if dense {
                 if !dx && !r11 && !shift {
                     continue
@@ -466,7 +469,7 @@ fn scratch_limits(
                 drop_name(mut set, m.operands.defs[i])
             }
             // The failure path can still need a result's previous value.
-            if let Some(fail_blk) = ir.fail_of(b, b.insts[k]) {
+            if let Some(fail_blk) = m.operands.failures[k] {
                 add_entry(b, live, int.widen(fail_blk.id), mut set)
             }
             if dx {
@@ -476,7 +479,7 @@ fn scratch_limits(
                         m.no_rdx[x] = true
                     }
                 }
-                if let ir.Call(call: c) = b.insts[k] && !machine.inline_call(b, k) {
+                if let Some(c) = call {
                     let row = view b.calls[int.widen(c.id)]
                     if row.results.len == 2 && is_import(row.callee) {
                         m.no_rdx[ir.value_name(b.pool[int.widen(row.results.start)])] = true
@@ -490,7 +493,7 @@ fn scratch_limits(
                         m.no_r11[x] = true
                     }
                 }
-                if let ir.Call(call: c) = b.insts[k] && !machine.inline_call(b, k) {
+                if let Some(c) = call {
                     for x in uses {
                         m.no_r11[x] = true
                     }
@@ -575,7 +578,7 @@ fn prefer_arguments(b: ir.Body, mut m: Limits) {
         let ir.Call(call: c) = b.insts[k] else {
             continue
         }
-        if machine.inline_call(b, k) {
+        if frame.inline_call(b, k) {
             continue
         }
         let call = view b.calls[int.widen(c.id)]
@@ -616,37 +619,40 @@ fn prefer_results(b: ir.Body, mut m: Limits, r: ir.Range) {
     }
 }
 
-fn rdx_clobber(b: ir.Body, k: u64) -> bool {
+// Rdx, r11, a variable shift, and the call if it keeps the normal ABI.
+fn scratch_uses(
+    b: ir.Body,
+    consts: List[Option[u64]],
+    k: u64,
+    convention: Convention,
+) -> (bool, bool, bool, Option[ir.CallId]) {
+    let native = convention == X86Native
     match view b.insts[k] {
-        ir.Call(
-            ..,
-        ) => !machine.inline_call(b, k)
-            || machine.inline_mul_wide(b, k)
-            || option.unwrap_or(machine.inline_count(b, k), 0) >= 2
-            || machine.fixed_words(b, k) != None,
-        ir.Drop(..) => true,
-        ir.Binary(
-            op: op,
-            ty: ty,
-            ..,
-        ) => op == ir.Div || op == ir.Rem || (op == ir.Mul && ty == ir.U64),
-        _ => false,
-    }
-}
-
-fn r11_clobber(b: ir.Body, consts: List[Option[u64]], k: u64, convention: Convention) -> bool {
-    match view b.insts[k] {
-        ir.Call(..) => !machine.inline_call(b, k),
-        ir.Drop(..) => true,
-        ir.Tick(..) => convention == Contained,
-        ir.Binary(
-            op: op,
-            ty: ty,
-            fail: f,
-            ..,
-        ) => (op == ir.Div || op == ir.Rem) && signed(ty)
-            || (f != None || convention != X86Native) && counted(b, consts, k) != None,
-        _ => false,
+        ir.Call(call: c) => {
+            if !frame.inline_call(b, k) {
+                return (native, true, false, Some(c))
+            }
+            let dx = native
+                && (
+                    machine.inline_mul_wide(b, k)
+                        || option.unwrap_or(machine.inline_count(b, k), 0) >= 2
+                        || machine.fixed_words(b, k) != None
+                )
+            (dx, false, false, None)
+        }
+        ir.Drop(..) => (native, true, false, None),
+        ir.Tick(..) => (false, convention == Contained, false, None),
+        ir.Binary(op: op, ty: ty, fail: f, ..) => {
+            let div = op == ir.Div || op == ir.Rem
+            let shift = (op == ir.Shl || op == ir.Shr) && counted(b, consts, k) != None
+            (
+                native && (div || op == ir.Mul && ty == ir.U64),
+                div && signed(ty) || shift && (f != None || !native),
+                shift,
+                None,
+            )
+        }
+        _ => (false, false, false, None),
     }
 }
 
@@ -1147,8 +1153,8 @@ fn near_frame(b: ir.Body, m: Limits, end: u64, mut f: frame.Frame, mut h: Homes)
     ir.fill(mut w.uses, (end - base) / 8, 0)
     ir.fill(mut w.joined, (end - base) / 8, false)
     // Each failure path writes the status word, and the exit reads it.
-    for inst in view b.insts {
-        if ir.fail_of(b, inst) != None {
+    for failure in view m.operands.failures {
+        if failure != None {
             w.uses[(h.status - base) / 8] += 2
         }
     }
@@ -1401,7 +1407,7 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
                 continue
             },
             ir.Call(call: id) => {
-                if ir.opens_handler(b, k) || machine.inline_call(b, k) {
+                if ir.opens_handler(b, k) || frame.inline_call(b, k) {
                     continue
                 }
                 let call = view b.calls[int.widen(id.id)]
@@ -1534,7 +1540,7 @@ fn leaf_without_ticks(b: ir.Body) -> bool {
     for k in 0u64 .. list.len(b.insts) {
         match view b.insts[k] {
             ir.Tick(..) | ir.Drop(..) => return false,
-            ir.Call(..) if !machine.inline_call(b, k) => return false,
+            ir.Call(..) if !frame.inline_call(b, k) => return false,
             _ => {}
         }
     }
@@ -1971,7 +1977,7 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
         for k in int.widen(range.start) .. ir.end(range) {
             inst_use[k] = pos
             match view b.insts[k] {
-                ir.Call(..) if machine.inline_call(b, k) => {}
+                ir.Call(..) if frame.inline_call(b, k) => {}
                 ir.Call(..) => {
                     if !direct || ir.opens_handler(b, k) {
                         ir.push(mut clobbers, pos)
@@ -2212,7 +2218,10 @@ fn allocate_with_scratch(
         forget_names(mut live, folded)
     }
     let consts = body_consts(b)
-    let (take lim, take weight) = register_limits(b, live, mut f, convention, consts, take prepared)
+    let (
+        take lim,
+        take weight,
+    ) = register_limits(b, mut live, mut f, convention, consts, take prepared)
     let mut limits = take lim
     if arm {
         limits.remade = clone(folded)
@@ -2221,7 +2230,11 @@ fn allocate_with_scratch(
     }
     // A guarded return leaves before anything is saved.
     if let Some(_) = entry_guard(b, live) {
-        limits.entered = block_weights(b)[2]
+        limits.entered = if list.is_empty(live.layout) {
+            block_weights(b)[2]
+        } else {
+            live.layout[2]
+        }
     }
     let contained = convention == Contained || convention == ContainedArm
     if !list.is_empty(regs) && (internal || arm || contained && b.packed.len != 0) {

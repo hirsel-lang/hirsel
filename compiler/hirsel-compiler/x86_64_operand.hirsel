@@ -81,14 +81,14 @@ fn tighten_with(
     mut notes: Option[List[lower.DecisionNote]],
     mut scratch: BackendScratch,
 ) {
-    if compact_jumps(mut p) {
-        forward_words(mut p)
-    }
+    compact_jumps(mut p)
     fold_immediates(mut p)
     // Each block's live-in set, empty once a pass has changed the plan it described.
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
-    let mut kinds: List[u64] = list.with_capacity(list.len(p.blocks))
+    let mut kinds = replace(mut scratch.kinds, [])
+    list.clear(mut kinds)
+    list.reserve(mut kinds, list.len(p.blocks))
     let mut any = 0u64
     for block in view p.blocks {
         let mask = patterns(block.ops)
@@ -139,6 +139,7 @@ fn tighten_with(
             widen_answers(mut p, kinds)
         }
     }
+    scratch.kinds = take kinds
     scratch.ins = take ins
 }
 
@@ -1103,9 +1104,7 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
 // The part of `tighten` that leaves only operations any selected plan may hold and reads no
 // flags x86-64 alone sets.
 fn tighten_moves(mut p: machine.Plan, mut scratch: BackendScratch) {
-    if compact_jumps(mut p) {
-        forward_words(mut p)
-    }
+    compact_jumps(mut p)
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
     drop_dead_words(mut p, mut ins, mut scratch, false)
@@ -1205,8 +1204,7 @@ fn stores_frame(ops: List[machine.Op], j: u64) -> bool {
 }
 
 // A block with a single arrival can inherit its predecessor's frame words.
-fn forward_words(mut p: machine.Plan) {
-    let count = arrivals(p)
+fn forward_words(mut p: machine.Plan, count: List[u64]) {
     let mut falls = true
     let mut entry: List[u64] = []
     ir.fill(mut entry, list.len(p.blocks), int.U64_MAX)
@@ -1225,6 +1223,11 @@ fn forward_words(mut p: machine.Plan) {
             !departs(ops)
         }
         for j in 0u64 .. list.len(ops) {
+            if held.active == 0 {
+                let machine.Move(..) = ops[j] else {
+                    continue
+                }
+            }
             let op = ops[j]
             if let machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) = op && d < 16 {
                 let mut bits = held.active
@@ -1294,7 +1297,7 @@ fn arrivals(p: machine.Plan) -> List[u64] {
 
 // Send each transfer past blocks that only jump, and run a block's operations where its one
 // predecessor jumped to them.
-fn compact_jumps(mut p: machine.Plan) -> bool {
+fn compact_jumps(mut p: machine.Plan) {
     let n = list.len(p.blocks)
     let mut named: List[u64] = []
     list.fill(mut named, n, 0)
@@ -1329,12 +1332,16 @@ fn compact_jumps(mut p: machine.Plan) -> bool {
     }
     // A block passed over on every way to it is gone before the ways into the rest are counted.
     let mut arrive = clone(named)
+    let mut recount = false
     let mut fallen: List[bool] = list.with_capacity(n)
     let mut falls = true
     for i in 0u64 .. n {
         ir.push(mut fallen, falls)
         let entered = falls || arrive[i] > 0
         if !entered && landing(p, i) != i {
+            // A skipped block normally has only a jump. An unreachable
+            // suffix could contain other transfers we did not subtract.
+            recount = recount || past(p.blocks[i].ops, 0) + 1 != list.len(p.blocks[i].ops)
             if let Some(t) = leaves_for(p.blocks[i].ops) && t < n {
                 arrive[t] -= 1
             }
@@ -1386,7 +1393,12 @@ fn compact_jumps(mut p: machine.Plan) -> bool {
             absorb(mut p, i, t)
         }
     }
-    loads
+    if loads {
+        if recount {
+            arrive = arrivals(p)
+        }
+        forward_words(mut p, arrive)
+    }
 }
 
 // Whether block `t` starts by adding a register to a sum of two that block `i` made. An access
@@ -1894,6 +1906,15 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
             list.push(mut out, ops[j])
             continue
         }
+        if w.known == 0 && w.functions == 0 && !turned {
+            match view ops[j] {
+                machine.Imm(..) | machine.Literal(..) | machine.ShiftImm(..) => {}
+                _ => {
+                    list.push(mut out, ops[j])
+                    continue
+                }
+            }
+        }
         let tracked = w.functions != 0
         let mut writes = 0u64
         if tracked {
@@ -2085,6 +2106,103 @@ fn fold_immediates(mut p: machine.Plan) {
     }
 }
 
+fn drop_block(status: u64, ins: List[u64], mut ops: List[machine.Op]) -> bool {
+    let mut live = ALL_REGS
+    let mut j = list.len(ops)
+    let mut dropped = false
+    while j > 0 {
+        j -= 1
+        let dead = match view ops[j] {
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Move(dst: machine.Reg(d), src: s) => {
+                let bit = reg_bit(d)
+                if s != machine.Reg(d) && (d >= 16 || live & bit != 0) {
+                    live = (live & ~bit) | loc_bit(s)
+                    continue
+                }
+                true
+            }
+            machine.Move(dst: machine.Slot(_), src: s) => {
+                live = live | loc_bit(s)
+                continue
+            }
+            machine.Jump(to: t) => {
+                live = entry_live(ins, t)
+                continue
+            }
+            machine.Branch(to: t, ..) => {
+                live = live | entry_live(ins, t)
+                continue
+            }
+            machine.Ret => {
+                live = RETURNED
+                continue
+            }
+            machine.Trap => {
+                live = 0
+                continue
+            }
+            machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
+                let bit = reg_bit(d)
+                if d >= 16 || live & bit != 0 {
+                    live = live & ~bit
+                    continue
+                }
+                true
+            }
+            machine.Arith(
+                op: machine.Or | machine.And,
+                dst: d,
+                src: s,
+            ) if d == s && flags_dead(ops, j) => true,
+            machine.Extend(dst: d, src: s, ..) => {
+                let bit = reg_bit(d)
+                if d >= 16 || live & bit != 0 {
+                    live = (live & ~bit) | reg_bit(s)
+                    continue
+                }
+                true
+            }
+            machine.SetBit(dst: d, ..)
+                | machine.Select(dst: d, ..)
+                | machine.Address(dst: d, ..) => d < 16 && live & reg_bit(d) == 0,
+            machine.Lea(dst: d, ..) => {
+                d < 16 && d != machine.R10 && live & reg_bit(d) == 0
+            }
+            machine.Arith(dst: d, src: s, ..) => {
+                if live & reg_bit(d) != 0 || !flags_dead(ops, j) {
+                    live = live | reg_bit(d) | reg_bit(s)
+                    continue
+                }
+                true
+            }
+            machine.ArithImm(dst: d, ..) | machine.ShiftImm(dst: d, ..) => {
+                if live & reg_bit(d) != 0 || !flags_dead(ops, j) {
+                    live = live | reg_bit(d)
+                    continue
+                }
+                true
+            }
+            machine.TaskGuard(to: t, ..) => {
+                live = live | entry_live(ins, t)
+                false
+            }
+            _ => false,
+        }
+        if dead {
+            ops[j] = machine.Term
+            dropped = true
+        } else {
+            let (used, defs) = op_effect(status, ops, j)
+            live = (live & ~defs) | used
+        }
+    }
+    if dropped {
+        remove_terms(mut ops)
+    }
+    dropped
+}
+
 // Remove constants, addresses, no-op self-ops, and moves into registers nothing reads again.
 fn drop_dead_words(
     mut p: machine.Plan,
@@ -2104,88 +2222,12 @@ fn drop_dead_words(
             if partial && !scratch.links[i].dirty {
                 continue
             }
-            let mut ops = replace(mut p.blocks[i].ops, [])
-            let mut live = ALL_REGS
-            let mut j = list.len(ops)
-            let mut dropped = false
-            while j > 0 {
-                j -= 1
-                let dead = match view ops[j] {
-                    machine.Origin(..)
-                        | machine.Term
-                        | machine.Expect(..)
-                        | machine.Define(..) => continue,
-                    machine.Move(dst: machine.Reg(d), src: s) => {
-                        let bit = reg_bit(d)
-                        if s != machine.Reg(d) && (d >= 16 || live & bit != 0) {
-                            live = (live & ~bit) | loc_bit(s)
-                            continue
-                        }
-                        true
-                    }
-                    machine.Move(dst: machine.Slot(_), src: s) => {
-                        live = live | loc_bit(s)
-                        continue
-                    }
-                    machine.Jump(to: t) => {
-                        live = entry_live(ins, t)
-                        continue
-                    }
-                    machine.Branch(to: t, ..) => {
-                        live = live | entry_live(ins, t)
-                        continue
-                    }
-                    machine.Ret => {
-                        live = RETURNED
-                        continue
-                    }
-                    machine.Trap => {
-                        live = 0
-                        continue
-                    }
-                    machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
-                        let bit = reg_bit(d)
-                        if d >= 16 || live & bit != 0 {
-                            live = live & ~bit
-                            continue
-                        }
-                        true
-                    }
-                    machine.Arith(
-                        op: machine.Or | machine.And,
-                        dst: d,
-                        src: s,
-                    ) if d == s && flags_dead(ops, j) => true,
-                    machine.Extend(dst: d, ..)
-                        | machine.SetBit(dst: d, ..)
-                        | machine.Select(dst: d, ..)
-                        | machine.Address(dst: d, ..) => d < 16 && live & reg_bit(d) == 0,
-                    machine.Lea(dst: d, ..) => {
-                        d < 16 && d != machine.R10 && live & reg_bit(d) == 0
-                    }
-                    machine.Arith(dst: d, ..)
-                        | machine.ArithImm(dst: d, ..)
-                        | machine.ShiftImm(
-                            dst: d,
-                            ..,
-                        ) => live & reg_bit(d) == 0 && flags_dead(ops, j),
-                    _ => false,
-                }
-                if dead {
-                    ops[j] = machine.Term
-                    dropped = true
-                } else {
-                    live = live_before(p, ins, ops, j, live)
-                }
-            }
-            if dropped {
-                remove_terms(mut ops)
-                changed = true
-            }
+            let dropped = !list.is_empty(p.blocks[i].ops)
+                && drop_block(p.status, ins, mut p.blocks[i].ops)
+            changed = changed || dropped
             // Liveness stops at an unconditional transfer. An unreachable
             // tail may still mention successors outside that graph.
             scratch.links[i].dirty = !fresh || dropped || scratch.links[i].tail
-            p.blocks[i].ops = take ops
         }
         if !changed {
             break
@@ -2197,7 +2239,7 @@ fn drop_dead_words(
         }
         partial = fresh
         if fresh {
-            solve_live(p, mut ins, mut scratch, true)
+            propagate_live(p, mut ins, mut scratch, true, true)
         } else {
             // An earlier rewrite may have preserved live-ins but changed
             // local transfer masks. Establish those before reusing them.
@@ -2254,10 +2296,6 @@ fn preceding_op(ops: List[machine.Op], j: u64) -> Option[u64] {
 
 // The load right before op `j` and what replaces them both, given the registers live after.
 fn slot_read(ops: List[machine.Op], j: u64) -> Option[(u64, u8, machine.Op)] {
-    match ops[j] {
-        machine.Arith(..) | machine.Cmp(..) | machine.CmpImm(..) | machine.Test(..) => {}
-        _ => return None,
-    }
     let from = preceding_op(ops, j)?
     let machine.Move(dst: machine.Reg(r), src: machine.Slot(slot)) = ops[from] else {
         return None
@@ -2295,6 +2333,10 @@ fn read_slots(
                     changed = true
                 }
                 continue
+            }
+            match view p.blocks[i].ops[j] {
+                machine.Arith(..) | machine.Cmp(..) | machine.CmpImm(..) | machine.Test(..) => {}
+                _ => continue,
             }
             let Some((from, r, o)) = slot_read(p.blocks[i].ops, j) else {
                 continue

@@ -210,7 +210,15 @@ fn clean_up(
         let mut none: Option[List[lower.DecisionNote]] = None
         tighten_with(mut p, ir.empty_list(), mut none, mut scratch)
     }
-    let weight = direct.block_weights(b)
+    let mut computed: List[u64] = []
+    if list.is_empty(live.layout) {
+        computed = direct.block_weights(b)
+    }
+    let weight = if list.is_empty(live.layout) {
+        view computed
+    } else {
+        view live.layout
+    }
     if let Native(guard) = how {
         place_saves(
             mut p,
@@ -954,6 +962,10 @@ fn loc_bit(l: machine.Loc) -> u64 {
 
 // The registers op `j` reads and writes as encoded, other than through a transfer.
 fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
+    op_effect(p.status, ops, j)
+}
+
+fn op_effect(status: u64, ops: List[machine.Op], j: u64) -> (u64, u64) {
     let rax = 1u64 << int.widen(machine.RAX)
     let rdx = 1u64 << int.widen(machine.RDX)
     let r10 = 1u64 << int.widen(machine.R10)
@@ -995,10 +1007,7 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
             let mut used = 0u64
             if j > 0 {
                 match view ops[j - 1] {
-                    machine.Move(
-                        dst: machine.Slot(off),
-                        src: machine.Reg(r),
-                    ) if off == p.status => {
+                    machine.Move(dst: machine.Slot(off), src: machine.Reg(r)) if off == status => {
                         used = reg_bit(r)
                     }
                     machine.KeepStatus => {
@@ -1231,10 +1240,11 @@ pkg type BackendScratch {
     ins: List[u64],
     tail: LiveTail,
     ends: List[u64],
+    kinds: List[u64],
 }
 
 pkg fn backend_scratch() -> BackendScratch {
-    BackendScratch(links: [], edges: [], ins: [], tail: no_live_tail(), ends: [])
+    BackendScratch(links: [], edges: [], ins: [], tail: no_live_tail(), ends: [], kinds: [])
 }
 
 pkg fn live_ins(p: machine.Plan) -> List[u64] {
@@ -1251,6 +1261,16 @@ pkg fn find_live_ins(p: machine.Plan, mut ins: List[u64], mut scratch: BackendSc
 // Through the operand rewrites, transfers stay in order. Refresh the
 // changed blocks and propagate from local reads so a cycle can lose bits.
 fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, refresh: bool) {
+    propagate_live(p, mut ins, mut scratch, refresh, false)
+}
+
+fn propagate_live(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    refresh: bool,
+    after_drop: bool,
+) {
     let n = list.len(p.blocks)
     scratch.tail.block = int.U64_MAX
     if !refresh {
@@ -1286,6 +1306,7 @@ fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, 
         let mut at = scratch.links[i].start
         let ops = view p.blocks[i].ops
         let mut address = false
+        let mut site = false
         let mut used = 0u64
         // Unlike the exit mask, this includes floating-point registers.
         let mut keep = int.U64_MAX
@@ -1300,6 +1321,16 @@ fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, 
                     keep = keep & ~loc_bit(d)
                 }
                 machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
+                    keep = keep & ~reg_bit(d)
+                }
+                machine.Arith(dst: d, src: s, ..) | machine.Select(dst: d, src: s, ..) => {
+                    used = used | (keep & (reg_bit(d) | reg_bit(s)))
+                    keep = keep & ~reg_bit(d)
+                }
+                machine.ArithImm(dst: d, ..)
+                    | machine.ShiftImm(dst: d, ..)
+                    | machine.SetBit(dst: d, ..) => {
+                    used = used | (keep & reg_bit(d))
                     keep = keep & ~reg_bit(d)
                 }
                 machine.Field(base: b, ..) => {
@@ -1365,11 +1396,22 @@ fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, 
                     break
                 }
                 _ => {
+                    if after_drop {
+                        if let machine.Site(..) = ops[j] {
+                            site = true
+                        }
+                    }
                     let (reads, writes) = reg_effect(p, ops, j)
                     used = used | (reads & keep)
                     keep = keep & ~writes
                 }
             }
+        }
+        if after_drop {
+            // The backwards sweep already ignored deleted ops. Only Site
+            // observes a changed predecessor after removing Term markers.
+            // A changed successor below will reopen this block as usual.
+            scratch.links[i].dirty = site || scratch.links[i].tail
         }
         scratch.links[i].local = used | (keep & ALL_REGS)
     }
@@ -1377,7 +1419,7 @@ fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, 
     for i in 0u64 .. n {
         let live = scratch.links[i].local
         ins[i] = live
-        if live != 0 {
+        if live != 0 && scratch.links[i].first != int.U64_MAX {
             scratch.links[i].next = pending
             pending = i
         }
@@ -1393,7 +1435,7 @@ fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, 
             let live = ins[i] | (ins[t] & edge.keep)
             if live != ins[i] {
                 ins[i] = live
-                if scratch.links[i].next == int.U64_MAX {
+                if scratch.links[i].first != int.U64_MAX && scratch.links[i].next == int.U64_MAX {
                     scratch.links[i].next = pending
                     pending = i
                 }
@@ -2122,34 +2164,30 @@ type SlotFacts {
     addressed: bool,
 }
 
-fn count_reads(mut facts: SlotFacts, o: machine.Op) {
-    let mut read: List[u64] = ir.empty_list()
-    match o {
-        machine.Move(src: machine.Slot(s), ..)
-            | machine.ArithSlot(slot: s, ..)
-            | machine.CmpSlot(slot: s, ..)
-            | machine.CmpSlotImm(slot: s, ..) => ir.push(mut read, s),
-        machine.MovePack(src: machine.Slot(s), ..) => {
-            ir.push(mut read, s)
-            ir.push(mut read, s - 8)
-        }
-        machine.TaskGuard(site: machine.Slot(s), ..) => ir.push(mut read, s),
-        machine.Lea(..) => {
-            facts.addressed = true
-        }
-        _ => {}
-    }
-    for s in read {
-        let n = option.unwrap_or(ir.map_get(facts.reads, s), 0)
-        ir.map_insert(mut facts.reads, s, n + 1)
-    }
+fn count_slot(mut facts: SlotFacts, s: u64) {
+    let n = option.unwrap_or(ir.map_get(facts.reads, s), 0)
+    ir.map_insert(mut facts.reads, s, n + 1)
 }
 
 fn slot_facts(p: machine.Plan) -> SlotFacts {
     let mut facts = SlotFacts(reads: map.new(), addressed: false)
     for blk in view p.blocks {
         for o in view blk.ops {
-            count_reads(mut facts, o)
+            match o {
+                machine.Move(src: machine.Slot(s), ..)
+                    | machine.ArithSlot(slot: s, ..)
+                    | machine.CmpSlot(slot: s, ..)
+                    | machine.CmpSlotImm(slot: s, ..)
+                    | machine.TaskGuard(site: machine.Slot(s), ..) => count_slot(mut facts, s),
+                machine.MovePack(src: machine.Slot(s), ..) => {
+                    count_slot(mut facts, s)
+                    count_slot(mut facts, s - 8)
+                }
+                machine.Lea(..) => {
+                    facts.addressed = true
+                }
+                _ => {}
+            }
         }
     }
     take facts
