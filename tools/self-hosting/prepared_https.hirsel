@@ -1453,6 +1453,22 @@ pub fn release_flight(take lock: HostFile) waits {
 
 pub type Blob = (Inline[u8, 32], u64)
 
+const HISTORY_READ_RUN_BYTES: u64 = 4194304
+
+type HistoryRead {
+    blob: Blob,
+    off: u64,
+    start: u64,
+    index: u64,
+}
+
+type HistoryBatch {
+    data: Bytes,
+    starts: List[u64],
+    valid: Bytes,
+    generation: u64,
+}
+
 type BodyHashes = List[Inline[u32, 8]]
 
 // Its key, its runtime's digest, what it reaches, the source files and bytes it was built from,
@@ -1661,6 +1677,7 @@ fn history_object(
     if option.is_none(view data) && hbin_address(snapshot.index, ref) != None {
         hbin_reject(store, snapshot.index.generation, ref)
     }
+    let generation = snapshot.index.generation
     reader = Some(take snapshot)
     take data
 }
@@ -2010,20 +2027,169 @@ fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] w
     history_pages(store, mut reader, pages)
 }
 
+fn history_read_before(a: HistoryRead, b: HistoryRead) -> Order {
+    order.compare(a.off, b.off)
+}
+
+fn history_hashes(pages: List[Blob], starts: List[u64], data: Bytes, valid: Bytes) -> Bytes {
+    let n = list.len(pages)
+    let mut ok: Bytes = list.with_capacity(n)
+    list.fill(mut ok, n, 0u8)
+    let mut total = 0u64
+    for page in pages {
+        total += page.1
+    }
+    let workers = if n >= 4 || total >= 262144 {
+        native.par_width(n, None)
+    } else {
+        1u64
+    }
+    if workers >= 2 {
+        if let Some(take parts) = native.par_map(
+            workers,
+            scoped fn(w: u64) -> Bytes {
+                let mut out: Bytes = list.with_capacity((n + workers - 1) / workers)
+                let mut i = w
+                while i < n {
+                    if valid[i] == 0u8 {
+                        list.push(mut out, 0u8)
+                    } else {
+                        let start = starts[i]
+                        let end = start + pages[i].1
+                        list.push(
+                            mut out,
+                            if std.sha256.hash(list.slice(data, start, end)) == pages[i].0 {
+                                1u8
+                            } else {
+                                0u8
+                            },
+                        )
+                    }
+                    i += workers
+                }
+                take out
+            },
+        ) {
+            for w in 0u64 .. workers {
+                let mut at = 0u64
+                let mut i = w
+                while i < n {
+                    ok[i] = parts[w][at]
+                    at += 1
+                    i += workers
+                }
+            }
+            return take ok
+        }
+    }
+    for i in 0u64 .. n {
+        if valid[i] != 0u8 {
+            let start = starts[i]
+            let end = start + pages[i].1
+            ok[i] = if std.sha256.hash(list.slice(data, start, end)) == pages[i].0 {
+                1u8
+            } else {
+                0u8
+            }
+        }
+    }
+    take ok
+}
+
+fn history_batch(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    pages: List[Blob],
+    required: bool,
+) -> Option[HistoryBatch] waits {
+    let Some(mut snapshot) = replace(mut reader, None) else {
+        return None
+    }
+    let n = list.len(pages)
+    let mut starts: List[u64] = list.with_capacity(n)
+    let mut valid: Bytes = list.with_capacity(n)
+    list.fill(mut valid, n, 0u8)
+    let mut found: List[HistoryRead] = list.with_capacity(n)
+    let mut total = 0u64
+    for page in pages {
+        let index = list.len(starts)
+        list.push(mut starts, total)
+        if let Some(off) = hbin_address(snapshot.index, page) {
+            list.push(mut found, HistoryRead(blob: page, off: off, start: total, index: index))
+            valid[index] = 1u8
+        } else if required {
+            reader = Some(take snapshot)
+            return None
+        }
+        total += page.1
+    }
+    let mut data: Bytes = list.with_capacity(total)
+    list.fill(mut data, total, 0u8)
+    list.sort_stable(mut found, history_read_before)
+    let mut i = 0u64
+    while i < list.len(found) {
+        let first = found[i]
+        let mut end = i + 1
+        let mut run_end = first.off + first.blob.1
+        while end < list.len(found)
+            && found[end].off == run_end
+            && run_end - first.off + found[end].blob.1 <= HISTORY_READ_RUN_BYTES {
+            run_end += found[end].blob.1
+            end += 1
+        }
+        let raw = hbin_read(mut snapshot.file, first.off, run_end - first.off)
+        if let Some(take run) = take raw {
+            for j in i .. end {
+                let page = found[j]
+                let from = page.off - first.off
+                list.copy_from_slice(
+                    mut data,
+                    page.start,
+                    list.slice(run, from, from + page.blob.1),
+                )
+            }
+        } else {
+            for j in i .. end {
+                let page = found[j]
+                valid[page.index] = 0u8
+                hbin_reject(store, snapshot.index.generation, page.blob)
+            }
+            if required {
+                reader = Some(take snapshot)
+                return None
+            }
+        }
+        i = end
+    }
+    let hashes = history_hashes(pages, starts, data, valid)
+    for i in 0u64 .. n {
+        if valid[i] != 0u8 && hashes[i] == 0u8 {
+            hbin_reject(store, snapshot.index.generation, pages[i])
+            valid[i] = 0u8
+            if required {
+                reader = Some(take snapshot)
+                return None
+            }
+        }
+    }
+    reader = Some(take snapshot)
+    Some(HistoryBatch(
+        data: take data,
+        starts: take starts,
+        valid: take valid,
+        generation: generation,
+    ))
+}
+
 fn history_pages(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
     pages: List[Blob],
 ) -> Option[Bytes] waits {
-    if list.len(pages) == 1 {
-        return history_object(store, mut reader, pages[0])
+    let Some(take batch) = history_batch(store, mut reader, pages, true) else {
+        return None
     }
-    let mut data: Bytes = list.with_capacity(order.min(bytes_held(pages), HISTORY_OBJECT_BYTES))
-    for page in pages {
-        let part = history_object(store, mut reader, page)?
-        list.append(mut data, part)
-    }
-    Some(take data)
+    Some(take batch.data)
 }
 
 fn object_exists(dir: Dir, name: String) -> bool waits {
@@ -2162,6 +2328,34 @@ pub fn previous_image(
         }
     }
     None
+}
+
+pub fn previous_image_with_reader(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    history: List[Revision],
+    facts: native.Lowering,
+) -> (Option[Bytes], Option[Hbin]) waits {
+    let digest = native.previous_digest(facts)
+    let Some(take digest) = take digest else {
+        return (None, mut reader)
+    }
+    for row in history {
+        if let Some((_, _, _, _, _, image)) = view row.output {
+            if let Some(full) = image.0 && cache_auth.inline32_to_bytes(full.0) == digest {
+                return (read_image_with_reader(store, mut reader, image), mut reader)
+            }
+            if image.0 == None {
+                let Some(take raw) = read_image_with_reader(store, mut reader, image) else {
+                    continue
+                }
+                if cache_auth.inline32_to_bytes(std.sha256.hash(raw)) == digest {
+                    return (Some(take raw), mut reader)
+                }
+            }
+        }
+    }
+    (None, mut reader)
 }
 
 pub fn exact_artifact(
@@ -2534,6 +2728,21 @@ pub fn saved_lowering(
     history_lowering(store, mut reader, rows, chosen, guard, mut timed)
 }
 
+pub fn saved_lowering_with_reader(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    rows: List[Revision],
+    chosen: Option[u64],
+    guard: Inline[u32, 8],
+    mut timed: compile_stats.Sections,
+) -> (native.Lowering, Option[Hbin]) waits {
+    if chosen == None {
+        return (native.no_lowering(), mut reader)
+    }
+    let result = history_lowering(store, mut reader, rows, chosen, guard, mut timed)
+    (take result, mut reader)
+}
+
 fn history_lowering(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
@@ -2626,6 +2835,67 @@ pub fn prior_members(
     read_code(store, mut reader, wanted, mut timed)
 }
 
+pub fn prior_members_with_reader(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    rows: List[Revision],
+    chosen: Option[u64],
+    mut timed: compile_stats.Sections,
+) -> ((native.Members, List[CodePage]), Option[Hbin]) waits {
+    let mut wanted: List[CodePage] = []
+    if let Some(idx) = chosen && idx < list.len(rows) {
+        for page in rows[idx].members {
+            list.push(mut wanted, (page, 0))
+        }
+    }
+    if list.is_empty(wanted) {
+        return ((native.empty_members(), []), mut reader)
+    }
+    let result = read_code(store, mut reader, wanted, mut timed)
+    (take result, mut reader)
+}
+
+fn read_image_with_reader(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    image: ImageRef,
+) -> Option[Bytes] waits {
+    let (full, chunks, root, checksums) = image
+    if image_root(clone(chunks)) != root
+        || bytes_held(clone(chunks)) > HISTORY_OBJECT_BYTES
+        || list.len(chunks) != list.len(checksums) {
+        return None
+    }
+    if let Some(full) = full && bytes_held(clone(chunks)) != full.1 {
+        return None
+    }
+    let Some(mut snapshot) = replace(mut reader, None) else {
+        return None
+    }
+    let Some(take batch) = history_batch(store, Some(take snapshot), chunks, true) else {
+        return None
+    }
+    let mut data: Bytes = list.with_capacity(bytes_held(clone(chunks)))
+    for i in 0u64 .. list.len(chunks) {
+        let start = batch.starts[i]
+        let part = list.slice(batch.data, start, start + chunks[i].1)
+        if std.crc32.hash(part) != checksums[i] {
+            hbin_reject(store, batch.generation, chunks[i])
+            return None
+        }
+        list.append(mut data, part)
+    }
+    Some(take data)
+}
+
+fn code_blobs(wanted: List[CodePage]) -> List[Blob] {
+    let mut blobs: List[Blob] = list.with_capacity(list.len(wanted))
+    for page in wanted {
+        list.push(mut blobs, page.0)
+    }
+    take blobs
+}
+
 // The pages that can be read, in order, and their code. The functions of any other page are
 // compiled again.
 fn read_code(
@@ -2640,10 +2910,18 @@ fn read_code(
         return (take members, take loaded)
     }
     compile_stats.enter(mut timed)
-    for page in wanted {
-        if let Some(take raw) = history_object(store, mut reader, page.0) {
+    let blobs = code_blobs(wanted)
+    let Some(take batch) = history_batch(store, mut reader, blobs, false) else {
+        compile_stats.leave(mut timed, "code_read")
+        return (take members, take loaded)
+    }
+    for i in 0u64 .. list.len(wanted) {
+        if batch.valid[i] != 0u8 {
+            let page = wanted[i]
+            let start = batch.starts[i]
+            let raw = list.slice(batch.data, start, start + page.0.1)
             compile_stats.handled(mut timed, 1, list.len(raw))
-            if native.merge_member_page(mut members, take raw, true) {
+            if native.merge_member_page(mut members, raw, true) {
                 list.push(mut loaded, page)
             }
         }
