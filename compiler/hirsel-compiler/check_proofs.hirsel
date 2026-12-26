@@ -13,6 +13,8 @@ pub type ProofRow: codec + key {
     lent: List[u32],
     start: u64,
     len: u64,
+    // For an external ordered row the resident slice is (start << 32) | length.
+    prefix: u64,
     // Names the proof with what the ownership pass says of the body, for lowering to tell that it
     // is the same.
     digest: Digest,
@@ -446,7 +448,11 @@ fn begin_proofs(
     round_dependencies(m, c, mut idx, mut r)
     note_unchanged(m, c, mut idx, mut r)
     if complete {
-        r.declared = declaration_order(m)
+        r.declared = if r.ordered {
+            []
+        } else {
+            declaration_order(m)
+        }
     }
 }
 
@@ -1110,7 +1116,26 @@ fn inspect_recorded(
         ir.push(mut visits, ir.dup(c.item.asked))
     }
     let cap = PendingCapture(fn_index: i, key: take reads, nodes: take nodes, result: take result)
-    if let Some(take body) = capture_body(m, c, mut idx, cap, None, r.declared, visits) {
+    let mut order: List[u64] = []
+    if list.is_empty(r.declared) {
+        for visit in visits {
+            for (tag, site) in visit {
+                if tag & AWAITED != 0 && site != source.syntax.NO_TOKEN {
+                    order = declaration_order(m)
+                    break
+                }
+            }
+            if !list.is_empty(order) {
+                break
+            }
+        }
+    }
+    let declared = if list.is_empty(order) {
+        view r.declared
+    } else {
+        view order
+    }
+    if let Some(take body) = capture_body(m, c, mut idx, cap, None, declared, visits) {
         let packed = pack_proof(body)
         put_u32(mut out, ir.narrow(i))
         put_digest(mut out, key)
@@ -1682,6 +1707,7 @@ fn fresh_row(
         lent: take lent,
         start: held + at,
         len: list.len(blob) - at,
+        prefix: 0,
         digest: digest,
         quiet: take quiet,
     )
@@ -1816,6 +1842,58 @@ fn marked_views(m: source.syntax.Module, c: Ctx, nodes: BodyNodes) -> List[u32] 
     take views
 }
 
+// Keep only the names, types and literals needed at this point in
+// numbering order. The complete proof, including its validated reads
+// and requests, stays together on its page.
+fn numbering_prefix(strings: List[(u64, String)], raw: Bytes, literals: bool) -> Option[Bytes] {
+    let mut at = 0u64
+    let mut ok = true
+    let front = read_front(strings, raw, mut at, mut ok, true, false)
+    if !ok || at >= list.len(raw) {
+        return None
+    }
+    let from = at
+    let _ = unpack_pool(strings, front.names, raw, mut at, mut ok)
+    if !ok || at >= list.len(raw) {
+        return None
+    }
+    let names = front.names.start + 4 * front.names.count
+    let mut out: Bytes = list.with_capacity(names + at - from + 4)
+    ir.extend(mut out, ir.slice_list(raw, 0, names))
+    put_var(mut out, 0)
+    ir.extend(mut out, ir.slice_list(raw, from, at))
+    if literals {
+        at = from
+        let _ = unpack_asks(strings, front.names, raw, mut at, mut ok)
+        if !ok || at >= list.len(raw) {
+            return None
+        }
+        let start = at
+        let n = par_rd_u64(raw, mut at, mut ok)
+        if !ok || n >= list.len(raw) - at {
+            return None
+        }
+        at += n
+        let _ = rd_var(raw, mut at, mut ok)
+        if !ok || at >= list.len(raw) {
+            return None
+        }
+        put_var(mut out, 0)
+        put_var(mut out, 0)
+        ir.extend(mut out, ir.slice_list(raw, start, at))
+    }
+    Some(take out)
+}
+
+fn resident_prefix(cp: Checkpoint, row: ProofRow) -> Option[View[List[u8]]] in cp {
+    let at = row.prefix >> 32
+    let size = row.prefix & 0xFFFFFFFF
+    if size == 0 || size >= row.len || at + size > list.len(cp.blob) {
+        return None
+    }
+    Some(ir.slice_list(cp.blob, at, at + size))
+}
+
 // The high part of a saved offset is a page number. Page zero is resident in blob.
 pub fn separate_proofs(mut cp: Checkpoint, deferred: List[bool]) -> List[Bytes] {
     let mut pages: List[Bytes] = []
@@ -1828,10 +1906,23 @@ pub fn separate_proofs(mut cp: Checkpoint, deferred: List[bool]) -> List[Bytes] 
         let start = cp.proofs[i].start
         let n = cp.proofs[i].len
         let quiet = view cp.proofs[i].quiet
-        let cold = list.len(quiet) >= UNREAD_CALLS
-            && quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) == LOCAL_COLUMNS
+        let mut cold = list.len(quiet) >= UNREAD_CALLS
+            && quiet[4] & (LOCAL_COLUMNS | NEEDS_FACTS) == LOCAL_COLUMNS
             && int.widen(quiet[0]) < list.len(deferred)
             && deferred[int.widen(quiet[0])]
+        if cold && quiet[4] & ORDERED_PREFIX != 0 {
+            cold = false
+            if quiet[4] & INLINE_HINT == 0 {
+                let raw = ir.slice_list(old, start, start + n)
+                if let Some(
+                    take prefix,
+                ) = numbering_prefix(cp.strings, raw, quiet[2] != 0) && list.len(prefix) < n {
+                    cp.proofs[i].prefix = (list.len(cp.blob) << 32) | list.len(prefix)
+                    ir.extend(mut cp.blob, prefix)
+                    cold = true
+                }
+            }
+        }
         if cold {
             if !list.is_empty(page) && list.len(page) + n > 262144 {
                 ir.push(mut pages, replace(mut page, []))
@@ -1867,10 +1958,17 @@ pub fn proof_pages(cp: Checkpoint, lengths: List[u64], wanted: List[bool]) -> Op
             return None
         }
         if page == 0 {
+            if row.prefix != 0 {
+                return None
+            }
             continue
         }
-        if list.len(row.quiet) < UNREAD_CALLS
-            || row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) != LOCAL_COLUMNS {
+        if list.len(row.quiet) < UNREAD_CALLS || row.quiet[4] & LOCAL_COLUMNS == 0 {
+            return None
+        }
+        if row.quiet[4] & ORDERED_PREFIX != 0 {
+            let _ = resident_prefix(cp, row)?
+        } else if row.prefix != 0 {
             return None
         }
         let i: u64 = int.widen(row.quiet[0])
@@ -1943,6 +2041,17 @@ pub fn restore_proofs(
         if said_digest(mut raw, 0, row.key, row.views, row.lent) != row.digest {
             return false
         }
+        if row.prefix != 0 {
+            let Some(take expected) = numbering_prefix(cp.strings, data, row.quiet[2] != 0) else {
+                return false
+            }
+            let Some(prefix) = resident_prefix(cp, row) else {
+                return false
+            }
+            if prefix != expected {
+                return false
+            }
+        }
     }
     list.reserve(mut cp.blob, size)
     for i in selected {
@@ -1950,6 +2059,7 @@ pub fn restore_proofs(
         let from = start % PROOF_STRIDE
         let data = ir.slice_list(pages[start / PROOF_STRIDE - 1], from, from + cp.proofs[i].len)
         cp.proofs[i].start = list.len(cp.blob)
+        cp.proofs[i].prefix = 0
         ir.extend(mut cp.blob, data)
     }
     true
@@ -2033,6 +2143,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
                 lent: [],
                 start: start,
                 len: int.widen(len),
+                prefix: 0,
                 digest: digest,
                 quiet: take quiet,
             ),
@@ -2259,13 +2370,25 @@ fn number_unread_inputs(
     if row.quiet[4] & ORDERED_PREFIX == 0 {
         return true
     }
-    if row.start > list.len(cp.blob) || row.len > list.len(cp.blob) - row.start {
-        return false
+    let external = row.start >= PROOF_STRIDE
+    let data = if external {
+        if !r.ordered || !certified(r, i) {
+            return false
+        }
+        let Some(prefix) = resident_prefix(cp, row) else {
+            return false
+        }
+        prefix
+    } else {
+        if row.start > list.len(cp.blob) || row.len > list.len(cp.blob) - row.start {
+            return false
+        }
+        ir.slice_list(cp.blob, row.start, row.start + row.len)
     }
-    let mut pos = row.start
+    let mut pos = 0u64
     let mut ok = true
-    let front = read_front(cp.strings, cp.blob, mut pos, mut ok, true, false)
-    if !ok || pos >= row.start + row.len {
+    let front = read_front(cp.strings, data, mut pos, mut ok, true, false)
+    if !ok || pos >= list.len(data) {
         return false
     }
     // The ordered schedule includes the template, arguments, maker and
@@ -2273,8 +2396,8 @@ fn number_unread_inputs(
     // request here. Its types and literals still take their original places.
     let visit = row.asks && !(r.ordered && certified(r, i))
     if visit || row.quiet[2] != 0 {
-        let asks = unpack_asks(cp.strings, front.names, cp.blob, mut pos, mut ok)
-        if !ok || pos >= row.start + row.len {
+        let asks = unpack_asks(cp.strings, front.names, data, mut pos, mut ok)
+        if !ok || pos >= list.len(data) {
             return false
         }
         let (take remapped, missing) = intern_pool(m, mut c, idx, i, asks.type_pool)
@@ -2288,10 +2411,16 @@ fn number_unread_inputs(
             }
         }
         if row.quiet[2] != 0 {
-            let statics = par_rd_bytes(cp.blob, mut pos, mut ok)
-            let count = rd_var(cp.blob, mut pos, mut ok)
+            let statics = par_rd_bytes(data, mut pos, mut ok)
+            let count = rd_var(data, mut pos, mut ok)
             if !ok
-                || pos >= row.start + row.len
+                || (
+                    if external {
+                        pos != list.len(data)
+                    } else {
+                        pos >= list.len(data)
+                    }
+                )
                 || list.len(statics) != int.widen(row.quiet[2])
                 || count != int.widen(row.quiet[3])
                 || !statics_fit(list.len(c.statics) + list.len(statics), c.static_count + count) {
@@ -2309,8 +2438,15 @@ fn number_unread_inputs(
         }
         return !missing
     }
-    let pool = unpack_pool(cp.strings, front.names, cp.blob, mut pos, mut ok)
-    if !ok || pos >= row.start + row.len {
+    let pool = unpack_pool(cp.strings, front.names, data, mut pos, mut ok)
+    if !ok
+        || (
+            if external {
+                pos != list.len(data)
+            } else {
+                pos >= list.len(data)
+            }
+        ) {
         return false
     }
     let (_, missing) = intern_pool(m, mut c, idx, i, pool)

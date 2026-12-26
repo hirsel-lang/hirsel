@@ -207,6 +207,10 @@ type HeaderPass {
     settled: bool,
     // The item counts of the round before, which the latest copies follow.
     counts: Option[(u64, u64, u64, u64)],
+    // Bound headers did not check any body. Only constant initializers and
+    // the changed bodies in resume_copies can have written the node tables.
+    bound: bool,
+    reuse_nodes: bool,
     spare: NodeTables,
     // `Ctx.function_names` over the functions parsed before the first round.
     function_names: List[u64],
@@ -247,56 +251,87 @@ type KeptConstants {
     wide: List[(u8, u32, u64)]
 }
 
-fn keep_words(mut out: List[(u8, u32, u32)], table: u8, xs: List[u32]) {
-    for i in 0u64 .. list.len(xs) {
-        if xs[i] != NONE {
-            ir.push(mut out, (table, ir.narrow(i), xs[i]))
+// A restored signature table has no pending declaration to visit. Walk
+// just the constant initializers in that case, in column order so type
+// transplantation assigns exactly the same numbers as the full scan.
+fn initializer_nodes(m: source.syntax.Module) -> BodyNodes {
+    let mut nodes = bare_nodes(0)
+    for def in m.constants {
+        if def.value.index != source.syntax.NO_BODY {
+            walk_expr_nodes(m, mut nodes, def.value)
         }
     }
+    list.sort_ordered(mut nodes.exprs)
+    list.sort_ordered(mut nodes.pats)
+    list.sort_ordered(mut nodes.stmts)
+    list.sort_ordered(mut nodes.pat_fields)
+    list.sort_ordered(mut nodes.args)
+    take nodes
 }
 
-fn keep_bytes(mut out: List[(u8, u32, u32)], table: u8, xs: List[u8]) {
-    for i in 0u64 .. list.len(xs) {
-        if xs[i] != 0 {
-            ir.push(mut out, (table, ir.narrow(i), int.widen(xs[i])))
-        }
+fn keep_constants(m: source.syntax.Module, c: Ctx, bound: bool) -> KeptConstants {
+    let nodes = if bound {
+        initializer_nodes(m)
+    } else {
+        bare_nodes(0)
     }
-}
-
-fn keep_wide(mut out: List[(u8, u32, u64)], table: u8, xs: List[u64]) {
-    for i in 0u64 .. list.len(xs) {
-        if xs[i] != 0 {
-            ir.push(mut out, (table, ir.narrow(i), xs[i]))
-        }
-    }
-}
-
-fn keep_constants(c: Ctx) -> KeptConstants {
     let mut words: List[(u8, u32, u32)] = ir.empty_list()
-    for i in 0u64 .. list.len(c.item.types) {
+    let mut wide: List[(u8, u32, u64)] = ir.empty_list()
+    let n = if bound {
+        list.len(nodes.exprs)
+    } else {
+        list.len(c.item.types)
+    }
+    for j in 0u64 .. n {
+        let i: u64 = if bound {
+            int.widen(nodes.exprs[j])
+        } else {
+            j
+        }
         if c.item.types[i] != types.NO_TYPE {
             ir.push(mut words, (0, ir.narrow(i), c.item.types[i]))
         }
         if c.item.constant[i] {
             ir.push(mut words, (1, ir.narrow(i), 1))
         }
+        if c.item.kind[i] != 0 {
+            ir.push(mut words, (3, ir.narrow(i), int.widen(c.item.kind[i])))
+        }
+        if c.item.bits[i] != 0 {
+            ir.push(mut wide, (0, ir.narrow(i), c.item.bits[i]))
+        }
     }
-    for i in 0u64 .. list.len(c.item.pat_ty) {
+    let np = if bound {
+        list.len(nodes.pats)
+    } else {
+        list.len(c.item.pat_ty)
+    }
+    for j in 0u64 .. np {
+        let i: u64 = if bound {
+            int.widen(nodes.pats[j])
+        } else {
+            j
+        }
         if c.item.pat_ty[i] != types.NO_TYPE {
             ir.push(mut words, (2, ir.narrow(i), c.item.pat_ty[i]))
         }
+        if c.item.pat_kind[i] != 0 {
+            ir.push(mut words, (4, ir.narrow(i), int.widen(c.item.pat_kind[i])))
+        }
+        if c.item.pat_target[i] != NONE {
+            ir.push(mut words, (7, ir.narrow(i), c.item.pat_target[i]))
+        }
+        if c.item.pat_bits[i] != 0 {
+            ir.push(mut wide, (1, ir.narrow(i), c.item.pat_bits[i]))
+        }
+        if c.item.pat_high[i] != 0 {
+            ir.push(mut wide, (2, ir.narrow(i), c.item.pat_high[i]))
+        }
     }
-    keep_bytes(mut words, 3, c.item.kind)
-    keep_bytes(mut words, 4, c.item.pat_kind)
-    keep_words(mut words, 5, c.item.target)
-    keep_words(mut words, 6, c.item.binds)
-    keep_words(mut words, 7, c.item.pat_target)
-    keep_words(mut words, 8, c.item.pat_field)
-    keep_words(mut words, 9, c.item.arg_field)
-    let mut wide: List[(u8, u32, u64)] = ir.empty_list()
-    keep_wide(mut wide, 0, c.item.bits)
-    keep_wide(mut wide, 1, c.item.pat_bits)
-    keep_wide(mut wide, 2, c.item.pat_high)
+    keep_words(mut words, 5, c.item.target, bound, nodes.exprs)
+    keep_words(mut words, 6, c.item.binds, bound, nodes.stmts)
+    keep_words(mut words, 8, c.item.pat_field, bound, nodes.pat_fields)
+    keep_words(mut words, 9, c.item.arg_field, bound, nodes.args)
     KeptConstants(
         ty: ir.dup(c.const_ty),
         bits: ir.dup(c.const_bits),
@@ -320,6 +355,30 @@ fn keep_constants(c: Ctx) -> KeptConstants {
         words: take words,
         wide: take wide,
     )
+}
+
+fn keep_words(
+    mut out: List[(u8, u32, u32)],
+    table: u8,
+    xs: List[u32],
+    bound: bool,
+    rows: List[u32],
+) {
+    let n = if bound {
+        list.len(rows)
+    } else {
+        list.len(xs)
+    }
+    for j in 0u64 .. n {
+        let i: u64 = if bound {
+            int.widen(rows[j])
+        } else {
+            j
+        }
+        if xs[i] != NONE {
+            ir.push(mut out, (table, ir.narrow(i), xs[i]))
+        }
+    }
 }
 
 fn restore_constants(k: KeptConstants, mut c: Ctx) {
@@ -455,6 +514,8 @@ fn no_headers() -> HeaderPass {
         entry: None,
         settled: false,
         counts: None,
+        bound: false,
+        reuse_nodes: false,
         spare: no_node_tables(),
         function_names: ir.empty_list(),
         program: None,

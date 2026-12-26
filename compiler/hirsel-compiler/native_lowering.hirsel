@@ -2811,6 +2811,7 @@ fn delta_columns(
     c: check.Checked,
     mut batch: Batch,
     hooks: bool,
+    take edited: Option[List[u64]],
 ) -> Option[ColumnPlan] {
     if !s.inputs.release_replay
         || s.inputs.carry
@@ -2855,7 +2856,10 @@ fn delta_columns(
         && list.len(facts.backing) != (list.len(facts.names) + LOWERING_ROWS - 1) / LOWERING_ROWS {
         return None
     }
-    let changed = check.plan_edits(m, c, lower.planned_calls(s.inputs.probes))?
+    let changed = match take edited {
+        Some(take rows) => take rows,
+        None => check.plan_edits(m, c, lower.planned_calls(s.inputs.probes))?,
+    }
     let (
         mut p,
         mut idx,
@@ -2944,7 +2948,22 @@ fn delta_columns(
             }
         }
     }
-    for item in plan.order {
+    let mut seen: List[bool] = []
+    if !list.is_empty(plan.image) {
+        if list.len(plan.image) != list.len(plan.order) {
+            return None
+        }
+        ir.fill(mut seen, list.len(plan.image), false)
+    }
+    for k in 0u64 .. list.len(plan.order) {
+        if !list.is_empty(seen) {
+            let slot: u64 = int.widen(plan.image[k])
+            if slot >= list.len(seen) || seen[slot] {
+                return None
+            }
+            seen[slot] = true
+        }
+        let item = view plan.order[k]
         let i: u64 = int.widen(item.id)
         if i < list.len(c.signatures) {
             continue
@@ -2983,7 +3002,8 @@ fn delta_columns(
     lap(mut at, mut spans.lower)
     let mut clean: List[Option[member.Member]] = list.with_capacity(list.len(plan.order))
     let mut replaced = 0u64
-    for row in plan.order {
+    for k in 0u64 .. list.len(plan.order) {
+        let row = view plan.order[walk_slot(plan, k)]
         if map.contains(dirty, row.id) {
             replaced += 1
             continue
@@ -3071,6 +3091,7 @@ fn try_delta(
     c: check.Checked,
     mut batch: Batch,
     hooks: bool,
+    take edited: Option[List[u64]],
 ) {
     if option.is_none(view s.inputs.facts.plan) || option.is_some(view s.columns) {
         return
@@ -3078,11 +3099,85 @@ fn try_delta(
     let served = replace(mut batch.next.served, [])
     let checked = replace(mut batch.next.checked, [])
     let reused = batch.next.reused
-    let ready = delta_columns(mut s, m, c, mut batch, hooks)
+    let ready = delta_columns(mut s, m, c, mut batch, hooks, take edited)
     s.columns = take ready
     batch.next.served = take served
     batch.next.checked = take checked
     batch.next.reused = reused
+}
+
+fn walk_slot(plan: LoweringPlanSummary, slot: u64) -> u64 {
+    if list.is_empty(plan.image) {
+        slot
+    } else {
+        int.widen(plan.image[slot])
+    }
+}
+
+// The placement walk follows the ordered targets in the final machine
+// code. A changed lowering can have the same edges but emit different
+// calls, so compare those targets before retaining the permutation.
+fn same_targets(batch: Batch, old: PlannedMember, item: member.Member) -> bool {
+    let Some(take previous) = planned_code(batch, old) else {
+        return false
+    }
+    if list.len(previous.refs) != list.len(item.refs) {
+        return false
+    }
+    for i in 0u64 .. list.len(item.refs) {
+        if previous.refs[i].target != item.refs[i].target {
+            return false
+        }
+    }
+    true
+}
+
+fn restore_walk(
+    mut batch: Batch,
+    mut members: List[member.Member],
+    first: u64,
+    mut image: List[u32],
+) {
+    for k in 0u64 .. list.len(image) {
+        while int.widen::[u32, u64](image[k]) != k {
+            let to: u64 = int.widen(image[k])
+            list.swap(mut members, first + k, first + to)
+            list.swap(mut batch.next.rows, first - 1 + k, first - 1 + to)
+            list.swap(mut image, k, to)
+        }
+        if let member.Function(id) = members[first + k].header.origin {
+            ir.map_insert(mut batch.next.index, id, first - 1 + k)
+        }
+    }
+    image = []
+}
+
+fn place_plan(mut batch: Batch, mut members: List[member.Member], first: u64, mut trace: Walk) {
+    if let Some(plan) = view batch.next.facts.plan && plan.delta && !list.is_empty(plan.image) {
+        if let Some(mut sources) = trace.stops {
+            reuse_stops(mut sources, mut batch.next, mut members)
+        }
+        return
+    }
+    place_by_calls(mut batch, mut members, first, mut trace)
+    let n = list.len(members) - first
+    if n <= WALK_HEAD || batch.target != member.X86_64Linux {
+        return
+    }
+    if let Some(mut plan) = batch.next.facts.plan && list.len(plan.order) == n {
+        let mut image: List[u32] = []
+        ir.fill(mut image, n, 0xFFFFFFFFu32)
+        for i in 0u64 .. n {
+            let Some(slot) = map.get(batch.next.index, plan.order[i].id) else {
+                return
+            }
+            if slot < first - 1 || slot - (first - 1) >= n {
+                return
+            }
+            image[slot - (first - 1)] = ir.narrow(i)
+        }
+        plan.image = take image
+    }
 }
 
 fn compile_delta(
@@ -3116,16 +3211,17 @@ fn compile_delta(
     list.append(mut batch.next.checked, take checked)
     let mut changes: List[(u64, FnDiscovery)] = []
     let mut kept = 0u64
+    let first = list.len(members)
+    let mut placed = !list.is_empty(plan.image)
     mark_lowered(mut batch.marks)
-    for k in 0u64 .. list.len(plan.order) {
+    for slot in 0u64 .. list.len(plan.order) {
+        let k = walk_slot(plan, slot)
         let id = plan.order[k].id
         if let Some(take changed) = map.remove(mut dirty, id) {
             let DeltaBody(body: take body, callees: take callees, proof: take proof) = take changed
             push_bare(mut batch, m, n, p, id)
             batch.next.lowered += 1
             let hit = stored_member(mut batch, id, proof.fingerprint, callees)
-            plan.order[k].fingerprint = proof.fingerprint
-            plan.order[k].callees = take callees
             let item = if let Some(take found) = take hit {
                 let slot = list.len(batch.next.rows) - 1
                 batch.next.rows[slot].reused = true
@@ -3148,6 +3244,9 @@ fn compile_delta(
                 lap(mut at, mut batch.spans.compile)
                 take made
             }
+            placed = placed && same_targets(batch, plan.order[k], item)
+            plan.order[k].fingerprint = proof.fingerprint
+            plan.order[k].callees = take callees
             plan.order[k].frame = item.exec.frame
             plan.order[k].leaf = item.exec.leaf
             plan.order[k].guarded = item.exec.guarded
@@ -3166,6 +3265,9 @@ fn compile_delta(
             id,
             (plan.order[k].fingerprint, ir.dup(plan.order[k].callees)),
         )
+    }
+    if !placed && !list.is_empty(plan.image) {
+        restore_walk(mut batch, mut members, first, mut plan.image)
     }
     batch.next.facts = replace(mut s.inputs.facts, no_saved_facts())
     batch.next.probes = replace(mut s.inputs.probes, lower.probes())
