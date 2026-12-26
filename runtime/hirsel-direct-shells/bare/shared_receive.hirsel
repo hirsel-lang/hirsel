@@ -49,7 +49,15 @@ type ReceiveSet {
     writers: ReadyQueue,
     served: u64,
     outstanding: u64,
-    unselectable: u64
+    unselectable: u64,
+    reader_buckets: u64,
+    reader_bits: u64,
+    reader_count: u64
+}
+
+type IndexedReader {
+    member: Member,
+    chain: u64
 }
 
 type ServedMember {
@@ -148,6 +156,74 @@ fn member_link(p: u64, kind: u64, key: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn reader_bucket(buckets: u64, bits: u64, key: u64) -> u64 noalloc {
+    buckets + 8 * ((key * 0x9e3779b97f4a7c15) >> (64 - bits))
+}
+
+@private_kernel
+fn reader_link(p: u64, key: u64) -> u64 noalloc {
+    let s = rt.borrow(ReceiveSet, p)
+    let mut link = reader_bucket(s.reader_buckets, s.reader_bits, key)
+    while rt.load64(link) != 0 && rt.borrow(Member, rt.load64(link)).key != key {
+        link = rt.load64(link) + rt.offset_of(IndexedReader, chain)
+    }
+    link
+}
+
+@private_kernel
+fn chain_reader(buckets: u64, bits: u64, at: u64) noalloc {
+    let slot = reader_bucket(buckets, bits, rt.borrow(Member, at).key)
+    rt.store64(at + rt.offset_of(IndexedReader, chain), rt.load64(slot))
+    rt.store64(slot, at)
+}
+
+@private_kernel
+fn index_reader(ctx: u64, p: u64, at: u64) noalloc {
+    let s = rt.borrow_mut(ReceiveSet, p)
+    let capacity = if s.reader_buckets == 0 {
+        0
+    } else {
+        1 << s.reader_bits
+    }
+    if s.reader_count == capacity {
+        let bits = if capacity == 0 {
+            3
+        } else {
+            s.reader_bits + 1
+        }
+        let buckets = shared_storage(ctx, 8 << bits)
+        let mut i = 0
+        while i < capacity {
+            let mut item = rt.load64(s.reader_buckets + 8 * i)
+            while item != 0 {
+                let next = rt.borrow(IndexedReader, item).chain
+                chain_reader(buckets, bits, item)
+                item = next
+            }
+            i = i + 1
+        }
+        c_void.hirsel_core_free(s.reader_buckets, 0)
+        s.reader_buckets = buckets
+        s.reader_bits = bits
+    }
+    chain_reader(s.reader_buckets, s.reader_bits, at)
+    s.reader_count = s.reader_count + 1
+}
+
+@private_kernel
+fn unindex_reader(p: u64, at: u64) noalloc {
+    let s = rt.borrow_mut(ReceiveSet, p)
+    let slot = reader_link(p, rt.borrow(Member, at).key)
+    rt.store64(slot, rt.borrow(IndexedReader, at).chain)
+    s.reader_count = s.reader_count - 1
+    if s.reader_count == 0 {
+        c_void.hirsel_core_free(s.reader_buckets, 0)
+        s.reader_buckets = 0
+        s.reader_bits = 0
+    }
+}
+
+@private_kernel
 fn unsupported_member() -> Outcome noalloc {
     result(0, 0x4000000200000008, 0)
 }
@@ -226,6 +302,8 @@ fn shared_add(ctx: u64, p: u64, mode: u64, args: u64, site: u64) -> Outcome noal
         ctx,
         if half >> 63 != 0 {
             bytes[ServedMember]
+        } else if mode == 2 {
+            bytes[IndexedReader]
         } else {
             bytes[Member]
         },
@@ -273,8 +351,12 @@ fn shared_add(ctx: u64, p: u64, mode: u64, args: u64, site: u64) -> Outcome noal
             m.flags = shared_stamp_flags(m.fd)
         }
         let s = rt.borrow_mut(ReceiveSet, p)
-        if kind == 1 && (m.bounded == 0 || m.port != 0) {
-            s.unselectable = s.unselectable + 1
+        if kind == 1 {
+            if m.bounded == 0 || m.port != 0 {
+                s.unselectable = s.unselectable + 1
+            } else {
+                index_reader(ctx, p, at)
+            }
         }
         let rc = shared_arm(ctx, at)
         if rc != 0 {
@@ -289,9 +371,13 @@ fn shared_release_member(ctx: u64, p: u64, link: u64, keep: bool) noalloc {
     let at = rt.load64(link)
     let m = rt.borrow(Member, at)
     shared_untrack(at)
-    if m.kind == 1 && (m.bounded == 0 || m.port != 0) {
-        let s = rt.borrow_mut(ReceiveSet, p)
-        s.unselectable = s.unselectable - 1
+    if m.kind == 1 {
+        if m.bounded == 0 || m.port != 0 {
+            let s = rt.borrow_mut(ReceiveSet, p)
+            s.unselectable = s.unselectable - 1
+        } else {
+            unindex_reader(p, at)
+        }
     }
     if m.kind != 3 && m.port == 0 {
         c_void.hirsel_core_io_unwatch(ctx, at + rt.offset_of(Member, watch))
