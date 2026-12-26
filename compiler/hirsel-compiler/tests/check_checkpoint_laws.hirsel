@@ -3269,3 +3269,188 @@ fn parallel_name_table_and_fresh_proof_rows_match_cold_and_replay_cleanly() {
     assert(checkpoint_image(mut saved, edited) == 1)
     assert(checkpoint_image(mut saved, edited) == 0)
 }
+
+fn cache_test_member(id: u32, pool_id: u32, take stops: List[(u64, u32)]) -> member.Member {
+    member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: member.X86_64Linux,
+            backend: member.DIRECT,
+            origin: member.Function(id),
+            revision: 0,
+            sections: 1,
+            limit: 4096,
+        ),
+        bytes: [0x90u8, 0x90, 0x90, 0xC3],
+        sections: [member.Section(role: member.Code, align: 16, start: 0, len: 4, zero: 0)],
+        defs: [
+            member.Def(
+                symbol: member.Function(id),
+                revision: 0,
+                visibility: member.Exported,
+                section: 0,
+                offset: 0,
+                extent: 4,
+                role: member.Code,
+            ),
+            member.Def(
+                symbol: member.Pool(pool_id),
+                revision: 0,
+                visibility: member.Local,
+                section: 0,
+                offset: 0,
+                extent: 0,
+                role: member.Data,
+            ),
+        ],
+        refs: [
+            member.Reference(
+                kind: member.CallRel32,
+                section: 0,
+                insn: 0,
+                field: 1,
+                width: 4,
+                addend: -4,
+                pc: member.FieldStart,
+                target: member.Function(42),
+            ),
+        ],
+        exec: member.Exec(
+            entry: 0,
+            frame: 32,
+            status: 8,
+            leaf: false,
+            guarded: true,
+            counted: false,
+            insns: [0, 1, 2, 3],
+            calls: [0],
+            returns: [3],
+            fails: [member.FailSite(insn: 1, site: 9)],
+            source: member.CodeSource(
+                base: 0,
+                inlined: [],
+                rows: [member.CodeRow(insn: 0, at: 5), member.CodeRow(insn: 3, at: 12)],
+                stops: stops,
+            ),
+            literals: [],
+        ),
+    )
+}
+
+@test
+fn native_cache_member_codec_roundtrips_and_rejects_malformed() {
+    let big_stops: List[
+        (u64, u32),
+    ] = [(0u64, 0u32), (1u64 << 35, 1u32), ((1u64 << 48) + 12345u64, 2u32), (int.U64_MAX, 3u32)]
+    let callees: List[u32] = [42u32]
+    // 1. Roundtrip `has_pool && !has_data` and 64-bit stop varints (>= 2^35) across both codecs.
+    for pool_id in [7u32, 99u32] {
+        let orig = cache_test_member(7, pool_id, clone(big_stops))
+        let mut raw: Bytes = []
+        native.encode_member(mut raw, orig)
+        let mut pos = 0u64
+        let mut ok = true
+        let decoded = native.decode_member(raw, mut pos, 7, member.X86_64Linux, mut ok)
+        assert(ok && pos == list.len(raw))
+        assert(decoded == orig)
+
+        let mut canon: Bytes = []
+        assert(native.encode_canonical_member(mut canon, orig, 7, callees))
+        let mut cok = true
+        let cdec = native.decode_canonical_member(
+            canon,
+            0,
+            list.len(canon),
+            7,
+            callees,
+            [],
+            [],
+            member.X86_64Linux,
+            mut cok,
+        )
+        assert(cok)
+        assert(cdec == orig)
+    }
+
+    // 2. Malformed huge `rlen` (0xFFFFFFFF) must fail in O(1) with empty refs in both codecs.
+    let small = cache_test_member(7, 7, [])
+    let mut bad_rlen: Bytes = []
+    native.encode_member(mut bad_rlen, small)
+    // Layout: limit(8) + blen(4) + bytes(4) + flags(1) + code_len(4) + pid(4) = offset 25 for rlen.
+    let rlen_off = 8u64 + 4 + 4 + 1 + 4 + 4
+    for i in 0u64 .. 4 {
+        bad_rlen[rlen_off + i] = 0xFFu8
+    }
+    let mut pos_r = 0u64
+    let mut ok_r = true
+    let dec_r = native.decode_member(bad_rlen, mut pos_r, 7, member.X86_64Linux, mut ok_r)
+    assert(!ok_r && list.is_empty(dec_r.refs))
+
+    let mut bad_canon_r: Bytes = []
+    assert(native.encode_canonical_member(mut bad_canon_r, small, 7, callees))
+    // Own-pool canonical member omits pid(4), so rlen is at offset 21.
+    let canon_rlen_off = 8u64 + 4 + 4 + 1 + 4
+    for i in 0u64 .. 4 {
+        bad_canon_r[canon_rlen_off + i] = 0xFFu8
+    }
+    let mut cok_r = true
+    let cdec_r = native.decode_canonical_member(
+        bad_canon_r,
+        0,
+        list.len(bad_canon_r),
+        7,
+        callees,
+        [],
+        [],
+        member.X86_64Linux,
+        mut cok_r,
+    )
+    assert(!cok_r && list.is_empty(cdec_r.refs))
+
+    // 3. Malformed huge `flen` (0xFFFFFFFF) must fail in O(1) with empty fails in both codecs.
+    let mut bad_flen: Bytes = []
+    native.encode_member(mut bad_flen, small)
+    // After rlen(4) + 1 ref(29) + frame(8) + status(8) + insns(4+4) + calls(4+4) + returns(4+4) = +73
+    let flen_off = rlen_off + 4 + 29 + 8 + 8 + 8 + 8 + 8
+    for i in 0u64 .. 4 {
+        bad_flen[flen_off + i] = 0xFFu8
+    }
+    let mut pos_f = 0u64
+    let mut ok_f = true
+    let dec_f = native.decode_member(bad_flen, mut pos_f, 7, member.X86_64Linux, mut ok_f)
+    assert(!ok_f && list.is_empty(dec_f.exec.fails))
+
+    let mut bad_canon_f: Bytes = []
+    assert(native.encode_canonical_member(mut bad_canon_f, small, 7, callees))
+    let canon_flen_off = canon_rlen_off + 4 + 29 + 8 + 8 + 8 + 8 + 8
+    for i in 0u64 .. 4 {
+        bad_canon_f[canon_flen_off + i] = 0xFFu8
+    }
+    let mut cok_f = true
+    let cdec_f = native.decode_canonical_member(
+        bad_canon_f,
+        0,
+        list.len(bad_canon_f),
+        7,
+        callees,
+        [],
+        [],
+        member.X86_64Linux,
+        mut cok_f,
+    )
+    assert(!cok_f && list.is_empty(cdec_f.exec.fails))
+
+    // 4. Overflowing 10-byte varint (> U64_MAX) in `stops` must be rejected.
+    let one_stop = cache_test_member(7, 7, [(int.U64_MAX, 1u32)])
+    let mut bad_var: Bytes = []
+    native.encode_member(mut bad_var, one_stop)
+    // `stops` starts after flen(4) + 1 fail(8) + base(8) + embedded(4) + count(4).
+    // U64_MAX encodes as 9 bytes of 0xFF followed by 0x01; bump the 10th byte to 0x02.
+    let tenth = flen_off + 4 + 8 + 8 + 4 + 4 + 9
+    assert(bad_var[tenth] == 1u8)
+    bad_var[tenth] = 2u8
+    let mut pos_v = 0u64
+    let mut ok_v = true
+    let _ = native.decode_member(bad_var, mut pos_v, 7, member.X86_64Linux, mut ok_v)
+    assert(!ok_v)
+}

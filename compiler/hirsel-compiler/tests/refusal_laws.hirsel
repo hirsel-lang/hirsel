@@ -1046,3 +1046,115 @@ fn mutable_formals_cannot_widen_slot_fields() {
     field_expect(code, "")
     field_expect(swap(code, "r.b, r.a", "r.d, r.a"), "OWN-20")
 }
+
+@test
+fn try_map_enforces_view_unique_and_branch_rollback_ownership() {
+    // 1. Moving an owning Ok payload out of a view-yielding `?=>` is refused (OWN-8),
+    // while reading/borrowing from the view succeeds (both `lends_call` and `Option[View[T]]`).
+    let view_head =
+        #|fn peek(x: Bytes) -> Result[View[Bytes], u64] in x { Ok(view x) }
+        #|resource type Ticket { id: u64 } drop(t) { let _ = t.id }
+        #|
+    let view_bad = "\(view_head)fn f(x: Bytes) -> Result[Bytes, u64] {\n    let b: Bytes = peek(x) ?=> |e| { e + 1 }\n    Ok(b)\n}\n"
+    let view_ok = "\(view_head)fn f(x: Bytes) -> Result[u64, u64] {\n    let n = list.len(peek(x) ?=> |e| { e + 1 })\n    Ok(n)\n}\n"
+    let opt_view_bad = "\(view_head)fn f(o: Option[View[Ticket]]) -> Result[Ticket, u64] {\n    let t: Ticket = o ?=> |_| 1\n    Ok(take t)\n}\n"
+    let opt_view_ok = "\(view_head)fn f(o: Option[View[Ticket]]) -> Result[u64, u64] {\n    let n = (o ?=> |_| 1).id\n    Ok(n)\n}\n"
+    field_expect(view_bad, "OWN-8")
+    field_expect(view_ok, "")
+    field_expect(opt_view_bad, "OWN-8")
+    field_expect(opt_view_ok, "")
+
+    // 2. Raising a lent resource (`Unique`) error through `?=>` (`lies_lent && !drops_error && gives_unique`)
+    // is refused unless the mapper drops the error (`|_| ...`).
+    let res_head =
+        #|resource type Ticket { id: u64 } drop(t) { let _ = t.id }
+        #|type Holder { res: Result[u64, Ticket] }
+        #|type Wrapped = Kept(Ticket) | Plain(u64)
+        #|fn peek_res(h: Holder) -> View[Result[u64, Ticket]] in h { view h.res }
+        #|
+    let lent_view_refused = [
+        "\(res_head)fn f(h: Holder) -> Result[u64, Ticket] { Ok(peek_res(h) ?=> |e| take e) }\n", "\(res_head)fn f(h: Holder) -> Result[u64, Wrapped] { Ok(peek_res(h) ?=> Kept) }\n", "\(res_head)fn wrap(take t: Ticket) -> Wrapped { Kept(take t) }\nfn f(h: Holder) -> Result[u64, Wrapped] { Ok(peek_res(h) ?=> wrap) }\n", "\(res_head)fn f(h: Holder, m: scoped fn(take Ticket) -> Wrapped) -> Result[u64, Wrapped] { Ok(peek_res(h) ?=> m) }\n",
+    ]
+    for src in lent_view_refused {
+        field_expect(src, "OWN-8")
+    }
+    let lent_field_refused = "\(res_head)fn f(h: Holder) -> Result[u64, Ticket] { Ok(h.res ?=> |e| take e) }\n"
+    field_expect(lent_field_refused, "OWN-14")
+
+    // Positive twins: dropping the lent error (`|_| ...`) succeeds (proving `lies && drops_error`
+    // is permitted), and owning `take r` succeeds with any mapper.
+    for src in [
+        "\(res_head)fn f(h: Holder) -> Result[u64, Wrapped] { Ok(peek_res(h) ?=> |_| Plain(1)) }\n", "\(res_head)fn f(take r: Result[u64, Ticket]) -> Result[u64, Ticket] { Ok((take r) ?=> |e| take e) }\n", "\(res_head)fn f(take r: Result[u64, Ticket]) -> Result[u64, Wrapped] { Ok((take r) ?=> Kept) }\n",
+    ] {
+        field_expect(src, "")
+    }
+
+    // 3. Branch rollback & mapper ownership (`begin_branch`..`rollback_branch`, `CALL_VALUE`):
+    // moving a local only inside the error mapper keeps it alive on the happy path, while
+    // use-after-move inside the mapper, mutating a live view inside the mapper, or double-moving
+    // the mapper parameter is refused.
+    let branch_ok =
+        #|fn f(r: Result[u64, u64], take s: Bytes) -> Result[Bytes, Bytes] {
+        #|    let _ = r ?=> |_| s
+        #|    Ok(s)
+        #|}
+        #|
+    field_expect(branch_ok, "")
+
+    let mapper_uaf =
+        #|fn f(r: Result[u64, u64], take s: Bytes) -> Result[Bytes, Bytes] {
+        #|    let moved = s
+        #|    let _ = r ?=> |_| s
+        #|    Ok(moved)
+        #|}
+        #|
+    assert(!result.is_ok(checked(mapper_uaf)))
+
+    let mapper_param_double_move =
+        #|fn f(take r: Result[u64, Bytes]) -> Result[u64, (Bytes, Bytes)] {
+        #|    let v = r ?=> |e| {
+        #|        let a = e
+        #|        (a, e)
+        #|    }
+        #|    Ok(v)
+        #|}
+        #|
+    assert(!result.is_ok(checked(mapper_param_double_move)))
+
+    let mapper_mutates_dead_view_ok =
+        #|fn f(r: Result[u64, u64], mut s: Bytes) -> Result[u64, u64] {
+        #|    let v = view s
+        #|    let _ = r ?=> |e| {
+        #|        list.clear(mut s)
+        #|        e
+        #|    }
+        #|    Ok(list.len(v))
+        #|}
+        #|
+    field_expect(mapper_mutates_dead_view_ok, "")
+
+    let mapper_mutates_live_view =
+        #|fn f(r: Result[u64, u64], mut s: Bytes) -> Result[u64, u64] {
+        #|    let v = view s
+        #|    let _ = r ?=> |_| {
+        #|        list.clear(mut s)
+        #|        list.len(v)
+        #|    }
+        #|    Ok(list.len(v))
+        #|}
+        #|
+    field_expect(mapper_mutates_live_view, "OWN-10")
+
+    let call_value_mutates_live_view =
+        #|fn f(r: Result[u64, u64], mut s: Bytes) -> Result[u64, u64] {
+        #|    let v = view s
+        #|    let m = scoped fn(take e: u64) -> u64 {
+        #|        list.clear(mut s)
+        #|        e + list.len(v)
+        #|    }
+        #|    let _ = r ?=> m
+        #|    Ok(list.len(v))
+        #|}
+        #|
+    field_expect(call_value_mutates_live_view, "OWN-10")
+}

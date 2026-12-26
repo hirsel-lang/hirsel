@@ -2384,3 +2384,188 @@ fn x86_sibling_frame_unwinds_at_the_jump_to_the_callee() -> Result[(), ()] {
     }
     Error(())
 }
+
+fn sd_arm_bytes(words: List[u32]) -> Bytes {
+    let mut out: Bytes = []
+    for w in words {
+        list.push(mut out, int.truncate(w & 0xFF))
+        list.push(mut out, int.truncate((w >> 8) & 0xFF))
+        list.push(mut out, int.truncate((w >> 16) & 0xFF))
+        list.push(mut out, int.truncate((w >> 24) & 0xFF))
+    }
+    take out
+}
+
+fn sd_test_exec(entry: u64, frame: u64, take insns: List[u64]) -> member.Exec {
+    member.Exec(
+        entry: entry,
+        frame: frame,
+        status: 0,
+        leaf: false,
+        guarded: false,
+        counted: false,
+        insns: insns,
+        calls: [],
+        returns: [],
+        fails: [],
+        source: member.code_source([]),
+        literals: [],
+    )
+}
+
+@test
+fn arm_and_x86_frame_programs_track_epilogue_restores_and_reject_malformed() {
+    // 1. ARM64 pre-`add sp` epilogue restores: `ldp x19, x20` and `ldp x29, x30`
+    // must immediately mark those registers restored (and switch CFA off x29) BEFORE `add sp`.
+    let arm_epilogue = sd_arm_bytes([
+        0xD100C3FFu32, // 0: sub sp, sp, #48
+        0xA90153F3u32, // 4: stp x19, x20, [sp, #16]
+        0xA9027BFDu32, // 8: stp x29, x30, [sp, #32]
+        0x910083FDu32, // 12: add x29, sp, #32
+        0xA94153F3u32, // 16: ldp x19, x20, [sp, #16]
+        0xA9427BFDu32, // 20: ldp x29, x30, [sp, #32]
+        0x9100C3FFu32, // 24: add sp, sp, #48
+        0xD65F03C0u32, // 28: ret
+    ])
+    let Some(arm_prog) = standalone.arm_frame_program(arm_epilogue, sd_test_exec(0, 32, [])) else {
+        fail("arm epilogue program refused")
+    }
+    let arm_init = SdRule(reg: 31, off: 0, words: clone(sd_no_rule().words))
+    // After prologue (pc=16): CFA = x29 + 16; x19=-32, x20=-24, x29=-16, x30=-8.
+    let at_body = sd_cfa_run(arm_prog, 0, list.len(arm_prog), 4, -8, arm_init, 16)
+    assert(at_body.reg == 29 && at_body.off == 16)
+    assert(
+        at_body.words[19] == -32
+            && at_body.words[20] == -24
+            && at_body.words[29] == -16
+            && at_body.words[30] == -8,
+    )
+    // Immediately after `ldp x19, x20` (pc=20, BEFORE `add sp`): x19 and x20 restored, x29/x30 kept.
+    let after_x19 = sd_cfa_run(arm_prog, 0, list.len(arm_prog), 4, -8, arm_init, 20)
+    assert(after_x19.reg == 29 && after_x19.off == 16)
+    assert(
+        after_x19.words[19] == 0
+            && after_x19.words[20] == 0
+            && after_x19.words[29] == -16
+            && after_x19.words[30] == -8,
+    )
+    // Immediately after `ldp x29, x30` (pc=24, BEFORE `add sp`): x29/x30 restored, CFA = sp + 48.
+    let after_fp = sd_cfa_run(arm_prog, 0, list.len(arm_prog), 4, -8, arm_init, 24)
+    assert(after_fp.reg == 31 && after_fp.off == 48)
+    assert(after_fp.words[29] == 0 && after_fp.words[30] == 0)
+    // After `add sp, sp, #48` (pc=28): CFA = sp + 0.
+    let at_ret = sd_cfa_run(arm_prog, 0, list.len(arm_prog), 4, -8, arm_init, 28)
+    assert(at_ret.reg == 31 && at_ret.off == 0)
+
+    // 2. Single-register `ldr x30, [sp, #8]` restore before `add sp`.
+    let arm_single = sd_arm_bytes([
+        0xD10043FFu32, // 0: sub sp, sp, #16
+        0xF90007FEu32, // 4: str x30, [sp, #8]
+        0xF94007FEu32, // 8: ldr x30, [sp, #8]
+        0x910043FFu32, // 12: add sp, sp, #16
+        0xD65F03C0u32, // 16: ret
+    ])
+    let Some(single_prog) = standalone.arm_frame_program(arm_single, sd_test_exec(0, 0, [])) else {
+        fail("arm single restore program refused")
+    }
+    let saved_lr = sd_cfa_run(single_prog, 0, list.len(single_prog), 4, -8, arm_init, 8)
+    assert(saved_lr.reg == 31 && saved_lr.off == 16 && saved_lr.words[30] == -8)
+    let restored_lr = sd_cfa_run(single_prog, 0, list.len(single_prog), 4, -8, arm_init, 12)
+    assert(restored_lr.reg == 31 && restored_lr.off == 16 && restored_lr.words[30] == 0)
+
+    // 3. Conflicting branch sp depths (`ARM_LOST`): valid with fp and `mov sp, x29` recovery,
+    // rejected if x29 is restored while sp is lost or if fp was never set.
+    let arm_lost_ok = sd_arm_bytes([
+        0xA9BF7BFDu32, // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu32, // 4: mov x29, sp
+        0xB4000040u32, // 8: cbz x0, +8 (to insn 4)
+        0xD10043FFu32, // 12: sub sp, sp, #16
+        0x910003BFu32, // 16: mov sp, x29 (join: sp=ARM_LOST -> recovered to 16)
+        0xA8C17BFDu32, // 20: ldp x29, x30, [sp], #16
+        0xD65F03C0u32, // 24: ret
+    ])
+    let Some(lost_prog) = standalone.arm_frame_program(arm_lost_ok, sd_test_exec(0, 0, [])) else {
+        fail("arm lost-sp recovery with fp refused")
+    }
+    let at_join = sd_cfa_run(lost_prog, 0, list.len(lost_prog), 4, -8, arm_init, 16)
+    assert(at_join.reg == 29 && at_join.off == 16)
+    let at_lost_ret = sd_cfa_run(lost_prog, 0, list.len(lost_prog), 4, -8, arm_init, 24)
+    assert(at_lost_ret.reg == 31 && at_lost_ret.off == 0 && at_lost_ret.words[29] == 0)
+
+    // Restoring x29 directly via fixed-frame sp offset while sp == ARM_LOST leaves sp==ARM_LOST && fp==0 -> None.
+    // With fixed=16, from = 16 + 16 = 32, so [sp, #16] reads word 16 (w.words[29]).
+    let arm_lost_bad = sd_arm_bytes([
+        0xA9BF7BFDu32, // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu32, // 4: mov x29, sp
+        0xB4000040u32, // 8: cbz x0, +8 (to insn 4)
+        0xD10043FFu32, // 12: sub sp, sp, #16
+        0xA9417BFDu32, // 16: ldp x29, x30, [sp, #16] (fp becomes 0 while sp is ARM_LOST!)
+        0xD65F03C0u32, // 20: ret
+    ])
+    assert(standalone.arm_frame_program(arm_lost_bad, sd_test_exec(0, 16, [])) == None)
+
+    // Conflicting branch sp depths without fp -> None.
+    let arm_conflict_no_fp = sd_arm_bytes([
+        0xB4000040u32, // 0: cbz x0, +8 (to insn 2)
+        0xD10043FFu32, // 4: sub sp, sp, #16
+        0xD65F03C0u32, // 8: ret
+    ])
+    assert(standalone.arm_frame_program(arm_conflict_no_fp, sd_test_exec(0, 0, [])) == None)
+
+    // Malformed ARM64 inputs: bl without saved x30, non-4-byte length, non-zero entry.
+    let arm_bl_unsaved = sd_arm_bytes([0x94000001u32, 0xD65F03C0u32])
+    assert(standalone.arm_frame_program(arm_bl_unsaved, sd_test_exec(0, 0, [])) == None)
+    assert(standalone.arm_frame_program([0u8, 0, 0], sd_test_exec(0, 0, [])) == None)
+    assert(standalone.arm_frame_program(arm_single, sd_test_exec(4, 0, [])) == None)
+
+    // 4. x86-64 `x86_frame_program`: standard frame, sibling tail-jump remember/restore,
+    // and malformed epilogues / instruction tables.
+    let mut x86_words = clone(sd_no_rule().words)
+    x86_words[16] = -8
+    let x86_init = SdRule(reg: 7, off: 8, words: take x86_words)
+    let x86_std = b"\x55\x48\x89\xe5\x90\xc9\xc3"
+    let Some(
+        x86_std_prog,
+    ) = standalone.x86_frame_program(x86_std, sd_test_exec(0, 0, [0, 1, 4, 5, 6])) else {
+        fail("standard x86 frame program refused")
+    }
+    let x86_body = sd_cfa_run(x86_std_prog, 0, list.len(x86_std_prog), 1, -8, x86_init, 4)
+    assert(x86_body.reg == 6 && x86_body.off == 16 && x86_body.words[6] == -16)
+    let x86_ret = sd_cfa_run(x86_std_prog, 0, list.len(x86_std_prog), 1, -8, x86_init, 6)
+    assert(x86_ret.reg == 7 && x86_ret.off == 8 && x86_ret.words[6] == 0)
+
+    let x86_tail = b"\x55\x48\x89\xe5\xc9\xe9\x00\x00\x00\x00\x90\xc9\xc3"
+    let Some(
+        x86_tail_prog,
+    ) = standalone.x86_frame_program(x86_tail, sd_test_exec(0, 0, [0, 1, 4, 5, 10, 11, 12])) else {
+        fail("x86 sibling tail-jump frame program refused")
+    }
+    let at_jmp = sd_cfa_run(x86_tail_prog, 0, list.len(x86_tail_prog), 1, -8, x86_init, 5)
+    assert(at_jmp.reg == 7 && at_jmp.off == 8 && at_jmp.words[6] == 0)
+    let after_jmp = sd_cfa_run(x86_tail_prog, 0, list.len(x86_tail_prog), 1, -8, x86_init, 10)
+    assert(after_jmp.reg == 6 && after_jmp.off == 16 && after_jmp.words[6] == -16)
+    let at_end = sd_cfa_run(x86_tail_prog, 0, list.len(x86_tail_prog), 1, -8, x86_init, 12)
+    assert(at_end.reg == 7 && at_end.off == 8 && at_end.words[6] == 0)
+
+    // Malformed x86-64 cases: `leave` at EOF, bare `ret`, `leave` + `nop`, truncated `jmp`, non-monotonic insns.
+    assert(
+        standalone.x86_frame_program(b"\x55\x48\x89\xe5\xc9", sd_test_exec(0, 0, [0, 1, 4]))
+            == None,
+    )
+    assert(
+        standalone.x86_frame_program(b"\x55\x48\x89\xe5\xc3", sd_test_exec(0, 0, [0, 1, 4]))
+            == None,
+    )
+    assert(
+        standalone.x86_frame_program(b"\x55\x48\x89\xe5\xc9\x90", sd_test_exec(0, 0, [0, 1, 4, 5]))
+            == None,
+    )
+    assert(
+        standalone.x86_frame_program(
+            b"\x55\x48\x89\xe5\xc9\xe9\x00\x00",
+            sd_test_exec(0, 0, [0, 1, 4, 5]),
+        )
+            == None,
+    )
+    assert(standalone.x86_frame_program(x86_std, sd_test_exec(0, 0, [0, 1, 5, 4, 6])) == None)
+}

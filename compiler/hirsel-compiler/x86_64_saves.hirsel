@@ -20,16 +20,72 @@ fn saved_slot(ops: List[machine.Op], r: u8) -> Option[u64] {
     None
 }
 
-// Whether op `j` reads and writes `r`. A runtime routine and a function of the image change
-// no kept register.
+// Whether op `j` reads and writes `r`. A runtime routine and a function of the image keep
+// rbx/r12/r13 untouched, but read/update the live step budget (r14) and context (r15).
 fn kept_effect(p: machine.Plan, ops: List[machine.Op], j: u64, r: u8) -> (bool, bool) {
     match ops[j] {
-        machine.Call(member.Function(_) | member.Runtime(_), _) => (false, false),
-        machine.Call(..) => (false, true),
+        machine.Call(member.Function(_) | member.Runtime(_), _) => {
+            if r == machine.R14 || r == machine.R15 {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
+        machine.Call(..) => (r == machine.R14 || r == machine.R15, true),
+        machine.Charge => (r == machine.R14, r == machine.R14),
         _ => {
             let (reads, writes) = reg_effect(p, ops, j)
             (reads & reg_bit(r) != 0, writes & reg_bit(r) != 0)
         }
+    }
+}
+
+fn pack_touches_slot(loc: machine.Loc, slot: u64) -> bool {
+    match loc {
+        machine.Slot(at) => at == slot || at == slot + 8,
+        _ => false,
+    }
+}
+
+fn sum_may_touch_slot(sum: machine.Sum, slot: u64) -> bool {
+    if sum.base != machine.RBP {
+        return false
+    }
+    if sum.index != machine.NO_REG {
+        return true
+    }
+    let want: i64 = 0i64 - 8i64 - int.narrow::[u64, i64](slot)
+    int.widen(sum.offset) == want
+}
+
+fn touches_slot(p: machine.Plan, o: machine.Op, slot: u64) -> bool {
+    match o {
+        machine.Move(dst: d, src: s) => d == machine.Slot(slot) || s == machine.Slot(slot),
+        machine.MovePack(
+            dst: d,
+            src: s,
+        ) => pack_touches_slot(d, slot) || pack_touches_slot(s, slot),
+        machine.Lea(slot: at, ..)
+            | machine.ArithSlot(slot: at, ..)
+            | machine.CmpSlot(slot: at, ..)
+            | machine.CmpSlotImm(slot: at, ..) => at == slot,
+        machine.TaskGuard(site: loc, ..) => loc == machine.Slot(slot),
+        machine.Address(at: sum, ..)
+            | machine.LoadAt(at: sum, ..)
+            | machine.StoreAt(at: sum, ..)
+            | machine.FloatAt(at: sum, ..) => sum_may_touch_slot(sum, slot),
+        machine.Status(..) | machine.KeepStatus => slot == p.status,
+        _ => false,
+    }
+}
+
+fn writes_slot(p: machine.Plan, o: machine.Op, slot: u64) -> bool {
+    match o {
+        machine.Move(dst: d, ..) => d == machine.Slot(slot),
+        machine.MovePack(dst: d, ..) => pack_touches_slot(d, slot),
+        machine.StoreAt(at: sum, ..) => sum_may_touch_slot(sum, slot),
+        machine.Status(..) | machine.KeepStatus => slot == p.status,
+        _ => false,
     }
 }
 
@@ -69,7 +125,12 @@ fn stretches(p: machine.Plan, r: u8, slot: u64) -> Option[List[Stretch]] {
                     | machine.StepOut(..)
                     | machine.TaskGuard(..)
                     | machine.TaskEntry(..) => return None,
+                machine.Call(..) if r == machine.R14 || r == machine.R15 => return None,
+                machine.Charge if r == machine.R14 => return None,
                 _ => {}
+            }
+            if touches_slot(p, ops[j], slot) {
+                return None
             }
             let (names, writes) = kept_effect(p, ops, j, r)
             let reads = names || waits && accesses(ops, j)
@@ -145,7 +206,10 @@ fn save_around(
         }
         let restores = match ops[j] {
             machine.Move(dst: machine.Reg(d), src: machine.Slot(at)) => d == r && at == slot,
-            machine.Move(dst: machine.Slot(at), src: machine.Reg(s)) => s == r && at == slot,
+            machine.Move(
+                dst: machine.Slot(at),
+                src: machine.Reg(s),
+            ) => i == 0 && s == r && at == slot,
             _ => false,
         }
         if !restores {
@@ -156,6 +220,198 @@ fn save_around(
         }
     }
     out
+}
+
+fn verify_rewrite_for(
+    p: machine.Plan,
+    blocks: List[machine.MBlock],
+    r: u8,
+    slot: u64,
+    strict_calls: bool,
+    strict_traps: bool,
+) -> bool {
+    let n = list.len(blocks)
+    if n == 0 {
+        return true
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    let mut in_reg: List[bool] = ir.empty_list()
+    let mut in_slot: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    ir.fill(mut in_reg, n, false)
+    ir.fill(mut in_slot, n, false)
+    seen[0] = true
+    in_reg[0] = true
+    let mut work: List[u64] = [0]
+    while let Some(i) = list.pop(mut work) {
+        let mut reg = in_reg[i]
+        let mut saved = in_slot[i]
+        let ops = view blocks[i].ops
+        let mut ended = false
+        for j in 0u64 .. list.len(ops) {
+            match ops[j] {
+                machine.Origin(..)
+                    | machine.Term
+                    | machine.Expect(..)
+                    | machine.Define(..) => continue,
+                machine.Move(
+                    dst: machine.Slot(at),
+                    src: machine.Reg(s),
+                ) if at == slot && s == r => {
+                    if !reg {
+                        return false
+                    }
+                    saved = true
+                    continue
+                }
+                machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Slot(at),
+                ) if d == r && at == slot => {
+                    if !saved {
+                        return false
+                    }
+                    reg = true
+                    continue
+                }
+                machine.Branch(to: to, ..) => {
+                    if to < n {
+                        if !seen[to] {
+                            seen[to] = true
+                            in_reg[to] = reg
+                            in_slot[to] = saved
+                            ir.push(mut work, to)
+                        } else {
+                            let nr = in_reg[to] && reg
+                            let ns = in_slot[to] && saved
+                            if nr != in_reg[to] || ns != in_slot[to] {
+                                in_reg[to] = nr
+                                in_slot[to] = ns
+                                ir.push(mut work, to)
+                            }
+                        }
+                    }
+                    continue
+                }
+                machine.Jump(to: to) => {
+                    if to < n {
+                        if !seen[to] {
+                            seen[to] = true
+                            in_reg[to] = reg
+                            in_slot[to] = saved
+                            ir.push(mut work, to)
+                        } else {
+                            let nr = in_reg[to] && reg
+                            let ns = in_slot[to] && saved
+                            if nr != in_reg[to] || ns != in_slot[to] {
+                                in_reg[to] = nr
+                                in_slot[to] = ns
+                                ir.push(mut work, to)
+                            }
+                        }
+                    }
+                    ended = true
+                    break
+                }
+                machine.Ret => {
+                    if !reg {
+                        return false
+                    }
+                    ended = true
+                    break
+                }
+                machine.Trap => {
+                    if strict_traps && !reg {
+                        return false
+                    }
+                    ended = true
+                    break
+                }
+                machine.Call(member.Function(_) | member.Runtime(_), _) => {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                        return false
+                    }
+                    continue
+                }
+                machine.Call(..) => {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                        return false
+                    }
+                    reg = false
+                    continue
+                }
+                machine.Charge => {
+                    if r == machine.R14 && !reg {
+                        return false
+                    }
+                    continue
+                }
+                machine.StepOut(..) | machine.TaskGuard(..) => {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                        return false
+                    }
+                    continue
+                }
+                machine.Invoke | machine.TaskEntry(..) => {
+                    if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                        return false
+                    }
+                    reg = false
+                    continue
+                }
+                _ => {}
+            }
+            if writes_slot(p, ops[j], slot) {
+                saved = false
+            }
+            let (_, writes) = kept_effect(p, ops, j, r)
+            if writes {
+                reg = false
+            }
+        }
+        if !ended && i + 1 < n {
+            let to = i + 1
+            if !seen[to] {
+                seen[to] = true
+                in_reg[to] = reg
+                in_slot[to] = saved
+                ir.push(mut work, to)
+            } else {
+                let nr = in_reg[to] && reg
+                let ns = in_slot[to] && saved
+                if nr != in_reg[to] || ns != in_slot[to] {
+                    in_reg[to] = nr
+                    in_slot[to] = ns
+                    ir.push(mut work, to)
+                }
+            }
+        }
+    }
+    true
+}
+
+fn find_save_slot(p: machine.Plan, r: u8) -> Option[u64] {
+    for blk in view p.blocks {
+        if let Some(at) = saved_slot(blk.ops, r) {
+            return Some(at)
+        }
+    }
+    None
+}
+
+// Verify callee-saved register preservation across all CFG paths, returns, and live-budget calls
+// after post-check rewrites such as `tighten`, `place_saves`, and `lay_out`.
+pkg fn verify_kept_saves(p: machine.Plan) -> Result[(), String] {
+    for r in KEPT {
+        let slot = match find_save_slot(p, r) {
+            Some(at) => at,
+            None => 18446744073709551615u64,
+        }
+        if !verify_rewrite_for(p, p.blocks, r, slot, false, false) {
+            return Error("kept register \(r) save/restore invariant violated")
+        }
+    }
+    Ok(())
 }
 
 // Save each kept register where that runs less often than the frame opens, `entered`, given
@@ -179,9 +435,13 @@ pkg fn place_saves(mut p: machine.Plan, weight: List[u64], entered: u64) {
         if cost >= entered {
             continue
         }
+        let mut next_blocks: List[machine.MBlock] = list.with_capacity(list.len(p.blocks))
         for i in 0u64 .. list.len(p.blocks) {
-            let ops = replace(mut p.blocks[i].ops, [])
-            p.blocks[i].ops = save_around(ops, found, i, r, slot)
+            let ops = save_around(p.blocks[i].ops, found, i, r, slot)
+            ir.push(mut next_blocks, machine.MBlock(kind: p.blocks[i].kind, ops: take ops))
+        }
+        if verify_rewrite_for(p, next_blocks, r, slot, true, true) {
+            p.blocks = take next_blocks
         }
     }
 }

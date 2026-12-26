@@ -1757,3 +1757,147 @@ fn x86_frame_words_forward_only_across_a_unique_arrival() {
         }
     }
 }
+
+fn save_plan_with_cold_op(r: u8, slot: u64, cold_extra: List[machine.Op]) -> machine.Plan {
+    let mut cold: List[machine.Op] = [machine.Imm(dst: r, bits: 7)]
+    for op in cold_extra {
+        ir.push(mut cold, op)
+    }
+    ir.push(mut cold, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(r)))
+    ir.push(mut cold, machine.Move(dst: machine.Reg(r), src: machine.Slot(slot)))
+    ir.push(mut cold, machine.Imm(dst: machine.RDX, bits: 0))
+    ir.push(mut cold, machine.Ret)
+    machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(
+                kind: machine.Entry,
+                ops: [
+                    machine.Enter(bytes: 32),
+                    machine.Move(dst: machine.Slot(slot), src: machine.Reg(r)),
+                    machine.Test(machine.RDI),
+                    machine.Branch(cond: machine.Equal, to: 2),
+                    machine.Jump(to: 1),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    machine.Move(dst: machine.Reg(r), src: machine.Slot(slot)),
+                    machine.Imm(dst: machine.RAX, bits: 1),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+            machine.MBlock(kind: machine.Body(block: 1), ops: take cold),
+        ],
+        body: [1u64, 2u64],
+        params: [ir.Range(start: 0, len: 1)],
+        homes: [machine.Reg(machine.RDI)],
+        frame: 32,
+        status: 8,
+    )
+}
+
+fn has_entry_save(p: machine.Plan, r: u8, slot: u64) -> bool {
+    for op in p.blocks[0].ops {
+        if let machine.Move(dst: machine.Slot(at), src: machine.Reg(s)) = op {
+            if at == slot && s == r {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@test
+fn place_saves_preserves_r14_r15_across_calls_and_guards_slots() {
+    // Body(0) is hot (weight 100), Body(1) is cold (weight 1), entry weight is 100.
+    let weights: List[u64] = [100, 1]
+    // R14 (tick counter) and R15 (runtime context) must never be hoisted into a cold
+    // stretch that contains a Call or Charge, leaving them clobbered across the call.
+    for (
+        r,
+        op,
+        valid_plan,
+    ) in [
+        (machine.R14, machine.Call(member.Function(1), 0), false),
+        (machine.R14, machine.Call(member.Runtime(1), 0), false),
+        (machine.R14, machine.Charge, false),
+        (machine.R15, machine.Call(member.Function(1), 0), true),
+        (machine.R15, machine.Call(member.Runtime(1), 0), true),
+    ] {
+        let mut p = save_plan_with_cold_op(r, 16, [op])
+        x86_64.place_saves(mut p, weights, weights[0])
+        assert(has_entry_save(p, r, 16))
+        assert((x86_64.verify_kept_saves(p) == Ok(())) == valid_plan)
+    }
+
+    // Non-entry stores into the save slot and slot-aliasing ops must not be stripped
+    // or bypassed by save placement.
+    let mut non_entry = save_plan_with_cold_op(
+        machine.RBX,
+        16,
+        [machine.Move(dst: machine.Slot(16), src: machine.Reg(machine.RBX))],
+    )
+    x86_64.place_saves(mut non_entry, weights, weights[0])
+    assert(has_entry_save(non_entry, machine.RBX, 16))
+    let mut kept_cold_store = false
+    for op in non_entry.blocks[2].ops {
+        if let machine.Move(dst: machine.Slot(at), src: machine.Reg(s)) = op {
+            if at == 16 && s == machine.RBX {
+                kept_cold_store = true
+            }
+        }
+    }
+    assert(kept_cold_store)
+
+    let mut aliased = save_plan_with_cold_op(
+        machine.RBX,
+        16,
+        [machine.Lea(dst: machine.RCX, slot: 16)],
+    )
+    x86_64.place_saves(mut aliased, weights, weights[0])
+    assert(has_entry_save(aliased, machine.RBX, 16))
+    assert(x86_64.verify_kept_saves(aliased) == Ok(()))
+
+    // Ordinary callee-saved RBX in a cold block across a direct function call still
+    // moves out of entry and satisfies the kept-save verifier.
+    let mut cold_rbx = save_plan_with_cold_op(
+        machine.RBX,
+        16,
+        [machine.Call(member.Function(1), 0)],
+    )
+    x86_64.place_saves(mut cold_rbx, weights, weights[0])
+    assert(!has_entry_save(cold_rbx, machine.RBX, 16))
+    assert(x86_64.verify_kept_saves(cold_rbx) == Ok(()))
+
+    // Negative oracle: verify_kept_saves rejects missing restores, unsaved restores,
+    // and R14 clobbered across a Call.
+    let mut missing_restore = save_plan_with_cold_op(machine.RBX, 16, [])
+    missing_restore.blocks[2]
+        .ops = [
+        machine.Imm(dst: machine.RBX, bits: 9),
+        machine.Imm(dst: machine.RAX, bits: 0),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    assert(x86_64.verify_kept_saves(missing_restore) != Ok(()))
+
+    let mut missing_entry = save_plan_with_cold_op(machine.RBX, 16, [])
+    missing_entry.blocks[0]
+        .ops = [
+        machine.Enter(bytes: 32),
+        machine.Test(machine.RDI),
+        machine.Branch(cond: machine.Equal, to: 2),
+        machine.Jump(to: 1),
+    ]
+    assert(x86_64.verify_kept_saves(missing_entry) != Ok(()))
+
+    let mut r14_call = save_plan_with_cold_op(
+        machine.R14,
+        16,
+        [machine.Call(member.Function(1), 0)],
+    )
+    assert(x86_64.verify_kept_saves(r14_call) != Ok(()))
+}
