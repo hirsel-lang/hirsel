@@ -2216,11 +2216,11 @@ start function and `_initialize`.
 
 ### Call descriptors
 
-The 64-byte call descriptor holds the address of the 152-byte module
+The 64-byte call descriptor holds the address of the 144-byte module
 descriptor (0), the export's name and length (8, 16), parameter rows (24),
 type bytes (32), the argument count (40), the
 kind descriptor of a new handle (48), the result byte (56) and the release
-byte (57). Bit 0 of byte 58 selects the generated owned-instance frame.
+byte (57), 0 or 1. Bytes 58 and 59 are zero.
 For packed bytes, the last four bytes hold the unsigned byte limit.
 Parameter rows have 16 bytes. A handle's row starts with its kind descriptor.
 Type rows have two bytes, a type and a loan's scalar element tag (1–9).
@@ -2242,8 +2242,39 @@ count. Every other argument uses the first.
 first handle and clears the in-flight marks on any other handle arguments.
 A kind descriptor holds 2 in the byte at offset 8 and the release call
 descriptor's address at 16, or
-zero without a release. [FFI-15](../../docs/spec/foreign.md) gives the module
-descriptor, import rows and packed stop word.
+zero without a release. [FFI-15](../../docs/spec/foreign.md) gives the import
+rows and packed stop word.
+
+### Module descriptors
+
+The module descriptor has eighteen words. Every entry refuses one with another
+version, size or convention with `invalid contained descriptor`, before it
+reads any other field.
+
+| Offset | Field |
+| --- | --- |
+| 0, 8 | version, 5, and size in bytes, 144 |
+| 16 | convention |
+| 24, 32 | image and its length |
+| 40, 48 | loan area export's name and length |
+| 56, 64 | import rows and count |
+| 72, 80 | `_initialize` export's name and length |
+| 88 | import slot of the bound allocator, or all bits set |
+| 96, 104, 112, 120 | allocator's base, start, end and alignment |
+| 128, 136 | allocator's place and grow functions |
+
+A convention names the instance a call enters and whether the caller's frame
+carries callbacks.
+
+| Instance | Without callbacks | With callbacks |
+| --- | --- | --- |
+| the task's | 1 | 2 |
+| a fresh one for each call | 3 | 4 |
+| owned | 5 | 6 |
+
+An owned call takes its instance key as an argument. Without one it reads the
+key's address from the generated frame, after the arguments, the state word
+and one word for each import.
 
 The archive exports `hirsel_core_contained_call_v4`,
 `hirsel_core_contained_instantiate_v4`, `hirsel_core_contained_own_v4`,

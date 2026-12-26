@@ -10,17 +10,18 @@ type GuestCall {
     flags: u64
 }
 
+// `version` and `struct_size` come first, so another layout is refused before
+// any other word is read.
 type GuestModule {
+    version: u64,
+    struct_size: u64,
+    convention: u64,
     artifact: u64,
     length: u64,
     area: u64,
     area_length: u64,
-    operations: u64,
     imports: u64,
     import_count: u64,
-    mode: u64,
-    memory: u64,
-    memory_length: u64,
     initialize: u64,
     initialize_length: u64,
     allocator_slot: u64,
@@ -233,19 +234,49 @@ fn valid_guest_image(address: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn valid_guest_module(address: u64) -> bool noalloc {
+    let m = rt.borrow(GuestModule, address)
+    address != 0
+        && m.version == 5
+        && m.struct_size == bytes[GuestModule]
+        && m.convention >= 1
+        && m.convention <= 6
+        && (
+            m.allocator_place == 0
+                || (m.allocator_slot != 0xffffffffffffffff && m.allocator_slot < m.import_count)
+        )
+}
+
+// The instance that a valid convention enters: 0 the task's, 1 a fresh one for
+// the call, 2 an owned one.
+@private_kernel
+fn guest_lifetime(convention: u64) -> u64 noalloc {
+    if convention <= 2 {
+        0
+    } else if convention <= 4 {
+        1
+    } else {
+        2
+    }
+}
+
+// Whether the caller's frame carries the callback state and addresses.
+@private_kernel
+fn guest_callbacks(convention: u64) -> bool noalloc {
+    convention == 2 || convention == 4 || convention == 6
+}
+
+@private_kernel
 fn enter_contained(ctx: u64, module: u64, release: bool, site: u64) -> u8 noalloc {
     let m = rt.borrow(GuestModule, module)
     if rt.load64(contained_task(ctx) + rt.offset_of(ContainedTask, active)) != 0 {
         contained_fail(ctx, site, rt.global(text_nested), 36)
     } else if !release && hirsel_core_poll_cancel(ctx, site) != 0u8 {
         1u8
-    } else if m.artifact == 0
+    } else if !valid_guest_module(module)
+        || m.artifact == 0
         || m.length < bytes[GuestImage]
-        || !valid_guest_image(m.artifact)
-        || (
-            m.allocator_place != 0
-                && (m.allocator_slot == 0xffffffffffffffff || m.allocator_slot >= m.import_count)
-        ) {
+        || !valid_guest_image(m.artifact) {
         contained_fail(ctx, site, rt.global(text_image), 28)
     } else {
         0u8
@@ -854,11 +885,11 @@ fn call_contained(
 ) -> u8 noalloc {
     let d = rt.borrow(GuestCall, call)
     let m = rt.borrow(GuestModule, d.module)
-    let mode = m.mode & 255
     let status = enter_contained(ctx, d.module, ((d.flags >> 8) & 255) != 0, site)
     if status != 0u8 {
         status
     } else {
+        let mode = guest_lifetime(m.convention)
         let inst = if mode == 0 {
             task_instance(rt.borrow(DirectContext, ctx).contained_task, d.module)
         } else if mode == 2 {
@@ -883,7 +914,8 @@ fn call_contained(
 @private_kernel
 fn valid_guest_call(call: u64, args: u64) -> bool noalloc {
     let d = rt.borrow(GuestCall, call)
-    let mut valid = d.module != 0
+    let mut valid = valid_guest_module(d.module)
+        && ((d.flags >> 9) & 0x7fffff) == 0
         && (d.count == 0 || (args != 0 && d.parameters != 0 && d.types != 0))
         && (((d.flags >> 8) & 255) == 0 || (d.count != 0 && rt.load64(d.parameters) != 0))
     let mut k = 0
@@ -918,10 +950,15 @@ pub fn hirsel_core_contained_call_v4(
         contained_fail(ctx, site, rt.global(text_image), 28)
     } else {
         let module = rt.borrow(GuestCall, call).module
-        let mode = rt.borrow(GuestModule, module).mode & 255
         let d = rt.borrow(GuestCall, call)
         let m = rt.borrow(GuestModule, module)
-        if (d.flags & 65536) != 0 && mode == 2 && instance == 0 && args != 0 {
+        let owned = guest_lifetime(m.convention) == 2
+        let frame = if guest_callbacks(m.convention) {
+            args
+        } else {
+            state
+        }
+        if owned && instance == 0 && args != 0 {
             if (d.flags & 255) == 8 {
                 make_owned_guest(ctx, module, args, out, site)
             } else {
@@ -929,11 +966,6 @@ pub fn hirsel_core_contained_call_v4(
                 if key == 0 {
                     contained_fail(ctx, site, rt.global(text_mode), 32)
                 } else {
-                    let frame = if m.operations == 1 {
-                        args
-                    } else {
-                        state
-                    }
                     call_contained(
                         ctx,
                         call,
@@ -946,14 +978,9 @@ pub fn hirsel_core_contained_call_v4(
                     )
                 }
             }
-        } else if mode > 2 || (mode == 2) != (instance != 0) {
+        } else if owned != (instance != 0) {
             contained_fail(ctx, site, rt.global(text_mode), 32)
         } else if instance == 0 {
-            let frame = if rt.borrow(GuestModule, module).operations == 1 {
-                args
-            } else {
-                state
-            }
             call_contained(ctx, call, frame, 0, 0, args, out, site)
         } else {
             call_contained(
@@ -979,9 +1006,9 @@ pub fn hirsel_core_contained_instantiate_v4(
 ) -> u8 noalloc {
     if ctx == 0 {
         1u8
-    } else if module == 0 || out == 0 {
+    } else if out == 0 || !valid_guest_module(module) {
         contained_fail(ctx, site, rt.global(text_image), 28)
-    } else if (rt.borrow(GuestModule, module).mode & 255) != 2 {
+    } else if guest_lifetime(rt.borrow(GuestModule, module).convention) != 2 {
         contained_fail(ctx, site, rt.global(text_mode), 32)
     } else {
         create_guest(ctx, module, 0, out, site)
@@ -1055,13 +1082,13 @@ pub fn hirsel_core_contained_drop_v4(
 ) -> u8 noalloc {
     if ctx == 0 {
         1u8
-    } else if module == 0 || instance == 0 {
+    } else if instance == 0 || !valid_guest_module(module) {
         contained_fail(ctx, site, rt.global(text_image), 28)
     } else if rt.load64(contained_task(ctx) + rt.offset_of(ContainedTask, active)) != 0 {
         contained_fail(ctx, site, rt.global(text_nested), 36)
     } else {
         let inst = find_instance(ctx, rt.load64(instance), rt.load64(instance + 8))
-        if (rt.borrow(GuestModule, module).mode & 255) != 2
+        if guest_lifetime(rt.borrow(GuestModule, module).convention) != 2
             || (inst != 0 && rt.load64(inst + rt.offset_of(Contained, module)) != module) {
             contained_fail(ctx, site, rt.global(text_mode), 32)
         } else {
@@ -1079,7 +1106,7 @@ pub fn hirsel_core_contained_drop_v4(
 pub fn hirsel_core_contained_own_v4(ctx: u64, module: u64, key: u64, site: u64) -> u64 noalloc {
     if ctx == 0 {
         0
-    } else if module == 0 || key == 0 {
+    } else if key == 0 || !valid_guest_module(module) {
         let failed = contained_fail(ctx, site, rt.global(text_image), 28)
         0
     } else {
