@@ -1,9 +1,29 @@
+fn has_fleet_bucket(h: Host) -> bool noalloc {
+    match view h.node.enrolled {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn seat_for_place(coords: operator.BucketCoordinates, place: u64) -> launcher.Seat {
+    let mut prefix = string.from(coords.prefix)
+    string.push(mut prefix, "place/")
+    string.push(mut prefix, "\(place)")
+    string.push(mut prefix, "/")
+    launcher.Seat(
+        endpoint: clone(coords.endpoint),
+        aws_region: clone(coords.aws_region),
+        bucket: clone(coords.name),
+        prefix: take prefix,
+    )
+}
+
 fn group_seat(h: Host, name: String) -> Result[Option[launcher.Seat], Refused] waits {
-    let reader = st(store.reader(h.db))?
-    let snap = store.snapshot(h.db)
-    let Some(coords) = fleet_bucket(h) else {
+    let Some(enrolled_node) = view h.node.enrolled else {
         return Ok(None)
     }
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
     let Some(assignment) = st(store.get(reader, snap, h.t.assignments, name))? else {
         return Ok(None)
     }
@@ -13,22 +33,7 @@ fn group_seat(h: Host, name: String) -> Result[Option[launcher.Seat], Refused] w
             return Error(Stale(floor))
         }
     }
-    let bucket = fleet_place_bucket(
-        s3.Bucket(
-            endpoint: clone(coords.endpoint),
-            aws_region: clone(coords.aws_region),
-            bucket: clone(coords.name),
-            prefix: clone(coords.prefix),
-            style: Path,
-        ),
-        place,
-    )
-    Ok(Some(launcher.Seat(
-        endpoint: clone(bucket.endpoint),
-        aws_region: clone(bucket.aws_region),
-        bucket: clone(bucket.bucket),
-        prefix: clone(bucket.prefix),
-    )))
+    Ok(Some(seat_for_place(enrolled_node.seed.bucket, place)))
 }
 
 type LaunchSeat: send {
@@ -54,8 +59,13 @@ fn scoped_store_seat(
 
 /// A Place's scope names its birth, and any other seat's its registered group.
 fn names_a_scope(raw: Bytes) -> bool {
-    option.is_some(operator.decode_horizon_scope(raw))
-        || option.is_some(operator.place_scope_identity(raw))
+    if let Some(_) = operator.decode_horizon_scope(raw) {
+        return true
+    }
+    match operator.place_scope_identity(raw) {
+        Some(_) => true,
+        None => false,
+    }
 }
 
 fn launch_seat(h: Host, name: String, incarnation: u64) -> Result[LaunchSeat, Refused] waits {
@@ -69,20 +79,29 @@ fn launch_seat(h: Host, name: String, incarnation: u64) -> Result[LaunchSeat, Re
             horizon: list.new(),
         ))
     }
-    let seat = group_seat(h, name)?
-    let (place, scope) = match st(store.get(reader, snap, h.t.assignments, name))? {
-        Some(a) if option.is_some(seat) => (Some((a.place, a.seated_at)), Some(clone(a.scope))),
-        _ => (None, None),
+    let Some(enrolled_node) = view h.node.enrolled else {
+        return Ok(no_launch_seat())
     }
-    let horizon = if let Some(pinned) = scope {
-        if !names_a_scope(pinned) {
-            return Error(Missing("the Place's scope"))
+    let Some(assignment) = st(store.get(reader, snap, h.t.assignments, name))? else {
+        return Ok(no_launch_seat())
+    }
+    let place = assignment.place
+    if let Some(floor) = st(store.get(reader, snap, h.t.genesis_floors, place))? {
+        if assignment.generation < floor {
+            return Error(Stale(floor))
         }
-        delivered_horizon_policies(h, pinned)?
-    } else {
-        list.new()
     }
-    Ok(LaunchSeat(place, seat: take seat, standalone: false, horizon: take horizon))
+    if !names_a_scope(assignment.scope) {
+        return Error(Missing("the Place's scope"))
+    }
+    let horizon = delivered_horizon_policies(h, assignment.scope)?
+    let seat = seat_for_place(enrolled_node.seed.bucket, place)
+    Ok(LaunchSeat(
+        place: Some((place, assignment.seated_at)),
+        seat: Some(take seat),
+        standalone: false,
+        horizon: take horizon,
+    ))
 }
 
 fn helper_seat(h: Host, name: String, incarnation: u64) -> LaunchSeat waits {
@@ -92,18 +111,26 @@ fn helper_seat(h: Host, name: String, incarnation: u64) -> LaunchSeat waits {
     }
 }
 
+fn has_process_allowance(
+    cores: Option[operator.CoreAllowances],
+    network: Option[operator.NetAllowances],
+) -> bool noalloc {
+    match process_allowance(cores, network) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn group_room(name: String, g: GroupRow) -> runner.ResolvedRoom {
-    if g.stream_listen != ""
-        || option.is_some(process_allowance(g.core_allowances, g.net_allowances)) {
+    if g.stream_listen != "" || has_process_allowance(g.core_allowances, g.net_allowances) {
         return Process
     }
     if let Some(room) = view g.room {
         return clone(room)
     }
-    if option.is_some(g.record) {
-        Process
-    } else {
-        Pool(Static(owner_pool(g.tenant, name)))
+    match view g.record {
+        Some(_) => Process,
+        None => Pool(Static(owner_pool(g.tenant, name))),
     }
 }
 
@@ -125,7 +152,11 @@ fn serving_launch(
         standalone: standalone,
         horizon: take horizon,
     ) = take backing
-    let store_id = if standalone || option.is_none(seat) {
+    let no_seat = match view seat {
+        None => true,
+        Some(_) => false,
+    }
+    let store_id = if standalone || no_seat {
         g.store_id
     } else {
         None
@@ -140,7 +171,7 @@ fn serving_launch(
             witness: witness,
             move_envelope: start_claim(g),
             room: if g.stream_listen != ""
-                || option.is_some(process_allowance(g.core_allowances, g.net_allowances)) {
+                || has_process_allowance(g.core_allowances, g.net_allowances) {
                 RequiredRoom(Process)
             } else {
                 match view g.room {
@@ -152,7 +183,7 @@ fn serving_launch(
             recipe: None,
         ),
     )
-    let recording: Option[launcher.Recording] = match g.record {
+    let recording: Option[launcher.Recording] = match view g.record {
         Some(_) => Some(launcher.Recording(id: recording_id(g.incarnation, gen))),
         None => None,
     }
@@ -196,32 +227,31 @@ fn release_horizon(
     let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(row.begin) else {
         return Ok(None)
     }
-    if option.is_none(fleet_bucket(h)) {
+    if !has_fleet_bucket(h) {
         return Ok(None)
     }
-    let Some(scope) = pinned_scope(h, name)? else {
-        if option.is_some(spec.pitr_days) {
+    let reader = st(store.reader(h.db))?
+    let Some(assigned) = st(store.get(reader, store.snapshot(h.db), h.t.assignments, name))? else {
+        if let Some(_) = spec.pitr_days {
             return Error(Denied("the release needs its signed Fleet Place"))
         }
         return Ok(None)
     }
-    let Some(place) = group_place(h, name)? else {
-        return Error(Missing("the Fleet Place"))
+    if !names_a_scope(assigned.scope) {
+        return Error(Missing("the Place's scope"))
     }
     Ok(Some(operator.HorizonRelease(
         request: clone(request),
         attempt: row.attempt.lo,
-        place,
+        place: assigned.place,
         incarnation: h.node.incarnation,
-        scope: take scope,
+        scope: clone(assigned.scope),
         days: spec.pitr_days,
     )))
 }
 
 fn genesis_horizon(mut h: Host, a: Assignment) -> Result[(), Refused] waits {
-    if option.is_none(fleet_bucket(h))
-        || enrolled(h) != Some(a.node)
-        || h.node.incarnation != a.incarnation {
+    if !has_fleet_bucket(h) || enrolled(h) != Some(a.node) || h.node.incarnation != a.incarnation {
         return Ok(())
     }
     let reader = st(store.reader(h.db))?

@@ -165,21 +165,22 @@ fn export_sink_emit(
     let mut at = 0u64
     while at < total {
         let end = order.min(at + EXPORT_CHUNK, total)
-        send(RECORD_DATA, clone(list.slice(data, at, end)))?
+        send(RECORD_DATA, list.slice(data, at, end))?
         at = end
     }
     Ok(())
 }
 
 fn export_sink_flush(send: ExportEmit, mut sink: ExportHasher) -> Result[(), Exit] waits {
-    if list.len(sink.pending) == 0 {
+    let total = list.len(sink.pending)
+    if total == 0 {
         return Ok(())
     }
-    let chunk = replace(mut sink.pending, list.with_capacity(EXPORT_CHUNK))
-    let total = list.len(chunk)
-    std.sha256.add(mut sink.hasher, chunk, 0, total)
+    std.sha256.add(mut sink.hasher, sink.pending, 0, total)
     sink.size += total
-    send(RECORD_DATA, chunk)
+    let sent = send(RECORD_DATA, sink.pending)
+    list.clear(mut sink.pending)
+    sent
 }
 
 fn export_sink_write(
@@ -308,29 +309,30 @@ fn export_select_full(
     collections: List[store.desk_frame.Collection],
     scope: List[String],
     err: scoped fn(String) waits,
-) -> Result[List[store.desk_frame.Collection], Exit] waits {
-    let mut out: List[store.desk_frame.Collection] = list.new()
+) -> Result[List[u64], Exit] waits {
+    let mut out: List[u64] = list.new()
     if list.len(scope) != 0 {
         for name in scope {
-            let Some(col) = find_collection(collections, name) else {
+            let Some(idx) = find_collection_index(collections, name) else {
                 return Error(desk_refusal(err, "Unknown: no collection \(name)"))
             }
-            if export_collection_reserved(col) {
+            if export_collection_reserved(collections[idx]) {
                 return Error(desk_refusal(err, "Reserved: no desk reads the rows of \(name)"))
             }
-            list.push(mut out, take col)
+            list.push(mut out, idx)
         }
         return Ok(take out)
     }
-    for col in collections {
-        if !string.starts_with(col.name, "hirsel.") && !export_collection_reserved(col) {
-            list.push(mut out, clone(col))
+    for i in 0 .. list.len(collections) {
+        if !string.starts_with(collections[i].name, "hirsel.")
+            && !export_collection_reserved(collections[i]) {
+            list.push(mut out, i)
         }
     }
     list.sort(
         mut out,
-        fn(a: store.desk_frame.Collection, b: store.desk_frame.Collection) -> Order {
-            order.compare(a.name, b.name)
+        fn(a: u64, b: u64) -> Order {
+            order.compare(collections[a].name, collections[b].name)
         },
     )
     Ok(take out)
@@ -406,7 +408,7 @@ fn export_manifest_json(
                     std.json.field_string(obj, mut obj_out, mut fields, "store_id", store_id)
                     write_boundary_json(obj, mut obj_out, mut fields, "boundary", boundary)
                     if let Some(base) = view since {
-                        write_boundary_json(obj, mut obj_out, mut fields, "since", clone(base))
+                        write_boundary_json(obj, mut obj_out, mut fields, "since", base)
                     }
                     std.json.write_member(obj, mut obj_out, mut fields, "scope")
                     std.json.array(
@@ -722,17 +724,13 @@ fn export_write_collection(
     col: store.desk_frame.Collection,
     schemas: List[(u16, std.codec.Schema)],
     drive: scoped fn(
-        scoped fn(
-            Option[String],
-            Bytes,
-            Option[Bytes],
-        ) -> Result[(), store.desk_frame.Refusal] waits,
+        scoped fn(ExportOp, Bytes, Bytes) -> Result[(), store.desk_frame.Refusal] waits,
     ) -> Result[(), store.desk_frame.Refusal] waits,
     send: ExportEmit,
     err: scoped fn(String) waits,
 ) -> Result[ExportCollectionReceipt, Exit] waits {
     let form = key_form(col.key)
-    let key_type = clone(export_key_leaf(form).type_text)
+    let parquet.Leaf(type_text: take key_type, ..) = export_key_leaf(form)
     let key_fp = std.codec.fingerprint_of(col.key)
     if files_before >= limits.files {
         return Error(desk_refusal(
@@ -803,32 +801,42 @@ fn export_write_collection(
     let mut row_count = 0u64
     let mut upserts = 0u64
     let mut deletes = 0u64
-    let mut buf: Bytes = list.with_capacity(4096)
+    let mut buf: Bytes = if format == ExportCsv {
+        list.with_capacity(4096)
+    } else {
+        list.new()
+    }
     let run = drive(
         scoped fn(
-            op_tag: Option[String],
+            op: ExportOp,
             raw_key: Bytes,
-            stored: Option[Bytes],
+            raw_value: Bytes,
         ) -> Result[(), store.desk_frame.Refusal] waits {
             row_count += 1
-            if let Some(_) = view stored {
-                upserts += 1
-            } else {
-                deletes += 1
+            match op {
+                ExportFull | ExportUpsert => {
+                    upserts += 1
+                },
+                ExportDelete => {
+                    deletes += 1
+                },
             }
             if format == ExportJsonl {
                 let mut doc = std.json.builder()
                 std.json.begin_object(mut doc)
-                if let Some(op_name) = op_tag {
-                    std.json.builder_field_str(mut doc, "op", op_name)
-                } else if !option.is_some(stored) {
-                    return Error(Store("Decode"))
+                match op {
+                    ExportFull => (),
+                    ExportUpsert => std.json.builder_field_str(mut doc, "op", "upsert"),
+                    ExportDelete => std.json.builder_field_str(mut doc, "op", "delete"),
                 }
                 std.json.builder_key(mut doc, "key")
                 export_key(mut doc, form, raw_key)
-                if let Some(v) = stored {
-                    std.json.builder_key(mut doc, "value")
-                    export_value(mut doc, schemas, v)?
+                match op {
+                    ExportFull | ExportUpsert => {
+                        std.json.builder_key(mut doc, "value")
+                        export_value(mut doc, schemas, raw_value)?
+                    },
+                    ExportDelete => (),
                 }
                 std.json.end_object(mut doc)
                 let mut line = std.json.finish_builder(take doc)
@@ -847,7 +855,7 @@ fn export_write_collection(
             let Some(p) = view plan else {
                 return Error(Malformed)
             }
-            let cells = export_row(p, form, op_tag, raw_key, stored)?
+            let cells = export_row(p, form, op, raw_key, raw_value)?
             if format == ExportCsv {
                 list.clear(mut buf)
                 csv_row(cells, mut buf)
@@ -948,7 +956,7 @@ fn export_write_collection(
         )
     }
     let cols_meta: List[parquet.Leaf] = match take plan {
-        Some(take p) => clone(p.leaves),
+        Some(ExportPlan(leaves: take leaves, ..)) => take leaves,
         None => list.new(),
     }
     Ok(ExportCollectionReceipt(
@@ -1003,10 +1011,9 @@ fn export_full_with_id(
     let selected = export_select_full(collections, a.scope, err)?
     let mut receipts: List[ExportCollectionReceipt] = list.with_capacity(list.len(selected))
     for i in 0 .. list.len(selected) {
-        let col: store.desk_frame.Collection = clone(selected[i])
+        let col = view collections[selected[i]]
         let mut schemas: List[(u16, std.codec.Schema)] = list.new()
         export_restore_schemas(col.values, mut schemas, err)?
-        let name: String = clone(col.name)
         let receipt = export_write_collection(
             store_id,
             boundary,
@@ -1019,13 +1026,13 @@ fn export_full_with_id(
             schemas,
             scoped fn(
                 emit_row: scoped fn(
-                    Option[String],
+                    ExportOp,
                     Bytes,
-                    Option[Bytes],
+                    Bytes,
                 ) -> Result[(), store.desk_frame.Refusal] waits,
             ) -> Result[(), store.desk_frame.Refusal] waits {
                 let _ = store.desk_frame.page_rows(
-                    clone(name),
+                    clone(col.name),
                     Unbounded,
                     Unbounded,
                     store.desk_frame.PageLimits(rows: PAGE_ROWS, byte_limit: PAGE_BYTES),
@@ -1034,7 +1041,7 @@ fn export_full_with_id(
                     scoped fn(
                         row: store.desk_frame.Row,
                     ) -> Result[(), store.desk_frame.Refusal] waits {
-                        emit_row(None, row.key, Some(clone(row.value)))
+                        emit_row(ExportFull, row.key, row.value)
                     },
                 )?
                 Ok(())
@@ -1077,14 +1084,14 @@ fn export_select_since(
     let mut names: List[String] = list.new()
     if list.len(scope) != 0 {
         for name in scope {
-            let in_from = find_collection(before, name)
-            let in_to = find_collection(after, name)
-            match (view in_from, view in_to) {
+            let in_from = find_collection_index(before, name)
+            let in_to = find_collection_index(after, name)
+            match (in_from, in_to) {
                 (None, None) => return Error(desk_refusal(err, "Unknown: no collection \(name)")),
-                (Some(c), _) if export_collection_reserved(c) => {
+                (Some(idx), _) if export_collection_reserved(before[idx]) => {
                     return Error(desk_refusal(err, "Reserved: no desk reads the rows of \(name)"))
                 },
-                (_, Some(c)) if export_collection_reserved(c) => {
+                (_, Some(idx)) if export_collection_reserved(after[idx]) => {
                     return Error(desk_refusal(err, "Reserved: no desk reads the rows of \(name)"))
                 },
                 _ => list.push(mut names, clone(name)),
@@ -1134,30 +1141,28 @@ fn export_since(
     let names = export_select_since(before, after, a.scope, err)?
     let mut receipts: List[ExportCollectionReceipt] = list.with_capacity(list.len(names))
     for i in 0 .. list.len(names) {
-        let name: String = clone(names[i])
-        let in_from = find_collection(before, name)
-        let in_to = find_collection(after, name)
-        let col: store.desk_frame.Collection = match (view in_from, view in_to) {
-            (_, Some(c)) => clone(c),
-            (Some(c), None) => clone(c),
+        let name = view names[i]
+        let in_from = find_collection_index(before, name)
+        let in_to = find_collection_index(after, name)
+        let col = match (in_from, in_to) {
+            (_, Some(idx)) => view after[idx],
+            (Some(idx), None) => view before[idx],
             (None, None) => return Error(desk_refusal(err, "Unknown: no collection \(name)")),
         }
         let mut schemas: List[(u16, std.codec.Schema)] = list.new()
-        if let Some(c) = view in_to {
-            export_restore_schemas(c.values, mut schemas, err)?
+        if let Some(idx) = in_to {
+            export_restore_schemas(after[idx].values, mut schemas, err)?
         }
-        if let Some(c) = view in_from {
-            export_restore_schemas(c.values, mut schemas, err)?
+        if let Some(idx) = in_from {
+            export_restore_schemas(before[idx].values, mut schemas, err)?
         }
-        let has_from = if let Some(_) = view in_from {
-            true
-        } else {
-            false
+        let has_from = match in_from {
+            Some(_) => true,
+            None => false,
         }
-        let has_to = if let Some(_) = view in_to {
-            true
-        } else {
-            false
+        let has_to = match in_to {
+            Some(_) => true,
+            None => false,
         }
         let receipt = export_write_collection(
             store_id,
@@ -1171,17 +1176,17 @@ fn export_since(
             schemas,
             scoped fn(
                 emit_row: scoped fn(
-                    Option[String],
+                    ExportOp,
                     Bytes,
-                    Option[Bytes],
+                    Bytes,
                 ) -> Result[(), store.desk_frame.Refusal] waits,
             ) -> Result[(), store.desk_frame.Refusal] waits {
                 let visit = scoped fn(
                     delta: store.DeskDelta,
                 ) -> Result[(), store.desk_frame.Refusal] waits {
                     match view delta.to {
-                        Some(v) => emit_row(Some("upsert"), delta.key, Some(clone(v))),
-                        None => emit_row(Some("delete"), delta.key, None),
+                        Some(v) => emit_row(ExportUpsert, delta.key, v),
+                        None => emit_row(ExportDelete, delta.key, b""),
                     }
                 }
                 let mut merged = !shared || !has_from || !has_to
