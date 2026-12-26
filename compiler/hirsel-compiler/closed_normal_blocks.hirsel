@@ -23,7 +23,98 @@ type Atom: plain + key =
     | CallRow
     | EdgeRow
 
+type RecipePrimitive =
+    RecipeCall(List[Atom])
+    | RecipeDescriptor(u32, u32)
+    | RecipeStackCheck
+    | RecipeStride(u32)
+    | RecipeSize(RowRef, u64)
+    | RecipeNode(u8, RowRef)
+    | RecipeRefusal(String)
+
+type RecipeSite {
+    offset: u32,
+    primitives: List[RecipePrimitive],
+    core: List[String],
+}
+
 type NormalBlock {
+    typed: source.closed_ops.TypedBlock,
+    site: RecipeSite,
+}
+
+type RecipeBody {
+    typed: source.closed_ops.TypedBody,
+    row_base: u32,
+    synthetics: List[SyntheticRow],
+    sites: List[RecipeSite],
+}
+
+fn empty_form() -> NormalBlock {
+    NormalBlock(
+        typed: source.closed_ops.TypedBlock(
+            params: [],
+            insts: [],
+            term: source.closed_ops.Unreachable,
+        ),
+        site: RecipeSite(offset: check.NONE, primitives: [], core: []),
+    )
+}
+
+fn form_params(mut b: NormalBlock, params: List[u32]) {
+    b.typed.params = ir.dup(params)
+}
+
+fn normal_inst(mut w: Writer, inst: source.closed_ops.Inst) {
+    ir.push(mut w.forms[w.here].typed.insts, ir.dup(inst))
+    return
+}
+
+fn normal_term(mut w: Writer, term: source.closed_ops.Term) {
+    w.forms[w.here].typed.term = ir.dup(term)
+    return
+}
+
+fn recipe_body(take input: Writer, signature: u32) -> Result[RecipeBody, Issue] {
+    let mut w = take input
+    for (id, name) in w.core_uses {
+        ir.push(mut w.forms[int.widen(id)].site.core, ir.dup(name))
+    }
+    let mut origins: List[RecipeSite] = list.with_capacity(list.len(w.forms))
+    // The optimizer carries term sites with surviving blocks, including through jump threading.
+    for take b in replace(mut w.forms, []) {
+        let i = list.len(origins)
+        let NormalBlock(typed: take block, site: take origin) = take b
+        let mut site = take origin
+        site.offset = w.term_sites[i]
+        w.term_sites[i] = ir.narrow(i)
+        ir.push(mut origins, take site)
+        ir.push(mut w.blocks, take block)
+    }
+    let base = w.row_base
+    let rows = replace(mut w.synthetics, [])
+    let mut typed = writer_typed_body(take w, signature, true)?
+    let mut sites: List[RecipeSite] = list.with_capacity(list.len(typed.blocks))
+    for k in 0u64 .. list.len(typed.blocks) {
+        let i: u64 = int.widen(typed.term_sites[k])
+        typed.term_sites[k] = origins[i].offset
+        ir.push(
+            mut sites,
+            replace(mut origins[i], RecipeSite(offset: check.NONE, primitives: [], core: [])),
+        )
+    }
+    Ok(RecipeBody(typed: take typed, row_base: base, synthetics: take rows, sites: take sites))
+}
+
+fn recipe_row(body: RecipeBody, id: u32) -> Option[RowRef] {
+    if id < body.row_base {
+        return Some(LayoutRow(id))
+    }
+    let row = list.get(body.synthetics, int.widen(id - body.row_base))?
+    Some(Synthetic(ir.dup(row)))
+}
+
+type CoreBlock {
     fields: List[Atom],
     calls: List[List[Atom]],
     edges: List[List[Atom]],
@@ -36,8 +127,8 @@ type NormalBlock {
     problem: Option[String],
 }
 
-fn empty_form() -> NormalBlock {
-    NormalBlock(
+fn empty_core_block() -> CoreBlock {
+    CoreBlock(
         fields: ir.empty_list(),
         calls: ir.empty_list(),
         edges: ir.empty_list(),
@@ -49,13 +140,13 @@ fn empty_form() -> NormalBlock {
     )
 }
 
-fn form_params(mut b: NormalBlock, params: List[u32]) {
+fn core_params_form(mut b: CoreBlock, params: List[u32]) {
     form_results(mut b.fields, mut b.definitions, params)
     b.head = list.len(b.fields)
     ir.push(mut b.fields, Count(0))
 }
 
-fn form_refused(mut b: NormalBlock, take problem: String) {
+fn form_refused(mut b: CoreBlock, take problem: String) {
     if b.problem == None {
         b.problem = Some(take problem)
     }
@@ -79,12 +170,12 @@ fn form_failure(mut fields: List[Atom], mut successors: List[u32], fail: Option[
     }
 }
 
-fn form_result(mut b: NormalBlock, v: u32) {
+fn form_result(mut b: CoreBlock, v: u32) {
     ir.push(mut b.definitions, v)
     ir.push(mut b.fields, Value(v))
 }
 
-fn form_flag(mut b: NormalBlock, flag: Option[u32]) {
+fn form_flag(mut b: CoreBlock, flag: Option[u32]) {
     match flag {
         Some(v) => {
             ir.push(mut b.fields, Octet(1))
@@ -94,21 +185,21 @@ fn form_flag(mut b: NormalBlock, flag: Option[u32]) {
     }
 }
 
-fn form_operand(mut b: NormalBlock, v: Option[u32]) {
+fn form_operand(mut b: CoreBlock, v: Option[u32]) {
     match v {
         Some(v) => ir.extend(mut b.fields, [Octet(1), Value(v)]),
         None => ir.push(mut b.fields, Octet(0)),
     }
 }
 
-fn form_shape(w: Writer, mut b: NormalBlock, id: u32) {
-    match resolve_row(w, id) {
+fn form_shape(body: RecipeBody, mut b: CoreBlock, id: u32) {
+    match recipe_row(body, id) {
         Some(row) => ir.push(mut b.fields, Shape(row)),
-        None => form_refused(mut b, ir.cat2("invalid writer row ", ir.int_text(id))),
+        None => form_refused(mut b, ir.cat2("invalid recipe row ", ir.int_text(id))),
     }
 }
 
-fn form_edge(mut b: NormalBlock, edge: source.closed_ops.Edge) {
+fn form_edge(mut b: CoreBlock, edge: source.closed_ops.Edge) {
     ir.push(mut b.successors, edge.target)
     let mut row: List[Atom] = [Block(edge.target), Count(ir.narrow(list.len(edge.args)))]
     for v in edge.args {
@@ -119,7 +210,7 @@ fn form_edge(mut b: NormalBlock, edge: source.closed_ops.Edge) {
 }
 
 fn form_call(
-    mut b: NormalBlock,
+    mut b: CoreBlock,
     take callee: List[Atom],
     args: List[source.closed_ops.CallArg],
     results: List[u32],
@@ -209,29 +300,110 @@ fn task_callee(
     Ok(take row)
 }
 
-// The writers of the forms that only a normal member has. A typed or compact body that reaches
-// one is malformed.
-fn emit_form(mut w: Writer, made: List[u32], take operands: List[Atom]) {
-    if !opened_form(mut w) {
+// Only static recipe metadata lives outside the instruction. Every operand, definition
+// and exceptional edge belongs to the typed call and is renumbered with its body.
+const RECIPE_PRIMITIVE: u8 = 255
+
+fn recipe_primitive(
+    mut w: Writer,
+    take op: RecipePrimitive,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    if !w.normal {
+        w.malformed = true
         return
     }
-    for v in made {
-        ir.push(mut w.forms[w.here].definitions, v)
-    }
-    for atom in operands {
-        ir.push(mut w.forms[w.here].fields, atom)
-    }
+    leave_ended(mut w)
+    let id: u32 = ir.narrow(list.len(w.forms[w.here].site.primitives))
+    ir.push(mut w.forms[w.here].site.primitives, take op)
+    emit_inst(
+        mut w,
+        source.closed_ops.Call(
+            source.closed_ops.PrimitiveCall(RECIPE_PRIMITIVE, []),
+            id,
+            ir.dup(args),
+            ir.dup(results),
+            fail,
+        ),
+    )
     return
 }
 
-fn opened_form(mut w: Writer) -> bool {
-    opened(mut w)
+fn emit_form(mut w: Writer, made: List[u32], take fields: List[Atom]) {
     if !w.normal {
         w.malformed = true
-        return false
+        return
     }
-    w.forms[w.here].instructions += 1
-    return true
+    match fields[0] {
+        Octet(49) => recipe_primitive(mut w, RecipeStackCheck, [], [], None),
+        Octet(50) => emit_inst(mut w, source.closed_ops.Point(None)),
+        Octet(39) => {
+            match fields[3] {
+                Element(row) => recipe_primitive(mut w, RecipeStride(row), [], made, None),
+                Shape(row) => {
+                    let Bits(prefix) = fields[4] else {
+                        w.malformed = true
+                        return
+                    }
+                    recipe_primitive(mut w, RecipeSize(row, prefix), [], made, None)
+                },
+                _ => {
+                    w.malformed = true
+                },
+            }
+        },
+        Octet(19) => {
+            let (
+                Octet(kind),
+                Shape(row),
+                Value(price),
+                Value(size),
+            ) = (fields[5], fields[6], fields[8], fields[11]) else {
+                w.malformed = true
+                return
+            }
+            recipe_primitive(
+                mut w,
+                RecipeNode(kind, row),
+                [value_arg(price), value_arg(size)],
+                made,
+                None,
+            )
+        },
+        Octet(45) => {
+            let (
+                Address(at),
+                Value(price),
+                Value(overflow),
+                Octet(change),
+            ) = (fields[1], fields[4], fields[6], fields[7]) else {
+                w.malformed = true
+                return
+            }
+            let charge = source.closed_ops.ChargeSpec(amount: price, overflow: Some(overflow))
+            emit_inst(
+                mut w,
+                source.closed_ops.ChargeEnter(at, made[0], made[1], charge, change != 0),
+            )
+        },
+        Octet(46) | Octet(47) => {
+            let Address(at) = fields[1] else {
+                w.malformed = true
+                return
+            }
+            if fields[0] == Octet(46) {
+                emit_inst(mut w, source.closed_ops.ChargeLive(at, made[0]))
+            } else {
+                emit_inst(mut w, source.closed_ops.ChargeRefund(at))
+            }
+        },
+        _ => {
+            w.malformed = true
+        },
+    }
+    return
 }
 
 fn emit_call_form(
@@ -241,9 +413,7 @@ fn emit_call_form(
     results: List[u32],
     fail: Option[u32],
 ) {
-    if opened_form(mut w) {
-        form_call(mut w.forms[w.here], take callee, args, results, fail)
-    }
+    recipe_primitive(mut w, RecipeCall(take callee), args, results, fail)
     return
 }
 
@@ -259,14 +429,12 @@ fn normal_runtime(
 }
 
 fn refuse_form(mut w: Writer, take problem: String) {
-    if opened_form(mut w) {
-        form_refused(mut w.forms[w.here], take problem)
-    }
+    recipe_primitive(mut w, RecipeRefusal(take problem), [], [], None)
     return
 }
 
 fn emit_descriptor(mut w: Writer, dst: u32, wrapper: u32, index: u32) {
-    emit_form(mut w, [dst], [Octet(3), Value(dst), Callee(wrapper), StaticRef(index), Octet(0)])
+    recipe_primitive(mut w, RecipeDescriptor(wrapper, index), [], [dst], None)
     return
 }
 
@@ -314,16 +482,8 @@ fn emit_primitive(
     return
 }
 
-fn normal_inst(mut w: Writer, inst: source.closed_ops.Inst) {
-    let mut b = replace(mut w.forms[w.here], empty_form())
-    b.instructions += 1
-    form_inst(w, mut b, inst)
-    w.forms[w.here] = take b
-    return
-}
-
 // CoreIR numbers its instructions apart from a typed body, and states each call as a row.
-fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
+fn form_inst(body: RecipeBody, site: RecipeSite, mut b: CoreBlock, inst: source.closed_ops.Inst) {
     match inst {
         Const(dst, bits) => {
             ir.push(mut b.fields, Octet(0))
@@ -391,6 +551,27 @@ fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
         Store(at, v) => ir.extend(mut b.fields, [Octet(13), Address(at), Value(v)]),
         SlotLive(id) => ir.extend(mut b.fields, [Octet(14), Slot(id)]),
         SlotDead(id) => ir.extend(mut b.fields, [Octet(15), Slot(id)]),
+        MaskBit(dst, mask, field, set) => {
+            ir.push(mut b.fields, Octet(16))
+            form_result(mut b, dst)
+            ir.extend(
+                mut b.fields,
+                [
+                    Value(mask),
+                    Count(field),
+                    Octet(
+                        if set {
+                            1u8
+                        } else {
+                            0u8
+                        },
+                    ),
+                ],
+            )
+        },
+        Call(PrimitiveCall(code, _), id, args, results, fail) if code == RECIPE_PRIMITIVE => {
+            form_primitive(mut b, site.primitives[int.widen(id)], args, results, fail)
+        },
         Call(
             callee,
             signature,
@@ -408,7 +589,7 @@ fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
             form_result(mut b, dst)
             form_result(mut b, available)
             form_flag(mut b, entry)
-            form_create_kind(w, mut b, kind)
+            form_create_kind(body, mut b, kind)
             match site {
                 SiteHeap(place) => ir.push(mut b.fields, Octet(place)),
                 SiteRegion(v) => ir.extend(mut b.fields, [Octet(2), Value(v)]),
@@ -434,6 +615,28 @@ fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
             )
         },
         Discard(v, price) => ir.extend(mut b.fields, [Octet(20), Value(v), Value(price)]),
+        ChargeEnter(at, active, available, charge, change) => {
+            ir.extend(mut b.fields, [Octet(45), Address(at)])
+            form_result(mut b, active)
+            form_result(mut b, available)
+            ir.push(mut b.fields, Value(charge.amount))
+            form_operand(mut b, charge.overflow)
+            ir.push(
+                mut b.fields,
+                Octet(
+                    if change {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                ),
+            )
+        },
+        ChargeLive(at, dst) => {
+            ir.extend(mut b.fields, [Octet(46), Address(at)])
+            form_result(mut b, dst)
+        },
+        ChargeRefund(at) => ir.extend(mut b.fields, [Octet(47), Address(at)]),
         Copy(dst, from, length, overlap, raw) => {
             ir.extend(
                 mut b.fields,
@@ -486,10 +689,15 @@ fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
         ) => ir.extend(mut b.fields, [Octet(28), Value(d), Value(r), Value(x), Value(y), Value(n)]),
         Drop(at, row, fail) => {
             ir.extend(mut b.fields, [Octet(31), Address(at)])
-            form_shape(w, mut b, row)
+            form_shape(body, mut b, row)
             form_failure(mut b.fields, mut b.successors, fail)
         },
         Share(dst, node, kind) => {
+            ir.push(mut b.fields, Octet(32))
+            form_result(mut b, dst)
+            ir.extend(mut b.fields, [Value(node), Octet(kind)])
+        },
+        Unique(dst, node, kind) => {
             ir.push(mut b.fields, Octet(34))
             form_result(mut b, dst)
             ir.extend(mut b.fields, [Value(node), Octet(kind)])
@@ -528,6 +736,7 @@ fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
             v,
             n,
         ) => ir.extend(mut b.fields, [Octet(42), Address(at), Value(v), Value(n)]),
+        Invariant(x, y) => ir.extend(mut b.fields, [Octet(48), Value(x), Value(y)]),
         Point(None) => ir.push(mut b.fields, Octet(50)),
         ClosureInit(
             at,
@@ -610,8 +819,60 @@ fn form_inst(w: Writer, mut b: NormalBlock, inst: source.closed_ops.Inst) {
     }
 }
 
+fn form_primitive(
+    mut b: CoreBlock,
+    op: RecipePrimitive,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail: Option[u32],
+) {
+    match op {
+        RecipeCall(row) => form_call(mut b, ir.dup(row), args, results, fail),
+        RecipeDescriptor(wrapper, index) => {
+            ir.push(mut b.fields, Octet(3))
+            form_result(mut b, results[0])
+            ir.extend(mut b.fields, [Callee(wrapper), StaticRef(index), Octet(0)])
+        },
+        RecipeStackCheck => {
+            ir.push(mut b.fields, Octet(49))
+            form_failure(mut b.fields, mut b.successors, fail)
+        },
+        RecipeStride(row) => {
+            ir.push(mut b.fields, Octet(39))
+            form_result(mut b, results[0])
+            ir.extend(mut b.fields, [Octet(0), Element(row)])
+        },
+        RecipeSize(row, prefix) => {
+            ir.push(mut b.fields, Octet(39))
+            form_result(mut b, results[0])
+            ir.extend(mut b.fields, [Octet(2), Shape(row), Bits(prefix)])
+        },
+        RecipeNode(kind, row) => {
+            ir.push(mut b.fields, Octet(19))
+            form_result(mut b, results[0])
+            form_result(mut b, results[1])
+            ir.extend(
+                mut b.fields,
+                [
+                    Octet(0),
+                    Octet(0),
+                    Octet(kind),
+                    Shape(row),
+                    Octet(0),
+                    Value(args[0].id),
+                    Octet(0),
+                    Octet(0),
+                    Value(args[1].id),
+                    Bits(8),
+                ],
+            )
+        },
+        RecipeRefusal(problem) => form_refused(mut b, ir.dup(problem)),
+    }
+}
+
 fn form_call_inst(
-    mut b: NormalBlock,
+    mut b: CoreBlock,
     callee: source.closed_ops.CallCallee,
     signature: u32,
     args: List[source.closed_ops.CallArg],
@@ -639,24 +900,24 @@ fn form_call_inst(
     form_call(mut b, take row, args, results, fail)
 }
 
-fn form_create_kind(w: Writer, mut b: NormalBlock, kind: source.closed_ops.CreateKind) {
+fn form_create_kind(body: RecipeBody, mut b: CoreBlock, kind: source.closed_ops.CreateKind) {
     match kind {
         CreateSeq(15, storage, _) => ir.extend(mut b.fields, [Octet(0), Storage(storage)]),
         CreateSeq(4, _, _) => ir.extend(mut b.fields, [Octet(0), Octet(3), Octet(0), Octet(6)]),
         CreateSeq(..) => form_refused(mut b, "unsupported sequence element"),
         CreateBox(row) => {
             ir.push(mut b.fields, Octet(1))
-            form_shape(w, mut b, row)
+            form_shape(body, mut b, row)
         },
         CreateRegionBuf => ir.push(mut b.fields, Octet(2)),
         CreateResource(grant, row) => {
             ir.extend(mut b.fields, [Octet(3), Bits(grant)])
-            form_shape(w, mut b, row)
+            form_shape(body, mut b, row)
         },
     }
 }
 
-fn form_carrier(mut b: NormalBlock, held: source.closed_ops.CarrierInit) {
+fn form_carrier(mut b: CoreBlock, held: source.closed_ops.CarrierInit) {
     match held {
         CarrierEmpty => ir.push(mut b.fields, Octet(0)),
         CarrierRaw(
@@ -681,8 +942,7 @@ fn form_carrier(mut b: NormalBlock, held: source.closed_ops.CarrierInit) {
     }
 }
 
-fn normal_term(mut w: Writer, term: source.closed_ops.Term) {
-    let mut b = replace(mut w.forms[w.here], empty_form())
+fn form_term(mut b: CoreBlock, term: source.closed_ops.Term) {
     match term {
         Jump(edge) => {
             ir.push(mut b.fields, Octet(0))
@@ -730,8 +990,6 @@ fn normal_term(mut w: Writer, term: source.closed_ops.Term) {
         },
         Propagate => ir.push(mut b.fields, Octet(6)),
     }
-    w.forms[w.here] = take b
-    return
 }
 
 type Numbering {
@@ -803,19 +1061,23 @@ type Plan {
 }
 
 // Give the blocks that an edge reaches from the entry, in depth-first order.
-fn plan_blocks(mut w: Writer, mut p: Plan) -> Result[List[NormalBlock], String] {
+fn plan_blocks(body: RecipeBody, mut p: Plan) -> Result[List[CoreBlock], String] {
     let mut queue: List[u32] = [0u32]
-    let mut blocks: List[NormalBlock] = ir.empty_list()
+    let mut blocks: List[CoreBlock] = ir.empty_list()
     while let Some(id) = ir.pop(mut queue) {
         if option.is_some(ir.map_get(p.blocks.ids, id)) {
             continue
         }
         let _ = number_row(mut p.blocks, id)
         let at: u64 = int.widen(id)
-        if w.malformed || !w.sealed[at] {
-            return Error("unfinished checked block")
+        let block = view body.typed.blocks[at]
+        let mut b = empty_core_block()
+        core_params_form(mut b, block.params)
+        for inst in block.insts {
+            form_inst(body, body.sites[at], mut b, inst)
         }
-        let mut b = replace(mut w.forms[at], empty_form())
+        b.instructions = ir.narrow(list.len(block.insts))
+        form_term(mut b, block.term)
         if let Some(problem) = b.problem {
             return Error(ir.dup(problem))
         }
@@ -853,11 +1115,11 @@ fn use_core(m: source.syntax.Module, c: check.Checked, mut w: Writer, x: source.
 }
 
 // The numbered core functions that reached blocks use, in the order of those blocks.
-fn core_used(w: Writer, p: Plan) -> List[String] {
+fn core_used(body: RecipeBody, p: Plan) -> List[String] {
     let mut names: List[String] = ir.empty_list()
     for id in p.blocks.order {
-        for (at, name) in w.core_uses {
-            if at == id && !list.contains(names, name) {
+        for name in body.sites[int.widen(id)].core {
+            if !list.contains(names, name) {
                 ir.push(mut names, ir.dup(name))
             }
         }
@@ -876,7 +1138,7 @@ fn core_numbers(names: List[String]) -> List[u32] {
 }
 
 // A use row has no operands and does nothing, so the entry block names each function once.
-fn declare_core(mut entry: NormalBlock, names: List[String], mut p: Plan) {
+fn declare_core(mut entry: CoreBlock, names: List[String], mut p: Plan) {
     let count: u32 = ir.narrow(list.len(names))
     let mut at = 0u64
     let mut fields: List[Atom] = ir.empty_list()
