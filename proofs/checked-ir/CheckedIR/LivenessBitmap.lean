@@ -124,6 +124,8 @@ private theorem tail_mask_eval (n w : UInt64) (h1 : 1 ≤ w.toNat)
     (hlo : 64 * (w.toNat - 1) ≤ n.toNat) (hhi : n.toNat ≤ 64 * w.toNat) :
     evalBody tailMaskBody 64 [n, w] = .returned [UInt64.ofNat (tailRef n.toNat w.toNat)] := by
   unfold tailRef
+  have used_fits (offset : Nat) : n.toNat - offset ≤ 2 ^ 64 - 1 :=
+    Nat.le_trans (Nat.sub_le _ _) (Nat.le_sub_one_of_lt n.toNat_lt)
   sym_eval
 
 private theorem minimumWords_wordsRef {n : Nat} (hn : n < 2 ^ 64) :
