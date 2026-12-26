@@ -24,8 +24,8 @@
 
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 # bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
-# Only the boot thread keeps any. HEAP_SCRATCH_1 tracks the one larger mapping a growing
-# list may take until it reaches that size. The entire mapping still counts against the cap.
+# Only the boot thread keeps any. HEAP_SCRATCH_1 counts the full lengths of larger
+# mappings lent to growing lists. Bit 0 of each such page-aligned length marks the loan.
 .equ CACHE, 1552
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 96 << 20
@@ -548,6 +548,10 @@
     jmp .Loutermost\@
 .Lroom\@:
     not \room
+    sub \room, [\state + HEAP_SCRATCH_1]
+    jnc .Lroom_left\@
+    xor \room, \room
+.Lroom_left\@:
 .endm
 
 # r8 is the state, rdx the nonzero slot byte count.
@@ -765,27 +769,43 @@
     .if \grow
     resize_list .Lseek_first\@, .Lcommit\@, \caller
 .Lseek_first\@:
+    xor r10d, r10d
     .endif
     mov rcx, [rdi + CACHE]
 .Lseek\@:
     test rcx, rcx
+    .if \grow
+    je .Lsearched\@
+    .else
     je .Lmap\@
+    .endif
     lea rdx, [rdi + rcx + CACHE]
     sub rcx, 16
     cmp [rdx + 8], r8
     .if \grow
-    # A growing list can use the same backing through successive logical doublings.
+    # Prefer the newest exact hit, then the smallest larger backing for a growing list.
     jb .Lseek\@
     je .Ltake_mapping\@
+    test r10, r10
+    je .Lbetter\@
+    mov rax, [rdx + 8]
+    cmp rax, [r10 + 8]
+    jae .Lseek\@
+.Lbetter\@:
+    mov r10, rdx
+    jmp .Lseek\@
+.Lsearched\@:
+    test r10, r10
+    je .Lmap\@
     mov rax, [r15]
     test rax, rax
-    je .Lseek\@
-    mov rax, [rdi + HEAP_SCRATCH_1]
-    test rax, rax
-    jne .Lseek\@
-    mov rax, [rdx]
-    mov [rdi + HEAP_SCRATCH_1], rax
+    je .Lmap\@
+    mov rdx, r10
     mov r8, [rdx + 8]
+    add [rdi + HEAP_SCRATCH_1], r8
+    mov rax, [rdx]
+    lea r10, [r8 + 1]
+    mov [rax], r10
     .else
     jne .Lseek\@
     .endif
@@ -1027,6 +1047,17 @@
 .Lrefunded\@:
 .endm
 
+# Called on final release or when the logical backing has reached the borrowed size.
+.macro end_loan base, length, state
+    mov \length, [\base]
+    and \length, -2
+    cmp [\base], \length
+    je .Lregular\@
+    sub [\state + HEAP_SCRATCH_1], \length
+    mov [\base], \length
+.Lregular\@:
+.endm
+
 # Only a release with give=1 looks whether to give pages back. The others count for it.
 .macro release known=0, give=0
     .if \known == 0
@@ -1121,23 +1152,15 @@
     bts qword ptr [rdi], DEAD_BIT
 .endif
     sub rdi, 16
-    mov rsi, [rdi]
+    end_loan rdi, rsi, r11
     mov eax, STATE
     cmp r11, rax
     jne .Lreturn\@
     mov r8, r11
-    cmp [r8 + HEAP_SCRATCH_1], rdi
-    jne .Lkeep\@
-    xor ecx, ecx
-    mov [r8 + HEAP_SCRATCH_1], rcx
 .Lkeep\@:
     cache_room r8, rax, rcx
     mov ecx, CACHE_LIMIT
-    mov rdx, [r8 + HEAP_SCRATCH_1]
-    test rdx, rdx
-    je .Lcapacity\@
-    sub rcx, [rdx]
-.Lcapacity\@:
+    sub rcx, [r8 + HEAP_SCRATCH_1]
     cmp rax, rcx
     cmova rax, rcx
     cmp rsi, rax
@@ -1319,13 +1342,15 @@
     cmp rdx, 1
     jne \fallback
     sub rax, 32
-    cmp [rax], r8
+    mov rdx, [rax]
+    and rdx, -2
+    cmp rdx, r8
     ja .Lresized\@
     je .Lfilled\@
     mov r9, rdi
     mov rdi, rax
     push rsi
-    mov rsi, [rax]
+    mov rsi, rdx
     mov rdx, r8
     mov r10d, MREMAP_MAYMOVE
     mov eax, SYS_mremap
@@ -1337,14 +1362,10 @@
     movabs rcx, -4096
     cmp rax, rcx
     ja \fallback
-    mov [rax], r8
 .Lfilled\@:
-    mov rdx, [r15]
-    sub rdx, 32
-    cmp [rdi + HEAP_SCRATCH_1], rdx
-    jne .Lresized\@
-    xor edx, edx
-    mov [rdi + HEAP_SCRATCH_1], rdx
+    # Even after a move the old length survives in the first word of the new mapping.
+    end_loan rax, rdx, rdi
+    mov [rax], r8
 .Lresized\@:
     mov [rdi + 24], r11
     mov r11, rdi

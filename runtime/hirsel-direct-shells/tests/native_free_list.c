@@ -403,7 +403,8 @@ static void audit(Word id, const struct Object *held, Word count) {
         assert(items[-1] == o->charge);
         if ((items[-2] & 255) == 255) {
             assert(items[-2] >> 56 == (id ? 192 | id : 0));
-            assert(items[-3] == 1 && items[-4] % 4096 == 0);
+            assert(items[-3] == 1 && (items[-4] & ~1ULL) % 4096 == 0);
+            if (id || !o->stride) assert(!(items[-4] & 1));
             continue;
         }
         assert(block_at(blocks, n, (Word)(items - 2))->live);
@@ -679,8 +680,13 @@ static void growth_charges(void) {
 }
 
 static void shared_growth(void) {
+    struct Out spare = map_alloc(2 << 20, 0);
+    assert(!spare.status && !heap_free((void *)spare.value).status);
     struct Object a = take_list(16, 8, 41), b = take_list(16, 8, 41);
-    push(&a, 32768);
+    push(&a, 1);
+    push(&a, 32767);
+    const Word borrowed = state[OVERSIZE_W];
+    assert(a.at[0] == spare.value && borrowed > (2 << 20));
     memcpy(b.at, a.at, 3 * sizeof(Word));
     b.items = a.items;
     b.charge = a.charge;
@@ -695,9 +701,9 @@ static void shared_growth(void) {
     check(&b);
     ((Word *)a.at[0])[1]--;
     drop(&a);
-    assert(state[LIMIT_W] == b.charge);
+    assert(state[LIMIT_W] == b.charge && state[OVERSIZE_W] == borrowed);
     drop(&b);
-    assert(!state[LIMIT_W] && state[CACHE_W] == 32);
+    assert(!state[LIMIT_W] && state[CACHE_W] == 32 && !state[OVERSIZE_W]);
     empty_boot();
 }
 
@@ -761,25 +767,96 @@ static void mapping_pressure(void) {
 }
 
 static void bounded_spare(void) {
-    struct Out medium = map_alloc(16 << 20, 0), large = map_alloc(64 << 20, 0);
-    assert(!medium.status && !large.status);
+    const Word root = 96 << 20;
+    state[ROOT_LIMIT_W] = root;
+    state[LIMIT_W] = ~root;
+    struct Out exact = map_alloc(512 << 10, 0), medium = map_alloc(16 << 20, 0);
+    struct Out large = map_alloc(64 << 20, 0);
+    assert(!exact.status && !medium.status && !large.status);
+    const Word m = ((Word *)medium.value)[-4], l = ((Word *)large.value)[-4];
+    heap_free((void *)exact.value);
     heap_free((void *)medium.value);
     heap_free((void *)large.value);
-    assert(state[CACHE_W] == 32 && state[CACHE_W + 1] <= KEPT);
+    assert(state[CACHE_W] == 48 && state[CACHE_W + 1] <= KEPT);
+    struct Object hit = take_list(8, 8, 3);
+    push(&hit, 1);
+    push(&hit, 65535);
+    assert(hit.at[0] == exact.value && !state[OVERSIZE_W]);
     struct Object a = take_list(8, 8, 1), b = take_list(8, 8, 2);
     push(&a, 1);
     push(&b, 1);
     push(&a, 65535);
+    assert(a.at[0] == medium.value && state[OVERSIZE_W] == m);
     push(&b, 65535);
-    assert(a.at[0] == large.value && state[OVERSIZE_W] == large.value - 32);
-    assert(b.at[0] != medium.value && ((Word *)b.at[0])[-4] < (1 << 20));
-    struct Out extra = map_alloc(32 << 20, 0);
+    assert(b.at[0] == large.value && state[OVERSIZE_W] == m + l && !state[CACHE_W]);
+    drop(&hit);
+    assert(state[CACHE_W + 1] && state[CACHE_W + 1] + m + l <= KEPT);
+    struct Out extra = map_alloc(8 << 20, 0);
     assert(!extra.status && !heap_free((void *)extra.value).status);
     unmapped(extra.value - 32);
-    drop(&b);
-    assert(state[CACHE_W + 1] + ((Word *)a.at[0])[-4] <= KEPT);
+    struct Object pressure = take(8, 6 << 20, 17);
+    assert(!state[CACHE_W] && state[OVERSIZE_W] == m + l);
+    unmapped(exact.value - 32);
+    drop(&pressure);
+    const Word charge = state[LIMIT_W];
+    state[LIMIT_W] = ~(Word)1024;
+    assert(list_reserve(a.at, 8, 1, 8, 4).status == 7);
+    assert(state[LIMIT_W] == ~(Word)1024 && state[OVERSIZE_W] == m + l);
+    assert(a.at[0] == medium.value && a.at[1] == a.items && a.at[2] == a.items);
+    state[LIMIT_W] = charge;
+    check(&a);
+    push(&a, 1);
+    assert(state[OVERSIZE_W] == m + l);
+    push(&a, (m >> 3) - a.items);
+    assert(state[OVERSIZE_W] == l && ((Word *)a.at[0])[-4] > m);
     drop(&a);
-    assert(!state[OVERSIZE_W] && state[CACHE_W + 1] <= KEPT && !state[LIMIT_W]);
+    assert(state[CACHE_W + 1] + l <= KEPT);
+    drop(&b);
+    assert(!state[OVERSIZE_W] && state[CACHE_W + 1] <= KEPT && state[LIMIT_W] == ~root);
+    empty_boot();
+}
+
+static void overlapping_growth(void) {
+    const Word strides[] = {40, 48, 56, 64, 80};
+    enum { N = sizeof strides / sizeof *strides };
+    struct Object lists[N];
+    Word addresses[N], lengths[N], total = 0;
+    struct rusage warm, after;
+    for (Word round = 0; round < 6; round++) {
+        Word outstanding = 0;
+        for (Word i = 0; i < N; i++) {
+            lists[i] = take_list(strides[i], strides[i] / 2, (round + 1) << 40 | i << 32);
+            push(&lists[i], 2048);
+            push(&lists[i], 6144);
+            if (round) {
+                outstanding += lengths[i];
+                assert(lists[i].at[0] == addresses[i]);
+                assert(state[OVERSIZE_W] == outstanding);
+                assert(state[CACHE_W + 1] + outstanding == total);
+            }
+        }
+        for (Word i = 0; i < N; i++) {
+            push(&lists[i], 8192);
+            assert(state[OVERSIZE_W] == outstanding);
+        }
+        for (Word i = N; i--;) {
+            push(&lists[i], 16384);
+            if (!round) {
+                addresses[i] = lists[i].at[0];
+                lengths[i] = ((Word *)addresses[i])[-4];
+                total += lengths[i];
+            } else {
+                outstanding -= lengths[i];
+                assert(lists[i].at[0] == addresses[i]);
+            }
+            assert(state[OVERSIZE_W] == outstanding);
+            drop(&lists[i]);
+        }
+        assert(!state[LIMIT_W] && state[CACHE_W] == N * 16 && state[CACHE_W + 1] == total);
+        if (!round) assert(!getrusage(RUSAGE_SELF, &warm));
+    }
+    assert(!getrusage(RUSAGE_SELF, &after));
+    assert(after.ru_minflt - warm.ru_minflt < (long)(total / 4096 / 8));
     empty_boot();
 }
 
@@ -1436,6 +1513,7 @@ int main(void) {
     refuse_syscall(SYS_mremap);
     mapping_pressure();
     bounded_spare();
+    overlapping_growth();
     reuse_large_list();
     borrowed_growth();
     returned_pages();
