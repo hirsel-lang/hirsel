@@ -1249,6 +1249,7 @@ static void nested_names(Word ctx, Word dir, Word ro) {
     Buffer inside = {"full/leaf/up/ref", 16, 0};
     Buffer refused[] = {{"door/safe", 9, 0}, {"full/up/safe", 12, 0}, {"../outside/safe", 15, 0}, {"full/../kept", 12, 0}, {"full/..", 7, 0},
                         {"/tmp", 4, 0}, {"full//inner", 11, 0}, {"full/./inner", 12, 0}, {"full/", 5, 0},
+                        {"abcdefgh/../kept", 16, 0}, {"abcdefgh\0ij", 11, 0},
                         {"full/in\0er", 10, 0}, {"kept/x", 6, 0}, {"..", 2, 0}, {"", 0, 0}};
     unsigned fds = count_open_fds();
     assert(!mkdir("full/leaf", 0700) && !symlink("../../outside", "full/up"));
