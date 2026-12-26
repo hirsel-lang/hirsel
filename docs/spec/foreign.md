@@ -1144,8 +1144,9 @@ foreign: Some([
   import bindings, belong to canonical package content and the recipe.
 
 The compiler reads `symbols`, `file`, `sha256`, `imports`, `instances`, `export`,
-`byte_results`, `imported_memory` and `allocator`. Explicit `memory`, `initialize`
-and `loans` settings remain refused until their corresponding lowering is enabled.
+`byte_results`, `imported_memory`, `allocator`, `memory`, `initialize` and `loans`.
+All Wasm row settings are carried through canonical content, admission, lowering
+and direct execution.
 The compiler checks the declared region when it reads the binding and checks
 the selected import, heap base and active data against the pinned module.
 The [allocator fixture](../../core/programs/wasm_laws/allocator/hirsel.hdata)
