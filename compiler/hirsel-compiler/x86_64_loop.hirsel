@@ -213,7 +213,7 @@ fn local_spills(
     take changes
 }
 
-pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch) {
+pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch, v3: bool) {
     let mut candidates: List[u64] = []
     for i in 0u64 .. list.len(p.blocks) {
         let ops = view p.blocks[i].ops
@@ -241,6 +241,9 @@ pkg fn keep_spills(mut p: machine.Plan, mut scratch: BackendScratch) {
     let mut ins: List[u64] = []
     find_live_ins(p, mut ins, mut scratch)
     for i in candidates {
+        if v3 {
+            allocate_shifts(mut p, ins, facts, i)
+        }
         spill_block(mut p, ins, facts, i)
     }
 }
@@ -466,4 +469,391 @@ fn pad_loop(mut a: Asm, prefix: u64) -> Result[(), EncodeFault] {
         left -= list.len(code)
     }
     Ok(())
+}
+
+// A straight-line sequence of word operations. Name zero means no operand,
+// names 1..16 are the incoming GPRs. Copies and private spill slots alias names.
+type ShiftValue: plain {
+    left: u64,
+    right: u64,
+    uses: u64,
+    reg: u8,
+}
+
+type ShiftRun {
+    values: List[ShiftValue],
+    names: Inline[u64, 16],
+    slots: Map[u64, u64],
+    writes: u64,
+}
+
+fn shift_gp(r: u8) -> bool {
+    r < 16 && r != machine.RBP && r != machine.RSP
+}
+
+fn shift_word(mut run: ShiftRun, o: machine.Op) -> bool {
+    let (dst, a, b) = match o {
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if shift_gp(d) && shift_gp(s) => {
+            run.names[int.widen(d)] = run.names[int.widen(s)]
+            run.writes = run.writes | reg_bit(d)
+            return true
+        }
+        machine.Move(dst: machine.Slot(s), src: machine.Reg(r)) if shift_gp(r) => {
+            let v = run.names[int.widen(r)]
+            ir.map_insert(mut run.slots, s, v)
+            return true
+        }
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) if shift_gp(d) => {
+            let Some(v) = ir.map_get(run.slots, s) else {
+                return false
+            }
+            run.names[int.widen(d)] = v
+            run.writes = run.writes | reg_bit(d)
+            return true
+        }
+        machine.LoadAt(
+            dst: d,
+            at: x,
+            ..,
+        ) if shift_gp(d) && shift_gp(x.base) && shift_gp(x.index) => {
+            (d, run.names[int.widen(x.base)], run.names[int.widen(x.index)])
+        }
+        machine.ArithSlot(dst: d, slot: s, ..) if shift_gp(d) => {
+            let Some(v) = ir.map_get(run.slots, s) else {
+                return false
+            }
+            (d, run.names[int.widen(d)], v)
+        }
+        machine.Arith(
+            dst: d,
+            src: s,
+            ..,
+        ) if shift_gp(d) && shift_gp(s) => (d, run.names[int.widen(d)], run.names[int.widen(s)]),
+        machine.ArithImm(dst: d, ..)
+            | machine.ShiftImm(dst: d, count: 0 ..= 63, ..) if shift_gp(d) => {
+            (d, run.names[int.widen(d)], 0u64)
+        }
+        machine.Shift(dst: d, ..) if shift_gp(d) => {
+            (d, run.names[int.widen(d)], run.names[int.widen(machine.RCX)])
+        }
+        _ => return false,
+    }
+    let id = list.len(run.values)
+    run.values[a].uses += 1
+    if b != 0 {
+        run.values[b].uses += 1
+    }
+    ir.push(mut run.values, ShiftValue(left: a, right: b, uses: 0, reg: machine.NO_REG))
+    run.names[int.widen(dst)] = id
+    run.writes = run.writes | reg_bit(dst)
+    true
+}
+
+fn shift_release(mut values: List[ShiftValue], i: u64, mut free: u64) {
+    if i == 0 {
+        return
+    }
+    values[i].uses -= 1
+    if values[i].uses == 0 {
+        free = free | reg_bit(values[i].reg)
+    }
+}
+
+fn shift_move(mut out: List[machine.Op], dst: u8, src: u8) {
+    if dst != src {
+        ir.push(mut out, machine.Move(dst: machine.Reg(dst), src: machine.Reg(src)))
+    }
+}
+
+// Keep the original operation order. A last use releases its register before
+// selection, subject to the two-address constraints of the operation.
+fn allocate_shift_word(
+    op: machine.Op,
+    mut values: List[ShiftValue],
+    i: u64,
+    mut free: u64,
+    bank: u64,
+    mut out: List[machine.Op],
+) -> bool {
+    let v = values[i]
+    let a = values[v.left].reg
+    let b = values[v.right].reg
+    let cx = reg_bit(machine.RCX)
+    let r11 = reg_bit(machine.R11)
+    let saved = free & cx == 0 && b != machine.RCX
+    shift_release(mut values, v.left, mut free)
+    shift_release(mut values, v.right, mut free)
+    // Leave CX for a count where possible. If it holds a live value, the
+    // save/count/shift/restore sequence is a single BMI2 op when R11 is dead.
+    let mut choices = free & bank & ~cx
+    if a == machine.RCX || choices == 0 {
+        choices = choices | (free & bank & cx)
+    }
+    let mut swap = false
+    match op {
+        machine.Shift(..) => {
+            if saved {
+                if free & r11 == 0 || a == machine.R11 || b == machine.R11 {
+                    return false
+                }
+                choices = choices & ~r11
+            }
+            choices = choices & ~cx
+            if a != b {
+                choices = choices & ~reg_bit(b)
+            }
+        }
+        machine.Arith(op: op, ..) | machine.ArithSlot(op: op, ..) if a != b => {
+            if op == machine.Sub {
+                choices = choices & ~reg_bit(b)
+            } else if choices & reg_bit(a) == 0 && choices & reg_bit(b) != 0 {
+                swap = true
+            }
+        }
+        _ => {}
+    }
+    if choices == 0 {
+        return false
+    }
+    let dst = if swap {
+        b
+    } else if choices & reg_bit(a) != 0 {
+        a
+    } else {
+        ir.narrow(int.trailing_zeros(choices))
+    }
+    if let machine.LoadAt(at: addr, width: w, signed: s, ..) = op {
+        let mut x = addr
+        x.base = a
+        x.index = b
+        ir.push(mut out, machine.LoadAt(dst: dst, at: x, width: w, signed: s))
+    } else {
+        shift_move(
+            mut out,
+            dst,
+            if swap {
+                b
+            } else {
+                a
+            },
+        )
+        match op {
+            machine.Shift(op: op, ..) => {
+                if saved {
+                    shift_move(mut out, machine.R11, machine.RCX)
+                }
+                shift_move(mut out, machine.RCX, b)
+                ir.push(mut out, machine.Shift(op: op, dst: dst))
+                if saved {
+                    shift_move(mut out, machine.RCX, machine.R11)
+                }
+            }
+            machine.ShiftImm(op: op, count: n, ..) => {
+                ir.push(mut out, machine.ShiftImm(op: op, dst: dst, count: n))
+            }
+            machine.ArithImm(op: op, imm: n, ..) => {
+                ir.push(mut out, machine.ArithImm(op: op, dst: dst, imm: n))
+            }
+            machine.Arith(op: op, ..) | machine.ArithSlot(op: op, ..) => {
+                ir.push(
+                    mut out,
+                    machine.Arith(
+                        op: op,
+                        dst: dst,
+                        src: if swap {
+                            a
+                        } else {
+                            b
+                        },
+                    ),
+                )
+            }
+            _ => return false,
+        }
+    }
+    values[i].reg = dst
+    if v.uses != 0 {
+        free = free & ~reg_bit(dst)
+    }
+    true
+}
+
+fn allocate_shift_run(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    start: u64,
+    end: u64,
+    live: u64,
+    facts: SlotFacts,
+) -> Option[List[machine.Op]] {
+    if !flags_dead(ops, end - 1) {
+        return None
+    }
+    let mut run = ShiftRun(values: [], names: [0; 16], slots: map.new(), writes: 0)
+    ir.fill(mut run.values, 17, ShiftValue(left: 0, right: 0, uses: 0, reg: machine.NO_REG))
+    for r in 0u64 .. 16 {
+        run.names[r] = r + 1
+        run.values[r + 1].reg = ir.narrow(r)
+    }
+    for j in start .. end {
+        let o = ops[j]
+        if silent(o) {
+            continue
+        }
+        if let machine.Move(dst: machine.Slot(s), ..) = o {
+            if s >= p.frame || s == p.status {
+                return None
+            }
+            if !ir.map_contains(run.slots, s) && !only_read_in(facts, ops, start, end, s) {
+                return None
+            }
+        }
+        if !shift_word(mut run, o) {
+            return None
+        }
+    }
+    // A callee-saved register is available only if this run already overwrites it.
+    let bank = run.writes
+        | machine.passes(machine.ARGS)
+        | reg_bit(machine.RAX)
+        | reg_bit(machine.R10)
+        | reg_bit(machine.R11)
+    let mut free = bank
+    for r in 0u64 .. 16 {
+        if live & reg_bit(ir.narrow(r)) != 0 {
+            run.values[run.names[r]].uses += 1
+        }
+    }
+    for r in 0u64 .. 16 {
+        if run.values[r + 1].uses != 0 {
+            free = free & ~reg_bit(ir.narrow(r))
+        }
+    }
+    let mut out: List[machine.Op] = []
+    let mut id = 17u64
+    for j in start .. end {
+        let o = ops[j]
+        if silent(o) {
+            ir.push(mut out, o)
+            continue
+        }
+        if let machine.Move(..) = o {
+            continue
+        }
+        if !allocate_shift_word(o, mut run.values, id, mut free, bank, mut out) {
+            return None
+        }
+        id += 1
+    }
+    // Restore the original live-out locations simultaneously. The parallel
+    // mover breaks cycles with R11, so exchange it with a genuinely free GPR.
+    let scratch = free & ~live & bank
+    let spare = if scratch == 0 {
+        machine.R11
+    } else {
+        ir.narrow(int.trailing_zeros(scratch))
+    }
+    let mut to: List[machine.Loc] = []
+    let mut from: List[machine.Loc] = []
+    for r in 0u64 .. 16 {
+        let d: u8 = ir.narrow(r)
+        if live & reg_bit(d) != 0 {
+            let s = run.values[run.names[r]].reg
+            if s != d {
+                if scratch == 0 {
+                    return None
+                }
+                ir.push(mut to, machine.Reg(shift_scratch(d, spare)))
+                ir.push(mut from, machine.Reg(shift_scratch(s, spare)))
+            }
+        }
+    }
+    if !list.is_empty(to) {
+        let mut moves: List[machine.Op] = []
+        direct.parallel(mut moves, take to, take from)
+        for j in 0u64 .. list.len(moves) {
+            let (d, s) = word_move(moves, j)?
+            shift_move(mut out, shift_scratch(d, spare), shift_scratch(s, spare))
+        }
+    }
+    // All pseudo-ops were retained. Count the moves needed to reconcile
+    // live-outs as well as the instructions inside the run.
+    if list.len(out) < end - start {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn shift_scratch(r: u8, spare: u8) -> u8 {
+    if r == machine.R11 {
+        spare
+    } else if r == spare {
+        machine.R11
+    } else {
+        r
+    }
+}
+
+// Limit the second allocation pass to long, straight-line runs with
+// repeated indexed loads and variable shifts under spill pressure.
+fn shift_span(ops: List[machine.Op]) -> Option[(u64, u64)] {
+    let mut start = 0u64
+    let mut shifts = 0u64
+    let mut loads = 0u64
+    let mut stores = 0u64
+    for j in 0u64 .. list.len(ops) {
+        match view ops[j] {
+            machine.Shift(..) => {
+                shifts += 1
+            }
+            machine.LoadAt(..) => {
+                loads += 1
+            }
+            machine.Move(dst: machine.Slot(_), ..) => {
+                if loads == 0 {
+                    start = j + 1
+                    shifts = 0
+                } else {
+                    stores += 1
+                }
+            }
+            machine.Move(..)
+                | machine.Arith(..)
+                | machine.ShiftImm(..)
+                | machine.ArithSlot(..)
+                | machine.ArithImm(..) => {}
+            machine.Origin(..) | machine.Term | machine.Define(..) | machine.Expect(..) => {}
+            _ => {
+                if shifts >= 4 && loads >= 4 && stores > 0 && j - start <= 2048 {
+                    return Some((start, j))
+                }
+                start = j + 1
+                shifts = 0
+                loads = 0
+                stores = 0
+            }
+        }
+    }
+    None
+}
+
+// Use the spill pass's candidate blocks, slot facts and live-in sets.
+fn allocate_shifts(mut p: machine.Plan, ins: List[u64], facts: SlotFacts, i: u64) {
+    let ops = view p.blocks[i].ops
+    let Some((start, end)) = shift_span(ops) else {
+        return
+    }
+    let mut live = entry_live(ins, i + 1)
+    let mut j = list.len(ops)
+    while j > end {
+        j -= 1
+        live = live_before(p, ins, ops, j, live)
+    }
+    if let Some(take changed) = allocate_shift_run(p, ops, start, end, live, facts) {
+        let mut out = ir.dup(ir.slice_list(ops, 0, start))
+        ir.extend(mut out, changed)
+        ir.extend(mut out, ir.slice_list(ops, end, list.len(ops)))
+        p.blocks[i].ops = take out
+    }
 }
