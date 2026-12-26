@@ -1327,6 +1327,20 @@ type EraseBackoff {
     due_ns: u64
 }
 
+// Room for the small reads: a head, a receipt, a CHECKPOINT and a MANIFEST of this size.
+const ERASE_MANIFEST_FREE: u64 = 32768
+
+// A MANIFEST read holds the object and its decoded rows. A pin with a short name takes about
+// 64 bytes in the object and 196 decoded, so the read needs a little over four times the object.
+const ERASE_MANIFEST_COPIES: u64 = 6
+
+fn erase_manifest_room(len: u64) -> u64 {
+    if len <= ERASE_MANIFEST_FREE {
+        return 0
+    }
+    int.saturating_mul(len, ERASE_MANIFEST_COPIES)
+}
+
 type EraseHeadSeen: send {
     store_id: store.StoreId,
     binding: Bytes,
@@ -1354,7 +1368,8 @@ type EraseS3Op: send =
 type EraseS3Job: send {
     ticket: u64,
     place: u64,
-    op: EraseS3Op
+    op: EraseS3Op,
+    room: u64
 }
 
 type EraseS3Val: send =
@@ -1364,7 +1379,8 @@ type EraseS3Val: send =
     | EraseTombstoneFound(platform.operator.BucketCoordinates, store.Claim)
     | EraseTombstoneErr
     | EraseRetireFound(EraseRetireSeen)
-    | EraseRetireErr
+    | EraseRetireRoom(u64)
+    | EraseRetireErr(Option[String])
 
 type EraseS3Kind: key = HeadRead | TombstoneRead | RetireRead
 
@@ -1372,7 +1388,7 @@ fn erase_s3_kind(val: EraseS3Val) -> EraseS3Kind {
     match val {
         EraseHeadFound(..) | EraseHeadNotFound | EraseHeadErr => HeadRead,
         EraseTombstoneFound(..) | EraseTombstoneErr => TombstoneRead,
-        EraseRetireFound(..) | EraseRetireErr => RetireRead,
+        EraseRetireFound(..) | EraseRetireRoom(_) | EraseRetireErr(_) => RetireRead,
     }
 }
 
@@ -1392,13 +1408,14 @@ type EraseS3Worker {
 type EraseS3Pool {
     worker: Option[EraseS3Worker],
     ticket: u64,
+    spare_room: u64,
     inflight: Map[u64, u64],
     // One step can need two kinds of read, so an answer waits until its own kind is asked for.
     ready: Map[(u64, EraseS3Kind), EraseS3Val]
 }
 
 fn erase_s3_pool_new() -> EraseS3Pool {
-    EraseS3Pool(worker: None, ticket: 0, inflight: map.new(), ready: map.new())
+    EraseS3Pool(worker: None, ticket: 0, spare_room: 0, inflight: map.new(), ready: map.new())
 }
 
 fn detach_erase_s3(mut c: Control) waits {
@@ -1408,6 +1425,7 @@ fn detach_erase_s3(mut c: Control) waits {
         let _ = task.cancel_join(take handle)
         drop(take workers)
     }
+    c.erase_s3.spare_room = 0
     c.erase_s3.inflight = map.new()
     c.erase_s3.ready = map.new()
 }
@@ -1435,6 +1453,50 @@ fn erase_place_cleanup(mut c: Control, place: u64) {
     }
 }
 
+// Without `room` the caller's own limit bounds the MANIFEST read.
+fn erase_read_retire(
+    mut client: s3.Client,
+    id: store.StoreId,
+    pair: store.Claim,
+    signed: store.horizon.SignedRetirement,
+    room: Option[u64],
+) -> EraseS3Val waits {
+    let receipt = match store.read_retirement_receipt(mut client, id, pair, HEAD_OP_MS) {
+        Ok(Some(take found)) => take found,
+        Ok(None) => return EraseRetireErr(None),
+        Error(e) => return EraseRetireErr(Some("receipt: \(store.refusal_text(e))")),
+    }
+    if receipt.retirement != signed {
+        return EraseRetireErr(None)
+    }
+    if let Some(held) = room {
+        match store.retired_manifest_len(mut client, receipt, HEAD_OP_MS) {
+            Ok(len) => {
+                let need = erase_manifest_room(len)
+                if need > held {
+                    return EraseRetireRoom(need)
+                }
+            },
+            Error(e) => return EraseRetireErr(Some("checkpoint: \(store.refusal_text(e))")),
+        }
+    }
+    match store.read_retired_horizon(mut client, receipt, HEAD_OP_MS) {
+        Ok(
+            take horizon,
+        ) => EraseRetireFound(EraseRetireSeen(
+            retirement: clone(receipt.retirement),
+            digest: receipt.digest,
+            len: receipt.len,
+            horizon: take horizon,
+        )),
+        Error(e) => EraseRetireErr(Some("horizon: \(store.refusal_text(e))")),
+    }
+}
+
+fn erase_retire_failed(mut c: Control, place: u64, why: String) {
+    platform.bucket_failed(mut c.failures, "removal retirement read (\(why))", place, None)
+}
+
 fn erase_s3_worker_task(
     take root: s3.Bucket,
     take requests: s3.Requests,
@@ -1444,7 +1506,7 @@ fn erase_s3_worker_task(
 ) waits {
     let mut client = s3.attach(take requests, None)
     while let Ok(take job) = channel.receive(jobs) {
-        let EraseS3Job(ticket, place, op: take op) = take job
+        let EraseS3Job(ticket, place, op: take op, room) = take job
         let place_bucket = platform.fleet_place_bucket(root, place)
         let _ = s3.set_prefix(mut client, clone(place_bucket.prefix))
         let val: EraseS3Val = match take op {
@@ -1467,24 +1529,17 @@ fn erase_s3_worker_task(
                     Error(_) => EraseTombstoneErr,
                 }
             },
-            EraseRetireOp(id, take pair, take signed) => {
-                match store.read_retirement_receipt(mut client, id, pair, HEAD_OP_MS) {
-                    Ok(Some(take receipt)) if receipt.retirement == signed => {
-                        match store.read_retired_horizon(mut client, receipt, HEAD_OP_MS) {
-                            Ok(
-                                take horizon,
-                            ) => EraseRetireFound(EraseRetireSeen(
-                                retirement: clone(receipt.retirement),
-                                digest: receipt.digest,
-                                len: receipt.len,
-                                horizon: take horizon,
-                            )),
-                            Error(_) => EraseRetireErr,
-                        }
-                    },
-                    _ => EraseRetireErr,
-                }
-            },
+            EraseRetireOp(
+                id,
+                take pair,
+                take signed,
+            ) => erase_read_retire(mut client, id, pair, signed, Some(room)),
+        }
+        if room != 0 {
+            // The controller lent `room` for this read. What is still in use stays here.
+            if let Error(held) = task.give_back(bytes room) {
+                let _ = task.give_back(bytes held.available)
+            }
         }
         let _ = channel.send(results, EraseS3Result(ticket, place, val: take val))
         if let Some(w) = view wake {
@@ -1511,7 +1566,28 @@ fn drain_erase_s3(mut c: Control) -> bool {
     got
 }
 
-fn dispatch_erase_s3(mut c: Control, place: u64, take op: EraseS3Op) waits {
+// Lend the worker what one MANIFEST read needs. A job that is not sent leaves its room spare.
+fn erase_worker_widen(mut c: Control, place: u64, room: u64) -> bool {
+    let more = int.saturating_sub(room, c.erase_s3.spare_room)
+    if more == 0 {
+        return true
+    }
+    let mut widened: Result[(), Capacity] = Ok(())
+    if let Some(mut w) = c.erase_s3.worker {
+        widened = task.widen(mut w.task, bytes more)
+    }
+    if let Error(short) = widened {
+        erase_retire_failed(
+            mut c,
+            place, "the MANIFEST read needs \(more) more bytes and the controller has \(short.available)",
+        )
+        return false
+    }
+    c.erase_s3.spare_room += more
+    true
+}
+
+fn dispatch_erase_s3(mut c: Control, place: u64, take op: EraseS3Op, room: u64) waits {
     if map.contains(c.erase_s3.inflight, place) {
         return
     }
@@ -1551,11 +1627,15 @@ fn dispatch_erase_s3(mut c: Control, place: u64, take op: EraseS3Op) waits {
             task: take handle,
         ))
     }
+    if !erase_worker_widen(mut c, place, room) {
+        return
+    }
     c.erase_s3.ticket += 1u64
     let ticket = c.erase_s3.ticket
     if let Some(w) = view c.erase_s3.worker {
-        if let Ok(()) = channel.try_send(w.jobs, EraseS3Job(ticket, place, op: take op)) {
+        if let Ok(()) = channel.try_send(w.jobs, EraseS3Job(ticket, place, op: take op, room)) {
             map.insert(mut c.erase_s3.inflight, place, ticket)
+            c.erase_s3.spare_room -= room
         }
     }
 }
@@ -1589,7 +1669,7 @@ fn erase_fetch_head(
     if let Some(take val) = map.remove(mut c.erase_s3.ready, (place, HeadRead)) {
         return Some(take val)
     }
-    dispatch_erase_s3(mut c, place, EraseHeadOp(expect))
+    dispatch_erase_s3(mut c, place, EraseHeadOp(expect), 0)
     None
 }
 
@@ -1625,6 +1705,7 @@ fn erase_fetch_tombstone(
         mut c,
         place,
         EraseTombstoneOp(id, clone(auth), clone(pinned), clone(retirement), clone(pool)),
+        0,
     )
     None
 }
@@ -1638,38 +1719,33 @@ fn erase_fetch_retire(
 ) -> Option[EraseS3Val] waits {
     if option.is_none(c.heads.wake) || option.is_none(c.heads.tasks) {
         let Some(take held) = take_turn_client(mut c, place) else {
-            return Some(EraseRetireErr)
+            return Some(EraseRetireErr(None))
         }
         let mut client = take held
-        let found = store.read_retirement_receipt(mut client, id, pair, HEAD_OP_MS)
-        let Ok(Some(take receipt)) = take found else {
-            return_turn_client(mut c, take client)
-            return Some(EraseRetireErr)
-        }
-        if receipt.retirement != signed {
-            return_turn_client(mut c, take client)
-            return Some(EraseRetireErr)
-        }
-        let record = store.read_retired_horizon(mut client, receipt, HEAD_OP_MS)
+        let val = erase_read_retire(mut client, id, pair, signed, None)
         return_turn_client(mut c, take client)
-        return Some(
-            match take record {
-                Ok(
-                    take horizon,
-                ) => EraseRetireFound(EraseRetireSeen(
-                    retirement: clone(receipt.retirement),
-                    digest: receipt.digest,
-                    len: receipt.len,
-                    horizon: take horizon,
-                )),
-                Error(_) => EraseRetireErr,
-            },
-        )
-    }
-    if let Some(take val) = map.remove(mut c.erase_s3.ready, (place, RetireRead)) {
+        if let EraseRetireErr(Some(why)) = val {
+            erase_retire_failed(mut c, place, why)
+        }
         return Some(take val)
     }
-    dispatch_erase_s3(mut c, place, EraseRetireOp(id, clone(pair), clone(signed)))
+    let mut room = 0u64
+    if let Some(take val) = map.remove(mut c.erase_s3.ready, (place, RetireRead)) {
+        match val {
+            EraseRetireRoom(need) => {
+                room = need
+            },
+            EraseRetireFound(..) => return Some(take val),
+            EraseRetireErr(why) => {
+                if let Some(text) = why {
+                    erase_retire_failed(mut c, place, text)
+                }
+                return Some(take val)
+            },
+            _ => (),
+        }
+    }
+    dispatch_erase_s3(mut c, place, EraseRetireOp(id, clone(pair), clone(signed)), room)
     None
 }
 
