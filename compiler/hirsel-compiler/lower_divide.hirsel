@@ -279,7 +279,135 @@ fn div_loop_blocks(f: PrFlow, idom: List[u64], n: u64) -> List[bool] {
     in_loop
 }
 
+// `(a + b) % n` takes `n` away at most once where the sum is exact and each term is below `n`.
+fn reduce_ring_sums(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let nvals: u64 = int.widen(b.values)
+    let mut sums: Map[u64, (ir.Int, u64, u64)] = map.new()
+    let mut any = false
+    for inst in b.insts {
+        match inst {
+            ir.Binary(op: ir.Add, ty: ty, result: r, left: l, right: x, ..) => {
+                ir.map_insert(mut sums, ir.value_name(r), (ty, ir.value_name(l), ir.value_name(x)))
+            }
+            ir.Binary(op: ir.Rem, ..) => {
+                any = true
+            }
+            _ => {}
+        }
+    }
+    if !any || map.is_empty(sums) || !pr_single(b, word_defs(b)) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut sites: List[(u64, u64, u64, u64, bool)] = ir.empty_list()
+    for t in f.order {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ir.Binary(op: ir.Rem, ty: ty, left: x, right: d, ..) = b.insts[i] else {
+                continue
+            }
+            if let Some((of, l, r)) = ir.map_get(sums, ir.value_name(x)) {
+                ir.push(mut sites, (t, i, l, r, of == ty && !rw_signed(ty)))
+            }
+        }
+    }
+    if list.is_empty(sites) {
+        return None
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, nvals)
+    let idom = split_idoms(f, list.len(b.blocks))
+    let s = plain_sums(b)
+    let mut facts = no_facts(b)
+    let mut none: Option[Asker] = None
+    for t in f.order {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            learn(b, s, to, mut facts, i, mut none)
+        }
+    }
+    let mut found: List[u64] = ir.empty_list()
+    for (t, i, l, r, checked) in sites {
+        let ir.Binary(ty: ty, left: x, right: d, ..) = b.insts[i] else {
+            continue
+        }
+        let n = ir.value_name(d)
+        if !checked || !facts.exact[ir.value_name(x)] {
+            let most = int.checked_add(
+                most_at(b, f, idom, s, to, facts, l, t, FACT_DEPTH),
+                most_at(b, f, idom, s, to, facts, r, t, FACT_DEPTH),
+            )
+            if most == None || option.unwrap_or(most, 0) > greatest(ty) {
+                continue
+            }
+        }
+        if rw_signed(ty) && most_at(b, f, idom, s, to, facts, n, t, FACT_DEPTH) > greatest(ty) {
+            continue
+        }
+        if below(b, f, idom, s, to, facts, Order(low: l, high: n, strict: true), t)
+            && below(b, f, idom, s, to, facts, Order(low: r, high: n, strict: true), t) {
+            ir.push(mut found, i)
+        }
+    }
+    if list.is_empty(found) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let callee = intrinsic_name(mut w, machine.SELECT_WORD)
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts) + 2 * list.len(found))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.origins) + 2 * list.len(found))
+    let mut chosen: List[bool] = ir.empty_list()
+    ir.fill(mut chosen, list.len(b.insts), false)
+    for i in found {
+        chosen[i] = true
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let orig = b.origins[i]
+            if let ir.Binary(result: r, left: x, right: n, ..) = b.insts[i] && chosen[i] {
+                let less = div_fresh(mut w)
+                let past = div_fresh(mut w)
+                div_emit(
+                    mut insts,
+                    mut origins,
+                    ir.Binary(op: ir.Sub, ty: ir.I64, result: less, left: x, right: n, fail: None),
+                    orig,
+                )
+                div_emit(
+                    mut insts,
+                    mut origins,
+                    ir.Compare(op: ir.Ge, ty: ir.U64, result: past, left: x, right: n),
+                    orig,
+                )
+                let pick = pk_call(mut w, callee, [past, less, x], r)
+                div_emit(mut insts, mut origins, pick, orig)
+            } else {
+                div_emit(mut insts, mut origins, b.insts[i], orig)
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    Some(take w)
+}
+
 fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut done = fold_order_tests(b, mut known)
+    for pass in [reduce_ring_sums, expand_divisors] {
+        let next = match view done {
+            Some(w) => pass(w, mut known),
+            None => pass(b, mut known),
+        }
+        if option.is_some(next) {
+            done = take next
+        }
+    }
+    done
+}
+
+fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut has_unsigned_div = false
     for inst in b.insts {
         if let ir.Binary(

@@ -2047,6 +2047,275 @@ fn order_predicate(
     Some(ir.Compare(op: direct, ty: ty, result: result, left: a, right: b))
 }
 
+// The fields an order over several of them settles: `later` where `tied`, and else `first`.
+type OrderNode: plain =
+    ScalarOrder(ty: ir.Int, a: ir.ValueId, b: ir.ValueId)
+    | TiedOrder(later: u64, first: u64)
+
+const ORDER_FIELDS: u64 = 8
+
+fn order_const(b: ir.Body, def: List[u64], v: ir.ValueId) -> Option[u64] {
+    let at = def[ir.value_name(v)]
+    if at == PR_NONE {
+        return None
+    }
+    match b.insts[at] {
+        ir.Const(bits: bits, ..) => Some(bits),
+        _ => None,
+    }
+}
+
+fn order_node(b: ir.Body, def: List[u64], v: u64) -> Option[OrderNode] {
+    if def[v] == PR_NONE {
+        return None
+    }
+    match b.insts[def[v]] {
+        ir.Binary(op: ir.Sub, ty: ir.I64, left: sum, right: lt, fail: None, ..) => {
+            let (add, less) = (def[ir.value_name(sum)], def[ir.value_name(lt)])
+            if add == PR_NONE || less == PR_NONE {
+                return None
+            }
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64,
+                left: one,
+                right: gt,
+                fail: None,
+                ..,
+            ) = b.insts[add] else {
+                return None
+            }
+            let more = def[ir.value_name(gt)]
+            if order_const(b, def, one) != Some(1) || more == PR_NONE {
+                return None
+            }
+            let ir.Compare(op: ir.Lt, ty: ty, left: x, right: y, ..) = b.insts[less] else {
+                return None
+            }
+            let ir.Compare(op: ir.Gt, ty: of, left: p, right: q, ..) = b.insts[more] else {
+                return None
+            }
+            if ty != of || x != p || y != q {
+                return None
+            }
+            Some(ScalarOrder(ty: ty, a: x, b: y))
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let ir.Runtime(r) = row.callee else {
+                return None
+            }
+            if row.results.len != 1 || row.args.len != 3 || !ir.spelled(b, r, machine.SELECT_WORD) {
+                return None
+            }
+            let from: u64 = int.widen(row.args.start)
+            let ir.ByValue(tied) = b.args[from] else {
+                return None
+            }
+            let ir.ByValue(later) = b.args[from + 1] else {
+                return None
+            }
+            let ir.ByValue(first) = b.args[from + 2] else {
+                return None
+            }
+            let at = def[ir.value_name(tied)]
+            if at == PR_NONE {
+                return None
+            }
+            let ir.Compare(op: ir.Eq, ty: ty, left: x, right: y, ..) = b.insts[at] else {
+                return None
+            }
+            let whole = x == first && order_const(b, def, y) == Some(1)
+                || y == first && order_const(b, def, x) == Some(1)
+            if !whole {
+                let Some(
+                    ScalarOrder(ty: of, a: p, b: q),
+                ) = order_node(b, def, ir.value_name(first)) else {
+                    return None
+                }
+                if of != ty || !(x == p && y == q || x == q && y == p) {
+                    return None
+                }
+            }
+            Some(TiedOrder(later: ir.value_name(later), first: ir.value_name(first)))
+        }
+        _ => None,
+    }
+}
+
+// How many scalar fields the order `v` compares, or nothing where some part is another word.
+fn order_width(b: ir.Body, def: List[u64], v: u64, left: u64) -> Option[u64] {
+    if left == 0 {
+        return None
+    }
+    match order_node(b, def, v)? {
+        ScalarOrder(..) => Some(1),
+        TiedOrder(later: later, first: first) => {
+            let n = order_width(b, def, first, left - 1)?
+            let m = order_width(b, def, later, left - 1)?
+            if n + m > ORDER_FIELDS {
+                return None
+            }
+            Some(n + m)
+        }
+    }
+}
+
+// Whether the order `v` is `tag`, or isn't where `negated`, as `result` or a new word.
+fn order_test(
+    mut w: ir.Body,
+    b: ir.Body,
+    def: List[u64],
+    mut made: Map[(u64, u64, bool), ir.ValueId],
+    v: u64,
+    tag: u64,
+    negated: bool,
+    result: Option[ir.ValueId],
+    origin: ir.Origin,
+) -> ir.ValueId {
+    if let Some(had) = ir.map_get(made, (v, tag, negated)) && result == None {
+        return had
+    }
+    let has_origins = !list.is_empty(b.origins)
+    let Some(node) = order_node(b, def, v) else {
+        fail("an order test lost its fields")
+    }
+    let inst = match node {
+        ScalarOrder(ty: ty, a: x, b: y) => {
+            let test = match tag {
+                0 => ir.Lt,
+                1 => ir.Eq,
+                _ => ir.Gt,
+            }
+            let op = if negated {
+                ir.opposite(test)
+            } else {
+                test
+            }
+            let r = option.unwrap_or(result, ir.ValueId(id: w.values))
+            ir.Compare(op: op, ty: ty, result: r, left: x, right: y)
+        }
+        TiedOrder(later: later, first: first) => {
+            let head = order_test(mut w, b, def, mut made, first, tag, negated, None, origin)
+            let tail = order_test(mut w, b, def, mut made, later, tag, negated, None, origin)
+            if tag == 1 {
+                let op = if negated {
+                    ir.BitOr
+                } else {
+                    ir.BitAnd
+                }
+                let r = option.unwrap_or(result, ir.ValueId(id: w.values))
+                ir.Binary(op: op, ty: ir.I64, result: r, left: head, right: tail, fail: None)
+            } else {
+                let tied = order_test(mut w, b, def, mut made, first, 1, false, None, origin)
+                let callee = intrinsic_name(mut w, machine.SELECT_WORD)
+                let r = option.unwrap_or(result, ir.ValueId(id: w.values))
+                pk_call(mut w, callee, [tied, tail, head], r)
+            }
+        }
+    }
+    let r = match result {
+        Some(r) => r,
+        None => fuse_fresh_val(mut w),
+    }
+    fuse_push_inst(mut w, inst, origin, has_origins)
+    ir.map_insert(mut made, (v, tag, negated), r)
+    r
+}
+
+// An order over several fields that only tests against one of `Less`, `Equal` and `Greater`
+// read needs no order word: each test asks the same of the fields.
+fn fold_order_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut tests: List[(u64, u64, u64, bool)] = ir.empty_list()
+    let mut def: List[u64] = ir.empty_list()
+    let mut selects = false
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee && ir.spelled(b, r, machine.SELECT_WORD) {
+            selects = true
+            break
+        }
+    }
+    if !selects {
+        return None
+    }
+    ir.fill(mut def, int.widen(b.values), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, ..) | ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => {
+                def[ir.value_name(r)] = i
+            }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                if row.results.len == 1 {
+                    def[ir.value_name(b.pool[int.widen(row.results.start)])] = i
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0u64 .. list.len(b.insts) {
+        let ir.Compare(op: op, left: l, right: x, ..) = b.insts[i] else {
+            continue
+        }
+        if op != ir.Eq && op != ir.Ne {
+            continue
+        }
+        for (v, c) in [(l, x), (x, l)] {
+            if let Some(tag) = order_const(b, def, c) && tag <= 2 {
+                if let Some(TiedOrder(..)) = order_node(b, def, ir.value_name(v)) {
+                    ir.push(mut tests, (i, ir.value_name(v), tag, op == ir.Ne))
+                    break
+                }
+            }
+        }
+    }
+    if list.is_empty(tests) || !pr_single(b, word_defs(b)) {
+        return None
+    }
+    let mut unread = pr_uses(b)
+    for (_, v, _, _) in tests {
+        unread[v] -= 1
+    }
+    let mut chosen: Map[u64, (u64, u64, bool)] = map.new()
+    for (i, v, tag, negated) in tests {
+        if unread[v] == 0 && option.is_some(order_width(b, def, v, ORDER_FIELDS)) {
+            ir.map_insert(mut chosen, i, (v, tag, negated))
+        }
+    }
+    if map.is_empty(chosen) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    ir.clear(mut w.insts)
+    ir.clear(mut w.origins)
+    let has_origins = !list.is_empty(b.origins)
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(w.insts)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let origin = if has_origins {
+                b.origins[i]
+            } else {
+                ir.origin(0, false, 0)
+            }
+            if let Some((v, tag, negated)) = ir.map_get(chosen, i) {
+                if let ir.Compare(result: r, ..) = b.insts[i] {
+                    let mut made: Map[(u64, u64, bool), ir.ValueId] = map.new()
+                    let _ = order_test(mut w, b, def, mut made, v, tag, negated, Some(r), origin)
+                }
+            } else {
+                fuse_push_inst(mut w, b.insts[i], origin, has_origins)
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    }
+    if know_flow(w, mut known) {
+        if let Some(f) = view known.flow {
+            let _ = drop_unused(mut w, f)
+        }
+    }
+    Some(take w)
+}
+
 // A comparison with its constant on the right, where an instruction can hold it. Whether a
 // difference nothing else reads is zero is whether the two words it is of are equal, and
 // what an earlier comparison of the block starting at `from` did not find is the opposite.
@@ -3570,6 +3839,7 @@ fn find_unused(w: ir.Body, f: PrFlow) -> Option[List[bool]] {
                     | ir.Locate(..)
                     | ir.Binary(fail: None, ..)
                     | ir.Place(fail: None, ..) => {}
+                ir.Call(..) if machine.inline_select(w, i) => {}
                 _ => continue,
             }
             ir.clear(mut used)
