@@ -12,23 +12,33 @@ An editor-side client drives a kit's `hirsel lsp` through framed stdio. It cover
 - the errors of a file that is not open, through an unsaved repair, a close, a repair on disk and a
   deletion.
 
-The focused Linux CI step uses `tools/ci/installed` to lock a scratch package
-outside the checkout and check the CLI's OWN-7 byte span. This suite checks
-the same columns and each revision's symbol ranges. It replays the old
-diagnostic against the corrected version and rejects a stale quick fix.
+The OWN-7 test reads the [agent guide's repair examples](../../../docs/WITH-AGENTS.md#preview-a-repair).
+It compares the dry run's byte edit with the editor's versioned quick fix
+in both encodings. Each declaration is ASCII, so adding the byte length of
+the preceding lines converts the editor columns to file offsets. The test
+checks the corrected source, requests fixes again with fresh and stale
+diagnostics, and checks that the CLI skips the editor's LANG-17 placeholder.
+It leaves the original UTF-8 input on disk for the installed CLI span check.
 
-To run just the editor suite, write the ignored `lsp-kit.hdata` here. Pin the
-candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
-`work` (an empty directory also works for the open buffers alone), and `target/closed`
-here, which must exist, as `closed`.
+To run just the editor suite, stage the inputs from this directory.
+
+```bash
+mkdir -p target/editor target/closed
+cp ../../ci/installed/editor.hdata target/editor/hirsel.hdata
+cp ../../../docs/WITH-AGENTS.md target/editor/
+touch target/editor/main.hirsel
+"$KIT/hirsel" lock target/editor --offline
+```
+
+Write the ignored `lsp-kit.hdata` here with absolute paths to the kit and scratch directories.
 
 ```hdata
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "/abs/kit/hirsel",
     argv0: "hirsel",
-    args: [[Lit("lsp")], [Lit("--version")], [Lit("check"), Lit("."), Lit("--json"), Lit("--offline")]],
+    args: [[Lit("lsp")], [Lit("--version")], [Lit("check"), Lit("."), Lit("--json"), Lit("--offline")], [Lit("fix"), Lit("--dry-run"), Lit("--json")]],
     env: [("HOME", Fixed("/abs/home"))],
-    dirs: [("work", "/abs/editor"), ("closed", "/abs/lsp-stdio/target/closed")],
+    dirs: [("work", "/abs/lsp-stdio/target/editor"), ("closed", "/abs/lsp-stdio/target/closed")],
 ))])
 ```
 

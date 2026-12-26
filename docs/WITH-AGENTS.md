@@ -96,6 +96,28 @@ hirsel check && hirsel audit --since starter && hirsel test --all
 
 In CI, fetch the pull request's base and use it in the audit, for example `hirsel audit --since origin/main`. `hirsel check` checks types, capabilities, and dependency authority ceilings. The audit exits `2` if a workspace export gains a capability kind and prints the witness call path. Review launch grants too, since changing an allowed host or directory can keep the same capability kind. Read the assertions and the failure cases covered by `hirsel test`. The seeded fault tests belong in the project and run with its other tests. [Dependency audits](https://hirsel.ai/docs/spec/cli/#auditing-dependencies)
 
+### Preview a repair
+
+Ask the agent to run `hirsel fix --dry-run --json` before editing. For example, `hirsel explain OWN-7` explains why this call needs a mode at the call site.
+
+```hirsel
+pub fn edit(mut xs: List[u64]) { list.clear(xs) }
+```
+
+The plan and the editor's quick fix both insert `mut ` immediately before the argument. Check that the caller intends to clear the list, then accept the quick fix or run `hirsel fix`.
+
+```hirsel
+pub fn edit(mut xs: List[u64]) { list.clear(mut xs) }
+```
+
+Run `hirsel check` and preview again. This time there should be no edit. For contrast, consider this incomplete match (`LANG-17`).
+
+```hirsel
+pub fn missing(b: bool) -> u64 { match b { true => 1u64 } }
+```
+
+The editor can suggest a placeholder for the missing arm. The default plan skips it. Tell the agent what `false` should return and test that case.
+
 ## Step 4. Try durable agent approvals with Lash
 
 [Lash](https://github.com/hirsel-lang/lash) keeps agent sessions and tool decisions in a Place. Use its offline Notes example at commit `78164cf3740130c3c4c398edb763053f912e3dee`. Use the toolchain named in that revision's README and follow the Notes build recipe from the repository root. The scripted provider needs no model key and makes zero paid model calls. [Pinned toolchain](https://github.com/hirsel-lang/lash/blob/78164cf3740130c3c4c398edb763053f912e3dee/README.md#the-hirsel-toolchain) and [pinned Notes recipe](https://github.com/hirsel-lang/lash/blob/78164cf3740130c3c4c398edb763053f912e3dee/notes/README.md#build-and-run)

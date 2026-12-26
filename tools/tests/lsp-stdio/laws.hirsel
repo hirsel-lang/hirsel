@@ -13,6 +13,7 @@ fn own7_round_trip(
     mut r: ReadHalf,
     enc: String,
     release: String,
+    example: Repair,
 ) -> Result[(), String] waits {
     let mut wire = Wire(buf: list.new(), next: 1)
     let mut seen: List[Published] = list.new()
@@ -52,16 +53,9 @@ fn own7_round_trip(
     }
     send(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
 
-    // The UTF-8 session uses the exact CLI input. In the UTF-16 session
-    // the non-BMP prefix occupies its own CRLF line. Both declarations are
-    // ASCII, so their line-relative columns are also their byte offsets.
-    let (prefix, suffix, line) = if enc == "utf-16" {
-        ("// 🚲 scratch\r\n", "\r\n", 1u64)
-    } else {
-        ("", "", 0u64)
-    }
-    let refused = "\(prefix)pub fn edit(mut xs: List[u64]) { list.clear(xs) }\(suffix)"
-    let fixed = "\(prefix)pub fn edit(mut xs: List[u64]) { list.clear(mut xs) }\(suffix)"
+    let line = example.line
+    let refused = view example.before
+    let fixed = view example.after
     let mut stale = string.new()
     send(mut w, did_open(OWN7_URI, refused))?
     let symbols = "{\"textDocument\":{\"uri\":\"\(OWN7_URI)\"}}"
@@ -94,20 +88,17 @@ fn own7_round_trip(
         }
         if version == 1 {
             stale = clone(p.diagnostics)
+            let raw = quick_fixes(mut w, mut r, mut wire, mut seen, line, end, stale)?
+            let (start, stop, text) = action_edit(raw, version, line, "safe")?
+            if (example.offset + start, example.offset + stop, text) != example.edit {
+                return Error("the editor edit differs from the dry run: \(raw)")
+            }
         } else if version == 2 {
-            let range = "{\"start\":{\"line\":\(line),\"character\":44},\"end\":{\"line\":\(line),\"character\":46}}"
-            let params = "{\"textDocument\":{\"uri\":\"\(OWN7_URI)\"},\"range\":\(range),\"context\":{\"diagnostics\":\(stale),\"only\":[\"quickfix\"]}}"
-            let actions = request(
-                mut w,
-                mut r,
-                mut wire,
-                "textDocument/codeAction",
-                params,
-                OWN7_URI,
-                mut seen,
-            )?
-            if actions != "[]" {
-                return Error("the corrected revision still offers the stale fix")
+            for context in [clone(stale), clone(p.diagnostics)] {
+                let actions = quick_fixes(mut w, mut r, mut wire, mut seen, line, end, context)?
+                if actions != "[]" {
+                    return Error("the corrected revision still offers a fix: \(actions)")
+                }
             }
         }
         let raw = request(
@@ -185,6 +176,22 @@ fn own7_round_trip(
     if !list.is_empty(checked.rows) {
         return Error("a call into a core module is refused: \(checked.diagnostics)")
     }
+
+    send(mut w, did_change(OWN7_URI, 9, example.incomplete))?
+    let missing = diagnostics_for(mut r, mut wire, OWN7_URI, 9, mut seen)?
+    if list.len(missing.rows) != 1 || missing.rows[0].0 != "LANG-17" {
+        return Error("expected an incomplete match: \(missing.diagnostics)")
+    }
+    let raw = quick_fixes(
+        mut w,
+        mut r,
+        mut wire,
+        mut seen,
+        0,
+        string.byte_len(example.incomplete),
+        missing.diagnostics,
+    )?
+    let _ = action_edit(raw, 9, 0, "placeholder")?
 
     let down = request(mut w, mut r, mut wire, "shutdown", "null", OWN7_URI, mut seen)?
     if down != "null" {
@@ -277,14 +284,21 @@ fn serve(
 }
 
 @test
-fn installed_lsp_keeps_own7_symbol_ranges_over_framed_stdio(x: Exec) -> Result[(), String] waits {
+fn installed_lsp_keeps_own7_symbol_ranges_over_framed_stdio(
+    x: Exec,
+    target: Dir,
+) -> Result[(), String] waits {
+    let d = std.dir.narrow(target, "editor") ?=> |_| "cannot open target/editor"
+    let mut guide = string.new()
+    std.file.read_string(d, mut guide, "WITH-AGENTS.md") ?=> |_| "cannot read the agent guide"
     let release = printed_release(x)?
     for enc in ["utf-16", "utf-8"] {
+        let example = documented_repair(x, d, guide, enc)?
         let run = serve(
             x,
             "work",
             scoped fn(mut w: WriteHalf, mut r: ReadHalf) waits {
-                own7_round_trip(mut w, mut r, enc, release)
+                own7_round_trip(mut w, mut r, enc, release, example)
             },
         )
         if let Error(why) = run {
@@ -302,24 +316,31 @@ const LATE: String =
 
 const FAR_URI: String = "file:///closed/far.hirsel"
 
-// What `hirsel check` says of the files on disk, as the editor would show it. The sources are ASCII.
-fn checked(x: Exec) -> Result[List[(String, u64, u64, u64)], String] waits {
+fn cli_output(x: Exec, dir: String, args: List[Bytes]) -> Result[(u8, String), String] waits {
     let launch = Launch(
         program: "hirsel",
-        args: [b"check", b".", b"--json", b"--offline"],
+        args: clone(args),
         env: list.new(),
-        dir: "closed",
+        dir: clone(dir),
         path: "",
         io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
     )
     let Ok(Spawned(take child, _, Some(take output), _)) = exec.spawn(x, launch) else {
-        return Error("cannot launch the kit's hirsel check")
+        return Error("cannot launch the kit's hirsel in \(dir)")
     }
     let mut proc = take child
     let mut r = take output
     let mut wire = client.wire()
     let said = receive_line(mut r, mut wire)?
-    let _ = exec.wait(mut proc, Never)
+    let Ok(Exited(code)) = exec.wait(mut proc, Never) else {
+        return Error("hirsel did not exit normally in \(dir)")
+    }
+    Ok((code, take said))
+}
+
+// What `hirsel check` says of the files on disk, as the editor would show it. The sources are ASCII.
+fn checked(x: Exec) -> Result[List[(String, u64, u64, u64)], String] waits {
+    let (_, said) = cli_output(x, "closed", [b"check", b".", b"--json", b"--offline"])?
     let mut rows: List[(String, u64, u64, u64)] = list.new()
     region reg {
         let Ok(doc) = std.json.parse(reg, said) else {
@@ -425,7 +446,11 @@ fn closed_file(mut w: WriteHalf, mut r: ReadHalf, x: Exec, d: Dir) -> Result[(),
 }
 
 @test
-fn installed_lsp_shows_the_errors_of_a_closed_file(x: Exec, d: Dir) -> Result[(), String] waits {
+fn installed_lsp_shows_the_errors_of_a_closed_file(
+    x: Exec,
+    target: Dir,
+) -> Result[(), String] waits {
+    let d = std.dir.narrow(target, "closed") ?=> |_| "cannot open target/closed"
     save(
         d,
         "hirsel.hdata",

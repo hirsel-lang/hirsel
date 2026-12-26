@@ -1,0 +1,204 @@
+type Repair {
+    before: String,
+    after: String,
+    incomplete: String,
+    line: u64,
+    offset: u64,
+    edit: (u64, u64, String)
+}
+
+fn only_item(rows: std.json.Json) -> Option[View[std.json.Json]] in rows {
+    if std.json.array_len(rows) != Some(1) {
+        return None
+    }
+    std.json.array_get(rows, 0)
+}
+
+fn single(doc: std.json.Json, path: String) -> Option[View[std.json.Json]] in doc {
+    only_item(std.json.pointer(doc, path)?)
+}
+
+fn empty_array(doc: std.json.Json, path: String) -> bool {
+    let Some(rows) = std.json.pointer(doc, path) else {
+        return false
+    }
+    std.json.array_len(rows) == Some(0)
+}
+
+fn quick_fixes(
+    mut w: WriteHalf,
+    mut r: ReadHalf,
+    mut wire: Wire,
+    mut seen: List[Published],
+    line: u64,
+    end: u64,
+    diagnostics: String,
+) -> Result[String, String] waits {
+    let range = "{\"start\":{\"line\":\(line),\"character\":0},\"end\":{\"line\":\(line),\"character\":\(end)}}"
+    let params = "{\"textDocument\":{\"uri\":\"\(OWN7_URI)\"},\"range\":\(range),\"context\":{\"diagnostics\":\(diagnostics),\"only\":[\"quickfix\"]}}"
+    request(mut w, mut r, mut wire, "textDocument/codeAction", params, OWN7_URI, mut seen)
+}
+
+fn action_edit(
+    raw: String,
+    version: i64,
+    line: u64,
+    applicability: String,
+) -> Result[(u64, u64, String), String] {
+    region reg {
+        let doc = std.json.parse(reg, raw) ?=> |_| "invalid actions"
+        let Some(action) = only_item(doc) else {
+            return Error("expected one quick fix: \(raw)")
+        }
+        let Some(data) = field(action, "data") else {
+            return Error("missing action data: \(raw)")
+        }
+        let Some(change) = single(action, "/edit/documentChanges") else {
+            return Error("expected one document change: \(raw)")
+        }
+        let (
+            Some(target),
+            Some(edit),
+        ) = (field(change, "textDocument"), single(change, "/edits")) else {
+            return Error("expected one versioned edit: \(raw)")
+        }
+        if std.json.text_field(target, "uri") != Ok(OWN7_URI)
+            || std.json.i64_field(target, "version") != Ok(version)
+            || std.json.text_field(action, "kind") != Ok("quickfix")
+            || std.json.text_field(data, "applicability") != Ok(clone(applicability))
+            || std.json.bool_field(action, "isPreferred") != Ok(applicability == "safe") {
+            return Error("wrong quick fix for version \(version): \(raw)")
+        }
+        let Some(range) = field(edit, "range") else {
+            return Error("edit missing range: \(raw)")
+        }
+        let (
+            Some((sl, start, el, stop)),
+            Ok(text),
+        ) = (range_of(range), std.json.text_field(edit, "newText")) else {
+            return Error("invalid edit: \(raw)")
+        }
+        if sl != line || el != line || start > stop || string.is_empty(text) {
+            return Error("expected a single-line repair on line \(line): \(raw)")
+        }
+        Ok((start, stop, take text))
+    }
+}
+
+fn preview(x: Exec, d: Dir, source: String, expected: u8) -> Result[String, String] waits {
+    save(d, "main.hirsel", source)?
+    let (code, raw) = cli_output(x, "work", [b"fix", b"--dry-run", b"--json"])?
+    let mut disk = string.new()
+    std.file.read_string(d, mut disk, "main.hirsel") ?=> |_| "cannot read dry-run input"
+    if disk != source || code != expected {
+        return Error("dry run changed the file or exited \(code): \(raw)")
+    }
+    Ok(take raw)
+}
+
+fn safe_edit(raw: String, before: String, after: String) -> Result[(u64, u64, String), String] {
+    region reg {
+        let doc = std.json.parse(reg, raw) ?=> |_| "invalid dry run"
+        let Some(fix) = single(doc, "/result/fix/applied") else {
+            return Error("expected one applied fix: \(raw)")
+        }
+        let Some(edit) = single(fix, "/edits") else {
+            return Error("expected one edit: \(raw)")
+        }
+        let Some(span) = field(edit, "span") else {
+            return Error("missing byte span: \(raw)")
+        }
+        let (
+            Ok(start),
+            Ok(stop),
+            Ok(text),
+        ) = (
+            std.json.u64_field(span, "start"),
+            std.json.u64_field(span, "end"),
+            std.json.text_field(edit, "text"),
+        ) else {
+            return Error("invalid CLI edit: \(raw)")
+        }
+        if std.json.text_field(fix, "rule") != Ok("OWN-7")
+            || std.json.text_field(fix, "applicability") != Ok("safe")
+            || std.json.text_field(edit, "module") != Ok("main.hirsel")
+            || std.json.text_field(edit, "old") != Ok("")
+            || !empty_array(doc, "/diagnostics")
+            || start != stop
+            || !std.string.is_boundary(before, start)
+            || "\(string.slice(before, 0, start))\(text)\(string.slice(before, stop, string.byte_len(before)))"
+                != after {
+            return Error("dry run does not produce the documented insertion: \(raw)")
+        }
+        Ok((start, stop, take text))
+    }
+}
+
+fn documented_repair(x: Exec, d: Dir, guide: String, enc: String) -> Result[Repair, String] waits {
+    let Some((_, section)) = string.split_once(guide, "### Preview a repair\n") else {
+        return Error("missing repair section in WITH-AGENTS.md")
+    }
+    let Some((body, _)) = string.split_once(section, "\n## ") else {
+        return Error("missing end of repair section")
+    }
+    let mut examples: List[String] = []
+    let mut at = 0u64
+    while let Some(open) = string.find(body, at, "```hirsel\n") {
+        let Some((source, next)) = std.string.next_split(body, open + 10, "\n```") else {
+            return Error("unclosed repair example")
+        }
+        for b in string.as_bytes(source) {
+            if b >= 128 || b == b'\n' {
+                return Error("the repair declarations must each occupy one ASCII line")
+            }
+        }
+        list.push(mut examples, clone(source))
+        at = next
+    }
+    if list.len(examples) != 3 {
+        return Error("expected before, after and incomplete match in the guide")
+    }
+    let (prefix, suffix, line) = if enc == "utf-16" {
+        ("// 🚲 scratch\r\n", "\r\n", 1u64)
+    } else {
+        ("", "", 0u64)
+    }
+    let before = "\(prefix)\(examples[0])\(suffix)"
+    let after = "\(prefix)\(examples[1])\(suffix)"
+    let incomplete = clone(examples[2])
+    let edit = safe_edit(preview(x, d, before, 0)?, before, after)?
+    let again = preview(x, d, after, 0)?
+    region reg {
+        let doc = std.json.parse(reg, again) ?=> |_| "invalid second preview"
+        if !empty_array(doc, "/result/fix/applied")
+            || !empty_array(doc, "/diagnostics")
+            || !empty_array(doc, "/result/fix/refused") {
+            return Error("the corrected source is not stable: \(again)")
+        }
+    }
+    let (code, checked_source) = cli_output(x, "work", [b"check", b".", b"--json", b"--offline"])?
+    if code != 0 {
+        return Error("hirsel check refused the documented repair: \(checked_source)")
+    }
+    let contrast = preview(x, d, incomplete, 1)?
+    region reg {
+        let doc = std.json.parse(reg, contrast) ?=> |_| "invalid placeholder preview"
+        let Some(refusal) = single(doc, "/result/fix/refused") else {
+            return Error("missing refusal: \(contrast)")
+        }
+        if !empty_array(doc, "/result/fix/applied")
+            || std.json.text_field(refusal, "rule") != Ok("LANG-17")
+            || std.json.text_field(refusal, "reason") != Ok("applicability") {
+            return Error("expected an unapplied placeholder: \(contrast)")
+        }
+    }
+    save(d, "main.hirsel", before)?
+    Ok(Repair(
+        before: take before,
+        after: take after,
+        incomplete: take incomplete,
+        line: line,
+        offset: string.byte_len(prefix),
+        edit: take edit,
+    ))
+}
