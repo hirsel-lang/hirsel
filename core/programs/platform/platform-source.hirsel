@@ -7,7 +7,6 @@ type Receive {
     got: Bytes,
     gate: bool,
     approvals: launcher.Approvals,
-    approved: launcher.Grants,
 }
 
 fn digest_of(b: Bytes) -> Bytes {
@@ -73,12 +72,17 @@ fn source_publication(input: operator.Input, gate: bool, plan: operator.Decision
 fn retry_source(
     mut h: Host,
     name: String,
-    d: Admitting,
+    request: Bytes,
+    attempt: launcher.Attempt,
+    incarnation: u64,
+    deadline_ms: u64,
+    approved: launcher.Grants,
+    genesis: bool,
     root: Bytes,
     now: Now,
     mut out: List[launcher.Request],
 ) -> bool waits {
-    let Ok(Some(row)) = request_row(h, d.request) else {
+    let Ok(Some(row)) = request_row(h, request) else {
         return false
     }
     let Some(plan) = view row.admission_plan else {
@@ -87,20 +91,20 @@ fn retry_source(
     let Some((input, gate, foreign, exec, packages)) = admission_ask(row.begin) else {
         return false
     }
-    if !same_attempt(row.attempt, d.attempt)
+    if !same_attempt(row.attempt, attempt)
         || source_publication(input, gate, plan) != Some(clone(root)) {
         return false
     }
     let Ok(Some(g)) = group_row(h, name) else {
         return false
     }
-    if g.incarnation != d.incarnation || !subject_still_current(h, row) {
+    if g.incarnation != incarnation || !subject_still_current(h, row) {
         return false
     }
     let Some(m) = manifest_in(input) else {
         return false
     }
-    let approvals = admission_approvals(g, foreign, exec, packages, d.genesis)
+    let approvals = admission_approvals(g, foreign, exec, packages, genesis)
     let mut v = vol_read(h, name)
     v.admit = None
     vol_put(mut h, name, take v)
@@ -108,13 +112,13 @@ fn retry_source(
         mut h,
         name,
         g,
-        d.request,
-        d.attempt,
+        request,
+        attempt,
         m,
         gate,
         approvals,
-        d.approved,
-        d.deadline_ms,
+        approved,
+        deadline_ms,
         now,
         mut out,
     )
@@ -271,7 +275,6 @@ fn open_input(
         got: list.new(),
         gate: gate,
         approvals: take approvals,
-        approved: clone(added),
     )
     v
         .admit = Some(Admitting(
@@ -280,15 +283,8 @@ fn open_input(
         incarnation: g.incarnation,
         deadline_ms: deadline_ms,
         approved: clone(added),
-        stage: Receiving,
-        summary: None,
-        ended: false,
         genesis: registering(h, name),
-        first_description: None,
-        receive: Some(take receive),
-        template: None,
-        rechecking: None,
-        recipe_fetch: None,
+        stage: ReceivingSource(take receive),
     ))
     vol_put(mut h, name, take v)
 }
@@ -329,8 +325,8 @@ fn admit_source(
 
 fn receiving(h: Host, name: String) -> bool {
     match vol_read(h, name).admit {
-        Some(adm) => option.is_some(adm.receive),
-        None => false,
+        Some(Admitting(stage: ReceivingSource(_), ..)) => true,
+        _ => false,
     }
 }
 
@@ -377,24 +373,38 @@ fn keep_blob(
 
 fn received(mut h: Host, name: String, d: Bytes, chunk: Bytes) waits {
     let mut v = vol_read(h, name)
-    let Some(take adm) = replace(mut v.admit, None) else {
+    let Some(adm) = view v.admit else {
         return
     }
-    let mut x = take adm
-    let Some(take rc) = replace(mut x.receive, None) else {
+    let ReceivingSource(_) = view adm.stage else {
+        return
+    }
+    let Some(take x) = replace(mut v.admit, None) else {
+        return
+    }
+    vol_put(mut h, name, take v)
+    let Admitting(
+        request: take request,
+        attempt: attempt,
+        incarnation: incarnation,
+        deadline_ms: deadline_ms,
+        approved: take approved,
+        genesis: genesis,
+        stage: take stage,
+    ) = take x
+    let ReceivingSource(take rc) = take stage else {
         return
     }
     let mut r = take rc
-    let incarnation = x.incarnation
     let n = list.len(chunk)
     let mut pos = 0u64
     while pos < n {
         if r.at >= list.len(r.wanted) {
             let final_path = string.from(r.wanted[list.len(r.wanted) - 1u64].path)
-            refuse_blobs(
+            fail_request(
                 mut h,
-                name,
                 d,
+                InvalidClass,
                 path_text("a byte follows the last needed blob, ", final_path, ""),
             )
             return
@@ -406,27 +416,33 @@ fn received(mut h: Host, name: String, d: Bytes, chunk: Bytes) waits {
         if list.len(r.got) == f.len {
             let blob = replace(mut r.got, list.new())
             if digest_of(blob) != f.digest {
-                refuse_blobs(
+                fail_request(
                     mut h,
-                    name,
                     d,
+                    InvalidClass,
                     path_text("the bytes sent for ", f.path, " do not match its digest"),
                 )
                 return
             }
             if let Error(e) = keep_blob(mut h, d, incarnation, f.digest, take blob) {
-                let mut w = vol_read(h, name)
-                w.admit = None
-                vol_put(mut h, name, take w)
                 fail_request(mut h, d, class_of(e), refused_text(e))
                 return
             }
             r.at += 1u64
         }
     }
-    x.receive = Some(take r)
-    v.admit = Some(take x)
-    vol_put(mut h, name, take v)
+    let mut w = vol_read(h, name)
+    w
+        .admit = Some(Admitting(
+        request: take request,
+        attempt: attempt,
+        incarnation: incarnation,
+        deadline_ms: deadline_ms,
+        approved: take approved,
+        genesis: genesis,
+        stage: ReceivingSource(take r),
+    ))
+    vol_put(mut h, name, take w)
 }
 
 fn end_received(
@@ -436,13 +452,29 @@ fn end_received(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    let Some(adm) = vol_read(h, name).admit else {
+    let mut v = vol_read(h, name)
+    let Some(adm) = view v.admit else {
         return
     }
-    let Some(r) = adm.receive else {
+    let ReceivingSource(_) = view adm.stage else {
         return
     }
-    if now.wall_ms >= adm.deadline_ms {
+    let Some(take x) = replace(mut v.admit, None) else {
+        return
+    }
+    vol_put(mut h, name, take v)
+    let Admitting(
+        attempt: attempt,
+        incarnation: incarnation,
+        deadline_ms: deadline_ms,
+        approved: take approved,
+        stage: take stage,
+        ..,
+    ) = take x
+    let ReceivingSource(take r) = take stage else {
+        return
+    }
+    if now.wall_ms >= deadline_ms {
         refuse_blobs(mut h, name, d, "source upload passed the admission deadline")
         return
     }
@@ -451,7 +483,7 @@ fn end_received(
         return
     }
     let g = match group_row(h, name) {
-        Ok(Some(g)) if g.incarnation == adm.incarnation => g,
+        Ok(Some(g)) if g.incarnation == incarnation => g,
         _ => {
             refuse_blobs(mut h, name, d, "the group was removed")
             return
@@ -462,12 +494,12 @@ fn end_received(
         name,
         g,
         d,
-        adm.attempt,
+        attempt,
         r.manifest,
         r.gate,
         r.approvals,
-        r.approved,
-        adm.deadline_ms,
+        approved,
+        deadline_ms,
         now,
         mut out,
     )

@@ -1367,7 +1367,7 @@ fn admission_refusal(
         return Some((BusyClass, "another deploy of the group is running"))
     }
     if let Some(adm) = v.admit {
-        if adm.request != d && option.is_some(running_admission(v)) {
+        if adm.request != d {
             return Some((BusyClass, "another deploy of the group is admitting"))
         }
     }
@@ -1385,15 +1385,7 @@ fn request_row(h: Host, d: Bytes) -> Result[Option[RequestRow], Refused] waits {
 
 fn admission_of(h: Host, name: String, d: Bytes) -> Option[Admitting] {
     match vol_read(h, name).admit {
-        Some(adm) if adm.request == d => match adm.stage {
-            Uploading(_, _) => Some(clone(adm)),
-            Confirming(_) => Some(clone(adm)),
-            Assembling => Some(clone(adm)),
-            Describing(_) => Some(clone(adm)),
-            Receiving => Some(clone(adm)),
-            StagingAssets => Some(clone(adm)),
-            _ => None,
-        },
+        Some(adm) if adm.request == d => Some(clone(adm)),
         _ => None,
     }
 }
@@ -1677,11 +1669,11 @@ fn upload_of(h: Host, conn: u64, d: Bytes, a: launcher.Attempt) -> Option[String
     let Some(adm) = admission_of(h, name, d) else {
         return None
     }
-    let uploading = match adm.stage {
-        Uploading(_, _) => !adm.ended,
-        StagingAssets => !adm.ended,
-        Receiving => true,
-        _ => false,
+    let uploading = match view adm.stage {
+        Uploading(ended, ..) => !ended,
+        StagingAssets(ended) => !ended,
+        ReceivingSource(_) | ReceivingRecipe(..) => true,
+        Confirming(..) | Assembling(..) | Describing(..) => false,
     }
     if uploading && same_attempt(adm.attempt, a) {
         Some(name)
@@ -1711,8 +1703,8 @@ fn confirm(
         refuse(mut h, conn, ProtocolClass, "the request awaits no confirmation")
         return
     }
-    let shown = match adm.stage {
-        Confirming(text) => Some(string.from(text)),
+    let shown = match view adm.stage {
+        Confirming(display, ..) => Some(string.from(display)),
         _ => None,
     }
     let Some(text) = shown else {
@@ -1727,7 +1719,36 @@ fn confirm(
         refuse(mut h, conn, DeniedClass, "the confirmation is not of the display shown")
         return
     }
-    set_stage(mut h, name, Assembling)
+    let mut v = vol_read(h, name)
+    if let Some(take cur) = replace(mut v.admit, None) {
+        let Admitting(
+            request: take request,
+            attempt: attempt,
+            incarnation: incarnation,
+            deadline_ms: deadline_ms,
+            approved: take approved,
+            genesis: genesis,
+            stage: take stage,
+        ) = take cur
+        let next_stage = match take stage {
+            Confirming(
+                summary: take summary,
+                ..,
+            ) => Assembling(summary: take summary, template: None),
+            take other => take other,
+        }
+        v
+            .admit = Some(Admitting(
+            request: take request,
+            attempt: attempt,
+            incarnation: incarnation,
+            deadline_ms: deadline_ms,
+            approved: take approved,
+            genesis: genesis,
+            stage: take next_stage,
+        ))
+        vol_put(mut h, name, take v)
+    }
     let prior: List[Bytes] = match group_row(h, name) {
         Ok(Some(g)) => group_prior(g),
         _ => list.new(),
@@ -1759,20 +1780,19 @@ pub fn detach(mut h: Host, conn: u64) -> List[launcher.Request] waits {
         let Some(adm) = admission_of(h, name, d) else {
             continue
         }
-        let unstreamed = match adm.recipe_fetch {
-            Some(tf) => !tf.streamed && option.is_none(adm.template),
-            None => false,
-        }
-        let missing = match adm.stage {
-            Uploading(_, _) => !adm.ended || unstreamed,
-            StagingAssets => !adm.ended,
-            Confirming(_) => true,
-            Receiving => true,
-            _ => false,
+        let missing = match view adm.stage {
+            Uploading(ended, target, ..) => !ended
+                || match view target {
+                    FetchRecipeOnMiss(..) => true,
+                    _ => false,
+                },
+            StagingAssets(ended) => !ended,
+            Confirming(..) | ReceivingSource(_) | ReceivingRecipe(..) => true,
+            Assembling(..) | Describing(..) => false,
         }
         if missing {
-            if !is_receiving(adm.stage) {
-                list.push(mut out, Release(adm.attempt))
+            if let Some(a) = admit_launcher_attempt(adm) {
+                list.push(mut out, Release(a))
             }
             let mut v = vol_read(h, name)
             v.admit = None
@@ -1783,23 +1803,21 @@ pub fn detach(mut h: Host, conn: u64) -> List[launcher.Request] waits {
     out
 }
 
-pub fn deploy_admission(h: Host, name: String) -> Option[AdmitStage] {
+fn deploy_admission(h: Host, name: String) -> Option[AdmitStage] {
     match vol_read(h, name).admit {
         Some(d) => Some(clone(d.stage)),
         None => None,
     }
 }
 
-fn running_admission(v: Vol) -> Option[launcher.Attempt] {
-    match v.admit {
-        Some(d) => match d.stage {
-            Uploading(_, _) => Some(d.attempt),
-            StagingAssets => Some(d.attempt),
-            Confirming(_) => Some(d.attempt),
-            Assembling => Some(d.attempt),
-            _ => None,
-        },
-        None => None,
+fn admit_launcher_attempt(adm: Admitting) -> Option[launcher.Attempt] noalloc {
+    match view adm.stage {
+        ReceivingSource(_) | ReceivingRecipe(..) => None,
+        StagingAssets(_)
+            | Uploading(..)
+            | Confirming(..)
+            | Assembling(..)
+            | Describing(..) => Some(adm.attempt),
     }
 }
 
@@ -1890,7 +1908,10 @@ fn expire_stopped(mut h: Host, now_ms: u64) -> bool waits {
 
 fn interrupted(mut h: Host, name: String) waits {
     let mut v = vol_read(h, name)
-    if option.is_none(running_admission(v)) {
+    let Some(adm) = view v.admit else {
+        return
+    }
+    if option.is_none(admit_launcher_attempt(adm)) {
         return
     }
     let Some(adm) = replace(mut v.admit, None) else {
@@ -1912,40 +1933,67 @@ fn interrupted(mut h: Host, name: String) waits {
 
 fn admitting_group(h: Host, a: launcher.Attempt) -> Option[String] {
     for (name, v) in h.vol {
-        if let Some(x) = running_admission(v) {
-            if same_attempt(x, a) {
-                return Some(string.from(name))
+        if let Some(adm) = view v.admit {
+            if let Some(x) = admit_launcher_attempt(adm) {
+                if same_attempt(x, a) {
+                    return Some(string.from(name))
+                }
             }
         }
     }
     None
 }
 
-fn set_stage(mut h: Host, name: String, take stage: AdmitStage) {
-    let mut v = vol_read(h, name)
-    let Some(take adm) = replace(mut v.admit, None) else {
-        return
-    }
-    let mut d = take adm
-    d.stage = take stage
-    v.admit = Some(take d)
-    vol_put(mut h, name, take v)
-}
-
 fn needed(mut h: Host, a: launcher.Attempt, keys: List[launcher.Wanted], done: bool) {
     let Some(name) = admitting_group(h, a) else {
         return
     }
-    let Some(d) = vol_read(h, name).admit else {
+    let mut v = vol_read(h, name)
+    let Some(adm) = view v.admit else {
         return
     }
-    let requested = match d.stage {
-        Uploading(sofar, _) => sofar + list.len(keys),
-        _ => return,
+    let Uploading(..) = view adm.stage else {
+        return
     }
-    set_stage(mut h, name, Uploading(requested, done))
-    if let Some(conn) = owner_of(h, d.request) {
-        say(mut h, conn, NeedAnswer(clone(d.request), a, clone(keys), done), false)
+    let Some(take cur) = replace(mut v.admit, None) else {
+        return
+    }
+    let Admitting(
+        request: take request,
+        attempt: attempt,
+        incarnation: incarnation,
+        deadline_ms: deadline_ms,
+        approved: take approved,
+        genesis: genesis,
+        stage: take stage,
+    ) = take cur
+    let next_stage = match take stage {
+        Uploading(
+            requested,
+            done: _,
+            ended,
+            target: take target,
+        ) => Uploading(
+            requested: requested + list.len(keys),
+            done: done,
+            ended: ended,
+            target: take target,
+        ),
+        take other => take other,
+    }
+    v
+        .admit = Some(Admitting(
+        request: clone(request),
+        attempt: attempt,
+        incarnation: incarnation,
+        deadline_ms: deadline_ms,
+        approved: take approved,
+        genesis: genesis,
+        stage: take next_stage,
+    ))
+    vol_put(mut h, name, take v)
+    if let Some(conn) = owner_of(h, request) {
+        say(mut h, conn, NeedAnswer(take request, a, clone(keys), done), false)
     }
 }
 

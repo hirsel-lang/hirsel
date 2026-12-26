@@ -865,11 +865,11 @@ fn admission_alarm_expires_stalled_stages(
         expect(
             match (view stage, view phase) {
                 ("upload", Some(Uploading(..))) => true,
-                ("confirm", Some(Confirming(_))) => true,
-                ("assemble", Some(Assembling)) => true,
-                ("describe", Some(Describing(_))) => true,
-                ("source", Some(Receiving)) => true,
-                ("assets", Some(StagingAssets)) => true,
+                ("confirm", Some(Confirming(..))) => true,
+                ("assemble", Some(Assembling(..))) => true,
+                ("describe", Some(Describing(..))) => true,
+                ("source", Some(ReceivingSource(_))) => true,
+                ("assets", Some(StagingAssets(_))) => true,
                 _ => false,
             }, "did not reach \(stage)",
         )
@@ -922,6 +922,296 @@ fn admission_alarm_expires_stalled_stages(
         }
         unplug(mut r)
     }
+    Ok(())
+}
+
+@test
+fn vol_evicts_after_admission_rejection_and_template_describe_error(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    // 1. Cold eviction succeeds after admission rejection (Refused(Memory)).
+    let mut r = admission_case(c, rnd, Some(100u64), Trusted)
+    admit_new(mut r, summary_of(60u64, 50u64, launcher.no_grants()), "")
+    expect(
+        rejected_with(r, "Refused(Memory)"),
+        "memory rejection did not clear admission and fail Denied",
+    )
+    let serving = last(r, "g")
+    finish(mut r, serving, Code(0i32), Some(None))
+    expect(
+        is_clean(r, "g")
+            && vol_quiescent(r.h, "g", vol_read(r.h, "g"))
+            && !map.contains(r.h.vol, "g"),
+        "cold eviction remained wedged after admission rejection",
+    )
+    unplug(mut r)
+
+    // 2. Cold eviction succeeds after AdmissionFailed (unadmitted).
+    let mut r_un = admission_case(c, rnd, None, Trusted)
+    let _ = begin_with(mut r_un, request_id(101u64), AttestedInput(image_two()))
+    let a_un = r_un.a
+    feed(mut r_un, [AdmissionFailed(a_un, Denied("policy"))])
+    expect(
+        option.is_none(deploy_admission(r_un.h, "g")),
+        "unadmitted left a stale admission in Vol.admit",
+    )
+    let serving_un = last(r_un, "g")
+    finish(mut r_un, serving_un, Code(0i32), Some(None))
+    expect(
+        is_clean(r_un, "g")
+            && vol_quiescent(r_un.h, "g", vol_read(r_un.h, "g"))
+            && !map.contains(r_un.h.vol, "g"),
+        "cold eviction remained wedged after AdmissionFailed",
+    )
+    unplug(mut r_un)
+
+    // 3. Cold eviction succeeds after template_described early error (missing release identity)
+    // and after template_described decode error on a cold existing group.
+    let mut r2 = rig(c, rnd, 4u64)
+    add(mut r2, "g", "t")
+    let template = bytes_of(32u64, 51u8)
+
+    let d2 = request_id(102u64)
+    let _ = redeploy_input(
+        mut r2,
+        clone(d2),
+        hub_with_class("g", [plain_class_line("alpha", clone(template))]),
+        AttestedInput(image_two()),
+    )
+    let Some(AwaitDecision(shown2)) = status_of(mut r2, clone(d2)) else {
+        fail("template redeploy did not hold for early-error test")
+    }
+    let _ = decide_with(mut r2, clone(d2), take shown2, Approve(runner.fate.none()))
+    let Some((a2, _, _)) = last_admit_deadline(r2) else {
+        fail("template admission did not start for early-error test")
+    }
+    template_grants(mut r2, a2, clone(template), repos_bindings())
+    let key2 = bytes_of(32u64, 52u8)
+    template_assembles(mut r2, a2, clone(key2))
+    let Some(child2) = template_describer(r2, a2, clone(key2)) else {
+        fail("template did not start Describe for early-error test")
+    }
+    let mut bad_desc = describe_of(clone(key2))
+    bad_desc.revision = list.new()
+    helper_answers(mut r2, child2, result.unwrap(runner.encode_describe(bad_desc)))
+    let bad_identity = match status_of(mut r2, clone(d2)) {
+        Some(
+            FailedPhase(class, why, _),
+        ) => class_bytes(class) == class_bytes(InvalidClass)
+            && why == "the template has no release identity",
+        _ => false,
+    }
+    expect(
+        bad_identity
+            && released(r2, a2)
+            && option.is_none(deploy_admission(r2.h, "g"))
+            && vol_quiescent(r2.h, "g", vol_read(r2.h, "g"))
+            && !map.contains(r2.h.vol, "g"),
+        "template_described missing-identity error leaked Vol.admit or blocked cold eviction",
+    )
+
+    let d3 = request_id(103u64)
+    let _ = redeploy_input(
+        mut r2,
+        clone(d3),
+        hub_with_class("g", [plain_class_line("alpha", clone(template))]),
+        AttestedInput(image_two()),
+    )
+    let Some((a3, _, _)) = last_admit_deadline(r2) else {
+        fail("template admission did not start for decode-error test")
+    }
+    expect(!same_attempt(a2, a3), "decode-error redeploy did not start a fresh template admission")
+    template_grants(mut r2, a3, clone(template), repos_bindings())
+    let key3 = bytes_of(32u64, 53u8)
+    template_assembles(mut r2, a3, clone(key3))
+    let Some(child3) = template_describer(r2, a3, clone(key3)) else {
+        fail("template did not start Describe for decode-error test")
+    }
+    helper_answers(mut r2, child3, b"not a describe")
+    let bad_decode = match status_of(mut r2, clone(d3)) {
+        Some(
+            FailedPhase(class, why, _),
+        ) => class_bytes(class) == class_bytes(InvalidClass)
+            && string.contains(why, "not a Describe"),
+        _ => false,
+    }
+    expect(
+        bad_decode
+            && released(r2, a3)
+            && option.is_none(deploy_admission(r2.h, "g"))
+            && vol_quiescent(r2.h, "g", vol_read(r2.h, "g"))
+            && !map.contains(r2.h.vol, "g"),
+        "template_described decode error leaked Vol.admit or blocked cold eviction",
+    )
+    unplug(mut r2)
+    Ok(())
+}
+
+@test
+fn launcher_disconnect_during_describing_interrupts_immediately(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "g", "t")
+    let template = bytes_of(32u64, 61u8)
+    let d = request_id(104u64)
+    let _ = redeploy_input(
+        mut r,
+        clone(d),
+        hub_with_class("g", [plain_class_line("alpha", clone(template))]),
+        AttestedInput(image_two()),
+    )
+    let Some(AwaitDecision(shown)) = status_of(mut r, clone(d)) else {
+        fail("disconnect: template redeploy did not hold")
+    }
+    let conn = decide_with(mut r, clone(d), take shown, Approve(runner.fate.none()))
+    let Some((a, _, _)) = last_admit_deadline(r) else {
+        fail("disconnect: template admission did not start")
+    }
+    template_grants(mut r, a, clone(template), repos_bindings())
+    let key = bytes_of(32u64, 62u8)
+    template_assembles(mut r, a, clone(key))
+    expect(
+        option.is_some(template_describer(r, a, clone(key)))
+            && match deploy_admission(r.h, "g") {
+                Some(Describing(..)) => true,
+                _ => false,
+            },
+        "disconnect: admission did not reach Describing",
+    )
+
+    // Reconnect launcher well before the admission deadline.
+    let hello = reconnect(r.h)
+    pump(mut r, take hello)
+    expect(
+        option.is_none(deploy_admission(r.h, "g"))
+            && errored(r, conn, BusyClass)
+            && timers(r.h).wall_ms == Some(T0 + DEFAULT_ADMISSION_MS),
+        "disconnect during Describing was not interrupted immediately",
+    )
+
+    // Re-sending the same Begin immediately starts a fresh attempt without BusyClass refusal.
+    let retry_conn = redeploy_input(
+        mut r,
+        clone(d),
+        hub_with_class("g", [plain_class_line("alpha", clone(template))]),
+        AttestedInput(image_two()),
+    )
+    let Some((a_retry, _, _)) = last_admit_deadline(r) else {
+        fail("disconnect: retried Begin did not start a fresh template admission")
+    }
+    expect(
+        option.is_none(error_on(r, retry_conn)) && !same_attempt(a, a_retry),
+        "disconnect: retried Begin was refused or reused the interrupted attempt",
+    )
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn remove_during_describing_and_receiving_cleans_admission(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    // 1. Group removal during Describing emits Kill(Describe) + Release and clears Vol.admit.
+    let mut r = admission_case(c, rnd, None, Trusted)
+    let template = bytes_of(32u64, 71u8)
+    let d = request_id(105u64)
+    let _ = redeploy_input(
+        mut r,
+        clone(d),
+        hub_with_class("g", [plain_class_line("alpha", clone(template))]),
+        AttestedInput(image_two()),
+    )
+    let Some(AwaitDecision(shown)) = status_of(mut r, clone(d)) else {
+        fail("remove Describing: template redeploy did not hold")
+    }
+    let _ = decide_with(mut r, clone(d), take shown, Approve(runner.fate.none()))
+    let Some((a, _, _)) = last_admit_deadline(r) else {
+        fail("remove Describing: template admission did not start")
+    }
+    template_grants(mut r, a, clone(template), repos_bindings())
+    let key = bytes_of(32u64, 72u8)
+    template_assembles(mut r, a, clone(key))
+    let Some(child) = template_describer(r, a, clone(key)) else {
+        fail("remove Describing: template did not start Describe")
+    }
+    expect(
+        match deploy_admission(r.h, "g") {
+            Some(Describing(..)) => true,
+            _ => false,
+        },
+        "remove Describing: group did not enter Describing",
+    )
+    // Another deploy is blocked while Describing is active.
+    let blocked_desc = begin_with(mut r, request_id(107u64), AttestedInput(image_two()))
+    expect(
+        errored(r, blocked_desc, BusyClass),
+        "concurrent deploy was not blocked during Describing",
+    )
+    let reqs = must(remove(mut r.h, "g", Delete), "remove during Describing")
+    let killed = list.any(
+        reqs,
+        scoped fn(q: launcher.Request) -> bool {
+            match q {
+                Kill(k) => launcher.same_child(k, child),
+                _ => false,
+            }
+        },
+    )
+    let released_a = list.any(
+        reqs,
+        scoped fn(q: launcher.Request) -> bool {
+            match q {
+                Release(x) => same_attempt(x, a),
+                _ => false,
+            }
+        },
+    )
+    expect(
+        killed && released_a && option.is_none(deploy_admission(r.h, "g")),
+        "remove during Describing did not emit Kill(Describe) + Release and clear Vol.admit",
+    )
+    unplug(mut r)
+
+    // 2. Group removal during ReceivingSource clears Vol.admit without bogus Release/Kill.
+    let mut r2 = admission_case(c, rnd, None, Trusted)
+    let d2 = request_id(106u64)
+    let _ = begin_with(
+        mut r2,
+        clone(d2),
+        manifest_input(list.new(), [file("main.hirsel", b"unreceived")]),
+    )
+    expect(
+        match deploy_admission(r2.h, "g") {
+            Some(ReceivingSource(_)) => true,
+            _ => false,
+        },
+        "remove Receiving: group did not enter ReceivingSource",
+    )
+    // Another deploy is blocked while ReceivingSource is active.
+    let blocked_recv = begin_with(mut r2, request_id(108u64), AttestedInput(image_two()))
+    expect(
+        errored(r2, blocked_recv, BusyClass),
+        "concurrent deploy was not blocked during ReceivingSource",
+    )
+    let reqs2 = must(remove(mut r2.h, "g", Delete), "remove during ReceivingSource")
+    let emitted_kill_or_release = list.any(
+        reqs2,
+        fn(q: launcher.Request) -> bool {
+            match q {
+                Kill(_) | Release(_) => true,
+                _ => false,
+            }
+        },
+    )
+    expect(
+        !emitted_kill_or_release && option.is_none(deploy_admission(r2.h, "g")),
+        "remove during ReceivingSource did not clear Vol.admit cleanly",
+    )
+    unplug(mut r2)
     Ok(())
 }
 
