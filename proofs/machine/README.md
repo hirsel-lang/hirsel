@@ -33,7 +33,7 @@ constant test for zero. With `p = x - 1`, it returns whether `p < (x xor p)`, un
   saving it.
 
 `replacement_returns` shows an `Entry` for every argument and runs it, so the theorem is not
-vacuous. `buildContract`, in [`Build.lean`](HirselMachine/Build.lean), applies the contract to one
+vacuous. `buildContract`, in [`Consumers.lean`](HirselMachine/Consumers.lean), applies the contract to one
 build's evidence, and adds that the code this build placed is not the replacement.
 
 The scalar statement fits any leaf that takes up to six `u64` words, returns one, never fails, and needs
@@ -85,7 +85,7 @@ Timing is not covered.
   [`Implements.lean`](HirselMachine/Implements.lean), proves that for scalar definitions.
 
 `implements_of`, also there, needs two things: what `subject` returns, and that the code returns the
-same. [`Admitted.lean`](HirselMachine/Admitted.lean) proves both for the replacement above. For code of
+same. [`Consumers.lean`](HirselMachine/Consumers.lean) proves both for the replacement above. For code of
 your own, start from the function's draft:
 
 ```bash
@@ -98,9 +98,9 @@ the module. Edit `draft/function.s`, and prove `Implements` for its bytes. Then 
 after the names in [`shared-roots`](shared-roots), and pack it:
 
 ```bash
-lake build HirselMachine.Admitted
+lake build HirselMachine.Consumers
 lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > shared.ndjson
-lake env leanexport HirselMachine.Admitted -- $(cat shared-roots) HirselMachine.admitted > proof.ndjson
+lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine.admitted > proof.ndjson
 hirsel optimize pack proof.ndjson --shared shared.ndjson -o power.proof
 hirsel optimize select draft --proof power.proof -o power.selection
 hirsel build app --release --selection power.selection --proof power.proof -o app.bin
@@ -150,7 +150,7 @@ return each * (first & 0x7fffffff) + each * (second & 0x7fffffff)
 
 [`total.s`](HirselMachine/total.s) adds the counts and multiplies once, in 23 bytes for the compiler's
 45. [`Total.lean`](HirselMachine/Total.lean) proves that the code returns that number, by
-distributivity, and `lake build` checks it. [`TotalAdmitted.lean`](HirselMachine/TotalAdmitted.lean)
+distributivity, and `lake build` checks it. [`Consumers.lean`](HirselMachine/Consumers.lean)
 proves that the checked definition returns it too.
 
 From the repository root, make the draft and put the new code under its label:
@@ -168,9 +168,9 @@ the evidence from the draft, prove it:
 ```bash
 cp draft/evidence.json proofs/machine/HirselMachine/total.json
 cd proofs/machine
-lake build HirselMachine.TotalAdmitted
+lake build HirselMachine.Consumers
 lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > ../../shared.ndjson
-lake env leanexport HirselMachine.TotalAdmitted -- $(cat shared-roots) HirselMachine.total_runs \
+lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine.total_runs \
   HirselMachine.totalAdmitted > ../../total.ndjson
 cd ../..
 hirsel optimize pack total.ndjson --shared shared.ndjson -o total.proof
@@ -193,7 +193,7 @@ Invalid ranges still raise `Bounds` in the wrapper.
   addresses and local slot. It keeps payload offsets separate from integers. A successful
   derivation cannot take a raise, call or charge tick. The proof covers a leaf with zero
   task base, no allocation and no ticks. It does not remove a caller's charges.
-- [ScanIR.lean](HirselMachine/ScanIR.lean) loads the extracted body. Induction on the remaining
+- [`Consumers.lean`](HirselMachine/Consumers.lean) loads the extracted scan body and checks its checked-IR execution. Induction on the remaining
   bytes proves a finite return at `List.idxOf`. The second bounds test succeeds on each loop
   iteration. `first_spec` shows every earlier byte differs and characterizes the miss.
 - [Borrow.lean](HirselMachine/Borrow.lean) binds the same list to the machine. RDI points to
@@ -204,12 +204,12 @@ Invalid ranges still raise `Bounds` in the wrapper.
   the current RIP in the selected bytes. It checks memory operands even when the value
   would be ignored. Only the two live header words, one in-range byte at a time, and the
   return address may be read. Stores have no allowed form. Each step still runs Rattle's
-  instruction cycle. [Scan.lean](HirselMachine/Scan.lean) proves termination by consuming
+  instruction cycle. `Scan.lean` proves termination by consuming
   one byte per back edge. RAX returns the index, RDX is zero, the stack is popped, preserved
   registers and the direction flag survive and memory is unchanged.
 - [ScanWitness.lean](HirselMachine/ScanWitness.lean) constructs entries with no writable
   bytes, shows an outcome exists and checks the repeated-hit and one-past-end cases.
-  [ScanAdmitted.lean](HirselMachine/ScanAdmitted.lean) joins the checked and machine results.
+  [`Consumers.lean`](HirselMachine/Consumers.lean) joins the checked and machine results.
   The statement uses `.bytes` for this ABI and `.words n` for scalar arguments.
 
 From the repository root with a proof-equipped x86-64 Linux kit and GNU binutils, assemble
@@ -228,10 +228,10 @@ od -An -v -tx1 scan.bin | awk '{
 }' >> draft/function.s
 cp draft/evidence.json proofs/machine/HirselMachine/scan.json
 cd proofs/machine
-touch HirselMachine/ScanIR.lean
-lake build HirselMachine.ScanAdmitted
+touch HirselMachine/Scan.lean
+lake build HirselMachine.Consumers
 lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > ../../shared.ndjson
-lake env leanexport HirselMachine.ScanAdmitted -- $(cat shared-roots) HirselMachine.scan_runs \
+lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine.scan_runs \
   HirselMachine.ScanWitness.reaches HirselMachine.ScanWitness.last_refused \
   HirselMachine.ScanWitness.overread_refused HirselMachine.first_spec \
   HirselMachine.scanAdmitted > ../../scan.ndjson
@@ -253,7 +253,7 @@ Code size and correctness alone do not establish a speedup.
 ## Checking it
 
 `lake build` proves the contract for any evidence and allows only `propext`, `Classical.choice` and
-`Quot.sound`. The first build fetches Rattle at the pinned revision and takes several minutes.
+`Quot.sound`. The formal-proofs workflow builds `HirselMachine` on the pinned Lean toolchain and then stages fresh extraction evidence before checking `HirselMachine.Consumers`. The evidence-backed consumer check runs only in the Machine cell.
 
 For one build, from the repository root, export the evidence and bind it:
 
@@ -276,8 +276,8 @@ Then, here, build and recheck without Lean's elaborator. Use the Doppio binary t
 `../checked-ir/contracts.json` pins:
 
 ```bash
-lake build HirselMachine.Build
-lake env leanexport HirselMachine.Build -- HirselMachine.buildContract \
+lake build HirselMachine.Consumers
+lake env leanexport HirselMachine.Consumers -- HirselMachine.buildContract \
   HirselMachine.replacement_returns > export.ndjson
 doppio export.ndjson
 ```
@@ -292,5 +292,6 @@ xxd -p code.bin | cmp - HirselMachine/is_power_of_two.hex
 
 ## Licence
 
-Rattle is Apache-2.0 and is fetched, not copied. [`HirselMachine/Rattle`](HirselMachine/Rattle) is
-the exception: it adapts a few of Rattle's lemmas, with its licence and notice beside them.
+Rattle is Apache-2.0 and is fetched, not copied. `HirselMachine/Rules.lean` contains the small
+adaptation lemmas used by the machine proofs. The original Rattle licence and notice remain beside
+the module in [`HirselMachine/Rattle`](HirselMachine/Rattle).

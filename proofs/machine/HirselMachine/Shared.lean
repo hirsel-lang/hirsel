@@ -3,7 +3,6 @@ import HirselMachine.Bounded
 import HirselMachine.Implements
 import CheckedIR.Eval
 import HirselMachine.Admission
-import HirselMachine.Rattle.Product
 import HirselMachine.Rules
 
 /-! What a proof about any code can use. The names in [`shared-roots`](../shared-roots) come first in
