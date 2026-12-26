@@ -497,6 +497,164 @@ fn check_compact_reads() {
     }
 }
 
+fn check_list_backing(vm: RnVm, header: u64, stride: u64, logical: u64) -> u64 {
+    let base = rn_load(vm, header)
+    let cap = rn_load(vm, header + 16)
+    assert(option.copied(map.get(vm.live, base - 16)) == Some(16 + cap * stride))
+    assert(rn_load(vm, base - 8) == (cap * logical + 7) / 8 * 8)
+    base
+}
+
+@test
+fn list_layout_matches_scalar_bytes_and_word_abi() {
+    for (
+        ty,
+        lo,
+        hi,
+        low_bits,
+        high_bits,
+    ) in [
+        ("i16", "-32768", "32767", 32768u64, 32767u64),
+        ("u16", "65535", "32768", 65535u64, 32768u64),
+    ] {
+        let src =
+            #|fn build() -> List[T] {
+            #|    let mut xs: List[T] = [LO, HI, LO]
+            #|    list.reserve(mut xs, 9)
+            #|    list.push(mut xs, HI)
+            #|    let ys = clone(xs)
+            #|    list.append(mut xs, list.slice(ys, 1, 4))
+            #|    list.copy_within(mut xs, 0, 1, 5)
+            #|    list.fill_slice(mut xs, 1, 2, HI)
+            #|    edit(mut xs[2])
+            #|    take xs
+            #|}
+            #|fn edit(mut x: T) { x = LO }
+            #|fn read(xs: List[T], i: u64) -> i64 { int.widen(xs[i]) }
+            #|
+        let typed = replaced_word(src, "T", ty)
+        let code = replaced_word(replaced_word(typed, "LO", lo), "HI", hi)
+        let (_, bodies) = rn_lowered(code)
+        let mut vm = rn_vm()
+        let header = option.unwrap(rn_body(mut vm, bodies, 0, []))[0]
+        let at = check_list_backing(vm, header, 2, 2)
+        assert(rn_load(vm, header + 8) == 7)
+        let want: List[
+            u64,
+        ] = [low_bits, high_bits, low_bits, low_bits, high_bits, high_bits, high_bits]
+        for i in 0u64 .. list.len(want) {
+            assert(rn_read_bytes(vm, at + 2 * i, 2) == want[i])
+            let expected = if ty == "i16" {
+                sign_of(want[i], 16)
+            } else {
+                want[i]
+            }
+            assert(rn_body(mut vm, bodies, 2, [header, i]) == Some([expected]))
+        }
+        assert(rn_body(mut vm, bodies, 2, [header, 7]) == None && vm.status == 3)
+    }
+    for (
+        a,
+        b,
+        d,
+        stride,
+        logical,
+    ) in [
+        ("i32", "i32", "i32", 12u64, 12u64),
+        ("i16", "i16", "i32", 8u64, 8u64),
+        ("i32", "i16", "i16", 8u64, 8u64),
+        ("i16", "i16", "i16", 6u64, 6u64),
+        ("i16", "i32", "i16", 24u64, 8u64),
+        ("i32", "i32", "i16", 24u64, 10u64),
+        ("i64", "i64", "i64", 24u64, 24u64),
+    ] {
+        let def = "type Row { a: \(a), b: \(b), d: \(d) }\n"
+        let src =
+            #|fn build() -> List[Row] {
+            #|    let mut xs: List[Row] = [Row(a: -1, b: -2, d: -3); 5]
+            #|    xs[3] = Row(a: -4, b: -5, d: -6)
+            #|    xs[3].b += 2
+            #|    edit(mut xs[3])
+            #|    change(mut xs[1].b)
+            #|    list.swap(mut xs, 0, 3)
+            #|    let ys = clone(xs)
+            #|    list.append(mut xs, list.slice(ys, 0, 3))
+            #|    take xs
+            #|}
+            #|fn edit(mut x: Row) { x.a += 1; x.d = -9 }
+            #|fn change(mut x: B) { x = -11 }
+            #|fn read(xs: List[Row], i: u64) -> i64 {
+            #|    let x = xs[i]
+            #|    let a: i64 = int.widen(x.a)
+            #|    let b: i64 = int.widen(x.b)
+            #|    let d: i64 = int.widen(x.d)
+            #|    a * 10000 + b * 100 + d
+            #|}
+            #|
+        let body = swap(src, "B", b)
+        let body = if a == "i64" {
+            swap(swap(swap(body, "int.widen", ""), "int.widen", ""), "int.widen", "")
+        } else {
+            body
+        }
+        let (_, bodies) = rn_lowered("\(def)\(body)")
+        let mut vm = rn_vm()
+        let header = option.unwrap(rn_body(mut vm, bodies, 0, []))[0]
+        let at = check_list_backing(vm, header, stride, logical)
+        assert(rn_load(vm, header + 8) == 8)
+        let width = if stride == 24 {
+            8u64
+        } else if a == "i16" {
+            2u64
+        } else {
+            4u64
+        }
+        for i in 0u64 .. 8 {
+            let code = if i == 0 || i == 5 {
+                30309u64
+            } else if i == 1 || i == 6 {
+                11103u64
+            } else {
+                10203u64
+            }
+            let bits = rn_read_bytes(vm, at + stride * i, width)
+            assert(sign_of(bits, width * 8) == int.wrapping_sub(0u64, code / 10000))
+            assert(rn_body(mut vm, bodies, 3, [header, i]) == Some([int.wrapping_sub(0u64, code)]))
+        }
+    }
+    let lanes =
+        #|type Row { a: i16, b: i16, c: i32 }
+        #|fn main() -> i64 {
+        #|    let src: List[i16] = [31, -32768, 2, -3, 4, -5, 6, 32767, -8, 41]
+        #|    let packet: Simd[i16, 8] = list.lanes(src, 1)
+        #|    let mut rows: Columns[Row] = columns.new()
+        #|    columns.fill(mut rows, 10, Row(a: 91, b: 92, c: 93))
+        #|    columns.set_lanes(mut rows.b, 1, packet)
+        #|    let copied: Simd[i16, 8] = columns.lanes(rows.b, 1)
+        #|    let mut dst: List[i16] = [17; 10]
+        #|    list.set_lanes(mut dst, 1, copied)
+        #|    list.put_lanes(mut dst, copied, 7)
+        #|    if dst[0] != 17 || dst[9] != 17 || rows.b[0] != 92 || rows.b[9] != 92 { return 1 }
+        #|    for i in 1u64 .. 9 {
+        #|        if dst[i] != src[i] || rows.a[i] != 91 || rows.c[i] != 93 { return 2 }
+        #|        if i < 8 && dst[i + 9] != src[i] { return 3 }
+        #|    }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(lanes, 42, ""))
+    let fallback =
+        #|type Row { n: i16, label: String, k: i32 }
+        #|fn main() -> i64 {
+        #|    let mut xs: List[Row] = [Row(n: -2, label: "keep", k: 7)]
+        #|    let ys = clone(xs)
+        #|    xs[0].label = "other"
+        #|    if ys[0].label == "keep" && xs[0].n == -2 && xs[0].k == 7 { 42 } else { 1 }
+        #|}
+        #|
+    assert(rn_gave(fallback, 42, ""))
+}
+
 fn overwrite_list_word(mut x: i32) {
     x = -2147483648i32
 }

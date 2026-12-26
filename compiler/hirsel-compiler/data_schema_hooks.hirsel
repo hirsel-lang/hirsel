@@ -312,8 +312,72 @@ fn push_node(mut b: Builder, take n: source.plan.Node) -> u32 {
     id
 }
 
-pkg fn list_dword(t: u32) -> bool {
-    t == types.U32 || t == types.I32 || t == types.F32
+pkg type ListLane: plain {
+    ty: u32,
+    offset: u64,
+    width: u64
+}
+
+pkg type ListPacking {
+    stride: u64,
+    align: u64,
+    lanes: List[ListLane]
+}
+
+pkg fn scalar_width(t: u32) -> u64 {
+    if types.is_integer(t) {
+        types.width(t) / 8
+    } else if t == types.F32 || t == types.CHAR {
+        4
+    } else if t == types.F64 {
+        8
+    } else if t == types.BOOL {
+        1
+    } else {
+        0
+    }
+}
+
+// List storage only. A row is dense when neither a field nor the next row needs padding.
+pkg fn list_packing(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[ListPacking] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        if t != types.U8
+            && t != types.U16
+            && t != types.I16
+            && t != types.U32
+            && t != types.I32
+            && t != types.F32 {
+            return None
+        }
+        let w = scalar_width(t)
+        return Some(ListPacking(stride: w, align: w, lanes: [ListLane(ty: t, offset: 0, width: w)]))
+    }
+    let RecordOf(r) = c.tys[int.widen(t)] else {
+        return None
+    }
+    let def = view m.records[int.widen(r)]
+    if def.is_resource || def.is_scoped || def.compact != source.syntax.NO_TOKEN {
+        return None
+    }
+    let mut lanes: List[ListLane] = list.new()
+    let mut at = 0u64
+    let mut align = 1u64
+    for i in check.low(def.fields) .. check.high(def.fields) {
+        let ty = c.field_ty[i]
+        let w = scalar_width(ty)
+        if w == 0 || at % w != 0 {
+            return None
+        }
+        list.push(mut lanes, ListLane(ty: ty, offset: at, width: w))
+        at += w
+        if w > align {
+            align = w
+        }
+    }
+    if at % align != 0 || at == 8 * list.len(lanes) {
+        return None
+    }
+    Some(ListPacking(stride: at, align: align, lanes: take lanes))
 }
 
 fn direct_node(
@@ -346,7 +410,7 @@ fn direct_node(
         }
         source.plan.Node(size: size, logical: logical, align: size, body: Number(word))
     } else if let ListOf(child) = c.tys[int.widen(t)] {
-        let item = direct_node(m, c, mut b, child, child == types.U8 || list_dword(child))?
+        let item = direct_node(m, c, mut b, child, option.is_some(list_packing(m, c, child)))?
         if words(m, c, child) == 0 {
             return Error(Layout(t))
         }
@@ -378,6 +442,11 @@ fn direct_node(
             TupleOf(..) => false,
             _ => true,
         }
+        let layout = if packed {
+            list_packing(m, c, t)
+        } else {
+            None
+        }
         let mut cases: List[source.plan.Case] = ir.empty_list()
         let mut body: source.plan.Body = Unit
         for (name, parts) in arms(m, c, t)? {
@@ -388,8 +457,12 @@ fn direct_node(
             }
             let mut fields: List[source.plan.Field] = ir.empty_list()
             for (label, ty) in parts {
-                let child = direct_node(m, c, mut b, ty, false)?
-                ir.push(mut fields, source.plan.Field(name: ir.dup(label), node: child, offset: at))
+                let child = direct_node(m, c, mut b, ty, packed)?
+                let offset = match layout {
+                    Some(row) => row.lanes[list.len(fields)].offset,
+                    None => at,
+                }
+                ir.push(mut fields, source.plan.Field(name: ir.dup(label), node: child, offset))
                 at += 8 * words(m, c, ty)
             }
             if tagged {
@@ -404,7 +477,11 @@ fn direct_node(
                 cases: take cases,
             )
         }
-        source.plan.Node(size: 8 * words(m, c, t), logical: logical, align: 8, body: take body)
+        let (size, align) = match layout {
+            Some(row) => (row.stride, row.align),
+            None => (8 * words(m, c, t), 8u64),
+        }
+        source.plan.Node(size, logical, align, body: take body)
     }
     b.nodes[i] = take n
     Ok(id)
