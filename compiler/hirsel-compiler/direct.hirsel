@@ -355,16 +355,17 @@ fn connect(mut m: Clash, set: List[u64]) {
     }
 }
 
-fn connect_result(mut m: Clash, x: u64, set: List[u64]) {
+fn connect_result(mut m: Clash, x: u64, set: List[u64], start: u64) {
     let base = x * m.words
     let word = x / 64
     let mask = 1u64 << ir.narrow(x % 64)
     for w in 0u64 .. m.words {
-        if set[w] == 0 {
+        let bits = set[start + w]
+        if bits == 0 {
             continue
         }
         let old = m.rows[base + w]
-        let mut added = set[w] & ~old
+        let mut added = bits & ~old
         m.rows[base + w] = old | added
         while added != 0 {
             let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(added))
@@ -388,6 +389,20 @@ fn live_clashes(
     by_depth: bool,
     mut m: Clash,
 ) {
+    let mut operands = Operands(start: [], uses: [], defs: [])
+    decode_operands(b, mut operands)
+    clashes_with_operands(b, live, coalesce, drops, by_depth, operands, mut m)
+}
+
+fn clashes_with_operands(
+    b: ir.Body,
+    live: liveness.Live,
+    coalesce: bool,
+    drops: bool,
+    by_depth: bool,
+    operands: Operands,
+    mut m: Clash,
+) {
     let n = live.names
     let words = (n + 63) / 64
     m.words = words
@@ -397,7 +412,9 @@ fn live_clashes(
     list.clear(mut m.adjacent)
     list.clear(mut m.spill)
     list.fill(mut m.rows, n * words, 0)
-    list.fill(mut m.count, n, 0)
+    if by_depth {
+        list.fill(mut m.count, n, 0)
+    }
     list.fill(mut m.depth, n, 0)
     list.fill(mut m.adjacent, n, false)
     list.fill(mut m.spill, n, false)
@@ -411,7 +428,6 @@ fn live_clashes(
         ir.fill(mut union, words, 0)
     }
     let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
     let deep = if by_depth {
         loop_depths(b)
     } else {
@@ -423,7 +439,7 @@ fn live_clashes(
         } else {
             0u64
         }
-        let blk = b.blocks[t]
+        let blk = view b.blocks[t]
         let extend = !coalesce && blk.params.len != 0
         for w in 0u64 .. words {
             set[w] = live.entry[t * words + w]
@@ -435,7 +451,9 @@ fn live_clashes(
         // live definition. A dead parameter may take its next value's home.
         for p in 0u64 .. int.widen(blk.params.len) {
             let name = ir.value_name(ir.param(b, t, p))
-            note(mut m, name, depth)
+            if by_depth {
+                note(mut m, name, depth)
+            }
             if coalesce {
                 add_name(mut set, name)
             } else {
@@ -445,13 +463,16 @@ fn live_clashes(
         connect(mut m, set)
         let stop = ir.end(blk.insts)
         for k in int.widen(blk.insts.start) .. stop {
-            ir.clear(mut uses)
-            ir.clear(mut defs)
-            ir.operands(b, b.insts[k], mut uses, mut defs)
-            for x in uses {
-                note(mut m, x, depth)
+            let defs = defs_of(operands, k)
+            if by_depth {
+                for x in uses_of(operands, k) {
+                    note(mut m, x, depth)
+                }
+                for x in defs {
+                    note(mut m, x, depth)
+                }
             }
-            let clobber = match b.insts[k] {
+            let clobber = match view b.insts[k] {
                 ir.Place(address: a, ..) => {
                     m.adjacent[
                         ir.address_name(b, a)
@@ -462,8 +483,15 @@ fn live_clashes(
                 ir.Call(..) => ir.opens_handler(b, k),
                 _ => false,
             }
-            if !extend && !clobber && list.is_empty(defs) {
-                continue
+            if !extend && !clobber {
+                if list.is_empty(defs) {
+                    continue
+                }
+                // A single result has no sibling results to add to the live row.
+                if list.len(defs) == 1 {
+                    connect_result(mut m, defs[0], live.rows, k * words)
+                    continue
+                }
             }
             for w in 0u64 .. words {
                 let mut bits = live.rows[k * words + w]
@@ -482,26 +510,29 @@ fn live_clashes(
                 }
             }
             for x in defs {
-                note(mut m, x, depth)
                 add_name(mut set, x)
             }
             // Any two non-results live here were already live together before
             // this instruction, including names used only on its failure edge.
             for x in defs {
-                connect_result(mut m, x, set)
+                connect_result(mut m, x, set, 0)
             }
         }
-        ir.clear(mut uses)
-        ir.terminator_uses(b, t, mut uses)
-        for x in uses {
-            note(mut m, x, depth)
+        if by_depth || extend {
+            list.clear(mut uses)
+            ir.terminator_uses(b, t, mut uses)
+        }
+        if by_depth {
+            for x in uses {
+                note(mut m, x, depth)
+            }
         }
         if extend {
             for x in uses {
                 add_name(mut union, x)
             }
             for p in 0u64 .. int.widen(blk.params.len) {
-                connect_result(mut m, ir.value_name(ir.param(b, t, p)), union)
+                connect_result(mut m, ir.value_name(ir.param(b, t, p)), union, 0)
             }
         }
     }
@@ -526,12 +557,13 @@ fn allocate_dense(
     let names = live.names
     let spill_base = status + 8
     let coalesce = !list.is_empty(hints.first)
-    live_clashes(
+    clashes_with_operands(
         b,
         live,
         coalesce,
         !coalesce || limits.convention != ArmNative,
         list.is_empty(limits.value),
+        limits.operands,
         mut clash,
     )
     let dummy = if list.len(regs) > 0 {
@@ -541,27 +573,32 @@ fn allocate_dense(
     }
     let mut locs: List[machine.Loc] = ir.empty_list()
     ir.fill(mut locs, names, machine.Slot(NO_SPILL))
-    let mut order: List[u64] = ir.empty_list()
+    let mut order: List[u64] = list.with_capacity(names)
     for x in 0u64 .. names {
+        let count = if list.is_empty(limits.value) {
+            clash.count[x]
+        } else {
+            limits.cost[x]
+        }
         if stays_home(f, limits, x) {
             locs[x] = machine.Slot(f.homes[x])
-        } else if clash.count[x] == 0 {
+        } else if count == 0 {
             locs[x] = dummy
-        } else if is_remade(limits, x) || clash.count[x] == 2 && clash.adjacent[x] {
+        } else if is_remade(limits, x) || count == 2 && clash.adjacent[x] {
             // Exactly the adjacent place and access use this scratch address.
             locs[x] = machine.Reg(machine.R10)
         } else {
-            ir.push(mut order, rank(limits, clash.depth[x], x))
+            list.push(mut order, rank(limits, clash.depth[x], x))
         }
     }
     list.sort_ordered(mut order)
-    let mut colors = color(clash, f, regs, spill_base, hints, limits, order, locs)
+    let mut colors = color(clash, f, regs, spill_base, hints, limits, order, locs, NEVER)
     // Contained code is made each time it is assembled, where a second order costs more than it
     // saves.
     if colors.lost != 0
         && limits.convention != Contained
         && by_room(clash, limits, regs, names, mut order) {
-        let mut roomy = color(clash, f, regs, spill_base, hints, limits, order, locs)
+        let mut roomy = color(clash, f, regs, spill_base, hints, limits, order, locs, colors.lost)
         if roomy.lost < colors.lost {
             colors = take roomy
         }
@@ -822,16 +859,16 @@ fn transfer_canon(
         }
         (machine.Slot(_), machine.Reg(s)) => {
             ir.push(mut ops, machine.CanonFloat(wide: wide, dst: scratch, src: s))
-            ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(scratch)))
+            list.push(mut ops, machine.Move(dst: dst, src: machine.Reg(scratch)))
         }
         (machine.Reg(d), machine.Slot(_)) => {
-            ir.push(mut ops, machine.Move(dst: machine.Reg(machine.XMM0), src: src))
+            list.push(mut ops, machine.Move(dst: machine.Reg(machine.XMM0), src: src))
             ir.push(mut ops, machine.CanonFloat(wide: wide, dst: d, src: machine.XMM0))
         }
         (machine.Slot(_), machine.Slot(_)) => {
-            ir.push(mut ops, machine.Move(dst: machine.Reg(machine.XMM0), src: src))
+            list.push(mut ops, machine.Move(dst: machine.Reg(machine.XMM0), src: src))
             ir.push(mut ops, machine.CanonFloat(wide: wide, dst: scratch, src: machine.XMM0))
-            ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(scratch)))
+            list.push(mut ops, machine.Move(dst: dst, src: machine.Reg(scratch)))
         }
     }
 }
@@ -844,10 +881,10 @@ pub fn transfer(mut ops: List[machine.Op], dst: machine.Loc, src: machine.Loc) {
         _ => false,
     }
     if through {
-        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: src))
-        ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(machine.R10)))
+        list.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: src))
+        list.push(mut ops, machine.Move(dst: dst, src: machine.Reg(machine.R10)))
     } else if dst != src {
-        ir.push(mut ops, machine.Move(dst: dst, src: src))
+        list.push(mut ops, machine.Move(dst: dst, src: src))
     }
 }
 
@@ -855,7 +892,7 @@ pub fn transfer(mut ops: List[machine.Op], dst: machine.Loc, src: machine.Loc) {
 // failure block, a step, a call that is neither an import nor clean, and a drop with a
 // failure block.
 pub fn has_stub(b: ir.Body, k: u64) -> bool {
-    match b.insts[k] {
+    match view b.insts[k] {
         ir.Binary(fail: Some(_), ..) => true,
         ir.Tick(..) => true,
         ir.Call(
@@ -1010,12 +1047,12 @@ fn fail_target(bl: Builder, f: Option[ir.BlockId]) -> u64 {
 
 fn result_to(mut ops: List[machine.Op], at: machine.Loc, name: u64) {
     transfer(mut ops, at, machine.Reg(machine.RAX))
-    ir.push(mut ops, machine.Define(loc: at, name: name))
+    list.push(mut ops, machine.Define(loc: at, name: name))
 }
 
 fn load_expect(mut ops: List[machine.Op], reg: u8, at: machine.Loc, name: u64) {
     transfer(mut ops, machine.Reg(reg), at)
-    ir.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
+    list.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
 }
 
 fn general(at: machine.Loc) -> bool {
@@ -1054,7 +1091,7 @@ fn exit_canon(h: Homes, bl: Builder, name: u64) -> u8 {
 
 fn word_load_expect(mut ops: List[machine.Op], h: Homes, bl: Builder, reg: u8, name: u64) {
     transfer_canon(mut ops, machine.Reg(reg), h.locs[name], exit_canon(h, bl, name), false)
-    ir.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
+    list.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
 }
 
 fn word_operand(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64, scratch: u8) -> u8 {
@@ -1071,7 +1108,7 @@ fn word_operand(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64, scr
 fn input_word(mut ops: List[machine.Op], h: Homes, bl: Builder, reg: u8, name: u64) {
     if let Some(bits) = bl.consts[name] && h.locs[name] == machine.Reg(machine.R10) {
         ir.push(mut ops, machine.Imm(dst: reg, bits: bits))
-        ir.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
+        list.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
     } else {
         word_load_expect(mut ops, h, bl, reg, name)
     }
@@ -1093,7 +1130,7 @@ fn remake(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64) {
 
 fn define_reg(mut ops: List[machine.Op], h: Homes, name: u64, r: u8) {
     transfer(mut ops, h.locs[name], machine.Reg(r))
-    ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+    list.push(mut ops, machine.Define(loc: h.locs[name], name: name))
 }
 
 fn memory_operand(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64) {
@@ -1111,13 +1148,13 @@ fn inst_ops(
     mut ops: List[machine.Op],
     mut notes: Option[List[lower.DecisionNote]],
 ) -> Result[(), SelectError] {
-    ir.push(mut ops, machine.Origin(inst: k))
-    match b.insts[k] {
+    list.push(mut ops, machine.Origin(inst: k))
+    match view b.insts[k] {
         ir.Const(result: r, bits: bits) => {
             let name = ir.value_name(r)
             let at = h.locs[name]
             if bl.kept && !general(at) {
-                ir.push(mut ops, machine.Define(loc: at, name: name))
+                list.push(mut ops, machine.Define(loc: at, name: name))
                 return Ok(())
             }
             let dst = data_reg(at)
@@ -1136,7 +1173,7 @@ fn inst_ops(
             let right = ir.value_name(x)
             if let Some(n) = const_shift(b, bl.consts, k) {
                 remake(mut ops, h, bl, right)
-                ir.push(mut ops, machine.Expect(loc: h.locs[right], name: right))
+                list.push(mut ops, machine.Expect(loc: h.locs[right], name: right))
                 let dst = data_reg(h.locs[name])
                 input_word(mut ops, h, bl, dst, left)
                 let width = width_of(ty)
@@ -1308,7 +1345,7 @@ fn inst_ops(
                 ir.ContextBase if dst == machine.R10 && ir.step_counter(b, a) => {
                     // The access right after this one takes the field.
                     ir.push(mut ops, machine.Field(base: machine.R14, offset: machine.STEP_OFFSET))
-                    ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+                    list.push(mut ops, machine.Define(loc: h.locs[name], name: name))
                     return Ok(())
                 }
                 ir.FunctionBase(_) | ir.DataBase(_) | ir.StackBase | ir.ContextBase => {
@@ -1353,7 +1390,7 @@ fn inst_ops(
                                     machine.R10,
                                 )
                                 ir.push(mut ops, machine.Field(base: base, offset: offset))
-                                ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+                                list.push(mut ops, machine.Define(loc: h.locs[name], name: name))
                                 return Ok(())
                             }
                         } else if option.is_some(view notes) {
@@ -1414,7 +1451,7 @@ fn inst_ops(
                 _ => return Error(Unsupported(inst: k)),
             }
             transfer(mut ops, h.locs[name], machine.Reg(dst))
-            ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+            list.push(mut ops, machine.Define(loc: h.locs[name], name: name))
         }
         ir.Read(result: r, address: a) => {
             memory_operand(mut ops, h, bl, ir.address_name(b, a))
@@ -1439,7 +1476,7 @@ fn inst_ops(
                 ir.push(mut ops, machine.LoadNarrow(dst: dst, width: width, signed: signed))
             }
             transfer(mut ops, at, machine.Reg(dst))
-            ir.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
+            list.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
         }
         ir.Locate(result: r, address: a) => {
             let name = ir.value_name(r)
@@ -1483,7 +1520,7 @@ fn inst_ops(
             ir.push(mut ops, machine.Branch(cond: machine.Below, to: bl.fail_mb[k]))
         }
         ir.Call(call: c) => {
-            let row = b.calls[int.widen(c.id)]
+            let row = view b.calls[int.widen(c.id)]
             if let Some((op, wide)) = machine.inline_float(b, k) {
                 return Ok(float_ops(b, h, row, op, wide, bl.fused[k], mut ops))
             }
@@ -1577,7 +1614,7 @@ fn inst_ops(
                 } else if let Some(test) = c_reg {
                     let yes = word_operand(mut ops, h, bl, yname, machine.R10)
                     word_load_expect(mut ops, h, bl, machine.RAX, nname)
-                    ir.push(mut ops, machine.Expect(loc: machine.Reg(test), name: cname))
+                    list.push(mut ops, machine.Expect(loc: machine.Reg(test), name: cname))
                     ir.push(mut ops, machine.Test(test))
                     ir.push(
                         mut ops,
@@ -1587,9 +1624,9 @@ fn inst_ops(
                     let test = word_operand(mut ops, h, bl, cname, machine.R10)
                     ir.push(mut ops, machine.Test(test))
                     transfer(mut ops, machine.Reg(machine.R10), h.locs[yname])
-                    ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.R10), name: yname))
+                    list.push(mut ops, machine.Expect(loc: machine.Reg(machine.R10), name: yname))
                     transfer(mut ops, machine.Reg(machine.RAX), h.locs[nname])
-                    ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.RAX), name: nname))
+                    list.push(mut ops, machine.Expect(loc: machine.Reg(machine.RAX), name: nname))
                     ir.push(
                         mut ops,
                         machine.Select(cond: machine.NonZero, dst: machine.RAX, src: machine.R10),
@@ -1666,7 +1703,7 @@ fn inst_ops(
                 input_word(mut ops, h, bl, machine.R10, right)
                 ir.push(mut ops, machine.Wide(op: machine.UMul))
                 transfer(mut ops, h.locs[hi], machine.Reg(machine.RDX))
-                ir.push(mut ops, machine.Define(loc: h.locs[hi], name: hi))
+                list.push(mut ops, machine.Define(loc: h.locs[hi], name: hi))
                 result_to(mut ops, h.locs[lo], lo)
                 return Ok(())
             }
@@ -1684,7 +1721,7 @@ fn inst_ops(
                 let q = ir.value_name(b.pool[int.widen(row.results.start)])
                 let r = ir.value_name(b.pool[int.widen(row.results.start) + 1])
                 transfer(mut ops, h.locs[r], machine.Reg(machine.RDX))
-                ir.push(mut ops, machine.Define(loc: h.locs[r], name: r))
+                list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
                 result_to(mut ops, h.locs[q], q)
                 return Ok(())
             }
@@ -1698,7 +1735,7 @@ fn inst_ops(
                 let sname = ir.value_name(sv)
                 let mut loc = h.locs[sname]
                 let site_bits = bl.consts[sname]
-                ir.push(mut ops, machine.Expect(loc: loc, name: sname))
+                list.push(mut ops, machine.Expect(loc: loc, name: sname))
                 if site_bits == None && loc == machine.Reg(machine.RAX) {
                     ir.push(
                         mut ops,
@@ -1829,7 +1866,7 @@ fn inst_ops(
             if row.results.len == 2 {
                 let r = ir.value_name(b.pool[int.widen(row.results.start) + 1])
                 transfer(mut ops, h.locs[r], machine.Reg(machine.R11))
-                ir.push(mut ops, machine.Define(loc: h.locs[r], name: r))
+                list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
             }
         }
     }
@@ -1907,10 +1944,10 @@ fn import_ops(
             },
             h.frame,
         )
-        ir.push(mut ops, machine.Move(dst: at, src: machine.Reg(machine.R15)))
+        list.push(mut ops, machine.Move(dst: at, src: machine.Reg(machine.R15)))
     }
     for i in 0u64 .. n {
-        ir.push(mut ops, machine.Expect(loc: import_word(first + i, h.frame), name: want[i]))
+        list.push(mut ops, machine.Expect(loc: import_word(first + i, h.frame), name: want[i]))
     }
     ir.push(mut ops, machine.Call(member.Slot(slot), machine.passes(machine.ARGS)))
     for j in 0u64 .. results {
@@ -1926,7 +1963,7 @@ fn import_ops(
             result_to(mut ops, h.locs[r], r)
         } else {
             transfer(mut ops, h.locs[r], machine.Reg(machine.RDX))
-            ir.push(mut ops, machine.Define(loc: h.locs[r], name: r))
+            list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
         }
     }
     Ok(())
@@ -2040,7 +2077,10 @@ fn divide(
         ),
     )
     if rem {
-        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)))
+        list.push(
+            mut ops,
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
+        )
     }
     Ok(())
 }
@@ -2133,9 +2173,9 @@ fn term_ops(
     saved: List[u8],
     mut ops: List[machine.Op],
 ) -> Result[(), SelectError] {
-    ir.push(mut ops, machine.Term)
-    match b.blocks[t].term {
-        ir.Jump(e) => ir.push(mut ops, machine.Jump(to: edge_target(b, bl, e))),
+    list.push(mut ops, machine.Term)
+    match view b.blocks[t].term {
+        ir.Jump(e) => list.push(mut ops, machine.Jump(to: edge_target(b, bl, e))),
         ir.Branch(condition: c, yes: y, no: n) => {
             let cond = match fused(b, t) {
                 Some((_, op)) => if op == machine.FLt {
@@ -2150,7 +2190,7 @@ fn term_ops(
                 }
             }
             ir.push(mut ops, machine.Branch(cond: cond, to: edge_target(b, bl, y)))
-            ir.push(mut ops, machine.Jump(to: edge_target(b, bl, n)))
+            list.push(mut ops, machine.Jump(to: edge_target(b, bl, n)))
         }
         ir.Return(r) => {
             if r.len > 2 {
@@ -2174,15 +2214,15 @@ fn term_ops(
             let mut uses: List[u64] = ir.empty_list()
             ir.terminator_uses(b, t, mut uses)
             for i in 0u64 .. list.len(uses) {
-                ir.push(mut ops, machine.Expect(loc: h.locs[uses[i]], name: uses[i]))
+                list.push(mut ops, machine.Expect(loc: h.locs[uses[i]], name: uses[i]))
             }
             ir.push(mut ops, machine.Status(code: cause_code(cause)))
             if t < list.len(b.raises) && b.raises[t] != 0 {
                 ir.push(mut ops, failure_site(b, b.raises[t]))
             }
-            ir.push(mut ops, machine.Jump(to: fail_target(bl, cleanup)))
+            list.push(mut ops, machine.Jump(to: fail_target(bl, cleanup)))
         }
-        ir.Propagate => ir.push(mut ops, machine.Jump(to: bl.exit)),
+        ir.Propagate => list.push(mut ops, machine.Jump(to: bl.exit)),
         ir.Unreachable => ir.push(mut ops, machine.Trap),
         ir.Switch(value: x, arms: arms, otherwise: o) => {
             word_load_expect(mut ops, h, bl, machine.RAX, ir.value_name(x))
@@ -2198,7 +2238,7 @@ fn term_ops(
                 let to = edge_target(b, bl, b.arms[i].edge)
                 key_branch(mut ops, b.arms[i].key, machine.Equal, to)
             }
-            ir.push(mut ops, machine.Jump(to: edge_target(b, bl, o)))
+            list.push(mut ops, machine.Jump(to: edge_target(b, bl, o)))
         }
     }
     Ok(())
@@ -2263,7 +2303,7 @@ pkg fn selection_noted(
 }
 
 fn keeps_status(b: ir.Body, k: u64) -> bool {
-    match b.insts[k] {
+    match view b.insts[k] {
         ir.Drop(..) => true,
         ir.Call(..) => k < list.len(b.origins) && ir.cleaning(b.origins[k]),
         _ => false,
@@ -2274,13 +2314,13 @@ fn keeps_status(b: ir.Body, k: u64) -> bool {
 // cleanup already appended), then the cleanup's own, so neither is lost or reordered
 // when both reach the same `isolate`, `join`, or exit report.
 fn record_both(mut ops: List[machine.Op], status: u64) {
-    ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(status)))
-    ir.push(mut ops, machine.Move(dst: machine.Slot(status), src: machine.Reg(machine.RDX)))
-    ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Reg(machine.R10)))
+    list.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(status)))
+    list.push(mut ops, machine.Move(dst: machine.Slot(status), src: machine.Reg(machine.RDX)))
+    list.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Reg(machine.R10)))
     ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0x8000000000000000u64))
     ir.push(mut ops, machine.Arith(op: machine.Or, dst: machine.RDX, src: machine.RAX))
     ir.push(mut ops, machine.Call(member.Runtime(TASK_STATUS), machine.passes(machine.ARGS)))
-    ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(status)))
+    list.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(status)))
     ir.push(mut ops, machine.Call(member.Runtime(TASK_STATUS), machine.passes(machine.ARGS)))
     ir.push(mut ops, machine.Status(code: RECORDED))
 }
@@ -2311,12 +2351,17 @@ fn plan_noted(
     let n = list.len(b.blocks)
     let mut next = 1 + n
     let mut edge_mb: List[u64] = list.with_capacity(list.len(b.edges))
+    let mut edge_load = 0u64
     for e in 0u64 .. list.len(b.edges) {
-        if b.edges[e].args.len > 0 || has_loads(h.loads.edges, e) {
-            ir.push(mut edge_mb, next)
+        while edge_load < list.len(h.loads.edges) && h.loads.edges[edge_load].at < e {
+            edge_load += 1
+        }
+        if b.edges[e].args.len > 0
+            || edge_load < list.len(h.loads.edges) && h.loads.edges[edge_load].at == e {
+            list.push(mut edge_mb, next)
             next += 1
         } else {
-            ir.push(mut edge_mb, 0)
+            list.push(mut edge_mb, 0)
         }
     }
     // Native and contained failures write their status on the way out. Only
@@ -2334,18 +2379,18 @@ fn plan_noted(
             if keeps_status(b, k) {
                 clear = true
             }
-            ir.push(mut fail_mb, next)
+            list.push(mut fail_mb, next)
             next += 1
         } else {
-            ir.push(mut fail_mb, 0)
+            list.push(mut fail_mb, 0)
         }
     }
     for k in 0u64 .. list.len(b.insts) {
         if let ir.Binary(op: ir.Div, ty: ty, fail: Some(_), ..) = b.insts[k] && signed(ty) {
-            ir.push(mut ovf_mb, next)
+            list.push(mut ovf_mb, next)
             next += 1
         } else {
-            ir.push(mut ovf_mb, 0)
+            list.push(mut ovf_mb, 0)
         }
     }
     let consts = body_consts(b)
@@ -2379,7 +2424,7 @@ fn plan_noted(
     let mut param_homes: List[machine.Loc] = ir.empty_list()
     let mut body: List[u64] = list.with_capacity(n)
     for t in 0u64 .. n {
-        match b.blocks[t].term {
+        match view b.blocks[t].term {
             ir.Propagate | ir.Raise(cleanup: None, ..) => {
                 exits = true
             }
@@ -2387,10 +2432,10 @@ fn plan_noted(
         }
         let start = list.len(param_homes)
         for p in 0u64 .. int.widen(b.blocks[t].params.len) {
-            ir.push(mut param_homes, h.locs[ir.value_name(ir.param(b, t, p))])
+            list.push(mut param_homes, h.locs[ir.value_name(ir.param(b, t, p))])
         }
-        ir.push(mut params, ir.Range(start: ir.narrow(start), len: b.blocks[t].params.len))
-        ir.push(mut body, 1 + t)
+        list.push(mut params, ir.Range(start: ir.narrow(start), len: b.blocks[t].params.len))
+        list.push(mut body, 1 + t)
     }
     // Entry: open the frame, clear the status and bind the parameters.
     let mut ops: List[machine.Op] = ir.empty_list()
@@ -2421,26 +2466,31 @@ fn plan_noted(
         let at = h.locs[ir.value_name(r)]
         if let machine.Reg(x) = at && x >= 16 {
             ir.push(mut ops, machine.Imm(dst: machine.R11, bits: bits))
-            ir.push(mut ops, machine.Move(dst: at, src: machine.Reg(machine.R11)))
-            ir.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
+            list.push(mut ops, machine.Move(dst: at, src: machine.Reg(machine.R11)))
+            list.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
         }
     }
-    ir.push(mut ops, machine.Jump(to: 1))
-    ir.push(mut blocks, machine.MBlock(kind: machine.Entry, ops: take ops))
+    list.push(mut ops, machine.Jump(to: 1))
+    list.push(mut blocks, machine.MBlock(kind: machine.Entry, ops: take ops))
     let mut put = 0u64
+    let mut load = 0u64
+    let mut term = 0u64
     for t in 0u64 .. n {
         let range = b.blocks[t].insts
         let mut ops: List[machine.Op] = list.with_capacity(4 + 5 * int.widen(range.len))
         put = put_words(h, t, 0, put, mut ops)
         for k in int.widen(range.start) .. ir.end(range) {
-            get_words(h, h.loads.insts, k, mut ops)
+            if load < list.len(h.loads.insts) && h.loads.insts[load].at == k {
+                load = load_words(h, h.loads.insts, k, load, mut ops)
+            }
             inst_ops(b, h, bl, k, mut ops, mut notes)?
             put = put_words(h, t, k + 1 - int.widen(range.start), put, mut ops)
         }
-        get_words(h, h.loads.terms, t, mut ops)
+        term = load_words(h, h.loads.terms, t, term, mut ops)
         term_ops(b, h, bl, t, saved, mut ops)?
-        ir.push(mut blocks, machine.MBlock(kind: machine.Body(block: t), ops: take ops))
+        list.push(mut blocks, machine.MBlock(kind: machine.Body(block: t), ops: take ops))
     }
+    edge_load = 0
     for e in 0u64 .. list.len(b.edges) {
         let edge = b.edges[e]
         if bl.edge_mb[e] == 0 {
@@ -2448,8 +2498,8 @@ fn plan_noted(
         }
         let target: u64 = int.widen(edge.target.id)
         let to = params[target]
-        let mut ops: List[machine.Op] = ir.empty_list()
-        get_words(h, h.loads.edges, e, mut ops)
+        let mut ops: List[machine.Op] = list.with_capacity(1 + int.widen(to.len))
+        edge_load = load_words(h, h.loads.edges, e, edge_load, mut ops)
         let mut dst: List[machine.Loc] = ir.empty_list()
         let mut src: List[machine.Loc] = ir.empty_list()
         let mut wide: List[bool] = ir.empty_list()
@@ -2476,15 +2526,15 @@ fn plan_noted(
             ir.push(mut src, h.locs[arg_name])
         }
         parallel_moves_canon(mut ops, take dst, take src, wide, take edge_canon, true)
-        ir.push(mut ops, machine.Jump(to: 1 + target))
-        ir.push(mut blocks, machine.MBlock(kind: machine.Edge(edge: e), ops: take ops))
+        list.push(mut ops, machine.Jump(to: 1 + target))
+        list.push(mut blocks, machine.MBlock(kind: machine.Edge(edge: e), ops: take ops))
     }
     for k in 0u64 .. list.len(b.insts) {
         if bl.fail_mb[k] == 0 {
             continue
         }
         let mut ops: List[machine.Op] = ir.empty_list()
-        match b.insts[k] {
+        match view b.insts[k] {
             ir.Binary(op: ir.Div | ir.Rem, ..) => ir.push(mut ops, machine.Status(code: DIVISION)),
             ir.Binary(..) => ir.push(mut ops, machine.Status(code: OVERFLOW)),
             _ if machine.inline_narrow(b, k) => ir.push(mut ops, machine.Status(code: OVERFLOW)),
@@ -2512,8 +2562,8 @@ fn plan_noted(
         if k < list.len(b.origins) && b.origins[k].site != 0 {
             ir.push(mut ops, failure_site(b, b.origins[k].site))
         }
-        ir.push(mut ops, machine.Jump(to: fail_target(bl, ir.fail_of(b, b.insts[k]))))
-        ir.push(mut blocks, machine.MBlock(kind: machine.Fail(inst: k), ops: take ops))
+        list.push(mut ops, machine.Jump(to: fail_target(bl, ir.fail_of(b, b.insts[k]))))
+        list.push(mut blocks, machine.MBlock(kind: machine.Fail(inst: k), ops: take ops))
     }
     for k in 0u64 .. list.len(b.insts) {
         if bl.ovf_mb[k] == 0 {
@@ -2525,17 +2575,17 @@ fn plan_noted(
         if k < list.len(b.origins) && b.origins[k].site != 0 {
             ir.push(mut ops, failure_site(b, b.origins[k].site))
         }
-        ir.push(mut ops, machine.Jump(to: fail_target(bl, ir.fail_of(b, b.insts[k]))))
-        ir.push(mut blocks, machine.MBlock(kind: machine.Fail(inst: k), ops: take ops))
+        list.push(mut ops, machine.Jump(to: fail_target(bl, ir.fail_of(b, b.insts[k]))))
+        list.push(mut blocks, machine.MBlock(kind: machine.Fail(inst: k), ops: take ops))
     }
     search_blocks(b, bl, mut blocks)
     if exits {
         let mut ops: List[machine.Op] = ir.empty_list()
-        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(h.status)))
+        list.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(h.status)))
         ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
         saved_moves(mut ops, saved, h.frame - import_out(b), false)
         ir.push(mut ops, machine.Ret)
-        ir.push(mut blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
+        list.push(mut blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
     }
     Ok(machine.Plan(
         sites: ir.dup(b.sites),

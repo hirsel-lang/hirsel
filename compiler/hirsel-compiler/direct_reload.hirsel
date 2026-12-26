@@ -38,7 +38,7 @@ type Takers {
     lost: List[u64]
 }
 
-fn takers(b: ir.Body, names: u64, saves: List[Save]) -> Takers {
+fn takers(b: ir.Body, names: u64, saves: List[Save], operands: Operands) -> Takers {
     let n = list.len(b.insts)
     let mut out = Takers(
         ids: ir.empty_list(),
@@ -57,16 +57,12 @@ fn takers(b: ir.Body, names: u64, saves: List[Save]) -> Takers {
             ir.push(mut out.slots, s.slot)
         }
     }
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
     let mut i = 0u64
     for k in 0u64 .. n {
         ir.push(mut out.read, list.len(out.reads))
         ir.push(mut out.lose, list.len(out.lost))
-        ir.clear(mut uses)
-        ir.clear(mut defs)
-        ir.operands(b, b.insts[k], mut uses, mut defs)
-        for x in uses {
+        for j in operands.start[k].0 .. operands.start[k + 1].0 {
+            let x = operands.uses[j]
             if out.ids[x] != UNSEEN {
                 ir.push(mut out.reads, out.ids[x])
             }
@@ -88,6 +84,7 @@ type Stale {
     needs: List[u64],
     ins: List[u64],
     now: List[u64],
+    dirty: List[bool],
     changed: bool,
     uses: List[u64],
     edges: List[u64]
@@ -104,7 +101,10 @@ fn arrive(mut st: Stale, s: u64) {
         let left = st.ins[at] & st.now[w]
         if left != st.ins[at] {
             st.ins[at] = left
-            st.changed = true
+            if !st.dirty[s] {
+                st.dirty[s] = true
+                st.changed = true
+            }
         }
     }
 }
@@ -134,7 +134,7 @@ fn put_back(mut st: Stale, i: u64) {
 
 // The names block `t`'s terminator reads itself, rather than passing on an edge.
 fn terminator_reads(b: ir.Body, t: u64, mut uses: List[u64]) {
-    match b.blocks[t].term {
+    match view b.blocks[t].term {
         ir.Branch(condition: x, ..) => ir.push(mut uses, ir.value_name(x)),
         ir.Switch(value: x, ..) => ir.push(mut uses, ir.value_name(x)),
         ir.Return(..) | ir.Raise(..) => ir.terminator_uses(b, t, mut uses),
@@ -143,7 +143,7 @@ fn terminator_reads(b: ir.Body, t: u64, mut uses: List[u64]) {
 }
 
 pkg fn terminator_edges(b: ir.Body, t: u64, mut out: List[u64]) {
-    match b.blocks[t].term {
+    match view b.blocks[t].term {
         ir.Jump(e) => ir.push(mut out, int.widen(e.id)),
         ir.Branch(yes: y, no: n, ..) => {
             ir.push(mut out, int.widen(y.id))
@@ -162,7 +162,7 @@ pkg fn terminator_edges(b: ir.Body, t: u64, mut out: List[u64]) {
 // Narrow what is out of its register on entry to the blocks after `t`.
 fn pass_on(b: ir.Body, k: Takers, mut st: Stale, t: u64) {
     enter_block(mut st, t)
-    let blk = b.blocks[t]
+    let blk = view b.blocks[t]
     for j in int.widen(blk.insts.start) .. ir.end(blk.insts) {
         run(k, mut st, j)
         if let Some(f) = ir.fail_of(b, b.insts[j]) {
@@ -188,6 +188,10 @@ fn run(k: Takers, mut st: Stale, j: u64) {
     for i in k.read[j] .. k.read[j + 1] {
         put_back(mut st, k.reads[i])
     }
+    lose_registers(k, mut st, j)
+}
+
+fn lose_registers(k: Takers, mut st: Stale, j: u64) {
     for i in k.lose[j] .. k.lose[j + 1] {
         let x = k.lost[i]
         st.now[x / 64] = st.now[x / 64] | bit(x)
@@ -226,7 +230,7 @@ fn read_block(
 ) {
     enter_block(mut st, t)
     let mut put = next
-    let blk = b.blocks[t]
+    let blk = view b.blocks[t]
     let start: u64 = int.widen(blk.insts.start)
     for j in start .. ir.end(blk.insts) + 1 {
         while put < list.len(puts) && puts[put].block == t && puts[put].at == j - start {
@@ -242,7 +246,7 @@ fn read_block(
                 read_back(k, k.reads[i], j, mut out.insts)
             }
         }
-        run(k, mut st, j)
+        lose_registers(k, mut st, j)
         if let Some(f) = ir.fail_of(b, b.insts[j]) {
             read_on_the_way(k, st, int.widen(f.id), j, mut out.stubs)
         }
@@ -308,13 +312,14 @@ fn register_loads(
     live: liveness.Live,
     f: Flow,
     saves: List[Save],
+    operands: Operands,
     mut puts: List[Put],
 ) -> Loads {
     let mut out = no_loads()
     if list.is_empty(saves) {
         return take out
     }
-    let k = takers(b, live.names, saves)
+    let k = takers(b, live.names, saves, operands)
     let n = list.len(b.blocks)
     let words = (list.len(k.names) + 63) / 64
     let mut st = Stale(
@@ -322,16 +327,27 @@ fn register_loads(
         needs: ir.empty_list(),
         ins: ir.empty_list(),
         now: ir.empty_list(),
+        dirty: [],
         changed: true,
         uses: ir.empty_list(),
         edges: ir.empty_list(),
     )
     ir.fill(mut st.needs, n * words, 0)
     ir.fill(mut st.now, words, 0)
+    let mut saved: List[u64] = []
+    list.fill(mut saved, live.words, 0)
+    for x in k.names {
+        add_name(mut saved, x)
+    }
     for t in 0u64 .. n {
-        for i in 0u64 .. list.len(k.names) {
-            if liveness.has(live.entry, t * live.words, k.names[i]) {
-                st.needs[t * words + i / 64] = st.needs[t * words + i / 64] | bit(i)
+        for w in 0u64 .. live.words {
+            let mut bits = live.entry[t * live.words + w] & saved[w]
+            while bits != 0 {
+                let x = w * 64 + int.widen::[u32, u64](int.trailing_zeros(bits))
+                let i = k.ids[x]
+                let at = t * words + i / 64
+                st.needs[at] = st.needs[at] | bit(i)
+                bits = bits & (bits - 1)
             }
         }
     }
@@ -339,10 +355,14 @@ fn register_loads(
     for w in 0u64 .. words {
         st.ins[w] = 0
     }
+    list.fill(mut st.dirty, n, true)
     while st.changed {
         st.changed = false
         for t in f.order {
-            pass_on(b, k, mut st, t)
+            if st.dirty[t] {
+                st.dirty[t] = false
+                pass_on(b, k, mut st, t)
+            }
         }
     }
     let mut first: List[u64] = ir.empty_list()
@@ -396,9 +416,17 @@ fn get_words(h: Homes, loads: List[Load], at: u64, mut ops: List[machine.Op]) {
     if list.is_empty(loads) {
         return
     }
-    let mut i = first_load(loads, at)
+    let _ = load_words(h, loads, at, first_load(loads, at), mut ops)
+}
+
+fn load_words(h: Homes, loads: List[Load], at: u64, from: u64, mut ops: List[machine.Op]) -> u64 {
+    let mut i = from
     while i < list.len(loads) && loads[i].at == at {
-        ir.push(mut ops, machine.Move(dst: h.locs[loads[i].name], src: machine.Slot(loads[i].slot)))
+        list.push(
+            mut ops,
+            machine.Move(dst: h.locs[loads[i].name], src: machine.Slot(loads[i].slot)),
+        )
         i += 1
     }
+    i
 }

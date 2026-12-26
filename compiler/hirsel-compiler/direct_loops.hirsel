@@ -130,7 +130,7 @@ pkg fn dominators(f: Flow) -> List[u64] {
             }
             if best != up[i] {
                 up[i] = best
-                changed = true
+                changed = f.loops
             }
         }
     }
@@ -210,7 +210,7 @@ pkg fn loop_depths_from(b: ir.Body, f: Flow, up: List[u64]) -> List[u64] {
 
 // How many loops each block is in, the first block of the innermost, and for the first block of
 // a loop that of the next loop around it.
-fn nested(b: ir.Body, f: Flow) -> (List[u64], List[u64], List[u64]) {
+fn nested(b: ir.Body, f: Flow, up: List[u64]) -> (List[u64], List[u64], List[u64]) {
     let n = list.len(b.blocks)
     let mut depth: List[u64] = ir.empty_list()
     ir.fill(mut depth, n, 0)
@@ -218,7 +218,7 @@ fn nested(b: ir.Body, f: Flow) -> (List[u64], List[u64], List[u64]) {
     ir.fill(mut inner, n, UNSEEN)
     let mut around: List[u64] = ir.empty_list()
     ir.fill(mut around, n, UNSEEN)
-    for (head, t) in loop_members(f, n, loop_dominators(f)) {
+    for (head, t) in loop_members(f, n, up) {
         if t == head && inner[t] != head {
             around[head] = inner[t]
         }
@@ -273,7 +273,7 @@ fn likelihood(b: ir.Body, f: Flow) -> List[u8] {
     while i != 0 {
         i -= 1
         let t = f.order[i]
-        let mut path = match b.blocks[t].term {
+        let mut path = match view b.blocks[t].term {
             ir.Unreachable | ir.Propagate | ir.Raise(..) => FAIL_PATH,
             ir.Return(..) => RETURN_PATH,
             _ => {
@@ -361,26 +361,41 @@ fn equality(b: ir.Body, consts: List[Option[u64]], t: u64) -> Option[Equality] {
 // block are alike.
 pkg fn block_weights(b: ir.Body) -> List[u64] {
     let f = flow(b)
-    let (take depth, take inner, take around) = nested(b, f)
-    let mut kept: List[u64] = ir.empty_list()
-    ir.fill(mut kept, list.len(b.blocks), WHOLE)
-    let (take weight, _) = weigh(b, f, depth, inner, around, likelihood(b, f), kept)
-    take weight
+    weights_in(b, f, loop_dominators(f), body_consts(b), false)
 }
 
 // As `block_weights`, but no more leaves a loop than enters it: the ways out share that by how
 // often control comes to each.
 pkg fn use_weights(b: ir.Body) -> List[u64] {
-    weights_in(b, flow(b))
+    let f = flow(b)
+    weights_in(b, f, loop_dominators(f), body_consts(b), true)
 }
 
-fn weights_in(b: ir.Body, f: Flow) -> List[u64] {
+fn weights_in(
+    b: ir.Body,
+    f: Flow,
+    up: List[u64],
+    consts: List[Option[u64]],
+    balance: bool,
+) -> List[u64] {
     let n = list.len(b.blocks)
-    let (take depth, take inner, take around) = nested(b, f)
+    let (take depth, take inner, take around) = nested(b, f, up)
     let cold = likelihood(b, f)
+    let mut tests: List[Option[Equality]] = list.with_capacity(n)
+    let mut growth: List[bool] = list.with_capacity(n)
+    for t in 0u64 .. n {
+        list.push(mut tests, equality(b, consts, t))
+        list.push(mut growth, grows(b, t))
+    }
     let mut kept: List[u64] = ir.empty_list()
     ir.fill(mut kept, n, WHOLE)
-    let (take first, take gone) = weigh(b, f, depth, inner, around, cold, kept)
+    let (
+        take first,
+        take gone,
+    ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, growth)
+    if !balance || !f.loops {
+        return take first
+    }
     let mut weight = take first
     let mut left = take gone
     let mut deep = 0u64
@@ -400,7 +415,10 @@ fn weights_in(b: ir.Body, f: Flow) -> List[u64] {
             }
         }
         if again {
-            let (take w, take l) = weigh(b, f, depth, inner, around, cold, kept)
+            let (
+                take w,
+                take l,
+            ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, growth)
             weight = take w
             left = take l
         }
@@ -419,6 +437,9 @@ fn weigh(
     around: List[u64],
     cold: List[u8],
     kept: List[u64],
+    consts: List[Option[u64]],
+    tests: List[Option[Equality]],
+    growth: List[bool],
 ) -> (List[u64], List[u64]) {
     let n = list.len(b.blocks)
     let mut left: List[u64] = ir.empty_list()
@@ -426,11 +447,6 @@ fn weigh(
     let mut weight: List[u64] = ir.empty_list()
     ir.fill(mut weight, n, 0)
     weight[0] = ONCE
-    let consts = body_consts(b)
-    let mut tests: List[Option[Equality]] = list.with_capacity(n)
-    for t in 0u64 .. n {
-        ir.push(mut tests, equality(b, consts, t))
-    }
     // How often control comes to each block's test with it decided.
     let mut alike: List[u64] = ir.empty_list()
     ir.fill(mut alike, n, 0)
@@ -452,7 +468,7 @@ fn weigh(
         ir.successors(b, t, mut out)
         let mut ways = 0u64
         for s in out {
-            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !grows(b, s) {
+            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !growth[s] {
                 ways += 1
             }
         }
@@ -462,15 +478,14 @@ fn weigh(
         } else {
             None
         }
-        ir.clear(mut edges)
-        terminator_edges(b, t, mut edges)
+        let mut read_edges = false
         for x in 0u64 .. list.len(out) {
             let s = out[x]
             if cold[s] == FAIL_PATH || f.at[s] <= i {
                 continue
             }
             let mut share = weight[t]
-            if ways > 0 && grows(b, s) {
+            if ways > 0 && growth[s] {
                 share = share / RARE
             } else if depth[s] >= depth[t] {
                 if let Some(e) = equal {
@@ -506,6 +521,11 @@ fn weigh(
                 }
                 let Some((j, bits)) = q.param else {
                     continue
+                }
+                if !read_edges {
+                    list.clear(mut edges)
+                    terminator_edges(b, t, mut edges)
+                    read_edges = true
                 }
                 if x < list.len(edges) {
                     let arg = b.pool[int.widen(b.edges[edges[x]].args.start) + j]
@@ -667,7 +687,7 @@ fn nonzero_bit_counts(b: ir.Body, consts: List[Option[u64]]) -> List[bool] {
     ir.fill(mut def_inst, ir.names(b), UNSEEN)
     let mut any = false
     for k in 0u64 .. list.len(b.insts) {
-        match b.insts[k] {
+        match view b.insts[k] {
             ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => {
                 def_inst[ir.value_name(r)] = k
             }

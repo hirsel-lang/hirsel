@@ -19,29 +19,14 @@ pub type Unhoused: key = Crowded | CrowdedAcrossCall | Cleared | CostlySave
 
 const RANKS: u64 = 1u64 << 43
 
-// What keeping each name of `saves` in its frame word across those calls costs.
-fn word_costs(b: ir.Body, live: liveness.Live, w: Ways, saves: List[Save]) -> List[u64] {
-    let mut out: List[u64] = ir.empty_list()
-    ir.fill(mut out, live.names, 0)
-    let mut puts = register_puts(b, w, saves)
-    let loads = register_loads(b, live, w.flow, saves, mut puts)
-    for p in puts {
-        out[p.name] += w.weight[p.block]
-    }
-    let blocks = inst_blocks(b)
-    for l in loads.insts {
-        out[l.name] += w.weight[blocks[l.at]]
-    }
-    for l in loads.terms {
-        out[l.name] += w.weight[l.at]
-    }
-    for l in loads.edges {
-        out[l.name] += w.weight[int.widen(b.edges[l.at].target.id)]
-    }
-    for l in loads.stubs {
-        out[l.name] += 1
-    }
-    out
+type SpillPlan {
+    saves: List[Save],
+    puts: List[Put],
+    loads: Loads
+}
+
+fn no_spills() -> SpillPlan {
+    SpillPlan(saves: [], puts: [], loads: no_loads())
 }
 
 // What a register that calls destroy saves each name live across one: a frame access at each
@@ -52,11 +37,9 @@ fn register_worth(
     f: frame.Frame,
     w: Ways,
     value: List[u64],
+    operands: Operands,
+    mut plan: SpillPlan,
 ) -> List[u64] {
-    if b.task_base != 0 || list.is_empty(f.saved) || list.len(f.homes) > COLOR_LIMIT {
-        return ir.empty_list()
-    }
-    let mut calls: List[Save] = ir.empty_list()
     for i in 0u64 .. list.len(f.sites) {
         let ir.Call(..) = b.insts[f.sites[i]] else {
             continue
@@ -64,11 +47,34 @@ fn register_worth(
         for j in int.widen(f.at[i].start) .. ir.end(f.at[i]) {
             let x = f.saved[j]
             if f.homes[x] != frame.NO_HOME {
-                ir.push(mut calls, Save(inst: f.sites[i], name: x, slot: f.homes[x]))
+                list.push(mut plan.saves, Save(inst: f.sites[i], name: x, slot: f.homes[x]))
             }
         }
     }
-    let mut worth = word_costs(b, live, w, calls)
+    let mut worth: List[u64] = []
+    list.fill(mut worth, live.names, 0)
+    if !list.is_empty(plan.saves) {
+        let blocks = inst_blocks(b)
+        let mut puts = register_puts(b, w, plan.saves, blocks)
+        let loads = register_loads(b, live, w.flow, plan.saves, operands, mut puts)
+        for p in puts {
+            worth[p.name] += w.weight[p.block]
+        }
+        for l in loads.insts {
+            worth[l.name] += w.weight[blocks[l.at]]
+        }
+        for l in loads.terms {
+            worth[l.name] += w.weight[l.at]
+        }
+        for l in loads.edges {
+            worth[l.name] += w.weight[int.widen(b.edges[l.at].target.id)]
+        }
+        for l in loads.stubs {
+            worth[l.name] += 1
+        }
+        plan.puts = take puts
+        plan.loads = take loads
+    }
     for x in 0u64 .. list.len(f.homes) {
         worth[x] = if f.homes[x] == frame.NO_HOME {
             0
@@ -94,30 +100,54 @@ fn unhoused_by(f: frame.Frame, m: Limits, cleared: bool, x: u64) -> Unhoused {
     }
 }
 
-// The names each call must keep in the frame, given where they live.
-fn register_saves(
-    b: ir.Body,
-    f: frame.Frame,
-    locs: List[machine.Loc],
-    convention: Convention,
-) -> List[Save] {
-    let mut out: List[Save] = ir.empty_list()
-    for i in 0u64 .. list.len(f.sites) {
-        let k = f.sites[i]
-        let ir.Call(..) = b.insts[k] else {
-            continue
-        }
-        for j in int.widen(f.at[i].start) .. ir.end(f.at[i]) {
-            let x = f.saved[j]
-            if f.homes[x] == frame.NO_HOME {
-                continue
-            }
-            if let machine.Reg(r) = locs[x] && !keeps(convention, r) {
-                ir.push(mut out, Save(inst: k, name: x, slot: f.homes[x]))
-            }
+// Spill placement and reload dataflow are independent per name. Coloring
+// retains all or none of a name's calls. Rebind the retained rows to the
+// final frame offsets without changing their order.
+fn placed_spills(take plan: SpillPlan, f: frame.Frame, convention: Convention, mut h: Homes) {
+    let SpillPlan(saves: take mut saves, puts: take mut puts, loads: take mut loads) = take plan
+    let mut slots: List[u64] = []
+    list.fill(mut slots, list.len(f.homes), frame.NO_HOME)
+    let mut n = 0u64
+    for i in 0u64 .. list.len(saves) {
+        let x = saves[i].name
+        if let machine.Reg(r) = h.locs[x] && f.homes[x] != frame.NO_HOME && !keeps(convention, r) {
+            slots[x] = f.homes[x]
+            saves[n] = Save(inst: saves[i].inst, name: x, slot: slots[x])
+            n += 1
         }
     }
-    out
+    if n == 0 {
+        return
+    }
+    list.truncate(mut saves, n)
+    n = 0
+    for i in 0u64 .. list.len(puts) {
+        let p = puts[i]
+        if slots[p.name] != frame.NO_HOME {
+            puts[n] = Put(block: p.block, at: p.at, name: p.name, slot: slots[p.name])
+            n += 1
+        }
+    }
+    list.truncate(mut puts, n)
+    placed_loads(mut loads.insts, slots)
+    placed_loads(mut loads.terms, slots)
+    placed_loads(mut loads.edges, slots)
+    placed_loads(mut loads.stubs, slots)
+    h.saves = take saves
+    h.puts = take puts
+    h.loads = take loads
+}
+
+fn placed_loads(mut rows: List[Load], slots: List[u64]) {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let l = rows[i]
+        if slots[l.name] != frame.NO_HOME {
+            rows[n] = Load(at: l.at, name: l.name, slot: slots[l.name])
+            n += 1
+        }
+    }
+    list.truncate(mut rows, n)
 }
 
 // The order names choose registers in, smallest first: by what a register saves them, or
