@@ -1,36 +1,128 @@
-struct Graph { endpoints: u64, started: u64, stages: u64, failure: u64, key: u64, halt: u64, steps: u64 }
-struct Endpoint { link: u64, id: u64, sink: u64, ordinal: u64, cap: u64, width: u64, front: u64, back: u64, count: u64, bound: u64, ended: u64, span: u64, payer: u64, charge: u64, stage: u64, internal: u64, closed: u64 }
+type Graph {
+    endpoints: u64,
+    started: u64,
+    stages: u64,
+    failure: u64,
+    key: u64,
+    halt: u64,
+    steps: u64,
+    first_id: u64,
+    slots: Inline[u64, 256],
+    roots: Inline[u64, 8],
+    pages: u64
+}
+
+type EndpointPage {
+    link: u64,
+    slots: Inline[u64, 256]
+}
+
+type Endpoint {
+    link: u64,
+    inputs_head: u64,
+    sink_ptr: u64,
+    ordinal: u64,
+    cap: u64,
+    width: u64,
+    front: u64,
+    back: u64,
+    count: u64,
+    bound: u64,
+    ended: u64,
+    span: u64,
+    payer: u64,
+    charge: u64,
+    stage: u64,
+    internal: u64,
+    closed: u64,
+    next_for_sink: u64
+}
 
 @private_kernel
 fn port_charge(size: u64, cap: u64) -> u64 noalloc {
-    if size > 0xffffffef { 0xffffffffffffffff } else { 64 + (size + 16) * cap }
+    if size > 0xffffffef {
+        0xffffffffffffffff
+    } else {
+        64 + (size + 16) * cap
+    }
+}
+
+@private_kernel
+fn endpoint_slot(g: u64, id: u64, create: bool) -> u64 noalloc {
+    let graph = rt.borrow_mut(Graph, g)
+    if create && graph.first_id == 0 {
+        graph.first_id = id
+    }
+    let index = id - graph.first_id
+    if index < 256 {
+        g + rt.offset_of(Graph, slots) + index * 8
+    } else {
+        let mut shift = 0
+        while (index >> shift) >= 256 {
+            shift = shift + 8
+        }
+        let mut slot = g + rt.offset_of(Graph, roots) + shift
+        shift = shift + 8
+        while slot != 0 && shift != 0 {
+            shift = shift - 8
+            let mut page = rt.load64(slot)
+            if page == 0 && create {
+                page = core_pages(bytes[EndpointPage])
+                if page != 0 {
+                    rt.store64(page, graph.pages)
+                    graph.pages = page
+                    rt.store64(slot, page)
+                }
+            }
+            if page == 0 {
+                slot = 0
+            } else {
+                slot = page + rt.offset_of(EndpointPage, slots) + ((index >> shift) & 255) * 8
+            }
+        }
+        slot
+    }
 }
 
 @private_kernel
 fn endpoint(g: u64, id: u64) -> u64 noalloc {
-    let mut p = rt.load64(g)
-    while p != 0 && rt.load64(p + 8) != id { p = rt.load64(p) }
-    p
+    let slot = endpoint_slot(g, id, false)
+    if slot == 0 {
+        0
+    } else {
+        rt.load64(slot)
+    }
 }
 
 @private_kernel
 fn wire(ctx: u64, g: u64, sink: u64, cap: u64, charge: u64, width: u64, out: u64) noalloc {
     let payer = rt.load64(ctx)
     let room = rt.load64(payer)
-    let target = if sink == 0 { 0 } else { endpoint(g, sink) }
+    let target = if sink == 0 {
+        0
+    } else {
+        endpoint(g, sink)
+    }
     let stride = width + 8
-    if rt.load64(g + 8) != 0 { rt.store64(out, 2) }
-    else if sink != 0 && cap == 0 { rt.store64(out, 3) }
-    else if sink != 0 && (target == 0 || rt.load64(target + 16) != 0) { rt.store64(out, 1) }
-    else if width > 0x7ffffff0 || (sink != 0 && charge > room) {
+    if rt.load64(g + 8) != 0 {
+        rt.store64(out, 2)
+    } else if sink != 0 && cap == 0 {
+        rt.store64(out, 3)
+    } else if sink != 0 && (target == 0 || rt.borrow(Endpoint, target).sink_ptr != 0) {
+        rt.store64(out, 1)
+    } else if width > 0x7ffffff0 || (sink != 0 && charge > room) {
         rt.store64(out, 4)
         rt.store64(out + 8, charge)
         rt.store64(out + 16, room)
     } else {
         let span = bytes[Endpoint] + stride * cap
         let p = core_pages(span)
-        if p == 0 { rt.store64(out, 4) }
-        else if sink != 0 && !charge_flow(ctx, payer, charge) {
+        let id = flow_id()
+        let slot = endpoint_slot(g, id, true)
+        if p == 0 || slot == 0 {
+            release(p, span)
+            rt.store64(out, 4)
+        } else if sink != 0 && !charge_flow(ctx, payer, charge) {
             release(p, span)
             rt.store64(out, 4)
             rt.store64(out + 8, charge)
@@ -38,8 +130,7 @@ fn wire(ctx: u64, g: u64, sink: u64, cap: u64, charge: u64, width: u64, out: u64
         } else {
             let item = rt.borrow_mut(Endpoint, p)
             item.link = rt.load64(g)
-            item.id = flow_id()
-            item.sink = sink
+            item.sink_ptr = target
             item.cap = cap
             item.width = width
             item.span = span
@@ -47,11 +138,14 @@ fn wire(ctx: u64, g: u64, sink: u64, cap: u64, charge: u64, width: u64, out: u64
                 let reader = rt.borrow_mut(Endpoint, target)
                 item.ordinal = reader.ordinal
                 reader.ordinal = reader.ordinal + 1
+                item.next_for_sink = reader.inputs_head
+                reader.inputs_head = p
                 item.payer = payer
                 item.charge = charge
             }
             rt.store64(g, p)
-            rt.store64(out + 8, item.id)
+            rt.store64(slot, p)
+            rt.store64(out + 8, id)
         }
     }
 }
@@ -60,63 +154,97 @@ fn wire(ctx: u64, g: u64, sink: u64, cap: u64, charge: u64, width: u64, out: u64
 fn flow_write(p: u64, cmd: u8, args: u64, out: u64) -> u8 noalloc {
     let port = rt.borrow_mut(Endpoint, p)
     let mut status = 0u8
-    if cmd == 6u8 { port.ended = 1 } else {
+    if cmd == 6u8 {
+        port.ended = 1
+    } else {
         let key = rt.load64(args + 8)
         if cmd == 5u8 {
-            if port.ended == 0 && key > port.bound { port.bound = key }
-        } else if port.ended != 0 { rt.store64(out, 1) }
-        else if key < port.bound { rt.store64(out, 2) }
-        // A gone reader took none of the buffered items, so a full port closes there.
-        else if port.count == port.cap { rt.store64(out, if port.closed != 0 { 3 } else { 4 }) }
-        else if rt.load64(args + 24) != port.width { status = 1u8 }
-        else {
+            if port.ended == 0 && key > port.bound {
+                port.bound = key
+            }
+        } else if port.ended != 0 {
+            rt.store64(out, 1)
+        } else if key < port.bound {
+            rt.store64(out, 2)
+        } else if port.count == port.cap {
+            rt.store64(
+                out,
+                if port.closed != 0 {
+                    3
+                } else {
+                    4
+                },
+            )
+        } else if rt.load64(args + 24) != port.width {
+            status = 1u8
+        } else {
             let dst = p + bytes[Endpoint] + port.back * (8 + port.width)
             rt.store64(dst, key)
             rt.copy(dst + 8, rt.load64(args + 16), port.width)
             port.bound = key
             port.count = port.count + 1
-            port.back = if port.back + 1 == port.cap { 0 } else { port.back + 1 }
+            port.back = if port.back + 1 == port.cap {
+                0
+            } else {
+                port.back + 1
+            }
         }
     }
     status
 }
 
 @private_kernel
-fn flow_best(g: u64, sink: u64) -> u64 noalloc {
-    let mut p = rt.load64(g)
+fn flow_best(sink: u64) -> u64 noalloc {
+    let mut p = rt.borrow(Endpoint, sink).inputs_head
     let mut best = 0
     let mut key = 0
     while p != 0 {
         let row = rt.borrow(Endpoint, p)
-        if row.sink == sink && (row.count > 0 || row.ended != 1) {
-            let k = if row.count == 0 { row.bound } else { rt.load64(p + bytes[Endpoint] + row.front * (row.width + 8)) }
+        if row.count > 0 || row.ended != 1 {
+            let k = if row.count == 0 {
+                row.bound
+            } else {
+                rt.load64(p + bytes[Endpoint] + row.front * (row.width + 8))
+            }
             if best == 0 || k <= key {
                 key = k
                 best = p
             }
         }
-        p = row.link
+        p = row.next_for_sink
     }
     best
 }
 
 @private_kernel
-fn flow_next(g: u64, sink: u64, dst: u64, out: u64) noalloc {
-    let best = flow_best(g, sink)
-    if best == 0 { rt.store64(out, 2) } else {
+fn flow_next(sink: u64, dst: u64, out: u64) noalloc {
+    let best = flow_best(sink)
+    if best == 0 {
+        rt.store64(out, 2)
+    } else {
         let chosen = rt.borrow_mut(Endpoint, best)
         if chosen.count == 0 && chosen.ended == 2 {
             rt.store64(out, 1)
             rt.store64(out + 8, chosen.bound)
             rt.store64(out + 16, chosen.ordinal)
             chosen.ended = 1
-        } else if chosen.count == 0 { rt.store64(out, 3) } else {
+        } else if chosen.count == 0 {
+            rt.store64(out, 3)
+        } else {
             let key = rt.load64(best + bytes[Endpoint] + chosen.front * (chosen.width + 8))
-            rt.copy(dst, best + bytes[Endpoint] + chosen.front * (chosen.width + 8) + 8, chosen.width)
+            rt.copy(
+                dst,
+                best + bytes[Endpoint] + chosen.front * (chosen.width + 8) + 8,
+                chosen.width,
+            )
             rt.store64(out + 8, key)
             rt.store64(out + 16, chosen.ordinal)
             chosen.count = chosen.count - 1
-            chosen.front = if chosen.front + 1 == chosen.cap { 0 } else { chosen.front + 1 }
+            chosen.front = if chosen.front + 1 == chosen.cap {
+                0
+            } else {
+                chosen.front + 1
+            }
         }
     }
 }
@@ -137,6 +265,12 @@ pub fn hirsel_core_flow_drop(g: u64) noalloc {
             release(p, row.span)
             p = next
         }
+        p = rt.borrow(Graph, g).pages
+        while p != 0 {
+            let next = rt.load64(p)
+            release(p, bytes[EndpointPage])
+            p = next
+        }
         release(g, bytes[Graph])
     }
 }
@@ -147,26 +281,52 @@ pub fn hirsel_core_flow(ctx: u64, g: u64, cmd: u8, args: u64, out: u64, site: u6
     rt.zero(out, 32)
     if cmd == 0u8 {
         let graph = core_pages(bytes[Graph])
-        if graph == 0 { status = 1u8 } else { rt.store64(out + 8, graph) }
-    } else if g == 0 { status = 1u8 }
-    else if cmd == 8u8 {
+        if graph == 0 {
+            status = 1u8
+        } else {
+            rt.store64(out + 8, graph)
+        }
+    } else if g == 0 {
+        status = 1u8
+    } else if cmd == 8u8 {
         finish_flow(ctx, g, out)
         let steps = rt.load64(g + rt.offset_of(Graph, steps))
         hirsel_core_flow_drop(g)
         take_turns(ctx, steps)
-    }
-    else if cmd == 1u8 { wire(ctx, g, 0, 0, 0, 0, out) }
-    else if args == 0 || rt.load64(args) == 0 { status = 1u8 }
-    else if cmd == 2u8 { flow_stage(ctx, g, args, out, site) }
-    else if cmd == 3u8 { wire(ctx, g, rt.load64(args), rt.load32(args + 8), port_charge(rt.load64(args + 16), rt.load32(args + 8)), rt.load64(args + 24), out) }
-    else {
+    } else if cmd == 1u8 {
+        wire(ctx, g, 0, 0, 0, 0, out)
+    } else if args == 0 || rt.load64(args) == 0 {
+        status = 1u8
+    } else if cmd == 2u8 {
+        flow_stage(ctx, g, args, out, site)
+    } else if cmd == 3u8 {
+        wire(
+            ctx,
+            g,
+            rt.load64(args),
+            rt.load32(args + 8),
+            port_charge(rt.load64(args + 16), rt.load32(args + 8)),
+            rt.load64(args + 24),
+            out,
+        )
+    } else {
         let p = endpoint(g, rt.load64(args))
-        if p == 0 || rt.load64(p + rt.offset_of(Endpoint, internal)) != 0 || cmd < 4u8 || cmd > 7u8 || (cmd == 7u8) != (rt.load64(p + 16) == 0) { status = 1u8 }
-        else {
+        if p == 0
+            || rt.load64(p + rt.offset_of(Endpoint, internal)) != 0
+            || cmd < 4u8
+            || cmd > 7u8
+            || (cmd == 7u8) != (rt.borrow(Endpoint, p).sink_ptr == 0) {
+            status = 1u8
+        } else {
             rt.store64(g + 8, 1)
-            pump_flow(ctx, g, false)
-            if cmd == 7u8 { flow_next(g, rt.load64(args), rt.load64(args + 8), out) }
-            else { status = flow_write(p, cmd, args, out) }
+            if rt.borrow(Graph, g).stages != 0 {
+                pump_flow(ctx, g, false)
+            }
+            if cmd == 7u8 {
+                flow_next(p, rt.load64(args + 8), out)
+            } else {
+                status = flow_write(p, cmd, args, out)
+            }
             let steps = rt.load64(g + rt.offset_of(Graph, steps))
             rt.store64(g + rt.offset_of(Graph, steps), 0)
             take_turns(ctx, steps)

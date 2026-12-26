@@ -106,6 +106,47 @@ static void flow(HirselCoreContext *ctx) {
     assert(!hirsel_core_flow(ctx, g, 8, NULL, &out, 1));
 }
 
+static void flow_merge_order(HirselCoreContext *ctx) {
+    enum { Sinks = 2, Inputs = 130 };
+    word out[4], readers[Sinks], writers[Inputs][Sinks];
+    assert(!hirsel_core_flow(ctx, NULL, 0, NULL, &out, 1));
+    void *g = (void *)out[1];
+    for (int j = 0; j < Sinks; j++) {
+        assert(!hirsel_core_flow(ctx, g, 1, NULL, &out, 1) && !out[0]);
+        readers[j] = out[1];
+    }
+    assert(!hirsel_core_flow(ctx, NULL, 0, NULL, &out, 1));
+    void *other = (void *)out[1];
+    assert(!hirsel_core_flow(ctx, other, 1, NULL, &out, 1) && !out[0]);
+    word foreign[] = {out[1], 1, 8, 8};
+    assert(!hirsel_core_flow(ctx, g, 3, foreign, &out, 1) && out[0] == 1);
+    hirsel_core_flow_drop(other);
+    for (int i = 0; i < Inputs; i++) {
+        for (int j = 0; j < Sinks; j++) {
+            word args[] = {readers[j], 1, 8, 8};
+            assert(!hirsel_core_flow(ctx, g, 3, args, &out, 1) && !out[0]);
+            writers[i][j] = out[1];
+        }
+    }
+    assert(hirsel_core_flow(ctx, g, 7, foreign, &out, 1) == 1);
+    for (int i = Inputs - 1; i >= 0; i--) {
+        for (int j = 0; j < Sinks; j++) {
+            word item = i * Sinks + j, push[] = {writers[i][j], 7, (word)&item, 8};
+            assert(!hirsel_core_flow(ctx, g, 4, push, &out, 1) && !out[0]);
+            assert(!hirsel_core_flow(ctx, g, 6, push, &out, 1) && !out[0]);
+        }
+    }
+    for (int j = 0; j < Sinks; j++) {
+        word item, pull[] = {readers[j], (word)&item};
+        for (word i = 0; i < Inputs; i++) {
+            assert(!hirsel_core_flow(ctx, g, 7, pull, &out, 1) && !out[0]);
+            assert(out[1] == 7 && out[2] == i && item == i * Sinks + j);
+        }
+        assert(!hirsel_core_flow(ctx, g, 7, pull, &out, 1) && out[0] == 2);
+    }
+    assert(!hirsel_core_flow(ctx, g, 8, NULL, &out, 1) && !out[0]);
+}
+
 static unsigned transformed;
 static byte transform(word *ctx, word *code, word *state, word key, word *in, word *out, byte *present, word site) {
     assert(ctx[2] == 50 && *code == 200 && site == 9);
@@ -138,6 +179,8 @@ static void stage(HirselCoreContext *ctx) {
     assert(!hirsel_core_flow(ctx,g,4,push,&out,1) && !out[0] && transformed == 3);
     assert(!hirsel_core_flow(ctx,g,7,pull,&out,1) && !out[0] && out[1] == 3 && result == 23);
     assert(!hirsel_core_flow(ctx,g,7,pull,&out,1) && out[0] == 1 && out[1] == 4);
+    assert(!hirsel_core_flow(ctx,g,4,push,&out,1) && !out[0]);
+    assert(!hirsel_core_flow(ctx,g,4,push,&out,1) && out[0] == 3);
     assert(!hirsel_core_flow(ctx,g,8,NULL,&out,1) && out[0] == 1 && out[1] == 0 && out[2] == 4 && out[3] == 1);
     assert(state == 10 && transformed == 4);
 }
@@ -228,6 +271,7 @@ static byte exercise(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg,
     hirsel_core_contain_leave(ctx,0x12);
     assert(!hirsel_core_flow(ctx,scoped,8,NULL,&nested,1) && nested[0] == 0);
     flow(ctx);
+    flow_merge_order(ctx);
     stage(ctx);
     repeated_stages(ctx);
     decode(ctx);
@@ -367,6 +411,54 @@ static void tape(const char *path) {
     assert(!unlink(path));
 }
 
+static byte read_tape_arg(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    const Buffer *arg = hirsel_core_args_get(ctx, 0, 0);
+    assert(cfg->grants_len == 1 && arg && arg->len);
+    out->kind = 2;
+    out->exit = arg->data[arg->len - 1];
+    return 0;
+}
+
+static void tape_checksum_boundaries(const char *path) {
+    const size_t totals[] = {
+        43, 47, 48, 63, 64, 65, 95, 96, 97, 127, 128, 129, 143, 144, 145, 159, 160, 161,
+        167, 169, 170, 172, 175, 176, 177, 191, 192, 193, 207, 208, 209, 223, 224, 225,
+        239, 240, 241, 1023, 1024, 1025, 2049
+    };
+    byte payload[2049], revision[32] = {7}, build[32] = {42};
+    for (size_t i = 0; i < sizeof payload; i++) payload[i] = 1 + i % 97;
+    View arg = {payload, 0};
+    HirselCoreEntryRequirement grant = {10, 0};
+    HirselCoreOsConfig os = {.root_limit=65536, .args=&arg, .args_len=1,
+                             .parameters=&grant, .parameters_len=1};
+    for (size_t i = 0; i < sizeof totals / sizeof *totals; i++) {
+        size_t frame = totals[i] - 36 - 3;
+        size_t field = frame - (frame <= 128 ? 1 : 2) - 1;
+        arg.len = field - (field <= 128 ? 1 : 2);
+        assert(!setenv("HIRSEL_RECORD", path, 1));
+        assert(hirsel_core_os_run_recording(&os, NULL, NULL, read_tape_arg, "args", revision, build)
+               == payload[arg.len - 1]);
+        if (totals[i] <= 240) {
+            byte block[240];
+            uint32_t first_size, size;
+            word recorded;
+            int fd = open(path, O_RDONLY);
+            assert(fd >= 0 && pread(fd, &first_size, 4, 16) == 4);
+            assert(pread(fd, block, 16, 23) == 16);
+            off_t offset = first_size + 28;
+            size_t body = totals[i] - 16;
+            assert(pread(fd, block + 16, body, offset) == (ssize_t)body);
+            memcpy(&size, block + 32, 4);
+            assert(size + 36 == totals[i]);
+            assert(pread(fd, &recorded, 8, offset + body) == 8 && !close(fd));
+            assert(recorded == hirsel_core_xxh3_short(block, totals[i]));
+        }
+        assert(!hirsel_core_os_replay(&os, NULL, NULL, read_tape_arg, path, 1, "args",
+                                      revision, build, NULL, NULL));
+        assert(!unlink(path));
+    }
+}
+
 static int secret_runs;
 static byte holds_secret(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     static const byte expected[32] = {
@@ -471,6 +563,7 @@ void core_checks(void) {
     embed_grants();
     puts("embed passed");
     tape("record.htb");
+    tape_checksum_boundaries("args.htb");
     puts("record and replay passed");
     secret_tape("secret.htb");
     puts("Secret recording refusal passed");
