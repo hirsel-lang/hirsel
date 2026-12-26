@@ -218,7 +218,11 @@ fn still_block(b: ir.Body, s: Sums, t: u64) -> bool {
 // Whether an instruction changes no memory, or only what its address names.
 fn still_inst(b: ir.Body, s: Sums, inst: ir.Inst) -> bool {
     match inst {
-        ir.Call(call: c) => s.quiet[int.widen(c.id)],
+        ir.Call(call: c) => if list.is_empty(s.quiet) {
+            quiet_call(b, b.calls[int.widen(c.id)])
+        } else {
+            s.quiet[int.widen(c.id)]
+        },
         ir.Drop(..) | ir.Tick(..) => false,
         ir.Store(address: a, ..) => option.is_some(held_at(b, s, a)),
         _ => true,
@@ -227,17 +231,23 @@ fn still_inst(b: ir.Body, s: Sums, inst: ir.Inst) -> bool {
 
 // Fills in the root and offset of every sum. The flow order reaches a definition first.
 fn follow_sums(b: ir.Body, f: PrFlow, mut s: Sums) {
+    follow_word_sums_into(b, f, mut s.root, mut s.offset)
+}
+
+fn follow_word_sums_into(b: ir.Body, f: PrFlow, mut roots: List[u64], mut offsets: List[u64]) {
     for t in f.order {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             match b.insts[i] {
                 ir.Const(result: r, bits: bits) => {
-                    s.root[ir.value_name(r)] = PR_NONE
-                    s.offset[ir.value_name(r)] = bits
+                    roots[ir.value_name(r)] = PR_NONE
+                    offsets[ir.value_name(r)] = bits
                 }
                 ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) => {
-                    if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
-                        s.root[ir.value_name(r)] = root
-                        s.offset[ir.value_name(r)] = offset
+                    if let Some(
+                        (root, offset),
+                    ) = sum_of(WordView(root: view roots, offset: view offsets), op, ty, l, x) {
+                        roots[ir.value_name(r)] = root
+                        offsets[ir.value_name(r)] = offset
                     }
                 }
                 _ => {}
@@ -335,7 +345,7 @@ fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> 
                 ir.Read(result: r, address: a) => if let Some(at) = held_at(b, s, a) {
                     let v = ir.value_name(r)
                     ir.push(mut out, at.root)
-                    if at.root < list.len(s.bare_handle) && s.bare_handle[at.root] && s.list[v] {
+                    if bare_handle(s, at.root) && s.list[v] {
                         ir.push(mut out, v)
                     }
                     hold_cache(mut cache, s, at, v)
@@ -565,22 +575,25 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !know_flow(b, mut known) {
         return None
     }
-    if !looping(known) {
-        return reuse_prepared(b, mut known, None, true)
-    }
     let mut plan = NoReads
-    let mut prepared: Option[Sums] = None
-    let mut cur = lift_loops(b, mut known, true, mut plan, mut prepared)
+    if !looping(known) {
+        return reuse_prepared(b, mut known, mut plan, true)
+    }
+    let mut retain = false
+    let mut cur = lift_loops(b, mut known, true, mut plan, mut retain)
     let reused = match view cur {
         Some(w) => reuse_words(w, mut known),
-        None => reuse_prepared(b, mut known, replace(mut prepared, None), true),
+        None => reuse_prepared(b, mut known, mut plan, true),
+    }
+    if let AnalyzedLoops(..) = view plan && !retain {
+        plan = NoReads
     }
     if reused != None {
         cur = take reused
         if let Some(w) = view cur {
             plan = NoReads
             let after = if looping(known) {
-                lift_loops(w, mut known, false, mut plan, mut prepared)
+                lift_loops(w, mut known, false, mut plan, mut retain)
             } else {
                 None
             }
@@ -785,7 +798,7 @@ fn lift_loops(
     mut known: Known,
     first: bool,
     mut plan: Retention,
-    mut prepared: Option[Sums],
+    mut retain: bool,
 ) -> Option[ir.Body] {
     if !single_words(b) {
         return None
@@ -800,7 +813,7 @@ fn lift_loops(
     let mut s = plain_sums(b)
     follow_sums(b, f, mut s)
     let reuse = first && option.is_none(view known.notes)
-    let mut retain = false
+    retain = false
     let led = lead_reads(b, f, s, loops, mut known.notes, mut retain)
     let guard = first && b.packed.len == 0 && b.task_base == 0
     if let Some(take w) = take led {
@@ -816,22 +829,20 @@ fn lift_loops(
             return hoist_loop_guards(take w, mut known, 3)
         }
     }
-    if retain {
-        if reuse {
-            prepared = Some(ir.dup(s))
-        }
+    if retain || reuse {
         plan = AnalyzedLoops(take s, take loops)
-    } else if reuse {
-        prepared = Some(take s)
     }
     None
 }
 
 fn given_roots(b: ir.Body, s: Sums, mut roots: List[u64]) {
+    let Some(info) = view s.aliases else {
+        return
+    }
     let params = b.blocks[0].params
     for i in int.widen(params.start) .. ir.end(params) {
         let v = ir.value_name(b.pool[i])
-        if s.given_ptr[v] {
+        if info.given_ptr[v] {
             list.push(mut roots, v)
         }
     }
@@ -1031,7 +1042,7 @@ fn lead_reads(
                             word.root = pr_resolve(to, at.root)
                         }
                         if !loop_still {
-                            let mut stays = own_word(s, at) && s.fixed_list[at.root]
+                            let mut stays = fixed_header(s, at)
                             if !stays && reserve_only {
                                 stays = !pauses || unshared(s, at)
                                 for x in reserved {
@@ -1067,9 +1078,7 @@ fn lead_reads(
                             word.value = value
                             ir.push(mut held, word)
                         }
-                        if at.root < list.len(s.bare_handle)
-                            && s.bare_handle[at.root]
-                            && s.list[at.value] {
+                        if bare_handle(s, at.root) && s.list[at.value] {
                             ir.push(mut known_roots, value)
                         }
                         to[at.value] = value
@@ -2028,15 +2037,9 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
     let Some(f) = view known.flow else {
         return None
     }
-    let mut s = bare_sums(b)
-    let mut analyzed = option.is_some(view notes)
-    if analyzed {
-        let mut none: Option[Asker] = None
-        analyze_words(b, mut s, mut none)
-    }
-    follow_sums(b, f, mut s)
+    let mut s = body_sums(follow_word_sums(b, f), call_memory(b))
     if let Some(mut n) = notes {
-        s.top = greatest_words(b, f, s)
+        prepare_split(b, f, mut s)
         let all = if b.packed.len != 0 {
             Some(PackedNumbersInBody)
         } else {
@@ -2093,18 +2096,17 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
             refuse_loop(b, s, q, TaskStepsNotCounted, mut notes)
             continue
         }
-        if !analyzed {
-            reset_sums(mut s)
-            analyze_words(b, mut s, mut notes)
-            follow_sums(b, f, mut s)
-            s.top = greatest_words(b, f, s)
-            analyzed = true
+        if option.is_none(view s.bounds) {
+            prepare_split(b, f, mut s)
+        }
+        let Some(bounds) = view s.bounds else {
+            continue
         }
         if option.is_none(view owned) {
             owned = Some(ir.dup(b))
         }
         if let Some(mut w) = owned {
-            let entry = split_loop(b, f, s, q, u, c, mut w, mut notes)
+            let entry = split_loop(b, f, s, bounds, q, u, c, mut w, mut notes)
             if entry != PR_NONE {
                 any = true
                 ir.push(mut starts, (q.head, entry))
@@ -2392,6 +2394,7 @@ fn split_loop(
     b: ir.Body,
     f: PrFlow,
     s: Sums,
+    bounds: SplitBounds,
     q: Turning,
     u: Turned,
     c: Counted,
@@ -2399,7 +2402,7 @@ fn split_loop(
     mut notes: Option[Asker],
 ) -> u64 {
     let from = body_sizes(w)
-    let entry = try_split(b, f, s, q, u, c, mut w, mut notes)
+    let entry = try_split(b, f, s, bounds, q, u, c, mut w, mut notes)
     if entry != PR_NONE {
         return entry
     }
@@ -2468,6 +2471,7 @@ fn try_split(
     b: ir.Body,
     f: PrFlow,
     s: Sums,
+    bounds: SplitBounds,
     q: Turning,
     u: Turned,
     c: Counted,
@@ -2530,7 +2534,7 @@ fn try_split(
             }
         }
     }
-    if let Some((stream, work)) = lane_work(b, s, q, u, c, g, walked, settled, t) {
+    if let Some((stream, work)) = lane_work(b, s, bounds, q, u, c, g, walked, settled, t) {
         test_due(b, s, u, c, mut g, mut w)
         vector_prefix(b, s, u, c, stream, work, mut g, mut w)
         if option.is_some(view notes) {
@@ -3298,15 +3302,26 @@ fn front_name(u: Turned, g: Front, v: u64) -> u64 {
     }
 }
 
+type SplitBounds {
+    top: List[u64]
+}
+
+fn prepare_split(b: ir.Body, f: PrFlow, mut s: Sums) {
+    let mut none: Option[Asker] = None
+    analyze_words(b, mut s, mut none)
+    let top = greatest_words(b, f, words_of(s))
+    s.bounds = Some(SplitBounds(top: take top))
+}
+
 // The greatest word each value can be, by what defines it.
-fn greatest_words(b: ir.Body, f: PrFlow, s: Sums) -> List[u64] {
+fn greatest_words(b: ir.Body, f: PrFlow, s: WordView) -> List[u64] {
     let mut to: List[u64] = ir.empty_list()
     pr_grow(mut to, int.widen(b.values))
     let mut facts = no_facts(b)
     let mut none: Option[Asker] = None
     for t in f.order {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            learn(b, s, to, mut facts, i, mut none)
+            learn_word(b, s, to, mut facts, i, mut none)
         }
     }
     let Facts(top: take top, ..) = take facts
@@ -3324,9 +3339,15 @@ fn line_of(
     v: u64,
     depth: u64,
 ) -> Option[Line] {
+    if v >= list.len(s.root) {
+        return None
+    }
     let line = counted_line(b, s, u, c, g, v, depth)
-    if option.is_none(line) && s.top[v] <= LOOP_REACH {
-        return Some(Line(from: PR_NONE, scale: 0, offset: s.top[v]))
+    if let Some(
+        bounds,
+    ) = view s
+        .bounds && option.is_none(line) && v < list.len(bounds.top) && bounds.top[v] <= LOOP_REACH {
+        return Some(Line(from: PR_NONE, scale: 0, offset: bounds.top[v]))
     }
     line
 }
