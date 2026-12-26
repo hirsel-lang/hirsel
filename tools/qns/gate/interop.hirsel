@@ -4,7 +4,9 @@
 // compares every download to its fixture byte for byte. The gate adds what the
 // runner does not check, from the client-side trace the runner decrypts:
 //
-// - the server's TLS EncryptedExtensions ALPN is exactly `h3`;
+// - tshark read the whole trace: evidence from a capture cut short is refused;
+// - one connection carries the server's TLS EncryptedExtensions, and their ALPN
+//   is exactly `h3`;
 // - in `goaway`, the server's GOAWAY IDs never increase and the last one is
 //   the first request stream it did not accept (RFC 9114 §5.2).
 //
@@ -134,7 +136,7 @@ fn number(text: String) -> Option[u64] {
     match std.string.strip_prefix(text, "0x") {
         Some(hex) => {
             let mut n = 0u64
-            if string.byte_len(hex) == 0 {
+            if string.byte_len(hex) == 0 || string.byte_len(hex) > 16 {
                 return None
             }
             for b in string.as_bytes(hex) {
@@ -336,7 +338,7 @@ fn stage(
     read_text(g, "\(stage)/docker-compose.yml")
 }
 
-/// Every value tshark printed for each matching frame, one list per field.
+/// Prints every value of `names` in each packet matching `filter`.
 fn fields(
     g: Gate,
     pcap: String,
@@ -344,7 +346,7 @@ fn fields(
     http3: bool,
     filter: String,
     names: List[String],
-) -> Result[List[List[List[String]]], String] waits {
+) -> Ran waits {
     let mut argv: List[String] = ["-n", "-r", clone(pcap)]
     if let Some(k) = keylog {
         list.push(mut argv, "-o")
@@ -374,99 +376,171 @@ fn fields(
         list.push(mut argv, "-e")
         list.push(mut argv, clone(n))
     }
-    let r = run(g, "tshark", argv, "work", "", 300)
-    if r.code != Some(0u8) && string.byte_len(r.out) == 0 {
-        return Error("tshark \(filter) failed\n\(tail(r.err, 4000))")
+    run(g, "tshark", argv, "work", "", 300)
+}
+
+/// The `width` fields of each packet `fields` printed, one list of values per
+/// field. tshark prints the packets before a cut in the capture and then exits
+/// nonzero, so its output is evidence only when it exited 0 and is all here.
+fn packets(r: Ran, width: u64) -> Result[List[List[List[String]]], String] {
+    if r.code != Some(0u8) {
+        return Error("tshark did not read the whole trace\n\(tail(r.err, 4000))")
     }
-    let mut frames: List[List[List[String]]] = list.new()
+    if string.byte_len(r.out) >= CAPTURE {
+        return Error("tshark printed more than the gate captures")
+    }
+    let mut out: List[List[List[String]]] = list.new()
     for line in lines(r.out) {
-        let mut frame: List[List[String]] = list.new()
         let cols = split(line, "\t")
-        for i in 0u64 .. list.len(names) {
-            let mut values: List[String] = list.new()
-            if i < list.len(cols) && string.byte_len(cols[i]) > 0 {
-                for v in split(clone(cols[i]), ",") {
-                    list.push(mut values, clone(v))
-                }
-            }
-            list.push(mut frame, take values)
+        if list.len(cols) != width {
+            return Error("tshark printed \(list.len(cols)) of \(width) fields")
         }
-        list.push(mut frames, take frame)
+        let mut packet: List[List[String]] = list.new()
+        for col in cols {
+            list.push(
+                mut packet,
+                if string.byte_len(col) == 0 {
+                    list.new()
+                } else {
+                    split(col, ",")
+                },
+            )
+        }
+        list.push(mut out, take packet)
     }
-    Ok(frames)
+    Ok(out)
 }
 
 fn direction(ip4: String, ip6: String) -> String {
     "(quic && !icmp && !icmpv6) && (ip.src==\(ip4) || ipv6.src==\(ip6)) && "
 }
 
-/// The server's EncryptedExtensions ALPN values, sorted and unique.
-fn alpn(g: Gate, pcap: String, keylog: Option[String]) -> Result[List[String], String] waits {
-    let field = "tls.handshake.extensions_alpn_str"
-    let frames = fields(
+/// The packets that carry the server's EncryptedExtensions.
+fn hello(g: Gate, pcap: String, keylog: Option[String]) -> Ran waits {
+    fields(
         g,
         pcap,
         keylog,
-        false, "\(direction(SERVER_IP4, SERVER_IP6))tls.handshake.type == 8 && \(field)",
-        [field],
-    )?
-    let mut seen: List[String] = list.new()
-    for f in frames {
-        for v in f[0] {
-            if !list.contains(seen, v) {
-                list.push(mut seen, clone(v))
-            }
-        }
-    }
-    list.sort_ordered(mut seen)
-    Ok(seen)
+        false, "\(direction(SERVER_IP4, SERVER_IP6))tls.handshake.type == 8",
+        ["quic.connection.number", "tls.handshake.extensions_alpn_str"],
+    )
 }
 
-/// The server's GOAWAY IDs in trace order, and the client's request stream IDs.
-fn goaway(
-    g: Gate,
-    pcap: String,
-    keylog: Option[String],
-) -> Result[(List[u64], List[u64]), String] waits {
-    let frames = fields(
-        g,
-        clone(pcap),
-        clone(keylog),
-        true, "\(direction(SERVER_IP4, SERVER_IP6))http3.frame_type == \(H3_GOAWAY)",
-        ["http3.frame_type", "http3.frame_payload"],
-    )?
-    let mut ids: List[u64] = list.new()
-    for f in frames {
-        // A frame with an empty payload prints no payload value, so the two
-        // lists pair up only when every frame in the packet carries one.
-        if list.len(f[0]) != list.len(f[1]) {
-            return Error("cannot pair HTTP/3 frame types with payloads in a GOAWAY packet")
-        }
-        for i in 0u64 .. list.len(f[0]) {
-            let Some(t) = number(clone(f[0][i])) else {
-                return Error("unreadable HTTP/3 frame type \(f[0][i])")
+/// Judges the one handshake and its ALPN. True when both hold.
+fn judge_hello(mut c: Cell, hello: Ran) -> bool {
+    let seen = match packets(hello, 2) {
+        Ok(p) => p,
+        Error(m) => {
+            c.reason = Some(m)
+            return false
+        },
+    }
+    let mut connections: List[String] = list.new()
+    for p in seen {
+        for v in p[0] {
+            if !list.contains(connections, v) {
+                list.push(mut connections, clone(v))
             }
-            if t == H3_GOAWAY {
-                let Some(payload) = hex_bytes(clone(f[1][i])) else {
-                    return Error("unreadable GOAWAY payload \(f[1][i])")
-                }
-                let Some(id) = varint(payload) else {
-                    return Error("unreadable GOAWAY payload \(f[1][i])")
-                }
-                list.push(mut ids, id)
+        }
+        for v in p[1] {
+            if !list.contains(c.alpn, v) {
+                list.push(mut c.alpn, clone(v))
             }
         }
     }
-    let streams = fields(
+    list.sort_ordered(mut c.alpn)
+    if list.is_empty(connections) || list.is_empty(c.alpn) {
+        c.reason = Some("missing server TLS EncryptedExtensions ALPN")
+        return false
+    }
+    if list.len(connections) != 1 {
+        c.verdict = "failed"
+        c.reason = Some("expected one handshake, saw \(list.len(connections))")
+        return false
+    }
+    if c.alpn != ["h3"] {
+        c.verdict = "failed"
+        c.reason = Some("unexpected server ALPN \(json_texts(c.alpn))")
+        return false
+    }
+    true
+}
+
+/// The packets that carry a server GOAWAY.
+fn goaways(g: Gate, pcap: String, keylog: Option[String]) -> Ran waits {
+    fields(
+        g,
+        pcap,
+        keylog,
+        true, "\(direction(SERVER_IP4, SERVER_IP6))http3.frame_type == \(H3_GOAWAY)",
+        ["http3.frame_type", "http3.frame_length", "http3.frame_payload"],
+    )
+}
+
+/// The packets that carry client stream data.
+fn client_streams(g: Gate, pcap: String, keylog: Option[String]) -> Ran waits {
+    fields(
         g,
         pcap,
         keylog,
         true, "\(direction(CLIENT_IP4, CLIENT_IP6))quic.stream.stream_id",
         ["quic.stream.stream_id"],
-    )?
+    )
+}
+
+/// The GOAWAY IDs in trace order. Every frame prints a type and a length, but
+/// only a nonempty one prints a payload, so the lengths say whose each is.
+fn goaway_ids(seen: List[List[List[String]]]) -> Result[List[u64], String] {
+    let mut ids: List[u64] = list.new()
+    for p in seen {
+        if list.len(p[0]) != list.len(p[1]) {
+            return Error("cannot pair HTTP/3 frame types with lengths in a GOAWAY packet")
+        }
+        let before = list.len(ids)
+        let mut at = 0u64
+        for i in 0u64 .. list.len(p[0]) {
+            let Some(t) = number(clone(p[0][i])) else {
+                return Error("unreadable HTTP/3 frame type \(p[0][i])")
+            }
+            let Some(length) = number(clone(p[1][i])) else {
+                return Error("unreadable HTTP/3 frame length \(p[1][i])")
+            }
+            let mut payload = ""
+            if length > 0 {
+                if at == list.len(p[2]) {
+                    return Error("missing HTTP/3 frame payload in a GOAWAY packet")
+                }
+                payload = clone(p[2][at])
+                at += 1
+            }
+            if t == H3_GOAWAY {
+                let Some(data) = hex_bytes(clone(payload)) else {
+                    return Error("unreadable GOAWAY payload \(payload)")
+                }
+                if list.len(data) != length {
+                    return Error("GOAWAY payload \(payload) is not \(length) bytes")
+                }
+                let Some(id) = varint(data) else {
+                    return Error("unreadable GOAWAY payload \(payload)")
+                }
+                list.push(mut ids, id)
+            }
+        }
+        if at != list.len(p[2]) {
+            return Error("unpaired HTTP/3 frame payload in a GOAWAY packet")
+        }
+        if list.len(ids) == before {
+            return Error("no GOAWAY frame in a GOAWAY packet")
+        }
+    }
+    Ok(ids)
+}
+
+/// The client's request stream IDs, sorted and unique.
+fn request_ids(seen: List[List[List[String]]]) -> Result[List[u64], String] {
     let mut requests: List[u64] = list.new()
-    for f in streams {
-        for v in f[0] {
+    for p in seen {
+        for v in p[0] {
             let Some(id) = number(clone(v)) else {
                 return Error("unreadable stream ID \(v)")
             }
@@ -476,18 +550,24 @@ fn goaway(
         }
     }
     list.sort_ordered(mut requests)
-    Ok((ids, requests))
+    Ok(requests)
 }
 
 /// RFC 9114 §5.2: the server's GOAWAY IDs never increase, and the last one is
 /// the first request stream it did not accept: the one after the single
-/// request, since the drain starts only once that request is accepted.
+/// request, since the drain starts only once that request is accepted. A server's
+/// GOAWAY names a request stream, whose ID is a multiple of four.
 fn goaway_reason(ids: List[u64], requests: List[u64]) -> Option[String] {
     if list.len(requests) != 1 {
         return Some("expected one client request stream, saw \(json_numbers(requests))")
     }
     if list.is_empty(ids) {
         return Some("the server sent no GOAWAY")
+    }
+    for id in ids {
+        if id % 4 != 0 {
+            return Some("GOAWAY(\(id)) does not name a request stream")
+        }
     }
     for i in 1u64 .. list.len(ids) {
         if ids[i] > ids[i - 1] {
@@ -501,6 +581,43 @@ fn goaway_reason(ids: List[u64], requests: List[u64]) -> Option[String] {
         )
     }
     None
+}
+
+/// Judges the GOAWAY drain, and passes the cell when it holds.
+fn judge_goaway(mut c: Cell, goaways: Ran, streams: Ran) {
+    let ids = match packets(goaways, 3) {
+        Ok(p) => goaway_ids(p),
+        Error(m) => Error(m),
+    }
+    let requests = match packets(streams, 1) {
+        Ok(p) => request_ids(p),
+        Error(m) => Error(m),
+    }
+    match (ids, requests) {
+        (Ok(i), Ok(r)) => {
+            c.goaway = i
+            c.requests = r
+        },
+        (Error(m), _) => {
+            c.reason = Some(m)
+            return
+        },
+        (_, Error(m)) => {
+            c.reason = Some(m)
+            return
+        },
+    }
+    // The client's first request is always stream 0 (RFC 9000 §2.1).
+    if !list.contains(c.requests, 0) {
+        c.reason = Some("no first client request stream in the trace")
+        return
+    }
+    c.reason = goaway_reason(c.goaway, c.requests)
+    c.verdict = if c.reason == None {
+        "succeeded"
+    } else {
+        "failed"
+    }
 }
 
 /// The one text element of the array field `key`.
@@ -734,44 +851,15 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String, comp
         Ok(_) => Some("\(cell_logs)/\(side)/keys.log"),
         Error(_) => None,
     }
-    match alpn(g, clone(pcap), clone(keylog)) {
-        Ok(a) => {
-            c.alpn = a
-        },
-        Error(m) => {
-            c.reason = Some(m)
-            return
-        },
-    }
-    if list.is_empty(c.alpn) {
-        c.reason = Some("missing server TLS EncryptedExtensions ALPN")
-        return
-    }
-    if c.alpn != ["h3"] {
-        c.verdict = "failed"
-        c.reason = Some("unexpected server ALPN \(json_texts(c.alpn))")
+    let seen = hello(g, clone(pcap), clone(keylog))
+    if !judge_hello(mut c, seen) {
         return
     }
     if case == "goaway" {
-        match goaway(g, pcap, keylog) {
-            Ok((ids, requests)) => {
-                c.goaway = ids
-                c.requests = requests
-            },
-            Error(m) => {
-                c.reason = Some(m)
-                return
-            },
-        }
-        if list.is_empty(c.requests) {
-            c.reason = Some("no client request stream in the trace")
-            return
-        }
-        if let Some(m) = goaway_reason(c.goaway, c.requests) {
-            c.verdict = "failed"
-            c.reason = Some(m)
-            return
-        }
+        let ids = goaways(g, clone(pcap), clone(keylog))
+        let streams = client_streams(g, pcap, keylog)
+        judge_goaway(mut c, ids, streams)
+        return
     }
     c.verdict = "succeeded"
 }
