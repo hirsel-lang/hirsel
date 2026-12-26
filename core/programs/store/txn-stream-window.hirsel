@@ -47,6 +47,45 @@ fn window_write_replacing[Event: inert + shareable + send](
     window_edit(mut tx, clone(stream), Some(take encoded), known_old, true)
 }
 
+// A single stream's header sorts before every trim and reply part. Reserve
+// its slot up front, but charge it last, after the entry opened the section.
+fn finish_window_header[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    window: format.QueueWindow,
+) -> Result[(), store.Error] {
+    let encoded = format.queue_window_bytes(window)?
+    let charge = entry(pages.data_row(tx.owned.stream_ops.rows, 0).key, encoded)
+    let value = pages.stage_value(take encoded, tx_streams_inline(tx))
+    pages.set_data_row_value(mut tx.owned.stream_ops.rows, 0, Some(take value))
+    let mut extra = 0u64
+    if let Some(frame) = tx.owned.frame_bytes {
+        extra = int.saturating_add(
+            tx.owned.extra_bytes,
+            format.data_op_size(pages.data_row(tx.owned.stream_ops.rows, 0), true),
+        )
+        let empty = if data_stage_count(tx.owned.counts) == 0 {
+            5u64
+        } else {
+            0u64
+        }
+        if int.saturating_add(frame, extra) - empty - 16
+            > types.transaction_limit(tx.owned.limits) {
+            return Error(Limit(Transaction))
+        }
+    }
+    let height = tx_streams_height(tx)
+    let _ = reserve_ids(mut tx, height)?
+    tx.owned.extra_bytes = extra
+    let old = if tx.owned.retain_old {
+        0u64
+    } else {
+        charge
+    }
+    tx.owned.resident = int.saturating_add(int.saturating_sub(tx.owned.resident, old), charge)
+    tx.owned.counts.streams += 1
+    Ok(())
+}
+
 pkg fn entry_parts(reply_size: u64) -> u64 {
     if reply_size == 0 {
         1u64
@@ -97,7 +136,7 @@ fn write_window_entry[Event: inert + shareable + send](
     disposition: u8,
     reply: Bytes,
     clean: bool,
-) -> Result[(), store.Error] {
+) -> Result[(u64, u64), store.Error] {
     let size = list.len(reply)
     let width = order.min(list.len(entry_key), WINDOW_CALL_KEY_MAX)
     if width > 1048576u64 - format.WINDOW_ENTRY_HEADER - order.min(size, format.STREAM_CHUNK_BYTES)
@@ -124,7 +163,8 @@ fn write_window_entry[Event: inert + shareable + send](
     }
     let _ = bytebuf.append_within(mut head, list.slice(reply, 0, first))
     window_edit(mut tx, format.stream_entry_key(stream, p, 0), Some(take head), 0u64, clean)?
-    for part in 1 .. entry_parts(size) {
+    let parts = entry_parts(size)
+    for part in 1 .. parts {
         let start = part * format.STREAM_CHUNK_BYTES
         let end = order.min(size, start + format.STREAM_CHUNK_BYTES)
         window_edit(
@@ -135,7 +175,7 @@ fn write_window_entry[Event: inert + shareable + send](
             clean,
         )?
     }
-    Ok(())
+    Ok((window_entry_charge(stream, width, size), parts))
 }
 
 pkg fn trim_window[Event: inert + shareable + send](
@@ -245,10 +285,21 @@ pkg fn append_window[Event: inert + shareable + send](
     let mut self_trimmed_count = 0u64
     let mut self_trimmed_charge = 0u64
     let mut donors: Option[List[WindowTrimCommit]] = None
+    let ordered = clean
+        && (
+            list.is_empty(grant.trims)
+                || (list.len(grant.trims) == 1 && grant.trims[0].stream == stream)
+        )
+    if ordered {
+        tx.owned.stream_ops.rows.first[
+            0
+        ] = Some(format.DataOp(key: clone(stream), value: None, trim: None, prior: None))
+        tx.owned.stream_ops.rows.count_word = 1
+    }
     for trim in grant.trims {
         let first = option.unwrap(next_position(trim.base))
         let trimmed_count = trim.through - first + 1u64
-        if trim.stream == stream {
+        if ordered || trim.stream == stream {
             if header.epoch != trim.epoch || header.cursor != trim.base {
                 return Error(Missing("queue reservation"))
             }
@@ -299,13 +350,15 @@ pkg fn append_window[Event: inert + shareable + send](
             }
         }
     }
-    write_window_entry(mut tx, stream, p, digest, entry_key, bound, disposition, reply, clean)?
-    let width = order.min(list.len(entry_key), WINDOW_CALL_KEY_MAX)
-    let added_charge = window_entry_charge(stream, width, list.len(reply))
-    let added_parts = entry_parts(list.len(reply))
+    let (
+        added_charge,
+        added_parts,
+    ) = write_window_entry(mut tx, stream, p, digest, entry_key, bound, disposition, reply, clean)?
     header.latest = Some((p, digest))
     header.retained_bytes += added_charge
-    if clean {
+    if ordered {
+        finish_window_header(mut tx, header)?
+    } else if clean {
         window_write_replacing(mut tx, stream, header)?
     } else {
         window_write(mut tx, stream, header)?
