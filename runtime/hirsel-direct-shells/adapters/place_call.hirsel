@@ -6,10 +6,128 @@
 // fills the id, the remaining time and the binding under the attachment lock.
 // No frame names the caller. The launcher stamps it from the attachment.
 
+// Full 168-byte PlaceRef layout mirrored from kernel/places.hirsel.
+// Claim bytes follow immediately at +bytes[PlaceRef] (+168).
+type PlaceRef {
+    next: u64,
+    family: u64,
+    lock: u64,
+    provider: u64,
+    slot: u64,
+    parent: u64,
+    rights: u64,
+    closed: u64,
+    credits: u64,
+    inflight: u64,
+    expiry: u64,
+    binding: Inline[u8, 65],
+    claim_len: u64,
+}
+
+@private_kernel
+fn place_ref_adapter_layout_ok() -> bool noalloc {
+    bytes[PlaceRef] == 168
+        && rt.offset_of(PlaceRef, slot) == 32
+        && rt.offset_of(PlaceRef, parent) == 40
+        && rt.offset_of(PlaceRef, rights) == 48
+        && rt.offset_of(PlaceRef, closed) == 56
+        && rt.offset_of(PlaceRef, credits) == 64
+        && rt.offset_of(PlaceRef, inflight) == 72
+        && rt.offset_of(PlaceRef, expiry) == 80
+        && rt.offset_of(PlaceRef, binding) == 88
+        && rt.offset_of(PlaceRef, claim_len) == 160
+}
+
+@private_kernel
+fn place_ref_slot(cell: u64) -> u64 noalloc {
+    rt.borrow(PlaceRef, cell).slot
+}
+
+@private_kernel
+fn place_ref_claim_len(cell: u64) -> u64 noalloc {
+    rt.borrow(PlaceRef, cell).claim_len
+}
+
+@private_kernel
+fn place_ref_claim_bytes(cell: u64) -> u64 noalloc {
+    cell + bytes[PlaceRef]
+}
+
+@private_kernel
+fn place_ref_clear_expiry(cell: u64) noalloc {
+    let p = rt.borrow_mut(PlaceRef, cell)
+    p.expiry = 0
+}
+
+@private_kernel
+fn place_ref_close(cell: u64) noalloc {
+    let p = rt.borrow_mut(PlaceRef, cell)
+    p.closed = 1
+}
+
+@private_kernel
+fn place_ref_inflight(cell: u64) -> u64 noalloc {
+    rt.borrow(PlaceRef, cell).inflight
+}
+
+// Wire-codec helpers for PlaceRef authority frames.
+@private_kernel
+fn place_confirm_encode(frame: u64, root: u64, n: u64) noalloc {
+    rt.store64(frame, 29 + n)
+    rt.store8(frame + 8, 22)
+    rt.store64(frame + 17, place_ref_slot(root))
+    rt.store64(frame + 29, n)
+    if n != 0 {
+        rt.copy(frame + 37, place_ref_claim_bytes(root), n)
+    }
+}
+
+@private_kernel
+fn place_frame_header(frame: u64, n: u64, root: u64) noalloc {
+    rt.store64(frame, n - 8)
+    rt.store64(frame + 17, place_ref_slot(root))
+}
+
+@private_kernel
+fn place_call_encode(frame: u64, start: u32, src: u64, n: u64) noalloc {
+    rt.store8(frame + 8, 23)
+    rt.store8(frame + 94, rt.u64(start))
+    rt.store64(frame + 95, n)
+    if n != 0 {
+        rt.copy(frame + 103, src, n)
+    }
+}
+
+@private_kernel
+fn place_delegate_encode(
+    frame: u64,
+    namespace: u64,
+    birth: u64,
+    rights: u64,
+    validity: u64,
+    credits: u64,
+    request: u64,
+) noalloc {
+    let body = frame + 94
+    rt.store8(frame + 8, 24)
+    rt.store64(body, namespace)
+    rt.copy(body + 8, birth, 41)
+    rt.store32(body + 49, rights)
+    rt.store32(body + 53, validity)
+    rt.store32(body + 57, credits)
+    rt.copy(body + 61, request, 16)
+}
+
+@private_kernel
+fn place_withdraw_encode(frame: u64, grant: u64) noalloc {
+    rt.store8(frame + 8, 25)
+    rt.store64(frame + 94, grant)
+}
+
 @private_kernel
 fn place_confirm(ctx: u64, service: u64, root: u64, until: u64, site: u64) -> Outcome noalloc {
     let namespace = rt.load64(service + rt.offset_of(LinkService, namespace))
-    let n = rt.load64(root + 160)
+    let n = place_ref_claim_len(root)
     let mut r = if namespace == 0 {
         link_status(4)
     } else {
@@ -21,13 +139,7 @@ fn place_confirm(ctx: u64, service: u64, root: u64, until: u64, site: u64) -> Ou
         c.calloc(1, 37 + n)
     }
     if frame != 0 {
-        rt.store64(frame, 29 + n)
-        rt.store8(frame + 8, 22)
-        rt.store64(frame + 17, rt.load64(root + 32))
-        rt.store64(frame + 29, n)
-        if n != 0 {
-            rt.copy(frame + 37, root + 168, n)
-        }
+        place_confirm_encode(frame, root, n)
         let packet = rt.stack_alloc(bytes[LinkPacket], 8)
         rt.zero(packet, bytes[LinkPacket])
         let time = now(monotonic())
@@ -81,15 +193,17 @@ fn place_issue(
     let packet = rt.stack_alloc(bytes[LinkPacket], 8)
     rt.zero(packet, bytes[LinkPacket])
     let op = rt.load8(frame + 8)
-    rt.store64(frame, n - 8)
-    rt.store64(frame + 17, rt.load64(root + 32))
-    let mut r = link_issue(ctx, service, frame, n, packet, until, handle, need, site)
-    if r.status == 0u8 && r.value == 255 {
+    place_frame_header(frame, n, root)
+    let mut issued = link_issue_admit(ctx, service, frame, n, packet, until, handle, need, site)
+    let mut r = issued.outcome
+    if issued.needs_confirm != 0u8 {
         r = place_confirm(ctx, service, root, until, site)
         if r.status == 0u8 && r.value == 0 {
-            r = link_issue(ctx, service, frame, n, packet, until, handle, need, site)
-            if r.value == 255 {
-                r = link_status(5)
+            issued = link_issue_admit(ctx, service, frame, n, packet, until, handle, need, site)
+            r = if issued.needs_confirm != 0u8 {
+                link_status(5)
+            } else {
+                issued.outcome
             }
         }
     }
@@ -100,7 +214,7 @@ fn place_issue(
         if code != 0 {
             if code == 3 || code == 4 {
                 link_lock(service)
-                rt.store64(root + 80, 0)
+                place_ref_clear_expiry(root)
                 link_unlock(service)
             }
             r = link_status(code)
@@ -128,21 +242,25 @@ fn place_output(output: u64) -> bool noalloc {
 
 @private_kernel
 fn place_service(ctx: u64, handle: u64, root: u64) -> u64 noalloc {
-    let service = c.hirsel_core_place_links(ctx, 0)
-    if service != 0 {
-        rt.store64(
-            root,
-            c.hirsel_core_place_ref_root(
-                ctx,
-                handle,
-                rt.load64(service + rt.offset_of(LinkService, fd)),
-            ),
-        )
-    }
-    if service != 0 && rt.load64(root) != 0 {
-        service
-    } else {
+    if !place_ref_adapter_layout_ok() {
         0
+    } else {
+        let service = c.hirsel_core_place_links(ctx, 0)
+        if service != 0 {
+            rt.store64(
+                root,
+                c.hirsel_core_place_ref_root(
+                    ctx,
+                    handle,
+                    rt.load64(service + rt.offset_of(LinkService, fd)),
+                ),
+            )
+        }
+        if service != 0 && rt.load64(root) != 0 {
+            service
+        } else {
+            0
+        }
     }
 }
 
@@ -175,12 +293,7 @@ pub fn hirsel_core_places_call(
         if frame == 0 {
             link_status(5)
         } else {
-            rt.store8(frame + 8, 23)
-            rt.store8(frame + 94, rt.u64(start))
-            rt.store64(frame + 95, n)
-            if n != 0 {
-                rt.copy(frame + 103, rt.load64(input), n)
-            }
+            place_call_encode(frame, start, rt.load64(input), n)
             let r = place_issue(
                 ctx,
                 service,
@@ -284,7 +397,7 @@ fn place_revoke(ctx: u64, handle: u64, timeout: u64, site: u64) -> Outcome noall
     let mut pending = service != 0
     if pending {
         link_lock(service)
-        rt.store64(handle + 56, 1)
+        place_ref_close(handle)
         link_unlock(service)
     }
     while pending {
@@ -292,7 +405,7 @@ fn place_revoke(ctx: u64, handle: u64, timeout: u64, site: u64) -> Outcome noall
         let s = rt.borrow(LinkService, service)
         let mut progress = false
         link_lock(service)
-        if rt.load64(handle + 72) == 0 {
+        if place_ref_inflight(handle) == 0 {
             r = link_status(0)
             pending = false
         } else if stop {
@@ -356,14 +469,15 @@ fn place_delegate(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noallo
     } else {
         let frame = rt.stack_alloc(171, 8)
         rt.zero(frame, 171)
-        let body = frame + 94
-        rt.store8(frame + 8, 24)
-        rt.store64(body, rt.load64(args))
-        rt.copy(body + 8, rt.load64(birth), 41)
-        rt.store32(body + 49, rights)
-        rt.store32(body + 53, validity)
-        rt.store32(body + 57, credits)
-        rt.copy(body + 61, rt.load64(request), 16)
+        place_delegate_encode(
+            frame,
+            rt.load64(args),
+            rt.load64(birth),
+            rights,
+            validity,
+            credits,
+            rt.load64(request),
+        )
         place_issue(
             ctx,
             service,
@@ -393,8 +507,7 @@ fn place_withdraw(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noallo
     } else {
         let frame = rt.stack_alloc(102, 8)
         rt.zero(frame, 102)
-        rt.store8(frame + 8, 25)
-        rt.store64(frame + 94, rt.load64(args))
+        place_withdraw_encode(frame, rt.load64(args))
         place_issue(ctx, service, handle, handle, 4, frame, 102, until, 0, site)
     }
 }

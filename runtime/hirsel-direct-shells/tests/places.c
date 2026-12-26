@@ -3,17 +3,24 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { const void *data; Word len, cap; } Bytes;
 // Inspect the private registry without adding a guest operation for tests.
 typedef struct Places {
@@ -24,11 +31,46 @@ typedef struct Places {
     Word generation;
     unsigned char prefix[];
 } Places;
+typedef struct PlaceRef {
+    Word next, family, lock, provider, slot;
+    struct PlaceRef *parent;
+    Word rights, closed, credits, inflight, expiry;
+    unsigned char binding[65];
+    Word claim_len;
+    unsigned char claim[];
+} PlaceRef;
+typedef struct ManagePlan {
+    uint8_t admitted, lost_tag, has_trailer, pad0;
+    uint32_t pad1;
+    uint64_t trailer_len;
+} ManagePlan;
+_Static_assert(sizeof(PlaceRef) == 168, "PlaceRef layout must be 168 bytes");
+_Static_assert(offsetof(PlaceRef, slot) == 32, "PlaceRef.slot offset");
+_Static_assert(offsetof(PlaceRef, parent) == 40, "PlaceRef.parent offset");
+_Static_assert(offsetof(PlaceRef, rights) == 48, "PlaceRef.rights offset");
+_Static_assert(offsetof(PlaceRef, closed) == 56, "PlaceRef.closed offset");
+_Static_assert(offsetof(PlaceRef, credits) == 64, "PlaceRef.credits offset");
+_Static_assert(offsetof(PlaceRef, inflight) == 72, "PlaceRef.inflight offset");
+_Static_assert(offsetof(PlaceRef, expiry) == 80, "PlaceRef.expiry offset");
+_Static_assert(offsetof(PlaceRef, binding) == 88, "PlaceRef.binding offset");
+_Static_assert(offsetof(PlaceRef, claim_len) == 160, "PlaceRef.claim_len offset");
+_Static_assert(sizeof(ManagePlan) == 16, "ManagePlan layout must be 16 bytes");
+_Static_assert(offsetof(ManagePlan, admitted) == 0, "ManagePlan.admitted offset");
+_Static_assert(offsetof(ManagePlan, lost_tag) == 1, "ManagePlan.lost_tag offset");
+_Static_assert(offsetof(ManagePlan, has_trailer) == 2, "ManagePlan.has_trailer offset");
+_Static_assert(offsetof(ManagePlan, trailer_len) == 8, "ManagePlan.trailer_len offset");
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
+extern void hirsel_core_free(void *, Word);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern bool hirsel_core_direct_yield(Word);
+extern Outcome hirsel_core_places_call(Word, Word, const Bytes *, uint32_t, uint32_t, Bytes *, Word);
+extern Word hirsel_core_place_request(Word, Word, Word, const void *, Word, void *);
+extern bool hirsel_core_place_reply(Word, const void *, Word);
 
 static int channel[2];
 static unsigned runs;
@@ -364,6 +406,215 @@ static uint8_t largest(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static void put32(void *p, uint32_t n) { memcpy(p, &n, 4); }
+static uint32_t get32(const void *p) { uint32_t n; memcpy(&n, p, 4); return n; }
+
+static void call_reply(Word id, uint8_t status, const void *body, Word n) {
+    unsigned char frame[128] = {[8] = 128};
+    assert(n + 10 <= sizeof frame - 8);
+    word(frame, 10 + n);
+    word(frame + 9, id);
+    frame[17] = status;
+    if (n) memcpy(frame + 18, body, n);
+    assert(write(channel[1], frame, 18 + n) == (ssize_t)(18 + n));
+}
+
+static void confirm_reply(Word id, Word gen, const char *birth, Word grant, Word fence,
+                          uint32_t rights, uint32_t ms, uint32_t credits) {
+    unsigned char body[77] = {0};
+    word(body, gen);
+    memcpy(body + 8, birth, 41);
+    word(body + 49, grant);
+    word(body + 57, fence);
+    put32(body + 65, rights);
+    put32(body + 69, ms);
+    put32(body + 73, credits);
+    call_reply(id, 0, body, sizeof body);
+}
+
+static uint8_t held_call(Word ctx, Word *result, Word *input) {
+    Bytes arg = {"hi", 2, 2}, out = {0};
+    Outcome r = hirsel_core_places_call(ctx, *input, &arg, 0, 10000, &out, 0);
+    assert(!r.status && !r.error && !r.value && out.len == 2 && !memcmp(out.data, "ok", 2));
+    hirsel_core_free((void *)out.data, (out.cap + 7) & ~(Word)7);
+    *result = 42;
+    return 0;
+}
+
+// Regression test for C19-F2:
+// 1. PlaceRef 168B layout and HIRSEL_PLACES wire-frame compatibility.
+// 2. Busy(10) and Denied(4) precedence over expired root NeedsConfirm (no spurious op 22).
+static uint8_t busy_vs_expired_root(Word ctx, Word cfg, Word out_unused) {
+    (void)out_unused;
+    static const char birth[] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    Places *root_places = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
+    assert(root_places && generation(ctx, (Word)root_places) == 7);
+
+    // Open a PlaceRef root and verify its complete 168B layout + trailing claim bytes.
+    Outcome opened_ref = opened(ctx, root_places, 7);
+    assert(!opened_ref.status && !opened_ref.error && opened_ref.value);
+    PlaceRef *ref = (PlaceRef *)opened_ref.value;
+    assert(ref->family == 0x706c6163657265ULL);
+    assert(ref->provider == (Word)channel[0]);
+    assert(ref->slot == 0 && ref->parent == NULL);
+    assert(ref->rights == 7 && ref->closed == 0 && ref->inflight == 0 && ref->expiry == 0);
+    assert(ref->claim_len == 57 + 4 + 25);
+    assert(get(ref->claim) == 7 && !memcmp(ref->claim + 8, birth, 41));
+    assert(get(ref->claim + 49) == 4 && !memcmp(ref->claim + 57, "edit", 4));
+
+    // Attenuate child with rights=1 (call only, no start) and credits=1.
+    Word att_args[] = {1, 0, 1};
+    Outcome att = hirsel_core_host_io(ctx, 250, (Word)ref, (Word)att_args, 3, 0);
+    assert(!att.status && !att.error && att.value);
+    PlaceRef *child = (PlaceRef *)att.value;
+    assert(child->parent == ref && child->rights == 1 && child->credits == 1 && child->inflight == 0);
+
+    // Warm confirm with a short 8ms validity and verify exact confirm + call wire frames.
+    Word id = 0;
+    confirm_reply(++id, 7, birth, 55, 1, 7, 8, 4);
+    call_reply(++id, 0, "ok", 2);
+    Bytes arg = {"hi", 2, 2}, out = {0};
+    Outcome first = hirsel_core_places_call(ctx, (Word)child, &arg, 0, 1000, &out, 0);
+    assert(!first.status && !first.error && !first.value && out.len == 2 && !memcmp(out.data, "ok", 2));
+    hirsel_core_free((void *)out.data, (out.cap + 7) & ~(Word)7);
+    out = (Bytes){0};
+
+    unsigned char frame[256];
+    request(frame, 29 + ref->claim_len);
+    assert(frame[0] == 22 && get(frame + 1) == 1 && get(frame + 9) == 0 && get32(frame + 17));
+    assert(get(frame + 21) == ref->claim_len && !memcmp(frame + 29, ref->claim, ref->claim_len));
+    request(frame, 95 + 2);
+    assert(frame[0] == 23 && get(frame + 1) == 2 && get(frame + 9) == 0 && get32(frame + 17));
+    assert(get(frame + 21) == 7 && !memcmp(frame + 29, birth, 41));
+    assert(get(frame + 70) == 55 && get(frame + 78) == 1);
+    assert(frame[86] == 0 && get(frame + 87) == 2 && !memcmp(frame + 95, "hi", 2));
+    assert(ref->expiry != 0 && get(ref->binding) == 7 && !memcmp(ref->binding + 8, birth, 41));
+    silent();
+
+    // Hold child's only credit in-flight via a spawned task.
+    Word child_word = (Word)child;
+    Value w = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &child_word, held_call, (Layout){w, w}, 0);
+    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+    Word held_id = ++id;
+    request(frame, 95 + 2);
+    assert(frame[0] == 23 && get(frame + 1) == held_id);
+    assert(child->inflight == 1 && ref->inflight == 1);
+
+    // Wait past the 8ms root validity so the root is expired while child is Busy.
+    struct timespec pause = {0, 20000000L};
+    assert(!nanosleep(&pause, NULL));
+
+    // Busy(10) MUST NOT be overwritten by NeedsConfirm(255) and MUST NOT fire op 22!
+    Outcome busy = hirsel_core_places_call(ctx, (Word)child, &arg, 0, 1000, &out, 0);
+    assert(!busy.status && !busy.error && busy.value == 10 && !out.len);
+    silent();
+
+    // Denied(4) (requesting start=1 when child only has right 1) beats BOTH Busy(10) and NeedsConfirm!
+    Outcome denied_r = hirsel_core_places_call(ctx, (Word)child, &arg, 1, 1000, &out, 0);
+    assert(!denied_r.status && !denied_r.error && denied_r.value == 4 && !out.len);
+    silent();
+
+    // Complete the held call so child is no longer Busy while root is STILL expired.
+    call_reply(held_id, 0, "ok", 2);
+    Word val = 0;
+    Join j = hirsel_core_join(ctx, s.task, &val, 0);
+    assert(!j.status && !j.kind && val == 42);
+    assert(child->inflight == 0 && ref->inflight == 0);
+
+    // Now that child has credit again, the expired root legitimately triggers op 22 reconfirm.
+    confirm_reply(++id, 7, birth, 55, 2, 7, 60000, 4);
+    call_reply(++id, 0, "ok", 2);
+    Outcome renewed = hirsel_core_places_call(ctx, (Word)child, &arg, 0, 1000, &out, 0);
+    assert(!renewed.status && !renewed.error && !renewed.value && out.len == 2);
+    hirsel_core_free((void *)out.data, (out.cap + 7) & ~(Word)7);
+    request(frame, 29 + ref->claim_len);
+    assert(frame[0] == 22 && get(frame + 1) == id - 1);
+    request(frame, 95 + 2);
+    assert(frame[0] == 23 && get(frame + 1) == id && get(frame + 78) == 2);
+    silent();
+    return 0;
+}
+
+// Regression test for C19-F2:
+// Op 21 ManagePlan (no 25-byte phantom trailer) and strict reply tag allowlists
+// (no permissive else { tag <= 12 } fallthrough).
+static unsigned char bad_op21_tag;
+
+static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
+    (void)out_unused;
+    Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
+    Places *only = restricted(ctx, root, 8192);
+    unsigned char hosted[] = {21, 1, 0, 0, 0, 0, 0, 0, 0, 42};
+    unsigned char stage[20] = {14, 7};
+    field(stage + 9, "abc", 3);
+
+    // Verify ManagePlan directly: op 21 plans trailer_len == 0, has_trailer == 0,
+    // and validates with dst == NULL (zero phantom trailer allocation/write).
+    ManagePlan plan = {0};
+    assert(hirsel_core_place_request(ctx, (Word)only, (Word)channel[0], hosted,
+                                     sizeof hosted | ((Word)1 << 63), &plan) == 1);
+    assert(plan.admitted == 1 && plan.lost_tag == 24 && plan.has_trailer == 0 && plan.trailer_len == 0);
+    assert(hirsel_core_place_request(ctx, (Word)only, (Word)channel[0], hosted,
+                                     sizeof hosted, NULL) == 1);
+
+    // Contrast with trailered op 14: trailer_len == 25, has_trailer == 1, dst == NULL refused.
+    assert(hirsel_core_place_request(ctx, (Word)root, (Word)channel[0], stage,
+                                     sizeof stage | ((Word)1 << 63), &plan) == 1);
+    assert(plan.admitted == 1 && plan.lost_tag == 24 && plan.has_trailer == 1 && plan.trailer_len == 25);
+    assert(hirsel_core_place_request(ctx, (Word)root, (Word)channel[0], stage,
+                                     sizeof stage, NULL) == 0);
+
+    // Unknown opcode returns 0 with lost_tag == 0 in ManagePlan.
+    unsigned char bogus[20] = {99, 7};
+    assert(hirsel_core_place_request(ctx, (Word)root, (Word)channel[0], bogus,
+                                     sizeof bogus | ((Word)1 << 63), &plan) == 0);
+    assert(plan.admitted == 0 && plan.lost_tag == 0);
+
+    // Verify unified reply validator rejects unknown ops and disallowed tags
+    // (previously accepted by the permissive `else { tag <= 12 }` branch).
+    static const unsigned char unknown_ops[] = {0, 9, 10, 11, 12, 13, 22, 99, 255};
+    for (unsigned i = 0; i < sizeof unknown_ops; ++i) {
+        unsigned char ok_b[1] = {0}, err_b[1] = {4};
+        assert(!hirsel_core_place_reply(unknown_ops[i], ok_b, 1));
+        assert(!hirsel_core_place_reply(unknown_ops[i], err_b, 1));
+    }
+    // Op 21 accepts tag 0 (any payload) and 1-byte tags 2, 4, 5 only.
+    assert(hirsel_core_place_reply(21, "\x00", 1));
+    assert(hirsel_core_place_reply(21, "\x00ok", 3));
+    assert(hirsel_core_place_reply(21, "\x02", 1));
+    assert(hirsel_core_place_reply(21, "\x04", 1));
+    assert(hirsel_core_place_reply(21, "\x05", 1));
+    assert(!hirsel_core_place_reply(21, "\x02x", 2));
+    assert(!hirsel_core_place_reply(21, "\x04x", 2));
+    assert(!hirsel_core_place_reply(21, "\x05x", 2));
+    unsigned char full_reply[10] = {1, 0};
+    assert(!hirsel_core_place_reply(21, full_reply, sizeof full_reply));
+    static const unsigned char rejected_21[] = {1, 3, 6, 7, 8, 9, 10, 11, 12, 13, 24, 25, 255};
+    for (unsigned i = 0; i < sizeof rejected_21; ++i) {
+        unsigned char b[1] = {rejected_21[i]};
+        assert(!hirsel_core_place_reply(21, b, 1));
+    }
+    // Op 1 and 16..20 reject tags 7, 8, 9, 11, 12; op 6 accepts 11 (field), 12 (text), 25.
+    assert(!hirsel_core_place_reply(1, "\x07", 1) && !hirsel_core_place_reply(1, "\x0c", 1));
+    assert(!hirsel_core_place_reply(16, "\x07", 1) && !hirsel_core_place_reply(20, "\x0b", 1));
+    assert(hirsel_core_place_reply(6, "\x00\x01", 2) && hirsel_core_place_reply(6, "\x19", 1));
+    assert(!hirsel_core_place_reply(6, "\x07", 1) && !hirsel_core_place_reply(6, "\x08", 1));
+    unsigned char msg12[12] = {12};
+    field(msg12 + 1, "bad", 3);
+    assert(hirsel_core_place_reply(6, msg12, sizeof msg12));
+
+    // Live socket test: op 21 receiving a disallowed tag breaks the link and returns 24.
+    unsigned char bad[1] = {bad_op21_tag}, response[32] = {0}, frame[64] = {0};
+    Bytes output = {response, 0, sizeof response};
+    answer(bad, 1);
+    assert(manage(ctx, only, hosted, sizeof hosted, &output) == 24 && !output.len);
+    request(frame, sizeof hosted);
+    assert(!memcmp(frame, hosted, sizeof hosted));
+    assert(manage(ctx, only, hosted, sizeof hosted, &output) == 5);
+    return 0;
+}
+
 static Places *within(Word ctx, Places *parent, const void *data, size_t n) {
     Bytes b = {data, n, n};
     Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, (Word)&b, 0, 7);
@@ -470,6 +721,26 @@ int main(void) {
         assert(hirsel_core_os_run(input, 0, slots[i].entry) == slots[i].status && !getenv("HIRSEL_PLACES"));
         if (slots[i].suffix[0] != '7') assert(read(channel[1], fd, 1) == 0);
         else assert(!close(channel[0]));
+        assert(!close(channel[1]));
+    }
+    // Regression tests for C19-F2: Busy(10) vs expired root precedence,
+    // PlaceRef 168B layout / wire bytes, and op 21 ManagePlan + strict reply tags.
+    params[1] = 0;
+    input[8] = 1;
+    Word call_input[40] = {[0] = 1048576, [5] = 1 << 17, [7] = (Word)params, [8] = 1};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    snprintf(fd, sizeof fd, "%d:7", channel[0]);
+    assert(!setenv("HIRSEL_PLACES", fd, 1));
+    assert(!hirsel_core_os_run(call_input, 0, busy_vs_expired_root));
+    assert(!close(channel[1]));
+
+    static const unsigned char bad_tags[] = {3, 7, 12, 25};
+    for (unsigned i = 0; i < sizeof bad_tags; ++i) {
+        bad_op21_tag = bad_tags[i];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        snprintf(fd, sizeof fd, "%d:7", channel[0]);
+        assert(!setenv("HIRSEL_PLACES", fd, 1));
+        assert(!hirsel_core_os_run(input, 0, op21_policy_check));
         assert(!close(channel[1]));
     }
     puts("Places generations, prefixes, separate rights, provider retention, refusals and capacity passed");
