@@ -1,0 +1,261 @@
+pkg fn calls_self(b: ir.Body, id: u32) -> bool {
+    for row in b.calls {
+        if row.callee == ir.Direct(id) {
+            return true
+        }
+    }
+    false
+}
+
+fn returns_call(b: ir.Body, from: u64, row: ir.CallRow) -> bool {
+    let Some(fail_at) = row.fail else {
+        return false
+    }
+    let handler = b.blocks[int.widen(fail_at.id)]
+    if handler.insts.len != 0 || handler.term != ir.Propagate {
+        return false
+    }
+    let mut t = from
+    let mut results = row.results
+    for _ in 0u64 .. FORWARD_CHAIN_LIMIT {
+        let term = b.blocks[t].term
+        let sent = match term {
+            ir.Return(r) => r,
+            ir.Jump(e) => b.edges[int.widen(e.id)].args,
+            _ => return false,
+        }
+        if sent.len != results.len {
+            return false
+        }
+        for j in 0u64 .. int.widen(sent.len) {
+            if b.pool[int.widen(sent.start) + j] != b.pool[int.widen(results.start) + j] {
+                return false
+            }
+        }
+        let ir.Jump(e) = term else {
+            return true
+        }
+        t = int.widen(b.edges[int.widen(e.id)].target.id)
+        if b.blocks[t].insts.len != 0 {
+            return false
+        }
+        results = b.blocks[t].params
+    }
+    false
+}
+
+// A slot-free IR activation has only its frame link and return address. Carry that debit
+// through the original entry comparison so failure still releases the cleanup margin
+// and raises Stack at the original site. No intervening activation may miss the debit.
+const TAIL_FRAME_BYTES: u64 = 16
+
+// The result, mutable and aggregate arguments come first. Only no-offset reborrows
+// of those exact incoming addresses can stay put across the backedge.
+fn forwards_inputs(b: ir.Body, row: ir.CallRow, fixed: u64, defs: List[u64]) -> bool {
+    for j in 0u64 .. int.widen(row.args.len) {
+        let arg = b.args[int.widen(row.args.start) + j]
+        if j >= fixed {
+            if let ir.ByAddress(_) = arg {
+                return false
+            }
+            continue
+        }
+        let mut word = match arg {
+            ir.ByValue(v) => ir.value_name(v),
+            ir.ByAddress(a) => option.unwrap_or(first_word_of(b, a), NO_INDEX),
+        }
+        let incoming = ir.value_name(ir.param(b, 0, j))
+        for _ in 0u64 .. FORWARD_CHAIN_LIMIT {
+            if word == incoming || word == NO_INDEX {
+                break
+            }
+            let Some(a) = located(b, defs, value_of(word)) else {
+                return false
+            }
+            word = option.unwrap_or(first_word_of(b, a), NO_INDEX)
+        }
+        if word != incoming {
+            return false
+        }
+    }
+    true
+}
+
+fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[u64]] {
+    let entry = b.blocks[0]
+    let arity: u64 = int.widen(entry.params.len)
+    if fixed > arity || entry.insts.len < 2 || b.packed.len != 0 || !list.is_empty(b.slot_words) {
+        return None
+    }
+    let at = ir.end(entry.insts) - 2
+    if !machine.inline_stack_pointer(b, at) {
+        return None
+    }
+    let ir.Call(call: sp) = b.insts[at] else {
+        return None
+    }
+    let here = b.pool[int.widen(b.calls[int.widen(sp.id)].results.start)]
+    let ir.Compare(op: ir.Lt, ty: ir.U64, left: lhs, result: past, ..) = b.insts[at + 1] else {
+        return None
+    }
+    let ir.Branch(condition: cond, yes: refused, ..) = entry.term else {
+        return None
+    }
+    let refusal = b.blocks[int.widen(b.edges[int.widen(refused.id)].target.id)]
+    let ir.Raise(cause: ir.Stack, ..) = refusal.term else {
+        return None
+    }
+    if lhs != here || cond != past {
+        return None
+    }
+    for a in b.addresses {
+        if let ir.SlotBase(_) | ir.StackBase = a.base {
+            return None
+        }
+    }
+    let mut defs: List[u64] = []
+    let uses = pr_count(b, mut defs)
+    if uses[ir.value_name(here)] != 1 || !pr_single(b, take defs) {
+        return None
+    }
+    let _ = pr_flow(pr_exits(b))?
+    let mut located_at: List[u64] = []
+    ir.fill(mut located_at, int.widen(b.values), NO_INDEX)
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Locate(result: v, ..) = b.insts[k] {
+            located_at[ir.value_name(v)] = k
+        }
+    }
+    let mut sites: List[u64] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            match b.insts[k] {
+                ir.Drop(..) | ir.Tick(..) => return None,
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if k == at {
+                        continue
+                    }
+                    if let ir.Runtime(name) = row.callee {
+                        if !machine.inline_stack_pointer(b, k)
+                            && (machine.inline_call(b, k) || ir.spelled(b, name, "static_base")) {
+                            continue
+                        }
+                    }
+                    if row.callee != ir.Direct(id)
+                        || t == 0
+                        || k + 1 != ir.end(r)
+                        || row.args.len != entry.params.len
+                        || ir.cleaning(b.origins[k])
+                        || b.origins[k].site != 0
+                        || !returns_call(b, t, row)
+                        || !forwards_inputs(b, row, fixed, located_at) {
+                        return None
+                    }
+                    ir.push(mut sites, t)
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(take sites)
+}
+
+// A fixed state-page read is invariant until the Stack refusal. Parameter loads
+// before it must run again, even if an earlier iteration wrote through an alias.
+fn tail_prefix(b: ir.Body, at: u64, floor: ir.ValueId) -> u64 {
+    if at < 3 {
+        return at
+    }
+    if let ir.Const(result: state, ..) = b.insts[at - 3] {
+        if let ir.Place(
+            address: a,
+            fail: None,
+        ) = b.insts[
+            at - 2
+        ] && b.insts[at - 1] == ir.Read(result: floor, address: a)
+            && first_word_of(b, a) == Some(ir.value_name(state)) {
+            return at - 3
+        }
+    }
+    at
+}
+
+fn loop_self_calls(mut b: ir.Body, id: u32, fixed: u64) -> Result[(), ir.Invalid] {
+    let Some(sites) = tail_sites(b, id, fixed) else {
+        return Ok(())
+    }
+    if list.is_empty(sites) {
+        return Ok(())
+    }
+    let entry = b.blocks[0]
+    let at = ir.end(entry.insts) - 2
+    let ir.Compare(op: op, ty: ty, left: here, right: floor, result: past) = b.insts[at + 1] else {
+        return Ok(())
+    }
+    let head = list.len(b.blocks)
+    let depth = fresh_value(mut b)
+    let cost = fresh_value(mut b)
+    let mut carried: List[ir.ValueId] = []
+    let mut initial: List[ir.ValueId] = []
+    for j in fixed .. int.widen(entry.params.len) {
+        let param = ir.param(b, 0, j)
+        let first = fresh_value(mut b)
+        b.pool[int.widen(entry.params.start) + j] = first
+        ir.push(mut initial, first)
+        ir.push(mut carried, param)
+    }
+    ir.push(mut initial, here)
+    ir.push(mut carried, depth)
+    let start = fresh_edge(mut b, head, initial)
+    let params = pk_pool(mut b, carried)
+    let begin = list.len(b.insts)
+    let prefix = tail_prefix(b, at, floor)
+    for k in 0u64 .. prefix {
+        let inst = b.insts[k]
+        let origin = b.origins[k]
+        ir.push(mut b.insts, inst)
+        ir.push(mut b.origins, origin)
+    }
+    let guard = b.origins[at + 1]
+    ir.push(mut b.insts, ir.Compare(op: op, ty: ty, result: past, left: depth, right: floor))
+    ir.push(mut b.origins, guard)
+    let insts = pk_range(begin, list.len(b.insts))
+    ir.push(mut b.blocks, ir.Block(params: params, insts: insts, term: entry.term))
+    ir.push(mut b.raises, 0)
+    b.blocks[0].term = ir.Jump(start)
+    b.insts[at + 1] = ir.Const(result: cost, bits: TAIL_FRAME_BYTES)
+    for t in sites {
+        let k = ir.end(b.blocks[t].insts) - 1
+        let ir.Call(call: c) = b.insts[k] else {
+            fail("lost self call")
+        }
+        let row = b.calls[int.widen(c.id)]
+        let mut args: List[ir.ValueId] = []
+        for i in int.widen(row.args.start) + fixed .. ir.end(row.args) {
+            let ir.ByValue(v) = b.args[i] else {
+                fail("lost self argument")
+            }
+            ir.push(mut args, v)
+        }
+        let next = fresh_value(mut b)
+        b.insts[
+            k
+        ] = ir.Binary(op: ir.Sub, ty: ir.I64, result: next, left: depth, right: cost, fail: None)
+        ir.push(mut args, next)
+        if let ir.Jump(e) = b.blocks[t].term {
+            let sent = pk_pool(mut b, args)
+            b.edges[int.widen(e.id)] = ir.Edge(target: ir.BlockId(id: ir.narrow(head)), args: sent)
+        } else {
+            let edge = fresh_edge(mut b, head, args)
+            b.blocks[t].term = ir.Jump(edge)
+        }
+    }
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, prefix, true)
+    ir.fill(mut gone, list.len(b.insts) - prefix, false)
+    let _ = pr_compact(mut b, gone)
+    let _ = compact_calls(mut b)
+    ir.validate(b, ir.After)
+}
