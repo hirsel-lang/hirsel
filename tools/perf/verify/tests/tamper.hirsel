@@ -1,0 +1,555 @@
+/// 2026-12-25T18:30:00Z.
+const NOW: u64 = 1798223400u64
+
+const A: String = "ec9bb994abe6d046c37d4a2436dfb04735849662"
+
+const B: String = "517dcc1264c677d20bf0d0c6a16f24783779c61a"
+
+fn hash(s: String) -> String {
+    std.sha256.hex(string.as_bytes(s))
+}
+
+fn swapped(text: String, from: String, to: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some(next) = string.find(text, at, from) {
+        string.push(mut out, string.slice(text, at, next))
+        string.push(mut out, to)
+        at = next + string.byte_len(from)
+    }
+    assert(at > 0u64)
+    string.push(mut out, string.slice(text, at, string.byte_len(text)))
+    out
+}
+
+fn refused(
+    r: verify.Report,
+    code: String,
+    subject: String,
+    expected: String,
+    actual: String,
+) -> Result[(), String] {
+    if !r.verified && list.contains(r.findings, finding(code, subject, expected, actual)) {
+        return Ok(())
+    }
+    Error(model.measurement.json(r))
+}
+
+fn joined(parts: List[String]) -> String {
+    let mut out = clone(parts[0u64])
+    for i in 1u64 .. list.len(parts) {
+        string.push(mut out, "\t\(parts[i])")
+    }
+    out
+}
+
+fn plan() -> control.plan.Plan {
+    let row = model.catalog.Row(
+        id: "store/point-read",
+        kind: PerfRow,
+        route: "store",
+        shard: "s",
+        cadence: Nightly,
+        owner: "perf",
+        host_class: "i9",
+        requires: list.new(),
+        metrics: [
+            model.wire.MetricDecl(
+                name: "wall_ns",
+                unit: Nanoseconds,
+                direction: Cost,
+                domain: Integer,
+                zero: false,
+                aggregation: Median,
+                required: true,
+                peers: list.new(),
+            ),
+        ],
+        budget: model.catalog.Budget(wall_s: 60u64, rss_bytes: 1u64, cpus: 1u64),
+        disposition: Scheduled,
+    )
+    let host = model.catalog.HostDecl(
+        id: "box-1",
+        class: "i9",
+        cpus: list.new(),
+        provides: list.new(),
+        enabled: true,
+    )
+    result.unwrap(control.plan.compile(["store"], [row], [host]))
+}
+
+/// One batch as the recorder writes it: a ticket, an attempt, a sample per arm, a finish.
+fn batch(purpose: String, commit: String, order: u64, at: u64, value: u64) -> List[List[String]] {
+    let catalog = plan().hash
+    let when = control.publish.stamp(at)
+    let ticket = "night-\(commit)-\(at)"
+    let attempt = "\(ticket)-\(order)"
+    let mut out: List[
+        List[String],
+    ] = [
+        ["ticket", clone(ticket), "operator", clone(catalog), "night", clone(when)],
+        [
+            "select",
+            clone(attempt),
+            clone(ticket),
+            "store",
+            "s",
+            clone(commit),
+            clone(catalog),
+            "perf",
+            clone(purpose),
+            "i9",
+            "",
+            "0",
+            "head",
+            clone(when),
+            "=1",
+            "", "\(order)",
+        ],
+    ]
+    let mut delivery: List[String] = list.new()
+    let mut digest = string.new()
+    let arms: List[String] = if purpose == "ordinary" {
+        [""]
+    } else {
+        ["a", "b"]
+    }
+    for arm in arms {
+        let event = "\(attempt)-sample\(arm)"
+        let sample: List[
+            String,
+        ] = [
+            "sample",
+            clone(event),
+            "store/point-read",
+            "hirsel",
+            clone(arm),
+            "ok",
+            "",
+            "box-1",
+            "head", "=\(when)",
+            clone(when),
+            hash("receipt \(event)"),
+            hash("method"),
+            "wall_ns",
+            "ns", "\(value)",
+        ]
+        digest = hash(joined(sample))
+        list.push(
+            mut out,
+            [
+                "event",
+                clone(event),
+                clone(attempt),
+                "sample",
+                clone(digest),
+                "operator",
+                clone(ticket),
+                clone(when),
+            ],
+        )
+        list.push(mut out, take sample)
+        list.push(mut delivery, take event)
+        if purpose == "ordinary" {
+            list.push(
+                mut out,
+                ["publish", clone(attempt), "store/point-read", "hirsel", clone(arm), "1"],
+            )
+        }
+    }
+    let finish = "\(attempt)-finish"
+    list.push(
+        mut out,
+        ["event", clone(finish), clone(attempt), "finish", digest, "operator", ticket, clone(when)],
+    )
+    let mut last: List[String] = ["finish", finish, when, "ok", ""]
+    for id in delivery {
+        list.push(mut last, clone(id))
+    }
+    list.push(mut out, take last)
+    out
+}
+
+fn history() -> List[List[List[String]]] {
+    let catalog = plan().hash
+    [
+        [["catalog", clone(catalog), clone(catalog)], ["scope", "store", "s", "i9", "1", "0", ""]],
+        batch("qualify", A, 1u64, NOW - 7200u64, 10000u64),
+        batch("ordinary", A, 2u64, NOW - 3600u64, 10000u64),
+        batch("ordinary", B, 3u64, NOW - 600u64, 12500u64),
+    ]
+}
+
+/// Seals `commits` into a ledger the way any writer with the state root could, without the
+/// replay a real commit runs first.
+fn seal(root: Dir, commits: List[List[List[String]]]) -> Result[(), String] waits {
+    ledger.index.prepare(root) ?=> |e| ledger.index.error_text(e)
+    let segments = std.dir.narrow(root, ledger.index.SEGMENTS) ?=> |e| host.durable.io_text(e)
+    let mut tip = string.new()
+    let mut sequence = 0u64
+    for records in commits {
+        sequence += 1u64
+        let s = ledger.segment.Segment(
+            sequence: sequence,
+            predecessor: clone(tip),
+            records: clone(records),
+        )
+        tip = ledger.segment.store(segments, s, false) ?=> |e| ledger.segment.error_text(e)
+    }
+    let mut h = ledger.index.empty_head()
+    h.generation = sequence
+    h.tip = tip
+    write(root, ledger.index.HEAD_NAME, ledger.index.render_head(h))
+}
+
+fn write(d: Dir, name: String, text: String) -> Result[(), String] waits {
+    std.file.write(d, name, string.as_bytes(text)) ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn read(d: Dir, name: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, name, 16777216u64) ?=> |_| "cannot read \(name)"
+    Ok(string.from_utf8(take raw) ?=> |_| "\(name) is not UTF-8")
+}
+
+fn submission(ticket: String) -> model.measurement.Submission {
+    model.measurement.Submission(
+        job: model.measurement.Job(
+            id: model.measurement.Id(
+                tier: "nightly",
+                family: "compile",
+                workload: "small",
+                metric: "cycles",
+                role: "head",
+            ),
+            revision: A,
+            kind: "compiler",
+            horizon_s: 7200u64,
+            inputs: model.measurement.Inputs(
+                runner: Some(hash("runner")),
+                fixtures: Some(hash("fixtures")),
+                artifact: Some(hash("artifact")),
+                oracle: Some(hash("oracle")),
+                flags: Some(hash("flags")),
+                grants: Some(hash("grants")),
+                peer: Some(hash("peer")),
+                machine: Some(hash("machine")),
+                host: Some("i9"),
+                cpus: Some("2-3"),
+                qualification: Some(hash("qualification")),
+                load_limit_milli: Some(250u64),
+                compiler: Some(hash("compiler")),
+                stdlib: Some(hash("stdlib")),
+                toolchain: Some(hash("toolchain")),
+            ),
+        ),
+        tick: "night",
+        ticket: clone(ticket),
+        planned_at: NOW,
+        result: model.measurement.Observation(
+            outcome: "ok",
+            tested_at: NOW,
+            value: Some("110"),
+            peer_value: Some("101"),
+            evidence: Some(hash("receipt")),
+            load_milli: Some(45u64),
+            qualified: true,
+            valid: true,
+            cause: "",
+        ),
+    )
+}
+
+/// A ledger of a qualified window and two nights, its published board and one planner claim.
+fn publish(d: Dir) -> Result[(), String] waits {
+    let root = std.dir.create_dir_all(d, "ledger") ?=> |e| host.durable.io_text(e)
+    let site = std.dir.create_dir_all(d, "site") ?=> |e| host.durable.io_text(e)
+    seal(root, history())?
+    let held = ledger.index.lock(root) ?=> |e| ledger.index.error_text(e)
+    let mut l = ledger.index.open(held, root) ?=> |e| ledger.index.error_text(e)
+    ledger.index.checkpoint(held, mut l) ?=> |e| ledger.index.error_text(e)
+    let service = control.publish.Service(
+        tick_exit: None,
+        units: [board.health.Unit(name: "nightly.service", failed: Some("failed"))],
+    )
+    let notes = board.board.SectionIn(
+        id: "notes",
+        title: "Notes",
+        updated_at: Some(NOW),
+        refusal: None,
+        lines: list.new(),
+    )
+    let p = control
+        .publish
+        .page(control.publish.input(
+        l.state,
+        plan().catalog.rows,
+        map.new(),
+        [notes],
+        service,
+        1u64,
+        NOW,
+    ))
+    control.publish.export(site, p)?
+    let page = control.publish.acknowledge(l.state, p, NOW)
+    ledger.index.commit(held, mut l, take page) ?=> |e| ledger.index.error_text(e)
+    let first = submission("")
+    let planned = control.planner.plan(
+        root,
+        model.measurement.Batch(tick: "night", jobs: [clone(first.job)]),
+        NOW,
+        false,
+    )?
+    let sub = submission(option.unwrap(clone(planned.rows[0u64].ticket)))
+    let _ = control.planner.checkpoint(root, sub, NOW)?
+    write(d, "claim.json", model.measurement.json(sub))
+}
+
+fn check(d: Dir) -> Result[verify.Report, String] waits {
+    let root = std.dir.narrow(d, "ledger") ?=> |e| host.durable.io_text(e)
+    let site = std.dir.narrow(d, "site") ?=> |e| host.durable.io_text(e)
+    Ok(verify.run(d, root, site, plan(), ["claim.json"]))
+}
+
+fn finding(code: String, subject: String, expected: String, actual: String) -> verify.Finding {
+    verify.Finding(
+        code: clone(code),
+        subject: clone(subject),
+        expected: clone(expected),
+        actual: clone(actual),
+    )
+}
+
+/// The recorded history with every field equal to `from` in records of `kind` made `to`.
+fn edited(kind: String, from: String, to: String) -> List[List[List[String]]] {
+    let mut all = history()
+    for i in 0u64 .. list.len(all) {
+        for j in 0u64 .. list.len(all[i]) {
+            if all[i][j][0u64] != kind {
+                continue
+            }
+            for k in 1u64 .. list.len(all[i][j]) {
+                if all[i][j][k] == from {
+                    all[i][j][k] = clone(to)
+                }
+            }
+        }
+    }
+    all
+}
+
+fn replace(d: Dir, name: String, from: String, to: String) -> Result[(), String] waits {
+    let text = read(d, name)?
+    write(d, name, swapped(text, from, to))
+}
+
+@test
+fn a_published_board_regenerates_exactly_from_its_ledger(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    publish(d)?
+    let r = check(d)?
+    assert(r.findings == list.new())
+    assert(r.verified && r.samples == 4u64 && r.samples_in_catalog == 4u64)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn resealed_raw_sample_tampers_are_rejected(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    publish(d)?
+    let root = std.dir.narrow(d, "ledger") ?=> |e| host.durable.io_text(e)
+    let night = "night-\(B)-\(NOW - 600u64)-3"
+    let window = "night-\(A)-\(NOW - 7200u64)-1"
+
+    seal(root, edited("sample", "12500", "9000"))?
+    let r = check(d)?
+    assert(
+        !r.verified
+            && list.len(r.findings) == 1u64
+            && r.findings[0u64].code == "sample-digest"
+            && r.findings[0u64].subject == "\(night)-sample store/point-read",
+    )
+
+    seal(root, edited("sample", hash("method"), "m1"))?
+    let r = check(d)?
+    refused(r, "method-digest", "\(night) store/point-read", "a SHA-256", "m1")?
+
+    let mut other = history()
+    let catalog = clone(other[0u64][0u64][1u64])
+    other[0u64][0u64][2u64] = hash("other rows")
+    seal(root, other)?
+    let r = check(d)?
+    refused(
+        r,
+        "workload-digest", "\(night) store/point-read",
+        catalog, "\(catalog) as \(hash("other rows"))",
+    )?
+
+    seal(root, edited("select", B, A))?
+    let r = check(d)?
+    assert(
+        r.findings
+            == [
+                finding(
+                    "source-digest", "\(night) store/point-read", "night-\(B)-\(NOW - 600u64)", "night-\(A)-\(NOW - 600u64)",
+                ),
+            ],
+    )
+
+    let mut dropped = history()
+    let mut kept: List[List[String]] = list.new()
+    for x in dropped[1u64] {
+        if x[1u64] != "\(window)-sampleb" {
+            list.push(mut kept, clone(x))
+        }
+    }
+    dropped[1u64] = clone(kept)
+    seal(root, dropped)?
+    let r = check(d)?
+    refused(r, "missing-sample", window, "\(window)-sampleb", "missing")?
+
+    let last = list.len(kept) - 1u64
+    let _ = list.pop(mut kept[last])
+    let first = clone(kept[2u64][4u64])
+    kept[last - 1u64][4u64] = first
+    dropped[1u64] = kept
+    seal(root, dropped)?
+    let r = check(d)?
+    assert(
+        r.findings
+            == [finding("arms", "\(window) store/point-read hirsel", "arms [a,b]", "arms [a]")],
+    )
+    drop(take root)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn a_truncated_segment_is_rejected(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    publish(d)?
+    let root = std.dir.narrow(d, "ledger") ?=> |e| host.durable.io_text(e)
+    let h = ledger.index.read_head(root) ?=> |e| ledger.index.error_text(e)
+    let name = "segments/\(h.tip)"
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(root, mut raw, name, 1048576u64) ?=> |_| "cannot read the tip"
+    list.truncate(mut raw, list.len(raw) / 2u64)
+    std.file.write(root, name, raw) ?=> |_| "cannot truncate the tip"
+    let r = check(d)?
+    assert(list.len(r.findings) == 1u64)
+    assert(r.findings[0u64].code == "segment" && r.findings[0u64].subject == h.tip)
+    drop(take root)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn a_checkpoint_of_other_records_is_rejected(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    publish(d)?
+    let root = std.dir.narrow(d, "ledger") ?=> |e| host.durable.io_text(e)
+    let mut h = ledger.index.read_head(root) ?=> |e| ledger.index.error_text(e)
+    let objects = std.dir.narrow(root, ledger.index.OBJECTS) ?=> |e| host.durable.io_text(e)
+    let mut flat: List[List[String]] = list.new()
+    for records in edited("sample", "12500", "9000") {
+        for x in records {
+            list.push(mut flat, clone(x))
+        }
+    }
+    let forged = ledger.fold.apply_all(ledger.fold.empty(), flat) ?=> |_| "forged records refused"
+    let data = ledger.index.encode_checkpoint(h.covers, ledger.snapshot.records(forged))
+    h.checkpoint = host.durable.put_object(objects, data) ?=> |e| host.durable.object_error_text(e)
+    write(root, ledger.index.HEAD_NAME, ledger.index.render_head(h))?
+    let r = check(d)?
+    assert(list.len(r.findings) == 1u64)
+    let f = r.findings[0u64]
+    assert(f.code == "checkpoint")
+    assert(string.contains(f.expected, "12500") && string.contains(f.actual, "9000"))
+    drop(take objects)
+    drop(take root)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn claimed_digests_and_results_must_match_the_recorded_attempt(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    publish(d)?
+    let clean = read(d, "claim.json")?
+    for part in ["compiler", "stdlib", "artifact", "fixtures"] {
+        write(d, "claim.json", swapped(clean, hash(part), hash("other \(part)")))?
+        let r = check(d)?
+        assert(list.len(r.findings) == 1u64 && r.findings[0u64].code == "claim-closure")
+    }
+    for (
+        part,
+        name,
+    ) in [
+        ("compiler", "compiler"),
+        ("stdlib", "runtime"),
+        ("artifact", "source"),
+        ("fixtures", "workload"),
+    ] {
+        write(d, "claim.json", swapped(clean, hash(part), ""))?
+        let r = check(d)?
+        assert(
+            r.findings == [finding("claim-digest", "claim.json \(name)", "a nonzero SHA-256", "")],
+        )
+    }
+    write(d, "claim.json", swapped(clean, "\"110\"", "\"90\""))?
+    let r = check(d)?
+    assert(r.findings == [finding("claim-result", "claim.json value", "110", "90")])
+    write(d, "claim.json", clean)?
+    let id = model.measurement.key(submission("").job.id)
+    replace(d, "ledger/measurements/\(id).json", "\"110\"", "\"90\"")?
+    let r = check(d)?
+    assert(list.len(r.findings) == 1u64 && r.findings[0u64].code == "measurement")
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn a_tampered_table_cell_names_the_cell_and_both_values(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    publish(d)?
+    let cell = "$.families[store].rows[store/point-read wall_ns].eligible"
+    let evidence = hash("receipt night-\(B)-\(NOW - 600u64)-3-sample")
+    let clean = read(d, "site/board.json")?
+    for (
+        key,
+        from,
+        to,
+    ) in [
+        ("value", "12500", "9000"),
+        ("commit", clone(B), clone(A)),
+        ("evidence", evidence, hash("other receipt")),
+    ] {
+        let was = "\"\(key)\":\"\(from)\""
+        write(d, "site/board.json", swapped(clean, was, "\"\(key)\":\"\(to)\""))?
+        let r = check(d)?
+        refused(r, "table", "board.json \(cell).\(key)", from, to)?
+    }
+    write(d, "site/board.json", clean)?
+    replace(d, "site/PERF.md", "store/point-read", "store/other-read")?
+    let r = check(d)?
+    assert(list.len(r.findings) == 1u64)
+    assert(string.starts_with(r.findings[0u64].subject, "PERF.md line "))
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}

@@ -1,0 +1,272 @@
+fn unit_text(u: model.wire.Unit) -> String {
+    match u {
+        Count => string.from("count"),
+        ByteCount => string.from("bytes"),
+        Nanoseconds => string.from("ns"),
+        Ratio => string.from("ratio"),
+    }
+}
+
+fn number(raw: String) -> model.wire.Number {
+    match ledger.segment.parse_u64(raw) {
+        Some(n) => Int(n),
+        None => Dec(clone(raw)),
+    }
+}
+
+fn schema_text(e: model.wire.SchemaError) -> String {
+    match e {
+        Undeclared(n) => "\(n) is not declared",
+        DuplicateMetric(n) => "\(n) appears twice",
+        NotInteger(n) => "\(n) is not an integer",
+        NotFinite(n) => "\(n) is not a finite number",
+        Negative(n) => "\(n) is negative",
+        ZeroValue(n) => "\(n) is zero",
+        MissingPeer(n, p) => "\(n) lacks its peer \(p)",
+        MissingRequired(n) => "\(n) is missing",
+        _ => string.from("invalid declaration"),
+    }
+}
+
+fn check_binding(
+    s: ledger.fold.State,
+    x: ledger.fold.Sample,
+    a: ledger.fold.Attempt,
+    mut out: List[Finding],
+) {
+    let what = "\(x.attempt) \(x.row)"
+    if !model.measurement.digest(Some(clone(x.evidence))) {
+        reject(mut out, "evidence-digest", what, "a SHA-256", x.evidence)
+    }
+    if !model.measurement.digest(Some(clone(x.contract))) {
+        reject(mut out, "method-digest", what, "a SHA-256", x.contract)
+    }
+    let Some(t) = map.get(s.tickets, a.ticket) else {
+        reject(mut out, "ticket", what, "a recorded ticket", a.ticket)
+        return
+    }
+    if !model.wire.is_commit(a.commit) {
+        reject(mut out, "source-digest", what, "a commit", a.commit)
+    }
+    let booked = match ledger.retain.unix(t.at) {
+        Some(at) => "\(t.booking)-\(a.commit)-\(at)",
+        None => string.from("a ticket time"),
+    }
+    if t.id != booked {
+        reject(mut out, "source-digest", what, t.id, booked)
+    }
+    if !string.starts_with(a.id, "\(t.id)-") {
+        reject(mut out, "attempt", what, "an attempt of \(t.id)", a.id)
+    }
+    let declared = match map.get(s.catalogs, a.catalog) {
+        Some(d) => clone(d),
+        None => string.from("missing"),
+    }
+    if a.catalog != t.catalog
+        || a.catalog != declared
+        || !model.measurement.digest(Some(clone(declared))) {
+        reject(mut out, "workload-digest", what, t.catalog, "\(a.catalog) as \(declared)")
+    }
+}
+
+fn check_metrics(
+    plan: control.plan.Plan,
+    x: ledger.fold.Sample,
+    a: ledger.fold.Attempt,
+    mut out: List[Finding],
+) {
+    let what = "\(x.attempt) \(x.row)"
+    if x.status != ledger.fold.COMPLETE {
+        return
+    }
+    if list.is_empty(x.metrics) {
+        reject(mut out, "metrics", what, "measured values", "none")
+    }
+    let mut ms: List[model.wire.Metric] = list.new()
+    for m in x.metrics {
+        let n = number(m.value)
+        if option.is_none(model.wire.approx(n)) {
+            reject(mut out, "metrics", "\(what) \(m.name)", "a number", m.value)
+        }
+        list.push(mut ms, model.wire.Metric(name: clone(m.name), value: n))
+    }
+    if a.catalog != plan.hash {
+        return
+    }
+    let Some(row) = model.catalog.row_by_id(plan.catalog.rows, x.row) else {
+        reject(mut out, "workload", what, "a declared row", x.row)
+        return
+    }
+    if row.route != a.suite || row.shard != a.shard || row.host_class != a.host_class {
+        reject(
+            mut out,
+            "workload",
+            what, "\(row.route) \(row.shard) \(row.host_class)", "\(a.suite) \(a.shard) \(a.host_class)",
+        )
+    }
+    if x.engine == "hirsel" {
+        if let Error(e) = model.wire.check_metrics(row.metrics, ms) {
+            reject(mut out, "metrics", what, "the row's declared metrics", schema_text(e))
+        }
+    }
+    for m in x.metrics {
+        if let Some(d) = model.wire.find_decl(row.metrics, m.name) {
+            if m.unit != unit_text(d.unit) {
+                reject(mut out, "metrics", "\(what) \(m.name)", unit_text(d.unit), m.unit)
+            }
+        }
+    }
+}
+
+fn check_arms(a: ledger.fold.Attempt, xs: List[ledger.fold.Sample], mut out: List[Finding]) {
+    let want: List[String] = if a.purpose == ledger.fold.ORDINARY {
+        [""]
+    } else if a.purpose == "qualify" {
+        ["a", "b"]
+    } else {
+        reject(mut out, "purpose", a.id, "ordinary or qualify", a.purpose)
+        return
+    }
+    let mut runs: Map[(String, String), (List[String], List[String])] = map.new()
+    for x in xs {
+        let k = (clone(x.row), clone(x.engine))
+        let (mut arms, mut methods) = match map.get(runs, k) {
+            Some(v) => clone(v),
+            None => (list.new(), list.new()),
+        }
+        list.push(mut arms, clone(x.arm))
+        if !list.contains(methods, x.contract) {
+            list.push(mut methods, clone(x.contract))
+        }
+        map.insert(mut runs, take k, (take arms, take methods))
+    }
+    for ((row, engine), (arms, methods)) in runs {
+        let mut have = clone(arms)
+        list.sort_ordered(mut have)
+        if have != want {
+            reject(
+                mut out,
+                "arms", "\(a.id) \(row) \(engine)", "arms [\(joined(want, ","))]", "arms [\(joined(have, ","))]",
+            )
+        }
+        if list.len(methods) != 1u64 {
+            reject(
+                mut out,
+                "method-digest", "\(a.id) \(row) \(engine)",
+                "one method for every arm",
+                joined(methods, " "),
+            )
+        }
+    }
+}
+
+fn check_finish(
+    s: ledger.fold.State,
+    a: ledger.fold.Attempt,
+    xs: List[ledger.fold.Sample],
+    retired: Map[String, String],
+    mut out: List[Finding],
+) {
+    let Some(f) = map.get(s.finishes, a.id) else {
+        if !list.is_empty(xs) {
+            reject(mut out, "finish", a.id, "a finish record", "missing")
+        }
+        return
+    }
+    if f.disposition != ledger.fold.COMPLETE {
+        return
+    }
+    if list.is_empty(f.delivery) {
+        reject(mut out, "missing-sample", a.id, "a delivered sample", "none")
+        return
+    }
+    let mut whole = true
+    let mut digests: List[String] = list.new()
+    let mut held: Map[String, bool] = map.new()
+    for x in xs {
+        map.insert(mut held, clone(x.event_id), true)
+        if !list.contains(f.delivery, x.event_id) {
+            reject(mut out, "undelivered-sample", a.id, "a delivery its finish lists", x.event_id)
+        }
+    }
+    for id in f.delivery {
+        if let Some(e) = map.get(s.events, id) {
+            list.push(mut digests, clone(e.digest))
+        }
+        if let Some(d) = map.get(retired, id) {
+            list.push(mut digests, clone(d))
+            whole = false
+        } else if !map.contains(held, id) {
+            reject(mut out, "missing-sample", a.id, id, "missing")
+            whole = false
+        }
+    }
+    match map.get(s.events, f.event_id) {
+        Some(e) => if !list.contains(digests, e.digest) {
+            reject(mut out, "finish-digest", a.id, "the digest of a delivered sample", e.digest)
+        },
+        None => reject(mut out, "finish", a.id, "a finish event", "missing"),
+    }
+    if whole {
+        check_arms(a, xs, mut out)
+    }
+}
+
+/// Checks every retained raw sample against the attempt, ticket, catalog and finish that
+/// declare it. Returns how many samples were checked, and how many of them against `plan`.
+pub fn samples(
+    s: ledger.fold.State,
+    plan: control.plan.Plan,
+    mut out: List[Finding],
+) -> (u64, u64) {
+    let mut of: Map[String, List[ledger.fold.Sample]] = map.new()
+    let mut count = 0u64
+    let mut current = 0u64
+    for (_, x) in s.samples {
+        let Some(a) = map.get(s.attempts, x.attempt) else {
+            reject(mut out, "attempt", x.event_id, "a recorded attempt", x.attempt)
+            continue
+        }
+        count += 1u64
+        if a.catalog == plan.hash {
+            current += 1u64
+        }
+        match map.get(s.events, x.event_id) {
+            Some(e) => if e.kind != "sample" || e.attempt != a.id || e.ticket != a.ticket {
+                reject(
+                    mut out,
+                    "event",
+                    x
+                        .event_id, "sample of \(a.id) under \(a.ticket)", "\(e.kind) of \(e.attempt) under \(e.ticket)",
+                )
+            },
+            None => reject(mut out, "event", x.event_id, "a recorded event", "missing"),
+        }
+        check_binding(s, x, a, mut out)
+        check_metrics(plan, x, a, mut out)
+        let mut xs = match map.get(of, a.id) {
+            Some(xs) => clone(xs),
+            None => list.new(),
+        }
+        list.push(mut xs, clone(x))
+        map.insert(mut of, clone(a.id), take xs)
+    }
+    if count == 0u64 {
+        reject(mut out, "missing-sample", "ledger", "raw samples", "none")
+    }
+    let mut retired: Map[String, String] = map.new()
+    for (_, r) in s.retired {
+        map.insert(mut retired, clone(r.event_id), clone(r.digest))
+    }
+    for (id, a) in s.attempts {
+        if a.fenced_at != None {
+            continue
+        }
+        let xs = match map.get(of, id) {
+            Some(xs) => clone(xs),
+            None => list.new(),
+        }
+        check_finish(s, a, xs, retired, mut out)
+    }
+    (count, current)
+}

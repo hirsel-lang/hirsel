@@ -701,3 +701,15 @@ pure-Hirsel `pkg-registry-driver`) and measure all 13 scheduled rows:
 Use `hirsel-perf inspect pkg-registry DIR_OR_JSONL` to validate and summarize
 a run, and `hirsel-perf run pkg-registry --evidence DIR --host HOST --commit SHA`
 to record verified evidence (containing `pkg-registry.jsonl` and `cpuinfo`).
+
+## Verify published claims
+
+`hirsel run tools/perf/verify --dir BASE -- LEDGER SITE [--claim SUBMISSION]...` reads a state root
+and a published site and changes neither. It replays every segment from the base, checks each raw
+sample against its recorded digest, ticket, catalog, arms and finish, then regenerates the site's
+current generation and requires the same bytes. Each `--claim` is a planner submission whose
+compiler, runtime, source and workload digests must match the recorded attempt. It prints one JSON
+report and exits 1 with the differing cells or digests on any mismatch.
+
+Unit failures, inbox sections and "no runner" reasons are not in the ledger. The report counts them
+as declared. A board published by a build with other rows does not regenerate.

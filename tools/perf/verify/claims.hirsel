@@ -1,0 +1,202 @@
+const MEASUREMENTS: String = "measurements"
+
+const CLAIM_MAX: u64 = 8388608u64
+
+const INPUT_MAX: u64 = 1073741824u64
+
+type Stored: codec {
+    checksum: String,
+    state: model.measurement.State
+}
+
+fn read_text(d: Dir, path: String, max: u64) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, max) ?=> |_| "unreadable"
+    Ok(string.from_utf8(take raw) ?=> |_| "not UTF-8")
+}
+
+/// Checks the name and checksum of every measurement state the planner keeps.
+pub fn measurements(root: Dir, mut out: List[Finding]) -> u64 waits {
+    let dir = match std.dir.narrow(root, MEASUREMENTS) {
+        Ok(d) => d,
+        Error(NotFound) => return 0u64,
+        Error(e) => {
+            reject(
+                mut out,
+                "measurement",
+                MEASUREMENTS,
+                "a readable directory",
+                host.durable.io_text(e),
+            )
+            return 0u64
+        },
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    if result.is_err(std.dir.list(dir, mut entries, None)) {
+        reject(mut out, "measurement", MEASUREMENTS, "a readable directory", "unreadable")
+        return 0u64
+    }
+    let mut count = 0u64
+    for e in entries {
+        if !string.ends_with(e.name, ".json") {
+            continue
+        }
+        count += 1u64
+        let stored: Result[Stored, String] = match read_text(dir, e.name, CLAIM_MAX) {
+            Ok(text) => model.measurement.decode(text),
+            Error(why) => Error(why),
+        }
+        match stored {
+            Ok(x) => {
+                let named = "\(model.measurement.key(x.state.id)).json"
+                if named != e.name {
+                    reject(mut out, "measurement", e.name, named, e.name)
+                } else if let Error(why) = ledger.measurements.load(dir, x.state.id) {
+                    reject(mut out, "measurement", e.name, "an intact state", why)
+                }
+            },
+            Error(why) => reject(mut out, "measurement", e.name, "an intact state", why),
+        }
+    }
+    count
+}
+
+fn resolved(d: Dir, x: Option[String]) -> Option[String] waits {
+    let value = x?
+    let Some(path) = string.strip_prefix(value, "file:") else {
+        return Some(clone(value))
+    }
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, path, INPUT_MAX) {
+        Ok(()) => Some(std.sha256.hex(raw)),
+        Error(_) => None,
+    }
+}
+
+/// Checks one submission claimed as a result: its digests resolve, and the ledger's own
+/// attempt for the same closure and revision recorded the claimed evidence and value.
+pub fn claim(d: Dir, root: Dir, path: String, mut out: List[Finding]) waits {
+    let decoded: Result[
+        model.measurement.Submission,
+        String,
+    ] = match read_text(d, path, CLAIM_MAX) {
+        Ok(text) => model.measurement.decode(text),
+        Error(why) => Error(why),
+    }
+    let mut sub = match take decoded {
+        Ok(take x) => take x,
+        Error(why) => {
+            reject(mut out, "claim", path, "a submission", why)
+            return
+        },
+    }
+    sub.job.inputs.runner = resolved(d, sub.job.inputs.runner)
+    sub.job.inputs.fixtures = resolved(d, sub.job.inputs.fixtures)
+    sub.job.inputs.artifact = resolved(d, sub.job.inputs.artifact)
+    sub.job.inputs.oracle = resolved(d, sub.job.inputs.oracle)
+    sub.job.inputs.flags = resolved(d, sub.job.inputs.flags)
+    sub.job.inputs.grants = resolved(d, sub.job.inputs.grants)
+    sub.job.inputs.peer = resolved(d, sub.job.inputs.peer)
+    sub.job.inputs.machine = resolved(d, sub.job.inputs.machine)
+    sub.job.inputs.qualification = resolved(d, sub.job.inputs.qualification)
+    sub.job.inputs.compiler = resolved(d, sub.job.inputs.compiler)
+    sub.job.inputs.stdlib = resolved(d, sub.job.inputs.stdlib)
+    sub.job.inputs.toolchain = resolved(d, sub.job.inputs.toolchain)
+    sub.result.evidence = resolved(d, sub.result.evidence)
+    let x = clone(sub.job.inputs)
+    let mut bound = true
+    for (
+        name,
+        value,
+    ) in [
+        ("compiler", clone(x.compiler)),
+        ("runtime", clone(x.stdlib)),
+        ("toolchain", clone(x.toolchain)),
+        ("source", clone(x.artifact)),
+        ("workload", clone(x.fixtures)),
+        ("runner", clone(x.runner)),
+        ("evidence", clone(sub.result.evidence)),
+    ] {
+        if !model.measurement.digest(value) {
+            bound = false
+            reject(
+                mut out,
+                "claim-digest", "\(path) \(name)",
+                "a nonzero SHA-256",
+                shown_option(value),
+            )
+        }
+    }
+    if !bound {
+        return
+    }
+    let closure = match model.measurement.closure(sub.job) {
+        Ok(c) => c,
+        Error(why) => {
+            reject(mut out, "claim-digest", path, "a complete closure", why)
+            return
+        },
+    }
+    let stored = match std.dir.narrow(root, MEASUREMENTS) {
+        Ok(dir) => ledger.measurements.load(dir, sub.job.id),
+        Error(e) => Error(host.durable.io_text(e)),
+    }
+    let state = match stored {
+        Ok(s) => s,
+        Error(why) => {
+            reject(mut out, "claim", path, "a recorded measurement", why)
+            return
+        },
+    }
+    let mut recorded: Option[model.measurement.Attempt] = None
+    for a in [clone(state.last_good), clone(state.latest)] {
+        if let Some(a) = a {
+            if recorded == None || a.closure == Some(clone(closure)) {
+                recorded = Some(clone(a))
+            }
+        }
+    }
+    let Some(a) = recorded else {
+        reject(mut out, "claim", path, "a recorded measurement", "none")
+        return
+    }
+    if a.closure != Some(clone(closure)) {
+        reject(
+            mut out,
+            "claim-closure", "\(path) compiler, runtime, source and workload",
+            shown_option(a.closure),
+            closure,
+        )
+        return
+    }
+    let got = clone(sub.result)
+    for (
+        name,
+        want,
+        have,
+    ) in [
+        ("revision", Some(clone(a.revision)), Some(clone(sub.job.revision))),
+        ("evidence", clone(a.result.evidence), clone(got.evidence)),
+        ("outcome", Some(clone(a.result.outcome)), Some(clone(got.outcome))),
+        ("value", clone(a.result.value), clone(got.value)),
+        ("peer value", clone(a.result.peer_value), clone(got.peer_value)),
+    ] {
+        if want != have {
+            reject(
+                mut out,
+                "claim-result", "\(path) \(name)",
+                shown_option(want),
+                shown_option(have),
+            )
+        }
+    }
+    let measured = a.result.outcome == "ok" || a.result.outcome == "regressed"
+    if !measured || !a.result.valid || !a.result.qualified || a.result.value == None {
+        reject(
+            mut out,
+            "claim-result",
+            path,
+            "a valid and qualified measurement", "\(a.result.outcome) \(a.result.cause)",
+        )
+    }
+}

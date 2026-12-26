@@ -1,0 +1,342 @@
+const TABLE_MAX: u64 = 268435456u64
+
+const CONTENTS_MAX: u64 = 16777216u64
+
+const NO_RUNNER: String = "no runner: "
+
+/// What the board states that no ledger record holds. The verifier takes it as declared and
+/// counts it; everything else on the board is regenerated.
+type Declared {
+    generation: u64,
+    now: u64,
+    sections: List[board.board.SectionIn],
+    units: List[board.health.Unit],
+    no_runner: Map[String, String]
+}
+
+pub type Tables: codec {
+    generation: u64,
+    lines: u64,
+    declared_sections: u64,
+    declared_units: u64,
+    declared_no_runner: u64
+}
+
+fn items[in r](x: std.json.Json in r, name: String) -> Result[u64, std.json.FieldError] {
+    let xs = std.json.array_field(x, name)?
+    Ok(option.unwrap_or(std.json.array_len(xs), 0u64))
+}
+
+fn declared[in r](x: std.json.Json in r) -> Result[Declared, std.json.FieldError] {
+    let mut out = Declared(
+        generation: std.json.u64_field(x, "generation")?,
+        now: std.json.u64_field(x, "now")?,
+        sections: list.new(),
+        units: list.new(),
+        no_runner: map.new(),
+    )
+    let health = std.json.array_field(x, "health")?
+    for i in 0u64 .. items(x, "health")? {
+        if let Some(f) = std.json.array_get(health, i) {
+            if std.json.text_field(f, "code")? == "unit" {
+                let text = std.json.text_field(f, "text")?
+                if let Some(at) = string.find(text, 0u64, " failed: ") {
+                    list.push(
+                        mut out.units,
+                        board.health.Unit(
+                            name: string.from(string.slice(text, 0u64, at)),
+                            failed: Some(string
+                                .from(string.slice(text, at + 9u64, string.byte_len(text)))),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    let sections = std.json.array_field(x, "sections")?
+    for i in 0u64 .. items(x, "sections")? {
+        if let Some(s) = std.json.array_get(sections, i) {
+            let read = board.json.read_section(s)?
+            if read.id != "nightly" && read.id != "clock" {
+                list.push(mut out.sections, take read)
+            }
+        }
+    }
+    let families = std.json.array_field(x, "families")?
+    for i in 0u64 .. items(x, "families")? {
+        if let Some(f) = std.json.array_get(families, i) {
+            let rows = std.json.array_field(f, "rows")?
+            for k in 0u64 .. items(f, "rows")? {
+                if let Some(r) = std.json.array_get(rows, k) {
+                    let why = std.json.text_field(r, "why")?
+                    if let Some(reason) = string.strip_prefix(why, NO_RUNNER) {
+                        map.insert(
+                            mut out.no_runner,
+                            std.json.text_field(r, "id")?,
+                            string.from(reason),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_declared(text: String) -> Option[Declared] {
+    region r {
+        match std.json.parse(r, text) {
+            Ok(doc) => result.ok(declared(doc)),
+            Error(_) => None,
+        }
+    }
+}
+
+pub fn current(site: Dir) -> Result[u64, String] waits {
+    let text = read_text(site, control.publish.CURRENT, 64u64)?
+    let Some(g) = ledger.segment.parse_u64(string.trim(text)) else {
+        return Error("not a generation")
+    }
+    Ok(g)
+}
+
+fn image_of(images: Dir, evidence: Option[String]) -> Option[host.image.Contents] waits {
+    let name = evidence?
+    let Ok(text) = read_text(images, name, CONTENTS_MAX) else {
+        return None
+    }
+    result.ok(host.image.parse_contents(text))
+}
+
+fn regenerate(
+    root: Dir,
+    rows: List[model.catalog.Row],
+    s: ledger.fold.State,
+    d: Declared,
+) -> board.board.Input waits {
+    let tick = match map.get(s.cursors, "tick") {
+        Some(t) => Some(clone(t)),
+        None => None,
+    }
+    let service = control.publish.Service(tick_exit: tick, units: clone(d.units))
+    let mut i = control.publish.input(
+        s,
+        rows,
+        d.no_runner,
+        d.sections,
+        service,
+        d.generation,
+        d.now,
+    )
+    let images = std.dir.narrow(root, "images")
+    for k in 0u64 .. list.len(i.families) {
+        if i.families[k].id == suites.systems.ROUTE {
+            i.families[k].notes = [string.from(suites.pair.RSA_CAVEAT)]
+        }
+        for r in 0u64 .. list.len(i.families[k].rows) {
+            if i.families[k].rows[r].metric != "size_total" {
+                continue
+            }
+            if let (Ok(dir), Some(e)) = (images, i.families[k].rows[r].eligible) {
+                if let (
+                    Some(before),
+                    Some(after),
+                ) = (image_of(dir, e.baseline_evidence), image_of(dir, e.evidence)) {
+                    let mut grown = clone(e)
+                    grown.grew = host.artifact.grew(before, after, 3u64)
+                    i.families[k].rows[r].eligible = Some(take grown)
+                }
+            }
+        }
+    }
+    i
+}
+
+fn scalar(x: std.json.Json) -> String {
+    match x {
+        Null => string.from("null"),
+        False => string.from("false"),
+        True => string.from("true"),
+        Num(n) => string.from(text.as_string(n)),
+        Str(s) => string.from(text.as_string(s)),
+        Arr(xs) => "an array of \(option.unwrap_or(std.json.array_len(x), 0u64))",
+        Obj(_) => string.from("an object"),
+    }
+}
+
+fn label(x: std.json.Json, i: u64) -> String {
+    let Ok(id) = std.json.text_field(x, "id") else {
+        return "\(i)"
+    }
+    match std.json.text_field(x, "metric") {
+        Ok(m) => "\(id) \(m)",
+        Error(_) => id,
+    }
+}
+
+fn differ(name: String, path: String, a: std.json.Json, b: std.json.Json, mut out: List[Finding]) {
+    if list.len(out) >= FINDINGS_MAX {
+        return
+    }
+    match (a, b) {
+        (Obj(xs), Obj(ys)) => {
+            for x in xs {
+                let at = "\(path).\(text.as_string(x.key))"
+                match std.json.find(ys, text.as_string(x.key)) {
+                    Some(y) => differ(name, at, x.value, y, mut out),
+                    None => reject(mut out, "table", "\(name) \(at)", scalar(x.value), "missing"),
+                }
+            }
+            for y in ys {
+                if option.is_none(std.json.find(xs, text.as_string(y.key))) {
+                    reject(
+                        mut out,
+                        "table", "\(name) \(path).\(text.as_string(y.key))",
+                        "missing",
+                        scalar(y.value),
+                    )
+                }
+            }
+        },
+        (Arr(xs), Arr(ys)) => {
+            let n = option.unwrap_or(std.json.array_len(a), 0u64)
+            let m = option.unwrap_or(std.json.array_len(b), 0u64)
+            if n != m {
+                reject(mut out, "table", "\(name) \(path)", scalar(a), scalar(b))
+            }
+            for i in 0u64 .. order.min(n, m) {
+                if let (Some(x), Some(y)) = (std.json.array_get(a, i), std.json.array_get(b, i)) {
+                    differ(name, "\(path)[\(label(x, i))]", x, y, mut out)
+                }
+            }
+        },
+        _ => {
+            let want = scalar(a)
+            let have = scalar(b)
+            if want != have {
+                reject(mut out, "table", "\(name) \(path)", want, have)
+            }
+        },
+    }
+}
+
+fn line_at(s: String, at: u64) -> String {
+    if at >= string.byte_len(s) {
+        return "end of file"
+    }
+    let end = option.unwrap_or(string.find(s, at, "\n"), string.byte_len(s))
+    string.from(string.slice(s, at, end))
+}
+
+fn differ_lines(name: String, want: String, have: String, mut out: List[Finding]) {
+    let mut at = 0u64
+    let mut n = 1u64
+    while at < string.byte_len(want) && line_at(want, at) == line_at(have, at) {
+        let Some(end) = string.find(want, at, "\n") else {
+            break
+        }
+        at = end + 1u64
+        n += 1u64
+    }
+    reject(mut out, "table", "\(name) line \(n)", line_at(want, at), line_at(have, at))
+}
+
+fn compare(name: String, want: String, have: String, mut out: List[Finding]) {
+    if want == have {
+        return
+    }
+    let before = list.len(out)
+    if string.ends_with(name, ".json") {
+        region r {
+            match (std.json.parse(r, want), std.json.parse(r, have)) {
+                (Ok(a), Ok(b)) => differ(name, "$", a, b, mut out),
+                _ => reject(mut out, "table", name, "a JSON document", "malformed JSON"),
+            }
+        }
+    }
+    if list.len(out) == before {
+        differ_lines(name, want, have, mut out)
+    }
+}
+
+/// Regenerates every published file of the site's current generation from the replayed ledger
+/// and requires the emitted bytes.
+pub fn tables(
+    root: Dir,
+    site: Dir,
+    plan: control.plan.Plan,
+    l: Replayed,
+    generation: u64,
+    mut out: List[Finding],
+) -> Option[Tables] waits {
+    let dir = control.publish.generation_dir(generation)
+    let mut emitted: List[(String, String)] = list.new()
+    for file in [
+        control.publish.BOARD_JSON,
+        control.publish.ALERTS_JSON,
+        control.publish.PERF_MD,
+        control.publish.INDEX_HTML,
+    ] {
+        for name in ["\(file)", "\(dir)/\(file)"] {
+            match read_text(site, name, TABLE_MAX) {
+                Ok(text) => list.push(mut emitted, (clone(name), take text)),
+                Error(why) => {
+                    reject(mut out, "table-file", name, "an emitted table", why)
+                    return None
+                },
+            }
+        }
+    }
+    let Some(d) = read_declared(emitted[0u64].1) else {
+        reject(mut out, "table-file", emitted[0u64].0, "a board document", "malformed board")
+        return None
+    }
+    if d.generation != generation {
+        reject(mut out, "table", "board.json $.generation", "\(generation)", "\(d.generation)")
+        return None
+    }
+    match l.page_at {
+        Some(at) => if at != control.publish.stamp(d.now) {
+            reject(mut out, "table", "board.json $.now", at, control.publish.stamp(d.now))
+            return None
+        },
+        None => {
+            let next = control.publish.next_generation(l.state)
+            if generation != next {
+                reject(mut out, "page", "CURRENT", "\(next)", "\(generation)")
+                return None
+            }
+        },
+    }
+    let mut rows: List[model.catalog.Row] = list.new()
+    for r in plan.catalog.rows {
+        if r.kind == PerfRow {
+            list.push(mut rows, clone(r))
+        }
+    }
+    let i = regenerate(root, rows, l.rendered, d)
+    let p = control.publish.page(i)
+    let mut lines = 0u64
+    for f in i.families {
+        for r in f.rows {
+            lines += 1u64
+            if let (Some(why), Some(e)) = (r.no_runner, r.eligible) {
+                if e.standing == Compared {
+                    reject(mut out, "no-runner", "\(r.id) \(r.metric)", e.verdict, why)
+                }
+            }
+        }
+    }
+    let want = [clone(p.board), clone(p.alerts), clone(p.markdown), clone(p.html)]
+    for k in 0u64 .. list.len(emitted) {
+        let (name, have) = emitted[k]
+        compare(name, want[k / 2u64], have, mut out)
+    }
+    Some(Tables(
+        generation: generation,
+        lines: lines,
+        declared_sections: list.len(d.sections),
+        declared_units: list.len(d.units),
+        declared_no_runner: map.len(d.no_runner),
+    ))
+}

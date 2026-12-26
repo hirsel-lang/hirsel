@@ -1,0 +1,200 @@
+pub type Replayed {
+    head: ledger.index.Head,
+    state: ledger.fold.State,
+    segments: u64,
+    /// The state the published generation was rendered from: the one its page record follows,
+    /// or the tip when no record acknowledges it.
+    rendered: ledger.fold.State,
+    /// The page record's time, or None when no record acknowledges the generation.
+    page_at: Option[String]
+}
+
+fn page_index(s: ledger.segment.Segment, generation: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(s.records) {
+        let r = s.records[i]
+        if r[0u64] == "page" && r[1u64] == "\(generation)" {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn check_checkpoint(
+    objects: Dir,
+    h: ledger.index.Head,
+    s: ledger.fold.State,
+    mut out: List[Finding],
+) waits {
+    let data = match host.durable.get_object(objects, h.checkpoint, ledger.index.CHECKPOINT_MAX) {
+        Ok(d) => d,
+        Error(e) => {
+            reject(
+                mut out,
+                "checkpoint",
+                h.checkpoint,
+                "a readable object",
+                host.durable.object_error_text(e),
+            )
+            return
+        },
+    }
+    let Some((covers, records)) = ledger.index.decode_checkpoint(data) else {
+        reject(mut out, "checkpoint", h.checkpoint, "a canonical checkpoint", "undecodable records")
+        return
+    }
+    if covers != h.covers {
+        reject(mut out, "checkpoint", h.checkpoint, "covers \(h.covers)", "covers \(covers)")
+        return
+    }
+    let replayed = ledger.snapshot.records(s)
+    if records != replayed {
+        let mut at = 0u64
+        while at < list.len(records) && at < list.len(replayed) && records[at] == replayed[at] {
+            at += 1u64
+        }
+        let want = record_at(replayed, at)
+        let have = record_at(records, at)
+        let mut k = 0u64
+        while k < list.len(want) && k < list.len(have) && want[k] == have[k] {
+            k += 1u64
+        }
+        reject(
+            mut out,
+            "checkpoint", "\(h.checkpoint) record \(at) field \(k)",
+            field_at(want, k),
+            field_at(have, k),
+        )
+    }
+}
+
+fn record_at(records: List[List[String]], i: u64) -> List[String] {
+    if i < list.len(records) {
+        clone(records[i])
+    } else {
+        list.new()
+    }
+}
+
+fn field_at(record: List[String], i: u64) -> String {
+    if i < list.len(record) {
+        clone(record[i])
+    } else {
+        "missing"
+    }
+}
+
+fn sample_digest(r: List[String]) -> String {
+    std.sha256.hex(string.as_bytes(joined(r, "\t")))
+}
+
+/// Replays every segment from the base, so a checkpoint never stands in for the records it
+/// covers. None when the chain itself cannot be read.
+pub fn replay(
+    root: Dir,
+    generation: Option[u64],
+    mut out: List[Finding],
+) -> Option[Replayed] waits {
+    let h = match ledger.index.read_head(root) {
+        Ok(h) => h,
+        Error(e) => {
+            reject(mut out, "head", "HEAD", "a readable head", ledger.index.error_text(e))
+            return None
+        },
+    }
+    if string.is_empty(h.tip) {
+        reject(mut out, "head", "HEAD", "a committed segment", "empty ledger")
+        return None
+    }
+    let (
+        Ok(segments),
+        Ok(objects),
+    ) = (
+        std.dir.narrow(root, ledger.index.SEGMENTS),
+        std.dir.narrow(root, ledger.index.OBJECTS),
+    ) else {
+        reject(mut out, "head", "ledger", "segments and objects directories", "missing")
+        return None
+    }
+    let mut chain: List[(String, ledger.segment.Segment)] = list.new()
+    let mut name = clone(h.tip)
+    while !string.is_empty(name) {
+        let s = match ledger.segment.load(segments, name) {
+            Ok(s) => s,
+            Error(e) => {
+                reject(mut out, "segment", name, "an intact segment", ledger.segment.error_text(e))
+                return None
+            },
+        }
+        let next = clone(s.predecessor)
+        list.push(mut chain, (take name, take s))
+        name = next
+    }
+    let total = list.len(chain)
+    let mut page: Option[u64] = None
+    let mut page_at: Option[String] = None
+    if let Some(g) = generation {
+        for i in 0u64 .. total {
+            let (at, s) = chain[i]
+            if let Some(k) = page_index(s, g) {
+                if k != 0u64 {
+                    reject(
+                        mut out,
+                        "page", "generation \(g)",
+                        "a page record opening its own segment", "compacted into \(at)",
+                    )
+                    return None
+                }
+                page = Some(i)
+                page_at = Some(clone(s.records[0u64][2u64]))
+                break
+            }
+        }
+    }
+    let mut state = ledger.fold.empty()
+    let mut rendered: Option[ledger.fold.State] = None
+    let mut covered = string.is_empty(h.checkpoint)
+    let mut i = total
+    while i > 0u64 {
+        i -= 1u64
+        if page == Some(i) {
+            rendered = Some(clone(state))
+        }
+        let (at, s) = chain[i]
+        for k in 0u64 .. list.len(s.records) {
+            let r = s.records[k]
+            if let Error(e) = ledger.fold.apply(mut state, r) {
+                reject(
+                    mut out,
+                    "replay", "\(at) record \(k)",
+                    "a record the ledger accepts",
+                    ledger.fold.error_text(e),
+                )
+                return None
+            }
+            if r[0u64] == "sample" {
+                let got = sample_digest(r)
+                let bound = match map.get(state.events, r[1u64]) {
+                    Some(e) => clone(e.digest),
+                    None => string.from("missing"),
+                }
+                if got != bound {
+                    reject(mut out, "sample-digest", "\(r[1u64]) \(r[2u64])", bound, got)
+                }
+            }
+        }
+        if !covered && at == h.covers {
+            covered = true
+            check_checkpoint(objects, h, state, mut out)
+        }
+    }
+    if !covered {
+        reject(mut out, "checkpoint", h.checkpoint, "covers a segment of the chain", h.covers)
+    }
+    Some(Replayed(
+        head: h,
+        state: clone(state),
+        segments: total,
+        rendered: option.unwrap_or(take rendered, clone(state)),
+        page_at: take page_at,
+    ))
+}
