@@ -427,3 +427,224 @@ fn every_live_ownership_anchor_rewrites_once_at_either_body_boundary() -> Result
     }
     Ok(())
 }
+
+/// Every registered compiler mutant has distinct names, non-empty exact laws, and an anchor
+/// that rewrites uniquely at either body boundary and fails closed after drift.
+@test
+fn every_registered_compiler_mutant_is_well_formed_and_rewrites_once() -> Result[(), String] {
+    let mut names: List[String] = []
+    for r in ownership_rules() {
+        assert(!list.contains(names, r.name))
+        list.push(mut names, clone(r.name))
+    }
+    for catalog in ["typecheck", "coreir"] {
+        let rules = catalog_rules(catalog)
+        assert(list.len(rules) >= 4)
+        for r in rules {
+            assert(r.catalog == catalog)
+            assert(!list.is_empty(r.exact))
+            assert(!list.contains(names, r.name))
+            list.push(mut names, clone(r.name))
+            let head = "fn \(r.function)() {\n    let untouched = true\n"
+            let mid = "\(head)\(r.before)\n    return untouched\n}\n"
+            let edited_mid = edit_compiler_rule(mid, r)?
+            assert(edited_mid == "\(head)\(r.after)\n    return untouched\n}\n")
+            assert(result.is_err(edit_compiler_rule(edited_mid, r)))
+            let final = "\(head)    return untouched\n\(r.before)\n}\n"
+            let edited_final = edit_compiler_rule(final, r)?
+            assert(edited_final == "\(head)    return untouched\n\(r.after)\n}\n")
+        }
+    }
+    Ok(())
+}
+
+/// `--target` selection (`ownership`, `typecheck`, `coreir`, `all`, unknown-target rejection)
+/// and diff-scoped filtering (`--changed` / `--changed-file`) behave deterministically.
+@test
+fn target_selection_and_diff_scoping_are_deterministic() -> Result[(), String] {
+    let o_tc = options(["--target", "typecheck", "--enforce", "-j", "3"])?
+    assert(
+        o_tc.target == "typecheck" && o_tc.enforce && o_tc.jobs == 3 && list.is_empty(o_tc.changed),
+    )
+
+    let o_cf = options([
+        "--target",
+        "all",
+        "--changed-file",
+        "./compiler/hirsel-compiler/patterns.hirsel",
+        "--changed",
+        "ir_validate_inst_operands",
+    ])?
+    assert(o_cf.target == "all" && list.len(o_cf.changed) == 2)
+
+    let o_own = options(["--target", "ownership", "--changed", "set_prov", "--remote"])?
+    assert(o_own.target == "ownership" && o_own.remote && o_own.changed == ["set_prov"])
+
+    assert(result.is_err(options(["--target", "ownership", "--private-store"])))
+    assert(result.is_err(options(["--target", "store-s3fifo", "--changed", "s3fifo_step"])))
+    assert(result.is_err(options(["--target"])))
+    assert(result.is_err(options(["--changed-file"])))
+
+    let own_all = select_compiler_target("ownership", [])?
+    assert(
+        list.len(own_all.ownership) == list.len(ownership_rules())
+            && list.is_empty(own_all.typecheck)
+            && list.is_empty(own_all.coreir),
+    )
+    let tc_all = select_compiler_target("typecheck", [])?
+    assert(
+        list.is_empty(tc_all.ownership)
+            && list.len(tc_all.typecheck) == list.len(typecheck_rules())
+            && list.is_empty(tc_all.coreir),
+    )
+    let ir_all = select_compiler_target("coreir", [])?
+    assert(
+        list.is_empty(ir_all.ownership)
+            && list.is_empty(ir_all.typecheck)
+            && list.len(ir_all.coreir) == list.len(coreir_rules()),
+    )
+    let both_all = select_compiler_target("all", [])?
+    assert(
+        list.len(both_all.ownership) == list.len(ownership_rules())
+            && list.len(both_all.typecheck) == list.len(typecheck_rules())
+            && list.len(both_all.coreir) == list.len(coreir_rules()),
+    )
+
+    // Diff-scoping maps changed files across catalogs without duplicating rules.
+    let only_tc = select_compiler_target(
+        "all",
+        [
+            "./compiler/hirsel-compiler/patterns.hirsel",
+            "compiler/hirsel-compiler/patterns.hirsel",
+            "README.md",
+        ],
+    )?
+    assert(
+        list.is_empty(only_tc.ownership)
+            && list.len(only_tc.typecheck) == 1
+            && only_tc.typecheck[0].name == "match_exhaustiveness_skip"
+            && list.is_empty(only_tc.coreir),
+    )
+
+    let mixed = select_compiler_target(
+        "all",
+        [
+            "compiler/hirsel-code-admission/core_facts.hirsel",
+            "compiler/hirsel-compiler/ir.hirsel",
+            "no_alloc",
+        ],
+    )?
+    assert(list.len(mixed.ownership) == 1 && mixed.ownership[0].name == "check_access_overlap")
+    assert(list.len(mixed.typecheck) == 1 && mixed.typecheck[0].name == "noalloc_allocation_bypass")
+    assert(
+        list.len(mixed.coreir) == 2
+            && mixed.coreir[0].name == "ir_validate_inst_operands"
+            && mixed.coreir[1].name == "ir_validate_edge_transfers",
+    )
+
+    // Unknown targets and unmatched diff selections fail closed.
+    assert(result.is_err(select_compiler_target("unknown-target", [])))
+    assert(result.is_err(select_compiler_target("typecheck", ["unrelated.hirsel"])))
+    assert(result.is_err(select_compiler_target("coreir", ["unrelated.hirsel"])))
+    assert(result.is_err(select_compiler_target("all", ["unrelated.hirsel"])))
+    Ok(())
+}
+
+/// Compiler rule editing handles visibility/generic headers and fails closed on drift or ambiguity.
+@test
+fn compiler_rule_editing_fails_closed_on_drift_and_ambiguity() -> Result[(), String] {
+    let r = CompilerRule(
+        catalog: "typecheck",
+        workspace: "compiler",
+        package: "hirsel-compiler",
+        file: "demo.hirsel",
+        function: "guard_fn",
+        name: "demo_guard",
+        description: "skip guard",
+        before: "    if !ok {",
+        after: "    if false && !ok {",
+        grants: [],
+        exact: ["local/hirsel_compiler@0/laws/demo"],
+    )
+    for header in [
+        "fn guard_fn(ok: bool) -> bool {\n",
+        "pub fn guard_fn(ok: bool) -> bool {\n",
+        "pkg fn guard_fn[T](ok: bool) -> bool {\n",
+    ] {
+        let src = "\(header)    if !ok {\n        return false\n    }\n    true\n}\n"
+        let edited = edit_compiler_rule(src, r)?
+        assert(
+            edited == "\(header)    if false && !ok {\n        return false\n    }\n    true\n}\n",
+        )
+        // Re-applying after drift fails closed.
+        assert(result.is_err(edit_compiler_rule(edited, r)))
+    }
+    // Missing function, duplicate function, wrong function, duplicate anchor, and unchanged edit.
+    assert(result.is_err(edit_compiler_rule("fn other(ok: bool) {\n    if !ok {}\n}\n", r)))
+    let dup_fn = "fn guard_fn() {\n    if !ok {}\n}\npub fn guard_fn() {\n    if !ok {}\n}\n"
+    assert(result.is_err(edit_compiler_rule(dup_fn, r)))
+    let dup_anchor = "fn guard_fn(ok: bool) {\n    if !ok {\n    }\n    if !ok {\n    }\n}\n"
+    assert(result.is_err(edit_compiler_rule(dup_anchor, r)))
+    let mut unchanged = clone(r)
+    unchanged.after = clone(r.before)
+    assert(result
+        .is_err(edit_compiler_rule("fn guard_fn(ok: bool) {\n    if !ok {\n    }\n}\n", unchanged)))
+    Ok(())
+}
+
+/// Surviving mutants fail `--enforce` with a clear report, killed mutants pass, and inconclusive
+/// outcomes (unviable, timed out, crashed) abort the catalog.
+@test
+fn compiler_catalog_verdict_enforces_survivors_and_rejects_inconclusive() -> Result[(), String] {
+    let all_tc = typecheck_rules()
+    let pair: List[CompilerRule] = [clone(all_tc[0]), clone(all_tc[1])]
+
+    let (
+        killed_report,
+        killed_pass,
+    ) = summarize_compiler_catalog("typecheck", pair, [(Killed, "law_a"), (Killed, "law_b")], true)?
+    assert(killed_pass)
+    assert(string.contains(killed_report, "KILLED \(pair[0].name) (law_a)"))
+    assert(string.contains(killed_report, "KILLED \(pair[1].name) (law_b)"))
+    assert(string.contains(
+        killed_report,
+        "typecheck: killed=2 survived=0 total=2 kill_rate=100.0%",
+    ))
+
+    let (
+        surv_report,
+        surv_enforced,
+    ) = summarize_compiler_catalog("typecheck", pair, [(Killed, "law_a"), (Survived, "")], true)?
+    assert(!surv_enforced)
+    assert(string.contains(surv_report, "SURVIVED \(pair[1].name)"))
+    assert(string.contains(surv_report, "typecheck: killed=1 survived=1 total=2 kill_rate=50.0%"))
+
+    let (
+        _,
+        surv_advisory,
+    ) = summarize_compiler_catalog("typecheck", pair, [(Killed, "law_a"), (Survived, "")], false)?
+    assert(surv_advisory)
+
+    assert(result
+        .is_err(summarize_compiler_catalog(
+        "typecheck",
+        pair,
+        [(Killed, "law_a"), (Unviable, "syntax error")],
+        true,
+    )))
+    assert(result
+        .is_err(summarize_compiler_catalog(
+        "typecheck",
+        pair,
+        [(Killed, "law_a"), (TimedOut, "law_b")],
+        true,
+    )))
+    assert(result
+        .is_err(summarize_compiler_catalog(
+        "typecheck",
+        pair,
+        [(Killed, "law_a"), (Crashed, "law_b")],
+        true,
+    )))
+    Ok(())
+}

@@ -1,0 +1,539 @@
+// Curated compiler mutation engine: target selection, diff-scoping, anchor-drift checks,
+// isolated workspace execution, and kill/survivor verdict reporting.
+
+const COMPILER_WORKSPACE: String = "compiler"
+
+const COMPILER_PACKAGE: String = "hirsel-compiler"
+
+type CompilerRule {
+    catalog: String,
+    workspace: String,
+    package: String,
+    file: String,
+    function: String,
+    name: String,
+    description: String,
+    before: String,
+    after: String,
+    grants: List[String],
+    exact: List[String],
+}
+
+type CompilerSelection {
+    ownership: List[Rule],
+    typecheck: List[CompilerRule],
+    coreir: List[CompilerRule],
+}
+
+fn is_compiler_target(name: String) -> bool {
+    name == "ownership" || name == "typecheck" || name == "coreir" || name == "all"
+}
+
+fn normalize_selector(raw: String) -> String {
+    let mut s = string.from(string.trim(raw))
+    while let Some(rest) = string.strip_prefix(s, "./") {
+        s = string.from(rest)
+    }
+    s
+}
+
+fn normalized_selectors(changed: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for item in changed {
+        let s = normalize_selector(item)
+        if !string.is_empty(s) && !list.contains(out, s) {
+            list.push(mut out, take s)
+        }
+    }
+    out
+}
+
+fn compiler_rule_path(r: CompilerRule) -> String {
+    "\(r.workspace)/\(r.package)/\(r.file)"
+}
+
+fn compiler_rule_matches(r: CompilerRule, selectors: List[String]) -> bool {
+    list.contains(selectors, r.name)
+        || list.contains(selectors, r.function)
+        || list.contains(selectors, compiler_rule_path(r))
+        || list.contains(selectors, r.file)
+}
+
+fn catalog_rules(catalog: String) -> List[CompilerRule] {
+    if catalog == "typecheck" {
+        typecheck_rules()
+    } else if catalog == "coreir" {
+        coreir_rules()
+    } else {
+        []
+    }
+}
+
+fn selected_compiler_rules(catalog: String, changed: List[String]) -> List[CompilerRule] {
+    let all = catalog_rules(catalog)
+    if list.is_empty(changed) {
+        return all
+    }
+    let selectors = normalized_selectors(changed)
+    let mut selected: List[CompilerRule] = []
+    for r in all {
+        if compiler_rule_matches(r, selectors) {
+            list.push(mut selected, clone(r))
+        }
+    }
+    selected
+}
+
+fn select_compiler_target(
+    target: String,
+    changed: List[String],
+) -> Result[CompilerSelection, String] {
+    if target == "ownership" {
+        let rules = if list.is_empty(changed) {
+            ownership_rules()
+        } else {
+            selected_rules(changed)
+        }
+        if list.is_empty(rules) {
+            return Error("no ownership rules selected by \(joined(changed))")
+        }
+        return Ok(CompilerSelection(ownership: take rules, typecheck: [], coreir: []))
+    }
+    if target == "typecheck" {
+        let rules = selected_compiler_rules("typecheck", changed)
+        if list.is_empty(rules) {
+            return Error("no typecheck rules selected by \(joined(changed))")
+        }
+        return Ok(CompilerSelection(ownership: [], typecheck: take rules, coreir: []))
+    }
+    if target == "coreir" {
+        let rules = selected_compiler_rules("coreir", changed)
+        if list.is_empty(rules) {
+            return Error("no coreir rules selected by \(joined(changed))")
+        }
+        return Ok(CompilerSelection(ownership: [], typecheck: [], coreir: take rules))
+    }
+    if target == "all" {
+        let own = if list.is_empty(changed) {
+            ownership_rules()
+        } else {
+            selected_rules(changed)
+        }
+        let tc = selected_compiler_rules("typecheck", changed)
+        let ir = selected_compiler_rules("coreir", changed)
+        if list.is_empty(own) && list.is_empty(tc) && list.is_empty(ir) {
+            return Error("no compiler rules selected by \(joined(changed))")
+        }
+        return Ok(CompilerSelection(ownership: take own, typecheck: take tc, coreir: take ir))
+    }
+    Error("unknown target \(target)")
+}
+
+fn edit_compiler_rule(source: String, rule: CompilerRule) -> Result[String, String] {
+    let padded = "\n\(source)"
+    let prefixes: List[
+        String,
+    ] = [
+        "\nfn \(rule.function)(", "\npub fn \(rule.function)(", "\npkg fn \(rule.function)(", "\nfn \(rule.function)[", "\npub fn \(rule.function)[", "\npkg fn \(rule.function)[",
+    ]
+    let mut matched: Option[String] = None
+    for prefix in prefixes {
+        if let Some((_, rest)) = string.split_once(padded, prefix) {
+            if string.contains(rest, prefix) || option.is_some(matched) {
+                return Error("ambiguous \(rule.function)")
+            }
+            matched = Some(clone(prefix))
+        }
+    }
+    let Some(start) = matched else {
+        return Error("missing \(rule.function)")
+    }
+    let Some((_, rest)) = string.split_once(padded, start) else {
+        return Error("missing \(rule.function)")
+    }
+    let Some((body, _)) = string.split_once(rest, "\n}") else {
+        return Error("unterminated \(rule.function)")
+    }
+    let mut edited = replace_once("\(body)\n", "\n\(rule.before)\n", "\n\(rule.after)\n")?
+    string.truncate(mut edited, string.byte_len(edited) - 1)
+    let patched = replace_once(padded, "\(start)\(body)\n}", "\(start)\(edited)\n}")?
+    Ok(string.from(string.slice(patched, 1, string.byte_len(patched))))
+}
+
+fn read_text_in(root: Dir, path: String) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(root, mut raw, path) ?=> |_| "cannot read \(path)"
+    let text = string.from_utf8(take raw) ?=> |_| "\(path) is not UTF-8"
+    Ok(text)
+}
+
+fn verify_compiler_rule_in_dir(root: Dir, rule: CompilerRule) -> Result[(), String] waits {
+    let path = compiler_rule_path(rule)
+    let source = read_text_in(root, path)?
+    let edited = edit_compiler_rule(source, rule)
+        ?=> |why| "\(rule.catalog)/\(rule.name) (\(path)): \(why)"
+    if edited == source {
+        return Error("\(rule.catalog)/\(rule.name) (\(path)): unchanged edit")
+    }
+    Ok(())
+}
+
+fn verify_compiler_anchors(root: Dir, rules: List[CompilerRule]) -> Result[(), String] waits {
+    for r in rules {
+        verify_compiler_rule_in_dir(root, r)?
+    }
+    Ok(())
+}
+
+pub fn verify_all_registered_anchors_in_dir(root: Dir) -> Result[(), String] waits {
+    let mut names: List[String] = []
+    for r in ownership_rules() {
+        if list.contains(names, r.name) {
+            return Error("duplicate rule name \(r.name)")
+        }
+        list.push(mut names, clone(r.name))
+        let path = ownership_rule_path(r)
+        let src = read_text_in(root, path)?
+        let edited = edit_rule(src, r) ?=> |why| "ownership/\(r.name) (\(path)): \(why)"
+        if edited == src {
+            return Error("ownership/\(r.name) (\(path)): unchanged edit")
+        }
+        if result.is_ok(edit_rule(edited, r)) {
+            return Error("ownership/\(r.name) (\(path)): anchor still matched after edit")
+        }
+    }
+    for catalog in ["typecheck", "coreir"] {
+        let rules = catalog_rules(catalog)
+        if list.len(rules) < 4 {
+            return Error("\(catalog) must register at least 4 mutants")
+        }
+        for r in rules {
+            if r.catalog != catalog {
+                return Error("\(r.name) has catalog \(r.catalog), expected \(catalog)")
+            }
+            if list.is_empty(r.exact) {
+                return Error("\(catalog)/\(r.name) has no exact laws")
+            }
+            if list.contains(names, r.name) {
+                return Error("duplicate rule name \(r.name)")
+            }
+            list.push(mut names, clone(r.name))
+            let path = compiler_rule_path(r)
+            let src = read_text_in(root, path)?
+            let edited = edit_compiler_rule(src, r)
+                ?=> |why| "\(catalog)/\(r.name) (\(path)): \(why)"
+            if edited == src {
+                return Error("\(catalog)/\(r.name) (\(path)): unchanged edit")
+            }
+            if result.is_ok(edit_compiler_rule(edited, r)) {
+                return Error("\(catalog)/\(r.name) (\(path)): anchor still matched after edit")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn summarize_compiler_catalog(
+    catalog: String,
+    rules: List[CompilerRule],
+    outcomes: List[(Status, String)],
+    enforce: bool,
+) -> Result[(String, bool), String] {
+    if list.len(rules) != list.len(outcomes) {
+        return Error("\(catalog): internal outcome count mismatch")
+    }
+    let mut killed = 0u64
+    let mut survived = 0u64
+    let mut lines: List[String] = []
+    for i in 0u64 .. list.len(rules) {
+        let r = rules[i]
+        let (status, detail) = outcomes[i]
+        match status {
+            Killed => {
+                killed = killed + 1
+                list.push(mut lines, "KILLED \(r.name) (\(detail))")
+            },
+            Survived => {
+                survived = survived + 1
+                list.push(
+                    mut lines, "SURVIVED \(r.name) [\(compiler_rule_path(r)) \(r.function)]: \(r.description)",
+                )
+            },
+            Unviable => return Error("\(catalog)/\(r.name): unviable mutant: \(detail)"),
+            TimedOut => return Error("\(catalog)/\(r.name): timed out (\(detail))"),
+            Crashed => return Error("\(catalog)/\(r.name): crashed (\(detail))"),
+        }
+    }
+    let total = killed + survived
+    let tenths = if total == 0 {
+        0
+    } else {
+        (2000 * killed + total) / (2 * total)
+    }
+    list.push(
+        mut lines, "\(catalog): killed=\(killed) survived=\(survived) total=\(total) kill_rate=\(tenths / 10).\(tenths % 10)%",
+    )
+    let mut out = string.new()
+    string.join(mut out, lines, "\n")
+    Ok((take out, !enforce || survived == 0))
+}
+
+fn rule_target(r: CompilerRule) -> Target {
+    Target(
+        name: clone(r.name),
+        workspace: clone(r.workspace),
+        package: clone(r.package),
+        file: clone(r.file),
+        grants: clone(r.grants),
+        exact: clone(r.exact),
+        functions: [],
+    )
+}
+
+fn baseline_target(catalog: String, rules: List[CompilerRule]) -> Target {
+    let mut grants: List[String] = []
+    let mut exact: List[String] = []
+    for r in rules {
+        for g in r.grants {
+            if !list.contains(grants, g) {
+                list.push(mut grants, clone(g))
+            }
+        }
+        for e in r.exact {
+            if !list.contains(exact, e) {
+                list.push(mut exact, clone(e))
+            }
+        }
+    }
+    Target(
+        name: clone(catalog),
+        workspace: clone(rules[0].workspace),
+        package: clone(rules[0].package),
+        file: clone(rules[0].file),
+        grants: take grants,
+        exact: take exact,
+        functions: [],
+    )
+}
+
+type CompilerInFlight {
+    slot: u64,
+    rule_index: u64,
+    path: String,
+    original: String,
+    running: Running,
+}
+
+fn drain_compiler_in_flight(h: Host, mut in_flight: Deque[CompilerInFlight]) waits {
+    while let Some(take job) = deque.pop_front(mut in_flight) {
+        let CompilerInFlight(
+            path: take path,
+            original: take original,
+            running: take running,
+            ..,
+        ) = take job
+        let _ = await_test(take running)
+        let _ = write_copy(h, path, original)
+    }
+}
+
+fn run_compiler_catalog_in_work(
+    h: Host,
+    work: String,
+    o: Options,
+    catalog: String,
+    rules: List[CompilerRule],
+) -> Result[bool, String] waits {
+    let jobs = if o.jobs < list.len(rules) {
+        o.jobs
+    } else {
+        list.len(rules)
+    }
+    for k in 0u64 .. jobs {
+        fresh_copy(h, rules[0].workspace, "\(work)/slot-\(k)/ws")?
+    }
+    let compiler = compiler_identity(h)?
+    let base_target = baseline_target(catalog, rules)
+    let base_run = launch_test(h, base_target, o, "\(work)/slot-0")?
+    let (base_code, base_out, base_err) = await_test(take base_run)?
+    match classify(base_target.package, base_target.exact, base_code, base_out, base_err) {
+        Ok((Survived, _)) => {}
+        Ok(
+            (status, detail),
+        ) => return Error("\(catalog): baseline did not pass (\(status_name(status)): \(detail))"),
+        Error(why) => return Error("\(catalog): baseline inconclusive: \(why)"),
+    }
+    let baseline_store = "\(work)/baseline-store"
+    if o.private_store {
+        fresh_copy(h, "\(work)/slot-0/store", baseline_store)?
+    }
+
+    let mut free_slots: Deque[u64] = deque.with_capacity(jobs)
+    for k in 0u64 .. jobs {
+        deque.push_back(mut free_slots, k)
+    }
+    let mut in_flight: Deque[CompilerInFlight] = deque.with_capacity(jobs)
+    let mut outcomes: List[Option[(Status, String)]] = list.new()
+    for _ in 0u64 .. list.len(rules) {
+        list.push(mut outcomes, None)
+    }
+    let mut next = 0u64
+    let mut completed = 0u64
+    while completed < list.len(rules) {
+        while next < list.len(rules) && !deque.is_empty(free_slots) {
+            let Some(slot) = deque.pop_front(mut free_slots) else {
+                break
+            }
+            let r = rules[next]
+            let slot_path = "\(work)/slot-\(slot)"
+            let path = "\(slot_path)/ws/\(r.package)/\(r.file)"
+            let original = match read_text(h, path) {
+                Ok(take s) => take s,
+                Error(take why) => {
+                    drain_compiler_in_flight(h, mut in_flight)
+                    return Error(take why)
+                },
+            }
+            let edited = match edit_compiler_rule(original, r) {
+                Ok(take s) => take s,
+                Error(take why) => {
+                    drain_compiler_in_flight(h, mut in_flight)
+                    return Error("\(catalog)/\(r.name): \(why)")
+                },
+            }
+            if let Error(take why) = write_copy(h, path, edited) {
+                drain_compiler_in_flight(h, mut in_flight)
+                return Error(take why)
+            }
+            if o.private_store {
+                if let Error(take why) = fresh_copy(h, baseline_store, "\(slot_path)/store") {
+                    let _ = write_copy(h, path, original)
+                    drain_compiler_in_flight(h, mut in_flight)
+                    return Error(take why)
+                }
+            }
+            let running = match launch_test(h, rule_target(r), o, slot_path) {
+                Ok(take run) => take run,
+                Error(take why) => {
+                    let _ = write_copy(h, path, original)
+                    drain_compiler_in_flight(h, mut in_flight)
+                    return Error(take why)
+                },
+            }
+            deque.push_back(
+                mut in_flight,
+                CompilerInFlight(
+                    slot: slot,
+                    rule_index: next,
+                    path: take path,
+                    original: take original,
+                    running: take running,
+                ),
+            )
+            next = next + 1
+        }
+        let Some(take job) = deque.pop_front(mut in_flight) else {
+            break
+        }
+        let CompilerInFlight(
+            slot: job_slot,
+            rule_index: rule_index,
+            path: take job_path,
+            original: take job_original,
+            running: take job_running,
+        ) = take job
+        let waited = await_test(take job_running)
+        let _ = write_copy(h, job_path, job_original)
+        deque.push_back(mut free_slots, job_slot)
+        let (code, out, err) = match waited {
+            Ok(take res) => take res,
+            Error(take why) => {
+                drain_compiler_in_flight(h, mut in_flight)
+                return Error(take why)
+            },
+        }
+        let r = rules[rule_index]
+        match classify(r.package, r.exact, code, out, err) {
+            Ok(take result) => {
+                outcomes[rule_index] = Some(take result)
+                completed = completed + 1
+            },
+            Error(take why) => {
+                drain_compiler_in_flight(h, mut in_flight)
+                return Error("\(catalog)/\(r.name): inconclusive: \(why)")
+            },
+        }
+    }
+
+    let now = compiler_identity(h)?
+    if now != compiler {
+        return Error("compiler changed during \(catalog) campaign (\(compiler), now \(now))")
+    }
+    let mut flat: List[(Status, String)] = list.new()
+    for i in 0u64 .. list.len(outcomes) {
+        let Some((status, detail)) = view outcomes[i] else {
+            return Error("\(catalog): missing mutant outcome")
+        }
+        list.push(mut flat, (status, clone(detail)))
+    }
+    let (report, passed) = summarize_compiler_catalog(catalog, rules, flat, o.enforce)?
+    say(h, report)?
+    Ok(passed)
+}
+
+fn compiler_catalog(
+    h: Host,
+    o: Options,
+    catalog: String,
+    rules: List[CompilerRule],
+) -> Result[bool, String] waits {
+    verify_compiler_anchors(h.root, rules)?
+    let parent = std.dir.create_dir_all(h.root, "target") ?=> |_| "cannot open target"
+    let mut name = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "\(catalog)-")
+    let _ = std.dir.create_temp(parent, mut name) ?=> |_| "cannot isolate the \(catalog) campaign"
+    let result = run_compiler_catalog_in_work(h, "target/\(name)", o, catalog, rules)
+    let _ = std.dir.remove_all(parent, name)
+    result
+}
+
+fn run_compiler_targets(h: Host, o: Options) -> Result[bool, String] waits {
+    let sel = select_compiler_target(o.target, o.changed)?
+    if o.list {
+        for r in sel.ownership {
+            if o.target == "ownership" {
+                say(h, "compiler/\(ADMISSION)/\(r.file) \(r.name)")?
+            } else {
+                say(h, "ownership compiler/\(ADMISSION)/\(r.file) \(r.name)")?
+            }
+        }
+        for r in sel.typecheck {
+            say(
+                h, "typecheck \(compiler_rule_path(r)) \(r.name) (\(r.function)): \(r.description)",
+            )?
+        }
+        for r in sel.coreir {
+            say(h, "coreir \(compiler_rule_path(r)) \(r.name) (\(r.function)): \(r.description)")?
+        }
+        return Ok(true)
+    }
+    // Fail closed on anchor drift across ALL selected catalogs before starting any build/test.
+    verify_ownership_anchors(h.root, sel.ownership)?
+    verify_compiler_anchors(h.root, sel.typecheck)?
+    verify_compiler_anchors(h.root, sel.coreir)?
+
+    let mut passed = true
+    if !list.is_empty(sel.ownership) {
+        let ok = ownership_rules_run(h, o, sel.ownership)?
+        passed = passed && ok
+    }
+    if !list.is_empty(sel.typecheck) {
+        let ok = compiler_catalog(h, o, "typecheck", sel.typecheck)?
+        passed = passed && ok
+    }
+    if !list.is_empty(sel.coreir) {
+        let ok = compiler_catalog(h, o, "coreir", sel.coreir)?
+        passed = passed && ok
+    }
+    Ok(passed)
+}
