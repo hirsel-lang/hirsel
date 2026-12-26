@@ -34,6 +34,10 @@ pub opaque type World {
     chooser: Chooser,
     skew: std.sim.world.Plan,
     units: List[State],
+    live_units: u64,
+    moves: List[Move],
+    deliveries: List[(Lane, u64)],
+    overdue: List[u64],
     current: Option[u64],
     last: Option[u64],
     bias: bool,
@@ -55,6 +59,10 @@ fn init(seed: u64, config: Profile, take script: Source) -> World {
         chooser: chooser(seed, config.strategy, take script),
         skew: stream("hirsel.sim-clock-skew.v1", seed, [0, 0, 0, 0, 0, 0, 0, 0]),
         units: [],
+        live_units: 0,
+        moves: [],
+        deliveries: [],
+        overdue: [],
         current: None,
         last: None,
         bias: false,
@@ -120,6 +128,7 @@ pub fn recording(take w: World, build: u64) -> Option[Token] {
 pub fn register(mut w: World) -> u64 {
     let id = list.len(w.units)
     list.push(mut w.units, Ready)
+    w.live_units += 1
     id
 }
 
@@ -151,13 +160,7 @@ fn skew_delta(mut w: World) -> u64 {
     if let SkewOff = w.config.skew {
         return 0
     }
-    let mut live = 0u64
-    for s in w.units {
-        if s != Done {
-            live += 1
-        }
-    }
-    if live <= 1 {
+    if w.live_units <= 1 {
         return 0
     }
     if let Sparse(script) = w.chooser.script {
@@ -187,6 +190,9 @@ pub fn cross(mut w: World, unit: u64, point: Point, after: State) -> bool {
         Wall(at) if at <= w.wall => Ready,
         _ => after,
     }
+    if after == Done {
+        w.live_units -= 1
+    }
     let delta = skew_delta(mut w)
     if delta > 0 {
         if let Some(mut log) = w.chooser.record {
@@ -200,9 +206,20 @@ pub fn cross(mut w: World, unit: u64, point: Point, after: State) -> bool {
 }
 
 pub fn enqueue(mut w: World, lane: Lane, tag: u64) {
-    let mut q = option.unwrap_or(map.remove(mut w.lanes, lane), deque.new())
-    deque.push_back(mut q, Pending(step: w.crossings, tag))
-    map.insert(mut w.lanes, lane, take q)
+    let step = w.crossings
+    map.update_or_insert(
+        mut w.lanes,
+        lane,
+        deque.new(),
+        scoped fn(mut q: Deque[Pending]) {
+            deque.push_back(mut q, Pending(step, tag))
+        },
+    )
+}
+
+fn dequeue(mut q: Deque[Pending]) -> (u64, bool) {
+    let item = option.unwrap(deque.pop_front(mut q))
+    (item.tag, deque.is_empty(q))
 }
 
 pub fn schedule(mut w: World, at: u64, domain: Domain, object: u64) -> Option[Event] {
@@ -336,13 +353,13 @@ pub fn step(mut w: World) -> Step {
         }
         w.now = w.target
     }
-    let mut moves: List[Move] = []
+    list.clear(mut w.moves)
     let mut idle = false
     let mut outside = false
     let mut waiting = false
     for i in 0 .. list.len(w.units) {
         match w.units[i] {
-            Ready => list.push(mut moves, Run(i)),
+            Ready => list.push(mut w.moves, Run(i)),
             Idle => {
                 idle = true
             },
@@ -355,23 +372,21 @@ pub fn step(mut w: World) -> Step {
             _ => (),
         }
     }
-    let ready = list.len(moves)
-    for (lane, _) in w.lanes {
-        list.push(mut moves, Deliver(lane))
+    let ready = list.len(w.moves)
+    list.clear(mut w.deliveries)
+    list.clear(mut w.overdue)
+    for (lane, q) in w.lanes {
+        list.push(mut w.deliveries, (lane, option.unwrap(deque.front(q)).step))
     }
-    if !list.is_empty(moves) {
-        list.sort_ordered(mut moves)
-        let mut overdue: List[u64] = []
-        for i in ready .. list.len(moves) {
-            let Deliver(lane) = moves[i] else {
-                fail("lane ordering")
-            }
-            let q = option.unwrap(map.get(w.lanes, lane))
-            if w.crossings - option.unwrap(deque.front(q)).step >= w.config.deferral {
-                list.push(mut overdue, i)
-            }
+    list.sort_ordered(mut w.deliveries)
+    for (lane, step) in w.deliveries {
+        if w.crossings - step >= w.config.deferral {
+            list.push(mut w.overdue, list.len(w.moves))
         }
-        let chosen = pick(mut w.chooser, moves, ready, overdue, w.last, w.bias)
+        list.push(mut w.moves, Deliver(lane))
+    }
+    if !list.is_empty(w.moves) {
+        let chosen = pick(mut w.chooser, w.moves, ready, w.overdue, w.last, w.bias)
         return match chosen {
             Run(i) => {
                 w.current = Some(i)
@@ -379,12 +394,11 @@ pub fn step(mut w: World) -> Step {
                 Dispatch(i)
             },
             Deliver(lane) => {
-                let mut q = option.unwrap(map.remove(mut w.lanes, lane))
-                let item = option.unwrap(deque.pop_front(mut q))
-                if !deque.is_empty(q) {
-                    map.insert(mut w.lanes, lane, take q)
+                let (tag, empty) = option.unwrap(map.update(mut w.lanes, lane, dequeue))
+                if empty {
+                    let _ = map.remove(mut w.lanes, lane)
                 }
-                Arrival(lane, item.tag)
+                Arrival(lane, tag)
             },
         }
     }

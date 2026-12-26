@@ -64,53 +64,34 @@ pub type Fault: plain + key =
 type Unit: plain {
     event: u64,
     ended: bool,
+    pending: u64,
+    waiting: u64,
 }
 
 type GrantState: plain + key = Active | Retired
 
 type State {
     units: Map[u64, Unit],
+    live_units: u64,
     grants: Map[(u64, u64), GrantState],
     pending: Map[(u64, u64), u64],
     waiting: Map[(u64, u64), ()],
 }
 
 fn unit() -> Unit {
-    Unit(event: 0, ended: false)
+    Unit(event: 0, ended: false, pending: 0, waiting: 0)
 }
 
 fn initial() -> State {
     let mut units: Map[u64, Unit] = map.new()
     map.insert(mut units, 0, unit())
-    State(units: take units, grants: map.new(), pending: map.new(), waiting: map.new())
-}
-
-fn has_pending(state: State, id: u64) -> bool {
-    for ((unit_id, _), _) in state.pending {
-        if unit_id == id {
-            return true
-        }
-    }
-    false
-}
-
-fn has_waiting(state: State, id: u64) -> bool {
-    for ((unit_id, _), _) in state.waiting {
-        if unit_id == id {
-            return true
-        }
-    }
-    false
-}
-
-fn live_units(state: State) -> u64 {
-    let mut count = 0u64
-    for (_, u) in state.units {
-        if !u.ended {
-            count += 1
-        }
-    }
-    count
+    State(
+        units: take units,
+        live_units: 1,
+        grants: map.new(),
+        pending: map.new(),
+        waiting: map.new(),
+    )
 }
 
 fn produced(output: Output, cap: u64, n: u64) -> Result[(), Fault] {
@@ -159,12 +140,13 @@ fn apply(mut state: State, f: Frame, n: u64) -> Result[(), Fault] {
             if option.copied(map.get(state.grants, (id, op.object))) != Some(Active) {
                 return Error(Object(n))
             }
-            if option.is_some(map.get(state.pending, task))
-                || option.is_some(map.get(state.waiting, task)) {
+            if (u.pending != 0 && option.is_some(map.get(state.pending, task)))
+                || (u.waiting != 0 && option.is_some(map.get(state.waiting, task))) {
                 return Error(Schedule(n))
             }
             if let Issue(_) = f.action {
                 map.insert(mut state.pending, task, op.capacity)
+                u.pending += 1
             } else {
                 produced(f.output, op.capacity, n)?
             }
@@ -175,12 +157,14 @@ fn apply(mut state: State, f: Frame, n: u64) -> Result[(), Fault] {
             }
             produced(f.output, cap, n)?
             let _ = map.remove(mut state.pending, task)
+            u.pending -= 1
         },
         Wait => {
-            if option.is_some(map.get(state.waiting, task)) {
+            if u.waiting != 0 && option.is_some(map.get(state.waiting, task)) {
                 return Error(Schedule(n))
             }
             map.insert(mut state.waiting, task, ())
+            u.waiting += 1
         },
         Wake => {
             let Awakened(_) = f.output else {
@@ -189,13 +173,18 @@ fn apply(mut state: State, f: Frame, n: u64) -> Result[(), Fault] {
             if option.is_none(map.remove(mut state.waiting, task)) {
                 return Error(Schedule(n))
             }
+            u.waiting -= 1
         },
         Cancel => {
-            let _ = map.remove(mut state.waiting, task)
-            let _ = map.remove(mut state.pending, task)
+            if u.waiting != 0 && option.is_some(map.remove(mut state.waiting, task)) {
+                u.waiting -= 1
+            }
+            if u.pending != 0 && option.is_some(map.remove(mut state.pending, task)) {
+                u.pending -= 1
+            }
         },
         Turn(_) => {
-            if option.is_some(map.get(state.waiting, task)) {
+            if u.waiting != 0 && option.is_some(map.get(state.waiting, task)) {
                 return Error(Schedule(n))
             }
         },
@@ -212,6 +201,7 @@ fn apply(mut state: State, f: Frame, n: u64) -> Result[(), Fault] {
                 return Error(Schedule(n))
             }
             map.insert(mut state.units, child, unit())
+            state.live_units += 1
         },
         Take(_, count) => {
             let Arrival(_) = f.output else {
@@ -223,12 +213,11 @@ fn apply(mut state: State, f: Frame, n: u64) -> Result[(), Fault] {
         },
         Observe(_, _) => {},
         End(_, _) => {
-            if has_pending(state, id)
-                || has_waiting(state, id)
-                || (id == 0 && live_units(state) != 1) {
+            if u.pending != 0 || u.waiting != 0 || (id == 0 && state.live_units != 1) {
                 return Error(Schedule(n))
             }
             u.ended = true
+            state.live_units -= 1
         },
     }
     map.insert(mut state.units, id, u)
@@ -250,7 +239,7 @@ pub opaque type Recorder {
 
 pub fn record(take header: Header, interval: u64) -> Recorder {
     Recorder(
-        log: Log(header: take header, frames: [], checkpoints: [initial()], interval),
+        log: Log(header: take header, frames: [], checkpoints: [], interval),
         state: initial(),
         fault: None,
     )
@@ -276,7 +265,7 @@ pub fn seal(take recorder: Recorder) -> Result[Log, Fault] {
     if let Some(fault) = recorder.fault {
         return Error(fault)
     }
-    if live_units(recorder.state) != 0 {
+    if recorder.state.live_units != 0 {
         return Error(Truncated(list.len(recorder.log.frames) + 1))
     }
     let Recorder(log: take log, state: _, fault: _) = take recorder
@@ -396,7 +385,11 @@ pub fn seek(mut r: Replay, position: u64) -> Result[(), Fault] {
     } else {
         position / r.log.interval
     }
-    r.state = clone(r.log.checkpoints[index])
+    r.state = if index == 0 {
+        initial()
+    } else {
+        clone(r.log.checkpoints[index - 1])
+    }
     r.cursor = index * r.log.interval
     while r.cursor < position {
         apply(mut r.state, r.log.frames[r.cursor], r.cursor + 1)?
@@ -412,7 +405,7 @@ pub fn finish(r: Replay) -> Result[(), Fault] {
     if r.verified != list.len(r.log.frames) {
         return Error(Truncated(r.verified + 1))
     }
-    if r.cursor != list.len(r.log.frames) || live_units(r.state) != 0 {
+    if r.cursor != list.len(r.log.frames) || r.state.live_units != 0 {
         return Error(Truncated(r.cursor + 1))
     }
     Ok(())
