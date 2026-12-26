@@ -404,346 +404,134 @@ fn refresh_edges[T: shareable + cross](mut updates: EdgeUpdates[T], source: core
     }
 }
 
-type EdgeReaders {
-    release: core.Reader[ReleaseWatermark],
-    lifecycle: core.Reader[ServeLifecycle],
-    rounds: core.Reader[PubRoundState],
+type SessionDestinationEntry: send {
+    generation: u64,
+    worker: u64,
 }
 
-type ServeEdgeEvent: send = EdgeControl(ServeControl) | EdgeLife(ServeLifeEvent) | EdgeLost
+type SessionDestination = Map[u64, SessionDestinationEntry]
 
-fn edge_controls(take inbox: Inbox[ServeControl], take events: Sender[ServeEdgeEvent]) waits {
-    while let Ok(take msg) = conn.receive(inbox) {
-        if let Error(_) = channel.send(events, EdgeControl(take msg)) {
-            return
+fn destination_queue(
+    destinations: SessionDestination,
+    generation: u64,
+    target: u64,
+    take spans: List[CrossReplySpan],
+    take data: Bytes,
+) -> CrossReleaseBody {
+    let mut selected: List[CrossReplySpan] = list.new()
+    let mut body: Bytes = list.new()
+    let mut start = 0u64
+    for span in spans {
+        if span.end < start || span.end > list.len(data) {
+            return ReleaseOnly
         }
-    }
-    let _ = channel.send(events, EdgeLost)
-}
-
-fn edge_life(take inbox: Inbox[ServeLifeEvent], take events: Sender[ServeEdgeEvent]) waits {
-    while let Ok(take msg) = conn.receive(inbox) {
-        let ended = match msg {
-            LifeServeEnded(_) => true,
-            _ => false,
-        }
-        if let Error(_) = channel.send(events, EdgeLife(take msg)) {
-            return
-        }
-        if ended {
-            return
-        }
-    }
-    let _ = channel.send(events, EdgeLost)
-}
-
-type EdgeWorker {
-    handle: ServeHandle,
-    life: Task[()],
-    replies: core.Client[HeadToServe],
-    control: core.Client[ServeControl],
-}
-
-fn launch_edge[G: send, H: shareable + inert + send](
-    start: ServeUnitStart[G, H],
-    edge: u64,
-    plan: EdgePlan,
-    take readers: EdgeReaders,
-    permits: core.Client[EdgePermit],
-    events: Sender[ServeEdgeEvent],
-) -> Result[EdgeWorker, StartError] waits {
-    let c = view start.core
-    let ServeBindNetwork(_, _, start_front) = view c.attach else {
-        return Error(Missing("network edge"))
-    }
-    let (
-        take ready,
-        take started,
-    ): (
-        core.Client[ServeReady],
-        Inbox[ServeReady],
-    ) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
-    let (
-        take notify,
-        take life,
-    ): (
-        core.Client[ServeLifeEvent],
-        Inbox[ServeLifeEvent],
-    ) = conn.new(16u64, bytes 2048u64) ?=> hosting_shortage
-    let EdgeReaders(
-        release: take release,
-        lifecycle: take lifecycle,
-        rounds: take rounds,
-    ) = take readers
-    let owners = edge_share(c.limit, edge)
-    let mut config = from_cross_wire_config(c.wire_config)
-    config.n_pool = plan.pool
-    config.socket.pending_max = edge_share(config.socket.pending_max, edge)
-    let worker = ServeUnitStart(
-        place: start.place,
-        n_place: start.n_place,
-        core: ServeCoreStart(
-            attach: ServeLocalFront(
-                EdgeOpens(edge, c.sockets_max, conn.client(permits)),
-                start_front,
-            ),
-            wire_config: to_cross_wire_config(config),
-            window: edge_window(c.window, edge),
-            tasks: c.tasks,
-            clock: c.clock,
-            random: c.random,
-            telemetry: c.telemetry,
-            limit: owners,
-            app_sockets: 0u64,
-            sockets_max: edge_share(c.sockets_max, edge),
-            shared_routes: None,
-            proxies: clone(c.proxies),
-            target: clone(c.target),
-            digest: clone(c.digest),
-            handle: c.handle,
-            rooms: to_cross_room_plan(no_rooms()),
-            admission: NoAdmission,
-            bind_owner_bytes: c.bind_owner_bytes,
-            has_wire_bind: c.has_wire_bind,
-            has_call_grants: c.has_call_grants,
-            has_watch_probes: false,
-            replace_front: false,
-            routes_to_readers: false,
-            store_id: c.store_id,
-            idle: None,
-            has_first_write: c.has_first_write,
-            report: c.report,
-            links: None,
-            initial_status: shared.share(c.initial_status),
-            released_reader: Some(take release),
-            other_reader: None,
-            lifecycle_reader: take lifecycle,
-            pub_round_reader: take rounds,
-            to_head: conn.client(c.to_head),
-            to_pub: conn.client(c.to_pub),
-            to_root: take notify,
-            ready: take ready,
-        ),
-    )
-    let handle = task.try_spawn_unit(c.tasks, bytes plan.grant, take worker, None, run_serve_unit)
-        ?=> |(cap, _)| hosting_shortage(cap)
-    let (
-        take running,
-        take replies,
-        take control,
-        _,
-    ) = await_serve_ready(UnitServe(take handle), started)?
-    let relay = task.try_spawn(
-        c.tasks,
-        bytes SERVE_LIFE_RELAY_BYTES,
-        take life,
-        channel.sender(events),
-        edge_life,
-    )
-        ?=> |(cap, _)| hosting_shortage(cap)
-    Ok(EdgeWorker(
-        handle: take running,
-        life: take relay,
-        replies: conn.client(replies.primary),
-        control: take control,
-    ))
-}
-
-fn relay_edge_control(
-    a: core.Client[ServeControl],
-    b: core.Client[ServeControl],
-    take control: ServeControl,
-) waits {
-    let second = match view control {
-        CtrlWake => CtrlWake,
-        CtrlResumeAccept => CtrlResumeAccept,
-        CtrlStopWorkers => CtrlStopWorkers,
-        CtrlStatusSnapshot(img) => CtrlStatusSnapshot(shared.share(img)),
-        CtrlHistoryOpen(open, room, markers) => {
-            let other = match view markers {
-                Some(to) => Some(conn.client(to)),
-                None => None,
+        if let Some(route) = map.get(destinations, span.row_id) {
+            if route.generation == generation && route.worker == target {
+                let mut item = span
+                list.append(mut body, list.slice(data, start, span.end))
+                item.end = list.len(body)
+                list.push(mut selected, item)
             }
-            CtrlHistoryOpen(open, edge_share(room, 1u64), take other)
-        },
-        _ => {
-            let _ = conn.send(a, take control)
-            return
-        },
-    }
-    let first = match take control {
-        CtrlHistoryOpen(
-            open,
-            room,
-            take markers,
-        ) => CtrlHistoryOpen(open, edge_share(room, 0u64), take markers),
-        take other => take other,
-    }
-    let _ = conn.send(a, take first)
-    let _ = conn.send(b, take second)
-}
-
-fn run_serve_edges[G: send, H: shareable + inert + send](
-    take start: ServeUnitStart[G, H],
-    take generations: Option[core.Client[GenerationPort[G, H]]],
-    edges: Option[(EdgePlan, EdgePlan)],
-) -> ServeUnitExit waits {
-    let Some((a, b)) = edges else {
-        return run_serve_unit(take start, take generations)
-    }
-    let ready = conn.client(start.core.ready)
-    let to_root = conn.client(start.core.to_root)
-    match run_edge_pair(take start, a, b) {
-        Ok(take exit) => {
-            let _ = conn.send(to_root, LifeServeEnded(clone_serve_unit_exit(exit)))
-            take exit
-        },
-        Error(take error) => report_serve_start_error(take ready, take error),
-    }
-}
-
-fn run_edge_pair[G: send, H: shareable + inert + send](
-    take start: ServeUnitStart[G, H],
-    first: EdgePlan,
-    second: EdgePlan,
-) -> Result[ServeUnitExit, StartError] waits {
-    let mut pair = take start
-    let ra = option.unwrap(replace(mut pair.core.released_reader, None))
-    let rb = option.unwrap(replace(mut pair.core.other_reader, None))
-    let c = view pair.core
-    let ServeBindNetwork(network, addr, _) = view c.attach else {
-        return Error(Missing("network edge"))
-    }
-    let (
-        take listener,
-        bound,
-    ) = host.listen_with(network, addr, 128u16, front_listen_options()) ?=> |err| Listen(err)
-    let (
-        take ask,
-        take permits,
-    ): (
-        core.Client[EdgePermit],
-        Inbox[EdgePermit],
-    ) = conn.new(2u64, bytes 0u64) ?=> hosting_shortage
-    let (take phases, take la, take lb) = edge_updates(c.lifecycle_reader)
-    let (take rounds, take pa, take pb) = edge_updates(c.pub_round_reader)
-    let mut lifecycle = take phases
-    let mut publication = take rounds
-    let (events, inbox): (Sender[ServeEdgeEvent], Receiver[ServeEdgeEvent]) = channel.new(8u64)
-    let a = launch_edge(
-        pair,
-        0u64,
-        first,
-        EdgeReaders(release: take ra, lifecycle: take la, rounds: take pa),
-        ask,
-        events,
-    )?
-    let b = launch_edge(
-        pair,
-        1u64,
-        second,
-        EdgeReaders(release: take rb, lifecycle: take lb, rounds: take pb),
-        ask,
-        events,
-    )?
-    let _ = take ask
-    let (
-        take command,
-        take from_root,
-    ): (
-        core.Client[ServeControl],
-        Inbox[ServeControl],
-    ) = conn.new(SERVE_CONTROL_CAP, bytes SERVE_CONTROL_BYTES) ?=> hosting_shortage
-    let accepting = task.try_spawn(
-        c.tasks,
-        bytes 65536u64,
-        take listener,
-        take permits,
-        c.clock,
-        accept_edge_clients,
-    )
-        ?=> |(cap, _)| hosting_shortage(cap)
-    let controlling = task.try_spawn(
-        c.tasks,
-        bytes (SERVE_CONTROL_RELAY_BYTES + SERVE_CONTROL_BYTES),
-        take from_root,
-        take events,
-        edge_controls,
-    )
-        ?=> |(cap, _)| hosting_shortage(cap)
-    if let Error(
-        _,
-    ) = conn.send(
-        c.ready,
-        ServeStarted(
-            conn.client(a.replies),
-            take command,
-            Some(conn.client(b.replies)),
-            Some(bound),
-        ),
-    ) {
-        return Error(Missing("edge start handshake"))
-    }
-    let mut prepared = 0u64
-    let mut stopped = 0u64
-    let mut ended = 0u64
-    let mut abandoned = 0u64
-    let mut history: Option[bool] = None
-    let result = loop {
-        let Ok(take event) = channel.receive(inbox) else {
-            break ServeUnitMissing("edge inbox")
         }
-        refresh_edges(mut lifecycle, c.lifecycle_reader)
-        refresh_edges(mut publication, c.pub_round_reader)
-        match take event {
-            EdgeControl(take ctrl) => relay_edge_control(a.control, b.control, take ctrl),
-            EdgeLife(LifePrepared(_)) => {
-                prepared += 1u64
-                if prepared == 2u64 {
-                    let _ = conn.send(c.to_root, LifePrepared(Some(bound)))
-                }
-            },
-            EdgeLife(LifeWorkersStopped) => {
-                stopped += 1u64
-                if stopped == 2u64 {
-                    stopped = 0u64
-                    let _ = conn.send(c.to_root, LifeWorkersStopped)
-                }
-            },
-            EdgeLife(LifeHistoryReady(open, accepted)) => {
-                if let Some(ok) = replace(mut history, None) {
-                    let _ = conn.send(c.to_root, LifeHistoryReady(open, ok && accepted))
-                } else {
-                    history = Some(accepted)
-                }
-            },
-            EdgeLife(LifeServeEnded(ServeUnitOk(count))) => {
-                abandoned += count
-                ended += 1u64
-                if ended == 2u64 {
-                    break ServeUnitOk(abandoned)
-                }
-            },
-            EdgeLife(LifeServeEnded(take problem)) => break take problem,
-            EdgeLife(take other) => {
-                let _ = conn.send(c.to_root, take other)
-            },
-            EdgeLost => break ServeUnitMissing("edge relay"),
-        }
+        start = span.end
     }
-    let _ = task.cancel_join(take accepting)
-    let _ = task.cancel_join(take controlling)
-    stop_edge_worker(take a, ended == 2u64)
-    stop_edge_worker(take b, ended == 2u64)
-    Ok(take result)
-}
-
-fn stop_edge_worker(take worker: EdgeWorker, finished: bool) waits {
-    let EdgeWorker(handle: take handle, life: take relay, ..) = take worker
-    let _ = task.cancel_join(take relay)
-    if finished {
-        join_serve_handle(take handle)
+    if start != list.len(data) {
+        return ReleaseOnly
+    }
+    if list.is_empty(selected) {
+        ReleaseOnly
     } else {
-        cancel_join_serve_handle(take handle)
+        ReleasedQueue(take selected, take body)
+    }
+}
+
+fn destination_for_reply(
+    destinations: SessionDestination,
+    generation: u64,
+    message: HeadToServe,
+) -> Option[u64] noalloc {
+    match message {
+        ReleasedBatch(..) => None,
+        CrossPubAdmit(id, ..)
+            | CrossQueueClaimed(id, ..)
+            | CrossQueueFenced(id, ..)
+            | CrossCursorRejected(id)
+            | CrossQueueChecked(id, ..)
+            | CrossStreamLatestReply(id, ..)
+            | CrossSessionDecided(id, ..)
+            | CrossSessionClosed(id)
+            | CrossBindAnswered(id, ..)
+            | CrossGrantedCallDone(id, ..) => match map.get(destinations, id) {
+            Some(route) if route.generation == generation => Some(route.worker),
+            _ => None,
+        },
+    }
+}
+
+fn route_session_reply(
+    a: core.Client[HeadToServe],
+    b: core.Client[HeadToServe],
+    destinations: SessionDestination,
+    generation: u64,
+    take reply: HeadToServe,
+) waits {
+    if let Some(destination) = destination_for_reply(destinations, generation, reply) {
+        if destination == 0u64 {
+            let _ = conn.send(a, take reply)
+        } else {
+            let _ = conn.send(b, take reply)
+        }
+        return
+    }
+    let ReleasedBatch(version, round, fence, take rows, take body) = take reply else {
+        return
+    }
+    match take body {
+        ReleaseOnly => {
+            let _ = conn.send(a, ReleasedBatch(version, round, fence, clone(rows), ReleaseOnly))
+            let _ = conn.send(b, ReleasedBatch(version, round, fence, take rows, ReleaseOnly))
+        },
+        ReleasedQueue(take spans, take data) => {
+            let first = destination_queue(destinations, generation, 0u64, clone(spans), clone(data))
+            let second = destination_queue(destinations, generation, 1u64, take spans, take data)
+            let _ = conn.send(a, ReleasedBatch(version, round, fence, clone(rows), take first))
+            let _ = conn.send(b, ReleasedBatch(version, round, fence, take rows, take second))
+        },
+        ReleasedOrdered(take item) => {
+            let destination = match map.get(destinations, item.row_id) {
+                Some(route) if route.generation == generation => Some(route.worker),
+                _ => None,
+            }
+            let (left, right) = match destination {
+                Some(0u64) => (ReleasedOrdered(take item), ReleaseOnly),
+                Some(_) => (ReleaseOnly, ReleasedOrdered(take item)),
+                None => (ReleaseOnly, ReleaseOnly),
+            }
+            let _ = conn.send(a, ReleasedBatch(version, round, fence, clone(rows), take left))
+            let _ = conn.send(b, ReleasedBatch(version, round, fence, take rows, take right))
+        },
+        ReleasedReturned(take item) => {
+            let destination = match map.get(destinations, item.row_id) {
+                Some(route) if route.generation == generation => Some(route.worker),
+                _ => None,
+            }
+            let (left, right) = match destination {
+                Some(0u64) => (ReleasedReturned(take item), ReleaseOnly),
+                Some(_) => (ReleaseOnly, ReleasedReturned(take item)),
+                None => (ReleaseOnly, ReleaseOnly),
+            }
+            let _ = conn.send(a, ReleasedBatch(version, round, fence, clone(rows), take left))
+            let _ = conn.send(b, ReleasedBatch(version, round, fence, take rows, take right))
+        },
+        ReleasedGroup(take data) => {
+            let _ = conn.send(
+                a,
+                ReleasedBatch(version, round, fence, clone(rows), ReleasedGroup(clone(data))),
+            )
+            let _ = conn.send(
+                b,
+                ReleasedBatch(version, round, fence, take rows, ReleasedGroup(take data)),
+            )
+        },
     }
 }

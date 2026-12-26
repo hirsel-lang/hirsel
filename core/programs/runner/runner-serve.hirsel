@@ -561,6 +561,33 @@ fn reserve_head_operations(
 
 type PlaceChild: send = ManagedWriter | DialServer
 
+fn choose_session_topology(
+    startup: PlaceStartup,
+    sockets: WireSockets,
+    listen: PlaceListen,
+) -> SessionTopology {
+    match (view startup, view sockets, view listen) {
+        (_, ProvidedSockets, _) | (_, _, Embedded(_, _)) => EmbeddedPlacement,
+        (_, _, Attached) | (InstalledStartup(_), HostSockets, _) => HostedPlacement,
+        (_, _, Configured(Network(_), _)) | (_, _, Configured(Local(_), _)) => StandalonePlacement,
+        _ => SimulatedPlacement,
+    }
+}
+
+fn choose_session_execution(
+    topology: SessionTopology,
+    has_root_callbacks: bool,
+) -> SessionExecution {
+    match view topology {
+        EmbeddedPlacement | SimulatedPlacement => SessionRoot,
+        _ => if has_root_callbacks {
+            SessionRoot
+        } else {
+            SessionWorker
+        },
+    }
+}
+
 // The parent can be joining us during teardown. Never wait for it to drain
 // the lifecycle inbox, and never rely on that inbox having a free slot.
 resource type PlaceChildExit: send {
@@ -706,7 +733,6 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         ),
         _ => (wire_publisher_allowance(settings, p.publisher_bytes)?, 0u64),
     }
-    let direct = direct_wire(dial_in_place(p), rooms, admission)
     let PlaceRun(
         changes: take changes,
         worker_exit: take worker_exit,
@@ -735,12 +761,9 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         members: take granted_members,
         ..,
     ) = take p
-    // A provide.net port owns its connected Front socket in this Unit.
-    // Keep Serve beside it, just as local_front_group does for ProvidedBound.
-    let provided_front = match front_sockets {
-        ProvidedSockets => true,
-        HostSockets => false,
-    }
+    // Select topology from the actual socket and executable locations before any
+    // starter is consumed.  The same choice is used by Serve and its Front.
+    let topology = choose_session_topology(view startup, view front_sockets, view listen)
     let mut local_handles = take granted_members
     let mut charge_probe = take probe
     let ServingStart(
@@ -811,9 +834,6 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         wire_config,
         limit,
     )?
-    let hosted = option.is_some(hosting)
-    let split_streams = option.unwrap_or(store_sizes.streams_max, 2u64) >= 2u64
-        && option.unwrap_or(store_sizes.streams_per_caller_max, 2u64) >= 2u64
     let wire_total = place_wire_serving_bytes(
         wire_config,
         limit,
@@ -909,6 +929,15 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         None => None,
     }
     let mut serve_http = take split_http
+    let placement = SessionPlacement(
+        topology: topology,
+        execution: choose_session_execution(
+            topology,
+            option.is_some(serve_http)
+                || option.is_some(local_handles)
+                || option.is_some(charge_probe),
+        ),
+    )
     let (
         opening,
         take opening_loan,
@@ -963,7 +992,10 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         granting: take granting,
         idle: idle,
         fields: take fields,
-        hosted: option.is_some(hosting),
+        hosted: match view placement.topology {
+            HostedPlacement => true,
+            _ => false,
+        },
         generations: Some(Generations(
             staged: take staged_from,
             publisher: take reads_to,
@@ -1054,7 +1086,13 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             take lc_reader,
             take pr_reader,
         ) = option.unwrap(replace(mut unused_serve_inputs, None))
-        if direct {
+        if (
+            session_is_standalone(view placement.topology)
+                && match view attach {
+                    ServeLocalFront(..) => true,
+                    _ => false,
+                }
+        ) {
             let ServeLocalFront(take source, start) = take attach else {
                 return Error(Missing("dialed Front"))
             }
@@ -1126,14 +1164,13 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 network,
                 addr,
                 _,
-            ) if !hosted
-                && !provided_front
-                && !replace_front
-                && option.is_none(serve_http)
-                && option.is_none(local_handles)
-                && option.is_none(
-                    charge_probe,
-                ) => ServeBindNetwork(network, addr, code.describe(start_fused_front)),
+            ) if session_is_standalone(view placement.topology)
+                && !session_runs_in_root(view placement.execution)
+                && !replace_front => ServeBindNetwork(
+                network,
+                addr,
+                code.describe(start_standalone_front),
+            ),
             take other => take other,
         }
         let unit_start = ServeUnitStart(
@@ -1198,11 +1235,11 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             grants_to,
             grants_from,
         ): (Sender[Registry[G, H]], Receiver[Registry[G, H]]) = channel.new(1u64)
-        let needs_in_root = provided_front
-            || option.is_some(serve_http)
-            || option.is_some(local_handles)
-            || option.is_some(charge_probe)
-        let (take launched, take announcement, take ingress_reg) = if !needs_in_root {
+        let (
+            take launched,
+            take announcement,
+            take ingress_reg,
+        ) = if !session_runs_in_root(view placement.execution) {
             let unit_grant = serve_task_grant(
                 wire_total,
                 root_call_grant,
@@ -1216,7 +1253,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 core.Client[GenerationPort[G, H]],
                 Inbox[GenerationPort[G, H]],
             ) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
-            let (funded, take generations) = if hosted {
+            let (funded, take generations) = if session_is_hosted(view placement.topology) {
                 (
                     add_place_bytes(
                         unit_grant,
@@ -1228,18 +1265,12 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             } else {
                 (unit_grant, None)
             }
-            let edges = if !hosted && !needs_in_root && split_streams {
-                balanced_edges(unit_start, funded)
-            } else {
-                None
-            }
             let unit_task = match task.try_spawn_unit(
                 tasks,
                 bytes funded,
                 take unit_start,
                 take generations,
-                edges,
-                run_serve_edges,
+                run_serve_unit,
             ) {
                 Ok(take h) => take h,
                 Error((cap, _)) => return Error(hosting_shortage(cap)),
@@ -1293,7 +1324,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             wire_config,
             scoped fn() -> bool waits {
                 if let Some(take ready) = replace(mut announced, None) {
-                    if hosted {
+                    if session_is_hosted(view placement.topology) {
                         let Ok(take prepare) = conn.receive(ready) else {
                             return false
                         }
