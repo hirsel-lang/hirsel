@@ -31,9 +31,19 @@ type Fixup {
 // keep one and always loops.
 type Lookup: key = Present | Cached | Looped
 
+type LookupStub {
+    at: At,
+    x: u8,
+    y: u8,
+    row: u32,
+    field: u64,
+    back: u64,
+}
+
 type Asm {
     frame: u64,
     lookup: Lookup,
+    lookups: List[LookupStub],
     v3: bool,
     bytes: List[u8],
     insns: List[u64],
@@ -55,6 +65,7 @@ fn assembler(frame: u64, lookup: Lookup, v3: bool) -> Asm {
     Asm(
         frame: frame,
         lookup: lookup,
+        lookups: ir.empty_list(),
         v3: v3,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
@@ -601,6 +612,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Pack(op: machine.PackCanonicalF32, ..)
             | machine.Pack(op: machine.PackCanonicalF64, ..) => 48,
         machine.Pack(..) => 40,
+        machine.ArithImm(op: machine.Mul, imm: n, ..) if mul_stride(n) != None => 9,
         machine.CmpImm(imm: n, ..) | machine.ArithImm(imm: n, ..) => if short_imm(n) {
             4
         } else {
@@ -932,7 +944,7 @@ fn float_insns(
     left: u8,
     right: u8,
 ) -> Result[(), EncodeFault] {
-    let swap = d >= 18 && d == right && (op == machine.FAdd || op == machine.FMul)
+    let swap = !a.v3 && d >= 18 && d == right && (op == machine.FAdd || op == machine.FMul)
     let (l, r) = if swap {
         (right, left)
     } else {
@@ -989,12 +1001,21 @@ fn float_insns(
     }
     // SSE overwrites its left operand. Preserve a dying right operand
     // that shares the result home until the operation has read it.
-    let z = if d >= 16 && (d != r || l == r) {
+    let z = if d >= 16 && (d != r || l == r || a.v3) {
         d - 16
     } else {
         0u8
     }
-    let x = xmm_input(mut a, wide, l, z)?
+    let x = xmm_input(
+        mut a,
+        wide,
+        l,
+        if d == r {
+            0
+        } else {
+            z
+        },
+    )?
     let y = if r == l || machine.float_operands(op) == 1 {
         x
     } else {
@@ -1064,8 +1085,18 @@ fn float_result(
         machine.FWiden | machine.FNarrow => scalar(mut a, wide, 0x5A, z, x)?,
         machine.FCanonical => xmm_copy(mut a, z, x)?,
         _ => {
-            xmm_copy(mut a, z, x)?
-            scalar(mut a, wide, float_opcode(op), z, y)?
+            let opcode = float_opcode(op)
+            if a.v3 && z != x {
+                let pp: u8 = if wide {
+                    3
+                } else {
+                    2
+                }
+                vex_rr(mut a, pp, 1, false, opcode, z, x, y, None)?
+            } else {
+                xmm_copy(mut a, z, x)?
+                scalar(mut a, wide, opcode, z, y)?
+            }
         }
     }
     Ok(op == machine.FWiden || wide && op != machine.FNarrow)
@@ -1308,7 +1339,18 @@ fn emit_float_at_stubbed(
 
 // The bytes of one float operation and its instruction starts.
 pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Bytes, List[u64]) {
-    let mut a = assembler(0, Cached, false)
+    float_target_code(op, wide, d, l, r, false)
+}
+
+pkg fn float_target_code(
+    op: machine.FloatOp,
+    wide: bool,
+    d: u8,
+    l: u8,
+    r: u8,
+    v3: bool,
+) -> (Bytes, List[u64]) {
+    let mut a = assembler(0, Cached, v3)
     let _ = float_insns(mut a, op, wide, d, l, r)
     (clone(a.bytes), clone(a.insns))
 }
@@ -1408,19 +1450,23 @@ fn emit_float_store(
     mut nans: List[NanStub],
 ) -> Result[(), EncodeFault] {
     let row = a.rows[list.len(a.rows) - 1].at
-    let (z, other) = if live & reg_bit(f.left) == 0 {
-        (f.left - 16, f.right)
+    let (z, left, right) = if live & reg_bit(f.left) == 0 {
+        (f.left - 16, f.left, f.right)
     } else if f.at_src == None
         && (f.op == machine.FAdd || f.op == machine.FMul)
         && live & reg_bit(f.right) == 0 {
-        (f.right - 16, f.left)
+        (f.right - 16, f.right, f.left)
     } else {
-        xmm_copy(mut a, 0, f.left - 16)?
-        (0u8, f.right)
+        (0u8, f.left, f.right)
     }
     match f.at_src {
-        Some(src_sum) => sum_scalar_op(mut a, true, float_opcode(f.op), z, src_sum)?,
-        None => scalar(mut a, true, float_opcode(f.op), z, other - 16)?,
+        Some(src_sum) => {
+            xmm_copy(mut a, z, left - 16)?
+            sum_scalar_op(mut a, true, float_opcode(f.op), z, src_sum)?
+        }
+        None => {
+            let _ = float_result(mut a, f.op, true, z, left - 16, right - 16)?
+        }
     }
     ucomis(mut a, true, z, z)?
     start(mut a)
@@ -1617,21 +1663,27 @@ fn probe_store(mut a: Asm, address: u64) -> Result[(), EncodeFault] {
 // `pshufb` where the processor has it, which SSSE3_PROBE's cached answer of 3 tells, and a
 // loop over the bytes where it doesn't. Only `x` and the flags change. The first lookup
 // also asks the processor.
-fn vec_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
+fn vec_lookup(mut a: Asm, at: At, x: u8, y: u8) -> Result[(), EncodeFault] {
     if a.lookup == Present {
         return byte_pair(mut a, 0, x, y)
     }
-    let mut done = 0u64
     if a.lookup == Cached {
         probe_cmp(mut a, native.SSSE3_PROBE, 3)?
-        let slow = skip(mut a, 0x75)?
-        byte_pair(mut a, 0, x, y)?
         start(mut a)
-        byte(mut a, 0xE9)?
-        done = list.len(a.bytes)
+        byte(mut a, 0x0F)?
+        byte(mut a, 0x85)?
+        let field = list.len(a.bytes)
         le32(mut a, 0)?
-        land(mut a, slow)
+        byte_pair(mut a, 0, x, y)?
+        let back = list.len(a.bytes)
+        let row = a.rows[list.len(a.rows) - 1].at
+        ir.push(mut a.lookups, LookupStub(at: at, x: x, y: y, row: row, field: field, back: back))
+        return Ok(())
     }
+    scalar_lookup(mut a, x, y)
+}
+
+fn scalar_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
     insn(mut a, b"\x48\x83\xec\x50")?
     insn(mut a, b"\x48\x89\x44\x24\x30")?
     insn(mut a, b"\x48\x89\x4c\x24\x38")?
@@ -1670,12 +1722,7 @@ fn vec_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
     insn(mut a, b"\x48\x8b\x4c\x24\x38")?
     insn(mut a, b"\x48\x8b\x54\x24\x40")?
     insn(mut a, b"\x48\x8b\x5c\x24\x48")?
-    insn(mut a, b"\x48\x83\xc4\x50")?
-    if a.lookup == Cached {
-        let size: u32 = ir.narrow(list.len(a.bytes) - done - 4)
-        ir.set_word_le(mut a.bytes, done, size)
-    }
-    Ok(())
+    insn(mut a, b"\x48\x83\xc4\x50")
 }
 
 fn sub_rsp(mut a: Asm, amount: u32) -> Result[(), EncodeFault] {
@@ -2080,7 +2127,7 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             byte(mut a, 0xAF)?
             byte(mut a, modrm(3, d, s))?
         }
-        machine.ArithImm(op: machine.Mul, dst: d, imm: n) => mul_imm_op(mut a, d, d, n, true)?,
+        machine.ArithImm(op: machine.Mul, dst: d, imm: n) => imul(mut a, d, d, n, true)?,
         machine.ArithImm(op: ao, dst: d, imm: n) => {
             let group = match ao {
                 machine.Or => 1u8,
@@ -3440,16 +3487,11 @@ fn encode_entry_with(
                         zero_regs = 0
                         continue
                     }
-                }
-                if reg_move {
-                    if let Some(m) = mul_imm_pair(blk.ops, j) {
-                        mul_imm_op(mut a, m.dst, m.src, m.imm, m.wide)?
-                        if m.dst == machine.R10 {
-                            held = None
-                        }
+                    if let Some(m) = mul_imm(blk.ops, j) {
+                        resume = mul_imm_op(mut a, p, i, m, mut ins, mut scratch)?
+                        held = None
                         copied = None
                         stored = None
-                        resume = m.end
                         zero = None
                         zero_regs = 0
                         continue
@@ -4075,7 +4117,14 @@ fn encode_entry_with(
     for s in fmas {
         close_fma(mut a, p, s)?
     }
+    let lookups = replace(mut a.lookups, [])
+    for s in lookups {
+        patch_stub(mut a, s.at, s.field, s.row)?
+        scalar_lookup(mut a, s.x, s.y)?
+        jump_back(mut a, s.back)?
+    }
     if !list.is_empty(fmas)
+        || !list.is_empty(lookups)
         || !list.is_empty(guards)
         || !list.is_empty(neg1s)
         || !list.is_empty(nans)
@@ -4145,6 +4194,7 @@ fn encode_entry_with(
     let Asm(
         frame: _,
         lookup: _,
+        lookups: _,
         v3: _,
         bytes: take code,
         insns: take insns,

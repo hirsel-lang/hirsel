@@ -33,7 +33,7 @@ fn extend_op(mut a: Asm, at: At, d: u8, s: u8, width: u8, signed: bool) -> Resul
     }
 }
 
-fn mul_imm_op(mut a: Asm, dst: u8, src: u8, imm: i32, wide: bool) -> Result[(), EncodeFault] {
+fn imul(mut a: Asm, dst: u8, src: u8, imm: i32, wide: bool) -> Result[(), EncodeFault] {
     low_op(
         mut a,
         if short_imm(imm) {
@@ -50,7 +50,7 @@ fn mul_imm_op(mut a: Asm, dst: u8, src: u8, imm: i32, wide: bool) -> Result[(), 
 }
 
 // `dst` = `src` * `imm`, over the whole word when `wide` and else over the low half,
-// zero-extended. Replaces the copy and immediate multiply before `end` within one origin.
+// zero-extended. Replaces the immediate multiply and any preceding copy within one origin.
 type MulImm {
     end: u64,
     dst: u8,
@@ -59,21 +59,23 @@ type MulImm {
     wide: bool,
 }
 
-fn mul_imm_pair(ops: List[machine.Op], j: u64) -> Option[MulImm] {
-    let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] else {
-        return None
-    }
-    if d >= 16 || s >= 16 {
-        return None
-    }
-    let mut k = j + 1
-    while k < list.len(ops) {
-        match ops[k] {
-            machine.Define(..) | machine.Expect(..) => {
-                k += 1
+fn mul_imm(ops: List[machine.Op], j: u64) -> Option[MulImm] {
+    let mut k = j
+    let (d, s) = match ops[j] {
+        machine.ArithImm(op: machine.Mul, dst: r, ..) => (r, r),
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d < 16 && s < 16 => {
+            k += 1
+            while k < list.len(ops) {
+                match ops[k] {
+                    machine.Define(..) | machine.Expect(..) => {
+                        k += 1
+                    }
+                    _ => break,
+                }
             }
-            _ => break,
+            (d, s)
         }
+        _ => return None,
     }
     if k >= list.len(ops) {
         return None
@@ -89,6 +91,68 @@ fn mul_imm_pair(ops: List[machine.Op], j: u64) -> Option[MulImm] {
         None => (k + 1, true),
     }
     Some(MulImm(end: end, dst: d, src: s, imm: imm, wide: wide))
+}
+
+fn mul_stride(imm: i32) -> Option[(u8, u8)] {
+    match imm {
+        3 => Some((1, 0)),
+        5 => Some((2, 0)),
+        9 => Some((3, 0)),
+        6 => Some((1, 1)),
+        10 => Some((2, 1)),
+        18 => Some((3, 1)),
+        12 => Some((1, 2)),
+        20 => Some((2, 2)),
+        24 => Some((1, 3)),
+        _ => None,
+    }
+}
+
+fn mul_imm_op(
+    mut a: Asm,
+    p: machine.Plan,
+    i: u64,
+    m: MulImm,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) -> Result[u64, EncodeFault] {
+    let ops = view p.blocks[i].ops
+    let stride = mul_stride(m.imm)
+    if stride == None || m.src == machine.RSP || m.wide && !flags_dead(ops, m.end - 1) {
+        imul(mut a, m.dst, m.src, m.imm, m.wide)?
+        return Ok(m.end)
+    }
+    let (scale, shift) = option.unwrap(stride)
+    let x = machine.Sum(base: m.src, index: m.src, shift: scale, offset: 0)
+    sum_op(mut a, (false, m.wide, [0x8Du8]), m.dst, x)?
+    if shift == 0 {
+        return Ok(m.end)
+    }
+    let k = past_meta(ops, m.end)
+    if m.wide && k < list.len(ops) && m.dst != machine.RSP {
+        if let machine.Arith(
+            op: machine.Add,
+            dst: d,
+            src: s,
+        ) = ops[k] && d != s && (d == m.dst || s == m.dst) && flags_dead(ops, k) {
+            if d != m.dst && list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            if d == m.dst || live_at(p, ins, mut scratch.tail, i, k + 1) & reg_bit(m.dst) == 0 {
+                let base = if d == m.dst {
+                    s
+                } else {
+                    d
+                }
+                let at = machine.Sum(base: base, index: m.dst, shift: shift, offset: 0)
+                sum_op(mut a, (false, true, [0x8Du8]), d, at)?
+                return Ok(k + 1)
+            }
+        }
+    }
+    low_op(mut a, [0xC1], 4, m.dst, m.wide, false)?
+    byte(mut a, shift)?
+    Ok(m.end)
 }
 
 // The end of a word operation at `j` and the zero extension of its low half right after it,
@@ -940,7 +1004,7 @@ fn emit_checked32(
             drop_wide(mut a, from)
         }
         MulImm32(src: s, imm: imm) => {
-            mul_imm_op(mut a, c.dst, s, imm, false)?
+            imul(mut a, c.dst, s, imm, false)?
         }
         SumReg32(a: x, b: y) => {
             if c.dst == x {
