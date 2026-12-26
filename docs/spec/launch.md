@@ -5950,7 +5950,9 @@ ID, token and expiration have their normal TLS-7 visibility.
 The launcher resolves a sealed binding from its private state at each install,
 prepare or serving start. Each packed Execution receives its own entry rights.
 For an environment Secret the launcher passes the named application value as an entry right. It passes the entry's policy and per-kind index
-on the rights pipe. Startup consumes the descriptor before binding the parameter.
+on the rights pipe. A recipe publishes the source and policy of each sealed binding, and its
+image lists the vault name, policy and per-kind index in `.hirsel_launch`, where the launcher
+reads them. Startup consumes the descriptor before binding the parameter.
 A missing right or a policy mismatch refuses the start. The runtime exposes entry
 rights only through their typed parameters. Neither application Dir mounts nor
 Exec children receive plaintext files or secret-bearing descriptors. An approved
