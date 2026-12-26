@@ -1006,6 +1006,7 @@ pub type Branch { store: StoreId, id: u32 }
 pub fn main_branch(db: Db) -> Branch                            // id 0 of this store
 pub fn fork(mut db: Db, name: String, from: Snapshot) -> Result[(Branch, Ticket), Error] waits
 pub fn branch(db: Db, name: String) -> Option[Branch]
+pub fn branches(db: Db) -> List[Branch]                         // main plus all live branches
 pub fn adopt(mut db: Db, b: Branch) -> Result[Ticket, Error] waits     // fast-forward main to b, then delete b
 pub fn delete_branch(mut db: Db, b: Branch) -> Result[Ticket, Error] waits
 pub fn pin(mut db: Db, name: String, s: Snapshot) -> Result[Ticket, Error] waits

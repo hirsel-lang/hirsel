@@ -1674,3 +1674,161 @@ fn law_blob_ids_survive_restart_and_rewind(root: Dir, c: Clock, r: Random, tasks
     assert(stats.scanned_blobs == 1025 && stats.deleted_blobs == 1024)
     result.unwrap(local_bucket.close(take reopened))
 }
+
+@test
+fn law_delete_snapshot_protects_active_and_main_branches(
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let dir = make_dir(root, "lb-delsnap-")
+    let ak = "AKIADELSNAP"
+    let key = make_secret("local-bucket-secret-key-delsnap-1")
+    let mut cfg = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    cfg.fsync = false
+    let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take cfg))
+
+    let put_main = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", "/bkt/k", [], string.into_bytes("v1")),
+    ))
+    assert(put_main.status == 200u16)
+
+    // (a) Creating and deleting an inactive snapshot succeeds and removes it.
+    result.unwrap(local_bucket.snapshot(mut eng, "inactive"))
+    result.unwrap(local_bucket.delete_snapshot(mut eng, "inactive"))
+    let Error(
+        local_bucket.SnapshotNotFound(_),
+    ) = local_bucket.delete_snapshot(mut eng, "inactive") else {
+        fail("deleting an already-deleted snapshot should return SnapshotNotFound")
+    }
+    let Error(
+        local_bucket.SnapshotNotFound(_),
+    ) = local_bucket.use_branch(mut eng, "inactive") else {
+        fail("using a deleted snapshot should return SnapshotNotFound")
+    }
+
+    // Deleting main must be refused and leave main healthy.
+    let Error(local_bucket.InvalidConfig(_)) = local_bucket.delete_snapshot(mut eng, "main") else {
+        fail("deleting main branch must be refused")
+    }
+
+    // (b) Activating a branch/snapshot and calling delete_snapshot on it never strands engine.branch.
+    result.unwrap(local_bucket.snapshot(mut eng, "active_branch"))
+    result.unwrap(local_bucket.use_branch(mut eng, "active_branch"))
+    let Error(
+        local_bucket.InvalidConfig(_),
+    ) = local_bucket.delete_snapshot(mut eng, "active_branch") else {
+        fail("deleting the currently active branch must be refused")
+    }
+    let put_active = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", "/bkt/k2", [], string.into_bytes("on-active")),
+    ))
+    assert(put_active.status == 200u16)
+    let get_active = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "GET", "/bkt/k2", [], []),
+    ))
+    assert(get_active.status == 200u16)
+    assert(body_text(eng, get_active) == "on-active")
+
+    // Rewinding re-anchors to main; deleting main is still refused while deleting the inactive snapshot succeeds.
+    result.unwrap(local_bucket.rewind(mut eng, "active_branch"))
+    let Error(local_bucket.InvalidConfig(_)) = local_bucket.delete_snapshot(mut eng, "main") else {
+        fail("deleting main after rewind must be refused")
+    }
+    result.unwrap(local_bucket.delete_snapshot(mut eng, "active_branch"))
+    let put_after = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", "/bkt/k3", [], string.into_bytes("after-del")),
+    ))
+    assert(put_after.status == 200u16)
+    let get_after = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "GET", "/bkt/k3", [], []),
+    ))
+    assert(get_after.status == 200u16)
+    assert(body_text(eng, get_after) == "after-del")
+
+    result.unwrap(local_bucket.close(take eng))
+}
+
+@test
+fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let dir = make_dir(root, "lb-gcsnap-")
+    let ak = "AKIAGCSNAP"
+    let key = make_secret("local-bucket-secret-key-gcsnap-01")
+    let mut cfg = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    cfg.fsync = false
+    let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take cfg))
+
+    // (a) Put > 64 KiB object, snapshot "s1", overwrite and delete on main, run GC & expiry with [].
+    let orig = filled_bytes(70000u64, 41u8)
+    let replacement = filled_bytes(70000u64, 99u8)
+    let put1 = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", "/bkt/big", [], clone(orig)),
+    ))
+    assert(put1.status == 200u16)
+
+    result.unwrap(local_bucket.snapshot(mut eng, "s1"))
+
+    let put2 = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", "/bkt/big", [], clone(replacement)),
+    ))
+    assert(put2.status == 200u16)
+    let del_main = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "DELETE", "/bkt/big", [], []),
+    ))
+    assert(del_main.status == 204u16)
+
+    let gc1 = result.unwrap(local_bucket.gc_orphan_blobs(mut eng, []))
+    assert(gc1.deleted_blobs == 0u64)
+
+    let future_ms = int.saturating_add(
+        host.wall_ms(c),
+        int.saturating_mul(30u64, local_bucket.MS_PER_DAY),
+    )
+    let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, future_ms, []))
+    assert(exp.expired_versions >= 2u64)
+    assert(exp.deleted_blobs == 1u64)
+
+    result.unwrap(local_bucket.rewind(mut eng, "s1"))
+    let read_back = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "GET", "/bkt/big", [], []),
+    ))
+    assert(read_back.status == 200u16)
+    assert(result.unwrap(local_bucket.materialize_body(eng, read_back.body)) == orig)
+
+    // (b) Missing/faulted blobs_dir returns Error instead of Ok(GcStats(0, 0)).
+    result.unwrap(local_bucket.close(take eng))
+
+    let bad_dir = make_dir(root, "lb-gcerr-")
+    let mut cfg2 = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    cfg2.fsync = false
+    let mut eng2 = result.unwrap(local_bucket.open(tasks, bad_dir, c, r, take cfg2))
+    result.unwrap(std.dir.remove_all(bad_dir, "blobs"))
+    let Error(_) = local_bucket.gc_orphan_blobs(mut eng2, []) else {
+        fail("gc_orphan_blobs must propagate blobs_dir listing errors instead of Ok(GcStats(0, 0))")
+    }
+    result.unwrap(local_bucket.close(take eng2))
+}
