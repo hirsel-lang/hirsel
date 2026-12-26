@@ -39,11 +39,39 @@ type PatchEdge: plain {
     offset: u16
 }
 
+type DirectPath: plain {
+    map_slot: u16,
+    leaf_offset: u16,
+    row: u8,
+    depth: u8,
+    slots: Inline[u16, 4],
+    stamps: Inline[u64, 4]
+}
+
+const EMPTY_DIRECT_PATH: DirectPath = DirectPath(
+    map_slot: 0u16,
+    leaf_offset: 0u16,
+    row: 0u8,
+    depth: 0u8,
+    slots: [0u16; 4],
+    stamps: [0u64; 4],
+)
+
+type DirectPlan: plain {
+    map_stamp: u64,
+    count: u8,
+    same_collection: bool,
+    fork_level: u8,
+    first: DirectPath,
+    second: DirectPath
+}
+
 type InlineWrites =
     NoWrites
     | Edits((u32, page_inline.Fit), Option[List[(u32, page_inline.Fit)]])
     | Patches(PatchRun)
     | Pair(u32, Inline[PatchEdge, 2])
+    | Direct(DirectPlan)
 
 // A plan holds a unary path through its first fork or leaf. Longer paths
 // continue in children, in the order of their first edited keys.
@@ -116,6 +144,9 @@ fn leaf_prefix_unchanged(n: u64, first_byte: u16, last_byte: u16) -> bool noallo
 }
 
 pkg fn inline_plan_canonical(plan: InlinePlan) -> bool noalloc {
+    if let Direct(_) = view plan.writes {
+        return true
+    }
     if !plan.prefix_ok {
         return false
     }
@@ -127,6 +158,384 @@ pkg fn inline_plan_canonical(plan: InlinePlan) -> bool noalloc {
         }
     }
     true
+}
+
+pkg fn inline_is_direct(plan: InlinePlan) -> bool noalloc {
+    match view plan.writes {
+        Direct(_) => true,
+        NoWrites | Edits(..) | Patches(..) | Pair(..) => false,
+    }
+}
+
+fn direct_memory_collection(image: Image, slot: u64) -> bool noalloc {
+    let at = entry_at(image, slot)
+    let descriptor = at + 5 + u16_at(image.raw, at)
+    let Ok(
+        fields,
+    ) = page_descriptor.fields(image.raw, descriptor, u16_at(image.raw, descriptor - 2)) else {
+        return false
+    }
+    fields.residency == ResidentMemory
+        && (fields.kind == TableCollection || fields.kind == IndexCollection)
+}
+
+fn direct_batch_interior_ok(page: Page, lvl: u64, orig_n: u64, sibling: bool) -> bool noalloc {
+    if sibling && (list.len(page.image.raw) < TARGET / 4 || (lvl != 0 && orig_n == 1)) {
+        return false
+    }
+    if lvl > 1 && orig_n > 1 {
+        for edge in page.kids {
+            let HotPage(kid) = edge else {
+                return false
+            }
+            if list.len(kid.kids) == 1 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn resolve_direct_chain(
+    root: Arc[Page],
+    key: Bytes,
+    val_len: u64,
+    path: page_inline.RowPath,
+    start_depth: u64,
+    batch: bool,
+    start_sibling: bool,
+    mut out: DirectPath,
+    mut charge_bytes: u64,
+) -> bool {
+    let mut cur = view root
+    let mut rem = path
+    let mut depth = start_depth
+    let mut sibling = start_sibling
+    loop limit 4 {
+        let img = view cur.image
+        let fields: u64 = list.word_le(img.raw, 0)
+        let lvl = fields & 255
+        let orig_n = (fields >> 16) & 65535
+        if cur.loose || orig_n == 0 {
+            return false
+        }
+        if batch && !direct_batch_interior_ok(cur, lvl, orig_n, sibling) {
+            return false
+        }
+        charge_bytes += inline_copy_charge(cur)
+        let (slot, next_rem) = page_inline.row_path_step(rem)
+        if slot >= orig_n {
+            return false
+        }
+        if lvl == 0 {
+            if !page_inline.row_path_empty(next_rem) {
+                return false
+            }
+            if !page_inline.matches_key(img.raw, slot, key) {
+                return false
+            }
+            let Some(
+                offset,
+            ) = page_inline.fixed_offset(img.raw, entry_at(img, slot), val_len) else {
+                return false
+            }
+            out.slots[depth] = int.truncate(slot)
+            out.leaf_offset = int.truncate(offset)
+            out.depth = int.truncate(depth)
+            return true
+        }
+        if page_inline.row_path_empty(next_rem) || depth >= 3 {
+            return false
+        }
+        let Some(HotPage(kid)) = list.get(cur.kids, slot) else {
+            return false
+        }
+        out.slots[depth] = int.truncate(slot)
+        cur = kid
+        rem = next_rem
+        sibling = orig_n > 1
+        depth += 1
+    }
+    false
+}
+
+/// Plan one same-size inline overwrite directly from its resident `RowPath`,
+/// skipping general `InlinePlan` tree building and allocating zero heap bytes.
+pkg fn plan_direct_overwrite_one(
+    mut plan: InlinePlan,
+    root: Arc[Page],
+    collection: Bytes,
+    key: Bytes,
+    val_len: u64,
+    inline: u64,
+    row: u64,
+    path: page_inline.RowPath,
+    mut charge_bytes: u64,
+) -> bool {
+    if val_len > inline || page_inline.row_path_empty(path) || root.loose {
+        return false
+    }
+    let img = view root.image
+    if img.domain != CollectionMap || level(img) != 0 || count(img) == 0 {
+        return false
+    }
+    let (map_slot, hit) = search(img, collection)
+    if !hit || !direct_memory_collection(img, map_slot) {
+        return false
+    }
+    let Some(HotPage(coll_root)) = list.get(root.kids, map_slot) else {
+        return false
+    }
+    let mut charge = inline_copy_charge(root)
+    let mut first = EMPTY_DIRECT_PATH
+    first.map_slot = int.truncate(map_slot)
+    first.row = int.truncate(row)
+    if !resolve_direct_chain(
+        coll_root,
+        key,
+        val_len,
+        path,
+        0,
+        false,
+        false,
+        mut first,
+        mut charge,
+    ) {
+        return false
+    }
+    charge_bytes += charge
+    plan
+        .writes = Direct(DirectPlan(
+        map_stamp: 0u64,
+        count: 1u8,
+        same_collection: false,
+        fork_level: 0u8,
+        first: first,
+        second: EMPTY_DIRECT_PATH,
+    ))
+    true
+}
+
+/// Plan two key-ordered same-size inline overwrites directly from their resident
+/// `RowPath`s, supporting same-leaf, same-collection, and cross-collection pairs
+/// with zero heap allocations and exact stamp/byte parity with the general path.
+pkg fn plan_direct_overwrite_two(
+    mut plan: InlinePlan,
+    root: Arc[Page],
+    coll0: Bytes,
+    key0: Bytes,
+    val_len0: u64,
+    row0: u64,
+    path0: page_inline.RowPath,
+    coll1: Bytes,
+    key1: Bytes,
+    val_len1: u64,
+    row1: u64,
+    path1: page_inline.RowPath,
+    inline: u64,
+    mut charge_bytes: u64,
+) -> bool {
+    if val_len0 > inline
+        || val_len1 > inline
+        || page_inline.row_path_empty(path0)
+        || page_inline.row_path_empty(path1)
+        || root.loose {
+        return false
+    }
+    let img = view root.image
+    if img.domain != CollectionMap || level(img) != 0 || count(img) == 0 {
+        return false
+    }
+    let (map_slot0, hit0) = search(img, coll0)
+    if !hit0 || !direct_memory_collection(img, map_slot0) {
+        return false
+    }
+    let Some(HotPage(coll_root0)) = list.get(root.kids, map_slot0) else {
+        return false
+    }
+    let mut charge = inline_copy_charge(root)
+    let mut first = EMPTY_DIRECT_PATH
+    let mut second = EMPTY_DIRECT_PATH
+    first.map_slot = int.truncate(map_slot0)
+    first.row = int.truncate(row0)
+    second.row = int.truncate(row1)
+    if coll0 != coll1 {
+        let (map_slot1, hit1) = search(img, coll1)
+        if !hit1 || map_slot0 >= map_slot1 || !direct_memory_collection(img, map_slot1) {
+            return false
+        }
+        let Some(HotPage(coll_root1)) = list.get(root.kids, map_slot1) else {
+            return false
+        }
+        second.map_slot = int.truncate(map_slot1)
+        if !resolve_direct_chain(
+            coll_root0,
+            key0,
+            val_len0,
+            path0,
+            0,
+            false,
+            false,
+            mut first,
+            mut charge,
+        ) {
+            return false
+        }
+        if !resolve_direct_chain(
+            coll_root1,
+            key1,
+            val_len1,
+            path1,
+            0,
+            false,
+            false,
+            mut second,
+            mut charge,
+        ) {
+            return false
+        }
+        charge_bytes += charge
+        plan
+            .writes = Direct(DirectPlan(
+            map_stamp: 0u64,
+            count: 2u8,
+            same_collection: false,
+            fork_level: 0u8,
+            first: first,
+            second: second,
+        ))
+        return true
+    }
+    second.map_slot = int.truncate(map_slot0)
+    let mut cur = view coll_root0
+    let mut rem0 = path0
+    let mut rem1 = path1
+    let mut depth = 0u64
+    let mut sibling = false
+    loop limit 4 {
+        let cimg = view cur.image
+        let fields: u64 = list.word_le(cimg.raw, 0)
+        let lvl = fields & 255
+        let orig_n = (fields >> 16) & 65535
+        if cur.loose || orig_n == 0 || !direct_batch_interior_ok(cur, lvl, orig_n, sibling) {
+            return false
+        }
+        charge += inline_copy_charge(cur)
+        let (slot0, next_rem0) = page_inline.row_path_step(rem0)
+        let (slot1, next_rem1) = page_inline.row_path_step(rem1)
+        if slot0 >= orig_n || slot1 >= orig_n {
+            return false
+        }
+        if lvl == 0 {
+            if !page_inline.row_path_empty(next_rem0)
+                || !page_inline.row_path_empty(next_rem1)
+                || slot0 >= slot1 {
+                return false
+            }
+            if !page_inline.matches_key(cimg.raw, slot0, key0)
+                || !page_inline.matches_key(cimg.raw, slot1, key1) {
+                return false
+            }
+            let Some(
+                off0,
+            ) = page_inline.fixed_offset(cimg.raw, entry_at(cimg, slot0), val_len0) else {
+                return false
+            }
+            let Some(
+                off1,
+            ) = page_inline.fixed_offset(cimg.raw, entry_at(cimg, slot1), val_len1) else {
+                return false
+            }
+            first.slots[depth] = int.truncate(slot0)
+            first.leaf_offset = int.truncate(off0)
+            first.depth = int.truncate(depth)
+            second.slots[depth] = int.truncate(slot1)
+            second.leaf_offset = int.truncate(off1)
+            second.depth = int.truncate(depth)
+            charge_bytes += charge
+            plan
+                .writes = Direct(DirectPlan(
+                map_stamp: 0u64,
+                count: 2u8,
+                same_collection: true,
+                fork_level: int.truncate(depth),
+                first: first,
+                second: second,
+            ))
+            return true
+        }
+        if page_inline.row_path_empty(next_rem0)
+            || page_inline.row_path_empty(next_rem1)
+            || depth >= 3 {
+            return false
+        }
+        if slot0 == slot1 {
+            let Some(HotPage(kid)) = list.get(cur.kids, slot0) else {
+                return false
+            }
+            first.slots[depth] = int.truncate(slot0)
+            second.slots[depth] = int.truncate(slot0)
+            cur = kid
+            rem0 = next_rem0
+            rem1 = next_rem1
+            sibling = orig_n > 1
+            depth += 1
+        } else {
+            if slot0 > slot1 {
+                return false
+            }
+            let Some(HotPage(kid0)) = list.get(cur.kids, slot0) else {
+                return false
+            }
+            let Some(HotPage(kid1)) = list.get(cur.kids, slot1) else {
+                return false
+            }
+            first.slots[depth] = int.truncate(slot0)
+            second.slots[depth] = int.truncate(slot1)
+            let next_sib = orig_n > 1
+            if !resolve_direct_chain(
+                kid0,
+                key0,
+                val_len0,
+                next_rem0,
+                depth + 1,
+                true,
+                next_sib,
+                mut first,
+                mut charge,
+            ) {
+                return false
+            }
+            if !resolve_direct_chain(
+                kid1,
+                key1,
+                val_len1,
+                next_rem1,
+                depth + 1,
+                true,
+                next_sib,
+                mut second,
+                mut charge,
+            ) {
+                return false
+            }
+            if first.depth != second.depth {
+                return false
+            }
+            charge_bytes += charge
+            plan
+                .writes = Direct(DirectPlan(
+                map_stamp: 0u64,
+                count: 2u8,
+                same_collection: true,
+                fork_level: int.truncate(depth),
+                first: first,
+                second: second,
+            ))
+            return true
+        }
+    }
+    false
 }
 
 fn no_writes(plan: InlinePlan) -> bool noalloc {
@@ -630,7 +1039,84 @@ fn plan_at(
     true
 }
 
+fn stamp_direct(mut direct: DirectPlan, mut next: u64) -> Result[(), Error] noalloc {
+    direct.map_stamp = next
+    let Some(after_map) = int.checked_add(next, 1) else {
+        return Error(StampLimit)
+    }
+    next = after_map
+    if direct.count == 1u8 {
+        let d: u64 = int.widen(direct.first.depth)
+        for i in 0u64 .. d + 1 {
+            direct.first.stamps[i] = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
+        }
+        return Ok(())
+    }
+    if !direct.same_collection {
+        let d0: u64 = int.widen(direct.first.depth)
+        for i in 0u64 .. d0 + 1 {
+            direct.first.stamps[i] = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
+        }
+        let d1: u64 = int.widen(direct.second.depth)
+        for i in 0u64 .. d1 + 1 {
+            direct.second.stamps[i] = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
+        }
+        return Ok(())
+    }
+    let d: u64 = int.widen(direct.first.depth)
+    let f: u64 = int.widen(direct.fork_level)
+    if f < d {
+        let mut lvl = d
+        while lvl > f limit 4 {
+            direct.first.stamps[lvl] = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
+            lvl -= 1
+        }
+        lvl = d
+        while lvl > f limit 4 {
+            direct.second.stamps[lvl] = next
+            let Some(after) = int.checked_add(next, 1) else {
+                return Error(StampLimit)
+            }
+            next = after
+            lvl -= 1
+        }
+    }
+    let mut i = 0u64
+    while i <= f limit 4 {
+        let lvl = f - i
+        direct.first.stamps[lvl] = next
+        direct.second.stamps[lvl] = next
+        let Some(after) = int.checked_add(next, 1) else {
+            return Error(StampLimit)
+        }
+        next = after
+        i += 1
+    }
+    Ok(())
+}
+
 pkg fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Error] noalloc {
+    if let Direct(mut direct) = plan.writes {
+        stamp_direct(mut direct, mut next)?
+        plan.stamps[0u64] = direct.map_stamp
+        return Ok(())
+    }
     let has_children = match view plan.children {
         Some(children) => !list.is_empty(children),
         None => false,
@@ -679,6 +1165,9 @@ pkg fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Erro
 }
 
 pkg fn inline_preserves_slots(plan: InlinePlan) -> bool noalloc {
+    if let Direct(_) = view plan.writes {
+        return true
+    }
     if let Edits(write, rest) = view plan.writes {
         if !write.1.hit || write.1.delete {
             return false
@@ -723,6 +1212,9 @@ pkg fn inline_profile(reserve: InlineReserve) -> (u64, u64, u64) noalloc {
 }
 
 pkg fn inline_plan_rows_delta(plan: InlinePlan) -> (u64, u64) noalloc {
+    if let Direct(_) = view plan.writes {
+        return (0u64, 0u64)
+    }
     let mut old_total = 0u64
     let mut new_total = 0u64
     if let Edits(write, rest) = view plan.writes {
@@ -754,6 +1246,7 @@ pkg fn inline_visit_hot_pages(
     plan: InlinePlan,
     visit: scoped fn(Arc[Page]) -> bool,
 ) -> bool {
+    assert(!inline_is_direct(plan))
     let mut start = 0u64
     let plan_depth: u64 = int.widen(plan.depth)
     // A collection visitor starts below any map levels on the same path.
@@ -813,6 +1306,7 @@ pkg fn inline_visit_collection_roots(
     plan: InlinePlan,
     visit: scoped fn(Arc[Page], View[Bytes], InlinePlan) -> bool,
 ) -> bool {
+    assert(!inline_is_direct(plan))
     key_domain(root.image) != CollectionMap || visit_map_at(root, plan, 0, visit)
 }
 
@@ -950,11 +1444,171 @@ fn reserve_inline_node(
     Ok(())
 }
 
+fn reserve_direct_node(
+    mut root: Arc[Page],
+    mut step: u32,
+    mut reserve: InlineReserve,
+    descend_fn: scoped fn(mut Page, mut u32, mut InlineReserve) -> Result[(), Capacity],
+) -> Result[(), Capacity] {
+    let my_step = step
+    step += 1u32
+    let probed = arc.with_unique(
+        mut root,
+        scoped fn(mut page: Page) -> Result[(), Capacity] {
+            descend_fn(mut page, mut step, mut reserve)
+        },
+    )
+    if let Some(take ready) = take probed {
+        if prof.enabled() {
+            reserve.unique_pages = prof.word(prof.value(reserve.unique_pages) + 1)
+        }
+        return take ready
+    }
+    let mut shadow = (
+        bound bytes inline_copy_charge(root) {
+            copy_with_stamp(root, stamp(root.image))
+        }
+    )?
+    let shadow_slot = if let Some(mut shadows) = reserve.shadows {
+        list.try_reserve(mut shadows, 1)?
+        let at = list.len(shadows)
+        list.push(mut shadows, (my_step, None))
+        at
+    } else {
+        let mut shadows: List[(u32, Option[Arc[Page]])] = list.new()
+        list.try_reserve(mut shadows, 1)?
+        list.push(mut shadows, (my_step, None))
+        reserve.shadows = Some(take shadows)
+        0u64
+    }
+    option.unwrap(arc.with_unique(
+        mut shadow,
+        scoped fn(mut page: Page) -> Result[(), Capacity] {
+            descend_fn(mut page, mut step, mut reserve)
+        },
+    ))?
+    if let Some(mut shadows) = reserve.shadows {
+        shadows[shadow_slot].1 = Some(take shadow)
+    }
+    Ok(())
+}
+
+fn reserve_direct_chain(
+    mut root: Arc[Page],
+    path: DirectPath,
+    lvl: u64,
+    mut step: u32,
+    mut reserve: InlineReserve,
+) -> Result[(), Capacity] {
+    reserve_direct_node(
+        mut root,
+        mut step,
+        mut reserve,
+        scoped fn(mut page: Page, mut s: u32, mut r: InlineReserve) -> Result[(), Capacity] {
+            if lvl >= int.widen(path.depth) {
+                return Ok(())
+            }
+            let slot: u64 = int.widen(path.slots[lvl])
+            match page.kids[slot] {
+                HotPage(mut kid) => reserve_direct_chain(mut kid, path, lvl + 1, mut s, mut r),
+                ColdPage(_) => fail("page: inline path is resident"),
+            }
+        },
+    )
+}
+
+fn reserve_direct_pair(
+    mut root: Arc[Page],
+    direct: DirectPlan,
+    lvl: u64,
+    mut step: u32,
+    mut reserve: InlineReserve,
+) -> Result[(), Capacity] {
+    reserve_direct_node(
+        mut root,
+        mut step,
+        mut reserve,
+        scoped fn(mut page: Page, mut s: u32, mut r: InlineReserve) -> Result[(), Capacity] {
+            let d: u64 = int.widen(direct.first.depth)
+            let f: u64 = int.widen(direct.fork_level)
+            if lvl < f {
+                let slot: u64 = int.widen(direct.first.slots[lvl])
+                return match page.kids[slot] {
+                    HotPage(mut kid) => reserve_direct_pair(mut kid, direct, lvl + 1, mut s, mut r),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+            }
+            if f == d {
+                return Ok(())
+            }
+            let left_slot: u64 = int.widen(direct.first.slots[lvl])
+            match page.kids[left_slot] {
+                HotPage(
+                    mut kid,
+                ) => reserve_direct_chain(mut kid, direct.first, lvl + 1, mut s, mut r)?,
+                ColdPage(_) => fail("page: inline path is resident"),
+            }
+            let right_slot: u64 = int.widen(direct.second.slots[lvl])
+            match page.kids[right_slot] {
+                HotPage(
+                    mut kid,
+                ) => reserve_direct_chain(mut kid, direct.second, lvl + 1, mut s, mut r),
+                ColdPage(_) => fail("page: inline path is resident"),
+            }
+        },
+    )
+}
+
+fn reserve_direct(
+    mut root: Arc[Page],
+    direct: DirectPlan,
+    mut reserve: InlineReserve,
+) -> Result[(), Capacity] {
+    if direct.map_stamp == 0 {
+        return Ok(())
+    }
+    let mut step = 0u32
+    reserve_direct_node(
+        mut root,
+        mut step,
+        mut reserve,
+        scoped fn(mut map_page: Page, mut s: u32, mut r: InlineReserve) -> Result[(), Capacity] {
+            let s0: u64 = int.widen(direct.first.map_slot)
+            if direct.count == 1u8 {
+                return match map_page.kids[s0] {
+                    HotPage(
+                        mut kid,
+                    ) => reserve_direct_chain(mut kid, direct.first, 0, mut s, mut r),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+            }
+            if direct.same_collection {
+                return match map_page.kids[s0] {
+                    HotPage(mut kid) => reserve_direct_pair(mut kid, direct, 0, mut s, mut r),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+            }
+            match map_page.kids[s0] {
+                HotPage(mut kid) => reserve_direct_chain(mut kid, direct.first, 0, mut s, mut r)?,
+                ColdPage(_) => fail("page: inline path is resident"),
+            }
+            let s1: u64 = int.widen(direct.second.map_slot)
+            match map_page.kids[s1] {
+                HotPage(mut kid) => reserve_direct_chain(mut kid, direct.second, 0, mut s, mut r),
+                ColdPage(_) => fail("page: inline path is resident"),
+            }
+        },
+    )
+}
+
 pkg fn reserve_inline_plan(
     mut root: Arc[Page],
     plan: InlinePlan,
     mut reserve: InlineReserve,
 ) -> Result[(), Capacity] {
+    if let Direct(direct) = view plan.writes {
+        return reserve_direct(mut root, direct, mut reserve)
+    }
     if plan.stamps[0u64] == 0 {
         return Ok(())
     }
@@ -1014,12 +1668,209 @@ fn reserve_at(
 
 pkg type InlineRows = scoped fn(u64, scoped fn(Bytes, Bytes))
 
+fn apply_direct_chain(
+    mut root: Arc[Page],
+    path: DirectPath,
+    lvl: u64,
+    mut step: u32,
+    mut reserve: InlineReserve,
+    source: InlineRows,
+) {
+    install_shadow(mut root, mut step, mut reserve)
+    let _ = option.unwrap(arc.with_unique(
+        mut root,
+        scoped fn(mut page: Page) {
+            if lvl >= int.widen(path.depth) {
+                source(
+                    int.widen(path.row),
+                    scoped fn(_key: Bytes, value: Bytes) {
+                        page_inline.write_fixed_bytes(
+                            mut page.image.raw,
+                            int.widen(path.leaf_offset),
+                            value,
+                        )
+                    },
+                )
+            } else {
+                let slot: u64 = int.widen(path.slots[lvl])
+                match page.kids[slot] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_chain(mut kid, path, lvl + 1, mut step, mut reserve, source),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut page, slot, path.stamps[lvl + 1])
+            }
+            list.set_word_le(mut page.image.raw, 8, path.stamps[lvl])
+        },
+    ))
+}
+
+fn apply_direct_pair(
+    mut root: Arc[Page],
+    direct: DirectPlan,
+    lvl: u64,
+    mut step: u32,
+    mut reserve: InlineReserve,
+    source: InlineRows,
+) {
+    install_shadow(mut root, mut step, mut reserve)
+    let _ = option.unwrap(arc.with_unique(
+        mut root,
+        scoped fn(mut page: Page) {
+            let d: u64 = int.widen(direct.first.depth)
+            let f: u64 = int.widen(direct.fork_level)
+            if lvl < f {
+                let slot: u64 = int.widen(direct.first.slots[lvl])
+                match page.kids[slot] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_pair(mut kid, direct, lvl + 1, mut step, mut reserve, source),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut page, slot, direct.first.stamps[lvl + 1])
+            } else if f == d {
+                source(
+                    int.widen(direct.first.row),
+                    scoped fn(_key: Bytes, value: Bytes) {
+                        page_inline.write_fixed_bytes(
+                            mut page.image.raw,
+                            int.widen(direct.first.leaf_offset),
+                            value,
+                        )
+                    },
+                )
+                source(
+                    int.widen(direct.second.row),
+                    scoped fn(_key: Bytes, value: Bytes) {
+                        page_inline.write_fixed_bytes(
+                            mut page.image.raw,
+                            int.widen(direct.second.leaf_offset),
+                            value,
+                        )
+                    },
+                )
+            } else {
+                let left_slot: u64 = int.widen(direct.first.slots[lvl])
+                match page.kids[left_slot] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_chain(
+                        mut kid,
+                        direct.first,
+                        lvl + 1,
+                        mut step,
+                        mut reserve,
+                        source,
+                    ),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut page, left_slot, direct.first.stamps[lvl + 1])
+                let right_slot: u64 = int.widen(direct.second.slots[lvl])
+                match page.kids[right_slot] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_chain(
+                        mut kid,
+                        direct.second,
+                        lvl + 1,
+                        mut step,
+                        mut reserve,
+                        source,
+                    ),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut page, right_slot, direct.second.stamps[lvl + 1])
+            }
+            list.set_word_le(mut page.image.raw, 8, direct.first.stamps[lvl])
+        },
+    ))
+}
+
+fn apply_direct(
+    mut root: Arc[Page],
+    direct: DirectPlan,
+    mut reserve: InlineReserve,
+    source: InlineRows,
+) {
+    if direct.map_stamp == 0 {
+        return ()
+    }
+    let mut step = 0u32
+    install_shadow(mut root, mut step, mut reserve)
+    let _ = option.unwrap(arc.with_unique(
+        mut root,
+        scoped fn(mut map_page: Page) {
+            let s0: u64 = int.widen(direct.first.map_slot)
+            if direct.count == 1u8 {
+                match map_page.kids[s0] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_chain(
+                        mut kid,
+                        direct.first,
+                        0,
+                        mut step,
+                        mut reserve,
+                        source,
+                    ),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut map_page, s0, direct.first.stamps[0u64])
+            } else if direct.same_collection {
+                match map_page.kids[s0] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_pair(mut kid, direct, 0, mut step, mut reserve, source),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut map_page, s0, direct.first.stamps[0u64])
+            } else {
+                match map_page.kids[s0] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_chain(
+                        mut kid,
+                        direct.first,
+                        0,
+                        mut step,
+                        mut reserve,
+                        source,
+                    ),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut map_page, s0, direct.first.stamps[0u64])
+                let s1: u64 = int.widen(direct.second.map_slot)
+                match map_page.kids[s1] {
+                    HotPage(
+                        mut kid,
+                    ) => apply_direct_chain(
+                        mut kid,
+                        direct.second,
+                        0,
+                        mut step,
+                        mut reserve,
+                        source,
+                    ),
+                    ColdPage(_) => fail("page: inline path is resident"),
+                }
+                refresh_patch_edge(mut map_page, s1, direct.second.stamps[0u64])
+            }
+            list.set_word_le(mut map_page.image.raw, 8, direct.map_stamp)
+        },
+    ))
+}
+
 pkg fn apply_inline_plan(
     mut root: Arc[Page],
     plan: InlinePlan,
     mut reserve: InlineReserve,
     source: InlineRows,
 ) {
+    if let Direct(direct) = view plan.writes {
+        apply_direct(mut root, direct, mut reserve, source)
+        return ()
+    }
     let mut step = 0u32
     apply_at(mut root, plan, 0, mut step, mut reserve, source)
 }
@@ -1181,6 +2032,7 @@ fn apply_at(
                         mut reserve,
                         source,
                     ),
+                    Direct(_) => fail("page: direct plan applied via apply_at"),
                 }
                 if let Some(children) = view plan.children {
                     for i in 0 .. list.len(children) {

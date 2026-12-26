@@ -1,6 +1,7 @@
 type OrderedScratch {
     track: core.Cell[txn.TxTrack],
     cache: core.Cell[txn.TxLocalCache],
+    warm: core.Cell[txn.WriterWarm],
     prepared: txn.PreparedPool
 }
 
@@ -24,6 +25,13 @@ type WriterScratch {
     trims: Option[List[txn.StreamTrim]],
     call_text: Option[Bytes],
     call_key: Option[Bytes],
+}
+
+fn point_index_stats(db: Db) -> Option[txn.PointIndexStats] {
+    match view db.writer_scratch.scratch {
+        Some(scratch) => Some(txn.point_index_stats(scratch.warm)),
+        None => None,
+    }
 }
 
 fn empty_writer_scratch() -> WriterScratch {
@@ -590,19 +598,19 @@ fn coalesce_turn_stream_edits(mut tb: TurnStreamIndex, mut replies: pages.DataRo
 }
 
 fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] {
-    if !txn.streams_deferred(ran.pages) {
+    if !txn.streams_deferred(ran.draft.pages) {
         return Ok(())
     }
-    let stream_order = types.capacity(pages.data_order(ran.replies))?
+    let stream_order = types.capacity(pages.data_order(ran.draft.stream_ops))?
     let first = catalog.stamp_after(pages.holder_next_node(db.holders))?
     let mut next_stamp = first
     let mut planned = txn.plan_stream_pages(
         pages.holder_heads(db.holders)[0u64].roots.streams,
-        ran.replies,
+        ran.draft.stream_ops,
         stream_order,
         mut next_stamp,
     )?
-    match ran.pages {
+    match ran.draft.pages {
         InlineRan(mut plan) => {
             plan.streams = take planned
         },
@@ -619,7 +627,12 @@ fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] 
                     mut stream_reserve,
                 ))
             )?
-            txn.install_stream_pages(mut streams_tree, planned, mut stream_reserve, ran.replies)
+            txn.install_stream_pages(
+                mut streams_tree,
+                planned,
+                mut stream_reserve,
+                ran.draft.stream_ops,
+            )
             held.roots.streams = take streams_tree
             held.streams = StreamsReady
         },
@@ -760,13 +773,24 @@ fn finish_ordered_in_turn_inner(
     let mut reserves = empty_inline_reserves()
     let mut publication = NoSnapshot
     match admit_draft_for_commit(mut db, 0u64, mut draft, mut reserves, mut publication) {
-        CommitBeforeError(take problem) => Error(Before(take problem, None)),
-        CommitOverLimit(Journal(room)) => Error(Before(Full(Journal(room)), None)),
-        CommitOverLimit(problem) => Ok(TurnNoRoom(problem)),
+        CommitBeforeError(take problem) => {
+            recycle_ran_draft(mut db, take draft)
+            Error(Before(take problem, None))
+        },
+        CommitOverLimit(Journal(room)) => {
+            recycle_ran_draft(mut db, take draft)
+            Error(Before(Full(Journal(room)), None))
+        },
+        CommitOverLimit(problem) => {
+            recycle_ran_draft(mut db, take draft)
+            Ok(TurnNoRoom(problem))
+        },
         CommitReady(take room) => {
             if !turn_batch_active(db) {
-                seal_commit_prefix(mut db, draft.frame)
-                    ?=> |take problem| Before(take problem, None)
+                if let Error(take problem) = seal_commit_prefix(mut db, draft.draft.frame) {
+                    recycle_ran_draft(mut db, take draft)
+                    return Error(Before(take problem, None))
+                }
             }
             let (
                 take committed,
@@ -779,6 +803,7 @@ fn finish_ordered_in_turn_inner(
                 mut publication,
                 take room,
             )
+            recycle_ran_draft(mut db, take draft)
             if let Some(index) = committed.window_slot {
                 let Journal(sequence, 0, version) = committed.ticket.mark else {
                     fail("store: ordered commit missing journal mark")
@@ -1130,11 +1155,20 @@ fn finish_draft_in_turn[R, A](
     let mut reserves = empty_inline_reserves()
     let mut publication = NoSnapshot
     match admit_draft_for_commit(mut db, 0u64, mut draft, mut reserves, mut publication) {
-        CommitBeforeError(take problem) => Error(take problem),
-        CommitOverLimit(problem) => Ok(Refused(problem)),
+        CommitBeforeError(take problem) => {
+            recycle_ran_draft(mut db, take draft)
+            Error(take problem)
+        },
+        CommitOverLimit(problem) => {
+            recycle_ran_draft(mut db, take draft)
+            Ok(Refused(problem))
+        },
         CommitReady(take room) => {
             if !turn_batch_active(db) {
-                seal_commit_prefix(mut db, draft.frame)?
+                if let Error(take problem) = seal_commit_prefix(mut db, draft.draft.frame) {
+                    recycle_ran_draft(mut db, take draft)
+                    return Error(take problem)
+                }
             }
             let (
                 take committed,
@@ -1147,6 +1181,7 @@ fn finish_draft_in_turn[R, A](
                 mut publication,
                 take room,
             )
+            recycle_ran_draft(mut db, take draft)
             remember_inline_turn(mut db, committed.inline_pages)
             deliver_commit_handoff(mut db, take pending, HandoffTurnBatch)?
             let CommittedDraft(ticket, info, reads: take reads, ..) = take committed
@@ -1162,7 +1197,7 @@ fn run_draft_in_turn_once[R, A](
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
-    let _ = ensure_writer_scratch(mut db, writer_scratch)
+    let _ = ensure_writer_scratch(mut db, false)
     let (take caught, _) = {
         let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: ordered turn scratch missing")
@@ -1171,6 +1206,11 @@ fn run_draft_in_turn_once[R, A](
         let local_cache = view scratch.cache
         txn.reserve_prepared(scratch.prepared)
         txn.reset_tx_track(track)
+        txn.sync_point_index(
+            scratch.warm,
+            pages.holder_heads(db.holders)[0].id,
+            pages.holder_point_gen(db.holders),
+        )
         let perform: scoped[view] fn() -> (
             Finished[R, A],
             u64,

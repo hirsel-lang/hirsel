@@ -28,7 +28,7 @@ pkg scoped type ResidentTableFetch {
 
 scoped type ResidentTableSource =
     ResidentTableEmpty
-    | ResidentTableHot(View[Arc[page_layout.Page]])
+    | ResidentTableHot(u32, View[Arc[page_layout.Page]])
     | ResidentTableShared(View[capture.SharedState], u32)
 
 pkg fn prepare_resident_table_fetch[Event: inert + shareable + send](
@@ -60,7 +60,7 @@ pkg fn prepare_resident_table_fetch[Event: inert + shareable + send](
             if fields.residency != ResidentMemory || fields.kind != TableCollection {
                 return None
             }
-            ResidentTableHot(view root)
+            ResidentTableHot(id, view root)
         },
         Some((ColdPage(_), _)) => return None,
     }
@@ -97,8 +97,37 @@ pkg fn resident_table_fetch_with[Event: inert + shareable + send, R, E](
             },
             None => Ok(Ok(None)),
         },
-        ResidentTableHot(root) => {
-            let Some((leaf, slot)) = page_layout.lookup_leaf_slot(root, suffix) else {
+        ResidentTableHot(id, root) => {
+            let located = if let Some(point_path) = point_index_probe(tx, id, suffix) {
+                let hinted = page_layout.lookup_leaf_slot_hint(root, suffix, point_path)
+                if option.is_some(hinted) {
+                    hinted
+                } else {
+                    match page_layout.walk_position(root, suffix) {
+                        Some((leaf, slot, route)) => {
+                            point_index_store(tx, id, suffix, page_inline.row_path(route, slot))
+                            Some((leaf, slot))
+                        },
+                        None => {
+                            point_index_remove(tx, id, suffix)
+                            None
+                        },
+                    }
+                }
+            } else if list.len(suffix) <= POINT_INDEX_KEY_MAX
+                && option.is_none(view tx.owned.roots)
+                && option.is_none(tx.shared) {
+                match page_layout.walk_position(root, suffix) {
+                    Some((leaf, slot, route)) => {
+                        point_index_store(tx, id, suffix, page_inline.row_path(route, slot))
+                        Some((leaf, slot))
+                    },
+                    None => None,
+                }
+            } else {
+                page_layout.lookup_leaf_slot(root, suffix)
+            }
+            let Some((leaf, slot)) = located else {
                 return Ok(Ok(None))
             }
             match page_inline.read_row(leaf, slot) {
@@ -291,24 +320,66 @@ fn base_row[Event: inert + shareable + send](
     }
     let cache_path = option.is_none(tx.shared)
         && (fields.kind == TableCollection || fields.kind == IndexCollection)
+    let use_point = cache_path
+        && option.is_none(tx.owned.roots)
+        && list.len(inner) <= POINT_INDEX_KEY_MAX
+    let table_id: u32 = list.word_be(key, 0)
     let cached_path = if cache_path {
         peek_row_path(tx, pages.tree_stamp(tree), key)
     } else {
         None
     }
     // A resident table hit needs the leaf and its path even on a positive
-    // hash probe. Go straight to the tree for short point keys.
+    // hash probe. Check the single-tx path cache, then the cross-tx point index,
+    // before falling back to a tree walk.
     let looked = if let Some(cached) = cached_path {
         let hinted = head_directory.lookup_tree_hint(root, inner, cached.path.path)
         if option.is_some(hinted) {
             hinted
         } else {
-            head_directory.lookup_tree(root, inner)
+            let fresh = head_directory.lookup_tree(root, inner)
+            if use_point {
+                match fresh {
+                    Some((_, _, fresh_loc)) => {
+                        point_index_store(tx, table_id, inner, fresh_loc.path)
+                    },
+                    None => point_index_remove(tx, table_id, inner),
+                }
+            }
+            fresh
+        }
+    } else if use_point {
+        if let Some(point_path) = point_index_probe(tx, table_id, inner) {
+            let hinted = head_directory.lookup_tree_hint(root, inner, point_path)
+            if option.is_some(hinted) {
+                hinted
+            } else {
+                let fresh = head_directory.lookup_tree(root, inner)
+                match fresh {
+                    Some((_, _, fresh_loc)) => {
+                        point_index_store(tx, table_id, inner, fresh_loc.path)
+                    },
+                    None => point_index_remove(tx, table_id, inner),
+                }
+                fresh
+            }
+        } else {
+            let fresh = if fields.kind == TableCollection && list.len(inner) <= 8 {
+                head_directory.lookup_tree(root, inner)
+            } else if let Some(bank) = tx.bank {
+                head_directory.lookup(bank, root, table_id, inner)
+            } else {
+                head_directory.lookup_tree(root, inner)
+            }
+            if let Some((_, _, fresh_loc)) = fresh {
+                point_index_store(tx, table_id, inner, fresh_loc.path)
+            }
+            fresh
         }
     } else if cache_path && fields.kind == TableCollection && list.len(inner) <= 8 {
         head_directory.lookup_tree(root, inner)
     } else if let Some(bank) = tx.bank {
-        head_directory.lookup(bank, root, list.word_be(key, 0), inner)
+        head_directory.lookup(bank, root, table_id, inner)
     } else if cache_path {
         head_directory.lookup_tree(root, inner)
     } else {

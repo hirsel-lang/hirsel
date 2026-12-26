@@ -445,6 +445,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
         WriterCache(
             c,
             _,
+            _,
         ) => cell.with(
             c,
             (),
@@ -710,7 +711,7 @@ pkg fn install[Event: inert + shareable + send, R, E](
             set_tx_view(tx, Some(take view_tree))
         } else {
             let cache = match tx.cache {
-                WriterCache(c, _) => c,
+                WriterCache(c, _, _) => c,
                 _ => own_local_cache(tx.owned.local_cache),
             }
             fold_ops(mut tx.owned.ops, tx.owned.below, false, Some(cache), take ops)
@@ -1426,9 +1427,43 @@ fn charge_at[Event: inert + shareable + send](
     let (stored, route): (u32, Option[head_directory.Location]) = match cached_stored {
         Some(width) => (width, None),
         None => {
-            let found = match tx.bank {
-                Some(bank) => head_directory.lookup(bank, held_col.root, held_col.id, inner),
-                None => head_directory.lookup_tree(held_col.root, inner),
+            let use_point = (kind == TableCollection || kind == IndexCollection)
+                && option.is_none(tx.attempt)
+                && option.is_none(tx.owned.roots)
+                && list.len(inner) <= POINT_INDEX_KEY_MAX
+            let found = if use_point {
+                if let Some(point_path) = point_index_probe(tx, held_col.id, inner) {
+                    let hinted = head_directory.lookup_tree_hint(held_col.root, inner, point_path)
+                    if option.is_some(hinted) {
+                        hinted
+                    } else {
+                        let fresh = head_directory.lookup_tree(held_col.root, inner)
+                        match fresh {
+                            Some((_, _, fresh_loc)) => {
+                                point_index_store(tx, held_col.id, inner, fresh_loc.path)
+                            },
+                            None => point_index_remove(tx, held_col.id, inner),
+                        }
+                        fresh
+                    }
+                } else {
+                    let fresh = if list.len(inner) <= 8 {
+                        head_directory.lookup_tree(held_col.root, inner)
+                    } else if let Some(bank) = tx.bank {
+                        head_directory.lookup(bank, held_col.root, held_col.id, inner)
+                    } else {
+                        head_directory.lookup_tree(held_col.root, inner)
+                    }
+                    if let Some((_, _, fresh_loc)) = fresh {
+                        point_index_store(tx, held_col.id, inner, fresh_loc.path)
+                    }
+                    fresh
+                }
+            } else {
+                match tx.bank {
+                    Some(bank) => head_directory.lookup(bank, held_col.root, held_col.id, inner),
+                    None => head_directory.lookup_tree(held_col.root, inner),
+                }
             }
             match found {
                 Some((leaf, slot, path)) => {
@@ -1847,7 +1882,7 @@ pkg fn reserve_ids[Event: inert + shareable + send](
         return Error(Limit(Ids))
     }
     let track = match tx.cache {
-        TrackedCache(t) | WriterCache(_, t) => t,
+        TrackedCache(t) | WriterCache(_, t, _) => t,
         _ => fail("store: reserving ids outside a writer"),
     }
     cell.with(
@@ -1884,12 +1919,16 @@ pkg fn fetch_logical[Event: inert + shareable + send](
     if let Some(staged) = staged_row(tx, key) {
         if let Some(reads) = tx.reads {
             read.note(reads, point_event(take key))
+        } else {
+            return_recycled_key(tx, take key)
         }
         return Ok(staged)
     }
     let found = fetch_base(tx, key)?
     if let Some(reads) = tx.reads {
         read.note(reads, point_event(take key))
+    } else {
+        return_recycled_key(tx, take key)
     }
     Ok(found)
 }
@@ -1907,6 +1946,8 @@ pkg fn contains_logical[Event: inert + shareable + send](
     }
     if let Some(reads) = tx.reads {
         read.note(reads, point_event(take key))
+    } else {
+        return_recycled_key(tx, take key)
     }
     Ok(found)
 }
@@ -1919,14 +1960,18 @@ pkg scoped type ReaderBindings {
 pkg scoped type TxCache =
     OwnCache
     | TrackedCache(View[core.Cell[TxTrack]])
-    | WriterCache(View[core.Cell[TxLocalCache]], View[core.Cell[TxTrack]])
+    | WriterCache(
+        View[core.Cell[TxLocalCache]],
+        View[core.Cell[TxTrack]],
+        View[core.Cell[WriterWarm]],
+    )
     | SnapshotCache(View[Latest[catalog.ReaderCache]], View[Arc[catalog.ReaderCache]])
 
 fn cache_track(cache: TxCache) -> Option[View[core.Cell[TxTrack]]] in cache noalloc {
     match cache {
         OwnCache => None,
         TrackedCache(track) => Some(track),
-        WriterCache(_, track) => Some(track),
+        WriterCache(_, track, _) => Some(track),
         SnapshotCache(_, _) => None,
     }
 }
@@ -1960,33 +2005,58 @@ fn initial_frame(journaled: bool) -> (Option[u64], u64) {
     }
 }
 
-pkg fn reserve_turn_draft(cache: core.Cell[TxLocalCache], start: TxStart, limit: u64) -> u64 {
-    let charge = draft_record_bytes()
-    if limit < charge {
-        clear_tx_cache(cache, false)
+pkg fn reserve_turn_draft(
+    cache: core.Cell[TxLocalCache],
+    warm: core.Cell[WriterWarm],
+    start: TxStart,
+    limit: u64,
+) -> u64 {
+    let base_charge = draft_record_bytes()
+    if limit < base_charge {
+        drop_turn_draft(cache, warm)
         return 0
     }
-    let warm = cell.with(
+    let keep_recycled = limit >= int.saturating_add(base_charge, 4096u64)
+    if !keep_recycled {
+        drop_recycled_keys(warm)
+    }
+    let (
+        spare,
+        arena_bytes,
+    ) = cell.with(
         cache,
-        (),
-        fn(mut local: TxLocalCache, take _unit: ()) -> bool {
+        keep_recycled,
+        fn(mut local: TxLocalCache, take keep: bool) -> (bool, u64) {
             if let Spare(mut owned) = local.scratch {
+                if keep {
+                    if let Some(arena) = view owned.ops.rows.arena {
+                        if list.capacity(arena) <= 256u64 {
+                            return (true, list.capacity(arena))
+                        }
+                    }
+                }
                 owned.ops.rows.arena = None
-                return true
+                return (true, 0)
             }
-            false
+            (false, 0)
         },
     )
-    if warm {
+    let recycled_bytes = int.saturating_add(recycled_key_bytes(warm), arena_bytes)
+    let charge = int.saturating_add(base_charge, recycled_bytes)
+    if limit < charge {
+        drop_turn_draft(cache, warm)
+        return 0
+    }
+    if spare {
         let admitted = bound bytes limit {
             ()
         }
         if let Error(_) = admitted {
-            clear_tx_cache(cache, false)
+            drop_turn_draft(cache, warm)
             return 0
         }
     } else {
-        let Some(room) = int.checked_add(limit, charge) else {
+        let Some(room) = int.checked_add(limit, base_charge) else {
             return 0
         }
         let made = bound bytes room {
@@ -1999,11 +2069,16 @@ pkg fn reserve_turn_draft(cache: core.Cell[TxLocalCache], start: TxStart, limit:
     charge
 }
 
+fn drop_turn_draft(cache: core.Cell[TxLocalCache], warm: core.Cell[WriterWarm]) {
+    clear_tx_cache(cache, false)
+    drop_recycled_keys(warm)
+}
+
 pkg fn begin_resident_owned[Event: inert + shareable + send](
     scope: TxViews[Event],
     start: TxStart,
 ) -> Box[TxOwned] {
-    if let WriterCache(cache, _) = scope.cache {
+    if let WriterCache(cache, _, _) = scope.cache {
         let spare = cell.with(
             cache,
             (),
@@ -2037,7 +2112,7 @@ pkg fn begin_owned[Event: inert + shareable + send](
 ) -> Box[TxOwned] {
     let own_cache = match scope.cache {
         OwnCache | TrackedCache(_) => true,
-        WriterCache(_, _) | SnapshotCache(_, _) => false,
+        WriterCache(_, _, _) | SnapshotCache(_, _) => false,
     }
     new_owned(start, own_cache)
 }
@@ -2107,7 +2182,7 @@ fn with_tx_views[Event: inert + shareable + send](
 // empty allocation to the next resident call. Never retain a root or a row.
 pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]) {
     let TxState(owned: take empty, cache: cache, ..) = take tx
-    let WriterCache(slot, _) = cache else {
+    let WriterCache(slot, _, _) = cache else {
         return
     }
     if empty.own != 0
@@ -2223,7 +2298,7 @@ pkg fn fork_tx[Event: inert + shareable + send](tx: TxState[Event]) -> TxState[E
         bank: tx.bank,
         reads: tx.reads,
         cache: match tx.cache {
-            TrackedCache(track) | WriterCache(_, track) => TrackedCache(view track),
+            TrackedCache(track) | WriterCache(_, track, _) => TrackedCache(view track),
             _ => OwnCache,
         },
         attempt: tx.attempt,
@@ -2363,7 +2438,7 @@ fn tx_catalog_resident_stamp[Event: inert + shareable + send](
     match view tx.owned.roots {
         Some(held) => if option.is_some(held.catalog.checkpoint) {
             None
-        } else if let WriterCache(_, _) = tx.cache {
+        } else if let WriterCache(_, _, _) = tx.cache {
             Some(0u64)
         } else {
             Some(page_layout.stamp(page_layout.image_of(held.catalog.root)))

@@ -128,7 +128,7 @@ fn inline_meter_arm(c: Clock, held: bool, neighbours: u64) -> Result[(), Error] 
             return Error(Missing("prepare rollback fixture"))
         }
         let mut candidate = take staged
-        let InlineRan(take plan) = replace(mut candidate.pages, NoRanPages) else {
+        let InlineRan(take plan) = replace(mut candidate.draft.pages, NoRanPages) else {
             return Error(Missing("rollback inline plan"))
         }
         match (
@@ -151,7 +151,7 @@ fn inline_meter_arm(c: Clock, held: bool, neighbours: u64) -> Result[(), Error] 
     let Ran(RanCommit(take outcome, take ran)) = take decided else {
         return Error(Missing("admit at both boundaries"))
     }
-    let planned_data = match view ran.pages {
+    let planned_data = match view ran.draft.pages {
         InlineRan(plan) => page_layout.inline_preserves_slots(plan.data),
         _ => return Error(Missing("isolated transfer was not planned inline")),
     }
@@ -164,7 +164,7 @@ fn inline_meter_arm(c: Clock, held: bool, neighbours: u64) -> Result[(), Error] 
     let Ready(take publication) = prepare_run_commit(mut db, 0, mut accepted, mut reserves)? else {
         return Error(Missing("ready transfer"))
     }
-    let copies = match view accepted.pages {
+    let copies = match view accepted.draft.pages {
         InlineRan(
             plan,
         ) => page_layout.inline_shadow_pages(reserves.data)
@@ -314,7 +314,7 @@ fn test_as_if_alone_page_edits(c: Clock) -> Result[(), Error] waits {
         let Ready(take publication) = prepare_run_commit(mut db, 0, mut ready, mut reserves)? else {
             return Error(Missing("prepare first transfer"))
         }
-        if let ReplaceDirectory(_) = ready.directory {
+        if let ReplaceDirectory(_) = ready.draft.directory {
             return Error(Missing("fresh stream rebuilt the data directory"))
         }
         let _ = commit_prepared(mut db, 0, take outcome, mut ready, take publication, mut reserves)
@@ -542,7 +542,7 @@ fn multi_edit_stream_step(
     let mut ran = take raw_ran
     let wire = {
         let base_colls = pages.holder_heads(db.holders)[0u64].roots.collections
-        let keyed_view: Option[View[format.KeyedDraft]] = match view ran.keyed {
+        let keyed_view: Option[View[format.KeyedDraft]] = match view ran.draft.keyed {
             Some(draft) => Some(view draft),
             None => None,
         }
@@ -553,10 +553,10 @@ fn multi_edit_stream_step(
                 Some(view base_colls),
                 None,
                 None,
-                mut ran.edits,
-                ran.order,
+                mut ran.draft.ops,
+                ran.draft.order,
                 pages.NO_FRAME_TAIL,
-                ran.replies,
+                ran.draft.stream_ops,
                 keyed_view,
                 1,
                 72,
@@ -565,7 +565,7 @@ fn multi_edit_stream_step(
         )?
     }
     let commit = journal_decode_commit("inline-stream-law", list.slice(wire, 16, list.len(wire)))?
-    let inline_used = match view ran.pages {
+    let inline_used = match view ran.draft.pages {
         InlineRan(plan) => match view plan.streams {
             NoStreams => true,
             InlineStreams(..) => true,
@@ -580,7 +580,7 @@ fn multi_edit_stream_step(
     let Ready(take publication) = prepare_run_commit(mut db, 0, mut accepted, mut reserves)? else {
         return Error(Missing("multi-edit stream step prepare_run_commit"))
     }
-    let stream_shadows = match view accepted.pages {
+    let stream_shadows = match view accepted.draft.pages {
         InlineRan(plan) => match view plan.streams {
             NoStreams => 0u64,
             InlineStreams(..) => page_layout.inline_shadow_pages(reserves.streams),
@@ -1985,4 +1985,1100 @@ fn cold_draft_retries_keep_every_resolved_leaf(
         }
     }
     close(take db)
+}
+
+fn exact_same_store_page_tree(a: Arc[page_layout.Page], b: Arc[page_layout.Page]) -> bool {
+    let ia = page_layout.image_of(a)
+    let ib = page_layout.image_of(b)
+    if page_layout.payload(ia) != page_layout.payload(ib)
+        || page_layout.totals(a) != page_layout.totals(b) {
+        return false
+    }
+    let lvl = page_layout.level(ia)
+    let is_map = page_layout.key_domain(ia) == CollectionMap
+    for slot in 0u64 .. page_layout.count(ia) {
+        if lvl != 0 || is_map {
+            let ca = option.unwrap(page_layout.child(a, slot))
+            let cb = option.unwrap(page_layout.child(b, slot))
+            if !exact_same_store_page_tree(ca, cb) {
+                return false
+            }
+        } else if let Some(BlobEdge(edge)) = page_layout.owning_edge(ia, slot) {
+            if page_layout.body(a, edge.body) != page_layout.body(b, edge.body) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// The reference Store commits the same staged rows from a general plan. Admission
+// and install then take the general route, because the plan is no longer direct.
+fn replan_general(db: Db, mut draft: RanDraft) -> Result[(), Error] {
+    let mut general = page_layout.inline_plan(0)
+    let mut charge = 0u64
+    assert(txn.inline_rows(
+        pages.holder_heads(db.holders)[0u64].roots.collections,
+        draft.draft.ops,
+        draft.draft.order,
+        mut general,
+        mut charge,
+    ))
+    assert(!page_layout.inline_is_direct(general))
+    let mut next = draft.draft.first_stamp
+    pages.page_result(page_layout.stamp_inline_plan(mut general, mut next))?
+    match draft.draft.pages {
+        InlineRan(mut plan) => {
+            assert(page_layout.inline_is_direct(plan.data))
+            plan.data = take general
+        },
+        NoRanPages | MaterializedRan(_) => fail("parity: expected a direct plan"),
+    }
+    Ok(())
+}
+
+fn parity_step_both[R, A](
+    mut db_fast: Db,
+    mut db_ref: Db,
+    expect_direct: bool,
+    body: scoped[view] fn(mut Tx) -> Result[R, A],
+) -> Result[(Outcome[R, A], Outcome[R, A]), Error] waits {
+    let fast_out = run_draft_in_turn(
+        mut db_fast,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            apply_body(mut draft, writes, body)
+        },
+    )?
+    let head = view pages.holder_heads(db_ref.holders)[0u64]
+    let wall = host.wall_ms(db_ref.clock)
+    let staged = staged_until_decided(
+        mut db_ref,
+        0u64,
+        wall,
+        None,
+        None,
+        false,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            apply_body(mut draft, writes, body)
+        },
+    )?
+    let ref_out: Outcome[R, A] = match take staged {
+        Over(take o) => take o,
+        Ran(RanSkipped(take v, take seen)) => {
+            assert(!expect_direct)
+            Committed(commit_skipped(db_ref, 0u64, take v, take seen))
+        },
+        Ran(RanCommit(take v, mut draft)) => {
+            let is_direct = match view draft.draft.pages {
+                InlineRan(plan) => page_layout.inline_is_direct(plan.data),
+                NoRanPages | MaterializedRan(_) => false,
+            }
+            assert(is_direct == expect_direct)
+            if is_direct {
+                replan_general(db_ref, mut draft)?
+            }
+            match settle_admit_draft(mut db_ref, 0u64, take draft, HandoffRelieved)? {
+                AdmittedDone(
+                    ticket,
+                    ci,
+                    take seen,
+                ) => committed_outcome(take v, ticket, ci, take seen),
+                AdmittedRefused(problem) => Refused(problem),
+            }
+        },
+        DraftError(take problem) => return Error(take problem),
+        Latched => fail("parity: unexpected latched stage"),
+        DriftStop(take name, take seen) => {
+            trip_drift(mut db_ref, 0u64, seen)?
+            Failed(Drift(take name))
+        },
+    }
+    Ok((take fast_out, take ref_out))
+}
+
+fn assert_disk_stores_byte_identical(
+    dir_fast: Dir,
+    dir_ref: Dir,
+    mut db_fast: Db,
+    mut db_ref: Db,
+) -> Result[(), Error] waits {
+    let _ = submit_journal_group(mut db_fast, true)?
+    let _ = submit_journal_group(mut db_ref, true)?
+    let tk_fast = Ticket(
+        store: db_fast.store,
+        open: open_token(db_fast),
+        mark: Journal(db_fast.frame_seq, 0u32, pages.holder_heads(db_fast.holders)[0u64].head),
+    )
+    let tk_ref = Ticket(
+        store: db_ref.store,
+        open: open_token(db_ref),
+        mark: Journal(db_ref.frame_seq, 0u32, pages.holder_heads(db_ref.holders)[0u64].head),
+    )
+    durable(mut db_fast, tk_fast)?
+    durable(mut db_ref, tk_ref)?
+
+    // 1. Byte-for-byte identical collection tree pages, totals, and page stamps.
+    let root_fast = pages.holder_heads(db_fast.holders)[0u64].roots.collections.root
+    let root_ref = pages.holder_heads(db_ref.holders)[0u64].roots.collections.root
+    assert(exact_same_store_page_tree(root_fast, root_ref))
+    assert(pages.holder_next_node(db_fast.holders) == pages.holder_next_node(db_ref.holders))
+    assert(db_fast.accounting.resident == db_ref.accounting.resident)
+
+    // 2. Byte-for-byte identical Format-25 journal bytes on disk.
+    assert(file_seq(db_fast) == file_seq(db_ref))
+    let end_fast = file_end(db_fast)
+    let end_ref = file_end(db_ref)
+    assert(end_fast == end_ref)
+    let jpath = manifest.journal_path(file_seq(db_fast), "")?
+    let past = order.min(end_fast, 65536u64) + 64u64
+    let wal_fast = manifest.disk_read_file(dir_fast, jpath, end_fast + past)?
+    let wal_ref = manifest.disk_read_file(dir_ref, jpath, end_ref + past)?
+    assert(list.slice(wal_fast, 0u64, end_fast) == list.slice(wal_ref, 0u64, end_ref))
+    Ok(())
+}
+
+fn parity_index_bucket(_k: u32, v: u64) -> Result[u64, Capacity] {
+    Ok(v % 16u64)
+}
+
+/// A same-size overwrite committed from a direct plan leaves the same page trees and
+/// the same journal bytes as the general planner, admission and install.
+@test
+fn direct_overwrite_store_and_journal_byte_parity(d: Dir, tasks: Tasks) -> Result[(), Error] waits {
+    let dir_fast = disk_test_directory(d)
+    let dir_ref = disk_test_directory(d)
+    let (clock_fast, _hc_f) = provide.clock(5000u64, 5000u64)
+    let (clock_ref, _hc_r) = provide.clock(5000u64, 5000u64)
+    let mut opts = journal_crash_options()
+    opts.group_bytes = 131072u32
+    opts.checkpoint_bytes = 1048576u64
+    let mut db_fast = open_funded(
+        tasks,
+        dir_fast,
+        clock_fast,
+        provide.random(0x11223344u64),
+        clone(opts),
+    )?
+    let mut db_ref = open_funded(
+        tasks,
+        dir_ref,
+        clock_ref,
+        provide.random(0x11223344u64),
+        clone(opts),
+    )?
+    assert(manage_journal_groups(mut db_fast) && manage_journal_groups(mut db_ref))
+
+    // Declare identical schemas: accounts (u32 -> u64), notes (u32 -> Bytes),
+    // indexed (u32 -> u64 with secondary index).
+    let (accounts, notes, indexed) = {
+        let mut df = declare(db_fast, Migrate)?
+        let a_decl = declare_table_with(
+            mut df,
+            "accounts",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let n_decl = declare_table_with(mut df, "notes", std.codec.key_u32(), std.codec.of_bytes())?
+        let mut i_decl = declare_table_with(
+            mut df,
+            "indexed",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let _ = index_one(
+            mut df,
+            mut i_decl,
+            "by_bucket",
+            Many,
+            parity_index_bucket,
+            std.codec.key_u64(),
+        )?
+        let ta = finish(mut df, take a_decl)?
+        let tn = finish(mut df, take n_decl)?
+        let ti = finish(mut df, take i_decl)?
+        let _ = seal(mut db_fast, take df)?
+
+        let mut dr = declare(db_ref, Migrate)?
+        let a_decl_r = declare_table_with(
+            mut dr,
+            "accounts",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let n_decl_r = declare_table_with(
+            mut dr,
+            "notes",
+            std.codec.key_u32(),
+            std.codec.of_bytes(),
+        )?
+        let mut i_decl_r = declare_table_with(
+            mut dr,
+            "indexed",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let _ = index_one(
+            mut dr,
+            mut i_decl_r,
+            "by_bucket",
+            Many,
+            parity_index_bucket,
+            std.codec.key_u64(),
+        )?
+        let _ = finish(mut dr, take a_decl_r)?
+        let _ = finish(mut dr, take n_decl_r)?
+        let _ = finish(mut dr, take i_decl_r)?
+        let _ = seal(mut db_ref, take dr)?
+        (ta, tn, ti)
+    }
+
+    // Seed 600 accounts (multi-level tree), 32 notes, and 16 indexed rows identically.
+    let (
+        take sf,
+        take sr,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            for id in 0u32 .. 600u32 {
+                put(mut tx, accounts, id, 1000u64 + int.widen(id))?
+            }
+            for id in 0u32 .. 32u32 {
+                put(mut tx, notes, id, clone(b"fixed-16-byte-ok"))?
+            }
+            for id in 0u32 .. 16u32 {
+                put(mut tx, indexed, id, int.widen(id) * 10u64)?
+            }
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take sf, take sr) else {
+        fail("parity: seed failed")
+    }
+    assert_disk_stores_byte_identical(dir_fast, dir_ref, mut db_fast, mut db_ref)?
+
+    // Positive 1: 1-row same-size overwrite.
+    let (
+        take o1f,
+        take o1r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        true,
+        scoped fn(mut tx: Tx) -> Result[u64, Error] {
+            let cur = option.unwrap(fetch(tx, accounts, 42u32)?)
+            put(mut tx, accounts, 42u32, cur + 5u64)?
+            Ok(cur + 5u64)
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take o1f, take o1r) else {
+        fail("parity: 1-row overwrite failed")
+    }
+
+    // Positive 2: 2-row same-leaf same-size overwrite (transfer).
+    let (
+        take o2f,
+        take o2r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        true,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            let a = option.unwrap(fetch(tx, accounts, 10u32)?)
+            let b = option.unwrap(fetch(tx, accounts, 11u32)?)
+            put(mut tx, accounts, 10u32, a - 1u64)?
+            put(mut tx, accounts, 11u32, b + 1u64)?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take o2f, take o2r) else {
+        fail("parity: 2-row same-leaf overwrite failed")
+    }
+
+    // Positive 3: 2-row distant-branch same-size overwrite (reverse key order in body).
+    let (
+        take o3f,
+        take o3r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        true,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            let hi = option.unwrap(fetch(tx, accounts, 595u32)?)
+            let lo = option.unwrap(fetch(tx, accounts, 2u32)?)
+            put(mut tx, accounts, 595u32, hi - 7u64)?
+            put(mut tx, accounts, 2u32, lo + 7u64)?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take o3f, take o3r) else {
+        fail("parity: 2-row distant overwrite failed")
+    }
+
+    // Positive 4: 2-row cross-table same-size overwrite (accounts + notes).
+    let (
+        take o4f,
+        take o4r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        true,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, accounts, 100u32, 9999u64)?
+            put(mut tx, notes, 5u32, clone(b"SAME-16-BYTE-VAL"))?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take o4f, take o4r) else {
+        fail("parity: cross-table overwrite failed")
+    }
+
+    // Positive 5: Same-size overwrite while snapshot pins hold shared pages (COW).
+    {
+        let _pin_fast = snapshot(db_fast)
+        let _pin_ref = snapshot(db_ref)
+        let (
+            take o5f,
+            take o5r,
+        ) = parity_step_both(
+            mut db_fast,
+            mut db_ref,
+            true,
+            scoped fn(mut tx: Tx) -> Result[(), Error] {
+                let a = option.unwrap(fetch(tx, accounts, 250u32)?)
+                let b = option.unwrap(fetch(tx, accounts, 500u32)?)
+                put(mut tx, accounts, 250u32, a + 10u64)?
+                put(mut tx, accounts, 500u32, b - 10u64)?
+                Ok(())
+            },
+        )?
+        let (Committed(_), Committed(_)) = (take o5f, take o5r) else {
+            fail("parity: pinned COW overwrite failed")
+        }
+    }
+    assert_disk_stores_byte_identical(dir_fast, dir_ref, mut db_fast, mut db_ref)?
+
+    // Negative 1: Value size growth & shrink cleanly fall back to general path.
+    let (
+        take n1f,
+        take n1r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, notes, 5u32, clone(b"much-longer-note-value-that-grows-slot"))?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n1f, take n1r) else {
+        fail("parity: size growth fallback failed")
+    }
+    let (
+        take n2f,
+        take n2r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, notes, 5u32, clone(b"tiny"))?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n2f, take n2r) else {
+        fail("parity: size shrink fallback failed")
+    }
+
+    // Negative 2: New key insert cleanly falls back.
+    let (
+        take n3f,
+        take n3r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, accounts, 900u32, 4242u64)?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n3f, take n3r) else {
+        fail("parity: insert fallback failed")
+    }
+
+    // Negative 3: Delete existing row & delete missing row cleanly fall back.
+    let (
+        take n4f,
+        take n4r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            let _ = delete(mut tx, accounts, 900u32)?
+            let _ = delete(mut tx, accounts, 99999u32)?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n4f, take n4r) else {
+        fail("parity: delete fallback failed")
+    }
+
+    // Negative 4: Out-of-line blob (> inline threshold) cleanly falls back.
+    let mut big_blob: Bytes = list.new()
+    list.fill(mut big_blob, 2048u64, 0x5au8)
+    let (
+        take n5f,
+        take n5r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, notes, 1u32, clone(big_blob))?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n5f, take n5r) else {
+        fail("parity: blob fallback failed")
+    }
+
+    // Negative 5: Secondary index update cleanly falls back (3 rows: main + old/new index).
+    let (
+        take n6f,
+        take n6r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, indexed, 3u32, 999u64)?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n6f, take n6r) else {
+        fail("parity: secondary index fallback failed")
+    }
+
+    // Negative 6: Full transaction abort & nested rollback leave identical state & journal.
+    let (
+        take n7f,
+        take n7r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        false,
+        scoped fn(mut tx: Tx) -> Result[(), String] {
+            result.unwrap(put(mut tx, accounts, 42u32, 123456789u64))
+            Error("intentional-abort")
+        },
+    )?
+    let (Aborted(_), Aborted(_)) = (take n7f, take n7r) else {
+        fail("parity: abort rollback failed")
+    }
+    let (
+        take n8f,
+        take n8r,
+    ) = parity_step_both(
+        mut db_fast,
+        mut db_ref,
+        true,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            let inner = rollback_writes_on_error(
+                mut tx,
+                scoped fn(mut sub: Tx) -> Result[(), String] {
+                    result.unwrap(put(mut sub, accounts, 42u32, 999999u64))
+                    Error("nested-undo")
+                },
+            )
+            assert(inner == Error("nested-undo"))
+            // Only the outer same-size overwrite survives.
+            let cur = option.unwrap(fetch(tx, accounts, 42u32)?)
+            put(mut tx, accounts, 42u32, cur + 1u64)?
+            Ok(())
+        },
+    )?
+    let (Committed(_), Committed(_)) = (take n8f, take n8r) else {
+        fail("parity: nested rollback commit failed")
+    }
+
+    // An ordered call inside a turn batch: deferred stream rows beside a direct plan.
+    let birth = keyed_time(db_fast)
+    let sname = StreamKey(
+        caller: Caller(issuer: 1u8, subject: clone(b"direct-parity")),
+        id: StreamId(t: birth, n: 1u64),
+    )
+    let bind = queue_binding([3u8; 16], [4u8; 16])
+    let QueueReady(
+        qf,
+        None,
+        None,
+    ) = resume_queue(mut db_fast, clone(sname), bind, 1u64, 1u64, None, None, true)? else {
+        fail("parity: queue fast")
+    }
+    let QueueReady(
+        qr,
+        None,
+        None,
+    ) = resume_queue(mut db_ref, sname, bind, 1u64, 1u64, None, None, true)? else {
+        fail("parity: queue ref")
+    }
+    let plan = Plan(n_e: 65536u64, s_e: 1u64 << 24, reply_max: 64u64, trace: None)
+    let req = clone(b"direct/stream-transfer")
+    let dig = request_digest(req, types.key_word(0u64))
+    let _ = begin_turn_batch(mut db_fast)?
+    let _ = begin_turn_batch(mut db_ref)?
+    let TurnCommitted(
+        rf,
+        _,
+    ) = serve_ordered_in_turn(
+        mut db_fast,
+        qf,
+        0u64,
+        dig,
+        req,
+        64u64,
+        plan,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                    let a = option.unwrap(result.unwrap(fetch(tx, accounts, 20u32)))
+                    let b = option.unwrap(result.unwrap(fetch(tx, accounts, 580u32)))
+                    result.unwrap(put(mut tx, accounts, 20u32, a - 3u64))
+                    result.unwrap(put(mut tx, accounts, 580u32, b + 3u64))
+                    Ok(clone(b"ok"))
+                },
+            )
+        },
+    )
+        ?=> |_| Missing("parity: ordered fast failed") else {
+        fail("parity: ordered fast did not commit")
+    }
+    let QueueRun(take complete) = admit_queue(mut db_ref, qr, 0u64, dig, req, 64u64)? else {
+        fail("parity: ordered ref was not admitted")
+    }
+    let DraftedCall(
+        stage: take stage,
+        next_id: high,
+        ..,
+    ) = draft_call(
+        db_ref,
+        complete,
+        next_call_info(db_ref),
+        plan,
+        None,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            let a = option.unwrap(result.unwrap(fetch(tx, accounts, 20u32)))
+            let b = option.unwrap(result.unwrap(fetch(tx, accounts, 580u32)))
+            result.unwrap(put(mut tx, accounts, 20u32, a - 3u64))
+            result.unwrap(put(mut tx, accounts, 580u32, b + 3u64))
+            Ok(clone(b"ok"))
+        },
+    )
+    let Ran(RanCommit(take response, mut ordered)) = take stage else {
+        fail("parity: ordered ref did not stage a commit")
+    }
+    pages.set_next_node(mut db_ref.holders, high)
+    replan_general(db_ref, mut ordered)?
+    let Ok(
+        TurnCommitted(rr, _),
+    ) = finish_ordered_in_turn(mut db_ref, RanCommit(take response, take ordered), None) else {
+        fail("parity: ordered ref did not commit")
+    }
+    free_stream_reservation(mut db_ref, complete.stream, 0u64, Some(complete.reservation))
+    assert(rf.reply == rr.reply)
+    flush_turn_batch(mut db_fast)?
+    flush_turn_batch(mut db_ref)?
+    assert_disk_stores_byte_identical(dir_fast, dir_ref, mut db_fast, mut db_ref)?
+
+    // Reopen durability check: close both and reopen `dir_fast`, verify exact values.
+    close(take db_fast)?
+    close(take db_ref)?
+    let mut reopen_opts = opts
+    reopen_opts.create = false
+    let (clock_reopen, _hc_re) = provide.clock(6000u64, 6000u64)
+    let mut reopened = open_funded(
+        tasks,
+        dir_fast,
+        clock_reopen,
+        provide.random(1u64),
+        reopen_opts,
+    )?
+    let r_acc = table(mut reopened, "accounts", std.codec.key_u32(), std.codec.of_u64())?
+    let r_notes = table(mut reopened, "notes", std.codec.key_u32(), std.codec.of_bytes())?
+    let r_idx = table(mut reopened, "indexed", std.codec.key_u32(), std.codec.of_u64())?
+    let rdr = reader(reopened)?
+    let snap = snapshot(reopened)
+    assert(get(rdr, snap, r_acc, 42u32)? == Some(1048u64))
+    assert(get(rdr, snap, r_acc, 10u32)? == Some(1009u64))
+    assert(get(rdr, snap, r_acc, 11u32)? == Some(1012u64))
+    assert(get(rdr, snap, r_acc, 20u32)? == Some(1017u64))
+    assert(get(rdr, snap, r_acc, 580u32)? == Some(1583u64))
+    assert(get(rdr, snap, r_acc, 900u32)? == None)
+    assert(get(rdr, snap, r_notes, 5u32)? == Some(clone(b"tiny")))
+    assert(get(rdr, snap, r_notes, 1u32)? == Some(big_blob))
+    assert(get(rdr, snap, r_idx, 3u32)? == Some(999u64))
+    close(take reopened)
+}
+
+/// The resident point index agrees with a tree walk through overwrites, splits,
+/// deletes, aborts, evictions, branch switches and reopen, and one recycled draft
+/// carries no state between commits, refusals and skipped turns.
+@test
+fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let (clock, _hc) = provide.clock(10000u64, 10000u64)
+    let mut opts = journal_crash_options()
+    opts.resident_limit = 16777216u64
+    let mut db = open_funded(tasks, dir, clock, provide.random(0x55aa1234u64), clone(opts))?
+    assert(manage_journal_groups(mut db))
+    let accounts = {
+        let mut decl = declare(db, Migrate)?
+        let tbl_decl = declare_table_with(
+            mut decl,
+            "accounts",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let t = finish(mut decl, take tbl_decl)?
+        let _ = seal(mut db, take decl)?
+        t
+    }
+
+    // Seed 600 keys (multi-level tree).
+    let mut model: List[Option[u64]] = list.filled(1200u64, None)
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 600u32 {
+                        let v = 10000u64 + int.widen(id)
+                        put(mut tx, accounts, id, v)?
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: seed failed")
+    }
+    for id in 0u64 .. 600u64 {
+        model[id] = Some(10000u64 + id)
+    }
+
+    assert(
+        match view db.writer_scratch.scratch {
+            Some(
+                s,
+            ) => cell.with(
+                s.prepared,
+                (),
+                fn(mut slot: Option[Box[txn.Prepared]], take _u: ()) -> bool {
+                    option.is_some(view slot)
+                },
+            ),
+            None => false,
+        },
+    )
+
+    // The seed commit moved slots, so the first body after it opens a new index
+    // generation. Same-size overwrites after that body must not open another.
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 32u32 {
+                        let _ = fetch(tx, accounts, id)?
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: warm read failed")
+    }
+    let stats_before_warm = option.unwrap(point_index_stats(db))
+    assert(stats_before_warm.capacity > 0u64)
+    assert(stats_before_warm.allocated_bytes <= stats_before_warm.capacity * 32u64)
+    let inv_before = stats_before_warm.invalidations
+
+    for round in 0u64 .. 40u64 {
+        let k0: u32 = int.truncate((round * 7u64) % 32u64)
+        let k1: u32 = int.truncate(500u64 + ((round * 11u64) % 32u64))
+        let Committed(
+            _,
+        ) = run_draft_in_turn(
+            mut db,
+            None,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[(), Error] {
+                        let a = option.unwrap(fetch(tx, accounts, k0)?)
+                        let b = option.unwrap(fetch(tx, accounts, k1)?)
+                        put(mut tx, accounts, k0, a - 1u64)?
+                        put(mut tx, accounts, k1, b + 1u64)?
+                        Ok(())
+                    },
+                )
+            },
+        )? else {
+            fail("point-index: overwrite failed")
+        }
+        model[int.widen(k0)] = Some(option.unwrap(model[int.widen(k0)]) - 1u64)
+        model[int.widen(k1)] = Some(option.unwrap(model[int.widen(k1)]) + 1u64)
+    }
+    let stats_after_overwrites = option.unwrap(point_index_stats(db))
+    assert(stats_after_overwrites.hits > stats_before_warm.hits)
+    assert(stats_after_overwrites.invalidations == inv_before)
+
+    // Verify point-index hits match `walk_position` + oracle identically.
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 600u32 {
+                        assert(fetch(tx, accounts, id)? == model[int.widen(id)])
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: post-overwrite verify failed")
+    }
+
+    // Structural splits: insert 500 new keys (600..1100), forcing page splits & depth growth.
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 600u32 .. 1100u32 {
+                        put(mut tx, accounts, id, 20000u64 + int.widen(id))?
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: split insert failed")
+    }
+    for id in 600u64 .. 1100u64 {
+        model[id] = Some(20000u64 + id)
+    }
+    // Next tx must invalidate the pre-split epoch and read exact post-split values.
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 1100u32 {
+                        assert(fetch(tx, accounts, id)? == model[int.widen(id)])
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: post-split verify failed")
+    }
+    let stats_after_split = option.unwrap(point_index_stats(db))
+    assert(stats_after_split.invalidations > inv_before)
+
+    // Structural deletes/merges: delete 600 keys (200..800), forcing leaf merges.
+    let inv_before_del = stats_after_split.invalidations
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 200u32 .. 800u32 {
+                        let _ = delete(mut tx, accounts, id)?
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: delete merge failed")
+    }
+    for id in 200u64 .. 800u64 {
+        model[id] = None
+    }
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 1100u32 {
+                        assert(fetch(tx, accounts, id)? == model[int.widen(id)])
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: post-delete verify failed")
+    }
+    let stats_after_del = option.unwrap(point_index_stats(db))
+    assert(stats_after_del.invalidations > inv_before_del)
+
+    // Abort & nested rollback coherence + Part 3 recycled draft cleanliness.
+    let Aborted(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), String] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), String] {
+                    result.unwrap(put(mut tx, accounts, 0u32, 777777u64))
+                    let _ = result.unwrap(delete(mut tx, accounts, 1u32))
+                    Error("abort-me")
+                },
+            )
+        },
+    )? else {
+        fail("point-index: expected abort")
+    }
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    let _ = rollback_writes_on_error(
+                        mut tx,
+                        scoped fn(mut sub: Tx) -> Result[(), String] {
+                            result.unwrap(put(mut sub, accounts, 0u32, 888888u64))
+                            Error("undo-sub")
+                        },
+                    )
+                    assert(fetch(tx, accounts, 0u32)? == model[0u64])
+                    assert(fetch(tx, accounts, 1u32)? == model[1u64])
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: post-rollback verify failed")
+    }
+
+    // Branch fork / switch isolation: mutate forked branch, assert main & fork never bleed.
+    let snap_main = snapshot(db)
+    let (side, _) = fork(mut db, "side", snap_main)?
+    let Committed(
+        _,
+    ) = run_on(
+        mut db,
+        side,
+        None,
+        copy_env(accounts),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            put(mut tx, tbl, 5u32, 9999999u64)?
+            Ok(())
+        },
+    )? else {
+        fail("point-index: side branch put failed")
+    }
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    assert(fetch(tx, accounts, 5u32)? == model[5u64])
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: main branch after side write failed")
+    }
+    let rdr_branch = reader(db)?
+    assert(get(rdr_branch, snapshot_of(db, side)?, accounts, 5u32)? == Some(9999999u64))
+
+    // Close & reopen recovery coherence.
+    let _ = submit_journal_group(mut db, true)?
+    close(take db)?
+    let mut reopen_opts = opts
+    reopen_opts.create = false
+    let (clock2, _hc2) = provide.clock(20000u64, 20000u64)
+    let mut reopened = open_funded(tasks, dir, clock2, provide.random(2u64), reopen_opts)?
+    let r_acc = table(mut reopened, "accounts", std.codec.key_u32(), std.codec.of_u64())?
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut reopened,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 1100u32 {
+                        assert(fetch(tx, r_acc, id)? == model[int.widen(id)])
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: reopen verify failed")
+    }
+    close(take reopened)?
+
+    // Hard memory ceiling & evictions: resident_limit = 524,288 B -> budget = 256 slots (8 KiB).
+    let (clock_small, _hcs) = provide.clock(30000u64, 30000u64)
+    let mut small_db = test_db(clock_small, 524288u64)
+    let small_acc = {
+        let mut decl = declare(small_db, Migrate)?
+        let tbl_decl = declare_table_with(
+            mut decl,
+            "small",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let t = finish(mut decl, take tbl_decl)?
+        let _ = seal(mut small_db, take decl)?
+        t
+    }
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut small_db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 700u32 {
+                        put(mut tx, small_acc, id, 500u64 + int.widen(id))?
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: small seed failed")
+    }
+    let Committed(
+        _,
+    ) = run_draft_in_turn(
+        mut small_db,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for id in 0u32 .. 700u32 {
+                        assert(fetch(tx, small_acc, id)? == Some(500u64 + int.widen(id)))
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )? else {
+        fail("point-index: small read verify failed")
+    }
+    let small_stats = option.unwrap(point_index_stats(small_db))
+    assert(small_stats.capacity == 256u64)
+    assert(small_stats.allocated_bytes <= 256u64 * 32u64)
+    assert(small_stats.evictions > 0u64)
+    // Verify repeated overwrites recycle the single Box[Prepared] cleanly.
+    for round in 0u64 .. 10u64 {
+        let k: u32 = int.truncate(round)
+        let Committed(
+            _,
+        ) = run_draft_in_turn(
+            mut small_db,
+            None,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[(), Error] {
+                        let cur = option.unwrap(fetch(tx, small_acc, k)?)
+                        put(mut tx, small_acc, k, cur + 1u64)?
+                        Ok(())
+                    },
+                )
+            },
+        )? else {
+            fail("point-index: small overwrite failed")
+        }
+        assert(
+            match view small_db.writer_scratch.scratch {
+                Some(
+                    s,
+                ) => cell.with(
+                    s.prepared,
+                    (),
+                    fn(mut slot: Option[Box[txn.Prepared]], take _u: ()) -> bool {
+                        option.is_some(view slot)
+                    },
+                ),
+                None => false,
+            },
+        )
+    }
+    Ok(())
 }

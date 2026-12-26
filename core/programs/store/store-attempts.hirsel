@@ -332,19 +332,20 @@ fn settle_inline_stage[R, A](
     Ok(Decided(take outcome))
 }
 
-fn writer_scratch() -> Option[OrderedScratch] {
+fn writer_scratch(resident_limit: u64) -> Option[OrderedScratch] {
     Some(OrderedScratch(
         track: txn.new_tx_track(),
         cache: txn.new_tx_local_cache(),
+        warm: txn.new_writer_warm(resident_limit),
         prepared: cell.new(None),
     ))
 }
 
-fn resident_scratch() -> Option[OrderedScratch] {
+fn resident_scratch(resident_limit: u64) -> Option[OrderedScratch] {
     // A tight caller budget can still enter the ordinary isolated driver.
     let Ok(Ok(take ready)) = isolate(
         scoped fn() -> Option[OrderedScratch] {
-            writer_scratch()
+            writer_scratch(resident_limit)
         },
     ) else {
         return None
@@ -352,11 +353,15 @@ fn resident_scratch() -> Option[OrderedScratch] {
     take ready
 }
 
-fn ensure_writer_scratch(mut db: Db, init: fn() -> Option[OrderedScratch]) -> bool {
+fn ensure_writer_scratch(mut db: Db, isolated: bool) -> bool {
     if let Some(_) = view db.writer_scratch.scratch {
         return true
     }
-    db.writer_scratch.scratch = init()
+    db.writer_scratch.scratch = if isolated {
+        resident_scratch(db.accounting.ceiling)
+    } else {
+        writer_scratch(db.accounting.ceiling)
+    }
     match view db.writer_scratch.scratch {
         Some(_) => true,
         None => false,
@@ -379,6 +384,11 @@ fn stage_resident[R, A](
         let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: writer scratch missing")
         }
+        txn.sync_point_index(
+            scratch.warm,
+            pages.holder_heads(db.holders)[i].id,
+            pages.holder_point_gen(db.holders),
+        )
         txn.reset_tx_track(scratch.track)
         let result = isolate(
             scoped fn() -> DraftResult[R, A] {
@@ -476,7 +486,7 @@ fn staged_until_decided[R, A](
         }
         if !has_lazy_checkpoint(db)
             && !call_captures_tiered(db, i)
-            && ensure_writer_scratch(mut db, resident_scratch) {
+            && ensure_writer_scratch(mut db, true) {
             return Ok(stage_resident(mut db, i, wall, keep_reply, body))
         }
     }
@@ -1063,7 +1073,7 @@ fn run_ordered_in_turn_once(
         return OrderedBefore(Full(Allocation(problem)))
     }
     let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
-    let _ = ensure_writer_scratch(mut db, writer_scratch)
+    let _ = ensure_writer_scratch(mut db, false)
     let (take caught, _) = {
         let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: ordered turn scratch missing")
@@ -1073,13 +1083,18 @@ fn run_ordered_in_turn_once(
         txn.reserve_prepared(scratch.prepared)
         txn.reset_tx_track(track)
         txn.reset_tx_local_cache(local_cache)
+        txn.sync_point_index(
+            scratch.warm,
+            pages.holder_heads(db.holders)[0].id,
+            pages.holder_point_gen(db.holders),
+        )
         let perform: scoped[view] fn() -> Result[
             (Finished[Bytes, ServeReply], u64),
             Capacity,
         ] = scoped fn() -> Result[(Finished[Bytes, ServeReply], u64), Capacity] {
             let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
             let start = tx_start(db)
-            let charge = txn.reserve_turn_draft(local_cache, start, plan.n_e)
+            let charge = txn.reserve_turn_draft(local_cache, scratch.warm, start, plan.n_e)
             let draft = bound bytes plan.n_e {
                 let staged = bound bytes (plan.n_e - charge) {
                     execute_draft(
@@ -1964,7 +1979,7 @@ fn execute_draft[R, A](
             shared: None,
             reads: reads,
             cache: match scratch {
-                Some(s) => WriterCache(view s.cache, view track),
+                Some(s) => WriterCache(view s.cache, view track, view s.warm),
                 None => TrackedCache(view track),
             },
             attempt: view attempt,
