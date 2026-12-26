@@ -446,6 +446,141 @@ fn unit_ends(owner: List[(String, Bytes)]) -> (List[String], List[u64]) {
     (take names, take ends)
 }
 
+type ExplicitEdit {
+    unit: u64,
+    start: u64,
+    end: u64,
+    text: String,
+    path: String,
+    apply: bool,
+}
+
+fn explicit_path(name: String) -> Option[String] {
+    let raw_name = string.as_bytes(name)
+    for i in 0u64 .. list.len(raw_name) {
+        if raw_name[i] == b'=' {
+            let path = string.slice(name, i + 1, list.len(raw_name))
+            return Some(clone(path))
+        }
+    }
+    None
+}
+
+fn explicit_basename(path: String) -> String {
+    let raw_path = string.as_bytes(path)
+    let mut at = 0u64
+    for i in 0u64 .. list.len(raw_path) {
+        if raw_path[i] == b'/' {
+            at = i + 1
+        }
+    }
+    clone(string.slice(path, at, list.len(raw_path)))
+}
+
+fn explicit_edit_order(a: ExplicitEdit, b: ExplicitEdit) -> Order {
+    if a.unit != b.unit {
+        return order.compare(b.unit, a.unit)
+    }
+    order.compare(b.start, a.start)
+}
+
+fn explicit_unit(owner: View[List[(String, Bytes)]], start: u64, end: u64) -> Option[(u64, u64)] {
+    let mut at = 0u64
+    for i in 0u64 .. list.len(owner) {
+        let stop = at + list.len(owner[i].1)
+        if start >= at && end <= stop {
+            return Some((i, at))
+        }
+        at = stop
+    }
+    None
+}
+
+fn explicit_migrate(
+    d: Dir,
+    out_rel: String,
+    owner: List[(String, Bytes)],
+    source: native.LauncherSource,
+) -> Result[List[(String, Bytes)], String] waits {
+    let diagnostics = patterns.explicit_matches_checked(source.module, source.checked)
+    let mut edits: List[ExplicitEdit] = []
+    let mut report = ""
+    let mut diagnostic_count = 0u64
+    let mut edit_count = 0u64
+    for diagnostic in diagnostics {
+        diagnostic_count += 1
+        for edit in diagnostic.edits {
+            edit_count += 1
+            let Some((unit, unit_base)) = explicit_unit(view owner, edit.start, edit.end) else {
+                return Error("explicit match edit has no launcher unit")
+            }
+            let name = clone(owner[unit].0)
+            let Some(path) = explicit_path(name) else {
+                return Error("explicit match edit has no source path")
+            }
+            let in_self_hosting = string.starts_with(path, "tools/self-hosting/")
+            let base = explicit_basename(path)
+            let excluded = string.starts_with(base, "prepared_fix")
+                || string.starts_with(base, "prepared_dev")
+                || string.starts_with(base, "prepared_app")
+                    && base != "prepared_app_dist_codec.hirsel"
+            let apply = in_self_hosting && !excluded
+            string.push(mut report, "{\"path\":")
+            std.json.push_quoted(mut report, path)
+            string.push(mut report, ",\"start\":\(edit.start),\"end\":\(edit.end),\"text\":")
+            std.json.push_quoted(mut report, edit.text)
+            string.push(mut report, ",\"apply\":")
+            string.push(
+                mut report,
+                if apply {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            string.push(mut report, "}\n")
+            if apply {
+                list.push(
+                    mut edits,
+                    ExplicitEdit(
+                        unit: unit,
+                        start: edit.start - unit_base,
+                        end: edit.end - unit_base,
+                        text: clone(edit.text),
+                        path: clone(path),
+                        apply: true,
+                    ),
+                )
+            }
+        }
+    }
+    list.sort_stable(mut edits, explicit_edit_order)
+    let mut candidate = clone(owner)
+    for edit in edits {
+        let mut body = clone(candidate[edit.unit].1)
+        let suffix = clone(list.slice(body, edit.end, list.len(body)))
+        list.truncate(mut body, edit.start)
+        list.append(mut body, string.as_bytes(edit.text))
+        list.append(mut body, suffix)
+        candidate[edit.unit].1 = take body
+        let path = "\(out_rel)/explicit-matches/\(edit.path)"
+        write_staged_rel(d, path, candidate[edit.unit].1, MODE_STAGE_DATA)?
+    }
+    write_staged_rel(
+        d, "\(out_rel)/explicit-matches.jsonl",
+        string.into_bytes(take report),
+        MODE_STAGE_DATA,
+    )?
+    write_staged_rel(
+        d, "\(out_rel)/explicit-matches.summary",
+        string.into_bytes(
+            "diagnostics=\(diagnostic_count) edits=\(edit_count) applied=\(list.len(edits))\n",
+        ),
+        MODE_STAGE_DATA,
+    )?
+    Ok(take candidate)
+}
+
 // This command carries the compiler that `boot` fixes, so it links the launcher itself.
 fn own_launcher(
     owner: List[(String, Bytes)],
@@ -1096,6 +1231,32 @@ pub fn serve_stage(
         Ok(take o) => take o,
         Error(msg) => return sh_err(1, msg),
     }
+    let triple = match object_target {
+        Some(take target) => take target,
+        None => prepared_run.host_triple(),
+    }
+    let (take check_names, take check_ends) = unit_ends(clone(owner))
+    let mut check_raw: Bytes = []
+    for unit in owner {
+        list.append(mut check_raw, clone(unit.1))
+    }
+    let (
+        take _check_object,
+        take check_source,
+    ) = match native.traced_launcher_program(
+        check_names,
+        take check_raw,
+        take check_ends,
+        "x86_64-unknown-linux-gnu",
+        "",
+    ) {
+        Ok(take result) => result,
+        Error(why) => return sh_err(1, "explicit match check: \(why)"),
+    }
+    let owner = match explicit_migrate(d, out_rel, owner, check_source) {
+        Ok(take updated) => take updated,
+        Error(msg) => return sh_err(1, msg),
+    }
     let mut raw_total = 0u64
     for u in owner {
         raw_total += list.len(u.1)
@@ -1105,7 +1266,6 @@ pub fn serve_stage(
         list.append(mut raw, u.1)
     }
     let raw_sha = sha256_vec(raw)
-    let triple = option.unwrap_or(take object_target, prepared_run.host_triple())
     // The Mac's platform linker finishes its launcher.
     let object_only = triple == "aarch64-apple-darwin"
     if !object_only && standalone.shell_triple(launcher_shell) != triple {
