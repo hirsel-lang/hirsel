@@ -1,0 +1,228 @@
+const HISTORIES: u64 = 8
+
+const BATCH: u64 = 32
+
+const PREFIX: u64 = 8
+
+const HEAD: u64 = PREFIX + BATCH
+
+type Phase: key = Retain | Shared | Old(batch: u64, keep: u64, reverse: bool) | Final
+
+type Lifetime {
+    n: u64,
+    history: History,
+    byte_keys: bool,
+    phase: Phase,
+    tree: Tree
+}
+
+fn shape[K: ordered + shareable + send, V: shareable + send](m: std.omap.OMap[K, V]) -> Tree {
+    let root = option.unwrap(std.omap.root(m))
+    Tree(level: std.omap.node_level(root), root_count: std.omap.node_count(root))
+}
+
+fn snapshots(n: u64, history: History, byte_keys: bool, phase: Phase) -> Work {
+    let keys = indices(n)
+    let mut ids = 0u64
+    let tree = shape(initial_map(mut ids, history, keys, keys))
+    Snapshots(Lifetime(n, history, byte_keys, phase, tree))
+}
+
+fn batch_size(phase: Phase) -> u64 {
+    match phase {
+        Retain | Shared => BATCH,
+        Old(batch, ..) => batch,
+        Final => 1,
+    }
+}
+
+fn slots(phase: Phase, groups: u64) -> List[u64] {
+    let count = batch_size(phase)
+    let mut out: List[u64] = list.with_capacity(count * groups)
+    for group in 0u64 .. groups {
+        let start = group * (HEAD + 1)
+        for i in 0u64 .. count {
+            let epoch = match phase {
+                Final => HEAD,
+                Old(reverse: true, ..) => HEAD - 1 - i,
+                _ => HEAD - count + i,
+            }
+            list.push(mut out, start + epoch)
+        }
+    }
+    take out
+}
+
+fn survives(phase: Phase, epoch: u64) -> bool {
+    match phase {
+        Retain => epoch >= PREFIX,
+        Shared => epoch == HEAD,
+        Old(keep, ..) => epoch < keep || epoch == HEAD,
+        Final => false,
+    }
+}
+
+fn store_key(i: u64) -> Bytes {
+    let mut key = std.list.filled(21, 97u8)
+    key[19] = int.narrow(i >> 8)
+    key[20] = int.narrow(i & 255)
+    take key
+}
+
+fn payload(i: u64, epoch: u64) -> Arc[Bytes] {
+    let byte: u8 = int.narrow(epoch)
+    let mut data = std.list.filled(128, byte)
+    data[0] = int.narrow(i >> 8)
+    data[1] = int.narrow(i & 255)
+    arc.new(take data)
+}
+
+fn scalar_value(i: u64, epoch: u64) -> u64 {
+    epoch * 65536 + i
+}
+
+fn append_history[K: ordered + shareable + send, V: shareable + send](
+    x: Lifetime,
+    keys: List[K],
+    order: List[u64],
+    value: fn(u64, u64) -> V,
+    mut roots: List[std.omap.OMap[K, V]],
+) {
+    let mut initial: List[V] = list.with_capacity(x.n)
+    for i in 0u64 .. x.n {
+        list.push(mut initial, value(i, 0))
+    }
+    let mut ids = 0u64
+    let mut m = initial_map(mut ids, x.history, keys, initial)
+    let tree = shape(m)
+    assert(tree.level == x.tree.level && tree.root_count == x.tree.root_count)
+    for e in 0u64 .. HEAD {
+        list.push(mut roots, std.omap.snapshot(m))
+        let k = order[e % x.n]
+        let (take updated, take old) = std.omap.insert(mut ids, m, clone(keys[k]), value(k, e + 1))
+        assert(option.is_some(old))
+        m = take updated
+    }
+    list.push(mut roots, take m)
+}
+
+fn check_version[K: key + ordered + shareable + send, V: key + shareable + send](
+    m: std.omap.OMap[K, V],
+    keys: List[K],
+    expected: List[V],
+) {
+    assert(std.omap.len(m) == list.len(keys))
+    let Some((lo, first)) = std.omap.first(m) else {
+        fail("missing first snapshot row")
+    }
+    let Some((hi, last)) = std.omap.last(m) else {
+        fail("missing last snapshot row")
+    }
+    let end = list.len(keys) - 1
+    assert(lo == keys[0] && first == expected[0])
+    assert(hi == keys[end] && last == expected[end])
+    let mut rows = std.omap.range(m, Unbounded, Unbounded)
+    for k in 0u64 .. list.len(keys) {
+        let Some((key, value)) = std.omap.next(mut rows) else {
+            fail("missing snapshot row")
+        }
+        assert(key == keys[k] && value == expected[k])
+    }
+    assert(option.is_none(std.omap.next(mut rows)))
+}
+
+fn retain_roots[K: ordered + shareable + send, V: shareable + send](
+    roots: List[std.omap.OMap[K, V]],
+    targets: List[u64],
+    mut copies: List[std.omap.OMap[K, V]],
+) {
+    for slot in targets {
+        list.push(mut copies, std.omap.snapshot(roots[slot]))
+    }
+}
+
+fn lifetime_run[K: key + ordered + shareable + send, V: key + shareable + send](
+    c: Clock,
+    x: Lifetime,
+    keys: List[K],
+    value: fn(u64, u64) -> V,
+    groups: u64,
+) -> u64 {
+    let mut order = indices(x.n)
+    let mut rng = std.rand.new(73, 29)
+    std.rand.shuffle(mut rng, mut order)
+    let targets = slots(x.phase, groups)
+    let mut roots: List[std.omap.OMap[K, V]] = list.with_capacity(groups * (HEAD + 1))
+    let mut copies: List[std.omap.OMap[K, V]] = list.with_capacity(list.len(targets))
+    let (keep, start_at) = match x.phase {
+        Old(batch, keep, ..) => (keep, HEAD - batch),
+        Final => (0u64, HEAD),
+        Retain | Shared => (0u64, PREFIX),
+    }
+    for group in 0u64 .. groups {
+        append_history(x, keys, order, value, mut roots)
+        let base = group * (HEAD + 1)
+        for e in keep .. start_at {
+            roots[base + e] = std.omap.new()
+        }
+        for e in start_at .. HEAD + 1 {
+            assert(std.omap.len(roots[base + e]) == x.n)
+        }
+    }
+    if x.phase == Shared {
+        retain_roots(roots, targets, mut copies)
+    }
+    let start = host.mono_ns(c)
+    if x.phase == Retain {
+        retain_roots(roots, targets, mut copies)
+    } else {
+        for slot in targets {
+            drop(list.set(mut roots, slot, std.omap.new()))
+        }
+    }
+    let ns = host.mono_ns(c) - start
+
+    let aliases = x.phase == Retain || x.phase == Shared
+    assert(
+        list.len(copies)
+            == if aliases {
+                groups * BATCH
+            } else {
+                0u64
+            },
+    )
+    let mut expected: List[V] = list.with_capacity(x.n)
+    for i in 0u64 .. x.n {
+        list.push(mut expected, value(i, 0))
+    }
+    for e in 0u64 .. HEAD + 1 {
+        if e > 0 {
+            let i = order[(e - 1) % x.n]
+            expected[i] = value(i, e)
+        }
+        for group in 0u64 .. groups {
+            let slot = group * (HEAD + 1) + e
+            if survives(x.phase, e) {
+                check_version(roots[slot], keys, expected)
+            } else {
+                assert(std.omap.len(roots[slot]) == 0)
+            }
+            if aliases && e >= PREFIX && e < HEAD {
+                check_version(copies[group * BATCH + e - PREFIX], keys, expected)
+            }
+        }
+    }
+    ns
+}
+
+fn lifetime_sample(c: Clock, x: Lifetime, groups: u64) -> u64 {
+    if x.byte_keys {
+        let mut keys: List[Bytes] = list.with_capacity(x.n)
+        for i in 0u64 .. x.n {
+            list.push(mut keys, store_key(i))
+        }
+        lifetime_run(c, x, keys, payload, groups)
+    } else {
+        lifetime_run(c, x, indices(x.n), scalar_value, groups)
+    }
+}

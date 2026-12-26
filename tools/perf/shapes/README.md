@@ -38,10 +38,42 @@ and stays the same across hosts, dates and changes of direction.
   least 2,048 values. Time persistent `insert` and recording the old
   values. Check every old value, the ordered result and the retained
   snapshot outside the window. Keys and values are u64 proxies.
+* `std.omap.snapshot-drop` measures retention and release independently.
+  At 32, 33, 1024 and 1025 keys, compare packed and aged trees with
+  u64 keys and values, then with Store-like 21-byte keys (19 common
+  prefix bytes and a big-endian suffix) and 128-byte Arc payloads.
+  These are map operations without Store I/O.
+
+## Snapshot windows
+
+Each arm builds eight independent trees. Version 0 is the initial
+tree. Versions 1 through 40 each replace one value in the same seeded
+shuffled key order, wrapping for small trees. Each version has its own
+root. The tree fields describe the initial root. Count one operation
+per retained or released holder across all eight histories.
+
+| Variant | Timed work per history | Roots left live |
+|---|---|---|
+| `retain` | Snapshot versions 8–39 into preallocated slots | 8–40 and the 32 copies |
+| `shared` | Release the original holders of 8–39 | 40 and copies of 8–39 |
+| `forward` or `reverse` | Release the last holders of the indicated batch ending at 39, oldest or newest first | 40 and the indicated prefix starting at 0 |
+| `final` | Release version 40 after all earlier versions are gone | None |
+
+The batch sizes are 1 and 32. The prefix lengths are 0 and 8. Targets
+are selected before timing. A release swaps an empty map into a slot
+and drops the old map immediately. The timer excludes building trees,
+releasing unrelated versions and checking every surviving holder
+against an independently updated ordered list, including both endpoints.
+The retention window measures acquiring holders. It does not estimate
+resident bytes. The last root can release an entire tree, so compare
+the same window across shapes.
+
+## Screening
 
 Each arm warms once. Nine pairs alternate AB, BA, starting with AB.
 Raw nanosecond arrays share pair indices. Normalize by logical bytes
-or replacements before taking the paired right/left ratio. Report
+or counts of replacements or root holders before taking the paired
+right/left ratio. Report
 arm medians, the median ratio and each relative median absolute
 deviation (MAD) in parts per million. Flag either direction when at
 least eight pairs agree, the slower/faster ratio is at least 1.15,
