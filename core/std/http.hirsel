@@ -332,6 +332,12 @@ fn is_date_name(name: Bytes) -> bool noalloc {
     list.len(name) == 4 && ((list.word_le::[u32](name, 0) ^ 0x65746164u32) & 0xdfdfdfdfu32) == 0
 }
 
+fn is_content_type_name(name: Bytes) -> bool noalloc {
+    list.len(name) == 12
+        && ((list.word_le::[u64](name, 0) ^ 0x2d746e65746e6f63u64) & 0xffdfdfdfdfdfdfdfu64) == 0
+        && ((list.word_le::[u32](name, 8) ^ 0x65707974u32) & 0xdfdfdfdfu32) == 0
+}
+
 fn add_line(mut to: FieldLines, name: Bytes, value: Bytes, single: u64) {
     let start = list.len(to.lines) + list.len(name) + 2
     bytebuf.write(mut to.lines, "\(name): \(value)\r\n")
@@ -354,15 +360,24 @@ pub fn ready_fields(fields: List[(Bytes, Bytes)]) -> Result[ReadyFields, Respons
             return Error(HeaderInvalid)
         }
         singles |= single
-        size += list.len(name) + list.len(value) + 4
+        if !is_date_name(name) {
+            size += list.len(name) + list.len(value) + 4
+        }
     }
     let mut block = no_lines()
     list.reserve(mut block.lines, size)
+    let has_media = (singles & http_connection_fields.CONTENT_TYPE) != 0
     for (name, value) in fields {
         if !is_date_name(name) {
-            add_line(mut block, name, value, http_connection_fields.single_field(name))
+            let start = list.len(block.lines) + list.len(name) + 2
+            bytebuf.write(mut block.lines, "\(name): \(value)\r\n")
+            if has_media && block.media.end == 0 && is_content_type_name(name) {
+                block.media = http1.Span(start, end: start + list.len(value))
+            }
+            block.count += 1
         }
     }
+    block.singles = singles
     Ok(ReadyFields(block: shared.new(take block)))
 }
 
@@ -530,13 +545,14 @@ fn response_head(
     }
     if http_writer.has_body(r.status) {
         match response_length(r) {
-            Some(n) => http_writer.content_length(mut out, n)?,
+            Some(n) => {
+                http_writer.content_length(mut out, n)?
+                fields += 1
+            },
             None => if version == 1 {
                 http_writer.head_text(mut out, "Transfer-Encoding: chunked\r\n")?
+                fields += 1
             },
-        }
-        if response_length(r) != None || version == 1 {
-            fields += 1
         }
     }
     if close {
@@ -784,13 +800,17 @@ fn canonical_target_build(
     meta: http_connection_fields.RequestHead,
     normalized: List[String],
 ) -> Option[String] {
-    let query_len = if meta.path.end < head.target.end {
-        let Some(raw_query) = string.view_utf8(part(input, meta.query)) else {
+    let raw_query = if meta.path.end < head.target.end {
+        let Some(q) = string.view_utf8(part(input, meta.query)) else {
             return None
         }
-        1u64 + string.byte_len(raw_query)
+        Some(q)
     } else {
-        0u64
+        None
+    }
+    let query_len = match raw_query {
+        Some(q) => 1u64 + string.byte_len(q),
+        None => 0u64,
     }
     let count = list.len(normalized)
     let mut size: u64 = 1 + query_len
@@ -809,12 +829,9 @@ fn canonical_target_build(
         }
         uri.encode(mut out, string.as_bytes(normalized[i]), Segment)
     }
-    if meta.path.end < head.target.end {
-        let Some(raw_query) = string.view_utf8(part(input, meta.query)) else {
-            return None
-        }
+    if let Some(q) = raw_query {
         let _ = string.push(mut out, "?")
-        let _ = string.push(mut out, raw_query)
+        let _ = string.push(mut out, q)
     }
     Some(take out)
 }
@@ -865,19 +882,62 @@ fn query_error(take e: uri.Error) -> QueryError noalloc {
     }
 }
 
+fn match_ascii_form_key(raw: Bytes, start: u64, end: u64, name: Bytes) -> u8 noalloc {
+    let key_len = end - start
+    if key_len != list.len(name) {
+        let mut i = start
+        while i < end {
+            let b = raw[i]
+            if b >= 128 || b == b'%' {
+                return 2u8
+            }
+            i += 1
+        }
+        return 0u8
+    }
+    let mut eq = true
+    let mut k = 0u64
+    while k < key_len {
+        let b = raw[start + k]
+        if b >= 128 || b == b'%' {
+            return 2u8
+        }
+        let decoded = if b == b'+' {
+            b' '
+        } else {
+            b
+        }
+        if decoded != name[k] {
+            eq = false
+        }
+        k += 1
+    }
+    if eq {
+        1u8
+    } else {
+        0u8
+    }
+}
+
 /// Appends the decoded value of one query name and reports whether it was
 /// present. A bare name has an empty value. An error leaves `out` unchanged.
 pub fn query_param(r: Request, mut out: String, name: String) -> Result[bool, QueryError] {
     // Each key decodes after `from` and is cut back. Decoding is atomic on error.
     let raw = query(r)
     let from = string.byte_len(out)
+    let name_bytes = string.as_bytes(name)
     let mut at: u64 = 0
     let mut found: Option[http1.Span] = None
     while let Some((key, value, next)) = uri.next_pair(raw, at) {
-        uri.form_decode_text(raw, key, mut out) ?=> query_error
-        let matched = list.slice(string.as_bytes(out), from, string.byte_len(out))
-            == string.as_bytes(name)
-        string.truncate(mut out, from)
+        let fast = match_ascii_form_key(raw, key.start, key.end, name_bytes)
+        let matched = if fast != 2u8 {
+            fast == 1u8
+        } else {
+            uri.form_decode_text(raw, key, mut out) ?=> query_error
+            let eq = list.slice(string.as_bytes(out), from, string.byte_len(out)) == name_bytes
+            string.truncate(mut out, from)
+            eq
+        }
         if matched {
             if found != None {
                 return Error(Repeated)
@@ -897,47 +957,138 @@ pub fn field(r: Request, name: Bytes) -> Option[View[Bytes]] in r noalloc {
     field_at(r, name, 0)
 }
 
+const TOKEN68_MAP: Inline[u8, 256] = token68_map()
+
+fn token68_map() -> Inline[u8, 256] noalloc {
+    let mut map: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 256 {
+        let c: u8 = int.truncate(i)
+        if int.is_ascii_alpha(c)
+            || int.is_ascii_digit(c)
+            || c == b'-'
+            || c == b'.'
+            || c == b'_'
+            || c == b'~'
+            || c == b'+'
+            || c == b'/' {
+            map[i] = 1
+        }
+    }
+    map
+}
+
+fn is_authorization_name(input: Bytes, start: u64) -> bool noalloc {
+    ((list.word_le::[u64](input, start) ^ 0x7a69726f68747561u64) & 0xdfdfdfdfdfdfdfdfu64) == 0
+        && ((list.word_le::[u64](input, start + 5) ^ 0x6e6f6974617a6972u64) & 0xdfdfdfdfdfdfdfdfu64)
+            == 0
+}
+
+fn is_origin_name(input: Bytes, start: u64) -> bool noalloc {
+    ((list.word_le::[u32](input, start) ^ 0x6769726fu32) & 0xdfdfdfdfu32) == 0
+        && ((list.word_le::[u32](input, start + 2) ^ 0x6e696769u32) & 0xdfdfdfdfu32) == 0
+}
+
+fn is_upgrade_name(input: Bytes, start: u64) -> bool noalloc {
+    ((list.word_le::[u32](input, start) ^ 0x72677075u32) & 0xdfdfdfdfu32) == 0
+        && ((list.word_le::[u32](input, start + 3) ^ 0x65646172u32) & 0xdfdfdfdfu32) == 0
+}
+
+fn scan_token68_simd(raw: Bytes, from: u64, end: u64) -> u64 noalloc {
+    let hi_forb: Simd[
+        u8,
+        16,
+    ] = simd.from([128u8, 128, 1, 2, 4, 8, 16, 32, 128, 128, 128, 128, 128, 128, 128, 128])
+    let lo_forb: Simd[
+        u8,
+        16,
+    ] = simd
+        .from([149u8, 129, 129, 129, 129, 129, 129, 129, 129, 129, 131, 170, 171, 170, 138, 162])
+    let low_mask: Simd[u8, 16] = simd.splat(15)
+    let mut i = from
+    while end - i >= 16 {
+        let v: Simd[u8, 16] = list.lanes(raw, i)
+        let bad = simd.swizzle(hi_forb, v >> 4) & simd.swizzle(lo_forb, v & low_mask)
+        if simd.any(bad) {
+            return i
+        }
+        i += 16
+    }
+    if i < end {
+        let v: Simd[u8, 16] = list.lanes(raw, end - 16)
+        let bad = simd.swizzle(hi_forb, v >> 4) & simd.swizzle(lo_forb, v & low_mask)
+        if !simd.any(bad) {
+            return end
+        }
+    }
+    i
+}
+
 /// Returns the credential from one RFC 6750 Authorization field.
 pub fn bearer_token(r: Request) -> Result[Option[View[Bytes]], ()] in r noalloc {
-    let Some(raw) = field(r, string.as_bytes("authorization")) else {
+    let mut found = false
+    let mut value_span = http1.Span(start: 0, end: 0)
+    for i in 0 .. r.held.head.count {
+        let received = r.held.head.fields[i]
+        if received.name.end - received.name.start == 13
+            && is_authorization_name(r.input, received.name.start) {
+            if found {
+                return Error(())
+            }
+            found = true
+            value_span = received.value
+        }
+    }
+    if !found {
         return Ok(None)
     }
-    if field_at(r, string.as_bytes("authorization"), 1) != None
-        || list.len(raw) < 8
-        || !http1.equal_ascii(list.slice(raw, 0, 7), string.as_bytes("Bearer ")) {
+    let raw = part(r.input, value_span)
+    let n = list.len(raw)
+    if n < 8
+        || ((list.word_le::[u64](raw, 0) ^ 0x0020726572616562u64) & 0x00ffdfdfdfdfdfdfu64) != 0 {
         return Error(())
     }
     let mut at = 7u64
-    while at < list.len(raw) && raw[at] == b' ' {
+    while at < n && raw[at] == b' ' {
         at += 1
     }
-    if at == list.len(raw) || raw[at] == b'=' {
+    if at == n || raw[at] == b'=' {
         return Error(())
     }
-    let credential = list.slice(raw, at, list.len(raw))
-    let mut padding = false
-    for byte in credential {
-        if byte == b'=' {
-            padding = true
-        } else if padding
-            || !(
-                int.is_ascii_alpha(byte)
-                    || int.is_ascii_digit(byte)
-                    || list.contains(string.as_bytes("-._~+/"), byte)
-            ) {
+    let mut i = if n - at >= 16 {
+        scan_token68_simd(raw, at, n)
+    } else {
+        at
+    }
+    while i < n && TOKEN68_MAP[raw[i]] != 0 {
+        i += 1
+    }
+    while i < n {
+        if raw[i] != b'=' {
             return Error(())
         }
+        i += 1
     }
-    Ok(Some(credential))
+    Ok(Some(list.slice(raw, at, n)))
 }
 
 /// Requires exactly one Origin equal to the supplied serialized origin.
 pub fn origin_matches(r: Request, expected: String) -> bool noalloc {
-    if let Some(origin) = field(r, string.as_bytes("origin")) {
-        return origin == string.as_bytes(expected)
-            && field_at(r, string.as_bytes("origin"), 1) == None
+    let want = string.as_bytes(expected)
+    let want_len = list.len(want)
+    let mut matched = false
+    for i in 0 .. r.held.head.count {
+        let received = r.held.head.fields[i]
+        if received.name.end - received.name.start == 6
+            && is_origin_name(r.input, received.name.start) {
+            if matched
+                || received.value.end - received.value.start != want_len
+                || part(r.input, received.value) != want {
+                return false
+            }
+            matched = true
+        }
     }
-    false
+    matched
 }
 
 /// Returns an actual header field in its received order, including repetitions.
@@ -999,7 +1150,8 @@ pub fn upgrade_offer(r: Request, protocol: String) -> Result[u64, HandlerError] 
     }
     for i in 0 .. r.held.head.count {
         let f = r.held.head.fields[i]
-        if http1.equal_ascii(part(r.input, f.name), string.as_bytes("upgrade"))
+        if f.name.end - f.name.start == 7
+            && is_upgrade_name(r.input, f.name.start)
             && http1.contains(part(r.input, f.value), offered) {
             return Ok(r.state_max)
         }
