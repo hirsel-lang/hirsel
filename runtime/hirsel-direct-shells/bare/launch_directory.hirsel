@@ -346,6 +346,111 @@ fn plain_root(path: u64, n: u64) -> bool noalloc {
     ok
 }
 
+// Verify the image below the pinned ancestor before making either path visible.
+// The record holds root, a NUL and the relative components separated by NULs.
+@private_kernel
+fn image_root(anchor: u64, up: u64, record: u64, length: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let running = rt.stack_alloc(256, 8)
+    let n = running_image(anchor, path, running)
+    let mut answer = 0 - 18
+    if n > 1 && plain_root(path, n) {
+        rt.store8(path + n, 0)
+        let mut leaf = n
+        while rt.load8(path + leaf - 1) != 47 {
+            leaf = leaf - 1
+        }
+        let mut cut = leaf - 1
+        let mut left = up
+        while left != 0 && cut != 0 {
+            cut = cut - 1
+            while rt.load8(path + cut) != 47 {
+                cut = cut - 1
+            }
+            left = left - 1
+        }
+        if left == 0 {
+            let root_size = if cut == 0 {
+                1
+            } else {
+                cut
+            }
+            rt.copy(record, path, root_size)
+            rt.store8(record + root_size, 0)
+            let root = pin_image_root(record)
+            if rt.sys_errno(root) == 0 {
+                let found = rt.stack_alloc(256, 8)
+                let parent = pin_parent(root, path + cut + 1, path + leaf, true)
+                if rt.sys_errno(parent) == 0 {
+                    if leaf_info(parent, path + leaf, found) == 0
+                        && rt.load64(found + 8) == rt.load64(running + 8)
+                        && rt.load32(found) == rt.load32(running)
+                        && (apple() || rt.load64(found) == rt.load64(running)) {
+                        let mut i = cut + 1
+                        while i < n {
+                            let b = rt.load8(path + i)
+                            rt.store8(
+                                record + root_size + i - cut,
+                                if b == 47 {
+                                    0
+                                } else {
+                                    b
+                                },
+                            )
+                            i = i + 1
+                        }
+                        rt.store64(length, root_size + n - cut)
+                        answer = root
+                    }
+                    unpin(root, parent)
+                }
+                if answer != root {
+                    let closed = c.hirsel_core_host_close(root)
+                }
+            } else {
+                answer = root
+            }
+        }
+    }
+    answer
+}
+
+@private_kernel
+fn installed_directory(name: u64, anchor: u64) -> u64 noalloc {
+    let root = image_root(anchor, 0, rt.stack_alloc(4104, 8), rt.stack_alloc(8, 8))
+    if rt.sys_errno(root) != 0 {
+        root
+    } else {
+        let fd = pin_directory(root, name)
+        let closed = c.hirsel_core_host_close(root)
+        fd
+    }
+}
+
+@private_kernel
+fn installed_view(cfg: u64, anchor: u64, rights: u64, p: u64, n: u64) -> u64 noalloc {
+    let up = rt.stack_alloc(8, 8)
+    let record = rt.stack_alloc(4104, 8)
+    let length = rt.stack_alloc(8, 8)
+    if !right_decimal(p, n, up) || rt.load64(up) > 255 {
+        0
+    } else {
+        let fd = image_root(anchor, rt.load64(up), record, length)
+        if rt.sys_errno(fd) != 0 {
+            refuse_directory(p, n, 0, fd)
+            0
+        } else if (rights & discover_cwd()) != 0 && cwd_unreachable(fd) {
+            let closed = c.hirsel_core_host_close(fd)
+            refuse_directory(p, n, 0, 0 - 38)
+            0
+        } else if (rights & read_root()) != 0 {
+            root_record(cfg, fd, rights, record, rt.load64(length)).value
+        } else {
+            file_record(cfg, fd, 15, rights).value
+        }
+    }
+}
+
 // The handle of a writable directory that does not exist yet. No record has it.
 @private_kernel
 fn missing_directory() -> u64 noalloc {
@@ -355,7 +460,7 @@ fn missing_directory() -> u64 noalloc {
 // Returns 0 after a refusal. Without create, a missing writable directory gives
 // missing_directory.
 @private_kernel
-fn launch_directory(cfg: u64, input: u64, index: u64, create: bool) -> u64 noalloc {
+fn launch_directory(cfg: u64, input: u64, index: u64, create: bool, anchor: u64) -> u64 noalloc {
     let mut handle = 0
     if index < rt.load64(input + 32) && rt.load64(input + 24) != 0 {
         let slot = rt.load64(input + 24) + 16 * index
@@ -366,23 +471,33 @@ fn launch_directory(cfg: u64, input: u64, index: u64, create: bool) -> u64 noall
         let mut form = false
         let mut viewed = false
         let mut ok = n != 0 && n < 4224 && p != 0
+        let installed = ok
+            && n >= 20
+            && rt.load64(p) == 0x6c6c6174736e6900
+            && rt.load64(p + 8) == 0x3a776569762d6465
         if ok && n >= 4 && rt.load32(p) == 0x3a6f7200 {
             start = 4
             rights = read_only()
         } else if ok && n >= 5 && rt.load32(p) == 0x67647800 && rt.load8(p + 4) == 45 {
             start = 1
             form = true
-        } else if ok && n >= 10 && rt.load32(p) == 0x65697600 && rt.load16(p + 4) == 0x3a77 {
+        } else if installed
+            || (ok && n >= 10 && rt.load32(p) == 0x65697600 && rt.load16(p + 4) == 0x3a77) {
             // Only an explicit NUL-prefixed view: slot can mint inspection or
             // creation rights, and a read-only one never holds creation rights.
-            let fixed = rt.load16(p + 6) == 0x6f72
-            ok = (fixed || rt.load16(p + 6) == 0x7772) && rt.load8(p + 8) == 58
+            let access = if installed {
+                16
+            } else {
+                6
+            }
+            let fixed = rt.load16(p + access) == 0x6f72
+            ok = (fixed || rt.load16(p + access) == 0x7772) && rt.load8(p + access + 2) == 58
             rights = if fixed {
                 read_only()
             } else {
                 0
             }
-            start = 9
+            start = access + 3
             viewed = true
             let mut end = false
             while ok && !end && start < n {
@@ -392,7 +507,7 @@ fn launch_directory(cfg: u64, input: u64, index: u64, create: bool) -> u64 noall
                 }
                 end = i < n && rt.load8(p + i) == 58
                 let bit = file_right(p + start, i - start)
-                ok = (start == 9 && end && i == start) || (bit != 0 && (rights & bit) == 0)
+                ok = (start == access + 3 && end && i == start) || (bit != 0 && (rights & bit) == 0)
                 rights = rights | bit
                 start = i + 1
             }
@@ -401,7 +516,13 @@ fn launch_directory(cfg: u64, input: u64, index: u64, create: bool) -> u64 noall
                 rights = rights | view_inspect()
             }
         }
-        if ok && start < n && n - start < 4096 && no_nul(p + start, n - start) {
+        if installed && ok && start < n {
+            handle = installed_view(cfg, anchor, rights, p + start, n - start)
+        } else if !installed
+            && ok
+            && start < n
+            && n - start < 4096
+            && no_nul(p + start, n - start) {
             let path = rt.stack_alloc(4096, 8)
             let name = p + start
             let mut size = n - start

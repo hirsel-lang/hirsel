@@ -35,6 +35,23 @@ are separate from payload counts. Ordinary shells omit these probes.
 
 ## Directory views
 
+A kind 0 slot of the form `\0installed-view:ro:RIGHTS:UP` or
+`\0installed-view:rw:RIGHTS:UP` pins the directory UP levels above the
+running executable's directory. Startup checks that the image reached
+beneath that descriptor without symlinks is the running image. With
+`read_root`, op 209 returns the absolute root and `host_io` 245 mode 0
+returns the relative path as NUL-separated components without a trailing
+NUL. The registry distinguishes Dir from Net before reading the operand.
+`host_dir_entry` 246 exchanges two existing sibling directories with
+one OS call. Unsupported filesystems return their error.
+
+Build the [installed view law](tests/installed-view) as a standalone
+package with its own workspace root. Put the executable at
+`PARENT/NAME/Contents/MacOS/Demo` and pass the absolute physical PARENT
+and NAME as arguments. Run again through a symlink after moving NAME
+to a different parent. Both invocations check path bytes, attenuation,
+exchange and a real listener in the same process.
+
 A kind 0 directory slot carries a byte pointer and length. The explicit
 `ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
 with one leading NUL byte. The writable `DirView` spelling is
