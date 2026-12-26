@@ -58,23 +58,42 @@ resource type LocalOwner: send {
     server: foreign.Ptr[Listener],
 } drop(o) {}
 
-pub opaque type Local: send {
+pub opaque type LeafServer: send {
     owner: LocalOwner
 }
 
-pub fn listen_local(
+pub opaque type PlacesServer: send {
+    owner: LocalOwner
+}
+
+pub type StateTarget: key = Journal | Mount(u64, u64)
+
+pub type LeafEvent: key = LeafIdle | LeafStop | LeafHealth | LeafCall | LeafReplace
+
+pub type PlaceCommand: key =
+    HealthProbe
+    | PlaceStatus
+    | PlaceRevision
+    | PlaceTail
+    | PlaceCanary
+    | PlaceReplace
+    | PlaceRollback
+
+pub type PlaceEvent: key = Idle | PlaceStop | Command(PlaceCommand) | PlaceCall(String)
+
+fn open_local(
     f: Foreign[Host],
     name: Bytes,
     image: i32,
     argv: List[Bytes],
     idle: u64,
-) -> Result[Local, i32] waits {
+) -> Result[LocalOwner, i32] waits {
     let mut error: List[i32] = [0]
     let Some(server) = native.listen_local(f, name, image, vector(argv)?, idle, mut error) else {
         return Error(error[0])
     }
     match LocalOwner(f, server) {
-        Ok(take owner) => Ok(Local(owner: take owner)),
+        Ok(take owner) => Ok(take owner),
         Error(_) => {
             native.close_local(f, server)
             Error(-1)
@@ -82,16 +101,112 @@ pub fn listen_local(
     }
 }
 
-pub fn next_local(s: Local) -> i32 waits {
-    native.next_local(s.owner.f, s.owner.server)
+pub fn listen_leaf(f: Foreign[Host], name: Bytes) -> Result[LeafServer, i32] waits {
+    Ok(LeafServer(owner: open_local(f, name, -1, [], 0)?))
 }
 
-pub fn reply_local(s: Local, raw: Bytes) -> Result[(), i32] waits {
+pub fn listen_resident(
+    f: Foreign[Host],
+    name: Bytes,
+    image: i32,
+    argv: List[Bytes],
+    idle_seconds: u64,
+) -> Result[LeafServer, i32] waits {
+    if image < 0 {
+        return Error(22)
+    }
+    Ok(LeafServer(owner: open_local(f, name, image, argv, idle_seconds)?))
+}
+
+pub fn listen_places(
+    f: Foreign[Host],
+    name: Bytes,
+    inherited_fd: Option[u64],
+) -> Result[PlacesServer, i32] waits {
+    let fd = match inherited_fd {
+        None => 0u64,
+        Some(n) => {
+            if n < 3 || n > 0x7fffffff {
+                return Error(22)
+            }
+            n
+        },
+    }
+    Ok(PlacesServer(owner: open_local(f, name, -2, [], fd)?))
+}
+
+pub fn next_leaf_event(s: LeafServer) -> Result[LeafEvent, i32] waits {
+    match native.next_local(s.owner.f, s.owner.server) {
+        0 => Ok(LeafIdle),
+        1 => Ok(LeafStop),
+        2 => Ok(LeafHealth),
+        3 => Ok(LeafCall),
+        4 => Ok(LeafReplace),
+        code => {
+            if code > 0 {
+                let _ = native.reply_local(s.owner.f, s.owner.server, b"refused\n")
+                return Error(-22)
+            }
+            Error(code)
+        },
+    }
+}
+
+pub fn reply_leaf(s: LeafServer, raw: Bytes) -> Result[(), i32] waits {
     checked(native.reply_local(s.owner.f, s.owner.server, raw))
 }
 
-pub fn close_local(take s: Local) waits {
-    let Local(owner: take owner) = take s
+pub fn close_leaf(take s: LeafServer) waits {
+    let LeafServer(owner: take owner) = take s
+    let LocalOwner(f, server) = take owner
+    native.close_local(f, server)
+}
+
+fn read_local_request(s: PlacesServer) -> Result[String, i32] waits {
+    let mut raw: Bytes = []
+    list.fill(mut raw, 65536, 0u8)
+    let n = native.local_request(s.owner.f, s.owner.server, mut raw)
+    if n < 0 {
+        return Error(n)
+    }
+    let count: u64 = int.widen(int.narrow::[i32, u32](n))
+    Ok(string.from_utf8(clone(list.slice(raw, 0, count))) ?=> |_| -1)
+}
+
+pub fn next_place_event(s: PlacesServer) -> Result[PlaceEvent, i32] waits {
+    match native.next_local(s.owner.f, s.owner.server) {
+        0 => Ok(Idle),
+        1 => Ok(PlaceStop),
+        2 | 3 => Ok(Command(HealthProbe)),
+        4 => Ok(Command(PlaceReplace)),
+        5 => Ok(Command(PlaceStatus)),
+        6 => Ok(Command(PlaceRevision)),
+        7 => Ok(Command(PlaceTail)),
+        8 => Ok(Command(PlaceCanary)),
+        9 => Ok(Command(PlaceRollback)),
+        10 => match read_local_request(s) {
+            Ok(take request) => Ok(PlaceCall(take request)),
+            Error(_) => {
+                let _ = native.reply_local(s.owner.f, s.owner.server, b"refused\n")
+                Ok(Idle)
+            },
+        },
+        code => {
+            if code > 0 {
+                let _ = native.reply_local(s.owner.f, s.owner.server, b"refused\n")
+                return Error(-22)
+            }
+            Error(code)
+        },
+    }
+}
+
+pub fn reply_place(s: PlacesServer, raw: Bytes) -> Result[(), i32] waits {
+    checked(native.reply_local(s.owner.f, s.owner.server, raw))
+}
+
+pub fn close_places(take s: PlacesServer) waits {
+    let PlacesServer(owner: take owner) = take s
     let LocalOwner(f, server) = take owner
     native.close_local(f, server)
 }
@@ -157,18 +272,23 @@ pub fn finish_place(f: Foreign[Host], owner: u64, origin: u64) -> Result[(), i32
     checked(native.finish_place(f, owner, origin))
 }
 
-pub fn local_request(s: Local) -> Result[String, i32] waits {
-    let mut raw: Bytes = []
-    list.fill(mut raw, 65536, 0u8)
-    let n = native.local_request(s.owner.f, s.owner.server, mut raw)
-    if n < 0 {
-        return Error(n)
+fn state_coords(target: StateTarget) -> Result[(u64, u64), i32] {
+    match target {
+        Journal => Ok((0, 0)),
+        Mount(pool, id) => {
+            if pool == 0 || id == 0 {
+                return Error(22)
+            }
+            Ok((pool, id))
+        },
     }
-    let count: u64 = int.widen(int.narrow::[i32, u32](n))
-    Ok(string.from_utf8(clone(list.slice(raw, 0, count))) ?=> |_| -1)
 }
 
-pub fn state_read(s: Local, pool: u64, mount: u64) -> Result[Option[String], i32] waits {
+pub fn state_read(s: PlacesServer, target: StateTarget) -> Result[Option[String], i32] waits {
+    let (pool, mount) = match state_coords(target) {
+        Ok(coords) => coords,
+        Error(e) => return Error(0 - e),
+    }
     let mut raw: Bytes = []
     let n = native.state_read(s.owner.f, s.owner.server, pool, mount, mut raw)
     if n < 0 {
@@ -185,7 +305,8 @@ pub fn state_read(s: Local, pool: u64, mount: u64) -> Result[Option[String], i32
     Ok(Some(string.from_utf8(take raw) ?=> |_| -1))
 }
 
-pub fn durable_publish(s: Local, pool: u64, mount: u64, raw: Bytes) -> Result[(), i32] waits {
+pub fn durable_publish(s: PlacesServer, target: StateTarget, raw: Bytes) -> Result[(), i32] waits {
+    let (pool, mount) = state_coords(target)?
     checked(native.durable_publish(s.owner.f, s.owner.server, pool, mount, raw))
 }
 

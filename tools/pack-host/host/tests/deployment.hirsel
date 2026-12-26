@@ -377,11 +377,14 @@ fn unloaded_places(f: Foreign[rt.runtime.Host], names: List[String]) -> (List[Re
     (take releases, take roll)
 }
 
-fn local_server(f: Foreign[rt.runtime.Host], parent: Dir) -> (String, rt.runtime.Local) waits {
+fn local_server(
+    f: Foreign[rt.runtime.Host],
+    parent: Dir,
+) -> (String, rt.runtime.PlacesServer) waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let _ = result.unwrap(std.dir.create_temp(parent, mut name))
     let server = result
-        .unwrap(rt.runtime.listen_local(f, string.as_bytes("\(name)/places.sock"), -2, [], 0))
+        .unwrap(rt.runtime.listen_places(f, string.as_bytes("\(name)/places.sock"), None))
     (take name, take server)
 }
 
@@ -414,12 +417,12 @@ fn a_failed_scheduled_call_stays_with_its_place(
     assert(transact(mut mounts[1], 1, None) == Ok(Some(18446744073709551615)))
     let dir = result.unwrap(ops.pack.directory(host1, b"."))
     assert(
-        control_places(f, dir, releases, mut roll, 5)
+        control_places(f, dir, releases, mut roll, rt.runtime.PlaceStatus)
             == Ok(
                 "revision 1 active 3\nplace a up failed 1 last scheduled call failed (errno 13)\nplace b up failed 1 last changed Place binding\nplace c up failed 1 last missing scheduled Store\n",
             ),
     )
-    rt.runtime.close_local(take server)
+    rt.runtime.close_places(take server)
     result.unwrap(std.dir.remove_all(parent, name))
 }
 
@@ -458,7 +461,7 @@ fn due_calls_take_turns_between_places_and_keep_queue_order_within_one(
         }
     }
     assert(left == expected)
-    rt.runtime.close_local(take server)
+    rt.runtime.close_places(take server)
     result.unwrap(std.dir.remove_all(parent, name))
 }
 
@@ -476,7 +479,7 @@ fn a_store_failure_after_a_scheduled_call_stops_the_host(
         fail("lost Store write was accepted")
     }
     assert(string.starts_with(why, "Store publish failed"))
-    rt.runtime.close_local(take server)
+    rt.runtime.close_places(take server)
 }
 
 @test
@@ -500,7 +503,7 @@ fn a_place_that_fails_its_probe_is_refused_alone_until_a_probe_succeeds(
     for (answer, why) in faults {
         assert(settle_probes(mut roll, [Ok(41), answer]) == Ok("unhealthy b: \(why)\n"))
         assert(
-            control_places(f, dir, releases, mut roll, 5)
+            control_places(f, dir, releases, mut roll, rt.runtime.PlaceStatus)
                 == Ok("revision 1 active 2\nplace b down failed 0 last \(why)\n"),
         )
         for request in ["b read", "b 40", "b schedule 0 40"] {
@@ -517,7 +520,7 @@ fn a_place_that_fails_its_probe_is_refused_alone_until_a_probe_succeeds(
     assert(settle_probes(mut roll, [Ok(41), Ok(41)]) == Ok("a 41\nb 41\n"))
     let back = route_call(f, server, mut roll, 1, mut mounts, mut queue, "b read")
     assert(back == Ok("b 8\n"))
-    rt.runtime.close_local(take server)
+    rt.runtime.close_places(take server)
     result.unwrap(std.dir.remove_all(parent, name))
 }
 
@@ -529,7 +532,128 @@ fn a_probe_that_finds_every_place_down_stops_the_host(
     let (take releases, take roll0) = unloaded_places(f, ["a", "b"])
     let mut roll = take roll0
     let dir = result.unwrap(ops.pack.directory(host1, b"."))
-    for action in [0i32, 2i32, 3i32] {
-        assert(result.is_err(control_places(f, dir, releases, mut roll, action)))
+    assert(result.is_err(control_places(f, dir, releases, mut roll, rt.runtime.HealthProbe)))
+}
+
+@test
+fn state_target_separates_journal_from_mounts_and_rejects_zero_coordinates(
+    f: Foreign[rt.runtime.Host],
+    parent: Dir,
+) waits {
+    let (take name, take server) = local_server(f, parent)
+    assert(rt.runtime.state_read(server, rt.runtime.Journal) == Ok(None))
+    result.unwrap(rt.runtime.durable_publish(server, rt.runtime.Journal, b"journal-v1\n"))
+    assert(rt.runtime.state_read(server, rt.runtime.Journal) == Ok(Some("journal-v1\n")))
+    assert(rt.runtime.state_read(server, rt.runtime.Mount(1, 2)) == Ok(None))
+    result.unwrap(rt.runtime.durable_publish(server, rt.runtime.Mount(1, 2), b"mount-1-2\n"))
+    assert(rt.runtime.state_read(server, rt.runtime.Mount(1, 2)) == Ok(Some("mount-1-2\n")))
+    assert(rt.runtime.state_read(server, rt.runtime.Journal) == Ok(Some("journal-v1\n")))
+    let invalid: List[
+        rt.runtime.StateTarget,
+    ] = [rt.runtime.Mount(0, 0), rt.runtime.Mount(0, 1), rt.runtime.Mount(1, 0)]
+    for target in invalid {
+        assert(rt.runtime.state_read(server, target) == Error(-22))
+        assert(rt.runtime.durable_publish(server, target, b"clobber\n") == Error(22))
     }
+    assert(rt.runtime.state_read(server, rt.runtime.Journal) == Ok(Some("journal-v1\n")))
+    for bad_fd in [0u64, 1u64, 2u64, 0x80000000u64] {
+        assert(result
+            .is_err(rt.runtime.listen_places(f, string.as_bytes("\(name)/bad.sock"), Some(bad_fd))))
+    }
+    rt.runtime.close_places(take server)
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn places_server_and_leaf_server_keep_distinct_types_and_state_isolation(
+    f: Foreign[rt.runtime.Host],
+    parent: Dir,
+) waits {
+    let read_state: fn(
+        rt.runtime.PlacesServer,
+        rt.runtime.StateTarget,
+    ) -> Result[Option[String], i32] waits = rt.runtime.state_read
+    let write_state: fn(
+        rt.runtime.PlacesServer,
+        rt.runtime.StateTarget,
+        Bytes,
+    ) -> Result[(), i32] waits = rt.runtime.durable_publish
+    let poll_places: fn(
+        rt.runtime.PlacesServer,
+    ) -> Result[rt.runtime.PlaceEvent, i32] waits = rt.runtime.next_place_event
+    let poll_leaf: fn(
+        rt.runtime.LeafServer,
+    ) -> Result[rt.runtime.LeafEvent, i32] waits = rt.runtime.next_leaf_event
+    let (take name, take places) = local_server(f, parent)
+    let leaf = result.unwrap(rt.runtime.listen_leaf(f, string.as_bytes("\(name)/leaf.sock")))
+    for sentinel in [-1i32, -2i32] {
+        assert(result
+            .is_err(rt.runtime.listen_resident(
+            f,
+            string.as_bytes("\(name)/res.sock"),
+            sentinel,
+            [b"compiler"],
+            1,
+        )))
+    }
+    assert(poll_places(places) == Ok(Idle))
+    assert(poll_leaf(leaf) == Ok(LeafIdle))
+    result.unwrap(write_state(places, rt.runtime.Journal, b"isolated\n"))
+    assert(read_state(places, rt.runtime.Journal) == Ok(Some("isolated\n")))
+    rt.runtime.close_leaf(take leaf)
+    rt.runtime.close_places(take places)
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+fn send_unix_line(n: Net, c: Clock, request: Bytes) -> (ReadHalf, WriteHalf, Until) waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let (
+        take reader,
+        take writer,
+    ) = net.split(result.unwrap(host.connect_unix(n, "places", "invalid-utf8-places.sock", until)))
+    let mut out = take writer
+    let end = list.len(request)
+    let mut at = 0u64
+    while at < end {
+        let sent = result.unwrap(host.send_pair(mut out, list.slice(request, at, end), b"", until))
+        assert(sent > 0)
+        at += sent
+    }
+    (take reader, take out, until)
+}
+
+fn read_unix_reply(mut input: ReadHalf, until: Until) -> Bytes waits {
+    let mut reply: Bytes = list.with_capacity(256)
+    loop {
+        match host.recv_bounded(mut input, mut reply, 256, until) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => break,
+        }
+    }
+    take reply
+}
+
+@test
+fn invalid_utf8_place_call_refuses_and_closes_client_without_ebusy_wedge(
+    f: Foreign[rt.runtime.Host],
+    n: Net,
+    c: Clock,
+) waits {
+    let server = result.unwrap(rt.runtime.listen_places(f, b"invalid-utf8-places.sock", None))
+    let (take bad_in, take _bad_out, bad_until) = send_unix_line(n, c, b"call \xff\xfe\n")
+    assert(rt.runtime.next_place_event(server) == Ok(Idle))
+    let mut bad_reader = take bad_in
+    assert(read_unix_reply(mut bad_reader, bad_until) == b"refused\n")
+    let (take health_in, take _health_out, health_until) = send_unix_line(n, c, b"health\n")
+    assert(rt.runtime.next_place_event(server) == Ok(Command(HealthProbe)))
+    result.unwrap(rt.runtime.reply_place(server, b"web 41\n"))
+    let mut health_reader = take health_in
+    assert(read_unix_reply(mut health_reader, health_until) == b"web 41\n")
+    let (take call_in, take _call_out, call_until) = send_unix_line(n, c, b"call web 6\n")
+    assert(rt.runtime.next_place_event(server) == Ok(PlaceCall("web 6")))
+    result.unwrap(rt.runtime.reply_place(server, b"web 7\n"))
+    let mut call_reader = take call_in
+    assert(read_unix_reply(mut call_reader, call_until) == b"web 7\n")
+    rt.runtime.close_places(take server)
 }

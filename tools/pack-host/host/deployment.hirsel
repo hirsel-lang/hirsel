@@ -344,78 +344,21 @@ fn restore_previous(
     Error("missing previous revision")
 }
 
-fn control_places(
+fn advance_rollout(
     f: Foreign[rt.runtime.Host],
     dir: Descriptor,
     releases: List[Revision],
     mut roll: Rollout,
-    action: i32,
+    canary: bool,
 ) -> Result[String, String] waits {
-    if action == 6 {
-        return Ok("\(roll.revision)\n")
-    }
-    if action == 7 {
-        return Ok(clone(roll.history))
-    }
-    if action == 5 {
-        let mut reply = "revision \(roll.revision) active \(list.len(roll.current))\n"
-        if !list.is_empty(roll.pending) {
-            string.push(mut reply, "canary \(releases[roll.next].id)\n")
-        }
-        for i in 0u64 .. list.len(roll.places) {
-            let state = view roll.places[i]
-            if state.last != "" {
-                let name = view releases[0].specs[i].name
-                let health = if state.down {
-                    "down"
-                } else {
-                    "up"
-                }
-                string.push(
-                    mut reply, "place \(name) \(health) failed \(state.failed) last \(state.last)\n",
-                )
-            }
-        }
-        return Ok(take reply)
-    }
-    if action == 2 || action == 3 || action == 0 {
-        if list.is_empty(roll.pending) && option.is_none(roll.previous) {
-            let mut answers: List[Result[u64, i32]] = []
-            for m in roll.current {
-                list.push(mut answers, compute(f, m, m.spec.input))
-            }
-            return settle_probes(mut roll, answers)
-        }
-        let seen = observe(f, roll)
-        if result.is_ok(seen) {
-            return take seen
-        }
-        if !list.is_empty(roll.pending) {
-            let id = releases[roll.next].id
-            rollback(mut roll, id)?
-            return Ok("rolled back\n")
-        }
-        return restore_previous(f, dir, releases, mut roll, false)
-    }
-    if action == 9 {
-        if list.is_empty(roll.pending) {
-            if option.is_some(roll.previous) {
-                return restore_previous(f, dir, releases, mut roll, true)
-            }
-            return Ok("refused\n")
-        }
-        let id = releases[roll.next].id
-        rollback(mut roll, id)?
-        return Ok("rolled back\n")
-    }
     if roll.next >= list.len(releases) {
         return Ok("refused\n")
     }
     let r = view releases[roll.next]
-    if action == 8 && !list.is_empty(roll.pending) {
+    if canary && !list.is_empty(roll.pending) {
         return Ok("refused\n")
     }
-    let count = if action == 8 {
+    let count = if canary {
         1u64
     } else {
         list.len(r.specs)
@@ -426,7 +369,7 @@ fn control_places(
         return Ok("rolled back\n")
     }
     places_up(mut roll)
-    if action == 8 {
+    if canary {
         string.push(mut roll.history, "canary \(r.id)\n")
         return Ok("canary \(r.id)\n")
     }
@@ -440,10 +383,76 @@ fn control_places(
     Ok("active \(r.id)\n")
 }
 
+fn control_places(
+    f: Foreign[rt.runtime.Host],
+    dir: Descriptor,
+    releases: List[Revision],
+    mut roll: Rollout,
+    command: rt.runtime.PlaceCommand,
+) -> Result[String, String] waits {
+    match command {
+        PlaceRevision => Ok("\(roll.revision)\n"),
+        PlaceTail => Ok(clone(roll.history)),
+        PlaceStatus => {
+            let mut reply = "revision \(roll.revision) active \(list.len(roll.current))\n"
+            if !list.is_empty(roll.pending) {
+                string.push(mut reply, "canary \(releases[roll.next].id)\n")
+            }
+            for i in 0u64 .. list.len(roll.places) {
+                let state = view roll.places[i]
+                if state.last != "" {
+                    let name = view releases[0].specs[i].name
+                    let health = if state.down {
+                        "down"
+                    } else {
+                        "up"
+                    }
+                    string.push(
+                        mut reply, "place \(name) \(health) failed \(state.failed) last \(state.last)\n",
+                    )
+                }
+            }
+            Ok(take reply)
+        },
+        HealthProbe => {
+            if list.is_empty(roll.pending) && option.is_none(roll.previous) {
+                let mut answers: List[Result[u64, i32]] = []
+                for m in roll.current {
+                    list.push(mut answers, compute(f, m, m.spec.input))
+                }
+                return settle_probes(mut roll, answers)
+            }
+            let seen = observe(f, roll)
+            if result.is_ok(seen) {
+                return take seen
+            }
+            if !list.is_empty(roll.pending) {
+                let id = releases[roll.next].id
+                rollback(mut roll, id)?
+                return Ok("rolled back\n")
+            }
+            restore_previous(f, dir, releases, mut roll, false)
+        },
+        PlaceRollback => {
+            if list.is_empty(roll.pending) {
+                if option.is_some(roll.previous) {
+                    return restore_previous(f, dir, releases, mut roll, true)
+                }
+                return Ok("refused\n")
+            }
+            let id = releases[roll.next].id
+            rollback(mut roll, id)?
+            Ok("rolled back\n")
+        },
+        PlaceCanary => advance_rollout(f, dir, releases, mut roll, true),
+        PlaceReplace => advance_rollout(f, dir, releases, mut roll, false),
+    }
+}
+
 fn deployment_loop(
     live: main.Live,
     dir: Descriptor,
-    server: rt.runtime.Local,
+    server: rt.runtime.PlacesServer,
     releases: List[Revision],
     mut roll: Rollout,
 ) -> Result[Termination, String] waits {
@@ -461,13 +470,13 @@ fn deployment_loop(
                 watcher = take pending
             },
         }
-        let action = rt.runtime.next_local(server)
-        if action == 1 {
-            break
-        }
-        if action < 0 {
-            outcome = Error("socket error \(action)");
-            break
+        let event = match rt.runtime.next_place_event(server) {
+            Error(code) => {
+                outcome = Error("socket error \(code)")
+                break
+            },
+            Ok(PlaceStop) => break,
+            Ok(take ev) => take ev,
         }
         let now = host.mono_ns(live.clock)
         if let Error(
@@ -478,45 +487,56 @@ fn deployment_loop(
         }
         if now - last >= 1000000000 {
             last = now
-            match transition(live.runtime, dir, server, releases, mut roll, 0) {
+            match transition(
+                live.runtime,
+                dir,
+                server,
+                releases,
+                mut roll,
+                rt.runtime.HealthProbe,
+            ) {
                 Error(take why) => {
                     outcome = Error(take why)
                     break
                 },
                 Ok(reply) => {
-                    if reply == "rolled back\n" && action != 0 {
-                        let _ = rt.runtime.reply_local(server, string.as_bytes(reply))
-                        continue
+                    if reply == "rolled back\n" {
+                        match view event {
+                            Idle | PlaceStop => (),
+                            Command(_) | PlaceCall(_) => {
+                                let _ = rt.runtime.reply_place(server, string.as_bytes(reply))
+                                continue
+                            },
+                        }
                     }
                 },
             }
         }
-        if action != 0 {
-            let response = if action == 10 {
-                match rt.runtime.local_request(server) {
-                    Error(_) => Ok("refused\n"),
-                    Ok(
-                        request,
-                    ) => route_call(
-                        live.runtime,
-                        server,
-                        mut roll,
-                        now,
-                        mut mounts,
-                        mut queue,
-                        request,
-                    ),
-                }
-            } else {
-                transition(live.runtime, dir, server, releases, mut roll, action)
-            }
-            match take response {
+        let response = match take event {
+            Idle | PlaceStop => None,
+            PlaceCall(
+                request,
+            ) => Some(route_call(
+                live.runtime,
+                server,
+                mut roll,
+                now,
+                mut mounts,
+                mut queue,
+                request,
+            )),
+            Command(
+                command,
+            ) => Some(transition(live.runtime, dir, server, releases, mut roll, command)),
+        }
+        if let Some(take answered) = take response {
+            match take answered {
                 Error(take why) => {
-                    outcome = Error(take why);
+                    outcome = Error(take why)
                     break
                 },
                 Ok(reply) => {
-                    let _ = rt.runtime.reply_local(server, string.as_bytes(reply))
+                    let _ = rt.runtime.reply_place(server, string.as_bytes(reply))
                 },
             }
         }
@@ -541,14 +561,14 @@ fn deploy_places(
             if n < 3 {
                 return Error("invalid listener fd")
             }
-            n
+            Some(n)
         },
-        None => 0u64,
+        None => None,
     }
-    let server = rt.runtime.listen_local(live.runtime, b"places.sock", -2, [], fd)
+    let server = rt.runtime.listen_places(live.runtime, b"places.sock", fd)
         ?=> |n| "bind failed (errno \(n))"
     let outcome = restart(live, dir, server, releases)
-    rt.runtime.close_local(take server)
+    rt.runtime.close_places(take server)
     take outcome
 }
 
@@ -574,7 +594,7 @@ fn execute_binding(
 
 fn route_call(
     f: Foreign[rt.runtime.Host],
-    server: rt.runtime.Local,
+    server: rt.runtime.PlacesServer,
     mut roll: Rollout,
     now: u64,
     mut mounts: List[Mount],
