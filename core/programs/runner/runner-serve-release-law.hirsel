@@ -214,8 +214,15 @@ fn w3_1_ordered_release_keeps_companions() -> Result[(), String] waits {
             }
             continue
         }
-        let ReleasedGroup(_) = view body else {
-            return Error("release lost companions")
+        if i == 3u64 {
+            let ReleasedQueue(spans, data) = view body else {
+                return Error("ordered replies did not use the queue batch")
+            }
+            assert(list.len(spans) == 40u64 && list.len(data) == 360u64)
+        } else {
+            let ReleasedGroup(_) = view body else {
+                return Error("release lost companions")
+            }
         }
         let decoded = option.unwrap(decode_cross_released_payload(body))
         assert(decoded.ordered[0u64].send_id == i)
@@ -404,6 +411,7 @@ fn w3_1_cross_batch_preserves_call_session(
     }
     let turn = cross_turn(
         [CrossRowPosts(row_id: 41u64, session: Some(sid1), items: take items)],
+        4u64 * (list.len(caller.subject) + 2u64),
         list.new(),
         [
             CrossRowCheck(
@@ -421,6 +429,7 @@ fn w3_1_cross_batch_preserves_call_session(
             ),
         ],
     )
+    assert(list.len(turn.data) == list.len(caller.subject) + 5u64)
     assert(handle_serve_to_head(
         CrossTurnBatch(take turn),
         mut rows,
@@ -533,7 +542,8 @@ fn w3_1_cross_batch_preserves_call_session(
         )
     }
     let turn = cross_turn(
-        take batches,
+        batches,
+        2u64 * list.len(caller.subject) + 6u64,
         [CrossRowCursors(row_id: 41u64, cursors: [take cursor])],
         list.new(),
     )
@@ -580,6 +590,7 @@ fn w3_1_cross_batch_preserves_call_session(
     }
     let standalone = cross_turn(
         list.new(),
+        0u64,
         [
             CrossRowCursors(
                 row_id: 41u64,
@@ -1123,4 +1134,343 @@ fn cross_small_release_preserves_order() -> Result[(), String] waits {
         }
     }
     Ok(())
+}
+
+fn release_call(
+    id: u64,
+    issuer: u8,
+    take subject: Bytes,
+    take key: Bytes,
+    take arg: Bytes,
+) -> CrossHeadItem {
+    CrossHeadItem(
+        call: CrossCall(
+            send_id: id,
+            dispatch_ns: 2u64,
+            position: id,
+            recovered: None,
+            deadline: 9u64,
+            ordinal: Some(1u16),
+            ordered: None,
+            activation: None,
+        ),
+        caller: store.Caller(issuer, subject: take subject),
+        key: take key,
+        arg: take arg,
+    )
+}
+
+@test
+fn cross_turn_binding_boundaries(clock: Clock) waits {
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(3u64)
+    let (
+        serve,
+        _replies,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    let batches: List[
+        CrossRowPosts,
+    ] = [
+        CrossRowPosts(
+            row_id: 7u64,
+            session: None,
+            items: [
+                release_call(0, 2, b"aa", b"x", b"01"),
+                release_call(1, 2, b"aa", b"x", b""),
+                release_call(2, 2, b"aa", b"y", b"2"),
+                release_call(3, 2, b"bb", b"y", b"345"),
+                release_call(4, 255, b"bb", b"y", b""),
+            ],
+        ),
+        CrossRowPosts(
+            row_id: 8u64,
+            session: None,
+            items: [release_call(5, 255, b"bb", b"y", b"6"), release_call(6, 0, b"", b"", b"")],
+        ),
+    ]
+    for fault in 0u64 .. 9u64 {
+        let mut turn = cross_turn(batches, 25u64, list.new(), list.new())
+        assert(turn.data == b"aax01aay2bby345bbybby6")
+        match fault {
+            0 => {
+                turn.runs[1].end = 8
+            },
+            1 => {
+                turn.runs[1].end = 4
+            },
+            2 => {
+                turn.runs[1].end = 6
+            },
+            3 => {
+                turn.calls[5].binding = RepeatBinding
+            },
+            4 => {
+                turn.calls[5].binding = NewBinding(1, 0, 0)
+            },
+            5 => {
+                turn.calls[5].binding = NewBinding(1, 20, 19)
+            },
+            6 => {
+                turn.calls[5].arg_end = 20
+            },
+            7 => {
+                turn.calls[6].arg_end = 23
+            },
+            _ => list.push(mut turn.data, 1u8),
+        }
+        assert(!cross_turn_ingress((), 0, take turn, mut rows, to, serve, clock))
+        assert(map.len(rows) == 0 && !result.is_ok(channel.try_receive(inbox)))
+    }
+    let valid = cross_turn(batches, 25u64, list.new(), list.new())
+    assert(cross_turn_ingress((), 0, take valid, mut rows, to, serve, clock))
+    for batch in batches {
+        let Ok(
+            RunRequests(Requests(to: Some(CrossPort(row, _)), items: take built)),
+        ) = channel.try_receive(inbox) else {
+            fail("missing row")
+        }
+        assert(row == batch.row_id && list.len(built) == list.len(batch.items))
+        for i in 0 .. list.len(built) {
+            let LocalRequested(req) = view built[i] else {
+                fail("wrong mode")
+            }
+            let want = view batch.items[i]
+            assert(req.id == want.call.position && req.caller == want.caller)
+            assert(req.key == want.key && req.arg == want.arg && req.ordinal == want.call.ordinal)
+        }
+    }
+}
+
+@test
+fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock) waits {
+    let (
+        to,
+        inbox,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    let (
+        to_head,
+        _head,
+    ): (core.Client[ServeToHead], Inbox[ServeToHead]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    let (
+        to_pub,
+        _pub,
+    ): (core.Client[CrossPubIn], Inbox[CrossPubIn]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    let head = CrossHead(CrossHeadPort(
+        row_id: 17,
+        to_head: take to_head,
+        to_pub: take to_pub,
+        has_wire_bind: false,
+        has_call_grants: false,
+        watch_bridge: None,
+    ))
+    let origin = wire_service_generation(
+        wire_defaults(65536, std.http_origin.native_origin()),
+        clock,
+        tasks,
+        "test",
+        arc.new(b""),
+    )
+    let mut batch = new_cross_pub_batch(Some(conn.client(to)))
+    for fault in 0u64 .. 4u64 {
+        let mut work = wire_work()
+        let mut wire = wire_ordered(8)
+        let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(16)
+        wire_cross_installed(mut work.state.retained.claims, 5, 23, None)
+        map.insert(
+            mut work.state.retained.queue_handles,
+            5,
+            WireQueueHandle(
+                stream: store.StreamId(t: 1, n: 1),
+                owner: store.queue_owner_placeholder(),
+                watch: latest.new(arc.new(true)),
+                reported: None,
+            ),
+        )
+        work
+            .state
+            .retained
+            .cross_watermark = Some(latest
+            .new(arc.new(ReleaseWatermark(
+            durable_version: if fault == 0 {
+                90u64
+            } else {
+                91u64
+            },
+            generation: 8,
+            owner_fence_epoch: if fault == 1 {
+                8u64
+            } else {
+                7u64
+            },
+            halted: false,
+        ))))
+        if fault == 2 {
+            wire_cross_queue_fenced(mut work, 23)
+        }
+        for id in 0u64 .. 3u64 {
+            let identity = QueueIdentity(
+                owner: store.queue_owner_placeholder(),
+                local: false,
+                position: id + 100,
+            )
+            assert(!result.is_ok(queue_port_register_unverified(mut wire.port, 5, 7, id, identity)))
+            result.unwrap(queue_port_register_unverified(mut wire.port, 5, 8, id, identity))
+            map.insert(mut wire.cross_credits, id, credit_parts(release, 8, id, 40, 128, None))
+            release_law_push(mut batch, id, id, int.narrow(id))
+        }
+        if fault == 3 {
+            batch.ordered[0].pre_status = Some(CrossPreAwaitPrefix)
+        }
+        batch.version = Some(91)
+        batch.round = Some(fault)
+        batch.owner_fence_epoch = 7
+        flush_cross_pub_batch(mut batch)
+        let Error(Full(_)) = conn.try_send(to, CrossCursorRejected(17)) else {
+            fail("return lane not full")
+        }
+        let Ok(
+            ReleasedBatch(Some(91), Some(round), 7, _, take body),
+        ) = conn.try_receive(inbox) else {
+            fail("release was lost")
+        }
+        assert(round == fault)
+        for _ in 0u64 .. 2u64 {
+            let CrossReleasedPayload(
+                ordered: take replies,
+                ..,
+            ) = option.unwrap(decode_cross_released_payload(body))
+            for take reply in replies {
+                wire_cross_queue_reply_into(mut wire, work.state.retained.queue_handles, take reply)
+            }
+        }
+        for id in 0u64 .. 3u64 {
+            let Ok(CallReleased(part)) = channel.try_receive(returned) else {
+                fail("missing head credit")
+            }
+            assert(
+                part.sequence == id
+                    && part.epoch == 8
+                    && part.byte_count == 40
+                    && part.reply_max == 128,
+            )
+        }
+        assert(deque.len(wire.staged) == 3 && map.len(wire.cross_credits) == 0)
+        let ready = result
+            .unwrap(wire_ordered_handoff_core(0, head, origin, None, mut work, mut wire))
+        assert(option.is_none(ready) && list.len(wire.writing) == 0)
+        let Some((check, take items)) = replace(mut wire.queued_check, None) else {
+            fail("unchecked release")
+        }
+        assert(list.len(items) == 3 && items[0].send_id == 0 && items[2].send_id == 2)
+        work.state.retained.ordered = Some(box.new(take wire))
+        let codec: std.codec.Codec[List[CrossQueueHandoffVerdict]] = std.codec.of()
+        let mut raw: Bytes = list.new()
+        result
+            .unwrap(std.codec.encode(
+            codec,
+            mut raw,
+            [
+                CrossQueueHandoffVerdict(send_id: 0, status: CrossPreRevoked),
+                CrossQueueHandoffVerdict(send_id: 1, status: CrossPreAwaitPrefix),
+                CrossQueueHandoffVerdict(send_id: 2, status: CrossPreAwaitPrefix),
+            ],
+        ))
+        let _ = result.unwrap(wire_cross_queue_checked(mut work.state, check + 1, raw))
+        let Some(pending) = view work.state.retained.ordered else {
+            fail("missing check")
+        }
+        assert(option.is_some(pending.pending_check) && deque.len(pending.revoked) == 0)
+        let _ = result.unwrap(wire_cross_queue_checked(mut work.state, check, raw))
+        let Some(take checked) = replace(mut work.state.retained.ordered, None) else {
+            fail("missing verdict")
+        }
+        let mut done = take checked
+        assert(!result.is_ok(channel.try_receive(returned)))
+        assert(deque.len(done.revoked) == 1 && deque.len(done.staged) == 2)
+        let revoked = option.unwrap(deque.pop_front(mut done.revoked))
+        drop(queue_writer_sent(mut done.port, take revoked))
+        let Ok(CallReleased(part)) = channel.try_receive(returned) else {
+            fail("missing revoked credit")
+        }
+        assert(part.sequence == 0 && !result.is_ok(channel.try_receive(returned)))
+        drop(take done)
+        let mut seen = 0u64
+        for _ in 0u64 .. 2u64 {
+            let Ok(CallReleased(owner)) = channel.try_receive(returned) else {
+                fail("lost held credit")
+            }
+            assert(owner.epoch == 8 && owner.byte_count == 40 && owner.reply_max == 128)
+            seen |= 1u64 << owner.sequence
+        }
+        assert(seen == 6 && !result.is_ok(channel.try_receive(returned)))
+    }
+}
+
+@test
+fn cross_retry_keeps_history_and_departure_order() waits {
+    let (
+        to,
+        inbox,
+    ): (core.Client[ServeToHead], Inbox[ServeToHead]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    let (
+        pub_to,
+        _pub,
+    ): (core.Client[CrossPubIn], Inbox[CrossPubIn]) = result.unwrap(conn.new(1u64, bytes 4096u64))
+    let mut outbox = new_serve_cross_outbox(conn.client(to), take pub_to, 4096)
+    outbox
+        .history = Some(box
+        .new(HistoryFront(
+        open: 8,
+        points: [HistoryPoint(row: 7, calls: 10, subs: 3)],
+        markers: None,
+    )))
+    for history in [false, true] {
+        result.unwrap(conn.send(to, CrossOwnerLeft(6)))
+        let mut item = release_call(4, 201, b"name", b"k", b"value")
+        item
+            .call
+            .ordered = Some(CrossOrderedMeta(
+            queue_id: 3,
+            send_id: 4,
+            reply_max: 128,
+            refusal: None,
+        ))
+        outbox.staged_items = 1
+        outbox.staged_data = 10
+        outbox.staged_bytes = 10 + cross_head_item_overhead(item)
+        list.push(
+            mut outbox.staged_batches,
+            CrossRowPosts(row_id: 7, session: None, items: [take item]),
+        )
+        if history {
+            assert(!flush_cross_turn_batch(1u64, mut outbox, 1))
+        } else {
+            assert(!flush_cross_turn_batch((), mut outbox, 1))
+        }
+        assert(outbox.staged_items == 0 && outbox.staged_bytes == 0 && outbox.staged_data == 0)
+        queue_cross_departure(mut outbox, Left(7), 2)
+        let Ok(CrossOwnerLeft(6)) = conn.try_receive(inbox) else {
+            fail("lost earlier work")
+        }
+        assert(!try_flush_held_to_head(mut outbox, 3))
+        if history {
+            let Ok(CrossHistoryTurn(8, take turn)) = conn.try_receive(inbox) else {
+                fail("lost history")
+            }
+            assert(valid_cross_turn(turn) && turn.data == b"namekvalue")
+            assert(turn.calls[0].call.send_id == 8)
+            assert(option.unwrap(turn.calls[0].call.ordered).send_id == 4)
+        } else {
+            let Ok(CrossSingle(7, None, take direct)) = conn.try_receive(inbox) else {
+                fail("lost call")
+            }
+            assert(direct.call.send_id == 4 && direct.key == b"k" && direct.arg == b"value")
+            assert(direct.caller.issuer == 201 && direct.caller.subject == b"name")
+        }
+        assert(try_flush_held_to_head(mut outbox, 4))
+        let Ok(CrossOwnerLeft(7)) = conn.try_receive(inbox) else {
+            fail("lost departure")
+        }
+        assert(!result.is_ok(conn.try_receive(inbox)) && option.is_none(outbox.held_retry_at))
+    }
 }

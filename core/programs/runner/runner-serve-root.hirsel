@@ -41,25 +41,26 @@ fn root_row_lease(
     mut rows: Map[u64, RootRowLease],
     row_id: u64,
 ) -> (Latest[HeadLife], Latest[OwnerNumber], Option[Arc[OwnerNumber]]) {
-    if let Some(entry) = map.get(rows, row_id) {
-        if latest.read(entry.identity).number != 0u64 {
-            return (latest.handle(entry.live), latest.handle(entry.identity), None)
-        }
-    }
-    if let Some(take found) = map.remove(mut rows, row_id) {
-        let mut entry = take found
-        let live = latest.handle(entry.live)
-        let identity = latest.handle(entry.identity)
-        let seed = if latest.read(entry.identity).number == 0u64 {
-            match replace(mut entry.seed, None) {
-                Some(take s) => Some(take s),
-                None => Some(arc.new(OwnerNumber(number: 0u64))),
+    if let Some(
+        take lease,
+    ) = map.update(
+        mut rows,
+        row_id,
+        scoped fn(
+            mut entry: RootRowLease,
+        ) -> (Latest[HeadLife], Latest[OwnerNumber], Option[Arc[OwnerNumber]]) {
+            let seed = if latest.read(entry.identity).number == 0u64 {
+                match replace(mut entry.seed, None) {
+                    Some(take s) => Some(take s),
+                    None => Some(arc.new(OwnerNumber(number: 0u64))),
+                }
+            } else {
+                None
             }
-        } else {
-            None
-        }
-        map.insert(mut rows, row_id, take entry)
-        return (take live, take identity, take seed)
+            (latest.handle(entry.live), latest.handle(entry.identity), take seed)
+        },
+    ) {
+        return take lease
     }
     let live = latest.new(arc.new(HeadLife(active: true)))
     let identity = latest.new(arc.new(OwnerNumber(number: 0u64)))
@@ -84,47 +85,22 @@ fn root_row_session_work(
     row_id: u64,
     session_id: SessionId,
 ) -> SessionWork {
-    let Some(take found) = map.remove(mut rows, row_id) else {
-        let (active, _work): (Sender[()], Receiver[()]) = channel.new(1u64)
-        return SessionWork(id: session_id, active: take active)
-    }
-    let RootRowLease(
-        row_id: id,
-        live: take live,
-        identity: take identity,
-        seed: take seed,
-        session_work: take existing,
-    ) = take found
-    let (
-        take next_slot,
-        take tx,
-    ): (Option[(Option[Sender[()]], Receiver[()])], Sender[()]) = match take existing {
-        Some((Some(take active), take work)) => {
-            let shared = channel.sender(active)
-            (Some((Some(take active), take work)), take shared)
-        },
-        Some((None, take work)) => {
-            let (active, _extra): (Sender[()], Receiver[()]) = channel.new(1u64)
-            (Some((None, take work)), take active)
-        },
-        None => {
-            let (active, work): (Sender[()], Receiver[()]) = channel.new(1u64)
-            let shared = channel.sender(active)
-            (Some((Some(take active), take work)), take shared)
-        },
-    }
-    map.insert(
+    let active = option
+        .unwrap(map.update(
         mut rows,
         row_id,
-        RootRowLease(
-            row_id: id,
-            live: take live,
-            identity: take identity,
-            seed: take seed,
-            session_work: take next_slot,
-        ),
-    )
-    SessionWork(id: session_id, active: take tx)
+        scoped fn(mut entry: RootRowLease) -> Sender[()] {
+            if let Some((Some(sender), _)) = view entry.session_work {
+                return channel.sender(sender)
+            }
+            let (sender, receiver): (Sender[()], Receiver[()]) = channel.new(1u64)
+            if option.is_none(entry.session_work) {
+                entry.session_work = Some((Some(channel.sender(sender)), take receiver))
+            }
+            take sender
+        },
+    ))
+    SessionWork(id: session_id, active: take active)
 }
 
 type RootHelpers {
@@ -240,6 +216,155 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
     }
 }
 
+fn valid_cross_turn(payload: CrossTurn) -> bool noalloc {
+    let mut first = 0u64
+    let mut offset = 0u64
+    for run in payload.runs {
+        if run.end < first || run.end > list.len(payload.calls) {
+            return false
+        }
+        for i in first .. run.end {
+            let item = view payload.calls[i]
+            match item.binding {
+                NewBinding(_, subject_end, key_end) => {
+                    if subject_end < offset
+                        || subject_end - offset > store.SUBJECT_MAX
+                        || key_end < subject_end {
+                        return false
+                    }
+                    offset = key_end
+                },
+                RepeatBinding => if i == first {
+                    return false
+                },
+            }
+            if item.arg_end < offset || item.arg_end > list.len(payload.data) {
+                return false
+            }
+            offset = item.arg_end
+        }
+        first = run.end
+    }
+    first == list.len(payload.calls) && offset == list.len(payload.data)
+}
+
+fn push_cross_request(
+    mut items: List[HeadIn],
+    row_id: u64,
+    batch_work: Option[SessionWork],
+    call: CrossCall,
+    take caller: Caller,
+    take key: Bytes,
+    take arg: Bytes,
+    take live: Latest[HeadLife],
+    take identity: Latest[OwnerNumber],
+    take seed: Option[Arc[OwnerNumber]],
+    clock: Clock,
+) {
+    let CrossCall(
+        dispatch_ns,
+        position,
+        recovered,
+        deadline,
+        ordinal,
+        ordered,
+        activation,
+        ..,
+    ) = call
+    let origin: Origin = match ordered {
+        Some(
+            CrossOrderedMeta(queue_id, send_id, reply_max, refusal),
+        ) => Ordered(QueueRecipient(
+            request: prof.word(NO_REQUEST),
+            wake: None,
+            waker: NO_WAKER,
+            refusal,
+            owner: store.queue_owner_placeholder(),
+            local: option.is_none(recovered),
+            decision: AwaitQueueDecision,
+            session: match view batch_work {
+                Some(work) => Some(copy_session_work(work)),
+                None => None,
+            },
+            digest: match recovered {
+                Some((_, digest)) => Some(digest),
+                None => None,
+            },
+            position,
+            reply_max,
+            head: None,
+            writer: None,
+            to: None,
+            cross: Some(CrossQueueDeliveryMeta(
+                row_id,
+                send_id,
+                queue_id,
+                position,
+                pre_status: None,
+                pre_fence_epoch: 0u64,
+            )),
+            watch: None,
+        )),
+        None => match view batch_work {
+            Some(work) => Hooked(box.new((None, copy_session_work(work)))),
+            None => Wire(None),
+        },
+    }
+    let mut arrival = prof.word(NO_REQUEST)
+    if prof.enabled() {
+        if call.send_id >= 0xC000000000000000u64 {
+            arrival = prof.word(call.send_id)
+        }
+    }
+    match recovered {
+        Some((stream_id, digest)) => {
+            let stream = store.StreamKey(caller: take caller, id: stream_id)
+            let raw = result.unwrap(store.stream_key_bytes(stream))
+            let store.StreamKey(caller: take named, ..) = take stream
+            list.push(
+                mut items,
+                Requested(Request(
+                    flight: flight_dispatched(Some(dispatch_ns)),
+                    caller: take named,
+                    stream: take raw,
+                    stream_id,
+                    p: position,
+                    key: take key,
+                    ordinal,
+                    arg: take arg,
+                    digest,
+                    deadline,
+                    live: take live,
+                    identity: take identity,
+                    seed: take seed,
+                    origin: take origin,
+                    claim: None,
+                    activation,
+                )),
+            )
+        },
+        None => list.push(
+            mut items,
+            LocalRequested(LocalRequest(
+                dispatch_ns,
+                id: position,
+                request: arrival,
+                clock,
+                deadline,
+                origin: take origin,
+                caller: take caller,
+                key: take key,
+                ordinal,
+                arg: take arg,
+                lease: take live,
+                identity: take identity,
+                seed: take seed,
+                activation,
+            )),
+        ),
+    }
+}
+
 fn build_cross_run_requests(
     mut rows: Map[u64, RootRowLease],
     row_id: u64,
@@ -258,6 +383,11 @@ fn build_cross_run_requests(
         Some(session_id) => Some(root_row_session_work(mut rows, row_id, session_id)),
         None => None,
     }
+    let unassigned = option.is_some(first_seed)
+    let mut issuer = 0u8
+    let mut start = 0u64
+    let mut split = 0u64
+    let mut end = 0u64
     let mut pending_seed = take first_seed
     let mut items: List[HeadIn] = list.with_capacity(list.len(calls))
     for item in calls {
@@ -265,116 +395,33 @@ fn build_cross_run_requests(
         let identity = latest.handle(base_identity)
         let seed = match replace(mut pending_seed, None) {
             Some(take s) => Some(take s),
-            None => if latest.read(base_identity).number == 0u64 {
+            None => if unassigned {
                 Some(arc.new(OwnerNumber(number: 0u64)))
             } else {
                 None
             },
         }
-        let CrossCall(
-            dispatch_ns,
-            position,
-            recovered,
-            deadline,
-            ordinal,
-            ordered,
-            activation,
-            ..,
-        ) = item.call
-        let caller = store.Caller(
-            issuer: issuer_kind_to_u8(item.issuer),
-            subject: clone(list.slice(data, offset, item.subject_end)),
+        if let NewBinding(kind, subject_end, key_end) = item.binding {
+            issuer = kind
+            start = offset
+            split = subject_end
+            end = key_end
+            offset = end
+        }
+        push_cross_request(
+            mut items,
+            row_id,
+            batch_work,
+            item.call,
+            store.Caller(issuer, subject: clone(list.slice(data, start, split))),
+            clone(list.slice(data, split, end)),
+            clone(list.slice(data, offset, item.arg_end)),
+            take live,
+            take identity,
+            take seed,
+            clock,
         )
-        let key: Bytes = clone(list.slice(data, item.subject_end, item.key_end))
-        let arg: Bytes = clone(list.slice(data, item.key_end, item.arg_end))
         offset = item.arg_end
-        let origin: Origin = match ordered {
-            Some(
-                CrossOrderedMeta(queue_id, send_id, reply_max, refusal),
-            ) => Ordered(QueueRecipient(
-                request: prof.word(NO_REQUEST),
-                wake: None,
-                waker: NO_WAKER,
-                refusal,
-                owner: store.queue_owner_placeholder(),
-                local: option.is_none(recovered),
-                decision: AwaitQueueDecision,
-                session: match view batch_work {
-                    Some(work) => Some(copy_session_work(work)),
-                    None => None,
-                },
-                digest: match recovered {
-                    Some((_, digest)) => Some(digest),
-                    None => None,
-                },
-                position,
-                reply_max,
-                head: None,
-                writer: None,
-                to: None,
-                cross: Some(CrossQueueDeliveryMeta(
-                    row_id,
-                    send_id,
-                    queue_id,
-                    position,
-                    pre_status: None,
-                    pre_fence_epoch: 0u64,
-                )),
-                watch: None,
-            )),
-            None => match view batch_work {
-                Some(work) => Hooked(box.new((None, copy_session_work(work)))),
-                None => Wire(None),
-            },
-        }
-        let mut arrival = prof.word(NO_REQUEST)
-        if prof.enabled() {
-            if item.call.send_id >= 0xC000000000000000u64 {
-                arrival = prof.word(item.call.send_id)
-            }
-        }
-        let request = match recovered {
-            Some((stream_id, digest)) => {
-                let stream = store.StreamKey(caller: take caller, id: stream_id)
-                let raw = result.unwrap(store.stream_key_bytes(stream))
-                let store.StreamKey(caller: take named, ..) = take stream
-                Requested(Request(
-                    flight: flight_dispatched(Some(dispatch_ns)),
-                    caller: take named,
-                    stream: take raw,
-                    stream_id,
-                    p: position,
-                    key: take key,
-                    ordinal,
-                    arg: take arg,
-                    digest,
-                    deadline,
-                    live: take live,
-                    identity: take identity,
-                    seed: take seed,
-                    origin: take origin,
-                    claim: None,
-                    activation,
-                ))
-            },
-            None => LocalRequested(LocalRequest(
-                dispatch_ns,
-                id: position,
-                request: arrival,
-                clock,
-                deadline,
-                origin: take origin,
-                caller: take caller,
-                key: take key,
-                ordinal,
-                arg: take arg,
-                lease: take live,
-                identity: take identity,
-                seed: take seed,
-                activation,
-            )),
-        }
-        list.push(mut items, take request)
     }
     Some(Requests(to: Some(CrossPort(row_id, conn.client(to_serve))), items: take items))
 }
@@ -450,6 +497,39 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
         helpers.active -= 1
     }
     match take msg {
+        CrossSingle(row_id, session, take item) => {
+            if list.len(item.caller.subject) > store.SUBJECT_MAX {
+                return false
+            }
+            let (take live, take identity, take seed) = root_row_lease(mut rows, row_id)
+            let work = match session {
+                Some(id) => Some(root_row_session_work(mut rows, row_id, id)),
+                None => None,
+            }
+            let CrossHeadItem(call, caller: take caller, key: take key, arg: take arg) = take item
+            let mut items: List[HeadIn] = list.with_capacity(1u64)
+            push_cross_request(
+                mut items,
+                row_id,
+                work,
+                call,
+                take caller,
+                take key,
+                take arg,
+                take live,
+                take identity,
+                take seed,
+                clock,
+            )
+            return result
+                .is_ok(channel.send(
+                head_to,
+                RunRequests(Requests(
+                    to: Some(CrossPort(row_id, conn.client(to_serve))),
+                    items: take items,
+                )),
+            ))
+        },
         CrossTurnBatch(
             take payload,
         ) => return cross_turn_ingress((), 0, take payload, mut rows, head_to, to_serve, clock),
@@ -1195,6 +1275,9 @@ fn cross_turn_ingress[M](
     to_serve: core.Client[HeadToServe],
     clock: Clock,
 ) -> bool waits {
+    if !valid_cross_turn(payload) {
+        return false
+    }
     let CrossTurnControl(
         cursors: take cursor_rows,
         checks: take check_rows,

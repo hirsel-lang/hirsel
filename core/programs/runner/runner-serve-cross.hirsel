@@ -27,6 +27,7 @@ type ServeCrossOutbox {
     staged_checks: List[CrossRowCheck],
     staged_items: u64,
     staged_bytes: u64,
+    staged_data: u64,
     staged_limit: u64,
     pending_departures: Deque[CrossDeparture],
     pending_pub_cleanup: Deque[CrossPubIn],
@@ -52,13 +53,14 @@ fn new_serve_cross_outbox(
         staged_checks: list.new(),
         staged_items: 0u64,
         staged_bytes: 0u64,
+        staged_data: 0u64,
         staged_limit,
         pending_departures: deque.new(),
         pending_pub_cleanup: deque.new(),
     )
 }
 
-fn cross_head_item_est_bytes(item: CrossHeadItem) -> u64 noalloc {
+fn cross_head_item_overhead(item: CrossHeadItem) -> u64 noalloc {
     // Keep the staging allowances, including the recovered stream prefix,
     // and cover a whole run even if this call is its only member.
     let fixed = if option.is_some(item.call.recovered) {
@@ -67,15 +69,11 @@ fn cross_head_item_est_bytes(item: CrossHeadItem) -> u64 noalloc {
         192u64
     }
     order.max(fixed, bytes[CrossCallSpan] + bytes[CrossRun])
-        + list.len(item.caller.subject)
-        + list.len(item.key)
-        + list.len(item.arg)
 }
 
-// Each run names one contiguous range of calls. Each call ends exactly
-// where the next subject starts, even for empty keys or arguments.
 fn cross_turn(
-    take batches: List[CrossRowPosts],
+    batches: List[CrossRowPosts],
+    capacity: u64,
     take cursors: List[CrossRowCursors],
     take checks: List[CrossRowCheck],
 ) -> CrossTurn {
@@ -90,33 +88,27 @@ fn cross_turn(
         ))
     }
     let mut count = 0u64
-    let mut size = 0u64
     for batch in batches {
         count += list.len(batch.items)
-        for item in batch.items {
-            size += list.len(item.caller.subject) + list.len(item.key) + list.len(item.arg)
-        }
     }
     let mut runs: List[CrossRun] = list.with_capacity(list.len(batches))
     let mut calls: List[CrossCallSpan] = list.with_capacity(count)
-    let mut data: Bytes = list.with_capacity(size)
+    let mut data: Bytes = list.with_capacity(capacity)
     for batch in batches {
-        for item in batch.items {
-            list.append(mut data, item.caller.subject)
-            let subject_end = list.len(data)
-            list.append(mut data, item.key)
-            let key_end = list.len(data)
+        for i in 0 .. list.len(batch.items) {
+            let item = view batch.items[i]
+            let binding = if i != 0u64
+                && item.caller == batch.items[i - 1u64].caller
+                && item.key == batch.items[i - 1u64].key {
+                RepeatBinding
+            } else {
+                list.append(mut data, item.caller.subject)
+                let subject_end = list.len(data)
+                list.append(mut data, item.key)
+                NewBinding(item.caller.issuer, subject_end, list.len(data))
+            }
             list.append(mut data, item.arg)
-            list.push(
-                mut calls,
-                CrossCallSpan(
-                    call: item.call,
-                    issuer: issuer_kind_from_u8(item.caller.issuer),
-                    subject_end,
-                    key_end,
-                    arg_end: list.len(data),
-                ),
-            )
+            list.push(mut calls, CrossCallSpan(call: item.call, binding, arg_end: list.len(data)))
         }
         list.push(
             mut runs,
@@ -183,16 +175,32 @@ fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox, now: u64) -
             history_number_posts(front, mut outbox.staged_batches)
         }
     }
-    let turn = cross_turn(
-        replace(mut outbox.staged_batches, list.new()),
-        replace(mut outbox.staged_cursors, list.new()),
-        replace(mut outbox.staged_checks, list.new()),
-    )
-    let msg = if bytes[M] == bytes[()] {
-        CrossTurnBatch(take turn)
+    let capacity = replace(mut outbox.staged_data, 0u64)
+    let msg = if bytes[M] == bytes[()]
+        && list.len(outbox.staged_batches) == 1u64
+        && list.len(outbox.staged_batches[0u64].items) == 1u64
+        && list.len(outbox.staged_cursors) == 0u64
+        && list.len(outbox.staged_checks) == 0u64 {
+        let item = option.unwrap(list.pop(mut outbox.staged_batches[0u64].items))
+        CrossSingle(
+            outbox.staged_batches[0u64].row_id,
+            outbox.staged_batches[0u64].session,
+            take item,
+        )
     } else {
-        CrossHistoryTurn(open, take turn)
+        let turn = cross_turn(
+            outbox.staged_batches,
+            capacity,
+            replace(mut outbox.staged_cursors, list.new()),
+            replace(mut outbox.staged_checks, list.new()),
+        )
+        if bytes[M] == bytes[()] {
+            CrossTurnBatch(take turn)
+        } else {
+            CrossHistoryTurn(open, take turn)
+        }
     }
+    list.clear(mut outbox.staged_batches)
     if !try_send_to_head(mut outbox, take msg, now) {
         return false
     }
@@ -315,9 +323,12 @@ fn collect_row_cross_outbox[C: send, M](
                 0u64
             }
         )
+    let mut data = 0u64
     for item in row.work.state.requests.cross_posts {
-        add_bytes += cross_head_item_est_bytes(item)
+        data += list.len(item.caller.subject) + list.len(item.key) + list.len(item.arg)
+        add_bytes += cross_head_item_overhead(item)
     }
+    add_bytes += data
     let add_items = cursor_count + post_count + check_count
     if outbox.staged_items != 0u64
         && (
@@ -362,6 +373,7 @@ fn collect_row_cross_outbox[C: send, M](
             if option.is_none(outbox.staged_batches[idx].session) {
                 outbox.staged_batches[idx].session = session
             }
+            list.reserve(mut outbox.staged_batches[idx].items, post_count)
             for take item in posts {
                 list.push(mut outbox.staged_batches[idx].items, take item)
             }
@@ -384,6 +396,7 @@ fn collect_row_cross_outbox[C: send, M](
     }
     outbox.staged_items += add_items
     outbox.staged_bytes += add_bytes
+    outbox.staged_data += data
     row.turn.due.post_retry = None
     cleared_gate
         && row.transport.write == WriteOpen
@@ -414,6 +427,7 @@ fn push_cross_replies_to_mail(
     if tail_is_replies {
         if let Some(WireEvent(e: CrossQueueRepliesEv(take existing0))) = deque.pop_back(mut mail) {
             let mut existing = take existing0
+            list.reserve(mut existing, list.len(replies))
             for take r in replies {
                 list.push(mut existing, take r)
             }
@@ -476,39 +490,25 @@ fn deliver_cross_batch[C: send, S: send](
         )
     }
     let n = list.len(ordered)
-    if n == 1u64 {
-        let rid = ordered[0u64].row_id
-        deliver_cross_queue_replies(mut owners, mut ready, rid, take ordered)
-    } else if n > 1u64 {
-        let first_rid = ordered[0u64].row_id
-        let mut same_row = true
-        for i in 1u64 .. n {
-            if ordered[i].row_id != first_rid {
-                same_row = false
-                break
-            }
-        }
-        if same_row {
-            deliver_cross_queue_replies(mut owners, mut ready, first_rid, take ordered)
-        } else {
-            let mut groups: List[(u64, List[CrossQueueReplyPayload])] = list.new()
-            let mut idx_map: Map[u64, u64] = map.new()
-            for take q in ordered {
-                let rid = q.row_id
-                if let Some(idx) = option.copied(map.get(idx_map, rid)) {
-                    list.push(mut groups[idx].1, take q)
-                } else {
-                    let idx = list.len(groups)
-                    map.insert(mut idx_map, rid, idx)
-                    let mut one: List[CrossQueueReplyPayload] = list.with_capacity(2u64)
-                    list.push(mut one, take q)
-                    list.push(mut groups, (rid, take one))
-                }
-            }
-            for take entry in groups {
-                let (rid, take replies) = take entry
-                deliver_cross_queue_replies(mut owners, mut ready, rid, take replies)
-            }
-        }
+    if n == 0u64 {
+        return
     }
+    let mut row = ordered[0u64].row_id
+    let mut first_run = 1u64
+    while first_run < n && ordered[first_run].row_id == row {
+        first_run += 1u64
+    }
+    if first_run == n {
+        deliver_cross_queue_replies(mut owners, mut ready, row, take ordered)
+        return
+    }
+    let mut run: List[CrossQueueReplyPayload] = list.with_capacity(first_run)
+    for take reply in ordered {
+        if reply.row_id != row {
+            deliver_cross_queue_replies(mut owners, mut ready, row, replace(mut run, list.new()))
+            row = reply.row_id
+        }
+        list.push(mut run, take reply)
+    }
+    deliver_cross_queue_replies(mut owners, mut ready, row, take run)
 }
