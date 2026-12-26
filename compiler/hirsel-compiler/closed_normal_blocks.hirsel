@@ -127,12 +127,12 @@ type CoreBlock {
     problem: Option[String],
 }
 
-fn empty_core_block() -> CoreBlock {
+fn empty_core_block(instructions: u64) -> CoreBlock {
     CoreBlock(
-        fields: ir.empty_list(),
+        fields: list.with_capacity(instructions * 4 + 4),
         calls: ir.empty_list(),
         edges: ir.empty_list(),
-        definitions: ir.empty_list(),
+        definitions: list.with_capacity(instructions),
         successors: ir.empty_list(),
         instructions: 0,
         head: 0,
@@ -997,6 +997,26 @@ type Numbering {
     ids: Map[u32, u32],
 }
 
+type LocalNumbers {
+    order: List[u32],
+    ids: List[u32],
+}
+
+fn local_numbers() -> LocalNumbers {
+    LocalNumbers(order: [], ids: [])
+}
+
+fn number_local(mut n: LocalNumbers, row: u32) -> u32 {
+    let i: u64 = int.widen(row)
+    if n.ids[i] != check.NONE {
+        return n.ids[i]
+    }
+    let id: u32 = ir.narrow(list.len(n.order))
+    n.ids[i] = id
+    ir.push(mut n.order, row)
+    id
+}
+
 fn numbering() -> Numbering {
     Numbering(order: ir.empty_list(), ids: map.new())
 }
@@ -1014,27 +1034,47 @@ fn number_row(mut n: Numbering, row: u32) -> u32 {
 type RowNumbering {
     order: List[RowRef],
     ids: Map[RowRef, u32],
+    layouts: List[u32],
 }
 
 fn row_numbering() -> RowNumbering {
-    RowNumbering(order: ir.empty_list(), ids: map.new())
+    RowNumbering(order: ir.empty_list(), ids: map.new(), layouts: [])
+}
+
+fn row_index(n: RowNumbering, row: RowRef) -> Option[u32] {
+    if let LayoutRow(raw) = row && int.widen(raw) < list.len(n.layouts) {
+        let id = n.layouts[int.widen(raw)]
+        if int.widen(id) < list.len(n.order) && n.order[int.widen(id)] == row {
+            return Some(id)
+        }
+        return None
+    }
+    ir.map_get(n.ids, row)
+}
+
+fn add_row_ref(mut n: RowNumbering, row: RowRef) -> u32 {
+    let id: u32 = ir.narrow(list.len(n.order))
+    if let LayoutRow(raw) = row && int.widen(raw) < list.len(n.layouts) {
+        n.layouts[int.widen(raw)] = id
+    } else {
+        ir.map_insert(mut n.ids, row, id)
+    }
+    ir.push(mut n.order, row)
+    id
 }
 
 fn number_row_ref(mut n: RowNumbering, row: RowRef) -> u32 {
-    if let Some(id) = map.get(n.ids, row) {
-        return ir.dup(id)
+    if let Some(id) = row_index(n, row) {
+        return id
     }
-    let id: u32 = ir.narrow(list.len(n.order))
-    ir.map_insert(mut n.ids, row, id)
-    ir.push(mut n.order, row)
-    return id
+    add_row_ref(mut n, row)
 }
 
 type Plan {
-    blocks: Numbering,
-    values: Numbering,
-    slots: Numbering,
-    addresses: Numbering,
+    blocks: LocalNumbers,
+    values: LocalNumbers,
+    slots: LocalNumbers,
+    addresses: LocalNumbers,
     functions: Numbering,
     instances: Numbering,
     pointees: RowNumbering,
@@ -1055,6 +1095,7 @@ type Plan {
     storage_wires: Map[u32, Bytes],
     // The digest of each type a signature spells out. It depends only on the program.
     digests: Map[RowRef, Inline[u8, 32]],
+    expanded: Map[u32, Bytes],
     calls: u32,
     edges: u32,
     insts: u64,
@@ -1062,16 +1103,20 @@ type Plan {
 
 // Give the blocks that an edge reaches from the entry, in depth-first order.
 fn plan_blocks(body: RecipeBody, mut p: Plan) -> Result[List[CoreBlock], String] {
+    ir.fill(mut p.blocks.ids, list.len(body.typed.blocks), check.NONE)
+    ir.fill(mut p.values.ids, list.len(body.typed.values), check.NONE)
+    ir.fill(mut p.slots.ids, list.len(body.typed.slots), check.NONE)
+    ir.fill(mut p.addresses.ids, list.len(body.typed.addresses), check.NONE)
     let mut queue: List[u32] = [0u32]
-    let mut blocks: List[CoreBlock] = ir.empty_list()
+    let mut blocks: List[CoreBlock] = list.with_capacity(list.len(body.typed.blocks))
     while let Some(id) = ir.pop(mut queue) {
-        if option.is_some(ir.map_get(p.blocks.ids, id)) {
+        let at: u64 = int.widen(id)
+        if p.blocks.ids[at] != check.NONE {
             continue
         }
-        let _ = number_row(mut p.blocks, id)
-        let at: u64 = int.widen(id)
+        let _ = number_local(mut p.blocks, id)
         let block = view body.typed.blocks[at]
-        let mut b = empty_core_block()
+        let mut b = empty_core_block(list.len(block.insts))
         core_params_form(mut b, block.params)
         for inst in block.insts {
             form_inst(body, body.sites[at], mut b, inst)
@@ -1083,7 +1128,7 @@ fn plan_blocks(body: RecipeBody, mut p: Plan) -> Result[List[CoreBlock], String]
         }
         b.fields[b.head] = Count(b.instructions)
         for v in b.definitions {
-            let _ = number_row(mut p.values, v)
+            let _ = number_local(mut p.values, v)
         }
         let mut i = list.len(b.successors)
         while i > 0 {
@@ -1139,6 +1184,9 @@ fn core_numbers(names: List[String]) -> List[u32] {
 
 // A use row has no operands and does nothing, so the entry block names each function once.
 fn declare_core(mut entry: CoreBlock, names: List[String], mut p: Plan) {
+    if list.is_empty(names) {
+        return
+    }
     let count: u32 = ir.narrow(list.len(names))
     let mut at = 0u64
     let mut fields: List[Atom] = ir.empty_list()
@@ -1169,19 +1217,21 @@ fn emit_fields(mut out: Bytes, fields: List[Atom], mut p: Plan) -> Result[(), St
             Bits(n) => ir.put_word_le(mut out, n),
             Count(n) => index_v14(mut out, n),
             Value(id) => {
-                let Some(v) = ir.map_get(p.values.ids, id) else {
+                if int.widen(id) >= list.len(p.values.ids)
+                    || p.values.ids[int.widen(id)] == check.NONE {
                     return Error("undefined CoreIR value")
                 }
-                index_v14(mut out, v)
+                index_v14(mut out, p.values.ids[int.widen(id)])
             },
             Block(id) => {
-                let Some(b) = ir.map_get(p.blocks.ids, id) else {
+                if int.widen(id) >= list.len(p.blocks.ids)
+                    || p.blocks.ids[int.widen(id)] == check.NONE {
                     return Error("missing CoreIR successor")
                 }
-                index_v14(mut out, b)
+                index_v14(mut out, p.blocks.ids[int.widen(id)])
             },
-            Slot(id) => index_v14(mut out, number_row(mut p.slots, id)),
-            Address(id) => index_v14(mut out, number_row(mut p.addresses, id)),
+            Slot(id) => index_v14(mut out, number_local(mut p.slots, id)),
+            Address(id) => index_v14(mut out, number_local(mut p.addresses, id)),
             Callee(id) => index_v14(mut out, number_row(mut p.functions, id)),
             StaticRef(id) => index_v14(mut out, number_row(mut p.statics, id)),
             Pointee(id) => index_v14(mut out, number_row_ref(mut p.pointees, id)),
@@ -1198,7 +1248,7 @@ fn emit_fields(mut out: Bytes, fields: List[Atom], mut p: Plan) -> Result[(), St
                 index_v14(mut out, k)
             },
             Shape(id) => {
-                let Some(number) = map.get(p.shapes.ids, id) else {
+                let Some(number) = row_index(p.shapes, id) else {
                     return Error(normal_row_problem("emit_fields.shape", id))
                 }
                 index_v14(mut out, number)
