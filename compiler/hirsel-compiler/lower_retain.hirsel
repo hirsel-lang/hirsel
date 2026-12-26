@@ -8,6 +8,14 @@ const MAX_PROMOTED_TOTAL: u64 = 8
 
 const MAX_LOOP_PARAMS: u64 = 12
 
+const RETAIN_INDEX_MIN: u64 = 64
+
+const RETAIN_INDEX_REM: u64 = 48
+
+const RETAIN_INDEX_HIGH_MIN: u64 = 32
+
+const RETAIN_INDEX_HIGH_REM: u64 = 256
+
 const MAX_SAFE_INDEX: u64 = 1099511627776
 
 type RetainRound = NoRetention | KeptLists(ir.Body) | KeptFields(ir.Body) | ClosedGuards(ir.Body)
@@ -1900,11 +1908,17 @@ fn uncond_accessed_words(b: ir.Body, s: Sums, q: Turning, start_blk: u64) -> Lis
     out
 }
 
+const FIELD_KNOWN: u8 = 1
+
+const FIELD_RESERVED: u8 = 2
+
+const FIELD_PACKED_ARG: u8 = 4
+
 fn is_field_preload_safe(
     b: ir.Body,
     s: Sums,
     def: List[u64],
-    known_roots: List[u64],
+    flags: List[u8],
     held: List[HeldWord],
     uncond: List[HeldWord],
     cand: HeldWord,
@@ -1919,7 +1933,7 @@ fn is_field_preload_safe(
             }
         }
     }
-    if listed_in(known_roots, cand.root) {
+    if flags[cand.root] & FIELD_KNOWN != 0 {
         return true
     }
     for x in uncond {
@@ -2013,11 +2027,46 @@ fn call_flushes_field(b: ir.Body, s: Sums, c_id: u64, has_fail: bool, word: Held
 }
 
 fn find_field_idx(xs: List[RetainField], at: HeldWord) -> u64 {
+    if at.index != PR_NONE {
+        return PR_NONE
+    }
     for i in 0u64 .. list.len(xs) {
-        if same_word(field_as_word(xs[i]), at) {
+        if xs[i].root == at.root
+            && xs[i].offset == at.offset
+            && xs[i].width == at.width
+            && xs[i].signed == at.signed {
             return i
         }
     }
+    PR_NONE
+}
+
+fn field_key(root: u64, offset: u64, width: u64, signed: bool) -> u64 {
+    let tag = (offset << 4)
+        | ((width - 1) << 1)
+        | if signed {
+            1u64
+        } else {
+            0u64
+        }
+    (root << 21) | tag
+}
+
+fn build_field_index(xs: List[RetainField], mut index: Map[u64, u64]) {
+    let n = list.len(xs)
+    map.reserve(mut index, n * 2)
+    for k in 0u64 .. n {
+        let x = xs[k]
+        ir.map_insert(mut index, field_key(x.root, x.offset, x.width, x.signed), k)
+    }
+}
+
+fn lookup_field_index(mut index: Map[u64, u64], next_idx: u64, at: HeldWord) -> u64 {
+    let key = field_key(at.root, at.offset, at.width, at.signed)
+    if let Some(i) = ir.map_get(index, key) {
+        return i
+    }
+    ir.map_insert(mut index, key, next_idx)
     PR_NONE
 }
 
@@ -2045,8 +2094,11 @@ fn collect_retain_fields(
 ) -> Option[List[RetainField]] {
     let mut seen_order: List[bool] = ir.empty_list()
     ir.fill(mut seen_order, list.len(b.blocks), false)
+    let mut has_read = false
+    let mut rem_ops = 0u64
     let mut has_untracked_store = false
-    let mut reserve_lists: List[u64] = ir.empty_list()
+    let mut flags: List[u8] = ir.empty_list()
+    ir.fill(mut flags, int.widen(b.values), 0)
     for t in q.blocks {
         if t != q.head && list.len(f.preds[t]) == 1 && !seen_order[f.preds[t][0]] {
             return None
@@ -2062,19 +2114,32 @@ fn collect_retain_fields(
             }
             match inst {
                 ir.Drop(..) => return None,
+                ir.Read(..) => {
+                    has_read = true
+                    rem_ops = int.wrapping_add(rem_ops, 1)
+                }
                 ir.Store(address: a, value: v) => {
+                    rem_ops = int.wrapping_add(rem_ops, 1)
                     if option.is_none(touched(b, s, a, v)) {
                         has_untracked_store = true
                     }
                 }
                 ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
                     let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
-                    if target != PR_NONE && !listed_in(reserve_lists, target) {
-                        ir.push(mut reserve_lists, target)
+                    if target < list.len(flags) {
+                        flags[target] = FIELD_RESERVED
                     }
                 }
                 _ => {}
             }
+        }
+    }
+    if !has_read {
+        return None
+    }
+    for root in known_roots {
+        if root < list.len(flags) {
+            flags[root] = flags[root] | FIELD_KNOWN
         }
     }
     let start_blk = if guard.can_guard {
@@ -2083,18 +2148,19 @@ fn collect_retain_fields(
         q.head
     }
     let uncond = uncond_accessed_words(b, s, q, start_blk)
-    let mut pack_val: List[bool] = ir.empty_list()
-    ir.fill(mut pack_val, int.widen(b.values), false)
     for row in b.calls {
         if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
             for k in int.widen(row.args.start) .. ir.end(row.args) {
                 if let ir.ByValue(v) = b.args[k] {
-                    pack_val[ir.value_name(v)] = true
+                    let id = ir.value_name(v)
+                    flags[id] = flags[id] | FIELD_PACKED_ARG
                 }
             }
         }
     }
     let mut cands: List[RetainField] = ir.empty_list()
+    let mut index: Map[u64, u64] = map.new()
+    let mut indexed = false
     for t in q.blocks {
         let mut blk_has_call = false
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
@@ -2102,16 +2168,23 @@ fn collect_retain_fields(
                 call: c,
             ) = b.insts[i] && !s.quiet[int.widen(c.id)] && !s.readonly[int.widen(c.id)] {
                 blk_has_call = true
+                break
             }
         }
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Read(result: r, ..) = b.insts[i] && pack_val[ir.value_name(r)] {
-                continue
-            }
             let (is_store, opt_at) = match b.insts[i] {
-                ir.Read(result: r, address: a) => (false, touched(b, s, a, r)),
-                ir.Store(address: a, value: v) => (true, touched(b, s, a, v)),
-                _ => (false, None),
+                ir.Read(result: r, address: a) => {
+                    rem_ops = int.wrapping_sub(rem_ops, 1)
+                    if flags[ir.value_name(r)] & FIELD_PACKED_ARG != 0 {
+                        continue
+                    }
+                    (false, touched(b, s, a, r))
+                }
+                ir.Store(address: a, value: v) => {
+                    rem_ops = int.wrapping_sub(rem_ops, 1)
+                    (true, touched(b, s, a, v))
+                }
+                _ => continue,
             }
             let Some(at) = opt_at else {
                 continue
@@ -2133,13 +2206,17 @@ fn collect_retain_fields(
                     continue
                 }
             }
-            if own_word(s, at) && listed_in(reserve_lists, at.root) {
+            if own_word(s, at) && flags[at.root] & FIELD_RESERVED != 0 {
                 continue
             }
-            if !is_field_preload_safe(b, s, def, known_roots, held, uncond, at) {
+            if !is_field_preload_safe(b, s, def, flags, held, uncond, at) {
                 continue
             }
-            let idx = find_field_idx(cands, at)
+            let idx = if indexed {
+                lookup_field_index(mut index, list.len(cands), at)
+            } else {
+                find_field_idx(cands, at)
+            }
             if idx == PR_NONE {
                 let mut f_new = RetainField(
                     root: at.root,
@@ -2166,13 +2243,22 @@ fn collect_retain_fields(
                 let barrier_op = if is_store {
                     is_barrier_store_at(b, s, t, i)
                 } else {
-                    is_barrier_read_at(b, s, t, i)
+                    blk_has_call && is_barrier_read_at(b, s, t, i)
                 }
                 if !barrier_op {
                     f_new.non_barrier_ops = 1
                     f_new.has_call_free_op = !blk_has_call
                 }
                 ir.push(mut cands, f_new)
+                let n = list.len(cands)
+                if !indexed
+                    && (
+                        n >= RETAIN_INDEX_MIN && rem_ops >= RETAIN_INDEX_REM
+                            || n >= RETAIN_INDEX_HIGH_MIN && rem_ops >= RETAIN_INDEX_HIGH_REM
+                    ) {
+                    build_field_index(cands, mut index)
+                    indexed = true
+                }
             } else {
                 let mut cur = cands[idx]
                 if is_store {
@@ -2186,7 +2272,7 @@ fn collect_retain_fields(
                     }
                 } else {
                     cur.reads += 1
-                    if !is_barrier_read_at(b, s, t, i) {
+                    if !blk_has_call || !is_barrier_read_at(b, s, t, i) {
                         cur.non_barrier_ops += 1
                         if !blk_has_call {
                             cur.has_call_free_op = true
