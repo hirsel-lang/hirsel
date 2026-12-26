@@ -592,6 +592,61 @@ static void joins(void) {
     puts("TCP halves rejoined, and a Unix stream's halves stayed apart and still carried bytes both ways");
 }
 
+// A provider ends with the limit that paid for it while one client's call is held
+// and another's is pending. Neither client may touch the cell's memory again.
+static uint64_t ended_port;
+
+static uint8_t nothing(HirselCoreContext *ctx, void *result, void *input) {
+    (void)ctx, (void)result, (void)input;
+    return 0;
+}
+
+static uint8_t client(HirselCoreContext *ctx, void *result, void *input) {
+    (void)input;
+    HirselCoreBuffer path = {(uint8_t *)"a", 1, 0};
+    HirselCoreHostOutcome got = hirsel_core_host_op(ctx, 8, ended_port, &path, 0, 0);
+    *(uint64_t *)result = got.error.tag;
+    return got.status;
+}
+
+static HirselCoreTask *task(HirselCoreContext *ctx, HirselCoreTaskBody body) {
+    uint64_t input = 0;
+    const HirselCoreTaskLayout layout = {.input = {.bytes = 8, .alignment = 8}, .result = {.bytes = 8, .alignment = 8, .logical = 8}};
+    HirselCoreSpawn made = hirsel_core_spawn(ctx, 0, 1 << 16, &input, body, layout, 0);
+    assert(made.task && !made.status);
+    return made.task;
+}
+
+static uint8_t ended(HirselCoreContext *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *result) {
+    (void)config;
+    assert(!result->kind);
+    uint64_t answer = 0;
+    HirselCoreTask *held = task(ctx, client), *pending = task(ctx, client);
+    assert(hirsel_core_limit_enter(ctx, 1 << 20).pointer);
+    HirselCoreHostOutcome port = hirsel_core_provide_dir(ctx, 0, 0);
+    ended_port = port.value;
+    assert(!hirsel_core_join(ctx, task(ctx, nothing), &answer, 0).kind);
+    assert(hirsel_core_port_next(ctx, port.written, 0).written == 1);
+    hirsel_core_limit_exit(ctx);
+    for (int i = 0; i < 64; i++) {
+        void *reused = hirsel_core_alloc(ctx, NULL, 136, 8, 448, false, 0).pointer;
+        assert(reused);
+        memset(reused, 0xff, 136);
+    }
+    hirsel_core_cancel(ctx, held);
+    HirselCoreJoin stopped = hirsel_core_join(ctx, held, &answer, 0);
+    assert(stopped.kind == 2);
+    hirsel_core_causes_drop(stopped.causes);
+    assert(!hirsel_core_join(ctx, pending, &answer, 0).kind && answer == 4);
+    return 0;
+}
+
+static void ends(void) {
+    const HirselCoreOsConfig launch = {.root_limit = 8 << 20};
+    assert(!hirsel_core_os_run(&launch, NULL, ended));
+    puts("a provider that ended under two waiting clients refused one and let the other be cancelled");
+}
+
 int main(void) {
     start(&old, 1);
     uint64_t answer;
@@ -641,4 +696,5 @@ int main(void) {
     puts("four replacements that failed to start left the old version answering");
     joins();
     puts("automatic cross-Place literal, cause and Held, 41 to 42, checkout drop and shutdown reclaimed both bands and fds");
+    ends();
 }
