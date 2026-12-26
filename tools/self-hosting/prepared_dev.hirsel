@@ -373,6 +373,8 @@ const PUBLISH_TRIES: u64 = 20
 
 const DEV_RECORD: String = "dev-release"
 
+const RESTART_NEEDED: String = "restart_needed: restart hirsel dev to run the new program"
+
 type Session {
     clock: Clock,
     launcher: prepared_run.Launcher,
@@ -789,19 +791,23 @@ fn classify_dev_outcome(
     }
 }
 
-/// Whether every Place runs the release, after reporting each one. The host's rows end at the
+/// Reports each Place, and announces the address of one that serves for the first time. The answer
+/// is why the first Place that does not run the release was left out. The host's rows end at the
 /// first Place that did not take the release, so a Place without a row was never reached.
 fn report(
     session: Session,
     places: List[app_cli.DevPlace],
     rows: List[release_input.Outcome],
-) -> Result[bool, Exit] waits {
-    let mut all = true
+    mut announced: List[String],
+) -> Result[Option[String], Exit] waits {
+    let mut refused: Option[String] = None
     let unreached = dev_unreached_reason(rows)
     for place in places {
         match classify_dev_outcome(place.key, rows, unreached) {
             DevFailed(outcome, message: why) => {
-                all = false
+                if option.is_none(refused) {
+                    refused = Some("\(place.key): \(why)")
+                }
                 let shown = std.json.quote(why)
                 dev_event(
                     session,
@@ -810,30 +816,34 @@ fn report(
                     why,
                 )?
             },
-            DevServing => dev_event(session, place.key, "{\"state\":\"Serving\"}", "serving")?,
+            DevServing => {
+                if !list.contains(announced, place.key) {
+                    announce(session, place)?
+                    list.push(mut announced, clone(place.key))
+                }
+                dev_event(session, place.key, "{\"state\":\"Serving\"}", "serving")?
+            },
         }
     }
-    Ok(all)
+    Ok(take refused)
 }
 
-fn announce(session: Session, places: List[app_cli.DevPlace]) -> Result[(), Exit] waits {
-    for place in places {
-        if session.foreground && !session.json {
-            stderr.write(
-                session
-                    .err, "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n",
-            )
-                ?=> main.stderr_exit
-            continue
-        }
-        let line = if session.json {
-            let at = std.json.quote(place.key)
-            "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(session.address)\"}}\n"
-        } else {
-            "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n"
-        }
-        stdout.write(session.out, line) ?=> main.stdout_exit
+fn announce(session: Session, place: app_cli.DevPlace) -> Result[(), Exit] waits {
+    if session.foreground && !session.json {
+        stderr.write(
+            session
+                .err, "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n",
+        )
+            ?=> main.stderr_exit
+        return Ok(())
     }
+    let line = if session.json {
+        let at = std.json.quote(place.key)
+        "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(session.address)\"}}\n"
+    } else {
+        "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n"
+    }
+    stdout.write(session.out, line) ?=> main.stdout_exit
     Ok(())
 }
 
@@ -1467,18 +1477,23 @@ fn follow_app(
     let mut app = take first
     let mut held: Option[app_cli.DevApp] = None
     let mut files = watched(app)
-    let mut announced = false
+    let mut announced: List[String] = []
     let mut program: List[Proc] = list.with_capacity(1)
     let mut running: (Bytes, List[Bytes], List[(String, Option[String])]) = ([], [], [])
     let mut publishes = !list.is_empty(app.places)
     let mut builds = app.entry != None
     let mut served = !publishes
+    // Whether the last publish that was asked for took effect.
+    let mut placed = true
     let mut built = !builds
     let mut failed_digest: Option[Inline[u8, 32]] = None
     loop {
         let mut seen: Map[String, Bytes] = map.new()
         for (path, body) in app.inputs {
             map.insert(mut seen, clone(path), clone(body))
+        }
+        if publishes && !session.json {
+            stderr.write(session.err, "hirsel dev: building\n") ?=> main.stderr_exit
         }
         let mut publish_stale = false
         let published: Option[Result[List[release_input.Outcome], String]] = if !publishes {
@@ -1536,25 +1551,18 @@ fn follow_app(
         if let Ended(take over) = tick(session, mut child, mut program, 0)? {
             return Ok(take over)
         }
-        let mut round_failed = false
+        let mut failure: Option[String] = None
         match take published {
             Some(Ok(rows)) => {
-                if !announced {
-                    announce(session, app.places)?
-                    announced = true
-                }
-                let ready = report(session, app.places, rows)?
-                if !ready {
-                    round_failed = true
-                }
+                failure = report(session, app.places, rows, mut announced)?
+                placed = option.is_none(failure)
                 // A refused replacement leaves the previously ready generation in place.
-                served = served || ready
+                served = served || placed
             },
             Some(Error(why)) => {
                 dev_problem(session, why)?
-                if !publish_stale {
-                    round_failed = true
-                }
+                failure = Some(clone(why))
+                placed = false
             },
             None => {},
         }
@@ -1578,12 +1586,7 @@ fn follow_app(
                                 "the running program is current",
                             )?
                         } else {
-                            entry_event(
-                                session,
-                                entry.key,
-                                "restart_needed",
-                                "restart_needed: restart hirsel dev to run the new program",
-                            )?
+                            entry_event(session, entry.key, "restart_needed", RESTART_NEEDED)?
                         }
                     }
                 },
@@ -1595,8 +1598,8 @@ fn follow_app(
                     } else {
                         stderr.write(session.err, why) ?=> main.stderr_exit
                     }
-                    if !entry_stale {
-                        round_failed = true
+                    if option.is_none(failure) {
+                        failure = Some(clone(string.trim(why)))
                     }
                 },
                 None => {},
@@ -1616,7 +1619,17 @@ fn follow_app(
                 }
             }
         }
-        failed_digest = if round_failed {
+        if option.is_some(failure) && !served && !parsed.no_reload && !session.json {
+            stderr.write(
+                session.err,
+                "hirsel dev: nothing is serving yet; save a fix to try again\n",
+            )
+                ?=> main.stderr_exit
+        }
+        // Contents that moved while they were read are not the ones that failed. The next poll
+        // sees them.
+        let settled = !publish_stale && !entry_stale
+        failed_digest = if settled && option.is_some(failure) {
             Some(take snap_digest)
         } else {
             None
@@ -1663,10 +1676,9 @@ fn follow_app(
                     continue
                 }
                 if !same_places(app, next) {
-                    dev_problem(
-                        session,
-                        "the App's Places, program or sealed values changed; restart hirsel dev",
-                    )?
+                    let why =
+                        "the App's Places, program or sealed values changed; restart hirsel dev"
+                    dev_problem(session, why)?
                     failed_digest = Some(clone(edit_digest))
                     continue
                 }
@@ -1687,7 +1699,8 @@ fn follow_app(
             ) {
                 Ok(rows) => if !list.is_empty(rows) {
                     if edited {
-                        dev_problem(session, app_cli.held_edit_text(next.review, rows))?
+                        let why = app_cli.held_edit_text(next.review, rows)
+                        dev_problem(session, why)?
                     }
                     held = Some(take next)
                     continue
@@ -1701,7 +1714,7 @@ fn follow_app(
                 },
             }
             // Without a program, each edit gets a fresh report from every Place.
-            publishes = publish_places(app.places, next.places, next.entry != None, served)
+            publishes = publish_places(app.places, next.places, next.entry != None, placed)
             builds = next.entry != None && (!built || !same_program(app, next))
             app = take next
             failed_digest = None
@@ -1748,9 +1761,9 @@ fn publish_places(
     current: List[app_cli.DevPlace],
     next: List[app_cli.DevPlace],
     foreground: bool,
-    served: bool,
+    placed: bool,
 ) -> bool {
-    !list.is_empty(next) && (!foreground || !served || next != current)
+    !list.is_empty(next) && (!foreground || !placed || next != current)
 }
 
 fn same_hosts(a: List[app_cli.DevPlace], b: List[app_cli.DevPlace]) -> bool {
