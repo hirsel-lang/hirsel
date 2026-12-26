@@ -1457,7 +1457,12 @@ type BodyHashes = List[Inline[u32, 8]]
 
 // Its key, its runtime's digest, what it reaches, the source files and bytes it was built from,
 // its published digest and the executable.
-type OutputRef = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Blob)
+// Executables are kept as content-addressed chunks. An optional full-image
+// digest serves the incremental compiler when it is already available, while
+// the final digest authenticates the ordered chunk list on every load.
+type ImageRef = (Option[Blob], List[Blob], Inline[u8, 32], List[u32])
+
+type OutputRef = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], ImageRef)
 
 const READ_TABLES: u64 = 0
 
@@ -1812,6 +1817,64 @@ fn read_object(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
     history_object(store, mut reader, ref)
 }
 
+fn image_root(chunks: List[Blob]) -> Inline[u8, 32] {
+    let mut raw: Bytes = list.with_capacity(list.len(chunks) * 32)
+    for chunk in chunks {
+        list.append(mut raw, inline.as_list(chunk.0))
+    }
+    std.sha256.hash(raw)
+}
+
+fn read_image(store: self_host.BuildCache, image: ImageRef) -> Option[Bytes] waits {
+    let (full, chunks, root, checksums) = image
+    if image_root(clone(chunks)) != root
+        || bytes_held(clone(chunks)) > HISTORY_OBJECT_BYTES
+        || list.len(chunks) != list.len(checksums) {
+        return None
+    }
+    if let Some(full) = full && bytes_held(clone(chunks)) != full.1 {
+        return None
+    }
+    let mut reader = history_reader(store)
+    let Some(mut snapshot) = replace(mut reader, None) else {
+        return None
+    }
+    let mut data: Bytes = list.with_capacity(bytes_held(clone(chunks)))
+    for i in 0u64 .. list.len(chunks) {
+        let chunk = chunks[i]
+        let Some(take part) = hbin_get_unchecked(mut snapshot, chunk) else {
+            return None
+        }
+        if std.crc32.hash(part) != checksums[i] {
+            hbin_reject(store, snapshot.index.generation, chunk)
+            return None
+        }
+        list.append(mut data, part)
+    }
+    reader = Some(take snapshot)
+    Some(take data)
+}
+
+const IMAGE_CHUNK_BYTES: u64 = 65536
+
+fn add_image(mut objects: Objects, full: Option[Blob], image: Bytes) -> ImageRef {
+    let mut chunks: List[Blob] = []
+    let mut checksums: List[u32] = []
+    let mut at = 0u64
+    while at < list.len(image) {
+        let end = order.min(at + IMAGE_CHUNK_BYTES, list.len(image))
+        let data = clone(list.slice(image, at, end))
+        let blob = (std.sha256.hash(data), list.len(data))
+        let checksum = std.crc32.hash(data)
+        map.insert(mut objects, blob.0, take data)
+        list.push(mut chunks, blob)
+        list.push(mut checksums, checksum)
+        at = end
+    }
+    let root = image_root(clone(chunks))
+    (full, take chunks, root, take checksums)
+}
+
 fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] waits {
     let mut reader = history_reader(store)
     history_pages(store, mut reader, pages)
@@ -1956,10 +2019,16 @@ pub fn previous_image(
 ) -> Option[Bytes] waits {
     let digest = native.previous_digest(facts)?
     for row in history {
-        if let Some(
-            (_, _, _, _, _, blob),
-        ) = view row.output && cache_auth.inline32_to_bytes(blob.0) == digest {
-            return read_object(store, blob)
+        if let Some((_, _, _, _, _, image)) = view row.output {
+            if let Some(full) = image.0 {
+                if cache_auth.inline32_to_bytes(full.0) == digest {
+                    return read_image(store, image)
+                }
+            } else if let Some(take raw) = read_image(store, image) {
+                if std.sha256.hash(raw) == digest {
+                    return Some(take raw)
+                }
+            }
         }
     }
     None
@@ -1976,7 +2045,7 @@ pub fn exact_artifact(
             (saved, runtime, reach, read, objects, image),
         ) = clone(rows[i].output) && saved == key {
             compile_stats.enter(mut timed)
-            let found = read_object(store, image)
+            let found = read_image(store, image)
             if let Some(binary) = view found {
                 compile_stats.handled(mut timed, 1, list.len(binary))
             }
