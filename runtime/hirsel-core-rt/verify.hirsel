@@ -70,6 +70,8 @@ fn problem(mut report: Report, kind: Check, at: Position, related: u32, gap: boo
     witness(mut report, Witness(kind, at, related, digest: []), gap)
 }
 
+const NO_NODE: u64 = 0xffffffffffffffff
+
 type Evidence {
     node: u64,
     data: Bytes,
@@ -96,68 +98,286 @@ type Send {
 
 type Survivor = (u8, u32, u64)
 
+type LaneSends {
+    first_seq: u64,
+    first: Evidence,
+    rest: List[Evidence],
+    sparse: Map[u64, Evidence],
+}
+
+type StreamSlot {
+    entry_node: u64,
+    entry_data: Bytes,
+    end_node: u64,
+    end_data: Bytes,
+    spawn_base: u64,
+    spawn_count: u64,
+    chain_slot: u64,
+    parent: u32,
+    spawn_ord: u64,
+    flags: u8,
+    present: bool,
+    is_cut: bool,
+}
+
+type StreamChain: plain {
+    stream: u32,
+    first: u64,
+    last: u64,
+    count: u64,
+}
+
 type UnitHistory {
     spawns: List[Spawn],
     deliveries: List[Delivery],
     pending: Map[u64, Send],
     adopted: Map[Survivor, bool],
+    readers: Map[(u64, Register), u64],
+    has_reader: bool,
+    multi_reader: bool,
+    last_reader: (u64, Register),
+    last_reader_ver: u64,
+    deliveries_sorted: bool,
+    last_delivery_ord: u64,
 }
 
 type History {
     graph: Graph,
+    slots: List[StreamSlot],
     opaque: Map[u32, Bytes],
-    entries: Map[u32, Evidence],
-    endings: Map[u32, Evidence],
-    spawned: Map[(u32, u64), u32],
+    entries_sparse: Map[u32, Evidence],
+    endings_sparse: Map[u32, Evidence],
+    spawned_sparse: Map[(u32, u64), u32],
     starts: List[Spawn],
     joins: List[(u32, Evidence)],
-    sends: Map[(Lane, u64), Evidence],
+    lane_ids: Map[Lane, u64],
+    sends_lanes: List[LaneSends],
+    has_last_send: bool,
+    last_send_lane: Lane,
+    last_send_idx: u64,
     items: List[(Lane, u64, Evidence)],
     released: Map[Survivor, bool],
     registers: Registers,
-    cut: Map[u32, bool],
+    cut_sparse: Map[u32, bool],
+    root_cut: bool,
+    has_back_edge: bool,
 }
 
-fn history() -> History {
+fn empty_slot() -> StreamSlot {
+    StreamSlot(
+        entry_node: NO_NODE,
+        entry_data: [],
+        end_node: NO_NODE,
+        end_data: [],
+        spawn_base: 0,
+        spawn_count: 0,
+        chain_slot: NO_NODE,
+        parent: 0,
+        spawn_ord: 0,
+        flags: 0,
+        present: false,
+        is_cut: false,
+    )
+}
+
+fn history(index: Index) -> History {
+    let count = map.len(index.streams)
+    let mut slots: List[StreamSlot] = []
+    if count > 1 {
+        slots = list.with_capacity(count)
+        for _ in 0u64 .. count {
+            list.push(mut slots, empty_slot())
+        }
+        for (id, row) in index.streams {
+            let sid: u64 = int.widen(id)
+            if sid < count {
+                slots[sid].parent = row.parent
+                slots[sid].spawn_ord = row.spawn
+                slots[sid].flags = row.flags
+                slots[sid].present = true
+            }
+        }
+    }
     History(
         graph: [],
+        slots: take slots,
         opaque: map.new(),
-        entries: map.new(),
-        endings: map.new(),
-        spawned: map.new(),
+        entries_sparse: map.new(),
+        endings_sparse: map.new(),
+        spawned_sparse: map.new(),
         starts: [],
         joins: [],
-        sends: map.new(),
+        lane_ids: map.new(),
+        sends_lanes: [],
+        has_last_send: false,
+        last_send_lane: (0, 0, 0),
+        last_send_idx: 0,
         items: [],
         released: map.new(),
         registers: registers(),
-        cut: map.new(),
+        cut_sparse: map.new(),
+        root_cut: false,
+        has_back_edge: false,
     )
 }
 
 pkg fn args_of(b: Bytes) -> Bytes {
-    let mut args: Bytes = []
-    if list.len(b) <= 16 {
-        field(mut args, b)
+    let n = list.len(b)
+    if n <= 16 {
+        let mut args: Bytes = list.with_capacity(1 + n)
+        list.push(mut args, int.narrow(n))
+        list.append(mut args, b)
+        take args
     } else {
+        let mut args: Bytes = list.with_capacity(9)
         list.push(mut args, 17)
-        list.put_word_le(mut args, std.check.xxh3(b, 0, list.len(b)))
+        list.put_word_le(mut args, std.check.xxh3(b, 0, n))
+        take args
     }
-    take args
+}
+
+fn skip_fixed(b: Bytes, mut at: u64, n: u64) -> Result[(), Fault] {
+    if n > list.len(b) - at {
+        return Error(Short)
+    }
+    at += n
+    Ok(())
+}
+
+fn skip_descriptor(b: Bytes, mut at: u64) -> Result[(), Fault] {
+    let n = skip_field(b, mut at)?
+    if n == 0 || b[at - n] != 3 {
+        return Error(Corrupt)
+    }
+    Ok(())
 }
 
 fn read_origin(b: Bytes, mut at: u64) -> Result[Register, Fault] {
-    let start = at
-    let ordinal = origin(b, mut at)?
-    Ok((list.word_le(b, start), ordinal))
+    if 4 > list.len(b) - at {
+        return Error(Short)
+    }
+    let stream: u32 = list.word_le(b, at)
+    at += 4
+    let ordinal = varint(b, mut at)?
+    Ok((stream, ordinal))
+}
+
+fn single_body_range(b: Bytes, start: u64) -> Result[Option[(u64, u64)], Fault] {
+    let mut at = start
+    let size = varint(b, mut at)?
+    let n = skip_field(b, mut at)?
+    if at == list.len(b) {
+        if n != size {
+            return Error(Corrupt)
+        }
+        return Ok(Some((at - n, at)))
+    }
+    Ok(None)
+}
+
+fn append_canonical_value_caps(
+    b: Bytes,
+    mut at: u64,
+    first_start: u64,
+    count: u64,
+    mut out: Bytes,
+) -> Result[(), Fault] {
+    let mut start = first_start
+    for _ in 0u64 .. count {
+        let tag = flag(b, mut at, 2)?
+        if tag == 0 {
+            let _ = skip_field(b, mut at)?
+        } else if tag == 2 {
+            skip_descriptor(b, mut at)?
+        } else {
+            let kind = octet(b, mut at)?
+            list.append(mut out, list.slice(b, start, at))
+            let _ = varint(b, mut at)?
+            start = at
+            if kind == 1 {
+                let _ = read_origin(b, mut at)?
+                skip_fixed(b, mut at, 32)?
+                list.append(mut out, list.slice(b, start, at))
+                let n = varint(b, mut at)?
+                words(b, mut at, n)?
+                start = at
+            } else {
+                snapshot(b, mut at, kind)?
+            }
+        }
+    }
+    list.append(mut out, list.slice(b, start, at))
+    Ok(())
+}
+
+fn skip_outcome_nonvalue(b: Bytes, mut at: u64, how: u8) -> Result[(), Fault] {
+    if how == 3 {
+        let _ = varint(b, mut at)?
+    } else {
+        let n = positive(b, mut at)?
+        for _ in 0u64 .. n {
+            let kind = flag(b, mut at, 8)?
+            skip_fixed(b, mut at, 8)?
+            if kind == 4 {
+                let _ = skip_field(b, mut at)?
+                let _ = varint(b, mut at)?
+            } else if kind == 6 {
+                skip_fixed(b, mut at, 16)?
+            }
+        }
+    }
+    words(b, mut at, 2)
+}
+
+fn record_send_in_lane(mut bucket: LaneSends, seq: u64, take source: Evidence) -> bool {
+    if seq == bucket.first_seq {
+        return true
+    }
+    if bucket.first_seq == 0 && seq >= 1 {
+        let idx = seq - 1
+        let n = list.len(bucket.rest)
+        if idx < n {
+            return true
+        }
+        if idx == n && map.is_empty(bucket.sparse) {
+            list.push(mut bucket.rest, take source)
+            return false
+        }
+    }
+    let before = map.len(bucket.sparse)
+    map.update_or_insert(mut bucket.sparse, seq, take source, scoped fn(mut _: Evidence) {})
+    map.len(bucket.sparse) == before
 }
 
 fn accepted(mut h: History, mut report: Report, take send: Send, seq: u64) {
-    let key = (send.lane, seq)
-    if option.is_some(map.get(h.sends, key)) {
-        problem(mut report, DuplicateSend, h.graph[send.source.node].at, send.lane.1, false)
-    } else {
-        map.insert(mut h.sends, key, clone(send.source))
+    let Send(lane, source) = take send
+    let node = source.node
+    if h.has_last_send && lane == h.last_send_lane {
+        let idx = h.last_send_idx
+        if record_send_in_lane(mut h.sends_lanes[idx], seq, take source) {
+            problem(mut report, DuplicateSend, h.graph[node].at, lane.1, false)
+        }
+        return
+    }
+    let next_idx = list.len(h.sends_lanes)
+    let idx = map.update_or_insert(
+        mut h.lane_ids,
+        lane,
+        next_idx,
+        scoped fn(mut slot: u64) -> u64 {
+            slot
+        },
+    )
+    h.has_last_send = true
+    h.last_send_lane = lane
+    h.last_send_idx = idx
+    if idx == next_idx {
+        list.push(
+            mut h.sends_lanes,
+            LaneSends(first_seq: seq, first: take source, rest: [], sparse: map.new()),
+        )
+    } else if record_send_in_lane(mut h.sends_lanes[idx], seq, take source) {
+        problem(mut report, DuplicateSend, h.graph[node].at, lane.1, false)
     }
 }
 
@@ -174,9 +394,10 @@ fn record_op(
     let _ = varint(f.request, mut at)?
     let start = at
     operands(f.request, mut at)?
-    let args = clone(list.slice(f.request, start, at))
+    let args_end = at
     if f.tag == 1 {
         let (receiver, conn) = read_origin(f.request, mut at)?
+        let args = clone(list.slice(f.request, start, args_end))
         map.insert(
             mut unit.pending,
             here.frame,
@@ -188,17 +409,22 @@ fn record_op(
     let value = varint(f.answer, mut at)?
     if op == 164 {
         let child: u32 = int.narrow(value)
-        map.insert(mut h.spawned, (here.stream, list.len(unit.spawns)), child)
         let ordinal = list.len(unit.spawns)
+        let args = clone(list.slice(f.request, start, args_end))
         list.push(mut unit.spawns, Spawn(ordinal, child, node, args: take args))
     } else if op == 245 {
         let home = read_origin(f.answer, mut at)?
         let digest = fixed(f.answer, mut at, 32)?
         let key = (home, value)
-        if option.is_some(map.get(h.registers.publications, key)) {
+        let before = map.len(h.registers.publications)
+        map.update_or_insert(
+            mut h.registers.publications,
+            key,
+            Publication(node, digest: take digest),
+            scoped fn(mut _: Publication) {},
+        )
+        if map.len(h.registers.publications) == before {
             problem(mut report, DuplicatePublishVersion, here, home.0, false)
-        } else {
-            map.insert(mut h.registers.publications, key, Publication(node, digest: take digest))
         }
         map.update_or_insert(
             mut h.registers.versions,
@@ -210,11 +436,13 @@ fn record_op(
         )
     } else if value == 0 {
         let (receiver, conn) = read_origin(f.answer, mut at)?
+        let seq = varint(f.answer, mut at)?
+        let args = clone(list.slice(f.request, start, args_end))
         let send = Send(
             lane: (here.stream, receiver, conn),
             source: Evidence(node, data: take args),
         )
-        accepted(mut h, mut report, take send, varint(f.answer, mut at)?)
+        accepted(mut h, mut report, take send, seq)
     }
     Ok(())
 }
@@ -223,18 +451,35 @@ fn record_delivery(body: Bytes, node: u64, mut unit: UnitHistory) -> Result[(), 
     let mut at = 1u64
     let ordinal = varint(body, mut at)?
     let how = octet(body, mut at)?
-    let mut refs: List[Bytes] = []
-    let mut data: Bytes = [how]
+    let mut data: Bytes = []
     if how == 0 {
-        read_value(body, mut at, true, mut refs, true, mut data)?
         let start = at
-        words(body, mut at, 2)?
-        list.append(mut data, list.slice(body, start, at))
+        let _ = skip_field(body, mut at)?
+        let count = varint(body, mut at)?
+        if count == 0 {
+            words(body, mut at, 2)?
+            data = list.with_capacity(1 + (at - start))
+            list.push(mut data, how)
+            list.append(mut data, list.slice(body, start, at))
+        } else {
+            data = list.with_capacity(1 + (list.len(body) - start))
+            list.push(mut data, how)
+            append_canonical_value_caps(body, mut at, start, count, mut data)?
+            let tail = at
+            words(body, mut at, 2)?
+            list.append(mut data, list.slice(body, tail, at))
+        }
     } else {
         let start = at
-        outcome_body(body, mut at, how, true, mut refs)?
+        skip_outcome_nonvalue(body, mut at, how)?
+        data = list.with_capacity(1 + (at - start))
+        list.push(mut data, how)
         list.append(mut data, list.slice(body, start, at))
     }
+    if !list.is_empty(unit.deliveries) && ordinal < unit.last_delivery_ord {
+        unit.deliveries_sorted = false
+    }
+    unit.last_delivery_ord = ordinal
     list.push(mut unit.deliveries, Delivery(ordinal, end: Evidence(node, data: take data)))
     let n = varint(body, mut at)?
     for _ in 0u64 .. n {
@@ -243,7 +488,7 @@ fn record_delivery(body: Bytes, node: u64, mut unit: UnitHistory) -> Result[(), 
             let _ = octet(body, mut at)?
         }
         let (home, ord) = read_origin(body, mut at)?
-        let _ = fixed(body, mut at, 8)?
+        skip_fixed(body, mut at, 8)?
         map.insert(mut unit.adopted, (tag, home, ord), true)
     }
     Ok(())
@@ -262,13 +507,17 @@ fn record_take(
     if kind == 0 {
         let conn = varint(body, mut at)?
         let (sender, seq) = read_origin(body, mut at)?
-        let mut data: Bytes = []
-        let mut refs: List[Bytes] = []
-        read_value(body, mut at, true, mut refs, true, mut data)?
-        list.push(
-            mut h.items,
-            ((sender, here.stream, conn), seq, Evidence(node, data: args_of(data))),
-        )
+        let start = at
+        let _ = skip_field(body, mut at)?
+        let count = varint(body, mut at)?
+        let args = if count == 0 {
+            args_of(list.slice(body, start, at))
+        } else {
+            let mut data: Bytes = list.with_capacity(list.len(body) - start)
+            append_canonical_value_caps(body, mut at, start, count, mut data)?
+            args_of(data)
+        }
+        list.push(mut h.items, ((sender, here.stream, conn), seq, Evidence(node, data: take args)))
     } else if kind == 3 {
         let issue = varint(body, mut at)?
         let Some(take send) = map.remove(mut unit.pending, issue) else {
@@ -289,13 +538,14 @@ fn record_take(
             8u8
         }
         let key = (tag, home, ord)
-        if option.is_some(map.get(h.released, key)) {
+        let before = map.len(h.released)
+        map.update_or_insert(mut h.released, key, true, scoped fn(mut _: bool) {})
+        if map.len(h.released) == before {
             problem(mut report, DuplicateRelease, here, home, false)
         }
         if home != here.stream && option.is_none(map.get(unit.adopted, key)) {
             problem(mut report, UnadoptedSurvivorRelease, here, home, false)
         }
-        map.insert(mut h.released, key, true)
     } else if kind == 12 {
         let reader = varint(body, mut at)?
         let home = read_origin(body, mut at)?
@@ -306,14 +556,84 @@ fn record_take(
         } else {
             fixed(body, mut at, 32)?
         }
-        let key = (here.stream, reader, home)
-        if let Some(prev) = option.copied(map.get(h.registers.readers, key)) {
-            if version < prev {
-                problem(mut report, ReadRegression, here, home.0, false)
+        let key = (reader, home)
+        let regressed = if !unit.has_reader {
+            unit.has_reader = true
+            unit.last_reader = key
+            unit.last_reader_ver = version
+            false
+        } else if !unit.multi_reader {
+            if key == unit.last_reader {
+                let bad = version < unit.last_reader_ver
+                unit.last_reader_ver = version
+                bad
+            } else {
+                map.insert(mut unit.readers, unit.last_reader, unit.last_reader_ver)
+                unit.multi_reader = true
+                map.insert(mut unit.readers, key, version)
+                false
             }
+        } else {
+            map.update_or_insert(
+                mut unit.readers,
+                key,
+                version,
+                scoped fn(mut prev: u64) -> bool {
+                    let bad = version < prev
+                    prev = version
+                    bad
+                },
+            )
         }
-        map.insert(mut h.registers.readers, key, version)
+        if regressed {
+            problem(mut report, ReadRegression, here, home.0, false)
+        }
         list.push(mut h.registers.reads, Read(node, home, version, digest: take digest))
+    }
+    Ok(())
+}
+
+fn record_entry(body: Bytes, stream: u32, node: u64, mut h: History) -> Result[(), Fault] {
+    let mut at = 0u64
+    skip_descriptor(body, mut at)?
+    skip_fixed(body, mut at, 8)?
+    let prefix_end = at
+    if octet(body, mut at)? == 1 {
+        skip_fixed(body, mut at, 8)?
+    }
+    let val_start = at
+    let _ = skip_field(body, mut at)?
+    let count = varint(body, mut at)?
+    let args = if count == 0 {
+        let val_len = at - val_start
+        let total = prefix_end + val_len
+        if total <= 16 {
+            let mut out: Bytes = list.with_capacity(1 + total)
+            list.push(mut out, int.narrow(total))
+            list.append(mut out, list.slice(body, 0, prefix_end))
+            list.append(mut out, list.slice(body, val_start, at))
+            take out
+        } else {
+            let mut st = std.check.start()
+            std.check.add(mut st, body, 0, prefix_end)
+            std.check.add(mut st, body, val_start, at)
+            let mut out: Bytes = list.with_capacity(9)
+            list.push(mut out, 17)
+            list.put_word_le(mut out, std.check.finish(st))
+            take out
+        }
+    } else {
+        let mut data: Bytes = list.with_capacity(prefix_end + (list.len(body) - val_start))
+        list.append(mut data, list.slice(body, 0, prefix_end))
+        append_canonical_value_caps(body, mut at, val_start, count, mut data)?
+        args_of(data)
+    }
+    let sid: u64 = int.widen(stream)
+    if sid < list.len(h.slots) {
+        h.slots[sid].entry_node = node
+        h.slots[sid].entry_data = take args
+    } else {
+        map.insert(mut h.entries_sparse, stream, Evidence(node, data: take args))
     }
     Ok(())
 }
@@ -322,112 +642,239 @@ fn by_ordinal(a: Delivery, b: Delivery) -> Order {
     order.compare(a.ordinal, b.ordinal)
 }
 
-fn record_unit(
+fn record_unit_frames(
     stream: u32,
     frames: List[Frame],
     mut h: History,
+    mut unit: UnitHistory,
     mut report: Report,
 ) -> Result[(), Fault] {
-    let mut unit = UnitHistory(spawns: [], deliveries: [], pending: map.new(), adopted: map.new())
     let first = list.len(h.graph)
+    let is_helper = stream != 0
+    let frame_offset = if is_helper {
+        0u64
+    } else {
+        1u64
+    }
     for i in 0u64 .. list.len(frames) {
         let f = frames[i]
-        let op = f.tag == 1 || f.tag == 3
+        let tag = f.tag
+        let op = tag == 1 || tag == 3
         if op {
             let code = f.request[0]
             if !(code == 164 || code == 165 || code == 166 || code == 245) {
                 continue
             }
-        } else if f.tag != 0 && (f.tag & 15) != 14 && !(stream != 0 && f.tag == 10) {
+        } else if tag != 0 && (tag & 15) != 14 && !(is_helper && tag == 10) {
             continue
         }
-        let here = Position(
-            stream,
-            frame: if stream == 0 {
-                i + 1
-            } else {
-                i
-            },
-        )
+        let here = Position(stream, frame: i + frame_offset)
         let node = vertex(mut h.graph, here)
         if node > first {
             edge(mut h.graph, node - 1, node)
         }
         if op {
             record_op(f, node, mut h, mut unit, mut report)?
-        } else if f.tag == 0 {
-            let body = join_body(f.request, 12)?
-            let mut at = 0u64
-            descriptor(body, mut at)?
-            let _ = fixed(body, mut at, 8)?
-            let mut data = clone(list.slice(body, 0, at))
-            if octet(body, mut at)? == 1 {
-                let _ = fixed(body, mut at, 8)?
+        } else if tag == 0 {
+            if let Some((lo, hi)) = single_body_range(f.request, 12)? {
+                record_entry(list.slice(f.request, lo, hi), stream, node, mut h)?
+            } else {
+                let body = join_body(f.request, 12)?
+                record_entry(body, stream, node, mut h)?
             }
-            let mut refs: List[Bytes] = []
-            read_value(body, mut at, true, mut refs, true, mut data)?
-            map.insert(mut h.entries, stream, Evidence(node, data: args_of(data)))
-        } else if f.tag == 10 {
-            let mut data: Bytes = [f.request[1]]
-            let body = join_body(f.request, 2)?
-            list.append(mut data, body)
-            map.insert(mut h.endings, stream, Evidence(node, data: take data))
+        } else if tag == 10 {
+            let mut data: Bytes = []
+            if let Some((lo, hi)) = single_body_range(f.request, 2)? {
+                data = list.with_capacity(1 + (hi - lo))
+                list.push(mut data, f.request[1])
+                list.append(mut data, list.slice(f.request, lo, hi))
+            } else {
+                let body = join_body(f.request, 2)?
+                data = list.with_capacity(1 + list.len(body))
+                list.push(mut data, f.request[1])
+                list.append(mut data, body)
+            }
+            let sid: u64 = int.widen(stream)
+            if sid < list.len(h.slots) {
+                h.slots[sid].end_node = node
+                h.slots[sid].end_data = take data
+            } else {
+                map.insert(mut h.endings_sparse, stream, Evidence(node, data: take data))
+            }
+        } else if let Some((lo, hi)) = single_body_range(f.answer, 0)? {
+            record_take(list.slice(f.answer, lo, hi), node, mut h, mut unit, mut report)?
         } else {
             let body = join_body(f.answer, 0)?
             record_take(body, node, mut h, mut unit, mut report)?
         }
     }
-    list.sort_stable(mut unit.deliveries, by_ordinal)
-    for i in 0u64 .. list.len(unit.deliveries) {
-        let row = unit.deliveries[i]
-        let here = h.graph[row.end.node].at
-        if i >= list.len(unit.spawns) || i > 0 && row.ordinal == unit.deliveries[i - 1].ordinal {
-            problem(mut report, HelperEndMismatch, here, stream, false)
-        } else if list.len(unit.deliveries) == list.len(unit.spawns) {
-            let child = unit.spawns[i].child
-            list.push(mut h.joins, (child, clone(row.end)))
+    Ok(())
+}
+
+fn record_unit(
+    stream: u32,
+    frames: List[Frame],
+    mut h: History,
+    mut report: Report,
+) -> Result[(), Fault] {
+    let mut unit = UnitHistory(
+        spawns: [],
+        deliveries: [],
+        pending: map.new(),
+        adopted: map.new(),
+        readers: map.new(),
+        has_reader: false,
+        multi_reader: false,
+        last_reader: (0, (0, 0)),
+        last_reader_ver: 0,
+        deliveries_sorted: true,
+        last_delivery_ord: 0,
+    )
+    if let Error(why) = record_unit_frames(stream, frames, mut h, mut unit, mut report) {
+        for spawn in unit.spawns {
+            map.insert(mut h.spawned_sparse, (stream, spawn.ordinal), spawn.child)
+        }
+        return Error(why)
+    }
+    let UnitHistory(
+        spawns: spawns,
+        deliveries: mut deliveries,
+        deliveries_sorted: deliveries_sorted,
+        ..,
+    ) = take unit
+    if !deliveries_sorted {
+        list.sort_stable(mut deliveries, by_ordinal)
+    }
+    let n_spawns = list.len(spawns)
+    let n_deliveries = list.len(deliveries)
+    if n_deliveries > 0 {
+        let exact = n_deliveries == n_spawns
+        if exact {
+            list.reserve(mut h.joins, n_deliveries)
+        }
+        let mut idx = 0u64
+        let mut prev_ord = 0u64
+        for take row in take deliveries {
+            let ord = row.ordinal
+            let Delivery(end: end, ..) = take row
+            let here = h.graph[end.node].at
+            if idx >= n_spawns || (idx > 0 && ord == prev_ord) {
+                problem(mut report, HelperEndMismatch, here, stream, false)
+            } else if exact {
+                let child = spawns[idx].child
+                list.push(mut h.joins, (child, take end))
+            }
+            prev_ord = ord
+            idx += 1
         }
     }
-    for spawn in unit.spawns {
-        list.push(mut h.starts, clone(spawn))
+    if n_spawns > 0 {
+        let spawn_base = list.len(h.starts)
+        list.reserve(mut h.starts, n_spawns)
+        let sid: u64 = int.widen(stream)
+        let dense = sid < list.len(h.slots)
+        if dense {
+            h.slots[sid].spawn_base = spawn_base
+            h.slots[sid].spawn_count = n_spawns
+        }
+        for take spawn in take spawns {
+            if !dense {
+                map.insert(mut h.spawned_sparse, (stream, spawn.ordinal), spawn.child)
+            }
+            list.push(mut h.starts, take spawn)
+        }
     }
     Ok(())
 }
 
-fn link_units(index: Index, mut h: History, mut report: Report) {
-    for block in index.blocks {
-        let id = block.stream
-        if block.sequence != 0 || id == 0 || id == BLOB {
+fn stream_is_cut(h: History, stream: u32) -> bool {
+    let sid: u64 = int.widen(stream)
+    if sid < list.len(h.slots) {
+        h.slots[sid].is_cut
+    } else if stream == 0 {
+        h.root_cut
+    } else {
+        option.is_some(map.get(h.cut_sparse, stream))
+    }
+}
+
+fn spawn_matches(h: History, parent: u32, spawn_ord: u64, child: u32) -> bool {
+    let pid: u64 = int.widen(parent)
+    if pid < list.len(h.slots) {
+        let count = h.slots[pid].spawn_count
+        if count > 0 {
+            return spawn_ord < count && h.starts[h.slots[pid].spawn_base + spawn_ord].child == child
+        }
+        if !map.is_empty(h.spawned_sparse) {
+            return option.copied(map.get(h.spawned_sparse, (parent, spawn_ord))) == Some(child)
+        }
+        return false
+    }
+    option.copied(map.get(h.spawned_sparse, (parent, spawn_ord))) == Some(child)
+}
+
+fn link_units(index: Index, chains: List[StreamChain], mut h: History, mut report: Report) {
+    let dense_len = list.len(h.slots)
+    for chain in chains {
+        let id = chain.stream
+        if id == 0 {
             continue
         }
         let here = Position(stream: id, frame: 0)
-        let row = option.unwrap(option.copied(map.get(index.streams, id)))
-        let Some(parent) = option.copied(map.get(index.streams, row.parent)) else {
-            problem(mut report, OrphanStream, here, row.parent, false)
+        let sid: u64 = int.widen(id)
+        let (row_parent, row_spawn) = if sid < dense_len {
+            (h.slots[sid].parent, h.slots[sid].spawn_ord)
+        } else {
+            let row = option.unwrap(option.copied(map.get(index.streams, id)))
+            (row.parent, row.spawn)
+        }
+        let pid: u64 = int.widen(row_parent)
+        let mut has_parent = false
+        let mut parent_flags = 0u8
+        if pid < dense_len {
+            if h.slots[pid].present {
+                has_parent = true
+                parent_flags = h.slots[pid].flags
+            }
+        } else if let Some(parent) = option.copied(map.get(index.streams, row_parent)) {
+            has_parent = true
+            parent_flags = parent.flags
+        }
+        if !has_parent {
+            problem(mut report, OrphanStream, here, row_parent, false)
             continue
         }
-        if parent.flags != 8
-            && parent.flags != 16
-            && option.copied(map.get(h.spawned, (row.parent, row.spawn))) != Some(id) {
-            problem(
-                mut report,
-                SpawnEntryMismatch,
-                here,
-                row.parent,
-                option.is_some(map.get(h.cut, row.parent)),
-            )
+        if parent_flags != 8 && parent_flags != 16 && !spawn_matches(h, row_parent, row_spawn, id) {
+            problem(mut report, SpawnEntryMismatch, here, row_parent, stream_is_cut(h, row_parent))
         }
     }
+    let has_opaque = !map.is_empty(h.opaque)
     for spawn in h.starts {
         let here = h.graph[spawn.node].at
         let child = spawn.child
-        let Some(row) = option.copied(map.get(index.streams, child)) else {
+        let cid: u64 = int.widen(child)
+        let mut has_row = false
+        let mut row_parent = 0u32
+        let mut row_spawn = 0u64
+        if cid < dense_len {
+            if h.slots[cid].present {
+                has_row = true
+                row_parent = h.slots[cid].parent
+                row_spawn = h.slots[cid].spawn_ord
+            }
+        } else if let Some(row) = option.copied(map.get(index.streams, child)) {
+            has_row = true
+            row_parent = row.parent
+            row_spawn = row.spawn
+        }
+        if !has_row {
             problem(mut report, MissingChildStream, here, child, false)
             continue
         }
-        if row.parent != here.stream || row.spawn != spawn.ordinal {
+        if row_parent != here.stream || row_spawn != spawn.ordinal {
             problem(mut report, SpawnEntryMismatch, here, child, false)
-        } else if let Some(desc) = map.get(h.opaque, child) {
+        } else if has_opaque && option.is_some(map.get(h.opaque, child)) {
+            let desc = option.unwrap(map.get(h.opaque, child))
             if spawn.args[0] <= 16
                 && (
                     list.len(spawn.args) < 1 + list.len(desc)
@@ -435,57 +882,189 @@ fn link_units(index: Index, mut h: History, mut report: Report) {
                 ) {
                 problem(mut report, SpawnEntryMismatch, here, child, false)
             }
-        } else if let Some(entry) = map.get(h.entries, child) {
+        } else if cid < dense_len {
+            let entry_node = h.slots[cid].entry_node
+            if entry_node != NO_NODE {
+                if h.slots[cid].entry_data != spawn.args {
+                    problem(mut report, SpawnEntryMismatch, here, child, false)
+                }
+                if spawn.node >= entry_node {
+                    h.has_back_edge = true
+                }
+                edge(mut h.graph, spawn.node, entry_node)
+            }
+        } else if let Some(entry) = map.get(h.entries_sparse, child) {
             if entry.data != spawn.args {
                 problem(mut report, SpawnEntryMismatch, here, child, false)
+            }
+            if spawn.node >= entry.node {
+                h.has_back_edge = true
             }
             edge(mut h.graph, spawn.node, entry.node)
         }
     }
     for (child, delivered) in h.joins {
         let here = h.graph[delivered.node].at
-        if let Some(end) = map.get(h.endings, child) {
+        let cid: u64 = int.widen(child)
+        if cid < dense_len {
+            let end_node = h.slots[cid].end_node
+            if end_node != NO_NODE {
+                if h.slots[cid].end_data != delivered.data {
+                    problem(mut report, HelperEndMismatch, here, child, false)
+                }
+                if end_node >= delivered.node {
+                    h.has_back_edge = true
+                }
+                edge(mut h.graph, end_node, delivered.node)
+            } else if h.slots[cid].is_cut {
+                problem(mut report, HelperEndMismatch, here, child, true)
+            }
+        } else if let Some(end) = map.get(h.endings_sparse, child) {
             if end.data != delivered.data {
                 problem(mut report, HelperEndMismatch, here, child, false)
             }
+            if end.node >= delivered.node {
+                h.has_back_edge = true
+            }
             edge(mut h.graph, end.node, delivered.node)
-        } else if option.is_some(map.get(h.cut, child)) {
+        } else if stream_is_cut(h, child) {
             problem(mut report, HelperEndMismatch, here, child, true)
         }
     }
 }
 
+fn find_send(bucket: LaneSends, seq: u64) -> Option[View[Evidence]] in bucket {
+    if seq == bucket.first_seq {
+        return Some(view bucket.first)
+    }
+    if bucket.first_seq == 0 && seq >= 1 {
+        let idx = seq - 1
+        if idx < list.len(bucket.rest) {
+            return Some(view bucket.rest[idx])
+        }
+    }
+    if !map.is_empty(bucket.sparse) {
+        return map.get(bucket.sparse, seq)
+    }
+    None
+}
+
 fn link_items(index: Index, mut h: History, mut report: Report) {
+    if list.is_empty(h.items) {
+        return
+    }
+    let dense_len = list.len(h.slots)
     let mut fifo: Map[Lane, u64] = map.new()
+    let mut has_cur = false
+    let mut cur_lane: Lane = (0, 0, 0)
+    let mut cur_expected = 0u64
+    let mut cur_multi = false
+    let mut has_cached_send = false
+    let mut cached_send_lane: Lane = (0, 0, 0)
+    let mut cached_send_idx = NO_NODE
     for (lane, seq, item) in h.items {
         let sender = lane.0
         let here = h.graph[item.node].at
-        let Some(row) = option.copied(map.get(index.streams, sender)) else {
-            problem(mut report, UnmatchedTake, here, sender, false)
-            continue
+        if sender != 0 {
+            let sid: u64 = int.widen(sender)
+            let mut has_sender = false
+            let mut sender_flags = 0u8
+            if sid < dense_len {
+                if h.slots[sid].present {
+                    has_sender = true
+                    sender_flags = h.slots[sid].flags
+                }
+            } else if let Some(row) = option.copied(map.get(index.streams, sender)) {
+                has_sender = true
+                sender_flags = row.flags
+            }
+            if !has_sender {
+                problem(mut report, UnmatchedTake, here, sender, false)
+                continue
+            }
+            if sender_flags == 8 || sender_flags == 16 {
+                continue
+            }
         }
-        if row.flags == 8 || row.flags == 16 {
-            continue
+        let expected = if !has_cur {
+            has_cur = true
+            cur_lane = lane
+            cur_expected = 1
+            0u64
+        } else if lane.1 != cur_lane.1 {
+            cur_lane = lane
+            cur_expected = 1
+            cur_multi = false
+            0u64
+        } else if !cur_multi {
+            if lane == cur_lane {
+                let cur = cur_expected
+                cur_expected = cur + 1
+                cur
+            } else {
+                map.insert(mut fifo, cur_lane, cur_expected)
+                cur_multi = true
+                map.insert(mut fifo, lane, 1u64)
+                0u64
+            }
+        } else {
+            map.update_or_insert(
+                mut fifo,
+                lane,
+                0u64,
+                scoped fn(mut next: u64) -> u64 {
+                    let cur = next
+                    next = cur + 1
+                    cur
+                },
+            )
         }
-        let expected = option.unwrap_or(option.copied(map.get(fifo, lane)), 0u64)
         if seq != expected {
             problem(mut report, FifoOrderViolation, here, sender, false)
         }
-        map.insert(mut fifo, lane, expected + 1)
-        if let Some(send) = map.get(h.sends, (lane, seq)) {
-            if send.data != item.data {
-                problem(mut report, SendTakePayloadMismatch, here, sender, false)
-            }
-            edge(mut h.graph, send.node, item.node)
+        let lane_idx = if has_cached_send && lane == cached_send_lane {
+            cached_send_idx
         } else {
-            problem(mut report, UnmatchedTake, here, sender, option.is_some(map.get(h.cut, sender)))
+            let found = option.unwrap_or(option.copied(map.get(h.lane_ids, lane)), NO_NODE)
+            has_cached_send = true
+            cached_send_lane = lane
+            cached_send_idx = found
+            found
+        }
+        if lane_idx != NO_NODE {
+            if let Some(send) = find_send(h.sends_lanes[lane_idx], seq) {
+                if send.data != item.data {
+                    problem(mut report, SendTakePayloadMismatch, here, sender, false)
+                }
+                if send.node >= item.node {
+                    h.has_back_edge = true
+                }
+                edge(mut h.graph, send.node, item.node)
+            } else {
+                problem(mut report, UnmatchedTake, here, sender, stream_is_cut(h, sender))
+            }
+        } else {
+            problem(mut report, UnmatchedTake, here, sender, stream_is_cut(h, sender))
         }
     }
 }
 
 fn check_refs(index: Index, at: Position, refs: List[Bytes], mut report: Report) {
-    for digest in refs {
-        if option.is_none(map.get(index.blob_index, digest)) {
+    let n = list.len(refs)
+    if n == 0 {
+        return
+    }
+    let mut has_ok = false
+    let mut ok_idx = 0u64
+    for i in 0u64 .. n {
+        let digest = view refs[i]
+        if has_ok && digest == refs[ok_idx] {
+            continue
+        }
+        if option.is_some(map.get(index.blob_index, digest)) {
+            has_ok = true
+            ok_idx = i
+        } else {
             witness(
                 mut report,
                 Witness(kind: MissingBlob, at, related: BLOB, digest: clone(digest)),
@@ -495,21 +1074,48 @@ fn check_refs(index: Index, at: Position, refs: List[Bytes], mut report: Report)
     }
 }
 
-fn blob_refs(data: Bytes) -> Result[List[Bytes], Fault] {
+fn blob_ref_offsets(data: Bytes, mut offsets: List[u64]) -> Result[(), Fault] {
+    list.clear(mut offsets)
     let mut at = 0u64
-    let mut refs: List[Bytes] = []
     let _ = varint(data, mut at)?
     owners(data, mut at)?
-    value_body(data, mut at, false, mut refs)?
+    let _ = skip_field(data, mut at)?
+    let count = varint(data, mut at)?
+    for _ in 0u64 .. count {
+        let tag = flag(data, mut at, 2)?
+        if tag == 0 {
+            let _ = skip_field(data, mut at)?
+        } else if tag == 2 {
+            skip_descriptor(data, mut at)?
+        } else {
+            let kind = octet(data, mut at)?
+            if kind == 1 {
+                let _ = read_origin(data, mut at)?
+                let hash_at = at
+                skip_fixed(data, mut at, 32)?
+                list.push(mut offsets, hash_at)
+            } else {
+                snapshot(data, mut at, kind)?
+            }
+        }
+    }
     if at != list.len(data) {
         return Error(Corrupt)
+    }
+    Ok(())
+}
+
+fn blob_refs(data: Bytes) -> Result[List[Bytes], Fault] {
+    let mut offsets: List[u64] = []
+    blob_ref_offsets(data, mut offsets)?
+    let mut refs: List[Bytes] = list.with_capacity(list.len(offsets))
+    for off in offsets {
+        list.push(mut refs, clone(list.slice(data, off, off + 32)))
     }
     Ok(take refs)
 }
 
 fn check_blobs(index: Index, mut report: Report) {
-    let mut graph: Graph = []
-    let mut ids: Map[Bytes, u64] = map.new()
     for digest in index.bad_hashes {
         witness(
             mut report,
@@ -522,25 +1128,55 @@ fn check_blobs(index: Index, mut report: Report) {
             false,
         )
     }
-    for i in 0u64 .. list.len(index.blobs) {
-        let v = vertex(mut graph, Position(stream: BLOB, frame: i + 1))
-        map.insert(mut ids, clone(index.blobs[i].digest), v)
+    let count = list.len(index.blobs)
+    if count == 0 {
+        return
     }
-    for i in 0u64 .. list.len(index.blobs) {
+    let mut offsets: List[u64] = []
+    let mut edges: List[(u64, u64)] = []
+    let mut self_cycle = false
+    for i in 0u64 .. count {
         let entry = view index.blobs[i]
         if entry.kind != 1 {
             continue
         }
-        let Ok(refs) = blob_refs(entry.body) else {
-            problem(mut report, CorruptStream, graph[i].at, BLOB, false)
+        let at = Position(stream: BLOB, frame: i + 1)
+        if let Error(_) = blob_ref_offsets(entry.body, mut offsets) {
+            problem(mut report, CorruptStream, at, BLOB, false)
             continue
         }
-        check_refs(index, graph[i].at, refs, mut report)
-        for digest in refs {
-            if let Some(v) = option.copied(map.get(ids, digest)) {
-                edge(mut graph, i, v)
+        for off in offsets {
+            let digest = list.slice(entry.body, off, off + 32)
+            if let Some(v) = option.copied(map.get(index.blob_index, digest)) {
+                if index.blobs[v].kind == 1 {
+                    if v == i {
+                        self_cycle = true
+                    } else {
+                        list.push(mut edges, (i, v))
+                    }
+                }
+            } else {
+                witness(
+                    mut report,
+                    Witness(kind: MissingBlob, at, related: BLOB, digest: clone(digest)),
+                    index.cut_blobs,
+                )
             }
         }
+    }
+    if self_cycle {
+        problem(mut report, BlobCycle, Position(stream: BLOB, frame: 0), BLOB, false)
+        return
+    }
+    if list.len(edges) < 2 {
+        return
+    }
+    let mut graph: Graph = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let _ = vertex(mut graph, Position(stream: BLOB, frame: i + 1))
+    }
+    for (u, v) in edges {
+        edge(mut graph, u, v)
     }
     let order = order_graph(mut graph)
     if list.len(order) < list.len(graph) {
@@ -550,17 +1186,158 @@ fn check_blobs(index: Index, mut report: Report) {
 
 type Retained = Discard | KeepFrames(Map[u32, List[Frame]]) | KeepRefs(Map[u32, List[Bytes]])
 
+fn find_block_index(blocks: List[Block], offset: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(blocks)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if blocks[mid].offset < offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn process_stream(
+    b: Bytes,
+    index: Index,
+    stream: u32,
+    group: List[Block],
+    block: u64,
+    mut h: History,
+    mut report: Report,
+    mut retained: Retained,
+    mut refs: List[Bytes],
+    mut frames: List[Frame],
+) -> Result[(), Fault] {
+    let mut cut = index.blocks[block].flags != 2
+    let mut sequence = 0u64
+    if let Error(why) = read_frames(b, group, stream, mut refs, mut frames, mut sequence, false) {
+        let failed = if sequence + 1 == list.len(group) {
+            block
+        } else {
+            find_block_index(index.blocks, group[sequence].offset)
+        }
+        if why == ZeroRepeat {
+            let frame = list.len(frames) -
+                (
+                    if stream == 0 {
+                        0u64
+                    } else {
+                        1u64
+                    }
+                )
+            problem(mut report, InvalidRepeatCount, Position(stream, frame), stream, false)
+            let _ = list.pop(mut frames)
+        }
+        if let UnsupportedFrame(tag) = why {
+            return Error(UnsupportedFrame(tag))
+        }
+        cut = true
+        list.push(mut report.gaps, Gap(kind: Unreadable, stream, block: failed))
+    } else if cut {
+        list.push(mut report.gaps, Gap(kind: Truncated, stream, block))
+    }
+    if cut {
+        let sid: u64 = int.widen(stream)
+        if sid < list.len(h.slots) {
+            h.slots[sid].is_cut = true
+        } else if stream == 0 {
+            h.root_cut = true
+        } else {
+            map.insert(mut h.cut_sparse, stream, true)
+        }
+    } else {
+        report.sealed += 1
+    }
+    check_refs(index, Position(stream, frame: 0), refs, mut report)
+    if let Error(_) = record_unit(stream, frames, mut h, mut report) {
+        if !cut {
+            problem(mut report, CorruptStream, Position(stream, frame: 0), stream, false)
+        }
+    }
+    if let KeepFrames(mut rows) = retained {
+        map.insert(mut rows, stream, replace(mut frames, []))
+        list.clear(mut refs)
+    } else if let KeepRefs(mut rows) = retained {
+        list.clear(mut frames)
+        if !list.is_empty(refs) {
+            map.insert(mut rows, stream, replace(mut refs, []))
+        }
+    } else {
+        list.clear(mut frames)
+        list.clear(mut refs)
+    }
+    Ok(())
+}
+
 fn collect_streams(
     b: Bytes,
     index: Index,
     mut h: History,
     mut report: Report,
     mut retained: Retained,
-) -> Result[(), Fault] {
-    let mut groups: Map[u32, List[Block]] = map.new()
-    map.reserve(mut groups, map.len(index.streams))
-    let mut numbers: Map[(u32, u64), u64] = map.new()
-    for i in 0u64 .. list.len(index.blocks) {
+) -> Result[List[StreamChain], Fault] {
+    let stream_count = map.len(index.streams)
+    let n_blocks = list.len(index.blocks)
+    if stream_count == 1 {
+        let mut has_blob = false
+        for i in 0u64 .. n_blocks {
+            if index.blocks[i].stream == BLOB {
+                has_blob = true
+                break
+            }
+        }
+        let mut refs: List[Bytes] = []
+        let mut frames: List[Frame] = []
+        if !has_blob {
+            process_stream(
+                b,
+                index,
+                0,
+                index.blocks,
+                n_blocks - 1,
+                mut h,
+                mut report,
+                mut retained,
+                mut refs,
+                mut frames,
+            )?
+            return Ok([])
+        }
+        let mut group: List[Block] = list.with_capacity(n_blocks)
+        let mut last = 0u64
+        for i in 0u64 .. n_blocks {
+            let loc = index.blocks[i]
+            if loc.stream == BLOB {
+                if loc.flags == 4 {
+                    list.push(mut report.gaps, Gap(kind: Truncated, stream: BLOB, block: i))
+                }
+                continue
+            }
+            list.push(mut group, loc)
+            last = i
+        }
+        process_stream(
+            b,
+            index,
+            0,
+            group,
+            last,
+            mut h,
+            mut report,
+            mut retained,
+            mut refs,
+            mut frames,
+        )?
+        return Ok([])
+    }
+    let mut chains: List[StreamChain] = list.with_capacity(stream_count)
+    let mut next_block: List[u64] = list.filled(n_blocks, 0u64)
+    let mut sparse_slot: Map[u32, u64] = map.new()
+    for i in 0u64 .. n_blocks {
         let loc = index.blocks[i]
         if loc.stream == BLOB {
             if loc.flags == 4 {
@@ -568,12 +1345,34 @@ fn collect_streams(
             }
             continue
         }
-        add_block(mut groups, loc)
-        map.insert(mut numbers, (loc.stream, loc.sequence), i)
+        let sid: u64 = int.widen(loc.stream)
+        if loc.sequence == 0 {
+            let slot = list.len(chains)
+            list.push(mut chains, StreamChain(stream: loc.stream, first: i, last: i, count: 1))
+            if sid < stream_count {
+                h.slots[sid].chain_slot = slot
+            } else {
+                map.insert(mut sparse_slot, loc.stream, slot)
+            }
+        } else {
+            let slot = if sid < stream_count {
+                h.slots[sid].chain_slot
+            } else {
+                option.unwrap(option.copied(map.get(sparse_slot, loc.stream)))
+            }
+            let prev = chains[slot].last
+            next_block[prev] = i
+            chains[slot].last = i
+            chains[slot].count += 1
+        }
     }
-    for take (stream, group) in groups {
-        let loc = group[0]
-        let block = option.unwrap(option.copied(map.get(numbers, (stream, list.len(group) - 1))))
+    let mut group: List[Block] = []
+    let mut refs: List[Bytes] = []
+    let mut frames: List[Frame] = []
+    for chain in chains {
+        let stream = chain.stream
+        let loc = index.blocks[chain.first]
+        let block = chain.last
         if loc.flags == 8 || loc.flags == 16 {
             let kind = if loc.flags == 8 {
                 Opaque
@@ -591,54 +1390,26 @@ fn collect_streams(
             }
             continue
         }
-        let mut refs: List[Bytes] = []
-        let mut frames: List[Frame] = []
-        let mut cut = index.blocks[block].flags != 2
-        let mut sequence = 0u64
-        if let Error(
-            why,
-        ) = read_frames(b, group, stream, mut refs, mut frames, mut sequence, false) {
-            let failed = option.unwrap(option.copied(map.get(numbers, (stream, sequence))))
-            if why == ZeroRepeat {
-                let frame = list.len(frames) -
-                    (
-                        if stream == 0 {
-                            0u64
-                        } else {
-                            1u64
-                        }
-                    )
-                problem(mut report, InvalidRepeatCount, Position(stream, frame), stream, false)
-                let _ = list.pop(mut frames)
-            }
-            if let UnsupportedFrame(tag) = why {
-                return Error(UnsupportedFrame(tag))
-            }
-            cut = true
-            list.push(mut report.gaps, Gap(kind: Unreadable, stream, block: failed))
-        } else if cut {
-            list.push(mut report.gaps, Gap(kind: Truncated, stream, block))
+        list.clear(mut group)
+        let mut k = chain.first
+        for _ in 0u64 .. chain.count {
+            list.push(mut group, index.blocks[k])
+            k = next_block[k]
         }
-        if cut {
-            map.insert(mut h.cut, stream, true)
-        } else {
-            report.sealed += 1
-        }
-        check_refs(index, Position(stream, frame: 0), refs, mut report)
-        if let Error(_) = record_unit(stream, frames, mut h, mut report) {
-            if !cut {
-                problem(mut report, CorruptStream, Position(stream, frame: 0), stream, false)
-            }
-        }
-        if let KeepFrames(mut rows) = retained {
-            map.insert(mut rows, stream, take frames)
-        } else if let KeepRefs(mut rows) = retained {
-            if !list.is_empty(refs) {
-                map.insert(mut rows, stream, take refs)
-            }
-        }
+        process_stream(
+            b,
+            index,
+            stream,
+            group,
+            block,
+            mut h,
+            mut report,
+            mut retained,
+            mut refs,
+            mut frames,
+        )?
     }
-    Ok(())
+    Ok(take chains)
 }
 
 pub fn verify(b: Bytes) -> Result[Report, Fault] {
@@ -679,19 +1450,28 @@ fn verify_collect(b: Bytes, index: Index, mut retained: Retained) -> Result[Repo
         }
         list.push(mut report.gaps, Gap(kind, stream, block))
     }
-    let mut h = history()
+    let mut h = history(index)
     check_blobs(index, mut report)
-    collect_streams(b, index, mut h, mut report, mut retained)?
-    link_units(index, mut h, mut report)
+    let chains = collect_streams(b, index, mut h, mut report, mut retained)?
+    link_units(index, chains, mut h, mut report)
     link_items(index, mut h, mut report)
-    link_reads(mut h.graph, h.registers, mut report)
-    let order = order_graph(mut h.graph)
-    if list.len(order) != list.len(h.graph) {
-        let cycle = shortest_cycle(h.graph)
-        problem(mut report, CausalCycle, cycle[0], cycle[0].stream, false)
-        report.cycle = take cycle
-    } else {
-        check_versions(h.graph, order, h.registers, mut report)
+    if !list.is_empty(h.registers.reads) {
+        link_reads(mut h.graph, h.registers, mut report)
+        let order = order_graph(mut h.graph)
+        if list.len(order) != list.len(h.graph) {
+            let cycle = shortest_cycle(h.graph)
+            problem(mut report, CausalCycle, cycle[0], cycle[0].stream, false)
+            report.cycle = take cycle
+        } else {
+            check_versions(h.graph, order, h.registers, mut report)
+        }
+    } else if h.has_back_edge {
+        let order = order_graph(mut h.graph)
+        if list.len(order) != list.len(h.graph) {
+            let cycle = shortest_cycle(h.graph)
+            problem(mut report, CausalCycle, cycle[0], cycle[0].stream, false)
+            report.cycle = take cycle
+        }
     }
     Ok(take report)
 }
@@ -704,12 +1484,26 @@ pub type ReplayStop: key {
 }
 
 fn path_to(index: Index, stream: u32) -> String {
-    for row in named_units(index) {
-        if row.unit.stream == stream {
-            return clone(row.name)
-        }
+    if !map.contains(index.streams, stream) {
+        return "?.\(stream)"
     }
-    "?.\(stream)"
+    if stream == 0 {
+        return "root"
+    }
+    let mut up: List[u64] = []
+    let mut next = stream
+    while next != 0 {
+        let Some(row) = option.copied(map.get(index.streams, next)) else {
+            return "?.\(stream)"
+        }
+        list.push(mut up, row.spawn)
+        next = row.parent
+    }
+    let mut name = "root"
+    while let Some(spawn) = list.pop(mut up) {
+        string.push(mut name, ".\(spawn)")
+    }
+    take name
 }
 
 /// A missing helper is named by its parent's successful spawns. Stream
