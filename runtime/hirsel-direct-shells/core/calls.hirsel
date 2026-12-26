@@ -6,35 +6,41 @@ pub fn hirsel_core_drop_call(ctx: u64, id: u64) noalloc {
 }
 
 @private_kernel
+fn commit_reply(at: u64) noalloc {
+    let row = rt.borrow_mut(RequestRow, at)
+    if row.lifecycle == request_shared() {
+        row.completion = hirsel_core_dest_id()
+    }
+    rt.atomic_store8(at + rt.offset_of(RequestRow, lifecycle), rt.u64(request_answered()), Release)
+}
+
+@private_kernel
 fn drop_call(ctx: u64, id: u64) noalloc {
-    let kind = rt.stack_alloc(8, 8)
-    let link = find_call(ctx, 0, id, kind)
+    let link = call_link(ctx, 0, id)
     if link != 0 {
         let p = rt.load64(link)
-        let row = rt.borrow_mut(RequestRow, p)
-        let waiter = row.waiter
-        let word = row.wake
-        if row.completion != 0 {
-            row.completion = hirsel_core_dest_id()
-        }
+        let row = rt.borrow(RequestRow, p)
         c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
-        if row.reply == 0 {
+        if port_owned(row.lifecycle) {
             c_void.hirsel_core_free(p, 0)
-        } else if rt.load64(kind) == 6 && rt.load64(p + 16) != 8 {
-            rt.store64(row.reply + 8, 5)
-            rt.store64(row.reply, 1)
-        } else if row.dst != 0 && row.length == 0xffffffffffffffff {
-            rt.store64(row.reply + 8, 4)
-            rt.store64(row.reply, 1)
-        } else if rt.load64(p + 16) == 8 {
-            rt.store64(row.reply, 0)
         } else {
-            if rt.load64(row.reply + 8) == 0 {
+            if row.port_kind == 6u8 {
+                rt.store64(row.reply + 8, 5)
+                rt.store64(row.reply, 1)
+            } else if row.port_kind == 5u8 {
                 rt.store64(row.reply + 8, 4)
+                rt.store64(row.reply, 1)
+            } else if rt.load64(p + rt.offset_of(RequestRow, words)) == 8 {
+                rt.store64(row.reply, 0)
+            } else {
+                if rt.load64(row.reply + 8) == 0 {
+                    rt.store64(row.reply + 8, 4)
+                }
+                rt.store64(row.reply, 1)
             }
-            rt.store64(row.reply, 1)
+            commit_reply(p)
+            c_void.hirsel_core_call_wake(row.waiter, row.wake)
         }
-        c_void.hirsel_core_call_wake(waiter, word)
     }
 }
 
@@ -87,10 +93,12 @@ pub fn hirsel_core_port_fill(
             left
         }
         let link_read = cell.kind == 5 && rt.load64(rt.load64(link) + 16) == 29
-        if count == 0 || (link_read && n > left) {
+        if (row.dst_mode != dst_bytes() && row.dst_mode != dst_packets())
+            || count == 0
+            || (link_read && n > left) {
             success(0, 0)
         } else if count > available {
-            if cell.kind == 6 && udp_receiving(rt.load64(link)) {
+            if row.dst_mode == dst_packets() {
                 fill_refusal(count, available)
             } else {
                 no_room(ctx, site, count, available)
@@ -132,14 +140,21 @@ pub fn hirsel_core_port_reply(
         let at = rt.load64(link)
         let row = rt.borrow_mut(RequestRow, at)
         let port = c.hirsel_core_provider_locked(ctx, served)
-        let kind = rt.load64(port + rt.offset_of(Cell, kind))
+        let kind = rt.u64(row.port_kind)
         let op = rt.load64(at + 16)
         // The caller cannot leave its row before this lock is released.
         let waiter = row.waiter
         let word = row.wake
-        let answer = if row.reply == 0 {
-            let notice = (kind == 5 && op == 20) || (kind == 6 && op == 8) || (kind == 7 && op == 5)
-            drop_call(ctx, id)
+        let owned = port_owned(row.lifecycle)
+        let cancelled = row.lifecycle == request_waiting()
+            && (
+                c.hirsel_core_cancel_visible(waiter) != 0u8
+                    || (row.timer != 0 && rt.atomic_load64(row.timer + 24, Acquire) >= row.deadline)
+            )
+        c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
+        let answer = if owned {
+            let notice = row.lifecycle == request_notice()
+            c_void.hirsel_core_free(at, 0)
             if notice && tag != 0 {
                 refused(ctx, site)
             } else {
@@ -152,27 +167,18 @@ pub fn hirsel_core_port_reply(
                     0,
                 )
             }
-        } else if word != 0
-            && waiter != 0
-            && (
-                c.hirsel_core_cancel_visible(waiter) != 0u8
-                    || (row.timer != 0 && rt.atomic_load64(row.timer + 24, Acquire) >= row.deadline)
-            ) {
+        } else if cancelled {
             // Cancellation or a virtual deadline can precede this reply while the
             // caller still owns the row. Consume the Call and leave the reply
             // uncommitted.
-            c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
             success(1, 0)
         } else if kind == 7 {
-            c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
             exec_reply(ctx, port, at, tag, a, b, d, e, site)
         } else if kind == 5 {
-            c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
             dir_reply(ctx, port, at, tag, a, b, d, e, site)
         } else if kind == 6
-            && ((op == 6 && tag == 11) || (op == 27 && tag == 19) || (op == 28 && tag == 11))
-            && row.room != 0
-            && row.room != 253
+            && row.receipt_bytes != 0u8
+            && ((op == 27 && tag == 19) || (op != 27 && tag == 11))
             && !tls_negotiated(
                 rt.load64(at + 64),
                 if op == 27 {
@@ -183,35 +189,31 @@ pub fn hirsel_core_port_reply(
                     1 - rt.load64(at + 48)
                 },
                 rt.load64(row.dst),
-                if op == 28 && row.written > 10 {
-                    10
+                if op == 28 && row.written > rt.u64(row.receipt_bytes) {
+                    rt.u64(row.receipt_bytes)
                 } else {
                     row.written
                 },
             ) {
-            c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
             rt.store64(row.reply + 8, 9)
             rt.store64(row.reply + 16, 11)
             rt.store64(row.reply, 1)
             success(0, 0)
         } else if kind == 6 && !net_answer(port, at, tag, a, b, d, e, f, g) {
-            c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
-            if row.completion != 0 {
-                row.completion = hirsel_core_dest_id()
-            }
             rt.store64(row.reply + 8, 5)
             rt.store64(row.reply, 1)
             refused(ctx, site)
         } else {
             let reply = [tag, a, b, d, e, f, g]
             rt.copy(row.reply, rt.ptr(reply), 56)
-            if row.completion != 0 {
-                row.completion = hirsel_core_dest_id()
-            }
-            c_void.hirsel_core_index_unlink(c.hirsel_core_call_index(ctx), link)
             success(0, 0)
         }
-        c_void.hirsel_core_call_wake(waiter, word)
+        if !owned {
+            if !cancelled {
+                commit_reply(at)
+            }
+            c_void.hirsel_core_call_wake(waiter, word)
+        }
         answer
     }
     unlock_calls(ctx)
@@ -243,7 +245,9 @@ fn resolve_answer(dst: u64, written: u64, tag: u64, value: u64) -> bool noalloc 
 
 @private_kernel
 fn tls_negotiated(profile: u64, trust: u64, receipt: u64, n: u64) -> bool noalloc {
-    if n != 10 || rt.load16(receipt) != profile || rt.load8(receipt + 8) != trust + 1 {
+    if n != rt.u64(tls_receipt_bytes())
+        || rt.load16(receipt) != profile
+        || rt.load8(receipt + 8) != trust + 1 {
         false
     } else {
         let version = rt.load16(receipt + 2)
@@ -269,7 +273,7 @@ fn fresh_net_id(port: u64, id: u64) -> bool noalloc {
     while valid && i < table.extent_bytes {
         let slot = table.slots + i
         valid = rt.load64(slot) == 0 || rt.load64(slot + 8) != id
-        i = i + 32
+        i = i + bytes[NetPortSlot]
     }
     valid
 }
@@ -330,7 +334,7 @@ fn net_answer(
         } else {
             tag == 3 && c.hirsel_core_tls_check_hello(row.dst, a, row.written)
         }
-    } else if op != 6 && op != 27 && op != 28 {
+    } else if op != 6 && op != 27 && op != 28 && op != 30 {
         true
     } else if tag == 1 {
         a >= 1 && a <= 9
@@ -357,7 +361,7 @@ fn net_answer(
                     || c.hirsel_core_tls_check_verified(
                         row.waiter,
                         row.data,
-                        row.written - (row.room - 253),
+                        row.written - rt.u64(row.receipt_bytes),
                     )
             )
     }

@@ -1849,7 +1849,7 @@ The optional kind 13 grant (mask bit 13, handle 14) requires one
 `OsConfig.exec_bindings` entry and a trusted `exec_ops` table. The runtime
 refuses startup when this grant lacks its loader. The table is three
 machine words, version `0x31434558454c5248`, `prepare` and `finish`.
-The [private declarations](bare/imports.inc) describe the layouts. The
+The [Direct ABI](direct_abi.inc) and [loader plan](../hirsel-exec-loader/plan.hirsel) describe the layouts. The
 ordinary Network and Sim export tables are unchanged.
 
 When the mask holds this grant, each run entry checks it with

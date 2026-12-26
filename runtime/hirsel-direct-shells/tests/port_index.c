@@ -26,6 +26,12 @@ extern Outcome hirsel_core_poll_port(Word, Word, Word);
 extern Outcome hirsel_core_port_next(Word, Word, Word);
 extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
 extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+typedef struct { void *data; Word len, cap; } Buffer;
+extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_call_payload_prefix(Word, Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 extern void hirsel_core_drop_call(Word, Word);
 extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
@@ -72,6 +78,57 @@ static uint8_t connect_peer(Word ctx, Word *result, Word *input) {
     Outcome r = hirsel_core_host_connect(ctx, *input, 0, 0, 0x7f000001, 443, 0, 0, 0, 0);
     *result = r.error;
     return r.status;
+}
+
+typedef struct { Word port, clock, profile, chain; } Handshake;
+
+static uint8_t handshake_caller(Word ctx, Word *result, Word *input) {
+    Handshake h = *(Handshake *)input;
+    Buffer name = {"alpha", 5, 0}, alpn = {"h2", 2, 0}, chain = {"cert", h.chain, 0};
+    Word words[9] = {6, 77, name.len, alpn.len, 1, chain.len, h.profile};
+    Word fields[] = {(Word)&name, (Word)&alpn, 0, 1, (Word)&chain}, reply[7] = {0};
+    uint8_t status = hirsel_core_serve(ctx, h.port, 6, words, (Word)fields, reply, h.clock, 20, 0);
+    if (h.clock) assert(status == 3);
+    else assert(status == 0 && reply[0] == 1 && reply[1] == 7);
+    *result = 1;
+    return 0;
+}
+
+static void withdraw_handshakes(Word ctx, Word port, Value word) {
+    Value input = {sizeof(Handshake), 8, sizeof(Handshake), 0};
+    for (unsigned i = 0; i < 8; ++i) {
+        Outcome clock = hirsel_core_provide_clock(ctx, 10, 0, 0);
+        Handshake h = {port, i & 1 ? ok(clock) : 0, i & 2 ? 0x100 : 0, i & 4 ? 4 : 0};
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, (Word *)&h, handshake_caller, (Layout){input, word}, 0);
+        assert(s.task && !s.status);
+        Word call = ok(hirsel_core_port_next(ctx, port, 0));
+        Word expected[11] = {h.chain ? 30 : 6, 77, 5, 2, 1, h.chain, h.profile};
+        for (Word k = 0; k < 11; ++k)
+            assert(ok(hirsel_core_call_word(ctx, call, k, 0)) == expected[k]);
+        char data[8] = {0};
+        Buffer out = {data, 0, sizeof data};
+        assert(ok(hirsel_core_call_payload_prefix(ctx, call, 1, 2, &out, 0)) == 3);
+        assert(out.len == 2 && data[0] == 'a' && data[1] == 'l');
+        if (h.chain) {
+            assert(!ok(hirsel_core_call_payload(ctx, call, 4, &out, 0)));
+            assert(out.len == 6 && data[2] == 'c' && data[5] == 't');
+        }
+        if (h.clock) ok(hirsel_core_clock_advance_to(ctx, clock.written, 20, 0));
+        else hirsel_core_cancel(ctx, s.task);
+        Word result = 0;
+        Join j = hirsel_core_join(ctx, s.task, &result, 0);
+        assert(!j.status && !j.kind && result == 1);
+        for (Word k = 0; k < 11; ++k)
+            assert(ok(hirsel_core_call_word(ctx, call, k, 0)) == expected[k]);
+        out.len = 0;
+        for (Word field = 0; field <= 4; ++field)
+            assert(!ok(hirsel_core_call_payload(ctx, call, field, &out, 0)) && out.len == 0);
+        out.len = sizeof data;
+        assert(!ok(hirsel_core_port_fill(ctx, port, call, &out, 0)));
+        assert(ok(hirsel_core_port_reply(ctx, port, call, 11, 0, 0, 0, 0, 0, 0, 0)) == 1);
+        refused(ctx, hirsel_core_call_word(ctx, call, 0, 0));
+        hirsel_core_hostfile_drop(ctx, clock.written);
+    }
 }
 
 static void withdraw_caller(Word ctx, Word port, Value word) {
@@ -136,6 +193,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     printf("%d indexed handle rounds in %.3f ms CPU\n", Count * 64,
            1000.0 * (clock() - start) / CLOCKS_PER_SEC);
     withdraw_caller(ctx, ports[0], word);
+    withdraw_handshakes(ctx, ports[0], word);
     assert(ok(hirsel_core_port_reply(ctx, ports[1], calls[2], 0, 0, 0, 0, 0, 0, 0, 0)) == 1);
     refused(ctx, hirsel_core_call_word(ctx, calls[2], 0, 0));
     refused(ctx, hirsel_core_poll_port(ctx, UINT64_MAX, 0));

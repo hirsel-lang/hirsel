@@ -62,6 +62,22 @@ fn request_cancel(ctx: u64, typed: bool, site: u64) -> u8 noalloc {
 }
 
 @private_kernel
+fn awaiting_reply(at: u64) -> bool noalloc {
+    rt.atomic_load8(at + rt.offset_of(RequestRow, lifecycle), Acquire) == rt.u64(request_waiting())
+}
+
+@private_kernel
+fn detach_request(saved: u64, at: u64) noalloc {
+    let prefix = rt.offset_of(RequestRow, lifecycle)
+    if saved != at {
+        rt.copy(saved, at, prefix)
+    }
+    rt.zero(saved + prefix, bytes[RequestRow] - prefix)
+    let row = rt.borrow_mut(RequestRow, saved)
+    row.lifecycle = request_withdrawn()
+}
+
+@private_kernel
 fn wait_request(
     ctx: u64,
     p: u64,
@@ -73,7 +89,6 @@ fn wait_request(
 ) -> u8 noalloc {
     let cell = rt.borrow(Cell, p)
     let row = rt.borrow(RequestRow, at)
-    let reply = row.reply
     let word = row.wake
     let timer = row.timer
     let deadline = row.deadline
@@ -82,9 +97,7 @@ fn wait_request(
         arm(timer, ticket, deadline, ctx)
     }
     let mut status = request_cancel(ctx, typed, site)
-    while rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff
-        && status == 0u8
-        && cell.closed == 0 {
+    while awaiting_reply(at) && status == 0u8 && cell.closed == 0 {
         if (
             timer != 0
                 && (clock_withdrawn(timer) || rt.atomic_load64(timer + 24, Acquire) >= deadline)
@@ -97,7 +110,7 @@ fn wait_request(
             rt.fence(SeqCst)
             if rt.load64(queue(ctx)) == 0 && rt.borrow(DirectContext, ctx).task == 0 {
                 status = 2u8
-            } else if rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff
+            } else if awaiting_reply(at)
                 && rt.atomic_load64(p + rt.offset_of(Cell, closed), Acquire) == 0 {
                 if live_clock {
                     // Host time can still end this call, so the run
@@ -117,7 +130,7 @@ fn wait_request(
                 }
             }
         }
-        if status == 0u8 && rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+        if status == 0u8 && awaiting_reply(at) {
             status = if timer != 0 && rt.atomic_load64(ticket + 16, Acquire) == 1 {
                 3u8
             } else {
@@ -133,59 +146,49 @@ fn wait_request(
 }
 
 @private_kernel
-fn finish_request(
-    ctx: u64,
-    p: u64,
-    at: u64,
-    kind: u64,
-    words: u64,
-    op: u64,
-    payload: u64,
-    site: u64,
-    result: u8,
-) -> u8 noalloc {
+fn finish_request(ctx: u64, p: u64, at: u64, site: u64, result: u8) -> u8 noalloc {
     let cell = rt.borrow_mut(Cell, p)
     let row = rt.borrow(RequestRow, at)
     let reply = row.reply
+    let kind = rt.u64(row.port_kind)
+    let op = rt.load64(at + rt.offset_of(RequestRow, words))
     let dir = kind == 5
     let net = kind == 6
     let exec = kind == 7
     let dir_close = 18
-    let udp_recv = 23
-    let udp_try_recv = 29
     let handshake = 6
     let verify = 28
+    let presenting = 30
     let mut status = result
     let mutex = rt.borrow(DirectContext, ctx).root + rt.offset_of(DirectContext, providers_lock)
     let mut saved = 0
     lock(mutex)
-    if row.id != 0 && rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+    if row.id != 0 && awaiting_reply(at) {
         unlock(mutex)
         saved = block(ctx, 0, bytes[RequestRow], 8, 0)
-        rt.zero(saved, bytes[RequestRow])
         lock(mutex)
     }
-    if dir && rt.load64(words) == dir_close {
+    if dir && op == dir_close {
         rt.store64(reply + 40, row.id)
     }
-    if net && (op == udp_recv || op == udp_try_recv) {
-        cell.staged_bytes = cell.staged_bytes - 64 * rt.load64(payload + 16)
+    if row.dst_mode == dst_packets() {
+        cell.staged_bytes = cell.staged_bytes - 64 * rt.load64(row.dst + 16)
     }
     if row.room != 0 {
         cell.staged_bytes = cell.staged_bytes - row.written
         // Secured uses all four trailing reply words for the peer digest.
-        if !dir && !(net && (op == handshake || op == verify)) {
+        if !dir && !(net && (op == handshake || op == verify || op == presenting)) {
             rt.store64(reply + 48, row.written)
         }
     }
-    if rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+    if awaiting_reply(at) {
         unlink_request(p + rt.offset_of(Cell, pending), at)
         if row.id != 0 {
             let slot = hirsel_core_call_index(ctx)
             let link = hirsel_core_index_get(slot, row.id, 0)
             if link != 0 && rt.load64(link) == at {
                 // The server can still inspect the operation after withdrawal. No borrowed pointers survive.
-                rt.copy(saved, at, rt.offset_of(RequestRow, data))
+                detach_request(saved, at)
                 rt.store64(link, saved)
                 set_incoming(slot, row.next, saved)
                 saved = 0
@@ -270,6 +273,7 @@ fn serve_request(
             // itself be waiting for this task to finish before taking it.
             let notice = block(ctx, 0, bytes[RequestRow], 8, 0)
             rt.zero(notice, bytes[RequestRow])
+            stage_notice(notice, 6u8, dst_none(), 0)
             rt.copy(notice + rt.offset_of(RequestRow, words), words, 24)
             if rt.borrow(DirectContext, ctx).test_run != 0 {
                 test_port_issue(ctx, p, notice, 0, 0)
@@ -287,6 +291,8 @@ fn serve_request(
             let at = rt.stack_alloc(bytes[RequestRow], 8)
             rt.zero(at, bytes[RequestRow])
             let row = rt.borrow_mut(RequestRow, at)
+            row.port_kind = rt.u8(kind)
+            row.lifecycle = request_waiting()
             let wide = net && (op == udp_bind || op == connect_with || op == listen_with)
             let size = if wide {
                 88
@@ -301,11 +307,9 @@ fn serve_request(
             } else if exec {
                 stage_exec_request(at, op, words, payload, reply)
             } else if payload != 0 {
-                row.data = rt.load64(payload)
-                row.length = rt.load64(payload + 8)
+                stage_bytes(at, payload)
             }
             row.reply = reply
-            rt.store64(reply, 0xffffffffffffffff)
             let word = rt.stack_alloc(24, 8)
             rt.zero(word, 24)
             row.waiter = ctx
@@ -318,7 +322,7 @@ fn serve_request(
             append_request(ctx, p, at)
             progress(ctx)
             let result = wait_request(ctx, p, at, clock, live_clock, exec || net, site)
-            status = finish_request(ctx, p, at, kind, words, op, payload, site, result)
+            status = finish_request(ctx, p, at, site, result)
         }
     }
     hirsel_core_provider_unpin(timer)

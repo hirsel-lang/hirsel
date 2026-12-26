@@ -1,6 +1,9 @@
 // An opened Dir's row can move once unlocked, so its reader uses the copy in
 // `out`. The caller unpins the port. The id of a withdrawn port is not found.
-struct FoundDir { port: u64, handle: DirHandle }
+type FoundDir {
+    port: u64,
+    handle: DirHandle
+}
 
 @private_kernel
 fn dir_slot(ctx: u64, key: u64, out: u64) -> u64 noalloc {
@@ -36,16 +39,16 @@ fn append_request(ctx: u64, p: u64, at: u64) noalloc {
     lock(mutex)
     let closed = rt.borrow(Cell, p).closed
     // Only a caller that waits here may join the list of a withdrawn port.
-    let lost = closed >= 2 && row.wake == 0
+    let lost = closed >= 2 && row.lifecycle != request_waiting()
     if !lost {
         dlist_push(p + rt.offset_of(Cell, pending), at, rt.offset_of(RequestRow, prev))
         wake_server(p)
     }
-    if row.waiter != 0 && row.wake == 0 && closed != 0 {
+    if row.lifecycle == request_shared() && closed != 0 {
         hirsel_core_call_wake(row.waiter, 0)
     }
     unlock(mutex)
-    if lost && row.reply == 0 {
+    if lost && row.lifecycle == request_notice() {
         hirsel_core_free(at, 0)
     }
     reclaim_port(ctx, p)
@@ -62,10 +65,9 @@ fn release_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
         handle.key = 0
         let at = block(ctx, 0, bytes[RequestRow], 8, 0)
         rt.zero(at, bytes[RequestRow])
-        let row = rt.borrow_mut(RequestRow, at)
         rt.store64(at + 16, 20)
         rt.store64(at + 24, handle.peer)
-        row.dst = slot
+        stage_notice(at, 5u8, dst_dir_slot(), slot)
         if rt.borrow(DirectContext, ctx).test_run != 0 {
             test_port_issue(ctx, port, at, 0, 0)
         }
@@ -75,15 +77,9 @@ fn release_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
 
 @private_kernel
 fn retire_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
-    let table = rt.borrow_mut(SlotTable, port + rt.offset_of(SlottedPort, table))
     let mutex = rt.borrow(DirectContext, ctx).root + rt.offset_of(DirectContext, providers_lock)
     lock(mutex)
-    rt.zero(slot, bytes[DirHandle])
-    table.occupied_bytes = table.occupied_bytes - bytes[DirHandle]
-    while table.extent_bytes >= bytes[DirHandle]
-        && rt.load64(table.slots + table.extent_bytes - bytes[DirHandle] + 8) == 0 {
-        table.extent_bytes = table.extent_bytes - bytes[DirHandle]
-    }
+    clear_port_slot(port, slot, bytes[DirHandle], rt.offset_of(DirHandle, peer))
     unlock(mutex)
     reclaim_port(ctx, port)
 }
@@ -100,7 +96,13 @@ fn drop_dir_handle(ctx: u64, key: u64) noalloc {
 }
 
 // A sealed port gives port zero, which answers Closed. The caller unpins the port.
-struct DirTarget { port: u64, key: u64, peer: u64, rights: u64, gone: bool }
+type DirTarget {
+    port: u64,
+    key: u64,
+    peer: u64,
+    rights: u64,
+    gone: bool
+}
 
 @private_kernel
 fn port_withdrawn(p: u64) -> bool noalloc {
@@ -155,7 +157,11 @@ fn dir_target(ctx: u64, id: u64) -> DirTarget noalloc {
         rights = 0
     }
     let readonly = (id & 0x4000000000000000) != 0 || ((rights | mask) & 0x10000) != 0
-    let bits = if readonly { (rights & mask & 195) | 0x10000 } else { rights & mask }
+    let bits = if readonly {
+        (rights & mask & 195) | 0x10000
+    } else {
+        rights & mask
+    }
     DirTarget(port: port, key: key, peer: peer, rights: bits, gone: gone)
 }
 
@@ -198,33 +204,75 @@ fn serve_dir(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64)
         let dir = dir_target(ctx, key)
         let mode = rt.load64(words + 24)
         let writable = (dir.rights & 0x10000) == 0
-        let write = op == 2 || (op >= 4 && op <= 7) || op == 21 || op == 25 || op == 30 || op == 31 || op == 36
+        let write = op == 2
+            || (op >= 4 && op <= 7)
+            || op == 21
+            || op == 25
+            || op == 30
+            || op == 31
+            || op == 36
             || (op == 0 && mode != 0 && mode != 7)
-        let need = if op == 29 { 1 }
-            else if op == 30 { 4 }
-            else if op == 31 { 8 }
-            else if op == 33 { 66 }
-            else if op == 35 { 128 }
-            else if op == 36 { if (mode & 73) != 0 { 260 } else { 256 } }
-            else { 0 }
+        let need = if op == 29 {
+            1
+        } else if op == 30 {
+            4
+        } else if op == 31 {
+            8
+        } else if op == 33 {
+            66
+        } else if op == 35 {
+            128
+        } else if op == 36 {
+            if (mode & 73) != 0 {
+                260
+            } else {
+                256
+            }
+        } else {
+            0
+        }
         let status = if dir.gone {
             bounds(ctx, site)
-        } else if (dir.rights & need) != need || (write && !writable) || (op == 36 && mode > 511) || (dir.port == 0 && op == 27) {
+        } else if (dir.rights & need) != need
+            || (write && !writable)
+            || (op == 36 && mode > 511)
+            || (dir.port == 0 && op == 27) {
             dir_denied(reply)
         } else if dir.port == 0 {
             2u8
         } else {
-            let rights = if op == 1 || op == 2 { dir.rights }
-                else if op == 27 { 0x10000 | (dir.rights & 2) }
-                else if op == 0 && (!writable || mode == 7) { 0x10000 } else { 0 }
+            let rights = if op == 1 || op == 2 {
+                dir.rights
+            } else if op == 27 {
+                0x10000 | (dir.rights & 2)
+            } else if op == 0 && (!writable || mode == 7) {
+                0x10000
+            } else {
+                0
+            }
             // A file handle takes bit 64 only from a directory with both rights that it needs.
-            let owner = if (op == 0 || op == 21 || op == 27 || op == 30 || op == 36) && (dir.rights & 66) == 66 { 64 } else { 0 }
+            let owner = if (op == 0 || op == 21 || op == 27 || op == 30 || op == 36)
+                && (dir.rights & 66) == 66 {
+                64
+            } else {
+                0
+            }
             let exclusive = (op == 0 && mode == 3) || op == 21 || op == 30 || op == 36
-            let origin = if op == 21 { 0xc0000 | (dir.rights & 260) }
-                else if exclusive { 0x40000 | (dir.rights & 260) }
-                else { 0 }
+            let origin = if op == 21 {
+                0xc0000 | (dir.rights & 260)
+            } else if exclusive {
+                0x40000 | (dir.rights & 260)
+            } else {
+                0
+            }
             // File handles retain the opening mode above the view rights.
-            let opened = if op == 0 { mode } else if op == 21 || op == 30 || op == 36 { 3 } else { 0 }
+            let opened = if op == 0 {
+                mode
+            } else if op == 21 || op == 30 || op == 36 {
+                3
+            } else {
+                0
+            }
             rt.store64(fields + 24, rights | owner | origin | (opened << 32))
             rt.store64(words + 8, dir.peer)
             serve_request(ctx, dir.port, 5, words, fields, reply, 0, 0, site)
@@ -237,33 +285,59 @@ fn serve_dir(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64)
 @private_kernel
 fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64) -> u8 noalloc {
     let op = rt.load64(words)
-    let mut status = if op == 28 || op == 34 || op == 37 { dir_denied(reply) } else { 2u8 }
+    let mut status = if op == 28 || op == 34 || op == 37 {
+        dir_denied(reply)
+    } else {
+        2u8
+    }
     if key >> 63 != 0 {
         let found = rt.stack_alloc(bytes[FoundDir], 8)
         let slot = dir_slot(ctx, key, found)
         if slot == 0 {
             // No server is left to take the close.
-            status = if op == 18 { 0u8 } else { bounds(ctx, site) }
+            status = if op == 18 {
+                0u8
+            } else {
+                bounds(ctx, site)
+            }
         } else {
             let handle = rt.borrow_mut(DirHandle, slot)
             let port = rt.load64(found)
             if rt.atomic_load64(port + rt.offset_of(Cell, closed), Acquire) != 0 {
-                if op == 18 { retire_dir_slot(ctx, port, slot) }
-            } else if handle.kind == (if op == 19 { 8 } else { 6 }) {
+                if op == 18 {
+                    retire_dir_slot(ctx, port, slot)
+                }
+            } else if handle.kind
+                == (
+                    if op == 19 {
+                        8
+                    } else {
+                        6
+                    }
+                ) {
                 let mode = handle.rights >> 32
                 let at = rt.load64(words + 16)
                 let n = rt.load64(words + 24)
                 let error = position_error(op, mode, at, n, fields)
-                let mode_denied = op == 37 && (at > 511
-                    || (handle.rights & 256) == 0
-                    || (handle.rights & 0x40000) == 0
-                    || ((at & 73) != 0 && (handle.rights & 4) == 0)
-                    || ((handle.rights & 0x80000) != 0 && (at & 127) != 0))
-                if (op == 12 && (handle.rights & 0x10000) != 0) || (op == 28 && (handle.rights & 2) == 0)
-                    || (op == 34 && (handle.rights & 64) == 0) || mode_denied
+                let mode_denied = op == 37
+                    && (
+                        at > 511
+                            || (handle.rights & 256) == 0
+                            || (handle.rights & 0x40000) == 0
+                            || ((at & 73) != 0 && (handle.rights & 4) == 0)
+                            || ((handle.rights & 0x80000) != 0 && (at & 127) != 0)
+                    )
+                if (op == 12 && (handle.rights & 0x10000) != 0)
+                    || (op == 28 && (handle.rights & 2) == 0)
+                    || (op == 34 && (handle.rights & 64) == 0)
+                    || mode_denied
                     || (op == 11 && mode != 0 && mode != 4 && mode != 7)
-                    || ((op == 13 || op == 24) && ((handle.rights & 0x10000) != 0
-                        || mode == 0 || mode == 2 || mode > 6)) {
+                    || (
+                        (op == 13 || op == 24)
+                            && (
+                                (handle.rights & 0x10000) != 0 || mode == 0 || mode == 2 || mode > 6
+                            )
+                    ) {
                     status = dir_denied(reply)
                 } else if error != 0 {
                     rt.store64(reply, 1)
@@ -272,7 +346,9 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
                     status = 0u8
                 } else {
                     rt.store64(words + 8, handle.peer)
-                    if op == 18 { handle.key = 0 }
+                    if op == 18 {
+                        handle.key = 0
+                    }
                     status = serve_request(ctx, port, 5, words, fields, reply, 0, 0, site)
                     if op == 18 {
                         if rt.load64(reply + 40) == 0 {
@@ -295,9 +371,32 @@ fn position_error(op: u64, mode: u64, at: u64, n: u64, fields: u64) -> u64 noall
         22
     } else if op == 11 && mode == 7 {
         let buf = rt.load64(fields + 32)
-        if ((at | n | buf) & 65535) != 0 { 22 } else { 0 }
-    } else if mode == 6 && (op == 13 || op == 24)
-        && ((at | n | (if op == 13 { rt.load64(rt.load64(fields + 8)) } else { 0 })) & 4095) != 0 { 22 }
-    else if op == 24 && (at > 0x7fffffffffffffff || n > 0x7fffffffffffffff - at) { 27 }
-    else { 0 }
+        if ((at | n | buf) & 65535) != 0 {
+            22
+        } else {
+            0
+        }
+    } else if mode == 6
+        && (op == 13 || op == 24)
+        && (
+            (
+                at
+                    | n
+                    | (
+                        if op == 13 {
+                            rt.load64(rt.load64(fields + 8))
+                        } else {
+                            0
+                        }
+                    )
+            )
+                & 4095
+        )
+            != 0 {
+        22
+    } else if op == 24 && (at > 0x7fffffffffffffff || n > 0x7fffffffffffffff - at) {
+        27
+    } else {
+        0
+    }
 }
