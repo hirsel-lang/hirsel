@@ -908,7 +908,13 @@ fn joined(parts: List[Bytes]) -> Bytes {
 
 // The pages of an earlier save may only spare work, whatever became of its data since.
 @test
-fn data_is_cut_the_same_whatever_was_saved_before() {
+fn data_is_cut_the_same_whatever_was_saved_before(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut timed = compile_stats.sections(false)
     let whole = mixed(1, 300000)
     let head = clone(list.slice(whole, 0, 120000))
     let tail = clone(list.slice(whole, 120000, 300000))
@@ -927,23 +933,181 @@ fn data_is_cut_the_same_whatever_was_saved_before() {
     ]
     let mut objects: Objects = map.new()
     let mut cuts: List[List[Blob]] = []
+    let mut empty = hbin_lock(disk)?
     for data in saved {
-        list.push(mut cuts, add_pages(mut objects, data))
+        list.push(mut cuts, add_pages(mut empty, mut objects, data, [], mut timed))
     }
+    drop(take empty)
+    save_objects(disk, objects, 33554432)?
+    let mut arena = hbin_lock(disk)?
     for i in 0u64 .. list.len(saved) {
         for old in cuts {
             let mut made: Objects = map.new()
-            for page in old {
-                map.insert(mut made, page.0, clone(option.unwrap(map.get(objects, page.0))))
-            }
-            assert(add_pages(mut made, saved[i]) == cuts[i])
+            assert(add_pages(mut arena, mut made, saved[i], old, mut timed) == cuts[i])
             let mut held: List[Bytes] = []
             for page in cuts[i] {
-                list.push(mut held, clone(option.unwrap(map.get(made, page.0))))
+                if let Some(data) = map.get(made, page.0) {
+                    list.push(mut held, clone(data))
+                } else {
+                    assert(list.contains(old, page))
+                    list.push(mut held, clone(option.unwrap(map.get(objects, page.0))))
+                }
             }
             assert(joined(held) == saved[i])
         }
     }
+    drop(take arena)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn a_component_prepares_and_appends_only_the_edited_page(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut data = mixed(42, 300000)
+    let mut prior: List[Blob] = []
+    for pass in 0u64 .. 3 {
+        if pass == 1 {
+            data[0] ^= 1
+        }
+        let mut writer = hbin_lock(disk)?
+        let mut timed = compile_stats.sections(false)
+        let mut objects: Objects = map.new()
+        let refs = add_pages(mut writer, mut objects, data, prior, mut timed)
+        assert(list.len(refs) > 2)
+        let mut prepared = 0u64
+        for (_, part) in objects {
+            prepared += list.len(part)
+        }
+        if pass == 0 {
+            assert(prepared == list.len(data) && timed.carried_pages == 0)
+        } else if pass == 1 {
+            assert(refs[0] != prior[0] && refs[0].1 == prior[0].1)
+            assert(list.slice(refs, 1, list.len(refs)) == list.slice(prior, 1, list.len(prior)))
+            assert(prepared == refs[0].1 && map.len(objects) == 1)
+            assert(timed.carried_pages + 1 == list.len(refs))
+        } else {
+            assert(refs == prior && map.is_empty(objects) && timed.carried_pages == list.len(refs))
+        }
+        let mut live: HbinLive = map.new()
+        let mut size = 0u64
+        charge_blobs(mut live, mut size, refs)
+        let end = writer.index.end
+        hbin_commit(disk, mut writer, live, objects, None, [], [], 33554432, mut timed)?
+        drop(take writer)
+        let mut reader = option.unwrap(hbin_open(disk, HBIN))
+        assert(reader.index.end == end + prepared + list.len(reader.index.table))
+        let mut actual: Bytes = []
+        for page in refs {
+            list.append(mut actual, option.unwrap(hbin_get(mut reader, page)))
+        }
+        assert(actual == data)
+        prior = take refs
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+fn save_component_fixture(
+    store: self_host.BuildCache,
+    data: Bytes,
+    carried: u64,
+) -> Result[List[Blob], String] waits {
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    save_revision(
+        store,
+        identity("a1"),
+        "main",
+        None,
+        [],
+        (no_pages(), UncheckedRevision),
+        Some(clone(data)),
+        mut notes,
+        mut timed,
+    )?
+    assert(notes == "" && timed.carried_pages == carried)
+    let (_, rows) = read_index(store, true, mut timed)
+    let refs = view rows[0].component
+    let codec: std.codec.Codec[standalone.ComponentState] = std.codec.of()
+    let raw = option.unwrap(read_pages(store, refs))
+    assert(result.unwrap(std.codec.decode(codec, raw)) == data)
+    Ok(clone(refs))
+}
+
+@test
+fn a_component_repairs_evicted_and_damaged_pages_before_publication(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 7)?
+    let data = mixed(19, 300000)
+    let refs = save_component_fixture(store, data, 0)?
+    let n = list.len(refs)
+    assert(n > 3)
+    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    let mut writer = hbin_lock(dir)?
+    let mut live: HbinLive = map.new()
+    let mut size = 0u64
+    charge_blobs(mut live, mut size, list.slice(refs, 1, n))
+    let manifest = clone(writer.index.manifest)
+    let mut timed = compile_stats.sections(false)
+    hbin_commit(
+        dir,
+        mut writer,
+        live,
+        map.new(),
+        None,
+        [],
+        take manifest,
+        store.capacity,
+        mut timed,
+    )?
+    drop(take writer)
+    let mut damaged = hbin_lock(dir)?
+    assert(hbin_address(damaged.index, refs[0]) == None)
+    let off = option.unwrap(hbin_address(damaged.index, refs[n - 1]))
+    let last = option.unwrap(hbin_get(mut damaged, refs[n - 1]))
+    hbin_write(mut damaged.file, off, [last[0] ^ 1])?
+    assert(hbin_get(mut damaged, refs[n - 1]) == None)
+    drop(take damaged)
+    assert(save_component_fixture(store, data, n - 2)? == refs)
+    let mut notes = ""
+    let ready = prepare_revision(
+        identity("a1"),
+        "main",
+        None,
+        [],
+        (no_pages(), UncheckedRevision),
+        Some(clone(data)),
+        no_held_check(),
+        None,
+        mut notes,
+        mut timed,
+    )?
+    assert(notes == "" && map.is_empty(ready.objects) && list.is_empty(ready.row.component))
+    let codec: std.codec.Codec[PreparedRevision] = std.codec.of()
+    let mut wire: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut wire, ready))
+    arena_save(dir, [], store.capacity)?
+    let empty = option.unwrap(history_reader(store))
+    assert(empty.index.count == 0)
+    let received = result.unwrap(std.codec.decode(codec, wire))
+    assert(commit_generation(store, take received, [], None))
+    assert(save_component_fixture(store, data, n)? == refs)
+    drop(take hand)
+    let _ = server
+    Ok(())
 }
 
 // What a stage makes of a checkout whose only tool source is `prepared_one.hirsel`.
@@ -1801,7 +1965,13 @@ fn save_layout_fixture(
     )
     let mut timed = compile_stats.sections(false)
     let mut notes = ""
-    commit_revision(store, take row, map.new(), [], rows, mut notes, mut timed)?
+    let ready = PreparedRevision(
+        row: take row,
+        objects: map.new(),
+        component: [],
+        slots: clone(rows),
+    )
+    commit_revision(store, take ready, [], mut notes, mut timed)?
     assert(notes == "" && timed.carried_pages == carried)
     let mut reader = history_reader(store)
     let found = history_revisions(store, reader, identity("a1"), 0, mut timed)
@@ -1890,7 +2060,13 @@ fn editing_one_layout_row_preserves_its_neighbours_in_the_published_arena(
         members: [],
     )
     let mut notes = ""
-    commit_revision(store, take revision, map.new(), [], packed, mut notes, mut timed)?
+    let ready = PreparedRevision(
+        row: take revision,
+        objects: map.new(),
+        component: [],
+        slots: clone(packed),
+    )
+    commit_revision(store, take ready, [], mut notes, mut timed)?
     assert(notes == "" && timed.carried_pages == 3)
     let Some(mut repaired) = history_reader(store) else {
         return Error("missing repair")

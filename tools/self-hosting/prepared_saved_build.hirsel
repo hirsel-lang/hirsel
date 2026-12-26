@@ -176,26 +176,74 @@ const MOST_PAGE_BYTES: u64 = 65536
 // Cuts `data` where its own bytes say so, so that an edit changes the pages it falls in and
 // none behind them, though what follows moved. A page is a sixty-fourth of `data` on average,
 // within the limits above, and from a quarter of that to four times it.
-fn add_pages(mut objects: Objects, data: Bytes) -> List[Blob] {
+fn page_end(data: Bytes, start: u64, page: u64) -> u64 {
+    let last = order.min(start + page * 4, list.len(data))
+    let mut end = order.min(start + page / 4, list.len(data))
+    // Holds the last 64 bytes. The product spreads them over its high bits.
+    let mut seen = 0u64
+    while end < last {
+        seen = int.wrapping_add(seen << 1, int.widen(data[end]))
+        end += 1
+        if int.wrapping_mul(seen, 0x9e3779b97f4a7c15) < int.U64_MAX / page {
+            break
+        }
+    }
+    end
+}
+
+fn add_pages(
+    mut arena: Hbin,
+    mut objects: Objects,
+    data: Bytes,
+    prior: List[Blob],
+    mut timed: compile_stats.Sections,
+) -> List[Blob] waits {
     let n = list.len(data)
     let page = page_bytes(n)
+    let same_size = page_bytes(bytes_held(prior)) == page
+    // Resynchronize after an inserted or deleted page without scanning the arena for matches.
+    let mut by_size: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(prior) {
+        map.insert(mut by_size, prior[i].1, i)
+    }
     let mut pages: List[Blob] = []
     let mut start = 0u64
+    let mut next = 0u64
     while start < n {
-        let last = order.min(start + page * 4, n)
-        let mut end = order.min(start + page / 4, n)
-        // Holds the last 64 bytes. The product spreads them over its high bits.
-        let mut seen = 0u64
-        while end < last {
-            seen = int.wrapping_add(seen << 1, int.widen(data[end]))
-            end += 1
-            if int.wrapping_mul(seen, 0x9e3779b97f4a7c15) < int.U64_MAX / page {
-                break
+        // A matching interior page proves its own cut. The old tail may have ended at EOF.
+        if same_size && next < list.len(prior) {
+            let old = prior[next]
+            if old.1 > 0
+                && old.1 <= n - start
+                && (next + 1 < list.len(prior) || old.1 == n - start)
+                && hbin_matches(mut arena, old, list.slice(data, start, start + old.1)) {
+                list.push(mut pages, old)
+                timed.carried_pages += 1
+                start += old.1
+                next += 1
+                continue
             }
         }
-        let made = add_object(mut objects, clone(list.slice(data, start, end)))
+        let end = page_end(data, start, page)
+        let part = list.slice(data, start, end)
+        if let Some(i) = map.get(by_size, end - start) {
+            if (i != next || !same_size || i + 1 == list.len(prior))
+                && hbin_matches(mut arena, prior[i], part) {
+                list.push(mut pages, prior[i])
+                timed.carried_pages += 1
+                next = i + 1
+                start = end
+                continue
+            }
+        }
+        let made = add_object(mut objects, clone(part))
+        if hbin_address(arena.index, made) != None && !hbin_matches(mut arena, made, part) {
+            hbin_forget(mut arena.index, made)
+        }
         list.push(mut pages, made)
+        compile_stats.handled(mut timed, 1, made.1)
         start = end
+        next += 1
     }
     take pages
 }
@@ -208,12 +256,12 @@ fn page_bytes(n: u64) -> u64 {
     page
 }
 
-fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> List[Blob] {
+fn component_bytes(state: standalone.ComponentState) -> Bytes {
     let codec: std.codec.Codec[standalone.ComponentState] = std.codec.of()
-    let mut raw: Bytes = []
     if let Ok(n) = std.codec.encoded_len(codec, state) && n <= 4194304 {
+        let mut raw: Bytes = list.with_capacity(n)
         if result.is_ok(std.codec.encode(codec, mut raw, state)) {
-            return add_pages(mut objects, raw)
+            return take raw
         }
     }
     []
@@ -1046,30 +1094,32 @@ fn old_checks(mut rows: List[Revision], limit: u64) {
 
 fn commit_revision(
     store: self_host.BuildCache,
-    take row: Revision,
-    take objects: Objects,
+    take ready: PreparedRevision,
     image: Bytes,
-    slots: List[layout.Slot],
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     compile_stats.enter(mut timed)
     let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
     compile_stats.leave(mut timed, "history_lock")
-    let result = write_revision(store, take row, take objects, image, slots, mut notes, mut timed)
+    let result = write_revision(store, take ready, image, mut notes, mut timed)
     self_host.release_lock(take lock)
     take result
 }
 
 fn write_revision(
     store: self_host.BuildCache,
-    take row: Revision,
-    take objects: Objects,
+    take ready: PreparedRevision,
     image: Bytes,
-    slots: List[layout.Slot],
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
+    let PreparedRevision(
+        row: mut row,
+        objects: mut objects,
+        component: take component,
+        slots: take slots,
+    ) = take ready
     compile_stats.enter(mut timed)
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
     let mut arena = hbin_lock(dir)?
@@ -1115,8 +1165,22 @@ fn write_revision(
             break
         }
     }
-    let mut row = take row
-    let mut objects = take objects
+    if !list.is_empty(component) {
+        compile_stats.leave(mut timed, "history_write")
+        compile_stats.enter(mut timed)
+        let mut previous: List[Blob] = []
+        for other in view candidates {
+            if other.identity == row.identity
+                && other.writer == row.writer
+                && !list.is_empty(other.component) {
+                previous = clone(other.component)
+                break
+            }
+        }
+        row.component = add_pages(mut arena, mut objects, component, previous, mut timed)
+        compile_stats.leave(mut timed, "history_encode")
+        compile_stats.enter(mut timed)
+    }
     if !list.is_empty(slots) {
         let RegionPages(mut index) = replace(mut row.pages, NoPages) else {
             return Error("missing image layout")
@@ -1255,32 +1319,6 @@ pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint, made: che
     let check.Checkpoint(bodies: take bodies, files: take files, ..) = take prior
     held.bodies = take bodies
     held.files = take files
-}
-
-pub fn save_revision(
-    store: self_host.BuildCache,
-    identity: Bytes,
-    root: String,
-    take artifact: Option[ArtifactInfo],
-    image: Bytes,
-    take saved: (MemberPages, RevisionFacts),
-    take component: Option[standalone.ComponentState],
-    mut notes: String,
-    mut timed: compile_stats.Sections,
-) -> Result[(), String] waits {
-    save_using(
-        store,
-        identity,
-        root,
-        take artifact,
-        image,
-        take saved,
-        take component,
-        no_held_check(),
-        None,
-        mut notes,
-        mut timed,
-    )
 }
 
 type GenerationWire = (
@@ -1424,36 +1462,6 @@ fn receive_generation(store: self_host.BuildCache) -> Option[Generation] waits {
     ))
 }
 
-fn commit_generation(
-    store: self_host.BuildCache,
-    take wire: PreparedRevision,
-    image: Bytes,
-    take artifact: Option[ArtifactInfo],
-) -> bool waits {
-    let PreparedRevision(row: mut row, objects: take objects, slots: take slots) = take wire
-    for (hash, data) in objects {
-        if std.sha256.hash(data) != hash {
-            return false
-        }
-    }
-    if let Some(
-        (take key, take runtime, reach, read, take published),
-    ) = take artifact && !list.is_empty(image) {
-        row
-            .output = Some((
-            take key,
-            take runtime,
-            reach,
-            read,
-            take published,
-            add_image(None, image),
-        ))
-    }
-    let mut notes = ""
-    let mut timed = compile_stats.sections(false)
-    result.is_ok(commit_revision(store, take row, take objects, image, slots, mut notes, mut timed))
-}
-
 pub fn publish_generations(
     d: Dir,
     launcher: Launcher,
@@ -1505,6 +1513,63 @@ pub fn publish_generations(
     }
 }
 
+pub fn save_revision(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
+    take saved: (MemberPages, RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    save_using(
+        store,
+        identity,
+        root,
+        take artifact,
+        image,
+        take saved,
+        take component,
+        no_held_check(),
+        None,
+        mut notes,
+        mut timed,
+    )
+}
+
+fn commit_generation(
+    store: self_host.BuildCache,
+    take wire: PreparedRevision,
+    image: Bytes,
+    take artifact: Option[ArtifactInfo],
+) -> bool waits {
+    let mut ready = take wire
+    for (hash, data) in ready.objects {
+        if std.sha256.hash(data) != hash {
+            return false
+        }
+    }
+    if let Some(
+        (take key, take runtime, reach, read, take published),
+    ) = take artifact && !list.is_empty(image) {
+        ready
+            .row
+            .output = Some((
+            take key,
+            take runtime,
+            reach,
+            read,
+            take published,
+            add_image(None, image),
+        ))
+    }
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    result.is_ok(commit_revision(store, take ready, image, mut notes, mut timed))
+}
+
 pub fn save_checked(
     store: self_host.BuildCache,
     identity: Bytes,
@@ -1553,11 +1618,7 @@ fn save_using(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    let PreparedRevision(
-        row: take row,
-        objects: take objects,
-        slots: take slots,
-    ) = prepare_revision(
+    let ready = prepare_revision(
         identity,
         root,
         take artifact,
@@ -1569,12 +1630,13 @@ fn save_using(
         mut notes,
         mut timed,
     )?
-    commit_revision(store, take row, take objects, image, slots, mut notes, mut timed)
+    commit_revision(store, take ready, image, mut notes, mut timed)
 }
 
 pub opaque type PreparedRevision: codec {
     row: Revision,
     objects: Objects,
+    component: Bytes,
     slots: List[layout.Slot],
 }
 
@@ -1593,6 +1655,11 @@ fn prepare_revision(
     compile_stats.enter(mut timed)
     let (take members, take facts) = take saved
     let mut objects: Objects = map.new()
+    let raw = if let Some(data) = view component {
+        component_bytes(data)
+    } else {
+        []
+    }
     let mut row = Revision(
         accepted: take accepted,
         writer: writer_identity(),
@@ -1600,11 +1667,7 @@ fn prepare_revision(
         root: clone(root),
         output: None,
         pages: NoPages,
-        component: if let Some(data) = view component {
-            component_pages(mut objects, data)
-        } else {
-            []
-        },
+        component: [],
         members: [],
     )
     let MemberPages(pages: take pages, old: take kept) = take members
@@ -1692,7 +1755,12 @@ fn prepare_revision(
         compile_stats.handled(mut timed, 1, list.len(data))
     }
     compile_stats.leave(mut timed, "history_encode")
-    Ok(PreparedRevision(row: take row, objects: take objects, slots: replace(mut pending.rows, [])))
+    Ok(PreparedRevision(
+        row: take row,
+        objects: take objects,
+        component: take raw,
+        slots: replace(mut pending.rows, []),
+    ))
 }
 
 // The proofs a test run's checks start from, and where the member's checks keep them.
@@ -2184,12 +2252,7 @@ pub fn keep_build_check(
         if background {
             staged = Some(take ready)
         } else {
-            let PreparedRevision(
-                row: take row,
-                objects: take objects,
-                slots: take slots,
-            ) = take ready
-            let _ = commit_revision(store, take row, take objects, [], slots, mut notes, mut timed)
+            let _ = commit_revision(store, take ready, [], mut notes, mut timed)
         }
     }
     compile_stats.enter(mut timed)
