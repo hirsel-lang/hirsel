@@ -468,6 +468,8 @@ fn tiered_diff_expand(
     )
 }
 
+const CHECKPOINT_DIFF_BATCH_BYTES: u64 = 32768
+
 fn tiered_diff_fill(
     via: TieredDiffPages,
     s: Snapshot,
@@ -478,20 +480,18 @@ fn tiered_diff_fill(
     if side.done || side.at < list.len(side.rows) {
         return Ok(())
     }
-    let mut limit = if option.is_some(s.roots.collections.checkpoint) {
-        1u64
-    } else {
-        pager.TIERED_DIFF_BATCH
-    }
-    let batch = tiered_diff_batch(via, s, id, side.from, high, mut limit)?
-    side.done = list.len(batch) < limit
+    let mut limit = pager.TIERED_DIFF_BATCH
+    let (take batch, done) = tiered_diff_batch(via, s, id, side.from, high, mut limit)?
+    side.done = done
     side.visited = side.visited + list.len(batch)
-    if let Some(final_row) = list.last(batch) {
-        side.from = manifest.disk_allocation(
-            scoped fn() -> Result[Bytes, Error] {
-                pager.scan_page_after(final_row.0)
-            },
-        )?
+    if !done {
+        if let Some(final_row) = list.last(batch) {
+            side.from = manifest.disk_allocation(
+                scoped fn() -> Result[Bytes, Error] {
+                    pager.scan_page_after(final_row.0)
+                },
+            )?
+        }
     }
     side.rows = take batch
     side.at = 0
@@ -508,9 +508,17 @@ fn tiered_diff_batch(
     low: Bytes,
     high: Bytes,
     mut limit: u64,
-) -> Result[List[(Bytes, Arc[Bytes])], Error] waits {
+) -> Result[(List[(Bytes, Arc[Bytes])], bool), Error] waits {
     loop forever {
-        let read = snapshot_collection_rows(via, s, id, low, high, limit)
+        let read = snapshot_collection_rows_with_cap(
+            via,
+            s,
+            id,
+            low,
+            high,
+            limit,
+            Some(CHECKPOINT_DIFF_BATCH_BYTES),
+        )
         if let Error(Full(Cache(_))) = view read && limit > 1 && tiered_diff_direct(via) {
             limit = limit / 2
         } else {
@@ -590,6 +598,79 @@ fn tiered_diff_read[R](
     }
 }
 
+fn checkpoint_cursor_rows(
+    d: Dir,
+    mut cursor: manifest.CheckpointCursor,
+    limit: u64,
+    byte_cap: Option[u64],
+) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
+    let mut raw_rows: List[(Bytes, Bytes)] = list.new()
+    let mut total = 0u64
+    let mut done = false
+    while list.len(raw_rows) < limit forever {
+        if let Some(cap) = byte_cap {
+            if list.len(raw_rows) != 0 && total >= cap {
+                break
+            }
+        }
+        let step = manifest.checkpoint_next(d, mut cursor)
+        let next = match take step {
+            Ok(Some(take pair)) => take pair,
+            Ok(None) => {
+                done = true
+                break
+            },
+            Error(Full(Allocation(_))) if list.len(raw_rows) != 0 && option.is_some(byte_cap) => {
+                break
+            },
+            Error(take e) => return Error(take e),
+        }
+        let row_bytes = int.saturating_add(list.len(next.0) + 4u64, list.len(next.1))
+        match types.capacity(list.try_reserve(mut raw_rows, 1)) {
+            Ok(()) => (),
+            Error(Full(Allocation(_))) if list.len(raw_rows) != 0 && option.is_some(byte_cap) => {
+                break
+            },
+            Error(take e) => return Error(take e),
+        }
+        list.push(mut raw_rows, take next)
+        total = int.saturating_add(total, row_bytes)
+    }
+    Ok((take raw_rows, done))
+}
+
+fn checkpoint_rows_to_entries(
+    id: u32,
+    take raw_rows: List[(Bytes, Bytes)],
+    done_in: bool,
+    shrink: bool,
+) -> Result[(List[(Bytes, Arc[Bytes])], bool), Error] {
+    let mut owned = take raw_rows
+    let mut done = done_in
+    if list.len(owned) == 0 {
+        return Ok((list.new(), done))
+    }
+    loop forever {
+        let converted = manifest.disk_allocation(
+            scoped fn() -> Result[List[(Bytes, Arc[Bytes])], Error] {
+                let mut rows: List[(Bytes, Arc[Bytes])] = list.with_capacity(list.len(owned))
+                for (suffix, raw) in owned {
+                    list.push(mut rows, (catalog.logical_key(id, suffix)?, arc.new(clone(raw))))
+                }
+                Ok(take rows)
+            },
+        )
+        match take converted {
+            Ok(take rows) => return Ok((take rows, done)),
+            Error(Full(Allocation(_))) if shrink && list.len(owned) > 1 => {
+                list.truncate(mut owned, list.len(owned) / 2)
+                done = false
+            },
+            Error(take e) => return Error(take e),
+        }
+    }
+}
+
 // Up to `limit` rows of collection `id` in [low, high) at `s`, in key order,
 // read through `s`'s own pin root when the collection is Tiered.
 fn snapshot_collection_rows(
@@ -600,14 +681,30 @@ fn snapshot_collection_rows(
     high: Bytes,
     limit: u64,
 ) -> Result[List[(Bytes, Arc[Bytes])], Error] waits {
+    let (take rows, _) = snapshot_collection_rows_with_cap(via, s, id, low, high, limit, None)?
+    Ok(take rows)
+}
+
+fn snapshot_collection_rows_with_cap(
+    via: TieredDiffPages,
+    s: Snapshot,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+    limit: u64,
+    byte_cap: Option[u64],
+) -> Result[(List[(Bytes, Arc[Bytes])], bool), Error] waits {
+    if limit == 0 {
+        return Ok((list.new(), false))
+    }
     let tree = view s.roots.collections
     let key = diff_prefix(id)?
     let Some((_, descriptor)) = page_layout.collection_slot(tree.root, key) else {
-        return Ok(list.new())
+        return Ok((list.new(), true))
     }
     if let Some(inventory) = view tree.paging {
         if pages.collection_descriptor(descriptor).residency != ResidentMemory {
-            return tiered_diff_read(
+            let rows = tiered_diff_read(
                 via,
                 s,
                 inventory,
@@ -641,21 +738,24 @@ fn snapshot_collection_rows(
                     }
                     Ok(take rows)
                 },
-            )
+            )?
+            let done = list.len(rows) < limit
+            return Ok((take rows, done))
         }
     }
     if let Some(backing) = view tree.checkpoint {
         let d = snapshot_checkpoint_dir(s)?
         if pages.collection_descriptor(descriptor).kind == CellCollection {
             if low > key || key >= high {
-                return Ok(list.new())
+                return Ok((list.new(), true))
             }
             if let Some(raw) = pages.inline_cell(descriptor) {
-                return manifest.disk_allocation(
+                let rows = manifest.disk_allocation(
                     scoped fn() -> Result[List[(Bytes, Arc[Bytes])], Error] {
                         Ok([(clone(key), arc.new(clone(raw)))])
                     },
-                )
+                )?
+                return Ok((take rows, true))
             }
         }
         let cache = match via {
@@ -676,22 +776,13 @@ fn snapshot_collection_rows(
             take cache,
             false,
         )?
-        let step = manifest.checkpoint_next(d, mut cursor)
+        let collected = checkpoint_cursor_rows(d, mut cursor, limit, byte_cap)
         let closed = manifest.close_checkpoint_cursor(take cursor)
-        let next = (take step)?
+        let (take raw_rows, done) = (take collected)?
         closed?
-        return manifest.disk_allocation(
-            scoped fn() -> Result[List[(Bytes, Arc[Bytes])], Error] {
-                match view next {
-                    Some(
-                        (suffix, raw),
-                    ) => Ok([(catalog.logical_key(id, suffix)?, arc.new(clone(raw)))]),
-                    None => Ok(list.new()),
-                }
-            },
-        )
+        return checkpoint_rows_to_entries(id, take raw_rows, done, option.is_some(byte_cap))
     }
-    manifest.disk_allocation(
+    let rows = manifest.disk_allocation(
         scoped fn() -> Result[List[(Bytes, Arc[Bytes])], Error] {
             let mut rows: List[(Bytes, Arc[Bytes])] = list.new()
             let mut cursor = byte_cursor(s.roots.collections, Included(clone(low)), high)?
@@ -703,5 +794,7 @@ fn snapshot_collection_rows(
             }
             Ok(take rows)
         },
-    )
+    )?
+    let done = list.len(rows) < limit
+    Ok((take rows, done))
 }
