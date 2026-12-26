@@ -1,4 +1,4 @@
-pub type Definition: key =
+pub type Definition: key + codec =
     Named(unit: String, name: String)
     | Lifted(u64)
     | Helper(action: u8, ty: u32)
@@ -187,27 +187,47 @@ type Discovery: codec {
     embedded: List[(Digest, u8, Digest, u64)],
     base: Digest,
     planned: Option[Digest],
-    queries: List[u32],
     body: Digest,
     site: Option[String],
 }
 
+type InputCore: codec {
+    body: ir.Body,
+    functions: List[u32],
+    numbers: List[u32],
+    queries: List[u32],
+}
+
 // Keep the proof inseparable from the exact IR it produced. A supplied
 // graph has no proof and must pass the full ordered IR comparison.
-pub opaque type Input {
+pub opaque type Input: codec {
     definition: Definition,
-    core: lower.Core,
-    discovery: Option[(Discovery, Bytes)],
+    core: InputCore,
+    // Only retained IR can have a discovery proof. Keep its single proof
+    // out of line so the common bare rows carry just an empty list.
+    discovery: List[(Discovery, Bytes)],
     reused: bool,
     replayed: bool,
     known: List[(u32, u64)]
 }
 
 pub fn input(take name: Definition, take core: lower.Core) -> Input {
+    let lower.Core(
+        body: take body,
+        functions: take functions,
+        numbers: take numbers,
+        queries: take queries,
+        ..,
+    ) = take core
     Input(
         definition: take name,
-        core: take core,
-        discovery: None,
+        core: InputCore(
+            body: take body,
+            functions: take functions,
+            numbers: take numbers,
+            queries: take queries,
+        ),
+        discovery: [],
         reused: false,
         replayed: false,
         known: ir.empty_list(),
@@ -338,6 +358,8 @@ pub type Inputs {
     served: List[u32],
     // Those of them whose code an earlier link of this compiler checked.
     checked: List[u32],
+    // Rebound resident members with still-valid stop coordinates, by function ID.
+    placed_stops: List[bool],
     stops_started: u64,
     stops_done: u64,
     reused: u64,
@@ -661,6 +683,7 @@ fn inputs(object: bool) -> Inputs {
         carried: [],
         served: ir.empty_list(),
         checked: ir.empty_list(),
+        placed_stops: [],
         stops_started: 0,
         stops_done: 0,
         reused: 0,
@@ -1272,8 +1295,8 @@ fn emit_member(
     } else {
         // Task source locations still need the index, but no later request can replay this IR.
         let Input(definition: take name, core: take core, reused: reused, ..) = take row
-        let lower.Core(addressing: addressing, functions: take functions, ..) = take core
-        let mut bare = input(take name, lower.bodiless(addressing, take functions))
+        let InputCore(functions: take functions, ..) = take core
+        let mut bare = input(take name, lower.bodiless(addressing(batch.target), take functions))
         bare.reused = reused
         ir.push(mut batch.next.rows, take bare)
     }
@@ -1560,12 +1583,17 @@ fn reachable_member(
     // starts, still allowing emit_member to share identical machine code.
     if let Some(d) = key && (!p.forward.trace || option.is_some(view s.inputs.forwarding)) {
         if let Some(old) = previous(s, batch.target, batch.next.object, id, name) {
-            if let Some((proof, saved_edges)) = view s.inputs.rows[old].discovery {
+            if list.len(s.inputs.rows[old].discovery) == 1 {
+                let (proof, saved_edges) = view s.inputs.rows[old].discovery[0]
                 if proof.base == base
                     && proof.body == d
                     && embedded_match(m, c, p, mut lidx, proof.embedded)
                     && proof.planned == planned(p, id, s.inputs.rows[old].core.functions)
-                    && lower.bounds_current(p, s.inputs.rows[old].core.functions, proof.queries)
+                    && lower.bounds_current(
+                        p,
+                        s.inputs.rows[old].core.functions,
+                        s.inputs.rows[old].core.queries,
+                    )
                         == premises.Match {
                     let site_ok = match view proof.site {
                         None => true,
@@ -1589,8 +1617,13 @@ fn reachable_member(
                             && same_literals(s, batch.next, old) {
                             let row = Input(
                                 definition: take name,
-                                core: lower.without_body(s.inputs.rows[old].core),
-                                discovery: Some((ir.dup(proof), ir.dup(saved_edges))),
+                                core: InputCore(
+                                    body: ir.empty(),
+                                    functions: ir.dup(s.inputs.rows[old].core.functions),
+                                    numbers: ir.dup(s.inputs.rows[old].core.numbers),
+                                    queries: ir.dup(s.inputs.rows[old].core.queries),
+                                ),
+                                discovery: [(ir.dup(proof), ir.dup(saved_edges))],
                                 reused: true,
                                 replayed: true,
                                 // The numbers of this build. A helper leaves no word out.
@@ -1609,7 +1642,9 @@ fn reachable_member(
         }
     }
     batch.next.lowered += 1
-    let mut row = input(take name, lower.core(m, c, id, mut p)?)
+    let mut core = lower.core(m, c, id, mut p)?
+    let outside = replace(mut core.outside, [])
+    let mut row = input(take name, take core)
     if i < n {
         row.known = ir.dup(p.known[i])
     }
@@ -1618,28 +1653,21 @@ fn reachable_member(
         if let (
             Some(take saved_edges),
             Some(take embedded),
-        ) = (
-            save_refs(m, c, p, mut lidx, named),
-            embedded_reads(m, c, p, mut lidx, row.core.outside),
-        ) {
+        ) = (save_refs(m, c, p, mut lidx, named), embedded_reads(m, c, p, mut lidx, outside)) {
             let site = if list.is_empty(row.core.body.sites) {
                 None
             } else {
                 check.body_site(m, c, i, mut marks)
             }
             if list.is_empty(row.core.body.sites) || option.is_some(view site) {
-                row
-                    .discovery = Some((
-                    Discovery(
-                        embedded: take embedded,
-                        base: base,
-                        planned: planned(p, id, row.core.functions),
-                        queries: ir.dup(row.core.queries),
-                        body: d,
-                        site: take site,
-                    ),
-                    take saved_edges,
-                ))
+                let proof = Discovery(
+                    embedded: take embedded,
+                    base: base,
+                    planned: planned(p, id, row.core.functions),
+                    body: d,
+                    site: take site,
+                )
+                row.discovery = [(take proof, take saved_edges)]
             }
         }
     }

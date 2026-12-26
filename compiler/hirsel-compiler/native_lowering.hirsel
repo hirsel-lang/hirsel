@@ -2720,6 +2720,7 @@ type DeltaWork {
     clean: List[member.Member],
     breaks: List[u64],
     checked: List[u32],
+    placed_stops: List[bool],
     spans: Spans,
 }
 
@@ -2841,6 +2842,57 @@ fn rebind_linked(batch: Batch, row: PlannedMember, mut item: member.Member) -> b
             batch.literals[int.widen(id)]
         }
         if !member.place_literal(mut item.bytes, batch.target, usage.field, word) {
+            return false
+        }
+    }
+    true
+}
+
+// The delta guard fixes the source numbers and task offset. A nonzero
+// checkpoint layout covers the whole file and each written body's index
+// and relative span. Check every origin, including inlined task sites.
+fn same_stop_locations(
+    m: source.syntax.Module,
+    c: check.Checked,
+    layout: List[Digest],
+    item: member.Member,
+) -> bool {
+    let mut last = 0u64
+    let mut remaining = 0u64
+    for (_, site) in item.exec.source.stops {
+        if site == 0 {
+            continue
+        }
+        let place = ir.task_site(item.exec.source.base, item.exec.source.inlined, site)
+        let number = place >> 32
+        if number != last {
+            let Some(i) = check.numbered_source(c, number) else {
+                return false
+            }
+            if i >= list.len(c.texts) || c.texts[i] == [0; 8] || i >= list.len(m.functions) {
+                return false
+            }
+            let u: u64 = int.widen(m.functions[i].unit)
+            if u >= list.len(layout)
+                || u >= list.len(c.around.layout)
+                || u >= list.len(m.units)
+                || layout[u] == [0; 8]
+                || layout[u] != c.around.layout[u] {
+                return false
+            }
+            let Some(start) = standalone.written_at(m, c, i) else {
+                return false
+            }
+            let at: u64 = int.widen(start)
+            let unit = view m.units[u]
+            if at < unit.start || at >= unit.start + unit.len {
+                return false
+            }
+            remaining = unit.start + unit.len - at
+            last = number
+        }
+        let offset = place & 0xFFFFFFFF
+        if offset == 0 || offset > remaining {
             return false
         }
     }
@@ -3083,6 +3135,10 @@ fn delta_columns(
     if linked && list.len(clean) != plan.prefix + list.len(plan.order) {
         return None
     }
+    let mut placed_stops: List[bool] = []
+    if linked {
+        ir.fill(mut placed_stops, list.len(c.signatures), false)
+    }
     let mut breaks: List[u64] = []
     let n = list.len(c.signatures)
     for k in 0u64 .. list.len(plan.order) {
@@ -3170,6 +3226,9 @@ fn delta_columns(
             }
         }
         if linked && rebind_linked(batch, row, mut clean[plan.prefix + k]) {
+            if i < n {
+                placed_stops[i] = same_stop_locations(m, c, plan.layout, clean[plan.prefix + k])
+            }
             ir.push(mut batch.next.checked, row.id)
             continue
         }
@@ -3205,6 +3264,7 @@ fn delta_columns(
         clean: take clean,
         breaks: take breaks,
         checked: replace(mut batch.next.checked, []),
+        placed_stops: take placed_stops,
         spans: take spans,
     )
     Some(ColumnPlan(
@@ -3334,6 +3394,7 @@ fn compile_delta(
         clean: mut clean,
         breaks: take breaks,
         checked: take checked,
+        placed_stops: take placed_stops,
         spans: take spans,
     ) = take work
     let n = list.len(c.signatures)
@@ -3343,7 +3404,13 @@ fn compile_delta(
     let count = list.len(plan.order)
     let linked = option.is_some(view plan.linked)
     if let Some(take prior) = replace(mut plan.linked, None) {
-        let LinkedPlan(index: mut index, slots: mut slots, ..) = take prior
+        let LinkedPlan(rows: mut rows, index: mut index, slots: mut slots, ..) = take prior
+        let mut at_row = 0u64
+        for take row in replace(mut batch.next.rows, []) {
+            rows[at_row] = take row
+            at_row += 1
+        }
+        batch.next.rows = take rows
         for (id, slot) in batch.next.index {
             ir.map_insert(mut index, id, slot)
         }
@@ -3355,12 +3422,13 @@ fn compile_delta(
     } else {
         map.reserve(mut batch.next.index, count)
         map.reserve(mut batch.next.slots, count)
+        list.reserve(mut batch.next.rows, count)
     }
-    list.reserve(mut batch.next.rows, count)
     list.reserve(mut batch.next.served, count)
     batch.spans.lower += spans.lower
     batch.spans.discover += spans.discover
     list.append(mut batch.next.checked, take checked)
+    batch.next.placed_stops = take placed_stops
     let mut changes: List[(u64, FnDiscovery)] = []
     let first = list.len(members)
     let mut run = 0u64
@@ -3382,12 +3450,17 @@ fn compile_delta(
         if slot == breaks[run] {
             let changed = option.unwrap(map.remove(mut dirty, id))
             let DeltaBody(body: take body, callees: take callees, proof: take proof) = take changed
-            push_bare(mut batch, m, n, p, id)
+            let at_row = first - 1 + slot
+            if !linked {
+                push_bare(mut batch, m, n, p, id)
+            } else {
+                batch.next.rows[at_row].reused = false
+                batch.next.rows[at_row].replayed = false
+            }
             batch.next.lowered += 1
             let hit = stored_member(mut batch, id, proof.fingerprint, callees)
             let item = if let Some(take found) = take hit {
-                let slot = list.len(batch.next.rows) - 1
-                batch.next.rows[slot].reused = true
+                batch.next.rows[at_row].reused = true
                 record_reused_sample(mut batch, m, n, p, id)
                 take found
             } else {
@@ -3431,13 +3504,11 @@ fn compile_delta(
             run += 1
         } else {
             if !linked {
-                ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                push_bare(mut batch, m, n, p, id)
             }
-            let name = definition(m, n, p, int.widen(id))
-            let mut row = input(take name, lower.bodiless(p.addressing, []))
-            row.reused = true
-            row.replayed = true
-            ir.push(mut batch.next.rows, take row)
+            let at_row = first - 1 + slot
+            batch.next.rows[at_row].reused = true
+            batch.next.rows[at_row].replayed = true
             record_reused_sample(mut batch, m, n, p, id)
             ir.push(mut batch.next.served, id)
             batch.next.replayed += 1
