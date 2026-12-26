@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -324,4 +325,90 @@ void launcher_vault_laws(Slot *slots) {
     close(channel[0]);
     close(channel[1]);
     puts("vault line input, limits, pipe passthrough and terminal restoration passed");
+}
+
+static void read_pair(int fd, char a, char b) {
+    char seen[2];
+    assert(read(fd, &seen[0], 1) == 1);
+    assert(read(fd, &seen[1], 1) == 1);
+    assert((seen[0] == a && seen[1] == b) || (seen[0] == b && seen[1] == a));
+}
+
+// Resetting session_asked across session_begin() keeps the first signal of a second
+// profiled session on SIGTERM rather than escalating straight to SIGKILL.
+void launcher_session_laws(Slot *slots, W dir) {
+    typedef struct { void *p; W n, capacity; } Bytes;
+    typedef struct { W tag, a, b, c; } Outcome;
+    int in[2], out[2], status;
+    char byte;
+    assert(!rename("libexec/hirsel/helper", "libexec/hirsel/prof"));
+    assert(!pipe2(in, O_CLOEXEC) && !pipe2(out, O_CLOEXEC));
+    alarm(30);
+    pid_t launcher = fork();
+    assert(launcher >= 0);
+    if (!launcher) {
+        alarm(15);
+        assert(!setpgid(0, 0) && dup2(in[0], 0) == 0 && dup2(out[1], 1) == 1);
+        assert(signal(SIGTERM, SIG_DFL) != SIG_ERR);
+        char path[] = "libexec/hirsel/prof";
+        Bytes rel = {path, sizeof(path) - 1, sizeof(path)};
+        Outcome res = {0};
+        Reply reply = slots[7]((W)&res, dir, (W)&rel, 0500);
+        assert(!reply.fault && !res.tag);
+        W file = res.a;
+        struct stat st;
+        assert(!fstat((int)file, &st));
+        W info[] = {res.b, res.c, (W)st.st_size, 0};
+        Bytes meta = {info, 4, 4};
+        Bytes name = {path, sizeof(path), sizeof(path)};
+        char empty_s[] = "", prof_s[] = "prof", flag_s[] = "-c";
+        char script1_s[] =
+            "exec 3<&0; { read -r x <&3; } >/dev/null & bg=$!; n=0; "
+            "trap 'n=$((n+1)); printf a; if [ \"$n\" -eq 2 ]; then kill $bg 2>/dev/null; exit 0; fi' TERM; "
+            "printf 1; while :; do wait; done";
+        char script2_s[] =
+            "exec 3<&0; { read -r x <&3; } >/dev/null & bg=$!; "
+            "trap 'printf b; kill $bg 2>/dev/null; exit 0' TERM; "
+            "printf 2; while :; do wait; done";
+        Bytes empty = {empty_s, sizeof(empty_s), sizeof(empty_s)};
+        Bytes prof = {prof_s, sizeof(prof_s), sizeof(prof_s)};
+        Bytes flag = {flag_s, sizeof(flag_s), sizeof(flag_s)};
+        Bytes script1 = {script1_s, sizeof(script1_s), sizeof(script1_s)};
+        Bytes script2 = {script2_s, sizeof(script2_s), sizeof(script2_s)};
+
+        Bytes *spec1[] = {&name, &empty, &prof, &flag, &script1};
+        Bytes specs1 = {spec1, 5, 5};
+        reply = slots[10]((W)&res, file, dir, dir, (W)&specs1, (W)&meta);
+        assert(!reply.fault && !res.tag);
+        pid_t child1 = (pid_t)res.a;
+        assert(write(1, "S", 1) == 1);
+        while (waitpid(child1, &status, 0) != child1) assert(errno == EINTR);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        Bytes *spec2[] = {&name, &empty, &prof, &flag, &script2};
+        Bytes specs2 = {spec2, 5, 5};
+        reply = slots[10]((W)&res, file, dir, dir, (W)&specs2, (W)&meta);
+        assert(!reply.fault && !res.tag);
+        pid_t child2 = (pid_t)res.a;
+        assert(write(1, "R", 1) == 1);
+        while (waitpid(child2, &status, 0) != child2) assert(errno == EINTR);
+        _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+    }
+    close(in[0]);
+    close(out[1]);
+    read_pair(out[0], '1', 'S');
+    for (int i = 0; i < 2; i++) {
+        assert(!kill(-launcher, SIGTERM));
+        assert(read(out[0], &byte, 1) == 1 && byte == 'a');
+    }
+    read_pair(out[0], '2', 'R');
+    assert(!kill(-launcher, SIGTERM));
+    assert(read(out[0], &byte, 1) == 1 && byte == 'b');
+    assert(waitpid(launcher, &status, 0) == launcher);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    alarm(0);
+    close(in[1]);
+    close(out[0]);
+    assert(!rename("libexec/hirsel/prof", "libexec/hirsel/helper"));
+    puts("consecutive profiled sessions reset signal escalation passed");
 }

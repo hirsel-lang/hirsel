@@ -33,6 +33,7 @@ extern void hirsel_core_boot(char **, void *, void *);
 extern W hirsel_core_slot_laws(void);
 extern void launcher_unit_laws(Slot *, W, W, W);
 extern void launcher_vault_laws(Slot *);
+extern void launcher_session_laws(Slot *, W);
 
 #define CALL(i, ...) invoke(i, (W[]){0, ##__VA_ARGS__, 0, 0, 0, 0, 0, 0} + 1)
 #define ARG(x) ((W)&(x))
@@ -376,6 +377,7 @@ static void processes(W dir, Result fixture) {
     assert(!stat("fleet-state/effect",&s) && s.st_size == 8);
     close((int)file);
     profiler_signals(dir);
+    launcher_session_laws(hirsel_launcher_abi.slot, dir);
 }
 
 static W startup_report(W status) {

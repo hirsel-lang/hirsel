@@ -1,9 +1,12 @@
 #include <errno.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <time.h>
 
 extern W hirsel_core_alloc_admitted(W,W,W,W,B), hirsel_core_block_payer(W);
 extern void hirsel_core_free(W,W), hirsel_core_refunds_drain(W);
+extern void hirsel_core_share(W,bool);
+extern W hirsel_core_shared_share(W);
 extern B hirsel_core_work_steps(W,W,W,W,W);
 typedef struct { W sender, receiver, available; B status; } Channel;
 typedef struct { B kind, status; } Receive;
@@ -185,9 +188,131 @@ static void fanout(W workers, W count, W checkpoints) {
     assert(!pthread_barrier_destroy(&workers_ready));
 }
 
+struct ShareRace { pthread_barrier_t *start; uint64_t *count; };
+
+static void *share_race_worker(void *arg) {
+    struct ShareRace *race = arg;
+    pthread_barrier_wait(race->start);
+    hirsel_core_share((W)race->count, true);
+    return NULL;
+}
+
+static void share_saturation(void) {
+    uint64_t *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(shared != MAP_FAILED);
+    for (int mode = 0; mode < 4; ++mode) {
+        *shared = mode == 3 ? UINT64_MAX - 1 : UINT64_MAX;
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            alarm(10);
+            if (mode == 0) hirsel_core_share((W)shared, true);
+            else if (mode == 1) hirsel_core_share((W)shared, false);
+            else if (mode == 2) (void)hirsel_core_shared_share((W)shared);
+            else {
+                pthread_barrier_t start;
+                pthread_t other;
+                struct ShareRace race = {&start, shared};
+                assert(!pthread_barrier_init(&start, NULL, 2));
+                assert(!pthread_create(&other, NULL, share_race_worker, &race));
+                pthread_barrier_wait(&start);
+                hirsel_core_share((W)shared, true);
+                assert(!pthread_join(other, NULL));
+            }
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 73);
+        assert(*shared == UINT64_MAX);
+    }
+    assert(!munmap(shared, 4096));
+}
+
+enum { SHELF_SLABS = 6, SHELF_BLOCKS = SLOTS * SHELF_SLABS, SHELF_EXTRA = SLOTS * 4 };
+struct ShelvedSlot { _Atomic W ptr; W stamp; };
+static struct ShelvedSlot shelf_wave1[SHELF_BLOCKS];
+static struct ShelvedSlot shelf_wave2[SHELF_EXTRA / 2];
+
+static void free_published(struct ShelvedSlot *slot) {
+    W p;
+    while (!(p = atomic_load_explicit(&slot->ptr, memory_order_acquire))) sched_yield();
+    W stamp = slot->stamp;
+    W *block = (W *)p;
+    assert(block[0] == stamp + 1 && block[27] == ~stamp);
+    hirsel_core_free(p, PRICE);
+}
+
+static void *shelf_worker(void *arg) {
+    int id = (int)(intptr_t)arg;
+    // Free all slots of even slabs and the first half of odd slabs concurrently with allocation.
+    for (int i = id; i < SHELF_BLOCKS; i += RETURNS) {
+        int slab = i / SLOTS, slot = i % SLOTS;
+        if ((slab & 1) == 0 || slot < 128) free_published(&shelf_wave1[i]);
+    }
+    // Drain the remaining slots of odd slabs while the owner reopens and refills slabs.
+    for (int i = id; i < SHELF_BLOCKS; i += RETURNS) {
+        int slab = i / SLOTS, slot = i % SLOTS;
+        if ((slab & 1) != 0 && slot >= 128) free_published(&shelf_wave1[i]);
+    }
+    for (int i = id; i < SHELF_EXTRA / 2; i += RETURNS) free_published(&shelf_wave2[i]);
+    return NULL;
+}
+
+static void slab_shelving_stress(void) {
+    W room = PRICE * (SHELF_BLOCKS + SHELF_EXTRA + SLOTS);
+    W local[SHELF_EXTRA / 2];
+    for (int round = 0; round < 8; ++round) {
+        for (int i = 0; i < SHELF_BLOCKS; ++i) {
+            shelf_wave1[i].stamp = (W)round * 10000 + (W)i;
+            atomic_store_explicit(&shelf_wave1[i].ptr, 0, memory_order_relaxed);
+        }
+        for (int i = 0; i < SHELF_EXTRA / 2; ++i) {
+            shelf_wave2[i].stamp = (W)round * 10000 + SHELF_BLOCKS + (W)i;
+            atomic_store_explicit(&shelf_wave2[i].ptr, 0, memory_order_relaxed);
+        }
+        W ctx = hirsel_core_context_new(room);
+        hirsel_core_task_bind(ctx);
+        pthread_t threads[RETURNS];
+        for (int t = 0; t < RETURNS; ++t)
+            assert(!pthread_create(&threads[t], NULL, shelf_worker, (void *)(intptr_t)t));
+        for (int i = 0; i < SHELF_BLOCKS; ++i) {
+            W p = take_block(ctx, shelf_wave1[i].stamp);
+            atomic_store_explicit(&shelf_wave1[i].ptr, p, memory_order_release);
+        }
+        int local_n = 0, remote_n = 0;
+        for (int i = 0; i < SHELF_EXTRA; ++i) {
+            if (i & 1) {
+                W p = take_block(ctx, shelf_wave2[remote_n].stamp);
+                atomic_store_explicit(&shelf_wave2[remote_n].ptr, p, memory_order_release);
+                remote_n++;
+            } else {
+                W stamp = (W)round * 10000 + SHELF_BLOCKS + SHELF_EXTRA + (W)local_n;
+                local[local_n++] = take_block(ctx, stamp);
+            }
+        }
+        for (int i = 0; i < local_n; ++i) {
+            W stamp = (W)round * 10000 + SHELF_BLOCKS + SHELF_EXTRA + (W)i;
+            W *block = (W *)local[i];
+            assert(block[0] == stamp + 1 && block[27] == ~stamp);
+            hirsel_core_free(local[i], PRICE);
+        }
+        for (int t = 0; t < RETURNS; ++t) assert(!pthread_join(threads[t], NULL));
+        check_room(ctx, room);
+        W last = take_block(ctx, 99);
+        W payer = hirsel_core_block_payer(last);
+        hirsel_core_context_free(ctx);
+        assert(*(W *)last == 100);
+        hirsel_core_free(last, PRICE);
+        assert(!mapped(last) && !mapped(payer));
+    }
+}
+
 static void concurrency_tests(void) {
     alarm(60);
+    share_saturation();
     slab_returns();
+    slab_shelving_stress();
     for (W n = 1; n <= 8; n *= 2) {
         trace_pages = true;
         atomic_store(&allocated,0);

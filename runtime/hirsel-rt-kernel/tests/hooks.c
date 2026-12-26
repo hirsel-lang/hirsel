@@ -366,6 +366,7 @@ int main(int argc,char **argv) {
         service_tests();
         concurrency_tests();
     }
+    else if (!strcmp(argv[1],"slab-stress")) slab_shelving_stress();
     else if (!strcmp(argv[1],"kernel-bench")) kernel_bench();
     else {
         W input[64] = {4096}, len;
