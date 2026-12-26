@@ -517,7 +517,8 @@ row, and a refused source path or a repeated one is a `PACK-3` row at that path.
 signatures of a mismatch and are `None` otherwise. Lines are one-based and columns
 count Unicode scalars from one. A span covers `line:column` up to and excluding
 `end_line:end_column`. `file` is the submitted path for a submitted source and the
-package member path for any other member. The row carries no source text, which
+package member path for any other member. A related site in `core` or `std` has no
+such path and is left out. The row carries no source text, which
 the caller cuts from the sources it submitted. Rows are in checker order. When the
 encoded rows exceed
 [`host.registry.check.diagnostics_bytes`](../operator-settings.md#host-registry-check-diagnostics-bytes),
@@ -527,7 +528,8 @@ rest. A report with rejections always has at least one row or a positive
 
 **`evaluate`.** The request is the pinned signature, the guest, the canonical
 encoding of `input` and the two limits. `I` and `O` are `codec` data and the
-export is `fn(I) -> O` with no `waits`. The worker adds a source member
+export is `fn(I) -> O` with no `waits`. An export that has the pinned signature but is
+not such a function is refused at its declaration under the checker's rule. The worker adds a source member
 `hirsel_evaluate.hirsel` to the head package whose `run(input: Bytes) -> Bytes`
 calls `std.guest.adapt` with the export; a guest that submits that path is refused
 with a `PACK-3` diagnostic. The worker checks the guest and admits the
