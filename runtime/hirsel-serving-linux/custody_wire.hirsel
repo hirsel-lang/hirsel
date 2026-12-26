@@ -1,0 +1,257 @@
+// "custody.sock"
+const custody_sock: Inline[u64, 2] = [0x2e79646f74737563, 0x6b636f73]
+
+// The ingress stream's largest record in either direction, a routes order.
+@private_kernel
+fn ingress_frame() -> u64 noalloc {
+    262202
+}
+
+@private_kernel
+fn send_all(fd: u64, p: u64, n: u64) -> bool noalloc {
+    let mut at = 0
+    let mut ok = true
+    while ok && at < n {
+        let sent = rt.syscall(44, fd, p + at, n - at, 0x4040, 0, 0)
+        if sent == 0 - 11 {
+            ok = wait_event(fd, 4, 5000)
+        } else if sent != 0 - 4 {
+            ok = sent != 0 && !bad(sent)
+            at = at + sent
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn receive_all(fd: u64, p: u64, n: u64) -> bool noalloc {
+    let mut at = 0
+    let mut ok = true
+    while ok && at < n {
+        let got = rt.syscall(45, fd, p + at, n - at, 64, 0, 0)
+        if got == 0 - 11 {
+            ok = wait_event(fd, 1, 5000)
+        } else if got != 0 - 4 {
+            ok = got != 0 && got <= n - at
+            at = at + got
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn custody_reply(s: u64, kind: u64, op: u64, a: u64, b: u64) -> bool noalloc {
+    let head = rt.stack_alloc(bytes[CustodyFrame], 8)
+    rt.store32(head + rt.offset_of(CustodyFrame, kind), kind)
+    rt.store32(head + rt.offset_of(CustodyFrame, length), 0)
+    rt.store64(head + rt.offset_of(CustodyFrame, op), op)
+    rt.store64(head + rt.offset_of(CustodyFrame, a), a)
+    rt.store64(head + rt.offset_of(CustodyFrame, b), b)
+    send_all(rt.borrow(ServingSession, s).stream, head, bytes[CustodyFrame])
+}
+
+@private_kernel
+fn listen_private(name: u64) -> u64 noalloc {
+    let addr = rt.stack_alloc(bytes[ServingUnixAddress], 8)
+    let n = length(name)
+    rt.zero(addr, bytes[ServingUnixAddress])
+    rt.store16(addr + rt.offset_of(ServingUnixAddress, family), 1)
+    rt.copy(addr + rt.offset_of(ServingUnixAddress, path), name, n + 1)
+    let fd = rt.syscall(41, 1, 0x80801, 0)
+    if bad(fd) || rt.syscall(49, fd, addr, n + 3) != 0 || rt.syscall(50, fd, 16) != 0 {
+        0 - 1
+    } else {
+        fd
+    }
+}
+
+// Accept one connection and keep it only when the supervised process made it.
+@private_kernel
+fn accept_peer(listener: u64, pid: u64) -> u64 noalloc {
+    let cred = rt.stack_alloc(bytes[ServingPeer], 8)
+    rt.store32(cred + rt.offset_of(ServingPeer, length), 12)
+    let fd = rt.syscall(288, listener, 0, 0, 0x80000)
+    if bad(fd) {
+        fd
+    } else if rt.syscall(55, fd, 1, 17, cred, cred + rt.offset_of(ServingPeer, length)) == 0
+        && rt.u64(rt.borrow(ServingPeer, cred).length) == 12
+        && rt.u64(rt.borrow(ServingPeer, cred).pid) == pid
+        && rt.u64(rt.borrow(ServingPeer, cred).uid) == rt.syscall(107) {
+        fd
+    } else {
+        close_fd(fd)
+        0 - 1
+    }
+}
+
+// The launcher opens a child's stream here and names its op before it asks for
+// the start, so the next accepted stream is that child's.
+@private_kernel
+fn accept_stream(s: u64, op: u64) -> u64 noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let named = rt.stack_alloc(8, 8)
+    let deadline = now_custody() + 5000
+    let mut fd = 0 - 1
+    let mut more = true
+    while more {
+        more = wait_event(session.listener, 1, remaining(deadline))
+        if more {
+            fd = accept_peer(session.listener, rt.borrow(ServingChild, session.launcher).pid)
+            more = bad(fd)
+        }
+    }
+    if !bad(fd) && (!receive_all(fd, named, 8) || rt.load64(named) != op) {
+        close_fd(fd)
+        fd = 0 - 1
+    }
+    fd
+}
+
+// The body length each request kind allows. Attach: three words and a key.
+@private_kernel
+fn request_sized(kind: u64, n: u64) -> bool noalloc {
+    if kind == 1 || kind == 2 || kind == 9 {
+        n != 0 && n <= 0x1000000
+    } else if kind == 4 {
+        n != 0 && n <= ingress_frame()
+    } else if kind == 5 {
+        n >= 24 && n <= 152
+    } else if kind == 6 {
+        n == 16 || n == 28
+    } else if kind == 12 {
+        n != 0 && n <= 65536
+    } else {
+        n == 0
+            && (
+                kind == 3
+                    || kind == 7
+                    || kind == 8
+                    || kind == 10
+                    || kind == 11
+                    || kind == 13
+                    || kind == 14
+            )
+    }
+}
+
+@private_kernel
+fn custody_buffer(buffer: u64, n: u64) -> u64 noalloc {
+    let old = rt.borrow(CustodyBuffer, buffer).capacity
+    if n > old {
+        let mut size = 4096
+        while size < n {
+            size = size * 2
+        }
+        let body = mapped(size)
+        if !bad(body) {
+            if old != 0 {
+                let freed = rt.syscall(11, rt.borrow(CustodyBuffer, buffer).data, old)
+            }
+            rt.store64(buffer + rt.offset_of(CustodyBuffer, data), body)
+            rt.store64(buffer + rt.offset_of(CustodyBuffer, capacity), size)
+        }
+        body
+    } else {
+        rt.borrow(CustodyBuffer, buffer).data
+    }
+}
+
+@private_kernel
+fn custody_request(s: u64, buffer: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let head = rt.stack_alloc(bytes[CustodyFrame], 8)
+    let stream = session.stream
+    if !receive_all(stream, head, bytes[CustodyFrame]) {
+        false
+    } else {
+        let kind = rt.u64(rt.borrow(CustodyFrame, head).kind)
+        let n = rt.u64(rt.borrow(CustodyFrame, head).length)
+        let op = rt.borrow(CustodyFrame, head).op
+        let a = rt.borrow(CustodyFrame, head).a
+        let b = rt.borrow(CustodyFrame, head).b
+        let base_a = a & 7
+        if !request_sized(kind, n)
+            || (b & 0xffffffff) > n
+            || (b >> 32) > n
+            || ((kind == 10 || kind == 13 || kind == 14) && (a != 0 || b != 0))
+            || ((kind == 11 || kind == 12) && b != 0)
+            || (kind == 9 && (a > 15 || (base_a != 1 && base_a != 5)))
+            || (kind == 2 && (a > 15 || (base_a > 2 && base_a != 5)))
+            || (
+                kind != 2
+                    && kind != 3
+                    && kind != 5
+                    && kind != 9
+                    && kind != 11
+                    && kind != 12
+                    && a > 2
+            ) {
+            false
+        } else if kind == 10 {
+            assembly_start(s, op)
+        } else if kind == 11 {
+            helper_start(s, op, a)
+        } else if kind == 13 {
+            journal_offer(s, op)
+        } else if kind == 14 {
+            journal_drop(s, op)
+        } else if kind == 3 {
+            signal_workload(s, op, a)
+        } else if n == 0 {
+            listener_request(s, kind, op)
+        } else {
+            let size = n + ((b & 0xffffffff) + (b >> 32) + 8) * 8
+            let body = custody_buffer(buffer, size)
+            let mut ok = !bad(body)
+                && receive_all(stream, body, n)
+                && ((kind > 2 && kind != 9 && kind != 12) || rt.load8(body + n - 1) == 0)
+            if ok {
+                ok = if kind == 1 {
+                    resolve_assembly(s, op, body)
+                } else if kind == 4 {
+                    rt.store32(head + rt.offset_of(CustodyFrame, kind), n)
+                    send_all(rt.u64(rt.borrow(IngressReceiver, session.receiver).control), head, 4)
+                        && send_all(
+                            rt.u64(rt.borrow(IngressReceiver, session.receiver).control),
+                            body,
+                            n,
+                        )
+                } else if kind == 5 {
+                    attach_front(s, op, a, body, n)
+                } else if kind == 6 {
+                    bind_listener(s, op, body, n)
+                } else if kind == 12 {
+                    journal_start(s, op, a, body, n)
+                } else {
+                    start_workload(s, op, body, n, a, b, kind == 9)
+                }
+            }
+            ok
+        }
+    }
+}
+
+// Relay one ingress control record. host-run reads only its length.
+@private_kernel
+fn ingress_notice(s: u64, buffer: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let head = rt.stack_alloc(bytes[CustodyFrame], 8)
+    let source = rt.u64(rt.borrow(IngressReceiver, session.receiver).control)
+    rt.zero(head, bytes[CustodyFrame])
+    if !receive_all(source, head + rt.offset_of(CustodyFrame, length), 4) {
+        false
+    } else {
+        let n = rt.u64(rt.borrow(CustodyFrame, head).length)
+        let body = if n == 0 || n > ingress_frame() {
+            0 - 1
+        } else {
+            custody_buffer(buffer, n)
+        }
+        rt.store32(head + rt.offset_of(CustodyFrame, kind), 5)
+        let ok = !bad(body)
+            && receive_all(source, body, n)
+            && send_all(session.stream, head, bytes[CustodyFrame])
+            && send_all(session.stream, body, n)
+        ok
+    }
+}

@@ -1,0 +1,363 @@
+// "/dev/null"
+const null_path: Inline[u64, 2] = [0x6c756e2f7665642f, 0x6c]
+
+// "HIRSEL_HOST_PID="
+const host_pid_key: Inline[u64, 3] = [0x485f4c4553524948, 0x3d4449505f54534f, 0x0]
+
+// "HIRSEL_COMPILER=6"
+const compiler_entry: Inline[u64, 3] = [0x435f4c4553524948, 0x3d52454c49504d4f, 0x36]
+
+// "/proc/self/exe"
+const host_exe: Inline[u64, 2] = [0x65732f636f72702f, 0x6578652f666c]
+
+// Count the strings and lay out argv and envp behind them.
+@private_kernel
+fn word_table(
+    body: u64,
+    n: u64,
+    argc: u64,
+    envc: u64,
+    table: u64,
+    pid: u64,
+    first: u64,
+    seated: bool,
+    seat_out: u64,
+) -> bool noalloc {
+    let mut p = body
+    let mut i = 0
+    let end = body + n
+    let mut slot = table
+    let total = first + argc + envc
+    while p < end && i < total {
+        if i == 1 || i >= first {
+            if i == first + argc {
+                rt.store64(slot, 0)
+                slot = slot + bytes[u64]
+            }
+            rt.store64(slot, p)
+            slot = slot + bytes[u64]
+        }
+        p = find(p, 0) + 1
+        i = i + 1
+    }
+    if envc == 0 {
+        rt.store64(slot, 0)
+        slot = slot + bytes[u64]
+    }
+    if pid != 0 {
+        rt.store64(slot, pid)
+        slot = slot + bytes[u64]
+    }
+    rt.store64(slot, 0)
+    if !seated {
+        rt.store64(seat_out, 0)
+        i == total && p == end
+    } else if i != total || p >= end {
+        rt.store64(seat_out, 0)
+        false
+    } else {
+        rt.store64(seat_out, p)
+        let mut q = p
+        let mut j = 0
+        while q < end && j < 4 {
+            q = find(q, 0) + 1
+            j = j + 1
+        }
+        j == 4 && q == end
+    }
+}
+
+// A supervisor for a workload with a Compiler grant: 0 without one, or its descriptor. The
+// workers sit beside this program.
+@private_kernel
+fn workload_compiler(s: u64, image: u64) -> u64 noalloc {
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
+    if rt.syscall(332, image, rt.global(one) + 1, 4096, 0x7ff, stat) != 0
+        || rt.borrow(ServingStat, stat).size < 64
+        || !image_compiles(image, rt.borrow(ServingStat, stat).size) {
+        0
+    } else {
+        let path = rt.stack_alloc(4096, 8)
+        let n = rt.syscall(267, 0 - 100, rt.global(host_exe), path, 4095)
+        let mut end = if n < 4096 {
+            n
+        } else {
+            0
+        }
+        while end > 1 && rt.load8(path + end - 1) != 47 {
+            end = end - 1
+        }
+        rt.store8(path + end, 0)
+        let base = directory(0 - 100, path)
+        let fd = hirsel_core_compiler_launch(base, rt.borrow(ServingSession, s).root, 0)
+        if !bad(base) {
+            close_fd(base)
+        }
+        fd
+    }
+}
+
+@private_kernel
+fn append_word(list: u64, word: u64) noalloc {
+    let mut slot = list
+    while rt.load64(slot) != 0 {
+        slot = slot + bytes[u64]
+    }
+    rt.store64(slot, word)
+    rt.store64(slot + bytes[u64], 0)
+}
+
+// Failure codes: 1 record, 2 kind, 3 image, 4 directory, 5 stream, 6 process
+// (b is the error number), 8 release files, 9 a sealed value, 10 pool unavailable,
+// 11 not a packed image.
+@private_kernel
+fn start_workload(
+    s: u64,
+    op: u64,
+    body: u64,
+    n: u64,
+    streams: u64,
+    counts: u64,
+    packed: bool,
+) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let before = session.count
+    let stream = streams & 3
+    let seated = (streams & 8) != 0
+    let record = rt.stack_alloc(bytes[AssemblyRecord], 8)
+    let name = rt.stack_alloc(72, 8)
+    let host = rt.stack_alloc(40, 8)
+    let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
+    let gone = rt.stack_alloc(bytes[CustodyExit], 8)
+    let front = rt.stack_alloc(bytes[ServingPair], 8)
+    let designated = rt.stack_alloc(40, 8)
+    let seat_slot = rt.stack_alloc(8, 8)
+    let jfds = rt.stack_alloc(bytes[JournalDescriptors], 8)
+    rt.zero(jfds, bytes[JournalDescriptors])
+    let argc = counts & 0xffffffff
+    let envc = counts >> 32
+    let words = body + ((n + 8) & (0 - 8))
+    rt.copy(host, rt.global(host_pid_key), 16)
+    let host_end = format_number(host + 16, rt.syscall(39))
+    let framed = word_table(
+        body,
+        n,
+        argc,
+        envc,
+        words,
+        if stream == 1 {
+            host
+        } else {
+            0
+        },
+        if packed {
+            5
+        } else {
+            4
+        },
+        seated,
+        seat_slot,
+    )
+    let seat_ptr = rt.load64(seat_slot)
+    let seat_len = if seated && seat_ptr != 0 {
+        body + n - seat_ptr
+    } else {
+        0
+    }
+    let args_end = if seated && seat_ptr != 0 {
+        seat_ptr
+    } else {
+        body + n
+    }
+    let has_jfds = if framed && seated {
+        journal_take_offer(s, op, jfds)
+    } else {
+        true
+    }
+    let fd = if framed && stream != 0 {
+        accept_stream(s, op)
+    } else {
+        0
+    }
+    let places = if framed && !bad(fd) && (streams & 4) != 0 {
+        accept_stream(s, op)
+    } else {
+        0
+    }
+    let mut code = if !framed {
+        0 - 1
+    } else if !has_jfds || bad(fd) || bad(places) || session_has_op(s, op) {
+        5
+    } else {
+        assembly_record(session.dir, body, record)
+    }
+    let mut error = 0
+    let mut image = 0 - 1
+    let mut cwd = 0 - 1
+    let mut tree = 0
+    let mut compiler = 0
+    let mut rights = 0
+    if code == 0 && packed && rt.borrow(AssemblyRecord, record).version != 6 {
+        code = 11
+    } else if code == 0 && !packed && rt.borrow(AssemblyRecord, record).version != 7 {
+        code = 2
+    }
+    if code == 0 && !packed {
+        hex_text(name, record + rt.offset_of(AssemblyRecord, image), 32)
+        image = object_fd(session.dir, rt.global(image_dir), name)
+        if bad(image) || !valid_image(image, name) {
+            code = 3
+        }
+    }
+    if code == 0 {
+        let leaf = find(body, 0) + 1
+        cwd = group_directory(session.dir, leaf)
+        tree = asset_tree(session.dir, find(find(leaf, 0) + 1, 0) + 1)
+        if bad(cwd) {
+            code = 4
+        } else if bad(tree) {
+            code = 8
+        } else if packed {
+            code = packed_start(
+                s,
+                op,
+                record,
+                leaf,
+                args_end,
+                counts,
+                fd,
+                cwd,
+                tree,
+                places,
+                seat_ptr,
+                seat_len,
+                jfds,
+            )
+        } else {
+            // The compiler supervisor keeps what it inherits, so it starts first.
+            compiler = workload_compiler(s, image)
+            rights = workload_rights(session.vault, image, seat_ptr, body + n)
+        }
+        if code != 0 || packed {
+            // No dedicated process to start.
+        } else if bad(compiler) {
+            code = 6
+            error = 0 - compiler
+        } else if rights == 0 - 2 {
+            code = 9
+        } else if bad(rights) {
+            code = 6
+            error = 0 - rights
+        } else if stream == 1 && rt.syscall(53, 1, 0x80001, 0, front) != 0 {
+            code = 5
+        } else {
+            rt.zero(table, bytes[ServingDescriptors])
+            let env = words + (argc + 2) * bytes[u64]
+            if compiler != 0 {
+                append_word(env, rt.global(compiler_entry))
+                rt.store32(table + rt.offset_of(ServingDescriptors, fd6), compiler)
+            }
+            if rights != 0 {
+                designation(designated, rt.global(rights_key), rt.global(child_rights))
+                append_word(env, designated)
+                rt.store32(table + rt.offset_of(ServingDescriptors, fd3), rights)
+            }
+            let null = session.null_fd
+            rt.store32(
+                table + rt.offset_of(ServingDescriptors, stdin),
+                if stream == 2 {
+                    fd
+                } else {
+                    null
+                },
+            )
+            rt.store32(
+                table + rt.offset_of(ServingDescriptors, stdout),
+                rt.u64(rt.borrow(ServingDescriptors, table).stdin),
+            )
+            if stream == 1 {
+                rt.store32(table + rt.offset_of(ServingDescriptors, fd4), fd)
+                rt.store32(
+                    table + rt.offset_of(ServingDescriptors, fd7),
+                    rt.u64(rt.borrow(ServingPair, front).second),
+                )
+            }
+            rt.store32(table + rt.offset_of(ServingDescriptors, fd5), tree)
+            rt.store32(table + rt.offset_of(ServingDescriptors, fd8), places)
+            if seated {
+                rt.store32(
+                    table + rt.offset_of(ServingDescriptors, fd9),
+                    rt.u64(rt.borrow(JournalDescriptors, jfds).data),
+                )
+                rt.store32(
+                    table + rt.offset_of(ServingDescriptors, fd10),
+                    rt.u64(rt.borrow(JournalDescriptors, jfds).control),
+                )
+                rt.store32(
+                    table + rt.offset_of(ServingDescriptors, fd11),
+                    rt.u64(rt.borrow(JournalDescriptors, jfds).observer),
+                )
+            }
+            error = if grow_nodes(s) {
+                spawn_node(s, Dedicated(op), image, cwd, find(leaf, 0) + 1, words, env, table, 0)
+            } else {
+                12
+            }
+            if error != 0 {
+                code = 6
+            }
+            if stream == 1 {
+                close_fd(rt.u64(rt.borrow(ServingPair, front).second))
+                if code == 0 {
+                    let spawned = rt.borrow_mut(CustodyNode, node_at(s, before))
+                    spawned.front = rt.u64(rt.borrow(ServingPair, front).first)
+                } else {
+                    close_fd(rt.u64(rt.borrow(ServingPair, front).first))
+                }
+            }
+        }
+    }
+    if rt.u64(rt.borrow(JournalDescriptors, jfds).data) != 0 {
+        close_fd(rt.u64(rt.borrow(JournalDescriptors, jfds).data))
+        close_fd(rt.u64(rt.borrow(JournalDescriptors, jfds).control))
+        close_fd(rt.u64(rt.borrow(JournalDescriptors, jfds).observer))
+    }
+    if !bad(image) {
+        close_fd(image)
+    }
+    if !bad(cwd) {
+        close_fd(cwd)
+    }
+    if tree != 0 && !bad(tree) {
+        close_fd(tree)
+    }
+    if fd != 0 && !bad(fd) {
+        close_fd(fd)
+    }
+    if places != 0 && !bad(places) {
+        close_fd(places)
+    }
+    if compiler != 0 && !bad(compiler) {
+        close_fd(compiler)
+    }
+    if rights != 0 && !bad(rights) {
+        close_fd(rights)
+    }
+    let count = session.count
+    if code == 0 - 1 {
+        false
+    } else if code != 0 {
+        let mut drained = true
+        if !packed && code == 6 && count > before {
+            let node = node_at(s, before)
+            kill_node(s, node)
+            drained = end_node(s, node, gone)
+            drop_node(s, node)
+        }
+        drained && custody_reply(s, 3, op, code, error)
+    } else if packed || rt.borrow(CustodyNode, node_at(s, before)).started {
+        custody_reply(s, 2, op, 0, 0)
+    } else {
+        true
+    }
+}

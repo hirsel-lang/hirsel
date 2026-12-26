@@ -1,0 +1,142 @@
+// The record of a listener, or 0.
+@private_kernel
+fn listener_at(s: u64, id: u64) -> u64 noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let mut i = 0
+    let mut found = 0
+    while found == 0 && i < session.listener_count {
+        let row = session.listeners + i * bytes[CustodyListener]
+        if rt.borrow(CustodyListener, row).id == id {
+            found = row
+        }
+        i = i + 1
+    }
+    found
+}
+
+// The error number of a refused bind, or 0 with the socket at `out`.
+@private_kernel
+fn open_listener(addr: u64, n: u64, out: u64) -> u64 noalloc {
+    let set = rt.stack_alloc(8, 8)
+    rt.store32(set, 1)
+    let fd = rt.syscall(41, rt.load16(addr), 0x80801, 0)
+    if bad(fd) {
+        0 - fd
+    } else {
+        let mut rc = rt.syscall(54, fd, 1, 2, set, 4)
+        if rc == 0 {
+            rc = rt.syscall(49, fd, addr, n)
+        }
+        if rc == 0 {
+            rc = rt.syscall(50, fd, 4096)
+        }
+        if rc == 0 {
+            rt.store32(set, n)
+            rc = rt.syscall(51, fd, addr, set)
+        }
+        if rc == 0 {
+            rt.store64(out, fd)
+        } else {
+            close_fd(fd)
+        }
+        0 - rc
+    }
+}
+
+@private_kernel
+fn bind_listener(s: u64, id: u64, addr: u64, n: u64) -> bool noalloc {
+    let session = rt.borrow_mut(ServingSession, s)
+    let fd = rt.stack_alloc(8, 8)
+    if session.listeners == 0 {
+        session.listeners = mapped(listener_limit() * bytes[CustodyListener])
+    }
+    let count = session.listener_count
+    if bad(session.listeners) || listener_at(s, id) != 0 {
+        false
+    } else {
+        let error = if count == listener_limit() {
+            24
+        } else {
+            open_listener(addr, n, fd)
+        }
+        if error == 0 {
+            let row = session.listeners + count * bytes[CustodyListener]
+            rt.store64(row + rt.offset_of(CustodyListener, id), id)
+            rt.store32(row + rt.offset_of(CustodyListener, socket), rt.load64(fd))
+            rt.store32(row + rt.offset_of(CustodyListener, watched), 0)
+            session.listener_count = count + 1
+        }
+        custody_reply(s, 7, id, network_port(addr), error)
+    }
+}
+
+@private_kernel
+fn listener_request(s: u64, kind: u64, id: u64) -> bool noalloc {
+    let session = rt.borrow_mut(ServingSession, s)
+    let row = listener_at(s, id)
+    if row == 0 {
+        false
+    } else if kind == 7 {
+        rt.store32(row + rt.offset_of(CustodyListener, watched), 1)
+        true
+    } else {
+        let last = session.listener_count - 1
+        close_fd(rt.u64(rt.borrow(CustodyListener, row).socket))
+        rt.copy(row, session.listeners + last * bytes[CustodyListener], bytes[CustodyListener])
+        session.listener_count = last
+        true
+    }
+}
+
+@private_kernel
+fn report_arrivals(s: u64, polled: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let mut i = 0
+    let mut ok = true
+    while ok && i < session.listener_count {
+        let row = session.listeners + i * bytes[CustodyListener]
+        if serving_events(polled, i) != 0 {
+            rt.store32(row + rt.offset_of(CustodyListener, watched), 0)
+            ok = custody_reply(s, 8, rt.borrow(CustodyListener, row).id, 0, 0)
+        }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let frame = rt.stack_alloc(176, 8)
+    let receiver = session.receiver
+    let front = take_front_fd(s, op)
+    let row = listener_at(s, id)
+    if front == 0 {
+        custody_reply(s, 6, op, 0, 0)
+    } else if id != 0 && row == 0 {
+        close_fd(front)
+        false
+    } else {
+        let transfer = attach(
+            receiver,
+            if row == 0 {
+                0
+            } else {
+                rt.u64(rt.borrow(CustodyListener, row).socket)
+            },
+            front,
+        )
+        close_fd(front)
+        rt.store32(frame + rt.offset_of(IngressFrame, length), n + bytes[IngressFrame] - bytes[u32])
+        rt.store8(frame + rt.offset_of(IngressFrame, kind), 1)
+        rt.store64(frame + rt.offset_of(IngressFrame, transfer), transfer)
+        rt.copy(frame + bytes[IngressFrame], body, n)
+        transfer != 0
+            && send_all(
+                rt.u64(rt.borrow(IngressReceiver, receiver).control),
+                frame,
+                n + bytes[IngressFrame],
+            )
+            && custody_reply(s, 6, op, transfer, 0)
+    }
+}

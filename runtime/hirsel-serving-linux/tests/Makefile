@@ -298,11 +298,17 @@ catalog-run:
 	test "$$(ps -o comm= -p "$$pid")" = assembly-worker
 	kill -KILL "$$pid"
 	if wait "$$request"; then exit 1; fi
-	grep -Fxq '{"member":"interrupted","state":"failed","message":"assembly worker exited"}' interrupted.log
+	receipt='"request":"([0-9a-f]{32})","operation":"host/[0-9a-f]{32}/\1","revision":"'
+	grep -Exq '[{]"member":"interrupted","state":"failed",'"$$receipt$$revision"'","message":"assembly worker exited"[}]' interrupted.log
 	test ! -e objects/assemblies
 	plan_release ledger complete
-	publish_release | tee installed.log
-	grep -Fxq '{"member":"ledger","state":"installed"}' installed.log
+	status=0
+	publish_release >held.log || status=$$?
+	test "$$status" = 75
+	grep -Exq '[{]"member":"ledger","state":"held",'"$$receipt$$revision"'","message":"[^"]+","stage":"admission","decision":"[0-9a-f]{64}","asks":\["Dir=\."\][}]' held.log
+	decision=$$(grep -oP '"decision":"\K[0-9a-f]{64}' held.log)
+	"$$helpers/fleet_ask" publish "$$revision" "$$decision" <release | tee installed.log
+	grep -Exq '[{]"member":"ledger","state":"installed",'"$$receipt$$revision"'"[}]' installed.log
 	../client ledger observe >before
 	plan_release ledger missing "$$revision"
 	if publish_release >refused.log; then exit 1; fi

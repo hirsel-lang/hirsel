@@ -1,0 +1,208 @@
+// "groups"
+const groups_dir: Inline[u64, 1] = [0x7370756f7267]
+
+// "objects/assemblies/"
+const assembly_dir: Inline[u64, 3] = [0x2f737463656a626f, 0x696c626d65737361, 0x2f7365]
+
+// "objects/images/"
+const image_dir: Inline[u64, 2] = [0x2f737463656a626f, 0x2f736567616d69]
+
+// "assets/generations/"
+const generation_dir: Inline[u64, 3] = [0x672f737465737361, 0x6f69746172656e65, 0x2f736e]
+
+// "/tree"
+const tree_leaf: Inline[u64, 1] = [0x656572742f]
+
+const record_v6: Inline[u64, 4] = [0x612e6c6573726968, 0x2d796c626d657373, 0x762e64726f636572, 0x36]
+
+const record_v7: Inline[u64, 4] = [0x612e6c6573726968, 0x2d796c626d657373, 0x762e64726f636572, 0x37]
+
+@private_kernel
+fn hex_text(dst: u64, src: u64, n: u64) noalloc {
+    let mut i = 0
+    while i < n {
+        let v = rt.load8(src + i)
+        rt.store8(dst + i * 2, rt.load8(rt.global(digits) + (v >> 4)))
+        rt.store8(dst + i * 2 + 1, rt.load8(rt.global(digits) + (v & 15)))
+        i = i + 1
+    }
+    rt.store8(dst + n * 2, 0)
+}
+
+@private_kernel
+fn object_fd(dir: u64, kind: u64, key: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(96, 8)
+    let n = length(kind)
+    rt.copy(path, kind, n)
+    rt.copy(path + n, key, 64)
+    rt.store8(path + n + 64, 0)
+    opened(dir, path, 0x800)
+}
+
+// Dedicated records carry their Place allowance. Packed records bind the recipe
+// and its admission bounds. The allowance comes from that recipe.
+@private_kernel
+fn assembly_record(dir: u64, key: u64, record: u64) -> u64 noalloc {
+    let frame = rt.stack_alloc(256, 8)
+    let h = rt.stack_alloc(bytes[ServingHash], 8)
+    let name = rt.stack_alloc(72, 8)
+    let fd = if length(key) == 64 {
+        object_fd(dir, rt.global(assembly_dir), key)
+    } else {
+        0 - 1
+    }
+    if bad(fd) {
+        1
+    } else {
+        rt.zero(frame, 256)
+        rt.store8(frame + rt.offset_of(AssemblyEnvelope, name_length), 25)
+        let raw = frame + bytes[AssemblyEnvelope]
+        let n = rt.syscall(17, fd, raw, bytes[AssemblyRecordV7] + 1, 0)
+        close_fd(fd)
+        let packed = n == bytes[AssemblyRecordV6]
+        if !packed && n != bytes[AssemblyRecordV7] {
+            1
+        } else {
+            rt.copy(
+                frame + rt.offset_of(AssemblyEnvelope, name),
+                if packed {
+                    rt.global(record_v6)
+                } else {
+                    rt.global(record_v7)
+                },
+                25,
+            )
+            rt.store64(frame + rt.offset_of(AssemblyEnvelope, length), n)
+            let blocks = (bytes[AssemblyEnvelope] + n) >> 6
+            hash_start(h)
+            hirsel_core_sha256_blocks(h, frame, blocks)
+            hash_end(h, frame + blocks * 64, bytes[AssemblyEnvelope] + n, name)
+            let fields = rt.borrow(AssemblyRecordV6, raw)
+            let recipe = raw + rt.offset_of(AssemblyRecordV6, recipe)
+            let links = raw + rt.offset_of(AssemblyRecordV6, links)
+            if !equal(name, key, 64)
+                || empty_digest(recipe)
+                || rt.load64(raw + rt.offset_of(AssemblyRecordV6, decoded_bytes)) == 0 {
+                1
+            } else if fields.kind
+                != (
+                    if packed {
+                        2u8
+                    } else {
+                        0u8
+                    }
+                ) {
+                2
+            } else if packed && !empty_digest(links) {
+                1
+            } else {
+                let result = rt.borrow_mut(AssemblyRecord, record)
+                result.version = if packed {
+                    6
+                } else {
+                    7
+                }
+                result.allowance = if packed {
+                    0
+                } else {
+                    rt.load64(raw + rt.offset_of(AssemblyRecordV7, allowance))
+                }
+                rt.copy(record + rt.offset_of(AssemblyRecord, recipe), recipe, 32)
+                rt.copy(
+                    record + rt.offset_of(AssemblyRecord, image),
+                    raw + rt.offset_of(AssemblyRecordV6, image),
+                    32,
+                )
+                rt.copy(
+                    record + rt.offset_of(AssemblyRecord, bounds),
+                    raw + rt.offset_of(AssemblyRecordV6, recipe_size),
+                    16,
+                )
+                rt.copy(record + rt.offset_of(AssemblyRecord, identity), name, 64)
+                0
+            }
+        }
+    }
+}
+
+@private_kernel
+fn empty_digest(p: u64) -> bool noalloc {
+    (
+        rt.borrow(ServingHash, p).first
+            | rt.borrow(ServingHash, p).second
+            | rt.borrow(ServingHash, p).third
+            | rt.borrow(ServingHash, p).fourth
+    )
+        == 0
+}
+
+@private_kernel
+fn resolve_assembly(s: u64, op: u64, key: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let record = rt.stack_alloc(bytes[AssemblyRecord], 8)
+    let head = rt.stack_alloc(bytes[CustodyFrame], 8)
+    let checked = rt.stack_alloc(bytes[CheckedPlan], 8)
+    let mut code = assembly_record(session.dir, key, record)
+    let mut allowance = 0
+    if code == 0 {
+        let assembly = rt.borrow(AssemblyRecord, record)
+        if assembly.version == 6 {
+            code = packed_check(s, record, checked, false)
+            if code == 0 {
+                allowance = rt.borrow(CheckedPlan, checked).allowance
+            }
+        } else {
+            allowance = assembly.allowance
+        }
+    }
+    if code != 0 {
+        custody_reply(s, 3, op, code, 0)
+    } else {
+        rt.store32(head + rt.offset_of(CustodyFrame, kind), 1)
+        rt.store32(head + rt.offset_of(CustodyFrame, length), 32)
+        rt.store64(head + rt.offset_of(CustodyFrame, op), op)
+        rt.store64(head + rt.offset_of(CustodyFrame, a), allowance)
+        rt.store64(head + rt.offset_of(CustodyFrame, b), 0)
+        send_all(session.stream, head, bytes[CustodyFrame])
+            && send_all(session.stream, record + rt.offset_of(AssemblyRecord, recipe), 32)
+    }
+}
+
+@private_kernel
+fn group_directory(dir: u64, leaf: u64) -> u64 noalloc {
+    if rt.load8(leaf) == 0
+        || rt.load16(leaf) == 46
+        || (rt.load16(leaf) == 0x2e2e && rt.load8(leaf + bytes[u16]) == 0)
+        || rt.load8(find(leaf, 47)) != 0 {
+        0 - 1
+    } else {
+        let first = rt.syscall(258, dir, rt.global(groups_dir), 448)
+        let groups = directory(dir, rt.global(groups_dir))
+        if bad(groups) {
+            groups
+        } else {
+            let made = rt.syscall(258, groups, leaf, 448)
+            let fd = directory(groups, leaf)
+            close_fd(groups)
+            fd
+        }
+    }
+}
+
+// The release files a start names, or 0 when it names none.
+@private_kernel
+fn asset_tree(dir: u64, key: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(96, 8)
+    let n = length(key)
+    if n == 0 {
+        0
+    } else if n != 64 || rt.load8(find(key, 47)) != 0 {
+        0 - 1
+    } else {
+        let prefix = length(rt.global(generation_dir))
+        rt.copy(path, rt.global(generation_dir), prefix)
+        rt.copy(path + prefix, key, 64)
+        rt.copy(path + prefix + 64, rt.global(tree_leaf), 8)
+        directory(dir, path)
+    }
+}
