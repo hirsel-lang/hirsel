@@ -342,6 +342,29 @@ fn encode_prepared(
     )
 }
 
+fn directory_commit_room(db: Db, directory: journal.DirJournalState) -> (u64, u64) {
+    let group = journal.draft_group(directory)
+    let offset = journal.segment_end(directory)
+    if let Some(staging) = dir_batch_staging(db) {
+        let limit: u64 = int.widen(staging.group_limit)
+        let used: u64 = int.widen(staging.group_base_size + staging.staged_bytes)
+        return (used, order.min(limit - used, limit - offset % limit))
+    }
+    journal.group_cursor(group, offset)
+}
+
+fn compression_candidate(draft: txn.Prepared, size: u64, resident: u64) -> bool {
+    let minimum = if pages.data_row_count(draft.stream_ops) == 0 {
+        format.COMMIT_ZSTD1_MIN_BYTES
+    } else {
+        format.COMMIT_ZSTD1_STREAM_MIN_BYTES
+    }
+    size >= minimum + 16
+        && size <= page_layout.ZSTD1_LOGICAL_MAX + 16
+        && !pages.draft_has_chunks(draft.ops)
+        && journal_zstd_funded(resident)
+}
+
 fn frame_draft(
     db: Db,
     base: pages.PageTree,
@@ -381,29 +404,15 @@ fn frame_draft(
             DiskDb(state) => match view state.backend {
                 DirJournal(directory) => {
                     let group = journal.draft_group(directory)
-                    let offset = journal.segment_end(directory)
-                    let (group_limit, start, available) = match view db.turn_batch {
-                        BatchActive(active) => match view active.journal {
-                            DirStaging(staging) => {
-                                let limit: u64 = int.widen(staging.group_limit)
-                                let used: u64 = int.widen(
-                                    staging.group_base_size + staging.staged_bytes,
-                                )
-                                (limit, used, order.min(limit - used, limit - offset % limit))
-                            },
-                            NoDirStaging => {
-                                let (start, available) = journal.group_cursor(group, offset)
-                                (journal.group_limit(group), start, available)
-                            },
-                        },
-                        BatchIdle(_) => {
-                            let (start, available) = journal.group_cursor(group, offset)
-                            (journal.group_limit(group), start, available)
-                        },
-                    }
-                    // A step stop can interrupt any call, including returning a buffer
-                    // to its cell. Keep the published prefix in place throughout encoding.
+                    let (start, available) = directory_commit_room(db, directory)
                     let layout = commit_layout(prepared, base)
+                    // Stage a candidate directly in the owner sent to the Log Unit.
+                    // Keep the published prefix in its cell even on a step stop.
+                    let detached = compression_candidate(
+                        prepared,
+                        layout.size,
+                        state.options.resident_limit,
+                    )
                     cell.with(
                         journal.group_buffer(group),
                         GroupDraft(
@@ -411,9 +420,13 @@ fn frame_draft(
                             layout: take layout,
                             ci,
                             start,
-                            available,
+                            available: if detached {
+                                0u64
+                            } else {
+                                available
+                            },
                             frame_limit: db.limits.frame,
-                            group_limit,
+                            group_limit: journal.group_limit(group),
                             single_hint: journal.group_single_hint(group),
                         ),
                         stage_group_draft,
@@ -482,9 +495,11 @@ fn frame_draft(
 fn encode_for_admission(
     state: journal.DirJournalState,
     take payload: Bytes,
-) -> Result[Bytes, Error] waits {
-    let room = option.unwrap(charge.seq(bytes[u8], list.capacity(payload)))
-    let (to, from): (core.Client[Bytes], Inbox[Bytes]) = types.capacity(conn.new(1, bytes room))?
+) -> Result[Shared[Bytes], Error] waits {
+    let (
+        to,
+        from,
+    ): (core.Client[Shared[Bytes]], Inbox[Shared[Bytes]]) = types.capacity(conn.new(1, bytes 0))?
     if let Error(_) = conn.send(journal.dir_sender(state), EncodeCommit(take payload, take to)) {
         return Error(Poisoned(Closed))
     }
@@ -543,10 +558,11 @@ fn render_large_commit(
     }
 }
 
-// Only a compression candidate needs a size answer before admission. All
-// other group slots stay unframed until their group reaches the Log Unit.
+// Raw group slots are encoded at publication. Candidates need their exact
+// length for admission. Their reply borrows the worker's received-chunk grant
+// until it is appended to the group, without a second caller-sized allocation.
 fn size_directory_commit(db: Db, mut ran: RanDraft) -> Result[(), Error] waits {
-    let Some(frame) = view ran.draft.frame else {
+    let Some(Detached(payload)) = view ran.draft.frame else {
         return Ok(())
     }
     let DiskDb(state) = view db.mode else {
@@ -555,70 +571,50 @@ fn size_directory_commit(db: Db, mut ran: RanDraft) -> Result[(), Error] waits {
     let DirJournal(directory) = view state.backend else {
         return Ok(())
     }
-    let logical = format.frame_length(frame) - 16
-    let minimum = if pages.data_row_count(ran.draft.stream_ops) == 0 {
-        format.COMMIT_ZSTD1_MIN_BYTES
-    } else {
-        format.COMMIT_ZSTD1_STREAM_MIN_BYTES
-    }
-    let compress = logical >= minimum
-        && logical <= page_layout.ZSTD1_LOGICAL_MAX
-        && !pages.draft_has_chunks(ran.draft.ops)
-        && journal_zstd_funded(state.options.resident_limit)
+    let size = list.len(payload)
+    let compress = compression_candidate(ran.draft, size, state.options.resident_limit)
     let group = journal.draft_group(directory)
-    if !compress && logical + 16 <= journal.group_limit(group) {
+    let limit = journal.group_limit(group)
+    if !compress && size <= limit {
         return Ok(())
     }
-    match replace(mut ran.draft.frame, None) {
-        None => (),
-        Some(InGroup(n)) => {
-            let start: u64 = if let Some(staging) = dir_batch_staging(db) {
-                int.widen(staging.group_base_size + staging.staged_bytes)
-            } else {
-                journal.group_used(group)
-            }
-            let buffer = journal.group_buffer(group)
-            let slot = manifest.disk_read_buffer(n)?
-            let input = cell.with(
-                buffer,
-                (start, n, take slot),
-                fn(mut active: Bytes, take span: (u64, u64, Bytes)) -> Bytes {
-                    let (at, size, take empty) = take span
-                    let mut out = take empty
-                    list.append(mut out, list.slice(active, at, at + size))
-                    list.truncate(mut active, at)
-                    take out
-                },
-            )
-            let raw = encode_for_admission(directory, take input)?
-            let size = list.len(raw)
-            cell.with(
-                buffer,
-                take raw,
-                fn(mut active: Bytes, take bytes_out: Bytes) {
-                    list.append(mut active, bytes_out)
-                },
-            )
-            ran.draft.frame = Some(InGroup(size))
-        },
-        Some(Detached(take raw)) => {
-            let encoded = if list.len(raw) > journal.group_limit(group) {
-                let mut out = take raw
-                render_large_commit(directory, mut out, false)?
-                if compress {
-                    render_large_commit(directory, mut out, true)?
-                }
-                take out
-            } else if list.capacity(raw) <= journal.LOG_UNIT_CHUNK
-                && list.capacity(raw) <= journal.group_limit(group) {
-                encode_for_admission(directory, take raw)?
-            } else {
-                let mut slot = manifest.disk_read_buffer(list.len(raw))?
-                list.append(mut slot, raw)
-                encode_for_admission(directory, take slot)?
-            }
-            ran.draft.frame = Some(Detached(take encoded))
-        },
+    let Some(Detached(take raw)) = replace(mut ran.draft.frame, None) else {
+        fail("store: missing detached candidate")
+    }
+    if size > limit {
+        let mut out = take raw
+        render_large_commit(directory, mut out, false)?
+        if compress {
+            render_large_commit(directory, mut out, true)?
+        }
+        ran.draft.frame = Some(Detached(take out))
+        return Ok(())
+    }
+    let (start, available) = directory_commit_room(db, directory)
+    let encoded = encode_for_admission(directory, take raw)?
+    if size > available {
+        // Preserve the original group boundary even when compression shrank it.
+        let mut detached = manifest.disk_read_buffer(list.len(encoded))?
+        list.append(mut detached, encoded)
+        ran.draft.frame = Some(Detached(take detached))
+    } else {
+        let stored = list.len(encoded)
+        types
+            .capacity(cell.with(
+            journal.group_buffer(group),
+            (take encoded, start, limit, journal.group_single_hint(group)),
+            fn(
+                mut active: Bytes,
+                take input: (Shared[Bytes], u64, u64, bool),
+            ) -> Result[(), Capacity] {
+                let (take bytes_out, at, room, single) = take input
+                assert(list.len(active) == at)
+                pager.reserve_group_frame_hint(mut active, list.len(bytes_out), room, single)?
+                list.append(mut active, bytes_out)
+                Ok(())
+            },
+        ))?
+        ran.draft.frame = Some(InGroup(stored))
     }
     Ok(())
 }

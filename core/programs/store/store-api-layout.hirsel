@@ -30,14 +30,14 @@ pub type FixtureSyncLatch {
     forwarder: Task[()],
 }
 
-fn forward_latched_journal(
+fn publish_latched_journal(
     take to: core.Client[journal.DirJournalMsg],
-    take from: Inbox[journal.DirJournalMsg],
+    take from: Receiver[journal.DirJournalMsg],
     take submitted: Sender[u32],
     take release: Receiver[()],
 ) waits {
     let mut saw_group = false
-    while let Ok(take message) = conn.receive(from) forever {
+    while let Ok(take message) = channel.receive(from) forever {
         if !saw_group {
             if let Group(_, _, _, frames) = message {
                 result.unwrap(channel.send(submitted, frames))
@@ -51,17 +51,62 @@ fn forward_latched_journal(
     }
 }
 
-pub fn fixture_hold_group(mut db: Db, tasks: Tasks) -> FixtureSyncLatch {
-    let room = match db.mode {
-        DiskDb(
-            disk,
-        ) => option
-            .unwrap(charge.seq(
-            bytes[u8],
-            journal.log_chunk_bytes(int.widen(disk.options.group_bytes)),
-        )),
-        _ => journal.LOG_UNIT_CHUNK,
+// Only publication waits at the latch. A later commit needs its encoded size
+// before the Head can release that latch, even through nested forwarders.
+fn forward_latched_journal(
+    tasks: Tasks,
+    take to: core.Client[journal.DirJournalMsg],
+    take from: Inbox[journal.DirJournalMsg],
+    take submitted: Sender[u32],
+    take release: Receiver[()],
+    parts: u64,
+) waits {
+    let (
+        publish,
+        queued,
+    ): (Sender[journal.DirJournalMsg], Receiver[journal.DirJournalMsg]) = channel.new(parts + 1)
+    let publisher = task.spawn(
+        tasks,
+        bytes 8192,
+        conn.client(to),
+        take queued,
+        take submitted,
+        take release,
+        publish_latched_journal,
+    )
+    while let Ok(take message) = conn.receive(from) forever {
+        match message {
+            EncodeCommit(..) | EncodeLarge(..) => {
+                if let Error(_) = conn.send(to, take message) {
+                    return
+                }
+            },
+            GroupPart(_)
+                | Group(..)
+                | OversizedPart(_)
+                | OversizedEnd(..)
+                | Rotate(..)
+                | Barrier => {
+                if let Error(_) = channel.send(publish, take message) {
+                    return
+                }
+            },
+        }
     }
+    drop(take publish)
+    result.unwrap(task.join(take publisher))
+}
+
+pub fn fixture_hold_group(mut db: Db, tasks: Tasks) -> FixtureSyncLatch {
+    let DiskDb(disk) = view db.mode else {
+        fail("store: expected a Directory journal")
+    }
+    let reserve: u64 = int.widen(disk.options.group_bytes)
+    let chunk = journal.log_chunk_bytes(reserve)
+    let room = option.unwrap(charge.seq(bytes[u8], chunk))
+    // The first Group's tail can be parked while all parts of the second
+    // credit queue and one admission request passes both.
+    let parts = (journal.group_payload(reserve) + chunk - 1) / chunk
     let (
         to,
         from,
@@ -86,11 +131,13 @@ pub fn fixture_hold_group(mut db: Db, tasks: Tasks) -> FixtureSyncLatch {
     let (release, gate): (Sender[()], Receiver[()]) = channel.new(1u64)
     let forwarder = task.spawn(
         tasks,
-        bytes room + 65536u64,
+        bytes (parts + 2) * room + 65536u64,
+        tasks,
         option.unwrap(take old_sender),
         take from,
         take submitted,
         take gate,
+        parts,
         forward_latched_journal,
     )
     FixtureSyncLatch(submitted: take held, release: take release, forwarder: take forwarder)

@@ -1387,6 +1387,148 @@ fn writer_genesis_stream_quota_before_first_call(
     }
 }
 
+// The group and candidate already exist. Only the reply handle should be
+// charged to admission, even when compression returns the entire raw record.
+@test
+fn journal_admission_reuses_candidate(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut options = journal_crash_options()
+    options.resident_limit = 16777216
+    options.group_bytes = 131072
+    let db = open_funded(tasks, disk_test_directory(d), c, r, options)?
+    let base = pages.new_page_tree(CollectionMap, 1024)
+    let ci = call_info(db.store, 0, 1, 100, 0)
+    let pool: txn.PreparedPool = cell.new(None)
+    txn.reserve_prepared(pool)
+    let mut draft = option.unwrap(cell.into_inner(take pool))
+    draft.base_stamp = pages.tree_stamp(base)
+    for k in 0u64 .. 2 {
+        pages.push_data_row(
+            mut draft.ops,
+            format.DataOp(
+                key: types.key_word(k),
+                prior: Some(0u32),
+                trim: None,
+                value: Some(PageValue(write_amp_incompressible(k, 3500))),
+            ),
+        )
+    }
+    let mut expected = types
+        .capacity(encode_prepared(mut draft, base, ci, file_seq(db), file_end(db), FRAME_LIMIT))?
+    list.set_word_le(mut expected, 8, 0u64)
+    let prepared = types.capacity(frame_draft(db, base, ci, true, take draft))?
+    let mut ran: RanDraft = txn.RanDraft(draft: take prepared, info: ci, reads: None)
+    result.unwrap(
+        bound bytes 512u64 {
+            size_directory_commit(db, mut ran)
+        },
+    )?
+    let Some(InGroup(n)) = ran.draft.frame else {
+        fail("admission changed group membership")
+    }
+    assert(n == list.len(expected) && n > 7000)
+    let DirJournal(directory) = view disk_state(db).backend else {
+        fail("expected Directory")
+    }
+    let actual = cell.replace(journal.group_buffer(journal.draft_group(directory)), list.new())
+    assert(actual == expected)
+    assert(pending_journal_group(db) == (0u64, 0u64))
+    close(take db)
+}
+
+// A second submission is already queued behind the held group when the
+// Head asks the Log Unit to size both an ordinary and an oversized commit.
+@test
+fn journal_latch_allows_commit_encoding(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = journal_crash_options()
+    options.resident_limit = 33554432
+    options.group_bytes = 32768
+    options.checkpoint_bytes = 1048576
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let schema = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    durable(mut db, schema)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    assert(manage_journal_groups(mut db))
+    let path = manifest.journal_path(file_seq(db), "")?
+    let before = file_end(db)
+    let FixtureSyncLatch(
+        submitted: take submitted,
+        release: take release,
+        forwarder: take forwarder,
+    ) = fixture_hold_group(mut db, tasks)
+    let widths = [9u64, 10u64, 1024u64, 24576u64]
+    let mut tickets: List[Ticket] = list.new()
+    let mut offsets: List[u64] = list.new()
+    for k in 0u64 .. 4 {
+        list.push(mut offsets, file_end(db))
+        let value = mixed_value(int.narrow(k + 1), widths[k])
+        let edit = run(
+            mut db,
+            None,
+            (copy_env(rows), k, copy_env(value)),
+            fn(mut tx, input) -> Result[(), Error] {
+                put(mut tx, input.0, input.1, input.2)
+            },
+        )?
+        let Committed(done) = edit else {
+            fail("latched journal refused a commit")
+        }
+        list.push(mut tickets, done.ticket)
+        if k < 2 {
+            assert(submit_journal_group(mut db, true)?)
+            if k == 0 {
+                assert(result.unwrap(channel.receive(submitted)) == 1u32)
+            }
+        }
+    }
+    acknowledge(mut db)?
+    for ticket in tickets {
+        assert(!ticket_acknowledged(db, ticket)?)
+    }
+    let (pending, _) = pending_journal_group(db)
+    assert(pending == 2 && !submit_journal_group(mut db, false)?)
+    let held = host.stat(dir, path) ?=> Io
+    assert(held.size == before)
+    result.unwrap(channel.send(release, ()))
+    durable(mut db, tickets[3])?
+    for ticket in tickets {
+        assert(ticket_acknowledged(db, ticket)?)
+    }
+    close_without_cut(take db)?
+    result.unwrap(task.join(take forwarder))
+    let raw = manifest.disk_read_file(dir, path, 1048576)?
+    for k in 0u64 .. 4 {
+        let kind: u16 = list.word_le(raw, offsets[k])
+        assert(
+            kind
+                == if k < 2 {
+                    0x0011u16
+                } else {
+                    format.COMMIT_ZSTD1_KIND
+                },
+        )
+    }
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let restored = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    for k in 0u64 .. 4 {
+        assert(get(rd, snap, restored, k)? == Some(mixed_value(int.narrow(k + 1), widths[k])))
+    }
+    close(take reopened)
+}
+
 @test
 fn journal_follow_publishes_once(
     d: Dir,
