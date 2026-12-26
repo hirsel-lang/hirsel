@@ -5,12 +5,14 @@
 // Representation: `words` is a List[u64] whose length is ceil(len / 64), charged as
 // charge.seq(8, capacity(words)) to the limit where the list was made (MEM-26). Growth
 // follows List's rule; shrinking truncates words and keeps the capacity.
-pub opaque type BitSet {
+pub opaque type BitSet: shareable + send {
     words: List[u64],
     len: u64
 }
 
 const WORD: u64 = 64
+
+const LANES: u64 = 2
 
 const ALL: u64 = 0xffffffffffffffffu64
 
@@ -21,6 +23,14 @@ fn words_for(n: u64) -> u64 noalloc {
         1
     }
     n / WORD + tail
+}
+
+fn min_u64(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 /// A set of n zero bits. Fails: a refused allocation raises Capacity, keeping nothing.
@@ -82,6 +92,15 @@ pub fn get(s: BitSet, i: u64) -> bool noalloc {
     (s.words[i / WORD] >> int.truncate(i % WORD)) & 1 != 0
 }
 
+/// Whether bit i is set, returning false when i >= len. Alloc: nothing. Cost: O(1).
+/// Ex: `std.bitset.contains(seen, field)`
+pub fn contains(s: BitSet, i: u64) -> bool noalloc {
+    if i >= s.len {
+        return false
+    }
+    (s.words[i / WORD] >> int.truncate(i % WORD)) & 1 != 0
+}
+
 /// Sets bit i. Fails: Fail("assert") when i >= len; the set is unchanged. Alloc: nothing.
 /// Cost: O(1). Ex: `std.bitset.set(mut seen, field)`
 pub fn set(mut s: BitSet, i: u64) noalloc {
@@ -98,6 +117,14 @@ pub fn clear(mut s: BitSet, i: u64) noalloc {
     s.words[i / WORD] = s.words[i / WORD] & (bit ^ ALL)
 }
 
+/// Flips bit i. Fails: Fail("assert") when i >= len; the set is unchanged. Alloc: nothing.
+/// Cost: O(1). Ex: `std.bitset.toggle(mut seen, field)`
+pub fn toggle(mut s: BitSet, i: u64) noalloc {
+    assert(i < s.len)
+    let bit = 1u64 << int.truncate(i % WORD)
+    s.words[i / WORD] = s.words[i / WORD] ^ bit
+}
+
 /// Clears every bit without changing len or storage. Alloc: nothing. Cost: O(len / 64).
 /// Ex: `std.bitset.clear_all(mut seen)`
 pub fn clear_all(mut s: BitSet) noalloc {
@@ -110,12 +137,39 @@ pub fn clear_all(mut s: BitSet) noalloc {
 pub fn count(s: BitSet) -> u64 noalloc {
     let mut total = 0u64
     let mut i = 0u64
-    while i < list.len(s.words) {
-        let ones: u64 = int.widen(int.count_ones(s.words[i]))
-        total += ones
+    let n = list.len(s.words)
+    while i < n {
+        total = int.wrapping_add(total, int.widen(int.count_ones(s.words[i])))
         i += 1
     }
     total
+}
+
+/// Whether no bits are set, stopping at the first non-zero word. Alloc: nothing.
+/// Cost: O(len / 64). Ex: `std.bitset.is_empty(seen)`
+pub fn is_empty(s: BitSet) -> bool noalloc {
+    let n = list.len(s.words)
+    let mut i: u64 = 0
+    while i + LANES <= n {
+        let x: Simd[u64, 2] = list.lanes(s.words, i)
+        if simd.any(x) {
+            return false
+        }
+        i += LANES
+    }
+    while i < n {
+        if s.words[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The lowest set bit, or None if no bits are set. Alloc: nothing. Cost: O(words scanned).
+/// Ex: `std.bitset.first_set(seen)`
+pub fn first_set(s: BitSet) -> Option[u64] noalloc {
+    next_set(s, 0)
 }
 
 /// The first set bit at or after from, or None. from may be len or greater.
@@ -125,22 +179,319 @@ pub fn next_set(s: BitSet, from: u64) -> Option[u64] noalloc {
         return None
     }
     let mut at = from / WORD
-    let shift = from % WORD
-    let mut word = s.words[at] & (ALL << shift)
-    while at < list.len(s.words) {
-        if word != 0 {
-            let lane: u64 = int.widen(int.trailing_zeros(word))
-            let bit = at * WORD + lane
-            return if bit < s.len {
-                Some(bit)
-            } else {
-                None
-            }
-        }
+    let mut word = s.words[at] & (ALL << (from % WORD))
+    let n = list.len(s.words)
+    while word == 0 {
         at += 1
-        if at < list.len(s.words) {
-            word = s.words[at]
+        if at >= n {
+            return None
         }
+        word = s.words[at]
     }
-    None
+    let lane: u64 = int.widen(int.trailing_zeros(word))
+    Some(at * WORD + lane)
+}
+
+/// Calls visit with every set bit index in ascending order. Alloc: nothing directly.
+/// Cost: O(len / 64 + count). Ex: `std.bitset.for_each_set(seen, fn(i: u64) { ... })`
+pub fn for_each_set(s: BitSet, visit: scoped fn(u64)) {
+    let n = list.len(s.words)
+    let mut i: u64 = 0
+    while i < n {
+        let mut word = s.words[i]
+        let base = i * WORD
+        while word != 0 {
+            let lane: u64 = int.widen(int.trailing_zeros(word))
+            visit(base + lane)
+            word = word & int.wrapping_sub(word, 1)
+        }
+        i += 1
+    }
+}
+
+/// Appends every set bit index in ascending order to out. Reserves count(s) elements
+/// before its first write, so a refused growth leaves out unchanged.
+/// Alloc: count(s) elements on out, current limit. Cost: O(len / 64 + count).
+/// Ex: `std.bitset.append_set_bits(mut out, seen)`
+pub fn append_set_bits(mut out: List[u64], s: BitSet) {
+    let total = count(s)
+    if total == 0 {
+        return
+    }
+    list.reserve(mut out, total)
+    let n = list.len(s.words)
+    let mut i: u64 = 0
+    while i < n {
+        let mut word = s.words[i]
+        let base = i * WORD
+        while word != 0 {
+            let lane: u64 = int.widen(int.trailing_zeros(word))
+            list.push(mut out, base + lane)
+            word = word & int.wrapping_sub(word, 1)
+        }
+        i += 1
+    }
+}
+
+/// Flips every bit below len in place, keeping tail bits past len zero.
+/// Alloc: nothing. Cost: O(len / 64). Ex: `std.bitset.complement(mut seen)`
+pub fn complement(mut s: BitSet) noalloc {
+    let n = list.len(s.words)
+    let mut i: u64 = 0
+    while i + LANES <= n {
+        let x: Simd[u64, 2] = list.lanes(s.words, i)
+        list.set_lanes(mut s.words, i, ~x)
+        i += LANES
+    }
+    while i < n {
+        s.words[i] = ~s.words[i]
+        i += 1
+    }
+    if s.len % WORD != 0 {
+        let last = n - 1
+        let mask = (1u64 << int.truncate(s.len % WORD)) - 1
+        s.words[last] = s.words[last] & mask
+    }
+}
+
+/// Replaces dst with dst | other, growing dst to len(other) when other is longer.
+/// Fails: a refused growth raises Capacity with dst unchanged.
+/// Alloc: GROWTH when len(other) > len(dst). Cost: O(max(len(dst), len(other)) / 64).
+/// Ex: `std.bitset.union_with(mut dst, other)`
+pub fn union_with(mut dst: BitSet, other: BitSet) {
+    if other.len > dst.len {
+        resize(mut dst, other.len)
+    }
+    let common = list.len(other.words)
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(dst.words, i)
+        let y: Simd[u64, 2] = list.lanes(other.words, i)
+        list.set_lanes(mut dst.words, i, x | y)
+        i += LANES
+    }
+    while i < common {
+        dst.words[i] = dst.words[i] | other.words[i]
+        i += 1
+    }
+}
+
+/// Replaces dst with dst & other in place, preserving len(dst) and clearing bits
+/// at or past len(other). Alloc: nothing. Cost: O(len(dst) / 64).
+/// Ex: `std.bitset.intersect_with(mut dst, other)`
+pub fn intersect_with(mut dst: BitSet, other: BitSet) noalloc {
+    let wa = list.len(dst.words)
+    let common = min_u64(wa, list.len(other.words))
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(dst.words, i)
+        let y: Simd[u64, 2] = list.lanes(other.words, i)
+        list.set_lanes(mut dst.words, i, x & y)
+        i += LANES
+    }
+    while i < common {
+        dst.words[i] = dst.words[i] & other.words[i]
+        i += 1
+    }
+    if common < wa {
+        list.fill_slice(mut dst.words, common, wa - common, 0u64)
+    }
+}
+
+/// Replaces dst with dst & ~other in place, preserving len(dst).
+/// Alloc: nothing. Cost: O(min(len(dst), len(other)) / 64).
+/// Ex: `std.bitset.difference_with(mut dst, other)`
+pub fn difference_with(mut dst: BitSet, other: BitSet) noalloc {
+    let common = min_u64(list.len(dst.words), list.len(other.words))
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(dst.words, i)
+        let y: Simd[u64, 2] = list.lanes(other.words, i)
+        list.set_lanes(mut dst.words, i, x & ~y)
+        i += LANES
+    }
+    while i < common {
+        dst.words[i] = dst.words[i] & ~other.words[i]
+        i += 1
+    }
+}
+
+/// Replaces dst with dst ^ other, growing dst to len(other) when other is longer.
+/// Fails: a refused growth raises Capacity with dst unchanged.
+/// Alloc: GROWTH when len(other) > len(dst). Cost: O(max(len(dst), len(other)) / 64).
+/// Ex: `std.bitset.symmetric_difference_with(mut dst, other)`
+pub fn symmetric_difference_with(mut dst: BitSet, other: BitSet) {
+    if other.len > dst.len {
+        resize(mut dst, other.len)
+    }
+    let common = list.len(other.words)
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(dst.words, i)
+        let y: Simd[u64, 2] = list.lanes(other.words, i)
+        list.set_lanes(mut dst.words, i, x ^ y)
+        i += LANES
+    }
+    while i < common {
+        dst.words[i] = dst.words[i] ^ other.words[i]
+        i += 1
+    }
+}
+
+/// A new set with bits set in a or b, with length max(len(a), len(b)).
+/// Alloc: the result word list, current limit. Cost: O(max(len(a), len(b)) / 64).
+/// Ex: `std.bitset.union(a, b)`
+pub fn union(a: BitSet, b: BitSet) -> BitSet {
+    if a.len >= b.len {
+        let mut out = BitSet(words: clone(a.words), len: a.len)
+        union_with(mut out, b)
+        take out
+    } else {
+        let mut out = BitSet(words: clone(b.words), len: b.len)
+        union_with(mut out, a)
+        take out
+    }
+}
+
+/// A new set with bits set in both a and b, with length min(len(a), len(b)).
+/// Alloc: the result word list, current limit. Cost: O(min(len(a), len(b)) / 64).
+/// Ex: `std.bitset.intersect(a, b)`
+pub fn intersect(a: BitSet, b: BitSet) -> BitSet {
+    let common_len = min_u64(a.len, b.len)
+    let common = words_for(common_len)
+    let mut out = BitSet(words: clone(list.slice(a.words, 0, common)), len: common_len)
+    intersect_with(mut out, b)
+    take out
+}
+
+/// A new set with bits set in a and not in b, with length len(a).
+/// Alloc: the result word list, current limit. Cost: O(len(a) / 64).
+/// Ex: `std.bitset.difference(a, b)`
+pub fn difference(a: BitSet, b: BitSet) -> BitSet {
+    let mut out = BitSet(words: clone(a.words), len: a.len)
+    difference_with(mut out, b)
+    take out
+}
+
+/// A new set with bits set in exactly one of a or b, with length max(len(a), len(b)).
+/// Alloc: the result word list, current limit. Cost: O(max(len(a), len(b)) / 64).
+/// Ex: `std.bitset.symmetric_difference(a, b)`
+pub fn symmetric_difference(a: BitSet, b: BitSet) -> BitSet {
+    if a.len >= b.len {
+        let mut out = BitSet(words: clone(a.words), len: a.len)
+        symmetric_difference_with(mut out, b)
+        take out
+    } else {
+        let mut out = BitSet(words: clone(b.words), len: b.len)
+        symmetric_difference_with(mut out, a)
+        take out
+    }
+}
+
+/// Whether every set bit in a is also set in b, across differing lengths.
+/// Alloc: nothing. Cost: O(len(a) / 64). Ex: `std.bitset.is_subset(a, b)`
+pub fn is_subset(a: BitSet, b: BitSet) -> bool noalloc {
+    let wa = list.len(a.words)
+    let common = min_u64(wa, list.len(b.words))
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(a.words, i)
+        let y: Simd[u64, 2] = list.lanes(b.words, i)
+        if simd.any(x & ~y) {
+            return false
+        }
+        i += LANES
+    }
+    while i < common {
+        if a.words[i] & ~b.words[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    while i + LANES <= wa {
+        let x: Simd[u64, 2] = list.lanes(a.words, i)
+        if simd.any(x) {
+            return false
+        }
+        i += LANES
+    }
+    while i < wa {
+        if a.words[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether a and b share no set bits.
+/// Alloc: nothing. Cost: O(min(len(a), len(b)) / 64). Ex: `std.bitset.is_disjoint(a, b)`
+pub fn is_disjoint(a: BitSet, b: BitSet) -> bool noalloc {
+    let common = min_u64(list.len(a.words), list.len(b.words))
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(a.words, i)
+        let y: Simd[u64, 2] = list.lanes(b.words, i)
+        if simd.any(x & y) {
+            return false
+        }
+        i += LANES
+    }
+    while i < common {
+        if a.words[i] & b.words[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether a and b have the exact same set bits, independent of len.
+/// Alloc: nothing. Cost: O(max(len(a), len(b)) / 64). Ex: `std.bitset.same_bits(a, b)`
+pub fn same_bits(a: BitSet, b: BitSet) -> bool noalloc {
+    let wa = list.len(a.words)
+    let wb = list.len(b.words)
+    let common = min_u64(wa, wb)
+    let mut i: u64 = 0
+    while i + LANES <= common {
+        let x: Simd[u64, 2] = list.lanes(a.words, i)
+        let y: Simd[u64, 2] = list.lanes(b.words, i)
+        if simd.any(x ^ y) {
+            return false
+        }
+        i += LANES
+    }
+    while i < common {
+        if a.words[i] != b.words[i] {
+            return false
+        }
+        i += 1
+    }
+    while i + LANES <= wa {
+        let x: Simd[u64, 2] = list.lanes(a.words, i)
+        if simd.any(x) {
+            return false
+        }
+        i += LANES
+    }
+    while i < wa {
+        if a.words[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    while i + LANES <= wb {
+        let y: Simd[u64, 2] = list.lanes(b.words, i)
+        if simd.any(y) {
+            return false
+        }
+        i += LANES
+    }
+    while i < wb {
+        if b.words[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
 }
