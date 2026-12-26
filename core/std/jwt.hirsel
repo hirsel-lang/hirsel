@@ -1,6 +1,6 @@
 /// The JWS algorithms this module signs and verifies (RFC 7518 section 3.1,
 /// RFC 8037 section 3.1). "none" and every other name are unsupported.
-pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512
+pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512 | Es384 | Ps256
 
 /// A non-empty set of accepted algorithms: first, then any others.
 pub type Allow: shareable + send {
@@ -12,7 +12,7 @@ pub type Allow: shareable + send {
 pub type Fault: send = Size | Segments | Encoding | Utf8 | Json | NotObject | Duplicate | MissingAlg
 
 /// A claim check that failed.
-pub type Claim: send = Iss | Aud | Exp
+pub type Claim: send = Iss | Aud | Exp | Sub
 
 pub type Error: send =
     Malformed(Fault)
@@ -75,11 +75,25 @@ pub type Rules: send {
     require_exp: bool
 }
 
-type Family: key = Mac | RsaKey | EcKey | OkpKey
+/// Additional claim filters checked against verified `Claims`: an optional
+/// set of accepted issuers (empty disables the check), an optional set of
+/// accepted audiences (empty disables the check; any intersection passes),
+/// and an optional exact subject.
+pub type ClaimFilter: send {
+    iss_any: List[String],
+    aud_any: List[String],
+    sub: Option[String]
+}
 
-type PublicMaterial: shareable + send = EdPoint(Bytes) | EcPoint(Bytes) | RsaPublic(Bytes, Bytes)
+type Family: key = Mac | RsaKey | EcP256Key | EcP384Key | OkpKey
 
-/// A public verification key (Ed25519, P-256 or RSA): its material, whose
+type PublicMaterial: shareable + send =
+    EdPoint(Bytes)
+    | EcP256Point(Bytes)
+    | EcP384Point(Bytes)
+    | RsaPublic(Bytes, Bytes)
+
+/// A public verification key (Ed25519, P-256, P-384 or RSA): its material, whose
 /// family fixes which algorithms can use it, an optional pinned algorithm and an
 /// optional key id. Verifying with it needs no authority.
 pub opaque type PublicKey: shareable + send {
@@ -128,11 +142,14 @@ pub fn alg_name(a: Alg) -> String noalloc {
         Hs512 => "HS512",
         EdDsa => "EdDSA",
         Es256 => "ES256",
+        Es384 => "ES384",
         Rs256 => "RS256",
+        Ps256 => "PS256",
     }
 }
 
-fn parse_alg(s: String) -> Option[Alg] noalloc {
+/// Parses a supported JWS "alg" name. Allocates nothing.
+pub fn parse_alg(s: String) -> Option[Alg] noalloc {
     if s == "HS256" {
         Some(Hs256)
     } else if s == "HS384" {
@@ -143,8 +160,12 @@ fn parse_alg(s: String) -> Option[Alg] noalloc {
         Some(EdDsa)
     } else if s == "ES256" {
         Some(Es256)
+    } else if s == "ES384" {
+        Some(Es384)
     } else if s == "RS256" {
         Some(Rs256)
+    } else if s == "PS256" {
+        Some(Ps256)
     } else {
         None
     }
@@ -156,8 +177,10 @@ fn family(a: Alg) -> Family noalloc {
         Hs384 => Mac,
         Hs512 => Mac,
         EdDsa => OkpKey,
-        Es256 => EcKey,
+        Es256 => EcP256Key,
+        Es384 => EcP384Key,
         Rs256 => RsaKey,
+        Ps256 => RsaKey,
     }
 }
 
@@ -181,7 +204,8 @@ fn jws_mac_error(take e: JwsMacError) -> Error noalloc {
 fn public_family(m: PublicMaterial) -> Family noalloc {
     match m {
         EdPoint(_) => OkpKey,
-        EcPoint(_) => EcKey,
+        EcP256Point(_) => EcP256Key,
+        EcP384Point(_) => EcP384Key,
         RsaPublic(_, _) => RsaKey,
     }
 }
@@ -189,6 +213,11 @@ fn public_family(m: PublicMaterial) -> Family noalloc {
 /// An allowlist of exactly one algorithm.
 pub fn allow(a: Alg) -> Allow noalloc {
     Allow(first: a, rest: list.new())
+}
+
+/// An allowlist of `first` together with any additional algorithms in `rest`.
+pub fn allow_many(first: Alg, take rest: List[Alg]) -> Allow noalloc {
+    Allow(first: first, rest: take rest)
 }
 
 fn allowed(accept: Allow, a: Alg) -> bool noalloc {
@@ -219,138 +248,38 @@ pub fn p256_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error] {
     Ok(PublicKey(material: p256_material(x, y)?, alg: None, kid: None))
 }
 
-// P-256 field elements are eight 32-bit limbs, least significant first.
-const P256_P: Inline[u64, 8] = [0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff]
-
-const P256_B: Inline[
-    u64,
-    8,
-] = [0x27d2604b, 0x3bce3c3e, 0xcc53b0f6, 0x651d06b0, 0x769886bc, 0xb3ebbd55, 0xaa3a93e7, 0x5ac635d8]
-
-fn p256_limbs(b: Bytes) -> Inline[u64, 8] {
-    let mut out: Inline[u64, 8] = [0; 8]
-    for i in 0u64 .. 8 {
-        let mut limb = 0u64
-        for j in 0u64 .. 4 {
-            let byte: u64 = int.widen(b[(7 - i) * 4 + j])
-            limb = (limb << 8) | byte
-        }
-        out[i] = limb
-    }
-    out
-}
-
-fn p256_below_p(a: Inline[u64, 8]) -> bool {
-    for i in 0u64 .. 8 {
-        if a[7 - i] != P256_P[7 - i] {
-            return a[7 - i] < P256_P[7 - i]
-        }
-    }
-    false
-}
-
-// a + b mod p, for a and b below p.
-fn p256_add(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] {
-    let mut sum: Inline[u64, 8] = [0; 8]
-    let mut carry = 0u64
-    for i in 0u64 .. 8 {
-        let limb = a[i] + b[i] + carry
-        sum[i] = limb & 0xffffffff
-        carry = limb >> 32
-    }
-    if carry != 0 || !p256_below_p(sum) {
-        p256_subtract_p(mut sum)
-    }
-    sum
-}
-
-fn p256_subtract_p(mut sum: Inline[u64, 8]) {
-    let mut borrow = 0u64
-    for i in 0u64 .. 8 {
-        let limb = (1u64 << 32) + sum[i] - P256_P[i] - borrow
-        sum[i] = limb & 0xffffffff
-        borrow = 1 - (limb >> 32)
-    }
-}
-
-fn p256_mul(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] {
-    let mut product: Inline[u64, 8] = [0; 8]
-    for i in 0u64 .. 4 {
-        let x = a[2 * i] | (a[2 * i + 1] << 32)
-        let mut carry = 0u64
-        for j in 0u64 .. 4 {
-            let y = b[2 * j] | (b[2 * j + 1] << 32)
-            let (hi, lo) = int.mul_wide(x, y)
-            let (partial, c1) = int.add_carry(lo, product[i + j], false)
-            let (word, c2) = int.add_carry(partial, carry, false)
-            product[i + j] = word
-            let (upper, _) = int.add_carry(hi, 0, c1)
-            let (next, _) = int.add_carry(upper, 0, c2)
-            carry = next
-        }
-        product[i + 4] = carry
-    }
-
-    // For r = 2^32, r^8 = r^7 - r^6 - r^3 + 1 (mod p).
-    let mut limbs: Inline[i64, 16] = [0; 16]
-    for i in 0u64 .. 8 {
-        limbs[2 * i] = int.narrow(product[i] & 0xffffffff)
-        limbs[2 * i + 1] = int.narrow(product[i] >> 32)
-    }
-    for i in 0u64 .. 8 {
-        let k = 15 - i
-        let high = limbs[k]
-        limbs[k - 1] += high
-        limbs[k - 2] -= high
-        limbs[k - 5] -= high
-        limbs[k - 8] += high
-    }
-    let mut out: Inline[u64, 8] = [0; 8]
-    loop {
-        let mut carry = 0i64
-        for i in 0u64 .. 8 {
-            let n = limbs[i] + carry
-            carry = int.div_floor(n, 4294967296)
-            limbs[i] = n - carry * 4294967296
-            out[i] = int.narrow(limbs[i])
-        }
-        if carry == 0 {
-            break
-        }
-        limbs[7] += carry
-        limbs[6] -= carry
-        limbs[3] -= carry
-        limbs[0] += carry
-    }
-    if !p256_below_p(out) {
-        p256_subtract_p(mut out)
-    }
-    out
-}
-
-// SEC 1 v2.0 section 3.2.2.1: both coordinates are below p and satisfy
-// y^2 = x^3 - 3x + b, checked as y^2 + 3x = x^3 + b. The group has prime order,
-// so every such point is a valid key; (0, 0) is not on the curve.
-fn p256_on_curve(x: Bytes, y: Bytes) -> bool {
-    let fx = p256_limbs(x)
-    let fy = p256_limbs(y)
-    if !p256_below_p(fx) || !p256_below_p(fy) {
-        return false
-    }
-    let left = p256_add(p256_add(p256_mul(fy, fy), fx), p256_add(fx, fx))
-    let right = p256_add(p256_mul(p256_mul(fx, fx), fx), P256_B)
-    left == right
-}
-
 fn p256_material(x: Bytes, y: Bytes) -> Result[PublicMaterial, Error] {
-    if list.len(x) != 32 || list.len(y) != 32 || !p256_on_curve(x, y) {
+    if list.len(x) != 32 || list.len(y) != 32 {
         return Error(BadKey)
     }
     let mut point: Bytes = list.with_capacity(65)
     list.push(mut point, 4u8)
     list.append(mut point, x)
     list.append(mut point, y)
-    Ok(EcPoint(take point))
+    if !p256.valid_point(point) {
+        return Error(BadKey)
+    }
+    Ok(EcP256Point(take point))
+}
+
+/// A P-384 public key from its 48-byte affine coordinates, which must name a
+/// point on the curve (SEC 1 section 3.2.2.1).
+pub fn p384_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error] {
+    Ok(PublicKey(material: p384_material(x, y)?, alg: None, kid: None))
+}
+
+fn p384_material(x: Bytes, y: Bytes) -> Result[PublicMaterial, Error] {
+    if list.len(x) != 48 || list.len(y) != 48 {
+        return Error(BadKey)
+    }
+    let mut point: Bytes = list.with_capacity(97)
+    list.push(mut point, 4u8)
+    list.append(mut point, x)
+    list.append(mut point, y)
+    if !p384.valid_point(point) {
+        return Error(BadKey)
+    }
+    Ok(EcP384Point(take point))
 }
 
 /// An RSA public key: minimal unsigned big-endian modulus of 2048 to 8192
@@ -381,6 +310,37 @@ pub fn with_kid(take k: HmacKey, take kid: String) -> HmacKey noalloc {
     let mut out = take k
     out.kid = Some(take kid)
     out
+}
+
+/// The same public key with kid set, for selection from PublicKeys.
+pub fn public_with_kid(take k: PublicKey, take kid: String) -> PublicKey noalloc {
+    let mut out = take k
+    out.kid = Some(take kid)
+    out
+}
+
+/// The same public key pinned to `alg`. Fails with `BadKey` if `alg` does not
+/// belong to the key's family.
+pub fn public_with_alg(take k: PublicKey, alg: Alg) -> Result[PublicKey, Error] noalloc {
+    if family(alg) != public_family(k.material) {
+        return Error(BadKey)
+    }
+    let mut out = take k
+    out.alg = Some(alg)
+    Ok(take out)
+}
+
+/// Returns a copy of a public key's optional `kid`.
+pub fn public_kid(k: PublicKey) -> Option[String] {
+    match view k.kid {
+        Some(kid) => Some(clone(kid)),
+        None => None,
+    }
+}
+
+/// Returns a public key's optional pinned `alg`.
+pub fn public_alg(k: PublicKey) -> Option[Alg] noalloc {
+    k.alg
 }
 
 /// A signer for alg. The Secret[Bytes] holds an HMAC key with the `mac` use for
@@ -640,6 +600,28 @@ fn allowed_compact(token: String, accept: Allow) -> Result[Compact, Error] {
     Ok(Compact(header: take header, signed: d2, payload: take payload, signature: take signature))
 }
 
+/// Parses and validates a compact token's protected header without checking
+/// its signature. Useful for inspecting `kid` or `alg` before selecting keys;
+/// never trust the returned fields until a verifier accepts the token.
+pub fn peek_header(token: String) -> Result[Header, Error] {
+    let b = string.as_bytes(token)
+    let n = list.len(b)
+    if n > MAX_TOKEN {
+        return Error(Malformed(Size))
+    }
+    let Some(d1) = list.find_byte(b, 0, n, b'.') else {
+        return Error(Malformed(Segments))
+    }
+    let Some(d2) = list.find_byte(b, d1 + 1, n, b'.') else {
+        return Error(Malformed(Segments))
+    }
+    if list.find_byte(b, d2 + 1, n, b'.') != None {
+        return Error(Malformed(Segments))
+    }
+    let header_text = utf8(decode_segment(token, 0, d1)?)?
+    parse_header(header_text)
+}
+
 fn admit_key(alg: Alg, kind: Family, pin: Option[Alg]) -> Result[(), Error] noalloc {
     if family(alg) != kind || (pin != None && pin != Some(alg)) {
         Error(WrongKey)
@@ -654,17 +636,21 @@ fn verify_public_signature(
     token: String,
     parts: Compact,
 ) -> Result[bool, Error] noalloc {
-    admit_key(parts.header.alg, public_family(m), pin)?
+    let alg = parts.header.alg
+    admit_key(alg, public_family(m), pin)?
     let input = list.slice(string.as_bytes(token), 0, parts.signed)
     let sig = view parts.signature
     Ok(
         match view m {
             EdPoint(x) => list.len(sig) == 64 && ed25519.verify(x, input, sig),
-            EcPoint(point) => list.len(sig) == 64 && p256.verify(point, input, sig),
-            RsaPublic(
-                n,
-                e,
-            ) => list.len(sig) == list.len(n) && rsa.verify_pkcs1_sha256(n, e, input, sig),
+            EcP256Point(point) => list.len(sig) == 64 && p256.verify(point, input, sig),
+            EcP384Point(point) => list.len(sig) == 96 && p384.verify(point, input, sig),
+            RsaPublic(n, e) => list.len(sig) == list.len(n)
+                && match alg {
+                    Rs256 => rsa.verify_pkcs1_sha256(n, e, input, sig),
+                    Ps256 => rsa.verify_pss_sha256(n, e, input, sig),
+                    _ => false,
+                },
         },
     )
 }
@@ -915,6 +901,43 @@ fn check_claims(c: ClaimsSeen, r: Rules) -> Result[(), Error] noalloc {
     Ok(())
 }
 
+/// Checks verified `Claims` against additional issuer, audience and subject
+/// filters. An empty `iss_any` or `aud_any` disables that check; non-empty
+/// `aud_any` passes if any expected audience appears in `claims.aud`.
+pub fn check_claims_filter(claims: Claims, filter: ClaimFilter) -> Result[(), Error] noalloc {
+    if !list.is_empty(filter.iss_any) {
+        let ok = match view claims.iss {
+            Some(have) => list.contains(filter.iss_any, have),
+            None => false,
+        }
+        if !ok {
+            return Error(Mismatch(Iss))
+        }
+    }
+    if !list.is_empty(filter.aud_any) {
+        let mut matched = false
+        for want in filter.aud_any {
+            if list.contains(claims.aud, want) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return Error(Mismatch(Aud))
+        }
+    }
+    if let Some(want) = view filter.sub {
+        let ok = match view claims.sub {
+            Some(have) => have == want,
+            None => false,
+        }
+        if !ok {
+            return Error(Mismatch(Sub))
+        }
+    }
+    Ok(())
+}
+
 fn finish_jwt(take jws: Jws, r: Rules) -> Result[Jwt, Error] {
     let Jws(header: header, payload: payload) = take jws
     let text = utf8(take payload)?
@@ -994,6 +1017,7 @@ fn sign_bytes(s: Signer, input: Bytes) -> Result[Bytes, Error] {
         EdDsa => Ed25519,
         Es256 => P256,
         Rs256 => Rs256,
+        Es384 | Ps256 => return Error(UnsupportedAlg),
         _ => return Error(WrongKey),
     }
     let mut out: Bytes = list.with_capacity(1024)
@@ -1015,7 +1039,8 @@ fn minimum_signature_len(alg: Alg) -> u64 noalloc {
             tag_len
         },
         OkpKey => 64,
-        EcKey => 64,
+        EcP256Key => 64,
+        EcP384Key => 96,
         RsaKey => 256,
     }
 }
@@ -1338,6 +1363,8 @@ fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey]
         rsa_material(member(n)?, member(e)?)?
     } else if is(kty, "EC") && is(crv, "P-256") {
         p256_material(member(x)?, member(y)?)?
+    } else if is(kty, "EC") && is(crv, "P-384") {
+        p384_material(member(x)?, member(y)?)?
     } else if is(kty, "OKP") && is(crv, "Ed25519") {
         ed25519_material(member(x)?)?
     } else {
@@ -1415,8 +1442,9 @@ fn read_jwk[T](
     }
 }
 
-/// Parses one public JWK (RSA, EC P-256, OKP Ed25519). An "oct" key, or a key
-/// for another use or algorithm, is UnsupportedKey; private members are PrivateKey.
+/// Parses one public JWK (RSA, EC P-256, EC P-384, OKP Ed25519). An "oct" key,
+/// or a key for another use or algorithm, is UnsupportedKey; private members are
+/// PrivateKey.
 pub fn jwk_public(text: String) -> Result[PublicKey, Error] {
     read_jwk(text, jwk_public_usable)
 }
@@ -1505,6 +1533,11 @@ pub fn jwks_hmac(text: String) -> Result[HmacKeys, Error] {
     Ok(HmacKeys(keys: read_jwks(text, jwk_hmac_key)?))
 }
 
+/// Public keys the caller built, in the order verify_jwt_public selects among them.
+pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys noalloc {
+    PublicKeys(keys: take keys)
+}
+
 /// HMAC keys the caller built, such as several with_kid(hmac_key(s), kid), in
 /// the order verify_jwt_hmac selects among them.
 pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc {
@@ -1514,4 +1547,198 @@ pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc {
 /// The number of usable public keys in the set.
 pub fn public_len(keys: PublicKeys) -> u64 noalloc {
     list.len(keys.keys)
+}
+
+/// The number of HMAC keys in the set.
+pub fn hmac_len(keys: HmacKeys) -> u64 noalloc {
+    list.len(keys.keys)
+}
+
+/// Selects the unique public key with `kid`. Returns `NoKey` if none matches or
+/// `AmbiguousKey` if more than one key carries `kid`.
+pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error] {
+    let mut hit: Option[u64] = None
+    for i in 0 .. list.len(keys.keys) {
+        if is(keys.keys[i].kid, kid) {
+            if hit != None {
+                return Error(AmbiguousKey)
+            }
+            hit = Some(i)
+        }
+    }
+    match hit {
+        Some(i) => Ok(clone(view keys.keys[i])),
+        None => Error(NoKey),
+    }
+}
+
+/// Returns the subset of `keys` matching optional `kid` and optional `alg`.
+/// When `alg` is set, a key matches if `alg` belongs to its family and does not
+/// conflict with any pinned `alg` on the key.
+pub fn filter_public(keys: PublicKeys, kid: Option[String], alg: Option[Alg]) -> PublicKeys {
+    let mut out: List[PublicKey] = list.new()
+    for k in keys.keys {
+        let kid_ok = match view kid {
+            Some(want) => is(k.kid, want),
+            None => true,
+        }
+        let alg_ok = match alg {
+            Some(
+                want,
+            ) => family(want) == public_family(k.material)
+                && (k.alg == None || k.alg == Some(want)),
+            None => true,
+        }
+        if kid_ok && alg_ok {
+            list.push(mut out, clone(k))
+        }
+    }
+    PublicKeys(keys: take out)
+}
+
+fn check_b64_member(m: Option[String]) -> Result[String, Error] {
+    let Some(text) = view m else {
+        return Error(BadKey)
+    }
+    let n = string.byte_len(text)
+    if n == 0 || n % 4 == 1 {
+        return Error(BadKey)
+    }
+    let mut b: Bytes = list.with_capacity(n / 4 * 3 + (n % 4) * 3 / 4)
+    if !base64.decode_url(mut b, string.as_bytes(text), false) {
+        return Error(BadKey)
+    }
+    Ok(clone(text))
+}
+
+fn b64url_string(data: Bytes) -> String {
+    let mut out = string.with_capacity(encoded_len(list.len(data)))
+    base64.encode_url(mut out, data, false)
+    out
+}
+
+fn sha256_b64url(text: String) -> String {
+    let digest = sha256.hash(string.as_bytes(text))
+    let mut out = string.with_capacity(43)
+    base64.encode_url(mut out, bytebuf.view_inline(digest, 0, 32), false)
+    out
+}
+
+fn canonical_rsa(e: String, n: String) -> String {
+    let mut out = string.with_capacity(28 + string.byte_len(e) + string.byte_len(n))
+    string.push(mut out, "{\"e\":\"")
+    string.push(mut out, e)
+    string.push(mut out, "\",\"kty\":\"RSA\",\"n\":\"")
+    string.push(mut out, n)
+    string.push(mut out, "\"}")
+    out
+}
+
+fn canonical_ec(crv: String, x: String, y: String) -> String {
+    let mut out = string.with_capacity(
+        36 + string.byte_len(crv) + string.byte_len(x) + string.byte_len(y),
+    )
+    string.push(mut out, "{\"crv\":")
+    json.push_quoted(mut out, crv)
+    string.push(mut out, ",\"kty\":\"EC\",\"x\":\"")
+    string.push(mut out, x)
+    string.push(mut out, "\",\"y\":\"")
+    string.push(mut out, y)
+    string.push(mut out, "\"}")
+    out
+}
+
+fn canonical_okp(crv: String, x: String) -> String {
+    let mut out = string.with_capacity(30 + string.byte_len(crv) + string.byte_len(x))
+    string.push(mut out, "{\"crv\":")
+    json.push_quoted(mut out, crv)
+    string.push(mut out, ",\"kty\":\"OKP\",\"x\":\"")
+    string.push(mut out, x)
+    string.push(mut out, "\"}")
+    out
+}
+
+fn canonical_oct(k: String) -> String {
+    let mut out = string.with_capacity(20 + string.byte_len(k))
+    string.push(mut out, "{\"k\":\"")
+    string.push(mut out, k)
+    string.push(mut out, "\",\"kty\":\"oct\"}")
+    out
+}
+
+/// Builds the RFC 7638 / RFC 8037 canonical JWK JSON representation (required
+/// members only, lexicographically sorted, no whitespace) from a JWK JSON object.
+/// Supports `"RSA"`, `"EC"`, `"OKP"` and `"oct"` key types; optional and private
+/// members are ignored per RFC 7638 section 3.2.
+pub fn canonical_jwk(text: String) -> Result[String, Error] {
+    if string.byte_len(text) > MAX_JWKS {
+        return Error(Malformed(Size))
+    }
+    let seen = decode_object(text, read_jwk_seen)?
+    if seen.dup {
+        return Error(Malformed(Duplicate))
+    }
+    let Some(kty) = view seen.kty else {
+        return Error(BadKey)
+    }
+    if kty == "RSA" {
+        let e = check_b64_member(seen.e)?
+        let n = check_b64_member(seen.n)?
+        Ok(canonical_rsa(e, n))
+    } else if kty == "EC" {
+        let Some(crv) = view seen.crv else {
+            return Error(BadKey)
+        }
+        if string.byte_len(crv) == 0 {
+            return Error(BadKey)
+        }
+        let x = check_b64_member(seen.x)?
+        let y = check_b64_member(seen.y)?
+        Ok(canonical_ec(crv, x, y))
+    } else if kty == "OKP" {
+        let Some(crv) = view seen.crv else {
+            return Error(BadKey)
+        }
+        if string.byte_len(crv) == 0 {
+            return Error(BadKey)
+        }
+        let x = check_b64_member(seen.x)?
+        Ok(canonical_okp(crv, x))
+    } else if kty == "oct" {
+        let k = check_b64_member(seen.k)?
+        Ok(canonical_oct(k))
+    } else {
+        Error(UnsupportedKey)
+    }
+}
+
+/// Computes the RFC 7638 / RFC 8037 SHA-256 JWK Thumbprint (unpadded base64url)
+/// of a JWK JSON document.
+pub fn jwk_thumbprint(text: String) -> Result[String, Error] {
+    let canon = canonical_jwk(text)?
+    Ok(sha256_b64url(canon))
+}
+
+/// Computes the RFC 7638 / RFC 8037 SHA-256 JWK Thumbprint (unpadded base64url)
+/// of a validated `PublicKey`.
+pub fn public_thumbprint(k: PublicKey) -> String {
+    let canon = match view k.material {
+        EdPoint(x) => canonical_okp("Ed25519", b64url_string(x)),
+        EcP256Point(
+            pt,
+        ) => canonical_ec(
+            "P-256",
+            b64url_string(list.slice(pt, 1, 33)),
+            b64url_string(list.slice(pt, 33, 65)),
+        ),
+        EcP384Point(
+            pt,
+        ) => canonical_ec(
+            "P-384",
+            b64url_string(list.slice(pt, 1, 49)),
+            b64url_string(list.slice(pt, 49, 97)),
+        ),
+        RsaPublic(n, e) => canonical_rsa(b64url_string(e), b64url_string(n)),
+    }
+    sha256_b64url(canon)
 }

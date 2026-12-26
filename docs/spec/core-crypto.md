@@ -69,6 +69,7 @@ agreed value never leaves the schedule.
   - `key` is an uncompressed SEC 1 point: 65 bytes `0x04 || X || Y` with `X` and `Y` below
     `p`, on the curve. A compressed (`0x02`, `0x03`) or hybrid (`0x06`, `0x07`) point, a
     bare 64-byte `X || Y` and the one-byte point at infinity give `false`.
+    `p256.valid_point(point)` checks this predicate directly without verifying a signature.
   - `p256.verify` takes `sig` as 64 bytes `r || s`, each 32 bytes big-endian. That is the
     IEEE P1363 form that JWS `ES256` uses ([RFC 7518 §3.4](https://www.rfc-editor.org/rfc/rfc7518#section-3.4)).
   - `p256.verify_der` takes the DER `ECDSA-Sig-Value`, `SEQUENCE { r INTEGER, s INTEGER }`
@@ -87,6 +88,7 @@ agreed value never leaves the schedule.
   bytes `0x04 || X || Y`, and `p384.verify`'s `sig` is 96 bytes `r || s`, each 48 bytes
   big-endian, the JWS `ES384` form. The same forms give `false` (compressed, hybrid, bare
   96-byte and infinity keys), only strict DER is accepted, and a high `s` is accepted.
+  `p384.valid_point(point)` checks the 97-byte uncompressed SEC 1 point predicate directly.
 - **RSA.** `n` and `e` are unsigned big-endian integers: a JWK's `n` and `e` after base64url
   decoding ([RFC 7518 §6.3.1](https://www.rfc-editor.org/rfc/rfc7518#section-6.3.1)), or
   the two fields of an X.509 `RSAPublicKey`. Leading zero bytes in either are ignored, as

@@ -5,14 +5,18 @@
 
 `std.jwt` verifies and signs JWS compact tokens
 ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515)) and JWTs
-([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)), and reads verification keys from
-JWKs and JWK Sets ([RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)). It is built over
-`std.base64` (URL alphabet, unpadded, strict), `std.json`, the `Secret[Bytes]` HMAC sink and the
-core `ed25519`, `p256` and `rsa` verifiers.
+([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)), reads verification keys from
+JWKs and JWK Sets ([RFC 7517](https://www.rfc-editor.org/rfc/rfc7517)), and computes
+JWK thumbprints ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638),
+[RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)). It is built over
+`std.base64` (URL alphabet, unpadded, strict), `std.json`, `std.sha256`, the
+`Secret[Bytes]` HMAC sink and the core `ed25519`, `p256`, `p384` and `rsa` verifiers.
 
 ```
-pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512
+pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512 | Es384 | Ps256
 pub type Allow: shareable + send { first: Alg, rest: List[Alg] }
+pub type Claim: send = Iss | Aud | Exp | Sub
+pub type ClaimFilter: send { iss_any: List[String], aud_any: List[String], sub: Option[String] }
 pub opaque type PublicKey: shareable + send
 pub opaque type PublicKeys: shareable + send
 pub opaque type HmacKey: send
@@ -20,18 +24,37 @@ pub opaque type HmacKeys: send
 pub type Error = Malformed(Fault) | UnsupportedAlg | UnsupportedCrit | WrongKey
     | BadSignature | Expired | NotYetValid | Mismatch(Claim) | NoKey | AmbiguousKey
     | BadKey | UnsupportedKey | PrivateKey | Denied | Sign(KeyError)
+pub fn alg_name(a: Alg) -> String noalloc
+pub fn parse_alg(s: String) -> Option[Alg] noalloc
+pub fn allow(a: Alg) -> Allow noalloc
+pub fn allow_many(first: Alg, take rest: List[Alg]) -> Allow noalloc
+pub fn p256_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error]
+pub fn p384_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error]
+pub fn public_with_kid(take k: PublicKey, take kid: String) -> PublicKey noalloc
+pub fn public_with_alg(take k: PublicKey, alg: Alg) -> Result[PublicKey, Error] noalloc
+pub fn public_kid(k: PublicKey) -> Option[String]
+pub fn public_alg(k: PublicKey) -> Option[Alg] noalloc
+pub fn peek_header(token: String) -> Result[Header, Error]
 pub fn verify_jws_public(token: String, accept: Allow, k: PublicKey) -> Result[Jws, Error]
 pub fn verify_jwt_public(token: String, r: Rules, keys: PublicKeys) -> Result[Jwt, Error]
 pub fn verify_jws_hmac(token: String, accept: Allow, k: HmacKey) -> Result[Jws, Error]
 pub fn verify_jwt_hmac(token: String, r: Rules, keys: HmacKeys) -> Result[Jwt, Error]
+pub fn check_claims_filter(claims: Claims, filter: ClaimFilter) -> Result[(), Error] noalloc
 pub fn sign_jws(s: Signer, mut out: String, header: String, payload: Bytes) -> Result[(), Error]
 pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error]
 pub fn jwk_public(text: String) -> Result[PublicKey, Error]
 pub fn jwks_public(text: String) -> Result[PublicKeys, Error]
 pub fn jwk_hmac(text: String) -> Result[HmacKey, Error]
 pub fn jwks_hmac(text: String) -> Result[HmacKeys, Error]
-pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys
-pub fn public_len(keys: PublicKeys) -> u64
+pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys noalloc
+pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc
+pub fn public_len(keys: PublicKeys) -> u64 noalloc
+pub fn hmac_len(keys: HmacKeys) -> u64 noalloc
+pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error]
+pub fn filter_public(keys: PublicKeys, kid: Option[String], alg: Option[Alg]) -> PublicKeys
+pub fn canonical_jwk(text: String) -> Result[String, Error]
+pub fn jwk_thumbprint(text: String) -> Result[String, Error]
+pub fn public_thumbprint(k: PublicKey) -> String
 ```
 
 ## Algorithms
@@ -43,9 +66,11 @@ pub fn public_len(keys: PublicKeys) -> u64
 | `Hs512` | `HS512` | `secret.jws_hmac_verify`, 64-byte tag | `secret.jws_hmac_sign`, key at least 64 bytes |
 | `EdDsa` | `EdDSA` (Ed25519 only, [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)) | `ed25519.verify`, 64-byte signature | `secret.sign` (`sign(ed25519)`, PKCS#8) |
 | `Es256` | `ES256` | `p256.verify`, 64-byte P1363 `r‖s` | `secret.sign` (`sign(p256)`, PKCS#8) |
+| `Es384` | `ES384` | `p384.verify`, 96-byte P1363 `r‖s` | verification only (`UnsupportedAlg`) |
 | `Rs256` | `RS256` | `rsa.verify_pkcs1_sha256`, signature as long as `n` | `secret.sign` (`sign(rs256)`, PKCS#8) |
+| `Ps256` | `PS256` | `rsa.verify_pss_sha256`, signature as long as `n` | verification only (`UnsupportedAlg`) |
 
-`RS384`, `RS512`, `PS*`, `ES384` and `ES512` follow [core Open item 3](../../../docs/spec/core.md).
+`RS384`, `RS512`, `PS384`, `PS512`, `ES512` and signing for `Es384`/`Ps256` follow [core Open item 3](../../../docs/spec/core.md).
 
 ## Invariants
 
@@ -56,12 +81,12 @@ Each invariant is a property of the types, not a caller's discipline.
    (or any other name) gives `UnsupportedAlg` before a key is touched. An algorithm missing
    from the allowlist gives `UnsupportedAlg` too.
 2. **Keys carry their family.** A `PublicKey` is opaque and built only by `ed25519_key`,
-   `p256_key`, `rsa_key`, `jwk_public` or `jwks_public`; an `HmacKey` only by `hmac_key`,
-   `jwk_hmac` or `jwks_hmac`. The public and HMAC verifiers take only their own key type,
-   so an RSA public key can never be used as an HMAC key, the RFC 8725 §2.1 confusion.
-   Each key also records its family (RSA, EC or OKP) and, from a JWK `alg`, an optional
-   pinned algorithm. A header whose algorithm is of another family, or differs from the
-   pin, gives `WrongKey`.
+   `p256_key`, `p384_key`, `rsa_key`, `jwk_public` or `jwks_public`; an `HmacKey` only by
+   `hmac_key`, `jwk_hmac` or `jwks_hmac`. The public and HMAC verifiers take only their own
+   key type, so an RSA public key can never be used as an HMAC key, the RFC 8725 §2.1
+   confusion. Each key also records its family (RSA, EC P-256, EC P-384 or OKP) and, from a
+   JWK `alg` or `public_with_alg`, an optional pinned algorithm. A header whose algorithm is
+   of another family, or differs from the pin, gives `WrongKey`.
 3. **Constant-time MAC.** The runtime checks HMAC tags against `Secret[Bytes]` keys.
    It requires the key minimum in the table for both signing and verification.
    An undersized key gives `BadKey`. Signing requires the `mac` use. A JWK `oct`
@@ -100,29 +125,43 @@ header has been fully admitted, and claims are read only after the signature ver
   whose `kty`, `crv` or `alg` this module does not use is skipped by a set reader
   (RFC 7517 §5) and is `UnsupportedKey` from a single-key reader. Duplicate `key_ops`
   entries or operations inconsistent with `use` give `BadKey`.
-- `jwk_public` and `jwks_public` retain RSA, EC P-256 and Ed25519 verification keys. An
-  `oct` key is `UnsupportedKey`, and an `oct` member gives `UnsupportedKey` for the whole
-  set, even when its algorithm or use would otherwise exclude it. `public_len` counts
-  usable keys, including zero for an empty or fully skipped set.
+- `jwk_public` and `jwks_public` retain RSA, EC P-256, EC P-384 and Ed25519 verification
+  keys. An `oct` key is `UnsupportedKey`, and an `oct` member gives `UnsupportedKey` for the
+  whole set, even when its algorithm or use would otherwise exclude it. `public_len` counts
+  usable keys, including zero for an empty or fully skipped set. `public_keys`,
+  `public_with_kid`, `public_with_alg`, `public_kid`, `public_alg`, `find_public_by_kid` and
+  `filter_public` build and query `PublicKeys` sets.
 - `jwk_hmac` reads one `oct` key and `jwks_hmac` retains a set's `oct` keys, skipping the
-  public ones; each is sealed with the `verify` use only.
+  public ones; each is sealed with the `verify` use only. `hmac_len` counts keys in `HmacKeys`.
 - `hmac_keys` makes `HmacKeys` of keys the caller built, in order, such as several
   `with_kid(hmac_key(s), kid)` keys. It checks nothing itself: `verify_jwt_hmac` refuses a
   repeated or missing `kid` when a token selects among them (invariant 5).
 - `verify_jwt_public` and `verify_jwt_hmac` apply the same allowlist, key family,
   signature and claim checks. The returned `Jwt` includes the protected header's `typ`
-  for callers that apply their own token-type policy.
+  for callers that apply their own token-type policy. `check_claims_filter` adds optional
+  multi-issuer, multi-audience and subject checks on verified `Claims`. `peek_header` parses
+  the protected header without verifying the signature, for key selection before calling a
+  verifier.
 - A JWK with private members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`) is `PrivateKey`, and
   a set holding one is refused as a whole: a published key set that leaks a private key is
   a configuration error, not a key to skip.
 - An `oct` key must be at least 32 bytes (RFC 7518 §3.2). A pinned `alg` outside the key's
   family is `BadKey`. RSA moduli are odd, have 2048 to 8192 significant bits and
   use minimal unsigned encodings. RSA exponents are odd and at least 3. Ed25519
-  keys with small order give `BadKey`. P-256 coordinates are below the field
-  prime and name a point on the curve (SEC 1 §3.2.2.1); any other pair gives
-  `BadKey`.
+  keys with small order give `BadKey`. P-256 and P-384 coordinates are validated by
+  `core.p256.valid_point` and `core.p384.valid_point` (below the field prime and on the
+  curve, SEC 1 §3.2.2.1); any other pair gives `BadKey`.
 - Signing keys are `Secret[Bytes]`s: `signer(alg, random, key)` takes a sealed HMAC key or PKCS#8 private
   key. A use missing from the secret's policy gives `Denied`.
+
+## Thumbprints
+
+`canonical_jwk` emits the RFC 7638 / RFC 8037 canonical JSON object (required members only,
+lexicographically sorted, no whitespace) for `"RSA"`, `"EC"`, `"OKP"` and `"oct"` JWKs,
+ignoring optional and private members per RFC 7638 §3.2. `jwk_thumbprint` hashes that
+canonical JSON with SHA-256 and encodes it as unpadded base64url; `public_thumbprint`
+computes the same thumbprint directly from a validated `PublicKey`. HMAC keys remain sealed
+inside `Secret[Bytes]` and expose no raw-key thumbprint accessor.
 
 ## Signing
 
@@ -144,6 +183,7 @@ algorithm's static spelling and allocates nothing.
 
 ## Oracle
 
-`core/std/tests/jwt.hirsel` checks RFC 7515 A.1–A.3, RFC 8037 A.4, RFC 7517 A.1–A.3,
-and Python-generated HS384 and HS512 tokens at their minimum key sizes. It also covers
-`alg: none`, MAC/RSA key confusion, the expiry and audience rules, and malformed headers.
+`core/std/tests/jwt.hirsel` checks RFC 7515 A.1–A.3, RFC 8037 A.3–A.4, RFC 7517 A.1–A.3,
+RFC 7638 §3.1 JWK thumbprints, and Python-generated HS384, HS512, ES384 and PS256 tokens.
+It also covers `alg: none`, MAC/RSA and P-256/P-384 key confusion, the expiry and audience
+rules, and malformed headers.
