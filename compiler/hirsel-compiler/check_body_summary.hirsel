@@ -43,6 +43,14 @@ const CALLABLE_SITES: u32 = 1u32 << (FACT_SHIFT + 2)
 
 const HELPER_SHIFT: u32 = FACT_SHIFT + 3
 
+const KIND_COMPUTES: u8 = 1
+
+const KIND_NEEDS_FACTS: u8 = 2
+
+const KIND_STDIN_READ: u8 = 4
+
+const KIND_SELECTS: u8 = 8
+
 fn save_callable_sites(mut quiet: List[u32], sites: List[u32]) {
     if !list.is_empty(sites) {
         quiet[4] |= CALLABLE_SITES | NEEDS_FACTS | ORDERED_PREFIX
@@ -121,8 +129,15 @@ fn unread_flags(u: Unread, body: source.syntax.ExprId) -> u32 {
 }
 
 fn explicit_calls(u: Unread, body: source.syntax.ExprId) -> Option[View[List[u32]]] in u {
-    let calls = unread_calls(u, body)?
-    Some(ir.slice_list(calls, int.widen(unread_flags(u, body) >> HELPER_SHIFT), list.len(calls)))
+    let at: u64 = int.widen(ir.map_get(u.rows, body.index)?)
+    let flags = u.saved[at + 4]
+    if u.selecting && flags & LOCAL_COLUMNS != 0 {
+        return None
+    }
+    let first = at + UNREAD_CALLS
+    let count: u64 = int.widen(u.saved[at + 3])
+    let skip: u64 = int.widen(flags >> HELPER_SHIFT)
+    Some(ir.slice_list(u.saved, first + skip, first + count))
 }
 
 pub fn any_unread(c: Checked) -> bool {
@@ -155,8 +170,26 @@ pub fn unread_naming(
         return false
     }
     let nf = list.len(m.functions)
-    let mut named: List[bool] = []
-    if nf >= 16 && list.len(callees) > 8 {
+    let mut found = false
+    let saved = view c.unread.saved
+    let nc = list.len(callees)
+    if nc == 1 {
+        let target = callees[0]
+        for (_, row) in c.unread.rows {
+            let at: u64 = int.widen(row)
+            let first = at + UNREAD_CALLS
+            for k in first .. first + int.widen(saved[at + 3]) {
+                if saved[k] == target {
+                    mark_wanted_body(mut wanted, nf, int.widen(saved[at]))
+                    found = true
+                    break
+                }
+            }
+        }
+        return found
+    }
+    if nf >= 16 && nc > 8 {
+        let mut named: List[bool] = ir.empty_list()
         ir.fill(mut named, nf, false)
         for id in callees {
             let index: u64 = int.widen(id)
@@ -164,20 +197,38 @@ pub fn unread_naming(
                 named[index] = true
             }
         }
+        for (_, row) in c.unread.rows {
+            let at: u64 = int.widen(row)
+            let first = at + UNREAD_CALLS
+            for k in first .. first + int.widen(saved[at + 3]) {
+                let id: u64 = int.widen(saved[k])
+                let matches = if id < nf {
+                    named[id]
+                } else {
+                    list.contains(callees, saved[k])
+                }
+                if matches {
+                    mark_wanted_body(mut wanted, nf, int.widen(saved[at]))
+                    found = true
+                    break
+                }
+            }
+        }
+        return found
     }
-    let mut found = false
-    let saved = view c.unread.saved
     for (_, row) in c.unread.rows {
         let at: u64 = int.widen(row)
         let first = at + UNREAD_CALLS
         for k in first .. first + int.widen(saved[at + 3]) {
-            let id: u64 = int.widen(saved[k])
-            let matches = if id < list.len(named) {
-                named[id]
-            } else {
-                list.contains(callees, saved[k])
+            let target = saved[k]
+            let mut matched = false
+            for j in 0u64 .. nc {
+                if callees[j] == target {
+                    matched = true
+                    break
+                }
             }
-            if matches {
+            if matched {
                 mark_wanted_body(mut wanted, nf, int.widen(saved[at]))
                 found = true
                 break
@@ -229,43 +280,61 @@ fn leave_unread(
     if build && !r.ordered {
         return 0
     }
+    let n_proofs = list.len(r.previous.proofs)
     if build {
-        map.reserve(mut c.unread.rows, list.len(r.previous.proofs))
-        list.reserve(mut c.unread.saved, UNREAD_CALLS * list.len(r.previous.proofs))
+        map.reserve(mut c.unread.rows, n_proofs)
+        list.reserve(mut c.unread.saved, UNREAD_CALLS * n_proofs)
     }
+    let nf = list.len(m.functions)
+    let n_unchanged = list.len(r.unchanged)
+    let n_rows = list.len(r.rows)
+    let n_verified = list.len(r.verified)
+    let n_bodies = list.len(r.next.bodies)
+    let has_changes = map.len(r.changes.by_name) > 0
+    let check_entries = build && !list.is_empty(r.next.entries) && list.contains(r.deferred, true)
     let mut locals = 0u64
     let mut left = 0u64
-    for slot in 0u64 .. list.len(r.previous.proofs) {
-        let row = view r.previous.proofs[slot]
-        // Generic requests may only be deferred after their complete ordered
-        // schedule matched. In that case number_unread_inputs replays the
-        // request prefix before any later body can use the copy.
-        if list.len(row.quiet) < UNREAD_CALLS {
-            continue
-        }
-        let mut moved: List[u32] = []
-        if !r.ordered {
-            let Some(take found) = quiet_now(r, row.quiet) else {
+    if r.ordered {
+        for slot in 0u64 .. n_proofs {
+            let row = view r.previous.proofs[slot]
+            // Generic requests may only be deferred after their complete ordered
+            // schedule matched. In that case number_unread_inputs replays the
+            // request prefix before any later body can use the copy.
+            let qlen = list.len(row.quiet)
+            if qlen < UNREAD_CALLS {
                 continue
             }
-            moved = take found
-        }
-        let quiet = if r.ordered {
-            view row.quiet
-        } else {
-            view moved
-        }
-        let Some(end) = quiet_calls_end(quiet) else {
-            continue
-        }
-        if int.widen::[u32, u64](quiet[0]) >= list.len(r.unchanged)
-            || int.widen::[u32, u64](quiet[4] >> HELPER_SHIFT) > end - UNREAD_CALLS {
-            continue
-        }
-        if r.ordered {
+            let q0 = row.quiet[0]
+            let i: u64 = int.widen(q0)
+            if i >= n_unchanged || !r.unchanged[i] {
+                continue
+            }
+            let raw_flags = row.quiet[4]
+            if !build && (row.asks || (raw_flags & ~INLINE_HINT) >> 3 != 0) {
+                continue
+            }
+            let needs_facts = raw_flags & NEEDS_FACTS != 0
+            if needs_facts && (!build || !can_judge || !certified(r, i)) {
+                continue
+            }
+            // Even a function with no native member (inlined or unreachable)
+            // has a checked row. The lowering walk requests it if it becomes live.
+            if build
+                && (raw_flags & LOCAL_COLUMNS == 0 || i >= n_rows || r.rows[i] != ir.narrow(slot)) {
+                continue
+            }
+            if was_revisited(work, i) || i < n_verified && r.verified[i] < 2 {
+                continue
+            }
+            let Some(end) = quiet_calls_end(row.quiet) else {
+                continue
+            }
+            if int.widen::[u32, u64](raw_flags >> HELPER_SHIFT) > end - UNREAD_CALLS {
+                continue
+            }
             let mut valid = true
             for j in UNREAD_CALLS .. end {
-                if int.widen::[u32, u64](quiet[j]) >= list.len(m.functions) {
+                if int.widen::[u32, u64](row.quiet[j]) >= nf {
                     valid = false
                     break
                 }
@@ -273,88 +342,153 @@ fn leave_unread(
             if !valid {
                 continue
             }
+            // The native entry may embed an edited callee even though its
+            // own checked proof still holds. Settle that root before handing
+            // off a resident checkpoint. Other readers are requested by plan.
+            if check_entries && row.start < PROOF_STRIDE && list.contains(r.next.entries, q0) {
+                let mut edited = false
+                for j in UNREAD_CALLS .. end {
+                    let target: u64 = int.widen(row.quiet[j])
+                    if target < n_bodies && r.next.bodies[target] != r.previous.bodies[target] {
+                        edited = true
+                        break
+                    }
+                }
+                if edited {
+                    continue
+                }
+            }
+            if has_changes && !durable(r, row, true, true) {
+                let mut pos = row.start
+                let mut ok = true
+                let front = unpack_front(r.previous.strings, r.previous.blob, mut pos, mut ok)
+                let mut asked = 0u64
+                if !ok || pos > row.start + row.len || !green_reads(r, front, mut asked) {
+                    continue
+                }
+            }
+            c.unread.needs_facts = c.unread.needs_facts || needs_facts
+            ir.map_insert(
+                mut c.unread.rows,
+                m.functions[i].body.index,
+                ir.narrow(list.len(c.unread.saved)),
+            )
+            ir.push(mut c.unread.saved, q0)
+            ir.push(mut c.unread.saved, ir.narrow(slot))
+            ir.push(mut c.unread.saved, row.quiet[1])
+            ir.push(mut c.unread.saved, ir.narrow(end - UNREAD_CALLS))
+            let flags = raw_flags & ~(LOCAL_COLUMNS | ORDERED_PREFIX)
+            ir.push(
+                mut c.unread.saved,
+                if qlen > UNREAD_CALLS
+                    && raw_flags & CALLABLE_SITES != 0
+                    && row.quiet[qlen - 1] % 4 == 2 {
+                    flags | LOCAL_COLUMNS
+                } else {
+                    flags
+                },
+            )
+            if end > UNREAD_CALLS {
+                ir.extend(mut c.unread.saved, ir.slice_list(row.quiet, UNREAD_CALLS, end))
+            }
+            c.unread.encoded += int.widen(row.quiet[2])
+            c.unread.count += int.widen(row.quiet[3])
+            locals += int.widen(row.quiet[1])
+            r.kept[i] = true
+            settled[i] = true
+            compile_stats.replayed(mut stats, i)
+            left += 1
         }
-        let i: u64 = int.widen(quiet[0])
-        // The native entry may embed an edited callee even though its
-        // own checked proof still holds. Settle that root before handing
-        // off a resident checkpoint. Other readers are requested by plan.
-        if build && row.start < PROOF_STRIDE && list.contains(r.next.entries, quiet[0]) {
-            let mut edited = false
+    } else {
+        let n_went = list.len(r.went)
+        for slot in 0u64 .. n_proofs {
+            let row = view r.previous.proofs[slot]
+            let qlen = list.len(row.quiet)
+            if qlen < UNREAD_CALLS {
+                continue
+            }
+            let raw_flags = row.quiet[4]
+            if row.asks || (raw_flags & ~INLINE_HINT) >> 3 != 0 {
+                continue
+            }
+            let old0: u64 = int.widen(row.quiet[0])
+            if old0 >= n_went {
+                continue
+            }
+            let mapped0 = r.went[old0]
+            if mapped0 == NONE {
+                continue
+            }
+            let i: u64 = int.widen(mapped0)
+            if i >= n_unchanged
+                || !r.unchanged[i]
+                || was_revisited(work, i)
+                || i < n_verified && r.verified[i] < 2 {
+                continue
+            }
+            let Some(end) = quiet_calls_end(row.quiet) else {
+                continue
+            }
+            if int.widen::[u32, u64](raw_flags >> HELPER_SHIFT) > end - UNREAD_CALLS {
+                continue
+            }
+            let mut mapped_ok = true
             for j in UNREAD_CALLS .. end {
-                let target: u64 = int.widen(quiet[j])
-                if target < list.len(r.next.bodies)
-                    && r.next.bodies[target] != r.previous.bodies[target] {
-                    edited = true
+                let old: u64 = int.widen(row.quiet[j])
+                if old >= n_went || r.went[old] == NONE {
+                    mapped_ok = false
                     break
                 }
             }
-            if edited && list.contains(r.deferred, true) {
+            if !mapped_ok {
                 continue
             }
-        }
-        if !build && (row.asks || (quiet[4] & ~INLINE_HINT) >> 3 != 0) {
-            continue
-        }
-        let needs_facts = quiet[4] & NEEDS_FACTS != 0
-        if needs_facts && (!build || !can_judge || !certified(r, i)) {
-            continue
-        }
-        // Even a function with no native member (inlined or unreachable)
-        // has a checked row. The lowering walk requests it if it becomes live.
-        if build
-            && (
-                i >= list.len(r.unchanged)
-                    || quiet[4] & LOCAL_COLUMNS == 0
-                    || i >= list.len(r.rows)
-                    || r.rows[i] != ir.narrow(slot)
-            ) {
-            continue
-        }
-        if !r.unchanged[i]
-            || was_revisited(work, i)
-            || i < list.len(r.verified) && r.verified[i] < 2 {
-            continue
-        }
-        if map.len(r.changes.by_name) > 0 && !durable(r, row, true, true) {
-            let mut pos = row.start
-            let mut ok = true
-            let front = unpack_front(r.previous.strings, r.previous.blob, mut pos, mut ok)
-            let mut asked = 0u64
-            if !ok || pos > row.start + row.len || !green_reads(r, front, mut asked) {
-                continue
+            if has_changes && !durable(r, row, true, true) {
+                let mut pos = row.start
+                let mut ok = true
+                let front = unpack_front(r.previous.strings, r.previous.blob, mut pos, mut ok)
+                let mut asked = 0u64
+                if !ok || pos > row.start + row.len || !green_reads(r, front, mut asked) {
+                    continue
+                }
             }
+            ir.map_insert(
+                mut c.unread.rows,
+                m.functions[i].body.index,
+                ir.narrow(list.len(c.unread.saved)),
+            )
+            ir.push(mut c.unread.saved, mapped0)
+            ir.push(mut c.unread.saved, ir.narrow(slot))
+            ir.push(mut c.unread.saved, row.quiet[1])
+            ir.push(mut c.unread.saved, ir.narrow(end - UNREAD_CALLS))
+            let flags = raw_flags & ~(LOCAL_COLUMNS | ORDERED_PREFIX)
+            ir.push(
+                mut c.unread.saved,
+                if qlen > UNREAD_CALLS
+                    && raw_flags & CALLABLE_SITES != 0
+                    && row.quiet[qlen - 1] % 4 == 2 {
+                    flags | LOCAL_COLUMNS
+                } else {
+                    flags
+                },
+            )
+            for j in UNREAD_CALLS .. end {
+                ir.push(mut c.unread.saved, r.went[int.widen(row.quiet[j])])
+            }
+            c.unread.encoded += int.widen(row.quiet[2])
+            c.unread.count += int.widen(row.quiet[3])
+            locals += int.widen(row.quiet[1])
+            r.kept[i] = true
+            settled[i] = true
+            compile_stats.replayed(mut stats, i)
+            left += 1
         }
-        c.unread.needs_facts = c.unread.needs_facts || needs_facts
-        ir.map_insert(
-            mut c.unread.rows,
-            m.functions[i].body.index,
-            ir.narrow(list.len(c.unread.saved)),
-        )
-        ir.push(mut c.unread.saved, quiet[0])
-        ir.push(mut c.unread.saved, ir.narrow(slot))
-        ir.push(mut c.unread.saved, quiet[1])
-        ir.push(mut c.unread.saved, ir.narrow(end - UNREAD_CALLS))
-        let flags = quiet[4] & ~(LOCAL_COLUMNS | ORDERED_PREFIX)
-        ir.push(
-            mut c.unread.saved,
-            if entry_sites(quiet) {
-                flags | LOCAL_COLUMNS
-            } else {
-                flags
-            },
-        )
-        ir.extend(mut c.unread.saved, ir.slice_list(quiet, UNREAD_CALLS, end))
-        c.unread.encoded += int.widen(row.quiet[2])
-        c.unread.count += int.widen(row.quiet[3])
-        locals += int.widen(quiet[1])
-        r.kept[i] = true
-        settled[i] = true
-        compile_stats.replayed(mut stats, i)
-        left += 1
     }
-    list.reserve(mut c.item.local_ty, locals)
-    list.reserve(mut c.item.local_binding, locals)
-    list.reserve(mut c.item.local_view, locals)
+    if locals > 0 {
+        list.reserve(mut c.item.local_ty, locals)
+        list.reserve(mut c.item.local_binding, locals)
+        list.reserve(mut c.item.local_view, locals)
+    }
     left
 }
 
@@ -366,12 +500,62 @@ fn number_unread(m: source.syntax.Module, mut c: Ctx, r: Recording, i: u64) -> b
     let Some(at) = ir.map_get(c.unread.rows, m.functions[i].body.index) else {
         return false
     }
-    for _ in 0u32 .. c.unread.saved[int.widen(at) + 2] {
-        ir.push(mut c.item.local_ty, types.NO_TYPE)
-        ir.push(mut c.item.local_binding, Immutable)
-        ir.push(mut c.item.local_view, false)
+    let count: u64 = int.widen(c.unread.saved[int.widen(at) + 2])
+    if count > 0 {
+        ir.fill(mut c.item.local_ty, count, types.NO_TYPE)
+        ir.fill(mut c.item.local_binding, count, Immutable)
+        ir.fill(mut c.item.local_view, count, false)
     }
     true
+}
+
+fn push_format_helpers(plan: FormatPlan, mut out: List[u32]) {
+    ir.push(mut out, plan.init)
+    for part in plan.pieces {
+        if let FormatField(render: render, ..) = view part {
+            match view render {
+                FormatInteger(field: f, size: s, byte: b, ..)
+                    | FormatFloat(field: f, size: s, byte: b, ..) => {
+                    ir.push(mut out, f)
+                    ir.push(mut out, s)
+                    ir.push(mut out, b)
+                }
+                FormatChar(size: s, byte: b) | FormatAligned(padding: s, byte: b, ..) => {
+                    ir.push(mut out, s)
+                    ir.push(mut out, b)
+                }
+                FormatBool(f) | FormatHex(f) => ir.push(mut out, f),
+                FormatText => {},
+            }
+        }
+    }
+}
+
+fn reach_format_helpers(
+    m: source.syntax.Module,
+    plan: FormatPlan,
+    mut seen: List[bool],
+    mut work: List[source.syntax.ExprId],
+) {
+    reach_body(m, mut seen, mut work, int.widen(plan.init))
+    for part in plan.pieces {
+        if let FormatField(render: render, ..) = view part {
+            match view render {
+                FormatInteger(field: f, size: s, byte: b, ..)
+                    | FormatFloat(field: f, size: s, byte: b, ..) => {
+                    reach_body(m, mut seen, mut work, int.widen(f))
+                    reach_body(m, mut seen, mut work, int.widen(s))
+                    reach_body(m, mut seen, mut work, int.widen(b))
+                }
+                FormatChar(size: s, byte: b) | FormatAligned(padding: s, byte: b, ..) => {
+                    reach_body(m, mut seen, mut work, int.widen(s))
+                    reach_body(m, mut seen, mut work, int.widen(b))
+                }
+                FormatBool(f) | FormatHex(f) => reach_body(m, mut seen, mut work, int.widen(f)),
+                FormatText => {},
+            }
+        }
+    }
 }
 
 fn external_proofs(rows: List[ProofRow]) -> bool {
@@ -397,7 +581,8 @@ fn inline_inputs(
     if !r.ordered || !list.contains(r.deferred, true) || !external_proofs(r.previous.proofs) {
         return Ok(true)
     }
-    let mut work: List[u32] = []
+    let has_formats = map.len(c.item.formats) > 0
+    let mut work: List[u32] = ir.empty_list()
     for i in 0u64 .. list.len(r.next.bodies) {
         if r.next.bodies[i] == r.previous.bodies[i] || !has_body(m.functions[i]) {
             continue
@@ -407,27 +592,36 @@ fn inline_inputs(
             if c.item.kind[at] == FUNCTION {
                 ir.push(mut work, c.item.target[at])
             }
-            if let Some(plan) = map.get(c.item.formats, id) {
-                ir.extend(mut work, format_helpers(plan))
+            if has_formats {
+                if let Some(plan) = map.get(c.item.formats, id) {
+                    push_format_helpers(plan, mut work)
+                }
             }
         }
     }
+    let nf = list.len(m.functions)
     while let Some(id) = list.pop(mut work) {
         let i: u64 = int.widen(id)
-        if i >= list.len(m.functions) {
+        if i >= nf {
             continue
         }
         let body = m.functions[i].body
-        if unread_flags(c.unread, body) & INLINE_HINT == 0 {
+        let Some(row) = ir.map_get(c.unread.rows, body.index) else {
             continue
         }
-        let Some(calls) = unread_calls(c.unread, body) else {
+        let at: u64 = int.widen(row)
+        let flags = c.unread.saved[at + 4]
+        if flags & INLINE_HINT == 0 || c.unread.selecting && flags & LOCAL_COLUMNS != 0 {
             continue
         }
         if r.previous.proofs[int.widen(r.rows[i])].start >= PROOF_STRIDE {
             continue
         }
-        ir.extend(mut work, calls)
+        let first = at + UNREAD_CALLS
+        let count: u64 = int.widen(c.unread.saved[at + 3])
+        if count > 0 {
+            ir.extend(mut work, ir.slice_list(c.unread.saved, first, first + count))
+        }
         if !read_body(m, mut c, mut idx, r, local_base, body, mut stats)? {
             return Ok(false)
         }
@@ -456,7 +650,6 @@ fn read_reached(
         return Ok(false)
     }
     let mut seen: List[bool] = ir.empty_list()
-    ir.fill(mut seen, list.len(m.functions), false)
     let mut work: List[source.syntax.ExprId] = ir.empty_list()
     for def in m.constants {
         if !replay_constants
@@ -466,12 +659,18 @@ fn read_reached(
         }
     }
     if kernel_roots_known && list.is_empty(r.deferred) {
-        for i in kernel_roots {
-            reach_body(m, mut seen, mut work, i)
+        if !list.is_empty(kernel_roots) {
+            ir.fill(mut seen, list.len(m.functions), false)
+            for i in kernel_roots {
+                reach_body(m, mut seen, mut work, i)
+            }
         }
     } else {
         for i in 0u64 .. list.len(m.functions) {
             if m.functions[i].private_kernel {
+                if list.is_empty(seen) {
+                    ir.fill(mut seen, list.len(m.functions), false)
+                }
                 reach_body(m, mut seen, mut work, i)
             }
         }
@@ -481,25 +680,32 @@ fn read_reached(
             continue
         }
         if let Some(hook) = function_in(m, rec.unit, rec.validate) {
+            if list.is_empty(seen) {
+                ir.fill(mut seen, list.len(m.functions), false)
+            }
             reach_body(m, mut seen, mut work, int.widen(hook))
         }
+    }
+    if !list.is_empty(work) && list.is_empty(seen) {
+        ir.fill(mut seen, list.len(m.functions), false)
     }
     while let Some(body) = ir.pop(mut work) {
         if !read_body(m, mut c, mut idx, r, local_base, body, mut stats)? {
             return Ok(false)
         }
+        let has_formats = map.len(c.item.formats) > 0
         for e in written_nodes(m, body).exprs {
             let at: u64 = int.widen(e)
-            if c.item.kind[at] == FUNCTION || c.item.kind[at] == FUNCTION_VALUE {
+            let k = c.item.kind[at]
+            if k == FUNCTION || k == FUNCTION_VALUE {
                 reach_body(m, mut seen, mut work, int.widen(c.item.target[at]))
-            } else if c.item.kind[at] == RECORD
-                && m.records[int.widen(c.item.target[at])].finalizer != None {
+            } else if k == RECORD && m.records[int.widen(c.item.target[at])].finalizer != None {
                 // The finalizer is not checked yet, so what it calls is unknown.
                 return Ok(false)
             }
-            if let Some(plan) = map.get(c.item.formats, e) {
-                for helper in format_helpers(plan) {
-                    reach_body(m, mut seen, mut work, int.widen(helper))
+            if has_formats {
+                if let Some(plan) = map.get(c.item.formats, e) {
+                    reach_format_helpers(m, plan, mut seen, mut work)
                 }
             }
         }
@@ -508,7 +714,7 @@ fn read_reached(
 }
 
 type Harmless {
-    kinds: List[bool],
+    kinds: List[u8],
     held: List[bool],
     calls: List[u8],
     // The types a revision can hold, marked as by `holds_unlinkable`.
@@ -519,17 +725,59 @@ fn empty_harmless() -> Harmless {
     Harmless(kinds: [], held: [], calls: [], linked: [])
 }
 
+fn kind_flags(k: u8) -> u8 {
+    let mut flags = 0u8
+    if only_computes(k) {
+        flags |= KIND_COMPUTES
+    } else if k == HOST_CALL
+        || k == CLOSURE
+        || k == FUNCTION_VALUE
+        || k == HANDLE_CALL
+        || k == HANDLE_TAKE
+        || k == LIBRARY_CALL
+        || k == WRITE_BYTES
+        || k == STDIN_TRY_READ
+        || k == ARGS_LEN
+        || k == ARGS_GET
+        || k == ENV_CALL {
+        flags |= KIND_NEEDS_FACTS
+    } else if k == STDIN_READ {
+        flags |= KIND_STDIN_READ
+    }
+    if k == HOST_CALL
+        || k == VARIANT
+        || k == ISOLATE
+        || k == RESERVE_NEW
+        || k == RESERVE_REFILL
+        || k == UNIQUE_NEW
+        || k == TERMINAL_QUERY
+        || k == STDIN_SECRET
+        || k == TELEMETRY
+        || k == LIST_NEW
+        || k == HANDLE_CALL
+        || k == HANDLE_TAKE
+        || k == STDIN_READ
+        || k == LIBRARY_CALL {
+        flags |= KIND_SELECTS
+    }
+    flags
+}
+
 fn harmless(m: source.syntax.Module, c: Ctx) -> Harmless {
-    let mut h = empty_harmless()
+    let mut kinds: List[u8] = list.with_capacity(256)
     for k in 0u32 .. 256 {
-        ir.push(mut h.kinds, only_computes(int.narrow(k)))
+        ir.push(mut kinds, kind_flags(int.narrow(k)))
     }
-    for t in 0u64 .. list.len(c.tys) {
-        ir.push(mut h.held, holds_authority(c, ir.narrow(t)))
+    let n_tys = list.len(c.tys)
+    let mut held: List[bool] = list.with_capacity(n_tys)
+    for t in 0u64 .. n_tys {
+        ir.push(mut held, holds_authority(c, ir.narrow(t)))
     }
-    ir.fill(mut h.calls, list.len(m.functions), 0)
-    ir.fill(mut h.linked, list.len(c.tys), 0)
-    take h
+    let mut calls: List[u8] = ir.empty_list()
+    ir.fill(mut calls, list.len(m.functions), 0)
+    let mut linked: List[u8] = ir.empty_list()
+    ir.fill(mut linked, n_tys, 0)
+    Harmless(kinds: take kinds, held: take held, calls: take calls, linked: take linked)
 }
 
 fn harmful_type(c: Ctx, h: Harmless, t: u32) -> bool {
@@ -661,9 +909,7 @@ fn only_calls(
         if c.item.types[int.widen(id)] != types.STRING {
             return false
         }
-        for helper in format_helpers(plan) {
-            ir.push(mut calls, helper)
-        }
+        push_format_helpers(plan, mut calls)
     }
     let limit: u64 = int.widen::[u32, u64](0xFFFFFFFFu32 >> HELPER_SHIFT)
     if list.len(calls) - from > limit {
@@ -671,11 +917,19 @@ fn only_calls(
         // require the sealed facts for the original sequence of edges.
         let mut next = from
         for j in from .. list.len(calls) {
-            if !list.contains(ir.slice_list(calls, from, next), calls[j]) {
+            let helper = calls[j]
+            let mut seen = false
+            for k in from .. next {
+                if calls[k] == helper {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
                 if next - from == limit {
                     return false
                 }
-                calls[next] = calls[j]
+                calls[next] = helper
                 next += 1
             }
         }
@@ -684,72 +938,84 @@ fn only_calls(
     }
     let direct = list.len(calls)
     calls[UNREAD_CALLS - 1] |= ir.narrow::[u64, u32](direct - from) << HELPER_SHIFT
+    let reject_store = !selection
+        && m.packages[int.widen(m.units[int.widen(f.unit)].package)].id == "store@1"
+    let n_held = list.len(h.held)
+    let n_calls = list.len(h.calls)
+    let mut ok = true
     for e in nodes.exprs {
         let at: u64 = int.widen(e)
         let k = c.item.kind[at]
-        if !h.kinds[int.widen(k)] {
-            if k != HOST_CALL
-                && k != CLOSURE
-                && k != FUNCTION_VALUE
-                && k != HANDLE_CALL
-                && k != HANDLE_TAKE
-                && k != LIBRARY_CALL
-                && k != WRITE_BYTES
-                && !(selection && k == STDIN_READ)
-                && k != STDIN_TRY_READ
-                && k != ARGS_LEN
-                && k != ARGS_GET
-                && k != ENV_CALL {
-                return false
+        let kf = h.kinds[int.widen(k)]
+        if kf & KIND_COMPUTES == 0 {
+            if kf & KIND_NEEDS_FACTS == 0 && !(selection && kf & KIND_STDIN_READ != 0) {
+                ok = false
+                break
             }
             calls[UNREAD_CALLS - 1] |= NEEDS_FACTS
         }
-        if harmful_type(c, h, c.item.types[at]) && !note_grant(c.item.types[at], mut calls) {
-            return false
+        let ty = c.item.types[at]
+        let tyi: u64 = int.widen(ty)
+        let harmful = if tyi < n_held {
+            h.held[tyi]
+        } else {
+            holds_authority(c, ty)
         }
-        if !selection
-            && store_operand(c, at)
-            && m.packages[int.widen(m.units[int.widen(f.unit)].package)].id == "store@1" {
-            return false
+        if harmful && !note_grant(ty, mut calls) {
+            ok = false
+            break
+        }
+        if reject_store && (k == HOST_CALL || ty == types.DIR || ty == types.HOST_FILE) {
+            ok = false
+            break
         }
         if k == FUNCTION || k == FUNCTION_VALUE {
             let t = c.item.target[at]
-            if int.widen(t) >= list.len(h.calls) {
-                return false
+            let ti: u64 = int.widen(t)
+            if ti >= n_calls {
+                ok = false
+                break
             }
-            if h.calls[int.widen(t)] == 0 {
+            let mut state = h.calls[ti]
+            if state == 0 {
                 let asks = needs_call_selection(m, c, at) || runner_item(m, t, "launch_factory")
-                h.calls[int.widen(t)] = if asks {
+                state = if asks {
                     2
                 } else {
                     1
                 }
+                h.calls[ti] = state
             }
-            if h.calls[int.widen(t)] == 2 {
-                return false
+            if state == 2 {
+                ok = false
+                break
             }
-            let mut known = false
-            for j in direct .. list.len(calls) {
-                known = known || calls[j] == t
-            }
-            if !known {
+            if state == 1 {
+                h.calls[ti] = 5
                 ir.push(mut calls, t)
             }
             continue
         }
-        if selects_service(m, c, e) && (!selection || k == HANDLE_TAKE && seals_secret(m, e)) {
-            return false
+        if kf & KIND_SELECTS != 0
+            && selects_service(m, c, e)
+            && (!selection || k == HANDLE_TAKE && seals_secret(m, e)) {
+            ok = false
+            break
         }
         if k == RECORD {
             let made = view m.records[int.widen(c.item.target[at])]
             if made.finalizer != None
                 || made.grant_bytes != source.syntax.NO_TOKEN
                 || spelled(m, made.name, "Db") {
-                return false
+                ok = false
+                break
             }
         }
     }
-    true
+    for j in direct .. list.len(calls) {
+        h.calls[int.widen(calls[j])] = 1
+    }
+    ok
 }
 
 fn holds_authority(c: Ctx, t: u32) -> bool {
