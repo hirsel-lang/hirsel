@@ -473,7 +473,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
 
   | operation | units | quantum | weight |
   |---|---|---|---|
-  | runtime array repeat `[value; count]`; `list.append`, `copy_from_slice`, `copy_within`, `fill`, `fill_within`, `fill_slice`, `compare_bytes`; `inline.copy_from_slice`, `copy_within`; `string.push`; the text an interpolation makes and text copied into a document; `==` and ordering on `List[u8]`, `String` and `Bytes` | bytes moved, filled, made or compared (both operands for a comparison) | 4096 | 0 |
+  | runtime array repeat `[value; count]`; `list.append`, `append_within`, `copy_from_slice`, `copy_within`, `fill`, `fill_within`, `fill_slice`, `compare_bytes`; `inline.copy_from_slice`, `copy_within`; `string.push`; the text an interpolation makes and text copied into a document; `==` and ordering on `List[u8]`, `String` and `Bytes` | bytes moved, filled, made or compared (both operands for a comparison) | 4096 | 0 |
   | a clone, at the call | the value's own bytes | 4096 | 0 |
   | a clone, for each sequence, `Bytes` or column set it copies | its element (row) bytes | 4096 | 0 |
   | a clone, for each such sequence whose elements own storage | its length | 4 | 0 |

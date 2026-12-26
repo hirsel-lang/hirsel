@@ -591,8 +591,8 @@ fn list_extra_call(
     if kind == check.FILL_SLICE {
         return list_fill_slice_call(m, c, ids, mut w, args)
     }
-    if kind == check.FILL_WITHIN {
-        return list_fill_within_call(m, c, ids, mut w, x, args)
+    if kind == check.FILL_WITHIN || kind == check.APPEND_WITHIN || kind == check.PUT_WORD_WITHIN {
+        return bounded_append_call(m, c, ids, mut w, x, args)
     }
     Error(Expression(x.index))
 }
@@ -1260,7 +1260,7 @@ fn list_fill_slice_call(
     Ok(check.NONE)
 }
 
-fn list_fill_within_call(
+fn bounded_append_call(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -1268,8 +1268,12 @@ fn list_fill_within_call(
     x: source.syntax.ExprId,
     args: source.syntax.Range,
 ) -> Result[u32, Issue] {
-    let fill = c.target[int.widen(x.index)] == 1
+    let i: u64 = int.widen(x.index)
+    let word = c.kind[i] == check.PUT_WORD_WITHIN
+    let append = c.kind[i] == check.APPEND_WITHIN
+    let fill = c.kind[i] == check.FILL_WITHIN && c.target[i] == 1
     let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
     let t = edited_type(c, first)
     let Some(layout) = declared(c, ids, t) else {
         return Error(Layout(t))
@@ -1277,92 +1281,88 @@ fn list_fill_within_call(
     let types.ListOf(item) = c.tys[int.widen(t)] else {
         return Error(Layout(t))
     }
+    let mark = list.len(w.owned_text)
     let ptr = edited(m, c, ids, mut w, first)?
-    let count = if fill {
-        expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    let v = if append {
+        operand(m, c, ids, mut w, second)?
+    } else {
+        expression(m, c, ids, mut w, second)?
+    }
+    let count = if append {
+        header_word(mut w, v, 1)?
+    } else if word {
+        literal(mut w, types.U64, types.width(operand_type(c, ids, second)) / 8)?
+    } else if fill {
+        v
     } else {
         literal(mut w, types.U64, 1)?
     }
-    let val = expression(
-        m,
-        c,
-        ids,
-        mut w,
-        check.arg(
-            m,
-            args,
-            if fill {
-                2
-            } else {
-                1
-            },
-        )
-            .value,
-    )?
+    let val = if fill {
+        expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    } else {
+        v
+    }
     let base = declared_place(mut w, 1, ptr, layout.row)
     let n = header_word(mut w, base, 1)?
-    let (end_n, over) = arithmetic(mut w, 0, n, count, true)?
-    let fits_b = block(mut w)
-    let no_room = block(mut w)
-    let done = block(mut w)
-    let res = slot(mut w, types.BOOL)?
-    if zero_sized(c, ids, item) {
-        split(mut w, over, no_room, fits_b)
+    let empty = zero_sized(c, ids, item)
+    let cap = if empty {
+        literal(mut w, types.U64, int.U64_MAX)?
+    } else if octets(c, t) {
+        byte_capacity(mut w, ids, ptr)?
     } else {
-        let cap = if octets(c, t) {
-            byte_capacity(mut w, ids, ptr)?
-        } else {
-            header_word(mut w, base, 2)?
-        }
-        let check_cap = block(mut w)
-        split(mut w, over, no_room, check_cap)
-        start(mut w, check_cap, 0)
-        let ok = binary(mut w, source.syntax.LE, types.U64, end_n, cap)?
-        split(mut w, ok, fits_b, no_room)
+        header_word(mut w, base, 2)?
     }
-    start(mut w, no_room, 0)
-    let f = literal(mut w, types.BOOL, 0)?
-    write(mut w, res, f)
-    jump(mut w, done)
-    start(mut w, fits_b, 0)
-    if fill {
+    let (room, _) = arithmetic(mut w, 1, cap, n, false)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, count, room)?
+    let write_tail = block(mut w)
+    let done = block(mut w)
+    split(mut w, fits, write_tail, done)
+    start(mut w, write_tail, 0)
+    let (next, _) = arithmetic(mut w, 0, n, count, false)?
+    if fill || append {
         element_row(m, c, ids, mut w, item, count)?
     }
-    if !zero_sized(c, ids, item) {
-        let zero = literal(mut w, types.U64, 0)?
-        let one = literal(mut w, types.U64, 1)?
-        let cursor = slot(mut w, types.U64)?
-        write(mut w, cursor, zero)
-        let head = block(mut w)
-        let body = block(mut w)
-        let after = block(mut w)
-        jump_to(mut w, head)
-        let k = read(mut w, cursor, types.U64)?
-        let more = binary(mut w, source.syntax.LT, types.U64, k, count)?
-        split(mut w, more, body, after)
-        start(mut w, body, 0)
-        let (dk, _) = arithmetic(mut w, 0, n, k, false)?
-        let root = declared_place(mut w, 1, ptr, layout.row)
-        let dp = list_elem_place(c, ids, mut w, t, item, root, dk)?
-        if let Some(il) = declared(c, ids, item) {
-            let sp = declared_place(mut w, 1, val, il.row)
-            transfer(mut w, dp, sp)
+    if word {
+        let ty = operand_type(c, ids, second)
+        let stored = if c.target[i] == 1 {
+            swap_word(mut w, ty, val)?
         } else {
-            write(mut w, dp, val)
+            val
         }
-        let (nk, _) = arithmetic(mut w, 0, k, one, false)?
-        write(mut w, cursor, nk)
-        jump(mut w, head)
-        start(mut w, after, 0)
+        let dst = word_at(mut w, base, n, ty)?
+        write(mut w, dst, stored)
+    } else if append && !empty {
+        let zero = literal(mut w, types.U64, 0)?
+        let nonempty = binary(mut w, source.syntax.NE, types.U64, count, zero)?
+        let payload = block(mut w)
+        split(mut w, nonempty, payload, done)
+        start(mut w, payload, 0)
+        let src = list_elem_place(c, ids, mut w, t, item, v, zero)?
+        let dst = list_elem_place(c, ids, mut w, t, item, base, n)?
+        copy_sequence(mut w, dst, src, count, octets(c, t))
+    } else if !empty {
+        let src = if let Some(il) = declared(c, ids, item) {
+            declared_place(mut w, 1, val, il.row)
+        } else {
+            val
+        }
+        if fill {
+            let one = literal(mut w, types.U64, 1)?
+            let commit = block(mut w)
+            let mut j = range_head(mut w, n, next, commit)?
+            let dst = list_elem_place(c, ids, mut w, t, item, base, j.index)?
+            settle(c, ids, mut w, item, dst, src)
+            advance(mut w, mut j, one)?
+            start(mut w, commit, 0)
+        } else {
+            let dst = list_elem_place(c, ids, mut w, t, item, base, n)?
+            settle(c, ids, mut w, item, dst, src)
+        }
     }
-    let wroot = declared_place(mut w, 1, ptr, layout.row)
-    let length = place(mut w, 2, wroot, Some(1), types.U64)?
-    write(mut w, length, end_n)
-    let tr = literal(mut w, types.BOOL, 1)?
-    write(mut w, res, tr)
-    jump(mut w, done)
-    start(mut w, done, 0)
-    read(mut w, res, types.BOOL)
+    set_length(mut w, ptr, layout.row, next)?
+    jump_to(mut w, done)
+    release_text(mut w, mark)
+    Ok(fits)
 }
 
 fn inline_from_bytes_call(

@@ -49,6 +49,149 @@ fn fill_within_freezes_the_list_across_count_and_element() -> Result[(), ()] {
     Ok(())
 }
 
+@test
+fn bounded_word_and_slice_arguments_keep_their_bounds() {
+    let append =
+        "fn add(mut xs: List[u32], ys: List[u32]) -> bool noalloc { list.append_within(mut xs, ys) }\n"
+    assert(twins(swap(append, "mut xs,", "xs,"), append, "expected a `mut` argument"))
+    assert(twins(
+        swap(swap(append, "u32", "String"), "u32", "String"),
+        append,
+        "`list.append_within` requires a plain type, and `core@1/core/String` is not plain; push a clone of each element in a loop",
+    ))
+    let word =
+        "fn put(mut b: Bytes, x: i32) -> bool noalloc { list.put_word_le_within(mut b, x) }\n"
+    assert(twins(swap(word, "i32", "f32"), word, "`list.put_word_le_within` needs an integer"))
+    assert(twins(
+        swap(word, "Bytes", "List[u16]"),
+        word,
+        "`list.put_word_le_within` needs a byte list",
+    ))
+    let nested =
+        #|fn next(mut a: Bytes) -> u32 { list.clear(mut a)
+        #|    2 }
+        #|fn add(mut a: Bytes, mut b: Bytes) -> bool {
+        #|    list.put_word_be_within(mut a, next(mut b))
+        #|}
+    assert(twins(swap(nested, "next(mut b)", "next(mut a)"), nested, "`a` is viewed"))
+}
+
+@test
+fn bounded_word_stores_have_one_check_and_never_reserve() {
+    for w in [1u8, 2u8, 4u8, 8u8] {
+        for prefix in ["u", "i"] {
+            for order in ["le", "be"] {
+                let t = "\(prefix)\(w * 8)"
+                let source = "fn put(mut b: Bytes, x: \(t)) -> bool noalloc { list.put_word_\(order)_within::[\(t)](mut b, x) }\n"
+                let bodies = cost_bodies(source)
+                let b = view bodies[0]
+                assert(!calls_runtime(b, "list_reserve") && !calls_runtime(b, "list_at"))
+                assert(count_ir_branches(b) == 1 && has_wrapping_sub_and_ule(b))
+                assert(read_and_compare_counts(b).1 == 1)
+                assert(data_stores(b) == 2)
+                let mut lanes = 0u64
+                for inst in b.insts {
+                    if let ir.Store(address: a, ..) = inst && rn_lane(b, a) {
+                        assert(direct.access(b, a) == (w, false))
+                        lanes += 1
+                    }
+                }
+                assert(lanes == 1)
+                let plan = plan_of(b)
+                assert(direct_check.plan(b, plan) == Ok(()))
+                assert(x86_cmp_and_branch_counts(plan).1 == 1)
+                let _ = encoded(plan, 0, 0)
+                let mut vm = rn_vm()
+                let data = rn_alloc(mut vm, 16)
+                rn_store(mut vm, data, 0xfeedfacecafebeef)
+                rn_store(mut vm, data + 8, 0x1122334455667788)
+                let ptr = loop_list(mut vm, data, 3)
+                let handle = rn_alloc(mut vm, 8)
+                rn_store(mut vm, handle, ptr)
+                for spare in 0u64 .. int.widen::[u8, u64](w) {
+                    rn_store(mut vm, ptr + 16, 3 + spare)
+                    assert(rn_body(mut vm, bodies, 0, [handle, 0]) == Some([0]))
+                    assert(rn_load(vm, ptr) == data && rn_load(vm, ptr + 8) == 3)
+                    assert(rn_load(vm, ptr + 16) == 3 + spare)
+                    assert(rn_load(vm, data) == 0xfeedfacecafebeef)
+                    assert(rn_load(vm, data + 8) == 0x1122334455667788)
+                }
+                assert(rn_load(vm, handle) == ptr)
+                rn_free(mut vm, handle)
+                rn_free(mut vm, ptr)
+                rn_free(mut vm, data)
+            }
+        }
+    }
+}
+
+@test
+fn bounded_list_writes_skip_growth_and_copy_in_bulk() {
+    let source =
+        #|fn push(mut xs: Bytes, x: u8) -> bool noalloc { list.push_within(mut xs, x) }
+        #|fn append(mut xs: Bytes, ys: Bytes) -> bool noalloc { list.append_within(mut xs, ys) }
+        #|fn fill(mut xs: Bytes, n: u64, x: u8) -> bool noalloc { list.fill_within(mut xs, n, x) }
+        #|fn marker(mut xs: Bytes) -> bool noalloc { list.append_within(mut xs, b"abcd") }
+        #|
+    let bodies = cost_bodies(source)
+    for i in 0u64 .. 4 {
+        let b = view bodies[i]
+        assert(!calls_runtime(b, "list_reserve") && !calls_runtime(b, "list_new"))
+        assert(has_wrapping_sub_and_ule(b))
+        if i != 2 {
+            assert(count_ir_branches(b) == 1)
+        }
+    }
+    assert(data_stores(bodies[0]) == 2)
+    assert(calls_runtime(bodies[1], "move_bytes"))
+    let mut vm = rn_vm()
+    let data = rn_alloc(mut vm, 8)
+    rn_store(mut vm, data, 0xaabbccddeeff1234)
+    let ptr = loop_list(mut vm, data, 3)
+    let handle = rn_alloc(mut vm, 8)
+    rn_store(mut vm, handle, ptr)
+    rn_store(mut vm, ptr + 16, 6)
+    let src = rn_alloc(mut vm, 8)
+    let ys = loop_list(mut vm, src, 4)
+    assert(rn_body(mut vm, bodies, 1, [handle, ys]) == Some([0]))
+    assert(rn_load(vm, ptr + 8) == 3 && rn_load(vm, data) == 0xaabbccddeeff1234)
+    rn_free(mut vm, ys)
+    rn_free(mut vm, src)
+    assert(rn_load(vm, handle) == ptr)
+    rn_free(mut vm, handle)
+    rn_free(mut vm, ptr)
+    rn_free(mut vm, data)
+}
+
+@test
+fn closed_bounded_writes_commit_only_complete_suffixes() {
+    let source =
+        #|pub fn run(input: Bytes) -> Bytes {
+        #|    let mut out: Bytes = list.with_capacity(10)
+        #|    let _ = list.push_within(mut out, 33)
+        #|    let _ = list.put_word_le_within(mut out, 0x1234u16)
+        #|    let _ = list.put_word_be_within(mut out, -2i32)
+        #|    let _ = list.put_word_le_within(mut out, 0x01020304u32)
+        #|    let _ = list.append_within(mut out, input)
+        #|    take out
+        #|}
+        #|
+    let Ok(take ops) = compiled_guest(source) else {
+        fail("lower bounded writes")
+    }
+    let Ok(take g) = evaluator.hook_ops.guest(take ops) else {
+        fail("open bounded writes")
+    }
+    assert(
+        evaluator.hook_ops.evaluate(g, b"abc", 100000, 1048576).outcome
+            == Ok(b"!\x34\x12\xff\xff\xff\xfeabc"),
+    )
+    assert(
+        evaluator.hook_ops.evaluate(g, b"abcd", 100000, 1048576).outcome
+            == Ok(b"!\x34\x12\xff\xff\xff\xfe"),
+    )
+}
+
 // The specification's example for appending within capacity, run natively: a list made
 // with capacity 4 holds exactly 4, and neither call grows it.
 @test

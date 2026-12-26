@@ -270,7 +270,7 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   only read uses read-only static backing instead: an argument to an unmarked
   parameter whose result does not borrow from it, an operand of a comparison, the
   base of an index expression, the source of a `for` without `take`, a map lookup
-  key, and the bytes that `list.append`, `list.copy_from_slice`, `list.len`,
+  key, and the bytes that `list.append`, `list.append_within`, `list.copy_from_slice`, `list.len`,
   `list.is_empty`, `list.get`, `list.find_byte` and `list.starts_with_at` read.
   Parentheses and a `Bytes` ascription preserve this use. The borrowed list has
   length and capacity equal to the literal's byte count. Static backing charges
@@ -376,8 +376,14 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   word from `b` at a byte offset. The expected `u16`, `u32` or `u64` type fixes the width.
   Without an expected type the result is `u64`. An invalid range, including an overflowing
   end, fails with `Bounds`. `list.put_word_le(mut b, x)` and `list.put_word_be(mut b, x)`
-  append the two, four or eight bytes of `x` in the specified order. Growth follows
+  append the one, two, four or eight bytes of the integer `x` in the specified order.
+  Signed integers use two's complement. Growth follows
   [MEM-24](budgets.md#mem-24-logical-charges). A refused growth leaves the list unchanged.
+  `list.put_word_le_within(mut b, x)` and `list.put_word_be_within(mut b, x)` are
+  `noalloc`. They check spare capacity once, store the whole word at the current end
+  (at any alignment) and return `true`. If it does not fit they return `false` before
+  writing any byte. Neither grows the buffer. For the bit pattern of a float, pass
+  `float.to_bits32(x)` or `float.to_bits64(x)` as the word.
   `list.set_word_le(mut b, at, x)` and `list.set_word_be(mut b, at, x)` overwrite the two,
   four or eight bytes of `b` from the byte offset `at` with `x` in that order, at any
   alignment; the type of `x`, which must be `u16`, `u32` or `u64`, fixes the width. Unless `at` plus the width is at most `len`,
@@ -466,11 +472,13 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   such as `rows[i][j] = x` and `list.push(mut rows[i], x)`; `list.get` gives a view.
   Maps have no index place; use `map.update(mut m, k, f)` to mutate a value in place.
   `list.fill(mut xs, n, x)` appends `n`
-  copies of the plain `x`, growing once to at least `len + n`. The non-growing sinks
-  `list.fill_within(mut xs, n, x)` and `list.push_within(mut xs, x)` (`n = 1`) append only
-  when the spare capacity already holds all `n` elements, `capacity(xs) - len(xs) >= n`, and
-  return `true`; otherwise they return `false` with `xs` unchanged. They never grow, admit
-  nothing and are `noalloc` ([LANG-8](language.md#lang-8-signatures)). `string.push_within(mut s, t)`
+  copies of the plain `x`, growing once to at least `len + n`.
+  `list.fill_within(mut xs, n, x)` appends `n` copies, `list.push_within(mut xs, x)`
+  appends one, and `list.append_within(mut xs, ys)` copies all `len(ys)` plain elements
+  of a list or slice. Each checks spare capacity once. If all the elements fit, the
+  call appends them and returns `true`. An empty append always succeeds. Otherwise the
+  call returns `false` with `xs` unchanged. These operations never grow, admit nothing
+  and are `noalloc` ([LANG-8](language.md#lang-8-signatures)). `string.push_within(mut s, t)`
   and `string.fill_within(mut s, c, count)` are the same for `string.push` of `t` and for
   `count` copies of `c` (`char.utf8_len(c) × count` bytes, which does not fit when the
   product passes `u64`); a static `String` has capacity 0 and takes only an empty write. A
