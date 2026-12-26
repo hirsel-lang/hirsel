@@ -1,7 +1,4 @@
 // Native `hirsel eval` command (module `eval_cli`).
-// Serves pure expressions, FILE.hirsel, stdin (`-`), and `--in-package DIR` directly
-// in-process via `driver_call.eval_pure`, and forwards `--dev` / `--store dev[:DIR]`
-// through the confined `libexec/hirsel/dev-control` helper (0 new grants on `hirsel`).
 
 fn json_opt_str(v: Option[String]) -> String {
     match v {
@@ -69,6 +66,14 @@ fn render_diagnostics_json(diags: List[driver_call.EvalDiagnostic]) -> String {
     take out
 }
 
+type DeskReads {
+    rows: u64,
+    stored: u64,
+    exchanges: u64,
+}
+
+const NO_READS: DeskReads = DeskReads(rows: 0, stored: 0, exchanges: 0)
+
 fn render_receipt_json(
     status: String,
     cap: Option[String],
@@ -76,13 +81,14 @@ fn render_receipt_json(
     peak_bytes: u64,
     check_ns: u64,
     eval_ns: u64,
+    reads: DeskReads,
 ) -> String {
     let mut out = "{\"status\":\(std.json.quote(status))"
     if let Some(c) = cap {
         string.push(mut out, ",\"cap\":\(std.json.quote(c))")
     }
     string.push(
-        mut out, ",\"steps\":\(steps),\"peak_bytes\":\(peak_bytes),\"rows_read\":0,\"bytes_read\":0,\"exchanges\":0,\"check_ms\":\(format_ms(check_ns)),\"eval_ms\":\(format_ms(eval_ns)),\"warm\":false}",
+        mut out, ",\"steps\":\(steps),\"peak_bytes\":\(peak_bytes),\"rows_read\":\(reads.rows),\"bytes_read\":\(reads.stored),\"exchanges\":\(reads.exchanges),\"check_ms\":\(format_ms(check_ns)),\"eval_ms\":\(format_ms(eval_ns)),\"warm\":false}",
     )
     take out
 }
@@ -106,7 +112,7 @@ fn render_error_reply(
         ),
     ]
     if json {
-        let receipt = render_receipt_json("diagnostics", None, 0, 0, check_ns, 0)
+        let receipt = render_receipt_json("diagnostics", None, 0, 0, check_ns, 0, NO_READS)
         return render.Output(
             status: exit_code,
             out: "{\"exit_code\":\(exit_code),\"diagnostics\":\(render_diagnostics_json(diags)),\"receipt\":\(receipt)}\n",
@@ -116,31 +122,23 @@ fn render_error_reply(
     render.Output(status: exit_code, out: "", err: render_diagnostics_text(diags))
 }
 
-fn build_dev_wire_json(
-    source: String,
-    is_module: bool,
-    at_selector: Option[String],
-    step_limit: u64,
-    byte_limit: u64,
-    row_limit: u64,
-    read_limit: u64,
-    trace: bool,
-    what_if: bool,
-    libraries: Option[String],
-) -> String {
-    let mut out = "{"
-    string.push(mut out, "\"source\":\(std.json.quote(source))")
-    string.push(mut out, ",\"is_module\":\(if is_module { "true" } else { "false" })")
-    string.push(mut out, ",\"at_selector\":\(json_opt_str(at_selector))")
-    string.push(mut out, ",\"step_limit\":\(step_limit)")
-    string.push(mut out, ",\"byte_limit\":\(byte_limit)")
-    string.push(mut out, ",\"row_limit\":\(row_limit)")
-    string.push(mut out, ",\"read_limit\":\(read_limit)")
-    string.push(mut out, ",\"trace\":\(if trace { "true" } else { "false" })")
-    string.push(mut out, ",\"what_if\":\(if what_if { "true" } else { "false" })")
-    string.push(mut out, ",\"libraries\":\(json_opt_str(libraries))")
-    string.push(mut out, "}")
-    take out
+fn desk_reply(reply: String) -> Option[(String, DeskReads, String)] {
+    let (data, trailer) = match string.rsplit_once(reply, "\n") {
+        Some((head, tail)) => (clone(head), clone(tail)),
+        None => ("", clone(reply)),
+    }
+    let (rows, rest) = string.split_once(trailer, " ")?
+    let (stored, tail) = string.split_once(rest, " ")?
+    let (exchanges, status) = string.split_once(tail, " ")?
+    if status != "complete" && status != "row-limit" && status != "read-limit" {
+        return None
+    }
+    let reads = DeskReads(
+        rows: result.ok(int.parse::[u64](rows))?,
+        stored: result.ok(int.parse::[u64](stored))?,
+        exchanges: result.ok(int.parse::[u64](exchanges))?,
+    )
+    Some((take data, take reads, clone(status)))
 }
 
 pub fn serve(
@@ -178,14 +176,14 @@ pub fn serve(
         json: json,
     ) = take args
 
-    let (source, is_module) = if operand == "-" {
+    let (source, source_name, is_module) = if operand == "-" {
         let Some(take raw) = supplied.read_supplied(input) else {
             return render_error_reply(1, "EVAL", "failed to read eval input from stdin", 0, json)
         }
         let Ok(take text) = string.from_utf8(take raw) else {
             return render_error_reply(1, "EVAL", "eval stdin is not valid UTF-8", 0, json)
         }
-        (take text, true)
+        (take text, "<stdin>", true)
     } else if string.ends_with(operand, ".hirsel") {
         if let Ok(take raw) = compiler_flags_cli.read_any_file(d, operand, int.U64_MAX) {
             let Ok(take text) = string.from_utf8(take raw) else {
@@ -196,72 +194,38 @@ pub fn serve(
                     json,
                 )
             }
-            (take text, true)
+            (take text, clone(operand), true)
         } else {
             return render_error_reply(1, "EVAL", "cannot read eval file `\(operand)`", 0, json)
         }
     } else {
-        (clone(operand), false)
+        (clone(operand), "<expression>", false)
     }
 
-    if use_dev {
+    let (snapshot, reads, status) = if use_dev {
+        if at_selector != None && at_selector != Some("latest") {
+            return render_error_reply(1, "EVAL", "Store eval supports --at latest only", 0, json)
+        }
+        if what_if || trace || option.is_some(libraries) {
+            return render_error_reply(
+                1,
+                "EVAL",
+                "Store eval does not support --what-if, --trace or --libraries",
+                0,
+                json,
+            )
+        }
         let target = option.unwrap_or(clone(dev_dir), ".")
-        let target_arg = if target == "." {
-            ""
-        } else {
-            clone(target)
+        let answer = match store_cli.eval_snapshot(d, launcher, target, row_limit, read_limit) {
+            Ok(take answer) => take answer,
+            Error(why) => return render_error_reply(1, "EVAL", why, 0, json),
         }
-        let wire = build_dev_wire_json(
-            source,
-            is_module,
-            at_selector,
-            step_limit,
-            byte_limit,
-            row_limit,
-            read_limit,
-            trace,
-            what_if,
-            libraries,
-        )
-        return match prepared_run.run_dev_control(
-            launcher,
-            target_arg,
-            "eval",
-            Some(take wire),
-            false,
-            json,
-        ) {
-            Ok(status) => render.Output(status: status, out: "", err: ""),
-            Error(
-                Refused,
-            ) => render_error_reply(1, "EVAL", "the launcher refused dev-control", 0, json),
-            Error(Compile(take reason)) => render_error_reply(70, "EVAL", "\(reason)", 0, json),
-            Error(
-                Failed(Other(2)),
-            ) => render_error_reply(
-                1,
-                "EVAL", "invalid dev directory \(target): No such file or directory",
-                0,
-                json,
-            ),
-            Error(
-                Failed(Other(20)),
-            ) => render_error_reply(
-                1,
-                "EVAL", "invalid dev directory \(target): Not a directory",
-                0,
-                json,
-            ),
-            Error(
-                Failed(Other(13)),
-            ) => render_error_reply(
-                1,
-                "EVAL", "invalid dev directory \(target): Permission denied",
-                0,
-                json,
-            ),
-            Error(_) => render_error_reply(1, "EVAL", "cannot run dev-control", 0, json),
+        let Some((take data, take reads, take status)) = desk_reply(answer) else {
+            return render_error_reply(1, "EVAL", "invalid Store desk reply", 0, json)
         }
+        (Some(take data), take reads, take status)
+    } else {
+        (None, NO_READS, "complete")
     }
 
     let mut std_bytes: Bytes = list.new()
@@ -284,7 +248,21 @@ pub fn serve(
         None
     }
 
-    match driver_call.eval_pure(source, is_module, pkg_capture, std_bytes, step_limit, byte_limit) {
+    let outcome = if status == "complete" {
+        driver_call.eval_pure(
+            source,
+            source_name,
+            is_module,
+            pkg_capture,
+            std_bytes,
+            step_limit,
+            byte_limit,
+            snapshot,
+        )
+    } else {
+        driver_call.EvalCapped(cap: take status, steps: 0, peak_bytes: 0, check_ns: 0, eval_ns: 0)
+    }
+    match take outcome {
         driver_call.EvalOk(
             value: (take val_text, take val_json),
             steps: steps,
@@ -300,6 +278,7 @@ pub fn serve(
                     peak_bytes,
                     check_ns,
                     eval_ns,
+                    reads,
                 )
                 return render.Output(
                     status: 0,
@@ -311,7 +290,7 @@ pub fn serve(
         },
         driver_call.EvalDiagnostics(diagnostics: take diags, check_ns: check_ns) => {
             if json {
-                let receipt = render_receipt_json("diagnostics", None, 0, 0, check_ns, 0)
+                let receipt = render_receipt_json("diagnostics", None, 0, 0, check_ns, 0, reads)
                 return render.Output(
                     status: 1,
                     out: "{\"exit_code\":1,\"diagnostics\":\(render_diagnostics_json(diags)),\"receipt\":\(receipt)}\n",
@@ -346,6 +325,7 @@ pub fn serve(
                     peak_bytes,
                     check_ns,
                     eval_ns,
+                    reads,
                 )
                 return render.Output(
                     status: 2,
@@ -385,6 +365,7 @@ pub fn serve(
                     peak_bytes,
                     check_ns,
                     eval_ns,
+                    reads,
                 )
                 return render.Output(
                     status: 3,
@@ -395,7 +376,7 @@ pub fn serve(
             render.Output(
                 status: 3,
                 out: "",
-                err: "capped \(cap) (\(steps) steps, 0 rows, 0 bytes)\n",
+                err: "capped \(cap) (\(steps) steps, \(reads.rows) rows, \(reads.stored) bytes)\n",
             )
         },
     }
@@ -922,11 +903,13 @@ fn answer(
 ) -> Result[String, String] waits {
     let outcome = driver_call.eval_pure(
         input,
+        "<expression>",
         false,
         Some((clone(capture), "consumer")),
         standard,
         eval_options_cli.DEFAULT_STEP_LIMIT,
         eval_options_cli.DEFAULT_BYTE_LIMIT,
+        None,
     )
     match outcome {
         driver_call.EvalOk(value: (take text, _), ..) => Ok(take text),

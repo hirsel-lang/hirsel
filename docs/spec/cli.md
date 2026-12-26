@@ -3177,7 +3177,26 @@ sessions. A failed compile leaves the last activated edit serving.
 | `hirsel dev wait [DIR] [--json]` | Waits for the edit selected at invocation. Exits 0 when it activates, 1 on a failed edit and 75 if the outcome cannot be observed. |
 | `hirsel status [DIR] --context dev [--ready] [--json]` | Reads the live session's current serving state. |
 | `hirsel dev stop [DIR] [--json]` | Stops the session for the selected package. |
-| `hirsel eval (EXPR \| FILE.hirsel \| -) [--dev] [--in-package DIR] [--store SOURCE [--at SELECTOR]] [--what-if] [--step-limit N] [--byte-limit BYTES] [--row-limit N] [--read-limit BYTES] [--trace] [--json]` | Checks and runs a Hirsel expression or a module’s zero-argument `main()` on the pure evaluator. `--step-limit` counts [language steps](budgets.md#mem-30-step-bounds), including one for entry. Rendering has a separate 1 MiB limit across display and JSON together and a nesting limit of 128. Maps print in iteration order as `{key: value}` and as JSON arrays of key-value pairs. With `--dev` or `--store dev[:DIR]`, forwards to the live dev session's warm dev compiler worker and exposes read-only `desk` and generated `schema` bindings against the live Store. `--at`, `--what-if`, `--trace`, `--libraries`, `--row-limit` and `--read-limit` require a Store. Pure evaluation refuses them before reading the operand. Adding `--what-if` enables an in-memory copy-on-write write overlay on `db` that never mutates the live Store and prints the resulting row diff. Exits 0 on value, 1 on diagnostics, 2 on failure, 3 on cap. |
+| `hirsel eval (EXPR \| FILE.hirsel \| -) [--dev] [--in-package DIR] [--store SOURCE [--at SELECTOR]] [--what-if] [--step-limit N] [--byte-limit BYTES] [--row-limit N] [--read-limit BYTES] [--trace] [--json]` | Checks and runs a Hirsel expression or a module’s zero-argument `main()` on the pure evaluator. `--step-limit` counts [language steps](budgets.md#mem-30-step-bounds), including one for entry. Rendering has a separate 1 MiB limit across display and JSON together and a nesting limit of 128. Maps print in iteration order as `{key: value}` and as JSON arrays of key-value pairs. With `--dev` or `--store dev[:DIR]`, binds a read-only snapshot of the latest Store as `db` for an expression or passes it to `main(db: desk.Db)` for a module. Exits 0 on value, 1 on diagnostics, 2 on failure, 3 on cap. |
+
+`--store dev:DIR` accepts a Store directory or a dev workspace with one serving
+Place. `--dev` and `--store dev` use `--in-package DIR` or the current directory.
+The desk reads the public collections at one pinned head. `--row-limit` and
+`--read-limit` bound the whole snapshot, including keys and stored values.
+If either limit is exceeded the expression never runs. The JSON receipt reports
+rows, stored bytes and desk exchanges. Only `--at latest` is supported.
+The CLI rejects `--what-if`, `--trace` and `--libraries` for this read-only path.
+
+`desk.get(db, "items", "7")` looks up key `7` in the same spelling used by
+`store rows --key` and returns `Option[String]` containing the value as JSON text.
+`desk.rows(db, "items")` returns a list in key order. Each row has `key_json`
+and `value_json` strings. A missing key returns `None`. An unknown collection
+fails the evaluation.
+
+```sh
+hirsel eval 'list.len(desk.rows(db, "items"))' --store dev:db
+hirsel eval 'desk.get(db, "items", "7")' --dev --json
+```
 
 Dev prints a summary when the Runner finishes a wake, call or trigger and when
 it reports a failure. A wake shows the time spent opening the store, preparing
