@@ -74,6 +74,11 @@ fn branches_for(ops: List[machine.Op]) -> Option[u64] {
 
 // Lay the blocks of `p` out, given how often each body block runs. The entry stays first.
 pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
+    let mut scratch = backend_scratch()
+    lay_out_with(mut p, weight, mut scratch)
+}
+
+fn lay_out_with(mut p: machine.Plan, weight: List[u64], mut scratch: BackendScratch) {
     let n = list.len(p.blocks)
     let mut arrive: List[u64] = []
     let mut falls = true
@@ -99,23 +104,27 @@ pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
     for blk in view p.blocks {
         list.push(mut exits, (leaves_for(blk.ops), branches_for(blk.ops)))
     }
-    let placed = direct.block_order(exits, runs)
+    let mut placed = direct.block_order(exits, runs)
     let mut at: List[u64] = ir.empty_list()
     ir.fill(mut at, n, 0)
     for i in 0u64 .. n {
         at[placed[i]] = i
     }
-    let mut blocks: List[machine.MBlock] = list.with_capacity(n)
-    for i in placed {
-        let kind = p.blocks[i].kind
-        let mut ops = replace(mut p.blocks[i].ops, [])
-        for j in 0u64 .. list.len(ops) {
-            match ops[j] {
+    let mut reloads = false
+    let mut back = false
+    let mut count = 0u64
+    for pos in 0u64 .. n {
+        let i = placed[pos]
+        let mut finish = false
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            match p.blocks[i].ops[j] {
                 machine.Branch(cond: c, to: t) if t < n => {
-                    ops[j] = machine.Branch(cond: c, to: at[t])
+                    back = back || at[t] <= pos
+                    p.blocks[i].ops[j] = machine.Branch(cond: c, to: at[t])
                 }
                 machine.Jump(to: t) if t < n => {
-                    ops[j] = machine.Jump(to: at[t])
+                    back = back || at[t] <= pos
+                    p.blocks[i].ops[j] = machine.Jump(to: at[t])
                 }
                 machine.TaskGuard(
                     tick: k,
@@ -125,7 +134,7 @@ pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
                     to: t,
                     keep: v,
                 ) if t < n => {
-                    ops[
+                    p.blocks[i].ops[
                         j
                     ] = machine.TaskGuard(
                         tick: k,
@@ -136,17 +145,38 @@ pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
                         keep: v,
                     )
                 }
+                machine.ShiftImm(..) | machine.Shift(..) | machine.Extend(..) => {
+                    finish = true
+                }
+                machine.Move(src: machine.Slot(_), ..)
+                    | machine.ArithSlot(..)
+                    | machine.CmpSlot(..)
+                    | machine.CmpSlotImm(..) => {
+                    reloads = true
+                }
                 _ => {}
             }
         }
-        list.push(mut blocks, machine.MBlock(kind: kind, ops: take ops))
+        if finish {
+            placed[count] = pos
+            count += 1
+        }
     }
-    p.blocks = take blocks
     for t in 0u64 .. list.len(p.body) {
         p.body[t] = at[p.body[t]]
     }
+    for i in 0u64 .. n {
+        while at[i] != i {
+            let to = at[i]
+            list.swap(mut p.blocks, i, to)
+            list.swap(mut at, i, to)
+        }
+    }
     follow_branches(mut p)
-    finish_operands(mut p)
+    if count > 0 || reloads && back {
+        list.truncate(mut placed, count)
+        finish_operands(mut p, placed, reloads && back, mut scratch)
+    }
 }
 
 fn scaled_access(o: machine.Op, r: u8, by: u8) -> Option[(machine.Op, bool)] {
@@ -229,12 +259,15 @@ fn scaled_operand(
     None
 }
 
-fn finish_operands(mut p: machine.Plan) {
-    let mut ins: List[u64] = []
-    let mut scratch = backend_scratch()
-    let mut reloads = false
-    let mut back = false
-    for i in 0u64 .. list.len(p.blocks) {
+fn finish_operands(
+    mut p: machine.Plan,
+    blocks: List[u64],
+    loops: bool,
+    mut scratch: BackendScratch,
+) {
+    let mut ins = replace(mut scratch.ins, [])
+    list.clear(mut ins)
+    for i in blocks {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
             match p.blocks[i].ops[j] {
                 machine.ShiftImm(count: 0, ..) | machine.Shift(..) | machine.Extend(..) => {
@@ -261,25 +294,17 @@ fn finish_operands(mut p: machine.Plan) {
                         }
                     }
                 }
-                machine.Jump(to: t) | machine.Branch(to: t, ..) if t <= i => {
-                    back = true
-                }
-                machine.Move(src: machine.Slot(_), ..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..) => {
-                    reloads = true
-                }
                 _ => {}
             }
         }
     }
-    if reloads && back {
+    if loops {
         if list.is_empty(ins) {
             find_live_ins(p, mut ins, mut scratch)
         }
         keep_loop_words(mut p, ins, scratch)
     }
+    scratch.ins = take ins
 }
 
 type Sibling {

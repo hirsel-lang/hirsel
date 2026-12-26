@@ -160,13 +160,13 @@ fn find_large_word(w: LargeWords, bits: u64) -> Option[u8] {
     None
 }
 
-fn is_work_place(p: machine.Plan, ops: List[machine.Op], at: u64) -> bool {
+fn is_work_place(status: u64, ops: List[machine.Op], at: u64) -> bool {
     let rcx = reg_bit(machine.RCX)
     for j in at + 1 .. list.len(ops) {
         match ops[j] {
             machine.Call(sym, _) => return sym == member.Runtime(direct.TASK_WORK_STEPS),
             machine.Move(..) | machine.Imm(..) | machine.Literal(..) => {
-                let (used, written) = reg_effect(p, ops, j)
+                let (used, written) = op_effect(status, ops, j)
                 if (used | written) & rcx != 0 {
                     return false
                 }
@@ -197,7 +197,7 @@ fn switch_tail_start(ops: List[machine.Op]) -> u64 {
 }
 
 fn share_large_block(
-    p: machine.Plan,
+    status: u64,
     block: u64,
     mut ops: List[machine.Op],
     mut state: LargeWords,
@@ -211,7 +211,9 @@ fn share_large_block(
     for j in 0u64 .. list.len(ops) {
         let op = ops[j]
         if let machine.Imm(dst: d, bits: n) = op && d < 16 {
-            if j < tail_start && n > 0xffffffff && !(d == machine.RCX && is_work_place(p, ops, j)) {
+            if j < tail_start
+                && n > 0xffffffff
+                && !(d == machine.RCX && is_work_place(status, ops, j)) {
                 if state.known & reg_bit(d) != 0 && state.vals[int.widen(d)] == n {
                     ops[j] = machine.Term
                     changed = true
@@ -262,7 +264,7 @@ fn share_large_block(
             }
             continue
         }
-        let (_, writes) = reg_effect(p, ops, j)
+        let (_, writes) = op_effect(status, ops, j)
         state.known = state.known & ~writes
         match op {
             machine.Charge => {
@@ -1051,6 +1053,7 @@ fn hoist_loop_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: 
 }
 
 fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    let status = p.status
     let count = arrivals(p)
     let mut falls = true
     let mut entry: List[u64] = ir.empty_list()
@@ -1058,7 +1061,7 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
     let mut saved: List[LargeWords] = ir.empty_list()
     let mut state = LargeWords(known: 0, vals: [0; 16])
     for i in 0u64 .. list.len(p.blocks) {
-        let mut ops = replace(mut p.blocks[i].ops, [])
+        let ops = view p.blocks[i].ops
         let entered = falls || count[i] > 0
         if !entered || option.is_some(arm_result(ops)) {
             state.known = 0
@@ -1068,11 +1071,19 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
             state.known = 0
         }
         falls = entered && (list.is_empty(ops) || !departs(ops))
-        if share_large_block(p, i, mut ops, mut state, mut entry, mut saved, count, true) {
+        if share_large_block(
+            status,
+            i,
+            mut p.blocks[i].ops,
+            mut state,
+            mut entry,
+            mut saved,
+            count,
+            true,
+        ) {
             scratch.links[i].dirty = true
             ir.clear(mut ins)
         }
-        p.blocks[i].ops = take ops
     }
     hoist_loop_large_words(mut p, mut ins, mut scratch)
     let mut no_entry: List[u64] = ir.empty_list()
@@ -1083,19 +1094,17 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
         while round < 8 && promote_repeated_r10(mut p, i, mut ins, mut scratch) {
             scratch.links[i].dirty = true
             ir.clear(mut ins)
-            let mut ops = replace(mut p.blocks[i].ops, [])
             let mut local = LargeWords(known: 0, vals: [0; 16])
             let _ = share_large_block(
-                p,
+                status,
                 i,
-                mut ops,
+                mut p.blocks[i].ops,
                 mut local,
                 mut no_entry,
                 mut no_saved,
                 no_count,
                 false,
             )
-            p.blocks[i].ops = take ops
             round += 1
         }
     }
@@ -1132,7 +1141,7 @@ fn forget_word(mut held: HeldWords, slot: u64) {
     }
 }
 
-fn words_held(p: machine.Plan, ops: List[machine.Op], j: u64, mut held: HeldWords) {
+fn words_held(status: u64, ops: List[machine.Op], j: u64, mut held: HeldWords) {
     match ops[j] {
         machine.Move(dst: machine.Slot(s), src: from) => {
             forget_word(mut held, s)
@@ -1178,7 +1187,7 @@ fn words_held(p: machine.Plan, ops: List[machine.Op], j: u64, mut held: HeldWord
             held.active = held.active & ~(reg_bit(machine.R10) | reg_bit(d))
         }
         machine.BitCount(..) | machine.Wide(..) => {
-            let (_, writes) = reg_effect(p, ops, j)
+            let (_, writes) = op_effect(status, ops, j)
             held.active = held.active & ~writes
         }
         machine.Store(..) | machine.StoreNarrow(..) if !stores_frame(ops, j) => {}
@@ -1211,30 +1220,31 @@ fn forward_words(mut p: machine.Plan, count: List[u64]) {
     let mut saved: List[HeldWords] = []
     let mut held = HeldWords(active: 0, slots: [0; 16])
     for i in 0u64 .. list.len(p.blocks) {
-        let mut ops = replace(mut p.blocks[i].ops, [])
         if !falls && entry[i] != int.U64_MAX {
             held = saved[entry[i]]
         } else if !falls || count[i] != 0 {
             held.active = 0
         }
-        falls = if list.is_empty(ops) {
+        falls = if list.is_empty(p.blocks[i].ops) {
             falls || count[i] > 0
         } else {
-            !departs(ops)
+            !departs(p.blocks[i].ops)
         }
-        for j in 0u64 .. list.len(ops) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
             if held.active == 0 {
-                let machine.Move(..) = ops[j] else {
+                let machine.Move(..) = p.blocks[i].ops[j] else {
                     continue
                 }
             }
-            let op = ops[j]
+            let op = p.blocks[i].ops[j]
             if let machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) = op && d < 16 {
                 let mut bits = held.active
                 while bits != 0 {
                     let r: u64 = int.widen(int.trailing_zeros(bits))
                     if held.slots[r] == s {
-                        ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(ir.narrow(r)))
+                        p.blocks[i].ops[
+                            j
+                        ] = machine.Move(dst: machine.Reg(d), src: machine.Reg(ir.narrow(r)))
                         break
                     }
                     bits = bits & (bits - 1)
@@ -1250,9 +1260,8 @@ fn forward_words(mut p: machine.Plan, count: List[u64]) {
                 entry[t] = list.len(saved)
                 ir.push(mut saved, held)
             }
-            words_held(p, ops, j, mut held)
+            words_held(p.status, p.blocks[i].ops, j, mut held)
         }
-        p.blocks[i].ops = take ops
     }
 }
 
@@ -1892,8 +1901,9 @@ fn push_compared(mut out: List[machine.Op], left: u8, n: i32) {
     )
 }
 
-fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
-    let mut out: List[machine.Op] = list.with_capacity(list.len(ops))
+fn fold_block(p: machine.Plan, ops: List[machine.Op], mut out: List[machine.Op]) {
+    list.clear(mut out)
+    list.reserve(mut out, list.len(ops))
     let mut w = Words(known: 0, bits: [0; 16], functions: 0, named: [(0u32, 0u32); 16])
     // The last comparison was turned round, so what reads its flags is too.
     let mut turned = false
@@ -1960,7 +1970,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                     if taken {
                         // What follows never runs, so its constants mean nothing.
                         list.append(mut out, list.slice(ops, j, list.len(ops)))
-                        return out
+                        return
                     }
                     settled = Some(k)
                     continue
@@ -2087,10 +2097,10 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
             _ => {}
         }
     }
-    out
 }
 
 fn fold_immediates(mut p: machine.Plan) {
+    let mut buffer: List[machine.Op] = []
     for i in 0u64 .. list.len(p.blocks) {
         let mut constant = false
         for o in view p.blocks[i].ops {
@@ -2100,8 +2110,8 @@ fn fold_immediates(mut p: machine.Plan) {
             }
         }
         if constant {
-            let ops = replace(mut p.blocks[i].ops, [])
-            p.blocks[i].ops = fold_block(p, ops)
+            fold_block(p, p.blocks[i].ops, mut buffer)
+            buffer = replace(mut p.blocks[i].ops, take buffer)
         }
     }
 }
