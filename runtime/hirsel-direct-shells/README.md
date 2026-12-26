@@ -116,6 +116,15 @@ fails with `Other(38)`.
 | 89 | 128 | Dir | Null name and null data | The effective user ID, from one `geteuid` |
 | 90 | 256, and 4 for an execute bit | Dir | Single component, and the mode in place of the data pointer | A HostFile open for writing. The creation is exclusive and gives it the mode less the umask |
 | 91 | 256, and 4 for an execute bit | HostFile | Null name, and the mode in place of the data pointer | 0 after `fchmod` and an `fstat` that shows exactly that mode. `Other(5)` if it differs. The rights are those that its directory held at the creation |
+| 247, 248 | none | Dir, HostDir respectively | Relative path and null data | HostDir pinned without following any link, with the parent's rights below the root |
+| 249 | none | HostDir | Single component and null data | Read-only HostFile as for 81 |
+| 250 | none | HostDir | Optional relative path and null data | Independent HostEntries on the pinned directory or a descendant |
+| 251, 252 | none | Dir, HostDir respectively | Relative path and six output words | 0 after writing kind, size, 512-byte blocks, inode, device and modification nanoseconds without following links |
+| 253 | none | HostEntries | Mutable output buffer and null data | Count of [metadata records](../../core/std/api/dir.md#entry-metadata) from the listing descriptor |
+
+Ops 247 through 253 require a live local registry record of the indicated kind.
+Dropping a HostDir removes its record and closes the descriptor. These operations
+neither retain grants nor forward requests to a served directory.
 
 Ops 82 to 85 and 87 to 91 require `DIR_RIGHT_VIEW_INSPECT` and return `Denied` without the selected
 right. Ops 84, 85 and 90 also refuse a read-only view and return `Exists` for

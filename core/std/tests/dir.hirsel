@@ -553,3 +553,169 @@ fn copy_tree_read_only_target(d: Dir) waits {
     )
     assert(shape(dst) == "")
 }
+
+fn scope_denied[T](r: Result[T, IoError]) -> bool {
+    match r {
+        Error(Denied) => true,
+        _ => false,
+    }
+}
+
+@test
+fn scoped_directories_reclaim_and_pin(d: Dir) waits {
+    result.unwrap(host.mkdir(d, "parents"))
+    let root = result.unwrap(std.dir.open_dir(d, "parents"))
+    let child = result.unwrap(std.dir.component(b"child"))
+    let file = result.unwrap(std.dir.component(b"value"))
+    for i in 0u64 .. 300 {
+        let path = "parents/\(i)"
+        result.unwrap(host.mkdir(d, path))
+        result.unwrap(host.mkdir(d, "\(path)/child"))
+        result.unwrap(std.file.write(d, "\(path)/child/value", b"data"))
+        let parent = result.unwrap(std.dir.open_child(root, "\(i)"))
+        let inner = result.unwrap(std.dir.open_child_component(parent, child))
+        std.dir.close(take parent)
+        let mut f = result.unwrap(std.dir.open_regular_in(inner, file))
+        let mut got: Bytes = list.with_capacity(4)
+        assert(result.unwrap(host.read(mut f, mut got)) == 4 && got == b"data")
+        assert(result.unwrap(std.dir.stat_component_in(inner, file)).size == 4)
+    }
+    let mut path = clone("parents")
+    let mut cursor = take root
+    for _ in 0u64 .. 300 {
+        string.push(mut path, "/x")
+        result.unwrap(host.mkdir(d, path))
+        let next = result.unwrap(std.dir.open_child(cursor, "x"))
+        cursor = take next
+    }
+    result.unwrap(std.file.write(d, "\(path)/value", b"pinned"))
+    result.unwrap(host.rename_dir(d, "parents", "moved"))
+    assert(result.unwrap(std.dir.stat_in(cursor, "value")).size == 6)
+    let mut listing = result.unwrap(std.dir.entries_in(cursor, None))
+    std.dir.close(take cursor)
+    let mut buf: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
+    assert(result.unwrap(std.dir.next_entries(mut listing, mut buf)) == 1)
+    assert(buf == b"\0\x05\0value")
+}
+
+@test
+fn scoped_directories_refuse_escapes_and_preserve_rights(d: Dir) waits {
+    result.unwrap(host.mkdir(d, "base"))
+    result.unwrap(host.mkdir(d, "base/sub"))
+    result.unwrap(std.file.write(d, "base/sub/value", b"kept"))
+    let restricted = result.unwrap(std.dir.restrict(host.read_only(d), []))
+    let base = result
+        .unwrap(std.dir.open_dir_component(restricted, result.unwrap(std.dir.component(b"base"))))
+    for bad in ["", "/", "/etc", ".", "..", "sub/../sub", "./sub", "sub//value", "sub/", "sub\0"] {
+        assert(scope_denied(std.dir.open_dir(d, bad)))
+        assert(scope_denied(std.dir.open_child(base, bad)))
+        assert(scope_denied(std.dir.stat_in(base, bad)))
+        assert(scope_denied(std.dir.stat_meta(d, bad)))
+        assert(scope_denied(std.dir.entries_in(base, Some(clone(bad)))))
+    }
+    let Error(NotFound) = std.dir.open_child(base, "missing") else {
+        fail("missing directory")
+    }
+    let Error(NotFound) = std.dir.stat_in(base, "sub/missing") else {
+        fail("missing entry")
+    }
+    assert(scope_denied(std.dir.open_child(base, "sub/value")))
+    assert(scope_denied(std.dir.open_regular_in(base, result.unwrap(std.dir.component(b"sub")))))
+    let inner: std.dir.ScopedDir = result.unwrap(std.dir.open_child(base, "sub"))
+    let pinned = result.unwrap(std.dir.open_dir(restricted, "base/sub"))
+    let value = result.unwrap(std.dir.component(b"value"))
+    let found = result.unwrap(std.dir.stat_component_in(pinned, value))
+    assert(same_metadata(found, result.unwrap(std.dir.stat_in(base, "sub/value"))))
+    assert(same_metadata(found, result.unwrap(std.dir.stat_meta(restricted, "base/sub/value"))))
+    let mut f = result
+        .unwrap(std.dir.open_regular_in(inner, result.unwrap(std.dir.component(b"value"))))
+    assert(read_only_write_denied(host.write(mut f, b"lost")))
+    assert(scope_denied(std.dir.classify_executable(mut f)))
+    assert(scope_denied(host.posix_metadata_file(f)))
+    let mut got: Bytes = list.with_capacity(4)
+    assert(result.unwrap(host.read(mut f, mut got)) == 4 && got == b"kept")
+}
+
+fn kind_byte(kind: Kind) -> u8 {
+    match kind {
+        File => 0,
+        Directory => 1,
+        Symlink => 2,
+        Other => 3,
+    }
+}
+
+fn same_metadata(a: EntryMetadata, b: EntryMetadata) -> bool {
+    kind_byte(a.kind) == kind_byte(b.kind)
+        && a.size == b.size
+        && a.blocks == b.blocks
+        && a.inode == b.inode
+        && a.dev == b.dev
+        && a.modified_ns == b.modified_ns
+}
+
+@test
+fn scoped_directories_match_metadata_batches(d: Dir) waits {
+    result.unwrap(host.mkdir(d, "base"))
+    result.unwrap(host.mkdir(d, "base/sub"))
+    result.unwrap(std.file.write(d, "base/empty", b""))
+    for i in 0u64 .. 128 {
+        result.unwrap(std.file.write(d, "base/f\(i)", b"abc"))
+    }
+    let base = result.unwrap(std.dir.open_dir(d, "base"))
+    let mut h = result.unwrap(std.dir.entries(d, Some("base")))
+    let name = result.unwrap(std.dir.component(b"base"))
+    let by_name = result.unwrap(std.dir.stat_meta_component(d, name))
+    assert(same_metadata(by_name, result.unwrap(std.dir.stat_meta(d, "base"))))
+    let mut sub = result.unwrap(std.dir.entries_in(base, Some("sub")))
+    let mut empty: Bytes = list.with_capacity(host.ENTRY_META_RECORD_BYTES)
+    assert(result.unwrap(std.dir.next_entries_meta(mut sub, mut empty)) == 0)
+    let mut buf: Bytes = list.with_capacity(host.ENTRY_META_RECORD_BYTES + 1)
+    let mut seen: List[String] = []
+    let mut batches = 0u64
+    loop {
+        list.clear(mut buf)
+        list.push(mut buf, 99)
+        let count = result.unwrap(std.dir.next_entries_meta(mut h, mut buf))
+        assert(buf[0] == 99)
+        if count == 0 {
+            assert(list.len(buf) == 1)
+            break
+        }
+        batches += 1
+        let mut at = 1u64
+        for _ in 0 .. count {
+            let len: u16 = list.word_le(buf, at + 1)
+            let meta = std.dir.entry_meta(buf, at)
+            let end = at + 43 + int.widen(len)
+            let name = option.unwrap(string.view_utf8(list.slice(buf, at + 43, end)))
+            assert(!list.contains(seen, name))
+            list.push(mut seen, string.from(name))
+            let regular = result.unwrap(host.stat(d, "base/\(name)"))
+            let single = result.unwrap(std.dir.stat_in(base, name))
+            assert(same_metadata(single, meta))
+            assert(same_metadata(meta, result.unwrap(std.dir.stat_meta(d, "base/\(name)"))))
+            assert(kind_byte(regular.kind) == buf[at] && regular.size == meta.size)
+            assert(regular.inode == meta.inode && regular.modified_ns == meta.modified_ns)
+            if name == "sub" {
+                assert(buf[at] == 1)
+            } else if name == "empty" {
+                assert(buf[at] == 0 && meta.size == 0)
+            } else {
+                assert(buf[at] == 0 && meta.size == 3)
+            }
+            at = end
+        }
+        assert(list.len(buf) == at)
+    }
+    assert(batches > 1 && list.len(seen) == 130)
+    assert(result.unwrap(std.dir.next_entries_meta(mut h, mut buf)) == 0)
+}
+
+@test
+fn scoped_directories_refuse_served_handles(tasks: Tasks) waits {
+    let (d, port) = provide.dir(bytes 4096)
+    assert(scope_denied(std.dir.open_dir(d, "sub")))
+    assert(scope_denied(std.dir.stat_meta(d, "file")))
+    drop(take port)
+}

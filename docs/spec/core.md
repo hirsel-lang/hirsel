@@ -115,7 +115,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Client[T]`, `Inbox[T]` | resource, mechanical | `send` | 8 | resource |
 | `Flow` | resource, mechanical | none | 8 | resource |
 | `Sink[T]`, `Into[T]`, `Port[T]` | plain | `shareable`, `send` | 8 | nothing |
-| `HostFile` | resource, mechanical | `send` | 8 | resource |
+| `HostFile`, `HostEntries`, `HostDir` | resource, mechanical | `send` | 8 | resource |
 | `Socket`, `ReadHalf`, `WriteHalf`, `Listener`, `UdpSocket` ([NET-16](net.md#net-16-udp-sockets-and-batches)), `SharedReceive` ([NET-20](net.md#net-20-shared-receives)) | resource, mechanical | `send` | 8 | resource |
 | `UnixListener`, `UnixDatagram` ([NET-13](net.md#net-13-unix-streams), [NET-14](net.md#net-14-unix-datagrams)), `Proc` ([EXEC-3](exec.md#exec-3-spawn)) | resource, mechanical | `send` | 8 | resource |
 | `Dir`, `Net`, `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Telemetry`, `TelemetrySource` ([CAP-11](capabilities.md#cap-11-the-telemetry-sink)), `Compiler` ([PACK-1](packing.md#pack-1-trust)), `Handover` ([NET-21](net.md#net-21-live-tcp-handover)) | plain | `shareable`, `send` | 8 | capability |
@@ -864,7 +864,7 @@ Outcome: success.
   The component forms of open, stat, narrow, remove and both renames resolve the exact
   bytes under the supplied live `Dir`, with the text operations' confinement, read-only
   rights and link rules. They use the same host operations and tape arguments as a text
-  path of identical bytes. Descend one directory by narrowing, not by joining byte paths.
+  path of identical bytes. Descend one directory by narrowing or opening a scoped handle.
   `host.open_regular_at(d, path: Bytes)` (`std.dir.open_regular_at`) opens the regular file at
   a valid path of raw bytes below `d` as `host.open_regular` opens a `Component`: read-only,
   with no right beyond `d`, and never opening a special file for data. It follows no symbolic
@@ -872,6 +872,26 @@ Outcome: success.
   It gives `Denied` when a component is a link, when one before the last is not a directory,
   or when the last is not a regular file, and `NotFound` when one is absent. A path of 4,096
   bytes or more gives `Other(36)`, whatever it holds.
+  `host.open_scoped(d, p)` (`std.dir.open_dir`) and `host.open_scoped_component(d, name)`
+  pin an existing directory beneath a live local `Dir`. The resulting `HostDir`
+  (`std.dir.ScopedDir`) owns its descriptor and consumes no retained grant slot.
+  Drop or `std.dir.close` closes it immediately. `host.open_child` and
+  `host.open_child_component` descend from that descriptor. Each child keeps its
+  parent's restrictions, without authority to recover the root path. `host.open_regular_in`
+  opens one regular file for reading. `host.entries_in` opens an independent listing of
+  the handle (`None`) or a directory below it (`Some(p)`). All resolve relative to the
+  supplied descriptor and refuse absolute paths, empty components, NUL, `.`, `..` and
+  symbolic links. Closing the parent leaves successfully opened children usable.
+  `host.stat_meta` and `host.stat_meta_component` take a `Dir`. `host.stat_in` and
+  `host.stat_component_in` take a `HostDir`. They follow the same path rules but report a
+  final symbolic link itself. `EntryMetadata` carries kind, byte size, allocation in
+  512-byte blocks, inode, device and signed modification nanoseconds since the Unix epoch.
+  `host.next_entries_meta` appends whole [metadata records](../../core/std/api/dir.md#entry-metadata)
+  on the listing's cursor, obtaining each entry's fields relative to its open descriptor.
+  It requires `host.ENTRY_META_RECORD_BYTES` (1066) spare bytes before issue or fails
+  with `Bounds`. It returns the record count, zero at EOF. Errors preserve buffer length
+  but can advance the cursor. These scoped and extended metadata operations are live-only.
+  Served handles give `Denied` and no new operation uses a tape record.
   `host.entries(d, at: Option[String])` opens a `HostEntries` listing of `d`'s root for `None`, or
   of the directory at `p` for `Some(p)`, with `host.open_dir`'s confinement and refusals.
   The listing is a mechanical resource whose finalizer closes its descriptor. `host.next_entries(mut h, mut buf)` appends whole records

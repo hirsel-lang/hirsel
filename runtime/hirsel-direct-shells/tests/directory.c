@@ -1911,6 +1911,67 @@ static void rewritten(const char *text) {
     assert(file >= 0 && write(file, text, 4) == 4 && !close(file));
 }
 
+static void scoped_metadata(Word ctx, Word root) {
+    int file = open("root/a/plain", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(file >= 0 && write(file, "data", 4) == 4 && !close(file));
+    assert(!link("root/a/plain", "root/a/alias"));
+    assert(!mkdir("root/a/sub", 0700) && !symlink("../..", "root/a/out"));
+    file = open("root/a/empty", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(file >= 0 && !close(file));
+
+    Buffer a = {"a", 1, 0}, out = {"out", 3, 0}, link_path = {"f/pipe", 6, 0};
+    Word single[6];
+    denied(hirsel_core_host_dir_entry(ctx, 247, root, &(Buffer){"f", 1, 0}, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 251, root, &link_path, (Buffer *)single, 0));
+    unsigned before = count_open_fds();
+    for (unsigned i = 0; i < 300; ++i) {
+        Word h = ok(hirsel_core_host_dir_entry(ctx, 247, root, &a, NULL, 0));
+        assert(count_open_fds() == before + 1);
+        hirsel_core_hostfile_drop(ctx, h);
+        assert(count_open_fds() == before);
+    }
+    Word dir = ok(hirsel_core_host_dir_entry(ctx, 247, root, &a, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 248, dir, &out, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 249, dir, &out, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 250, dir, &out, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 252, dir, &(Buffer){"out/root", 8, 0}, (Buffer *)single, 0));
+    Word listing = ok(hirsel_core_host_dir_entry(ctx, 250, dir, NULL, NULL, 0));
+    char row[1066];
+    Buffer buf = {row, 0, sizeof row};
+    const char *names[] = {"plain", "alias", "empty", "sub", "out", "pipe"};
+    Word ids[2][2];
+    unsigned seen = 0;
+    while (ok(hirsel_core_host_dir_entry(ctx, 253, listing, &buf, NULL, 0))) {
+        unsigned n = (uint8_t)row[1] | (uint8_t)row[2] << 8;
+        assert(n && buf.len == 43 + n);
+        Buffer name = {row + 43, n, 0};
+        unsigned i = 0;
+        while (i < 6 && (strlen(names[i]) != n || memcmp(name.data, names[i], n))) ++i;
+        assert(i < 6 && !(seen & (1u << i)));
+        seen |= 1u << i;
+        char path[64];
+        snprintf(path, sizeof path, "root/a/%s", names[i]);
+        struct stat st;
+        assert(!lstat(path, &st));
+        Word kind = S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3;
+        Word want[] = {kind, st.st_size, st.st_blocks, st.st_ino, (uint32_t)st.st_dev, nanoseconds(st.st_mtim)};
+#ifndef __APPLE__
+        want[4] = st.st_dev;
+#endif
+        ok(hirsel_core_host_dir_entry(ctx, 252, dir, &name, (Buffer *)single, 0));
+        assert(!memcmp(single, want, sizeof want));
+        assert((Word)row[0] == kind && !memcmp(row + 3, want + 1, 5 * sizeof(Word)));
+        if (i < 2) memcpy(ids[i], single + 3, sizeof ids[i]);
+        buf.len = 0;
+    }
+    assert(seen == 63 && !memcmp(ids[0], ids[1], sizeof ids[0]));
+    hirsel_core_hostfile_drop(ctx, listing);
+    hirsel_core_hostfile_drop(ctx, dir);
+    assert(count_open_fds() == before);
+    assert(!unlink("root/a/plain") && !unlink("root/a/alias") && !unlink("root/a/empty"));
+    assert(!unlink("root/a/out") && !rmdir("root/a/sub"));
+}
+
 static uint8_t posix_metadata(Word ctx, Word cfg, Word out) {
     (void)out;
     Word ro = 1UL << 62, words[4], dirs[8];
@@ -1969,6 +2030,7 @@ static uint8_t posix_metadata(Word ctx, Word cfg, Word out) {
     }
     denied(hirsel_core_host_dir_restrict(ctx, refused[4], 64, 0));
     denied(hirsel_core_host_dir_restrict(ctx, dirs[4], 64, 0));
+    scoped_metadata(ctx, dir);
     open_file_metadata(ctx, dirs);
     process_owner(ctx, dirs);
     return 0;

@@ -45,7 +45,7 @@ one directory keep separate rights, even across a rename.
 |---|---|---|
 | `dir.open_regular(d, name)` | None | A read-only file pinned without following a link or opening a special file for data. |
 | `dir.open_regular_at(d, path)` | None | The same file as `open_regular`, at a `Bytes` path below `d`. |
-| `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. Only a file from `open_regular` or `open_regular_at` qualifies. |
+| `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. A file from `open_regular`, `open_regular_at` or `open_regular_in` qualifies. |
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
@@ -104,6 +104,37 @@ the same record for an open file.
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin
 refuses regular capture until it can guarantee the same pinned object.
+
+## Scoped directories
+
+Use `ScopedDir` for a walk that can visit more directories than a run can retain as
+grants. Each open pins one directory. Drop the handle or call `dir.close(take h)` to
+release its descriptor immediately. Children, open files and listings own independent
+descriptors and survive closing or renaming their parent. Use [narrow](#narrowing)
+when a copyable, run-owned `Dir` is needed.
+
+```
+pub type ScopedDir = HostDir
+pub fn dir.open_dir(d: Dir, p: String) -> Result[HostDir, IoError] waits
+pub fn dir.open_dir_component(d: Dir, name: Component) -> Result[HostDir, IoError] waits
+pub fn dir.open_child(d: HostDir, p: String) -> Result[HostDir, IoError] waits
+pub fn dir.open_child_component(d: HostDir, name: Component) -> Result[HostDir, IoError] waits
+pub fn dir.open_regular_in(d: HostDir, name: Component) -> Result[HostFile, IoError] waits
+pub fn dir.entries_in(d: HostDir, at: Option[String]) -> Result[HostEntries, IoError] waits
+pub fn dir.close(take d: HostDir)
+```
+
+All paths start at the supplied handle. A path has one or more nonempty components,
+with no leading slash, NUL, `.` or `..`. No step follows symbolic links, even within
+the tree. Invalid paths, links and wrong kinds give `Denied`, absent names give
+`NotFound`. `entries_in(h, None)` lists the pinned directory itself. `Some(p)` lists
+the directory at `p`. A child inherits the parent's restrictions. `open_regular_in`
+opens only a regular file for reading and preserves the opening view's inspection
+rights. A scoped handle cannot mint a grant or recover the granted root path.
+
+Scoped operations and the extended metadata calls below require live local handles.
+Served directories and listings refuse them with `Denied`. Recording and replay do
+not support these operations.
 
 ## Narrowing
 
@@ -220,6 +251,42 @@ silently shortened: any error leaves `out` at its entry length.
 
 None of these operations waits after issue
 ([cancellation points](../../../docs/spec/tasks.md#conc-7-cancellation-points)).
+
+## Entry metadata
+
+```
+pub type EntryMetadata { kind: Kind, size: u64, blocks: u64, inode: u64, dev: u64, modified_ns: i64 }
+pub fn dir.stat_meta(d: Dir, p: String) -> Result[EntryMetadata, IoError] waits
+pub fn dir.stat_meta_component(d: Dir, name: Component) -> Result[EntryMetadata, IoError] waits
+pub fn dir.stat_in(d: HostDir, p: String) -> Result[EntryMetadata, IoError] waits
+pub fn dir.stat_component_in(d: HostDir, name: Component) -> Result[EntryMetadata, IoError] waits
+pub fn dir.next_entries_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
+pub fn dir.entry_meta(buf: Bytes, at: u64) -> EntryMetadata noalloc
+```
+
+These calls observe a final symlink itself. The single-entry calls use the scoped
+path rules for all parents. `size` counts logical bytes and `blocks` counts allocated
+512-byte units (`st_blocks`). Use the pair `(dev, inode)` to count hard links once.
+`modified_ns` is the signed modification time in nanoseconds since the Unix epoch.
+
+`next_entries_meta` uses the same cursor as `next_entries` and returns a record
+count, zero at EOF. Each batch crosses the host boundary once. The runtime calls
+`fstatat` once per name on the listing descriptor, without following links.
+Names-only reads keep their original three-byte header and do no additional stats.
+
+| Offset | Field | Encoding |
+| --- | --- | --- |
+| 0 | kind | As in [Listing](#listing), from the stat result |
+| 1 | name length | u16 little-endian |
+| 3, 11, 19, 27 | size, blocks, inode, dev | Four u64 little-endian words |
+| 35 | modified_ns | i64 little-endian |
+| 43 | name | Raw bytes without a terminator |
+
+Start at the old length of `buf`. Decode the fixed fields with `dir.entry_meta(buf, at)`
+and advance by 43 plus the name length. Pass only complete records to the decoder.
+Less than `host.ENTRY_META_RECORD_BYTES` (1066) spare bytes fails with `Bounds`
+before issue. A read or stat error leaves the buffer length unchanged. The listing
+may have advanced, for instance if a name vanished during the batch.
 
 ## Metadata
 
