@@ -8,6 +8,7 @@ typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
 typedef uint8_t (*Body)(Word, Word *, Word *);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
@@ -68,6 +69,8 @@ extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern void hirsel_core_free(Word, Word);
+extern Allocation hirsel_core_limit_enter(Word, Word);
+extern void hirsel_core_limit_exit(Word);
 extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
 
 #define PARKED 221
@@ -1208,6 +1211,18 @@ static void refusals(Word ctx) {
     assert(none.error == 13 && !none.value);
     // Two of these do not fit at once.
     for (int i = 0; i < 2; ++i) drop_set(parked_set(ctx, 2000));
+    // Exact charge contract shared with std.http_parked.storage(limit): 128 + limit * 408.
+    for (Word limit = 1; limit <= 8; limit *= 8) {
+        Word exact = 128 + limit * 408;
+        assert(hirsel_core_limit_enter(ctx, exact - 1).ptr);
+        Outcome short_set = parked(ctx, ch.sender, 25, 9, limit, 0);
+        assert(short_set.error == 13 && !short_set.value);
+        hirsel_core_limit_exit(ctx);
+        assert(hirsel_core_limit_enter(ctx, exact).ptr);
+        Word fit = ok(parked(ctx, ch.sender, 25, 9, limit, 0));
+        assert(!ok(parked(ctx, fit, 24, 0, 0, 0)));
+        hirsel_core_limit_exit(ctx);
+    }
     // A tape has no entry for the order in which parked sockets wake.
     Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot, tape[6] = {0};
     *slot = (Word)tape;
