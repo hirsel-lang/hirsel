@@ -382,6 +382,67 @@ fn fleet_janitor_worker_erases_a_full_page_and_reports_a_refused_round(
     Ok(())
 }
 
+fn sweep_round_later(mut law: JanitorLaw, wake: Receiver[()], clock: Clock) waits {
+    // Every row the last round failed is due again.
+    std.clock.sleep_ns(clock, 3000000)
+    law.control.tombstones_checked_ns = 0
+    let _ = result.unwrap(live.tombstone_sweep_pump(mut law.control, mut law.db, clock))
+    result.unwrap(channel.receive(wake))
+    law.control.tombstones_checked_ns = host.mono_ns(clock)
+    let _ = result.unwrap(live.tombstone_sweep_pump(mut law.control, mut law.db, clock))
+}
+
+@test
+fn fleet_janitor_failing_places_do_not_starve_the_rest(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9448))
+    let spare = janitor_client(law.objects, tasks, random, "")
+    let root = clone(s3.bucket_config(spare))
+    live.control_heads(mut law.control, root, tasks, [take spare])
+    let (wake_to, wake): (Sender[()], Receiver[()]) = channel.new(1)
+    live.control_wake(mut law.control, take wake_to)
+    law.control.tombstone_sweep_initial_ms = 1
+    law.control.sweep = live.sweep_ceiling(1000)
+    let period = law.control.tombstone_sweep_period_ms
+
+    // One batch of Places whose head never matches, then one due and one settled Place.
+    for place in 11u64 .. 27 {
+        janitor_entry(mut law, tasks, random, place, 1, 1)
+        let mut wrong = janitor_row(law, place)
+        wrong.pinned.epoch += 1
+        janitor_put(mut law, place, wrong)
+    }
+    janitor_entry(mut law, tasks, random, 27, 1, 1)
+    janitor_entry(mut law, tasks, random, 28, period, 1)
+    let mut dirty = janitor_client(law.objects, tasks, random, "place/27/")
+    law_store(mut dirty, "late-orphan", [1u8])
+    for _ in 0u64 .. 3 {
+        sweep_round_later(mut law, wake, clock)
+    }
+    assert(law_fetch(mut dirty, "late-orphan") == None)
+    let settled = janitor_row(law, 28)
+    assert(settled.interval_ms == period && settled.next_sweep_ms > 1)
+
+    let mut healed = janitor_row(law, 11)
+    assert(healed.interval_ms == 1)
+    healed.pinned.epoch -= 1
+    janitor_put(mut law, 11, healed)
+    let mut late = janitor_client(law.objects, tasks, random, "place/11/")
+    law_store(mut late, "late-orphan", [1u8])
+    for _ in 0u64 .. 3 {
+        sweep_round_later(mut law, wake, clock)
+    }
+    assert(law_fetch(mut late, "late-orphan") == None)
+    drop(take late)
+    drop(take dirty)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
 @test
 fn fleet_janitor_passes_an_unusable_entry_in_bounded_commits(
     directory: Dir,
