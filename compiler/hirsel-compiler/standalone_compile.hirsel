@@ -90,9 +90,7 @@ fn compile_with_sources(
         if list.len(image) > pin.output_limit {
             return Error(OutputLimit)
         }
-        s.old_image = []
-        s.old_link = None
-        s.saved_image = None
+        s.cache = native.Disabled
         let digest = sha256_bytes(image)
         return Ok((take image, take digest))
     }
@@ -138,7 +136,7 @@ fn compile_with_sources(
             Ok(take d) => take d,
             Error(why) => return Error(CompileFailed(reason: why)),
         }
-        let previous = replace(mut s.old_image, [])
+        let previous = native.take_prior_image(mut s) ?=> |why| CompileFailed(reason: why)
         let saved = take_units(mut s)
         let Some(link) = native.checked_link(s) else {
             return Error(EmptyMembers)
@@ -221,9 +219,8 @@ fn compile_with_sources(
         if list.len(obj) > pin.output_limit {
             return Error(OutputLimit)
         }
-        if s.write_cache && s.build_flags != None {
-            let prior = replace(mut s.old_link, None)
-            let old = replace(mut s.saved_image, None)
+        let prior = native.take_prior(mut s)
+        if native.saves_image(s) {
             let Some(placed) = native.checked_link(s) else {
                 return Error(EmptyMembers)
             }
@@ -238,14 +235,10 @@ fn compile_with_sources(
                 sources,
                 source_at,
                 take prior,
-                take old,
                 take plan,
             )
-            s.saved_image = Some(take table)
-        } else {
-            s.saved_image = None
+            s.cache = native.Saved(take table)
         }
-        s.old_link = None
         return Ok((take obj, []))
     }
     let shell = read_shell(pin.target, shell_bytes)?
@@ -458,7 +451,7 @@ fn compile_with_sources(
         }
     }
     ir.put_bytes(mut payload, data)
-    let previous = replace(mut s.old_image, [])
+    let previous = native.take_prior_image(mut s) ?=> |why| CompileFailed(reason: why)
     let saved = take_units(mut s)
     let Some(link) = native.checked_link(s) else {
         return Error(CompileFailed(reason: "missing native image"))
@@ -487,7 +480,7 @@ fn compile_with_sources(
     )
     // Parallel image parts return the workers' FDEs alongside their units.
     if option.is_none(view prior_frames)
-        && option.is_some(view s.old_link)
+        && option.is_some(native.prior_link(s))
         && !list.is_empty(unwind) {
         prior_frames = frame_plan(s, link, list.len(prefix), arm, previous, Some(view unwind))
     }
@@ -605,17 +598,16 @@ fn compile_with_sources(
         functions,
         frames,
         take previous,
-        s.saved_image,
-        launch || s.write_cache && option.is_some(s.build_flags),
+        native.saved_table(s),
+        launch || native.saves_image(s),
     )?
     let launch_digest = if launch && option.is_some(view pages) {
         sha256_bytes(image)
     } else {
         ir.dup(digest)
     }
-    if s.write_cache && s.build_flags != None {
-        let prior = replace(mut s.old_link, None)
-        let old = replace(mut s.saved_image, None)
+    let prior = native.take_prior(mut s)
+    if native.saves_image(s) {
         let Some(placed) = native.checked_link(s) else {
             return Error(EmptyMembers)
         }
@@ -632,15 +624,12 @@ fn compile_with_sources(
             take digest,
             take pages,
             take prior,
-            take old,
             take plan,
         )
-        s.saved_image = take table
-    } else {
-        s.saved_image = None
+        if let Some(take next) = take table {
+            s.cache = native.Saved(take next)
+        }
     }
-    s.old_link = None
-    s.old_image = []
     if s.marks.timed {
         ir.push(mut s.link_ends, ("link_shell", parts_start))
         ir.push(mut s.link_ends, ("link_image_parts", parts_end))
@@ -1004,27 +993,41 @@ fn prepare_image(
         || s.recording
         || option.is_some(foreign)
         || option.is_some(view s.assembly) {
-        s.build_flags = None
+        s.cache = native.Disabled
+        return
     }
-    let prior = read_previous(mut s, pin, tasks)
-    s.old_link = take prior
-    if option.is_none(view s.old_link) {
-        s.old_image = []
-        s.saved_image = None
+    match replace(mut s.cache, native.Disabled) {
+        native.Loaded(table: take table, bytes: take held) => {
+            s.cache = native.SaveOnly(table.flags)
+            if let Some(take active) = read_previous(s, pin, tasks, take table, take held) {
+                s.cache = take active
+            }
+        },
+        native.SaveOnly(flags) => {
+            s.cache = native.SaveOnly(flags)
+        },
+        native.Active(table: table, ..) | native.Emitting(table: table, ..) => {
+            s.cache = native.SaveOnly(table.flags)
+        },
+        // Without the flags of this build there is nothing to save it under.
+        native.Disabled | native.Saved(_) => {},
     }
 }
 
-fn read_previous(mut s: native.Session, pin: Pin, tasks: bool) -> Option[layout.Prior] {
+fn read_previous(
+    s: native.Session,
+    pin: Pin,
+    tasks: bool,
+    take table: native.SavedImage,
+    take held: native.PriorBytes,
+) -> Option[native.ImageCache] {
+    let mut table = take table
     let target = pin.target
     let Some(shell) = view pin.shell_digest else {
         return None
     }
-    let verified = native.use_verified_image(mut s)
-    let Some(table) = view s.saved_image else {
-        return None
-    }
-    if s.build_flags != Some(table.flags)
-        || s.omit_frames != table.release
+    let (take mut image, verified) = native.open_prior(take held)
+    if s.omit_frames != table.release
         || s.x86_v3 != table.x86_v3
         || !member.is_power_of_two(table.cell)
         || table.cell > 64
@@ -1032,28 +1035,28 @@ fn read_previous(mut s: native.Session, pin: Pin, tasks: bool) -> Option[layout.
         || tasks != table.tasks
         || table.entry_name_row != member.Runtime(native.START)
         || table.shell_digest != shell
-        || !previous_image_ok(table, mut s.old_image, s.stored || verified) {
+        || !previous_image_ok(table, mut image, s.backing == native.DiskStored || verified) {
         return None
     }
     let text = table.text
-    if text.off > list.len(s.old_image)
-        || text.len > list.len(s.old_image) - text.off
+    if text.off > list.len(image)
+        || text.len > list.len(image) - text.off
         || table.prefix > text.len
-        || table.data.off > list.len(s.old_image)
-        || table.data.len > list.len(s.old_image) - table.data.off {
+        || table.data.off > list.len(image)
+        || table.data.len > list.len(image) - table.data.off {
         return None
     }
     let base = text.off + table.prefix
     let size = text.len - table.prefix
     // Resident edits keep their pages in memory until the deferred save. They can still use the
     // same ARC-backed text as a stored build, avoiding a full copy before the incremental link.
-    let sparse = target == member.X86_64Linux && (s.stored || s.resident_sparse) && !s.retain_ir
+    let sparse = target == member.X86_64Linux && s.backing != native.Ephemeral && !s.retain_ir
     let mut bound: List[(u64, u32)] = []
     let mut code: Bytes = if sparse {
         []
     } else {
         let mut buf: Bytes = list.with_capacity(size + 4096)
-        ir.put_bytes(mut buf, ir.slice_list(s.old_image, base, base + size))
+        ir.put_bytes(mut buf, ir.slice_list(image, base, base + size))
         take buf
     }
     for patch in table.shell_patches {
@@ -1072,24 +1075,22 @@ fn read_previous(mut s: native.Session, pin: Pin, tasks: bool) -> Option[layout.
             }
             let word: u32 = int.truncate(patch.original)
             if sparse {
-                ir.push(mut bound, (base + at, ir.word_le::[u32](s.old_image, base + at)))
-                ir.set_word_le(mut s.old_image, base + at, word)
+                ir.push(mut bound, (base + at, ir.word_le::[u32](image, base + at)))
+                ir.set_word_le(mut image, base + at, word)
             } else {
                 ir.set_word_le(mut code, at, word)
             }
         }
     }
     let cell = table.cell
-    let Some(take mut saved) = replace(mut s.saved_image, None) else {
-        return None
+    let rows = replace(mut table.rows, [])
+    let held = arc.new(take image)
+    let link = if sparse {
+        layout.prior_range(cell, take rows, [], base, size, Some(arc.share(held)), take bound)
+    } else {
+        layout.prior(cell, take rows, take code)
     }
-    let rows = replace(mut saved.rows, [])
-    s.saved_image = Some(take saved)
-    if sparse {
-        let image = arc.new(replace(mut s.old_image, []))
-        return layout.prior_range(cell, take rows, [], base, size, Some(take image), take bound)
-    }
-    layout.prior(cell, take rows, take code)
+    Some(native.Active(table: take table, image: take held, link: (take link)?))
 }
 
 fn image_table(
@@ -1104,8 +1105,7 @@ fn image_table(
     source_at: u64,
     take digest: Bytes,
     take pages: Option[native.ImagePages],
-    take prior: Option[layout.Prior],
-    take old: Option[native.SavedImage],
+    take prior: Option[(native.SavedImage, layout.Prior)],
     take plan: native.SourcePlan,
 ) -> Option[native.SavedImage] {
     let prefix = list.len(prog.prefix)
@@ -1151,7 +1151,6 @@ fn image_table(
         prefix,
         take patches,
         take prior,
-        take old,
     )
     table.pages = take pages
     table.plan = take plan
@@ -1174,8 +1173,7 @@ fn darwin_table(
     unwind: List[UnwindFde],
     sources: Bytes,
     source_at: u64,
-    take prior: Option[layout.Prior],
-    take old: Option[native.SavedImage],
+    take prior: Option[(native.SavedImage, layout.Prior)],
     take plan: native.SourcePlan,
 ) -> native.SavedImage {
     let mut spans: List[(String, u64, u64)] = []
@@ -1237,7 +1235,6 @@ fn darwin_table(
         0,
         take patches,
         take prior,
-        take old,
     )
     table.plan = take plan
     table.plan.sources = (table.data.off + source_at, list.len(sources))

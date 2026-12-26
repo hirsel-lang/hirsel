@@ -286,7 +286,7 @@ pub type DemandFault: key {
     pending: List[u32]
 }
 
-type Walk {
+pkg type Walk {
     scope: Option[Digest],
     stops: Option[StopSources],
     instances: Map[u32, String],
@@ -295,7 +295,7 @@ type Walk {
     members: List[Demand]
 }
 
-fn walk() -> Walk {
+pkg fn walk() -> Walk {
     Walk(
         scope: None,
         stops: None,
@@ -553,17 +553,36 @@ type ColumnPlan {
     work: ColumnWork
 }
 
+/// Where the pages that a session was given stay until the next save.
+pub type CacheBacking: key =
+    Ephemeral
+    | DiskStored
+    // A resident request keeps its prior text ARC-backed until the deferred save.
+    | ResidentSparse
+
+/// The bytes of the last image, and whether they are known to be those its table names.
+pub type PriorBytes = Unverified(Bytes) | Verified(VerifiedImage)
+
+/// What a build takes from the last image and what it leaves for the next.
+///
+/// `resume_lowering` leaves `Saved`, which `incremental_image` upgrades to `Loaded`. The emitter
+/// opens that as `Active`, holds the bytes itself while `Emitting`, and leaves a new `Saved`.
+/// A build with flags but no usable image is `SaveOnly`.
+pub type ImageCache =
+    Disabled
+    | SaveOnly(Digest)
+    | Saved(SavedImage)
+    | Loaded(table: SavedImage, bytes: PriorBytes)
+    | Active(table: SavedImage, image: Arc[Bytes], link: layout.Prior)
+    | Emitting(table: SavedImage, link: layout.Prior)
+
 pub type Session {
     columns: Option[ColumnPlan],
     recording: bool,
     recording_plan: Bytes,
     recording_identity: Bytes,
     external_maps: bool,
-    saved_image: Option[SavedImage],
-    old_image: Bytes,
-    verified_image: Option[VerifiedImage],
-    old_link: Option[layout.Prior],
-    build_flags: Option[Digest],
+    cache: ImageCache,
     runtime_start: u64,
     features: List[layout.BodyFacts],
     places: List[u64],
@@ -571,11 +590,8 @@ pub type Session {
     function_count: u64,
     partition: Option[ReleasePartition],
     retain_ir: bool,
-    // Whether the pages it was given stay in a store, where the next save can go on naming them.
-    stored: bool,
+    backing: CacheBacking,
     write_cache: bool,
-    // A resident request keeps its prior text ARC-backed until the deferred save.
-    resident_sparse: bool,
     // Set only for the trusted build worker, whose compiler units are package units.
     units_hooks: bool,
     // Set only by the standalone emitter, once it has read the shell this program
@@ -700,11 +716,7 @@ pub fn session() -> Session {
         recording_plan: [],
         recording_identity: [],
         external_maps: false,
-        saved_image: None,
-        old_image: [],
-        verified_image: None,
-        old_link: None,
-        build_flags: None,
+        cache: Disabled,
         runtime_start: 0,
         features: [],
         places: [],
@@ -718,9 +730,8 @@ pub fn session() -> Session {
         omit_frames: false,
         x86_v3: false,
         check_all: false,
-        stored: false,
+        backing: Ephemeral,
         write_cache: true,
-        resident_sparse: false,
         roots: ir.empty_list(),
         assembly: None,
         libraries: no_libraries(),
@@ -1937,9 +1948,9 @@ fn publish(
     // A saved row that this link did not take over is not its code, so its page does not count.
     let mut known: Map[Digest, bool] = map.new()
     let mut prior = replace(mut ready.prior, None)
-    if let Some((_, members)) = view prior && (s.stored || s.resident_sparse) && !s.inputs.carry {
+    if let Some((_, members)) = view prior && s.backing != Ephemeral && !s.inputs.carry {
         if keep_link_pages(mut ready, members, s.features) {
-            if let Some((_, take held)) = replace(mut prior, None) && !s.stored {
+            if let Some((_, take held)) = replace(mut prior, None) && s.backing == ResidentSparse {
                 hold_link_pages(mut ready, take held)
             }
         }
@@ -1975,7 +1986,7 @@ fn publish(
     }
     s.inputs = take ready
     if let Some((_, take members)) = take prior {
-        keep_pages_index(mut s.inputs, take members, wanted, take known, s.stored)
+        keep_pages_index(mut s.inputs, take members, wanted, take known, s.backing)
     }
     s.work = work
     s.marks = marks
@@ -2034,7 +2045,7 @@ fn keep_pages_index(
     take members: Members,
     wanted: List[(u32, Digest)],
     take known: Map[Digest, bool],
-    stored: bool,
+    backing: CacheBacking,
 ) {
     let mut saved = take known
     let mut live: List[u64] = ir.empty_list()
@@ -2066,7 +2077,7 @@ fn keep_pages_index(
             ir.push(mut ready.kept, i)
         }
     }
-    if !stored {
+    if backing != DiskStored {
         hold_link_pages(mut ready, take members)
     }
 }
@@ -2453,20 +2464,14 @@ fn update_link(
         Some(members[0].header.target)
     }
     let mut at = clock_ns()
-    let link = match layout.link_shared(plan, take proved, owners, mut s.old_link, s.features) {
+    let placed = if let Active(link: mut old, ..) = s.cache {
+        layout.relink_shared(plan, take proved, owners, mut old, s.features)
+    } else {
+        layout.link_shared(plan, take proved, owners)
+    }
+    let link = match take placed {
         Ok(take l) => l,
         Error(f) => return Error(direct_error.link_error("", target, false, f)),
-    }
-    if let Some(mut old) = s.old_link {
-        if let Some(take held) = replace(mut old.backing, None) {
-            let Ok(take mut image) = arc.try_unwrap(take held) else {
-                return Error("previous image is still in use")
-            }
-            while let Some((pos, word)) = list.pop(mut old.bound) {
-                ir.set_word_le(mut image, pos, word)
-            }
-            s.old_image = take image
-        }
     }
     lap(mut at, mut relink)
     if s.marks.timed {
@@ -2844,8 +2849,10 @@ pub fn take_program_proofs(mut s: Session) -> Option[ProgramProofs] {
 pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
     s.function_count = list.len(c.names)
     if !resumes(s, c) {
-        let Lowering(saved_image: take table, ..) = take saved
-        s.saved_image = take table
+        let Lowering(saved_image: take last, ..) = take saved
+        if let Some(take table) = take last {
+            resume_image(mut s, take table)
+        }
         return
     }
     s.inputs.carry = c.test_entry
@@ -2861,8 +2868,8 @@ pkg fn install_lowering(mut s: Session, use_image: bool, take saved: Lowering) {
         proofs: take proofs,
         ..,
     ) = take saved
-    if use_image {
-        s.saved_image = take last
+    if let Some(take table) = take last && use_image {
+        resume_image(mut s, take table)
     }
     s.inputs.probes = take probes
     s.inputs.facts = take facts
@@ -2878,7 +2885,7 @@ pub fn take_lowering(mut s: Session) -> Lowering {
     retain_linked_plan(mut s)
     Lowering(
         function_count: s.function_count,
-        saved_image: replace(mut s.saved_image, None),
+        saved_image: take_saved_image(mut s),
         probes: replace(mut s.inputs.probes, lower.probes()),
         facts: replace(mut s.inputs.facts, no_saved_facts()),
         fn_proofs: replace(mut s.inputs.fn_proofs, ir.empty_list()),

@@ -70,7 +70,7 @@ fn edited_image(
     let mut s = native.incremental(code.describe(revision_fingerprint), native.empty_members())
     s.omit_frames = release
     native.resume_lowering(mut s, c, take facts)
-    native.incremental_image(mut s, flags, take previous)
+    native.incremental_image(mut s, flags, native.Unverified(take previous))
     let image = if launch {
         let (
             take exe,
@@ -91,7 +91,7 @@ fn edited_image(
     }
     let linked = clone(link)
     let mut units: List[Bytes] = []
-    if let Some(table) = view s.saved_image {
+    if let Some(table) = native.saved_table(s) {
         for u in table.units {
             list.push(mut units, clone(u.stamp))
         }
@@ -99,7 +99,7 @@ fn edited_image(
         let body = 1u64
         assert(option.is_some(table.rows[body].fde) && option.is_some(table.rows[body].cu_idx))
     }
-    if let Some(mut table) = s.saved_image {
+    if let native.Saved(mut table) = s.cache {
         pack_link_rows(mut table.rows)
     }
     let saved = native.take_lowering(mut s)
@@ -148,14 +148,114 @@ fn saved_link_read_only_build_reuses_text_without_publishing_a_table() -> Result
     assert(s.write_cache)
     native.set_write_cache(mut s, false)
     s.omit_frames = true
-    s.stored = true
+    s.backing = native.DiskStored
     native.resume_lowering(mut s, c, clone(prior.facts))
-    native.incremental_image(mut s, "release", clone(prior.image))
+    native.incremental_image(mut s, "release", native.Unverified(clone(prior.image)))
     let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
     let link = option.unwrap(native.checked_link(s))
     assert(link.reused && option.is_some(view link.delta) && list.is_empty(link.image))
-    assert(image == expected.image && s.build_flags != None)
-    assert(option.is_none(view s.saved_image) && list.is_empty(s.features))
+    assert(image == expected.image && native.cache_flags(s) != None)
+    assert(option.is_none(native.saved_table(s)) && list.is_empty(s.features))
+    Ok(())
+}
+
+fn loads_previous(prior: EditedImage, flags: String, take held: native.PriorBytes, expected: bool) {
+    let mut s = native.session()
+    native.install_lowering(mut s, true, clone(prior.facts))
+    assert(option.is_some(native.saved_table(s)) && !native.saves_image(s))
+    native.incremental_image(mut s, flags, take held)
+    assert(native.saves_image(s))
+    assert(native.cache_flags(s) == Some(check.digest_bytes(string.as_bytes(flags))))
+    match view s.cache {
+        native.Loaded(bytes: loaded, ..) => {
+            assert(expected)
+            match view loaded {
+                native.Verified(image) => assert(native.verified_bytes(image) == prior.image),
+                native.Unverified(image) => assert(image == prior.image),
+            }
+        },
+        native.SaveOnly(_) => assert(!expected),
+        native.Disabled
+            | native.Saved(_)
+            | native.Active(..)
+            | native.Emitting(..) => fail("a resumed image was neither loaded nor replaced"),
+    }
+}
+
+@test
+fn saved_link_table_is_left_only_under_the_flags_of_its_build() -> Result[(), ()] {
+    let target = member.X86_64Linux
+    let prior = image_edit(
+        edited_program(11, 1, 23),
+        target,
+        true,
+        "release",
+        native.no_lowering(),
+        [],
+    )?
+    let (take m, take c) = st_check_source(edited_program(12, 1, 23))?
+    let raw = sd_noted_shell(target)
+    let shell = standalone.read_shell(target, raw) ?=> |_| ()
+    let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
+    let builds: List[Option[String]] = [Some("release"), Some("dev"), None]
+    let mut images: List[Bytes] = []
+    for flags in builds {
+        let mut s = native.incremental(code.describe(revision_fingerprint), native.empty_members())
+        s.omit_frames = true
+        native.resume_lowering(mut s, c, clone(prior.facts))
+        let old = clone(option.unwrap(native.saved_table(s)).sha256)
+        let digest = if let Some(name) = flags {
+            native.incremental_image(mut s, name, native.Unverified([]))
+            Some(check.digest_bytes(string.as_bytes(name)))
+        } else {
+            None
+        }
+        let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
+        assert(!option.unwrap(native.checked_link(s)).reused)
+        assert(native.cache_flags(s) == digest)
+        let saved = native.take_saved_image(mut s)
+        assert(option.is_some(view saved) == option.is_some(digest))
+        if let Some(table) = view saved {
+            assert(table.sha256 != old)
+        }
+        list.push(mut images, take image)
+    }
+    assert(images[0] == images[1] && images[1] == images[2])
+    Ok(())
+}
+
+@test
+fn saved_link_refusal_gives_back_the_previous_image() -> Result[(), ()] {
+    let (take m, take mut c) = st_check_source("fn main() -> i64 { 0 }\n")?
+    c.entry = None
+    c.around.layout = [[7; 8]]
+    let link = st_link(layout.Plan(cell: 16, fill: 0xCC), [st_x86_member(9000, [0xC3])])
+    let mut s = native.session()
+    s.omit_frames = true
+    s.backing = native.ResidentSparse
+    native.incremental_image(mut s, "test", native.Unverified([]))
+    let size = list.len(link.image)
+    let span = native.Region(off: 0, vaddr: 0, len: size)
+    let table = native.save_image(s, link, [], [], false, span, span, 0, [], None)
+    let mut bound = clone(link.image)
+    ir.set_word_le(mut bound, 4, 0u32)
+    let image = arc.new(take bound)
+    let original = ir.word_le::[u32](link.image, 4)
+    let prior = option
+        .unwrap(layout.prior_range(
+        16,
+        clone(table.rows),
+        [],
+        0,
+        size,
+        Some(arc.share(image)),
+        [(4, original)],
+    ))
+    s.cache = native.Active(table: take table, image: take image, link: take prior)
+    let mut trace = native.walk()
+    assert(result.is_err(native.linked_members(mut s, m, c, None, [], mut trace)))
+    assert(native.take_prior_image(mut s) == Ok(clone(link.image)))
+    let native.Walk(..) = take trace
     Ok(())
 }
 
@@ -183,16 +283,13 @@ fn saved_link_verified_bytes_are_bound_to_the_exact_previous_image() -> Result[(
         bad[at] ^= 1
         assert(option.is_none(native.verify_image(a.facts, take bad)))
     }
-    let mut s = native.session()
-    native.install_lowering(mut s, true, clone(b.facts))
-    s.verified_image = native.verify_image(a.facts, clone(a.image))
-    assert(option.is_some(view s.verified_image))
-    assert(!native.use_verified_image(mut s) && list.is_empty(s.old_image))
-    let held = option.unwrap(native.verify_image(b.facts, clone(b.image)))
-    assert(native.verified_bytes(held) == b.image)
-    s.verified_image = Some(take held)
-    assert(native.use_verified_image(mut s) && s.old_image == b.image)
-    assert(!native.use_verified_image(mut s))
+    let other = option.unwrap(native.verify_image(a.facts, clone(a.image)))
+    let own = option.unwrap(native.verify_image(b.facts, clone(b.image)))
+    loads_previous(b, "release", native.Verified(take other), false)
+    loads_previous(b, "dev", native.Verified(clone(own)), false)
+    loads_previous(b, "release", native.Verified(take own), true)
+    loads_previous(b, "dev", native.Unverified(clone(b.image)), false)
+    loads_previous(b, "release", native.Unverified(clone(b.image)), true)
     Ok(())
 }
 
@@ -553,12 +650,12 @@ fn saved_revision(
         take members,
     )
     native.resume_lowering(mut s, c, take facts)
-    native.incremental_image(mut s, "dev", take prior)
+    native.incremental_image(mut s, "dev", native.Unverified(take prior))
     let raw = sd_noted_shell(member.X86_64Linux)
     let shell = standalone.read_shell(member.X86_64Linux, raw) ?=> |_| ()
     let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
     let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
-    let Some(table) = view s.saved_image else {
+    let Some(table) = native.saved_table(s) else {
         return Error(())
     }
     assert(s.check_all == expect_all)
@@ -751,15 +848,13 @@ fn compact_link(
     let Ok(take proved) = direct_check.prove(take members, [], n, None, []) else {
         fail("bad compact layout fixture")
     }
-    let Ok(
-        take linked,
-    ) = layout.link_shared(
-        layout.Plan(cell: 16, fill: 0xCC),
-        take proved,
-        owners,
-        mut old,
-        [],
-    ) else {
+    let plan = layout.Plan(cell: 16, fill: 0xCC)
+    let placed = if let Some(mut prior) = old {
+        layout.relink_shared(plan, take proved, owners, mut prior, [])
+    } else {
+        layout.link_shared(plan, take proved, owners)
+    }
+    let Ok(take linked) = take placed else {
         fail("compact link failed")
     }
     if slide {
@@ -773,9 +868,9 @@ fn compact_link(
 
 fn saved_prior(link: layout.Link) -> layout.Prior {
     let mut session = native.session()
-    native.incremental_image(mut session, "test", [])
+    native.incremental_image(mut session, "test", native.Unverified([]))
     let span = native.Region(off: 0, vaddr: 0, len: list.len(link.image))
-    let mut table = native.save_image(session, link, [], [], false, span, span, 0, [], None, None)
+    let mut table = native.save_image(session, link, [], [], false, span, span, 0, [], None)
     pack_link_rows(mut table.rows)
     option.unwrap(layout.prior(link.plan.cell, replace(mut table.rows, []), clone(link.image)))
 }
@@ -1062,7 +1157,7 @@ fn saved_arm_folding(target: member.Target) {
 fn saved_stack_edits() -> Result[(), ()] {
     let (take m, take c) = st_check_source("fn main() -> i64 { 0 }\n")?
     let mut s = native.session()
-    native.incremental_image(mut s, "test", [])
+    native.incremental_image(mut s, "test", native.Unverified([]))
     let mut action = 0u8
     while !lower.cleans_payload(action) {
         action += 1
@@ -1108,9 +1203,9 @@ fn saved_stack_edits() -> Result[(), ()] {
     s.stack = take graph
     let link = st_link(layout.Plan(cell: 16, fill: 0xCC), clone(members))
     let span = native.Region(off: 0, vaddr: 0, len: list.len(link.image))
-    let table = native.save_image(s, link, [], [], false, span, span, 0, [], None, None)
-    s.old_link = layout.prior(16, clone(table.rows), clone(link.image))
-    s.saved_image = Some(take table)
+    let table = native.save_image(s, link, [], [], false, span, span, 0, [], None)
+    let prior = option.unwrap(layout.prior(16, clone(table.rows), clone(link.image)))
+    s.cache = native.Emitting(table: take table, link: take prior)
     let mut placed: List[member.Member] = [clone(members[0])]
     for k in native.call_order(index, members, 1) {
         list.push(mut placed, clone(members[k + 1]))
@@ -1274,23 +1369,24 @@ fn compile_revision(
         code.describe(decode_body_key),
         take members,
     )
-    s.stored = stored
-    s.resident_sparse = !stored
-    s.omit_frames = true
-    let mut image = take image
-    let verified = if !stored && !list.is_empty(pages) {
-        Some(option.unwrap(native.verify_image(prior, replace(mut image, []))))
+    s.backing = if stored {
+        native.DiskStored
     } else {
-        None
+        native.ResidentSparse
+    }
+    s.omit_frames = true
+    let held = if !stored && !list.is_empty(pages) {
+        native.Verified(option.unwrap(native.verify_image(prior, take image)))
+    } else {
+        native.Unverified(take image)
     }
     native.resume_lowering(mut s, c, take prior)
     if tasks {
-        if let Some(mut old) = s.saved_image {
+        if let native.Saved(mut old) = s.cache {
             shift_entry(mut old, option.unwrap(c.entry))
         }
     }
-    native.incremental_image(mut s, "release", take image)
-    s.verified_image = take verified
+    native.incremental_image(mut s, "release", take held)
     let mut grants: List[native.Grant] = []
     let raw = if tasks {
         ir.push(mut grants, option.unwrap(native.grant("Tasks")))
@@ -1311,10 +1407,10 @@ fn compile_revision(
         Error(why) => fail(standalone.fault_text(why)),
     }
     assert(digest == standalone.sha256_bytes(exe))
-    if let Some(mut table) = s.saved_image {
+    if let native.Saved(mut table) = s.cache {
         pack_link_rows(mut table.rows)
     }
-    let Some(table) = view s.saved_image else {
+    let Some(table) = native.saved_table(s) else {
         fail("missing image table")
     }
     let Some(saved_pages) = view table.pages else {
@@ -1340,11 +1436,7 @@ fn compile_revision(
         assert(s.features[entry].from_page && s.features[entry].same_slot)
         assert(link.reused && option.is_some(view link.changed))
         if let Some((size, data)) = view link.delta {
-            assert(
-                (stored || s.resident_sparse)
-                    && list.is_empty(link.image)
-                    && size == table.text.len - table.prefix,
-            )
+            assert(list.is_empty(link.image) && size == table.text.len - table.prefix)
             let mut width = 0u64
             if let Some(changes) = view link.changed {
                 for (lo, hi) in changes {
@@ -1514,7 +1606,7 @@ fn saved_link_refuses_changed_reference_fields_and_missing_targets_like_cold() {
         member.Member,
     ] = [st_x86_member(0, [0xC3]), saved_branches(member.X86_64Linux, 1, 0)]
     let link = compact_link(clone(members), [], None, false)
-    let old = Some(saved_prior(link))
+    let old = saved_prior(link)
     for i in 0u64 .. 3 {
         let mut changed = clone(members)
         if i == 0 {
@@ -1527,7 +1619,9 @@ fn saved_link_refuses_changed_reference_fields_and_missing_targets_like_cold() {
         let Error((k, why)) = direct_check.references(changed, 0) else {
             fail("cold proof accepted a damaged reference")
         }
-        let Error((_, j, fault)) = direct_check.prove(take changed, [], 2, old, []) else {
+        let Error(
+            (_, j, fault),
+        ) = direct_check.prove(take changed, [], 2, Some(view old), []) else {
             fail("saved proof accepted a damaged reference")
         }
         assert(j == k && fault == why)

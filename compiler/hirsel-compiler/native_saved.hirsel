@@ -109,26 +109,125 @@ pub fn verify_image(facts: Lowering, take image: Bytes) -> Option[VerifiedImage]
     Some(VerifiedImage(bytes: take image, digest: ir.dup(table.sha256)))
 }
 
-pkg fn use_verified_image(mut s: Session) -> bool {
-    let Some(
-        VerifiedImage(bytes: take data, digest: take digest),
-    ) = replace(mut s.verified_image, None) else {
-        return false
+/// The bytes, and whether they were verified against the table they were loaded with.
+pkg fn open_prior(take held: PriorBytes) -> (Bytes, bool) {
+    match take held {
+        Unverified(take image) => (take image, false),
+        Verified(VerifiedImage(bytes: take image, ..)) => (take image, true),
     }
-    let Some(table) = view s.saved_image else {
-        return false
-    }
-    if digest != table.sha256 {
-        return false
-    }
-    s.old_image = take data
-    true
 }
 
-pub fn incremental_image(mut s: Session, flags: String, take image: Bytes) {
-    s.verified_image = None
-    s.build_flags = Some(check.digest_bytes(string.as_bytes(flags)))
-    s.old_image = take image
+pub fn resume_image(mut s: Session, take table: SavedImage) {
+    s.cache = Saved(take table)
+}
+
+/// Let this build start from the last image and leave one for the next. An image that was built
+/// with other flags, or that is verified for another table, only leaves room for the next.
+pub fn incremental_image(mut s: Session, flags: String, take held: PriorBytes) {
+    let digest = check.digest_bytes(string.as_bytes(flags))
+    match replace(mut s.cache, SaveOnly(digest)) {
+        Saved(take table) | Loaded(table: take table, ..) => {
+            let serves = match view held {
+                Unverified(_) => true,
+                Verified(held) => held.digest == table.sha256,
+            }
+            if serves && table.flags == digest {
+                s.cache = Loaded(table: take table, bytes: take held)
+            }
+        },
+        Disabled | SaveOnly(_) | Active(..) | Emitting(..) => {},
+    }
+}
+
+/// The table of the image that this session starts from or has left.
+pub fn saved_table(s: Session) -> Option[View[SavedImage]] in s {
+    match view s.cache {
+        Saved(table)
+            | Loaded(table: table, ..)
+            | Active(table: table, ..)
+            | Emitting(table: table, ..) => Some(view table),
+        Disabled | SaveOnly(_) => None,
+    }
+}
+
+pkg fn prior_link(s: Session) -> Option[View[layout.Prior]] in s {
+    match view s.cache {
+        Active(link: old, ..) | Emitting(link: old, ..) => Some(view old),
+        Disabled | SaveOnly(_) | Saved(_) | Loaded(..) => None,
+    }
+}
+
+pkg fn cache_flags(s: Session) -> Option[Digest] {
+    match view s.cache {
+        Disabled => None,
+        SaveOnly(flags) => Some(flags),
+        Saved(table)
+            | Loaded(table: table, ..)
+            | Active(table: table, ..)
+            | Emitting(table: table, ..) => Some(table.flags),
+    }
+}
+
+/// Whether the image being built leaves a table. One resumed without flags does not.
+pkg fn saves_image(s: Session) -> bool {
+    s.write_cache
+        && match view s.cache {
+            SaveOnly(_) | Loaded(..) | Active(..) | Emitting(..) => true,
+            Disabled | Saved(_) => false,
+        }
+}
+
+/// Hand the emitter the bytes of the last image, with its imports bound as they were on disk.
+pkg fn take_prior_image(mut s: Session) -> Result[Bytes, String] {
+    match view s.cache {
+        Active(..) => {},
+        Disabled | SaveOnly(_) | Saved(_) | Loaded(..) | Emitting(..) => return Ok([]),
+    }
+    let Active(
+        table: take table,
+        image: take held,
+        link: take mut link,
+    ) = replace(mut s.cache, Disabled) else {
+        fail("missing active image")
+    }
+    link.backing = None
+    let mut bound = replace(mut link.bound, [])
+    s.cache = Emitting(table: take table, link: take link)
+    let Ok(take mut image) = arc.try_unwrap(take held) else {
+        return Error("previous image is still in use")
+    }
+    while let Some((pos, word)) = list.pop(mut bound) {
+        ir.set_word_le(mut image, pos, word)
+    }
+    Ok(take image)
+}
+
+/// End the use of the last image, keeping only the flags to save the next one under.
+pkg fn take_prior(mut s: Session) -> Option[(SavedImage, layout.Prior)] {
+    match replace(mut s.cache, Disabled) {
+        Active(table: take table, link: take link, ..)
+            | Emitting(table: take table, link: take link) => {
+            s.cache = SaveOnly(table.flags)
+            Some((take table, take link))
+        },
+        Saved(table) | Loaded(table: table, ..) => {
+            s.cache = SaveOnly(table.flags)
+            None
+        },
+        SaveOnly(flags) => {
+            s.cache = SaveOnly(flags)
+            None
+        },
+        Disabled => None,
+    }
+}
+
+/// The table for the next build. A link that failed has taken the rows of the one it held.
+pub fn take_saved_image(mut s: Session) -> Option[SavedImage] {
+    match replace(mut s.cache, Disabled) {
+        Saved(take table) | Loaded(table: take table, ..) => Some(take table),
+        Disabled | SaveOnly(_) | Active(..) | Emitting(..) => None,
+    }
 }
 
 fn opens_point(item: member.Member, names: List[String]) -> bool {
@@ -162,21 +261,17 @@ type StopRow: key {
 
 type StopSources {
     rows: List[Option[StopRow]],
-    image: Bytes,
-    backing: Option[Arc[Bytes]],
+    image: Arc[Bytes],
     served: Option[List[u32]],
 }
 
 // Local DWARF bindings identify the file and the start of each body
 // within it. A change to an earlier file need not move any line or column.
-fn stop_sources(mut s: Session, m: source.syntax.Module, c: check.Checked) -> Option[StopSources] {
-    if !s.omit_frames || !(s.stored || s.resident_sparse) || list.is_empty(c.around.layout) {
+fn stop_sources(s: Session, m: source.syntax.Module, c: check.Checked) -> Option[StopSources] {
+    if !s.omit_frames || s.backing == Ephemeral || list.is_empty(c.around.layout) {
         return None
     }
-    let Some(table) = view s.saved_image else {
-        return None
-    }
-    let Some(old) = view s.old_link else {
+    let Active(table: table, image: image, link: old) = view s.cache else {
         return None
     }
     let mut rows: List[Option[StopRow]] = []
@@ -239,16 +334,7 @@ fn stop_sources(mut s: Session, m: source.syntax.Module, c: check.Checked) -> Op
         }
     }
     // Even without saved coordinates, bodies without stops need no placement.
-    let backing = match view old.backing {
-        Some(held) => Some(arc.share(held)),
-        None => None,
-    }
-    Some(StopSources(
-        rows: take rows,
-        image: replace(mut s.old_image, []),
-        backing: take backing,
-        served: None,
-    ))
+    Some(StopSources(rows: take rows, image: arc.share(image), served: None))
 }
 
 // Both encoders put the stops in the trailing data section. The checked
@@ -317,11 +403,7 @@ fn reuse_body_stops(
     let Some(row) = view sources.rows[i] else {
         return false
     }
-    code_key(inputs, members[k]) == row.key
-        && match view sources.backing {
-            Some(held) => copy_stops(held, row, mut members[k]),
-            None => copy_stops(sources.image, row, mut members[k]),
-        }
+    code_key(inputs, members[k]) == row.key && copy_stops(sources.image, row, mut members[k])
 }
 
 // Leave only unplaced stops for the ordinary resolver. Restore the full
@@ -655,9 +737,9 @@ fn link_features(
     }
     let mut checked = member.symbol_table()
     let mut keys: List[Digest] = []
-    let save = s.write_cache && s.build_flags != None
+    let save = saves_image(s)
     let mut retained: Option[List[Bytes]] = None
-    if let Some(mut old) = s.old_link {
+    if let Active(link: mut old, ..) = s.cache {
         if save {
             for id in inputs.checked {
                 member.symbol_set(mut checked, member.Function(id), 0)
@@ -674,7 +756,7 @@ fn link_features(
     }
     let ops = feature_ops()
     let names = direct.host_names()
-    let old_count = match view s.old_link {
+    let old_count = match prior_link(s) {
         Some(old) => member.symbol_count(old.old_by_origin),
         None => 0u64,
     }
@@ -696,7 +778,7 @@ fn link_features(
                 base = i
             }
             if hits[group][i - base] != 0 {
-                let Some(old) = view s.old_link else {
+                let Some(old) = prior_link(s) else {
                     fail("missing checked link")
                 }
                 let row = view old.rows[i]
@@ -720,7 +802,7 @@ fn link_features(
         }
         if let Some(
             old,
-        ) = view s.old_link && i + 12 < list.len(members) && i + 12 < list.len(old.rows) {
+        ) = prior_link(s) && i + 12 < list.len(members) && i + 12 < list.len(old.rows) {
             prefetch_patches(old.rows, i + 12)
             list.prefetch(members[i + 12].refs, 0)
             list.prefetch(members[i + 12].exec.source.stops, 0)
@@ -731,7 +813,7 @@ fn link_features(
             points = points || opens_point(item, names)
             continue
         }
-        let k = match view s.old_link {
+        let k = match prior_link(s) {
             Some(
                 old,
             ) if !old.rebound
@@ -755,7 +837,7 @@ fn link_features(
             digest,
             from_page,
             lines,
-        ) = if let Some(old) = view s.old_link && same_page(key, item, old, k, checked) {
+        ) = if let Some(old) = prior_link(s) && same_page(key, item, old, k, checked) {
             (old.rows[k].digest, true, old.rows[k].lines)
         } else {
             (check.digest_bytes(item.bytes), false, line_key(item))
@@ -766,8 +848,9 @@ fn link_features(
             same,
         ) = if let Some(
             old,
-        ) = view s
-            .old_link && k < list.len(old.rows)
+        ) = prior_link(
+            s,
+        ) && k < list.len(old.rows)
             && (from_page || old.rows[k].digest == digest)
             && layout.same_patches(old.rows, k, item.refs, from_page) {
             (old.rows[k].cpu_features, old.rows[k].has_opens_point, true)
@@ -789,7 +872,7 @@ fn link_features(
                 same_slot: same
                     && k == i
                     && i > 0
-                    && if let Some(old) = view s.old_link {
+                    && if let Some(old) = prior_link(s) {
                         same_slot(old.rows[i], item)
                     } else {
                         false
@@ -843,10 +926,10 @@ fn same_demand(before: Map[u32, bool], now: Map[u32, bool]) -> bool {
 }
 
 fn restore_runtime(s: Session, mut members: List[member.Member]) -> bool {
-    let Some(old) = view s.old_link else {
+    let Some(old) = prior_link(s) else {
         return false
     }
-    let Some(table) = view s.saved_image else {
+    let Some(table) = saved_table(s) else {
         return false
     }
     let first = table.runtime_start
@@ -929,21 +1012,25 @@ pkg fn save_image(
     data: Region,
     prefix: u64,
     take patches: List[ShellPatch],
-    take prior: Option[layout.Prior],
-    take previous: Option[SavedImage],
+    take prior: Option[(SavedImage, layout.Prior)],
 ) -> SavedImage {
-    let mut rows = match take prior {
-        Some(
-            layout.Prior(rows: take saved, ..),
-        ) if list.len(saved) == list.len(link.members) => take saved,
-        _ => list.with_capacity(list.len(link.members)),
-    }
-    let mut runtime = match take previous {
-        Some(
+    let mut rows: List[layout.Slot] = []
+    let mut runtime: List[Routine] = []
+    if let Some(
+        (
             SavedImage(runtime_start: first, runtime: take held, ..),
-        ) if first == s.runtime_start
-            && first + list.len(held) == list.len(link.members) => take held,
-        _ => [],
+            layout.Prior(rows: take saved, ..),
+        ),
+    ) = take prior {
+        if first == s.runtime_start && first + list.len(held) == list.len(link.members) {
+            runtime = take held
+        }
+        if list.len(saved) == list.len(link.members) {
+            rows = take saved
+        }
+    }
+    if list.is_empty(rows) {
+        list.reserve(mut rows, list.len(link.members))
     }
     let ops = feature_ops()
     let names = direct.host_names()
@@ -1050,7 +1137,7 @@ pkg fn save_image(
         plan: empty_source_plan(),
         sha256: take digest,
         shell_digest: take shell,
-        flags: option.unwrap(s.build_flags),
+        flags: option.unwrap(cache_flags(s)),
         release: s.omit_frames,
         x86_v3: s.x86_v3,
         cell: link.plan.cell,
@@ -1077,16 +1164,13 @@ pkg fn empty_source_plan() -> SourcePlan {
 
 // The declaration walk also reads references and type uses inside bodies.
 pub fn build_reach(mut s: Session, m: source.syntax.Module, c: check.Checked) -> check.BuildReach {
-    if option.is_none(s.build_flags) {
-        return check.build_reach(m, c, s.inputs.index)
-    }
-    if let Some(table) = view s.saved_image {
+    if let Saved(table) = view s.cache {
         if let Some((bodies, decls)) = table.plan.reach {
             return check.BuildReach(bodies: bodies, declarations: decls)
         }
     }
     let report = check.build_reach(m, c, s.inputs.index)
-    if let Some(mut table) = s.saved_image {
+    if let Saved(mut table) = s.cache {
         table.plan.reach = Some((report.bodies, report.declarations))
     }
     report
