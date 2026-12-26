@@ -389,6 +389,15 @@ type H3EarlyEvents {
     seen: std.set.Set[(quic.StreamId, u8)],
 }
 
+// The edge state the endpoint refused, so the same state is not offered again before `retry_at`.
+type H3SyncFault {
+    versions: (u64, u64),
+    tickets: Arc[List[EdgeTicket]],
+    refused: List[String],
+    delay_ns: u64,
+    retry_at: u64,
+}
+
 type H3FrontMachine {
     edge: Edge,
     routing: Option[FrontRouting],
@@ -401,6 +410,8 @@ type H3FrontMachine {
     synced_versions: Option[(u64, u64)],
     synced_tickets: Arc[List[EdgeTicket]],
     installed_sni: List[String],
+    sync_fault: Option[H3SyncFault],
+    unreported: Option[List[EdgeRowRefused]],
     next_serial: u64,
     inbox: Sender[H3FrontInbox],
     send_buf: Bytes,
@@ -490,6 +501,7 @@ fn h3_string_list_contains(xs: List[String], target: String) -> bool {
 fn h3_install_sni(
     mut ep: quic.Endpoint,
     mut next_names: List[String],
+    mut failed: List[String],
     name: String,
     cert: H3CertEntry,
 ) {
@@ -503,34 +515,121 @@ fn h3_install_sni(
         key: secret.share(cert.key),
         alg: cert.alg,
     )
-    if let Ok(
-        (),
-    ) = quic.set_sni_identity(mut ep, string.from("h3"), string.from(lower), Some(take qid)) {
-        list.push(mut next_names, take lower)
+    match quic.set_sni_identity(mut ep, string.from("h3"), string.from(lower), Some(take qid)) {
+        Ok(()) => list.push(mut next_names, take lower),
+        Error(_) => list.push(mut failed, take lower),
     }
+}
+
+fn h3_refused(name: String, version: u64, why: String) -> EdgeRowRefused {
+    EdgeRowRefused(name: string.from(name), version, reason: Unproven(Refused(string.from(why))))
 }
 
 fn h3_sync_edge(mut m: H3FrontMachine) {
     let rows = latest.read(m.edge.tickets)
-    if !edge_tickets_equal(m.synced_tickets, rows) {
-        let mut keys: List[quic.handshake.TicketKey] = list.with_capacity(list.len(rows))
-        for take key in edge_unwrap_ticket_keys(m.edge, clone(rows)) {
-            let tls.TicketKey(key: take secret_key, issued_at) = take key
-            if let Ok(take protector) = quic.handshake.ticket_protector(secret_key) {
-                list.push(mut keys, quic.handshake.TicketKey(protector: take protector, issued_at))
+    let routes = edge_routes_snapshot(m.edge)
+    let versions = (std.https.version(m.edge.certs), routes.version)
+    let tickets_due = !edge_tickets_equal(m.synced_tickets, rows)
+    let names_due = m.synced_versions != Some(versions)
+    if tickets_due || names_due {
+        let mut delay_ns = EDGE_RETRY_FIRST_NS
+        if let Some(fault) = view m.sync_fault {
+            if fault.versions == versions && edge_tickets_equal(fault.tickets, rows) {
+                if host.mono_ns(m.clock) < fault.retry_at {
+                    h3_report_refusals(mut m)
+                    return
+                }
+                delay_ns = order.min(fault.delay_ns * 2u64, EDGE_RETRY_MAX_NS)
             }
         }
-        if let Error(_) = quic.set_ticket_keys(mut m.ep, take keys) {
-            let _ = quic.set_ticket_keys(mut m.ep, list.new())
+        let mut refused: List[EdgeRowRefused] = list.new()
+        if tickets_due {
+            if h3_sync_tickets(mut m, rows) {
+                m.synced_tickets = arc.share(rows)
+            } else {
+                list.push(mut refused, h3_refused("session tickets", versions.0, "h3 ticket keys"))
+            }
         }
-        m.synced_tickets = take rows
+        if names_due {
+            let failed = h3_sync_names(mut m, routes)
+            if list.is_empty(failed) {
+                m.synced_versions = Some(versions)
+            }
+            for name in failed {
+                list.push(mut refused, h3_refused(name, versions.0, "h3 identity"))
+            }
+        }
+        if !list.is_empty(refused) {
+            let mut names: List[String] = list.with_capacity(list.len(refused))
+            for row in refused {
+                list.push(mut names, string.from(row.name))
+            }
+            let known = match view m.sync_fault {
+                Some(fault) => fault.versions == versions && fault.refused == names,
+                None => false,
+            }
+            m
+                .sync_fault = Some(H3SyncFault(
+                versions,
+                tickets: take rows,
+                refused: take names,
+                delay_ns,
+                retry_at: int.saturating_add(host.mono_ns(m.clock), delay_ns),
+            ))
+            if !known {
+                m.unreported = Some(take refused)
+            }
+            h3_report_refusals(mut m)
+            return
+        }
     }
-    let cert_ver = std.https.version(m.edge.certs)
-    let routes_arc = edge_routes_snapshot(m.edge)
-    let route_ver = routes_arc.version
-    if m.synced_versions == Some((cert_ver, route_ver)) {
+    if option.is_some(replace(mut m.sync_fault, None)) {
+        m.unreported = Some(list.new())
+    }
+    h3_report_refusals(mut m)
+}
+
+fn h3_report_refusals(mut m: H3FrontMachine) {
+    let Some(take refused) = replace(mut m.unreported, None) else {
         return
     }
+    let Some(to) = view m.edge.h3_refusals else {
+        return
+    }
+    if let Error(
+        Full(IngressH3Refused(take back)),
+    ) = channel.try_send(to, IngressH3Refused(take refused)) {
+        m.unreported = Some(take back)
+    }
+}
+
+fn h3_sync_tickets(mut m: H3FrontMachine, rows: Arc[List[EdgeTicket]]) -> bool {
+    let mut keys: List[quic.handshake.TicketKey] = list.with_capacity(list.len(rows))
+    let mut whole = true
+    for take key in edge_unwrap_ticket_keys(m.edge, clone(rows)) {
+        let tls.TicketKey(key: take secret_key, issued_at) = take key
+        match quic.handshake.ticket_protector(secret_key) {
+            Ok(
+                take protector,
+            ) => list.push(
+                mut keys,
+                quic.handshake.TicketKey(protector: take protector, issued_at),
+            ),
+            Error(_) => {
+                whole = false
+            },
+        }
+    }
+    if let Error(_) = quic.set_ticket_keys(mut m.ep, take keys) {
+        // The refused set replaces keys that may be retired, so none stay in use.
+        let _ = quic.set_ticket_keys(mut m.ep, list.new())
+        return false
+    }
+    whole
+}
+
+// Offers every routed name its identity. A refused name keeps the identity it had.
+fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> List[String] {
     let ids = std.https.serving_identities(m.edge.certs)
     let mut certs: List[H3CertEntry] = list.with_capacity(list.len(ids))
     for take ident in take ids {
@@ -551,12 +650,13 @@ fn h3_sync_edge(mut m: H3FrontMachine) {
         }
     }
     let mut next_names: List[String] = list.new()
-    for r_idx in 0 .. list.len(routes_arc.items) {
-        let route = routes_arc.items[r_idx]
+    let mut attempted: List[String] = list.new()
+    for r_idx in 0 .. list.len(routes.items) {
+        let route = routes.items[r_idx]
         if let EdgeHttp(..) = route.forward {
             for rname in route.names {
                 if let Some(idx) = h3_choose_identity(certs, rname) {
-                    h3_install_sni(mut m.ep, mut next_names, rname, certs[idx])
+                    h3_install_sni(mut m.ep, mut next_names, mut attempted, rname, certs[idx])
                 }
             }
         }
@@ -565,19 +665,37 @@ fn h3_sync_edge(mut m: H3FrontMachine) {
         for cname in certs[i].names {
             let raw = string.as_bytes(cname)
             if list.len(raw) > 0u64 && raw[0u64] != b'*' {
-                if let Some(EdgeHttp(..)) = edge_route(routes_arc, cname) {
-                    h3_install_sni(mut m.ep, mut next_names, cname, certs[i])
+                if let Some(EdgeHttp(..)) = edge_route(routes, cname) {
+                    h3_install_sni(mut m.ep, mut next_names, mut attempted, cname, certs[i])
                 }
             }
         }
     }
-    for old_name in m.installed_sni {
-        if !h3_string_list_contains(next_names, old_name) {
-            let _ = quic.set_sni_identity(mut m.ep, string.from("h3"), string.from(old_name), None)
+    let mut failed: List[String] = list.new()
+    for take name in take attempted {
+        if !h3_string_list_contains(next_names, name) && !h3_string_list_contains(failed, name) {
+            list.push(mut failed, take name)
         }
     }
+    let mut kept: List[String] = list.new()
+    for take old in replace(mut m.installed_sni, list.new()) {
+        if h3_string_list_contains(next_names, old) {
+            continue
+        }
+        if h3_string_list_contains(failed, old) {
+            list.push(mut kept, take old)
+        } else if let Error(
+            _,
+        ) = quic.set_sni_identity(mut m.ep, string.from("h3"), string.from(old), None) {
+            list.push(mut failed, string.from(old))
+            list.push(mut kept, take old)
+        }
+    }
+    for take name in take kept {
+        list.push(mut next_names, take name)
+    }
     m.installed_sni = take next_names
-    m.synced_versions = Some((cert_ver, route_ver))
+    take failed
 }
 
 fn h3_release_stream_credit(mut conn: H3Conn, mut ep: quic.Endpoint, mut s: H3Stream) {
@@ -1917,6 +2035,8 @@ fn h3_front_machine(
         synced_tickets: arc.new(list.new()),
         synced_versions: None,
         installed_sni: list.new(),
+        sync_fault: None,
+        unreported: None,
         next_serial: 0u64,
         inbox: channel.sender(inbox),
         send_buf: list.with_capacity(H3_DRIVE_BATCH * int.widen(limits.max_mtu)),

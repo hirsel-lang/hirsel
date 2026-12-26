@@ -87,6 +87,11 @@ fn h3_law_udp_opts() -> UdpOptions {
 }
 
 fn h3_law_client_ep(r: Random, max_streams: u64) -> quic.Endpoint {
+    let _ = max_streams
+    h3_law_ep(r, list.new())
+}
+
+fn h3_law_ep(r: Random, take profiles: List[quic.ListenerProfile]) -> quic.Endpoint {
     let ep_cfg = quic.EndpointConfig(
         member: 0u16,
         members: 1u16,
@@ -99,8 +104,7 @@ fn h3_law_client_ep(r: Random, max_streams: u64) -> quic.Endpoint {
         token_key: result.unwrap(secret.seal(b"h3c-token-key", "kdf")),
         limits: quic.EndpointLimits(connections: 4u32, unvalidated: 4u32, datagram_bytes: 0u32),
     )
-    let _ = max_streams
-    result.unwrap(quic.endpoint(r, take ep_cfg, list.new()))
+    result.unwrap(quic.endpoint(r, take ep_cfg, take profiles))
 }
 
 fn h3_law_client_transport(max_streams: u64) -> quic.TransportConfig {
@@ -583,19 +587,69 @@ fn h3_law_multi_sni_setup(
     h3_law_multi_sni_with_kek(kek, names, routes)
 }
 
+fn h3_law_issuer(v: Random) -> std.x509_build.Issuer {
+    let mut public: Bytes = list.with_capacity(65u64)
+    let key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut public))
+    std.x509_build.Issuer(
+        key: take key,
+        public: take public,
+        common_name: string.from("h3 edge law CA"),
+    )
+}
+
+fn h3_law_cert_row(
+    kek: Secret[Bytes],
+    issuer: std.x509_build.Issuer,
+    v: Random,
+    name: String,
+    serial: u64,
+    intermediate_bytes: u64,
+) -> (std.https.Row, Inline[u8, 32]) {
+    let mut public: Bytes = list.with_capacity(65u64)
+    let key = result.unwrap(secret.sign_key(P256, v, "tls_serve sign(p256)", mut public))
+    let mut sans: List[std.x509_build.San] = list.new()
+    list.push(mut sans, Dns(string.from(name)))
+    let mut leaf: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        v,
+        public,
+        serial,
+        string.from(name),
+        sans,
+        option.unwrap(std.time.from_unix_ms(0u64)),
+        option.unwrap(std.time.from_unix_ms(4102444800000u64)),
+    ))
+    let mut chain: Bytes = list.new()
+    result.unwrap(std.pem.write(mut chain, Certificate, leaf, 65536u64))
+    if intermediate_bytes != 0u64 {
+        let mut intermediate: Bytes = list.with_capacity(intermediate_bytes)
+        for _ in 0 .. intermediate_bytes {
+            list.push(mut intermediate, 0u8)
+        }
+        result.unwrap(std.pem.write(mut chain, Certificate, intermediate, 65536u64))
+    }
+    let mut blob: Bytes = list.with_capacity(256u64)
+    let _ = result.unwrap(secret.wrap(kek, key, mut blob))
+    let row = std.https.Row(
+        name: string.from(name),
+        chain: take chain,
+        key_wrap: take blob,
+        kek_gen: 1u32,
+        not_after_ns: 4102444800000000000u64,
+    )
+    (take row, std.sha256.hash(leaf))
+}
+
 fn h3_law_multi_sni_with_kek(
     kek: Secret[Bytes],
     names: List[String],
     routes: List[EdgeFeedRow],
 ) -> (Edge, Bytes, Map[String, Inline[u8, 32]]) waits {
     let v = provide.random(30140u64)
-    let mut ca_public: Bytes = list.with_capacity(65u64)
-    let ca_key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut ca_public))
-    let issuer = std.x509_build.Issuer(
-        key: take ca_key,
-        public: take ca_public,
-        common_name: string.from("h3 edge law CA"),
-    )
+    let issuer = h3_law_issuer(v)
     let mut ca_der: Bytes = list.new()
     result
         .unwrap(std.x509_build.ca_p256(
@@ -614,35 +668,8 @@ fn h3_law_multi_sni_with_kek(
     let mut pins: Map[String, Inline[u8, 32]] = map.new()
     let mut serial = 2u64
     for name in names {
-        let mut public: Bytes = list.with_capacity(65u64)
-        let key = result.unwrap(secret.sign_key(P256, v, "tls_serve sign(p256)", mut public))
-        let mut sans: List[std.x509_build.San] = list.new()
-        list.push(mut sans, Dns(string.from(name)))
-        let mut leaf: Bytes = list.new()
-        result
-            .unwrap(std.x509_build.leaf_p256(
-            mut leaf,
-            issuer,
-            v,
-            public,
-            serial,
-            string.from(name),
-            sans,
-            option.unwrap(std.time.from_unix_ms(0u64)),
-            option.unwrap(std.time.from_unix_ms(4102444800000u64)),
-        ))
-        map.insert(mut pins, string.from(name), std.sha256.hash(leaf))
-        let mut chain: Bytes = list.new()
-        result.unwrap(std.pem.write(mut chain, Certificate, leaf, 65536u64))
-        let mut blob: Bytes = list.with_capacity(256u64)
-        let _ = result.unwrap(secret.wrap(kek, key, mut blob))
-        let row = std.https.Row(
-            name: string.from(name),
-            chain: take chain,
-            key_wrap: take blob,
-            kek_gen: 1u32,
-            not_after_ns: 4102444800000000000u64,
-        )
+        let (take row, pin) = h3_law_cert_row(kek, issuer, v, name, serial, 0u64)
+        map.insert(mut pins, string.from(name), pin)
         result.unwrap(std.https.install(certs, take row, v, 1000u64))
         serial += 1u64
     }
@@ -2910,6 +2937,132 @@ fn front_h3_sni_parity_with_tcp_tls(r: Random, tasks: Tasks) -> Result[(), Strin
     let _ = task.cancel_join(take dir_task)
     h3_sim_env_stop(take env)
     Ok(())
+}
+
+// Bug caught: a renewal the endpoint refuses took the working identity away from every H3
+// client, and nothing reported it. `install` accepts an intermediate that QUIC does not.
+@test
+fn front_h3_refused_renewal_keeps_the_served_identity(tasks: Tasks) -> Result[(), String] waits {
+    let kek = result.unwrap(secret.seal(b"0123456789abcdef0123456789abcdef", "wrap"))
+    let env = h3_sim_env(tasks, 302400u64, 1000000u64)
+    let clock = env.clock
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (take built, _, pins) = h3_law_multi_sni_with_kek(kek, ["web.test"], h3_law_web_routes())
+    let mut edge = take built
+    let (to, refusals): (Sender[IngressEvent], Receiver[IngressEvent]) = channel.new(4u64)
+    edge.h3_refusals = Some(take to)
+    let (
+        take udp,
+        address,
+    ) = result.unwrap(host.udp_bind(env.udp_net, std.net.localhost(443u16), h3_law_udp_opts()))
+    let mut limits = edge_h3_limits()
+    limits.connections_max = 16u32
+    limits.unvalidated_max = 8u32
+    let server = task.spawn(
+        tasks,
+        bytes option.unwrap(edge_h3_task_bytes(limits)),
+        H3EdgeServerJob(
+            socket: take udp,
+            edge: share_edge(edge),
+            directory: share_directory(directory),
+            limits,
+            stop: None,
+            r: provide.random(302401u64),
+            clock,
+            tasks,
+        ),
+        run_h3_law_server,
+    )
+    let served = option.unwrap(map.get(pins, string.from("web.test")))
+    let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+    let connects = scoped fn(seed: u64, pin: Inline[u8, 32]) -> bool waits {
+        result
+            .is_ok(h3_law_connect(
+            env.udp_net,
+            clock,
+            provide.random(seed),
+            address,
+            string.from("web.test"),
+            pin,
+            4u64,
+            deadline,
+        ))
+    }
+    if !connects(302402u64, served) {
+        return Error("the first identity was not served")
+    }
+
+    let v = provide.random(302403u64)
+    let issuer = h3_law_issuer(v)
+    let (take oversized, _) = h3_law_cert_row(kek, issuer, v, "web.test", 3u64, 30000u64)
+    result.unwrap(std.https.install(edge.certs, take oversized, v, 1000u64))
+    if !connects(302404u64, served) {
+        return Error("a refused renewal took the served identity away")
+    }
+    let Ok(IngressH3Refused(rows)) = channel.receive_until(refusals, At(clock, deadline)) else {
+        return Error("a refused renewal was not reported")
+    }
+    if list.len(rows) != 1u64 || rows[0u64].name != "web.test" {
+        return Error("the report does not name the refused identity")
+    }
+    host.sleep_until(clock, int.saturating_add(host.mono_ns(clock), 20000000000u64))
+    if result.is_ok(channel.try_receive(refusals)) {
+        return Error("a retry reported the same refusal again")
+    }
+
+    let (take fitting, renewed) = h3_law_cert_row(kek, issuer, v, "web.test", 4u64, 0u64)
+    result.unwrap(std.https.install(edge.certs, take fitting, v, 1000u64))
+    if !connects(302405u64, renewed) {
+        return Error("a fitting renewal was not served after a refused one")
+    }
+    let Ok(IngressH3Refused(cleared)) = channel.receive_until(refusals, At(clock, deadline)) else {
+        return Error("the refusal was not withdrawn")
+    }
+    if !list.is_empty(cleared) {
+        return Error("a served identity is still reported as refused")
+    }
+    let _ = task.cancel_join(take server)
+    let _ = take directory
+    let _ = task.cancel_join(take dir_task)
+    h3_sim_env_stop(take env)
+    Ok(())
+}
+
+// Bug caught: a failed setter counted as synced, so the same rows were never offered again.
+@test
+fn front_h3_refused_identity_is_retried_after_backoff() waits {
+    let kek = result.unwrap(secret.seal(b"0123456789abcdef0123456789abcdef", "wrap"))
+    let (clock, take control) = provide.clock(1000000u64, 1700000000000u64)
+    let mut hand = take control
+    let (take edge, _, _) = h3_law_multi_sni_with_kek(kek, ["web.test"], h3_law_web_routes())
+    let limits = edge_h3_limits()
+    let (inbox, _held): (Sender[H3FrontInbox], Receiver[H3FrontInbox]) = channel.new(1u64)
+    // An endpoint with no "h3" profile refuses every identity.
+    let mut m = h3_front_machine(
+        edge,
+        None,
+        limits,
+        h3_law_ep(provide.random(302410u64), list.new()),
+        inbox,
+        clock,
+    )
+    h3_sync_edge(mut m)
+    let failed_at = host.mono_ns(clock)
+    assert(option.is_none(m.synced_versions))
+    assert(h3_next_wake(m, failed_at) <= failed_at + EDGE_RETRY_FIRST_NS)
+
+    let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1u64)
+    list.push(
+        mut profiles,
+        quic.ListenerProfile(identity: None, transport: h3_transport_config(limits)),
+    )
+    m.ep = h3_law_ep(provide.random(302411u64), take profiles)
+    h3_sync_edge(mut m)
+    assert(option.is_none(m.synced_versions))
+    core.clock.advance_to(mut hand, failed_at + EDGE_RETRY_FIRST_NS)
+    h3_sync_edge(mut m)
+    assert(option.is_some(m.synced_versions))
+    assert(h3_string_list_contains(m.installed_sni, "web.test"))
 }
 
 // Bug caught: the H3 front retrying a flight the host refused for good. NET-16 refuses a

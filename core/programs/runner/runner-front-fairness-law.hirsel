@@ -2172,6 +2172,102 @@ fn edge_law_orders(
     Ok(take order)
 }
 
+// Bug caught: a client accepted while the link was backlogged was missing from the park
+// count, and a group whose listener was gone exited with that client still held.
+@test
+fn front_held_client_fences_park_and_exit(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
+    let (take bound, address) = result.unwrap(host.listen(n, std.net.localhost(0u16), 4u16))
+    let mut listener = take bound
+    let _client = result.unwrap(host.connect(n, address, until))
+    let (take socket, peer) = result.unwrap(host.accept(mut listener, until))
+    let (notes, _noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let shared = result.unwrap(host.shared_receive(notes, 0u64))
+    let (events, inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut group = edge_transport_loop(
+        tasks,
+        clock,
+        std.http.defaults(),
+        GroupLimits(
+            generation: 1u64,
+            frame: 4096u64,
+            reader_bytes: 4096u64,
+            writer_bytes: 4096u64,
+            scratch: 4096u64,
+        ),
+        result.unwrap(std.router.published_index(list.new())),
+        None,
+        Some(take shared),
+        take events,
+    )
+    let (out, reports): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(1u64)
+    let mut site = place_front_loop(group, take out)
+    assert(send_front_input(mut group, mut site, Sent(1u64)))
+    assert(send_front_input(mut group, mut site, Sent(2u64)))
+    let mut dest = ViaLink(take site)
+    let (permits, _granted): (Sender[FrontPermit], Receiver[FrontPermit]) = channel.new(4u64)
+    let (_, take interrupt) = provide.clock(0u64, 0u64)
+    let mut accept = FrontAcceptState(
+        load: None,
+        last_count: 0u64,
+        permits: take permits,
+        interrupt: take interrupt,
+        network: true,
+        pending: true,
+        parked: false,
+        withdrawn: false,
+        released: false,
+        unlistened: false,
+        needs_ack: false,
+        deadline: 0u64,
+        cut: None,
+        closed: false,
+        held: None,
+        place_closed: false,
+    )
+    let arrival: FrontEvent = AcceptedClient(
+        box.new(NetworkClient(take socket, peer)),
+        host.mono_ns(clock),
+    )
+    assert(dispatch_front_event(mut group, mut dest, mut accept, take arrival))
+    assert(dispatch_front_event(mut group, mut dest, mut accept, PlaceOutput(ParkAccept(1u64))))
+    let (reply, _returned): (Sender[Listener], Receiver[Listener]) = channel.new(1u64)
+    if !dispatch_front_event(mut group, mut dest, mut accept, WithdrawListener(take reply)) {
+        return Error("a parked group refused to give up its listener")
+    }
+    assert(dispatch_front_event(mut group, mut dest, mut accept, ListenerReleased))
+    let mut parked: Option[(u64, u64)] = None
+    let mut reported = 0u64
+    for _ in 0u64 .. 4u64 {
+        if option.is_none(place_front_turn(mut group, mut dest, mut accept)) {
+            return Error("the group exited with an accepted client held")
+        }
+        match channel.try_receive(reports) {
+            Ok(Sent(_)) => {
+                reported += 1u64
+            },
+            Ok(AcceptParked(1u64, heads, sessions)) => {
+                parked = Some((heads, sessions))
+            },
+            Ok(_) => return Error("unexpected report"),
+            Error(_) => {},
+        }
+    }
+    if reported != 2u64 || parked != Some((1u64, 0u64)) {
+        return Error("the park answer did not count the held client")
+    }
+    let ViaLink(take left) = take dest else {
+        return Error("the link destination changed")
+    }
+    let mut site = take left
+    close_place_front(mut group, mut site, take inbox)
+    Ok(())
+}
+
 @test
 fn front_standalone_stalled_clients_preserve_queue_order_and_capacity(
     n: Net,
