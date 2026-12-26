@@ -786,6 +786,247 @@ fn given_back(r: HostRun, n: u32) -> List[u64] {
 
 const REFUSED: u64 = 0x1200000003
 
+type HostTrace {
+    memory: Memory,
+    replies: List[List[u64]],
+    calls: List[(String, List[u64])],
+}
+
+fn traced_call(
+    g: hcompiler.ir.Body,
+    call: hcompiler.ir.CallRow,
+    drops: List[(u32, hcompiler.ir.Body)],
+    mut r: Run,
+    mut trace: HostTrace,
+) {
+    let mut args: List[u64] = []
+    for i in int.widen(call.args.start) .. hcompiler.ir.end(call.args) {
+        let v = match g.args[i] {
+            hcompiler.ir.ByValue(v) => at(r, v),
+            hcompiler.ir.ByAddress(a) => lane_at(g, r, a).0,
+        }
+        list.push(mut args, v)
+    }
+    if let hcompiler.ir.Direct(n) = call.callee {
+        for (index, body) in drops {
+            if n == index {
+                assert(trace_path(body, [], args, mut trace) == Some(0u64))
+                return
+            }
+        }
+        fail("unknown cleanup")
+    }
+    let hcompiler.ir.Import(row: index, ..) = call.callee else {
+        fail("expected import")
+    }
+    let name = clone(rows.table()[int.widen(index)].symbol)
+    let reply = view trace.replies[list.len(trace.calls)]
+    let count: u64 = int.widen(call.results.len)
+    for i in 0u64 .. count {
+        let v = g.pool[int.widen::[u32, u64](call.results.start) + i]
+        map.insert(mut r.vals, v.id, reply[i])
+    }
+    if list.len(reply) > count {
+        assert(name == "hirsel_core_host_dir_entry" && args[3] != 0)
+        for k in count .. list.len(reply) {
+            let addr = args[3] + 8 * (k - count)
+            assert(peek(trace.memory, addr, 8) == 0)
+            poke(mut trace.memory, addr, 8, reply[k])
+        }
+    }
+    list.push(mut trace.calls, (take name, take args))
+}
+
+fn trace_path(
+    g: hcompiler.ir.Body,
+    drops: List[(u32, hcompiler.ir.Body)],
+    inputs: List[u64],
+    mut trace: HostTrace,
+) -> Option[u64] {
+    let mut r = Run(vals: map.new(), faults: 0)
+    let start: u64 = int.widen(g.blocks[0].params.start)
+    for i in 0u64 .. list.len(inputs) {
+        map.insert(mut r.vals, g.pool[start + i].id, inputs[i])
+    }
+    let mut next = 0u64
+    for _ in 0u64 .. list.len(g.blocks) {
+        let block = g.blocks[next]
+        for j in int.widen(block.insts.start) .. hcompiler.ir.end(block.insts) {
+            let inst = g.insts[j]
+            match inst {
+                hcompiler.ir.Place(..) | hcompiler.ir.Tick(..) => {},
+                hcompiler.ir.Locate(result: v, address: a) => {
+                    map.insert(mut r.vals, v.id, lane_at(g, r, a).0)
+                },
+                hcompiler.ir.Store(address: a, value: v) => {
+                    let (p, width) = lane_at(g, r, a)
+                    poke(mut trace.memory, p, width, at(r, v))
+                },
+                hcompiler.ir.Read(result: v, address: a) => {
+                    let (p, width) = lane_at(g, r, a)
+                    map.insert(mut r.vals, v.id, peek(trace.memory, p, width))
+                },
+                hcompiler.ir.Call(call: id) => {
+                    traced_call(g, g.calls[int.widen(id.id)], drops, mut r, mut trace)
+                },
+                _ => step(mut r, inst),
+            }
+        }
+        assert(r.faults == 0)
+        let edge = match block.term {
+            hcompiler.ir.Jump(e) => e,
+            hcompiler.ir.Branch(condition: v, yes: a, no: b) => if at(r, v) != 0 {
+                a
+            } else {
+                b
+            },
+            hcompiler.ir.Switch(value: v, arms: arms, otherwise: other) => {
+                let mut selected = other
+                for i in int.widen(arms.start) .. hcompiler.ir.end(arms) {
+                    if g.arms[i].key == at(r, v) {
+                        selected = g.arms[i].edge
+                    }
+                }
+                selected
+            },
+            hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: Some(b)) => {
+                next = int.widen(b.id)
+                continue
+            },
+            hcompiler.ir.Propagate
+                | hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None) => return None,
+            hcompiler.ir.Return(values) => {
+                if values.len == 0 {
+                    return Some(0)
+                }
+                return Some(at(r, g.pool[int.widen(values.start)]))
+            },
+            _ => fail("unexpected exit"),
+        }
+        next = int.widen(g.edges[int.widen(edge.id)].target.id)
+    }
+    fail("host call did not return")
+}
+
+fn host_probe(text: String) -> core_direct.Unit {
+    let groups = source_normalized(text, 1)
+    let row = view groups[0][0]
+    assert(row.function == 0)
+    let _ = verified_source(row, false)
+    cleanup_unit(row.body)
+}
+
+@test
+fn scoped_directory_closes_once_on_each_exit() {
+    let unit = host_probe(
+        #|fn probe(d: Dir, name: String) -> u64 waits {
+        #|    let Ok(take root) = host.open_scoped(host.read_only(d), name) else { return 1 }
+        #|    let Ok(info) = host.stat_in(root, name) else { return 2 }
+        #|    let Symlink = info.kind else { return 3 }
+        #|    if info.size != 83 { return 4 }
+        #|    if info.inode != 97 { return 5 }
+        #|    if info.dev != 17 { return 6 }
+        #|    if info.modified_ns != -33 { return 7 }
+        #|    info.blocks
+        #|}
+        #|fn main(d: Dir) waits { let _ = probe }
+        #|
+        ,
+    )
+    let handle = 0x0400000000002301u64
+    let cases: List[
+        (u64, u64, u64, Option[u64]),
+    ] = [(0, 0, 0, Some(99)), (0, REFUSED, 0, Some(2)), (0, 0, 1, None), (REFUSED, 0, 0, Some(1))]
+    for (open_error, error, status, expected) in cases {
+        let mut trace = HostTrace(
+            memory: Memory(bytes: map.new()),
+            replies: [
+                [handle, open_error, 0, 0],
+                [0, error, 0, status, 2, 83, 99, 97, 17, ~32u64],
+                [],
+            ],
+            calls: [],
+        )
+        assert(trace_path(unit.graph, unit.drops, [GIVEN, REPLY], mut trace) == expected)
+        assert(
+            trace.calls[0]
+                == ("hirsel_core_host_dir_entry", [247u64, 0x4000000000005000, REPLY, 0, 0]),
+        )
+        if open_error != 0 {
+            assert(list.len(trace.calls) == 1)
+        } else {
+            assert(list.len(trace.calls) == 3)
+            let (name, args) = view trace.calls[1]
+            assert(name == "hirsel_core_host_dir_entry")
+            assert(list.slice(args, 0, 3) == [252u64, handle, REPLY])
+            assert(list.len(args) == 5 && args[4] == 0)
+            assert(trace.calls[2] == ("hirsel_core_hostfile_drop", [handle]))
+        }
+    }
+}
+
+@test
+fn releasing_a_proc_consumes_it_and_returns_usage() {
+    let unit = host_probe(
+        #|fn probe(take p: Proc) -> u64 waits { exec.release(take p) }
+        #|fn main(e: Exec) waits { let _ = probe }
+        #|
+        ,
+    )
+    let child = 0xa000000000000020u64
+    let usage = 0x123456789abcu64
+    let cases: List[(u64, Option[u64])] = [(0, Some(usage)), (1, None)]
+    for (status, expected) in cases {
+        let mut trace = HostTrace(
+            memory: Memory(bytes: map.new()),
+            replies: [[usage, 0, 0, status]],
+            calls: [],
+        )
+        poke(mut trace.memory, GIVEN, 8, child)
+        assert(trace_path(unit.graph, unit.drops, [GIVEN], mut trace) == expected)
+        assert(trace.calls == [("hirsel_core_exec_wait", [child, 2, 0, 0, 0])])
+    }
+}
+
+@test
+fn scoped_children_files_and_listings_use_the_scoped_handle() {
+    for (
+        host,
+        request,
+        lane,
+    ) in [(308u16, 248u64, 136u8), (309u16, 249u64, 102u8), (310u16, 250u64, 119u8)] {
+        let mut op: Bytes = [22]
+        list.put_word_le(mut op, host)
+        let inputs: Bytes = if host == 310 {
+            [9, 9, 0]
+        } else {
+            [9, 0]
+        }
+        let body = runtime_body(op, inputs, [lane, 6, 8, 9, 9])
+        for error in [0u64, REFUSED] {
+            let r = host_run(body, GIVEN, [REPLY, error, 0, 0], map.new())
+            assert(r.args == [request, GIVEN, SLOT_BASE, 0, 0])
+            let held = if error == 0 {
+                REPLY
+            } else {
+                0
+            }
+            assert(given_back(r, 5) == [held, error & 255, error >> 32, 0, REPLY])
+        }
+    }
+    let listing = runtime_body([22, 54, 1], [0, 9, 0], [119, 6, 8, 9, 9])
+    let absent = host_run(listing, 0, [REPLY, 0, 0, 0], map.new())
+    assert(absent.args == [250u64, SLOT_BASE, 0, 0, 0])
+    let next = runtime_body([22, 57, 1], [9, 0], [9, 6, 8, 9])
+    let entry = host_run(next, GIVEN, [1066, 0, 0, 0], map.new())
+    assert(entry.args == [253u64, GIVEN, SLOT_BASE, 0, 0])
+    assert(given_back(entry, 4) == [1066u64, 0, 0, 0])
+    let stat = runtime_body([22, 55, 1], [9, 9], [9, 6, 8, 5, 6, 9, 9, 9])
+    let denied = host_run(stat, GIVEN, [REPLY, REFUSED, 42, 0], map.new())
+    assert(denied.args == [251u64, GIVEN, GIVEN, SLOT_BASE, 0])
+    assert(given_back(denied, 8) == [0u64, 3, 18, 0, 0, 0, 0, 0])
+}
+
 @test
 fn executable_paths_append_only_a_complete_reply() {
     let mut op: Bytes = [22]
