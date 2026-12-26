@@ -874,9 +874,18 @@ fn typed_primitive(
     } else {
         0u64
     }
+    let gives = code == closed.NATIVE_MEMBER && typed_operands(m, c, e)
+    let mut cuts: List[u64] = [0]
+    let mut homes: List[Option[Place]] = ir.empty_list()
     for j in start .. n {
         let a = args[j]
         let u: u64 = int.widen(a.id)
+        if gives && a.is_place && modes[j] == 2 {
+            ir.push(mut homes, Some(typed_home(mut l, places[u])))
+            ir.push(mut cuts, list.len(values))
+            continue
+        }
+        ir.push(mut homes, None)
         if a.is_place {
             let p = places[u]
             if code == closed.NATIVE_FORMAT {
@@ -937,6 +946,7 @@ fn typed_primitive(
         } else if a.id != check.NONE {
             ir.push(mut values, vs[u])
         }
+        ir.push(mut cuts, list.len(values))
     }
     let out: List[
         ir.ValueId,
@@ -1125,7 +1135,9 @@ fn typed_primitive(
             places[int.widen(args[n].id)].length = Some(size)
         }
         let inline = types.inline_parts(c.tys, first)
-        let result: Values = if kind == check.CODE_REVISION || kind == check.CODE_IDENTITY {
+        let result: Values = if gives {
+            typed_operand_call(m, c, mut l, e, source_args, values, cuts, homes, modes, t)?
+        } else if kind == check.CODE_REVISION || kind == check.CODE_IDENTITY {
             descriptor_values(m, c, mut l, e, values)?
         } else if kind == check.DECIMAL_CALL {
             let ops = ir.decimal_ops()
@@ -2013,6 +2025,133 @@ pkg fn typed_handle(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
         "cred" => op == "fetch",
         _ => false,
     }
+}
+
+// Whether the emitter of call `e` reads its arguments as `Operand`s. It then owns each argument
+// that moves into it.
+pkg fn typed_operands(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    if kind == check.TELEMETRY
+        || kind == check.TELEMETRY_DIMS
+        || kind == check.CT_CALL
+        || kind == check.STDIN_TRY_READ
+        || kind == check.STDIN_TERMINAL
+        || kind == check.TERMINAL_QUERY
+        || kind == check.FAIL_CAUSES {
+        return true
+    }
+    if kind == check.SIMD_CALL {
+        return library_member(m, e, "simd", "aes_round") || library_member(m, e, "simd", "clmul")
+    }
+    if kind != check.LIBRARY_CALL
+        && kind != check.HANDLE_CALL
+        && kind != check.HANDLE_TAKE
+        && kind != check.CONNECTION_NEW
+        && kind != check.STREAM_PROVIDER {
+        return false
+    }
+    let Some((q, n)) = check.handle_call_target(m, e.index) else {
+        return kind == check.HANDLE_CALL
+    }
+    let unit = check.token_text(m, q)
+    let name = check.token_text(m, n)
+    !typed_handle(m, e)
+        && !typed_provision(m, e)
+        && !tail_constructor(m, e)
+        && !spawn_member(m, e)
+        && c.target[at] != types.CLOCK
+        && match unit {
+            "arc" | "rc" => !check.listed(" new share try_unwrap ", name),
+            "task" => name != "join",
+            "code" => false,
+            "string" => name != "rsplit_once" && name != "push_base64",
+            "crc32c" => name != "update",
+            "crc32" => name != "update_bytes",
+            _ => true,
+        }
+}
+
+fn typed_operand_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    source_args: source.syntax.Range,
+    values: List[ir.ValueId],
+    cuts: List[u64],
+    homes: List[Option[Place]],
+    modes: Bytes,
+    ty: u32,
+) -> Result[Values, String] {
+    let mut operands: List[Operand] = ir.empty_list()
+    let mut at = 0u64
+    for k in check.low(source_args) .. check.high(source_args) {
+        let x = m.args[k].value
+        let t = type_at(c, x)
+        let empty = t == types.UNIT || t == types.NEVER
+        if !empty && at + 1 >= list.len(cuts) {
+            return Error("missing call operand")
+        }
+        ir.push(
+            mut operands,
+            Operand(
+                site: x.index,
+                depth: list.len(l.exits),
+                owned: !empty && modes[at] == 1,
+                place: if empty {
+                    None
+                } else {
+                    homes[at]
+                },
+                values: if empty {
+                    ir.empty_list()
+                } else {
+                    slice(values, cuts[at], cuts[at + 1] - cuts[at])
+                },
+            ),
+        )
+        if !empty {
+            at += 1
+        }
+    }
+    if at + 1 != list.len(cuts) {
+        return Error("extra call operand")
+    }
+    // A failure first releases what the emitter holds, then continues at the caller's cleanup.
+    let handler = l.fail
+    let prior = l.propagate
+    if handler != None || !list.is_empty(l.scope) {
+        let next = fail_block(mut l)
+        l.propagate = Some(next)
+    }
+    l.fail = None
+    let depth = replace(mut l.depth, NO_MARK)
+    let scope = replace(mut l.scope, ir.empty_list())
+    let cleanup = replace(mut l.cleanup, ir.empty_list())
+    let propagations = replace(mut l.propagations, ir.empty_list())
+    let outer = replace(mut l.operands, take operands)
+    let result = call_expr(m, c, mut l, e, source_args)
+    if let Ok(out) = view result {
+        if l.cur != None {
+            finish_call_writes(m, c, mut l, 0)
+            if let Some(v) = view out && !list.is_empty(l.scope) {
+                l.owned = true
+                close_result(m, c, mut l, 0, ty, v)
+            }
+        }
+        release_holds(m, c, mut l, 0)
+    }
+    l.operands = take outer
+    l.scope = take scope
+    l.cleanup = take cleanup
+    l.propagations = take propagations
+    l.depth = depth
+    l.fail = handler
+    if handler != None || !list.is_empty(l.scope) {
+        l.propagate = prior
+    }
+    result
 }
 
 fn typed_service(
