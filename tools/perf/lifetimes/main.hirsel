@@ -1,0 +1,203 @@
+type Window {
+    start: u64,
+    end: u64,
+}
+
+type Receipt {
+    text_bytes: u64,
+    status: u64,
+    rate: u64,
+    lost: u64,
+    digest: String,
+}
+
+type Live {
+    site: u64,
+    start: u64,
+    size: u64,
+}
+
+type Row {
+    site: u64,
+    byte_ns: u64,
+    allocated: u64,
+    later_frees: u64,
+    later_bytes: u64,
+    censored: u64,
+}
+
+fn add(mut total: u64, n: u64) -> Result[(), String] {
+    let Some(sum) = int.checked_add(total, n) else {
+        return Error("site total exceeds u64")
+    }
+    total = sum
+    Ok(())
+}
+
+fn count(
+    mut sites: Map[u64, u64],
+    mut rows: List[Row],
+    w: Window,
+    a: Live,
+    release: Option[u64],
+) -> Result[(), String] {
+    let stop = option.unwrap_or(release, w.end)
+    if a.start >= w.end || (a.start < w.start && stop <= w.start) {
+        return Ok(())
+    }
+    let next = list.len(rows)
+    let i = std.map.get_or_insert(mut sites, a.site, next) ?=> |_| "too many sites"
+    if i == next {
+        list.push(
+            mut rows,
+            Row(
+                site: a.site,
+                byte_ns: 0,
+                allocated: 0,
+                later_frees: 0,
+                later_bytes: 0,
+                censored: 0,
+            ),
+        )
+    }
+    if a.start >= w.start {
+        add(mut rows[i].allocated, a.size)?
+    }
+    let duration = order.min(stop, w.end) - order.max(a.start, w.start)
+    let Some(area) = int.checked_mul(a.size, duration) else {
+        return Error("byte-nanoseconds exceed u64")
+    }
+    add(mut rows[i].byte_ns, area)?
+    match release {
+        None => add(mut rows[i].censored, a.size)?,
+        Some(t) if t >= w.end => {
+            rows[i].later_frees += 1
+            add(mut rows[i].later_bytes, a.size)?
+        },
+        _ => (),
+    }
+    Ok(())
+}
+
+const TAG: u64 = 0x8000000000000000
+
+fn valid_class(size: u64, kind: u64) -> bool {
+    if size % 16 != 0 {
+        return false
+    }
+    if size <= 2048 {
+        return kind == size / 16
+    }
+    if size > 262144 {
+        return kind == 255
+    }
+    let shift: u64 = int.widen(60u32 - int.leading_zeros(size - 1))
+    let minimum = 57 + 8 * shift + ((size - 1) >> int.narrow(shift))
+    minimum <= kind && kind <= order.min(184u64, minimum + 8)
+}
+
+fn measure(data: Bytes, r: Receipt, w: Window) -> Result[List[Row], String] {
+    if r.status != 0 || r.rate != 1 || r.lost != 0 {
+        return Error("need successful, unsampled capture without loss")
+    }
+    if list.len(data) == 0 || list.len(data) % 40 != 0 || std.sha256.hex(data) != r.digest {
+        return Error("missing, incomplete or changed allocation stream")
+    }
+    let first: u64 = list.word_le(data, 0)
+    let last: u64 = list.word_le(data, list.len(data) - 40)
+    if w.start < first || w.start >= w.end || w.end > last {
+        return Error("need a positive window inside the observed timestamps")
+    }
+    let mut live: Map[u64, Live] = map.new()
+    let mut sites: Map[u64, u64] = map.new()
+    let mut rows: List[Row] = []
+    let mut previous = first
+    for i in 0u64 .. list.len(data) / 40 {
+        let at = i * 40
+        let t: u64 = list.word_le(data, at)
+        let addr: u64 = list.word_le(data, at + 8)
+        let size: u64 = list.word_le(data, at + 16)
+        let kind: u64 = list.word_le(data, at + 24)
+        let pc: u64 = list.word_le(data, at + 32)
+        if t < previous || addr == 0 || addr % 16 != 0 || pc < TAG {
+            return Error("invalid native observation \(i)")
+        }
+        previous = t
+        if kind == 256 {
+            if size != 256 {
+                return Error("invalid native release \(i)")
+            }
+            let Some(a) = map.remove(mut live, addr) else {
+                return Error("unmatched release \(i)")
+            }
+            count(mut sites, mut rows, w, a, Some(t))?
+        } else {
+            if !valid_class(size, kind)
+                || pc == TAG
+                || pc - TAG > r.text_bytes
+                || map.contains(live, addr) {
+                return Error("invalid allocation or unsupported stream at \(i)")
+            }
+            map.insert(mut live, addr, Live(site: pc - TAG - 1, start: t, size: size))
+        }
+    }
+    for (_, a) in live {
+        count(mut sites, mut rows, w, a, None)?
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: Row, b: Row) -> Order {
+            std.order.then(order.compare(b.byte_ns, a.byte_ns), order.compare(a.site, b.site))
+        },
+    )
+    Ok(take rows)
+}
+
+fn mean_live(row: Row, w: Window) -> f64 {
+    float.from_int(row.byte_ns) / float.from_int(w.end - w.start)
+}
+
+fn number(argv: Args, i: u64) -> Result[u64, String] {
+    Ok(
+        int.parse::[u64](option.unwrap(args.get(argv, i)))
+            ?=> |_| "expected decimal integer at argument \(i + 1)",
+    )
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    if args.len(argv) != 8 {
+        return Error(
+            "usage: lifetimes NAME START_NS END_NS TEXT_BYTES EXIT RATE LOST SHA256 < events",
+        )
+    }
+    let name = option.unwrap(args.get(argv, 0))
+    if string.is_empty(string.trim(name))
+        || string.contains(name, "\t")
+        || string.contains(name, "\n")
+        || string.contains(name, "\r") {
+        return Error("invalid window name")
+    }
+    let w = Window(start: number(argv, 1)?, end: number(argv, 2)?)
+    let r = Receipt(
+        text_bytes: number(argv, 3)?,
+        status: number(argv, 4)?,
+        rate: number(argv, 5)?,
+        lost: number(argv, 6)?,
+        digest: clone(option.unwrap(args.get(argv, 7))),
+    )
+    let mut data: Bytes = []
+    std.io.read_all(input, mut data) ?=> |_| "cannot read allocation stream"
+    let rows = measure(data, r, w)?
+    let mut report = string.from(
+        "window\tstart_ns\tend_ns\ttext_offset\tbyte_ns\tmean_live_bytes\tallocated_bytes\tlater_frees\tlater_bytes\tcensored_bytes\n",
+    )
+    for row in rows {
+        let mean = mean_live(row, w)
+        let site = std.hex.encode_u64_padded(row.site, 1)
+        string.push(
+            mut report, "\(name)\t\(w.start)\t\(w.end)\t0x\(site)\t\(row.byte_ns)\t\(mean)\t\(row.allocated)\t\(row.later_frees)\t\(row.later_bytes)\t\(row.censored)\n",
+        )
+    }
+    stdout.write(out, report) ?=> |_| "cannot write report"
+    Ok(())
+}
