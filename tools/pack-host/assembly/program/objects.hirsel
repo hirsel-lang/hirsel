@@ -162,7 +162,13 @@ fn facts_of(release: packed.admit_serving.Release) -> RecipeFacts {
             mut bindings,
             platform.launcher.Binding(
                 kind: p.kind,
-                slot: int.narrow(p.index),
+                // The Places service addresses these handles by entry position.
+                slot: int.narrow(
+                    match p.kind {
+                        Places | Ref => i,
+                        _ => p.index,
+                    },
+                ),
                 param: clone(p.name),
                 values: clone(p.values),
                 policy: None,
@@ -334,12 +340,31 @@ fn admit_job(
     if approval.recording {
         return Error(Denied("assembly requires a recording shell"))
     }
+    let mut publish: Option[Publication] = None
+    let mut rows: List[places.PinRow] = []
+    if let Template(_, image_bytes, _) = view input {
+        let Some(limits) = view approval.publish else {
+            return Error(Denied("missing publication limits"))
+        }
+        publish = Some(Publication(image_bytes, wall_ms: limits.wall_ms))
+        let worker = option.unwrap(map.get(a.workers, id.attempt))
+        let Some(submitted) = view worker.submission else {
+            return Error(Invalid("missing template submission"))
+        }
+        rows = approved_pins(submitted)?
+    }
     let (root, d) = match view input {
-        Compile(tree) => {
+        Compile(tree) | Template(tree, ..) => {
             if option.is_some(tree.gate) {
-                return Error(GateLost("law gate unavailable"))
+                gate_authority(tree.tree)?
             }
-            let pin = publish_source(ctx, scratch, tree.tree, until)?
+            let end = child_deadline(ctx, until, publish)
+            let built = publish_source(ctx, scratch, tree.tree, end)
+            child_time(ctx, end, until, publish, BuildChild)?
+            let pin = (take built)?
+            if option.is_some(tree.gate) {
+                law_gate(ctx, scratch, tree.tree, until, publish)?
+            }
             (pin, host.open_dir(ctx.root, "\(scratch)/code") ?=> |_| Invalid("missing publication"))
         },
         Local(key) => {
@@ -353,10 +378,23 @@ fn admit_job(
     }
     check_time(ctx, until, "verification")?
     let release = checked(d, root) ?=> |why| Invalid(take why)
-    if let Compile(tree) = view input {
+    if let Compile(tree) | Template(tree, ..) = view input {
         check_requested(tree.tree, facts_of(release).grants)?
     }
-    accept(ctx, mut s, mut a, mut ready, uploads, id, release, approval, until, scratch)
+    accept(
+        ctx,
+        mut s,
+        mut a,
+        mut ready,
+        uploads,
+        id,
+        release,
+        approval,
+        until,
+        scratch,
+        take publish,
+        take rows,
+    )
 }
 
 fn accept(
@@ -370,6 +408,8 @@ fn accept(
     approval: Approvals,
     until: u64,
     scratch: String,
+    take publish: Option[Publication],
+    take rows: List[places.PinRow],
 ) -> Result[Option[Event], Failure] waits {
     let root = release.root
     for grant in release.candidate.recipe.launch.grants {
@@ -382,13 +422,27 @@ fn accept(
     }
     let display = admission.publication.foreign_display(release.candidate.recipe, root)
         ?=> |e| Invalid(admission.publication.publication_error(e))
-    let f = facts_of(release)
+    let mut f = facts_of(release)
+    let worker = option.unwrap(map.get(a.workers, id.attempt))
+    if let Some(tree) = worker.gate {
+        f
+            .gate = Some(platform.launcher.Green(
+            tree: raw_hash(tree),
+            root: raw_hash(root),
+            toolchain: raw_hash(ctx.toolchain),
+        ))
+    }
+    let evidence = if let Some(submitted) = view worker.submission {
+        Some(root_evidence(submitted, root, ctx.toolchain, take rows))
+    } else {
+        None
+    }
     let old = previous(ctx, approval.old) ?=> |why| Invalid(take why)
     let report = summary(
         f,
         old,
         approval,
-        false,
+        option.is_some(publish),
         scoped fn(raw: Bytes) -> Result[Option[u64], String] {
             let evidence: runner.SizingEvidence = read(raw)?
             match view evidence {
@@ -416,8 +470,12 @@ fn accept(
     if now >= until {
         return Error(Invalid("admission deadline passed"))
     }
-    map.insert(mut ready, id.serial, Ready(root, size, width: f.n_place, packed, deadline: until))
-    Ok(verified(mut a, id, now, root, take report, take display, None))
+    map.insert(
+        mut ready,
+        id.serial,
+        Ready(root, size, width: f.n_place, packed, deadline: until, publish: take publish),
+    )
+    Ok(verified(mut a, id, now, root, take report, take display, take evidence))
 }
 
 fn evidence_hash(doc: std.json.Json, field: String) -> Option[Hash] {
@@ -491,13 +549,12 @@ fn assemble(
     describe: bool,
 ) -> Result[Event, Failure] waits {
     let start = host.mono_ns(ctx.clock)
+    let end = child_deadline(ctx, r.deadline, r.publish)
     if r.packed {
-        let (key, digest, record, image) = packed_image(ctx, r) ?=> |why| Unassembled(take why)
-        let description = if describe {
-            Some(describe_image(ctx, r, digest, image) ?=> |why| Unassembled(take why))
-        } else {
-            None
-        }
+        let built = packed_image(ctx, r, end)
+        child_time(ctx, end, r.deadline, r.publish, BuildChild)?
+        let (key, digest, record, image) = (take built) ?=> |why| Unassembled(take why)
+        let description = inspect_image(ctx, r, digest, image, describe)?
         reserve_objects(mut s, id.attempt, [key, digest])
         publish_assembly(
             ctx.root,
@@ -516,6 +573,15 @@ fn assemble(
             std_lowered: 0,
         )
         if let Some(take raw) = take description {
+            if option.is_some(r.publish) {
+                return Ok(PublishAssembled(
+                    id.attempt,
+                    raw_hash(key),
+                    list.len(image),
+                    r.size,
+                    take raw,
+                ))
+            }
             return Ok(DescribedAssembly(
                 id.attempt,
                 raw_hash(key),
@@ -536,8 +602,8 @@ fn assemble(
         ))
     }
     let path = "\(scratch)/image"
-    let reply = ctx.compiler(
-        r.deadline,
+    let linked = ctx.compiler(
+        end,
         "assembly",
         [
             "build",
@@ -549,7 +615,16 @@ fn assemble(
             clone(path),
             "--json",
         ],
-    )?
+    )
+    child_time(ctx, end, r.deadline, r.publish, BuildChild)?
+    let reply = (take linked)?
+    if let Some(p) = view r.publish {
+        let info = host.stat(ctx.root, path)
+            ?=> |_| Unassembled("cannot inspect dedicated executable")
+        if info.size > p.image_bytes {
+            return Error(ImageFull(p.image_bytes))
+        }
+    }
     let data = get(ctx.root, path, 268435456) ?=> |why| Unassembled(take why)
     if list.len(data) < 64 || list.slice(data, 0, 4) != b"\x7fELF" || data[16] != 3 {
         return Error(Unassembled("compiler did not link a dedicated executable"))
@@ -560,6 +635,7 @@ fn assemble(
             "dedicated image or link plan differs from the installed compiler",
         ))
     }
+    let description = inspect_image(ctx, r, digest, data, false)?
     let mut record = raw_hash(r.root)
     for pin in [fingerprint, digest, link] {
         list.append(mut record, inline.as_list(pin))
@@ -581,6 +657,9 @@ fn assemble(
             check_time(ctx, r.deadline, "assembly")
         },
     )?
+    if let Some(take raw) = take description {
+        return Ok(PublishAssembled(id.attempt, raw_hash(key), list.len(data), r.size, take raw))
+    }
     let work = platform.launcher.Work(
         app_partitions_lowered: 0,
         installed_object_reads: 0,
@@ -654,6 +733,8 @@ fn run_job(
                 t.approval,
                 t.deadline,
                 t.scratch,
+                None,
+                [],
             )
         },
         take other => run_local(
@@ -732,7 +813,7 @@ fn run_local(
     if result.is_err(std.dir.remove_all(ctx.root, scratch)) {
         return Error(Unassembled("cannot remove private scratch"))
     }
-    if let Ok(Some(Assembled(..) | DescribedAssembly(..))) = view response {
+    if let Ok(Some(Assembled(..) | DescribedAssembly(..) | PublishAssembled(..))) = view response {
         let _ = cancel(mut a, job.id.attempt)
     }
     take response

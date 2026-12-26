@@ -1045,7 +1045,7 @@ fn assembler_answers(
         map.insert(
             mut w.ready,
             job.id.serial,
-            Ready(root, size: 1, width: 1048576, packed: false, deadline: until),
+            Ready(root, size: 1, width: 1048576, packed: false, deadline: until, publish: None),
         )
         let report = platform.launcher.Summary(
             root_limit: 1048576,
@@ -1557,11 +1557,15 @@ fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String]
         )
         return Ok(encoded(reply))
     }
-    assert(verb == "describe-packed")
     let request: packed.cli.DescribeRequest = read(data)?
-    assert(request.release.root == root && request.release.packed && request.n_place == 64)
-    assert(packed.hirsel_mod.read(request.image)?.header.coreir == root)
-    assert(packed.hirsel_mod.digest(request.image) == request.digest)
+    assert(request.release.root == root && request.n_place == 64)
+    if request.release.packed {
+        assert(verb == "describe-packed")
+        assert(packed.hirsel_mod.read(request.image)?.header.coreir == root)
+        assert(packed.hirsel_mod.digest(request.image) == request.digest)
+    } else {
+        assert(verb == "describe-executable" && list.is_empty(request.image))
+    }
     let description = runner.Describe(
         digest: raw_hash(request.digest),
         target: "x86_64-unknown-linux-gnu",
@@ -1823,4 +1827,320 @@ pub fn packed_fixture_request(d: Dir, out: Stdout) -> Result[(), Exit] waits {
     let request = result.unwrap(packed_request(d, r, [0; 32], [0; 32]))
     result.unwrap(stdout.write_bytes(out, request))
     Ok(())
+}
+
+type TemplateCase: key =
+    DedicatedSite
+    | PackedSite
+    | FailingLaw
+    | ForbiddenLaw
+    | PlainProgram
+    | Oversize
+    | OperatorGate
+    | NoWallTime
+    | UnapprovedPin
+
+fn publish_case(tasks: Tasks, mode: TemplateCase) waits {
+    let c = if mode == PlainProgram {
+        let objects = fixture(false)
+        hcompiler.release.Publication(root: objects[2].digest, objects: take objects)
+    } else {
+        place_case(mode != PackedSite)
+    }
+    let (clock, hand) = provide.clock(0, 1000)
+    let (root, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let mut tree = member(".", "grants: Some([])", "", [])
+    let pin = std.digest.to_hex([1; 32])
+    let lock = if mode == UnapprovedPin {
+        "pkg_v1.Lock(packages: [(\"local/app@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: [\"example.org/json@1\"])), (\"example.org/json@1\", LockRow(kind: Published(version: \"1.0.0\", root: \"sha256:\(pin)\", source: Store), edges: []))])"
+    } else {
+        "pkg_v1.Lock(packages: [(\"local/app@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: []))])\n"
+    }
+    if mode == ForbiddenLaw {
+        tree.files[0]
+            .content =
+            b"pkg_v1.Package(tests: Some(Tests(grants: [Tasks], runs: [(\"a\", TestRun(grant_change: Some(Add([Process]))))])))"
+    }
+    list.push(
+        mut tree.files,
+        places.TreeFile(path: "hirsel.lock", content: string.into_bytes(take lock)),
+    )
+    let ctx = Context(
+        root,
+        clock,
+        tasks,
+        compiler: scoped fn(
+            _: u64,
+            phase: String,
+            words: List[String],
+        ) -> Result[String, Failure] waits {
+            assert(mode != ForbiddenLaw && mode != UnapprovedPin && mode != NoWallTime)
+            if phase == "law check" {
+                assert(words == ["check", clone(words[1]), "--frozen"])
+                assert(result.is_ok(host.stat(root, "\(words[1])/hirsel.lock")))
+                return Ok("")
+            }
+            if phase == "law gate" {
+                assert(words == ["test", clone(words[1]), "--all", "--frozen", "--json"])
+                let report = if mode == FailingLaw {
+                    "{\"result\":{\"passed\":false,\"tests\":[{\"definition\":\"bad\",\"passed\":false,\"status\":101}]}}"
+                } else {
+                    "{\"result\":{\"passed\":true,\"tests\":[]}}"
+                }
+                law_report(
+                    report,
+                    if mode == FailingLaw {
+                        1
+                    } else {
+                        0
+                    },
+                )?
+                return Ok(take report)
+            }
+            if phase == "assembly" {
+                return Ok(linked_image(root, words, true) ?=> |why| Unassembled(take why))
+            }
+            assert(phase == "publication")
+            let Some(at) = list.position(
+                words,
+                fn(word: String) -> bool {
+                    word == "--code-store"
+                },
+            ) else {
+                return Error(Unassembled("the worker named no code store"))
+            }
+            let code = std.dir.create_dir_all(root, words[at + 1])
+                ?=> |_| Unassembled("cannot create the code store")
+            for object in c.objects {
+                put(
+                    code,
+                    object_path(object.kind, object.digest),
+                    upload_object(c, raw_hash(object.digest)),
+                )
+                    ?=> |why| Unassembled(take why)
+            }
+            Ok(std.digest.to_hex(c.root))
+        },
+        packed: scoped fn(_: u64, verb: String, take data: Bytes) -> Result[Bytes, String] waits {
+            assert(mode != Oversize)
+            packed_answer(c.root, verb, data)
+        },
+        toolchain: [0; 32],
+        packed_compiler: [0; 32],
+        log: scoped fn(_: String) waits {},
+        observe: scoped fn(
+            _: AdmissionPoint,
+            _: Attempt,
+            _: Reservations,
+            _: Transfers,
+            _: List[ObjectKey],
+        ) waits {},
+    )
+    let mut s = session()
+    let mut a = admissions(limits())
+    let mut packages = packages()
+    let mut ready: Map[u64, Ready] = map.new()
+    let mut uploads = Transfers(rows: map.new())
+    let mut allowed = approval()
+    allowed
+        .publish = Some(platform.launcher.PublishLimits(
+        cpu_seconds: 60,
+        memory_bytes: 1073741824,
+        wall_ms: if mode == NoWallTime {
+            0
+        } else {
+            30000
+        },
+    ))
+    let id = attempt(78)
+    let size = if mode == Oversize {
+        63u64
+    } else {
+        67108864u64
+    }
+    let input: platform.launcher.Input = if mode == OperatorGate {
+        Source(encoded(tree), true)
+    } else {
+        HubSource(
+            encoded(tree),
+            size,
+            if mode == UnapprovedPin {
+                [[1; 32]]
+            } else {
+                []
+            },
+        )
+    }
+    let done = result
+        .unwrap(perform(
+        ctx,
+        mut s,
+        mut a,
+        mut packages,
+        mut ready,
+        mut uploads,
+        Admit(
+            platform.launcher.Group(name: "place", incarnation: 1),
+            id,
+            take input,
+            take allowed,
+            60000,
+        ),
+    ))
+    assert(list.len(done) == 1)
+    match view done[0] {
+        PublishAdmitted(owner, hash, report, evidence) => {
+            assert(mode == PackedSite || mode == DedicatedSite || mode == Oversize)
+            assert(
+                owner == id && hash == raw_hash(c.root) && inline.as_list(evidence.recipe) == hash,
+            )
+            let green = option.unwrap(clone(report.gate))
+            let manifest = result
+                .unwrap(open_source(encoded(tree), true, true, limits().source, []))
+            assert(green.root == hash && green.tree == raw_hash(option.unwrap(manifest.gate)))
+            assert(
+                green.toolchain == raw_hash(ctx.toolchain)
+                    && evidence.toolchain == std.sha256.hash(green.toolchain),
+            )
+            assert(evidence.lock == std.sha256.hash(tree.files[2].content) && evidence.rules == 1)
+            let seat = platform.launcher.Seat(endpoint: "", aws_region: "", bucket: "", prefix: "")
+            let prefix = platform.launcher.CodePrefix(seat: take seat, prior: [])
+            let reply = result
+                .unwrap(perform(
+                ctx,
+                mut s,
+                mut a,
+                mut packages,
+                mut ready,
+                mut uploads,
+                Assemble(id, Some(take prefix)),
+            ))
+            if mode == Oversize {
+                let AdmissionFailed(_, ImageFull(63)) = view reply[0] else {
+                    fail("oversize image")
+                }
+            } else {
+                let CodeListed(_, _, Some(head)) = view reply[0] else {
+                    fail("missing listing")
+                }
+                let PublishAssembled(built, key, bytes_used, recipe_len, raw) = view reply[1] else {
+                    fail("missing template")
+                }
+                let record = result.unwrap(read_record(root, result.unwrap(hash_of(key))))
+                let description = result.unwrap(runner.decode_description(raw))
+                assert(built == id && head.recipe == hash && recipe_len == head.recipe_len)
+                assert(record.recipe == c.root && description.digest == raw_hash(record.image))
+                let info = result
+                    .unwrap(host.stat(root, "images/\(std.digest.to_hex(record.image))"))
+                assert(bytes_used == info.size && bytes_used > 0)
+            }
+        },
+        Admitted(_, hash, report, _) => {
+            assert(mode == OperatorGate && option.unwrap(clone(report.gate)).root == hash)
+            let _ = result
+                .unwrap(perform(
+                ctx,
+                mut s,
+                mut a,
+                mut packages,
+                mut ready,
+                mut uploads,
+                Release(id),
+            ))
+        },
+        AdmissionFailed(_, Denied(why)) => {
+            if mode == ForbiddenLaw {
+                assert(why == "law gate: tests.runs.a may not be granted Process")
+            } else {
+                assert(mode == PlainProgram && why == "template must serve a Place")
+            }
+        },
+        AdmissionFailed(
+            _,
+            Red(rows),
+        ) => assert(mode == FailingLaw && rows == ["bad: failed with status 101"]),
+        AdmissionFailed(_, Limited(BuildChild, WallLimit(0), _)) => assert(mode == NoWallTime),
+        AdmissionFailed(_, Invalid(why)) => {
+            if mode != UnapprovedPin || !string.contains(why, "example.org/json@1 sha256:\(pin)") {
+                fail("refused: \(why)")
+            }
+        },
+        _ => fail("no template admission"),
+    }
+    assert(map.len(ready) == 0 && map.len(a.workers) == 0)
+    drop(ctx.root)
+    let _ = task.join(take disk)
+    drop(take hand)
+}
+
+@test
+fn a_place_template_is_admitted_with_its_evidence(tasks: Tasks) waits {
+    publish_case(tasks, DedicatedSite)
+    publish_case(tasks, PackedSite)
+}
+
+@test
+fn red_laws_and_forbidden_test_authority_stop_publication(tasks: Tasks) waits {
+    publish_case(tasks, FailingLaw)
+    publish_case(tasks, ForbiddenLaw)
+}
+
+@test
+fn a_template_must_serve_a_place_and_fit_the_image_limit(tasks: Tasks) waits {
+    publish_case(tasks, PlainProgram)
+    publish_case(tasks, Oversize)
+}
+
+@test
+fn templates_refuse_unverified_supplied_pins_and_exhausted_wall_time(tasks: Tasks) waits {
+    publish_case(tasks, UnapprovedPin)
+    publish_case(tasks, NoWallTime)
+}
+
+@test
+fn a_gated_operator_source_returns_a_green_admission(tasks: Tasks) waits {
+    publish_case(tasks, OperatorGate)
+}
+
+@test
+fn only_an_empty_suite_can_satisfy_the_gate_on_exit_two() {
+    let report = fn(why: String) -> String {
+        "{\"result\":{\"tests\":[],\"passed\":false},\"error\":{\"code\":\"no_tests\",\"message\":\"\(why)\"}}"
+    }
+    result.unwrap(law_report(report("app has no tests"), 2))
+    assert(result.is_err(law_report(report("invalid test cache path"), 2)))
+    assert(result.is_err(law_report(report("app has no tests"), 1)))
+    let Error(GateLost(_)) = law_report("{", 0) else {
+        fail("truncated test report")
+    }
+}
+
+@test
+fn gated_directories_must_stay_inside_the_test_directory() {
+    let mut tree = member(".", "", "", [])
+    for (path, allowed) in [(".", true), ("a/./b", true), ("a/../b", false), ("/a", false)] {
+        let manifest = "pkg_v1.Package(tests: Some(Tests(grants: [ReadOnlyDir(\"\(path)\")], runs: [])))"
+        tree.files[0].content = string.into_bytes(take manifest)
+        assert(result.is_ok(gate_authority(tree)) == allowed)
+    }
+}
+
+@test
+fn places_binding_names_the_entry_slot_after_other_grants() waits {
+    let hub = member(
+        ".",
+        "grants: Some([Clock, Places(parameter: \"site\", class: \"site\")])",
+        "pub fn main(clock: Clock, site: places.Places) waits { let _ = places.generation(site) }\n",
+        [],
+    )
+    let plan = result.unwrap(prepared(hub))
+    let groups = result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry))
+    let c = result.unwrap(hcompiler.release.emit_recipe_from_normalized(plan, take groups, b""))
+    let mut d = admission.publication.debit(publication_limits(), c.root)
+    let candidate = result
+        .unwrap(admission.publication.decode_recipe_bundle(hcompiler.release.closure(c), mut d))
+    let release = result.unwrap(verify_candidate(candidate, c.root))
+    let facts = facts_of(release)
+    let b = view facts.bindings[1]
+    assert(b.kind == launch_grant.Places && b.param == "site" && b.slot == 1)
 }

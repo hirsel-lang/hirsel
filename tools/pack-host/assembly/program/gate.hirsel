@@ -1,0 +1,259 @@
+type GateDoc = package_source.hdata.Document
+
+type GateId = package_source.hdata.NodeId
+
+fn gate_text(doc: GateDoc, id: GateId) -> Result[String, Failure] {
+    let n = package_source.hdata.node(doc, id)
+    if n.kind != package_source.hdata.LITERAL {
+        return Error(Invalid("law gate: expected a string"))
+    }
+    let token = package_source.hdata.token(doc, n.token)
+    let mut raw: Bytes = []
+    if package_source.lex.kind_of(token) != package_source.lex.STRING
+        || !package_source.lex.decode(doc.source, token, mut raw, list.len(doc.source)) {
+        return Error(Invalid("law gate: invalid string"))
+    }
+    Ok(string.from_utf8(take raw) ?=> |_| Invalid("law gate: invalid UTF-8"))
+}
+
+fn gate_name(doc: GateDoc, id: GateId) -> Result[String, Failure] {
+    let n = package_source.hdata.node(doc, id)
+    if n.kind != package_source.hdata.NAME && n.kind != package_source.hdata.CALL {
+        return Error(Invalid("law gate: invalid grant"))
+    }
+    let span = package_source.lex.span_of(package_source.hdata.token(doc, n.token))
+    Ok(string
+        .lossy_utf8(list.slice(doc.source, int.widen(span.start), package_source.lex.end(span))))
+}
+
+fn gate_grants(doc: GateDoc, grants: GateId, test: String) -> Result[(), Failure] {
+    let items = package_source.hdata.node(doc, grants)
+    if items.kind != package_source.hdata.LIST {
+        return Error(Invalid("law gate: expected grants"))
+    }
+    for i in 0u32 .. items.count {
+        let id = package_source.hdata.child(doc, grants, i)
+        let kind = gate_name(doc, id)?
+        match kind {
+            "Clock" | "Random" | "Stdout" | "Stderr" | "Tasks" | "Telemetry" => continue,
+            "Dir" | "ReadOnlyDir" => {
+                if package_source.hdata.node(doc, id).count != 1 {
+                    return Error(Invalid("law gate: expected directory"))
+                }
+                let path = gate_text(doc, package_source.hdata.child(doc, id, 0))?
+                if path != ""
+                    && !string.starts_with(path, "/")
+                    && !string.contains(path, "\0")
+                    && !string.contains("/\(path)/", "/../") {
+                    continue
+                }
+                return Error(Denied("law gate: \(test) may not be granted \(kind) \(path)"))
+            },
+            _ => return Error(Denied("law gate: \(test) may not be granted \(kind)")),
+        }
+    }
+    Ok(())
+}
+
+fn gate_authority(tree: platform.launcher.Tree) -> Result[(), Failure] {
+    let path = package_file(tree, "hirsel.hdata")
+    for f in tree.files {
+        if f.path != path {
+            continue
+        }
+        let doc = package_source.hdata.read(clone(f.content), package_source.hdata.limits())
+            ?=> |_| Invalid("law gate: invalid \(path)")
+        let root = package_source.hdata.root()
+        let package = option.unwrap_or(given_field(doc, root, "root_package"), root)
+        let Some(tests) = given_field(doc, package, "tests") else {
+            return Ok(())
+        }
+        if let Some(
+            grants,
+        ) = package_source.hdata.field(doc, tests, "grants")
+            ?=> |_| Invalid("law gate: duplicate grants") {
+            gate_grants(doc, grants, "tests")?
+        }
+        if let Some(
+            runs,
+        ) = package_source.hdata.field(doc, tests, "runs")
+            ?=> |_| Invalid("law gate: duplicate runs") {
+            for i in 0u32 .. package_source.hdata.node(doc, runs).count {
+                let row = package_source.hdata.child(doc, runs, i)
+                if package_source.hdata.node(doc, row).count != 2 {
+                    return Error(Invalid("law gate: invalid test run"))
+                }
+                let run = package_source.hdata.child(doc, row, 1)
+                let Some(change) = given_field(doc, run, "grant_change") else {
+                    continue
+                }
+                if gate_name(doc, change)? == "Remove" {
+                    continue
+                }
+                if package_source.hdata.node(doc, change).count != 1 {
+                    return Error(Invalid("law gate: invalid grant change"))
+                }
+                let name = gate_text(doc, package_source.hdata.child(doc, row, 0))?
+                gate_grants(doc, package_source.hdata.child(doc, change, 0), "tests.runs.\(name)")?
+            }
+        }
+        return Ok(())
+    }
+    Error(Invalid("the tree has no \(path)"))
+}
+
+fn no_tests(doc: std.json.Json) -> bool {
+    let Some(err) = std.json.field(doc, "error") else {
+        return false
+    }
+    result.ok(std.json.text_field(err, "code")) == Some("no_tests")
+        && string.ends_with(
+            result.unwrap_or(std.json.text_field(err, "message"), ""),
+            " has no tests",
+        )
+}
+
+fn law_report(text: String, status: u64) -> Result[(), Failure] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| GateLost("law gate: incomplete test report")
+        let Some(report) = std.json.field(doc, "result") else {
+            return Error(GateLost("law gate: missing test result"))
+        }
+        let Ok(rows) = std.json.array_field(report, "tests") else {
+            let why = if let Some(err) = std.json.field(doc, "error") {
+                result.unwrap_or(std.json.text_field(err, "message"), "the test run did not start")
+            } else {
+                "the test run reported no tests"
+            }
+            return Error(Red([take why]))
+        }
+        let count = option.unwrap(std.json.array_len(rows))
+        if status == 2 && count == 0 && no_tests(doc) {
+            return Ok(())
+        }
+        let mut red: List[String] = []
+        for i in 0u64 .. count {
+            let row = option.unwrap(std.json.array_get(rows, i))
+            if result.unwrap_or(std.json.bool_field(row, "passed"), false) {
+                continue
+            }
+            let name = result.unwrap_or(std.json.text_field(row, "definition"), "a test")
+            let outcome = if result.unwrap_or(std.json.bool_field(row, "timed_out"), false) {
+                "stopped at its deadline"
+            } else if let Ok(code) = std.json.i64_field(row, "status") {
+                "failed with status \(code)"
+            } else {
+                "stopped"
+            }
+            list.push(mut red, "\(name): \(outcome)")
+        }
+        if !list.is_empty(red) {
+            return Error(Red(take red))
+        }
+        if status != 0 || !result.unwrap_or(std.json.bool_field(report, "passed"), false) {
+            return Error(Red(["the test run failed"]))
+        }
+        Ok(())
+    }
+}
+
+type Publication {
+    image_bytes: u64,
+    wall_ms: u64,
+}
+
+fn child_deadline(ctx: Context, until: u64, publish: Option[Publication]) -> u64 {
+    let Some(p) = view publish else {
+        return until
+    }
+    let ns = order.min(p.wall_ms, 18446744073709u64) * 1000000
+    order.min(until, int.saturating_add(host.mono_ns(ctx.clock), ns))
+}
+
+fn child_time(
+    ctx: Context,
+    end: u64,
+    until: u64,
+    publish: Option[Publication],
+    child: platform.launcher.PublishChild,
+) -> Result[(), Failure] {
+    if host.mono_ns(ctx.clock) < end {
+        return Ok(())
+    }
+    if let Some(p) = view publish {
+        if end < until {
+            return Error(Limited(
+                child,
+                WallLimit(p.wall_ms), "publication exceeded \(p.wall_ms) ms",
+            ))
+        }
+    }
+    if let GateChild = child {
+        return Error(Red(["law gate stopped at its deadline"]))
+    }
+    Error(Invalid("admission deadline passed"))
+}
+
+fn law_gate(
+    ctx: Context,
+    scratch: String,
+    tree: platform.launcher.Tree,
+    until: u64,
+    publish: Option[Publication],
+) -> Result[(), Failure] waits {
+    let path = if tree.package == "." {
+        "\(scratch)/src"
+    } else {
+        "\(scratch)/src/\(tree.package)"
+    }
+    let end = child_deadline(ctx, until, publish)
+    let checked = ctx.compiler(end, "law check", ["check", clone(path), "--frozen"])
+    child_time(ctx, end, until, publish, GateChild)?
+    let _ = (take checked)?
+    let tested = ctx.compiler(end, "law gate", ["test", clone(path), "--all", "--frozen", "--json"])
+    child_time(ctx, end, until, publish, GateChild)?
+    let _ = (take tested)?
+    Ok(())
+}
+
+fn approved_pins(s: Submission) -> Result[List[places.PinRow], Failure] {
+    let mut rows: List[places.PinRow] = []
+    for (name, pin) in s.pins {
+        if !pin.approved {
+            return Error(Invalid(
+                "SuppliedPure: no compiler receipt for \(name) sha256:\(std.digest.to_hex(pin.root))",
+            ))
+        }
+        list.push(mut rows, places.PinRow(id: clone(name), root: pin.root, usage: NeedsApproval))
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: places.PinRow, b: places.PinRow) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
+    Ok(take rows)
+}
+
+fn root_evidence(
+    s: Submission,
+    root: Hash,
+    toolchain: Hash,
+    take rows: List[places.PinRow],
+) -> platform.launcher.RootEvidence {
+    let mut graph = std.sha256.start()
+    field(mut graph, inline.as_list(s.lock))
+    for row in rows {
+        field(mut graph, string.as_bytes(row.id))
+        field(mut graph, inline.as_list(row.root))
+    }
+    platform.launcher.RootEvidence(
+        rules: 1,
+        tree: s.tree,
+        lock: s.lock,
+        graph: std.sha256.finish(graph),
+        recipe: root,
+        toolchain: std.sha256.hash(inline.as_list(toolchain)),
+        rows: take rows,
+    )
+}
