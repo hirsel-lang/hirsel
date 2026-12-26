@@ -1435,16 +1435,22 @@ fn gfx_map(row: u64, native: u64, n: u64) -> u64 noalloc {
     base
 }
 
+// Five header words, eight arguments, one token owned until delivery, then text.
+@private_kernel
+fn wl_record_bytes() -> u64 noalloc {
+    112 + 65536
+}
+
 @private_kernel
 fn gfx_open(plan: u64, kind: u64) -> u64 noalloc {
     let mut p = sys_new(plan, kind, 512 + 16384 * 64)
     if p != 0 && kind == 1 && rt.load64(plan + 8) != 0 {
-        let queue = c.calloc(64, 65632)
+        let queue = c.calloc(64, wl_record_bytes())
         if queue == 0 {
             sys_free(p)
             p = 0
         } else {
-            rt.zero(queue, 64 * 65632)
+            rt.zero(queue, 64 * wl_record_bytes())
             rt.store64(p + 8, rt.ptr(wl_dispatch))
             rt.store64(p + 144, queue)
             let mut id = 214
@@ -1466,7 +1472,170 @@ fn gfx_open(plan: u64, kind: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn wl_event_arg(p: u64, rec: u64, kind: u64, value: u64, at: u64, nullable: bool) -> bool noalloc {
+fn wl_event(p: u64, index: u64) -> u64 noalloc {
+    rt.load64(p + 144) + (index & 63) * wl_record_bytes()
+}
+
+@private_kernel
+fn wl_listen(p: u64, proxy: u64) -> u64 noalloc {
+    let mut rc = 0
+    if rt.load64(proxy + 56) == 0 {
+        rc = sys_call(
+            rt.load64(gfx_case(p, 211)),
+            rt.load64(proxy + 8),
+            rt.load64(rt.load64(p + 80) + 8),
+            p,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+            & 0xffffffff
+        if rc == 0 {
+            rt.store64(proxy + 56, 1)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn wl_destroy(p: u64, native: u64) noalloc {
+    let done = sys_call(rt.load64(gfx_case(p, 212)), native, 0, 0, 0, 0, 0, 0, 0)
+}
+
+@private_kernel
+fn wl_close(p: u64, row: u64) -> u64 noalloc {
+    let rc = sys_word(rt.load64(p + 80), 3, rt.load64(row + 8) - 1)
+    gfx_forget(p, row)
+    rc & 0xffffffff
+}
+
+@private_kernel
+fn wl_fd(row: u64, fd: u64, use_id: u64) noalloc {
+    rt.store64(row + 8, fd + 1)
+    rt.store64(row + 40, use_id)
+    rt.store64(row + 48, 16777216)
+}
+
+@private_kernel
+fn wl_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 noalloc {
+    let mut tries = 0
+    let mut rc = sys_err(4)
+    while tries < 4 && rc == sys_err(4) {
+        rc = rt.syscall(72, fd, cmd, arg)
+        tries = tries + 1
+    }
+    rc
+}
+
+// Only keymap and send carry descriptors. An offer must already have a
+// dispatcher when libwayland delivers the next message in this batch.
+@private_kernel
+fn wl_receive(p: u64, proxy: u64, opcode: u64, rec: u64, args: u64, kind: u64) -> u64 noalloc {
+    let role = rt.load64(proxy + 40)
+    let mut row = 0
+    if kind == 110 && role == 409 && opcode == 0 && rt.load64(rec + 24) == 1 {
+        let native = rt.load64(args)
+        let arena = gfx_lookup(p, 103, 0)
+        if native != 0
+            && gfx_lookup(p, 213, native) == 0
+            && arena != 0
+            && rt.load64(arena + 48) == 12 {
+            row = gfx_reserve(p, 213, proxy)
+            if row != 0 {
+                rt.store64(row + 8, native)
+                rt.store64(row + 32, rt.load64(arena + 8) + 400)
+                rt.store64(row + 40, 410)
+                rt.store64(row + 48, rt.load64(proxy + 48))
+                if wl_listen(p, row) != 0 {
+                    gfx_forget(p, row)
+                    row = 0
+                } else {
+                    rt.store64(rec + 40, rt.load64(row))
+                }
+            }
+        }
+    } else if kind == 104 {
+        let fd = rt.load32(args + 8)
+        let key = role == 215 && opcode == 0 && rt.load64(rec + 24) == 3
+        let send = role == 411 && opcode == 1 && rt.load64(rec + 24) == 2
+        if fd <= 0x7fffffff && (key || send) {
+            let flags = wl_fcntl(fd, 3, 0)
+            if rt.sys_errno(flags) == 0 && wl_fcntl(fd, 4, flags | 0x800) == 0 {
+                row = gfx_reserve(p, 101, proxy)
+                if row != 0 {
+                    wl_fd(
+                        row,
+                        fd,
+                        if key {
+                            105
+                        } else {
+                            112
+                        },
+                    )
+                    rt.store64(rec + 48, rt.load64(row))
+                    rt.store64(row + 32, rt.load64(rec + 56))
+                }
+            }
+        }
+    }
+    if row == 0 {
+        0
+    } else {
+        rt.load64(row)
+    }
+}
+
+@private_kernel
+fn wl_discard(p: u64) noalloc {
+    let mut read = rt.atomic_load64(p + 160, Relaxed)
+    let end = rt.atomic_load64(p + 152, Acquire)
+    while read != end {
+        let token = rt.load64(wl_event(p, read) + 104)
+        let row = gfx_find(p, token, 0)
+        if row != 0 {
+            if rt.load64(row + 16) == 101 {
+                let closed = wl_close(p, row)
+            } else if rt.load64(row + 16) == 213 {
+                wl_destroy(p, rt.load64(row + 8))
+                gfx_forget(p, row)
+            }
+        }
+        read = read + 1
+    }
+    rt.atomic_store64(p + 160, end, Release)
+}
+
+@private_kernel
+fn wl_text(rec: u64, value: u64, at: u64, separate: bool) -> bool noalloc {
+    let mut used = rt.load64(rec + 32)
+    let mut ok = true
+    if separate {
+        ok = used < 65535
+        if ok {
+            rt.store8(rec + 112 + used, 0)
+            used = used + 1
+        }
+    }
+    if value != 0 {
+        let mut n = 0
+        while n + used < 65536 && rt.load8(value + n) != 0 {
+            n = n + 1
+        }
+        ok = ok && n + used <= 65535 && sys_text(value, n)
+        if ok {
+            rt.copy(rec + 112 + used, value, n)
+            rt.store64(at, (used << 32) | (n + 1))
+            used = used + n
+        }
+    }
+    rt.store64(rec + 32, used)
+    ok
+}
+
+@private_kernel
+fn wl_event_arg(p: u64, at: u64, kind: u64, value: u64, nullable: bool) -> bool noalloc {
     let mut ok = true
     let mut word = value & 0xffffffff
     if kind == 111 {
@@ -1478,21 +1647,6 @@ fn wl_event_arg(p: u64, rec: u64, kind: u64, value: u64, at: u64, nullable: bool
         } else {
             word = rt.load64(obj)
         }
-    } else if kind == 115 {
-        word = 0
-        if value == 0 {
-            ok = nullable
-        } else {
-            let mut n = 0
-            while n < 65536 && rt.load8(value + n) != 0 {
-                n = n + 1
-            }
-            ok = n <= 65535 && rt.load64(rec + 32) == 0 && sys_text(value, n)
-            if ok {
-                rt.copy(rec + 96, value, n)
-                rt.store64(rec + 32, n)
-            }
-        }
     } else if kind == 97 {
         word = 0
         ok = if value == 0 {
@@ -1500,18 +1654,50 @@ fn wl_event_arg(p: u64, rec: u64, kind: u64, value: u64, at: u64, nullable: bool
         } else {
             rt.load64(value) <= 65535 && (rt.load64(value) == 0 || rt.load64(value + 16) != 0)
         }
-    } else if kind == 104 {
-        ok = word <= 0x7fffffff && rt.load64(rec + 88) == 0
-        if ok {
-            rt.store64(rec + 88, word + 1)
-        }
     } else {
         ok = kind == 105 || kind == 117 || kind == 102
     }
-    if ok {
-        rt.store64(rec + 40 + at * 8, word)
-    }
+    rt.store64(at, word)
     ok
+}
+
+@private_kernel
+fn wl_reject_arg(p: u64, ch: u64, at: u64) noalloc {
+    if ch == 104 {
+        let fd = rt.load32(at)
+        if fd <= 0x7fffffff {
+            let closed = sys_word(rt.load64(p + 80), 3, fd)
+        }
+    } else if ch == 110 {
+        let native = rt.load64(at)
+        if native != 0 && gfx_lookup(p, 213, native) == 0 {
+            wl_destroy(p, native)
+        }
+    }
+}
+
+// A full ring, clock failure or invalid earlier argument still transfers
+// ownership of every h and n passed to the dispatcher.
+@private_kernel
+fn wl_reject(p: u64, proxy: u64, op: u64, sig: u64, args: u64) noalloc {
+    if sig == 0 && proxy != 0 {
+        let role = rt.load64(proxy + 40)
+        if role == 215 && op == 0 || role == 411 && op == 1 {
+            wl_reject_arg(p, 104, args + 8)
+        } else if role == 409 && op == 0 {
+            wl_reject_arg(p, 110, args)
+        }
+    }
+    let mut i = 0
+    let mut k = 0
+    while sig != 0 && i < 24 && k < 8 && rt.load8(sig + i) != 0 {
+        let ch = rt.load8(sig + i)
+        if ch > 63 {
+            wl_reject_arg(p, ch, args + k * 8)
+            k = k + 1
+        }
+        i = i + 1
+    }
 }
 
 @private_kernel
@@ -1520,56 +1706,87 @@ fn wl_dispatch(p: u64, target: u64, opcode: u64, message: u64, args: u64) -> u64
     let plan = rt.load64(p + 80)
     let clock = sys_invoke(plan, 2, 1, ts, 0, 0, 0, 0)
     let producer = rt.atomic_load64(p + 152, Relaxed)
-    let rec = rt.load64(p + 144) + (producer & 63) * 65632
+    let rec = wl_event(p, producer)
     let proxy = gfx_lookup(p, 213, target)
-    let full = producer - rt.atomic_load64(p + 160, Acquire) >= 64
-    let mut ok = !full && target != 0 && proxy != 0 && message != 0 && (clock & 0xffffffff) == 0
-    let mut fd = 0
+    let op = opcode & 0xffffffff
+    let sig = if message == 0 {
+        0
+    } else {
+        rt.load64(message + 8)
+    }
+    let mut ok = producer - rt.atomic_load64(p + 160, Acquire) < 64
+        && rt.atomic_load64(p + 168, Acquire) == 0
+        && target != 0
+        && proxy != 0
+        && sig != 0
+        && (clock & 0xffffffff) == 0
     if ok {
-        rt.zero(rec, 96)
+        rt.zero(rec, 112)
         rt.store64(rec, rt.load64(proxy))
-        rt.store64(rec + 8, opcode & 0xffffffff)
+        rt.store64(rec + 8, op)
         rt.store64(rec + 16, rt.load64(ts) * 1000000000 + rt.load64(ts + 8))
-        let sig = rt.load64(message + 8)
-        let mut i = 0
-        let mut count = 0
-        let mut nullable = false
-        let mut version = 0
-        ok = sig != 0
-        while ok && i < 24 && rt.load8(sig + i) != 0 {
-            let ch = rt.load8(sig + i)
-            if ch >= 48 && ch <= 57 && count == 0 && !nullable {
-                version = version * 10 + ch - 48
-                ok = version <= 1
-            } else if ch == 63 && !nullable {
-                nullable = true
-            } else {
-                ok = args != 0
-                    && count < 6
-                    && wl_event_arg(p, rec, ch, rt.load64(args + 8 * count), count, nullable)
-                nullable = false
-                count = count + 1
+    }
+    let mut i = 0
+    let mut count = 0
+    let mut nullable = false
+    let mut version = 0
+    let mut owned_kind = 0
+    let mut first = 0
+    let mut multiple = false
+    while ok && i < 24 && rt.load8(sig + i) != 0 {
+        let ch = rt.load8(sig + i)
+        if ch >= 48 && ch <= 57 && count == 0 && !nullable {
+            version = version * 10 + ch - 48
+            ok = version <= rt.load64(proxy + 48)
+        } else if ch == 63 && !nullable {
+            nullable = true
+        } else {
+            let at = rec + 40 + count * 8
+            ok = args != 0 && count < 8
+            if ch == 104 || ch == 110 {
+                ok = ok
+                    && owned_kind == 0
+                    && !nullable
+                    && (ch == 104 && count == 1 || ch == 110 && count == 0)
+                owned_kind = ch
+            } else if ok {
+                let value = rt.load64(args + 8 * count)
+                if ch == 115 {
+                    ok = (value != 0 || nullable) && wl_text(rec, value, at, first != 0)
+                    if first == 0 {
+                        first = at
+                    } else {
+                        multiple = true
+                    }
+                } else {
+                    ok = wl_event_arg(p, at, ch, value, nullable)
+                }
             }
-            i = i + 1
+            nullable = false
+            count = count + 1
         }
-        ok = ok && i < 24 && !nullable
+        i = i + 1
+    }
+    ok = ok && i < 24 && !nullable
+    if ok {
         rt.store64(rec + 24, count)
-        fd = rt.load64(rec + 88)
+        if first != 0 && !multiple {
+            rt.store64(first, 0)
+        }
+        if owned_kind != 0 {
+            let token = wl_receive(p, proxy, op, rec, args, owned_kind)
+            rt.store64(rec + 104, token)
+            ok = token != 0
+        }
     }
     if ok {
         rt.atomic_store64(p + 152, producer + 1, Release)
     } else {
-        if fd == 0
-            && args != 0
-            && proxy != 0
-            && rt.load64(proxy + 40) == 215
-            && (opcode & 0xffffffff) == 0 {
-            fd = rt.load32(args + 8) + 1
-        }
-        if fd != 0 && fd <= 0x80000000 {
-            let closed = sys_word(plan, 3, fd - 1)
+        if args != 0 {
+            wl_reject(p, proxy, op, sig, args)
         }
         rt.atomic_store64(p + 168, 1, Release)
+        wl_discard(p)
     }
     sys_leave(p)
     0
@@ -1591,31 +1808,16 @@ fn wl_next(p: u64, row: u64) -> u64 noalloc {
         } else if i == rt.atomic_load64(p + 152, Acquire) {
             status = 0
         } else {
-            let rec = rt.load64(p + 144) + (i & 63) * 65632
+            let rec = wl_event(p, i)
             rt.copy(header, rec, 40)
             let argc = rt.load64(rec + 24)
             let n = rt.load64(rec + 32)
             status = sys_err(3)
             if argc <= rt.load64(row + 40) && n <= rt.load64(row + 56) {
-                let fd = rt.load64(rec + 88)
-                let held = if fd == 0 {
-                    0
-                } else {
-                    gfx_reserve(p, 101, 0)
-                }
-                if fd != 0 && held == 0 {
-                    status = sys_err(1)
-                } else {
-                    if held != 0 {
-                        rt.store64(held + 8, fd)
-                        rt.store64(held + 32, rt.load64(rec + 56))
-                        rt.store64(rec + 88, 0)
-                    }
-                    rt.copy(rt.load64(row + 32), rec + 40, argc * 8)
-                    rt.copy(rt.load64(row + 48), rec + 96, n)
-                    rt.atomic_store64(p + 160, i + 1, Release)
-                    status = 1
-                }
+                rt.copy(rt.load64(row + 32), rec + 40, argc * 8)
+                rt.copy(rt.load64(row + 48), rec + 112, n)
+                rt.atomic_store64(p + 160, i + 1, Release)
+                status = 1
             }
         }
     }
@@ -1648,64 +1850,123 @@ fn gfx_link(cursor: u64, at: u64, to: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn gfx_string(cursor: u64, at: u64, start: u64, signature: bool) -> u64 noalloc {
+fn gfx_string(cursor: u64, at: u64, start: u64, slots: u64, version: u64) -> u64 noalloc {
     let l = rt.borrow(PacketLinks, cursor)
     let mut ok = gfx_link(cursor, at, start)
     let mut i = start
     let mut argc = 0
     let mut optional = false
+    let mut since = 0
     while ok && i < l.len && rt.load8(l.data + i) != 0 {
         let ch = rt.load8(l.data + i)
-        if signature {
-            if ch == 63 && !optional {
+        if slots != 0 {
+            if ch >= 48 && ch <= 57 && argc == 0 && !optional {
+                since = since * 10 + ch - 48
+                ok = since <= version
+            } else if ch == 63 && !optional {
                 optional = true
             } else {
-                ok = argc < 6
+                ok = argc < slots
                     && (
                         ch == 111
+                            || ch == 115
+                            || ch == 97
                             || !optional
-                                && (
-                                    ch == 105
-                                        || ch == 117
-                                        || ch == 110
-                                        || ch == 97
-                                        || ch == 102
-                                        || ch == 115
-                                )
+                                && (ch == 105 || ch == 117 || ch == 110 || ch == 102 || ch == 104)
                     )
                 argc = argc + 1
                 optional = false
             }
+            ok = ok && i - start < 23
         } else {
             ok = ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 95
         }
         i = i + 1
     }
-    if ok && i < l.len && !optional && (signature || i > start) {
+    if ok && i < l.len && !optional && (slots != 0 || i > start) {
         i + 1
     } else {
         0
     }
 }
 
-// ProtocolUpload appends each interface name, aligned message vector and
-// its strings in order. All message type vectors share six NULL entries.
+const wl_selection: Inline[u64, 1] = [0x6f3f]
+
+const wl_enter: Inline[u64, 1] = [0x6f3f66666f75]
+
+// The upload shares an all-NULL types vector. libwayland needs a private
+// non-NULL type for server-created offers before it even calls the dispatcher.
 @private_kernel
-fn wl_upload(cursor: u64) -> bool noalloc {
+fn wl_message(data: u64, item: u64, side: u64, k: u64, msg: u64, offer_type: u64) -> bool noalloc {
+    let sig = rt.load64(msg + 8)
+    let mut i = 0
+    let mut ok = true
+    while rt.load8(sig + i) != 0 {
+        let ch = rt.load8(sig + i)
+        if ch == 110 && side == 1 {
+            ok = ok && item == 360 && k == 0 && i == 0 && rt.load8(sig + 1) == 0
+        } else if ch == 104 {
+            ok = ok
+                && k == 1
+                && (side == 1 && item == 440 || side == 0 && item == 400)
+                && i == 1
+                && rt.load8(sig) == 115
+                && rt.load8(sig + 2) == 0
+        }
+        i = i + 1
+    }
+    if item == 360 && side == 1 {
+        if k == 0 {
+            ok = ok && rt.load8(sig) == 110
+            if ok {
+                rt.store64(offer_type, data + 400)
+                rt.store64(msg + 16, offer_type)
+            }
+        } else if k == 5 && i == 1 && rt.load8(sig) == 111 {
+            rt.store64(msg + 8, rt.global(wl_selection))
+        } else if k == 1 && i == 5 && rt.load32(sig) == 0x66666f75 && rt.load8(sig + 4) == 111 {
+            rt.store64(msg + 8, rt.global(wl_enter))
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn wl_upload(cursor: u64, offer_type: u64) -> u64 noalloc {
     let data = rt.load64(cursor)
     let n = rt.load64(cursor + 8)
-    let mut ok = n >= 328
-    let mut next = 328
-    let mut i = 280
-    while ok && i < 328 {
+    let wide = n >= 544 && rt.load64(data) == 544
+    let interfaces = if wide {
+        12
+    } else {
+        7
+    }
+    let slots = if wide {
+        8
+    } else {
+        6
+    }
+    let types = interfaces * 40
+    let mut next = types + slots * 8
+    let mut ok = n >= next
+    let mut i = types
+    while ok && i < next {
         ok = rt.load64(data + i) == 0
         i = i + 8
     }
     i = 0
-    while i < 7 && ok {
+    while i < interfaces && ok {
         let item = i * 40
-        next = gfx_string(cursor, item, next, false)
-        ok = next != 0 && rt.load32(data + item + 8) == 1
+        next = gfx_string(cursor, item, next, 0, 0)
+        let version = rt.load32(data + item + 8)
+        let max_version = if i < 7 {
+            1
+        } else if i == 7 {
+            2
+        } else {
+            3
+        }
+        ok = next != 0 && version != 0 && version <= max_version
         let mut side = 0
         while ok && side < 2 {
             let at = item + 16 + side * 16
@@ -1719,11 +1980,13 @@ fn wl_upload(cursor: u64) -> bool noalloc {
                 let mut k = 0
                 while k < count && ok {
                     let msg = base + k * 24
-                    next = gfx_string(cursor, msg, next, false)
+                    next = gfx_string(cursor, msg, next, 0, 0)
                     if next != 0 {
-                        next = gfx_string(cursor, msg + 8, next, true)
+                        next = gfx_string(cursor, msg + 8, next, slots, version)
                     }
-                    ok = next != 0 && gfx_link(cursor, msg + 16, 280)
+                    ok = next != 0
+                        && gfx_link(cursor, msg + 16, types)
+                        && wl_message(data, item, side, k, data + msg, offer_type)
                     k = k + 1
                 }
             }
@@ -1731,7 +1994,11 @@ fn wl_upload(cursor: u64) -> bool noalloc {
         }
         i = i + 1
     }
-    ok && next == n && rt.load64(cursor + 24) == 0
+    if ok && next == n && rt.load64(cursor + 24) == 0 {
+        interfaces
+    } else {
+        0
+    }
 }
 
 @private_kernel
@@ -1750,10 +2017,23 @@ fn gfx_call(slot: u64, a: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn wl_retry(slot: u64, a: u64, b: u64) -> u64 noalloc {
+    let mut tries = 0
+    let mut rc = sys_err(4)
+    while tries < 4 && rc == sys_err(4) {
+        rc = sys_call(slot, a, b, 0, 0, 0, 0, 0, 0) & 0xffffffff
+        if rc == 0xffffffff {
+            rc = sys_err(rt.errno())
+        }
+        tries = tries + 1
+    }
+    rc
+}
+
+@private_kernel
 fn wl_flush(p: u64, display: u64) -> u64 noalloc {
-    let v = sys_call(rt.load64(gfx_case(p, 206)), rt.load64(display + 8), 0, 0, 0, 0, 0, 0, 0)
-        & 0xffffffff
-    let blocked = v == 0xffffffff && rt.errno() == 11
+    let v = wl_retry(rt.load64(gfx_case(p, 206)), rt.load64(display + 8), 0)
+    let blocked = v == sys_err(11) || v == sys_err(4)
     rt.store64(
         display + 48,
         if blocked {
@@ -1762,7 +2042,9 @@ fn wl_flush(p: u64, display: u64) -> u64 noalloc {
             0
         },
     )
-    if v == 0xffffffff && !blocked {
+    if blocked {
+        0xffffffff
+    } else if v > 0x7fffffff {
         0xfffffffe
     } else {
         v
@@ -1776,7 +2058,8 @@ fn wl_poll(p: u64, data: u64, out: u64) -> bool noalloc {
     let plan = rt.load64(p + 80)
     let ok = display != 0
         && (events == 1 || events == 5)
-        && rt.load64(display + 32) == rt.load32(data) + 1
+        && rt.load64(display + 32) != 0
+        && (rt.load64(display) & 0x7fffffff) == rt.load32(data)
         && rt.load64(display + 40) == 1
     if ok {
         let blocked = rt.load64(display + 48) != 0
@@ -1788,7 +2071,16 @@ fn wl_poll(p: u64, data: u64, out: u64) -> bool noalloc {
                 1
             },
         )
-        let mut code = sys_invoke(plan, 4, data, 1, 0, 0, 0, 0) & 0xffffffff
+        rt.store32(data, rt.load64(display + 32) - 1)
+        let result = wl_retry(sys_slot(plan, 4), data, 1)
+        let mut code = if result == sys_err(4) {
+            0
+        } else if result > 1 {
+            0xffffffff
+        } else {
+            result
+        }
+        rt.store32(data, rt.load64(display) & 0x7fffffff)
         let flags = rt.load16(data + 6)
         if code == 1 && (flags & 4) != 0 && blocked {
             if wl_flush(p, display) == 0xfffffffe {
@@ -1807,6 +2099,89 @@ fn wl_poll(p: u64, data: u64, out: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn wl_pipe(p: u64, data: u64, out: u64) noalloc {
+    let pair = rt.stack_alloc(8, 8)
+    let reader = gfx_reserve(p, 101, 0)
+    let writer = gfx_reserve(p, 101, 0)
+    if reader != 0 && writer != 0 && wl_retry(sys_slot(rt.load64(p + 80), 9), pair, 0x80800) == 0 {
+        wl_fd(reader, rt.load32(pair), 111)
+        wl_fd(writer, rt.load32(pair + 4), 112)
+        rt.store64(data, rt.load64(reader))
+        rt.store64(data + 8, rt.load64(writer))
+        rt.store64(out, 0)
+    } else {
+        if reader != 0 {
+            gfx_forget(p, reader)
+        }
+        if writer != 0 {
+            gfx_forget(p, writer)
+        }
+        rt.store64(out, 0xffffffff)
+    }
+}
+
+// A cancelled paste can close the reader at any time. Consume only the
+// SIGPIPE raised by this write and restore the initial thread's signal mask.
+@private_kernel
+fn wl_write(plan: u64, fd: u64, data: u64, n: u64) -> u64 noalloc {
+    let mask = rt.stack_alloc(280, 8)
+    rt.zero(mask, 280)
+    rt.store64(mask, 4096)
+    let old = mask + 128
+    let pending = mask + 136
+    let mut rc = sys_err(5)
+    if rt.syscall(14, 0, mask, old, 8) == 0 {
+        if (sys_word(plan, 7, pending) & 0xffffffff) == 0 {
+            rc = sys_invoke(plan, 11, fd, data, n, 0, 0, 0)
+            if rc == sys_err(1) {
+                rc = sys_err(rt.errno())
+                if rc == sys_err(32) && (rt.load64(pending) & 4096) == 0 {
+                    let mut sig = sys_invoke(plan, 8, mask, 0, mask + 264, 0, 0, 0)
+                    while (sig & 0xffffffff) == 0xffffffff && rt.errno() == 4 {
+                        sig = sys_invoke(plan, 8, mask, 0, mask + 264, 0, 0, 0)
+                    }
+                }
+            }
+        }
+        let restored = rt.syscall(14, 2, old, 0, 8)
+    }
+    rc
+}
+
+@private_kernel
+fn wl_transfer(p: u64, id: u64, token: u64, data: u64, n: u64, out: u64) -> bool noalloc {
+    let row = gfx_find(p, token, 101)
+    let ok = row != 0 && rt.load64(row + 40) == id && n != 0 && n <= rt.load64(row + 48)
+    if ok {
+        let plan = rt.load64(p + 80)
+        let fd = rt.load64(row + 8) - 1
+        let mut rc = sys_err(4)
+        let mut tries = 0
+        while tries < 4 && rc == sys_err(4) {
+            if id == 111 {
+                rc = sys_invoke(plan, 10, fd, data, n, 0, 0, 0)
+                if rc == sys_err(1) {
+                    rc = sys_err(rt.errno())
+                }
+            } else {
+                rc = wl_write(plan, fd, data, n)
+            }
+            tries = tries + 1
+        }
+        if rc <= n {
+            rt.store64(row + 48, rt.load64(row + 48) - rc)
+            rt.store64(out, rc)
+        } else if rc == sys_err(11) || rc == sys_err(4) {
+            rt.store64(out, 0xffffffff)
+        } else {
+            let closed = wl_close(p, row)
+            rt.store64(out, 0xfffffffe)
+        }
+    }
+    ok
+}
+
+@private_kernel
 fn wl_memory(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
     let first = rt.load64(a)
     let n = rt.load64(a + 8)
@@ -1814,7 +2189,12 @@ fn wl_memory(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
     let len = rt.load64(cursor + 8)
     let plan = rt.load64(p + 80)
     let mut ok = false
-    if id == 103 && first >= 328 && first <= 65536 && gfx_lookup(p, 103, 0) == 0 {
+    if id == 110 && len == 16 {
+        wl_pipe(p, data, out)
+        ok = true
+    } else if (id == 111 || id == 112) && rt.load64(a + 16) == len {
+        ok = wl_transfer(p, id, first, data, len, out)
+    } else if id == 103 && first >= 328 && first <= 65536 && gfx_lookup(p, 103, 0) == 0 {
         let r = gfx_reserve(p, 103, 0)
         if r != 0 {
             rt.store64(out, gfx_map(r, 0, first))
@@ -1827,10 +2207,13 @@ fn wl_memory(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
             if buf != 0 {
                 rt.copy(buf, data, len)
                 rt.store64(cursor, buf)
-                ok = wl_upload(cursor)
+                let interfaces = wl_upload(cursor, r + 56)
+                ok = interfaces != 0
+                rt.store64(r + 48, interfaces)
                 if ok {
                     rt.store64(r + 8, buf)
                 } else {
+                    rt.store64(r + 56, 0)
                     c_void.free(buf)
                 }
                 rt.store64(cursor, data)
@@ -1864,18 +2247,18 @@ fn wl_memory(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
     } else if id == 107 && len == 8 {
         ok = wl_poll(p, data, out)
     } else if id == 101 || id == 105 {
-        let fd = if id == 101 {
+        let token = if id == 101 {
             first
         } else {
             rt.load64(a + 32)
         }
-        let held = gfx_lookup(p, 101, fd + 1)
-        if held != 0 && fd <= 0x7fffffff {
+        let held = gfx_find(p, token, 101)
+        if held != 0 {
+            let fd = rt.load64(held + 8) - 1
             if id == 101 {
-                rt.store64(out, sys_word(plan, 3, fd) & 0xffffffff)
-                gfx_forget(p, held)
+                rt.store64(out, wl_close(p, held))
                 ok = true
-            } else if n >= 2 && n == rt.load64(held + 32) {
+            } else if rt.load64(held + 40) == 105 && n >= 2 && n == rt.load64(held + 32) {
                 let r = gfx_reserve(p, 105, 0)
                 if r != 0 {
                     let mapped = sys_invoke(plan, 5, 0, n, 1, 2, fd, 0)
@@ -1896,7 +2279,16 @@ fn wl_memory(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
 @private_kernel
 fn wl_child(from: u64, op: u64, role: u64) -> bool noalloc {
     if from == 217 {
-        op == 0 && (role == 214 || role == 218 || role == 400 || role == 403 || role == 405)
+        op == 0
+            && (
+                role == 214
+                    || role == 218
+                    || role == 400
+                    || role == 403
+                    || role == 405
+                    || role == 407
+                    || role == 408
+            )
     } else if from == 214 {
         op == 0 && role == 219
     } else if from == 218 {
@@ -1907,8 +2299,25 @@ fn wl_child(from: u64, op: u64, role: u64) -> bool noalloc {
         op == 1 && role == 402
     } else if from == 403 {
         op == 1 && role == 404
+    } else if from == 408 {
+        op == 0 && role == 411 || op == 1 && role == 409
     } else {
         from == 405 && op == 1 && role == 406
+    }
+}
+
+@private_kernel
+fn wl_object_role(from: u64, op: u64, at: u64) -> u64 noalloc {
+    if from == 403 || from == 405 && at == 2 {
+        216
+    } else if from == 408 || from == 402 && op >= 4 && op <= 6 {
+        218
+    } else if from == 409 && at == 0 {
+        411
+    } else if from == 402 && op == 11 {
+        407
+    } else {
+        219
     }
 }
 
@@ -1928,7 +2337,7 @@ fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc
             role = rt.load64(entry + 16)
         } else if arena != 0 && rt.load64(arena + 8) != 0 {
             let offset = token - rt.load64(arena + 32)
-            if offset <= 240 && (offset / 40) * 40 == offset {
+            if offset < rt.load64(arena + 48) * 40 && (offset / 40) * 40 == offset {
                 iface = rt.load64(arena + 8) + offset
                 role = 400 + offset / 40
             }
@@ -1937,40 +2346,50 @@ fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc
     let from = rt.load64(proxy + 40)
     let mut ok = token == 0 || iface != 0
     let mut sig = 0
+    let mut version = rt.load64(proxy + 48)
     if rt.load64(proxy + 16) == 202 {
         ok = ok && op == 1 && role == 217 && n == 16 && rt.load64(data) == 0
+        version = 1
     } else {
         let native = rt.load64(proxy + 32)
         ok = ok && native != 0 && op < rt.load32(native + 12)
         if ok {
             sig = rt.load64(rt.load64(native + 16) + op * 24 + 8)
             ok = sig != 0
-                && (from != 217 || op == 0 && n > 41 && iface != 0 && rt.load64(data + 16) == 1)
+            if from == 217 {
+                ok = ok && op == 0 && n > 41 && iface != 0
+                if ok {
+                    version = rt.load64(data + 16)
+                    ok = version != 0 && version <= rt.load32(iface + 8)
+                }
+            } else if iface != 0 {
+                version = sys_min(version, rt.load32(iface + 8))
+            }
         }
     }
     let mut i = 0
     let mut count = 0
     let mut has_new = false
     let mut nullable = false
+    let mut since = 0
+    let mut text_at = 0
+    let mut writer = 0
     while ok && sig != 0 && i < 24 && rt.load8(sig + i) != 0 {
         let ch = rt.load8(sig + i)
         let at = data + count * 8
-        if ch == 63 {
+        if ch == 63 && !nullable {
             nullable = true
         } else if ch >= 48 && ch <= 57 {
-            ok = count == 0 && ch == 49
-        } else if count >= 6 || (count + 1) * 8 > n {
+            since = since * 10 + ch - 48
+            ok = count == 0 && since <= rt.load64(proxy + 48)
+        } else if count >= 8 || (count + 1) * 8 > n {
             ok = false
         } else {
             let v = rt.load64(at)
             if ch == 111 {
                 let obj = gfx_find(p, v, 213)
-                let need = if from == 403 || from == 405 && count == 2 {
-                    216
-                } else {
-                    219
-                }
-                ok = obj != 0 && rt.load64(obj + 40) == need || v == 0 && nullable
+                ok = obj != 0 && rt.load64(obj + 40) == wl_object_role(from, op, count)
+                    || v == 0 && nullable
                 if obj != 0 {
                     rt.store64(at, rt.load64(obj + 8))
                 }
@@ -1978,20 +2397,26 @@ fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc
                 ok = !has_new && iface != 0 && v == 0 && wl_child(from, op, role)
                 has_new = true
             } else if ch == 115 {
-                ok = v
-                    == (
-                        if from == 217 {
-                            40
-                        } else {
-                            16
-                        }
-                    )
+                ok = text_at == 0
+                    && v != 0
                     && v < n
                     && rt.load8(data + n - 1) == 0
                     && sys_text(data + v, n - v - 1)
                     && gfx_link(cursor, count * 8, v)
+                text_at = v
                 if ok && from == 217 {
                     ok = sys_equal(data + v, rt.load64(iface), n - v)
+                }
+            } else if ch == 104 {
+                writer = gfx_find(p, v, 101)
+                ok = from == 410
+                    && op == 1
+                    && count == 1
+                    && writer != 0
+                    && rt.load64(writer + 40) == 112
+                    && rt.load64(writer + 24) == 0
+                if ok {
+                    rt.store64(at, rt.load64(writer + 8) - 1)
                 }
             } else {
                 ok = ch == 105 || ch == 117 || ch == 102
@@ -2001,7 +2426,15 @@ fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc
         }
         i = i + 1
     }
-    ok = ok && (sig == 0 || i < 24 && has_new == (iface != 0)) && rt.load64(cursor + 24) == 0
+    ok = ok
+        && (
+            sig == 0
+                || i < 24
+                    && !nullable
+                    && has_new == (iface != 0)
+                    && (text_at == 0 && n == (count + 1) * 8 || text_at == (count + 1) * 8)
+        )
+        && rt.load64(cursor + 24) == 0
     if ok {
         let child = if iface == 0 {
             0
@@ -2012,7 +2445,11 @@ fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc
         if ok {
             rt.store64(a, rt.load64(proxy + 8))
             rt.store64(a + 16, iface)
+            rt.store64(a + 24, version)
             let native = gfx_call(rt.load64(gfx_case(p, 213)), a)
+            if writer != 0 {
+                let closed = wl_close(p, writer)
+            }
             if child != 0 {
                 if native == 0 {
                     gfx_forget(p, child)
@@ -2020,6 +2457,7 @@ fn wl_marshal(p: u64, proxy: u64, a: u64, cursor: u64, out: u64) -> bool noalloc
                     rt.store64(child + 8, native)
                     rt.store64(child + 32, iface)
                     rt.store64(child + 40, role)
+                    rt.store64(child + 48, version)
                     rt.store64(out, rt.load64(child))
                 }
             }
@@ -2049,11 +2487,7 @@ fn wl_call(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
         && kind == 213
         && rt.load64(a + 8) == rt.load64(p + 304)
         && rt.load64(a + 16) == rt.load64(p + 312) {
-        rt.store64(
-            out,
-            sys_call(slot, rt.load64(obj + 8), rt.load64(rt.load64(p + 80) + 8), p, 0, 0, 0, 0, 0)
-                & 0xffffffff,
-        )
+        rt.store64(out, wl_listen(p, obj))
         ok = true
     } else if id == 212 && kind == 213
         || id == 302 && kind == 301
@@ -2112,7 +2546,7 @@ fn wl_call(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
         if ok && id == 206 {
             rt.store64(out, wl_flush(p, obj))
         } else if ok {
-            let rc = sys_call(slot, rt.load64(obj + 8), 0, 0, 0, 0, 0, 0, 0) & 0xffffffff
+            let mut rc = sys_call(slot, rt.load64(obj + 8), 0, 0, 0, 0, 0, 0, 0) & 0xffffffff
             if id == 201 || id == 209 {
                 rt.store64(obj + 40, 0)
             }
@@ -2121,6 +2555,7 @@ fn wl_call(p: u64, id: u64, a: u64, cursor: u64, out: u64) -> bool noalloc {
             }
             if id == 207 && rc <= 0x7fffffff {
                 rt.store64(obj + 32, rc + 1)
+                rc = rt.load64(obj) & 0x7fffffff
             }
             if id == 203 {
                 gfx_forget(p, obj)
@@ -3099,7 +3534,7 @@ fn gfx_packet(p: u64, rows: u64, op: u64) -> u64 noalloc {
     let mut status = sys_err(2)
     let family = if id >= 1 && id <= 91 || id == 104 || id == 108 {
         3
-    } else if id >= 101 && id <= 109 || id >= 201 && id <= 221 {
+    } else if id >= 101 && id <= 112 || id >= 201 && id <= 221 {
         4
     } else if id >= 301 && id <= 308 {
         5
@@ -3110,7 +3545,19 @@ fn gfx_packet(p: u64, rows: u64, op: u64) -> u64 noalloc {
         && sys_exact(rows + 96, 8, 1)
         && sys_loan(rows + 32, 8, 8)
         && sys_loan(rows + 64, 8, 65536)
-        && sys_loan(rows + 80, 1, 0xffffffff) {
+        && sys_loan(
+            rows + 80,
+            1,
+            if id == 109 {
+                65536
+            } else if id == 110 {
+                16
+            } else if id == 111 || id == 112 {
+                16777216
+            } else {
+                0xffffffff
+            },
+        ) {
         let spec = gfx_case(p, id)
         let out = rt.load64(rows + 96)
         rt.store64(out, 0)
@@ -3143,11 +3590,15 @@ fn gfx_packet(p: u64, rows: u64, op: u64) -> u64 noalloc {
                     status = 0
                 }
             } else if ok
-                && (n == 0 || id == 107 || id == 109 || id == 213)
+                && (n == 0 || id == 107 || id >= 109 && id <= 112 || id == 213)
                 && (count == 0 || id == 109 || id == 213) {
                 if wl_call(p, id, a, cursor, out) {
                     if id == 107 {
                         rt.copy(src, b, 8)
+                    } else if id == 110 && rt.load64(out) == 0 {
+                        rt.copy(src, b, 16)
+                    } else if id == 111 && rt.load64(out) <= n {
+                        rt.copy(src, b, rt.load64(out))
                     }
                     status = 0
                 }
@@ -4100,7 +4551,7 @@ fn gfx_release(p: u64) noalloc {
                 }
                 let done = sys_call(rt.load64(gfx_case(p, id)), value, 0, 0, 0, 0, 0, 0, 0)
             } else if k == 101 {
-                let closed = sys_word(plan, 3, value - 1)
+                let closed = wl_close(p, r)
             } else if k == 105 {
                 let released = sys_invoke(plan, 6, value, rt.load64(r + 40), 0, 0, 0, 0)
             }
@@ -4118,16 +4569,7 @@ fn gfx_release(p: u64) noalloc {
         if arena != 0 {
             c_void.free(rt.load64(arena + 8))
         }
-        let queue = rt.load64(p + 144)
-        let mut read = rt.atomic_load64(p + 160, Relaxed)
-        while read != rt.atomic_load64(p + 152, Acquire) {
-            let fd = rt.load64(queue + (read & 63) * 65632 + 88)
-            if fd != 0 {
-                let closed = sys_word(plan, 3, fd - 1)
-            }
-            read = read + 1
-        }
-        c_void.free(queue)
+        c_void.free(rt.load64(p + 144))
     }
     sys_free(p)
 }
