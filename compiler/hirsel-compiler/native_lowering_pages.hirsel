@@ -934,6 +934,9 @@ fn retain_linked_plan(mut s: Session) {
 type LoweringPlanSummary: codec {
     linked: Option[LinkedPlan],
     base: Digest,
+    // The pool that the literal numbers of the rows count in, and what each of them holds.
+    pool: Digest,
+    literals: List[Digest],
     omit_frames: bool,
     x86_v3: bool,
     columns: lower.SettledPlan,
@@ -967,7 +970,7 @@ fn plan_intrinsic(m: source.syntax.Module, i: u64) -> bool {
 }
 
 // Only source locations and whole-pool observations need extra validation.
-// Canonical string operands themselves are rebound by stored_member.
+// follow_literals renumbers the string operands, and stored_member places them.
 fn independent_literals(raw: Bytes) -> bool {
     let at = after_list(raw, after_list(raw, OUTSIDE_AT, READ_WIDTH), 4)
     count_at(raw, at) == 0 && count_at(raw, at + 4) == 0
@@ -992,6 +995,68 @@ fn independent_member(inputs: Inputs, batch: Batch, i: u64) -> bool {
         return independent_literals(raw)
     }
     false
+}
+
+fn literal_names(c: check.Checked, mut idx: check.LoweringIndex) -> List[Digest] {
+    let mut out: List[Digest] = list.with_capacity(c.static_count)
+    for k in 0u64 .. c.static_count {
+        ir.push(mut out, option.unwrap(check.literal_id(c, mut idx, ir.narrow(k))))
+    }
+    take out
+}
+
+// No pool has this literal, so code that names it cannot be placed.
+const GONE_LITERAL: u32 = LITERAL_SLOT - 1
+
+fn followed(places: List[u32], literal: u32) -> u32 {
+    let at: u64 = int.widen(literal)
+    if at < list.len(places) {
+        places[at]
+    } else {
+        GONE_LITERAL
+    }
+}
+
+// The rows name a literal by its number in the pool of the build that made them. An edit to
+// one body can move the literals of every other, so give each row the numbers of this pool.
+fn follow_literals(c: check.Checked, mut idx: check.LoweringIndex, mut plan: LoweringPlanSummary) {
+    let pool = check.statics_pool_digest(c, mut idx)
+    if pool == plan.pool {
+        return
+    }
+    let mut places: List[u32] = list.with_capacity(list.len(plan.literals))
+    let mut moved = false
+    for k in 0u64 .. list.len(plan.literals) {
+        let at = option.unwrap_or(check.resolve_literal(c, mut idx, plan.literals[k]), GONE_LITERAL)
+        moved = moved || int.widen::[u32, u64](at) != k
+        ir.push(mut places, at)
+    }
+    plan.pool = pool
+    plan.literals = literal_names(c, mut idx)
+    if !moved {
+        return
+    }
+    for j in 0u64 .. list.len(plan.order) {
+        for k in 0u64 .. list.len(plan.order[j].callees) {
+            let id = plan.order[j].callees[k]
+            if id >= LITERAL_SLOT && id < SOURCE_SLOT {
+                plan.order[j].callees[k] = LITERAL_SLOT | followed(places, id ^ LITERAL_SLOT)
+            }
+        }
+    }
+    if let Some(mut link) = plan.linked {
+        for i in 0u64 .. list.len(link.members) {
+            for k in 0u64 .. list.len(link.members[i].exec.literals) {
+                let id = link.members[i].exec.literals[k].literal
+                if id < lower.FUNCTION_NUMBER {
+                    link.members[i].exec.literals[k].literal = followed(places, id)
+                }
+            }
+        }
+        for row in plan.order {
+            ir.map_insert(mut link.slots, row.id, (row.fingerprint, ir.dup(row.callees)))
+        }
+    }
 }
 
 fn save_plan(
@@ -1098,6 +1163,8 @@ fn save_plan(
     Some(LoweringPlanSummary(
         linked: None,
         base: base,
+        pool: check.statics_pool_digest(c, mut idx),
+        literals: literal_names(c, mut idx),
         omit_frames: batch.omit_frames,
         x86_v3: batch.x86_v3,
         columns: lower.settle_plan(m, c, mut p, batch.next.probes, mut idx),
