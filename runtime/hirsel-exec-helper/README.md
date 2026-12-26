@@ -22,6 +22,19 @@ HIRSEL="$H" target/runtime-tools/host target/runtime-tools/driver exec-helper ru
 
 Pass `linux-arm64` in place of the SDK stub to build both Linux helpers alone.
 
+Run the Linux x86-64 decoder laws against a guard page to check every short
+string alignment and the exact slot limit for both vectors.
+
+```sh
+helper=runtime/hirsel-exec-helper
+"$d/rt-build" --runtime-build --emit=obj --entry=hirsel_core_wire_laws \
+    "$helper"/*.hirsel "$helper/tests/wire_laws.hirsel" \
+    runtime/hirsel-exec-loader/digest.hirsel runtime/hirsel-rt-tls/bare/sha256.hirsel > "$d/wire.o"
+"$d/rt-build" --runtime-build --emit=archive runtime/hirsel-rt-host/native > "$d/wire-host.a"
+ld -static -e hirsel_core_wire_laws "$d/wire.o" "$d/wire-host.a" -o "$d/wire-laws"
+"$d/wire-laws"
+```
+
 The same x86-64 client and child fixtures exercise both Linux helpers.
 The wait failure test uses strace to inject EIO after the startup probe.
 Use static QEMU with openat2, CLONE_PIDFD, waitid, execveat and TIOCGPTPEER

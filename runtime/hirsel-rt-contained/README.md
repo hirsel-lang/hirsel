@@ -63,7 +63,9 @@ none). Keep these and the admitted code immutable during the call.
   >=8 or a raw negative errno. The caller owns both descriptors.
 * `hirsel_core_contained_run(request,reply,image,cwd,group,sink,cancel)`
   borrows those descriptors and disjoint 72-byte input and 48-byte output
-  buffers. It checks group identity, limits and occupancy, snapshots the
+  buffers. A null reply prevents launch. A null request clears the reply
+  identity and result and reports EFAULT. The supervisor checks group
+  identity, limits and occupancy, snapshots the
   local OOM kill count and uses clone3 with CLONE_PIDFD and CLONE_INTO_CGROUP.
   Where a container filter answers ENOSYS, a plain clone joins the group first.
   The child sets core, data, address space and stack limits before execveat.
