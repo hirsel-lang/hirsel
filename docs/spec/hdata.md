@@ -628,8 +628,9 @@ range `8443-8443`. `hirsel check` checks the rules without values.
 
 ### Foreign modules
 
-The [`ForeignModule` and `ArchiveFile` schemas][pkg-schema] define
-`Native(symbols: String, thread: Option[Thread], archives: List[ArchiveFile])` and
+The [package schema][pkg-schema] defines three `ForeignModule` providers,
+`Native(symbols: String, thread: Option[Thread], archives: List[ArchiveFile])`,
+`System(symbols: String, thread: Option[Thread], targets: List[SystemTarget])` and
 `Wasm(symbols: String, file: String, sha256: String, imports: Option[Map[String, String]], export: Option[Map[String, String]], byte_results: Option[Map[String, ByteResult]], imported_memory: Option[PrivateMemory], allocator: Option[Allocator], loans: Option[String], memory: Option[String], initialize: Option[String], instances: Option[Instances])`.
 A contained row's `imports` maps each Wasm import namespace to an ordinary source module
 of the same package, empty when omitted, and the optional `export`, `byte_results`,
@@ -640,7 +641,16 @@ allocation, loan policies, initialization, and instance pooling
 The compiler builds rows with `symbols`, `file`, `sha256` and `instances: Some(Task)`. It
 refuses every other field and instance mode at the row
 ([FFI-10](foreign.md#ffi-10-contained-modules-and-their-build)).
-`Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
+
+For both native providers, `Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
+Each `SystemTarget` requires `target: String`, `system: List[String]` and
+`bindings: List[(String, String)]`. The target is a full triple. Each pair names a local
+header and its exact toolchain binding ID. The system list names all libraries its plans
+require, including hidden imports. Rows, libraries and bindings are ordered bytewise by
+target, library name and local header name respectively. Duplicate keys are errors.
+A `System` row has no file, digest, archives or bundle. [FFI-2](foreign.md#ffi-2-foreign-modules)
+defines coverage and [FFI-5](foreign.md#ffi-5-argument-and-result-types) defines header matching.
+
 Each `ArchiveFile` requires `target: String`, `file: String` and `sha256: String`,
 and takes `system: Option[List[String]]`, the row's system libraries, and
 `bundle: Option[List[BundleLibrary]]`, its bundle libraries, each empty when omitted.

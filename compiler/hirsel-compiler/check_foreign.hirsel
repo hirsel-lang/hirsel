@@ -24,6 +24,14 @@ pub type NativeSymbols {
     archives: List[ArchiveRow]
 }
 
+pub type SystemTargetRow = source.system_plan.SystemTargetRow
+
+pub type SystemSymbols {
+    prefix: String,
+    thread: String,
+    targets: List[SystemTargetRow]
+}
+
 // FFI-10: one pinned Wasm module. A workspace row's file is named from the workspace root;
 // a package's row holds its module in `data`, checked against `sha256`.
 // `refusal` is why the member that lists the row can be neither checked nor packed.
@@ -35,7 +43,26 @@ pub type ContainedModule {
     data: Option[Bytes]
 }
 
-pub type ForeignCode = NativeCode(NativeSymbols) | ContainedCode(ContainedModule)
+pub type ForeignCode =
+    NativeCode(NativeSymbols)
+    | SystemCode(SystemSymbols)
+    | ContainedCode(ContainedModule)
+
+fn foreign_thread(code: ForeignCode) -> String {
+    match view code {
+        NativeCode(native) => clone(native.thread),
+        SystemCode(system) => clone(system.thread),
+        ContainedCode(_) => "any",
+    }
+}
+
+fn thread_byte(thread: String) -> u8 {
+    match thread {
+        "initial" => 2u8,
+        "own" => 1u8,
+        _ => 0u8,
+    }
+}
 
 // Refuses a row that uses a Wasm field nothing here implements.
 pub fn implemented_row(code: ForeignCode) -> Result[(), String] {
@@ -50,6 +77,7 @@ pub fn implemented_row(code: ForeignCode) -> Result[(), String] {
 // `code` with its files named from the workspace root, for the member in `dir`.
 fn rooted_code(dir: String, code: ForeignCode) -> ForeignCode {
     match view code {
+        SystemCode(_) => clone(code),
         NativeCode(native) => {
             let mut rows: List[ArchiveRow] = ir.empty_list()
             for row in native.archives {
@@ -83,6 +111,26 @@ fn rooted_code(dir: String, code: ForeignCode) -> ForeignCode {
     }
 }
 
+fn library_thread(thread: u64) -> String {
+    match thread {
+        1 => "own",
+        2 => "initial",
+        _ => "any",
+    }
+}
+
+pub fn library_system(prefix: String, data: Bytes) -> Result[SystemSymbols, String] {
+    if !symbol_prefix(prefix) {
+        return Error("invalid System symbol prefix")
+    }
+    let (thread, take targets) = source.system_plan.decode(data)?
+    Ok(SystemSymbols(
+        prefix: clone(prefix),
+        thread: library_thread(int.widen(thread)),
+        targets: take targets,
+    ))
+}
+
 /// The foreign modules of the library whose canonical bytes are `encoded`.
 pub fn library_foreign(
     encoded: Bytes,
@@ -98,11 +146,7 @@ pub fn library_foreign(
                 archives: rows,
             ) => NativeCode(NativeSymbols(
                 prefix: ir.dup(row.prefix),
-                thread: match thread {
-                    1 => "own",
-                    2 => "initial",
-                    _ => "any",
-                },
+                thread: library_thread(thread),
                 archives: library_archives(encoded, rows)?,
             )),
             Wasm(
@@ -218,8 +262,9 @@ pub fn foreign_modules(
             }
         }
         let contained = cfg_is(doc, value, source.hdata.CALL, "Wasm")
-        if !contained && !cfg_is(doc, value, source.hdata.CALL, "Native") {
-            return Error(ir.cat2(site, ": expected Native or Wasm"))
+        let system = cfg_is(doc, value, source.hdata.CALL, "System")
+        if !contained && !system && !cfg_is(doc, value, source.hdata.CALL, "Native") {
+            return Error(ir.cat2(site, ": expected Native, System or Wasm"))
         }
         let fields: List[String] = if contained {
             [
@@ -236,6 +281,8 @@ pub fn foreign_modules(
                 "initialize",
                 "instances",
             ]
+        } else if system {
+            ["symbols", "thread", "targets"]
         } else {
             ["symbols", "thread", "archives"]
         }
@@ -339,20 +386,66 @@ pub fn foreign_modules(
                 return Error(ir.cat2(site, ": thread is Any, Own or Initial"))
             }
         }
-        let rows = archive_rows(doc, cfg_get(doc, value, "archives")?, site, mut archives)?
+        let code = if system {
+            let targets = system_rows(doc, cfg_get(doc, value, "targets")?)
+                ?=> |why| "\(site): \(why)"
+            SystemCode(SystemSymbols(
+                prefix: take symbols,
+                thread: take mode,
+                targets: take targets,
+            ))
+        } else {
+            let rows = archive_rows(doc, cfg_get(doc, value, "archives")?, site, mut archives)?
+            NativeCode(NativeSymbols(prefix: take symbols, thread: take mode, archives: take rows))
+        }
+        ir.push(mut modules, (take module, take code))
+    }
+    Ok(take modules)
+}
+
+fn system_rows(
+    doc: source.hdata.Document,
+    rows: source.hdata.NodeId,
+) -> Result[List[SystemTargetRow], String] {
+    let n = source.hdata.node(doc, rows)
+    if n.kind != source.hdata.LIST {
+        return Error("expected targets list")
+    }
+    let mut out: List[SystemTargetRow] = []
+    for i in 0u32 .. n.count {
+        let row = source.hdata.child(doc, rows, i)
+        if !cfg_is(doc, row, source.hdata.CALL, "SystemTarget") {
+            return Error("expected SystemTarget")
+        }
+        cfg_fields(doc, row, ["target", "system", "bindings"])?
+        let target = cfg_text(doc, cfg_get(doc, row, "target")?)?
+        if !foreign_target(target) {
+            return Error("invalid System target \(target)")
+        }
+        let names = cfg_get(doc, row, "system")?
+        let libraries = source.hdata.node(doc, names)
+        if libraries.kind != source.hdata.LIST {
+            return Error("expected system list")
+        }
+        let mut system: List[String] = []
+        for j in 0u32 .. libraries.count {
+            ir.push(mut system, cfg_text(doc, source.hdata.child(doc, names, j))?)
+        }
+        let mut bindings: List[(String, String)] = []
+        for (name, value) in cfg_pairs_of(doc, cfg_get(doc, row, "bindings")?, "bindings")? {
+            ir.push(mut bindings, (clone(name), cfg_text(doc, value)?))
+        }
         ir.push(
-            mut modules,
-            (
-                take module,
-                NativeCode(NativeSymbols(
-                    prefix: take symbols,
-                    thread: take mode,
-                    archives: take rows,
-                )),
+            mut out,
+            source.system_plan.SystemTargetRow(
+                target: take target,
+                system: take system,
+                bindings: take bindings,
             ),
         )
     }
-    Ok(take modules)
+    source.system_plan.canonical(mut out)?
+    Ok(take out)
 }
 
 fn archive_rows(
@@ -661,7 +754,7 @@ pub fn foreign_unit(m: source.syntax.Module, u: u32) -> bool {
     i < list.len(m.staged) && m.staged[i] && m.units[i].package > STD_PACKAGE
 }
 
-// Whether function `i` is foreign code: a header whose body is in an archive or Wasm module.
+// Whether function `i` is foreign code: a header supplied by a foreign provider.
 pub fn foreign_code(m: source.syntax.Module, i: u32) -> bool {
     let f = view m.functions[int.widen(i)]
     signature_only(f) && foreign_unit(m, f.unit)
@@ -770,7 +863,7 @@ fn foreign_headers(
         if sig.result == types.NO_TYPE {
             continue
         }
-        let (thread_pinned, wasm) = foreign_kind(units, f.unit)
+        let (thread_pinned, wasm, system) = foreign_kind(units, f.unit)
         let first = low(f.params)
         if list.is_empty(sig.params) {
             return Error(refuse(m, f.name, "FFI-2", "a foreign function takes Foreign first"))
@@ -819,6 +912,9 @@ fn foreign_headers(
             let at = type_token(m, m.params[first + k].ty)
             if wasm && t == types.DIR {
                 return Error(refuse(m, at, "FFI-12", "a contained function takes no Dir"))
+            }
+            if system && t == types.DIR {
+                return Error(refuse(m, at, "FFI-5", "a System function takes no Dir"))
             }
             if let Some(kind) = marker_argument(m, c, t, "core.foreign", "Ptr") {
                 if mode != source.syntax.PLAIN && mode != source.syntax.TAKE {
@@ -894,6 +990,23 @@ fn foreign_headers(
                 "a made foreign handle kind has exactly one release",
             ))
         }
+    }
+    for row in units {
+        let Some(data) = system_table(row) else {
+            continue
+        }
+        let mut site = 0u32
+        for marker in interfaces {
+            if marker.unit == row.unit {
+                site = marker.site
+                break
+            }
+        }
+        let headers = module_headers(m, c, row.unit, "", false)
+            ?=> |why| refuse(m, site, "FFI-5", clone(why))
+        let system = library_system(row.prefix, data) ?=> |why| refuse(m, site, "FFI-2", clone(why))
+        source.system_plan.check(system.targets, headers)
+            ?=> |why| refuse(m, site, "FFI-5", clone(why))
     }
     for i in 0u64 .. list.len(c.generic.instances.rows) {
         let x = c.generic.instances.rows[i]
@@ -1719,14 +1832,44 @@ pub fn inspect_foreign(
     let Some((unit, code)) = view selected else {
         return Error(ir.cat2(path, " is not a foreign module"))
     }
-    let (prefix, thread, contained) = match view code {
-        NativeCode(native) => (ir.dup(native.prefix), ir.dup(native.thread), false),
-        ContainedCode(wasm) => (ir.dup(wasm.prefix), "any", true),
+    let (prefix, contained, system) = match view code {
+        NativeCode(native) => (ir.dup(native.prefix), false, false),
+        SystemCode(system) => (ir.dup(system.prefix), false, true),
+        ContainedCode(wasm) => (ir.dup(wasm.prefix), true, false),
     }
+    let thread = foreign_thread(code)
     let c = resolved_headers(input, mut m)?
+    let functions = module_headers(m, c, ir.narrow(unit), prefix, contained)?
+    let Ok(
+        take rendered,
+    ) = ir
+        .from_utf8(source.foreign_header.render(
+        functions,
+        thread,
+        contained,
+        abi_only || system,
+    )) else {
+        return Error("invalid foreign header text")
+    }
+    if let SystemCode(symbols) = view code && !abi_only {
+        return Ok(ir.cat2(rendered, source.system_plan.describe(symbols.targets, thread)))
+    }
+    Ok(take rendered)
+}
+
+fn module_headers(
+    m: source.syntax.Module,
+    c: Ctx,
+    unit: u32,
+    prefix: String,
+    contained: bool,
+) -> Result[List[source.foreign_header.Function], String] {
     let mut functions: List[source.foreign_header.Function] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
-        if int.widen::[u32, u64](m.functions[i].unit) == unit {
+        if m.functions[i].unit == unit {
+            if i >= list.len(c.signatures) || c.signatures[i].result == types.NO_TYPE {
+                return Error("unresolved foreign header")
+            }
             let sig = view c.signatures[i]
             let result = if contained {
                 let Some(value) = guest_value(m, c, sig.result) else {
@@ -1753,12 +1896,7 @@ pub fn inspect_foreign(
         }
     }
     list.sort(mut functions, foreign_order)
-    let Ok(
-        take rendered,
-    ) = ir.from_utf8(source.foreign_header.render(functions, thread, contained, abi_only)) else {
-        return Error("invalid foreign header text")
-    }
-    Ok(take rendered)
+    Ok(take functions)
 }
 
 // The symbol prefix of a native unit and the lane of its calls: 0 for the shared
@@ -1773,12 +1911,14 @@ pub fn native_site(c: Checked, input: MemberInput, unit: u32) -> (String, u64) {
         if u != int.widen::[u32, u64](unit) {
             continue
         }
-        let NativeCode(native) = view code else {
-            break
+        let prefix = match view code {
+            NativeCode(native) => clone(native.prefix),
+            SystemCode(system) => clone(system.prefix),
+            ContainedCode(_) => break,
         }
         return (
-            ir.dup(native.prefix),
-            if reached && native.thread != "any" {
+            take prefix,
+            if reached && foreign_thread(code) != "any" {
                 row
             } else {
                 0
@@ -1835,7 +1975,7 @@ fn one_initial(input: MemberInput, claims: List[u64]) -> Result[(), String] {
 // One foreign unit as the check and a revision read it: whether its thread declaration
 // pins its interface (FFI-7), whether it is a contained module (FFI-10), its symbol prefix
 // and the bytes its functions' addresses commit (FFI-9, FFI-16). These are a contained
-// module's pin, or a native module's thread byte and archive table. They are absent for a
+// module's pin, a native archive table or a System binding table. They are absent for a
 // workspace archive, whose length only its file gives.
 pub type ForeignUnit: key {
     unit: u32,
@@ -1864,6 +2004,15 @@ pub fn foreign_row(unit: u32, code: ForeignCode) -> ForeignUnit {
             prefix: ir.dup(native.prefix),
             code: archive_table(native),
         ),
+        SystemCode(
+            system,
+        ) => ForeignUnit(
+            unit: unit,
+            pinned: system.thread != "any",
+            contained: false,
+            prefix: clone(system.prefix),
+            code: Some(source.system_plan.table(thread_byte(system.thread), system.targets)),
+        ),
         ContainedCode(wasm) => {
             let mut pin: Bytes = ir.empty_list()
             put_pin(mut pin, wasm.sha256)
@@ -1878,14 +2027,24 @@ pub fn foreign_row(unit: u32, code: ForeignCode) -> ForeignUnit {
     }
 }
 
-// Whether `unit` is pinned, and whether it is contained.
-pub fn foreign_kind(units: List[ForeignUnit], unit: u32) -> (bool, bool) {
+fn system_table(row: ForeignUnit) -> Option[View[Bytes]] in row {
+    let Some(data) = view row.code else {
+        return None
+    }
+    if row.contained || list.is_empty(data) || data[0] != source.system_plan.TAG {
+        return None
+    }
+    Some(view data)
+}
+
+// Whether the unit is pinned, contained or System-backed.
+pub fn foreign_kind(units: List[ForeignUnit], unit: u32) -> (bool, bool, bool) {
     for row in units {
         if row.unit == unit {
-            return (row.pinned, row.contained)
+            return (row.pinned, row.contained, option.is_some(system_table(row)))
         }
     }
-    (false, false)
+    (false, false, false)
 }
 
 fn put_pin(mut out: Bytes, digest: String) {
@@ -1911,15 +2070,7 @@ fn put_table_text(mut out: Bytes, s: String) {
 
 // FFI-9's archive-set bytes, whose rows ascend by target whatever order the manifest has.
 fn archive_table(native: NativeSymbols) -> Option[Bytes] {
-    let mut out: Bytes = [
-        if native.thread == "own" {
-            1u8
-        } else if native.thread == "initial" {
-            2u8
-        } else {
-            0u8
-        },
-    ]
+    let mut out: Bytes = [thread_byte(native.thread)]
     let mut order: List[(String, u64)] = ir.empty_list()
     for i in 0u64 .. list.len(native.archives) {
         ir.push(mut order, (ir.dup(native.archives[i].target), i))

@@ -3934,3 +3934,255 @@ fn changing_only_the_selector_relowers_the_call() -> Result[(), ()] {
     assert(warm.body == cold.body)
     Ok(())
 }
+
+const KEYS_TARGET: String =
+    #|SystemTarget(target: "x86_64-unknown-linux-gnu", system: ["xkbcommon"], bindings: [("open", "xkbcommon.xkb_context_new"), ("close", "xkbcommon.xkb_context_unref")])
+
+const DISPLAY_TARGET: String =
+    #|SystemTarget(target: "aarch64-apple-darwin", system: ["CoreGraphics"], bindings: [("screen", "CoreGraphics.CGMainDisplayID")])
+
+const KEYS_HEADERS: String =
+    #|pub fn open(f: Foreign[pack.Host], flags: u32) -> Option[foreign.Ptr[pack.Handle]] waits
+    #|pub fn close(f: Foreign[pack.Host], take h: foreign.Ptr[pack.Handle]) waits
+    #|
+
+@test
+fn system_foreign_checks_every_target_and_canonicalizes_the_table() {
+    let path = "local/pack_ops@0/native"
+    let host = "\(KEYS_HEADERS)pub fn screen(f: Foreign[pack.Host]) -> u32 waits\n"
+    let row = "System(symbols: \"sys_\", targets: [\(KEYS_TARGET), \(DISPLAY_TARGET)])"
+    let reversed = swap(
+        KEYS_TARGET,
+        "(\"open\", \"xkbcommon.xkb_context_new\"), (\"close\", \"xkbcommon.xkb_context_unref\")",
+        "(\"close\", \"xkbcommon.xkb_context_unref\"), (\"open\", \"xkbcommon.xkb_context_new\")",
+    )
+    let explicit = "System(symbols: \"sys_\", thread: Some(Any), targets: [\(DISPLAY_TARGET), \(reversed)])"
+    let pack = "pub opaque type Host {}\npub opaque type Handle {}\n"
+    let a = result
+        .unwrap(check.member_check_input(foreign_capture(row, "", "", pack, host), ".", b""))
+    let b = result
+        .unwrap(check.member_check_input(foreign_capture(explicit, "", "", pack, host), ".", b""))
+    let (u, code) = view a.foreign[0]
+    let check.SystemCode(symbols) = view code else {
+        fail("missing System provider")
+    }
+    assert(symbols.thread == "any" && symbols.prefix == "sys_")
+    assert(symbols.targets[0].target == "aarch64-apple-darwin")
+    assert(symbols.targets[1].bindings[0] == ("close", "xkbcommon.xkb_context_unref"))
+    let units = check.foreign_units(a)
+    assert(units == check.foreign_units(b))
+    assert(check.foreign_kind(units, int.narrow(u)) == (false, false, true))
+    let Some(table) = view units[0].code else {
+        fail("missing canonical System table")
+    }
+    assert(list.slice(table, 0, 3) == b"\x05\x00\x02")
+    let decoded = result.unwrap(check.library_system("sys_", table))
+    assert(decoded.thread == "any" && decoded.targets == symbols.targets)
+    let kind = "local%2Fpack_ops@0/pack/Handle"
+    let abi = "sys_close waits (take \(kind)) -> ()\nsys_open waits (u32) -> new \(kind)\nsys_screen waits () -> u32\n"
+    let plans =
+        "System thread any\ntarget aarch64-apple-darwin system [CoreGraphics]\n  screen -> CoreGraphics.CGMainDisplayID\ntarget x86_64-unknown-linux-gnu system [xkbcommon]\n  close -> xkbcommon.xkb_context_unref\n  open -> xkbcommon.xkb_context_new\n"
+    for manifest in [clone(row), clone(explicit)] {
+        assert(result.unwrap(inspected_native(manifest, host, path, true)) == abi)
+        assert(result.unwrap(inspected_native(manifest, host, path, false)) == "\(abi)\(plans)")
+    }
+    for thread in ["Own", "Initial"] {
+        let pinned = swap(explicit, "Some(Any)", "Some(\(thread))")
+        let unpinned = swap(host, "Handle]) waits", "Handle])")
+        assert(
+            inspected_native(pinned, unpinned, path, true)
+                == Error("FFI-7: a function of the pinned interface Host is waits"),
+        )
+        let input = result
+            .unwrap(check.member_check_input(foreign_capture(pinned, "", "", pack, host), ".", b""))
+        assert(check.foreign_units(input)[0].code != units[0].code)
+    }
+}
+
+@test
+fn system_foreign_refuses_malformed_rows_and_mismatched_headers() {
+    let path = "local/pack_ops@0/native"
+    let row = "System(symbols: \"sys_\", targets: [\(KEYS_TARGET)])"
+    let pack = "pub opaque type Host {}\npub opaque type Handle {}\n"
+    for (
+        bad,
+        why,
+    ) in [
+        (swap(row, "sys_", "1_"), "symbol prefix"),
+        (swap(row, "targets:", "thread: Some(Pinned), targets:"), "thread is Any, Own or Initial"),
+        (swap(row, "targets:", "archives: [], targets:"), "unsupported package field"),
+        (swap(row, "system:", "file: \"x.a\", system:"), "unsupported package field"),
+        (swap(row, "system:", "sha256: \"abc\", system:"), "unsupported package field"),
+        (swap(row, "system:", "bundle: [], system:"), "unsupported package field"),
+        (swap(row, KEYS_TARGET, "\(KEYS_TARGET), \(KEYS_TARGET)"), "duplicate System target"),
+        (swap(row, "x86_64-", "../"), "invalid System target"),
+        (swap(row, "x86_64-", "arm-"), "unsupported System target"),
+        (swap(row, "\"close\"", "\"open\""), "duplicate bindings key"),
+        (
+            swap(row, "[\"xkbcommon\"]", "[\"xkbcommon\", \"xkbcommon\"]"),
+            "duplicate system library",
+        ),
+        (swap(row, "[\"xkbcommon\"]", "[\"vulkan\"]"), "system libraries"),
+        (swap(row, "xkbcommon.xkb_context_new", "xkb_context_new"), "unknown System binding"),
+        (
+            swap(row, ", (\"close\", \"xkbcommon.xkb_context_unref\")", ""),
+            "missing release binding",
+        ),
+    ] {
+        let Error(
+            msg,
+        ) = check.member_check_input(
+            foreign_capture(bad, "", "", pack, KEYS_HEADERS),
+            ".",
+            b"",
+        ) else {
+            fail("accepted \(bad)")
+        }
+        if !string.contains(msg, why) {
+            fail("expected \(why), got \(msg)")
+        }
+    }
+    for (
+        manifest,
+        headers,
+        why,
+    ) in [
+        (
+            swap(row, "\"open\"", "\"unlisted\""),
+            clone(KEYS_HEADERS),
+            "unknown System header unlisted",
+        ),
+        (
+            clone(row), "\(KEYS_HEADERS)pub fn spare(f: Foreign[pack.Host]) waits\n",
+            "no System binding for header spare",
+        ),
+        (clone(row), swap(KEYS_HEADERS, "flags: u32", "flags: i32"), "wrong type or mode"),
+        (clone(row), swap(KEYS_HEADERS, "flags: u32", "flags: Dir"), "takes no Dir"),
+        (clone(row), swap(KEYS_HEADERS, "]] waits", "]]"), "requires waits"),
+        (clone(row), swap(KEYS_HEADERS, "take h", "h"), "exactly one release"),
+        (clone(row), swap(KEYS_HEADERS, "f: Foreign[pack.Host]", "f: u32"), "takes Foreign first"),
+    ] {
+        let Error(msg) = inspected_native(manifest, headers, path, false) else {
+            fail("accepted \(headers)")
+        }
+        if !string.contains(msg, why) {
+            fail("expected \(why), got \(msg)")
+        }
+    }
+    let more = "\(row)), (\"other\", Native(symbols: \"also_\", archives: [])"
+    let extra = "\(pack)pub opaque type Other {}\n"
+    for (
+        header,
+        rule,
+    ) in [
+        ("pub fn ok(f: Foreign[pack.Host])\n", "FFI-4: "),
+        ("pub fn ok(f: Foreign[pack.Other], p: foreign.Ptr[pack.Handle])\n", "FFI-6: "),
+    ] {
+        let cap = foreign_package(
+            "local/ffi_rows",
+            "keys",
+            more,
+            ", (\"other.hirsel\", \"other\")",
+            "",
+            extra,
+            KEYS_HEADERS,
+            header,
+        )
+        let why = result.unwrap(foreign_capture_refusal(cap, extra))
+        if !string.starts_with(why, rule) {
+            fail("expected \(rule), got \(why)")
+        }
+    }
+    let same = swap(more, "also_", "sys_")
+    let duplicate = foreign_package(
+        "local/ffi_rows",
+        "keys",
+        same,
+        ", (\"other.hirsel\", \"other\")",
+        "",
+        extra,
+        KEYS_HEADERS,
+        "",
+    )
+    let Error(msg) = check.member_check_input(duplicate, ".", b"") else {
+        fail("shared symbol prefix")
+    }
+    assert(string.contains(msg, "also the prefix"))
+}
+
+@test
+fn system_foreign_shares_reach_grants_and_the_initial_lane_with_native() {
+    let manifest =
+        #|pkg_v1.Package(
+        #|    name: "local/lanes", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        #|    sources: [("main.hirsel", "main"), ("legacy.hirsel", "legacy"), ("os.hirsel", "os")],
+        #|    dependencies: [],
+        #|    program: Some(Program(grants: Some([Tasks, Foreign("local/lanes@1/main/A"), Foreign("local/lanes@1/main/B")]))),
+        #|    foreign: Some([
+        #|        ("legacy", Native(symbols: "a_", thread: Some(Initial), archives: [])),
+        #|        ("os", System(symbols: "b_", thread: Some(Own), targets: [SystemTarget(target: "aarch64-apple-darwin", system: ["CoreGraphics"], bindings: [("screen", "CoreGraphics.CGMainDisplayID")])])),
+        #|    ]),
+        #|)
+        #|
+    let program =
+        #|pub opaque type A {}
+        #|pub opaque type B {}
+        #|pub fn main(t: Tasks, a: Foreign[A], b: Foreign[B]) -> Result[(), Exit] waits {
+        #|    let _ = legacy.read(a)
+        #|    let _ = os.screen(b)
+        #|    Ok(())
+        #|}
+        #|
+    for (mode, reached) in [("Own", true), ("Any", true), ("Initial", false), ("Initial", true)] {
+        let mut raw: Bytes = []
+        capture_record(mut raw, "hirsel.hdata", swap(manifest, "Some(Own)", "Some(\(mode))"))
+        capture_record(
+            mut raw,
+            "main.hirsel",
+            if reached {
+                clone(program)
+            } else {
+                swap(program, "os.screen(b)", "b")
+            },
+        )
+        capture_record(mut raw, "legacy.hirsel", "pub fn read(f: Foreign[main.A]) -> u64 waits\n")
+        capture_record(mut raw, "os.hirsel", "pub fn screen(f: Foreign[main.B]) -> u32 waits\n")
+        let input = result.unwrap(check.member_input(raw, ".", b""))
+        let mut next = check.source_reads(false)
+        let mut m = result
+            .unwrap(check.read_member(input, 1048576, check.source_reads(false), mut next))
+        let entry = result.unwrap(check.member_entry(input, m, false))
+        let mut c = match check.check_entry(mut m, Some(take entry)) {
+            Ok(take checked) => take checked,
+            Error(r) => fail(r.message),
+        }
+        let bound = check.bind_worker_threads(mut c, input)
+        if mode == "Initial" && reached {
+            assert(
+                bound
+                    == Error(
+                        "FFI-7: local/lanes@1/legacy and local/lanes@1/os both claim the initial thread",
+                    ),
+            )
+            continue
+        }
+        result.unwrap(bound)
+        let (u, _) = view input.foreign[1]
+        let lane = if mode == "Own" {
+            2u64
+        } else {
+            0u64
+        }
+        assert(check.native_site(c, input, int.narrow(u)) == ("b_", lane))
+        assert(
+            c.bindings.foreign_modes
+                == if !reached {
+                    b"\x02"
+                } else if mode == "Own" {
+                    b"\x02\x01"
+                } else {
+                    b"\x02\x00"
+                },
+        )
+    }
+}

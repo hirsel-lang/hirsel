@@ -1,0 +1,222 @@
+fn linux(take names: List[String], take bindings: List[(String, String)]) -> SystemTargetRow {
+    SystemTargetRow(target: "x86_64-unknown-linux-gnu", system: take names, bindings: take bindings)
+}
+
+@test
+fn system_rows_require_exact_plans_libraries_and_destructors() {
+    let open = ("new", "xkbcommon.xkb_context_new")
+    let close = ("close", "xkbcommon.xkb_context_unref")
+    let mut keys: List[SystemTargetRow] = [linux(["xkbcommon"], [clone(open), clone(close)])]
+    result.unwrap(canonical(mut keys))
+    assert(keys[0].bindings == [clone(close), clone(open)])
+    let wrong = [
+        linux([], [clone(open), clone(close)]),
+        linux(["xkbcommon", "vulkan"], [clone(open), clone(close)]),
+        linux(["xkbcommon", "xkbcommon"], [clone(open), clone(close)]),
+        linux(["xkbcommon"], [clone(open), clone(close), clone(close)]),
+        linux(["xkbcommon"], [clone(open)]),
+        linux(["xkbcommon"], [("other", "xkbcommon.xkb_context_new.extra")]),
+        linux(["Metal", "objc"], [("device", "Metal.MTLCreateSystemDefaultDevice")]),
+    ]
+    for row in wrong {
+        let mut rows: List[SystemTargetRow] = [clone(row)]
+        assert(canonical(mut rows) != Ok(()))
+    }
+    let mut metal: List[
+        SystemTargetRow,
+    ] = [
+        SystemTargetRow(
+            target: "aarch64-apple-darwin",
+            system: ["Metal"],
+            bindings: [
+                ("device", "Metal.MTLCreateSystemDefaultDevice"),
+                ("drop", "objc.release.device"),
+            ],
+        ),
+    ]
+    assert(
+        canonical(mut metal)
+            == Error("system libraries for aarch64-apple-darwin must be exactly [Metal, objc]"),
+    )
+    list.push(mut metal[0].system, "objc")
+    result.unwrap(canonical(mut metal))
+    metal[0].bindings = [("bounds", "AppKit.NSView.bounds")]
+    metal[0].system = ["AppKit"]
+    assert(
+        canonical(mut metal)
+            == Error("system libraries for aarch64-apple-darwin must be exactly [AppKit, objc]"),
+    )
+    list.push(mut metal[0].system, "objc")
+    result.unwrap(canonical(mut metal))
+    let mut arm = clone(keys[0])
+    arm.target = "aarch64-unknown-linux-gnu"
+    arm.bindings = [clone(open)]
+    list.push(mut keys, take arm)
+    assert(
+        canonical(mut keys)
+            == Error(
+                "missing release binding xkbcommon.xkb_context_unref for aarch64-unknown-linux-gnu",
+            ),
+    )
+    if let Ok(_) = lookup("aarch64-apple-darwin", "objc.objc_msgSend") {
+        fail("untyped dispatch accepted")
+    }
+}
+
+fn stream_header(
+    name: String,
+    kind: String,
+    take data: foreign_header.Argument,
+) -> foreign_header.Function {
+    foreign_header.Function(
+        symbol: clone(name),
+        params: [foreign_header.Handle(kind: clone(kind), release: false), take data],
+        waits: false,
+        result: foreign_header.Value("i32"),
+    )
+}
+
+@test
+fn system_roles_and_loan_modes_agree_across_targets() {
+    let mut rows: List[
+        SystemTargetRow,
+    ] = [
+        linux(
+            ["pipewire-0.3"],
+            [("read", "pipewire-0.3.pcm.pull"), ("write", "pipewire-0.3.pcm.push")],
+        ),
+        SystemTargetRow(
+            target: "aarch64-apple-darwin",
+            system: ["CoreAudio"],
+            bindings: [("read", "CoreAudio.pcm.pull"), ("write", "CoreAudio.pcm.push")],
+        ),
+    ]
+    result.unwrap(canonical(mut rows))
+    let out = foreign_header.Loan(name: "out", element: "u8", writable: true)
+    let input = foreign_header.Loan(name: "samples", element: "u8", writable: false)
+    let write = stream_header("write", "pkg/Stream", clone(input))
+    let read = stream_header("read", "pkg/Stream", clone(out))
+    result.unwrap(check(rows, [clone(read), clone(write)]))
+    for (
+        bad,
+        why,
+    ) in [
+        (stream_header("read", "pkg/Stream", clone(input)), "wrong type or mode"),
+        (
+            stream_header(
+                "read",
+                "pkg/Stream",
+                foreign_header.Loan(name: "out", element: "i8", writable: true),
+            ),
+            "wrong type or mode",
+        ),
+        (stream_header("read", "pkg/Other", clone(out)), "conflicts"),
+    ] {
+        let Error(msg) = check(rows, [clone(write), clone(bad)]) else {
+            fail("accepted \(why)")
+        }
+        assert(string.contains(msg, why))
+    }
+    let mut taken = clone(read)
+    taken.params[0] = foreign_header.Handle(kind: "pkg/Stream", release: true)
+    assert(check(rows, [take taken, clone(write)]) != Ok(()))
+    let mut signed = clone(read)
+    signed.result = foreign_header.Value("u32")
+    assert(check(rows, [take signed, clone(write)]) != Ok(()))
+    rows[1].bindings[0].1 = "pipewire-0.3.pcm.push"
+    let Error(msg) = check(rows, [take read, take write]) else {
+        fail("wrong mode on second target")
+    }
+    assert(string.contains(msg, "wrong type or mode"))
+}
+
+@test
+fn system_roles_cannot_alias_different_native_owners() {
+    let mut rows: List[
+        SystemTargetRow,
+    ] = [
+        linux(
+            ["xkbcommon", "wayland-client"],
+            [
+                ("open", "xkbcommon.xkb_context_new"),
+                ("close", "xkbcommon.xkb_context_unref"),
+                ("connect", "wayland-client.wl_display_connect"),
+                ("disconnect", "wayland-client.wl_display_disconnect"),
+            ],
+        ),
+    ]
+    result.unwrap(canonical(mut rows))
+    assert(rows[0].system == ["wayland-client", "xkbcommon"])
+    let mut headers: List[foreign_header.Function] = []
+    for (
+        name,
+        kind,
+        creator,
+    ) in [
+        ("open", "Context", true),
+        ("close", "Context", false),
+        ("connect", "Display", true),
+        ("disconnect", "Display", false),
+    ] {
+        let mut args: List[foreign_header.Argument] = []
+        if name == "open" {
+            list.push(mut args, foreign_header.Scalar("u32"))
+        }
+        if !creator {
+            list.push(mut args, foreign_header.Handle(kind: clone(kind), release: true))
+        }
+        list.push(
+            mut headers,
+            foreign_header.Function(
+                symbol: clone(name),
+                waits: true,
+                params: take args,
+                result: if creator {
+                    foreign_header.NewHandle(clone(kind))
+                } else {
+                    foreign_header.Unit
+                },
+            ),
+        )
+    }
+    result.unwrap(check(rows, headers))
+    headers[2].result = foreign_header.NewHandle("Context")
+    headers[3].params[0] = foreign_header.Handle(kind: "Context", release: true)
+    let Error(msg) = check(rows, headers) else {
+        fail("two roles used one marker")
+    }
+    assert(string.contains(msg, "conflicts"))
+}
+
+@test
+fn system_table_has_a_single_encoding_and_requires_complete_input() {
+    let mut keys: List[
+        SystemTargetRow,
+    ] = [
+        linux(
+            ["xkbcommon"],
+            [("open", "xkbcommon.xkb_context_new"), ("close", "xkbcommon.xkb_context_unref")],
+        ),
+    ]
+    let raw = encode(1, keys)
+    let data = table(1, keys)
+    assert(decode(raw) == Error("System table out of order"))
+    result.unwrap(canonical(mut keys))
+    assert(data == table(1, keys))
+    let (mode, decoded) = result.unwrap(decode(data))
+    assert(mode == 1 && decoded == keys)
+    for i in 0u64 .. list.len(data) {
+        if let Ok(_) = decode(list.slice(data, 0, i)) {
+            fail("accepted a partial binding table")
+        }
+    }
+    let mut bad = clone(data)
+    bad[0] = 0
+    assert(decode(bad) == Error("invalid System provider tag"))
+    bad = clone(data)
+    bad[1] = 3
+    assert(decode(bad) == Error("invalid System thread"))
+    bad = clone(data)
+    list.push(mut bad, 0)
+    assert(decode(bad) == Error("trailing System table bytes"))
+}

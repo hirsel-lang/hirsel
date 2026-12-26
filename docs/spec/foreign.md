@@ -1,6 +1,7 @@
 # Foreign calls
 
-A package may call native code that it ships as a pinned static archive. The package keeps
+A package may call a pinned static archive (`Native`) or use reviewed toolchain bindings
+to system services (`System`). The package keeps
 the native code behind a **foreign module**. This is a module of signatures only, and no
 other package can name it. The package's ordinary modules wrap those signatures in a safe
 API, and that API is what other packages use. A call into native code takes a `Foreign[I]`
@@ -14,7 +15,7 @@ has no recording build, while a recordable root may spawn native-reaching helper
 run as opaque units outside replay. A test that reaches native code in any unit has no
 reused test pass.
 
-FFI-1 to FFI-9 govern native archives. The [`sqlite` package](https://github.com/hirsel-lang/sqlite/blob/main/SPEC.md) is the
+FFI-1 to FFI-9 govern both native providers. The [`sqlite` package](https://github.com/hirsel-lang/sqlite/blob/main/SPEC.md) is the
 acceptance consumer. FFI-10 to FFI-16 govern [contained foreign code](#contained-foreign-code).
 The contained module is sandboxed WebAssembly (Wasm): the compiler ahead-of-time compiles it to
 native machine code at build and embeds that artifact in the binary (FFI-15), and it stays inside replay.
@@ -26,12 +27,15 @@ refusal cases.
 
 ### FFI-1: Hirsel trusts audited native code and does not contain it
 
-A `Foreign[I]` grant gives the process's whole authority to the archive behind interface `I`.
+A `Foreign[I]` grant gives the process's whole authority to the native provider behind interface `I`.
+For `System`, audit the wrapper, its headers and the target's plans, including indirect calls,
+callbacks, ownership and teardown. A package supplies no executable recipe or native bytes.
+The toolchain fixes the signatures and imports. Host library bytes remain unpinned.
 Hirsel promises exactly three things about foreign code, and nothing else. First, before
 every foreign call the run checks on the Hirsel side the loans, handles and releases that
 FFI-5 and FFI-6 define, and it refuses a call that breaks them without entering native code.
-Second, a pinned archive is admitted only when its bytes are exactly the audited bytes
-(FFI-3). Third, native-reaching units are never recorded or replayed — a native-reaching
+Second, an archive must match the audited bytes and a System binding must match a reviewed
+plan for the target (FFI-3). Third, native-reaching units are never recorded or replayed — a native-reaching
 root refuses recording builds, native-reaching helpers run as opaque units outside replay,
 and a test that reaches native code in any unit is never given a reused test pass (FFI-8). The **native contract** is the callee's side of FFI-5 to FFI-7:
 it does not keep a loaned pointer after it returns, it reads and writes only inside the
@@ -96,7 +100,7 @@ them. Code that a system library runs on a lane's thread inside a foreign call, 
 run loop's callbacks during a pump call (FFI-7), is part of that call and is not a native
 thread.
 
-**The audit and the operator.** The audit unit of a foreign module is its wrapper, its
+**The audit and the operator.** The audit unit of an archive module is its wrapper, its
 foreign module's headers (the ABI text of FFI-3), the archive of each target row, the system
 and bundle libraries that row declares and everything the archive links; the pin names exactly the
 audited bytes. A `Foreign` grant is
@@ -107,7 +111,9 @@ or a recipe (FFI-4). Before any process runs with the grant, the launcher writes
 `foreign: D: target T, archive sha256 E, thread H, system L, recipe R`, with `E` the selected
 archive's pin, `H` the module's thread declaration (`any`, `own` or `initial`, FFI-2), `L`
 the selected row's system libraries in ascending order separated by single spaces, or `none`,
-and `R` the recipe's root (launch). When no call reaches the module on T, the line is
+and `R` the recipe's root (launch). A `System` grant uses `system abi sha256 E` in the
+archive field, where `E` commits to the selected plans and toolchain list and ABI identities.
+When no call reaches the module on T, the line is
 `foreign: D: target T, no archive, not linked, recipe R`.
 The operator who passes the grant has seen what it trusts.
 
@@ -133,6 +139,12 @@ cannot add a file to it.
 
 ```hdata
 foreign: Some([
+    ("os", System(symbols: "hkeys_", thread: Some(Own), targets: [
+        SystemTarget(target: "x86_64-unknown-linux-gnu",
+                     system: ["xkbcommon"],
+                     bindings: [("open", "xkbcommon.xkb_context_new"),
+                                ("close", "xkbcommon.xkb_context_unref")]),
+    ])),
     ("native", Native(symbols: "hsq_", archives: [
         ArchiveFile(target: "x86_64-unknown-linux-gnu",
                     file: "libhirsel_sqlite.a",
@@ -156,14 +168,23 @@ foreign: Some([
 ```
 
 - `symbols` is the module's **symbol prefix**. It is nonempty, uses ASCII letters, digits and `_`, starts with a letter, and is at most
-  `foreign_symbol_prefix_max_bytes` bytes. Foreign function `f` is the C symbol whose name is the
-  prefix followed by `f`. In the SQLite wrapper, `native.open_memory` names `hsq_open_memory`. Two foreign
+  `foreign_symbol_prefix_max_bytes` bytes. For `Native`, the C symbol is the prefix followed by the header name.
+  For `System`, the prefix applies to local thunk labels and any classes created by the module.
+  It never changes an import name. In the SQLite wrapper, `native.open_memory` names `hsq_open_memory`. Two foreign
   modules in one program with the same prefix are refused here, at the second prefix, with
   the first one as the causal site.
 - `thread` is the module's **thread declaration**: `Any`, `Own` or `Initial`. An omitted
   field is `Any`. `Own` and `Initial` make the module's interface a **pinned interface**
   (FFI-7). The declaration belongs to the module, so it is the same on every target.
-- `archives` is the **archive table**. It has one row per full target triple, for example
+- `System` declares at least one `SystemTarget`. Each gives a full target triple, an exact
+  `system` library list and a nonempty `bindings` list of (local header name, binding ID)
+  pairs. IDs are opaque keys in the toolchain catalog for that triple. There is no symbol
+  search, implicit prefix removal, package-supplied prototype, selector, path or address.
+  Each header must occur on at least one target. A row can omit headers used exclusively
+  elsewhere. Check every declared binding, including on other targets. Refuse unknown
+  names, repeated triples, repeated libraries or repeated local names within a row.
+  Canonical order is ascending by target, library and local name, bytewise.
+- `Native` declares `archives`, the **archive table**. It has one row per full target triple, for example
   `x86_64-unknown-linux-gnu`. The libc is part of the triple. A target is nonempty, uses `[a-z0-9_.-]` and is at most
   `foreign_target_max_bytes` bytes. Two rows with one target
   are refused, at the second row. The table's order in the manifest means nothing: the rows
@@ -193,7 +214,8 @@ foreign: Some([
   ([packages](packages.md#9-diagnostics)), for example
   `hirsel: sqlite/hirsel.hdata: foreign.native: module native is formed by 2 files`.
 
-A published library's content `C` holds each foreign module's prefix, its thread declaration,
+A published library's content `C` holds a System module's prefix, thread and canonical
+binding table, without an archive or pin. For each `Native` module it holds its prefix, thread,
 its archive table with each row's system and bundle libraries and the archives' bytes ([packages](packages.md#1-canonical-library-content)), so its root pins
 exactly the audited archives. The pin covers every byte the linker reads, because FFI-3 admits
 only self-contained archives whose members are inside those bytes.
@@ -203,6 +225,14 @@ of one takes one step, as a core function's call does, whatever the native code 
 ([MEM-30](budgets.md#mem-30-step-bounds)).
 
 ### FFI-3: Archives are admitted by their pin, before linking
+
+For `System`, pack checks all rows. A build selects the row for the full target triple
+when it retains a call. Every retained header, including mechanical releases and dependent
+callbacks, needs exactly one binding there. Pruning keeps declaration ranks stable. Each
+row's system libraries must equal the union of its plans' requirements, including data,
+resolver and callback imports. Only reviewed base imports are implicit. The same system
+lists and symbol home, version and collision rules apply. A System import is a direct
+load even with no archive, so a Linux Place subject to P3 refuses it.
 
 On a Linux Place subject to P3, each selected native archive needs a launcher-trusted
 closure audit bound to its target, SHA-256, the native archive set and the resolved link
@@ -489,12 +519,15 @@ handle in use, `take K` for a release, and `dir` for a `Dir`, where `K` is the h
 kind's definition identity (FFI-6). With no parameters the list is `()`. `RESULT` is `()`, a
 scalar's type name, or `new K` for `Option[foreign.Ptr[K]]`. So `sqlite`'s close is the line
 `hsq_close waits (take hirsel.ai/sqlite@1/sqlite/DbHandle) -> i32`. `hirsel inspect --foreign-header P`
-prints, for the foreign module `P`, a C header with each function's prototype as FFI-5's
+prints, for a `Native` module `P`, a C header with each function's prototype as FFI-5's
 table gives it, and a macro `HIRSEL_ABI_TEXT` whose expansion is one `static`, `__attribute__((used))`
 definition, placed in section `.hirsel_abi` (`__TEXT,__hirsel_abi` on Mach-O), of a `const char` array holding the module's ABI text with no
 terminating zero. Where the C compiler knows the `nonstring` attribute, the definition carries it, so
 `-Wextra -Werror` accepts the array. The adapter includes that header, so its C compiler checks every definition
 against the prototype the Hirsel header implies, and it expands `HIRSEL_ABI_TEXT` once. FFI-3 refuses an archive whose ABI text differs from the headers that call it.
+For `System`, `hirsel inspect --foreign-abi P` prints the ABI lines with local thunk names.
+`hirsel inspect --foreign-header P` appends the System thread, targets, libraries and
+local-name to plan-ID mappings in canonical order. No C header is required.
 In a build from a code store the check reads each function's header text from its foreign
 leaf, and `F` in these diagnostics is `object E`, `E` the archive's SHA-256. Every check of
 this table runs wherever an archive enters a link: a build from source, `hirsel build
@@ -543,6 +576,10 @@ names as the type argument of its functions' first parameter. `Foreign[T]` is re
 the type, when `T` is not an interface. Two foreign modules that name one interface are refused
 here, at the second module's first function, with the first module as the causal site.
 
+One `System` module holds all target rows for an interface. The package's ordinary Hirsel
+wrappers can select platform-specific calls with `match target.os` (PROG-6). All arms
+type-check and the same interface grant governs each arm.
+
 A `Foreign[I]` value is made only by an entry grant ([CAP-4](capabilities.md#cap-4-entry-grants)).
 It is not made by attenuation or by virtual construction, and it narrows to nothing. A
 parameter of `main` or of a test takes the grant `Foreign=D`, where `D` is the interface's
@@ -589,6 +626,13 @@ fn f(x: Foreign[Mine]) -> u64 { 0 }                              // refused: FFI
 
 A foreign function's parameters after the first, and its result, have only these forms. Every
 other type or mode is refused here, at the parameter or the result.
+
+For `System`, the header after the grant must match the selected plan's argument
+count and order, scalar widths and signs, loan element types and mutability, handle
+roles and ownership, return type and minimum blocking mode. `Dir` is excluded. The plan
+controls the native projection of a loan, including its length, layout and direction.
+It can supply hidden operands or copy an aggregate by value. The package cannot pass a
+native address or specify a dispatch slot. The C column below describes the archive ABI.
 
 | Hirsel | C (System V for the target) | rule |
 |---|---|---|
@@ -671,6 +715,12 @@ alongside, and nothing else can touch an exclusive one. A loan ends when the C f
 returns. Keeping its pointer past that point breaks the native contract (FFI-1).
 
 ### FFI-6: Handles
+
+A System plan binds each native role to one local marker per interface across all
+targets. Distinct roles cannot share a marker. A creator and its `take` release must
+use the same kind. Every target that binds the creator must bind the release its plan
+requires. A platform-exclusive kind needs that release only where it is created.
+One local release header may select different release plans on different targets.
 
 `foreign.Ptr[K]` is the core type of a **handle** of **kind** `K`. A kind is a `pub opaque`
 record with no fields, declared in a non-foreign module of the package that owns the foreign
@@ -783,6 +833,11 @@ is the only one then. Hirsel guarantees that a handle reaches a release at most 
 never used after one.
 
 ### FFI-7: Host stack and `waits`
+
+A potentially blocking System plan requires `waits` even on `Any`. A bounded copy
+on `Any` may use the host stack. On `Own` or `Initial` every header, including every
+release, must say `waits`. Both native providers share the single reached `Initial`
+claim and the same solitary-root eligibility rules.
 
 A foreign function not declared `waits` runs on the native stack of the thread that runs the
 calling task, with at least `native_call_stack_min` bytes free at entry. It holds that thread until it
@@ -939,6 +994,7 @@ native time or memory bounded relies on its package's audited bounds. Hirsel cha
 
 ### FFI-8: A program that reaches foreign code is never recorded, replayed or reused
 
+Both `Native` and `System` calls count as native reach, including System calls with no archive.
 Static opacity is computed **per unit**, cut at `task.spawn_unit` boundaries. A unit `U`'s
 local closure follows direct calls, same-unit `task.spawn`, flow stages, and type hooks
 (finalizers, clones, codecs) reachable from `U`'s entry without descending into functions
@@ -996,7 +1052,8 @@ reused. Archive pins do not make native results deterministic. A build runs no n
 
 A foreign function has no checked IR. Its code address ([PROG-10](programs.md#prog-10-code-addresses))
 is `H("hirsel.code-foreign.v1", e ‖ s ‖ x ‖ a)`. `e` is its identity encoding, and `s` its
-PROG-9 header text `S` as a text. `x` is its C symbol as a text. `a` is the module's
+PROG-9 header text `S` as a text. `x` is its C symbol or local thunk name as a text.
+For `Native`, `a` is the module's
 **archive-set digest**: SHA-256 over the module's thread declaration, as the foreign leaf's
 byte, and then its archive table, with no row count, each row
 written in ascending order of target as the target text (its length as an unsigned LEB128
@@ -1008,6 +1065,11 @@ is the same on every target, and it changes when any target's archive changes, w
 added, when a row's system libraries change, or when the header, the prefix or the thread
 declaration changes. A revision names the code a call runs on every
 target, so adding a musl row changes the revisions of the functions that reach that module.
+For `System`, `a` is SHA-256 of byte 5, the thread byte (0 for Any, 1 for Own,
+2 for Initial) and the counted target table. Each row encodes target text, a counted
+list of library texts and a counted list of (local name text, binding ID text) pairs.
+Counts and text lengths use unsigned LEB128 and FFI-2 determines the ordering.
+Changing a binding on any target changes the revision. Reordering rows does not.
 See FFI-16 for contained function addresses.
 
 ## Laws
@@ -1018,7 +1080,7 @@ and [SQLite fixtures](https://github.com/hirsel-lang/sqlite/blob/main/VERIFICATI
 
 ## Contained foreign code
 
-FFI-10 to FFI-16 add a second kind of foreign module, a **contained module**. Its code is
+FFI-10 to FFI-16 govern the **contained module**. Its code is
 shipped as one pinned sandboxed WebAssembly (Wasm) module, not as a static archive. The
 compiler ahead-of-time compiles that module to native machine code at build and embeds the
 compiled artifact in the output binary's native code section (FFI-15); at run time the embedded
