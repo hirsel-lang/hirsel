@@ -301,6 +301,114 @@ fn member_fault(d: Dir, base: String, dir: String) -> Option[String] waits {
     }
 }
 
+pub opaque type SourcePages {
+    store: self_host.BuildCache,
+    recorded_ns: u64,
+    scope: Bytes,
+    prefix: String,
+    key: Bytes,
+    page: Map[u64, (String, check.SavedSource)],
+    count: u64,
+    dirty: bool,
+}
+
+pub fn source_pages(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    member: String,
+) -> Option[SourcePages] waits {
+    let net = prepared_run.network(launcher)?
+    let recorded_ns = host.wall_ms(net.clock) * 1_000_000
+    let (dev, ino) = result.ok(prepared_run.dir_identity(d, "."))?
+    let store = result.ok(self_host.cache_open_default(d, launcher, None, None, false))?
+    Some(SourcePages(
+        store: take store,
+        recorded_ns: recorded_ns,
+        scope: standalone.sha256_bytes(b"hirsel/source-files/1"),
+        prefix: "hirsel/source-files/1/\(dev)/\(ino)/\(member)/",
+        key: [],
+        page: map.new(),
+        count: 0,
+        dirty: false,
+    ))
+}
+
+pub fn save_sources(p: SourcePages) waits {
+    if !p.dirty {
+        return
+    }
+    let codec: std.codec.Codec[Map[u64, (String, check.SavedSource)]] = std.codec.of()
+    let mut raw: Bytes = []
+    if result.is_ok(std.codec.encode(codec, mut raw, p.page)) {
+        let _ = self_host.cache_store(p.store, p.scope, p.key, raw)
+    }
+}
+
+fn next_source(mut p: SourcePages) waits {
+    if p.count % 32 == 0 {
+        save_sources(p)
+        p.page = map.new()
+        p.dirty = false
+        p.key = standalone.sha256_bytes(string.as_bytes("\(p.prefix)\(p.count)"))
+        if let Ok(Some((take raw, _))) = self_host.cache_lookup_quiet(p.store, p.scope, p.key) {
+            let codec: std.codec.Codec[Map[u64, (String, check.SavedSource)]] = std.codec.of()
+            if let Ok(take saved) = std.codec.decode(codec, raw) {
+                p.page = take saved
+            }
+        }
+    }
+    p.count += 1
+}
+
+fn read_source(
+    dir: Dir,
+    leaf: String,
+    base: Dir,
+    rel: String,
+    path: String,
+    mut pages: SourcePages,
+    mut hashes: check.SourceHashes,
+    mut data: Bytes,
+) -> bool waits {
+    let Some(stamp) = prepared_run.source_stamp(dir, leaf) else {
+        return result.is_ok(std.file.read(base, mut data, clone(rel)))
+    }
+    let slot = pages.count % 32
+    next_source(mut pages)
+    if let Some(
+        (name, saved),
+    ) = map.get(
+        pages.page,
+        slot,
+    ) && name == path && check.source_matches(saved, stamp, pages.recorded_ns) {
+        data = clone(saved.data)
+        map.insert(mut hashes, clone(path), (clone(data), saved.hash))
+        return true
+    }
+    if result.is_err(std.file.read(base, mut data, clone(rel))) {
+        return false
+    }
+    let hash = check.digest_bytes(data)
+    map.insert(mut hashes, clone(path), (clone(data), hash))
+    if list.len(data) == stamp.size && prepared_run.source_stamp(dir, leaf) == Some(stamp) {
+        map.insert(
+            mut pages.page,
+            slot,
+            (
+                clone(path),
+                check.SavedSource(
+                    stamp: stamp,
+                    recorded_ns: pages.recorded_ns,
+                    hash: hash,
+                    data: clone(data),
+                ),
+            ),
+        )
+        pages.dirty = true
+    }
+    true
+}
+
 /// Reads `path` under its enclosing package directory from `files` when `contained` holds,
 /// enforcing package-boundary containment for source symlinks. `opened` keeps each package
 /// directory for the next file in it: a Dir stays open until the program ends.
@@ -310,6 +418,8 @@ pub fn read_captured_file(
     files: List[String],
     contained: bool,
     mut opened: Map[String, Dir],
+    mut pages: Option[SourcePages],
+    mut hashes: check.SourceHashes,
     mut data: Bytes,
 ) -> bool waits {
     if !contained {
@@ -336,7 +446,24 @@ pub fn read_captured_file(
             base_dir = dir
         }
     }
-    result.is_ok(std.file.read(base_dir, mut data, dep_relative_path(pkg_dir, path)))
+    let rel = dep_relative_path(pkg_dir, path)
+    if let Some(mut cache) = pages && string.ends_with(rel, ".hirsel") {
+        if let Some((parent, leaf)) = string.rsplit_once(rel, "/") {
+            let name = dep_join_rel(pkg_dir, parent)
+            let nested = if let Some(dir) = map.get(opened, name) {
+                dir
+            } else {
+                let Ok(dir) = host.open_dir(base_dir, clone(parent)) else {
+                    return result.is_ok(std.file.read(base_dir, mut data, clone(rel)))
+                }
+                map.insert(mut opened, take name, dir)
+                dir
+            }
+            return read_source(nested, leaf, base_dir, rel, path, mut cache, mut hashes, mut data)
+        }
+        return read_source(base_dir, rel, base_dir, rel, path, mut cache, mut hashes, mut data)
+    }
+    result.is_ok(std.file.read(base_dir, mut data, rel))
 }
 
 /// Why a capture of `member` could not read `path`: a workspace that does not load, or a
