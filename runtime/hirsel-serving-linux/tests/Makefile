@@ -84,9 +84,11 @@ packed: serving-layout-guard
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
 	chmod 500 $(OUT)/laws
+	cc -O1 -Wall -Wextra -Werror tools/pack-host/worker/tests/plan.c -o $(OUT)/plan
 	(
 	    cd $(OUT)
 	    ./laws
+	    ./plan ./pack-worker
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
 	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID

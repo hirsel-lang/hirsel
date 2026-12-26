@@ -8,11 +8,10 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "slab_sites.h"
 
-typedef struct { const char *name; size_t length; uintptr_t address; } Symbol;
 extern int hirsel_core_slab_main(int, const char **, const Symbol *, size_t);
 extern const uint64_t *hirsel_core_slab_identity(void);
-extern long hirsel_core_slab_install(const void *, size_t, const Symbol *, size_t, void *);
 static struct stat held;
 static int entered;
 static int check(int argc, const char **argv) {
@@ -27,7 +26,6 @@ static int check(int argc, const char **argv) {
 }
 
 /* Each section starts at its own alignment, on pages of its own, inside the mapping. */
-typedef struct { uint64_t base, size, text, data, entry; } Image;
 static void sections(void) {
     const uint32_t page = getpagesize();
     const uint32_t aligns[] = {1,8,page/2,page,2*page,16*page};
@@ -74,6 +72,7 @@ static void sections(void) {
 
 int main(void) {
     sections();
+    slab_sites();
     const char *args[] = {"host","./slab-test","guest",NULL};
     Symbol sym = {"answer",6,(uintptr_t)&check - 1};
     const char script[] = "#!/bin/sh\n# hirsel slab 00000038\nexec '/host' \"$0\" \"$@\"\n";

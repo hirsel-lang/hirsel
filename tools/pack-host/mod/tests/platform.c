@@ -7,9 +7,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "../../../../runtime/hirsel-native-host/tests/slab_sites.h"
 
 typedef struct { const char *name; size_t length; } View;
-typedef struct { View name; uintptr_t address; } Symbol;
 typedef uint64_t (*Entry)(void);
 typedef struct { uint64_t size; uint8_t digest[32], key[32], raw[8192]; } Frame;
 
@@ -29,7 +29,6 @@ extern uint8_t hirsel_core_code_activate(void *, uint64_t, void *, uint64_t *);
 extern Entry hirsel_core_code_dispatch_begin(void *, uint64_t *);
 extern void hirsel_core_code_dispatch_end(uint64_t);
 extern int hirsel_core_slab_main(int, const char **, const Symbol *, size_t);
-extern long hirsel_core_slab_install(const void *, size_t, const Symbol *, size_t, void *);
 
 static uint8_t member[32] = {4}, sig[32] = {5};
 
@@ -130,7 +129,7 @@ int main(void) {
     FILE *file = fopen("script", "wx");
     assert(file && fwrite(script, 1, n, file) == n && !fclose(file));
     const char *argv[] = {"host", "script", "arg", NULL};
-    Symbol sym = {{"answer",6},40};
+    Symbol sym = {"answer",6,40};
     assert(hirsel_core_slab_main(3, argv, NULL, 0) == 103);
     assert(hirsel_core_slab_main(3, argv, &sym, 1) == 44);
     uint64_t out[5] = {0};
@@ -139,5 +138,6 @@ int main(void) {
     assert(!hirsel_core_slab_install(script+offset, n-offset, &sym, 1, out));
     assert(!(out[2] % 8192) && !(out[3] % 16384) && out[4] == out[2]);
     assert(!munmap((void *)out[0], out[1]));
-    puts("HIRSLAB: aligned data, RIP relocation, import addend, argv, truncated images refused");
+    slab_sites();
+    puts("HIRSLAB: aligned data, RIP relocation, import addend, argv, truncated images and import slot writes refused");
 }
