@@ -36,8 +36,21 @@ fn own_addresses(ctx: u64) -> u64 noalloc {
 
 @private_kernel
 fn socket_chunk(index: u64) -> u64 noalloc {
+    let mut n = (index + 64) >> 6
     let mut k = 0
-    while ((index + 64) >> (k + 7)) != 0 {
+    while n >= 256 {
+        n = n >> 8
+        k = k + 8
+    }
+    if n >= 16 {
+        n = n >> 4
+        k = k + 4
+    }
+    if n >= 4 {
+        n = n >> 2
+        k = k + 2
+    }
+    if n >= 2 {
         k = k + 1
     }
     k
@@ -48,7 +61,11 @@ fn socket_at(table: u64, index: u64) -> u64 noalloc {
     if index >= socket_limit() {
         0
     } else {
-        let k = socket_chunk(index)
+        let k = if index < 64 {
+            0
+        } else {
+            socket_chunk(index)
+        }
         let chunk = rt.atomic_load64(table + rt.offset_of(SocketTable, chunks) + 8 * k, Acquire)
         if chunk == 0 {
             0
@@ -79,7 +96,11 @@ fn socket_reserve(table: u64) -> u64 noalloc {
         let next = (link >> 2) & 0x7ffffff
         let seen = rt.atomic_cas64(free, head, ((head | 0xfffffff) + 1) | next, AcqRel)
         if seen == head {
-            rt.atomic_store64(first + rt.offset_of(SocketRow, key), link ^ ((next ^ index) << 2), Relaxed)
+            rt.atomic_store64(
+                first + rt.offset_of(SocketRow, key),
+                link ^ ((next ^ index) << 2),
+                Relaxed,
+            )
             row = first
         }
         head = seen
@@ -103,7 +124,11 @@ fn socket_grow(table: u64) -> u64 noalloc {
             let seen = rt.atomic_cas64(grown, index, index + 1, AcqRel)
             if seen == index {
                 row = socket_at(table, index)
-                rt.atomic_store64(row + rt.offset_of(SocketRow, key), (1 << 57) | (index << 2), Relaxed)
+                rt.atomic_store64(
+                    row + rt.offset_of(SocketRow, key),
+                    (1 << 57) | (index << 2),
+                    Relaxed,
+                )
             }
             index = seen
         }
@@ -144,18 +169,47 @@ fn socket_serves(row: u64, key: u64, part: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn socket_row(ctx: u64, key: u64, kind: u64, part: u64) -> u64 noalloc {
-    let row = if key >> 57 == 1 && (key & 3) == (part & 3) {
+fn socket_lookup(ctx: u64, key: u64, part: u64) -> u64 noalloc {
+    if key >> 57 == 1 && (key & 3) == (part & 3) {
         socket_at(socket_table(ctx), (key >> 2) & 0x7ffffff)
     } else {
         0
     }
+}
+
+@private_kernel
+fn socket_row(ctx: u64, key: u64, kind: u64, part: u64) -> u64 noalloc {
+    let row = socket_lookup(ctx, key, part)
     if row != 0
         && rt.atomic_load64(row + rt.offset_of(SocketRow, kind), Acquire) == kind
         && socket_serves(row, key, part) {
         row
     } else {
         0
+    }
+}
+
+type StreamTarget {
+    row: u64,
+    transport: u64,
+    fd: u64
+}
+
+// Sample all three fields before the generation check. No sampled descriptor
+// or transport escapes if a close or a new occupant changed the state.
+@private_kernel
+fn stream_target(ctx: u64, key: u64, part: u64) -> StreamTarget noalloc {
+    let row = socket_lookup(ctx, key, part)
+    if row != 0 && rt.atomic_load64(row + rt.offset_of(SocketRow, kind), Acquire) == 2 {
+        let transport = rt.atomic_load64(row + rt.offset_of(SocketRow, transport), Acquire)
+        let fd = rt.atomic_load64(row + rt.offset_of(SocketRow, fd), Acquire)
+        if socket_serves(row, key, part) {
+            StreamTarget(row: row, transport: transport, fd: fd)
+        } else {
+            StreamTarget(row: 0, transport: 0, fd: 0 - 1)
+        }
+    } else {
+        StreamTarget(row: 0, transport: 0, fd: 0 - 1)
     }
 }
 
@@ -174,10 +228,13 @@ pub fn hirsel_core_socket_waits(ctx: u64, key: u64) -> u64 noalloc {
     } else {
         rt.atomic_load64(row + rt.offset_of(SocketRow, kind), Acquire)
     }
-    if (kind == 1 || kind == 2)
-        && socket_serves(row, key, 0)
-        && (rt.atomic_load64(row + rt.offset_of(SocketRow, state), Acquire) & 0xffffffff) != 0 {
-        row
+    if kind == 1 || kind == 2 {
+        let word = rt.atomic_load64(row + rt.offset_of(SocketRow, state), Acquire)
+        if (word ^ socket_word(key, 0)) >> 32 == 0 && (word & 0xffffffff) != 0 {
+            row
+        } else {
+            0
+        }
     } else {
         0
     }
@@ -229,8 +286,15 @@ fn socket_recycle(table: u64, row: u64) noalloc {
 
 // A denied call, or one whose task was already cancelled, started no send.
 @private_kernel
-fn row_sent(row: u64, key: u64, answer: Outcome) -> Outcome noalloc {
+fn row_sent(row: u64, key: u64, answer: Outcome, plain: bool) -> Outcome noalloc {
     if row != 0 && answer.status == 0u8 && answer.error != 1 && socket_serves(row, key, 2) {
+        if plain
+            && answer.written != 0
+            && answer.error == 0
+            && (rt.load64(row + rt.offset_of(SocketRow, options)) & 960) != 0 {
+            let slot = row + rt.offset_of(SocketRow, sent_bytes)
+            rt.atomic_store64(slot, (rt.load64(slot) + answer.written) & 0xffffffff, Release)
+        }
         let abandoned = answer.error == 6 || answer.error == 7
         rt.store8(
             row + rt.offset_of(SocketRow, abandoned),
@@ -246,7 +310,7 @@ fn row_sent(row: u64, key: u64, answer: Outcome) -> Outcome noalloc {
 
 @private_kernel
 fn socket_sent(ctx: u64, key: u64, answer: Outcome) -> Outcome noalloc {
-    row_sent(socket_row(ctx, key, 2, 2), key, answer)
+    row_sent(socket_row(ctx, key, 2, 2), key, answer, false)
 }
 
 @private_kernel
@@ -317,7 +381,8 @@ pub fn hirsel_core_live_sockets(cfg: u64) -> u64 noalloc {
         if (
             rt.atomic_load64(socket_at(table, i) + rt.offset_of(SocketRow, state), Acquire)
                 & 0xffffffff
-        ) != 0 {
+        )
+            != 0 {
             count = count + 1
         }
         i = i + 1

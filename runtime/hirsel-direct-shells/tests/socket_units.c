@@ -147,8 +147,10 @@ static uint8_t opens(Word ctx, unsigned pair) {
         Outcome halves = hirsel_core_net_split(ctx, key, 0);
         assert(ok(halves) == key + 1 && halves.written == key + 2);
         expect(ctx, halves.value, tag);
-        Buffer data = {&tag, sizeof tag, sizeof tag}, none = {&tag, 0, 0};
-        assert(ok(hirsel_core_host_send_pair(ctx, halves.written, &data, &none, 0, 0, 0, 0)) == sizeof tag);
+        size_t cut = round % (sizeof tag + 1);
+        Buffer prefix = {&tag, cut, cut};
+        Buffer tail = {(uint8_t *)&tag + cut, sizeof tag - cut, sizeof tag - cut};
+        assert(ok(hirsel_core_host_send_pair(ctx, halves.written, &prefix, &tail, 0, 0, 0, 0)) == sizeof tag);
         assert(recv(peer, &back, sizeof back, MSG_WAITALL) == sizeof back && back == tag);
         atomic_store(&pairs[pair].half, halves.value);
         if (round & 1) {
