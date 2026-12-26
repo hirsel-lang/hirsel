@@ -186,80 +186,63 @@ fn tls_send_pair(io: u64, prefix: u64, tail: u64) -> Outcome noalloc {
     } else {
         let plen = rt.load64(prefix + 8)
         let tlen = rt.load64(tail + 8)
-        let total = plen + tlen
-        let count = if total < 245760 {
-            total
+        let limit = if s.protocol == 0x304 && s.outer == 0 {
+            let seq = rt.load64(tls_direction(a.stream, true) + 96)
+            if seq < 0x1000000 {
+                shared_min(tls_batch_records() * 16384, (0x1000000 - seq) * 16384)
+            } else {
+                16384
+            }
         } else {
-            245760
+            16384
         }
-        let records = (count + 16383) / 16384
-        let need = count + records * (tls_overhead(a.stream) + 1)
+        let first = shared_min(plen, limit)
+        let count = first + shared_min(tlen, limit - first)
+        let need = count + ((count + 16383) / 16384) * tls_overhead(a.stream)
         if count == 0 {
             result(0, 0, 0)
-        } else if tls_output(a.stream, need) == 0 {
+        } else if tls_send_output(a.stream, count, need) == 0 {
             result(0, 13, 0)
         } else {
-            let mut offset = 0
+            let state = rt.borrow_mut(TlsStream, a.stream)
             let mut committed = 0
             let mut ok = true
-            while ok && offset < count {
-                let len = if count - offset > 16384 {
-                    16384
-                } else {
-                    count - offset
-                }
-                let first = if offset < plen {
-                    if plen - offset < len {
-                        plen - offset
-                    } else {
-                        len
-                    }
+            while ok && committed < count {
+                let n = shared_min(count - committed, 16384)
+                let n1 = if committed < first {
+                    shared_min(first - committed, n)
                 } else {
                     0
                 }
-                let second = len - first
-                let size = if s.protocol == 0x304 && (first == len || first == 0) {
-                    tls_pack_direct(
-                        io,
-                        if first != 0 {
-                            rt.load64(prefix) + offset
-                        } else {
-                            rt.load64(tail) + offset - plen
-                        },
-                        len,
-                    )
-                } else if second != 0 {
-                    tls_pack_pair(
-                        io,
-                        rt.load64(prefix) + offset,
-                        first,
-                        rt.load64(tail) + offset + first - plen,
-                        second,
-                    )
+                let src = if n1 != 0 {
+                    rt.load64(prefix) + committed
                 } else {
-                    tls_pack(
-                        io,
-                        23,
-                        true,
-                        if first != 0 {
-                            rt.load64(prefix) + offset
-                        } else {
-                            rt.load64(tail) + offset - plen
-                        },
-                        len,
-                    )
+                    rt.load64(tail) + (committed - first)
                 }
-                if size == 0 {
-                    ok = false
+                let out = state.outgoing + state.pending
+                let size = if s.protocol == 0x304 && (n1 == n || n1 == 0) {
+                    tls13_frame(a.stream, out, 23, true, src, n, true)
                 } else {
-                    let state = rt.borrow_mut(TlsStream, a.stream)
+                    state.cipher_only = false
+                    let text = out + tls_head(a.stream, true)
+                    if n1 == 0 || n1 == n {
+                        rt.copy(text, src, n)
+                    } else {
+                        rt.copy(text, src, n1)
+                        rt.copy(text + n1, rt.load64(tail), n - n1)
+                    }
+                    tls_frame(a.stream, out, 23, true, n)
+                }
+                ok = size != 0
+                if ok {
                     state.pending = state.pending + size
-                    offset = offset + len
-                    committed = committed + len
+                    committed = committed + n
                 }
             }
             if !ok {
-                tls_result(io, false, 0, 0)
+                state.spent = 1
+                tls_drop_output(a.stream)
+                tls_failure(4)
             } else if tls_flush(io) || a.error == 6 || a.error == 7 || a.stopped != 0 {
                 result(committed, 0, committed)
             } else {

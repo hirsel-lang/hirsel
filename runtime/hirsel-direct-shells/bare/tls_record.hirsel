@@ -6,6 +6,8 @@ type TlsStream {
     role: u64,
     peer_verified: bool,
     offer_tls12: bool,
+    batch: bool,
+    cipher_only: bool,
     protocol: u64,
     suite: u64,
     tls12_suite: u64,
@@ -44,8 +46,7 @@ type TlsStream {
     plain: u64,
     plain_cap: u64,
     outgoing: u64,
-    outgoing_cap: u64,
-    outgoing_wipe: u64
+    outgoing_cap: u64
 }
 
 type TlsIo {
@@ -246,8 +247,6 @@ fn tls_return_block(slot: u64, p: u64, extent: u64) noalloc {
 
 const tls_scratch: Inline[u64, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-const tls_batch_scratch: Inline[u64, 2] = [0, 0]
-
 @private_kernel
 fn tls_scratch_slot(stream: u64) -> u64 noalloc {
     rt.global(tls_scratch) + (rt.borrow(TlsStream, stream).fd & 15) * 8
@@ -255,9 +254,7 @@ fn tls_scratch_slot(stream: u64) -> u64 noalloc {
 
 @private_kernel
 fn tls_take_scratch(stream: u64, cap: u64) -> u64 noalloc {
-    if cap > 16648 && cap <= 262560 {
-        tls_take_block(rt.global(tls_batch_scratch) + rt.borrow(TlsStream, stream).role * 8, 262560)
-    } else if cap > 16648 {
+    if cap > 16648 {
         c.calloc(1, cap)
     } else {
         tls_take_block(tls_scratch_slot(stream), 16648)
@@ -266,36 +263,12 @@ fn tls_take_scratch(stream: u64, cap: u64) -> u64 noalloc {
 
 @private_kernel
 fn tls_return_scratch(stream: u64, p: u64, cap: u64) noalloc {
-    let slot = if cap > 16648 && cap <= 262560 {
-        rt.global(tls_batch_scratch) + rt.borrow(TlsStream, stream).role * 8
-    } else if cap > 16648 {
+    let slot = if cap > 16648 {
         0
     } else {
         tls_scratch_slot(stream)
     }
-    tls_return_block(
-        slot,
-        p,
-        if cap > 16648 && cap <= 262560 {
-            262560
-        } else {
-            cap
-        },
-    )
-}
-
-@private_kernel
-fn tls_return_cipher_scratch(stream: u64, p: u64, cap: u64) noalloc {
-    let slot = if cap > 16648 && cap <= 262560 {
-        rt.global(tls_batch_scratch) + rt.borrow(TlsStream, stream).role * 8
-    } else if cap > 16648 {
-        0
-    } else {
-        tls_scratch_slot(stream)
-    }
-    if slot == 0 || rt.atomic_cas64(slot, 0, p, AcqRel) != 0 {
-        c_void.free(p)
-    }
+    tls_return_block(slot, p, cap)
 }
 
 @private_kernel
@@ -489,46 +462,14 @@ fn tls_record_key(suite: u64, key: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn tls_protect(stream: u64, send: bool, header: u64, src: u64, n: u64, dst: u64) -> bool noalloc {
-    let s = rt.borrow(TlsStream, stream)
-    let key = tls_direction(stream, send)
-    let seq = rt.load64(key + 96)
-    let nonce = rt.stack_alloc(16, 8)
-    rt.copy(nonce, key + 80, 12)
-    xor_counter(nonce, 0, seq)
-    let ok = seq < 0x1000000
-        && crypt_record(
-            send,
-            s.suite,
-            key + 48,
-            key + 104,
-            true,
-            nonce,
-            header,
-            5,
-            0,
-            0,
-            src,
-            n,
-            dst,
-        )
-    if ok {
-        rt.store64(key + 96, seq + 1)
-    }
-    rt.wipe(nonce, 16)
-    ok
-}
-
-@private_kernel
-fn tls_protect_tail(
+fn tls_protect(
     stream: u64,
     send: bool,
     header: u64,
     src: u64,
     n: u64,
-    tail: u64,
-    tail_n: u64,
     dst: u64,
+    append_type: bool,
 ) -> bool noalloc {
     let s = rt.borrow(TlsStream, stream)
     let key = tls_direction(stream, send)
@@ -536,13 +477,20 @@ fn tls_protect_tail(
     let nonce = rt.stack_alloc(16, 8)
     rt.copy(nonce, key + 80, 12)
     xor_counter(nonce, 0, seq)
+    let mode = if s.suite < 2 {
+        c.hirsel_core_aes_mode()
+    } else {
+        0
+    }
     let ok = seq < 0x1000000
-        && crypt_record_tail(
+        && s.suite <= 2
+        && crypt_prepared(
+            append_type,
             send,
+            mode,
             s.suite,
             key + 48,
             key + 104,
-            true,
             nonce,
             header,
             5,
@@ -550,15 +498,44 @@ fn tls_protect_tail(
             0,
             src,
             n,
-            tail,
-            tail_n,
             dst,
         )
     if ok {
         rt.store64(key + 96, seq + 1)
+    } else {
+        rt.wipe(dst, n)
     }
     rt.wipe(nonce, 16)
     ok
+}
+
+const tls_batch_scratch: Inline[u64, 2] = [0, 0]
+
+@private_kernel
+fn tls_batch_records() -> u64 noalloc {
+    4
+}
+
+@private_kernel
+fn tls_batch_slot(stream: u64) -> u64 noalloc {
+    rt.global(tls_batch_scratch) + rt.borrow(TlsStream, stream).role * 8
+}
+
+@private_kernel
+fn tls_send_output(stream: u64, n: u64, need: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    if n < 16384 || s.outer != 0 || s.protocol != 0x304 {
+        tls_output(stream, need)
+    } else {
+        let p = tls_take_block(tls_batch_slot(stream), tls_batch_records() * (16384 + 22))
+        if p != 0 {
+            s.outgoing = p
+            s.outgoing_cap = need
+            s.batch = true
+            s.cipher_only = true
+        }
+        p
+    }
 }
 
 @private_kernel
@@ -568,7 +545,6 @@ fn tls_output(stream: u64, need: u64) -> u64 noalloc {
         s.outgoing = tls_take_scratch(stream, need)
         if s.outgoing != 0 {
             s.outgoing_cap = need
-            s.outgoing_wipe = 2
         }
     } else if need > s.outgoing_cap && need <= 16648 {
         s.outgoing_cap = need
@@ -584,14 +560,21 @@ fn tls_output(stream: u64, need: u64) -> u64 noalloc {
 fn tls_drop_output(stream: u64) noalloc {
     let s = rt.borrow_mut(TlsStream, stream)
     if s.outgoing != 0 {
-        if s.outgoing_wipe != 0 {
-            tls_return_scratch(stream, s.outgoing, s.outgoing_cap)
+        if s.batch {
+            let slot = tls_batch_slot(stream)
+            if !s.cipher_only {
+                rt.wipe(s.outgoing, s.outgoing_cap)
+            }
+            if rt.atomic_cas64(slot, 0, s.outgoing, AcqRel) != 0 {
+                c_void.free(s.outgoing)
+            }
+            s.batch = false
+            s.cipher_only = false
         } else {
-            tls_return_cipher_scratch(stream, s.outgoing, s.outgoing_cap)
+            tls_return_scratch(stream, s.outgoing, s.outgoing_cap)
         }
         s.outgoing = 0
         s.outgoing_cap = 0
-        s.outgoing_wipe = 0
         s.pending = 0
         s.sent = 0
     }
@@ -640,60 +623,6 @@ fn tls_pack(io: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> u64 noalloc {
         let out = slot + s.pending
         rt.copy(out + tls_head(a.stream, encrypted), p, n)
         size = tls_frame(a.stream, out, tag, encrypted, n)
-        if size != 0 {
-            s.outgoing_wipe = 1
-        }
-    }
-    if size == 0 {
-        s.spent = 1
-        tls_drop_output(a.stream)
-    }
-    size
-}
-
-@private_kernel
-fn tls_pack_direct(io: u64, p: u64, n: u64) -> u64 noalloc {
-    let a = rt.borrow_mut(TlsIo, io)
-    let s = rt.borrow_mut(TlsStream, a.stream)
-    let slot = tls_output(a.stream, s.pending + n + tls_overhead(a.stream) + 1)
-    let mut size = 0
-    if slot == 0 {
-        a.error = 13
-    } else {
-        size = tls13_frame_direct(a.stream, slot + s.pending, p, n)
-        if size != 0 && s.outgoing_wipe == 2 {
-            s.outgoing_wipe = 0
-        }
-    }
-    if size == 0 {
-        s.spent = 1
-        tls_drop_output(a.stream)
-    }
-    size
-}
-
-@private_kernel
-fn tls_pack_pair(io: u64, p: u64, n1: u64, q: u64, n2: u64) -> u64 noalloc {
-    let a = rt.borrow_mut(TlsIo, io)
-    let s = rt.borrow_mut(TlsStream, a.stream)
-    let n = n1 + n2
-    let slot = tls_output(a.stream, s.pending + n + tls_overhead(a.stream) + 1)
-    let mut size = 0
-    if slot == 0 {
-        a.error = 13
-    } else {
-        let out = slot + s.pending
-        let text = out + tls_head(a.stream, true)
-        if n1 != 0 {
-            rt.copy(text, p, n1)
-        }
-        if n2 != 0 {
-            rt.copy(text + n1, q, n2)
-        }
-        size = tls_frame(a.stream, out, 23, true, n)
-        if size != 0 {
-            s.outgoing_wipe = 1
-        }
     }
     if size == 0 {
         s.spent = 1
@@ -704,17 +633,24 @@ fn tls_pack_pair(io: u64, p: u64, n1: u64, q: u64, n2: u64) -> u64 noalloc {
 
 @private_kernel
 fn tls_frame(stream: u64, out: u64, tag: u64, encrypted: bool, n: u64) -> u64 noalloc {
-    rt.store64(stream + rt.offset_of(TlsStream, outgoing_wipe), 1)
     let s = rt.borrow(TlsStream, stream)
     if encrypted && s.protocol == 0x303 {
         tls12_frame(stream, out, tag, n)
     } else {
-        tls13_frame(stream, out, tag, encrypted, n)
+        tls13_frame(stream, out, tag, encrypted, out + 5, n, false)
     }
 }
 
 @private_kernel
-fn tls13_frame(stream: u64, out: u64, tag: u64, encrypted: bool, n: u64) -> u64 noalloc {
+fn tls13_frame(
+    stream: u64,
+    out: u64,
+    tag: u64,
+    encrypted: bool,
+    src: u64,
+    n: u64,
+    append_type: bool,
+) -> u64 noalloc {
     rt.store8(
         out,
         if encrypted {
@@ -730,24 +666,11 @@ fn tls13_frame(stream: u64, out: u64, tag: u64, encrypted: bool, n: u64) -> u64 
         n
     }
     big_endian(out + 3, 2, size)
-    if encrypted {
+    if encrypted && !append_type {
         rt.store8(out + 5 + n, tag)
     }
-    if !encrypted || tls_protect(stream, true, out, out + 5, n + 1, out + 5) {
+    if !encrypted || tls_protect(stream, true, out, src, n + 1, out + 5, append_type) {
         size + 5
-    } else {
-        0
-    }
-}
-
-@private_kernel
-fn tls13_frame_direct(stream: u64, out: u64, src: u64, n: u64) -> u64 noalloc {
-    let inner = [23]
-    rt.store8(out, 23)
-    rt.store16(out + 1, 0x0303)
-    big_endian(out + 3, 2, n + 17)
-    if tls_protect_tail(stream, true, out, src, n, rt.ptr(inner), 1, out + 5) {
-        n + 22
     } else {
         0
     }
@@ -912,7 +835,7 @@ fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
                     && kind == 23
                     && rt.load8(rec + 2) == 3
                     && n >= 17
-                    && tls_protect(a.stream, false, rec, rec + 5, n - 16, plain) {
+                    && tls_protect(a.stream, false, rec, rec + 5, n - 16, plain, false) {
                     let mut len = n - 16
                     while len > 0 && rt.load8(plain + len - 1) == 0 {
                         len = len - 1

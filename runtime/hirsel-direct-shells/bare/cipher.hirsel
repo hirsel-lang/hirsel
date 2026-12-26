@@ -85,6 +85,7 @@ fn auth_parts(state: u64, chacha: bool, mode: u64, a: u64, n: u64, b: u64, m: u6
 
 @private_kernel
 fn cipher_stream(
+    append_type: bool,
     chacha: bool,
     st: u64,
     keys: u64,
@@ -97,7 +98,7 @@ fn cipher_stream(
     let buf = rt.stack_alloc(64, 8)
     let mut i = 0
     if chacha {
-        let blocks = n >> 6
+        let blocks = (n - rt.u64(append_type)) >> 6
         if blocks != 0 {
             rt.chacha20_xor(st, src, dst, blocks, chacha_avx2_mode())
             i = blocks << 6
@@ -105,7 +106,12 @@ fn cipher_stream(
         let rem = n - i
         if rem != 0 {
             rt.zero(buf, 64)
-            rt.copy(buf, src + i, rem)
+            if append_type {
+                rt.copy(buf, src + i, rem - 1)
+                rt.store8(buf + rem - 1, 23)
+            } else {
+                rt.copy(buf, src + i, rem)
+            }
             rt.chacha20_xor(st, buf, buf, 1, 0)
             rt.copy(dst + i, buf, rem)
         }
@@ -121,11 +127,7 @@ fn cipher_stream(
                 j = j + 16
             }
             aes_portable(keys, end, buf)
-            let count = if n - i < 64 {
-                n - i
-            } else {
-                64
-            }
+            let count = shared_min(n - rt.u64(append_type) - i, 64)
             let mut at = 0
             while count - at >= 8 {
                 rt.store64(dst + i + at, rt.load64(src + i + at) ^ rt.load64(buf + at))
@@ -136,91 +138,13 @@ fn cipher_stream(
                 at = at + 1
             }
             i = i + count
+            if count < 64 && append_type {
+                rt.store8(dst + i, 23 ^ rt.load8(buf + count))
+                i = i + 1
+            }
         }
     }
     rt.wipe(buf, 64)
-}
-
-@private_kernel
-fn cipher_stream_tail(
-    chacha: bool,
-    st: u64,
-    keys: u64,
-    end: u64,
-    iv: u64,
-    src: u64,
-    n: u64,
-    tail: u64,
-    tail_n: u64,
-    dst: u64,
-) noalloc {
-    let buf = rt.stack_alloc(128, 8)
-    if chacha {
-        let blocks = n >> 6
-        if blocks != 0 {
-            rt.chacha20_xor(st, src, dst, blocks, chacha_avx2_mode())
-        }
-        let offset = blocks << 6
-        let rem = n - offset
-        if rem + tail_n != 0 {
-            rt.zero(buf, 64)
-            if rem != 0 {
-                rt.copy(buf, src + offset, rem)
-            }
-            if tail_n != 0 {
-                rt.copy(buf + rem, tail, tail_n)
-            }
-            rt.chacha20_xor(st, buf, buf, 1, 0)
-            rt.copy(dst + offset, buf, rem + tail_n)
-        }
-    } else {
-        let mut i = 0
-        while i < n {
-            let mut j = 0
-            while j < 64 {
-                rt.store64(buf + 64 + j, rt.load64(iv))
-                rt.store32(buf + 64 + j + 8, rt.load32(iv + 8))
-                let counter = 2 + ((i + j) >> 4)
-                let swapped = ((counter & 0x00ff00ff) << 8) | ((counter >> 8) & 0x00ff00ff)
-                rt.store32(buf + 64 + j + 12, (swapped << 16) | (swapped >> 16))
-                j = j + 16
-            }
-            aes_portable(keys, end, buf + 64)
-            let count = if n - i < 64 {
-                n - i
-            } else {
-                64
-            }
-            let mut at = 0
-            while at < count {
-                rt.store8(buf + at, rt.load8(src + i + at) ^ rt.load8(buf + 64 + at))
-                at = at + 1
-            }
-            rt.copy(dst + i, buf, count)
-            i = i + count
-        }
-        if tail_n != 0 {
-            rt.zero(buf, 64)
-            rt.copy(buf, tail, tail_n)
-            let mut j = 0
-            while j < 64 {
-                rt.store64(buf + 64 + j, rt.load64(iv))
-                rt.store32(buf + 64 + j + 8, rt.load32(iv + 8))
-                let counter = 2 + ((n + j) >> 4)
-                let swapped = ((counter & 0x00ff00ff) << 8) | ((counter >> 8) & 0x00ff00ff)
-                rt.store32(buf + 64 + j + 12, (swapped << 16) | (swapped >> 16))
-                j = j + 16
-            }
-            aes_portable(keys, end, buf + 64)
-            let mut at = 0
-            while at < tail_n {
-                rt.store8(buf + at, rt.load8(buf + at) ^ rt.load8(buf + 64 + at))
-                at = at + 1
-            }
-            rt.copy(dst + n, buf, tail_n)
-        }
-    }
-    rt.wipe(buf, 128)
 }
 
 // Opening hashes the current group before overwriting it. Sealing primes
@@ -228,6 +152,7 @@ fn cipher_stream_tail(
 // crypt_record checks the tag and wipes the destination on failure.
 @private_kernel
 fn gcm_body(
+    append_type: bool,
     enc: bool,
     mode: u64,
     keys: u64,
@@ -239,7 +164,7 @@ fn gcm_body(
     state: u64,
     lengths: u64,
 ) noalloc {
-    let groups = n >> 7
+    let groups = (n - rt.u64(append_type)) >> 7
     let mut first = 0
     if enc && groups != 0 {
         rt.aes_ctr8(keys, rounds, iv, src, dst, 1)
@@ -261,12 +186,17 @@ fn gcm_body(
     if first != 0 {
         rt.ghash_blocks(state + 16, keys + 240, dst + (groups - 1) * 128, 8, mode)
     }
-    let remaining = n & 127
+    let remaining = n - groups * 128
     if remaining != 0 {
         let start = n - remaining
         let tmp = rt.stack_alloc(144, 8)
         rt.zero(tmp, 128)
-        rt.copy(tmp, src + start, remaining)
+        if append_type {
+            rt.copy(tmp, src + start, remaining - 1)
+            rt.store8(tmp + remaining - 1, 23)
+        } else {
+            rt.copy(tmp, src + start, remaining)
+        }
         let blocks = (remaining + 15) >> 4
         if !enc {
             rt.store64(tmp + blocks * 16, rt.load64(lengths))
@@ -291,75 +221,8 @@ fn gcm_body(
 }
 
 @private_kernel
-fn gcm_body_tail(
-    enc: bool,
-    mode: u64,
-    keys: u64,
-    rounds: u64,
-    iv: u64,
-    src: u64,
-    n: u64,
-    tail: u64,
-    tail_n: u64,
-    dst: u64,
-    state: u64,
-    lengths: u64,
-) noalloc {
-    let groups = n >> 7
-    let mut first = 0
-    if enc && groups != 0 {
-        rt.aes_ctr8(keys, rounds, iv, src, dst, 1)
-        rt.store32(iv + 12, 0x09000000)
-        first = 1
-    }
-    if groups > first {
-        rt.store64(
-            state,
-            if enc {
-                dst
-            } else {
-                src
-            },
-        )
-        rt.store64(state + 8, groups - first)
-        rt.gcm8(keys, rounds, iv, src + first * 128, dst + first * 128, state)
-    }
-    let rem = n - groups * 128
-    let total = rem + tail_n
-    if total != 0 {
-        let tmp = rt.stack_alloc(144, 8)
-        rt.zero(tmp, 128)
-        if rem != 0 {
-            rt.copy(tmp, src + groups * 128, rem)
-        }
-        if tail_n != 0 {
-            rt.copy(tmp + rem, tail, tail_n)
-        }
-        let blocks = (total + 15) >> 4
-        if !enc {
-            rt.store64(tmp + blocks * 16, rt.load64(lengths))
-            rt.store64(tmp + blocks * 16 + 8, rt.load64(lengths + 8))
-            rt.ghash_blocks(state + 16, keys + 240, tmp, blocks + 1, mode)
-        }
-        rt.store32(iv + 12, rt.reverse64(1 + groups * 8) >> 32)
-        rt.aes_ctr8(keys, rounds, iv, tmp, tmp, 1)
-        rt.copy(dst + groups * 128, tmp, total)
-        if enc {
-            if (total & 15) != 0 {
-                rt.zero(tmp + total, blocks * 16 - total)
-            }
-            rt.store64(tmp + blocks * 16, rt.load64(lengths))
-            rt.store64(tmp + blocks * 16 + 8, rt.load64(lengths + 8))
-            rt.ghash_blocks(state + 16, keys + 240, tmp, blocks + 1, mode)
-        }
-        rt.wipe(tmp, 144)
-    } else {
-        rt.ghash_blocks(state + 16, keys + 240, lengths, 1, mode)
-    }
-}
-
-@private_kernel
 fn authenticated_cipher(
+    append_type: bool,
     enc: bool,
     mode: u64,
     suite: u64,
@@ -421,10 +284,10 @@ fn authenticated_cipher(
         rt.store64(buf + 8, rt.reverse64(n * 8))
     }
     if mode != 0 {
-        gcm_body(enc, mode, keys, end >> 6, iv, src, n, dst, state, buf)
+        gcm_body(append_type, enc, mode, keys, end >> 6, iv, src, n, dst, state, buf)
     } else {
         if enc {
-            cipher_stream(chacha, st, keys, end, iv, src, n, dst)
+            cipher_stream(append_type, chacha, st, keys, end, iv, src, n, dst)
         }
         auth_parts(
             state,
@@ -459,114 +322,7 @@ fn authenticated_cipher(
         rt.store64(dst + n, rt.load64(tag))
         rt.store64(dst + n + 8, rt.load64(tag + 8))
     } else if ok && mode == 0 {
-        cipher_stream(chacha, st, keys, end, iv, src, n, dst)
-    }
-    if chacha {
-        rt.wipe(st, 64)
-    }
-    rt.wipe(buf, 96)
-    rt.wipe(state, bytes[PolyState])
-    if mode == 0 {
-        wipe_frames()
-    }
-    ok
-}
-
-@private_kernel
-fn authenticated_cipher_tail(
-    enc: bool,
-    mode: u64,
-    suite: u64,
-    key: u64,
-    keys: u64,
-    prepared: bool,
-    nonce: u64,
-    aad: u64,
-    len: u64,
-    extra: u64,
-    more: u64,
-    src: u64,
-    n: u64,
-    tail: u64,
-    tail_n: u64,
-    dst: u64,
-) -> bool noalloc {
-    let state = rt.stack_alloc(bytes[PolyState], 8)
-    let buf = rt.stack_alloc(96, 8)
-    let st = rt.stack_alloc(64, 8)
-    let iv = buf + 64
-    let tag = buf + 80
-    let chacha = suite == 2
-    let end = aes_last_round(suite)
-    let total = n + tail_n
-    rt.store64(iv, rt.load64(nonce))
-    rt.store32(iv + 8, rt.load32(nonce + 8))
-    if chacha {
-        rt.store64(st, 0x3320646e61707865)
-        rt.store64(st + 8, 0x6b20657479622d32)
-        rt.copy(st + 16, key, 32)
-        rt.store32(st + 48, 0)
-        rt.copy(st + 52, iv, 12)
-        rt.zero(buf, 64)
-        rt.chacha20_xor(st, buf, buf, 1, 0)
-        poly_init(state, buf)
-    } else {
-        if mode != 0 {
-            rt.store64(state, keys + 240)
-        } else {
-            rt.copy(state, keys + 960, 16)
-        }
-        rt.zero(state + 16, 16)
-        rt.store32(iv + 12, 0x01000000)
-        aes_block(keys, end, iv, tag, mode)
-    }
-    if mode != 0 && more == 0 && len <= 16 {
-        if len != 0 {
-            rt.store64(buf, 0)
-            rt.store64(buf + 8, 0)
-            rt.copy(buf, aad, len)
-            rt.ghash_blocks(state + 16, keys + 240, buf, 1, mode)
-        }
-    } else if mode != 0 && more == 0 && (len & 15) == 0 {
-        if len != 0 {
-            rt.ghash_blocks(state + 16, keys + 240, aad, len >> 4, mode)
-        }
-    } else {
-        auth_parts(state, chacha, mode, aad, len, extra, more)
-    }
-    if !chacha {
-        rt.store64(buf, rt.reverse64((len + more) * 8))
-        rt.store64(buf + 8, rt.reverse64(total * 8))
-    }
-    if mode != 0 {
-        gcm_body_tail(enc, mode, keys, end >> 6, iv, src, n, tail, tail_n, dst, state, buf)
-    } else if enc {
-        cipher_stream_tail(chacha, st, keys, end, iv, src, n, tail, tail_n, dst)
-        auth_parts(state, chacha, mode, dst, n, dst + n, tail_n)
-    } else {
-        auth_parts(state, chacha, mode, src, n, tail, tail_n)
-    }
-    if chacha {
-        rt.store64(buf, len + more)
-        rt.store64(buf + 8, total)
-        poly_block(state, buf)
-        poly_finish(state, tag)
-    } else if mode == 0 {
-        ghash_block(state, buf)
-    }
-    if !chacha {
-        rt.store64(tag, rt.load64(tag) ^ ghash_reflect(rt.load64(state + 16)))
-        rt.store64(tag + 8, rt.load64(tag + 8) ^ ghash_reflect(rt.load64(state + 24)))
-    }
-    let end_src = src + n + tail_n
-    let ok = enc
-        || ((rt.load64(tag) ^ rt.load64(end_src)) | (rt.load64(tag + 8) ^ rt.load64(end_src + 8)))
-            == 0
-    if enc {
-        rt.store64(dst + total, rt.load64(tag))
-        rt.store64(dst + total + 8, rt.load64(tag + 8))
-    } else if ok {
-        cipher_stream_tail(chacha, st, keys, end, iv, src, n, tail, tail_n, dst)
+        cipher_stream(append_type, chacha, st, keys, end, iv, src, n, dst)
     }
     if chacha {
         rt.wipe(st, 64)

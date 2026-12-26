@@ -216,7 +216,6 @@ typedef struct {
     Word name[32], offers[3], bound, binding[4], session, offer, transcript[5], keys[270];
     Word in_pos, received, start, left, close_state, close_error, spent, sent, pending, update;
     Word incoming, plain, plain_cap, outgoing, outgoing_cap;
-    Word outgoing_wipe;
 } Stream;
 
 static Stream *stream_at(void *name) {
@@ -238,7 +237,7 @@ static Stream *client_stream(Word ctx, Word writer) {
 static void idle(const Stream *s) {
     assert(!s->incoming && !s->received && !s->in_pos);
     assert(!s->plain && !s->start && !s->left && !s->plain_cap);
-    assert(!s->outgoing && !s->pending && !s->sent && !s->outgoing_cap && !s->outgoing_wipe);
+    assert(!s->outgoing && !s->pending && !s->sent && !s->outgoing_cap);
 }
 
 static Stream *server_stream;
@@ -248,6 +247,63 @@ static Word held_transcript, held_client, held_server, held_session;
 static void zero_tail(Word base, Word used, Word cap) {
     assert(base && used <= cap);
     for (Word i = used; i < cap; i++) assert(!((unsigned char *)base)[i]);
+}
+
+extern void *__real_calloc(size_t, size_t) __attribute__((weak));
+static size_t refuse_size;
+
+static void batch_cycles(Word ctx, Word reader, Stream *tx, Stream *rx) {
+    static unsigned char payload[65536 + 127], data[sizeof payload];
+    const size_t splits[] = {16380, 0, 16384, 32769, 65536, 65535};
+    Word saved = 0;
+    for (size_t round = 0; round < sizeof splits / sizeof *splits; ++round) {
+        for (size_t i = 0; i < sizeof payload; ++i) payload[i] = (i * 31 + round) % 251;
+        size_t split = splits[round];
+        Buffer first = {payload, split, 0}, second = {payload + split, sizeof payload - split, 0};
+        Buffer empty = {0}, dst = {data, 0, sizeof data};
+        if (round == 2) tx->update = 1;
+        Outcome r = hirsel_core_host_send_pair(ctx, client_read + 1, &first, &second, 1,3,1,0);
+        assert(ok(r) == 65536 && r.written == 65536 && tx->pending == 65536 + 4 * 22);
+        assert(tx->sent && tx->sent < tx->pending && !tx->update);
+        Word wire = tx->outgoing;
+        assert(wire && (!saved || saved == wire));
+        saved = wire;
+        if (round == 4) tx->update = 1;
+        Buffer rest = {payload + r.written, sizeof payload - r.written, 0};
+        r = hirsel_core_host_send_pair(ctx, client_read + 1, &rest, &empty, 1,3,1,0);
+        assert(!r.status && r.error == 6 && !r.value && !r.written);
+        unsigned blocked = 0;
+        while (tx->pending) {
+            assert(tx->outgoing == wire || (round == 4 && tx->pending == 27));
+            Word sent = tx->sent;
+            do {
+                r = hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 1,3,1,0);
+                assert(!r.status && (r.error == 6 || (!r.error && r.value == 16384)));
+            } while (!r.error);
+            assert(!memcmp(payload, data, dst.len));
+            r = hirsel_core_host_send_pair(ctx, client_read + 1, &empty, &empty, 1,3,1,0);
+            assert(!r.status && r.error == (tx->pending ? 6 : 0));
+            assert(!tx->pending || tx->sent > sent || (round == 4 && tx->pending == 27));
+            ++blocked;
+        }
+        assert(blocked > 1 && !tx->update);
+        idle(tx);
+        if (split % 16384) zero_tail(wire, 0, 65536 + 4 * 22);
+        while (dst.len < 65536)
+            assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 0,0,0,0)) == 16384);
+        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &rest, &empty, 0,0,0,0)) == rest.len);
+        while (dst.len < sizeof payload)
+            assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 0,0,0,0)));
+        assert(!memcmp(payload, data, sizeof payload));
+        idle(tx);
+        idle(rx);
+    }
+    for (size_t len = 1; len <= 257; ++len) {
+        Buffer src = {payload, len, 0}, empty = {0}, dst = {data, 0, sizeof data};
+        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 0,0,0,0)) == len);
+        assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, len, 0,0,0,0)) == len);
+        assert(!memcmp(data, payload, len));
+    }
 }
 
 static void record_cycles(Word ctx, Word reader) {
@@ -267,7 +323,7 @@ static void record_cycles(Word ctx, Word reader) {
     tx->fd = pair[0];
     rx->fd = pair[1];
     tx->key = rx->key = 0;
-    static unsigned char payload[65536], data[65536];
+    static unsigned char payload[16384], data[16384];
     send_text(ctx, client_read + 1, "first");
     unsigned char frame[64];
     ssize_t n = recv(rx->fd, frame, sizeof frame, 0);
@@ -286,20 +342,19 @@ static void record_cycles(Word ctx, Word reader) {
     receive(ctx, reader, "second");
     idle(rx);
     Buffer empty = {0}, src = {payload, sizeof payload, 0};
+    if (__real_calloc) {
+        refuse_size = 4 * (16384 + 22);
+        Outcome r = hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 1,3,1,0);
+        assert(!refuse_size && !r.status && r.error == 13 && !r.value && !r.written);
+        idle(tx);
+    }
     for (unsigned round = 0; round < 4; round++) {
         src.len = sizeof payload - 2048 * round;
         for (size_t i = 0; i < sizeof payload; i++) payload[i] = (i + round) % 251;
         Buffer dst = {data, 0, sizeof data};
-        Buffer first = src, second = empty;
-        if (round == 2) tx->update = 1;
-        if (round == 0) {
-            first.len = 16380;
-            second.data = payload + first.len;
-            second.len = src.len - first.len;
-        }
-        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &first, &second, 1,3,1,0)) == src.len);
+        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 1,3,1,0)) == src.len);
         assert(tx->outgoing && tx->sent && tx->sent < tx->pending);
-        if (tx->outgoing_wipe) zero_tail(tx->outgoing, tx->pending, tx->outgoing_cap);
+        zero_tail(tx->outgoing, tx->pending, 16648);
         Word wire = tx->outgoing, partial = 0;
         while (tx->pending) {
             assert(tx->outgoing == wire);
@@ -326,6 +381,7 @@ static void record_cycles(Word ctx, Word reader) {
         idle(rx);
         idle(tx);
     }
+    batch_cycles(ctx, reader, tx, rx);
     tx->fd = tx_fd;
     rx->fd = rx_fd;
     tx->key = tx_key;
@@ -927,8 +983,6 @@ static void check_verified(Word ctx, Word listener, uint16_t port) {
     }
 }
 
-extern void *__real_calloc(size_t, size_t) __attribute__((weak));
-static size_t refuse_size;
 void *__wrap_calloc(size_t n, size_t size) {
     if (refuse_size && n == 1 && size == refuse_size) {
         refuse_size = 0;
