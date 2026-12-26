@@ -748,25 +748,24 @@ fn send_private_ordered(ports: HeadPorts, mut batch: DestinationReplies) {
     batch.bytes_used = 0u64
 }
 
-fn stage_queue_row(
-    mut ports: HeadPorts,
-    mut batches: List[DestinationReplies],
+fn stage_queue_row_at(
+    ports: HeadPorts,
+    mut batch: DestinationReplies,
     request: prof.Word,
     take row: CrossQueueReply,
 ) {
     let CrossQueueReply(position: take position, payload: take data, meta: take meta) = take row
-    let i = reply_destination(mut ports, mut batches, meta.row_id)
     let size = list.len(data)
-    if (list.len(batches[i].ordered) + 1u64) * bytes[CrossReplySpan]
-        + wire_round(batches[i].bytes_used + size)
+    if (list.len(batch.ordered) + 1u64) * bytes[CrossReplySpan]
+        + wire_round(batch.bytes_used + size)
         > head_to_serve_bytes(0u64, 0u64) {
-        send_private_ordered(ports, mut batches[i])
+        send_private_ordered(ports, mut batch)
     }
     let pos = reply_position(position, request)
-    list.append(mut batches[i].ordered_data, data)
-    let end = list.len(batches[i].ordered_data)
+    list.append(mut batch.ordered_data, data)
+    let end = list.len(batch.ordered_data)
     list.push(
-        mut batches[i].ordered,
+        mut batch.ordered,
         CrossReplySpan(
             row_id: meta.row_id,
             send_id: meta.send_id,
@@ -776,12 +775,192 @@ fn stage_queue_row(
             end,
         ),
     )
-    batches[i].bytes_used += size
-    batches[i].plan.retained += size
-    list.push(
-        mut batches[i].plan.checks,
-        ReplyCheck(request, route: take meta, position: take position),
+    batch.bytes_used += size
+    batch.plan.retained += size
+    list.push(mut batch.plan.checks, ReplyCheck(request, route: take meta, position: take position))
+}
+
+fn reply_destination_cached(
+    mut ports: HeadPorts,
+    mut batches: List[DestinationReplies],
+    row: u64,
+    mut last_row: u64,
+    mut last_batch: u64,
+) -> u64 {
+    if last_row == row && last_batch < list.len(batches) {
+        return last_batch
+    }
+    let i = reply_destination(mut ports, mut batches, row)
+    last_row = row
+    last_batch = i
+    i
+}
+
+fn stage_queue_row(
+    mut ports: HeadPorts,
+    mut batches: List[DestinationReplies],
+    request: prof.Word,
+    take row: CrossQueueReply,
+) {
+    let i = reply_destination(mut ports, mut batches, row.meta.row_id)
+    stage_queue_row_at(ports, mut batches[i], request, take row)
+}
+
+fn stage_queue_row_cached(
+    mut ports: HeadPorts,
+    mut batches: List[DestinationReplies],
+    mut last_row: u64,
+    mut last_batch: u64,
+    request: prof.Word,
+    take row: CrossQueueReply,
+) {
+    let i = reply_destination_cached(
+        mut ports,
+        mut batches,
+        row.meta.row_id,
+        mut last_row,
+        mut last_batch,
     )
+    stage_queue_row_at(ports, mut batches[i], request, take row)
+}
+
+fn stage_queue_batch(
+    mut ports: HeadPorts,
+    mut batches: List[DestinationReplies],
+    mut last_row: u64,
+    mut last_batch: u64,
+    mut local: List[QueueDelivery],
+    take rows: List[QueueDelivery],
+) {
+    let count = list.len(rows)
+    if count == 0u64 {
+        return
+    }
+    let cap_bytes = head_to_serve_bytes(0u64, 0u64)
+    let mut batch_rows: List[u64] = list.new()
+    let mut batch_data: List[u64] = list.new()
+    let mut row_batches: List[u64] = list.new()
+    let mut scan_row = last_row
+    let mut scan_batch = last_batch
+    let mut single_batch = int.U64_MAX
+    let mut multi = false
+    let mut single_rows = 0u64
+    let mut single_data = 0u64
+    for i in 0u64 .. count {
+        match view rows[i].payload {
+            CrossQueueDelivery(value) => {
+                let row_id = value.meta.row_id
+                let b = reply_destination_cached(
+                    mut ports,
+                    mut batches,
+                    row_id,
+                    mut scan_row,
+                    mut scan_batch,
+                )
+                let size = list.len(value.payload)
+                if !multi {
+                    if single_batch == int.U64_MAX {
+                        single_batch = b
+                        single_rows = 1u64
+                        single_data = size
+                    } else if b == single_batch {
+                        single_rows += 1u64
+                        single_data += size
+                    } else {
+                        multi = true
+                        let needed = order.max(b, single_batch) + 1u64
+                        list.reserve(mut batch_rows, needed)
+                        list.reserve(mut batch_data, needed)
+                        for _ in 0u64 .. needed {
+                            list.push(mut batch_rows, 0u64)
+                            list.push(mut batch_data, 0u64)
+                        }
+                        batch_rows[single_batch] = single_rows
+                        batch_data[single_batch] = single_data
+                        batch_rows[b] += 1u64
+                        batch_data[b] += size
+                        list.reserve(mut row_batches, count)
+                        for _ in 0u64 .. i {
+                            list.push(mut row_batches, single_batch)
+                        }
+                        list.push(mut row_batches, b)
+                    }
+                } else {
+                    while list.len(batch_rows) <= b {
+                        list.push(mut batch_rows, 0u64)
+                        list.push(mut batch_data, 0u64)
+                    }
+                    batch_rows[b] += 1u64
+                    batch_data[b] += size
+                    list.push(mut row_batches, b)
+                }
+            },
+            LocalQueueDelivery(_) => {
+                if !multi {
+                    multi = true
+                    if single_batch != int.U64_MAX {
+                        let needed = single_batch + 1u64
+                        list.reserve(mut batch_rows, needed)
+                        list.reserve(mut batch_data, needed)
+                        for _ in 0u64 .. needed {
+                            list.push(mut batch_rows, 0u64)
+                            list.push(mut batch_data, 0u64)
+                        }
+                        batch_rows[single_batch] = single_rows
+                        batch_data[single_batch] = single_data
+                    }
+                    list.reserve(mut row_batches, count)
+                    for _ in 0u64 .. i {
+                        list.push(mut row_batches, single_batch)
+                    }
+                }
+                list.push(mut row_batches, int.U64_MAX)
+            },
+        }
+    }
+    last_row = scan_row
+    last_batch = scan_batch
+    if !multi {
+        if single_batch < list.len(batches) {
+            let reserve_rows = order.min(single_rows, cap_bytes / bytes[CrossReplySpan])
+            let reserve_data = order.min(single_data, cap_bytes)
+            list.reserve(mut batches[single_batch].ordered, reserve_rows)
+            list.reserve(mut batches[single_batch].ordered_data, reserve_data)
+            list.reserve(mut batches[single_batch].plan.checks, single_rows)
+            for take row in rows {
+                match take row {
+                    QueueDelivery(
+                        request,
+                        payload: CrossQueueDelivery(take value),
+                    ) => stage_queue_row_at(ports, mut batches[single_batch], request, take value),
+                    take other => list.push(mut local, take other),
+                }
+            }
+        }
+        return
+    }
+    for b in 0u64 .. list.len(batch_rows) {
+        let n = batch_rows[b]
+        if n != 0u64 {
+            let reserve_rows = order.min(n, cap_bytes / bytes[CrossReplySpan])
+            let reserve_data = order.min(batch_data[b], cap_bytes)
+            list.reserve(mut batches[b].ordered, reserve_rows)
+            list.reserve(mut batches[b].ordered_data, reserve_data)
+            list.reserve(mut batches[b].plan.checks, n)
+        }
+    }
+    let mut at = 0u64
+    for take row in rows {
+        let b = row_batches[at]
+        at += 1u64
+        match take row {
+            QueueDelivery(
+                request,
+                payload: CrossQueueDelivery(take value),
+            ) => stage_queue_row_at(ports, mut batches[b], request, take value),
+            take other => list.push(mut local, take other),
+        }
+    }
 }
 
 fn stage_owner_row(
@@ -846,13 +1025,20 @@ fn prepare_head_group(mut ports: HeadPorts, mut group: List[GroupReply]) {
         return
     }
     let mut batches: List[DestinationReplies] = list.new()
+    let mut last_row = 0u64
+    let mut last_batch = int.U64_MAX
     for take item in replace(mut group, list.new()) {
         match take item {
             QueuedBatch(take rows) => {
                 let mut local: List[QueueDelivery] = list.new()
-                for take row in rows {
-                    partition_queue_row(mut ports, mut batches, mut local, take row)
-                }
+                stage_queue_batch(
+                    mut ports,
+                    mut batches,
+                    mut last_row,
+                    mut last_batch,
+                    mut local,
+                    take rows,
+                )
                 if !list.is_empty(local) {
                     list.push(mut group, QueuedBatch(take local))
                 }
@@ -860,7 +1046,14 @@ fn prepare_head_group(mut ports: HeadPorts, mut group: List[GroupReply]) {
             LocalReply(
                 OrderedAnswer(QueueDelivery(request, payload: CrossQueueDelivery(take row))),
             ) => {
-                stage_queue_row(mut ports, mut batches, request, take row)
+                stage_queue_row_cached(
+                    mut ports,
+                    mut batches,
+                    mut last_row,
+                    mut last_batch,
+                    request,
+                    take row,
+                )
             },
             LocalReply(CallAnswer(owner, request, row: take value)) => {
                 let id = match map.get(ports.known, owner) {
@@ -888,10 +1081,21 @@ fn prepare_head_group(mut ports: HeadPorts, mut group: List[GroupReply]) {
 }
 
 fn prepare_owed(mut ports: HeadPorts, mut owed: Owed) {
-    let mut batches: List[DestinationReplies] = list.new()
-    for take row in replace(mut owed.queued, list.new()) {
-        partition_queue_row(mut ports, mut batches, mut owed.queued, take row)
+    if list.is_empty(owed.queued) && list.is_empty(owed.spans) {
+        return
     }
+    let mut batches: List[DestinationReplies] = list.new()
+    let mut last_row = 0u64
+    let mut last_batch = int.U64_MAX
+    let prior_queued = replace(mut owed.queued, list.new())
+    stage_queue_batch(
+        mut ports,
+        mut batches,
+        mut last_row,
+        mut last_batch,
+        mut owed.queued,
+        take prior_queued,
+    )
     if !list.is_empty(owed.spans) {
         let mut rows = replace(mut owed.outcomes, list.new())
         list.reverse(mut rows)
@@ -936,65 +1140,109 @@ fn confirm_route(
     let mut exceptions: List[(u64, CrossPreStatus)] = list.new()
     let mut prefixes: List[(u64, u64, u64)] = list.new()
     let mut active_cache: List[ConfirmActiveCache] = list.new()
+    let mut active_last_queue = 0u64
+    let mut active_last_row = 0u64
+    let mut active_last_val = false
+    let mut active_has_last = false
+    let mut issue_last_queue = 0u64
+    let mut issue_last_row = 0u64
+    let mut issue_last_owner: Option[Arc[store.QueueOwner]] = None
     let mut i = 0u64
     for take check in checks {
         let ReplyCheck(route: take meta, position: take pos, ..) = take check
         let status: store.QueueIssueStatus = match take pos {
             Numbered(take issue) => {
                 let (claim, position) = store.queue_issue_position(issue)
-                let status = match cross_queue(ports, meta) {
-                    Some(
-                        current,
-                    ) if position == meta.position
-                        && claim
-                            == queue_owner_view(
-                                current,
-                            ) => store.queue_issue_status(mut db, issue)?,
-                    _ => OwnerLost,
+                let owner_match = if issue_last_queue == meta.queue_id
+                    && issue_last_row == meta.row_id {
+                    match view issue_last_owner {
+                        Some(
+                            current,
+                        ) => position == meta.position && claim == queue_owner_view(current),
+                        None => false,
+                    }
+                } else {
+                    match cross_queue(ports, meta) {
+                        Some(current) => {
+                            let matched = position == meta.position
+                                && claim == queue_owner_view(current)
+                            issue_last_queue = meta.queue_id
+                            issue_last_row = meta.row_id
+                            issue_last_owner = Some(arc.share(current))
+                            matched
+                        },
+                        None => {
+                            issue_last_queue = meta.queue_id
+                            issue_last_row = meta.row_id
+                            issue_last_owner = None
+                            false
+                        },
+                    }
+                }
+                let status = if owner_match {
+                    store.queue_issue_status(mut db, issue)?
+                } else {
+                    OwnerLost
                 }
                 if status == NotYetIssued {
                     map.insert(mut ports.cross_issues, (meta.row_id, meta.send_id), take issue)
                 } else if status == Issued {
-                    let mut found = false
-                    for j in 0 .. list.len(prefixes) {
-                        if prefixes[j].0 == meta.queue_id {
-                            prefixes[j].2 = order.max(prefixes[j].2, meta.position)
-                            found = true
-                            break
+                    let pn = list.len(prefixes)
+                    if pn != 0u64 && prefixes[pn - 1u64].0 == meta.queue_id {
+                        prefixes[pn - 1u64].2 = order.max(prefixes[pn - 1u64].2, meta.position)
+                    } else {
+                        let mut found = false
+                        for j in 0 .. pn {
+                            if prefixes[j].0 == meta.queue_id {
+                                prefixes[j].2 = order.max(prefixes[j].2, meta.position)
+                                found = true
+                                break
+                            }
                         }
-                    }
-                    if !found {
-                        list.push(mut prefixes, (meta.queue_id, meta.row_id, meta.position))
+                        if !found {
+                            list.push(mut prefixes, (meta.queue_id, meta.row_id, meta.position))
+                        }
                     }
                 }
                 status
             },
             InvalidQueueSend | CrossNumbered(..) => OwnerLost,
             _ => {
-                let mut active: Option[bool] = None
-                for cached in active_cache {
-                    if cached.queue_id == meta.queue_id && cached.row == meta.row_id {
-                        active = Some(cached.active)
-                        break
-                    }
-                }
-                let live = match active {
-                    Some(value) => value,
-                    None => {
-                        let value = match cross_queue(ports, meta) {
-                            Some(owner) => store.queue_owner_active(db, owner)?,
-                            None => false,
+                let live = if active_has_last
+                    && active_last_queue == meta.queue_id
+                    && active_last_row == meta.row_id {
+                    active_last_val
+                } else {
+                    let mut active: Option[bool] = None
+                    for cached in active_cache {
+                        if cached.queue_id == meta.queue_id && cached.row == meta.row_id {
+                            active = Some(cached.active)
+                            break
                         }
-                        list.push(
-                            mut active_cache,
-                            ConfirmActiveCache(
-                                queue_id: meta.queue_id,
-                                row: meta.row_id,
-                                active: value,
-                            ),
-                        )
-                        value
-                    },
+                    }
+                    let value = match active {
+                        Some(v) => v,
+                        None => {
+                            let v = match cross_queue(ports, meta) {
+                                Some(owner) => store.queue_owner_active(db, owner)?,
+                                None => false,
+                            }
+                            list.push(
+                                mut active_cache,
+                                ConfirmActiveCache(
+                                    queue_id: meta.queue_id,
+                                    row: meta.row_id,
+                                    active: v,
+                                ),
+                            )
+                            v
+                        },
+                    }
+                    active_last_queue = meta.queue_id
+                    active_last_row = meta.row_id
+                    active_last_val = value
+                    active_has_last = true
+                    value
                 }
                 if live {
                     Issued

@@ -488,27 +488,60 @@ fn queue_session_current(
     }
 }
 
+type VerifiedSessionQueue {
+    owner: store.QueueOwner,
+    claim: u64,
+    caller_issuer: u8,
+    caller_subject: Bytes,
+}
+
+type VerifiedSessionCache {
+    items: List[VerifiedSessionQueue],
+}
+
+fn verified_session_cache() -> VerifiedSessionCache {
+    VerifiedSessionCache(items: list.new())
+}
+
+fn reset_verified_session_cache(mut cache: VerifiedSessionCache) {
+    list.clear(mut cache.items)
+}
+
 fn queue_session_current_in_turn(
     db: store.Db,
     route: QueueRecipient,
     caller: Caller,
     owner: u64,
-    mut session_queue: Option[store.QueueOwner],
+    mut verified: VerifiedSessionCache,
 ) -> Result[bool, store.Error] {
     let Some(bound) = recipient_owner(route) else {
         return Ok(false)
     }
-    if store.turn_batch_active(db) {
-        if let Some(prev) = view session_queue {
-            if bound == prev && store.queue_owner_claim(bound) == owner {
+    let active = store.turn_batch_active(db)
+    if active {
+        let count = list.len(verified.items)
+        for i in 0u64 .. count {
+            let entry = view verified.items[i]
+            if entry.claim == owner
+                && entry.caller_issuer == caller.issuer
+                && bound == entry.owner
+                && entry.caller_subject == caller.subject {
                 store.healthy(db)?
                 return Ok(true)
             }
         }
     }
     let ok = store.queue_session_matches(db, bound, caller, owner)?
-    if ok && store.turn_batch_active(db) {
-        session_queue = Some(clone(bound))
+    if ok && active && list.len(verified.items) < 64u64 {
+        list.push(
+            mut verified.items,
+            VerifiedSessionQueue(
+                owner: clone(bound),
+                claim: owner,
+                caller_issuer: caller.issuer,
+                caller_subject: clone(caller.subject),
+            ),
+        )
     }
     Ok(ok)
 }
@@ -1166,19 +1199,19 @@ fn ordered_route_current_owner(
     let Some(current) = recipient_owner(route) else {
         return Ok(false)
     }
-    Ok(
-        !route.local
-            && route.position == p
-            && route.digest == Some(digest)
-            && store.stream_record_matches(stream_key, caller, stream_id)
-            && match view checked {
-                Some((bound, stream)) if bound == current && stream == stream_key => {
-                    store.healthy(db)?
-                    store.queue_owner_claim(bound) == owner
-                },
-                _ => store.queue_matches(db, current, stream_key, owner)?,
-            },
-    )
+    if route.local
+        || route.position != p
+        || route.digest != Some(digest)
+        || !store.stream_record_matches(stream_key, caller, stream_id) {
+        return Ok(false)
+    }
+    if let Some((bound, stream)) = view checked {
+        if bound == current && stream == stream_key {
+            store.healthy(db)?
+            return Ok(store.queue_owner_claim(bound) == owner)
+        }
+    }
+    store.queue_matches(db, current, stream_key, owner)
 }
 
 fn same_queue_owner(a: QueueRecipient, b: QueueRecipient) -> bool {
@@ -1483,6 +1516,54 @@ fn ordered_delivery_committed(
     ticket: store.Ticket,
     take raw: Bytes,
 ) -> QueueDelivery {
+    let QueueRecipient(request, route: take route, ..) = take recipient
+    match take route {
+        CrossQueueRoute(take meta, take held) => {
+            let issue = store.queue_issue_committed(option.unwrap(take held), p, ticket)
+            QueueDelivery(
+                request,
+                payload: CrossQueueDelivery(CrossQueueReply(
+                    position: Numbered(take issue),
+                    payload: take raw,
+                    meta: take meta,
+                )),
+            )
+        },
+        LocalQueueRoute(
+            LocalQueueTarget(
+                owner: take owner,
+                wake: take wake,
+                waker,
+                to: take to,
+                head: take head,
+                writer: take writer,
+                watch: take watch,
+            ),
+        ) => {
+            let issue = store.queue_issue_committed(take owner, p, ticket)
+            QueueDelivery(
+                request,
+                payload: LocalQueueDelivery(LocalQueueReply(
+                    wake: take wake,
+                    waker,
+                    to: take to,
+                    size: list.len(raw),
+                    answer: QueueAnswer(
+                        position: Numbered(take issue),
+                        version: 0,
+                        body: ready_reply(take raw),
+                        credit: take writer,
+                        head: Some(take head),
+                        fence: None,
+                    ),
+                    watch: take watch,
+                )),
+            )
+        },
+    }
+}
+
+fn ordered_delivery_local(take recipient: QueueRecipient, take raw: Bytes) -> QueueDelivery {
     let QueueRecipient(
         request,
         route: take route,
@@ -1491,26 +1572,63 @@ fn ordered_delivery_committed(
         position,
         ..,
     ) = take recipient
-    let (take owner, take next_route): (store.QueueOwner, QueueRoute) = match take route {
-        LocalQueueRoute(take target) => {
-            let owner = clone(target.owner)
-            (take owner, LocalQueueRoute(take target))
+    match take route {
+        CrossQueueRoute(take meta, take held) => {
+            let selected = match take held {
+                None => InvalidQueueSend,
+                Some(take claim) => match take decision {
+                    RetireSend => InvalidQueueSend,
+                    SettledThrough(c) => AlreadySettled(take claim, position, c),
+                    AwaitQueueDecision if local => Unnumbered(take claim, position),
+                    AwaitQueueDecision => QueueStatus(take claim, position),
+                },
+            }
+            QueueDelivery(
+                request,
+                payload: CrossQueueDelivery(CrossQueueReply(
+                    position: take selected,
+                    payload: take raw,
+                    meta: take meta,
+                )),
+            )
         },
-        CrossQueueRoute(
-            take meta,
-            take held,
-        ) => (option.unwrap(take held), CrossQueueRoute(take meta, None)),
+        LocalQueueRoute(
+            LocalQueueTarget(
+                owner: take owner,
+                wake: take wake,
+                waker,
+                to: take to,
+                head: take head,
+                writer: take writer,
+                watch: take watch,
+            ),
+        ) => {
+            let selected = match take decision {
+                RetireSend => InvalidQueueSend,
+                SettledThrough(c) => AlreadySettled(take owner, position, c),
+                AwaitQueueDecision if local => Unnumbered(take owner, position),
+                AwaitQueueDecision => QueueStatus(take owner, position),
+            }
+            QueueDelivery(
+                request,
+                payload: LocalQueueDelivery(LocalQueueReply(
+                    wake: take wake,
+                    waker,
+                    to: take to,
+                    size: list.len(raw),
+                    answer: QueueAnswer(
+                        position: take selected,
+                        version: 0,
+                        body: ready_reply(take raw),
+                        credit: take writer,
+                        head: Some(take head),
+                        fence: None,
+                    ),
+                    watch: take watch,
+                )),
+            )
+        },
     }
-    let issue = store.queue_issue_committed(take owner, p, ticket)
-    ordered_delivery_parts(
-        request,
-        take next_route,
-        local,
-        take decision,
-        position,
-        take raw,
-        Some(take issue),
-    )
 }
 
 fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
@@ -1545,7 +1663,11 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     }
     // A turn holds the writer. Reuse only the binding, until the batch
     // ends. Store still checks the live owner and window on every call.
-    if option.is_none(checked) && store.turn_batch_active(hd.db) {
+    if match view checked {
+        Some(_) => false,
+        None => true,
+    }
+        && store.turn_batch_active(hd.db) {
         if let Some(bound) = recipient_owner(first) {
             checked = Some((clone(bound), clone(stream)))
         }
@@ -1566,7 +1688,7 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
     owner: u64,
     entry: TurnEntry,
     mut turn_now: Option[u64],
-    mut session_queue: Option[store.QueueOwner],
+    mut session_queues: VerifiedSessionCache,
 ) -> Result[(), store.Error] waits {
     let mut request = take q
     let preflight = if let Ordered(mut route) = request.origin {
@@ -1592,13 +1714,15 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
                 route,
                 request.caller,
                 owner,
-                mut session_queue,
+                mut session_queues,
             )?
             && (
-                option.is_some(preflight)
-                    || recovery == Some(Unrecovered)
-                    || recovery == Some(Participating)
-                    || option.is_none(ordinal)
+                match view preflight {
+                    Some(_) => true,
+                    None => recovery == Some(Unrecovered)
+                        || recovery == Some(Participating)
+                        || option.is_none(ordinal),
+                }
             ),
         _ => true,
     }
@@ -1667,6 +1791,7 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
         }
         if !store.turn_batch_active(hd.db) {
             turn_now = None
+            reset_verified_session_cache(mut session_queues)
         }
         match take ran {
             Committed(
@@ -1707,7 +1832,7 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
         match take origin {
             Ordered(take recipient) => {
                 let raw = result.unwrap(encode_runner_reply(outcome))
-                list.push(mut queued_batch, ordered_delivery(take recipient, take raw, None))
+                list.push(mut queued_batch, ordered_delivery_local(take recipient, take raw))
             },
             FrontTicket(..) => {
                 flush_queued_batch(mut hd, mut queued_batch)
