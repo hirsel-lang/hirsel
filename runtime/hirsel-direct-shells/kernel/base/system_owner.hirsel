@@ -304,6 +304,32 @@ fn sys_div(n: u64, d: u64) -> u64 noalloc {
     q
 }
 
+// Keep control callbacks allocation-free. A registry removal costs one
+// header, not a 64 KiB format reservation. Allow a full registry scan's
+// worth of headers and retain the original 2 MiB aggregate format budget.
+@private_kernel
+fn pw_control_bytes() -> u64 noalloc {
+    8192 * 40 + 2097152
+}
+
+@private_kernel
+fn pw_control_header(p: u64, seq: u64) -> u64 noalloc {
+    rt.load64(p + 368) + (seq & 8191) * 40
+}
+
+@private_kernel
+fn pw_control_pod(p: u64, cursor: u64, pod: u64, size: u64, write: bool) noalloc {
+    let arena = rt.load64(p + 368) + 8192 * 40
+    let pos = rt.atomic_load64(cursor, Relaxed)
+    let offset = pos & 2097151
+    let first = sys_min(size, 2097152 - offset)
+    pcm_copy(arena + offset, pod, first, write, false)
+    if first < size {
+        pcm_copy(arena, pod + first, size - first, write, false)
+    }
+    rt.atomic_store64(cursor, pos + size, Release)
+}
+
 // PipeWire control is single-producer under its thread loop. The transition
 // sequence and transfer permission share a word so a racing accept cannot
 // resurrect an older format. Control storage never aliases the PCM ring.
@@ -316,18 +342,22 @@ fn pw_notify(p: u64, tag: u64, value: u64, pod: u64) noalloc {
         8 + rt.load32(pod)
     }
     rt.atomic_store64(p + 96, (seq + 1) << 1, Release)
-    if seq >= 0x7fffffffffffffff || seq - rt.atomic_load64(p + 384, Acquire) >= 32 || size > 65536 {
+    if seq >= 0x7fffffffffffffff
+        || seq - rt.atomic_load64(p + 384, Acquire) >= 8192
+        || size > 65536
+        || rt.atomic_load64(p + 416, Relaxed) - rt.atomic_load64(p + 424, Acquire) + size
+            > 2097152 {
         rt.atomic_store64(p + 392, 1, Release)
         pcm_lost(p)
     } else {
-        let rec = rt.load64(p + 368) + (seq & 31) * 65576
+        let rec = pw_control_header(p, seq)
         rt.store64(rec, rt.load64(p + 360))
         rt.store64(rec + 8, seq + 1)
         rt.store64(rec + 16, tag)
         rt.store64(rec + 24, value & 0xffffffff)
         rt.store64(rec + 32, size)
         if size != 0 {
-            rt.copy(rec + 40, pod, size)
+            pw_control_pod(p, p + 416, pod, size, true)
         }
         if tag == 1 {
             rt.atomic_store64(p + 400, value & 0xffffffff, Relaxed)
@@ -409,12 +439,14 @@ fn pw_event(p: u64, row: u64) -> u64 noalloc {
         } else if rt.atomic_load64(p + 392, Acquire) != 0 {
             rc = sys_err(4)
         } else if rt.atomic_load64(p + 376, Acquire) != read {
-            let rec = rt.load64(p + 368) + (read & 31) * 65576
+            let rec = pw_control_header(p, read)
             let n = rt.load64(rec + 32)
             rt.copy(header, rec, 40)
             rc = sys_err(3)
             if n <= rt.load64(row + 24) {
-                rt.copy(rt.load64(row + 16), rec + 40, n)
+                if n != 0 {
+                    pw_control_pod(p, p + 424, rt.load64(row + 16), n, false)
+                }
                 rt.atomic_store64(p + 384, read + 1, Release)
                 rc = 1
             }
@@ -1268,13 +1300,13 @@ fn pw_open(rows: u64, plan: u64) -> u64 noalloc {
                     rt.store64(p + 32, rt.ptr(pw_error))
                     rt.store64(p + 40, rt.ptr(pw_remove))
                     rt.store64(p + 360, rt.load64(rows))
-                    let events = c.calloc(32, 65576)
+                    let events = c.calloc(1, pw_control_bytes())
                     rt.store64(p + 368, events)
                     pw_user(plan, true)
                     let loop0 = sys_word(plan, 18, rt.global(pw_name))
                     rt.store64(p + 440, loop0)
                     if events != 0 && loop0 != 0 {
-                        rt.zero(events, 32 * 65576)
+                        rt.zero(events, pw_control_bytes())
                         let base = sys_word(plan, 16, loop0)
                         let ctx = sys_word(plan, 2, base)
                         rt.store64(p + 448, ctx)
