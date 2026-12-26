@@ -1,0 +1,211 @@
+fn system_row_matches(arg: NativeArg, field: String) -> bool {
+    let Some((name, t)) = string.split_once(field, ": ") else {
+        return false
+    }
+    match view arg {
+        Handle(
+            release: release,
+            ..,
+        ) => std.string.starts_with(t, "foreign.Ptr[")
+            && std.string.starts_with(name, "take ") == release,
+        Word(float: 0, width: 4) => t == "u32",
+        Word(float: 0, width: 8) => t == "u64",
+        Loan => t == "Bytes" || std.string.starts_with(t, "List["),
+        _ => false,
+    }
+}
+
+fn system_signature(f: NativeFunction, header: String) -> bool {
+    let Some((params, suffix)) = string.split_once(header, ")") else {
+        return false
+    }
+    let mut i = 0u64
+    let mut from = 0u64
+    while let Some((field, next)) = string.next_split(params, from, ", ") {
+        from = next
+        if i != 0 && (i > list.len(f.args) || !system_row_matches(f.args[i - 1], field)) {
+            return false
+        }
+        i += 1
+    }
+    if i != list.len(f.args) + 1 {
+        return false
+    }
+    if !f.waits && std.string.ends_with(suffix, " waits") {
+        return false
+    }
+    let result = match std.string.strip_suffix(suffix, " waits") {
+        Some(s) => clone(s),
+        None => clone(suffix),
+    }
+    match view f.result {
+        NoResult => string.is_empty(result),
+        Integer(width: 4, signed: true) => result == " -> i32",
+        Integer(width: 1, signed: false) => result == " -> u8",
+        NewHandle(..) => std.string.starts_with(result, " -> Option[foreign.Ptr["),
+        _ => false,
+    }
+}
+
+fn empty_slots() -> Slots {
+    Slots(got: map.new(), imported: map.new(), stubs: map.new())
+}
+
+fn reached_slots(
+    mut p: Placement,
+    mut placed: Slots,
+    functions: List[NativeFunction],
+    bindings: Map[u64, String],
+    link: SystemLink,
+    mut d: Ledger,
+) -> Result[Map[String, u64], ArchiveError] {
+    let mut slots: Map[String, u64] = map.new()
+    let mut seen = 0u64
+    for i in 0u64 .. list.len(functions) {
+        let Some(binding) = map.get(bindings, i) else {
+            continue
+        }
+        let Some(plan) = map.get(link.plans, binding) else {
+            return Error(unknown_binding(binding))
+        }
+        if !string.is_empty(plan.header) && !system_signature(functions[i], plan.header) {
+            return Error(Refusal("FFI-3: invalid System rows for \(binding)"))
+        }
+        seen += 1
+        for item in plan.imports {
+            if option.is_some(map.get(p.symbols, item.name)) {
+                return Error(Refusal(
+                    "System import \(item.key) collides with an archive definition",
+                ))
+            }
+            if string.is_empty(plan.header) && p.machine != AppleArm {
+                continue
+            }
+            let at = got_slot(mut p, mut placed, None, item.name, mut d)?
+            if let Some(prior) = map.get(slots, item.key) {
+                if prior != at {
+                    return Error(Refusal("conflicting System homes for \(item.key)"))
+                }
+                continue
+            }
+            charge(mut d, 32 + string.byte_len(item.key))?
+            map.insert(mut slots, clone(item.key), at)
+        }
+    }
+    if seen != map.len(bindings) {
+        return Error(Refusal("System binding outside the retained call table"))
+    }
+    Ok(take slots)
+}
+
+// Indices are in the retained NativeFunction slice. Absent indices are
+// Native archive calls. Populate all reached GOT cells before emitting an
+// opener, even when its packet headers come later in declaration order.
+pub fn system_calls(
+    mut p: Placement,
+    functions: List[NativeFunction],
+    bindings: Map[u64, String],
+    link: SystemLink,
+    context: String,
+    mut d: Ledger,
+) -> Result[List[u64], ArchiveError] {
+    if p.machine != link.machine {
+        return Error(Refusal("System target does not match the placement"))
+    }
+    let mut placed = empty_slots()
+    let slots = reached_slots(mut p, mut placed, functions, bindings, link, mut d)?
+    let mut thunks: List[u64] = []
+    for i in 0u64 .. list.len(functions) {
+        let f = view functions[i]
+        let Some(id) = map.get(bindings, i) else {
+            let at = archive_thunk(mut p, f, i, context, mut d)?
+            list.push(mut thunks, at)
+            continue
+        }
+        let at = if p.machine != AppleArm && system_binding(id) == 0 {
+            let Some(plan) = map.get(link.plans, id) else {
+                return Error(unknown_binding(id))
+            }
+            linux_header(mut p, mut placed, f, id, plan, mut d)?
+        } else {
+            system_thunk(mut p, id, link.catalog, slots, mut d)?
+        }
+        if at >= list.len(p.text) {
+            return Error(Refusal("missing System thunk for \(id)"))
+        }
+        list.push(mut thunks, at)
+    }
+    call_descriptors(mut p, functions, thunks, bindings, context, mut d)
+}
+
+fn direct_arguments(f: NativeFunction, id: String) -> Result[List[Projection], ArchiveError] {
+    let bad = "FFI-3: invalid direct System signature for \(id)"
+    let word = Word(float: 0, width: 4)
+    if !f.waits {
+        return Error(Refusal(bad))
+    }
+    match id {
+        "wayland-client.wl_display_connect" | "xkbcommon.xkb_context_new" => {
+            let NewHandle(..) = view f.result else {
+                return Error(Refusal(bad))
+            }
+            if id == "wayland-client.wl_display_connect" && list.is_empty(f.args) {
+                return Ok([NullPointer])
+            }
+            if id == "xkbcommon.xkb_context_new" && f.args == [word] {
+                return Ok([ScalarAt(0)])
+            }
+        }
+        "wayland-client.wl_display_disconnect" | "xkbcommon.xkb_context_unref" => {
+            if let Some(
+                Handle(release: true, ..),
+            ) = list.first(f.args) && list.len(f.args) == 1 && f.result == NoResult {
+                return Ok([OwnerAt(0)])
+            }
+        }
+        "wayland-client.wl_display_get_fd" | "xkbcommon.xkb_state_key_get_utf32" => {
+            let Some(Handle(release: false, ..)) = list.first(f.args) else {
+                return Error(Refusal(bad))
+            }
+            if id == "wayland-client.wl_display_get_fd"
+                && list.len(f.args) == 1
+                && f.result == Integer(width: 4, signed: true) {
+                return Ok([OwnerAt(0)])
+            }
+            if id == "xkbcommon.xkb_state_key_get_utf32"
+                && list.len(f.args) == 2
+                && f.args[1] == word
+                && f.result == Integer(width: 4, signed: false) {
+                return Ok([OwnerAt(0), ScalarAt(1)])
+            }
+        }
+        _ => return Error(unknown_binding(id)),
+    }
+    Error(Refusal(bad))
+}
+
+fn linux_header(
+    mut p: Placement,
+    mut placed: Slots,
+    f: NativeFunction,
+    id: String,
+    plan: SystemPlan,
+    mut d: Ledger,
+) -> Result[u64, ArchiveError] {
+    if id == "vulkan.vkCmdSetDepthBias" {
+        return vk_bias_thunk(mut p, mut placed, f, plan, mut d)
+    }
+    let projections = direct_arguments(f, id)?
+    let Direct(..) = view plan.entries[0].target else {
+        return Error(unknown_binding(id))
+    }
+    let stub = call_stub(mut p, mut placed, plan.imports[0].name, mut d)?
+    let (code, call, rules) = if p.machine == X86_64 {
+        sysv_projection(f, projections)?
+    } else if list.is_empty(f.args) {
+        (b"\xe0\x03\x1f\xaa\0\0\0\x14", 4u64, b"")
+    } else {
+        arm_thunk_code(f, false)
+    }
+    place_thunk(mut p, f, 0, stub, code, call, rules, mut d)
+}

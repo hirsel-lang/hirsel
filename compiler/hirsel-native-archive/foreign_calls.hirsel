@@ -1,5 +1,5 @@
 // The thunks and descriptors through which a native program calls
-// placed archive functions. The kernel calls a thunk with the address of
+// archive and System functions. The kernel calls a thunk with the address of
 // the argument rows, 16 bytes per argument after the erased grant: a word
 // in the first eight bytes, a loan's pointer and length, a handle's
 // owner ordinal followed by the pointer the kernel writes beside it, or a
@@ -128,17 +128,7 @@ fn thunk_code(f: NativeFunction) -> (Bytes, u64, Bytes) {
     list.push(mut code, 0xe8)
     let call = list.len(code)
     list.fill(mut code, 4, 0)
-    let normal: Bytes = match view f.result {
-        Integer(width: 1, signed: false) => b"\x0f\xb6\xc0",
-        Integer(width: 1, signed: true) => b"\x48\x0f\xbe\xc0",
-        Integer(width: 2, signed: false) => b"\x0f\xb7\xc0",
-        Integer(width: 2, signed: true) => b"\x48\x0f\xbf\xc0",
-        Integer(width: 4, signed: false) => b"\x89\xc0",
-        Integer(width: 4, signed: true) => b"\x48\x63\xc0",
-        Float(wide: true) => b"\x66\x48\x0f\x7e\xc0",
-        Float(wide: false) => b"\x66\x0f\x7e\xc0",
-        _ => b"",
-    }
+    let normal = sysv_result(f.result)
     list.append(mut code, normal)
     if size != 0 {
         // add rsp, size
@@ -158,6 +148,20 @@ fn thunk_code(f: NativeFunction) -> (Bytes, u64, Bytes) {
     list.append(mut rules, b"\x0e\x08\xc3")
     list.push(mut code, 0xc3)
     (take code, call, take rules)
+}
+
+fn sysv_result(result: NativeResult) -> Bytes {
+    match view result {
+        Integer(width: 1, signed: false) => b"\x0f\xb6\xc0",
+        Integer(width: 1, signed: true) => b"\x48\x0f\xbe\xc0",
+        Integer(width: 2, signed: false) => b"\x0f\xb7\xc0",
+        Integer(width: 2, signed: true) => b"\x48\x0f\xbf\xc0",
+        Integer(width: 4, signed: false) => b"\x89\xc0",
+        Integer(width: 4, signed: true) => b"\x48\x63\xc0",
+        Float(wide: true) => b"\x66\x48\x0f\x7e\xc0",
+        Float(wide: false) => b"\x66\x0f\x7e\xc0",
+        _ => b"",
+    }
 }
 
 fn arm_load(mut code: Bytes, base: u32, register: u64, offset: u64) {
@@ -318,52 +322,87 @@ pub fn foreign_calls(
     context: String,
     mut d: Ledger,
 ) -> Result[List[u64], ArchiveError] {
-    let mut thunks: List[u64] = list.new()
+    let mut thunks: List[u64] = []
     for f in functions {
-        let name = object_text(f.symbol)
-        let mut at = 0u64
-        if p.machine != AppleArm {
-            let Some(target) = map.get(p.symbols, f.symbol) else {
-                return Error(Refusal("\(context) does not define \(name)"))
-            }
-            let InText(found) = target else {
-                return Error(Refusal("\(context): \(name) is not code"))
-            }
-            at = found
-        }
-        // The thunk moves the stack in one step, so its stacked arguments must stay well inside the
-        // guard. On ARM64 that is also the largest frame an immediate holds and the largest row a
-        // load reaches.
-        if list.len(f.args) > 255 {
-            return Error(Refusal("\(context): \(name) has more than 255 parameters"))
-        }
-        let (code, call, take rules) = if p.machine != X86_64 {
-            arm_thunk_code(f, p.machine == AppleArm)
-        } else {
-            thunk_code(f)
-        }
-        charge(mut d, list.len(code))?
-        let start = grow(mut p.text, mut p.text_align, 16)
-        list.append(mut p.text, code)
-        row(mut d, list.len(p.fixups), 40)?
-        list.push(
-            mut p.fixups,
-            match p.machine {
-                X86_64 => Pc32(site: start + call, target: InText(at), addend: -4),
-                AArch64 => Field(site: start + call, target: InText(at), addend: 0),
-                AppleArm => Branch(site: start + call, function: list.len(thunks)),
-            },
-        )
-        if p.machine != AppleArm {
-            let _ = add_frame(mut p, 0, start, list.len(code), rules, mut d)?
-            let mut stub: Bytes = b"hirsel_foreign_call."
-            list.append(mut stub, f.symbol)
-            charge(mut d, list.len(stub))?
-            row(mut d, list.len(p.functions), 40)?
-            list.push(mut p.functions, (take stub, start, list.len(code)))
-        }
+        let start = archive_thunk(mut p, f, list.len(thunks), context, mut d)?
         list.push(mut thunks, start)
     }
+    call_descriptors(mut p, functions, thunks, map.new(), context, mut d)
+}
+
+fn archive_thunk(
+    mut p: Placement,
+    f: NativeFunction,
+    index: u64,
+    context: String,
+    mut d: Ledger,
+) -> Result[u64, ArchiveError] {
+    let name = object_text(f.symbol)
+    let mut at = 0u64
+    if p.machine != AppleArm {
+        let Some(target) = map.get(p.symbols, f.symbol) else {
+            return Error(Refusal("\(context) does not define \(name)"))
+        }
+        let InText(found) = target else {
+            return Error(Refusal("\(context): \(name) is not code"))
+        }
+        at = found
+    }
+    // The thunk moves the stack in one step, so its stacked arguments must stay well inside the
+    // guard. On ARM64 that is also the largest frame an immediate holds and the largest row a
+    // load reaches.
+    if list.len(f.args) > 255 {
+        return Error(Refusal("\(context): \(name) has more than 255 parameters"))
+    }
+    let (code, call, take rules) = if p.machine != X86_64 {
+        arm_thunk_code(f, p.machine == AppleArm)
+    } else {
+        thunk_code(f)
+    }
+    place_thunk(mut p, f, index, at, code, call, rules, mut d)
+}
+
+fn place_thunk(
+    mut p: Placement,
+    f: NativeFunction,
+    index: u64,
+    at: u64,
+    code: Bytes,
+    call: u64,
+    rules: Bytes,
+    mut d: Ledger,
+) -> Result[u64, ArchiveError] {
+    charge(mut d, list.len(code))?
+    let start = grow(mut p.text, mut p.text_align, 16)
+    list.append(mut p.text, code)
+    row(mut d, list.len(p.fixups), 40)?
+    list.push(
+        mut p.fixups,
+        match p.machine {
+            X86_64 => Pc32(site: start + call, target: InText(at), addend: -4),
+            AArch64 => Field(site: start + call, target: InText(at), addend: 0),
+            AppleArm => Branch(site: start + call, function: index),
+        },
+    )
+    if p.machine != AppleArm {
+        let _ = add_frame(mut p, 0, start, list.len(code), rules, mut d)?
+        let mut stub: Bytes = b"hirsel_foreign_call."
+        list.append(mut stub, f.symbol)
+        charge(mut d, list.len(stub))?
+        row(mut d, list.len(p.functions), 40)?
+        list.push(mut p.functions, (take stub, start, list.len(code)))
+    }
+    Ok(start)
+}
+
+fn call_descriptors(
+    mut p: Placement,
+    functions: List[NativeFunction],
+    thunks: List[u64],
+    systems: Map[u64, String],
+    context: String,
+    mut d: Ledger,
+) -> Result[List[u64], ArchiveError] {
     let mut kinds: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(functions) {
         let f = view functions[i]
@@ -376,6 +415,9 @@ pub fn foreign_calls(
             1u8
         } else {
             0u8
+        }
+        if option.is_some(map.get(systems, i)) {
+            p.data[desc + 9] = 3
         }
         list.set_word_le(mut p.data, desc + 12, int.narrow::[u64, u32](f.lane))
         charge(mut d, string.byte_len(kind) + 32)?
@@ -424,10 +466,14 @@ pub fn foreign_calls(
             }
             data_word(mut p, call + 24, Some(InData(desc)), 0, mut d)?
         }
-        p.data[call + 32] = match view f.result {
-            Float(wide: false) => 1u8,
-            Float(wide: true) => 2u8,
-            _ => 0u8,
+        p.data[call + 32] = if option.is_some(map.get(systems, i)) {
+            3u8
+        } else {
+            match view f.result {
+                Float(wide: false) => 1u8,
+                Float(wide: true) => 2u8,
+                _ => 0u8,
+            }
         }
         p.data[call + 33] = if f.waits {
             1u8

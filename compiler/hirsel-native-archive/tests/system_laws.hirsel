@@ -1,0 +1,751 @@
+fn reviewed_text(d: Dir, path: String) -> String waits {
+    let mut contents = ""
+    if let Error(_) = std.file.read_string(d, mut contents, path) {
+        fail("cannot read \(path)")
+    }
+    take contents
+}
+
+fn reviewed_lists(d: Dir, target: String, names: List[String]) -> SystemLists waits {
+    let apple = target == "aarch64-apple-darwin"
+    let path = if apple {
+        "darwin"
+    } else {
+        "linux"
+    }
+    let mut libraries: List[(String, String)] = []
+    for name in names {
+        list.push(mut libraries, (clone(name), reviewed_text(d, "\(path)/\(name).symbols")))
+    }
+    let table = if apple {
+        apple_lists(reviewed_text(d, "darwin/libSystem.symbols"), libraries)
+    } else {
+        system_lists(target, reviewed_text(d, "linux/glibc.symbols"), libraries)
+    }
+    match take table {
+        Ok(take t) => take t,
+        Error(why) => fail(why),
+    }
+}
+
+fn reviewed_link(table: SystemLists, catalog: String, rows: List[SystemRow]) -> SystemLink {
+    match check_system_imports([], [], map.new(), table, catalog, rows) {
+        Ok(take link) => take link,
+        Error(Refusal(why)) => fail(why),
+        Error(_) => fail("unexpected budget refusal"),
+    }
+}
+
+fn graphics_row() -> SystemRow {
+    SystemRow(
+        context: "gfx",
+        system: ["vulkan", "wayland-client", "xkbcommon"],
+        bindings: [
+            "vulkan.session.open",
+            "vulkan.packet",
+            "wayland-client.packet",
+            "wayland-client.next",
+            "xkbcommon.packet",
+            "vulkan.session.release",
+        ],
+    )
+}
+
+fn linux_catalog(d: Dir, catalog: String, target: String) waits {
+    let table = reviewed_lists(d, target, ["vulkan", "wayland-client", "xkbcommon", "pipewire-0.3"])
+    let audio = SystemRow(
+        context: "audio",
+        system: ["pipewire-0.3"],
+        bindings: ["pipewire-0.3.pcm.open", "pipewire-0.3.pcm.release"],
+    )
+    let link = reviewed_link(table, catalog, [graphics_row(), take audio])
+    for all in [false, true] {
+        let mut budget = roomy()
+        let Ok(take written) = place_elf([], link.machine == AArch64, mut budget) else {
+            fail("empty placement")
+        }
+        let mut p = take written
+        graphics_calls(mut p, link, all)
+    }
+    direct_calls(table, catalog)
+    if link.machine == X86_64 {
+        rejected_system_rows(table, catalog);
+        pipewire_calls(link);
+        depth_bias_call(table, catalog)
+    }
+    let homes = system_homes(link)
+    for (
+        name,
+        library,
+    ) in [
+        (b"vkCreateInstance", "vulkan"),
+        (b"vkGetInstanceProcAddr", "vulkan"),
+        (b"vkGetDeviceProcAddr", "vulkan"),
+        (b"wl_proxy_add_dispatcher", "wayland-client"),
+        (b"wl_surface_interface", "wayland-client"),
+        (b"xkb_keymap_new_from_buffer", "xkbcommon"),
+        (b"pw_stream_dequeue_buffer", "pipewire-0.3"),
+        (b"pw_stream_queue_buffer", "pipewire-0.3"),
+        (b"pw_properties_new_dict", "pipewire-0.3"),
+        (b"clock_gettime", "libc.so.6"),
+        (b"memcpy", "libc.so.6"),
+    ] {
+        let Some(got) = map.get(homes, name) else {
+            fail("missing import \(object_text(name))")
+        }
+        assert(got == library)
+    }
+    for name in [
+        b"vkCreateDevice",
+        b"vkCmdSetDepthBias",
+        b"Core.sync",
+        b"xkb_context_new@@V_0.5.0",
+        b"dispatcher",
+        b"queue",
+    ] {
+        assert(option.is_none(map.get(homes, name)))
+    }
+    let Ok(vk) = system_entries(link, "vulkan.packet") else {
+        fail("no Vulkan packet")
+    }
+    for id in 1u64 .. 92u64 {
+        let mut found = false
+        for e in vk {
+            if e.operation != id {
+                continue
+            }
+            assert(!found && !list.is_empty(e.shapes))
+            found = true
+            match view e.target {
+                Vulkan(resolver: r, scope: s, command: name, ..) => {
+                    assert(name == e.key && id != 41)
+                    assert(
+                        (s == "instance" && r == "vkGetInstanceProcAddr")
+                            || (s == "device" && r == "vkGetDeviceProcAddr"),
+                    )
+                }
+                Direct(symbol: name, ..) => assert(id == 41 && name == "vkCreateInstance"),
+                _ => fail("not a Vulkan command"),
+            }
+        }
+        assert(found)
+    }
+    assert(result.unwrap(system_libraries(link, "vulkan.packet")) == ["libvulkan.so.1"])
+    assert(
+        result.unwrap(system_libraries(link, "wayland-client.packet"))
+            == ["libwayland-client.so.0"],
+    )
+    assert(result.unwrap(system_libraries(link, "xkbcommon.packet")) == ["libxkbcommon.so.0"])
+    assert(
+        result.unwrap(system_libraries(link, "pipewire-0.3.pcm.open")) == ["libpipewire-0.3.so.0"],
+    )
+}
+
+@test
+fn reviewed_system_bindings(d: Dir) waits {
+    let catalog = reviewed_text(d, "system-abi.json")
+    linux_catalog(d, catalog, "x86_64-unknown-linux-gnu")
+    linux_catalog(d, catalog, "aarch64-unknown-linux-gnu")
+    apple_catalog(d, catalog)
+}
+
+fn graphics_calls(mut p: Placement, link: SystemLink, all: bool) {
+    let mut d = roomy()
+    let mut ids: List[String] = ["vulkan.session.open", "vulkan.packet"]
+    if all {
+        list.push(mut ids, "wayland-client.packet")
+        list.push(mut ids, "xkbcommon.packet")
+    }
+    list.push(mut ids, "vulkan.session.release")
+    let mut functions: List[NativeFunction] = []
+    let mut bindings: Map[u64, String] = map.new()
+    for id in ids {
+        map.insert(mut bindings, list.len(functions), clone(id))
+        let (take args, take output): (List[NativeArg], NativeResult) = match id {
+            "vulkan.session.open" => ([], NewHandle(kind: "session")),
+            "vulkan.session.release" => ([Handle(kind: "session", release: true)], NoResult),
+            _ => (
+                [
+                    Handle(kind: "session", release: false),
+                    Word(float: 0, width: 4),
+                    Loan,
+                    Word(float: 0, width: 8),
+                    Loan,
+                    Loan,
+                    Loan,
+                ],
+                Integer(width: 4, signed: true),
+            ),
+        }
+        list.push(
+            mut functions,
+            NativeFunction(
+                symbol: clone(string.as_bytes(id)),
+                lane: 2,
+                waits: true,
+                args: take args,
+                result: take output,
+            ),
+        )
+    }
+    let mut owners: List[u64] = []
+    list.fill(mut owners, list.len(functions), 17)
+    let needed = result.unwrap(system_needed(link, owners, bindings))
+    if all {
+        assert(
+            needed
+                == [
+                    (17u64, "libvulkan.so.1"),
+                    (17u64, "libwayland-client.so.0"),
+                    (17u64, "libxkbcommon.so.0"),
+                ],
+        )
+    } else {
+        assert(needed == [(17u64, "libvulkan.so.1")])
+    }
+    let offsets = match system_calls(mut p, functions, bindings, link, "graphics", mut d) {
+        Ok(take calls) => take calls,
+        Error(Refusal(why)) => fail(why),
+        Error(_) => fail("graphics ledger"),
+    }
+    let (text, data) = linked(p)
+    let mut cells: Map[Bytes, u64] = map.new()
+    for (name, at) in p.imports {
+        assert(!map.contains(cells, name))
+        map.insert(mut cells, clone(name), at)
+    }
+    assert(map.contains(cells, b"vkCreateInstance"))
+    assert(map.contains(cells, b"wl_display_connect") == all)
+    assert(map.contains(cells, b"xkb_context_new") == all)
+    assert(!map.contains(cells, b"vkCreateDevice"))
+    for i in 0u64 .. list.len(offsets) {
+        let at = offsets[i]
+        assert(data[at + 32] == 3 && data[at + 33] == 1)
+        assert((list.word_le(data, at + 40) : u64) == 2)
+        assert((list.word_le(data, at + 16) : u64) == list.len(functions[i].args))
+    }
+    let kind = (list.word_le(data, offsets[0] + 24) : u64) - DATA()
+    let release = offsets[list.len(offsets) - 1]
+    assert(data[kind + 8] == 1 && data[kind + 9] == 3 && data[release + 34] == 1)
+    assert((list.word_le(data, kind + 12) : u32) == 2)
+    assert((list.word_le(data, kind) : u64) == (list.word_le(data, release) : u64))
+    let params = (list.word_le(data, offsets[1] + 8) : u64) - DATA()
+    assert((list.word_le(data, params) : u64) == DATA() + kind)
+    let start = (list.word_le(data, offsets[0]) : u64) - TEXT()
+    if p.machine == AArch64 {
+        assert(list.slice(text, start, start + 4) == b"\xf0\x03\x01\xaa")
+        assert(list.slice(text, start + 12, start + 16) == b"\x00\x02\x1f\xd6")
+        return
+    }
+    assert(list.slice(text, start, start + 6) == b"\x49\x89\xf3\x48\x8d\x35")
+    assert(list.slice(text, start + 10, start + 13) == b"\x41\xff\xe3")
+    let base = reach(text, start + 6) - DATA()
+    assert((list.word_le(data, base) : u64) == 1)
+    let table = base + 576
+    for (id, name) in [(0u64, b"vkGetInstanceProcAddr"), (1u64, b"vkGetDeviceProcAddr")] {
+        let Some(at) = map.get(cells, name) else {
+            fail("missing resolver")
+        }
+        assert((list.word_le(data, base + 64 + 8 * id) : u64) == DATA() + at)
+    }
+    for id in 1u64 .. 92u64 {
+        let at = table + 80 * id
+        assert(data[at + 79] == 1)
+        if id == 41 {
+            let Some(cell) = map.get(cells, b"vkCreateInstance") else {
+                fail("no bootstrap")
+            }
+            assert((list.word_le(data, at) : u64) == DATA() + cell)
+        } else {
+            assert((list.word_le(data, at) : u64) == 0)
+            assert(data[at + 40] == 1 || data[at + 40] == 2)
+        }
+    }
+    let depth = table + 26 * 80
+    assert(bytes_at(text, data, list.word_le(data, depth + 8), 18) == b"vkCmdSetDepthBias\0")
+    assert(bytes_at(text, data, list.word_le(data, depth + 16), 5) == b"hfff\0")
+    assert(data[depth + 40] == 2 && data[table + 36 * 80 + 40] == 1)
+    for id in [101u64, 202u64, 214u64, 219u64, 220u64, 221u64, 301u64, 308u64] {
+        assert((data[table + id * 80 + 79] == 1) == all)
+    }
+    if all {
+        let Some(cell) = map.get(cells, b"wl_surface_interface") else {
+            fail("no interface")
+        }
+        assert((list.word_le(data, table + 219 * 80) : u64) == DATA() + cell)
+        assert((list.word_le(data, base + 8) : u64) >= TEXT())
+    }
+}
+
+fn rejected_system_rows(table: SystemLists, catalog: String) {
+    let mut row = graphics_row()
+    list.push(mut row.system, "pipewire-0.3")
+    let Error(
+        Refusal(why),
+    ) = check_system_imports([], [], map.new(), table, catalog, [take row]) else {
+        fail("unused library")
+    }
+    assert(why == "FFI-3: gfx declares system library pipewire-0.3 and imports nothing from it")
+    let mut unknown = graphics_row()
+    list.push(mut unknown.bindings, "vulkan.vkGetInstanceProcAddr")
+    assert(result.is_err(check_system_imports([], [], map.new(), table, catalog, [take unknown])))
+    let mut short = graphics_row()
+    short.system = ["xkbcommon", "vulkan"]
+    assert(result.is_err(check_system_imports([], [], map.new(), table, catalog, [take short])))
+    assert(result.is_err(check_system_imports([], [], map.new(), table, "{}", [graphics_row()])))
+    for collision in [b"vkGetDeviceProcAddr", b"wl_surface_interface", b"clock_gettime"] {
+        let mut defined: Map[Bytes, bool] = map.new()
+        map.insert(mut defined, clone(collision), true)
+        assert(result
+            .is_err(check_system_imports([], [], defined, table, catalog, [graphics_row()])))
+    }
+}
+
+fn direct_calls(table: SystemLists, catalog: String) {
+    let ids: List[
+        String,
+    ] = [
+        "wayland-client.wl_display_connect",
+        "wayland-client.wl_display_get_fd",
+        "wayland-client.wl_display_disconnect",
+    ]
+    let link = reviewed_link(
+        table,
+        catalog,
+        [SystemRow(context: "direct", system: ["wayland-client"], bindings: clone(ids))],
+    )
+    let mut bindings: Map[u64, String] = map.new()
+    for i in 0u64 .. list.len(ids) {
+        map.insert(mut bindings, i, clone(ids[i]))
+    }
+    let mut d = roomy()
+    let mut p = placement(link.machine)
+    let calls: List[
+        NativeFunction,
+    ] = [
+        NativeFunction(
+            symbol: b"app_connect",
+            waits: true,
+            lane: 1,
+            args: [],
+            result: NewHandle(kind: "display"),
+        ),
+        NativeFunction(
+            symbol: b"app_fd",
+            waits: true,
+            lane: 1,
+            args: [Handle(kind: "display", release: false)],
+            result: Integer(width: 4, signed: true),
+        ),
+        NativeFunction(
+            symbol: b"app_release",
+            waits: true,
+            lane: 1,
+            args: [Handle(kind: "display", release: true)],
+            result: NoResult,
+        ),
+    ]
+    assert(result.is_err(foreign_calls(mut p, calls, "archive", mut d)))
+    let Ok(offsets) = system_calls(mut p, calls, bindings, link, "direct", mut d) else {
+        fail("direct System calls")
+    }
+    assert(
+        p.imports
+            == [
+                (b"wl_display_connect", 0),
+                (b"wl_display_get_fd", 8),
+                (b"wl_display_disconnect", 16),
+            ],
+    )
+    let (text, data) = linked(p)
+    let start = (list.word_le(data, offsets[0]) : u64) - TEXT()
+    if p.machine == X86_64 {
+        assert(list.slice(text, 0, 2) == b"\xff\x25" && reach(text, 2) == DATA())
+        let Some(site) = std.list.find_bytes(text, start, b"\xe8") else {
+            fail("missing stub call")
+        }
+        assert(reach(text, site + 1) == TEXT())
+        assert(option.is_some(std.list.find_bytes(text, start, b"\x31\xc0\x48\x89\x84\x24")))
+        let fd = (list.word_le(data, offsets[1]) : u64) - TEXT()
+        assert(option.is_some(std.list.find_bytes(text, fd, b"\x48\x8b\x83\x08\0\0\0")))
+    } else {
+        assert(list.slice(text, start, start + 4) == b"\xe0\x03\x1f\xaa")
+    }
+}
+
+@test
+fn system_symbols_select_only_default_versions_and_the_reviewed_home() {
+    for spelling in ["entry@V", "entry@@OTHER", "entry@@", "entry@@@V", "entry@@V@X", "missing"] {
+        let t = lists("", [("x", library("\"entry@@V\":{\"kind\":\"function\"}"))])
+        let mut declared_here: Map[String, ()] = map.new()
+        map.insert(mut declared_here, "x", ())
+        let mut homes: Map[Bytes, String] = map.new()
+        for (
+            symbol,
+            lib,
+            data,
+        ) in [(clone(spelling), "x", false), ("entry@@V", "x", true), ("entry@@V", "y", false)] {
+            assert(result
+                .is_err(system_symbol(
+                "os",
+                "test",
+                symbol,
+                lib,
+                data,
+                declared_here,
+                t,
+                map.new(),
+                mut homes,
+            )))
+        }
+        let Ok(
+            (name, home),
+        ) = system_symbol(
+            "os",
+            "test",
+            "entry@@V",
+            "x",
+            false,
+            declared_here,
+            t,
+            map.new(),
+            mut homes,
+        ) else {
+            fail("default symbol")
+        }
+        assert(name == b"entry" && home == "x")
+        map.insert(mut homes, b"entry", "another")
+        assert(result
+            .is_err(system_symbol(
+            "os",
+            "test",
+            "entry@@V",
+            "x",
+            false,
+            declared_here,
+            t,
+            map.new(),
+            mut homes,
+        )))
+    }
+}
+
+fn apple_catalog(d: Dir, catalog: String) waits {
+    let names: List[
+        String,
+    ] = ["AppKit", "CoreFoundation", "CoreGraphics", "Foundation", "Metal", "QuartzCore", "objc"]
+    let mut libraries: List[String] = clone(names)
+    list.push(mut libraries, "CoreAudio")
+    let table = reviewed_lists(d, "aarch64-apple-darwin", libraries)
+    let link = reviewed_link(
+        table,
+        catalog,
+        [
+            SystemRow(
+                context: "graphics",
+                system: clone(names),
+                bindings: ["objc.session.open", "objc.typed", "objc.session.release"],
+            ),
+            SystemRow(
+                context: "audio",
+                system: ["CoreAudio", "CoreFoundation"],
+                bindings: [
+                    "CoreAudio.AudioDeviceCreateIOProcID",
+                    "CoreAudio.AudioObjectGetPropertyData.text",
+                    "CoreAudio.pcm.release",
+                ],
+            ),
+        ],
+    )
+    for (
+        name,
+        library,
+    ) in [
+        (b"_objc_msgSend", "objc"),
+        (b"_OBJC_CLASS_$_CAMetalLayer", "QuartzCore"),
+        (b"_MTLCommonCounterSetTimestamp", "Metal"),
+        (b"_AudioDeviceStop", "CoreAudio"),
+        (b"_CFRelease", "CoreFoundation"),
+    ] {
+        let Some(found) = map.get(system_homes(link), name) else {
+            fail("missing Apple symbol \(object_text(name))")
+        }
+        assert(found == library)
+    }
+    let Ok(items) = system_entries(link, "objc.typed") else {
+        fail("missing ObjC targets")
+    }
+    let mut found = false
+    for item in items {
+        if item.key == "bounds" {
+            let ObjC(
+                receivers: receivers,
+                selector: selector,
+                class_method: false,
+            ) = view item.target else {
+                fail("bounds target")
+            }
+            assert(selector == "bounds" && list.contains(receivers, "NSView"))
+            found = true
+        }
+    }
+    assert(found)
+}
+
+fn pipewire_calls(link: SystemLink) {
+    let Ok(entries) = system_entries(link, "pipewire-0.3.pcm.open") else {
+        fail("missing audio plan")
+    }
+    let mut sync = false
+    for e in entries {
+        if e.key == "Core.sync" {
+            let InterfaceMethod(
+                receiver: receiver,
+                version: 3,
+                table_version: 0,
+                slot: 24,
+            ) = view e.target else {
+                fail("wrong SPA table")
+            }
+            assert(receiver == "PipeWire:Interface:Core" && e.signature == "i32(void*,u32,i32)")
+            sync = true
+        }
+    }
+    assert(sync)
+    let functions: List[
+        NativeFunction,
+    ] = [
+        NativeFunction(
+            symbol: b"pw_open",
+            waits: true,
+            lane: 0,
+            args: [
+                Word(float: 0, width: 8),
+                Word(float: 0, width: 4),
+                Word(float: 0, width: 8),
+                Loan,
+                Loan,
+            ],
+            result: NewHandle(kind: "pcm"),
+        ),
+        NativeFunction(
+            symbol: b"pw_release",
+            waits: true,
+            lane: 0,
+            args: [Handle(kind: "pcm", release: true)],
+            result: NoResult,
+        ),
+    ]
+    let mut bindings: Map[u64, String] = map.new()
+    map.insert(mut bindings, 0, "pipewire-0.3.pcm.open")
+    map.insert(mut bindings, 1, "pipewire-0.3.pcm.release")
+    let mut d = roomy()
+    let mut p = placement(X86_64)
+    let Ok(offsets) = system_calls(mut p, functions, bindings, link, "audio", mut d) else {
+        fail("audio emission")
+    }
+    let (text, data) = linked(p)
+    let entry = (list.word_le(data, offsets[0]) : u64) - TEXT()
+    let plan = reach(text, entry + 6) - DATA()
+    for i in 1u64 .. 6u64 {
+        let leaf: u64 = list.word_le(data, plan + 8 * i)
+        assert(bytes_at(text, data, leaf, 4) == b"\xf0\x48\xff\x07")
+    }
+    for (name, offset) in p.imports {
+        if name == b"pw_stream_dequeue_buffer" {
+            assert((list.word_le(data, plan + 64 + 10 * 8) : u64) == DATA() + offset)
+        }
+        assert(name != b"Core.sync" && name != b"spa_hook_remove")
+    }
+}
+
+fn instruction_at(code: Bytes, start: u64, needle: Bytes) -> u64 {
+    let Some(at) = std.list.find_bytes(code, start, needle) else {
+        fail("missing System instruction")
+    }
+    at
+}
+
+@test
+fn sysv_projections_check_every_range_before_calls_and_commit_only_success() {
+    let f = NativeFunction(
+        symbol: b"project",
+        waits: true,
+        lane: 1,
+        args: [Loan, Loan, Loan, Loan],
+        result: NewHandle(kind: "result"),
+    )
+    for width in [1u64, 2u64, 4u64, 8u64] {
+        for byte_count in [false, true] {
+            let Ok(
+                (code, call, _),
+            ) = sysv_projection(
+                f,
+                [
+                    LoanCount(row: 0, width: width, byte_count: byte_count, narrow: true),
+                    CString(row: 1, bound: 127),
+                    LoanPointer(row: 0, width: width, minimum: 1),
+                    AlignedCopy(row: 2, size: 23),
+                    HandleOutput(status: 3),
+                ],
+            ) else {
+                fail("projection refused")
+            }
+            assert(code[call - 1] == 0xe8)
+            assert((list.word_le(code, 7) : u32) == 224)
+            let zero = instruction_at(code, 0, b"\xf3\x48\xab")
+            let limit = instruction_at(code, zero, b"\x49\xb8")
+            let expected = if byte_count {
+                0xffffffffu64 / width
+            } else {
+                0xffffffffu64
+            }
+            assert((list.word_le(code, limit + 2) : u64) == expected)
+            let narrow = instruction_at(code, limit, b"\x4c\x39\xc1\x0f\x87")
+            let end = instruction_at(code, narrow, b"\x49\x01\xc0\x0f\x82")
+            let nul = instruction_at(code, end, b"\xf2\xae\x0f\x84")
+            let first_copy = instruction_at(code, nul, b"\xf3\xa4")
+            let second = instruction_at(code, first_copy + 2, b"\xf3\xa4")
+            assert(second < call)
+            let commit = instruction_at(code, call, b"\x89\x02\x85\xc0\x0f\x85")
+            let value = instruction_at(code, commit, b"\x48\x8b\x84\x24")
+            assert((list.word_le(code, value + 4) : u32) == 208)
+            let refused = instruction_at(code, value, b"\x31\xc0\x48\x81\xc4")
+            for site in [narrow + 5, end + 5, nul + 4, commit + 6] {
+                assert(reach(code, site) == TEXT() + refused)
+            }
+        }
+    }
+    for item in [
+        LoanPointer(row: 0, width: 3, minimum: 1),
+        CString(row: 1, bound: int.U64_MAX),
+        AlignedCopy(row: 0, size: 3840),
+        HandleOutput(status: 4),
+        OwnerAt(0),
+        ScalarAt(0),
+    ] {
+        assert(result.is_err(sysv_projection(f, [clone(item)])))
+    }
+    assert(result.is_err(sysv_projection(f, [HandleOutput(status: 1), HandleOutput(status: 2)])))
+}
+
+fn depth_bias_call(table: SystemLists, catalog: String) {
+    let binding = "vulkan.vkCmdSetDepthBias"
+    let link = reviewed_link(
+        table,
+        catalog,
+        [SystemRow(context: "depth", system: ["vulkan"], bindings: [clone(binding)])],
+    )
+    let Some(plan) = map.get(link.plans, binding) else {
+        fail("missing depth bias")
+    }
+    let mut placed = empty_slots()
+    let mut p = placement(X86_64)
+    let mut d = roomy()
+    let f = NativeFunction(
+        symbol: b"depth",
+        waits: true,
+        lane: 2,
+        args: [
+            Handle(kind: "command", release: false),
+            Word(float: 1, width: 4),
+            Word(float: 1, width: 4),
+            Word(float: 1, width: 4),
+        ],
+        result: NoResult,
+    )
+    let Ok(start) = linux_header(mut p, mut placed, f, binding, plan, mut d) else {
+        fail("depth bias emission")
+    }
+    assert(p.imports == [(b"vkGetDeviceProcAddr", 0u64)])
+    let (text, data) = linked(p)
+    let cache = instruction_at(text, start, b"\x4c\x8b\x98\xd0\0\0\0\x4d\x85\xdb\x0f\x85")
+    let literal = instruction_at(text, cache, b"\x48\x8d\x35")
+    assert(bytes_at(text, data, reach(text, literal + 3), 18) == b"vkCmdSetDepthBias\0")
+    assert(text[literal + 7] == 0xe8 && reach(text, literal + 8) == TEXT())
+    let cached = reach(text, cache + 12) - TEXT()
+    assert(list.slice(text, cached, cached + 8) == b"\x48\x8b\x43\x08\x48\x8b\x78\x08")
+    let floats = instruction_at(text, cached, b"\xf3\x0f\x10\x80\x10\0\0\0")
+    assert(
+        list.slice(text, floats + 8, floats + 27)
+            == b"\xf3\x0f\x10\x88\x20\0\0\0\xf3\x0f\x10\x90\x30\0\0\0\x41\xff\xd3",
+    )
+}
+
+@test
+fn mixed_calls_keep_archive_definitions_and_system_release_descriptors_separate(tools: Dir) waits {
+    let table = reviewed_lists(tools, "x86_64-unknown-linux-gnu", ["xkbcommon"])
+    let link = reviewed_link(
+        table,
+        reviewed_text(tools, "system-abi.json"),
+        [
+            SystemRow(
+                context: "mixed",
+                system: ["xkbcommon"],
+                bindings: ["xkbcommon.xkb_context_new", "xkbcommon.xkb_context_unref"],
+            ),
+        ],
+    )
+    let mut p = placement(X86_64)
+    list.push(mut p.text, 0xc3)
+    map.insert(mut p.symbols, b"native", InText(0))
+    let mut d = roomy()
+    let mut bindings: Map[u64, String] = map.new()
+    let mut functions: List[NativeFunction] = []
+    for (
+        id,
+        name,
+    ) in [
+        ("xkbcommon.xkb_context_new", "xkb_context_new"),
+        ("xkbcommon.xkb_context_unref", "xkb_context_unref"),
+    ] {
+        let open = list.is_empty(functions)
+        map.insert(mut bindings, list.len(functions), clone(id))
+        list.push(
+            mut functions,
+            NativeFunction(
+                symbol: clone(string.as_bytes(name)),
+                waits: true,
+                lane: 1,
+                args: if open {
+                    [Word(float: 0, width: 4)]
+                } else {
+                    [Handle(kind: "ctx", release: true)]
+                },
+                result: if open {
+                    NewHandle(kind: "ctx")
+                } else {
+                    NoResult
+                },
+            ),
+        )
+        if open {
+            list.push(
+                mut functions,
+                NativeFunction(
+                    symbol: b"native",
+                    waits: false,
+                    lane: 0,
+                    args: [],
+                    result: Float(wide: true),
+                ),
+            )
+        }
+    }
+    let Ok(calls) = system_calls(mut p, functions, bindings, link, "mixed", mut d) else {
+        fail("mixed calls")
+    }
+    let (text, data) = linked(p)
+    assert(data[calls[0] + 32] == 3 && data[calls[1] + 32] == 2 && data[calls[2] + 32] == 3)
+    let at = (list.word_le(data, calls[1]) : u64) - TEXT()
+    assert(text[at + 4] == 0xe8 && reach(text, at + 5) == TEXT())
+    assert(
+        result.unwrap(system_needed(link, [13, 14, 13], bindings))
+            == [(13u64, "libxkbcommon.so.0")],
+    )
+    let mut bad = clone(functions)
+    bad[1].symbol = b"missing"
+    assert(result.is_err(system_calls(mut p, bad, bindings, link, "mixed", mut d)))
+    map.insert(mut p.symbols, b"xkb_context_new", InText(0))
+    assert(result.is_err(system_calls(mut p, functions, bindings, link, "mixed", mut d)))
+}

@@ -1,0 +1,389 @@
+pub type Projection =
+    ScalarAt(u64)
+    | OwnerAt(u64)
+    | NullPointer
+    | LoanPointer(row: u64, width: u64, minimum: u64)
+    | LoanCount(row: u64, width: u64, byte_count: bool, narrow: bool)
+    | CString(row: u64, bound: u64)
+    | AlignedCopy(row: u64, size: u64)
+    | HandleOutput(status: u64)
+
+type SysVCode {
+    code: Bytes,
+    invalid: List[u64],
+}
+
+fn sysv_guard(mut out: SysVCode, condition: u8) {
+    list.push(mut out.code, 0x0f)
+    list.push(mut out.code, condition)
+    list.push(mut out.invalid, list.len(out.code))
+    list.fill(mut out.code, 4, 0)
+}
+
+fn sysv_load(mut out: SysVCode, reg: u8, offset: u64) {
+    list.append(mut out.code, b"\x48\x8b")
+    list.push(mut out.code, 0x83 | (reg << 3))
+    list.put_word_le(mut out.code, int.narrow::[u64, u32](offset))
+}
+
+fn sysv_limit(mut out: SysVCode, limit: u64) {
+    list.append(mut out.code, b"\x49\xb8")
+    list.put_word_le(mut out.code, limit)
+    list.append(mut out.code, b"\x4c\x39\xc1")
+    sysv_guard(mut out, 0x87)
+}
+
+// rdx = pointer, rcx = elements, rax = bytes. Reject overflow before
+// multiplying, and reject a wrapping one-past-the-end address.
+fn sysv_span(
+    mut out: SysVCode,
+    row: u64,
+    width: u64,
+    minimum: u64,
+    maximum: u64,
+) -> Result[(), ArchiveError] {
+    if width != 1 && width != 2 && width != 4 && width != 8 {
+        return Error(Refusal("invalid System element width"))
+    }
+    sysv_load(mut out, 2, row * 16)
+    sysv_load(mut out, 1, row * 16 + 8)
+    list.append(mut out.code, b"\x48\x85\xd2")
+    sysv_guard(mut out, 0x84)
+    if width > 1 {
+        list.append(mut out.code, b"\xf6\xc2")
+        list.push(mut out.code, int.narrow::[u64, u8](width - 1))
+        sysv_guard(mut out, 0x85)
+    }
+    if minimum > 0 {
+        list.append(mut out.code, b"\x49\xb8")
+        list.put_word_le(mut out.code, minimum)
+        list.append(mut out.code, b"\x4c\x39\xc1")
+        sysv_guard(mut out, 0x82)
+    }
+    sysv_limit(mut out, order.min(maximum, int.U64_MAX / width))
+    list.append(mut out.code, b"\x48\x6b\xc1")
+    list.push(mut out.code, int.narrow::[u64, u8](width))
+    list.append(mut out.code, b"\x49\x89\xd0\x49\x01\xc0")
+    sysv_guard(mut out, 0x82)
+    Ok(())
+}
+
+fn sysv_local(mut code: Bytes, instruction: Bytes, at: u64) {
+    list.append(mut code, instruction)
+    list.put_word_le(mut code, int.narrow::[u64, u32](at))
+}
+
+fn projected_row(item: Projection) -> Option[u64] {
+    match item {
+        ScalarAt(i)
+            | OwnerAt(i)
+            | LoanPointer(row: i, ..)
+            | LoanCount(row: i, ..)
+            | CString(row: i, ..)
+            | AlignedCopy(row: i, ..)
+            | HandleOutput(status: i) => Some(i),
+        NullPointer => None,
+    }
+}
+
+fn projection_space(f: NativeFunction, items: List[Projection]) -> Result[u64, ArchiveError] {
+    if list.len(items) > 8 || list.len(f.args) > 255 {
+        return Error(Refusal("System call exceeds its row limit"))
+    }
+    let mut size = (list.len(items) + 1) / 2 * 16
+    let mut output = false
+    for item in items {
+        if let Some(i) = projected_row(item) {
+            if i >= list.len(f.args) {
+                return Error(Refusal("System projection outside the rows"))
+            }
+            match (view item, view f.args[i]) {
+                (ScalarAt(_), Word(..)) | (OwnerAt(_), Handle(..)) => {}
+                (
+                    LoanPointer(..)
+                        | LoanCount(..)
+                        | CString(..)
+                        | AlignedCopy(..)
+                        | HandleOutput(..),
+                    Loan
+                ) => {}
+                _ => return Error(Refusal("System projection does not match the row")),
+            }
+        }
+        let needed = match view item {
+            CString(bound: n, ..) => int.saturating_add(n, 1u64),
+            AlignedCopy(size: n, ..) => n,
+            HandleOutput(..) => {
+                if output {
+                    return Error(Refusal("multiple System handle outputs"))
+                }
+                let NewHandle(..) = view f.result else {
+                    return Error(Refusal("System output needs a handle result"))
+                }
+                output = true
+                8u64
+            }
+            _ => continue,
+        }
+        if needed == 0 || needed > 3840 - size {
+            return Error(Refusal("System scratch exceeds the guarded stack frame"))
+        }
+        size += (needed + 15) / 16 * 16
+    }
+    Ok(size)
+}
+
+fn sysv_operand(mut out: SysVCode, item: Projection, mut scratch: u64) -> Result[(), ArchiveError] {
+    match view item {
+        ScalarAt(i) => sysv_load(mut out, 0, i * 16),
+        OwnerAt(i) => {
+            sysv_load(mut out, 0, i * 16 + 8)
+            list.append(mut out.code, b"\x48\x85\xc0")
+            sysv_guard(mut out, 0x84)
+        }
+        NullPointer => list.append(mut out.code, b"\x31\xc0"),
+        LoanPointer(row: i, width: width, minimum: n) => {
+            sysv_span(mut out, i, width, n, int.U64_MAX)?
+            list.append(mut out.code, b"\x48\x89\xd0")
+        }
+        LoanCount(row: i, width: width, byte_count: byte_count, narrow: narrow) => {
+            let maximum = if narrow {
+                0xffffffffu64
+            } else {
+                int.U64_MAX
+            }
+            if width == 0 {
+                return Error(Refusal("invalid System element width"))
+            }
+            sysv_span(
+                mut out,
+                i,
+                width,
+                0,
+                if byte_count {
+                    maximum / width
+                } else {
+                    maximum
+                },
+            )?
+            if !byte_count {
+                list.append(mut out.code, b"\x48\x89\xc8")
+            }
+        }
+        CString(row: i, bound: bound) => {
+            sysv_span(mut out, i, 1, 0, bound)?
+            // For an empty loan SCASB leaves flags unchanged. TEST sets ZF
+            // false from the checked non-null pointer even when rcx is zero.
+            list.append(mut out.code, b"\x48\x89\xd7\x49\x89\xc9\x31\xc0\x48\x85\xd2\xf2\xae")
+            sysv_guard(mut out, 0x84)
+            list.append(mut out.code, b"\x4c\x89\xc9\x48\x89\xd6")
+            sysv_local(mut out.code, b"\x48\x8d\xbc\x24", scratch)
+            list.append(mut out.code, b"\x48\x89\xf8\xf3\xa4")
+            scratch += (bound + 16) / 16 * 16
+        }
+        AlignedCopy(row: i, size: n) => {
+            sysv_span(mut out, i, 1, n, n)?
+            list.append(mut out.code, b"\x48\x89\xd6")
+            sysv_local(mut out.code, b"\x48\x8d\xbc\x24", scratch)
+            list.append(mut out.code, b"\x48\x89\xf8\xf3\xa4")
+            scratch += (n + 15) / 16 * 16
+        }
+        HandleOutput(status: i) => {
+            sysv_span(mut out, i, 4, 1, 1)?
+            sysv_local(mut out.code, b"\x48\x8d\x84\x24", scratch)
+            scratch += 16
+        }
+    }
+    Ok(())
+}
+
+// The C arguments are in projection order. Each row index excludes the grant.
+// Return the code, its rel32 call site and the matching frame rules.
+pub fn sysv_projection(
+    f: NativeFunction,
+    items: List[Projection],
+) -> Result[(Bytes, u64, Bytes), ArchiveError] {
+    let size = projection_space(f, items)?
+    let mut out = SysVCode(code: b"\x53\x48\x89\xfb", invalid: [])
+    let mut rules = b"\x41\x0e\x10\x83\x02"
+    if size != 0 {
+        sysv_local(mut out.code, b"\x48\x81\xec", size)
+        advance_frame(mut rules, list.len(out.code) - 1)
+        list.push(mut rules, 0x0e)
+        bytebuf.append_uleb(mut rules, size + 16)
+        list.append(mut out.code, b"\x48\x89\xe7\x31\xc0\xb9")
+        list.put_word_le(mut out.code, int.narrow::[u64, u32](size / 8))
+        list.append(mut out.code, b"\xf3\x48\xab")
+    }
+    let mut scratch = (list.len(items) + 1) / 2 * 16
+    let mut output: Option[(u64, u64)] = None
+    for i in 0u64 .. list.len(items) {
+        if let HandleOutput(status: status) = view items[i] {
+            output = Some((status, scratch))
+        }
+        sysv_operand(mut out, items[i], mut scratch)?
+        sysv_local(mut out.code, b"\x48\x89\x84\x24", i * 8)
+    }
+    list.append(mut out.code, b"\x48\x89\xe0")
+    let mut integers = 0u64
+    let mut floats = 0u64
+    let mut stacked = 0u64
+    for i in 0u64 .. list.len(items) {
+        if let ScalarAt(k) = view items[i] {
+            if let Word(float: fp, ..) = view f.args[k] && fp != 0 {
+                load_float(mut out.code, floats, i * 8, fp == 2)
+                floats += 1
+                continue
+            }
+        }
+        if integers < 6 {
+            load_word(mut out.code, integer_register(integers), i * 8)
+            integers += 1
+        } else {
+            load_word(mut out.code, 10, i * 8)
+            sysv_local(mut out.code, b"\x4c\x89\x94\x24", stacked * 8)
+            stacked += 1
+        }
+    }
+    list.push(mut out.code, 0xe8)
+    let call = list.len(out.code)
+    list.fill(mut out.code, 4, 0)
+    if let Some((status, slot)) = output {
+        sysv_load(mut out, 2, status * 16)
+        list.append(mut out.code, b"\x89\x02\x85\xc0")
+        sysv_guard(mut out, 0x85)
+        sysv_local(mut out.code, b"\x48\x8b\x84\x24", slot)
+    } else if f.result == NoResult {
+        list.append(mut out.code, b"\x31\xc0")
+    } else {
+        list.append(mut out.code, sysv_result(f.result))
+    }
+    if !list.is_empty(out.invalid) {
+        let handle = match view f.result {
+            NewHandle(..) | NoResult => true,
+            _ => false
+        }
+        let failure = if handle {
+            b"\x31\xc0"
+        } else {
+            b"\x48\xc7\xc0\xfe\xff\xff\xff"
+        }
+        list.push(mut out.code, 0xeb)
+        list.push(mut out.code, int.narrow::[u64, u8](list.len(failure)))
+        let end = list.len(out.code)
+        for site in out.invalid {
+            list.set_word_le(mut out.code, site, int.narrow::[u64, u32](end - site - 4))
+        }
+        list.append(mut out.code, failure)
+    }
+    if size != 0 {
+        sysv_local(mut out.code, b"\x48\x81\xc4", size)
+        advance_frame(mut rules, list.len(out.code) - 11)
+        list.append(mut rules, b"\x0e\x10\x41")
+    } else {
+        advance_frame(mut rules, list.len(out.code))
+    }
+    list.append(mut rules, b"\x0e\x08\xc3")
+    list.append(mut out.code, b"\x5b\xc3")
+    let SysVCode(code: take code, ..) = take out
+    Ok((take code, call, take rules))
+}
+
+// The owner records for a command, its pool and its device are the same
+// records the packet path uses. Only the device owns the proc cache.
+fn vk_bias_code(operation: u64) -> (Bytes, u64, u64, Bytes) {
+    let mut out = SysVCode(code: b"\x53\x48\x89\xfb\x48\x83\xec\x10", invalid: [])
+    sysv_load(mut out, 0, 8)
+    for kind in [2u8, 32u8, 36u8] {
+        list.append(mut out.code, b"\x48\x85\xc0")
+        sysv_guard(mut out, 0x84)
+        list.append(mut out.code, b"\x48\x83\x38\0")
+        sysv_guard(mut out, 0x84)
+        list.append(mut out.code, b"\x48\x83\x78\x10")
+        list.push(mut out.code, kind)
+        sysv_guard(mut out, 0x85)
+        list.append(mut out.code, b"\x48\x83\x78\x08\0")
+        sysv_guard(mut out, 0x84)
+        if kind != 36 {
+            list.append(mut out.code, b"\x48\x8b\x40\x18")
+        }
+    }
+    list.append(mut out.code, b"\x48\x8b\x78\x08\x48\x8b\x40\x20\x48\x85\xc0")
+    sysv_guard(mut out, 0x84)
+    load_word(mut out.code, 11, 8 * operation)
+    list.append(mut out.code, b"\x4d\x85\xdb\x0f\x85")
+    let cached = list.len(out.code)
+    list.fill(mut out.code, 4, 0)
+    list.append(mut out.code, b"\x48\x89\x04\x24\x48\x8d\x35")
+    let literal = list.len(out.code)
+    list.fill(mut out.code, 4, 0)
+    list.push(mut out.code, 0xe8)
+    let call = list.len(out.code)
+    list.append(mut out.code, b"\0\0\0\0\x48\x85\xc0")
+    sysv_guard(mut out, 0x84)
+    list.append(mut out.code, b"\x49\x89\xc3\x48\x8b\x04\x24\x4c\x89\x98")
+    list.put_word_le(mut out.code, int.narrow::[u64, u32](operation * 8))
+    let invoke = list.len(out.code)
+    list.set_word_le(mut out.code, cached, int.narrow::[u64, u32](invoke - cached - 4))
+    list.append(mut out.code, b"\x48\x8b\x43\x08\x48\x8b\x78\x08\x48\x89\xd8")
+    for fp in 0u64 .. 3u64 {
+        load_float(mut out.code, fp, (fp + 1) * 16, false)
+    }
+    list.append(mut out.code, b"\x41\xff\xd3")
+    let end = list.len(out.code)
+    for site in out.invalid {
+        list.set_word_le(mut out.code, site, int.narrow::[u64, u32](end - site - 4))
+    }
+    list.append(mut out.code, b"\x31\xc0\x48\x83\xc4\x10\x5b\xc3")
+    let mut rules = b"\x41\x0e\x10\x83\x02\x47\x0e\x20"
+    advance_frame(mut rules, end + 6 - 8)
+    list.append(mut rules, b"\x0e\x10\x41\x0e\x08\xc3")
+    let SysVCode(code: take code, ..) = take out
+    (take code, call, literal, take rules)
+}
+
+fn vk_bias_thunk(
+    mut p: Placement,
+    mut placed: Slots,
+    f: NativeFunction,
+    plan: SystemPlan,
+    mut d: Ledger,
+) -> Result[u64, ArchiveError] {
+    let command = view plan.entries[0]
+    let Vulkan(resolver: resolver, scope: scope, command: name, ..) = view command.target else {
+        return Error(Refusal("missing Vulkan dispatch"))
+    }
+    let Some(Handle(release: false, ..)) = list.first(f.args) else {
+        return Error(Refusal("missing Vulkan command owner"))
+    }
+    if p.machine != X86_64
+        || name != "vkCmdSetDepthBias"
+        || scope != "device"
+        || command.operation != 26
+        || !f.waits
+        || f.result != NoResult
+        || list.len(f.args) != 4 {
+        return Error(Refusal("unsupported Vulkan command projection"))
+    }
+    for i in 1u64 .. 4u64 {
+        if f.args[i] != Word(float: 1, width: 4) {
+            return Error(Refusal("expected f32 depth bias"))
+        }
+    }
+    let Some(proc) = list.first(plan.imports) else {
+        return Error(Refusal("missing Vulkan resolver"))
+    }
+    if proc.key != resolver {
+        return Error(Refusal("Vulkan resolver mismatch"))
+    }
+    let stub = call_stub(mut p, mut placed, proc.name, mut d)?
+    let (code, call, literal, rules) = vk_bias_code(command.operation)
+    let at = place_thunk(mut p, f, 0, stub, code, call, rules, mut d)?
+    charge(mut d, string.byte_len(name) + 1)?
+    let loc = list.len(p.data)
+    list.append(mut p.data, string.as_bytes(name))
+    list.push(mut p.data, 0)
+    row(mut d, list.len(p.fixups), 40)?
+    list.push(mut p.fixups, Pc32(site: at + literal, target: InData(loc), addend: -4))
+    Ok(at)
+}
