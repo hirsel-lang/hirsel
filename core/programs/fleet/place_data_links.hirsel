@@ -336,6 +336,7 @@ type PlaceDataLinks {
     targets: Map[Bytes, PlaceDataTarget],
     cursor: u64,
     round_read_left: u64,
+    room_waits: bool,
     events: List[PlaceDataEvent],
     hints: List[PlaceHintEvent],
 }
@@ -350,6 +351,7 @@ fn place_data_links(policy: PlaceDataTransportPolicy) -> PlaceDataLinks {
         targets: map.new(),
         cursor: 0,
         round_read_left: policy.round_bytes,
+        room_waits: false,
         events: list.new(),
         hints: list.new(),
     )
@@ -553,19 +555,9 @@ fn place_data_link_valid(h: HostLinks, node: u64) -> bool {
     let Some(link) = map.get(h.place_data.links, node) else {
         return true
     }
-    if !place_data_ready_to_link(h) {
-        return false
-    }
-    let Some(m) = member(h, node) else {
-        return false
-    }
-    if m.incarnation != link.incarnation || !serving(m) {
-        return false
-    }
-    let Some(fleet) = fleet_link(h, node) else {
-        return false
-    }
-    fleet.ready && fleet.verified && authority_deadline(h, node) != None
+    place_data_ready_to_link(h)
+        && peer_current(h, node, link.incarnation)
+        && authority_live(h, boot_now(h))
 }
 
 fn close_place_data(mut h: HostLinks, node: u64) {
@@ -584,10 +576,27 @@ fn close_all_place_data(mut h: HostLinks) {
 }
 
 fn close_invalid_place_data(mut h: HostLinks) {
-    for node in place_data_nodes(h) {
-        if !place_data_link_valid(h, node) {
-            close_place_data(mut h, node)
+    if map.is_empty(h.place_data.links) {
+        return
+    }
+    let mut invalid: List[u64] = list.new()
+    for (node, link) in h.place_data.links {
+        if !peer_current(h, node, link.incarnation) {
+            list.push(mut invalid, node)
         }
+    }
+    if !place_data_ready_to_link(h) || !authority_live(h, boot_now(h)) {
+        close_all_place_data(mut h)
+        return
+    }
+    list.sort(
+        mut invalid,
+        fn(a, b) {
+            order.compare(a, b)
+        },
+    )
+    for node in invalid {
+        close_place_data(mut h, node)
     }
 }
 
@@ -995,6 +1004,7 @@ fn place_data_queue_frame(
     // A frame may not overtake the answer that admitted its session.
     if place_data_owes(link, s) || !place_data_has_room(h, link, sess.place_key, frame_len) {
         place_data_block(mut link, s, ForRoom(frame_len))
+        h.place_data.room_waits = true
         return Error(Transport(Limit))
     }
     let data = quic.payload_whole(shared.new(take encoded))
@@ -1049,9 +1059,16 @@ fn place_data_block(mut link: PlaceDataLink, s: quic.StreamId, wait: PlaceDataWa
 
 /// Tells the owner of each refused session, longest waiting first, once its frame would fit.
 fn place_data_wake(mut h: HostLinks) {
+    if !h.place_data.room_waits {
+        return
+    }
+    let mut waits = false
     let mut fit: List[(u64, u64, quic.StreamId)] = list.new()
     for (node, link) in h.place_data.links {
         for (s, stream) in link.streams {
+            if let Some(PlaceDataBlocked(wait: ForRoom(_), ..)) = stream.blocked {
+                waits = true
+            }
             if let (
                 StreamActive(sess),
                 None,
@@ -1063,6 +1080,7 @@ fn place_data_wake(mut h: HostLinks) {
             }
         }
     }
+    h.place_data.room_waits = waits
     list.sort(
         mut fit,
         fn(a, b) {
@@ -1126,7 +1144,8 @@ fn place_data_maintain(mut h: HostLinks, now: u64) {
     if !place_data_ready_to_link(h) {
         return
     }
-    for m in member_rows(h) {
+    for i in 0u64 .. list.len(h.sorted_members) {
+        let m = h.sorted_members[i]
         if m.node == h.local.node || !serving(m) {
             let _ = map.remove(mut h.place_data.retry, m.node)
             continue
@@ -1241,7 +1260,22 @@ fn accept_place_data(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
 
 fn place_data_refill_reads(mut h: HostLinks) {
     h.place_data.round_read_left = h.place_data.policy.round_bytes
-    for node in place_data_nodes(h) {
+    let mut nodes: List[u64] = list.new()
+    for (node, link) in h.place_data.links {
+        for (_, stream) in link.streams {
+            if stream.unread {
+                list.push(mut nodes, node)
+                break
+            }
+        }
+    }
+    list.sort(
+        mut nodes,
+        fn(a, b) {
+            order.compare(a, b)
+        },
+    )
+    for node in nodes {
         let mut unread: List[(quic.ConnectionHandle, quic.StreamId)] = list.new()
         if let Some(link) = map.get(h.place_data.links, node) {
             for (s, stream) in link.streams {
