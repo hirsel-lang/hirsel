@@ -1063,12 +1063,14 @@ static void verify_close_during_returns(const size_t *slots) {
 #ifdef __x86_64__
         assert(still_held(spared[0]) && still_held(spared[1]));
         void *taken = NULL;
+        uintptr_t checked = 0;
         for (size_t i = 0; i < count + more + SPARED; ++i) {
             uint64_t *p = i < SPARED ? before[i] : blocks[i - SPARED];
             bool beside = false;
             for (size_t k = 0; k < SPARED; ++k)
                 beside |= (uintptr_t)p - (uintptr_t)spared[k] + SLAB < 2 * SLAB;
-            if (!p || beside) continue;
+            if (!p || beside || page_of(p) == checked) continue;
+            checked = page_of(p);
             // Put a stranger's page where the first slab was, as a sanitizer may.
             if (!taken) {
                 taken = mmap((void *)page_of(p), 4096, PROT_READ | PROT_WRITE,

@@ -873,6 +873,7 @@ fn thread_probes() -> List[String] {
         "socket_units",
         "compiler",
         "allocation",
+        "tsan_race",
     ]
 }
 
@@ -900,40 +901,47 @@ fn compiler_supervisor(h: Host) waits {
     )
 }
 
-// The runtime calls the edge shim wraps, read from its own table.
-fn edge_wraps(h: Host) -> String waits {
-    let mut wraps = ""
-    for row in lines(text(h, "\(PROBES)/tsan_edges.c")) {
-        if let Some(call) = string.strip_prefix(row, "CALL(") {
-            let Some((_, rest)) = string.split_once(call, ", ") else {
-                fail("edge row \(row)")
-            }
-            let Some((name, _)) = string.split_once(rest, ",") else {
-                fail("edge row \(row)")
-            }
-            string.push(mut wraps, ",--wrap=hirsel_core_\(name)")
-        }
+// The four parts of the runtime, reporting their own memory accesses to ThreadSanitizer.
+fn thread_runtime(h: Host) waits {
+    for unit in ["capabilities", "kernel", "core", "platform"] {
+        expect(
+            h,
+            "",
+            [(0, "<\(h.tools)/\(unit).hirsel"), (1, ">\(h.work)/\(unit)-tsan.o")],
+            [
+                "\(h.tools)/rt-build",
+                "--runtime-build",
+                "--emit=obj",
+                "--target=linux-x86_64",
+                "--sanitize=thread",
+            ],
+            0,
+        )
     }
-    assert(wraps != "")
-    take wraps
 }
 
-fn sanitized_probe(h: Host, name: String, flags: String, edges: String) -> String {
+fn sanitized_probe(h: Host, name: String, flags: String, thread: bool) -> String {
     let mut line = "-std=c11 -g \(flags) -fno-omit-frame-pointer \(PROBES)/\(name).c"
     let wraps = match name {
         "reuse" => "--wrap=hirsel_core_host_clock_gettime",
         _ => probe_wraps(name),
     }
-    if edges != "" {
+    if thread {
         string.push(mut line, " \(PROBES)/tsan_edges.c")
     }
-    if edges != "" || wraps != "" {
+    if thread || wraps != "" {
         for unit in ["capabilities", "kernel", "core", "platform"] {
-            string.push(mut line, " \(h.tools)/\(unit).o")
+            string.push(
+                mut line,
+                if thread {
+                    " \(h.work)/\(unit)-tsan.o"
+                } else {
+                    " \(h.tools)/\(unit).o"
+                },
+            )
         }
-        string.push(mut line, " -Wl\(edges)")
         if wraps != "" {
-            string.push(mut line, ",\(wraps)")
+            string.push(mut line, " -Wl,\(wraps)")
         }
     } else if name == "exec" {
         string.push(mut line, " \(h.tools)/exec-runtime.a")
@@ -949,20 +957,28 @@ fn sanitized_probe(h: Host, name: String, flags: String, edges: String) -> Strin
 
 fn sanitizer_lane(h: Host, lane: String, probes: List[String]) waits {
     let address = lane == "address"
-    let flags = if address {
-        "-O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
+    let options: List[String] = if address {
+        ["-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     } else {
-        "-O1 -fsanitize=thread --param=tsan-instrument-func-entry-exit=0 -finstrument-functions"
+        ["-O1", "-fsanitize=thread"]
     }
-    let edges = if address {
-        ""
-    } else {
-        edge_wraps(h)
+    let mut flags = string.new()
+    string.join(mut flags, options, " ")
+    if !address {
+        thread_runtime(h)
     }
     // The confined worker cannot map a sanitizer's shadow, so it is a plain build.
     let mut builds = "-std=c11 -O2 \(PROBES)/compiler.c \(h.tools)/runtime.a -pthread -Wl,-z,noexecstack -o \(h.work)/compiler-worker\n"
     for name in probes {
-        string.push(mut builds, sanitized_probe(h, name, flags, edges))
+        string.push(mut builds, sanitized_probe(h, name, flags, !address))
+    }
+    if address {
+        package_fixtures(h, options)
+        for name in package_probes() {
+            if let Some(line) = package_build(h, name, flags) {
+                string.push(mut builds, line)
+            }
+        }
     }
     put(h, "\(h.work)/builds", string.as_bytes(builds))
     expect(h, "", [(0, "<\(h.work)/builds")], ["xargs", "-P", "8", "-L", "1", "cc"], 0)
@@ -971,11 +987,12 @@ fn sanitizer_lane(h: Host, lane: String, probes: List[String]) waits {
         mut under,
         if address {
             [
-                "ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1",
+                "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1",
                 "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1",
             ]
         } else {
-            ["TSAN_OPTIONS=halt_on_error=1"]
+            // A randomized layout can cover the addresses ThreadSanitizer needs.
+            ["TSAN_OPTIONS=halt_on_error=1", "setarch", "-R"]
         },
     )
     let mut failed: List[String] = []
@@ -984,6 +1001,7 @@ fn sanitizer_lane(h: Host, lane: String, probes: List[String]) waits {
             "allocation" => [([], 0), (["private"], 73), (["atomic"], 73)],
             "reuse" => [(["emulated"], 0)],
             "compiler" => [(["./supervisor"], 0)],
+            "tsan_race" => [(["atomic"], 0), (["private"], 66)],
             "observation" => [
                 (["sources", "2", "1", "10", "report.json"], 0),
                 (["regions", "0", "0", "1", "report.json"], 0),
@@ -1002,10 +1020,22 @@ fn sanitizer_lane(h: Host, lane: String, probes: List[String]) waits {
             list.push(mut failed, clone(name))
         }
     }
+    if address {
+        for name in package_probes() {
+            if !package_probe(h, name, under) {
+                list.push(mut failed, clone(name))
+            }
+        }
+    }
     for name in failed {
         note(h, "\(lane) failed: \(name)")
     }
     let ran = list.len(probes)
+        + if address {
+            list.len(package_probes())
+        } else {
+            0
+        }
     note(h, "\(lane) sanitizer: \(ran - list.len(failed)) of \(ran) probes passed")
     assert(list.is_empty(failed))
 }
@@ -1036,6 +1066,9 @@ fn direct_interleavings(h: Host) waits {
     let w = view h.work
     linux_host(h)
     emit(h, "reactor.o", "obj", ["--target=linux-x86_64", "\(REACTOR)/native"])
+    let mut platform: List[String] = ["--target=linux-x86_64"]
+    append_args(mut platform, direct_platform(h, false))
+    emit(h, "reactor-direct.o", "obj", platform)
     frames(h, "\(w)/frames")
     let archive = "\(h.tools)/libhirsel_rt_linux_x86_64.a"
     let pools = "\(w)/pools.o"
@@ -1049,8 +1082,9 @@ fn direct_interleavings(h: Host) waits {
         (
             "reactor_timer",
             ["-Wl,--wrap=hirsel_core_host_read", "\(w)/reactor.o", "\(w)/host.a"],
-            empty,
+            clone(empty),
         ),
+        ("reactor_cancel", ["\(w)/reactor-direct.o"], clone(empty)),
         ("pool_retire", [pools, archive, "-static", "-pthread", "-lm"], "\(w)/frames"),
     ]
     let mut failed: List[String] = []

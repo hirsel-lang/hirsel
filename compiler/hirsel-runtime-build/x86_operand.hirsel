@@ -939,7 +939,7 @@ fn memory_access(
     mut image: Image,
 ) -> Result[Option[Kind], String] {
     let atomic = ordered(name)
-    if atomic && !known_order(order) {
+    if atomic && (image.sanitize || !known_order(order)) {
         return Ok(None)
     }
     let read = if atomic {
@@ -951,7 +951,8 @@ fn memory_access(
         if count != 1 || order == "Release" || order == "AcqRel" {
             return Ok(None)
         }
-        let (base, off) = held_address(m, m.args[start].value, mut frame, mut image)?
+        let (from, at) = held_address(m, m.args[start].value, mut frame, mut image)?
+        let (base, off) = observe(mut image, mut frame, false, width / 8, from, at)?
         step(mut image.code, mut frame, Loaded(width: width, base: base, off: off, ordered: atomic))
         return Ok(Some(Word))
     }
@@ -977,7 +978,8 @@ fn memory_access(
         if !integer(k) && k != Truth {
             return Error("expected integer intrinsic argument")
         }
-        let (base, off) = held_address(m, to, mut frame, mut image)?
+        let (held, at) = held_address(m, to, mut frame, mut image)?
+        let (base, off) = observe(mut image, mut frame, true, width / 8, held, at)?
         store_operand(mut image.code, mut frame, width, op, from, base, off)
         return Ok(Some(Void))
     }
@@ -994,8 +996,9 @@ fn memory_access(
     if !integer(k) && k != Truth {
         return Error("expected integer intrinsic argument")
     }
-    let at = held_in(mut image.code, mut frame, slot, 1)
-    store_at(mut image.code, width, op, 0, at, off)
+    let held = held_in(mut image.code, mut frame, slot, 1)
+    let (at, by) = observe(mut image, mut frame, true, width / 8, held, off)?
+    store_at(mut image.code, width, op, 0, at, by)
     frame.slots = base
     Ok(Some(Void))
 }
@@ -1077,11 +1080,16 @@ fn primitive(
     if let Some(k) = memory_access(m, name, start, count, order, mut frame, mut image)? {
         return Ok(k)
     }
+    if name == "syscall" && count > 0 {
+        if let Some((hook, most)) = tsan_mapping(m, m.args[start].value, frame, mut image) {
+            return mapping(m, hook, most, start + 1, count - 1, mut frame, mut image)
+        }
+    }
     let bottom = frame.slots
     let clears = (name == "zero" || name == "wipe" || name == "zero_volatile") && count == 2
     let mut extent: Option[u64] = None
     let mut passed = count
-    if clears || name == "copy" && count == 3 {
+    if !image.sanitize && (clears || name == "copy" && count == 3) {
         if let Ok(size) = static_size(m, m.args[start + count - 1].value, mut image.types) {
             extent = Some(size)
             passed -= 1
@@ -1132,7 +1140,45 @@ fn primitive(
         }
         return Ok(Void)
     }
+    if image.sanitize {
+        if let Some(kind) = tsan_atomic(mut image, mut frame, name, count, order)? {
+            return Ok(kind)
+        }
+        tsan_block(mut image, mut frame, name)?
+    }
     intrinsic(mut image.code, name, count, order)
+}
+
+// Calls `hook` with the arguments of a mapping system call and zeros for those left out.
+fn mapping(
+    m: source.syntax.Module,
+    hook: String,
+    most: u64,
+    start: u64,
+    count: u64,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    if count > most {
+        return Error("too many arguments for \(hook)")
+    }
+    let bottom = frame.slots
+    let args = arguments(m, start, count, false, mut frame, mut image)?
+    for i in 0u64 .. most {
+        let reg = argument_reg(i)
+        if i < count {
+            if !integer(args.kinds[i]) && args.kinds[i] != Truth {
+                return Error("expected integer intrinsic argument")
+            }
+            fetch(mut image.code, mut frame, args.from[i], reg)
+        } else {
+            set_register(mut image.code, reg, 0)
+        }
+        occupy(mut frame.seating, NOW, register_bit(reg))
+    }
+    frame.slots = bottom
+    tsan_call(mut image, mut frame, hook, most, Word)?
+    Ok(Word)
 }
 
 // Whether a primitive leaves r8 to r11 alone once its arguments are placed.
@@ -1199,19 +1245,22 @@ fn deliver(
         ) => call(m, callee, a, Some(dest), mut frame, mut image),
         _ => {
             let kind = expression(m, e, mut frame, mut image)?
-            deposit(mut image, mut frame, kind, dest)
+            deposit(mut image, mut frame, kind, dest)?
             Ok(kind)
         },
     }
 }
 
 // Copies the aggregate at rax to the address held in `dest`.
-fn deposit(mut image: Image, mut frame: Frame, kind: Kind, dest: u64) {
+fn deposit(mut image: Image, mut frame: Frame, kind: Kind, dest: u64) -> Result[(), String] {
     if let Data(_) = kind {
+        let size = size_of_kind(image.types, kind)
+        let _ = observe(mut image, mut frame, false, size, 0, 0)?
         from_rax(mut image.code, 6)
         restore(mut image.code, mut frame, dest, 7)
-        copy_fixed(mut image.code, size_of_kind(image.types, kind))
+        copy_fixed(mut image.code, size)
     }
+    Ok(())
 }
 
 // Where a constructor writes: a buffer of this frame, or an address held in a slot.
@@ -1385,6 +1434,7 @@ fn assemble(
         }
         let n = size_of_kind(image.types, p.field.kind)
         if let Data(_) = p.field.kind {
+            let _ = observe(mut image, mut frame, false, n, 0, 0)?
             from_rax(mut image.code, 6)
             home_address(mut image.code, mut frame, home, p.field.offset, 7)
             copy_fixed(mut image.code, n)
@@ -1399,7 +1449,7 @@ fn assemble(
     }
     home_address(mut image.code, mut frame, home, 0, 0)
     if let Some(slot) = dest {
-        deposit(mut image, mut frame, Data(id), slot)
+        deposit(mut image, mut frame, Data(id), slot)?
     }
     Ok(Data(id))
 }

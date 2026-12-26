@@ -1,0 +1,242 @@
+// Probes of the confine, launcher and TLS packages that the address sanitizer also builds.
+fn package_probes() -> List[String] {
+    ["loaded", "operator", "units", "symbols", "launcher_resolver", "component", "bare"]
+}
+
+const LAUNCHER: String = "runtime/hirsel-launcher-shell"
+
+fn launcher_driver(h: Host, words: List[String]) waits {
+    let mut cmd: List[
+        String,
+    ] = [
+        "target/runtime-tools/host",
+        "target/runtime-tools/driver",
+        "launcher",
+        "runtime", "\(h.tools)/rt-build",
+    ]
+    append_args(mut cmd, words)
+    run(h, cmd)
+}
+
+// What the probes link or read besides their own source.
+fn package_fixtures(h: Host, flags: List[String]) waits {
+    let w = view h.work
+    let shell = "\(w)/launcher"
+    launcher_driver(h, ["linux-x86_64", "\(shell)/host"])
+    let mut slots: List[String] = ["--build-slots", clone(shell), "linux-x86_64", "-g"]
+    append_args(mut slots, flags)
+    launcher_driver(h, slots)
+    run(
+        h,
+        [
+            "mkdir",
+            "-p", "\(w)/units/lsp/std@1/src", "\(w)/units/libexec/hirsel", "\(w)/units/cache/hirsel/packages",
+        ],
+    )
+    run(h, ["install", "-m500", "/bin/true", "\(w)/units/lsp/hirsel-lsp"])
+    run(h, ["install", "-m500", "/bin/dash", "\(w)/units/libexec/hirsel/helper"])
+
+    let image = "\(shell)/host/linux-x86_64"
+    expect(h, "", [(1, ">\(w)/symbols.nm")], ["nm", image], 0)
+    let mut order = "main\nmain\ncompiler_identity\n"
+    for row in lines(text(h, "\(LAUNCHER)/entry.S")) {
+        if let Some(slot) = string.strip_prefix(string.trim(row), ".quad hirsel_core_") {
+            string.push(mut order, "hirsel_core_\(slot)\n")
+        }
+    }
+    put(h, "\(w)/symbols.order", string.as_bytes(order))
+
+    let mut inputs: List[String] = ["--target=linux-x86_64"]
+    source_group(h, mut inputs, "runtime/hirsel-serving-linux", "")
+    source_group(h, mut inputs, "runtime/hirsel-linux-custody", "")
+    source_group(h, mut inputs, "\(LAUNCHER)/linux", "resolver")
+    append_args(
+        mut inputs,
+        [
+            "\(LAUNCHER)/native/resolve_names.hirsel", "\(LAUNCHER)/tests/resolver_host.hirsel", "\(HOST)/native/linux_amd64.hirsel", "\(TLS)/bare/sha256.hirsel",
+        ],
+    )
+    emit(h, "resolver-host.o", "obj", inputs)
+    run(
+        h,
+        [
+            "cc",
+            "-pie",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_resolver_host", "\(w)/resolver-host.o",
+            "-o", "\(w)/resolver-host",
+        ],
+    )
+
+    put(h, "\(w)/staged", staged_image())
+    put(h, "\(w)/shell", b"shell bytes")
+    put(h, "\(w)/payload", staged_payload(b"shell bytes"))
+
+    emit(h, "tls.a", "archive", ["\(TLS)/bare", "\(TLS)/native"])
+    let mut library: List[String] = ["cc", "-std=gnu11", "-shared", "-fPIC", "-DLIBRARY"]
+    append_args(mut library, ["\(CONFINE)/tests/loaded.c", "-o", "\(w)/libheld.so"])
+    run(h, library)
+}
+
+// The compiler arguments of one probe. The launcher driver has already linked `units`.
+fn package_build(h: Host, name: String, flags: String) -> Option[String] {
+    let w = view h.work
+    let inputs = match name {
+        "loaded" => "\(CONFINE)/tests/loaded.c -L\(w) -lheld -Wl,-rpath,$ORIGIN -ldl",
+        "operator" => "\(CONFINE)/tests/operator.c",
+        "symbols" => "\(LAUNCHER)/tests/symbols.c",
+        "launcher_resolver" => "\(LAUNCHER)/tests/resolver.c",
+        "component" => "\(LAUNCHER)/tests/component.c",
+        "bare" => "-I\(TLS)/native \(TLS)/tests/bare.c \(w)/tls.a -l:libxxhash.so.0 -l:libnettle.so.8",
+        _ => return None,
+    }
+    Some(
+        "-std=gnu11 -g \(flags) -fno-omit-frame-pointer \(inputs) -Wl,-z,noexecstack -o \(w)/\(name)\n",
+    )
+}
+
+fn package_probe(h: Host, name: String, under: List[String]) -> bool waits {
+    let w = view h.work
+    let mut cmd = clone(under)
+    match name {
+        "units" => {
+            let dir = "\(w)/units"
+            append_args(
+                mut cmd,
+                ["XDG_RUNTIME_DIR=.", "XDG_CACHE_HOME=cache", "../launcher/linux-x86_64.consumer"],
+            )
+            exits(h, dir, [], cmd, 0)
+        },
+        "loaded" => {
+            append_args(mut cmd, ["./loaded", "./libheld.so", "./absent"])
+            exits(h, w, [], cmd, 0)
+        },
+        "operator" => {
+            append_args(mut cmd, ["./operator", "none", "sh", "-c", "test -s /proc/self/fd/9"])
+            exits(h, w, [], cmd, 0)
+        },
+        "symbols" => {
+            append_args(mut cmd, ["./symbols", "symbols.nm"])
+            let files: List[
+                (u64, String),
+            ] = [(0, "<\(w)/symbols.order"), (1, ">\(w)/symbols.addresses")]
+            exits(h, w, files, cmd, 0)
+        },
+        "launcher_resolver" => {
+            let source = "sts:arn:role at:localhost:444 file:token"
+            // SHA-256 of `u64le(20) "hirsel.resolver.cred" u64le(40) source`.
+            let digest = "998986d9cba6c7a2a5ab62cc8341ffbc9be34911786a5081b67c513841e87d50"
+            let mut names = clone(cmd)
+            append_args(
+                mut names,
+                ["./resolver-host", "localhost", clone(source), "./launcher_resolver"],
+            )
+            append_args(
+                mut cmd,
+                [
+                    "./resolver-host",
+                    "none.invalid",
+                    take source,
+                    "./launcher_resolver",
+                    take digest,
+                ],
+            )
+            exits(h, w, [], names, 0) && exits(h, w, [], cmd, 0)
+        },
+        "component" => {
+            append_args(mut cmd, ["./component", "staged", "shell"])
+            exits(h, w, [(1, ">\(w)/component.payload")], cmd, 0)
+                && exits(h, w, [], ["cmp", "component.payload", "payload"], 0)
+        },
+        _ => {
+            list.push(mut cmd, "./\(name)")
+            exits(h, w, [], cmd, 0)
+        },
+    }
+}
+
+const STAGED_SLOTS: u64 = 37
+
+// The length of `staged_code`.
+const STAGED_TEXT: u64 = 2560
+
+// A CLI as the stage lays it out: writable data, then the direct code and its constants.
+// The code holds 37 entry slots of 64 bytes, each a jump that the ABI table names.
+fn staged_image() -> Bytes {
+    let mut image: Bytes = [0; 0x3080]
+    list.set_word_le(mut image, 18, 62u16)
+    list.set_word_le(mut image, 32, 64u64)
+    list.set_word_le(mut image, 56, 7u16)
+    let segments: List[
+        (u64, u32, u64, u64),
+    ] = [(0, 6, 0x1000, 0x200), (5, 5, 0x2000, STAGED_TEXT), (6, 4, 0x3000, 0x80)]
+    for (row, flags, offset, size) in segments {
+        let at = 64 + row * 56
+        list.set_word_le(mut image, at, 1u32)
+        list.set_word_le(mut image, at + 4, flags)
+        list.set_word_le(mut image, at + 8, offset)
+        list.set_word_le(mut image, at + 16, offset)
+        list.set_word_le(mut image, at + 32, size)
+        list.set_word_le(mut image, at + 40, size)
+    }
+    list.copy_from_slice(mut image, 0x1080, b"HIRSEL_LSH_ABI03")
+    let words: List[(u64, u64)] = [(2, 1), (3, STAGED_SLOTS), (6, 0x1040)]
+    for (word, value) in words {
+        list.set_word_le(mut image, 0x1080 + word * 8, value)
+    }
+    for slot in 0u64 .. STAGED_SLOTS {
+        list.set_word_le(mut image, 0x1080 + (7 + slot) * 8, 0x2000 + STAGED_TEXT - 64 + slot)
+    }
+    list.copy_from_slice(mut image, 0x1040, staged_identity())
+    list.copy_from_slice(mut image, 0x2000, staged_code(false))
+    list.copy_from_slice(mut image, 0x3000, staged_constants())
+    take image
+}
+
+fn staged_identity() -> Bytes {
+    [0xa5; 32]
+}
+
+fn staged_constants() -> Bytes {
+    [0x3c; 0x80]
+}
+
+fn staged_code(stopped: bool) -> Bytes {
+    let mut code: Bytes = [0x90; 2560]
+    for slot in 0u64 .. STAGED_SLOTS {
+        let at = 64 + slot * 64
+        if stopped {
+            // ud2
+            code[at] = 15
+            code[at + 1] = 11
+        } else {
+            code[at] = 0xe9
+            list.set_word_le(mut code, at + 1, STAGED_TEXT - 64 + slot - (at + 5))
+        }
+        let used: u64 = if stopped {
+            2
+        } else {
+            5
+        }
+        for i in used .. 64 {
+            code[at + i] = 0xcc
+        }
+    }
+    take code
+}
+
+// What the binder reads: the shell, the identity and the code with every slot stopped.
+fn staged_payload(shell: Bytes) -> Bytes {
+    let mut out: Bytes = [0; 8]
+    list.set_word_le(mut out, 0, list.len(shell))
+    list.append(mut out, staged_identity())
+    list.append(mut out, shell)
+    let at = list.len(out)
+    list.append(mut out, [0; 24])
+    let header: List[(u64, u64)] = [(0, 64), (8, 64 + STAGED_SLOTS * 64), (16, STAGED_TEXT)]
+    for (i, word) in header {
+        list.set_word_le(mut out, at + i, word)
+    }
+    list.append(mut out, staged_code(true))
+    list.append(mut out, staged_constants())
+    take out
+}

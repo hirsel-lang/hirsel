@@ -186,6 +186,28 @@ Its FDE marks the return column undefined. This stops profiling at the
 process root. On x86-64 the compiler also aligns the incoming stack for
 ordinary calls. Leave this option off for library functions.
 
+## ThreadSanitizer
+
+On linux-x86_64 pass `--sanitize=thread` after the emit, target and entry
+options to build runtime objects that report to ThreadSanitizer. Every
+function reports its entry and exit, every plain access calls
+`__tsan_readN`, `__tsan_writeN` or a range form, and every atomic runs as
+`__tsan_atomicN_*` with its own memory order. Link with
+`cc -fsanitize=thread`. Other modes and targets are refused.
+
+The program that links these objects supplies three hooks:
+
+| Hook | When the runtime calls it |
+| --- | --- |
+| `hirsel_tsan_switch(save, next, sp)` | Before `rt.switch_stack` leaves a stack |
+| `hirsel_tsan_mmap(at, size, prot, flags, fd, offset)` | Instead of a literal `mmap` system call |
+| `hirsel_tsan_munmap(at, size)` | Instead of a literal `munmap` system call |
+
+[`tsan_edges.c`](../../runtime/hirsel-direct-shells/tests/tsan_edges.c)
+defines them with TSan's fiber interface. ThreadSanitizer sees no access by
+a crypto or field primitive, no TLS slot, no local that lives in the frame
+and no memory that the kernel writes in another raw system call.
+
 ## Linux links
 
 `--runtime-link` combines this builder's own Linux objects. It accepts only

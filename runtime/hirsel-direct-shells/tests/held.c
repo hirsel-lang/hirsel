@@ -31,7 +31,10 @@ static bool still_held(const void *p) {
     bool inside = false, held = false;
     while (fgets(line, sizeof line, maps)) {
         if (sscanf(line, "%lx-%lx ", &from, &to) == 2) inside = page >= from && page < to;
-        else if (inside && !strncmp(line, "VmFlags:", 8)) held = strstr(line, " dd") != NULL;
+        else if (inside && !strncmp(line, "VmFlags:", 8)) {
+            held = strstr(line, " dd") != NULL;
+            break;
+        }
     }
     assert(!fclose(maps));
     return held;

@@ -75,4 +75,6 @@ int main(int argc, char **argv) {
     emit(header, sizeof header);
     emit(code, text.p_filesz);
     emit(stage + pool.p_offset, pool.p_filesz);
+    free(shell);
+    free(stage);
 }

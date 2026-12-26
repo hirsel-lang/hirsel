@@ -26,4 +26,5 @@ int main(int argc, char **argv) {
         count++;
     }
     assert(count == 40);
+    fclose(map);
 }

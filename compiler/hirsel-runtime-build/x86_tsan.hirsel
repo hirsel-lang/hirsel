@@ -1,0 +1,187 @@
+// Instrumentation for `--sanitize=thread`. Accesses the runtime makes report themselves to
+// ThreadSanitizer, atomics run inside it, and the program supplies `hirsel_tsan_switch`,
+// `hirsel_tsan_mmap` and `hirsel_tsan_munmap` for the stacks and mappings that libc never sees.
+fn tsan_call(
+    mut image: Image,
+    mut frame: Frame,
+    name: String,
+    count: u64,
+    kind: Kind,
+) -> Result[(), String] {
+    let index = import_word(mut image, name, count, kind)?
+    occupy(mut frame.seating, NOW, LOST_BITS)
+    list.push(mut image.code, 0xe8)
+    relocation(mut image, Sym(index), X86Plt32)
+    Ok(())
+}
+
+// Reports an access of `size` bytes at [base + off] and returns where the address is afterwards.
+// The accumulator and rcx survive. A base that the call would lose moves to rcx.
+fn observe(
+    mut image: Image,
+    mut frame: Frame,
+    write: bool,
+    size: u64,
+    base: u8,
+    off: u64,
+) -> Result[(u8, u64), String] {
+    if !image.sanitize {
+        return Ok((base, off))
+    }
+    rex(mut image.code, true, 7, base, true)
+    list.push(mut image.code, 0x8d)
+    based(mut image.code, 7, base, off)
+    let mut held = base
+    if base >= 8 && base < 12 {
+        joined(mut image.code, 0x8b, 1, base)
+        held = 1
+    }
+    list.append(mut image.code, b"\x50\x51") // push rax, push rcx
+    let verb = if write {
+        "write"
+    } else {
+        "read"
+    }
+    if size == 1 || size == 2 || size == 4 || size == 8 {
+        tsan_call(mut image, mut frame, "__tsan_\(verb)\(size)", 1, Void)?
+    } else {
+        set_register(mut image.code, 6, size)
+        tsan_call(mut image, mut frame, "__tsan_\(verb)_range", 2, Void)?
+    }
+    list.append(mut image.code, b"\x59\x58") // pop rcx, pop rax
+    Ok((held, off))
+}
+
+fn tsan_enter(mut image: Image, mut frame: Frame) -> Result[(), String] {
+    if image.sanitize {
+        list.append(mut image.code, b"\x48\x8b\x7d\x08") // mov rdi, [rbp + 8]
+        tsan_call(mut image, mut frame, "__tsan_func_entry", 1, Void)?
+    }
+    Ok(())
+}
+
+fn tsan_leave(mut image: Image, mut frame: Frame) -> Result[(), String] {
+    if image.sanitize {
+        list.append(mut image.code, b"\x50\x50") // push rax twice, for alignment
+        tsan_call(mut image, mut frame, "__tsan_func_exit", 0, Void)?
+        list.append(mut image.code, b"\x58\x58")
+    }
+    Ok(())
+}
+
+// The C11 memory order in <stdatomic.h>.
+fn tsan_order(order: String) -> u64 {
+    match order {
+        "Relaxed" => 0,
+        "Acquire" => 2,
+        "Release" => 3,
+        "AcqRel" => 4,
+        _ => 5,
+    }
+}
+
+// An atomic whose arguments are placed. None leaves an invalid one to the general path.
+fn tsan_atomic(
+    mut image: Image,
+    mut frame: Frame,
+    name: String,
+    count: u64,
+    order: String,
+) -> Result[Option[Kind], String] {
+    if !known_order(order) {
+        return Ok(None)
+    }
+    let mo = tsan_order(order)
+    if name == "fence" && count == 0 && order != "Relaxed" {
+        set_register(mut image.code, 7, mo)
+        tsan_call(mut image, mut frame, "__tsan_atomic_thread_fence", 1, Void)?
+        return Ok(Some(Void))
+    }
+    for (
+        stem,
+        call,
+        arity,
+    ) in [
+        ("load", "load", 1u64),
+        ("store", "store", 2u64),
+        ("exchange", "exchange", 2u64),
+        ("cas", "compare_exchange_val", 3u64),
+        ("fetch_add", "fetch_add", 2u64),
+        ("fetch_sub", "fetch_sub", 2u64),
+        ("fetch_and", "fetch_and", 2u64),
+        ("fetch_or", "fetch_or", 2u64),
+        ("fetch_xor", "fetch_xor", 2u64),
+    ] {
+        let Some(width) = access_width(name, "atomic_\(stem)") else {
+            continue
+        }
+        if count != arity
+            || stem == "load" && (order == "Release" || order == "AcqRel")
+            || stem == "store" && (order == "Acquire" || order == "AcqRel") {
+            return Ok(None)
+        }
+        set_register(mut image.code, argument_reg(arity), mo)
+        let mut passed = arity + 1
+        if stem == "cas" {
+            let failure = match order {
+                "Release" => 0u64,
+                "AcqRel" => 2u64,
+                _ => mo,
+            }
+            set_register(mut image.code, argument_reg(passed), failure)
+            passed += 1
+        }
+        let kind = if stem == "store" {
+            Void
+        } else {
+            Word
+        }
+        tsan_call(mut image, mut frame, "__tsan_atomic\(width)_\(call)", passed, kind)?
+        if kind == Word {
+            extend(mut image.code, 0, 0, int.narrow(width))
+        }
+        return Ok(Some(kind))
+    }
+    Ok(None)
+}
+
+// Reports what a primitive with its arguments placed does to memory, and keeps the arguments.
+fn tsan_block(mut image: Image, mut frame: Frame, name: String) -> Result[(), String] {
+    if name == "switch_stack" {
+        // The third argument is the stack pointer that the switch is about to save.
+        list.append(mut image.code, b"\x57\x56\x48\x8d\x54\x24\xd8") // lea rdx, [rsp - 40]
+        tsan_call(mut image, mut frame, "hirsel_tsan_switch", 3, Void)?
+        list.append(mut image.code, b"\x5e\x5f")
+        return Ok(())
+    }
+    if name != "copy" && name != "zero" && name != "wipe" && name != "zero_volatile" {
+        return Ok(())
+    }
+    list.append(mut image.code, b"\x57\x56\x52\x50") // push rdi, rsi, rdx, rax
+    if name == "copy" {
+        list.append(mut image.code, b"\x48\x89\xf7\x48\x89\xd6") // mov rdi, rsi, mov rsi, rdx
+        tsan_call(mut image, mut frame, "__tsan_read_range", 2, Void)?
+        // mov rdi, [rsp + 24], mov rsi, [rsp + 8]
+        list.append(mut image.code, b"\x48\x8b\x7c\x24\x18\x48\x8b\x74\x24\x08")
+    }
+    tsan_call(mut image, mut frame, "__tsan_write_range", 2, Void)?
+    list.append(mut image.code, b"\x58\x5a\x5e\x5f")
+    Ok(())
+}
+
+// The hook for a system call that maps or unmaps memory, and how many arguments it takes.
+fn tsan_mapping(
+    m: source.syntax.Module,
+    number: source.syntax.ExprId,
+    frame: Frame,
+    mut image: Image,
+) -> Option[(String, u64)] {
+    if !image.sanitize {
+        return None
+    }
+    match operand(m, number, frame, mut image)? {
+        (Fixed(9), _, _) => Some(("hirsel_tsan_mmap", 6)),
+        (Fixed(11), _, _) => Some(("hirsel_tsan_munmap", 2)),
+        _ => None,
+    }
+}
