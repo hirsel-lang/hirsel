@@ -262,6 +262,8 @@ session and replay map storage in bytes, retain unacknowledged results, and
 advance a retirement floor only through a contiguous retired prefix. An
 out-of-order acknowledgement cannot discard a live hole. Metadata pressure
 closes intake while settlement, status and retirement remain available.
+The coordinator keeps a terminal result for 35 minutes after publication,
+acknowledged or not, then releases its storage. A later `Status` is `Undecided`.
 
 ### Roles and exclusive credit protocol
 

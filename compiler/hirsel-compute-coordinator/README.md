@@ -119,7 +119,9 @@ offered to the others at once.
 Completed results carry the original declaration binding. The worker retains
 the receipt through coordinator acknowledgement. Once a client verifies a
 terminal result it acknowledges the ID at `POST /v1/compute/received`.
-Unacknowledged results stay charged. `queue.json` reports the number waiting,
+The coordinator keeps a result, and its history charge, for 35 minutes after
+publication whether or not it is acknowledged. After that `Status` answers
+`Undecided`. `queue.json` reports the number waiting,
 the oldest wait in milliseconds and the last limiting dimension or reason.
 
 Attempts live in memory. After a restart a `Status` for an earlier attempt answers
