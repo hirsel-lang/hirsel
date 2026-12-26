@@ -405,6 +405,103 @@ fn fresh_store(
     ir.push(mut origins, origin)
 }
 
+// Carry a caller's exclusive scalar between tail iterations. Keep each store at
+// its original point so that a later failure sees exactly the committed word.
+fn carry_tail_word(mut b: ir.Body, head: u64, into: ir.EdgeId, ptr: ir.ValueId) {
+    let Some(f) = pr_flow(pr_exits(b)) else {
+        return
+    }
+    let entry: u64 = int.widen(into.id)
+    for q in turning_loops(b, f, plain_sums(b), true, false) {
+        if q.head != head || q.into != [entry] || !natural_loop(f, q) {
+            continue
+        }
+        let mut alias: List[bool] = ir.empty_list()
+        ir.fill(mut alias, int.widen(b.values), false)
+        alias[ir.value_name(ptr)] = true
+        let mut to: List[u64] = ir.empty_list()
+        let carried: u64 = int.widen(b.values)
+        pr_grow(mut to, carried + 1)
+        let mut gone: List[bool] = ir.empty_list()
+        ir.fill(mut gone, list.len(b.insts), false)
+        let mut last: List[u64] = ir.empty_list()
+        ir.fill(mut last, list.len(b.blocks), PR_NONE)
+        let mut used = false
+        for t in q.blocks {
+            let mut word = carried
+            if t != head {
+                word = last[f.preds[t][0]]
+                for p in f.preds[t] {
+                    if word == PR_NONE || word != last[p] {
+                        return
+                    }
+                }
+            }
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                match b.insts[i] {
+                    ir.Locate(result: v, address: a) => if let Some(base) = first_word_of(b, a) {
+                        alias[ir.value_name(v)] = alias[base]
+                    },
+                    ir.Read(
+                        result: v,
+                        address: a,
+                    ) => if let Some(base) = first_word_of(b, a) && alias[base] {
+                        to[ir.value_name(v)] = word
+                        gone[i] = true
+                        used = true
+                    },
+                    ir.Store(address: a, value: v) => {
+                        let Some(base) = first_word_of(b, a) else {
+                            return
+                        }
+                        if !alias[base] {
+                            return
+                        }
+                        word = pr_resolve(to, ir.value_name(v))
+                    }
+                    ir.Call(call: id) => if !quiet_call(b, b.calls[int.widen(id.id)]) {
+                        return
+                    },
+                    ir.Tick(..) | ir.Drop(..) => return,
+                    _ => {}
+                }
+            }
+            last[t] = word
+        }
+        if !used {
+            return
+        }
+        let param = fresh_value(mut b)
+        let params = b.blocks[head].params
+        let extended = pr_append(mut b, params, Some(param))
+        b.blocks[head].params = extended
+        for e in q.back {
+            let args = b.edges[e].args
+            let next = pr_append(mut b, args, Some(value_of(last[f.src[e]])))
+            b.edges[e].args = next
+        }
+        let mut seed: List[ir.Inst] = ir.empty_list()
+        let initial = fresh_read(mut b, ir.value_name(ptr), 0, mut seed)
+        let start = list.len(b.insts)
+        for inst in seed {
+            ir.push(mut b.insts, inst)
+            ir.push(mut b.origins, ir.origin(0, false, 0))
+            ir.push(mut gone, false)
+        }
+        let args = b.edges[entry].args
+        let first = pr_append(mut b, args, Some(value_of(initial)))
+        let jump = step_edge(mut b, ir.BlockId(id: ir.narrow(head)), first)
+        let none = ir.Range(start: 0, len: 0)
+        b.edges[entry] = ir.Edge(target: ir.BlockId(id: ir.narrow(list.len(b.blocks))), args: none)
+        let insts = pk_range(start, list.len(b.insts))
+        ir.push(mut b.blocks, ir.Block(params: none, insts: insts, term: ir.Jump(jump)))
+        ir.push(mut b.raises, 0)
+        pr_grow(mut to, int.widen(b.values))
+        pr_apply(mut b, to, gone)
+        return
+    }
+}
+
 // Whether control can come back to a block it left.
 fn turns(f: PrFlow) -> bool {
     list.contains(loop_headers(f), true)
@@ -1212,6 +1309,139 @@ fn rewrite_outside_head_uses(mut w: ir.Body, q: Turning, map_to: List[u64], b_bl
     }
 }
 
+// An invariant conversion in the first arm of a loop is required only if
+// the loop enters that arm. Replay the pure entry test before checking it.
+// The skipped arm leaves immediately and can never reach a backedge.
+fn lead_narrow_guard(b: ir.Body, f: PrFlow, s: Sums, q: Turning) -> Option[ir.Body] {
+    if !natural_loop(f, q) || list.len(q.into) != 1 {
+        return None
+    }
+    let head = b.blocks[q.head]
+    let entry = q.into[0]
+    let args = b.edges[entry].args
+    if head.insts.len > 8 || head.params.len != args.len {
+        return None
+    }
+    let ir.Branch(condition: cond, yes: yes, no: no) = head.term else {
+        return None
+    }
+    let y: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
+    let n: u64 = int.widen(b.edges[int.widen(no.id)].target.id)
+    if q.inside[y] == q.inside[n] {
+        return None
+    }
+    let stay = if q.inside[y] {
+        y
+    } else {
+        n
+    }
+    if stay == q.head || list.len(f.preds[stay]) != 1 {
+        return None
+    }
+    let r = b.blocks[stay].insts
+    let mut at: u64 = int.widen(r.start)
+    while at < ir.end(r) && guard_pure_stay_inst(b.insts[at]) {
+        at += 1
+    }
+    if at == ir.end(r) || !machine.inline_narrow(b, at) {
+        return None
+    }
+    let ir.Call(call: id) = b.insts[at] else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    let Some(fail_to) = row.fail else {
+        return None
+    }
+    let cleanup = b.blocks[int.widen(fail_to.id)]
+    if cleanup.term != ir.Propagate || cleanup.insts.len != 0 || ir.cleaning(b.origins[at]) {
+        return None
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(b.values))
+    let input = call_word(b, to, row, 0)
+    let bound = call_word(b, to, row, 1)
+    let u = turned(b, s, q)
+    if u.within[input] || (u.within[bound] && licm_const_bits(b, u, bound) == None) {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        let inst = b.insts[i]
+        if !guard_pure_stay_inst(inst) {
+            let ir.Read(address: a, ..) = inst else {
+                return None
+            }
+            let ir.ValueBase(_) = b.addresses[int.widen(a.id)].base else {
+                return None
+            }
+        }
+        ir.operands(b, inst, mut uses, mut defs)
+    }
+    let mut w = ir.dup(b)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    gone[at] = true
+    let dst = ir.value_name(b.pool[int.widen(row.results.start)])
+    to[dst] = input
+    pr_apply(mut w, to, gone)
+    let mut k = Copied(
+        value: ir.empty_list(),
+        address: ir.empty_list(),
+        block: ir.empty_list(),
+        out: ir.empty_list(),
+        flushes: PR_NONE,
+    )
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    for j in 0u64 .. int.widen(args.len) {
+        k.value[
+            ir.value_name(ir.param(b, q.head, j))
+        ] = ir.value_name(b.pool[int.widen(args.start) + j])
+    }
+    for v in defs {
+        if v < int.widen(b.values) {
+            k.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    let pre = list.len(w.blocks)
+    let start = list.len(w.insts)
+    for i in int.widen(head.insts.start) .. ir.end(head.insts) {
+        let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, b.origins[i])
+    }
+    let none = ir.Range(start: 0, len: 0)
+    let check_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(pre + 1)), none)
+    let skip = step_edge(mut w, ir.BlockId(id: ir.narrow(q.head)), args)
+    let term = if q.inside[y] {
+        ir.Branch(condition: copied(k, cond), yes: check_edge, no: skip)
+    } else {
+        ir.Branch(condition: copied(k, cond), yes: skip, no: check_edge)
+    }
+    let mid = list.len(w.insts)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(start, mid), term: term))
+    ir.push(mut w.raises, 0)
+    if u.within[bound] {
+        let bits = licm_const_bits(b, u, bound)?
+        let limit = fresh_value(mut w)
+        k.value[bound] = ir.value_name(limit)
+        ir.push(mut w.insts, ir.Const(result: limit, bits: bits))
+        ir.push(mut w.origins, b.origins[u.def[bound]])
+    }
+    let guard = copied_inst(b, mut k, b.insts[at], None, mut w)
+    ir.push(mut w.insts, guard)
+    ir.push(mut w.origins, b.origins[at])
+    let pass = step_edge(mut w, ir.BlockId(id: ir.narrow(q.head)), args)
+    let insts = pk_range(mid, list.len(w.insts))
+    ir.push(mut w.blocks, ir.Block(params: none, insts: insts, term: ir.Jump(pass)))
+    ir.push(mut w.raises, 0)
+    w.edges[entry] = ir.Edge(target: ir.BlockId(id: ir.narrow(pre)), args: none)
+    let _ = compact_calls(mut w)
+    Some(take w)
+}
+
 fn hoist_one_loop_guard(
     b: ir.Body,
     f: PrFlow,
@@ -1659,6 +1889,9 @@ fn hoist_loop_guards_step(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     follow_sums(b, f, mut s)
     let idom = pr_idoms(f, list.len(b.blocks))
     for q in turning_loops(b, f, s, false, false) {
+        if let Some(take w) = lead_narrow_guard(b, f, s, q) {
+            return Some(take w)
+        }
         if let Some(take w) = hoist_one_loop_guard(b, f, idom, s, q) {
             return Some(take w)
         }

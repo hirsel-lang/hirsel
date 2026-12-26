@@ -187,3 +187,343 @@ fn self_tail_loops_preserve_arguments_stack_and_failures() {
         assert(actual == expected, graph.print(raw[0]))
     }
 }
+
+fn wf_compiled(b: ir.Body) -> ir.Body {
+    let mut work = lower.no_passes()
+    match lower.compiled_body(b, mut work, still_clock) {
+        Ok(take done) => option.unwrap_or(take done, clone(b)),
+        Error(take fault) => fail(ir.diagnostic(take fault)),
+    }
+}
+
+@test
+fn tail_transfers_keep_the_caller_storage_and_run_pending_drops() {
+    let src =
+        #|pub fn rotate(n: u64, x: u64, y: u64) -> u64 {
+        #|    if n == 0 {return x * 100 + y}
+        #|    rotate(n - 1, y, x)
+        #|}
+        #|pub fn pair(mut a: u64, mut b: u64, n: u64) -> u64 {
+        #|    if n == 0 {return a + b}
+        #|    a += 1
+        #|    b += a
+        #|    pair(mut a, mut b, n - 1)
+        #|}
+        #|pub fn local(mut a: u64, n: u64) -> u64 {
+        #|    if n == 0 {return a}
+        #|    let mut next = a + 1
+        #|    local(mut next, n - 1)
+        #|}
+        #|pub fn outer(n: u64) -> u64 {
+        #|    if n == 0 {return 1}
+        #|    outer(n - 1) + 1
+        #|}
+        #|fn main() -> u64 { 0 }
+    let (m, _, bodies) = wf_lower(src)
+    let rotate = wf_fn_index(m, "rotate")
+    let pair = wf_fn_index(m, "pair")
+    let local = wf_fn_index(m, "local")
+    let outer = wf_fn_index(m, "outer")
+    assert(!lower.calls_self(bodies[rotate], ir.narrow(rotate)), graph.print(bodies[rotate]))
+    assert(!lower.calls_self(bodies[pair], ir.narrow(pair)))
+    assert(lower.calls_self(bodies[local], ir.narrow(local)))
+    assert(lower.calls_self(bodies[outer], ir.narrow(outer)))
+    let swapped = wf_compiled(bodies[rotate])
+    let paired = wf_compiled(bodies[pair])
+    let mut untyped = clone(bodies[pair])
+    untyped.source = 0
+    let aliased = wf_compiled(untyped)
+    wf_verify_direct(bodies[rotate])
+    wf_verify_direct(bodies[pair])
+    for n in 0u64 .. 10 {
+        let mut vm = rn_vm()
+        let expect = if n % 2 == 0 {
+            207u64
+        } else {
+            702u64
+        }
+        assert(rn_exec(mut vm, bodies, swapped, [n, 2, 7]) == Some([expect]))
+        let a = rn_alloc(mut vm, 16)
+        rn_store(mut vm, a, 3)
+        assert(rn_body(mut vm, bodies, local, [a, n]) == Some([3 + n]))
+        assert(rn_load(vm, a) == 3)
+        for b in [a + 8, a] {
+            rn_store(mut vm, a, 3)
+            rn_store(mut vm, b, 5)
+            let mut x = rn_load(vm, a)
+            let mut y = 5u64
+            for _ in 0u64 .. n {
+                x += 1
+                if a == b {
+                    y = x + x
+                    x = y
+                } else {
+                    y += x
+                }
+            }
+            assert(rn_body(mut vm, bodies, pair, [a, b, n]) == Some([x + y]))
+            assert(rn_load(vm, a) == x && rn_load(vm, b) == y)
+            rn_store(mut vm, a, 3)
+            rn_store(mut vm, b, 5)
+            let got = if a == b {
+                rn_exec(mut vm, bodies, aliased, [a, b, n])
+            } else {
+                rn_exec(mut vm, bodies, paired, [a, b, n])
+            }
+            assert(got == Some([x + y]))
+            assert(rn_load(vm, a) == x && rn_load(vm, b) == y)
+        }
+    }
+    let drops =
+        #|fn held(out: Stdout, n: u64) -> u64 {
+        #|    let pending = note(out, if n == 0 { "z" } else { "x" })
+        #|    if n == 0 {return 7}
+        #|    held(out, n - 1)
+        #|}
+        #|fn main(out: Stdout) -> u64 waits { held(out, 3) }
+    assert(rn_gave("\(rn_note())\(drops)", 7, "zxxx"))
+}
+
+fn wf_reader_run(
+    bodies: List[ir.Body],
+    b: ir.Body,
+    offset: u64,
+    length: u64,
+    limit: u64,
+    count: u64,
+) {
+    let mut vm = rn_vm()
+    let data = rn_alloc(mut vm, 8)
+    let pattern = 0x9835ca69u64
+    rn_store(mut vm, data, pattern)
+    let header = loop_list(mut vm, data, length)
+    let cursor = rn_alloc(mut vm, 8)
+    rn_store(mut vm, cursor, offset)
+    let dest = rn_alloc(mut vm, 48)
+    rn_store(mut vm, dest, 41)
+    rn_store(mut vm, dest + 40, 43)
+    let args: List[u64] = [dest + 8, cursor, header, count, 0, limit]
+    let got = rn_exec(mut vm, bodies, b, args)
+    assert(rn_load(vm, dest) == 41 && rn_load(vm, dest + 40) == 43)
+    if count > 0 && limit == int.U64_MAX {
+        assert(got == None && vm.status == 1 && rn_load(vm, cursor) == offset)
+        return
+    }
+    assert(got == Some([]) && vm.status == 0)
+    let mut accum = 0u64
+    let mut pos = offset
+    let mut error = 0u64
+    for _ in 0u64 .. count {
+        if pos >= limit || pos >= length * 8 {
+            error = 11
+            break
+        }
+        let bit = (pattern >> (pos ^ 7)) & 1
+        pos += 1
+        if bit == 1 && accum == 3 {
+            error = 13
+            break
+        }
+        accum = accum * 2 + bit
+    }
+    assert(rn_load(vm, cursor) == pos)
+    if error != 0 {
+        assert(rn_load(vm, dest + 8) == 1 && rn_load(vm, dest + 16) == error)
+    } else {
+        assert(rn_load(vm, dest + 8) == 0 && rn_load(vm, dest + 16) == accum)
+        assert(rn_load(vm, dest + 24) == pos && rn_load(vm, dest + 32) == 77)
+    }
+}
+
+@test
+fn tail_bit_readers_keep_early_exits_truncation_and_committed_positions() {
+    let src =
+        #|pub fn walk(data: Bytes, mut pos: u64, n: u64, acc: u64, bits: i32) -> Result[(u64, u64, u64), u64] {
+        #|    if n == 0 {return Ok((acc, pos, 77))}
+        #|    if pos >= int.narrow(bits) || pos / 8 >= list.len(data) {return Error(11)}
+        #|    let shift: u8 = int.narrow(7 - pos % 8)
+        #|    let bit = (data[pos / 8] >> shift) & 1u8
+        #|    pos += 1
+        #|    if bit == 1 {
+        #|        if acc == 3 {return Error(13)}
+        #|        walk(data, mut pos, n - 1, acc * 2 + 1, bits)
+        #|    } else {
+        #|        walk(data, mut pos, n - 1, acc * 2, bits)
+        #|    }
+        #|}
+        #|fn main() -> u64 { 0 }
+    let (m, _, bodies) = wf_lower(src)
+    let index = wf_fn_index(m, "walk")
+    let raw = view bodies[index]
+    assert(!lower.calls_self(raw, ir.narrow(index)), graph.print(raw))
+    wf_verify_direct(raw)
+    let b = wf_compiled(raw)
+    let mut narrow = 0u64
+    let mut shifts = 0u64
+    for inst in b.insts {
+        if let ir.Call(call: id) = inst {
+            let row = b.calls[int.widen(id.id)]
+            if let ir.Runtime(r) = row.callee && ir.spelled(b, r, "narrow") {
+                narrow += 1
+            }
+        }
+        if let ir.Binary(op: ir.Shr, ty: ir.U8, fail: target, ..) = inst {
+            assert(target == None)
+            shifts += 1
+        }
+    }
+    assert(narrow == 1 && shifts == 1)
+    for start in 0u64 .. 8 {
+        for len in 0u64 .. 4 {
+            for limit in [0u64, start, start + 1, 8u64, 15u64, 24u64, int.U64_MAX] {
+                for n in [0u64, 1u64, 6u64, 12u64, 19u64] {
+                    wf_reader_run(bodies, b, start, len, limit, n)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn masked_subtraction_preserves_narrow_and_shift_boundaries() {
+    for mask in [1u64, 7u64, 8u64, 15u64, 255u64, 256u64, 511u64] {
+        let (
+            body,
+            arm,
+            x86,
+        ) = diff_loop_body(
+            "fn f(v: u64) -> u64 { let k: u8 = int.narrow(\(mask)u64 - (v & \(mask)u64)); int.widen(1u8 << k) }\n",
+        )
+        for v in [
+            0u64,
+            1u64,
+            7u64,
+            8u64,
+            15u64,
+            127u64,
+            247u64,
+            248u64,
+            254u64,
+            255u64,
+            256u64,
+            511u64,
+            int.U64_MAX,
+        ] {
+            let amount = mask - (v & mask)
+            let want = if amount < 8 {
+                Some(1u64 << amount)
+            } else {
+                None
+            }
+            assert_loop_diff(arm, x86, [v], want)
+        }
+        for inst in body.insts {
+            if let ir.Binary(op: ir.Shl, fail: edge, ..) = inst {
+                assert((edge == None) == (mask < 8))
+            }
+        }
+    }
+}
+
+@test
+fn tail_loops_keep_entry_stack_refusal_and_task_charges() {
+    let calls =
+        #|fn count(mut p: u64, n: u64) -> u64 {
+        #|    if n == 0 {return p}
+        #|    p += 1
+        #|    count(mut p, n - 1)
+        #|}
+        #|fn reference(mut p: u64, n: u64) -> u64 {
+        #|    if n == 0 {return p}
+        #|    p += 1
+        #|    reference(mut p, n - 1) + 0
+        #|}
+        #|
+    let checked = cost_bodies("\(calls)fn main() -> u64 { let mut p = 0u64; count(mut p, 5) }\n")
+    assert(!lower.calls_self(checked[0], ir.narrow(0)))
+    assert(count_calls(checked[0], "stack_pointer") == 1)
+    let mut vm = rn_vm()
+    let floor = vm.sp
+    rn_store(mut vm, native.STACK_FLOOR, floor)
+    rn_store(mut vm, native.STACK_FLOOR + 8, floor - 4096)
+    let pos = rn_alloc_words(mut vm, [123])
+    assert(rn_body(mut vm, checked, 0, [pos, 3]) == None)
+    assert(vm.status == int.widen::[u32, u64](direct.cause_code(ir.Stack)))
+    assert(vm.sp == floor && rn_load(vm, pos) == 123)
+    let task = cost_bodies(
+        "\(calls)fn main(t: Tasks) -> u64 waits { let mut p = 0u64; count(mut p, 5) + reference(mut p, 5) }\n",
+    )
+    assert(lower.calls_self(task[0], ir.narrow(0)) && lower.calls_self(task[1], ir.narrow(1)))
+    assert(count_task_ticks(task[0]) > 0 && count_calls(task[0], "task_stack_check") > 0)
+    for window in [1u64, 2u64, 5u64, 9u64, 17u64] {
+        let mut a = rn_vm()
+        rn_store(mut a, RN_WINDOW, window)
+        rn_store(mut a, RN_STEPS, window)
+        rn_store(mut a, RN_WINDOWS, 0)
+        let ptr = rn_alloc_words(mut a, [0])
+        let mut b = rn_vm()
+        rn_store(mut b, RN_WINDOW, window)
+        rn_store(mut b, RN_STEPS, window)
+        rn_store(mut b, RN_WINDOWS, 0)
+        let second = rn_alloc_words(mut b, [0])
+        let want = rn_body(mut a, task, 1, [ptr, 8])
+        let got = rn_body(mut b, task, 0, [second, 8])
+        assert(got == want && a.status == b.status)
+        assert(
+            rn_load(a, ptr) == rn_load(b, second) && rn_load(a, RN_STEPS) == rn_load(b, RN_STEPS),
+        )
+    }
+}
+
+@test
+fn invariant_narrow_runs_once_only_when_the_loop_is_entered() {
+    let source =
+        #|fn sum(x: u64, n: u64) -> u64 {
+        #|    let mut i = 0u64
+        #|    let mut s = 0u64
+        #|    while i < n {
+        #|        let v: u8 = int.narrow(x)
+        #|        s += int.widen(v)
+        #|        i += 1
+        #|    }
+        #|    s
+        #|}
+        #|fn main() -> u64 { sum(5, 6) }
+    let raw = cost_bodies(source)
+    let b = wf_compiled(raw[0])
+    let succs = cfg_succs(b)
+    let mut guards = 0u64
+    let mut backs = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        for h in succs[t] {
+            if dominates_block(succs, h, t) {
+                backs += 1
+                let inside = natural_loop_blocks_for(succs, h, t)
+                for k in 0u64 .. list.len(b.blocks) {
+                    if inside[k] {
+                        for i in int.widen(b.blocks[k].insts.start) .. ir.end(b.blocks[k].insts) {
+                            assert(!machine.inline_narrow(b, i), graph.print(b))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64 .. list.len(b.insts) {
+        if machine.inline_narrow(b, i) {
+            guards += 1
+        }
+    }
+    assert(guards == 1 && backs > 0, graph.print(b))
+    for n in [0u64, 1u64, 7u64] {
+        for x in [0u64, 1u64, 255u64, 256u64, int.U64_MAX] {
+            let mut vm = rn_vm()
+            let got = rn_exec(mut vm, raw, b, [x, n])
+            if n == 0 || x <= 255 {
+                assert(got == Some([n * x]) && vm.status == 0)
+            } else {
+                assert(got == None && vm.status == 1)
+            }
+        }
+    }
+}
