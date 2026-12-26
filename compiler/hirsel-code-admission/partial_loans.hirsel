@@ -16,36 +16,41 @@
 //     tracked parameter `k` at field prefix `P` must be prefix-covered by an
 //     explicit `Anchor(held: 0, source: 0, param: k, path: A)`.
 
+type OriginDepth: plain + key = OriginDirect | OriginBeyond | OriginViaCell
+
 type PartialOrigin: key {
     param: u32,
     path: source.borrow_contract.FieldPath,
-    beyond: bool,
-    via_cell: bool,
+    depth: OriginDepth,
 }
 
-type PartialProv: key = Unset | NoneLocal | Tracked(List[PartialOrigin], bool) | Lost(u32)
+type WriteTarget: plain + key = SlotWrite(u32) | OutTarget(u32)
+
+type LoanProv: key = Unset | NoneLocal | LoanOrigins(List[PartialOrigin], bool) | Lost(u32)
+
+fn join_depth(a: OriginDepth, b: OriginDepth) -> OriginDepth {
+    match (a, b) {
+        (OriginDirect, _) | (_, OriginDirect) => OriginDirect,
+        (OriginBeyond, _) | (_, OriginBeyond) => OriginBeyond,
+        (OriginViaCell, OriginViaCell) => OriginViaCell,
+    }
+}
 
 fn has_direct_origin(origins: List[PartialOrigin]) -> Option[u32] {
     for o in origins {
-        if !o.beyond {
+        if o.depth == OriginDirect {
             return Some(o.param)
         }
     }
     None
 }
 
-fn same_origin(a: PartialOrigin, b: PartialOrigin) -> bool {
-    a.param == b.param && a.beyond == b.beyond && a.via_cell == b.via_cell && a.path == b.path
-}
-
 fn push_origin_unique(mut dst: List[PartialOrigin], o: PartialOrigin) -> bool {
     for i in 0u64 .. list.len(dst) {
         if dst[i].param == o.param && dst[i].path == o.path {
-            let next_beyond = dst[i].beyond && o.beyond
-            let next_cell = next_beyond && dst[i].via_cell && o.via_cell
-            if dst[i].beyond != next_beyond || dst[i].via_cell != next_cell {
-                dst[i].beyond = next_beyond
-                dst[i].via_cell = next_cell
+            let depth = join_depth(dst[i].depth, o.depth)
+            if dst[i].depth != depth {
+                dst[i].depth = depth
                 return true
             }
             return false
@@ -55,45 +60,83 @@ fn push_origin_unique(mut dst: List[PartialOrigin], o: PartialOrigin) -> bool {
     true
 }
 
-fn join_partial_prov(cur: PartialProv, incoming: PartialProv) -> PartialProv {
+type WriteSites {
+    dest: bool,
+    targets: List[WriteTarget],
+}
+
+fn add_target(
+    mut sites: WriteSites,
+    target: WriteTarget,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    if list.contains(sites.targets, target) {
+        return Ok(false)
+    }
+    row(mut d, list.len(sites.targets), 16)?
+    list.push(mut sites.targets, target)
+    Ok(true)
+}
+
+fn join_sites(
+    mut sites: List[WriteSites],
+    dst: u64,
+    src: u64,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    if dst == src {
+        return Ok(false)
+    }
+    let mut changed = false
+    if sites[src].dest && !sites[dst].dest {
+        sites[dst].dest = true
+        changed = true
+    }
+    for i in 0u64 .. list.len(sites[src].targets) {
+        let target = sites[src].targets[i]
+        if add_target(mut sites[dst], target, mut d)? {
+            changed = true
+        }
+    }
+    Ok(changed)
+}
+
+fn join_partial_prov(cur: LoanProv, incoming: LoanProv) -> LoanProv {
     match (cur, incoming) {
         (_, Unset) => clone(cur),
         (Unset, _) => clone(incoming),
         (Lost(k), _) => Lost(k),
         (_, Lost(k)) => Lost(k),
         (NoneLocal, NoneLocal) => NoneLocal,
-        (NoneLocal, Tracked(origins, _)) => {
+        (NoneLocal, LoanOrigins(origins, _)) => {
             if let Some(k) = has_direct_origin(origins) {
                 return Lost(k)
             }
-            Tracked(clone(origins), true)
+            LoanOrigins(clone(origins), true)
         },
-        (Tracked(origins, _), NoneLocal) => {
+        (LoanOrigins(origins, _), NoneLocal) => {
             if let Some(k) = has_direct_origin(origins) {
                 return Lost(k)
             }
-            Tracked(clone(origins), true)
+            LoanOrigins(clone(origins), true)
         },
-        (Tracked(a, ma), Tracked(b, mb)) => {
+        (LoanOrigins(a, ma), LoanOrigins(b, mb)) => {
             let da = has_direct_origin(a)
             let db = has_direct_origin(b)
             if option.is_some(da) || option.is_some(db) {
-                // Direct storage pointers may merge only when both sides name the exact same
-                // single `(param, path)` with no local mix.
+                // A direct pointer can only join the same unmixed storage path.
                 if !ma
                     && !mb
                     && list.len(a) == 1
                     && list.len(b) == 1
                     && a[0].param == b[0].param
                     && a[0].path == b[0].path {
-                    let beyond = a[0].beyond && b[0].beyond
-                    return Tracked(
+                    return LoanOrigins(
                         [
                             PartialOrigin(
                                 param: a[0].param,
                                 path: clone(a[0].path),
-                                beyond: beyond,
-                                via_cell: beyond && a[0].via_cell && b[0].via_cell,
+                                depth: join_depth(a[0].depth, b[0].depth),
                             ),
                         ],
                         false,
@@ -103,21 +146,21 @@ fn join_partial_prov(cur: PartialProv, incoming: PartialProv) -> PartialProv {
             }
             let mut out = clone(a)
             for o in b {
-                let _ = push_origin_unique(mut out, clone(o))
+                let _ = push_origin_unique(mut out, o)
             }
-            Tracked(take out, ma || mb)
+            LoanOrigins(take out, ma || mb)
         },
     }
 }
 
-fn partial_source(prov: PartialProv, is_partial: Bytes) -> Option[u32] {
+fn partial_source(prov: LoanProv, is_partial: Bytes) -> Option[u32] {
     match prov {
         Lost(k) => {
             if is_partial[int.widen(k)] != 0 {
                 return Some(k)
             }
         },
-        Tracked(origins, _) => {
+        LoanOrigins(origins, _) => {
             for o in origins {
                 if is_partial[int.widen(o.param)] != 0 {
                     return Some(o.param)
@@ -129,7 +172,7 @@ fn partial_source(prov: PartialProv, is_partial: Bytes) -> Option[u32] {
     None
 }
 
-fn set_prov(mut slot: PartialProv, incoming: PartialProv, is_partial: Bytes) -> bool {
+fn set_prov(mut slot: LoanProv, incoming: LoanProv, is_partial: Bytes) -> bool {
     let mut next = join_partial_prov(slot, incoming)
     if let Lost(k) = next {
         if is_partial[int.widen(k)] == 0 {
@@ -147,53 +190,32 @@ fn set_prov(mut slot: PartialProv, incoming: PartialProv, is_partial: Bytes) -> 
     true
 }
 
-fn origins_preserving_beyond(prov: PartialProv) -> List[PartialOrigin] {
-    let Tracked(origins, _) = prov else {
+fn stored_origins(prov: LoanProv) -> List[PartialOrigin] {
+    let LoanOrigins(origins, _) = prov else {
         return list.new()
     }
-    let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
-    for o in origins {
-        let _ = push_origin_unique(
-            mut out,
-            PartialOrigin(param: o.param, path: clone(o.path), beyond: o.beyond, via_cell: false),
-        )
+    let mut out = clone(origins)
+    for i in 0u64 .. list.len(out) {
+        out[i].depth = join_depth(origins[i].depth, OriginBeyond)
     }
     take out
 }
 
-fn origins_as_beyond(prov: PartialProv) -> List[PartialOrigin] {
-    let Tracked(origins, _) = prov else {
-        return list.new()
-    }
-    let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
-    for o in origins {
-        let _ = push_origin_unique(
-            mut out,
-            PartialOrigin(param: o.param, path: clone(o.path), beyond: true, via_cell: false),
-        )
-    }
-    take out
+fn origins_as_beyond(prov: LoanProv) -> List[PartialOrigin] {
+    origins_for_cell_load(prov, false, false)
 }
 
-fn origins_for_cell_load(
-    prov: PartialProv,
-    grant_cell: bool,
-    keep_cell: bool,
-) -> List[PartialOrigin] {
-    let Tracked(origins, _) = prov else {
+fn origins_for_cell_load(prov: LoanProv, grant_cell: bool, keep_cell: bool) -> List[PartialOrigin] {
+    let LoanOrigins(origins, _) = prov else {
         return list.new()
     }
-    let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
-    for o in origins {
-        let _ = push_origin_unique(
-            mut out,
-            PartialOrigin(
-                param: o.param,
-                path: clone(o.path),
-                beyond: true,
-                via_cell: grant_cell || keep_cell && o.via_cell,
-            ),
-        )
+    let mut out = clone(origins)
+    for i in 0u64 .. list.len(out) {
+        out[i].depth = if grant_cell || keep_cell && origins[i].depth == OriginViaCell {
+            OriginViaCell
+        } else {
+            OriginBeyond
+        }
     }
     take out
 }
@@ -202,85 +224,49 @@ fn project_partial_prov(
     raw: Bytes,
     addr: BodyRow,
     walked: WalkedPlace,
-    base_prov: PartialProv,
-) -> Result[PartialProv, AdmissionError] {
-    match base_prov {
-        Unset => Ok(Unset),
-        NoneLocal => Ok(NoneLocal),
-        Lost(k) => Ok(Lost(k)),
-        Tracked(origins, mixed_local) => {
-            let mut at = addr.refs[0].end
-            let count = number(raw, mut at)?
-            let mut steps: List[(u8, u32)] = list.with_capacity(count)
-            for _ in 0u64 .. count {
-                let t = byte(raw, mut at)?
-                let x: u32 = if t == 0 {
-                    0u32
-                } else if t == 6 {
-                    int.widen(byte(raw, mut at)?)
-                } else {
-                    index(raw, mut at)?
-                }
-                if t == 2 {
-                    let _ = index(raw, mut at)?
-                }
-                list.push(mut steps, (t, x))
-            }
-            let opens_cell = cell_open(walked.access)
-            let is_view = place_storage(walked.access) == ViewStorage
-            let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
-            for o in origins {
-                let mut path = clone(o.path)
-                let mut beyond = o.beyond
-                for s in steps {
-                    if !beyond && s.0 == 1 {
-                        list.push(mut path, s.1)
-                    } else {
-                        beyond = true
-                    }
-                }
-                let via_cell = beyond
-                    && (
-                        if opens_cell {
-                            true
-                        } else if is_view {
-                            false
-                        } else {
-                            o.via_cell
-                        }
-                    )
-                let _ = push_origin_unique(
-                    mut out,
-                    PartialOrigin(
-                        param: o.param,
-                        path: take path,
-                        beyond: beyond,
-                        via_cell: via_cell,
-                    ),
-                )
-            }
-            Ok(Tracked(take out, mixed_local))
-        },
-    }
-}
-
-fn addr_steps_inline(raw: Bytes, addr: BodyRow) -> Result[bool, AdmissionError] {
+    base_prov: LoanProv,
+) -> Result[(LoanProv, bool), AdmissionError] {
     let mut at = addr.refs[0].end
     let count = number(raw, mut at)?
+    let mut prefix: List[u32] = list.new()
+    let mut direct = true
+    let mut inline_steps = true
     for _ in 0u64 .. count {
-        let t = byte(raw, mut at)?
-        if t == 0 {
-            return Ok(false)
-        } else if t == 6 {
-            let _ = byte(raw, mut at)?
-        } else {
-            let _ = index(raw, mut at)?
-        }
-        if t == 2 {
-            let _ = index(raw, mut at)?
+        match decode_path_step(raw, mut at)? {
+            StepField(k) if direct => list.push(mut prefix, k),
+            StepDeref => {
+                direct = false
+                inline_steps = false
+            },
+            _ => {
+                direct = false
+            },
         }
     }
-    Ok(true)
+    let LoanOrigins(origins, mixed_local) = base_prov else {
+        return Ok((clone(base_prov), inline_steps))
+    }
+    let opens_cell = cell_open(walked.access)
+    let is_view = place_storage(walked.access) == ViewStorage
+    let mut out: List[PartialOrigin] = list.with_capacity(list.len(origins))
+    for o in origins {
+        let mut path = clone(o.path)
+        if o.depth == OriginDirect {
+            list.append(mut path, prefix)
+        }
+        let depth = if direct && o.depth == OriginDirect {
+            OriginDirect
+        } else if opens_cell || !is_view && o.depth == OriginViaCell {
+            OriginViaCell
+        } else {
+            OriginBeyond
+        }
+        let _ = push_origin_unique(
+            mut out,
+            PartialOrigin(param: o.param, path: take path, depth: depth),
+        )
+    }
+    Ok((LoanOrigins(take out, mixed_local), inline_steps))
 }
 
 fn origin_anchored_for(
@@ -306,7 +292,7 @@ fn origin_anchored_for(
 fn check_read_prov(
     sig: SignatureRow,
     is_partial: Bytes,
-    prov: PartialProv,
+    prov: LoanProv,
     f: u64,
     bi: u64,
     what: String,
@@ -322,7 +308,7 @@ fn check_read_prov(
             }
             Ok(())
         },
-        Tracked(origins, _) => {
+        LoanOrigins(origins, _) => {
             for o in origins {
                 let k: u64 = int.widen(o.param)
                 if let Some(
@@ -342,7 +328,7 @@ fn check_read_prov(
 fn check_write_prov(
     sig: SignatureRow,
     is_partial: Bytes,
-    prov: PartialProv,
+    prov: LoanProv,
     f: u64,
     bi: u64,
     what: String,
@@ -358,7 +344,7 @@ fn check_write_prov(
             }
             Ok(())
         },
-        Tracked(origins, _) => {
+        LoanOrigins(origins, _) => {
             for o in origins {
                 let k: u64 = int.widen(o.param)
                 if let Some(
@@ -366,7 +352,7 @@ fn check_write_prov(
                 ) = partial_access(
                     sig.params[k],
                 ) && !access_covers_write(access, o.path)
-                    && !(o.via_cell && access_covers_read(access, o.path)) {
+                    && !(o.depth == OriginViaCell && access_covers_read(access, o.path)) {
                     return Error(invalid_block(
                         f,
                         bi, "\(what): write outside partial loan for param \(k)",
@@ -381,7 +367,7 @@ fn check_write_prov(
 fn check_no_escape_val(
     sig: SignatureRow,
     is_partial: Bytes,
-    prov: PartialProv,
+    prov: LoanProv,
     f: u64,
     bi: u64,
     what: String,
@@ -397,11 +383,11 @@ fn check_no_escape_val(
             }
             Ok(())
         },
-        Tracked(origins, _) => {
+        LoanOrigins(origins, _) => {
             for o in origins {
                 let k: u64 = int.widen(o.param)
                 if let Some(access) = partial_access(sig.params[k]) {
-                    if !o.beyond {
+                    if o.depth == OriginDirect {
                         return Error(invalid_block(
                             f,
                             bi, "\(what): escapes direct pointer for partial-loan param \(k)",
@@ -468,19 +454,66 @@ fn addr_holds_borrow(
     borrows(raw, m, at, mut owned, mut d)
 }
 
-fn collect_addr_origins(
-    a: u64,
-    addr_prov: List[PartialProv],
-    addr_slot: List[Option[u32]],
+fn collect_slot_origins(
+    mut out: List[PartialOrigin],
+    sites: WriteSites,
     slot_held: List[List[PartialOrigin]],
-) -> List[PartialOrigin] {
-    let mut out = origins_as_beyond(clone(addr_prov[a]))
-    if let Some(s) = addr_slot[a] {
-        for o in slot_held[int.widen(s)] {
-            let _ = push_origin_unique(mut out, clone(o))
+) {
+    for target in sites.targets {
+        if let SlotWrite(s) = target {
+            for o in slot_held[int.widen(s)] {
+                let _ = push_origin_unique(mut out, o)
+            }
         }
     }
+}
+
+fn collect_addr_origins(
+    local: u64,
+    prov: List[LoanProv],
+    sites: List[WriteSites],
+    slot_held: List[List[PartialOrigin]],
+) -> List[PartialOrigin] {
+    let mut out = origins_as_beyond(prov[local])
+    collect_slot_origins(mut out, sites[local], slot_held)
     take out
+}
+
+fn store_slot_origins(
+    mut slot_held: List[List[PartialOrigin]],
+    sites: WriteSites,
+    origins: List[PartialOrigin],
+) -> bool {
+    let mut changed = false
+    for target in sites.targets {
+        if let SlotWrite(s) = target {
+            for o in origins {
+                if push_origin_unique(mut slot_held[int.widen(s)], o) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn check_target_anchors(
+    sig: SignatureRow,
+    sites: WriteSites,
+    origins: List[PartialOrigin],
+    f: u64,
+    bi: u64,
+    what: String,
+) -> Result[(), AdmissionError] {
+    if sites.dest {
+        check_origins_anchored(sig, 0, 0, origins, f, bi, what)?
+    }
+    for target in sites.targets {
+        if let OutTarget(k) = target {
+            check_origins_anchored(sig, 1, k, origins, f, bi, what)?
+        }
+    }
+    Ok(())
 }
 
 fn check_partial_loans(
@@ -497,8 +530,10 @@ fn check_partial_loans(
     let mut is_partial = filled(np, 0)
     let mut tracked_param = filled(np, 0)
     let mut active = false
+    let mut has_writes = false
     for k in 0u64 .. np {
-        if option.is_some(partial_access(sig.params[k])) {
+        if let Some(access) = partial_access(sig.params[k]) {
+            has_writes = has_writes || !list.is_empty(access.writes)
             is_partial[k] = 1
             tracked_param[k] = 1
             active = true
@@ -519,41 +554,19 @@ fn check_partial_loans(
     let na = list.len(b.addresses)
     let ns = list.len(b.slots)
     let nshapes = list.len(m.tables.shapes)
-    charge(mut d, nv * 32 + na * 32 + ns * 24 + nshapes)?
+    let nlocals = nv + na
+    charge(mut d, nlocals * 72 + ns * 24 + nshapes + na)?
 
     let mut owned = filled(nshapes, 0)
-    let mut val_prov: List[PartialProv] = list.with_capacity(nv)
-    for _ in 0u64 .. nv {
-        list.push(mut val_prov, Unset)
-    }
-    let mut addr_prov: List[PartialProv] = list.with_capacity(na)
-    for _ in 0u64 .. na {
-        list.push(mut addr_prov, Unset)
+    let mut prov: List[LoanProv] = list.with_capacity(nlocals)
+    let mut sites: List[WriteSites] = list.with_capacity(nlocals)
+    for _ in 0u64 .. nlocals {
+        list.push(mut prov, Unset)
+        list.push(mut sites, WriteSites(dest: false, targets: list.new()))
     }
     let mut slot_held: List[List[PartialOrigin]] = list.with_capacity(ns)
     for _ in 0u64 .. ns {
         list.push(mut slot_held, list.new())
-    }
-
-    let mut val_dest = filled(nv, 0)
-    let mut addr_dest = filled(na, 0)
-    let mut val_slot: List[Option[u32]] = list.with_capacity(nv)
-    for _ in 0u64 .. nv {
-        list.push(mut val_slot, None)
-    }
-    let mut addr_slot: List[Option[u32]] = list.with_capacity(na)
-    for _ in 0u64 .. na {
-        list.push(mut addr_slot, None)
-    }
-
-    // Track `mut` out-params if any `held == 1` anchor exists.
-    let mut val_out: List[Option[u32]] = list.with_capacity(nv)
-    for _ in 0u64 .. nv {
-        list.push(mut val_out, None)
-    }
-    let mut addr_out: List[Option[u32]] = list.with_capacity(na)
-    for _ in 0u64 .. na {
-        list.push(mut addr_out, None)
     }
 
     // Seed block 0 entry parameters.
@@ -564,31 +577,22 @@ fn check_partial_loans(
     }
     let b0_params = view b.blocks[0].params.refs
     if option.is_some(sig_dest(sig)) {
-        let dv: u64 = int.widen(b0_params[0].id)
-        val_prov[dv] = NoneLocal
-        val_dest[dv] = 1
+        let dv = local_id(b, b0_params[0])
+        prov[dv] = NoneLocal
+        sites[dv].dest = true
     }
     for k in 0u64 .. np {
-        let pv: u64 = int.widen(b0_params[off + k].id)
-        if tracked_param[k] != 0 {
-            val_prov[
-                pv
-            ] = Tracked(
-                [
-                    PartialOrigin(
-                        param: int.narrow(k),
-                        path: list.new(),
-                        beyond: false,
-                        via_cell: false,
-                    ),
-                ],
+        let pv = local_id(b, b0_params[off + k])
+        prov[pv] = if tracked_param[k] != 0 {
+            LoanOrigins(
+                [PartialOrigin(param: int.narrow(k), path: list.new(), depth: OriginDirect)],
                 false,
             )
         } else {
-            val_prov[pv] = NoneLocal
-            if is_mut_place(sig.params[k]) {
-                val_out[pv] = Some(int.narrow(k))
-            }
+            NoneLocal
+        }
+        if is_mut_place(sig.params[k]) {
+            let _ = add_target(mut sites[pv], OutTarget(int.narrow(k)), mut d)?
         }
     }
 
@@ -600,7 +604,7 @@ fn check_partial_loans(
         }
     }
 
-    // Propagate provenance, dest/slot markers, and slot-held origins to a fixed point.
+    // Propagate provenance, possible write targets and slot-held origins to a fixed point.
     let mut changed = true
     let mut iters = 0u64
     while changed {
@@ -614,64 +618,29 @@ fn check_partial_loans(
         for ai in 0u64 .. na {
             let a = view b.addresses[ai]
             let base = view a.refs[0]
-            let inline_steps = addr_steps_inline(raw, a)?
-            if base.kind == SlotRef {
-                if set_prov(mut addr_prov[ai], NoneLocal, is_partial) {
+            let dst = nv + ai
+            let src = local_id(b, base)
+            let base_prov = if base.kind == SlotRef {
+                NoneLocal
+            } else if base.kind == ValueRef || base.kind == AddressRef {
+                clone(prov[src])
+            } else {
+                continue
+            }
+            let (
+                take projected,
+                inline_steps,
+            ) = project_partial_prov(raw, a, p.addresses[ai].walked, base_prov)?
+            if set_prov(mut prov[dst], projected, is_partial) {
+                changed = true
+            }
+            if inline_steps {
+                if base.kind == SlotRef {
+                    if add_target(mut sites[dst], SlotWrite(base.id), mut d)? {
+                        changed = true
+                    }
+                } else if join_sites(mut sites, dst, src, mut d)? {
                     changed = true
-                }
-                if inline_steps && option.is_none(addr_slot[ai]) {
-                    addr_slot[ai] = Some(base.id)
-                    changed = true
-                }
-            } else if base.kind == ValueRef {
-                let vid: u64 = int.widen(base.id)
-                let projected = project_partial_prov(
-                    raw,
-                    a,
-                    p.addresses[ai].walked,
-                    clone(val_prov[vid]),
-                )?
-                if set_prov(mut addr_prov[ai], projected, is_partial) {
-                    changed = true
-                }
-                if inline_steps {
-                    if val_dest[vid] != 0 && addr_dest[ai] == 0 {
-                        addr_dest[ai] = 1
-                        changed = true
-                    }
-                    if option.is_some(val_slot[vid]) && option.is_none(addr_slot[ai]) {
-                        addr_slot[ai] = val_slot[vid]
-                        changed = true
-                    }
-                    if option.is_some(val_out[vid]) && option.is_none(addr_out[ai]) {
-                        addr_out[ai] = val_out[vid]
-                        changed = true
-                    }
-                }
-            } else if base.kind == AddressRef {
-                let aid: u64 = int.widen(base.id)
-                let projected = project_partial_prov(
-                    raw,
-                    a,
-                    p.addresses[ai].walked,
-                    clone(addr_prov[aid]),
-                )?
-                if set_prov(mut addr_prov[ai], projected, is_partial) {
-                    changed = true
-                }
-                if inline_steps {
-                    if addr_dest[aid] != 0 && addr_dest[ai] == 0 {
-                        addr_dest[ai] = 1
-                        changed = true
-                    }
-                    if option.is_some(addr_slot[aid]) && option.is_none(addr_slot[ai]) {
-                        addr_slot[ai] = addr_slot[aid]
-                        changed = true
-                    }
-                    if option.is_some(addr_out[aid]) && option.is_none(addr_out[ai]) {
-                        addr_out[ai] = addr_out[aid]
-                        changed = true
-                    }
                 }
             }
         }
@@ -680,21 +649,13 @@ fn check_partial_loans(
             let t = inst.opcode
             let r = view inst.operands.refs
             if t == 18 {
-                let dst: u64 = int.widen(r[0].id)
-                let src: u64 = int.widen(r[1].id)
-                if set_prov(mut val_prov[dst], clone(addr_prov[src]), is_partial) {
+                let dst = local_id(b, r[0])
+                let src = local_id(b, r[1])
+                let incoming = clone(prov[src])
+                if set_prov(mut prov[dst], incoming, is_partial) {
                     changed = true
                 }
-                if addr_dest[src] != 0 && val_dest[dst] == 0 {
-                    val_dest[dst] = 1
-                    changed = true
-                }
-                if option.is_some(addr_slot[src]) && option.is_none(val_slot[dst]) {
-                    val_slot[dst] = addr_slot[src]
-                    changed = true
-                }
-                if option.is_some(addr_out[src]) && option.is_none(val_out[dst]) {
-                    val_out[dst] = addr_out[src]
+                if join_sites(mut sites, dst, src, mut d)? {
                     changed = true
                 }
             } else if t == 12 {
@@ -716,72 +677,66 @@ fn check_partial_loans(
                                     _ => false,
                                 }
                         )
-                    let mut origins = origins_for_cell_load(
-                        clone(addr_prov[src]),
-                        grant_cell,
-                        keep_cell,
-                    )
-                    if let Some(s) = addr_slot[src] {
-                        for o in slot_held[int.widen(s)] {
-                            let _ = push_origin_unique(mut origins, clone(o))
-                        }
-                    }
+                    let local = local_id(b, r[1])
+                    let mut origins = origins_for_cell_load(prov[local], grant_cell, keep_cell)
+                    collect_slot_origins(mut origins, sites[local], slot_held)
                     let incoming = if list.is_empty(origins) {
-                        match addr_prov[src] {
+                        match prov[local] {
                             Lost(k) => Lost(k),
                             Unset => Unset,
                             _ => NoneLocal,
                         }
                     } else {
-                        Tracked(take origins, false)
+                        LoanOrigins(take origins, false)
                     }
-                    if set_prov(mut val_prov[dst], incoming, is_partial) {
+                    if set_prov(mut prov[dst], incoming, is_partial) {
                         changed = true
                     }
                 } else {
-                    if set_prov(mut val_prov[dst], NoneLocal, is_partial) {
+                    if set_prov(mut prov[dst], NoneLocal, is_partial) {
                         changed = true
                     }
                 }
             } else if t == 13 {
-                let dst: u64 = int.widen(r[0].id)
-                let val: u64 = int.widen(r[1].id)
-                if let Some(s) = addr_slot[dst] {
-                    // Preserve `o.beyond` so storing a direct partial-loan pointer into a
-                    // local View slot and loading it back never launders `!o.beyond` to `true`.
-                    let origins = origins_preserving_beyond(clone(val_prov[val]))
-                    for o in origins {
-                        if push_origin_unique(mut slot_held[int.widen(s)], o) {
-                            changed = true
-                        }
-                    }
+                let dst = local_id(b, r[0])
+                let origins = stored_origins(prov[local_id(b, r[1])])
+                if store_slot_origins(mut slot_held, sites[dst], origins) {
+                    changed = true
                 }
             } else if t == 16 {
                 let dst: u64 = int.widen(r[0].id)
                 let src: u64 = int.widen(r[1].id)
-                let origins = origins_as_beyond(clone(val_prov[src]))
+                let origins = origins_as_beyond(prov[src])
                 let incoming = if list.is_empty(origins) {
-                    match val_prov[src] {
+                    match prov[src] {
                         Lost(k) => Lost(k),
                         Unset => Unset,
                         _ => NoneLocal,
                     }
                 } else {
-                    Tracked(take origins, false)
+                    LoanOrigins(take origins, false)
                 }
-                if set_prov(mut val_prov[dst], incoming, is_partial) {
+                if set_prov(mut prov[dst], incoming, is_partial) {
                     changed = true
                 }
-            } else if t == 22 || t == 44 {
-                let dst: u64 = int.widen(r[0].id)
-                let src: u64 = int.widen(r[1].id)
-                if addr_borrows[dst] != 0 {
-                    if let Some(s) = addr_slot[dst] {
-                        let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
-                        for o in origins {
-                            if push_origin_unique(mut slot_held[int.widen(s)], o) {
-                                changed = true
-                            }
+            } else if t == 22 || t == 44 || t == 56 || t == 57 || t == 59 {
+                let directions = if t == 59 {
+                    2u64
+                } else {
+                    1u64
+                }
+                for j in 0u64 .. directions {
+                    let to = if t == 57 {
+                        1u64
+                    } else {
+                        j
+                    }
+                    if t == 56 || addr_borrows[int.widen(r[to].id)] != 0 {
+                        let dst = local_id(b, r[to])
+                        let src = local_id(b, r[1u64 - to])
+                        let origins = collect_addr_origins(src, prov, sites, slot_held)
+                        if store_slot_origins(mut slot_held, sites[dst], origins) {
+                            changed = true
                         }
                     }
                 }
@@ -791,176 +746,94 @@ fn check_partial_loans(
                 let src: u64 = int.widen(r[inst.results].id)
                 let place = view p.addresses[src].walked
                 let keep_cell = place_storage(place.access) != ViewStorage
-                let mut origins = origins_for_cell_load(clone(addr_prov[src]), false, keep_cell)
-                if let Some(s) = addr_slot[src] {
-                    for o in slot_held[int.widen(s)] {
-                        let _ = push_origin_unique(mut origins, clone(o))
-                    }
-                }
+                let local = local_id(b, r[inst.results])
+                let mut origins = origins_for_cell_load(prov[local], false, keep_cell)
+                collect_slot_origins(mut origins, sites[local], slot_held)
                 let incoming = if list.is_empty(origins) {
                     NoneLocal
                 } else {
-                    Tracked(take origins, false)
+                    LoanOrigins(take origins, false)
                 }
-                if set_prov(mut val_prov[dst0], incoming, is_partial) {
+                if set_prov(mut prov[dst0], incoming, is_partial) {
                     changed = true
                 }
-                if set_prov(mut val_prov[dst1], NoneLocal, is_partial) {
+                if set_prov(mut prov[dst1], NoneLocal, is_partial) {
                     changed = true
                 }
             } else if t == 32 {
                 let dst: u64 = int.widen(r[0].id)
                 let src: u64 = int.widen(r[1].id)
-                let origins = origins_as_beyond(clone(val_prov[src]))
+                let origins = origins_as_beyond(prov[src])
                 let incoming = if list.is_empty(origins) {
                     NoneLocal
                 } else {
-                    Tracked(take origins, false)
+                    LoanOrigins(take origins, false)
                 }
-                if set_prov(mut val_prov[dst], incoming, is_partial) {
+                if set_prov(mut prov[dst], incoming, is_partial) {
                     changed = true
                 }
             } else if t == 54 {
-                let dst: u64 = int.widen(r[0].id)
-                let env: u64 = int.widen(r[2].id)
-                if let Some(s) = addr_slot[dst] {
-                    let mut origins = origins_preserving_beyond(clone(val_prov[env]))
-                    if let Some(es) = val_slot[env] {
-                        for o in slot_held[int.widen(es)] {
-                            let _ = push_origin_unique(mut origins, clone(o))
-                        }
-                    }
-                    for o in origins {
-                        if push_origin_unique(mut slot_held[int.widen(s)], o) {
-                            changed = true
-                        }
-                    }
+                let dst = local_id(b, r[0])
+                let env = local_id(b, r[2])
+                let mut origins = stored_origins(prov[env])
+                collect_slot_origins(mut origins, sites[env], slot_held)
+                if store_slot_origins(mut slot_held, sites[dst], origins) {
+                    changed = true
                 }
             } else if t == 55 {
-                let dst: u64 = int.widen(r[0].id)
-                if addr_borrows[dst] != 0 {
-                    if let Some(s) = addr_slot[dst] {
-                        for j in 1u64 .. list.len(r) {
-                            let origins = if r[j].kind == AddressRef {
-                                collect_addr_origins(
-                                    int.widen(r[j].id),
-                                    addr_prov,
-                                    addr_slot,
-                                    slot_held,
-                                )
-                            } else if r[j].kind == ValueRef {
-                                origins_as_beyond(clone(val_prov[int.widen(r[j].id)]))
-                            } else {
-                                list.new()
-                            }
-                            for o in origins {
-                                if push_origin_unique(mut slot_held[int.widen(s)], o) {
-                                    changed = true
-                                }
-                            }
+                let dst = local_id(b, r[0])
+                if addr_borrows[int.widen(r[0].id)] != 0 {
+                    for j in 1u64 .. list.len(r) {
+                        let src = local_id(b, r[j])
+                        let origins = if r[j].kind == AddressRef {
+                            collect_addr_origins(src, prov, sites, slot_held)
+                        } else if r[j].kind == ValueRef {
+                            origins_as_beyond(prov[src])
+                        } else {
+                            continue
                         }
-                    }
-                }
-            } else if t == 56 {
-                let dst: u64 = int.widen(r[0].id)
-                let src: u64 = int.widen(r[1].id)
-                if let Some(s) = addr_slot[dst] {
-                    let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
-                    for o in origins {
-                        if push_origin_unique(mut slot_held[int.widen(s)], o) {
+                        if store_slot_origins(mut slot_held, sites[dst], origins) {
                             changed = true
-                        }
-                    }
-                }
-            } else if t == 57 {
-                let src: u64 = int.widen(r[0].id)
-                let dst: u64 = int.widen(r[1].id)
-                if addr_borrows[dst] != 0 {
-                    if let Some(s) = addr_slot[dst] {
-                        let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
-                        for o in origins {
-                            if push_origin_unique(mut slot_held[int.widen(s)], o) {
-                                changed = true
-                            }
-                        }
-                    }
-                }
-            } else if t == 59 {
-                let a0: u64 = int.widen(r[0].id)
-                let a1: u64 = int.widen(r[1].id)
-                if addr_borrows[a0] != 0 {
-                    let o1 = collect_addr_origins(a1, addr_prov, addr_slot, slot_held)
-                    if let Some(s0) = addr_slot[a0] {
-                        for o in o1 {
-                            if push_origin_unique(mut slot_held[int.widen(s0)], o) {
-                                changed = true
-                            }
-                        }
-                    }
-                }
-                if addr_borrows[a1] != 0 {
-                    let o0 = collect_addr_origins(a0, addr_prov, addr_slot, slot_held)
-                    if let Some(s1) = addr_slot[a1] {
-                        for o in o0 {
-                            if push_origin_unique(mut slot_held[int.widen(s1)], o) {
-                                changed = true
-                            }
                         }
                     }
                 }
             } else if t == 17 {
                 let c = view b.calls[int.widen(r[0].id)]
-                let callee = raw[c.row.start]
                 let csig = call_sig(m, c)
-                let dest = if option.is_some(sig_dest(csig)) {
-                    1u64
-                } else {
-                    0u64
-                }
-                let skip = if callee == 4 {
-                    1u64
-                } else {
-                    0u64
-                }
                 let mut res_origins: List[PartialOrigin] = list.new()
                 for a in csig.anchors {
                     let Some((to, from)) = anchor_ends(raw, m, c, a) else {
                         continue
                     }
-                    let src_ref = view c.row.refs[from]
                     let src_origins = call_anchor_origins(
-                        src_ref,
+                        b,
+                        c.row.refs[from],
                         a.path,
-                        addr_prov,
-                        val_prov,
-                        addr_slot,
+                        prov,
+                        sites,
                         slot_held,
                     )
                     if a.held == 0 {
                         for o in src_origins {
-                            let _ = push_origin_unique(mut res_origins, clone(o))
+                            let _ = push_origin_unique(mut res_origins, o)
                         }
                     }
                     let dst_ref = view c.row.refs[to]
                     if dst_ref.kind == AddressRef {
-                        let da: u64 = int.widen(dst_ref.id)
-                        if let Some(s) = addr_slot[da] {
-                            for o in src_origins {
-                                if push_origin_unique(mut slot_held[int.widen(s)], clone(o)) {
-                                    changed = true
-                                }
-                            }
+                        let dst = local_id(b, dst_ref)
+                        if store_slot_origins(mut slot_held, sites[dst], src_origins) {
+                            changed = true
                         }
                     }
                 }
                 for k in c.results.start .. c.results.end {
                     let rv: u64 = int.widen(c.row.refs[k].id)
                     let incoming = if b.lanes[rv] == 12 && !list.is_empty(res_origins) {
-                        Tracked(clone(res_origins), false)
+                        LoanOrigins(clone(res_origins), false)
                     } else {
                         NoneLocal
                     }
-                    if set_prov(mut val_prov[rv], incoming, is_partial) {
+                    if set_prov(mut prov[rv], incoming, is_partial) {
                         changed = true
                     }
                 }
@@ -973,7 +846,7 @@ fn check_partial_loans(
                 }
                 for j in start .. start + inst.results {
                     let dst: u64 = int.widen(r[j].id)
-                    if set_prov(mut val_prov[dst], NoneLocal, is_partial) {
+                    if set_prov(mut prov[dst], NoneLocal, is_partial) {
                         changed = true
                     }
                 }
@@ -988,22 +861,13 @@ fn check_partial_loans(
                 continue
             }
             for j in 0u64 .. list.len(params) {
-                let src: u64 = int.widen(er[j + 1].id)
-                let dst: u64 = int.widen(params[j].id)
-                let src_prov = clone(val_prov[src])
-                if set_prov(mut val_prov[dst], src_prov, is_partial) {
+                let src = local_id(b, er[j + 1])
+                let dst = local_id(b, params[j])
+                let incoming = clone(prov[src])
+                if set_prov(mut prov[dst], incoming, is_partial) {
                     changed = true
                 }
-                if val_dest[src] != 0 && val_dest[dst] == 0 {
-                    val_dest[dst] = 1
-                    changed = true
-                }
-                if option.is_some(val_slot[src]) && option.is_none(val_slot[dst]) {
-                    val_slot[dst] = val_slot[src]
-                    changed = true
-                }
-                if option.is_some(val_out[src]) && option.is_none(val_out[dst]) {
-                    val_out[dst] = val_out[src]
+                if join_sites(mut sites, dst, src, mut d)? {
                     changed = true
                 }
             }
@@ -1014,7 +878,7 @@ fn check_partial_loans(
     for bi in 1u64 .. list.len(b.blocks) {
         for param in b.blocks[bi].params.refs {
             let pv: u64 = int.widen(param.id)
-            if let Lost(k) = val_prov[pv] {
+            if let Lost(k) = prov[pv] {
                 if is_partial[int.widen(k)] != 0 {
                     d.decoded = held
                     return Error(invalid_block(
@@ -1036,7 +900,7 @@ fn check_partial_loans(
             if t == 7 {
                 // Convert (including PtrToInt): reject converting any tracked partial-loan pointer.
                 let v: u64 = int.widen(r[inst.results].id)
-                match clone(val_prov[v]) {
+                match view prov[v] {
                     Lost(k) => {
                         if is_partial[int.widen(k)] != 0 {
                             d.decoded = held
@@ -1046,7 +910,7 @@ fn check_partial_loans(
                             ))
                         }
                     },
-                    Tracked(origins, _) => {
+                    LoanOrigins(origins, _) => {
                         for o in origins {
                             let k: u64 = int.widen(o.param)
                             if is_partial[k] != 0 {
@@ -1062,7 +926,7 @@ fn check_partial_loans(
                 }
             } else if t == 11 {
                 let a: u64 = int.widen(r[0].id)
-                match clone(addr_prov[a]) {
+                match view prov[nv + a] {
                     Lost(k) => {
                         if is_partial[int.widen(k)] != 0 {
                             d.decoded = held
@@ -1072,14 +936,14 @@ fn check_partial_loans(
                             ))
                         }
                     },
-                    Tracked(origins, _) => {
+                    LoanOrigins(origins, _) => {
                         for o in origins {
                             let k: u64 = int.widen(o.param)
                             if let Some(
                                 access,
                             ) = partial_access(
                                 sig.params[k],
-                            ) && o.beyond && !access_covers_read(access, o.path) {
+                            ) && o.depth != OriginDirect && !access_covers_read(access, o.path) {
                                 d.decoded = held
                                 return Error(invalid_block(
                                     f,
@@ -1093,15 +957,15 @@ fn check_partial_loans(
             } else if t == 12 {
                 let a: u64 = int.widen(r[1].id)
                 if raw[r[1].end] == 1 {
-                    check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                    check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                 } else {
-                    check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                    check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                 }
             } else if t == 13 {
                 let dst: u64 = int.widen(r[0].id)
                 let val: u64 = int.widen(r[1].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
-                let vp = clone(val_prov[val])
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
+                let vp = view prov[val]
                 match vp {
                     Lost(k) => {
                         if is_partial[int.widen(k)] != 0 {
@@ -1112,7 +976,7 @@ fn check_partial_loans(
                             ))
                         }
                     },
-                    Tracked(origins, _) => {
+                    LoanOrigins(origins, _) => {
                         let view_slot = p.addresses[dst].walked.hold == HoldKeepsView
                             || place_storage(p.addresses[dst].walked.access) == ViewStorage
                         for o in origins {
@@ -1125,7 +989,7 @@ fn check_partial_loans(
                                         bi, "v\(val): stores unauthorized pointer from partial-loan param \(k)",
                                     ))
                                 }
-                                if !o.beyond && !view_slot {
+                                if o.depth == OriginDirect && !view_slot {
                                     d.decoded = held
                                     return Error(invalid_block(
                                         f,
@@ -1135,201 +999,146 @@ fn check_partial_loans(
                             }
                         }
                         if view_slot || addr_borrows[dst] != 0 {
-                            if addr_dest[dst] != 0 {
-                                check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
-                            }
-                            if let Some(out_k) = addr_out[dst] {
-                                check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
-                            }
+                            check_target_anchors(sig, sites[nv + dst], origins, f, bi, "a\(dst)")?
                         }
                     },
                     _ => {},
                 }
             } else if t == 16 {
                 let src: u64 = int.widen(r[1].id)
-                check_no_escape_val(sig, is_partial, clone(val_prov[src]), f, bi, "v\(src)")?
+                check_no_escape_val(sig, is_partial, prov[src], f, bi, "v\(src)")?
             } else if t == 18 {
                 let src: u64 = int.widen(r[1].id)
-                check_read_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
+                check_read_prov(sig, is_partial, prov[nv + src], f, bi, "a\(src)")?
             } else if t == 19 {
                 for j in inst.results .. list.len(r) {
                     if r[j].kind == AddressRef {
                         let a: u64 = int.widen(r[j].id)
-                        check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                        check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                     } else if r[j].kind == ValueRef {
                         let v: u64 = int.widen(r[j].id)
-                        check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                        check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                     }
                 }
             } else if t == 22 || t == 44 {
                 let dst: u64 = int.widen(r[0].id)
                 let src: u64 = int.widen(r[1].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
                 if t == 22 && raw[r[1].end] == 0 && raw[inst.operands.end - 1] == 1 {
-                    check_write_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
+                    check_write_prov(sig, is_partial, prov[nv + src], f, bi, "a\(src)")?
                 } else {
-                    check_read_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
+                    check_read_prov(sig, is_partial, prov[nv + src], f, bi, "a\(src)")?
                 }
                 if addr_borrows[dst] != 0 {
-                    let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
-                    if addr_dest[dst] != 0 {
-                        check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
-                    }
-                    if let Some(out_k) = addr_out[dst] {
-                        check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
-                    }
+                    let origins = collect_addr_origins(nv + src, prov, sites, slot_held)
+                    check_target_anchors(sig, sites[nv + dst], origins, f, bi, "a\(dst)")?
                 }
             } else if t == 23 {
                 let a: u64 = int.widen(r[inst.results].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                 for j in inst.results + 1 .. list.len(r) {
                     if r[j].kind == ValueRef {
                         let v: u64 = int.widen(r[j].id)
-                        check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                        check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                     }
                 }
             } else if t == 24 {
                 let a: u64 = int.widen(r[1].id)
-                check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
             } else if t == 25 || t == 31 || t == 38 || t == 45 || t == 46 {
                 let a: u64 = int.widen(r[0].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                 if t == 45 {
                     for j in 1u64 + inst.results .. list.len(r) {
                         if r[j].kind == ValueRef {
                             let v: u64 = int.widen(r[j].id)
-                            check_no_escape_val(
-                                sig,
-                                is_partial,
-                                clone(val_prov[v]),
-                                f,
-                                bi, "v\(v)",
-                            )?
+                            check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                         }
                     }
                 }
             } else if t == 47 {
                 let a: u64 = int.widen(r[0].id)
-                check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
             } else if t == 42 {
                 let a: u64 = int.widen(r[0].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
-                check_no_escape_val(
-                    sig,
-                    is_partial,
-                    clone(val_prov[int.widen(r[1].id)]),
-                    f,
-                    bi, "v\(r[1].id)",
-                )?
-                check_no_escape_val(
-                    sig,
-                    is_partial,
-                    clone(val_prov[int.widen(r[2].id)]),
-                    f,
-                    bi, "v\(r[2].id)",
-                )?
+                check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
+                check_no_escape_val(sig, is_partial, prov[local_id(b, r[1])], f, bi, "v\(r[1].id)")?
+                check_no_escape_val(sig, is_partial, prov[local_id(b, r[2])], f, bi, "v\(r[2].id)")?
             } else if t == 54 {
                 let dst: u64 = int.widen(r[0].id)
                 let env: u64 = int.widen(r[2].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
-                check_no_escape_val(sig, is_partial, clone(val_prov[env]), f, bi, "v\(env)")?
-                let mut origins = origins_preserving_beyond(clone(val_prov[env]))
-                if let Some(es) = val_slot[env] {
-                    let held_env = clone(slot_held[int.widen(es)])
-                    if !list.is_empty(held_env) {
-                        check_no_escape_val(
-                            sig,
-                            is_partial,
-                            Tracked(clone(held_env), false),
-                            f,
-                            bi, "v\(env)",
-                        )?
-                        for o in held_env {
-                            let _ = push_origin_unique(mut origins, o)
-                        }
-                    }
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
+                check_no_escape_val(sig, is_partial, prov[env], f, bi, "v\(env)")?
+                let mut origins: List[PartialOrigin] = list.new()
+                collect_slot_origins(mut origins, sites[env], slot_held)
+                if !list.is_empty(origins) {
+                    check_no_escape_val(
+                        sig,
+                        is_partial,
+                        LoanOrigins(clone(origins), false),
+                        f,
+                        bi, "v\(env)",
+                    )?
                 }
-                if addr_dest[dst] != 0 {
-                    check_origins_anchored(sig, 0, 0, clone(origins), f, bi, "a\(dst)")?
+                for o in stored_origins(prov[env]) {
+                    let _ = push_origin_unique(mut origins, o)
                 }
-                if let Some(out_k) = addr_out[dst] {
-                    check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
-                }
+                check_target_anchors(sig, sites[local_id(b, r[0])], origins, f, bi, "a\(dst)")?
             } else if t == 55 {
                 let dst: u64 = int.widen(r[0].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
                 let mut origins: List[PartialOrigin] = list.new()
                 for j in 1u64 .. list.len(r) {
                     if r[j].kind == AddressRef {
                         let a: u64 = int.widen(r[j].id)
-                        check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
-                        for o in collect_addr_origins(a, addr_prov, addr_slot, slot_held) {
+                        check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
+                        for o in collect_addr_origins(nv + a, prov, sites, slot_held) {
                             let _ = push_origin_unique(mut origins, o)
                         }
                     } else if r[j].kind == ValueRef {
                         let v: u64 = int.widen(r[j].id)
-                        check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
-                        for o in origins_as_beyond(clone(val_prov[v])) {
+                        check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
+                        for o in origins_as_beyond(prov[v]) {
                             let _ = push_origin_unique(mut origins, o)
                         }
                     }
                 }
                 if addr_borrows[dst] != 0 {
-                    if addr_dest[dst] != 0 {
-                        check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
-                    }
-                    if let Some(out_k) = addr_out[dst] {
-                        check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
-                    }
+                    check_target_anchors(sig, sites[nv + dst], origins, f, bi, "a\(dst)")?
                 }
             } else if t == 56 {
                 let dst: u64 = int.widen(r[0].id)
                 let src: u64 = int.widen(r[1].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
-                check_write_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
+                check_write_prov(sig, is_partial, prov[nv + src], f, bi, "a\(src)")?
             } else if t == 57 {
                 let src: u64 = int.widen(r[0].id)
                 let dst: u64 = int.widen(r[1].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[src]), f, bi, "a\(src)")?
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
+                check_write_prov(sig, is_partial, prov[nv + src], f, bi, "a\(src)")?
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
                 if addr_borrows[dst] != 0 {
-                    let origins = collect_addr_origins(src, addr_prov, addr_slot, slot_held)
-                    if addr_dest[dst] != 0 {
-                        check_origins_anchored(sig, 0, 0, origins, f, bi, "a\(dst)")?
-                    }
-                    if let Some(out_k) = addr_out[dst] {
-                        check_origins_anchored(sig, 1, out_k, origins, f, bi, "a\(dst)")?
-                    }
+                    let origins = collect_addr_origins(nv + src, prov, sites, slot_held)
+                    check_target_anchors(sig, sites[nv + dst], origins, f, bi, "a\(dst)")?
                 }
             } else if t == 58 {
                 let dst: u64 = int.widen(r[0].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[dst]), f, bi, "a\(dst)")?
+                check_write_prov(sig, is_partial, prov[nv + dst], f, bi, "a\(dst)")?
                 if list.len(r) > 1 && r[1].kind == ValueRef {
                     let v: u64 = int.widen(r[1].id)
-                    check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                    check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                 }
             } else if t == 59 {
                 let a0: u64 = int.widen(r[0].id)
                 let a1: u64 = int.widen(r[1].id)
-                check_write_prov(sig, is_partial, clone(addr_prov[a0]), f, bi, "a\(a0)")?
-                check_write_prov(sig, is_partial, clone(addr_prov[a1]), f, bi, "a\(a1)")?
+                check_write_prov(sig, is_partial, prov[nv + a0], f, bi, "a\(a0)")?
+                check_write_prov(sig, is_partial, prov[nv + a1], f, bi, "a\(a1)")?
                 if addr_borrows[a0] != 0 {
-                    let orig1 = collect_addr_origins(a1, addr_prov, addr_slot, slot_held)
-                    if addr_dest[a0] != 0 {
-                        check_origins_anchored(sig, 0, 0, clone(orig1), f, bi, "a\(a0)")?
-                    }
-                    if let Some(out_k) = addr_out[a0] {
-                        check_origins_anchored(sig, 1, out_k, orig1, f, bi, "a\(a0)")?
-                    }
+                    let orig1 = collect_addr_origins(nv + a1, prov, sites, slot_held)
+                    check_target_anchors(sig, sites[nv + a0], orig1, f, bi, "a\(a0)")?
                 }
                 if addr_borrows[a1] != 0 {
-                    let orig0 = collect_addr_origins(a0, addr_prov, addr_slot, slot_held)
-                    if addr_dest[a1] != 0 {
-                        check_origins_anchored(sig, 0, 0, clone(orig0), f, bi, "a\(a1)")?
-                    }
-                    if let Some(out_k) = addr_out[a1] {
-                        check_origins_anchored(sig, 1, out_k, orig0, f, bi, "a\(a1)")?
-                    }
+                    let orig0 = collect_addr_origins(nv + a0, prov, sites, slot_held)
+                    check_target_anchors(sig, sites[nv + a1], orig0, f, bi, "a\(a1)")?
                 }
             } else if t == 17 {
                 let c = view b.calls[int.widen(r[0].id)]
@@ -1349,9 +1158,9 @@ fn check_partial_loans(
                 if callee == 4 {
                     let cl: u64 = int.widen(c.row.refs[0].id)
                     if !list.is_empty(csig.params) && mut_loan(csig.params[0]) {
-                        check_write_prov(sig, is_partial, clone(addr_prov[cl]), f, bi, "a\(cl)")?
+                        check_write_prov(sig, is_partial, prov[nv + cl], f, bi, "a\(cl)")?
                     } else {
-                        check_read_prov(sig, is_partial, clone(addr_prov[cl]), f, bi, "a\(cl)")?
+                        check_read_prov(sig, is_partial, prov[nv + cl], f, bi, "a\(cl)")?
                     }
                 }
                 for ai in 0u64 .. list.len(args) {
@@ -1359,7 +1168,7 @@ fn check_partial_loans(
                     if ai < dest {
                         if arg.kind == AddressRef {
                             let a: u64 = int.widen(arg.id)
-                            check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                            check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                         }
                         continue
                     }
@@ -1368,50 +1177,32 @@ fn check_partial_loans(
                         let a: u64 = int.widen(arg.id)
                         if callee == 2 {
                             if mut_loan(fp) || takes_loan(fp) {
-                                check_write_prov(
-                                    sig,
-                                    is_partial,
-                                    clone(addr_prov[a]),
-                                    f,
-                                    bi, "a\(a)",
-                                )?
+                                check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                             } else {
-                                check_read_prov(
-                                    sig,
-                                    is_partial,
-                                    clone(addr_prov[a]),
-                                    f,
-                                    bi, "a\(a)",
-                                )?
+                                check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                             }
                         } else if let Some(access) = partial_access(fp) {
                             check_nested_partial_call(
                                 sig,
                                 is_partial,
-                                clone(addr_prov[a]),
+                                prov[nv + a],
                                 access,
                                 f,
                                 bi, "a\(a)",
                             )?
                         } else if mut_loan(fp) || takes_loan(fp) {
-                            check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                            check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                         } else {
-                            check_read_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                            check_read_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                         }
                     } else if arg.kind == ValueRef {
                         let v: u64 = int.widen(arg.id)
                         if let ParamPointer(_, PointerMut) = fp {
-                            check_write_prov(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                            check_write_prov(sig, is_partial, prov[v], f, bi, "v\(v)")?
                         } else if let ParamPointer(_, PointerView) = fp {
-                            check_read_prov(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                            check_read_prov(sig, is_partial, prov[v], f, bi, "v\(v)")?
                         } else {
-                            check_no_escape_val(
-                                sig,
-                                is_partial,
-                                clone(val_prov[v]),
-                                f,
-                                bi, "v\(v)",
-                            )?
+                            check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                         }
                     }
                 }
@@ -1426,19 +1217,20 @@ fn check_partial_loans(
                     }
                     let da: u64 = int.widen(dst_ref.id)
                     let src_origins = call_anchor_origins(
+                        b,
                         c.row.refs[from],
                         a.path,
-                        addr_prov,
-                        val_prov,
-                        addr_slot,
+                        prov,
+                        sites,
                         slot_held,
                     )
-                    if addr_dest[da] != 0 {
-                        check_origins_anchored(sig, 0, 0, src_origins, f, bi, "a\(da)")?
-                    }
-                    if let Some(out_k) = addr_out[da] {
-                        check_origins_anchored(sig, 1, out_k, src_origins, f, bi, "a\(da)")?
-                    }
+                    check_target_anchors(
+                        sig,
+                        sites[local_id(b, dst_ref)],
+                        src_origins,
+                        f,
+                        bi, "a\(da)",
+                    )?
                 }
             } else {
                 // Fail closed on any unclassified instruction: every AddressRef operand
@@ -1451,10 +1243,10 @@ fn check_partial_loans(
                 for j in 0u64 .. list.len(r) {
                     if r[j].kind == AddressRef {
                         let a: u64 = int.widen(r[j].id)
-                        check_write_prov(sig, is_partial, clone(addr_prov[a]), f, bi, "a\(a)")?
+                        check_write_prov(sig, is_partial, prov[nv + a], f, bi, "a\(a)")?
                     } else if j >= start && r[j].kind == ValueRef {
                         let v: u64 = int.widen(r[j].id)
-                        check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                        check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                     }
                 }
             }
@@ -1467,9 +1259,9 @@ fn check_partial_loans(
                     continue
                 }
                 let v: u64 = int.widen(rv.id)
-                check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "return v\(v)")?
+                check_no_escape_val(sig, is_partial, prov[v], f, bi, "return v\(v)")?
                 if b.lanes[v] == 12 {
-                    let origins = origins_as_beyond(clone(val_prov[v]))
+                    let origins = origins_as_beyond(prov[v])
                     check_origins_anchored(sig, 0, 0, origins, f, bi, "return v\(v)")?
                 }
             }
@@ -1477,12 +1269,18 @@ fn check_partial_loans(
             for rv in term.row.refs {
                 if rv.kind == ValueRef {
                     let v: u64 = int.widen(rv.id)
-                    check_no_escape_val(sig, is_partial, clone(val_prov[v]), f, bi, "v\(v)")?
+                    check_no_escape_val(sig, is_partial, prov[v], f, bi, "v\(v)")?
                 }
             }
         }
     }
 
+    if !has_writes {
+        d.decoded = held
+        return Ok(())
+    }
+    let addresses = initial_provenance(mut prov, nv, nlocals, mut d)?
+    let values = initial_provenance(mut prov, 0, nv, mut d)?
     let mut spent = 0u64
     for k in 0u64 .. np {
         let Some(access) = partial_access(sig.params[k]) else {
@@ -1494,8 +1292,8 @@ fn check_partial_loans(
                 raw,
                 m,
                 b,
-                addr_prov,
-                val_prov,
+                addresses,
+                values,
                 effects,
                 k,
                 access.writes[j],
@@ -1511,40 +1309,75 @@ fn check_partial_loans(
     Ok(())
 }
 
+// Definite initialization only distinguishes direct storage from a read through it.
+// Move the settled paths into the address and value slices consumed by initial_use.
+type InitialOrigin {
+    param: u32,
+    path: source.borrow_contract.FieldPath,
+    beyond: bool,
+}
+
+type PartialProv = NoInitialOrigin | Tracked(List[InitialOrigin], bool)
+
+fn initial_provenance(
+    mut prov: List[LoanProv],
+    start: u64,
+    end: u64,
+    mut d: Debit,
+) -> Result[List[PartialProv], AdmissionError] {
+    charge(mut d, (end - start) * 40)?
+    let mut out: List[PartialProv] = list.with_capacity(end - start)
+    for i in start .. end {
+        let LoanOrigins(take from, mixed) = replace(mut prov[i], Unset) else {
+            list.push(mut out, NoInitialOrigin)
+            continue
+        }
+        let mut origins = take from
+        charge(mut d, list.len(origins) * 40)?
+        let mut paths: List[InitialOrigin] = list.with_capacity(list.len(origins))
+        for j in 0u64 .. list.len(origins) {
+            let path = replace(mut origins[j].path, list.new())
+            list.push(
+                mut paths,
+                InitialOrigin(
+                    param: origins[j].param,
+                    path: take path,
+                    beyond: origins[j].depth != OriginDirect,
+                ),
+            )
+        }
+        list.push(mut out, Tracked(take paths, mixed))
+    }
+    Ok(take out)
+}
+
 fn call_anchor_origins(
+    b: LocalBody,
     src_ref: Reference,
     anchor_path: source.borrow_contract.FieldPath,
-    addr_prov: List[PartialProv],
-    val_prov: List[PartialProv],
-    addr_slot: List[Option[u32]],
+    prov: List[LoanProv],
+    sites: List[WriteSites],
     slot_held: List[List[PartialOrigin]],
 ) -> List[PartialOrigin] {
     let mut out: List[PartialOrigin] = list.new()
-    let prov = if src_ref.kind == AddressRef {
-        clone(addr_prov[int.widen(src_ref.id)])
-    } else if src_ref.kind == ValueRef {
-        clone(val_prov[int.widen(src_ref.id)])
-    } else {
-        NoneLocal
+    if src_ref.kind != AddressRef && src_ref.kind != ValueRef {
+        return take out
     }
-    if let Tracked(origins, _) = prov {
+    let src = local_id(b, src_ref)
+    if let LoanOrigins(origins, _) = view prov[src] {
         for o in origins {
             let mut path = clone(o.path)
-            if !o.beyond {
+            if o.depth == OriginDirect {
                 list.append(mut path, anchor_path)
             }
             let _ = push_origin_unique(
                 mut out,
-                PartialOrigin(param: o.param, path: take path, beyond: true, via_cell: false),
+                PartialOrigin(param: o.param, path: take path, depth: OriginBeyond),
             )
         }
     }
     if src_ref.kind == AddressRef {
-        if let Some(s) = addr_slot[int.widen(src_ref.id)] {
-            for o in slot_held[int.widen(s)] {
-                let _ = push_origin_unique(mut out, clone(o))
-            }
-        }
+        collect_slot_origins(mut out, sites[src], slot_held)
     }
     take out
 }
@@ -1552,7 +1385,7 @@ fn call_anchor_origins(
 fn check_nested_partial_call(
     sig: SignatureRow,
     is_partial: Bytes,
-    prov: PartialProv,
+    prov: LoanProv,
     sub: source.borrow_contract.ParamAccess,
     f: u64,
     bi: u64,
@@ -1569,16 +1402,16 @@ fn check_nested_partial_call(
             }
             Ok(())
         },
-        Tracked(origins, _) => {
+        LoanOrigins(origins, _) => {
             for o in origins {
                 let k: u64 = int.widen(o.param)
                 let Some(ceiling) = partial_access(sig.params[k]) else {
                     continue
                 }
-                if o.beyond {
+                if o.depth != OriginDirect {
                     if !list.is_empty(sub.writes)
                         && !access_covers_write(ceiling, o.path)
-                        && !(o.via_cell && access_covers_read(ceiling, o.path)) {
+                        && !(o.depth == OriginViaCell && access_covers_read(ceiling, o.path)) {
                         return Error(invalid_block(
                             f,
                             bi, "\(what): nested partial call writes outside partial loan for param \(k)",
