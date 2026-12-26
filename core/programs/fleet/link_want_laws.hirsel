@@ -248,6 +248,32 @@ fn mock_want(group: String, req_byte: u8, place: u64) -> platform.operator.Place
     )
 }
 
+fn step_desk_poll(
+    network: Net,
+    clock: Clock,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut desk: Desk,
+) -> bool waits {
+    let now = host.mono_ns(clock)
+    let Some(take plan) = plan_desk_poll(desk, now) else {
+        return false
+    }
+    mark_desk_poll_started(mut desk, plan, now)
+    let outcome = run_desk_poll(network, clock, take plan)
+    apply_desk_poll(clock, mut hub, controller, mut desk, take outcome)
+    true
+}
+
+fn mock_reg_row(group: String, version: u64) -> platform.operator.RegistrationRow {
+    platform.operator.RegistrationRow(
+        readers: None,
+        at: GroupRegistration(string.from(group)),
+        version,
+        facts: Some(RegisteredGroup(1u64, None)),
+    )
+}
+
 @test
 fn fleet_link_caps_wants_in_flight_at_place_batch(
     network: Net,
@@ -290,37 +316,72 @@ fn fleet_link_caps_wants_in_flight_at_place_batch(
         serve_link_host,
     )
     let mut hub = link_hub(clock, random)
-    let mut wants: List[InFlight] = list.new()
-    send_wants(network, clock, mut hub, 0, window, mut wants)
-    assert(list.len(wants) == 2u64)
-    assert(wants[0].seq == 1u64 && wants[0].place == 101u64)
-    assert(wants[1].seq == 2u64 && wants[1].place == 102u64)
+    let mut desk = open_desk(window)
+    assert(step_desk_poll(network, clock, mut hub, 0, mut desk))
+    assert(list.len(desk.wants) == 2u64)
+    assert(desk.wants[0].seq == 1u64 && desk.wants[0].place == 101u64)
+    assert(desk.wants[1].seq == 2u64 && desk.wants[1].place == 102u64)
+    assert(!desk.want_more)
     let Ok(0u64) = channel.try_receive(asks_rx) else {
-        fail("send_wants did not ask PlaceNeedAsk(0) first")
+        fail("desk poll did not ask PlaceNeedAsk(0) first")
     }
     let Ok(1u64) = channel.try_receive(asks_rx) else {
-        fail("send_wants did not ask PlaceNeedAsk(1) second")
+        fail("desk poll did not ask PlaceNeedAsk(1) second")
     }
     if let Ok(_) = channel.try_receive(asks_rx) {
-        fail("send_wants asked past fleet.place.batch = 2")
+        fail("desk poll asked past fleet.place.batch = 2")
     }
-    send_wants(network, clock, mut hub, 0, window, mut wants)
-    assert(list.len(wants) == 2u64)
+    ask_again(mut desk, true)
+    assert(step_desk_poll(network, clock, mut hub, 0, mut desk))
+    assert(list.len(desk.wants) == 2u64)
+    assert(!desk.want_more)
     if let Ok(_) = channel.try_receive(asks_rx) {
-        fail("send_wants asked while window was full")
+        fail("desk poll asked while window was full")
     }
-    assert(want_answered(mut wants, 101u64))
-    assert(list.len(wants) == 1u64)
-    send_wants(network, clock, mut hub, 0, window, mut wants)
-    assert(list.len(wants) == 2u64)
-    assert(wants[0].seq == 2u64 && wants[0].place == 102u64)
-    assert(wants[1].seq == 3u64 && wants[1].place == 103u64)
+    assert(want_answered(mut desk.wants, 101u64))
+    assert(list.len(desk.wants) == 1u64)
+    desk.want_more = true
+    desk.needs_ns = 0u64
+    assert(step_desk_poll(network, clock, mut hub, 0, mut desk))
+    assert(list.len(desk.wants) == 2u64)
+    assert(desk.wants[0].seq == 2u64 && desk.wants[0].place == 102u64)
+    assert(desk.wants[1].seq == 3u64 && desk.wants[1].place == 103u64)
     let Ok(2u64) = channel.try_receive(asks_rx) else {
-        fail("send_wants did not refill from cursor 2")
+        fail("desk poll did not refill from cursor 2")
     }
     if let Ok(_) = channel.try_receive(asks_rx) {
-        fail("send_wants pulled sequence 4 past window 2")
+        fail("desk poll pulled sequence 4 past window 2")
     }
+    let (host_jobs_tx, host_jobs_rx): (Sender[HostIpcJob], Receiver[HostIpcJob]) = channel.new(4u64)
+    let (
+        host_res_tx,
+        host_res_rx,
+    ): (Sender[HostIpcResult], Receiver[HostIpcResult]) = channel.new(4u64)
+    let (wake_tx, _wake_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let worker = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        network,
+        clock,
+        take host_jobs_rx,
+        take host_res_tx,
+        take wake_tx,
+        host_ipc_worker,
+    )
+    let mut host_jobs = host_job_queue(take host_jobs_tx)
+    assert(want_answered(mut desk.wants, 102u64))
+    queue_want_refill(mut host_jobs, mut desk)
+    let Ok(WantRefillDone(take fetched)) = channel.receive(host_res_rx) else {
+        fail("queue_want_refill did not produce WantRefillDone")
+    }
+    push_in_flight_wants(mut desk, mut hub, 0, clock, take fetched)
+    assert(list.len(desk.wants) == 2u64)
+    assert(desk.wants[0].seq == 3u64 && desk.wants[0].place == 103u64)
+    assert(desk.wants[1].seq == 4u64 && desk.wants[1].place == 104u64)
+    let Ok(3u64) = channel.try_receive(asks_rx) else {
+        fail("AskWantRefill did not refill from cursor 3")
+    }
+    let _ = task.cancel_join(take worker)
     let _ = task.cancel_join(take server)
     Ok(())
 }
@@ -561,16 +622,50 @@ fn run_idle_link(random: Random, tasks: Tasks, late: LateChange, for_ns: u64) ->
         network,
         clock,
         take woken,
-        take wake_tx,
+        channel.sender(wake_tx),
         watch_host,
     )
+    let (
+        host_jobs_tx,
+        host_jobs_rx,
+    ): (Sender[HostIpcJob], Receiver[HostIpcJob]) = channel.new(64u64)
+    let (
+        host_res_tx,
+        host_res_rx,
+    ): (Sender[HostIpcResult], Receiver[HostIpcResult]) = channel.new(64u64)
+    let host_ipc = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        network,
+        clock,
+        take host_jobs_rx,
+        take host_res_tx,
+        channel.sender(wake_tx),
+        host_ipc_worker,
+    )
+    let mut host_jobs = host_job_queue(take host_jobs_tx)
+    let mut desk_poll_busy = false
     let mut run = IdleRun(questions: 0u64, turns: 0u64, changed_ns: None, picked_ns: None)
     let end = host.mono_ns(clock) + for_ns
     while host.mono_ns(clock) < end && option.is_none(run.picked_ns) {
         run.turns += 1u64
         while let Ok(_) = channel.try_receive(wake_rx) {}
+        flush_host_jobs(mut host_jobs)
+        while let Ok(take done) = channel.try_receive(host_res_rx) {
+            if let DeskPollDone(take outcome) = take done {
+                desk_poll_busy = false
+                apply_desk_poll(clock, mut hub, 0u64, mut desk, take outcome)
+            }
+        }
         hear_host(mut desk, wakes)
-        ask_host_due(network, clock, mut hub, 0u64, mut desk)
+        resend_wants(clock, mut hub, 0u64, mut desk.wants)
+        resend_horizon(clock, mut hub, 0u64, mut desk)
+        if !desk_poll_busy {
+            if dispatch_desk_poll(mut host_jobs, mut desk, host.mono_ns(clock)) {
+                desk_poll_busy = true
+            }
+        }
+        flush_host_jobs(mut host_jobs)
         if option.is_some(desk.horizon_flight) {
             run.picked_ns = Some(host.mono_ns(clock))
         }
@@ -586,13 +681,23 @@ fn run_idle_link(random: Random, tasks: Tasks, late: LateChange, for_ns: u64) ->
         }
         let at = host.mono_ns(clock)
         let mut next_due = end
-        if let Some(work_due) = desk_due_at(desk, at) {
-            next_due = order.min(next_due, work_due)
+        if !desk_poll_busy {
+            if let Some(work_due) = desk_due_at(desk, at) {
+                next_due = order.min(next_due, work_due)
+            }
+        } else {
+            for w in desk.wants {
+                next_due = order.min(next_due, int.saturating_add(w.sent_ns, PLACE_RESEND_NS))
+            }
+            if let Some((_, _, sent_ns)) = desk.horizon_flight {
+                next_due = order.min(next_due, int.saturating_add(sent_ns, PLACE_RESEND_NS))
+            }
         }
         if next_due > at {
             let _ = channel.receive_until(wake_rx, At(clock, next_due))
         }
     }
+    let _ = task.cancel_join(take host_ipc)
     let _ = task.cancel_join(take watch)
     let _ = task.cancel_join(take server)
     let _ = task.cancel_join(take sockets)
@@ -656,4 +761,201 @@ fn launcher_rights_udp(n: Net) waits {
     let (take second, _) = result.unwrap(host.udp_bind(n, bound, net.udp_defaults()))
     let adopted = result.unwrap(adopt_link_socket(Some(take second), any))
     assert(result.unwrap(host.udp_local_addr(adopted)) == bound)
+}
+
+@test
+fn desk_poll_backpressure_leaves_desk_timestamps_and_flags_uncommitted(
+    clock: Clock,
+) -> Result[(), ()] {
+    let (tx, rx): (Sender[HostIpcJob], Receiver[HostIpcJob]) = channel.new(1u64)
+    let mut host_jobs = host_job_queue(take tx)
+    assert(push_host_job(mut host_jobs, FireAsk(NodeAsk)))
+    let mut desk = open_desk(2u64)
+    let now = host.mono_ns(clock) + 1000u64
+    let Some(plan) = plan_desk_poll(desk, now) else {
+        fail("expected initial desk poll plan")
+    }
+    assert(plan.horizon)
+    assert(option.is_some(plan.needs))
+    assert(option.is_some(plan.report))
+    // plan_desk_poll must be read-only.
+    assert(desk.needs_ns == 0u64 && desk.reported_ns == 0u64)
+    assert(desk.horizon && desk.want_more && desk.registration_due)
+    // Full channel rejects poll job without committing timestamps or flags.
+    assert(!dispatch_desk_poll(mut host_jobs, mut desk, now))
+    assert(desk.needs_ns == 0u64 && desk.reported_ns == 0u64)
+    assert(desk.horizon && desk.want_more && desk.registration_due)
+    // Non-empty backlog also rejects poll job without committing.
+    assert(push_host_job(mut host_jobs, FireAsk(NodeAsk)))
+    let Ok(_) = channel.try_receive(rx) else {
+        fail("expected first queued host job")
+    }
+    assert(!dispatch_desk_poll(mut host_jobs, mut desk, now))
+    assert(desk.needs_ns == 0u64 && desk.reported_ns == 0u64)
+    assert(desk.horizon && desk.want_more && desk.registration_due)
+    // Once drained, dispatch succeeds and commits timestamps and one-shot flags.
+    let Ok(_) = channel.try_receive(rx) else {
+        fail("expected second queued host job")
+    }
+    assert(dispatch_desk_poll(mut host_jobs, mut desk, now))
+    assert(desk.needs_ns == now && desk.reported_ns == now)
+    assert(!desk.horizon && !desk.want_more && !desk.registration_due)
+    let Ok(AskDeskPoll(_)) = channel.try_receive(rx) else {
+        fail("expected AskDeskPoll on host_jobs channel")
+    }
+    Ok(())
+}
+
+@test
+fn desk_poll_preserves_mid_poll_ask_again_and_reg_due_done(
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let mut hub = link_hub(clock, random)
+
+    // Case 1: Fallback walk (all == false) with mid-poll ask_again(true) keeps full walk alive.
+    let mut desk = open_desk(2u64)
+    desk.registration_due = false
+    desk.registration.sweep = Sweep(due: true, owed: false)
+    desk.registration.cursor = Some(GroupRegistration("alpha"))
+    desk.registration_all = false
+    desk.reported_ns = 0u64
+    let Some(plan) = plan_desk_poll(desk, 100u64) else {
+        fail("expected walk report plan")
+    }
+    let Some(report_plan) = view plan.report else {
+        fail("expected report plan")
+    }
+    let WalkOnly(walk) = view report_plan.reg else {
+        fail("expected WalkOnly plan")
+    }
+    assert(!walk.all)
+    mark_desk_poll_started(mut desk, plan, 100u64)
+    ask_again(mut desk, true)
+    assert(desk.registration_all)
+    assert(desk.registration.sweep.owed)
+    apply_desk_poll(
+        clock,
+        mut hub,
+        0u64,
+        mut desk,
+        DeskPollOutcome(
+            needs: None,
+            horizon: None,
+            report: Some(ReportOutcome(
+                reg: Some(WalkOffer(all: false, row: mock_reg_row("beta", 1u64))),
+                stream: None,
+            )),
+            frames: list.new(),
+        ),
+    )
+    assert(desk.registration.sweep.due)
+    assert(!desk.registration.sweep.owed)
+    assert(desk.registration_all)
+    let Some(WalkRegistration(offer)) = view desk.pending else {
+        fail("expected WalkRegistration pending")
+    }
+    assert(offer.key == GroupRegistration("beta"))
+
+    // Case 2: Fallback walk (all == false) without mid-poll ask_again ends cleanly.
+    let mut fallback_desk = open_desk(2u64)
+    fallback_desk.registration_due = false
+    fallback_desk.registration.sweep = Sweep(due: true, owed: false)
+    fallback_desk.registration.cursor = Some(GroupRegistration("alpha"))
+    fallback_desk.registration_all = false
+    fallback_desk.reported_ns = 0u64
+    let Some(fb_plan) = plan_desk_poll(fallback_desk, 100u64) else {
+        fail("expected fallback plan")
+    }
+    mark_desk_poll_started(mut fallback_desk, fb_plan, 100u64)
+    apply_desk_poll(
+        clock,
+        mut hub,
+        0u64,
+        mut fallback_desk,
+        DeskPollOutcome(
+            needs: None,
+            horizon: None,
+            report: Some(ReportOutcome(
+                reg: Some(WalkOffer(all: false, row: mock_reg_row("beta", 1u64))),
+                stream: None,
+            )),
+            frames: list.new(),
+        ),
+    )
+    assert(!fallback_desk.registration.sweep.due)
+    assert(!fallback_desk.registration_all)
+
+    // Case 3: RegDueDone arriving mid-poll is never clobbered by DueOffer or WalkOffer.
+    let mut reg_desk = open_desk(2u64)
+    let Some(reg_plan) = plan_desk_poll(reg_desk, 200u64) else {
+        fail("expected initial reg plan")
+    }
+    mark_desk_poll_started(mut reg_desk, reg_plan, 200u64)
+    assert(!reg_desk.registration_due)
+    apply_reg_due_done(mut hub, 0u64, mut reg_desk, Some((77u64, mock_reg_row("mid-due", 2u64))))
+    apply_desk_poll(
+        clock,
+        mut hub,
+        0u64,
+        mut reg_desk,
+        DeskPollOutcome(
+            needs: None,
+            horizon: None,
+            report: Some(ReportOutcome(
+                reg: Some(DueOffer(11u64, mock_reg_row("stale-due", 1u64))),
+                stream: None,
+            )),
+            frames: list.new(),
+        ),
+    )
+    assert(reg_desk.registration_due)
+    let Some(DueRegistration(kept_seq, kept_offer)) = view reg_desk.pending else {
+        fail("mid-poll RegDueDone disappeared after DueOffer")
+    }
+    assert(kept_seq == 77u64 && kept_offer.key == GroupRegistration("mid-due"))
+    apply_desk_poll(
+        clock,
+        mut hub,
+        0u64,
+        mut reg_desk,
+        DeskPollOutcome(
+            needs: None,
+            horizon: None,
+            report: Some(ReportOutcome(
+                reg: Some(WalkOffer(all: true, row: mock_reg_row("stale-walk", 1u64))),
+                stream: None,
+            )),
+            frames: list.new(),
+        ),
+    )
+    let Some(DueRegistration(still_seq, still_offer)) = view reg_desk.pending else {
+        fail("mid-poll RegDueDone disappeared after WalkOffer")
+    }
+    assert(still_seq == 77u64 && still_offer.key == GroupRegistration("mid-due"))
+
+    // Case 4: Mid-poll ask_again(true) is preserved across DueEmpty.
+    let mut empty_desk = open_desk(2u64)
+    empty_desk.registration.sweep = Sweep(due: false, owed: false)
+    let Some(empty_plan) = plan_desk_poll(empty_desk, 300u64) else {
+        fail("expected DueOnly plan")
+    }
+    mark_desk_poll_started(mut empty_desk, empty_plan, 300u64)
+    assert(!empty_desk.registration_due)
+    ask_again(mut empty_desk, true)
+    assert(empty_desk.registration_due)
+    apply_desk_poll(
+        clock,
+        mut hub,
+        0u64,
+        mut empty_desk,
+        DeskPollOutcome(
+            needs: None,
+            horizon: None,
+            report: Some(ReportOutcome(reg: Some(DueEmpty), stream: None)),
+            frames: list.new(),
+        ),
+    )
+    assert(empty_desk.registration_due)
+    Ok(())
 }

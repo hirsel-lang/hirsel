@@ -49,38 +49,6 @@ fn parse_batch(text: String) -> Option[u64] {
     Some(count)
 }
 
-fn send_wants(
-    n: Net,
-    c: Clock,
-    mut hub: host_links.HostLinks,
-    controller: u64,
-    window: u64,
-    mut wants: List[InFlight],
-) waits {
-    let mut after = max_want_seq(wants)
-    while list.len(wants) < window {
-        let Some(
-            PlaceNeedAnswer(Some((seq, take want))),
-        ) = ask_host(n, c, PlaceNeedAsk(after)) else {
-            return
-        }
-        if seq > after {
-            after = seq
-        }
-        list.push(
-            mut wants,
-            InFlight(
-                seq,
-                request: clone(want.request),
-                place: want.place,
-                want: clone(want),
-                sent_ns: host.mono_ns(c),
-            ),
-        )
-        live.send_stream(mut hub, controller, PlaceAsk(take want))
-    }
-}
-
 fn resend_wants(
     c: Clock,
     mut hub: host_links.HostLinks,
@@ -95,6 +63,21 @@ fn resend_wants(
             live.send_stream(mut hub, controller, PlaceAsk(clone(wants[i].want)))
         }
         i += 1
+    }
+}
+
+fn resend_horizon(c: Clock, mut hub: host_links.HostLinks, controller: u64, mut desk: Desk) {
+    let resend: Option[(u64, List[Bytes])] = match desk.horizon_flight {
+        None => None,
+        Some((req_id, scopes, sent_ns)) => if host.mono_ns(c) - sent_ns >= PLACE_RESEND_NS {
+            Some((req_id, clone(scopes)))
+        } else {
+            None
+        },
+    }
+    if let Some((req_id, take scopes)) = take resend {
+        desk.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
+        live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
     }
 }
 
@@ -123,6 +106,28 @@ fn swept(mut s: Sweep, found: bool, ended: bool) {
     }
 }
 
+type CursorSweep[C] {
+    sweep: Sweep,
+    cursor: Option[C],
+}
+
+fn cursor_sweep[C]() -> CursorSweep[C] {
+    CursorSweep(sweep: sweep(), cursor: None)
+}
+
+fn cursor_sweep_again[C](mut s: CursorSweep[C]) {
+    sweep_again(mut s.sweep, option.is_some(s.cursor))
+}
+
+fn cursor_swept[C](mut s: CursorSweep[C], found: bool, take next: Option[C]) {
+    swept(mut s.sweep, found, option.is_none(next))
+    s.cursor = take next
+}
+
+type PendingRegistration =
+    DueRegistration(u64, live.RegistrationOffer)
+    | WalkRegistration(live.RegistrationOffer)
+
 /// What the link still has to ask its host, and what it waits on the controller for.
 type Desk {
     window: u64,
@@ -131,25 +136,19 @@ type Desk {
     want_more: bool,
     approval: Sweep,
     execution: Sweep,
-    fork_seat: Sweep,
-    fork_seat_cursor: Option[Bytes],
-    fork_source: Sweep,
-    fork_source_cursor: Option[Bytes],
-    cut_pin: Sweep,
-    cut_pin_cursor: Option[Bytes],
+    fork_seat: CursorSweep[Bytes],
+    fork_source: CursorSweep[Bytes],
+    cut_pin: CursorSweep[Bytes],
     places: Sweep,
     release: Sweep,
     needs_ns: u64,
     horizon: bool,
     horizon_flight: Option[(u64, List[Bytes], u64)],
-    stream: Sweep,
-    stream_cursor: u64,
+    stream: CursorSweep[u64],
     registration_due: bool,
-    registration: Sweep,
+    registration: CursorSweep[platform.operator.RegistrationKey],
     registration_all: bool,
-    cursor: Option[platform.operator.RegistrationKey],
-    pending: Option[live.RegistrationOffer],
-    pending_due: Option[u64],
+    pending: Option[PendingRegistration],
     reported_ns: u64,
 }
 
@@ -161,25 +160,19 @@ fn open_desk(window: u64) -> Desk {
         want_more: true,
         approval: sweep(),
         execution: sweep(),
-        fork_seat: sweep(),
-        fork_seat_cursor: None,
-        fork_source: sweep(),
-        fork_source_cursor: None,
-        cut_pin: sweep(),
-        cut_pin_cursor: None,
+        fork_seat: cursor_sweep(),
+        fork_source: cursor_sweep(),
+        cut_pin: cursor_sweep(),
         places: sweep(),
         release: sweep(),
         needs_ns: 0u64,
         horizon: true,
         horizon_flight: None,
-        stream: sweep(),
-        stream_cursor: 0u64,
+        stream: cursor_sweep(),
         registration_due: true,
-        registration: sweep(),
+        registration: cursor_sweep(),
         registration_all: true,
-        cursor: None,
         pending: None,
-        pending_due: None,
         reported_ns: 0u64,
     )
 }
@@ -199,11 +192,11 @@ fn ask_again(mut d: Desk, changed: bool) {
     sweep_again(mut d.execution, false)
     sweep_again(mut d.places, false)
     sweep_again(mut d.release, false)
-    sweep_again(mut d.fork_seat, option.is_some(d.fork_seat_cursor))
-    sweep_again(mut d.fork_source, option.is_some(d.fork_source_cursor))
-    sweep_again(mut d.cut_pin, option.is_some(d.cut_pin_cursor))
-    sweep_again(mut d.stream, d.stream_cursor != 0u64)
-    sweep_again(mut d.registration, changed && option.is_some(d.cursor))
+    cursor_sweep_again(mut d.fork_seat)
+    cursor_sweep_again(mut d.fork_source)
+    cursor_sweep_again(mut d.cut_pin)
+    cursor_sweep_again(mut d.stream)
+    sweep_again(mut d.registration.sweep, changed && option.is_some(d.registration.cursor))
     d.registration_all = d.registration_all || changed
 }
 
@@ -252,9 +245,9 @@ fn desk_due_at(d: Desk, now: u64) -> Option[u64] {
     let needs_due = d.want_more
         || d.approval.due
         || d.execution.due
-        || d.fork_seat.due
-        || d.fork_source.due
-        || d.cut_pin.due
+        || d.fork_seat.sweep.due
+        || d.fork_source.sweep.due
+        || d.cut_pin.sweep.due
         || d.places.due
         || d.release.due
     if needs_due {
@@ -286,7 +279,10 @@ fn desk_due_at(d: Desk, now: u64) -> Option[u64] {
             },
         )
     }
-    if d.registration_due || d.registration.due || d.stream.due || option.is_some(d.pending) {
+    if d.registration_due
+        || d.registration.sweep.due
+        || d.stream.sweep.due
+        || option.is_some(d.pending) {
         let at = if d.reported_ns == 0u64 {
             now
         } else {
@@ -316,278 +312,66 @@ fn want_answered(mut wants: List[InFlight], place: u64) -> bool {
     found
 }
 
-fn ask_needs(n: Net, c: Clock, mut hub: host_links.HostLinks, controller: u64, mut d: Desk) waits {
-    if d.want_more {
-        d.want_more = false
-        send_wants(n, c, mut hub, controller, d.window, mut d.wants)
-    }
-    if d.approval.due {
-        let mut found = false
-        if let Some(
-            ExecutionApprovalNeedAnswer(Some(take body)),
-        ) = ask_host(n, c, ExecutionApprovalNeedAsk) {
-            found = true
-            live.send_stream(mut hub, controller, ExecutionCandidateAsk(take body))
-        }
-        swept(mut d.approval, found, true)
-    }
-    if d.execution.due {
-        let mut found = false
-        if let Some(ExecutionNeedAnswer(Some(take body))) = ask_host(n, c, ExecutionNeedAsk) {
-            found = true
-            live.send_stream(mut hub, controller, ExecutionAsk(take body))
-        }
-        swept(mut d.execution, found, true)
-    }
-    if d.fork_seat.due {
-        let mut found = false
-        let mut after: Option[Bytes] = None
-        if let Some(
-            ForkSeatNeedAnswer(next, cursor),
-        ) = ask_host(n, c, ForkSeatNeedAsk(clone(d.fork_seat_cursor))) {
-            after = take cursor
-            if let Some(take work) = take next {
-                found = true
-                let frame: live.Wire = match take work {
-                    ReserveNumber(take q, take sig) => ReserveForkWant(take q, take sig),
-                    WithdrawNumber(
-                        take q,
-                        take proof,
-                        take sig,
-                    ) => AbortFork(take q, take proof, take sig),
-                    InspectNumber(take body, take sig) => InspectFork(take body, take sig),
-                    FinishNumber(take body, take sig) => FinishFork(take body, take sig),
-                }
-                live.send_stream(mut hub, controller, take frame)
-            }
-        }
-        swept(mut d.fork_seat, found, option.is_none(after))
-        d.fork_seat_cursor = take after
-    }
-    if d.fork_source.due {
-        let mut found = false
-        let mut after: Option[Bytes] = None
-        if let Some(
-            ForkSourceNeedAnswer(next, cursor),
-        ) = ask_host(n, c, ForkSourceNeedAsk(clone(d.fork_source_cursor))) {
-            after = take cursor
-            if let Some((take query, take sig)) = take next {
-                found = true
-                live.send_stream(mut hub, controller, ForkSourceAsk(take query, take sig))
-            }
-        }
-        swept(mut d.fork_source, found, option.is_none(after))
-        d.fork_source_cursor = take after
-    }
-    if d.cut_pin.due {
-        let mut found = false
-        let mut after: Option[Bytes] = None
-        if let Some(
-            CutPinNeedAnswer(next, cursor),
-        ) = ask_host(n, c, CutPinNeedAsk(clone(d.cut_pin_cursor))) {
-            after = take cursor
-            if let Some((take query, take sig)) = take next {
-                found = true
-                live.send_stream(mut hub, controller, CutPinAsk(take query, take sig))
-            }
-        }
-        swept(mut d.cut_pin, found, option.is_none(after))
-        d.cut_pin_cursor = take after
-    }
-    if d.places.due {
-        let mut places_after = 0u64
-        for _ in 0u64 .. d.window {
-            let Some(
-                PlacesNeedAnswer(Some((seq, take ask, take sig))),
-            ) = ask_host(n, c, PlacesNeedAsk(places_after)) else {
-                break
-            }
-            places_after = seq
-            live.send_stream(mut hub, controller, PlacesAskFrame(take ask, take sig))
-        }
-        swept(mut d.places, places_after != 0u64, true)
-    }
-    if d.release.due {
-        let mut found = false
-        if let Some(
-            HorizonReleaseNeedAnswer(Some(take release)),
-        ) = ask_host(n, c, HorizonReleaseNeedAsk) {
-            found = true
-            live.send_stream(mut hub, controller, HorizonReleaseAsk(take release))
-        }
-        swept(mut d.release, found, true)
-    }
-}
-
-fn ask_horizon(
-    n: Net,
-    c: Clock,
-    mut hub: host_links.HostLinks,
-    controller: u64,
-    mut d: Desk,
-) waits {
-    let resend: Option[(u64, List[Bytes])] = match d.horizon_flight {
-        None => None,
-        Some((req_id, scopes, sent_ns)) => if host.mono_ns(c) - sent_ns >= PLACE_RESEND_NS {
-            Some((req_id, clone(scopes)))
-        } else {
-            None
-        },
-    }
-    if let Some((req_id, take scopes)) = take resend {
-        d.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
-        live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
-    } else if d.horizon && option.is_none(d.horizon_flight) {
-        d.horizon = false
-        if let Some(
-            HorizonTimeNeedAnswer(Some((req_id, take scopes))),
-        ) = ask_host(n, c, HorizonTimeNeedAsk) {
-            d.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
-            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
-        }
-    }
-}
-
-fn ask_registrations(
-    n: Net,
-    c: Clock,
-    mut hub: host_links.HostLinks,
-    controller: u64,
-    mut d: Desk,
-) waits {
-    if option.is_none(d.pending) && d.registration_due {
-        d.registration_due = false
-        if let Some(
-            RegistrationDueAnswer(Some((seq, due_row))),
-        ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
-            d.registration_due = true
-            d.pending = Some(live.offer_registration(due_row))
-            d.pending_due = Some(seq)
-        }
-    }
-    if option.is_none(d.pending) && d.registration.due {
-        let mut ended = !d.registration_all
-        match ask_host(n, c, RegistrationAsk(clone(d.cursor))) {
-            Some(RegistrationAnswer(Some(row_offer))) => {
-                d.pending = Some(live.offer_registration(row_offer))
-            },
-            _ => {
-                d.cursor = None
-                ended = true
-            },
-        }
-        swept(mut d.registration, false, ended)
-        d.registration_all = d.registration_all && d.registration.due
-    }
-    if let Some(offer) = view d.pending {
-        live.send_registration(mut hub, controller, offer)
-    }
-}
-
-fn ask_streams(
-    n: Net,
-    c: Clock,
-    mut hub: host_links.HostLinks,
-    controller: u64,
-    mut d: Desk,
-) waits {
-    if !d.stream.due {
-        return
-    }
-    let mut found = false
-    d.stream_cursor = match ask_host(n, c, StreamNeedAsk(d.stream_cursor)) {
-        Some(StreamNeedAnswer(got, next_cursor)) => {
-            if let Some(take request) = take got {
-                found = true
-                live.send_stream(mut hub, controller, StreamAsk(take request))
-            }
-            next_cursor
-        },
-        _ => 0u64,
-    }
-    swept(mut d.stream, found, d.stream_cursor == 0u64)
-}
-
-/// Asks the host every question that is due, and sends again what the controller
-/// has not answered in time.
-fn ask_host_due(
-    n: Net,
-    c: Clock,
-    mut hub: host_links.HostLinks,
-    controller: u64,
-    mut d: Desk,
-) waits {
-    ask_horizon(n, c, mut hub, controller, mut d)
-    resend_wants(c, mut hub, controller, mut d.wants)
-    if d.needs_ns == 0u64 || host.mono_ns(c) - d.needs_ns >= PLACE_RESEND_NS {
-        d.needs_ns = host.mono_ns(c)
-        ask_needs(n, c, mut hub, controller, mut d)
-    }
-    if d.reported_ns == 0u64 || host.mono_ns(c) - d.reported_ns >= REPORT_NS {
-        d.reported_ns = host.mono_ns(c)
-        ask_registrations(n, c, mut hub, controller, mut d)
-        ask_streams(n, c, mut hub, controller, mut d)
-    }
-}
-
-type DeskPollReq: send {
-    do_needs: bool,
-    do_horizon: bool,
-    do_report: bool,
-    want_more: bool,
-    want_after: u64,
-    want_room: u64,
+type NeedsPlan: send {
+    wants: Option[(u64, u64)],
     approval: bool,
     execution: bool,
-    fork_seat: bool,
-    fork_seat_cursor: Option[Bytes],
-    fork_source: bool,
-    fork_source_cursor: Option[Bytes],
-    cut_pin: bool,
-    cut_pin_cursor: Option[Bytes],
-    places: bool,
-    places_window: u64,
+    fork_seat: Option[Option[Bytes]],
+    fork_source: Option[Option[Bytes]],
+    cut_pin: Option[Option[Bytes]],
+    places: Option[u64],
     release: bool,
-    registration_due: bool,
-    registration: bool,
-    registration_all: bool,
-    registration_cursor: Option[platform.operator.RegistrationKey],
-    has_pending_reg: bool,
-    stream: bool,
-    stream_cursor: u64,
 }
 
-type DeskPollRes: send {
-    do_needs: bool,
-    do_horizon: bool,
-    do_report: bool,
+type RegWalkPlan: send {
+    all: bool,
+    cursor: Option[platform.operator.RegistrationKey],
+}
+
+type RegPollPlan: send = NoRegPoll | DueOnly | WalkOnly(RegWalkPlan) | DueThenWalk(RegWalkPlan)
+
+type ReportPlan: send {
+    reg: RegPollPlan,
+    stream: Option[u64],
+}
+
+type DeskPollPlan: send {
+    needs: Option[NeedsPlan],
+    horizon: bool,
+    report: Option[ReportPlan],
+}
+
+type CursorSweepOutcome[C: send]: send {
+    found: bool,
+    cursor: Option[C],
+}
+
+type NeedsOutcome: send {
     wants: List[(u64, platform.operator.PlaceWant)],
-    approval_ran: bool,
-    approval_found: bool,
-    execution_ran: bool,
-    execution_found: bool,
-    fork_seat_ran: bool,
-    fork_seat_found: bool,
-    fork_seat_cursor: Option[Bytes],
-    fork_source_ran: bool,
-    fork_source_found: bool,
-    fork_source_cursor: Option[Bytes],
-    cut_pin_ran: bool,
-    cut_pin_found: bool,
-    cut_pin_cursor: Option[Bytes],
-    places_ran: bool,
-    places_found: bool,
-    release_ran: bool,
-    release_found: bool,
-    horizon_need: Option[(u64, List[Bytes])],
-    reg_due_ran: bool,
-    reg_due: Option[(u64, platform.operator.RegistrationRow)],
-    reg_ran: bool,
-    reg_row: Option[platform.operator.RegistrationRow],
-    reg_all: bool,
-    stream_ran: bool,
-    stream_found: bool,
-    stream_cursor: u64,
+    approval: Option[bool],
+    execution: Option[bool],
+    fork_seat: Option[CursorSweepOutcome[Bytes]],
+    fork_source: Option[CursorSweepOutcome[Bytes]],
+    cut_pin: Option[CursorSweepOutcome[Bytes]],
+    places: Option[bool],
+    release: Option[bool],
+}
+
+type RegPollOutcome: send =
+    DueOffer(u64, platform.operator.RegistrationRow)
+    | DueEmpty
+    | WalkOffer(all: bool, row: platform.operator.RegistrationRow)
+    | WalkEmpty(all: bool)
+
+type ReportOutcome: send {
+    reg: Option[RegPollOutcome],
+    stream: Option[CursorSweepOutcome[u64]],
+}
+
+type DeskPollOutcome: send {
+    needs: Option[NeedsOutcome],
+    horizon: Option[(u64, List[Bytes])],
+    report: Option[ReportOutcome],
     frames: List[live.Wire],
 }
 
@@ -604,7 +388,7 @@ type HostIpcJob: send =
     | AskMove(u64, live.Order, Bytes, Bytes)
     | AskAssign(u64, live.Order, Bytes)
     | AskWantRefill(u64, u64)
-    | AskDeskPoll(DeskPollReq)
+    | AskDeskPoll(DeskPollPlan)
 
 type HostIpcResult: send =
     PollNodeDone(u64, u64, Option[platform.operator.Node])
@@ -618,7 +402,7 @@ type HostIpcResult: send =
     | MoveDone(u64, u64, bool)
     | AssignDone(u64, u64, Option[live.Outcome])
     | WantRefillDone(List[(u64, platform.operator.PlaceWant)])
-    | DeskPollDone(DeskPollRes)
+    | DeskPollDone(DeskPollOutcome)
 
 const HOST_JOB_QUEUE_LIMIT: u64 = 1024u64
 
@@ -702,116 +486,311 @@ fn try_send_poll_host_job(mut q: HostJobQueue, take job: HostIpcJob) -> bool {
     }
 }
 
-fn run_desk_poll(n: Net, c: Clock, take req: DeskPollReq) -> DeskPollRes waits {
-    let mut frames: List[live.Wire] = list.new()
+fn fetch_wants(
+    n: Net,
+    c: Clock,
+    after0: u64,
+    room: u64,
+) -> List[(u64, platform.operator.PlaceWant)] waits {
     let mut wants: List[(u64, platform.operator.PlaceWant)] = list.new()
-    let mut approval_found = false
-    let mut execution_found = false
-    let mut fork_seat_found = false
-    let mut fork_seat_cursor: Option[Bytes] = None
-    let mut fork_source_found = false
-    let mut fork_source_cursor: Option[Bytes] = None
-    let mut cut_pin_found = false
-    let mut cut_pin_cursor: Option[Bytes] = None
-    let mut places_found = false
-    let mut release_found = false
-    if req.do_needs {
-        if req.want_more && req.want_room > 0u64 {
-            let mut after = req.want_after
-            let mut left = req.want_room
-            while left > 0u64 {
-                let Some(
-                    PlaceNeedAnswer(Some((seq, take want))),
-                ) = ask_host(n, c, PlaceNeedAsk(after)) else {
-                    break
-                }
-                if seq > after {
-                    after = seq
-                }
-                list.push(mut wants, (seq, take want))
-                left -= 1u64
-            }
+    let mut after = after0
+    let mut left = room
+    while left > 0u64 {
+        let Some(
+            PlaceNeedAnswer(Some((seq, take want))),
+        ) = ask_host(n, c, PlaceNeedAsk(after)) else {
+            break
         }
-        if req.approval {
-            if let Some(
-                ExecutionApprovalNeedAnswer(Some(take body)),
-            ) = ask_host(n, c, ExecutionApprovalNeedAsk) {
-                approval_found = true
-                list.push(mut frames, ExecutionCandidateAsk(take body))
-            }
+        if seq > after {
+            after = seq
         }
-        if req.execution {
-            if let Some(ExecutionNeedAnswer(Some(take body))) = ask_host(n, c, ExecutionNeedAsk) {
-                execution_found = true
-                list.push(mut frames, ExecutionAsk(take body))
+        list.push(mut wants, (seq, take want))
+        left -= 1u64
+    }
+    take wants
+}
+
+fn plan_desk_poll(desk: Desk, now: u64) -> Option[DeskPollPlan] {
+    let horizon = desk.horizon && option.is_none(desk.horizon_flight)
+    let needs_any = desk.want_more
+        || desk.approval.due
+        || desk.execution.due
+        || desk.fork_seat.sweep.due
+        || desk.fork_source.sweep.due
+        || desk.cut_pin.sweep.due
+        || desk.places.due
+        || desk.release.due
+    let needs = if needs_any && (desk.needs_ns == 0u64 || now - desk.needs_ns >= PLACE_RESEND_NS) {
+        let wants = if desk.want_more {
+            let room = if list.len(desk.wants) < desk.window {
+                desk.window - list.len(desk.wants)
+            } else {
+                0u64
             }
+            Some((max_want_seq(desk.wants), room))
+        } else {
+            None
         }
-        if req.fork_seat {
-            if let Some(
-                ForkSeatNeedAnswer(next, cursor),
-            ) = ask_host(n, c, ForkSeatNeedAsk(clone(req.fork_seat_cursor))) {
-                fork_seat_cursor = take cursor
-                if let Some(take work) = take next {
-                    fork_seat_found = true
-                    let frame: live.Wire = match take work {
-                        ReserveNumber(take q, take sig) => ReserveForkWant(take q, take sig),
-                        WithdrawNumber(
-                            take q,
-                            take proof,
-                            take sig,
-                        ) => AbortFork(take q, take proof, take sig),
-                        InspectNumber(take body, take sig) => InspectFork(take body, take sig),
-                        FinishNumber(take body, take sig) => FinishFork(take body, take sig),
-                    }
-                    list.push(mut frames, take frame)
-                }
-            }
+        Some(NeedsPlan(
+            wants,
+            approval: desk.approval.due,
+            execution: desk.execution.due,
+            fork_seat: if desk.fork_seat.sweep.due {
+                Some(clone(desk.fork_seat.cursor))
+            } else {
+                None
+            },
+            fork_source: if desk.fork_source.sweep.due {
+                Some(clone(desk.fork_source.cursor))
+            } else {
+                None
+            },
+            cut_pin: if desk.cut_pin.sweep.due {
+                Some(clone(desk.cut_pin.cursor))
+            } else {
+                None
+            },
+            places: if desk.places.due {
+                Some(desk.window)
+            } else {
+                None
+            },
+            release: desk.release.due,
+        ))
+    } else {
+        None
+    }
+    let report_any = desk.registration_due
+        || desk.registration.sweep.due
+        || desk.stream.sweep.due
+        || option.is_some(desk.pending)
+    let report = if report_any
+        && (desk.reported_ns == 0u64 || now - desk.reported_ns >= REPORT_NS) {
+        let reg = if option.is_some(desk.pending) {
+            NoRegPoll
+        } else if desk.registration_due && desk.registration.sweep.due {
+            DueThenWalk(RegWalkPlan(
+                all: desk.registration_all,
+                cursor: clone(desk.registration.cursor),
+            ))
+        } else if desk.registration_due {
+            DueOnly
+        } else if desk.registration.sweep.due {
+            WalkOnly(RegWalkPlan(
+                all: desk.registration_all,
+                cursor: clone(desk.registration.cursor),
+            ))
+        } else {
+            NoRegPoll
         }
-        if req.fork_source {
-            if let Some(
-                ForkSourceNeedAnswer(next, cursor),
-            ) = ask_host(n, c, ForkSourceNeedAsk(clone(req.fork_source_cursor))) {
-                fork_source_cursor = take cursor
-                if let Some((take query, take sig)) = take next {
-                    fork_source_found = true
-                    list.push(mut frames, ForkSourceAsk(take query, take sig))
-                }
-            }
-        }
-        if req.cut_pin {
-            if let Some(
-                CutPinNeedAnswer(next, cursor),
-            ) = ask_host(n, c, CutPinNeedAsk(clone(req.cut_pin_cursor))) {
-                cut_pin_cursor = take cursor
-                if let Some((take query, take sig)) = take next {
-                    cut_pin_found = true
-                    list.push(mut frames, CutPinAsk(take query, take sig))
-                }
-            }
-        }
-        if req.places {
-            let mut places_after = 0u64
-            for _ in 0u64 .. req.places_window {
-                let Some(
-                    PlacesNeedAnswer(Some((seq, take ask, take sig))),
-                ) = ask_host(n, c, PlacesNeedAsk(places_after)) else {
-                    break
-                }
-                places_after = seq
-                list.push(mut frames, PlacesAskFrame(take ask, take sig))
-            }
-            places_found = places_after != 0u64
-        }
-        if req.release {
-            if let Some(
-                HorizonReleaseNeedAnswer(Some(take release)),
-            ) = ask_host(n, c, HorizonReleaseNeedAsk) {
-                release_found = true
-                list.push(mut frames, HorizonReleaseAsk(take release))
-            }
+        Some(ReportPlan(
+            reg,
+            stream: if desk.stream.sweep.due {
+                Some(option.unwrap_or(desk.stream.cursor, 0u64))
+            } else {
+                None
+            },
+        ))
+    } else {
+        None
+    }
+    if option.is_none(needs) && !horizon && option.is_none(report) {
+        return None
+    }
+    Some(DeskPollPlan(needs: take needs, horizon, report: take report))
+}
+
+fn mark_desk_poll_started(mut desk: Desk, plan: DeskPollPlan, now: u64) {
+    if plan.horizon {
+        desk.horizon = false
+    }
+    if let Some(needs) = view plan.needs {
+        desk.needs_ns = now
+        if option.is_some(needs.wants) {
+            desk.want_more = false
         }
     }
-    let horizon_need = if req.do_horizon {
+    if let Some(report) = view plan.report {
+        desk.reported_ns = now
+        match view report.reg {
+            DueOnly | DueThenWalk(_) => {
+                desk.registration_due = false
+            },
+            NoRegPoll | WalkOnly(_) => (),
+        }
+    }
+}
+
+fn dispatch_desk_poll(mut host_jobs: HostJobQueue, mut desk: Desk, now: u64) -> bool {
+    let Some(plan) = plan_desk_poll(desk, now) else {
+        return false
+    }
+    if !try_send_poll_host_job(mut host_jobs, AskDeskPoll(clone(plan))) {
+        return false
+    }
+    mark_desk_poll_started(mut desk, plan, now)
+    true
+}
+
+fn run_desk_poll(n: Net, c: Clock, take plan: DeskPollPlan) -> DeskPollOutcome waits {
+    let DeskPollPlan(
+        needs: take plan_needs,
+        horizon: plan_horizon,
+        report: take plan_report,
+    ) = take plan
+    let mut frames: List[live.Wire] = list.new()
+    let needs = match take plan_needs {
+        Some(take req) => {
+            let NeedsPlan(
+                wants: req_wants,
+                approval: req_approval,
+                execution: req_execution,
+                fork_seat: take req_fork_seat,
+                fork_source: take req_fork_source,
+                cut_pin: take req_cut_pin,
+                places: req_places,
+                release: req_release,
+            ) = take req
+            let wants = match req_wants {
+                Some((after, room)) => fetch_wants(n, c, after, room),
+                None => list.new(),
+            }
+            let approval = if req_approval {
+                let mut found = false
+                if let Some(
+                    ExecutionApprovalNeedAnswer(Some(take body)),
+                ) = ask_host(n, c, ExecutionApprovalNeedAsk) {
+                    found = true
+                    list.push(mut frames, ExecutionCandidateAsk(take body))
+                }
+                Some(found)
+            } else {
+                None
+            }
+            let execution = if req_execution {
+                let mut found = false
+                if let Some(
+                    ExecutionNeedAnswer(Some(take body)),
+                ) = ask_host(n, c, ExecutionNeedAsk) {
+                    found = true
+                    list.push(mut frames, ExecutionAsk(take body))
+                }
+                Some(found)
+            } else {
+                None
+            }
+            let fork_seat = match take req_fork_seat {
+                Some(take cursor) => {
+                    let mut found = false
+                    let mut next_cursor: Option[Bytes] = None
+                    if let Some(
+                        ForkSeatNeedAnswer(next, after),
+                    ) = ask_host(n, c, ForkSeatNeedAsk(take cursor)) {
+                        next_cursor = take after
+                        if let Some(take work) = take next {
+                            found = true
+                            let frame: live.Wire = match take work {
+                                ReserveNumber(
+                                    take q,
+                                    take sig,
+                                ) => ReserveForkWant(take q, take sig),
+                                WithdrawNumber(
+                                    take q,
+                                    take proof,
+                                    take sig,
+                                ) => AbortFork(take q, take proof, take sig),
+                                InspectNumber(
+                                    take body,
+                                    take sig,
+                                ) => InspectFork(take body, take sig),
+                                FinishNumber(
+                                    take body,
+                                    take sig,
+                                ) => FinishFork(take body, take sig),
+                            }
+                            list.push(mut frames, take frame)
+                        }
+                    }
+                    Some(CursorSweepOutcome(found, cursor: take next_cursor))
+                },
+                None => None,
+            }
+            let fork_source = match take req_fork_source {
+                Some(take cursor) => {
+                    let mut found = false
+                    let mut next_cursor: Option[Bytes] = None
+                    if let Some(
+                        ForkSourceNeedAnswer(next, after),
+                    ) = ask_host(n, c, ForkSourceNeedAsk(take cursor)) {
+                        next_cursor = take after
+                        if let Some((take query, take sig)) = take next {
+                            found = true
+                            list.push(mut frames, ForkSourceAsk(take query, take sig))
+                        }
+                    }
+                    Some(CursorSweepOutcome(found, cursor: take next_cursor))
+                },
+                None => None,
+            }
+            let cut_pin = match take req_cut_pin {
+                Some(take cursor) => {
+                    let mut found = false
+                    let mut next_cursor: Option[Bytes] = None
+                    if let Some(
+                        CutPinNeedAnswer(next, after),
+                    ) = ask_host(n, c, CutPinNeedAsk(take cursor)) {
+                        next_cursor = take after
+                        if let Some((take query, take sig)) = take next {
+                            found = true
+                            list.push(mut frames, CutPinAsk(take query, take sig))
+                        }
+                    }
+                    Some(CursorSweepOutcome(found, cursor: take next_cursor))
+                },
+                None => None,
+            }
+            let places = match req_places {
+                Some(window) => {
+                    let mut places_after = 0u64
+                    for _ in 0u64 .. window {
+                        let Some(
+                            PlacesNeedAnswer(Some((seq, take ask, take sig))),
+                        ) = ask_host(n, c, PlacesNeedAsk(places_after)) else {
+                            break
+                        }
+                        places_after = seq
+                        list.push(mut frames, PlacesAskFrame(take ask, take sig))
+                    }
+                    Some(places_after != 0u64)
+                },
+                None => None,
+            }
+            let release = if req_release {
+                let mut found = false
+                if let Some(
+                    HorizonReleaseNeedAnswer(Some(take release)),
+                ) = ask_host(n, c, HorizonReleaseNeedAsk) {
+                    found = true
+                    list.push(mut frames, HorizonReleaseAsk(take release))
+                }
+                Some(found)
+            } else {
+                None
+            }
+            Some(NeedsOutcome(
+                wants: take wants,
+                approval,
+                execution,
+                fork_seat: take fork_seat,
+                fork_source: take fork_source,
+                cut_pin: take cut_pin,
+                places,
+                release,
+            ))
+        },
+        None => None,
+    }
+    let horizon = if plan_horizon {
         match ask_host(n, c, HorizonTimeNeedAsk) {
             Some(HorizonTimeNeedAnswer(Some((req_id, take scopes)))) => Some((req_id, take scopes)),
             _ => None,
@@ -819,79 +798,177 @@ fn run_desk_poll(n: Net, c: Clock, take req: DeskPollReq) -> DeskPollRes waits {
     } else {
         None
     }
-    let mut reg_due_ran = false
-    let mut reg_due: Option[(u64, platform.operator.RegistrationRow)] = None
-    let mut reg_ran = false
-    let mut reg_row: Option[platform.operator.RegistrationRow] = None
-    let mut stream_ran = false
-    let mut stream_found = false
-    let mut stream_cursor = 0u64
-    if req.do_report {
-        let mut has_pending = req.has_pending_reg
-        if !has_pending && req.registration_due {
-            reg_due_ran = true
-            if let Some(
-                RegistrationDueAnswer(Some((seq, due_row))),
-            ) = ask_host(n, c, RegistrationDueAsk(0u64)) {
-                reg_due = Some((seq, take due_row))
-                has_pending = true
-            }
-        }
-        if !has_pending && req.registration {
-            reg_ran = true
-            if let Some(
-                RegistrationAnswer(Some(row_offer)),
-            ) = ask_host(n, c, RegistrationAsk(clone(req.registration_cursor))) {
-                reg_row = Some(take row_offer)
-            }
-        }
-        if req.stream {
-            stream_ran = true
-            stream_cursor = match ask_host(n, c, StreamNeedAsk(req.stream_cursor)) {
-                Some(StreamNeedAnswer(got, next_cursor)) => {
-                    if let Some(take request) = take got {
-                        stream_found = true
-                        list.push(mut frames, StreamAsk(take request))
-                    }
-                    next_cursor
+    let report = match take plan_report {
+        Some(take req) => {
+            let ReportPlan(reg: take req_reg, stream: req_stream) = take req
+            let reg: Option[RegPollOutcome] = match take req_reg {
+                NoRegPoll => None,
+                DueOnly => match ask_host(n, c, RegistrationDueAsk(0u64)) {
+                    Some(RegistrationDueAnswer(Some((seq, take due_row)))) => {
+                        Some(DueOffer(seq, take due_row))
+                    },
+                    _ => Some(DueEmpty),
                 },
-                _ => 0u64,
+                WalkOnly(RegWalkPlan(all, cursor: take walk_cursor)) => {
+                    match ask_host(n, c, RegistrationAsk(take walk_cursor)) {
+                        Some(RegistrationAnswer(Some(take row_offer))) => {
+                            Some(WalkOffer(all, row: take row_offer))
+                        },
+                        _ => Some(WalkEmpty(all)),
+                    }
+                },
+                DueThenWalk(RegWalkPlan(all, cursor: take walk_cursor)) => {
+                    match ask_host(n, c, RegistrationDueAsk(0u64)) {
+                        Some(RegistrationDueAnswer(Some((seq, take due_row)))) => {
+                            Some(DueOffer(seq, take due_row))
+                        },
+                        _ => match ask_host(n, c, RegistrationAsk(take walk_cursor)) {
+                            Some(RegistrationAnswer(Some(take row_offer))) => {
+                                Some(WalkOffer(all, row: take row_offer))
+                            },
+                            _ => Some(WalkEmpty(all)),
+                        },
+                    }
+                },
             }
-        }
+            let stream = match req_stream {
+                Some(cursor) => {
+                    let mut found = false
+                    let next_raw = match ask_host(n, c, StreamNeedAsk(cursor)) {
+                        Some(StreamNeedAnswer(got, next_cursor)) => {
+                            if let Some(take request) = take got {
+                                found = true
+                                list.push(mut frames, StreamAsk(take request))
+                            }
+                            next_cursor
+                        },
+                        _ => 0u64,
+                    }
+                    let next = if next_raw == 0u64 {
+                        None
+                    } else {
+                        Some(next_raw)
+                    }
+                    Some(CursorSweepOutcome(found, cursor: next))
+                },
+                None => None,
+            }
+            Some(ReportOutcome(reg: take reg, stream: take stream))
+        },
+        None => None,
     }
-    DeskPollRes(
-        do_needs: req.do_needs,
-        do_horizon: req.do_horizon,
-        do_report: req.do_report,
-        wants: take wants,
-        approval_ran: req.do_needs && req.approval,
-        approval_found,
-        execution_ran: req.do_needs && req.execution,
-        execution_found,
-        fork_seat_ran: req.do_needs && req.fork_seat,
-        fork_seat_found,
-        fork_seat_cursor: take fork_seat_cursor,
-        fork_source_ran: req.do_needs && req.fork_source,
-        fork_source_found,
-        fork_source_cursor: take fork_source_cursor,
-        cut_pin_ran: req.do_needs && req.cut_pin,
-        cut_pin_found,
-        cut_pin_cursor: take cut_pin_cursor,
-        places_ran: req.do_needs && req.places,
-        places_found,
-        release_ran: req.do_needs && req.release,
-        release_found,
-        horizon_need: take horizon_need,
-        reg_due_ran,
-        reg_due: take reg_due,
-        reg_ran,
-        reg_row: take reg_row,
-        reg_all: req.registration_all,
-        stream_ran,
-        stream_found,
-        stream_cursor,
+    DeskPollOutcome(
+        needs: take needs,
+        horizon: take horizon,
+        report: take report,
         frames: take frames,
     )
+}
+
+fn apply_reg_due_done(
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut desk: Desk,
+    take opt_next: Option[(u64, platform.operator.RegistrationRow)],
+) {
+    if let Some((next, due_row)) = take opt_next {
+        if option.is_none(desk.pending) {
+            let offer = live.offer_registration(due_row)
+            live.send_registration(mut hub, controller, offer)
+            desk.pending = Some(DueRegistration(next, take offer))
+        }
+    }
+}
+
+fn apply_desk_poll(
+    c: Clock,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    mut desk: Desk,
+    take outcome: DeskPollOutcome,
+) {
+    let DeskPollOutcome(
+        needs: take out_needs,
+        horizon: take out_horizon,
+        report: take out_report,
+        frames: take out_frames,
+    ) = take outcome
+    if let Some(take needs) = take out_needs {
+        let NeedsOutcome(
+            wants: take res_wants,
+            approval,
+            execution,
+            fork_seat: take res_fork_seat,
+            fork_source: take res_fork_source,
+            cut_pin: take res_cut_pin,
+            places,
+            release,
+        ) = take needs
+        push_in_flight_wants(mut desk, mut hub, controller, c, take res_wants)
+        if let Some(found) = approval {
+            swept(mut desk.approval, found, true)
+        }
+        if let Some(found) = execution {
+            swept(mut desk.execution, found, true)
+        }
+        if let Some(CursorSweepOutcome(found, cursor: take next_cursor)) = take res_fork_seat {
+            cursor_swept(mut desk.fork_seat, found, take next_cursor)
+        }
+        if let Some(CursorSweepOutcome(found, cursor: take next_cursor)) = take res_fork_source {
+            cursor_swept(mut desk.fork_source, found, take next_cursor)
+        }
+        if let Some(CursorSweepOutcome(found, cursor: take next_cursor)) = take res_cut_pin {
+            cursor_swept(mut desk.cut_pin, found, take next_cursor)
+        }
+        if let Some(found) = places {
+            swept(mut desk.places, found, true)
+        }
+        if let Some(found) = release {
+            swept(mut desk.release, found, true)
+        }
+    }
+    if let Some((req_id, take scopes)) = take out_horizon {
+        if option.is_none(desk.horizon_flight) {
+            desk.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
+            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
+        }
+    }
+    if let Some(take report) = take out_report {
+        let ReportOutcome(reg: take out_reg, stream: take out_stream) = take report
+        match take out_reg {
+            Some(DueOffer(seq, due_row)) => {
+                desk.registration_due = true
+                if option.is_none(desk.pending) {
+                    desk.pending = Some(DueRegistration(seq, live.offer_registration(due_row)))
+                }
+            },
+            Some(DueEmpty) => (),
+            Some(WalkOffer(all, row: row_offer)) => {
+                if option.is_none(desk.pending) {
+                    desk.pending = Some(WalkRegistration(live.offer_registration(row_offer)))
+                }
+                swept(mut desk.registration.sweep, false, !all)
+                desk.registration_all = desk.registration_all && desk.registration.sweep.due
+            },
+            Some(WalkEmpty(all: _)) => {
+                desk.registration.cursor = None
+                swept(mut desk.registration.sweep, false, true)
+                desk.registration_all = desk.registration_all && desk.registration.sweep.due
+            },
+            None => (),
+        }
+        match view desk.pending {
+            Some(DueRegistration(_, offer)) => live.send_registration(mut hub, controller, offer),
+            Some(WalkRegistration(offer)) => live.send_registration(mut hub, controller, offer),
+            None => (),
+        }
+        if let Some(CursorSweepOutcome(found, cursor: take next_cursor)) = take out_stream {
+            cursor_swept(mut desk.stream, found, take next_cursor)
+        }
+    }
+    for take frame in take out_frames {
+        live.send_stream(mut hub, controller, take frame)
+    }
 }
 
 fn host_ipc_worker(
@@ -983,25 +1060,8 @@ fn host_ipc_worker(
                 let outcome = relay(n, c, order, sig)
                 Some(AssignDone(place, order.generation, take outcome))
             },
-            AskWantRefill(after0, room) => {
-                let mut wants: List[(u64, platform.operator.PlaceWant)] = list.new()
-                let mut after = after0
-                let mut left = room
-                while left > 0u64 {
-                    let Some(
-                        PlaceNeedAnswer(Some((seq, take want))),
-                    ) = ask_host(n, c, PlaceNeedAsk(after)) else {
-                        break
-                    }
-                    if seq > after {
-                        after = seq
-                    }
-                    list.push(mut wants, (seq, take want))
-                    left -= 1u64
-                }
-                Some(WantRefillDone(take wants))
-            },
-            AskDeskPoll(take req) => Some(DeskPollDone(run_desk_poll(n, c, take req))),
+            AskWantRefill(after0, room) => Some(WantRefillDone(fetch_wants(n, c, after0, room))),
+            AskDeskPoll(take plan) => Some(DeskPollDone(run_desk_poll(n, c, take plan))),
         }
         if let Some(take res) = take reply {
             if let Error(_) = channel.send(results, take res) {
@@ -1083,22 +1143,25 @@ fn dispatch_order_payload(
         }
         if let Some(RegistrationAck(digest, offset)) = live.decode(data) {
             let finished = match desk.pending {
-                Some(mut offer) => live.registration_ack(mut offer, digest, offset),
+                Some(DueRegistration(_, mut offer)) => {
+                    live.registration_ack(mut offer, digest, offset)
+                },
+                Some(WalkRegistration(mut offer)) => {
+                    live.registration_ack(mut offer, digest, offset)
+                },
                 None => false,
             }
             if finished {
-                let Some(take done) = replace(mut desk.pending, None) else {
-                    fail("acknowledged registration disappeared")
-                }
-                match replace(mut desk.pending_due, None) {
-                    Some(seq) => {
+                match replace(mut desk.pending, None) {
+                    Some(DueRegistration(seq, _)) => {
                         if !push_host_job(mut host_jobs, AskRegDueDone(seq)) {
                             desk.registration_due = true
                         }
                     },
-                    None => {
-                        desk.cursor = Some(clone(done.key))
+                    Some(WalkRegistration(take done)) => {
+                        desk.registration.cursor = Some(clone(done.key))
                     },
+                    None => fail("acknowledged registration disappeared"),
                 }
             }
             return
@@ -1551,15 +1614,8 @@ pub fn main(
                         }
                     }
                 },
-                RegDueDone(opt_next) => {
-                    if let Some((next, due_row)) = opt_next {
-                        if option.is_none(desk.pending) {
-                            let offer = live.offer_registration(due_row)
-                            live.send_registration(mut hub, controller, offer)
-                            desk.pending = Some(take offer)
-                            desk.pending_due = Some(next)
-                        }
-                    }
+                RegDueDone(take opt_next) => {
+                    apply_reg_due_done(mut hub, controller, mut desk, take opt_next)
                 },
                 MoveDone(place, gen, ok) => {
                     if ok {
@@ -1575,117 +1631,9 @@ pub fn main(
                 WantRefillDone(take fetched) => {
                     push_in_flight_wants(mut desk, mut hub, controller, c, take fetched)
                 },
-                DeskPollDone(take res) => {
+                DeskPollDone(take outcome) => {
                     desk_poll_busy = false
-                    let DeskPollRes(
-                        do_needs: _,
-                        do_horizon: _,
-                        do_report,
-                        wants: take res_wants,
-                        approval_ran,
-                        approval_found,
-                        execution_ran,
-                        execution_found,
-                        fork_seat_ran,
-                        fork_seat_found,
-                        fork_seat_cursor: take res_fork_seat_cursor,
-                        fork_source_ran,
-                        fork_source_found,
-                        fork_source_cursor: take res_fork_source_cursor,
-                        cut_pin_ran,
-                        cut_pin_found,
-                        cut_pin_cursor: take res_cut_pin_cursor,
-                        places_ran,
-                        places_found,
-                        release_ran,
-                        release_found,
-                        horizon_need: take res_horizon_need,
-                        reg_due_ran,
-                        reg_due: take res_reg_due,
-                        reg_ran,
-                        reg_all,
-                        reg_row: take res_reg_row,
-                        stream_ran,
-                        stream_found,
-                        stream_cursor: res_stream_cursor,
-                        frames: take res_frames,
-                    ) = take res
-                    push_in_flight_wants(mut desk, mut hub, controller, c, take res_wants)
-                    if approval_ran {
-                        swept(mut desk.approval, approval_found, true)
-                    }
-                    if execution_ran {
-                        swept(mut desk.execution, execution_found, true)
-                    }
-                    if fork_seat_ran {
-                        swept(
-                            mut desk.fork_seat,
-                            fork_seat_found,
-                            option.is_none(res_fork_seat_cursor),
-                        )
-                        desk.fork_seat_cursor = take res_fork_seat_cursor
-                    }
-                    if fork_source_ran {
-                        swept(
-                            mut desk.fork_source,
-                            fork_source_found,
-                            option.is_none(res_fork_source_cursor),
-                        )
-                        desk.fork_source_cursor = take res_fork_source_cursor
-                    }
-                    if cut_pin_ran {
-                        swept(mut desk.cut_pin, cut_pin_found, option.is_none(res_cut_pin_cursor))
-                        desk.cut_pin_cursor = take res_cut_pin_cursor
-                    }
-                    if places_ran {
-                        swept(mut desk.places, places_found, true)
-                    }
-                    if release_ran {
-                        swept(mut desk.release, release_found, true)
-                    }
-                    if let Some((req_id, take scopes)) = take res_horizon_need {
-                        if option.is_none(desk.horizon_flight) {
-                            desk.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
-                            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
-                        }
-                    }
-                    if reg_due_ran {
-                        if let Some((seq, due_row)) = take res_reg_due {
-                            desk.registration_due = true
-                            if option.is_none(desk.pending) {
-                                desk.pending = Some(live.offer_registration(due_row))
-                                desk.pending_due = Some(seq)
-                            }
-                        }
-                    }
-                    if reg_ran {
-                        let mut ended = !reg_all
-                        match take res_reg_row {
-                            Some(row_offer) => {
-                                if option.is_none(desk.pending) {
-                                    desk.pending = Some(live.offer_registration(row_offer))
-                                }
-                            },
-                            None => {
-                                desk.cursor = None
-                                ended = true
-                            },
-                        }
-                        swept(mut desk.registration, false, ended)
-                        desk.registration_all = desk.registration_all && desk.registration.due
-                    }
-                    if do_report {
-                        if let Some(offer) = view desk.pending {
-                            live.send_registration(mut hub, controller, offer)
-                        }
-                    }
-                    if stream_ran {
-                        desk.stream_cursor = res_stream_cursor
-                        swept(mut desk.stream, stream_found, desk.stream_cursor == 0u64)
-                    }
-                    for take frame in take res_frames {
-                        live.send_stream(mut hub, controller, take frame)
-                    }
+                    apply_desk_poll(c, mut hub, controller, mut desk, take outcome)
                 },
             }
         }
@@ -1890,89 +1838,10 @@ pub fn main(
             )
         }
         resend_wants(c, mut hub, controller, mut desk.wants)
-        let horizon_resend: Option[(u64, List[Bytes])] = match desk.horizon_flight {
-            None => None,
-            Some((req_id, scopes, sent_ns)) => if host.mono_ns(c) - sent_ns >= PLACE_RESEND_NS {
-                Some((req_id, clone(scopes)))
-            } else {
-                None
-            },
-        }
-        if let Some((req_id, take scopes)) = take horizon_resend {
-            desk.horizon_flight = Some((req_id, clone(scopes), host.mono_ns(c)))
-            live.send_stream(mut hub, controller, HorizonTimes(req_id, take scopes))
-        }
+        resend_horizon(c, mut hub, controller, mut desk)
         if !desk_poll_busy {
-            let poll_now = host.mono_ns(c)
-            let do_horizon = desk.horizon && option.is_none(desk.horizon_flight)
-            let needs_any = desk.want_more
-                || desk.approval.due
-                || desk.execution.due
-                || desk.fork_seat.due
-                || desk.fork_source.due
-                || desk.cut_pin.due
-                || desk.places.due
-                || desk.release.due
-            let do_needs = needs_any
-                && (desk.needs_ns == 0u64 || poll_now - desk.needs_ns >= PLACE_RESEND_NS)
-            let report_any = desk.registration_due
-                || desk.registration.due
-                || desk.stream.due
-                || option.is_some(desk.pending)
-            let do_report = report_any
-                && (desk.reported_ns == 0u64 || poll_now - desk.reported_ns >= REPORT_NS)
-            if do_horizon || do_needs || do_report {
-                let want_more = do_needs && desk.want_more
-                let want_room = if want_more && list.len(desk.wants) < desk.window {
-                    desk.window - list.len(desk.wants)
-                } else {
-                    0u64
-                }
-                let reg_due = do_report && option.is_none(desk.pending) && desk.registration_due
-                let req = DeskPollReq(
-                    do_needs,
-                    do_horizon,
-                    do_report,
-                    want_more,
-                    want_after: max_want_seq(desk.wants),
-                    want_room,
-                    approval: desk.approval.due,
-                    execution: desk.execution.due,
-                    fork_seat: desk.fork_seat.due,
-                    fork_seat_cursor: clone(desk.fork_seat_cursor),
-                    fork_source: desk.fork_source.due,
-                    fork_source_cursor: clone(desk.fork_source_cursor),
-                    cut_pin: desk.cut_pin.due,
-                    cut_pin_cursor: clone(desk.cut_pin_cursor),
-                    places: desk.places.due,
-                    places_window: desk.window,
-                    release: desk.release.due,
-                    registration_due: reg_due,
-                    registration: desk.registration.due,
-                    registration_all: desk.registration_all,
-                    registration_cursor: clone(desk.cursor),
-                    has_pending_reg: option.is_some(desk.pending),
-                    stream: desk.stream.due,
-                    stream_cursor: desk.stream_cursor,
-                )
-                if try_send_poll_host_job(mut host_jobs, AskDeskPoll(take req)) {
-                    desk_poll_busy = true
-                    if do_horizon {
-                        desk.horizon = false
-                    }
-                    if do_needs {
-                        desk.needs_ns = poll_now
-                        if want_more {
-                            desk.want_more = false
-                        }
-                    }
-                    if do_report {
-                        desk.reported_ns = poll_now
-                        if reg_due {
-                            desk.registration_due = false
-                        }
-                    }
-                }
+            if dispatch_desk_poll(mut host_jobs, mut desk, host.mono_ns(c)) {
+                desk_poll_busy = true
             }
         }
         flush_host_jobs(mut host_jobs)
