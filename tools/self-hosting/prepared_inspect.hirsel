@@ -864,7 +864,7 @@ fn reference_answer(
     std.file.read(ws, mut raw, "hirsel.hdata") ?=> |_| "cannot read hirsel.hdata"
     if let Some(
         take dirs,
-    ) = driver_call.root_workspace_members(raw)
+    ) = driver_call.test_workspace_members(raw)
         ?=> |why| dep_edit_core.manifest_refusal("hirsel.hdata", why) {
         roots = take dirs
     }
@@ -3347,7 +3347,7 @@ fn unused_answer(
     if let Ok(_) = std.file.read(dir, mut dir_manifest, "hirsel.hdata") {
         if let Some(
             take dirs,
-        ) = driver_call.root_workspace_members(dir_manifest)
+        ) = driver_call.test_workspace_members(dir_manifest)
             ?=> |why| dep_edit_core.manifest_refusal("hirsel.hdata", why) {
             is_ws_root = true
             ws = dir
@@ -3373,7 +3373,7 @@ fn unused_answer(
         if let Ok(_) = std.file.read(ws, mut ws_raw, "hirsel.hdata") {
             if let Some(
                 take dirs,
-            ) = driver_call.root_workspace_members(ws_raw)
+            ) = driver_call.test_workspace_members(ws_raw)
                 ?=> |why| dep_edit_core.manifest_refusal("hirsel.hdata", why) {
                 root_ws_manifest = Some(clone(ws_raw))
                 if query.workspace {
@@ -3619,9 +3619,16 @@ fn test_site(
         source.hdata.limits().bytes,
     )
         ?=> |why| TestProblem(1u8, take why)
-    let shown = "\(path)/hirsel.hdata"
-    let declared = driver_call.test_workspace_members(raw)
-        ?=> |why| TestProblem(1u8, dep_edit_core.manifest_refusal(shown, why))
+    let prefix = if is_root(path) {
+        ""
+    } else {
+        clone(path)
+    }
+    let selection = if synthetic {
+        PackageIn(None)
+    } else {
+        select_workspace(d, dir, prefix, raw, None) ?=> |o| TestProblem(o.status, clone(o.err))
+    }
     let mut root = dir
     let mut named = if is_root(path) {
         clone(e)
@@ -3630,49 +3637,46 @@ fn test_site(
     }
     let mut nested = false
     let mut dirs: List[String] = []
-    if let Some(take names) = take declared {
-        if opts.workspace {
-            dirs = take names
-        } else if list.contains(names, ".") {
-            list.push(mut dirs, ".")
-        } else {
-            return Error(TestProblem(
-                1,
-                "workspace root requires --workspace or a member directory",
-            ))
-        }
-    } else {
-        let prefix = if is_root(path) {
-            ""
-        } else {
-            clone(path)
-        }
-        let enclosing = if synthetic {
-            None
-        } else {
-            find_enclosing_workspace(d, dir, prefix) ?=> |o| TestProblem(o.status, clone(o.err))
-        }
-        nested = option.is_some(enclosing)
-        let (base, take selected, up) = option.unwrap_or(take enclosing, (dir, ".", clone(prefix)))
-        root = base
-        named = prepared_run.within(e, up, selected, prefix)
-        if opts.workspace {
-            if selected == "." {
-                return Error(TestProblem(1, "--workspace requires a workspace manifest"))
+    match take selection {
+        OwnWorkspace(take names) => {
+            if opts.workspace {
+                dirs = take names
+            } else if list.contains(names, ".") {
+                list.push(mut dirs, ".")
+            } else {
+                return Error(TestProblem(
+                    1,
+                    "workspace root requires --workspace or a member directory",
+                ))
             }
-            let mut manifest: Bytes = []
-            std.file.read(root, mut manifest, "hirsel.hdata")
-                ?=> |_| TestProblem(1u8, "cannot read workspace manifest")
-            let Some(
-                take names,
-            ) = driver_call.test_workspace_members(manifest)
-                ?=> |why| TestProblem(1u8, clone(why)) else {
-                return Error(TestProblem(1, "--workspace requires a workspace manifest"))
+        },
+        PackageIn(take enclosing) => {
+            nested = option.is_some(enclosing)
+            let (
+                base,
+                take selected,
+                up,
+            ) = option.unwrap_or(take enclosing, (dir, ".", clone(prefix)))
+            root = base
+            named = prepared_run.within(e, up, selected, prefix)
+            if opts.workspace {
+                if selected == "." {
+                    return Error(TestProblem(1, "--workspace requires a workspace manifest"))
+                }
+                let mut manifest: Bytes = []
+                std.file.read(root, mut manifest, "hirsel.hdata")
+                    ?=> |_| TestProblem(1u8, "cannot read workspace manifest")
+                let Some(
+                    take names,
+                ) = driver_call.test_workspace_members(manifest)
+                    ?=> |why| TestProblem(1u8, clone(why)) else {
+                    return Error(TestProblem(1, "--workspace requires a workspace manifest"))
+                }
+                dirs = take names
+            } else {
+                list.push(mut dirs, take selected)
             }
-            dirs = take names
-        } else {
-            list.push(mut dirs, take selected)
-        }
+        },
     }
     Ok(TestSite(root, named: take named, nested, dirs: take dirs))
 }
@@ -4526,6 +4530,53 @@ pub fn find_workspace_within(
     parent_base: String,
     limit: Option[(u64, u64)],
 ) -> Result[Option[(Dir, String, String)], render.Output] waits {
+    let path = dep_edit_core.dep_join_rel(parent_base, "hirsel.hdata")
+    match manifest_above(target_dir) ?=> |why| unreadable(path, why) {
+        Manifest(raw) => manifest_workspace(d, target_dir, parent_base, raw, limit),
+        NoManifest => Ok(None),
+        ClosedDirectory => Error(unreadable(path, pkg_archive_core.io_message(Denied))),
+    }
+}
+
+pub fn manifest_workspace(
+    d: Dir,
+    dir: Dir,
+    base: String,
+    raw: Bytes,
+    limit: Option[(u64, u64)],
+) -> Result[Option[(Dir, String, String)], render.Output] waits {
+    match select_workspace(d, dir, base, raw, limit)? {
+        OwnWorkspace(_) => Ok(None),
+        PackageIn(take enclosing) => Ok(take enclosing),
+    }
+}
+
+type WorkspaceSelection = OwnWorkspace(List[String]) | PackageIn(Option[(Dir, String, String)])
+
+fn select_workspace(
+    d: Dir,
+    dir: Dir,
+    base: String,
+    raw: Bytes,
+    limit: Option[(u64, u64)],
+) -> Result[WorkspaceSelection, render.Output] waits {
+    match driver_call.test_workspace_members(raw) {
+        Ok(Some(take names)) => Ok(OwnWorkspace(take names)),
+        Ok(None) => Ok(PackageIn(workspace_above_package(d, dir, base, limit)?)),
+        Error(why) => {
+            let path = dep_edit_core.dep_join_rel(base, "hirsel.hdata")
+            let reason = dep_edit_core.manifest_refusal(path, why)
+            Error(render.Output(status: 1, out: "", err: "hirsel: \(reason)\n"))
+        },
+    }
+}
+
+fn workspace_above_package(
+    d: Dir,
+    target_dir: Dir,
+    parent_base: String,
+    limit: Option[(u64, u64)],
+) -> Result[Option[(Dir, String, String)], render.Output] waits {
     let Ok((target_dev, target_ino)) = driver_call.stat_dir(target_dir, ".") else {
         return Ok(None)
     }
@@ -4653,11 +4704,7 @@ fn planning_site(
     } else {
         clone(given)
     }
-    let enclosing = match driver_call.root_workspace_members(raw) {
-        Ok(None) => find_workspace_within(d, dir, base, limit) ?=> |o| render.bare_reason(o.err),
-        Ok(Some(_)) => None,
-        Error(why) => return Error(dep_edit_core.manifest_refusal(shown, why)),
-    }
+    let enclosing = manifest_workspace(d, dir, base, raw, limit) ?=> |o| render.bare_reason(o.err)
     let (root, take member, take up) = option.unwrap_or(take enclosing, (dir, ".", clone(given)))
     Ok((dir, root, take member, take up))
 }
@@ -4671,8 +4718,13 @@ pub fn planning_root(d: Dir, given: String) -> Result[(Dir, String), String] wai
 /// The site of the package whose manifest is in the directory `given`.
 fn manifest_site(d: Dir, given: String, limit: Option[(u64, u64)]) -> Result[Site, String] waits {
     let (dir, root, take member, take up) = planning_site(d, given, limit)?
-    if let (Some(_), Some(take inside)) = (kept_inside(d, up, root), kept_inside(d, given, dir)) {
-        return Ok(Site(cwd: d, root: d, member: take inside, above: None))
+    if limit == None {
+        if let (
+            Some(_),
+            Some(take inside),
+        ) = (kept_inside(d, up, root), kept_inside(d, given, dir)) {
+            return Ok(Site(cwd: d, root: d, member: take inside, above: None))
+        }
     }
     let Some(take target) = dep_edit_core.dep_norm_dir_rel(member) else {
         return Error("\(up)/hirsel.hdata: member \(member) is outside its workspace")
