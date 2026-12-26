@@ -146,6 +146,18 @@ type PerfUsage {
     other: Inline[u64, 13],
 }
 
+// A ring's position and the counts that go with it.
+type RingMark {
+    tail: u64,
+    lost: u64,
+    samples: u64,
+    period: u64,
+    throttles: u64,
+    throttle_ns: u64,
+}
+
+// Rings can share a scratch. `owner` is the ring whose last drain could not write the batch.
+// It stands at `written` until the batch is written, then at `read`.
 type PerfScratch {
     record: Inline[u8, 65536],
     frames: Inline[u8, 196608],
@@ -162,22 +174,10 @@ type PerfScratch {
     waiting: u64,
     batches: u64,
     flush_at: u64,
-    checkpoint_tail: u64,
-    checkpoint_lost: u64,
-    checkpoint_samples: u64,
-    checkpoint_period: u64,
-    checkpoint_throttles: u64,
-    checkpoint_throttle_ns: u64,
-    pending_tail: u64,
-    pending_lost: u64,
-    pending_samples: u64,
-    pending_period: u64,
-    pending_throttles: u64,
-    pending_throttle_ns: u64,
-    pending_more: u64,
-    blocked: u64,
-    managed: u64,
-    padding: Inline[u8, 80],
+    owner: u64,
+    written: RingMark,
+    read: RingMark,
+    padding: Inline[u8, 96],
     totals: Inline[PerfTotals, 16],
 }
 
@@ -417,6 +417,10 @@ pub fn hirsel_core_prof_close(ring: u64) -> u64 noalloc {
     if prof.base == 0 {
         0 - 9
     } else {
+        let raw = ring_scratch(ring)
+        if rt.borrow(PerfScratch, raw).owner == ring {
+            batch_commit(raw)
+        }
         let unmapped = rt.syscall(11, prof.base, prof.capacity + prof.page)
         let closed = rt.syscall(3, prof.fd)
         prof.base = 0
@@ -475,79 +479,63 @@ fn batch_flush(raw: u64, output: u64) -> u64 noalloc {
         if rc == 0 && at == size {
             scratch.waiting = 0
             scratch.flush_at = 0
-            scratch.blocked = 0
             scratch.batches = scratch.batches + 1
-        } else if rc != 0 {
-            scratch.blocked = 1
+            batch_commit(raw)
         }
         rc
     }
 }
 
 @private_kernel
-fn batch_snapshot(ring: u64, raw: u64) noalloc {
+fn ring_totals(ring: u64, raw: u64) -> u64 noalloc {
+    raw
+        + rt.offset_of(PerfScratch, totals)
+        + (rt.borrow(LinuxProfRing, ring).event & 15) * bytes[PerfTotals]
+}
+
+@private_kernel
+fn ring_save(ring: u64, raw: u64, at: u64) noalloc {
     let prof = rt.borrow(LinuxProfRing, ring)
-    let scratch = rt.borrow_mut(PerfScratch, raw)
-    scratch.checkpoint_tail = prof.tail
-    scratch.checkpoint_lost = prof.lost
-    scratch.checkpoint_samples = prof.samples
-    let total = raw + rt.offset_of(PerfScratch, totals) + (prof.event & 15) * bytes[PerfTotals]
-    let stats = rt.borrow(PerfTotals, total)
-    scratch.checkpoint_period = stats.period
-    scratch.checkpoint_throttles = stats.throttles
-    scratch.checkpoint_throttle_ns = stats.throttle_ns
+    let stats = rt.borrow(PerfTotals, ring_totals(ring, raw))
+    let mark = rt.borrow_mut(RingMark, at)
+    mark.tail = prof.tail
+    mark.lost = prof.lost
+    mark.samples = prof.samples
+    mark.period = stats.period
+    mark.throttles = stats.throttles
+    mark.throttle_ns = stats.throttle_ns
 }
 
 @private_kernel
-fn batch_pending(ring: u64, raw: u64, tail: u64, more: u64) noalloc {
-    let prof = rt.borrow(LinuxProfRing, ring)
-    let scratch = rt.borrow_mut(PerfScratch, raw)
-    scratch.pending_tail = tail
-    scratch.pending_lost = prof.lost
-    scratch.pending_samples = prof.samples
-    scratch.pending_more = more
-    scratch.managed = 1
-    let total = raw + rt.offset_of(PerfScratch, totals) + (prof.event & 15) * bytes[PerfTotals]
-    let stats = rt.borrow(PerfTotals, total)
-    scratch.pending_period = stats.period
-    scratch.pending_throttles = stats.throttles
-    scratch.pending_throttle_ns = stats.throttle_ns
-}
-
-@private_kernel
-fn batch_restore(ring: u64, raw: u64) noalloc {
+fn ring_load(ring: u64, raw: u64, at: u64) noalloc {
+    let mark = rt.borrow(RingMark, at)
     let prof = rt.borrow_mut(LinuxProfRing, ring)
-    let scratch = rt.borrow(PerfScratch, raw)
-    prof.tail = scratch.checkpoint_tail
-    prof.lost = scratch.checkpoint_lost
-    prof.samples = scratch.checkpoint_samples
-    let total = raw + rt.offset_of(PerfScratch, totals) + (prof.event & 15) * bytes[PerfTotals]
-    let stats = rt.borrow_mut(PerfTotals, total)
-    stats.period = scratch.checkpoint_period
-    stats.throttles = scratch.checkpoint_throttles
-    stats.throttle_ns = scratch.checkpoint_throttle_ns
+    let stats = rt.borrow_mut(PerfTotals, ring_totals(ring, raw))
+    prof.tail = mark.tail
+    prof.lost = mark.lost
+    prof.samples = mark.samples
+    stats.period = mark.period
+    stats.throttles = mark.throttles
+    stats.throttle_ns = mark.throttle_ns
 }
 
 @private_kernel
-fn batch_commit(ring: u64, raw: u64) noalloc {
-    let scratch = rt.borrow(PerfScratch, raw)
-    let tail = scratch.pending_tail
-    let lost = scratch.pending_lost
-    let samples = scratch.pending_samples
-    let period = scratch.pending_period
-    let throttles = scratch.pending_throttles
-    let throttle_ns = scratch.pending_throttle_ns
-    let prof = rt.borrow_mut(LinuxProfRing, ring)
-    prof.tail = tail
-    prof.lost = lost
-    prof.samples = samples
-    let total = raw + rt.offset_of(PerfScratch, totals) + (prof.event & 15) * bytes[PerfTotals]
-    let stats = rt.borrow_mut(PerfTotals, total)
-    stats.period = period
-    stats.throttles = throttles
-    stats.throttle_ns = throttle_ns
-    let done = rt.borrow_mut(PerfScratch, raw)
-    done.managed = 0
+fn batch_commit(raw: u64) noalloc {
+    let scratch = rt.borrow_mut(PerfScratch, raw)
+    if scratch.owner != 0 {
+        ring_load(scratch.owner, raw, raw + rt.offset_of(PerfScratch, read))
+        scratch.owner = 0
+    }
+}
+
+// Write the batch that an earlier drain could not, before any ring adds to its counts.
+@private_kernel
+fn batch_settle(raw: u64, output: u64) -> u64 noalloc {
+    if rt.borrow(PerfScratch, raw).owner == 0 {
+        0
+    } else {
+        batch_flush(raw, output)
+    }
 }
 
 // Give the kernel back what was read.
@@ -555,74 +543,48 @@ fn batch_commit(ring: u64, raw: u64) noalloc {
 fn ring_release(ring: u64) noalloc {
     let prof = rt.borrow(LinuxProfRing, ring)
     let base = prof.base
-    let raw = ring_scratch(ring)
-    let scratch = rt.borrow(PerfScratch, raw)
-    let tail = if (scratch.waiting != 0 || scratch.blocked != 0) && prof.scratch == 0 {
-        scratch.checkpoint_tail
-    } else {
-        prof.tail
-    }
+    let tail = prof.tail
     if tail != rt.borrow(PerfMmapPage, base).data_tail {
         rt.atomic_store64(base + rt.offset_of(PerfMmapPage, data_tail), tail, Release)
     }
 }
 
-// The records stay in the ring if they cannot be written.
+// The records stay in the ring if they cannot be written. A refused record does too, but those
+// before it are written.
 @private_kernel
 pub fn hirsel_core_prof_drain(ring: u64, output: u64) -> u64 noalloc {
-    let prof = rt.borrow_mut(LinuxProfRing, ring)
+    let prof = rt.borrow(LinuxProfRing, ring)
     let raw = ring_scratch(ring)
-    if rt.borrow(PerfScratch, raw).waiting == 0 {
-        batch_snapshot(ring, raw)
-    }
-    let mut rc = 0
-    if rt.borrow(PerfScratch, raw).blocked != 0 && rt.borrow(PerfScratch, raw).managed != 0 {
-        rc = batch_flush(raw, output)
-        if rc == 0 {
-            batch_commit(ring, raw)
-        }
-    }
+    let mut rc = batch_settle(raw, output)
     if rc == 0 {
+        ring_save(ring, raw, raw + rt.offset_of(PerfScratch, written))
         rc = ring_records(ring, output, 0xffffffffffffffff)
-    }
-    if prof.base != 0 {
-        if rc == 0 {
-            batch_pending(ring, raw, prof.tail, 0)
-            let written = batch_flush(raw, output)
-            if written != 0 {
-                batch_restore(ring, raw)
-                rc = written
-            } else {
-                batch_commit(ring, raw)
+        if prof.base != 0 {
+            let failed = batch_flush(raw, output)
+            if failed != 0 {
+                rc = failed
+                ring_save(ring, raw, raw + rt.offset_of(PerfScratch, read))
+                ring_load(ring, raw, raw + rt.offset_of(PerfScratch, written))
+                let scratch = rt.borrow_mut(PerfScratch, raw)
+                scratch.owner = ring
             }
-        } else {
-            batch_restore(ring, raw)
+            ring_release(ring)
         }
-        ring_release(ring)
     }
     rc
 }
 
-// Leaves the last frames in the batch for the caller to flush.
+// Leaves the last frames in the batch for the caller to flush. The batch owns what was read,
+// also after an error, so the ring never goes back.
 @private_kernel
 pub fn hirsel_core_prof_drain_until(ring: u64, output: u64, limit: u64) -> u64 noalloc {
     let prof = rt.borrow(LinuxProfRing, ring)
-    let raw = ring_scratch(ring)
-    let mut rc = 0
-    if rt.borrow(PerfScratch, raw).blocked != 0 && rt.borrow(PerfScratch, raw).managed != 0 {
-        rc = batch_flush(raw, output)
-        if rc == 0 {
-            batch_commit(ring, raw)
-        }
-    }
+    let mut rc = batch_settle(ring_scratch(ring), output)
     if rc == 0 {
         rc = ring_records(ring, output, limit)
-    }
-    if prof.base != 0 {
-        if rc != 0 {
-            batch_restore(ring, raw)
+        if prof.base != 0 {
+            ring_release(ring)
         }
-        ring_release(ring)
     }
     rc
 }
@@ -637,9 +599,6 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
     let scratch = rt.borrow_mut(PerfScratch, raw)
     let header = rt.borrow(PerfHeader, raw)
     let mut rc = 0
-    if scratch.waiting == 0 {
-        batch_snapshot(ring, raw)
-    }
     prof.next_time = 0xffffffffffffffff
     if base == 0 {
         rc = 0 - 9
@@ -729,12 +688,11 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
                     }
                     let mut waiting = scratch.waiting
                     if waiting != 0 && waiting + most > 196608 {
-                        batch_pending(ring, raw, tail, 1)
                         rc = batch_flush(raw, output)
                         if rc == 0 {
                             waiting = 0
                             prof.tail = tail
-                            batch_snapshot(ring, raw)
+                            ring_save(ring, raw, raw + rt.offset_of(PerfScratch, written))
                         }
                     }
                     let frame = raw + rt.offset_of(PerfScratch, frames) + waiting
@@ -779,10 +737,7 @@ fn ring_records(ring: u64, output: u64, limit: u64) -> u64 noalloc {
                         }
                     }
                     if rc == 0 {
-                        let total = raw
-                            + rt.offset_of(PerfScratch, totals)
-                            + (prof.event & 15) * bytes[PerfTotals]
-                        let stats = rt.borrow_mut(PerfTotals, total)
+                        let stats = rt.borrow_mut(PerfTotals, ring_totals(ring, raw))
                         stats.period = stats.period + period
                         if kind == 5 && n >= bytes[PerfThrottle] {
                             stats.throttles = stats.throttles + 1

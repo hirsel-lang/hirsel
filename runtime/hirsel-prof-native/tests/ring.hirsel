@@ -465,6 +465,245 @@ fn record_position_law() noalloc {
     let unmapped = rt.syscall(11, area, 524288)
 }
 
+// Rings that share a batch keep their own positions and counts through every error. A full
+// pipe interrupts writes within a frame, and each record in turn is malformed until it has been
+// refused once. Merged drains must keep the order in which they were asked for records. Whole
+// drains go on to the next ring after an error, and release only what the pipe has.
+type SharedRings {
+    area: u64,
+    out: u64,
+    pipe: u64,
+}
+
+@private_kernel
+fn shared_ring(rings: u64, r: u64) -> u64 noalloc {
+    rt.borrow(SharedRings, rings).area
+        + if r == 0 {
+            0
+        } else {
+            266240 + r * 256
+        }
+}
+
+@private_kernel
+fn shared_page(rings: u64, r: u64) -> u64 noalloc {
+    rt.borrow(SharedRings, rings).area + 270336 + r * 135168
+}
+
+@private_kernel
+fn shared_record(rings: u64, r: u64, i: u64) -> u64 noalloc {
+    let at = (r + 1) * 4096 + i * 4096
+    shared_page(rings, r) + 4096 + (at & 131071)
+}
+
+@private_kernel
+fn shared_reset(rings: u64) noalloc {
+    let shared = rt.borrow(SharedRings, rings)
+    rt.zero(shared.area + 262400, 3840)
+    let mut r = 0
+    while r < 3 {
+        let ring = shared_ring(rings, r)
+        let base = shared_page(rings, r)
+        let start = (r + 1) * 4096
+        rt.zero(ring, 160)
+        rt.store64(ring, base)
+        rt.store64(ring + 8, 131072)
+        rt.store64(ring + 24, start)
+        rt.store64(ring + 40, (r + 1) * 100)
+        rt.store64(ring + 64, 4096)
+        // The leader owns the scratch, so it does not name it.
+        if r != 0 {
+            rt.store64(ring + 112, shared.area + 256)
+        }
+        rt.store64(base + 1032, start)
+        rt.store64(base + 1024, start + 30 * 4096)
+        r = r + 1
+    }
+}
+
+// Take what the pipe holds.
+@private_kernel
+fn shared_read(rings: u64, at: u64) -> u64 noalloc {
+    let shared = rt.borrow(SharedRings, rings)
+    let most = 90 * 4115
+    let mut end = at
+    let mut n = 1
+    while n != 0 - 11 {
+        n = rt.syscall(0, shared.pipe & 0xffffffff, shared.out + end, most + 1 - end)
+        if n != 0 - 11 {
+            if n == 0 || n > most - end {
+                let failed = rt.syscall(231, 210)
+            }
+            end = end + n
+        }
+    }
+    end
+}
+
+// Each ring stands at a record of its own and has counted those before it.
+@private_kernel
+fn shared_positions(rings: u64, merged: bool, written: u64) noalloc {
+    let shared = rt.borrow(SharedRings, rings)
+    let mut released = 0
+    let mut r = 0
+    while r < 3 {
+        let ring = shared_ring(rings, r)
+        let start = (r + 1) * 4096
+        let tail = rt.load64(ring + 24)
+        let given = rt.load64(shared_page(rings, r) + 1032)
+        hirsel_core_assert_word(tail, start + rt.load64(ring + 48) * 4096, 211)
+        hirsel_core_assert_word(rt.load64(ring + 40), (r + 1) * 100, 212)
+        if merged {
+            hirsel_core_assert_word(given, tail, 213)
+        } else if given < start || given > tail {
+            let failed = rt.syscall(231, 214)
+        }
+        released = released + (given - start) / 4096
+        r = r + 1
+    }
+    if !merged && released * 4115 > written {
+        let failed = rt.syscall(231, 215)
+    }
+}
+
+@private_kernel
+fn shared_output(rings: u64, merged: bool, written: u64) noalloc {
+    let shared = rt.borrow(SharedRings, rings)
+    let frame = 4115
+    hirsel_core_assert_word(written, 90 * frame, 216)
+    let next = rt.stack_alloc(24, 8)
+    rt.zero(next, 24)
+    let mut last = 0
+    let mut k = 0
+    while k < 90 {
+        let at = shared.out + k * frame
+        hirsel_core_assert_word(rt.load32(at), frame - 4, 217)
+        let r = rt.load32(at + 12) - 1
+        if r > 2 {
+            let failed = rt.syscall(231, 218)
+        }
+        let i = rt.load64(next + r * 8)
+        hirsel_core_assert_word(rt.load64(at + 4), 1 + i * 3 + r, 219)
+        rt.store64(next + r * 8, i + 1)
+        if merged {
+            let turn = i / 7 * 3 + r
+            if turn < last {
+                let failed = rt.syscall(231, 220)
+            }
+            last = turn
+        }
+        k = k + 1
+    }
+}
+
+@private_kernel
+fn shared_drains(rings: u64, merged: bool, bad_ring: u64, bad_at: u64) noalloc {
+    let shared = rt.borrow(SharedRings, rings)
+    let write = shared.pipe >> 32
+    let malformed = shared_record(rings, bad_ring, bad_at) + 6
+    shared_reset(rings)
+    rt.store16(malformed, 0)
+    let mut refused = 0
+    let mut written = 0
+    let mut calls = 0
+    let mut upto = 0
+    let mut more = true
+    while more {
+        upto = if upto + 7 < 30 {
+            upto + 7
+        } else {
+            30
+        }
+        more = upto < 30
+        let mut r = 0
+        while r < 3 {
+            let ring = shared_ring(rings, r)
+            let mut again = true
+            while again {
+                calls = calls + 1
+                if calls > 1000 {
+                    let failed = rt.syscall(231, 221)
+                }
+                let rc = if merged {
+                    c.hirsel_core_prof_drain_until(ring, write, upto * 3)
+                } else {
+                    c.hirsel_core_prof_drain(ring, write)
+                }
+                written = shared_read(rings, written)
+                shared_positions(rings, merged, written)
+                if rc == 0 - 71 {
+                    hirsel_core_assert_word(r, bad_ring, 222)
+                    hirsel_core_assert_word(rt.load64(ring + 48), bad_at, 223)
+                    refused = refused + 1
+                    rt.store16(malformed, 4096)
+                } else if rc != 0 && rc != 0 - 11 {
+                    let failed = rt.syscall(231, 224)
+                }
+                if rc == 0 && merged {
+                    hirsel_core_assert_word(rt.load64(ring + 48), upto, 225)
+                }
+                again = merged && rc != 0
+                if !merged && rc != 0 {
+                    more = true
+                }
+            }
+            r = r + 1
+        }
+    }
+    // The leader writes what the last ring left in the batch.
+    let mut rc = 0 - 11
+    while rc == 0 - 11 {
+        rc = c.hirsel_core_prof_drain(shared.area, write)
+        written = shared_read(rings, written)
+    }
+    hirsel_core_assert_word(rc, 0, 226)
+    hirsel_core_assert_word(refused, 1, 227)
+    shared_positions(rings, true, written)
+    shared_output(rings, merged, written)
+    let periods = 4095
+    hirsel_core_assert_word(rt.load64(shared.area + 262912), periods, 228)
+}
+
+@private_kernel
+fn shared_batch_law() noalloc {
+    let rings = rt.stack_alloc(bytes[SharedRings], 8)
+    let shared = rt.borrow_mut(SharedRings, rings)
+    shared.area = rt.syscall(9, 0, 1048576, 3, 34, 0 - 1, 0)
+    shared.out = shared.area + 675840
+    let pair = rt.stack_alloc(8, 8)
+    hirsel_core_assert_word(rt.syscall(293, pair, 0x80800), 0, 229)
+    shared.pipe = rt.load64(pair)
+    let mut r = 0
+    while r < 3 {
+        let mut i = 0
+        while i < 30 {
+            let at = shared_record(rings, r, i)
+            rt.store32(at, 9)
+            rt.store16(at + 4, 2)
+            rt.store16(at + 6, 4096)
+            rt.store32(at + 16, r + 1)
+            rt.store64(at + 24, 1 + i * 3 + r)
+            rt.store64(at + 40, 1 + i * 3 + r)
+            rt.store64(at + 64, 4096 - 80)
+            i = i + 1
+        }
+        r = r + 1
+    }
+    r = 0
+    while r < 3 {
+        let mut i = 0
+        while i < 30 {
+            shared_drains(rings, true, r, i)
+            shared_drains(rings, false, r, i)
+            i = i + 1
+        }
+        r = r + 1
+    }
+    let closed_read = rt.syscall(3, rt.load32(pair))
+    let closed_write = rt.syscall(3, rt.load32(pair + 4))
+    let unmapped = rt.syscall(11, shared.area, 1048576)
+}
+
 @private_kernel
 fn perf_ring_laws() noalloc {
     retain_eviction_law()
@@ -474,4 +713,5 @@ fn perf_ring_laws() noalloc {
     perf_ring_law(65536)
     retry_batch_boundary_law()
     record_position_law()
+    shared_batch_law()
 }
