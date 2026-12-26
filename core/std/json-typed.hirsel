@@ -2230,26 +2230,58 @@ fn output_literal(w: TypedWriter, mut length: u64, s: String) -> Result[(), Type
     output_run(w, mut length, string.as_bytes(s))
 }
 
-const FRAME_ARRAY: u64 = 0
+const WRITE_ARRAY: u8 = 0
 
-const FRAME_MAP: u64 = 1
+const WRITE_MAP: u8 = 1
 
-const FRAME_RECORD: u64 = 2
+const WRITE_RECORD: u8 = 2
 
-const FRAME_OBJECT: u64 = 3
+const WRITE_OBJECT: u8 = 3
 
-const FRAME_VARIANT: u64 = 4
+const WRITE_VARIANT: u8 = 4
 
-const FRAME_STRING_MAP: u64 = 5
+const WRITE_STRING_MAP: u8 = 5
 
-const FRAME_TUPLE: u64 = 6
+const WRITE_TUPLE: u8 = 6
 
-type WriteCursor {
-    frames: Inline[(u64, u64), 64],
-    top: u64,
+const WRITE_MAP_KEY: u8 = 0
+
+const WRITE_MAP_VALUE: u8 = 1
+
+const WRITE_MAP_CLOSE: u8 = 2
+
+const WRITE_COMMA_NONE: u8 = 0
+
+const WRITE_COMMA_EMIT: u8 = 1
+
+const WRITE_STEP_CONTINUE: u8 = 0
+
+const WRITE_STEP_EMIT: u8 = 1
+
+const WRITE_STEP_POP: u8 = 2
+
+type WriteFrame: plain {
+    kind: u8,
+    aux: u8,
+    shape: u32,
+    a: u32,
+    b: u32,
+}
+
+const _: () = assert(bytes[WriteFrame] <= 16u64)
+
+const _: () = assert(bytes[Inline[WriteFrame, 64]] <= 1024u64)
+
+type WriteState {
     depth: u64,
     pos: u64,
     pending: Option[u64],
+}
+
+type WriteCursor {
+    frames: Inline[WriteFrame, 64],
+    top: u64,
+    state: WriteState,
 }
 
 type WritePiece =
@@ -2263,23 +2295,328 @@ type WritePiece =
     | RecordKey(u64, u64, bool)
     | VariantKey(u64, u64, u64)
 
-fn write_cursor(root: u64) -> WriteCursor noalloc {
-    WriteCursor(frames: [(0, 0); 64], top: 0, depth: 0, pos: 0, pending: Some(root))
+fn empty_write_frame() -> WriteFrame noalloc {
+    WriteFrame(kind: 0, aux: 0, shape: 0, a: 0, b: 0)
 }
 
-fn open_write(mut cursor: WriteCursor) -> Result[(), TypedWriteError] noalloc {
-    if cursor.depth == TYPED_DEPTH {
+fn write_state(root: u64) -> WriteState noalloc {
+    WriteState(depth: 0, pos: 0, pending: Some(root))
+}
+
+fn write_cursor(root: u64) -> WriteCursor noalloc {
+    WriteCursor(frames: [empty_write_frame(); 64], top: 0, state: write_state(root))
+}
+
+fn open_write_depth(
+    mut depth: u64,
+    max_depth: u64,
+    open_at: u64,
+    mut depth_at: u64,
+) -> Result[(), TypedWriteError] noalloc {
+    if depth == max_depth {
+        depth_at = open_at
         return Error(DepthLimit)
     }
-    cursor.depth += 1
+    depth += 1
     Ok(())
 }
 
-// One frame is two words. The first packs the shape and kind. A variant
-// packs its u32 tag and field in the second. Maps use three states per pair.
-fn emit_frame(mut cursor: WriteCursor, node: u64, kind: u64, state: u64) noalloc {
-    cursor.frames[cursor.top] = ((node << 3) | kind, state)
-    cursor.top += 1
+fn step_write_node(
+    plan: JsonPlan,
+    binary: Bytes,
+    max_depth: u64,
+    start: u64,
+    mut state: WriteState,
+    mut child: WriteFrame,
+    mut piece: WritePiece,
+    mut depth_at: u64,
+) -> Result[bool, TypedWriteError] noalloc {
+    let mut node = start
+    loop {
+        let id = plan.facts[node].form
+        match plan.shapes[id] {
+            Atom(op) => {
+                piece = Scalar(op)
+                return Ok(false)
+            },
+            Optional(item) => {
+                if binary_read(codec.take_tag(binary, mut state.pos, 2))? == 0 {
+                    piece = NullPiece
+                    return Ok(false)
+                }
+                node = item
+            },
+            Array(item) => {
+                let open_at = state.pos
+                let n = binary_read(codec.take_u32(binary, mut state.pos))?
+                if let Atom(3) = plan.shapes[item] {
+                    let count: u64 = int.widen(n)
+                    let lo = state.pos
+                    binary_read(codec.need(binary, lo, count))?
+                    state.pos = lo + count
+                    piece = TextBytes(lo, lo + count)
+                    return Ok(false)
+                }
+                open_write_depth(mut state.depth, max_depth, open_at, mut depth_at)?
+                if n == 0u32 {
+                    state.depth -= 1
+                    piece = Two(b'[', b']')
+                    return Ok(false)
+                }
+                child = WriteFrame(
+                    kind: WRITE_ARRAY,
+                    aux: 0,
+                    shape: int.truncate(id),
+                    a: n - 1u32,
+                    b: 0,
+                )
+                state.pending = Some(item)
+                piece = One(b'[')
+                return Ok(true)
+            },
+            Pairs(key, _) => {
+                let open_at = state.pos
+                let n = binary_read(codec.take_u32(binary, mut state.pos))?
+                open_write_depth(mut state.depth, max_depth, open_at, mut depth_at)?
+                if string_map(plan, key) {
+                    child = WriteFrame(
+                        kind: WRITE_STRING_MAP,
+                        aux: WRITE_COMMA_NONE,
+                        shape: int.truncate(id),
+                        a: n,
+                        b: 0,
+                    )
+                    piece = One(b'{')
+                    return Ok(true)
+                }
+                child = WriteFrame(
+                    kind: WRITE_MAP,
+                    aux: WRITE_MAP_KEY,
+                    shape: int.truncate(id),
+                    a: n,
+                    b: 0,
+                )
+                piece = One(b'[')
+                return Ok(true)
+            },
+            Outcome(ok, err) => {
+                let open_at = state.pos
+                let is_ok = binary_read(codec.take_tag(binary, mut state.pos, 2))? == 0
+                open_write_depth(mut state.depth, max_depth, open_at, mut depth_at)?
+                child = WriteFrame(kind: WRITE_OBJECT, aux: 0, shape: int.truncate(id), a: 0, b: 0)
+                state.pending = Some(
+                    if is_ok {
+                        ok
+                    } else {
+                        err
+                    },
+                )
+                piece = OutcomeKey(is_ok)
+                return Ok(true)
+            },
+            Tuple(_) => {
+                open_write_depth(mut state.depth, max_depth, state.pos, mut depth_at)?
+                child = WriteFrame(kind: WRITE_TUPLE, aux: 0, shape: int.truncate(id), a: 0, b: 0)
+                piece = One(b'[')
+                return Ok(true)
+            },
+            Record(_) => {
+                open_write_depth(mut state.depth, max_depth, state.pos, mut depth_at)?
+                child = WriteFrame(
+                    kind: WRITE_RECORD,
+                    aux: WRITE_COMMA_NONE,
+                    shape: int.truncate(id),
+                    a: 0,
+                    b: 0,
+                )
+                piece = One(b'{')
+                return Ok(true)
+            },
+            Sum(variants) => {
+                let tag_at = state.pos
+                let tag = binary_read(codec.take_tag(
+                    binary,
+                    mut state.pos,
+                    int.narrow(list.len(variants)),
+                ))?
+                let tag_index: u64 = int.widen(tag)
+                let variant = variants[tag_index]
+                if !variant.live {
+                    return Error(Binary(Invalid(tag_at)))
+                }
+                let count = list.len(variant.fields)
+                piece = VariantKey(id, tag_index, count)
+                if count == 0 {
+                    return Ok(false)
+                }
+                open_write_depth(mut state.depth, max_depth, tag_at, mut depth_at)?
+                if count == 1 {
+                    child = WriteFrame(
+                        kind: WRITE_OBJECT,
+                        aux: 0,
+                        shape: int.truncate(id),
+                        a: 0,
+                        b: 0,
+                    )
+                    state.pending = Some(variant.fields[0])
+                    return Ok(true)
+                }
+                open_write_depth(mut state.depth, max_depth, tag_at, mut depth_at)?
+                child = WriteFrame(
+                    kind: WRITE_VARIANT,
+                    aux: 0,
+                    shape: int.truncate(id),
+                    a: 0,
+                    b: tag,
+                )
+                return Ok(true)
+            },
+            Untagged(table) => {
+                node = untagged_child(table, binary, mut state.pos)?
+            },
+            Via(_) => fail("prepared JSON form has no via layer"),
+        }
+    }
+}
+
+fn step_write_frame(
+    plan: JsonPlan,
+    binary: Bytes,
+    max_depth: u64,
+    mut frame: WriteFrame,
+    mut state: WriteState,
+    mut piece: WritePiece,
+    mut depth_at: u64,
+) -> Result[u8, TypedWriteError] noalloc {
+    let id: u64 = int.widen(frame.shape)
+    if frame.kind == WRITE_RECORD {
+        let Record(fields) = plan.shapes[id] else {
+            fail("record frame has a record shape")
+        }
+        let total = list.len(fields)
+        loop {
+            let field: u64 = int.widen(frame.a)
+            if field == total {
+                state.depth -= 1
+                piece = One(b'}')
+                return Ok(WRITE_STEP_POP)
+            }
+            let shape = fields[field].shape
+            if plan.facts[shape].omits {
+                let mut after = state.pos
+                if binary_read(codec.take_u32(binary, mut after))? == 0 {
+                    state.pos = after
+                    frame.a += 1u32
+                    continue
+                }
+            }
+            let comma = frame.aux != WRITE_COMMA_NONE
+            frame.a += 1u32
+            frame.aux = WRITE_COMMA_EMIT
+            state.pending = Some(shape)
+            piece = RecordKey(id, field, comma)
+            return Ok(WRITE_STEP_EMIT)
+        }
+    } else if frame.kind == WRITE_ARRAY {
+        if frame.a == 0u32 {
+            state.depth -= 1
+            piece = One(b']')
+            return Ok(WRITE_STEP_POP)
+        }
+        let Array(item) = plan.shapes[id] else {
+            fail("array frame has an array shape")
+        }
+        frame.a -= 1u32
+        state.pending = Some(item)
+        piece = One(b',')
+        Ok(WRITE_STEP_EMIT)
+    } else if frame.kind == WRITE_OBJECT {
+        state.depth -= 1
+        piece = One(b'}')
+        Ok(WRITE_STEP_POP)
+    } else if frame.kind == WRITE_STRING_MAP {
+        if frame.a == 0u32 {
+            state.depth -= 1
+            piece = One(b'}')
+            return Ok(WRITE_STEP_POP)
+        }
+        let Pairs(_, value) = plan.shapes[id] else {
+            fail("string map frame has a map shape")
+        }
+        let comma = frame.aux != WRITE_COMMA_NONE
+        frame.a -= 1u32
+        frame.aux = WRITE_COMMA_EMIT
+        state.pending = Some(value)
+        piece = InteropKey(comma)
+        Ok(WRITE_STEP_EMIT)
+    } else if frame.kind == WRITE_MAP {
+        if frame.a == 0u32 {
+            state.depth -= 1
+            piece = One(b']')
+            return Ok(WRITE_STEP_POP)
+        }
+        let Pairs(key, value) = plan.shapes[id] else {
+            fail("map frame has a map shape")
+        }
+        if frame.aux == WRITE_MAP_KEY {
+            open_write_depth(mut state.depth, max_depth, state.pos, mut depth_at)?
+            frame.aux = WRITE_MAP_VALUE
+            state.pending = Some(key)
+            piece = One(b'[')
+            Ok(WRITE_STEP_EMIT)
+        } else if frame.aux == WRITE_MAP_VALUE {
+            frame.aux = WRITE_MAP_CLOSE
+            state.pending = Some(value)
+            piece = One(b',')
+            Ok(WRITE_STEP_EMIT)
+        } else {
+            let remaining = frame.a - 1u32
+            frame.a = remaining
+            frame.aux = WRITE_MAP_KEY
+            state.depth -= 1
+            piece = if remaining > 0u32 {
+                Two(b']', b',')
+            } else {
+                One(b']')
+            }
+            Ok(WRITE_STEP_EMIT)
+        }
+    } else if frame.kind == WRITE_TUPLE {
+        let Tuple(fields) = plan.shapes[id] else {
+            fail("tuple frame has a tuple shape")
+        }
+        let idx: u64 = int.widen(frame.a)
+        if idx == list.len(fields) {
+            state.depth -= 1
+            piece = One(b']')
+            return Ok(WRITE_STEP_POP)
+        }
+        frame.a += 1u32
+        state.pending = Some(fields[idx])
+        if idx != 0u64 {
+            piece = One(b',')
+            return Ok(WRITE_STEP_EMIT)
+        }
+        Ok(WRITE_STEP_CONTINUE)
+    } else {
+        let Sum(variants) = plan.shapes[id] else {
+            fail("variant frame has a sum shape")
+        }
+        let fields = variants[int.widen(frame.b)].fields
+        let item: u64 = int.widen(frame.a)
+        if item == list.len(fields) {
+            state.depth -= 2
+            piece = Two(b']', b'}')
+            return Ok(WRITE_STEP_POP)
+        }
+        frame.a += 1u32
+        state.pending = Some(fields[item])
+        if item > 0u64 {
+            piece = One(b',')
+            return Ok(WRITE_STEP_EMIT)
+        }
+        Ok(WRITE_STEP_CONTINUE)
+    }
 }
 
 fn next_piece(
@@ -2287,234 +2624,60 @@ fn next_piece(
     binary: Bytes,
     mut cursor: WriteCursor,
 ) -> Result[Option[WritePiece], TypedWriteError] noalloc {
+    let mut piece = NullPiece
+    let mut depth_at = 0u64
     loop {
-        if let Some(node) = cursor.pending {
-            cursor.pending = None
-            let id = plan.facts[node].form
-            match plan.shapes[id] {
-                Atom(op) => return Ok(Some(Scalar(op))),
-                Optional(item) => {
-                    if binary_read(codec.take_tag(binary, mut cursor.pos, 2))? == 0 {
-                        return Ok(Some(NullPiece))
-                    }
-                    cursor.pending = Some(item)
-                },
-                Array(item) => {
-                    let n: u64 = int.widen(binary_read(codec.take_u32(binary, mut cursor.pos))?)
-                    if let Atom(3) = plan.shapes[item] {
-                        let lo = cursor.pos
-                        binary_read(codec.need(binary, lo, n))?
-                        cursor.pos = lo + n
-                        return Ok(Some(TextBytes(lo, lo + n)))
-                    }
-                    open_write(mut cursor)?
-                    if n == 0 {
-                        cursor.depth -= 1
-                        return Ok(Some(Two(b'[', b']')))
-                    }
-                    emit_frame(mut cursor, id, FRAME_ARRAY, n - 1)
-                    cursor.pending = Some(item)
-                    return Ok(Some(One(b'[')))
-                },
-                Pairs(key, _) => {
-                    let n: u64 = int.widen(binary_read(codec.take_u32(binary, mut cursor.pos))?)
-                    open_write(mut cursor)?
-                    if string_map(plan, key) {
-                        emit_frame(mut cursor, id, FRAME_STRING_MAP, n << 1)
-                        return Ok(Some(One(b'{')))
-                    }
-                    emit_frame(mut cursor, id, FRAME_MAP, n * 3)
-                    return Ok(Some(One(b'[')))
-                },
-                Outcome(ok, err) => {
-                    let is_ok = binary_read(codec.take_tag(binary, mut cursor.pos, 2))? == 0
-                    open_write(mut cursor)?
-                    emit_frame(mut cursor, id, FRAME_OBJECT, 0)
-                    cursor.pending = Some(
-                        if is_ok {
-                            ok
-                        } else {
-                            err
-                        },
-                    )
-                    return Ok(Some(OutcomeKey(is_ok)))
-                },
-                Tuple(_) => {
-                    open_write(mut cursor)?
-                    emit_frame(mut cursor, id, FRAME_TUPLE, 0)
-                    return Ok(Some(One(b'[')))
-                },
-                Record(_) => {
-                    open_write(mut cursor)?
-                    emit_frame(mut cursor, id, FRAME_RECORD, 0)
-                    return Ok(Some(One(b'{')))
-                },
-                Sum(variants) => {
-                    let tag_at = cursor.pos
-                    let tag: u64 = int.widen(
-                        binary_read(codec.take_tag(
-                            binary,
-                            mut cursor.pos,
-                            int.narrow(list.len(variants)),
-                        ))?,
-                    )
-                    let variant = variants[tag]
-                    if !variant.live {
-                        return Error(Binary(Invalid(tag_at)))
-                    }
-                    let count = list.len(variant.fields)
-                    if count != 0 {
-                        open_write(mut cursor)?
-                        if count == 1 {
-                            emit_frame(mut cursor, id, FRAME_OBJECT, 0)
-                            cursor.pending = Some(variant.fields[0])
-                        } else {
-                            open_write(mut cursor)?
-                            emit_frame(mut cursor, id, FRAME_VARIANT, tag << 32)
-                        }
-                    }
-                    return Ok(Some(VariantKey(id, tag, count)))
-                },
-                Untagged(table) => {
-                    cursor.pending = Some(untagged_child(table, binary, mut cursor.pos)?)
-                },
-                Via(_) => fail("prepared JSON form has no via layer"),
+        if let Some(node) = cursor.state.pending {
+            cursor.state.pending = None
+            let mut child = empty_write_frame()
+            if step_write_node(
+                plan,
+                binary,
+                TYPED_DEPTH,
+                node,
+                mut cursor.state,
+                mut child,
+                mut piece,
+                mut depth_at,
+            )? {
+                cursor.frames[cursor.top] = child
+                cursor.top += 1
             }
-            continue
+            return Ok(Some(piece))
         }
         if cursor.top == 0 {
             return Ok(None)
         }
         let top = cursor.top - 1
-        let (code, state) = cursor.frames[top]
-        let id = code >> 3
-        match code & 7 {
-            3 => return end_piece(mut cursor, One(b'}'), 1u64),
-            0 => {
-                if state == 0 {
-                    return end_piece(mut cursor, One(b']'), 1u64)
-                }
-                let Array(item) = plan.shapes[id] else {
-                    fail("array frame has an array shape")
-                }
-                cursor.frames[top] = (code, state - 1)
-                cursor.pending = Some(item)
-                return Ok(Some(One(b',')))
-            },
-            1 => {
-                if state == 0 {
-                    return end_piece(mut cursor, One(b']'), 1u64)
-                }
-                let Pairs(key, value) = plan.shapes[id] else {
-                    fail("map frame has a map shape")
-                }
-                cursor.frames[top] = (code, state - 1)
-                match state % 3 {
-                    0 => {
-                        open_write(mut cursor)?
-                        cursor.pending = Some(key)
-                        return Ok(Some(One(b'[')))
-                    },
-                    2 => {
-                        cursor.pending = Some(value)
-                        return Ok(Some(One(b',')))
-                    },
-                    _ => {
-                        cursor.depth -= 1
-                        return Ok(Some(
-                            if state > 1 {
-                                Two(b']', b',')
-                            } else {
-                                One(b']')
-                            },
-                        ))
-                    },
-                }
-            },
-            2 => {
-                let Record(fields) = plan.shapes[id] else {
-                    fail("record frame has a record shape")
-                }
-                let field = state >> 1
-                if field == list.len(fields) {
-                    return end_piece(mut cursor, One(b'}'), 1u64)
-                }
-                let shape = fields[field].shape
-                if plan.facts[shape].omits {
-                    // The shape reads any other tag itself.
-                    let mut after = cursor.pos
-                    if binary_read(codec.take_u32(binary, mut after))? == 0 {
-                        cursor.pos = after
-                        cursor.frames[top] = (code, state + 2)
-                        continue
-                    }
-                }
-                cursor.frames[top] = (code, (state + 2) | 1)
-                cursor.pending = Some(shape)
-                return Ok(Some(RecordKey(id, field, state & 1 != 0)))
-            },
-            5 => {
-                let remaining = state >> 1
-                if remaining == 0 {
-                    return end_piece(mut cursor, One(b'}'), 1u64)
-                }
-                let Pairs(_, value) = plan.shapes[id] else {
-                    fail("string map frame has a map shape")
-                }
-                cursor.frames[top] = (code, (state - 2) | 1)
-                cursor.pending = Some(value)
-                return Ok(Some(InteropKey(state & 1 != 0)))
-            },
-            6 => {
-                let Tuple(fields) = plan.shapes[id] else {
-                    fail("tuple frame has a tuple shape")
-                }
-                if state == list.len(fields) {
-                    return end_piece(mut cursor, One(b']'), 1u64)
-                }
-                cursor.frames[top] = (code, state + 1)
-                cursor.pending = Some(fields[state])
-                if state != 0 {
-                    return Ok(Some(One(b',')))
-                }
-            },
-            _ => {
-                let Sum(variants) = plan.shapes[id] else {
-                    fail("variant frame has a sum shape")
-                }
-                let fields = variants[state >> 32].fields
-                let item = state & 0xffffffff
-                if item == list.len(fields) {
-                    return end_piece(mut cursor, Two(b']', b'}'), 2u64)
-                }
-                cursor.frames[top] = (code, state + 1)
-                cursor.pending = Some(fields[item])
-                if item > 0 {
-                    return Ok(Some(One(b',')))
-                }
-            },
+        let mut frame = cursor.frames[top]
+        let action = step_write_frame(
+            plan,
+            binary,
+            TYPED_DEPTH,
+            mut frame,
+            mut cursor.state,
+            mut piece,
+            mut depth_at,
+        )?
+        if action == WRITE_STEP_POP {
+            cursor.top -= 1
+            return Ok(Some(piece))
+        }
+        cursor.frames[top] = frame
+        if action == WRITE_STEP_EMIT {
+            return Ok(Some(piece))
         }
     }
-}
-
-fn end_piece(
-    mut cursor: WriteCursor,
-    piece: WritePiece,
-    levels: u64,
-) -> Result[Option[WritePiece], TypedWriteError] noalloc {
-    cursor.top -= 1
-    cursor.depth -= levels
-    Ok(Some(piece))
 }
 
 fn write_profile(plan: JsonPlan, binary: Bytes, w: TypedWriter) -> Result[u64, TypedWriteError] {
     let mut cursor = write_cursor(plan.root)
     let mut length: u64 = 0
     while let Some(piece) = next_piece(plan, binary, mut cursor)? {
-        render_piece(plan, binary, mut cursor.pos, piece, w, mut length)?
+        render_piece(plan, binary, mut cursor.state.pos, piece, w, mut length)?
     }
-    if cursor.pos != list.len(binary) {
-        return Error(Binary(Trailing(cursor.pos)))
+    if cursor.state.pos != list.len(binary) {
+        return Error(Binary(Trailing(cursor.state.pos)))
     }
     Ok(length)
 }
@@ -2526,13 +2689,13 @@ fn measure_wire_value(
     mut offset: u64,
 ) -> Result[u64, TypedWriteError] noalloc {
     let mut cursor = write_cursor(root)
-    cursor.pos = offset
+    cursor.state.pos = offset
     let mut length: u64 = 0
     while let Some(piece) = next_piece(plan, binary, mut cursor)? {
-        let n = piece_size(plan, binary, mut cursor.pos, piece)?
+        let n = piece_size(plan, binary, mut cursor.state.pos, piece)?
         output_count(mut length, n)?
     }
-    offset = cursor.pos
+    offset = cursor.state.pos
     Ok(length)
 }
 
@@ -2741,12 +2904,12 @@ pub fn write_wire(
     }
     let mut cursor = write_cursor(root)
     while let Some(piece) = next_piece(plan, binary, mut cursor)? {
-        if !stream_piece(plan, binary, mut cursor.pos, piece, mut chunk, flush)? {
+        if !stream_piece(plan, binary, mut cursor.state.pos, piece, mut chunk, flush)? {
             return Ok(false)
         }
     }
-    if cursor.pos != list.len(binary) {
-        return Error(Binary(Trailing(cursor.pos)))
+    if cursor.state.pos != list.len(binary) {
+        return Error(Binary(Trailing(cursor.state.pos)))
     }
     Ok(list.len(chunk) == 0u64 || flush(chunk))
 }

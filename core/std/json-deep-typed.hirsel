@@ -1,263 +1,88 @@
 const NO_FIELD: u64 = 0xffffffffffffffffu64
 
-type DeepWriteCursor {
-    depth: u64,
-    pos: u64,
-    pending: Option[u64]
-}
-
-fn deep_write_open(
-    t: Traversal,
-    mut cursor: DeepWriteCursor,
-    open_at: u64,
-) -> Result[(), DeepError] noalloc {
-    if cursor.depth == int.widen(t.limits.depth) {
-        return Error(Depth(open_at))
-    }
-    cursor.depth += 1
-    Ok(())
-}
-
-fn deep_write_push(mut t: Traversal, node: u64, kind: u8, state: u64) noalloc {
-    let _ = list.push_within(
-        mut t.frames,
-        DeepFrame(kind, phase: 0, count: state, start: node, cursor: 0, child: 0),
+fn write_frame_to_deep(frame: WriteFrame) -> DeepFrame noalloc {
+    DeepFrame(
+        kind: frame.kind,
+        phase: frame.aux,
+        count: int.widen(frame.a),
+        start: int.widen(frame.shape),
+        cursor: int.widen(frame.b),
+        child: 0,
     )
 }
 
-fn deep_write_end(
-    mut t: Traversal,
-    mut cursor: DeepWriteCursor,
-    piece: WritePiece,
-    levels: u64,
-) -> Result[Option[WritePiece], DeepError] noalloc {
-    let _ = list.pop(mut t.frames)
-    cursor.depth -= levels
-    Ok(Some(piece))
+fn write_frame_from_deep(frame: DeepFrame) -> WriteFrame noalloc {
+    WriteFrame(
+        kind: frame.kind,
+        aux: frame.phase,
+        shape: int.truncate(frame.start),
+        a: int.truncate(frame.count),
+        b: int.truncate(frame.cursor),
+    )
+}
+
+fn deep_write_error(err: TypedWriteError, depth_at: u64) -> DeepError noalloc {
+    match err {
+        DepthLimit => Depth(depth_at),
+        other => Write(other),
+    }
 }
 
 fn deep_next_piece(
     mut t: Traversal,
     plan: JsonPlan,
     binary: Bytes,
-    mut cursor: DeepWriteCursor,
+    mut state: WriteState,
 ) -> Result[Option[WritePiece], DeepError] noalloc {
+    let max_depth: u64 = int.widen(t.limits.depth)
+    let mut piece = NullPiece
+    let mut depth_at = 0u64
     loop {
-        if let Some(node) = cursor.pending {
-            cursor.pending = None
-            let id = plan.facts[node].form
-            match plan.shapes[id] {
-                Atom(op) => return Ok(Some(Scalar(op))),
-                Optional(item) => {
-                    let tag = binary_read(codec.take_tag(binary, mut cursor.pos, 2)) ?=> Write
-                    if tag == 0 {
-                        return Ok(Some(NullPiece))
-                    }
-                    cursor.pending = Some(item)
-                },
-                Array(item) => {
-                    let open_at = cursor.pos
-                    let n: u64 = int.widen(
-                        binary_read(codec.take_u32(binary, mut cursor.pos)) ?=> Write,
-                    )
-                    if let Atom(3) = plan.shapes[item] {
-                        let lo = cursor.pos
-                        binary_read(codec.need(binary, lo, n)) ?=> Write
-                        cursor.pos = lo + n
-                        return Ok(Some(TextBytes(lo, lo + n)))
-                    }
-                    deep_write_open(t, mut cursor, open_at)?
-                    if n == 0 {
-                        cursor.depth -= 1
-                        return Ok(Some(Two(b'[', b']')))
-                    }
-                    deep_write_push(mut t, id, int.truncate(FRAME_ARRAY), n - 1)
-                    cursor.pending = Some(item)
-                    return Ok(Some(One(b'[')))
-                },
-                Pairs(key, _) => {
-                    let open_at = cursor.pos
-                    let n: u64 = int.widen(
-                        binary_read(codec.take_u32(binary, mut cursor.pos)) ?=> Write,
-                    )
-                    deep_write_open(t, mut cursor, open_at)?
-                    if string_map(plan, key) {
-                        deep_write_push(mut t, id, int.truncate(FRAME_STRING_MAP), n << 1)
-                        return Ok(Some(One(b'{')))
-                    }
-                    deep_write_push(mut t, id, int.truncate(FRAME_MAP), n * 3)
-                    return Ok(Some(One(b'[')))
-                },
-                Outcome(ok, err) => {
-                    let open_at = cursor.pos
-                    let is_ok = (binary_read(codec.take_tag(binary, mut cursor.pos, 2)) ?=> Write)
-                        == 0
-                    deep_write_open(t, mut cursor, open_at)?
-                    deep_write_push(mut t, id, int.truncate(FRAME_OBJECT), 0)
-                    cursor.pending = Some(
-                        if is_ok {
-                            ok
-                        } else {
-                            err
-                        },
-                    )
-                    return Ok(Some(OutcomeKey(is_ok)))
-                },
-                Tuple(_) => {
-                    deep_write_open(t, mut cursor, cursor.pos)?
-                    deep_write_push(mut t, id, int.truncate(FRAME_TUPLE), 0)
-                    return Ok(Some(One(b'[')))
-                },
-                Record(_) => {
-                    deep_write_open(t, mut cursor, cursor.pos)?
-                    deep_write_push(mut t, id, int.truncate(FRAME_RECORD), 0)
-                    return Ok(Some(One(b'{')))
-                },
-                Sum(variants) => {
-                    let tag_at = cursor.pos
-                    let tag: u64 = int.widen(
-                        binary_read(codec.take_tag(
-                            binary,
-                            mut cursor.pos,
-                            int.narrow(list.len(variants)),
-                        ))
-                            ?=> Write,
-                    )
-                    let variant = variants[tag]
-                    if !variant.live {
-                        return Error(Write(Binary(Invalid(tag_at))))
-                    }
-                    let count = list.len(variant.fields)
-                    if count != 0 {
-                        deep_write_open(t, mut cursor, tag_at)?
-                        if count == 1 {
-                            deep_write_push(mut t, id, int.truncate(FRAME_OBJECT), 0)
-                            cursor.pending = Some(variant.fields[0])
-                        } else {
-                            deep_write_open(t, mut cursor, tag_at)?
-                            deep_write_push(mut t, id, int.truncate(FRAME_VARIANT), tag << 32)
-                        }
-                    }
-                    return Ok(Some(VariantKey(id, tag, count)))
-                },
-                Untagged(table) => {
-                    cursor.pending = Some(untagged_child(table, binary, mut cursor.pos) ?=> Write)
-                },
-                Via(_) => fail("prepared JSON form has no via layer"),
+        if let Some(node) = state.pending {
+            state.pending = None
+            let mut child = empty_write_frame()
+            let has_frame = match step_write_node(
+                plan,
+                binary,
+                max_depth,
+                node,
+                mut state,
+                mut child,
+                mut piece,
+                mut depth_at,
+            ) {
+                Ok(v) => v,
+                Error(e) => return Error(deep_write_error(e, depth_at)),
             }
-            continue
+            if has_frame {
+                let _ = list.push_within(mut t.frames, write_frame_to_deep(child))
+            }
+            return Ok(Some(piece))
         }
         if list.len(t.frames) == 0 {
             return Ok(None)
         }
         let top = list.len(t.frames) - 1
-        let frame = t.frames[top]
-        let id = frame.start
-        let state = frame.count
-        match frame.kind {
-            3 => return deep_write_end(mut t, mut cursor, One(b'}'), 1),
-            0 => {
-                if state == 0 {
-                    return deep_write_end(mut t, mut cursor, One(b']'), 1)
-                }
-                let Array(item) = plan.shapes[id] else {
-                    fail("array frame has an array shape")
-                }
-                t.frames[top].count = state - 1
-                cursor.pending = Some(item)
-                return Ok(Some(One(b',')))
-            },
-            1 => {
-                if state == 0 {
-                    return deep_write_end(mut t, mut cursor, One(b']'), 1)
-                }
-                let Pairs(key, value) = plan.shapes[id] else {
-                    fail("map frame has a map shape")
-                }
-                t.frames[top].count = state - 1
-                match state % 3 {
-                    0 => {
-                        deep_write_open(t, mut cursor, cursor.pos)?
-                        cursor.pending = Some(key)
-                        return Ok(Some(One(b'[')))
-                    },
-                    2 => {
-                        cursor.pending = Some(value)
-                        return Ok(Some(One(b',')))
-                    },
-                    _ => {
-                        cursor.depth -= 1
-                        return Ok(Some(
-                            if state > 1 {
-                                Two(b']', b',')
-                            } else {
-                                One(b']')
-                            },
-                        ))
-                    },
-                }
-            },
-            2 => {
-                let Record(fields) = plan.shapes[id] else {
-                    fail("record frame has a record shape")
-                }
-                let field = state >> 1
-                if field == list.len(fields) {
-                    return deep_write_end(mut t, mut cursor, One(b'}'), 1)
-                }
-                let shape = fields[field].shape
-                if plan.facts[shape].omits {
-                    let mut after = cursor.pos
-                    if (binary_read(codec.take_u32(binary, mut after)) ?=> Write) == 0 {
-                        cursor.pos = after
-                        t.frames[top].count = state + 2
-                        continue
-                    }
-                }
-                t.frames[top].count = (state + 2) | 1
-                cursor.pending = Some(shape)
-                return Ok(Some(RecordKey(id, field, state & 1 != 0)))
-            },
-            5 => {
-                let remaining = state >> 1
-                if remaining == 0 {
-                    return deep_write_end(mut t, mut cursor, One(b'}'), 1)
-                }
-                let Pairs(_, value) = plan.shapes[id] else {
-                    fail("string map frame has a map shape")
-                }
-                t.frames[top].count = (state - 2) | 1
-                cursor.pending = Some(value)
-                return Ok(Some(InteropKey(state & 1 != 0)))
-            },
-            6 => {
-                let Tuple(fields) = plan.shapes[id] else {
-                    fail("tuple frame has a tuple shape")
-                }
-                if state == list.len(fields) {
-                    return deep_write_end(mut t, mut cursor, One(b']'), 1)
-                }
-                t.frames[top].count = state + 1
-                cursor.pending = Some(fields[state])
-                if state != 0 {
-                    return Ok(Some(One(b',')))
-                }
-            },
-            _ => {
-                let Sum(variants) = plan.shapes[id] else {
-                    fail("variant frame has a sum shape")
-                }
-                let fields = variants[state >> 32].fields
-                let item = state & 0xffffffff
-                if item == list.len(fields) {
-                    return deep_write_end(mut t, mut cursor, Two(b']', b'}'), 2)
-                }
-                t.frames[top].count = state + 1
-                cursor.pending = Some(fields[item])
-                if item > 0 {
-                    return Ok(Some(One(b',')))
-                }
-            },
+        let mut frame = write_frame_from_deep(t.frames[top])
+        let action = match step_write_frame(
+            plan,
+            binary,
+            max_depth,
+            mut frame,
+            mut state,
+            mut piece,
+            mut depth_at,
+        ) {
+            Ok(v) => v,
+            Error(e) => return Error(deep_write_error(e, depth_at)),
+        }
+        if action == WRITE_STEP_POP {
+            let _ = list.pop(mut t.frames)
+            return Ok(Some(piece))
+        }
+        t.frames[top] = write_frame_to_deep(frame)
+        if action == WRITE_STEP_EMIT {
+            return Ok(Some(piece))
         }
     }
 }
@@ -270,13 +95,13 @@ pub fn wire_length_with(
     binary: Bytes,
 ) -> Result[u64, DeepError] noalloc {
     list.clear(mut t.frames)
-    let mut cursor = DeepWriteCursor(depth: 0, pos: 0, pending: Some(root))
+    let mut state = write_state(root)
     let mut length = 0u64
-    let res = deep_measure_loop(mut t, plan, binary, mut cursor, mut length)
+    let res = deep_measure_loop(mut t, plan, binary, mut state, mut length)
     list.clear(mut t.frames)
     res?
-    if cursor.pos != list.len(binary) {
-        return Error(Write(Binary(Trailing(cursor.pos))))
+    if state.pos != list.len(binary) {
+        return Error(Write(Binary(Trailing(state.pos))))
     }
     Ok(length)
 }
@@ -285,11 +110,11 @@ fn deep_measure_loop(
     mut t: Traversal,
     plan: JsonPlan,
     binary: Bytes,
-    mut cursor: DeepWriteCursor,
+    mut state: WriteState,
     mut length: u64,
 ) -> Result[(), DeepError] noalloc {
-    while let Some(piece) = deep_next_piece(mut t, plan, binary, mut cursor)? {
-        let n = piece_size(plan, binary, mut cursor.pos, piece) ?=> Write
+    while let Some(piece) = deep_next_piece(mut t, plan, binary, mut state)? {
+        let n = piece_size(plan, binary, mut state.pos, piece) ?=> Write
         output_count(mut length, n) ?=> Write
     }
     Ok(())
@@ -311,17 +136,17 @@ pub fn write_wire_with(
         return Ok(false)
     }
     list.clear(mut t.frames)
-    let mut cursor = DeepWriteCursor(depth: 0, pos: 0, pending: Some(root))
-    while let Some(piece) = deep_next_piece(mut t, plan, binary, mut cursor)? {
-        let keep = stream_piece(plan, binary, mut cursor.pos, piece, mut chunk, flush) ?=> Write
+    let mut state = write_state(root)
+    while let Some(piece) = deep_next_piece(mut t, plan, binary, mut state)? {
+        let keep = stream_piece(plan, binary, mut state.pos, piece, mut chunk, flush) ?=> Write
         if !keep {
             list.clear(mut t.frames)
             return Ok(false)
         }
     }
     list.clear(mut t.frames)
-    if cursor.pos != list.len(binary) {
-        return Error(Write(Binary(Trailing(cursor.pos))))
+    if state.pos != list.len(binary) {
+        return Error(Write(Binary(Trailing(state.pos))))
     }
     Ok(list.len(chunk) == 0u64 || flush(chunk))
 }
@@ -344,7 +169,7 @@ pub fn write_typed_with[T](
 ) -> Result[u64, DeepError] {
     let expected = wire_length_with(mut t, format.plan, format.plan.root, binary)?
     list.clear(mut t.frames)
-    let mut cursor = DeepWriteCursor(depth: 0, pos: 0, pending: Some(format.plan.root))
+    let mut state = write_state(format.plan.root)
     let mut length = 0u64
     let w = TypedWriter(
         emit: scoped fn(part: Output) {
@@ -352,8 +177,8 @@ pub fn write_typed_with[T](
         },
         pass: WriteMeasured,
     )
-    while let Some(piece) = deep_next_piece(mut t, format.plan, binary, mut cursor)? {
-        render_piece(format.plan, binary, mut cursor.pos, piece, w, mut length) ?=> Write
+    while let Some(piece) = deep_next_piece(mut t, format.plan, binary, mut state)? {
+        render_piece(format.plan, binary, mut state.pos, piece, w, mut length) ?=> Write
     }
     list.clear(mut t.frames)
     if length != expected {
@@ -1580,6 +1405,20 @@ pub fn wire_bytes_budget_with(
     list.clear(mut t.frames)
     quoted
 }
+
+const FRAME_ARRAY: u64 = 0
+
+const FRAME_MAP: u64 = 1
+
+const FRAME_RECORD: u64 = 2
+
+const FRAME_OBJECT: u64 = 3
+
+const FRAME_VARIANT: u64 = 4
+
+const FRAME_STRING_MAP: u64 = 5
+
+const FRAME_TUPLE: u64 = 6
 
 // Reuses DeepFrame fields for an iterative walk over validated codec bytes:
 //   kind = FRAME_*, start = shape_id, count = state, cursor = key_start / field_count, child = saved_depth
