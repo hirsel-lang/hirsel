@@ -1,0 +1,241 @@
+fn unpack_test_maps(p: Pack, b: PackedBody, mut d: Debit) -> LocalMaps {
+    LocalMaps(
+        shapes: result.unwrap(pool_map(list.len(p.tables.shapes), b.shapes, true, mut d)),
+        signatures: result
+            .unwrap(pool_map(list.len(p.tables.signatures), b.signatures, false, mut d)),
+        pointees: result.unwrap(pool_map(list.len(p.tables.pointees), b.pointees, false, mut d)),
+    )
+}
+
+@test
+fn unpack_shared_rows_match_original_bodies() -> Result[(), String] {
+    let fixture = sc_chain_fixture(1)
+    let mut bodies: Map[Inline[u8, 32], Bytes] = map.new()
+    let mut annexes: Map[Inline[u8, 32], Bytes] = map.new()
+    for item in fixture.items {
+        map.insert(mut bodies, item.body.hash, clone(item.body_bytes))
+        map.insert(mut annexes, item.annex.hash, clone(item.annex_bytes))
+    }
+    let limits = sc_control_limits()
+    let packed = result
+        .unwrap(pack_recipe(
+        sc_encode_recipe(fixture.recipe),
+        bodies,
+        annexes,
+        limits.object_bytes,
+        limits,
+    ))
+    assert(list.is_empty(packed.loose) && list.len(packed.packs) == 1)
+    let mut d = debit(limits, [0; 32])
+    let (hash, frame) = view packed.packs[0]
+    let p = result.unwrap(decode_pack(result.unwrap(inflate_pack(frame, hash, mut d)), mut d))
+    let reversed = result.unwrap(decode_pack(sc_build_pack_raw(clone(fixture.items)), mut d))
+    let mut entries = 0u64
+    let mut shapes = 0u64
+    let mut refs = 0u64
+    for item in fixture.items {
+        let i = result.unwrap(pack_entry(p, item.body.hash))
+        let b = view p.bodies[i]
+        let before = d.decoded
+        let actual = result.unwrap(unpack_body(p, i, item.body, mut d))
+        assert(actual == item.body_bytes && d.decoded == before + item.body.len)
+        let j = result.unwrap(pack_entry(reversed, item.body.hash))
+        assert(result.unwrap(unpack_body(reversed, j, item.body, mut d)) == actual)
+        let maps = unpack_test_maps(p, b, mut d)
+        let Numbered(ns) = view maps.shapes else {
+            return Error("unexpected shape remap")
+        }
+        let Numbered(ng) = view maps.signatures else {
+            return Error("unexpected signature remap")
+        }
+        let Numbered(np) = view maps.pointees else {
+            return Error("unexpected pointee remap")
+        }
+        entries += ns + ng + np
+        assert(list.is_empty(b.hooks) && ng == 1 && np == 0)
+        assert(list.is_empty(p.tables.signatures[0].wire.refs))
+        let mut out = Output(data: list.with_capacity(item.body.len), limit: item.body.len)
+        for id in b.shapes {
+            let r = view p.tables.shapes[int.widen(id)]
+            assert(option.is_none(r.presentation))
+            let start = result.unwrap(emit_wire_refs(mut out, p.raw, r.wire, maps, UnmappedShape))
+            assert(start == r.wire.start)
+            shapes += 1
+            refs += list.len(r.wire.refs)
+        }
+        for id in b.instances {
+            let w = view p.tables.instances[int.widen(id)].wire
+            assert(
+                result.unwrap(emit_wire_refs(mut out, p.raw, w, maps, UnmappedInstance)) == w.start,
+            )
+            refs += list.len(w.refs)
+        }
+        assert(list.is_empty(out.data))
+    }
+    assert(entries == 1960 && shapes == 1920 && refs == 1959)
+    Ok(())
+}
+
+@test
+fn unpack_remaps_match_canonical_ulebs_and_first_occurrences() -> Result[(), String] {
+    let mut ids: List[u32] = []
+    for i in 0u64 .. 16385 {
+        list.push(mut ids, int.truncate(i))
+    }
+    let plain = clone(ids)
+    list.swap(mut ids, 0, 16384)
+    list.swap(mut ids, 127, 128)
+    let mut raw: Bytes = [0xaa]
+    let mut refs: List[Reference] = []
+    for id in [0u32, 1u32, 127u32, 128u32, 16383u32, 16384u32] {
+        for kind in [LayoutRef, StaticRef, SignatureRef, PointeeRef, ResultPtrRef] {
+            list.push(mut raw, 0x55)
+            let start = list.len(raw)
+            bytebuf.append_uleb(mut raw, int.widen(id))
+            list.push(mut refs, Reference(kind: clone(kind), id, start, end: list.len(raw)))
+        }
+    }
+    list.push(mut raw, 0xbb)
+    let w = RowWire(start: 0, end: list.len(raw), refs: take refs)
+    let partial = LocalMaps(shapes: Numbered(1), signatures: Numbered(0), pointees: Numbered(1))
+    let mut short = Output(data: list.with_capacity(3), limit: 2)
+    let Error(BodyOverflow) = emit_wire(mut short, raw, w, partial, UnmappedSignature) else {
+        return Error("missing signature masked earlier overflow")
+    }
+    short.limit = 3
+    let Error(UnmappedSignature) = emit_wire(mut short, raw, w, partial, UnmappedSignature) else {
+        return Error("copy passed missing signature")
+    }
+    for size in [65536u64, 65537u64] {
+        let mut d = debit(sc_control_limits(), [0; 32])
+        let mut repeated = clone(ids)
+        list.push(mut repeated, 128)
+        let cost = if size == 65536 {
+            size * 4
+        } else {
+            list.len(repeated) * 32
+        }
+        d.limits.decoded_bytes = cost - 1
+        let Error(
+            Limit(which: DecodeBytes, used: Some(used), ..),
+        ) = pool_map(size, repeated, true, mut d) else {
+            return Error("duplicate masked map budget")
+        }
+        assert(used == cost && d.decoded == 0)
+        d.limits = sc_control_limits()
+        let Error(Malformed(why)) = pool_map(size, repeated, true, mut d) else {
+            return Error("duplicate shape accepted")
+        }
+        assert(why == "duplicate packed type pool index in body" && d.decoded == cost)
+        let shuffled = result.unwrap(pool_map(size, repeated, false, mut d))
+        assert(d.decoded == cost * 2 && pool_local(shuffled, 65535) == None)
+        let direct = result.unwrap(pool_map(size, plain, false, mut d))
+        for i in 0u64 .. list.len(ids) {
+            assert(pool_local(shuffled, ids[i]) == Some(i))
+        }
+        for change_signatures in [false, true] {
+            let maps = if change_signatures {
+                LocalMaps(
+                    shapes: clone(direct),
+                    signatures: clone(shuffled),
+                    pointees: clone(direct),
+                )
+            } else {
+                LocalMaps(
+                    shapes: clone(shuffled),
+                    signatures: clone(direct),
+                    pointees: clone(shuffled),
+                )
+            }
+            let want = if change_signatures {
+                sc_remap_row(raw, w, plain, ids, plain)
+            } else {
+                sc_remap_row(raw, w, ids, plain, ids)
+            }
+            let mut out = Output(data: list.with_capacity(list.len(want)), limit: list.len(want))
+            result.unwrap(emit_wire(mut out, raw, w, maps, UnmappedSignature))
+            assert(out.data == want)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn unpack_shape_hooks_flags_and_refusal_order() -> Result[(), String] {
+    let mut d = debit(sc_control_limits(), [0; 32])
+    let mut shapes: Bytes = []
+    sc_push_nested_shapes(mut shapes, 16)
+    let mut at = 0u64
+    let rows = result.unwrap(shape_rows(shapes, mut at, mut d, false))
+    let mut pack = b"HIRPACK\x00\x03\x00\x10"
+    let mut want = b"HIRBODY\x00\x16\x00\x10"
+    let mut hooks: Bytes = [15]
+    let flags: Bytes = [0, 1, 2, 3, 5, 7]
+    for i in 0u64 .. 16 {
+        let r = view rows[i]
+        let mask: u8 = int.truncate(i)
+        list.append(mut pack, list.slice(shapes, r.wire.start, r.grant_at))
+        list.append(mut want, list.slice(shapes, r.wire.start, r.hook_at))
+        if mask != 0 {
+            list.push(mut hooks, mask)
+            list.push(mut hooks, mask)
+        }
+        let values = [127u64, 128u64, 16383u64, 16384u64]
+        for k in 0u64 .. 4 {
+            let present = (mask >> int.truncate::[u64, u8](k)) & 1
+            if k < 2 {
+                list.push(mut want, present)
+            }
+            if k == 2 {
+                list.push(mut want, mask >> 2)
+            }
+            if present != 0 {
+                bytebuf.append_uleb(mut hooks, values[k])
+                bytebuf.append_uleb(mut want, values[k])
+            }
+        }
+        list.put_word_le(mut pack, i)
+        list.put_word_le(mut want, i)
+        let f = flags[i % list.len(flags)]
+        list.push(mut pack, f)
+        if (f & 2) != 0 {
+            list.append(mut pack, b"\x00\x00")
+            list.push(mut want, f & 1)
+        } else {
+            list.push(mut want, f)
+        }
+    }
+    list.append(mut want, b"\x00\x00\x00\x00\x00")
+    let expected = ObjectRef(hash: result.unwrap(object_hash(0, want)), len: list.len(want))
+    list.append(mut pack, b"\x00\x00\x00\x01")
+    list.append(mut pack, inline.as_list(expected.hash))
+    list.push(mut pack, 16)
+    for i in 0u64 .. 16 {
+        list.push(mut pack, int.truncate(i))
+    }
+    list.append(mut pack, hooks)
+    list.append(mut pack, b"\x00\x00\x00\x01\x00\x01\x00\x00")
+    let mut p = result.unwrap(decode_pack(take pack, mut d))
+    let before = d.decoded
+    d.limits.decoded_bytes = before + expected.len + 64
+    assert(result.unwrap(unpack_body(p, 0, expected, mut d)) == want)
+    assert(d.decoded == before + expected.len)
+    let mut wrong = clone(expected)
+    wrong.hash[0] = wrong.hash[0] ^ 1
+    let mut bad = debit(sc_control_limits(), [0; 32])
+    let Error(Hash(key)) = unpack_body(p, 0, wrong, mut bad) else {
+        return Error("wrong hash")
+    }
+    assert(key == digest_key(wrong.hash) && bad.decoded == wrong.len)
+    p.bodies[0].shapes = [0]
+    wrong.len = 11
+    let Error(Malformed(why)) = unpack_body(p, 0, wrong, mut bad) else {
+        return Error("missing next shape")
+    }
+    assert(why == "packed type references unmapped pool entry")
+    wrong.len = 10
+    let Error(Hash(_)) = unpack_body(p, 0, wrong, mut bad) else {
+        return Error("short header")
+    }
+    Ok(())
+}
