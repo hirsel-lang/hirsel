@@ -330,6 +330,8 @@ pub fn supply(
 
 pub type Edit = (String, Option[Bytes], Bytes)
 
+pub type EditScope: key = PackageFiles | FixRound
+
 /// The first failure of a multi-file edit, by workspace-relative path.
 pub type EditError =
     InvalidPath(String)
@@ -381,6 +383,7 @@ fn keep_cleanup[E, F](mut into: std.failure.Failure[E], from: std.failure.Failur
 fn restore_edit(
     d: Dir,
     edit: Edit,
+    limit: u64,
     replace: scoped fn(
         String,
         Bytes,
@@ -389,12 +392,7 @@ fn restore_edit(
     mut f: std.failure.Failure[EditError],
 ) -> std.failure.Effect waits {
     let (path, before, after) = view edit
-    let current = match dep_read_optional(
-        d,
-        map.new(),
-        path,
-        dep_edit_core.dep_hdata_limits().bytes,
-    ) {
+    let current = match dep_read_optional(d, map.new(), path, limit) {
         Ok(take raw) => take raw,
         Error(why) => {
             std.failure.add(mut f, "restore", path, why)
@@ -420,10 +418,10 @@ fn restore_edit(
     }
     keep_cleanup(mut f, r)
     std.failure.add(mut f, "restore", path, replace_reason(r.primary))
-    if r.effect == Committed {
-        Unchanged
-    } else {
-        Committed
+    match r.effect {
+        Committed => Unchanged,
+        Possible => Possible,
+        Unchanged => Committed,
     }
 }
 
@@ -437,6 +435,7 @@ pub fn commit_edits(
     commit_edits_with(
         d,
         edits,
+        PackageFiles,
         scoped fn(
             path: String,
             data: Bytes,
@@ -453,13 +452,17 @@ pub fn commit_edits(
 pub fn commit_edits_with(
     d: Dir,
     edits: List[Edit],
+    scope: EditScope,
     replace: scoped fn(
         String,
         Bytes,
     ) -> Result[(), std.failure.Failure[std.file.ReplaceError]] waits,
     remove: scoped fn(String) -> Result[(), IoError] waits,
 ) -> Result[List[String], std.failure.Failure[EditError]] waits {
-    let limit = dep_edit_core.dep_hdata_limits().bytes
+    let limit = match scope {
+        PackageFiles => dep_edit_core.dep_hdata_limits().bytes,
+        FixRound => pkg_archive_core.CONTENT_LIMIT,
+    }
     let mut seen: Map[String, bool] = map.new()
     for (path, before, after) in edits {
         if map.contains(seen, path) || pkg_archive_core.norm_file_rel(path) != Some(clone(path)) {
@@ -471,7 +474,7 @@ pub fn commit_edits_with(
         }
         let current = dep_read_optional(d, map.new(), path, limit)
             ?=> |why| std.failure.new(Unreadable(why), Unchanged)
-        if current != before {
+        if current != before || (scope == FixRound && !option.is_some(before)) {
             return Error(std.failure.new(Changed(clone(path)), Unchanged))
         }
     }
@@ -481,10 +484,12 @@ pub fn commit_edits_with(
         let mut count = i
         let failed = match dep_read_optional(d, map.new(), path, limit) {
             Ok(raw) if raw == before => {
-                count += 1
                 match replace(path, after) {
                     Ok(()) => None,
                     Error(r) => {
+                        if r.effect != Unchanged {
+                            count += 1
+                        }
                         let mut f = std.failure.new(
                             NotWritten(clone(path), clone(r.primary)),
                             Unchanged,
@@ -504,7 +509,7 @@ pub fn commit_edits_with(
                 count -= 1
                 effect = stronger(
                     effect,
-                    restore_edit(d, edits[count], replace, remove, mut failure),
+                    restore_edit(d, edits[count], limit, replace, remove, mut failure),
                 )
             }
             failure.effect = effect

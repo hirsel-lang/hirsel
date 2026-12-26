@@ -5,7 +5,7 @@
 // first write through a handle opened on it stores half the bytes and fails with
 // EIO.
 
-type Fault: key = RefuseRename | RefuseOpen | TearWrite
+type Fault: key = RefuseRename | RefuseOpen | TearWrite | FailOneRename | FailOneSync
 
 fn name_of(call: Call[DirOp], at: u64, len: u64) -> String {
     let mut raw: Bytes = list.with_capacity(len)
@@ -58,6 +58,7 @@ fn forward(
     let mut s = take p
     let mut problem: Option[String] = None
     let mut refusing = false
+    let mut fail_sync = false
     let mut tear: Option[u64] = None
     let mut files: Map[u64, HostFile] = map.new()
     let mut next = 1u64
@@ -164,7 +165,14 @@ fn forward(
                 if fault == RefuseRename && (refusing || target_name == target) {
                     refusing = true
                     Failed(Other(5))
+                } else if fault == FailOneRename && target_name == target && !refusing {
+                    refusing = true
+                    Failed(Other(28))
                 } else {
+                    if fault == FailOneSync && target_name == target && !refusing {
+                        refusing = true
+                        fail_sync = true
+                    }
                     done(host.rename(backing, name_of(c, 1, from), target_name))
                 }
             },
@@ -173,7 +181,12 @@ fn forward(
             } else {
                 done(host.remove(backing, name_of(c, 1, path)))
             },
-            SyncDir(dir) if dir == 0 => done(host.sync_dir(backing)),
+            SyncDir(dir) if dir == 0 => if fail_sync {
+                fail_sync = false
+                Failed(Other(5))
+            } else {
+                done(host.sync_dir(backing))
+            },
             _ => {
                 if !option.is_some(problem) {
                     problem = Some(string.from("an operation the edit does not issue"))
@@ -249,6 +262,272 @@ fn partial_edit_keeps_its_cause_and_both_failed_restorations(
     drop(take backing)
     let _ = task.join(take disk)
     drop(take hand)
+    Ok(())
+}
+
+type FixRace: key =
+    BeforeRename
+    | AfterRename
+    | EditNext
+    | DeleteNext
+    | EditAndDelete
+    | RefuseRestore
+    | StaleRestore
+    | UnknownWrite
+
+fn fix_with_fault(
+    tasks: Tasks,
+    cmd: table.Command,
+    race: FixRace,
+    json: bool,
+    expected: List[Option[Bytes]],
+) -> Result[bool, render.Output] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (
+        backing,
+        take disk,
+    ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let edits: List[
+        pkg_resolve.Edit,
+    ] = [("a", Some(b"a0"), b"a1"), ("b", Some(b"b0"), b"b1"), ("c", Some(b"c0"), b"c1")]
+    for (name, original, _) in edits {
+        result.unwrap(std.file.write(backing, name, option.unwrap(clone(original))))
+    }
+    let fault: Fault = if race == BeforeRename {
+        FailOneRename
+    } else {
+        FailOneSync
+    }
+    let (served, port) = provide.dir(bytes 65536)
+    let server = task.spawn(tasks, bytes 4194304, backing, take port, "c", fault, forward)
+    let reported = pkg_local.publish_fixes(
+        served,
+        edits,
+        cmd,
+        json,
+        scoped fn(
+            path: String,
+            data: Bytes,
+        ) -> Result[(), std.failure.Failure[std.file.ReplaceError]] waits {
+            if path == "b" && data == b"b0" && (race == RefuseRestore || race == StaleRestore) {
+                return Error(std.failure.new(NotReplaced(Denied), Unchanged))
+            }
+            let written = pkg_resolve.replace_rel(served, path, data)
+            if path == "b" && data == b"b1" {
+                if race == EditNext || race == StaleRestore {
+                    result.unwrap(std.file.write(backing, "c", b"editor"))
+                } else if race == DeleteNext {
+                    result.unwrap(host.remove(backing, "c"))
+                }
+            }
+            if path == "c" && data == b"c1" {
+                if race == BeforeRename {
+                    result.unwrap(std.file.write(backing, "c", b"c1"))
+                } else if race == EditAndDelete {
+                    result.unwrap(std.file.write(backing, "a", b"editor"))
+                    result.unwrap(host.remove(backing, "b"))
+                } else if race == UnknownWrite {
+                    return Error(std.failure.new(NotReplaced(Denied), Possible))
+                }
+            }
+            take written
+        },
+    )
+    let mut final_bytes: List[Option[Bytes]] = []
+    for (name, _, _) in edits {
+        let observed: Option[Bytes] = match host.stat(backing, name) {
+            Error(NotFound) => None,
+            Error(e) => fail(pkg_archive_core.io_message(e)),
+            Ok(_) => Some(option.unwrap(read_back(backing, name))),
+        }
+        list.push(mut final_bytes, take observed)
+    }
+    drop(take served)
+    match task.join(take server) {
+        Ok(None) => {},
+        Ok(Some(problem)) => fail(problem),
+        Error(Failed(causes)) => fail(std.task.causes_text(causes)),
+        Error(_) => fail("the forwarding Dir was cancelled"),
+    }
+    drop(take backing)
+    let _ = task.join(take disk)
+    drop(take hand)
+    for i in 0u64 .. list.len(edits) {
+        if final_bytes[i] != expected[i] {
+            let got = result
+                .unwrap(string.from_utf8(option.unwrap_or(clone(final_bytes[i]), b"<absent>")))
+            let want = result
+                .unwrap(string.from_utf8(option.unwrap_or(clone(expected[i]), b"<absent>")))
+            let cause = match reported {
+                Ok(true) => "published",
+                Ok(false) => "stale",
+                Error(out) => "\(out.err)\(out.out)",
+            }
+            fail("\(edits[i].0) holds \(got), expected \(want): \(cause)")
+        }
+    }
+    take reported
+}
+
+fn fix_source_limits(tasks: Tasks, cmd: table.Command) waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (d, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 2097152, bytes 67108864)
+    let old = std.list.filled(1048577, b'x')
+    let new = std.list.filled(1048577, b'y')
+    let edits: List[
+        pkg_resolve.Edit,
+    ] = [("a.hirsel", Some(clone(old)), clone(new)), ("b.hirsel", Some(b"b0"), b"b1")]
+    result.unwrap(std.file.write(d, "a.hirsel", old))
+    let Error(f) = pkg_resolve.commit_edits(d, edits) else {
+        fail("package edit accepted oversized content")
+    }
+    let TooLarge(_) = f.primary else {
+        fail("lost the manifest bound")
+    }
+    let Ok(
+        false,
+    ) = pkg_local.publish_fixes(
+        d,
+        edits,
+        cmd,
+        false,
+        scoped fn(
+            _: String,
+            _: Bytes,
+        ) -> Result[(), std.failure.Failure[std.file.ReplaceError]] waits {
+            fail("wrote before checking the whole round")
+        },
+    ) else {
+        fail("missing file was not stale")
+    }
+    result.unwrap(std.file.write(d, "b.hirsel", b"b0"))
+    for deny in [true, false] {
+        let report = pkg_local.publish_fixes(
+            d,
+            edits,
+            cmd,
+            false,
+            scoped fn(
+                path: String,
+                data: Bytes,
+            ) -> Result[(), std.failure.Failure[std.file.ReplaceError]] waits {
+                if deny && path == "b.hirsel" {
+                    return Error(std.failure.new(NotReplaced(Denied), Unchanged))
+                }
+                pkg_resolve.replace_rel(d, path, data)
+            },
+        )
+        if deny {
+            let Error(out) = report else {
+                fail("lost the second file error")
+            }
+            assert(out.err == "hirsel fix: b.hirsel: Permission denied\n")
+            assert(
+                read_back(d, "a.hirsel") == Some(clone(old))
+                    && read_back(d, "b.hirsel") == Some(b"b0"),
+            )
+        } else {
+            let Ok(true) = report else {
+                fail("fix rejected a source over the manifest bound")
+            }
+            assert(
+                read_back(d, "a.hirsel") == Some(clone(new))
+                    && read_back(d, "b.hirsel") == Some(b"b1"),
+            )
+        }
+    }
+    drop(take d)
+    let _ = task.join(take disk)
+    drop(take hand)
+}
+
+@test
+fn fix_round_preserves_intervening_writes_and_reports_rollback(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let commands = table.table()
+    let cmd = view commands[option.unwrap(table.find(commands, "fix"))]
+    fix_source_limits(tasks, cmd)
+    let stale: List[(FixRace, Option[Bytes])] = [(EditNext, Some(b"editor")), (DeleteNext, None)]
+    for (race, last) in stale {
+        let Ok(
+            false,
+        ) = fix_with_fault(tasks, cmd, race, false, [Some(b"a0"), Some(b"b0"), clone(last)]) else {
+            fail("a later file changed after preflight but the round was not stale")
+        }
+    }
+    for (
+        race,
+        b,
+        c,
+        message,
+    ) in [
+        (BeforeRename, b"b0", b"c1", "c: os error 28"),
+        (AfterRename, b"b0", b"c0", "c: not synced: os error 5"),
+        (UnknownWrite, b"b0", b"c0", "c: Permission denied"),
+        (
+            RefuseRestore,
+            b"b1",
+            b"c0",
+            "c: not synced: os error 5\neffect committed\ncleanup restore b: Permission denied",
+        ),
+        (
+            StaleRestore,
+            b"b1",
+            b"editor",
+            "c changed during fix\neffect committed\ncleanup restore b: Permission denied",
+        ),
+    ] {
+        let Error(
+            out,
+        ) = fix_with_fault(
+            tasks,
+            cmd,
+            race,
+            false,
+            [Some(b"a0"), Some(clone(b)), Some(clone(c))],
+        ) else {
+            fail("fix silently dropped \(message)")
+        }
+        assert(out.status == 1 && out.out == "" && out.err == "hirsel fix: \(message)\n")
+    }
+    let Error(
+        out,
+    ) = fix_with_fault(tasks, cmd, EditAndDelete, true, [Some(b"editor"), None, Some(b"c0")]) else {
+        fail("fix lost the sync failure")
+    }
+    assert(out.status == 1 && out.err == "")
+    region r {
+        let doc = result.unwrap(std.json.parse(r, out.out))
+        let Some(error) = std.json.field(doc, "error") else {
+            fail("missing error")
+        }
+        let Some(outcome) = std.json.field(doc, "outcome") else {
+            fail("missing outcome")
+        }
+        let Some(ds) = std.json.field(doc, "diagnostics") else {
+            fail("missing diagnostics")
+        }
+        assert(result.unwrap(std.json.text_field(doc, "contract")) == "execute")
+        assert(result.unwrap(std.json.text_field(error, "code")) == "edit_failed")
+        assert(result.unwrap(std.json.text_field(error, "message")) == "c: not synced: os error 5")
+        assert(result.unwrap(std.json.text_field(outcome, "effect")) == "possible")
+        assert(std.json.array_len(ds) == Some(3))
+        let Some(first) = std.json.array_get(ds, 0) else {
+            fail("missing primary")
+        }
+        assert(result.unwrap(std.json.text_field(first, "message")) == "c: not synced: os error 5")
+        for (i, path) in [(1u64, "b"), (2u64, "a")] {
+            let Some(d) = std.json.array_get(ds, i) else {
+                fail("missing cleanup")
+            }
+            assert(result.unwrap(std.json.text_field(d, "field")) == path)
+            assert(
+                result.unwrap(std.json.text_field(d, "message"))
+                    == "cleanup restore \(path): changed during rollback",
+            )
+        }
+    }
     Ok(())
 }
 
