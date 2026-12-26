@@ -37,26 +37,137 @@ pkg fn check_table_read[Event: inert + shareable + send](
         return check_snapshot_binding(bindings, tx.base, stamp, store_key, name, id)
     }
     if stamp != 0 {
-        if let Some(access) = lookup_cached_catalog_read(tx, stamp, id, name) {
+        if let Some(access) = table_binding(tx, stamp, id, name) {
             return Ok(access)
         }
     }
-    if !catalog.holds_schemas(pages.get_page_row(tx_roots(tx).catalog, name.key), name, id)? {
+    let tree = tx_catalog(tx)
+    let (row, binding) = if stamp != 0 && list.len(name.key) > TX_INLINE_KEY_MAX {
+        let Some((leaf, slot, route)) = page_layout.walk_position(tree.root, name.key) else {
+            return Error(Stale(id))
+        }
+        let key = if route != 0 {
+            Some(TxInlineKey(len: CATALOG_ROUTE, words: [route, slot, 0u64, 0u64]))
+        } else {
+            None
+        }
+        (page_layout.value_at(leaf, slot), key)
+    } else {
+        (pages.get_page_row(tree, name.key), pack_inline_key(name.key))
+    }
+    if !catalog.holds_schemas(row, name, id)? {
         return Ok(ReadOnly)
     }
+    let access = leaf_table_access(page_layout.image_of(tree.root), id)
     if stamp != 0 {
-        if let Some(packed) = pack_inline_key(name.key) {
+        if let Some(packed) = binding {
             let entry = TxCatalogCacheEntry(
                 id,
                 key: packed,
                 shape: name.shape,
                 readable: true,
-                access: CheckIndexes,
+                access,
             )
             cell.with(tx_local_cache(tx), (stamp, entry), cache_catalog_entry)
         }
     }
-    Ok(CheckIndexes)
+    Ok(access)
+}
+
+// A name too long for the inline key keeps the exact slot instead. Verify its
+// full key in the stamped root, including the tail of a renamed table.
+const CATALOG_ROUTE: u8 = 255
+
+fn table_binding[Event: inert + shareable + send](
+    tx: TxState[Event],
+    stamp: u64,
+    id: u32,
+    name: catalog.CatalogName,
+) -> Option[TableAccess] {
+    let n = list.len(name.key)
+    if n > 16 && n <= TX_INLINE_KEY_MAX {
+        return lookup_cached_catalog_read(tx, stamp, id, name)
+    }
+    let width = if n > TX_INLINE_KEY_MAX {
+        CATALOG_ROUTE
+    } else {
+        int.truncate(n)
+    }
+    let (
+        access,
+        first,
+        second,
+    ) = cell.with(
+        tx_local_cache(tx),
+        (stamp, id, name.shape, width),
+        fn(
+            mut local: TxLocalCache,
+            take q: (u64, u32, u64, u8),
+        ) -> Option[(TableAccess, u64, u64)] {
+            let cache = view local.catalog
+            if cache.stamp != q.0 || cache.count == 0 {
+                return None
+            }
+            let entry = if cache.e0.id == q.1 {
+                view cache.e0
+            } else if cache.count > 1 && cache.e1.id == q.1 {
+                view cache.e1
+            } else {
+                return None
+            }
+            if entry.readable && entry.shape == q.2 && entry.key.len == q.3 {
+                return Some((entry.access, entry.key.words[0], entry.key.words[1]))
+            }
+            None
+        },
+    )?
+    if width == CATALOG_ROUTE {
+        let path = page_inline.row_path(first, second)
+        let _ = page_layout.lookup_leaf_slot_hint(tx_catalog(tx).root, name.key, path)?
+        return Some(access)
+    }
+    let head = if n < 8 {
+        pack_tail_u64(name.key, 0, n)
+    } else {
+        (list.word_le(name.key, 0) : u64)
+    }
+    if first != head {
+        return None
+    }
+    if n > 8 && second != (list.word_le(name.key, n - 8) : u64) >> (8 * (16 - n)) {
+        return None
+    }
+    Some(access)
+}
+
+// Only a leaf root covers the complete catalog. Its first key at or past
+// the index prefix decides whether this table needs any index bindings.
+fn leaf_table_access(image: page_layout.Image, id: u32) -> TableAccess {
+    if page_layout.level(image) != 0 {
+        return CheckIndexes
+    }
+    let raw = page_layout.payload(image)
+    let tag = catalog.prefix_byte(IndexPrefix)
+    if page_layout.raw_prefix_len(raw) != 0 && raw[page_layout.HEADER] != tag {
+        return NoIndexes
+    }
+    if id == 4294967295u32 {
+        return CheckIndexes
+    }
+    let mut prefix: Inline[u8, 5] = [0; 5]
+    prefix[0] = tag
+    inline.set_word_be(mut prefix, 1, id)
+    let (at, _) = page_layout.search(image, bytebuf.view_inline(prefix, 0, 5))
+    let n = page_layout.count(image)
+    if at == n {
+        return NoIndexes
+    }
+    inline.set_word_be(mut prefix, 1, id + 1)
+    if page_inline.compare_key(raw, n, at, bytebuf.view_inline(prefix, 0, 5)) == Less {
+        CheckIndexes
+    } else {
+        NoIndexes
+    }
 }
 
 pkg fn check_index_read[Event: inert + shareable + send](
@@ -121,15 +232,11 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
 ) -> Result[Result[bool, E], store.Error] {
     let reads = tx_reads(tx)
     let mut scan = read.scan_span()
-    let edge = clone(
-        if reverse {
-            high
-        } else {
-            low
-        },
-    )
-    let start = clone(low)
-    let end = clone(high)
+    let edge = if reverse {
+        view high
+    } else {
+        view low
+    }
     let noted = scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
         if let Some(logged) = reads {
             read.note_row(logged, ops, mut scan, reverse, edge, id, prefix, suffix)
@@ -169,7 +276,7 @@ pkg fn visit_range_rows[Event: inert + shareable + send, E](
         }
     }
     if let Ok(true) = result {
-        read.note_rest(reads, ops, mut scan, reverse, start, end)
+        read.note_rest(reads, ops, mut scan, reverse, low, high)
     }
     Ok(take result)
 }

@@ -9,11 +9,36 @@ fn writable_bytes(
     schema: u16,
 ) -> Result[Option[List[(u64, indexes.Catalog)]], Error] {
     let access = txn.check_table_read(tx.inner, store_id, catalog_key, id)?
+    resolve_table_indexes(tx, id, schema, access)
+}
+
+fn resolve_table_indexes(
+    tx: Tx,
+    id: u32,
+    schema: u16,
+    access: txn.TableAccess,
+) -> Result[Option[List[(u64, indexes.Catalog)]], Error] {
     match access {
         NoIndexes => Ok(None),
         ReadOnly => Error(Stale(id)),
         CheckIndexes => declared_indexes(tx, id, schema),
     }
+}
+
+fn table_write_access(
+    tx: Tx,
+    store_id: StoreId,
+    id: u32,
+    catalog_key: catalog.CatalogName,
+) -> Result[txn.TableAccess, Error] {
+    txn.check_write_attempt(tx.inner)?
+    if let IndexAborted(stop) = txn.tx_abort(tx.inner) {
+        return Error(index_stop_error(stop)?)
+    }
+    if tx.overlay {
+        check_app_tx(tx, catalog_key.key)?
+    }
+    txn.check_table_read(tx.inner, store_id, catalog_key, id)
 }
 
 fn check_table_write_bytes(
@@ -23,14 +48,7 @@ fn check_table_write_bytes(
     catalog_key: catalog.CatalogName,
     schema: u16,
 ) -> Result[Option[List[(u64, indexes.Catalog)]], Error] {
-    txn.check_write_attempt(tx.inner)?
-    if let IndexAborted(stop) = txn.tx_abort(tx.inner) {
-        return Error(index_stop_error(stop)?)
-    }
-    if tx.overlay {
-        check_app_tx(tx, catalog_key.key)?
-    }
-    writable_bytes(tx, store_id, id, catalog_key, schema)
+    resolve_table_indexes(tx, id, schema, table_write_access(tx, store_id, id, catalog_key)?)
 }
 
 fn check_table_read_bytes(
@@ -39,12 +57,7 @@ fn check_table_read_bytes(
     id: u32,
     catalog_key: catalog.CatalogName,
 ) -> Result[(), Error] {
-    let _ = txn.check_table_read(
-        tx.inner,
-        StoreId(hi: store_id.hi, lo: store_id.lo),
-        catalog_key,
-        id,
-    )?
+    let _ = txn.check_table_read(tx.inner, store_id, catalog_key, id)?
     check_app_tx(tx, catalog_key.key)
 }
 
@@ -55,7 +68,12 @@ fn prepare_table_put(
     catalog_key: catalog.CatalogName,
     schema: u16,
 ) -> Result[(Option[List[(u64, indexes.Catalog)]], Bytes, bool), Error] {
-    let indexes = check_table_write_bytes(tx, store_id, id, catalog_key, schema)?
+    let access = table_write_access(tx, store_id, id, catalog_key)?
+    let indexes = if access == NoIndexes {
+        None
+    } else {
+        resolve_table_indexes(tx, id, schema, access)?
+    }
     let tail = txn.tx_frame_tail(tx.inner) == pages.OPEN_FRAME_TAIL
     let key = if !tail {
         match txn.take_recycled_key(tx.inner, id, 12u64) {
@@ -783,8 +801,7 @@ fn rows_resume_next_bytes(
 }
 
 fn check_published_prefix(id: u32, tree_key: Bytes) -> Result[(), Error] {
-    let mine = catalog.prefix(id)?
-    if list.len(tree_key) < 4 || list.slice(tree_key, 0, 4) != list.slice(mine, 0, 4) {
+    if list.len(tree_key) < 4 || (list.word_be(tree_key, 0) : u32) != id {
         return Error(Missing("table"))
     }
     Ok(())

@@ -1,29 +1,16 @@
-fn walk_mixed_checkpoint_leaf(
-    page: Arc[page_layout.Page],
-    key: Bytes,
-) -> Result[Option[(View[Arc[page_layout.Page]], u64)], page_layout.PagePtr] in page noalloc {
-    let image = page_layout.image_of(page)
-    if let Some(slot) = page_layout.descend(image, key) {
-        let Some(edge) = page_layout.child_slot(page, slot) else {
-            return Ok(None)
-        }
-        return match edge {
-            HotPage(kid) => walk_mixed_checkpoint_leaf(kid, key),
-            ColdPage(ptr) => Error(ptr),
-        }
-    }
-    let (slot, hit) = page_layout.search(image, key)
-    if hit {
-        Ok(Some((view page, slot)))
-    } else {
-        Ok(None)
-    }
-}
-
 pkg scoped type ResidentTableFetch {
     source: ResidentTableSource,
     has_staged: bool,
     has_reads: bool,
+}
+
+fn use_point_index[Event: inert + shareable + send](tx: TxState[Event], key: Bytes) -> bool {
+    let WriterCache(_, _, _) = tx.cache else {
+        return false
+    }
+    option.is_none(view tx.owned.roots)
+        && option.is_none(tx.shared)
+        && list.len(key) <= POINT_INDEX_KEY_MAX
 }
 
 scoped type ResidentTableSource =
@@ -35,8 +22,9 @@ pkg fn prepare_resident_table_fetch[Event: inert + shareable + send](
     tx: TxState[Event],
     id: u32,
 ) -> Option[ResidentTableFetch] in tx {
-    let mut id_key: Bytes = list.with_capacity(4)
-    list.put_word_be(mut id_key, id)
+    let mut prefix: Inline[u8, 4] = [0; 4]
+    inline.set_word_be(mut prefix, 0, id)
+    let id_key = bytebuf.view_inline(prefix, 0, 4)
     let has_staged = pages.data_row_count(tx.owned.ops.rows) != 0 || list.len(tx.owned.below) != 0
     let has_reads = option.is_some(tx.reads)
     if let Some(shared) = tx.shared {
@@ -98,7 +86,9 @@ pkg fn resident_table_fetch_with[Event: inert + shareable + send, R, E](
             None => Ok(Ok(None)),
         },
         ResidentTableHot(id, root) => {
-            let located = if let Some(point_path) = point_index_probe(tx, id, suffix) {
+            let located = if !use_point_index(tx, suffix) {
+                page_layout.lookup_leaf_slot(root, suffix)
+            } else if let Some(point_path) = point_index_probe(tx, id, suffix) {
                 let hinted = page_layout.lookup_leaf_slot_hint(root, suffix, point_path)
                 if option.is_some(hinted) {
                     hinted
@@ -114,9 +104,7 @@ pkg fn resident_table_fetch_with[Event: inert + shareable + send, R, E](
                         },
                     }
                 }
-            } else if list.len(suffix) <= POINT_INDEX_KEY_MAX
-                && option.is_none(view tx.owned.roots)
-                && option.is_none(tx.shared) {
+            } else {
                 match page_layout.walk_position(root, suffix) {
                     Some((leaf, slot, route)) => {
                         point_index_store(tx, id, suffix, page_inline.row_path(route, slot))
@@ -124,8 +112,6 @@ pkg fn resident_table_fetch_with[Event: inert + shareable + send, R, E](
                     },
                     None => None,
                 }
-            } else {
-                page_layout.lookup_leaf_slot(root, suffix)
             }
             let Some((leaf, slot)) = located else {
                 return Ok(Ok(None))
@@ -248,7 +234,7 @@ fn base_row[Event: inert + shareable + send](
         let inner = list.slice(key, 4, list.len(key))
         let child = match edge {
             ColdPage(child) => child,
-            HotPage(root) => match walk_mixed_checkpoint_leaf(root, inner) {
+            HotPage(root) => match page_layout.lookup_mixed_leaf(root, inner) {
                 Ok(None) => return Ok(None),
                 Ok(Some((leaf, slot))) => return Ok(
                     match page_inline.read_row(leaf, slot) {
@@ -293,10 +279,7 @@ fn base_row[Event: inert + shareable + send](
         return Ok(None)
     }
     let fields = pages.collection_descriptor(descriptor)
-    if fields.residency == ResidentTiered {
-        return tx_page_row(tx, key, body)
-    }
-    if fields.kind == CellCollection {
+    if fields.residency == ResidentMemory && fields.kind == CellCollection {
         if list.len(key) != 4 {
             return Ok(None)
         }
@@ -314,27 +297,36 @@ fn base_row[Event: inert + shareable + send](
             return Ok(None)
         }
     }
+    if fields.residency == ResidentTiered {
+        return tx_page_row(tx, edge, key, body)
+    }
     let inner = list.slice(key, 4, list.len(key))
     let HotPage(root) = edge else {
         fail("page: cold child requires a resolver")
     }
+    if let SnapshotCache(_, _) = tx.cache {
+        if let Ok(value) = page_layout.lookup_resident_row(root, inner) {
+            return Ok(found_value(value))
+        }
+    }
     let cache_path = option.is_none(tx.shared)
         && (fields.kind == TableCollection || fields.kind == IndexCollection)
-    let use_point = cache_path
-        && option.is_none(tx.owned.roots)
-        && list.len(inner) <= POINT_INDEX_KEY_MAX
+    let use_point = cache_path && use_point_index(tx, inner)
     let table_id: u32 = list.word_be(key, 0)
-    let cached_path = if cache_path {
-        peek_row_path(tx, pages.tree_stamp(tree), key)
+    let stamp = if cache_path {
+        pages.tree_stamp(tree)
     } else {
-        None
+        0u64
     }
+    let cached_path = peek_row_path(tx, stamp, key)
+    let mut remember = stamp != 0 && list.len(key) <= TX_INLINE_KEY_MAX
     // A resident table hit needs the leaf and its path even on a positive
     // hash probe. Check the single-tx path cache, then the cross-tx point index,
     // before falling back to a tree walk.
     let looked = if let Some(cached) = cached_path {
         let hinted = head_directory.lookup_tree_hint(root, inner, cached.path.path)
         if option.is_some(hinted) {
+            remember = false
             hinted
         } else {
             let fresh = head_directory.lookup_tree(root, inner)
@@ -391,14 +383,14 @@ fn base_row[Event: inert + shareable + send](
     match page_inline.read_row(leaf, slot) {
         None => Ok(None),
         Some(ResidentValue(data)) => {
-            if cache_path {
+            if remember {
                 let prior: u32 = int.truncate(1 + list.len(data))
                 let row = TxRowPath(
                     prior: prior,
                     path: location,
                     child_depth: page_layout.level(page_layout.image_of(root)),
                 )
-                let _ = exchange_row_path(tx, pages.tree_stamp(tree), key, Some(row))
+                let _ = exchange_row_path(tx, stamp, key, Some(row))
             }
             Ok(Some(Some(data)))
         },
@@ -412,14 +404,14 @@ fn base_row[Event: inert + shareable + send](
             pager.tiered_seek(attempt, SeekKey(clone(inner)))
             let resident = pager.tiered_pinned_blob(attempt, tx.pins, ptr)?
             pager.tiered_seek(attempt, SeekOperation)
-            if cache_path {
+            if remember {
                 let prior = page_layout.slot_prior(page_layout.image_of(leaf), slot)
                 let row = TxRowPath(
                     prior: prior,
                     path: location,
                     child_depth: page_layout.level(page_layout.image_of(root)),
                 )
-                let _ = exchange_row_path(tx, pages.tree_stamp(tree), key, Some(row))
+                let _ = exchange_row_path(tx, stamp, key, Some(row))
             }
             Ok(Some(Some(view resident)))
         },
@@ -428,33 +420,11 @@ fn base_row[Event: inert + shareable + send](
 
 fn tx_page_row[Event: inert + shareable + send](
     tx: TxState[Event],
+    edge: View[page_layout.Slot] in tx,
     key: Bytes,
     body: bool,
 ) -> Result[Option[Option[View[Bytes]]], store.Error] in tx {
-    let held = tx_roots(tx)
-    let tree = view held.collections
-    if list.len(key) < 4 {
-        return Ok(None)
-    }
-    let Some(
-        (edge, descriptor),
-    ) = page_layout.collection_slot(tree.root, list.slice(key, 0, 4)) else {
-        return Ok(None)
-    }
-    let fields = pages.collection_descriptor(descriptor)
-    if fields.residency != ResidentTiered {
-        return Ok(found_value(pages.get_page_row(tree, key)))
-    }
-    if fields.kind == LogCollection {
-        if list.len(key) != 12 {
-            return Ok(None)
-        }
-        let sequence: u64 = list.word_be(key, 4)
-        let window = pager.descriptor_bounds(descriptor)
-        if sequence < window.first || sequence >= window.next {
-            return Ok(None)
-        }
-    }
+    let tree = tx_collections(tx)
     if let Some(row) = pager.tiered_replayed_row(tree, key) {
         return Ok(
             match row.now {
@@ -483,7 +453,7 @@ fn tx_page_row[Event: inert + shareable + send](
     }
     let inner = list.slice(key, 4, list.len(key))
     pager.tiered_seek(attempt, SeekKey(clone(inner)))
-    let backing = pager.TieredBorrowedRoot(edge: edge, pins: tx.pins)
+    let backing = pager.TieredBorrowedRoot(edge: view edge, pins: tx.pins)
     if !body {
         let found = pager.tiered_point_present(attempt, backing, inner)?
         pager.tiered_seek(attempt, SeekOperation)
@@ -558,11 +528,12 @@ pkg fn tx_tiered_descriptor[Event: inert + shareable + send](
     if let None = tx.attempt {
         return Ok(false)
     }
-    let held = tx_roots(tx)
-    let tree = view held.collections
+    let tree = tx_collections(tx)
+    let mut prefix: Inline[u8, 4] = [0; 4]
+    inline.set_word_be(mut prefix, 0, collection)
     let Some(
         (_, residency),
-    ) = page_layout.collection_residency(tree.root, catalog.prefix(collection)?) else {
+    ) = page_layout.collection_residency(tree.root, bytebuf.view_inline(prefix, 0, 4)) else {
         return Ok(false)
     }
     Ok(residency != 0 || option.is_some(tree.checkpoint))
