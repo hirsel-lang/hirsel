@@ -524,6 +524,17 @@ the caller and already the cwd here. host-run creates `STATE/catalog`,
 starts ingress, then the catalog and its workload launcher. Losing any of
 them ends the host.
 
+Mode 3 retains the running CLI image on descriptor 8 and the selected
+`XDG_CONFIG_HOME` or `HOME` entry for host key lookup. For a start with sealed
+grants, host-run executes that descriptor in STATE with a private Unix packet
+socket on stdin. The request uses the entry rights format with each vault
+name in place of its value. Slot 26 vault operation 30 checks the peer's
+UID, parent PID and executable against the pinned host-run before reading
+the request. The CLI opens just those names under one vault lock. Operation
+31 replies on the same socket. The host checks every returned label and
+policy against its request and wipes the reply after filling the child's
+pipe. No workload inherits the CLI descriptor or its configuration.
+
 The second form is the development host. It serves cleartext HTTP on PORT of
 127.0.0.1 only and tracks its direct children by pidfd. STATE is an existing
 owned 0700 directory with an absolute path.

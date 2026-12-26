@@ -5964,7 +5964,13 @@ on the rights pipe. A recipe publishes the source and policy of each sealed bind
 image lists the vault name, policy and per-kind index in `.hirsel_launch`, where the launcher
 reads them. Startup consumes the descriptor before binding the parameter.
 A missing right or a policy mismatch refuses the start. The runtime exposes entry
-rights only through their typed parameters. Neither application Dir mounts nor
+rights only through their typed parameters.
+
+For `hirsel host run --state STATE`, each start reads the selected values from
+`STATE/sealed/values` under the vault lock. A successful `hirsel secret set` or
+`hirsel secret rotate` takes effect at the next start, even when the host was already
+running. A Place cannot request `fleet_control_write`, `fleet_bucket` or a name
+beginning with `store_backup_` as an entry right. Neither application Dir mounts nor
 Exec children receive plaintext files or secret-bearing descriptors. An approved
 Exec profile runs with the OS user's authority over host files and services,
 including host-key files and any user-accessible TPM unwrap. [EXEC-1 trust boundary](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them) and [EXEC-3 spawn](exec.md#exec-3-spawn).

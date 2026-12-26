@@ -537,6 +537,64 @@ upload-traces:
 	    (cd "$$mode"; exec ../capture "$$mode") > "$$dest/recipe-upload-$$mode.ndjson"
 	done
 
+# The system manager delegates the memory controller for this actual host.
+SEALED_PORT ?= 21790
+.PHONY: sealed-start
+sealed-start:
+	@test -n "$(OUT)"
+	umask 077
+	out=$$(realpath "$(OUT)")
+	cli=$$(realpath "$(HIRSEL)")
+	root=$$(mktemp -d "$$HOME/.cache/hirsel-entries-XXXXXXXX")
+	unit=hirsel-entries-$$$$.service
+	cleanup_entries() {
+	    if test -n "$${parent:-}"; then
+	        sudo -n systemctl stop "$$unit" || :
+	        wait "$$parent" || tail -5 "$$root/host.log" >&2
+	    fi
+	    rm -rf -- "$$root" "$$out"
+	}
+	trap cleanup_entries EXIT
+	src=tools/tests/fixtures/operator-lifecycle
+	sed 's/_input: Stdin,/early: Secret[Bytes], late: Secret[Bytes], login: Cred,/; /runner.serve_checked(/i\    check_entries(early, late, login)?' "$$src/place.hirsel" > "$$root/main.hirsel"
+	cat $(HERE)/entries.hirsel >> "$$root/main.hirsel"
+	sed -e 's/536870912/1073741824/' \
+	    -e 's/Stdin/Secret(parameter: "early", source: Sealed("before"), policy: "mac"), Secret(parameter: "late", source: Sealed("after"), policy: "mac"), Cred(parameter: "login", source: "sealed:account", policy: "kdf")/' \
+	    "$$src/place.hdata" > "$$root/hirsel.hdata"
+	cd "$$root"
+	mkdir state config operator
+	export XDG_CONFIG_HOME=$$root/config XDG_STATE_HOME=$$root/operator
+	echo 'pub fn compose() -> app.App { let p = app.place("ledger", "."); app.new("entries", [app.host(p, app.Process), app.memory(p, 3221225472u64)]) }' > app.hirsel
+	"$$cli" lock . --offline
+	seal() { "$$cli" secret "$$@" --state state; }
+	seal init --recovery-recipient de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
+	printf Jefe | seal set before
+	printf unrelated | seal set spare
+	sudo -n systemd-run --quiet --collect --wait --pipe --same-dir --unit="$$unit" \
+	    --uid="$$(id -u)" --gid="$$(id -g)" -p Delegate=yes -p DelegateSubgroup=hirsel-launcher \
+	    -p KillMode=mixed -p RuntimeMaxSec=1200 --setenv=HOME="$$HOME" --setenv=XDG_CONFIG_HOME="$$XDG_CONFIG_HOME" \
+	    -- "$$cli" host run --state state --ports $(SEALED_PORT) >host.log 2>&1 &
+	parent=$$!
+	for i in {1..300}; do
+	    if "$$cli" login state --local >login.log 2>&1; then break; fi
+	    if ! test -d "/proc/$$parent" || test "$$i" = 300; then cat login.log; exit 1; fi
+	    sleep .1
+	done
+	printf initial | seal set after
+	printf '\013%.0s' {1..20} | seal rotate after
+	printf '%s' '{"AccessKeyId":"AKIDSEALEDLAW","SecretAccessKey":"law","Token":"","Expiration":"never"}' | seal set account
+	deploy() { "$$cli" deploy app.hirsel --wait --json >reply; }
+	for i in {1..5}; do
+	    if deploy; then break; else rc=$$?; fi
+	    if test "$$rc" != 75 || test "$$i" = 5; then tail -c 1500 reply; exit 1; fi
+	    python3 -c 'import json,subprocess,sys; a=next(n["argv"] for n in json.load(open("reply"))["next"] if "--approve" in n["argv"]); assert a[1:3]==["op","decide"]; subprocess.run([sys.argv[1],*a[1:]],check=True)' "$$cli"
+	done
+	"$$cli" status --group ledger --ready
+	sudo -n systemctl stop "$$unit"
+	wait "$$parent"
+	parent=
+	echo "Live host pre-boot Secret, post-boot rotation and Cred passed"
+
 # Installed Linux CLI, with the catalog helpers plus fleet_pair. Use a private
 # parent for the workstation and host even when the checkout is group-writable.
 PAIR_PORT ?= 17443
