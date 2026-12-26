@@ -21,16 +21,7 @@ type Flow {
     callback_fields: List[u32],
     callback_use: u32,
     writer_use: u32,
-    owning: List[bool],
-    views: List[bool],
-    // Slots bound to a tuple of views, which `let` copies (OWN-3).
-    view_tuples: List[bool],
-    indexed: List[bool],
-    // Slots a `for` without `take` binds to an element of the list it freezes.
-    items: List[bool],
-    projected_span: List[bool],
-    // Slots bound to a part of a view parameter, which the body can neither write nor move.
-    param_parts: List[bool],
+    flags: List[u8],
     returns: ReturnFlow,
     // The parts of a bound tuple or `Result` that own a value but are only lent here.
     lent_parts: Map[u64, List[List[Step]]],
@@ -56,7 +47,9 @@ type Flow {
     plain_call_arg: u32,
     plain_access: ArgumentAccess,
     names: List[u32],
-    slots: Track[SlotState],
+    slots: Track[u64],
+    sites: Track[Option[source.lex.Span]],
+    state_stack: Delta,
     // How many open branches may roll back what they change.
     branches: u64,
     // Whether any path walked so far took each slot, though it may hold a value again.
@@ -211,7 +204,6 @@ type SlotAnchor {
 }
 
 type ViewReturn {
-    anchored: List[bool],
     source_param: Option[u64],
     region_name: u32,
     parts: Map[u64, List[Traced]]
@@ -246,16 +238,42 @@ fn has_view_return(w: Flow) -> bool {
     option.is_some(w.returns.view_return)
 }
 
-fn anchor_slot(w: Flow, k: u64) -> bool {
-    let Some(v) = view w.returns.view_return else {
-        return false
+const SLOT_OWNS: u8 = 1
+
+const SLOT_VIEW: u8 = 2
+
+const SLOT_VIEW_TUPLE: u8 = 4
+
+const SLOT_INDEXED: u8 = 8
+
+const SLOT_ITEM: u8 = 16
+
+const SLOT_PROJECTED_SPAN: u8 = 32
+
+const SLOT_PARAM_PART: u8 = 64
+
+const SLOT_ANCHORED: u8 = 128
+
+fn slot_flag(w: Flow, k: u64, mask: u8) -> bool {
+    w.flags[k] & mask != 0
+}
+
+fn set_slot_flag(mut w: Flow, k: u64, mask: u8, value: bool) {
+    let old = w.flags[k]
+    w.flags[k] = if value {
+        old | mask
+    } else {
+        old & (255 ^ mask)
     }
-    v.anchored[k]
+}
+
+fn anchor_slot(w: Flow, k: u64) -> bool {
+    has_view_return(w) && slot_flag(w, k, SLOT_ANCHORED)
 }
 
 fn set_anchor(mut w: Flow, k: u64, value: bool) {
-    if let Some(mut v) = w.returns.view_return {
-        v.anchored[k] = value
+    if has_view_return(w) {
+        set_slot_flag(mut w, k, SLOT_ANCHORED, value)
     }
 }
 
@@ -266,7 +284,6 @@ fn move_flow(
     codec: bool,
     take returns: ReturnFlow,
 ) -> Flow {
-    let n = end - base
     let mut w = Flow(
         step_floor: None,
         base: base,
@@ -279,13 +296,7 @@ fn move_flow(
         callback_fields: ir.empty_list(),
         callback_use: NONE,
         writer_use: NONE,
-        owning: ir.empty_list(),
-        views: ir.empty_list(),
-        view_tuples: ir.empty_list(),
-        indexed: ir.empty_list(),
-        items: ir.empty_list(),
-        projected_span: ir.empty_list(),
-        param_parts: ir.empty_list(),
+        flags: ir.empty_list(),
         returns: take returns,
         lent_parts: map.new(),
         static_readers: ir.empty_list(),
@@ -305,6 +316,8 @@ fn move_flow(
         plain_access: WholeArgument,
         names: ir.empty_list(),
         slots: track(),
+        sites: track(),
+        state_stack: no_delta(),
         branches: 0,
         taken: ir.empty_list(),
         joined: map.new(),
@@ -323,27 +336,121 @@ fn move_flow(
         broken: ir.empty_list(),
         sealed: NONE,
     )
-    ir.fill(mut w.owning, n, false);
-    ir.fill(mut w.views, n, false)
-    ir.fill(mut w.view_tuples, n, false)
-    ir.fill(mut w.indexed, n, false);
-    ir.fill(mut w.items, n, false)
-    ir.fill(mut w.projected_span, n, false);
-    ir.fill(mut w.param_parts, n, false)
-    ir.fill(mut w.names, n, source.syntax.NO_TOKEN);
-    track_fill(mut w.slots, n, Live)
-    ir.fill(mut w.taken, n, false)
+    if end > base {
+        fill_slots(mut w, end - base)
+    }
     w
+}
+
+fn fill_slots(mut w: Flow, n: u64) {
+    ir.fill(mut w.flags, n, 0)
+    ir.fill(mut w.names, n, source.syntax.NO_TOKEN)
+    track_fill(mut w.slots, n / 32, LIVE_WORD)
+    let tail = n % 32
+    if tail != 0 {
+        ir.push(mut w.slots.now, LIVE_WORD >> (64 - 2 * tail))
+    }
+    ir.fill(mut w.taken, n, false)
+}
+
+fn empty_flow() -> Flow {
+    move_flow(0, 0, source.syntax.Range(start: 0, len: 0), false, return_flow(types.UNIT, None))
+}
+
+fn reset_flow(
+    mut w: Flow,
+    base: u64,
+    end: u64,
+    params: source.syntax.Range,
+    codec: bool,
+    result: u32,
+    syntax: Option[source.syntax.TypeId],
+) {
+    w.step_floor = None
+    w.base = base
+    w.params = params
+    w.first = 0
+    w.codec = codec
+    if !map.is_empty(w.callbacks) {
+        w.callbacks = map.new()
+    }
+    ir.clear(mut w.installs)
+    clear_track(mut w.install_reach)
+    ir.clear(mut w.callback_fields)
+    w.callback_use = NONE
+    w.writer_use = NONE
+    ir.clear(mut w.flags)
+    w.returns.result_ty = result
+    w.returns.result_syntax = syntax
+    ir.clear(mut w.returns.returned)
+    ir.clear(mut w.returns.view_ok_exprs)
+    w.returns.view_return = None
+    if !map.is_empty(w.lent_parts) {
+        w.lent_parts = map.new()
+    }
+    ir.clear(mut w.static_readers)
+    ir.clear(mut w.static_views)
+    ir.clear(mut w.made_parts)
+    ir.clear(mut w.mut_names)
+    ir.clear(mut w.temp_views)
+    ir.clear(mut w.unplaced)
+    ir.clear(mut w.formal_args)
+    ir.clear(mut w.slot_anchors)
+    ir.clear(mut w.made)
+    ir.clear(mut w.active)
+    w.lent_record = NONE
+    w.let_value = NONE
+    w.let_bind = NONE
+    w.plain_call_arg = NONE
+    w.plain_access = WholeArgument
+    ir.clear(mut w.names)
+    clear_track(mut w.slots)
+    clear_track(mut w.sites)
+    ir.clear(mut w.state_stack.slots)
+    ir.clear(mut w.state_stack.sites)
+    ir.clear(mut w.state_stack.reach)
+    w.branches = 0
+    ir.clear(mut w.taken)
+    if !map.is_empty(w.joined) {
+        w.joined = map.new()
+    }
+    w.next = 0
+    ir.clear(mut w.heads)
+    ir.clear(mut w.held)
+    ir.clear(mut w.call_holds)
+    w.operators = 0
+    ir.clear(mut w.scalar_calls)
+    ir.clear(mut w.tried)
+    ir.clear(mut w.lent)
+    w.seen = 0
+    w.lending = 0
+    ir.clear(mut w.temporaries)
+    w.lasting = int.widen(NONE)
+    ir.clear(mut w.broken)
+    w.sealed = NONE
+    fill_slots(mut w, end - base)
 }
 
 // Refuse a use of a moved slot in the body of function `f`, whose first local is `base`, and
 // a loop that repeats with a slot declared before it in another state than at its head.
 fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Result[(), Refusal] {
+    let mut w = empty_flow()
+    moves_with_flow(mut w, m, mut c, f, base, end)
+}
+
+fn moves_with_flow(
+    mut w: Flow,
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: u64,
+    base: u64,
+    end: u64,
+) -> Result[(), Refusal] {
     with_moves(
         mut c,
         ItemMoves(unit: m.functions[f].unit, body: Some(m.functions[f].body)),
         fn(mut ctx) {
-            moves_body(m, mut ctx, f, base, end)
+            moves_body(mut w, m, mut ctx, f, base, end)
         },
     )
 }
@@ -400,6 +507,7 @@ fn with_moves(
 }
 
 fn moves_body(
+    mut w: Flow,
     m: source.syntax.Module,
     mut c: Ctx,
     f: u64,
@@ -409,24 +517,14 @@ fn moves_body(
     let def = m.functions[f]
     let sources = result_regions(m, def)?
     if list.is_empty(sources) {
-        let lent = move_body(
-            m,
-            mut c,
-            f,
-            base,
-            end,
-            source.syntax.NO_TOKEN,
-            view_parameter(m, def)?,
-        )?
-        lend_tried(mut c, lent)
-        return Ok(())
+        move_body(mut w, m, mut c, f, base, end, source.syntax.NO_TOKEN, view_parameter(m, def)?)?
+    } else {
+        // Trace each region separately. A union of the roots would accept swapped fields.
+        for source in sources {
+            move_body(mut w, m, mut c, f, base, end, source.0, Some(source.1))?
+        }
     }
-    let mut lent: List[u32] = ir.empty_list()
-    // Trace each region separately. A union of the roots would accept swapped fields.
-    for source in sources {
-        lent = move_body(m, mut c, f, base, end, source.0, Some(source.1))?
-    }
-    lend_tried(mut c, lent)
+    lend_tried(mut c, w.lent)
     Ok(())
 }
 
@@ -437,32 +535,50 @@ fn parameter_flow(
     base: u64,
     end: u64,
 ) -> Result[Flow, Refusal] {
+    let mut w = empty_flow()
+    prepare_parameters(mut w, m, c, f, base, end)?
+    Ok(take w)
+}
+
+fn prepare_parameters(
+    mut w: Flow,
+    m: source.syntax.Module,
+    c: Ctx,
+    f: u64,
+    base: u64,
+    end: u64,
+) -> Result[(), Refusal] {
     let def = m.functions[f]
-    let mut w = move_flow(
-        base,
-        end,
-        def.params,
-        def.codec_value,
-        return_flow(c.signatures[f].result, def.result),
-    )
+    reset_flow(mut w, base, end, def.params, def.codec_value, c.signatures[f].result, def.result)
     w.sealed = def.body.index
-    w.formal_args = formal_args(m, c, f)
+    if f >= c.generic.functions {
+        w.formal_args = formal_args(m, c, f)
+    }
     for k in 0u64 .. int.widen(def.params.len) {
         let p = m.params[low(def.params) + k]
-        w.owning[
-            k
-        ] = passing_mode(m, p) == source.syntax.TAKE && owning_type(m, c, c.item.local_ty[base + k])
-        w.views[k] = direct_view(m, p.ty)
-        w.view_tuples[k] = copied_tuple(m, c, p.ty, c.item.local_ty[base + k])
+        set_slot_flag(
+            mut w,
+            k,
+            SLOT_OWNS,
+            passing_mode(m, p) == source.syntax.TAKE
+                && owning_type(m, c, c.item.local_ty[base + k]),
+        )
+        set_slot_flag(mut w, k, SLOT_VIEW, direct_view(m, p.ty))
+        set_slot_flag(
+            mut w,
+            k,
+            SLOT_VIEW_TUPLE,
+            copied_tuple(m, c, p.ty, c.item.local_ty[base + k]),
+        )
         w.names[k] = p.name
         ir.push(mut w.active, ir.narrow(base + k))
         w.next = k + 1
     }
-    formal_anchors(m, c, mut w, def)?
-    Ok(take w)
+    formal_anchors(m, c, mut w, def)
 }
 
 fn move_body(
+    mut w: Flow,
     m: source.syntax.Module,
     mut c: Ctx,
     f: u64,
@@ -470,25 +586,18 @@ fn move_body(
     end: u64,
     region_name: u32,
     root: Option[u64],
-) -> Result[List[u32], Refusal] {
-    let n = end - base
-    let mut w = parameter_flow(m, c, f, base, end)?
+) -> Result[(), Refusal] {
+    prepare_parameters(mut w, m, c, f, base, end)?
     let def = m.functions[f]
     if let Some(k) = root {
-        let mut v = ViewReturn(
-            anchored: [],
-            source_param: None,
-            region_name: region_name,
-            parts: map.new(),
-        )
-        ir.fill(mut v.anchored, n, false)
+        let mut v = ViewReturn(source_param: None, region_name: region_name, parts: map.new())
         if def.source_result {
             v.source_param = Some(k)
         } else {
-            v.anchored[k] = true
+            set_slot_flag(mut w, k, SLOT_ANCHORED, true)
             for i in 0u64 .. int.widen(def.params.len) {
                 if view_input(m, def.params, i)? == Some(k) {
-                    v.anchored[i] = true
+                    set_slot_flag(mut w, i, SLOT_ANCHORED, true)
                 }
             }
         }
@@ -500,8 +609,7 @@ fn move_body(
     if def.noalloc {
         cleanup_slots(m, mut c, w)?
     }
-    settle_tried(m, c, mut w, def.noalloc)?
-    Ok(replace(mut w.lent, ir.empty_list()))
+    settle_tried(m, c, mut w, def.noalloc)
 }
 
 fn cleanup_bound(m: source.syntax.Module, mut c: Ctx, at: u32, ty: u32) -> Result[(), Refusal] {
@@ -517,8 +625,8 @@ fn cleanup_bound(m: source.syntax.Module, mut c: Ctx, at: u32, ty: u32) -> Resul
 // An owning slot must support cleanup on failure even if its value moves on success.
 // A lifted body's slots start after its captures, which the caller owns.
 fn cleanup_slots(m: source.syntax.Module, mut c: Ctx, w: Flow) -> Result[(), Refusal] {
-    for k in w.first .. list.len(w.owning) {
-        if w.owning[k] {
+    for k in w.first .. list.len(w.flags) {
+        if slot_flag(w, k, SLOT_OWNS) {
             if let Error(r) = cleanup_bound(m, mut c, w.names[k], c.item.local_ty[w.base + k]) {
                 if !passed_through(m, c, w.base + k) {
                     return Error(r)
@@ -635,7 +743,7 @@ fn walk(
         Name(token: n) => {
             if c.item.kind[at] == LOCAL {
                 let k = int.widen(c.item.target[at]) - w.base
-                if !moving || !w.owning[k] {
+                if !moving || !slot_flag(w, k, SLOT_OWNS) {
                     call_check_read(m, c, w, e, true)?
                 }
                 let used_local = c.item.target[at]
@@ -693,15 +801,19 @@ fn walk(
                 Some(x) => if !reached_yes {
                     rollback_branch(mut w, mark)
                     walk(m, mut c, mut w, x, moves_into(m, c, e, x, moving))?
-                } else {
-                    let yes_delta = take_delta_and_rollback(mut w, mark)
+                } else if branch_unchanged(w, mark) {
                     let reached_no = walk(m, mut c, mut w, x, moves_into(m, c, e, x, moving))?
-                    if !reached_no {
-                        rollback_branch(mut w, mark)
-                        apply_delta(mut w, yes_delta)
+                    join_with_before(mut w, mark, reached_no)
+                } else {
+                    let start = stack_mark(w)
+                    save_arm(mut w, mark)
+                    let reached_no = walk(m, mut c, mut w, x, moves_into(m, c, e, x, moving))?
+                    if reached_no {
+                        merge_arm(mut w, mark, start)
                     } else {
-                        join_delta_with_current(mut w, mark, yes_delta)
+                        rollback_to(mut w, mark)
                     }
+                    finish_arms(mut w, start)
                     true
                 },
             }
@@ -903,8 +1015,9 @@ fn walk(
                 let _ = moving_call(m, mut c, mut w, e, f, source.syntax.Range(start: 0, len: 0))?
             } else if c.item.target[at] != NONE {
                 let local: u64 = int.widen(c.item.target[at])
-                w.names[local - w.base] = p
-                w.owning[local - w.base] = owning_type(m, c, c.item.local_ty[local])
+                let k = local - w.base
+                w.names[k] = p
+                set_slot_flag(mut w, k, SLOT_OWNS, owning_type(m, c, c.item.local_ty[local]))
             }
             if c.item.kind[at] != CALL_VALUE
                 && !mapper_path(m, f, c.item.kind[int.widen(f.index)]) {
@@ -928,7 +1041,7 @@ fn walk(
                 && !is_view_option(c, c.item.types[int.widen(x.index)])
                 && !borrowed(m, c, w, x)
             let mark = begin_branch(mut w)
-            let mut acc = no_delta()
+            let start = stack_mark(w)
             let lasts = keeps_subject(m, t, r)
             let mut reached = false
             for i in low(r) .. high(r) {
@@ -1031,13 +1144,13 @@ fn walk(
                 }
                 if let Some(local) = subject {
                     let k = int.widen(local) - w.base
-                    let owner = w.owning[k] || w.names[k] == source.syntax.NO_TOKEN
+                    let owner = slot_flag(w, k, SLOT_OWNS) || w.names[k] == source.syntax.NO_TOKEN
                     let whole = owner
                         && c.item.kind[at] == LOCAL
                         && (spelled(m, t, "let") || spelled(m, t, "|"))
                     if arm_bindings(m, c, mut w, a.pattern, whole, Some(local))? {
                         if c.item.kind[at] != LOCAL
-                            || w.views[k]
+                            || slot_flag(w, k, SLOT_VIEW)
                             || borrowed_parameter(m, w, k)
                             || !owner && owning_type(m, c, c.item.types[at]) {
                             return Error(refuse(
@@ -1052,7 +1165,9 @@ fn walk(
                         // A part the arm owns no longer reads the slot it came from.
                         let rows = replace(mut w.held, ir.empty_list())
                         for h in rows {
-                            if h.local != k || h.holder == int.widen(NONE) || !w.owning[h.holder] {
+                            if h.local != k
+                                || h.holder == int.widen(NONE)
+                                || !slot_flag(w, h.holder, SLOT_OWNS) {
                                 ir.push(mut w.held, ir.dup(h))
                             }
                         }
@@ -1085,19 +1200,16 @@ fn walk(
                 ir.truncate(mut w.active, active)
                 if through {
                     if !reached {
-                        acc = take_delta_and_rollback(mut w, mark)
+                        save_arm(mut w, mark)
                         reached = true
                     } else {
-                        merge_arm_delta(mut w, mark, mut acc)
+                        merge_arm(mut w, mark, start)
                     }
                 } else {
                     rollback_to(mut w, mark)
                 }
             }
-            w.branches -= 1
-            if reached {
-                apply_delta(mut w, acc)
-            }
+            finish_arms(mut w, start)
             reached
         }
         Elements(items: r, ..) | Tuple(items: r, ..) => {
@@ -1291,12 +1403,7 @@ fn repeats_at(
     recaptured(m, c, w, top, t)?
     let outer = w.heads[top].outer
     let mark = w.heads[top].entry_mark
-    let mut bad = outer
-    for (k, entered, now) in track_changes(mut w.slots, mark.slots) {
-        if k < bad && !repeats_as(entered, now) {
-            bad = k
-        }
-    }
+    let bad = loop_change(mut w, mark, outer)
     if bad < outer {
         let at = if t == source.syntax.NO_TOKEN {
             closing(m, w.heads[top].body)
@@ -1366,7 +1473,8 @@ fn closing(m: source.syntax.Module, b: source.syntax.ExprId) -> u32 {
 // Refuse a use at token `t` of owning slot `local` once it is moved.
 fn available(m: source.syntax.Module, w: Flow, local: u32, t: u32) -> Result[(), Refusal] {
     let k = int.widen(local) - w.base
-    let (rule, rest) = match w.slots.now[k] {
+    let state = slot_state(w, k)
+    let (rule, rest) = match state {
         Live => return Ok(()),
         Unset => ("OWN-5", "` has no value yet"),
         MaybeUnset => ("OWN-16", "` may not have a value here"),
@@ -1375,7 +1483,7 @@ fn available(m: source.syntax.Module, w: Flow, local: u32, t: u32) -> Result[(),
     }
     let message = ir.cat3("`", token_text(m, w.names[k]), rest)
     Error(
-        match moved_from(w.slots.now[k]) {
+        match moved_from(state) {
             Some(site) => refuse_moved(m, t, take rule, take message, Some(site)),
             // Nothing took a slot that has no value yet, so there is no move to show.
             None => refuse(m, t, take rule, take message),
@@ -1404,11 +1512,12 @@ fn used(
     }
     moved_place(m, c, e, moving)?
     let k = int.widen(local) - w.base
-    if moving && (w.owning[k] || owning_type(m, c, c.item.local_ty[int.widen(local)])) {
+    if moving
+        && (slot_flag(w, k, SLOT_OWNS) || owning_type(m, c, c.item.local_ty[int.widen(local)])) {
         touch(m, mut c, w, e)?
     }
     if moving
-        && !w.owning[k]
+        && !slot_flag(w, k, SLOT_OWNS)
         && w.names[k] != source.syntax.NO_TOKEN
         && (
             owning_type(m, c, c.item.local_ty[int.widen(local)])
@@ -1416,7 +1525,7 @@ fn used(
         ) {
         return Error(refuse(m, n, "OWN-8", "cannot move out of a view"))
     }
-    if moving && w.owning[k] {
+    if moving && slot_flag(w, k, SLOT_OWNS) {
         take_slot(mut w, k, source.lex.span_of(source.syntax.token(m, n)))
     }
     Ok(())
@@ -1590,10 +1699,13 @@ fn moving_call_args(
             if let Some(root) = root_local(m, c, a.value) {
                 let rk = int.widen(root) - w.base
                 let rt = c.item.local_ty[int.widen(root)]
-                if !w.owning[rk]
+                if !slot_flag(w, rk, SLOT_OWNS)
                     && !scoped_reader(m, c, rt)
                     && !keeps_view(c, rt)
-                    && (w.views[rk] || w.indexed[rk] || c.item.local_view[int.widen(root)]) {
+                    && (
+                        slot_flag(w, rk, SLOT_VIEW | SLOT_INDEXED)
+                            || c.item.local_view[int.widen(root)]
+                    ) {
                     return Error(refuse(
                         m,
                         token_of(m, a.value),
@@ -1823,7 +1935,7 @@ fn moving_call_args(
             && owning_type(m, c, actual) {
             if kind == FUNCTION && a.mode == source.syntax.PLAIN && value_kind == LOCAL {
                 let local = c.item.target[int.widen(a.value.index)]
-                if w.owning[int.widen(local) - w.base] {
+                if slot_flag(w, int.widen(local) - w.base, SLOT_OWNS) {
                     available(m, w, local, token_of(m, a.value))?
                     let why = "a moving place requires `take`"
                     return Error(argument_prefix(m, a.value, take why, "take ", SafeEdit))
@@ -1972,7 +2084,7 @@ fn explicit_mode(
             touch(m, mut c, w, e)?
         }
         if w.names[k] == source.syntax.NO_TOKEN {
-            w.owning[k] = owning_type(m, c, c.item.types[at])
+            set_slot_flag(mut w, k, SLOT_OWNS, owning_type(m, c, c.item.types[at]))
             w.names[k] = n
         }
         take_slot(mut w, k, source.lex.span_of(source.syntax.token(m, n)))
@@ -2026,7 +2138,7 @@ fn viewed_part(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
             if c.item.local_binding[local] == Mutable {
                 return false
             }
-            w.param_parts[k]
+            slot_flag(w, k, SLOT_PARAM_PART)
                 || k < int.widen(w.params.len)
                     && m.params[low(w.params) + k].mode == source.syntax.PLAIN
         }
@@ -2043,7 +2155,7 @@ fn match_borrow(m: source.syntax.Module, mut c: Ctx, w: Flow, e: source.syntax.E
     }
     let at: u64 = int.widen(x.index)
     if c.item.kind[at] != LOCAL
-        || !w.owning[int.widen(c.item.target[at]) - w.base]
+        || !slot_flag(w, int.widen(c.item.target[at]) - w.base, SLOT_OWNS)
         || c.item.local_binding[int.widen(c.item.target[at])] == Mutable
         || !spelled(m, t, "match") {
         return false
@@ -2171,12 +2283,12 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             // Only propagate a second borrow through a stable local. A
             // temporary or a mutable base cannot serve as its anchor.
             if indexed {
-                w.param_parts[
-                    k
-                ] = c.item.local_binding[int.widen(local)] != Mutable && viewed_part(m, c, w, v)
+                let param_part = c.item.local_binding[int.widen(local)] != Mutable
+                    && viewed_part(m, c, w, v)
+                set_slot_flag(mut w, k, SLOT_PARAM_PART, param_part)
                 if let Some(base) = root_local(m, c, v) {
                     if freeze(m, mut c, v) && c.item.local_binding[int.widen(base)] != Mutable {
-                        w.indexed[k] = true
+                        set_slot_flag(mut w, k, SLOT_INDEXED, true)
                     }
                 }
             }
@@ -2205,15 +2317,14 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if read == initial && anchor == source.syntax.NO_TOKEN {
                 note_made(m, c, mut w, k, v)
             }
-            w.views[
-                k
-            ] = !copied_plain
+            let is_view_binding = !copied_plain
                 && (
                     payload
                         || view_value(m, c, w, v) && !literal_view(m, v)
                         || view_branch(m, c, w, v)
                 )
-            w.view_tuples[k] = of_views
+            set_slot_flag(mut w, k, SLOT_VIEW, is_view_binding)
+            set_slot_flag(mut w, k, SLOT_VIEW_TUPLE, of_views)
             let named_view = match ty {
                 Some(t) => direct_view(m, t),
                 None => false
@@ -2221,7 +2332,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             let static_view_val = static_value(m, c, w, v)
             if c.item.local_binding[int.widen(local)] != Mutable
                 && (
-                    w.views[k]
+                    slot_flag(w, k, SLOT_VIEW)
                         || named_view
                         || c.item.local_view[int.widen(local)]
                         || keeps_view(c, c.item.local_ty[int.widen(local)])
@@ -2230,24 +2341,23 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 && static_view_val {
                 ir.push(mut w.static_views, k)
             }
-            w.owning[
-                k
-            ] = !payload
+            let owns_value = !payload
                 && !projected
                 && (
                     owning_type(m, c, c.item.local_ty[int.widen(local)])
                         || types.scoped_callable(c.tys, c.item.local_ty[int.widen(local)])
                 )
                 && !borrowed(m, c, w, v)
+            set_slot_flag(mut w, k, SLOT_OWNS, owns_value)
             if read == initial
                 && anchor == source.syntax.NO_TOKEN
                 && !static_view_val
-                && !w.owning[k]
+                && !slot_flag(w, k, SLOT_OWNS)
                 && viewing(m, c, w, k)
                 && !viewless_reader(m, c, c.item.local_ty[int.widen(local)]) {
                 ir.push(mut w.temp_views, k)
             }
-            if !w.owning[k]
+            if !slot_flag(w, k, SLOT_OWNS)
                 || viewing(m, c, w, k)
                 || scoped_reader(m, c, c.item.local_ty[int.widen(local)]) {
                 freeze_reads(
@@ -2358,11 +2468,11 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     !by_view && types.plain(m, c.tys, c.field_ty, c.item.types[at]),
                 )
             }
-            if !w.owning[k]
+            if !slot_flag(w, k, SLOT_OWNS)
                 && c.item.local_binding[int.widen(local)] == Mutable
                 && !scoped_reader(m, c, c.item.local_ty[int.widen(local)])
                 && !keeps_view(c, c.item.local_ty[int.widen(local)])
-                && (w.views[k] || w.indexed[k]) {
+                && slot_flag(w, k, SLOT_VIEW | SLOT_INDEXED) {
                 c.item.local_view[int.widen(local)] = true
             }
             w.names[k] = n
@@ -2417,10 +2527,13 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if let Some(root) = root_local(m, c, x) {
                 let rk = int.widen(root) - w.base
                 let rt = c.item.local_ty[int.widen(root)]
-                if !w.owning[rk]
+                if !slot_flag(w, rk, SLOT_OWNS)
                     && !scoped_reader(m, c, rt)
                     && !keeps_view(c, rt)
-                    && (w.views[rk] || w.indexed[rk] || c.item.local_view[int.widen(root)]) {
+                    && (
+                        slot_flag(w, rk, SLOT_VIEW | SLOT_INDEXED)
+                            || c.item.local_view[int.widen(root)]
+                    ) {
                     if !whole || op != source.syntax.SET {
                         return Error(refuse(
                             m,
@@ -2507,7 +2620,7 @@ fn borrowed(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
         Name(
             ..,
         ) => c.item.kind[at] == LOCAL
-            && !w.owning[int.widen(c.item.target[at]) - w.base]
+            && !slot_flag(w, int.widen(c.item.target[at]) - w.base, SLOT_OWNS)
             && w.names[int.widen(c.item.target[at]) - w.base] != source.syntax.NO_TOKEN,
         Call(
             ..,
@@ -2737,13 +2850,12 @@ fn arm_bindings(
                     && !takes
                     && (
                         c.item.local_binding[int.widen(local)] != Mutable
-                            || !w.owning[lk]
+                            || !slot_flag(w, lk, SLOT_OWNS)
                                 && !scoped_reader(m, c, lt)
                                 && !keeps_view(c, lt)
                                 && (
                                     c.item.local_view[int.widen(local)]
-                                        || w.views[lk]
-                                        || w.indexed[lk]
+                                        || slot_flag(w, lk, SLOT_VIEW | SLOT_INDEXED)
                                 )
                     ) {
                     return Error(refuse(m, n, "OWN-15", "a pattern cannot borrow a view mutably"))
@@ -2759,16 +2871,15 @@ fn arm_bindings(
             if lends {
                 ir.push(mut w.mut_names, k)
             }
-            w.views[
-                k
-            ] = !takes
+            let is_view_binding = !takes
                 && !lends
                 && (
                     !types.plain(m, c.tys, c.field_ty, c.item.pat_ty[at])
                         || formal_arg(w, c.item.pat_ty[at])
                         || inline_part
                 )
-            w.owning[k] = takes && owning_type(m, c, c.item.pat_ty[at])
+            set_slot_flag(mut w, k, SLOT_VIEW, is_view_binding)
+            set_slot_flag(mut w, k, SLOT_OWNS, takes && owning_type(m, c, c.item.pat_ty[at]))
         },
         Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
             for i in low(r) .. high(r) {
@@ -2803,9 +2914,9 @@ fn borrowed_pattern(
             let k = int.widen(c.item.pat_target[at]) - w.base
             w.names[k] = n
             if taking {
-                w.owning[k] = owning_type(m, c, c.item.pat_ty[at])
+                set_slot_flag(mut w, k, SLOT_OWNS, owning_type(m, c, c.item.pat_ty[at]))
             } else {
-                w.views[k] = !mutable
+                set_slot_flag(mut w, k, SLOT_VIEW, !mutable)
             }
             if mutable && !taking {
                 ir.push(mut w.mut_names, k)

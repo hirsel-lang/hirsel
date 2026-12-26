@@ -680,6 +680,9 @@ fn move_scopes_retire_loans_on_every_exit() {
         #|fn refused(mut xs: Bytes) -> u64 { let v = view xs; list.clear(mut xs); list.len(v) }
         #|fn partial(xs: Bytes) { let wrong: bool = 1u64; let v = { let s = view xs; s }; let _ = list.len(v) }
         #|fn good(mut xs: Bytes) { list.clear(mut xs) }
+        #|scoped type Pair[in l, in r] { x: View[Bytes] in l, y: View[Bytes] in r }
+        #|fn wrong(a: Bytes, b: Bytes) -> Pair[in a, in b] { Pair(x: view a, y: view a) }
+        #|fn pair(a: Bytes, b: Bytes) -> Pair[in a, in b] { Pair(x: view a, y: view b) }
         #|fn reader(x: Bytes) -> View[Bytes] in x { view x }
         #|resource type Guard { count: u64 } drop(g) { let _ = g.count + N }
         #|
@@ -696,6 +699,7 @@ fn move_scopes_retire_loans_on_every_exit() {
         fail("bad declarations")
     }
     let constant_end = list.len(c.item.local_ty)
+    let mut w = empty_flow()
     c.item.inspection.enabled = true
     for i in 0u64 .. list.len(m.functions) {
         let base = list.len(c.item.local_ty)
@@ -705,7 +709,8 @@ fn move_scopes_retire_loans_on_every_exit() {
         no_live_loans(c)
         assert(complete == !spelled(m, m.functions[i].name, "partial"))
         if complete {
-            let walked = moves(m, mut c, i, base, list.len(c.item.local_ty))
+            let end = list.len(c.item.local_ty)
+            let walked = moves_with_flow(mut w, m, mut c, i, base, end)
             if spelled(m, m.functions[i].name, "refused") {
                 let Error(r) = view walked else {
                     fail("mutated a live loan")
@@ -714,8 +719,29 @@ fn move_scopes_retire_loans_on_every_exit() {
                     fail(r.message)
                 }
                 assert(f.rule == "OWN-10")
+                map.insert(mut w.callbacks, ir.narrow(end), [0])
+                map.insert(mut w.lent_parts, 0, [[]])
+                let mut v = ViewReturn(source_param: Some(0), region_name: 0, parts: map.new())
+                map.insert(mut v.parts, 0, [Traced(path: [], reads: PART_COPY)])
+                w.returns.view_return = Some(take v)
+                set_anchor(mut w, 0, true)
+                let mark = begin_branch(mut w)
+                take_slot(mut w, 0, source.lex.Span(start: 10, len: 2))
+                save_arm(mut w, mark)
+            } else if spelled(m, m.functions[i].name, "wrong") {
+                let Error(r) = view walked else {
+                    fail("region roots leaked")
+                }
+                assert(r.message == "returned view is not derived from its anchor")
             } else if let Error(r) = view walked {
                 fail(r.message)
+            } else if spelled(m, m.functions[i].name, "good") {
+                assert(map.is_empty(w.callbacks) && map.is_empty(w.lent_parts))
+                assert(!has_view_return(w) && !slot_flag(w, 0, SLOT_ANCHORED))
+                assert(w.branches == 0 && !w.taken[0] && slot_live(w, 0))
+                assert(list.is_empty(w.state_stack.sites) && list.is_empty(w.state_stack.slots))
+            } else if spelled(m, m.functions[i].name, "pair") {
+                assert(!anchor_slot(w, 0) && anchor_slot(w, 1))
             }
             no_live_loans(c)
         }
@@ -730,4 +756,132 @@ fn move_scopes_retire_loans_on_every_exit() {
         fail(r.message)
     }
     no_live_loans(c)
+}
+
+fn scalar_met(a: SlotState, b: SlotState) -> SlotState {
+    if a == b {
+        return a
+    }
+    let site = match (moved_from(a), moved_from(b)) {
+        (Some(x), Some(y)) => if x.start > y.start {
+            x
+        } else {
+            y
+        },
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => return MaybeUnset,
+    }
+    match (a, b) {
+        (Unset | Moved(_), Unset | Moved(_)) => Moved(site),
+        _ => MaybeMoved(site),
+    }
+}
+
+fn assert_slot_tail(w: Flow, n: u64) {
+    assert(list.len(w.slots.now) == (n + 31) / 32)
+    if n % 32 != 0 {
+        assert(w.slots.now[n / 32] >> (2 * (n % 32)) == 0)
+    }
+}
+
+@test
+fn packed_branch_joins_match_scalar_moves_and_sites() {
+    let a = source.lex.Span(start: 5, len: 1)
+    let b = source.lex.Span(start: 10, len: 2)
+    let c = source.lex.Span(start: 10, len: 4)
+    let states: List[
+        SlotState,
+    ] = [Live, Unset, MaybeUnset, Moved(a), Moved(b), MaybeMoved(a), MaybeMoved(c)]
+    let count = list.len(states)
+    let mut w = empty_flow()
+    let sizes: List[u64] = [0, 1, 31, 32, 33, 64, 65, 97, 129, 3]
+    for n in sizes {
+        reset_flow(
+            mut w,
+            10,
+            10 + n,
+            source.syntax.Range(start: 0, len: 0),
+            false,
+            types.UNIT,
+            None,
+        )
+        assert_slot_tail(w, n)
+        for i in 0u64 .. count {
+            for j in 0u64 .. count {
+                let outer = begin_branch(mut w)
+                let mark = begin_branch(mut w)
+                let start = stack_mark(w)
+                for k in 0u64 .. n {
+                    set_slot(mut w, k, states[(i + k) % count])
+                }
+                save_arm(mut w, mark)
+                let nested = begin_branch(mut w)
+                let inner = stack_mark(w)
+                for k in 0u64 .. n {
+                    set_slot(mut w, k, states[(j + k / count) % count])
+                }
+                save_arm(mut w, nested)
+                finish_arms(mut w, inner)
+                merge_arm(mut w, mark, start)
+                finish_arms(mut w, start)
+                assert_slot_tail(w, n)
+                for k in 0u64 .. n {
+                    let expected = scalar_met(
+                        states[(i + k) % count],
+                        states[(j + k / count) % count],
+                    )
+                    assert(slot_state(w, k) == expected)
+                }
+                assert(join_with_before(mut w, outer, true))
+                for k in 0u64 .. n {
+                    let expected = scalar_met(
+                        states[(i + k) % count],
+                        states[(j + k / count) % count],
+                    )
+                    assert(slot_state(w, k) == scalar_met(Live, expected))
+                    set_slot(mut w, k, Live)
+                }
+                assert_slot_tail(w, n)
+            }
+        }
+    }
+}
+
+@test
+fn packed_loop_changes_preserve_the_first_offending_slot() {
+    let a = source.lex.Span(start: 8, len: 1)
+    let b = source.lex.Span(start: 14, len: 2)
+    let states: List[SlotState] = [Live, Unset, MaybeUnset, Moved(a), Moved(b), MaybeMoved(a)]
+    let mut w = move_flow(
+        0,
+        98,
+        source.syntax.Range(start: 0, len: 0),
+        false,
+        return_flow(types.UNIT, None),
+    )
+    for before in states {
+        for after in states {
+            set_slot(mut w, 64, before)
+            let mark = begin_branch(mut w)
+            set_slot(mut w, 97, Unset)
+            set_slot(mut w, 64, Live)
+            set_slot(mut w, 64, after)
+            let repeats = match (before, after) {
+                (Unset, Unset) | (Live, Live) | (Moved(_), Moved(_)) => true,
+                (MaybeUnset | MaybeMoved(_), MaybeUnset | MaybeMoved(_)) => true,
+                _ => false,
+            }
+            assert(
+                loop_change(mut w, mark, 98)
+                    == if repeats {
+                        97
+                    } else {
+                        64
+                    },
+            )
+            assert(loop_change(mut w, mark, 64) == 64)
+            rollback_branch(mut w, mark)
+            assert(slot_state(w, 64) == before && slot_live(w, 97))
+        }
+    }
 }

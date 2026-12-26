@@ -21,12 +21,14 @@ type Track[T: plain + key] {
 
 type Mark: plain {
     slots: u64,
+    sites: u64,
     reach: u64
 }
 
 // The rows some paths changed: each row, its value where they parted and its merged value.
 type Delta {
-    slots: List[(u64, SlotState, SlotState)],
+    slots: List[(u64, u64, u64)],
+    sites: List[(u64, Option[source.lex.Span], Option[source.lex.Span])],
     reach: List[(u64, InstallReach, InstallReach)]
 }
 
@@ -36,7 +38,13 @@ fn track[T: plain + key]() -> Track[T] {
 
 fn track_fill[T: plain + key](mut t: Track[T], n: u64, x: T) {
     ir.fill(mut t.now, n, x)
-    ir.fill(mut t.stamps, n, 0)
+}
+
+fn clear_track[T: plain + key](mut t: Track[T]) {
+    ir.clear(mut t.now)
+    ir.clear(mut t.trail)
+    ir.clear(mut t.stamps)
+    t.stamp = 0
 }
 
 fn track_set[T: plain + key](mut t: Track[T], k: u64, x: T, logged: bool) {
@@ -52,6 +60,10 @@ fn track_set[T: plain + key](mut t: Track[T], k: u64, x: T, logged: bool) {
 
 // Whether `k` has not been seen since the last `t.stamp += 1`.
 fn first_seen[T: plain + key](mut t: Track[T], k: u64) -> bool {
+    let n = list.len(t.stamps)
+    if k >= n {
+        ir.fill(mut t.stamps, k + 1 - n, 0)
+    }
     if t.stamps[k] == t.stamp {
         return false
     }
@@ -61,6 +73,9 @@ fn first_seen[T: plain + key](mut t: Track[T], k: u64) -> bool {
 
 fn track_rollback[T: plain + key](mut t: Track[T], mark: u64) {
     let mut i = list.len(t.trail)
+    if i == mark {
+        return
+    }
     while i > mark {
         i -= 1
         let (k, prev) = t.trail[i]
@@ -70,8 +85,10 @@ fn track_rollback[T: plain + key](mut t: Track[T], mark: u64) {
 }
 
 // The rows changed since `mark`, whose first entry on the trail holds the value there.
-fn track_changes[T: plain + key](mut t: Track[T], mark: u64) -> List[(u64, T, T)] {
-    let mut out: List[(u64, T, T)] = ir.empty_list()
+fn track_changes[T: plain + key](mut t: Track[T], mark: u64, mut out: List[(u64, T, T)]) {
+    if mark == list.len(t.trail) {
+        return
+    }
     t.stamp += 1
     for i in mark .. list.len(t.trail) {
         let (k, prev) = t.trail[i]
@@ -79,7 +96,6 @@ fn track_changes[T: plain + key](mut t: Track[T], mark: u64) -> List[(u64, T, T)
             ir.push(mut out, (k, prev, t.now[k]))
         }
     }
-    out
 }
 
 // Merge the path that ends here into `out`, whose paths parted from it at `mark`.
@@ -87,10 +103,14 @@ fn track_merge[T: plain + key](
     mut t: Track[T],
     mark: u64,
     mut out: List[(u64, T, T)],
+    start: u64,
     meet: scoped fn(T, T) -> T,
 ) {
+    if mark == list.len(t.trail) && start == list.len(out) {
+        return
+    }
     t.stamp += 1
-    for j in 0u64 .. list.len(out) {
+    for j in start .. list.len(out) {
         let (k, before, x) = out[j]
         out[j] = (k, before, meet(x, t.now[k]))
         let _ = first_seen(mut t, k)
@@ -114,6 +134,9 @@ fn track_join[T: plain + key](
     logged: bool,
     meet: scoped fn(T, T) -> T,
 ) {
+    if mark == list.len(t.trail) && list.is_empty(delta) {
+        return
+    }
     t.stamp += 1
     for (k, _, x) in delta {
         t.now[k] = meet(x, t.now[k])
@@ -162,42 +185,80 @@ fn moved_from(s: SlotState) -> Option[source.lex.Span] {
     }
 }
 
-// OWN-16: the state of a slot where paths that leave it `a` and `b` meet. When both took it, the
-// later site stands for the two.
-fn met(a: SlotState, b: SlotState) -> SlotState {
-    if a == b {
-        return a
-    }
-    let site = match (moved_from(a), moved_from(b)) {
-        (Some(x), Some(y)) => if x.start > y.start {
-            x
-        } else {
-            y
-        },
-        (Some(x), None) | (None, Some(x)) => x,
-        (None, None) => return MaybeUnset,
-    }
-    if never_live(a) && never_live(b) {
-        Moved(site)
-    } else {
-        MaybeMoved(site)
-    }
+// Each pair records the paths on which the slot is live (01) or unavailable (10).
+// A move site distinguishes a moved value from one never assigned. Both components
+// join independently, including the later site when both paths moved the value.
+const LIVE_WORD: u64 = 0x5555555555555555
+
+fn met_word(a: u64, b: u64) -> u64 {
+    a | b
 }
 
-fn never_live(s: SlotState) -> bool {
-    match s {
-        Unset | Moved(_) => true,
-        Live | MaybeUnset | MaybeMoved(_) => false,
-    }
-}
-
-// OWN-17: whether a loop may repeat with a slot in state `b` that it entered in state `a`.
-fn repeats_as(a: SlotState, b: SlotState) -> bool {
+fn met_site(a: Option[source.lex.Span], b: Option[source.lex.Span]) -> Option[source.lex.Span] {
     match (a, b) {
-        (Unset, Unset) | (Live, Live) | (Moved(_), Moved(_)) => true,
-        (MaybeUnset | MaybeMoved(_), MaybeUnset | MaybeMoved(_)) => true,
-        _ => false,
+        (Some(x), Some(y)) => if x.start > y.start {
+            a
+        } else {
+            b
+        },
+        (Some(_), None) => a,
+        _ => b,
     }
+}
+
+fn slot_bits(w: Flow, k: u64) -> u64 {
+    w.slots.now[k / 32] >> (2 * (k % 32)) & 3
+}
+
+fn slot_state(w: Flow, k: u64) -> SlotState {
+    let bits = slot_bits(w, k)
+    if bits == 1 {
+        return Live
+    }
+    if !list.is_empty(w.sites.now) {
+        if let Some(site) = w.sites.now[k] {
+            return if bits == 2 {
+                Moved(site)
+            } else {
+                MaybeMoved(site)
+            }
+        }
+    }
+    if bits == 2 {
+        Unset
+    } else {
+        MaybeUnset
+    }
+}
+
+// OWN-17 also distinguishes a definitely moved slot from a definitely unset one.
+// Among maybe-live slots, either kind of unavailability can repeat as the other.
+fn loop_change(mut w: Flow, mark: Mark, outer: u64) -> u64 {
+    let mut bad = outer
+    w.slots.stamp += 1
+    for i in mark.slots .. list.len(w.slots.trail) {
+        let (j, entered) = w.slots.trail[i]
+        if j * 32 < bad && first_seen(mut w.slots, j) {
+            let diff = entered ^ w.slots.now[j]
+            if diff != 0 {
+                let k = j * 32 + int.widen(int.trailing_zeros(diff)) / 2
+                if k < bad {
+                    bad = k
+                }
+            }
+        }
+    }
+    w.sites.stamp += 1
+    for i in mark.sites .. list.len(w.sites.trail) {
+        let (k, entered) = w.sites.trail[i]
+        if k < bad
+            && first_seen(mut w.sites, k)
+            && slot_bits(w, k) == 2
+            && option.is_some(entered) != option.is_some(w.sites.now[k]) {
+            bad = k
+        }
+    }
+    bad
 }
 
 fn met_reach(a: InstallReach, b: InstallReach) -> InstallReach {
@@ -209,15 +270,33 @@ fn met_reach(a: InstallReach, b: InstallReach) -> InstallReach {
 }
 
 fn no_delta() -> Delta {
-    Delta(slots: ir.empty_list(), reach: ir.empty_list())
+    Delta(slots: [], sites: [], reach: [])
 }
 
 fn slot_live(w: Flow, k: u64) -> bool {
-    w.slots.now[k] == Live
+    slot_bits(w, k) == 1
 }
 
 fn set_slot(mut w: Flow, k: u64, s: SlotState) {
-    track_set(mut w.slots, k, s, w.branches > 0)
+    let bits: u64 = match s {
+        Live => 1,
+        Unset | Moved(_) => 2,
+        MaybeUnset | MaybeMoved(_) => 3,
+    }
+    let j = k / 32
+    let shift = 2 * (k % 32)
+    let word = w.slots.now[j]
+    let next = word ^ ((word >> shift & 3) ^ bits) << shift
+    let logged = w.branches > 0
+    track_set(mut w.slots, j, next, logged)
+    let site = moved_from(s)
+    if list.is_empty(w.sites.now) {
+        if option.is_none(site) {
+            return
+        }
+        track_fill(mut w.sites, list.len(w.flags), None)
+    }
+    track_set(mut w.sites, k, site, logged)
 }
 
 // Slot `k` gives its value away at `site`.
@@ -228,11 +307,16 @@ fn take_slot(mut w: Flow, k: u64, site: source.lex.Span) {
 
 fn begin_branch(mut w: Flow) -> Mark {
     w.branches += 1
-    Mark(slots: list.len(w.slots.trail), reach: list.len(w.install_reach.trail))
+    Mark(
+        slots: list.len(w.slots.trail),
+        sites: list.len(w.sites.trail),
+        reach: list.len(w.install_reach.trail),
+    )
 }
 
 fn rollback_to(mut w: Flow, mark: Mark) {
     track_rollback(mut w.slots, mark.slots)
+    track_rollback(mut w.sites, mark.sites)
     track_rollback(mut w.install_reach, mark.reach)
 }
 
@@ -245,21 +329,33 @@ fn commit_branch(mut w: Flow, mark: Mark) {
     w.branches -= 1
     if w.branches == 0 {
         ir.truncate(mut w.slots.trail, mark.slots)
+        ir.truncate(mut w.sites.trail, mark.sites)
         ir.truncate(mut w.install_reach.trail, mark.reach)
     }
 }
 
 fn apply_delta(mut w: Flow, delta: Delta) {
     for (k, _, x) in delta.slots {
-        set_slot(mut w, k, x)
+        track_set(mut w.slots, k, x, w.branches > 0)
+    }
+    for (k, _, x) in delta.sites {
+        track_set(mut w.sites, k, x, w.branches > 0)
     }
     for (k, _, x) in delta.reach {
         track_set(mut w.install_reach, k, x, w.branches > 0)
     }
 }
 
+fn branch_unchanged(w: Flow, mark: Mark) -> bool {
+    mark.slots == list.len(w.slots.trail)
+        && mark.sites == list.len(w.sites.trail)
+        && mark.reach == list.len(w.install_reach.trail)
+}
+
 fn join_with_before(mut w: Flow, mark: Mark, reached: bool) -> bool {
-    if reached {
+    if branch_unchanged(w, mark) {
+        w.branches -= 1
+    } else if reached {
         join_delta_with_current(mut w, mark, no_delta())
     } else {
         rollback_branch(mut w, mark)
@@ -267,44 +363,75 @@ fn join_with_before(mut w: Flow, mark: Mark, reached: bool) -> bool {
     true
 }
 
-fn take_delta_and_rollback(mut w: Flow, mark: Mark) -> Delta {
-    let delta = delta_since(mut w, mark)
-    rollback_to(mut w, mark)
-    delta
-}
-
-fn delta_since(mut w: Flow, mark: Mark) -> Delta {
-    Delta(
-        slots: track_changes(mut w.slots, mark.slots),
-        reach: track_changes(mut w.install_reach, mark.reach),
-    )
-}
-
 fn join_delta_with_current(mut w: Flow, mark: Mark, delta: Delta) {
     w.branches -= 1
     let logged = w.branches > 0
-    track_join(mut w.slots, mark.slots, delta.slots, logged, met)
+    track_join(mut w.slots, mark.slots, delta.slots, logged, met_word)
+    track_join(mut w.sites, mark.sites, delta.sites, logged, met_site)
     track_join(mut w.install_reach, mark.reach, delta.reach, logged, met_reach)
 }
 
-fn merge_delta(mut w: Flow, mark: Mark, mut acc: Delta) {
-    track_merge(mut w.slots, mark.slots, mut acc.slots, met)
-    track_merge(mut w.install_reach, mark.reach, mut acc.reach, met_reach)
+// A nested if or match owns only the suffix it appended. Labelled exits can
+// outlive that suffix, so each open loop keeps its own accumulator.
+fn stack_mark(w: Flow) -> Mark {
+    Mark(
+        slots: list.len(w.state_stack.slots),
+        sites: list.len(w.state_stack.sites),
+        reach: list.len(w.state_stack.reach),
+    )
 }
 
-fn merge_arm_delta(mut w: Flow, mark: Mark, mut acc: Delta) {
-    merge_delta(mut w, mark, mut acc)
+fn save_arm(mut w: Flow, mark: Mark) {
+    track_changes(mut w.slots, mark.slots, mut w.state_stack.slots)
+    track_changes(mut w.sites, mark.sites, mut w.state_stack.sites)
+    track_changes(mut w.install_reach, mark.reach, mut w.state_stack.reach)
     rollback_to(mut w, mark)
+}
+
+fn merge_arm(mut w: Flow, mark: Mark, start: Mark) {
+    track_merge(mut w.slots, mark.slots, mut w.state_stack.slots, start.slots, met_word)
+    track_merge(mut w.sites, mark.sites, mut w.state_stack.sites, start.sites, met_site)
+    track_merge(mut w.install_reach, mark.reach, mut w.state_stack.reach, start.reach, met_reach)
+    rollback_to(mut w, mark)
+}
+
+fn apply_arm[T: plain + key](
+    mut t: Track[T],
+    mut stack: List[(u64, T, T)],
+    start: u64,
+    logged: bool,
+) {
+    for i in start .. list.len(stack) {
+        let (k, _, x) = stack[i]
+        track_set(mut t, k, x, logged)
+    }
+    ir.truncate(mut stack, start)
+}
+
+fn finish_arms(mut w: Flow, start: Mark) {
+    w.branches -= 1
+    let logged = w.branches > 0
+    apply_arm(mut w.slots, mut w.state_stack.slots, start.slots, logged)
+    apply_arm(mut w.sites, mut w.state_stack.sites, start.sites, logged)
+    apply_arm(mut w.install_reach, mut w.state_stack.reach, start.reach, logged)
 }
 
 fn merge_exit_delta(mut w: Flow, top: u64) {
     let mark = w.heads[top].head_mark
-    let exit = match replace(mut w.heads[top].exit, None) {
-        Some(take mut acc) => {
-            merge_delta(mut w, mark, mut acc)
-            acc
+    let acc = match replace(mut w.heads[top].exit, None) {
+        Some(take mut exit) => {
+            track_merge(mut w.slots, mark.slots, mut exit.slots, 0, met_word)
+            track_merge(mut w.sites, mark.sites, mut exit.sites, 0, met_site)
+            track_merge(mut w.install_reach, mark.reach, mut exit.reach, 0, met_reach)
+            exit
         }
-        None => delta_since(mut w, mark),
+        None => {
+            let mut exit = no_delta()
+            track_changes(mut w.slots, mark.slots, mut exit.slots)
+            track_changes(mut w.sites, mark.sites, mut exit.sites)
+            track_changes(mut w.install_reach, mark.reach, mut exit.reach)
+            exit
+        }
     }
-    w.heads[top].exit = Some(take exit)
+    w.heads[top].exit = Some(take acc)
 }
