@@ -70,7 +70,7 @@ fn catalog_stop(why: client.release_download.Refusal) -> Stop {
         ReleaseMissing => refused("release_missing", text),
         UnsupportedHost => refused("unsupported_host", text),
         Filesystem(_) => halted(Class(Blocked()), "filesystem", text),
-        _ => halted(Class(Blocked()), "network", text),
+        Unavailable(_) | Interrupted => halted(Class(Blocked()), "network", text),
     }
 }
 
@@ -117,7 +117,9 @@ fn exists(d: Dir, path: String) -> Result[bool, Stop] waits {
     match host.stat(d, path) {
         Ok(_) => Ok(true),
         Error(NotFound) => Ok(false),
-        Error(_) => Error(stopped("cannot inspect \(path)")),
+        Error(
+            Denied | Exists | Closed | Other(_) | NoSpace,
+        ) => Error(stopped("cannot inspect \(path)")),
     }
 }
 
@@ -217,7 +219,9 @@ fn site(
     ) {
         Ok(_) => true,
         Error(NotFound) => false,
-        Error(_) => return Error("cannot inspect \(dir)"),
+        Error(
+            Denied | Exists | Closed | Other(_) | NoSpace,
+        ) => return Error("cannot inspect \(dir)"),
     }
     Ok(toolchain_selection.Site(bound: take bound, manifest: take manifest, boundary: boundary))
 }
@@ -323,7 +327,13 @@ fn query_for(wanted: toolchain_selection.Wanted) -> Result[Query, Stop] {
             let selector = dist.catalog.parse_selector(text) ?=> |why| catalog_stop(why)
             match selector {
                 ExactSel(tag) => Ok(Tagged(tag: clone(tag), record: None, selector: None)),
-                _ => Ok(Pointer(dist.catalog.selector_name(selector))),
+                SeriesSel(_, _)
+                    | StableSel
+                    | PreSel
+                    | CanarySel
+                    | NightlySel
+                    | LatestSel
+                    | CommitSel(_) => Ok(Pointer(dist.catalog.selector_name(selector))),
             }
         },
     }
@@ -362,19 +372,27 @@ fn decide_from(
         Ok(
             (take release, take pointer),
         ) => Ok(Chosen(release: take release, pointer: take pointer)),
-        Error(ReleaseMissing) if offline => Error(offline_miss(m, wanted)),
-        Error(why) => Error(catalog_stop(why)),
+        Error(why) => match why {
+            ReleaseMissing if offline => Error(offline_miss(m, wanted)),
+            InvalidInput
+                | UnsupportedHost
+                | ReleaseMissing
+                | Integrity(_)
+                | Unavailable(_)
+                | Interrupted
+                | Filesystem(_) => Error(catalog_stop(why)),
+        },
     }
 }
 
 fn offline_miss(m: Manager, wanted: toolchain_selection.Wanted) -> Stop {
     let spec = match wanted {
         Pinned(pin) => "record:\(pin.record)",
-        _ => request_name(wanted),
+        Published(_) | Record(_) | Local(..) => request_name(wanted),
     }
     let named = match wanted {
         Pinned(pin) => "v\(pin.release)",
-        _ => clone(spec),
+        Published(_) | Record(_) | Local(..) => clone(spec),
     }
     let mut stop = refused(
         "release_missing", "\(named) for \(m.authority.host) is not available offline; run hirsel toolchain install \(spec)",
@@ -669,7 +687,14 @@ fn select_default(m: Manager, spec: String, offline: bool) -> Result[render.Outp
             | AlreadyActive => Ok(said(
             "Default toolchain is Hirsel \(plain(chosen.release.tag)).",
         )),
-        other => Error(stopped(selection_message(other, std.digest.to_hex(chosen.release.record)))),
+        Installed
+            | RolledBack
+            | Retained(_)
+            | Eligible
+            | Collected => Error(stopped(selection_message(
+            effect,
+            std.digest.to_hex(chosen.release.record),
+        ))),
     }
 }
 
@@ -983,7 +1008,9 @@ fn drop_record(home: Dir, name: String) -> Result[bool, Stop] waits {
                     host.sync_dir(state) ?=> |_| "cannot sync manager state"
                 },
                 Error(NotFound) => (),
-                Error(_) => return Error("cannot remove \(name)"),
+                Error(
+                    Denied | Exists | Closed | Other(_) | NoSpace,
+                ) => return Error("cannot remove \(name)"),
             }
             Ok(())
         },
@@ -1042,7 +1069,7 @@ fn collect(m: Manager, dry: bool) -> Result[render.Output, Stop] waits {
         let word = match effect {
             Retained(reason) => "retained (\(reason))",
             Eligible => "eligible",
-            _ => "collected",
+            Installed | Activated | RolledBack | AlreadyActive | Collected => "collected",
         }
         string.push(mut out, "\(release.tag.canonical) \(word)\n")
     }
@@ -1096,7 +1123,7 @@ fn rolling_default(m: Manager, home: Dir) -> Result[Option[dist.catalog.Release]
 fn older(a: dist.catalog.Tag, b: dist.catalog.Tag) -> bool {
     match (dist.catalog.rolling_identity(a), dist.catalog.rolling_identity(b)) {
         (Some((left, _)), Some((right, _))) => left < right,
-        _ => dist.catalog.cmp_precedence(a, b) < 0,
+        (Some(_), None) | (None, Some(_)) | (None, None) => dist.catalog.cmp_precedence(a, b) < 0,
     }
 }
 
@@ -1260,14 +1287,20 @@ fn upgrade(
         true,
     ) {
         Ok(take found) => take found,
-        Error(
-            ReleaseMissing,
-        ) if m
-            .offline => return Error(refused(
-            "release_missing",
-            "the selected release is not available offline",
-        )),
-        Error(why) => return Error(catalog_stop(why)),
+        Error(why) => match why {
+            ReleaseMissing if m
+                .offline => return Error(refused(
+                "release_missing",
+                "the selected release is not available offline",
+            )),
+            InvalidInput
+                | UnsupportedHost
+                | ReleaseMissing
+                | Integrity(_)
+                | Unavailable(_)
+                | Interrupted
+                | Filesystem(_) => return Error(catalog_stop(why)),
+        },
     }
     let mut chosen = Chosen(release: take next, pointer: take pointer)
     let mut change = "installed"
@@ -1348,8 +1381,14 @@ fn upgrade(
                 None,
                 dist.archive.proceed,
             ) {
-                Ok(Activated) | Ok(AlreadyActive) => (),
-                Ok(other) => return Error(stopped(selection_message(other, to))),
+                Ok(effect) => match effect {
+                    Activated | AlreadyActive => (),
+                    Installed
+                        | RolledBack
+                        | Retained(_)
+                        | Eligible
+                        | Collected => return Error(stopped(selection_message(effect, to))),
+                },
                 Error(f) => return Error(transaction_stop(f)),
             }
         }
@@ -1367,7 +1406,7 @@ fn upgrade(
         kind = "Installed"
         text = match from {
             Some(old) if old != to => "Hirsel \(old) → \(to)",
-            _ => "Installed Hirsel \(to) in \(prefix).",
+            Some(_) | None => "Installed Hirsel \(to) in \(prefix).",
         }
     }
     if json {
@@ -1661,7 +1700,7 @@ fn attested_source(release: dist.catalog.Release) -> Result[(String, String), St
         Canary => Error("canary releases carry none"),
         Nightly => Ok(("nightly.yml", "refs/heads/main")),
         Pre if !darwin => Error("host-built Linux prereleases carry none"),
-        _ => Ok((
+        Pre | Stable => Ok((
             if darwin {
                 "release-macos.yml"
             } else {
@@ -1776,7 +1815,7 @@ fn check_attestation(
     match answer {
         Ok(Some(true)) => (),
         Ok(Some(false)) => return Error(reject("gh attestation verify refused it")),
-        _ => return Error(invalid("verify", "cannot run \(tool)")),
+        Ok(None) | Error(_) => return Error(invalid("verify", "cannot run \(tool)")),
     }
     removed ?=> |_| stopped("cannot remove attestation bundle")
     Ok(())
@@ -1792,7 +1831,9 @@ fn hold(home: Dir, release: dist.catalog.Release) -> Result[bool, Stop] waits {
             match host.stat(state, name) {
                 Ok(_) => return Ok(()),
                 Error(NotFound) => (),
-                Error(_) => return Error("cannot inspect \(name)"),
+                Error(
+                    Denied | Exists | Closed | Other(_) | NoSpace,
+                ) => return Error("cannot inspect \(name)"),
             }
             std.file.replace(state, name, b"") ?=> |_| "cannot retain generation"
             added = true
@@ -2075,14 +2116,125 @@ fn manage(
     let served = scoped fn(request: parse.Request) -> bool {
         match commands[request.command].invocation {
             Toolchain() | Upgrade() => true,
-            _ => false,
+            Add()
+                | Adopt()
+                | Assets()
+                | Attach()
+                | Audit()
+                | Cache()
+                | Call()
+                | Compiler()
+                | ConfigExport()
+                | ConfigVectorPackage()
+                | Coverage()
+                | DataCheck()
+                | Decide()
+                | Deploy()
+                | Dev()
+                | DevControl()
+                | DevToken()
+                | Docs()
+                | Eval()
+                | Explain()
+                | Fleet()
+                | FleetPlace()
+                | Fmt()
+                | Package()
+                | Distribute()
+                | Help()
+                | Host()
+                | HostPair()
+                | HostReady()
+                | Info()
+                | Lean()
+                | LockInspect()
+                | Login()
+                | Lsp()
+                | Mcp()
+                | Merge()
+                | New()
+                | Observe()
+                | OpGet()
+                | OpInspect()
+                | OperatorKeys()
+                | OperatorRevoke()
+                | PrepareClosure()
+                | ProfileExport()
+                | ProfileQuery()
+                | ProfileSnapshot()
+                | Publish()
+                | RegistryAdmin()
+                | RegistryKeygen()
+                | Remove()
+                | Retire()
+                | Sdk()
+                | Search()
+                | Secret()
+                | Serve()
+                | SettingsDescribe()
+                | Simple()
+                | Store()
+                | Symbolize()
+                | Tape()
+                | TapeCapture()
+                | Up()
+                | Update()
+                | Vendor()
+                | Verify()
+                | Version() => false,
         }
     }
     let request = match parse.parse(commands, words) {
         Invoke(take request) if served(request) => take request,
-        _ => match main.answer(commands, clone(words)) {
+        ShowHelp(_)
+            | ShowVersion()
+            | Invoke(_)
+            | Refused(_) => match main.answer(commands, clone(words)) {
             Done(output) => return Ok(clone(output)),
-            _ => return Error(invalid("arguments", "unknown toolchain command")),
+            Fmt(_)
+                | Package(_)
+                | Distribute(_)
+                | New(_)
+                | NewPlace(_)
+                | ManifestShow(_)
+                | LockInspect(_)
+                | ConfigExport(_)
+                | ConfigVectorPackage(_)
+                | DataCheck(_)
+                | VendorInfo(_)
+                | VendorExport(_)
+                | VendorImport(_)
+                | PrepareClosure(_)
+                | AssetsExport(_)
+                | Publish(_)
+                | Audit(_)
+                | Cache(_)
+                | Search(_)
+                | Info(_)
+                | RegistryAdmin(_)
+                | RegistryKeygen(_)
+                | Sdk(_)
+                | Add(_)
+                | Remove(_)
+                | Update(_)
+                | Secret(_)
+                | Verify(_)
+                | Store(_)
+                | Service(_)
+                | HostTestRunner(_)
+                | ApprovalForget(_)
+                | DevControl(_)
+                | DevToken(_)
+                | Dev(_)
+                | Tape(_)
+                | LauncherRun(_)
+                | Mcp(_)
+                | Call(_)
+                | Lsp()
+                | Merge(_)
+                | Serve(_)
+                | Eval(_)
+                | Compile(_) => return Error(invalid("arguments", "unknown toolchain command")),
         },
     }
     let name = clone(commands[request.command].name)
