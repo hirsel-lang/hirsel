@@ -217,13 +217,13 @@ fn kill_live(mut s: List[u64], mut live: List[u64], tag: u64) {
         let mut keep = bits
         let base = w << 6
         while bits != 0 {
-            let b: u64 = int.widen(int.trailing_zeros(bits))
-            let loc = base | b
+            let loc = base | int.widen::[u32, u64](int.trailing_zeros(bits))
+            let rest = bits & (bits - 1)
             if s[loc] == tag {
                 s[loc] = UNKNOWN
-                keep = keep ^ (1u64 << ir.narrow(b))
+                keep = keep ^ (bits ^ rest)
             }
-            bits = bits & (bits - 1)
+            bits = rest
         }
         live[w] = keep
     }
@@ -893,12 +893,85 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
         },
         _ => false,
     }
+    let end = match body {
+        Some(t) => ir.end(b.blocks[t].insts),
+        None => 0u64,
+    }
     let mut defines = 0u64
     for j in 0u64 .. n {
         let last = j + 1 == n
-        match view blk.ops[j] {
-            machine.Expect(..) | machine.Define(..) => {}
-            machine.Origin(..) | machine.Term => forget_scratch(c, mut sc, i, j)?,
+        // Metadata participates in group, scratch and context checks, but
+        // never writes the drop status or names an instruction register bank.
+        let metadata = match view blk.ops[j] {
+            machine.Origin(inst: k) => {
+                forget_scratch(c, mut sc, i, j)?
+                let Some(t) = body else {
+                    return Error(Shape(block: i, op: j))
+                }
+                close(b, t, mut sc.group)?
+                if sc.group.term || k != sc.group.next || k >= end {
+                    return Error(Operands(inst: k))
+                }
+                check_symbol(b, k, c.contained, blk.ops, j + 1)?
+                sc.group.inst = k
+                sc.group.next = k + 1
+                sc.group.open = true
+                true
+            }
+            machine.Term => {
+                forget_scratch(c, mut sc, i, j)?
+                let Some(t) = body else {
+                    return Error(Shape(block: i, op: j))
+                }
+                close(b, t, mut sc.group)?
+                if sc.group.next != end {
+                    return Error(Operands(inst: sc.group.next))
+                }
+                sc.group.term = true
+                sc.group.open = true
+                true
+            }
+            machine.Expect(loc: at, name: name) if direct.in_range(c.wides, name) => {
+                expect_wide(c, mut sc, at, name, i, j)?
+                true
+            }
+            machine.Define(loc: at, name: name) if direct.in_range(c.wides, name) => {
+                define_wide(c, mut sc, at, name, i, j)?
+                true
+            }
+            machine.Expect(loc: at, name: name) => {
+                let Some(loc) = index(c, at) else {
+                    return Error(Shape(block: i, op: j))
+                }
+                let have = sc.state[loc]
+                if have != name {
+                    if !remade(c, blk.ops, j, at, name) {
+                        return Error(Contents(block: i, op: j, want: name, have: have))
+                    }
+                    write_live(mut sc.state, mut sc.live, loc, name)
+                    remember(mut sc.copies, loc, name)
+                }
+                list.push(mut sc.group.expects, name)
+                true
+            }
+            machine.Define(loc: at, name: name) => {
+                let Some(loc) = index(c, at) else {
+                    return Error(Shape(block: i, op: j))
+                }
+                let have = sc.state[loc]
+                if have != RESULT && have != ZERO && !kept(b, sc.group, have, name) {
+                    return Error(Result(block: i, op: j))
+                }
+                if c.locs > COPY_LOCS && defines == 1 && !sc.copies.built {
+                    build_copies_sparse(mut sc.copies, ir.names(b), sc.state, sc.live)
+                }
+                invalidate_live(mut sc.copies, mut sc.state, mut sc.live, name)
+                write_live(mut sc.state, mut sc.live, loc, name)
+                remember(mut sc.copies, loc, name)
+                defines += 1
+                list.push(mut sc.group.defines, name)
+                true
+            }
             _ => {
                 let op = view blk.ops[j]
                 if !legal_banks(op, c.banked) {
@@ -918,7 +991,14 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                         _ => forget_scratch(c, mut sc, i, j)?,
                     }
                 }
+                false
             }
+        }
+        if metadata {
+            if last || c.contained && sc.state[int.widen(machine.R15)] != CONTEXT {
+                return Error(Shape(block: i, op: j))
+            }
+            continue
         }
         if drop_stub {
             let overwrites = match view blk.ops[j] {
@@ -1398,66 +1478,8 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                     return Error(Shape(block: i, op: j))
                 }
             }
-            machine.Origin(inst: k) => {
-                let Some(t) = body else {
-                    return Error(Shape(block: i, op: j))
-                }
-                close(b, t, mut sc.group)?
-                if sc.group.term || k != sc.group.next || k >= ir.end(b.blocks[t].insts) {
-                    return Error(Operands(inst: k))
-                }
-                check_symbol(b, k, c.contained, blk.ops, j + 1)?
-                sc.group.inst = k
-                sc.group.next = k + 1
-                sc.group.open = true
-            }
-            machine.Term => {
-                let Some(t) = body else {
-                    return Error(Shape(block: i, op: j))
-                }
-                close(b, t, mut sc.group)?
-                if sc.group.next != ir.end(b.blocks[t].insts) {
-                    return Error(Operands(inst: sc.group.next))
-                }
-                sc.group.term = true
-                sc.group.open = true
-            }
-            machine.Expect(loc: at, name: name) if direct.in_range(c.wides, name) => {
-                expect_wide(c, mut sc, at, name, i, j)?
-            }
-            machine.Define(loc: at, name: name) if direct.in_range(c.wides, name) => {
-                define_wide(c, mut sc, at, name, i, j)?
-            }
-            machine.Expect(loc: at, name: name) => {
-                let Some(loc) = index(c, at) else {
-                    return Error(Shape(block: i, op: j))
-                }
-                let have = sc.state[loc]
-                if have != name {
-                    if !remade(c, blk.ops, j, at, name) {
-                        return Error(Contents(block: i, op: j, want: name, have: have))
-                    }
-                    write_live(mut sc.state, mut sc.live, loc, name)
-                    remember(mut sc.copies, loc, name)
-                }
-                list.push(mut sc.group.expects, name)
-            }
-            machine.Define(loc: at, name: name) => {
-                let Some(loc) = index(c, at) else {
-                    return Error(Shape(block: i, op: j))
-                }
-                let have = sc.state[loc]
-                if have != RESULT && have != ZERO && !kept(b, sc.group, have, name) {
-                    return Error(Result(block: i, op: j))
-                }
-                if c.locs > COPY_LOCS && defines == 1 && !sc.copies.built {
-                    build_copies_sparse(mut sc.copies, ir.names(b), sc.state, sc.live)
-                }
-                invalidate_live(mut sc.copies, mut sc.state, mut sc.live, name)
-                write_live(mut sc.state, mut sc.live, loc, name)
-                remember(mut sc.copies, loc, name)
-                defines += 1
-                list.push(mut sc.group.defines, name)
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {
+                return Error(Shape(block: i, op: j))
             }
         }
         if c.contained && sc.state[int.widen(machine.R15)] != CONTEXT {
