@@ -16,16 +16,33 @@ type ResidentTurn {
     generation: u64
 }
 
-type TurnBatch {
-    active: bool,
-    // Counts activated batches and turns run outside one: the profiling Batch
-    // identity, never persisted.
+type WriterScratch {
+    scratch: Option[OrderedScratch],
+    // Profiling identities span batches and turns run outside one.
     serial: prof.Word,
-    // The last serial a sealed group was linked to.
     linked_serial: prof.Word,
-    wall_ms: u64,
-    dir_journal: bool,
-    has_followers: bool,
+    trims: List[txn.StreamTrim],
+    call_text: Bytes,
+    call_key: Bytes,
+}
+
+fn empty_writer_scratch() -> WriterScratch {
+    WriterScratch(
+        scratch: None,
+        serial: prof.word(0u64),
+        linked_serial: prof.word(0u64),
+        trims: list.new(),
+        call_text: list.new(),
+        call_key: list.new(),
+    )
+}
+
+type TurnStreamPool {
+    edits: List[TurnStreamEdit],
+    order: List[u64],
+}
+
+type TurnStreamIndex {
     // One edit per key. Pending reads and the page reducer use the same key order.
     stream_edits: List[TurnStreamEdit],
     stream_order: List[u64],
@@ -33,56 +50,74 @@ type TurnBatch {
     // Both positions are hints. Check the neighboring keys before each insertion.
     settle_place: u64,
     append_place: u64,
-    last_header: u64,
-    stream_copy_bound: u64,
-    group_base_size: u64,
-    group_limit: u64,
-    staged_frames: u32,
-    staged_bytes: u64,
-    staged_last_seq: u64,
-    follower_dirty: bool,
-    scratch: Option[OrderedScratch],
-    resident: Option[ResidentTurn],
-    trims: List[txn.StreamTrim],
-    // The last call key and the form its window entries store.
-    call_text: Bytes,
-    call_key: Bytes
+    // A missed hint falls back to the full-width ordered lookup.
+    last_header: u32,
 }
 
+type DirBatchStaging {
+    // The entire group fits in the u32 directory group_bytes reservation.
+    group_base_size: u32,
+    group_limit: u32,
+    staged_frames: u32,
+    staged_bytes: u32,
+    staged_last_seq: u64,
+}
+
+type BatchJournal = NoDirStaging | DirStaging(DirBatchStaging)
+
+type BatchFollowers: key = NoFollowers | FollowersClean | FollowersDirty
+
+type ActiveTurnBatch {
+    wall_ms: u64,
+    streams: TurnStreamIndex,
+    journal: BatchJournal,
+    followers: BatchFollowers,
+    stream_copy_bound: u32,
+    resident: Option[ResidentTurn],
+}
+
+type TurnBatch = BatchIdle(TurnStreamPool) | BatchActive(ActiveTurnBatch)
+
 fn empty_turn_batch() -> TurnBatch {
-    TurnBatch(
-        active: false,
-        serial: prof.word(0u64),
-        linked_serial: prof.word(0u64),
-        wall_ms: 0u64,
-        dir_journal: false,
-        has_followers: false,
-        stream_edits: list.new(),
-        stream_order: list.new(),
-        settle_place: 0u64,
-        append_place: 0u64,
-        last_header: 0u64,
-        stream_copy_bound: 0u64,
-        group_base_size: 0u64,
-        group_limit: 0u64,
-        staged_frames: 0u32,
-        staged_bytes: 0u64,
-        staged_last_seq: 0u64,
-        follower_dirty: false,
-        scratch: None,
-        resident: None,
-        trims: list.new(),
-        call_text: list.new(),
-        call_key: list.new(),
-    )
+    BatchIdle(TurnStreamPool(edits: list.new(), order: list.new()))
+}
+
+fn clear_into_pool(take streams: TurnStreamIndex) -> TurnStreamPool {
+    let TurnStreamIndex(stream_edits: take edits, stream_order: take slots, ..) = take streams
+    let mut pool = TurnStreamPool(edits: take edits, order: take slots)
+    list.clear(mut pool.edits)
+    list.clear(mut pool.order)
+    take pool
 }
 
 pub fn turn_batch_active(db: Db) -> bool noalloc {
-    db.turn_batch.active
+    match view db.turn_batch {
+        BatchIdle(_) => false,
+        BatchActive(_) => true,
+    }
+}
+
+fn turn_batch_stream_copy_bound(db: Db) -> u64 noalloc {
+    match view db.turn_batch {
+        BatchIdle(_) => 0u64,
+        BatchActive(active) => int.widen(active.stream_copy_bound),
+    }
+}
+
+fn dir_batch_staging(db: Db) -> Option[DirBatchStaging] noalloc {
+    if let BatchActive(active) = view db.turn_batch {
+        if let DirStaging(staging) = view active.journal {
+            return Some(staging)
+        }
+    }
+    None
 }
 
 fn turn_captures_tiered(mut db: Db) -> bool {
-    let prior = replace(mut db.turn_batch.resident, None)
+    let prior = match db.turn_batch {
+        BatchActive(mut active) => replace(mut active.resident, None),
+        BatchIdle(_) => None,
+    }
     if let Some(known) = prior {
         let roots = view pages.holder_heads(db.holders)[0].roots
         if option.is_none(pages.holder_bases(db.holders))
@@ -99,19 +134,20 @@ fn turn_captures_tiered(mut db: Db) -> bool {
 // Inline edits preserve collection residency. Only carry that fact to the
 // exact root installed by this successful commit.
 fn remember_inline_turn(mut db: Db, inline_pages: bool) {
-    if !db.turn_batch.active || !inline_pages || option.is_some(pages.holder_bases(db.holders)) {
+    if !inline_pages || option.is_some(pages.holder_bases(db.holders)) {
         return
     }
-    let roots = view pages.holder_heads(db.holders)[0].roots
-    let root = pages.tree_stamp(roots.collections)
-    if root != 0 && option.is_none(roots.collections.checkpoint) {
-        db
-            .turn_batch
-            .resident = Some(ResidentTurn(
-            root,
-            catalog: pages.tree_stamp(roots.catalog),
-            generation: txn.tree_generation(roots.collections),
-        ))
+    if let BatchActive(mut active) = db.turn_batch {
+        let roots = view pages.holder_heads(db.holders)[0].roots
+        let root = pages.tree_stamp(roots.collections)
+        if root != 0 && option.is_none(roots.collections.checkpoint) {
+            active
+                .resident = Some(ResidentTurn(
+                root,
+                catalog: pages.tree_stamp(roots.catalog),
+                generation: txn.tree_generation(roots.collections),
+            ))
+        }
     }
 }
 
@@ -122,12 +158,12 @@ fn remember_inline_turn(mut db: Db, inline_pages: bool) {
 // at its flush.
 pub fn turn_serial(mut db: Db) -> u64 noalloc {
     if prof.enabled() {
-        if !db.turn_batch.active {
-            db.turn_batch.serial = prof.word(prof.value(db.turn_batch.serial) + 1u64)
+        if !turn_batch_active(db) {
+            db.writer_scratch.serial = prof.word(prof.value(db.writer_scratch.serial) + 1u64)
             begin_seal_wait(db)
         }
     }
-    prof.value(db.turn_batch.serial)
+    prof.value(db.writer_scratch.serial)
 }
 
 fn begin_seal_wait(db: Db) noalloc {
@@ -136,7 +172,7 @@ fn begin_seal_wait(db: Db) noalloc {
             prof.STAGE_SEAL_WAIT,
             prof.EDGE_BEGIN,
             prof.ENTITY_BATCH,
-            prof.value(db.turn_batch.serial),
+            prof.value(db.writer_scratch.serial),
             0u64,
             0u64,
             prof.REASON_NONE,
@@ -145,7 +181,7 @@ fn begin_seal_wait(db: Db) noalloc {
 }
 
 pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
-    assert(!db.turn_batch.active)
+    assert(!turn_batch_active(db))
     journal_poll(mut db)?
     healthy(db)?
     collect_released_streams(mut db)
@@ -156,43 +192,54 @@ pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
     }
     let streams = pages.holder_heads(db.holders)[0u64].roots.streams
     let stream_copy_bound = (txn.tree_height(streams) + 1u64) * 4096u64
-    let mut dir_journal = false
-    let mut group_base_size = 0u64
-    let mut group_limit = 0u64
-    if directory_journal(db) {
-        let directory = dir_state(disk_state(db))
-        if journal.head_managed(directory) {
-            dir_journal = true
-            let group = journal.draft_group(directory)
-            group_base_size = journal.group_used(group)
-            group_limit = journal.group_limit(group)
-        }
+    let staging = if directory_journal(db) && journal.head_managed(dir_state(disk_state(db))) {
+        let group = journal.draft_group(dir_state(disk_state(db)))
+        DirStaging(DirBatchStaging(
+            group_base_size: int.narrow(journal.group_used(group)),
+            group_limit: int.narrow(journal.group_limit(group)),
+            staged_frames: 0u32,
+            staged_bytes: 0u32,
+            staged_last_seq: 0u64,
+        ))
+    } else {
+        NoDirStaging
     }
-    let has_followers = option.is_some(branch_follower_slot(db.followers, 0u32))
-    if dir_journal && has_followers {
-        if let Some(slot) = branch_follower_slot(db.followers, 0u32) {
+    let followers = if let Some(slot) = branch_follower_slot(db.followers, 0u32) {
+        if let DirStaging(_) = view staging {
             let room = list.len(db.followers[slot].journal) + 2u64
-            (types.capacity(list.try_reserve(mut db.followers[slot].journal, room)))?
+            types.capacity(list.try_reserve(mut db.followers[slot].journal, room))?
         }
+        FollowersClean
+    } else {
+        NoFollowers
     }
-    db.turn_batch.active = true
-    db.turn_batch.wall_ms = wall_ms
-    db.turn_batch.dir_journal = dir_journal
-    db.turn_batch.has_followers = has_followers
-    db.turn_batch.stream_copy_bound = stream_copy_bound
-    db.turn_batch.group_base_size = group_base_size
-    db.turn_batch.group_limit = group_limit
-    db.turn_batch.staged_frames = 0u32
-    db.turn_batch.staged_bytes = 0u64
-    db.turn_batch.staged_last_seq = 0u64
-    db.turn_batch.follower_dirty = false
+    let BatchIdle(
+        TurnStreamPool(edits: take edits, order: take slots),
+    ) = replace(mut db.turn_batch, empty_turn_batch()) else {
+        fail("store: turn batch already active")
+    }
+    db
+        .turn_batch = BatchActive(ActiveTurnBatch(
+        wall_ms,
+        stream_copy_bound: int.narrow(stream_copy_bound),
+        streams: TurnStreamIndex(
+            stream_edits: take edits,
+            stream_order: take slots,
+            settle_place: 0u64,
+            append_place: 0u64,
+            last_header: 0u32,
+        ),
+        journal: take staging,
+        followers,
+        resident: None,
+    ))
     if prof.enabled() {
-        db.turn_batch.serial = prof.word(prof.value(db.turn_batch.serial) + 1u64)
+        db.writer_scratch.serial = prof.word(prof.value(db.writer_scratch.serial) + 1u64)
         prof.mark(
             prof.STAGE_STORE,
             prof.EDGE_BEGIN,
             prof.ENTITY_BATCH,
-            prof.value(db.turn_batch.serial),
+            prof.value(db.writer_scratch.serial),
             0u64,
             0u64,
             prof.REASON_NONE,
@@ -210,10 +257,11 @@ fn flush_turn_batch_inner(
     keep_draft: u64,
     run_relief: bool,
 ) -> Result[(), Error] waits {
-    if !db.turn_batch.active {
+    let BatchActive(active) = view db.turn_batch else {
         return Ok(())
     }
-    let prepared = if list.is_empty(db.turn_batch.stream_edits) && !db.turn_batch.follower_dirty {
+    let prepared = if list.is_empty(active.streams.stream_edits)
+        && active.followers != FollowersDirty {
         None
     } else {
         Some(
@@ -223,22 +271,21 @@ fn flush_turn_batch_inner(
                         pages.holder_heads(db.holders)[0u64].roots.streams,
                     )
                     let stamp = prepare_turn_streams(
-                        db.turn_batch,
+                        active.streams,
                         mut streams,
                         pages.holder_next_node(db.holders),
                     )?
-                    let publication = prepare_turn_follower(db, streams, stamp)
+                    let publication = prepare_turn_follower(db, active.followers, streams, stamp)
                     Ok((take streams, stamp, take publication))
                 },
             )?,
         )
     }
-    let dir_journal = db.turn_batch.dir_journal
-    let staged_frames = db.turn_batch.staged_frames
-    let staged_bytes = db.turn_batch.staged_bytes
-    let staged_last_seq = db.turn_batch.staged_last_seq
-    let keep_end = db.turn_batch.group_base_size + staged_bytes + keep_draft
-    if dir_journal {
+    let (staged_frames, staged_bytes) = if let DirStaging(staging) = view active.journal {
+        let staged_frames = staging.staged_frames
+        let staged_bytes: u64 = int.widen(staging.staged_bytes)
+        let staged_last_seq = staging.staged_last_seq
+        let keep_end = int.widen(staging.group_base_size) + staged_bytes + keep_draft
         {
             let directory = dir_state(disk_state(db))
             let group = journal.draft_group(directory)
@@ -267,6 +314,9 @@ fn flush_turn_batch_inner(
                 },
             )
         }
+        (staged_frames, staged_bytes)
+    } else {
+        (0u32, 0u64)
     }
     if let Some((take streams, stamp, take publication)) = take prepared {
         pages.edit_head_streams(
@@ -279,26 +329,18 @@ fn flush_turn_batch_inner(
         pages.set_next_node(mut db.holders, stamp)
         record_commit_follower(mut db, take publication)
     }
-    list.clear(mut db.turn_batch.stream_edits)
-    list.clear(mut db.turn_batch.stream_order)
-    db.turn_batch.settle_place = 0u64
-    db.turn_batch.append_place = 0u64
-    db.turn_batch.last_header = 0u64
-    db.turn_batch.resident = None
-    list.clear(mut db.turn_batch.trims)
-    db.turn_batch.active = false
-    db.turn_batch.dir_journal = false
-    db.turn_batch.has_followers = false
-    db.turn_batch.staged_frames = 0u32
-    db.turn_batch.staged_bytes = 0u64
-    db.turn_batch.staged_last_seq = 0u64
-    db.turn_batch.follower_dirty = false
+    let BatchActive(
+        ActiveTurnBatch(streams: take streams, ..),
+    ) = replace(mut db.turn_batch, empty_turn_batch()) else {
+        fail("store: active batch lost during flush")
+    }
+    db.turn_batch = BatchIdle(clear_into_pool(take streams))
     if prof.enabled() {
         prof.mark(
             prof.STAGE_STORE,
             prof.EDGE_END,
             prof.ENTITY_BATCH,
-            prof.value(db.turn_batch.serial),
+            prof.value(db.writer_scratch.serial),
             int.widen(staged_frames),
             staged_bytes,
             prof.REASON_COMMIT,
@@ -313,7 +355,7 @@ fn flush_turn_batch_inner(
 
 // The reducer borrows the turn's final edits. A refused flush leaves the turn in place.
 fn prepare_turn_streams(
-    tb: TurnBatch,
+    tb: TurnStreamIndex,
     mut streams: pages.PageTree,
     stamp: u64,
 ) -> Result[u64, Error] {
@@ -352,8 +394,23 @@ fn prepare_turn_streams(
     Ok(next_stamp - 1u64)
 }
 
-fn prepare_turn_follower(db: Db, streams: pages.PageTree, stamp: u64) -> CommitPublication {
-    if !db.turn_batch.follower_dirty {
+fn defer_turn_follower(mut db: Db) -> bool {
+    if let BatchActive(mut active) = db.turn_batch {
+        if active.followers != NoFollowers {
+            active.followers = FollowersDirty
+            return true
+        }
+    }
+    false
+}
+
+fn prepare_turn_follower(
+    db: Db,
+    followers: BatchFollowers,
+    streams: pages.PageTree,
+    stamp: u64,
+) -> CommitPublication {
+    if followers != FollowersDirty {
         return NoSnapshot
     }
     let Some(slot) = branch_follower_slot(db.followers, 0u32) else {
@@ -376,7 +433,7 @@ fn prepare_turn_follower(db: Db, streams: pages.PageTree, stamp: u64) -> CommitP
     }
 }
 
-fn reserve_turn_stream_edits(mut tb: TurnBatch, extra: u64) -> Result[(), Capacity] {
+fn reserve_turn_stream_edits(mut tb: TurnStreamIndex, extra: u64) -> Result[(), Capacity] {
     if extra == 0u64 {
         return Ok(())
     }
@@ -384,7 +441,7 @@ fn reserve_turn_stream_edits(mut tb: TurnBatch, extra: u64) -> Result[(), Capaci
     list.try_reserve(mut tb.stream_order, extra)
 }
 
-fn turn_entry_place(tb: TurnBatch, key: Bytes, near: u64) -> Result[u64, u64] {
+fn turn_entry_place(tb: TurnStreamIndex, key: Bytes, near: u64) -> Result[u64, u64] {
     let count = list.len(tb.stream_order)
     if near > 0
         && near <= count
@@ -403,7 +460,11 @@ fn turn_entry_place(tb: TurnBatch, key: Bytes, near: u64) -> Result[u64, u64] {
     )
 }
 
-fn turn_stream_slot(tb: TurnBatch, key: Bytes) -> Option[u64] {
+fn turn_stream_slot(db: Db, key: Bytes) -> Option[u64] {
+    let BatchActive(active) = view db.turn_batch else {
+        return None
+    }
+    let tb = view active.streams
     match turn_entry_place(tb, key, 0) {
         Ok(at) => Some(tb.stream_order[at]),
         Error(_) => None,
@@ -411,7 +472,7 @@ fn turn_stream_slot(tb: TurnBatch, key: Bytes) -> Option[u64] {
 }
 
 // Drop an entry created and settled in one turn. The last edit takes its slot.
-fn cancel_turn_entry(mut tb: TurnBatch, at: u64) {
+fn cancel_turn_entry(mut tb: TurnStreamIndex, at: u64) {
     let slot = tb.stream_order[at]
     let last = list.len(tb.stream_edits) - 1u64
     if at != last {
@@ -422,18 +483,18 @@ fn cancel_turn_entry(mut tb: TurnBatch, at: u64) {
         let moved = view tb.stream_edits[last].key
         let i = result.unwrap(turn_entry_place(tb, moved, 0))
         tb.stream_order[i] = slot
-        if tb.last_header == last {
-            tb.last_header = slot
+        if int.widen(tb.last_header) == last {
+            tb.last_header = option.unwrap_or(int.try_narrow(slot), 0u32)
         }
     }
     let _ = list.swap_remove(mut tb.stream_edits, slot)
 }
 
-fn coalesce_turn_stream_edit(mut tb: TurnBatch, take row: format.DataOp) {
+fn coalesce_turn_stream_edit(mut tb: TurnStreamIndex, take row: format.DataOp) {
     let format.DataOp(key: take key, value: take value, ..) = take row
     let next = list.len(tb.stream_edits)
     let window = format.stream_entry_index(key)
-    let last = tb.last_header
+    let last: u64 = int.widen(tb.last_header)
     if !window && last < next && tb.stream_edits[last].key == key {
         tb.stream_edits[last].value = take value
         return
@@ -453,14 +514,14 @@ fn coalesce_turn_stream_edit(mut tb: TurnBatch, take row: format.DataOp) {
                 return
             }
             if !window {
-                tb.last_header = slot
+                tb.last_header = option.unwrap_or(int.try_narrow(slot), 0u32)
             }
             tb.stream_edits[slot].value = take value
         },
         Error(at) => {
             let created_entry = window && option.is_some(value)
             if !window {
-                tb.last_header = next
+                tb.last_header = option.unwrap_or(int.try_narrow(next), 0u32)
             } else if created_entry {
                 tb.append_place = at + 1
             } else {
@@ -482,7 +543,7 @@ fn coalesce_turn_stream_edit(mut tb: TurnBatch, take row: format.DataOp) {
     }
 }
 
-fn coalesce_turn_stream_edits(mut tb: TurnBatch, mut replies: pages.DataRows) {
+fn coalesce_turn_stream_edits(mut tb: TurnStreamIndex, mut replies: pages.DataRows) {
     let count = pages.data_row_count(replies)
     for i in 0u64 .. order.min(count, 2u64) {
         coalesce_turn_stream_edit(mut tb, pages.take_data_row(mut replies, i))
@@ -614,14 +675,27 @@ fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), 
     if journal.trace_active(directory) {
         journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
     }
-    db.turn_batch.staged_frames += 1u32
-    db.turn_batch.staged_bytes += size
-    db.turn_batch.staged_last_seq = db.frame_seq
-    if db.turn_batch.group_base_size + db.turn_batch.staged_bytes >= db.turn_batch.group_limit {
+    let (full, staged_bytes) = match db.turn_batch {
+        BatchActive(mut active) => match active.journal {
+            DirStaging(mut staging) => {
+                staging.staged_frames += 1u32
+                staging.staged_bytes += int.narrow(size)
+                staging.staged_last_seq = db.frame_seq
+                let staged_bytes: u64 = int.widen(staging.staged_bytes)
+                (
+                    staging.group_base_size + staging.staged_bytes >= staging.group_limit,
+                    staged_bytes,
+                )
+            },
+            NoDirStaging => fail("store: frame outside directory staging"),
+        },
+        BatchIdle(_) => fail("store: frame outside turn batch"),
+    }
+    if full {
         flush_turn_batch_inner(mut db, 0u64, false)?
         let _ = seal_dir_group(mut db, true, 0u64)?
         relieve_journal(mut db)?
-    } else if cut_forced(db, db.turn_batch.staged_bytes) {
+    } else if cut_forced(db, staged_bytes) {
         flush_turn_batch(mut db)?
     }
     Ok(())
@@ -709,8 +783,8 @@ pub fn serve_ordered_in_turn(
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[TurnOrderedResult, ServeError] waits {
     settle_writer_cut(mut db, 0) ?=> |take problem| Before(take problem, None)
-    let wall = if db.turn_batch.active {
-        db.turn_batch.wall_ms
+    let wall = if let BatchActive(active) = view db.turn_batch {
+        active.wall_ms
     } else {
         serve_before(journal_poll(mut db))?
         serve_before(healthy(db))?
@@ -777,7 +851,8 @@ pub fn serve_ordered_in_turn(
     if reply_max > types.FORMAT_VALUE_MAX {
         return Ok(TurnBusy)
     }
-    let mut trims = replace(mut db.turn_batch.trims, list.new())
+    let mut trims = replace(mut db.writer_scratch.trims, list.new())
+    list.clear(mut trims)
     let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
     let maximum = txn.window_entry_charge(stream, key_size, reply_max)
     let limits = db.call_streams.window_limits
@@ -791,8 +866,6 @@ pub fn serve_ordered_in_turn(
         cursor = Some(through)
         caller_trim = charge
         place_trim = charge
-    } else {
-        list.clear(mut trims)
     }
     let first = option.unwrap(txn.next_position(cursor))
     if p - first >= limits.count
@@ -893,11 +966,11 @@ pub fn serve_ordered_in_turn(
         None
     }
     let long_key = list.len(entry) > txn.WINDOW_CALL_KEY_MAX
-    if long_key && db.turn_batch.call_text != entry {
-        db.turn_batch.call_key = txn.window_call_key(entry)
-        db.turn_batch.call_text = clone(entry)
+    if long_key && db.writer_scratch.call_text != entry {
+        db.writer_scratch.call_key = txn.window_call_key(entry)
+        db.writer_scratch.call_text = clone(entry)
     }
-    let cached = replace(mut db.turn_batch.call_key, list.new())
+    let cached = replace(mut db.writer_scratch.call_key, list.new())
     let call_key = if long_key {
         view cached
     } else {
@@ -914,7 +987,7 @@ pub fn serve_ordered_in_turn(
         ci,
         plan,
         reserve,
-        db.turn_batch.active,
+        turn_batch_active(db),
         take span,
         body,
     )
@@ -922,7 +995,7 @@ pub fn serve_ordered_in_turn(
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
     if let OrderedRetryExact = view step {
         if let Error(take problem) = flush_turn_batch(mut db) {
-            db.turn_batch.call_key = take cached
+            db.writer_scratch.call_key = take cached
             return Error(Before(take problem, None))
         }
         let retry_span = if option.is_some(plan.trace) {
@@ -946,12 +1019,12 @@ pub fn serve_ordered_in_turn(
             body,
         )
     }
-    db.turn_batch.call_key = take cached
+    db.writer_scratch.call_key = take cached
     match take step {
         OrderedDone(take result) => {
-            if db.turn_batch.active && list.len(grant.trims) <= 1 {
+            if turn_batch_active(db) && list.len(grant.trims) <= 1 {
                 let txn.WindowGrant(trims: take used, ..) = take grant
-                db.turn_batch.trims = take used
+                db.writer_scratch.trims = take used
             }
             take result
         },
@@ -1007,17 +1080,9 @@ fn run_draft_in_turn_once[R, A](
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
-    if option.is_none(db.turn_batch.scratch) {
-        db
-            .turn_batch
-            .scratch = Some(OrderedScratch(
-            track: txn.new_tx_track(),
-            cache: txn.new_tx_local_cache(),
-            prepared: cell.new(None),
-        ))
-    }
+    let _ = ensure_writer_scratch(mut db, writer_scratch)
     let (take caught, _) = {
-        let Some(scratch) = view db.turn_batch.scratch else {
+        let Some(scratch) = view db.writer_scratch.scratch else {
             fail("store: ordered turn scratch missing")
         }
         let track = view scratch.track
@@ -1096,7 +1161,7 @@ fn run_draft_in_turn_once[R, A](
                         take outcome,
                         take prepared,
                         list.new(),
-                        match view db.turn_batch.scratch {
+                        match view db.writer_scratch.scratch {
                             Some(s) => Some(view s.prepared),
                             None => None,
                         },
@@ -1135,8 +1200,8 @@ pub fn run_draft_in_turn[R, A](
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     settle_writer_cut(mut db, 0u64)?
-    let wall = if db.turn_batch.active {
-        db.turn_batch.wall_ms
+    let wall = if let BatchActive(active) = view db.turn_batch {
+        active.wall_ms
     } else {
         journal_poll(mut db)?
         healthy(db)?

@@ -1292,13 +1292,12 @@ fn check_turn_windows(
     base: List[ModelWindow],
     windows: List[ModelWindow],
 ) -> Result[(), Error] {
-    let batch = view db.turn_batch
     let mut pending = 0u64
     for q in 0 .. list.len(streams) {
         let stream = view streams[q]
         let w = windows[q]
         let changed = w.next != base[q].next
-        assert(option.is_some(turn_stream_slot(batch, stream)) == changed)
+        assert(option.is_some(turn_stream_slot(db, stream)) == changed)
         if changed {
             pending += 1
         }
@@ -1311,7 +1310,7 @@ fn check_turn_windows(
             let was_live = base[q].first <= p && p < base[q].next
             let live = w.first <= p && p < w.next
             // A new entry trimmed before publication leaves no tombstone.
-            assert(option.is_some(turn_stream_slot(batch, key)) == (was_live != live))
+            assert(option.is_some(turn_stream_slot(db, key)) == (was_live != live))
             if was_live != live {
                 pending += 1
             }
@@ -1336,6 +1335,11 @@ fn check_turn_windows(
         }
         assert(header.retained_bytes == charge)
     }
+    let BatchActive(active) = view db.turn_batch else {
+        assert(pending == 0u64)
+        return Ok(())
+    }
+    let batch = view active.streams
     assert(list.len(batch.stream_edits) == pending && list.len(batch.stream_order) == pending)
     for i in 1u64 .. pending {
         let left = batch.stream_order[i - 1]
@@ -2109,10 +2113,10 @@ fn turn_batch_settles_its_own_replies(c: Clock) -> Result[(), Error] waits {
             }
             // A duplicate or a stopped body flushes early. Otherwise the turn holds
             // one header edit for each queue it touched, however many calls it had.
-            if turn_batch_active(db_b) {
+            if let BatchActive(active) = view db_b.turn_batch {
                 for q in 0u64 .. 6u64 {
                     let mut headers = 0u64
-                    for edit in db_b.turn_batch.stream_edits {
+                    for edit in active.streams.stream_edits {
                         if list.compare_bytes(
                             edit.key,
                             option.unwrap(current_live_queue(db_b, queues_b[q])).stream,
@@ -2323,4 +2327,87 @@ fn turn_batch_refused_prefix_and_reply_debt(c: Clock) -> Result[(), Error] waits
         }
     }
     Ok(())
+}
+
+@test
+fn test_turn_batch_flush_refusal_retains_stream_pool(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 16777216)
+    let name = law_stream_name(b"retry-pool", keyed_time(db))
+    let binding = queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        owner,
+        None,
+        None,
+    ) = resume_queue(mut db, name, binding, 1, 1, None, None, true)? else {
+        return Error(Missing("turn retry queue"))
+    }
+    let streams: List[Bytes] = [result.unwrap(stream_key_bytes(name))]
+    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let wall = begin_turn_batch(mut db)?
+    for p in 0u64 .. 8 {
+        let word = types.key_word(8 * p)
+        let TurnCommitted(
+            _,
+            _,
+        ) = result
+            .unwrap(serve_ordered_in_turn(
+            mut db,
+            owner,
+            p,
+            request_digest(b"model", word),
+            b"model",
+            64,
+            plan,
+            scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+                Ok(clone(word))
+            },
+        )) else {
+            return Error(Missing("turn retry append"))
+        }
+    }
+    let base: List[ModelWindow] = [ModelWindow(first: 0, next: 0)]
+    let windows: List[ModelWindow] = [ModelWindow(first: 0, next: 8)]
+    check_turn_windows(db, streams, base, windows)?
+    let BatchActive(active) = view db.turn_batch else {
+        fail("missing active turn")
+    }
+    let edits = list.capacity(active.streams.stream_edits)
+    let slots = list.capacity(active.streams.stream_order)
+    let copy_bound = turn_batch_stream_copy_bound(db)
+    assert(edits >= 9 && slots >= 9 && copy_bound > 0)
+    let Ok(Error(Full(Allocation(_)))) = (
+        bound bytes 0u64 {
+            flush_turn_batch(mut db)
+        }
+    ) else {
+        fail("expected allocation refusal")
+    }
+    let BatchActive(retry) = view db.turn_batch else {
+        fail("refused flush discarded turn")
+    }
+    assert(retry.wall_ms == wall && turn_batch_stream_copy_bound(db) == copy_bound)
+    assert(list.capacity(retry.streams.stream_edits) == edits)
+    assert(list.capacity(retry.streams.stream_order) == slots)
+    check_turn_windows(db, streams, base, windows)?
+    flush_turn_batch(mut db)?
+    let BatchIdle(pool) = view db.turn_batch else {
+        fail("successful flush left turn active")
+    }
+    assert(turn_batch_stream_copy_bound(db) == 0)
+    assert(list.is_empty(pool.edits) && list.is_empty(pool.order))
+    assert(list.capacity(pool.edits) == edits && list.capacity(pool.order) == slots)
+    check_turn_windows(db, streams, windows, windows)?
+    let Ok(Ok(_)) = (
+        bound bytes 0u64 {
+            begin_turn_batch(mut db)
+        }
+    ) else {
+        fail("reopening the turn allocated")
+    }
+    let BatchActive(next) = view db.turn_batch else {
+        fail("missing next turn")
+    }
+    assert(list.capacity(next.streams.stream_edits) == edits)
+    assert(list.capacity(next.streams.stream_order) == slots)
+    flush_turn_batch(mut db)
 }

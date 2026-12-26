@@ -271,7 +271,7 @@ fn prepare_run_commit_inner(
         return Ok(OverLimit(Resident(Capacity(requested: needed, available: available))))
     }
     let branch_id = pages.holder_heads(db.holders)[i].id
-    let batch_follow = db.turn_batch.active && i == 0u64
+    let batch_follow = turn_batch_active(db) && i == 0u64
     if !batch_follow && option.is_some(branch_follower_slot(db.followers, branch_id)) {
         match candidate_for_admission(mut db, i, mut draft) {
             Ok(()) => (),
@@ -290,11 +290,16 @@ fn prepare_run_commit_inner(
             Error(Full(problem)) => return Ok(OverLimit(problem)),
             Error(take problem) => return Error(take problem),
         }
-        if db.turn_batch.active && txn.streams_deferred(draft.pages) {
-            if let Error(
-                problem,
-            ) = reserve_turn_stream_edits(mut db.turn_batch, pages.data_row_count(draft.replies)) {
-                return Ok(OverLimit(Allocation(problem)))
+        if let BatchActive(mut active) = db.turn_batch {
+            if txn.streams_deferred(draft.pages) {
+                if let Error(
+                    problem,
+                ) = reserve_turn_stream_edits(
+                    mut active.streams,
+                    pages.data_row_count(draft.replies),
+                ) {
+                    return Ok(OverLimit(Allocation(problem)))
+                }
             }
         }
     }
@@ -532,7 +537,11 @@ fn commit_prepared_draft(
         }
     }
     if deferred {
-        coalesce_turn_stream_edits(mut db.turn_batch, mut ran.replies)
+        if let BatchActive(mut active) = db.turn_batch {
+            coalesce_turn_stream_edits(mut active.streams, mut ran.replies)
+        } else {
+            fail("store: deferred commit outside turn batch")
+        }
     } else if had_general_stream_ops && map.len(db.call_streams.queues) != 0u64 {
         refresh_live_queues_after_stream_ops(mut db, ran.replies)
     }
@@ -546,9 +555,7 @@ fn commit_prepared_draft(
     if ran.exact {
         db.accounting.settled = db.accounting.changes
     }
-    if db.turn_batch.active && i == 0u64 && db.turn_batch.has_followers {
-        db.turn_batch.follower_dirty = true
-    } else {
+    if i != 0u64 || !defer_turn_follower(mut db) {
         record_commit_follower(mut db, take publication)
     }
     let sent_sequence = if !is_disk(db) {
@@ -557,12 +564,12 @@ fn commit_prepared_draft(
         db.frame_seq
     }
     if prof.enabled() {
-        if db.turn_batch.active {
+        if turn_batch_active(db) {
             prof.link(
                 types.PROF_ENTITY_COMMIT,
                 sent_sequence,
                 prof.ENTITY_BATCH,
-                prof.value(db.turn_batch.serial) + 1u64,
+                prof.value(db.writer_scratch.serial) + 1u64,
             )
         }
     }
@@ -578,7 +585,7 @@ fn commit_prepared_draft(
     let seen = replace(mut ran.reads, list.new())
     let room = list.capacity(ran.edits.arena)
     if room > 0 && room <= 64 && !had_stream_ops && option.is_none(ran.tiered) {
-        if let Some(scratch) = view db.turn_batch.scratch {
+        if let Some(scratch) = view db.writer_scratch.scratch {
             txn.recycle_row_arena(scratch.cache, mut ran.edits)
         }
     }
@@ -671,8 +678,8 @@ fn settle_draft(
     mut ran: RanDraft,
     mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] waits {
-    let staged_bytes = if db.turn_batch.active && db.turn_batch.dir_journal {
-        db.turn_batch.staged_bytes
+    let staged_bytes: u64 = if let Some(staging) = dir_batch_staging(db) {
+        int.widen(staging.staged_bytes)
     } else {
         0u64
     }
@@ -704,18 +711,18 @@ fn settle_draft(
             }
         }
     }
-    if db.turn_batch.active {
+    if let BatchActive(active) = view db.turn_batch {
         let detached = match view ran.frame {
             Some(Detached(_)) => true,
             _ => false,
         }
         let needs_ap15 = over_bound(db, ran) && retaining(db)
         let flush_tight = txn.streams_deferred(ran.pages)
-            && list.len(db.turn_batch.stream_edits) != 0u64
+            && list.len(active.streams.stream_edits) != 0u64
             && {
                 let need = int.saturating_add(
-                    4096u64 + db.turn_batch.stream_copy_bound,
-                    (list.len(db.turn_batch.stream_edits) + pages.data_row_count(ran.replies))
+                    4096u64 + int.widen(active.stream_copy_bound),
+                    (list.len(active.streams.stream_edits) + pages.data_row_count(ran.replies))
                         * 256u64,
                 )
                 result.is_err(
@@ -738,7 +745,7 @@ fn settle_draft(
         }
     }
     if !over_bound(db, ran) || !retaining(db) {
-        if !db.turn_batch.active {
+        if !turn_batch_active(db) {
             wait_for_frame_room(mut db, ran.frame)?
         }
         let checked = prepare_run_commit(mut db, i, mut ran, mut reserves)?
@@ -806,7 +813,7 @@ fn settle_and_prepare(
     mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] waits {
     let checked = settle_draft(mut db, i, mut draft, mut reserves)?
-    if (db.turn_batch.active && i == 0u64) || !directory_journal(db) {
+    if (turn_batch_active(db) && i == 0u64) || !directory_journal(db) {
         return Ok(take checked)
     }
     // Waiting for frame room can seal a prefix and publish its follower root.
@@ -866,7 +873,7 @@ fn admit_draft_step(
         Error(take problem) => return AdmitError(take problem),
     }
     let room = match draft.frame {
-        Some(_) if db.turn_batch.dir_journal => None,
+        Some(_) if option.is_some(dir_batch_staging(db)) => None,
         Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
             Ok(take entry) => take entry,
             Error(problem) => return AdmitOverLimit(Allocation(problem)),
@@ -899,7 +906,7 @@ fn admit_draft_for_commit(mut db: Db, i: u64, take draft: RanDraft) -> CommitAdm
         AdmitOverLimit(problem) => CommitOverLimit(problem),
         AdmitError(take problem) => CommitBeforeError(take problem),
     }
-    if db.turn_batch.active {
+    if turn_batch_active(db) {
         let _ = replace(mut accepted.pages, NoRanPages)
         let _ = replace(mut accepted.frame, None)
         if let Error(take problem) = flush_turn_batch_inner(mut db, 0u64, false) {
@@ -922,7 +929,7 @@ fn install_admitted_draft(
     ) = take prepared
     let mut accepted = take draft
     let mut held_reserves = take reserves
-    if !db.turn_batch.active {
+    if !turn_batch_active(db) {
         seal_commit_prefix(mut db, accepted.frame)?
     }
     let window_slot = match view accepted.window_commit {
@@ -954,7 +961,7 @@ fn deliver_commit_handoff(
     match mode {
         HandoffPlain => handoff(mut db, take frame, take room),
         HandoffRelieved => handoff_relieved(mut db, take frame, take room),
-        HandoffTurnBatch => if db.turn_batch.dir_journal {
+        HandoffTurnBatch => if option.is_some(dir_batch_staging(db)) {
             stage_turn_frame(mut db, frame)
         } else {
             handoff_relieved(mut db, take frame, take room)
