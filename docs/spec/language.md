@@ -1213,6 +1213,7 @@ The functions, by module:
   `word_le`, `word_be`, `set_word_le`, `set_word_be`, `lanes`;
 - `int`: `accumulate_digit`;
 - `list`: `with_capacity_aligned`, `capacity`, `lanes`, `put_word_le`, `put_word_be`,
+  `put_word_le_within`, `put_word_be_within`, `append_within`,
   `compare_bytes`, `set_word_le`, `set_word_be`, `fill_slice`, `fill_within`, `push_within`,
   `copy_from_slice`, `copy_within`, `prefetch`;
 - `log`: `new`;
