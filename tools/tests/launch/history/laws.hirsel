@@ -301,11 +301,16 @@ fn sparse_images_ignore_superseded_bytes_and_reject_damage_in_every_run(
         let off = option.unwrap(hbin_address(writer.index, second.1[bad]))
         hbin_write(mut writer.file, old, [99])?
         drop(take writer)
-        assert(option.unwrap(read_image(store, second)) == image)
+        let mut reader = history_reader(store)
+        assert(option.unwrap(read_image_with(store, mut reader, second)) == image)
         let mut writer = hbin_lock(dir)?
         hbin_write(mut writer.file, off, [99])?
         drop(take writer)
-        assert(read_image(store, second) == None)
+        assert(read_image_with(store, mut reader, second) == None)
+        let good = (bad + 1) % list.len(second.1)
+        let start = good * IMAGE_CHUNK_BYTES
+        let part = option.unwrap(history_object(store, mut reader, second.1[good]))
+        assert(part == list.slice(image, start, start + second.1[good].1))
         assert(option.unwrap(history_reader(store)).index.count == 0)
     }
     save_image(store, "repaired", image)?
@@ -1359,6 +1364,132 @@ fn arena_save(disk: Dir, pages: List[Bytes], limit: u64) -> Result[(), String] w
         let _ = add_object(mut objects, clone(page))
     }
     save_objects(disk, objects, limit)
+}
+
+fn batch_fixture(
+    store: self_host.BuildCache,
+    parts: List[Bytes],
+    damage: Option[u64],
+) -> Result[List[Blob], String] waits {
+    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open test store"
+    let mut objects: Objects = map.new()
+    let mut refs: List[Blob] = []
+    for part in parts {
+        list.push(mut refs, add_object(mut objects, clone(part)))
+    }
+    save_objects(dir, objects, 1048576)?
+    if let Some(i) = damage {
+        let mut writer = hbin_lock(dir)?
+        let off = option.unwrap(hbin_address(writer.index, refs[i]))
+        let at = refs[i].1 / 2
+        hbin_write(mut writer.file, off + at, [parts[i][at] ^ 1])?
+    }
+    Ok(take refs)
+}
+
+@test
+fn a_table_requires_every_page_and_keeps_its_reader_after_a_miss(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let store = opened(disk, 7)?
+    let parts: List[Bytes] = [mixed(1, 23), mixed(2, 43), mixed(3, 5), mixed(4, 67)]
+    let refs = batch_fixture(store, parts, None)?
+    let mut reader = history_reader(store)
+    let missing = (std.sha256.hash(b"lost"), 4u64)
+    assert(history_pages(store, mut reader, [refs[0], missing, refs[2]]) == None)
+    assert(option.unwrap(history_reader(store)).index.count == 4)
+    let order: List[Blob] = [refs[2], refs[0], refs[1], refs[3], refs[0]]
+    let whole = option.unwrap(history_pages(store, mut reader, order))
+    assert(
+        whole
+            == joined([
+                clone(parts[2]),
+                clone(parts[0]),
+                clone(parts[1]),
+                clone(parts[3]),
+                clone(parts[0]),
+            ]),
+    )
+    for bad in 0u64 .. list.len(parts) {
+        let pages = batch_fixture(store, parts, Some(bad))?
+        reader = history_reader(store)
+        assert(history_pages(store, mut reader, pages) == None)
+        assert(option.unwrap(history_reader(store)).index.count == 0)
+        let good = (bad + 1) % list.len(parts)
+        assert(option.unwrap(history_pages(store, mut reader, [pages[good]])) == parts[good])
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn code_skips_only_damaged_pages_in_request_order(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let store = opened(disk, 8)?
+    let parts: List[Bytes] = [mixed(1, 17), mixed(2, 38), mixed(3, 13), mixed(4, 97)]
+    let mut timed = compile_stats.sections(false)
+    for bad in 0u64 .. list.len(parts) {
+        let pages = batch_fixture(store, parts, Some(bad))?
+        let mut reader = history_reader(store)
+        let mut wanted: List[CodePage] = []
+        let mut expected: List[CodePage] = []
+        let mut bytes_saved: List[Bytes] = []
+        for i in [3u64, 1u64, 0u64, 2u64, 1u64] {
+            let entry = (pages[i], list.len(wanted))
+            list.push(mut wanted, entry)
+            if i != bad {
+                list.push(mut expected, entry)
+                list.push(mut bytes_saved, clone(parts[i]))
+            }
+        }
+        let (members, loaded) = read_code(store, mut reader, wanted, mut timed)
+        assert(loaded == expected && members.pages == bytes_saved)
+        assert(option.unwrap(history_reader(store)).index.count == 0)
+        assert(option.unwrap(history_object(store, mut reader, loaded[0].0)) == bytes_saved[0])
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn missing_code_pages_leave_the_generation_and_neighbours_intact(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let store = opened(disk, 9)?
+    let parts: List[Bytes] = [b"one", b"second", b"three"]
+    let pages = batch_fixture(store, parts, None)?
+    let mut reader = history_reader(store)
+    let generation = option.unwrap(history_reader(store)).index.generation
+    let mut timed = compile_stats.sections(false)
+    let missing: CodePage = ((std.sha256.hash(b"lost"), 4), 9)
+    let wrong_size: CodePage = ((pages[0].0, int.U64_MAX), 5)
+    let wanted: List[
+        CodePage,
+    ] = [missing, (pages[2], 7), wrong_size, (pages[0], 3), (pages[1], 2), (pages[2], 1), missing]
+    let (members, loaded) = read_code(store, mut reader, wanted, mut timed)
+    assert(loaded == [wanted[1], wanted[3], wanted[4], wanted[5]])
+    assert(members.pages == [b"three", b"one", b"second", b"three"])
+    assert(option.unwrap(history_reader(store)).index.generation == generation)
+    assert(option.unwrap(history_pages(store, mut reader, pages)) == b"onesecondthree")
+    drop(take hand)
+    let _ = server
+    Ok(())
 }
 
 fn arena_matches(mut arena: Hbin, expected: List[Bytes]) waits {
