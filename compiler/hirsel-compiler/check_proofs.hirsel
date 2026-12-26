@@ -30,8 +30,39 @@ pub type ProofRow: codec + key {
 
 const ORDERED_PREFIX: u32 = 4
 
+// Who takes the header rows of a check that records its proofs.
+type HeaderTaker: plain + key =
+    NoTaker
+    // The next check of the command.
+    | NextCheck
+    // The next build of the program, which makes every copy before its one header pass.
+    | NextBuild
+
+// What a check leaves behind. Only `Proofs` fills `next` for a later revision to go on from.
+type RecordingMode: plain + key =
+    Disabled
+    // The next check of a session takes the headers, for these declarations only.
+    | Resident
+    // A check of a tree that differs from its text takes headers and leaves none.
+    | Aside
+    | Proofs(HeaderTaker)
+
+// How far the names of this program are known against those of `previous`.
+type NameState: plain + key =
+    Unnamed
+    | Named
+    // The schedule is that of `previous`, so every name and number stands for what it did.
+    | Ordered
+
+type BodyReads: plain + key =
+    EveryBody
+    // An unchanged body may stay unread.
+    | SkipUnchanged
+    // This round cannot be accepted, and the next reads every body.
+    | StartOver
+
 type Recording {
-    enabled: bool,
+    mode: RecordingMode,
     tiers: Bytes,
     max_changed_durability: u8,
     dep_rows: List[u32],
@@ -44,11 +75,9 @@ type Recording {
     verified: Bytes,
     undo_rows: List[(u32, ProofRow)],
     restored_names: List[u32],
-    // Whether unchanged bodies may stay unread, and whether that did not suffice.
-    lazy: bool,
+    reads: BodyReads,
     deferred: List[bool],
-    again: bool,
-    ordered: bool,
+    names: NameState,
     // The part of `previous` that the values of the constants were taken from.
     values: Bytes,
     // Why a body without a saved proof has none.
@@ -69,7 +98,6 @@ type Recording {
     changes: NameChanges,
     // Where the source spells one of them, in order.
     spelled: List[u64],
-    named: bool,
     next: Checkpoint,
     declared: List[u64],
     kept: List[bool],
@@ -77,22 +105,14 @@ type Recording {
     // The digest of each function's proof in `next`, or zeros for one without a proof.
     said: List[Digest],
     templates: Templates,
-    // Whether to make `handed` for the next check of the command, and what the last made for this.
-    hands: bool,
-    // Whether the rows of `handed` are for the next build of the program, which makes every copy
-    // before its one header pass.
-    whole: bool,
-    // Whether `handed` is for the next check of a session, which takes it only for these declarations.
-    resident: bool,
-    // Whether it is of a tree that differs from its text.
-    aside: bool,
+    // The header rows this check makes for its taker, and those that the last one made for this.
     handed: Handover,
     handover: Handover,
 }
 
 fn no_recording() -> Recording {
     Recording(
-        enabled: false,
+        mode: Disabled,
         tiers: [],
         max_changed_durability: HIGH,
         dep_rows: [],
@@ -105,10 +125,9 @@ fn no_recording() -> Recording {
         verified: [],
         undo_rows: [],
         restored_names: [],
-        lazy: false,
+        reads: EveryBody,
         deferred: [],
-        again: false,
-        ordered: false,
+        names: Unnamed,
         values: ir.empty_list(),
         absent: compile_stats.NEW_BODY,
         previous: no_checkpoint(),
@@ -119,20 +138,37 @@ fn no_recording() -> Recording {
         unchanged: ir.empty_list(),
         changes: no_changes(),
         spelled: ir.empty_list(),
-        named: false,
         next: no_checkpoint(),
         declared: ir.empty_list(),
         kept: ir.empty_list(),
         fresh: ir.empty_list(),
         said: ir.empty_list(),
         templates: no_templates(),
-        hands: false,
-        whole: false,
-        resident: false,
-        aside: false,
         handed: no_handover(),
         handover: no_handover(),
     )
+}
+
+fn records_proofs(r: Recording) -> bool {
+    match r.mode {
+        Proofs(_) => true,
+        Disabled | Resident | Aside => false,
+    }
+}
+
+fn in_session(r: Recording) -> bool {
+    r.mode == Resident || r.mode == Aside
+}
+
+// Whether the taker of the headers has only this program, not other members of the command.
+fn headers_alone(r: Recording) -> bool {
+    r.mode == Proofs(NextBuild) || in_session(r)
+}
+
+// The proofs cannot be saved. The check goes on without them.
+fn stop_recording(mut r: Recording) {
+    r.mode = Disabled
+    r.next = no_checkpoint()
 }
 
 fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
@@ -146,7 +182,7 @@ fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
     }
     r.previous = take prior
     r.next = take next
-    r.enabled = true
+    r.mode = Proofs(NoTaker)
     take r
 }
 
@@ -160,11 +196,12 @@ fn find_rows(m: source.syntax.Module, idx: RevIndex, mut r: Recording) {
         ir.fill(mut r.rows, list.len(idx.fn_names), NONE)
         return
     }
-    if r.ordered || outline_differs(r.next, r.previous) == None {
+    if r.names == Ordered || outline_differs(r.next, r.previous) == None {
         for k in 0u64 .. n {
             if r.previous.proofs[k].name == "" && !list.is_empty(r.previous.proofs[k].quiet) {
                 let i: u64 = int.widen(r.previous.proofs[k].quiet[0])
-                if i < list.len(idx.fn_names) && (r.ordered || i < list.len(r.next.bodies)) {
+                if i < list.len(idx.fn_names)
+                    && (r.names == Ordered || i < list.len(r.next.bodies)) {
                     ir.push(mut r.restored_names, ir.narrow(k))
                     r.previous.proofs[k].name = ir.dup(idx.fn_names[i])
                 }
@@ -196,7 +233,7 @@ fn find_rows(m: source.syntax.Module, idx: RevIndex, mut r: Recording) {
 
 // Find each function of the last program in this one, and the bodies that are as they were.
 fn note_written(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
-    if r.ordered {
+    if r.names == Ordered {
         r.next.environments = ir.dup(r.previous.environments)
         ir.clear(mut r.went)
         ir.clear(mut r.written)
@@ -383,9 +420,10 @@ fn reuse_schedule(m: source.syntax.Module, c: Ctx, mut r: Recording) -> bool {
     }
     r.next.schedule = r.previous.schedule
     r.copies = take copies
-    r
-        .ordered = !edits_inferred_borrow(m, c, r)
-        || !borrow_contracts_changed(m, c, r.previous, c.generic.functions)
+    if !edits_inferred_borrow(m, c, r)
+        || !borrow_contracts_changed(m, c, r.previous, c.generic.functions) {
+        r.names = Ordered
+    }
     true
 }
 
@@ -403,7 +441,10 @@ fn begin_proofs(
     ir.clear(mut r.fresh)
     ir.clear(mut r.kept)
     ir.fill(mut r.kept, list.len(m.functions), false)
-    r.ordered = false
+    let named = r.names != Unnamed
+    if named {
+        r.names = Named
+    }
     r.verified = []
     // In a discovery round the names of copies are not settled yet. An
     // absent sparse name table does not mean every lookup has changed.
@@ -418,7 +459,7 @@ fn begin_proofs(
                 i < list.len(r.next.bodies) && r.next.bodies[i] == r.previous.bodies[i],
             )
         }
-        r.named = true
+        r.names = Named
         r.dep_rows = []
         r.dep_digest = []
         return
@@ -439,8 +480,8 @@ fn begin_proofs(
     }
     // Only saved proofs can depend on a changed spelling. Publish the
     // settled name table even when there were no readers to invalidate.
-    if complete || !r.named && readers {
-        if r.ordered {
+    if complete || !named && readers {
+        if r.names == Ordered {
             r.changes = no_changes()
         } else {
             let (take names, take none) = name_table(m, c, mut idx)
@@ -450,15 +491,15 @@ fn begin_proofs(
                 take none
             }
             r.next.names = take names
+            r.names = Named
         }
-        r.named = true
         note_written(m, c, mut idx, mut r)
         r.spelled = changed_spellings(m, r.changes)
     }
     round_dependencies(m, c, mut idx, mut r)
     note_unchanged(m, c, mut idx, mut r)
     if complete {
-        r.declared = if r.ordered {
+        r.declared = if r.names == Ordered {
             []
         } else {
             declaration_order(m)
@@ -469,23 +510,27 @@ fn begin_proofs(
 fn note_unchanged(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
     ir.clear(mut r.unchanged)
     // The records of a contained package reach every body without being named.
-    if !r.ordered && list.is_empty(r.written)
+    if r.names != Ordered && list.is_empty(r.written)
         || !list.is_empty(c.contained_kinds) && r.next.context != r.previous.context {
         return
     }
-    let n = if r.ordered {
+    let n = if r.names == Ordered {
         list.len(m.functions)
     } else {
         list.len(r.written)
     }
     list.reserve(mut r.unchanged, n)
     for i in 0u64 .. n {
-        let mut same = if r.ordered {
+        let mut same = if r.names == Ordered {
             i >= list.len(r.next.bodies) || r.next.bodies[i] == r.previous.bodies[i]
         } else {
             r.written[i] && !spells(m, r.spelled, i)
         }
-        if same && r.lazy && !certified(r, i) && i < list.len(r.rows) && r.rows[i] != NONE {
+        if same
+            && r.reads == SkipUnchanged
+            && !certified(r, i)
+            && i < list.len(r.rows)
+            && r.rows[i] != NONE {
             let row = view r.previous.proofs[int.widen(r.rows[i])]
             if list.len(row.quiet) >= UNREAD_CALLS
                 && row.start < list.len(r.previous.blob)
@@ -876,7 +921,7 @@ fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r:
     ir.clear(mut r.dep_rows)
     ir.clear(mut r.dep_digest)
     r.max_changed_durability = 0
-    if r.ordered {
+    if r.names == Ordered {
         return
     }
     if r.next.frame != r.previous.frame
@@ -920,7 +965,7 @@ fn durable(r: Recording, row: ProofRow, unchanged: bool, complete: bool) -> bool
     unchanged
         && complete
         && row.min_durability > r.max_changed_durability
-        && (r.ordered || !row.asks)
+        && (r.names == Ordered || !row.asks)
 }
 
 fn shallow_proof(r: Recording, row: ProofRow, i: u64, unchanged: bool, complete: bool) -> bool {
@@ -1061,7 +1106,7 @@ fn inspect_recorded(
     counter: Option[native.CounterHandle],
 ) -> Result[(bool, bool), Refusal] {
     compile_stats.start(mut stats)
-    if !r.enabled {
+    if !records_proofs(r) {
         let good = inspect_body(m, mut c, i, entry)
         compile_stats.spent(mut stats, compile_stats.BODY_CHECK, 1, 0)
         note_recheck(m, i, compile_stats.UNRECORDED, ir.empty_list(), mut stats)
@@ -1385,10 +1430,10 @@ fn finish_proofs(
     mut w: FactsWalk,
     mut stats: compile_stats.CheckStats,
 ) -> bool {
-    if !r.enabled {
+    if !records_proofs(r) {
         return true
     }
-    let same_order = r.ordered
+    let same_order = r.names == Ordered
         || same_slots(r) && map.len(r.changes.by_name) == 0 && r.next.names == r.previous.names
     let nf = list.len(m.functions)
     let mut found: List[(u64, u64, u64)] = []
@@ -1430,7 +1475,7 @@ fn finish_proofs(
             }
         }
     }
-    let mut patch = stays && same_order && !r.hands
+    let mut patch = stays && same_order && r.mode != Proofs(NextCheck)
     if patch {
         let mut slot = 0u64
         let mut next = 0u64
@@ -1573,9 +1618,8 @@ fn finish_proofs(
                     if stays {
                         rollback_proofs(mut r, held)
                     }
-                    r.enabled = false
-                    r.next = no_checkpoint()
-                    r.again = true
+                    stop_recording(mut r)
+                    r.reads = StartOver
                     return false
                 }
                 said[i] = take digest
@@ -1636,8 +1680,7 @@ fn finish_proofs(
             }
             if !stays {
                 if row.start >= PROOF_STRIDE {
-                    r.enabled = false
-                    r.next = no_checkpoint()
+                    stop_recording(mut r)
                     return true
                 }
                 compact_proof_row(mut row, r.previous.blob, r.previous.strings, mut pool, mut blob)
@@ -1662,9 +1705,8 @@ fn finish_proofs(
             if stays {
                 rollback_proofs(mut r, held)
             }
-            r.enabled = false
-            r.next = no_checkpoint()
-            r.again = true
+            stop_recording(mut r)
+            r.reads = StartOver
             return false
         }
         said[i] = take digest
@@ -1683,8 +1725,7 @@ fn finish_proofs(
         if stays {
             rollback_proofs(mut r, held)
         }
-        r.enabled = false
-        r.next = no_checkpoint()
+        stop_recording(mut r)
         return true
     }
     seal_checked_pages(c, idx, slots, mut r, mut stats.sections)
@@ -2709,7 +2750,7 @@ fn number_unread_inputs(
     }
     let external = row.start >= PROOF_STRIDE
     let data = if external {
-        if !r.ordered || !certified(r, i) {
+        if r.names != Ordered || !certified(r, i) {
             return false
         }
         let Some(prefix) = resident_prefix(cp, row) else {
@@ -2731,7 +2772,7 @@ fn number_unread_inputs(
     // The ordered schedule includes the template, arguments, maker and
     // parent of every instance. A certified unchanged body cannot add a
     // request here. Its types and literals still take their original places.
-    let visit = row.asks && !(r.ordered && certified(r, i))
+    let visit = row.asks && !(r.names == Ordered && certified(r, i))
     if visit || row.quiet[2] != 0 {
         let asks = unpack_asks(cp.strings, front.names, data, mut pos, mut ok)
         if !ok || pos >= list.len(data) {
