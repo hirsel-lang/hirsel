@@ -8,6 +8,10 @@ const PK_WIDE: u32 = 0x80000000
 
 const PK_ONES: u64 = 18446744073709551615
 
+const PK_EARLY_CUTOFF: u64 = 32
+
+const PK_EARLY_STRIDE: u64 = 4294967296
+
 // An operation, its operands and the block it stands in; `PackOnes` for any constant.
 type PkKey: plain + key {
     op: machine.PackOp,
@@ -1464,6 +1468,14 @@ fn pk_early(mut w: ir.Body) {
     if w.packed.len == 0 {
         return
     }
+    if list.len(w.insts) > PK_EARLY_CUTOFF {
+        for block in w.blocks {
+            if int.widen(block.insts.len) > PK_EARLY_CUTOFF {
+                pk_early_large(mut w)
+                return
+            }
+        }
+    }
     let mut wide = 0u64
     while wide < list.len(w.insts) {
         if let ir.Call(..) = w.insts[wide] {
@@ -1532,6 +1544,438 @@ fn pk_early(mut w: ir.Body) {
             }
             if ending == 0 {
                 continue
+            }
+            let at = if list.is_empty(insts) {
+                pk_earliest(w, w.insts, first, k, uses, ending, mut reads, mut defs)
+            } else {
+                pk_earliest(w, insts, first, k, uses, ending, mut reads, mut defs)
+            }
+            if at != k {
+                previous = PR_NONE
+                if list.is_empty(insts) {
+                    insts = ir.dup(w.insts)
+                    origins = ir.dup(w.origins)
+                }
+                list.copy_within(mut insts, at, at + 1, k - at)
+                list.copy_within(mut origins, at, at + 1, k - at)
+                insts[at] = w.insts[k]
+                origins[at] = w.origins[k]
+            }
+        }
+    }
+    if !list.is_empty(insts) {
+        w.insts = take insts
+        w.origins = take origins
+    }
+}
+
+fn pk_blocked_by_prev(
+    w: ir.Body,
+    prev: ir.Inst,
+    uses: List[u64],
+    take ending: u64,
+    mut reads: List[u64],
+    mut defs: List[u64],
+) -> bool {
+    if let ir.Const(result: r, ..) | ir.Literal(result: r, ..) = prev {
+        return list.contains(uses, ir.value_name(r))
+    }
+    list.clear(mut reads)
+    list.clear(mut defs)
+    ir.operands(w, prev, mut reads, mut defs)
+    for i in 0u64 .. list.len(uses) {
+        if list.contains(defs, uses[i]) {
+            return true
+        }
+        if list.contains(reads, uses[i]) {
+            ending = ending & (ending ^ (1u64 << i))
+            if ending == 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn pk_earliest_fast(
+    uses: List[u64],
+    ending: u64,
+    last_reads: List[u64],
+    last_defs: List[u64],
+    generations: List[u64],
+    epoch: u64,
+    labels: List[u64],
+    floor: u64,
+    next: List[u64],
+) -> u64 {
+    let mut event = PR_NONE
+    let mut latest = 0u64
+    for i in 0u64 .. list.len(uses) {
+        let u = uses[i]
+        if generations[u] != epoch {
+            continue
+        }
+        let d = last_defs[u]
+        if d != PR_NONE && (event == PR_NONE || labels[d] > latest) {
+            event = d
+            latest = labels[d]
+        }
+    }
+    let mut reads_done = true
+    let mut earliest = 0u64
+    let mut read_event = PR_NONE
+    for i in 0u64 .. list.len(uses) {
+        if ending & (1u64 << i) == 0 {
+            continue
+        }
+        let u = uses[i]
+        if generations[u] != epoch {
+            reads_done = false
+            continue
+        }
+        let r = last_reads[u]
+        if r == PR_NONE {
+            reads_done = false
+            continue
+        }
+        if read_event == PR_NONE || labels[r] < earliest {
+            earliest = labels[r]
+            read_event = r
+        }
+    }
+    if reads_done && read_event != PR_NONE && (event == PR_NONE || labels[read_event] > latest) {
+        event = read_event
+    }
+    if event == PR_NONE || labels[event] < labels[floor] {
+        floor
+    } else {
+        next[event]
+    }
+}
+
+fn pk_relabel(mut labels: List[u64], next: List[u64], head: u64, n: u64) {
+    let mut cursor = head
+    let mut i = 0u64
+    while i < n {
+        labels[cursor] = (i + 1) * PK_EARLY_STRIDE
+        cursor = next[cursor]
+        i += 1
+    }
+}
+
+fn pk_record_last(
+    mut last_reads: List[u64],
+    mut last_defs: List[u64],
+    mut generations: List[u64],
+    epoch: u64,
+    labels: List[u64],
+    idx: u64,
+    inst: ir.Inst,
+    uses: List[u64],
+    defs: List[u64],
+) {
+    if let ir.Const(..) | ir.Literal(..) = inst {} else {
+        for u in uses {
+            if generations[u] != epoch {
+                generations[u] = epoch
+                last_reads[u] = idx
+                last_defs[u] = PR_NONE
+            } else if last_reads[u] == PR_NONE || labels[last_reads[u]] < labels[idx] {
+                last_reads[u] = idx
+            }
+        }
+    }
+    for d in defs {
+        if generations[d] != epoch {
+            generations[d] = epoch
+            last_reads[d] = PR_NONE
+            last_defs[d] = idx
+        } else if last_defs[d] == PR_NONE || labels[last_defs[d]] < labels[idx] {
+            last_defs[d] = idx
+        }
+    }
+}
+
+fn pk_early_block_large(
+    w: ir.Body,
+    t: u64,
+    start: u64,
+    end: u64,
+    first: u64,
+    first_move: u64,
+    first_ending: u64,
+    mut home: List[u64],
+    mut remaining: List[u64],
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut last_reads: List[u64],
+    mut last_defs: List[u64],
+    mut generations: List[u64],
+    mut previous: List[u64],
+    mut next: List[u64],
+    mut labels: List[u64],
+    mut uses: List[u64],
+    mut defs: List[u64],
+) {
+    let m = end - start
+    let epoch = t + 1
+    if list.is_empty(last_reads) {
+        let names = ir.names(w)
+        ir.fill(mut last_reads, names, PR_NONE)
+        ir.fill(mut last_defs, names, PR_NONE)
+        ir.fill(mut generations, names, 0)
+    }
+    list.clear(mut previous)
+    list.clear(mut next)
+    list.clear(mut labels)
+    ir.fill(mut previous, m, PR_NONE)
+    ir.fill(mut next, m, PR_NONE)
+    ir.fill(mut labels, m, 0)
+    let prefix_len = first_move - start
+    for j in 0u64 .. prefix_len {
+        if j > 0 {
+            previous[j] = j - 1
+        }
+        if j + 1 < prefix_len {
+            next[j] = j + 1
+        }
+        labels[j] = (j + 1) * PK_EARLY_STRIDE
+        let inst = w.insts[start + j]
+        if let ir.Const(result: r, ..) | ir.Literal(result: r, ..) = inst {
+            let d = ir.value_name(r)
+            if generations[d] != epoch {
+                generations[d] = epoch
+                last_reads[d] = PR_NONE
+            }
+            last_defs[d] = j
+        } else {
+            list.clear(mut uses)
+            list.clear(mut defs)
+            ir.operands(w, inst, mut uses, mut defs)
+            for u in uses {
+                if generations[u] != epoch {
+                    generations[u] = epoch
+                    last_defs[u] = PR_NONE
+                }
+                last_reads[u] = j
+            }
+            for d in defs {
+                if generations[d] != epoch {
+                    generations[d] = epoch
+                    last_reads[d] = PR_NONE
+                }
+                last_defs[d] = j
+            }
+        }
+    }
+    let mut head = 0u64
+    let mut tail = prefix_len - 1
+    let mut floor = first - start
+    let mut previous_def = PR_NONE
+    for idx in prefix_len .. m {
+        let k = start + idx
+        let inst = w.insts[k]
+        list.clear(mut uses)
+        list.clear(mut defs)
+        ir.operands(w, inst, mut uses, mut defs)
+        let mut ending = 0u64
+        if idx == prefix_len {
+            ending = first_ending
+        } else {
+            let barrier = previous_def
+            previous_def = PR_NONE
+            for d in defs {
+                home[d] = t
+                previous_def = d
+            }
+            for u in uses {
+                remaining[u] -= 1
+            }
+            if !list.is_empty(uses) {
+                if let ir.Call(..) = inst && (barrier == PR_NONE || !list.contains(uses, barrier)) {
+                    if let Some(op) = machine.inline_pack(w, k) && machine.pack_wide(op) {
+                        for i in 0u64 .. list.len(uses) {
+                            let u = uses[i]
+                            if direct.in_range(w.packed, u) && home[u] == t && remaining[u] == 0 {
+                                ending = ending | (1u64 << i)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let before = if ending != 0 {
+            pk_earliest_fast(
+                uses,
+                ending,
+                last_reads,
+                last_defs,
+                generations,
+                epoch,
+                labels,
+                floor,
+                next,
+            )
+        } else {
+            PR_NONE
+        }
+        if before == PR_NONE {
+            next[tail] = idx
+            previous[idx] = tail
+            labels[idx] = labels[tail] + PK_EARLY_STRIDE
+            tail = idx
+        } else {
+            previous_def = PR_NONE
+            let after = previous[before]
+            if after == PR_NONE {
+                if labels[before] <= 1 {
+                    pk_relabel(mut labels, next, head, idx)
+                }
+                labels[idx] = labels[before] / 2
+            } else {
+                if labels[before] - labels[after] <= 1 {
+                    pk_relabel(mut labels, next, head, idx)
+                }
+                labels[idx] = labels[after] + (labels[before] - labels[after]) / 2
+            }
+            previous[idx] = after
+            next[idx] = before
+            if after == PR_NONE {
+                head = idx
+            } else {
+                next[after] = idx
+            }
+            previous[before] = idx
+            if before == floor {
+                floor = idx
+            }
+        }
+        pk_record_last(
+            mut last_reads,
+            mut last_defs,
+            mut generations,
+            epoch,
+            labels,
+            idx,
+            inst,
+            uses,
+            defs,
+        )
+    }
+    if list.is_empty(insts) {
+        insts = ir.dup(w.insts)
+        origins = ir.dup(w.origins)
+    }
+    let mut cursor = head
+    for i in 0u64 .. m {
+        insts[start + i] = w.insts[start + cursor]
+        origins[start + i] = w.origins[start + cursor]
+        cursor = next[cursor]
+    }
+}
+
+fn pk_early_large(mut w: ir.Body) {
+    let mut wide = 0u64
+    while wide < list.len(w.insts) {
+        if let ir.Call(..) = w.insts[wide] {
+            if let Some(op) = machine.inline_pack(w, wide) && machine.pack_wide(op) {
+                break
+            }
+        }
+        wide += 1
+    }
+    if wide == list.len(w.insts) {
+        return
+    }
+    let mut defs: List[u64] = []
+    let mut remaining = word_uses(w, mut defs)
+    let mut home: List[u64] = []
+    ir.fill(mut home, ir.names(w), PR_NONE)
+    let mut insts: List[ir.Inst] = []
+    let mut origins: List[ir.Origin] = []
+    let mut uses: List[u64] = list.with_capacity(3)
+    let mut reads: List[u64] = []
+    let mut last_reads: List[u64] = []
+    let mut last_defs: List[u64] = []
+    let mut generations: List[u64] = []
+    let mut prev_link: List[u64] = []
+    let mut next_link: List[u64] = []
+    let mut labels: List[u64] = []
+    for t in 0u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            home[ir.value_name(w.pool[i])] = t
+        }
+        let first = pk_first(w, t)
+        let r = w.blocks[t].insts
+        let large = int.widen(r.len) > PK_EARLY_CUTOFF
+        let mut previous = PR_NONE
+        for k in int.widen(r.start) .. ir.end(r) {
+            list.clear(mut uses)
+            list.clear(mut defs)
+            ir.operands(w, w.insts[k], mut uses, mut defs)
+            let barrier = previous
+            previous = PR_NONE
+            for d in defs {
+                home[d] = t
+                previous = d
+            }
+            for u in uses {
+                remaining[u] -= 1
+            }
+            if k < wide || k <= first || list.is_empty(uses) {
+                continue
+            }
+            let ir.Call(..) = w.insts[k] else {
+                continue
+            }
+            if barrier != PR_NONE && list.contains(uses, barrier) {
+                continue
+            }
+            if k > wide {
+                let Some(op) = machine.inline_pack(w, k) else {
+                    continue
+                }
+                if !machine.pack_wide(op) {
+                    continue
+                }
+            }
+            let mut ending = 0u64
+            for i in 0u64 .. list.len(uses) {
+                let u = uses[i]
+                if direct.in_range(w.packed, u) && home[u] == t && remaining[u] == 0 {
+                    ending = ending | (1u64 << i)
+                }
+            }
+            if ending == 0 {
+                continue
+            }
+            if large {
+                if pk_blocked_by_prev(w, w.insts[k - 1], uses, ending, mut reads, mut defs) {
+                    continue
+                }
+                pk_early_block_large(
+                    w,
+                    t,
+                    int.widen(r.start),
+                    ir.end(r),
+                    first,
+                    k,
+                    ending,
+                    mut home,
+                    mut remaining,
+                    mut insts,
+                    mut origins,
+                    mut last_reads,
+                    mut last_defs,
+                    mut generations,
+                    mut prev_link,
+                    mut next_link,
+                    mut labels,
+                    mut uses,
+                    mut defs,
+                )
+                break
             }
             let at = if list.is_empty(insts) {
                 pk_earliest(w, w.insts, first, k, uses, ending, mut reads, mut defs)
