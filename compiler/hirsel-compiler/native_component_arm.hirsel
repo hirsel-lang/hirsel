@@ -22,10 +22,7 @@ fn arm_resolve_locals(mut a: ComponentText) -> Result[(), String] {
             return Error(ir.cat2("missing adapter label ", name))
         }
         let word: u32 = ir.word_le(a.code, pc)
-        let high = word & 0xff000000
-        let fixed = if high == 0x10000000 || high == 0x18000000 {
-            // All labels are word aligned. ADR's low two immediate bits are zero,
-            // so ADR and LDR literal share the same signed word displacement.
+        let fixed = if word & 0xff000000 == 0x18000000 {
             if pc % 4 != 0 || at % 4 != 0 || pc > at + 1048576 || at >= pc + 1048576 {
                 return Error("adapter literal out of range")
             }
@@ -44,14 +41,23 @@ fn arm_resolve_locals(mut a: ComponentText) -> Result[(), String] {
     Ok(())
 }
 
+const COMPONENT_FAILED: u32 = 0x72000000
+
+const COMPONENT_EXHAUSTED: u32 = 0x72000001
+
+fn arm_guard_exit(mut code: Bytes, mut refs: List[member.Reference], target: u32) {
+    ir.push(mut refs, direct_aarch64.jump_ref(list.len(code), member.Runtime(target)))
+    ir.put_word_le(mut code, 0x14000000u32)
+}
+
 // Check the entire frame (including x29/x30) before probing any stack page.
-// x16 and x17 are scratch. On failure jump to the entry's drain through x28.
-fn arm_guard(mut item: member.Member, work: bool) -> Result[(), String] {
+pkg fn arm_guard(mut item: member.Member, work: bool) -> Result[(), String] {
     if item.exec.frame > 524288 {
         return Error("component frame too large")
     }
     let frame: u32 = ir.narrow(item.exec.frame + 16)
     let mut prefix: Bytes = ir.empty_list()
+    let mut refs: List[member.Reference] = ir.empty_list()
     arm_words(
         mut prefix,
         [
@@ -60,16 +66,20 @@ fn arm_guard(mut item: member.Member, work: bool) -> Result[(), String] {
             0xcb3063f0,
             0xf9401791,
             0xeb11021f,
-            0x54000062,
-            0xf9407791,
-            0xd61f0220,
+            if work {
+                0x54000042
+            } else {
+                0x54000062
+            },
         ],
     )
+    arm_guard_exit(mut prefix, mut refs, COMPONENT_FAILED)
     if work {
-        arm_words(
-            mut prefix,
-            [0xf9401390, 0xf1000610, 0x54000062, 0xf9407b91, 0xd61f0220, 0xf9001390],
-        )
+        arm_words(mut prefix, [0xf9401390, 0xf1000610, 0x54000042])
+        arm_guard_exit(mut prefix, mut refs, COMPONENT_EXHAUSTED)
+        ir.put_word_le(mut prefix, 0xf9001390u32)
+    } else {
+        ir.put_word_le(mut prefix, 0xd503201fu32)
     }
     let n = list.len(prefix)
     ir.extend(mut prefix, item.bytes)
@@ -79,10 +89,13 @@ fn arm_guard(mut item: member.Member, work: bool) -> Result[(), String] {
     for j in 1u64 .. list.len(item.sections) {
         item.sections[j].start += n
     }
-    for j in 0u64 .. list.len(item.refs) {
-        item.refs[j].field += n
-        item.refs[j].insn += n
+    for r in item.refs {
+        let mut shifted = r
+        shifted.field += n
+        shifted.insn += n
+        ir.push(mut refs, shifted)
     }
+    item.refs = take refs
     let mut insns: List[u64] = ir.empty_list()
     for i in 0u64 .. item.sections[0].len / 4 {
         ir.push(mut insns, i * 4)
@@ -159,7 +172,13 @@ fn arm_component_image(
         first,
     )
     arm_resolve_locals(mut a)?
-    let bindings = component_bindings(a, row, first)
+    let mut bindings = component_bindings(a, row, first)
+    for (id, label) in [(COMPONENT_FAILED, "failed"), (COMPONENT_EXHAUSTED, "exhausted")] {
+        let Some(at) = ir.map_get(a.labels, label) else {
+            return Error(ir.cat2("missing adapter label ", label))
+        }
+        ir.map_insert(mut bindings, member.Runtime(id), at)
+    }
     let Some(page) = ir.map_get(a.labels, "literal_address") else {
         return Error("missing component literal base")
     }
@@ -256,8 +275,8 @@ fn arm_component_image(
 
 // x28 holds the call frame through every native and provider call. Its first
 // eight words are owner, call, reply, token, work, stack floor, static base and
-// accounting page. The borrowed headers start at +80. +232 and +240 hold the
-// two nonlocal exits. The AAPCS64 save area above it includes x19..x30.
+// accounting page. The borrowed headers start at +80. The AAPCS64 save area
+// above it includes x19..x30.
 fn arm_component_entry(
     mut a: ComponentText,
     data: bool,
@@ -285,9 +304,7 @@ fn arm_component_entry(
             0xf900178a,
         ],
     )
-    arm_local(mut a, 0x1000000a, "failed")
-    arm_local(mut a, 0x1000000b, "exhausted")
-    arm_words(mut a.code, [0xa90eaf8a, 0xa9007c3f, 0xa9017c3f])
+    arm_words(mut a.code, [0xa9007c3f, 0xa9017c3f])
     if data {
         arm_words(mut a.code, [0x9280000a, 0xf900138a])
         arm_local(mut a, 0x14000000, "fresh")
