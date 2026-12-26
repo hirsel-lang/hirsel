@@ -101,10 +101,31 @@ fn syn_address(f: u64) -> u64 {
 }
 
 fn syn_elf(first: u64, last: u64) -> Bytes {
-    syn_program(first, last, false)
+    syn_program(first, last, false, [])
 }
 
-fn syn_program(first: u64, last: u64, direct: bool) -> Bytes {
+// An image without its symbol table, and the debug file that has it. A build id joins the two.
+fn split_elf(first: u64, last: u64) -> (Bytes, Bytes) {
+    let mut note: Bytes = []
+    put_all(mut note, 4, [4u64, 4, 3])
+    list.append(mut note, b"GNU\0")
+    put_le(mut note, 0xabcd0000 + first, 4)
+    let id = (".note.gnu.build-id", 7u64, take note)
+    let mut stripped = syn_program(first, last, false, [clone(id)])
+    // The type of section 2, the symbol table, becomes plain data.
+    let table = le_at(stripped, 40, 8) + 2 * 64 + 4
+    put_at(mut stripped, table, 4, 1)
+    let debug = syn_program(
+        first,
+        last,
+        false,
+        [take id, (".debug_info", 1, [1u8]), (".debug_line", 1, [1u8])],
+    )
+    (take stripped, take debug)
+}
+
+// `extra` is more sections, each a name, a type and its bytes.
+fn syn_program(first: u64, last: u64, direct: bool, extra: List[(String, u64, Bytes)]) -> Bytes {
     let mut fns: List[u64] = []
     for f in first .. last {
         list.push(mut fns, f)
@@ -209,6 +230,10 @@ fn syn_program(first: u64, last: u64, direct: bool) -> Bytes {
             text[76 + i] = call[i]
         }
     }
+    for (name, _, _) in extra {
+        list.push(mut name_at, list.len(names))
+        push_cstr(mut names, name)
+    }
     let mut sections: List[
         (u64, u64, u64, u64, u64, Bytes),
     ] = [
@@ -223,6 +248,9 @@ fn syn_program(first: u64, last: u64, direct: bool) -> Bytes {
         put_le(mut stub, 0x100000000 - count * SYN_FN - 5, 4)
         pad_to(mut stub, 16)
         list.push(mut sections, (1u64, 6u64, SYN_TEXT + count * SYN_FN, 0u64, 0u64, take stub))
+    }
+    for (_, kind, body) in extra {
+        list.push(mut sections, (kind, 0u64, 0u64, 0u64, 0u64, clone(body)))
     }
     let mut out: Bytes = [0x7fu8, b'E', b'L', b'F', 2, 1, 1]
     pad_to(mut out, 16)
@@ -1024,6 +1052,9 @@ fn read_back(
         if name == "heap" {
             request.memory = MemSampled(1)
         }
+        if name == "debug" {
+            request.run_debug = b"app.debug"
+        }
     }
     write_all(d, take files)
     // A window kept until the program's exit, or cut while it runs.
@@ -1440,7 +1471,7 @@ fn a_short_copy_needs_the_verified_entry_call_and_a_terminated_kernel_chain(task
     }
     let shape = shape_of("run")
     let mut files = syn_files(t, shape)
-    files[0] = ("main", syn_program(0, SYN_IN_MAIN, true))
+    files[0] = ("main", syn_program(0, SYN_IN_MAIN, true, []))
     let p = result.unwrap(imported(tasks, take files, shape.form, t.events))
     let first = view p.cpu_samples[0]
     assert(first.stack_root == "hirsel_entry" && first.unwind_status == "ok")
@@ -1921,6 +1952,58 @@ fn a_library_that_cannot_be_read_is_named_and_loses_no_sample(tasks: Tasks) wait
     }
 }
 
+// Debug files of the program and of a library each name that image's functions and no others,
+// whether the capture is a run, a rolling program's exit or a cut while it runs.
+@test
+fn a_detached_debug_file_names_its_own_image_in_every_launch(tasks: Tasks) waits {
+    let t = random_syn(5, 12, ["cpu-clock"])
+    for (form, layout) in [("staged", "staged"), ("exit", "exit"), ("cut", "exit")] {
+        for (main, lib) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (take main_image, take main_debug) = split_elf(0, SYN_IN_MAIN)
+            let (take lib_image, take lib_debug) = split_elf(SYN_IN_MAIN, SYN_FNS)
+            let mut files = syn_files(t, shape_of(layout))
+            files[0].1 = take main_image
+            files[1].1 = take lib_image
+            if form == "cut" {
+                // The program has no end yet.
+                put_at(mut files[4].1, 72, 8, 0)
+                let mut cuts: Bytes = []
+                put_all(mut cuts, 8, [t.end, 1])
+                list.push(mut files, ("cuts", take cuts))
+            }
+            if main {
+                list.push(mut files, ("debug", take main_debug))
+            }
+            if lib {
+                list.push(mut files, ("aux.0.debug", take lib_debug))
+            }
+            let p = result.unwrap(imported(tasks, take files, form, t.events))
+            // The weight of the samples that each function is in, by the names they give it.
+            let mut want: Map[String, u64] = map.new()
+            let mut got: Map[String, u64] = map.new()
+            for f in 0u64 .. SYN_FNS {
+                let name = syn_name(f)
+                let has_debug = if f < SYN_IN_MAIN {
+                    main
+                } else {
+                    lib
+                }
+                for s in t.samples {
+                    if has_debug && std.list.contains(s.stack, f) {
+                        add_to(mut want, name, s.period)
+                    }
+                }
+                for s in p.cpu_samples {
+                    if string.contains(";\(site_names(p, s.callsite_id));", ";\(name);") {
+                        add_to(mut got, name, s.period)
+                    }
+                }
+            }
+            assert_same_lines("\(form) main \(main) lib \(lib)", lines_of(want), lines_of(got))
+        }
+    }
+}
+
 @test
 fn dropped_samples_are_counted_once_in_every_form(tasks: Tasks) waits {
     let mut t = random_syn(5, 12, ["cpu-clock"])
@@ -2150,7 +2233,7 @@ fn exec_and_attach_report_missing_compiler_remarks_for_hirsel_programs(tasks: Ta
     ]
     for (mode, args, direct) in cases {
         let mut files = staged_files(t, shape_of("staged"), [])
-        files[0].1 = syn_program(0, SYN_IN_MAIN, direct)
+        files[0].1 = syn_program(0, SYN_IN_MAIN, direct, [])
         // Drop task observations so `exec` and `run` mirror captures without `--tasks`.
         let _ = std.list.remove(mut files, 2)
         if mode == "attach" {
