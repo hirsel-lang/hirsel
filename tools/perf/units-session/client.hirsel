@@ -1,0 +1,154 @@
+type Request: send {
+    id: u64,
+    offset: u64,
+    frame: Bytes
+}
+
+type Stream: send {
+    r: ReadHalf,
+    w: WriteHalf,
+    requests: List[Request]
+}
+
+type Report: send {
+    replies: List[Reply],
+    timeouts: u64,
+    errors: u64,
+    trailing: u64
+}
+
+fn finish_write(take w: WriteHalf) {}
+
+fn consume(take stream: Stream, clock: Clock, epoch: u64) -> Report waits {
+    let Stream(r: take read, w: take write, requests: take requests) = take stream
+    let mut r = take read
+    let mut w = take write
+    let mut report = Report(replies: [], timeouts: 0, errors: 0, trailing: 0)
+    let deadline = epoch + WINDOW_NS + GRACE_NS
+    let until = At(clock, deadline)
+    let mut bytes_in: Bytes = list.with_capacity(24)
+    for q in requests {
+        let intended = epoch + q.offset
+        if host.mono_ns(clock) < intended {
+            host.sleep_until(clock, intended)
+        }
+        let start = host.mono_ns(clock)
+        list.clear(mut bytes_in)
+        let received = start < deadline
+            && result.is_ok(std.net.send_all(mut w, q.frame, b"", until))
+            && match std.net.read_exact(mut r, mut bytes_in, 24, until) {
+                Ok(true) => true,
+                _ => false,
+            }
+        if !received {
+            if host.mono_ns(clock) >= deadline {
+                report.timeouts += 1
+            } else {
+                report.errors += 1
+            }
+            return take report
+        }
+        let done = host.mono_ns(clock)
+        list.push(
+            mut report.replies,
+            Reply(
+                request: q.id,
+                id: list.word_le(bytes_in, 0),
+                digest: list.word_le(bytes_in, 8),
+                held_ns: list.word_le(bytes_in, 16),
+                start_ns: start,
+                done_ns: done,
+            ),
+        )
+    }
+    finish_write(take w)
+    list.clear(mut bytes_in)
+    match host.recv_bounded(mut r, mut bytes_in, 1, until) {
+        Ok(0) => {},
+        Ok(_) => {
+            report.trailing += 1
+        },
+        Error(TimedOut) => {
+            report.timeouts += 1
+        },
+        Error(_) => {
+            report.errors += 1
+        },
+    }
+    take report
+}
+
+fn schedule(rate: u64, mut offers: List[Offer], mut streams: List[Stream]) {
+    let table = build_digest_table()
+    let seed = 1u64
+    let mut x = splitmix(seed ^ 0x5EEDu64)
+    let mut t: f64 = 0.0
+    loop {
+        x = splitmix(x)
+        let u: f64 = (float.from_int(x >> 11) + 0.5) / 9007199254740992.0
+        t += -std.float.ln(u) / float.from_int(rate) * 1000000000.0
+        let offset: u64 = result.unwrap(float.to_int(float.trunc(t)))
+        if offset >= WINDOW_NS {
+            break
+        }
+        x = splitmix(x)
+        let session = x % SESSIONS
+        let id = list.len(offers)
+        let turn = make_turn(seed, id, 0, false, table)
+        list.push(
+            mut offers,
+            Offer(session, intended_ns: offset, calls: turn.ncalls, expected: turn.expected),
+        )
+        let TurnSpec(frame: take frame, ..) = take turn
+        list.push(mut streams[session].requests, Request(id, offset, frame: take frame))
+    }
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    nw: Net,
+) -> Result[(), String] waits {
+    let port: u16 = result.unwrap(int.parse(option.unwrap(args.get(argv, 0))))
+    let rate: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 1))))
+    let mut streams: List[Stream] = []
+    for sid in 0u64 .. SESSIONS {
+        let socket = connect_client(nw, clock, port, sid)
+        let (take r, take w) = net.split(take socket)
+        list.push(mut streams, Stream(r: take r, w: take w, requests: []))
+    }
+    for sid in 0u64 .. SESSIONS {
+        read_ready_ack(mut streams[sid].r, sid)
+    }
+    let mut trace = Trace(
+        rate,
+        epoch_ns: 0,
+        offers: [],
+        replies: [],
+        timeouts: 0,
+        io_errors: 0,
+        trailing: 0,
+    )
+    schedule(rate, mut trace.offers, mut streams)
+    let epoch = host.mono_ns(clock) + 200000000
+    trace.epoch_ns = epoch
+    for i in 0u64 .. list.len(trace.offers) {
+        trace.offers[i].intended_ns += epoch
+    }
+    let mut handles: List[Task[Report]] = []
+    while let Some(take stream) = list.pop(mut streams) {
+        list.push(mut handles, task.spawn(tasks, bytes 8388608, take stream, clock, epoch, consume))
+    }
+    while let Some(take h) = list.pop(mut handles) {
+        let part = result.unwrap(task.join(take h))
+        list.append(mut trace.replies, part.replies)
+        trace.timeouts += part.timeouts
+        trace.io_errors += part.errors
+        trace.trailing += part.trailing
+    }
+    let raw = std.json.text(trace) ?=> |_| "cannot encode trace"
+    std.file.write(root, "a1/trace.json", string.as_bytes(raw)) ?=> |_| "cannot save trace"
+    Ok(())
+}

@@ -1,0 +1,119 @@
+fn launch(
+    x: HostExec,
+    name: String,
+    argv: List[String],
+    err: HostStdio,
+) -> Result[Spawned, String] waits {
+    let mut words: List[Bytes] = []
+    for arg in argv {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let command = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: "",
+        stdin: Null,
+        stdout: Null,
+        stderr: clone(err),
+        foreground: false,
+    )
+    Ok(exec.host_path(x, "./\(name)", command) ?=> |_| "cannot start \(name)")
+}
+
+fn wait_clean(take child: Proc, name: String, until: Until) -> Result[(), String] waits {
+    let mut p = take child
+    match exec.wait(mut p, until) {
+        Ok(Exited(0)) => Ok(()),
+        Ok(Exited(code)) => Error("\(name) exited \(code)"),
+        Ok(Signalled(sig)) => Error("\(name) received signal \(sig)"),
+        Error(_) => {
+            let _ = exec.signal(mut p, SigKill)
+            let _ = exec.wait(mut p, Never)
+            Error("\(name) wait failed or timed out")
+        },
+    }
+}
+
+fn run(x: HostExec, until: Until, port: u64, rate: u64) -> Result[(), String] waits {
+    let Spawned(
+        take server,
+        _,
+        _,
+        _,
+    ) = launch(
+        x,
+        "session",
+        ["\(port)", "\(SESSIONS)", "8", "0", "\(port + 1)", "0", "1"],
+        Inherited,
+    )?
+    let Spawned(take client, _, _, _) = launch(x, "loadgen", ["\(port)", "\(rate)"], Inherited)?
+    wait_clean(take client, "loadgen", until)?
+    wait_clean(take server, "session", until)
+}
+
+fn trial(x: HostExec, c: Clock, port: u64, rate: u64) -> Result[(), String] waits {
+    let until = At(c, host.mono_ns(c) + 45000000000)
+    let Spawned(
+        take child,
+        _,
+        _,
+        Some(take pipe),
+    ) = launch(x, "toolsrv", ["\(port + 1)", "\(HOLD_US)", "2", "1"], Pipe)? else {
+        return Error("missing tool server stderr")
+    }
+    let mut tool = take child
+    let mut reader = take pipe
+    let mut line: Bytes = []
+    let expected = "toolsrv ready port=\(port + 1)\n"
+    let ready = match std.net.read_exact(mut reader, mut line, string.byte_len(expected), until) {
+        Ok(true) => line == string.as_bytes(expected),
+        _ => false,
+    }
+    let result = if ready {
+        run(x, until, port, rate)
+    } else {
+        Error("tool server did not announce readiness")
+    }
+    let stopped = exec.signal(mut tool, SigTerm)
+    let status = exec.wait(mut tool, At(c, host.mono_ns(c) + 2000000000))
+    result?
+    let (Ok(()), Ok(Signalled(15))) = (stopped, status) else {
+        return Error("tool server did not survive through drain and stop on SIGTERM")
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    x: HostExec,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let (Some(a), Some(b)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("usage: units-session PORT TURNS_PER_SECOND")
+    }
+    let port: u64 = int.parse(a) ?=> |_| "invalid port"
+    let rate: u64 = int.parse(b) ?=> |_| "invalid rate"
+    if port == 0 || port >= 65535 || rate == 0 || rate > 10000 {
+        return Error("expected port 1..65534 and rate 1..10000")
+    }
+    std.dir.create_dir(root, "a1") ?=> |_| "run in a fresh directory"
+    trial(x, clock, port, rate)?
+    let mut raw = string.new()
+    std.file.read_string_bounded(root, mut raw, "a1/trace.json", 16777216) ?=> |_| "missing trace"
+    let format: std.json.Format[Trace] = result.unwrap(std.json.typed())
+    let trace = std.json.from_string_in_scope(format, raw) ?=> |_| "invalid trace"
+    if trace.rate != rate {
+        return Error("wrong load")
+    }
+    let row = measure(trace)
+    let summary = std.json.text(row) ?=> |_| "cannot encode summary"
+    stdout.write_line(out, summary) ?=> |_| "cannot write summary"
+    if !row.valid {
+        return Error("invalid trial, see a1/trace.json")
+    }
+    Ok(())
+}
