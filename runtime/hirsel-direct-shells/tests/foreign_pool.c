@@ -96,7 +96,7 @@ static Word work(Word *args) {
 static uint8_t call(Word ctx, Word *result, Word *input) {
     Word descriptor[6] = {(Word)work, [4]=1UL << 8};
     Word args[4] = {*input, 0, handle, 0};
-    Word params[4] = {0, 0, (Word)kind, 0};
+    Word params[4] = {0, 0, (Word)kind, 3};
     if (*input == 5) {
         descriptor[1] = (Word)params;
         descriptor[2] = 2;
@@ -221,7 +221,7 @@ static Word freed(Word *args) {
 static Word awake_kind[] = {(Word)freed, 1};
 
 static uint8_t sleeper(Word ctx, Word *result, Word *input) {
-    Word params[2] = {(Word)awake_kind, 0}, args[2] = {*input, 0};
+    Word params[2] = {(Word)awake_kind, 3}, args[2] = {*input, 0};
     Word descriptor[6] = {(Word)nap, (Word)params, 1, 0, 1UL << 8};
     uint8_t status = hirsel_core_foreign_call(ctx, descriptor, args, result, 73);
     uint64_t late = nanos(CLOCK_MONOTONIC) - ended;
@@ -241,7 +241,7 @@ static uint8_t releaser(Word ctx, Word *result, Word *input) {
         Word paths[2] = {0, 0};
         hirsel_core_foreign_cleanup(ctx, (Word)&handle, (Word)paths, 2);
     } else {
-        Word params[2] = {(Word)awake_kind, 0}, args[2] = {handle, 0};
+        Word params[2] = {(Word)awake_kind, 3}, args[2] = {handle, 0};
         Word descriptor[6] = {(Word)freed, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
         assert(!hirsel_core_foreign_call(ctx, descriptor, args, result, 75));
     }
@@ -458,7 +458,7 @@ static uint8_t solitary(Word ctx, Word config, Word out) {
     Word *causes = (Word *)(ctx + 200);
     hirsel_core_causes_drop(*causes);
     *causes = 0;
-    Word params[2] = {(Word)inside_kind, 0}, taken[2] = {handle, 0};
+    Word params[2] = {(Word)inside_kind, 3}, taken[2] = {handle, 0};
     Word dispose[6] = {(Word)freed_inside, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
     assert(!hirsel_core_foreign_call(ctx, dispose, taken, &result, 77) && released == 1);
     atomic_store((_Atomic uint8_t *)(ctx + 176), 0);
@@ -494,9 +494,19 @@ static uint8_t own_lane(Word ctx, Word config, Word out) {
     assert(!hirsel_core_foreign_call(ctx, owner, args, &handle, 77) && created == 1);
     assert(pthread_equal(issue(ctx, caller, 0, 1), threads[0]));
     assert(pthread_equal(issue(ctx, caller, 0, 0), initial) && created == 1);
-    Word params[2] = {(Word)pinned_kind, 0}, taken[2] = {handle, 0};
+    Word params[2] = {(Word)pinned_kind, 3}, taken[2] = {handle, 0};
     Word dispose[6] = {(Word)pinned_release, (Word)params, 1, 0, 1UL << 8 | 1UL << 16, 1};
     assert(!hirsel_core_foreign_call(ctx, dispose, taken, &result, 77) && released == 1);
+    // A Dir param with a non-zero kind slot must follow ForeignParam.mode (Dir),
+    // never mark_handles' handle branch (which would dereference a missing owner).
+    Word dir_param[2] = {(Word)pinned_kind, 1};
+    Word dir_call[6] = {(Word)caller, (Word)dir_param, 1, 0, 0, 0};
+    Word bad_dir[2] = {0, 0};
+    assert(hirsel_core_foreign_call(ctx, dir_call, bad_dir, &result, 78) == 1);
+    Word *dir_causes = (Word *)(ctx + 200);
+    assert(*dir_causes);
+    hirsel_core_causes_drop(*dir_causes);
+    *dir_causes = 0;
     // This one is released at the run's end.
     assert(!hirsel_core_foreign_call(ctx, owner, args, &handle, 77));
     return 0;

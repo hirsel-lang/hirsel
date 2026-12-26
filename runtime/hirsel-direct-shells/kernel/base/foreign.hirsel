@@ -115,9 +115,29 @@ fn ffi_error(ctx: u64, site: u64, reason: u64) -> u8 noalloc {
     1u8
 }
 
+@private_kernel
+fn foreign_param_dir_ref() -> u8 noalloc {
+    1u8
+}
+
+@private_kernel
+fn foreign_param_dir_fd() -> u8 noalloc {
+    2u8
+}
+
+@private_kernel
+fn foreign_param_handle() -> u8 noalloc {
+    3u8
+}
+
+@private_kernel
+fn foreign_convention_system() -> u8 noalloc {
+    1u8
+}
+
 type ForeignParam {
     kind: u64,
-    directory: u8,
+    mode: u8,
 }
 
 type ForeignCall {
@@ -125,11 +145,54 @@ type ForeignCall {
     params: u64,
     count: u64,
     kind: u64,
-    tag: u8,
+    return_canon: u8,
     waits: u8,
     releases: u8,
-    instance: u32,
-    lane: u64,
+    convention: u8,
+    reserved: u32,
+    lane: u32,
+}
+
+@private_kernel
+fn foreign_layout_ok() -> bool noalloc {
+    bytes[ForeignParam] == 16
+        && rt.align_of(ForeignParam) == 8
+        && rt.offset_of(ForeignParam, kind) == 0
+        && rt.offset_of(ForeignParam, mode) == 8
+        && bytes[ForeignKind] == 16
+        && rt.align_of(ForeignKind) == 8
+        && rt.offset_of(ForeignKind, invoke) == 0
+        && rt.offset_of(ForeignKind, waits) == 8
+        && rt.offset_of(ForeignKind, convention) == 9
+        && rt.offset_of(ForeignKind, return_canon) == 10
+        && rt.offset_of(ForeignKind, lane) == 12
+        && bytes[ForeignCall] == 48
+        && rt.align_of(ForeignCall) == 8
+        && rt.offset_of(ForeignCall, invoke) == 0
+        && rt.offset_of(ForeignCall, params) == 8
+        && rt.offset_of(ForeignCall, count) == 16
+        && rt.offset_of(ForeignCall, kind) == 24
+        && rt.offset_of(ForeignCall, return_canon) == 32
+        && rt.offset_of(ForeignCall, waits) == 33
+        && rt.offset_of(ForeignCall, releases) == 34
+        && rt.offset_of(ForeignCall, convention) == 35
+        && rt.offset_of(ForeignCall, reserved) == 36
+        && rt.offset_of(ForeignCall, lane) == 40
+        && bytes[ForeignArg] == 16
+        && rt.align_of(ForeignArg) == 8
+        && rt.offset_of(ForeignArg, value) == 0
+        && rt.offset_of(ForeignArg, pointer) == 8
+        && bytes[ForeignOwner] == 56
+        && rt.align_of(ForeignOwner) == 8
+        && rt.offset_of(ForeignOwner, next) == 0
+        && rt.offset_of(ForeignOwner, ordinal) == 8
+        && rt.offset_of(ForeignOwner, pointer) == 16
+        && rt.offset_of(ForeignOwner, kind) == 24
+        && rt.offset_of(ForeignOwner, busy) == 32
+        && rt.offset_of(ForeignOwner, instance) == 40
+        && rt.offset_of(ForeignOwner, generation) == 48
+        && rt.offset_of(ForeignOwner, pointer) - rt.offset_of(ForeignOwner, ordinal)
+            == rt.offset_of(ForeignArg, pointer) - rt.offset_of(ForeignArg, value)
 }
 
 // A Dir becomes a descriptor its callee owns, so a call that never ran
@@ -138,10 +201,10 @@ type ForeignCall {
 fn open_dirs(ctx: u64, params: u64, args: u64, count: u64) noalloc {
     let mut i = 0
     while i < count {
-        let form = rt.u64(rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).directory)
-        if form != 0 {
+        let mode = rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).mode
+        if mode == foreign_param_dir_ref() || mode == foreign_param_dir_fd() {
             let at = args + i * bytes[ForeignArg]
-            let known = c.hirsel_core_host_dir_fd(ctx, form, rt.load64(at), at)
+            let known = c.hirsel_core_host_dir_fd(ctx, rt.u64(mode), rt.load64(at), at)
         }
         i = i + 1
     }
@@ -151,7 +214,8 @@ fn open_dirs(ctx: u64, params: u64, args: u64, count: u64) noalloc {
 fn close_dirs(params: u64, args: u64, count: u64) noalloc {
     let mut i = 0
     while i < count {
-        if rt.u64(rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).directory) != 0
+        let mode = rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).mode
+        if (mode == foreign_param_dir_ref() || mode == foreign_param_dir_fd())
             && rt.load64(args + i * bytes[ForeignArg]) >> 63 == 0 {
             let closed = c.hirsel_core_host_close(rt.load64(args + i * bytes[ForeignArg]))
         }
@@ -176,14 +240,12 @@ fn invoke_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noallo
     let params = thunk.params
     let count = thunk.count
     let kind = thunk.kind
-    let tag = thunk.tag
+    let flags = foreign_call_flags(thunk.convention, thunk.return_canon)
     let waiting = thunk.waits != 0u8
     let releasing = thunk.releases != 0u8
-    let lane = thunk.lane
+    let lane = rt.u64(thunk.lane)
     let mut status = 0u8
-    if thunk.instance != 0u32 {
-        status = ffi_error(ctx, site, 8)
-    } else if waiting && !releasing && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+    if waiting && !releasing && hirsel_core_poll_cancel(ctx, site) != 0u8 {
         status = 1u8
     } else {
         lock(mutex)
@@ -199,7 +261,7 @@ fn invoke_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noallo
             } else {
                 block(ctx, 0, bytes[ForeignOwner], 8, 0)
             }
-            owed = mark_handles(root, params, args, count, 1)
+            owed = mark_foreign_handles(root, params, args, count, 1)
             if releasing {
                 let link = owner_link(root, rt.load64(args))
                 let old = rt.load64(link)
@@ -210,16 +272,16 @@ fn invoke_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noallo
             let bits = rt.stack_alloc(8, 8)
             open_dirs(ctx, params, args, count)
             if waiting {
-                status = wait_foreign(ctx, lane, thunk.invoke, args, tag, bits, site, releasing)
+                status = wait_foreign(ctx, lane, thunk.invoke, args, flags, bits, site, releasing)
             } else {
-                rt.store64(bits, hirsel_core_foreign_stack(thunk.invoke, args, tag))
+                rt.store64(bits, hirsel_core_foreign_stack(thunk.invoke, args, flags))
             }
             if status != 0u8 {
                 close_dirs(params, args, count)
             }
             lock(mutex)
             if !releasing {
-                owed = mark_handles(root, params, args, count, 0)
+                owed = mark_foreign_handles(root, params, args, count, 0)
             }
             if kind != 0 {
                 if status != 0u8 || rt.load64(bits) == 0 {

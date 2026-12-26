@@ -35,7 +35,8 @@ type ForeignTest {
 type ForeignKind {
     invoke: fn(u64) -> u64,
     waits: u8,
-    tag: u8,
+    convention: u8,
+    return_canon: u8,
     lane: u32,
 }
 
@@ -80,18 +81,18 @@ fn preflight(
     let mut error = 0
     while i < count && error == 0 {
         let param = rt.borrow(ForeignParam, params + i * bytes[ForeignParam])
-        let kind = param.kind
-        let form = rt.u64(param.directory)
-        if form != 0 {
+        let mode = param.mode
+        if mode == foreign_param_dir_ref() || mode == foreign_param_dir_fd() {
             if !c.hirsel_core_host_dir_fd(
                 ctx,
-                form,
+                rt.u64(mode),
                 rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value,
                 0,
             ) {
                 error = 6
             }
-        } else if kind != 0 {
+        } else if mode == foreign_param_handle() {
+            let kind = param.kind
             let id = rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value
             let row = rt.load64(owner_link(root, id))
             if row == 0 {
@@ -107,7 +108,8 @@ fn preflight(
             } else {
                 let mut j = 0
                 while j < i {
-                    if rt.borrow(ForeignParam, params + j * bytes[ForeignParam]).kind != 0
+                    if rt.borrow(ForeignParam, params + j * bytes[ForeignParam]).mode
+                        == foreign_param_handle()
                         && rt.borrow(ForeignArg, args + j * bytes[ForeignArg]).value == id {
                         error = 3
                     }
@@ -121,27 +123,54 @@ fn preflight(
 }
 
 @private_kernel
+fn mark_handle_arg(root: u64, arg_addr: u64, busy: u64) -> u64 noalloc {
+    let mut owed = 0
+    let row = rt.load64(owner_link(root, rt.borrow(ForeignArg, arg_addr).value))
+    let owner = rt.borrow_mut(ForeignOwner, row)
+    let mut wait = owner.busy
+    owner.busy = busy
+    while wait > 1 {
+        let next = rt.load64(wait + rt.offset_of(ForeignWait, next))
+        let woken = signal_foreign(wait, 1)
+        if woken != 0 {
+            owed = woken
+        }
+        wait = next
+    }
+    if busy != 0 {
+        let arg = rt.borrow_mut(ForeignArg, arg_addr)
+        arg.pointer = owner.pointer
+    }
+    owed
+}
+
+@private_kernel
+fn mark_foreign_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut owed = 0
+    while i < count {
+        if rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).mode
+            == foreign_param_handle() {
+            let woken = mark_handle_arg(root, args + i * bytes[ForeignArg], busy)
+            if woken != 0 {
+                owed = woken
+            }
+        }
+        i = i + 1
+    }
+    owed
+}
+
+// Contained Wasm `GuestCall.parameters` uses 16-byte `{ kind, _zero }` rows without Dir modes.
+@private_kernel
 fn mark_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) -> u64 noalloc {
     let mut i = 0
     let mut owed = 0
     while i < count {
         if rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).kind != 0 {
-            let row = rt
-                .load64(owner_link(root, rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value))
-            let owner = rt.borrow_mut(ForeignOwner, row)
-            let mut wait = owner.busy
-            owner.busy = busy
-            while wait > 1 {
-                let next = rt.load64(wait + rt.offset_of(ForeignWait, next))
-                let woken = signal_foreign(wait, 1)
-                if woken != 0 {
-                    owed = woken
-                }
-                wait = next
-            }
-            if busy != 0 {
-                let arg = rt.borrow_mut(ForeignArg, args + i * bytes[ForeignArg])
-                arg.pointer = owner.pointer
+            let woken = mark_handle_arg(root, args + i * bytes[ForeignArg], busy)
+            if woken != 0 {
+                owed = woken
             }
         }
         i = i + 1
@@ -211,6 +240,7 @@ fn release_foreign(ctx: u64, id: u64) noalloc {
         unlock(mutex)
         let kind = rt.borrow(ForeignOwner, row).kind
         let thunk = rt.borrow(ForeignKind, kind)
+        let flags = foreign_call_flags(thunk.convention, thunk.return_canon)
         if thunk.waits != 0u8 {
             let result = rt.stack_alloc(8, 8)
             let status = wait_foreign(
@@ -218,7 +248,7 @@ fn release_foreign(ctx: u64, id: u64) noalloc {
                 rt.u64(thunk.lane),
                 thunk.invoke,
                 row + rt.offset_of(ForeignOwner, ordinal),
-                thunk.tag,
+                flags,
                 result,
                 0,
                 true,
@@ -227,7 +257,7 @@ fn release_foreign(ctx: u64, id: u64) noalloc {
             let result = hirsel_core_foreign_stack(
                 thunk.invoke,
                 row + rt.offset_of(ForeignOwner, ordinal),
-                thunk.tag,
+                flags,
             )
         }
         discard(row)

@@ -313,9 +313,41 @@ fn descriptor_space(mut p: Placement, n: u64, mut d: Ledger) -> Result[u64, Arch
     Ok(at)
 }
 
+const FOREIGN_PARAM_DIR_REF: u8 = 1
+
+const FOREIGN_PARAM_DIR_FD: u8 = 2
+
+const FOREIGN_PARAM_HANDLE: u8 = 3
+
+const FOREIGN_CONVENTION_C: u8 = 0
+
+const FOREIGN_CONVENTION_SYSTEM: u8 = 1
+
+const FOREIGN_CANON_NONE: u8 = 0
+
+const FOREIGN_CANON_F32: u8 = 1
+
+const FOREIGN_CANON_F64: u8 = 2
+
+fn return_canon_byte(result: NativeResult) -> u8 {
+    match view result {
+        Float(wide: false) => FOREIGN_CANON_F32,
+        Float(wide: true) => FOREIGN_CANON_F64,
+        NoResult | Integer(..) | NewHandle(..) => FOREIGN_CANON_NONE,
+    }
+}
+
+fn checked_lane(lane: u64, symbol: Bytes, context: String) -> Result[u32, ArchiveError] {
+    if lane > 0xffffffffu64 {
+        return Error(Refusal("\(context): lane \(lane) of \(object_text(symbol)) exceeds u32"))
+    }
+    Ok(int.narrow::[u64, u32](lane))
+}
+
 // Appends each function's thunk and 48-byte call descriptor, and one
 // 16-byte kind descriptor per handle kind: its release thunk, whether the
-// release waits, and its lane. Returns the data offset of each call descriptor.
+// release waits, its convention, its return canonicalization, and its lane.
+// Returns the data offset of each call descriptor.
 pub fn foreign_calls(
     mut p: Placement,
     functions: List[NativeFunction],
@@ -323,11 +355,13 @@ pub fn foreign_calls(
     mut d: Ledger,
 ) -> Result[List[u64], ArchiveError] {
     let mut thunks: List[u64] = []
+    let mut conventions: List[u8] = []
     for f in functions {
         let start = archive_thunk(mut p, f, list.len(thunks), context, mut d)?
         list.push(mut thunks, start)
+        list.push(mut conventions, FOREIGN_CONVENTION_C)
     }
-    call_descriptors(mut p, functions, thunks, map.new(), context, mut d)
+    call_descriptors(mut p, functions, thunks, conventions, context, mut d)
 }
 
 fn archive_thunk(
@@ -399,7 +433,7 @@ fn call_descriptors(
     mut p: Placement,
     functions: List[NativeFunction],
     thunks: List[u64],
-    systems: Map[u64, String],
+    conventions: List[u8],
     context: String,
     mut d: Ledger,
 ) -> Result[List[u64], ArchiveError] {
@@ -409,6 +443,7 @@ fn call_descriptors(
         let Some(Handle(kind: kind, release: true)) = list.first(f.args) else {
             continue
         }
+        let lane = checked_lane(f.lane, f.symbol, context)?
         let desc = descriptor_space(mut p, 16, mut d)?
         data_word(mut p, desc, Some(InText(thunks[i])), 0, mut d)?
         p.data[desc + 8] = if f.waits {
@@ -416,16 +451,16 @@ fn call_descriptors(
         } else {
             0u8
         }
-        if option.is_some(map.get(systems, i)) {
-            p.data[desc + 9] = 3
-        }
-        list.set_word_le(mut p.data, desc + 12, int.narrow::[u64, u32](f.lane))
+        p.data[desc + 9] = conventions[i]
+        p.data[desc + 10] = return_canon_byte(f.result)
+        list.set_word_le(mut p.data, desc + 12, lane)
         charge(mut d, string.byte_len(kind) + 32)?
         map.insert(mut kinds, clone(kind), desc)
     }
     let mut calls: List[u64] = list.new()
     for i in 0u64 .. list.len(functions) {
         let f = view functions[i]
+        let lane = checked_lane(f.lane, f.symbol, context)?
         let n = list.len(f.args)
         let params = descriptor_space(
             mut p,
@@ -437,22 +472,25 @@ fn call_descriptors(
             mut d,
         )?
         for k in 0u64 .. n {
-            if let Directory(descriptor: descriptor) = view f.args[k] {
-                p.data[params + 16 * k + 8] = if descriptor {
-                    2
-                } else {
-                    1
+            match view f.args[k] {
+                Directory(descriptor: descriptor) => {
+                    p.data[params + 16 * k + 8] = if descriptor {
+                        FOREIGN_PARAM_DIR_FD
+                    } else {
+                        FOREIGN_PARAM_DIR_REF
+                    }
                 }
+                Handle(kind: kind, ..) => {
+                    let Some(desc) = map.get(kinds, kind) else {
+                        return Error(Refusal(
+                            "\(context): handle kind \(kind) of \(object_text(f.symbol)) has no release",
+                        ))
+                    }
+                    data_word(mut p, params + 16 * k, Some(InData(desc)), 0, mut d)?
+                    p.data[params + 16 * k + 8] = FOREIGN_PARAM_HANDLE
+                }
+                Word(..) | Loan => {}
             }
-            let Handle(kind: kind, ..) = view f.args[k] else {
-                continue
-            }
-            let Some(desc) = map.get(kinds, kind) else {
-                return Error(Refusal(
-                    "\(context): handle kind \(kind) of \(object_text(f.symbol)) has no release",
-                ))
-            }
-            data_word(mut p, params + 16 * k, Some(InData(desc)), 0, mut d)?
         }
         let call = descriptor_space(mut p, 48, mut d)?
         data_word(mut p, call, Some(InText(thunks[i])), 0, mut d)?
@@ -466,15 +504,7 @@ fn call_descriptors(
             }
             data_word(mut p, call + 24, Some(InData(desc)), 0, mut d)?
         }
-        p.data[call + 32] = if option.is_some(map.get(systems, i)) {
-            3u8
-        } else {
-            match view f.result {
-                Float(wide: false) => 1u8,
-                Float(wide: true) => 2u8,
-                NoResult | Integer(..) | NewHandle(..) => 0u8,
-            }
-        }
+        p.data[call + 32] = return_canon_byte(f.result)
         p.data[call + 33] = if f.waits {
             1u8
         } else {
@@ -489,7 +519,8 @@ fn call_descriptors(
         } else {
             0u8
         }
-        data_word(mut p, call + 40, None, f.lane, mut d)?
+        p.data[call + 35] = conventions[i]
+        list.set_word_le(mut p.data, call + 40, lane)
         list.push(mut calls, call)
     }
     Ok(take calls)
