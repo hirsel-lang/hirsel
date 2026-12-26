@@ -297,34 +297,33 @@ object is collectible. The [altered publication](traces/recipe-model-publish.ndj
 publishes before the last sync at index 16. TLC must stop at depths 12 and 17
 respectively, counting the initial state.
 
-The [refusal](traces/recipe-upload-refused.ndjson),
-[disconnect](traces/recipe-upload-aborted.ndjson) and
-[restart](traces/recipe-upload-restart.ndjson) traces come from the assembly
-worker's admission dispatcher. Two recipes share a body and have different
-annexes. The refusal run opens both attempts. The restart run kills the
-worker after the first payload byte reaches staging. Each retry must return
-`Admitted` before the test writes its trace. The worker then installs each
-closure object, a `Sync` row, and keeps the attempt's pins. The disconnect run
-goes on: the host releases the admitted attempt, the second attempt reserves the
-shared body inside the collection fence, and a sweep removes only the abandoned
-annex. `Refuse` is sampled after the host's `Release`, which is what ends the
-refused attempt's pins. The recipe object itself is outside the model, and no
-trace reaches `Publish`, because the Catalog writes the pending row.
+The refusal (`recipe-upload-refused`), disconnect (`recipe-upload-aborted`) and
+restart (`recipe-upload-restart`) traces are captured live from the assembly
+worker's admission dispatcher during `proofs_check places --module TracePlacesRecipe`.
+Two recipes share a body and have different annexes. The refusal run opens both
+attempts. The restart run kills the worker after the first payload byte reaches
+staging. Each retry must return `Admitted` before the capture writes its trace.
+The worker then installs each closure object, a `Sync` row, and keeps the
+attempt's pins. The disconnect run goes on: the host releases the admitted
+attempt, the second attempt reserves the shared body inside the collection
+fence, and a sweep removes only the abandoned annex. `Refuse` is sampled after
+the host's `Release`, which is what ends the refused attempt's pins. The recipe
+object itself is outside the model, and no trace reaches `Publish`, because the
+Catalog writes the pending row.
 
-Regenerate them from the repository root with a matching native kit.
+For each live capture, `proofs_check places --module TracePlacesRecipe` also
+replays a paired negative control (`recipe-upload-refused-leak`,
+`recipe-upload-aborted-collect`, `recipe-upload-restart-retained`) that mutates
+one post-event row's state (leaking a refused attempt's staging charge,
+collecting a pinned shared key, or retaining pre-crash pins and charge across a
+restart) and checks that TLC stops at that row's depth (`index + 1`).
 
-```sh
-make -sf runtime/hirsel-serving-linux/tests/Makefile upload-traces HIRSEL="$HIRSEL" TRACES=proofs/places/traces
-proofs_check places --module TracePlacesRecipe
-```
-
-The [recorder](../../runtime/hirsel-serving-linux/tests/assembly/record.hirsel)
-projects the three typed objects to `shared`, `left` and `right` in that order.
-Their hashes, kinds and real lengths are in the header. Each staged chunk
-becomes one model byte. The recorder checks that cumulative bytes reach the
-listed length exactly on the last model byte. It preserves event order, real
-chunk sizes, offsets and staging charges. Replay checks reservation and cleanup
-ordering. The worker tests check byte limits.
+The [recorder](recipe_upload_record.hirsel) projects the three typed objects to
+`shared`, `left` and `right` in that order. Their hashes, kinds and real lengths
+are in the header. Each staged chunk becomes one model byte. The recorder checks
+that cumulative bytes reach the listed length exactly on the last model byte. It
+preserves event order, real chunk sizes, offsets and staging charges. Replay
+checks reservation and cleanup ordering. The worker tests check byte limits.
 
 ## Limits
 

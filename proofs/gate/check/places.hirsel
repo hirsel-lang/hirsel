@@ -111,10 +111,279 @@ fn places_traces() -> List[(String, String, List[(String, u64)])] {
             "recipe-model",
             [("recipe-model-collect", 11), ("recipe-model-publish", 16)],
         ),
-        ("PlacesRecipe", "recipe-upload-refused", []),
-        ("PlacesRecipe", "recipe-upload-aborted", []),
-        ("PlacesRecipe", "recipe-upload-restart", []),
     ]
+}
+
+type RecipeUploadSpec {
+    mode: String,
+    trace_name: String,
+    negative_name: String,
+    target_op: String,
+}
+
+fn recipe_upload_specs() -> List[RecipeUploadSpec] {
+    [
+        RecipeUploadSpec(
+            mode: "refused",
+            trace_name: "recipe-upload-refused",
+            negative_name: "recipe-upload-refused-leak",
+            target_op: "Refuse",
+        ),
+        RecipeUploadSpec(
+            mode: "aborted",
+            trace_name: "recipe-upload-aborted",
+            negative_name: "recipe-upload-aborted-collect",
+            target_op: "Collect",
+        ),
+        RecipeUploadSpec(
+            mode: "restart",
+            trace_name: "recipe-upload-restart",
+            negative_name: "recipe-upload-restart-retained",
+            target_op: "Restart",
+        ),
+    ]
+}
+
+fn json_string_items(j: J, key: String) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    for item in items(j, key) {
+        let Str(s) = item else {
+            return Error("expected string entry in \(key)")
+        }
+        list.push(mut out, clone(s))
+    }
+    Ok(take out)
+}
+
+fn parse_recipe_upload_rows(raw: String, label: String) -> Result[List[J], String] {
+    let mut out: List[J] = list.new()
+    let mut at = 0u64
+    let mut line_no = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        line_no = line_no + 1
+        if string.trim(line) == "" {
+            continue
+        }
+        let row = parse_json(line) ?=> |e| "\(label):\(line_no): \(e)"
+        list.push(mut out, take row)
+    }
+    if list.len(out) < 2 {
+        return Error("\(label): expected scenario header and events")
+    }
+    let header = out[0]
+    if text(header, "source") != "implementation" {
+        return Error("\(label): expected source=implementation")
+    }
+    let event_count = list.len(out) - 1
+    if num_at(header, "events") != Some(event_count) {
+        return Error("\(label): header events does not match \(event_count) event rows")
+    }
+    for i in 1u64 .. list.len(out) {
+        let row = out[i]
+        if num_at(row, "index") != Some(i - 1) {
+            return Error("\(label): event row \(i) has wrong index")
+        }
+        if text(row, "op") == "" || !has(row, "state") {
+            return Error("\(label): event row \(i) missing op or state")
+        }
+    }
+    Ok(take out)
+}
+
+fn mutate_recipe_upload_trace(
+    rows: List[J],
+    spec: RecipeUploadSpec,
+) -> Result[(List[J], u64), String] {
+    let mut target: Option[u64] = None
+    for i in 1u64 .. list.len(rows) {
+        if text(rows[i], "op") == spec.target_op {
+            target = Some(i)
+            break
+        }
+    }
+    let Some(idx) = target else {
+        return Error("\(spec.trace_name): missing \(spec.target_op) row for negative control")
+    }
+    let row = rows[idx]
+    let Some(state) = get(row, "state") else {
+        return Error("\(spec.trace_name): missing state at \(spec.target_op) row")
+    }
+    let mutated = if spec.mode == "refused" {
+        let Some(used) = num_at(state, "used") else {
+            return Error("\(spec.trace_name): missing state.used at Refuse row")
+        }
+        if used != 3 {
+            return Error("\(spec.trace_name): expected Refuse state.used == 3, got \(used)")
+        }
+        set_field(row, "state", set_field(state, "used", num(used + 2)))
+    } else if spec.mode == "aborted" {
+        if text(row, "key") != "left" {
+            return Error("\(spec.trace_name): expected Collect key=left")
+        }
+        let durable = json_string_items(state, "durable")?
+        let pins = json_string_items(state, "pins")?
+        if durable != ["shared"] || !list.contains(pins, "shared") {
+            return Error("\(spec.trace_name): unexpected Collect durable/pins state")
+        }
+        let bad_state = set_field(state, "durable", Arr([Str("left")]))
+        set_field(set_field(row, "key", Str("shared")), "state", bad_state)
+    } else if spec.mode == "restart" {
+        let pins = json_string_items(state, "pins")?
+        let Some(used) = num_at(state, "used") else {
+            return Error("\(spec.trace_name): missing state.used at Restart row")
+        }
+        if !list.is_empty(pins) || used != 0 {
+            return Error("\(spec.trace_name): expected empty pins and zero used after Restart")
+        }
+        let bad_state = set_field(set_field(state, "pins", Arr([Str("shared")])), "used", num(2))
+        set_field(row, "state", bad_state)
+    } else {
+        return Error("unknown recipe upload mode: \(spec.mode)")
+    }
+    if render(mutated) == render(row) {
+        return Error("\(spec.negative_name): negative control would change nothing")
+    }
+    let mut broken = clone(rows)
+    broken[idx] = take mutated
+    Ok((take broken, idx - 1))
+}
+
+fn copy_tree(h: Host, src: String, dst: String) -> Result[(), String] waits {
+    let prefix = "\(src)/"
+    let mut walk = std.dir.walk(h.root, Some(clone(src)))
+    while let Some(file) = (std.dir.next(mut walk) ?=> |_| "cannot walk \(src)") {
+        let File = file.kind else {
+            continue
+        }
+        let Some(rel) = string.strip_prefix(file.name, prefix) else {
+            continue
+        }
+        copy_file(h, file.name, "\(dst)/\(rel)")?
+    }
+    Ok(())
+}
+
+fn stage_recipe_upload_capture(h: Host, stage: String) -> Result[String, String] waits {
+    let assembly = "\(stage)/assembly"
+    copy_tree(h, "tools/pack-host/assembly", assembly)?
+    for pkg in [
+        "hirsel-compiler",
+        "hirsel-guest-eval",
+        "hirsel-unicode-text",
+        "hirsel-packed-place",
+        "hirsel-code-admission",
+        "hirsel-read-source",
+        "hirsel-native-archive",
+        "hirsel-source",
+    ] {
+        copy_tree(h, "compiler/\(pkg)", "\(assembly)/\(pkg)")?
+    }
+    for name in ["admission_wire", "admission", "commands", "session", "publication", "durable"] {
+        copy_file(h, "tools/pack-host/host/\(name).hirsel", "\(assembly)/program/\(name).hirsel")?
+    }
+    copy_file(
+        h,
+        "tools/pack-host/host/tests/admission.hirsel", "\(assembly)/program/admission_laws.hirsel",
+    )?
+    let manifest_path = "\(assembly)/program/hirsel.hdata"
+    let manifest = read_text(h, manifest_path)?
+    let mut stripped = string.new()
+    string.push_replaced(
+        mut stripped,
+        manifest,
+        "grants: Some([Dir(\".\"), Clock, Tasks, HostExec, Stdin, Stdout, Stderr]),",
+        "grants: None,",
+    )
+    if stripped == manifest {
+        return Error("expected declared grants in \(manifest_path)")
+    }
+    write_text(h, manifest_path, stripped)?
+    let fixture_src = read_text(h, "tools/pack-host/assembly/program/fixture.hirsel")?
+    let recorder_src = read_text(h, "\(PLACES_DIR)/recipe_upload_record.hirsel")?
+    write_text(h, "\(assembly)/program/entry.hirsel", "\(fixture_src)\n\(recorder_src)")?
+    Ok(assembly)
+}
+
+fn has_staged_byte(h: Host, run_dir: String) -> Result[bool, String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(h.root, mut entries, Some(clone(run_dir))) ?=> |_| "cannot list \(run_dir)"
+    for entry in entries {
+        if !string.starts_with(entry.name, ".work-") {
+            continue
+        }
+        let work_dir = "\(run_dir)/\(entry.name)"
+        let mut files: List[std.dir.Entry] = list.new()
+        std.dir.list(h.root, mut files, Some(clone(work_dir))) ?=> |_| "cannot list \(work_dir)"
+        for file in files {
+            let File = file.kind else {
+                continue
+            }
+            let mut raw: Bytes = list.new()
+            std.file.read(h.root, mut raw, "\(work_dir)/\(file.name)")
+                ?=> |_| "cannot read \(work_dir)/\(file.name)"
+            if list.len(raw) == 1 {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn run_recipe_upload_recorder(
+    h: Host,
+    assembly: String,
+    run_dir: String,
+    arg: String,
+) -> Result[(u64, String), String] waits {
+    let args: List[
+        String,
+    ] = [
+        "run", "\(assembly)/program",
+        "--frozen",
+        "--dir",
+        clone(run_dir),
+        "--grant",
+        "Clock",
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Stdin",
+        "--grant",
+        "Stdout",
+        "--grant",
+        "Stderr",
+        "--",
+        clone(arg),
+    ]
+    let (code, raw) = capture(h, call("hirsel", args, "repo", ""))?
+    let out = string.from_utf8(take raw) ?=> |_| "recipe upload recorder wrote non-UTF-8"
+    Ok((code, take out))
+}
+
+fn capture_recipe_upload_mode(
+    h: Host,
+    assembly: String,
+    mode: String,
+) -> Result[String, String] waits {
+    let run_dir = "\(assembly)/run-\(mode)"
+    make_dir(h, run_dir)?
+    if mode == "restart" {
+        let (crash_code, crash_out) = run_recipe_upload_recorder(h, assembly, run_dir, "crash")?
+        if crash_code != 137 || string.trim(crash_out) != "staged" {
+            return Error(
+                "recipe-upload-restart crash stage exited \(crash_code): \(tail(crash_out, 500))",
+            )
+        }
+        if !has_staged_byte(h, run_dir)? {
+            return Error("recipe-upload-restart crash stage left no 1-byte staged file")
+        }
+    }
+    let (code, out) = run_recipe_upload_recorder(h, assembly, run_dir, mode)?
+    if code != 0 {
+        return Error("recipe-upload-\(mode) capture exited \(code): \(tail(out, 2000))")
+    }
+    Ok(take out)
 }
 
 pub fn places_checks(h: Host, o: Options) -> Result[bool, String] waits {
@@ -142,6 +411,58 @@ pub fn places_checks(h: Host, o: Options) -> Result[bool, String] waits {
                 let from = Some("\(PLACES_DIR)/\(path)")
                 check_model(h, mut runs, module, module, clone(expect), from)?
             }
+        }
+    }
+    let mut staged: Option[String] = None
+    for spec in recipe_upload_specs() {
+        let green_want = want(
+            h,
+            mut c,
+            "TracePlacesRecipe", "tlc/TracePlacesRecipe.cfg/fresh/\(spec.trace_name)",
+        )?
+        let red_want = want(
+            h,
+            mut c,
+            "TracePlacesRecipe", "tlc/TracePlacesRecipe.cfg/fresh/\(spec.negative_name)",
+        )?
+        if !green_want && !red_want {
+            continue
+        }
+        let assembly = match clone(staged) {
+            Some(dir) => dir,
+            None => {
+                let dir = stage_recipe_upload_capture(h, "\(runs.tmp)/upload-capture")?
+                staged = Some(clone(dir))
+                dir
+            },
+        }
+        let raw = capture_recipe_upload_mode(h, assembly, spec.mode)?
+        let rows = parse_recipe_upload_rows(raw, spec.trace_name)?
+        let green_path = "\(runs.tmp)/\(spec.trace_name).ndjson"
+        write_text(h, green_path, raw)?
+        let (broken, planted) = mutate_recipe_upload_trace(rows, spec)?
+        let red_path = "\(runs.tmp)/\(spec.negative_name).ndjson"
+        write_text(h, red_path, ndjson(broken))?
+        if green_want {
+            say(h, "== fresh capture of \(spec.trace_name)")?
+            check_model(
+                h,
+                mut runs,
+                "TracePlacesRecipe",
+                "TracePlacesRecipe",
+                tlc.reached("TraceUnfinished"),
+                Some(green_path),
+            )?
+        }
+        if red_want {
+            check_model(
+                h,
+                mut runs,
+                "TracePlacesRecipe",
+                "TracePlacesRecipe",
+                tlc.refused("TraceUnfinished", Some([planted + 1])),
+                Some(red_path),
+            )?
         }
     }
     finish(h, mut c)
