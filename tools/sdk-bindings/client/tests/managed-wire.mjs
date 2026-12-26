@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {after, test} from 'node:test';
 import {loadRuntime} from '../../../../core/programs/runner/tests/client.mjs';
 import {Frame} from '../protocol/frame.js';
+import './runner-frame-contract.mjs';
 
 const sdk = await loadRuntime();
 after(sdk.dispose);
