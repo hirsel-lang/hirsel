@@ -686,6 +686,7 @@ fn name_text_bounds() {
     assert(wire_is(dotted, full))
     assert(refuses_text(x_text(3, 63, 62)))
     assert(refuses_text("a..b"))
+    assert(refuses_text("a\\046b"))
     assert(refuses_text("a\rb"))
     assert(refuses_text("a\nb"))
     assert(refuses_text(""))
@@ -973,4 +974,140 @@ fn query_round_trips() {
             Error(()) => false,
         },
     )
+}
+
+fn domain(s: String) -> std.dns.Name {
+    let Ok(take n) = std.dns.presentation_name(s) else {
+        fail("bad fixture name")
+    }
+    take n
+}
+
+@test
+fn name_text_and_wire_boundaries() -> Result[(), String] {
+    let mixed = domain("_Foo.Example.")
+    let lower = domain("_foo.example")
+    if !std.dns.equal_names(mixed, lower)
+        || std.dns.normalize_name(mixed) != lower
+        || mixed.wire != b"\x04_Foo\x07Example\x00" {
+        return Error("case or absolute form")
+    }
+    let mut text = string.new()
+    let _ = std.dns.name_text(domain("www\\046this.is.\\131an.example.org."), mut text)
+    if text != "www\\046this.is.\\131an.example.org" || domain(".").wire != b"\x00" {
+        return Error("escaped octet or root")
+    }
+    for bad in ["", "..", ".a", "foo..bar", "a..", "a b", "\\256", "\\11", "\\00x"] {
+        if let Ok(_) = std.dns.presentation_name(bad) {
+            return Error("invalid name accepted")
+        }
+    }
+    let mut label = string.new()
+    string.push_fill(mut label, 'x', 63)
+    let mut long = string.new()
+    for i in 0u64 .. 3 {
+        string.push(mut long, label)
+        string.push(mut long, ".")
+    }
+    string.push_fill(mut long, 'a', 61)
+    let n = domain(long)
+    if list.len(n.wire) != 255 {
+        return Error("maximum name")
+    }
+    string.push(mut label, "x")
+    string.push(mut long, "a")
+    if std.dns.presentation_name(label) != Error(Label)
+        || std.dns.presentation_name(long) != Error(NameLength) {
+        return Error("wire limits")
+    }
+    let mut packet = clone(n.wire)
+    list.append(mut packet, b"\x01z\xc0\x00")
+    let mut d = std.dns.name_decoder()
+    let mut at = 0u64
+    if std.dns.read_packet_name(mut d, packet, mut at, 255, true) != Ok(n)
+        || std.dns.read_packet_name(mut d, packet, mut at, 259, true) != Error(NameLength) {
+        return Error("expanded name length")
+    }
+    Ok(())
+}
+
+@test
+fn rfc1035_compressed_names() -> Result[(), String] {
+    let mut packet = std.list.filled(20, 0u8)
+    list.append(mut packet, b"\x01F\x03ISI\x04ARPA\x00")
+    list.append(mut packet, std.list.filled(8, 0u8))
+    list.append(mut packet, b"\x03FOO\xc0\x14")
+    list.append(mut packet, std.list.filled(18, 0u8))
+    list.append(mut packet, b"\xc0\x1a")
+    list.append(mut packet, std.list.filled(27, 0u8))
+    let mut d = std.dns.name_decoder()
+    let mut at = 20u64
+    if std.dns.read_packet_name(mut d, packet, mut at, 32, true) != Ok(domain("F.ISI.ARPA"))
+        || at != 32 {
+        return Error("first occurrence")
+    }
+    at = 40
+    if std.dns.read_packet_name(mut d, packet, mut at, 46, true) != Ok(domain("FOO.F.ISI.ARPA"))
+        || at != 46 {
+        return Error("label then pointer")
+    }
+    at = 64
+    if std.dns.read_packet_name(mut d, packet, mut at, 66, true) != Ok(domain("ARPA")) || at != 66 {
+        return Error("suffix")
+    }
+    at = 92
+    if std.dns.read_packet_name(mut d, packet, mut at, 93, true) != Ok(std.dns.Name(wire: b"\x00"))
+        || at != 93 {
+        return Error("root")
+    }
+    Ok(())
+}
+
+@test
+fn truncated_reserved_and_cyclic_names() -> Result[(), String] {
+    for bad in [
+        b"\x07example\x03",
+        b"\x07example\x03com",
+        b"\xc0",
+        b"\xc0\x00",
+        b"\x03foo\x03bar\x07example\xc0\x04",
+        b"\x02\xc0\xff\xc0\x01",
+        b"\x07example\x80",
+        b"\x07example\x40",
+        b"\xc0\x02\xc0\x00",
+        // A pointer into the middle of a label is not a suffix boundary.
+        b"\x03foo\x05\x03com\x00\x07example\xc0\x05",
+        b"\x28\x25\x22\x1f\x1c\x19\x16\x13\x10\x0d\x00xxxxxxxxxxxx\xc0\x0a\xc0\x09\xc0\x08\xc0\x07\xc0\x06\xc0\x05\xc0\x04\xc0\x03\xc0\x02\xc0\x01",
+    ] {
+        let mut d = std.dns.name_decoder()
+        let mut at = 0u64
+        if let Ok(_) = std.dns.read_packet_name(mut d, bad, mut at, list.len(bad), true) {
+            return Error("accepted bad label or jump")
+        }
+    }
+    let mut packet: Bytes = b"\x00"
+    let mut d = std.dns.name_decoder()
+    let mut at = 0u64
+    for i in 0u64 .. 128 {
+        if std.dns.read_packet_name(mut d, packet, mut at, list.len(packet), true)
+            != Ok(std.dns.Name(wire: b"\x00")) {
+            return Error("short chain rejected")
+        }
+        list.push(mut packet, 0xc0u8)
+        list.push(
+            mut packet,
+            int.truncate(
+                if i == 0 {
+                    0u64
+                } else {
+                    at - 2
+                },
+            ),
+        )
+    }
+    if std.dns.read_packet_name(mut d, packet, mut at, list.len(packet), true)
+        != Error(PointerLimit) {
+        return Error("pointer budget")
+    }
+    Ok(())
 }

@@ -6,10 +6,16 @@
 ([RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)) through the pooled `std.http_client`
 fetch, and returns the [`std.dns`](dns.md) answer.
 
+For an already encoded packet, `append_get` appends `?dns=` and unpadded
+base64url. `is_dns_message` recognizes the `application/dns-message` media
+type including valid parameters.
+
 ```
 pub type DohError: send = Resolver | Fetch(http_client.FetchError) | Status(u16)
     | ContentType | TooLarge | Dns(dns.Error) | Mismatch
 pub const MAX_RESPONSE: u64 = 65535
+pub fn append_get(packet: Bytes, mut out: String)
+pub fn is_dns_message(text: Bytes) -> bool
 pub fn request_url(resolver: String, n: dns.Name, kind: dns.RrType, mut out: String) -> Result[u64, DohError]
 pub fn check(status: u16, content_type: Option[Bytes], body: Bytes, n: dns.Name, kind: dns.RrType) -> Result[dns.Answer, DohError]
 pub fn check_wire(status: u16, content_type: Option[Bytes], take body: Bytes, n: dns.Name, kind: dns.RrType, limits: dns.WireLimits) -> Result[dns.WireAnswer, DohError]

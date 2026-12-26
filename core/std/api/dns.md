@@ -29,7 +29,16 @@ pub type Error: send = NameText | Short | TooLarge | Counts | Label | NameLength
     | CnameLimit | CnameLoop | FrameLength | TruncatedStream | ConfigValue | ResolverLine(u64)
 pub const MAX_MESSAGE: u64 = 65535
 pub const MAX_POINTERS: u64 = 127
+pub type NameError: key + send = Text | Short | Label | NameLength | Pointer | PointerLimit
 pub fn name(text: String) -> Result[Name, Error]
+pub fn presentation_name(text: String) -> Result[Name, NameError]
+pub fn normalize_name(n: Name) -> Name
+pub fn equal_names(a: Name, b: Name) -> bool
+pub fn checked_wire(n: Name) -> Result[View[Bytes], NameError] in n noalloc
+pub opaque type NameDecoder
+pub fn name_decoder() -> NameDecoder
+pub fn read_packet_name(mut d: NameDecoder, packet: Bytes, mut at: u64, end: u64, compressed: bool) -> Result[Name, NameError]
+pub fn register_opaque(mut d: NameDecoder, start: u64, end: u64)
 pub fn name_text(n: Name, mut out: String) -> u64
 pub fn encode_query(n: Name, kind: RrType, id: u16, edns: Option[u16], mut out: Bytes) -> u64
 pub fn encode_rdata(data: Rdata, mut out: Bytes) -> Result[u64, Error]
@@ -74,16 +83,26 @@ unknown and private-use codes. `type_code` returns the number. Code 0, OPT (41),
 
 ## Names
 
-A `Name` holds the uncompressed wire form, length-prefixed labels and the root's zero byte,
-with ASCII `A` to `Z` folded to lower case. DNS compares names without regard to ASCII
-case ([RFC 4343](https://www.rfc-editor.org/rfc/rfc4343)), so structural `==` on `Name`
-is name equality.
+A `Name` holds length-prefixed labels followed by a zero byte. Structural
+equality compares those bytes exactly. The resolver and `name` fold ASCII
+letters to lower case. Use `equal_names` for case-insensitive comparison
+([RFC 4343](https://www.rfc-editor.org/rfc/rfc4343)) and `normalize_name`
+before using a case-preserving name as a resolver input or map key.
 
 - `name(text)` reads dotted text with an optional final dot. Each label is 1 to 63 bytes
   of ASCII letters, digits, `-` and `_`, so `_acme-challenge.example.com` and its kin
   parse. The wire form is at most 255 bytes. `.` alone is the root. Anything else is
   `NameText`. Use A-labels for
   internationalized names; the module does no IDNA mapping.
+- `presentation_name` preserves case and also accepts decimal octet escapes
+  such as `\046`. `checked_wire` borrows the uncompressed bytes after checking
+  label and name lengths, the terminating root and absence of trailing data.
+- Start a fresh `name_decoder()` per packet. `read_packet_name` preserves case,
+  reads within `[at, end)` and advances past the in-place bytes only on success.
+  Set `compressed` to false for fields that forbid pointers. Pointers may target
+  earlier label boundaries or a range of unparsed RDATA supplied to
+  `register_opaque` in packet order. Each jump lowers the read ceiling to the
+  start of the previous segment. The limit is 127 jumps per name.
 - `name_text(n, mut out)` appends the labels joined by `.`, without the final dot, the root
   as `.`. A label byte outside letters, digits, `-` and `_` is written `\DDD`, three decimal
   digits ([RFC 1035 §5.1](https://www.rfc-editor.org/rfc/rfc1035#section-5.1)). It returns

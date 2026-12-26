@@ -1,0 +1,361 @@
+pub type NameError: key + send = Text | Short | Label | NameLength | Pointer | PointerLimit
+
+fn label_byte(b: u8) -> bool noalloc {
+    if b >= 128 {
+        return false
+    }
+    let mask = if b < 64 {
+        0x03ff200000000000u64
+    } else {
+        0x07fffffe87fffffeu64
+    }
+    ((mask >> int.widen(b & 63)) & 1) != 0
+}
+
+/// Parse an ordinary resolver name, folding ASCII and rejecting escapes.
+pub fn name(text: String) -> Result[Name, Error] {
+    let Ok(take parsed) = parse_name(text, ResolverName) else {
+        return Error(NameText)
+    }
+    let mut result = take parsed
+    http1.fold_ascii(mut result.wire)
+    Ok(take result)
+}
+
+/// Preserve case, accepting a final dot, root "." and decimal escapes for arbitrary octets.
+pub fn presentation_name(text: String) -> Result[Name, NameError] {
+    parse_name(text, PresentationName)
+}
+
+type NameSyntax: key = ResolverName | PresentationName
+
+fn parse_name(text: String, syntax: NameSyntax) -> Result[Name, NameError] {
+    let data = string.as_bytes(text)
+    let n = list.len(data)
+    if n == 1 && data[0] == b'.' {
+        return Ok(Name(wire: b"\x00"))
+    }
+    if n == 0 || n > 1016 || (syntax == ResolverName && n >= MAX_NAME) {
+        return Error(Text)
+    }
+    let mut wire: Bytes = list.with_capacity(order.min(MAX_NAME, n + 2))
+    let mut i = 0u64
+    while i < n {
+        let label_start = i
+        let limit = order.min(n, label_start + MAX_LABEL + 1)
+        while i < limit && label_byte(data[i]) {
+            i += 1
+        }
+        let run = i - label_start
+        if run > MAX_LABEL {
+            return Error(Label)
+        }
+        if i == n || data[i] == b'.' {
+            if run == 0 {
+                return Error(Text)
+            }
+            if list.len(wire) + 1 + run >= MAX_NAME {
+                return Error(NameLength)
+            }
+            list.push(mut wire, int.truncate(run))
+            list.append(mut wire, list.slice(data, label_start, i))
+            i += 1
+            continue
+        }
+        if syntax == ResolverName || data[i] != b'\\' {
+            return Error(Text)
+        }
+        let start = list.len(wire)
+        list.push(mut wire, 0u8)
+        if run > 0 {
+            list.append(mut wire, list.slice(data, label_start, i))
+        }
+        while i < n && data[i] != b'.' {
+            let b = data[i]
+            i += 1
+            if label_byte(b) {
+                list.push(mut wire, b)
+            } else if b == b'\\' && i + 3 <= n {
+                let mut value = 0u16
+                for j in i .. i + 3 {
+                    if !int.is_ascii_digit(data[j]) {
+                        return Error(Text)
+                    }
+                    value = value * 10 + int.widen(data[j] - b'0')
+                }
+                if value > 255 {
+                    return Error(Text)
+                }
+                list.push(mut wire, int.truncate(value))
+                i += 3
+            } else {
+                return Error(Text)
+            }
+            if list.len(wire) - start > MAX_LABEL + 1 {
+                return Error(Label)
+            }
+        }
+        let length = list.len(wire) - start - 1
+        if length == 0 {
+            return Error(Text)
+        }
+        if list.len(wire) >= MAX_NAME {
+            return Error(NameLength)
+        }
+        wire[start] = int.truncate(length)
+        i += 1
+    }
+    list.push(mut wire, 0u8)
+    Ok(Name(wire: take wire))
+}
+
+/// Fold ASCII letters for use as a resolver name or case-insensitive map key.
+pub fn normalize_name(n: Name) -> Name {
+    let mut wire = clone(n.wire)
+    http1.fold_ascii(mut wire)
+    Name(wire: take wire)
+}
+
+pub fn equal_names(a: Name, b: Name) -> bool noalloc {
+    http1.equal_ascii(a.wire, b.wire)
+}
+
+/// Appends the labels joined by '.', without the final dot, the root as ".".
+/// A byte outside letters, digits, '-' and '_' is written \DDD. Returns the
+/// bytes appended. Alloc: GROWTH of out. Cost: O(wire length).
+pub fn name_text(n: Name, mut out: String) -> u64 {
+    let before = string.byte_len(out)
+    if list.len(n.wire) <= 1 {
+        string.push(mut out, ".")
+        return string.byte_len(out) - before
+    }
+    string.reserve(mut out, list.len(n.wire) - 2)
+    let mut at = 0u64
+    while at < list.len(n.wire) && n.wire[at] != 0 {
+        if at != 0 {
+            string.push(mut out, ".")
+        }
+        let end = at + 1 + int.widen(n.wire[at])
+        at += 1
+        while at < end {
+            let start = at
+            while at < end && label_byte(n.wire[at]) {
+                at += 1
+            }
+            if at > start {
+                string.push(mut out, option.unwrap(string.view_utf8(list.slice(n.wire, start, at))))
+            }
+            if at < end {
+                string.push(mut out, "\\")
+                string.push_uint(mut out, int.widen(n.wire[at]), 10, 3, '0')
+                at += 1
+            }
+        }
+    }
+    string.byte_len(out) - before
+}
+
+type Region {
+    start: u64,
+    end: u64
+}
+
+/// Start a fresh index for each packet. Only complete earlier names and
+/// registered opaque regions can supply suffixes.
+pub opaque type NameDecoder {
+    labels: Inline[u64, 8],
+    overflow: List[u64],
+    opaque_regions: List[Region]
+}
+
+pub fn name_decoder() -> NameDecoder {
+    NameDecoder(labels: [0; 8], overflow: list.new(), opaque_regions: list.new())
+}
+
+fn mark_label(mut d: NameDecoder, at: u64) {
+    let word = at >> 6
+    let bit = 1u64 << (at & 63)
+    if word < 8 {
+        d.labels[word] |= bit
+    } else {
+        let index = word - 8
+        let count = list.len(d.overflow)
+        if index >= count {
+            list.fill(mut d.overflow, index + 1 - count, 0)
+        }
+        d.overflow[index] |= bit
+    }
+}
+
+fn has_label(d: NameDecoder, at: u64) -> bool noalloc {
+    let word = at >> 6
+    let bit = 1u64 << (at & 63)
+    if word < 8 {
+        return (d.labels[word] & bit) != 0
+    }
+    let index = word - 8
+    index < list.len(d.overflow) && (d.overflow[index] & bit) != 0
+}
+
+/// Let later pointers target [start, end), RDATA of a type the caller cannot
+/// parse and that may hold names. Regions must arrive in packet order.
+pub fn register_opaque(mut d: NameDecoder, start: u64, end: u64) {
+    if start < end {
+        list.push(mut d.opaque_regions, Region(start, end))
+    }
+}
+
+fn ends_by(r: Region, target: u64) -> bool noalloc {
+    r.end <= target
+}
+
+// Return the exclusive bound for a name starting at an allowed pointer target.
+fn target_end(d: NameDecoder, target: u64, segment: u64) -> Option[u64] {
+    if has_label(d, target) {
+        return Some(segment)
+    }
+    if list.is_empty(d.opaque_regions) {
+        return None
+    }
+    let lo = list.partition_point(d.opaque_regions, target, ends_by)
+    if lo == list.len(d.opaque_regions) || d.opaque_regions[lo].start > target {
+        return None
+    }
+    Some(order.min(segment, d.opaque_regions[lo].end))
+}
+
+// Locate the root or pointer ending one physical run of labels.
+fn segment_end(packet: Bytes, start: u64, end: u64, prefix: u64) -> Result[u64, NameError] noalloc {
+    let mut pos = start
+    while pos < end {
+        let size: u64 = int.widen(packet[pos])
+        if size == 0 || size >= 192 {
+            if size != 0 && pos + 2 > end {
+                return Error(Short)
+            }
+            return Ok(pos)
+        }
+        if size > MAX_LABEL {
+            return Error(Label)
+        }
+        pos += size + 1
+        if pos > end {
+            return Error(Short)
+        }
+        if prefix + (pos - start) >= MAX_NAME {
+            return Error(NameLength)
+        }
+    }
+    Error(Short)
+}
+
+/// Borrow a structurally valid uncompressed name, including exactly one terminating root.
+pub fn checked_wire(n: Name) -> Result[View[Bytes], NameError] in n noalloc {
+    let end = list.len(n.wire)
+    let pos = segment_end(n.wire, 0, end, 0)?
+    if n.wire[pos] != 0 {
+        return Error(Pointer)
+    }
+    if pos + 1 != end {
+        return Error(Label)
+    }
+    Ok(view n.wire)
+}
+
+// The resolver accepts backward jumps anywhere in the packet. An indexed
+// reader additionally bounds each suffix by its previously decoded region.
+fn expand_name(
+    packet: Bytes,
+    mut at: u64,
+    end: u64,
+    index: Option[View[NameDecoder]],
+    compressed: bool,
+    mut wire: Bytes,
+) -> Result[(), NameError] {
+    let mut start = at
+    let mut limit = end
+    let mut jumps = 0u64
+    loop {
+        let pos = segment_end(packet, start, limit, list.len(wire))?
+        if packet[pos] == 0 {
+            list.append(mut wire, list.slice(packet, start, pos + 1))
+            if jumps == 0 {
+                at = pos + 1
+            }
+            return Ok(())
+        }
+        let high: u64 = int.widen(packet[pos] & 63)
+        let target = (high << 8) | int.widen(packet[pos + 1])
+        if !compressed || target >= pos {
+            return Error(Pointer)
+        }
+        if let Some(d) = index {
+            if target >= start {
+                return Error(Pointer)
+            }
+            let Some(bound) = target_end(d, target, start) else {
+                return Error(Pointer)
+            }
+            limit = bound
+        } else {
+            limit = list.len(packet)
+        }
+        jumps += 1
+        if jumps > MAX_POINTERS {
+            return Error(PointerLimit)
+        }
+        if jumps == 1 {
+            at = pos + 2
+        }
+        if pos > start {
+            list.append(mut wire, list.slice(packet, start, pos))
+        }
+        start = target
+    }
+}
+
+/// Read a case-preserving name within [at, end). Only successful reads advance
+/// the cursor and register boundaries. For fields such as SVCB forbid compression.
+pub fn read_packet_name(
+    mut d: NameDecoder,
+    packet: Bytes,
+    mut at: u64,
+    end: u64,
+    compressed: bool,
+) -> Result[Name, NameError] {
+    if end > list.len(packet) || end > MAX_MESSAGE || at >= end {
+        return Error(Short)
+    }
+    let mut next = at
+    let mut wire: Bytes = list.new()
+    expand_name(packet, mut next, end, Some(view d), compressed, mut wire)?
+    while at < next && at < 16384 {
+        mark_label(mut d, at)
+        at += 1 + int.widen(packet[at])
+    }
+    at = next
+    Ok(Name(wire: take wire))
+}
+
+fn read_labels(m: Bytes, mut at: u64, end: u64, over: Error, mut wire: Bytes) -> Result[(), Error] {
+    list.clear(mut wire)
+    let start = at
+    if let Error(e) = expand_name(m, mut at, end, None, true, mut wire) {
+        return Error(
+            match e {
+                Short => if at == start {
+                    over
+                } else {
+                    Short
+                },
+                Label => Label,
+                Pointer => Pointer,
+                PointerLimit => PointerLimit,
+                NameLength => NameLength,
+                Text => NameText,
+            },
+        )
+    }
+    http1.fold_ascii(mut wire)
+    Ok(())
+}
