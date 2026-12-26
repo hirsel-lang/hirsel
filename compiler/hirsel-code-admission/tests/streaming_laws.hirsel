@@ -2,6 +2,155 @@
 // compiler/hirsel-code-admission, exercising streaming_chain.check_inventory_data,
 // Native Tasks + channels, bound-bytes isolation, and canonical admission.
 
+fn sc_layout_changes(raw: Bytes, shapes: List[u32], warm: LayoutMemo) -> Result[(), String] {
+    let mut d = debit(sc_control_limits(), [0; 32])
+    let mut body = result.unwrap(decode_body(raw, mut d))
+    let plain = result.unwrap(abi_type_closure(raw, body.module, 0, mut d))
+    let mut memo = clone(warm)
+    for local in [0u64, 1u64, 23u64, 47u64] {
+        for drop in [false, true] {
+            let mut hooks = empty_hooks()
+            if drop {
+                hooks.drop = Some(0)
+            } else {
+                hooks.clone = Some(0)
+            }
+            body.module.tables.shapes[local].hooks = clone(hooks)
+            let changes: List[Hook] = [Hook(local: int.truncate(local), functions: take hooks)]
+            let mask = layout_hooks(shapes, changes)
+            let want = result.unwrap(abi_type_closure(raw, body.module, 0, mut d))
+            let got = result
+                .unwrap(member_layout(raw, body.module, 0, 100, shapes, mask, mut memo, mut d))
+            assert(got == want && got != plain)
+            body.module.tables.shapes[local].hooks = empty_hooks()
+            assert(
+                result.unwrap(member_layout(raw, body.module, 0, 101, shapes, 0, mut memo, mut d))
+                    == plain,
+            )
+        }
+    }
+    for room in [0u64, 127u64, 128u64, 256u64, 1024u64, 2048u64] {
+        let mut a = clone(d)
+        a.limits.decoded_bytes = a.decoded + room
+        let mut b = clone(a)
+        let Error(cold) = abi_type_closure(raw, body.module, 0, mut a) else {
+            return Error("cold limit")
+        }
+        let Error(hit) = member_layout(raw, body.module, 0, 102, shapes, 0, mut memo, mut b) else {
+            return Error("warm limit")
+        }
+        assert(publication_error(cold) == publication_error(hit) && a.decoded == b.decoded)
+    }
+    let mut changed = clone(raw)
+    let last = body.module.tables.instances[0].wire.refs[0].start - 2
+    changed[last] = changed[last] ^ 1
+    let layout = scoped fn(
+        data: Bytes,
+        m: Module,
+        id: u32,
+        mut budget: Debit,
+    ) -> Result[Inline[u8, 32], AdmissionError] {
+        member_layout(data, m, id, 103, shapes, 0, mut memo, mut budget)
+    }
+    let mut other = clone(d)
+    let Error(Malformed(cold)) = decode_body(changed, mut d) else {
+        return Error("cold claim")
+    }
+    let Error(Malformed(hit)) = decode_body_with(changed, layout, mut other) else {
+        return Error("warm claim")
+    }
+    assert(cold == hit && std.string.contains(hit, "closure hash 0 differs"))
+    Ok(())
+}
+
+@test
+fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
+    let mut fixture = sc_chain_fixture(1)
+    let mut store: Map[Key, Bytes] = map.new()
+    let (packs, pairs) = sc_pack_chunks(mut store, fixture.items, 40)
+    fixture.recipe.packs = take packs
+    fixture.recipe.bodies = take pairs
+    let root = sc_put_object(mut store, 3, sc_encode_recipe(fixture.recipe)).hash
+    let limits = sc_control_limits()
+    let frame = result.unwrap(sc_bundle_from_store(store, root, limits))
+    let mut d = debit(limits, root)
+    let c = result.unwrap(decode_recipe_bundle(take frame, mut d))
+    let mut run = clone(d)
+    let mut seen = 0u64
+    let read = scoped fn(i: u64, raw: Bytes, body: DecodedBody) {
+        assert(i == seen && list.len(body.module.tables.shapes) == 48)
+        assert(result.unwrap(object_hash(0, raw)) == c.recipe.bodies[i].body.hash)
+        seen += 1
+    }
+    let mut reuse = PackHandoff(room: limits.decoded_bytes, rows: [])
+    let entry = project_with_packs(c, [], read, mut reuse, mut run) ?=> |e| publication_error(e)
+    assert(seen == 40 && entry.main_body == fixture.entry && list.len(entry.exports[0]) == seen)
+    assert(list.len(reuse.rows) == 1 && reuse.rows[0].digest == c.recipe.packs[0].hash)
+    let g = result.unwrap(group_index(c, mut d))
+    let foreign = result.unwrap(foreign_index(c.recipe, mut d))
+    let mut values = result.unwrap(value_index(c, mut d))
+    let p = view reuse.rows[0].pack
+    let mut memo = layout_memo()
+    let mut late = Deferred(engine: None, wf: None, bound_wf: None, value: None, surplus: None)
+    for i in 0u64 .. seen {
+        let item = view p.bodies[i]
+        let pair = view c.recipe.bodies[i]
+        let raw = result.unwrap(unpack_body(p, i, pair.body, mut d))
+        let Ok(annex) = packed_annex(p, i, pair.annex) else {
+            return Error("annex")
+        }
+        let mut other = clone(d)
+        let mut fresh = layout_memo()
+        let cold = result
+            .unwrap(summarize_pair(
+            c.recipe,
+            g,
+            foreign,
+            i,
+            raw,
+            annex,
+            pair,
+            [],
+            [],
+            mut fresh,
+            mut values,
+            unread,
+            mut late,
+            mut other,
+        ))
+        let warm = result
+            .unwrap(summarize_pair(
+            c.recipe,
+            g,
+            foreign,
+            i,
+            raw,
+            annex,
+            pair,
+            item.shapes,
+            item.hooks,
+            mut memo,
+            mut values,
+            unread,
+            mut late,
+            mut d,
+        ))
+        assert(
+            same_id(cold.abi.identity, warm.abi.identity)
+                && cold.abi.signature == warm.abi.signature,
+        )
+        assert(other.decoded == d.decoded && other.slots == d.slots && other.members == d.members)
+        let pool: u64 = int.widen(item.shapes[0])
+        assert(fresh.ids[0] == 1 && fresh.owners[0] == i)
+        assert(memo.ids[pool % 64] == pool + 1 && memo.owners[pool % 64] == 0)
+        if i == 1 {
+            sc_layout_changes(raw, item.shapes, memo)?
+        }
+        d.decoded -= list.len(raw)
+    }
+    Ok(())
+}
+
 // --- Law 1: Concurrent pack readers share one decoded chunk ---
 
 type PackCacheCmd: send = LoadPack(Sender[(u64, Bytes, Bytes)]) | ClearPack(Sender[()]) | StopPack

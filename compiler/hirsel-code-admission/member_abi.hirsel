@@ -25,39 +25,132 @@ type AbiCursor {
     offset: u64,
 }
 
-// A layout hash depends only on the current module and root. Reuse it
-// only when the same walk is known to fit in the remaining budget.
-// Otherwise rerun the walk to preserve the first failing debit exactly.
+type LayoutHash = scoped fn(Bytes, Module, u32, mut Debit) -> Result[Inline[u8, 32], AdmissionError]
+
 type LayoutMemo {
     ids: Inline[u64, 64],
-    max_start: Inline[u64, 64],
+    required: Inline[u64, 64],
     hashes: Inline[DigestKey, 64],
+    owners: Inline[u64, 64],
+    dependencies: Inline[u64, 64],
 }
 
 fn layout_memo() -> LayoutMemo {
-    LayoutMemo(ids: [0; 64], max_start: [0; 64], hashes: [(0u64, 0u64, 0u64, 0u64); 64])
+    LayoutMemo(
+        ids: [0; 64],
+        required: [0; 64],
+        hashes: [(0u64, 0u64, 0u64, 0u64); 64],
+        owners: [0; 64],
+        dependencies: [0; 64],
+    )
 }
 
 fn layout_hash(raw: Bytes, m: Module, id: u32, mut memo: LayoutMemo, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
-    let root: u64 = int.widen(id)
-    let i = root%64
-    if memo.ids[i] == root+1 && memo.max_start[i] >= d.decoded { return Ok(digest_bytes(memo.hashes[i])) }
+    member_layout(raw, m, id, 0, [], 0, mut memo, mut d)
+}
+
+fn layout_bit(pool: u32) -> u64 {
+    let id: u64 = int.widen(pool)
+    1u64 << (id % 64)
+}
+
+fn layout_hooks(shapes: List[u32], hooks: List[Hook]) -> u64 {
+    let mut mask = 0u64
+    for hook in hooks {
+        if option.is_some(hook.functions.drop) || option.is_some(hook.functions.clone) {
+            mask = mask | layout_bit(shapes[int.widen(hook.local)])
+        }
+    }
+    mask
+}
+
+// unpack_body maps every pool reference to the same local row throughout
+// a member. Closure numbering erases those local ids. Only drop and clone
+// hooks can change a kind-zero layout within a pack. A mask collision
+// conservatively forces another walk, as does a tight decode budget.
+fn member_layout(
+    raw: Bytes,
+    m: Module,
+    id: u32,
+    owner: u64,
+    shapes: List[u32],
+    hooks: u64,
+    mut memo: LayoutMemo,
+    mut d: Debit,
+) -> Result[Inline[u8, 32], AdmissionError] {
+    let root: u64 = if list.is_empty(shapes) {
+        int.widen(id)
+    } else {
+        int.widen(shapes[int.widen(id)])
+    }
+    let i = root % 64
+    let available = d.limits.decoded_bytes - d.decoded
+    if memo.ids[i] == root + 1
+        && memo.required[i] <= available
+        && (
+            memo.owners[i] == owner
+                || (memo.dependencies[i] != 0 && (memo.dependencies[i] & hooks) == 0)
+        ) {
+        return Ok(digest_bytes(memo.hashes[i]))
+    }
     let held = d.decoded
-    let h = closure_digest(raw, m, id, 0, mut d)?
+    let c = number_closure(m, id, 0, mut d)?
+    let h = closure_digest(raw, m, c, mut d)?
+    let mut dependencies = 0u64
+    if !list.is_empty(shapes) {
+        for local in c.shapes.ids {
+            dependencies = dependencies | layout_bit(shapes[int.widen(local)])
+        }
+        if (dependencies & hooks) != 0 {
+            dependencies = 0
+        }
+    }
     // The walk only releases replaced capacities. Each replacement is
     // at least as large as its predecessor, so even during growth at most
     // twice the retained bytes were simultaneously charged.
-    let retained = d.decoded-held
+    let retained = d.decoded - held
     d.decoded = held
-    memo.ids[i] = root+1
-    memo.max_start[i] = if retained <= (d.limits.decoded_bytes-held)/2 { d.limits.decoded_bytes-retained*2 } else { held }
+    memo.ids[i] = root + 1
+    memo.owners[i] = owner
+    memo.dependencies[i] = dependencies
+    memo.required[i] = if retained <= available / 2 {
+        retained * 2
+    } else {
+        available
+    }
     memo.hashes[i] = digest_key(h)
     Ok(h)
 }
 
+fn expanded_signature(
+    raw: Bytes,
+    m: Module,
+    id: u32,
+    factory: bool,
+    mut memo: LayoutMemo,
+    mut d: Debit,
+) -> Result[Inline[u8, 32], AdmissionError] {
+    let layout = scoped fn(
+        data: Bytes,
+        module: Module,
+        ty: u32,
+        mut debit: Debit,
+    ) -> Result[Inline[u8, 32], AdmissionError] {
+        layout_hash(data, module, ty, mut memo, mut debit)
+    }
+    signature_with(raw, m, id, factory, layout, mut d)
+}
+
 // The ABI substitutes nested signatures and pointees for their local
 // indices. Expand iteratively under the debit even on a highly shared DAG.
-fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut memo: LayoutMemo, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
+fn signature_with(
+    raw: Bytes,
+    m: Module,
+    id: u32,
+    factory: bool,
+    layout: LayoutHash,
+    mut d: Debit,
+) -> Result[Inline[u8, 32], AdmissionError] {
     let held = d.decoded
     let mut stack: List[AbiCursor] = list.new()
     let mut g = growth()
@@ -90,7 +183,7 @@ fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut memo: L
         reserve_rows(mut d, mut g, 1, 32)?
         list.push(mut stack, AbiCursor(signature: cursor.signature, id: cursor.id, next: cursor.next+1, offset: link.end))
         if link.kind == LayoutRef {
-            let hash = layout_hash(raw, m, link.id, mut memo, mut d)?
+            let hash = layout(raw, m, link.id, mut d)?
             wide_data(mut out, inline.as_list(hash), mut d)?
         } else if link.kind == PointeeRef || link.kind == SignatureRef {
             reserve_rows(mut d, mut g, 1, 32)?
@@ -104,10 +197,16 @@ fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut memo: L
     Ok(h)
 }
 
-fn contract(raw: Bytes, m: Module, id: u64, mut memo: LayoutMemo, mut d: Debit) -> Result[Contract, AdmissionError] {
+fn contract(
+    raw: Bytes,
+    m: Module,
+    id: u64,
+    layout: LayoutHash,
+    mut d: Debit,
+) -> Result[Contract, AdmissionError] {
     let f = view m.functions[id]
     let key = view m.tables.instances[int.widen(f.instance)].identity
-    let h = expanded_signature(raw, m, f.signature, false, mut memo, mut d)?
+    let h = signature_with(raw, m, f.signature, false, layout, mut d)?
     Ok(Contract(identity: clone(key), signature: h))
 }
 
@@ -135,7 +234,15 @@ pub fn function_identity(raw: Bytes, m: Module, function: u64) -> Result[Identit
     Ok(clone(m.tables.instances[int.widen(m.functions[function].instance)].identity))
 }
 
-fn summarize(r: Recipe, raw: Bytes, annex: Bytes, body: DecodedBody, mut late: Deferred, mut d: Debit) -> Result[BodySummary, AdmissionError] {
+fn summarize(
+    r: Recipe,
+    raw: Bytes,
+    annex: Bytes,
+    body: DecodedBody,
+    layout: LayoutHash,
+    mut late: Deferred,
+    mut d: Debit,
+) -> Result[BodySummary, AdmissionError] {
     let m = view body.module
     let a = decode_annex(annex, m, mut d)?
     if list.is_empty(body.constants) {
@@ -147,8 +254,7 @@ fn summarize(r: Recipe, raw: Bytes, annex: Bytes, body: DecodedBody, mut late: D
             }
         }
     }
-    let mut memo = layout_memo()
-    let root = contract(raw, m, 0, mut memo, mut d)?
+    let root = contract(raw, m, 0, layout, mut d)?
     let f = view m.functions[0]
     let Some(local) = view f.body else { return Error(noncanonical_in(m, 0, "it has no body")) }
     let mut called = filled(list.len(m.functions), 0)
@@ -159,7 +265,7 @@ fn summarize(r: Recipe, raw: Bytes, annex: Bytes, body: DecodedBody, mut late: D
     let mut used: Bytes = list.new()
     for id in body.external {
         let index: u64 = int.widen(id)
-        let slot = contract(raw, m, index, mut memo, mut d)?
+        let slot = contract(raw, m, index, layout, mut d)?
         list.push(mut slots, PreparedSlot(identity: clone(slot.identity), binding: CallableSlot(signature: slot.signature, function: id)))
         list.push(mut used, called[index])
     }
