@@ -252,11 +252,22 @@ pub fn hirsel_core_provide_stderr(ctx: u64, n: u64, size: u64, site: u64) -> Out
 }
 
 @private_kernel
+fn lock_calls(ctx: u64) noalloc {
+    if ctx != 0 { lock(rt.borrow(Context, ctx).root + rt.offset_of(Context, providers_lock)) }
+}
+
+@private_kernel
+fn unlock_calls(ctx: u64) noalloc {
+    if ctx != 0 { unlock(rt.borrow(Context, ctx).root + rt.offset_of(Context, providers_lock)) }
+}
+
+@private_kernel
 pub fn hirsel_core_port_next(ctx: u64, served: u64, site: u64) -> Outcome noalloc {
     let p = pin_held(ctx, served, 5)
     if p == 0 { no_hand(ctx, served, site) } else {
+        lock_calls(ctx)
         let port = rt.borrow_mut(Cell, p)
-        let at = port.port.pending
+        let at = if port.header.closed == 0 { port.port.pending } else { 0 }
         let mut id = 0
         if at != 0 {
             let row = rt.borrow_mut(RequestRow, at)
@@ -266,18 +277,19 @@ pub fn hirsel_core_port_next(ctx: u64, served: u64, site: u64) -> Outcome noallo
             row.next = port.port.held
             port.port.held = at
         }
+        unlock_calls(ctx)
         unpin_cell(ctx, p)
         success(id, if at == 0 { 0 } else { 1 })
     }
 }
 
+// The caller holds lock_calls until it is done with the row: the row lies on
+// its client's stack, and only that lock keeps the client from unwinding.
 @private_kernel
 fn call_link(ctx: u64, served: u64, id: u64) -> u64 noalloc {
     let mut found = 0
     let live = ctx != 0 && id != 0
-    let root = if live { rt.borrow(Context, ctx).root } else { 0 }
-    if live { lock(root + rt.offset_of(Context, providers_lock)) }
-    let mut p = if live { rt.borrow(Context, root).providers } else { 0 }
+    let mut p = if live { rt.borrow(Context, rt.borrow(Context, ctx).root).providers } else { 0 }
     while p != 0 && found == 0 {
         let port = rt.borrow(Cell, p)
         if port.header.family == 0x636f7265 && port.header.closed == 0 && port.header.kind >= 5 && port.header.kind <= 9 && (served == 0 || port.header.hand == served) {
@@ -287,40 +299,51 @@ fn call_link(ctx: u64, served: u64, id: u64) -> u64 noalloc {
         }
         p = port.header.next
     }
-    if live { unlock(root + rt.offset_of(Context, providers_lock)) }
     found
 }
 
 @private_kernel
 pub fn hirsel_core_call_word(ctx: u64, id: u64, i: u64, site: u64) -> Outcome noalloc {
+    lock_calls(ctx)
     let link = call_link(ctx, 0, id)
-    if link == 0 { refused(ctx, site) } else {
-        let base = rt.load64(link) + rt.offset_of(RequestRow, payload) + rt.offset_of(CallPayload, words)
-        success(if i < 9 { rt.load64(base + 8 * i) } else { 0 }, 0)
+    let mut word = 0
+    if link != 0 && i < 9 {
+        word = rt.load64(rt.load64(link) + rt.offset_of(RequestRow, payload) + rt.offset_of(CallPayload, words) + 8 * i)
     }
+    unlock_calls(ctx)
+    if link == 0 { refused(ctx, site) } else { success(word, 0) }
 }
 
 @private_kernel
 pub fn hirsel_core_call_secret(ctx: u64, id: u64, i: u64, site: u64) -> Outcome noalloc {
+    lock_calls(ctx)
     let link = call_link(ctx, 0, id)
-    if link == 0 { refused(ctx, site) } else {
-        let row = rt.borrow(RequestRow, rt.load64(link))
-        if i != 0 || row.reply.secret == 0 { refused(ctx, site) } else { success(row.reply.secret, 0) }
-    }
+    let secret = if link == 0 { 0 } else { rt.borrow(RequestRow, rt.load64(link)).reply.secret }
+    unlock_calls(ctx)
+    if i != 0 || secret == 0 { refused(ctx, site) } else { success(secret, 0) }
 }
 
 @private_kernel
 pub fn hirsel_core_call_payload_prefix(ctx: u64, id: u64, field: u64, max: u64, out: u64, site: u64) -> Outcome noalloc {
-    let link = call_link(ctx, 0, id)
-    if link == 0 || out == 0 || field != 0 { refused(ctx, site) } else {
-        let row = rt.borrow(RequestRow, rt.load64(link))
-        let count = if max < row.payload.length { max } else { row.payload.length }
+    if out == 0 || field != 0 { refused(ctx, site) } else {
         let len = rt.load64(out + 8)
         let cap = rt.load64(out + 16)
-        if len > cap { refused(ctx, site) } else if count > cap - len { no_room(ctx, site, count, cap - len) } else {
-            rt.copy(rt.load64(out) + len, row.payload.data, count)
+        let mut length = 0
+        let mut count = 0
+        lock_calls(ctx)
+        let link = call_link(ctx, 0, id)
+        if link != 0 {
+            let row = rt.borrow(RequestRow, rt.load64(link))
+            length = row.payload.length
+            count = if max < length { max } else { length }
+            if len <= cap && count <= cap - len {
+                rt.copy(rt.load64(out) + len, row.payload.data, count)
+            }
+        }
+        unlock_calls(ctx)
+        if link == 0 || len > cap { refused(ctx, site) } else if count > cap - len { no_room(ctx, site, count, cap - len) } else {
             rt.store64(out + 8, len + count)
-            success(row.payload.length - count, 0)
+            success(length - count, 0)
         }
     }
 }
@@ -332,27 +355,40 @@ pub fn hirsel_core_call_payload(ctx: u64, id: u64, field: u64, out: u64, site: u
 
 @private_kernel
 pub fn hirsel_core_port_fill(ctx: u64, served: u64, id: u64, buf: u64, site: u64) -> Outcome noalloc {
-    let link = call_link(ctx, served, id)
-    if served == 0 || link == 0 || buf == 0 { refused(ctx, site) } else {
-        let row = rt.borrow_mut(RequestRow, rt.load64(link))
-        let n = rt.load64(buf + 8)
-        let left = row.reply.room - row.reply.written
-        let count = if n < left { n } else { left }
-        rt.copy(row.reply.dst + row.reply.written, rt.load64(buf), count)
-        row.reply.written = row.reply.written + count
-        success(count, 0)
+    if served == 0 || buf == 0 { refused(ctx, site) } else {
+        let mut count = 0
+        lock_calls(ctx)
+        let link = call_link(ctx, served, id)
+        if link != 0 {
+            let row = rt.borrow_mut(RequestRow, rt.load64(link))
+            let n = rt.load64(buf + 8)
+            let left = row.reply.room - row.reply.written
+            count = if n < left { n } else { left }
+            rt.copy(row.reply.dst + row.reply.written, rt.load64(buf), count)
+            row.reply.written = row.reply.written + count
+        }
+        unlock_calls(ctx)
+        if link == 0 { refused(ctx, site) } else { success(count, 0) }
     }
 }
 
+// The tag goes last: it tells the waiting client that the words are there.
 @private_kernel
 pub fn hirsel_core_port_reply(ctx: u64, served: u64, id: u64, tag: u64, a: u64, b: u64, d: u64, e: u64, f: u64, g: u64, site: u64) -> Outcome noalloc {
-    let link = call_link(ctx, served, id)
-    if served == 0 || link == 0 { refused(ctx, site) } else {
-        let row = rt.borrow(RequestRow, rt.load64(link))
-        let reply = [tag, a, b, d, e, f, g]
-        rt.copy(row.reply.reply, rt.ptr(reply), 56)
-        rt.store64(link, row.next)
-        success(0, 0)
+    if served == 0 { refused(ctx, site) } else {
+        let words = [a, b, d, e, f, g]
+        lock_calls(ctx)
+        let link = call_link(ctx, served, id)
+        if link != 0 {
+            let row = rt.borrow(RequestRow, rt.load64(link))
+            let next = row.next
+            let reply = row.reply.reply
+            rt.copy(reply + 8, rt.ptr(words), 48)
+            rt.store64(link, next)
+            rt.atomic_store64(reply, tag, Release)
+        }
+        unlock_calls(ctx)
+        if link == 0 { refused(ctx, site) } else { success(0, 0) }
     }
 }
 
