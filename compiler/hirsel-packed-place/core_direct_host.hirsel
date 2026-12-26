@@ -376,6 +376,409 @@ fn buffer_pointers(
     header
 }
 
+type HostUnpack: plain + key =
+    Standard(returned_holder: Option[hcompiler.ir.ValueId], invert_keep: bool)
+    | AddressResult
+    | StatResult
+    | NetJoin
+    | ExecSpawn
+    | LinkReply(buffer: hcompiler.ir.ValueId)
+    | AlpnOffers(header: hcompiler.ir.ValueId)
+    | DialledTls(block: hcompiler.ir.ValueId, receipt_out: hcompiler.ir.ValueId)
+    | ReadyTake(block: hcompiler.ir.ValueId)
+    | BoundSocket(block: hcompiler.ir.ValueId)
+
+fn pack_words(
+    words: List[hcompiler.ir.ValueId],
+    start: u64,
+    end: u64,
+    size: u64,
+    slots: u64,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[hcompiler.ir.ValueId, String] {
+    let slot = temporary(mut b, slots, size)?
+    let block = slot_ptr(mut b, mut out, slot)
+    for k in start .. end {
+        store_word(mut b, block, int.narrow((k - start) * 8), words[k])
+    }
+    Ok(block)
+}
+
+fn marshal_host_call(
+    host: u16,
+    lead: u64,
+    row: source.recipe_operations.HostRow,
+    take args: List[hcompiler.ir.ValueId],
+    slots: u64,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[(List[hcompiler.ir.ValueId], HostUnpack), String] {
+    if host < 139 || host > 141 {
+        for k in 0u64 .. list.len(row.takes) {
+            if row.takes[k] == Plain(source.recipe_operations.LIMIT) {
+                limited(mut args, k + lead, mut b, mut out)
+                break
+            }
+        }
+    }
+    if host >= 139 && host <= 141 {
+        // UdpOptions crosses as four words [slots, sizes, tuning, clock] and reaches
+        // the provider as a 32-byte block pointer.
+        let opts_at: u64 = if host == 139 {
+            2
+        } else {
+            5
+        }
+        let block = pack_words(args, opts_at, opts_at + 4, 32, slots, mut b, mut out)?
+        let mut next_args: List[hcompiler.ir.ValueId] = list.new()
+        for k in 0u64 .. opts_at {
+            list.push(mut next_args, args[k])
+        }
+        list.push(mut next_args, block)
+        for k in opts_at + 4 .. list.len(args) {
+            list.push(mut next_args, args[k])
+        }
+        args = take next_args
+    }
+    let unpack = match host {
+        32 => {
+            // A read with a deadline passes the block [buffer, clock, deadline].
+            let block = pack_words([args[1], args[3], args[4]], 0, 3, 24, slots, mut b, mut out)?
+            let zero = constant(mut b, mut out, 0)
+            let mask = wrapping(mut b, mut out, hcompiler.ir.Sub, zero, args[2])
+            let differ = wrapping(mut b, mut out, hcompiler.ir.BitXor, args[1], block)
+            let change = wrapping(mut b, mut out, hcompiler.ir.BitAnd, differ, mask)
+            let operand = wrapping(mut b, mut out, hcompiler.ir.BitXor, args[1], change)
+            let request = constant(mut b, mut out, 32)
+            args = [request, args[0], operand, args[2]]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        270 => {
+            // Packed code can pass only registry designations, never raw file descriptors.
+            let block = pack_words(args, 1, 8, 56, slots, mut b, mut out)?
+            args = [constant(mut b, mut out, 216), args[0], block, constant(mut b, mut out, 0)]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        122 => {
+            // The provider seals the key and writes the id and token into the two
+            // buffers; the block carries [id, token, kind, clock, instant].
+            let block = pack_words(args, 1, 6, 40, slots, mut b, mut out)?
+            args = [constant(mut b, mut out, 223), args[0], block, constant(mut b, mut out, 0)]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        27 | 271 => {
+            // The live request of host op 220, mode 0 on a socket and 2 on the halves of a TLS
+            // stream. The provider fills word 9 with the receipt and words 10 to 13 with the
+            // peer's digest.
+            let tunnel = host == 271
+            let name = if tunnel {
+                3u64
+            } else {
+                2u64
+            }
+            let size: u32 = if tunnel {
+                120
+            } else {
+                112
+            }
+            let slot = temporary(mut b, slots, int.widen::[u32, u64](size) + 24 + 8 * TLS_OFFERS)?
+            let block = slot_ptr(mut b, mut out, slot)
+            let zero = constant(mut b, mut out, 0)
+            store_word(mut b, block, 0, args[1])
+            for k in 0u64 .. 8 {
+                store_word(mut b, block, int.narrow(k * 8 + 8), args[name + k])
+            }
+            for k in 9u64 .. 14 {
+                store_word(mut b, block, int.narrow(k * 8), zero)
+            }
+            if tunnel {
+                store_word(mut b, block, 112, args[2])
+            }
+            let offers = buffer_pointers(args[name + 3], TLS_OFFERS, block, size, mut b, mut out)
+            store_word(mut b, block, 32, offers)
+            let receipt_out = args[name + 8]
+            let mode = constant(
+                mut b,
+                mut out,
+                if tunnel {
+                    2
+                } else {
+                    0
+                },
+            )
+            args = [constant(mut b, mut out, 220), args[0], block, mode]
+            DialledTls(block: block, receipt_out: receipt_out)
+        },
+        129 => {
+            // Host op 227 mode 1 takes the block [salt, info, len, uses].
+            let block = pack_words(args, 1, 5, 32, slots, mut b, mut out)?
+            args = [constant(mut b, mut out, 227), args[0], block, constant(mut b, mut out, 1)]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        212 => {
+            // Host op 227 takes the block [algorithm, buffer].
+            let block = pack_words(args, 1, 3, 16, slots, mut b, mut out)?
+            args = [constant(mut b, mut out, 227), args[0], block, constant(mut b, mut out, 0)]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        210 | 294 | 295 | 296 | 297 => {
+            // The server's side is host op 224, which takes every word in one block: mode 0 reads a
+            // hello, 1 its name, 2 its ALPN offers, 3 answers it and 4 answers it with tickets. An
+            // answer that asks for no profile has zeros for one and for its receipt, and the ticket
+            // keys follow them.
+            let alpn_header = args[1]
+            let slot = temporary(mut b, slots, 80 + 48 + 8 * (TLS_CHAIN + TLS_OFFERS))?
+            let block = slot_ptr(mut b, mut out, slot)
+            let none = constant(mut b, mut out, 0)
+            if host >= 296 {
+                args[1] = buffer_pointers(args[1], TLS_CHAIN, block, 80, mut b, mut out)
+                args[
+                    3
+                ] = buffer_pointers(
+                    args[3],
+                    TLS_OFFERS,
+                    block,
+                    104 + 8 * int.narrow::[u64, u32](TLS_CHAIN),
+                    mut b,
+                    mut out,
+                )
+                if host == 297 {
+                    let keys = list.remove(mut args, 4)
+                    store_word(mut b, block, 72, keys)
+                }
+                for at in [56u32, 64u32] {
+                    store_word(mut b, block, at, none)
+                }
+            }
+            for k in 0u64 .. list.len(args) {
+                store_word(mut b, block, int.narrow(8 * k), args[k])
+            }
+            let mode = constant(
+                mut b,
+                mut out,
+                if host == 210 {
+                    2
+                } else if host >= 296 {
+                    int.widen(host - 293)
+                } else {
+                    int.widen(host - 294)
+                },
+            )
+            args = [constant(mut b, mut out, 224), none, block, mode]
+            if host == 210 {
+                AlpnOffers(header: alpn_header)
+            } else {
+                Standard(returned_holder: None, invert_keep: false)
+            }
+        },
+        _ if (host >= 277 && host <= 293) || host == 299 || host == 300 => {
+            // The modes of a shared receive set: 25 to 28, then a send, a remove, a commit, a new
+            // set, a read half and a write half added to one, a take, a wake, a watched inbox, a
+            // reserved client, a forgotten one, a write half removed or aborted, and credit updates.
+            // A take of a parked socket also passes where the provider writes the tag and the
+            // reason, which a refusal leaves alone.
+            let set = args[0]
+            let count = list.len(args) - 1
+            let zero = constant(mut b, mut out, 0)
+            let mut operand = zero
+            let mut ready_block: Option[hcompiler.ir.ValueId] = None
+            if count != 0 {
+                let block = pack_words(args, 1, list.len(args), 32, slots, mut b, mut out)?
+                if host == 279 {
+                    let ahead = constant(mut b, mut out, 16)
+                    let data = wrapping(mut b, mut out, hcompiler.ir.Add, block, ahead)
+                    store_word(mut b, block, 8, data)
+                    for at in [16u32, 24u32] {
+                        store_word(mut b, block, at, zero)
+                    }
+                    ready_block = Some(block)
+                }
+                operand = block
+            }
+            let code: u64 = match host {
+                281 => 14,
+                282 => 4,
+                283 => 19,
+                284 => 0,
+                285 => 1,
+                286 => 10,
+                287 => 6,
+                288 => 20,
+                289 => 21,
+                290 => 22,
+                291 => 23,
+                292 => 11,
+                293 => 12,
+                299 => 3,
+                300 => 2,
+                _ => int.widen(host - 252),
+            }
+            let mode = constant(mut b, mut out, code)
+            args = [constant(mut b, mut out, 221), set, operand, mode]
+            match ready_block {
+                Some(block) => ReadyTake(block: block),
+                None => Standard(returned_holder: None, invert_keep: host == 278),
+            }
+        },
+        302 => {
+            // Host op 246 mode 8 takes [family, hi, lo, port, backlog, flags, recv_send,
+            // timeout_lowat, busypoll_idle, interval_count, stamp_clock] and rewrites the
+            // first four words with the bound address on success.
+            let block = pack_words(args, 1, 12, 88, slots, mut b, mut out)?
+            args = [constant(mut b, mut out, 246), args[0], block, constant(mut b, mut out, 8)]
+            BoundSocket(block: block)
+        },
+        44 => {
+            // The provider lists the folder itself when it is given no path.
+            let given = fresh(mut out)
+            let zero = constant(mut b, mut out, 0)
+            list.push(
+                mut b.insts,
+                hcompiler.ir.Compare(
+                    op: hcompiler.ir.Ne,
+                    ty: hcompiler.ir.U64,
+                    result: given,
+                    left: args[1],
+                    right: zero,
+                ),
+            )
+            let path = fresh(mut out)
+            list.push(
+                mut b.insts,
+                hcompiler.ir.Binary(
+                    op: hcompiler.ir.Mul,
+                    ty: hcompiler.ir.I64,
+                    result: path,
+                    left: args[2],
+                    right: given,
+                    fail: None,
+                ),
+            )
+            args = [args[0], path]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        153 => {
+            // Host op 251 takes [seq, src, from, dst, aad_at, extra] in a 48-byte block.
+            let block = pack_words(args, 1, 7, 48, slots, mut b, mut out)?
+            args = [constant(mut b, mut out, 251), args[0], block, constant(mut b, mut out, 0)]
+            Standard(returned_holder: None, invert_keep: false)
+        },
+        164 => {
+            // An absent session hash crosses as a null pointer.
+            let given = fresh(mut out)
+            let zero = constant(mut b, mut out, 0)
+            list.push(
+                mut b.insts,
+                hcompiler.ir.Compare(
+                    op: hcompiler.ir.Ne,
+                    ty: hcompiler.ir.U64,
+                    result: given,
+                    left: args[7],
+                    right: zero,
+                ),
+            )
+            let hash = fresh(mut out)
+            list.push(
+                mut b.insts,
+                hcompiler.ir.Binary(
+                    op: hcompiler.ir.Mul,
+                    ty: hcompiler.ir.I64,
+                    result: hash,
+                    left: args[8],
+                    right: given,
+                    fail: None,
+                ),
+            )
+            args[7] = hash
+            let _ = list.pop(mut args)
+            Standard(returned_holder: Some(args[3]), invert_keep: false)
+        },
+        157 => Standard(returned_holder: Some(args[2]), invert_keep: false),
+        158 | 230 => Standard(returned_holder: Some(args[3]), invert_keep: false),
+        165 | 181 => Standard(returned_holder: Some(args[1]), invert_keep: false),
+        20 | 21 | 140 | 141 | 144 | 276 | 301 => AddressResult,
+        46 | 47 => StatResult,
+        64 => NetJoin,
+        72 => ExecSpawn,
+        _ => if let Some((code, mode)) = places_request(host) {
+            let reply = if host == 81 || host == 84 {
+                Some(args[list.len(args) - 1])
+            } else {
+                None
+            }
+            let request = constant(mut b, mut out, code)
+            let operand = match list.len(args) {
+                1 => constant(mut b, mut out, 0),
+                2 => args[1],
+                n => pack_words(args, 1, n, 8 * (n - 1), slots, mut b, mut out)?,
+            }
+            args = [request, args[0], operand, constant(mut b, mut out, mode)]
+            match reply {
+                Some(buffer) => LinkReply(buffer: buffer),
+                None => Standard(returned_holder: None, invert_keep: false),
+            }
+        } else {
+            Standard(returned_holder: None, invert_keep: false)
+        },
+    }
+    if let Some(code) = provider_request(host) {
+        let request = constant(mut b, mut out, code)
+        let mut words: List[hcompiler.ir.ValueId] = [request]
+        list.append(mut words, args)
+        if list.len(words) < 4 {
+            let zero = constant(mut b, mut out, 0)
+            while list.len(words) < 4 {
+                list.push(mut words, zero)
+            }
+        }
+        args = take words
+    }
+    list.push(mut args, constant(mut b, mut out, 0))
+    Ok((take args, unpack))
+}
+
+fn emit_held_masks(
+    mut e: Emit,
+    refs: List[Reference],
+    i: u64,
+    answered: u64,
+    held: List[u64],
+    refused: hcompiler.ir.ValueId,
+    returned_holder: Option[hcompiler.ir.ValueId],
+    invert_keep: bool,
+) {
+    let zero = word(mut e, 0)
+    let good = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, refused, zero, None)
+    // Only a refused park gives its socket back.
+    let keep = if invert_keep {
+        let one = word(mut e, 1)
+        wrap(mut e, hcompiler.ir.Sub, good, one, None)
+    } else {
+        wrap(mut e, hcompiler.ir.Sub, zero, good, None)
+    }
+    for idx in 0u64 .. list.len(held) {
+        let k = held[idx]
+        if k == 3 {
+            if let Some(holder) = returned_holder {
+                let one = word(mut e, 1)
+                let back = bits(mut e, hcompiler.ir.BitAnd, value(refs[i + 2]), one, None)
+                let back_mask = wrap(mut e, hcompiler.ir.Sub, zero, back, None)
+                let _ = bits(
+                    mut e,
+                    hcompiler.ir.BitAnd,
+                    holder,
+                    back_mask,
+                    Some(value(refs[i + 3])),
+                )
+                continue
+            }
+        }
+        let own = value(refs[i + answered + idx])
+        let _ = bits(mut e, hcompiler.ir.BitAnd, own, keep, Some(value(refs[i + k])))
+    }
+}
+
 fn host_call(
     host: u16,
     receipt: bool,
@@ -421,484 +824,152 @@ fn host_call(
         return Ok(None)
     }
     let name = host_symbol(host, receipt)?
-    if host < 139 || host > 141 {
-        for k in 0u64 .. list.len(row.takes) {
-            if row.takes[k] == Plain(source.recipe_operations.LIMIT) {
-                limited(mut args, k + lead, mut b, mut out)
-                break
-            }
-        }
-    }
-    if host >= 139 && host <= 141 {
-        // UdpOptions crosses as four words [slots, sizes, tuning, clock] and reaches
-        // the provider as a 32-byte block pointer.
-        let opts_at: u64 = if host == 139 {
-            2
-        } else {
-            5
-        }
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 32)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for k in 0u64 .. 4 {
-            store_word(mut b, block, int.narrow(k * 8), args[opts_at + k])
-        }
-        let mut next_args: List[hcompiler.ir.ValueId] = list.new()
-        for k in 0u64 .. opts_at {
-            list.push(mut next_args, args[k])
-        }
-        list.push(mut next_args, block)
-        for k in opts_at + 4 .. list.len(args) {
-            list.push(mut next_args, args[k])
-        }
-        args = take next_args
-    }
-    let link = host == 81 || host == 84
-    let reply = if link {
-        Some(args[list.len(args) - 1])
-    } else {
-        None
-    }
-    if host == 32 {
-        // A read with a deadline passes the block [buffer, clock, deadline].
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 24)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for (offset, v) in [(0u32, args[1]), (8u32, args[3]), (16u32, args[4])] {
-            let at = memory_at(mut b, block, offset, 8)
-            list.push(mut b.insts, hcompiler.ir.Store(address: at, value: v))
-        }
-        let zero = constant(mut b, mut out, 0)
-        let mask = wrapping(mut b, mut out, hcompiler.ir.Sub, zero, args[2])
-        let differ = wrapping(mut b, mut out, hcompiler.ir.BitXor, args[1], block)
-        let change = wrapping(mut b, mut out, hcompiler.ir.BitAnd, differ, mask)
-        let operand = wrapping(mut b, mut out, hcompiler.ir.BitXor, args[1], change)
-        let request = constant(mut b, mut out, 32)
-        args = [request, args[0], operand, args[2]]
-    }
-    if host == 270 {
-        // Packed code can pass only registry designations, never raw file descriptors.
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 56)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for i in 1u64 .. 8 {
-            let at = memory_at(mut b, block, int.narrow((i - 1) * 8), 8)
-            list.push(mut b.insts, hcompiler.ir.Store(address: at, value: args[i]))
-        }
-        args = [constant(mut b, mut out, 216), args[0], block, constant(mut b, mut out, 0)]
-    }
-    if host == 122 {
-        // The provider seals the key and writes the id and token into the two
-        // buffers; the block carries [id, token, kind, clock, instant].
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 40)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for i in 1u64 .. 6 {
-            let at = memory_at(mut b, block, int.narrow((i - 1) * 8), 8)
-            list.push(mut b.insts, hcompiler.ir.Store(address: at, value: args[i]))
-        }
-        args = [constant(mut b, mut out, 223), args[0], block, constant(mut b, mut out, 0)]
-    }
-    let mut dialled: Option[(hcompiler.ir.ValueId, hcompiler.ir.ValueId)] = None
-    if host == 27 || host == 271 {
-        // The live request of host op 220, mode 0 on a socket and 2 on the halves of a TLS
-        // stream. The provider fills word 9 with the receipt and words 10 to 13 with the
-        // peer's digest.
-        let tunnel = host == 271
-        let name = if tunnel {
-            3u64
-        } else {
-            2u64
-        }
-        let block = fresh(mut out)
-        let size: u32 = if tunnel {
-            120
-        } else {
-            112
-        }
-        let slot = temporary(
-            mut b,
-            list.len(lb.slots),
-            int.widen::[u32, u64](size) + 24 + 8 * TLS_OFFERS,
-        )?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        let zero = constant(mut b, mut out, 0)
-        store_word(mut b, block, 0, args[1])
-        for i in 0u64 .. 8 {
-            store_word(mut b, block, int.narrow(i * 8 + 8), args[name + i])
-        }
-        for i in 9u64 .. 14 {
-            store_word(mut b, block, int.narrow(i * 8), zero)
-        }
-        if tunnel {
-            store_word(mut b, block, 112, args[2])
-        }
-        let offers = buffer_pointers(args[name + 3], TLS_OFFERS, block, size, mut b, mut out)
-        store_word(mut b, block, 32, offers)
-        dialled = Some((block, args[name + 8]))
-        let mode = constant(
-            mut b,
-            mut out,
-            if tunnel {
-                2
-            } else {
-                0
-            },
-        )
-        args = [constant(mut b, mut out, 220), args[0], block, mode]
-    }
-    if host == 129 {
-        // Host op 227 mode 1 takes the block [salt, info, len, uses].
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 32)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for k in 0u64 .. 4 {
-            store_word(mut b, block, int.narrow(k * 8), args[k + 1])
-        }
-        args = [constant(mut b, mut out, 227), args[0], block, constant(mut b, mut out, 1)]
-    }
-    if host == 212 {
-        // Host op 227 takes the block [algorithm, buffer].
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 16)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        store_word(mut b, block, 0, args[1])
-        store_word(mut b, block, 8, args[2])
-        args = [constant(mut b, mut out, 227), args[0], block, constant(mut b, mut out, 0)]
-    }
-    let alpn_out = if host == 210 {
-        Some(args[1])
-    } else {
-        None
-    }
-    if host == 210 || (host >= 294 && host <= 297) {
-        // The server's side is host op 224, which takes every word in one block: mode 0 reads a
-        // hello, 1 its name, 2 its ALPN offers, 3 answers it and 4 answers it with tickets. An
-        // answer that asks for no profile has zeros for one and for its receipt, and the ticket
-        // keys follow them.
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 80 + 48 + 8 * (TLS_CHAIN + TLS_OFFERS))?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        let none = constant(mut b, mut out, 0)
-        if host >= 296 {
-            args[1] = buffer_pointers(args[1], TLS_CHAIN, block, 80, mut b, mut out)
-            args[
-                3
-            ] = buffer_pointers(
-                args[3],
-                TLS_OFFERS,
-                block,
-                104 + 8 * int.narrow::[u64, u32](TLS_CHAIN),
-                mut b,
-                mut out,
-            )
-            if host == 297 {
-                let keys = list.remove(mut args, 4)
-                store_word(mut b, block, 72, keys)
-            }
-            for at in [56u32, 64u32] {
-                store_word(mut b, block, at, none)
-            }
-        }
-        for k in 0u64 .. list.len(args) {
-            store_word(mut b, block, int.narrow(8 * k), args[k])
-        }
-        let mode = constant(
-            mut b,
-            mut out,
-            if host == 210 {
-                2
-            } else if host >= 296 {
-                int.widen(host - 293)
-            } else {
-                int.widen(host - 294)
-            },
-        )
-        args = [constant(mut b, mut out, 224), none, block, mode]
-    }
-    let mut ready: Option[hcompiler.ir.ValueId] = None
-    if (host >= 277 && host <= 293) || host == 299 || host == 300 {
-        // The modes of a shared receive set: 25 to 28, then a send, a remove, a commit, a new
-        // set, a read half and a write half added to one, a take, a wake, a watched inbox, a
-        // reserved client, a forgotten one, a write half removed or aborted, and credit updates.
-        // A take of a parked socket also passes where the provider writes the tag and the
-        // reason, which a refusal leaves alone.
-        let set = args[0]
-        let count = list.len(args) - 1
-        let mut operand = constant(mut b, mut out, 0)
-        if count != 0 {
-            let block = fresh(mut out)
-            let slot = temporary(mut b, list.len(lb.slots), 32)?
-            symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-            for k in 0u64 .. count {
-                store_word(mut b, block, int.narrow(k * 8), args[k + 1])
-            }
-            if host == 279 {
-                let ahead = constant(mut b, mut out, 16)
-                let data = wrapping(mut b, mut out, hcompiler.ir.Add, block, ahead)
-                store_word(mut b, block, 8, data)
-                for at in [16u32, 24u32] {
-                    store_word(mut b, block, at, operand)
-                }
-                ready = Some(block)
-            }
-            operand = block
-        }
-        let code: u64 = match host {
-            281 => 14,
-            282 => 4,
-            283 => 19,
-            284 => 0,
-            285 => 1,
-            286 => 10,
-            287 => 6,
-            288 => 20,
-            289 => 21,
-            290 => 22,
-            291 => 23,
-            292 => 11,
-            293 => 12,
-            299 => 3,
-            300 => 2,
-            _ => int.widen(host - 252),
-        }
-        let mode = constant(mut b, mut out, code)
-        args = [constant(mut b, mut out, 221), set, operand, mode]
-    }
-    let mut bound: Option[hcompiler.ir.ValueId] = None
-    if host == 302 {
-        // Host op 246 mode 8 takes [family, hi, lo, port, backlog, flags, recv_send,
-        // timeout_lowat, busypoll_idle, interval_count, stamp_clock] and rewrites the
-        // first four words with the bound address on success.
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 88)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for k in 0u64 .. 11 {
-            store_word(mut b, block, int.narrow(k * 8), args[k + 1])
-        }
-        bound = Some(block)
-        args = [constant(mut b, mut out, 246), args[0], block, constant(mut b, mut out, 8)]
-    }
-    if let Some((code, mode)) = places_request(host) {
-        let request = constant(mut b, mut out, code)
-        let operand = match list.len(args) {
-            1 => constant(mut b, mut out, 0),
-            2 => args[1],
-            n => {
-                let slot = temporary(mut b, list.len(lb.slots), 8 * (n - 1))?
-                let block = slot_ptr(mut b, mut out, slot)
-                for k in 1u64 .. n {
-                    store_word(mut b, block, int.narrow(8 * (k - 1)), args[k])
-                }
-                block
-            },
-        }
-        args = [request, args[0], operand, constant(mut b, mut out, mode)]
-    }
-    if host == 44 {
-        // The provider lists the folder itself when it is given no path.
-        let given = fresh(mut out)
-        let zero = constant(mut b, mut out, 0)
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Compare(
-                op: hcompiler.ir.Ne,
-                ty: hcompiler.ir.U64,
-                result: given,
-                left: args[1],
-                right: zero,
-            ),
-        )
-        let path = fresh(mut out)
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Binary(
-                op: hcompiler.ir.Mul,
-                ty: hcompiler.ir.I64,
-                result: path,
-                left: args[2],
-                right: given,
-                fail: None,
-            ),
-        )
-        args = [args[0], path]
-    }
-    if host == 153 {
-        // Host op 251 takes [seq, src, from, dst, aad_at, extra] in a 48-byte block.
-        let block = fresh(mut out)
-        let slot = temporary(mut b, list.len(lb.slots), 48)?
-        symbol(mut b, hcompiler.ir.SlotBase(slot), block)
-        for k in 0u64 .. 6 {
-            store_word(mut b, block, int.narrow(k * 8), args[k + 1])
-        }
-        args = [constant(mut b, mut out, 251), args[0], block, constant(mut b, mut out, 0)]
-    }
-    if host == 164 {
-        // An absent session hash crosses as a null pointer.
-        let given = fresh(mut out)
-        let zero = constant(mut b, mut out, 0)
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Compare(
-                op: hcompiler.ir.Ne,
-                ty: hcompiler.ir.U64,
-                result: given,
-                left: args[7],
-                right: zero,
-            ),
-        )
-        let hash = fresh(mut out)
-        list.push(
-            mut b.insts,
-            hcompiler.ir.Binary(
-                op: hcompiler.ir.Mul,
-                ty: hcompiler.ir.I64,
-                result: hash,
-                left: args[8],
-                right: given,
-                fail: None,
-            ),
-        )
-        args[7] = hash
-        let _ = list.pop(mut args)
-    }
-    let returned_holder: Option[hcompiler.ir.ValueId] = match host {
-        157 => Some(args[2]),
-        158 | 164 | 230 => Some(args[3]),
-        165 | 181 => Some(args[1]),
-        _ => None,
-    }
-    if let Some(code) = provider_request(host) {
-        let request = constant(mut b, mut out, code)
-        let mut words: List[hcompiler.ir.ValueId] = [request]
-        list.append(mut words, args)
-        if list.len(words) < 4 {
-            let zero = constant(mut b, mut out, 0)
-            while list.len(words) < 4 {
-                list.push(mut words, zero)
-            }
-        }
-        args = take words
-    }
-    list.push(mut args, constant(mut b, mut out, 0))
-    let address_result = host == 20
-        || host == 21
-        || host == 140
-        || host == 141
-        || host == 144
-        || host == 276
-        || host == 301
-    let stat = host == 46 || host == 47
-    let join = host == 64
+    let (
+        args,
+        unpack,
+    ) = marshal_host_call(host, lead, row, take args, list.len(lb.slots), mut b, mut out)?
     // The runtime answers the words before `answered`. The provider's own word
     // for each grant and handle among them follows.
     let mut answered = n
     let mut held: List[u64] = list.new()
-    if link || join {
-        answered = 4
-    } else {
-        for k in 0u64 .. n {
-            if row.gives[k] >= source.recipe_operations.GRANT {
-                list.push(mut held, k)
+    match unpack {
+        LinkReply(..) | NetJoin => {
+            answered = 4
+        },
+        Standard(..)
+            | AddressResult
+            | StatResult
+            | ExecSpawn
+            | AlpnOffers(..)
+            | DialledTls(..)
+            | ReadyTake(..)
+            | BoundSocket(..) => {
+            for k in 0u64 .. n {
+                if row.gives[k] >= source.recipe_operations.GRANT {
+                    list.push(mut held, k)
+                }
             }
-        }
-        answered -= list.len(held)
+            answered -= list.len(held)
+        },
     }
 
     // Outcome packs IoError into word 1 and status into the low byte of
     // word 3. Stat.kind and Address.family share word 3 with status.
-    let mut first = if n > 0 && !join {
+    let fresh_outcome = match unpack {
+        NetJoin => true,
+        Standard(..)
+            | AddressResult
+            | StatResult
+            | ExecSpawn
+            | LinkReply(..)
+            | AlpnOffers(..)
+            | DialledTls(..)
+            | ReadyTake(..)
+            | BoundSocket(..) => false,
+    }
+    let mut first = if n > 0 && !fresh_outcome {
         value(refs[i])
     } else {
         fresh(mut out)
     }
     let error = fresh(mut out)
-    let mut written = if n >= 4 && !join {
+    let mut written = if n >= 4 && !fresh_outcome {
         value(refs[i + 3])
     } else {
         fresh(mut out)
     }
-    for k in 0u64 .. list.len(held) {
-        let own = value(refs[i + answered + k])
-        if held[k] == 0 {
+    for idx in 0u64 .. list.len(held) {
+        let own = value(refs[i + answered + idx])
+        if held[idx] == 0 {
             first = own
-        } else if held[k] == 3 {
+        } else if held[idx] == 3 {
             written = own
         }
     }
     let last = fresh(mut out)
     let mut results: List[hcompiler.ir.ValueId] = [first, error, written, last]
-    let extra = if address_result || stat {
-        5u64
-    } else {
-        4u64
-    }
-    let end = if address_result {
-        answered - 1
-    } else if host == 27 || host == 271 || host == 279 || host == 302 {
-        4
-    } else {
-        answered
-    }
-    if host == 72 {
-        // The runtime answers each pipe's own word after the outcome.
-        for j in 8u64 .. 11 {
-            list.push(mut results, value(refs[i + j]))
-        }
-    } else if end > extra {
-        for j in extra .. end {
-            list.push(mut results, value(refs[i + j]))
-        }
-    }
-    let port = if address_result {
-        let v = fresh(mut out)
-        list.push(mut results, v)
-        Some(v)
-    } else {
-        None
+    let port = match unpack {
+        AddressResult => {
+            if answered - 1 > 5 {
+                for j in 5u64 .. answered - 1 {
+                    list.push(mut results, value(refs[i + j]))
+                }
+            }
+            let v = fresh(mut out)
+            list.push(mut results, v)
+            Some(v)
+        },
+        StatResult => {
+            if answered > 5 {
+                for j in 5u64 .. answered {
+                    list.push(mut results, value(refs[i + j]))
+                }
+            }
+            None
+        },
+        ExecSpawn => {
+            // The runtime answers each pipe's own word after the outcome.
+            for j in 8u64 .. 11 {
+                list.push(mut results, value(refs[i + j]))
+            }
+            None
+        },
+        DialledTls(..) | ReadyTake(..) | BoundSocket(..) | NetJoin | LinkReply(..) => None,
+        Standard(..) | AlpnOffers(..) => {
+            if answered > 4 {
+                for j in 4u64 .. answered {
+                    list.push(mut results, value(refs[i + j]))
+                }
+            }
+            None
+        },
     }
     import_call(mut b, row_of("hirsel_core_\(name)"), true, true, args, results)
-    if let Some(header) = alpn_out {
-        // Native ALPN offers start with `count` pointers followed by `count` inline 24-byte
-        // `Bytes` headers; recipes read the inline headers directly.
-        let data = load_word(mut b, mut out, header, 0)
-        let count = load_word(mut b, mut out, header, 8)
-        let shift = constant(mut b, mut out, 3)
-        let skip = wrapping(mut b, mut out, hcompiler.ir.Shl, count, shift)
-        let inline = wrapping(mut b, mut out, hcompiler.ir.Add, data, skip)
-        store_word(mut b, header, 0, inline)
-    }
-    if let Some((block, receipt_out)) = dialled {
-        let word = fresh(mut out)
-        let from = memory_at(mut b, block, 72, 8)
-        list.push(mut b.insts, hcompiler.ir.Read(result: word, address: from))
-        let to = memory_at(mut b, receipt_out, 0, 8)
-        list.push(mut b.insts, hcompiler.ir.Store(address: to, value: word))
-        for j in 4u64 .. 8 {
-            let peer = memory_at(mut b, block, int.narrow(48 + 8 * j), 8)
-            list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + j]), address: peer))
-        }
-    }
-    if let Some(block) = ready {
-        for (k, at) in [(4u64, 16u32), (5u64, 24u32)] {
-            let from = memory_at(mut b, block, at, 8)
-            list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + k]), address: from))
-        }
-    }
-    let bound_parts = if let Some(block) = bound {
-        let family = fresh(mut out)
-        let port_word = fresh(mut out)
-        let a0 = memory_at(mut b, block, 0, 8)
-        list.push(mut b.insts, hcompiler.ir.Read(result: family, address: a0))
-        let a1 = memory_at(mut b, block, 8, 8)
-        list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + 5]), address: a1))
-        let a2 = memory_at(mut b, block, 16, 8)
-        list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + 6]), address: a2))
-        let a3 = memory_at(mut b, block, 24, 8)
-        list.push(mut b.insts, hcompiler.ir.Read(result: port_word, address: a3))
-        Some((family, port_word))
-    } else {
-        None
+    let bound_parts = match unpack {
+        AlpnOffers(header: header) => {
+            // Native ALPN offers start with `count` pointers followed by `count` inline 24-byte
+            // `Bytes` headers; recipes read the inline headers directly.
+            let data = load_word(mut b, mut out, header, 0)
+            let count = load_word(mut b, mut out, header, 8)
+            let shift = constant(mut b, mut out, 3)
+            let skip = wrapping(mut b, mut out, hcompiler.ir.Shl, count, shift)
+            let inline = wrapping(mut b, mut out, hcompiler.ir.Add, data, skip)
+            store_word(mut b, header, 0, inline)
+            None
+        },
+        DialledTls(block: block, receipt_out: receipt_out) => {
+            let word = fresh(mut out)
+            let from = memory_at(mut b, block, 72, 8)
+            list.push(mut b.insts, hcompiler.ir.Read(result: word, address: from))
+            let to = memory_at(mut b, receipt_out, 0, 8)
+            list.push(mut b.insts, hcompiler.ir.Store(address: to, value: word))
+            for j in 4u64 .. 8 {
+                let peer = memory_at(mut b, block, int.narrow(48 + 8 * j), 8)
+                list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + j]), address: peer))
+            }
+            None
+        },
+        ReadyTake(block: block) => {
+            for (k, at) in [(4u64, 16u32), (5u64, 24u32)] {
+                let from = memory_at(mut b, block, at, 8)
+                list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + k]), address: from))
+            }
+            None
+        },
+        BoundSocket(block: block) => {
+            let family = fresh(mut out)
+            let port_word = fresh(mut out)
+            let a0 = memory_at(mut b, block, 0, 8)
+            list.push(mut b.insts, hcompiler.ir.Read(result: family, address: a0))
+            let a1 = memory_at(mut b, block, 8, 8)
+            list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + 5]), address: a1))
+            let a2 = memory_at(mut b, block, 16, 8)
+            list.push(mut b.insts, hcompiler.ir.Read(result: value(refs[i + 6]), address: a2))
+            let a3 = memory_at(mut b, block, 24, 8)
+            list.push(mut b.insts, hcompiler.ir.Read(result: port_word, address: a3))
+            Some((family, port_word))
+        },
+        Standard(..) | AddressResult | StatResult | NetJoin | ExecSpawn | LinkReply(..) => None,
     }
     let fail = propagate(b, mut out)
     let mut e = Emit(insts: [], next: out.fresh, fail: fail)
@@ -916,76 +987,97 @@ fn host_call(
             fail,
             Some(value(refs[i + 2])),
         )
-        if join || !list.is_empty(held) {
-            let zero = word(mut e, 0)
-            let good = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, refused, zero, None)
-            // Only a refused park gives its socket back.
-            let keep = if host == 278 {
-                let one = word(mut e, 1)
-                wrap(mut e, hcompiler.ir.Sub, good, one, None)
-            } else {
-                wrap(mut e, hcompiler.ir.Sub, zero, good, None)
-            }
-            for k in held {
-                if k == 3 {
-                    if let Some(holder) = returned_holder {
-                        let one = word(mut e, 1)
-                        let back = bits(mut e, hcompiler.ir.BitAnd, value(refs[i + 2]), one, None)
-                        let back_mask = wrap(mut e, hcompiler.ir.Sub, zero, back, None)
-                        let _ = bits(
-                            mut e,
-                            hcompiler.ir.BitAnd,
-                            holder,
-                            back_mask,
-                            Some(value(refs[i + 3])),
-                        )
-                        continue
-                    }
-                }
-                let own = if k == 0 {
-                    first
-                } else if k == 3 {
-                    written
-                } else {
-                    value(refs[i + k + 4])
-                }
-                let _ = bits(mut e, hcompiler.ir.BitAnd, own, keep, Some(value(refs[i + k])))
-            }
-            if join {
+        match unpack {
+            NetJoin => {
                 // A refused join gives both halves back.
+                let zero = word(mut e, 0)
+                let good = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, refused, zero, None)
+                let keep = wrap(mut e, hcompiler.ir.Sub, zero, good, None)
                 let _ = bits(mut e, hcompiler.ir.BitAnd, first, keep, Some(value(refs[i])))
                 let one = word(mut e, 1)
                 let back = wrap(mut e, hcompiler.ir.Sub, good, one, None)
                 let _ = bits(mut e, hcompiler.ir.BitAnd, first, back, Some(value(refs[i + 3])))
                 let _ = bits(mut e, hcompiler.ir.BitAnd, written, back, Some(value(refs[i + 4])))
-            }
+            },
+            LinkReply(..) => {},
+            Standard(returned_holder: returned_holder, invert_keep: invert_keep) => {
+                if !list.is_empty(held) {
+                    emit_held_masks(
+                        mut e,
+                        refs,
+                        i,
+                        answered,
+                        held,
+                        refused,
+                        returned_holder,
+                        invert_keep,
+                    )
+                }
+            },
+            AddressResult
+                | StatResult
+                | ExecSpawn
+                | AlpnOffers(..)
+                | DialledTls(..)
+                | ReadyTake(..)
+                | BoundSocket(..) => {
+                if !list.is_empty(held) {
+                    emit_held_masks(mut e, refs, i, answered, held, refused, None, false)
+                }
+            },
         }
     }
-    if address_result || stat {
-        let high = shift_right(mut e, last, 8)
-        let _ = bits(mut e, hcompiler.ir.BitAnd, high, mask, Some(value(refs[i + 4])))
-    }
-    if let Some(v) = port {
-        let _ = narrow(mut e, hcompiler.ir.U16, v, Some(value(refs[i + 7])))
-    }
-    if let Some((family, port_word)) = bound_parts {
-        let _ = narrow(mut e, hcompiler.ir.U8, family, Some(value(refs[i + 4])))
-        let _ = narrow(mut e, hcompiler.ir.U16, port_word, Some(value(refs[i + 7])))
+    match unpack {
+        AddressResult => {
+            let high = shift_right(mut e, last, 8)
+            let _ = bits(mut e, hcompiler.ir.BitAnd, high, mask, Some(value(refs[i + 4])))
+            if let Some(v) = port {
+                let _ = narrow(mut e, hcompiler.ir.U16, v, Some(value(refs[i + 7])))
+            }
+        },
+        StatResult => {
+            let high = shift_right(mut e, last, 8)
+            let _ = bits(mut e, hcompiler.ir.BitAnd, high, mask, Some(value(refs[i + 4])))
+        },
+        BoundSocket(..) => {
+            if let Some((family, port_word)) = bound_parts {
+                let _ = narrow(mut e, hcompiler.ir.U8, family, Some(value(refs[i + 4])))
+                let _ = narrow(mut e, hcompiler.ir.U16, port_word, Some(value(refs[i + 7])))
+            }
+        },
+        Standard(..)
+            | NetJoin
+            | ExecSpawn
+            | LinkReply(..)
+            | AlpnOffers(..)
+            | DialledTls(..)
+            | ReadyTake(..) => {},
     }
     let status = bits(mut e, hcompiler.ir.BitAnd, last, mask, None)
     list.append(mut b.insts, e.insts)
     out.fresh = e.next
-    if let Some(buffer) = reply {
-        let slot = temporary(mut b, list.len(lb.slots), 8)?
-        link_ordinal(
-            buffer,
-            slot,
-            first,
-            value(refs[i + 1]),
-            [value(refs[i + 4]), value(refs[i + 5])],
-            mut b,
-            mut out,
-        )
+    match unpack {
+        LinkReply(buffer: buffer) => {
+            let slot = temporary(mut b, list.len(lb.slots), 8)?
+            link_ordinal(
+                buffer,
+                slot,
+                first,
+                value(refs[i + 1]),
+                [value(refs[i + 4]), value(refs[i + 5])],
+                mut b,
+                mut out,
+            )
+        },
+        Standard(..)
+            | AddressResult
+            | StatResult
+            | NetJoin
+            | ExecSpawn
+            | AlpnOffers(..)
+            | DialledTls(..)
+            | ReadyTake(..)
+            | BoundSocket(..) => {},
     }
     Ok(Some(Guarded(pieces: [Failed(status)], fail: named_fail(refs))))
 }
