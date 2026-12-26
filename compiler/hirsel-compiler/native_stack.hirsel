@@ -63,7 +63,7 @@ fn stack_role(m: source.syntax.Module, c: check.Checked, next: Inputs, item: mem
     }
 }
 
-fn stack_graph(
+pkg fn stack_graph(
     m: source.syntax.Module,
     c: check.Checked,
     next: Inputs,
@@ -196,88 +196,177 @@ fn stack_graph(
     take bodies
 }
 
-// A successful proof is invariant under a one-to-one renumbering of the
-// functions. Compare frames, roles and the rebound outgoing edges, including
-// the entry and runtime. A move in the ELF does not affect the graph.
-fn same_stack(
+type StackEdges {
+    fixed: Map[(member.Symbol, bool), bool],
+    calls: Map[u64, bool],
+}
+
+fn stack_edges(
+    old: layout.Prior,
+    roles: Bytes,
+    k: u64,
+    refs: List[member.Reference],
+) -> Option[StackEdges] {
+    let mut edges = StackEdges(fixed: map.new(), calls: map.new())
+    let row = view old.rows[k]
+    let routine = match row.origin {
+        member.Runtime(id) => id != START,
+        _ => false,
+    }
+    for r in refs {
+        match r.target {
+            member.Runtime(_) => if !row.guarded {
+                ir.map_insert(mut edges.fixed, (r.target, false), true)
+            },
+            member.Function(_) => {
+                let at = member.symbol_get(old.old_by_origin, r.target)?
+                let named = routine || names_only(r.kind)
+                if named || roles[at] == 1 || at == k && roles[k] == 2 {
+                    ir.map_insert(mut edges.fixed, (r.target, named), true)
+                } else if !row.guarded && !old.rows[at].guarded {
+                    ir.map_insert(mut edges.calls, at, true)
+                }
+            },
+            _ => {},
+        }
+    }
+    Some(take edges)
+}
+
+// Every unchecked path must still be a path of the proof, or end in a
+// new leaf no larger than a callee the same caller already had room for.
+fn covered_edges(
+    old: layout.Prior,
+    roles: Bytes,
+    members: List[member.Member],
+    remap: List[u64],
+    k: u64,
+) -> bool {
+    let Some(take before) = stack_edges(old, roles, k, old.rows[k].patches) else {
+        return false
+    }
+    let Some(take now) = stack_edges(old, roles, k, members[remap[k]].refs) else {
+        return false
+    }
+    if map.len(now.fixed) != map.len(before.fixed) {
+        return false
+    }
+    for (edge, _) in now.fixed {
+        if !map.contains(before.fixed, edge) {
+            return false
+        }
+    }
+    let mut largest = 0u64
+    for (at, _) in before.calls {
+        largest = order.max(largest, old.rows[at].frame)
+    }
+    for (at, _) in now.calls {
+        if map.contains(before.calls, at) {
+            continue
+        }
+        let leaf = view members[remap[at]]
+        if map.is_empty(before.calls) || !list.is_empty(leaf.refs) || leaf.exec.frame > largest {
+            return false
+        }
+    }
+    true
+}
+
+pkg fn same_stack(
     s: Session,
     m: source.syntax.Module,
     c: check.Checked,
     next: Inputs,
     members: List[member.Member],
-) -> bool {
+) -> Option[StackGraph] {
     let Some(old) = view s.old_link else {
-        return false
+        return None
     }
     let Some(table) = view s.saved_image else {
-        return false
+        return None
     }
-    if list.len(table.stack.roles) != list.len(members) || list.len(old.rows) != list.len(members) {
-        return false
+    let n = list.len(members)
+    if list.len(table.stack.roles) != n
+        || list.len(old.rows) != n
+        || member.symbol_count(old.old_by_origin) != n {
+        return None
     }
-    let mut places = member.symbol_table()
-    for i in 0u64 .. list.len(members) {
+    let mut remap: List[u64] = list.with_capacity(n)
+    ir.fill(mut remap, n, n)
+    let mut roles: Bytes = list.with_capacity(n)
+    let mut dirty: List[u64] = []
+    for i in 0u64 .. n {
         let item = view members[i]
         let sym = item.header.origin
-        let Some(k) = member.symbol_get(old.old_by_origin, sym) else {
-            return false
+        let k = member.symbol_get(old.old_by_origin, sym)?
+        if k >= n || remap[k] != n {
+            return None
         }
+        remap[k] = i
         let row = view old.rows[k]
-        if k != i
-            && (
-                !list.is_empty(table.stack.cleaning)
-                    || !list.is_empty(table.stack.callbacks)
-                    || table.stack.roles[k] != table.stack.roles[i]
-            ) {
-            return false
-        }
-        if list.is_empty(row.definitions)
+        if row.origin != sym
+            || list.is_empty(row.definitions)
             || row.definitions[0].0 != sym
             || list.is_empty(item.defs)
             || item.defs[0].symbol != sym
-            || row.frame != item.exec.frame
+            || row.frame < item.exec.frame
             || row.guarded != item.exec.guarded
             || table.stack.roles[k] != stack_role(m, c, next, item) {
-            return false
+            return None
         }
-        if let member.Function(_) = sym {
-            if member.symbol_get(places, sym) != None {
-                return false
-            }
-            member.symbol_set(mut places, sym, i)
-        }
+        ir.push(mut roles, table.stack.roles[k])
         if (i == 0 || i >= list.len(s.features) || !s.features[i].matches)
             && row.patches != item.refs {
-            return false
+            ir.push(mut dirty, k)
         }
     }
-    if list.is_empty(table.stack.cleaning) {
-        return true
-    }
-    let routines = cleaning_routines()
-    let mut callbacks = Callbacks(cleaners: [], every: ir.dup(table.stack.callbacks))
-    for at in table.stack.callbacks {
-        if at >= list.len(members) {
-            return false
+    for k in dirty {
+        if !covered_edges(old, table.stack.roles, members, remap, k) {
+            return None
         }
+    }
+    let mut callbacks = Callbacks(cleaners: [], every: [])
+    for k in table.stack.callbacks {
+        if k >= n {
+            return None
+        }
+        let at = remap[k]
+        ir.push(mut callbacks.every, at)
         if let Some((action, ty)) = helper_of(next, members[at]) && lower.cleans_payload(action) {
             ir.push(mut callbacks.cleaners, (ty, at))
         }
     }
-    for (at, used, releases) in table.stack.cleaning {
-        if at >= list.len(members) {
-            return false
-        }
-        if let Some((action, ty)) = helper_of(next, members[at]) {
-            let types = released_types(m, c, action, ty)
-            if released_by(m, c, routines, callbacks, used, types) != releases {
-                return false
+    let mut cleaning: List[(u64, List[u32], List[u64])] = []
+    if !list.is_empty(table.stack.cleaning) {
+        let routines = cleaning_routines()
+        for (k, used, releases) in table.stack.cleaning {
+            if k >= n {
+                return None
             }
-        } else if callbacks.every != releases {
-            return false
+            let at = remap[k]
+            let mut mapped: List[u64] = list.with_capacity(list.len(releases))
+            for callee in releases {
+                if callee >= n {
+                    return None
+                }
+                ir.push(mut mapped, remap[callee])
+            }
+            if let Some((action, ty)) = helper_of(next, members[at]) {
+                let types = released_types(m, c, action, ty)
+                if released_by(m, c, routines, callbacks, used, types) != mapped {
+                    return None
+                }
+            } else if callbacks.every != mapped {
+                return None
+            }
+            ir.push(mut cleaning, (at, ir.dup(used), take mapped))
         }
     }
-    true
+    Some(StackGraph(
+        roles: take roles,
+        callbacks: replace(mut callbacks.every, []),
+        cleaning: take cleaning,
+    ))
 }
 
 fn helper_of(next: Inputs, item: member.Member) -> Option[(u8, u32)] {
@@ -403,10 +492,8 @@ fn linked_members(
     let (take mut batch, take proved) = compiled_members(mut s, m, c, object, grants, mut trace)?
     let members = direct_check.proved(proved)
     s.stack = no_stack_graph()
-    if same_stack(s, m, c, batch.next, members) {
-        if let Some(table) = view s.saved_image {
-            s.stack = ir.dup(table.stack)
-        }
+    if let Some(take graph) = same_stack(s, m, c, batch.next, members) {
+        s.stack = take graph
         return Ok((take batch, take proved))
     }
     let Error(fault) = stack_proof.prove(stack_graph(m, c, batch.next, members, mut s.stack)) else {
@@ -416,6 +503,7 @@ fn linked_members(
     // again adds none. What the runtime takes on Darwin is not known yet.
     if check.task_root(c) || check.scoped_root(c) {
         if batch.target == member.Aarch64Darwin {
+            s.stack = no_stack_graph()
             return Ok((take batch, take proved))
         }
         return Error(stack_fault_text(m, c, batch.next, members, fault))

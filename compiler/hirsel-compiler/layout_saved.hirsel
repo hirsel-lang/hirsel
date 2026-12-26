@@ -116,7 +116,11 @@ fn affected(x: member.Reference, source: u64, offsets: member.SymbolTable) -> bo
     let Some(target) = member.symbol_get(offsets, x.target) else {
         return true
     }
-    match x.kind {
+    shift_affects(x.kind, source, target)
+}
+
+fn shift_affects(kind: member.RefKind, source: u64, target: u64) -> bool {
+    match kind {
         member.Page21 => source != target || target % 4096 != 0,
         member.Low12Add | member.Low12Load => target % 4096 != 0,
         _ => source != target,
@@ -142,10 +146,8 @@ pkg fn relative_fields(item: member.Member) -> Option[List[u32]] {
     Some(take fields)
 }
 
-// A single contiguous shift leaves the PC and target of every internal
-// rel32 on the same side displaced equally. The old displacement itself
-// tells us which side the target was on, including calls to folded bodies.
-// Confirm this partition for every definition before moving any bytes.
+// Confirm the partition for every definition, including folded bodies.
+// Equal shifts preserve branches, but only whole pages preserve ADRP pairs.
 fn slide(
     plan: Plan,
     mut old: Prior,
@@ -159,10 +161,10 @@ fn slide(
     if n == 0
         || list.len(old.rows) != n
         || old.rebound
-        || member.symbol_count(old.old_by_origin) != n
-        || members[0].header.target != member.X86_64Linux {
+        || member.symbol_count(old.old_by_origin) != n {
         return Ok(None)
     }
+    let arm = member.is_arm64(members[0].header.target)
     let before = list.len(old.text)
     let delta = LIMIT + size - before
     let mut cut = before
@@ -248,7 +250,7 @@ fn slide(
             write_window(mut image, plan, members, starts, cells, i)
         } else if delta == LIMIT {
             continue
-        } else if let Some(fields) = view row.rel32 {
+        } else if let Some(fields) = view row.rel32 && !arm {
             let prefix = row.code_off < cut
             let change = if prefix {
                 delta
@@ -278,7 +280,30 @@ fn slide(
                 }
                 continue
             }
-            if x.addend == -4 && x.pc == member.FieldStart {
+            if arm && !dirty[i] && (x.kind == member.Call26 || x.kind == member.Jump26) {
+                let offset = item.sections[x.section].start + x.insn
+                let pc = start + offset
+                let word: u32 = ir.word_le(image, pc)
+                let Some(distance) = direct_check.arm_branch(word) else {
+                    return Error(Pattern(index: i, reference: r))
+                }
+                let Some(to) = member.offset_by(row.code_off + offset, distance) else {
+                    return Error(Range(index: i, reference: r))
+                }
+                if (to < cut) == (row.code_off < cut) {
+                    continue
+                }
+                let target = if to < cut {
+                    to
+                } else {
+                    to + delta - LIMIT
+                }
+                let value = patch_word(word, x, pc, target, i, r)?
+                ir.set_word_le(mut image, pc, value)
+                patched += 1
+                continue
+            }
+            if !arm && x.addend == -4 && x.pc == member.FieldStart {
                 if let Some(
                     t,
                 ) = member.symbol_get(
@@ -298,7 +323,25 @@ fn slide(
                 bindings = definitions(members, mut symbols)
             }
             let slot = option.unwrap_or(member.symbol_get(symbols, x.target), list.len(bindings))
+            if arm && !dirty[i] && slot < list.len(bindings) {
+                let b = bindings[slot]
+                let target = view old.rows[b.owner]
+                let at = target.code_off + target.definitions[b.definition].1
+                let shift = if at < cut {
+                    LIMIT
+                } else {
+                    delta
+                }
+                if !shift_affects(x.kind, LIMIT + start - row.code_off, shift) {
+                    continue
+                }
+            }
             let value = patch_value(bindings, slot, members, starts, i, r)?
+            if !dirty[i]
+                && value
+                    == ir.word_le::[u32](image, start + item.sections[x.section].start + x.field) {
+                continue
+            }
             write_value(mut image, item, start, r, value)
             patched += 1
         }
