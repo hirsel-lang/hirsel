@@ -3872,6 +3872,217 @@ fn preheader_licm_keeps_u32_high_bit_constants_foldable() {
     assert(ran.result == Some([want]) && ran.leaked == 0)
 }
 
+// Each level can afford its own checked lookups, but together they exceed one loop's
+// exit budget. The observable digit written before each turn identifies a stopped tick.
+const NESTED_TURNS: String =
+    #|fn visit(mut seen: u64, groups: List[u64], links: List[u64], n: u64, stop: u64) -> u64 {
+    #|    let mut at = 0u64
+    #|    while at < n {
+    #|        let mut k = groups[at]
+    #|        k = links[links[links[links[k]]]]
+    #|        k = links[links[links[links[k]]]]
+    #|        while k != 0 {
+    #|            if k == stop { return at }
+    #|            if k == 6 { break }
+    #|            seen = (seen << 4) | k
+    #|            k = links[links[links[links[k - 1]]]]
+    #|            k = links[links[links[links[k]]]]
+    #|        }
+    #|        seen = (seen << 4) | 15
+    #|        at += 1
+    #|    }
+    #|    at
+    #|}
+    #|fn main(tasks: Tasks) -> u64 waits {
+    #|    let _ = tasks
+    #|    0
+    #|}
+    #|
+
+@test
+fn nested_task_turns_hold_steps_through_empty_and_taken_inner_loops() {
+    let bodies = led_loops(cost_bodies(NESTED_TURNS))
+    let b = view bodies[0]
+    let (x, xhomes, _) = result.unwrap(direct.native_selection(b))
+    let (arm, state) = result.unwrap(direct_aarch64.selection(b))
+    assert(direct_check.arm_plan(b, arm) == Ok(()))
+    let ahomes = direct_aarch64.native_homes(state)
+    let depth = direct.loop_depths(b)
+    let flow = direct.flow(b)
+    let mut guarded: List[u64] = []
+    for t in flow.order {
+        if depth[t] == 0 {
+            continue
+        }
+        let mut sync = false
+        for op in x.blocks[x.body[t]].ops {
+            sync = sync
+                || match op {
+                    machine.Field(
+                        base: r,
+                        offset: off,
+                    ) => r == machine.R14 && off == machine.STEP_OFFSET,
+                    machine.TaskGuard(..) => true,
+                    _ => false,
+                }
+        }
+        for op in arm.blocks[arm.body[t]].ops {
+            sync = sync
+                || match op {
+                    direct_aarch64.WordAddress(base: r, ..) => r == direct_aarch64.BUDGET,
+                    direct_aarch64.TaskGuard(..) => true,
+                    _ => false,
+                }
+        }
+        if !sync {
+            continue
+        }
+        // All counter traffic inside the nest must be behind the slow branch of a
+        // decrement, with the fast edge carrying its result in a register.
+        assert(flow.first[t + 1] == flow.first[t] + 1)
+        let from = flow.preds[flow.first[t]]
+        let ir.Branch(condition: c, yes: fast, no: slow) = b.blocks[from].term else {
+            fail("unconditional counter access in a loop")
+        }
+        assert(int.widen::[u32, u64](b.edges[int.widen(slow.id)].target.id) == t)
+        let e = b.edges[int.widen(fast.id)]
+        let head: u64 = int.widen(e.target.id)
+        let paid = b.pool[ir.end(e.args) - 1]
+        let mut decremented = false
+        let mut checked = false
+        let range = b.blocks[from].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            if let ir.Binary(
+                op: ir.Sub,
+                ty: ir.I64,
+                result: r,
+                left: l,
+                ..,
+            ) = b.insts[i] && r == paid {
+                assert(is_real_reg(xhomes.locs[ir.value_name(l)]))
+                assert(is_real_reg(ahomes.locs[ir.value_name(l)]))
+                decremented = true
+            }
+            if let ir.Compare(op: ir.Ge, ty: ir.I64, result: r, left: l, ..) = b.insts[i] {
+                checked = r == c && l == paid
+            }
+        }
+        assert(decremented && checked)
+        assert(is_real_reg(xhomes.locs[ir.value_name(paid)]))
+        assert(is_real_reg(ahomes.locs[ir.value_name(paid)]))
+        assert(is_real_reg(x.homes[ir.end(x.params[head]) - 1]))
+        assert(is_real_reg(arm.homes[ir.end(arm.params[head]) - 1]))
+        list.push(mut guarded, depth[head])
+    }
+    assert(list.contains(guarded, 1) && list.contains(guarded, 2))
+}
+
+fn nested_turn_run(
+    bodies: List[ir.Body],
+    groups: List[u64],
+    links: List[u64],
+    stop: u64,
+    window: u64,
+    left: u64,
+    refills: u64,
+) -> (Option[List[u64]], u64, u64, u64, u64) {
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_WINDOW, window)
+    rn_store(mut vm, RN_STEPS, left)
+    rn_store(mut vm, RN_WINDOWS, refills)
+    let a = rn_alloc_words(mut vm, groups)
+    let b = rn_alloc_words(mut vm, links)
+    let input = loop_list(mut vm, a, list.len(groups))
+    let table = loop_list(mut vm, b, list.len(links))
+    let seen = rn_alloc_words(mut vm, [0])
+    let result = rn_body(mut vm, bodies, 0, [seen, input, table, list.len(groups), stop])
+    (take result, vm.status, rn_load(vm, seen), rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+}
+
+@test
+fn nested_task_turns_stop_and_refill_at_the_original_tick() {
+    let raw = cost_bodies(NESTED_TURNS)
+    let led = led_loops(raw)
+    let groups: List[u64] = [0, 1, 0, 3, 6, 0]
+    let links: List[u64] = [0, 1, 2, 3, 4, 5, 6]
+    let whole = nested_turn_run(led, groups, links, 9, 32, 32, 0)
+    assert(whole == (Some([6]), 0, 0xf1ff321fff, 21, 0))
+    for stop in [2u64, 9u64] {
+        for window in [1u64, 2u64, 5u64, 12u64] {
+            for left in 1u64 .. window + 1 {
+                for refills in [0u64, 1u64, 2u64, 12u64] {
+                    let want = nested_turn_run(raw, groups, links, stop, window, left, refills)
+                    let got = nested_turn_run(led, groups, links, stop, window, left, refills)
+                    assert(got == want)
+                }
+            }
+        }
+    }
+    let failures: List[List[u64]] = [[0, 7], [7, 1]]
+    for bad in failures {
+        let want = nested_turn_run(raw, [1], bad, 9, 3, 3, 1)
+        assert(want.1 == int.widen::[u32, u64](direct.cause_code(ir.Bounds)))
+        assert(nested_turn_run(led, [1], bad, 9, 3, 3, 1) == want)
+    }
+}
+
+fn bounded_nested_turns(
+    links: List[u64],
+    pairs: u64,
+    credits: u64,
+) -> Result[(u64, u64), OutOfTime] {
+    bound steps credits {
+        let mut sum = 0u64
+        let mut i = 0u64
+        while i < pairs * 2 {
+            let mut k = (i & 1) * 2
+            k = links[links[links[links[k]]]]
+            k = links[links[links[links[k]]]]
+            while k != 0 {
+                sum += k
+                k = links[links[links[links[k - 1]]]]
+                k = links[links[links[links[k]]]]
+            }
+            i += 1
+        }
+        (sum, runtime.remaining_steps())
+    }
+}
+
+@test
+fn nested_task_turns_exhaust_at_the_same_sites_across_scheduler_turns() {
+    let links: List[u64] = [0, 1, 2]
+    let Error(outer) = bounded_nested_turns(links, 1, 0) else {
+        fail("missed the first outer turn")
+    }
+    let Error(inner) = bounded_nested_turns(links, 1, 1) else {
+        fail("missed the first inner turn")
+    }
+    assert(outer.site != inner.site)
+    // Each pair ticks at outer, inner, inner, outer, including across a 65536-step turn.
+    for pairs in [1u64, 16384u64, 16385u64, 32769u64] {
+        let paid = pairs * 4
+        for extra in [0u64, 7u64] {
+            assert(
+                result.unwrap(bounded_nested_turns(links, pairs, paid + extra))
+                    == (pairs * 3, extra),
+            )
+        }
+        for i in 0u64 .. 4 {
+            let credits = paid - 4 + i
+            let Error(short) = bounded_nested_turns(links, pairs, credits) else {
+                fail("missed a turn")
+            }
+            let site = if i == 0 || i == 3 {
+                outer.site
+            } else {
+                inner.site
+            }
+            assert(short.steps == credits && short.site == site)
+        }
+    }
+}
+
 fn cfg_paths(edges: List[List[u64]], start: u64, skip: u64) -> List[bool] {
     let mut reached: List[bool] = []
     list.fill(mut reached, list.len(edges), false)
