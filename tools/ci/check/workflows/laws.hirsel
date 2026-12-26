@@ -262,3 +262,283 @@ fn inputs_whose_kind_default_and_options_disagree_are_refused_before_projection(
         assert(result.is_err(project("w", called(input))))
     }
 }
+
+fn step_id_byte(c: u8) -> bool {
+    (c >= b'a' && c <= b'z')
+        || (c >= b'A' && c <= b'Z')
+        || (c >= b'0' && c <= b'9')
+        || c == b'_'
+        || c == b'-'
+}
+
+fn step_refs(text: String) -> List[String] {
+    let s = string.as_bytes(text)
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some(pos) = string.find(text, at, "steps.") {
+        if pos > 0 && step_id_byte(s[pos - 1]) {
+            at = pos + 6
+            continue
+        }
+        let start = pos + 6
+        let mut end = start
+        while end < list.len(s) && step_id_byte(s[end]) {
+            end += 1
+        }
+        if end > start && end < list.len(s) && s[end] == b'.' {
+            list.push(mut out, clone(string.slice(text, start, end)))
+        }
+        at = end
+    }
+    out
+}
+
+fn check_step_refs(
+    job_id: String,
+    site: String,
+    text: String,
+    seen: List[String],
+) -> Result[(), String] {
+    for ref_id in step_refs(text) {
+        if !list.contains(seen, ref_id) {
+            return Error("\(job_id): \(site) references unknown or later step id '\(ref_id)'")
+        }
+    }
+    Ok(())
+}
+
+fn decode_linux_ci(d: Dir) -> Result[schema.Workflow, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "\(DEFS)/linux-ci.hdata") ?=> |_| "cannot read \(DEFS)/linux-ci.hdata"
+    match std.data.decode(schema.witness(), raw, limits(list.len(raw))) {
+        Ok(w) => Ok(w),
+        Error(report) => {
+            let mut why = string.new()
+            std.data.push_report(mut why, report)
+            Error(why)
+        },
+    }
+}
+
+fn env_value(pairs: Option[List[(String, String)]], key: String) -> Option[String] {
+    let Some(items) = view pairs else {
+        return None
+    }
+    for (k, v) in items {
+        if k == key {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn find_step(steps: List[schema.Step], id: String) -> Result[(u64, schema.Step), String] {
+    for i in 0u64 .. list.len(steps) {
+        if let Some(sid) = view steps[i].id {
+            if sid == id {
+                return Ok((i, clone(steps[i])))
+            }
+        }
+    }
+    Error("missing step id '\(id)'")
+}
+
+fn step_run_lines(s: schema.Step, id: String) -> Result[List[String], String] {
+    let Run(run) = s.action else {
+        return Error("step '\(id)' is not a run step")
+    }
+    Ok(clone(run))
+}
+
+fn exact_trimmed_line(lines: List[String], want: String) -> Option[u64] {
+    for i in 0u64 .. list.len(lines) {
+        if string.trim(lines[i]) == want {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn line_index(lines: List[String], needle: String) -> Option[u64] {
+    for i in 0u64 .. list.len(lines) {
+        if string.contains(lines[i], needle) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+@test
+fn every_linux_ci_step_reference_resolves_to_an_earlier_step_in_the_same_job(
+    d: Dir,
+) -> Result[(), String] waits {
+    let w = decode_linux_ci(d)?
+    for (job_id, job) in w.jobs {
+        let Steps(
+            runs_on: _,
+            timeout_minutes: _,
+            defaults: _,
+            env: _,
+            outputs,
+            steps,
+        ) = job.work else {
+            continue
+        }
+        let mut seen: List[String] = list.new()
+        for i in 0u64 .. list.len(steps) {
+            let s = clone(steps[i])
+            let label = match view s.id {
+                Some(id) => clone(id),
+                None => "step[\(i)]",
+            }
+            if let Some(cond) = view s.if {
+                check_step_refs(job_id, "\(label).if", cond, seen)?
+            }
+            if let Some(pairs) = view s.env {
+                for (k, v) in pairs {
+                    check_step_refs(job_id, "\(label).env.\(k)", v, seen)?
+                }
+            }
+            match s.action {
+                Run(run) => {
+                    for line in run {
+                        check_step_refs(job_id, "\(label).run", line, seen)?
+                    }
+                },
+                Manylinux(launch, run) => {
+                    for line in launch {
+                        check_step_refs(job_id, "\(label).launch", line, seen)?
+                    }
+                    for line in run {
+                        check_step_refs(job_id, "\(label).run", line, seen)?
+                    }
+                },
+                Uses(uses: _, with) => {
+                    for (k, v) in with {
+                        check_step_refs(job_id, "\(label).with.\(k)", v, seen)?
+                    }
+                },
+            }
+            if let Some(id) = view s.id {
+                list.push(mut seen, clone(id))
+            }
+        }
+        if let Some(pairs) = view outputs {
+            for (k, v) in pairs {
+                check_step_refs(job_id, "outputs.\(k)", v, seen)?
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn proofs_job_isolates_admitted_evidence_staging_and_recheck_from_producer_failure(
+    d: Dir,
+) -> Result[(), String] waits {
+    let w = decode_linux_ci(d)?
+    let mut proof_steps: Option[List[schema.Step]] = None
+    for (job_id, job) in w.jobs {
+        if job_id == "proofs" {
+            let Steps(
+                runs_on: _,
+                timeout_minutes: _,
+                defaults: _,
+                env: _,
+                outputs: _,
+                steps,
+            ) = job.work else {
+                return Error("proofs job has no steps")
+            }
+            proof_steps = Some(clone(steps))
+        }
+    }
+    let Some(steps) = proof_steps else {
+        return Error("missing proofs job")
+    }
+    let (produce_i, _) = find_step(steps, "produce")?
+    let (admission_i, _) = find_step(steps, "admission")?
+    let (elan_i, _) = find_step(steps, "elan")?
+    let (compiler_i, _) = find_step(steps, "compiler")?
+    let (pin_i, pin) = find_step(steps, "pin")?
+    let (lean_i, lean) = find_step(steps, "lean")?
+    let (gates_i, gates) = find_step(steps, "gates")?
+    assert(
+        produce_i < admission_i
+            && admission_i < elan_i
+            && elan_i < compiler_i
+            && compiler_i < pin_i
+            && pin_i < lean_i
+            && lean_i < gates_i,
+    )
+
+    let Some(pin_if) = view pin.if else {
+        return Error("pin step must guard on prerequisite step outcomes")
+    }
+    assert(string.contains(pin_if, "steps.elan.outcome == 'success'"))
+    assert(string.contains(pin_if, "steps.compiler.outcome == 'success'"))
+    assert(env_value(pin.env, "ADMISSION_OUTCOME") == Some("${{ steps.admission.outcome }}"))
+    let pin_run = step_run_lines(pin, "pin")?
+    let Some(
+        pin_guard,
+    ) = line_index(pin_run, "if [[ \"$ADMISSION_OUTCOME\" == success ]]; then") else {
+        return Error("pin step must gate admitted evidence staging on ADMISSION_OUTCOME")
+    }
+    let Some(pin_else) = exact_trimmed_line(pin_run, "else") else {
+        return Error("pin step must handle non-success admission explicitly")
+    }
+    let Some(pin_fi) = exact_trimmed_line(pin_run, "fi") else {
+        return Error("pin step is missing closing fi")
+    }
+    let Some(pin_policy) = line_index(pin_run, "-- proofs-gate") else {
+        return Error("pin step must generate proofs-gate exec policy")
+    }
+    assert(pin_guard < pin_else && pin_else < pin_fi && pin_fi < pin_policy)
+    for i in 0u64 .. list.len(pin_run) {
+        let line = pin_run[i]
+        if string.contains(line, "$admitted/proofs/")
+            || string.contains(line, "$admitted/images/")
+            || string.contains(line, "verifier=$admitted/hirsel") {
+            assert(i > pin_guard && i < pin_else)
+        }
+    }
+
+    let Some(lean_if) = view lean.if else {
+        return Error("lean step must guard on pin step outcome")
+    }
+    assert(string.contains(lean_if, "steps.pin.outcome == 'success'"))
+    assert(env_value(lean.env, "ADMISSION_OUTCOME") == Some("${{ steps.admission.outcome }}"))
+    let lean_run = step_run_lines(lean, "lean")?
+    let Some(core_ir_i) = line_index(lean_run, "check_proof core-ir lake") else {
+        return Error("lean step must run core-ir with lake profile only")
+    }
+    let Some(checked_ir_i) = line_index(lean_run, "check_proof checked-ir lake") else {
+        return Error("lean step must run checked-ir with lake profile only")
+    }
+    let Some(
+        lean_guard,
+    ) = line_index(lean_run, "if [[ \"$ADMISSION_OUTCOME\" == success ]]; then") else {
+        return Error("lean step must gate evidence recheck on ADMISSION_OUTCOME")
+    }
+    let Some(evidence_i) = line_index(lean_run, "check_proof evidence lake,recheck") else {
+        return Error("lean step must run evidence with lake,recheck profiles")
+    }
+    let Some(lean_else) = exact_trimmed_line(lean_run, "else") else {
+        return Error("lean step must handle skipped evidence recheck explicitly")
+    }
+    assert(
+        core_ir_i < lean_guard
+            && checked_ir_i < lean_guard
+            && lean_guard < evidence_i
+            && evidence_i < lean_else,
+    )
+
+    let Some(outcomes) = env_value(gates.env, "OUTCOMES") else {
+        return Error("gates step missing OUTCOMES env")
+    }
+    assert(string.contains(
+        outcomes,
+        "steps.admission.outcome == 'success' && steps.pin.outcome == 'success' && steps.lean.outcome || 'failure'",
+    ))
+    Ok(())
+}
