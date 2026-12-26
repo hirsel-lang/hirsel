@@ -64,29 +64,130 @@ fn step_ready_rows_mode[C: send, S: send, M](
     // One place publish for the credit every row stepped this turn settled.
     shared_publish_settled(mut shared)
     if let Some(mut outbox) = cross_outbox {
-        let now = host.mono_ns(time)
-        if let Some((id, supervisor)) = view shared.ledger.worker {
-            outbox.lease_retry_at = None
-            while let Some(take request) = deque.pop_front(mut shared.ledger.requests) {
-                match conn.try_send(supervisor, WorkerDemand(id, take request)) {
-                    Ok(()) => (),
-                    Error(Full(WorkerDemand(_, take held))) => {
-                        deque.push_front(mut shared.ledger.requests, take held)
-                        outbox.lease_retry_at = Some(std.clock.deadline_after_ms(now, 2u64))
-                        break
-                    },
-                    Error(_) => {
-                        outbox.pub_lost = true
-                        break
-                    },
+        if deque.len(shared.ledger.requests) != 0u64 || option.is_some(outbox.lease_retry_at) {
+            if let Some((id, supervisor)) = view shared.ledger.worker {
+                outbox.lease_retry_at = None
+                while let Some(take request) = deque.pop_front(mut shared.ledger.requests) {
+                    match conn.try_send(supervisor, WorkerDemand(id, take request)) {
+                        Ok(()) => (),
+                        Error(Full(WorkerDemand(_, take held))) => {
+                            deque.push_front(mut shared.ledger.requests, take held)
+                            outbox
+                                .lease_retry_at = Some(std.clock.deadline_after_ms(
+                                host.mono_ns(time),
+                                2u64,
+                            ))
+                            break
+                        },
+                        Error(_) => {
+                            outbox.pub_lost = true
+                            break
+                        },
+                    }
                 }
             }
         }
-        let _ = flush_cross_turn_batch(mode, mut outbox, now)
-        let _ = drain_pending_pub_cleanup(mut outbox, now)
-        sync_cross_retry_due(outbox, mut queues.due)
+        if outbox.staged_items != 0u64
+            || option.is_some(outbox.held_to_head)
+            || deque.len(outbox.pending_departures) != 0u64 {
+            let _ = flush_cross_turn_batch_clock(mode, mut outbox, time)
+        }
+        if deque.len(outbox.pending_pub_cleanup) != 0u64 || option.is_some(outbox.pub_retry_at) {
+            let _ = drain_pending_pub_cleanup(mut outbox, host.mono_ns(time))
+        }
+        if outbox.retry_armed
+            || option.is_some(outbox.held_retry_at)
+            || option.is_some(outbox.pub_retry_at)
+            || option.is_some(outbox.lease_retry_at) {
+            sync_cross_retry_due(mut outbox, mut queues.due)
+        }
         if outbox.pub_lost {
             deque.push_back(mut queues.effects, CrossPubClosed)
+        }
+    }
+}
+
+fn deliver_front_burst[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    mut ready: Deque[u64],
+    rows: List[(u64, u64)],
+    body: Bytes,
+) {
+    let n = list.len(rows)
+    let mut idx = 0u64
+    let mut start = 0u64
+    while idx < n {
+        let id = rows[idx].0
+        let first_end = rows[idx].1
+        let mut stop = idx + 1u64
+        while stop < n && rows[stop].0 == id {
+            stop += 1u64
+        }
+        let Some(i) = seat_position(owners, id) else {
+            start = rows[stop - 1u64].1
+            idx = stop
+            continue
+        }
+        if let Seated(_, mut held, mut scheduled) = owners.rows[i].1.phase {
+            match held {
+                Parked(mut row, _) => {
+                    wire_open_parked(mut row.turn)
+                    if let Some(mut turn) = row.turn {
+                        while idx < stop {
+                            let end = rows[idx].1
+                            let frame = list.slice(body, start, end)
+                            start = end
+                            wire_row_message(
+                                mut row.transport,
+                                mut turn.intake,
+                                row.work,
+                                None,
+                                mut shared,
+                                frame,
+                                None,
+                            )
+                            idx += 1u64
+                        }
+                    } else {
+                        start = rows[stop - 1u64].1
+                        idx = stop
+                    }
+                },
+                Resident(mut row) => {
+                    while idx < stop {
+                        let end = rows[idx].1
+                        let frame = list.slice(body, start, end)
+                        start = end
+                        let relay_to: Option[
+                            Sender[ReaderLegCommand],
+                        ] = match row.work.state.writes.reader_relay {
+                            Some(relay) => Some(channel.sender(relay.to)),
+                            None => None,
+                        }
+                        wire_row_message(
+                            mut row.transport,
+                            mut row.turn.intake,
+                            row.work.state.retained,
+                            take relay_to,
+                            mut shared,
+                            frame,
+                            None,
+                        )
+                        idx += 1u64
+                    }
+                },
+            }
+            if !replace(mut scheduled, true) {
+                deque.push_back(mut ready, id)
+            }
+        } else {
+            start = if stop == idx + 1u64 {
+                first_end
+            } else {
+                rows[stop - 1u64].1
+            }
+            idx = stop
         }
     }
 }
@@ -234,8 +335,8 @@ fn serve_rows_cross[C: send, S: send](
             },
             QueueDeparture(take departure) => {
                 if let Some(mut outbox) = cross_outbox {
-                    queue_cross_departure(mut outbox, take departure, host.mono_ns(time))
-                    sync_cross_retry_due(outbox, mut queues.due)
+                    queue_cross_departure_clock(mut outbox, take departure, time)
+                    sync_cross_retry_due(mut outbox, mut queues.due)
                 } else {
                     return Error(Network(Reset))
                 }
@@ -245,8 +346,8 @@ fn serve_rows_cross[C: send, S: send](
                 let removed = remove_wire_owner(mut owners, id)
                 if option.is_some(removed) {
                     if let Some(mut outbox) = cross_outbox {
-                        queue_cross_departure(mut outbox, Left(id), host.mono_ns(time))
-                        sync_cross_retry_due(outbox, mut queues.due)
+                        queue_cross_departure_clock(mut outbox, Left(id), time)
+                        sync_cross_retry_due(mut outbox, mut queues.due)
                     }
                 }
                 Ok(RowRemoved(take removed))
@@ -336,7 +437,7 @@ fn serve_rows_cross[C: send, S: send](
                                 CrossPubLeft(who),
                                 host.mono_ns(time),
                             )
-                            sync_cross_retry_due(outbox, mut queues.due)
+                            sync_cross_retry_due(mut outbox, mut queues.due)
                             if outbox.pub_lost {
                                 deque.push_back(mut queues.effects, CrossPubClosed)
                             }
@@ -448,18 +549,27 @@ fn serve_rows_cross[C: send, S: send](
                 Ok(RowDone)
             },
             FrontBurst(take rows, take body) => {
-                let mut start = 0u64
-                for (id, end) in rows {
-                    let frame = list.slice(body, start, end)
-                    start = end
-                    if history_open != 0u64 {
+                if history_open != 0u64 {
+                    let mut start = 0u64
+                    for (id, end) in rows {
+                        let frame = list.slice(body, start, end)
+                        start = end
                         if let Some(mut outbox) = cross_outbox {
                             if let Some(mut front) = outbox.history {
                                 history_arrived(mut front, id, frame)
                             }
                         }
+                        deliver_front_message(
+                            mut owners,
+                            mut shared,
+                            mut queues.ready,
+                            id,
+                            frame,
+                            None,
+                        )
                     }
-                    deliver_front_message(mut owners, mut shared, mut queues.ready, id, frame, None)
+                } else {
+                    deliver_front_burst(mut owners, mut shared, mut queues.ready, rows, body)
                 }
                 if let Some(pool) = view queues.recycle {
                     offer_front_slab(pool, take rows, take body)
@@ -714,7 +824,7 @@ fn serve_rows_cross[C: send, S: send](
                     let now = host.mono_ns(time)
                     let cleared = try_flush_held_to_head(mut outbox, now)
                     let _ = drain_pending_pub_cleanup(mut outbox, now)
-                    sync_cross_retry_due(outbox, mut queues.due)
+                    sync_cross_retry_due(mut outbox, mut queues.due)
                     if outbox.pub_lost {
                         deque.push_back(mut queues.effects, CrossPubClosed)
                     }
@@ -741,7 +851,7 @@ fn serve_rows_cross[C: send, S: send](
                         None => CrossPubLeft(who),
                     }
                     queue_cross_pub_cleanup(mut outbox, take msg, host.mono_ns(time))
-                    sync_cross_retry_due(outbox, mut queues.due)
+                    sync_cross_retry_due(mut outbox, mut queues.due)
                     if outbox.pub_lost {
                         deque.push_back(mut queues.effects, CrossPubClosed)
                     }
@@ -1002,21 +1112,51 @@ fn wire_owner_drained[C: send](mut st: WireRow[C]) {
 }
 
 fn wire_owner_pull_mail[C: send](mut st: WireRow[C]) -> bool {
+    if deque.len(st.turn.intake.mail) == 0u64 {
+        if (st.transport.run != 0u64 || st.work.state.writes.cross_freed != 0u32)
+            && wire_needs_drained_wake(st.work) {
+            wire_owner_drained(mut st)
+        }
+        st.transport.run = 0u64
+        if st.work.state.writes.cross_freed != 0u32 && option.is_none(st.turn.due.post_retry) {
+            st
+                .turn
+                .due
+                .post_retry = Some(std.clock.deadline_after_ms(
+                host.mono_ns(st.turn.turn_route.clock),
+                1u64,
+            ))
+        }
+        st.transport.activity = TransportIdle
+        return false
+    }
     let output_full = wire_cross_write_busy(st)
         && !transport_closing(st.transport)
         && (
             deque.len(st.work.state.writes.output.items) != 0u64
                 || option.is_some(st.work.state.writes.transfer)
         )
-    let (take taken_mail, took_update) = wire_take_mail_ready(mut st.turn.intake.mail, output_full)
-    let Some(take mail) = take taken_mail else {
-        if deque.len(st.turn.intake.mail) == 0u64 {
-            if (st.transport.run != 0u64 || st.work.state.writes.cross_freed != 0u32)
-                && wire_needs_drained_wake(st.work) {
-                wire_owner_drained(mut st)
+    let (take taken_mail, took_update) = if !output_full {
+        let Some(take arrived0) = deque.pop_front(mut st.turn.intake.mail) else {
+            return false
+        }
+        let mut arrived = take arrived0
+        let mut updated = false
+        if let FromRunner(mut notice) = arrived.e {
+            if let Updated(mut publication) = notice.e {
+                publication.slot = None
+                updated = true
             }
-            st.transport.run = 0u64
-        } else if st.work.state.writes.cross_freed != 0u32 && wire_needs_drained_wake(st.work) {
+        } else if let CrossPublication(mut together) = arrived.e {
+            together.0.slot = None
+            updated = option.is_some(together.0.content)
+        }
+        (Some(take arrived), updated)
+    } else {
+        wire_take_mail_ready(mut st.turn.intake.mail, true)
+    }
+    let Some(take mail) = take taken_mail else {
+        if st.work.state.writes.cross_freed != 0u32 && wire_needs_drained_wake(st.work) {
             let _ = wire_owner_step(mut st, WCrossSlots)
         }
         if st.work.state.writes.cross_freed != 0u32 && option.is_none(st.turn.due.post_retry) {
@@ -1395,12 +1535,13 @@ fn wire_bound_step[G: send](
     mut work: WireWork,
     take input: ServiceInput,
 ) -> Result[Option[Frame], u16] {
+    if s.seat.place_generation == 0u64 {
+        return wire_step(mut s, mut work, take input)
+    }
     let first = list.len(work.state.requests.cross_posts)
     let result = wire_step(mut s, mut work, take input)
-    if s.seat.place_generation != 0u64 {
-        for i in first .. list.len(work.state.requests.cross_posts) {
-            work.state.requests.cross_posts[i].call.activation = Some(s.seat.place_generation)
-        }
+    for i in first .. list.len(work.state.requests.cross_posts) {
+        work.state.requests.cross_posts[i].call.activation = Some(s.seat.place_generation)
     }
     take result
 }
@@ -1425,34 +1566,37 @@ fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[Parked
     let WireSession(seat: take stored, calls: take active_calls, ..) = take context
     let mut wire_seat = take stored
     let mut calls = take active_calls
-    if map.len(calls.held) == 0u64 {
-        calls.held = map.new()
-    }
-    if map.len(calls.local_inflight) == 0u64 {
-        calls.local_inflight = map.new()
-    }
-    if map.len(calls.stream_head_credits) == 0u64 {
-        calls.stream_head_credits = map.new()
-    }
-    if map.len(calls.local_head_credits) == 0u64 {
-        calls.local_head_credits = map.new()
-    }
-    let pending = if deque.len(calls.launches) != 0u64
+    let has_pending = deque.len(calls.launches) != 0u64
         || list.len(calls.pending) != 0u64
         || map.len(calls.held) != 0u64
         || map.len(calls.local_inflight) != 0u64
         || map.len(calls.stream_head_credits) != 0u64
         || map.len(calls.local_head_credits) != 0u64
-        || calls.refusals != 0u64 {
+        || calls.refusals != 0u64
+    let pending = if has_pending {
+        if map.len(calls.held) == 0u64 {
+            calls.held = map.new()
+        }
+        if map.len(calls.local_inflight) == 0u64 {
+            calls.local_inflight = map.new()
+        }
+        if map.len(calls.stream_head_credits) == 0u64 {
+            calls.stream_head_credits = map.new()
+        }
+        if map.len(calls.local_head_credits) == 0u64 {
+            calls.local_head_credits = map.new()
+        }
         Some(box.new(take calls))
     } else {
         None
     }
-    wire_settle_backlog(mut wire_seat)
-    if list.len(wire_seat.subs) == 0u64 {
+    if option.is_some(wire_seat.backlog) {
+        wire_settle_backlog(mut wire_seat)
+    }
+    if list.len(wire_seat.subs) == 0u64 && list.capacity(wire_seat.subs) != 0u64 {
         wire_seat.subs = list.new()
     }
-    if list.len(wire_seat.pub_subs) == 0u64 {
+    if list.len(wire_seat.pub_subs) == 0u64 && list.capacity(wire_seat.pub_subs) != 0u64 {
         wire_seat.pub_subs = list.new()
     }
     match wire_seat.subscription_room {

@@ -30,6 +30,7 @@ type ServeCrossOutbox {
     staged_limit: u64,
     pending_departures: Deque[CrossDeparture],
     pending_pub_cleanup: Deque[CrossPubIn],
+    retry_armed: bool,
 }
 
 fn new_serve_cross_outbox(
@@ -55,6 +56,7 @@ fn new_serve_cross_outbox(
         staged_limit,
         pending_departures: deque.new(),
         pending_pub_cleanup: deque.new(),
+        retry_armed: false,
     )
 }
 
@@ -75,7 +77,10 @@ fn empty_cross_turn() -> CrossTurn {
         rest: list.new(),
         calls: list.new(),
         data: list.new(),
-        control: list.new(),
+        cursors: list.new(),
+        cursor_subjects: list.new(),
+        check_rows: list.new(),
+        check_items: list.new(),
     )
 }
 
@@ -86,10 +91,11 @@ fn append_cross_run(
     items: List[CrossHeadItem],
     capacity: u64,
 ) {
-    list.reserve(mut turn.calls, list.len(items))
+    let n = list.len(items)
+    list.reserve(mut turn.calls, n)
     list.reserve(mut turn.data, capacity)
     let mut at = 0u64
-    while at < list.len(items) {
+    while at < n {
         let first = view items[at]
         list.append(mut turn.data, first.caller.subject)
         let subject_end = list.len(turn.data)
@@ -100,11 +106,14 @@ fn append_cross_run(
             list.append(mut turn.data, item.arg)
             list.push(mut turn.calls, CrossCallSpan(call: item.call, arg_end: list.len(turn.data)))
             at += 1u64
-            if at == list.len(items)
-                || items[at].call.ordinal != first.call.ordinal
-                || items[at].call.activation != first.call.activation
-                || items[at].caller != first.caller
-                || items[at].key != first.key {
+            if at == n {
+                break
+            }
+            let next = view items[at]
+            if next.call.ordinal != first.call.ordinal
+                || next.call.activation != first.call.activation
+                || next.caller != first.caller
+                || next.key != first.key {
                 break
             }
         }
@@ -131,14 +140,51 @@ fn encode_turn_control(
     take cursors: List[CrossRowCursors],
     take checks: List[CrossRowCheck],
 ) {
-    if !list.is_empty(cursors) || !list.is_empty(checks) {
-        let codec: std.codec.Codec[CrossTurnControl] = std.codec.of()
-        result
-            .unwrap(std.codec.encode(
-            codec,
-            mut turn.control,
-            CrossTurnControl(cursors: take cursors, checks: take checks),
-        ))
+    if !list.is_empty(cursors) {
+        let mut cursor_count = 0u64
+        let mut subject_bytes = 0u64
+        for row in cursors {
+            cursor_count += list.len(row.cursors)
+            for item in row.cursors {
+                subject_bytes += list.len(item.caller.subject)
+            }
+        }
+        list.reserve(mut turn.cursors, cursor_count)
+        list.reserve(mut turn.cursor_subjects, subject_bytes)
+        for take row in cursors {
+            let CrossRowCursors(row_id, cursors: take items) = take row
+            for item in items {
+                list.append(mut turn.cursor_subjects, item.caller.subject)
+                list.push(
+                    mut turn.cursors,
+                    CrossCursorSpan(
+                        row_id,
+                        queue_id: item.queue_id,
+                        settled: item.settled,
+                        issuer: item.caller.issuer,
+                        subject_end: list.len(turn.cursor_subjects),
+                    ),
+                )
+            }
+        }
+    }
+    if !list.is_empty(checks) {
+        let mut item_count = 0u64
+        for row in checks {
+            item_count += list.len(row.items)
+        }
+        list.reserve(mut turn.check_rows, list.len(checks))
+        list.reserve(mut turn.check_items, item_count)
+        for take row in checks {
+            let CrossRowCheck(row_id, check_id, reset, items: take items) = take row
+            for item in items {
+                list.push(mut turn.check_items, item)
+            }
+            list.push(
+                mut turn.check_rows,
+                CrossCheckRowSpan(row_id, check_id, reset, end: list.len(turn.check_items)),
+            )
+        }
     }
 }
 
@@ -158,9 +204,38 @@ fn try_send_to_head(mut outbox: ServeCrossOutbox, take msg: ServeToHead, now: u6
     }
 }
 
+fn try_send_to_head_clock(
+    mut outbox: ServeCrossOutbox,
+    take msg: ServeToHead,
+    clock: Clock,
+) -> bool {
+    match conn.try_send(outbox.to_head, take msg) {
+        Ok(()) => true,
+        Error(Full(take back)) => {
+            outbox.held_to_head = Some(take back)
+            outbox.held_retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(clock), 2u64))
+            false
+        },
+        Error(_) => {
+            outbox.head_lost = true
+            outbox.held_retry_at = None
+            false
+        },
+    }
+}
+
 fn drain_pending_departures(mut outbox: ServeCrossOutbox, now: u64) -> bool {
     while let Some(take departure) = deque.pop_front(mut outbox.pending_departures) {
         if !try_send_to_head(mut outbox, departure_message(take departure), now) {
+            return false
+        }
+    }
+    true
+}
+
+fn drain_pending_departures_clock(mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
+    while let Some(take departure) = deque.pop_front(mut outbox.pending_departures) {
+        if !try_send_to_head_clock(mut outbox, departure_message(take departure), clock) {
             return false
         }
     }
@@ -178,6 +253,19 @@ fn try_flush_held_to_head(mut outbox: ServeCrossOutbox, now: u64) -> bool {
         outbox.held_retry_at = None
     }
     drain_pending_departures(mut outbox, now)
+}
+
+fn try_flush_held_to_head_clock(mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
+    if outbox.head_lost {
+        return false
+    }
+    if let Some(take held) = replace(mut outbox.held_to_head, None) {
+        if !try_send_to_head_clock(mut outbox, take held, clock) {
+            return false
+        }
+        outbox.held_retry_at = None
+    }
+    drain_pending_departures_clock(mut outbox, clock)
 }
 
 fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox, now: u64) -> bool {
@@ -212,7 +300,39 @@ fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox, now: u64) -
     drain_pending_departures(mut outbox, now)
 }
 
-fn sync_cross_retry_due(outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
+fn flush_cross_turn_batch_clock[M](_mode: M, mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
+    if !try_flush_held_to_head_clock(mut outbox, clock) {
+        return false
+    }
+    if list.len(outbox.staged_cursors) == 0u64
+        && list.is_empty(outbox.turn.calls)
+        && list.len(outbox.staged_checks) == 0u64 {
+        return true
+    }
+    outbox.staged_items = 0u64
+    outbox.staged_bytes = 0u64
+    let mut turn = replace(mut outbox.turn, empty_cross_turn())
+    encode_turn_control(
+        mut turn,
+        replace(mut outbox.staged_cursors, list.new()),
+        replace(mut outbox.staged_checks, list.new()),
+    )
+    let msg = if bytes[M] == bytes[()] {
+        CrossTurnBatch(take turn)
+    } else {
+        let open = match view outbox.history {
+            Some(front) => front.open,
+            None => 0u64,
+        }
+        CrossHistoryTurn(open, take turn)
+    }
+    if !try_send_to_head_clock(mut outbox, take msg, clock) {
+        return false
+    }
+    drain_pending_departures_clock(mut outbox, clock)
+}
+
+fn sync_cross_retry_due(mut outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
     let retry_at = match (outbox.held_retry_at, outbox.pub_retry_at) {
         (Some(a), Some(b)) => Some(order.min(a, b)),
         (Some(a), None) => Some(a),
@@ -224,8 +344,14 @@ fn sync_cross_retry_due(outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
         None => retry_at,
     }
     match next {
-        Some(at) => deadline_set(mut due, CROSS_RETRY_ID, at),
-        None => deadline_remove(mut due, CROSS_RETRY_ID),
+        Some(at) => {
+            deadline_set(mut due, CROSS_RETRY_ID, at)
+            outbox.retry_armed = true
+        },
+        None => if outbox.retry_armed {
+            deadline_remove(mut due, CROSS_RETRY_ID)
+            outbox.retry_armed = false
+        },
     }
 }
 
@@ -258,9 +384,8 @@ fn collect_row_cross_outbox[C: send, M](
     if !row_has_cross_outbox_work(row.work) {
         return false
     }
-    let now = host.mono_ns(clock)
     if option.is_some(outbox.held_to_head) {
-        let _ = try_flush_held_to_head(mut outbox, now)
+        let _ = try_flush_held_to_head_clock(mut outbox, clock)
     }
     if outbox.head_lost {
         if !transport_closing(row.transport) {
@@ -270,12 +395,12 @@ fn collect_row_cross_outbox[C: send, M](
         return false
     }
     if option.is_some(outbox.held_to_head) {
-        row.turn.due.post_retry = Some(head_retry_at(now))
+        row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
         return false
     }
     let mut cleared_gate = false
     if let Some(take claim) = replace(mut row.work.state.requests.cross_queue_claim, None) {
-        if !flush_cross_turn_batch(mode, mut outbox, now) {
+        if !flush_cross_turn_batch_clock(mode, mut outbox, clock) {
             row.work.state.requests.cross_queue_claim = Some(take claim)
             if outbox.head_lost {
                 if !transport_closing(row.transport) {
@@ -283,14 +408,14 @@ fn collect_row_cross_outbox[C: send, M](
                     return true
                 }
             } else {
-                row.turn.due.post_retry = Some(head_retry_at(now))
+                row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
             }
             return false
         }
         let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
         let mut raw: Bytes = list.new()
         result.unwrap(std.codec.encode(codec, mut raw, box.unbox(take claim)))
-        let sent = try_send_to_head(mut outbox, CrossClaimQueue(id, take raw), now)
+        let sent = try_send_to_head_clock(mut outbox, CrossClaimQueue(id, take raw), clock)
         cleared_gate = true
         if !sent {
             if outbox.head_lost {
@@ -301,7 +426,7 @@ fn collect_row_cross_outbox[C: send, M](
                 return false
             }
             if row_has_cross_outbox_work(row.work) {
-                row.turn.due.post_retry = Some(head_retry_at(now))
+                row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
             }
             return false
         }
@@ -341,14 +466,14 @@ fn collect_row_cross_outbox[C: send, M](
             outbox.staged_items + add_items > CROSS_OUTBOX_MAX_ITEMS
                 || outbox.staged_bytes + add_bytes > outbox.staged_limit
         ) {
-        if !flush_cross_turn_batch(mode, mut outbox, now) {
+        if !flush_cross_turn_batch_clock(mode, mut outbox, clock) {
             if outbox.head_lost {
                 if !transport_closing(row.transport) {
                     wire_owner_refuse(mut row, 1013u16)
                     return true
                 }
             } else {
-                row.turn.due.post_retry = Some(head_retry_at(now))
+                row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
             }
             return false
         }
@@ -359,23 +484,42 @@ fn collect_row_cross_outbox[C: send, M](
         cleared_gate = true
     }
     if post_count != 0u64 {
-        let mut posts = replace(mut row.work.state.requests.cross_posts, list.new())
         if prof.enabled() {
             if let Fronted(front) = row.transport.port {
-                for i in 0 .. list.len(posts) {
-                    if let Some((stream, _)) = posts[i].call.recovered {
-                        wire_served(stream_request_id(stream.n, posts[i].call.position))
+                for i in 0 .. post_count {
+                    if let Some(
+                        (stream, _),
+                    ) = row.work.state.requests.cross_posts[i].call.recovered {
+                        wire_served(stream_request_id(
+                            stream.n,
+                            row.work.state.requests.cross_posts[i].call.position,
+                        ))
                     } else if bytes[M] == bytes[()] {
                         // Only history consumes the outer ordinal. Queue replies
                         // use the original send_id inside CrossOrderedMeta.
-                        let request = front_request_id(front.session, posts[i].call.send_id)
-                        posts[i].call.send_id = request
+                        let request = front_request_id(
+                            front.session,
+                            row.work.state.requests.cross_posts[i].call.send_id,
+                        )
+                        row.work.state.requests.cross_posts[i].call.send_id = request
                         wire_served(request)
                     }
                 }
             }
         }
-        stage_cross_posts(mode, mut outbox, id, session, take posts, data)
+        if bytes[M] == bytes[()] {
+            append_cross_run(
+                mut outbox.turn,
+                id,
+                session,
+                row.work.state.requests.cross_posts,
+                data,
+            )
+            list.clear(mut row.work.state.requests.cross_posts)
+        } else {
+            let posts = replace(mut row.work.state.requests.cross_posts, list.new())
+            stage_cross_posts(mode, mut outbox, id, session, take posts, data)
+        }
     }
     if let Some(mut wire) = row.work.state.retained.ordered {
         if let Some((check_id, take items)) = take_ordered_check(mut wire) {
@@ -430,6 +574,28 @@ fn queue_cross_departure(mut outbox: ServeCrossOutbox, take departure: CrossDepa
         deque.push_back(mut outbox.pending_departures, take departure)
     } else {
         let _ = try_send_to_head(mut outbox, departure_message(take departure), now)
+    }
+}
+
+fn queue_cross_departure_clock(
+    mut outbox: ServeCrossOutbox,
+    take departure: CrossDeparture,
+    clock: Clock,
+) {
+    // A departure may flush a turn before the normal end-of-turn path. Keep
+    // flight-recording mode when history numbering is active.
+    if option.is_some(outbox.history) {
+        let _ = flush_cross_turn_batch_clock(1u64, mut outbox, clock)
+    } else {
+        let _ = flush_cross_turn_batch_clock((), mut outbox, clock)
+    }
+    if outbox.head_lost {
+        return
+    }
+    if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_departures) != 0u64 {
+        deque.push_back(mut outbox.pending_departures, take departure)
+    } else {
+        let _ = try_send_to_head_clock(mut outbox, departure_message(take departure), clock)
     }
 }
 
@@ -694,13 +860,11 @@ fn complete_publication_spans(
         return Error(1013u16)
     }
     let mut indexed: Map[u64, u64] = map.new()
-    for i in 0 .. list.len(result.deliveries) {
-        map.insert(mut indexed, result.deliveries[i].row_id, i)
-    }
+    let mut indexed_built = false
     for id in ids {
         let Some(
             PrivateBatch(
-                queues: take queues,
+                queues: mut queues,
                 ordinary: take ordinary,
                 approved: Some(take approval),
                 ..,
@@ -711,31 +875,63 @@ fn complete_publication_spans(
         if approval.generation != watermark.generation {
             return Error(1013u16)
         }
-        for take item in ordinary {
-            let mut row = take item
-            row.version = at
-            if let Some(i) = map.get(indexed, row.row_id) {
-                for take outcome in replace(mut row.outcomes, list.new()) {
-                    list.push(mut result.deliveries[i].outcomes, take outcome)
+        if !list.is_empty(ordinary) {
+            if !indexed_built {
+                for i in 0 .. list.len(result.deliveries) {
+                    map.insert(mut indexed, result.deliveries[i].row_id, i)
                 }
-            } else {
-                map.insert(mut indexed, row.row_id, list.len(result.deliveries))
-                list.push(mut result.deliveries, take row)
+                indexed_built = true
+            }
+            for take item in ordinary {
+                let mut row = take item
+                row.version = at
+                if let Some(i) = map.get(indexed, row.row_id) {
+                    for take outcome in replace(mut row.outcomes, list.new()) {
+                        list.push(mut result.deliveries[i].outcomes, take outcome)
+                    }
+                } else {
+                    map.insert(mut indexed, row.row_id, list.len(result.deliveries))
+                    list.push(mut result.deliveries, take row)
+                }
             }
         }
-        for take chunk in queues {
-            let PrivateQueueChunk(spans: take spans, data: take data, offset) = take chunk
-            list.push(
-                mut result.queues,
-                CompletedQueue(
-                    spans: take spans,
-                    data: take data,
-                    offset,
-                    version: at,
-                    epoch: approval.epoch,
-                    exceptions: clone(approval.exceptions),
-                ),
-            )
+        let PrivateApproval(generation: _, epoch, exceptions: mut exceptions) = take approval
+        let q_len = list.len(queues)
+        if q_len == 1u64 {
+            if let Some(take chunk) = list.pop(mut queues) {
+                let PrivateQueueChunk(spans: take spans, data: take data, offset) = take chunk
+                list.push(
+                    mut result.queues,
+                    CompletedQueue(
+                        spans: take spans,
+                        data: take data,
+                        offset,
+                        version: at,
+                        epoch,
+                        exceptions: take exceptions,
+                    ),
+                )
+            }
+        } else if q_len != 0u64 {
+            let no_exceptions = list.is_empty(exceptions)
+            for take chunk in queues {
+                let PrivateQueueChunk(spans: take spans, data: take data, offset) = take chunk
+                list.push(
+                    mut result.queues,
+                    CompletedQueue(
+                        spans: take spans,
+                        data: take data,
+                        offset,
+                        version: at,
+                        epoch,
+                        exceptions: if no_exceptions {
+                            list.new()
+                        } else {
+                            clone(exceptions)
+                        },
+                    ),
+                )
+            }
         }
     }
     Ok(take result)
@@ -862,7 +1058,7 @@ fn cross_spans_end(spans: List[CrossReplySpan], start: u64, size: u64) -> Option
     Some(end)
 }
 
-fn append_cross_spans(
+fn append_cross_spans_checked(
     mut mail: Deque[WireEvent],
     spans: List[CrossReplySpan],
     data: Bytes,
@@ -872,22 +1068,36 @@ fn append_cross_spans(
     epoch: u64,
     exceptions: List[(u64, CrossPreStatus)],
 ) {
-    if option.is_none(cross_spans_end(spans, start, list.len(data))) {
+    let n = list.len(spans)
+    if n == 0u64 {
         return
     }
     let mut replies: List[CrossQueueReplyPayload] = match take_cross_tail(mut mail) {
         Some(take tail) => {
             let mut items = take tail
-            list.reserve(mut items, list.len(spans))
+            list.reserve(mut items, n)
             take items
         },
-        None => list.with_capacity(list.len(spans)),
+        None => list.with_capacity(n),
     }
     let mut first = start
     let mut index = offset
+    let exc_len = list.len(exceptions)
+    let mut exc_at = 0u64
     for span in spans {
-        let status = cross_span_status(exceptions, index)
-        let payload = if status == CrossPreRevoked {
+        let status = if exc_len == 0u64 {
+            CrossPreIssued
+        } else {
+            while exc_at < exc_len && exceptions[exc_at].0 < index {
+                exc_at += 1u64
+            }
+            if exc_at < exc_len && exceptions[exc_at].0 == index {
+                exceptions[exc_at].1
+            } else {
+                CrossPreIssued
+            }
+        }
+        let payload = if status == CrossPreRevoked || first == span.end {
             list.new()
         } else {
             clone(list.slice(data, first, span.end))
@@ -912,6 +1122,22 @@ fn append_cross_spans(
     deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take replies)))
 }
 
+fn append_cross_spans(
+    mut mail: Deque[WireEvent],
+    spans: List[CrossReplySpan],
+    data: Bytes,
+    start: u64,
+    offset: u64,
+    version: u64,
+    epoch: u64,
+    exceptions: List[(u64, CrossPreStatus)],
+) {
+    if option.is_none(cross_spans_end(spans, start, list.len(data))) {
+        return
+    }
+    append_cross_spans_checked(mut mail, spans, data, start, offset, version, epoch, exceptions)
+}
+
 fn deliver_cross_spans[C: send, S: send](
     mut owners: SeatTable[u64, SessionTask[C, S]],
     mut ready: Deque[u64],
@@ -922,15 +1148,19 @@ fn deliver_cross_spans[C: send, S: send](
     epoch: u64,
     exceptions: List[(u64, CrossPreStatus)],
 ) {
+    let total_spans = list.len(spans)
+    if total_spans == 0u64 {
+        return
+    }
     if cross_spans_end(spans, 0u64, list.len(data)) != Some(list.len(data)) {
         return
     }
     let mut first = 0u64
     let mut data_start = 0u64
-    while first < list.len(spans) {
+    while first < total_spans {
         let id = spans[first].row_id
         let mut stop = first + 1u64
-        while stop < list.len(spans) && spans[stop].row_id == id {
+        while stop < total_spans && spans[stop].row_id == id {
             stop += 1u64
         }
         let run = list.slice(spans, first, stop)
@@ -946,7 +1176,7 @@ fn deliver_cross_spans[C: send, S: send](
                 Parked(mut row, _) => {
                     wire_open_parked(mut row.turn)
                     if let Some(mut turn) = row.turn {
-                        append_cross_spans(
+                        append_cross_spans_checked(
                             mut turn.intake.mail,
                             run,
                             data,
@@ -960,7 +1190,7 @@ fn deliver_cross_spans[C: send, S: send](
                 },
                 Resident(
                     mut row,
-                ) => append_cross_spans(
+                ) => append_cross_spans_checked(
                     mut row.turn.intake.mail,
                     run,
                     data,
