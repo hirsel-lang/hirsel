@@ -302,48 +302,92 @@ fn an_import_names_the_first_library_that_offers_it() -> Result[(), String] {
 
 // Gives an object's data section the name and flags a compiler gives its
 // Objective-C metadata.
-fn metadata(text: String, name: Bytes, flags: u32) -> Result[mach.input.Member, String] {
+fn metadata(text: String, segment: Bytes, name: Bytes, flags: u32) -> Result[Bytes, String] {
     let mut raw = apple(text, false)?
     let file = mach.input.parse(raw)?
-    assert(file.sections[1].name == b"__data" && list.len(name) <= 16)
+    assert(file.sections[1].name == b"__data" && list.len(name) <= 16 && list.len(segment) <= 16)
     let header = file.commands[0].offset + 72 + 80
-    for i in 0u64 .. 16u64 {
-        raw[header + i] = if i < list.len(name) {
-            name[i]
-        } else {
-            0u8
-        }
+    for i in 0u64 .. 32u64 {
+        raw[header + i] = 0u8
     }
+    list.copy_from_slice(mut raw, header, name)
+    list.copy_from_slice(mut raw, header + 16, segment)
     list.set_word_le(mut raw, header + 64, flags)
-    Ok(mach.input.Member(name: "metadata.o", object: take raw))
+    Ok(take raw)
 }
 
 @test
-fn objective_c_metadata_survives_with_one_image_record() -> Result[(), String] {
+fn objective_c_selector_references_survive_together() -> Result[(), String] {
     let other =
         "pub const hirsel_embed_more: Inline[u64,2] = [hirsel_core_more,9]\n@private_kernel\npub fn hirsel_core_more(x:u64) -> u64 noalloc { x + rt.global(hirsel_embed_more) }"
-    let link = fn(name: Bytes, flags: u32) -> Result[mach.input.File, String] {
-        let raw = mach.input.link(
-            [metadata(table_unit(), name, flags)?, metadata(other, name, flags)?],
-            [],
-            [mach.input.stub(library_stub("/usr/lib/libSystem.B.dylib", "_observe"))?],
-            mach.input.Executable("_hirsel_core_test", []),
-            "law",
-        )?
-        mach.input.parse(raw)
-    }
-    let size = fn(file: mach.input.File, name: Bytes, kind: u64) -> u64 {
-        let mut out = 0u64
-        for s in file.sections {
-            if s.name == name && mach.input.section_kind(s) == kind {
-                out += s.size
-            }
+    let raw = link_program(
+        [
+            metadata(table_unit(), b"__DATA", b"__objc_selrefs", 0x10000005)?,
+            metadata(other, b"__DATA", b"__objc_selrefs", 0x10000005)?,
+        ],
+        [],
+        "_observe",
+    )?
+    let mut size = 0u64
+    for s in mach.input.parse(raw)?.sections {
+        if s.name == b"__objc_selrefs" && mach.input.section_kind(s) == 5 {
+            size += s.size
         }
-        out
     }
-    // Selector references are literal pointers, and nothing names either table.
-    assert(size(link(b"__objc_selrefs", 0x10000005)?, b"__objc_selrefs", 5) == 32)
-    assert(size(link(b"__objc_imageinfo", 0x10000000)?, b"__objc_imageinfo", 0) == 16)
+    assert(size == 32)
+    Ok(())
+}
+
+fn check_image_record(raw: Bytes) -> Result[(), String] {
+    let mut found = false
+    for s in mach.input.parse(raw)?.sections {
+        assert(s.name != b"__unrelated")
+        if s.name == b"__objc_imageinfo" {
+            assert(!found && mach.input.section_kind(s) == 0 && s.size == 8)
+            assert(list.word_le::[u64](raw, s.offset) == 0x4000000000)
+            found = true
+        }
+    }
+    assert(found)
+    Ok(())
+}
+
+@test
+fn objective_c_image_record_is_per_image_regardless_of_dead_strip_flags() -> Result[(), String] {
+    let main = "pub const hirsel_embed_info: u64 = 0x4000000000\n\(wrapper("p + x"))"
+    let other =
+        "pub const hirsel_embed_other: u64 = 0x4000000000\n@private_kernel\npub fn hirsel_core_more() -> u64 noalloc { rt.global(hirsel_embed_other) }"
+    let dead = metadata(
+        "pub const hirsel_embed_unused: u64 = 7\n@private_kernel\npub fn hirsel_core_unused() noalloc {}",
+        b"__DATA",
+        b"__unrelated",
+        0,
+    )?
+    let name = b"__objc_imageinfo"
+    for first in [0u32, 0x10000000u32] {
+        let program = metadata(main, b"__DATA", name, first)?
+        check_image_record(link_program([clone(program), clone(dead)], [], "_observe")?)?
+        for second in [0u32, 0x10000000u32] {
+            let more = metadata(other, b"__DATA_CONST", name, second)?
+            check_image_record(link_program([clone(program), clone(more)], [], "_observe")?)?
+            let archive = mach
+                .input
+                .bsd_archive([mach.input.Member(name: "more.o", object: take more)])?
+            check_image_record(
+                link_rooted([clone(program)], [take archive], "_observe", ["_hirsel_core_more"])?,
+            )?
+        }
+    }
+    let program = metadata(main, b"__DATA", name, 0)?
+    for value in [0x4000000001u64, 0x4100000000u64] {
+        let mut more = metadata(other, b"__DATA_CONST", name, 0x10000000)?
+        let offset = mach.input.parse(more)?.sections[1].offset
+        list.set_word_le(mut more, offset, value)
+        match link_program([clone(program), take more], [], "_observe") {
+            Ok(_) => return Error("accepted conflicting image records"),
+            Error(why) => assert(string.contains(why, "conflicting __objc_imageinfo")),
+        }
+    }
     Ok(())
 }
 

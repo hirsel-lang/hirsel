@@ -5,7 +5,7 @@
 pub type LinkOutput = Executable(String, List[String]) | Dylib(String, List[String])
 
 // Written into build identities. Raise it when equal inputs link to new bytes.
-pub const LINK_VERSION: String = "hirsel-macho-link-v2"
+pub const LINK_VERSION: String = "hirsel-macho-link-v3"
 
 const LINK_LIMIT: u64 = 536870912
 
@@ -57,6 +57,7 @@ type Link {
     libraries: List[Stub],
     objects: List[LinkObject],
     pieces: List[Piece],
+    objc_imageinfo: Option[(u64, u64)],
     piece_fixups: List[List[Fixup]],
     globals: Map[Bytes, Global],
     wanted: List[Bytes],
@@ -91,6 +92,10 @@ fn debug_section(s: Section) -> bool {
     (s.flags & 0x2000000) != 0 || s.segment == b"__DWARF"
 }
 
+fn objc_imageinfo(s: Section) -> bool {
+    s.name == b"__objc_imageinfo" && (s.segment == b"__DATA" || s.segment == b"__DATA_CONST")
+}
+
 fn check_target(name: String, raw: Bytes, file: File) -> Result[(), String] {
     if file.cpu != 0x100000c || file.subtype != 0 || file.kind != 1 {
         return Error("\(name): expected an arm64 Mach-O object")
@@ -118,6 +123,7 @@ fn register_object(mut l: Link, input: ArchiveCandidate) -> Result[(u64, Option[
     let file = view input.file
     check_target(name, input.member.object, file)?
     let id = list.len(l.objects)
+    let first = list.len(l.pieces)
     let mut eh_frame: Option[u64] = None
     for i in 0u64 .. list.len(file.sections) {
         let s = view file.sections[i]
@@ -128,6 +134,19 @@ fn register_object(mut l: Link, input: ArchiveCandidate) -> Result[(u64, Option[
         }
         if s.addr % (1u64 << (s.align & 15)) != 0 {
             return Error("\(name): misaligned section")
+        }
+        if objc_imageinfo(s) {
+            if section_kind(s) != 0 || s.size != 8 || s.count != 0 {
+                return Error("\(name): invalid __objc_imageinfo record")
+            }
+            let record = list.word_le::[u64](input.member.object, s.offset)
+            if let Some((_, previous)) = l.objc_imageinfo {
+                if record != previous {
+                    return Error("\(name): conflicting __objc_imageinfo version or flags")
+                }
+            } else {
+                l.objc_imageinfo = Some((first + i, record))
+            }
         }
         if option.is_none(eh_frame) && s.name == b"__eh_frame" {
             eh_frame = Some(i)
@@ -157,7 +176,6 @@ fn register_object(mut l: Link, input: ArchiveCandidate) -> Result[(u64, Option[
         }
         map.insert(mut l.globals, clone(s.name), next)
     }
-    let first = list.len(l.pieces)
     for i in 0u64 .. list.len(file.sections) {
         list.push(mut l.pieces, Piece(object: id, section: i, live: false, home: 0, addr: 0))
         list.push(mut l.piece_fixups, [])
@@ -464,6 +482,15 @@ fn load(
     Ok(())
 }
 
+fn section_place(l: Link, object: u64, section: u64, offset: u64) -> Place {
+    if let Some((id, _)) = l.objc_imageinfo {
+        if objc_imageinfo(l.objects[object].file.sections[section]) {
+            return At(id, offset)
+        }
+    }
+    At(l.objects[object].first + section, offset)
+}
+
 fn defined_at(l: Link, object: u64, index: u64) -> Result[Place, String] {
     let file = view l.objects[object].file
     let s = view file.symbols[index]
@@ -475,7 +502,7 @@ fn defined_at(l: Link, object: u64, index: u64) -> Result[Place, String] {
     if s.value < home.addr || s.value - home.addr > home.size {
         return Error("\(l.objects[object].name): symbol lies outside its section")
     }
-    Ok(At(l.objects[object].first + section, s.value - home.addr))
+    Ok(section_place(l, object, section, s.value - home.addr))
 }
 
 fn root_at(l: Link, name: String) -> Result[Place, String] {
@@ -535,7 +562,6 @@ fn read_value(raw: Bytes, at: u64, wide: bool) -> u64 {
 
 fn section_fixups(mut l: Link, id: u64) -> Result[List[Fixup], String] {
     let object = l.pieces[id].object
-    let first = l.objects[object].first
     let place = l.pieces[id].section
     let offset = l.objects[object].file.sections[place].offset
     let table = l.objects[object].file.sections[place].relocations
@@ -591,7 +617,7 @@ fn section_fixups(mut l: Link, id: u64) -> Result[List[Fixup], String] {
                 if value < s.addr || value - s.addr > s.size {
                     return Error("\(l.objects[object].name): pointer lies outside its section")
                 }
-                target = At(first + index - 1, value - s.addr)
+                target = section_place(l, object, index - 1, value - s.addr)
             }
         } else if !external {
             return Error("\(l.objects[object].name): unsupported section relocation")
@@ -654,21 +680,17 @@ fn reach(mut l: Link, roots: List[String]) -> Result[(), String] {
         let place = root_at(l, name)?
         mark(mut l, mut queue, place)?
     }
-    let mut objc = false
+    if let Some((id, _)) = l.objc_imageinfo {
+        mark(mut l, mut queue, At(id, 0))?
+    }
     for id in 0u64 .. list.len(l.pieces) {
         let object = l.pieces[id].object
         let section = l.pieces[id].section
         if (l.objects[object].file.sections[section].flags & 0x10000000) == 0 {
             continue
         }
-        // The Objective-C runtime reads one record for the whole image.
-        if l.objects[object].file.sections[section].name == b"__objc_imageinfo" {
-            if objc {
-                continue
-            }
-            objc = true
-        }
-        mark(mut l, mut queue, At(id, 0))?
+        let place = section_place(l, object, section, 0)
+        mark(mut l, mut queue, place)?
     }
     for object in 0u64 .. list.len(l.objects) {
         for i in 0u64 .. list.len(l.objects[object].file.symbols) {
@@ -774,6 +796,7 @@ pub fn link_saved(
         libraries: replace(mut runtime.libraries, []),
         objects: [],
         pieces: [],
+        objc_imageinfo: None,
         piece_fixups: [],
         globals: map.new(),
         wanted: [],
