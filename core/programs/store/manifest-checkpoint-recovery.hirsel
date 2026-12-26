@@ -12,6 +12,8 @@ const CHECKPOINT_PACK_BULK_AFTER: u64 = 2
 
 const CHECKPOINT_PIN_PACK_BULK_AFTER: u64 = 4
 
+pkg const CHECKPOINT_PACK_FDS: u64 = 8
+
 type CachedCheckpointPack: send =
     OpenPack(file: HostFile, size: u64, reads: u64)
     | BufferedPack(buf: Arc[Bytes])
@@ -21,12 +23,15 @@ type IndexedCheckpointReader: send {
     path: String,
     head: page_layout.CheckpointHead,
     cached: Option[Arc[pages.CheckpointCache]],
-    shared_meta: Option[Arc[pages.CheckpointCache]],
+    shared: Option[Arc[pages.CheckpointReadCache]],
+    promoting: bool,
     allow_bulk: bool,
     pack_bulk_after: u64,
     nodes: Map[(u64, u64), Arc[pages.CheckpointCacheNode]],
     dirty_nodes: List[(u64, u64)],
     dirty_packs: List[u64],
+    open_order: Inline[u64, 8],
+    open_count: u64,
     packs: Map[u64, CachedCheckpointPack]
 }
 
@@ -108,7 +113,7 @@ fn new_indexed_checkpoint_reader(
     head: page_layout.CheckpointHead,
     next_stamp: u64,
     take cached: Option[Arc[pages.CheckpointCache]],
-    take shared_meta: Option[Arc[pages.CheckpointCache]],
+    take shared: Option[Arc[pages.CheckpointReadCache]],
     allow_bulk: bool,
     pack_bulk_after: u64,
 ) -> Result[CheckpointReader, store.Error] {
@@ -121,12 +126,15 @@ fn new_indexed_checkpoint_reader(
             path: paged_pack_path(root.pack)?,
             head,
             cached: take cached,
-            shared_meta: take shared_meta,
+            shared: take shared,
+            promoting: false,
             allow_bulk,
             pack_bulk_after,
             nodes: map.new(),
             dirty_nodes: list.new(),
             dirty_packs: list.new(),
+            open_order: [0; 8],
+            open_count: 0,
             packs: map.new(),
         )),
     ))
@@ -225,18 +233,14 @@ pkg fn open_checkpoint_reader_with_cache_mode(
     let Some(root) = checkpoint_root_option(tree.index) else {
         return Ok(open_unindexed_checkpoint_reader(d, tree.store, tree.next_stamp))
     }
-    let shared_meta: Option[Arc[pages.CheckpointCache]] = match take shared_in {
+    let shared: Option[Arc[pages.CheckpointReadCache]] = match take shared_in {
         Some(
             take held,
-        ) if pages.checkpoint_read_cache_matches(
-            held,
-            tree.store,
-            root,
-        ) => Some(arc.share(held.meta)),
+        ) if pages.checkpoint_read_cache_matches(held, tree.store, root) => Some(take held),
         _ => None,
     }
-    let known = match (view shared_meta, view tree.cache) {
-        (Some(held), _) => Some(held.head),
+    let known = match (view shared, view tree.cache) {
+        (Some(held), _) => Some(held.meta.head),
         (None, Some(held)) => Some(held.head),
         _ => None,
     }
@@ -257,7 +261,7 @@ pkg fn open_checkpoint_reader_with_cache_mode(
         head,
         tree.next_stamp,
         clone(tree.cache),
-        take shared_meta,
+        take shared,
         allow_bulk,
         pack_bulk_after,
     )
@@ -367,38 +371,19 @@ pkg fn close_checkpoint_reader(take source: CheckpointReader) -> Result[(), stor
     let IndexedCheckpoint(take indexed) = take mode else {
         return Ok(())
     }
-    let IndexedCheckpointReader(packs: take packs_in, ..) = take indexed
-    let mut packs = take packs_in
-    let mut err: Option[store.Error] = None
-    while map.len(packs) != 0 forever {
-        let mut seqs: Inline[u64, 64] = [0; 64]
-        let mut count = 0u64
-        for (seq, _) in packs {
-            if count >= 64 {
-                break
-            }
-            seqs[count] = seq
-            count += 1
+    let IndexedCheckpointReader(packs: take pending, open_order, open_count, ..) = take indexed
+    let mut packs = take pending
+    let mut first: Result[(), store.Error] = Ok(())
+    for i in 0 .. open_count {
+        let Some(OpenPack(file: take file, ..)) = map.remove(mut packs, open_order[i]) else {
+            fail("checkpoint reader: missing open pack")
         }
-        if count == 0 {
-            break
-        }
-        for i in 0 .. count {
-            if let Some(take pack) = map.remove(mut packs, seqs[i]) {
-                if let OpenPack(file: take opened, ..) = take pack {
-                    if let Error(take e) = disk_io(host.close(take opened)) {
-                        if option.is_none(err) {
-                            err = Some(take e)
-                        }
-                    }
-                }
-            }
+        let closed = disk_io(host.close(take file))
+        if result.is_ok(first) {
+            first = take closed
         }
     }
-    match take err {
-        Some(take e) => Error(take e),
-        None => Ok(()),
-    }
+    first
 }
 
 pkg fn reader_publish_cache(
@@ -446,9 +431,8 @@ pkg fn reader_publish_cache(
                 take new_frames,
             )
             let current = latest.read(slot)
-            indexed
-                .shared_meta = if pages.checkpoint_read_cache_matches(current, id, indexed.root) {
-                Some(arc.share(current.meta))
+            indexed.shared = if pages.checkpoint_read_cache_matches(current, id, indexed.root) {
+                Some(take current)
             } else {
                 None
             }
@@ -484,8 +468,8 @@ fn reader_held_node(
     if let Some(node) = map.get(indexed.nodes, key) {
         return Some(arc.share(node))
     }
-    if let Some(shared) = view indexed.shared_meta {
-        if let Some(node) = map.get(shared.nodes, key) {
+    if let Some(shared) = view indexed.shared {
+        if let Some(node) = pages.checkpoint_node(shared, key) {
             return Some(arc.share(node))
         }
     }
@@ -643,12 +627,48 @@ fn reader_index_tree(
     )
 }
 
+fn reader_remove_open(mut indexed: IndexedCheckpointReader, seq: u64) {
+    for i in 0 .. indexed.open_count {
+        if indexed.open_order[i] == seq {
+            indexed.open_count -= 1
+            for j in i .. indexed.open_count {
+                indexed.open_order[j] = indexed.open_order[j + 1]
+            }
+            return ()
+        }
+    }
+}
+
+fn reader_take_pack(
+    d: Dir,
+    mut indexed: IndexedCheckpointReader,
+    seq: u64,
+    name: String,
+    offset: u64,
+) -> Result[CachedCheckpointPack, store.Error] waits {
+    if let Some(take pack) = map.remove(mut indexed.packs, seq) {
+        reader_remove_open(mut indexed, seq)
+        return Ok(take pack)
+    }
+    if indexed.open_count == CHECKPOINT_PACK_FDS {
+        let oldest = indexed.open_order[0u64]
+        reader_remove_open(mut indexed, oldest)
+        let Some(OpenPack(file: take file, ..)) = map.remove(mut indexed.packs, oldest) else {
+            fail("checkpoint reader: missing open pack")
+        }
+        disk_io(host.close(take file))?
+    }
+    reader_open_pack(d, name, offset)
+}
+
 fn reader_return_open_pack(
     mut indexed: IndexedCheckpointReader,
     seq: u64,
     take pack: CachedCheckpointPack,
 ) waits {
     if let Ok(()) = map.try_reserve(mut indexed.packs, 1) {
+        indexed.open_order[indexed.open_count] = seq
+        indexed.open_count += 1
         map.insert(mut indexed.packs, seq, take pack)
     } else if let OpenPack(file: take opened, ..) = take pack {
         let _ = host.close(take opened)
@@ -669,8 +689,8 @@ fn reader_cache_buffered_pack(
 }
 
 fn reader_shared_pack_bytes(indexed: IndexedCheckpointReader, seq: u64) -> Option[Arc[Bytes]] {
-    if let Some(shared) = view indexed.shared_meta {
-        if let Some(raw) = map.get(shared.packs_raw, seq) {
+    if let Some(shared) = view indexed.shared {
+        if let Some(raw) = pages.checkpoint_pack(shared, seq) {
             return Some(arc.share(raw))
         }
     }
@@ -766,10 +786,7 @@ fn reader_extent(
     if let Some(whole) = view buffered {
         return buffered_extent(name, seq, whole, offset, width, digest, index)
     }
-    let pack = match map.remove(mut indexed.packs, seq) {
-        Some(take existing) => take existing,
-        None => reader_open_pack(d, name, offset)?,
-    }
+    let pack = reader_take_pack(d, mut indexed, seq, name, offset)?
     match take pack {
         BufferedPack(buf: take whole) => {
             let copied = buffered_extent(name, seq, whole, offset, width, digest, index)
@@ -1439,18 +1456,31 @@ pkg fn reader_checkpoint_cache(
     )))
 }
 
-pkg fn reader_load_collection_page(
-    mut source: CheckpointReader,
-    ptr: page_layout.PagePtr,
-) -> Result[Arc[page_layout.Page], store.Error] waits {
-    let name = paged_pack_path(ptr.pack)?
-    if ptr.stamp == 0 || ptr.stamp >= source.next_stamp {
-        return Error(format.disk_fault(name, ptr.offset, Malformed))
+// A promotion may reuse a decoded frame only at the edge that names it.
+// Never put a checkpoint branch in the resident stamp map before its
+// children and external values have been attached by the hydration walk.
+fn promotion_frame(
+    source: CheckpointReader,
+    id: format.TieredFrameId,
+) -> Option[View[Arc[format.TieredFrame]]] in source {
+    let IndexedCheckpoint(indexed) = view source.mode else {
+        return None
     }
-    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
-    let image = decode_memory_page(name, source.id, ptr, take raw, Collection)?
-    let lvl = page_layout.level(image)
-    if lvl >= 65 {
+    let Some(held) = view indexed.shared else {
+        return None
+    }
+    if !indexed.promoting {
+        return None
+    }
+    checkpoint_frame_at(held, source.next_stamp, id)
+}
+
+fn check_collection_edges(
+    name: String,
+    ptr: page_layout.PagePtr,
+    image: page_layout.Image,
+) -> Result[(), store.Error] {
+    if page_layout.level(image) >= 65 {
         return Error(format.disk_fault(name, ptr.offset, Malformed))
     }
     for i in 0 .. page_layout.count(image) {
@@ -1460,6 +1490,26 @@ pkg fn reader_load_collection_page(
             }
         }
     }
+    Ok(())
+}
+
+pkg fn reader_load_collection_page(
+    mut source: CheckpointReader,
+    ptr: page_layout.PagePtr,
+) -> Result[Arc[page_layout.Page], store.Error] waits {
+    let name = paged_pack_path(ptr.pack)?
+    if ptr.stamp == 0 || ptr.stamp >= source.next_stamp {
+        return Error(format.disk_fault(name, ptr.offset, Malformed))
+    }
+    if let Some(frame) = promotion_frame(source, format.tiered_frame_id(TieredPage(ptr))) {
+        if let TieredImage(page) = view frame.payload {
+            check_collection_edges(name, ptr, page_layout.image_of(page))?
+            return Ok(arc.share(page))
+        }
+    }
+    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
+    let image = decode_memory_page(name, source.id, ptr, take raw, Collection)?
+    check_collection_edges(name, ptr, image)?
     match page_layout.attach_checkpoint_page(take image) {
         Ok(take page) => Ok(take page),
         Error(_) => Error(format.disk_fault(name, ptr.offset, Malformed)),
@@ -1473,6 +1523,11 @@ pkg fn reader_load_blob(
     let name = paged_pack_path(body.pack)?
     if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
         return Error(format.disk_fault(name, body.offset, Malformed))
+    }
+    if let Some(frame) = promotion_frame(source, format.tiered_frame_id(TieredBlob(body))) {
+        if let TieredValue(raw) = view frame.payload {
+            return Ok(arc.share(raw))
+        }
     }
     let wire = recovery_frame(mut source, page_layout.blob_frame(body), 1)?
     let mut zstd = zstd_slot()
@@ -1504,7 +1559,16 @@ pkg fn hydrate_page_tree_with(
     tree: pages.PageTree,
     mut loaded: Map[u64, Arc[page_layout.Page]],
 ) -> Result[pages.PageTree, store.Error] waits {
-    hydrate_collections_with(d, tree, None, mut loaded)
+    promote_page_tree(d, tree, mut loaded, None)
+}
+
+pkg fn promote_page_tree(
+    d: Dir,
+    tree: pages.PageTree,
+    mut loaded: Map[u64, Arc[page_layout.Page]],
+    cache: Option[Latest[pages.CheckpointReadCache]],
+) -> Result[pages.PageTree, store.Error] waits {
+    hydrate_collections_with(d, tree, None, mut loaded, cache)
 }
 
 /// With a collection key, keep the checkpoint for the untouched siblings.
@@ -1514,7 +1578,23 @@ pkg fn hydrate_collections(
     only: Option[Bytes],
 ) -> Result[pages.PageTree, store.Error] waits {
     let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
-    hydrate_collections_with(d, tree, only, mut loaded)
+    hydrate_collections_with(d, tree, only, mut loaded, None)
+}
+
+fn promotion_reader(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    cache: Option[Latest[pages.CheckpointReadCache]],
+) -> Result[CheckpointReader, store.Error] waits {
+    let shared = match view cache {
+        Some(slot) => Some(latest.read(slot)),
+        None => None,
+    }
+    let mut reader = open_checkpoint_reader_with_cache(d, tree, take shared, true)?
+    if let IndexedCheckpoint(mut indexed) = reader.mode {
+        indexed.promoting = true
+    }
+    Ok(take reader)
 }
 
 fn hydrate_collections_with(
@@ -1522,6 +1602,7 @@ fn hydrate_collections_with(
     tree: pages.PageTree,
     only: Option[Bytes],
     mut loaded: Map[u64, Arc[page_layout.Page]],
+    cache: Option[Latest[pages.CheckpointReadCache]],
 ) -> Result[pages.PageTree, store.Error] waits {
     let Some(backing) = view tree.checkpoint else {
         return Ok(pages.share_page_tree(tree))
@@ -1537,7 +1618,7 @@ fn hydrate_collections_with(
             },
         )?,
     }
-    let reader = open_checkpoint_reader_with_cache(d, backing, None, true)?
+    let reader = promotion_reader(d, backing, cache)?
     let mut walk = new_hydration(
         take reader,
         None,

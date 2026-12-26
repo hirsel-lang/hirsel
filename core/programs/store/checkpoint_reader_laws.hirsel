@@ -548,3 +548,185 @@ fn checkpoint_without_an_index_reads_the_same_tree(
     }
     Ok(())
 }
+
+@test
+fn checkpoint_cursor_bounds_pack_files_across_forward_and_reverse_scans(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let shape = ckr_pages()
+    let s = ckr_open(d, tasks, c, r, shape)?
+    let idle = ckr_files(s)
+    for reverse in [false, true] {
+        let mut cursor = manifest.checkpoint_cursor_mode(
+            s.dir,
+            s.tree,
+            s.collections,
+            s.leading,
+            s.leading,
+            s.high,
+            reverse,
+            None,
+            false,
+        )?
+        let mut peak = 0u64
+        for i in 0 .. shape.bulk_rows {
+            let key = if reverse {
+                shape.bulk_rows - 1 - i
+            } else {
+                i
+            }
+            ckr_row(shape, key, manifest.checkpoint_next(s.dir, mut cursor)?)
+            peak = order.max(peak, ckr_files(s) - idle)
+        }
+        manifest.close_checkpoint_cursor(take cursor)?
+        if peak != manifest.CHECKPOINT_PACK_FDS || ckr_files(s) != idle {
+            fail("checkpoint pack handles peaked at \(peak), left \(ckr_files(s)) from \(idle)")
+        }
+    }
+    ckr_close(d, take s)
+}
+
+// Give promotion an empty directory and no cached index nodes or pack bytes.
+// Only an exact decoded hit can return the page. Rotate the hit out of the
+// front first, as happens during the run of point reads that triggers a load.
+@test
+fn checkpoint_cache_promotion_reuses_only_exact_frames(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let s = ckr_open(d, tasks, c, r, ckr_pages())?
+    let Some((ColdPage(ptr), _)) = page_layout.collection_slot(s.collections, s.leading) else {
+        fail("missing cold collection")
+    }
+    let mut session = manifest.new_checkpoint_pin_session(None)
+    let verified = manifest.checkpoint_pin_in_session(
+        s.dir,
+        s.tree,
+        Collection,
+        TieredPage(ptr),
+        mut session,
+    )
+    manifest.finish_checkpoint_pin_session(take session)?
+    let frame = (take verified)?
+    let TieredImage(page) = view frame.payload else {
+        fail("expected a collection page")
+    }
+    let tree = manifest.law_uncached(s.tree)
+    let Some(meta) = view s.tree.cache else {
+        fail("missing checkpoint head")
+    }
+    let slot = ckr_slot()
+    let mut delta: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+    assert(pages.record_decoded(mut delta, frame))
+    pages.publish_checkpoint_read_cache(
+        slot,
+        false,
+        tree.store,
+        tree.index,
+        meta.head,
+        map.new(),
+        map.new(),
+        take delta,
+    )
+    let mut scan: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+    cache_law_decode(mut scan, ptr.pack, ptr.offset + 1, TieredValue(arc.new([1u8])))
+    pages.publish_checkpoint_read_cache(
+        slot,
+        true,
+        tree.store,
+        tree.index,
+        meta.head,
+        map.new(),
+        map.new(),
+        take scan,
+    )
+    assert(!map.contains(latest.read(slot).decoded, (ptr.pack, ptr.offset)))
+    let hit = manifest.law_promotion_page(d, tree, slot, ptr)?
+    assert(
+        page_layout.payload(page_layout.image_of(hit))
+            == page_layout.payload(page_layout.image_of(page)),
+    )
+    let mut foreign = clone(tree)
+    foreign.store.lo = tree.store.lo ^ 1
+    assert(result.is_err(manifest.law_promotion_page(d, foreign, slot, ptr)))
+    let mut other = clone(tree)
+    other.index.node.offset += 1
+    assert(result.is_err(manifest.law_promotion_page(d, other, slot, ptr)))
+    for mismatched in [clone(foreign), clone(other)] {
+        let local = ckr_slot()
+        let mut pins = manifest.new_checkpoint_pin_session(Some(latest.handle(local)))
+        let _ = manifest.checkpoint_pin_in_session(
+            s.dir,
+            s.tree,
+            Collection,
+            TieredPage(ptr),
+            mut pins,
+        )?
+        assert(result
+            .is_err(manifest.checkpoint_pin_in_session(
+            d,
+            mismatched,
+            Collection,
+            TieredPage(ptr),
+            mut pins,
+        )))
+        manifest.finish_checkpoint_pin_session(take pins)?
+        assert(pages.checkpoint_read_cache_matches(latest.read(local), tree.store, tree.index))
+    }
+    let mut pins = manifest.new_checkpoint_pin_session(Some(latest.handle(slot)))
+    assert(result
+        .is_err(manifest.checkpoint_pin_in_session(
+        d,
+        tree,
+        CollectionMap,
+        TieredPage(ptr),
+        mut pins,
+    )))
+    manifest.finish_checkpoint_pin_session(take pins)?
+    let mut stale = clone(tree)
+    stale.next_stamp = ptr.stamp
+    assert(result.is_err(manifest.law_promotion_page(d, stale, slot, ptr)))
+    let mut changed = ptr
+    changed.stamp -= 1
+    assert(result.is_err(manifest.law_promotion_page(d, tree, slot, changed)))
+    changed = ptr
+    changed.checksum = ptr.checksum ^ 1
+    assert(result.is_err(manifest.law_promotion_page(d, tree, slot, changed)))
+    changed = ptr
+    changed.wire -= 1
+    assert(result.is_err(manifest.law_promotion_page(d, tree, slot, changed)))
+    for wrong in [
+        page_layout.empty(0, ptr.stamp, CollectionMap),
+        page_layout.empty(0, ptr.stamp + 1, Collection),
+    ] {
+        let poisoned = ckr_slot()
+        let mut bad: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+        assert(pages.record_decoded(
+            mut bad,
+            arc
+                .new(format.TieredFrame(
+                identity: frame.identity,
+                payload: TieredImage(arc.share(wrong)),
+            )),
+        ))
+        pages.publish_checkpoint_read_cache(
+            poisoned,
+            false,
+            tree.store,
+            tree.index,
+            meta.head,
+            map.new(),
+            map.new(),
+            take bad,
+        )
+        assert(result.is_err(manifest.law_promotion_page(d, tree, poisoned, ptr)))
+    }
+    pages.retire_checkpoint_read_cache(slot)
+    assert(result.is_err(manifest.law_promotion_page(d, tree, slot, ptr)))
+    ckr_close(d, take s)
+}

@@ -1,4 +1,5 @@
 type LocalBatchCounts: send {
+    reads: u64,
     opens: u64,
     closes: u64,
     peak: u64
@@ -10,7 +11,7 @@ fn local_batch_serve(
     take second: Option[Bytes],
 ) -> LocalBatchCounts waits {
     let mut server = take port
-    let mut counts = LocalBatchCounts(opens: 0, closes: 0, peak: 0)
+    let mut counts = LocalBatchCounts(reads: 0, opens: 0, closes: 0, peak: 0)
     let missing_second = option.is_none(second)
     let second_bytes: Bytes = match take second {
         Some(take data) => take data,
@@ -42,6 +43,7 @@ fn local_batch_serve(
                 }
             },
             ReadAt(file: id, at: at, room: room) => {
+                counts.reads += 1
                 let other = option.unwrap(map.get(open_files, id))
                 let raw = if other {
                     if missing_second {
@@ -326,6 +328,142 @@ fn test_local_tiered_pager_batch_failures(tasks: Tasks) -> Result[(), Error] wai
         }
         if counts.opens != 2 || counts.closes != expected || counts.peak > expected {
             fail("local batch: each pack is tried once and every opened handle closes")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn test_local_tiered_pager_reuses_only_live_pack_files(tasks: Tasks) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 1, lo: 2)
+    let (take left, first_pack, take first) = local_batch_pack(owner, 8, 40)?
+    let (take right, second_pack, take second) = local_batch_pack(owner, 9, 41)?
+    let (dir, take port) = provide.dir(bytes 65536)
+    let observer = task.spawn(
+        tasks,
+        bytes 1048576,
+        take port,
+        take left,
+        Some(take right),
+        local_batch_serve,
+    )
+    let pager.TieredPagerLink(
+        requests: take requests,
+        writer: take writer,
+        worker: take worker,
+        notices: take notices,
+    ) = pager.start_directory_tiered_pager_link(
+        tasks,
+        owner,
+        DiskOpen(1),
+        dir,
+        pager.TieredPagerFunding(
+            queue_slots: 1,
+            cache_bytes: 0,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 4194304,
+            cut_pins: false,
+        ),
+    )?
+    for row in 0u64 .. 8 {
+        let mut demand = local_batch_demand(first_pack, second_pack, first, second)
+        demand.siblings = list.new()
+        demand.target = clone(first[row])
+        if row >= 6 {
+            demand.next_stamp = 57
+        }
+        if row == 4 {
+            let mut ids = 2u64
+            demand.packs = std.omap.remove(mut ids, demand.packs, 9u64)
+        } else {
+            list.push(mut demand.siblings, clone(second[row]))
+        }
+        let (
+            answer,
+            received,
+        ): (
+            Sender[Result[pager.TieredPointDelivery, Error]],
+            Receiver[Result[pager.TieredPointDelivery, Error]],
+        ) = channel.new(1)
+        result.unwrap(pager.send_pager(requests, PagerPoint(take demand, take answer)))
+        let delivery = result.unwrap(channel.receive(received))?
+        let width = if row == 4 {
+            1u64
+        } else {
+            2u64
+        }
+        assert(list.len(delivery.frames) == width && delivery.faults == width)
+        for i in 0 .. width {
+            assert(delivery.frames[i].identity.stamp == 40 + row * 2 + i)
+        }
+    }
+    drop(take writer)
+    drop(take notices)
+    drop(take requests)
+    result.unwrap(task.join(take worker))
+    drop(take dir)
+    let counts = result.unwrap(task.join(take observer))
+    assert(counts.opens == 5 && counts.closes == 5 && counts.peak == 2)
+    Ok(())
+}
+
+@test
+fn test_local_tiered_pager_batches_adjacent_siblings_in_request_order(
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 1, lo: 2)
+    let (take data, inventory, take edges) = local_batch_pack(owner, 8, 40)?
+    for reverse in [false, true] {
+        for damaged in [false, true] {
+            let mut raw = clone(data)
+            let bad = format.tiered_frame_id(edges[3u64])
+            if damaged {
+                raw[bad.offset + 24] ^= 1u8
+            }
+            let (dir, take port) = provide.dir(bytes 65536)
+            let observer = task.spawn(
+                tasks,
+                bytes 1048576,
+                take port,
+                take raw,
+                None,
+                local_batch_serve,
+            )
+            let mut demand = local_batch_demand(inventory, inventory, edges, edges)
+            demand.siblings = list.new()
+            for i in 0u64 .. 8 {
+                let at = if reverse {
+                    7 - i
+                } else {
+                    i
+                }
+                if i == 0 {
+                    demand.target = clone(edges[at])
+                } else {
+                    list.push(mut demand.siblings, clone(edges[at]))
+                }
+            }
+            let mut cache = pager.new_tiered_cache(1048576)
+            let got = pager.dir_tiered_pager_point(dir, mut cache, owner, demand)?
+            if damaged {
+                let Some((edge, Corrupt(problem))) = view got.failure else {
+                    fail("a bad sibling was delivered")
+                }
+                assert(format.tiered_frame_id(edge) == bad && problem.offset == bad.offset)
+            } else {
+                assert(option.is_none(got.failure) && list.len(got.frames) == 8)
+                for i in 0u64 .. 8 {
+                    let at = if reverse {
+                        7 - i
+                    } else {
+                        i
+                    }
+                    assert(got.frames[i].identity == format.tiered_frame_id(edges[at]))
+                }
+            }
+            drop(take dir)
+            let counts = result.unwrap(task.join(take observer))
+            assert(counts.reads == 1 && counts.opens == 1 && counts.closes == 1)
         }
     }
     Ok(())

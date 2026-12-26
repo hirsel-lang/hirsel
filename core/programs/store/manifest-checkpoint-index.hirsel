@@ -113,11 +113,13 @@ pkg fn read_checkpoint_frame(
     expected: page_layout.LocatedFrame,
     class: u8,
 ) -> Result[Bytes, store.Error] waits {
-    let mut file = checkpoint_frame_file(d, indexed, expected, class)?
     let name = paged_pack_path(expected.pack)?
+    let mut file = checkpoint_frame_file(d, indexed, expected, class)?
     let width: u64 = int.widen(expected.wire)
-    let raw = read_disk_bytes(mut file, name, expected.offset, 16 + width)?
-    disk_io(host.close(take file))?
+    let read = read_disk_bytes(mut file, name, expected.offset, 16 + width)
+    let closed = disk_io(host.close(take file))
+    let raw = read?
+    closed?
     if !verify_checkpoint_frame_digest(expected.pack, expected.offset, raw, indexed.digest) {
         return Error(format.disk_fault(name, expected.offset, Checksum))
     }
@@ -323,17 +325,59 @@ fn checkpoint_leaf(
     )
 }
 
+fn checkpoint_frame_at(
+    held: pages.CheckpointReadCache,
+    next_stamp: u64,
+    id: format.TieredFrameId,
+) -> Option[View[Arc[format.TieredFrame]]] in held {
+    if id.stamp == 0 || id.stamp >= next_stamp {
+        return None
+    }
+    let frame = pages.checkpoint_frame(held, (id.pack, id.offset))?
+    if frame.identity != id {
+        return None
+    }
+    match (id.kind, view frame.payload) {
+        (PageFrame, TieredImage(page)) => {
+            let image = page_layout.image_of(page)
+            if page_layout.key_domain(image) == Collection && page_layout.stamp(image) == id.stamp {
+                return Some(frame)
+            }
+        },
+        (BlobFrame, TieredValue(raw)) => {
+            if list.len(raw) + 8 == id.logical {
+                return Some(frame)
+            }
+        },
+        _ => (),
+    }
+    None
+}
+
+fn checkpoint_cached_frame(
+    shared: Option[Arc[pages.CheckpointReadCache]],
+    tree: pages.DirectoryTree,
+    id: format.TieredFrameId,
+) -> Option[View[Arc[format.TieredFrame]]] in shared {
+    let Some(held) = view shared else {
+        return None
+    }
+    if !pages.checkpoint_read_cache_matches(held, tree.store, tree.index) {
+        return None
+    }
+    checkpoint_frame_at(held, tree.next_stamp, id)
+}
+
 fn checkpoint_cached_page(
     shared: Option[Arc[pages.CheckpointReadCache]],
     tree: pages.DirectoryTree,
     ptr: page_layout.PagePtr,
 ) -> Option[Arc[page_layout.Page]] {
-    if let Some(held) = view shared {
-        if pages.checkpoint_read_cache_matches(held, tree.store, tree.index) {
-            return pages.decoded_page(held.decoded, ptr)
-        }
+    let frame = checkpoint_cached_frame(shared, tree, format.tiered_frame_id(TieredPage(ptr)))?
+    match frame.payload {
+        TieredImage(page) => Some(arc.share(page)),
+        TieredValue(_) => None,
     }
-    None
 }
 
 fn checkpoint_cached_blob(
@@ -341,12 +385,11 @@ fn checkpoint_cached_blob(
     tree: pages.DirectoryTree,
     body: page_layout.BlobRef,
 ) -> Option[Arc[Bytes]] {
-    if let Some(held) = view shared {
-        if pages.checkpoint_read_cache_matches(held, tree.store, tree.index) {
-            return pages.decoded_blob(held.decoded, body)
-        }
+    let frame = checkpoint_cached_frame(shared, tree, format.tiered_frame_id(TieredBlob(body)))?
+    match frame.payload {
+        TieredValue(raw) => Some(arc.share(raw)),
+        TieredImage(_) => None,
     }
-    None
 }
 
 type CheckpointLookup {
@@ -968,26 +1011,27 @@ pkg fn checkpoint_pin_in_session(
             ))
         }
     }
-    let key = (identity.pack, identity.offset)
-    if let Some(hit) = map.get(session.local, key) {
-        if hit.identity == identity {
-            return Ok(arc.share(hit))
-        }
+    let need_reopen = match view session.reader {
+        Some(r) => !reader_matches_tree(r, tree),
+        None => true,
     }
-    if let Some(held) = view session.shared {
-        if pages.checkpoint_read_cache_matches(held, tree.store, tree.index) {
-            if let Some(hit) = map.get(held.decoded, key) {
+    let cacheable = match target {
+        TieredPage(_) => domain == Collection,
+        TieredBlob(_) => true,
+    }
+    if cacheable {
+        if !need_reopen {
+            if let Some(hit) = map.get(session.local, (identity.pack, identity.offset)) {
                 if hit.identity == identity {
                     return Ok(arc.share(hit))
                 }
             }
         }
+        if let Some(hit) = checkpoint_cached_frame(session.shared, tree, identity) {
+            return Ok(arc.share(hit))
+        }
     }
     let name = paged_pack_path(identity.pack)?
-    let need_reopen = match view session.reader {
-        Some(r) => !reader_matches_tree(r, tree),
-        None => true,
-    }
     if need_reopen {
         flush_checkpoint_pin_session(mut session)?
         let shared_for_reader: Option[Arc[pages.CheckpointReadCache]] = match view session.shared {
@@ -1008,10 +1052,6 @@ pkg fn checkpoint_pin_in_session(
             mut source,
         ) => checkpoint_pin_from_reader(mut source, tree, domain, target, identity, name)?,
         None => return Error(format.disk_fault(name, identity.offset, Absent)),
-    }
-    let cacheable = match target {
-        TieredPage(_) => domain == Collection,
-        TieredBlob(_) => true,
     }
     if cacheable && option.is_some(session.cache_slot) {
         let _ = pages.record_decoded(mut session.local, frame)
