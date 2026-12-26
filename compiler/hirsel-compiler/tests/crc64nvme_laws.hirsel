@@ -80,13 +80,38 @@ fn crc_linked_table(text: String, width: u64, poly: u64) -> Bytes {
 }
 
 fn crc_eval(mut vm: RnVm, b: ir.Body, data: u64, len: u64, seed: u64) -> u64 {
-    rn_store(mut vm, RN_CONTEXT, data)
-    rn_store(mut vm, RN_CONTEXT + 8, len)
-    rn_store(mut vm, RN_CONTEXT + 16, len)
-    let Some(value) = rn_exec(mut vm, [], b, [seed, RN_CONTEXT]) else {
+    let header = 0x28000000u64
+    rn_store(mut vm, header, data)
+    rn_store(mut vm, header + 8, len)
+    rn_store(mut vm, header + 16, len)
+    rn_store(mut vm, RN_WINDOW, 65536)
+    rn_store(mut vm, RN_STEPS, 65536)
+    rn_store(mut vm, RN_WINDOWS, 9)
+    let Some(value) = rn_exec(mut vm, [], b, [seed, header]) else {
         fail("CRC failed")
     }
+    let used = 655360 - (rn_load(vm, RN_WINDOWS) * 65536 + rn_load(vm, RN_STEPS))
+    assert(
+        used
+            == if b.task_base == 0 {
+                0u64
+            } else {
+                1 + 9 * len
+            },
+    )
     value[0]
+}
+
+fn crc_bind_table(mut b: ir.Body, expected: String, base: u64) {
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: c) = b.insts[k] {
+            let row = b.calls[int.widen(c.id)]
+            if let ir.Runtime(r) = row.callee && ir.spelled(b, r, expected) {
+                let ptr = b.pool[int.widen(row.results.start)]
+                b.insts[k] = ir.Const(result: ptr, bits: base)
+            }
+        }
+    }
 }
 
 fn crc_differential(width: u64, poly: u64, routine: String) {
@@ -110,26 +135,72 @@ fn crc_differential(width: u64, poly: u64, routine: String) {
     }
     assert(ir.spelled(b, name, expected))
     assert(has_cycle(b) == table)
+    let main = "fn main(tasks: Tasks) -> u\(width) waits { let _ = tasks\n update(0, b\"ab\") }\n"
+    let raw = cost_bodies("\(source)\(main)")
+    let mut metered = led_loops(raw)
+    if metered[0].task_base == 0 || !calls_runtime(metered[0], expected) {
+        fail(graph.print(metered[0]))
+    }
     let mut vm = rn_vm()
     if table {
         // Resolve the zero-argument static address accessor to the VM's
         // read-only mapping of the bytes taken from the target images.
         vm.payloads = (0x20000000, crc_linked_table(source, width, poly))
-        let ptr = b.pool[int.widen(b.calls[0].results.start)]
-        for k in 0u64 .. list.len(b.insts) {
-            if let ir.Call(..) = b.insts[k] {
-                b.insts[k] = ir.Const(result: ptr, bits: vm.payloads.0)
+        crc_bind_table(mut b, expected, vm.payloads.0)
+        crc_bind_table(mut metered[0], expected, vm.payloads.0)
+    } else {
+        let probe = fill_call_probe(metered[0], "task_work_steps")
+        for n in [1u64, 2048u64, 2049u64, 4096u64, 4097u64, 65536u64] {
+            let header = loop_list(mut vm, 0x30000000, n)
+            rn_store(mut vm, RN_WINDOW, 65536)
+            rn_store(mut vm, RN_STEPS, 65536)
+            let Some(args) = rn_exec(mut vm, [], probe, [0, header]) else {
+                fail("missing CRC charge")
             }
+            assert(list.len(args) == 4 && args[0] == order.min(n, (65536u64 - 2) / 9))
+            assert(
+                args[1]
+                    == if width == 64 {
+                        11u64
+                    } else {
+                        12u64
+                    },
+            )
+            assert(args[2] == 1 && args[3] != 0)
+        }
+        for steps in 1u64 .. 23 {
+            assert(crc_observe(raw[0], steps) == crc_observe(metered[0], steps))
         }
     }
     let base = 0x30000000u64
     let mask = int.U64_MAX >> (64 - width)
     let mut random = 0xb800face3412abcdu64
-    for i in 0u64 .. 4112 {
+    let max = if table {
+        4096u64
+    } else {
+        65536u64
+    }
+    for i in 0u64 .. max + 16 {
         random = int.wrapping_add(int.wrapping_mul(random, 6364136223846793005), 1)
         rn_put_byte(mut vm, base + i, random >> 56)
     }
-    for n in [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 63u64, 64u64, 257u64, 4096u64] {
+    for n in [
+        0u64,
+        1u64,
+        7u64,
+        8u64,
+        15u64,
+        16u64,
+        63u64,
+        64u64,
+        65u64,
+        257u64,
+        4096u64,
+        65536u64,
+    ] {
+        if n > max {
+            continue
+        }
         for off in [0u64, 1u64, 7u64, 15u64] {
             let at = base + off
             let seed = if off == 0 {
@@ -151,6 +222,7 @@ fn crc_differential(width: u64, poly: u64, routine: String) {
                 }
             }
             assert(crc_eval(mut vm, b, at, n, seed) == answer)
+            assert(crc_eval(mut vm, metered[0], at, n, seed) == answer)
             let split = n / 3
             let prior = crc_eval(mut vm, b, at, split, seed)
             assert(crc_eval(mut vm, b, at + split, n - split, prior) == answer)
@@ -269,7 +341,7 @@ fn crc_declines(source: String, task: bool, trap: bool, writes: u64) {
 
 fn crc_near_matches() {
     let src = reflected_source(64, 0x9a6c9329ac4bc9b5)
-    crc_declines(src, true, false, 0)
+    crc_declines(swap(src, "8u32", "7u32"), true, false, 0)
     crc_declines(swap(src, "8u32", "7u32"), false, false, 0)
     crc_declines(swap(src, "8u32", "9u32"), false, false, 0)
     crc_declines(swap(swap(src, ">>", "<<"), ">>", "<<"), false, false, 0)

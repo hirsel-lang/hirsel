@@ -15,17 +15,19 @@ fn crc64_call(
     single_result(crc_update(mut l, "crc64nvme", values[0], values[1]))
 }
 
+fn crc_shift(name: String) -> u64 {
+    if name == "crc64nvme" {
+        11
+    } else {
+        12
+    }
+}
+
 fn crc_update(mut l: Lower, name: String, seed: ir.ValueId, input: ir.ValueId) -> ir.ValueId {
     let data = read_word(mut l, input, 0)
     let len = read_word(mut l, input, 1)
     if l.program.tasks {
-        // MEM-30: 2 KiB to a step for CRC-64/NVME and 4 KiB for the others.
-        let shift: u64 = if name == "crc64nvme" {
-            11
-        } else {
-            12
-        }
-        task_work(mut l, len, shift, 1)
+        task_work(mut l, len, crc_shift(name), 1)
     }
     one(runtime3(mut l, name, seed, data, len, 1, false))
 }
@@ -34,6 +36,7 @@ fn crc_update(mut l: Lower, name: String, seed: ir.ValueId, input: ir.ValueId) -
 type CrcRange: plain {
     head: u64,
     body: u64,
+    at: u64,
     leave: ir.EdgeId,
     limit: ir.ValueId,
     state: ir.ValueId,
@@ -70,8 +73,7 @@ fn crc_range(
         || f.exc[h]
         || list.len(f.preds[h]) != 2
         || head.params.len != 2
-        || head.insts.len != 1
-        || bits_made(b, defs, arg_of(b, e, 0)) != Some(0) {
+        || head.insts.len != 1 {
         return None
     }
     let ir.Branch(condition: v, yes: y, no: n) = head.term else {
@@ -86,8 +88,14 @@ fn crc_range(
     ) = b.insts[int.widen(head.insts.start)] else {
         return None
     }
+    let at = if index == ir.param(b, h, 0) {
+        0u64
+    } else {
+        1u64
+    }
     if r != v
-        || index != ir.param(b, h, 0)
+        || index != ir.param(b, h, at)
+        || bits_made(b, defs, arg_of(b, e, at)) != Some(0)
         || outer && ty != ir.U64
         || !outer && bits_made(b, defs, ir.value_name(end)) != Some(8) {
         return None
@@ -95,10 +103,11 @@ fn crc_range(
     Some(CrcRange(
         head: h,
         body: crc_next(b, f, y)?,
+        at: at,
         leave: n,
         limit: end,
-        state: ir.param(b, h, 1),
-        seed: value_of(arg_of(b, e, 1)),
+        state: ir.param(b, h, 1 - at),
+        seed: value_of(arg_of(b, e, 1 - at)),
     ))
 }
 
@@ -109,27 +118,37 @@ fn crc_back(
     e: ir.EdgeId,
     range: CrcRange,
     state: ir.ValueId,
-) -> bool {
-    let Some(t) = crc_next(b, f, e) else {
-        return false
-    }
-    let Some(back) = crc_jump(b, t) else {
-        return false
-    }
+) -> Option[u64] {
+    let t = crc_next(b, f, e)?
+    let back = crc_jump(b, t)?
     let k: u64 = int.widen(back.id)
     let r = b.blocks[t].insts
+    let mut i: u64 = int.widen(r.start)
+    let mut tick = PR_NONE
+    if b.task_base != 0 {
+        if r.len != 4 || !is_tick(b, i + 1) || defs[tick_site(b, b.insts[i + 1])] != i {
+            return None
+        }
+        let ir.Const(..) = b.insts[i] else {
+            return None
+        }
+        tick = i + 1
+        i += 2
+    }
     if int.widen(b.edges[k].target.id) != range.head
-        || value_of(arg_of(b, k, 1)) != state
-        || r.len != 2 {
-        return false
+        || value_of(arg_of(b, k, 1 - range.at)) != state
+        || ir.end(r) != i + 2 {
+        return None
     }
-    let i: u64 = int.widen(r.start)
     let ir.Const(bits: 1, ..) = b.insts[i] else {
-        return false
+        return None
     }
-    let next = arg_of(b, k, 0)
-    defs[next] == i + 1
-        && moved_by(b, defs, next, ir.value_name(ir.param(b, range.head, 0)), 1, false)
+    let next = arg_of(b, k, range.at)
+    let index = ir.param(b, range.head, range.at)
+    if defs[next] != i + 1 || !moved_by(b, defs, next, ir.value_name(index), 1, false) {
+        return None
+    }
+    Some(tick)
 }
 
 type CrcLoop: plain {
@@ -138,11 +157,12 @@ type CrcLoop: plain {
     inner: CrcRange,
     data: ir.ValueId,
     step: CrcBit,
+    tick: u64,
 }
 
 // Both header words are live on entry. Only the addressed byte is read on a
-// turn, at data + index, while index < len. No tick, failure or write can
-// intervene between the reads of the two words or anywhere on either cycle.
+// turn, at data + index, while index < len. Only the two closing ticks may
+// reach the runtime on either cycle.
 fn crc_loop(
     b: ir.Body,
     f: PrFlow,
@@ -153,16 +173,15 @@ fn crc_loop(
     let outer = crc_range(b, f, defs, crc_jump(b, before)?, true)?
     let inner = crc_range(b, f, defs, crc_jump(b, outer.body)?, false)?
     let tail = crc_next(b, f, inner.leave)?
-    if b.blocks[tail].insts.len != 0
-        || !crc_back(b, f, defs, crc_jump(b, tail)?, outer, inner.state) {
+    if b.blocks[tail].insts.len != 0 {
         return None
     }
+    let tick = crc_back(b, f, defs, crc_jump(b, tail)?, outer, inner.state)?
     let (step, join) = ir.map_get(bits, inner.body)?
-    if step.state != inner.state
-        || b.blocks[join].insts.len != 0
-        || !crc_back(b, f, defs, crc_jump(b, join)?, inner, step.next) {
+    if step.state != inner.state || b.blocks[join].insts.len != 0 {
         return None
     }
+    let _ = crc_back(b, f, defs, crc_jump(b, join)?, inner, step.next)?
     let test = b.blocks[inner.body].insts
     for i in int.widen(test.start) .. ir.end(test) {
         if !guard_pure_head_inst(b.insts[i]) {
@@ -217,7 +236,8 @@ fn crc_loop(
     ) = crc_def(b, defs, ptr)? else {
         return None
     }
-    if ix != ir.param(b, outer.head, 0) || bits_made(b, defs, ir.value_name(zero)) != Some(0) {
+    if ix != ir.param(b, outer.head, outer.at)
+        || bits_made(b, defs, ir.value_name(zero)) != Some(0) {
         return None
     }
     let r = b.blocks[outer.body].insts
@@ -259,7 +279,7 @@ fn crc_loop(
             _ => return None,
         }
     }
-    Some(CrcLoop(before: before, outer: outer, inner: inner, data: data, step: step))
+    Some(CrcLoop(before: before, outer: outer, inner: inner, data: data, step: step, tick: tick))
 }
 
 fn crc_binary(
@@ -288,30 +308,148 @@ fn crc_append(mut w: ir.Body, t: u64, extra: List[ir.Inst], origin: ir.Origin) {
     w.blocks[t].insts = pk_range(start, list.len(w.insts))
 }
 
+fn crc_edge(mut w: ir.Body, r: CrcRange, index: ir.ValueId, state: ir.ValueId) -> ir.EdgeId {
+    if r.at == 0 {
+        fresh_edge(mut w, r.head, [index, state])
+    } else {
+        fresh_edge(mut w, r.head, [state, index])
+    }
+}
+
+fn crc_block(mut w: ir.Body, term: ir.Terminator) -> u64 {
+    let empty = ir.Range(start: 0, len: 0)
+    ir.push(mut w.blocks, ir.Block(params: empty, insts: empty, term: term))
+    ir.push(mut w.raises, 0)
+    list.len(w.blocks) - 1
+}
+
+// Keep the byte containing a slow tick on the original path, including the
+// two different failure sites and the cleanup in force at each one.
+fn crc_window(
+    mut w: ir.Body,
+    t: u64,
+    cost: u64,
+    origin: ir.Origin,
+) -> (u64, ir.ValueId, ir.ValueId) {
+    let ir.Jump(slow) = w.blocks[t].term else {
+        fail("missing CRC loop entry")
+    }
+    let at = step_word(mut w)
+    let window = fresh_value(mut w)
+    let steps = fresh_value(mut w)
+    let fits = fresh_value(mut w)
+    crc_append(
+        mut w,
+        t,
+        [
+            ir.Place(address: at, fail: None),
+            ir.Read(result: window, address: at),
+            ir.Const(result: steps, bits: cost),
+            ir.Compare(op: ir.Lt, ty: ir.I64, result: fits, left: steps, right: window),
+        ],
+        origin,
+    )
+    let fast = crc_block(mut w, ir.Unreachable)
+    let yes = fresh_edge(mut w, fast, [])
+    w.blocks[t].term = ir.Branch(condition: fits, yes: yes, no: slow)
+    (fast, window, steps)
+}
+
+type CrcBatch: plain {
+    block: u64,
+    seed: ir.ValueId,
+    data: ir.ValueId,
+    len: ir.ValueId,
+    next: ir.ValueId,
+}
+
+fn crc_batch(mut w: ir.Body, q: CrcLoop, name: String, origin: ir.Origin) -> CrcBatch {
+    let r = q.outer
+    if q.tick == PR_NONE {
+        w.blocks[r.head].term = ir.Jump(r.leave)
+        return CrcBatch(block: q.before, seed: r.seed, data: q.data, len: r.limit, next: r.limit)
+    }
+    let ir.Branch(condition: more, yes: body, no: done) = w.blocks[r.head].term else {
+        fail("missing CRC loop test")
+    }
+    let guard = crc_block(mut w, ir.Jump(body))
+    let check = fresh_edge(mut w, guard, [])
+    w.blocks[r.head].term = ir.Branch(condition: more, yes: check, no: done)
+    let (fast, window, nine) = crc_window(mut w, guard, 9, origin)
+    let index = ir.param(w, r.head, r.at)
+    let one = fresh_value(mut w)
+    let quiet = fresh_value(mut w)
+    let room = fresh_value(mut w)
+    let rest = fresh_value(mut w)
+    let fits = fresh_value(mut w)
+    let len = fresh_value(mut w)
+    let select = intrinsic_name(mut w, machine.SELECT_WORD)
+    let choose = pk_call(mut w, select, [fits, rest, room], len)
+    let data = fresh_value(mut w)
+    let next = fresh_value(mut w)
+    let ir.Const(bits: source, ..) = w.insts[q.tick - 1] else {
+        fail("missing CRC tick site")
+    }
+    let shift = fresh_value(mut w)
+    let site = fresh_value(mut w)
+    let work = intrinsic_name(mut w, "task_work_steps")
+    let charge = intrinsic_call(mut w, work, [len, shift, one, site], [])
+    let failure = ir.fail_of(w, w.insts[q.tick])
+    w.calls[list.len(w.calls) - 1].fail = failure
+    let cost = fresh_value(mut w)
+    let left = fresh_value(mut w)
+    let into = step_word(mut w)
+    // The intrinsic's 1 + ceil(len / quantum) fits inside the original
+    // nine steps per byte. Settle that total against the entry window.
+    crc_append(
+        mut w,
+        fast,
+        [
+            ir.Const(result: one, bits: 1),
+            crc_binary(ir.Sub, ir.I64, quiet, window, one),
+            crc_binary(ir.Div, ir.U64, room, quiet, nine),
+            crc_binary(ir.Sub, ir.I64, rest, r.limit, index),
+            ir.Compare(op: ir.Le, ty: ir.U64, result: fits, left: rest, right: room),
+            choose,
+            crc_binary(ir.Add, ir.I64, data, q.data, index),
+            crc_binary(ir.Add, ir.I64, next, index, len),
+            ir.Const(result: shift, bits: crc_shift(name)),
+            ir.Const(result: site, bits: source),
+            charge,
+            crc_binary(ir.Mul, ir.I64, cost, len, nine),
+            crc_binary(ir.Sub, ir.I64, left, window, cost),
+            ir.Place(address: into, fail: None),
+            ir.Store(address: into, value: left),
+        ],
+        origin,
+    )
+    CrcBatch(block: fast, seed: r.state, data: data, len: len, next: next)
+}
+
 // The runtime extends a finalized checksum. The source accumulator is the
 // raw register, regardless of which seed or final xor surrounds the loop.
 fn crc_bulk(mut w: ir.Body, q: CrcLoop, name: String, origin: ir.Origin) {
+    let batch = crc_batch(mut w, q, name, origin)
     let ty = q.step.ty
     let mask = fresh_value(mut w)
     let seed = fresh_value(mut w)
     let sum = fresh_value(mut w)
     let state = fresh_value(mut w)
     let callee = intrinsic_name(mut w, name)
-    let call = pk_call(mut w, callee, [seed, q.data, q.outer.limit], sum)
+    let call = pk_call(mut w, callee, [seed, batch.data, batch.len], sum)
     crc_append(
         mut w,
-        q.before,
+        batch.block,
         [
             ir.Const(result: mask, bits: int.U64_MAX >> (64 - rw_width(ty))),
-            crc_binary(ir.BitXor, ty, seed, q.outer.seed, mask),
+            crc_binary(ir.BitXor, ty, seed, batch.seed, mask),
             call,
             crc_binary(ir.BitXor, ty, state, sum, mask),
         ],
         origin,
     )
-    let end = fresh_edge(mut w, q.outer.head, [q.outer.limit, state])
-    w.blocks[q.before].term = ir.Jump(end)
-    w.blocks[q.outer.head].term = ir.Jump(q.outer.leave)
+    let end = crc_edge(mut w, q.outer, batch.next, state)
+    w.blocks[batch.block].term = ir.Jump(end)
 }
 
 // Eight reflected steps shift the high bits down unchanged. Only the low
@@ -322,12 +460,34 @@ fn crc_by_byte(mut w: ir.Body, q: CrcLoop, origin: ir.Origin) {
     let callee = intrinsic_name(mut w, "crc_table_\(rw_width(ty))_\(q.step.poly)")
     let call = pk_call(mut w, callee, [], table)
     crc_append(mut w, q.before, [call], origin)
+    let byte = fresh_value(mut w)
+    let (block, state) = if q.tick == PR_NONE {
+        w.blocks[q.outer.body].term = ir.Jump(q.inner.leave)
+        (q.outer.body, q.inner.state)
+    } else {
+        let (fast, window, eight) = crc_window(mut w, q.outer.body, 8, origin)
+        let left = fresh_value(mut w)
+        let into = step_word(mut w)
+        crc_append(
+            mut w,
+            fast,
+            [
+                crc_binary(ir.Sub, ir.I64, left, window, eight),
+                ir.Place(address: into, fail: None),
+                ir.Store(address: into, value: left),
+            ],
+            origin,
+        )
+        let state = fresh_value(mut w)
+        let end = crc_edge(mut w, q.inner, eight, state)
+        w.blocks[fast].term = ir.Jump(end)
+        (fast, state)
+    }
     let mask = fresh_value(mut w)
     let low = fresh_value(mut w)
     let scale = fresh_value(mut w)
     let offset = fresh_value(mut w)
     let ptr = fresh_value(mut w)
-    let byte = fresh_value(mut w)
     let high = fresh_value(mut w)
     let entry = fresh_value(mut w)
     let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
@@ -336,7 +496,7 @@ fn crc_by_byte(mut w: ir.Body, q: CrcLoop, origin: ir.Origin) {
     ir.push(mut w.addresses, ir.AddressRow(base: ir.ValueBase(ptr), steps: steps))
     crc_append(
         mut w,
-        q.outer.body,
+        block,
         [
             ir.Const(result: mask, bits: 255),
             crc_binary(ir.BitAnd, ty, low, q.inner.seed, mask),
@@ -347,11 +507,10 @@ fn crc_by_byte(mut w: ir.Body, q: CrcLoop, origin: ir.Origin) {
             ir.Read(result: entry, address: a),
             ir.Const(result: byte, bits: 8),
             crc_binary(ir.Shr, ty, high, q.outer.state, byte),
-            crc_binary(ir.BitXor, ty, q.inner.state, high, entry),
+            crc_binary(ir.BitXor, ty, state, high, entry),
         ],
         origin,
     )
-    w.blocks[q.outer.body].term = ir.Jump(q.inner.leave)
 }
 
 fn crc_streams(
@@ -361,9 +520,7 @@ fn crc_streams(
     mut found: List[(u64, ir.ValueId, ChoiceArm, ChoiceArm)],
     mut w: ir.Body,
 ) -> bool {
-    // A runtime update would meter a chunk instead of charging the source
-    // back edges. Leave such loops to the ordinary choice pass.
-    if b.task_base != 0 || list.is_empty(def) {
+    if list.is_empty(def) {
         return false
     }
     let mut bits: Map[u64, (CrcBit, u64)] = map.new()
