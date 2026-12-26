@@ -80,7 +80,7 @@ fn compile_with_sources(
                 ir.push(mut exports, ir.dup(e.name))
             }
         }
-        prepare_image(mut s, c, shell_bytes, pin, tasks, foreign)
+        prepare_image(mut s, c, pin, tasks, foreign)
         let mut data = match native.shell_target(
             mut s,
             m,
@@ -103,7 +103,34 @@ fn compile_with_sources(
             units: take units,
             unwind: take unwind,
             ..,
-        ) = image_parts(m, c, s, link, 0, true, tasks, tail, hashes, previous, plan)
+        ) = if launch {
+            let mut data: Bytes = []
+            if tasks {
+                if let Some(
+                    take kept,
+                ) = prior_sources(s, plan, previous) && option.is_none(view tail) {
+                    data = take kept
+                } else {
+                    image_sources(m, c, s, mut data, tail, hashes, previous)
+                }
+            }
+            ImageParts(
+                sources: take data,
+                units: [],
+                frames: None,
+                unwind: member_frames(
+                    link,
+                    0,
+                    true,
+                    0,
+                    list.len(link.members),
+                    Some(view s),
+                    previous,
+                ),
+            )
+        } else {
+            image_parts(m, c, s, link, 0, true, tasks, tail, hashes, previous, plan)
+        }
         let source_at = list.len(data)
         ir.put_bytes(mut data, sources)
         let mut frames: List[archive_object.Frame] = []
@@ -113,8 +140,16 @@ fn compile_with_sources(
                 archive_object.Frame(at: f.pc_offset, size: f.code_len, program: ir.dup(f.program)),
             )
         }
-        let sections = debug_units(m, take units, hashes)
-        let debug = object_debug(sections)
+        let sections = if launch {
+            DebugUnits(units: [], digests: [], frames: None)
+        } else {
+            debug_units(m, take units, hashes)
+        }
+        let debug = if launch {
+            archive_object.Debug(sections: [], places: [])
+        } else {
+            object_debug(sections)
+        }
         let calls = option.is_some(foreign)
         let record = option.unwrap_or(program_record(m, c, grants, pin.target)?, [])
         let mut obj = match native.darwin_object(
@@ -213,7 +248,7 @@ fn compile_with_sources(
         return Error(ShellSection(what: TASK_ABI))
     }
     let live = pin.shell_digest != None && list.is_empty(shell.exports) && !tasks
-    prepare_image(mut s, c, shell_bytes, pin, tasks, foreign)
+    prepare_image(mut s, c, pin, tasks, foreign)
     let mut data = match native.shell_target(mut s, m, c, grants, pin.target, live) {
         Ok(take d) => take d,
         Error(why) => return Error(CompileFailed(reason: why)),
@@ -379,11 +414,17 @@ fn compile_with_sources(
     let hashes = file_hashes(m, c, s)
     let plan = source_plan(m, c, s, hashes)
     let ImageParts(
-        frames: take prior_frames,
+        frames: take mut prior_frames,
         sources: take sources,
         units: take units,
         unwind: take unwind,
     ) = image_parts(m, c, s, link, list.len(prefix), arm, tasks, tail, hashes, previous, plan)
+    // Parallel image parts return the workers' FDEs alongside their units.
+    if option.is_none(view prior_frames)
+        && option.is_some(view s.old_link)
+        && !list.is_empty(unwind) {
+        prior_frames = frame_plan(s, link, list.len(prefix), arm, previous, Some(view unwind))
+    }
     let source_at = data_prefix + list.len(payload)
     ir.put_bytes(mut payload, sources)
     if exec {
@@ -483,6 +524,7 @@ fn compile_with_sources(
     let (
         take image,
         take digest,
+        take pages,
     ) = place(
         shell_bytes,
         shell,
@@ -495,6 +537,7 @@ fn compile_with_sources(
         functions,
         frames,
         take previous,
+        s.saved_image,
         launch || option.is_some(s.build_flags),
     )?
     if s.build_flags != None {
@@ -507,12 +550,13 @@ fn compile_with_sources(
             placed,
             prog,
             image,
-            shell_bytes,
+            shell.descriptor_digest,
             tasks,
             debug,
             sources,
             source_at,
             clone(digest),
+            take pages,
             take prior,
             take plan,
         )
@@ -852,7 +896,6 @@ fn recording_units(
 fn prepare_image(
     mut s: native.Session,
     c: check.Checked,
-    shell: Bytes,
     pin: Pin,
     tasks: bool,
     foreign: Option[ForeignImage],
@@ -865,7 +908,7 @@ fn prepare_image(
         || option.is_some(view s.assembly) {
         s.build_flags = None
     }
-    let prior = read_previous(mut s, shell, pin.target, tasks)
+    let prior = read_previous(mut s, pin, tasks)
     s.old_link = take prior
     if option.is_none(view s.old_link) {
         s.old_image = []
@@ -873,12 +916,11 @@ fn prepare_image(
     }
 }
 
-fn read_previous(
-    mut s: native.Session,
-    shell: Bytes,
-    target: member.Target,
-    tasks: bool,
-) -> Option[layout.Prior] {
+fn read_previous(mut s: native.Session, pin: Pin, tasks: bool) -> Option[layout.Prior] {
+    let target = pin.target
+    let Some(shell) = view pin.shell_digest else {
+        return None
+    }
     let Some(table) = view s.saved_image else {
         return None
     }
@@ -890,8 +932,8 @@ fn read_previous(
         || target != table.target
         || tasks != table.tasks
         || table.entry_name_row != member.Runtime(native.START)
-        || table.shell_digest != sha256_bytes(shell)
-        || table.sha256 != sha256_bytes(s.old_image) {
+        || table.shell_digest != shell
+        || !previous_image_ok(table, s.old_image, s.stored) {
         return None
     }
     let text = table.text
@@ -951,6 +993,7 @@ fn image_table(
     sources: Bytes,
     source_at: u64,
     take digest: Bytes,
+    take pages: Option[native.ImagePages],
     take prior: Option[layout.Prior],
     take plan: native.SourcePlan,
 ) -> Option[native.SavedImage] {
@@ -1002,7 +1045,7 @@ fn image_table(
         s,
         link,
         take digest,
-        sha256_bytes(shell),
+        ir.dup(shell),
         tasks,
         text?,
         data?,
@@ -1010,6 +1053,7 @@ fn image_table(
         take patches,
         take prior,
     )
+    table.pages = take pages
     table.plan = take plan
     table.plan.sources = (table.data.off + source_at, list.len(sources))
     if let Some(d) = view debug {

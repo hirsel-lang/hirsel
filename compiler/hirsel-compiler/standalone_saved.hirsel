@@ -231,9 +231,19 @@ fn saved_frame(
     let Some(old) = view s.old_link else {
         return None
     }
+    let (site, n, _) = prior_program(s, old, k, item)?
+    saved_slice(previous, (site, n))
+}
+
+fn prior_program(
+    s: native.Session,
+    old: layout.Prior,
+    k: u64,
+    item: member.Member,
+) -> Option[(u64, u64, u64)] {
     let index = member.symbol_get(old.old_by_origin, item.header.origin)?
     let row = view old.rows[index]
-    let span = row.fde?
+    let (site, n) = row.fde?
     let digest = if k > 0 && k < list.len(s.features) {
         s.features[k].digest
     } else {
@@ -247,7 +257,7 @@ fn saved_frame(
         || row.guarded != item.exec.guarded {
         return None
     }
-    saved_slice(previous, span)
+    Some((site, n, row.code_off))
 }
 
 fn index_parts(
@@ -577,15 +587,43 @@ fn unit_bindings(
     sha256_bytes(buf)
 }
 
-// PC-sorted frames survive an edit when every code range stays put and
-// each changed body describes the same unwinding program. Placement still
-// has to check the virtual addresses before copying PC-relative fields.
-fn prior_frames(
+fn same_frame(
+    old: layout.Prior,
+    item: member.Member,
+    offset: u64,
+    site: u64,
+    program: Bytes,
+    image: Bytes,
+) -> bool {
+    let Some(index) = member.symbol_get(old.old_by_origin, item.header.origin) else {
+        return false
+    }
+    let row = view old.rows[index]
+    row.code_off == offset
+        && row.sections == item.sections
+        && row.fde == Some((site, list.len(program)))
+        && bytes_eq_at(image, site, program, 0, list.len(program))
+}
+
+// Program offsets in the old image and the new section can differ independently
+// of the text shift, for example when a new function needs a longer CFI program.
+pkg fn prior_frames(
     s: native.Session,
     link: layout.Link,
     prefix: u64,
     arm: bool,
     image: Bytes,
+) -> Option[PriorFrames] {
+    frame_plan(s, link, prefix, arm, image, None)
+}
+
+fn frame_plan(
+    s: native.Session,
+    link: layout.Link,
+    prefix: u64,
+    arm: bool,
+    image: Bytes,
+    prepared: Option[View[List[UnwindFde]]],
 ) -> Option[PriorFrames] {
     let Some(table) = view s.saved_image else {
         return None
@@ -595,56 +633,84 @@ fn prior_frames(
     }
     let (at, size) = table.frames
     let (hdr, len) = table.header
-    if list.len(old.rows) != list.len(link.members)
-        || size == 0
-        || len == 0
+    if size == 0
+        || len < 12
         || at > list.len(image)
         || size > list.len(image) - at
         || hdr != at + size
-        || len > list.len(image) - hdr
-        || prefix != table.prefix
-        || table.text.len != prefix + list.len(link.image) {
+        || len > list.len(image) - hdr {
         return None
     }
-    let mut programs: List[Option[(u64, u64)]] = list.with_capacity(list.len(link.members))
-    ir.fill(mut programs, list.len(link.members), None)
-    for i in 0u64 .. list.len(link.members) {
+    let count = list.len(link.members)
+    let mut programs: List[Option[(u64, u64)]] = list.with_capacity(count)
+    ir.fill(mut programs, count, None)
+    let mut rows: List[FramePlan] = list.with_capacity(count)
+    let mut storage = ir.dup(ir.slice_list(image, at, hdr + len))
+    let mut exact = true
+    let mut frame = list.len(standard_cie(table.target))
+    for i in 0u64 .. count {
+        if link.cells[i] == 0 {
+            continue
+        }
         let item = view link.members[i]
-        let index = member.symbol_get(old.old_by_origin, item.header.origin)?
-        let row = view old.rows[index]
-        if link.cells[i] == 0 && row.slot_cap == 0 {
+        let Some(sec) = frame_section(item) else {
             continue
         }
-        if link.starts[i] != row.code_off
-            || link.cells[i] == 0
-            || row.slot_cap == 0
-            || item.sections != row.sections {
-            return None
-        }
-        if let Some((site, n)) = row.fde {
-            if site < at || site > hdr || n > hdr - site {
+        let pc = prefix + link.starts[i] + sec.start
+        let (source, n, fresh) = if let Some((site, n, off)) = prior_program(s, old, i, item) {
+            if site < at + 17 || site > hdr || n > hdr - site {
                 return None
             }
-            programs[i] = Some((site - at, n))
-        }
-        if i > 0 && i < list.len(s.features) && s.features[i].from_page && s.features[i].matches {
-            continue
-        }
-        let fresh = member_frames(link, prefix, arm, i, i + 1, None, [])
-        if let Some((site, n)) = row.fde {
-            if list.len(fresh) != 1 || fresh[0].program != ir.slice_list(image, site, site + n) {
-                return None
+            if site - at != frame + 17 || table.prefix + off != prefix + link.starts[i] {
+                exact = false
             }
-        } else if !list.is_empty(fresh) {
-            return None
+            (site - at, n, false)
+        } else {
+            let made = if option.is_some(prepared) {
+                []
+            } else {
+                member_frames(link, prefix, arm, i, i + 1, None, [])
+            }
+            let program = if let Some(batch) = prepared {
+                let k = list.len(rows)
+                if k >= list.len(batch) || batch[k].pc_offset != pc {
+                    continue
+                }
+                view batch[k].program
+            } else {
+                if list.is_empty(made) {
+                    continue
+                }
+                view made[0].program
+            }
+            if exact
+                && prefix == table.prefix
+                && same_frame(old, item, link.starts[i], at + frame + 17, program, image) {
+                (frame + 17, list.len(program), false)
+            } else {
+                exact = false
+                let source = list.len(storage)
+                ir.put_bytes(mut storage, program)
+                (source, list.len(program), true)
+            }
         }
+        ir.push(
+            mut rows,
+            FramePlan(pc_offset: pc, code_len: sec.len, source: source, len: n, fresh: fresh),
+        )
+        programs[i] = Some((frame + 17, n))
+        frame += (17 + n + 7) / 8 * 8
+    }
+    if list.is_empty(rows) {
+        return None
     }
     Some(PriorFrames(
         text: table.text.vaddr,
-        text_len: table.text.len,
+        exact: exact && frame + 4 == size,
         data: ByteRange(start: at, len: size),
         header: ByteRange(start: hdr, len: len),
-        bytes: ir.dup(ir.slice_list(image, at, hdr + len)),
+        bytes: take storage,
+        rows: take rows,
         programs: take programs,
     ))
 }

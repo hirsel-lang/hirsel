@@ -87,7 +87,7 @@ fn shell_note(elf: ElfLayout, total: u64) -> Option[u64] {
     found
 }
 
-fn put_build_note(elf: ElfLayout, shell_bytes: Bytes, mut out: Bytes) -> BuildNote {
+fn put_build_note(elf: ElfLayout, shell_bytes: Bytes, base: u64, mut out: Bytes) -> BuildNote {
     let program = shell_note(elf, list.len(shell_bytes))
     pad_zero(mut out, 8)
     let start = list.len(out)
@@ -101,9 +101,9 @@ fn put_build_note(elf: ElfLayout, shell_bytes: Bytes, mut out: Bytes) -> BuildNo
     let id_at = list.len(out)
     ir.fill(mut out, BUILD_ID_LEN, 0u8)
     BuildNote(
-        region: ByteRange(start: start, len: list.len(out) - start),
-        note: note,
-        id_at: id_at,
+        region: ByteRange(start: base + start, len: list.len(out) - start),
+        note: base + note,
+        id_at: base + id_at,
         program: program,
     )
 }
@@ -138,17 +138,119 @@ fn build_note_ok(
     bytes_eq_at(filled, cur.offset + kept, gnu_note_header(), 0, 16)
 }
 
-// The build ID is the leading bytes of the SHA-256 of the image with the ID zeroed.
-fn stamp_build_id(mut out: Bytes, id_at: u64, saving: bool) -> Bytes {
-    let count = id_at / 64
-    let state = hash_prefix(out, count)
-    let digest = digest_after(out, state, count)
-    list.copy_from_slice(mut out, id_at, ir.slice_list(digest, 0, BUILD_ID_LEN))
-    if saving {
-        digest_after(out, state, count)
+const IMAGE_PAGE: u64 = 4096
+
+type PageEdit = Untouched | Rewritten | Patched(Bytes)
+
+fn page_end(at: u64, size: u64) -> u64 {
+    let end = (at / IMAGE_PAGE + 1) * IMAGE_PAGE
+    if end < size {
+        end
     } else {
-        []
+        size
     }
+}
+
+// The store authenticates both objects on read. Other callers can supply arbitrary
+// prior bytes and must prove that they belong to the saved table.
+fn previous_image_ok(table: native.SavedImage, image: Bytes, stored: bool) -> bool {
+    if list.len(table.sha256) != 32 || !stored && table.sha256 != sha256_bytes(image) {
+        return false
+    }
+    let Some(pages) = view table.pages else {
+        return table.target == member.Aarch64Darwin
+    }
+    pages.size == list.len(image)
+        && list.len(pages.hashes) == (pages.size + IMAGE_PAGE - 1) / IMAGE_PAGE * 32
+        && pages.root == sha256_bytes(pages.hashes)
+        && bytes_eq_at(image, pages.id_at, pages.root, 0, BUILD_ID_LEN)
+}
+
+// A write to a relocation field can undo an earlier copy of an unrelocated
+// word. Compare those pages only after all fixups have been applied.
+fn watch_pages(mut edits: List[PageEdit], image: Bytes, start: u64, len: u64) {
+    if len == 0 || start >= list.len(image) || list.is_empty(edits) {
+        return
+    }
+    for i in start / IMAGE_PAGE .. (start + len - 1) / IMAGE_PAGE + 1 {
+        if i >= list.len(edits) {
+            break
+        }
+        if let Untouched = view edits[i] {
+            let at = i * IMAGE_PAGE
+            edits[i] = Patched(ir.dup(ir.slice_list(image, at, page_end(at, list.len(image)))))
+        }
+    }
+}
+
+fn patch_bytes(mut out: Bytes, mut edits: List[PageEdit], start: u64, data: Bytes) {
+    let mut at = start
+    let end = start + list.len(data)
+    while at < end && at < list.len(out) {
+        let next = page_end(at, end)
+        let part = ir.slice_list(data, at - start, next - start)
+        if !bytes_eq_at(out, at, part, 0, next - at) {
+            let i = at / IMAGE_PAGE
+            if i < list.len(edits) {
+                if let Untouched = view edits[i] {
+                    edits[i] = Rewritten
+                }
+            }
+            if next > list.len(out) {
+                ir.truncate(mut out, at)
+                break
+            }
+            list.copy_from_slice(mut out, at, part)
+        }
+        at = next
+    }
+    if at < end {
+        ir.put_bytes(mut out, ir.slice_list(data, at - start, list.len(data)))
+    }
+}
+
+fn patch_zeros(mut out: Bytes, mut edits: List[PageEdit], start: u64, end: u64) {
+    if start == end {
+        return
+    }
+    if start == list.len(out) {
+        ir.fill(mut out, end - start, 0u8)
+    } else {
+        let mut zeros: Bytes = []
+        ir.fill(mut zeros, end - start, 0u8)
+        patch_bytes(mut out, mut edits, start, zeros)
+    }
+}
+
+fn stamp_build_id(
+    mut out: Bytes,
+    id_at: u64,
+    prior: Option[View[native.ImagePages]],
+    edits: List[PageEdit],
+) -> native.ImagePages {
+    let size = list.len(out)
+    let count = (size + IMAGE_PAGE - 1) / IMAGE_PAGE
+    let mut hashes: Bytes = list.with_capacity(count * 32)
+    list.fill_slice(mut out, id_at, BUILD_ID_LEN, 0)
+    for i in 0u64 .. count {
+        let at = i * IMAGE_PAGE
+        let end = page_end(at, size)
+        if let Some(old) = prior && i < list.len(edits) && page_end(at, old.size) == end {
+            let same = match view edits[i] {
+                Untouched => true,
+                Rewritten => false,
+                Patched(before) => before == ir.slice_list(out, at, end),
+            }
+            if same {
+                ir.put_bytes(mut hashes, ir.slice_list(old.hashes, i * 32, i * 32 + 32))
+                continue
+            }
+        }
+        ir.put_bytes(mut hashes, sha256_bytes(ir.slice_list(out, at, end)))
+    }
+    let root = sha256_bytes(hashes)
+    list.copy_from_slice(mut out, id_at, ir.slice_list(root, 0, BUILD_ID_LEN))
+    native.ImagePages(size: size, id_at: id_at, hashes: take hashes, root: take root)
 }
 
 fn note_image_ok(image: Bytes, note: u64) -> bool {
@@ -254,15 +356,12 @@ pub fn verified_image_digest(mut image: Bytes, note: u64) -> Option[Bytes] {
     }
     let at = note + 16
     let expected = clone(list.slice(image, at, at + BUILD_ID_LEN))
-    for i in at .. at + BUILD_ID_LEN {
-        image[i] = 0u8
-    }
-    let digest = stamp_build_id(mut image, at, true)
-    if !bytes_eq_at(image, at, expected, 0, BUILD_ID_LEN) {
+    let pages = stamp_build_id(mut image, at, None, [])
+    if !bytes_eq_at(pages.root, 0, expected, 0, BUILD_ID_LEN) {
         list.copy_from_slice(mut image, at, expected)
         return None
     }
-    Some(take digest)
+    Some(sha256_bytes(image))
 }
 
 fn put_sleb(mut out: Bytes, value: i64) {
@@ -357,6 +456,21 @@ pkg fn frame_fdes(link: layout.Link, prefix_len: u64, arm: bool) -> List[UnwindF
     member_frames(link, prefix_len, arm, 0, list.len(link.members), None, [])
 }
 
+fn frame_section(mem: member.Member) -> Option[member.Section] {
+    let cs = member.code_section(mem)?
+    let sec = mem.sections[cs]
+    let mut whole = 0u64
+    for d in mem.defs {
+        if d.role == member.Code && d.section == cs && d.offset == 0 && d.extent == sec.len {
+            whole += 1
+        }
+    }
+    if whole != 1 || sec.len == 0 {
+        return None
+    }
+    Some(sec)
+}
+
 // `frame_fdes` of the members from `first` to `last`.
 fn member_frames(
     link: layout.Link,
@@ -373,17 +487,7 @@ fn member_frames(
             continue
         }
         let mem = view link.members[k]
-        let Some(cs) = member.code_section(mem) else {
-            continue
-        }
-        let sec = mem.sections[cs]
-        let mut whole = 0u64
-        for d in mem.defs {
-            if d.role == member.Code && d.section == cs && d.offset == 0 && d.extent == sec.len {
-                whole += 1
-            }
-        }
-        if whole != 1 || sec.len == 0 {
+        let Some(sec) = frame_section(mem) else {
             continue
         }
         let code = ir.slice_list(mem.bytes, sec.start, sec.start + sec.len)
@@ -1523,10 +1627,18 @@ type DebugUnit {
     code: List[CodeSite],
 }
 
-// A verified frame section, its header and each program relative to the section.
-type PriorFrames {
+pkg type FramePlan: plain {
+    pc_offset: u64,
+    code_len: u64,
+    source: u64,
+    len: u64,
+    fresh: bool,
+}
+
+pkg type PriorFrames {
     text: u64,
-    text_len: u64,
+    exact: bool,
+    rows: List[FramePlan],
     data: ByteRange,
     header: ByteRange,
     bytes: Bytes,
@@ -1716,31 +1828,64 @@ fn debug_unit(d: ImageDebug, sites: List[CodeSite]) -> DebugUnit {
     )
 }
 
-// The sections of `d` for text loaded at `text`. `places` gets each
-// eight-byte text address, as (section, offset).
-fn dwarf_sections(d: DebugUnits, text: u64, mut places: List[(u64, u64)]) -> List[(String, Bytes)] {
-    let mut info: Bytes = ir.empty_list()
-    let mut line: Bytes = ir.empty_list()
-    let mut strs: Bytes = ir.empty_list()
+fn dwarf_offset(mut out: Bytes, mut edits: List[PageEdit], at: u64, value: u64) {
+    let v: u32 = ir.narrow(value)
+    if u32_le(out, at) != v {
+        watch_pages(mut edits, out, at, 4)
+        set_u32_le(mut out, at, v)
+    }
+}
+
+fn dwarf_address(mut out: Bytes, mut edits: List[PageEdit], at: u64, value: u64) {
+    watch_pages(mut edits, out, at, 8)
+    ir.set_word_le(mut out, at, value)
+}
+
+// Write each unit directly into its final section. Address fixups are section
+// relative in an object, but absolute in a loaded image.
+fn put_dwarf(
+    mut out: Bytes,
+    mut edits: List[PageEdit],
+    mut end: u64,
+    d: DebugUnits,
+    text: u64,
+    mut places: List[(u64, u64)],
+) -> List[(String, u64, u64)] {
+    let abbrev = debug_abbrev()
+    let start = end
+    patch_bytes(mut out, mut edits, start, abbrev)
+    end += list.len(abbrev)
+    let info = end
+    for u in d.units {
+        patch_bytes(mut out, mut edits, end, u.info)
+        end += list.len(u.info)
+    }
+    let line = end
+    for u in d.units {
+        patch_bytes(mut out, mut edits, end, u.line)
+        end += list.len(u.line)
+    }
+    let strs = end
+    for u in d.units {
+        patch_bytes(mut out, mut edits, end, u.strs)
+        end += list.len(u.strs)
+    }
+    let mut info_at = 0u64
+    let mut line_at = 0u64
+    let mut strs_at = 0u64
     let mut ranges: Bytes = []
     for u in d.units {
-        let info_at = list.len(info)
-        let line_at = list.len(line)
-        let strs_at = list.len(strs)
-        ir.put_bytes(mut info, u.info)
-        ir.put_bytes(mut line, u.line)
-        ir.put_bytes(mut strs, u.strs)
         let (old_line, old_strs) = u.bases
         if line_at != old_line {
-            set_u32_le(mut info, info_at + u.program, ir.narrow(line_at))
+            dwarf_offset(mut out, mut edits, info + info_at + u.program, line_at)
         }
         if strs_at != old_strs {
             for at in u.names {
                 let was: u64 = int.widen(ir.word_le::[u32](u.info, at))
-                set_u32_le(mut info, info_at + at, ir.narrow(was - old_strs + strs_at))
+                dwarf_offset(mut out, mut edits, info + info_at + at, was - old_strs + strs_at)
             }
         }
-        set_u32_le(mut info, info_at + u.program + 12, ir.narrow(list.len(ranges)))
+        dwarf_offset(mut out, mut edits, info + info_at + u.program + 12, list.len(ranges))
         let mut first = 0u64
         for i in 0u64 .. list.len(u.code) {
             let site = u.code[i]
@@ -1754,11 +1899,11 @@ fn dwarf_sections(d: DebugUnits, text: u64, mut places: List[(u64, u64)]) -> Lis
             ir.put_word_le(mut ranges, pc)
             ir.put_word_le(mut ranges, pc + site.len)
             if old != pc || text == 0 {
-                ir.set_word_le(mut line, line_at + u.starts[i], pc)
+                dwarf_address(mut out, mut edits, line + line_at + u.starts[i], pc)
                 for j in first .. u.ends[i] {
                     let at = u.addresses[j]
                     let was: u64 = ir.word_le(u.info, at)
-                    ir.set_word_le(mut info, info_at + at, was - old + pc)
+                    dwarf_address(mut out, mut edits, info + info_at + at, was - old + pc)
                     if text == 0 {
                         ir.push(mut places, (DEBUG_INFO, info_at + at))
                     }
@@ -1768,14 +1913,23 @@ fn dwarf_sections(d: DebugUnits, text: u64, mut places: List[(u64, u64)]) -> Lis
         }
         ir.put_word_le(mut ranges, 0u64)
         ir.put_word_le(mut ranges, 0u64)
+        info_at += list.len(u.info)
+        line_at += list.len(u.line)
+        strs_at += list.len(u.strs)
     }
+    let range_at = end
+    patch_bytes(mut out, mut edits, end, ranges)
+    end += list.len(ranges)
+    let digest_at = end
+    patch_bytes(mut out, mut edits, end, d.digests)
+    end += list.len(d.digests)
     [
-        (".debug_abbrev", debug_abbrev()),
-        (".debug_info", take info),
-        (".debug_line", take line),
-        (".debug_str", take strs),
-        (".debug_ranges", take ranges),
-        (".debug_hirsel_source_digests", ir.dup(d.digests)),
+        (".debug_abbrev", start, list.len(abbrev)),
+        (".debug_info", info, info_at),
+        (".debug_line", line, line_at),
+        (".debug_str", strs, strs_at),
+        (".debug_ranges", range_at, list.len(ranges)),
+        (".debug_hirsel_source_digests", digest_at, list.len(d.digests)),
     ]
 }
 
@@ -1800,26 +1954,22 @@ fn linked_debug(
 fn object_debug(units: DebugUnits) -> archive_object.Debug {
     let mut places: List[(u64, u64)] = ir.empty_list()
     let mut sections: List[(String, Bytes)] = ir.empty_list()
-    for (name, data) in dwarf_sections(units, 0, mut places) {
+    let mut data: Bytes = []
+    let mut edits: List[PageEdit] = []
+    let mut at = 0u64
+    for (name, off, len) in put_dwarf(mut data, mut edits, mut at, units, 0, mut places) {
         let long = ir.cat2("__", string.slice(name, 1, string.byte_len(name)))
         let end = if string.byte_len(long) > 16 {
             16u64
         } else {
             string.byte_len(long)
         }
-        ir.push(mut sections, (ir.dup(string.slice(long, 0, end)), ir.dup(data)))
+        ir.push(
+            mut sections,
+            (ir.dup(string.slice(long, 0, end)), ir.dup(ir.slice_list(data, off, off + len))),
+        )
     }
     archive_object.Debug(sections: take sections, places: take places)
-}
-
-fn put_dwarf(mut out: Bytes, d: DebugUnits, text: u64) -> List[(String, u64, u64)] {
-    let mut spans: List[(String, u64, u64)] = []
-    let mut places: List[(u64, u64)] = []
-    for (name, data) in dwarf_sections(d, text, mut places) {
-        ir.push(mut spans, (ir.dup(name), list.len(out), list.len(data)))
-        ir.put_bytes(mut out, data)
-    }
-    take spans
 }
 
 // Name the build ID note and the DWARF sections.
@@ -1952,7 +2102,10 @@ pub fn name_launcher(
     ir.push(mut sections, frames_header)
     ir.put_bytes(mut out, frames)
     let d = linked_debug(m, c, s, link)
-    let spans = put_dwarf(mut out, d, text)
+    let mut at = list.len(out)
+    let mut edits: List[PageEdit] = []
+    let mut places: List[(u64, u64)] = []
+    let spans = put_dwarf(mut out, mut edits, mut at, d, text, mut places)
     append_debug(mut shstr, mut sections, spans, None)?
     let mut names = empty
     names.name = add_string(mut shstr, ".shstrtab")?
