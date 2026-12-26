@@ -23,13 +23,21 @@ fn scale_run(dir: Dir, at: u64) -> Result[runners.scaling.Run, Fail] waits {
     Ok(runners.scaling.run_of(raw, at) ?=> |why| Invalid("\(at): \(why)"))
 }
 
-fn scale_cell(dir: Dir, at: u64, n: u64, edit: String) -> Result[runners.scaling.Cell, Fail] waits {
-    let p = "\(at)/\(n)-\(edit)"
+fn scale_cell(
+    dir: Dir,
+    run: runners.scaling.Run,
+    trial: u64,
+    n: u64,
+    edit: String,
+) -> Result[runners.scaling.Cell, Fail] waits {
+    let p = "\(run.at)/\(trial)-\(n)-\(edit)"
+    let meta = need_text(dir, "\(p).meta", 65536)?
+    runners.scaling.sample_matches(run, meta) ?=> |why| Invalid("\(p): \(why)")
     Ok(
         runners.scaling.cell(
             n,
             edit,
-            need_text(dir, "\(p).meta", 4096)?,
+            meta,
             need_text(dir, "\(p).json", 16777216)?,
             need_text(dir, "\(p).ref.json", 16777216)?,
             need_text(dir, "\(p).out", 128)?,
@@ -38,10 +46,25 @@ fn scale_cell(dir: Dir, at: u64, n: u64, edit: String) -> Result[runners.scaling
     )
 }
 
+fn compiler_trials(
+    dir: Dir,
+    r: runners.scaling.Run,
+) -> Result[List[runners.scaling.Trial], Fail] waits {
+    let mut trials: List[runners.scaling.Trial] = []
+    for i in 1u64 .. r.repetitions + 1 {
+        let p = "\(r.at)/\(i)"
+        let meta = need_text(dir, "\(p).meta", 65536)?
+        let raw = need_text(dir, "\(p).json", 16777216)?
+        let t = runners.scaling.trial(r, meta, raw) ?=> |why| Invalid("\(p): \(why)")
+        list.push(mut trials, take t)
+    }
+    Ok(take trials)
+}
+
 pub fn scale(env: Env, at: u64) -> Result[Report, Fail] waits {
     let dir = subdir(env.data, SCALING)?
     let r = scale_run(dir, at)?
-    let key = std.sha256.hex(string.as_bytes("\(r.method)\n\(r.config)"))
+    let key = std.sha256.hex(string.as_bytes("\(r.method)\n\(r.config)\n\(r.mode)"))
     let last = "last-\(key)"
     let mut previous: Option[u64] = None
     let mut against = "first comparable run"
@@ -53,11 +76,28 @@ pub fn scale(env: Env, at: u64) -> Result[Report, Fail] waits {
             return Error(Invalid("scaling run already scored or older than baseline"))
         }
         let b = scale_run(dir, old)?
-        if b.config != r.config || b.method != r.method {
-            return Error(Invalid("unmatched scaling runs"))
-        }
+        runners.scaling.comparable(r, b) ?=> |why| Invalid("unmatched scaling runs: \(why)")
         previous = Some(old)
-        against = "vs \(old) \(b.revision), kit \(b.kit)"
+        let revision = option.unwrap_or(clone(b.revision), "unknown")
+        against = "vs \(old) \(revision), kit \(b.kit)"
+    }
+    if r.mode != "edit" {
+        let trials = compiler_trials(dir, r)?
+        let mut report = runners.scaling.scored(r, trials) ?=> |why| Invalid(why)
+        if let Some(old) = previous {
+            let b = scale_run(dir, old)?
+            let before = compiler_trials(dir, b)?
+            let baseline = runners.scaling.scored(b, before) ?=> |why| Invalid(why)
+            if trials[0].execution != before[0].execution
+                || trials[0].image != before[0].image
+                || trials[0].output != before[0].output {
+                return Error(Invalid("execution or output mismatch with baseline"))
+            }
+            string.push(mut report, "baseline \(old)\n\(baseline)")
+        }
+        put(subdir(dir, "\(at)")?, "report.txt", report)?
+        put(dir, last, "\(at)")?
+        return Ok(said(report))
     }
     let link = "\(SCALING)/\(at).tsv"
     let mut lines: List[
@@ -65,27 +105,43 @@ pub fn scale(env: Env, at: u64) -> Result[Report, Fail] waits {
     ] = [
         board.board.Line(
             label: "diagnostic \(at)",
-            value: "\(r.config), kit \(r.kit), source \(r.source), \(against). Changed/reused units, byte and output parity verified. Single observations. Stage totals include children. NA means unmeasured. Stages come from the final --report-phases JSON. Image write is included in save when reported. RSS in KiB is the command peak. Stage RSS in bytes shows end, signed change and process peak so far.",
+            value: "\(r.config), kit \(r.kit), source \(r.source), \(against). Changed/reused units, byte and output parity verified. Jobs \(r.jobs), affinity \(r.affinity), toolchain \(r.toolchain). Stages from repetition one. Stage totals include children. NA means unmeasured. Stages come from the final --report-phases JSON. Image write is included in save when reported. RSS in KiB is the command peak. Stage RSS in bytes shows end, signed change and process peak so far.",
             link: Some(clone(link)),
-            commit: Some(clone(r.revision)),
+            commit: clone(r.revision),
             measured_at: Some(at),
         ),
     ]
     let mut page = string.from(runners.scaling.HEADER)
     for n in [64u64, 256u64, 1024u64, 4096u64] {
         for edit in ["noop", "body", "dependent"] {
-            let c = scale_cell(dir, at, n, edit)?
+            let c = scale_cell(dir, r, 1, n, edit)?
+            let mut times: List[u64] = [c.wall]
+            for i in 2u64 .. r.repetitions + 1 {
+                let t = scale_cell(dir, r, i, n, edit)?
+                if t.execution != c.execution {
+                    return Error(Invalid("execution mismatch across edit repetitions"))
+                }
+                list.push(mut times, t.wall)
+            }
+            let spread = runners.scaling.distribution(times) ?=> |why| Invalid(why)
             let before = match previous {
-                Some(old) => Some(scale_cell(dir, old, n, edit)?),
+                Some(old) => {
+                    let base = scale_cell(dir, scale_run(dir, old)?, 1, n, edit)?
+                    if base.execution != c.execution {
+                        return Error(Invalid("execution mismatch with edit baseline"))
+                    }
+                    Some(take base)
+                },
                 None => None,
             }
+            let detail = runners.scaling.describe(n, edit, c, before, mut page)
             list.push(
                 mut lines,
                 board.board.Line(
                     label: "\(n) \(edit)",
-                    value: runners.scaling.describe(n, edit, c, before, mut page),
+                    value: "\(spread) \(detail)",
                     link: Some(clone(link)),
-                    commit: Some(clone(r.revision)),
+                    commit: clone(r.revision),
                     measured_at: Some(at),
                 ),
             )

@@ -281,6 +281,35 @@ must be larger than what one compiler shows between first and second place. It s
 the timed figures decide. Under each table are the runs it
 comes from, and the file on the site that holds every command of their window.
 
+## Compiler scaling diagnostics
+
+Run from the source checkout with the same data directory the perf CLI uses.
+The arguments after the data directory select the mode, repetitions (2–99), Linux CPU list
+and store. The last argument defaults to `default`. Use `explicit` with cold or hit to require
+an isolated `--code-store` and synchronous publication. The two configurations cannot be compared.
+
+```sh
+run=$(hirsel-perf edits --scale-script | bash -s -- "$KIT" "$(git rev-parse HEAD)" "$DATA" cold 3 0,2,4,6)
+hirsel-perf edits --scale "$run"
+```
+
+`cold` builds the compiler with a new writable store each time. `no-write` reads a
+formatted store containing no prior results. `hit` must restore the reference executable.
+All three use the same output name, compare each image with an unprofiled release build
+and run the image on the ordered-map source. The default `edit` workload measures no-op,
+body and dependency changes across four generated package sizes. Parse reads alone count
+as attempted reuse. An absent store that forced one-shot compilation is a failed comparison.
+
+For a locally staged kit without a revision stamp, the report shows an unknown revision
+and records the digest of its input manifest. A kit missing both identities is refused.
+The report gives command wall and CPU time and the min, median, max and spread of wall
+time. The compiler interval ends after foreground save work. Its time to link and post-link
+drain partition that interval. Worker times can overlap, and a background save with no
+observed end has unknown overlap. Wave skew is the difference between the longest and
+shortest worker totals. Start spread uses the four longest recorded functions and is unknown
+after dropped events. The trace keeps these measurements under `otherData`. The reader
+rejects differences in workload, source, toolchain, jobs, CPU affinity or execution mode.
+
 # Comparing variants with a parent
 
 `hirsel-perf bracket DIR --host HOST` compares one to four variants with their

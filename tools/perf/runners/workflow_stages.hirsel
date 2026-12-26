@@ -43,6 +43,7 @@ pub type Tier: key {
 /// command always has that this one did not report. `reasons_unknown` counts the rechecked bodies
 /// no reason was given for. `restored` says a cache held the whole result, so there need be no stages.
 pub type Drill: key {
+    profile: Option[Profile],
     complete: bool,
     restored: Option[bool],
     missing: List[String],
@@ -58,6 +59,7 @@ pub type Drill: key {
 
 pub fn untold(why: String) -> Drill {
     Drill(
+        profile: None,
         complete: false,
         restored: None,
         missing: [],
@@ -189,7 +191,7 @@ pub fn stages_of(doc: std.json.Json) -> Result[List[Stage], String] {
     let mut out: List[Stage] = list.new()
     for i in 0u64 .. n {
         let Some(row) = std.json.array_get(rows, i) else {
-            break
+            return Error("missing diagnostic row \(i)")
         }
         let s = stage_of(row, out)?
         list.push(mut out, take s)
@@ -255,7 +257,7 @@ fn tiers_of(doc: std.json.Json) -> Result[List[Tier], String] {
     }
     for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
         let Some(row) = std.json.array_get(rows, i) else {
-            break
+            return Error("missing diagnostic row \(i)")
         }
         let cache = text(row, "cache")?
         let hits = number_of(row, "hits") ?=> |why| "cache \(cache): \(why)"
@@ -357,7 +359,12 @@ fn read_drill(response: String, c: Command, wall_ns: Option[u64]) -> Result[Dril
             Some(n) => Some(n - sum),
             None => None,
         }
+        let profile = match std.json.field(doc, "result") {
+            Some(data) => measured_profile(data)?,
+            None => None,
+        }
         Ok(Drill(
+            profile: take profile,
             complete: list.is_empty(missing) && unattributed != None,
             restored: restored,
             missing: missing,
@@ -397,4 +404,206 @@ pub fn ranked(d: Drill) -> List[(String, u64)] {
         },
     )
     out
+}
+
+pub type Profile: key {
+    requested: String,
+    actual: String,
+    save: String,
+    path: String,
+    schedule: String,
+    observed: String,
+    fallback: Option[String],
+    summary: String,
+}
+
+fn profile_numbers(doc: std.json.Json, mut summary: String) -> Result[(), String] {
+    for (
+        name,
+        path,
+    ) in [
+        ("compiled", "/counters/compiled"),
+        ("member_hits", "/counters/reused"),
+        ("check_attempts", "/invalidation/attempts"),
+        ("unique_checked", "/invalidation/rechecked"),
+    ] {
+        string.push(mut summary, " \(name)=\(or_unknown(count_at(doc, path)))")
+    }
+    for name in [
+        "process_wall_ns",
+        "critical_path_ns",
+        "process_cpu_ns",
+        "worker_work_ns",
+        "save_overlap_ns",
+        "post_link_drain_ns",
+        "discovery_ns",
+        "discovery_waves_ns",
+        "serial_merge_ns",
+        "serial_replay_ns",
+        "deferred_jobs",
+        "deferred_bytes",
+    ] {
+        let n = count_at(doc, "/accounting/\(name)")
+        string.push(mut summary, " \(name)=\(or_unknown(n))")
+    }
+    for name in ["largest_function_start_spread_ns", "dropped", "dropped_waves"] {
+        let n = number_of(doc, name)?
+        string.push(mut summary, " \(name)=\(or_unknown(n))")
+    }
+    let mut passes: Map[String, Option[u64]] = map.new()
+    for path in ["/waves", "/passes", "/invalidation/rounds"] {
+        let Some(rows) = std.json.pointer(doc, path) else {
+            string.push(mut summary, " \(path)=unknown")
+            continue
+        }
+        let Some(n) = std.json.array_len(rows) else {
+            return Error("invalid \(path)")
+        }
+        if path != "/passes" {
+            string.push(mut summary, " \(path)=\(n)")
+        }
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(rows, i) else {
+                return Error("missing \(path) row \(i)")
+            }
+            if path == "/passes" {
+                let name = text(row, "name")?
+                if map.contains(passes, name) {
+                    return Error("duplicate pass \(name)")
+                }
+                map.insert(mut passes, take name, number_of(row, "ns")?)
+            } else if path == "/waves" {
+                let kind = text(row, "kind")?
+                let width = or_unknown(number_of(row, "width")?)
+                let workers = or_unknown(number_of(row, "workers")?)
+                let skew = or_unknown(number_of(row, "worker_skew_ns")?)
+                string.push(
+                    mut summary, " \(kind)[width=\(width) workers=\(workers) skew_ns=\(skew)]",
+                )
+            } else {
+                let attempts = or_unknown(number_of(row, "attempts")?)
+                let unique = or_unknown(number_of(row, "unique_bodies")?)
+                string.push(
+                    mut summary, " round\(i+1)[attempts=\(attempts) unique_bodies=\(unique)]",
+                )
+            }
+        }
+    }
+    string.push(
+        mut summary, " dropped_body_rows=\(or_unknown(count_at(doc, "/invalidation/dropped_body_rows")))",
+    )
+    for name in [
+        "inline",
+        "promote",
+        "rewrite",
+        "reuse",
+        "loops",
+        "unroll",
+        "loop_tests",
+        "reuse_after_unroll",
+        "vectors",
+        "validate",
+        "select",
+        "plan_verify",
+        "encode",
+    ] {
+        let ns = option.unwrap_or(map.remove(mut passes, name), None)
+        string.push(mut summary, " \(name)_ns=\(or_unknown(ns))")
+    }
+    Ok(())
+}
+
+// A command line cannot establish a cache hit. Check the classification
+// against the same executable, member and parse observations in the report.
+fn check_observed(doc: std.json.Json, observed: String, path: String) -> Result[(), String] {
+    if observed == "fallback" || observed == "unknown" || observed == "attempted-reuse" {
+        return Ok(())
+    }
+    let Some(members) = count_at(doc, "/counters/reused") else {
+        return Error("unknown member hits")
+    }
+    if observed == "hit/edit" {
+        if members == 0 {
+            return Error("attempted-reuse with zero member hits")
+        }
+        return Ok(())
+    }
+    let mut restored = false
+    let mut missed = false
+    let mut reused = members > 0
+    for field in ["cache", "stages"] {
+        let Some(rows) = std.json.field(doc, field) else {
+            continue
+        }
+        let Some(n) = std.json.array_len(rows) else {
+            return Error("invalid \(field)")
+        }
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(rows, i) else {
+                return Error("invalid \(field) row")
+            }
+            if field == "cache" {
+                if let Some(hits) = number_of(row, "hits")? && hits > 0 {
+                    reused = true
+                    if text(row, "cache")? == "executable" {
+                        restored = true
+                    }
+                }
+                if let Some(misses) = number_of(row, "misses")? && misses > 0 {
+                    missed = true
+                }
+            } else if text(row, "name")? == "parse_read" {
+                if let Some(count) = number_of(row, "count")? && count > 0 {
+                    reused = true
+                }
+            }
+        }
+    }
+    if observed == "hit" && restored && path == "restore" && members == 0 {
+        return Ok(())
+    }
+    if observed == "cold" && !reused && missed && path != "restore" {
+        return Ok(())
+    }
+    Error("cache counts do not support \(observed) on \(path)")
+}
+
+pub fn measured_profile(doc: std.json.Json) -> Result[Option[Profile], String] {
+    let Some(e) = std.json.field(doc, "execution") else {
+        return Ok(None)
+    }
+    let requested = text(e, "requested_cache")?
+    let read = std.json.bool_field(e, "requested_read") ?=> |_| "missing requested read mode"
+    let write = std.json.bool_field(e, "requested_save") ?=> |_| "missing requested save mode"
+    let actual = text(e, "actual_cache")?
+    let actual_read = std.json.bool_field(e, "actual_read") ?=> |_| "missing actual read mode"
+    let save = text(e, "actual_save")?
+    let root = text(e, "root")?
+    let path = text(e, "selected_path")?
+    let schedule = text(e, "schedule")?
+    let observed = text(e, "classification")?
+    if option.is_none(std.json.field(e, "fallback_reason")) {
+        return Error("missing fallback status")
+    }
+    let fallback = std.json.opt_text_field(e, "fallback_reason") ?=> |_| "invalid fallback reason"
+    let why = option.unwrap_or(clone(fallback), "none")
+    let mut summary = "requested=\(requested) read=\(read) save=\(write) actual=\(actual) read=\(actual_read) save=\(save) root=\(root) fallback=\(why) path=\(path) schedule=\(schedule) observed=\(observed)"
+    if !read
+        || write != (requested == "read-write")
+        || actual_read != (actual != "none")
+        || actual_read && root != "formatted" {
+        return Error("inconsistent cache mode: \(summary)")
+    }
+    check_observed(doc, observed, path)?
+    profile_numbers(doc, mut summary)?
+    Ok(Some(Profile(
+        requested: requested,
+        actual: actual,
+        save: save,
+        path: path,
+        schedule: schedule,
+        observed: observed,
+        fallback: fallback,
+        summary: take summary,
+    )))
 }

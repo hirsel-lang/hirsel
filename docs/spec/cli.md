@@ -2275,12 +2275,32 @@ can add names, and a reader should keep a row whose name it does not know.
 `--metrics FILE` on `hirsel check`, `hirsel build` or `hirsel test` writes the same measurements
 to FILE as one JSON object, whose members are `phases`, `stages` and `invalidation`, and does
 not change what the command prints. The object of a build or test also has `cache`, that of a
-build also `passes` and `counters`, and that of a test `total`, `plan_digest` and `programs`. A
-build that restored its executable writes only `phases`, `stages`, `cache` and `counters`. With
-`--self-profile` each object also has `profile`. The object of a refused check or build has only an
-empty `phases`. A test run writes FILE when its tests have run, whether they passed or not. One
+build also `work`, `passes` and `counters` when measured, and that of a test `total`, `plan_digest`
+and `programs`. A restored executable has no pass measurements. With `--self-profile` each object
+also has `profile`. A refused check or build has empty `phases`. A test run writes FILE when its tests have run, whether they passed or not. One
 that selects no test, or stops before running any, writes nothing. `hirsel test` refuses
 `--metrics` with `--workspace`, `--list`, `--explain`, `--link-only` or `--remote`.
+
+A native build reports the following in metrics and the trace's `otherData`.
+
+* `execution` gives the requested and actual cache, read and save modes, store state,
+  fallback reason, selected path and schedule. A formatted store with misses can be
+  `cold` even in read-only mode. An unavailable store can force `one-shot`. A parse
+  hit without a member or executable hit counts as `attempted-reuse`.
+* `accounting` covers the foreground build interval. `critical_path_ns` ends at link
+  and `post_link_drain_ns` covers the rest through save. Their sum is `process_wall_ns`.
+  Process CPU and the sum of overlapping workers' elapsed times are independent measures.
+  Save overlap is unknown when publication can continue after that interval.
+* Each dispatch in `waves` gives its width, worker count, wall time, total worker time,
+  difference between longest and shortest worker and serial merge time. Ordered replay,
+  discovery, deferred jobs and bytes are in `accounting`. The pass rows separate inline
+  work during lowering, loop rewrites, unrolling, loop tests, reuse, selection, plan
+  verification and encoding. `invalidation.rounds` counts attempts and distinct bodies
+  in each checker round. The same body can occur in several rounds.
+* `largest_function_start_spread_ns` is the range of start times among the four longest
+  recorded unit events. It is null with fewer than four or a truncated log. `dropped`,
+  `dropped_waves` and `invalidation.dropped_body_rows` count lost events, incomplete
+  dispatches and omitted per-body rows respectively. An unavailable measurement is null.
 
 An [App](app.md) build with `--report-phases`, `--report-frames` or `--self-profile` compiles
 each selected member separately and reports each one. With `--json` the member's entry in

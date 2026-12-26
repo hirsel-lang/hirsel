@@ -206,14 +206,18 @@ fn put_spans(mut buf: Bytes, spans: Spans) {
     for i in 0u64 .. lower.PASS_WORDS {
         ir.put_word_le(mut buf, spans.passes.words[i])
     }
+    for ns in spans.passes.detail {
+        ir.put_word_le(mut buf, ns)
+    }
 }
 
 // The end of the reply's rows.
 fn take_spans(buf: Bytes, mut spans: Spans) -> Option[u64] {
-    if list.len(buf) < SPANS_BYTES {
+    let size = SPANS_BYTES + 8 * list.len(spans.passes.detail)
+    if list.len(buf) < size {
         return None
     }
-    let end = list.len(buf) - SPANS_BYTES
+    let end = list.len(buf) - size
     let mut pos = end
     let mut ok = true
     spans.lower += rd64(buf, mut pos, mut ok)
@@ -222,7 +226,60 @@ fn take_spans(buf: Bytes, mut spans: Spans) -> Option[u64] {
     for i in 0u64 .. lower.PASS_WORDS {
         spans.passes.words[i] += rd64(buf, mut pos, mut ok)
     }
+    for i in 0u64 .. list.len(spans.passes.detail) {
+        spans.passes.detail[i] += rd64(buf, mut pos, mut ok)
+    }
     Some(end)
+}
+
+fn record_wave(
+    mut spans: Spans,
+    kind: String,
+    jobs: u64,
+    bufs: List[Bytes],
+    started: u64,
+    joined: u64,
+    deferred_jobs: u64,
+    deferred_bytes: u64,
+) {
+    let end = clock_ns()
+    let mut low = int.U64_MAX
+    let mut high = 0u64
+    let mut work = 0u64
+    let size = SPANS_BYTES + 8 * list.len(spans.passes.detail)
+    if list.is_empty(bufs) || started == 0 || joined < started || end < joined {
+        spans.dropped_waves += 1
+        return
+    }
+    for buf in bufs {
+        if list.len(buf) < size {
+            spans.dropped_waves += 1
+            return
+        }
+        let mut pos = list.len(buf) - size
+        let mut ok = true
+        let mut ns = 0u64
+        for _ in 0u64 .. 3u64 {
+            ns += rd64(buf, mut pos, mut ok)
+        }
+        work += ns
+        low = order.min(low, ns)
+        high = order.max(high, ns)
+    }
+    ir.push(
+        mut spans.waves,
+        Wave(
+            kind: ir.dup(kind),
+            jobs: jobs,
+            workers: list.len(bufs),
+            wall_ns: joined - started,
+            work_ns: work,
+            skew_ns: high - low,
+            merge_ns: end - joined,
+            deferred_jobs: deferred_jobs,
+            deferred_bytes: deferred_bytes,
+        ),
+    )
 }
 
 type MemberJobs {
@@ -248,12 +305,21 @@ fn compile_batch_parallel(
         ir.push(mut costs, list.len(body.insts) + 1)
     }
     let plan = schedule(costs, workers, m.visits, BySize)
+    let observing = !list.is_empty(spans.passes.detail)
+    let started = if observing {
+        clock_ns()
+    } else {
+        0u64
+    }
     let Some(take bufs) = par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
             let mut buf: Bytes = list.with_capacity(262144)
             ir.put_byte(mut buf, 0u8)
             let mut timed = no_spans()
+            if observing {
+                lower.observe_passes(mut timed.passes)
+            }
             let mut scratch = backend_scratch()
             let mut at = clock_ns()
             let mut first_error = count
@@ -296,6 +362,11 @@ fn compile_batch_parallel(
         },
     ) else {
         return Ok([])
+    }
+    let joined = if observing {
+        clock_ns()
+    } else {
+        0u64
     }
     let mut err_q = count
     let mut err_msg = ""
@@ -347,6 +418,9 @@ fn compile_batch_parallel(
             }
             results[q] = Some(take item)
         }
+    }
+    if observing {
+        record_wave(mut spans, "encode", count, bufs, started, joined, 0, 0)
     }
     Ok(take results)
 }
@@ -436,6 +510,8 @@ pkg fn worker_lower_program(p: lower.Program, shared: bool) -> lower.Program {
         ir.push(mut lines, take row)
     }
     lower.Program(
+        inlining: false,
+        inline_ns: 0,
         callbacks: if shared {
             par_borrow_map(p.callbacks)
         } else {
@@ -596,6 +672,12 @@ fn compile_wave_fused(
     }
     let plan = schedule(costs, workers, m.visits, BySource)
     let h_base = n + list.len(p.helpers)
+    let observing = !list.is_empty(batch.spans.passes.detail)
+    let started = if observing {
+        clock_ns()
+    } else {
+        0u64
+    }
     let Some(take bufs) = par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
@@ -603,6 +685,9 @@ fn compile_wave_fused(
             let mut buf: Bytes = list.with_capacity(131072)
             ir.put_byte(mut buf, 0u8)
             let mut timed = no_spans()
+            if observing {
+                lower.observe_passes(mut timed.passes)
+            }
             let mut scratch = backend_scratch()
             let mut at = clock_ns()
             for q in view plan.queues[w] {
@@ -659,6 +744,9 @@ fn compile_wave_fused(
                 }
             }
             worklog.end()
+            if observing {
+                lower.inline_time(mut timed.passes, wp.inline_ns)
+            }
             put_spans(mut buf, timed)
             take buf
         },
@@ -667,6 +755,11 @@ fn compile_wave_fused(
     }
     let mut cursors: List[u64] = list.with_capacity(workers)
     let mut remaps: List[List[u32]] = list.with_capacity(workers)
+    let joined = if observing {
+        clock_ns()
+    } else {
+        0u64
+    }
     let mut err_q = njobs
     let mut err_msg = ir.empty_text()
     for w in 0u64 .. workers {
@@ -755,6 +848,9 @@ fn compile_wave_fused(
         ir.push(mut members, take item)
     }
     let _ = nf
+    if observing {
+        record_wave(mut batch.spans, "fused", njobs, bufs, started, joined, 0, 0)
+    }
     Ok(true)
 }
 
@@ -794,6 +890,16 @@ fn compile_waves(
     let fused = cpus >= 2
         && option.is_none(view batch.next.prior)
         && option.is_none(view s.assembly)
+    if batch.marks.timed {
+        lower.observe_passes(mut batch.spans.passes)
+        batch.spans.schedule = if fused {
+            "fused"
+        } else if cpus <= 1 {
+            "serial"
+        } else {
+            "incremental"
+        }
+    }
     if fused || cpus <= 1 {
         let mut scratch = backend_scratch()
         let own = selected_functions(s, m)
@@ -974,6 +1080,9 @@ fn compile_waves(
             lap(mut at, mut batch.spans.facts)
             ir.push(mut members, take item)
         }
+        if batch.marks.timed {
+            lower.inline_time(mut batch.spans.passes, p.inline_ns)
+        }
         mark_encoded(mut batch.marks)
         batch.marks.attributed = true
         worklog.phase("link")
@@ -1001,6 +1110,9 @@ fn compile_waves(
     )?
     if lower.has_needed_bodies(p.needed_bodies) {
         return Error("unsettled body in the lowering queue")
+    }
+    if batch.marks.timed {
+        lower.inline_time(mut batch.spans.passes, p.inline_ns)
     }
     mark_lowered(mut batch.marks)
     let MemberJobs(ready: take mut items, bodies: take jobs, positions: take positions) = take slots
@@ -1463,6 +1575,7 @@ fn place_cold(
 }
 
 fn cold_workers(
+    observing: bool,
     m: source.syntax.Module,
     c: check.Checked,
     p: lower.Program,
@@ -1508,6 +1621,9 @@ fn cold_workers(
             let mut wp = worker_lower_program(p, true)
             let mut buf: Bytes = list.with_capacity(65536)
             let mut timed = no_spans()
+            if observing {
+                lower.observe_passes(mut timed.passes)
+            }
             let mut scratch = backend_scratch()
             for q in view plan.queues[w] {
                 let id = jobs[q]
@@ -1538,6 +1654,9 @@ fn cold_workers(
                 )
             }
             worklog.end()
+            if observing {
+                lower.inline_time(mut timed.passes, wp.inline_ns)
+            }
             put_spans(mut buf, timed)
             take buf
         },
@@ -1560,9 +1679,16 @@ fn cold_dispatch(
     mut ready: ColdRows,
 ) -> bool {
     let discover = list.is_empty(weights)
+    let observing = !list.is_empty(ready.spans.passes.detail)
+    let started = if observing {
+        clock_ns()
+    } else {
+        0u64
+    }
     let Some(
         take bufs,
     ) = cold_workers(
+        observing,
         m,
         c,
         p,
@@ -1578,6 +1704,13 @@ fn cold_dispatch(
     ) else {
         return false
     }
+    let joined = if observing {
+        clock_ns()
+    } else {
+        0u64
+    }
+    let mut deferred_jobs = 0u64
+    let mut deferred_bytes = 0u64
     for buf in view bufs {
         let Some(end) = take_spans(buf, mut ready.spans) else {
             return false
@@ -1628,6 +1761,10 @@ fn cold_dispatch(
                         indexed: indexed,
                     ),
                 )
+                if observing {
+                    deferred_jobs += 1
+                    deferred_bytes += size
+                }
                 pos += size
                 continue
             }
@@ -1677,6 +1814,22 @@ fn cold_dispatch(
                 )),
             )
         }
+    }
+    if observing {
+        record_wave(
+            mut ready.spans,
+            if discover {
+                "discover"
+            } else {
+                "deferred"
+            },
+            list.len(jobs),
+            bufs,
+            started,
+            joined,
+            deferred_jobs,
+            deferred_bytes,
+        )
     }
     true
 }
@@ -1764,6 +1917,9 @@ fn cold_members(
     let n = list.len(c.signatures)
     let mut queue = ir.dup(jobs)
     let mut ready = empty_cold_rows()
+    if batch.marks.timed {
+        lower.observe_passes(mut ready.spans.passes)
+    }
     let mut discovered: Discoveries = map.new()
     let mut deferred: List[u32] = []
     let mut weights: List[u64] = []
@@ -1793,6 +1949,11 @@ fn cold_members(
             mut ready,
         ) {
             return empty_cold_rows()
+        }
+        let merge_at = if batch.marks.timed {
+            clock_ns()
+        } else {
+            0u64
         }
         while next < end {
             let id = queue[next]
@@ -1876,6 +2037,10 @@ fn cold_members(
                 // Diagnose a failed worker job in the original ordered walk.
                 return empty_cold_rows()
             }
+        }
+        if batch.marks.timed && !list.is_empty(ready.spans.waves) {
+            let last = list.len(ready.spans.waves) - 1
+            ready.spans.waves[last].merge_ns += int.saturating_sub(clock_ns(), merge_at)
         }
     }
     ready.helpers = ir.dup(p.helpers)
@@ -2082,6 +2247,15 @@ fn lower_slots(
                     batch.spans.compile += ready.spans.compile
                     batch.spans.facts += ready.spans.facts
                     lower.add_passes(mut batch.spans.passes, ready.spans.passes)
+                    if batch.marks.timed {
+                        if list.is_empty(ready.spans.passes.detail) {
+                            batch.spans.dropped_waves += 1
+                        }
+                        batch.spans.dropped_waves += ready.spans.dropped_waves
+                        for wave in ready.spans.waves {
+                            ir.push(mut batch.spans.waves, ir.dup(wave))
+                        }
+                    }
                     at = clock_ns()
                     if ready.consumed == list.len(ready.rows) {
                         cold = None
@@ -2158,7 +2332,11 @@ fn lower_slots(
                     mut lidx,
                     mut marks,
                 )
+                let from = at
                 lap(mut at, mut batch.spans.facts)
+                if batch.marks.timed {
+                    batch.spans.replay_ns += int.saturating_sub(at, from)
+                }
                 ir.push(mut slots.ready, take item)
                 continue
             }

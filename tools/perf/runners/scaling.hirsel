@@ -1,8 +1,15 @@
 pub type Run: key {
     at: u64,
     kit: String,
-    revision: String,
+    revision: Option[String],
+    kit_inputs: Option[String],
     source: String,
+    inputs: String,
+    toolchain: String,
+    jobs: u64,
+    affinity: String,
+    mode: String,
+    repetitions: u64,
     config: String,
     method: String
 }
@@ -12,27 +19,52 @@ pub fn run_of(raw: String, at: u64) -> Result[Run, String] {
         let Ok(j) = std.json.parse(g, raw) else {
             return Error("invalid run.json")
         }
-        let r = Run(
-            at: std.json.u64_field(j, "at") ?=> |_| "missing run time",
-            kit: std.json.text_field(j, "kit") ?=> |_| "missing kit",
-            revision: std.json.text_field(j, "revision") ?=> |_| "missing kit revision",
-            source: std.json.text_field(j, "source") ?=> |_| "missing source revision",
-            config: std.json.text_field(j, "config") ?=> |_| "missing box and configuration",
-            method: std.json.text_field(j, "method") ?=> |_| "missing workload digest",
-        )
-        if r.at != at
-            || !model.wire.is_hex(r.kit, 64)
-            || !model.wire.is_commit(r.revision)
-            || !model.wire.is_commit(r.source)
-            || string.is_empty(r.config)
-            || r.method != method() {
-            return Error("run time, provenance or scaling workload mismatch")
-        }
-        Ok(r)
+        read_run(j, at)
     }
 }
 
+fn read_run(j: std.json.Json, at: u64) -> Result[Run, String] {
+    let r = Run(
+        at: std.json.u64_field(j, "at") ?=> |_| "missing run time",
+        kit: std.json.text_field(j, "kit") ?=> |_| "missing kit",
+        revision: std.json.opt_text_field(j, "revision") ?=> |_| "invalid kit revision",
+        kit_inputs: std.json.opt_text_field(j, "kit_inputs") ?=> |_| "invalid kit inputs",
+        source: std.json.text_field(j, "source") ?=> |_| "missing source revision",
+        inputs: std.json.text_field(j, "inputs") ?=> |_| "missing source digest",
+        toolchain: std.json.text_field(j, "toolchain") ?=> |_| "missing toolchain",
+        jobs: std.json.u64_field(j, "jobs") ?=> |_| "missing jobs",
+        affinity: std.json.text_field(j, "affinity") ?=> |_| "missing affinity",
+        mode: std.json.text_field(j, "mode") ?=> |_| "missing cache mode",
+        repetitions: std.json.u64_field(j, "repetitions") ?=> |_| "missing repetitions",
+        config: std.json.text_field(j, "config") ?=> |_| "missing box and configuration",
+        method: std.json.text_field(j, "method") ?=> |_| "missing workload digest",
+    )
+    if let Some(revision) = view r.revision && !model.wire.is_commit(revision) {
+        return Error("invalid kit revision")
+    }
+    if let Some(digest) = view r.kit_inputs && !model.wire.is_hex(digest, 64) {
+        return Error("invalid kit input digest")
+    }
+    if r.at != at
+        || !model.wire.is_hex(r.kit, 64)
+        || r.revision == None && r.kit_inputs == None
+        || !model.wire.is_commit(r.source)
+        || !model.wire.is_hex(r.inputs, 64)
+        || !model.wire.is_hex(r.toolchain, 64)
+        || r.jobs == 0
+        || string.is_empty(r.affinity)
+        || r.repetitions < 2
+        || r.repetitions > 99
+        || !list.contains(["cold", "no-write", "hit", "edit"], r.mode)
+        || string.is_empty(r.config)
+        || r.method != method() {
+        return Error("run time, provenance or scaling workload mismatch")
+    }
+    Ok(r)
+}
+
 pub type Cell: key {
+    execution: String,
     units: String,
     wall: u64,
     cpu: u64,
@@ -114,12 +146,23 @@ pub fn cell(
         return Error("wrong program output, expected \(expected)")
     }
     let units = counts(n, edit, workflow.told(raw, edit)?, workflow.told(reference, "reference")?)?
+    let reference_drill = workflow.drilled(reference, Release, None)
+    if let Some(why) = view reference_drill.error {
+        return Error("invalid reference: \(why)")
+    }
+    let Some(control) = view reference_drill.profile else {
+        return Error("missing reference execution")
+    }
+    if control.fallback != None || control.path != "incremental" || control.schedule == "unknown" {
+        return Error("refusing reference fallback \(control.summary)")
+    }
     region g {
         let Ok(j) = std.json.parse(g, meta) else {
             return Error("invalid measurement")
         }
         let image = std.json.text_field(j, "image") ?=> |_| "missing image"
-        if !model.wire.is_hex(image, 64) || std.json.text_field(j, "reference") != Ok(image) {
+        if !model.wire.is_hex(image, 64)
+            || std.json.text_field(j, "reference") != Ok(clone(image)) {
             return Error("image differs from reference")
         }
         let wall = std.json.u64_field(j, "wall_ns") ?=> |_| "missing wall"
@@ -137,7 +180,17 @@ pub fn cell(
                 return Error("unexpected invalidation reasons")
             }
         }
+        let Some(p) = view drill.profile else {
+            return Error("missing edit execution")
+        }
+        let mode = if edit == "noop" {
+            "hit"
+        } else {
+            "edit"
+        }
+        let key = execution(mode, p)?
         Ok(Cell(
+            execution: key,
             units: units,
             wall: wall,
             cpu: std.json.u64_field(j, "cpu_ns") ?=> |_| "missing CPU",
@@ -305,5 +358,158 @@ pub fn describe(n: u64, edit: String, c: Cell, base: Option[Cell], mut page: Str
     } else {
         "measured"
     }
-    "\(c.units)\(proof), \(c.instructions) instructions\(change), wall \(c.wall) ns, CPU \(c.cpu) ns, RSS \(c.peak) KiB, stages \(coverage), outside \(show(c.drill.unattributed_ns)) ns\(parts)"
+    let detail = match c.drill.profile {
+        Some(p) => clone(p.summary),
+        None => "execution unknown",
+    }
+    "\(detail) \(c.units)\(proof), \(c.instructions) instructions\(change), wall \(c.wall) ns, CPU \(c.cpu) ns, RSS \(c.peak) KiB, stages \(coverage), outside \(show(c.drill.unattributed_ns)) ns\(parts)"
+}
+
+pub fn comparable(a: Run, b: Run) -> Result[(), String] {
+    if a.source != b.source || a.inputs != b.inputs {
+        return Error("source mismatch")
+    }
+    if a.kit != b.kit
+        || a.revision != b.revision
+        || a.kit_inputs != b.kit_inputs
+        || a.toolchain != b.toolchain {
+        return Error("toolchain mismatch")
+    }
+    if a.jobs != b.jobs || a.affinity != b.affinity {
+        return Error("jobs or affinity mismatch")
+    }
+    if a.mode != b.mode
+        || a.config != b.config
+        || a.method != b.method
+        || a.repetitions != b.repetitions {
+        return Error("mode, configuration, workload or repetition mismatch")
+    }
+    Ok(())
+}
+
+pub fn execution(mode: String, p: workflow.Profile) -> Result[String, String] {
+    if p.fallback != None || p.path == "one-shot" || p.schedule == "unknown" {
+        return Error("refusing fallback or unknown execution \(p.summary)")
+    }
+    let writes = p.save == "synchronous" || p.save == "background" || p.save == "deferred"
+    let valid = match mode {
+        "no-write" => p.requested == "read-only"
+            && p.actual == "read-only"
+            && p.save == "disabled"
+            && p.observed == "cold",
+        "cold" => p.requested == "read-write"
+            && p.actual == "read-write"
+            && writes
+            && p.observed == "cold",
+        "hit" => p.requested == "read-write"
+            && p.actual == "read-only"
+            && p.save == "disabled"
+            && p.observed == "hit"
+            && p.path == "restore",
+        "edit" => p.requested == "read-write"
+            && p.actual == "read-write"
+            && writes
+            && p.observed == "hit/edit",
+        _ => false,
+    }
+    if !valid || mode != "hit" && p.path != "incremental" {
+        return Error("expected \(mode), got \(p.summary)")
+    }
+    Ok("\(p.requested)/\(p.actual)/\(p.save)/\(p.path)/\(p.schedule)/\(p.observed)")
+}
+
+pub type Trial: key {
+    wall: u64,
+    image: String,
+    output: String,
+    execution: String,
+    detail: String,
+}
+
+pub fn sample_matches(run: Run, meta: String) -> Result[(), String] {
+    region g {
+        let Ok(raw) = std.json.parse(g, meta) else {
+            return Error("invalid sample metadata")
+        }
+        check_sample(run, raw)
+    }
+}
+
+fn check_sample(run: Run, raw: std.json.Json) -> Result[(), String] {
+    let Some(record) = std.json.field(raw, "run") else {
+        return Error("sample missing provenance")
+    }
+    comparable(run, read_run(record, run.at)?)
+}
+
+pub fn trial(run: Run, meta: String, metrics: String) -> Result[Trial, String] {
+    region g {
+        let Ok(raw) = std.json.parse(g, meta) else {
+            return Error("invalid sample metadata")
+        }
+        check_sample(run, raw)?
+        let image = std.json.text_field(raw, "image") ?=> |_| "missing image"
+        let output = std.json.text_field(raw, "output") ?=> |_| "missing smoke"
+        if !model.wire.is_hex(image, 64)
+            || std.json.text_field(raw, "reference") != Ok(clone(image)) {
+            return Error("binary differs from reference")
+        }
+        if !model.wire.is_hex(output, 64)
+            || std.json.text_field(raw, "expected") != Ok(clone(output)) {
+            return Error("smoke output differs from reference")
+        }
+        let Ok(doc) = std.json.parse(g, metrics) else {
+            return Error("invalid metrics")
+        }
+        let Some(p) = workflow.measured_profile(doc)? else {
+            return Error("missing execution in metrics")
+        }
+        let wall = std.json.u64_field(raw, "wall_ns") ?=> |_| "missing process wall"
+        let cpu = std.json.u64_field(raw, "cpu_ns") ?=> |_| "missing process CPU"
+        Ok(Trial(
+            wall: wall,
+            image: image,
+            output: output,
+            execution: execution(run.mode, p)?,
+            detail: "command_wall_ns=\(wall) command_cpu_ns=\(cpu) \(p.summary)",
+        ))
+    }
+}
+
+pub fn distribution(times: List[u64]) -> Result[String, String] {
+    let n = list.len(times)
+    if n < 2 {
+        return Error("missing repetitions")
+    }
+    let mut xs = clone(times)
+    list.sort(mut xs, decl.by_order)
+    let low = xs[0]
+    let high = xs[n - 1]
+    let a = xs[(n - 1) / 2]
+    let median = a + (xs[n / 2] - a) / 2
+    Ok("repetitions=\(n) wall_ns min=\(low) median=\(median) max=\(high) spread=\(high-low)")
+}
+
+pub fn scored(run: Run, trials: List[Trial]) -> Result[String, String] {
+    if list.len(trials) != run.repetitions || list.is_empty(trials) {
+        return Error("dropped samples: expected \(run.repetitions), found \(list.len(trials))")
+    }
+    let mut times: List[u64] = []
+    let revision = option.unwrap_or(clone(run.revision), "unknown")
+    let kit_inputs = option.unwrap_or(clone(run.kit_inputs), "unknown")
+    let mut out = "mode=\(run.mode) source=\(run.source) inputs=\(run.inputs) kit=\(run.kit) revision=\(revision) kit_inputs=\(kit_inputs) toolchain=\(run.toolchain) config=\(run.config) jobs=\(run.jobs) affinity=\(run.affinity)\n"
+    for i in 0u64 .. list.len(trials) {
+        let t = view trials[i]
+        if t.execution != trials[0].execution
+            || t.image != trials[0].image
+            || t.output != trials[0].output {
+            return Error("execution or output mismatch at repetition \(i+1)")
+        }
+        list.push(mut times, t.wall)
+        string.push(mut out, "run=\(i+1) \(t.detail)\n")
+    }
+    string.push(
+        mut out, "\(distribution(times)?) smoke=ok byte_parity=ok sha256=\(trials[0].image)\n",
+    )
+    Ok(take out)
 }
