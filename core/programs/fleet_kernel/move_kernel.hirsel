@@ -131,6 +131,23 @@ fn push_outbox_bounded(
     cmd: OutboxCmd,
     mut actions: List[Action],
 ) -> bool {
+    for entry in s.outbox {
+        if entry.cmd == cmd {
+            list.push(mut actions, EmitOutbox(entry))
+            return true
+        }
+    }
+    if let ParkDeposed(target, _) = cmd {
+        std.list.retain(
+            mut s.outbox,
+            scoped fn(entry: OutboxEntry) -> bool {
+                match entry.cmd {
+                    ParkDeposed(node, _) => node != target,
+                    IssueClaim(_, _, _, _) | ProbeIncumbent(_, _) | ReadHead(_) => true,
+                }
+            },
+        )
+    }
     if list.len(s.outbox) >= policy.outbox {
         return false
     }
@@ -138,25 +155,44 @@ fn push_outbox_bounded(
     true
 }
 
-fn clear_claim_outbox(mut outbox: List[OutboxEntry]) {
-    std.list.retain(
-        mut outbox,
-        scoped fn(entry: OutboxEntry) -> bool {
-            match entry.cmd {
-                IssueClaim(_, _, _, _) => false,
-                ProbeIncumbent(_, _) | ReadHead(_) | ParkDeposed(_, _) => true,
+fn live_command(s: State, cmd: OutboxCmd) -> bool {
+    match cmd {
+        IssueClaim(_, _, _, auth) => option.is_some(has_open_attempt(s.open_permits, auth.attempt)),
+        ProbeIncumbent(node, epoch) => s.barrier == BarrierPending(epoch, node),
+        ReadHead(_) => list.len(s.open_permits) != 0,
+        ParkDeposed(target, _) => {
+            for row in s.open_permits {
+                if row.target_node == target {
+                    return true
+                }
             }
+            false
         },
-    )
+    }
 }
 
-fn clear_probe_outbox(mut outbox: List[OutboxEntry], ctrl_epoch: u64) {
+fn live_outbox(s: State) -> List[OutboxEntry] {
+    let mut live: List[OutboxEntry] = list.new()
+    for entry in s.outbox {
+        let mut keep = live_command(s, entry.cmd)
+        for kept in live {
+            keep = keep && kept.cmd != entry.cmd
+        }
+        if keep {
+            list.push(mut live, entry)
+        }
+    }
+    take live
+}
+
+fn retire_head_commands(mut outbox: List[OutboxEntry], epoch: u64) {
     std.list.retain(
         mut outbox,
         scoped fn(entry: OutboxEntry) -> bool {
             match entry.cmd {
-                ProbeIncumbent(_, ep) => ep != ctrl_epoch,
-                IssueClaim(_, _, _, _) | ReadHead(_) | ParkDeposed(_, _) => true,
+                ReadHead(_) => false,
+                ParkDeposed(_, actual) => actual.epoch > epoch,
+                IssueClaim(_, _, _, _) | ProbeIncumbent(_, _) => true,
             }
         },
     )
@@ -187,7 +223,14 @@ fn apply_head_read(policy: Policy, mut s: State, head: HeadView, mut actions: Li
     if head.pair.epoch > s.known_head.pair.epoch {
         s.known_head = head
     }
+    let pending = list.len(s.outbox)
+    retire_head_commands(mut s.outbox, head.pair.epoch)
+    s.outbox = live_outbox(s)
+    let drained = list.len(s.outbox) != pending
     if list.len(s.open_permits) == 0 {
+        if drained {
+            list.push(mut actions, PersistState)
+        }
         return
     }
     let mut won_idx: Option[u64] = None
@@ -224,7 +267,7 @@ fn apply_head_read(policy: Policy, mut s: State, head: HeadView, mut actions: Li
                 }
             }
             list.clear(mut s.open_permits)
-            clear_claim_outbox(mut s.outbox)
+            s.outbox = live_outbox(s)
             list.push(mut actions, PersistState)
         },
         None => {
@@ -232,13 +275,16 @@ fn apply_head_read(policy: Policy, mut s: State, head: HeadView, mut actions: Li
                 for row in s.open_permits {
                     list.push(mut actions, Observe(ObsSettledOpen(row.attempt, head.pair)))
                 }
+                if drained {
+                    list.push(mut actions, PersistState)
+                }
             } else {
                 for row in s.open_permits {
                     push_settled_bounded(policy, mut s.settled_attempts, row.attempt)
                     list.push(mut actions, Observe(ObsSettledDead(row.attempt, head.pair)))
                 }
                 list.clear(mut s.open_permits)
-                clear_claim_outbox(mut s.outbox)
+                s.outbox = live_outbox(s)
                 list.push(mut actions, PersistState)
             }
         },
@@ -288,9 +334,11 @@ pub fn request_permit(
             primary.expect
         },
     }
-    if list.len(s.outbox) >= policy.outbox {
+    let live = live_outbox(s)
+    if list.len(live) >= policy.outbox {
         return Denied(OutboxFull)
     }
+    s.outbox = take live
     let attempt = next_attempt_id(mut s)
     list.push(
         mut s.open_permits,
@@ -324,7 +372,6 @@ fn handle_request(
     generation: u64,
     mut actions: List[Action],
 ) {
-    let slot = list.len(s.outbox)
     match request_permit(policy, mut s, authority, node, incarnation, generation) {
         Denied(reason) => list.push(mut actions, Observe(ObsMoveRefused(node, reason))),
         Authorized(attempt) => {
@@ -333,7 +380,7 @@ fn handle_request(
                 RespectFreeze | LiveBreakerClear => ObsMoveAuthorized(attempt, permit.expect, node),
                 RecoverPrimary => ObsRecoveryAuthorized(attempt, permit.expect, node),
             }
-            list.push(mut actions, EmitOutbox(s.outbox[slot]))
+            list.push(mut actions, EmitOutbox(s.outbox[list.len(s.outbox) - 1]))
             list.push(mut actions, ArmTimer(ClaimSettlement(attempt), policy.window))
             list.push(mut actions, Observe(observed))
             list.push(mut actions, PersistState)
@@ -364,8 +411,8 @@ fn handle_claim_outcome(
             list.push(mut actions, PersistState)
         },
         ClaimDeposed(actual) => {
-            let _ = push_outbox_bounded(policy, mut s, ParkDeposed(target, actual), mut actions)
             let _ = push_outbox_bounded(policy, mut s, ReadHead(place_id), mut actions)
+            let _ = push_outbox_bounded(policy, mut s, ParkDeposed(target, actual), mut actions)
             list.push(mut actions, Observe(ObsDeposed(target, actual)))
             list.push(mut actions, PersistState)
         },
@@ -447,6 +494,7 @@ pub fn step_with(policy: Policy, state: State, ev: Event) -> (State, List[Action
                 s.controller_epoch = new_epoch
                 s.barrier = BarrierPending(new_epoch, incumbent_node)
                 apply_head_read(policy, mut s, observed_head, mut actions)
+                s.outbox = live_outbox(s)
                 let _ = push_outbox_bounded(
                     policy,
                     mut s,
@@ -468,7 +516,7 @@ pub fn step_with(policy: Policy, state: State, ev: Event) -> (State, List[Action
                         s.barrier = BarrierClear
                         s.incumbent_node = node
                         s.incumbent_incarnation = incarnation
-                        clear_probe_outbox(mut s.outbox, ctrl_epoch)
+                        s.outbox = live_outbox(s)
                         apply_head_read(policy, mut s, head, mut actions)
                         list.push(mut actions, Observe(ObsBarrierCleared(ctrl_epoch)))
                         list.push(mut actions, PersistState)
@@ -521,7 +569,7 @@ pub fn step_with(policy: Policy, state: State, ev: Event) -> (State, List[Action
                     match s.barrier {
                         BarrierPending(ep, _) if ep == ctrl_epoch => {
                             s.barrier = BarrierClear
-                            clear_probe_outbox(mut s.outbox, ctrl_epoch)
+                            s.outbox = live_outbox(s)
                             list.push(mut actions, Observe(ObsBarrierCleared(ctrl_epoch)))
                             list.push(mut actions, PersistState)
                         },

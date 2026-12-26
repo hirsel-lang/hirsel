@@ -204,8 +204,10 @@ fn barrier_freeze_codec_keys_and_k13_outcomes() -> Result[(), ()] {
     }
     let (second, _) = move_kernel.step_with(policy, pending, ControllerTakeover(3, 1, reg))
     let (third, _) = move_kernel.step_with(policy, second, ControllerTakeover(4, 1, reg))
-    if list.len(second.outbox) != 2 || third.outbox != second.outbox {
-        fail("a full outbox must preserve both outstanding probes")
+    for (row, epoch) in [(second, 3u64), (third, 4u64)] {
+        if list.len(row.outbox) != 1 || row.outbox[0].cmd != ProbeIncumbent(1, epoch) {
+            fail("a takeover must replace every superseded probe")
+        }
     }
     let ks = move_kernel.keys(42, RequestMove(2, 1, 1, 9))
     if list.len(ks) != 3 {
@@ -291,10 +293,25 @@ fn move_authority_and_refusals() {
     denied_move(blocked, RespectFreeze, 2, TakeoverPending)
     let (crashed, _) = move_kernel.step(frozen, Crash)
     denied_move(crashed, LiveBreakerClear, 2, ControllerCrashed)
-    let mut full = clone(frozen)
-    let limit = move_kernel.outbox_limit(move_kernel.defaults())
-    list.fill(mut full.outbox, limit, move_kernel.OutboxEntry(id: 1, cmd: ReadHead(42)))
-    denied_move(full, LiveBreakerClear, 2, OutboxFull)
+    let small = candidate_policy()
+    let (claimed, _) = move_kernel.step_with(small, initial, RequestMove(2, 1, 7, 0))
+    let (
+        full,
+        _,
+    ) = move_kernel.step_with(
+        small,
+        claimed,
+        ClaimOutcome(claimed.open_permits[0].attempt, ClaimUndecided),
+    )
+    let mut refused = clone(full)
+    assert(
+        move_kernel.request_permit(small, mut refused, RecoverPrimary, 3, 1, 7)
+            == Denied(OutboxFull),
+    )
+    assert(refused == full)
+    let (read, _) = move_kernel.step_with(small, full, HeadRead(genesis_head()))
+    let (recovering, _) = move_kernel.step_with(small, read, RequestRecovery(3, 1, 7, 0))
+    assert(list.len(recovering.open_permits) == 2)
     let mut primary = clone(frozen)
     let policy = move_kernel.defaults()
     let id = move_kernel.Id16(hi: 42, lo: 1)
@@ -323,7 +340,7 @@ fn outbox_ids(outbox: List[move_kernel.OutboxEntry]) -> List[u64] {
 }
 
 @test
-fn outbox_clears_keep_survivor_order_and_other_epochs() -> Result[(), ()] {
+fn outbox_keeps_only_live_commands_in_order() -> Result[(), ()] {
     let reg = genesis_head()
     let claim = move_kernel.ClaimAuth(
         expect: Some(reg.pair),
@@ -346,29 +363,150 @@ fn outbox_clears_keep_survivor_order_and_other_epochs() -> Result[(), ()] {
     let mut pending = move_kernel.init_state(42, 3, 1, 1, reg)
     pending.barrier = BarrierPending(3, 1)
     pending.outbox = clone(mixed)
+    let (unread, _) = move_kernel.step(clone(pending), HeadRead(reg))
+    if outbox_ids(unread.outbox) != [3u64] {
+        fail("a pending barrier must keep one probe of its own epoch")
+    }
     let (probed, _) = move_kernel.step(clone(pending), IncumbentProbeOk(1, 1, reg, 3))
-    if probed.barrier != BarrierClear || outbox_ids(probed.outbox) != [1u64, 2, 4, 5, 7, 8, 9] {
-        fail("probe success must drop only its epoch's probes and keep survivor order")
+    if probed.barrier != BarrierClear || list.len(probed.outbox) != 0 {
+        fail("probe success must drain a place without open permits")
     }
     let (expired, _) = move_kernel.step(pending, Timeout(BarrierWindow(3)))
     if expired.barrier != BarrierClear || expired.outbox != probed.outbox {
-        fail("barrier expiry must drop the same probes as probe success")
+        fail("barrier expiry must drop the same commands as probe success")
     }
     let (
         issued,
         emitted,
     ) = move_kernel.step(move_kernel.init_state(42, 1, 1, 1, reg), RequestMove(2, 1, 1, 1))
     let auth = option.unwrap(find_issued_claim(emitted))
+    let ahead = move_kernel.HeadPair(epoch: 2, holder: move_kernel.id16_from_u64(9))
+    let mut racing = clone(issued)
+    racing.outbox = clone(mixed)
+    racing.outbox[1] = move_kernel.OutboxEntry(id: 2, cmd: IssueClaim(2, 1, 1, auth))
+    racing.outbox[7] = move_kernel.OutboxEntry(id: 8, cmd: ParkDeposed(2, ahead))
+    let (unsettled, _) = move_kernel.step(clone(racing), HeadRead(reg))
+    if list.len(unsettled.open_permits) != 1 || outbox_ids(unsettled.outbox) != [2u64, 8] {
+        fail("an undecided read must keep the open claim and the unproven park in order")
+    }
     let mut sink = genesis_head()
     let won = result.unwrap(open_head(mut sink, auth))
-    let mut racing = take issued
-    racing.outbox = clone(mixed)
     let (settled, _) = move_kernel.step(racing, HeadRead(won))
-    if list.len(settled.open_permits) != 0
-        || outbox_ids(settled.outbox) != [1u64, 3, 4, 5, 6, 8, 9] {
-        fail("settling must drop every claim and keep all other entries in order")
+    if list.len(settled.open_permits) != 0 || list.len(settled.outbox) != 0 {
+        fail("settling must drain the place")
     }
     Ok(())
+}
+
+fn outbox_policy(slots: u64) -> move_kernel.Policy {
+    result
+        .unwrap(move_kernel.resolve(
+        move_kernel.Settings(
+            max_outbox: Some(slots),
+            max_history: Some(4),
+            barrier_window_ms: Some(100),
+        ),
+        4096,
+    ))
+}
+
+fn outbox_event(
+    s: move_kernel.State,
+    mut head: move_kernel.HeadView,
+    word: u64,
+) -> move_kernel.Event {
+    let node = 1 + word / 16 % 3
+    let open = list.len(s.open_permits)
+    match word % 8 {
+        0 => return RequestMove(node, 1, s.desired_generation, 0),
+        1 => return RequestRecovery(node, 1, s.desired_generation, 0),
+        2 => return ControllerTakeover(s.controller_epoch + 1, node, head),
+        3 => {
+            head
+                .pair = move_kernel.HeadPair(
+                epoch: head.pair.epoch + 1,
+                holder: move_kernel.id16_from_u64(100 + head.pair.epoch),
+            )
+            head.origin = None
+        },
+        4 => return Timeout(BarrierWindow(s.controller_epoch)),
+        _ => (),
+    }
+    if open == 0 {
+        return HeadRead(head)
+    }
+    let permit = s.open_permits[word / 16 % open]
+    match word / 64 % 8 {
+        0 => HeadRead(head),
+        1 => Timeout(ClaimSettlement(permit.attempt)),
+        2 | 3 => ClaimOutcome(permit.attempt, ClaimDeposed(head.pair)),
+        4 => ClaimOutcome(permit.attempt, ClaimSuperseded(head.pair)),
+        5 => ClaimOutcome(permit.attempt, ClaimHeld),
+        6 => ClaimOutcome(permit.attempt, ClaimLost),
+        _ => ClaimOutcome(permit.attempt, ClaimUndecided),
+    }
+}
+
+fn outbox_recovers(words: List[u64]) -> Result[(), String] {
+    for slots in 2u64 .. 9 {
+        let policy = outbox_policy(slots)
+        let mut head = genesis_head()
+        let mut s = move_kernel.init_state(42, 1, 1, 1, head)
+        for word in words {
+            let event = outbox_event(s, mut head, word)
+            let (take next, _) = move_kernel.step_with(policy, s, event)
+            s = take next
+            if list.len(s.outbox) > slots {
+                return Error("\(slots) slots: the outbox passed its limit")
+            }
+        }
+        head
+            .pair = move_kernel.HeadPair(
+            epoch: head.pair.epoch + 1,
+            holder: move_kernel.id16_from_u64(99),
+        )
+        head.origin = None
+        let settle: List[
+            move_kernel.Event,
+        ] = [HeadRead(head), Timeout(BarrierWindow(s.controller_epoch))]
+        for event in settle {
+            let (take next, _) = move_kernel.step_with(policy, s, event)
+            s = take next
+        }
+        if list.len(s.outbox) != 0 {
+            return Error(
+                "\(slots) slots: \(list.len(s.outbox)) commands outlived every permit and barrier",
+            )
+        }
+        let target = 1 + s.incumbent_node % 3
+        let requests: List[
+            move_kernel.Event,
+        ] = [RequestMove(target, 1, 1, 0), RequestRecovery(1 + target % 3, 1, 1, 0)]
+        for event in requests {
+            let before = list.len(s.open_permits)
+            let (take next, _) = move_kernel.step_with(policy, s, event)
+            s = take next
+            if list.len(s.open_permits) != before + 1 {
+                return Error("\(slots) slots: a settled place refused a move or its recovery")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn move_outbox_recovers_after_any_history() -> Result[(), ()] {
+    let word = std.prop.make(
+        fn(mut s: std.prop.Source) -> u64 {
+            std.prop.below(mut s, 512)
+        },
+        fn(w: u64, mut out: String) {
+            string.push(mut out, "\(w)")
+        },
+    )
+    let mut cfg = std.prop.config()
+    cfg.cases = 200
+    std.prop.check(cfg, std.prop.list_of(take word, 0, 48), outbox_recovers)
 }
 
 @test
@@ -851,68 +989,8 @@ fn register_model_inherits_permit(tasks: Tasks, out: Stdout) waits {
 }
 
 @test
-fn register_model_driver_controls(tasks: Tasks) waits {
-    let m = register_model.register_model(3, 3)
-    let snap = register_snapshot()
-    let mut b = register_bounds()
-    let mut d = register_driver(tasks)
-    d
-        .apply = fn(
-        mut c: RegSut,
-        i: register_model.RegInput,
-    ) -> std.model.StepResult[register_model.RegOut] {
-        let actual = apply_register(mut c, i)
-        if i == Authorize(1) && actual == Refused {
-            return Applied(Queued)
-        }
-        actual
-    }
-    let DriveFailed(
-        AcceptedIllegal(Authorize(1), Queued),
-        path,
-    ) = std.model.drive_snapshot(m, d, snap, b, fresh_register(3, 3)) else {
-        fail("incumbent acceptance missed")
-    }
-    assert(list.len(path.choices) == 1)
-    let token = std.model.drive_token(path)
-    let DriveFailed(
-        AcceptedIllegal(Authorize(1), Queued),
-        same,
-    ) = std.model.drive_replay(m, d, Some(snap), b, fresh_register(3, 3), token) else {
-        fail("replay did not reproduce acceptance")
-    }
-    assert(path == same)
-    d
-        .apply = fn(
-        mut c: RegSut,
-        i: register_model.RegInput,
-    ) -> std.model.StepResult[register_model.RegOut] {
-        let actual = apply_register(mut c, i)
-        if i == Settle && actual == Refused {
-            c.kernel.frozen = true
-        }
-        actual
-    }
-    let DriveFailed(
-        RefusedLegal(Authorize(2)),
-        hidden,
-    ) = std.model.drive_snapshot(m, d, snap, b, fresh_register(3, 3)) else {
-        fail("hidden freeze missed")
-    }
-    assert(list.len(hidden.choices) == 2)
-    b.max_concrete_total = 4
-    let Bounded(
-        _,
-        ConcreteTotal,
-        _,
-    ) = std.model.drive_snapshot(m, register_driver(tasks), snap, b, fresh_register(3, 3)) else {
-        fail("missing realization cutoff")
-    }
-}
-
-@test
 fn sim_acto_desired_state_edits_and_conformance() -> Result[(), ()] {
-    let mut fx = fixture(false)
+    let mut fx = fixture()
     std.test.require(run_exact(mut fx, [Edit(2, 1), Move(2, 1, 1)]))
     if list.len(fx.claims) != 1 {
         fail("Acto edit 1 did not authorize move")

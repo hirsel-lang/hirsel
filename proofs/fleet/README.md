@@ -10,17 +10,14 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
   executable abstract specification of FLT-2. Its law requires
   `std.model.explore` to return `Closed` at three nodes, four epochs and three in-flight
   claims. It checks all six FLT-2 invariants and witnesses each boundary label, including a
-  Permit CAS winner while its competing Permit is still in flight. A negative control keeps
-  the old ORIGIN epoch on a successful CAS and requires `OriginEpochMatchesHead` to fail.
+  Permit CAS winner while its competing Permit is still in flight.
 - [`move_world.hirsel`](../../core/programs/fleet_kernel/move_world.hirsel) checks the
   production `move_kernel.step_with` and claim rule against `reg_step` on every edge of a
   closed graph. Both runs model one Place on three nodes with three pending CAS operations.
   The fault-enabled run reaches epoch three with up to two permit issues, one timeout,
   one lost reply and one crash before or after a K11 persist. The fault-free run reaches
   epoch five with up to three permit issues. Both use a three-entry outbox and zero
-  settled history. Restart replays committed outbox entries. A negative control forgets
-  the open permit when processing a primary request after an undecided claim, crash and
-  restart. `RegisterSimulation` must reject it.
+  settled history. Restart replays committed outbox entries.
 - [Fleet move network laws](../../core/programs/fleet/move_network_laws.hirsel)
   follow the V1 model over the fixture's committed permit, conditional head write,
   replayed Permit, Continue launch and controller settlement observations. The

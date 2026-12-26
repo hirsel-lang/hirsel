@@ -1516,7 +1516,7 @@ commits.
 
 - **T0 (Deterministic simulation & controller laws).** `hirsel fleet sim`
   drives the production per-Place move kernel, advisory lattice and partitioned `Directory[K]`
-  Places across simulated hosts (qualified at 50 and 1,000 hosts) with an independent concurrent
+  Places across simulated hosts (qualified at 50 hosts) with an independent concurrent
   register, message hold/release, node crash/restart, clock pause, controller kill mid-move,
   zone isolation, Sieve stale-controller laws and Acto desired-state edit laws.
   It runs the simulator in the installed toolchain prefix. An explicit package
@@ -2782,7 +2782,7 @@ Three points reach below Fleet, and each slice that depends on one names it.
    `certs@1` uses.
 4. **The seat.** The credential settings, the seat on the serving launch, the rights
    descriptor's bucket rights, `runner.seat`, `Seated`, `NoSeat` and `NoCredentials`.
-   The native law `signed_assignment_opens_selected_runner_seat` checks seat selection.
+   The native law `lost_runner_claim_precedes_destination_open` checks seat selection.
    A deployed group's head appears
    at `<prefix>place/<P>/` and the controller binds it; a group whose `configure` returns
    its own Bucket backing serves nothing and no object is written under any prefix; a

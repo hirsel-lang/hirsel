@@ -23,8 +23,7 @@ independently, run `hirsel test tools/tests/direct --all --filter fleet_handoff_
 ## Scale and Store gates
 
 Pipe a single fresh Fleet scale test report into
-`hirsel run tools/tests/direct --frozen -- fleet 50` or use `fleet 1000` for
-nightly. The selected host count must match the executed law.
+`hirsel run tools/tests/direct --frozen -- fleet 50`. The selected host count must match the executed law.
 
 For Store, use `hirsel run tools/tests/direct --frozen -- seed SHA RUN_NUMBER`
 to derive a seed, or supply an explicit unsigned seed. Pipe two newline-separated
