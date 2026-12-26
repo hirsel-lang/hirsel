@@ -1,0 +1,416 @@
+//! Binary wire protocol for `hirsel-packed-place <verb>`.
+//!
+//! Every CLI verb has `: codec` request and reply types defined here. Large
+//! `bodies` on `assemble-packed` requests and `hmod` on `Assembled` replies
+//! travel as framed trailing bulk payloads so callers stream them without
+//! extra copies.
+
+pub type Hash = Inline[u8, 32]
+
+pub type Command: key =
+    AssemblePacked(offline_pack7: bool)
+    | AdmitServing
+    | LateLoad
+    | LinkClosure
+    | DescribePacked(preview: bool)
+    | DescribeExecutable
+    | AssembleDedicated
+
+pub const USAGE: String =
+    "expected <assemble-packed [--offline-pack7]|admit-serving|late-load|link-closure|describe-packed [--preview]|describe-executable|assemble-dedicated>"
+
+pub fn parse_command(words: List[String]) -> Result[Command, String] {
+    if list.is_empty(words) {
+        return Error("expected a verb")
+    }
+    if list.len(words) == 1 {
+        return match words[0] {
+            "assemble-packed" => Ok(AssemblePacked(offline_pack7: false)),
+            "admit-serving" => Ok(AdmitServing),
+            "late-load" => Ok(LateLoad),
+            "link-closure" => Ok(LinkClosure),
+            "describe-packed" => Ok(DescribePacked(preview: false)),
+            "describe-executable" => Ok(DescribeExecutable),
+            "assemble-dedicated" => Ok(AssembleDedicated),
+            _ => Error(USAGE),
+        }
+    }
+    if list.len(words) == 2 {
+        if words[0] == "assemble-packed" && words[1] == "--offline-pack7" {
+            return Ok(AssemblePacked(offline_pack7: true))
+        }
+        if words[0] == "describe-packed" && words[1] == "--preview" {
+            return Ok(DescribePacked(preview: true))
+        }
+    }
+    Error(USAGE)
+}
+
+pub fn command_args(cmd: Command) -> List[String] {
+    match cmd {
+        AssemblePacked(offline_pack7: false) => ["assemble-packed"],
+        AssemblePacked(offline_pack7: true) => ["assemble-packed", "--offline-pack7"],
+        AdmitServing => ["admit-serving"],
+        LateLoad => ["late-load"],
+        LinkClosure => ["link-closure"],
+        DescribePacked(preview: false) => ["describe-packed"],
+        DescribePacked(preview: true) => ["describe-packed", "--preview"],
+        DescribeExecutable => ["describe-executable"],
+        AssembleDedicated => ["assemble-dedicated"],
+    }
+}
+
+pub type Limits: codec + key {
+    recipe_bytes: u64,
+    closure_objects: u64,
+    object_bytes: u64,
+    decoded_bytes: u64,
+    members: u64,
+    edges: u64,
+    nesting: u64,
+}
+
+pub type Root: codec + key {
+    definition: String,
+    identity: Hash,
+    signature: Hash,
+    role: u32,
+}
+
+pub type PackedSource: codec + key = ExplicitRoots(List[Root]) | ClosureBundle(Bytes)
+
+// Header for `assemble-packed [--offline-pack7]`.
+// Followed on the wire by a framed trailing bulk payload of `bodies`:
+// `u32 count` + `count` length-prefixed `Bytes` (identical to `std.codec` `List[Bytes]`).
+pub type PackedRequestHeader: codec + key {
+    recipe: Hash,
+    recipe_len: u64,
+    decoded_bytes: u64,
+    toolchain: Hash,
+    policy: u64,
+    compiler: Hash,
+    coreir: Hash,
+    limits: Limits,
+    source: PackedSource,
+}
+
+// Header for `assemble-packed [--offline-pack7]` replies.
+// On `AssembledHeader`, followed by a framed trailing bulk payload `hmod`
+// (`u32 len` + bytes), making the full stream byte-for-byte identical to `PackedReply`.
+pub type PackedReplyHeader: codec + key =
+    AssembledHeader(toolchain: Hash, key: Hash, module: Hash, record: Bytes, record_identity: Hash)
+    | UnassembledHeader(toolchain: Hash, why: String)
+    | ProvedHeader(toolchain: Hash)
+
+pub type PackedReply: codec + key =
+    Assembled(
+        toolchain: Hash,
+        key: Hash,
+        module: Hash,
+        record: Bytes,
+        record_identity: Hash,
+        hmod: Bytes,
+    )
+    | Unassembled(toolchain: Hash, why: String)
+    | Proved(toolchain: Hash)
+
+pub fn encode_packed_request_streamed(
+    header: PackedRequestHeader,
+    sizes: List[u64],
+    body: scoped fn(u64) -> Result[Bytes, String],
+) -> Result[Bytes, String] {
+    let c: std.codec.Codec[PackedRequestHeader] = std.codec.of()
+    let mut size = std.codec.encoded_len(c, header) ?=> |_| "cannot encode packed request"
+    let Some(count): Option[u32] = int.try_narrow(list.len(sizes)) else {
+        return Error("cannot encode packed request")
+    }
+    size = int.saturating_add(size, 4)
+    for n in sizes {
+        size = int.saturating_add(size, int.saturating_add(n, 4))
+    }
+    let mut raw: Bytes = []
+    list.try_reserve(mut raw, size) ?=> |_| "packed request exceeds the worker's memory"
+    std.codec.encode(c, mut raw, header) ?=> |_| "cannot encode packed request"
+    std.codec.put_u32(mut raw, count)
+    for i in 0u64 .. list.len(sizes) {
+        let data = body(i)?
+        if list.len(data) != sizes[i] {
+            return Error("a body differs from its recipe length")
+        }
+        std.codec.put_bytes(mut raw, data) ?=> |_| "cannot encode packed request"
+    }
+    Ok(take raw)
+}
+
+pub fn encode_packed_request(
+    header: PackedRequestHeader,
+    bodies: List[Bytes],
+) -> Result[Bytes, String] {
+    let mut sizes: List[u64] = list.with_capacity(list.len(bodies))
+    for b in bodies {
+        list.push(mut sizes, list.len(b))
+    }
+    encode_packed_request_streamed(
+        header,
+        sizes,
+        scoped fn(i: u64) -> Result[Bytes, String] {
+            Ok(clone(bodies[i]))
+        },
+    )
+}
+
+pub fn decode_packed_request_spans(
+    request: Bytes,
+) -> Result[(PackedRequestHeader, List[(u64, u64)], u64), String] {
+    let c: std.codec.Codec[PackedRequestHeader] = std.codec.of()
+    let why = "malformed assemble-packed request"
+    let mut at = 0u64
+    let header = std.codec.take_with(request, mut at, c) ?=> |_| why
+    let count = std.codec.take_count(request, mut at, 4) ?=> |_| why
+    let mut rows: List[(u64, u64)] = list.with_capacity(count)
+    let mut live = 0u64
+    for _ in 0u64 .. count {
+        let b = std.codec.take_bytes_view(request, mut at) ?=> |_| why
+        let n = list.len(b)
+        list.push(mut rows, (at - n, at))
+        live += n
+    }
+    if at != list.len(request) {
+        return Error("trailing assemble-packed bytes")
+    }
+    Ok((take header, take rows, live))
+}
+
+pub fn encode_packed_reply_parts(take result: PackedReply) -> Result[(Bytes, Bytes), String] {
+    let mut out: Bytes = []
+    let why = "unencodable assemble-packed reply"
+    match take result {
+        Assembled(toolchain, key, module, take record, record_identity, take hmod) => {
+            let Some(n): Option[u32] = int.try_narrow(list.len(hmod)) else {
+                return Error(why)
+            }
+            let c: std.codec.Codec[PackedReplyHeader] = std.codec.of()
+            std.codec.encode(
+                c,
+                mut out,
+                AssembledHeader(toolchain, key, module, record: take record, record_identity),
+            )
+                ?=> |_| why
+            std.codec.put_u32(mut out, n)
+            Ok((take out, take hmod))
+        },
+        take other => {
+            let c: std.codec.Codec[PackedReply] = std.codec.of()
+            std.codec.encode(c, mut out, other) ?=> |_| why
+            Ok((take out, []))
+        },
+    }
+}
+
+pub fn is_proved(reply: Bytes, expected: Hash) -> bool {
+    let c: std.codec.Codec[PackedReply] = std.codec.of()
+    match std.codec.decode(c, reply) {
+        Ok(Proved(toolchain)) => toolchain == expected,
+        _ => false,
+    }
+}
+
+pub type Installed: codec + key {
+    target: String,
+    pin: String,
+    record: Bytes,
+}
+
+pub type Check: codec + key {
+    kind: launch_grant.GrantKind,
+    name: String,
+    values: List[String],
+}
+
+// The host's answer to a `Check`: None admits it, Some names the refusal.
+pub type Verdict: codec + key {
+    check: Check,
+    refusal: Option[String],
+}
+
+pub type ServingRequest: codec {
+    frame: Bytes,
+    root: Hash,
+    limits: Limits,
+    packed: bool,
+    installed: List[Installed],
+    verdicts: List[Verdict],
+}
+
+// Host P3 link closure proof. Both `retained` (on `ServingPolicy`) and
+// `installed` (here) travel independently without dropping either.
+pub type LinkProof: codec + key {
+    reviewed: Option[Hash],
+    installed: Option[Hash],
+}
+
+pub type ServingPolicy: codec + key {
+    recording: bool,
+    retained: Option[Hash],
+    proof: Option[LinkProof],
+}
+
+pub type AdmitServingRequest: codec {
+    release: ServingRequest,
+    policy: ServingPolicy,
+}
+
+pub type Parameter: codec + key {
+    index: u64,
+    name: String,
+    kind: launch_grant.GrantKind,
+    granted: bool,
+    values: List[String],
+}
+
+pub type Executor: codec + key = Packed | Dedicated(String)
+
+pub type LaunchPlan: codec + key {
+    parameters: List[Parameter],
+    net_rules: List[String],
+    unix_roots: List[(String, String)],
+    env_patterns: Option[String],
+    root_limit: u64,
+    place_allowance: Option[u64],
+    accepts_place_links: bool,
+    target: String,
+    executor: Executor,
+}
+
+// `Needs` asks for the request again with these installed records and verdicts added.
+pub type Stop: codec + key =
+    Needs(records: List[(String, String)], checks: List[Check])
+    | Refused(String)
+    | NeedsP3(String, Hash)
+
+pub type AdmitServingReply: codec =
+    Plan(plan: LaunchPlan, audits: List[String], exec: List[String])
+    | Unplanned(Stop)
+
+// Describe never asks for P3 link proofs.
+pub type DescribeStop: codec + key =
+    DescribeNeeds(records: List[(String, String)], checks: List[Check])
+    | DescribeRefused(String)
+
+pub type Evaluated: codec + key {
+    status: u8,
+    stdout: Bytes,
+    stderr: Bytes,
+}
+
+pub type DescribePackedRequest: codec {
+    release: ServingRequest,
+    image: Bytes,
+    digest: Hash,
+    n_place: u64,
+}
+
+pub type DescribePreviewRequest: codec {
+    request: DescribePackedRequest,
+    preview: Bytes,
+}
+
+pub type DescribeExecutableRequest: codec {
+    release: ServingRequest,
+    digest: Hash,
+    n_place: u64,
+}
+
+pub type DescribeReply: codec = Described(Evaluated) | Undescribed(DescribeStop)
+
+// One leaf per native module, in recipe order. A missing target must be
+// represented by None. Only selection omits the stored closure proof.
+pub type StoredClosure: codec + key {
+    reviewed: Option[Hash],
+    closure: Hash,
+}
+
+pub type LateRequest: codec + key {
+    target: String,
+    system: List[String],
+    leaves: List[Option[Hash]],
+    stored: Option[StoredClosure],
+}
+
+pub type LateReply: codec = Selected(Option[Hash]) | Unselected(Stop)
+
+pub type LinkClosureRequest: codec + key {
+    link: Hash,
+    runtime: Hash,
+}
+
+pub type LinkClosureReply: codec + key {
+    digest: Hash,
+}
+
+pub type PublicationInstall: key + codec {
+    checker: Hash,
+    policy: Hash,
+    source_pin: Hash,
+    guest_pin: Hash,
+    memory: u64,
+    major: u32,
+    minor: u32,
+    patch: u32,
+}
+
+pub type DedicatedMode: key + codec =
+    Serve(place_allowance: Option[u64], stack_reserve: Option[u64])
+    | PackedInstall
+    | Publication(PublicationInstall)
+
+pub type ToolchainInputs: key + codec {
+    compiler_identity: Hash,
+    runtime_digest: Hash,
+    linked_runtime_digest: Hash,
+    link_identity: Hash,
+    toolchain_image: Hash,
+    environment_digest: Hash,
+}
+
+pub type DedicatedOptions: codec {
+    target: String,
+    mode: DedicatedMode,
+    toolchain: ToolchainInputs,
+}
+
+pub type DedicatedKey: key + codec {
+    recipe_root: Hash,
+    emitter: Hash,
+    image: Hash,
+    codegen: Hash,
+    toolchain_fingerprint: Hash,
+    link_closure: Hash,
+    packed_install: bool,
+    digest: Hash,
+}
+
+pub type AssembledExecutable: codec {
+    key: DedicatedKey,
+    entry_function: u32,
+    function_count: u64,
+    code_bytes: u64,
+    image: Bytes,
+    image_digest: Hash,
+}
+
+// `frame` is the recipe's closure bundle, admitted under `root`.
+pub type DedicatedRequest: codec {
+    root: Hash,
+    frame: Bytes,
+    limits: Limits,
+    options: DedicatedOptions,
+}
+
+// Tags 0 and 1 retain the freestanding ABI. For tag 2 the digest covers
+// the ELF object. The host verifies it, links with the pinned kit, and
+// records the digest of that final executable.
+pub type DedicatedReply: codec =
+    Executable(AssembledExecutable)
+    | Unexecutable(String)
+    | LinkObject(AssembledExecutable)

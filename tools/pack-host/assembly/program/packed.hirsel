@@ -5,41 +5,20 @@ fn packed_toolchain(ctx: Context) -> Hash {
     std.digest.domain_hash(b"hirsel.packed-toolchain.v1", inputs)
 }
 
-type RequestHead = (Hash, u64, u64, Hash, u64, Hash, Hash, packed.cli.Limits)
-
 fn reserved(size: u64) -> Result[Bytes, String] {
     let mut raw: Bytes = []
     list.try_reserve(mut raw, size) ?=> |_| "packed request exceeds the worker's memory"
     Ok(take raw)
 }
 
-// The encoding of a packed.cli.PackedRequest without roots, then the recipe bundle. The bodies
-// fill a large part of this worker's memory, so each is copied once, into a buffer that never grows.
+// Encodes a `packed_wire.PackedRequestHeader` with trailing framed `bodies`. The bodies
+// fill a large part of this worker's memory, so each is copied once into a buffer that never grows.
 fn framed_request(
-    head: RequestHead,
+    header: packed.packed_wire.PackedRequestHeader,
     sizes: List[u64],
-    frame: Bytes,
     body: scoped fn(u64) -> Result[Bytes, String],
 ) -> Result[Bytes, String] {
-    let c: std.codec.Codec[RequestHead] = std.codec.of()
-    let mut size = std.codec.encoded_len(c, head) ?=> |_| "cannot encode packed request"
-    size += 12 + list.len(frame)
-    for n in sizes {
-        size = int.saturating_add(size, int.saturating_add(n, 4))
-    }
-    let mut raw = reserved(size)?
-    std.codec.encode(c, mut raw, head) ?=> |_| "cannot encode packed request"
-    std.codec.put_u32(mut raw, int.narrow(list.len(sizes)))
-    for i in 0u64 .. list.len(sizes) {
-        let data = body(i)?
-        if list.len(data) != sizes[i] {
-            return Error("a body differs from its recipe length")
-        }
-        std.codec.put_bytes(mut raw, data) ?=> |_| "cannot encode packed request"
-    }
-    std.codec.put_u32(mut raw, 0u32)
-    std.codec.put_bytes(mut raw, frame) ?=> |_| "cannot encode recipe bundle"
-    Ok(take raw)
+    packed.packed_wire.encode_packed_request_streamed(header, sizes, body)
 }
 
 fn packed_request(
@@ -55,10 +34,20 @@ fn packed_request(
     for pair in c.recipe.bodies {
         list.push(mut sizes, pair.body.len)
     }
+    let header = packed.packed_wire.PackedRequestHeader(
+        recipe: r.root,
+        recipe_len: r.size,
+        decoded_bytes: DECODED,
+        toolchain,
+        policy: 0,
+        compiler,
+        coreir: r.root,
+        limits: packed_limits(),
+        source: packed.packed_wire.ClosureBundle(bundle(c, r.root)),
+    )
     framed_request(
-        (r.root, r.size, DECODED, toolchain, 0, compiler, r.root, packed_limits()),
+        header,
         sizes,
-        bundle(c, r.root),
         scoped fn(i: u64) -> Result[Bytes, String] {
             let pair = view c.recipe.bodies[i]
             if pair.pack == 0 {
@@ -94,9 +83,9 @@ fn packed_request(
     )
 }
 
-fn packed_limits() -> packed.cli.Limits {
+fn packed_limits() -> packed.packed_wire.Limits {
     let limits = publication_limits()
-    packed.cli.Limits(
+    packed.packed_wire.Limits(
         recipe_bytes: limits.recipe_bytes,
         closure_objects: limits.closure_objects,
         object_bytes: limits.object_bytes,
@@ -135,46 +124,57 @@ fn describe_image(
     end: u64,
 ) -> Result[Bytes, String] waits {
     let release = checked(ctx.root, r.root)?
-    let mut verdicts: List[packed.cli.Verdict] = []
+    let mut verdicts: List[packed.packed_wire.Verdict] = []
     for i in 0u64 .. list.len(release.plan.parameters) {
         let p = view release.plan.parameters[i]
         let values = admission.publication.grant_values(release.candidate.recipe.launch.grants[i])
         if !list.is_empty(values) {
-            let check = packed.cli.Check(kind: p.kind, name: clone(p.name), values: take values)
-            list.push(mut verdicts, packed.cli.Verdict(check: take check, refusal: None))
+            let check = packed.packed_wire.Check(
+                kind: p.kind,
+                name: clone(p.name),
+                values: take values,
+            )
+            list.push(mut verdicts, packed.packed_wire.Verdict(check: take check, refusal: None))
         }
     }
-    let request = packed.cli.DescribeRequest(
-        release: packed.cli.ServingRequest(
-            frame: bundle(release.candidate, r.root),
-            root: r.root,
-            limits: packed_limits(),
-            packed: r.packed,
-            installed: [],
-            verdicts: take verdicts,
-        ),
-        image: if r.packed {
-            clone(image)
-        } else {
-            []
-        },
-        digest,
-        n_place: r.width,
+    let serving_req = packed.packed_wire.ServingRequest(
+        frame: bundle(release.candidate, r.root),
+        root: r.root,
+        limits: packed_limits(),
+        packed: r.packed,
+        installed: [],
+        verdicts: take verdicts,
     )
-    let c: std.codec.Codec[packed.cli.DescribeRequest] = std.codec.of()
-    let size = std.codec.encoded_len(c, request) ?=> |_| "cannot encode Describe request"
-    let mut input = reserved(size)?
-    std.codec.encode(c, mut input, request) ?=> |_| "cannot encode Describe request"
-    drop(take request)
-    let verb = if r.packed {
-        "describe-packed"
+    let (take verb, take input) = if r.packed {
+        let request = packed.packed_wire.DescribePackedRequest(
+            release: take serving_req,
+            image: clone(image),
+            digest,
+            n_place: r.width,
+        )
+        let c: std.codec.Codec[packed.packed_wire.DescribePackedRequest] = std.codec.of()
+        let size = std.codec.encoded_len(c, request) ?=> |_| "cannot encode Describe request"
+        let mut raw = reserved(size)?
+        std.codec.encode(c, mut raw, request) ?=> |_| "cannot encode Describe request"
+        drop(take request)
+        ("describe-packed", take raw)
     } else {
-        "describe-executable"
+        let request = packed.packed_wire.DescribeExecutableRequest(
+            release: take serving_req,
+            digest,
+            n_place: r.width,
+        )
+        let c: std.codec.Codec[packed.packed_wire.DescribeExecutableRequest] = std.codec.of()
+        let size = std.codec.encoded_len(c, request) ?=> |_| "cannot encode Describe request"
+        let mut raw = reserved(size)?
+        std.codec.encode(c, mut raw, request) ?=> |_| "cannot encode Describe request"
+        drop(take request)
+        ("describe-executable", take raw)
     }
     let raw = ctx.packed(end, verb, take input)?
-    let reply: packed.cli.DescribeReply = read(raw)?
+    let reply: packed.packed_wire.DescribeReply = read(raw)?
     match take reply {
-        Described(take result) => {
+        packed.packed_wire.Described(take result) => {
             if result.status != 0 {
                 return Error(std.utf8.lossy(result.stderr))
             }
@@ -186,8 +186,12 @@ fn describe_image(
             }
             Ok(clone(result.stdout))
         },
-        Undescribed(Refused(take why)) => Error(take why),
-        Undescribed(_) => Error("unresolved packed Describe approval"),
+        packed.packed_wire.Undescribed(
+            packed.packed_wire.DescribeRefused(take why),
+        ) => Error(take why),
+        packed.packed_wire.Undescribed(
+            packed.packed_wire.DescribeNeeds(..),
+        ) => Error("unresolved packed Describe approval"),
     }
 }
 
@@ -254,10 +258,10 @@ fn packed_image(
 ) -> Result[(Hash, Hash, Bytes, Bytes), String] waits {
     let input = packed_request(ctx.root, r, packed_toolchain(ctx), ctx.packed_compiler)?
     let raw = ctx.packed(end, "assemble-packed", take input)?
-    let reply: packed.cli.PackedReply = std.codec.decode(std.codec.of(), raw)
+    let reply: packed.packed_wire.PackedReply = std.codec.decode(std.codec.of(), raw)
         ?=> |_| "invalid packed compiler reply"
     match take reply {
-        Assembled(
+        packed.packed_wire.Assembled(
             toolchain,
             key,
             module,
@@ -291,7 +295,7 @@ fn packed_image(
             }
             Ok((record_identity, module, take record, take hmod))
         },
-        Unassembled(why: take why, ..) => Error(take why),
-        Proved(..) => Error("compiler returned no module"),
+        packed.packed_wire.Unassembled(why: take why, ..) => Error(take why),
+        packed.packed_wire.Proved(..) => Error("compiler returned no module"),
     }
 }

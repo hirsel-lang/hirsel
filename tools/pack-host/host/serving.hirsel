@@ -1,59 +1,6 @@
-pub type Limits: codec + key {
-    recipe_bytes: u64,
-    closure_objects: u64,
-    object_bytes: u64,
-    decoded_bytes: u64,
-    members: u64,
-    edges: u64,
-    nesting: u64,
-}
+pub type Limits = packed_wire.Limits
 
-pub type Check: codec + key {
-    kind: launch_grant.GrantKind,
-    name: String,
-    values: List[String]
-}
-
-type Installed: codec {
-    target: String,
-    pin: String,
-    record: Bytes
-}
-
-type Verdict: codec {
-    check: Check,
-    refusal: Option[String]
-}
-
-type ServingRequest: codec {
-    bundle: Bytes,
-    root: Hash,
-    limits: Limits,
-    packed: bool,
-    installed: List[Installed],
-    verdicts: List[Verdict],
-}
-
-type Executor: codec = Packed | ProcessOnly(String)
-
-type WirePlan: codec {
-    parameters: List[Parameter],
-    net_rules: List[String],
-    unix_roots: List[(String, String)],
-    env_patterns: Option[String],
-    root_limit: u64,
-    place_allowance: Option[u64],
-    accepts_place_links: bool,
-    target: String,
-    executor: Executor,
-}
-
-type StopReason: codec =
-    Needs(List[(String, String)], List[Check])
-    | Rejected(String)
-    | NeedsP3(String, Hash)
-
-type ServingReply: codec = Planned(WirePlan) | Unplanned(StopReason)
+pub type Check = packed_wire.Check
 
 pub type Policy {
     recording: bool,
@@ -96,17 +43,30 @@ fn verdict(
     None
 }
 
-fn projected(w: WirePlan) -> Plan {
+fn projected(w: packed_wire.LaunchPlan) -> Plan {
+    let mut parameters: List[Parameter] = list.with_capacity(list.len(w.parameters))
+    for p in w.parameters {
+        list.push(
+            mut parameters,
+            Parameter(
+                index: p.index,
+                name: clone(p.name),
+                kind: p.kind,
+                granted: p.granted,
+                values: clone(p.values),
+            ),
+        )
+    }
     let resources = Resources(
-        parameters: clone(w.parameters),
+        parameters: take parameters,
         net_rules: clone(w.net_rules),
         unix_roots: clone(w.unix_roots),
         env_patterns: clone(w.env_patterns),
         accepts_place_links: w.accepts_place_links,
     )
     let dedicated: Option[String] = match view w.executor {
-        Packed => None,
-        ProcessOnly(reason) => Some(clone(reason))
+        packed_wire.Packed => None,
+        packed_wire.Dedicated(reason) => Some(clone(reason)),
     }
     Plan(
         resources: take resources,
@@ -130,8 +90,8 @@ pub fn serving(
     validate: scoped fn(Check) -> Option[String],
     prove: scoped fn(String, Hash) -> Result[(Option[Hash], Option[Hash]), String] waits,
 ) -> Result[Approval, String] waits {
-    let mut request = ServingRequest(
-        bundle: take bundle,
+    let mut request = packed_wire.ServingRequest(
+        frame: take bundle,
         root,
         limits: clone(limits),
         packed,
@@ -143,43 +103,39 @@ pub fn serving(
     }
     let mut records: Map[(String, String), ()] = map.new()
     let mut answered: Map[Check, ()] = map.new()
-    let mut proof: Option[(Option[Hash], Option[Hash])] = None
+    let mut proof: Option[packed_wire.LinkProof] = None
     loop {
         let mut data: Bytes = []
-        std.codec.encode(std.codec.of(), mut data, request) ?=> |_| "cannot encode serving request"
-        std.codec.put_bool(mut data, policy.recording)
-        std.codec.encode(std.codec.of(), mut data, policy.retained)
-            ?=> |_| "invalid retained closure"
-        if let Some(pair) = proof {
-            std.codec.encode(std.codec.of(), mut data, pair) ?=> |_| "invalid P3 proof"
-        }
+        let wire_req = packed_wire.AdmitServingRequest(
+            release: clone(request),
+            policy: packed_wire.ServingPolicy(
+                recording: policy.recording,
+                retained: policy.retained,
+                proof: clone(proof),
+            ),
+        )
+        let c: std.codec.Codec[packed_wire.AdmitServingRequest] = std.codec.of()
+        std.codec.encode(c, mut data, wire_req) ?=> |_| "cannot encode serving request"
         let reply = exchange(data)?
-        let mut at = 0u64
-        let result: ServingReply = std.codec.take_with(reply, mut at, std.codec.of())
-            ?=> |_| "malformed serving reply"
-        let mut audits: List[String] = []
-        let mut exec: List[String] = []
-        if let Planned(_) = view result {
-            audits = std.codec.take_with(reply, mut at, std.codec.of_list())
-                ?=> |_| "malformed audits"
-            exec = std.codec.take_with(reply, mut at, std.codec.of_list())
-                ?=> |_| "malformed exec requests"
-        }
-        if at != list.len(reply) {
-            return Error("trailing serving data")
-        }
+        let o: std.codec.Codec[packed_wire.AdmitServingReply] = std.codec.of()
+        let result = std.codec.decode(o, reply) ?=> |_| "malformed serving reply"
         match take result {
-            Planned(
-                take plan,
+            packed_wire.Plan(
+                plan: take plan,
+                audits: take audits,
+                exec: take exec,
             ) => return Ok(Approval(plan: projected(plan), audits: take audits, exec: take exec)),
-            Unplanned(Rejected(take why)) => return Error(take why),
-            Unplanned(NeedsP3(take target, pin)) => {
+            packed_wire.Unplanned(packed_wire.Refused(take why)) => return Error(take why),
+            packed_wire.Unplanned(packed_wire.NeedsP3(take target, pin)) => {
                 if option.is_some(proof) {
                     return Error("unexpected P3 proof request")
                 }
-                proof = Some(prove(target, pin)?)
+                let (reviewed, installed) = prove(target, pin)?
+                proof = Some(packed_wire.LinkProof(reviewed, installed))
             },
-            Unplanned(Needs(take missing, take checks)) => {
+            packed_wire.Unplanned(
+                packed_wire.Needs(records: take missing, checks: take checks),
+            ) => {
                 answer_needs(
                     mut request,
                     mut records,
@@ -195,7 +151,7 @@ pub fn serving(
 }
 
 fn answer_needs(
-    mut request: ServingRequest,
+    mut request: packed_wire.ServingRequest,
     mut records: Map[(String, String), ()],
     mut answered: Map[Check, ()],
     missing: List[(String, String)],
@@ -212,7 +168,7 @@ fn answer_needs(
         let record = prepared(target, pin)?
         list.push(
             mut request.installed,
-            Installed(target: clone(target), pin: clone(pin), record: take record),
+            packed_wire.Installed(target: clone(target), pin: clone(pin), record: take record),
         )
         map.insert(mut records, take key, ())
         progress = true
@@ -222,7 +178,10 @@ fn answer_needs(
             continue
         }
         let refusal = validate(check)
-        list.push(mut request.verdicts, Verdict(check: clone(check), refusal: take refusal))
+        list.push(
+            mut request.verdicts,
+            packed_wire.Verdict(check: clone(check), refusal: take refusal),
+        )
         map.insert(mut answered, clone(check), ())
         progress = true
     }
@@ -232,13 +191,7 @@ fn answer_needs(
     Ok(())
 }
 
-pub type Evaluation: codec {
-    status: u8,
-    stdout: Bytes,
-    stderr: Bytes
-}
-
-type DescribeReply: codec = Evaluated(Evaluation) | Undescribed(StopReason)
+pub type Evaluation = packed_wire.Evaluated
 
 pub fn describe(
     take bundle: Bytes,
@@ -252,8 +205,8 @@ pub fn describe(
     prepared: scoped fn(String, String) -> Result[Bytes, String] waits,
     validate: scoped fn(Check) -> Option[String],
 ) -> Result[Evaluation, String] waits {
-    let mut request = ServingRequest(
-        bundle: take bundle,
+    let mut request = packed_wire.ServingRequest(
+        frame: take bundle,
         root,
         limits: clone(limits),
         packed: true,
@@ -264,21 +217,38 @@ pub fn describe(
     let mut answered: Map[Check, ()] = map.new()
     loop {
         let mut data: Bytes = []
-        std.codec.encode(std.codec.of(), mut data, request) ?=> |_| "cannot encode serving request"
-        std.codec.put_bytes(mut data, image) ?=> |_| "oversize packed image"
-        list.append(mut data, raw_hash(digest))
-        std.codec.put_u64(mut data, n_place)
-        if let Some(input) = view preview {
-            std.codec.put_bytes(mut data, input) ?=> |_| "oversize preview"
+        let base = packed_wire.DescribePackedRequest(
+            release: clone(request),
+            image: clone(image),
+            digest,
+            n_place,
+        )
+        match view preview {
+            Some(input) => {
+                let c: std.codec.Codec[packed_wire.DescribePreviewRequest] = std.codec.of()
+                std.codec.encode(
+                    c,
+                    mut data,
+                    packed_wire.DescribePreviewRequest(request: take base, preview: clone(input)),
+                )
+                    ?=> |_| "cannot encode describe request"
+            },
+            None => {
+                let c: std.codec.Codec[packed_wire.DescribePackedRequest] = std.codec.of()
+                std.codec.encode(c, mut data, base) ?=> |_| "cannot encode describe request"
+            },
         }
         let reply = exchange(data, option.is_some(preview))?
-        let decoded: DescribeReply = std.codec.decode(std.codec.of(), reply)
-            ?=> |_| "malformed describe reply"
+        let o: std.codec.Codec[packed_wire.DescribeReply] = std.codec.of()
+        let decoded = std.codec.decode(o, reply) ?=> |_| "malformed describe reply"
         match take decoded {
-            Evaluated(take output) => return Ok(take output),
-            Undescribed(Rejected(take why)) => return Error(take why),
-            Undescribed(NeedsP3(..)) => return Error("unexpected P3 proof request"),
-            Undescribed(Needs(take missing, take checks)) => {
+            packed_wire.Described(take output) => return Ok(take output),
+            packed_wire.Undescribed(
+                packed_wire.DescribeRefused(take why),
+            ) => return Error(take why),
+            packed_wire.Undescribed(
+                packed_wire.DescribeNeeds(records: take missing, checks: take checks),
+            ) => {
                 answer_needs(
                     mut request,
                     mut records,

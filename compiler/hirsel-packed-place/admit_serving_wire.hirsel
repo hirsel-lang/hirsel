@@ -1,91 +1,54 @@
-// admit-serving requires the host policy after ServingRequest. A supplied
-// proof distinguishes a missing installed closure from an unanswered query.
-// Only Installed links carry an installed-publication closure proof; Retained
-// links own their closure digest directly.
-type LinkSource: key = InstalledLink | RetainedLink(Hash)
+// Wire handler for `admit-serving`. Uses the shared `packed_wire` codec
+// request/reply types so both `retained` and `installed` P3 proofs travel
+// independently without silent drops or unmodeled trailing bytes.
 
-type LinkPolicy: key =
-    Unproven(LinkSource)
-    | Installed(reviewed: Option[Hash], installed: Option[Hash])
-    | Retained(closure: Hash, reviewed: Option[Hash])
-
-type Policy: key {
-    recording: bool,
-    link: LinkPolicy,
-}
-
-fn encode_policy_suffix(mut out: Bytes, policy: Policy) -> Result[(), std.codec.EncodeError] {
-    std.codec.put_bool(mut out, policy.recording)
-    let opt_hash: std.codec.Codec[Option[Hash]] = std.codec.of()
-    let none: Option[Hash] = None
-    match policy.link {
-        Unproven(InstalledLink) => {
-            std.codec.encode(opt_hash, mut out, none)?
-        },
-        Unproven(RetainedLink(closure)) => {
-            std.codec.encode(opt_hash, mut out, Some(closure))?
-        },
-        Installed(reviewed, installed) => {
-            std.codec.encode(opt_hash, mut out, none)?
-            std.codec.encode(opt_hash, mut out, reviewed)?
-            std.codec.encode(opt_hash, mut out, installed)?
-        },
-        Retained(closure, reviewed) => {
-            std.codec.encode(opt_hash, mut out, Some(closure))?
-            std.codec.encode(opt_hash, mut out, reviewed)?
-            std.codec.encode(opt_hash, mut out, none)?
-        },
+fn wire_plan(plan: admit_serving.LaunchPlan) -> packed_wire.LaunchPlan {
+    let mut parameters: List[packed_wire.Parameter] = list.with_capacity(list.len(plan.parameters))
+    for p in plan.parameters {
+        list.push(
+            mut parameters,
+            packed_wire.Parameter(
+                index: p.index,
+                name: clone(p.name),
+                kind: p.kind,
+                granted: p.granted,
+                values: clone(p.values),
+            ),
+        )
     }
-    Ok(())
-}
-
-fn policy_suffix(data: Bytes, mut at: u64) -> Result[Policy, std.codec.DecodeError] {
-    let recording = std.codec.take_bool(data, mut at)?
-    let opt_hash: std.codec.Codec[Option[Hash]] = std.codec.of()
-    let retained = std.codec.take_with(data, mut at, opt_hash)?
-    let link = if at == list.len(data) {
-        match retained {
-            None => Unproven(InstalledLink),
-            Some(closure) => Unproven(RetainedLink(closure)),
-        }
-    } else {
-        let reviewed = std.codec.take_with(data, mut at, opt_hash)?
-        // Wire framing from tools/pack-host/host/serving.hirsel always carries
-        // both (reviewed, installed) slots when proof is present; validate both
-        // slots on the wire and retain `installed` only for Installed links.
-        let installed = std.codec.take_with(data, mut at, opt_hash)?
-        match retained {
-            None => Installed(reviewed, installed),
-            Some(closure) => Retained(closure, reviewed),
-        }
+    let executor = match view plan.executor {
+        admit_serving.Packed => packed_wire.Packed,
+        admit_serving.Dedicated(why) => packed_wire.Dedicated(clone(why)),
     }
-    Ok(Policy(recording, link))
+    packed_wire.LaunchPlan(
+        parameters: take parameters,
+        net_rules: clone(plan.net_rules),
+        unix_roots: clone(plan.unix_roots),
+        env_patterns: clone(plan.env_patterns),
+        root_limit: plan.root_limit,
+        place_allowance: plan.place_allowance,
+        accepts_place_links: plan.accepts_place_links,
+        target: clone(plan.target),
+        executor,
+    )
 }
 
 fn admit_wire(request: Bytes) -> Result[Bytes, String] waits {
-    let mut at = 0u64
     let mut out: Bytes = []
-    let c: std.codec.Codec[ServingRequest] = std.codec.of()
-    let r = std.codec.take_with(request, mut at, c) ?=> |_| "malformed admit-serving request"
-    let policy = policy_suffix(request, mut at) ?=> |_| "malformed admit-serving request"
-    if at != list.len(request) {
-        return Error("malformed admit-serving request")
-    }
+    let c: std.codec.Codec[packed_wire.AdmitServingRequest] = std.codec.of()
+    let r = std.codec.decode(c, request) ?=> |_| "malformed admit-serving request"
     let mut reuse = admission.publication.PackHandoff(room: 0, rows: [])
-    let o: std.codec.Codec[ServingReply] = std.codec.of()
-    match checked_release(r, Some(take policy), mut reuse) {
-        Error(take stop) => {
-            std.codec.encode(o, mut out, Unplanned(take stop))
-                ?=> |_| "unencodable admit-serving reply"
-        },
-        Ok(admit_serving.Release(plan: take plan, candidate: take c, ..)) => {
-            std.codec.encode(o, mut out, Plan(take plan)) ?=> |_| "unencodable admit-serving reply"
-            let strings: std.codec.Codec[List[String]] = std.codec.of_list()
-            std.codec.encode(strings, mut out, audits(c.recipe))
-                ?=> |_| "unencodable archive audits"
-            std.codec.encode(strings, mut out, exec_requests(c.recipe.launch))
-                ?=> |_| "unencodable exec requests"
-        },
+    let o: std.codec.Codec[packed_wire.AdmitServingReply] = std.codec.of()
+    let reply = match checked_release(r.release, r.policy, mut reuse) {
+        Error(take stop) => packed_wire.Unplanned(take stop),
+        Ok(
+            admit_serving.Release(plan: take plan, candidate: take c, ..),
+        ) => packed_wire.Plan(
+            plan: wire_plan(plan),
+            audits: audits(c.recipe),
+            exec: exec_requests(c.recipe.launch),
+        ),
     }
+    std.codec.encode(o, mut out, reply) ?=> |_| "unencodable admit-serving reply"
     Ok(take out)
 }

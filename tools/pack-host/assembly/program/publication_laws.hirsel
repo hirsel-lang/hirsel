@@ -1447,9 +1447,14 @@ fn upload_object(c: hcompiler.release.Publication, digest: Bytes) -> Bytes {
 
 fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String] {
     if verb == "assemble-packed" {
-        let mut at = 0u64
-        let head: RequestHead = result.unwrap(std.codec.take_with(data, mut at, std.codec.of()))
-        let (recipe, size, debit, tools, policy, compiler, coreir, _) = head
+        let (head, _, _) = packed.packed_wire.decode_packed_request_spans(data)?
+        let recipe = head.recipe
+        let size = head.recipe_len
+        let debit = head.decoded_bytes
+        let tools = head.toolchain
+        let policy = head.policy
+        let compiler = head.compiler
+        let coreir = head.coreir
         assert(recipe == root && coreir == root && tools != root)
         let module = packed.hirsel_mod.Image(
             header: packed.hirsel_mod.Header(
@@ -1476,7 +1481,7 @@ fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String]
         )
         let packed.hirsel_mod.Written(raw: take image, digest) = packed.hirsel_mod.encode(module)?
         let record = packed.hirsel_mod.packed_record(recipe, size, tools, debit, digest)?
-        let reply: packed.cli.PackedReply = Assembled(
+        let reply: packed.packed_wire.PackedReply = packed.packed_wire.Assembled(
             toolchain: tools,
             key: packed.hirsel_mod.build_key(recipe, tools),
             module: digest,
@@ -1486,19 +1491,22 @@ fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String]
         )
         return Ok(encoded(reply))
     }
-    let request: packed.cli.DescribeRequest = read(data)?
-    assert(request.release.root == root && request.n_place == 64)
-    if request.release.packed {
-        assert(verb == "describe-packed")
+    let (digest, n_place) = if verb == "describe-packed" {
+        let request: packed.packed_wire.DescribePackedRequest = read(data)?
+        assert(request.release.root == root && request.release.packed && request.n_place == 64)
         assert(packed.hirsel_mod.read(request.image)?.header.coreir == root)
         assert(packed.hirsel_mod.digest(request.image) == request.digest)
+        (request.digest, request.n_place)
     } else {
-        assert(verb == "describe-executable" && list.is_empty(request.image))
+        assert(verb == "describe-executable")
+        let request: packed.packed_wire.DescribeExecutableRequest = read(data)?
+        assert(request.release.root == root && !request.release.packed && request.n_place == 64)
+        (request.digest, request.n_place)
     }
     let description = runner.Describe(
-        digest: raw_hash(request.digest),
+        digest: raw_hash(digest),
         target: "x86_64-unknown-linux-gnu",
-        n_place: request.n_place,
+        n_place,
         revision: raw_hash(root),
         exported: [],
         tables: [],
@@ -1507,11 +1515,13 @@ fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String]
         host_entries: [],
         sizing: None,
     )
-    let reply: packed.cli.DescribeReply = Described(packed.describe_packed.Evaluated(
-        status: 0,
-        stdout: result.unwrap(runner.encode_describe(description)),
-        stderr: [],
-    ))
+    let reply: packed.packed_wire.DescribeReply = packed.packed_wire.Described(
+        packed.packed_wire.Evaluated(
+            status: 0,
+            stdout: result.unwrap(runner.encode_describe(description)),
+            stderr: [],
+        ),
+    )
     Ok(encoded(reply))
 }
 
@@ -1709,11 +1719,7 @@ fn a_packed_request_fits_a_budget_of_one_request_and_one_body() {
         list.push(mut bodies, take b)
     }
     let frame: Bytes = b"bundle"
-    let head: RequestHead = ([1; 32], 2u64, 3u64, [4; 32], 5u64, [6; 32], [7; 32], limits)
-    let body = scoped fn(i: u64) -> Result[Bytes, String] {
-        Ok(clone(bodies[i]))
-    }
-    let expected = packed.cli.PackedRequest(
+    let header = packed.packed_wire.PackedRequestHeader(
         recipe: [1; 32],
         recipe_len: 2,
         decoded_bytes: 3,
@@ -1721,22 +1727,35 @@ fn a_packed_request_fits_a_budget_of_one_request_and_one_body() {
         policy: 5,
         compiler: [6; 32],
         coreir: [7; 32],
-        limits: limits,
-        bodies: clone(bodies),
-        roots: [],
+        limits,
+        source: packed.packed_wire.ClosureBundle(clone(frame)),
     )
-    let mut encoded: Bytes = []
-    assert(result.is_ok(std.codec.encode(std.codec.of(), mut encoded, expected)))
-    assert(result.is_ok(std.codec.put_bytes(mut encoded, frame)))
+    let body = scoped fn(i: u64) -> Result[Bytes, String] {
+        Ok(clone(bodies[i]))
+    }
+    let encoded = result.unwrap(packed.packed_wire.encode_packed_request(clone(header), bodies))
     let made = bound bytes list.len(encoded) + 262144 + 65536 {
-        framed_request(head, sizes, frame, body)
+        framed_request(clone(header), sizes, body)
     }
     let Ok(Ok(take raw)) = take made else {
         fail("the request needs more than its own size")
     }
     assert(raw == encoded)
+    let (
+        decoded_head,
+        spans,
+        live,
+    ) = result.unwrap(packed.packed_wire.decode_packed_request_spans(raw))
+    assert(decoded_head == header && list.len(spans) == list.len(sizes))
+    let mut total_bodies = 0u64
+    for i in 0u64 .. list.len(sizes) {
+        let (start, end) = spans[i]
+        assert(end - start == sizes[i] && list.slice(raw, start, end) == bodies[i])
+        total_bodies += sizes[i]
+    }
+    assert(live == total_bodies)
     let refused = bound bytes list.len(encoded) / 2 {
-        framed_request(head, sizes, frame, body)
+        framed_request(header, sizes, body)
     }
     let Ok(Error(why)) = take refused else {
         fail("a request over budget was built")
