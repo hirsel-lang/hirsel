@@ -161,9 +161,15 @@ pub type CpuSite: key {
 }
 
 fn parse_cpulist_text(raw: String) -> Result[List[u64], String] {
+    if string.is_empty(raw) {
+        return Error("empty cpulist")
+    }
     let trimmed = string.trim(raw)
     if string.byte_len(trimmed) == 0u64 {
         return Error("empty cpulist")
+    }
+    if let Some(xs) = host.machine.parse_cpulist(raw) {
+        return Ok(xs)
     }
     let Some(xs) = host.machine.parse_cpulist("\(trimmed)\n") else {
         return Error("invalid cpulist: \(trimmed)")
@@ -183,13 +189,13 @@ pub fn parse_allowed_cpus(text: String) -> Result[List[u64], String] {
     parse_cpulist_text(text)
 }
 
-fn site_node(nodes: List[(u64, List[u64])], cpu: u64) -> u64 {
-    for (node_id, cpus_in_node) in nodes {
-        if list.contains(cpus_in_node, cpu) {
-            return node_id
-        }
+fn add_cpu(mut cpus: List[u64], cpu: u64) {
+    if cpu < list.len(cpus) && cpus[cpu] == cpu {
+        return
     }
-    0u64
+    if !list.contains(cpus, cpu) {
+        list.push(mut cpus, cpu)
+    }
 }
 
 fn site_physical_core(siblings: List[(u64, u64)], cpu: u64) -> u64 {
@@ -208,17 +214,21 @@ pub fn topology_from_sysfs(
     node_cpulists: List[(u64, String)],
     sibling_lists: List[(u64, String)],
 ) -> Result[List[CpuSite], String] {
+    if list.is_empty(node_cpulists) && list.is_empty(sibling_lists) {
+        return Ok(list.new())
+    }
     let mut nodes: List[(u64, List[u64])] = list.new()
     let mut all_cpus: List[u64] = list.new()
     for (node_id, cpulist_text) in node_cpulists {
         let xs = parse_cpulist_text(cpulist_text)?
-        for c in xs {
-            if !list.contains(all_cpus, c) {
-                list.push(mut all_cpus, c)
-            }
-        }
+        list.append(mut all_cpus, xs)
         list.push(mut nodes, (node_id, take xs))
     }
+    if list.len(nodes) > 1u64 {
+        list.sort_ordered(mut all_cpus)
+        list.dedup(mut all_cpus)
+    }
+    let known = list.len(all_cpus)
     let mut core_of: List[(u64, u64)] = list.new()
     for (cpu_id, sib_text) in sibling_lists {
         let sibs = parse_cpulist_text(sib_text)?
@@ -228,26 +238,36 @@ pub fn topology_from_sysfs(
         // `parse_cpulist` returns CPUs strictly ascending, so `sibs[0]` is canonical per core.
         let core_id = sibs[0u64]
         list.push(mut core_of, (cpu_id, core_id))
-        if !list.contains(all_cpus, cpu_id) {
-            list.push(mut all_cpus, cpu_id)
-        }
+        add_cpu(mut all_cpus, cpu_id)
         for s in sibs {
-            if !list.contains(all_cpus, s) {
-                list.push(mut all_cpus, s)
-            }
+            add_cpu(mut all_cpus, s)
         }
     }
-    list.sort_ordered(mut all_cpus)
-    let mut out: List[CpuSite] = list.new()
+    if list.len(all_cpus) > known {
+        list.sort_ordered(mut all_cpus)
+    }
+    let mut at = 0u64
+    let mut out: List[CpuSite] = list.with_capacity(list.len(all_cpus))
     for c in all_cpus {
-        list.push(
-            mut out,
-            CpuSite(
-                cpu: c,
-                numa_node: site_node(nodes, c),
-                physical_core: site_physical_core(core_of, c),
-            ),
-        )
+        while at < list.len(core_of) && core_of[at].0 < c {
+            at += 1u64
+        }
+        let core = if at < list.len(core_of) && core_of[at].0 == c {
+            core_of[at].1
+        } else {
+            site_physical_core(core_of, c)
+        }
+        list.push(mut out, CpuSite(cpu: c, numa_node: 0u64, physical_core: core))
+    }
+    for n in 0u64 .. list.len(nodes) {
+        let (node_id, cpus_in_node) = view nodes[list.len(nodes) - 1u64 - n]
+        let mut i = 0u64
+        for c in cpus_in_node {
+            while out[i].cpu < c {
+                i += 1u64
+            }
+            out[i].numa_node = node_id
+        }
     }
     Ok(out)
 }
@@ -261,17 +281,23 @@ fn find_site(topology: List[CpuSite], cpu: u64) -> CpuSite {
     CpuSite(cpu: cpu, numa_node: 0u64, physical_core: cpu)
 }
 
-fn node_partition(sites: List[CpuSite], node_id: u64) -> (List[u64], List[u64]) {
+fn node_partition(sites: List[CpuSite], node_id: u64, limit: u64) -> (List[u64], List[u64]) {
     let mut seen_cores: List[u64] = list.new()
     let mut primaries: List[u64] = list.new()
     let mut siblings: List[u64] = list.new()
+    let mut top = 0u64
     for s in sites {
         if s.numa_node != node_id {
             continue
         }
-        if !list.contains(seen_cores, s.physical_core) {
-            list.push(mut seen_cores, s.physical_core)
+        let core = s.physical_core
+        if core > top || !list.contains(seen_cores, core) {
+            top = order.max(top, core)
+            list.push(mut seen_cores, core)
             list.push(mut primaries, s.cpu)
+            if list.len(primaries) == limit {
+                break
+            }
         } else {
             list.push(mut siblings, s.cpu)
         }
@@ -299,10 +325,21 @@ pub fn select_cpus(
     if list.len(allowed) < jobs {
         return Error("requested \(jobs) CPUs but allowed cpuset only has \(list.len(allowed))")
     }
+    if list.len(allowed) == jobs {
+        return Ok(allowed)
+    }
     let mut sites: List[CpuSite] = list.new()
     let mut node_ids: List[u64] = list.new()
+    let mut at = 0u64
     for c in allowed {
-        let s = find_site(topology, c)
+        while at < list.len(topology) && topology[at].cpu < c {
+            at += 1u64
+        }
+        let s = if at < list.len(topology) && topology[at].cpu == c {
+            clone(topology[at])
+        } else {
+            find_site(topology, c)
+        }
         if !list.contains(node_ids, s.numa_node) {
             list.push(mut node_ids, s.numa_node)
         }
@@ -311,31 +348,28 @@ pub fn select_cpus(
     list.sort_ordered(mut node_ids)
 
     // Pass 1: lowest NUMA node with enough distinct physical cores (no SMT sharing).
+    let mut parts: List[(List[u64], List[u64])] = list.new()
     for nid in node_ids {
-        let (primaries, _) = node_partition(sites, nid)
-        if list.len(primaries) >= jobs {
-            let mut chosen: List[u64] = list.new()
-            for i in 0u64 .. jobs {
-                list.push(mut chosen, primaries[i])
-            }
-            list.sort_ordered(mut chosen)
-            return Ok(chosen)
+        let (primaries, siblings) = node_partition(sites, nid, jobs)
+        if list.len(primaries) == jobs {
+            return Ok(take primaries)
         }
+        list.push(mut parts, (take primaries, take siblings))
     }
 
     // Pass 2: single NUMA node with enough logical CPUs (maximize distinct physical cores).
-    let mut best_node: Option[u64] = None
+    let mut best: Option[u64] = None
     let mut best_phys = 0u64
-    for nid in node_ids {
-        let (primaries, siblings) = node_partition(sites, nid)
+    for i in 0u64 .. list.len(parts) {
+        let (primaries, siblings) = view parts[i]
         let total = list.len(primaries) + list.len(siblings)
-        if total >= jobs && (option.is_none(best_node) || list.len(primaries) > best_phys) {
-            best_node = Some(nid)
+        if total >= jobs && (option.is_none(best) || list.len(primaries) > best_phys) {
+            best = Some(i)
             best_phys = list.len(primaries)
         }
     }
-    if let Some(nid) = best_node {
-        let (primaries, siblings) = node_partition(sites, nid)
+    if let Some(i) = best {
+        let (primaries, siblings) = view parts[i]
         let mut chosen: List[u64] = list.new()
         for c in primaries {
             if list.len(chosen) < jobs {
@@ -353,16 +387,14 @@ pub fn select_cpus(
 
     // Pass 3: span nodes only when no single node has enough allowed CPUs; primaries first.
     let mut chosen: List[u64] = list.new()
-    for nid in node_ids {
-        let (primaries, _) = node_partition(sites, nid)
+    for (primaries, _) in parts {
         for c in primaries {
             if list.len(chosen) < jobs {
                 list.push(mut chosen, c)
             }
         }
     }
-    for nid in node_ids {
-        let (_, siblings) = node_partition(sites, nid)
+    for (_, siblings) in parts {
         for c in siblings {
             if list.len(chosen) < jobs {
                 list.push(mut chosen, c)
