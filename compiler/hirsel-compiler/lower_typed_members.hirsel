@@ -1,0 +1,711 @@
+fn member_values(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    first: u32,
+    take values: List[ir.ValueId],
+    first_owned: bool,
+) -> Result[Values, String] {
+    let at: u64 = int.widen(e.index)
+    let ty = c.types[at]
+    let kind = c.kind[at]
+    if copies_elements(kind) {
+        if let Some(el) = list_element(c, first) {
+            if needs_drop(m, c, mut l, el) {
+                return refuse(m, e, "a bitwise copy of an element with cleanup")
+            }
+        }
+    }
+    intrinsic_work(m, c, mut l, kind, first, ty, values)?
+    let out: List[
+        ir.ValueId,
+    ] = if kind == check.RECORD && m.records[int.widen(c.target[at])].is_resource {
+        resource_value(m, c, mut l, ty, c.target[at], values)?
+    } else if kind == check.RECORD || kind == check.CORE_RECORD {
+        values
+    } else if kind == check.VARIANT {
+        l.owned = first_owned
+        variant_value(m, c, mut l, ty, c.target[at], values)
+    } else if kind == check.APPEND_BASE64 {
+        let n = base64_input(mut l, values[0])
+        append_base64(mut l, values[0], values[1], n)
+        ir.empty_list()
+    } else if kind == check.SEQ_LEN {
+        if let types.CompactRef(
+            name: name,
+            indexed: false,
+            ..,
+        ) = c.tys[int.widen(first)] && check.compact_text(m, name) {
+            [values[2]]
+        } else {
+            [compact_word(mut l, values[0], values[1], check.span_width(m, c, first)?)]
+        }
+    } else if kind == check.INDEXED_GET {
+        compact_get(
+            mut l,
+            values[0],
+            values[1],
+            values[2],
+            values[3],
+            check.span_width(m, c, first)?,
+        )
+    } else if kind == check.COMPACT_DATA {
+        [values[0]]
+    } else if kind == check.COMPACT_POSITION {
+        [values[1]]
+    } else if kind == check.COMPACT_CHILD {
+        [constant(mut l, 1), values[0], values[3], values[2]]
+    } else if kind == check.COMPACT_TEXT || kind == check.COMPACT_ENTRY {
+        let start = if kind == check.COMPACT_ENTRY {
+            values[3]
+        } else {
+            compact_add(mut l, values[1], 1)
+        }
+        let size = compact_word(mut l, values[0], start, 4)
+        let lo = compact_add(mut l, start, 4)
+        let hi = binary_op(mut l, ir.Add, types.U64, lo, size)
+        let (data, len) = slice_range(m, c, mut l, values[0], lo, hi, types.U8)
+        // The bytes point inside the document. Only the view header travels
+        // to the caller. The region releases whole allocations, never slices.
+        let header = local_slice(mut l, data, len)
+        let text = view_utf8(mut l, header)
+        if kind == check.COMPACT_ENTRY {
+            [text[0], text[1], values[0], values[4], values[2]]
+        } else {
+            take text
+        }
+    } else if kind == check.TEXT_AS_STRING {
+        [compact_string(mut l, values)]
+    } else if kind == check.TEXT_COPY_IN {
+        copy_text_in_region(mut l, values[0], values[1])
+    } else if kind == check.CLONE_IN {
+        clone_in_region(m, c, mut l, type_at(c, e), values)?
+    } else if kind == check.LOCAL_TEXT {
+        let lo = values[1]
+        let hi = values[2]
+        let ordered = compare(mut l, ir.Le, types.U64, lo, hi)
+        bounds_unless(mut l, ordered, values[0])
+        let len = binary_op(mut l, ir.Sub, types.U64, hi, lo)
+        range_within(mut l, values[0], lo, len)
+        let data = read_word(mut l, values[0], 0)
+        let ptr = wrap(mut l, ir.Add, data, lo)
+        let header = local_slice(mut l, ptr, len)
+        if first == types.STRING {
+            scalar_boundary(mut l, values[0], lo)
+            scalar_boundary(mut l, values[0], hi)
+        } else {
+            let valid = view_utf8(mut l, header)[0]
+            bounds_unless(mut l, valid, values[0])
+        }
+        [header]
+    } else if closed.numeric_member(kind) {
+        typed_member(m, c, mut l, at, args, values)?
+    } else if kind == check.STATIC_TEXT || kind == check.CODE_TYPE_TEXT {
+        if kind == check.CODE_TYPE_TEXT {
+            note_outside_flag(mut l.program, OUTSIDE_READS_POOL)
+        }
+        [literal_addr(mut l, c.bits[at])]
+    } else if kind == check.COPY_TAIL || kind == check.PUBLISH_TAIL {
+        tail_storage(mut l, kind, values)
+        ir.empty_list()
+    } else if kind == check.LIST_NEW {
+        if c.bits[at] == 1 {
+            let zero = constant(mut l, 0)
+            [local_slice(mut l, zero, zero)]
+        } else if types.map_parts(c.tys, ty) != None {
+            [static_addr(mut l, native.EMPTY_MAP - check.STATIC)]
+        } else if !list.is_empty(values) {
+            let Some(el) = list_element(c, ty) else {
+                return refuse(m, e, "capacity of a non-list")
+            }
+            let mut alignment = 8u64
+            if args.len == 2 {
+                if !l.program.tasks {
+                    return refuse(m, e, "aligned lists require the task runtime")
+                }
+                let requested = c.bits[int.widen(check.arg(m, args, 1).value.index)]
+                if requested > alignment {
+                    alignment = requested
+                }
+            }
+            [initial_backing(mut l, list_layout(m, c, el)?, values[0], alignment)]
+        } else {
+            runtime0(mut l, "list_new", 1, true)
+        }
+    } else if kind == check.LIST_RESERVE {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "reserve on a non-list")
+        }
+        let layout = list_layout(m, c, el)?
+        if ty == types.UNIT {
+            l.unwind = true
+            let _ = reserve_room(mut l, values[0], layout, values[1])
+            ir.empty_list()
+        } else {
+            try_reserve(mut l, values[0], layout, values[1])
+        }
+    } else if kind == check.LIST_PUSH {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "push to a non-list")
+        }
+        let mark = list.len(l.scope)
+        hold_element(m, c, mut l, el, values, 1)
+        let addr = reserve_few(mut l, values[0], list_layout(m, c, el)?, 1)
+        release_holds(m, c, mut l, mark)
+        store_element(m, c, mut l, addr, el, values, 1)
+        ir.empty_list()
+    } else if kind == check.LIST_INSERT {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "insert into a non-list")
+        }
+        let layout = list_layout(m, c, el)?
+        let mark = list.len(l.scope)
+        hold_element(m, c, mut l, el, values, 2)
+        let n = read_word(mut l, values[0], 1)
+        let inside = compare(mut l, ir.Le, types.U64, values[1], n)
+        bounds_unless(mut l, inside, values[0])
+        let _ = reserve_one(mut l, values[0], layout)
+        release_holds(m, c, mut l, mark)
+        let data = read_word(mut l, values[0], 0)
+        let s = constant(mut l, layout.stride)
+        let skip = binary_op(mut l, ir.Mul, types.U64, values[1], s)
+        let src = binary_op(mut l, ir.Add, types.U64, data, skip)
+        let dst = binary_op(mut l, ir.Add, types.U64, src, s)
+        let rest = wrap(mut l, ir.Sub, n, values[1])
+        let span = binary_op(mut l, ir.Mul, types.U64, rest, s)
+        let _ = runtime3(mut l, "move_bytes", dst, src, span, 0, false)
+        store_element(m, c, mut l, src, el, values, 2)
+        ir.empty_list()
+    } else if kind == check.LIST_LEN {
+        [read_word(mut l, values[0], 1)]
+    } else if kind == check.WORK_STEPS {
+        if l.program.tasks {
+            let Some((shift, weight)) = check.work_row(c, check.arg(m, args, 0).value) else {
+                return refuse(m, e, "expected a known core work row")
+            }
+            if weight == 0 && !l.probe {
+                short_work(mut l, values[1], shift)
+            } else {
+                task_work(mut l, values[1], shift, weight)
+            }
+        }
+        ir.empty_list()
+    } else if kind == check.SAME_WORDS || kind == check.OF_BYTES || kind == check.FREEZE_BYTES {
+        values
+    } else if kind == check.HOST_NAME_VIEW {
+        if c.target[at] == 1 {
+            view_utf8(mut l, values[0])
+        } else {
+            values
+        }
+    } else if kind == check.LIST_IS_EMPTY {
+        let n = read_word(mut l, values[0], 1)
+        let zero = constant(mut l, 0)
+        [compare(mut l, ir.Eq, types.U64, n, zero)]
+    } else if kind == check.LIST_TRUNCATE {
+        let n = read_word(mut l, values[0], 1)
+        let less = compare(mut l, ir.Lt, types.U64, values[1], n)
+        let kept = select(mut l, less, values[1], n)
+        if let Some(el) = list_element(c, first) {
+            drop_elements(m, c, mut l, values[0], kept, n, el, Shorten)
+        }
+        store_word(mut l, values[0], 1, kept)
+        ir.empty_list()
+    } else if kind == check.UNWRAP || kind == check.UNWRAP_VIEW {
+        let bad = block(mut l, 0)
+        let fine = block(mut l, 0)
+        let tag = constant(mut l, int.widen(c.target[at]))
+        let success = compare(mut l, ir.Eq, types.U64, values[0], tag)
+        branch(mut l, success, fine, bad)
+        l.cur = Some(bad)
+        let mut held = (types.NO_TYPE, slice(values, 0, 0))
+        if c.target[at] == 0 {
+            let Some((_, err)) = result_parts(c, first) else {
+                return refuse(m, e, "expected Result")
+            }
+            held = (err, slice(values, 1, words(m, c, err)))
+        }
+        let lent = kind == check.UNWRAP_VIEW
+            && c.target[at] == 0
+            && lends_ok(m, c, check.arg(m, args, 0).value, mut l.program)
+        let mut carried: Option[ir.ValueId] = None
+        let mut owner: Option[(u32, List[ir.ValueId])] = None
+        if first_owned && l.program.tasks && delivers_causes(m, c, first) {
+            carried = Some(values[2])
+        } else if first_owned && c.target[at] == 0 {
+            owner = Some((first, clone(values)))
+        } else if lent {
+            owner = Some(clone(held))
+        }
+        raise_unwrap(m, c, mut l, held, owner, carried)
+        l.cur = Some(fine)
+        slice(values, 1, words(m, c, ty))
+    } else if kind == check.UNWRAP_OR {
+        unwrap_or_words(m, c, mut l, values, first, ty)
+    } else if kind == check.TAG_IS {
+        if l.program.tasks {
+            task_tick(mut l)
+        }
+        let tag = constant(mut l, int.widen(c.target[at]))
+        [compare(mut l, ir.Eq, types.U64, values[0], tag)]
+    } else if kind == check.LIST_SWAP {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "swap of a non-list")
+        }
+        let stride = element_size(m, c, el)
+        let a = indexed_address(mut l, values[0], values[1], stride)
+        let b = indexed_address(mut l, values[0], values[2], stride)
+        exchange(m, c, mut l, el, a, b)
+        ir.empty_list()
+    } else if kind == check.LIST_SET {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "set of a non-list")
+        }
+        let addr = indexed_address(mut l, values[0], values[1], element_size(m, c, el))
+        let old = element(m, c, mut l, el, addr)
+        store_element(m, c, mut l, addr, el, values, 2)
+        old
+    } else if kind == check.LIST_POP {
+        let Some(el) = types.option_of(c.tys, ty) else {
+            return refuse(m, e, "pop of a non-list")
+        }
+        pop(m, c, mut l, values[0], el, words(m, c, ty))
+    } else if kind == check.SWAP_REMOVE {
+        swap_remove(m, c, mut l, values[0], values[1], ty)
+    } else if kind == check.COLUMNS_GET || kind == check.LIST_GET {
+        let Some(el) = types.option_of(c.tys, ty) else {
+            return refuse(m, e, "get without an option result")
+        }
+        get_at(m, c, mut l, values[0], values[1], el, words(m, c, ty))
+    } else if kind == check.LIST_FILL {
+        let el = type_at(c, m.args[int.widen(args.start) + 2].value)
+        let layout = list_layout(m, c, el)?
+        let work = if metered(l) {
+            Some(fill_work(c, first, layout))
+        } else {
+            None
+        }
+        let x = slice(values, 2, list.len(values) - 2)
+        fill(m, c, mut l, values[0], values[1], el, layout, x, work)
+        ir.empty_list()
+    } else if kind == check.FILL_WITHIN
+        || kind == check.APPEND_WITHIN
+        || kind == check.PUT_WORD_WITHIN {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "bounded append to a non-list")
+        }
+        let last = type_at(c, m.args[check.high(args) - 1].value)
+        [bounded_append(m, c, mut l, kind, c.target[at], el, last, values)?]
+    } else if kind == check.LIST_CAPACITY {
+        [capacity(m, c, mut l, first, values[0])]
+    } else if kind == check.COMPARE_BYTES {
+        [compare_bytes(mut l, values[0], values[1])]
+    } else if kind == check.LIST_SLICE {
+        let Some(el) = list_element(c, ty) else {
+            return refuse(m, e, "slice of a non-list")
+        }
+        let (data, len) = slice_range(m, c, mut l, values[0], values[1], values[2], el)
+        [local_slice(mut l, data, len)]
+    } else if kind == check.LIST_APPEND {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "append to a non-list")
+        }
+        let (known, disjoint) = if el == types.U8 {
+            slice_source_info(c, l, values[1], el)
+        } else {
+            (None, false)
+        }
+        append_sized(mut l, values[0], values[1], list_layout(m, c, el)?, known, disjoint)
+        ir.empty_list()
+    } else if kind == check.PARSE_INT {
+        let Some((ok, _)) = types.result_parts(c.tys, ty) else {
+            return refuse(m, e, "integer parsing requires a Result")
+        }
+        if !types.is_integer(ok) {
+            return refuse(m, e, "integer parsing requires an integer")
+        }
+        parse_int(mut l, values[0], ok)
+    } else if kind == check.SHA256_HASH {
+        let d = one(runtime1(mut l, "sha256", values[0], 1, true))
+        let out = load_octets(mut l, d, 32)
+        let _ = runtime1(mut l, "free", d, 0, false)
+        out
+    } else if kind == check.PUT_WORD_LE || kind == check.SET_WORD_LE {
+        let vt = type_at(c, m.args[check.high(args) - 1].value)
+        write_word(mut l, c.target[at] == 1, kind == check.SET_WORD_LE, values, vt)
+        ir.empty_list()
+    } else if kind == check.LIST_CLEAR {
+        let zero = constant(mut l, 0)
+        if let Some(el) = list_element(c, first) {
+            let n = read_word(mut l, values[0], 1)
+            drop_elements(m, c, mut l, values[0], zero, n, el, Shorten)
+        }
+        store_word(mut l, values[0], 1, zero)
+        ir.empty_list()
+    } else if kind == check.FILL_SLICE || kind == check.COPY_FROM_SLICE {
+        let Some(el) = list_element(c, first) else {
+            return refuse(m, e, "overwrite of a non-list")
+        }
+        if kind == check.FILL_SLICE {
+            let x = slice(values, 3, list.len(values) - 3)
+            fill_slice(m, c, mut l, values[0], values[1], values[2], el, x)?
+        } else {
+            copy_from_slice(m, c, mut l, values[0], values[1], values[2], el)?
+        }
+        ir.empty_list()
+    } else if kind == check.INLINE_VIEW || kind == check.INLINE_AS_LIST {
+        [
+            if kind == check.INLINE_VIEW {
+                inline_view(m, c, mut l, values, first)
+            } else {
+                inline_as_list(m, c, mut l, values, first)
+            },
+        ]
+    } else if kind == check.INLINE_FROM_BYTES {
+        let Some(n) = types.octets(c.tys, option.unwrap_or(types.option_of(c.tys, ty), ty)) else {
+            return refuse(m, e, "expected inline bytes")
+        }
+        inline_from_bytes(mut l, values[0], n)
+    } else if kind == check.APPEND_INLINE {
+        let Some(n) = types.octets(c.tys, type_at(c, check.arg(m, args, 1).value)) else {
+            return refuse(m, e, "expected inline bytes")
+        }
+        [append_inline(mut l, values, n)]
+    } else if kind == check.COPY_WITHIN {
+        list_copy_within(m, c, mut l, values, first)?
+    } else if kind == check.COMPARE_ORDER {
+        if types.is_float(first) {
+            let a = float_key(mut l, first, values[0])
+            let b = float_key(mut l, first, values[1])
+            [three_way(mut l, types.U64, a, b)]
+        } else {
+            let Some(order) = order_of(m, c, mut l, first, values, 0, words(m, c, first)) else {
+                return refuse(
+                    m,
+                    e,
+                    ir.cat3(
+                        "ordering of ",
+                        check.checked_text(m, c, first),
+                        " is outside the native subset",
+                    ),
+                )
+            }
+            [order]
+        }
+    } else if kind == check.ORDER {
+        [order_value(mut l, c.target[at], ty, values)]
+    } else if kind == check.WORD_BE || kind == check.WORD_LE {
+        integer_call(mut l, kind, ty, values)
+    } else if kind == check.CLONE {
+        let Some(v) = clone_value(m, c, mut l, ty, values) else {
+            return refuse(m, e, "a clone outside the subset")
+        }
+        v
+    } else if kind == check.FIND_BYTE {
+        find_byte(mut l, values[0], values[1], c.target[at])
+    } else if kind == check.RSPLIT_BYTE {
+        rsplit_byte(mut l, values[0], c.target[at])
+    } else if kind == check.STARTS_WITH {
+        let zero = constant(mut l, 0)
+        [starts_with_at(mut l, values[0], zero, values[1])]
+    } else if kind == check.LIST_STARTS_WITH_AT {
+        [starts_with_at(mut l, values[0], values[1], values[2])]
+    } else if kind == check.LIST_FIND_BYTE {
+        let n = read_word(mut l, values[0], 1)
+        let valid = compare(mut l, ir.Le, types.U64, values[2], n)
+        bounds_unless(mut l, valid, values[0])
+        find_byte_in(mut l, values[0], values[1], values[2], values[3])
+    } else if kind == check.NEXT_SCALAR {
+        next_scalar(mut l, values[0], values[1])
+    } else if kind == check.STRING_SLICE {
+        [string_slice(m, c, mut l, values[0], values[1], values[2])]
+    } else if kind == check.SCALAR_COUNT {
+        [scalar_count(mut l, values[0])]
+    } else if kind == check.VIEW_UTF8 {
+        view_utf8(mut l, values[0])
+    } else if kind == check.INTO_BYTES {
+        [into_bytes(mut l, values[0])]
+    } else if kind == check.FROM_UTF8 {
+        from_utf8(m, c, mut l, values[0], first, first_owned)
+    } else {
+        return refuse(m, e, "call outside the subset")
+    }
+    if l.cur == None {
+        return Ok(None)
+    }
+    if kind == check.UNWRAP || kind == check.FROM_UTF8 {
+        l.owned = first_owned
+    }
+    Ok(Some(out))
+}
+
+fn typed_home(mut l: Lower, p: TypedPlace) -> Place {
+    Place(local: 0, at: Some(typed_pointer(mut l, p)), offset: 0, packed: p.packed)
+}
+
+fn typed_map(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    op: u32,
+    root: TypedPlace,
+    values: List[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    let Some((k, v)) = types.map_parts(c.tys, root.ty) else {
+        return Error("missing map type")
+    }
+    let table = values[0]
+    let key = slice(
+        values,
+        1,
+        if op == check.MAP_OP_RESERVE || op == check.MAP_OP_TRY_RESERVE {
+            1
+        } else {
+            words(m, c, k)
+        },
+    )
+    if op == check.MAP_OP_CONTAINS || op == check.MAP_OP_GET {
+        return map_lookup(m, c, mut l, op, k, v, table, key)
+    }
+    let p = typed_home(mut l, root)
+    if op == check.MAP_OP_RESERVE || op == check.MAP_OP_TRY_RESERVE {
+        return map_reserve_op(m, c, mut l, p, k, v, values[1], op == check.MAP_OP_TRY_RESERVE)
+    }
+    if op == check.MAP_OP_REMOVE {
+        return map_remove_op(m, c, mut l, table, k, v, key)
+    }
+    let item = slice(values, 1 + list.len(key), words(m, c, v))
+    map_insert_values(m, c, mut l, k, v, p, key, item, [])
+}
+
+fn typed_callable(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    code: u8,
+    e: source.syntax.ExprId,
+    args: List[source.closed_ops.CallArg],
+    n: u64,
+    places: List[TypedPlace],
+    vs: List[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    let i: u64 = int.widen(e.index)
+    let target = c.target[i]
+    let closure = code == closed.NATIVE_CLOSURE
+    let borrowed = closure && types.scoped_callable(c.tys, c.lifted[int.widen(target)].ty)
+    let modes: List[u8] = if closure {
+        []
+    } else {
+        types.callable_modes(c.tys, target)
+    }
+    let mut values: List[List[ir.ValueId]] = ir.empty_list()
+    let mut homes: List[Place] = ir.empty_list()
+    let mut writes: List[bool] = ir.empty_list()
+    let mut callee: List[ir.ValueId] = ir.empty_list()
+    for j in 0u64 .. n {
+        let arg = args[j]
+        let k: u64 = int.widen(arg.id)
+        let indirect = !closure && j != 0 && modes[j - 1] == source.syntax.MUT
+        let mut home = Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE)
+        let xs: List[ir.ValueId] = if arg.is_place {
+            let p = places[k]
+            if borrowed {
+                if let Some(h) = p.handle {
+                    [spilled(mut l, [h])]
+                } else {
+                    [typed_pointer(mut l, p)]
+                }
+            } else if indirect {
+                home = typed_home(mut l, p)
+                []
+            } else {
+                typed_words(mut l, p, typed_width(m, c, p.ty))
+            }
+        } else if borrowed {
+            [spilled(mut l, [vs[k]])]
+        } else {
+            [vs[k]]
+        }
+        if !closure && j == 0 {
+            callee = take xs
+        } else {
+            ir.push(mut values, take xs)
+            if !closure {
+                ir.push(mut homes, home)
+                ir.push(mut writes, indirect)
+            }
+        }
+    }
+    if closure {
+        return closure_parts(m, c, mut l, int.widen(target), values)
+    }
+    let Call(callee: f, ..) = source.syntax.expr(m, e) else {
+        return Error("missing callable")
+    }
+    let Some(
+        take result,
+    ) = apply_value(m, c, mut l, c.types[i], target, f, callee, values, homes, writes)? else {
+        return Ok([])
+    }
+    Ok(take result)
+}
+
+fn typed_primitive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    code: u8,
+    site: u32,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    mut places: List[TypedPlace],
+    mut vs: List[ir.ValueId],
+    stable: bool,
+) -> Result[(), String] {
+    let e = source.syntax.ExprId(index: site)
+    let i: u64 = int.widen(site)
+    let t = if code == closed.NATIVE_ITEM {
+        types.UNIT
+    } else {
+        c.types[i]
+    }
+    let dest = list.is_empty(results) && t != types.UNIT && t != types.NEVER
+    let mut n = list.len(args)
+    if dest {
+        n -= 1
+    }
+    let mut values: List[ir.ValueId] = ir.empty_list()
+    let callable = code == closed.NATIVE_CLOSURE || code == closed.NATIVE_APPLY
+    for j in 0u64 .. n {
+        if callable {
+            break
+        }
+        let a = args[j]
+        let u: u64 = int.widen(a.id)
+        if a.is_place {
+            let p = places[u]
+            let xs = typed_words(mut l, p, typed_width(m, c, p.ty))
+            for v in xs {
+                ir.push(mut values, v)
+            }
+        } else {
+            ir.push(mut values, vs[u])
+        }
+    }
+    let out: List[ir.ValueId] = if callable {
+        typed_callable(m, c, mut l, code, e, args, n, places, vs)?
+    } else if code == closed.NATIVE_LITERAL {
+        if t == types.STRING || c.kind[i] == check.LENT_BYTES {
+            [literal_addr(mut l, c.bits[i])]
+        } else {
+            let Literal(token: token) = source.syntax.expr(m, e) else {
+                return Error("missing literal")
+            }
+            let mut data: Bytes = []
+            if !source.lex.decode(m.source, source.syntax.token(m, token), mut data, 4294967295) {
+                return Error("invalid byte literal")
+            }
+            [literal_list(mut l, data)]
+        }
+    } else if code == closed.NATIVE_REPEAT {
+        let Some((el, count)) = types.inline_parts(c.tys, t) else {
+            return Error("missing array length")
+        }
+        if types.inline_packed_width(el) != 0 {
+            repeat_packed_inline(mut l, el, values[0], count)
+        } else {
+            let mut xs: List[ir.ValueId] = ir.empty_list()
+            ir.fill(mut xs, count, values[0])
+            take xs
+        }
+    } else if code == closed.NATIVE_LIST {
+        let Elements(items: items, ..) = source.syntax.expr(m, e) else {
+            return Error("missing list elements")
+        }
+        let Some(el) = types.element(c.tys, t) else {
+            return Error("missing item type")
+        }
+        let ptr = one(runtime0(mut l, "list_new", 1, true))
+        if items.len != 0 {
+            let count = constant(mut l, int.widen(items.len))
+            let _ = extend_new(mut l, ptr, list_layout(m, c, el)?, count, 0, 8)
+            let zero = constant(mut l, 0)
+            store_word(mut l, ptr, 1, zero)
+        }
+        [ptr]
+    } else if code == closed.NATIVE_ITEM {
+        let Some(el) = types.element(c.tys, c.types[i]) else {
+            return Error("missing item type")
+        }
+        let ptr = values[0]
+        let len = read_word(mut l, ptr, 1)
+        let at = element_address(mut l, ptr, len, element_size(m, c, el))
+        store_element(m, c, mut l, at, el, values, 1)
+        let step = constant(mut l, 1)
+        let next = wrap(mut l, ir.Add, len, step)
+        store_word(mut l, ptr, 1, next)
+        ir.empty_list()
+    } else if code == closed.NATIVE_FORMAT {
+        let Some(plan) = map.get(c.formats, site) else {
+            return Error("missing interpolation")
+        }
+        let Some(take xs) = format_values(m, c, mut l, e, OwnedText, plan, values)? else {
+            return Ok(())
+        }
+        take xs
+    } else if code == closed.NATIVE_MAP {
+        typed_map(m, c, mut l, c.target[i], places[int.widen(args[0].id)], values)?
+    } else {
+        let Call(args: source_args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing member signature")
+        }
+        let first = if source_args.len != 0 {
+            edited_type(m, c, source_args)
+        } else {
+            types.NO_TYPE
+        }
+        let kind = c.kind[i]
+        let result = if first == types.STRING
+            && (
+                kind == check.LIST_TRUNCATE
+                    || kind == check.LIST_APPEND
+                    || kind == check.STRING_RESERVE
+            ) {
+            let p = typed_home(mut l, places[int.widen(args[0].id)])
+            let ty = type_at(c, check.arg(m, source_args, 1).value)
+            if kind == check.LIST_TRUNCATE {
+                truncate_at(m, c, mut l, p, [values[1]])?
+            } else {
+                grow_from(m, c, mut l, p, [values[1]], ty, kind == check.STRING_RESERVE)?
+            }
+        } else {
+            member_values(m, c, mut l, e, source_args, first, take values, false)?
+        }
+        let Some(take xs) = take result else {
+            return Ok(())
+        }
+        take xs
+    }
+    if l.cur == None {
+        return Ok(())
+    }
+    if dest {
+        let at: u64 = int.widen(args[n].id)
+        if stable
+            && option.is_some(types.element(c.tys, t))
+            && (
+                code == closed.NATIVE_LIST
+                    || code == closed.NATIVE_MEMBER && c.kind[i] == check.LIST_NEW
+            ) {
+            places[at].handle = Some(one(out))
+        } else {
+            let p = places[at]
+            store_aggregate(mut l, p.base, int.widen(p.at), out)
+        }
+    } else if !list.is_empty(results) {
+        vs[int.widen(results[0])] = one(out)
+    }
+    Ok(())
+}

@@ -323,7 +323,7 @@ fn typed_native_calls_preserve_runner_hooks() {
                 Error(why) => fail(why),
             }
             assert(vr_has_runtime_call(b, "task_launch_io") == runner, package)
-            assert(projected == (!runner && projection == Some(true)), package)
+            assert(projected == !runner, package)
         }
         let graph = match native.bodies(m, c, member.X86_64Linux) {
             Ok(take bs) => bs,
@@ -370,4 +370,384 @@ fn typed_native_consumer_matches_vm_and_replays_one_edit(d: Dir) -> Result[(), S
     }
     inc_assert_parity(next.link, reuse_clean_link(edited, true))
     Ok(())
+}
+
+fn assert_typed_function(m: source.syntax.Module, c: check.Checked, name: String) {
+    let index = wf_fn_index(m, name)
+    let mut p = lower.program(m, c)
+    let mut projected = false
+    if let Error(why) = lower.lower_with_source(m, c, index, false, [], mut p, mut projected) {
+        fail("\(name) lowering: \(why)")
+    }
+    assert(projected, "missing typed projection for \(name)")
+}
+
+@test
+fn typed_native_collections_release_across_loop_edges_and_early_returns() {
+    let body =
+        #|fn visit(n: u64) -> u64 {
+        #|    let mut items: List[u64] = [3u64, 5u64]
+        #|    list.push(mut items, 7u64)
+        #|    let mut i = 0u64
+        #|    while i < 4 {
+        #|        let mut buf: Bytes = [2u8, 3u8, 4u8]
+        #|        list.push(mut buf, 5u8)
+        #|        i += 1
+        #|        if i == 1 { continue }
+        #|        if i == 3 { break }
+        #|        if n == 1 { return items[1] + list.len(buf) }
+        #|        if n == 2 { return items[9] }
+        #|        if n == 3 { return n + 18446744073709551615u64 }
+        #|    }
+        #|    let other = clone(items)
+        #|    let _ = list.pop(mut items)
+        #|    list.len(items) + other[2]
+        #|}
+        #|
+    for mode in 0u64 .. 4 {
+        let src = "\(body)\nfn main() -> u64 { visit(\(mode)) }\n"
+        let (m, c, bodies) = wf_lower(src)
+        assert_typed_function(m, c, "visit")
+        let ran = rn_start(c, bodies)
+        assert(ran.leaked == 0, "leak on mode \(mode)")
+        if mode >= 2 {
+            assert(ran.result == None)
+        } else {
+            assert(ran.result == Some([9u64]))
+        }
+    }
+}
+
+@test
+fn typed_native_headers_borrow_the_callers_storage() {
+    let src =
+        #|fn sum(xs: List[u64], i: u64) -> u64 { xs[i] + list.len(xs) }
+        #|fn edit(mut xs: List[u64], i: u64) { xs[i] += 2 }
+        #|fn make() -> List[u64] {
+        #|    let mut xs: List[u64] = [7u64, 11u64]
+        #|    edit(mut xs, 1)
+        #|    take xs
+        #|}
+        #|fn read(take xs: List[u64]) -> u64 {
+        #|    let part = list.slice(xs, 1, 2)
+        #|    sum(part, 0)
+        #|}
+        #|fn main() -> u64 { read(make()) }
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    for name in ["sum", "edit", "make", "read"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([14u64]) && ran.leaked == 0)
+}
+
+@test
+fn typed_native_map_and_bytes_refund_each_refusal() {
+    let src =
+        #|fn make(n: u64) -> u64 {
+        #|    let mut table: Map[u64, u64] = map.new()
+        #|    let mut buf: Bytes = [1u8, 2u8]
+        #|    map.insert(mut table, n, 42u64)
+        #|    list.push(mut buf, 3u8)
+        #|    if map.contains(table,n) { return 39 + list.len(buf) }
+        #|    0
+        #|}
+        #|fn main() -> u64 {
+        #|    match isolate(fn() -> u64 { make(5) }) {
+        #|        Ok(Ok(v)) => v,
+        #|        Ok(Error(take causes)) => { drop(take causes); 1 },
+        #|        Error(_) => 2,
+        #|    }
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    assert_typed_function(m, c, "make")
+    let mut room = 0u64
+    loop {
+        let mut vm = rn_vm()
+        rn_store(mut vm, native.LIMIT, RN_NONE - room)
+        let ran = rn_start_in(take vm, c, bodies)
+        assert(ran.leaked == 0, "\(ran.leaked) blocks at \(room)")
+        if ran.result == Some([42u64]) {
+            break
+        }
+        room += 8
+        assert(room < 16384)
+    }
+    assert(room > 0)
+}
+
+@test
+fn typed_native_text_reserves_appends_formats_and_releases() {
+    let src =
+        #|fn build(n: u64) -> String {
+        #|    let mut s = "ab"
+        #|    string.reserve(mut s, 9)
+        #|    string.push(mut s, "xyz")
+        #|    string.truncate(mut s, 3)
+        #|    let tail = "\(n)!"
+        #|    string.push(mut s, tail)
+        #|    take s
+        #|}
+        #|fn main() -> u64 {
+        #|    let s = build(42)
+        #|    if s == "abx42!" { 42 } else { 1 }
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    assert_typed_function(m, c, "build")
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42u64]) && ran.leaked == 0)
+}
+
+@test
+fn typed_native_calls_owned_scoped_and_named_functions() {
+    let src =
+        #|fn plus(n: u64) -> u64 { n + 1 }
+        #|fn apply(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
+        #|fn run(f: scoped fn() -> u64) -> u64 { f() + f() }
+        #|fn make(n: u64) -> own fn() -> u64 {
+        #|    let xs: List[u64] = [n, 2u64]
+        #|    fn() -> u64 { xs[0] + xs[1] }
+        #|}
+        #|fn main() -> u64 {
+        #|    let f = make(7)
+        #|    let mut at = 2u64
+        #|    let n = run(scoped fn() -> u64 { at += 1; at })
+        #|    apply(plus,n) + f() + at
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    for name in ["apply", "run", "make", "main"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([21u64]))
+}
+
+@test
+fn typed_native_question_mark_releases_live_headers() {
+    let src =
+        #|fn safe(n: u64) -> Option[u64] {
+        #|    let xs: List[u64] = [n]
+        #|    let k = int.checked_sub(n,1u64)?
+        #|    Some(k + xs[0])
+        #|}
+        #|fn main() -> u64 { option.unwrap_or(safe(0),11) + option.unwrap_or(safe(6),0) }
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    assert_typed_function(m, c, "safe")
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([22u64]))
+}
+
+@test
+fn typed_native_borrowed_fields_and_sequence_lengths() {
+    let src =
+        #|type Page { key: u64, buf: Inline[u64,4] }
+        #|fn fetch(page: View[Page], i:u64) -> u64 {page.key + page.buf[i]}
+        #|fn size(r: Region,rows: SeqSpan[u64] in r) -> u64 {seq.len(rows)}
+        #|fn main() -> u64 {
+        #|    let page = Page(key:7,buf:[9u64;4])
+        #|    region r {
+        #|        let Ok(b) = build_stream_in(r, bytes 1024, fn(take w: Writer[SeqSpan[u64], in r]) -> Result[Child[SeqSpan[u64]], BuildError] {
+        #|            writer.append(mut w, fn(take e: Writer[u64, in r]) -> Result[Child[u64], BuildError] {
+        #|                emit(take e, 10u64)
+        #|            })?
+        #|            writer.close(take w)
+        #|        }) else {return 0}
+        #|        let rows = finish_trim(take b)
+        #|        fetch(view page,1) + size(r,rows)
+        #|    }
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    assert_typed_function(m, c, "fetch")
+    assert_typed_function(m, c, "size")
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([17u64]))
+}
+
+@test
+fn typed_native_heap_edit_replays_unchanged_functions() {
+    let source =
+        #|fn total(n:u64) -> u64 {
+        #|    let mut xs: List[u64] = [n, 13u64]
+        #|    list.push(mut xs, n + 4)
+        #|    let other = clone(xs)
+        #|    other[1] + xs[2]
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(total(5) > 0)
+        #|    Ok(())
+        #|}
+        #|
+    let original = reuse_build(
+        source,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    let edited = swap(source, "n + 4", "n + 8")
+    let next = reuse_build(
+        edited,
+        true,
+        clone(original.checkpoint),
+        clone(original.members),
+        clone(original.lowering),
+    )
+    assert(next.lowered == 1)
+    assert_replayed_state("heap", next.replayed_by_name, "total", false)
+    for (name, replayed) in next.replayed_by_name {
+        assert(name == "total" || replayed, name)
+    }
+    inc_assert_parity(next.link, reuse_clean_link(edited, true))
+}
+
+@test
+fn typed_native_large_literal_lists_finish_each_element_before_the_next() {
+    let mut text = "fn names() -> List[String] { ["
+    for i in 0u64 .. 640 {
+        if i != 0 {
+            string.push(mut text, ",")
+        }
+        string.push(mut text, "\"unit/\(i)\"")
+    }
+    string.push(
+        mut text,
+        "] }\nfn main() -> i64 {let xs = names()\n if xs[639] == \"unit/639\" {42} else {1}}\n",
+    )
+    let (m, c, bodies) = wf_lower(text)
+    assert_typed_function(m, c, "names")
+    let body = bodies[wf_fn_index(m, "names")]
+    assert(result.is_ok(direct.select(body)))
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([42u64]))
+}
+
+@test
+fn typed_native_nested_owners_transfer_once_even_when_growth_is_refused() {
+    let source =
+        #|fn consume(take names: List[String]) -> u64 {
+        #|    let mut m: Map[u64,String] = map.new()
+        #|    map.insert(mut m, 1u64, clone(names[0]))
+        #|    map.insert(mut m, 1u64, clone(names[1]))
+        #|    if map.contains(m, 1u64) {return list.len(names)}
+        #|    0
+        #|}
+        #|fn build(n: u64) -> u64 {
+        #|    let name = "first \(n)"
+        #|    let mut names: List[String] = [take name, "second \(n)"]
+        #|    list.push(mut names, "third \(n)")
+        #|    let discarded = clone(names)
+        #|    drop(take discarded)
+        #|    consume(take names)
+        #|}
+        #|fn main() -> u64 {
+        #|    match isolate(fn() -> u64 { build(5) }) {
+        #|        Ok(Ok(n)) => n,
+        #|        Ok(Error(take causes)) => {drop(take causes); 1},
+        #|        Error(_) => 2,
+        #|    }
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["build", "consume"] {
+        assert_typed_function(m, c, name)
+    }
+    for i in 0u64 .. 1024 {
+        let mut vm = rn_vm()
+        rn_store(mut vm, native.LIMIT, RN_NONE - i * 8)
+        let ran = rn_start_in(take vm, c, bodies)
+        assert(ran.leaked == 0, "\(ran.leaked) blocks remaining at \(i*8) bytes")
+        if ran.result == Some([3u64]) {
+            return
+        }
+    }
+    fail("no successful transfer")
+}
+
+@test
+fn typed_native_embedded_comparators_keep_their_result_across_dispatch() {
+    let source =
+        #|fn bytes_order(x:String,y:String)->Order {
+        #|    list.compare_bytes(string.as_bytes(x),string.as_bytes(y))
+        #|}
+        #|fn ascending(x:String,y:String)->Order { bytes_order(x,y) }
+        #|fn descending(x:String,y:String)->Order { bytes_order(y,x) }
+        #|fn main() -> u64 {
+        #|    let mut xs: List[String] = ["hey","boy","ace"]
+        #|    list.sort_stable(mut xs,ascending)
+        #|    if xs[0] != "ace" { return 1 }
+        #|    list.sort_stable(mut xs,descending)
+        #|    if xs[0] == "hey" {42} else {2}
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["ascending", "descending"] {
+        assert_typed_function(m, c, name)
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([42u64]))
+}
+
+@test
+fn typed_native_validator_arithmetic_and_branch_edits_match_clean_witnesses() {
+    let source =
+        #|@validate(check_level)
+        #|type Reading { level: u8, span: u64 }
+        #|fn scaled(x:u8, span:u64) -> u64 {
+        #|    let bias = match x { 0 => 2u64, 1 => 3u64, 2 => 5u64, _ => 7u64 }
+        #|    (int.widen(x) + bias) * span
+        #|}
+        #|fn check_level(x: Reading, mut c: std.data.Check[Reading]) {
+        #|    if x.span > 0 && scaled(x.level,x.span) > 40 {
+        #|        std.data.issue(mut c, "level", "too high", std.data.path(x,"level"), None)
+        #|    }
+        #|}
+        #|fn schema() -> std.data.Witness[Reading] { std.data.witness("app") }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(std.data.sum(schema()) > 0)
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = witness_revision(source, [])
+    let (_, unchanged, _) = witness_revision(source, a)
+    let edit = swap(source, "2 => 5u64", "2 => 9u64")
+    let (b, arms, _) = witness_revision(edit, a)
+    let (_, arithmetic, _) = witness_revision(swap(edit, "+ bias", "* bias"), b)
+    assert(arms > 0 && arms < unchanged)
+    assert(arithmetic > 0 && arithmetic < unchanged)
+}
+
+@test
+fn typed_native_named_fields_keep_evaluation_order_and_use_declared_offsets() {
+    let source =
+        #|type Flags: plain { wait:bool, source:bool, kernel:bool, hidden:bool, span:u64 }
+        #|fn next_bit(raw: Bytes, mut offset: u64) -> bool {
+        #|    let v = raw[offset]
+        #|    offset += 1
+        #|    v != 0
+        #|}
+        #|fn read_flags(raw: Bytes, mut offset:u64) -> Flags {
+        #|    let scratch: List[u64] = [9u64, 3u64]
+        #|    Flags(wait:next_bit(raw,mut offset), kernel:next_bit(raw,mut offset),
+        #|          span:scratch[1], hidden:next_bit(raw,mut offset), source:next_bit(raw,mut offset))
+        #|}
+        #|fn main()->u64 {
+        #|    let raw: Bytes = [0u8,0u8,0u8,1u8,1u8,1u8,0u8,0u8]
+        #|    let mut offset = 0u64
+        #|    let x = read_flags(raw,mut offset)
+        #|    let y = read_flags(raw,mut offset)
+        #|    if x.wait || x.kernel || x.hidden || !x.source || x.span != 3 {return 1}
+        #|    if !y.wait || !y.kernel || y.hidden || y.source || y.span != 3 {return 2}
+        #|    if offset == 8 {42} else {3}
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert_typed_function(m, c, "read_flags")
+    let ran = rn_start(c, bodies)
+    assert(ran.leaked == 0 && ran.result == Some([42u64]))
 }

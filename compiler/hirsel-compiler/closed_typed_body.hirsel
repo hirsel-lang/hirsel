@@ -355,6 +355,7 @@ pkg type NativeBody {
     functions: List[u32],
     literals: List[u64],
     assertions: Map[u32, NativeAssertion],
+    callbacks: Map[u32, source.syntax.Range],
 }
 
 fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u32) -> bool {
@@ -365,19 +366,61 @@ fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u
         return false
     }
     match c.tys[int.widen(t)] {
-        types.StaticFnOf(ft) => return result.is_ok(descriptor_layout(c, mut ids, t, ft)),
-        types.CallableOf(..) => {
-            if types.callable_scope(c.tys, t) != Some(source.syntax.PLAIN)
-                || result.is_err(scope_signature(c, mut ids, t)) {
+        types.RegionParam => {
+            let item = Fixed(
+                row: add_row(mut ids, Plain),
+                size: 8,
+                logical: 8,
+                align: 8,
+                spare: empty_niche(),
+            )
+            bind_layout(mut ids.fixed, t, item)
+            return true
+        },
+        types.Stream(role: role, ..) if role == types.SEQ_SPAN => {
+            let item = sequence_fixed(add_row(mut ids, Plain))
+            bind_layout(mut ids.fixed, t, item)
+            return true
+        },
+        types.ViewParamOf(inner) => {
+            if !native_type(m, c, mut ids, inner) {
                 return false
             }
-            return result.is_ok(scoped_layout(mut ids, t, false))
+            let Some(layout) = declared(c, ids, inner) else {
+                return false
+            }
+            bind_layout(mut ids.fixed, t, layout)
+            return true
+        },
+        types.StaticFnOf(ft) => return result.is_ok(descriptor_layout(c, mut ids, t, ft)),
+        types.CallableOf(..) => {
+            if result.is_err(scope_signature(c, mut ids, t)) {
+                return false
+            }
+            return result.is_ok(scoped_layout(mut ids, t, types.owns(m, c.tys, c.field_ty, t, 0)))
         },
         _ => {},
     }
-    if !types.plain(m, c.tys, c.field_ty, t)
-        || types.has_view_field(m, c.tys, t)
-        || result.is_err(include_type(m, c, mut ids, t)) {
+    let heap = t == types.STRING
+        || octets(c, t)
+        || match c.tys[int.widen(t)] {
+            types.ListOf(_) | types.MapOf(..) => true,
+            _ => false,
+        }
+    if !heap && (!types.plain(m, c.tys, c.field_ty, t) || types.has_view_field(m, c.tys, t)) {
+        return false
+    }
+    if octets(c, t) {
+        bind_layout(mut ids.fixed, t, sequence_fixed(0))
+        return true
+    }
+    if let types.ListOf(item) = c.tys[int.widen(t)] {
+        if !result.is_ok(pack_export.scalar(item))
+            && option.is_some(data_schema.list_packing(m, c, item)) {
+            return false
+        }
+    }
+    if result.is_err(include_type(m, c, mut ids, t)) {
         return false
     }
     ir.map_contains(ids.fixed, t)
@@ -422,8 +465,55 @@ fn native_operation(kind: u8) -> bool {
         || kind == check.UNWRAP_OR
         || kind == check.ORDER
         || kind == check.COMPARE_ORDER
+        || kind == check.LIST_LEN
+        || kind == check.LIST_IS_EMPTY
+        || kind == check.LIST_CAPACITY
         || kind == check.LIST_SWAP
         || kind == check.SAME_WORDS
+}
+
+fn native_root(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> u32 {
+    if c.kind[int.widen(x.index)] == check.LOCAL {
+        return c.target[int.widen(x.index)]
+    }
+    match source.syntax.expr(m, x) {
+        Field(base: b, ..)
+            | Index(base: b, ..)
+            | Ascribe(value: b, ..)
+            | Moved(operand: b, ..) => native_root(m, c, b),
+        _ => check.NONE,
+    }
+}
+
+fn native_overlap(m: source.syntax.Module, c: check.Checked, args: source.syntax.Range) -> bool {
+    for k in check.low(args) .. check.high(args) {
+        let a = m.args[k]
+        if a.mode != source.syntax.MUT
+            && !result.is_ok(tag(c.types[int.widen(a.value.index)]))
+            && native_root(m, c, a.value) != check.NONE {
+            for j in k + 1 .. check.high(args) {
+                if !index_reads(m, c, m.args[j].value) {
+                    return true
+                }
+            }
+        }
+        if a.mode != source.syntax.MUT {
+            continue
+        }
+        let key = native_root(m, c, a.value)
+        for j in check.low(args) .. check.high(args) {
+            let b = m.args[j]
+            if j == k
+                || b.mode == source.syntax.MUT
+                || result.is_ok(tag(c.types[int.widen(b.value.index)])) {
+                continue
+            }
+            if key == native_root(m, c, b.value) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn native_bindings(
@@ -433,10 +523,20 @@ fn native_bindings(
     mut ids: Indices,
     mut literals: List[u64],
     mut assertions: Map[u32, NativeAssertion],
+    mut callbacks: Map[u32, source.syntax.Range],
+    mut owners: bool,
 ) -> bool {
     if !native_signature(m, c, mut ids, index) {
         return false
     }
+    let sig = view c.signatures[index]
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] == source.syntax.TAKE
+            && types.owns(m, c.tys, c.field_ty, sig.params[k], 0) {
+            owners = true
+        }
+    }
+    owners = owners || types.owns(m, c.tys, c.field_ty, sig.result, 0)
     let mut pending: List[source.syntax.ExprId] = [m.functions[index].body]
     while let Some(x) = ir.pop(mut pending) {
         let i: u64 = int.widen(x.index)
@@ -445,10 +545,7 @@ fn native_bindings(
         if map.len(c.coverage) != 0 && map.contains(c.coverage, x.index) {
             return false
         }
-        if t == types.STRING {
-            if !ir.map_contains(ids.strings, x.index) {
-                return false
-            }
+        if t == types.STRING && ir.map_contains(ids.strings, x.index) {
             continue
         }
         if !native_type(m, c, mut ids, t) {
@@ -456,6 +553,15 @@ fn native_bindings(
         }
         if kind == check.LOCAL || c.constant[i] && kind != check.NARROW {
             continue
+        }
+        if types.owns(m, c.tys, c.field_ty, t, 0) {
+            match source.syntax.expr(m, x) {
+                Field(..) | Index(..) => {},
+                Moved(mode: mode, ..) if mode == source.syntax.VIEW => {},
+                _ => {
+                    owners = true
+                },
+            }
         }
         if kind == check.FUNCTION_VALUE {
             if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
@@ -466,6 +572,29 @@ fn native_bindings(
             continue
         }
         match source.syntax.expr(m, x) {
+            Closure(..) => {
+                let info = view c.lifted[int.widen(c.target[i])]
+                owners = true
+                for key in info.captures {
+                    if !native_type(m, c, mut ids, c.local_ty[int.widen(key)]) {
+                        return false
+                    }
+                }
+            },
+            Literal(..) if t == types.STRING || octets(c, t) => {
+                owners = true
+            }
+            Format(..) => {
+                let Some(plan) = map.get(c.formats, x.index) else {
+                    return false
+                }
+                owners = true
+                for piece in plan.pieces {
+                    if let check.FormatField(value: arg, ..) = piece {
+                        ir.push(mut pending, arg)
+                    }
+                }
+            },
             Unit(..) => {}
             Continue(..) => {}
             Name(..) | Field(..) if kind == check.VARIANT => {}
@@ -480,6 +609,15 @@ fn native_bindings(
                 }
                 for k in check.low(stmts) .. check.high(stmts) {
                     match m.stmts[k] {
+                        Let(
+                            value: v,
+                            mutable: true,
+                            ..,
+                        ) if c.kind[int.widen(v.index)] == check.FUNCTION
+                            && !result.is_ok(tag(c.types[int.widen(v.index)])) => {
+                            owners = true
+                            ir.push(mut pending, v)
+                        },
                         Let(value: v, ..) | Eval(v) => ir.push(mut pending, v),
                         Assign(target: a, value: v, ..) => {
                             ir.push(mut pending, a)
@@ -488,17 +626,25 @@ fn native_bindings(
                     }
                 }
             },
+            Repeat(value: v, ..) => {
+                if let Some((_, n)) = types.inline_parts(c.tys, t) && n >= 9 {
+                    owners = true
+                }
+                ir.push(mut pending, v)
+            },
             Ascribe(value: v, ..)
                 | Unary(operand: v, ..)
-                | Repeat(value: v, ..)
                 | Try(value: v, ..)
                 | Field(base: v, ..) => ir.push(mut pending, v),
-            Moved(
-                operand: v,
-                mode: mode,
-                ..,
-            ) if mode != source.syntax.VIEW => ir.push(mut pending, v),
-            Binary(left: a, right: b, ..) | Index(base: a, index: b, ..) => {
+            Moved(operand: v, ..) => ir.push(mut pending, v),
+            Binary(left: a, right: b, ..) => {
+                if !result.is_ok(tag(c.types[int.widen(a.index)])) {
+                    return false
+                }
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
+            },
+            Index(base: a, index: b, ..) => {
                 ir.push(mut pending, a)
                 ir.push(mut pending, b)
             },
@@ -520,11 +666,12 @@ fn native_bindings(
                 }
             },
             For(iter: r, body: b, ..) => {
-                let Interval(low: lo, high: hi, ..) = source.syntax.expr(m, r) else {
+                if let Interval(low: lo, high: hi, ..) = source.syntax.expr(m, r) {
+                    ir.push(mut pending, lo)
+                    ir.push(mut pending, hi)
+                } else {
                     return false
                 }
-                ir.push(mut pending, lo)
-                ir.push(mut pending, hi)
                 ir.push(mut pending, b)
             },
             Match(subject: v, arms: arms, ..) => {
@@ -538,13 +685,30 @@ fn native_bindings(
                 }
             },
             Tuple(items: args, ..) | Elements(items: args, ..) | Call(args: args, ..) => {
-                if let Call(..) = source.syntax.expr(m, x) {
-                    if !native_operation(kind) {
+                if let Call(callee: f, ..) = source.syntax.expr(m, x) {
+                    if kind == check.CALL_VALUE {
+                        owners = true
+                        ir.push(mut pending, f)
+                    } else if native_heap_member(kind) {
+                        owners = true
+                    } else if !native_operation(kind) {
                         return false
                     }
                     if kind == check.FUNCTION {
+                        if native_overlap(m, c, args) {
+                            return false
+                        }
                         let target = c.target[i]
                         let at: u64 = int.widen(target)
+                        if args.len > 1 {
+                            for k in check.low(args) .. check.high(args) {
+                                let ty = c.types[int.widen(m.args[k].value.index)]
+                                if types.owns(m, c.tys, c.field_ty, ty, 0) {
+                                    owners = true
+                                    break
+                                }
+                            }
+                        }
                         if !ir.map_contains(ids.functions, target) {
                             if at >= list.len(m.functions)
                                 || check.signature_only(m.functions[at])
@@ -599,8 +763,11 @@ fn native_bindings(
                     }
                 }
                 for k in check.low(args) .. check.high(args) {
-                    if m.args[k].mode == source.syntax.VIEW {
-                        return false
+                    if kind == check.FUNCTION {
+                        let ty = c.types[int.widen(m.args[k].value.index)]
+                        if let types.CallableOf(..) | types.StaticFnOf(_) = c.tys[int.widen(ty)] {
+                            ir.map_insert(mut callbacks, source.syntax.expr_span(m, x).start, args)
+                        }
                     }
                     ir.push(mut pending, m.args[k].value)
                 }
@@ -611,11 +778,14 @@ fn native_bindings(
     true
 }
 
-fn native_rows(ids: Indices) -> List[u32] {
+fn native_rows(c: check.Checked, ids: Indices) -> List[u32] {
     let mut rows: List[u32] = ir.empty_list()
     ir.fill(mut rows, list.len(ids.rows), types.NO_TYPE)
     for (ty, layout) in ids.fixed {
-        rows[int.widen(layout.row)] = ty
+        rows[int.widen(layout.row)] = match c.tys[int.widen(ty)] {
+            types.ViewParamOf(inner) => inner,
+            _ => ty,
+        }
     }
     for (ty, row) in ids.pointers {
         rows[int.widen(row)] = ty
@@ -674,44 +844,218 @@ pkg fn native_typed_body(
     ir.push(mut graph.members, id)
     let mut ids = body_indices(m, graph, EvalRun)
     ids.static_string = 0
+    ids.release = 0
     ir.push(mut ids.units, m.functions[index].unit)
     ir.push(mut ids.steps, take steps)
     let mut literals: List[u64] = ir.empty_list()
     let mut assertions: Map[u32, NativeAssertion] = map.new()
-    if !native_bindings(m, c, index, mut ids, mut literals, mut assertions) {
-        return None
-    }
-    let Ok(
-        take w,
-    ) = lower_body(
+    let mut callbacks: Map[u32, source.syntax.Range] = map.new()
+    let mut owners = false
+    if !native_bindings(
         m,
         c,
-        ids,
-        m.functions[index].body,
-        c.local_base[index],
-        c.signatures[index],
-        0,
-        None,
-        false,
-        true,
-    ) else {
+        index,
+        mut ids,
+        mut literals,
+        mut assertions,
+        mut callbacks,
+        mut owners,
+    ) {
+        return None
+    }
+    let built = if owners {
+        native_owned_body(m, c, ids, index)
+    } else {
+        lower_body(
+            m,
+            c,
+            ids,
+            m.functions[index].body,
+            c.local_base[index],
+            c.signatures[index],
+            0,
+            None,
+            false,
+            true,
+        )
+    }
+    let Ok(take w) = built else {
         return None
     }
     let mut w = take w
     native_assertion_args(mut w, assertions)
+    native_switches(mut w)
     let Ok(take body) = writer_typed_body(take w, id, true) else {
         return None
     }
     Some(NativeBody(
         body: take body,
-        rows: native_rows(ids),
+        rows: native_rows(c, ids),
         functions: replace(mut ids.member_functions, ir.empty_list()),
         literals: take literals,
         assertions: take assertions,
+        callbacks: take callbacks,
     ))
 }
 
 pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
     let steps = check.BodySteps(entry: false, caller: false, turns: false, probe: false)
     option.is_some(native_typed_body(m, c, index, take steps))
+}
+
+type NativeKey: plain {
+    selector: u32,
+    tag: u32,
+    key: u64,
+    yes: u32,
+    no: u32,
+}
+
+fn native_key(w: Writer, k: u64, head: bool) -> Option[NativeKey] {
+    let b = view w.blocks[k]
+    let Branch(id, yes, no) = b.term else {
+        return None
+    }
+    let n = list.len(b.insts)
+    if n < 2
+        || !list.is_empty(yes.args)
+        || !list.is_empty(no.args)
+        || !head && !list.is_empty(b.params) {
+        return None
+    }
+    let Compare(test, 0, x, y) = b.insts[n - 1] else {
+        return None
+    }
+    let Const(v, bits) = b.insts[n - 2] else {
+        return None
+    }
+    if y != v || test != id {
+        return None
+    }
+    let mut tag = check.NONE
+    let source_tag = if n >= 3 {
+        match b.insts[n - 3] {
+            TagRead(result, a) if result == x => Some(a),
+            _ => None
+        }
+    } else {
+        None
+    }
+    if let Some(a) = source_tag {
+        let p = view w.addresses[int.widen(a)]
+        if p.base_kind != 1 || !list.is_empty(p.steps) {
+            return None
+        }
+        if !head && n != 3 {
+            if n != 4 {
+                return None
+            }
+            let Locate(at, None) = b.insts[0] else {
+                return None
+            }
+            if at != a {
+                return None
+            }
+        }
+        tag = p.base_id
+    } else if !head && n != 2 {
+        return None
+    }
+    let ScalarVal(t) = w.values[int.widen(x)] else {
+        return None
+    }
+    if t >= 10 {
+        return None
+    }
+    let key = if t >= 2 && t <= 4 {
+        let width = 8u64 << int.widen::[u8, u64](t - 2)
+        let sign = 1u64 << (width - 1)
+        if bits & sign != 0 {
+            bits | (int.U64_MAX << width)
+        } else {
+            bits
+        }
+    } else {
+        bits
+    }
+    Some(NativeKey(selector: x, tag: tag, key: key, yes: yes.target, no: no.target))
+}
+
+fn native_switches(mut w: Writer) {
+    if list.len(w.blocks) < 3 {
+        return
+    }
+    let mut covered: Map[u32, bool] = map.new()
+    for i in 0u64 .. list.len(w.blocks) {
+        native_loop_limit(mut w, i)
+        let Some(first) = native_key(w, i, true) else {
+            continue
+        }
+        if ir.map_contains(covered, ir.narrow(i)) {
+            continue
+        }
+        let mut next = first.no
+        let mut keys: Map[u64, bool] = map.new()
+        let mut arms: List[source.closed_ops.SwitchArm] = ir.empty_list()
+        while int.widen(next) > i && w.term_sites[int.widen(next)] == w.term_sites[i] {
+            let Some(k) = native_key(w, int.widen(next), false) else {
+                break
+            }
+            if first.tag != k.tag
+                || first.tag == check.NONE && first.selector != k.selector
+                || ir.map_contains(covered, next) {
+                break
+            }
+            if list.is_empty(arms) {
+                ir.push(
+                    mut arms,
+                    source.closed_ops.SwitchArm(value: first.key, edge: edge_to(first.yes)),
+                )
+                ir.map_insert(mut keys, first.key, true)
+            }
+            if !ir.map_contains(keys, k.key) {
+                ir.push(mut arms, source.closed_ops.SwitchArm(value: k.key, edge: edge_to(k.yes)))
+                ir.map_insert(mut keys, k.key, true)
+            }
+            ir.map_insert(mut covered, next, true)
+            let end = k.no <= next && first.tag != check.NONE
+            next = k.no
+            if end {
+                break
+            }
+        }
+        if list.len(arms) > 1 {
+            w.blocks[i].term = source.closed_ops.Switch(first.selector, take arms, edge_to(next))
+        }
+    }
+}
+
+fn native_loop_limit(mut w: Writer, i: u64) {
+    if i == 0 || list.len(w.blocks[i].insts) != 3 {
+        return
+    }
+    let Branch(id, _, _) = w.blocks[i].term else {
+        return
+    }
+    let Load(a, _, _) = w.blocks[i].insts[0] else {
+        return
+    }
+    let Const(b, bits) = w.blocks[i].insts[1] else {
+        return
+    }
+    let Compare(test, _, x, y) = w.blocks[i].insts[2] else {
+        return
+    }
+    if x != a || y != b || test != id {
+        return
+    }
+    let site = w.inst_sites[i][1]
+    let Some(take compare) = ir.pop(mut w.blocks[i].insts) else {
+        return
+    }
+    w.blocks[i].insts[1] = take compare
+    w.inst_sites[i][1] = w.inst_sites[i][2]
+    let _ = ir.pop(mut w.inst_sites[i])
+    ir.push(mut w.blocks[0].insts, source.closed_ops.Const(b, bits))
+    ir.push(mut w.inst_sites[0], site)
 }
