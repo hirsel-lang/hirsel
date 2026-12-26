@@ -120,7 +120,7 @@ Before exec the launcher writes and reads back memory, zero swap, CPU quota
 and task bounds, sets descriptor, file and core limits and mounts a private
 tmpfs with SCRATCH bytes and one inode per 16384 bytes. A test may hold 4096
 descriptors and a build 512. It binds a read-only native loader,
-libc, libpthread and libdl. Tests also have a private procfs, /dev/null, /kit and fresh /work.
+libc, libm, libpthread and libdl. Tests also have a private procfs, /dev/null, /kit and fresh /work.
 
 With TESTS above zero, a test job also has `/tests/0` through `/tests/TESTS-1`.
 Each is a separate nosuid, nodev tmpfs owned by the job UID with mode 0700.
@@ -151,7 +151,7 @@ and link with aarch64-linux-gnu-gcc and entry `hirsel_core_job_guest`.
 Boot a disposable cgroup v2 initramfs with this image as /init, separate
 0755 copies at /source/hirsel and /source/test-worker, its 64 lowercase
 SHA-256 digits without a newline in /pin, a nonempty /source/exec.hdata,
-the target loader, libc, libpthread and libdl at their Debian multiarch paths and empty
+the target loader, libc, libm, libpthread and libdl at their Debian multiarch paths and empty
 /proc, /dev and /cgroup2 directories. Use root ownership and 0755
 directories. Expect `job guest passed` and poweroff. This exercises all
 three roles, pin refusal, failure with output, worker loss, both cordon
