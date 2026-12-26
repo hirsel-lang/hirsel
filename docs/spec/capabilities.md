@@ -471,6 +471,7 @@ pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, ac
 pub fn seed_bytes(s: Seed) -> Bytes
 pub fn seed_key(s: Seed) -> Bytes
 pub fn seed_place(s: Seed) -> PlaceKey
+pub fn seed_hosted_exchange(s: Seed, request: Bytes) -> Option[Bytes] waits
 ```
 
 `append_cut_id_prefix` appends the first 69 bytes of the 101-byte little-endian
@@ -544,9 +545,12 @@ allows `inspect`.
 `Hosted` allows [hosted App calls](app.md#calls-from-a-serving-place) on the serving Place's own
 channel. Use `places.restrict(p, [places.Hosted])` to pass only that operation. A nonempty
 key prefix or a missing `Hosted` bit returns the denial frame `Some(b"\x04")` locally.
-`hosted_exchange` accepts only opcode 21 followed by one nonempty field with its exact
-little-endian u64 length. It returns the status byte followed by the answer body,
-or `None` for invalid framing or a lost answer.
+A serving class child can also use `seed_hosted_exchange` with its own `Seed`.
+It needs no `Places` operation bit and grants no list, creation or management rights.
+Both exchanges accept only opcode 21 followed by one nonempty field with its exact
+little-endian u64 length. Each returns the status byte followed by the answer body,
+or `None` for invalid framing or a lost answer. The host checks live consent for the
+sending birth on every request.
 
 `within` keeps only application keys that start with `prefix`. This applies to both the
 new and parent keys of `ensure_from`; it also applies to `inspect`, `resolve_cut`, `ensure`, `remove`, `upgrade`

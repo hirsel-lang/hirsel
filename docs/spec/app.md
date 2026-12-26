@@ -645,15 +645,14 @@ The host opens the caller's session with `AppHostedSessionAsk` and approves the
 selection with a consent edit. The standalone CLI currently reports
 `unavailable` for `call --instance` without operator context and host socket services.
 
-The caller needs an existing `places.Places` parameter bound by the App. Consent
-does not create that grant. Narrow it to [`Hosted`](capabilities.md#cap-7-attenuation)
-before passing it to the client. The host checks the sending Place, birth, serving
-generation and live session on every call. No operator credentials enter the Place.
+A serving class child can use its own `places.Seed` in a Process or Packed
+execution. It needs no `Places` grant or child class of its own. Approve the
+child's Place and birth. The host checks both, the serving generation and the
+live session on every call. No operator credentials enter the Place.
 
 ```hirsel
-let p = places.restrict(repos, [places.Hosted])
 let exchange = scoped fn(take frame: Bytes) -> Option[Bytes] waits {
-    places.hosted_exchange(p, frame)
+    places.seed_hosted_exchange(seed, frame)
 }
 let seen = platform.hosted.observe(exchange)?
 let selected = view seen.offers[0]
@@ -666,6 +665,11 @@ This example assumes one approved offer. Choose an offer from the returned list,
 encode the arguments using its schema and save the selection, arguments and a
 16-byte operation ID before issuance. Repeat an uncertain issuance with that record.
 Dispatch performs one exchange and never retries automatically.
+
+A manager can use its existing `places.Places` parameter instead. Bind
+`let p = places.restrict(repos, [places.Hosted])` and use
+`places.hosted_exchange(p, frame)` inside the closure. This authenticates the
+manager's own serving birth. Consent for a child never extends to its manager.
 
 ### Publication input
 

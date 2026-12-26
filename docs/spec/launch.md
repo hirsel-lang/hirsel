@@ -5530,7 +5530,11 @@ and needs no supervisor. `--set` refuses `host.registry.check` fields for a test
 stream, at descriptor 8 of a Process child or with the packed execution's start to its pack
 host, and relays requests to the platform host (RUNNER-SPEC §14.5 "The places relay").
 Each `Places` parameter names its own configuration and its own set of Places. A Place with
-`Seed` reads its own seed at startup. A serving execution keeps the stream for an installed
+`Seed` reads its own seed at startup. Both Process and Packed serving children keep
+that stream for [hosted App calls](app.md#calls-from-a-serving-place) through
+`places.seed_hosted_exchange`, even when they have no `Places` parameter. The host
+identifies the sender from the stream. Frame 21 carries no namespace or caller ID.
+A serving execution also keeps the stream for an installed
 `places.Ref[A, R]` or delegated `Places` grant, including when it declares no `Seed`.
 The host resolves those calls from the accepted serving execution and its slot assignment
 ("Place references"). The launcher and Catalog each check the installed

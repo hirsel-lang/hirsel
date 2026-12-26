@@ -17,6 +17,8 @@ typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { unsigned char *data; Word len, cap; } Bytes;
+extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
+extern Outcome hirsel_core_seed_read(Word, Word, Word, Bytes *, Word);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Bytes *, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
@@ -300,6 +302,38 @@ static uint8_t links(Word ctx, Word cfg, Word ignored) {
     return hirsel_core_place_leave(ctx);
 }
 
+static uint8_t leaf(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    entered++;
+    Word seed = hirsel_core_entry_grant(cfg, 18, 0);
+    assert(seed && !hirsel_core_entry_grant(cfg, 17, 0));
+    assert(hirsel_core_host_io(ctx, 231, seed, 8192, 1, 0).error);
+    unsigned char frame[] = {21, 1, 0, 0, 0, 0, 0, 0, 0, 42}, data[128];
+    Bytes input = {frame, sizeof frame, 0}, output = {data, 0, sizeof data};
+    Word args[] = {(Word)&input, (Word)&output};
+    for (Word i = 0; i < 3; i++) {
+        Outcome got = hirsel_core_seed_read(ctx, seed, i, &output, 0);
+        assert(!got.error && !got.status && output.len == (i == 0 ? 80 : 1));
+        assert(data[0] == 'a' + i);
+        output.len = 0;
+    }
+    assert(hirsel_core_host_io(ctx, 250, seed, (Word)args, 2, 0).value == 4);
+    for (unsigned op = 0; op < 256; op++) {
+        if (op == 21) continue;
+        frame[0] = op;
+        assert(hirsel_core_host_io(ctx, 250, seed, (Word)args, 7, 0).value == 4);
+    }
+    frame[0] = 21;
+    for (input.len = 0; input.len < sizeof frame; input.len++)
+        assert(hirsel_core_host_io(ctx, 250, seed, (Word)args, 7, 0).value == 4);
+    frame[1] = 0;
+    assert(hirsel_core_host_io(ctx, 250, seed, (Word)args, 7, 0).value == 4);
+    frame[1] = 1;
+    Outcome got = hirsel_core_host_io(ctx, 250, seed, (Word)args, 7, 0);
+    assert(!got.error && !got.status && !got.value && output.len == 2 && !memcmp(data, "ok", 2));
+    return 0;
+}
+
 static const char *plain[] = {"--hirsel-n-place=321", "--hirsel-generation=7", NULL};
 
 static void launch(Entry entry, const char *fd, const char *host, const char **argv, uint8_t expected) {
@@ -320,6 +354,8 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
         views[2 * count + 1] = strlen(argv[count]);
     }
     Word input[40] = {1048576, (Word)views, count, [11] = (Word)"linux", 5, [27] = (Word)revision, 1};
+    Word params[] = {18, 0};
+    if (entry == leaf) input[7] = (Word)params, input[8] = 1;
     entered = released = dropped = 0;
     assert(hirsel_core_os_run(input, 0, entry) == expected && entered == (expected != 103));
     if (fd && !strcmp(fd, "4") && host) assert(!open_end(front) && !open_end(control));
@@ -366,6 +402,22 @@ int main(void) {
     intake = true;
     launch(links, "4", "1", plain, 0);
     close(link_peer);
+
+    launch(leaf, "4", "1", plain, 103);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
+    kept = fcntl(places[0], F_DUPFD, 30);
+    int peer = fcntl(places[1], F_DUPFD, 30);
+    close(places[0]), close(places[1]);
+    snprintf(text, sizeof text, "%d:7", kept);
+    assert(!setenv("HIRSEL_PLACES", text, 1));
+    unsigned char answers[126] = {107, [9]=80, [17]='a', [97]=1, [105]='b',
+                                  [106]=1, [114]='c', [115]=3, [124]='o', [125]='k'};
+    assert(write(peer, answers, sizeof answers) == sizeof answers);
+    launch(leaf, "4", "1", plain, 0);
+    unsigned char sent[43], want[43] = {17, [8]=4, [25]=10, [33]=21, [34]=1, [42]=42};
+    assert(recv(peer, sent, sizeof sent, MSG_WAITALL) == sizeof sent);
+    assert(!memcmp(sent, want, sizeof want) && read(peer, sent, 1) == 0);
+    close(peer);
 
     launch(serve, "5", "1", plain, 103);
     launch(serve, "4", NULL, plain, 103);

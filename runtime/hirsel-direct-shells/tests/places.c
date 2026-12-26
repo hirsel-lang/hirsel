@@ -198,6 +198,10 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
 
     unsigned char hosted[] = {21, 1, 0, 0, 0, 0, 0, 0, 0, 42};
     Places *only = restricted(ctx, root, 8192);
+    Bytes question = {hosted, sizeof hosted, 0};
+    Word inputs[] = {(Word)&question, (Word)&output};
+    output.len = 0;
+    assert(hirsel_core_host_io(ctx, 250, (Word)only, (Word)inputs, 7, 0).value == 4);
     for (Word n = 0; n < sizeof hosted; ++n)
         assert(manage(ctx, only, hosted, n, &output) == 4);
     for (Word n = 0; n < 3; ++n) {
