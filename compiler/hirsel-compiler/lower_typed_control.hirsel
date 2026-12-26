@@ -448,7 +448,8 @@ fn native_bind_pattern(
     mut w: Writer,
     p: source.syntax.PatId,
     value: u32,
-    snapshot_plain: bool,
+    // The widest part to copy out of a place that may change under its name.
+    copied: u64,
     snapshot_view: bool,
 ) -> Result[(), Issue] {
     let i: u64 = int.widen(p.index)
@@ -475,12 +476,11 @@ fn native_bind_pattern(
         }
         let view_local = int.widen(local) < list.len(c.local_view) && c.local_view[int.widen(local)]
             || ir.map_contains(ids.lent_locals, local)
-        let v = if snapshot_plain && types.plain(m, c.tys, c.field_ty, ty) && !view_local
+        let v = if types.plain(m, c.tys, c.field_ty, ty) && !view_local
             || snapshot_view && view_local {
-            if let Some(layout) = declared(c, ids, ty) {
-                snapshot(mut w, layout, value)
-            } else {
-                value
+            match declared(c, ids, ty) {
+                Some(layout) if layout.size <= copied => snapshot(mut w, layout, value),
+                _ => value,
             }
         } else {
             value
@@ -519,7 +519,7 @@ fn native_bind_pattern(
             continue
         }
         let v = get_field(c, ids, mut w, at, arm, c.pat_field[k], child)?
-        native_bind_pattern(m, c, ids, mut w, part, v, snapshot_plain, snapshot_view)?
+        native_bind_pattern(m, c, ids, mut w, part, v, copied, snapshot_view)?
     }
     Ok(())
 }
@@ -999,7 +999,7 @@ fn native_match(
     if w.terminated {
         return Ok(native_read(check.NONE))
     }
-    let mutable = native_may_write(m, c, ids, subject) || native_borrowed_root(m, c, ids, subject)
+    let storage = native_storage(m, c, ids, w, subject)
     let mut owns = lend == None && types.owns(m, c.tys, c.field_ty, t, 0)
     let mut literals_only = t == types.STRING
     let mut joined = false
@@ -1047,6 +1047,7 @@ fn native_match(
     for k in check.low(arms) .. check.high(arms) {
         let arm = m.arms[k]
         let p = arm.pattern
+        let copied = native_copied(m, c, storage, arm)
         let pattern_ty = c.pat_ty[int.widen(p.index)]
         let through = held && pattern_ty != subject_ty
         let mapper = check.spelled(m, tok, "|")
@@ -1090,7 +1091,11 @@ fn native_match(
                         mut w,
                         sub,
                         v.id,
-                        c.pat_kind[int.widen(sub.index)] != patterns.P_BIND,
+                        if c.pat_kind[int.widen(sub.index)] == patterns.P_BIND {
+                            0
+                        } else {
+                            copied
+                        },
                         false,
                     )?
                 }
@@ -1125,13 +1130,10 @@ fn native_match(
             }
             native_test(m, c, ids, mut w, p, matched, next, x)?
             if !taking || arm.guard != None {
-                let snapshot_view = mutable
-                    && (
-                        types.lent_slot(c.tys, subject_ty)
-                            || types.lends_slot(c.tys, subject_ty)
-                            || types.has_view_field(m, c.tys, subject_ty)
-                    )
-                native_bind_pattern(m, c, ids, mut w, p, matched.id, mutable, snapshot_view)?
+                let snapshot_view = types.lent_slot(c.tys, subject_ty)
+                    || types.lends_slot(c.tys, subject_ty)
+                    || types.has_view_field(m, c.tys, subject_ty)
+                native_bind_pattern(m, c, ids, mut w, p, matched.id, copied, snapshot_view)?
             }
         }
         if let Some(g) = arm.guard {
@@ -1459,7 +1461,7 @@ fn native_causes(
     split(mut w, more, enter, done)
     start(mut w, enter, 0)
     let ptr = address_of(mut w, dst, child.row)
-    native_bind_pattern(m, c, ids, mut w, p, ptr, false, false)?
+    native_bind_pattern(m, c, ids, mut w, p, ptr, 0, false)?
     let outer = w.iteration
     let held = list.len(w.owned_text)
     w
@@ -1607,7 +1609,7 @@ fn native_each(
     if consuming {
         native_take_parts(m, c, ids, mut w, p, el, body, KeepRest)?
     } else {
-        native_bind_pattern(m, c, ids, mut w, p, el, false, false)?
+        native_bind_pattern(m, c, ids, mut w, p, el, 0, false)?
     }
     w
         .iteration = Some(Iteration(
@@ -1707,6 +1709,9 @@ fn native_alias(
 ) -> bool {
     let left: u64 = int.widen(native_root(m, c, a))
     let right: u64 = int.widen(native_root(m, c, b))
+    if native_root(m, c, a) == check.NONE {
+        return true
+    }
     if left != right {
         // Two pattern bindings may project the same boxed payload.
         if left >= list.len(c.local_ty)
@@ -1771,20 +1776,160 @@ fn native_changes(
             }
             false
         },
+        Moved(operand: b, mode: mode, ..) => {
+            (mode == source.syntax.MUT || mode == source.syntax.TAKE)
+                && native_alias(m, c, place, b)
+                || native_changes(m, c, place, b)
+        },
+        Interval(low: a, high: b, ..) => {
+            native_changes(m, c, place, a) || native_changes(m, c, place, b)
+        },
+        While(condition: a, body: b, limit: limit, ..) => {
+            native_changes(m, c, place, a)
+                || native_changes(m, c, place, b)
+                || limit != None && native_changes(m, c, place, option.unwrap(limit))
+        },
+        Loop(body: b, limit: limit, ..) => {
+            native_changes(m, c, place, b)
+                || limit != None && native_changes(m, c, place, option.unwrap(limit))
+        },
+        For(iter: r, body: b, token: token, ..) => {
+            check.spelled(m, token + 1, "take") && native_alias(m, c, place, r)
+                || native_changes(m, c, place, r)
+                || native_changes(m, c, place, b)
+        },
+        Match(subject: v, arms: arms, ..) => {
+            if native_changes(m, c, place, v)
+                || lower.native_arms_change(m, c, arms) && native_alias(m, c, place, v) {
+                return true
+            }
+            for k in check.low(arms) .. check.high(arms) {
+                if native_changes(m, c, place, m.arms[k].body)
+                    || m.arms[k].guard != None
+                        && native_changes(m, c, place, option.unwrap(m.arms[k].guard)) {
+                    return true
+                }
+            }
+            false
+        },
         _ => true,
     }
 }
 
-fn native_borrowed_root(
+fn native_lent(c: check.Checked, ids: Indices, local: u32) -> bool {
+    int.widen(local) < list.len(c.local_view) && c.local_view[int.widen(local)]
+        || ir.map_contains(ids.lent_locals, local)
+}
+
+// What names the storage of `x`: the place itself, then what each borrowed name on the way
+// was lent from. Empty when nothing can change that storage while the function runs, and
+// none when what lent it is not known.
+fn native_storage(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> Option[List[source.syntax.ExprId]] {
+    let mut places: List[source.syntax.ExprId] = ir.empty_list()
+    let mut written = false
+    let mut at = x
+    loop {
+        ir.push(mut places, at)
+        let root = native_root(m, c, at)
+        if root == check.NONE {
+            return Some(places)
+        }
+        written = written || native_may_write(m, c, ids, at)
+        match ir.map_get(w.reads, root) {
+            Some(Some(from)) => {
+                at = from
+            },
+            None if native_lent(c, ids, root) => return None,
+            _ => {
+                return if written {
+                    Some(places)
+                } else {
+                    Some([])
+                }
+            }
+        }
+    }
+}
+
+// Whether `x` gives a value where it lies rather than one of its own.
+fn native_lies(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
     x: source.syntax.ExprId,
 ) -> bool {
-    let root: u64 = int.widen(native_root(m, c, x))
-    root >= list.len(c.local_view)
-        || c.local_view[root]
-        || ir.map_contains(ids.lent_locals, ir.narrow(root))
+    if passing_place(m, c, ids, x) {
+        return true
+    }
+    match ir.map_get(w.reads, native_root(m, c, x)) {
+        Some(Some(_)) => true,
+        _ => false,
+    }
+}
+
+const EVERY_SIZE: u64 = 0xffffffffffffffff
+
+// The widest part of a matched place that an arm must copy. Two words cost less to copy than
+// to read again, and a wider part stays where it is unless the arm may change it.
+fn native_copied(
+    m: source.syntax.Module,
+    c: check.Checked,
+    storage: Option[List[source.syntax.ExprId]],
+    arm: source.syntax.Arm,
+) -> u64 {
+    if !pattern_has_bindings(m, c, arm.pattern) {
+        return 0
+    }
+    let Some(places) = view storage else {
+        return EVERY_SIZE
+    }
+    if list.is_empty(places) {
+        return 0
+    }
+    for place in places {
+        if native_changes(m, c, place, arm.body) {
+            return EVERY_SIZE
+        }
+        if let Some(g) = arm.guard {
+            if native_changes(m, c, place, g) {
+                return EVERY_SIZE
+            }
+        }
+    }
+    16
+}
+
+// Whether a let must copy the plain value `x` gives where it lies. A value read through
+// something without a name may end with the statement.
+fn native_let_copies(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    size: u64,
+    stmt: u64,
+    end: u64,
+    tail: Option[source.syntax.ExprId],
+) -> bool {
+    let Some(places) = native_storage(m, c, ids, w, x) else {
+        return true
+    }
+    for place in places {
+        if size <= 16
+            || native_root(m, c, place) == check.NONE
+            || native_binding_changes(m, c, place, stmt, end, tail) {
+            return true
+        }
+    }
+    false
 }
 
 fn native_may_write(
@@ -1928,7 +2073,7 @@ fn native_take_parts(
     let ty = c.pat_ty[i]
     let kind = c.pat_kind[i]
     if !types.owns(m, c.tys, c.field_ty, ty, 0) {
-        return native_bind_pattern(m, c, ids, mut w, p, value, false, false)
+        return native_bind_pattern(m, c, ids, mut w, p, value, 0, false)
     }
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
@@ -2133,7 +2278,7 @@ fn native_take_parts(
                 }
                 let v = get_field(c, ids, mut w, at, arm, ir.narrow(k), actual)?
                 if types.lent_slot(c.tys, child) || view_part(m, c, ty, arm, ir.narrow(k)) {
-                    native_bind_pattern(m, c, ids, mut w, part, v, false, false)?
+                    native_bind_pattern(m, c, ids, mut w, part, v, 0, false)?
                 } else {
                     native_take_parts(m, c, ids, mut w, part, v, body, release_rest)?
                 }
