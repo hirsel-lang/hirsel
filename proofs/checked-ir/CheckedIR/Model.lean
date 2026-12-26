@@ -281,6 +281,7 @@ structure EvidenceBundle where
   format : String
   request : Nat
   target : String
+  abi : String
   backend : String
   memberSchema : Nat
   build : BuildMeta

@@ -4,6 +4,9 @@ import CheckedIR.Json
 namespace CheckedIR
 namespace Decode
 
+private def evidenceTarget := "x86_64-unknown-linux-gnu"
+private def evidenceAbi := "hirsel-x86-64-v1"
+
 private def asObj : JsonVal → Except String (List (String × JsonVal))
   | .obj fs => .ok fs
   | _ => .error "expected JSON object"
@@ -361,6 +364,12 @@ def decodeEvidence (raw : String) : Except String EvidenceBundle := do
   let fmt ← reqStr fs "format"
   if fmt != "hirsel.evidence.v2" then
     .error s!"unsupported evidence format `{fmt}`"
+  let target ← reqStr fs "target"
+  if target != evidenceTarget then
+    .error s!"unsupported evidence target `{target}`"
+  let abi ← reqStr fs "abi"
+  if abi != evidenceAbi then
+    .error s!"unsupported evidence ABI `{abi}`"
   let backend ← reqStr fs "backend"
   if backend != "direct" then
     .error s!"unsupported backend `{backend}`"
@@ -368,7 +377,8 @@ def decodeEvidence (raw : String) : Except String EvidenceBundle := do
   .ok {
     format := fmt
     request := ← reqNat fs "request"
-    target := ← reqStr fs "target"
+    target := target
+    abi := abi
     backend := backend
     memberSchema := ← reqNat fs "member_schema"
     build := ← decodeBuild (← req fs "build")

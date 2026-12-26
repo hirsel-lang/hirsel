@@ -15,17 +15,19 @@ private def fields (relink : String) (compiled reused imageBytes : Nat) (sha : S
    ("image_bytes", s!"{imageBytes}"), ("image_sha256", s!"\"{sha}\""), ("text_offset", "15"),
    ("text_bytes", "16"), ("prefix_bytes", "17")]
 
-private def text (build : List (String × String)) (format : String := "hirsel.evidence.v2") :
+private def text (build : List (String × String)) (format : String := "hirsel.evidence.v2")
+    (target : String := "x86_64-unknown-linux-gnu") (abi : String := "hirsel-x86-64-v1") :
     String :=
   let body := String.intercalate "," (build.map fun (k, v) => s!"\"{k}\":{v}")
-  s!"\{\"format\":\"{format}\",\"request\":7,\"target\":\"t\",\"backend\":\"direct\"," ++
+  s!"\{\"format\":\"{format}\",\"request\":7,\"target\":\"{target}\",\"abi\":\"{abi}\",\"backend\":\"direct\"," ++
     s!"\"member_schema\":8,\"build\":\{{body}},\"definitions\":[]}"
 
 private def bundle (relink : String) (compiled reused imageBytes : Nat) (sha : String) :
     EvidenceBundle where
   format := "hirsel.evidence.v2"
   request := 7
-  target := "t"
+  target := "x86_64-unknown-linux-gnu"
+  abi := "hirsel-x86-64-v1"
   backend := "direct"
   memberSchema := 8
   build := {
@@ -46,6 +48,11 @@ private def edited := fields "repaired" 1 11 91 "ab"
 #guard (Decode.decodeEvidence (text warm)).toOption = some (bundle "repaired" 2 10 90 "aa")
 #guard warm.all fun field => refused (Decode.decodeEvidence (text (warm.filter (· != field))))
 #guard refused (Decode.decodeEvidence (text warm "hirsel.evidence.v3"))
+#guard refused (Decode.decodeEvidence (text warm "hirsel.evidence.v2" "aarch64-unknown-linux-gnu"))
+#guard refused (Decode.decodeEvidence (text warm "hirsel.evidence.v2" "x86_64-unknown-linux-gnu" "hirsel-x86-64-v2"))
+#guard refused (Decode.decodeInst (.obj [("kind", .str "binary"), ("op", .str "future")]))
+#guard refused (Decode.decodeInst (.obj [("kind", .str "unsupported")]))
+#guard refused (Decode.decodeEvidence "{\"format\":\"hirsel.evidence.v2\"")
 
 /-- An image is given here by its length and SHA-256. -/
 private def measure : Measure (Nat × String) := ⟨(·.1), (·.2)⟩
