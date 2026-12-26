@@ -5,6 +5,12 @@ pub type SpkiRange {
     end: u64
 }
 
+pkg type ParsedSpki =
+    SpkiP256(SpkiRange)
+    | SpkiP384(SpkiRange)
+    | SpkiEd25519(SpkiRange)
+    | SpkiRsa(n: SpkiRange, e: SpkiRange)
+
 type Body {
     start: u64,
     end: u64
@@ -187,54 +193,114 @@ fn subject_dns_names(data: Bytes, mut out: List[String]) -> Result[(), ()] {
     Ok(())
 }
 
+fn positive_integer(data: Bytes, mut at: u64, end: u64) -> Result[SpkiRange, ()] noalloc {
+    let n = field(data, mut at, end, 0x02)?
+    if n.start == n.end || data[n.start] >= 128 {
+        return Error(())
+    }
+    if data[n.start] != 0 {
+        return Ok(SpkiRange(start: n.start, end: n.end))
+    }
+    if n.end - n.start < 2 || data[n.start + 1] < 128 {
+        return Error(())
+    }
+    Ok(SpkiRange(start: n.start + 1, end: n.end))
+}
+
+fn shift_range(range: SpkiRange, base: u64) -> SpkiRange noalloc {
+    SpkiRange(start: range.start + base, end: range.end + base)
+}
+
+pkg fn parse_spki(spki_body: Bytes) -> Option[ParsedSpki] noalloc {
+    let end = list.len(spki_body)
+    let mut at = 0u64
+    let Ok(algorithm) = field(spki_body, mut at, end, 0x30) else {
+        return None
+    }
+    let Ok(bits) = field(spki_body, mut at, end, 0x03) else {
+        return None
+    }
+    if at != end || bits.start == bits.end || spki_body[bits.start] != 0 {
+        return None
+    }
+    let identifiers = body(spki_body, algorithm)
+    if identifiers == b"\x06\x03\x2b\x65\x70" {
+        if bits.end - bits.start != 33 {
+            return None
+        }
+        return Some(SpkiEd25519(SpkiRange(start: bits.start + 1, end: bits.end)))
+    }
+    if identifiers
+        == b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07" {
+        if bits.end - bits.start != 66 || spki_body[bits.start + 1] != 4 {
+            return None
+        }
+        return Some(SpkiP256(SpkiRange(start: bits.start + 1, end: bits.end)))
+    }
+    if identifiers == b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22" {
+        if bits.end - bits.start != 98 || spki_body[bits.start + 1] != 4 {
+            return None
+        }
+        return Some(SpkiP384(SpkiRange(start: bits.start + 1, end: bits.end)))
+    }
+    if identifiers != b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00" {
+        return None
+    }
+    at = bits.start + 1
+    let Ok(key) = field(spki_body, mut at, bits.end, 0x30) else {
+        return None
+    }
+    if at != bits.end {
+        return None
+    }
+    at = key.start
+    let Ok(n) = positive_integer(spki_body, mut at, key.end) else {
+        return None
+    }
+    let Ok(e) = positive_integer(spki_body, mut at, key.end) else {
+        return None
+    }
+    let n_len = n.end - n.start
+    let e_len = e.end - e.start
+    if at != key.end
+        || n_len < 256
+        || n_len > 1024
+        || (n_len == 256 && spki_body[n.start] < 128)
+        || (spki_body[n.end - 1] & 1) == 0
+        || (spki_body[e.end - 1] & 1) == 0
+        || (e_len == 1 && spki_body[e.start] < 3) {
+        return None
+    }
+    Some(SpkiRsa(n, e))
+}
+
+pkg fn parse_cert_spki(der: Bytes) -> Option[ParsedSpki] noalloc {
+    let Ok(parsed) = fields(der) else {
+        return None
+    }
+    let spki = parsed.spki
+    let key = parse_spki(body(der, spki))?
+    Some(
+        match key {
+            SpkiP256(r) => SpkiP256(shift_range(r, spki.start)),
+            SpkiP384(r) => SpkiP384(shift_range(r, spki.start)),
+            SpkiEd25519(r) => SpkiEd25519(shift_range(r, spki.start)),
+            SpkiRsa(n, e) => SpkiRsa(n: shift_range(n, spki.start), e: shift_range(e, spki.start)),
+        },
+    )
+}
+
 fn read_spki(data: Bytes) -> Result[PublicKey, ()] {
     let spki = fields(data)?.spki
     read_spki_value(body(data, spki))
 }
 
 fn read_spki_value(spki: Bytes) -> Result[PublicKey, ()] {
-    let end = list.len(spki)
-    let mut at = 0u64
-    let algorithm = field(spki, mut at, end, 0x30)?
-    let bits = field(spki, mut at, end, 0x03)?
-    if at != end {
-        return Error(())
-    }
-    // DER for id-ecPublicKey followed by a namedCurve OID.
-    let identifiers = list.slice(spki, algorithm.start, algorithm.end)
-    // RFC 8410 §4. Parameters must be absent.
-    if identifiers == b"\x06\x03\x2b\x65\x70" {
-        if bits.end - bits.start != 33 || spki[bits.start] != 0 {
-            return Error(())
-        }
-        let mut key: Bytes = list.with_capacity(32)
-        list.append(mut key, list.slice(spki, bits.start + 1, bits.end))
-        return Ok(Ed25519(take key))
-    }
-    let size = if list.compare_bytes(
-        identifiers,
-        b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07",
-    )
-        == Equal {
-        65u64
-    } else if list.compare_bytes(
-        identifiers,
-        b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22",
-    )
-        == Equal {
-        97u64
-    } else {
-        return Error(())
-    }
-    if bits.end - bits.start != size + 1 || spki[bits.start] != 0 || spki[bits.start + 1] != 4 {
-        return Error(())
-    }
-    let mut point: Bytes = list.with_capacity(size)
-    list.append(mut point, list.slice(spki, bits.start + 1, bits.end))
-    if size == 65 {
-        Ok(P256(take point))
-    } else {
-        Ok(P384(take point))
+    match parse_spki(spki) {
+        Some(SpkiP256(r)) => Ok(P256(clone(list.slice(spki, r.start, r.end)))),
+        Some(SpkiP384(r)) => Ok(P384(clone(list.slice(spki, r.start, r.end)))),
+        Some(SpkiEd25519(r)) => Ok(Ed25519(clone(list.slice(spki, r.start, r.end)))),
+        _ => Error(()),
     }
 }
 
@@ -528,7 +594,12 @@ fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions
     Ok(found)
 }
 
-fn verify_signature_spki(der: Bytes, cert: Fields, issuer_spki: Bytes, allow_rsa: bool) -> bool {
+fn verify_signature_spki(
+    der: Bytes,
+    cert: Fields,
+    issuer_spki: Bytes,
+    allow_rsa: bool,
+) -> bool noalloc {
     if body(der, cert.signed_algorithm) != body(der, cert.algorithm)
         || cert.signature.end - cert.signature.start < 2
         || der[cert.signature.start] != 0 {
@@ -537,35 +608,59 @@ fn verify_signature_spki(der: Bytes, cert: Fields, issuer_spki: Bytes, allow_rsa
     let algorithm = body(der, cert.algorithm)
     let msg = body(der, cert.tbs)
     let sig = list.slice(der, cert.signature.start + 1, cert.signature.end)
-    let parsed = match read_spki_value(issuer_spki) {
-        Ok(take key) => take key,
-        Error(_) => Invalid,
+    let Some(parsed) = parse_spki(issuer_spki) else {
+        return false
     }
     match parsed {
-        P256(point) => if algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" {
-            p256.verify_der(point, msg, sig)
-        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03" {
-            p256.verify_der_sha384(point, msg, sig)
-        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04" {
-            p256.verify_der_sha512(point, msg, sig)
-        } else {
-            false
+        SpkiP256(r) => {
+            let point = list.slice(issuer_spki, r.start, r.end)
+            if algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" {
+                p256.verify_der(point, msg, sig)
+            } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03" {
+                p256.verify_der_sha384(point, msg, sig)
+            } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04" {
+                p256.verify_der_sha512(point, msg, sig)
+            } else {
+                false
+            }
         },
-        P384(point) => if algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03" {
-            p384.verify_der(point, msg, sig)
-        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" {
-            p384.verify_der_sha256(point, msg, sig)
-        } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04" {
-            p384.verify_der_sha512(point, msg, sig)
-        } else {
-            false
+        SpkiP384(r) => {
+            let point = list.slice(issuer_spki, r.start, r.end)
+            if algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03" {
+                p384.verify_der(point, msg, sig)
+            } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02" {
+                p384.verify_der_sha256(point, msg, sig)
+            } else if allow_rsa && algorithm == b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04" {
+                p384.verify_der_sha512(point, msg, sig)
+            } else {
+                false
+            }
         },
-        Ed25519(key) => algorithm == b"\x06\x03\x2b\x65\x70" && ed25519.verify(key, msg, sig),
-        Invalid => allow_rsa && rsa_signature(issuer_spki, algorithm, msg, sig),
+        SpkiEd25519(r) => {
+            let key = list.slice(issuer_spki, r.start, r.end)
+            algorithm == b"\x06\x03\x2b\x65\x70" && ed25519.verify(key, msg, sig)
+        },
+        SpkiRsa(
+            n,
+            e,
+        ) => allow_rsa
+            && rsa_signature(
+                list.slice(issuer_spki, n.start, n.end),
+                list.slice(issuer_spki, e.start, e.end),
+                algorithm,
+                msg,
+                sig,
+            ),
     }
 }
 
-fn valid_signature(der: Bytes, cert: Fields, issuer: Bytes, ca: Fields, allow_rsa: bool) -> bool {
+fn valid_signature(
+    der: Bytes,
+    cert: Fields,
+    issuer: Bytes,
+    ca: Fields,
+    allow_rsa: bool,
+) -> bool noalloc {
     body(der, cert.issuer) == body(issuer, ca.subject)
         && verify_signature_spki(der, cert, body(issuer, ca.spki), allow_rsa)
 }

@@ -1207,79 +1207,6 @@ pub fn encode_certificate_verify(cv: CertificateVerify, mut out: Bytes) {
     push_vec16(mut out, cv.signature)
 }
 
-fn der_field(data: Bytes, mut at: u64, end: u64, tag: u8) -> Option[(u64, u64)] noalloc {
-    if end - at < 2 || data[at] != tag {
-        return None
-    }
-    let mut len: u64 = int.widen(data[at + 1])
-    at += 2
-    if len >= 128 {
-        let width = len - 128
-        if width == 0 || width > 8 || width > end - at || data[at] == 0 {
-            return None
-        }
-        len = 0
-        for i in at .. at + width {
-            len = (len << 8) | int.widen(data[i])
-        }
-        at += width
-        if len < 128 {
-            return None
-        }
-    }
-    if len > end - at {
-        return None
-    }
-    let s = at
-    at += len
-    Some((s, at))
-}
-
-fn der_pos_int(data: Bytes, mut at: u64, end: u64) -> Option[(u64, u64)] noalloc {
-    let (s, e) = der_field(data, mut at, end, 0x02)?
-    if s == e || data[s] >= 128 {
-        return None
-    }
-    if data[s] != 0 {
-        return Some((s, e))
-    }
-    if e - s < 2 || data[s + 1] < 128 {
-        return None
-    }
-    Some((s + 1, e))
-}
-
-fn rsa_spki(der: Bytes) -> Option[((u64, u64), (u64, u64))] {
-    let range = x509_key.spki_range(der)?
-    let mut at = range.start
-    let (ss, se) = der_field(der, mut at, range.end, 0x30)?
-    if at != range.end {
-        return None
-    }
-    at = ss
-    let (as_, ae) = der_field(der, mut at, se, 0x30)?
-    let (bs, be) = der_field(der, mut at, se, 0x03)?
-    if at != se
-        || bs == be
-        || der[bs] != 0
-        || list.slice(der, as_, ae) != b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00" {
-        return None
-    }
-    at = bs + 1
-    let (ks, ke) = der_field(der, mut at, be, 0x30)?
-    if at != be {
-        return None
-    }
-    at = ks
-    let n = der_pos_int(der, mut at, ke)?
-    let e = der_pos_int(der, mut at, ke)?
-    let (ns, ne) = n
-    if at != ke || ne - ns < 256 || (ne - ns == 256 && der[ns] < 128) {
-        return None
-    }
-    Some((n, e))
-}
-
 /// Build the RFC 8446 §4.4.3 CertificateVerify signed content.
 pub fn verify_content(transcript_digest: Bytes, is_server: bool) -> Bytes {
     let mut msg: Bytes = list.with_capacity(64 + 34 + list.len(transcript_digest))
@@ -1293,23 +1220,32 @@ pub fn verify_content(transcript_digest: Bytes, is_server: bool) -> Bytes {
     take msg
 }
 
-fn verify_cv_msg(leaf_der: Bytes, cv: CertificateVerify, msg: Bytes) -> bool {
-    match x509_key.read(leaf_der) {
-        P256(pt) => cv.scheme == SIG_ECDSA_P256_SHA256 && p256.verify_der(pt, msg, cv.signature),
-        P384(pt) => cv.scheme == SIG_ECDSA_P384_SHA384 && p384.verify_der(pt, msg, cv.signature),
-        Ed25519(key) => cv.scheme == SIG_ED25519 && ed25519.verify(key, msg, cv.signature),
-        Invalid => {
-            let Some(((ns, ne), (es, ee))) = rsa_spki(leaf_der) else {
-                return false
-            }
-            let n = list.slice(leaf_der, ns, ne)
-            let e = list.slice(leaf_der, es, ee)
+fn verify_cv_msg(leaf_der: Bytes, cv: CertificateVerify, msg: Bytes) -> bool noalloc {
+    let Some(parsed) = x509_key.parse_cert_spki(leaf_der) else {
+        return false
+    }
+    match parsed {
+        SpkiP256(
+            r,
+        ) => cv.scheme == SIG_ECDSA_P256_SHA256
+            && p256.verify_der(list.slice(leaf_der, r.start, r.end), msg, cv.signature),
+        SpkiP384(
+            r,
+        ) => cv.scheme == SIG_ECDSA_P384_SHA384
+            && p384.verify_der(list.slice(leaf_der, r.start, r.end), msg, cv.signature),
+        SpkiEd25519(
+            r,
+        ) => cv.scheme == SIG_ED25519
+            && ed25519.verify(list.slice(leaf_der, r.start, r.end), msg, cv.signature),
+        SpkiRsa(n, e) => {
+            let modulus = list.slice(leaf_der, n.start, n.end)
+            let exponent = list.slice(leaf_der, e.start, e.end)
             if cv.scheme == SIG_RSA_PSS_RSAE_SHA256 {
-                rsa.verify_pss_sha256(n, e, msg, cv.signature)
+                rsa.verify_pss_sha256(modulus, exponent, msg, cv.signature)
             } else if cv.scheme == SIG_RSA_PSS_RSAE_SHA384 {
-                rsa.verify_pss_sha384(n, e, msg, cv.signature)
+                rsa.verify_pss_sha384(modulus, exponent, msg, cv.signature)
             } else if cv.scheme == SIG_RSA_PSS_RSAE_SHA512 {
-                rsa.verify_pss_sha512(n, e, msg, cv.signature)
+                rsa.verify_pss_sha512(modulus, exponent, msg, cv.signature)
             } else {
                 false
             }
@@ -1353,36 +1289,53 @@ pub fn verify_certificate_verify(
     verify_cv_msg(leaf_der, cv, msg)
 }
 
-fn verify_ske_msg(leaf_der: Bytes, rsa_suite: bool, kx: ServerKeyExchange, msg: Bytes) -> bool {
+fn verify_ske_msg(
+    leaf_der: Bytes,
+    rsa_suite: bool,
+    kx: ServerKeyExchange,
+    msg: Bytes,
+) -> bool noalloc {
+    let Some(parsed) = x509_key.parse_cert_spki(leaf_der) else {
+        return false
+    }
     if rsa_suite {
-        let Some(((ns, ne), (es, ee))) = rsa_spki(leaf_der) else {
+        let SpkiRsa(n, e) = parsed else {
             return false
         }
-        let n = list.slice(leaf_der, ns, ne)
-        let e = list.slice(leaf_der, es, ee)
+        let modulus = list.slice(leaf_der, n.start, n.end)
+        let exponent = list.slice(leaf_der, e.start, e.end)
         return match kx.scheme {
-            0x0401 => rsa.verify_pkcs1_sha256(n, e, msg, kx.signature),
-            0x0501 => rsa.verify_pkcs1_sha384(n, e, msg, kx.signature),
-            0x0601 => rsa.verify_pkcs1_sha512(n, e, msg, kx.signature),
-            0x0804 => rsa.verify_pss_sha256(n, e, msg, kx.signature),
-            0x0805 => rsa.verify_pss_sha384(n, e, msg, kx.signature),
-            0x0806 => rsa.verify_pss_sha512(n, e, msg, kx.signature),
+            0x0401 => rsa.verify_pkcs1_sha256(modulus, exponent, msg, kx.signature),
+            0x0501 => rsa.verify_pkcs1_sha384(modulus, exponent, msg, kx.signature),
+            0x0601 => rsa.verify_pkcs1_sha512(modulus, exponent, msg, kx.signature),
+            0x0804 => rsa.verify_pss_sha256(modulus, exponent, msg, kx.signature),
+            0x0805 => rsa.verify_pss_sha384(modulus, exponent, msg, kx.signature),
+            0x0806 => rsa.verify_pss_sha512(modulus, exponent, msg, kx.signature),
             _ => false,
         }
     }
-    match x509_key.read(leaf_der) {
-        P256(pt) => match kx.scheme {
-            0x0403 => p256.verify_der(pt, msg, kx.signature),
-            0x0503 => p256.verify_der_sha384(pt, msg, kx.signature),
-            _ => false,
+    match parsed {
+        SpkiP256(r) => {
+            let pt = list.slice(leaf_der, r.start, r.end)
+            match kx.scheme {
+                0x0403 => p256.verify_der(pt, msg, kx.signature),
+                0x0503 => p256.verify_der_sha384(pt, msg, kx.signature),
+                _ => false,
+            }
         },
-        P384(pt) => match kx.scheme {
-            0x0403 => p384.verify_der_sha256(pt, msg, kx.signature),
-            0x0503 => p384.verify_der(pt, msg, kx.signature),
-            _ => false,
+        SpkiP384(r) => {
+            let pt = list.slice(leaf_der, r.start, r.end)
+            match kx.scheme {
+                0x0403 => p384.verify_der_sha256(pt, msg, kx.signature),
+                0x0503 => p384.verify_der(pt, msg, kx.signature),
+                _ => false,
+            }
         },
-        Ed25519(key) => kx.scheme == SIG_ED25519 && ed25519.verify(key, msg, kx.signature),
-        Invalid => false,
+        SpkiEd25519(r) => {
+            let key = list.slice(leaf_der, r.start, r.end)
+            kx.scheme == SIG_ED25519 && ed25519.verify(key, msg, kx.signature)
+        },
+        SpkiRsa(..) => false,
     }
 }
 

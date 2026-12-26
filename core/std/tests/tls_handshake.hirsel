@@ -2455,3 +2455,215 @@ fn handshake_fsm_matrix_tamper_sweep_and_extseen_overflow() {
         IllegalParameter,
     ))
 }
+
+fn der_tlv_hs(tag: u8, body: Bytes) -> Bytes {
+    let n = list.len(body)
+    let mut out: Bytes = list.with_capacity(n + 6)
+    list.push(mut out, tag)
+    if n < 128 {
+        list.push(mut out, int.truncate(n))
+    } else if n < 256 {
+        list.push(mut out, 0x81u8)
+        list.push(mut out, int.truncate(n))
+    } else {
+        list.push(mut out, 0x82u8)
+        list.push(mut out, int.truncate(n >> 8))
+        list.push(mut out, int.truncate(n))
+    }
+    list.append(mut out, body)
+    take out
+}
+
+fn der_uint_hs(raw: Bytes) -> Bytes {
+    let mut body: Bytes = list.with_capacity(list.len(raw) + 1)
+    if list.len(raw) > 0 && raw[0] >= 128u8 {
+        list.push(mut body, 0u8)
+    }
+    list.append(mut body, raw)
+    der_tlv_hs(0x02, body)
+}
+
+fn rsa_leaf_with_spki(spki_body: Bytes) -> Bytes {
+    let spki = der_tlv_hs(0x30, spki_body)
+    let mut tbs: Bytes = list.with_capacity(list.len(spki) + 16)
+    list.append(mut tbs, b"\x02\x01\x01\x30\x00\x30\x00\x30\x00\x30\x00")
+    list.append(mut tbs, spki)
+    let mut cert = der_tlv_hs(0x30, tbs)
+    list.append(mut cert, b"\x30\x00\x03\x01\x00")
+    der_tlv_hs(0x30, cert)
+}
+
+fn rsa_spki_body_hs(
+    alg_id: Bytes,
+    unused_bits: u8,
+    n_tlv: Bytes,
+    e_tlv: Bytes,
+    key_tail: Bytes,
+    bits_tail: Bytes,
+    spki_tail: Bytes,
+) -> Bytes {
+    let mut key_body: Bytes = list.with_capacity(
+        list.len(n_tlv) + list.len(e_tlv) + list.len(key_tail),
+    )
+    list.append(mut key_body, n_tlv)
+    list.append(mut key_body, e_tlv)
+    list.append(mut key_body, key_tail)
+    let key_seq = der_tlv_hs(0x30, key_body)
+    let mut bit_body: Bytes = list.with_capacity(1 + list.len(key_seq) + list.len(bits_tail))
+    list.push(mut bit_body, unused_bits)
+    list.append(mut bit_body, key_seq)
+    list.append(mut bit_body, bits_tail)
+    let mut out: Bytes = list.with_capacity(
+        list.len(alg_id) + list.len(bit_body) + list.len(spki_tail) + 12,
+    )
+    list.append(mut out, der_tlv_hs(0x30, alg_id))
+    list.append(mut out, der_tlv_hs(0x03, bit_body))
+    list.append(mut out, spki_tail)
+    take out
+}
+
+fn make_modulus(len: u64, msb: u8, lsb: u8) -> Bytes {
+    let mut m: Bytes = list.filled(len, 0u8)
+    m[0] = msb
+    m[len - 1] = lsb
+    take m
+}
+
+@test
+fn tls_rsa_spki_bounds_and_encoding_laws() {
+    let rsae = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"
+    let rsae_no_null = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+    let e_65537 = der_uint_hs(b"\x01\x00\x01")
+    let n_good = der_uint_hs(make_modulus(256, 0x80, 0x01))
+    let digest: Bytes = list.filled(32, 0x42u8)
+    let client_random: Bytes = list.filled(32, 0x11u8)
+    let server_random: Bytes = list.filled(32, 0x22u8)
+    let point: Bytes = list.filled(32, 0x33u8)
+
+    // >8192-bit RSA leaf (1025-byte odd modulus, e=65537) must be rejected early by ParsedSpki
+    // across TLS 1.3 CertificateVerify and TLS 1.2 ServerKeyExchange.
+    let n_8200 = der_uint_hs(make_modulus(1025, 0x80, 0x01))
+    let leaf_8200 = rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_8200, e_65537, b"", b"", b""))
+    assert(option.is_some(std.x509_key.spki_range(leaf_8200)))
+    assert(
+        match std.x509_key.read(leaf_8200) {
+            Invalid => true,
+            _ => false,
+        },
+    )
+    let sig_8200: Bytes = list.filled(1025, 0x01u8)
+    for scheme in [
+        std.tls_handshake.SIG_RSA_PSS_RSAE_SHA256,
+        std.tls_handshake.SIG_RSA_PSS_RSAE_SHA384,
+        std.tls_handshake.SIG_RSA_PSS_RSAE_SHA512,
+    ] {
+        let cv = std.tls_handshake.CertificateVerify(scheme, signature: clone(sig_8200))
+        assert(!std.tls_handshake.verify_certificate_verify(leaf_8200, cv, digest, true))
+        assert(!std.tls_handshake.verify_certificate_verify(leaf_8200, cv, digest, false))
+    }
+    for suite in [0xc02fu16, 0xc030u16, 0xcca8u16] {
+        for scheme in [0x0401u16, 0x0501u16, 0x0601u16, 0x0804u16, 0x0805u16, 0x0806u16] {
+            let kx = std.tls_handshake.ServerKeyExchange(
+                group: std.tls_record.GROUP_X25519,
+                point: clone(point),
+                scheme,
+                signature: clone(sig_8200),
+            )
+            assert(
+                !std.tls_handshake.verify_server_key_exchange(
+                    leaf_8200,
+                    suite,
+                    kx,
+                    client_random,
+                    server_random,
+                ),
+            )
+        }
+    }
+
+    // Class-level invalid RSA SPKI cases must all be rejected uniformly by TLS 1.3 CV & TLS 1.2 SKE.
+    let neg_n = der_tlv_hs(0x02, make_modulus(256, 0x80, 0x01))
+    let bad_leaves: List[Bytes] = [
+        // 2040-bit modulus (< 256 bytes)
+        rsa_leaf_with_spki(rsa_spki_body_hs(
+            rsae,
+            0,
+            der_uint_hs(make_modulus(255, 0x80, 0x01)),
+            e_65537,
+            b"",
+            b"",
+            b"",
+        )),
+        // 2047-bit modulus (256 bytes with MSB < 0x80)
+        rsa_leaf_with_spki(rsa_spki_body_hs(
+            rsae,
+            0,
+            der_uint_hs(make_modulus(256, 0x7f, 0x01)),
+            e_65537,
+            b"",
+            b"",
+            b"",
+        )),
+        // Even 2048-bit modulus
+        rsa_leaf_with_spki(rsa_spki_body_hs(
+            rsae,
+            0,
+            der_uint_hs(make_modulus(256, 0x80, 0x00)),
+            e_65537,
+            b"",
+            b"",
+            b"",
+        )),
+        // Exponent e = 1 (< 3)
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, der_uint_hs(b"\x01"), b"", b"", b"")),
+        // Even exponents e = 2 and e = 65536
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, der_uint_hs(b"\x02"), b"", b"", b"")),
+        rsa_leaf_with_spki(rsa_spki_body_hs(
+            rsae,
+            0,
+            n_good,
+            der_uint_hs(b"\x01\x00\x00"),
+            b"",
+            b"",
+            b"",
+        )),
+        // Zero exponent
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, b"\x02\x01\x00", b"", b"", b"")),
+        // Non-minimal DER integer for exponent
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, b"\x02\x02\x00\x03", b"", b"", b"")),
+        // Negative DER integer for modulus (missing leading 0x00)
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, neg_n, e_65537, b"", b"", b"")),
+        // Missing NULL parameter in rsaEncryption AlgorithmIdentifier
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae_no_null, 0, n_good, e_65537, b"", b"", b"")),
+        // Non-zero BIT STRING unused-bits byte
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 1, n_good, e_65537, b"", b"", b"")),
+        // Trailing byte inside RSAPublicKey, BIT STRING, or SPKI SEQUENCE
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, e_65537, b"\x05\x00", b"", b"")),
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, e_65537, b"", b"\x00", b"")),
+        rsa_leaf_with_spki(rsa_spki_body_hs(rsae, 0, n_good, e_65537, b"", b"", b"\x05\x00")),
+    ]
+    let sig_256: Bytes = list.filled(256, 0x01u8)
+    for bad in bad_leaves {
+        assert(option.is_some(std.x509_key.spki_range(bad)))
+        let cv = std.tls_handshake.CertificateVerify(
+            scheme: std.tls_handshake.SIG_RSA_PSS_RSAE_SHA256,
+            signature: clone(sig_256),
+        )
+        assert(!std.tls_handshake.verify_certificate_verify(bad, cv, digest, true))
+        let kx = std.tls_handshake.ServerKeyExchange(
+            group: std.tls_record.GROUP_X25519,
+            point: clone(point),
+            scheme: 0x0401,
+            signature: clone(sig_256),
+        )
+        assert(
+            !std.tls_handshake.verify_server_key_exchange(
+                bad,
+                0xc02f,
+                kx,
+                client_random,
+                server_random,
+            ),
+        )
+    }
+}
