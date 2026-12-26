@@ -1706,8 +1706,7 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
     ))
 }
 
-// PROG-9 version 3 path spelling and SEM-10 v3 structural schema. Reject
-// types that require a nominal schema instead of trusting an offered hash.
+// PROG-9 version 3 path spelling. SEM-10 definition paths omit the major.
 fn perm_owner(package: String, unit: String) -> String {
     let mut path: Bytes = []
     for b in string.as_bytes(package) {
@@ -1734,37 +1733,94 @@ fn perm_owner(package: String, unit: String) -> String {
     result.unwrap(string.from_utf8(take path))
 }
 
-// Resolve local, non-generic aliases before both identity and schema encoding.
+fn perm_decl(
+    m: source.syntax.Module,
+    unit: u32,
+    token: u32,
+) -> Result[Option[source.syntax.Symbol], String] {
+    let mut found: Option[source.syntax.Symbol] = None
+    if let Some(rows) = source.syntax.named(m, token) {
+        for row in rows {
+            if row.unit == unit
+                && (
+                    row.kind == source.syntax.RECORD_NAME
+                        || row.kind == source.syntax.SUM_NAME
+                        || row.kind == source.syntax.ALIAS_NAME
+                ) {
+                if option.is_some(found) {
+                    return Error("ambiguous permission type")
+                }
+                found = Some(row)
+            }
+        }
+    }
+    Ok(found)
+}
+
+// Resolve aliases in their defining module. A declaration hides a prelude
+// spelling even when the declaration cannot supply a codec.
 fn perm_resolve(
     m: source.syntax.Module,
     t: source.syntax.TypeId,
     unit: u32,
-) -> Result[source.syntax.TypeId, String] {
+) -> Result[(source.syntax.TypeId, u32, Option[source.syntax.Symbol]), String] {
     let mut id = t
+    let mut home = unit
     for _ in 0u64 .. 64 {
-        let source.syntax.Named(name: n, args: args) = source.syntax.type_expr_of(m, id) else {
-            return Ok(id)
+        let (target, token, args) = match source.syntax.type_expr_of(m, id) {
+            Named(name: n, args: a) => (home, n, a),
+            Qualified(module: q, name: n, args: a) => {
+                let mut path = perm_token(m, q)
+                let mut i = q + 2
+                while i < n {
+                    string.push(mut path, ".\(perm_token(m, i))")
+                    i += 2
+                }
+                if path == "store" || path == "runner" {
+                    return Ok((id, home, None))
+                }
+                let Some(u) = map.get(m.paths.names, path) else {
+                    return Error("unknown permission type module")
+                }
+                (u, n, a)
+            },
+            _ => return Ok((id, home, None)),
         }
-        let name = perm_token(m, n)
-        let mut found = false
-        for a in m.aliases {
-            if a.unit != unit || perm_token(m, a.name) != name {
-                continue
+        let Some(row) = perm_decl(m, target, token)? else {
+            if let source.syntax.Qualified(..) = source.syntax.type_expr_of(m, id) {
+                return Error("unknown qualified permission type")
             }
-            if found || a.generics.len != 0 || args.len != 0 {
-                return Error("unsupported permission alias")
-            }
-            found = true
-            id = a.ty
+            return Ok((id, home, None))
         }
-        if !found {
-            if perm_declares(m, unit, name) {
-                return Error("unresolved permission type")
-            }
-            return Ok(id)
+        let i = int.widen::[u32, u64](row.row)
+        let (visibility, generics) = if row.kind == source.syntax.ALIAS_NAME {
+            (m.aliases[i].visibility, m.aliases[i].generics)
+        } else if row.kind == source.syntax.RECORD_NAME {
+            (m.records[i].visibility, m.records[i].generics)
+        } else {
+            (m.sums[i].visibility, m.sums[i].generics)
         }
+        if home != target && visibility == source.syntax.MODULE {
+            return Error("inaccessible permission type")
+        }
+        if generics.len != 0 || args.len != 0 {
+            return Error("unsupported generic permission type")
+        }
+        if row.kind != source.syntax.ALIAS_NAME {
+            return Ok((id, target, Some(row)))
+        }
+        id = m.aliases[i].ty
+        home = target
     }
     Error("cyclic permission alias")
+}
+
+fn perm_nominal_name(m: source.syntax.Module, row: source.syntax.Symbol) -> String {
+    if row.kind == source.syntax.RECORD_NAME {
+        perm_token(m, m.records[int.widen(row.row)].name)
+    } else {
+        perm_token(m, m.sums[int.widen(row.row)].name)
+    }
 }
 
 fn perm_type(
@@ -1776,8 +1832,15 @@ fn perm_type(
     if depth > 64 {
         return Error("permission type nesting")
     }
-    let (mut text, args) = match source.syntax.type_expr_of(m, perm_resolve(m, t, unit)?) {
+    let (id, home, nominal) = perm_resolve(m, t, unit)?
+    if let Some(row) = nominal {
+        let u = view m.units[int.widen(home)]
+        let owner = perm_owner(m.packages[int.widen(u.package)].id, u.name)
+        return Ok("\(owner)/\(perm_nominal_name(m, row))")
+    }
+    let (mut text, args) = match source.syntax.type_expr_of(m, id) {
         UnitType(..) => return Ok("()"),
+        TupleType(items: a, ..) => ("", a),
         Qualified(module: q, name: n, args: a) => {
             let module = perm_token(m, q)
             let name = perm_token(m, n)
@@ -1786,7 +1849,9 @@ fn perm_type(
             }
             let known = module == "store"
                 && (
-                    (name == "Tx" || name == "Error") && a.len == 0 || name == "Table" && a.len == 2
+                    (name == "Tx" || name == "Error") && a.len == 0
+                        || name == "Table" && a.len == 2
+                        || name == "SeqTable" && a.len == 1
                 )
                 || module == "runner"
                     && (name == "Answer" && a.len == 1 || name == "TriggerContext" && a.len == 0)
@@ -1820,28 +1885,51 @@ fn perm_type(
                     | "Map" => "core@1/core/\(name)",
                 _ => return Error("unresolved permission type"),
             }
+            perm_arity(name, a)?
             (take base, a)
         },
         _ => return Error("unsupported operation identity"),
     }
+    let tuple = string.is_empty(text)
     for i in 0u32 .. args.len {
         string.push(
             mut text,
-            if i == 0 {
-                "["
-            } else {
+            if i != 0 {
                 ","
+            } else if tuple {
+                "("
+            } else {
+                "["
             },
         )
         string.push(
             mut text,
-            perm_type(m, m.type_args[int.widen(args.start + i)], unit, depth + 1)?,
+            perm_type(m, m.type_args[int.widen(args.start + i)], home, depth + 1)?,
         )
     }
     if args.len > 0 {
-        string.push(mut text, "]")
+        string.push(
+            mut text,
+            if tuple {
+                ")"
+            } else {
+                "]"
+            },
+        )
     }
     Ok(take text)
+}
+
+fn perm_arity(name: String, args: source.syntax.Range) -> Result[(), String] {
+    let arity: u32 = match name {
+        "List" | "Option" => 1,
+        "Map" | "Result" => 2,
+        _ => 0
+    }
+    if args.len != arity {
+        return Error("invalid permission type arguments")
+    }
+    Ok(())
 }
 
 pub fn perm_identity(
@@ -1862,13 +1950,21 @@ pub fn perm_identity(
             string.push(mut text, ",")
         }
         let param = m.params[int.widen(f.params.start + i)]
-        if param.mode == source.syntax.MUT {
-            string.push(mut text, "mut ")
+        let ty = perm_type(m, param.ty, f.unit, 0)?
+        if param.mode != source.syntax.PLAIN {
+            string.push(
+                mut text,
+                match param.mode {
+                    _ if param.mode == source.syntax.MUT => "mut",
+                    _ if param.mode == source.syntax.TAKE => "take",
+                    _ => return Error("unsupported operation mode"),
+                },
+            )
+            if !string.starts_with(ty, "(") {
+                string.push(mut text, " ")
+            }
         }
-        if param.mode == source.syntax.TAKE {
-            string.push(mut text, "take ")
-        }
-        string.push(mut text, perm_type(m, param.ty, f.unit, 0)?)
+        string.push(mut text, ty)
     }
     string.push(mut text, ")")
     if f.waits {
@@ -1890,18 +1986,125 @@ pub fn perm_identity(
     Ok(take identity)
 }
 
-fn perm_schema(
+type PermDefinitions {
+    indices: Map[String, u64],
+    bodies: List[Bytes],
+}
+
+fn perm_codec_bound(m: source.syntax.Module, bounds: source.syntax.Range) -> bool {
+    for k in 0u32 .. bounds.len {
+        let t = m.type_args[int.widen(bounds.start + k)]
+        if let source.syntax.Named(name: n, ..) = source.syntax.type_expr_of(m, t) {
+            if perm_token(m, n) == "codec" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn perm_schema_name(mut out: Bytes, name: String) {
+    put_le32(mut out, string.byte_len(name))
+    list.append(mut out, string.as_bytes(name))
+}
+
+fn perm_definition(
+    m: source.syntax.Module,
+    row: source.syntax.Symbol,
+    mut defs: PermDefinitions,
+    depth: u64,
+) -> Result[u64, String] {
+    let u = view m.units[int.widen(row.unit)]
+    let package = view m.packages[int.widen(u.package)].id
+    let path = match string.rsplit_once(package, "@") {
+        Some((base, _)) => "\(base).\(u.name).\(perm_nominal_name(m, row))",
+        None => "\(package).\(u.name).\(perm_nominal_name(m, row))",
+    }
+    if let Some(i) = map.get(defs.indices, path) {
+        return Ok(i)
+    }
+    // Reserve the reference before walking the body, including recursive fields.
+    let index = list.len(defs.bodies)
+    map.insert(mut defs.indices, clone(path), index)
+    list.push(mut defs.bodies, [])
+    let mut body: Bytes = []
+    perm_schema_name(mut body, path)
+    put_le32(mut body, 0)
+    if row.kind == source.syntax.RECORD_NAME {
+        let r = m.records[int.widen(row.row)]
+        if !perm_codec_bound(m, r.bounds) || option.is_some(r.via) || r.removed_fields.len != 0 {
+            return Error("unsupported permission record codec \(path)")
+        }
+        list.push(mut body, 0)
+        put_le32(mut body, int.widen(r.fields.len))
+        for i in 0u32 .. r.fields.len {
+            let field = m.fields[int.widen(r.fields.start + i)]
+            list.push(mut body, 0)
+            perm_schema_name(mut body, perm_token(m, field.name))
+            perm_schema_type(m, field.ty, row.unit, mut defs, mut body, depth + 1)?
+        }
+    } else {
+        let s = m.sums[int.widen(row.row)]
+        if !perm_codec_bound(m, s.bounds) || option.is_some(s.via) {
+            return Error("unsupported permission sum codec \(path)")
+        }
+        list.push(mut body, 1)
+        put_le32(mut body, int.widen(s.variants.len))
+        for i in 0u32 .. s.variants.len {
+            let v = m.variants[int.widen(s.variants.start + i)]
+            let named = v.fields.len != 0
+                && m.fields[int.widen(v.fields.start)].name != source.syntax.NO_TOKEN
+            let mut tag: u8 = if named {
+                2
+            } else {
+                0
+            }
+            if v.removed != source.syntax.NO_TOKEN {
+                tag += 1
+            }
+            list.push(mut body, tag)
+            perm_schema_name(mut body, perm_token(m, v.name))
+            put_le32(mut body, int.widen(v.fields.len))
+            for j in 0u32 .. v.fields.len {
+                let field = m.fields[int.widen(v.fields.start + j)]
+                if named {
+                    perm_schema_name(mut body, perm_token(m, field.name))
+                }
+                perm_schema_type(m, field.ty, row.unit, mut defs, mut body, depth + 1)?
+            }
+        }
+    }
+    defs.bodies[index] = take body
+    Ok(index)
+}
+
+fn perm_schema_type(
     m: source.syntax.Module,
     t: source.syntax.TypeId,
     unit: u32,
+    mut defs: PermDefinitions,
     mut out: Bytes,
     depth: u64,
 ) -> Result[(), String] {
     if depth > 64 {
         return Error("permission schema nesting")
     }
-    match source.syntax.type_expr_of(m, perm_resolve(m, t, unit)?) {
-        UnitType(..) => list.push(mut out, 0),
+    let (id, home, nominal) = perm_resolve(m, t, unit)?
+    if let Some(row) = nominal {
+        list.push(mut out, 19)
+        put_le32(mut out, perm_definition(m, row, mut defs, depth)?)
+        return Ok(())
+    }
+    let args = match source.syntax.type_expr_of(m, id) {
+        UnitType(..) => {
+            list.push(mut out, 0)
+            return Ok(())
+        },
+        TupleType(items: a, ..) => {
+            list.push(mut out, 18)
+            put_le32(mut out, int.widen(a.len))
+            a
+        },
         Named(name: n, args: a) => {
             let name = perm_token(m, n)
             let tag: u8 = match name {
@@ -1925,31 +2128,188 @@ fn perm_schema(
                 "Never" => 20,
                 _ => return Error("unsupported static operation schema"),
             }
-            let arity: u32 = match name {
-                "List" | "Option" => 1,
-                "Map" | "Result" => 2,
-                _ => 0
-            }
-            if a.len != arity {
-                return Error("invalid permission type arguments")
-            }
+            perm_arity(name, a)?
             list.push(mut out, tag)
             if name == "Bytes" {
                 list.push(mut out, 3)
             }
-            for i in 0u32 .. a.len {
-                perm_schema(m, m.type_args[int.widen(a.start + i)], unit, mut out, depth + 1)?
-            }
+            a
         },
         _ => return Error("unsupported static operation schema"),
     }
+    for i in 0u32 .. args.len {
+        perm_schema_type(
+            m,
+            m.type_args[int.widen(args.start + i)],
+            home,
+            mut defs,
+            mut out,
+            depth + 1,
+        )?
+    }
     Ok(())
+}
+
+fn perm_schema(
+    m: source.syntax.Module,
+    t: source.syntax.TypeId,
+    unit: u32,
+) -> Result[Bytes, String] {
+    let mut defs = PermDefinitions(indices: map.new(), bodies: [])
+    let mut root: Bytes = []
+    perm_schema_type(m, t, unit, mut defs, mut root, 0)?
+    let mut schema: Bytes = [3]
+    put_le32(mut schema, list.len(defs.bodies))
+    for body in defs.bodies {
+        list.append(mut schema, body)
+    }
+    list.append(mut schema, root)
+    Ok(take schema)
+}
+
+fn perm_store_signature(
+    m: source.syntax.Module,
+    op: source.syntax.Function,
+    tables: String,
+    write: bool,
+    caller: bool,
+    participating: bool,
+) -> Result[(), String] {
+    let count: u32 = if participating {
+        6
+    } else if caller {
+        4
+    } else {
+        3
+    }
+    if op.params.len != count || op.waits {
+        return Error("invalid store operation signature")
+    }
+    let at = int.widen::[u32, u64](op.params.start)
+    let tx = m.params[at]
+    let h = m.params[at + 1]
+    let tx_mode = if write {
+        source.syntax.MUT
+    } else {
+        source.syntax.PLAIN
+    }
+    if tx.mode != tx_mode
+        || perm_type(m, tx.ty, op.unit, 0)? != "store@1/store/Tx"
+        || h.mode != source.syntax.PLAIN
+        || perm_type(m, h.ty, op.unit, 0)? != tables
+        || m.params[at + int.widen(count) - 1].mode != source.syntax.TAKE {
+        return Error("store operation does not match Registry")
+    }
+    if caller {
+        let c = m.params[at + 2]
+        if c.mode != source.syntax.PLAIN
+            || perm_type(m, c.ty, op.unit, 0)? != "store@1/store/Caller" {
+            return Error("invalid store operation caller")
+        }
+    }
+    Ok(())
+}
+
+// The SlotSchema fields in Runner's Describe frame. The SlotKind tag is a u32.
+type PermSlot: codec {
+    name: String,
+    kind: u32,
+    key: Bytes,
+    key_json: Bytes,
+    value: Bytes,
+    disclosed: bool,
+}
+
+fn perm_slots(
+    m: source.syntax.Module,
+    registration: source.syntax.Function,
+    tables: String,
+    e: source.syntax.ExprId,
+) -> Result[List[PermSlot], String] {
+    let source.syntax.Try(value: v, ..) = source.syntax.expr(m, e) else {
+        let (path, args) = perm_call(m, e)?
+        if path == "runner.slots" && args.len == 0 {
+            return Ok([])
+        }
+        return Error("unresolved query slot schemas")
+    }
+    let (path, args) = perm_call(m, v)?
+    let seq = path == "runner.seq_slot"
+    if args.len != 2 || !seq && path != "runner.table_slot" {
+        return Error("unresolved query slot schemas")
+    }
+    let name = perm_text(m, perm_arg(m, args, 0)?)?
+    let index = perm_operation(m, registration, perm_arg(m, args, 1)?)?
+    let selector = m.functions[int.widen(index)]
+    if selector.params.len != 1 || selector.waits {
+        return Error("invalid query slot selector")
+    }
+    let h = m.params[int.widen(selector.params.start)]
+    if h.mode != source.syntax.PLAIN || perm_type(m, h.ty, selector.unit, 0)? != tables {
+        return Error("query slot selector does not match Registry")
+    }
+    let Some(ret) = selector.result else {
+        return Error("missing query slot table")
+    }
+    let (id, home, _) = perm_resolve(m, ret, selector.unit)?
+    let source.syntax.Qualified(
+        module: q,
+        name: n,
+        args: a,
+    ) = source.syntax.type_expr_of(m, id) else {
+        return Error("expected query slot table")
+    }
+    let table = perm_token(m, n)
+    if perm_token(m, q) != "store"
+        || n != q + 2
+        || seq && (table != "SeqTable" || a.len != 1)
+        || !seq && (table != "Table" || a.len != 2) {
+        return Error("query slot table kind mismatch")
+    }
+    let mut key_json: Bytes = []
+    if seq {
+        std.codec.schema(std.codec.of_u64(), mut key_json) ?=> |_| "invalid sequence key"
+    } else {
+        let k = m.type_args[int.widen(a.start)]
+        match perm_type(m, k, home, 0)? {
+            "bool"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "core@1/core/String"
+                | "core@1/core/List[u8]" => {},
+            _ => return Error("unsupported ordered query key"),
+        }
+        key_json = perm_schema(m, k, home)?
+    }
+    let mut key = clone(key_json)
+    key[0] = 4
+    let value = perm_schema(m, m.type_args[int.widen(a.start + a.len - 1)], home)?
+    Ok([
+        PermSlot(
+            name: take name,
+            kind: if seq {
+                4
+            } else {
+                0
+            },
+            key: take key,
+            key_json: take key_json,
+            value: take value,
+            disclosed: false,
+        ),
+    ])
 }
 
 fn perm_schemas(
     m: source.syntax.Module,
     f: source.syntax.Function,
-    kind: u8,
+    contract: PermExport,
 ) -> Result[(u64, u64), String] {
     if f.params.len == 0 {
         return Error("missing operation argument")
@@ -1957,54 +2317,52 @@ fn perm_schemas(
     let Some(ret) = f.result else {
         return Error("expected permission result")
     }
-    let source.syntax.Named(
-        name: n,
-        args: a,
-    ) = source.syntax.type_expr_of(m, perm_resolve(m, ret, f.unit)?) else {
+    let (id, home, nominal) = perm_resolve(m, ret, f.unit)?
+    let source.syntax.Named(name: n, args: a) = source.syntax.type_expr_of(m, id) else {
         return Error("expected permission Result")
     }
-    if perm_token(m, n) != "Result" || a.len != 2 {
+    if option.is_some(nominal) || perm_token(m, n) != "Result" || a.len != 2 {
         return Error("expected permission Result")
     }
+    let kind = contract.kind
     let last = m.params[int.widen(f.params.start + f.params.len - 1)]
     if last.mode != source.syntax.TAKE
         || f.waits != (kind == 3)
         || kind == 0 && f.params.len != 1
-        || kind == 1 && f.params.len != 4
-        || kind >= 2 && f.params.len != 3 && f.params.len != 4 {
+        || kind == 3 && f.params.len != 3 && f.params.len != 4 {
         return Error("permission parameter mode or arity differs from registration")
     }
     if kind != 1
-        && perm_type(m, m.type_args[int.widen(a.start + 1)], f.unit, 0)? != "core@1/core/Capacity" {
+        && perm_type(m, m.type_args[int.widen(a.start + 1)], home, 0)? != "core@1/core/Capacity" {
         return Error("expected permission Capacity error")
     }
-    let mut args: Bytes = [3, 0, 0, 0, 0]
-    let mut reply = clone(args)
-    perm_schema(m, last.ty, f.unit, mut args, 0)?
-    let mut value = m.type_args[int.widen(a.start)]
-    if kind == 1 {
-        value = ret
-    }
-    if kind == 2 {
+    let args = perm_schema(m, last.ty, f.unit)?
+    let value = m.type_args[int.widen(a.start)]
+    let reply = if kind == 1 {
+        perm_schema(m, ret, f.unit)?
+    } else if kind == 2 {
+        let (answer, owner, _) = perm_resolve(m, value, home)?
         let source.syntax.Qualified(
             module: q,
             name: k,
             args: r,
-        ) = source.syntax.type_expr_of(m, perm_resolve(m, value, f.unit)?) else {
+        ) = source.syntax.type_expr_of(m, answer) else {
             return Error("expected runner.Answer")
         }
-        if perm_token(m, q) != "runner" || perm_token(m, k) != "Answer" || r.len != 1 {
+        if k != q + 2
+            || perm_token(m, q) != "runner"
+            || perm_token(m, k) != "Answer"
+            || r.len != 1 {
             return Error("expected runner.Answer")
         }
-        value = m.type_args[int.widen(r.start)]
-    }
-    perm_schema(m, value, f.unit, mut reply, 0)?
-    if kind == 2 {
+        let schema = perm_schema(m, m.type_args[int.widen(r.start)], owner)?
+        let codec: std.codec.Codec[(Bytes, List[PermSlot])] = std.codec.of()
         let mut frame: Bytes = []
-        put_le32(mut frame, list.len(reply))
-        list.append(mut frame, reply)
-        put_le32(mut frame, 0)
-        reply = take frame
+        std.codec.encode(codec, mut frame, (take schema, clone(contract.slots)))
+            ?=> |_| "invalid query schema"
+        take frame
+    } else {
+        perm_schema(m, value, home)?
     }
-    Ok((std.crc64avro.fingerprint(args), std.crc64avro.fingerprint(reply)))
+    Ok((std.codec.fingerprint_of(args), std.codec.fingerprint_of(reply)))
 }
