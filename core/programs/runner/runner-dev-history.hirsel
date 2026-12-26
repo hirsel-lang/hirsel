@@ -677,3 +677,241 @@ fn history_decide[G: send, H: shareable + inert + send](mut head: Head[G, H], st
         }
     }
 }
+
+pub type DevQueryRequest: codec + send {
+    session: u64,
+    command: String,
+    selector: String,
+    latest: bool,
+    json: bool,
+}
+
+type DevInspection: send {
+    request: DevQueryRequest,
+    answer: Sender[Result[String, String]],
+}
+
+pub fn dev_query_frame(raw: Bytes) -> bool {
+    list.len(raw) >= 8 && list.slice(raw, 0, 8) == b"HDEVQRY1"
+}
+
+pub fn dev_query_request(
+    session: u64,
+    command: String,
+    selector: String,
+    latest: bool,
+    json: bool,
+) -> Bytes {
+    let mut raw = clone(b"HDEVQRY1")
+    let request = DevQueryRequest(
+        session,
+        command: clone(command),
+        selector: clone(selector),
+        latest,
+        json,
+    )
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, request))
+    take raw
+}
+
+pub fn dev_query_answer(raw: Bytes) -> Result[String, String] {
+    let codec: std.codec.Codec[Result[String, String]] = std.codec.of()
+    let decoded = std.codec.decode(codec, raw) ?=> |_| "invalid dev query reply"
+    take decoded
+}
+
+fn dev_query_host(head: Sender[HeadInput], ask: u64, frame: Bytes) -> HostReply waits {
+    let codec: std.codec.Codec[DevQueryRequest] = std.codec.of()
+    let reply: Result[
+        String,
+        String,
+    ] = match std.codec.decode(codec, list.slice(frame, 8, list.len(frame))) {
+        Ok(
+            request,
+        ) if request.session
+            != 0 => option.unwrap_or(
+            host_head(
+                head,
+                scoped fn(
+                    take answer: Sender[Result[String, String]],
+                ) -> Result[HeadInput, Capacity] {
+                    Ok(DevInspectCommand(box
+                        .new(DevInspection(request: clone(request), answer: take answer))))
+                },
+            ),
+            Error("dev publisher unavailable"),
+        ),
+        _ => Error("invalid dev query request"),
+    }
+    let note = DeskNote(
+        collection: "",
+        plan: NoPlan,
+        rows: 0,
+        read_bytes: 0,
+        refused: result.is_err(reply),
+    )
+    let mut body: Bytes = []
+    result.unwrap(std.codec.encode(std.codec.of(), mut body, reply))
+    PlaceDesk(ask, 0, take body, take note)
+}
+
+type DevSnapshot {
+    seq: u64,
+    at: store.Snapshot,
+    key: Arc[Bytes],
+    caller: Arc[Caller],
+}
+
+type DevQueries {
+    ring: dev_calls.Ring,
+    snapshots: List[DevSnapshot],
+}
+
+fn dev_query_record[G: send, H: shareable + inert + send](
+    mut history: DevQueries,
+    b: Board[G, H],
+    who: u64,
+    sub: u32,
+    generation: u64,
+) {
+    let Some(active) = sub_at(b.subs, who, sub) else {
+        return
+    }
+    if !sub_is_live(active.state)
+        || active.generation != generation
+        || option.is_some(active.permission)
+        || option.is_some(active.input.grants) {
+        return
+    }
+    let Some(shared_view) = seat_value(b.subs.indexed, active.routes) else {
+        return
+    }
+    let Some(image) = view shared_view.image else {
+        return
+    }
+    let RowsAt(snapshot) = view b.base else {
+        return
+    }
+    let input = view active.input
+    let Some(index) = registered_ordinal(b.r, input.key) else {
+        return
+    }
+    let Some(exported) = slot_exported_index(b.r.t.rows[index]) else {
+        return
+    }
+    let identity = view b.r.t.exported[exported].described.identity
+    let Ok(take entry) = string.from_utf8(triggers.identity_path(identity)) else {
+        return
+    }
+    let caller = "\(input.caller.issuer):\(std.hex.encode(input.caller.subject))"
+    let head = store.version(snapshot)
+    let seq = dev_calls.record(
+        mut history.ring,
+        Query,
+        entry,
+        caller,
+        head,
+        true,
+        input.arg,
+        image.value,
+    )
+    if list.len(input.arg) <= dev_calls.VALUE_LIMIT
+        && list.len(image.value) <= dev_calls.VALUE_LIMIT {
+        let receipt = dev_calls.Receipt(
+            call: seq,
+            session: history.ring.session,
+            lineage: history.ring.lineage,
+            entry: take entry,
+            caller: take caller,
+            args: clone(input.arg),
+            result: clone(image.value),
+        )
+        dev_calls.record_receipt(mut history.ring, receipt)
+        list.push(
+            mut history.snapshots,
+            DevSnapshot(
+                seq,
+                at: clone(snapshot),
+                key: arc.share(input.key),
+                caller: arc.share(input.caller),
+            ),
+        )
+    }
+    let first = if list.is_empty(history.ring.calls) {
+        history.ring.next_seq
+    } else {
+        history.ring.calls[0].seq
+    }
+    while !list.is_empty(history.snapshots) && history.snapshots[0].seq < first {
+        let _ = list.remove(mut history.snapshots, 0)
+    }
+}
+
+fn dev_query_inspect[G: send, H: shareable + inert + send](
+    mut capture: Option[Box[DevQueries]],
+    b: Board[G, H],
+    request: DevQueryRequest,
+) -> Result[String, String] waits {
+    if request.command == "dev trace" && option.is_none(capture) {
+        let ring = dev_calls.open(request.session, 524288, 16, 524288) ?=> |why| clone(why.message)
+        capture = Some(box.new(DevQueries(ring: take ring, snapshots: [])))
+    }
+    if let Some(mut active) = capture {
+        active.ring.head = published_version(b.base)
+    }
+    let Some(history) = view capture else {
+        return Error("run hirsel dev trace before making a query to start capture")
+    }
+    if history.ring.session != request.session {
+        return Error("dev session changed")
+    }
+    if request.command == "dev trace" {
+        return Ok(dev_query_trace(history.ring, request.json))
+    }
+    if request.command == "dev calls" {
+        return Ok(
+            if request.json {
+                dev_calls.calls_json(history.ring)
+            } else {
+                dev_calls.calls_text(history.ring)
+            },
+        )
+    }
+    if request.command != "dev replay" {
+        return Error("expected dev trace, calls or replay")
+    }
+    let Some(selector) = dev_calls.parse_selector(request.selector) else {
+        return Error("expected a positive call sequence number or last")
+    }
+    let plan = dev_calls.resolve(history.ring, selector, request.latest)
+        ?=> |why| "\(why.code): \(why.message)"
+    for held in history.snapshots {
+        if held.seq == plan.seq {
+            for c in history.ring.calls {
+                if c.seq == plan.seq {
+                    return dev_query_replay(b, held, plan, c.result, request.json)
+                }
+            }
+        }
+    }
+    Error("query snapshot is no longer available")
+}
+
+fn dev_query_trace(ring: dev_calls.Ring, json: bool) -> String {
+    let mut out = ""
+    if list.is_empty(ring.calls) && !json {
+        return "Recording queries. Run hirsel dev trace again after a call.\n"
+    }
+    for c in ring.calls {
+        if json {
+            string.push(
+                mut out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"event\":\"query\",\"seq\":\(c.seq),\"entry\":\(std.json.quote(c.entry)),\"head\":\(c.head),\"returned\":\(c.returned)}}\n",
+            )
+        } else {
+            string.push(
+                mut out, "#\(c.seq) query \(c.entry) head=\(c.head) — hirsel dev replay \(c.seq)\n",
+            )
+        }
+    }
+    take out
+}

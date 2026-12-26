@@ -53,12 +53,16 @@ pub fn host_replay[G: send, H: shareable + inert + send](
         Stopped(take why) | Faulted(take why, _) => return Error(ReplayStopped(take why)),
         Lost(take why, _) => return Error(ReplayRead(take why)),
     }
+    replay_value(output, viewed.value)
+}
+
+fn replay_value(output: std.json.JsonPlan, value: Bytes) -> Result[Bytes, ReplayQueryError] waits {
     let mut text: Bytes = list.new()
     let mut chunk: Bytes = list.with_capacity(4096)
     let written = std.json.write_wire(
         output,
         output.root,
-        viewed.value,
+        value,
         mut chunk,
         scoped fn(data: Bytes) -> bool {
             list.append(mut text, data)
@@ -104,4 +108,64 @@ fn replay_query_plans[G: send, H: shareable + inert + send](
     let (take value, _) = decode_query_schema(row.described.result) ?=> |_| ReplayResult
     let output = bind_shape(value) ?=> |_| ReplayResult
     Ok((take key, take input, take output))
+}
+
+fn dev_query_replay[G: send, H: shareable + inert + send](
+    b: Board[G, H],
+    held: DevSnapshot,
+    plan: dev_calls.Plan,
+    recorded: Bytes,
+    json: bool,
+) -> Result[String, String] waits {
+    let RowsAt(current) = view b.base else {
+        return Error("the publisher has no query snapshot")
+    }
+    let snapshot = match plan.mode {
+        Exact => clone(held.at),
+        Latest => clone(current),
+    }
+    if store.version(snapshot) != plan.effective_head
+        || store.snapshot_identity(held.at) != store.snapshot_identity(current) {
+        return Error("the Store changed since capture")
+    }
+    let Some(index) = registered_ordinal(b.r, held.key) else {
+        return Error("recorded query is no longer registered")
+    }
+    let Some(exported) = slot_exported_index(b.r.t.rows[index]) else {
+        return Error("recorded query is no longer exported")
+    }
+    let description = view b.r.t.exported[exported].described
+    let (take value, _) = decode_query_schema(description.result) ?=> |_| "invalid query schema"
+    let output = bind_shape(value) ?=> |_| "invalid query result schema"
+    let input = SubscriptionInput(
+        required: None,
+        grants: None,
+        room: None,
+        key: arc.share(held.key),
+        arg: clone(plan.args),
+        caller: arc.share(held.caller),
+    )
+    let rows = row_log() ?=> |_| "insufficient query row budget"
+    let queried = run_query(b.r, b.h, b.reads, b.read_handle, snapshot, input, snapshot, None, rows)
+    let Imaged(take image) = take queried else {
+        return Error("the recorded query did not return an image")
+    }
+    let same = image.value == recorded
+    let original = replay_value(output, recorded) ?=> |_| "cannot render recorded result"
+    let replayed = replay_value(output, image.value) ?=> |_| "cannot render replay result"
+    let before = string.from_utf8(take original) ?=> |_| "invalid recorded result"
+    let after = string.from_utf8(take replayed) ?=> |_| "invalid replay result"
+    if json {
+        let info = dev_calls.plan_json(plan)
+        let prefix = string.slice(info, 0, string.byte_len(info) - 1)
+        return Ok("\(prefix),\"recorded\":\(before),\"replayed\":\(after),\"matches\":\(same)}")
+    }
+    let verdict = if same {
+        "matched"
+    } else {
+        "changed"
+    }
+    Ok(
+        "#\(plan.seq) \(plan.entry) \(dev_calls.mode_name(plan.mode)) requested_head=\(plan.requested_head) effective_head=\(plan.effective_head)\nrecorded \(before)\nreplayed \(after) (\(verdict))\n",
+    )
 }
