@@ -1,0 +1,351 @@
+type DeskRoute: send =
+    LocalDesk(Latest[RoomGrantSet], Sender[RoomOut], WirePort, Option[core.Reader[RoomGrantSet]])
+    | AcrossUnits(core.Client[RoomAnswer], core.Reader[RoomGrantSet], core.Reader[PubRoundState])
+
+type RoomTransfer: cross =
+    OpenDesk(RoomSession, core.Client[RoomAnswer], core.Reader[RoomGrantSet])
+    | OfferSeat(RoomSession, Shared[RoomSeat])
+    | OfferPost(RoomSession, Shared[RoomCarrier])
+    | OfferMessage(RoomSession, Shared[RoomMsgBlock])
+    | ReturnBuffer(RoomSession)
+    | RingDesk(RoomSession)
+    | RetireDesk(RoomSession)
+
+type RoomAnswer: cross {
+    id: RoomSession,
+    token: ReturnedToken,
+}
+
+type ReturnedToken: cross =
+    BufferReady(Shared[RoomLiveBuffer])
+    | CarrierFree(u32)
+    | SeatFree(u32)
+    | MessageFree
+    | DeskRetired
+
+fn send_room_token(to: core.Client[RoomAnswer], id: RoomSession, take token: ReturnedToken) {
+    match conn.try_send(to, RoomAnswer(id, token: take token)) {
+        Error(Full(_)) => fail("room return window exceeded"),
+        _ => (),
+    }
+}
+
+fn return_room_closed(desk: RoomDesk) {
+    if let AcrossUnits(to, _, _) = view desk.route {
+        send_room_token(to, desk.session, DeskRetired)
+    }
+}
+
+fn return_room_token(desk: RoomDesk, take message: RoomOut) {
+    let AcrossUnits(to, _, _) = view desk.route else {
+        return
+    }
+    let returned = match take message {
+        Fill(mut buffer) => {
+            buffer.grant_seq = desk_grant_sequence(desk.route)
+            BufferReady(shared.new(box.unbox(take buffer)))
+        },
+        Carried(held) => CarrierFree(held.room_slot),
+        Freed(seat) => SeatFree(seat.member.room_slot),
+        Spent(_) => MessageFree,
+        ClosedDesk(_) => DeskRetired,
+    }
+    send_room_token(to, desk.session, take returned)
+}
+
+fn run_room_hub(
+    take inbox: Inbox[RoomTransfer],
+    take committed: core.Reader[PubRoundState],
+    policy: RoomPolicy,
+    sizing: RoomPlanSizing,
+    random: Random,
+) waits {
+    let members: u64 = int.widen(policy.members)
+    let owners = option.unwrap(sizing.envelope).owners
+    let fixed = room_relay_fixed_bytes(owners, policy)
+    let mut relay = room_relay_state(random, sizing.relay_bytes - fixed, owners)
+    let rounds = latest.new(arc.new(std.http.ReleaseRound(at: 0u64)))
+    while let Ok(take transfer) = conn.receive(inbox) {
+        let input = match take transfer {
+            OpenDesk(id, take answer, take grants) => {
+                let mut free: List[Box[RoomLiveBuffer]] = list.with_capacity(2u64)
+                for _ in 0 .. 2u64 {
+                    list.push(mut free, box.new(room_live_buffer(sizing.live_limit, members)))
+                }
+                let mut seats: List[Option[Box[RoomSeat]]] = list.with_capacity(members)
+                for _ in 0 .. members {
+                    list.push(mut seats, None)
+                }
+                Desk(box
+                    .new(RoomDesk(
+                    session: id,
+                    route: AcrossUnits(take answer, take grants, posted.reader(committed)),
+                    wake: None,
+                    posted: false,
+                    ring: Some(room_ring(policy.ring_bytes)),
+                    free: take free,
+                    seats: take seats,
+                    cursor: 0u64,
+                    serial: 0u64,
+                    due: false,
+                )))
+            },
+            OfferSeat(id, seat) => Enter(id, box.new(clone(seat))),
+            OfferPost(id, post) => RoomPost(id, box.new(clone(post))),
+            OfferMessage(id, message) => RoomMessage(id, box.new(clone(message))),
+            ReturnBuffer(id) => Back(id, box.new(room_live_buffer(sizing.live_limit, members))),
+            RingDesk(id) => Ring(id, RoomBell(marker: 0u8)),
+            RetireDesk(id) => RoomGone(id, RoomGoneToken(marker: 0u8)),
+        }
+        room_relay_round(mut relay, rounds, take input)
+    }
+}
+
+type WorkerDesk {
+    local: Box[RoomDesk],
+    carriers: List[Option[Box[RoomCarrier]]],
+    messages: List[Box[RoomMsgBlock]],
+}
+
+fn accept_room_token(mut worker: WorkerDesk, take token: ReturnedToken) {
+    let message = match take token {
+        BufferReady(buffer) => {
+            let mut available = option.unwrap(list.pop(mut worker.local.free))
+            available.grant_seq = buffer.grant_seq
+            list.clear(mut available.data)
+            list.append(mut available.data, buffer.data)
+            list.clear(mut available.parts)
+            list.append(mut available.parts, buffer.parts)
+            Fill(take available)
+        },
+        SeatFree(
+            slot,
+        ) => Freed(option.unwrap(list.set(mut worker.local.seats, int.widen(slot), None))),
+        CarrierFree(
+            slot,
+        ) => Carried(option.unwrap(list.set(mut worker.carriers, int.widen(slot), None))),
+        MessageFree => Spent(option.unwrap(list.pop(mut worker.messages))),
+        DeskRetired => return,
+    }
+    room_out(mut worker.local, take message)
+}
+
+fn bridge_room_returns(take inbox: Inbox[RoomAnswer], take relay: Sender[RoomRelayIn]) waits {
+    while let Ok(take answer) = conn.receive(inbox) {
+        if let Error(_) = channel.send(relay, FromRoomHub(take answer)) {
+            return
+        }
+    }
+}
+
+fn bridge_room_inputs(
+    take inbox: Receiver[RoomRelayIn],
+    take hub: core.Client[RoomTransfer],
+    take replies: core.Client[RoomAnswer],
+    policy: RoomPolicy,
+) waits {
+    let mut desks: Map[RoomSession, WorkerDesk] = map.new()
+    while let Ok(take input) = channel.receive(inbox) {
+        let next = match take input {
+            FromRoomHub(RoomAnswer(id, token: DeskRetired)) => {
+                if let Some(take desk) = map.remove(mut desks, id) {
+                    let Some(take to) = local_desk_sender(desk.local.route) else {
+                        return
+                    }
+                    let WorkerDesk(local: take local, ..) = take desk
+                    let _ = channel.try_send(to, ClosedDesk(take local))
+                }
+                continue
+            },
+            FromRoomHub(RoomAnswer(id, token: take returned)) => {
+                if let Some(mut desk) = map.remove(mut desks, id) {
+                    accept_room_token(mut desk, take returned)
+                    map.insert(mut desks, id, take desk)
+                }
+                continue
+            },
+            Desk(take local) => {
+                let id = local.session
+                let notice = open_worker_desk(local, replies)
+                let mut carriers: List[
+                    Option[Box[RoomCarrier]],
+                ] = list.with_capacity(int.widen(policy.members))
+                for _ in 0 .. int.widen(policy.members) {
+                    list.push(mut carriers, None)
+                }
+                map.insert(
+                    mut desks,
+                    id,
+                    WorkerDesk(
+                        local: take local,
+                        carriers: take carriers,
+                        messages: list.with_capacity(policy.blocks),
+                    ),
+                )
+                take notice
+            },
+            Enter(id, take seat) => {
+                let index: u64 = int.widen(seat.member.room_slot)
+                let notice = OfferSeat(id, shared.new(clone(seat)))
+                let mut desk = option.unwrap(map.remove(mut desks, id))
+                desk.local.seats[index] = Some(take seat)
+                map.insert(mut desks, id, take desk)
+                take notice
+            },
+            RoomPost(id, take post) => {
+                let index: u64 = int.widen(post.room_slot)
+                let notice = OfferPost(id, shared.new(clone(post)))
+                let mut desk = option.unwrap(map.remove(mut desks, id))
+                desk.carriers[index] = Some(take post)
+                map.insert(mut desks, id, take desk)
+                take notice
+            },
+            RoomMessage(id, take message) => {
+                let notice = OfferMessage(id, shared.new(clone(message)))
+                let mut desk = option.unwrap(map.remove(mut desks, id))
+                list.push(mut desk.messages, take message)
+                map.insert(mut desks, id, take desk)
+                take notice
+            },
+            Back(id, take buffer) => {
+                let mut desk = option.unwrap(map.remove(mut desks, id))
+                list.push(mut desk.local.free, take buffer)
+                map.insert(mut desks, id, take desk)
+                ReturnBuffer(id)
+            },
+            Ring(id, bell) => {
+                let mut desk = option.unwrap(map.remove(mut desks, id))
+                desk.local.wake = Some(bell)
+                if desk.local.posted {
+                    notify_room_owner(mut desk.local)
+                }
+                map.insert(mut desks, id, take desk)
+                RingDesk(id)
+            },
+            RoomGone(id, _) => RetireDesk(id),
+        }
+        if let Error(_) = conn.send(hub, take next) {
+            return
+        }
+    }
+}
+
+fn room_hub_bytes(sizing: RoomPlanSizing, owners: u64) -> u64 {
+    sizing.relay_bytes + 65536u64 + owners * (sizing.owner_bytes + 4096u64)
+}
+
+fn room_bridge_bytes(sizing: RoomPlanSizing, owners: u64) -> u64 {
+    65536u64 + owners * (sizing.owner_bytes + 4096u64)
+}
+
+fn room_network_bytes(c: ServeCoreStart) -> u64 {
+    if !c.rooms.has_hooks {
+        return 0u64
+    }
+    let tokens = c.wire_config.room_policy.relay_tokens * c.limit
+    charged_task(room_hub_bytes(c.rooms.sizing, c.limit)) + 64u64 + tokens * bytes[RoomTransfer]
+}
+
+fn start_room_network(
+    c: ServeCoreStart,
+) -> Result[(Option[core.Client[RoomTransfer]], Option[Task[()]]), StartError] waits {
+    if !c.rooms.has_hooks {
+        return Ok((None, None))
+    }
+    let policy = c.wire_config.room_policy
+    let (
+        to,
+        inbox,
+    ): (
+        core.Client[RoomTransfer],
+        Inbox[RoomTransfer],
+    ) = conn.new(policy.relay_tokens * c.limit, bytes 0u64) ?=> hosting_shortage
+    let running = task.try_spawn(
+        c.tasks,
+        bytes room_hub_bytes(c.rooms.sizing, c.limit),
+        take inbox,
+        posted.reader(c.pub_round_reader),
+        policy,
+        c.rooms.sizing,
+        c.random,
+        run_room_hub,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    Ok((Some(take to), Some(take running)))
+}
+
+fn room_pipe_bytes(policy: RoomPolicy, sizing: RoomPlanSizing, owners: u64) -> u64 {
+    let n = policy.owner_tokens * owners
+    let capacity = n + policy.relay_tokens * owners
+    64u64
+        + n * bytes[RoomAnswer]
+        + option.unwrap(charge.channel(bytes[RoomRelayIn], capacity))
+        + charged_task(65536u64)
+        + charged_task(room_bridge_bytes(sizing, owners))
+}
+
+fn start_room_pipe(
+    take hub: core.Client[RoomTransfer],
+    tasks: Tasks,
+    owners: u64,
+    policy: RoomPolicy,
+    sizing: RoomPlanSizing,
+    rounds: Latest[RoundAt],
+    t: Option[Telemetry],
+) -> Result[(RoomLink, Task[()], Task[()]), StartError] waits {
+    let n = policy.owner_tokens * owners
+    let (
+        to,
+        inbox,
+    ): (core.Client[RoomAnswer], Inbox[RoomAnswer]) = conn.new(n, bytes 0u64) ?=> hosting_shortage
+    let (
+        relay,
+        from,
+    ): (Sender[RoomRelayIn], Receiver[RoomRelayIn]) = channel.new(n + policy.relay_tokens * owners)
+    let returning = task.try_spawn(
+        tasks,
+        bytes 65536u64,
+        take inbox,
+        channel.sender(relay),
+        bridge_room_returns,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    let forward = task.try_spawn(
+        tasks,
+        bytes room_bridge_bytes(sizing, owners),
+        take from,
+        take hub,
+        take to,
+        policy,
+        bridge_room_inputs,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    Ok((
+        RoomLink(
+            remote: true,
+            policy,
+            relay: take relay,
+            round_read: latest.handle(rounds),
+            max_message: sizing.message,
+            live_limit: sizing.live_limit,
+            hooks: room_hooks,
+            t,
+        ),
+        take forward,
+        take returning,
+    ))
+}
+
+fn local_desk_sender(route: DeskRoute) -> Option[Sender[RoomOut]] {
+    match view route {
+        LocalDesk(_, out, _, _) => Some(channel.sender(out)),
+        _ => None,
+    }
+}
+
+fn open_worker_desk(desk: RoomDesk, replies: core.Client[RoomAnswer]) -> RoomTransfer {
+    let LocalDesk(_, _, _, Some(grants)) = view desk.route else {
+        fail("missing room grant register")
+    }
+    OpenDesk(desk.session, conn.client(replies), posted.reader(grants))
+}

@@ -1,7 +1,7 @@
 // Held strictly by ONE owner (`serve_rows_loop`) inside Serve Unit.
-// Obeys Format 36 single-reader caveat: NEVER cloned; `link_writer` reads `local_released`.
 type ServeCrossState {
     worker: Option[u64],
+    supervisor: Option[core.Client[WorkerEvent]],
     recycle: Option[Sender[FrontSlab]],
     pending: PrivateReplies,
     released_reader: core.Reader[ReleaseWatermark],
@@ -83,6 +83,7 @@ fn new_serve_cross_state(
     let _ = take first_p
     ServeCrossState(
         worker: None,
+        supervisor: None,
         recycle: None,
         pending: private_replies(),
         released_reader: take released_reader,
@@ -493,8 +494,10 @@ fn encode_pub_in_to_cross(take input: PubIn, worker: u64) -> Option[CrossPubIn] 
     match take input {
         Joined(Join(to: take to, first: take first, ..)) => {
             let row_id = wire_port_row_id(to)
+            let mut remote: Option[core.Publisher[RoomGrantSet]] = None
             let first_raw = match take first {
-                Some(take f) => {
+                Some(mut f) => {
+                    remote = take_room_publisher(mut f.input)
                     let members = match view f.input.grants {
                         Some(g) => Some(g.members),
                         None => None,
@@ -503,9 +506,10 @@ fn encode_pub_in_to_cross(take input: PubIn, worker: u64) -> Option[CrossPubIn] 
                 },
                 None => None,
             }
-            Some(CrossPubJoin(row_id, worker, take first_raw))
+            Some(CrossPubJoin(row_id, worker, take first_raw, take remote))
         },
-        WireSubscribed(who, sub, generation, take sub_in) => {
+        WireSubscribed(who, sub, generation, mut sub_in) => {
+            let remote = take_room_publisher(mut sub_in)
             let members = match view sub_in.grants {
                 Some(g) => Some(g.members),
                 None => None,
@@ -515,6 +519,7 @@ fn encode_pub_in_to_cross(take input: PubIn, worker: u64) -> Option[CrossPubIn] 
                 sub,
                 generation,
                 encode_cross_sub_input(take sub_in, members),
+                take remote,
             ))
         },
         Subscribed(who, sub, take caller, take key, take arg) => {
@@ -526,7 +531,13 @@ fn encode_pub_in_to_cross(take input: PubIn, worker: u64) -> Option[CrossPubIn] 
                 arg: take arg,
                 caller: arc.new(take caller),
             )
-            Some(CrossPubSubscribed(who, sub, 0u64, encode_cross_sub_input(take sub_in, None)))
+            Some(CrossPubSubscribed(
+                who,
+                sub,
+                0u64,
+                encode_cross_sub_input(take sub_in, None),
+                None,
+            ))
         },
         Unsubscribed(who, sub) => Some(CrossPubUnsubscribed(who, sub)),
         Left(who) => Some(CrossPubLeft(who)),
@@ -786,9 +797,12 @@ cold fn start_serve_infra(
     take probe: Option[ChargeProbeSeed],
     pub_for_http: Option[PublisherPost],
 ) -> Result[ServeInfra, ServeUnitExit] waits {
-    let worker = match view start.attach {
-        ServeLocalFront(EdgeOpens(edge, ..), _) => Some(edge),
-        _ => None,
+    let (worker, take supervisor) = match view start.attach {
+        ServeLocalFront(
+            WorkerOpens(worker),
+            _,
+        ) => (Some(worker.id), Some(conn.client(worker.supervisor))),
+        _ => (None, None),
     }
     let ServeCoreStart(
         attach: take attach,
@@ -821,7 +835,6 @@ cold fn start_serve_infra(
         links,
         initial_status: take initial_status,
         released_reader: take released_reader,
-        other_reader: _,
         lifecycle_reader: take lifecycle_reader,
         pub_round_reader: take pub_round_reader,
         to_head: take to_head,
@@ -1079,7 +1092,7 @@ cold fn start_serve_infra(
     }
     let (consumed_to, consumed_from): (Sender[()], Receiver[()]) = channel.new(1u64)
     let mut cross_state = new_serve_cross_state(
-        option.unwrap(take released_reader),
+        take released_reader,
         take lifecycle_reader,
         take pub_round_reader,
         take initial_status,
@@ -1097,6 +1110,7 @@ cold fn start_serve_infra(
         conn.client(to_root),
     )
     cross_state.worker = worker
+    cross_state.supervisor = take supervisor
     if let Some(mut owner) = front_owner {
         cross_state.recycle = replace(mut owner.sessions.recycle, None)
     }
@@ -1152,7 +1166,7 @@ cold fn start_serve_infra(
     }
     if let Error(
         _,
-    ) = conn.send(ready_reply, ServeStarted(take h2s_client, take ctrl_client, None, bound_addr)) {
+    ) = conn.send(ready_reply, ServeStarted(take h2s_client, take ctrl_client, bound_addr)) {
         let _ = task.cancel_join(take h2s_relay)
         let _ = task.cancel_join(take ctrl_relay)
         if let Some((take relay, take answers, take bridge)) = take watch_task {
@@ -1651,9 +1665,10 @@ fn report_serve_start_error(
     }
 }
 
-fn run_serve_unit[G: send, H: shareable + inert + send](
+fn run_session_worker[G: send, H: shareable + inert + send](
     take start: ServeUnitStart[G, H],
     take generations: Option[core.Client[GenerationPort[G, H]]],
+    take hub: Option[core.Client[RoomTransfer]],
 ) -> ServeUnitExit waits {
     let ServeUnitStart(place, n_place, core: take core_start) = take start
     let reg = match placed(place, n_place) {
@@ -1664,6 +1679,8 @@ fn run_serve_unit[G: send, H: shareable + inert + send](
             return ServeUnitMissing("Serve registration")
         },
     }
+    let sizing = core_start.rooms.sizing
+    let telemetry = core_start.telemetry
     let events_enabled = has_event_entries(reg)
     let allocator = wire_allocator(take reg, n_place)
     let infra = match start_serve_infra(take core_start, None, None) {
@@ -1671,12 +1688,33 @@ fn run_serve_unit[G: send, H: shareable + inert + send](
         Error(take exit) => return take exit,
     }
     let (
-        take seed,
+        mut seed,
         take relays,
         take tail,
     ) = match prepare_serve_loop(take infra, false, false, None) {
         Ok(take prepared) => take prepared,
         Error((take tail, take problem)) => return abort_serve_tail(take tail, take problem),
+    }
+    let mut pipes: Option[(Task[()], Task[()])] = None
+    if let Some(take to) = take hub {
+        match start_room_pipe(
+            take to,
+            seed.transport.tasks,
+            seed.transport.limit,
+            seed.transport.config.room_policy,
+            sizing,
+            seed.cross_state.local_rounds,
+            telemetry,
+        ) {
+            Ok((take ports, take forward, take returning)) => {
+                seed.room_ports = Some(take ports)
+                pipes = Some((take forward, take returning))
+            },
+            Error(take problem) => {
+                stop_serve_relays(take relays)
+                return abort_serve_tail(take tail, take problem)
+            },
+        }
     }
     let mut control: Option[Task[()]] = None
     let mut announce: Option[Sender[SessionPool[WireSession[G]]]] = None
@@ -1702,6 +1740,10 @@ fn run_serve_unit[G: send, H: shareable + inert + send](
     )
     if let Some(take running) = take control {
         let _ = task.cancel_join(take running)
+    }
+    if let Some((take forward, take returning)) = take pipes {
+        let _ = task.cancel_join(take forward)
+        let _ = task.cancel_join(take returning)
     }
     stop_serve_relays(take relays)
     finalize_serve_exit(take tail, take served, None)

@@ -1,9 +1,10 @@
-type RoomSession: key + send {
+type RoomSession: key + shareable + cross {
     low: u64,
     high: u64
 }
 
 type RoomLink: send {
+    remote: bool,
     policy: RoomPolicy,
     relay: Sender[RoomRelayIn],
     round_read: Latest[RoundAt],
@@ -53,6 +54,7 @@ type RoomPen: send {
 }
 
 type RoomOwner: send {
+    publisher: Option[core.Publisher[RoomGrantSet]],
     link: RoomLink,
     lease: RoomLease,
     grants: Latest[RoomGrantSet],
@@ -102,14 +104,22 @@ fn room_owner(
             )),
         )
     }
+    let (take writer, take reader) = if link.remote {
+        let (tx, rx) = posted.new(shared.new(empty_room_grants(members)))
+        (Some(take tx), Some(take rx))
+    } else {
+        (None, None)
+    }
     let desk = RoomDesk(
         session: id,
-        grants: latest.handle(grants),
-        out: take out,
-        owner: copy_port(owner),
+        route: LocalDesk(latest.handle(grants), take out, copy_port(owner), take reader),
         wake: Some(RoomBell(marker: 0u8)),
         posted: false,
-        ring: Some(room_ring(link.policy.ring_bytes)),
+        ring: if link.remote {
+            None
+        } else {
+            Some(room_ring(link.policy.ring_bytes))
+        },
         free: take free,
         seats: take seats,
         cursor: 0u64,
@@ -128,6 +138,7 @@ fn room_owner(
     // try_send-drop-ok: the relay inbox reserves relay_tokens per owner, one per token the owner
     let _ = channel.try_send(link.relay, Desk(box.new(take desk)))
     Ok(RoomOwner(
+        publisher: take writer,
         link: take link,
         lease: take lease,
         grants: take grants,
@@ -574,8 +585,15 @@ fn room_owner_accept(
 
 fn room_owner_live(mut owner: RoomOwner) -> Option[Box[RoomLiveBuffer]] {
     while list.len(owner.fills) != 0u64 {
-        let mut buffer = list.remove(mut owner.fills, 0u64)
         let selected = read_room_grants(owner.link.round_read, owner.grants)
+        // The relay can observe a grant before its worker receives the ordered round.
+        // Keep the first Complete until that worker can validate its admission.
+        if let Some((register, at)) = view selected {
+            if owner.fills[0].grant_seq > register.seq || register.round > at {
+                return None
+            }
+        }
+        let mut buffer = list.remove(mut owner.fills, 0u64)
         if let Some((register, at)) = selected {
             if room_live_keep(
                 mut buffer,
@@ -600,6 +618,7 @@ fn room_owner_frame(mut owner: RoomOwner) -> Option[Box[RoomLiveBuffer]] {
 
 fn copy_room_link(link: RoomLink) -> RoomLink {
     RoomLink(
+        remote: link.remote,
         policy: link.policy,
         relay: channel.sender(link.relay),
         round_read: latest.handle(link.round_read),
@@ -666,16 +685,18 @@ fn wire_room_subscribe[G: send](
         take request,
         take caller,
     )
+    if let Error(take refusal) = take installed {
+        work.state.retained.rooms = Some(take owned)
+        wire_end(mut s, mut work.state.writes.output, sub, Refused(take refusal))
+        return Ok(())
+    }
     let grants = RoomGrants(
+        remote: box_room_publisher(replace(mut owned.publisher, None)),
         members: int.widen(owned.link.policy.members),
         root: latest.handle(owned.grants),
         hooks: owned.link.hooks,
     )
     work.state.retained.rooms = Some(take owned)
-    if let Error(take refusal) = take installed {
-        wire_end(mut s, mut work.state.writes.output, sub, Refused(take refusal))
-        return Ok(())
-    }
     let mut input = take prepared
     input.grants = Some(take grants)
     wire_apply_subscribe(mut s, mut work, sub, take input)?

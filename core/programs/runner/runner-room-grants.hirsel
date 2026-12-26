@@ -1,4 +1,4 @@
-type RoomGrant: key + shareable + send {
+type RoomGrant: key + shareable + cross {
     sub: u32,
     instance: u64,
     grant: Grant,
@@ -6,7 +6,7 @@ type RoomGrant: key + shareable + send {
     publish_epoch: u32,
 }
 
-type RoomGrantSet: shareable + send {
+type RoomGrantSet: shareable + cross {
     prior: List[Option[RoomGrant]],
     latest: List[Option[RoomGrant]],
     round: u64,
@@ -124,24 +124,66 @@ fn room_grant_at(
     }
 }
 
+fn desk_round_at(rounds: Latest[RoundAt], route: DeskRoute) -> u64 {
+    match view route {
+        LocalDesk(..) => latest.read(rounds).at,
+        AcrossUnits(_, _, posted_round) => posted.read(posted_round).value.round,
+    }
+}
+
+fn desk_grant_sequence(route: DeskRoute) -> u64 {
+    match view route {
+        LocalDesk(root, ..) => latest.read(root).seq,
+        AcrossUnits(_, root, _) => posted.read(root).value.seq,
+    }
+}
+
+fn desk_grant_at(route: DeskRoute, at: u64, sub: u32) -> (Option[RoomGrant], u64) {
+    match view route {
+        LocalDesk(root, ..) => {
+            let grants = latest.read(root)
+            (selected_room_grant(grants, at, sub), grants.seq)
+        },
+        AcrossUnits(_, root, _) => {
+            let grants = posted.read(root)
+            (selected_room_grant(grants.value, at, sub), grants.value.seq)
+        },
+    }
+}
+
+fn committed_desk_grant(
+    rounds: Latest[RoundAt],
+    route: DeskRoute,
+    sub: u32,
+) -> Option[(Option[RoomGrant], u64, u64)] {
+    loop {
+        let before = desk_round_at(rounds, route)
+        if before == ROUND_HALTED {
+            return None
+        }
+        let (selected, seq) = desk_grant_at(route, before, sub)
+        if before == desk_round_at(rounds, route) {
+            return Some((selected, seq, before))
+        }
+    }
+}
+
 fn room_grant_pair(
     rounds: Latest[RoundAt],
-    sender: Latest[RoomGrantSet],
+    sender: DeskRoute,
     from_sub: u32,
-    recipient: Latest[RoomGrantSet],
+    recipient: DeskRoute,
     to_sub: u32,
 ) -> Option[(RoomGrant, RoomGrant)] {
     loop {
-        let before = latest.read(rounds).at
-        if before == 18446744073709551615u64 {
+        let before = desk_round_at(rounds, sender)
+        if before == ROUND_HALTED {
             return None
         }
-        let from = latest.read(sender)
-        let to = latest.read(recipient)
-        if before == latest.read(rounds).at && from.seq == latest.read(sender).seq {
-            let a = selected_room_grant(from, before, from_sub)?
-            let b = selected_room_grant(to, before, to_sub)?
-            return Some((a, b))
+        let (from, seq) = desk_grant_at(sender, before, from_sub)
+        let (to, _) = desk_grant_at(recipient, before, to_sub)
+        if before == desk_round_at(rounds, sender) && seq == desk_grant_sequence(sender) {
+            return Some((from?, to?))
         }
     }
 }
@@ -149,12 +191,14 @@ fn room_grant_pair(
 // A room subscription's grant register and the room hooks that publish it. Only a
 // room owner builds one, so the publisher reaches room grant code through it alone.
 type RoomGrants: send {
+    remote: Option[Box[core.Publisher[RoomGrantSet]]],
     members: u64,
     root: Latest[RoomGrantSet],
     hooks: fn() -> RoomHooks,
 }
 
 type RoomGrantPublisher: send {
+    remote: Option[core.Publisher[RoomGrantSet]],
     root: Latest[RoomGrantSet],
     current: Arc[RoomGrantSet],
     spares: List[Arc[RoomGrantSet]],
@@ -164,7 +208,7 @@ type RoomGrantPublisher: send {
 }
 
 fn reserve_room_grants(take grants: RoomGrants) -> Result[Box[RoomGrantPublisher], Capacity] {
-    let RoomGrants(members, root: take root, hooks: hooks) = take grants
+    let RoomGrants(remote: take remote, members, root: take root, hooks: hooks) = take grants
     let needed = room_grant_publisher_charge(members)
     bound bytes needed {
         let mut spares: List[Arc[RoomGrantSet]] = list.with_capacity(4u64)
@@ -174,6 +218,7 @@ fn reserve_room_grants(take grants: RoomGrants) -> Result[Box[RoomGrantPublisher
         let current = latest.read(root)
         box
             .new(RoomGrantPublisher(
+            remote: unbox_room_publisher(take remote),
             root: take root,
             current: take current,
             spares: take spares,
@@ -207,6 +252,9 @@ fn publish_room_grants(mut grants: RoomGrantPublisher, at: u64) -> bool {
             let old = arc.share(grants.current)
             let selected = list.set(mut grants.spares, i, take old)
             let _ = replace(mut grants.current, take selected)
+            if let Some(remote) = view grants.remote {
+                let _ = posted.publish(remote, shared.new(clone(grants.current)))
+            }
             latest.publish(grants.root, arc.share(grants.current))
             return true
         }
@@ -231,17 +279,22 @@ fn read_room_grants(
     }
 }
 
-fn reserve_sub_room_grants(mut owner: Joiner, input: SubscriptionInput) -> bool {
+fn reserve_sub_room_grants(mut owner: Joiner, mut input: SubscriptionInput) -> bool {
     if let Some(_) = owner.grants {
         return true
     }
-    let Some(wanted) = view input.grants else {
+    let Some(mut wanted) = replace(mut input.grants, None) else {
         return true
     }
     let hooks = (wanted.hooks)()
-    match (hooks.reserve)(
-        RoomGrants(members: wanted.members, root: latest.handle(wanted.root), hooks: wanted.hooks),
-    ) {
+    let reservation = RoomGrants(
+        remote: replace(mut wanted.remote, None),
+        members: wanted.members,
+        root: latest.handle(wanted.root),
+        hooks: wanted.hooks,
+    )
+    input.grants = Some(take wanted)
+    match (hooks.reserve)(take reservation) {
         Ok(take grants) => {
             owner.grants = Some(take grants);
             true
@@ -345,5 +398,42 @@ fn revoke_joiner_room_grants(mut owner: Joiner) {
     }
     if publish_room_grants(mut grant, at) {
         let _ = port_try(owner.to, wire_event(RegrantRoom))
+    }
+}
+
+fn take_room_publisher(mut input: SubscriptionInput) -> Option[core.Publisher[RoomGrantSet]] {
+    let Some(mut grants) = replace(mut input.grants, None) else {
+        return None
+    }
+    let remote = replace(mut grants.remote, None)
+    input.grants = Some(take grants)
+    unbox_room_publisher(take remote)
+}
+
+fn install_room_publisher(
+    mut input: SubscriptionInput,
+    take remote: Option[core.Publisher[RoomGrantSet]],
+) {
+    if let Some(mut grants) = replace(mut input.grants, None) {
+        grants.remote = box_room_publisher(take remote)
+        input.grants = Some(take grants)
+    }
+}
+
+fn box_room_publisher(
+    take remote: Option[core.Publisher[RoomGrantSet]],
+) -> Option[Box[core.Publisher[RoomGrantSet]]] {
+    match take remote {
+        Some(take writer) => Some(box.new(take writer)),
+        None => None,
+    }
+}
+
+fn unbox_room_publisher(
+    take remote: Option[Box[core.Publisher[RoomGrantSet]]],
+) -> Option[core.Publisher[RoomGrantSet]] {
+    match take remote {
+        Some(take writer) => Some(box.unbox(take writer)),
+        None => None,
     }
 }

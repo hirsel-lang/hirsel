@@ -1,16 +1,17 @@
-type FrontPermit: send = AcceptAt(u64, u64) | ReleaseListener(Sender[Listener])
+type FrontPermit: send = AcceptAt(u64) | ReleaseListener(Sender[Listener])
 
-fn grant_front_accept(to: Sender[FrontPermit], previous: u64, room: u64) -> Option[u64] waits {
+fn grant_front_accept(to: Sender[FrontPermit], previous: u64) -> Option[u64] waits {
     let Some(next) = int.checked_add(previous, 1u64) else {
         return None
     }
-    match channel.send(to, AcceptAt(next, room)) {
+    match channel.send(to, AcceptAt(next)) {
         Ok(()) => Some(next),
         Error(_) => None,
     }
 }
 
 type FrontAcceptJob: send {
+    counts: Option[core.Reader[WorkerLoad]],
     intake: FrontIntake,
     permits: Receiver[FrontPermit],
     interrupt: Clock,
@@ -28,29 +29,28 @@ type EdgeSocket: cross {
     accepted: u64,
 }
 
-type EdgePermit: cross {
-    edge: u64,
-    room: u64,
+type WorkerIntake: cross {
+    id: u64,
+    count: u64,
+    sockets: u64,
+    supervisor: core.Client[WorkerEvent],
+}
+
+type WorkerPermit: cross {
+    id: u64,
+    sockets: u64,
+    counts: core.Reader[WorkerLoad],
     handoff: core.Client[EdgeSocket],
 }
 
-fn accept_edge_clients(
+fn accept_worker_clients(
     take listener: Listener,
-    take permits: Inbox[EdgePermit],
+    take events: core.Client[WorkerEvent],
+    take next: Receiver[()],
     clock: Clock,
 ) waits {
     let mut accepting = take listener
-    let mut pending: Option[EdgePermit] = None
-    let mut next = 0u64
-    let mut remaining: List[u64] = [int.U64_MAX, int.U64_MAX]
-    loop {
-        let permit = match replace(mut pending, None) {
-            Some(take held) => take held,
-            None => match conn.receive(permits) {
-                Ok(take asked) => take asked,
-                Error(_) => return,
-            },
-        }
+    while let Ok(()) = channel.receive(next) {
         let (take client, peer) = loop {
             match host.accept(mut accepting, Never) {
                 Ok(take accepted) => break take accepted,
@@ -60,43 +60,22 @@ fn accept_edge_clients(
                     clock,
                     int.saturating_add(host.mono_ns(clock), FRONT_ACCEPT_EXHAUSTED_BACKOFF_NS),
                 ),
-                Error(_) => return,
+                Error(_) => {
+                    let _ = conn.send(events, WorkerLost)
+                    return
+                },
             }
         }
         let socket = EdgeSocket(client: take client, peer, accepted: host.mono_ns(clock))
-        // A burst can outrun the other edge's next permit. Give it one bounded
-        // turn when it had more space, without waiting behind a full edge.
-        let spare = remaining[1u64 - permit.edge]
-        let alternate = if spare > permit.room
-            || (spare == permit.room && spare > 0u64 && permit.edge != next) {
-            conn.receive_until(permits, At(clock, int.saturating_add(socket.accepted, 1000000u64)))
-        } else {
-            conn.try_receive(permits)
+        if let Error(_) = conn.send(events, WorkerArrival(take socket)) {
+            return
         }
-        let chosen = match take alternate {
-            Ok(take other) => {
-                if other.room > permit.room || (other.room == permit.room && other.edge == next) {
-                    pending = Some(take permit)
-                    take other
-                } else {
-                    pending = Some(take other)
-                    take permit
-                }
-            },
-            Error(_) => take permit,
-        }
-        next = 1u64 - chosen.edge
-        remaining[chosen.edge] = chosen.room
-        // One private reply slot per outstanding accept. A withdrawn request closes it.
-        if let Error(_) = conn.send(chosen.handoff, take socket) {
-            continue
-        }
-        remaining[chosen.edge] = int.saturating_sub(chosen.room, 1u64)
     }
 }
 
 fn front_accept(take job: FrontAcceptJob) waits {
     let FrontAcceptJob(
+        counts: take counts,
         intake: take held,
         permits: take permits,
         interrupt,
@@ -105,8 +84,8 @@ fn front_accept(take job: FrontAcceptJob) waits {
     ) = take job
     let mut intake = take held
     while let Ok(take permit) = channel.receive(permits) {
-        let (until, at, room) = match take permit {
-            AcceptAt(at, room) => (At(interrupt, at), at, room),
+        let (until, at) = match take permit {
+            AcceptAt(at) => (At(interrupt, at), at),
             ReleaseListener(take reply) => {
                 release_front_listener(take intake, reply)
                 let _ = channel.send(events, ListenerReleased)
@@ -141,7 +120,10 @@ fn front_accept(take job: FrontAcceptJob) waits {
                     },
                 }
             },
-            EdgeIntake(edge, _, permits) => {
+            WorkerListener(worker) => {
+                let Some(reader) = view counts else {
+                    break
+                }
                 let Ok(
                     (take handoff, take accepted),
                 ): Result[
@@ -152,7 +134,15 @@ fn front_accept(take job: FrontAcceptJob) waits {
                 }
                 if let Error(
                     _,
-                ) = conn.send(permits, EdgePermit(edge, room, handoff: take handoff)) {
+                ) = conn.send(
+                    worker.supervisor,
+                    WorkerReady(WorkerPermit(
+                        id: worker.id,
+                        sockets: worker.sockets,
+                        counts: posted.reader(reader),
+                        handoff: take handoff,
+                    )),
+                ) {
                     break
                 }
                 match conn.receive_until(accepted, until) {
@@ -251,6 +241,8 @@ fn write_place_stream(
 }
 
 type FrontAcceptState {
+    load: Option[core.Publisher[WorkerLoad]],
+    last_count: u64,
     permits: Sender[FrontPermit],
     interrupt: ClockHand,
     network: bool,
@@ -272,6 +264,18 @@ fn front_accept_turn(
     mut site: PlaceFrontLoop,
     mut accept: FrontAcceptState,
 ) -> bool waits {
+    if let Some(load) = view accept.load {
+        let count = map.len(group.clients.connections)
+            + if option.is_some(accept.held) {
+                1u64
+            } else {
+                0u64
+            }
+        if accept.last_count != count {
+            let _ = posted.publish(load, shared.new(WorkerLoad(live: count)))
+            accept.last_count = count
+        }
+    }
     if let Some(cut) = accept.cut {
         if !accept.closed && host.mono_ns(group.clock) >= cut {
             accept.closed = true
@@ -301,12 +305,7 @@ fn front_accept_turn(
         && !accept.pending
         && !backlogged
         && arrival_room {
-        let room = if normal_room {
-            group.cfg.sockets_max - map.len(group.clients.connections)
-        } else {
-            0u64
-        }
-        let Some(next) = grant_front_accept(accept.permits, accept.deadline, room) else {
+        let Some(next) = grant_front_accept(accept.permits, accept.deadline) else {
             return false
         }
         accept.deadline = next
@@ -388,6 +387,18 @@ fn place_front_turn(
     if let ViaLink(site) = view dest {
         if list.len(site.table.deadlines) != 0u64 {
             earliest = order.min(earliest, site.table.deadlines[0u64].0)
+        }
+    }
+    if let Some(load) = view accept.load {
+        let count = map.len(group.clients.connections)
+            + if option.is_some(accept.held) {
+                1u64
+            } else {
+                0u64
+            }
+        if accept.last_count != count {
+            let _ = posted.publish(load, shared.new(WorkerLoad(live: count)))
+            accept.last_count = count
         }
     }
     if let Some(cut) = accept.cut {

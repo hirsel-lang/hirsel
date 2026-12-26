@@ -31,7 +31,7 @@ fn wire_group_allowance(frame_max: u64, maximum: u64) -> u64 noalloc {
 
 pub const CALLS_MAX: u32 = 256u32
 
-pub type WindowWant: codec + shareable + send {
+pub type WindowWant: codec + shareable + send + cross {
     calls: u32,
     byte_count: u64,
     head_bytes: u32,
@@ -44,7 +44,7 @@ pub type CallCredit: codec + shareable + key + send {
     share_bytes: u64,
 }
 
-type CreditAmount: shareable + key + send {
+type CreditAmount: shareable + key + send + cross {
     calls: u64,
     byte_count: u64,
 }
@@ -345,6 +345,7 @@ fn plan_credit_raise(
 }
 
 type CreditPeer: send {
+    lease: Option[CreditAmount],
     reply_bounds: List[u64],
     maximum: u64,
     backing: u64,
@@ -360,6 +361,8 @@ type CreditPeer: send {
 }
 
 type PlaceCredit: send {
+    worker: Option[(u64, core.Client[WorkerEvent])],
+    requests: Deque[LeaseCommand],
     peers: SeatTable[u64, CreditPeer],
     // Live peers in join order. A departed epoch stays until departures are half the list.
     orders: List[u64],
@@ -404,6 +407,8 @@ fn place_credit(
     session_max: u64,
 ) -> PlaceCredit {
     PlaceCredit(
+        worker: None,
+        requests: deque.new(),
         peers: seat_table(),
         orders: list.new(),
         departed: 0u64,
@@ -505,10 +510,20 @@ fn credit_join(
     list.push(mut book.orders, epoch)
     let maximum = reply_slots_max(reply_bounds)
     let window = call_window(epoch, want)
+    let lease = if option.is_some(book.worker) {
+        deque.push_back(
+            mut book.requests,
+            LeaseJoin(epoch, clone(caller), want, book.limit.calls, book.caller_max),
+        )
+        Some(NO_CREDIT)
+    } else {
+        None
+    }
     seat_store(
         mut book.peers,
         epoch,
         CreditPeer(
+            lease,
             reply_bounds: take reply_bounds,
             maximum,
             backing: 0u64,
@@ -591,6 +606,10 @@ fn credit_change_demand(
     before: CreditAmount,
     after: CreditAmount,
 ) -> bool {
+    if option.is_some(book.worker) {
+        credit_mark_waiting(mut book, epoch)
+        return false
+    }
     let covered = credit_demand_fits(book)
     let cap = book.limit
     let share = credit_min(after, cap)
@@ -620,6 +639,10 @@ fn credit_set_share(mut book: PlaceCredit, epoch: u64, share: CreditAmount) {
 }
 
 fn credit_divide(mut book: PlaceCredit) {
+    credit_divide_callers(mut book, int.U64_MAX)
+}
+
+fn credit_divide_callers(mut book: PlaceCredit, per_caller: u64) {
     let mut index: Map[Arc[Bytes], u64] = map.new()
     let mut peers: List[(u64, List[u64])] = list.new()
     let mut wants_calls: List[u64] = list.new()
@@ -650,7 +673,12 @@ fn credit_divide(mut book: PlaceCredit) {
                 i
             },
         }
-        wants_calls[at] = int.saturating_add(wants_calls[at], int.widen(peer.window.want.calls))
+        wants_calls[
+            at
+        ] = order.min(
+            per_caller,
+            int.saturating_add(wants_calls[at], int.widen(peer.window.want.calls)),
+        )
         wants_bytes[at] = int.saturating_add(wants_bytes[at], peer.window.want.byte_count)
     }
     let divided = credit_divided(book)
@@ -689,6 +717,14 @@ fn credit_waiting(peer: CreditPeer, floor: CreditAmount) -> bool {
     let held = credit_outstanding(peer.window)
     let unused = credit_left(peer.window.granted, peer.window.arrived)
     let head: u64 = int.widen(peer.window.want.head_bytes)
+    if let Some(lease) = peer.lease {
+        if !credit_within(
+            credit_head_need(peer.window),
+            credit_gap(credit_min(lease, peer.window.share), held),
+        ) {
+            return false
+        }
+    }
     let target = credit_min(
         CreditAmount(
             calls: int.widen(peer.window.want.calls),
@@ -830,6 +866,18 @@ fn credit_raises(mut book: PlaceCredit) -> List[(u64, CallCredit)] {
                 calls: order.min(book.limit.calls - book.held.calls, book.caller_max - caller_held),
                 byte_count: book.limit.byte_count - book.held.byte_count,
             )
+            let available = match peer.lease {
+                Some(
+                    lease,
+                ) => credit_min(
+                    available,
+                    credit_gap(
+                        credit_min(lease, peer.window.share),
+                        credit_outstanding(peer.window),
+                    ),
+                ),
+                None => available,
+            }
             let backing = order.min(
                 book.backing_max - book.scratch - book.backing,
                 book.session_max - wire_scratch_held(book, epoch) - peer.backing,
@@ -907,6 +955,9 @@ fn credit_finished(mut book: PlaceCredit, epoch: u64, amount: CreditAmount, maxi
     } else if credit_outstanding(book.peers.rows[i].1.window) == NO_CREDIT {
         let _ = seat_remove(mut book.peers, epoch)
     }
+    if option.is_some(book.worker) {
+        return_lease(mut book, epoch)
+    }
 }
 
 fn credit_leave(mut book: PlaceCredit, epoch: u64) {
@@ -942,7 +993,16 @@ fn credit_leave(mut book: PlaceCredit, epoch: u64) {
     credit_return(mut peer.window, unused)
     credit_subtract(mut book.held, mut book.callers, peer.caller, unused)
     if credit_outstanding(peer.window) != NO_CREDIT {
+        if option.is_some(book.worker) {
+            deque.push_back(
+                mut book.requests,
+                LeaseWant(epoch, WindowWant(calls: 0u32, byte_count: 0u64, head_bytes: 0u32)),
+            )
+        }
         seat_store(mut book.peers, epoch, take peer)
+    }
+    if option.is_some(book.worker) {
+        return_lease(mut book, epoch)
     }
     book.departed += 1u64
     credit_compact_orders(mut book)
@@ -1215,6 +1275,7 @@ fn credit_window_update(
     let mut peer = take found
     let before = peer.window.arrived
     let demand = credit_wanted(peer.window)
+    let head = peer.window.want.head_bytes
     let changed = peer.live && credit_forfeit(mut peer.window, epoch, want, spent)
     let mut released = false
     if changed {
@@ -1236,6 +1297,12 @@ fn credit_window_update(
         credit_floor_admit(mut book)
     }
     let next = window_demand(want)
+    if option.is_some(book.worker) {
+        if demand != next || head != want.head_bytes {
+            deque.push_back(mut book.requests, LeaseWant(epoch, want))
+        }
+        return_lease(mut book, epoch)
+    }
     if demand == next {
         credit_mark_waiting(mut book, epoch)
     } else if credit_change_demand(mut book, epoch, demand, next) {
@@ -1252,16 +1319,17 @@ fn credit_available(book: PlaceCredit, epoch: u64) -> CreditAmount noalloc {
 }
 
 fn credit_arrived(mut book: PlaceCredit, epoch: u64, amount: CreditAmount) -> bool {
-    match seat_change(
-        mut book.peers,
-        epoch,
-        scoped fn(mut peer: CreditPeer) -> bool {
-            peer.live && credit_spend(mut peer.window, amount)
-        },
-    ) {
-        Some(ok) => ok,
-        None => false,
+    let Some(i) = seat_position(book.peers, epoch) else {
+        return false
     }
+    if !book.peers.rows[i].1.live || !credit_spend(mut book.peers.rows[i].1.window, amount) {
+        return false
+    }
+    if option.is_some(book.worker) && book.peers.rows[i].1.window.want.head_bytes != 0u32 {
+        book.peers.rows[i].1.window.want.head_bytes = 0u32
+        deque.push_back(mut book.requests, LeaseWant(epoch, book.peers.rows[i].1.window.want))
+    }
+    true
 }
 
 type CreditRestore: shareable + key + send {
@@ -1508,19 +1576,21 @@ fn credit_reclaim_plans(
             continue
         }
         let same_caller = peer.caller == head.caller
-        let published = latest.read(option.unwrap(seat_value(owners, epoch)).state)
-        if published.reclaim_head == oldest {
-            let keep = credit_max(
-                protected,
-                credit_min(grant_share(published.grant), peer.window.share),
-            )
-            credit_reduce_shortage(
-                mut shortage,
-                same_caller,
-                credit_gap(unused, keep),
-                peer.maximum,
-            )
-            map.insert(mut plans, epoch, keep)
+        if let Some(owner) = seat_value(owners, epoch) {
+            let published = latest.read(owner.state)
+            if published.reclaim_head == oldest {
+                let keep = credit_max(
+                    protected,
+                    credit_min(grant_share(published.grant), peer.window.share),
+                )
+                credit_reduce_shortage(
+                    mut shortage,
+                    same_caller,
+                    credit_gap(unused, keep),
+                    peer.maximum,
+                )
+                map.insert(mut plans, epoch, keep)
+            }
         }
         list.push(
             mut holders,
@@ -1817,111 +1887,142 @@ fn wire_credit_frame(mut work: WireWork) -> Option[Frame] {
     None
 }
 
-fn edge_share(total: u64, edge: u64) -> u64 noalloc {
-    total / 2u64
-        + if edge == 0u64 {
-            total % 2u64
+type LeaseCommand: cross + send =
+    LeaseJoin(u64, Bytes, WindowWant, u64, u64)
+    | LeaseWant(u64, WindowWant)
+    | LeaseReturn(u64, CreditAmount)
+    | LeaseLeft(u64)
+
+type LeaseGrant: shareable + cross + send {
+    epoch: u64,
+    increase: CreditAmount,
+    target: CreditAmount,
+}
+
+type LeaseRoute {
+    worker: u64,
+    epoch: u64,
+    issued: CreditAmount,
+    target: CreditAmount,
+}
+
+type SessionLeases {
+    credit: PlaceCredit,
+    index: Map[(u64, u64), u64],
+    routes: SeatTable[u64, LeaseRoute],
+}
+
+fn session_leases(window: operator.Window) -> SessionLeases {
+    SessionLeases(
+        credit: place_credit(
+            CreditAmount(calls: window.calls, byte_count: window.byte_count),
+            window.calls,
+            int.U64_MAX,
+            int.U64_MAX,
+        ),
+        index: map.new(),
+        routes: seat_table(),
+    )
+}
+
+fn settle_leases(
+    mut leases: SessionLeases,
+    worker: u64,
+    take request: LeaseCommand,
+) -> List[(u64, LeaseGrant)] {
+    match take request {
+        LeaseJoin(epoch, take caller, want, calls, caller_max) => {
+            if leases.credit.next_epoch == 0u64 {
+                leases.credit.limit.calls = order.min(leases.credit.limit.calls, calls)
+                leases.credit.caller_max = caller_max
+            }
+            let key = credit_join(mut leases.credit, take caller, want, list.new())
+            map.insert(mut leases.index, (worker, epoch), key)
+            seat_store(
+                mut leases.routes,
+                key,
+                LeaseRoute(worker, epoch, issued: NO_CREDIT, target: NO_CREDIT),
+            )
+        },
+        LeaseWant(epoch, want) => {
+            let key = option.unwrap(option.copied(map.get(leases.index, (worker, epoch))))
+            let spent = option.unwrap(seat_value(leases.credit.peers, key)).window.arrived
+            let _ = credit_window_update(mut leases.credit, key, spent, want)
+        },
+        LeaseReturn(epoch, amount) => {
+            let key = option.unwrap(option.copied(map.get(leases.index, (worker, epoch))))
+            let peer = option.unwrap(seat_value(leases.credit.peers, key))
+            let spent = credit_add(peer.window.arrived, amount)
+            let want = peer.window.want
+            let _ = credit_window_update(mut leases.credit, key, spent, want)
+        },
+        LeaseLeft(epoch) => {
+            let key = option.unwrap(map.remove(mut leases.index, (worker, epoch)))
+            let _ = seat_remove(mut leases.routes, key)
+            credit_leave(mut leases.credit, key)
+        },
+    }
+    let caller_max = leases.credit.caller_max
+    credit_divide_callers(mut leases.credit, caller_max)
+    let _ = credit_raises(mut leases.credit)
+    let oldest = match credit_oldest(mut leases.credit) {
+        Some((_, key)) => key,
+        None => 0u64,
+    }
+    let plans = credit_reclaim_plans(leases.credit, seat_table(), oldest)
+    let mut grants: List[(u64, LeaseGrant)] = list.new()
+    for i in 0 .. list.len(leases.routes.rows) {
+        let key = leases.routes.rows[i].0
+        let peer = option.unwrap(seat_value(leases.credit.peers, key))
+        let increase = credit_left(peer.window.granted, leases.routes.rows[i].1.issued)
+        let head = if peer.window.want.head_bytes == 0u32 {
+            NO_CREDIT
         } else {
-            0u64
+            CreditAmount(calls: 1u64, byte_count: int.widen(peer.window.want.head_bytes))
         }
-}
-
-fn edge_window(total: operator.Window, edge: u64) -> operator.Window noalloc {
-    operator.Window(
-        calls: edge_share(total.calls, edge),
-        byte_count: edge_share(total.byte_count, edge),
-        reclaim_ns: total.reclaim_ns,
-    )
-}
-
-type EdgePlan: cross + shareable + send {
-    pool: u64,
-    grant: u64,
-}
-
-fn edge_fixed_grant[G: send, H: shareable + inert + send](
-    start: ServeUnitStart[G, H],
-    edge: u64,
-    pool: u64,
-) -> Result[u64, Capacity] {
-    let c = view start.core
-    let mut config = from_cross_wire_config(c.wire_config)
-    config.n_pool = pool
-    config.socket.pending_max = edge_share(config.socket.pending_max, edge)
-    let owners = edge_share(c.limit, edge)
-    let parked = parked_wire_service_bytes(
-        bytes[Option[ParkedWireService[G]]],
-        bytes[WireCallState[G]],
-    )
-    let wire = room_serving_bytes(
-        config,
-        bytes[WireSession[G]],
-        Some(parked),
-        owners,
-        no_rooms(),
-        None,
-        0u64,
-        true,
-    )?
-    let front = place_front_bytes(owners, 0u64, config.socket.max_frame)?
-    let extra = serve_unit_grant_extra(config, start.n_place)?
-    add_place_bytes(add_place_bytes(wire - owners * config.n_granted, front)?, extra)
-}
-
-fn balanced_edges[G: send, H: shareable + inert + send](
-    start: ServeUnitStart[G, H],
-    total: u64,
-) -> Option[(EdgePlan, EdgePlan)] {
-    let c = view start.core
-    let ServeBindNetwork(..) = view c.attach else {
-        return None
-    }
-    if c.limit < 2u64
-        || c.sockets_max < 2u64
-        || c.window.calls < 2u64
-        || c.window.byte_count / 2u64 < WIRE_FRAME_MAX
-        || c.wire_config.socket.pending_max < 2u64
-        || c.rooms.has_hooks
-        || c.admission != NoAdmission
-        || c.has_watch_probes
-        || c.replace_front
-        || c.routes_to_readers
-        || option.is_some(c.links)
-        || option.is_some(c.idle)
-        || option.is_some(c.shared_routes) {
-        return None
-    }
-    let config = from_cross_wire_config(c.wire_config)
-    let inbox = head_to_serve_bytes(config.socket.max_frame, config.n_pool)
-    let control = 1048576u64 + 2u64 * inbox + 2u64 * SERVE_CONTROL_BYTES
-    let mut available = int.saturating_sub(total, control)
-    for edge in 0u64 .. 2u64 {
-        let Ok(cost) = edge_fixed_grant(start, edge, config.n_pool / 2u64) else {
-            return None
-        }
-        let fixed = cost - config.n_pool / 2u64
-        available = int.saturating_sub(
-            available,
-            option.unwrap(charge.task(bytes[ServeUnitExit], fixed)),
+        let keep = option.unwrap_or(
+            option.copied(map.get(plans, key)),
+            credit_max(head, peer.window.share),
         )
-    }
-    let pool = order.min(available, config.n_pool) / 2u64
-    for edge in 0u64 .. 2u64 {
-        if option
-            .is_some(wire_credit_budget(
-            config,
-            pool,
-            edge_share(c.limit, edge),
-            edge_window(c.window, edge),
-        )) {
-            return None
+        let target = credit_min(keep, credit_outstanding(peer.window))
+        if increase != NO_CREDIT || target != leases.routes.rows[i].1.target {
+            let route = view leases.routes.rows[i].1
+            list.push(mut grants, (route.worker, LeaseGrant(epoch: route.epoch, increase, target)))
+            leases.routes.rows[i].1.issued = peer.window.granted
+            leases.routes.rows[i].1.target = target
         }
     }
-    let Ok(a) = edge_fixed_grant(start, 0u64, pool) else {
-        return None
+    take grants
+}
+
+fn return_lease(mut book: PlaceCredit, epoch: u64) {
+    let Some(i) = seat_position(book.peers, epoch) else {
+        deque.push_back(mut book.requests, LeaseLeft(epoch))
+        return
     }
-    let Ok(b) = edge_fixed_grant(start, 1u64, pool) else {
-        return None
+    let peer = view book.peers.rows[i].1
+    let current = option.unwrap(peer.lease)
+    let target = if peer.live {
+        peer.window.share
+    } else {
+        NO_CREDIT
     }
-    Some((EdgePlan(pool, grant: a), EdgePlan(pool, grant: b)))
+    let release = credit_gap(current, credit_max(target, credit_outstanding(peer.window)))
+    if release != NO_CREDIT {
+        book.peers.rows[i].1.lease = Some(credit_left(current, release))
+        deque.push_back(mut book.requests, LeaseReturn(epoch, release))
+    }
+}
+
+fn install_lease(mut book: PlaceCredit, grant: LeaseGrant) -> bool {
+    let Some(i) = seat_position(book.peers, grant.epoch) else {
+        return false
+    }
+    let current = option.unwrap(book.peers.rows[i].1.lease)
+    let next = credit_add(current, grant.increase)
+    book.peers.rows[i].1.lease = Some(next)
+    book.peers.rows[i].1.window.share = credit_min(next, grant.target)
+    return_lease(mut book, grant.epoch)
+    credit_mark_waiting(mut book, grant.epoch)
+    true
 }

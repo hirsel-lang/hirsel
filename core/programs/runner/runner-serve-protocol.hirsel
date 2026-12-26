@@ -1,8 +1,3 @@
-// Format 36 Posted registers are single-reader only:
-// - `ReleaseWatermark`: written by Head after `DirJournaled` and before `ReleasedBatch`; read by Serve.
-// - `ServeLifecycle`: written by `serve_place_loop`; read by Serve.
-// - `PubRoundState`: written by Publisher (`RoundRegister`); read by Serve.
-
 pub type ReleaseWatermark: shareable + cross {
     durable_version: u64,
     generation: u64,
@@ -31,7 +26,6 @@ pub type PubRoundState: shareable + cross {
 
 resource type WatermarkPublisher: send {
     pub_handle: core.Publisher[ReleaseWatermark],
-    mirror: Option[core.Publisher[ReleaseWatermark]],
     current: ReleaseWatermark,
     on_drop: Option[Shared[ReleaseWatermark]],
 } drop(w) {
@@ -58,7 +52,6 @@ fn new_watermark_register(
     let (take pub_handle, take reader) = posted.new(shared.new(current))
     let wrapped = WatermarkPublisher(
         pub_handle: take pub_handle,
-        mirror: None,
         current,
         on_drop: Some(halted_watermark(current)),
     )
@@ -66,17 +59,8 @@ fn new_watermark_register(
     Ok((take wrapped, take reader))
 }
 
-fn mirror_watermark(mut w: WatermarkPublisher) -> core.Reader[ReleaseWatermark] {
-    let (take publisher, take reader) = posted.new(shared.new(w.current))
-    w.mirror = Some(take publisher)
-    take reader
-}
-
 fn post_watermark(w: WatermarkPublisher, value: Shared[ReleaseWatermark]) {
     let _ = posted.publish(w.pub_handle, shared.share(value))
-    if let Some(other) = view w.mirror {
-        let _ = posted.publish(other, shared.share(value))
-    }
 }
 
 fn watermark_update(mut w: WatermarkPublisher) {
@@ -109,7 +93,7 @@ fn watermark_halt(mut w: WatermarkPublisher) {
 fn watermark_disarm(take w: WatermarkPublisher) {
     let mut held = take w
     held.on_drop = None
-    let WatermarkPublisher(pub_handle: _, mirror: _, current: _, on_drop: _) = take held
+    let WatermarkPublisher(pub_handle: _, current: _, on_drop: _) = take held
 }
 
 fn new_lifecycle_register() -> (core.Publisher[ServeLifecycle], core.Reader[ServeLifecycle]) {
@@ -656,6 +640,7 @@ type ServeToHead: cross =
     CrossTurnBatch(CrossTurn)
     | CrossHistoryTurn(u64, CrossTurn)
     | CrossClaimQueue(u64, Bytes)
+    | CrossRegisterWorker(u64, core.Client[HeadToServe], core.Client[()])
     | CrossRegisterRow(u64, core.Client[u64])
     | CrossOwnerLeft(u64)
     | CrossRetireCaller(Caller)
@@ -669,8 +654,8 @@ type ServeToHead: cross =
     | CrossGrantedCallAsk(u64, u64, u64, u64, Caller, Bytes, Bytes, StreamId, u64, u64)
 
 type CrossPubIn: cross =
-    CrossPubJoin(u64, u64, Option[Bytes])
-    | CrossPubSubscribed(u64, u32, u64, Bytes)
+    CrossPubJoin(u64, u64, Option[Bytes], Option[core.Publisher[RoomGrantSet]])
+    | CrossPubSubscribed(u64, u32, u64, Bytes, Option[core.Publisher[RoomGrantSet]])
     | CrossPubUnsubscribed(u64, u32)
     | CrossPubLeft(u64)
     | CrossPubDrained
@@ -731,6 +716,7 @@ type HeadToServe: cross =
 
 type ServeControl: cross =
     CtrlWake
+    | CtrlLease(LeaseGrant)
     | CtrlCheckIdle
     | CtrlResumeAccept
     | CtrlReplacementFront(Socket)
@@ -835,36 +821,23 @@ type ServeFrontAttach: cross =
     | ServeLocalFront(FrontSource, StaticFn[LocalFrontStartFn])
 
 type ReplyRoutes: send {
-    primary: core.Client[HeadToServe],
-    other: Option[core.Client[HeadToServe]],
+    workers: List[core.Client[HeadToServe]],
 }
 
 fn reply_routes(routes: ReplyRoutes) -> ReplyRoutes {
-    ReplyRoutes(
-        primary: conn.client(routes.primary),
-        other: match view routes.other {
-            Some(other) => Some(conn.client(other)),
-            None => None,
-        },
-    )
+    let mut workers: List[core.Client[HeadToServe]] = list.with_capacity(list.len(routes.workers))
+    for worker in routes.workers {
+        list.push(mut workers, conn.client(worker))
+    }
+    ReplyRoutes(workers: take workers)
 }
 
 fn reply_route(routes: ReplyRoutes, worker: u64) -> View[core.Client[HeadToServe]] in routes {
-    if worker == 1u64 {
-        if let Some(other) = view routes.other {
-            return view other
-        }
-    }
-    view routes.primary
+    view routes.workers[worker]
 }
 
 type ServeReady: cross =
-    ServeStarted(
-        core.Client[HeadToServe],
-        core.Client[ServeControl],
-        Option[core.Client[HeadToServe]],
-        Option[Addr],
-    )
+    ServeStarted(core.Client[HeadToServe], core.Client[ServeControl], Option[Addr])
     | ServeStartListenError(NetError)
     | ServeStartCapacity(u64, u64)
     | ServeStartMissing(String)
@@ -905,8 +878,7 @@ type ServeCoreStart: cross {
     report: Option[Stderr],
     links: Option[places.ServingEntry],
     initial_status: Shared[StatusImage],
-    released_reader: Option[core.Reader[ReleaseWatermark]],
-    other_reader: Option[core.Reader[ReleaseWatermark]],
+    released_reader: core.Reader[ReleaseWatermark],
     lifecycle_reader: core.Reader[ServeLifecycle],
     pub_round_reader: core.Reader[PubRoundState],
     to_head: core.Client[ServeToHead],
@@ -1456,6 +1428,7 @@ fn decode_cross_sub_input(raw: Bytes) -> Option[(SubscriptionInput, Option[u64])
         Some(
             members,
         ) => Some(RoomGrants(
+            remote: None,
             members,
             root: latest.new(arc.new(empty_room_grants(members))),
             hooks: room_hooks,
@@ -1558,6 +1531,7 @@ fn decode_cross_join_first(raw: Bytes) -> Option[JoinSubscribe] {
         Some(
             members,
         ) => Some(RoomGrants(
+            remote: None,
             members,
             root: latest.new(arc.new(empty_room_grants(members))),
             hooks: room_hooks,

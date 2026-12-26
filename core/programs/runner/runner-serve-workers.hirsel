@@ -1,0 +1,619 @@
+const SESSION_WORKER_LIMIT: u64 = 16u64
+
+fn worker_capacity(total: u64, count: u64, id: u64) -> u64 noalloc {
+    total / count
+        + if id < total % count {
+            1u64
+        } else {
+            0u64
+        }
+}
+
+type WorkerPlan: cross + shareable + send {
+    pool: u64,
+    grant: u64,
+}
+
+fn worker_rooms(plan: CrossRoomPlan) -> CrossRoomPlan {
+    let mut sizing = plan.sizing
+    sizing.relay_bytes = 0u64
+    CrossRoomPlan(sizing, has_hooks: false)
+}
+
+fn worker_grant[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    count: u64,
+    id: u64,
+    pool: u64,
+) -> Result[u64, Capacity] {
+    let c = view start.core
+    let mut config = from_cross_wire_config(c.wire_config)
+    config.n_pool = pool
+    config.socket.pending_max = worker_capacity(config.socket.pending_max, count, id)
+    let owners = worker_capacity(c.limit, count, id)
+    let parked = parked_wire_service_bytes(
+        bytes[Option[ParkedWireService[G]]],
+        bytes[WireCallState[G]],
+    )
+    let wire = room_serving_bytes(
+        config,
+        bytes[WireSession[G]],
+        Some(parked),
+        owners,
+        from_cross_room_plan(worker_rooms(c.rooms)),
+        None,
+        0u64,
+        true,
+    )?
+    let front = place_front_bytes(owners, 0u64, config.socket.max_frame)?
+    let pipe = if c.rooms.has_hooks {
+        room_pipe_bytes(config.room_policy, c.rooms.sizing, owners)
+    } else {
+        0u64
+    }
+    let extra = add_place_bytes(serve_unit_grant_extra(config, start.n_place)?, pipe)?
+    add_place_bytes(add_place_bytes(wire - owners * config.n_granted, front)?, extra)
+}
+
+fn worker_pool_fits(
+    config: WireConfig,
+    owners: u64,
+    window: operator.Window,
+    input_frame: u64,
+) -> bool {
+    let returns = wire_return_fixed(wire_return_capacity(
+        config,
+        config.n_pool,
+        owners,
+        window.calls,
+    ))
+    let fixed = wire_service_job_bytes(config) + returns
+    let largest = order.min(
+        int.saturating_sub(WIRE_SESSION_CEILING, wire_fixed_pool_bytes(config) + config.n_granted),
+        CREDIT_ITEM_FIXED + REPLY_CEILING + 2u64 * wire_window_item(window.byte_count),
+    )
+    if config.n_pool
+        < fixed
+            + order.max(largest, CREDIT_ITEM_FIXED + REPLY_CEILING + wire_window_buffers(window)) {
+        return false
+    }
+    if input_frame <= std.wsock.RECEIVE_LOAN_BYTES {
+        return true
+    }
+    let scratch = (config.n_pool - fixed - largest) / owners
+    scratch / (2u64 * config.socket.max_frame) >= config.room_policy.blocks
+}
+
+fn funded_workers[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    total: u64,
+    count: u64,
+) -> Option[List[WorkerPlan]] {
+    let c = view start.core
+    let mut config = from_cross_wire_config(c.wire_config)
+    let supervisor = room_network_bytes(c)
+        + 1048576u64
+        + SERVE_CONTROL_BYTES
+        + count * (charged_task(SERVE_LIFE_RELAY_BYTES) + 16384u64)
+        + c.limit * 2048u64
+    let mut available = int.saturating_sub(total, supervisor)
+    let ceiling = config.n_pool / count
+    for id in 0u64 .. count {
+        let Ok(cost) = worker_grant(start, count, id, ceiling) else {
+            return None
+        }
+        available = int.saturating_sub(
+            available,
+            option.unwrap(charge.task(bytes[ServeUnitExit], cost - ceiling)),
+        )
+    }
+    let pool = order.min(ceiling, available / count)
+    config.n_pool = pool
+    let mut plans: List[WorkerPlan] = list.with_capacity(count)
+    for id in 0u64 .. count {
+        let owners = worker_capacity(c.limit, count, id)
+        config.socket.pending_max = worker_capacity(c.wire_config.socket.pending_max, count, id)
+        if !worker_pool_fits(config, owners, c.window, c.rooms.sizing.input_frame) {
+            return None
+        }
+        let Ok(grant) = worker_grant(start, count, id, pool) else {
+            return None
+        }
+        list.push(mut plans, WorkerPlan(pool, grant))
+    }
+    Some(take plans)
+}
+
+fn worker_plans[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    total: u64,
+) -> List[WorkerPlan] {
+    let c = view start.core
+    let ServeBindNetwork(..) = view c.attach else {
+        return list.new()
+    }
+    if c.admission != NoAdmission
+        || c.has_watch_probes
+        || c.replace_front
+        || c.routes_to_readers
+        || option.is_some(c.links)
+        || option.is_some(c.idle)
+        || option.is_some(c.shared_routes) {
+        return list.new()
+    }
+    let mut count = order.min(
+        SESSION_WORKER_LIMIT,
+        order.min(c.limit, order.min(c.sockets_max, c.wire_config.socket.pending_max)),
+    )
+    while count > 0u64 {
+        if let Some(take plans) = funded_workers(start, total, count) {
+            return take plans
+        }
+        count -= 1u64
+    }
+    list.new()
+}
+
+type WorkerLoad: shareable + cross {
+    live: u64
+}
+
+type WorkerEvent: cross =
+    WorkerControl(ServeControl)
+    | WorkerLife(u64, ServeLifeEvent)
+    | WorkerLost
+    | WorkerReady(WorkerPermit)
+    | WorkerArrival(EdgeSocket)
+    | WorkerDemand(u64, LeaseCommand)
+
+fn worker_controls(take inbox: Inbox[ServeControl], take events: core.Client[WorkerEvent]) waits {
+    while let Ok(take msg) = conn.receive(inbox) {
+        if let Error(_) = conn.send(events, WorkerControl(take msg)) {
+            return
+        }
+    }
+    let _ = conn.send(events, WorkerLost)
+}
+
+fn worker_life(
+    id: u64,
+    take inbox: Inbox[ServeLifeEvent],
+    take events: core.Client[WorkerEvent],
+) waits {
+    while let Ok(take msg) = conn.receive(inbox) {
+        let ended = match msg {
+            LifeServeEnded(_) => true,
+            _ => false,
+        }
+        if let Error(_) = conn.send(events, WorkerLife(id, take msg)) {
+            return
+        }
+        if ended {
+            return
+        }
+    }
+    let _ = conn.send(events, WorkerLost)
+}
+
+type SessionWorker {
+    handle: ServeHandle,
+    life: Task[()],
+    replies: core.Client[HeadToServe],
+    control: core.Client[ServeControl],
+}
+
+fn launch_worker[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    id: u64,
+    count: u64,
+    plan: WorkerPlan,
+    rooms: Option[core.Client[RoomTransfer]],
+    events: core.Client[WorkerEvent],
+) -> Result[SessionWorker, StartError] waits {
+    let c = view start.core
+    let ServeBindNetwork(_, _, start_front) = view c.attach else {
+        return Error(Missing("network edge"))
+    }
+    let (
+        take ready,
+        take started,
+    ): (
+        core.Client[ServeReady],
+        Inbox[ServeReady],
+    ) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
+    let (
+        take notify,
+        take life,
+    ): (
+        core.Client[ServeLifeEvent],
+        Inbox[ServeLifeEvent],
+    ) = conn.new(16u64, bytes 2048u64) ?=> hosting_shortage
+    let owners = worker_capacity(c.limit, count, id)
+    let sockets = worker_capacity(c.sockets_max, count, id)
+    let mut config = from_cross_wire_config(c.wire_config)
+    config.n_pool = plan.pool
+    config.socket.pending_max = worker_capacity(config.socket.pending_max, count, id)
+    let worker = ServeUnitStart(
+        place: start.place,
+        n_place: start.n_place,
+        core: ServeCoreStart(
+            attach: ServeLocalFront(
+                WorkerOpens(WorkerIntake(id, count, sockets, supervisor: conn.client(events))),
+                start_front,
+            ),
+            wire_config: to_cross_wire_config(config),
+            window: c.window,
+            tasks: c.tasks,
+            clock: c.clock,
+            random: c.random,
+            telemetry: c.telemetry,
+            limit: owners,
+            app_sockets: 0u64,
+            sockets_max: sockets,
+            shared_routes: None,
+            proxies: clone(c.proxies),
+            target: clone(c.target),
+            digest: clone(c.digest),
+            handle: c.handle,
+            rooms: worker_rooms(c.rooms),
+            admission: NoAdmission,
+            bind_owner_bytes: c.bind_owner_bytes,
+            has_wire_bind: c.has_wire_bind,
+            has_call_grants: c.has_call_grants,
+            has_watch_probes: false,
+            replace_front: false,
+            routes_to_readers: false,
+            store_id: c.store_id,
+            idle: None,
+            has_first_write: c.has_first_write,
+            report: c.report,
+            links: None,
+            initial_status: shared.share(c.initial_status),
+            released_reader: posted.reader(c.released_reader),
+            lifecycle_reader: posted.reader(c.lifecycle_reader),
+            pub_round_reader: posted.reader(c.pub_round_reader),
+            to_head: conn.client(c.to_head),
+            to_pub: conn.client(c.to_pub),
+            to_root: take notify,
+            ready: take ready,
+        ),
+    )
+    let room_hub = match view rooms {
+        Some(to) => Some(conn.client(to)),
+        None => None,
+    }
+    let handle = UnitServe(
+        task.try_spawn_unit(
+            c.tasks,
+            bytes plan.grant,
+            take worker,
+            None,
+            take room_hub,
+            run_session_worker,
+        )
+            ?=> |(cap, _)| hosting_shortage(cap),
+    )
+    let (take running, take replies, take control, _) = await_serve_ready(take handle, started)?
+    if id != 0u64 {
+        let (
+            ack,
+            done,
+        ): (core.Client[()], Inbox[()]) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
+        if let Error(
+            _,
+        ) = conn.send(
+            c.to_head,
+            CrossRegisterWorker(id, conn.client(reply_route(replies, 0u64)), take ack),
+        ) {
+            return Error(Missing("worker route"))
+        }
+        if let Error(_) = conn.receive(done) {
+            return Error(Missing("worker registration"))
+        }
+    }
+    let relay = task.try_spawn(
+        c.tasks,
+        bytes SERVE_LIFE_RELAY_BYTES,
+        id,
+        take life,
+        conn.client(events),
+        worker_life,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    Ok(SessionWorker(
+        handle: take running,
+        life: take relay,
+        replies: conn.client(reply_route(replies, 0u64)),
+        control: take control,
+    ))
+}
+
+fn relay_worker_control(workers: List[SessionWorker], take control: ServeControl) waits {
+    let count = list.len(workers)
+    for id in 0 .. count {
+        let command = match view control {
+            CtrlWake => CtrlWake,
+            CtrlResumeAccept => CtrlResumeAccept,
+            CtrlStopWorkers => CtrlStopWorkers,
+            CtrlStatusSnapshot(img) => CtrlStatusSnapshot(shared.share(img)),
+            CtrlHistoryOpen(open, room, markers) => {
+                let to = match view markers {
+                    Some(tx) => Some(conn.client(tx)),
+                    None => None,
+                }
+                CtrlHistoryOpen(open, worker_capacity(room, count, id), take to)
+            },
+            _ => {
+                let _ = conn.send(workers[0].control, take control)
+                return
+            },
+        }
+        let _ = conn.send(workers[id].control, take command)
+    }
+}
+
+type SessionLoad {
+    cursor: u64,
+    busy_ns: u64,
+    elapsed_ns: u64,
+}
+
+fn session_load() -> SessionLoad {
+    SessionLoad(cursor: 0u64, busy_ns: 0u64, elapsed_ns: 0u64)
+}
+
+fn sample_worker_cpu(mut load: SessionLoad, cpu: u64, elapsed: u64) noalloc {
+    if cpu == 0u64 || cpu > elapsed {
+        return
+    }
+    load.busy_ns = load.busy_ns / 2u64 + cpu
+    load.elapsed_ns = load.elapsed_ns / 2u64 + elapsed
+}
+
+fn next_session_worker(
+    permits: List[Option[WorkerPermit]],
+    capacity: u64,
+    load: SessionLoad,
+    pending: bool,
+) -> Option[u64] {
+    if !pending {
+        return None
+    }
+    let count = list.len(permits)
+    let mut best: Option[u64] = None
+    let mut fewest = int.U64_MAX
+    let mut full: Option[u64] = None
+    for offset in 0 .. count {
+        let id = (load.cursor + offset) % count
+        if let Some(permit) = view permits[id] {
+            let live = posted.read(permit.counts).value.live
+            if live >= permit.sockets {
+                if option.is_none(full) {
+                    full = Some(id)
+                }
+            } else if live < fewest {
+                best = Some(id)
+                fewest = live
+            }
+        }
+    }
+    let cpu_available = load.elapsed_ns < 100000u64 || load.busy_ns >= load.elapsed_ns / 2u64
+    if fewest != 0u64 && count < capacity && (cpu_available || option.is_none(best)) {
+        Some(count)
+    } else if option.is_some(best) {
+        best
+    } else {
+        full
+    }
+}
+
+fn run_serve_workers[G: send, H: shareable + inert + send](
+    take start: ServeUnitStart[G, H],
+    take generations: Option[core.Client[GenerationPort[G, H]]],
+    take plans: List[WorkerPlan],
+) -> ServeUnitExit waits {
+    if list.is_empty(plans) {
+        return run_session_worker(take start, take generations, None)
+    }
+    let ready = conn.client(start.core.ready)
+    let to_root = conn.client(start.core.to_root)
+    match supervise_workers(start, plans) {
+        Ok(take exit) => {
+            let _ = conn.send(to_root, LifeServeEnded(clone_serve_unit_exit(exit)))
+            take exit
+        },
+        Error(take error) => report_serve_start_error(take ready, take error),
+    }
+}
+
+fn supervise_workers[G: send, H: shareable + inert + send](
+    start: ServeUnitStart[G, H],
+    plans: List[WorkerPlan],
+) -> Result[ServeUnitExit, StartError] waits {
+    let c = view start.core
+    let ServeBindNetwork(network, addr, _) = view c.attach else {
+        return Error(Missing("network listener"))
+    }
+    let (
+        take listener,
+        bound,
+    ) = host.listen_with(network, addr, 128u16, front_listen_options()) ?=> |err| Listen(err)
+    let count = list.len(plans)
+    let (
+        events,
+        inbox,
+    ): (
+        core.Client[WorkerEvent],
+        Inbox[WorkerEvent],
+    ) = conn.new(16u64 * count + 16u64, bytes 262144u64) ?=> hosting_shortage
+    let (take rooms, take room_task) = start_room_network(c)?
+    let first = launch_worker(start, 0u64, count, plans[0], rooms, events)?
+    let mut workers: List[SessionWorker] = [take first]
+    let mut permits: List[Option[WorkerPermit]] = [None]
+    let mut leases = session_leases(c.window)
+    let mut load = session_load()
+    let mut status = shared.share(c.initial_status)
+    let (
+        command,
+        from_root,
+    ): (
+        core.Client[ServeControl],
+        Inbox[ServeControl],
+    ) = conn.new(SERVE_CONTROL_CAP, bytes SERVE_CONTROL_BYTES) ?=> hosting_shortage
+    let (more, next): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let accepting = task.try_spawn(
+        c.tasks,
+        bytes 65536u64,
+        take listener,
+        conn.client(events),
+        take next,
+        c.clock,
+        accept_worker_clients,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    let controlling = task.try_spawn(
+        c.tasks,
+        bytes (SERVE_CONTROL_RELAY_BYTES + SERVE_CONTROL_BYTES),
+        take from_root,
+        conn.client(events),
+        worker_controls,
+    )
+        ?=> |(cap, _)| hosting_shortage(cap)
+    if let Error(
+        _,
+    ) = conn.send(
+        c.ready,
+        ServeStarted(conn.client(workers[0].replies), take command, Some(bound)),
+    ) {
+        return Error(Missing("session start handshake"))
+    }
+    let mut stopped = 0u64
+    let mut ended = 0u64
+    let mut abandoned = 0u64
+    let mut history = 0u64
+    let mut accepted = true
+    let mut draining = false
+    let mut growing = true
+    let mut pending: Option[EdgeSocket] = None
+    let result = loop {
+        let Ok(take event) = conn.receive(inbox) else {
+            break ServeUnitMissing("session supervisor")
+        }
+        match take event {
+            WorkerControl(take ctrl) => {
+                match view ctrl {
+                    CtrlStatusSnapshot(img) => {
+                        status = shared.share(img)
+                    },
+                    CtrlHistoryOpen(..) => {
+                        history = list.len(workers)
+                        accepted = true
+                    },
+                    CtrlStopWorkers => {
+                        draining = true
+                    },
+                    _ => (),
+                }
+                relay_worker_control(workers, take ctrl)
+            },
+            WorkerReady(take permit) => {
+                let id = permit.id
+                permits[id] = Some(take permit)
+                if id + 1u64 == list.len(workers) && growing {
+                    growing = false
+                    if id == 0u64 {
+                        let _ = channel.send(more, ())
+                    }
+                }
+            },
+            WorkerArrival(take socket) => {
+                pending = Some(take socket)
+            },
+            WorkerDemand(id, take request) => {
+                let started = host.mono_ns(c.clock)
+                let cpu = host.thread_cpu_ns(c.clock)
+                let grants = settle_leases(mut leases, id, take request)
+                let busy = int.saturating_sub(host.thread_cpu_ns(c.clock), cpu)
+                sample_worker_cpu(
+                    mut load,
+                    busy,
+                    int.saturating_sub(host.mono_ns(c.clock), started),
+                )
+                for take (worker, grant) in take grants {
+                    let _ = conn.send(workers[worker].control, CtrlLease(grant))
+                }
+            },
+            WorkerLife(id, LifePrepared(_)) => if id == 0u64 {
+                let _ = conn.send(c.to_root, LifePrepared(Some(bound)))
+            },
+            WorkerLife(_, LifeWorkersStopped) => {
+                stopped += 1u64
+                if stopped == list.len(workers) {
+                    stopped = 0u64
+                    let _ = conn.send(c.to_root, LifeWorkersStopped)
+                }
+            },
+            WorkerLife(_, LifeHistoryReady(open, ok)) => {
+                history -= 1u64
+                accepted = accepted && ok
+                if history == 0u64 {
+                    let _ = conn.send(c.to_root, LifeHistoryReady(open, accepted))
+                }
+            },
+            WorkerLife(_, LifeServeEnded(ServeUnitOk(lost))) => {
+                draining = true
+                abandoned += lost
+                ended += 1u64
+                if ended == list.len(workers) {
+                    break ServeUnitOk(abandoned)
+                }
+            },
+            WorkerLife(_, LifeServeEnded(take problem)) => break take problem,
+            WorkerLife(_, take other) => {
+                let _ = conn.send(c.to_root, take other)
+            },
+            WorkerLost => break ServeUnitMissing("session relay"),
+        }
+        if !growing && !draining && history == 0u64 {
+            let Some(id) = next_session_worker(permits, count, load, option.is_some(pending)) else {
+                continue
+            }
+            let state = posted.read(c.lifecycle_reader)
+            if state.value.retire || state.value.closed || option.is_some(state.value.drain) {
+                continue
+            }
+            if id == list.len(workers) {
+                let next_worker = match launch_worker(start, id, count, plans[id], rooms, events) {
+                    Ok(take w) => take w,
+                    Error(_) => break ServeUnitMissing("session expansion"),
+                }
+                let _ = conn.send(next_worker.control, CtrlStatusSnapshot(shared.share(status)))
+                list.push(mut workers, take next_worker)
+                list.push(mut permits, None)
+                growing = true
+            } else {
+                load.cursor = id + 1u64
+                let permit = option.unwrap(replace(mut permits[id], None))
+                let socket = option.unwrap(replace(mut pending, None))
+                let _ = conn.send(permit.handoff, take socket)
+                let _ = channel.send(more, ())
+            }
+        }
+    }
+    let _ = task.cancel_join(take accepting)
+    let _ = task.cancel_join(take controlling)
+    let finished = ended == list.len(workers)
+    for take worker in take workers {
+        let SessionWorker(handle: take handle, life: take relay, ..) = take worker
+        let _ = task.cancel_join(take relay)
+        if finished {
+            join_serve_handle(take handle)
+        } else {
+            cancel_join_serve_handle(take handle)
+        }
+    }
+    if let Some(take running) = take room_task {
+        let _ = task.cancel_join(take running)
+    }
+    Ok(take result)
+}

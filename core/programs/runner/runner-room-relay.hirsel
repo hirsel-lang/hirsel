@@ -76,7 +76,7 @@ pub fn room_policy(settings: RoomRelaySettings) -> Result[RoomPolicy, String] {
     ))
 }
 
-type RoomKey: key + send {
+type RoomKey: key + shareable + cross {
     entry: u32,
     arg: Bytes
 }
@@ -89,6 +89,7 @@ type RoomRelayIn: send =
     | RoomMessage(RoomSession, Box[RoomMsgBlock])
     | Ring(RoomSession, RoomBell)
     | RoomGone(RoomSession, RoomGoneToken)
+    | FromRoomHub(RoomAnswer)
 
 type RoomOut: send =
     Fill(Box[RoomLiveBuffer])
@@ -105,7 +106,7 @@ type RoomGoneToken: send {
     marker: u8
 }
 
-type RoomSeat: send {
+type RoomSeat: shareable + cross {
     key: RoomKey,
     member: RoomMember,
     wait_order: u64,
@@ -115,18 +116,18 @@ type RoomSeat: send {
     after: Option[RoomPeer],
 }
 
-type RoomChange: send = RoomUnchanged | RoomClear(u64, u32) | RoomSet(u64, u32)
+type RoomChange: shareable + cross = RoomUnchanged | RoomClear(u64, u32) | RoomSet(u64, u32)
 
-type RoomPostOp: send = RoomLeave | RoomUpdate(RoomChange, u32, u64)
+type RoomPostOp: shareable + cross = RoomLeave | RoomUpdate(RoomChange, u32, u64)
 
-type RoomCarrier: send {
+type RoomCarrier: shareable + cross {
     room_slot: u32,
     instance: u64,
     state: Bytes,
     op: RoomPostOp,
 }
 
-type RoomMsgBlock: send {
+type RoomMsgBlock: shareable + cross {
     instance: u64,
     admission: u64,
     member_epoch: u32,
@@ -138,9 +139,7 @@ type RoomMsgBlock: send {
 
 type RoomDesk: send {
     session: RoomSession,
-    grants: Latest[RoomGrantSet],
-    out: Sender[RoomOut],
-    owner: WirePort,
+    route: DeskRoute,
     wake: Option[RoomBell],
     posted: bool,
     ring: Option[RoomRing],
@@ -158,7 +157,7 @@ type RoomDue: ordered + send {
     high: u64,
 }
 
-type RoomPeer: send {
+type RoomPeer: shareable + cross {
     session: RoomSession,
     seat: u32
 }
@@ -319,10 +318,13 @@ fn room_desk_due(mut relay: RoomRelay, id: RoomSession) {
 }
 
 fn notify_room_owner(mut desk: RoomDesk) {
+    let LocalDesk(_, _, owner, _) = view desk.route else {
+        return
+    }
     let Some(bell) = replace(mut desk.wake, None) else {
         return
     }
-    match port_try(desk.owner, wire_event(BellRoom(bell))) {
+    match port_try(owner, wire_event(BellRoom(bell))) {
         Ok(()) => {
             desk.posted = false
         },
@@ -334,7 +336,11 @@ fn notify_room_owner(mut desk: RoomDesk) {
 }
 
 fn room_out(mut desk: RoomDesk, take message: RoomOut) {
-    if let Ok(()) = channel.try_send(desk.out, take message) {
+    let LocalDesk(_, out, _, _) = view desk.route else {
+        return_room_token(desk, take message)
+        return
+    }
+    if let Ok(()) = channel.try_send(out, take message) {
         desk.posted = true
         notify_room_owner(mut desk)
     }
@@ -641,7 +647,7 @@ fn room_reconcile_seat(mut relay: RoomRelay, rounds: Latest[RoundAt], id: RoomSe
         let Some(room_seat) = desk.seats[at] else {
             return
         }
-        let round_now = latest.read(rounds).at
+        let round_now = desk_round_at(rounds, desk.route)
         if round_now == ROUND_HALTED {
             let stamp = Some((ROUND_HALTED, 0u64))
             if room_seat.member.reconciled == stamp {
@@ -649,22 +655,22 @@ fn room_reconcile_seat(mut relay: RoomRelay, rounds: Latest[RoundAt], id: RoomSe
             }
             (None, room_seat.member.grant, room_seat.member.admission, room_seat.roster_slot, stamp)
         } else {
-            let seq_now = latest.read(desk.grants).seq
+            let seq_now = desk_grant_sequence(desk.route)
             if seq_now != 0u64
                 && room_seat.member.reconciled == Some((round_now, seq_now))
-                && latest.read(rounds).at == round_now {
+                && desk_round_at(rounds, desk.route) == round_now {
                 return
             }
-            match read_room_grants(rounds, desk.grants) {
+            match committed_desk_grant(rounds, desk.route, room_seat.member.sub) {
                 Some(
-                    (grants, committed),
+                    (selected, seq, committed),
                 ) => (
-                    selected_room_grant(grants, committed, room_seat.member.sub),
+                    selected,
                     room_seat.member.grant,
                     room_seat.member.admission,
                     room_seat.roster_slot,
-                    if grants.seq != 0u64 {
-                        Some((committed, grants.seq))
+                    if seq != 0u64 {
+                        Some((committed, seq))
                     } else {
                         None
                     },
@@ -1047,9 +1053,9 @@ fn relay_message_target(
         recipient_grant,
     ) = room_grant_pair(
         rounds,
-        sender.grants,
+        sender.route,
         send_seat.member.sub,
-        recipient.grants,
+        recipient.route,
         recv_seat.member.sub,
     )?
     let targets_peer = if block.to == 0u32 {
@@ -1280,7 +1286,10 @@ fn room_drop_desk(mut relay: RoomRelay, id: RoomSession) {
         room_leave_seat(mut relay, id, int.narrow(i))
     }
     if let Some(take removed) = map.remove(mut relay.desks, id) {
-        let out = channel.sender(removed.out)
+        let Some(take out) = local_desk_sender(removed.route) else {
+            return_room_closed(removed)
+            return
+        }
         // try_send-drop-ok: the owner inbox reserves owner_tokens, one per token the relay may
         let _ = channel.try_send(out, ClosedDesk(take removed))
     }
@@ -1288,6 +1297,7 @@ fn room_drop_desk(mut relay: RoomRelay, id: RoomSession) {
 
 fn room_relay_event(mut relay: RoomRelay, rounds: Latest[RoundAt], take message: RoomRelayIn) {
     match take message {
+        FromRoomHub(_) => fail("room answer reached the hub"),
         Desk(take arrived) => {
             let mut desk = take arrived
             let id = desk.session
