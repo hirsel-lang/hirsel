@@ -2216,11 +2216,14 @@ start function and `_initialize`.
 
 ### Call descriptors
 
-The 64-byte call descriptor holds the module (0), the export's name and length
-(8, 16), parameter rows (24), type bytes (32), the argument count (40), the
+The 64-byte call descriptor holds the address of the 152-byte module
+descriptor (0), the export's name and length (8, 16), parameter rows (24),
+type bytes (32), the argument count (40), the
 kind descriptor of a new handle (48), the result byte (56) and the release
-byte (57). Parameter rows have 16 bytes. A handle's row starts with its
-kind descriptor. Type rows have two bytes, a type and a loan's element type.
+byte (57). Bit 0 of byte 58 selects the generated owned-instance frame.
+For packed bytes, the last four bytes hold the unsigned byte limit.
+Parameter rows have 16 bytes. A handle's row starts with its kind descriptor.
+Type rows have two bytes, a type and a loan's scalar element tag (1–9).
 Arguments have 16 bytes. A loan uses both words, its address and element
 count. Every other argument uses the first.
 
@@ -2228,12 +2231,17 @@ count. Every other argument uses the first.
 | --- | --- | --- |
 | 0 | | unit |
 | 1, 2, 3 | `u8`, `u16`, `u32` | 32-bit, 64-bit, `f32` |
-| 4, 5, 6 | `i8`, `i16`, `i32` | `f64`, new handle, refused |
-| 7, 8, 9 | 64-bit, `f32`, `f64` | |
+| 4, 5 | `i8`, `i16` | `f64`, new handle |
+| 6 | `i32` | packed bytes (`OffsetLow`) |
+| 7 | 64-bit | packed bytes (`LengthLow`) |
+| 8 | `f32` | instantiate an owned instance |
+| 9 | `f64` | |
 | 10, 11, 12 | view, exclusive loan, handle | |
 
-`out` receives one word on success, zero for unit. A kind descriptor holds 2
-in the byte at offset 8 and the release call descriptor's address at 16, or
+`out` receives one word on success, zero for unit. A release consumes the
+first handle and clears the in-flight marks on any other handle arguments.
+A kind descriptor holds 2 in the byte at offset 8 and the release call
+descriptor's address at 16, or
 zero without a release. [FFI-15](../../docs/spec/foreign.md) gives the module
 descriptor, import rows and packed stop word.
 

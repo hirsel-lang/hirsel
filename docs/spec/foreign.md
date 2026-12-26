@@ -1720,14 +1720,22 @@ then the mode byte at 56 and seven zero bytes. Memory and initializer
 name address-length pairs follow at bytes 64 and 80. Seven words at byte 96
 carry the allocator slot, resolved heap base, start, exclusive end, alignment,
 input placement and growth flags. An absent allocator uses an all-ones slot and
-six zero words. The allocator import row describes the one-argument guest
+six zero words. Input placement requires an allocator slot below the import
+count. Otherwise entry fails with `Fail("invalid contained descriptor")`.
+The allocator import row describes the one-argument guest
 signature. The wrapper receives the six host scalar arguments separately.
 Each 64-byte row aligned to 8 bytes holds namespace address and length, field address
 and length, lane-byte address and parameter count, result tag at 48, request
 authority at 49 (0 for a bare reply or 1 for a requesting target), six
 zero bytes and relocated wrapper address at 56. Lengths and counts are `u64`.
-The slot is the import ordinal. Tags 1 through 6 denote `i32`, `u32`, `i64`,
-`u64`, `f32`, `f64` in order. Only a result may use 0 for unit.
+The slot is the import ordinal. Import tags 1 through 6 denote `i32`, `u32`,
+`i64`, `u64`, `f32`, `f64` in order. Only a result may use 0 for unit.
+
+The call descriptor uses a separate result byte at offset 56. Values 0–5
+mean unit, 32-bit integer, 64-bit integer, `f32`, `f64` and new handle.
+Values 6 and 7 unpack an `i64` as `OffsetLow` and `LengthLow` respectively,
+with the `u32` byte limit at offset 60. Value 8 constructs an owned instance
+through the generated frame (bit 0 at offset 58).
 
 **Caching.** The part key is `H("hirsel.contained-object.v3", m ‖ t ‖ k ‖ i ‖ r ‖ b)`.
 `m` is the module's 32-byte pin, `t` the target triple text, `k` the compiler

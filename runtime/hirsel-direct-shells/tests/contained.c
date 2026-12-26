@@ -86,8 +86,12 @@ typedef struct {
 typedef struct {
     Word artifact, length, area, area_length, operations, imports, import_count, mode;
     Word memory, memory_length, initialize, initialize_length;
+    Word allocator_slot, allocator_base, allocator_start, allocator_end, allocator_alignment, allocator_place, allocator_grow;
 } Module;
+_Static_assert(sizeof(Module) == 152, "GuestModule size");
+_Static_assert(offsetof(Module, allocator_slot) == 96 && offsetof(Module, allocator_place) == 136, "GuestModule allocator");
 typedef struct { Word module, name, name_length, parameters, types, count, kind; uint8_t result, release, zero[6]; } Call;
+_Static_assert(sizeof(Call) == 64 && offsetof(Call, result) == 56 && offsetof(Call, release) == 57, "GuestCall flags");
 
 #define GUEST __attribute__((section("guest"), noinline)) static
 #define TRAP_WORD 0xffffffffffffffffUL
@@ -290,7 +294,8 @@ static const uint8_t lanes[] = {1, 3, 5, 6}, wide[] = {3};
 #define IMPORT_ROW(l, n, result, requesting, f) {NAME("env"), NAME("f"), (Word)(l), n, (result) | (requesting) << 8, (Word)(f)}
 static const Word imports[][8] = {IMPORT_ROW(lanes, 4, 1, 0, reply), IMPORT_ROW(wide, 1, 0, 1, request),
     IMPORT_ROW(wide, 1, 1, 0, memory), IMPORT_ROW(wide, 1, 1, 0, again), IMPORT_ROW(wide, 1, 1, 0, silent)};
-#define MODULE(image, mode) {(Word)&(image), sizeof(Image), NAME("area"), 0, (Word)imports, 5, mode, NAME("memory"), NAME("_initialize")}
+#define MODULE(image, mode) {(Word)&(image), sizeof(Image), NAME("area"), 0, (Word)imports, 5, mode, \
+    NAME("memory"), NAME("_initialize"), UINT64_MAX, 0, 0, 0, 0, 0, 0}
 static const Module task = MODULE(image, 0), per_call = MODULE(image, 1), owned = MODULE(image, 2), stray = MODULE(broken, 2);
 
 static const uint8_t act_types[] = {3, 0, 3, 0, 7, 0};
@@ -392,11 +397,20 @@ static void refusal_cases(Word ctx) {
     assert(hirsel_core_contained_call_v4(ctx, &act_once, 0, NULL, NULL, &out, 9) == 1 && said(ctx, invalid, 9));
     assert(key[0] == 23 && key[1] == 42 && out == 0x5a5a && fetch(ctx) == before);
 
-    bad = per_call;
-    bad.area = (Word)"gone";
     Call loans = measure;
     loans.module = (Word)&bad;
     Word args[4] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        bad = owned;
+        bad.allocator_place = 1;
+        if (i) bad.allocator_slot = bad.import_count;
+        assert(hirsel_core_contained_instantiate_v4(ctx, &bad, key, 9) == 1 && said(ctx, invalid, 9));
+        bad.mode = 1;
+        assert(hirsel_core_contained_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
+        assert(key[0] == 23 && key[1] == 42 && out == 0x5a5a && fetch(ctx) == before);
+    }
+    bad = per_call;
+    bad.area = (Word)"gone";
     assert(hirsel_core_contained_call_v4(ctx, &loans, 0, NULL, args, &out, 9) == 1 && said(ctx, invalid, 9));
     // Nothing ran in the guest, so an owned instance stays usable.
     Word live[2];
@@ -419,6 +433,28 @@ static void refusal_cases(Word ctx) {
     for (Word i = 2; i <= 6; ++i) {
         assert(run(ctx, &act_once, NULL, &out, IMPORT, 2, i) == 1 && said(ctx, "invalid contained guest memory", 9));
         assert(out == 0x5a5a && fetch(ctx) == before);
+    }
+}
+
+static void scalar_cases(Word ctx) {
+    Word before = fetch(ctx), args[4] = {0};
+    uint8_t scalar[] = {0, 0}, loans[] = {10, 1, 11, 1};
+    Call value = CALL(per_call, "make", none, scalar, 1, 0, 1, 0);
+    Call lengths = CALL(per_call, "lengths", none, loans, 2, 0, 1, 0);
+    for (unsigned field = 0; field < 3; ++field) {
+        uint8_t *tag = field ? &loans[2 * field - 1] : scalar;
+        for (unsigned n = 0; n <= UINT8_MAX; ++n) {
+            *tag = n;
+            Word out = 0x5a5a;
+            uint8_t status = hirsel_core_contained_call_v4(ctx, field ? &lengths : &value, 0, NULL, args, &out, 9);
+            if (n >= 1 && n <= 9) {
+                assert(!status && out == 0);
+            } else {
+                assert(status == 1 && said(ctx, "invalid contained descriptor", 9) && out == 0x5a5a);
+            }
+            assert(fetch(ctx) == before);
+        }
+        *tag = 1;
     }
 }
 
@@ -554,11 +590,19 @@ static void handle_cases(Word ctx) {
     }
     Word pair[][2] = {{first, 0}, {second, 0}};
     assert(!hirsel_core_contained_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) && out == 150);
-    // An explicit release and a mechanical one each run the guest once.
-    assert(!hirsel_core_contained_call_v4(ctx, &release_call, 0, key, pair[0], &out, 9));
+    Word third;
+    args[0][0] = 25;
+    assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &third, 9));
+    const Word params[][2] = {{(Word)kind, 0}, {0, 0}, {(Word)kind, 0}, {(Word)kind, 0}};
+    const uint8_t types[] = {12, 0, 3, 0, 12, 0, 12, 0};
+    const Call release_many = CALL(owned, "release", params, types, 4, 0, 0, 1);
+    Word many[][2] = {{first, 0}, {0, 0}, {second, 0}, {third, 0}};
+    assert(!hirsel_core_contained_call_v4(ctx, &release_many, 0, key, many[0], &out, 9));
     assert(hirsel_core_contained_call_v4(ctx, &use_two, 0, key, pair[0], &out, 9) == 1 && said(ctx, "foreign handle released", 9));
+    assert(!hirsel_core_contained_call_v4(ctx, &use_two, 0, key, many[2], &out, 9) && out == 75);
+    assert(!hirsel_core_contained_call_v4(ctx, &release_call, 0, key, many[3], &out, 9));
     hirsel_core_foreign_cleanup(ctx, &second, path, 2);
-    assert(!run(ctx, &act_owned, key, &out, COUNT, 0, 0) && out == 60 + 100 + 50 + 1);
+    assert(!run(ctx, &act_owned, key, &out, COUNT, 0, 0) && out == 60 + 100 + 25 + 50 + 1);
     // The released pointer can be held again. A trap then orphans it.
     args[0][0] = 666;
     assert(!hirsel_core_contained_call_v4(ctx, &make_call, 0, key, args[0], &first, 9));
@@ -589,6 +633,7 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     assert(callbacks == 6 && state_seen == 0x1234);
     stop_cases(ctx);
     refusal_cases(ctx);
+    scalar_cases(ctx);
     fault_cleanup(ctx);
     memory_cases(ctx);
     loan_cases(ctx);
