@@ -6,6 +6,26 @@ type Recent {
     previous: Option[Sample]
 }
 
+type BuildSeries: key {
+    series: Series,
+    hirsel_sha: String,
+    driver_digest: String
+}
+
+type RunKey = (String, String, String, String)
+
+fn run_key(s: Series, sample: Sample) -> RunKey {
+    (clone(s.host), clone(s.suite), clone(sample.hirsel_sha), clone(sample.driver_digest))
+}
+
+fn nonblank_identity(value: String) -> String {
+    if string.is_empty(string.trim(value)) {
+        ""
+    } else {
+        clone(value)
+    }
+}
+
 fn history_num(s: String, name: String) -> Result[f64, String] {
     match std.float.parse64(s) {
         Ok(v) if positive(v) => Ok(v),
@@ -20,8 +40,8 @@ fn history_row(line: String, row: u64) -> Result[(Series, Sample), String] {
         list.push(mut fields, string.from(word))
         at = end
     }
-    if list.len(fields) != 15 {
-        return Error("expected 15 TSV fields")
+    if list.len(fields) != 15 && list.len(fields) != 16 {
+        return Error("expected 15 or 16 TSV fields")
     }
     for i in [3u64, 4u64, 5u64, 6u64, 7u64, 8u64] {
         if string.is_empty(string.trim(fields[i])) {
@@ -34,7 +54,11 @@ fn history_row(line: String, row: u64) -> Result[(Series, Sample), String] {
     let series = Series(
         host: clone(fields[4]),
         suite: clone(fields[3]),
-        driver_digest: clone(fields[6]),
+        workload_identity: if list.len(fields) == 16 {
+            nonblank_identity(fields[15])
+        } else {
+            ""
+        },
         workload: clone(fields[7]),
         metric: clone(fields[8]),
         peer_name: clone(fields[11]),
@@ -43,6 +67,7 @@ fn history_row(line: String, row: u64) -> Result[(Series, Sample), String] {
         path: "history.tsv",
         row: row,
         hirsel_sha: clone(fields[5]),
+        driver_digest: clone(fields[6]),
         measured_epoch: history_num(fields[1], "measured_epoch")?,
         hirsel_num: history_num(fields[9], "hirsel_num")?,
         peer_num: history_num(fields[12], "peer_num")?,
@@ -52,7 +77,7 @@ fn history_row(line: String, row: u64) -> Result[(Series, Sample), String] {
     Ok((series, sample))
 }
 
-fn remember(mut recent: Map[Series, Recent], take key: Series, take value: Sample) {
+fn remember[K: key](mut recent: Map[K, Recent], take key: K, take value: Sample) {
     let Some(take pair) = map.remove(mut recent, key) else {
         map.insert(mut recent, take key, Recent(latest: take value, previous: None))
         return
@@ -75,16 +100,38 @@ fn remember(mut recent: Map[Series, Recent], take key: Series, take value: Sampl
     }
 }
 
+fn history_gap(mut r: Report, s: Series, pair: Recent, detail: Map[RunKey, bool]) {
+    let Some(p) = view pair.previous else {
+        return
+    }
+    let latest = view pair.latest
+    let mut id = identity(s, true)
+    if latest.hirsel_sha == p.hirsel_sha && latest.driver_digest == p.driver_digest {
+        string.push(
+            mut id, "/variability/\(string.byte_len(latest.hirsel_sha)):\(latest.hirsel_sha)/\(latest.driver_digest)",
+        )
+    } else {
+        string.push(mut id, "/compiler-change")
+    }
+    if aggregate(s.workload, s.suite) && map.contains(detail, run_key(s, latest)) {
+        note(mut r.suppressed, "history.tsv", id, "aggregate duplicates workload history")
+    } else if latest.higher_is_better != p.higher_is_better {
+        note(mut r.quarantine, "history.tsv", id, "inconsistent metric direction")
+    } else {
+        compare(mut r, id, s, latest, pair.previous, "")
+    }
+}
+
 fn history(mut r: Report, raw: String) {
     let mut at = 0u64
     let mut row = 0u64
-    let mut recent: Map[Series, Recent] = map.new()
-    let mut detail: Map[(String, String, String), bool] = map.new()
+    let mut within: Map[BuildSeries, Recent] = map.new()
+    let mut detail: Map[RunKey, bool] = map.new()
     while let Some((line, end)) = string.next_line(raw, at) {
         at = end
         row += 1
         if row == 1 {
-            if line != HEADER {
+            if line != HEADER && line != "\(HEADER)\tworkload_identity" {
                 note(mut r.quarantine, "history.tsv", "header", "invalid history header")
                 return
             }
@@ -96,13 +143,14 @@ fn history(mut r: Report, raw: String) {
         match history_row(line, row) {
             Ok((s, sample)) => {
                 if !aggregate(s.workload, s.suite) {
-                    map.insert(
-                        mut detail,
-                        (clone(s.host), clone(s.suite), clone(s.driver_digest)),
-                        true,
-                    )
+                    map.insert(mut detail, run_key(s, sample), true)
                 }
-                remember(mut recent, take s, take sample)
+                let key = BuildSeries(
+                    series: s,
+                    hirsel_sha: clone(sample.hirsel_sha),
+                    driver_digest: clone(sample.driver_digest),
+                )
+                remember(mut within, take key, take sample)
             },
             Error(why) => note(mut r.quarantine, "history.tsv", "line \(row)", why),
         }
@@ -110,18 +158,14 @@ fn history(mut r: Report, raw: String) {
     if row == 0 {
         note(mut r.quarantine, "history.tsv", "header", "missing history header")
     }
-    for (s, pair) in recent {
-        let Some(p) = view pair.previous else {
-            continue
+    let mut across: Map[Series, Recent] = map.new()
+    for (key, pair) in within {
+        history_gap(mut r, key.series, pair, detail)
+        if key.series.workload_identity != "" {
+            remember(mut across, clone(key.series), clone(pair.latest))
         }
-        let id = identity(s, true)
-        if aggregate(s.workload, s.suite)
-            && map.contains(detail, (clone(s.host), clone(s.suite), clone(s.driver_digest))) {
-            note(mut r.suppressed, "history.tsv", id, "aggregate duplicates workload history")
-        } else if pair.latest.higher_is_better != p.higher_is_better {
-            note(mut r.quarantine, "history.tsv", id, "inconsistent metric direction")
-        } else {
-            compare(mut r, id, s, pair.latest, pair.previous, "")
-        }
+    }
+    for (s, pair) in across {
+        history_gap(mut r, s, pair, detail)
     }
 }
