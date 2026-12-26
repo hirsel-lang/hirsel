@@ -258,6 +258,7 @@ fn h3_direct_law_server(take job: H3DirectLawJob) -> (u64, u64) waits {
                     early_requests: std.set.new(),
                     head_deadlines: map.new(),
                     blocked_deadlines: map.new(),
+                    body_deadlines: map.new(),
                     stop_phase: NotStopping,
                     paused: map.new(),
                     read_scratch: list.new(),
@@ -669,6 +670,104 @@ fn front_h3_field_deadlines_reclaim_and_serve(r: Random, tasks: Tasks) -> Result
     }
     let _ = task.cancel_join(take server)
     h3_law_stop_place(take place)
+    let _ = task.cancel_join(take dir_task)
+    h3_sim_env_stop(take env)
+    Ok(())
+}
+
+@test
+fn front_h3_body_deadline_rejects_delayed_and_serves_timely(
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let env = h3_sim_env(tasks, 30289u64, 1000000u64)
+    let clock = env.clock
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let place = h3_law_start_place(tasks, clock, directory, 1u64, b"web", true)
+    let mut echo = edge_default_policy()
+    echo.prefix = Some("/echo")
+    echo.body_max = Some(5u64)
+    echo.body_timeout_ms = Some(400u64)
+    list.push(mut echo.methods, "POST")
+    let route = EdgeFeedRow(
+        group: "web",
+        incarnation: 1u64,
+        names: [EdgeFeedName(name: "web.test", challenge: TlsAlpn01)],
+        forward: EdgeFeedHttp("web", [take echo]),
+    )
+    let (take edge, _, pins) = h3_law_multi_sni_setup(r, ["web.test"], [take route])
+    let (
+        take udp,
+        address,
+    ) = result.unwrap(host.udp_bind(env.udp_net, std.net.localhost(443u16), h3_law_udp_opts()))
+    let mut limits = edge_h3_limits()
+    limits.connections_max = 1u32
+    limits.unvalidated_max = 1u32
+    limits.max_streams_bidi = 4u64
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let server = task.spawn(
+        tasks,
+        bytes option.unwrap(edge_h3_task_bytes(limits)),
+        H3EdgeServerJob(
+            socket: take udp,
+            edge: take edge,
+            directory: share_directory(directory),
+            limits,
+            stop: Some(take stop_rx),
+            r: provide.random(30290u64),
+            clock,
+            tasks,
+        ),
+        run_h3_law_server,
+    )
+    let pin = option.unwrap(map.get(pins, string.from("web.test")))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 3000u64)
+    let Ok(
+        take client0,
+    ) = h3_law_connect(
+        env.udp_net,
+        clock,
+        provide.random(30291u64),
+        address,
+        string.from("web.test"),
+        pin,
+        4u64,
+        deadline,
+    ) else {
+        return Error("H3 body deadline handshake failed")
+    }
+    let mut client = take client0
+    let delayed = h3.request(
+        mut client.h,
+        mut client.ep,
+        h3_law_req_fields(b"POST", b"web.test", b"/echo", list.new()),
+        false,
+    )
+        ?=> |_| "delayed H3 request failed"
+    let delayed_by = std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64)
+    let (delayed_status, _, _) = h3_law_response(mut client, clock, delayed, delayed_by)?
+    if delayed_status != 408u16 {
+        return Error("delayed H3 body was not rejected with 408")
+    }
+    let (
+        timely_status,
+        _,
+        timely_body,
+    ) = h3_law_exchange(
+        mut client,
+        clock,
+        h3_law_req_fields(b"POST", b"web.test", b"/echo", list.new()),
+        b"ok",
+        deadline,
+    )?
+    if timely_status != 200u16 || timely_body != b"web:ok" {
+        return Error("timely H3 body did not succeed after delayed-body cleanup")
+    }
+    let _ = channel.try_send(stop_tx, int.saturating_add(host.mono_ns(clock), 200000000u64))
+    let _ = task.join(take server)
+    let _ = take client
+    h3_law_stop_place(take place)
+    let _ = take directory
     let _ = task.cancel_join(take dir_task)
     h3_sim_env_stop(take env)
     Ok(())
