@@ -1,24 +1,9 @@
 // What the kernel counted, to hold against what it sampled. A counter without
 // a sampling period is never throttled, so it sees all of the program's work.
-// The totals start 262144 bytes into the group's shared scratch: +16 records
-// lost with no record of the loss, +24 failed loss reads by event, +96 exit usage,
-// +240 set when its counters take in the threads it starts, +248 and +256 the
-// two core types of a hybrid processor or zero, +264 and +272 the sample window,
-// +280 the first attach counter start, +512 a record for each event.
-@private_kernel
-fn tally(root: u64) -> u64 noalloc {
-    root + 256 + 262144
-}
-
-// An event's record. The drains add its sampled periods at +0 and its throttle
-// records at +8. +16 and +40 hold the value, enabled and running times of
-// closed counters for each core type, +64 and +72 the first task's counters,
-// +88 throttled ns, +80 the errno that refused a counter, or `no_room`. An attached thread keeps
-// its counters at +88 and +96 of the event's first ring. A counter is held as
-// its descriptor plus one.
+// A counter is stored as its descriptor plus one.
 @private_kernel
 fn event_tally(root: u64, index: u64) -> u64 noalloc {
-    tally(root) + 512 + index * 96
+    shared_scratch(root) + rt.offset_of(PerfScratch, totals) + index * bytes[PerfTotals]
 }
 
 // Stands for an event left uncounted because its counter would have taken turns
@@ -69,8 +54,9 @@ fn find_core_types(root: u64) noalloc {
     let core = core_type(0)
     let atom = core_type(1)
     if core != 0 && atom != 0 {
-        rt.store64(tally(root) + 248, core)
-        rt.store64(tally(root) + 256, atom)
+        let scratch = rt.borrow_mut(PerfScratch, shared_scratch(root))
+        scratch.core_types[0] = core
+        scratch.core_types[1] = atom
     }
 }
 
@@ -79,10 +65,10 @@ fn find_core_types(root: u64) noalloc {
 // one CPU needs none.
 @private_kernel
 fn core_bits(root: u64, kind: u64, index: u64) -> u64 noalloc {
-    if kind != 0 || rt.load64(root + 232) != 0 {
+    if kind != 0 || rt.borrow(PerfGroup, perf_group(root)).layout.per_cpu != 0 {
         0
     } else {
-        rt.load64(tally(root) + 248 + index * 8) << 32
+        rt.borrow(PerfScratch, shared_scratch(root)).core_types[index] << 32
     }
 }
 
@@ -90,7 +76,7 @@ fn core_bits(root: u64, kind: u64, index: u64) -> u64 noalloc {
 @private_kernel
 fn paired_events(root: u64, plan: u64) -> u64 noalloc {
     let mut n = 0
-    if rt.load64(tally(root) + 248) != 0 {
+    if rt.borrow(PerfScratch, shared_scratch(root)).core_types[0] != 0 {
         if plan_kind(plan) == 0 {
             n = 1
         }
@@ -146,23 +132,20 @@ fn event_config(plan: u64, index: u64) -> u64 noalloc {
 // bits: 1 starts it disabled.
 @private_kernel
 fn counter_open(plan: u64, index: u64, core: u64, tid: u64, group: u64, flags: u64) -> u64 noalloc {
-    let attr = rt.stack_alloc(96, 8)
-    rt.zero(attr, 96)
-    rt.store32(attr, event_kind(plan, index))
-    rt.store32(attr + 4, 96)
-    rt.store64(attr + 8, event_config(plan, index) | (core << 32))
-    rt.store64(attr + 32, 3)
-    // exclude_hv and exclude_kernel
-    rt.store64(
-        attr + 40,
-        flags
-            | 64
-            | if (plan_flags(plan) & 1) == 0 {
-                32
-            } else {
-                0
-            },
-    )
+    let attr = rt.stack_alloc(bytes[PerfAttrV3], 8)
+    rt.zero(attr, bytes[PerfAttrV3])
+    let event = rt.borrow_mut(PerfAttrV3, attr)
+    event.kind = rt.u32(event_kind(plan, index))
+    event.size = rt.u32(bytes[PerfAttrV3])
+    event.config = event_config(plan, index) | (core << 32)
+    event.read_format = 3
+    event.flags = flags
+        | 64
+        | if (plan_flags(plan) & 1) == 0 {
+            32
+        } else {
+            0
+        }
     rt.syscall(298, attr, tid, 0 - 1, group, 8)
 }
 
@@ -236,7 +219,8 @@ fn find_room(root: u64, plan: u64, core: u64) noalloc {
             full = true
         }
         if i > events && event_kind(plan, index) == 0 && (full || fd == 0 - 22) {
-            rt.store64(event_tally(root, index) + 80, rt.global(no_room))
+            let stats = rt.borrow_mut(PerfTotals, event_tally(root, index))
+            stats.refused = rt.global(no_room)
         }
         i = i + 1
     }
@@ -248,20 +232,21 @@ fn find_room(root: u64, plan: u64, core: u64) noalloc {
 
 @private_kernel
 fn watchdog_open(core: u64, group: u64) -> u64 noalloc {
-    let attr = rt.stack_alloc(96, 8)
-    rt.zero(attr, 96)
-    rt.store32(attr + 4, 96)
-    rt.store64(attr + 8, core << 32)
-    rt.store64(attr + 32, 3)
-    rt.store64(attr + 40, 96)
+    let attr = rt.stack_alloc(bytes[PerfAttrV3], 8)
+    rt.zero(attr, bytes[PerfAttrV3])
+    let event = rt.borrow_mut(PerfAttrV3, attr)
+    event.size = rt.u32(bytes[PerfAttrV3])
+    event.config = core << 32
+    event.read_format = 3
+    event.flags = 96
     rt.syscall(298, attr, 0, 0 - 1, group, 8)
 }
 
 @private_kernel
 fn plan_counters(root: u64, plan: u64) noalloc {
-    find_room(root, plan, rt.load64(tally(root) + 248))
-    if rt.load64(tally(root) + 256) != 0 {
-        find_room(root, plan, rt.load64(tally(root) + 256))
+    find_room(root, plan, rt.borrow(PerfScratch, shared_scratch(root)).core_types[0])
+    if rt.borrow(PerfScratch, shared_scratch(root)).core_types[1] != 0 {
+        find_room(root, plan, rt.borrow(PerfScratch, shared_scratch(root)).core_types[1])
     }
 }
 
@@ -269,12 +254,12 @@ fn plan_counters(root: u64, plan: u64) noalloc {
 // exec, with the threads it will start.
 @private_kernel
 fn tally_open(root: u64, index: u64, tid: u64, launch: u64, out: u64) noalloc {
-    let plan = rt.load64(root + 128)
-    let refused = event_tally(root, index) + 80
+    let plan = rt.borrow(LinuxProfRing, root).plan
+    let stats = rt.borrow_mut(PerfTotals, event_tally(root, index))
     rt.zero(out, 16)
-    if rt.load64(refused) != rt.global(no_room) {
+    if stats.refused != rt.global(no_room) {
         let core = if event_kind(plan, index) == 0 {
-            rt.load64(tally(root) + 248)
+            rt.borrow(PerfScratch, shared_scratch(root)).core_types[0]
         } else {
             0
         }
@@ -286,7 +271,7 @@ fn tally_open(root: u64, index: u64, tid: u64, launch: u64, out: u64) noalloc {
                 if i == 0 {
                     core
                 } else {
-                    rt.load64(tally(root) + 256)
+                    rt.borrow(PerfScratch, shared_scratch(root)).core_types[1]
                 },
                 tid,
                 0 - 1,
@@ -300,7 +285,7 @@ fn tally_open(root: u64, index: u64, tid: u64, launch: u64, out: u64) noalloc {
             if rt.sys_errno(fd) == 0 {
                 rt.store64(out + i * 8, fd + 1)
             } else if fd != 0 - 3 {
-                rt.store64(refused, 0 - fd)
+                stats.refused = 0 - fd
             }
             i = if core != 0 {
                 i + 1
@@ -316,13 +301,13 @@ fn tally_open(root: u64, index: u64, tid: u64, launch: u64, out: u64) noalloc {
 @private_kernel
 fn tally_start(root: u64, pid: u64, launch: u64) noalloc {
     let events = if launch != 0 {
-        plan_events(rt.load64(root + 128))
+        plan_events(rt.borrow(LinuxProfRing, root).plan)
     } else {
         1
     }
     let mut i = 0
     while i < events {
-        tally_open(root, i, pid, launch, event_tally(root, i) + 64)
+        tally_open(root, i, pid, launch, event_tally(root, i) + rt.offset_of(PerfTotals, counters))
         i = i + 1
     }
 }
@@ -330,18 +315,20 @@ fn tally_start(root: u64, pid: u64, launch: u64) noalloc {
 // Add the counters at `held` to the three words of each core type at `to`.
 @private_kernel
 fn tally_read(root: u64, index: u64, held: u64, to: u64) noalloc {
-    let buf = rt.stack_alloc(24, 8)
+    let buf = rt.stack_alloc(bytes[CounterReading], 8)
     let mut i = 0
     while i < 2 {
         let fd = rt.load64(held + i * 8)
         if fd != 0 {
-            if rt.syscall(0, fd - 1, buf, 24) == 24 {
-                let at = to + i * 24
-                rt.store64(at, rt.load64(at) + rt.load64(buf))
-                rt.store64(at + 8, rt.load64(at + 8) + rt.load64(buf + 8))
-                rt.store64(at + 16, rt.load64(at + 16) + rt.load64(buf + 16))
+            if rt.syscall(0, fd - 1, buf, bytes[CounterReading]) == bytes[CounterReading] {
+                let read = rt.borrow(CounterReading, buf)
+                let sum = rt.borrow_mut(CounterReading, to + i * bytes[CounterReading])
+                sum.value = sum.value + read.value
+                sum.enabled = sum.enabled + read.enabled
+                sum.running = sum.running + read.running
             } else {
-                rt.store64(event_tally(root, index) + 80, 5)
+                let stats = rt.borrow_mut(PerfTotals, event_tally(root, index))
+                stats.refused = 5
             }
         }
         i = i + 1
@@ -368,7 +355,7 @@ fn unreported(ring: u64, failed: u64) -> u64 noalloc {
     if hirsel_core_prof_loss(ring, extra) == 0 {
         rt.load64(extra)
     } else {
-        rt.store64(failed, rt.load64(failed) | (1 << rt.load64(ring + 32)))
+        rt.store64(failed, rt.load64(failed) | (1 << rt.borrow(LinuxProfRing, ring).event))
         0
     }
 }
@@ -376,7 +363,7 @@ fn unreported(ring: u64, failed: u64) -> u64 noalloc {
 // Stop the counters at `held` and keep their counts.
 @private_kernel
 fn tally_fold(root: u64, index: u64, held: u64) noalloc {
-    tally_read(root, index, held, event_tally(root, index) + 16)
+    tally_read(root, index, held, event_tally(root, index) + rt.offset_of(PerfTotals, closed))
     tally_close(held)
 }
 
@@ -384,8 +371,8 @@ fn tally_fold(root: u64, index: u64, held: u64) noalloc {
 @private_kernel
 fn tally_end(root: u64, keep: bool) noalloc {
     let mut i = 0
-    while i < plan_events(rt.load64(root + 128)) {
-        let held = event_tally(root, i) + 64
+    while i < plan_events(rt.borrow(LinuxProfRing, root).plan) {
+        let held = event_tally(root, i) + rt.offset_of(PerfTotals, counters)
         if keep {
             tally_fold(root, i, held)
         } else {
@@ -395,64 +382,77 @@ fn tally_end(root: u64, keep: bool) noalloc {
     }
 }
 
-// Words for the reader: the sampling rate, the unreported losses, the number of
-// events, then eleven for each: the sampled periods, the throttle records, why it
-// has no counter and both core types' counts. The kernel's clock counts kernel
-// time even when told not to, so the exited program's user time caps it. A
-// running program has none. Returns the bytes written.
+type TallyHeader {
+    hz: u64,
+    lost: u64,
+    events: u64,
+}
+
+type EventFacts {
+    period: u64,
+    throttles: u64,
+    refused: u64,
+    counts: Inline[CounterReading, 2],
+    failed: u64,
+    throttle_ns: u64,
+}
+
+@private_kernel
+fn event_facts(out: u64, index: u64) -> u64 noalloc {
+    out + bytes[TallyHeader] + index * bytes[EventFacts]
+}
+
+// The kernel's clock counts kernel time even when told not to. The exited
+// program's user time caps it. A running program has none.
 @private_kernel
 fn tally_facts(root: u64, out: u64, end: u64) -> u64 noalloc {
-    let t = tally(root)
-    let plan = rt.load64(root + 128)
-    let slots = rt.load64(root + 96)
+    let scratch = rt.borrow(PerfScratch, shared_scratch(root))
+    let group = rt.borrow(PerfGroup, perf_group(root))
+    let plan = rt.borrow(LinuxProfRing, root).plan
     let events = plan_events(plan)
     let failed = rt.stack_alloc(8, 8)
-    rt.store64(failed, rt.load64(t + 24))
-    let mut lost = rt.load64(t + 16)
+    rt.store64(failed, scratch.failed_reads)
+    let mut lost = scratch.unreported
     let mut i = 0
-    while i <= rt.load64(root + 104) {
-        let ring = if i == 0 {
-            root
-        } else {
-            slots + (i - 1) * 160
-        }
-        lost = lost + unreported(ring, failed)
+    while i <= group.count {
+        lost = lost + unreported(ring_at(root, group.slots, i), failed)
         i = i + 1
     }
-    rt.store64(out, plan_hz(plan))
-    rt.store64(out + 8, lost)
-    rt.store64(out + 16, events)
+    let header = rt.borrow_mut(TallyHeader, out)
+    header.hz = plan_hz(plan)
+    header.lost = lost
+    header.events = events
     i = 0
     while i < events {
         let from = event_tally(root, i)
-        let to = out + 24 + i * 88
-        rt.store64(to + 72, (rt.load64(failed) >> i) & 1)
-        rt.store64(to + 80, rt.load64(from + 88))
-        rt.copy(to, from, 16)
-        rt.copy(to + 24, from + 16, 48)
-        tally_read(root, i, from + 64, to + 24)
-        rt.store64(to + 16, rt.load64(from + 80))
+        let to = event_facts(out, i)
+        let stats = rt.borrow(PerfTotals, from)
+        let facts = rt.borrow_mut(EventFacts, to)
+        facts.failed = (rt.load64(failed) >> i) & 1
+        facts.throttle_ns = stats.throttle_ns
+        facts.period = stats.period
+        facts.throttles = stats.throttles
+        let counts = to + rt.offset_of(EventFacts, counts)
+        rt.copy(counts, from + rt.offset_of(PerfTotals, closed), 2 * bytes[CounterReading])
+        tally_read(root, i, from + rt.offset_of(PerfTotals, counters), counts)
+        facts.refused = stats.refused
         if event_kind(plan, i) == 1 && (plan_flags(plan) & 1) == 0 {
-            let user = rt.load64(t + 96) * 1000000000 + rt.load64(t + 104) * 1000
-            // ru_maxrss is zero until the program is reaped
-            if rt.load64(t + 128) == 0 {
-                rt.zero(to + 24, 24)
-            } else if user < rt.load64(to + 24) {
-                rt.store64(to + 24, user)
+            let user = scratch.usage.user_sec * 1000000000 + scratch.usage.user_usec * 1000
+            if scratch.usage.max_rss == 0 {
+                rt.zero(counts, bytes[CounterReading])
+            } else if user < facts.counts[0].value {
+                facts.counts[0].value = user
             }
         }
         i = i + 1
     }
     i = 0
-    while i <= rt.load64(root + 104) {
-        let ring = if i == 0 {
-            root
-        } else {
-            slots + (i - 1) * 160
-        }
-        let ns = out + 24 + rt.load64(ring + 32) * 88 + 80
-        rt.store64(ns, rt.load64(ns) + hirsel_core_prof_throttle_ns(ring, end))
+    while i <= group.count {
+        let ring = ring_at(root, group.slots, i)
+        let index = rt.borrow(LinuxProfRing, ring).event
+        let facts = rt.borrow_mut(EventFacts, event_facts(out, index))
+        facts.throttle_ns = facts.throttle_ns + hirsel_core_prof_throttle_ns(ring, end)
         i = i + 1
     }
-    24 + events * 88
+    bytes[TallyHeader] + events * bytes[EventFacts]
 }

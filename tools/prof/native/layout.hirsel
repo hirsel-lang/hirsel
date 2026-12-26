@@ -1,31 +1,102 @@
+type PlanHeader {
+    magic: u64,
+    mode: u64,
+    pid: u64,
+    hz: u64,
+    stack: u64,
+    kind: u64,
+    config: u64,
+    flags: u64,
+    argc: u64,
+    rate: u64,
+    delay: u64,
+    duration: u64,
+    period: u64,
+    budget: u64,
+}
+
+type RunStatus {
+    wait_status: u32,
+    stage: u32,
+    reply: u64,
+    published: u64,
+}
+
+type RingLayoutReply {
+    magic: u64,
+    pages: u64,
+    limit: u64,
+    reduction: u64,
+    events: u64,
+    per_cpu: u64,
+}
+
+type PerfGroup {
+    watch: u64,
+    slots: u64,
+    count: u64,
+    peak_rings: u64,
+    layout: RingLayoutReply,
+}
+
+type LauncherState {
+    reader_exe_fd: u64,
+    flight: u64,
+    load_base: u64,
+    timed_out: u64,
+    pmu_errno: u64,
+    cpu_clock_errno: u64,
+    group: PerfGroup,
+}
+
+type LauncherWorkspace {
+    capture: Inline[u8, 266240],
+    tail: Inline[u8, 4096],
+}
+
+@private_kernel
+fn launcher(root: u64) -> u64 noalloc {
+    root + rt.offset_of(LauncherWorkspace, tail)
+}
+
+@private_kernel
+fn perf_group(root: u64) -> u64 noalloc {
+    launcher(root) + rt.offset_of(LauncherState, group)
+}
+
+@private_kernel
+fn shared_scratch(root: u64) -> u64 noalloc {
+    root + bytes[PerfRingSlot]
+}
+
 @private_kernel
 fn plan_hz(plan: u64) -> u64 noalloc {
-    rt.load64(plan + 24)
+    rt.borrow(PlanHeader, plan).hz
 }
 
 @private_kernel
 fn plan_stack(plan: u64) -> u64 noalloc {
-    rt.load64(plan + 32)
+    rt.borrow(PlanHeader, plan).stack
 }
 
 @private_kernel
 fn plan_kind(plan: u64) -> u64 noalloc {
-    rt.load64(plan + 40)
+    rt.borrow(PlanHeader, plan).kind
 }
 
 @private_kernel
 fn plan_config(plan: u64) -> u64 noalloc {
-    rt.load64(plan + 48)
+    rt.borrow(PlanHeader, plan).config
 }
 
 @private_kernel
 fn plan_flags(plan: u64) -> u64 noalloc {
-    rt.load64(plan + 56)
+    rt.borrow(PlanHeader, plan).flags
 }
 
 @private_kernel
 fn plan_rate(plan: u64) -> u64 noalloc {
-    rt.load64(plan + 72)
+    rt.borrow(PlanHeader, plan).rate
 }
 
 // Inputs to the checked perf_policy planner. An unreadable sysctl earns
@@ -113,11 +184,10 @@ fn online_cpu(list: u64, index: u64) -> u64 noalloc {
 
 // The reader is the same pinned image that made the launch plan. Ask it
 // for pages, maximum live rings, reduction reason, events per CPU or thread
-// and whether the rings are per CPU. +192 holds the image descriptor,
-// +200..239 the reply, +240 peak rings.
+// and whether the rings are per CPU.
 @private_kernel
 fn request_layout(root: u64, values: u64) -> u64 noalloc {
-    let args = root + 256
+    let args = shared_scratch(root)
     let tag = args + 112
     rt.store64(tag, 0x6e616c70)
     rt.store64(tag + 8, 0x73676e6972)
@@ -136,15 +206,16 @@ fn request_layout(root: u64, values: u64) -> u64 noalloc {
     let fd = rt.syscall(319, tag, 1)
     let mut rc = fd
     if rt.sys_errno(fd) == 0 {
-        rc = invoke(0, 0, rt.load64(root + 192), 0, args, fd)
+        rc = invoke(0, 0, rt.borrow(LauncherState, launcher(root)).reader_exe_fd, 0, args, fd)
         if rc == 0 {
-            let reply = rt.stack_alloc(48, 8)
-            if rt.syscall(17, fd, reply, 48, 0) != 48 || rt.load64(reply) != 0x4852494e47000001 {
+            let group = rt.borrow_mut(PerfGroup, perf_group(root))
+            let reply = perf_group(root) + rt.offset_of(PerfGroup, layout)
+            if rt.syscall(17, fd, reply, bytes[RingLayoutReply], 0) != bytes[RingLayoutReply]
+                || group.layout.magic != 0x4852494e47000001 {
                 rc = 0 - 71
             } else {
-                rt.copy(root + 200, reply + 8, 40)
+                group.peak_rings = 1
             }
-            rt.store64(root + 240, 1)
         }
         close_file(fd)
     }
@@ -157,7 +228,8 @@ fn plan_rings(root: u64, pid: u64, plan: u64, cpus: u64, flags: u64) -> u64 noal
     rt.zero(v, 112)
     let page = perf_page_size()
     rt.store64(v, page)
-    rt.store64(root + 136, pid)
+    let leader = rt.borrow_mut(LinuxProfRing, root)
+    leader.watched_tid = pid
     let mut rc = rt.syscall(302, 0, 7, 0, v + 80)
     if rt.sys_errno(page) != 0 {
         rc = page
@@ -184,7 +256,7 @@ fn plan_rings(root: u64, pid: u64, plan: u64, cpus: u64, flags: u64) -> u64 noal
         rt.store64(v + 16, count)
         rt.store64(v + 24, plan_hz(plan))
         rt.store64(v + 32, plan_stack(plan))
-        rt.store64(v + 48, perf_mlock_kb(root + 256))
+        rt.store64(v + 48, perf_mlock_kb(shared_scratch(root)))
         let mut online = 0
         while online_cpu(cpus, online) != 0 - 1 {
             online = online + 1
@@ -206,7 +278,10 @@ fn plan_rings(root: u64, pid: u64, plan: u64, cpus: u64, flags: u64) -> u64 noal
         }
         rc = request_layout(root, v)
         // The launch got rings that follow threads, so plan for both core types.
-        if rc == 0 && (flags & 4) != 0 && rt.load64(root + 232) == 0 && paired != 0 {
+        if rc == 0
+            && (flags & 4) != 0
+            && rt.borrow(PerfGroup, perf_group(root)).layout.per_cpu == 0
+            && paired != 0 {
             rt.store64(v + 8, 1)
             rt.store64(v + 16, count + paired)
             rc = request_layout(root, v)

@@ -1,20 +1,69 @@
 // Fixed 16-slot nonblocking producer transport. A connected client owns a
 // monotonically assigned source until EOF. Only the checked worker parses JSON.
-// Header fields: listener, worker socket, worker pid, next id, rejects, output.
-// Word 328 counts connections, reads and lines taken, to tell when all is quiet.
-// Words 336 and 344 hold the window start and requested duration.
-// Bytes 400..439 hold the worker greeting. The next nine words are the
-// published and requested ordinals, last tick, executable, directory,
-// reader argv, output path, source root and period. Client slots start at 512:
-// socket, source, bytes held, then the 40-byte envelope sent before each line,
-// which starts with the process that connected.
+type FlightGreeting {
+    pid: u64,
+    start: u64,
+    rolling: u64,
+    nonce: Inline[u8, 16],
+}
+
+type FlightMessage {
+    pid: u64,
+    slot: u64,
+    source: u64,
+    time: u64,
+    length: u64,
+}
+
+type FlightClient {
+    fd: u64,
+    source: u64,
+    held: u64,
+    message: FlightMessage,
+    body: Inline[u8, 2048],
+    reply: Inline[u8, 768],
+}
+
+type FlightState {
+    listener: u64,
+    worker: u64,
+    worker_pid: u64,
+    next_source: u64,
+    rejected: u64,
+    output: u64,
+    signal_fd: u64,
+    cuts_fd: u64,
+    environment: Inline[u8, 128],
+    activity: u64,
+    start: u64,
+    duration: u64,
+    greeting: FlightGreeting,
+    published: u64,
+    requested: u64,
+    last_tick: u64,
+    reader: u64,
+    dir: u64,
+    args: u64,
+    path: u64,
+    source_root: u64,
+    period: u64,
+    clients: Inline[FlightClient, 16],
+    buffer: Inline[u8, 196608],
+}
+
+@private_kernel
+fn flight_slot(f: u64, index: u64) -> u64 noalloc {
+    f + rt.offset_of(FlightState, clients) + index * bytes[FlightClient]
+}
+
 @private_kernel
 fn flight_open(f: u64, scratch: u64, exe: u64, dir: u64) -> u64 noalloc {
-    let path = f + 64
+    let state = rt.borrow_mut(FlightState, f)
+    let path = f + rt.offset_of(FlightState, environment)
     rt.store64(path, 0x505f4c4553524948)
     rt.store64(path + 8, 0x455f454c49464f52)
     rt.store64(path + 16, 0x003d53544e4556)
-    let addr = f + 192
+    let addr = rt.stack_alloc(128, 8)
     rt.store16(addr, 1)
     let len = c.strlen(scratch)
     rt.copy(addr + 2, scratch, len)
@@ -23,19 +72,20 @@ fn flight_open(f: u64, scratch: u64, exe: u64, dir: u64) -> u64 noalloc {
     let fd = rt.syscall(41, 1, 0x80801, 0)
     let mut rc = fd
     if rt.sys_errno(fd) == 0 {
-        rt.store64(f, fd)
+        state.listener = fd
         rc = rt.syscall(49, fd, addr, len + 10)
         if rc == 0 {
             rc = rt.syscall(50, fd, 16)
         }
-        let pair = f + 320
+        let pair = rt.stack_alloc(8, 8)
         if rc == 0 {
             rc = rt.syscall(53, 1, 0x80005, 0, pair)
         }
         if rc == 0 {
-            rt.store64(f + 8, rt.load32(pair))
+            state.worker = rt.load32(pair)
             let peer = rt.load32(pair + 4)
-            let argv = f + 352
+            let argv = rt.stack_alloc(40, 8)
+            rt.zero(argv, 40)
             rt.store64(argv + 32, 0x00746867696c66)
             rt.store64(argv, argv + 32)
             rt.store64(argv + 8, argv + 32)
@@ -57,12 +107,12 @@ fn flight_open(f: u64, scratch: u64, exe: u64, dir: u64) -> u64 noalloc {
             if rt.sys_errno(child) != 0 {
                 rc = child
             } else {
-                rt.store64(f + 16, child)
+                state.worker_pid = child
                 let out = fresh(dir, argv + 32)
                 if rt.sys_errno(out) != 0 {
                     rc = out
                 } else {
-                    rt.store64(f + 40, out)
+                    state.output = out
                 }
             }
         }
@@ -72,7 +122,8 @@ fn flight_open(f: u64, scratch: u64, exe: u64, dir: u64) -> u64 noalloc {
 
 @private_kernel
 fn flight_send(f: u64, buf: u64, n: u64) -> u64 noalloc {
-    let size = rt.syscall(44, rt.load64(f + 8), buf, n, 0x4000, 0, 0)
+    let state = rt.borrow_mut(FlightState, f)
+    let size = rt.syscall(44, state.worker, buf, n, 0x4000, 0, 0)
     if size == n {
         0
     } else {
@@ -82,12 +133,13 @@ fn flight_send(f: u64, buf: u64, n: u64) -> u64 noalloc {
 
 @private_kernel
 fn flight_begin(f: u64, pid: u64, start: u64, rolling: u64) -> u64 noalloc {
-    let b = f + 400
-    rt.store64(b, pid)
-    rt.store64(b + 8, start)
-    rt.store64(b + 16, rolling)
-    if rt.syscall(318, b + 24, 16, 0) == 16 {
-        flight_send(f, b, 40)
+    let state = rt.borrow_mut(FlightState, f)
+    let b = f + rt.offset_of(FlightState, greeting)
+    state.greeting.pid = pid
+    state.greeting.start = start
+    state.greeting.rolling = rolling
+    if rt.syscall(318, b + rt.offset_of(FlightGreeting, nonce), 16, 0) == 16 {
+        flight_send(f, b, bytes[FlightGreeting])
     } else {
         0 - 5
     }
@@ -96,6 +148,7 @@ fn flight_begin(f: u64, pid: u64, start: u64, rolling: u64) -> u64 noalloc {
 // Closes a connection whose text cannot be used. Every line it had sent counts as refused.
 @private_kernel
 fn flight_refuse(f: u64, client: u64, body: u64, held: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(FlightState, f)
     // Nothing more can arrive, so what is left to count is bounded.
     let shut = rt.syscall(48, client, 0)
     let mut lost = 0
@@ -119,29 +172,31 @@ fn flight_refuse(f: u64, client: u64, body: u64, held: u64) -> u64 noalloc {
         more = used != 0 && used <= 2048
     }
     close_file(client)
-    rt.store64(f + 32, rt.load64(f + 32) + lost + open)
+    state.rejected = state.rejected + lost + open
     lost + open
 }
 
 // Hands the worker one line of client `i` and passes its answer back.
 @private_kernel
 fn flight_line(f: u64, i: u64, body: u64, n: u64) -> u64 noalloc {
-    let slot = f + 512 + 3072 * i
-    let client = rt.load64(slot)
-    rt.store64(f + 328, rt.load64(f + 328) + 1)
-    let b = slot + 24
-    let time = hirsel_core_prof_now(b + 8)
-    rt.store64(b + 8, i)
-    rt.store64(b + 16, rt.load64(slot + 8))
-    rt.store64(b + 24, time)
-    rt.store64(b + 32, n)
-    let mut rc = flight_send(f, b, 40)
+    let state = rt.borrow_mut(FlightState, f)
+    let slot = flight_slot(f, i)
+    let peer = rt.borrow_mut(FlightClient, slot)
+    let client = peer.fd
+    state.activity = state.activity + 1
+    let b = slot + rt.offset_of(FlightClient, message)
+    let time = hirsel_core_prof_now(rt.stack_alloc(16, 8))
+    peer.message.slot = i
+    peer.message.source = peer.source
+    peer.message.time = time
+    peer.message.length = n
+    let mut rc = flight_send(f, b, bytes[FlightMessage])
     if rc == 0 && n > 0 {
         rc = flight_send(f, body, n)
     }
     if rc == 0 {
-        let reply = slot + 64 + 2048
-        let size = rt.syscall(0, rt.load64(f + 8), reply, 768)
+        let reply = slot + rt.offset_of(FlightClient, reply)
+        let size = rt.syscall(0, state.worker, reply, 768)
         if size == 20 && (rt.load64(reply) & 0xffffffffffffff) == 0x3a22747563227b {
             rc = record_cut(f, rt.load8(reply + 7) - 48)
         }
@@ -159,7 +214,8 @@ fn flight_line(f: u64, i: u64, body: u64, n: u64) -> u64 noalloc {
 
 @private_kernel
 fn flight_service(f: u64) -> u64 noalloc {
-    let mut fd = rt.syscall(288, rt.load64(f), 0, 0, 0x80800)
+    let state = rt.borrow_mut(FlightState, f)
+    let mut fd = rt.syscall(288, state.listener, 0, 0, 0x80800)
     let mut rc = 0
     if rt.sys_errno(fd) != 0 {
         // A listener that is shut and empty may also say EINVAL.
@@ -170,40 +226,38 @@ fn flight_service(f: u64) -> u64 noalloc {
     }
     let mut i = 0
     while i < 16 && rc == 0 {
-        let slot = f + 512 + 3072 * i
-        if rt.load64(slot) == 0 && fd != 0 {
-            let source = rt.load64(f + 24) + 1
-            rt.store64(f + 24, source)
-            rt.store64(slot, fd)
-            rt.store64(slot + 8, source)
-            rt.store64(f + 328, rt.load64(f + 328) + 1)
-            rt.store64(slot + 16, 0)
+        let slot = flight_slot(f, i)
+        let peer = rt.borrow_mut(FlightClient, slot)
+        if peer.fd == 0 && fd != 0 {
+            let source = state.next_source + 1
+            state.next_source = source
+            peer.fd = fd
+            peer.source = source
+            state.activity = state.activity + 1
+            peer.held = 0
             // The kernel names the process that connected. Zero is unknown.
             let cred = rt.stack_alloc(24, 8)
             rt.store64(cred, 0)
             rt.store64(cred + 16, 12)
             let known = rt.syscall(55, fd, 1, 17, cred, cred + 16)
-            rt.store64(
-                slot + 24,
-                if known == 0 {
-                    rt.load32(cred)
-                } else {
-                    0
-                },
-            )
+            peer.message.pid = if known == 0 {
+                rt.load32(cred)
+            } else {
+                0
+            }
             fd = 0
         }
-        let client = rt.load64(slot)
+        let client = peer.fd
         if client != 0 {
-            let body = slot + 64
-            let mut used = rt.load64(slot + 16)
+            let body = slot + rt.offset_of(FlightClient, body)
+            let mut used = peer.held
             let got = rt.syscall(0, client, body + used, 2048 - used)
             let mut eof = false
             if got <= 2048 - used {
                 used = used + got
                 eof = got == 0
                 if got != 0 {
-                    rt.store64(f + 328, rt.load64(f + 328) + 1)
+                    state.activity = state.activity + 1
                 }
             } else if got != 0 - 11 && got != 0 - 4 {
                 eof = true
@@ -225,18 +279,18 @@ fn flight_service(f: u64) -> u64 noalloc {
                 rt.copy(body + moved, body + line + moved, block)
                 moved = moved + block
             }
-            rt.store64(slot + 16, used)
+            peer.held = used
             if eof || used == 2048 {
                 let lost = flight_refuse(f, client, body, used)
-                rt.store64(slot, 0)
+                peer.fd = 0
             }
         }
         i = i + 1
     }
     if fd != 0 {
         // A connection over capacity counts once even if it had sent nothing.
-        if flight_refuse(f, fd, f + 51200, 0) == 0 {
-            rt.store64(f + 32, rt.load64(f + 32) + 1)
+        if flight_refuse(f, fd, f + rt.offset_of(FlightState, buffer), 0) == 0 {
+            state.rejected = state.rejected + 1
         }
     }
     rc
@@ -246,21 +300,28 @@ fn flight_service(f: u64) -> u64 noalloc {
 // A flood cannot hold the exit: past the last round its lines are only counted.
 @private_kernel
 fn flight_drain(f: u64) -> u64 noalloc {
-    let shut = rt.syscall(48, rt.load64(f), 0)
+    let state = rt.borrow_mut(FlightState, f)
+    let shut = rt.syscall(48, state.listener, 0)
     let mut rc = 0
     let mut round = 0
     let mut before = 0 - 1
-    while rc == 0 && rt.load64(f + 328) != before {
-        before = rt.load64(f + 328)
+    while rc == 0 && state.activity != before {
+        before = state.activity
         let mut i = 0
         while i < 16 {
-            let slot = f + 512 + 3072 * i
-            let client = rt.load64(slot)
+            let slot = flight_slot(f, i)
+            let peer = rt.borrow_mut(FlightClient, slot)
+            let client = peer.fd
             if client != 0 && round < 4096 {
                 let done = rt.syscall(48, client, 0)
             } else if client != 0 {
-                let lost = flight_refuse(f, client, slot + 64, rt.load64(slot + 16))
-                rt.store64(slot, 0)
+                let lost = flight_refuse(
+                    f,
+                    client,
+                    slot + rt.offset_of(FlightClient, body),
+                    peer.held,
+                )
+                peer.fd = 0
             }
             i = i + 1
         }
@@ -272,9 +333,10 @@ fn flight_drain(f: u64) -> u64 noalloc {
 
 @private_kernel
 fn flight_save(f: u64, final: bool) -> u64 noalloc {
-    let b = f + 51200
-    let sock = rt.load64(f + 8)
-    let fd = rt.load64(f + 40)
+    let state = rt.borrow_mut(FlightState, f)
+    let b = f + rt.offset_of(FlightState, buffer)
+    let sock = state.worker
+    let fd = state.output
     let time = hirsel_core_prof_now(b)
     let mut rc = rt.syscall(77, fd, 0)
     if rc == 0 {
@@ -284,19 +346,17 @@ fn flight_save(f: u64, final: bool) -> u64 noalloc {
         rc = time
     }
     if rc == 0 {
-        rt.store64(b, 0)
-        rt.store64(
-            b + 8,
-            if final {
-                16
-            } else {
-                17
-            },
-        )
-        rt.store64(b + 16, rt.load64(f + 32))
-        rt.store64(b + 24, time)
-        rt.store64(b + 32, 0)
-        rc = flight_send(f, b, 40)
+        let message = rt.borrow_mut(FlightMessage, b)
+        message.pid = 0
+        message.slot = if final {
+            16
+        } else {
+            17
+        }
+        message.source = state.rejected
+        message.time = time
+        message.length = 0
+        rc = flight_send(f, b, bytes[FlightMessage])
     }
     let mut left = 0 - 1
     if !final && rc == 0 {
@@ -322,22 +382,23 @@ fn flight_save(f: u64, final: bool) -> u64 noalloc {
 
 @private_kernel
 fn flight_close(f: u64, ok: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(FlightState, f)
     let mut rc = 0
-    let b = f + 51200
-    let sock = rt.load64(f + 8)
+    let b = f + rt.offset_of(FlightState, buffer)
+    let sock = state.worker
     if ok != 0 {
         rc = flight_save(f, true)
     }
     if sock != 0 {
         close_file(sock)
     }
-    if rt.load64(f + 40) != 0 {
-        close_file(rt.load64(f + 40))
+    if state.output != 0 {
+        close_file(state.output)
     }
-    if rt.load64(f) != 0 {
-        close_file(rt.load64(f))
+    if state.listener != 0 {
+        close_file(state.listener)
     }
-    let pid = rt.load64(f + 16)
+    let pid = state.worker_pid
     if pid != 0 {
         let mut waited = rt.syscall(61, pid, b, 0, 0)
         while waited == 0 - 4 {

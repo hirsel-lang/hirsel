@@ -73,8 +73,8 @@ pub fn hirsel_core_prof_child(
 @private_kernel
 fn wake_promptly(ring: u64) noalloc {
     let attr = rt.stack_alloc(56, 8)
-    if rt.load64(ring) != 0
-        && rt.load64(ring + 216) != 0
+    if rt.borrow(LinuxProfRing, ring).base != 0
+        && rt.borrow(PerfGroup, perf_group(ring)).layout.reduction != 0
         && rt.syscall(315, 0, attr, 56, 0) == 0
         && rt.load32(attr + 4) == 0 {
         rt.store64(attr + 24, 100000)
@@ -122,20 +122,21 @@ pub fn hirsel_core_prof_collect(
     heap: u64,
     stop: u64,
 ) -> u64 noalloc {
+    let state = rt.borrow_mut(LauncherState, launcher(ring))
     let none = 0xffffffffffffffff
-    let sampled = rt.load64(ring) != 0
+    let sampled = rt.borrow(LinuxProfRing, ring).base != 0
     let usage = if sampled {
-        tally(ring) + 96
+        shared_scratch(ring) + rt.offset_of(PerfScratch, usage)
     } else {
         0
     }
-    let flight = rt.load64(ring + 88)
+    let flight = state.flight
     let ts = rt.stack_alloc(16, 8)
-    let fds = rt.stack_alloc(168, 8)
+    let fds = rt.stack_alloc(bytes[Inline[PollFd, 21]], 8)
     rt.store64(
         fds,
         if sampled {
-            rt.load64(ring + 160)
+            poll_entry(rt.borrow(PerfGroup, perf_group(ring)).watch)
         } else {
             poll_entry(0)
         },
@@ -146,11 +147,12 @@ pub fn hirsel_core_prof_collect(
     let mut duration = 0
     let mut period = 0
     if flight != 0 {
-        rt.store64(fds + 24, poll_entry(rt.load64(flight + 48)))
-        rt.store64(fds + 32, poll_entry(rt.load64(flight)))
-        start = rt.load64(flight + 336)
-        duration = rt.load64(flight + 344)
-        period = rt.load64(flight + 504)
+        let live_state = rt.borrow(FlightState, flight)
+        rt.store64(fds + 24, poll_entry(live_state.signal_fd))
+        rt.store64(fds + 32, poll_entry(live_state.listener))
+        start = live_state.start
+        duration = live_state.duration
+        period = live_state.period
     }
     let mut stopping = 0
     let mut live = 1
@@ -181,7 +183,7 @@ pub fn hirsel_core_prof_collect(
             } else if stopping == 0 && duration != 0 && now >= start && now - start >= duration {
                 let sent = rt.syscall(62, pid, 15)
                 stopping = now
-                rt.store64(ring + 184, 1)
+                state.timed_out = 1
             }
             if stopping != 0 && now - stopping < 1000000000 {
                 wait = clamped(wait, until(now, stopping + 1000000000))
@@ -189,14 +191,17 @@ pub fn hirsel_core_prof_collect(
                 wait = clamped(wait, until(now, start + duration))
             }
             if period != 0 {
-                wait = clamped(wait, until(now, rt.load64(flight + 456) + period))
+                wait = clamped(wait, until(now, rt.borrow(FlightState, flight).last_tick + period))
             }
             let mut count = 3
             if flight != 0 {
                 count = 21
                 let mut i = 0
                 while i < 16 {
-                    rt.store64(fds + 40 + i * 8, poll_entry(rt.load64(flight + 512 + 3072 * i)))
+                    rt.store64(
+                        fds + 40 + i * 8,
+                        poll_entry(rt.borrow(FlightState, flight).clients[i].fd),
+                    )
                     i = i + 1
                 }
             }
@@ -250,13 +255,16 @@ pub fn hirsel_core_prof_run(
     heap: u64,
     counts: u64,
 ) -> u64 noalloc {
-    let buf = ring + 168
+    let buf = rt.stack_alloc(16, 8)
+    let state = rt.borrow_mut(LauncherState, launcher(ring))
+    let header = rt.borrow(PlanHeader, plan)
+    let result = rt.borrow_mut(RunStatus, status)
     let counters = rt.stack_alloc(48, 8)
     rt.zero(counters, 48)
     let mut rc = rt.syscall(53, 1, 0x80005, 0, buf)
     if rc == 0 {
         let gate = rt.load32(buf)
-        let args = ring + 256
+        let args = shared_scratch(ring)
         rt.zero(args, 88)
         rt.store64(args, 0x1000)
         rt.store64(args + 8, args + 88)
@@ -278,7 +286,7 @@ pub fn hirsel_core_prof_run(
                 } else {
                     0
                 },
-                rt.load64(status + 8),
+                result.reply,
             )
         }
         let closed_child = rt.syscall(3, rt.load32(buf + 4))
@@ -291,25 +299,27 @@ pub fn hirsel_core_prof_run(
                 rt.load32(args + 88)
             }
             let mut sampled = plan_hz(plan) != 0
-            let rolling = rt.load64(plan + 8) == 6
-            rt.zero(ring, 160)
-            rt.zero(ring + 240, 16)
+            let rolling = header.mode == 6
+            rt.zero(ring, bytes[LinuxProfRing])
+            state.load_base = 0
+            state.pmu_errno = 0
+            state.cpu_clock_errno = 0
+            state.flight = flight
             if sampled {
                 rc = sample_open(ring, pid, plan, 6)
-                sampled = rt.load64(ring) != 0
+                sampled = rt.borrow(LinuxProfRing, ring).base != 0
                 wake_promptly(ring)
             }
             if rc == 0 && sampled && rolling {
-                rc = history_start(ring, rt.load64(plan + 104))
+                rc = history_start(ring, header.budget)
             }
-            rt.store64(ring + 184, 0)
+            state.timed_out = 0
             let cpu = process_cpu()
             let start = hirsel_core_prof_now(buf)
             if start >= 0xfffffffffffff001 {
                 rc = start
             }
             if rc == 0 && flight != 0 {
-                rt.store64(ring + 88, flight)
                 rc = flight_begin(
                     flight,
                     pid,
@@ -325,15 +335,17 @@ pub fn hirsel_core_prof_run(
                 rc = hirsel_core_prof_header(perf, buf)
             }
             if rc == 0 && flight != 0 {
-                let delay = rt.load64(plan + 80)
-                let duration = rt.load64(plan + 88)
-                rt.store64(flight + 336, start + delay)
-                rt.store64(flight + 344, duration)
-                rt.store64(flight + 456, start + delay)
+                let delay = header.delay
+                let duration = header.duration
+                let live = rt.borrow_mut(FlightState, flight)
+                live.start = start + delay
+                live.duration = duration
+                live.last_tick = start + delay
                 if sampled && (delay != 0 || duration != 0) {
-                    rt.store64(tally(ring) + 264, start + delay)
+                    let scratch = rt.borrow_mut(PerfScratch, shared_scratch(ring))
+                    scratch.start = start + delay
                     if duration != 0 {
-                        rt.store64(tally(ring) + 272, start + delay + duration)
+                        scratch.end = start + delay + duration
                     }
                 }
                 rc = if start + delay < start || start + delay + duration < start + delay {
@@ -379,7 +391,7 @@ pub fn hirsel_core_prof_run(
                     let words = rt.stack_alloc(1024, 8)
                     let base = load_base(pid, image, words)
                     if located && rt.sys_errno(base) == 0 {
-                        rt.store64(ring + 72, base)
+                        state.load_base = base
                     }
                     rc = count_start(pid, base, counts, counters)
                     let resumed = rt.syscall(101, 17, pid, 0, 0)
@@ -429,7 +441,7 @@ pub fn hirsel_core_prof_run(
                 if rc == 0 && sampled {
                     rc = group_drain(ring, perf, 0)
                     if rc == 0 && rolling {
-                        rc = write_window(rt.load64(ring + 80), perf)
+                        rc = write_window(rt.borrow(LinuxProfRing, ring).history, perf)
                     }
                 }
                 if rc == 0 {
@@ -444,16 +456,17 @@ pub fn hirsel_core_prof_run(
                         if flight == 0 {
                             0
                         } else {
-                            rt.load64(flight + 448)
+                            rt.borrow(FlightState, flight).requested
                         },
-                        rt.load32(status) | 0x100000000,
+                        rt.u64(result.wait_status) | 0x100000000,
                         file_size(perf),
                         published_heap(heap),
                     )
                 }
             }
-            if rt.load64(ring + 184) != 0 && (rt.load32(status) == 15 || rt.load32(status) == 9) {
-                rt.store32(status, 0)
+            if state.timed_out != 0
+                && (rt.u64(result.wait_status) == 15 || rt.u64(result.wait_status) == 9) {
+                result.wait_status = rt.u32(0)
             }
             if rc == 0 && counts != 0 {
                 rc = count_finish(counts, counters)
@@ -461,7 +474,7 @@ pub fn hirsel_core_prof_run(
             if !plain {
                 close_file(pidfd)
             }
-            if rt.load64(ring) != 0 {
+            if rt.borrow(LinuxProfRing, ring).base != 0 {
                 let closed_ring = group_close(ring)
                 if rc == 0 {
                     rc = closed_ring
@@ -616,12 +629,12 @@ fn leader_open(ring: u64, pid: u64, plan: u64, cpus: u64, flags: u64) -> u64 noa
     hirsel_core_prof_open(
         ring,
         pid,
-        if rt.load64(ring + 232) == 0 {
+        if rt.borrow(PerfGroup, perf_group(ring)).layout.per_cpu == 0 {
             0 - 1
         } else {
             online_cpu(cpus, 0)
         },
-        rt.load64(ring + 200),
+        rt.borrow(PerfGroup, perf_group(ring)).layout.pages,
         0,
         plan_kind(plan),
         (plan_config(plan) & 15) | core_bits(ring, plan_kind(plan), 0),
@@ -644,47 +657,75 @@ fn perf_refusal(rc: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn retry_clock(ring: u64, plan: u64, rc: u64) -> bool noalloc {
+    let header = rt.borrow_mut(PlanHeader, plan)
+    let refused = perf_refusal(rc)
+    if refused == 0 || (header.kind != 0 && header.config == 0) {
+        false
+    } else {
+        let state = rt.borrow_mut(LauncherState, launcher(ring))
+        state.pmu_errno = refused
+        header.kind = 1
+        header.config = 0
+        true
+    }
+}
+
+@private_kernel
+fn sampling_result(ring: u64, rc: u64) -> u64 noalloc {
+    let refused = perf_refusal(rc)
+    if refused != 0 {
+        let state = rt.borrow_mut(LauncherState, launcher(ring))
+        state.cpu_clock_errno = refused
+        rt.zero(ring, bytes[LinuxProfRing])
+        0
+    } else {
+        rc
+    }
+}
+
+@private_kernel
 fn sample_open(ring: u64, pid: u64, plan: u64, flags: u64) -> u64 noalloc {
     let mut rc = sample_group(ring, pid, plan, flags)
-    let mut refused = 0
-    if perf_refusal(rc) != 0 && (plan_kind(plan) == 0 || plan_config(plan) != 0) {
-        refused = perf_refusal(rc)
-        rt.store64(plan + 40, 1)
-        rt.store64(plan + 48, 0)
+    if retry_clock(ring, plan, rc) {
         rc = sample_group(ring, pid, plan, flags)
     }
-    if perf_refusal(rc) != 0 {
-        rt.zero(ring, 160)
-        rt.store64(ring + 240, perf_refusal(rc))
-        rc = 0
-    }
-    rt.store64(ring + 248, refused)
-    rc
+    sampling_result(ring, rc)
+}
+
+@private_kernel
+fn reset_group(ring: u64) noalloc {
+    rt.zero(ring, bytes[LinuxProfRing])
+    rt.zero(perf_group(ring), bytes[PerfGroup])
+    let start = rt.offset_of(PerfScratch, unreported)
+    rt.zero(shared_scratch(ring) + start, bytes[PerfScratch] - start)
 }
 
 @private_kernel
 fn sample_group(ring: u64, pid: u64, plan: u64, flags: u64) -> u64 noalloc {
-    rt.zero(ring, 160)
-    rt.zero(tally(ring), 2048)
+    reset_group(ring)
     find_core_types(ring)
     let cpus = rt.stack_alloc(4096, 8)
     read_cpus(cpus, 4096)
     // The plan counts the open descriptors, so this one comes before it.
     let watch = rt.syscall(291, 0x80000)
-    rt.store64(ring + 160, poll_entry(watch))
     let mut rc = watch
     if rt.sys_errno(watch) == 0 {
+        let group = rt.borrow_mut(PerfGroup, perf_group(ring))
+        group.watch = watch
         rc = plan_rings(ring, pid, plan, cpus, flags)
     }
     if rc == 0 {
         rc = leader_open(ring, pid, plan, cpus, flags)
     }
     if rc == 0 {
-        rt.store64(ring + 128, plan)
-        rt.store64(tally(ring) + 240, flags & 4)
+        let leader = rt.borrow_mut(LinuxProfRing, ring)
+        let scratch = rt.borrow_mut(PerfScratch, shared_scratch(ring))
+        leader.plan = plan
+        scratch.inherit = flags & 4
         plan_counters(ring, plan)
         if flags & 4 == 0 {
-            rt.store64(tally(ring) + 280, hirsel_core_prof_now(rt.stack_alloc(16, 8)))
+            scratch.attach_start = hirsel_core_prof_now(rt.stack_alloc(16, 8))
         }
         tally_start(ring, pid, flags & 4)
         rc = group_start(ring, plan, pid, cpus, flags)
@@ -724,6 +765,44 @@ fn file_size(fd: u64) -> u64 noalloc {
     }
 }
 
+type CaptureFacts {
+    magic: u64,
+    pid: u64,
+    start: u64,
+    end: u64,
+    device: u64,
+    inode: u64,
+    cpu: u64,
+    arm64: u64,
+    published: u64,
+    ended: u64,
+    perf: u64,
+    heap: u64,
+    load_base: u64,
+    sampling: u64,
+}
+
+type SampledFacts {
+    peak_rings: u64,
+    capacity: u64,
+    page: u64,
+    peak: u64,
+    reduction: u64,
+    pmu_errno: u64,
+}
+
+type RefusedFacts {
+    pmu_errno: u64,
+    cpu_clock_errno: u64,
+}
+
+type CaptureRecord {
+    header: CaptureFacts,
+    samples: SampledFacts,
+    tally: TallyHeader,
+    events: Inline[EventFacts, 16],
+}
+
 // `ended` is the wait status with bit 32 set, or 0 for a program that was not seen to end.
 // `perf` and `heap` are the lengths the reader must find in the files it is handed.
 @private_kernel
@@ -740,10 +819,10 @@ fn record_facts(
     perf: u64,
     heap: u64,
 ) -> u64 noalloc {
-    let words = rt.stack_alloc(1592, 8)
-    let b = words + 8
+    let words = rt.stack_alloc(bytes[CaptureRecord], 8)
+    let stat = rt.stack_alloc(144, 8)
     let used = process_cpu()
-    let rc = rt.syscall(5, image, b)
+    let rc = rt.syscall(5, image, stat)
     if rc != 0 {
         rc
     } else if rt.sys_errno(perf) != 0 {
@@ -753,47 +832,47 @@ fn record_facts(
     } else if rt.sys_errno(used) != 0 || rt.sys_errno(cpu) != 0 || used < cpu {
         0 - 5
     } else {
-        // The layout of the words below. Change it here and in the reader's `native.hirsel` whenever
-        // their order changes. It exceeds every process ID, which older launchers wrote first.
-        rt.store64(words, 0x100000006)
-        rt.store64(b + 24, rt.load64(b))
-        rt.store64(b + 32, rt.load64(b + 8))
-        rt.store64(b, pid)
-        rt.store64(b + 8, start)
-        rt.store64(b + 16, end)
-        rt.store64(b + 40, used - cpu)
-        rt.store64(b + 48, rt.linux_arm64())
-        rt.store64(b + 56, published)
-        rt.store64(b + 64, ended)
-        rt.store64(b + 72, perf)
-        rt.store64(b + 80, heap)
-        // Where the program was loaded, or 0 when that is not known. Samples carry their own mappings.
-        rt.store64(
-            b + 88,
-            if rt.load64(ring) == 0 {
-                rt.load64(ring + 72)
-            } else {
-                0
-            },
-        )
-        let mut size = 112
-        let payload = b + 104
-        if rt.load64(ring) != 0 {
-            rt.store64(b + 96, 1)
-            rt.store64(payload, rt.load64(ring + 240))
-            rt.store64(payload + 8, rt.load64(ring + 8))
-            rt.store64(payload + 16, rt.load64(ring + 64))
-            rt.store64(payload + 24, rt.load64(ring + 56))
-            rt.store64(payload + 32, rt.load64(ring + 216))
-            rt.store64(payload + 40, rt.load64(ring + 248))
-            size = 160 + tally_facts(ring, payload + 48, end)
-        } else if rt.load64(ring + 240) != 0 {
-            rt.store64(b + 96, 2)
-            rt.store64(payload, rt.load64(ring + 248))
-            rt.store64(payload + 8, rt.load64(ring + 240))
-            size = 128
+        let state = rt.borrow(LauncherState, launcher(ring))
+        let prof = rt.borrow(LinuxProfRing, ring)
+        let header = rt.borrow_mut(CaptureFacts, words)
+        header.magic = 0x100000006
+        header.pid = pid
+        header.start = start
+        header.end = end
+        header.device = rt.load64(stat)
+        header.inode = rt.load64(stat + 8)
+        header.cpu = used - cpu
+        header.arm64 = rt.linux_arm64()
+        header.published = published
+        header.ended = ended
+        header.perf = perf
+        header.heap = heap
+        header.load_base = if prof.base == 0 {
+            state.load_base
         } else {
-            rt.store64(b + 96, 0)
+            0
+        }
+        let mut size = bytes[CaptureFacts]
+        let payload = words + size
+        if prof.base != 0 {
+            header.sampling = 1
+            let samples = rt.borrow_mut(SampledFacts, payload)
+            samples.peak_rings = state.group.peak_rings
+            samples.capacity = prof.capacity
+            samples.page = prof.page
+            samples.peak = prof.peak
+            samples.reduction = state.group.layout.reduction
+            samples.pmu_errno = state.pmu_errno
+            size = size + bytes[SampledFacts]
+            size = size + tally_facts(ring, words + size, end)
+        } else if state.cpu_clock_errno != 0 {
+            header.sampling = 2
+            let refused = rt.borrow_mut(RefusedFacts, payload)
+            refused.pmu_errno = state.pmu_errno
+            refused.cpu_clock_errno = state.cpu_clock_errno
+            size = size + bytes[RefusedFacts]
+        } else {
+            header.sampling = 0
         }
         if rt.syscall(18, fd, words, size, 0) == size {
             0
@@ -805,16 +884,17 @@ fn record_facts(
 
 @private_kernel
 fn wait_warmup(plan: u64, pidfd: u64, stop: u64) -> u64 noalloc {
-    let delay = rt.load64(plan + 80)
+    let header = rt.borrow(PlanHeader, plan)
+    let delay = header.delay
     let fds = rt.stack_alloc(32, 8)
-    rt.store64(fds, pidfd | 0x100000000)
-    rt.store64(fds + 8, stop | 0x100000000)
+    rt.store64(fds, poll_entry(pidfd))
+    rt.store64(fds + 8, poll_entry(stop))
     rt.store64(fds + 16, delay / 1000000000)
     rt.store64(fds + 24, delay - delay / 1000000000 * 1000000000)
     let ready = rt.syscall(271, fds, 2, fds + 16, 0, 8)
     if ready == 0 || rt.sys_errno(ready) != 0 {
         ready
-    } else if rt.load16(fds + 6) != 0 {
+    } else if rt.u64(rt.borrow(PollFd, fds).revents) != 0 {
         0 - 3
     } else {
         0
@@ -831,8 +911,9 @@ fn observe(
     pidfd: u64,
     stop: u64,
 ) -> u64 noalloc {
-    let pid = rt.load64(plan + 16)
-    let duration = rt.load64(plan + 88)
+    let header = rt.borrow(PlanHeader, plan)
+    let pid = header.pid
+    let duration = header.duration
     let buf = rt.stack_alloc(64, 8)
     let cpu = process_cpu()
     // A request to stop ends the capture. The program never sees it.
@@ -845,15 +926,15 @@ fn observe(
     } else {
         sample_open(ring, pid, plan, 2)
     }
-    if rc == 0 && rt.load64(ring) == 0 {
+    if rc == 0 && rt.borrow(LinuxProfRing, ring).base == 0 {
         rc = record_facts(ring, facts, image, pid, opened, opened, cpu, 0, 0, 0, 0)
     } else if rc == 0 {
         wake_promptly(ring)
         rc = hirsel_core_prof_header(perf, buf)
-        rt.store64(buf + 16, rt.load64(ring + 160))
+        rt.store64(buf + 16, poll_entry(rt.borrow(PerfGroup, perf_group(ring)).watch))
         rt.store64(buf + 24, poll_entry(pidfd))
         rt.store64(buf + 32, poll_entry(stop))
-        let start = rt.load64(tally(ring) + 280)
+        let start = rt.borrow(PerfScratch, shared_scratch(ring)).attach_start
         let enabled = hirsel_core_prof_now(buf)
         if rt.sys_errno(start) != 0 {
             rc = start
@@ -868,7 +949,7 @@ fn observe(
         while rc == 0
             && asked == 0
             && (duration == 0 || elapsed < duration)
-            && rt.load16(buf + 30) == 0 {
+            && rt.u64(rt.borrow(PollFd, buf + 24).revents) == 0 {
             wait_time(
                 buf + 48,
                 if duration == 0 {

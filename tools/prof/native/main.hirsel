@@ -138,14 +138,14 @@ const no_remote_cache_option: Inline[u64, 3] = [0x6d65722d6f6e2d2d, 0x686361632d
 // --package-store
 const package_store_option: Inline[u64, 2] = [0x67616b6361702d2d, 0x0065726f74732d65]
 
-// The run status slot: +0 wait status, +4 stage, +8 the `hirsel build --json`
-// reply, nonzero only for `prof run --json`. The stages are 1 build, 2 and 3
+// The reply fd is nonzero only for `prof run --json`. The stages are 1 build, 2 and 3
 // a missing fd 3 or 4, 4 and 5 a shared one, 6 guest finished, 7 request
 // refused. The checked reader renders them. 9 marks a sealed replay, whose
 // launcher failures exit 70 so that no guest status can be mistaken for one.
 @private_kernel
 fn set_stage(status: u64, stage: u64) noalloc {
-    rt.store32(status + 4, stage)
+    let run = rt.borrow_mut(RunStatus, status)
+    run.stage = rt.u32(stage)
 }
 
 @private_kernel
@@ -202,8 +202,9 @@ const next_format: u64 = 0x756c252c
 
 @private_kernel
 fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noalloc {
+    let run = rt.borrow_mut(RunStatus, status)
     let word = rt.stack_alloc(104, 8)
-    let stage = rt.load32(status + 4)
+    let stage = rt.u64(run.stage)
     let errno = if rc == 0 {
         0
     } else {
@@ -211,16 +212,15 @@ fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noallo
     }
     let mut n = c.snprintf(word, 32, rt.global(result_format), stage)
     n = n + c.snprintf(word + n, 24, rt.global(next_format), errno)
-    n = n + c.snprintf(word + n, 24, rt.global(next_format), rt.load32(status))
-    let _ = c.snprintf(word + n, 24, rt.global(next_format), rt.load64(status + 16))
+    n = n + c.snprintf(word + n, 24, rt.global(next_format), rt.u64(run.wait_status))
+    let _ = c.snprintf(word + n, 24, rt.global(next_format), run.published)
     rt.store64(args + 8, word)
-    let mut failed = rt.syscall(8, rt.load64(status + 8), 0, 0)
+    let mut failed = rt.syscall(8, run.reply, 0, 0)
     if failed == 0 {
-        failed = invoke(0, rt.load64(status + 8), exe, limits, args, 1)
+        failed = invoke(0, run.reply, exe, limits, args, 1)
     }
-    let good = rc == 0 && rt.load32(status) == 0
-    rt.store32(
-        status,
+    let good = rc == 0 && rt.u64(run.wait_status) == 0
+    run.wait_status = rt.u32(
         if good {
             0
         } else if stage > 1 && stage != 6 && stage != 8 {
@@ -401,7 +401,8 @@ fn capture(
     ring: u64,
     flight: u64,
 ) -> u64 noalloc {
-    let pid = rt.load64(plan + 16)
+    let header = rt.borrow(PlanHeader, plan)
+    let pid = header.pid
     let mut pidfd = 0
     let mut stop = 0
     let mut rc = 0
@@ -430,12 +431,12 @@ fn capture(
         }
     }
     if rc == 0 {
-        let mut image = if rt.load64(plan + 8) == 3 {
+        let mut image = if header.mode == 3 {
             open_file(dir, names + 80)
         } else {
             open_file(0 - 100, input)
         }
-        if rt.load64(plan + 8) == 5 && rt.sys_errno(image) == 0 {
+        if header.mode == 5 && rt.sys_errno(image) == 0 {
             image = runnable(image, names, ring)
             if rt.sys_errno(image) == 0 {
                 let start = rt.syscall(8, image, 0, 0)
@@ -465,7 +466,7 @@ fn capture(
                 rc = facts
             }
             if rc == 0 && (plan_flags(plan) & 16) != 0 {
-                let words = rt.load64(flight + 480)
+                let words = rt.borrow(FlightState, flight).args
                 rt.store64(words + 8, rt.global(observer_word))
                 rc = invoke(0, 0, exe, dir, words, 1)
             }
@@ -475,13 +476,15 @@ fn capture(
                 rc = if rt.sys_errno(counts) != 0 {
                     counts
                 } else {
-                    let words = rt.load64(flight + 480)
+                    let words = rt.borrow(FlightState, flight).args
                     rt.store64(words + 8, names + 240)
                     invoke(0, 0, exe, dir, words, counts)
                 }
             }
             if rc == 0 {
-                rt.store64(ring + 192, exe)
+                rt.zero(launcher(ring), bytes[LauncherState])
+                let state = rt.borrow_mut(LauncherState, launcher(ring))
+                state.reader_exe_fd = exe
                 if pid != 0 {
                     rc = observe(ring, image, perf, plan, facts, pidfd, stop)
                 } else {
@@ -541,12 +544,14 @@ fn supervise(
     status: u64,
     report_fd: u64,
 ) -> u64 noalloc {
-    let mode = rt.load64(plan + 8)
-    let first = plan + 112
+    let header = rt.borrow(PlanHeader, plan)
+    let run = rt.borrow_mut(RunStatus, status)
+    let mode = header.mode
+    let first = plan + bytes[PlanHeader]
     let second = navigate(first)
     let output = navigate(second)
     let outcome = navigate(output)
-    let count = rt.load64(plan + 64)
+    let count = header.argc
     if mode == 4 {
         offline_reader(exe, args, first, second, output, buf)
     } else {
@@ -618,7 +623,7 @@ fn supervise(
                                     tail,
                                     plan_end,
                                     plan_rate(plan) != 0,
-                                    rt.load64(status + 8),
+                                    run.reply,
                                     build_env,
                                 )
                             }
@@ -646,7 +651,7 @@ fn supervise(
                     if rc == 0 {
                         let mut flight = 0
                         if mode == 1 || mode == 3 || mode == 6 {
-                            flight = c.calloc(1, 262144)
+                            flight = c.calloc(1, bytes[FlightState])
                             if flight == 0 {
                                 rc = 0 - 12
                             } else {
@@ -656,22 +661,23 @@ fn supervise(
                                     if rt.sys_errno(fd) != 0 {
                                         rc = fd
                                     } else {
-                                        rt.store64(flight + 56, fd)
-                                        rt.store64(flight + 464, exe)
-                                        rt.store64(flight + 472, dir)
-                                        rt.store64(flight + 480, args)
-                                        rt.store64(flight + 488, output)
+                                        let live = rt.borrow_mut(FlightState, flight)
+                                        live.cuts_fd = fd
+                                        live.reader = exe
+                                        live.dir = dir
+                                        live.args = args
+                                        live.path = output
                                         if mode == 3 && rt.load8(second) == 0 {
-                                            rt.store64(flight + 496, first)
+                                            live.source_root = first
                                         } else if rt.load8(second) != 0 {
-                                            rt.store64(flight + 496, second)
+                                            live.source_root = second
                                         }
                                         let period = if mode == 6 {
                                             1000000000
                                         } else {
-                                            rt.load64(plan + 96)
+                                            header.period
                                         }
-                                        rt.store64(flight + 504, period)
+                                        live.period = period
                                     }
                                 }
                             }
@@ -780,14 +786,15 @@ fn supervise(
                             }
                         }
                         if flight != 0 {
+                            let live = rt.borrow(FlightState, flight)
                             if rc == 0 {
-                                rt.store64(status + 16, rt.load64(flight + 440))
+                                run.published = live.published
                             }
-                            if rt.load64(flight + 48) != 0 {
-                                close_file(rt.load64(flight + 48))
+                            if live.signal_fd != 0 {
+                                close_file(live.signal_fd)
                             }
-                            if rt.load64(flight + 56) != 0 {
-                                close_file(rt.load64(flight + 56))
+                            if live.cuts_fd != 0 {
+                                close_file(live.cuts_fd)
                             }
                             let closed = flight_close(
                                 flight,
@@ -802,7 +809,7 @@ fn supervise(
                             }
                         }
                     }
-                    let refused = mode == 5 && rt.load32(status) != 0
+                    let refused = mode == 5 && rt.u64(run.wait_status) != 0
                     if rc == 0 && !refused && mode == 6 && rt.load8(observation) != 0 {
                         rc = stage_path(observation, dir, paths + 96, buf)
                     }
@@ -839,16 +846,11 @@ fn supervise(
                                 if rc == 0 {
                                     rc = publish(result, output, buf)
                                 }
-                                if rc == 0 && rt.load64(status + 8) == 0 {
+                                if rc == 0 && run.reply == 0 {
                                     let saved = rt.stack_alloc(48, 8)
                                     rt.store64(saved, 0x3d6465766173)
                                     rt.store64(saved + 40, 0x756c25)
-                                    let _ = c.snprintf(
-                                        saved + 6,
-                                        32,
-                                        saved + 40,
-                                        rt.load64(status + 16),
-                                    )
+                                    let _ = c.snprintf(saved + 6, 32, saved + 40, run.published)
                                     rt.store64(args + 8, saved)
                                     rc = invoke(0, 0, exe, dir, args, report_fd)
                                 }
@@ -877,8 +879,8 @@ fn supervise(
             }
         }
         if rt.load8(outcome) != 0 {
-            rc = write_outcome(outcome, rc, rt.load32(status))
-            rt.store32(status, 0)
+            rc = write_outcome(outcome, rc, rt.u64(run.wait_status))
+            run.wait_status = rt.u32(0)
         }
         rc
     }
@@ -889,6 +891,7 @@ const kernel_limits: Inline[u64, 3] = [0x79732f636f72702f, 0x6c656e72656b2f73, 0
 
 @private_kernel
 fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noalloc {
+    let run = rt.borrow_mut(RunStatus, status)
     let mut skip = 1
     let mut cli = 0
     if argc >= 4 {
@@ -931,26 +934,27 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
         if json && rt.sys_errno(planfd) == 0 {
             let reply = rt.syscall(319, tag, 1)
             if rt.sys_errno(reply) == 0 {
-                rt.store64(status + 8, reply)
+                run.reply = reply
             } else {
                 rc = reply
             }
         }
         if rt.sys_errno(planfd) == 0 && rt.sys_errno(rc) == 0 {
-            rc = if rt.load32(status + 4) != 0 {
+            rc = if rt.u64(run.stage) != 0 {
                 0 - 125
             } else {
                 invoke(0, 0, exe, limits, args, planfd)
             }
-            if rc != 0 && rt.load32(status + 4) == 0 {
+            if rc != 0 && rt.u64(run.stage) == 0 {
                 set_stage(status, 7)
             }
             if rc == 0 {
                 let size = rt.syscall(8, planfd, 0, 2)
                 rc = 0 - 71
-                if size >= 119 && size <= 4194304 {
+                if size >= bytes[PlanHeader] + 7 && size <= 4194304 {
                     let plan = rt.syscall(9, 0, size, 3, 2, planfd, 0)
-                    if rt.sys_errno(plan) == 0 && rt.load64(plan) == 0x4850524f46000001 {
+                    if rt.sys_errno(plan) == 0
+                        && rt.borrow(PlanHeader, plan).magic == 0x4850524f46000001 {
                         let report_fd = if exec_json {
                             rt.syscall(72, 1, 1030, 3)
                         } else {
@@ -985,9 +989,9 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
             close_file(planfd)
         }
         if rc == 0 - 125 {
-            report_ended_step(rt.load32(status + 4) == 6)
+            report_ended_step(rt.u64(run.stage) == 6)
         }
-        if rt.load64(status + 8) != 0 {
+        if run.reply != 0 {
             rc = respond(exe, limits, args, status, rc)
             if rc == 0 - 125 {
                 // This step's first argument is the outcome it prints, so name it --json.
@@ -1025,9 +1029,10 @@ const denied_format: Inline[
 
 @private_kernel
 pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
-    let buf = rt.syscall(9, 0, 270336, 3, 34, 0 - 1, 0)
-    let status = rt.stack_alloc(24, 8)
-    rt.zero(status, 24)
+    let buf = rt.syscall(9, 0, bytes[LauncherWorkspace], 3, 34, 0 - 1, 0)
+    let status = rt.stack_alloc(bytes[RunStatus], 8)
+    rt.zero(status, bytes[RunStatus])
+    let run = rt.borrow(RunStatus, status)
     let mut rc = buf
     if rt.sys_errno(buf) == 0 {
         let op = rt.load64(argv + 8)
@@ -1052,9 +1057,9 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
             let n = c.snprintf(
                 msg,
                 96,
-                if rt.load32(status + 4) == 8 {
+                if rt.u64(run.stage) == 8 {
                     rt.global(denied_format)
-                } else if rt.load32(status + 4) == 10 {
+                } else if rt.u64(run.stage) == 10 {
                     rt.global(recording_format)
                 } else {
                     fmt
@@ -1065,13 +1070,13 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
                 let wrote = hirsel_core_prof_write(2, msg, n)
             }
         }
-        if rt.load32(status + 4) == 9 {
+        if rt.u64(run.stage) == 9 {
             70
         } else {
             2
         }
     } else {
-        let raw = rt.load32(status)
+        let raw = rt.u64(run.wait_status)
         if (raw & 127) != 0 {
             128 + (raw & 127)
         } else {
@@ -1329,7 +1334,7 @@ fn child_environment(
             i = i + 1
         }
         if flight != 0 {
-            rt.store64(out + j * 8, flight + 64);
+            rt.store64(out + j * 8, flight + rt.offset_of(FlightState, environment));
             j = j + 1
         }
         if rt.load8(place) != 0 {

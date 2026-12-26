@@ -2,6 +2,7 @@
 // Each accepted request binds one monotonic cut and an output ordinal.
 @private_kernel
 fn open_cuts(f: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(FlightState, f)
     let mask = rt.stack_alloc(8, 8)
     rt.store64(mask, 0xa00)
     let mut rc = rt.syscall(14, 0, mask, 0, 8)
@@ -10,7 +11,7 @@ fn open_cuts(f: u64) -> u64 noalloc {
         if rt.sys_errno(signal) != 0 {
             rc = signal
         } else {
-            rt.store64(f + 48, signal)
+            state.signal_fd = signal
         }
     }
     rc
@@ -105,10 +106,11 @@ fn relay_stop(fd: u64, pid: u64, asked: u64) -> u64 noalloc {
 
 @private_kernel
 fn record_cut(f: u64, trigger: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(FlightState, f)
     let row = rt.stack_alloc(16, 8)
     let time = hirsel_core_prof_now(row)
-    let start = rt.load64(f + 336)
-    let duration = rt.load64(f + 344)
+    let start = state.start
+    let duration = state.duration
     let active = time >= start && (duration == 0 || time - start <= duration)
     rt.store64(row, time)
     rt.store64(row + 8, trigger)
@@ -117,18 +119,19 @@ fn record_cut(f: u64, trigger: u64) -> u64 noalloc {
     } else if !active {
         0
     } else {
-        hirsel_core_prof_write(rt.load64(f + 56), row, 16)
+        hirsel_core_prof_write(state.cuts_fd, row, 16)
     }
     if rc == 0 && active {
-        rt.store64(f + 448, rt.load64(f + 448) + 1)
+        state.requested = state.requested + 1
     }
     rc
 }
 
 @private_kernel
 fn service_cuts(f: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(FlightState, f)
     let msg = rt.stack_alloc(256, 8)
-    let fd = rt.load64(f + 48)
+    let fd = state.signal_fd
     let mut rc = 0
     if fd != 0 {
         let n = rt.syscall(0, fd, msg, 256)
@@ -239,31 +242,32 @@ fn published_heap(heap: u64) -> u64 noalloc {
 
 @private_kernel
 fn live_cuts(ring: u64, image: u64, facts: u64, cpu: u64, perf: u64, heap: u64) -> u64 noalloc {
-    let f = rt.load64(ring + 88)
-    let period = rt.load64(f + 504)
-    let buf = f + 51200
+    let f = rt.borrow(LauncherState, launcher(ring)).flight
+    let state = rt.borrow_mut(FlightState, f)
+    let period = state.period
+    let buf = f + rt.offset_of(FlightState, buffer)
     let mut rc = 0
     if period != 0 {
         let now = hirsel_core_prof_now(buf)
         if rt.sys_errno(now) != 0 {
             rc = now
-        } else if now >= rt.load64(f + 456) && now - rt.load64(f + 456) >= period {
+        } else if now >= state.last_tick && now - state.last_tick >= period {
             rc = record_cut(f, 4)
-            rt.store64(f + 456, now)
+            state.last_tick = now
         }
     }
-    let count = rt.load64(f + 448)
-    let published = rt.load64(f + 440)
+    let count = state.requested
+    let published = state.published
     if rc == 0 && count > published {
-        if rt.load64(ring) != 0 {
+        if rt.borrow(LinuxProfRing, ring).base != 0 {
             rc = group_drain(ring, perf, 2)
         }
         if rc == 0 {
             rc = flight_save(f, false)
         }
         let held = published_heap(heap)
-        if rc == 0 && rt.load64(ring + 80) != 0 {
-            rc = write_window(rt.load64(ring + 80), perf)
+        if rc == 0 && rt.borrow(LinuxProfRing, ring).history != 0 {
+            rc = write_window(rt.borrow(LinuxProfRing, ring).history, perf)
         }
         if rc == 0 {
             let at = hirsel_core_prof_now(buf)
@@ -274,8 +278,8 @@ fn live_cuts(ring: u64, image: u64, facts: u64, cpu: u64, perf: u64, heap: u64) 
                     ring,
                     facts,
                     image,
-                    rt.load64(f + 400),
-                    rt.load64(f + 408),
+                    state.greeting.pid,
+                    state.greeting.start,
                     at,
                     cpu,
                     published,
@@ -287,7 +291,7 @@ fn live_cuts(ring: u64, image: u64, facts: u64, cpu: u64, perf: u64, heap: u64) 
         }
         if rc == 0 {
             rc = publish_pending(ring, perf, f, published + 1, count)
-            rt.store64(f + 440, count)
+            state.published = count
         }
     }
     rc
@@ -297,8 +301,9 @@ fn live_cuts(ring: u64, image: u64, facts: u64, cpu: u64, perf: u64, heap: u64) 
 // into the in-memory ring, streaming frames append after the pinned prefix.
 @private_kernel
 fn publish_pending(ring: u64, perf: u64, f: u64, first: u64, count: u64) -> u64 noalloc {
-    let buf = f + 51200
-    let sampled = rt.load64(ring) != 0
+    let state = rt.borrow_mut(FlightState, f)
+    let buf = f + rt.offset_of(FlightState, buffer)
+    let sampled = rt.borrow(LinuxProfRing, ring).base != 0
     let pending = if sampled {
         rt.syscall(319, rt.global(pending_leaf), 1)
     } else {
@@ -315,13 +320,13 @@ fn publish_pending(ring: u64, perf: u64, f: u64, first: u64, count: u64) -> u64 
         if child == 0 {
             rc = publish_cuts(
                 first,
-                rt.load64(f + 464),
-                rt.load64(f + 472),
-                rt.load64(f + 480),
-                rt.load64(f + 488),
+                state.reader,
+                state.dir,
+                state.args,
+                state.path,
                 buf,
                 count,
-                rt.load64(f + 496),
+                state.source_root,
             )
             if sampled {
                 let done = rt.syscall(
@@ -352,7 +357,7 @@ pub fn hirsel_core_prof_finish_pending(
     buf: u64,
 ) -> u64 noalloc {
     let fds = rt.stack_alloc(16, 8)
-    rt.store64(fds, rt.load64(ring + 160))
+    rt.store64(fds, poll_entry(rt.borrow(PerfGroup, perf_group(ring)).watch))
     let mut pidfd = rt.syscall(434, child, 0)
     while pidfd == 0 - 4 {
         pidfd = rt.syscall(434, child, 0)
@@ -360,7 +365,7 @@ pub fn hirsel_core_prof_finish_pending(
     let mut count = 1
     let mut rc = 0
     if rt.sys_errno(pidfd) == 0 {
-        rt.store64(fds + 8, pidfd | 0x100000000)
+        rt.store64(fds + 8, poll_entry(pidfd))
         count = 2
     } else if pidfd != 0 - 38 {
         rc = pidfd
@@ -394,7 +399,7 @@ pub fn hirsel_core_prof_finish_pending(
             rc = 0 - 5
         } else if rt.load32(buf) != 0 {
             rc = 0 - (rt.load32(buf) >> 8)
-        } else if rt.load64(ring + 80) == 0 {
+        } else if rt.borrow(LinuxProfRing, ring).history == 0 {
             rc = rt.syscall(8, pending, 0, 0)
             if rc == 0 {
                 rc = transfer(pending, perf, buf)
