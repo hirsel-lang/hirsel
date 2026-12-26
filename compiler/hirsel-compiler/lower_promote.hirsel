@@ -94,9 +94,10 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         let _ = know_flow(w, mut k)
         uses = pr_uses(w)
     }
+    let mut rebuilt = false
     let threaded = match view k.flow {
         Some(f) if thread => {
-            pr_clear_tests(mut w, f)
+            rebuilt = pr_clear_tests(mut w, f)
             pr_hand_on(mut w, f, mut uses)
             pr_thread(mut w, f, mut uses)
         }
@@ -116,7 +117,9 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         _ => false,
     }
     let forwarded = slots && pr_local_slots(mut w)
-    let have_uses = !thread && !pre_bool && !direct && !promoted && !forwarded
+    // Boolean rewrites and parameter forwarding refresh their own counts.
+    // Rebuilding blocks can discard instructions outside any live range.
+    let have_uses = !rebuilt && !threaded && !direct && !promoted && !forwarded
     let (mut trimmed, uses_valid) = pr_trim_into(mut w, mut uses, have_uses, k.exits)
     let mut rethreaded = false
     let mut post_bool = false
@@ -136,7 +139,7 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         }
         rethreaded = match view k.flow {
             Some(f) => {
-                pr_clear_tests(mut w, f)
+                let _ = pr_clear_tests(mut w, f)
                 pr_hand_on(mut w, f, mut u2)
                 pr_thread(mut w, f, mut u2)
             }
@@ -277,21 +280,17 @@ fn pr_update_exits(b: ir.Body, mut exits: List[u64]) -> bool {
             _ => {}
         }
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            let fail = match view b.insts[k] {
-                ir.Binary(fail: f, ..)
-                    | ir.Place(fail: f, ..)
-                    | ir.Drop(fail: f, ..)
-                    | ir.Tick(fail: f, ..) => f,
-                ir.Call(call: id) => b.calls[int.widen(id.id)].fail,
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Compare(..)
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..) => continue,
-            }
-            if let Some(f) = fail {
-                pr_exit(mut exits, mut c, PR_FAILS | int.widen(f.id))
+            match view b.insts[k] {
+                ir.Binary(fail: Some(f), ..)
+                    | ir.Place(fail: Some(f), ..)
+                    | ir.Drop(fail: Some(f), ..)
+                    | ir.Tick(fail: Some(f), ..) => {
+                    pr_exit(mut exits, mut c, PR_FAILS | int.widen(f.id))
+                }
+                ir.Call(call: id) => if let Some(f) = b.calls[int.widen(id.id)].fail {
+                    pr_exit(mut exits, mut c, PR_FAILS | int.widen(f.id))
+                },
+                _ => {}
             }
         }
         pr_exit(mut exits, mut c, PR_NONE)
@@ -471,16 +470,24 @@ fn pr_add_term_edge_uses(b: ir.Body, exits: List[u64], mut count: List[u64]) {
     }
 }
 
-fn pr_count_address(b: ir.Body, a: ir.AddressId, mut count: List[u64]) {
-    let row = view b.addresses[int.widen(a.id)]
+fn pr_address_use(mut count: List[u64], u: u64, weight: u64) {
+    if u < list.len(count) {
+        count[u] += weight
+    }
+}
+
+fn pr_count_address(b: ir.Body, a: u64, mut count: List[u64], weight: u64) {
+    let row = view b.addresses[a]
     match row.base {
-        ir.ValueBase(v) => pr_read(mut count, ir.value_name(v)),
-        ir.BaseAddress(base) => pr_read(mut count, ir.address_name(b, base)),
+        ir.ValueBase(v) => pr_address_use(mut count, ir.value_name(v), weight),
+        ir.BaseAddress(base) => pr_address_use(mut count, ir.address_name(b, base), weight),
         _ => {}
     }
     for i in int.widen(row.steps.start) .. ir.end(row.steps) {
         match b.steps[i] {
-            ir.Index(v) | ir.Element(v) | ir.Byte(v) => pr_read(mut count, ir.value_name(v)),
+            ir.Index(v)
+                | ir.Element(v)
+                | ir.Byte(v) => pr_address_use(mut count, ir.value_name(v), weight),
             _ => {}
         }
     }
@@ -495,6 +502,12 @@ fn pr_counts_core(
 ) -> List[u64] {
     let mut count: List[u64] = ir.empty_list()
     ir.fill(mut count, ir.names(b), 0)
+    // The full count includes each address row once, plus one use of its
+    // operands per Place. Accumulate that multiplicity before walking the steps.
+    let mut weight: List[u64] = []
+    if all_addresses {
+        ir.fill(mut weight, list.len(b.addresses), 1)
+    }
     for inst in view b.insts {
         match inst {
             ir.Const(result: v, ..) | ir.Literal(result: v, ..) => {
@@ -521,7 +534,11 @@ fn pr_counts_core(
                 pr_read(mut count, ir.value_name(v))
             }
             ir.Place(address: a, ..) => {
-                pr_count_address(b, a, mut count)
+                if all_addresses {
+                    weight[int.widen(a.id)] += 1
+                } else {
+                    pr_count_address(b, int.widen(a.id), mut count, 1)
+                }
                 if collect {
                     list.push(mut defs, ir.address_name(b, a))
                 }
@@ -575,7 +592,7 @@ fn pr_counts_core(
     }
     if all_addresses {
         for a in 0u64 .. list.len(b.addresses) {
-            pr_count_address(b, ir.AddressId(id: ir.narrow(a)), mut count)
+            pr_count_address(b, a, mut count, weight[a])
         }
     }
     count
@@ -664,7 +681,7 @@ fn pr_tested_arg(b: ir.Body, source: u64, edge: u64, arg: ir.ValueId) -> Option[
 
 // Constants made in the block of a test some edge decides, and nothing else made there, move
 // to the start of the block that dominates it, so that threading can go past the test.
-fn pr_clear_tests(mut w: ir.Body, f: PrFlow) {
+fn pr_clear_tests(mut w: ir.Body, f: PrFlow) -> bool {
     let mut filled: List[u64] = ir.empty_list()
     for t in f.order {
         let blk = w.blocks[t]
@@ -690,7 +707,7 @@ fn pr_clear_tests(mut w: ir.Body, f: PrFlow) {
         }
     }
     if list.is_empty(filled) {
-        return
+        return false
     }
     let mut consts: List[bool] = ir.empty_list()
     ir.fill(mut consts, ir.names(w), false)
@@ -718,7 +735,7 @@ fn pr_clear_tests(mut w: ir.Body, f: PrFlow) {
         }
     }
     if !any {
-        return
+        return false
     }
     // The blocks whose constants each block takes.
     let idom = view f.idom
@@ -759,36 +776,63 @@ fn pr_clear_tests(mut w: ir.Body, f: PrFlow) {
     }
     w.insts = take insts
     w.origins = take origins
+    true
 }
 
 // Where only the blocks under one successor of a test read a parameter of its block, that
 // successor takes the parameter from the edge, so that threading can go past the test.
 fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
-    let mut consts: List[bool] = ir.empty_list()
-    ir.fill(mut consts, list.len(uses), false)
-    for inst in w.insts {
-        if let ir.Const(result: r, ..) = inst {
-            consts[ir.value_name(r)] = true
-        }
-    }
-    let mut decided: List[u64] = ir.empty_list()
-    let mut taken: List[bool] = ir.empty_list()
-    ir.fill(mut taken, list.len(w.blocks), false)
+    let mut consts: List[bool] = []
+    let mut decided: List[u64] = []
+    let mut taken: List[bool] = []
+    let mut can_forward = false
     for e in 0u64 .. list.len(w.edges) {
         let edge = w.edges[e]
         let t: u64 = int.widen(edge.target.id)
-        if f.src[e] == PR_NONE || edge.args.len != w.blocks[t].params.len {
+        let ps = w.blocks[t].params
+        if edge.args.len == 0 || f.src[e] == PR_NONE || edge.args.len != ps.len {
             continue
         }
-        if let Some((c, _, _)) = pr_test_of(w, t) {
-            let v = w.pool[int.widen(edge.args.start) + pr_param_index(w, t, c)]
-            if consts[ir.value_name(v)] && !taken[t] {
-                taken[t] = true
-                ir.push(mut decided, t)
+        let Some((c, _, _)) = pr_test_of(w, t) else {
+            continue
+        }
+        if list.is_empty(taken) {
+            ir.fill(mut taken, list.len(w.blocks), false)
+            ir.fill(mut consts, list.len(uses), false)
+            for inst in view w.insts {
+                if let ir.Const(result: r, ..) = inst {
+                    consts[ir.value_name(r)] = true
+                }
+            }
+        }
+        if taken[t] {
+            continue
+        }
+        let v = w.pool[int.widen(edge.args.start) + pr_param_index(w, t, c)]
+        if !consts[ir.value_name(v)] {
+            continue
+        }
+        taken[t] = true
+        list.push(mut decided, t)
+        if can_forward {
+            continue
+        }
+        // The test itself consumes c. Only build the reader index if
+        // something could be read by a successor of this block.
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            let p = w.pool[i]
+            let own: u64 = if p == c {
+                1
+            } else {
+                0
+            }
+            if uses[ir.value_name(p)] > own {
+                can_forward = true
+                break
             }
         }
     }
-    if list.is_empty(decided) {
+    if !can_forward {
         return
     }
     // The blocks that read each parameter of a decided test, past the test itself.
@@ -1827,25 +1871,38 @@ fn pr_compact_into(mut w: ir.Body, to: List[u64], gone: List[bool]) -> bool {
         }
         end = ir.end(blk.insts)
     }
+    let rename = !list.is_empty(to)
     let mut kept = 0u64
     for t in 0u64 .. list.len(w.blocks) {
         let r = w.blocks[t].insts
         let start = kept
+        let mut run: u64 = int.widen(r.start)
         for k in int.widen(r.start) .. ir.end(r) {
             if gone[k] {
-                continue
+                if run != kept && k != run {
+                    list.copy_within(mut w.insts, run, kept, k - run)
+                    list.copy_within(mut w.origins, run, kept, k - run)
+                }
+                kept += k - run
+                run = k + 1
+            } else if rename {
+                match view w.insts[k] {
+                    ir.Binary(..) | ir.Compare(..) | ir.Store(..) => {
+                        w.insts[k] = pr_rename_inst(w.insts[k], to)
+                    }
+                    _ => {}
+                }
             }
-            if !list.is_empty(to) {
-                w.insts[kept] = pr_rename_inst(w.insts[k], to)
-            } else if kept != k {
-                w.insts[kept] = w.insts[k]
-            }
-            if kept != k {
-                w.origins[kept] = w.origins[k]
-            }
-            kept += 1
         }
-        w.blocks[t].insts = ir.Range(start: ir.narrow(start), len: ir.narrow(kept - start))
+        let tail = ir.end(r) - run
+        if run != kept && tail != 0 {
+            list.copy_within(mut w.insts, run, kept, tail)
+            list.copy_within(mut w.origins, run, kept, tail)
+        }
+        kept += tail
+        if start != int.widen(r.start) || kept != ir.end(r) {
+            w.blocks[t].insts = ir.Range(start: ir.narrow(start), len: ir.narrow(kept - start))
+        }
     }
     ir.truncate(mut w.insts, kept)
     ir.truncate(mut w.origins, kept)
@@ -2329,8 +2386,25 @@ fn pr_trim_into(
         let removed = pr_trim_insts(mut w, mut uses)
         return (removed, !removed)
     }
-    let mut defs: List[u64] = ir.empty_list()
-    uses = pr_counts_core(w, mut defs, false, false, true)
+    if have_uses {
+        // Seed parameter liveness with only non-edge uses. Each serialized
+        // normal exit contributed its argument range once to the full counts.
+        for i in 2u64 .. list.len(exits) {
+            let word = exits[i]
+            if word < PR_FAILS {
+                let args = w.edges[word >> 32].args
+                for j in int.widen(args.start) .. ir.end(args) {
+                    let v = ir.value_name(w.pool[j])
+                    if v < list.len(uses) {
+                        uses[v] -= 1
+                    }
+                }
+            }
+        }
+    } else {
+        let mut defs: List[u64] = ir.empty_list()
+        uses = pr_counts_core(w, mut defs, false, false, true)
+    }
     let mut any_candidate = false
     for t in 1u64 .. list.len(w.blocks) {
         let ps = w.blocks[t].params
