@@ -57,6 +57,15 @@ pub fn hirsel_core_layout_laws() noalloc {
     hirsel_core_assert_eq(bytes[ReactorQueue], 16, 102)
     hirsel_core_assert_eq(bytes[ReactorSlot], 128, 103)
     hirsel_core_assert_eq(bytes[Reactor], 1544, 104)
+    hirsel_core_assert_eq(slot_free(), 0, 115)
+    hirsel_core_assert_eq(slot_watch(), 1, 116)
+    hirsel_core_assert_eq(slot_direct_sqe(), 2, 117)
+    hirsel_core_assert_eq(slot_ready(), 3, 118)
+    hirsel_core_assert_eq(slot_deadline(), 4, 119)
+    hirsel_core_assert_eq(slot_buffer_wait(), 5, 120)
+    hirsel_core_assert_eq(slot_poll_held(), 6, 121)
+    hirsel_core_assert_eq(slot_poll_draining(), 7, 122)
+    hirsel_core_assert_eq(slot_send_zc_notif(), 8, 123)
     hirsel_core_assert_eq(rt.offset_of(Reactor, ring_fd), 120, 105)
     hirsel_core_assert_eq(rt.offset_of(Reactor, backend), 176, 106)
     hirsel_core_assert_eq(rt.offset_of(Reactor, generation), 224, 107)
@@ -499,12 +508,240 @@ pub fn hirsel_core_uring_flush_laws(scratch: u64) noalloc {
 }
 
 @private_kernel
+fn phase_cqe(cqe: u64, id: u64, res: u64, flags: u64) noalloc {
+    rt.store64(cqe, id)
+    rt.store32(cqe + 8, res)
+    rt.store32(cqe + 12, flags)
+}
+
+@private_kernel
+fn phase_drain_kernel(ur: u64, cqe: u64, want_submitted: u64) noalloc {
+    let rr = rt.borrow(Reactor, ur)
+    while rr.submitted > want_submitted {
+        hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0, 124)
+        let mut got = c.hirsel_core_reactor_cqe(ur, cqe)
+        while got == 1 {
+            got = c.hirsel_core_reactor_cqe(ur, cqe)
+        }
+        hirsel_core_assert_eq(got, 0, 125)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_phase_laws(scratch: u64) noalloc {
+    let ur = scratch
+    let out = scratch + 32768
+    let cqe = scratch + 36864
+    let pair = scratch + 36928
+    let buf = scratch + 36960
+    hirsel_core_assert_eq(c.hirsel_core_reactor_init(ur, 8, 1, 16), 0, 126)
+    hirsel_core_assert_eq(c.hirsel_core_host_pair(pair), 0, 127)
+    let tx = rt.load32(pair)
+    let rx = rt.load32(pair + 4)
+    let rr = rt.borrow(Reactor, ur)
+    let base_sub = rr.submitted
+
+    // 1A. Async connect: POLLRDHUP -> slot_poll_held -> slot_poll_draining,
+    // racing flags==2 CQE permitted without -EPROTO, then final CQE dispatches
+    // via getsockopt (connect_sync remains 0).
+    let s1 = hirsel_core_ok(c.hirsel_core_reactor_claim(ur, 701, tx, 4), 128)
+    let slot1 = rt.borrow_mut(ReactorSlot, s1)
+    slot1.state = slot_watch()
+    let id1 = slot1.id
+    phase_cqe(cqe, id1, 0x2000, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 129)
+    hirsel_core_assert_eq(slot1.state, slot_poll_held(), 130)
+    phase_cqe(cqe, id1, 0x2000, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 131)
+    hirsel_core_assert_eq(slot1.state, slot_poll_held(), 132)
+    phase_cqe(cqe, id1, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 133)
+    hirsel_core_assert_eq(slot1.state, slot_poll_draining(), 134)
+    hirsel_core_assert_eq(slot1.result, 2, 135)
+    hirsel_core_assert_eq(slot1.connect_sync, 0, 136)
+    // Racing multishot CQE (flags==2) arriving while draining must not return -EPROTO.
+    phase_cqe(cqe, id1, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 137)
+    hirsel_core_assert_eq(slot1.state, slot_poll_draining(), 138)
+    // Invalid non-MORE non-zero flags while draining must still return -EPROTO.
+    phase_cqe(cqe, id1, 0, 8)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0 - 71, 139)
+    hirsel_core_assert_eq(slot1.state, slot_poll_draining(), 140)
+    // Final CQE (flags==0) moves slot to ready with saved poll result.
+    phase_cqe(cqe, id1, 0 - 125, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 141)
+    hirsel_core_assert_eq(slot1.state, slot_ready(), 142)
+    hirsel_core_assert_eq(slot1.result, 2, 143)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_dispatch(ur, out, 1), 1, 144)
+    hirsel_core_assert_eq(rt.load64(out), 701, 145)
+    hirsel_core_assert_eq(rt.load64(out + 8), 0, 146)
+    hirsel_core_assert_eq(slot1.state, slot_free(), 147)
+    phase_drain_kernel(ur, cqe, base_sub)
+
+    // 1B(i). Cancel while in slot_poll_draining: no duplicate ASYNC_CANCEL,
+    // racing flags==2 CQE still permitted, final CQE completes with -ECANCELED.
+    let s2 = hirsel_core_ok(c.hirsel_core_reactor_claim(ur, 702, tx, 4), 148)
+    let slot2 = rt.borrow_mut(ReactorSlot, s2)
+    slot2.state = slot_watch()
+    let id2 = slot2.id
+    phase_cqe(cqe, id2, 0x2000, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 149)
+    phase_cqe(cqe, id2, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 150)
+    hirsel_core_assert_eq(slot2.state, slot_poll_draining(), 151)
+    let sub_before_2 = rr.submitted
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(ur, 702), 0, 152)
+    hirsel_core_assert_eq(rr.submitted, sub_before_2, 153)
+    hirsel_core_assert_eq(slot2.cancel, 1, 154)
+    hirsel_core_assert_eq(slot2.state, slot_poll_draining(), 155)
+    phase_cqe(cqe, id2, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 156)
+    phase_cqe(cqe, id2, 0, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 157)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_dispatch(ur, out, 1), 1, 158)
+    hirsel_core_assert_eq(rt.load64(out), 702, 159)
+    hirsel_core_assert_eq(rt.load64(out + 8), 0 - 125, 160)
+    hirsel_core_assert_eq(slot2.state, slot_free(), 161)
+    phase_drain_kernel(ur, cqe, base_sub)
+
+    // 1B(ii). Cancel directly from slot_poll_held: submits ASYNC_CANCEL,
+    // transitions to slot_poll_draining, racing flags==2 CQE permitted,
+    // final CQE completes with -ECANCELED.
+    let s3 = hirsel_core_ok(c.hirsel_core_reactor_claim(ur, 703, tx, 4), 162)
+    let slot3 = rt.borrow_mut(ReactorSlot, s3)
+    slot3.state = slot_watch()
+    let id3 = slot3.id
+    phase_cqe(cqe, id3, 0x2000, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 163)
+    hirsel_core_assert_eq(slot3.state, slot_poll_held(), 164)
+    let sub_before_3 = rr.submitted
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(ur, 703), 0, 165)
+    hirsel_core_assert_eq(rr.submitted, sub_before_3 + 1, 166)
+    hirsel_core_assert_eq(slot3.state, slot_poll_draining(), 167)
+    hirsel_core_assert_eq(slot3.cancel, 1, 168)
+    phase_cqe(cqe, id3, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 169)
+    phase_cqe(cqe, id3, 0 - 125, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 170)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_dispatch(ur, out, 1), 1, 171)
+    hirsel_core_assert_eq(rt.load64(out), 703, 172)
+    hirsel_core_assert_eq(rt.load64(out + 8), 0 - 125, 173)
+    hirsel_core_assert_eq(slot3.state, slot_free(), 174)
+    phase_drain_kernel(ur, cqe, base_sub)
+
+    // 2. SEND_ZC: MORE (-ENOMEM) -> slot_send_zc_notif -> NOTIF -> SEND retry
+    // resets slot.state back to slot_direct_sqe and completes via real io_uring SEND.
+    rt.store32(buf, 0x64636261)
+    rt.zero(buf + 8, 8)
+    let s4 = hirsel_core_ok(c.hirsel_core_reactor_claim(ur, 704, tx, 111), 175)
+    let slot4 = rt.borrow_mut(ReactorSlot, s4)
+    slot4.address = buf
+    slot4.length = 4
+    slot4.state = slot_direct_sqe()
+    let id4 = slot4.id
+    // Spurious NOTIF before MORE must fail with -EPROTO.
+    phase_cqe(cqe, id4, 0, 8)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0 - 71, 176)
+    hirsel_core_assert_eq(slot4.state, slot_direct_sqe(), 177)
+    // MORE with -ENOMEM transitions to slot_send_zc_notif.
+    phase_cqe(cqe, id4, 0 - 12, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 178)
+    hirsel_core_assert_eq(slot4.state, slot_send_zc_notif(), 179)
+    hirsel_core_assert_eq(slot4.result, 0 - 12, 180)
+    hirsel_core_assert_eq(slot4.connect_sync, 0, 181)
+    // NOTIF triggers SEND retry and resets slot.state to slot_direct_sqe.
+    phase_cqe(cqe, id4, 0, 8)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 182)
+    hirsel_core_assert_eq(slot4.action, 90, 183)
+    hirsel_core_assert_eq(slot4.state, slot_direct_sqe(), 184)
+    hirsel_core_assert_eq(rr.submitted, base_sub + 1, 185)
+    let mut got_send = 0
+    while got_send == 0 {
+        got_send = hirsel_core_ok(c.hirsel_core_reactor_turn(ur, out, 1, 1), 186)
+    }
+    hirsel_core_assert_eq(got_send, 1, 187)
+    hirsel_core_assert_eq(rt.load64(out), 704, 188)
+    hirsel_core_assert_eq(rt.load64(out + 8), 4, 189)
+    hirsel_core_assert_eq(slot4.state, slot_free(), 190)
+    hirsel_core_assert_eq(c.hirsel_core_host_recv(rx, buf + 8, 8, 64), 4, 191)
+    hirsel_core_assert_eq(rt.load32(buf + 8), 0x64636261, 192)
+    hirsel_core_assert_eq(rr.submitted, base_sub, 193)
+
+    // 3. Spurious non-NOTIF / duplicate-MORE / mixed-flag CQEs on slot_send_zc_notif
+    // must all return -EPROTO without leaving slot_send_zc_notif; valid NOTIF completes.
+    let s5 = hirsel_core_ok(c.hirsel_core_reactor_claim(ur, 705, tx, 111), 194)
+    let slot5 = rt.borrow_mut(ReactorSlot, s5)
+    slot5.address = buf
+    slot5.length = 4
+    slot5.state = slot_direct_sqe()
+    let id5 = slot5.id
+    phase_cqe(cqe, id5, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 195)
+    hirsel_core_assert_eq(slot5.state, slot_send_zc_notif(), 196)
+    // flags==0 (spurious non-NOTIF)
+    phase_cqe(cqe, id5, 4, 0)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0 - 71, 197)
+    hirsel_core_assert_eq(slot5.state, slot_send_zc_notif(), 198)
+    // flags==2 (duplicate MORE)
+    phase_cqe(cqe, id5, 4, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0 - 71, 199)
+    hirsel_core_assert_eq(slot5.state, slot_send_zc_notif(), 200)
+    // flags==10 (NOTIF | MORE)
+    phase_cqe(cqe, id5, 0, 10)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0 - 71, 201)
+    hirsel_core_assert_eq(slot5.state, slot_send_zc_notif(), 202)
+    // flags==9 (NOTIF | BUFFER)
+    phase_cqe(cqe, id5, 0, 9)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0 - 71, 203)
+    hirsel_core_assert_eq(slot5.state, slot_send_zc_notif(), 204)
+    // Valid NOTIF (flags==8)
+    phase_cqe(cqe, id5, 0x80000000, 8)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 205)
+    hirsel_core_assert_eq(slot5.state, slot_ready(), 206)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_dispatch(ur, out, 1), 1, 207)
+    hirsel_core_assert_eq(rt.load64(out), 705, 208)
+    hirsel_core_assert_eq(rt.load64(out + 8), 4, 209)
+    hirsel_core_assert_eq(rt.load64(out + 24), 0x80000000, 210)
+    hirsel_core_assert_eq(slot5.state, slot_free(), 211)
+
+    // Cancel during slot_send_zc_notif suppresses -ENOMEM retry and completes with -ECANCELED.
+    let s6 = hirsel_core_ok(c.hirsel_core_reactor_claim(ur, 706, tx, 111), 212)
+    let slot6 = rt.borrow_mut(ReactorSlot, s6)
+    slot6.address = buf
+    slot6.length = 4
+    slot6.state = slot_direct_sqe()
+    let id6 = slot6.id
+    phase_cqe(cqe, id6, 0 - 12, 2)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 213)
+    hirsel_core_assert_eq(slot6.state, slot_send_zc_notif(), 214)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(ur, 706), 0, 215)
+    hirsel_core_assert_eq(rr.submitted, base_sub + 1, 216)
+    hirsel_core_assert_eq(slot6.cancel, 1, 217)
+    phase_cqe(cqe, id6, 0, 8)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_complete(ur, cqe, out), 0, 218)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_dispatch(ur, out, 1), 1, 219)
+    hirsel_core_assert_eq(rt.load64(out), 706, 220)
+    hirsel_core_assert_eq(rt.load64(out + 8), 0 - 125, 221)
+    hirsel_core_assert_eq(slot6.state, slot_free(), 222)
+    phase_drain_kernel(ur, cqe, base_sub)
+
+    hirsel_core_assert_eq(c.hirsel_core_reactor_stop(ur), 0, 223)
+    while c.hirsel_core_reactor_pending(ur) != 0 {
+        let _ = hirsel_core_ok(c.hirsel_core_reactor_turn(ur, out, 8, 1), 224)
+    }
+    hirsel_core_assert_eq(c.hirsel_core_reactor_destroy(ur), 0, 225)
+    hirsel_core_assert_eq(c.hirsel_core_host_close(tx), 0, 226)
+    hirsel_core_assert_eq(c.hirsel_core_host_close(rx), 0, 227)
+}
+
+@private_kernel
 pub fn hirsel_core_test_run(mode: u64) noalloc {
     hirsel_core_layout_laws()
     let r = hirsel_core_ok(c.hirsel_core_host_mmap(0, 131072, 3, 34, 0 - 1, 0), 98)
     hirsel_core_timer_laws(r + 65536, mode)
     if mode == 1 {
         hirsel_core_uring_flush_laws(r + 65536)
+        hirsel_core_phase_laws(r + 65536)
     }
     hirsel_core_assert_eq(c.hirsel_core_reactor_init(r, 16, mode, 3), 0, 99)
     hirsel_core_assert_eq(rt.load64(r + 176), mode, 100)
