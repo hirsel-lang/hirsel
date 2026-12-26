@@ -42,8 +42,7 @@ theorem of "What is proved" is removed or its statement changes (`OwnSoundness/S
 | `OwnSoundness/Edge.lean` | Taking an edge keeps `Abs` (`enter_sound`, `refine_sound`). |
 | `OwnSoundness/Sound.lean` | The owners an edge gives (`pass_sound`), the block invariant, `preservation`, `sound` and its corollaries. |
 | `OwnSoundness/Exec.lean` | An executable run of the machine, proved to be one of its runs. |
-| `OwnSoundness/Fixture.lean` | What a fixture verdict states; `rejected_of_faults`, which turns a run the search finds into `¬ Accepted`. |
-| `OwnSoundness/ProgFixture.lean` | Frozen bodies read off the earlier analysis, with their verdicts. Nothing regenerates it. |
+| `OwnSoundness/Fixture.lean` | Block start states, fault search and the proof that a run to a fault implies `¬ Accepted`. |
 | `OwnSoundness/Correspondence.lean` | Source bodies over one resource, their `Prog`s, verdicts and source-rule refusals, and the table the shipping agreement law runs. |
 | `OwnSoundness/FieldBorrow.lean` | Static record fields, permissions and result paths for a single receiver, and proofs for a loan followed by mutation and use. |
 | `OwnSoundness/ParallelBorrow.lean` | Simultaneous disjoint field borrows, partitioned mutable splits, scope-pointer LIFO lifetime containment against `.staleBorrow`, and unbounded lexical `ScopeStack` safety. |
@@ -212,8 +211,7 @@ edits, and emits zero evidence on ownership refusal).
 * Drop flags: the lowering's flags are observed only through what is finalized; they are
   not related to the model's `cells`.
 * consume, forge, stale and ledger: no shipping construct in the suite lowers to those
-  acts. Their theorems are exercised only by `ProgFixture`.
-* `ProgFixture` says nothing about the shipping compiler.
+  acts. The soundness theorems cover them in the model.
 
 ### Divergences
 
@@ -268,7 +266,7 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
   states hold no hole, so none lives across an edge. `guard ok` is a length
   precondition: `facts` proves it (`ok`), or it is a raw store of an owning carrier's
   word or an unproven closed instruction, which faults (`LenWord` and `ElementHole` both
-  run to `deadElement`). Facts are not modelled: a fixture states each guard. Map entry
+  run to `deadElement`). The model takes each guard as an input. Map entry
   Live/Vacant tracking and owning `columns` per-row holes are not modelled.
 - **What `Heap` leaves out.** A use of a consumed owner (`UseAfterConsume`), a join of
   two modes (`ModeJoin`), a leak, and the escape checks (`BorrowEscape`)

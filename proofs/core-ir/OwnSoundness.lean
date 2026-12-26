@@ -1,5 +1,4 @@
 import OwnSoundness.Simd
-import OwnSoundness.ProgFixture
 import OwnSoundness.Statements
 import OwnSoundness.Correspondence
 import OwnSoundness.ShippingBinding
@@ -46,11 +45,8 @@ analysis that passes every check, over tables that pass the checks of `Prog.wf`.
 * `Sound`: the owners an edge gives (`pass_sound`), the block invariant, `preservation`,
   `sound` and its corollaries.
 * `Exec`: an executable run of the machine (`exec_steps`, `reach_of_exec`).
-* `Fixture`: what a fixture verdict states, and `rejected_of_faults`, which checks a run
-  the search finds to a fault.
-* `ProgFixture`: frozen bodies with their verdicts. They were read off an earlier
-  analysis that no longer ships and are no longer regenerated; they exercise the model,
-  not the shipping compiler.
+* `Fixture`: block start states and a search for runs to faults. `rejected_of_faults`
+  proves that a body with such a run cannot be accepted.
 * `Correspondence`: source bodies over one resource, lowered to `Prog`s, with the model's
   verdict and the source rules' refusal kernel-checked for each, and the table the
   shipping agreement law runs.
@@ -181,12 +177,6 @@ info: 'Hirsel.CoreIR.Own.rejected_of_faults' depends on axioms: [propext, Classi
 -/
 #guard_msgs in
 #print axioms rejected_of_faults
-
-/--
-info: 'Hirsel.CoreIR.Own.Fixture.verdicts' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms Fixture.verdicts
 
 /--
 info: 'Hirsel.CoreIR.Own.Correspondence.holds_all' depends on axioms: [propext]

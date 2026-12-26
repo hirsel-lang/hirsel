@@ -544,34 +544,3 @@ value carries its producing instruction's source site when available.
 Matching samples remain observations. Only a kernel-checked theorem
 establishes its combined goal. Neither a failed tactic nor a refused
 proof identifies a failing conjunct.
-
-### Run the comparison tests
-
-From the repository root with the pinned Lean toolchain installed and the pinned Doppio on
-`PATH`, run
-
-```bash
-set -eu
-gate="$PWD/proofs/gate/check"
-work=$(mktemp -d)
-cd proofs/checked-ir
-bin=$(lean --print-prefix)/bin
-lake --no-cache --wfail build CheckedIR.PreservationTests
-roots=$(jq -r '.consumers.lean4.base.roots[]' contracts.json)
-lake env leanexport CheckedIR.TypedClaim -- $roots > "$work/base"
-lake env leanexport CheckedIR.PreservationTests -- Preservation.preserves \
-    Preservation.reversed Preservation.reflexive Preservation.proofEdit \
-    Preservation.weakened CheckedIR.PowerOfTwoTyped $roots > "$work/fixture"
-doppio "$work/base"
-doppio "$work/fixture"
-cd "$gate"
-"$bin/lean" -o "$work/Preservation.olean" Preservation.lean
-cd "$work"
-LEAN_PATH="$work" "$bin/lean" "$gate/PreservationTests.lean"
-```
-
-For a proof-only change, use the generated power-of-two evidence project.
-Build and export `CheckedIR.PowerOfTwoProofTests` separately in place of
-`CheckedIR.PowerOfTwoContract`, retaining the shared roots followed by
-`CheckedIR.powerOfTwoProof`. Verify the prefix, compress the new suffix as
-`proof.zst` and run the offline recheck with the original evidence and image.

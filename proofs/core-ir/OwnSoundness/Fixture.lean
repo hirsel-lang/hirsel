@@ -2,24 +2,11 @@ import OwnSoundness.Exec
 import OwnSoundness.Sound
 
 /-!
-# What the generated fixture states
+# Block start states and fault witnesses
 
-`ProgFixture.lean` holds bodies read off an earlier CoreIR ownership analysis, which no
-longer ships, with the block start states it reached. The file is frozen: nothing
-regenerates it, and it says nothing about the shipping compiler. For each body:
-
-* accepted: those start states pass `validate`, so it is `Accepted`;
-* rejected for a drop or use where a place may be dropped, or a drop of a view
-  parameter's place: those start states fail the model's checks at the recorded block
-  (`refuses`), and `exec` runs the body to a fault of the recorded kind, so it is not
-  `Accepted` (`rejected_of_faults`);
-* rejected for a walk of a `pointer` result that may be stale: as for a drop, with the
-  fault `staleBorrow`;
-* rejected for a drop of a view-derived place: those start states fail the model's checks
-  at the recorded block. The machine has no fault for it.
-
-The run to a fault is found by `witness`, an iterative-deepening search of `exec`. It is
-not trusted: the kernel checks the run it returns.
+`Correspondence` uses `Row` to solve for block start states and `table` to pass them to
+`validate`. For refusals, `Correspondence` and `ShippingBinding` use `witness` to search
+for a run to a fault. The kernel checks the run by replaying it with `exec`.
 -/
 
 namespace Hirsel.CoreIR.Own
@@ -53,13 +40,6 @@ def Row.state (P : Prog) (r : Row) : AState :=
 /-- `solve`'s start states; `none` for a block it does not reach. -/
 def table (P : Prog) (rows : List (Option Row)) : Nat → Option AState := fun b =>
   (rows.getD b none).map (Row.state P)
-
-/-- The tables pass `wf`, and block `bi` fails its checks from its start state. -/
-def refuses (P : Prog) (start : Nat → Option AState) (bi : Nat) : Bool :=
-  P.wf &&
-    match P.blocks[bi]?, start bi with
-    | some b, some s => !blockOk P s b
-    | _, _ => false
 
 /-- The moves that may change `c`: the instruction and its failure edge, or the
 terminator's edges, or at an exit its acts. -/
