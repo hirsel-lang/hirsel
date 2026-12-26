@@ -1419,20 +1419,71 @@ fn pk_unused(mut w: ir.Body) {
     pr_apply(mut w, ir.empty_list(), gone)
 }
 
+fn pk_earliest(
+    w: ir.Body,
+    insts: List[ir.Inst],
+    first: u64,
+    k: u64,
+    uses: List[u64],
+    take ending: u64,
+    mut reads: List[u64],
+    mut defs: List[u64],
+) -> u64 {
+    let mut at = k
+    while at > first {
+        let prev = view insts[at - 1]
+        if let ir.Const(result: r, ..) | ir.Literal(result: r, ..) = prev {
+            if list.contains(uses, ir.value_name(r)) {
+                break
+            }
+        } else {
+            list.clear(mut reads)
+            list.clear(mut defs)
+            ir.operands(w, prev, mut reads, mut defs)
+            for i in 0u64 .. list.len(uses) {
+                if list.contains(defs, uses[i]) {
+                    return at
+                }
+                if list.contains(reads, uses[i]) {
+                    ending = ending & (ending ^ (1u64 << i))
+                    if ending == 0 {
+                        return at
+                    }
+                }
+            }
+        }
+        at -= 1
+    }
+    at
+}
+
 // Moves each operation on vectors up to where the last thing it waits for is done, when a
 // vector it reads ends with it. It then holds a register in place of that vector, so nowhere
 // are more vectors live, and the halves of a wider one are worked out one after the other.
 fn pk_early(mut w: ir.Body) {
-    let mut defs: List[u64] = ir.empty_list()
-    let total = word_uses(w, mut defs)
-    let mut seen: List[u64] = ir.empty_list()
-    ir.fill(mut seen, ir.names(w), 0)
-    let mut home: List[u64] = ir.empty_list()
+    if w.packed.len == 0 {
+        return
+    }
+    let mut wide = 0u64
+    while wide < list.len(w.insts) {
+        if let ir.Call(..) = w.insts[wide] {
+            if let Some(op) = machine.inline_pack(w, wide) && machine.pack_wide(op) {
+                break
+            }
+        }
+        wide += 1
+    }
+    if wide == list.len(w.insts) {
+        return
+    }
+    let mut defs: List[u64] = []
+    let mut remaining = word_uses(w, mut defs)
+    let mut home: List[u64] = []
     ir.fill(mut home, ir.names(w), PR_NONE)
-    let mut insts = ir.dup(w.insts)
-    let mut origins = ir.dup(w.origins)
-    let mut uses: List[u64] = ir.empty_list()
-    let mut reads: List[u64] = ir.empty_list()
+    let mut insts: List[ir.Inst] = []
+    let mut origins: List[ir.Origin] = []
+    let mut uses: List[u64] = list.with_capacity(3)
+    let mut reads: List[u64] = []
     for t in 0u64 .. list.len(w.blocks) {
         let ps = w.blocks[t].params
         for i in int.widen(ps.start) .. ir.end(ps) {
@@ -1440,58 +1491,68 @@ fn pk_early(mut w: ir.Body) {
         }
         let first = pk_first(w, t)
         let r = w.blocks[t].insts
+        let mut previous = PR_NONE
         for k in int.widen(r.start) .. ir.end(r) {
-            ir.clear(mut uses)
-            ir.clear(mut defs)
+            list.clear(mut uses)
+            list.clear(mut defs)
             ir.operands(w, w.insts[k], mut uses, mut defs)
+            let barrier = previous
+            previous = PR_NONE
             for d in defs {
                 home[d] = t
+                previous = d
             }
             for u in uses {
-                seen[u] += 1
+                remaining[u] -= 1
             }
-            let Some(op) = machine.inline_pack(w, k) else {
+            if k < wide || k <= first || list.is_empty(uses) {
                 continue
             }
-            if !machine.pack_wide(op) {
+            let ir.Call(..) = w.insts[k] else {
                 continue
+            }
+            if barrier != PR_NONE && list.contains(uses, barrier) {
+                continue
+            }
+            if k > wide {
+                let Some(op) = machine.inline_pack(w, k) else {
+                    continue
+                }
+                if !machine.pack_wide(op) {
+                    continue
+                }
             }
             // A bit for each operand nothing reads after this.
             let mut ending = 0u64
             for i in 0u64 .. list.len(uses) {
                 let u = uses[i]
-                if direct.in_range(w.packed, u) && home[u] == t && seen[u] == total[u] {
+                if direct.in_range(w.packed, u) && home[u] == t && remaining[u] == 0 {
                     ending = ending | (1u64 << i)
                 }
             }
-            let mut at = k
-            while at > first {
-                ir.clear(mut reads)
-                ir.clear(mut defs)
-                ir.operands(w, insts[at - 1], mut reads, mut defs)
-                for i in 0u64 .. list.len(uses) {
-                    for x in reads {
-                        if x == uses[i] {
-                            ending = ending & (ending ^ (1u64 << i))
-                        }
-                    }
-                    for d in defs {
-                        if d == uses[i] {
-                            ending = 0
-                        }
-                    }
-                }
-                if ending == 0 {
-                    break
-                }
-                insts[at] = insts[at - 1]
-                origins[at] = origins[at - 1]
-                at -= 1
+            if ending == 0 {
+                continue
             }
-            insts[at] = w.insts[k]
-            origins[at] = w.origins[k]
+            let at = if list.is_empty(insts) {
+                pk_earliest(w, w.insts, first, k, uses, ending, mut reads, mut defs)
+            } else {
+                pk_earliest(w, insts, first, k, uses, ending, mut reads, mut defs)
+            }
+            if at != k {
+                previous = PR_NONE
+                if list.is_empty(insts) {
+                    insts = ir.dup(w.insts)
+                    origins = ir.dup(w.origins)
+                }
+                list.copy_within(mut insts, at, at + 1, k - at)
+                list.copy_within(mut origins, at, at + 1, k - at)
+                insts[at] = w.insts[k]
+                origins[at] = w.origins[k]
+            }
         }
     }
-    w.insts = take insts
-    w.origins = take origins
+    if !list.is_empty(insts) {
+        w.insts = take insts
+        w.origins = take origins
+    }
 }

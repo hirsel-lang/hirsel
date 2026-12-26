@@ -61,6 +61,16 @@ fn words(mut out: Bytes, values: List[u32]) {
     }
 }
 
+fn apple_symbol(mut out: Bytes, mut table: Bytes, name: String, flags: u32, value: u64) {
+    let off: u32 = ir.narrow(list.len(table))
+    ir.push(mut table, b'_')
+    ir.extend(mut table, string.as_bytes(name))
+    ir.push(mut table, 0)
+    ir.put_word_le(mut out, off)
+    ir.put_word_le(mut out, flags)
+    ir.put_word_le(mut out, value)
+}
+
 fn apple_section(
     mut out: Bytes,
     seg: String,
@@ -336,7 +346,10 @@ pub fn object_linked(
     if framed {
         strsize += string.byte_len(frame_symbol) + 1
     }
-    for name in names {
+    let mut indexes: List[u32] = list.with_capacity(count)
+    let mut imports: List[u64] = []
+    for i in 0u64 .. count {
+        let name = view names[i]
         if string.is_empty(name.name) || option.is_some(ir.map_get(seen, name.name)) {
             return Error(Symbol)
         }
@@ -350,8 +363,12 @@ pub fn object_linked(
             return Error(Limit)
         }
         ir.map_insert(mut seen, ir.dup(name.name), true)
+        ir.push(mut indexes, defined)
         match name.location {
-            Import => continue,
+            Import => {
+                ir.push(mut imports, i)
+                continue
+            },
             Text(at) | Hidden(at) => if at >= n || at % 4 != 0 {
                 return Error(Symbol)
             },
@@ -364,19 +381,16 @@ pub fn object_linked(
         }
         defined += 1
     }
-    let mut indexes: List[u32] = ir.empty_list()
-    let mut next = local
     let mut external = defined
-    for name in names {
-        if name.location == Import {
-            ir.push(mut indexes, external)
-            external += 1
-        } else {
-            ir.push(mut indexes, next)
-            next += 1
-        }
+    for i in imports {
+        indexes[i] = external
+        external += 1
     }
-    let mut relocations: Bytes = ir.empty_list()
+    let entries = list.len(refs)
+        + 2 * list.len(fields)
+        + list.len(pointers)
+        + list.len(debug.places)
+    let mut relocations: Bytes = list.with_capacity(8 * entries)
     let mut before = n
     for i in 0u64 .. list.len(refs) {
         let r = refs[list.len(refs) - 1 - i]
@@ -386,13 +400,17 @@ pub fn object_linked(
         before = r.at
         let bits = field(ir.word_le(code, r.at), r.kind)?
         let at: u32 = ir.narrow(r.at)
-        words(mut relocations, [at, bits | indexes[r.symbol]])
+        ir.put_word_le(mut relocations, at)
+        ir.put_word_le(mut relocations, bits | indexes[r.symbol])
     }
     let frame_reloc = rel + list.len(relocations)
     for i in 0u64 .. list.len(fields) {
         // A subtractor of the section start, then the address of the first name.
         let at = fields[list.len(fields) - 1 - i]
-        words(mut relocations, [at, 0x1e000000, at, 0x0e000000 | local])
+        ir.put_word_le(mut relocations, at)
+        ir.put_word_le(mut relocations, 0x1e000000u32)
+        ir.put_word_le(mut relocations, at)
+        ir.put_word_le(mut relocations, 0x0e000000u32 | local)
     }
     let pool_reloc = rel + list.len(relocations)
     let mut words_in_pool = ir.dup(pool)
@@ -413,23 +431,29 @@ pub fn object_linked(
             _ => return Error(Relocation),
         }
         ir.set_word_le(mut words_in_pool, p.at, value)
-        words(mut relocations, [ir.narrow(p.at), bits])
+        ir.put_word_le(mut relocations, ir.narrow::[u64, u32](p.at))
+        ir.put_word_le(mut relocations, bits)
     }
-    let mut debug_relocs: List[(u64, u64)] = ir.empty_list()
-    for i in 0u64 .. list.len(debug.sections) {
-        let first = rel + list.len(relocations)
-        let mut held = 0u64
-        for (section, at) in debug.places {
-            if section != i {
-                continue
-            }
-            if list.len(debug.sections[i].1) < 8 || at > list.len(debug.sections[i].1) - 8 {
-                return Error(Relocation)
-            }
-            words(mut relocations, [ir.narrow(at), 0x06000001])
-            held += 1
+    let mut places: List[List[u32]] = list.with_capacity(list.len(debug.sections))
+    for _ in debug.sections {
+        ir.push(mut places, [])
+    }
+    for (section, at) in debug.places {
+        if section >= list.len(places) {
+            continue
         }
-        ir.push(mut debug_relocs, (first, held))
+        let length = list.len(debug.sections[section].1)
+        if length < 8 || at > length - 8 {
+            return Error(Relocation)
+        }
+        ir.push(mut places[section], ir.narrow(at))
+    }
+    let mut debug_reloc = rel + list.len(relocations)
+    for offsets in places {
+        for at in offsets {
+            ir.put_word_le(mut relocations, at)
+            ir.put_word_le(mut relocations, 0x06000001u32)
+        }
     }
     let sym = rel + list.len(relocations)
     let strings = sym + 16 * (count + int.widen::[u32, u64](local))
@@ -519,7 +543,7 @@ pub fn object_linked(
     let mut debug_at = kept
     for i in 0u64 .. list.len(debug.sections) {
         let (name, body) = view debug.sections[i]
-        let (first, held) = debug_relocs[i]
+        let held = list.len(places[i])
         apple_section(
             mut out,
             "__DWARF",
@@ -531,12 +555,13 @@ pub fn object_linked(
             if held == 0 {
                 0
             } else {
-                ir.narrow(first)
+                ir.narrow(debug_reloc)
             },
             ir.narrow(held),
             0x02000000,
         )
         debug_at += list.len(body)
+        debug_reloc += 8 * held
     }
     words(mut out, [50, 24, platform, DARWIN_MINOS, DARWIN_MINOS, 0])
     words(mut out, [2, 24, ir.narrow(sym), external, ir.narrow(strings), ir.narrow(strsize)])
@@ -558,7 +583,8 @@ pub fn object_linked(
     }
     ir.fill(mut out, rel - list.len(out), 0)
     ir.extend(mut out, relocations)
-    let mut table = b"\x00"
+    let mut table: Bytes = list.with_capacity(strsize)
+    ir.push(mut table, 0)
     if framed {
         let frame_sect = sections -
             described -
@@ -574,26 +600,19 @@ pub fn object_linked(
         ir.extend(mut table, string.as_bytes(frame_symbol))
         ir.push(mut table, 0)
     }
-    for imported in [false, true] {
-        for name in names {
-            if (name.location == Import) != imported {
-                continue
-            }
-            let off: u32 = ir.narrow(list.len(table))
-            ir.push(mut table, b'_')
-            ir.extend(mut table, string.as_bytes(name.name))
-            ir.push(mut table, 0)
-            let (flags, value) = match name.location {
-                Import => (1u32, 0u64),
-                Text(at) => (0x10fu32, at),
-                Hidden(at) => (0x11fu32, at),
-                Constant(at) => (0x20fu32, data + at),
-                HiddenConstant(at) => (0x21fu32, data + at),
-                ZeroFill(at) => ((bss_sect << 8) | 0x0fu32, bss_addr + at),
-            }
-            words(mut out, [off, flags])
-            ir.put_word_le(mut out, value)
+    for name in names {
+        let (flags, value) = match name.location {
+            Import => continue,
+            Text(at) => (0x10fu32, at),
+            Hidden(at) => (0x11fu32, at),
+            Constant(at) => (0x20fu32, data + at),
+            HiddenConstant(at) => (0x21fu32, data + at),
+            ZeroFill(at) => ((bss_sect << 8) | 0x0fu32, bss_addr + at),
         }
+        apple_symbol(mut out, mut table, name.name, flags, value)
+    }
+    for i in imports {
+        apple_symbol(mut out, mut table, names[i].name, 1, 0)
     }
     ir.extend(mut out, table)
     Ok(take out)
