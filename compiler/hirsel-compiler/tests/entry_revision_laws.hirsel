@@ -2573,3 +2573,139 @@ fn an_entry_has_one_revision_after_any_other() {
         }
     }
 }
+
+fn proof_slot(prior: check.Checkpoint, name: String) -> u64 {
+    for i in 0u64 .. list.len(prior.proofs) {
+        if string.ends_with(prior.proofs[i].name, name) {
+            return i
+        }
+    }
+    fail("no saved proof for \(name)")
+}
+
+@test
+fn root_shadowing_and_library_edits_keep_only_matching_proofs() {
+    let mut prior = check.no_checkpoint()
+    let app =
+        #|fn leaf_read() -> u64 { ambient() }
+        #|fn reads_library() -> u64 { let _ = far.supplied(); leaf_read() }
+        #|pub fn main() -> Result[(), Exit] { let _ = reads_library(); Ok(()) }
+        #|
+    let local = "\(app)fn ambient() -> u64 { 5 }\n"
+    let bad = "\(app)fn ambient() -> bool { true }\n"
+    let lib = "pub fn supplied() -> u64 { 1 }\n"
+    let changed = "pub fn supplied() -> bool { true }\n"
+    let mut high: Option[u64] = None
+    let mut caller: Option[Inline[u32, 8]] = None
+    for (
+        text,
+        library,
+    ) in [
+        (clone(app), clone(lib)),
+        (clone(app), clone(changed)),
+        (clone(local), clone(changed)),
+        (clone(bad), clone(lib)),
+        (clone(app), clone(lib)),
+    ] {
+        let Ok(
+            take m,
+        ) = staged_read(
+            [scope_package("app@1", "app", [("far", 3u32)]), scope_package("lib@1", "lib", [])],
+            ["app", "lib", "core.core"],
+            [
+                (2u32, ["app"], clone(text)),
+                (3u32, ["lib"], clone(library)),
+                (
+                    check.CORE_PACKAGE,
+                    ["core"],
+                    "pub type Result[T, E] = Ok(T) | Error(E)\npub type Exit: key { status: u8 }\npub fn ambient() -> u64 { 4 }\nfn untouched_high() -> u64 { 9 }\n",
+                ),
+            ],
+            [false, false, true],
+        ) else {
+            fail("unread package edit")
+        }
+        let answer = proof_step(mut prior, take m, true, text != bad)
+        if text == bad {
+            assert(string.contains(answer.errors[0].0, "expected u64"))
+            continue
+        }
+        let frozen = view prior.proofs[proof_slot(prior, "untouched_high")]
+        assert(frozen.min_durability == 3)
+        if let Some(at) = high {
+            assert(frozen.start == at)
+        }
+        high = Some(frozen.start)
+        assert(prior.proofs[proof_slot(prior, "supplied")].min_durability == 2)
+        assert(prior.proofs[proof_slot(prior, "leaf_read")].min_durability == 1)
+        let digest = prior.proofs[proof_slot(prior, "reads_library")].digest
+        if text == app {
+            assert(caller != Some(digest))
+            caller = Some(digest)
+        }
+    }
+}
+
+fn proof_bytes(cp: check.Checkpoint) -> Bytes {
+    let codec: std.codec.Codec[check.Checkpoint] = std.codec.of()
+    let mut raw: Bytes = []
+    let Ok(()) = std.codec.encode(codec, mut raw, cp) else {
+        fail("checkpoint encode")
+    }
+    take raw
+}
+
+@test
+fn several_replaced_proofs_roll_back_together_on_an_authority_refusal() {
+    let base =
+        #|pub fn main() -> Result[(), Exit] { Ok(()) }
+        #|fn first() -> u64 { 1 }
+        #|// far
+        #|pub fn exported() -> u64 { second() }
+        #|fn second() -> u64 { 2 }
+        #|
+    let denied = swap(swap(base, "{ 1 }", "{ 11 }"), "{ 2 }", "{ let _ = provide.clock(0, 0); 12 }")
+    let ok = swap(swap(base, "{ 1 }", "{ 11 }"), "{ 2 }", "{ 12 }")
+    let mut prior = check.no_checkpoint()
+    let _ = proof_step(mut prior, read_resumed(base), true, true)
+    for next in [clone(ok), clone(base)] {
+        let before = proof_bytes(prior)
+        let answer = proof_step(mut prior, read_resumed(denied), true, false)
+        assert(string.contains(answer.errors[0].0, "Clock"))
+        assert(proof_bytes(prior) == before)
+        let _ = proof_step(mut prior, read_resumed(next), true, true)
+    }
+}
+
+@test
+fn discarded_proof_names_leave_the_table_when_live_rows_are_compacted() {
+    let live = "const KEEP: u64 = 7\nfn still_here() -> u64 { KEEP }\n"
+    let mut old = "fn retired_name() -> u64 { 99 }\n"
+    let n = list.len(read_single(live).functions) + 10
+    for i in 0u64 .. n {
+        string.push(mut old, "fn removed_\(i)() -> u64 { retired_name() }\n")
+    }
+    let mut prior = check.no_checkpoint()
+    let _ = proof_step(mut prior, read_single("\(old)\(live)"), false, true)
+    let mut had = false
+    for (_, name) in view prior.strings {
+        had = had || string.contains(name, "retired_name")
+    }
+    assert(had)
+    let _ = proof_step(mut prior, read_single(live), false, true)
+    let mut fresh = check.no_checkpoint()
+    let _ = observe_edit(mut fresh, read_single(live), false)
+    assert(prior.strings == fresh.strings)
+    assert(prior.blob == fresh.blob)
+    assert(list.len(prior.proofs) == list.len(fresh.proofs))
+    for i in 0u64 .. list.len(prior.proofs) {
+        let row = view prior.proofs[i]
+        let clean = view fresh.proofs[i]
+        if row != clean {
+            fail(
+                "different compacted proof for \(row.name) at \(row.start) vs \(clean.start), tiers \(row.min_durability) vs \(clean.min_durability), quiet \(row.quiet == clean.quiet)",
+            )
+        }
+    }
+    let _ = proof_step(mut prior, read_single(swap(live, "7", "8")), false, true)
+}

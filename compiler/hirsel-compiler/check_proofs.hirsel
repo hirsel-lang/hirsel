@@ -26,11 +26,13 @@ type Recording {
     enabled: bool,
     tiers: Bytes,
     max_changed_durability: u8,
-    dep_green: List[bool],
+    dep_rows: List[u32],
     dep_digest: List[Digest],
     copies: Bytes,
+    copy_inputs: Bytes,
     verified: Bytes,
     undo_rows: List[(u32, ProofRow)],
+    restored_names: List[u32],
     // Whether unchanged bodies may stay unread, and whether that did not suffice.
     lazy: bool,
     deferred: List[bool],
@@ -82,11 +84,13 @@ fn no_recording() -> Recording {
         enabled: false,
         tiers: [],
         max_changed_durability: HIGH,
-        dep_green: [],
+        dep_rows: [],
         dep_digest: [],
         copies: [],
+        copy_inputs: [],
         verified: [],
         undo_rows: [],
+        restored_names: [],
         lazy: false,
         deferred: [],
         again: false,
@@ -143,6 +147,7 @@ fn find_rows(m: source.syntax.Module, idx: RevIndex, mut r: Recording) {
                 && list.len(r.previous.proofs[k].quiet) >= UNREAD_CALLS {
                 let i: u64 = int.widen(r.previous.proofs[k].quiet[0])
                 if i < list.len(idx.fn_names) && (r.ordered || i < list.len(r.next.bodies)) {
+                    ir.push(mut r.restored_names, ir.narrow(k))
                     r.previous.proofs[k].name = ir.dup(idx.fn_names[i])
                 }
             }
@@ -292,6 +297,76 @@ fn quiet_now(r: Recording, quiet: List[u32]) -> Option[List[u32]] {
     Some(take out)
 }
 
+const COPY_INPUT_PART: u64 = 8
+
+fn instance_inputs(m: source.syntax.Module, c: Ctx) -> Bytes {
+    let g = view c.generic.instances
+    let mut buf: Bytes = []
+    put_ids(mut buf, g.batches)
+    put_u64(mut buf, list.len(g.rows))
+    for row in g.rows {
+        put_u8(mut buf, row.kind)
+        put_u32(mut buf, row.template)
+        put_u32(mut buf, row.len)
+        put_u32(mut buf, row.maker)
+        put_u32(mut buf, row.parent)
+    }
+    put_ids(mut buf, g.args)
+    // settle_types transplants every argument before the headers, children first.
+    let mut end = types.FIRST_COMPOSITE
+    for t in g.args {
+        let i: u64 = int.widen(t)
+        if i >= list.len(c.tys) {
+            return []
+        }
+        end = order.max(end, i + 1)
+    }
+    let mut owners: List[source.syntax.Range] = []
+    for i in types.FIRST_COMPOSITE .. end {
+        let row = c.tys[i]
+        par_put_type_row(mut buf, row)
+        if let types.Formal(index: j, bounds: b) = row {
+            if list.is_empty(owners) {
+                owners = owner_bounds(m)
+            }
+            let at: u64 = int.widen(j)
+            if at >= list.len(owners) {
+                return []
+            }
+            put_bool(mut buf, owners[at].start == b.start && owners[at].len == b.len)
+        }
+    }
+    let mut out: Bytes = []
+    put_digest(mut out, digest_bytes(buf))
+    take out
+}
+
+fn reuse_schedule(m: source.syntax.Module, c: Ctx, mut r: Recording) -> bool {
+    if list.is_empty(r.copy_inputs)
+        || r.previous.schedule == [0; 8]
+        || outline_differs(r.next, r.previous) != None {
+        return false
+    }
+    let Some(inputs) = facts_part(r.previous.facts, COPY_INPUT_PART) else {
+        return false
+    }
+    if r.copy_inputs != inputs {
+        return false
+    }
+    let Some(take copies) = facts_part(r.previous.facts, COPIES_PART) else {
+        return false
+    }
+    if list.len(copies) != 32 || !matches_at(copies, 0, r.previous.schedule) {
+        return false
+    }
+    r.next.schedule = r.previous.schedule
+    r.copies = take copies
+    r
+        .ordered = !edits_inferred_borrow(m, c, r)
+        || !borrow_contracts_changed(m, c, r.previous, c.generic.functions)
+    true
+}
+
 // Only the accepted round's proofs are kept, so each round starts without any. A round that
 // cannot be the last compares the names an earlier one found.
 fn begin_proofs(
@@ -300,6 +375,7 @@ fn begin_proofs(
     mut idx: RevIndex,
     mut r: Recording,
     complete: bool,
+    settled_args: bool,
     mut timed: compile_stats.Sections,
 ) {
     ir.clear(mut r.fresh)
@@ -321,11 +397,17 @@ fn begin_proofs(
             )
         }
         r.named = true
-        r.dep_green = []
+        r.dep_rows = []
         r.dep_digest = []
         return
     }
-    compare_contributions(m, c, mut r)
+    r.copy_inputs = []
+    if complete && settled_args && r.next.build != None && !requested(c) {
+        r.copy_inputs = instance_inputs(m, c)
+    }
+    if !reuse_schedule(m, c, mut r) {
+        compare_contributions(m, c, mut r)
+    }
     find_rows(m, idx, mut r)
     if complete {
         let mut verified = verify_checked_pages(c, r, mut timed)
@@ -343,15 +425,15 @@ fn begin_proofs(
         r.named = true
         note_written(m, c, mut idx, mut r)
         r.spelled = changed_spellings(m, r.changes)
-        note_unchanged(m, c, idx, mut r)
     }
     round_dependencies(m, c, mut idx, mut r)
+    note_unchanged(m, c, mut idx, mut r)
     if complete {
         r.declared = declaration_order(m)
     }
 }
 
-fn note_unchanged(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recording) {
+fn note_unchanged(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
     ir.clear(mut r.unchanged)
     // The records of a contained package reach every body without being named.
     if list.is_empty(r.written)
@@ -362,13 +444,21 @@ fn note_unchanged(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordi
         let mut same = r.written[i] && !spells(m, r.spelled, i)
         if same && r.lazy && !certified(r, i) && i < list.len(r.rows) && r.rows[i] != NONE {
             let row = view r.previous.proofs[int.widen(r.rows[i])]
-            if list.len(row.quiet) >= UNREAD_CALLS && row.start < list.len(r.previous.blob) {
+            if list.len(row.quiet) >= UNREAD_CALLS
+                && row.start < list.len(r.previous.blob)
+                && !shallow_proof(r, row, i, true, true) {
                 let mut pos = row.start
                 let mut ok = true
-                let front = unpack_front(r.previous.strings, r.previous.blob, mut pos, mut ok)
-                same = ok
-                    && concrete_proof(m, c, idx, i, front.declarations, None)
-                        == Some(front.concrete)
+                let front = read_front(
+                    r.previous.strings,
+                    r.previous.blob,
+                    mut pos,
+                    mut ok,
+                    false,
+                    false,
+                )
+                let mut asked = 0u64
+                same = ok && matching_front(m, c, mut idx, r, i, front, true, true, mut asked)
             }
         }
         ir.push(mut r.unchanged, same)
@@ -658,7 +748,7 @@ const HIGH: u8 = 3
 fn package_tiers(m: source.syntax.Module, selected: Option[MemberEntry]) -> Bytes {
     let root = match selected {
         Some(e) => e.package,
-        None => NONE
+        None => STD_PACKAGE + 1
     }
     let mut tiers: Bytes = []
     for p in 0u64 .. list.len(m.packages) {
@@ -691,9 +781,16 @@ fn read_tier(m: source.syntax.Module, tiers: Bytes, unit: u32) -> u8 {
     }
 }
 
-fn proof_tier(m: source.syntax.Module, idx: RevIndex, tiers: Bytes, i: u64, b: CachedBody) -> u8 {
+fn proof_tier(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    tiers: Bytes,
+    i: u64,
+    b: CachedBody,
+) -> u8 {
     let mut tier = read_tier(m, tiers, m.functions[i].unit)
-    if tier == LOW {
+    if tier == LOW || i >= c.generic.functions {
         return LOW
     }
     for lookup in view b.key.lookups {
@@ -706,6 +803,11 @@ fn proof_tier(m: source.syntax.Module, idx: RevIndex, tiers: Bytes, i: u64, b: C
             return LOW
         }
         let k: u64 = int.widen(row)
+        if kind == DECL_FUNCTION && k >= c.generic.functions
+            || kind == DECL_RECORD && k >= c.generic.records
+            || kind == DECL_SUM && k >= c.generic.sums {
+            return LOW
+        }
         let unit = if kind == DECL_FUNCTION {
             m.functions[k].unit
         } else if kind == DECL_RECORD {
@@ -728,11 +830,18 @@ fn proof_tier(m: source.syntax.Module, idx: RevIndex, tiers: Bytes, i: u64, b: C
 }
 
 fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
-    ir.clear(mut r.dep_green)
+    ir.clear(mut r.dep_rows)
     ir.clear(mut r.dep_digest)
     r.max_changed_durability = 0
     if r.ordered {
         return
+    }
+    if r.next.frame != r.previous.frame
+        || r.next.schedule == [0; 8]
+        || r.next.schedule != r.previous.schedule {
+        r.max_changed_durability = HIGH
+    } else if r.next.context != r.previous.context || !list.is_empty(c.generic.instances.rows) {
+        r.max_changed_durability = LOW
     }
     for (_, changes) in view r.changes.by_name {
         for change in view changes {
@@ -747,9 +856,13 @@ fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r:
         }
     }
     let compare = map.len(r.changes.by_name) > 0
+    list.reserve(mut r.dep_rows, list.len(r.previous.strings))
+    if compare {
+        list.reserve(mut r.dep_digest, list.len(r.previous.strings))
+    }
     for (kind, name) in view r.previous.strings {
         let row = read_index(idx, kind, name)
-        ir.push(mut r.dep_green, row != None)
+        ir.push(mut r.dep_rows, option.unwrap_or(row, NONE))
         if compare {
             let d = match row {
                 Some(i) => read_digest(m, c, mut idx, kind, i, name),
@@ -764,7 +877,62 @@ fn durable(r: Recording, row: ProofRow, unchanged: bool, complete: bool) -> bool
     unchanged
         && complete
         && row.min_durability > r.max_changed_durability
-        && (r.ordered || !row.asks && r.previous.context == r.next.context)
+        && (r.ordered || !row.asks)
+}
+
+fn shallow_proof(r: Recording, row: ProofRow, i: u64, unchanged: bool, complete: bool) -> bool {
+    if !unchanged || !complete {
+        return false
+    }
+    if i < list.len(r.verified) {
+        return certified(r, i)
+    }
+    durable(r, row, unchanged, complete)
+}
+
+fn matching_front(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    r: Recording,
+    i: u64,
+    front: ProofFront,
+    concrete_only: bool,
+    unchanged: bool,
+    mut asked: u64,
+) -> bool {
+    let mut concrete: Bytes = []
+    put_digest(mut concrete, borrow_summary_hash(c, ir.narrow(i)))
+    let compare = !concrete_only
+        && (!unchanged || list.is_empty(r.dep_rows) || !list.is_empty(r.dep_digest))
+    let mut signatures: Bytes = []
+    for id in front.ids {
+        let k: u64 = int.widen(id)
+        let (kind, name) = view r.previous.strings[k]
+        if concrete_only && kind != DECL_FUNCTION && kind != DECL_RECORD {
+            continue
+        }
+        let row = if k < list.len(r.dep_rows) {
+            r.dep_rows[k]
+        } else {
+            option.unwrap_or(read_index(idx, kind, name), NONE)
+        }
+        asked += 1
+        if row == NONE {
+            return false
+        }
+        put_concrete(mut concrete, m, c, kind, row, None)
+        if compare {
+            if k < list.len(r.dep_digest) {
+                put_var(mut signatures, kind)
+                put_digest(mut signatures, r.dep_digest[k])
+            } else {
+                put_read(m, c, mut idx, mut signatures, kind, row, name)
+            }
+        }
+    }
+    digest_bytes(concrete) == front.concrete
+        && (!compare || digest_bytes(signatures) == front.signatures)
 }
 
 fn green_reads(r: Recording, front: ProofFront, mut asked: u64) -> bool {
@@ -772,7 +940,7 @@ fn green_reads(r: Recording, front: ProofFront, mut asked: u64) -> bool {
     for id in front.ids {
         let k: u64 = int.widen(id)
         asked += 1
-        if k >= list.len(r.dep_green) || !r.dep_green[k] {
+        if k >= list.len(r.dep_rows) || r.dep_rows[k] == NONE {
             return false
         }
         if !list.is_empty(r.dep_digest) {
@@ -942,7 +1110,7 @@ fn inspect_recorded(
         } else {
             0u8
         }
-        put_u8(mut out, flags | (proof_tier(m, idx, r.tiers, i, body) << 2))
+        put_u8(mut out, flags | (proof_tier(m, c, idx, r.tiers, i, body) << 2))
         put_u64(mut out, list.len(packed))
         put_u32(mut out, ir.narrow(list.len(body.local_ty)))
         put_u64(mut out, list.len(body.statics))
@@ -1028,13 +1196,15 @@ fn replay_proof(
     let mut pos = row.start
     let mut ok = true
     let before_front = native.sample(counter)
-    let front = unpack_front(r.previous.strings, blob, mut pos, mut ok)
+    let trusted = shallow_proof(r, row, i, unchanged, complete)
+    let lookups = !unchanged && map.len(r.changes.by_name) > 0
+    let front = read_front(r.previous.strings, blob, mut pos, mut ok, trusted, lookups)
     compile_stats.decoded(mut stats, before_front, native.sample(counter), 0, pos - row.start)
-    if !ok {
+    if !ok || pos > row.start + row.len {
         return Ok(false)
     }
     let mut asked = 0u64
-    if !unchanged && map.len(r.changes.by_name) > 0 {
+    if lookups {
         let mut reads = bare_key(idx.fn_names[i])
         let _ = body_nodes(m, c, mut idx, i, mut reads, true, None, false)
         let different = changed_lookup(front.lookups, reads.lookups)
@@ -1054,15 +1224,7 @@ fn replay_proof(
     // A body can still name copies that this check has not made. It asks for them again, and
     // the round that makes them is not the last.
     // A signature can still change with the types it names.
-    let named = unchanged && certified(r, i)
-        || concrete_proof(m, c, idx, i, front.declarations, None) == Some(front.concrete)
-            && if durable(r, row, unchanged, complete) {
-                true
-            } else if !list.is_empty(r.dep_green) && (unchanged || !list.is_empty(r.dep_digest)) {
-                green_reads(r, front, mut asked)
-            } else {
-                reads_match(m, c, mut idx, front.declarations, front.signatures, mut asked)
-            }
+    let named = trusted || matching_front(m, c, mut idx, r, i, front, false, unchanged, mut asked)
     compile_stats.spent(mut stats, compile_stats.BODY_VISITS, asked, 0)
     if !named && !row.asks {
         miss.reason = compile_stats.INSTANCES
@@ -1082,7 +1244,7 @@ fn replay_proof(
     let fits = if columns {
         let base = list.len(c.item.local_ty)
         pos = end
-        match unpack_proof(take front, blob, front_end, end) {
+        match unpack_proof(r.previous.strings, take front, blob, front_end, end) {
             Some(
                 take cached,
             ) => replay_columns(m, mut c, mut idx, i, row, cached, base, true, mut asked)?,
@@ -1093,7 +1255,7 @@ fn replay_proof(
         }
     } else {
         // This round only asks for the copies. The last one reads the columns.
-        let asks = unpack_asks(front.names, blob, mut pos, mut ok)
+        let asks = unpack_asks(r.previous.strings, front.names, blob, mut pos, mut ok)
         if ok && pos <= end {
             let (take remapped, missing) = intern_pool(m, mut c, idx, i, asks.type_pool)
             let first = token_of(m, m.functions[i].body)
@@ -1164,6 +1326,7 @@ fn finish_proofs(
         return
     }
     let same_order = r.ordered
+        || same_slots(r) && map.len(r.changes.by_name) == 0 && r.next.names == r.previous.names
     let nf = list.len(m.functions)
     let mut found: List[(u64, u64, u64)] = []
     let mut size = 0u64
@@ -1191,8 +1354,17 @@ fn finish_proofs(
     let old_count = list.len(r.previous.strings)
     // Only the offset within page zero has to fit. The store accounts for
     // names, proof rows and shared payloads once per physical address.
-    let stays = held + size < PROOF_STRIDE
-    let mut patch = stays && same_order && r.whole
+    let mut stays = held + size < PROOF_STRIDE
+    if stays && list.len(r.previous.proofs) > nf + nf / 8 {
+        stays = false
+        for row in view r.previous.proofs {
+            if row.start >= PROOF_STRIDE {
+                stays = true
+                break
+            }
+        }
+    }
+    let mut patch = stays && same_order && !r.hands
     if patch {
         let mut slot = 0u64
         let mut next = 0u64
@@ -1204,8 +1376,7 @@ fn finish_proofs(
             if !fresh && !r.kept[i] {
                 continue
             }
-            if int.widen(r.rows[i]) != slot
-                || !fresh && (i >= list.len(r.unchanged) || !r.unchanged[i]) {
+            if int.widen(r.rows[i]) != slot {
                 patch = false
                 break
             }
@@ -1272,15 +1443,20 @@ fn finish_proofs(
             if r.rows[i] == NONE {
                 continue
             }
-            if patch {
+            let same = i < list.len(r.unchanged) && r.unchanged[i]
+            if patch && (same || list.len(rows[int.widen(r.rows[i])].quiet) < UNREAD_CALLS) {
                 slots[i] = r.rows[i]
                 let row = view rows[int.widen(r.rows[i])]
                 said[i] = checked_digest(c, idx, pool.names, row)
                 continue
             }
-            let mut row = ir.dup(r.previous.proofs[int.widen(r.rows[i])])
-            let same = i < list.len(r.unchanged) && r.unchanged[i]
-            let mut retained = same && r.ordered
+            let slot = r.rows[i]
+            let mut row = if patch {
+                ir.dup(rows[int.widen(slot)])
+            } else {
+                ir.dup(r.previous.proofs[int.widen(slot)])
+            }
+            let mut retained = same && same_order
             if same && !retained {
                 if let Some(take quiet) = quiet_now(r, row.quiet) {
                     row.quiet = take quiet
@@ -1295,29 +1471,28 @@ fn finish_proofs(
                     int.widen::[u32, u64](row.quiet[2]),
                     int.widen::[u32, u64](row.quiet[3]),
                 )
+                let columns = row.quiet[4] & LOCAL_COLUMNS
                 row.quiet = note_calls(m, c, i, nodes, local_base, mut h, numbers)
+                if !list.is_empty(row.quiet) {
+                    row.quiet[4] |= columns
+                }
                 walked_facts(m, c, i, nodes, mut spare, mut w)
             }
-            if !stays && row.start < PROOF_STRIDE {
-                let start = row.start
-                row.start = list.len(blob)
-                row
-                    .constants = share_front(
-                    r.previous.blob,
-                    start,
-                    start + row.len,
-                    r.previous.strings,
-                    true,
-                    mut pool,
-                    mut blob,
-                )
-                row.len = list.len(blob) - row.start
-            } else if !stays {
-                r.enabled = false
-                r.next = no_checkpoint()
-                return
+            if !stays {
+                if row.start >= PROOF_STRIDE {
+                    r.enabled = false
+                    r.next = no_checkpoint()
+                    return
+                }
+                compact_proof_row(mut row, r.previous.blob, r.previous.strings, mut pool, mut blob)
             }
-            ir.push(mut rows, take row)
+            if patch {
+                let old = replace(mut rows[int.widen(slot)], take row)
+                ir.push(mut r.undo_rows, (slot, take old))
+                ir.push(mut patched, slot)
+            } else {
+                ir.push(mut rows, take row)
+            }
         } else {
             continue
         }
@@ -1534,6 +1709,19 @@ fn note_calls(
     take out
 }
 
+fn compact_proof_row(
+    mut row: ProofRow,
+    old: Bytes,
+    strings: List[(u64, String)],
+    mut pool: NamePool,
+    mut blob: Bytes,
+) {
+    let start = row.start
+    row.start = list.len(blob)
+    row.constants = share_front(old, start, start + row.len, strings, true, mut pool, mut blob)
+    row.len = list.len(blob) - row.start
+}
+
 /// Drops the proofs that neither `cp` nor `other` has a row for, once they are an eighth of
 /// all. The rows of both are places in the blob of `cp`.
 pub fn trim_proofs(mut cp: Checkpoint, mut other: Checkpoint) {
@@ -1555,6 +1743,16 @@ pub fn trim_proofs(mut cp: Checkpoint, mut other: Checkpoint) {
         return
     }
     let old = replace(mut cp.blob, list.with_capacity(live))
+    if list.is_empty(other.proofs) {
+        let mut pool = string_pool([])
+        let mut rows = replace(mut cp.proofs, [])
+        for i in 0u64 .. list.len(rows) {
+            compact_proof_row(mut rows[i], old, cp.strings, mut pool, mut cp.blob)
+        }
+        cp.proofs = take rows
+        cp.strings = replace(mut pool.names, [])
+        return
+    }
     seen = map.new()
     move_proofs(mut cp.proofs, old, mut cp.blob, mut seen)
     move_proofs(mut other.proofs, old, mut cp.blob, mut seen)
@@ -1979,11 +2177,11 @@ fn read_columns(
     }
     let mut pos = row.start
     let mut ok = true
-    let front = unpack_front(strings, blob, mut pos, mut ok)
-    if !ok {
+    let front = read_front(strings, blob, mut pos, mut ok, true, false)
+    if !ok || pos > row.start + row.len {
         return Ok(false)
     }
-    let Some(take cached) = unpack_proof(take front, blob, pos, row.start + row.len) else {
+    let Some(take cached) = unpack_proof(strings, take front, blob, pos, row.start + row.len) else {
         return Ok(false)
     }
     // The bodies are done, so this counts the proof and leaves its time to the open stage.
