@@ -411,6 +411,17 @@ fn rescan_after_dropped_saves(parent: Dir) waits {
 @test
 fn watch_laws(parent: Dir) -> Result[(), String] waits {
     workspace_edits()
+    let mut hot = hcompiler.main.resident_session()
+    let mut last: Bytes = []
+    for value in ["211", "212", "213", "8172635"] {
+        let linked = compare_revision(
+            mut hot,
+            [("main", "pub fn main() -> i64 { \(value) }\n")],
+            false,
+        )
+        assert(linked != last)
+        last = take linked
+    }
     rescan_after_dropped_saves(parent)
     Ok(())
 }
@@ -462,6 +473,8 @@ fn launch(p: Probe, argv: List[String], cold: bool) -> HostCommand {
             ),
             ("HIRSEL_RESIDENT_TRACE", b"1"),
             ("HIRSEL_OFFLINE", b"1"),
+            ("HIRSEL_MAX_JOBS", b"4"),
+            ("XDG_STATE_HOME", string.into_bytes("\(p.base)/\(p.home)/state")),
         ],
         remove: [],
         cwd: clone(p.home),
@@ -648,6 +661,193 @@ fn daemon_lifecycle(p: Probe, out: Stdout) waits {
     ))
 }
 
+fn report_field(reply: Reply, path: String) -> String {
+    region r {
+        let doc = result.unwrap(std.json.parse(r, reply.out))
+        let Some(value) = std.json.pointer(doc, path) else {
+            fail("missing \(path) in \(reply.out)")
+        }
+        let Some(text) = std.json.as_text(value) else {
+            fail("no text at \(path)")
+        }
+        return string.from(text)
+    }
+}
+
+fn measured(reply: Reply) {
+    region r {
+        let doc = result.unwrap(std.json.parse(r, reply.out))
+        let first = option.unwrap(std.json.pointer(doc, "/result/phases/0/ns"))
+        assert(option.unwrap(std.json.as_u64(first)) > 0)
+        assert(option.is_some(std.json.pointer(doc, "/result/stages/0/elapsed_ns")))
+    }
+}
+
+fn reported_pair(p: Probe, argv: List[String]) -> Reply waits {
+    let hot = invoke(p, argv, false)
+    let cold = invoke(p, argv, true)
+    if hot.status != 0 || cold.status != 0 || hot.err != cold.err || string.is_empty(hot.pid) {
+        fail(
+            "resident \(hot.pid) \(hot.status) \(hot.err) \(hot.out)\ncold \(cold.status) \(cold.err) \(cold.out)",
+        )
+    }
+    assert(std.sha256.hash(hot.image) == std.sha256.hash(cold.image))
+    for path in ["/command", "/contract", "/outcome/kind"] {
+        assert(report_field(hot, path) == report_field(cold, path))
+    }
+    if argv[0] == "test" {
+        for path in [
+            "/result/tests/0/definition",
+            "/result/tests/0/source",
+            "/result/tests/0/stdout",
+            "/result/tests/0/stderr",
+        ] {
+            assert(report_field(hot, path) == report_field(cold, path))
+        }
+        assert(string.contains(hot.out, "\"summary\":{\"passed\":1,\"failed\":0"))
+    } else {
+        assert(report_field(hot, "/result/root") == report_field(cold, "/result/root"))
+    }
+    if argv[0] == "build" {
+        for path in [
+            "/result/native/executable",
+            "/result/native/identity",
+            "/result/native/plan/key",
+            "/result/native/runtime_sha256",
+        ] {
+            assert(report_field(hot, path) == report_field(cold, path))
+        }
+        assert(string.contains(hot.out, "\"workers\":2"))
+    }
+    let (_, hot_notes) = option.unwrap(string.split_once(hot.out, "\"diagnostics\":"))
+    let (_, cold_notes) = option.unwrap(string.split_once(cold.out, "\"diagnostics\":"))
+    assert(hot_notes == cold_notes)
+    measured(hot)
+    measured(cold)
+    take hot
+}
+
+fn flagged_edits(p: Probe, out: Stdout) waits {
+    capacity(p, 21474836480)
+    let manifest =
+        b"pkg_v1.Package(name: \"local/resident\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(module: Some(\"main\"), grants: Some([HostExec, Tasks]))), tests: Some(Tests(sources: [(\"tests.hirsel\", \"tests\")], grants: [], runs: [])))\n"
+    result.unwrap(std.file.replace(p.root, "hirsel.hdata", manifest))
+    result.unwrap(std.dir.create_dir_all(p.root, "store"))
+    let build: List[
+        String,
+    ] = [
+        "build",
+        "--release",
+        "--offline",
+        "--frozen",
+        "--package-store",
+        "store",
+        "--set",
+        "build.workers=2",
+        "--json",
+        "--report-phases",
+        "-o",
+        "app",
+    ]
+    let mut granted = clone(build)
+    list.push(mut granted, "--grant")
+    list.push(mut granted, "Exec=host")
+    let mut pid = ""
+    let mut held = 0u64
+    let mut previous: Bytes = []
+    for value in ["321", "322", "323", "61728394"] {
+        let code = "pub fn value() -> i64 { \(value) }\npub fn main(run: HostExec, tasks: Tasks) -> Result[(), ()] { let _ = run; let _ = tasks; if value() > 0 { Ok(()) } else { Error(()) } }\n"
+        result.unwrap(std.file.replace(p.root, "main.hirsel", string.as_bytes(code)))
+        if string.is_empty(pid) {
+            for cold in [true, false] {
+                assert(invoke(p, ["check", "--offline"], cold).status == 0)
+            }
+        }
+        let edited = reported_pair(p, granted)
+        let count = descriptors(p, edited.pid)
+        if string.is_empty(pid) {
+            pid = clone(edited.pid)
+            held = count
+        }
+        assert(pid == edited.pid && held == count && previous != edited.image)
+        previous = clone(edited.image)
+    }
+    let mut bypass = launch(p, granted, false)
+    for i in 0u64 .. list.len(bypass.set) {
+        if bypass.set[i].0 == "HIRSEL_NO_RESIDENT" {
+            bypass.set[i].1 = b"1"
+        }
+    }
+    let restored = run_probe(p, granted, bypass, true)
+    assert(
+        restored.status == 0
+            && restored.image == previous
+            && string.contains(restored.out, "\"artifact_hit\":true"),
+    )
+    let plain = paired(
+        p,
+        [
+            "build",
+            "--release",
+            "--package-store",
+            "store",
+            "--frozen",
+            "--set",
+            "build.workers=2",
+            "--grant",
+            "Exec=host",
+            "-o",
+            "app",
+        ],
+        false,
+    )
+    assert(plain.pid == pid && plain.image == previous && !string.contains(plain.err, "lost reuse"))
+    let denied = invoke(p, build, false)
+    assert(denied.status == 1 && string.contains(denied.out, "approval_required"))
+    let digest = report_field(denied, "/result/review/digest")
+    let mut approved = clone(build)
+    list.push(mut approved, "--approve")
+    list.push(mut approved, take digest)
+    let allowed = reported_pair(p, approved)
+    assert(allowed.pid == pid && allowed.image == previous)
+    assert(invoke(p, build, false).status == 1)
+    let check = reported_pair(
+        p,
+        ["check", "--json", "--report-phases", "--frozen", "--package-store", "store"],
+    )
+    assert(check.pid == pid)
+    let tested = reported_pair(
+        p,
+        [
+            "test",
+            "--all",
+            "--json",
+            "--report-phases",
+            "--offline",
+            "--frozen",
+            "--package-store",
+            "store",
+        ],
+    )
+    assert(tested.pid == pid)
+    result.unwrap(std.file.write(p.root, "store/std@1", b"invalid"))
+    let invalid = invoke(p, approved, false)
+    assert(invalid.status != 0 && list.is_empty(invalid.image))
+    result.unwrap(std.file.remove(p.root, "store/std@1"))
+    result
+        .unwrap(std.file.replace(
+        p.root,
+        "main.hirsel",
+        b"pub fn main(run: HostExec, tasks: Tasks) -> i64 { true }\n",
+    ))
+    let bad = paired(p, granted, false)
+    assert(bad.pid == pid && bad.status == 1 && string.contains(bad.out, "build_refused"))
+    result
+        .unwrap(stdout.write_line(
+        out, "flagged release edits, approval, reports and diagnostics passed at pid \(pid), \(held) descriptors",
+    ))
+}
+
 fn watch_descriptors(p: Probe, out: Stdout) waits {
     source(p, "107")
     let mut cmd = launch(p, ["test", "--watch", "--all"], false)
@@ -733,6 +933,7 @@ pub fn main(
     ))
     daemon_lifecycle(p, out)
     watch_descriptors(p, out)
+    flagged_edits(p, out)
     result.unwrap(std.dir.remove_all(d, home))
     Ok(())
 }

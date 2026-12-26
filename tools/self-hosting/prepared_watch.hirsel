@@ -199,6 +199,7 @@ type SourceStamp {
     leaf: String,
     digest: Inline[u32, 8],
     saved: Option[check.SavedSource],
+    changed: bool,
 }
 
 type Cycle {
@@ -206,7 +207,9 @@ type Cycle {
     watched: Watched,
     directories: List[((u64, u64), Dir)],
     stamps: List[SourceStamp],
-    frames: List[(String, Option[u64])],
+    frames: List[(String, Option[u64], u64, u64)],
+    store: Option[String],
+    pins: List[(String, Option[check.SourceStamp])],
     replan: bool,
     dirty: bool,
 }
@@ -269,6 +272,37 @@ fn directory_name(path: String) -> String {
     }
 }
 
+fn package_stamp(store: Dir, path: String) -> Option[check.SourceStamp] waits {
+    let (parent, leaf) = string.rsplit_once(path, "/")?
+    let dir = result.ok(host.open_dir(store, clone(parent)))?
+    prepared_run.source_stamp(dir, leaf)
+}
+
+fn store_matches(cycle: Cycle) -> bool waits {
+    let Some(path) = view cycle.store else {
+        return true
+    }
+    let Ok((store, _, _)) = driver_call.open_readonly_dir(path) else {
+        return false
+    }
+    for (name, stamp) in cycle.pins {
+        if package_stamp(store, name) != stamp {
+            return false
+        }
+    }
+    let Some(item) = view cycle.inputs.selected else {
+        return false
+    }
+    for (_, plan) in view item.planned.rounds {
+        for (loc, pin) in view plan.git {
+            if result.is_err(pkg_git.require_record(Some(store), loc, pin)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 fn index_files(mut cycle: Cycle) -> bool waits {
     let Some(selected) = view cycle.inputs.selected else {
         return false
@@ -306,20 +340,46 @@ fn index_files(mut cycle: Cycle) -> bool waits {
         map.insert(mut paths, clone(f.path), list.len(cycle.stamps))
         list.push(
             mut cycle.stamps,
-            SourceStamp(parent: parent, leaf: take leaf, digest: digest, saved: None),
+            SourceStamp(
+                parent: parent,
+                leaf: take leaf,
+                digest: digest,
+                saved: None,
+                changed: false,
+            ),
         )
+    }
+    if let Some(path) = view cycle.store {
+        let Ok((store, _, _)) = driver_call.open_readonly_dir(path) else {
+            return false
+        }
+        for (_, plan) in view selected.planned.rounds {
+            for path in plan.paths {
+                let name = if let Some(
+                    hex,
+                ) = string.strip_prefix(path, "@store/") && string.byte_len(hex) == 64 {
+                    "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+                } else if let Some(id) = string.strip_prefix(path, "@toolchain/") {
+                    "toolchain/\(id)"
+                } else {
+                    continue
+                }
+                let stamp = package_stamp(store, name)
+                list.push(mut cycle.pins, (take name, stamp))
+            }
+        }
     }
     let raw = view selected.planned.capture
     let mut at = 0u64
     while at < list.len(raw) {
-        let Some((take path, _, next)) = driver.captured_header(raw, at) else {
+        let Some((take path, start, next)) = driver.captured_header(raw, at) else {
             return false
         }
         let slot = option.copied(map.get(paths, path))
         if option.is_none(slot) && !string.starts_with(path, "@store/") {
             return false
         }
-        list.push(mut cycle.frames, (take path, slot))
+        list.push(mut cycle.frames, (take path, slot, start, next))
         at = next
     }
     true
@@ -347,15 +407,10 @@ fn refresh_file(root: Dir, mut held: FileStamp, mut stamp: SourceStamp, now: u64
             return false
         }
         stamp.digest = check.digest_bytes(raw)
-        held.stamp = watch_cli.stamp(take raw, true)
+        held.stamp = watch_cli.stamp(clone(raw), true)
     }
     stamp.saved = if let Some(meta) = current {
-        Some(check.SavedSource(
-            stamp: meta,
-            recorded_ns: at,
-            hash: stamp.digest,
-            data: clone(held.stamp.raw),
-        ))
+        Some(check.SavedSource(stamp: meta, recorded_ns: at, hash: stamp.digest, data: take raw))
     } else {
         None
     }
@@ -381,6 +436,7 @@ fn refresh(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
             return false
         }
         if before != cycle.stamps[i].digest {
+            cycle.stamps[i].changed = true
             cycle.dirty = true
         }
     }
@@ -401,7 +457,7 @@ fn changed(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
 }
 
 fn replay(d: Dir, operand: String, mut cycle: Cycle, now: u64) -> bool waits {
-    if cycle.replan || !refresh(d, mut cycle, now) {
+    if cycle.replan || !store_matches(cycle) || !refresh(d, mut cycle, now) {
         return false
     }
     let root = cycle.inputs.root
@@ -413,31 +469,50 @@ fn replay(d: Dir, operand: String, mut cycle: Cycle, now: u64) -> bool waits {
             return false
         }
         if cycle.dirty {
-            let mut raw: Bytes = list.with_capacity(list.len(item.planned.capture))
-            let mut at = 0u64
-            for (path, slot) in cycle.frames {
-                let Some((_, start, next)) = driver.captured_header(item.planned.capture, at) else {
-                    return false
-                }
-                if let Some(i) = slot {
+            let mut rebuilt: Bytes = []
+            let mut from = 0u64
+            for j in 0u64 .. list.len(cycle.frames) {
+                let (path, slot, start, next) = view cycle.frames[j]
+                let mut offset = start - from
+                let mut end = next - from
+                if let Some(i) = slot && cycle.stamps[i].changed {
                     let f = view cycle.watched.inputs.files[i]
-                    if !f.present {
+                    if !f.present || !f.is_source {
                         return false
                     }
-                    if f.is_source {
-                        map.insert(
-                            mut item.planned.hashes,
-                            clone(path),
-                            (clone(f.stamp.raw), cycle.stamps[i].digest),
-                        )
+                    map.insert(
+                        mut item.planned.hashes,
+                        clone(path),
+                        (clone(f.stamp.raw), cycle.stamps[i].digest),
+                    )
+                    if list.len(f.stamp.raw) == next - start {
+                        list.copy_from_slice(mut item.planned.capture, start, f.stamp.raw)
+                    } else {
+                        list.append(mut rebuilt, list.slice(item.planned.capture, from, start - 4))
+                        list.put_word_le(mut rebuilt, int.narrow::[u64, u32](list.len(f.stamp.raw)))
+                        offset = list.len(rebuilt)
+                        list.append(mut rebuilt, f.stamp.raw)
+                        end = list.len(rebuilt)
+                        from = next
+                        cycle.frames[j].2 = offset
+                        cycle.frames[j].3 = end
+                        continue
                     }
-                    driver.record(mut raw, path, f.stamp.raw)
-                } else {
-                    driver.record(mut raw, path, list.slice(item.planned.capture, start, next))
                 }
-                at = next
+                cycle.frames[j].2 = list.len(rebuilt) + offset
+                cycle.frames[j].3 = list.len(rebuilt) + end
             }
-            if result.is_err(driver.admit(raw, 0, generation_platform.release())) {
+            if from > 0 {
+                list.append(
+                    mut rebuilt,
+                    list.slice(item.planned.capture, from, list.len(item.planned.capture)),
+                )
+                item.planned.capture = take rebuilt
+            }
+            for i in 0u64 .. list.len(cycle.stamps) {
+                cycle.stamps[i].changed = false
+            }
+            if result.is_err(driver.admit(item.planned.capture, 0, generation_platform.release())) {
                 return false
             }
             let n = list.len(item.planned.rounds)
@@ -446,8 +521,8 @@ fn replay(d: Dir, operand: String, mut cycle: Cycle, now: u64) -> bool waits {
             }
             item
                 .planned
-                .standard = item.planned.rounds[n - 1].1.standard || check.needs_std_source(raw)
-            item.planned.capture = take raw
+                .standard = item.planned.rounds[n - 1].1.standard
+                || check.needs_std_source(item.planned.capture)
             cycle.dirty = false
         }
         return true
@@ -487,6 +562,8 @@ fn next_cycle(
         directories: [],
         stamps: [],
         frames: [],
+        store: compiler_flags_core.option_value(commands, inner, "--package-store"),
+        pins: [],
         replan: true,
         dirty: false,
     )
@@ -498,17 +575,34 @@ fn next_cycle(
 
 fn simple(commands: List[table.Command], request: parse.Request) -> bool {
     if !list.contains(["check", "test", "build"], commands[request.command].name)
-        || !list.is_empty(request.app_programs) {
+        || !list.is_empty(request.app_programs)
+        || !list.is_empty(request.arguments)
+        || !list.is_empty(request.program) {
         return false
     }
     let command = view commands[request.command]
     for opt in request.options {
         let flag = table.option_name(command, opt.option)
-        if command.name == "test"
-            && list.contains(["--exact", "--filter", "--all", "--release", "--jobs"], flag) {
+        if list.contains(
+            ["--offline", "--frozen", "--locked", "--package-store", "--json", "--report-phases"],
+            flag,
+        ) {
             continue
         }
-        if command.name == "build" && list.contains(["--release", "-o"], flag) {
+        if command.name == "test"
+            && list.contains(
+                ["--exact", "--filter", "--all", "--release", "--jobs", "--grant"],
+                flag,
+            ) {
+            continue
+        }
+        if command.name == "build" && flag == "--set" {
+            if let Some(value) = view opt.value && string.starts_with(value, "build.workers=") {
+                continue
+            }
+        }
+        if command.name == "build"
+            && list.contains(["--release", "-o", "--grant", "--approve"], flag) {
             continue
         }
         return false
@@ -526,10 +620,20 @@ fn named_launcher(
     if same_dir(d, root) {
         return Some(clone(launcher))
     }
-    if member != "." {
+    if member == "." {
+        return Some(prepared_run.within(launcher, path, member, path))
+    }
+    let dir = result.ok(driver.open_operand(d, path))?
+    let selected = if path == "." {
+        ""
+    } else {
+        clone(path)
+    }
+    let (parent, name, up) = result.ok(driver.find_enclosing_workspace(d, dir, selected))??
+    if name != member || !same_dir(parent, root) {
         return None
     }
-    Some(prepared_run.within(launcher, path, member, path))
+    Some(prepared_run.within(launcher, up, member, selected))
 }
 
 fn compile_local(
@@ -539,20 +643,33 @@ fn compile_local(
     commands: List[table.Command],
     request: parse.Request,
     mut state: driver_call.ResidentCompiler,
-    cycle: Cycle,
+    mut cycle: Cycle,
     refreshed: bool,
 ) -> Option[driver.Served] waits {
     if cycle.replan || !simple(commands, request) {
         return None
     }
-    let Some(item) = view cycle.inputs.selected else {
-        return None
+    let root = cycle.inputs.root
+    if let Some(mut item) = cycle.inputs.selected {
+        return compile_item(d, t, launcher, commands, request, mut state, root, mut item, refreshed)
     }
+    None
+}
+
+fn compile_item(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    mut state: driver_call.ResidentCompiler,
+    root: Dir,
+    mut item: Selection,
+    refreshed: bool,
+) -> Option[driver.Served] waits {
     let path = driver.member(request)?
     let name = view item.member
-    let root = cycle.inputs.root
     let named = named_launcher(d, launcher, root, path, name)?
-    let planned = view item.planned
     let goal = driver.goal(
         d,
         commands,
@@ -563,26 +680,44 @@ fn compile_local(
             check.test_credential_flag(spec)
         },
     )?
+    let observe = parse.has_option(commands, request, "--report-phases")
+    let json = parse.has_option(commands, request, "--json")
     let target = match view goal {
-        Check(false, _, _) => driver_call.CheckMember(None, None, None, []),
-        Build(_, false, opts) => {
+        Check(_, _, _) => driver_call.CheckMember(None, None, None, []),
+        Build(_, _, opts) => {
             let mut plan = clone(opts.native)
-            plan.workers = result.ok(check.captured_workers(planned.capture, name, plan.workers))?
-            if plan.reviewed != None
-                || plan.workers != None
-                || opts.inputs != None
+            plan
+                .workers = result
+                .ok(check.captured_workers(item.planned.capture, name, plan.workers))?
+            if let Some(
+                reviewed,
+            ) = view plan
+                .reviewed && driver.changed_since(reviewed, item.planned.capture, name) != None {
+                return None
+            }
+            if opts.inputs != None
                 || opts.code_store != None
                 || opts.entry != None
                 || opts.visits != None
                 || opts.charge_report != None
                 || opts.root_limit != None
-                || opts.n_place != None
-                || !list.is_empty(opts.grants) {
+                || opts.n_place != None {
                 return None
             }
-            result.ok(driver_call.resident_target(mut state, d, root, t, take plan))?
+            result
+                .ok(driver_call.resident_target(
+                mut state,
+                d,
+                root,
+                t,
+                take plan,
+                opts.grants,
+                json,
+            ))?
         },
-        Tested(asked) => return local_tests(launcher, root, path, name, planned.capture, asked),
+        Tested(
+            asked,
+        ) => return local_tests(d, launcher, root, path, name, item.planned.capture, asked),
         _ => return None,
     }
     let db = result.ok(prepared_run.request_store(named, None))?
@@ -595,13 +730,13 @@ fn compile_local(
         ),
         None => return None,
     }
-    let key = if let Check(_, _, report) = view goal {
+    let key = if let Check(_, _, report) = view goal && !observe {
         prepared_run.check_key(
             named,
-            planned.capture,
+            item.planned.capture,
             driver_call.check_request_key(
                 store,
-                planned.standard,
+                item.planned.standard,
                 name,
                 report.request,
                 report.entry,
@@ -617,7 +752,16 @@ fn compile_local(
             return Some(driver.Shown(render.Output(status, out: take out, err: take err)))
         }
     }
-    if result.is_err(prepared_run.start_recorded(named, name, planned.capture, None)) {
+    if result.is_err(prepared_run.start_recorded(
+        named,
+        name,
+        item.planned.capture,
+        if observe {
+            Some((false, false))
+        } else {
+            None
+        },
+    )) {
         return None
     }
     let answer = driver_call.resident_request(
@@ -625,14 +769,15 @@ fn compile_local(
         t,
         mut store,
         name,
-        planned.capture,
-        planned.hashes,
-        planned.standard,
-        take target,
+        item.planned.capture,
+        mut item.planned.hashes,
+        item.planned.standard,
+        driver_call.with_observe(take target, observe),
     )
     prepared_run.end_compile("write")
     if let Build(_, _, opts) = view goal {
-        let driver_call.Accepted(take counts, take image) = take answer else {
+        let measured = result.ok(driver_call.traced(d, opts, take answer))?
+        let driver_call.Accepted(take counts, take image) = take measured else {
             return None
         }
         if list.is_empty(image) {
@@ -649,13 +794,31 @@ fn compile_local(
             path: clone(opts.output),
             image: take exe,
             notes: clone(counts.notes),
-            json: false,
+            json: json,
             report: opts.report,
-            counts: None,
+            counts: if json || observe {
+                Some(take counts)
+            } else {
+                None
+            },
             release: opts.native.release,
         )))
     }
-    let mut answer = take answer
+    let Check(_, _, check_report) = view goal else {
+        return None
+    }
+    let report = check_report.report
+    let mut answer = result
+        .ok(driver_call.reported(check_report.cwd, report, None, None, take answer))?
+    let mut extra = ""
+    if let driver_call.Accepted(counts, _) = view answer && observe {
+        extra = if json {
+            let (_, phases, work) = driver_call.report_json(counts, report)
+            "\(phases)\(work)"
+        } else {
+            driver_call.report_text(counts, report)
+        }
+    }
     let notes = if let driver_call.Accepted(mut counts, _) = answer {
         replace(mut counts.notes, "")
     } else {
@@ -665,7 +828,14 @@ fn compile_local(
         driver_call.Accepted(..) | driver_call.Refused(..) => true,
         _ => false,
     }
-    let mut shown = driver.check_output(named, take answer, false)
+    let mut shown = driver.check_output(named, take answer, json)
+    if !string.is_empty(extra) {
+        if json {
+            shown.out = reported_check(shown.out, extra)?
+        } else {
+            string.push(mut shown.out, extra)
+        }
+    }
     if let Some(key) = view key && reusable {
         prepared_run.check_record(named, key, shown.status, shown.out, shown.err)
     }
@@ -673,7 +843,41 @@ fn compile_local(
     Some(driver.Shown(take shown))
 }
 
+// Keep the driver's envelope and diagnostic rendering. Only the successful
+// check's result object receives the measured fields.
+fn reported_check(text: String, fields: String) -> Option[String] {
+    let mut end = 0u64
+    let _ = result
+        .ok(std.json.decode(
+        text,
+        scoped fn(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
+            std.json.visit_object(
+                s,
+                mut c,
+                scoped fn(
+                    key: String,
+                    s: String,
+                    mut c: std.json.Cursor,
+                ) -> Result[std.json.VisitControl, std.json.Error] {
+                    if key == "result" && std.json.peek(s, c)? == std.json.JsonObject {
+                        let span = std.json.read_raw_span(s, mut c)?
+                        end = span.end - 1
+                        return Ok(Stop)
+                    }
+                    std.json.skip_value(s, mut c)?
+                    Ok(Continue)
+                },
+            )
+        },
+    ))?
+    if end == 0 {
+        return None
+    }
+    Some("\(string.slice(text, 0, end))\(fields)\(string.slice(text, end, string.byte_len(text)))")
+}
+
 fn local_tests(
+    d: Dir,
     launcher: prepared_run.Launcher,
     root: Dir,
     path: String,
@@ -691,11 +895,7 @@ fn local_tests(
     }
     let opts = driver.test_options(asked, clone(asked.cache))
     let mut observed = prepared_run.observe_tests(opts.report, false, false)
-    let named = if name == "." && path != "." {
-        prepared_run.within(launcher, path, ".", path)
-    } else {
-        clone(launcher)
-    }
+    let named = named_launcher(d, launcher, root, path, name)?
     let revision = std.sha256.hex(capture)
     let (
         (take row, cases, take groups, take covering, take ungranted, take grouped, _),
@@ -749,7 +949,7 @@ fn local_tests(
         left_out: [],
         fixtures: [],
         repro: clone(asked.repro),
-        json: false,
+        json: asked.controls.json,
         jobs: asked.jobs,
         timeout_secs: asked.timeout_secs,
         note: "",
@@ -767,7 +967,7 @@ fn cycle_request(
     commands: List[table.Command],
     inner: parse.Request,
     mut state: driver_call.ResidentCompiler,
-    cycle: Cycle,
+    mut cycle: Cycle,
     refreshed: bool,
     mut fixtures: List[prepared_run.HeldFixture],
     programs: scoped fn(
@@ -785,7 +985,7 @@ fn cycle_request(
     }
     if let Some(
         take served,
-    ) = compile_local(d, t, launcher, commands, named, mut state, cycle, refreshed) {
+    ) = compile_local(d, t, launcher, commands, named, mut state, mut cycle, refreshed) {
         return take served
     }
     driver.serve(d, t, launcher, commands, named, mut fixtures)
@@ -871,7 +1071,7 @@ pub fn serve(
                     commands,
                     inner,
                     mut session.state,
-                    cycle,
+                    mut cycle,
                     !string.is_empty(note),
                     mut fixtures,
                     programs,
@@ -969,7 +1169,8 @@ fn workspace_key(d: Dir, launcher: prepared_run.Launcher, path: String) -> Optio
     let sites = site_paths.key(prepared_run.sites(launcher))
     let release = option.unwrap_or(generation_platform.release(), "")
     let cache = option.unwrap_or(result.ok(generation_platform.cache_root())?, "")
-    let mut identity = "workspace-v2/\(pin)/\(release)/\(dev)/\(ino)\0\(sites)"
+    let (cwd_dev, cwd_ino) = result.ok(driver_call.stat_dir(d, "."))?
+    let mut identity = "workspace-v3/\(cwd_dev)/\(cwd_ino)/\(pin)/\(release)/\(dev)/\(ino)\0\(sites)"
     string.push(mut identity, "\0\(cache)")
     for variable in [
         "HIRSEL_OFFLINE",
@@ -978,7 +1179,9 @@ fn workspace_key(d: Dir, launcher: prepared_run.Launcher, path: String) -> Optio
         "HIRSEL_MAX_JOBS",
         "HIRSEL_JOBS",
         "HIRSEL_MEMORY_LIMIT",
+        "XDG_CACHE_HOME",
         "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
         "HOME",
     ] {
         let value = option.unwrap_or(prepared_run.environment(launcher, variable), "")
@@ -987,25 +1190,93 @@ fn workspace_key(d: Dir, launcher: prepared_run.Launcher, path: String) -> Optio
     Some(std.sha256.hex(string.as_bytes(identity)))
 }
 
+fn request_words(commands: List[table.Command], request: parse.Request) -> List[String] {
+    let command = view commands[request.command]
+    let mut words: List[String] = [clone(command.name)]
+    if let Some(path) = view request.positional {
+        list.push(mut words, clone(path))
+    }
+    for opt in request.options {
+        list.push(mut words, table.option_name(command, opt.option))
+        if let Some(value) = view opt.value {
+            list.push(mut words, clone(value))
+        }
+    }
+    take words
+}
+
+fn settings(
+    commands: List[table.Command],
+    request: parse.Request,
+    original: List[String],
+) -> Option[String] waits {
+    let mut raw: Bytes = []
+    let words: std.codec.Codec[List[String]] = std.codec.of()
+    let _ = result.ok(std.codec.encode(words, mut raw, original))?
+    let _ = result.ok(std.codec.encode(words, mut raw, request_words(commands, request)))?
+    if let Some(plan) = view request.native {
+        list.append(mut raw, string.as_bytes(compiler_flags_core.native_identity(plan)))
+        if let Some(r) = view plan.reviewed {
+            let codec: std.codec.Codec[
+                (String, Option[String], List[(String, Bytes)], List[(String, String)], bool),
+            ] = std.codec.of()
+            let _ = result
+                .ok(std.codec.encode(
+                codec,
+                mut raw,
+                (
+                    clone(r.manifest),
+                    clone(r.sources),
+                    clone(r.policies),
+                    clone(r.key_files),
+                    r.host_exec,
+                ),
+            ))?
+        }
+    }
+    let packages = result.ok(compiler_flags_core.package_source(commands, request))?
+    if let Some(path) = view packages.store {
+        let (store, dev, ino) = result.ok(driver_call.open_readonly_dir(path))?
+        let mut pin: Bytes = []
+        match std.file.read_bounded(store, mut pin, "std@1", 40) {
+            Ok(()) => list.append(mut raw, pin),
+            Error(ReadError(Io(NotFound))) => {},
+            _ => return None,
+        }
+        list.append(mut raw, string.as_bytes("/\(dev)/\(ino)"))
+    }
+    Some(std.sha256.hex(raw))
+}
+
 fn peer_plan(
     d: Dir,
     t: Dir,
+    launcher: prepared_run.Launcher,
     commands: List[table.Command],
-    path: String,
-    kind: u8,
+    ask: PeerRequest,
+    input: Stdin,
+    err: Stderr,
 ) -> Option[parse.Request] waits {
-    let words: List[String] = match kind {
-        1 => ["check", clone(path)],
-        2 => ["test", clone(path), "--all"],
-        3 => ["build", clone(path)],
-        4 => ["build", clone(path), "--release"],
-        _ => return None,
-    }
-    let parse.Invoke(take parsed) = parse.parse(commands, words) else {
+    let parse.Invoke(take mut request) = parse.parse(commands, ask.words) else {
         return None
     }
-    let mut request = take parsed
-    if kind >= 3 {
+    if !simple(commands, request) || driver.member(request) != Some(clone(ask.path)) {
+        return None
+    }
+    let kind = match commands[request.command].name {
+        "check" => 1u8,
+        "test" => 2,
+        "build" => if parse.has_option(commands, request, "--release") {
+            4
+        } else {
+            3
+        },
+        _ => return None,
+    }
+    if kind != ask.kind {
+        return None
+    }
+    if kind >= 2 {
         request
             .native = Some(
             result
@@ -1017,6 +1288,36 @@ fn peer_plan(
                 prepared_run.host_triple(),
             ))?,
         )
+    }
+    if kind >= 3 {
+        let dir = result.ok(driver.open_operand(d, ask.path))?
+        let Error(NotFound) = host.stat(dir, "app.hirsel") else {
+            return None
+        }
+        if string.ends_with(ask.path, ".hirsel") {
+            return None
+        }
+        let app_cli.AppPass(
+            take passed,
+        ) = app_cli.serve(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            prepared_run.host_triple(),
+            input,
+            err,
+            scoped fn(_: String, _: Bytes) -> Result[(), String] waits {
+                Error("requires a local App build")
+            },
+        ) else {
+            return None
+        }
+        request = take passed
+    }
+    if settings(commands, request, ask.words)? != ask.settings {
+        return None
     }
     Some(take request)
 }
@@ -1038,7 +1339,11 @@ fn with_note(take served: driver.Served, note: String) -> driver.Served {
     take next
 }
 
+type PeerWire = (String, String, u8, bool, String, List[String], String)
+
 type PeerRequest {
+    words: List[String],
+    settings: String,
     key: String,
     path: String,
     kind: u8,
@@ -1052,6 +1357,7 @@ type Service {
     operand: String,
     parents: List[Parent],
     sessions: List[ResidentWorkspace],
+    settings: List[String],
 }
 
 fn service(path: String) -> Service waits {
@@ -1059,6 +1365,7 @@ fn service(path: String) -> Service waits {
         operand: clone(path),
         parents: enclosing(path),
         sessions: [workspace(), workspace(), workspace()],
+        settings: ["", "", ""],
     )
 }
 
@@ -1069,6 +1376,8 @@ fn peer_answer(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     ask: PeerRequest,
+    input: Stdin,
+    err: Stderr,
     mut peer: Service,
 ) -> Option[PeerAnswer] waits {
     let path = view ask.path
@@ -1079,13 +1388,14 @@ fn peer_answer(
         3 | 4 => 2,
         _ => return None,
     }
-    let request = peer_plan(d, t, commands, path, kind)?
-    if driver.member(request) != Some(clone(path)) {
-        return None
-    }
+    let request = peer_plan(d, t, launcher, commands, ask, input, err)?
     let now = host.wall_ms(clock)
     if peer.operand != path || moved_workspace(mut peer.parents, now) {
         peer = service(path)
+    }
+    if peer.settings[slot] != ask.settings || option.is_none(view peer.sessions[slot].current) {
+        peer.sessions[slot] = workspace()
+        peer.settings[slot] = clone(ask.settings)
     }
     let (
         take mut cycle,
@@ -1097,20 +1407,29 @@ fn peer_answer(
     let served = if kind == 2 {
         None
     } else {
-        Some(
-            compile_local(
-                d,
-                t,
-                launcher,
-                commands,
-                request,
-                mut peer.sessions[slot].state,
-                cycle,
-                ask.refreshed,
-            )?,
+        let local = compile_local(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            mut peer.sessions[slot].state,
+            mut cycle,
+            ask.refreshed,
         )
+        if option.is_some(view local) {
+            take local
+        } else {
+            let mut fixtures: List[prepared_run.HeldFixture] = []
+            let driver.Shown(
+                take shown,
+            ) = driver.serve(d, t, launcher, commands, request, mut fixtures) else {
+                return None
+            }
+            Some(driver.Shown(take shown))
+        }
     }
-    if changed(d, mut cycle, host.wall_ms(clock)) {
+    if changed(d, mut cycle, host.wall_ms(clock)) || !store_matches(cycle) {
         return None
     }
     let answer = match take served {
@@ -1120,25 +1439,52 @@ fn peer_answer(
             }
             Tests(clone(item.planned.capture))
         },
-        Some(driver.Shown(take shown)) => Display(shown.status, clone(shown.out), clone(shown.err)),
+        Some(driver.Shown(take shown)) => {
+            if kind >= 3 && shown.status == 0 {
+                return None
+            }
+            Display(shown.status, clone(shown.out), clone(shown.err))
+        },
         Some(driver.Emitted(take emission)) => {
             let driver.Emission(
                 image: take image,
                 notes: take notes,
                 report: report,
+                path: take output,
+                json: json,
+                counts: take counts,
                 ..,
             ) = take emission
             let (take parent, take leaf) = compiler_flags_core.split_parent_leaf(ask.stage)?
-            if !string.starts_with(leaf, ".hirsel-resident-")
+            let normalized = compiler_flags_core.normalize_rel(
+                result.ok(self_host.workspace_relative(d, output))?,
+            )?
+            let (expected, _) = compiler_flags_core.split_parent_leaf(normalized)?
+            let nonce = string.strip_prefix(leaf, ".hirsel-resident-")?
+            if parent != expected
+                || string.byte_len(nonce) != 32
                 || !watch_cli.relative_path(ask.stage) {
                 return None
             }
+            for c in string.as_bytes(nonce) {
+                if !(c >= b'0' && c <= b'9' || c >= b'a' && c <= b'f') {
+                    return None
+                }
+            }
+            let mut timed = compile_stats.sections(report.phases)
+            compile_stats.enter(mut timed)
             let target = output_directory(d, parent)?
             let name = result.ok(host.component(string.into_bytes(take leaf)))?
             if result.is_err(dir_view.write_executable(target, name, image)) {
                 return None
             }
-            let shown = driver.build_saved(ask.stage, image, take notes, false, report, None)
+            let measured = if report.phases {
+                driver_call.image_written(take counts, mut timed, list.len(image))
+            } else {
+                take counts
+            }
+            let shown = driver.build_saved(output, image, take notes, json, report, take measured)
+            driver_call.retain_image(mut peer.sessions[slot].state, take image)
             Display(shown.status, clone(shown.out), clone(shown.err))
         },
         _ => return None,
@@ -1164,22 +1510,34 @@ fn respond(
     commands: List[table.Command],
     key: String,
     pid: u64,
+    input: Stdin,
+    err: Stderr,
     mut peer: Service,
 ) waits {
     let Some(take data) = generation_platform.resident_receive(16384, 1000) else {
         return
     }
-    let codec: std.codec.Codec[(String, String, u8, bool, String)] = std.codec.of()
+    let codec: std.codec.Codec[PeerWire] = std.codec.of()
     let Ok(
-        (take identity, take path, kind, refreshed, take stage),
+        (take identity, take path, kind, refreshed, take stage, take words, take binding),
     ) = std.codec.decode(codec, data) else {
         return
     }
-    let ask = PeerRequest(key: take identity, path: take path, kind, refreshed, stage: take stage)
+    let ask = PeerRequest(
+        key: take identity,
+        path: take path,
+        kind,
+        refreshed,
+        stage: take stage,
+        words: take words,
+        settings: take binding,
+    )
     if ask.key != key || workspace_key(d, launcher, ask.path) != Some(clone(key)) {
         return
     }
-    let Some(take answer) = peer_answer(d, t, clock, launcher, commands, ask, mut peer) else {
+    let Some(
+        take answer,
+    ) = peer_answer(d, t, clock, launcher, commands, ask, input, err, mut peer) else {
         return
     }
     let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
@@ -1190,7 +1548,7 @@ fn respond(
     }
     let sent = result.is_ok(std.codec.encode(reply, mut raw, fields))
         && generation_platform.resident_send(raw)
-    if ask.kind >= 3 {
+    if ask.kind >= 3 && fields.1 == 0 {
         if sent {
             let _ = generation_platform.resident_receive(1, 2000)
         }
@@ -1205,6 +1563,8 @@ pub fn daemon(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     key: String,
+    input: Stdin,
+    err: Stderr,
 ) waits {
     if !enabled(launcher) || !generation_platform.resident_endpoint(key, 6) {
         return
@@ -1221,9 +1581,9 @@ pub fn daemon(
             None => 300000u64,
         }
         let base = generation_platform.directory_scope(d)
-        let mut peer = Service(operand: "", parents: [], sessions: [])
+        let mut peer = Service(operand: "", parents: [], sessions: [], settings: [])
         while let Some(pid) = generation_platform.resident_accept(idle) {
-            respond(d, t, clock, named, commands, key, pid, mut peer)
+            respond(d, t, clock, named, commands, key, pid, input, err, mut peer)
             generation_platform.resident_disconnect()
             let mut keep = clone(base)
             for parent in peer.parents {
@@ -1244,13 +1604,21 @@ fn query_peer(
     goal: driver.Goal,
     ask: PeerRequest,
 ) -> Option[driver.Served] waits {
-    let codec: std.codec.Codec[(String, String, u8, bool, String)] = std.codec.of()
+    let codec: std.codec.Codec[PeerWire] = std.codec.of()
     let mut raw: Bytes = []
     let _ = result
         .ok(std.codec.encode(
         codec,
         mut raw,
-        (clone(ask.key), clone(ask.path), ask.kind, ask.refreshed, clone(ask.stage)),
+        (
+            clone(ask.key),
+            clone(ask.path),
+            ask.kind,
+            ask.refreshed,
+            clone(ask.stage),
+            clone(ask.words),
+            clone(ask.settings),
+        ),
     ))?
     if !generation_platform.resident_send(raw) {
         return None
@@ -1263,9 +1631,9 @@ fn query_peer(
             return None
         }
         let (root, take member) = result.ok(driver.planning_root(d, ask.path))?
-        local_tests(launcher, root, ask.path, member, capture, asked)?
+        local_tests(d, launcher, root, ask.path, member, capture, asked)?
     } else {
-        if let Build(_, _, opts) = view goal {
+        if let Build(_, _, opts) = view goal && status == 0 {
             let output = compiler_flags_core.normalize_rel(
                 result.ok(self_host.workspace_relative(d, opts.output))?,
             )?
@@ -1290,10 +1658,11 @@ pub fn connected(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
+    original: parse.Request,
     random: Random,
     mut fixtures: List[prepared_run.HeldFixture],
 ) -> Option[driver.Served] waits {
-    if !simple(commands, request) {
+    if !simple(commands, request) || !simple(commands, original) {
         return None
     }
     let path = driver.member(request)?
@@ -1310,9 +1679,9 @@ pub fn connected(
     )?
     let mut stage = ""
     let kind: u8 = match view goal {
-        Check(false, _, _) => 1,
+        Check(_, _, _) => 1,
         Tested(_) => 2,
-        Build(_, false, opts) => {
+        Build(_, _, opts) => {
             let output = compiler_flags_core.normalize_rel(
                 result.ok(self_host.workspace_relative(d, opts.output))?,
             )?
@@ -1329,12 +1698,16 @@ pub fn connected(
         },
         _ => return None,
     }
+    let words = request_words(commands, original)
+    let binding = settings(commands, request, words)?
     let note = match driver.commit_lock(d, launcher, commands, request) {
         Ok(take text) => take text,
         Error(take refusal) => return Some(driver.Shown(take refusal)),
     }
     if generation_platform.resident_endpoint(key, 1) {
         let ask = PeerRequest(
+            words: take words,
+            settings: take binding,
             key: take key,
             path: take path,
             kind,
