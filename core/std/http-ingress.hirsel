@@ -1804,19 +1804,15 @@ type WaitQueue {
     queues: Map[WaitClass, WaitEnds]
 }
 
-type RouteKey: key {
-    method: String,
-    registered: String
-}
-
-type ActiveRoute: key {
+type ActiveRoute {
+    name: Arc[router.RouteName],
     requests: u64,
     upgrades: u64
 }
 
 type Admission {
     active_reads: u64,
-    routes: Map[RouteKey, ActiveRoute],
+    routes: List[Option[ActiveRoute]],
     upgrade_slots: u64,
     waiting: WaitQueue
 }
@@ -2006,7 +2002,7 @@ pub fn supervisor_bytes(
     for term in [
         charge.map(bytes[Option[Ip]], bytes[u64], waiting)?,
         charge.map(bytes[WaitClass], bytes[WaitEnds], waiting)?,
-        charge.map(bytes[RouteKey], bytes[ActiveRoute], routes)?,
+        charge.seq(bytes[Option[ActiveRoute]], routes)?,
     ] {
         total = int.checked_add(total, term)?
     }
@@ -2023,45 +2019,78 @@ fn route_entries(cfg: Config) -> u64 noalloc {
 }
 
 // Requests and promotions count against a route by name, whichever router admitted them.
-fn route_key(route: router.RouteName) -> RouteKey {
-    RouteKey(method: string.from(route.method), registered: string.from(route.registered))
+fn route_home(name: router.RouteName, size: u64) -> u64 noalloc {
+    let path = string.as_bytes(name.registered)
+    let method = string.as_bytes(name.method)
+    (check.xxh3(path, 0, list.len(path)) ^ check.xxh3(method, 0, list.len(method))) % size
 }
 
-fn active_route(a: Admission, name: router.RouteName) -> ActiveRoute {
-    map.get_or(a.routes, route_key(name), ActiveRoute(requests: 0, upgrades: 0))
+fn active_route(a: Admission, name: router.RouteName) -> u64 noalloc {
+    let size = list.len(a.routes)
+    let mut at = route_home(name, size)
+    while let Some(entry) = a.routes[at] {
+        if router.same_route(entry.name, name) {
+            break
+        }
+        at = (at + 1) % size
+    }
+    at
 }
 
-fn grant_route(mut a: Admission, name: router.RouteName, request: bool, upgrade: bool) {
-    map.update_or_insert(
-        mut a.routes,
-        route_key(name),
-        ActiveRoute(requests: 0, upgrades: 0),
-        fn(mut counts: ActiveRoute) {
-            if request {
-                counts.requests += 1
-            }
-            if upgrade {
-                counts.upgrades += 1
-            }
-        },
-    )
+fn grant_route(
+    mut a: Admission,
+    at: u64,
+    name: Arc[router.RouteName],
+    request: bool,
+    upgrade: bool,
+) noalloc {
+    if let Some(mut counts) = a.routes[at] {
+        if request {
+            counts.requests += 1
+        }
+        if upgrade {
+            counts.upgrades += 1
+        }
+    } else {
+        a.routes[at] = Some(ActiveRoute(
+            name: arc.share(name),
+            requests: if request {
+                1
+            } else {
+                0
+            },
+            upgrades: if upgrade {
+                1
+            } else {
+                0
+            },
+        ))
+    }
 }
 
-fn release_route(mut a: Admission, name: router.RouteName, upgrade: bool) {
-    let key = route_key(name)
-    let empty = map.update(
-        mut a.routes,
-        key,
-        fn(mut counts: ActiveRoute) -> bool {
-            counts.requests -= 1
-            if upgrade {
-                counts.upgrades -= 1
-            }
-            counts.requests == 0
-        },
-    )
-    if empty == Some(true) {
-        let _ = map.remove(mut a.routes, key)
+fn release_route(mut a: Admission, name: router.RouteName, upgrade: bool) noalloc {
+    let mut gap = active_route(a, name)
+    if let Some(mut counts) = a.routes[gap] {
+        counts.requests -= 1
+        if upgrade {
+            counts.upgrades -= 1
+        }
+        if counts.requests != 0 {
+            return
+        }
+    } else {
+        return
+    }
+    a.routes[gap] = None
+    let size = list.len(a.routes)
+    let mut at = (gap + 1) % size
+    while let Some(entry) = a.routes[at] {
+        let home = route_home(entry.name, size)
+        if (gap + size - home) % size < (at + size - home) % size {
+            list.swap(mut a.routes, at, gap)
+            gap = at
+        }
+        at = (at + 1) % size
     }
 }
 
@@ -3018,15 +3047,19 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         1u64,
     )
     let (done_tx, done_rx): (Sender[ChildSlot], Receiver[ChildSlot]) = channel.new(done_cap)
+    let capacity = route_entries(settings)
+    let mut routes: List[Option[ActiveRoute]] = list.with_capacity(capacity)
+    for _ in 0 .. capacity {
+        list.push(mut routes, None)
+    }
     let mut admission = Admission(
         active_reads: 0,
-        routes: map.new(),
+        routes: take routes,
         upgrade_slots,
         waiting: new_wait_queue(http_slots),
     )
     map.reserve(mut admission.waiting.sources, index_entries(http_slots))
     map.reserve(mut admission.waiting.queues, index_entries(http_slots))
-    map.reserve(mut admission.routes, route_entries(settings))
     let slot_wait_ms = order.max(1u64, order.min(SLOT_WAIT_MS, settings.refuse_ms / 5))
     let mut rested: List[Option[E]] = list.new()
     let mut parked_rx: Option[Receiver[(u64, E)]] = None
@@ -3819,9 +3852,15 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 )
             },
             Claim(slot, ticket, take route, max, take maybe_reply) => {
-                let available = match (view route, max) {
-                    (Some(name), Some(n)) => active_route(admission, name).requests < n,
-                    _ => true,
+                let (at, available) = if let Some(name) = route {
+                    let i = active_route(admission, name)
+                    let used = match admission.routes[i] {
+                        Some(counts) => counts.requests,
+                        None => 0,
+                    }
+                    (i, option.is_none(max) || used < option.unwrap(max))
+                } else {
+                    (0, true)
                 }
                 let open = match http_seats.connections(group.seats)[slot] {
                     Some(s) => !stopping && s.phase == Serving,
@@ -3855,7 +3894,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 current.active = true
                                 if granted == Granted && option.is_some(claimed) {
                                     if let Some(name) = claimed {
-                                        grant_route(mut admission, name, true, false)
+                                        grant_route(mut admission, at, name, true, false)
                                     }
                                     current.route = replace(mut claimed, None)
                                 }
@@ -3893,8 +3932,13 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             },
             PromoteUpgrade(take request) => {
+                let at = active_route(admission, request.route.name)
+                let upgrades = match admission.routes[at] {
+                    Some(counts) => counts.upgrades,
+                    None => 0,
+                }
                 let full_route = match request.route.upgrades_max {
-                    Some(max) => active_route(admission, request.route.name).upgrades >= max,
+                    Some(max) => upgrades >= max,
                     None => false,
                 }
                 if stopping
@@ -3930,7 +3974,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         take request,
                     )
                     if generation != before {
-                        grant_route(mut admission, name, !counted, true)
+                        grant_route(mut admission, at, name, !counted, true)
                     }
                 }
             },
@@ -3963,7 +4007,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         take request,
                     )
                     if generation != before {
-                        grant_route(mut admission, name, !counted, false)
+                        let at = active_route(admission, name)
+                        grant_route(mut admission, at, name, !counted, false)
                     }
                 }
             },
