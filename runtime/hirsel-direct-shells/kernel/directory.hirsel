@@ -6,30 +6,34 @@ type FoundDir {
 }
 
 @private_kernel
-fn dir_slot(ctx: u64, key: u64, out: u64) -> u64 noalloc {
+fn dir_slot(ctx: u64, key: u64, out: u64, op: u64) -> u64 noalloc {
     let root = rt.borrow(DirectContext, ctx).root
     let mutex = root + rt.offset_of(DirectContext, providers_lock)
     lock(mutex)
-    let mut at = rt.load64(dir_ports(root))
-    let mut found = 0
-    while at != 0 && found == 0 {
-        let p = at - rt.offset_of(DirPort, dir_next)
-        let table = rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table))
-        let mut i = 0
-        while i < table.extent_bytes && found == 0 {
-            let slot = table.slots + i
-            if rt.load64(slot) == key {
-                hold_cell(p)
-                rt.store64(out, p)
-                rt.copy(out + rt.offset_of(FoundDir, handle), slot, bytes[DirHandle])
-                found = slot
-            }
-            i = i + bytes[DirHandle]
+    let found = hirsel_core_index_get(hirsel_core_dir_index(ctx), key, out)
+    if found != 0 {
+        hold_cell(rt.load64(out))
+        rt.copy(out + rt.offset_of(FoundDir, handle), found, bytes[DirHandle])
+        // Claim the slot for Close or Released before another lookup can find it.
+        if op == 20 || (op == 18 && rt.borrow(DirHandle, found).kind == 6) {
+            revoke_dir_key(ctx, found)
         }
-        at = rt.borrow(DirPort, p).dir_next
     }
     unlock(mutex)
     found
+}
+
+// The registry lock is held. Withdrawal may already have revoked the key.
+@private_kernel
+fn revoke_dir_key(ctx: u64, slot: u64) noalloc {
+    let handle = rt.borrow_mut(DirHandle, slot)
+    if handle.key != 0 {
+        let index = hirsel_core_dir_index(ctx)
+        if hirsel_core_index_get(index, handle.key, 0) != 0 {
+            hirsel_core_index_remove(index, handle.key)
+        }
+        handle.key = 0
+    }
 }
 
 @private_kernel
@@ -57,16 +61,14 @@ fn append_request(ctx: u64, p: u64, at: u64) noalloc {
 // A drop cannot wait for the server. Keep the peer id reserved until next
 // takes the notice, in the same FIFO as ordinary calls.
 @private_kernel
-fn release_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
+fn release_dir_slot(ctx: u64, port: u64, slot: u64, peer: u64) noalloc {
     if rt.atomic_load64(port + rt.offset_of(Cell, closed), Acquire) != 0 {
         retire_dir_slot(ctx, port, slot)
     } else {
-        let handle = rt.borrow_mut(DirHandle, slot)
-        handle.key = 0
         let at = block(ctx, 0, bytes[RequestRow], 8, 0)
         rt.zero(at, bytes[RequestRow])
         rt.store64(at + 16, 20)
-        rt.store64(at + 24, handle.peer)
+        rt.store64(at + 24, peer)
         stage_notice(at, 5u8, dst_dir_slot(), slot)
         if rt.borrow(DirectContext, ctx).test_run != 0 {
             test_port_issue(ctx, port, at, 0, 0)
@@ -88,9 +90,10 @@ fn retire_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
 @private_kernel
 fn drop_dir_handle(ctx: u64, key: u64) noalloc {
     let found = rt.stack_alloc(bytes[FoundDir], 8)
-    let slot = dir_slot(ctx, key, found)
+    let slot = dir_slot(ctx, key, found, 20)
     if slot != 0 {
-        release_dir_slot(ctx, rt.load64(found), slot)
+        let handle = rt.borrow(DirHandle, found + rt.offset_of(FoundDir, handle))
+        release_dir_slot(ctx, rt.load64(found), slot, handle.peer)
         hirsel_core_provider_unpin(rt.load64(found))
     }
 }
@@ -138,7 +141,7 @@ fn dir_target(ctx: u64, id: u64) -> DirTarget noalloc {
         }
     } else if key >> 63 != 0 {
         let found = rt.stack_alloc(bytes[FoundDir], 8)
-        gone = dir_slot(ctx, key, found) == 0
+        gone = dir_slot(ctx, key, found, 0) == 0
         if !gone {
             let h = rt.borrow(DirHandle, found + rt.offset_of(FoundDir, handle))
             if h.kind == 7 {
@@ -292,7 +295,7 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
     }
     if key >> 63 != 0 {
         let found = rt.stack_alloc(bytes[FoundDir], 8)
-        let slot = dir_slot(ctx, key, found)
+        let slot = dir_slot(ctx, key, found, op)
         if slot == 0 {
             // No server is left to take the close.
             status = if op == 18 {
@@ -301,10 +304,10 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
                 bounds(ctx, site)
             }
         } else {
-            let handle = rt.borrow_mut(DirHandle, slot)
+            let handle = rt.borrow(DirHandle, found + rt.offset_of(FoundDir, handle))
             let port = rt.load64(found)
             if rt.atomic_load64(port + rt.offset_of(Cell, closed), Acquire) != 0 {
-                if op == 18 {
+                if op == 18 && handle.kind == 6 {
                     retire_dir_slot(ctx, port, slot)
                 }
             } else if handle.kind
@@ -346,13 +349,10 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
                     status = 0u8
                 } else {
                     rt.store64(words + 8, handle.peer)
-                    if op == 18 {
-                        handle.key = 0
-                    }
                     status = serve_request(ctx, port, 5, words, fields, reply, 0, 0, site)
                     if op == 18 {
                         if rt.load64(reply + 40) == 0 {
-                            release_dir_slot(ctx, port, slot)
+                            release_dir_slot(ctx, port, slot, handle.peer)
                         } else {
                             retire_dir_slot(ctx, port, slot)
                         }

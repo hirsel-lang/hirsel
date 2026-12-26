@@ -11,7 +11,9 @@ extern fn hirsel_core_cancel_visible(ctx: u64) -> u8 noalloc
 extern fn hirsel_core_call_wake(waiter: u64, word: u64) noalloc
 extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
 extern fn hirsel_core_index_lock(slot: u64, mutex: u64, extra: u64) noalloc
+extern fn hirsel_core_index_add(slot: u64, key: u64, value: u64, owner: u64) noalloc
 extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc
 extern fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc
 extern fn hirsel_core_call_index(ctx: u64) -> u64 noalloc
+extern fn hirsel_core_dir_index(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_provider_locked(ctx: u64, handle: u64) -> u64 noalloc

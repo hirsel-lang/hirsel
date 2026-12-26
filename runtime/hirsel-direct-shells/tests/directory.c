@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,6 +31,10 @@ typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
 typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
 typedef struct { Word kind, available; } Pair;
+typedef struct { Word ptr, requested, available; } Allocation;
+extern Allocation hirsel_core_limit_enter(Word, Word);
+extern void hirsel_core_limit_exit(Word);
+extern Pair hirsel_core_test_index_probes(Word, Word);
 extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
 extern Channel hirsel_core_conn_new(Word, Word, Word, Word *, Word, Word);
 extern Pair hirsel_core_conn_receive(Word, Word, Word *, Word, bool);
@@ -500,6 +505,103 @@ static Word helper(Word ctx, Word input, Body body) {
     return r.task;
 }
 
+enum { WithdrawRounds = 256 };
+typedef struct { pthread_barrier_t ready; Word port; } DirRace;
+
+static void meet(DirRace *race) {
+    int rc = pthread_barrier_wait(&race->ready);
+    assert(!rc || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static uint8_t close_or_drop(Word ctx, Word *result, Word *input) {
+    DirRace *race = (DirRace *)*input;
+    Buffer name = {"x", 1, 0};
+    for (Word i = 0; i < WithdrawRounds; ++i) {
+        meet(race);
+        Word file = ok(hirsel_core_host_op(ctx, 0, race->port, &name, 0, 0));
+        assert(file);
+        meet(race);
+        if (i & 1) {
+            hirsel_core_hostfile_drop(ctx, file);
+        } else {
+            Outcome r = hirsel_core_host_op(ctx, 3, file, NULL, 0, 0);
+            if (r.status) gone(ctx, r);
+            else assert(i % 4 == 2 && (!r.error || r.error == 4));
+        }
+        meet(race);
+        gone(ctx, hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
+        hirsel_core_hostfile_drop(ctx, file);
+    }
+    *result = WithdrawRounds;
+    return 0;
+}
+
+// Keep the client in a different unit, outside the provider's limit. Alternate
+// withdrawal with a held Close/Released and a race from the same barrier.
+static void withdraw_dir(Word ctx) {
+    DirRace race;
+    assert(!pthread_barrier_init(&race.ready, NULL, 2));
+    Word task = helper(ctx, (Word)&race, close_or_drop);
+    for (Word i = 0; i < WithdrawRounds; ++i) {
+        assert(hirsel_core_limit_enter(ctx, 4096).ptr);
+        race.port = ok(hirsel_core_provide_dir(ctx, 32, 0));
+        meet(&race);
+        reply(ctx, race.port, request(ctx, race.port, 0, 0, 1, 0), 6, 42, 0, 0);
+        meet(&race);
+        if (i % 4 < 2) request(ctx, race.port, i & 1 ? 20 : 18, 42, 0, 0);
+        hirsel_core_limit_exit(ctx);
+        meet(&race);
+    }
+    Word result;
+    Join joined = hirsel_core_join(ctx, task, &result, 1);
+    assert(!joined.status && !joined.kind && result == WithdrawRounds);
+    assert(!pthread_barrier_destroy(&race.ready));
+}
+
+enum { Opened = 512 };
+
+static uint8_t opening_server(Word ctx, Word *result, Word *input) {
+    reply(ctx, *input, request(ctx, *input, 0, 0, 1, 0), 6, Opened + 1, 0, 0);
+    for (Word i = 1; i <= Opened; ++i) reply(ctx, *input, request(ctx, *input, 1, 0, 1, 0), 7, i, 0, 0);
+    *result = 1;
+    return 0;
+}
+
+static void indexed(Word ctx, Word count) {
+    Pair cost = hirsel_core_test_index_probes(ctx, 4);
+    assert(cost.kind == count && cost.available <= 3 * count);
+}
+
+// The first slot holds the File, so closing it on the sealed port moves every
+// opened Dir. Each id must still reach its own row.
+static void moved_dirs(Word ctx) {
+    static Word dirs[Opened];
+    Word before = hirsel_core_test_index_probes(ctx, 4).kind, value = 0;
+    Outcome port = hirsel_core_provide_dir(ctx, 32 * (Opened + 1), 0);
+    Word task = spawn(ctx, port.written, opening_server);
+    Buffer name = {"x", 1, 0};
+    Word file = ok(hirsel_core_host_op(ctx, 0, ok(port), &name, 0, 0));
+    for (Word i = 0; i < Opened; ++i) dirs[i] = ok(hirsel_core_host_op(ctx, 43, port.value, &name, 0, 0));
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && value == 1);
+    indexed(ctx, before + Opened + 1);
+    hirsel_core_hostfile_drop(ctx, port.written);
+    hirsel_core_hostfile_drop(ctx, file);
+    indexed(ctx, before + Opened);
+    // Take the retired slots, so a stale entry reads another port's empty rows.
+    Outcome reuse = hirsel_core_provide_dir(ctx, 32 * (Opened + 1), 0);
+    ok(reuse);
+    for (Word i = 0; i < Opened; ++i) {
+        Word dir = dirs[i * 73 % Opened];
+        Outcome r = hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0).outcome;
+        assert(!r.status && r.error == 4);
+        hirsel_core_hostfile_drop(ctx, dir);
+        gone(ctx, hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0).outcome);
+    }
+    hirsel_core_hostfile_drop(ctx, reuse.written);
+    assert(hirsel_core_test_index_probes(ctx, 4).kind == before);
+}
+
 static void cross_unit_dir(Word ctx) {
     Outcome dir = hirsel_core_provide_dir(ctx, 65536, 0);
     assert(ok(dir) && dir.written);
@@ -852,6 +954,8 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     for (fault = 0; fault <= 6; fault++) rejected(ctx, &target);
     preempted_client(ctx, &target);
     cross_unit_dir(ctx);
+    withdraw_dir(ctx);
+    moved_dirs(ctx);
     return 0;
 }
 

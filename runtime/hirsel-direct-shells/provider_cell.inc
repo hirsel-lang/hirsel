@@ -18,7 +18,7 @@
 // Per-kind allocation sizes:
 //   TerminalPort (kind 8/9): 96 bytes  (Cell + window)
 //   ExecPort     (kind 7):   112 bytes (Cell + SlotTable)
-//   DirPort      (kind 5):   136 bytes (Cell + SlotTable + dir dlist + dir_rights)
+//   DirPort      (kind 5):   120 bytes (Cell + SlotTable + dir_rights)
 //   NetPort      (kind 6):   184 bytes (Cell + SlotTable + inline 72-byte NetDenials)
 struct SlotTable {
     slots: u64,
@@ -58,8 +58,6 @@ struct ExecPort {
 struct DirPort {
     base: Cell,
     table: SlotTable,
-    dir_next: u64,
-    dir_prev: u64,
     dir_rights: u64,
 }
 
