@@ -47,6 +47,12 @@ QUIC can acknowledge it. The transfer must still finish with all bytes intact. T
 client must record zero drops. Each cell's direction, profile, drop count, verdict and evidence
 go to `interop/matrix.json` in the work directory.
 
+The runner's container names and subnets are fixed, so one host runs one cell at a time. Each cell
+ends with `docker compose down`, and starts by removing what a killed run left: exited `sim`,
+`server` and `client` containers and unused `leftnet` and `rightnet` networks, from any checkout's
+runner. It stops running containers only when they came from its own work directory. A cell fails
+when it finds another run's containers running.
+
 ## How h3spec passes
 
 h3spec's own summary line is the oracle for its case lines: the gate refuses output whose counts
@@ -83,7 +89,7 @@ The gate spawns these external programs through an Exec policy, one profile each
 | `hirsel` | the CLI | none |
 | `endpoint` | GNU `env` | runs only the two endpoint paths the gate builds |
 | `identity` | the Go oracle `tools/tests/_support/identity.go` | `cert-ed25519` only |
-| `docker` | docker | `build`; `interop` adds `version`, `pull`, `image inspect`, `ps`, `compose` |
+| `docker` | docker | `build`; `interop` adds `version`, `pull`, `image inspect`, `ps`, `rm`, `network ls`, `network rm`, `compose` |
 | `git` | git | `rev-parse HEAD` and `archive -o` of the runner checkout |
 | `tar` | tar | `-xf` of that archive |
 | `tshark` | tshark >= 4.5 | `--version` and `-n -r` trace reads |

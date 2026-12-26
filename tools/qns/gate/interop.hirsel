@@ -690,6 +690,75 @@ fn client_evidence(log: String, role: Role) -> Result[u64, String] {
     Ok(dropped)
 }
 
+/// Rows of `docker ps` that hold a name the upstream runner needs, as
+/// (container ID, whether to force its removal).
+fn leftovers(rows: String, own: String) -> Result[List[(String, bool)], String] {
+    let mut out: List[(String, bool)] = list.new()
+    for line in lines(rows) {
+        let cols = split(line, "\t")
+        if list.len(cols) != 4 {
+            return Error("docker ps printed \(list.len(cols)) of 4 fields")
+        }
+        if cols[1] != "sim" && cols[1] != "server" && cols[1] != "client" {
+            continue
+        }
+        let mut qns = false
+        for network in split(clone(cols[2]), ",") {
+            if string.ends_with(network, "_leftnet") || string.ends_with(network, "_rightnet") {
+                qns = true
+            }
+        }
+        if !qns {
+            return Error("container \(cols[1]) does not belong to a QNS run")
+        }
+        list.push(mut out, (clone(cols[0]), cols[3] == own))
+    }
+    Ok(out)
+}
+
+/// Removes what an earlier run left when it was killed before its teardown. The
+/// runner's container names and subnets are fixed, so any leftover blocks a cell.
+/// A container started from this gate's own stage has lost its runner, since
+/// `stage` replaced that tree. Any other goes unforced: Docker refuses to remove
+/// a running container or a network in use, so another live run fails this cell.
+fn reclaim(g: Gate, stage: String) -> Result[(), String] waits {
+    let rows = must(
+        g,
+        "docker",
+        [
+            "ps",
+            "-a",
+            "--format",
+            "{{.ID}}\t{{.Names}}\t{{.Networks}}\t{{.Label \"com.docker.compose.project.working_dir\"}}",
+        ],
+        "work",
+        "",
+        60,
+    )?
+    for (id, force) in leftovers(rows, "\(g.dir)/\(stage)")? {
+        let argv: List[String] = if force {
+            ["rm", "-f", clone(id)]
+        } else {
+            ["rm", clone(id)]
+        }
+        let _ = must(g, "docker", argv, "work", "", 60)?
+    }
+    for name in ["leftnet", "rightnet"] {
+        let ids = must(
+            g,
+            "docker",
+            ["network", "ls", "-q", "--filter", "label=com.docker.compose.network=\(name)"],
+            "work",
+            "",
+            60,
+        )?
+        for id in lines(ids) {
+            let _ = must(g, "docker", ["network", "rm", string.from(id)], "work", "", 60)?
+        }
+    }
+    Ok(())
+}
+
 /// Runs one cell in the staged runner and judges it.
 fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String, compose: String) waits {
     let definition = if c.role == Serve {
@@ -716,23 +785,8 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String, comp
         c.reason = Some("could not pull the pinned \(c.peer) HTTP/3 image \(c.image)")
         return
     }
-    // The upstream runner names its containers explicitly. Refuse an occupied
-    // name before running so its docker cp cannot read another job's logs.
-    let names = match must(g, "docker", ["ps", "-a", "--format", "{{.Names}}"], "work", "", 60) {
-        Ok(n) => lines(n),
-        Error(m) => {
-            c.reason = Some(m)
-            return
-        },
-    }
-    let mut occupied: List[String] = list.new()
-    for n in ["client", "server", "sim"] {
-        if list.contains(names, n) {
-            list.push(mut occupied, string.from(n))
-        }
-    }
-    if !list.is_empty(occupied) {
-        c.reason = Some("QNS container names already in use: \(joined(occupied, ", "))")
+    if let Error(m) = reclaim(g, stage) {
+        c.reason = Some("cannot free the QNS containers and networks: \(m)")
         return
     }
     let (server, client) = parties(c.role, c.peer)
@@ -781,7 +835,7 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String, comp
     let teardown = run_env(
         g,
         "docker",
-        ["compose", "--env-file", "empty.env", "down"],
+        ["compose", "--env-file", "empty.env", "down", "--remove-orphans"],
         down,
         "work",
         clone(stage),
