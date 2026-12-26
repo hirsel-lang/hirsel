@@ -1904,3 +1904,262 @@ fn auto_vectorize_u8_and_i32_map_lanes_emit_packed_ops_and_match_scalar() {
         }
     }
 }
+
+const BYTE_PAIR: String =
+    #|fn count(xs: Bytes, a: u8, b: u8, seed: u64) -> u64 {
+    #|    let mut n = seed
+    #|    for x in xs {
+    #|        if x == a || x == b { n += 1 }
+    #|    }
+    #|    n
+    #|}
+    #|
+
+fn placed_loops(text: String) -> List[ir.Body] {
+    cost_bodies("\(text)\nfn main() -> u64 { 0 }\n")
+}
+
+fn lane_decision(raw: ir.Body, reason: String, packed: bool) -> ir.Body {
+    let b = auto_body(raw)
+    let Ok((take made, take notes)) = lower.noted_body(raw) else {
+        fail("invalid noted loop")
+    }
+    let noted = option.unwrap_or(take made, clone(raw))
+    assert(graph.print(b) == graph.print(noted))
+    let outcome = if packed {
+        "applied"
+    } else {
+        "missed"
+    }
+    let mut found = false
+    for d in notes.decisions {
+        if d.kind == "direct_vectorize" {
+            assert(
+                !found
+                    && d.reason == reason
+                    && d.outcome == outcome, "expected \(reason), got \(d.reason) at \(d.place)",
+            )
+            assert(d.place != 0 && d.pass == "loops")
+            found = true
+        }
+    }
+    assert(found && (b.packed.len != 0) == packed, "missing \(reason)\n\(graph.print(b))")
+    b
+}
+
+fn pair_result(link: layout.Link, heap: List[u64], args: List[u64]) -> (u64, u64, Bytes) {
+    pair_load(link, heap, [], args)
+}
+
+fn pair_load(
+    link: layout.Link,
+    heap: List[u64],
+    data: Bytes,
+    args: List[u64],
+) -> (u64, u64, Bytes) {
+    let mut c = cpu(link.image, heap, data, link.starts[0], args, 1000, 256)
+    let x = returned(execute_cpu(mut c))
+    if x[1] == 0 {
+        return (x[0], 0, [])
+    }
+    (0, x[1] & 255, place_text(link.image, x[1] >> 8))
+}
+
+@test
+fn byte_pair_count_matches_scalar() {
+    let raw = placed_loops(BYTE_PAIR)
+    let body = lane_decision(raw[0], "byte_pair_count", true)
+    assert(packs(body, machine.PackEqI8) > 0 && packs(body, machine.PackOr) > 0)
+    assert(packs(body, machine.PackSubI8) > 0 && packs(body, machine.PackSadI8) > 0)
+    let packed = lane_image(body)
+    let scalar = lane_image(raw[0])
+    for offset in 0u64 .. 32 {
+        for k in 0u64 .. 259 {
+            let n = if k < 256 {
+                k
+            } else {
+                32639 + k - 256
+            }
+            for (
+                word,
+                a,
+                b,
+            ) in [
+                (0x0aff0d170a0d0080u64, 10u64, 13u64),
+                (0x0aff0d170a0d0080u64, 255u64, 255u64),
+                (0x0a0a0a0a0a0a0a0au64, 10u64, 10u64),
+            ] {
+                let size = (n + offset + 31) / 32 * 32
+                let mut data: Bytes = list.with_capacity(size)
+                let mut want = 7u64
+                for i in 0u64 .. size {
+                    let shift = if a == 10 && a == b {
+                        0u64
+                    } else {
+                        i / 19 % 5
+                    }
+                    let x = ((word >> (8 * (i % 8))) & 255) ^ shift
+                    list.push(mut data, int.truncate(x))
+                    if i >= offset && i < offset + n && (x == a || x == b) {
+                        want += 1
+                    }
+                }
+                let heap: List[u64] = [native.STATE - size + offset, n]
+                let args: List[u64] = [HEAP, a, b, 7]
+                let got = pair_load(packed, heap, data, args)
+                if got.0 != want || got.1 != 0 {
+                    fail(
+                        "offset \(offset) len \(n) needles \(a), \(b) expected \(want), got \(got.0) status \(got.1)",
+                    )
+                }
+                // Carry the seed between slices within the scalar CPU model's instruction budget.
+                let mut start = 0u64
+                let mut seed = 7u64
+                loop {
+                    let len = if n - start > 4096 {
+                        4096u64
+                    } else {
+                        n - start
+                    }
+                    let part = pair_load(scalar, [heap[0] + start, len], data, [HEAP, a, b, seed])
+                    assert(part.1 == 0)
+                    seed = part.0
+                    start += len
+                    if start == n {
+                        break
+                    }
+                }
+                assert(seed == got.0)
+            }
+        }
+    }
+    let mut heap: List[u64] = [HEAP + 16, 65409]
+    list.fill(mut heap, 8177, 0x0d0a0a0d0a0d0d0a)
+    assert(pair_result(packed, heap, [HEAP, 10, 13, 0]) == (65409u64, 0u64, b""))
+    heap[1] = 257
+    for seed in [ALL - 257, ALL - 256, ALL - 128, ALL] {
+        for b in [10u64, 13u64, 0u64] {
+            let args: List[u64] = [HEAP, 10, b, seed]
+            let want = pair_result(scalar, heap, args)
+            assert(pair_result(packed, heap, args) == want)
+            if b == 13 {
+                assert((want.1 == OVER) == (seed > ALL - 257))
+            }
+        }
+    }
+}
+
+fn byte_pair_steps(b: ir.Body, steps: u64, windows: u64) -> (Option[List[u64]], u64, u64, u64) {
+    let mut vm = rn_vm()
+    let mut xs: Bytes = []
+    list.fill(mut xs, 257, 10)
+    let header = rn_make_bytes(mut vm, xs)
+    rn_store(mut vm, RN_WINDOW, steps)
+    rn_store(mut vm, RN_WINDOWS, windows)
+    rn_store(mut vm, RN_STEPS, steps)
+    let value = rn_exec(mut vm, [], b, [header, 10, 13, 7])
+    (take value, vm.status, rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+}
+
+@test
+fn byte_pair_task_keeps_interruption_checks() {
+    let plain = placed_loops(BYTE_PAIR)
+    let mut unmetered = clone(plain[0])
+    unmetered.task_base = lower.task_base(2)
+    let fast = lane_decision(unmetered, "byte_pair_count", true)
+    assert(fast.task_base == unmetered.task_base && count_task_ticks(fast) == 0)
+    let main = "fn main(tasks: Tasks) -> u64 waits { let _ = tasks\n count(b\"ab\", 10, 13, 0) }\n"
+    let raw = cost_bodies("\(BYTE_PAIR)\(main)")
+    assert(raw[0].task_base != 0)
+    let body = lane_decision(raw[0], "task_interruption_checks", false)
+    for (
+        steps,
+        windows,
+    ) in [(1u64, 0u64), (7u64, 3u64), (16u64, 32u64), (129u64, 1u64), (1024u64, 0u64)] {
+        let want = byte_pair_steps(raw[0], steps, windows)
+        assert(byte_pair_steps(body, steps, windows) == want)
+        if steps == 1 {
+            assert(want.1 != 0)
+        }
+        if steps == 1024 {
+            assert(want.0 == Some([264]) && want.1 == 0)
+        }
+    }
+}
+
+@test
+fn byte_pair_count_requires_both_hits_and_no_early_exit() {
+    let mut heap: List[u64] = [HEAP + 16, 257]
+    list.fill(mut heap, 33, 0x0a0d20225c002223)
+    for (
+        step,
+        why,
+    ) in [
+        ("if x == 10 || x == 13 { n += 1 }", "byte_pair_count"),
+        ("if x < 32 { return 999 }\nif x == 34 || x == 92 { n += 1 }", "early_exit"),
+        ("if x == 10 || x == 13 { return n }", "early_exit"),
+        ("if x == 10 || x == 13 { n += 1 }\nif x == 34 { return n }", "early_exit"),
+        ("if x == 10 || x == 13 { n += 2 }", "unproven_failure_check"),
+        ("if x == 10 || x == 13 { n += 1 } else { n = 0 }", "unproven_failure_check"),
+        (
+            "n = n / int.widen::[u8, u64](x)\nif x == 10 || x == 13 { n += 1 }",
+            "unsupported_body_operation",
+        ),
+    ] {
+        let raw = placed_loops(
+            "fn count(xs: Bytes) -> u64 {\nlet mut n = 0u64\nfor x in xs {\n\(step)\n}\nn\n}\n",
+        )
+        let b = lane_decision(raw[0], why, why == "byte_pair_count")
+        let want = pair_result(lane_image(raw[0]), heap, [HEAP])
+        assert(pair_result(lane_image(b), heap, [HEAP]) == want)
+    }
+}
+
+@test
+fn byte_pair_bounds_and_induction_step_match_scalar() {
+    let mut heap: List[u64] = [HEAP + 16, 257]
+    list.fill(mut heap, 33, 0x0a0d20225c002223)
+    for step in [1u64, 2u64] {
+        let source = "fn count(xs: Bytes, end: u64) -> u64 {\nlet mut n = 0u64\nlet mut i = 0u64\nwhile i < end {\nlet x = xs[i]\nif x == 10 || x == 13 { n += 1 }\ni += \(step)\n}\nn\n}\n"
+        let raw = placed_loops(source)
+        let why = if step == 1 {
+            "byte_pair_count"
+        } else {
+            "unsupported_induction_step"
+        }
+        let b = lane_decision(raw[0], why, step == 1)
+        let scalar = lane_image(raw[0])
+        let checked = lane_image(b)
+        for end in [0u64, 128u64, 257u64, 259u64, ALL] {
+            let want = pair_result(scalar, heap, [HEAP, end])
+            let got = pair_result(checked, heap, [HEAP, end])
+            assert(
+                got
+                    == want, "step \(step) end \(end) got \(got.0),\(got.1), expected \(want.0),\(want.1)",
+            )
+            assert((want.1 == int.widen(direct.cause_code(ir.Bounds))) == (end > 257))
+        }
+    }
+}
+
+@test
+fn wide_copy_fallback_does_not_report_a_scalar_loop() {
+    let source =
+        #|fn transfer(xs: Bytes, mut dst: Bytes, n: u64) {
+        #|    for i in 0u64 .. n { dst[i] = xs[i] }
+        #|}
+    let raw = placed_loops(source)
+    let Ok((Some(take b), take notes)) = lower.noted_body(raw[0]) else {
+        fail("missing wide copy")
+    }
+    assert(graph.print(b) == graph.print(auto_body(raw[0])))
+    for d in notes.decisions {
+        assert(d.kind != "direct_vectorize" || d.outcome != "missed", d.reason)
+    }
+    for op in b.insts {
+        if let ir.Store(value: x, ..) = op && machine.is_wide(b, x) {
+            return
+        }
+    }
+    fail("no wide store")
+}
