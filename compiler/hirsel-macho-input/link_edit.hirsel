@@ -499,7 +499,17 @@ fn signature_head(identifier: String) -> u64 {
     round_up(24 + 88 + string.byte_len(identifier) + 1, 16)
 }
 
+type Template: codec {
+    uuid: u64,
+    segments: List[(u64, u64, u64, u64)],
+    exports: Bytes,
+    pages: List[u64],
+}
+
 pub opaque type SavedMachoLink {
+    template: Template,
+    reused: bool,
+    rebuilt: u64,
     image: Bytes,
     identity: Bytes,
     limit: u64,
@@ -519,10 +529,13 @@ pub fn finish_link(take saved: SavedMachoLink) -> (Bytes, Bytes) {
 
 pub fn restore_link(take snapshot: Bytes) -> Option[SavedMachoLink] {
     let end = checked_length(snapshot)?
-    if end < 48 {
+    if end < 56 {
         return None
     }
-    let size = end - 48
+    let size: u64 = list.word_le(snapshot, end - 8)
+    if size > end - 56 {
+        return None
+    }
     let limit: u64 = list.word_le(snapshot, size)
     let slots: u64 = list.word_le(snapshot, size + 8)
     if limit > size
@@ -531,10 +544,20 @@ pub fn restore_link(take snapshot: Bytes) -> Option[SavedMachoLink] {
         || size - slots != 32 * (round_up(limit, SIGNED_PAGE) / SIGNED_PAGE) {
         return None
     }
-    let identity = clone(list.slice(snapshot, size + 16, end))
+    let identity = clone(list.slice(snapshot, size + 16, size + 48))
+    let codec: std.codec.Codec[Template] = std.codec.of()
+    let Ok(take template) = std.codec.decode(codec, list.slice(snapshot, size + 48, end - 8)) else {
+        return None
+    }
+    if list.len(template.pages) > limit / SIGNED_PAGE {
+        return None
+    }
     let mut image = take snapshot
     list.truncate(mut image, size)
     Some(SavedMachoLink(
+        template: take template,
+        reused: false,
+        rebuilt: 0,
         image: take image,
         identity: take identity,
         limit,
@@ -549,10 +572,16 @@ pub fn link_changes(saved: SavedMachoLink) -> (List[(u64, u64)], Bytes) {
     list.put_word_le(mut footer, saved.limit)
     list.put_word_le(mut footer, saved.slots)
     list.append(mut footer, saved.identity)
+    let codec: std.codec.Codec[Template] = std.codec.of()
+    result.unwrap(std.codec.encode(codec, mut footer, saved.template))
+    list.put_word_le(mut footer, list.len(saved.image))
     let mut check = std.check.start()
     std.check.add(mut check, saved.image, 0, list.len(saved.image))
     std.check.add(mut check, footer, 0, list.len(footer))
     list.put_word_le(mut footer, std.check.finish(check))
+    if !saved.reused {
+        return ([(0u64, list.len(saved.image))], take footer)
+    }
     let mut ranges: List[(u64, u64)] = []
     for page in saved.dirty {
         let start = page * SIGNED_PAGE
@@ -622,30 +651,6 @@ fn hash_slot(mut blob: Bytes, head: u64, image: Bytes, limit: u64, page: u64) {
     list.copy_from_slice(mut blob, head + 32 * page, inline.as_list(digest))
 }
 
-fn patch_pages(
-    mut old: Bytes,
-    mut blob: Bytes,
-    mut dirty: List[u64],
-    head: u64,
-    shared: u64,
-    uuid: u64,
-    offset: u64,
-    data: Bytes,
-) {
-    let end = offset + list.len(data)
-    for i in offset / SIGNED_PAGE .. round_up(end, SIGNED_PAGE) / SIGNED_PAGE {
-        let at = i * SIGNED_PAGE
-        let stop = order.min(end, at + SIGNED_PAGE)
-        let page = list.slice(data, at - offset, stop - offset)
-        if i < shared && (stop <= uuid || at >= uuid + 16) && list.slice(old, at, stop) == page {
-            continue
-        }
-        list.copy_from_slice(mut old, at, page)
-        hash_slot(mut blob, head, old, end, i)
-        list.push(mut dirty, i)
-    }
-}
-
 fn sign(
     take contents: Bytes,
     edit: Bytes,
@@ -653,44 +658,61 @@ fn sign(
     text: u64,
     program: bool,
     uuid: u64,
-    take previous: Option[SavedMachoLink],
+    take template: Template,
+    rebuild: List[bool],
+    prior: Option[(u64, u64)],
 ) -> SavedMachoLink {
-    let offset = list.len(contents)
+    let offset = list.len(rebuild) * SIGNED_PAGE
     let limit = offset + list.len(edit)
     let pages = round_up(limit, SIGNED_PAGE) / SIGNED_PAGE
     let mut blob = signature_header(identifier, text, program, limit, pages)
     let head = list.len(blob)
     let mut dirty: List[u64] = []
     let mut same_slots = false
-    let mut out = if let Some(
-        SavedMachoLink(image: take prior, limit: old_limit, slots: old_slots, ..),
-    ) = take previous {
-        let mut old = take prior
+    let mut out = take contents
+    let mut shared = 0u64
+    if let Some((old_limit, old_slots)) = prior {
         same_slots = old_limit == limit && old_slots == limit + head
-        let common = order.min(old_limit, limit)
-        let shared = if old_limit == limit {
+        shared = if old_limit == limit {
             pages
         } else {
-            common / SIGNED_PAGE
+            order.min(old_limit, limit) / SIGNED_PAGE
         }
-        list.append(mut blob, list.slice(old, old_slots, old_slots + 32 * shared))
-        list.fill(mut blob, 32 * (pages - shared), 0)
-        list.truncate(mut old, common)
-        if limit > common {
-            list.fill(mut old, limit - common, 0)
+        list.append(mut blob, list.slice(out, old_slots, old_slots + 32 * shared))
+    }
+    list.fill(mut blob, 32 * (pages - shared), 0)
+    let common = order.min(list.len(out), limit)
+    list.truncate(mut out, common)
+    list.reserve(mut out, limit - common + list.len(blob))
+    list.fill(mut out, limit - common, 0)
+    list.fill_slice(mut out, uuid, 16, 0)
+    let mut rebuilt = 0u64
+    for i in 0u64 .. pages {
+        let start = i * SIGNED_PAGE
+        let carries_uuid = start < uuid + 16 && start + SIGNED_PAGE > uuid
+        if i < list.len(rebuild) {
+            if rebuild[i] {
+                rebuilt += 1
+            } else if !carries_uuid {
+                continue
+            }
+        } else {
+            let stop = order.min(start + SIGNED_PAGE, limit)
+            let data = list.slice(edit, start - offset, stop - offset)
+            if i < shared && list.slice(out, start, stop) == data {
+                continue
+            }
+            list.copy_from_slice(mut out, start, data)
         }
-        patch_pages(mut old, mut blob, mut dirty, head, shared, uuid, 0, contents)
-        patch_pages(mut old, mut blob, mut dirty, head, shared, uuid, offset, edit)
-        take old
-    } else {
-        let mut unsigned = take contents
-        list.reserve(mut unsigned, list.len(edit) + head + 32 * pages)
-        list.append(mut unsigned, edit)
-        list.fill(mut blob, 32 * pages, 0)
-        for i in 0u64 .. pages {
-            hash_slot(mut blob, head, unsigned, limit, i)
+        let hash = std.sha256.hash(list.slice(out, start, order.min(start + SIGNED_PAGE, limit)))
+        let slot = head + 32 * i
+        if i < shared
+            && !carries_uuid
+            && list.slice(blob, slot, slot + 32) == inline.as_list(hash) {
+            continue
         }
-        take unsigned
+        list.copy_from_slice(mut blob, slot, inline.as_list(hash))
+        list.push(mut dirty, i)
     }
     let digest = std.sha256.hash(list.slice(blob, 24, list.len(blob)))
     list.copy_from_slice(mut out, uuid, list.slice(inline.as_list(digest), 0, 16))
@@ -701,6 +723,9 @@ fn sign(
     }
     list.append(mut out, blob)
     SavedMachoLink(
+        template: take template,
+        reused: option.is_some(prior),
+        rebuilt,
         image: take out,
         identity: clone(inline.as_list(digest)),
         limit,
@@ -740,7 +765,7 @@ fn write_commands(
         }
         let stored = round_up(r.file_end - r.start, PAGE)
         let offset = if stored == 0 {
-            list.len(image.out)
+            edits.rebase
         } else {
             r.start - image.base
         }
@@ -796,7 +821,7 @@ fn write_commands(
             }
         }
     }
-    let start = list.len(image.out)
+    let start = edits.rebase
     put_segment(
         mut out,
         b"__LINKEDIT",
@@ -924,6 +949,71 @@ fn write_commands(
     Ok((take head, uuid))
 }
 
+fn prepare_template(
+    mut image: Image,
+    rows: List[Extent],
+    size: u64,
+    start: u64,
+    uuid: u64,
+    take exported: Bytes,
+    keys: List[Bytes],
+    split: List[bool],
+    take previous: Option[SavedMachoLink],
+) -> (Template, List[bool], Option[(u64, u64)], u64) {
+    let pages = list.len(keys)
+    let mut template = Template(
+        uuid,
+        segments: [],
+        exports: take exported,
+        pages: list.with_capacity(pages),
+    )
+    let mut text = 0u64
+    for r in rows {
+        let stored = round_up(r.file_end - r.start, PAGE)
+        list.push(
+            mut template.segments,
+            (r.segment, r.start, round_up(r.end - r.start, PAGE), stored),
+        )
+        if r.segment == 0 {
+            text = stored
+        }
+    }
+    list.push(mut template.segments, (3u64, image.edit, round_up(size - start, PAGE), start))
+    for i in 0u64 .. pages {
+        let tag = if split[i] {
+            0u64
+        } else {
+            std.check.xxh3(keys[i], 0, list.len(keys[i]))
+        }
+        list.push(mut template.pages, tag)
+    }
+    let mut prior: Option[(u64, u64)] = None
+    let mut rebuild = list.filled(pages, true)
+    if let Some(take old) = take previous {
+        if old.template.uuid == uuid
+            && old.template.segments == template.segments
+            && old.template.exports == template.exports
+            && list.len(old.template.pages) == pages
+            && old.limit >= start {
+            for i in 0u64 .. pages {
+                rebuild[i] = template.pages[i] == 0 || template.pages[i] != old.template.pages[i]
+            }
+            prior = Some((old.limit, old.slots))
+            let SavedMachoLink(image: take prior_image, ..) = take old
+            image.out = take prior_image
+            for i in 0u64 .. pages {
+                if rebuild[i] {
+                    list.fill_slice(mut image.out, i * SIGNED_PAGE, SIGNED_PAGE, 0)
+                }
+            }
+        }
+    }
+    if option.is_none(prior) {
+        image.out = list.filled(start, 0)
+    }
+    (take template, take rebuild, prior, text)
+}
+
 fn write_image(
     mut l: Link,
     output: LinkOutput,
@@ -952,8 +1042,15 @@ fn write_image(
         functions: [],
     )
     let commands = commands_size(l, image.parts, output)
-    arrange(mut l, mut image, 32 + commands)?
-    write_contents(mut l, mut image)?
+    let (start, unwind_at, take unwind) = arrange(mut l, mut image, 32 + commands)?
+    let pages = start / SIGNED_PAGE
+    let mut keys: List[Bytes] = list.with_capacity(pages)
+    for _ in 0u64 .. pages {
+        list.push(mut keys, list.with_capacity(33))
+    }
+    let mut split = list.filled(pages, false)
+    let mut made: List[Generated] = [Generated(at: unwind_at, bytes: take unwind)]
+    plan_contents(mut l, mut image, mut made, mut keys, mut split)?
     let rows = extents(image)
     let first = if program {
         1u64
@@ -981,12 +1078,12 @@ fn write_image(
             byte_order(a.0, b.0)
         },
     )
-    let start = list.len(image.out)
     let mut edit: Bytes = rebase_info(mut image, rows, first)?
     let bind = start + list.len(edit)
     list.append(mut edit, bind_info(l, image, rows, first)?)
     let trie = start + list.len(edit)
-    list.append(mut edit, export_trie(exports))
+    let exported = export_trie(exports)
+    list.append(mut edit, exported)
     let starts = start + list.len(edit)
     list.append(mut edit, function_starts(mut image))
     let symbols = start + list.len(edit)
@@ -1033,13 +1130,27 @@ fn write_image(
     if list.len(head) != 32 + commands {
         return Error("load commands changed size")
     }
-    list.copy_from_slice(mut image.out, 0, head)
-    let out = replace(mut image.out, [])
-    let mut text = 0u64
-    for r in rows {
-        if r.segment == 0 {
-            text = round_up(r.file_end - r.start, PAGE)
-        }
+    list.push(mut made, Generated(at: 0, bytes: take head))
+    for block in made {
+        record_bytes(mut keys, block.at, block.bytes, 0, list.len(block.bytes), None)
     }
-    Ok(sign(take out, edit, identifier, text, program, uuid, take previous))
+    let (
+        take template,
+        take rebuild,
+        prior,
+        text,
+    ) = prepare_template(
+        mut image,
+        rows,
+        size,
+        start,
+        uuid,
+        take exported,
+        keys,
+        split,
+        take previous,
+    )
+    write_contents(mut l, mut image, made, rebuild)?
+    let out = replace(mut image.out, [])
+    Ok(sign(take out, edit, identifier, text, program, uuid, take template, rebuild, prior))
 }

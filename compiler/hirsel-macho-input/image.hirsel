@@ -200,7 +200,7 @@ fn address(l: Link, target: Place) -> Result[u64, String] {
     }
 }
 
-fn arrange(mut l: Link, mut image: Image, header: u64) -> Result[(), String] {
+fn arrange(mut l: Link, mut image: Image, header: u64) -> Result[(u64, u64, Bytes), String] {
     let mut at = image.base + header
     let mut unwind_at = 0u64
     let mut unwind_bytes: Bytes = []
@@ -251,11 +251,7 @@ fn arrange(mut l: Link, mut image: Image, header: u64) -> Result[(), String] {
         return Error("linked image is too large")
     }
     let file_size = round_up(end, PAGE) - image.base
-    image.out = list.filled(file_size, 0)
-    if !list.is_empty(unwind_bytes) {
-        list.copy_from_slice(mut image.out, unwind_at, unwind_bytes)
-    }
-    Ok(())
+    Ok((file_size, unwind_at, take unwind_bytes))
 }
 
 fn set_op(mut image: Image, at: u64, op: u64) {
@@ -348,10 +344,9 @@ fn put_data(mut l: Link, mut image: Image, id: u64, f: Fixup, at: u64) -> Result
         return Error("unsupported 32-bit pointer")
     }
     match f.target {
-        Import(import) => {
+        Import(_) => {
             writable_word(image, home, place)?
             list.set_word_le(mut image.out, at, 0u64)
-            list.push(mut image.binds, Bind(at: place, import: import, addend: f.addend))
         },
         Constant(value) => {
             list.set_word_le(mut image.out, at, int.wrapping_add(value, f.addend))
@@ -369,18 +364,25 @@ fn put_data(mut l: Link, mut image: Image, id: u64, f: Fixup, at: u64) -> Result
             }
             writable_word(image, home, place)?
             list.set_word_le(mut image.out, at, target)
-            list.push(mut image.rebases, place)
         },
     }
     Ok(())
 }
 
-fn relocate_piece(mut l: Link, mut image: Image, id: u64) -> Result[(), String] {
+fn relocate_piece(
+    mut l: Link,
+    mut image: Image,
+    id: u64,
+    rebuild: List[bool],
+) -> Result[(), String] {
     let base = l.pieces[id].addr - image.base
     let count = list.len(l.piece_fixups[id])
     for j in 0u64 .. count {
         let f = l.piece_fixups[id][j]
         let at = base + f.at
+        if !rebuild[at / SIGNED_PAGE] {
+            continue
+        }
         let place = image.base + at
         match f.kind {
             0 => put_data(mut l, mut image, id, f, at)?,
@@ -451,57 +453,243 @@ fn relocate_piece(mut l: Link, mut image: Image, id: u64) -> Result[(), String] 
     Ok(())
 }
 
-// Copies a section's bytes. A zero-filled one has none.
-fn place_contents(l: Link, mut image: Image, id: u64) -> Result[bool, String] {
-    let object = view l.objects[l.pieces[id].object]
-    let s = view object.file.sections[l.pieces[id].section]
-    if virtual_section(s.flags) {
-        if s.count != 0 {
-            return Error("\(object.name): zero-filled section has relocations")
-        }
-        return Ok(false)
-    }
-    list.copy_from_slice(
-        mut image.out,
-        l.pieces[id].addr - image.base,
-        list.slice(object.raw, s.offset, s.offset + s.size),
-    )
-    Ok(true)
+type Generated {
+    at: u64,
+    bytes: Bytes,
 }
 
-fn write_contents(mut l: Link, mut image: Image) -> Result[(), String] {
-    for id in 0u64 .. list.len(l.pieces) {
-        if !l.pieces[id].live {
-            continue
-        }
-        let object = l.pieces[id].object
-        if !place_contents(l, mut image, id)? {
-            continue
-        }
-        relocate_piece(mut l, mut image, id) ?=> |why| "\(l.objects[object].name): \(why)"
-    }
+fn make_tables(mut l: Link, mut image: Image, mut made: List[Generated]) -> Result[(), String] {
+    let mut stubs: Bytes = []
     for i in 0u64 .. list.len(l.stubs) {
-        let at = image.stubs - image.base + 12 * i
         let import = l.stubs[i]
         let slot = image.got + 8 * got_slot(mut l, Import(import))
-        let bits = page_bits(slot, image.base + at)?
-        set_op(mut image, at, 0x90000010 | bits)
-        set_op(mut image, at + 4, 0xf9400210 | (slot & 0xfff) >> 3 << 10)
-        set_op(mut image, at + 8, 0xd61f0200)
+        let bits = page_bits(slot, image.stubs + 12 * i)?
+        ar_word(mut stubs, 0x90000010 | bits)
+        ar_word(mut stubs, 0xf9400210 | (slot & 0xfff) >> 3 << 10)
+        ar_word(mut stubs, 0xd61f0200)
     }
+    if !list.is_empty(stubs) {
+        list.push(mut made, Generated(at: image.stubs - image.base, bytes: take stubs))
+    }
+    let mut got: Bytes = []
     for i in 0u64 .. list.len(l.got) {
         let place = image.got + 8 * i
-        match l.got[i] {
-            Import(
-                import,
-            ) => list.push(mut image.binds, Bind(at: place, import: import, addend: 0)),
-            Constant(value) => list.set_word_le(mut image.out, place - image.base, value),
+        let value = match l.got[i] {
+            Import(import) => {
+                list.push(mut image.binds, Bind(at: place, import, addend: 0))
+                0u64
+            },
+            Constant(value) => value,
             At(_, _) => {
-                let target = address(l, l.got[i])?
-                list.set_word_le(mut image.out, place - image.base, target)
                 list.push(mut image.rebases, place)
+                address(l, l.got[i])?
             },
         }
+        list.put_word_le(mut got, value)
+    }
+    if !list.is_empty(got) {
+        list.push(mut made, Generated(at: image.got - image.base, bytes: take got))
+    }
+    Ok(())
+}
+
+fn record_target(mut key: Bytes, l: Link, image: Image, target: Place) -> Result[(), String] {
+    match target {
+        At(to, _) => {
+            list.push(mut key, 0)
+            list.put_word_le(mut key, address(l, target)?)
+            list.put_word_le(mut key, image.parts[l.pieces[to].home].flags)
+        },
+        Constant(value) => {
+            list.push(mut key, 1)
+            list.put_word_le(mut key, value)
+        },
+        Import(id) => {
+            list.push(mut key, 2)
+            list.put_word_le(mut key, id)
+        },
+    }
+    Ok(())
+}
+
+fn record_fixups(
+    l: Link,
+    mut image: Image,
+    id: u64,
+    mut keys: List[Bytes],
+    mut split: List[bool],
+) -> Result[(), String] {
+    let piece = l.pieces[id]
+    for f in l.piece_fixups[id] {
+        let place = piece.addr + f.at
+        let page = (place - image.base) / SIGNED_PAGE
+        let last = (
+            place -
+                image.base
+                + if f.wide {
+                    7u64
+                } else {
+                    3u64
+                }
+        )
+            / SIGNED_PAGE
+        if page != last {
+            split[page] = true
+            split[last] = true
+        }
+        let mut key = replace(mut keys[page], [])
+        list.push(mut key, 3)
+        list.put_word_le(mut key, place)
+        list.put_word_le(mut key, f.kind)
+        list.put_word_le(mut key, f.addend)
+        list.push(
+            mut key,
+            if f.wide {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        list.push(
+            mut key,
+            if f.pair {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        record_target(mut key, l, image, f.target)?
+        if f.pair {
+            record_target(mut key, l, image, f.less)?
+        } else if f.kind == 0 {
+            let home = view image.parts[piece.home]
+            list.put_word_le(mut key, home.segment)
+            list.put_word_le(mut key, home.flags)
+            list.put_word_le(mut key, home.addr)
+            list.put_word_le(mut key, image.threads)
+            match f.target {
+                Import(
+                    import,
+                ) => list.push(mut image.binds, Bind(at: place, import, addend: f.addend)),
+                At(to, _) => {
+                    let k = image.parts[l.pieces[to].home].flags & 255
+                    if k != 17 && k != 18 {
+                        list.push(mut image.rebases, place)
+                    }
+                },
+                _ => {},
+            }
+        } else if f.kind == 2 {
+            if let Import(import) = f.target {
+                list.put_word_le(mut key, image.stubs + 12 * map.get_or(l.stub_ids, import, 0))
+            }
+        } else if f.kind >= 5 && f.kind <= 7 {
+            list.put_word_le(mut key, image.got + 8 * map.get_or(l.got_ids, f.target, 0))
+        }
+        keys[page] = take key
+    }
+    Ok(())
+}
+
+fn record_bytes(
+    mut keys: List[Bytes],
+    at: u64,
+    raw: Bytes,
+    offset: u64,
+    size: u64,
+    archive_id: Option[u64],
+) {
+    if size == 0 {
+        return
+    }
+    for page in at / SIGNED_PAGE .. round_up(at + size, SIGNED_PAGE) / SIGNED_PAGE {
+        let start = order.max(at, page * SIGNED_PAGE)
+        let end = order.min(at + size, (page + 1) * SIGNED_PAGE)
+        let source = offset + start - at
+        if let Some(id) = archive_id {
+            list.push(mut keys[page], 1)
+            list.put_word_le(mut keys[page], id)
+            list.put_word_le(mut keys[page], source)
+        } else {
+            list.push(mut keys[page], 2)
+            list.put_word_le(mut keys[page], std.check.xxh3(raw, source, source + end - start))
+        }
+        list.put_word_le(mut keys[page], start)
+        list.put_word_le(mut keys[page], end)
+    }
+}
+
+fn plan_contents(
+    mut l: Link,
+    mut image: Image,
+    mut made: List[Generated],
+    mut keys: List[Bytes],
+    mut split: List[bool],
+) -> Result[(), String] {
+    for id in 0u64 .. list.len(l.pieces) {
+        let piece = l.pieces[id]
+        if !piece.live {
+            continue
+        }
+        let object = view l.objects[piece.object]
+        let s = view object.file.sections[piece.section]
+        if virtual_section(s.flags) {
+            if s.count != 0 {
+                return Error("\(object.name): zero-filled section has relocations")
+            }
+            continue
+        }
+        record_bytes(
+            mut keys,
+            piece.addr - image.base,
+            object.raw,
+            s.offset,
+            s.size,
+            object.archive_id,
+        )
+        record_fixups(l, mut image, id, mut keys, mut split)?
+    }
+    make_tables(mut l, mut image, mut made)
+}
+
+fn copy_changed(mut out: Bytes, rebuild: List[bool], at: u64, raw: Bytes, offset: u64, size: u64) {
+    let mut start = at
+    while start < at + size {
+        let page = start / SIGNED_PAGE
+        let stop = order.min(at + size, (page + 1) * SIGNED_PAGE)
+        if rebuild[page] {
+            list.copy_from_slice(
+                mut out,
+                start,
+                list.slice(raw, offset + start - at, offset + stop - at),
+            )
+        }
+        start = stop
+    }
+}
+
+fn write_contents(
+    mut l: Link,
+    mut image: Image,
+    made: List[Generated],
+    rebuild: List[bool],
+) -> Result[(), String] {
+    for id in 0u64 .. list.len(l.pieces) {
+        let piece = l.pieces[id]
+        if !piece.live {
+            continue
+        }
+        let object = view l.objects[piece.object]
+        let s = view object.file.sections[piece.section]
+        if virtual_section(s.flags) {
+            continue
+        }
+        copy_changed(mut image.out, rebuild, piece.addr - image.base, object.raw, s.offset, s.size)
+        relocate_piece(mut l, mut image, id, rebuild)
+            ?=> |why| "\(l.objects[piece.object].name): \(why)"
+    }
+    for block in made {
+        copy_changed(mut image.out, rebuild, block.at, block.bytes, 0, list.len(block.bytes))
     }
     Ok(())
 }

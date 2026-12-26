@@ -874,15 +874,15 @@ fn malformed_archive_missing_nul_is_bounded_by_member_end() -> Result[(), String
     Ok(())
 }
 
-fn edited_program(size: u64, instruction: u32) -> Result[Bytes, String] {
+fn edited_program(size: u64, instruction: u32, data: u64) -> Result[Bytes, String] {
     let text = 32u64 + 72 + 160 + 24 + 24
-    let reloc = text + size + 8
+    let reloc = text + size + data
     let table = reloc + 16
     let mut raw: Bytes = []
     for n in [0xfeedfacfu64, 0x100000cu64, 0u64, 1u64, 3u64, text - 32, 0u64, 0u64] {
         ar_word(mut raw, n)
     }
-    put_segment(mut raw, b"", 0, size + 8, text, size + 8, 7, 2, 0)?
+    put_segment(mut raw, b"", 0, size + data, text, size + data, 7, 2, 0)?
     for (
         name,
         segment,
@@ -892,7 +892,7 @@ fn edited_program(size: u64, instruction: u32) -> Result[Bytes, String] {
         flags,
     ) in [
         (b"__text", b"__TEXT", 0u64, size, reloc, 0x80000400u64),
-        (b"__data", b"__DATA", size, 8u64, reloc + 8, 0x10000000u64),
+        (b"__data", b"__DATA", size, data, reloc + 8, 0x10000000u64),
     ] {
         set_name(mut raw, name)?
         set_name(mut raw, segment)?
@@ -912,7 +912,7 @@ fn edited_program(size: u64, instruction: u32) -> Result[Bytes, String] {
     ar_word(mut raw, 0x14000000)
     list.fill(mut raw, size - 4, 0)
     list.set_word_le(mut raw, text + 4096, instruction)
-    list.put_word_le(mut raw, 0u64)
+    list.fill(mut raw, data, 0)
     for n in [
         0u64,
         0x2d000001u64,
@@ -1075,7 +1075,9 @@ fn darwin_incremental_pages_match_cold_links_across_segment_moves() -> Result[()
         (26624u64, 0xd503201fu32, 0x8000u64),
         (8192u64, 0xd65f03c0u32, 0x4000u64),
     ] {
-        let objects: List[Member] = [Member(name: "program.o", object: edited_program(size, op)?)]
+        let objects: List[
+            Member,
+        ] = [Member(name: "program.o", object: edited_program(size, op, 8)?)]
         let (
             take cold,
             take digest,
@@ -1085,11 +1087,17 @@ fn darwin_incremental_pages_match_cold_links_across_segment_moves() -> Result[()
         assert(option.is_some(previous) == (step != 0))
         let saved = link_saved(mut inputs, mut runtime, output, "program", take previous)?
         assert(saved.image == cold && saved.identity == digest)
+        assert(saved.reused == (step == 1 || step == 2))
         if step == 1 {
+            assert(saved.rebuilt == 1)
             assert(saved.dirty == [0u64, 1u64])
         }
         if step == 2 {
+            assert(saved.rebuilt == 2)
             assert(saved.dirty == [0u64, 2u64, 12u64])
+        }
+        if !saved.reused {
+            assert(saved.rebuilt == list.len(saved.template.pages))
         }
         verify_signed_image(saved.image, saved.identity, text_end)?
         let (take changes, take footer) = link_changes(saved)
@@ -1135,5 +1143,132 @@ fn uuid_across_signed_pages_repairs_both_slots() -> Result[(), String] {
     assert(read32(cold, 4080) == 27 && read32(cold, 4084) == 24)
     assert(saved.dirty == [0u64, 1u64])
     assert(valid_program_signature(cold, saved.limit, 0x4000))
+    Ok(())
+}
+
+fn template_runtime(data: u64) -> Result[Bytes, String] {
+    let mut raw = edited_program(8192, 0xd503201f, data)?
+    let text = 312u64
+    list.set_word_le(mut raw, 164, 0u32)
+    list.set_word_le(mut raw, text, 0xd65f03c0u32)
+    let table = text + 8192 + data + 16
+    list.set_word_le(mut raw, table + 20, 0x10fu32)
+    list.copy_from_slice(mut raw, table + 33, b"_leaf")
+    bsd_archive([Member(name: "runtime.o", object: take raw)])
+}
+
+fn template_program(size: u64, value: u32) -> Result[LinkObjects, String] {
+    let mut raw = edited_program(size, 0x52800000 | value << 5, 8)?
+    let text = 312u64
+    list.set_word_le(mut raw, text, 0x14000400u32)
+    list.set_word_le(mut raw, text + 4100, 0x14000000u32)
+    list.set_word_le(mut raw, text + size + 8, 4100u32)
+    link_objects([Member(name: "program.o", object: take raw)])
+}
+
+@test
+fn prelinked_runtime_survives_edits_and_retargets_moved_code() -> Result[(), String] {
+    let mut runtime = parse_runtime(
+        [template_runtime(262144)?],
+        [bundle_stub("/usr/lib/libSystem.B.dylib", [])],
+    )?
+    let output = Executable("_main", [])
+    let mut prior: Option[SavedMachoLink] = None
+    for (
+        size,
+        value,
+        reuse,
+        rebuilt,
+        dirty,
+    ) in [
+        (8192u64, 17u32, false, 76u64, 77u64),
+        (8192u64, 23u32, true, 1u64, 2u64),
+        (8192u64, 23u32, true, 0u64, 1u64),
+        (10240u64, 29u32, true, 6u64, 6u64),
+        (8192u64, 17u32, true, 6u64, 6u64),
+        (26624u64, 31u32, false, 80u64, 81u64),
+    ] {
+        let mut inputs = template_program(size, value)?
+        let cold = link_saved(mut inputs, mut runtime, output, "program", None)?
+        let saved = link_saved(mut inputs, mut runtime, output, "program", take prior)?
+        assert(saved.image == cold.image && saved.identity == cold.identity)
+        assert(saved.reused == reuse && saved.rebuilt == rebuilt)
+        assert(list.len(saved.dirty) == dirty)
+        assert(signed_pages_match(saved.image, saved.limit, saved.slots))
+        if reuse {
+            assert(saved.rebuilt < cold.rebuilt && list.len(saved.dirty) < list.len(cold.dirty))
+        }
+        let (_, take footer) = link_changes(saved)
+        let (take image, _) = finish_link(take saved)
+        let mut snapshot = take image
+        list.append(mut snapshot, footer)
+        prior = restore_link(take snapshot)
+        assert(option.is_some(prior))
+    }
+    Ok(())
+}
+
+@test
+fn cached_pages_track_relocation_records_and_export_addresses() -> Result[(), String] {
+    let mut runtime = parse_runtime([template_runtime(8192)?], [])?
+    let mut prior: Option[SavedMachoLink] = None
+    for (
+        target,
+        addend,
+        entry,
+        reuse,
+    ) in [
+        (0u32, 0u64, 0u64, false),
+        (1u32, 0u64, 0u64, true),
+        (1u32, 24u64, 0u64, true),
+        (0u32, 24u64, 0u64, true),
+        (0u32, 24u64, 4u64, false),
+    ] {
+        let mut raw = edited_program(8192, 0xd65f03c0, 8)?
+        let data = 312u64 + 8192
+        list.set_word_le(mut raw, data, addend)
+        list.set_word_le(mut raw, data + 20, 0x0e000000u32 | target)
+        list.set_word_le(mut raw, data + 32, entry)
+        let mut inputs = link_objects([Member(name: "program.o", object: take raw)])?
+        let output = Executable("_main", [])
+        let cold = link_saved(mut inputs, mut runtime, output, "program", None)?
+        let saved = link_saved(mut inputs, mut runtime, output, "program", take prior)?
+        assert(
+            saved.reused == reuse && saved.image == cold.image && saved.identity == cold.identity,
+        )
+        if reuse {
+            assert(saved.rebuilt == 1 && saved.dirty == [0u64, 8u64])
+        }
+        prior = Some(take saved)
+    }
+    Ok(())
+}
+
+@test
+fn moving_an_unaligned_fixup_repairs_both_old_and_new_pages() -> Result[(), String] {
+    let mut runtime = parse_runtime([], [])?
+    let mut prior: Option[SavedMachoLink] = None
+    let mut target = 0x1234567834567890u64
+    for at in [4088u64, 4092u64, 4092u64, 4096u64, 8189u64, 0u64] {
+        let mut raw = edited_program(8192, 0xd65f03c0, 16384)?
+        let reloc = 312u64 + 8192 + 16384
+        let table = reloc + 16
+        list.set_word_le(mut raw, 164, 0u32)
+        list.set_word_le(mut raw, reloc + 8, int.narrow::[u64, u32](at))
+        list.set_word_le(mut raw, reloc + 12, 0x0e000001u32)
+        list.set_word_le(mut raw, table + 20, 3u32)
+        list.set_word_le(mut raw, table + 24, target)
+        let mut inputs = link_objects([Member(name: "program.o", object: take raw)])?
+        let output = Executable("_main", [])
+        let cold = link_saved(mut inputs, mut runtime, output, "program", None)?
+        let warm = link_saved(mut inputs, mut runtime, output, "program", take prior)?
+        assert(warm.image == cold.image && warm.identity == cold.identity)
+        assert(list.word_le::[u64](warm.image, PAGE + at) == target)
+        if at != 4088 {
+            assert(warm.reused && warm.rebuilt <= 3)
+        }
+        prior = Some(take warm)
+        target += 0x100000001
+    }
     Ok(())
 }
