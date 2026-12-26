@@ -12,6 +12,9 @@ const SWEEP_PUT_ROOM: u64 = 256
 
 const SWEEP_ASYNC_BATCH: u64 = 16
 
+// A sweep holds one LIST page of 1000 entries, whose keys may each be 1 KiB.
+const SWEEP_WORKER_BYTES: u64 = 2097152
+
 fn by_tombstone_due(_place: u64, row: TombstoneSweep) -> Result[u64, Capacity] {
     Ok(row.next_sweep_ms)
 }
@@ -52,7 +55,38 @@ type SweepDone: send {
     updates: List[(u64, TombstoneSweep)],
     cursor: Option[u64],
     spent_milli: u64,
-    swept: u64
+    swept: u64,
+    failures: SweepFailures
+}
+
+type SweepFailures: send {
+    failed: u64,
+    first: Option[String]
+}
+
+fn sweep_failures() -> SweepFailures {
+    SweepFailures(failed: 0, first: None)
+}
+
+fn sweep_failed(mut round: SweepFailures, place: u64, e: store.Error) {
+    // The removal's own finish has not passed its gate yet, so the sweep only waits.
+    if let Missing("finish_place_erase") = e {
+        return
+    }
+    round.failed += 1
+    if option.is_none(round.first) {
+        round.first = Some("place \(place) \(store.refusal_text(e))")
+    }
+}
+
+fn sweep_report(mut c: Control, round: SweepFailures) {
+    if let Some(first) = round.first {
+        platform.bucket_failed(
+            mut c.failures, "tombstone sweep (\(round.failed) failed, first \(first))",
+            0,
+            None,
+        )
+    }
 }
 
 type SweepWorker {
@@ -81,6 +115,7 @@ fn sweep_one_s3(
     initial: u64,
     period: u64,
     now_ms: u64,
+    mut failures: SweepFailures,
 ) -> (TombstoneSweep, u64, bool, u64) waits {
     let place_bucket = platform.fleet_place_bucket(root, place)
     let _ = s3.set_prefix(mut client, clone(place_bucket.prefix))
@@ -112,7 +147,10 @@ fn sweep_one_s3(
                     (doubled, doubled)
                 },
                 Ok(Debris) => (initial, initial),
-                Error(_) => (entry.interval_ms, initial),
+                Error(e) => {
+                    sweep_failed(mut failures, place, e)
+                    (entry.interval_ms, initial)
+                },
             }
         } else {
             listed = true
@@ -125,7 +163,10 @@ fn sweep_one_s3(
                     swept = true
                     (doubled, doubled)
                 },
-                Error(_) => (initial, initial),
+                Error(e) => {
+                    sweep_failed(mut failures, place, e)
+                    (initial, initial)
+                },
             }
         }
     }
@@ -158,6 +199,7 @@ fn sweep_worker_task(
         let mut cursor: Option[u64] = None
         let mut spent_milli = 0u64
         let mut swept = 0u64
+        let mut failures = sweep_failures()
         for item in items {
             if item.counted && tokens_milli < MILLI {
                 break
@@ -176,6 +218,7 @@ fn sweep_worker_task(
                 initial_ms,
                 period_ms,
                 now_ms,
+                mut failures,
             )
             let cost = int.saturating_mul(sent, MILLI)
             tokens_milli = int.saturating_sub(tokens_milli, cost)
@@ -186,7 +229,14 @@ fn sweep_worker_task(
                 cursor = Some(item.place)
             }
         }
-        let _ = channel.send(results, SweepDone(updates: take updates, cursor, spent_milli, swept))
+        let done = SweepDone(
+            updates: take updates,
+            cursor,
+            spent_milli,
+            swept,
+            failures: take failures,
+        )
+        let _ = channel.send(results, take done)
         if let Some(w) = view wake {
             // wake-only: the sweep result is already queued in results; a pending wake already wakes the loop
             let _ = channel.try_send(w, ())
@@ -279,7 +329,8 @@ fn sweep_row_bytes(row: TombstoneSweep) -> u64 {
 
 pub type SweepPass {
     listed: List[u64],
-    swept: u64
+    swept: u64,
+    failures: SweepFailures
 }
 
 // A ceiling that has not refilled yet starts empty: a restarted controller cannot know
@@ -347,9 +398,21 @@ pub fn tombstone_sweep_pass(
     mut db: store.Db,
     now_ms: u64,
 ) -> Result[SweepPass, MoveError] waits {
-    let mut pass = SweepPass(listed: list.new(), swept: 0u64)
+    let mut pass = SweepPass(listed: list.new(), swept: 0u64, failures: sweep_failures())
+    let ran = sweep_pass_into(mut c, mut db, mut pass, now_ms)
+    sweep_report(mut c, pass.failures)
+    ran?
+    Ok(take pass)
+}
+
+fn sweep_pass_into(
+    mut c: Control,
+    mut db: store.Db,
+    mut pass: SweepPass,
+    now_ms: u64,
+) -> Result[(), MoveError] waits {
     if option.is_none(c.heads.root) {
-        return Ok(take pass)
+        return Ok(())
     }
     let initial = std.order.max(c.tombstone_sweep_initial_ms, 1u64)
     let period = std.order.max(c.tombstone_sweep_period_ms, initial)
@@ -365,7 +428,7 @@ pub fn tombstone_sweep_pass(
     for (place, entry) in due {
         if !sweep_visit(mut c, mut db, mut pass, mut batch, place, entry, false, now_ms)? {
             sweep_commit(c, mut db, mut batch)?
-            return Ok(take pass)
+            return Ok(())
         }
     }
     let mut start = 0u64
@@ -384,7 +447,7 @@ pub fn tombstone_sweep_pass(
         k += 1u64
     }
     sweep_commit(c, mut db, mut batch)?
-    Ok(take pass)
+    Ok(())
 }
 
 type SweepBatch {
@@ -405,63 +468,35 @@ fn sweep_visit(
 ) -> Result[bool, MoveError] waits {
     let initial = std.order.max(c.tombstone_sweep_initial_ms, 1u64)
     let period = std.order.max(c.tombstone_sweep_period_ms, initial)
+    let Some(root) = clone(c.heads.root) else {
+        return Ok(false)
+    }
     let Some(take held) = take_turn_client(mut c, place) else {
         return Ok(false)
     }
     let mut client = take held
-    let (interval, delay) = if bucket_coords_of(s3.bucket_config(client)) != entry.namespace {
-        (entry.interval_ms, period)
-    } else {
-        let terminal = terminal_removal_of(
-            client,
-            entry.store,
-            entry.auth,
-            Some(clone(entry.pinned)),
-            None,
-            None,
-        )
-        let doubled = std.order.min(
-            std.order.max(int.saturating_mul(entry.interval_ms, 2u64), initial),
-            period,
-        )
-        if counted {
-            let (sent, probed) = store.probe_place_tombstone(mut client, terminal, HEAD_OP_MS)
-            c
-                .sweep
-                .tokens_milli = int.saturating_sub(
-                c.sweep.tokens_milli,
-                int.saturating_mul(sent, MILLI),
-            )
-            if sent != 0 {
-                list.push(mut pass.listed, place)
-            }
-            match probed {
-                Ok(Clean) => {
-                    pass.swept += 1u64
-                    (doubled, doubled)
-                },
-                Ok(Debris) => (initial, initial),
-                Error(_) => (entry.interval_ms, initial),
-            }
-        } else {
-            list.push(mut pass.listed, place)
-            match store.sweep_place_tombstone(mut client, terminal, HEAD_OP_MS) {
-                Ok(true) => {
-                    pass.swept += 1u64
-                    (initial, initial)
-                },
-                Ok(false) => {
-                    pass.swept += 1u64
-                    (doubled, doubled)
-                },
-                Error(_) => (initial, initial),
-            }
-        }
-    }
+    let (
+        take updated,
+        sent,
+        listed,
+        did,
+    ) = sweep_one_s3(
+        mut client,
+        root,
+        place,
+        entry,
+        counted,
+        initial,
+        period,
+        now_ms,
+        mut pass.failures,
+    )
     return_turn_client(mut c, take client)
-    let mut updated: TombstoneSweep = clone(entry)
-    updated.interval_ms = interval
-    updated.next_sweep_ms = int.saturating_add(now_ms, delay)
+    c.sweep.tokens_milli = int.saturating_sub(c.sweep.tokens_milli, int.saturating_mul(sent, MILLI))
+    pass.swept += did
+    if listed {
+        list.push(mut pass.listed, place)
+    }
     let encoded_bytes = sweep_row_bytes(updated)
     let limit = store.store_limits(db).frame - SWEEP_COMMIT_RESERVE
     if list.len(batch.updates) != 0u64
@@ -532,7 +567,10 @@ pub fn tombstone_sweep_pump(
             finished = Some(take done)
         }
     }
-    if let Some(SweepDone(updates: take updates, cursor, spent_milli, swept: did)) = take finished {
+    if let Some(
+        SweepDone(updates: take updates, cursor, spent_milli, swept: did, failures: take failures),
+    ) = take finished {
+        sweep_report(mut c, failures)
         c.sweep.tokens_milli = int.saturating_sub(c.sweep.tokens_milli, spent_milli)
         swept += did
         let limit = store.store_limits(db).frame - SWEEP_COMMIT_RESERVE
@@ -640,7 +678,7 @@ pub fn tombstone_sweep_pump(
         }
         let handle = task.spawn(
             tasks,
-            bytes HEAD_READER_BYTES,
+            bytes SWEEP_WORKER_BYTES,
             take root,
             take requests,
             take jobs_rx,
