@@ -50,15 +50,25 @@ pub type Op: send =
     Find(key: String, expected: Option[String], limit: u64)
     | Loaded(key: String, seal: String, body: Shared[Bytes])
     | Damaged(key: String, seal: String, size: u64)
-    | Fill(key: String, seal: String, body: Shared[Bytes], file: Option[String])
+    | Fill(key: String, seal: String, body: Shared[Bytes], file: Option[String], epoch: Option[u64])
     | Unwritable
     | Headed
     | Fetched(size: u64, missing: bool)
     | Refilled(u64)
     | Published(u64)
     | Served(String)
+    | Hold(String)
+    | Release(List[String])
+    | Claim(key: String, now_ms: u64, spare: bool)
+    | Settled(key: String, deleted: bool)
 
-pub type Found: send = Resident(Shared[Bytes]) | Stored(seal: String, size: u64) | Absent
+pub type Found: send =
+    Resident(Shared[Bytes])
+    | Stored(seal: String, size: u64, epoch: u64)
+    | Miss(u64)
+    | Absent
+    | Claimed
+    | Leaving
 
 pub type Ask: send {
     op: Op,
@@ -72,7 +82,15 @@ pub opaque type Cache {
     disk: Tier,
     writable: bool,
     stats: Stats,
+    unlisted: Map[String, u64],
+    held: Map[String, u64],
+    leaving: Option[String],
+    epoch: u64,
+    parked: List[(String, Sender[Found])],
 }
+
+// How long this process must have known a pack as unlisted before it may delete it.
+const SIGHTED_MS: u64 = 3600000
 
 fn empty() -> Traffic {
     Traffic(requests: 0, bytes: 0)
@@ -307,6 +325,11 @@ pub fn open(
             disk: take index,
             writable: true,
             stats: take initial,
+            unlisted: map.new(),
+            held: map.new(),
+            leaving: None,
+            epoch: 0,
+            parked: [],
         ),
         take lock,
     ))
@@ -375,6 +398,7 @@ pkg fn fill(
     key: String,
     digest: String,
     body: Shared[Bytes],
+    epoch: Option[u64],
     ask: scoped fn(take Op) -> Result[Found, u16] waits,
 ) -> Result[(), u16] waits {
     let size = list.len(body)
@@ -397,6 +421,7 @@ pkg fn fill(
         seal: "\(checksum(key,digest)):\(digest)",
         body: shared.share(body),
         file: take file,
+        epoch,
     ))?
     Ok(())
 }
@@ -426,14 +451,88 @@ fn find(mut c: Cache, key: String, expected: Option[String], limit: u64) -> Foun
         forget(mut c.ram, key)
         count(mut c.stats.ram_miss, 0)
         count(mut c.stats.disk_miss, 0)
-        return Absent
+        return Miss(c.epoch)
     }
     count(mut c.stats.ram_miss, 0)
     if let Some((size, _, take seal)) = metadata(c.disk, key) {
-        return Stored(seal: take seal, size)
+        return Stored(seal: take seal, size, epoch: c.epoch)
     }
     count(mut c.stats.disk_miss, 0)
+    Miss(c.epoch)
+}
+
+fn is_leaving(c: Cache, key: String) -> bool {
+    match view c.leaving {
+        Some(name) => name == key,
+        None => false,
+    }
+}
+
+// A writer that will store or list a pack keeps it from being deleted until it releases it, and
+// the pack has to be found unlisted anew.
+fn hold(mut c: Cache, take key: String) -> Found {
+    if is_leaving(c, key) {
+        return Leaving
+    }
+    let _ = map.remove(mut c.unlisted, key)
+    let count = option.unwrap_or(option.copied(map.get(c.held, key)), 0)
+    map.insert(mut c.held, take key, count + 1)
     Absent
+}
+
+fn release(mut c: Cache, keys: List[String]) {
+    for key in keys {
+        let count = option.unwrap_or(option.copied(map.get(c.held, key)), 0)
+        if count > 1 {
+            map.insert(mut c.held, clone(key), count - 1)
+        } else {
+            let _ = map.remove(mut c.held, key)
+        }
+    }
+}
+
+// Answers `Claimed` when the unlisted pack may be deleted from the origin now. Its cached copies
+// are gone by then, and no read already under way can bring one back.
+fn claim(mut c: Cache, take key: String, now_ms: u64, spare: bool) -> Found waits {
+    if option.is_some(c.leaving) || map.contains(c.held, key) {
+        return Absent
+    }
+    let Some(first) = option.copied(map.get(c.unlisted, key)) else {
+        if map.len(c.unlisted) < 100000 {
+            map.insert(mut c.unlisted, take key, now_ms)
+        }
+        return Absent
+    }
+    if !spare || now_ms < first || now_ms - first < SIGHTED_MS {
+        return Absent
+    }
+    if let Some((_, _, seal)) = metadata(c.disk, key) {
+        if result.is_err(remove(c.dir, "\(key).\(seal)")) {
+            c.writable = false
+            return Absent
+        }
+        forget(mut c.disk, key)
+    }
+    forget(mut c.ram, key)
+    c.leaving = Some(take key)
+    Claimed
+}
+
+/// Runs one step and answers it. A `Hold` on a pack being deleted is answered once that ends.
+pub fn attend(mut c: Cache, take op: Op, take reply: Sender[Found]) waits {
+    if let Hold(key) = view op {
+        if is_leaving(c, key) {
+            list.push(mut c.parked, (clone(key), take reply))
+            return
+        }
+    }
+    // log-only: the client may have gone.
+    let _ = channel.send(reply, apply(mut c, take op))
+    if option.is_none(c.leaving) {
+        while let Some((take key, take waiter)) = list.pop(mut c.parked) {
+            let _ = channel.send(waiter, hold(mut c, take key))
+        }
+    }
 }
 
 /// Runs one step in the task that owns the cache.
@@ -441,6 +540,9 @@ pub fn apply(mut c: Cache, take op: Op) -> Found waits {
     match take op {
         Find(key, expected, limit) => return find(mut c, key, expected, limit),
         Loaded(key, seal, body) => {
+            if !map.contains(c.disk.entries, key) {
+                return Absent
+            }
             let size = list.len(body)
             touch(mut c.disk, key)
             count(mut c.stats.disk, size)
@@ -460,7 +562,17 @@ pub fn apply(mut c: Cache, take op: Op) -> Found waits {
             }
             count(mut c.stats.disk_miss, 0)
         },
-        Fill(key, seal, body, file) => {
+        Fill(key, seal, body, file, epoch) => {
+            // A read started before a delete may finish after it. Discard its
+            // fill without retaining a tombstone for every deleted pack.
+            if is_leaving(c, key) || option.is_some(epoch) && epoch != Some(c.epoch) {
+                if let Some(name) = file {
+                    if result.is_err(remove(c.dir, name)) {
+                        c.writable = false
+                    }
+                }
+                return Absent
+            }
             remember(mut c.ram, key, seal, body)
             if let Some(name) = file {
                 if let Some((disk_seal, _)) = string.split_once(seal, ":") {
@@ -488,6 +600,16 @@ pub fn apply(mut c: Cache, take op: Op) -> Found waits {
         },
         Published(size) => count(mut c.stats.writes, size),
         Served(_) => (),
+        Hold(take key) => return hold(mut c, take key),
+        Release(keys) => release(mut c, keys),
+        Claim(take key, now_ms, spare) => return claim(mut c, take key, now_ms, spare),
+        Settled(key, deleted) => {
+            c.epoch += 1
+            c.leaving = None
+            if deleted {
+                let _ = map.remove(mut c.unlisted, key)
+            }
+        },
     }
     Absent
 }
@@ -516,11 +638,12 @@ pkg fn lookup(
     limit: u64,
     ask: scoped fn(take Op) -> Result[Found, u16] waits,
     prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
-) -> Result[Option[Shared[Bytes]], u16] waits {
-    let (seal, size) = match ask(Find(key: clone(key), expected: clone(expected), limit))? {
-        Resident(take body) => return Ok(Some(take body)),
-        Absent => return Ok(None),
-        Stored(take seal, size) => (take seal, size),
+) -> Result[(Option[Shared[Bytes]], u64), u16] waits {
+    let (seal, size, epoch) = match ask(Find(key: clone(key), expected: clone(expected), limit))? {
+        Resident(take body) => return Ok((Some(take body), 0)),
+        Miss(epoch) => return Ok((None, epoch)),
+        Absent | Claimed | Leaving => return Error(503),
+        Stored(take seal, size, epoch) => (take seal, size, epoch),
     }
     let mut data: Bytes = []
     if size <= limit
@@ -534,11 +657,16 @@ pkg fn lookup(
                 seal: "\(seal):\(digest)",
                 body: shared.share(body),
             ))?
-            return Ok(Some(take body))
+            return Ok((Some(take body), 0))
         }
     }
     let _ = ask(Damaged(key: clone(key), seal: clone(seal), size))?
-    Ok(None)
+    Ok((None, epoch))
+}
+
+// A removed file must stay removed after a crash before the origin loses the pack.
+pkg fn sync(v: View) -> Result[(), IoError] waits {
+    host.sync_dir(v.dir)
 }
 
 pkg fn largest(v: View) -> u64 {

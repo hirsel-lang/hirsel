@@ -2600,7 +2600,12 @@ every entry's SHA-256; a reader requires exactly the keys it lists, so a pack
 is refused when any signature fails. The ML-DSA-87 algorithm tag is reserved
 and refused. A pack of an older format is refused. An HTTP depot answers `GET` with `Range` (206), tags a catalog
 with an `ETag` and answers `If-None-Match` (304), and refuses with 412 a `PUT`
-whose `If-None-Match: *` or `If-Match` does not hold. The trust rules:
+whose `If-None-Match: *` or `If-Match` does not hold. If a catalog `PUT`
+returns 409 because a pack is missing, the publisher uploads its packs
+again and retries the catalog once with the same condition. A 404 on a
+pack range read is a cache miss.
+
+The following trust rules apply.
 
 - A catalog or pack index is used only when a key in `trusted` (or, for
   package images, `trusted_checkers`, or for test passes, `trusted_testers`) signed it.

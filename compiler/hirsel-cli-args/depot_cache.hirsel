@@ -566,34 +566,18 @@ fn missing(
     take packs
 }
 
-/// Writes the members this builder's own catalog lacks as new packs, then the catalog that
-/// lists them, again whenever another writer moved it first. An error says why it stopped.
-pub fn publish(
-    r: Remote,
+fn store_packs(
     b: Builder,
-    program: Program,
-    fingerprints: List[Bytes],
-    members: List[Member],
-    now_ms: u64,
+    space: String,
+    packs: List[List[depot_pack.Entry]],
     late: scoped fn() -> bool,
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
-) -> Result[(), String] waits {
-    let space = view r.settings.space
+) -> Result[List[depot_pack.Listed], String] waits {
     let sign = scoped fn(message: Bytes) -> Bytes {
         pkg_registry.prove(b.signer, message)
     }
-    let path = catalog_path(r.domain, space, b.public)
-    let mut shelf: List[Shelved] = []
-    let mut current = shelve(r, true, space, b.public, mut shelf, ask)?
-    let packs = missing(r, shelf, program, fingerprints, members, now_ms)
-    if list.is_empty(packs) {
-        return Ok(())
-    }
     let mut added: List[depot_pack.Listed] = []
     for entries in packs {
-        if current.state == Unknown {
-            break
-        }
         if late() {
             return Error("host.remote.drain_s ran out before the upload finished")
         }
@@ -618,11 +602,41 @@ pub fn publish(
             ),
         )
     }
-    for _ in 0u64 .. ATTEMPTS {
+    Ok(take added)
+}
+
+/// Writes the members this builder's own catalog lacks as new packs, then the catalog that
+/// lists them, again whenever another writer moved it first. A depot that deleted an old pack
+/// before the catalog listed it gets the packs once more. An error says why it stopped.
+pub fn publish(
+    r: Remote,
+    b: Builder,
+    program: Program,
+    fingerprints: List[Bytes],
+    members: List[Member],
+    now_ms: u64,
+    late: scoped fn() -> bool,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[(), String] waits {
+    let space = view r.settings.space
+    let path = catalog_path(r.domain, space, b.public)
+    let mut shelf: List[Shelved] = []
+    let mut current = shelve(r, true, space, b.public, mut shelf, ask)?
+    let packs = missing(r, shelf, program, fingerprints, members, now_ms)
+    if list.is_empty(packs) {
+        return Ok(())
+    }
+    let mut added: List[depot_pack.Listed] = []
+    let mut retried = false
+    let mut conflicts = 0u64
+    while conflicts < ATTEMPTS {
         let when = match view current.state {
             Missing => Absent,
             Tagged(tag) => Same(clone(tag)),
             Unknown => return Error("the remote cache did not return this builder's own catalog"),
+        }
+        if list.is_empty(added) {
+            added = store_packs(b, space, packs, late, ask)?
         }
         if late() {
             return Error("host.remote.drain_s ran out before the upload finished")
@@ -652,9 +666,15 @@ pub fn publish(
         if answer.status >= 200 && answer.status <= 299 {
             return Ok(())
         }
+        if answer.status == 409 && !retried {
+            retried = true
+            list.clear(mut added)
+            continue
+        }
         if answer.status != 412 {
             return Error(refused("catalog", answer.status))
         }
+        conflicts += 1
         current = refresh(r, true, space, b.public, ask)?
     }
     Error("other writers kept moving this builder's catalog")

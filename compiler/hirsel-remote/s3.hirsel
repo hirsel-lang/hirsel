@@ -7,6 +7,7 @@ pub type Config: send {
     id: String,
     address: Addr,
     trust: Trust,
+    sweep: bool,
 }
 
 fn label(value: String, dots: bool) -> bool {
@@ -73,6 +74,18 @@ pub fn load(d: Dir) -> Result[Config, String] waits {
     if list.is_empty(roots) {
         return Error("empty S3 roots")
     }
+    let mut sweep_setting = string.new()
+    let sweep = match std.file.read_string_bounded(d, mut sweep_setting, "s3.sweep", 32) {
+        Ok(_) => {
+            if string.trim_ascii(sweep_setting) == "on" {
+                true
+            } else {
+                return Error("invalid s3.sweep")
+            }
+        },
+        Error(ReadError(Io(NotFound))) => false,
+        Error(_) => return Error("cannot read s3.sweep"),
+    }
     Ok(Config(
         name: clone(name),
         aws_region: take aws_region,
@@ -80,6 +93,7 @@ pub fn load(d: Dir) -> Result[Config, String] waits {
         id: take id,
         address: addr,
         trust: Roots(take roots),
+        sweep,
     ))
 }
 
@@ -103,7 +117,13 @@ fn header(name: String, value: String) -> std.http_client.Header {
     std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value))))
 }
 
-type Operation = Read | Head | Partial(u64, u64) | Write(Option[String])
+type Operation =
+    Read
+    | Head
+    | Partial(u64, u64)
+    | Write(Option[String])
+    | Delete
+    | List(prefix: String, after: String, keys: u64)
 
 // Ceph compares a PUT's If-Match byte for byte with a stored tag that has no quotes, so the
 // quoted form it answers with never matches. S3 accepts both forms.
@@ -129,10 +149,22 @@ fn signed_request(
         "PUT"
     } else if let Head = op {
         "HEAD"
+    } else if let Delete = op {
+        "DELETE"
     } else {
         "GET"
     }
-    let path = "/\(c.bucket)/\(name)"
+    // Every name in a query is one the depot made, so nothing in it needs escaping.
+    let (path, query) = if let List(prefix, after, keys) = op {
+        let start = if after == "" {
+            ""
+        } else {
+            "&start-after=\(after)"
+        }
+        ("/\(c.bucket)", "list-type=2&max-keys=\(keys)&prefix=\(prefix)\(start)")
+    } else {
+        ("/\(c.bucket)/\(name)", "")
+    }
     let (day, stamp) = timestamp(ms)?
     let hash = std.sha256.hex(data)
     let mut names = "host;"
@@ -154,7 +186,7 @@ fn signed_request(
     }
     string.push(mut names, "x-amz-content-sha256;x-amz-date")
     string.push(mut fields, "x-amz-content-sha256:\(hash)\nx-amz-date:\(stamp)\n")
-    let canonical = "\(method)\n\(path)\n\n\(fields)\n\(names)\n\(hash)"
+    let canonical = "\(method)\n\(path)\n\(query)\n\(fields)\n\(names)\n\(hash)"
     let scope = "\(day)/\(c.aws_region)/s3/aws4_request"
     let digest = std.sha256.hex(string.as_bytes(canonical))
     let message = "AWS4-HMAC-SHA256\n\(stamp)\n\(scope)\n\(digest)"
@@ -172,7 +204,11 @@ fn signed_request(
     list.push(mut headers, header("authorization", auth))
     Ok(std.http_client.Request(
         method: take method,
-        target: take path,
+        target: if query == "" {
+            take path
+        } else {
+            "\(path)?\(query)"
+        },
         headers: take headers,
         body: Fixed(list.len(data)),
     ))
@@ -276,7 +312,8 @@ fn fetch(
         version = tag(metadata)?
     }
     let id = cache.key(local, name, version)
-    if let Some(take data) = cache.lookup(local, id, expected, limit, ask, prove)? {
+    let (take hit, epoch) = cache.lookup(local, id, expected, limit, ask, prove)?
+    if let Some(take data) = take hit {
         return Ok(Some((take data, take version)))
     }
     let mut reply = send(name, [], Read, limit)?
@@ -303,7 +340,7 @@ fn fetch(
         (std.sha256.hex(body), cache.key(local, name, etag))
     }
     let _ = ask(Refilled(size))?
-    cache.fill(local, actual, digest, body, ask)?
+    cache.fill(local, actual, digest, body, Some(epoch), ask)?
     Ok(Some((take body, take etag)))
 }
 
@@ -311,6 +348,7 @@ fn fetch(
 // and every wait for the origin or the disk, belongs to this request alone.
 fn cached(
     local: cache.View,
+    sweeping: bool,
     signer: Bytes,
     limit: u64,
     req: wire.Request,
@@ -333,7 +371,9 @@ fn cached(
         }
         return store.get(req, data, "\"\(hash)\"")
     }
-    store.backed(
+    let writing = req.method == "PUT"
+    let mut held: List[String] = []
+    let answer = store.backed(
         signer,
         limit,
         req,
@@ -343,7 +383,17 @@ fn cached(
             op: store.Operation,
         ) -> Result[Option[(Shared[Bytes], String)], u16] waits {
             match op {
-                Fetch(expected) => fetch(local, name, expected, signer, limit, send, ask, prove),
+                Fetch(expected) => {
+                    // From here to the end of this request, no sweep may delete the pack.
+                    if sweeping && writing && option.is_some(expected) {
+                        let id = cache.key(local, name, "")
+                        if let Leaving = ask(Hold(clone(id)))? {
+                            return Error(503)
+                        }
+                        list.push(mut held, take id)
+                    }
+                    fetch(local, name, expected, signer, limit, send, ask, prove)
+                },
                 Commit(version, digest) => {
                     let reply = send(name, body, Write(clone(version)), 65536)?
                     match reply.status {
@@ -362,13 +412,17 @@ fn cached(
                     } else {
                         ""
                     }
-                    cache.fill(local, cache.key(local, name, etag), digest, body, ask)?
+                    cache.fill(local, cache.key(local, name, etag), digest, body, None, ask)?
                     Ok(None)
                 },
             }
         },
         prove,
     )
+    if !list.is_empty(held) {
+        let _ = ask(Release(take held))?
+    }
+    take answer
 }
 
 /// What one connection needs to answer from the origin and the shared cache.
@@ -382,6 +436,7 @@ pub type Site: send {
     limit: u64,
     local: cache.View,
     owner: Sender[cache.Ask],
+    err: Stderr,
 }
 
 pub fn share(s: Site) -> Site {
@@ -395,6 +450,7 @@ pub fn share(s: Site) -> Site {
         limit: s.limit,
         local: cache.share(s.local),
         owner: channel.sender(s.owner),
+        err: s.err,
     )
 }
 
@@ -430,6 +486,7 @@ pub fn handle(s: Site, take req: wire.Request) -> Result[wire.Reply, u16] waits 
     let body = shared.new(replace(mut asked.body, []))
     let answer = cached(
         s.local,
+        s.config.sweep,
         s.signer,
         s.limit,
         asked,

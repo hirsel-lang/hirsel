@@ -36,3 +36,34 @@ count verified objects before slicing, miss bytes count bytes filled
 from lower tiers and HEAD is separate. A connection serves at most 64
 reads with 500 ms for the next header. A write or a refusal other than 404
 closes it.
+
+## Removing abandoned packs
+
+The S3 entries leave every pack in place by default. To enable cleanup,
+put `on` on a line by itself in `CONFIG/s3.sweep` and start the Depot with
+that configuration. Remove the file to disable cleanup at the next start.
+Other values prevent startup. The directory backend never sweeps.
+
+Before enabling cleanup, give **one Depot process exclusive write access
+to the bucket**. All publishers must go through that process, including
+during a rollout. The lock on the local cache cannot coordinate separate
+servers. Use an endpoint with consistent listings and reads. Grant
+`s3:ListBucket` on the bucket and `s3:DeleteObject` on its objects in addition
+to the existing read and write permissions. Allow an extra 256 MiB for
+the background task and space for up to 100,000 candidate keys in the
+cache owner.
+
+The first sweep starts six hours after startup. Each round waits another
+six hours before the next. Public packs and each private audience have
+separate catalogs. Any builder's catalog can keep a pack. An incomplete
+listing, unreadable catalog or invalid catalog stops deletion in that
+namespace for the round. The sweep accepts up to 100,000 catalogs of at
+most 16 MiB each and 100,000 packs per namespace. It attempts at most
+1,000 deletions per namespace in a round.
+
+A pack must be over seven days old by S3's `LastModified` and have been
+seen unlisted by this process at least an hour earlier. A pack upload
+(even a 412 for reuse) or a new catalog reference cancels that observation.
+A restart forgets all observations. Check `depot-sweep` on standard error
+for skipped namespaces and failed deletions. A failed deletion can be
+retried in a later round.

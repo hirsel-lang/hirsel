@@ -185,6 +185,25 @@ pub fn catalog_path(signer: Bytes, scope: String) -> Result[String, String] {
     Ok("/m/c/\(packs.builder_id(signer))/\(scope)")
 }
 
+fn store_and_list(
+    s: Session,
+    digest: String,
+    pack: Bytes,
+    path: String,
+    catalog: Bytes,
+    previous: Option[String],
+) -> Result[Response, String] waits {
+    let held = request(s, "PUT", "/m/p/\(digest)", [("if-none-match", "*")], pack)?
+    if held.status != 201 && held.status != 412 {
+        return Error("pack PUT HTTP \(held.status)")
+    }
+    let condition = match previous {
+        Some(value) => ("if-match", clone(value)),
+        None => ("if-none-match", "*"),
+    }
+    request(s, "PUT", path, [take condition], catalog)
+}
+
 /// `Occupied` means another publisher created the scope's catalog first. An equal
 /// payload can sit in a different pack, so look the record up instead of comparing bytes.
 pub type Publication = Saved(String) | Occupied
@@ -214,15 +233,11 @@ pub fn publish(
     if !found {
         return Error("catalog does not include upload")
     }
-    let held = request(s, "PUT", "/m/p/\(digest)", [("if-none-match", "*")], pack)?
-    if held.status != 201 && held.status != 412 {
-        return Error("pack PUT HTTP \(held.status)")
+    let mut saved = store_and_list(s, digest, pack, path, catalog, previous)?
+    if saved.status == 409 {
+        // The Depot deleted the old unlisted pack between the two writes.
+        saved = store_and_list(s, digest, pack, path, catalog, previous)?
     }
-    let condition = match previous {
-        Some(value) => ("if-match", clone(value)),
-        None => ("if-none-match", "*"),
-    }
-    let saved = request(s, "PUT", path, [take condition], catalog)?
     if saved.status == 412 && option.is_none(previous) {
         return Ok(Occupied)
     }
@@ -285,7 +300,7 @@ fn range(
     row: packs.Listing,
     first: u64,
     last: u64,
-) -> Result[Bytes, String] waits {
+) -> Result[Option[Bytes], String] waits {
     if first > last || last >= row.size || last - first >= s.limit {
         return Error("range exceeds transfer budget")
     }
@@ -295,6 +310,10 @@ fn range(
         [("range", "bytes=\(first)-\(last)")],
         last - first + 1,
     )?
+    // An old catalog can list a pack that is gone since.
+    if answer.status == 404 {
+        return Ok(None)
+    }
     let expected = "bytes \(first)-\(last)/\(row.size)"
     if answer.status != 206
         || map.get(answer.fields, "content-range") != Some(view expected)
@@ -302,7 +321,7 @@ fn range(
         return Error("invalid Depot range")
     }
     let Response(body: take data, ..) = take answer
-    Ok(take data)
+    Ok(Some(take data))
 }
 
 pub fn lookup(
@@ -345,7 +364,9 @@ pkg fn lookup_record(
     let mut origin: Bytes = []
     list.fill(mut origin, 32, 0)
     for row in entries.listings {
-        let index = range(s, mut held, row, row.index, row.size - 1)?
+        let Some(take index) = range(s, mut held, row, row.index, row.size - 1)? else {
+            continue
+        }
         let meta = depot.pack_index.inspect_signed_index(index, row.size, 65536, 65536)
             ?=> |_| "invalid pack index"
         if !packs.authentic(index, meta, signer) {
@@ -362,10 +383,12 @@ pkg fn lookup_record(
         if length > limit {
             return Error("signed record exceeds requested size")
         }
-        let payload = if length == 0 {
-            b""
-        } else {
-            range(s, mut held, row, offset, offset + length - 1)?
+        let mut payload: Bytes = []
+        if length != 0 {
+            let Some(take data) = range(s, mut held, row, offset, offset + length - 1)? else {
+                continue
+            }
+            payload = take data
         }
         let record = depot.pack_index.Record(
             index: take index,

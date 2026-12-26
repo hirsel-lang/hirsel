@@ -29,8 +29,14 @@ fn depot_s3_requires_https_and_a_numeric_tls_peer_in(d: Dir) -> Result[(), Strin
     let c = load(host.read_only(d))?
     assert(
         c.name == "objects.example.test"
-            && c.address == result.unwrap(std.net.parse_addr("192.0.2.1:443")),
+            && c.address == result.unwrap(std.net.parse_addr("192.0.2.1:443"))
+            && !c.sweep,
     )
+    std.file.write(d, "s3.sweep", b"on") ?=> |_| "cannot enable sweep"
+    assert(load(host.read_only(d))?.sweep)
+    std.file.replace(d, "s3.sweep", b"yes") ?=> |_| "cannot corrupt sweep setting"
+    assert(!result.is_ok(load(host.read_only(d))))
+    std.file.remove(d, "s3.sweep") ?=> |_| "cannot remove sweep setting"
     for (
         file,
         value,
@@ -96,6 +102,14 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
             Write(Some("\"old\"")),
             "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date, Signature=e126567ea8af019a58b8e3b0f11818188e51a016551aa59a7d1315623c6017bc",
         ),
+        (
+            List(prefix: "p-", after: "p-abc", keys: 1000),
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=7ba587f546403650085dfd652516cd68baf6d3c937500f9ed31b679ce9dd4452",
+        ),
+        (
+            Delete,
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=88eacdccf573d18ff0e5c14c05e6c146001706ff6e5939a24caf3ed22c05b55f",
+        ),
     ]
     for (op, expected) in vectors {
         let data = if let Write(_) = op {
@@ -104,7 +118,11 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
             b""
         }
         let req = signed_request(c, key, 0, "p-abc", data, op) ?=> |_| "signing failed"
-        assert(req.target == "/artifacts/p-abc")
+        let expected_target = match op {
+            List(..) => "/artifacts?list-type=2&max-keys=1000&prefix=p-&start-after=p-abc",
+            _ => "/artifacts/p-abc",
+        }
+        assert(req.target == expected_target)
         let h = view req.headers[list.len(req.headers) - 1]
         assert(h.name == "authorization")
         let std.http_client.Public(value) = view h.value else {
@@ -191,15 +209,130 @@ fn object_version(body: Bytes) -> String {
     "\"version-\(std.sha256.hex(body))\""
 }
 
+type Fault: key = Healthy | ShortPage | Unavailable | RefuseDelete
+
+type Bucket {
+    objects: Dir,
+    now: u64,
+    modified: Map[String, u64],
+    fault: Fault,
+    deletes: u64,
+}
+
+fn bucket(objects: Dir) -> Bucket {
+    Bucket(objects, now: 0, modified: map.new(), fault: Healthy, deletes: 0)
+}
+
+fn listing(b: Bucket, prefix: String, after: String, keys: u64) -> client.Response waits {
+    let mut files: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(b.objects, mut files, None))
+    let mut xml = "<ListBucketResult><Prefix>\(prefix)</Prefix>"
+    let mut count = 0u64
+    let mut more = "false"
+    for file in files {
+        if !string.starts_with(file.name, prefix) || file.name <= after {
+            continue
+        }
+        if count == order.min(1u64, keys) {
+            more = "true"
+            break
+        }
+        let ms = option.unwrap_or(option.copied(map.get(b.modified, file.name)), 0)
+        let mut stamp = ""
+        result
+            .unwrap(std.time.push_rfc3339(
+            mut stamp,
+            option.unwrap(std.time.from_unix_ms(ms)),
+            0,
+            3,
+        ))
+        string.push(
+            mut xml, "<Contents><Key>\(file.name)</Key><LastModified>\(stamp)</LastModified></Contents>",
+        )
+        count += 1
+    }
+    if b.fault == ShortPage && prefix == "c-" && after != "" {
+        count += 1
+    }
+    string.push(
+        mut xml, "<KeyCount>\(count)</KeyCount><IsTruncated>\(more)</IsTruncated></ListBucketResult>",
+    )
+    client.Response(status: 200, fields: map.new(), body: clone(string.as_bytes(xml)))
+}
+
+fn origin(
+    mut b: Bucket,
+    name: String,
+    data: Bytes,
+    op: Operation,
+    limit: u64,
+) -> Result[client.Response, u16] waits {
+    if let List(prefix, after, keys) = op {
+        return Ok(listing(b, prefix, after, keys))
+    }
+    if let Delete = op {
+        b.deletes += 1
+        if b.fault == RefuseDelete {
+            return Ok(client.Response(status: 503, fields: map.new(), body: []))
+        }
+        result.unwrap(std.file.remove(b.objects, name))
+        let _ = map.remove(mut b.modified, name)
+        return Ok(client.Response(status: 204, fields: map.new(), body: []))
+    }
+    if b.fault == Unavailable && string.starts_with(name, "c-") {
+        return Error(502)
+    }
+    let mut body: Bytes = []
+    let version = match std.file.read_bounded(b.objects, mut body, name, 4096) {
+        Ok(()) => Some(object_version(body)),
+        Error(ReadError(Io(NotFound))) => None,
+        Error(_) => return Error(502),
+    }
+    let mut fields: Map[String, String] = map.new()
+    if let Write(previous) = op {
+        if previous != version {
+            return Ok(client.Response(status: 412, fields: take fields, body: []))
+        }
+        std.file.replace(b.objects, name, data) ?=> |_| 502u16
+        map.insert(mut b.modified, clone(name), b.now)
+        map.insert(mut fields, "etag", object_version(data))
+        return Ok(client.Response(status: 200, fields: take fields, body: []))
+    }
+    let Some(take tag) = take version else {
+        return Ok(client.Response(status: 404, fields: take fields, body: []))
+    }
+    map.insert(mut fields, "etag", take tag)
+    if let Head = op {
+        return Ok(client.Response(status: 200, fields: take fields, body: []))
+    }
+    let Read = op else {
+        fail("unexpected ranged origin fetch")
+    }
+    assert(list.len(body) <= limit)
+    Ok(client.Response(status: 200, fields: take fields, body: take body))
+}
+
 pkg fn fixture_handle(
     mut local: cache.Cache,
     objects: Dir,
     signer: Bytes,
     req: wire.Request,
 ) -> Result[wire.Reply, u16] waits {
+    let mut b = bucket(objects)
+    during(mut local, mut b, signer, req, scoped fn(_: cache.Op, mut _: cache.Cache) waits {})
+}
+
+fn during(
+    mut local: cache.Cache,
+    mut b: Bucket,
+    signer: Bytes,
+    req: wire.Request,
+    before: scoped fn(cache.Op, mut cache.Cache) waits,
+) -> Result[wire.Reply, u16] waits {
     let place = cache.view_of(local)
     cached(
         place,
+        true,
         signer,
         4096,
         req,
@@ -210,35 +343,10 @@ pkg fn fixture_handle(
             op: Operation,
             limit: u64,
         ) -> Result[client.Response, u16] waits {
-            let mut body: Bytes = []
-            let version = match std.file.read_bounded(objects, mut body, name, 4096) {
-                Ok(()) => Some(object_version(body)),
-                Error(ReadError(Io(NotFound))) => None,
-                Error(_) => return Error(502),
-            }
-            let mut fields: Map[String, String] = map.new()
-            if let Write(previous) = op {
-                if previous != version {
-                    return Ok(client.Response(status: 412, fields: take fields, body: []))
-                }
-                std.file.replace(objects, name, data) ?=> |_| 502u16
-                map.insert(mut fields, "etag", object_version(data))
-                return Ok(client.Response(status: 200, fields: take fields, body: []))
-            }
-            let Some(take tag) = take version else {
-                return Ok(client.Response(status: 404, fields: take fields, body: []))
-            }
-            map.insert(mut fields, "etag", take tag)
-            if let Head = op {
-                return Ok(client.Response(status: 200, fields: take fields, body: []))
-            }
-            let Read = op else {
-                fail("unexpected ranged origin fetch")
-            }
-            assert(list.len(body) <= limit)
-            Ok(client.Response(status: 200, fields: take fields, body: take body))
+            origin(mut b, name, data, op, limit)
         },
         scoped fn(take op: cache.Op) -> Result[cache.Found, u16] waits {
+            before(op, mut local)
             Ok(cache.apply(mut local, take op))
         },
         scoped fn(data: Shared[Bytes]) -> Result[packs.Proof, u16] waits {
@@ -276,6 +384,7 @@ fn failed_publish(d: Dir, r: Random) -> Result[(), String] waits {
         502,
     ) = cached(
         place,
+        true,
         public,
         4096,
         put,
@@ -310,4 +419,255 @@ fn failed_publish(d: Dir, r: Random) -> Result[(), String] waits {
     assert(v.ram.requests == 0 && v.disk.requests == 0 && v.s3.requests == 2)
     let _ = take lock
     Ok(())
+}
+
+const WEEK: u64 = 604800000
+
+const HOUR: u64 = 3600000
+
+fn collect(mut b: Bucket, mut local: cache.Cache, now: u64) -> String waits {
+    b.now = now
+    let mut log = ""
+    sweep(
+        cache.view_of(local),
+        int.truncate(now),
+        scoped fn() -> u64 {
+            now
+        },
+        scoped fn(
+            name: String,
+            data: Bytes,
+            op: Operation,
+            limit: u64,
+        ) -> Result[client.Response, u16] waits {
+            origin(mut b, name, data, op, limit)
+        },
+        scoped fn(take op: cache.Op) -> Result[cache.Found, u16] waits {
+            Ok(cache.apply(mut local, take op))
+        },
+        scoped fn(take body: Shared[Bytes]) -> Result[packs.Listed, u16] waits {
+            Ok(packs.listed(take body))
+        },
+        scoped fn(line: String) waits {
+            string.push(mut log, "\(line)\n")
+        },
+    )
+    take log
+}
+
+fn read_object(d: Dir, name: String) -> Option[Bytes] waits {
+    let mut data: Bytes = []
+    match std.file.read_bounded(d, mut data, name, 4096) {
+        Ok(()) => Some(take data),
+        Error(ReadError(Io(NotFound))) => None,
+        Error(_) => fail("could not inspect simulated object"),
+    }
+}
+
+fn artifact(key: Secret[Bytes], r: Random, signer: Bytes, payload: Bytes) -> (Bytes, Bytes) {
+    laws.signed_record(key, r, signer, std.sha256.hex(b"scope"), signer, payload)
+}
+
+@test
+fn sweep_observes_both_clocks_and_retries_failed_deletes(root: Dir, r: Random) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let (
+        take owned,
+        take lock,
+    ) = result.unwrap(cache.open(d, "depot-cache-time", "test", 4096, 4096))
+    let mut local = take owned
+    let mut b = bucket(d)
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let (pack, _) = artifact(key, r, public, b"old")
+    let hash = std.sha256.hex(pack)
+    let object = "p-\(hash)"
+    let put = laws.request("PUT", "/m/p/\(hash)", clone(pack), [("if-none-match", "*")])
+    let idle = scoped fn(_: cache.Op, mut _: cache.Cache) waits {}
+    b.now = 1234
+    assert(result.unwrap(during(mut local, mut b, public, put, idle)).status == 201)
+    let old = WEEK + 1235
+    let _ = collect(mut b, mut local, old - 1)
+    let _ = collect(mut b, mut local, old)
+    let _ = collect(mut b, mut local, old + HOUR - 1)
+    assert(b.deletes == 0 && read_object(d, object) == Some(clone(pack)))
+    let Error(412) = during(mut local, mut b, public, put, idle) else {
+        fail("an existing pack was overwritten")
+    }
+    let _ = collect(mut b, mut local, old + HOUR)
+    let _ = collect(mut b, mut local, old + 2 * HOUR - 1)
+    assert(b.deletes == 0)
+    b.fault = RefuseDelete
+    let failed = collect(mut b, mut local, old + 2 * HOUR)
+    assert(string.contains(failed, "failed=1") && string.contains(failed, "503"))
+    assert(b.deletes == 1 && read_object(d, object) == Some(clone(pack)))
+    b.fault = Healthy
+    let retried = collect(mut b, mut local, old + 2 * HOUR + 1)
+    assert(
+        string.contains(retried, "deleted=1") && b.deletes == 2 && read_object(d, object) == None,
+    )
+    let get = laws.request("GET", put.path, [], [])
+    let Error(404) = fixture_handle(mut local, d, public, get) else {
+        fail("served a deleted pack")
+    }
+    let _ = take lock
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn sweep_requires_complete_catalogs_in_each_namespace(root: Dir, r: Random) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let (
+        take owned,
+        take lock,
+    ) = result.unwrap(cache.open(d, "depot-cache-pages", "test", 4096, 4096))
+    let mut local = take owned
+    let mut b = bucket(d)
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let mut other: Bytes = list.with_capacity(32)
+    let rival = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut other))
+    let (pack, catalog) = artifact(key, r, public, b"only private")
+    let (second, foreign) = artifact(rival, r, other, b"other builder")
+    let (third, own) = artifact(key, r, public, b"public")
+    let private = "private-\(std.sha256.hex(b"audience"))-"
+    let ours = "c-\(packs.builder_id(public))-\(std.sha256.hex(b"scope"))"
+    let theirs = "c-\(packs.builder_id(other))-\(std.sha256.hex(b"scope"))"
+    let orphan = "p-\(std.sha256.hex(pack))"
+    let other_pack = "p-\(std.sha256.hex(second))"
+    let third_pack = "p-\(std.sha256.hex(third))"
+    for (
+        path,
+        body,
+    ) in [
+        (clone(orphan), clone(pack)),
+        (clone(other_pack), clone(second)),
+        (clone(third_pack), clone(third)),
+        ("\(private)\(orphan)", clone(pack)),
+        ("\(private)\(other_pack)", clone(second)),
+    ] {
+        result.unwrap(std.file.write(d, path, body))
+    }
+    let _ = collect(mut b, mut local, WEEK + 1)
+    result.unwrap(std.file.write(d, ours, own))
+    result.unwrap(std.file.write(d, theirs, foreign))
+    result.unwrap(std.file.write(d, "\(private)\(ours)", catalog))
+    let now = WEEK + HOUR + 1
+    b.fault = ShortPage
+    assert(string.contains(collect(mut b, mut local, now), "incomplete"))
+    assert(b.deletes == 1 && read_object(d, "\(private)\(other_pack)") == None)
+    b.fault = Unavailable
+    assert(string.contains(collect(mut b, mut local, now), "cannot be read"))
+    b.fault = Healthy
+    result.unwrap(std.file.replace(d, ours, b"invalid catalog"))
+    assert(string.contains(collect(mut b, mut local, now), "cannot be parsed"))
+    assert(b.deletes == 1 && read_object(d, orphan) == Some(clone(pack)))
+    result.unwrap(std.file.replace(d, ours, own))
+    let _ = collect(mut b, mut local, now)
+    assert(b.deletes == 2 && read_object(d, orphan) == None)
+    assert(read_object(d, other_pack) == Some(clone(second)))
+    assert(read_object(d, third_pack) == Some(clone(third)))
+    assert(read_object(d, "\(private)\(orphan)") == Some(clone(pack)))
+    let _ = take lock
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn catalog_holds_a_reused_pack_through_the_conditional_write(root: Dir, r: Random) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let (take owned, take lock) = result.unwrap(cache.open(d, "depot-cache-commit", "test", 1, 1))
+    let mut local = take owned
+    let mut b = bucket(d)
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let (pack, catalog) = artifact(key, r, public, b"reused")
+    let hash = std.sha256.hex(pack)
+    let path = result.unwrap(client.catalog_path(public, std.sha256.hex(b"scope")))
+    let create: List[(String, String)] = [("if-none-match", "*")]
+    let put = laws.request("PUT", "/m/p/\(hash)", clone(pack), create)
+    result.unwrap(std.file.write(d, "p-\(hash)", pack))
+    let Error(412) = fixture_handle(mut local, d, public, put) else {
+        fail("reused pack was absent")
+    }
+    let _ = collect(mut b, mut local, WEEK + 1)
+    let mut writer = bucket(d)
+    let mut raced = false
+    let saved = during(
+        mut local,
+        mut writer,
+        public,
+        laws.request("PUT", path, clone(catalog), create),
+        scoped fn(op: cache.Op, mut owner: cache.Cache) waits {
+            // The origin already returned the pack. Deleting here would
+            // leave a successful catalog PUT pointing at a missing object.
+            if let Refilled(_) = view op {
+                raced = true
+                let _ = collect(mut b, mut owner, WEEK + HOUR + 1)
+                let _ = collect(mut b, mut owner, WEEK + 2 * HOUR + 1)
+            }
+        },
+    )
+    assert(raced && result.unwrap(saved).status == 201)
+    let _ = collect(mut b, mut local, WEEK + 3 * HOUR + 1)
+    let committed = option
+        .unwrap(read_object(d, "c-\(packs.builder_id(public))-\(std.sha256.hex(b"scope"))"))
+    assert(committed == catalog)
+    let verified = option.unwrap(packs.verify(committed, public, true))
+    assert(!list.is_empty(verified.listings))
+    for row in verified.listings {
+        assert(read_object(d, "p-\(row.digest)") == Some(clone(pack)))
+    }
+    let _ = take lock
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn a_late_read_cannot_make_a_deleted_pack_publishable(root: Dir, r: Random) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let (
+        take owned,
+        take lock,
+    ) = result.unwrap(cache.open(d, "depot-cache-race", "test", 4096, 4096))
+    let mut local = take owned
+    let mut b = bucket(d)
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let (pack, catalog) = artifact(key, r, public, b"racing")
+    let hash = std.sha256.hex(pack)
+    let path = result.unwrap(client.catalog_path(public, std.sha256.hex(b"scope")))
+    let create: List[(String, String)] = [("if-none-match", "*")]
+    let put = laws.request("PUT", "/m/p/\(hash)", clone(pack), create)
+    let publish = laws.request("PUT", path, clone(catalog), create)
+    result.unwrap(std.file.write(d, "p-\(hash)", pack))
+    let _ = collect(mut b, mut local, WEEK + 1)
+    let mut reader = bucket(d)
+    let get = laws.request("GET", put.path, [], [])
+    let old = during(
+        mut local,
+        mut reader,
+        public,
+        get,
+        scoped fn(op: cache.Op, mut owner: cache.Cache) waits {
+            if let Fill(..) = view op {
+                let _ = collect(mut b, mut owner, WEEK + HOUR + 1)
+            }
+        },
+    )
+    assert(result.unwrap(old).body == pack && read_object(d, "p-\(hash)") == None)
+    let Error(409) = fixture_handle(mut local, d, public, publish) else {
+        fail("committed a catalog from a stale fill")
+    }
+    let Error(404) = fixture_handle(mut local, d, public, get) else {
+        fail("refilled a deleted pack")
+    }
+    assert(result.unwrap(fixture_handle(mut local, d, public, put)).status == 201)
+    assert(result.unwrap(fixture_handle(mut local, d, public, publish)).status == 201)
+    assert(result.unwrap(fixture_handle(mut local, d, public, get)).body == pack)
+    assert(read_object(d, "p-\(hash)") == Some(clone(pack)))
+    let _ = take lock
+    result.unwrap(std.dir.remove_all(root, name))
 }

@@ -1,0 +1,279 @@
+// Only this Depot may write its bucket. The cache owner serializes the final
+// eligibility check with publishers. No origin request runs on the owner.
+const SWEEP_BYTES: u64 = 268435456
+
+const SWEEP_MS: u64 = 21600000
+
+const OLD_MS: i64 = 604800000
+
+const CATALOG_BYTES: u64 = 16777216
+
+const OBJECTS: u64 = 100000
+
+type Page {
+    objects: List[(String, i64)],
+    more: bool,
+}
+
+fn element(text: String, tag: String) -> Option[View[String]] in text {
+    let (_, tail) = string.split_once(text, "<\(tag)>")?
+    let (value, rest) = string.split_once(tail, "</\(tag)>")?
+    if string.contains(value, "<") || string.contains(rest, "<\(tag)>") {
+        return None
+    }
+    Some(value)
+}
+
+fn page(body: Bytes, prefix: String, after: String, keys: u64) -> Option[Page] {
+    let text = string.trim_ascii(string.view_utf8(body)?)
+    let (_, xml) = string.split_once(text, "<ListBucketResult")?
+    if !string.ends_with(xml, "</ListBucketResult>") || element(xml, "Prefix")? != prefix {
+        return None
+    }
+    let count = result.ok(int.parse::[u64](element(xml, "KeyCount")?))?
+    let more = match element(xml, "IsTruncated")? {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    }
+    if count > keys || more && count == 0 {
+        return None
+    }
+    let mut objects: List[(String, i64)] = []
+    let mut at = 0u64
+    while let Some(start) = string.find(xml, at, "<Contents>") {
+        let end = string.find(xml, start, "</Contents>")?
+        let entry = string.slice(xml, start + 10, end)
+        let name = element(entry, "Key")?
+        let (when, _) = result.ok(std.time.parse_rfc3339(element(entry, "LastModified")?))?
+        if !string.starts_with(name, prefix)
+            || name <= after
+            || !list.is_empty(objects) && name <= objects[list.len(objects) - 1].0
+            || list.len(objects) >= count {
+            return None
+        }
+        list.push(mut objects, (clone(name), std.time.unix_ms(when)))
+        at = end + 11
+    }
+    if list.len(objects) != count {
+        return None
+    }
+    Some(Page(objects: take objects, more))
+}
+
+fn list_page(
+    prefix: String,
+    after: String,
+    keys: u64,
+    send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+) -> Result[Page, String] waits {
+    let reply = send("", [], List(prefix: clone(prefix), after: clone(after), keys), 4194304)
+        ?=> |code| "listing \(prefix)* failed (\(code))"
+    if reply.status != 200 {
+        return Error("listing \(prefix)* got HTTP \(reply.status)")
+    }
+    let Some(take found) = page(reply.body, prefix, after, keys) else {
+        return Error("listing \(prefix)* is incomplete or unreadable")
+    }
+    Ok(take found)
+}
+
+fn inventory(
+    prefix: String,
+    catalogs: bool,
+    send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+) -> Result[Map[String, i64], String] waits {
+    let mut all: Map[String, i64] = map.new()
+    let mut after = ""
+    loop {
+        let found = list_page(prefix, after, 1000, send)?
+        if map.len(all) + list.len(found.objects) > OBJECTS {
+            return Error("more than \(OBJECTS) objects under \(prefix)")
+        }
+        for (name, modified) in found.objects {
+            let suffix = option.unwrap(string.strip_prefix(name, prefix))
+            if catalogs {
+                let Some((builder, scope)) = string.split_once(suffix, "-") else {
+                    return Error("invalid catalog name")
+                }
+                if !wire.hex(builder, 64) || !wire.hex(scope, 64) {
+                    return Error("invalid catalog identity")
+                }
+            } else if !wire.hex(suffix, 64) {
+                return Error("invalid pack name")
+            }
+            map.insert(mut all, clone(suffix), modified)
+            after = clone(name)
+        }
+        if !found.more {
+            return Ok(take all)
+        }
+    }
+}
+
+fn sweep_space(
+    local: cache.View,
+    space: String,
+    wall_ms: i64,
+    mono_ms: scoped fn() -> u64,
+    send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+    ask: scoped fn(take cache.Op) -> Result[cache.Found, u16] waits,
+    listed: scoped fn(take Shared[Bytes]) -> Result[packs.Listed, u16] waits,
+) -> Result[String, String] waits {
+    let mut unlisted = inventory("\(space)p-", false, send)?
+    let catalogs = inventory("\(space)c-", true, send)?
+    for (id, _) in catalogs {
+        let name = "\(space)c-\(id)"
+        let mut reply = send(name, [], Read, CATALOG_BYTES)
+            ?=> |code| "catalog \(name) cannot be read (\(code))"
+        if reply.status != 200 {
+            return Error("catalog \(name) got HTTP \(reply.status)")
+        }
+        let rows = listed(shared.new(replace(mut reply.body, [])))
+            ?=> |code| "catalog \(name) cannot be read (\(code))"
+        if !rows.parsed {
+            return Error("catalog \(name) cannot be parsed")
+        }
+        for i in 0u64 .. string.byte_len(rows.digests) / 64 {
+            let _ = map.remove(mut unlisted, string.slice(rows.digests, i * 64, i * 64 + 64))
+        }
+    }
+    let mut deleted = 0u64
+    let mut failed = 0u64
+    let mut first = ""
+    for (hash, modified) in unlisted {
+        if modified >= wall_ms - OLD_MS {
+            continue
+        }
+        let name = "\(space)p-\(hash)"
+        let key = cache.key(local, name, "")
+        let claim = cache.Claim(key: clone(key), now_ms: mono_ms(), spare: deleted + failed < 1000)
+        let Claimed = ask(take claim) ?=> |_| "the cache owner stopped" else {
+            continue
+        }
+        let status = if result.is_err(cache.sync(local)) {
+            500u16
+        } else {
+            match send(name, [], Delete, 65536) {
+                Ok(reply) => reply.status,
+                Error(code) => code,
+            }
+        }
+        let gone = status == 200 || status == 204 || status == 404
+        let _ = ask(Settled(key: take key, deleted: gone)) ?=> |_| "the cache owner stopped"
+        if gone {
+            deleted += 1
+        } else {
+            if failed == 0 {
+                first = " first=\(name) (\(status))"
+            }
+            failed += 1
+        }
+    }
+    Ok("unlisted=\(map.len(unlisted)) deleted=\(deleted) failed=\(failed)\(first)")
+}
+
+fn sweep(
+    local: cache.View,
+    wall_ms: i64,
+    mono_ms: scoped fn() -> u64,
+    send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+    ask: scoped fn(take cache.Op) -> Result[cache.Found, u16] waits,
+    listed: scoped fn(take Shared[Bytes]) -> Result[packs.Listed, u16] waits,
+    say: scoped fn(String) waits,
+) waits {
+    let mut space = ""
+    let mut after = ""
+    for _ in 0u64 .. 1024 {
+        match sweep_space(local, space, wall_ms, mono_ms, send, ask, listed) {
+            Ok(line) => say("depot-sweep \(space)p-* \(line)"),
+            Error(why) => say("depot-sweep \(space)p-* deleted nothing: \(why)"),
+        }
+        let first = match list_page("private-", after, 1, send) {
+            Ok(take found) => take found,
+            Error(why) => {
+                say("depot-sweep private namespaces: \(why)")
+                return
+            },
+        }
+        if list.is_empty(first.objects) {
+            return
+        }
+        let scope = option.unwrap(string.strip_prefix(first.objects[0].0, "private-"))
+        let Some((id, _)) = string.split_once(scope, "-") else {
+            say("depot-sweep invalid private namespace")
+            return
+        }
+        if !wire.hex(id, 64) {
+            say("depot-sweep invalid private audience")
+            return
+        }
+        space = "private-\(id)-"
+        after = "\(space)~"
+    }
+    say("depot-sweep too many private namespaces")
+}
+
+pub fn cleanup(c: Config) -> Option[service.Chore[Site]] {
+    if !c.sweep {
+        return None
+    }
+    Some(service.Chore(room: SWEEP_BYTES, run: sweeper))
+}
+
+fn sweeper(take s: Site) waits {
+    while result
+        .is_ok(host.wait_until(
+        s.clock,
+        std.clock.deadline_after_ms(host.mono_ns(s.clock), SWEEP_MS),
+    )) {
+        sweep(
+            s.local,
+            int.truncate(host.wall_ms(s.clock)),
+            scoped fn() -> u64 {
+                host.mono_ns(s.clock) / 1000000
+            },
+            scoped fn(
+                name: String,
+                data: Bytes,
+                op: Operation,
+                max: u64,
+            ) -> Result[client.Response, u16] waits {
+                let reply = exchange(s.config, s.net, s.clock, s.key, name, data, op, max)
+                if let Delete = op {
+                    if result.is_err(reply) {
+                        // A timed-out DELETE can still reach the bucket. Keep the
+                        // conflicting writer parked for another request deadline.
+                        let _ = host.wait_until(
+                            s.clock,
+                            std.clock.deadline_after_ms(host.mono_ns(s.clock), 60000),
+                        )
+                    }
+                }
+                take reply
+            },
+            scoped fn(take op: cache.Op) -> Result[cache.Found, u16] waits {
+                step(s, take op)
+            },
+            scoped fn(take body: Shared[Bytes]) -> Result[packs.Listed, u16] waits {
+                if list.len(body) <= SMALL {
+                    return Ok(packs.listed(take body))
+                }
+                let Ok(
+                    take helper,
+                ) = task.try_spawn_unit(
+                    s.tasks,
+                    bytes 4 * CATALOG_BYTES,
+                    take body,
+                    packs.listed,
+                ) else {
+                    return Error(503)
+                }
+                Ok(task.join(take helper) ?=> |_| 500u16)
+            },
+            scoped fn(line: String) waits {
+                let _ = stderr.write(s.err, "\(line)\n")
+            },
+        )
+    }
+}

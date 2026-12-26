@@ -97,7 +97,13 @@ fn cache_accepts_a_file_seal_and_promotes_only_checked_disk_bytes(root: Dir) wai
     let seal = checksum(id, digest)
     let _ = apply(
         mut local,
-        Fill(key: clone(id), seal: clone(seal), body: shared.new(clone(body)), file: None),
+        Fill(
+            key: clone(id),
+            seal: clone(seal),
+            body: shared.new(clone(body)),
+            file: None,
+            epoch: None,
+        ),
     )
     assert(take_out(mut local, id, Some(clone(digest)), 64) == Some(clone(body)))
     assert(option.is_none(take_out(mut local, id, Some(std.sha256.hex(b"other")), 64)))
@@ -118,6 +124,7 @@ fn put(mut c: Cache, key: String, digest: String, body: Bytes) waits {
         key,
         digest,
         shared.new(clone(body)),
+        None,
         scoped fn(take op: Op) -> Result[Found, u16] waits {
             Ok(apply(mut c, take op))
         },
@@ -130,7 +137,10 @@ fn take_out(
     expected: Option[String],
     limit: u64,
 ) -> Option[Bytes] waits {
-    let found = result
+    let (
+        take found,
+        _,
+    ) = result
         .unwrap(lookup(
         view_of(c),
         key,
@@ -520,4 +530,95 @@ fn cross_depot(kind: Depot, top: Dir) -> Result[(), String] waits {
     assert(damaged)
     assert(same_members(download(kind, depot, reader, key, app, [], mut asked), [clone(small)]))
     Ok(())
+}
+
+@test
+fn a_missing_pack_restarts_the_upload_once(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let builder = seeded(8)
+    let key = cli.depot_cache.builder_key(builder)
+    let writer = trusting(result.unwrap(std.dir.create_dir_all(d, "writer")), [])
+    let reader = trusting(result.unwrap(std.dir.create_dir_all(d, "reader")), [clone(key)])
+    let app = compiled(b"retry", b"one")
+    let members: List[cli.depot_cache.Member] = [member(1, 4096), member(2, 4096)]
+    let mut paths: List[String] = []
+    let mut tries = 0u64
+    result
+        .unwrap(upload(
+        Served,
+        d,
+        writer,
+        builder,
+        app,
+        members,
+        scoped fn(ask: cli.depot_cache.Ask) -> u16 waits {
+            if let Some(data) = view ask.body {
+                if string.starts_with(ask.path, "/m/p/") {
+                    list.push(mut paths, "p-\(std.sha256.hex(data))")
+                } else {
+                    tries += 1
+                    if tries == 1 {
+                        assert(list.len(paths) == 2)
+                        result.unwrap(std.file.remove(d, paths[0]))
+                    }
+                }
+            }
+            0u16
+        },
+    ))
+    assert(tries == 2 && list.len(paths) == 4 && paths[0] == paths[2] && paths[1] == paths[3])
+    let mut asked = 0u64
+    assert(same_members(download(Served, d, reader, key, app, [], mut asked), members))
+    for path in list.slice(paths, 0, 2) {
+        result.unwrap(std.file.remove(d, path))
+    }
+    assert(list.is_empty(download(Served, d, reader, key, app, [], mut asked)))
+    tries = 0
+    let refused = upload(
+        Served,
+        d,
+        writer,
+        builder,
+        compiled(b"another", b"two"),
+        [member(3, 5)],
+        scoped fn(ask: cli.depot_cache.Ask) -> u16 waits {
+            if option.is_some(ask.body) && string.starts_with(ask.path, "/m/c/") {
+                tries += 1
+                return 409
+            }
+            0u16
+        },
+    )
+    assert(tries == 2 && result.is_err(refused))
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn only_writers_of_the_pack_being_deleted_wait_for_the_origin(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let (take owned, take lock) = result.unwrap(open(d, "depot-cache-parked", "origin", 64, 64))
+    let mut c = take owned
+    let _ = apply(mut c, Claim(key: "pack", now_ms: 0, spare: true))
+    let Claimed = apply(mut c, Claim(key: "pack", now_ms: 3600000, spare: true)) else {
+        fail("missing deletion")
+    }
+    let (take writer, take waiting) = channel.new::[Found](1)
+    attend(mut c, Hold("pack"), take writer)
+    let Error(Empty) = channel.try_receive(waiting) else {
+        fail("writer raced a delete")
+    }
+    let (take another, take ready) = channel.new::[Found](1)
+    attend(mut c, Hold("other"), take another)
+    assert(result.is_ok(channel.try_receive(ready)))
+    let (take finished, take answer) = channel.new::[Found](1)
+    attend(mut c, Settled(key: "pack", deleted: true), take finished)
+    assert(result.is_ok(channel.try_receive(answer)))
+    let Ok(Absent) = channel.try_receive(waiting) else {
+        fail("writer did not resume")
+    }
+    let _ = apply(mut c, Release(["pack", "other"]))
+    let _ = take lock
+    result.unwrap(std.dir.remove_all(root, name))
 }
