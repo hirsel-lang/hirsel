@@ -1325,6 +1325,199 @@ static uint8_t races(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static void unified_index(Word ctx) {
+    Channel ch = hirsel_core_channel_new(ctx, 1, word, 0);
+    assert(!ch.status && ch.sender);
+    Word set = ch.sender;
+    set = ok(IO(0, 77));
+    char data[8] = {0}, got[8] = {0};
+    Buffer buf = {data, 0, sizeof data};
+    Buffer tx = {"ok", 2, 2}, none = {0};
+    Word cross[] = {8, 0, 0}, val = 123, out = 0;
+
+    // Empty-set lookups hit the missing_member sentinel without allocating buckets.
+    assert(IO(8, 777, (Word)&buf).error == OTHER(2));
+    assert(IO(4, 777).error == OTHER(2));
+    assert(IO(11, 777).error == OTHER(2));
+    GOOD(23, 777);
+
+    // 1. Same numeric key registered simultaneously as kind = 1, 2, and 3.
+    Outcome h, dup;
+    int fd = -1, dup_fd = -1;
+    int other = peer(ctx, &h, &fd);
+    Channel local = hirsel_core_conn_new(ctx, 1, 16, cross, 8, 0);
+    assert(local.sender && !local.status);
+    GOOD(2, h.value, 777, 8);
+    GOOD(10, h.written, 777);
+    GOOD(21, local.receiver, 777);
+
+    // Duplicate registration per kind still lends and drops on rejection.
+    int dup_other = peer(ctx, &dup, &dup_fd);
+    assert(IO(2, dup.value, 777, 8).error == OTHER(22));
+    assert(IO(10, dup.written, 777).error == OTHER(22));
+    assert(hirsel_core_net_join(ctx, dup.value, dup.written, 0).error);
+    close(dup_other);
+
+    struct pollfd rd = {fd, POLLIN, 0};
+    assert(write(other, "hi", 2) == 2 && poll(&rd, 1, 2000) == 1);
+    buf.len = 0;
+    pair(IO(8, 777, (Word)&buf), 777, 2);
+    assert(buf.len == 2 && !memcmp(data, "hi", 2));
+    assert(ok(IO(14, 777, (Word)&tx, (Word)&none)) == 2);
+    assert(recv(other, got, 2, MSG_WAITALL) == 2 && !memcmp(got, "ok", 2));
+    assert(!hirsel_core_conn_send(ctx, local.sender, &val, 0, false).kind);
+    pair(EMPTY(20), 777, 0);
+    assert(EMPTY(20).error == 6);
+    assert(!hirsel_core_conn_receive(ctx, local.receiver, &out, 0, false).first && out == 123);
+
+    // Explicit kind = 3 removal leaves kind = 1 and kind = 2 intact; removing kind = 1 leaves kind = 2.
+    GOOD(21, local.receiver, 777);
+    GOOD(23, 777);
+    assert(write(other, "ab", 2) == 2 && poll(&rd, 1, 2000) == 1);
+    buf.len = 0;
+    pair(IO(8, 777, (Word)&buf), 777, 2);
+    assert(buf.len == 2 && !memcmp(data, "ab", 2));
+    GOOD(4, 777);
+    assert(IO(8, 777, (Word)&buf).error == OTHER(2));
+    assert(ok(IO(14, 777, (Word)&tx, (Word)&none)) == 2);
+    assert(recv(other, got, 2, MSG_WAITALL) == 2 && !memcmp(got, "ok", 2));
+    GOOD(11, 777);
+    assert(IO(14, 777, (Word)&tx, (Word)&none).error == OTHER(2));
+    close(other);
+
+    // 2. shared_local replacing the sole member (1 -> 0 -> 1 inside shared_local).
+    Channel local2 = hirsel_core_conn_new(ctx, 1, 16, cross, 8, 0);
+    assert(local2.sender && !local2.status);
+    GOOD(21, local.receiver, 500);
+    GOOD(21, local2.receiver, 500);
+    assert(!hirsel_core_conn_send(ctx, local.sender, &val, 0, false).kind);
+    assert(EMPTY(20).error == 6);
+    assert(!hirsel_core_conn_send(ctx, local2.sender, &val, 0, false).kind);
+    pair(EMPTY(20), 500, 0);
+    assert(EMPTY(20).error == 6);
+    assert(!hirsel_core_conn_receive(ctx, local.receiver, &out, 0, false).first);
+    assert(!hirsel_core_conn_receive(ctx, local2.receiver, &out, 0, false).first);
+
+    // 3. member_count -> 0 -> 1 -> 0 transitions with native readers.
+    for (Word k = 501; k <= 502; ++k) {
+        other = peer(ctx, &h, &fd);
+        hirsel_core_socket_drop(ctx, h.written);
+        GOOD(2, h.value, k, 4);
+        rd.fd = fd;
+        char c = (char)('x' + (k - 501));
+        assert(write(other, &c, 1) == 1 && poll(&rd, 1, 2000) == 1);
+        buf.len = 0;
+        pair(IO(8, k, (Word)&buf), k, 1);
+        assert(buf.len == 1 && data[0] == c);
+        GOOD(4, k);
+        assert(IO(8, k, (Word)&buf).error == OTHER(2));
+        close(other);
+    }
+
+    // 4. shared_arm failure rollback: on empty set (0 -> 1 -> 0), unbounded unselectable
+    // rollback, and across the initial 8 -> 16 bucket rehash boundary (8 -> 9 -> 8).
+    other = peer(ctx, &h, &fd);
+    refuse_watch = true;
+    Outcome failed = IO(2, h.value, 600, 4);
+    refuse_watch = false;
+    assert(failed.error == 13);
+    assert(IO(8, 600, (Word)&buf).error == OTHER(2) && IO(4, 600).error == OTHER(2));
+    assert(hirsel_core_net_join(ctx, h.value, h.written, 0).error);
+    hirsel_core_socket_drop(ctx, h.written);
+    close(other);
+
+    other = peer(ctx, &h, &fd);
+    refuse_watch = true;
+    failed = IO(1, h.value, 601);
+    refuse_watch = false;
+    assert(failed.error == 13);
+    Word hint_keys[1];
+    Buffer hints = {hint_keys, 0, 1};
+    pair(IO(7, (Word)&hints), 0, 0);
+    hirsel_core_socket_drop(ctx, h.written);
+    close(other);
+
+    for (Word i = 0; i < 8; ++i) GOOD(21, local.receiver, 1000 + i);
+    other = peer(ctx, &h, &fd);
+    refuse_watch = true;
+    failed = IO(2, h.value, 1008, 4);
+    refuse_watch = false;
+    assert(failed.error == 13);
+    assert(IO(8, 1008, (Word)&buf).error == OTHER(2) && IO(4, 1008).error == OTHER(2));
+    hirsel_core_socket_drop(ctx, h.written);
+    close(other);
+    for (Word i = 0; i < 8; ++i) GOOD(23, 1000 + i);
+
+    // 5. Rehash growth (>8, >64 members: 12 readers + 12 writers + 56 locals = 80 members),
+    // verifying lookups, selective removals, and shared_close freeing s.buckets on the last member.
+    enum { NATIVE = 12, LOCALS = 56 };
+    int peers[NATIVE], fds[NATIVE];
+    for (int i = 0; i < NATIVE; ++i) {
+        Outcome pair_h;
+        peers[i] = peer(ctx, &pair_h, &fds[i]);
+        GOOD(2, pair_h.value, (Word)(i + 1), 8);
+        GOOD(10, pair_h.written, (Word)(i + 1));
+    }
+    for (int i = 0; i < LOCALS; ++i) GOOD(21, local.receiver, (Word)(i + 1));
+
+    for (int i = 0; i < NATIVE; ++i) {
+        char ch_in = (char)('A' + i), ch_out = (char)('a' + i), got_out = 0;
+        rd.fd = fds[i];
+        assert(write(peers[i], &ch_in, 1) == 1 && poll(&rd, 1, 2000) == 1);
+        buf.len = 0;
+        pair(IO(8, (Word)(i + 1), (Word)&buf), (Word)(i + 1), 1);
+        assert(buf.len == 1 && data[0] == ch_in);
+        Buffer one = {&ch_out, 1, 1};
+        assert(ok(IO(14, (Word)(i + 1), (Word)&one, (Word)&none)) == 1);
+        assert(recv(peers[i], &got_out, 1, MSG_WAITALL) == 1 && got_out == ch_out);
+    }
+
+    for (int i = 0; i < NATIVE / 2; ++i) {
+        GOOD(4, (Word)(i + 1));
+        GOOD(11, (Word)(i + 1));
+    }
+    for (int i = 0; i < 40; ++i) GOOD(23, (Word)(i + 1));
+    for (int i = 0; i < NATIVE / 2; ++i) {
+        assert(IO(8, (Word)(i + 1), (Word)&buf).error == OTHER(2));
+        assert(IO(14, (Word)(i + 1), (Word)&tx, (Word)&none).error == OTHER(2));
+    }
+    for (int i = NATIVE / 2; i < NATIVE; ++i) {
+        char ch_in = (char)('M' + i), ch_out = (char)('m' + i), got_out = 0;
+        rd.fd = fds[i];
+        assert(write(peers[i], &ch_in, 1) == 1 && poll(&rd, 1, 2000) == 1);
+        buf.len = 0;
+        pair(IO(8, (Word)(i + 1), (Word)&buf), (Word)(i + 1), 1);
+        assert(buf.len == 1 && data[0] == ch_in);
+        Buffer one = {&ch_out, 1, 1};
+        assert(ok(IO(14, (Word)(i + 1), (Word)&one, (Word)&none)) == 1);
+        assert(recv(peers[i], &got_out, 1, MSG_WAITALL) == 1 && got_out == ch_out);
+    }
+
+    // Close with 28 members still populated across the 128-bucket table.
+    GOOD(24);
+    for (int i = 0; i < NATIVE; ++i) {
+        struct pollfd eof = {peers[i], POLLIN, 0};
+        char byte;
+        assert(poll(&eof, 1, 2000) == 1 && recv(peers[i], &byte, 1, MSG_DONTWAIT) == 0);
+        close(peers[i]);
+    }
+
+    // Closing an already-empty ReceiveSet (s.buckets == 0) also succeeds cleanly.
+    set = ch.sender;
+    set = ok(IO(0, 78));
+    GOOD(24);
+
+    hirsel_core_client_drop(ctx, local.sender);
+    assert(!hirsel_core_inbox_drop(ctx, local.receiver));
+    hirsel_core_client_drop(ctx, local2.sender);
+    assert(!hirsel_core_inbox_drop(ctx, local2.receiver));
+    hirsel_core_sender_drop(ch.sender);
+    Word note;
+    while (!hirsel_core_try_receive(ch.receiver, &note)) assert(note == 77);
+    assert(hirsel_core_try_receive(ch.receiver, &note) == 2);
+    assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
@@ -1344,6 +1537,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     quiet_stamps(ctx, set, ch);
     served(ctx, set);
     served_closed(ctx, set);
+    unified_index(ctx);
     assert(!ok(EMPTY(24)));
     assert(EMPTY(20).error == 1);
     Word next = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 88, 0));

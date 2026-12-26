@@ -32,7 +32,6 @@ type ReceiveSet {
     sender: u64,
     note: u64,
     armed: u64,
-    members: u64,
     stamps: u64,
     last: u64,
     count: u64,
@@ -44,14 +43,9 @@ type ReceiveSet {
     served: u64,
     outstanding: u64,
     unselectable: u64,
-    reader_buckets: u64,
-    reader_bits: u64,
-    reader_count: u64
-}
-
-type IndexedReader {
-    member: Member,
-    chain: u64
+    buckets: u64,
+    bucket_bits: u64,
+    member_count: u64
 }
 
 type ServedMember {
@@ -135,86 +129,73 @@ pub fn hirsel_core_host_shared_receive(
     }
 }
 
+const missing_member: Inline[u64, 1] = [0]
+
+@private_kernel
+fn member_bucket(buckets: u64, bits: u64, kind: u64, key: u64) -> u64 noalloc {
+    let mixed = (key ^ (key >> 32)) ^ (kind * 0xbf58476d1ce4e5b9)
+    buckets + 8 * ((mixed * 0x9e3779b97f4a7c15) >> (64 - bits))
+}
+
 @private_kernel
 fn member_link(p: u64, kind: u64, key: u64) -> u64 noalloc {
-    let mut link = p + rt.offset_of(ReceiveSet, members)
-    let mut found = false
-    while !found && rt.load64(link) != 0 {
-        let m = rt.borrow(Member, rt.load64(link))
-        found = m.key == key && m.kind == kind
-        if !found {
-            link = rt.load64(link)
-        }
-    }
-    link
-}
-
-@private_kernel
-fn reader_bucket(buckets: u64, bits: u64, key: u64) -> u64 noalloc {
-    buckets + 8 * ((key * 0x9e3779b97f4a7c15) >> (64 - bits))
-}
-
-@private_kernel
-fn reader_link(p: u64, key: u64) -> u64 noalloc {
     let s = rt.borrow(ReceiveSet, p)
-    let mut link = reader_bucket(s.reader_buckets, s.reader_bits, key)
-    while rt.load64(link) != 0 && rt.borrow(Member, rt.load64(link)).key != key {
-        link = rt.load64(link) + rt.offset_of(IndexedReader, chain)
+    if s.buckets == 0 {
+        rt.global(missing_member)
+    } else {
+        let mut link = member_bucket(s.buckets, s.bucket_bits, kind, key)
+        let mut found = false
+        while !found && rt.load64(link) != 0 {
+            let at = rt.load64(link)
+            let m = rt.borrow(Member, at)
+            found = m.key == key && m.kind == kind
+            if !found {
+                link = at + rt.offset_of(Member, next)
+            }
+        }
+        link
     }
-    link
 }
 
 @private_kernel
-fn chain_reader(buckets: u64, bits: u64, at: u64) noalloc {
-    let slot = reader_bucket(buckets, bits, rt.borrow(Member, at).key)
-    rt.store64(at + rt.offset_of(IndexedReader, chain), rt.load64(slot))
+fn member_chain(buckets: u64, bits: u64, at: u64) noalloc {
+    let m = rt.borrow_mut(Member, at)
+    let slot = member_bucket(buckets, bits, m.kind, m.key)
+    m.next = rt.load64(slot)
     rt.store64(slot, at)
 }
 
 @private_kernel
-fn index_reader(ctx: u64, p: u64, at: u64) noalloc {
+fn member_insert(ctx: u64, p: u64, at: u64) noalloc {
     let s = rt.borrow_mut(ReceiveSet, p)
-    let capacity = if s.reader_buckets == 0 {
+    let capacity = if s.buckets == 0 {
         0
     } else {
-        1 << s.reader_bits
+        1 << s.bucket_bits
     }
-    if s.reader_count == capacity {
+    if s.member_count == capacity {
         let bits = if capacity == 0 {
             3
         } else {
-            s.reader_bits + 1
+            s.bucket_bits + 1
         }
         let buckets = shared_storage(ctx, 8 << bits)
         let mut i = 0
         while i < capacity {
-            let mut item = rt.load64(s.reader_buckets + 8 * i)
+            let mut item = rt.load64(s.buckets + 8 * i)
             while item != 0 {
-                let next = rt.borrow(IndexedReader, item).chain
-                chain_reader(buckets, bits, item)
+                let next = rt.borrow(Member, item).next
+                member_chain(buckets, bits, item)
                 item = next
             }
             i = i + 1
         }
-        c_void.hirsel_core_free(s.reader_buckets, 0)
-        s.reader_buckets = buckets
-        s.reader_bits = bits
+        c_void.hirsel_core_free(s.buckets, 0)
+        s.buckets = buckets
+        s.bucket_bits = bits
     }
-    chain_reader(s.reader_buckets, s.reader_bits, at)
-    s.reader_count = s.reader_count + 1
-}
-
-@private_kernel
-fn unindex_reader(p: u64, at: u64) noalloc {
-    let s = rt.borrow_mut(ReceiveSet, p)
-    let slot = reader_link(p, rt.borrow(Member, at).key)
-    rt.store64(slot, rt.borrow(IndexedReader, at).chain)
-    s.reader_count = s.reader_count - 1
-    if s.reader_count == 0 {
-        c_void.hirsel_core_free(s.reader_buckets, 0)
-        s.reader_buckets = 0
-        s.reader_bits = 0
-    }
+    member_chain(s.buckets, s.bucket_bits, at)
+    s.member_count = s.member_count + 1
 }
 
 @private_kernel
@@ -291,13 +272,10 @@ fn shared_add(ctx: u64, p: u64, mode: u64, args: u64, site: u64) -> Outcome noal
     } else {
         1
     }
-    let link = member_link(p, kind, key)
     let at = shared_storage(
         ctx,
         if half >> 63 != 0 {
             bytes[ServedMember]
-        } else if mode == 2 {
-            bytes[IndexedReader]
         } else {
             bytes[Member]
         },
@@ -327,7 +305,7 @@ fn shared_add(ctx: u64, p: u64, mode: u64, args: u64, site: u64) -> Outcome noal
         } else {
             net_error(22)
         }
-    } else if rt.load64(link) != 0 {
+    } else if rt.load64(member_link(p, kind, key)) != 0 {
         let restored = lend_half(ctx, at, false)
         if m.port == 0 {
             hirsel_core_live_socket_drop(ctx, half)
@@ -337,24 +315,20 @@ fn shared_add(ctx: u64, p: u64, mode: u64, args: u64, site: u64) -> Outcome noal
         c_void.hirsel_core_free(at, 0)
         net_error(22)
     } else {
-        rt.store64(link, at)
+        member_insert(ctx, p, at)
         if m.port != 0 && kind == 1 {
             shared_issue(ctx, at, 18, 0, 0, 0)
         }
         if m.port == 0 && m.tls == 0 && m.flags == 0 {
             m.flags = shared_stamp_flags(m.fd)
         }
-        let s = rt.borrow_mut(ReceiveSet, p)
-        if kind == 1 {
-            if m.bounded == 0 || m.port != 0 {
-                s.unselectable = s.unselectable + 1
-            } else {
-                index_reader(ctx, p, at)
-            }
+        if kind == 1 && (m.bounded == 0 || m.port != 0) {
+            let s = rt.borrow_mut(ReceiveSet, p)
+            s.unselectable = s.unselectable + 1
         }
         let rc = shared_arm(ctx, at)
         if rc != 0 {
-            shared_release_member(ctx, p, link, false)
+            shared_release_member(ctx, p, member_link(p, kind, key), false)
         }
         net_error(rt.sys_errno(rc))
     }
@@ -365,18 +339,20 @@ fn shared_release_member(ctx: u64, p: u64, link: u64, keep: bool) noalloc {
     let at = rt.load64(link)
     let m = rt.borrow(Member, at)
     shared_untrack(at)
-    if m.kind == 1 {
-        if m.bounded == 0 || m.port != 0 {
-            let s = rt.borrow_mut(ReceiveSet, p)
-            s.unselectable = s.unselectable - 1
-        } else {
-            unindex_reader(p, at)
-        }
+    let s = rt.borrow_mut(ReceiveSet, p)
+    if m.kind == 1 && (m.bounded == 0 || m.port != 0) {
+        s.unselectable = s.unselectable - 1
     }
     if m.kind != 3 && m.port == 0 {
         c_void.hirsel_core_io_unwatch(ctx, at + rt.offset_of(Member, watch))
     }
     rt.store64(link, m.next)
+    s.member_count = s.member_count - 1
+    if s.member_count == 0 {
+        c_void.hirsel_core_free(s.buckets, 0)
+        s.buckets = 0
+        s.bucket_bits = 0
+    }
     if m.kind == 3 {
         shared_local_untrack(at)
         let ignored = c.hirsel_core_shared_local(ctx, 23, m.local, 0)
@@ -408,8 +384,16 @@ fn shared_close(ctx: u64, link: u64) noalloc {
     let p = rt.load64(link)
     let s = rt.borrow(ReceiveSet, p)
     rt.store64(link, s.next)
-    while s.members != 0 {
-        shared_release_member(ctx, p, p + rt.offset_of(ReceiveSet, members), false)
+    if s.buckets != 0 {
+        let capacity = 1 << s.bucket_bits
+        let mut i = 0
+        while i < capacity && s.buckets != 0 {
+            let slot = s.buckets + 8 * i
+            while s.buckets != 0 && rt.load64(slot) != 0 {
+                shared_release_member(ctx, p, slot, false)
+            }
+            i = i + 1
+        }
     }
     c_void.hirsel_core_sender_drop(s.sender)
     c_void.hirsel_core_free(p, 0)
@@ -443,8 +427,7 @@ fn shared_local(ctx: u64, p: u64, mode: u64, args: u64) -> Outcome noalloc {
         c_void.hirsel_core_shared_pending(ctx)
         m.half = mode
         m.local = c.hirsel_core_shared_local(ctx, mode, rt.load64(args), rt.load64(args + 8))
-        m.next = rt.load64(link)
-        rt.store64(link, at)
+        member_insert(ctx, p, at)
     }
     result(0, 0, 0)
 }
