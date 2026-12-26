@@ -1047,14 +1047,149 @@ fn project_typed(
     Ok(take values)
 }
 
+fn scalar_call(kind: u8, target: u32) -> bool {
+    if kind == check.WRAPPING {
+        return target == int.widen(source.syntax.ADD)
+            || target == int.widen(source.syntax.SUB)
+            || target == int.widen(source.syntax.MUL)
+    }
+    closed.scalar_intrinsic(kind)
+        || kind == check.SATURATING
+        || kind == check.SAME_WORDS
+        || kind == check.TRUNCATE
+        || kind == check.NARROW
+        || kind == check.LEADING_ZEROS
+        || kind == check.TRAILING_ZEROS
+        || kind == check.COUNT_ONES
+        || kind == check.REVERSE
+}
+
+fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
+    let sig = view c.signatures[index]
+    if !check.scalar(sig.result) {
+        return false
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] != source.syntax.PLAIN || !check.scalar(sig.params[k]) {
+            return false
+        }
+    }
+    let mut pending: List[source.syntax.ExprId] = [m.functions[index].body]
+    while let Some(x) = ir.pop(mut pending) {
+        let i: u64 = int.widen(x.index)
+        let t = c.types[i]
+        if (t != types.UNIT && !check.scalar(t))
+            || map.len(c.coverage) != 0 && map.contains(c.coverage, x.index) {
+            return false
+        }
+        if c.kind[i] == check.LOCAL || c.constant[i] && c.kind[i] != check.NARROW {
+            continue
+        }
+        match source.syntax.expr(m, x) {
+            Unit(..) => {}
+            Block(
+                stmts: stmts,
+                tail: tail,
+                label: label,
+                ..,
+            ) if label == source.syntax.NO_TOKEN => {
+                if let Some(v) = tail {
+                    ir.push(mut pending, v)
+                }
+                for k in check.low(stmts) .. check.high(stmts) {
+                    match m.stmts[k] {
+                        Let(value: v, ..) | Eval(v) => ir.push(mut pending, v),
+                        Assign(target: a, value: v, ..) => {
+                            if c.kind[int.widen(a.index)] != check.LOCAL {
+                                return false
+                            }
+                            ir.push(mut pending, a)
+                            ir.push(mut pending, v)
+                        },
+                    }
+                }
+            },
+            Ascribe(value: v, ..) | Unary(operand: v, ..) => ir.push(mut pending, v),
+            Binary(
+                op: op,
+                left: a,
+                right: b,
+                ..,
+            ) if op != source.syntax.AND && op != source.syntax.OR => {
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
+            },
+            If(condition: a, yes: b, no: other, ..) => {
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
+                if let Some(v) = other {
+                    ir.push(mut pending, v)
+                }
+            },
+            While(condition: a, body: b, limit: None, ..) => {
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
+            },
+            For(pattern: p, iter: r, body: b, ..) => {
+                let Interval(low: lo, high: hi, ..) = source.syntax.expr(m, r) else {
+                    return false
+                }
+                let at: u64 = int.widen(p.index)
+                if c.pat_kind[at] != patterns.P_WILD
+                    && (
+                        c.pat_kind[at] != patterns.P_BIND
+                            || c.local_binding[int.widen(c.pat_target[at])] != check.Immutable
+                    ) {
+                    return false
+                }
+                ir.push(mut pending, lo)
+                ir.push(mut pending, hi)
+                ir.push(mut pending, b)
+            },
+            Match(subject: v, arms: arms, ..) => {
+                let subject = c.types[int.widen(v.index)]
+                if types.is_signed(subject)
+                    || !types.is_integer(subject)
+                        && subject != types.BOOL
+                        && subject != types.CHAR {
+                    return false
+                }
+                ir.push(mut pending, v)
+                for k in check.low(arms) .. check.high(arms) {
+                    let arm = m.arms[k]
+                    let p = c.pat_kind[int.widen(arm.pattern.index)]
+                    if p != patterns.P_VALUE && p != patterns.P_WILD {
+                        return false
+                    }
+                    if let Some(g) = arm.guard {
+                        ir.push(mut pending, g)
+                    }
+                    ir.push(mut pending, arm.body)
+                }
+            },
+            Call(args: args, ..) if scalar_call(c.kind[i], c.target[i]) => {
+                for k in check.low(args) .. check.high(args) {
+                    ir.push(mut pending, m.args[k].value)
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn typed_function(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     index: u64,
     base: u64,
+    force_typed: bool,
 ) -> Result[bool, String] {
     if l.returns == ANCHORED || !list.is_empty(l.callback_args) {
+        return Ok(false)
+    }
+    if !force_typed && !scalar_body(m, c, index) {
         return Ok(false)
     }
     let steps = if l.program.tasks {
