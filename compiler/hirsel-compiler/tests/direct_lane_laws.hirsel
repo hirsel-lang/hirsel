@@ -4387,3 +4387,152 @@ fn x86_two_halves_survive_calls_and_unaligned_loads() {
         }
     }
 }
+
+@test
+fn x86_wide_division_preserves_carried_words_and_refuses_overflow() {
+    let source =
+        #|graph v1
+        #|values 30
+        #|b0(v0, v1, v2, v3):
+        #|  v4 = ge u64 v0, v2
+        #|  branch v4, b6, b1
+        #|b1:
+        #|  v5 = const 63
+        #|  v6 = const 1
+        #|  v7 = const 64
+        #|  jump b2(v0, v1, v7, v3)
+        #|b2(v8, v9, v10, v11):
+        #|  v12 = shr u64 v8, v5
+        #|  v13 = shr u64 v9, v5
+        #|  v14 = add v8, v8
+        #|  v15 = add v14, v13
+        #|  v16 = add v9, v9
+        #|  v17 = eq u64 v12, v6
+        #|  v18 = ge u64 v15, v2
+        #|  v19 = bitor u64 v17, v18
+        #|  branch v19, b3, b4(v15, v16, v11)
+        #|b3:
+        #|  v20 = sub v15, v2
+        #|  v21 = add v16, v6
+        #|  jump b4(v20, v21, v11)
+        #|b4(v22, v23, v24):
+        #|  v25 = sub v10, v6
+        #|  v26 = ge u64 v25, v6
+        #|  branch v26, b2(v22, v23, v25, v24), b5
+        #|b5:
+        #|  v27 = bitxor u64 v22, v23
+        #|  v28 = add v27, v24
+        #|  return v28
+        #|b6:
+        #|  v29 = const 77
+        #|  return v29
+        #|
+    let raw: List[ir.Body] = [rv_finish(load(source))]
+    let done = led_loops(raw)
+    let plans = x86_selections(done[0])
+    let code = code_of(re_native(done[0]))
+    assert(has_bytes(code, b"\x49\xf7\xf2"))
+    for d in [0u64, 1u64, 3u64, 1000000009u64, 1u64 << 63, int.U64_MAX] {
+        for h in [0u64, int.saturating_sub(d, 1), d, int.U64_MAX] {
+            for l in [0u64, 1u64, 0x876543210fedcba9u64, int.U64_MAX] {
+                let args: List[u64] = [h, l, d, 19]
+                let mut vm = rn_vm()
+                let result = option.unwrap(rn_body(mut vm, raw, 0, args))
+                if h >= d {
+                    assert(result == [77u64])
+                }
+                for p in plans {
+                    assert(x86_run(p, args) == (result[0], 0u64))
+                }
+            }
+        }
+    }
+    for bad in [
+        swap(source, "v20, v21, v11", "v20, v21, v6"),
+        swap(source, "v25, v24", "v25, v6"),
+        swap(source, "ge u64 v0", "gt u64 v0"),
+    ] {
+        let changed = led_loops([rv_finish(load(bad))])
+        assert(!calls_runtime(changed[0], "u64_div_wide"))
+    }
+}
+
+// Walk the scalar control of a dot product. The accumulator never feeds an
+// address or a guard. Return the first failing block and the number of tests.
+fn dot_guard_path(b: ir.Body, x: u64, y: u64, row: u64, start: u64) -> (u64, u64) {
+    let mut vm = rn_vm()
+    let data = rn_alloc(mut vm, 256)
+    let a = loop_list(mut vm, data, x)
+    let w = loop_list(mut vm, data, y)
+    let mut args: List[u64] = [a, w, row, start, 32]
+    let mut names: List[u64] = []
+    list.fill(mut names, 2 * ir.names(b), 0)
+    let mut tests = 0u64
+    let mut t = 0u64
+    for _ in 0u64 .. 128 {
+        let block = b.blocks[t]
+        for j in 0u64 .. list.len(args) {
+            names[ir.value_name(ir.param(b, t, j))] = args[j]
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if machine.pack_call(b, i) != None {
+                continue
+            }
+            if rn_inst(mut vm, [], b, mut names, RN_STACK - 8, i) != RN_NONE {
+                return (int.U64_MAX, tests)
+            }
+        }
+        let edge = match block.term {
+            ir.Jump(e) => e,
+            ir.Branch(condition: v, yes: yes, no: no) => {
+                tests += 1
+                if names[ir.value_name(v)] == 0 {
+                    no
+                } else {
+                    yes
+                }
+            }
+            ir.Raise(cause: ir.Bounds, ..) => return (t, tests),
+            ir.Return(_) => return (0, tests),
+            _ => fail("unexpected dot control"),
+        }
+        let (next, incoming) = rn_edge(b, names, edge)
+        t = next
+        args = take incoming
+    }
+    fail("dot loop did not exit")
+}
+
+@test
+fn x86_vector_windows_keep_the_first_short_read_and_checked_sum() {
+    let mut src =
+        "fn f(x: List[i16], w: List[i16], row: u64, start: u64, end: u64) -> i32 {\n    let mut acc: Simd[i32, 4] = simd.splat(0i32)\n    let mut j = start\n    while j + 32 <= end {\n"
+    for k in [0u64, 8u64, 16u64, 24u64] {
+        string.push(
+            mut src, "        let a\(k): Simd[i16, 8] = list.lanes(x, j + \(k))\n        let b\(k): Simd[i16, 8] = list.lanes(w, row + j + \(k))\n        acc = simd.wrapping_add(acc, simd.madd_i16(a\(k), b\(k)))\n",
+        )
+    }
+    string.push(
+        mut src,
+        "        j += 32\n    }\n    let mut lanes: Inline[i32, 4] = [0; 4]\n    inline.set_lanes(mut lanes, 0, acc)\n    lanes[0]\n}\n",
+    )
+    let raw = lowered_first_body(src)
+    let lower.Simplified(body: take opt, ..) = result.unwrap(lower.simplify(raw))
+    let before = option.unwrap(take opt)
+    let mut known = lower.nothing_known()
+    let after = option.unwrap(lower.tested_loops(before, mut known))
+    assert(ir.validate(after, ir.After) == Ok(()))
+    let m = re_compiled(raw)
+    assert(has_opcode(m, 0x0FF5))
+    for n in 0u64 .. 34 {
+        for k in 0u64 .. 34 {
+            let (old, _) = dot_guard_path(before, n, k + 1, 1, 0)
+            let (new, _) = dot_guard_path(after, n, k + 1, 1, 0)
+            assert(old == new && (new == 0) == (n >= 32 && k >= 32))
+        }
+    }
+    let (_, old) = dot_guard_path(before, 32, 32, 0, 0)
+    let (_, new) = dot_guard_path(after, 32, 32, 0, 0)
+    assert(new + 4 <= old)
+    assert(dot_guard_path(after, 32, 32, 0, int.U64_MAX).0 == int.U64_MAX)
+}

@@ -1957,3 +1957,280 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
     pr_apply(mut b, to, gone)
     true
 }
+
+// Consecutive vector reads often alternate between two independent spans.
+// Test the furthest offset in each. On a miss, replay the comparisons in
+// source order so the first failing read keeps its own site and cleanup.
+type SpanTest: plain {
+    block: u64,
+    base: ir.ValueId,
+    limit: ir.ValueId,
+    offset: u64,
+    pass: ir.EdgeId,
+    miss: ir.EdgeId,
+}
+
+fn span_test(b: ir.Body, defs: List[u64], t: u64) -> Option[SpanTest] {
+    let block = b.blocks[t]
+    let ir.Branch(condition: v, yes: y, no: n) = block.term else {
+        return None
+    }
+    if block.insts.len != 1
+        || b.edges[int.widen(y.id)].args.len != 0
+        || b.edges[int.widen(n.id)].args.len != 0 {
+        return None
+    }
+    let ir.Raise(
+        cause: ir.Bounds,
+        ..,
+    ) = b.blocks[int.widen(b.edges[int.widen(n.id)].target.id)].term else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Le,
+        ty: ir.U64,
+        result: r,
+        left: index,
+        right: limit,
+    ) = b.insts[int.widen(block.insts.start)] else {
+        return None
+    }
+    let at = defs[ir.value_name(index)]
+    if r != v || at == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64 | ir.U64,
+        left: base,
+        right: add,
+        fail: None,
+        ..,
+    ) = b.insts[at] else {
+        return None
+    }
+    let offset = bits_made(b, defs, ir.value_name(add))?
+    Some(SpanTest(block: t, base: base, limit: limit, offset: offset, pass: y, miss: n))
+}
+
+fn following_span(b: ir.Body, f: PrFlow, defs: List[u64], start: ir.EdgeId) -> Option[SpanTest] {
+    let mut edge = start
+    for _ in 0u64 .. 8 {
+        let t: u64 = int.widen(b.edges[int.widen(edge.id)].target.id)
+        if t == 0 || f.exc[t] || f.headers[t] || list.len(f.preds[t]) != 1 {
+            return None
+        }
+        let block = b.blocks[t]
+        let ir.Jump(e) = block.term else {
+            return span_test(b, defs, t)
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            match b.insts[i] {
+                ir.Const(..)
+                    | ir.Read(..)
+                    | ir.Place(fail: None, ..)
+                    | ir.Binary(op: ir.Add | ir.Mul, fail: None, ..) => {}
+                ir.Call(
+                    call: c,
+                ) if b.calls[int.widen(c.id)].fail == None && machine.pack_call(b, i) != None => {}
+                _ => return None,
+            }
+        }
+        edge = e
+    }
+    None
+}
+
+// Either the subtraction limit - base is exact, or a checked addition
+// dominating this path already proved that base + offset cannot wrap.
+fn span_room(b: ir.Body, f: PrFlow, defs: List[u64], start: u64, test: SpanTest) -> Option[bool] {
+    let mut t = start
+    for _ in 0u64 .. 16 {
+        if t == 0 || f.exc[t] || list.len(f.preds[t]) != 1 {
+            break
+        }
+        let prev = f.preds[t][0]
+        let block = b.blocks[prev]
+        if let ir.Branch(
+            condition: v,
+            yes: y,
+            no: n,
+        ) = block
+            .term && int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == t
+            && b.edges[int.widen(n.id)].target != b.edges[int.widen(y.id)].target
+            && defs[ir.value_name(v)] != PR_NONE
+            && b.insts[defs[ir.value_name(v)]]
+                == ir.Compare(
+                    op: ir.Le,
+                    ty: ir.U64,
+                    result: v,
+                    left: test.base,
+                    right: test.limit,
+                ) {
+            return Some(true)
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Binary(
+                op: ir.Add,
+                ty: ir.U64,
+                left: x,
+                right: k,
+                fail: Some(_),
+                ..,
+            ) = b.insts[i] && x == test.base {
+                if let Some(n) = bits_made(b, defs, ir.value_name(k)) && n >= test.offset {
+                    return Some(false)
+                }
+            }
+        }
+        t = prev
+    }
+    None
+}
+
+fn span_branch(
+    mut w: ir.Body,
+    test: SpanTest,
+    room: bool,
+    pass: ir.EdgeId,
+    miss: ir.EdgeId,
+    origin: ir.Origin,
+) {
+    let start = list.len(w.insts)
+    let offset = fresh_value(mut w)
+    let word = fresh_value(mut w)
+    let ok = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: offset, bits: test.offset))
+    let (op, x, y, l, r) = if room {
+        (ir.Sub, test.limit, test.base, offset, word)
+    } else {
+        (ir.Add, test.base, offset, word, test.limit)
+    }
+    ir.push(mut w.insts, ir.Binary(op: op, ty: ir.I64, result: word, left: x, right: y, fail: None))
+    ir.push(mut w.insts, ir.Compare(op: ir.Le, ty: ir.U64, result: ok, left: l, right: r))
+    for _ in start .. list.len(w.insts) {
+        ir.push(mut w.origins, origin)
+    }
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: pk_range(0, 0),
+            insts: pk_range(start, list.len(w.insts)),
+            term: ir.Branch(condition: ok, yes: pass, no: miss),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+}
+
+fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.len(b.blocks) < 8 {
+        return None
+    }
+    let mut vectors = false
+    for row in view b.calls {
+        if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
+            vectors = true
+            break
+        }
+    }
+    if !vectors || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.is_empty(f.headers) {
+        return None
+    }
+    let defs = bound_defs(b, f)?
+    for t in f.order {
+        let Some(first) = span_test(b, defs, t) else {
+            continue
+        }
+        let mut tests: List[SpanTest] = [first]
+        let mut furthest: List[SpanTest] = [first]
+        let mut edge = first.pass
+        while list.len(tests) < 16 {
+            let Some(next) = following_span(b, f, defs, edge) else {
+                break
+            }
+            let mut found = false
+            for i in 0u64 .. list.len(furthest) {
+                if next.base == furthest[i].base && next.limit == furthest[i].limit {
+                    if next.offset > furthest[i].offset {
+                        furthest[i] = next
+                    }
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if list.len(furthest) == 2 {
+                    break
+                }
+                ir.push(mut furthest, next)
+            }
+            ir.push(mut tests, next)
+            edge = next.pass
+        }
+        if list.len(tests) < 3 * list.len(furthest) {
+            continue
+        }
+        let mut rooms: List[bool] = []
+        for last in furthest {
+            if let Some(room) = span_room(b, f, defs, t, last) {
+                ir.push(mut rooms, room)
+            }
+        }
+        if list.len(rooms) != list.len(furthest) {
+            continue
+        }
+        let uses = pr_uses(b)
+        let mut w = ir.dup(b)
+        let start = list.len(w.blocks)
+        let replay = start + list.len(furthest)
+        let resume: u64 = int.widen(b.edges[int.widen(first.pass.id)].target.id)
+        for i in 0u64 .. list.len(furthest) {
+            let pass = if start + i + 1 == replay {
+                first.pass
+            } else {
+                fresh_edge(mut w, start + i + 1, [])
+            }
+            let miss = fresh_edge(mut w, replay, [])
+            span_branch(
+                mut w,
+                furthest[i],
+                rooms[i],
+                pass,
+                miss,
+                b.origins[int.widen(b.blocks[t].insts.start)],
+            )
+        }
+        for i in 0u64 .. list.len(tests) {
+            let test = tests[i]
+            let at: u64 = int.widen(b.blocks[test.block].insts.start)
+            let ir.Compare(result: v, ..) = b.insts[at] else {
+                return None
+            }
+            if uses[ir.value_name(v)] != 1 {
+                return None
+            }
+            let to = if i + 1 == list.len(tests) {
+                resume
+            } else {
+                replay + i + 1
+            }
+            let pass = fresh_edge(mut w, to, [])
+            span_branch(mut w, test, false, pass, test.miss, b.origins[at])
+            w.insts[at] = ir.Const(result: v, bits: 1)
+            w.blocks[test.block].term = ir.Jump(test.pass)
+        }
+        let enter = fresh_edge(mut w, start, [])
+        w.blocks[t].term = ir.Jump(enter)
+        // The inputs must be available before the reads and no cleanup may
+        // need a result of a skipped read.
+        let _ = bound_defs(w, pr_flow(pr_exits(w))?)?
+        return Some(take w)
+    }
+    None
+}
