@@ -78,6 +78,127 @@ fn encode_staged_at(
     )
 }
 
+type InlineFrame {
+    prepared: Box[txn.Prepared],
+    start: u64,
+    size: u64,
+    limit: u64,
+    single: bool,
+    branch: u32,
+    version: u64,
+    at: u64,
+}
+
+fn inline_frame_size(draft: txn.Prepared, base: pages.PageTree) -> Option[u64] {
+    let n = pages.data_row_count(draft.ops)
+    let m = pages.data_row_count(draft.stream_ops)
+    if n == 0
+        || n > 2
+        || m > 2
+        || option.is_some(draft.tiered)
+        || option.is_some(draft.keyed)
+        || pages.draft_has_chunks(draft.ops)
+        || pages.draft_has_chunks(draft.stream_ops)
+        || draft.base_stamp != pages.tree_stamp(base) {
+        return None
+    }
+    let mut size = 42u64
+    for i in 0 .. n {
+        let row = pages.data_row(draft.ops, i)
+        if option.is_none(row.prior) || option.is_some(row.trim) {
+            return None
+        }
+        size += format.data_op_size(row, false)
+    }
+    if m > 0 {
+        size += 5
+        for i in 0 .. m {
+            let row = pages.data_row(draft.stream_ops, i)
+            if list.is_empty(row.key) || option.is_some(row.trim) {
+                return None
+            }
+            size += format.data_op_size(row, true)
+        }
+    }
+    Some(size)
+}
+
+fn write_inline_section(
+    mut out: Bytes,
+    rows: pages.DataRows,
+    order: format.DataOrder,
+    stream: bool,
+) {
+    let count = pages.data_row_count(rows)
+    list.push(
+        mut out,
+        if stream {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    let width: u32 = int.truncate(count)
+    list.put_word_le(mut out, width)
+    for i in 0 .. count {
+        let slot = pager.ordered_slot(order, i)
+        let op = pages.data_row(rows, slot)
+        let raw = pages.data_row_value_bytes(rows, slot)
+        list.push(
+            mut out,
+            if option.is_some(raw) {
+                1u8
+            } else {
+                2u8
+            },
+        )
+        let key_len: u32 = int.truncate(list.len(op.key))
+        list.put_word_le(mut out, key_len)
+        list.append(mut out, op.key)
+        if !stream {
+            list.put_word_le(mut out, option.unwrap(op.prior))
+        }
+        if let Some(value) = raw {
+            let len: u32 = int.truncate(list.len(value))
+            list.put_word_le(mut out, len)
+            list.append(mut out, value)
+        }
+    }
+}
+
+fn write_inline_frame(
+    mut active: Bytes,
+    take frame: InlineFrame,
+) -> Result[Box[txn.Prepared], Capacity] {
+    list.truncate(mut active, frame.start)
+    pager.reserve_group_frame_hint(mut active, frame.size, frame.limit, frame.single)?
+    let streams = pages.data_row_count(frame.prepared.stream_ops) != 0
+    list.put_word_le(mut active, 0x00010011u64 | ((frame.size - 16) << 32))
+    list.put_word_le(mut active, 0u64)
+    list.put_word_le(mut active, frame.branch)
+    list.put_word_le(mut active, frame.version)
+    list.put_word_le(mut active, frame.at)
+    list.push(
+        mut active,
+        if streams {
+            2u8
+        } else {
+            1u8
+        },
+    )
+    write_inline_section(mut active, frame.prepared.ops, frame.prepared.order, false)
+    if streams {
+        let order = pages.data_order(frame.prepared.stream_ops)?
+        write_inline_section(mut active, frame.prepared.stream_ops, order, true)
+    }
+    assert(list.len(active) == frame.start + frame.size)
+    let size = frame.size
+    let InlineFrame(prepared: take held, ..) = take frame
+    let mut draft = take held
+    draft.frame = Some(InGroup(size))
+    Ok(take draft)
+}
+
 type GroupDraft {
     prepared: Box[txn.Prepared],
     base: pages.PageTree,
@@ -203,22 +324,40 @@ fn frame_draft(
             }
             // A step stop can interrupt any call, including returning a buffer
             // to its cell. Keep the published prefix in place throughout encoding.
-            cell.with(
-                journal.group_buffer(group),
-                GroupDraft(
-                    prepared: take prepared,
-                    base: pages.share_page_tree(base),
-                    ci,
-                    start,
-                    available,
-                    seq: file_seq(db),
-                    offset: file_end(db),
-                    frame_limit: db.limits.frame,
-                    group_limit,
-                    single_hint: journal.group_single_hint(group),
-                ),
-                write_group_draft,
-            )
+            let size = option.unwrap_or(inline_frame_size(prepared, base), 0u64)
+            if size > 0 && size <= available && size <= db.limits.frame && size <= group_limit {
+                cell.with(
+                    journal.group_buffer(group),
+                    InlineFrame(
+                        prepared: take prepared,
+                        start,
+                        size,
+                        limit: group_limit,
+                        single: journal.group_single_hint(group),
+                        branch: ci.id.branch,
+                        version: ci.id.version,
+                        at: ci.at,
+                    ),
+                    write_inline_frame,
+                )
+            } else {
+                cell.with(
+                    journal.group_buffer(group),
+                    GroupDraft(
+                        prepared: take prepared,
+                        base: pages.share_page_tree(base),
+                        ci,
+                        start,
+                        available,
+                        seq: file_seq(db),
+                        offset: file_end(db),
+                        frame_limit: db.limits.frame,
+                        group_limit,
+                        single_hint: journal.group_single_hint(group),
+                    ),
+                    write_group_draft,
+                )
+            }
         } else {
             let mut empty: Bytes = list.new()
             match write_prepared_frame(
@@ -310,11 +449,6 @@ fn put_journal_zstd(mut db: Db, take zstd: manifest.JournalZstdEncoder) {
 // `wire <= ZSTD1_WIRE_MAX`). Runs outside the caller's `bound bytes` and
 // `bound steps` in `settle_draft`.
 fn compress_draft_frame(mut db: Db, mut ran: RanDraft) {
-    if !is_disk(db)
-        || pages.draft_has_chunks(ran.edits)
-        || !journal_zstd_funded(disk_state(db).options.resident_limit) {
-        return
-    }
     let frame_len = match ran.frame {
         None => return,
         Some(raw) => format.frame_length(raw),
@@ -329,31 +463,41 @@ fn compress_draft_frame(mut db: Db, mut ran: RanDraft) {
     } else {
         format.COMMIT_ZSTD1_STREAM_MIN_BYTES
     }
-    if logical_len < min_bytes || logical_len > page_layout.ZSTD1_LOGICAL_MAX {
+    let skip = logical_len < min_bytes || logical_len > page_layout.ZSTD1_LOGICAL_MAX
+    if skip {
         if prof.enabled() {
-            let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
-            prof.mark(
-                types.PROF_STAGE_CODEC,
-                prof.EDGE_POINT,
-                types.PROF_ENTITY_COMMIT,
-                ran.info.id.version,
-                kind_id,
-                logical_len,
-                types.PROF_REASON_SKIPPED,
-            )
-            prof.count(
-                types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                types.PROF_ENTITY_COMMIT,
-                kind_id,
-                logical_len,
-            )
-            prof.count(
-                types.PROF_COUNTER_CODEC_STORED_BYTES,
-                types.PROF_ENTITY_COMMIT,
-                kind_id,
-                logical_len,
-            )
+            if is_disk(db)
+                && !pages.draft_has_chunks(ran.edits)
+                && journal_zstd_funded(disk_state(db).options.resident_limit) {
+                let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
+                prof.mark(
+                    types.PROF_STAGE_CODEC,
+                    prof.EDGE_POINT,
+                    types.PROF_ENTITY_COMMIT,
+                    ran.info.id.version,
+                    kind_id,
+                    logical_len,
+                    types.PROF_REASON_SKIPPED,
+                )
+                prof.count(
+                    types.PROF_COUNTER_CODEC_INPUT_BYTES,
+                    types.PROF_ENTITY_COMMIT,
+                    kind_id,
+                    logical_len,
+                )
+                prof.count(
+                    types.PROF_COUNTER_CODEC_STORED_BYTES,
+                    types.PROF_ENTITY_COMMIT,
+                    kind_id,
+                    logical_len,
+                )
+            }
         }
+        return
+    }
+    if !is_disk(db)
+        || pages.draft_has_chunks(ran.edits)
+        || !journal_zstd_funded(disk_state(db).options.resident_limit) {
         return
     }
     let mut zstd = take_journal_zstd(mut db)

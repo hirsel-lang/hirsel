@@ -25,7 +25,6 @@ pkg opaque scoped type TxState[Event: inert + shareable + send] {
     shared: Option[View[capture.SharedState]],
     bank: Option[View[head_directory.Bank]],
     reads: Option[View[read.ReadLog[Event]]],
-    track: View[core.Cell[TxTrack]],
     cache: TxCache,
     // The attempt record and the pin map it reads (§13.3). The call's
     // driver owns both, outside the body's isolation and step bound.
@@ -434,6 +433,7 @@ pkg fn drafted_tx[Event: inert + shareable + send, R, E](
     let cached = match borrowed {
         WriterCache(
             c,
+            _,
         ) => cell.with(
             c,
             (),
@@ -676,7 +676,7 @@ pkg fn install[Event: inert + shareable + send, R, E](
             set_tx_view(tx, Some(take view_tree))
         } else {
             let cache = match tx.cache {
-                WriterCache(c) => c,
+                WriterCache(c, _) => c,
                 _ => own_local_cache(tx.owned.local_cache),
             }
             fold_ops(mut tx.owned.ops, tx.owned.below, false, Some(cache), take ops)
@@ -803,14 +803,30 @@ pkg fn put_frame_len[Event: inert + shareable + send](
     if size > tx.owned.limits.value {
         return Error(Limit(Value))
     }
-    indexes.edit_frame(
+    let Some(current) = frame else {
+        return Ok(None)
+    }
+    let width = 13 + list.len(key) + size
+    let transaction = types.transaction_limit(tx.owned.limits)
+    if list.is_empty(tx.owned.below) {
+        let old = match pages.op_slot(tx.owned.ops, key) {
+            Some(slot) => format.data_op_size(pages.data_row(tx.owned.ops.rows, slot), false),
+            None => 0u64,
+        }
+        let after = int.saturating_add(current - old, width)
+        if int.saturating_add(after, tx.owned.extra_bytes) - 16 > transaction {
+            return Error(Limit(Transaction))
+        }
+        return Ok(Some(after))
+    }
+    indexes.price_data_edit(
         tx.owned.ops,
         tx.owned.below,
         tx.owned.extra_bytes,
         key,
-        Some(size),
-        frame,
-        types.transaction_limit(tx.owned.limits),
+        current,
+        transaction,
+        width,
     )
 }
 
@@ -1791,8 +1807,12 @@ pkg fn reserve_ids[Event: inert + shareable + send](
     let Some(end) = int.checked_add(tx.owned.ids, 6 * height + 2) else {
         return Error(Limit(Ids))
     }
+    let track = match tx.cache {
+        TrackedCache(t) | WriterCache(_, t) => t,
+        _ => fail("store: reserving ids outside a writer"),
+    }
     cell.with(
-        tx.track,
+        track,
         end,
         fn(mut state: TxTrack, take candidate: u64) {
             if candidate > state.issued {
@@ -1859,8 +1879,18 @@ pkg scoped type ReaderBindings {
 
 pkg scoped type TxCache =
     OwnCache
-    | WriterCache(View[core.Cell[TxLocalCache]])
+    | TrackedCache(View[core.Cell[TxTrack]])
+    | WriterCache(View[core.Cell[TxLocalCache]], View[core.Cell[TxTrack]])
     | SnapshotCache(View[Latest[catalog.ReaderCache]], View[Arc[catalog.ReaderCache]])
+
+fn cache_track(cache: TxCache) -> Option[View[core.Cell[TxTrack]]] in cache noalloc {
+    match cache {
+        OwnCache => None,
+        TrackedCache(track) => Some(track),
+        WriterCache(_, track) => Some(track),
+        SnapshotCache(_, _) => None,
+    }
+}
 
 pkg scoped type TxViews[Event: inert + shareable + send] {
     bank: Option[View[head_directory.Bank]],
@@ -1868,7 +1898,6 @@ pkg scoped type TxViews[Event: inert + shareable + send] {
     bases: View[pages.TailBases],
     shared: Option[View[capture.SharedState]],
     reads: Option[View[read.ReadLog[Event]]],
-    track: View[core.Cell[TxTrack]],
     cache: TxCache,
     attempt: View[Option[core.Cell[pager.TieredTouchSet]]],
     pins: pager.TieredVisible,
@@ -1892,13 +1921,52 @@ fn initial_frame(journaled: bool) -> (Option[u64], u64) {
     }
 }
 
-// Only the unmetered resident driver may borrow the previous allocation.
-// A bounded turn must pay for its draft even when it shares the writer cache.
+pkg fn reserve_turn_draft(cache: core.Cell[TxLocalCache], start: TxStart, limit: u64) -> u64 {
+    let charge = draft_record_bytes()
+    if limit < charge {
+        clear_tx_cache(cache, false)
+        return 0
+    }
+    let warm = cell.with(
+        cache,
+        (),
+        fn(mut local: TxLocalCache, take _unit: ()) -> bool {
+            if let Spare(mut owned) = local.scratch {
+                if list.capacity(owned.ops.rows.arena) != 0 {
+                    owned.ops.rows.arena = list.new()
+                }
+                return true
+            }
+            false
+        },
+    )
+    if warm {
+        let admitted = bound bytes limit {
+            ()
+        }
+        if let Error(_) = admitted {
+            clear_tx_cache(cache, false)
+            return 0
+        }
+    } else {
+        let Some(room) = int.checked_add(limit, charge) else {
+            return 0
+        }
+        let made = bound bytes room {
+            cell.with(cache, new_owned(start, false), save_empty_tx)
+        }
+        if let Error(_) = made {
+            return 0
+        }
+    }
+    charge
+}
+
 pkg fn begin_resident_tx[Event: inert + shareable + send](
     scope: TxViews[Event],
     start: TxStart,
 ) -> TxState[Event] in scope {
-    if let WriterCache(cache) = scope.cache {
+    if let WriterCache(cache, _) = scope.cache {
         let spare = cell.with(
             cache,
             (),
@@ -1930,41 +1998,46 @@ pkg fn begin_tx[Event: inert + shareable + send](
     scope: TxViews[Event],
     start: TxStart,
 ) -> TxState[Event] in scope {
+    let own_cache = match scope.cache {
+        OwnCache | TrackedCache(_) => true,
+        _ => false,
+    }
+    with_tx_views(scope, start.store, new_owned(start, own_cache))
+}
+
+fn new_owned(start: TxStart, own_cache: bool) -> Box[TxOwned] {
     let (frame_bytes, frame_tail) = initial_frame(start.journaled)
-    with_tx_views(
-        scope,
-        start.store,
-        box
-            .new(TxOwned(
-            roots: None,
-            base_collection: None,
-            ids: start.ids,
-            private_from: int.saturating_add(start.ids, 1),
-            resident: start.resident,
-            retain_old: start.retain_old,
-            overlay: start.overlay,
-            append: map.new(),
-            frame_tail: frame_tail,
-            abort: NoAbort,
-            frame_bytes: frame_bytes,
-            limits: start.limits,
-            wrote: false,
-            ops: pages.empty_ops(),
-            cell_priors: map.new(),
-            tiered_writes: None,
-            local_cache: match scope.cache {
-                OwnCache => Some(new_tx_local_cache()),
-                _ => None,
-            },
-            stream_ops: pages.empty_ops(),
-            window_commit: None,
-            keyed: None,
-            extra_bytes: 0,
-            below: list.new(),
-            own: 0,
-            counts: ZERO_STAGE_COUNTS,
-        )),
-    )
+    box
+        .new(TxOwned(
+        roots: None,
+        base_collection: None,
+        ids: start.ids,
+        private_from: int.saturating_add(start.ids, 1),
+        resident: start.resident,
+        retain_old: start.retain_old,
+        overlay: start.overlay,
+        append: map.new(),
+        frame_tail: frame_tail,
+        abort: NoAbort,
+        frame_bytes: frame_bytes,
+        limits: start.limits,
+        wrote: false,
+        ops: pages.empty_ops(),
+        cell_priors: map.new(),
+        tiered_writes: None,
+        local_cache: if own_cache {
+            Some(new_tx_local_cache())
+        } else {
+            None
+        },
+        stream_ops: pages.empty_ops(),
+        window_commit: None,
+        keyed: None,
+        extra_bytes: 0,
+        below: list.new(),
+        own: 0,
+        counts: ZERO_STAGE_COUNTS,
+    ))
 }
 
 fn with_tx_views[Event: inert + shareable + send](
@@ -1979,12 +2052,7 @@ fn with_tx_views[Event: inert + shareable + send](
         shared: scope.shared,
         bank: scope.bank,
         reads: scope.reads,
-        track: scope.track,
-        cache: match scope.cache {
-            WriterCache(c) => WriterCache(view c),
-            SnapshotCache(c, spare) => SnapshotCache(view c, view spare),
-            OwnCache => OwnCache,
-        },
+        cache: scope.cache,
         attempt: scope.attempt,
         pins: scope.pins,
         owned: take owned,
@@ -1992,10 +2060,10 @@ fn with_tx_views[Event: inert + shareable + send](
 }
 
 // An untouched draft, or one whose rows moved into Prepared, can lend its
-// empty allocation to the next unmetered call. Never retain a root or a row.
+// empty allocation to the next resident call. Never retain a root or a row.
 pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]) {
     let TxState(owned: take empty, cache: cache, ..) = take tx
-    let WriterCache(slot) = cache else {
+    let WriterCache(slot, _) = cache else {
         return
     }
     if empty.own != 0
@@ -2007,11 +2075,14 @@ pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]
         || option.is_some(empty.tiered_writes)
         || option.is_some(empty.window_commit)
         || !map.is_empty(empty.cell_priors)
-        || empty.extra_bytes != 0
         || empty.counts.rows > 2
-        || empty.counts.streams != 0
+        || empty.counts.streams > 2
         || empty.counts.cell_rows != 0
         || empty.counts.trim_rows != 0
+        || !map.is_empty(empty.ops.slots)
+        || !map.is_empty(empty.ops.fingerprints)
+        || !map.is_empty(empty.stream_ops.slots)
+        || !map.is_empty(empty.stream_ops.fingerprints)
         || !map.is_empty(empty.ops.cells)
         || !map.is_empty(empty.ops.logs)
         || list.capacity(empty.ops.rows.arena) != 0 {
@@ -2021,14 +2092,29 @@ pkg fn release_empty_tx[Event: inert + shareable + send](take tx: TxState[Event]
     owned.base_collection = None
     owned.wrote = false
     owned.counts = ZERO_STAGE_COUNTS
-    owned.append = map.new()
+    owned.extra_bytes = 0
+    owned.abort = NoAbort
+    if !map.is_empty(owned.append) {
+        owned.append = map.new()
+    }
+    cell.with(slot, take owned, save_empty_tx)
+}
+
+pkg fn recycle_row_arena(cache: core.Cell[TxLocalCache], mut rows: pages.DataRows) {
+    list.clear(mut rows.arena)
     cell.with(
-        slot,
-        take owned,
-        fn(mut local: TxLocalCache, take spare: Box[TxOwned]) {
-            local.scratch = Spare(take spare)
+        cache,
+        replace(mut rows.arena, list.new()),
+        fn(mut local: TxLocalCache, take arena: Bytes) {
+            if let Spare(mut owned) = local.scratch {
+                owned.ops.rows.arena = take arena
+            }
         },
     )
+}
+
+fn save_empty_tx(mut local: TxLocalCache, take spare: Box[TxOwned]) {
+    local.scratch = Spare(take spare)
 }
 
 /// `tx` over the views of `scope`, which it was begun with. Only what `tx` owns is kept,
@@ -2049,12 +2135,7 @@ pkg fn rebind_tx[Event: inert + shareable + send](
             None
         },
         reads: scope.reads,
-        track: scope.track,
-        cache: match scope.cache {
-            WriterCache(c) => WriterCache(view c),
-            SnapshotCache(c, spare) => SnapshotCache(view c, view spare),
-            OwnCache => OwnCache,
-        },
+        cache: scope.cache,
         attempt: scope.attempt,
         pins: scope.pins,
         owned: take owned,
@@ -2069,8 +2150,10 @@ pkg fn fork_tx[Event: inert + shareable + send](tx: TxState[Event]) -> TxState[E
         shared: tx.shared,
         bank: tx.bank,
         reads: tx.reads,
-        track: tx.track,
-        cache: OwnCache,
+        cache: match tx.cache {
+            TrackedCache(track) | WriterCache(_, track) => TrackedCache(view track),
+            _ => OwnCache,
+        },
         attempt: tx.attempt,
         pins: tx.pins,
         owned: box.new(fork_owned(tx)),
@@ -2204,7 +2287,7 @@ fn tx_catalog_resident_stamp[Event: inert + shareable + send](
     match view tx.owned.roots {
         Some(held) => if option.is_some(held.catalog.checkpoint) {
             None
-        } else if let WriterCache(_) = tx.cache {
+        } else if let WriterCache(_, _) = tx.cache {
             Some(0u64)
         } else {
             Some(page_layout.stamp(page_layout.image_of(held.catalog.root)))

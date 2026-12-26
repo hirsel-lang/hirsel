@@ -392,6 +392,7 @@ fn stage_resident[R, A](
                     None,
                     pins,
                     true,
+                    true,
                     body,
                 )
                 match take result {
@@ -1066,40 +1067,47 @@ fn run_ordered_in_turn_once(
             Capacity,
         ] = scoped fn() -> Result[(Finished[Bytes, ServeReply], u64), Capacity] {
             let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
+            let start = tx_start(db)
+            let charge = txn.reserve_turn_draft(local_cache, start, plan.n_e)
             let draft = bound bytes plan.n_e {
-                let mut staged = draft_with_cache(
-                    tx_start(db),
-                    pages.holder_bases(db.holders),
-                    db.accounting.tiered,
-                    indexes.index_registry(db.indexes),
-                    pages.holder_heads(db.holders)[0].roots,
-                    pages.holder_heads(db.holders)[0].bank,
-                    ci,
-                    keep,
-                    None,
-                    track,
-                    Some(scratch),
-                    None,
-                    no_pins,
-                    scoped fn(
-                        mut draft: BodyDraft,
-                        writes: WriteIndexes,
-                    ) -> Result[Bytes, ServeReply] {
-                        draft.sink = plan_sink(plan)
-                        stage_ordered_reply(
-                            mut draft,
-                            writes,
-                            stream,
-                            p,
-                            digest,
-                            entry,
-                            bound,
-                            window,
-                            plan.reply_max,
-                            body,
-                        )
-                    },
-                )
+                let staged = bound bytes (plan.n_e - charge) {
+                    execute_draft(
+                        start,
+                        pages.holder_bases(db.holders),
+                        db.accounting.tiered,
+                        indexes.index_registry(db.indexes),
+                        pages.holder_heads(db.holders)[0].roots,
+                        pages.holder_heads(db.holders)[0].bank,
+                        ci,
+                        keep,
+                        None,
+                        track,
+                        Some(scratch),
+                        None,
+                        no_pins,
+                        false,
+                        charge != 0,
+                        scoped fn(
+                            mut draft: BodyDraft,
+                            writes: WriteIndexes,
+                        ) -> Result[Bytes, ServeReply] {
+                            draft.sink = plan_sink(plan)
+                            stage_ordered_reply(
+                                mut draft,
+                                writes,
+                                stream,
+                                p,
+                                digest,
+                                entry,
+                                bound,
+                                window,
+                                plan.reply_max,
+                                body,
+                            )
+                        },
+                    )
+                }
+                let mut staged = checked_draft((take staged)?)
                 let result = if let Prepared(_, mut prepared) = staged {
                     prepare_writer_pages(
                         db,
@@ -1691,7 +1699,6 @@ fn look_attempt_scoped[R](
     bindings: Option[txn.ReaderBindings],
 ) -> (Looked[R], u64) {
     let reads = new_reads()
-    let track = txn.new_tx_track()
     let perform: scoped[view] fn() -> R = scoped fn() -> R {
         let scope = txn.TxViews(
             bank: None,
@@ -1706,7 +1713,6 @@ fn look_attempt_scoped[R](
                 Some(held) => SnapshotCache(held.cache, held.spare),
                 None => OwnCache,
             },
-            track: view track,
             attempt: view attempt,
             pins: pins,
         )
@@ -1741,7 +1747,6 @@ fn look_attempt_scoped[R](
     }
     if option.is_none(steps) {
         let caught = isolate(perform)
-        let _ = cell.into_inner(take track)
         let seen = read.finish_reads(take reads)
         let result: Looked[R] = match take caught {
             Error(c) => Refused(Allocation(c), take seen),
@@ -1754,7 +1759,6 @@ fn look_attempt_scoped[R](
         return (take result, 0)
     }
     let (take caught, unused) = run_attempt_steps(steps, perform)
-    let _ = cell.into_inner(take track)
     let seen = read.finish_reads(take reads)
     let result: Looked[R] = match take caught {
         Error(c) => Refused(Allocation(c), take seen),
@@ -1864,7 +1868,7 @@ fn draft_with_cache[R, A](
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Finished[R, A] {
-    match execute_draft(
+    checked_draft(execute_draft(
         start,
         bases,
         tiered_bytes,
@@ -1879,8 +1883,13 @@ fn draft_with_cache[R, A](
         attempt,
         pins,
         false,
+        option.is_some(scratch),
         body,
-    ) {
+    ))
+}
+
+fn checked_draft[R, A](take result: DraftResult[R, A]) -> Finished[R, A] {
+    match take result {
         CheckedDraft(take finished) => take finished,
         Untouched(_) => fail("store: caller requested a sealed draft"),
     }
@@ -1903,6 +1912,7 @@ fn execute_draft[R, A](
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     skip_untouched: bool,
+    reuse: bool,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> DraftResult[R, A] {
     let checkpoint = match view attempt {
@@ -1922,10 +1932,9 @@ fn execute_draft[R, A](
             bases: view bases,
             shared: None,
             reads: reads,
-            track: view track,
             cache: match scratch {
-                Some(s) => WriterCache(view s.cache),
-                None => OwnCache,
+                Some(s) => WriterCache(view s.cache, view track),
+                None => TrackedCache(view track),
             },
             attempt: view attempt,
             pins: match view checkpoint {
@@ -1938,7 +1947,7 @@ fn execute_draft[R, A](
             grant: None,
             scope: scope,
             state: Some(
-                if skip_untouched {
+                if reuse {
                     txn.begin_resident_tx(scope, start)
                 } else {
                     txn.begin_tx(scope, start)
@@ -1984,7 +1993,7 @@ fn execute_draft[R, A](
                         },
                     ) {
                         Ok(take prepared) => {
-                            if skip_untouched && returned_ok {
+                            if reuse && returned_ok {
                                 txn.release_empty_tx(take state)
                             }
                             Prepared(take value, take prepared)
