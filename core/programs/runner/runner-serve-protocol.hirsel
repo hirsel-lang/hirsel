@@ -31,11 +31,12 @@ pub type PubRoundState: shareable + cross {
 
 resource type WatermarkPublisher: send {
     pub_handle: core.Publisher[ReleaseWatermark],
+    mirror: Option[core.Publisher[ReleaseWatermark]],
     current: ReleaseWatermark,
     on_drop: Option[Shared[ReleaseWatermark]],
 } drop(w) {
     if let Some(halt) = view w.on_drop {
-        let _ = posted.publish(w.pub_handle, shared.share(halt))
+        post_watermark(w, halt)
     }
 }
 
@@ -57,6 +58,7 @@ fn new_watermark_register(
     let (take pub_handle, take reader) = posted.new(shared.new(current))
     let wrapped = WatermarkPublisher(
         pub_handle: take pub_handle,
+        mirror: None,
         current,
         on_drop: Some(halted_watermark(current)),
     )
@@ -64,9 +66,22 @@ fn new_watermark_register(
     Ok((take wrapped, take reader))
 }
 
+fn mirror_watermark(mut w: WatermarkPublisher) -> core.Reader[ReleaseWatermark] {
+    let (take publisher, take reader) = posted.new(shared.new(w.current))
+    w.mirror = Some(take publisher)
+    take reader
+}
+
+fn post_watermark(w: WatermarkPublisher, value: Shared[ReleaseWatermark]) {
+    let _ = posted.publish(w.pub_handle, shared.share(value))
+    if let Some(other) = view w.mirror {
+        let _ = posted.publish(other, shared.share(value))
+    }
+}
+
 fn watermark_update(mut w: WatermarkPublisher) {
     w.on_drop = Some(halted_watermark(w.current))
-    let _ = posted.publish(w.pub_handle, shared.new(w.current))
+    post_watermark(w, shared.new(w.current))
 }
 
 fn watermark_publish_version(mut w: WatermarkPublisher, version: u64) {
@@ -87,14 +102,14 @@ fn watermark_bump_fence(mut w: WatermarkPublisher) -> u64 {
 fn watermark_halt(mut w: WatermarkPublisher) {
     if let Some(take halt) = replace(mut w.on_drop, None) {
         w.current.halted = true
-        let _ = posted.publish(w.pub_handle, take halt)
+        post_watermark(w, halt)
     }
 }
 
 fn watermark_disarm(take w: WatermarkPublisher) {
     let mut held = take w
     held.on_drop = None
-    let WatermarkPublisher(pub_handle: _, current: _, on_drop: _) = take held
+    let WatermarkPublisher(pub_handle: _, mirror: _, current: _, on_drop: _) = take held
 }
 
 fn new_lifecycle_register() -> (core.Publisher[ServeLifecycle], core.Reader[ServeLifecycle]) {
@@ -403,6 +418,9 @@ type CrossQueueCheckItem: codec + send {
 
 type CrossQueueHandoffVerdict: codec + send {
     send_id: u64,
+    queue_id: u64,
+    fence_epoch: u64,
+    generation: u64,
     status: CrossPreStatus,
 }
 
@@ -529,12 +547,17 @@ type CrossRoomGrantUpdatePayload: codec + send {
     slots: List[Option[CrossRoomGrantEntry]],
 }
 
-type CrossReleasedPayload: codec + send {
+type CrossPacket: codec + send {
+    room_grants: List[CrossRoomGrantUpdatePayload],
+    deliveries: List[CrossOwnerDeliveryPayload],
+    blobs: List[Bytes],
+}
+
+type CrossReleasedPayload: send {
     room_grants: List[CrossRoomGrantUpdatePayload],
     ordered: List[CrossQueueReplyPayload],
     deliveries: List[CrossOwnerDeliveryPayload],
     blobs: List[Bytes],
-    wake_rows: List[u64],
 }
 
 type CrossRoomMeta: codec + send {
@@ -660,10 +683,8 @@ type CrossReplySpan: cross {
     queue_id: u64,
     pos: CrossQueuePos,
     position: u64,
-    version: u64,
     end: u64,
-    pre_status: Option[CrossPreStatus],
-    pre_fence_epoch: u64,
+
 }
 
 type CrossReleaseBody: cross =
@@ -678,8 +699,20 @@ type WatchProbeAnswer: cross {
     verdict: u8,
 }
 
+type ReplyApproval: cross {
+    id: u64,
+    generation: u64,
+    epoch: u64,
+    count: u64,
+    exceptions: List[(u64, CrossPreStatus)],
+}
+
 type HeadToServe: cross =
     ReleasedBatch(Option[u64], Option[u64], u64, List[(u64, u64)], CrossReleaseBody)
+    | ViewPart(CrossReleaseBody)
+    | PrepareReplies(u64, CrossReleaseBody)
+    | ApproveReplies(ReplyApproval)
+    | PublishReplies(u64, List[u64])
     | CrossPubAdmit(u64, u64, u64)
     | CrossQueueClaimed(u64, StreamId, u64, u64, store.QueueResume)
     | CrossQueueFenced(u64, u64, u64)
@@ -741,11 +774,41 @@ type ServeFrontAttach: cross =
     | ServeBindNetwork(Net, Addr, StaticFn[LocalFrontStartFn])
     | ServeLocalFront(FrontSource, StaticFn[LocalFrontStartFn])
 
+const ROW_NAMESPACE: u64 = 2147483648u64
+
+type ReplyRoutes: send {
+    primary: core.Client[HeadToServe],
+    other: Option[core.Client[HeadToServe]],
+}
+
+fn reply_routes(routes: ReplyRoutes) -> ReplyRoutes {
+    ReplyRoutes(
+        primary: conn.client(routes.primary),
+        other: match view routes.other {
+            Some(other) => Some(conn.client(other)),
+            None => None,
+        },
+    )
+}
+
+fn reply_worker(row: u64) -> u64 noalloc {
+    row / ROW_NAMESPACE
+}
+
+fn reply_route(routes: ReplyRoutes, row: u64) -> View[core.Client[HeadToServe]] in routes {
+    if reply_worker(row) == 1u64 {
+        if let Some(other) = view routes.other {
+            return view other
+        }
+    }
+    view routes.primary
+}
+
 type ServeReady: cross =
     ServeStarted(
         core.Client[HeadToServe],
         core.Client[ServeControl],
-        Option[core.Client[Bytes]],
+        Option[core.Client[HeadToServe]],
         Option[Addr],
     )
     | ServeStartListenError(NetError)
@@ -788,7 +851,8 @@ type ServeCoreStart: cross {
     report: Option[Stderr],
     links: Option[places.ServingEntry],
     initial_status: Shared[StatusImage],
-    released_reader: core.Reader[ReleaseWatermark],
+    released_reader: Option[core.Reader[ReleaseWatermark]],
+    other_reader: Option[core.Reader[ReleaseWatermark]],
     lifecycle_reader: core.Reader[ServeLifecycle],
     pub_round_reader: core.Reader[PubRoundState],
     to_head: core.Client[ServeToHead],
@@ -1044,6 +1108,7 @@ fn decode_cross_owe(take o: CrossOwePayload, blobs: List[Arc[Bytes]]) -> Owe {
 
 fn encode_cross_delivery_row(take row: DeliveryRow) -> CrossDeliveryRowPayload {
     match take row {
+        ReservedRow(..) => fail("runner: local result on remote route"),
         DeliveryRow(stream: take stream, p, outcome: take oc, ..) => {
             let encoded = match take oc {
                 Immediate(take v) => CrossImmediate(take v),
@@ -1084,36 +1149,28 @@ fn decode_cross_delivery_row(take row: CrossDeliveryRowPayload) -> DeliveryRow {
     }
 }
 
-fn encode_cross_released_payload(
+fn encode_cross_packet(
     room_grants: List[CrossRoomGrantUpdatePayload],
-    ordered: List[CrossQueueReplyPayload],
     deliveries: List[CrossOwnerDeliveryPayload],
     blob_indices: List[u32],
     pool: List[Arc[Bytes]],
-    wake_rows: List[u64],
 ) -> Bytes {
     let grants_codec: std.codec.Codec[List[CrossRoomGrantUpdatePayload]] = std.codec.of()
-    let ordered_codec: std.codec.Codec[List[CrossQueueReplyPayload]] = std.codec.of()
     let deliveries_codec: std.codec.Codec[List[CrossOwnerDeliveryPayload]] = std.codec.of()
-    let wake_codec: std.codec.Codec[List[u64]] = std.codec.of()
     let mut blobs_size = 4u64
     for idx in blob_indices {
         blobs_size = int.saturating_add(blobs_size, 4u64 + list.len(pool[int.widen(idx)]))
     }
     let size = result.unwrap(std.codec.encoded_len(grants_codec, room_grants))
-        + result.unwrap(std.codec.encoded_len(ordered_codec, ordered))
         + result.unwrap(std.codec.encoded_len(deliveries_codec, deliveries))
         + blobs_size
-        + result.unwrap(std.codec.encoded_len(wake_codec, wake_rows))
     let mut raw: Bytes = list.with_capacity(size)
     result.unwrap(std.codec.encode(grants_codec, mut raw, room_grants))
-    result.unwrap(std.codec.encode(ordered_codec, mut raw, ordered))
     result.unwrap(std.codec.encode(deliveries_codec, mut raw, deliveries))
     std.codec.put_u32(mut raw, int.narrow(list.len(blob_indices)))
     for idx in blob_indices {
         result.unwrap(std.codec.put_bytes(mut raw, pool[int.widen(idx)]))
     }
-    result.unwrap(std.codec.encode(wake_codec, mut raw, wake_rows))
     take raw
 }
 
@@ -1173,14 +1230,7 @@ fn release_cross_delivery(
     }
     let mut deliveries: List[CrossOwnerDeliveryPayload] = [take one]
     let blobs = select_cross_chunk_blobs(mut deliveries, pool)
-    ReleasedGroup(encode_cross_released_payload(
-        list.new(),
-        list.new(),
-        deliveries,
-        blobs,
-        pool,
-        list.new(),
-    ))
+    ReleasedGroup(encode_cross_packet(list.new(), deliveries, blobs, pool))
 }
 
 // Local mail retains its sender's charge. Own a typed reply in Serve before
@@ -1195,7 +1245,6 @@ fn decode_cross_released_payload(body: CrossReleaseBody) -> Option[CrossReleased
             ordered: [clone(reply)],
             deliveries: list.new(),
             blobs: list.new(),
-            wake_rows: list.new(),
         )),
         ReleasedQueue(spans, data) => {
             let mut first = 0u64
@@ -1212,10 +1261,10 @@ fn decode_cross_released_payload(body: CrossReleaseBody) -> Option[CrossReleased
                         queue_id: span.queue_id,
                         pos: span.pos,
                         position: span.position,
-                        version: span.version,
+                        version: 0u64,
                         payload: clone(list.slice(data, first, span.end)),
-                        pre_status: span.pre_status,
-                        pre_fence_epoch: span.pre_fence_epoch,
+                        pre_status: None,
+                        pre_fence_epoch: 0u64,
                     ),
                 )
                 first = span.end
@@ -1228,7 +1277,6 @@ fn decode_cross_released_payload(body: CrossReleaseBody) -> Option[CrossReleased
                 ordered: take ordered,
                 deliveries: list.new(),
                 blobs: list.new(),
-                wake_rows: list.new(),
             ))
         },
         ReleasedReturned(reply) => {
@@ -1258,13 +1306,19 @@ fn decode_cross_released_payload(body: CrossReleaseBody) -> Option[CrossReleased
                     ),
                 ],
                 blobs: list.new(),
-                wake_rows: list.new(),
             ))
         },
         ReleasedGroup(raw) => {
-            let codec: std.codec.Codec[CrossReleasedPayload] = std.codec.of()
+            let codec: std.codec.Codec[CrossPacket] = std.codec.of()
             match std.codec.decode(codec, raw) {
-                Ok(take decoded) => Some(take decoded),
+                Ok(
+                    CrossPacket(room_grants: take grants, deliveries: take rows, blobs: take blobs),
+                ) => Some(CrossReleasedPayload(
+                    room_grants: take grants,
+                    ordered: list.new(),
+                    deliveries: take rows,
+                    blobs: take blobs,
+                )),
                 Error(_) => None,
             }
         },
@@ -1471,58 +1525,7 @@ type CrossQueueDeliveryMeta: send {
     send_id: u64,
     queue_id: u64,
     position: u64,
-    pre_status: Option[CrossPreStatus],
-    pre_fence_epoch: u64,
-}
 
-fn pre_issue_queue_deliveries(
-    mut db: store.Db,
-    mut ports: HeadPorts,
-    mut queued: List[QueueDelivery],
-) -> Result[(), store.Error] {
-    let fence_epoch = match view ports.posted_watermark {
-        Some(w) => w.current.owner_fence_epoch,
-        None => 0u64,
-    }
-    let mut i = 0u64
-    while i < list.len(queued) {
-        if let Some(meta) = queued[i].cross {
-            let row_id = meta.row_id
-            let send_id = meta.send_id
-            let status: store.QueueIssueStatus = match view queued[i].position {
-                Numbered(issue) => {
-                    let s = store.queue_issue_status(mut db, issue)?
-                    if s == NotYetIssued {
-                        map.insert(mut ports.cross_issues, (row_id, send_id), clone(issue))
-                    }
-                    s
-                },
-                CrossNumbered(_, _) => NotYetIssued,
-                InvalidQueueSend => OwnerLost,
-                Unnumbered(_, _) => match cross_queue(ports, meta) {
-                    Some(owner) if store.queue_owner_active(db, owner)? => Issued,
-                    _ => OwnerLost,
-                },
-                QueueStatus(owner, _)
-                    | AlreadySettled(owner, _, _) => if store.queue_owner_active(db, owner)? {
-                    Issued
-                } else {
-                    OwnerLost
-                },
-            }
-            let tag: CrossPreStatus = match status {
-                Issued => CrossPreIssued,
-                OwnerLost => CrossPreRevoked,
-                NotYetIssued => CrossPreAwaitPrefix,
-            }
-            if let Some(mut m) = queued[i].cross {
-                m.pre_status = Some(tag)
-                m.pre_fence_epoch = fence_epoch
-            }
-        }
-        i += 1u64
-    }
-    Ok(())
 }
 
 type PrepareSessions[G: send, H: shareable + inert + send]: cross {

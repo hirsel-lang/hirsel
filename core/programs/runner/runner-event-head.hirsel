@@ -54,6 +54,19 @@ fn group_answers_slow(
     )
     for take answer in group {
         let stream = match take answer {
+            StagedReplies(take route) => {
+                if prof.enabled() {
+                    for item in route.checks {
+                        request_ended(
+                            prof.value(item.request),
+                            prof.REASON_NONE,
+                            Some(prof.value(prefix)),
+                        )
+                    }
+                }
+                list.push(mut answers.progress, PreparedRoute(take route))
+                continue
+            },
             StreamReply(take stream) => take stream,
             LocalReply(take row) => {
                 owe_group_answer(mut answers, ports, take row, prefix)
@@ -89,13 +102,18 @@ fn group_answers_slow(
             p: p,
             version: version,
             outcome: take outcome,
-            first: take first,
             waiters: take waiters,
             ..,
         ) = take w
         store.record_wait_reply(db, version)
+        let mut pending = take waiters
+        list.reverse(mut pending)
+        let Some(take first) = list.pop(mut pending) else {
+            continue
+        }
         let mut last = take first
-        for take next in waiters {
+        list.reverse(mut pending)
+        for take next in pending {
             let recipient = replace(mut last, take next)
             let mut answer = call_answer(take recipient, stream, p, clone(outcome), false)
             if prof.enabled() {
@@ -130,6 +148,7 @@ fn seal_before_events[G: send, H: shareable + inert + send](
     take before: store.Snapshot,
 ) {
     if let Some(ticket) = replace(mut hd.last, None) {
+        prepare_head_group(mut hd.ports, mut hd.group)
         deque.push_back(
             mut hd.held,
             Sealed(ticket, RowsAt(take before), replace(mut hd.group, list.new())),
@@ -175,7 +194,6 @@ fn group_recipients(busy: Map[Bytes, Worker], group: List[GroupReply]) -> u64 {
     for answer in group {
         match answer {
             StreamReply(stream) => {
-                count += 1u64
                 if let Some(w) = map.get(busy, stream) {
                     count += list.len(w.waiters)
                 }
@@ -183,7 +201,7 @@ fn group_recipients(busy: Map[Bytes, Worker], group: List[GroupReply]) -> u64 {
             LocalReply(_) => {
                 count += 1u64
             },
-            QueuedBatch(_) | TriggerReply(_) => (),
+            QueuedBatch(_) | TriggerReply(_) | StagedReplies(_) => (),
         }
     }
     count
@@ -198,10 +216,9 @@ fn delivery_bytes(outcome: DeliveryOutcome) -> u64 {
 
 fn answer_bytes(answer: CallAnswer) -> u64 {
     match answer {
-        CallAnswer(row: DeliveryRow(outcome: value, ..), ..) => delivery_bytes(value),
-        CallAnswer(row: LocalDelivery(_, value, _), ..) => delivery_bytes(value),
-        RelayAnswer(done) => delivery_bytes(done.outcome),
-        OrderedAnswer(done) => DONE_POSITION_BYTES + list.len(done.payload),
+        CallAnswer(row: row, ..) => owed_row_bytes(row),
+        RelayAnswer(done) => done.size,
+        OrderedAnswer(done) => DONE_POSITION_BYTES + queue_body_bytes(done.payload),
     }
 }
 
@@ -209,6 +226,7 @@ fn owed_row_bytes(row: DeliveryRow) -> u64 {
     match row {
         DeliveryRow(outcome: value, ..) => delivery_bytes(value),
         LocalDelivery(_, value, _) => delivery_bytes(value),
+        ReservedRow(size, _) => size,
     }
 }
 
@@ -223,13 +241,13 @@ fn owed_window_charge(owed: Owed, reserved: u64) -> u64 {
     }
     for queued in owed.queued {
         if !first {
-            used += event_answer_bytes(DONE_POSITION_BYTES + list.len(queued.payload))
+            used += event_answer_bytes(DONE_POSITION_BYTES + queue_body_bytes(queued.payload))
         }
         first = false
     }
     for done in owed.relay {
         if !first {
-            used += event_answer_bytes(delivery_bytes(done.outcome))
+            used += event_answer_bytes(done.size)
         }
         first = false
     }
@@ -241,6 +259,9 @@ fn group_window_charge(busy: Map[Bytes, Worker], group: List[GroupReply], reserv
     let mut included = 2u64
     for answer in group {
         match answer {
+            StagedReplies(route) => {
+                used += route.retained
+            },
             LocalReply(row) => {
                 used += int.saturating_sub(1u64, included) * event_answer_bytes(answer_bytes(row))
                 included = int.saturating_sub(included, 1u64)
@@ -266,7 +287,9 @@ fn group_window_charge(busy: Map[Bytes, Worker], group: List[GroupReply], reserv
                     if included != 0u64 {
                         included -= 1u64
                     } else {
-                        used += event_answer_bytes(DONE_POSITION_BYTES + list.len(done.payload))
+                        used += event_answer_bytes(
+                            DONE_POSITION_BYTES + queue_body_bytes(done.payload),
+                        )
                     }
                 }
             },
@@ -353,6 +376,7 @@ fn seal_event[G: send, H: shareable + inert + send](
     take tail: Arc[Emission],
 ) -> Result[(), store.Error] waits {
     fund_publisher(mut hd)?
+    prepare_head_group(mut hd.ports, mut hd.group)
     let pending = PendingEvent(
         ticket: option.unwrap(replace(mut hd.last, None)),
         image: store.snapshot(hd.db),
@@ -455,8 +479,9 @@ fn handoff_first[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits
                 prefix,
                 mut calls,
             )
-            if list.len(owed.queued) != 0u64 {
-                let _ = pre_issue_queue_deliveries(mut hd.db, mut hd.ports, mut owed.queued)
+            if !confirm_head_replies(mut hd.db, mut hd.ports, mut owed) {
+                hd.cut = true
+                return
             }
             let boundary = EventBoundary(image: take image, tail: take tail, owed: take owed)
             if let Error(_) = send_boundary(hd.out, box.new(take boundary)) {

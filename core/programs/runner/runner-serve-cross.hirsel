@@ -424,6 +424,181 @@ fn queue_cross_departure(mut outbox: ServeCrossOutbox, take departure: CrossDepa
     }
 }
 
+type PrivateBatch {
+    ordered: List[CrossQueueReplyPayload],
+    ordinary: List[CrossOwnerDeliveryPayload],
+    approved: Option[u64],
+}
+
+type PrivateReplies {
+    batches: Map[u64, PrivateBatch],
+    visible: Option[(u64, List[u64])],
+    views: List[CrossReleasedPayload],
+}
+
+fn private_replies() -> PrivateReplies {
+    PrivateReplies(batches: map.new(), visible: None, views: list.new())
+}
+
+fn keep_private(mut pending: PrivateReplies, id: u64, body: CrossReleaseBody) -> Result[(), u16] {
+    let Some(
+        CrossReleasedPayload(ordered: take ordered, deliveries: take deliveries, ..),
+    ) = decode_cross_released_payload(body) else {
+        return Error(1011u16)
+    }
+    let mut batch = match map.remove(mut pending.batches, id) {
+        Some(take previous) => take previous,
+        None => PrivateBatch(ordered: list.new(), ordinary: list.new(), approved: None),
+    }
+    if option.is_some(batch.approved) {
+        return Error(1011u16)
+    }
+    if list.is_empty(batch.ordered) {
+        batch.ordered = take ordered
+    } else {
+        for take row in ordered {
+            list.push(mut batch.ordered, take row)
+        }
+    }
+    for take row in deliveries {
+        list.push(mut batch.ordinary, take row)
+    }
+    map.insert(mut pending.batches, id, take batch)
+    Ok(())
+}
+
+fn approve_private(
+    mut pending: PrivateReplies,
+    approval: ReplyApproval,
+    watermark: ReleaseWatermark,
+) -> Result[(), u16] {
+    let Some(take held) = map.remove(mut pending.batches, approval.id) else {
+        return Error(1011u16)
+    }
+    let mut batch = take held
+    if watermark.halted
+        || watermark.generation != approval.generation
+        || option.is_some(batch.approved)
+        || list.len(batch.ordered) != approval.count {
+        return Error(1013u16)
+    }
+    let mut k = 0u64
+    for i in 0 .. approval.count {
+        let status = if k < list.len(approval.exceptions) && approval.exceptions[k].0 == i {
+            let item = approval.exceptions[k].1
+            k += 1u64
+            item
+        } else {
+            CrossPreIssued
+        }
+        batch.ordered[i].pre_status = Some(status)
+        batch.ordered[i].pre_fence_epoch = approval.epoch
+        if status == CrossPreRevoked {
+            batch.ordered[i].payload = list.new()
+        }
+    }
+    if k != list.len(approval.exceptions) {
+        return Error(1011u16)
+    }
+    batch.approved = Some(approval.generation)
+    map.insert(mut pending.batches, approval.id, take batch)
+    Ok(())
+}
+
+fn append_view_part(mut into: CrossReleasedPayload, take part: CrossReleasedPayload) {
+    let CrossReleasedPayload(deliveries: take rows, blobs: take blobs, ..) = take part
+    let base: u32 = int.narrow(list.len(into.blobs))
+    for take blob in blobs {
+        list.push(mut into.blobs, take blob)
+    }
+    for take item in rows {
+        let mut row = take item
+        if let Some(mut content) = row.content {
+            if let CrossContent(mut changes) = content.body {
+                for i in 0 .. list.len(changes.groups) {
+                    changes.groups[i].blob += base
+                }
+            }
+        }
+        list.push(mut into.deliveries, take row)
+    }
+}
+
+fn complete_publication(
+    mut pending: PrivateReplies,
+    round: Option[u64],
+    watermark: ReleaseWatermark,
+    body: CrossReleaseBody,
+) -> Result[CrossReleasedPayload, u16] {
+    let mut result = match decode_cross_released_payload(body) {
+        Some(take packet) => take packet,
+        None if matches_empty_release(
+            body,
+        ) => CrossReleasedPayload(
+            room_grants: list.new(),
+            ordered: list.new(),
+            deliveries: list.new(),
+            blobs: list.new(),
+        ),
+        None => return Error(1011u16),
+    }
+    for take part in replace(mut pending.views, list.new()) {
+        append_view_part(mut result, take part)
+    }
+    let Some((at, take ids)) = replace(mut pending.visible, None) else {
+        return Ok(take result)
+    }
+    if watermark.halted || round != Some(at) || watermark.durable_version < at {
+        pending = private_replies()
+        return Error(1013u16)
+    }
+    let mut indexed: Map[u64, u64] = map.new()
+    for i in 0 .. list.len(result.deliveries) {
+        map.insert(mut indexed, result.deliveries[i].row_id, i)
+    }
+    for id in ids {
+        let Some(
+            PrivateBatch(ordered: take ordered, ordinary: take ordinary, approved),
+        ) = map.remove(mut pending.batches, id) else {
+            return Error(1011u16)
+        }
+        if approved != Some(watermark.generation) {
+            return Error(1013u16)
+        }
+        for take item in ordinary {
+            let mut row = take item
+            row.version = at
+            if let Some(i) = map.get(indexed, row.row_id) {
+                for take outcome in replace(mut row.outcomes, list.new()) {
+                    list.push(mut result.deliveries[i].outcomes, take outcome)
+                }
+            } else {
+                map.insert(mut indexed, row.row_id, list.len(result.deliveries))
+                list.push(mut result.deliveries, take row)
+            }
+        }
+        let mut released = take ordered
+        for i in 0 .. list.len(released) {
+            released[i].version = at
+        }
+        if list.is_empty(result.ordered) {
+            result.ordered = take released
+        } else {
+            for take row in released {
+                list.push(mut result.ordered, take row)
+            }
+        }
+    }
+    Ok(take result)
+}
+
+fn matches_empty_release(body: CrossReleaseBody) -> bool noalloc {
+    match body {
+        ReleaseOnly => true,
+        _ => false,
+    }
+}
+
 fn take_cross_tail(mut mail: Deque[WireEvent]) -> Option[List[CrossQueueReplyPayload]] {
     if let Some(WireEvent(e: CrossQueueRepliesEv(_))) = deque.back(mail) {
         if let Some(WireEvent(e: CrossQueueRepliesEv(take items))) = deque.pop_back(mut mail) {
@@ -449,90 +624,6 @@ fn push_cross_replies_to_mail(
         None => take replies,
     }
     deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take combined)))
-}
-
-fn append_cross_spans(
-    mut mail: Deque[WireEvent],
-    spans: List[CrossReplySpan],
-    data: Bytes,
-    start: u64,
-) {
-    let mut replies: List[CrossQueueReplyPayload] = match take_cross_tail(mut mail) {
-        Some(take tail) => {
-            let mut items = take tail
-            list.reserve(mut items, list.len(spans))
-            take items
-        },
-        None => list.with_capacity(list.len(spans)),
-    }
-    let mut first = start
-    for span in spans {
-        list.push(
-            mut replies,
-            CrossQueueReplyPayload(
-                row_id: span.row_id,
-                send_id: span.send_id,
-                queue_id: span.queue_id,
-                pos: span.pos,
-                position: span.position,
-                version: span.version,
-                payload: clone(list.slice(data, first, span.end)),
-                pre_status: span.pre_status,
-                pre_fence_epoch: span.pre_fence_epoch,
-            ),
-        )
-        first = span.end
-    }
-    deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take replies)))
-}
-
-fn deliver_cross_spans[C: send, S: send](
-    mut owners: SeatTable[u64, SessionTask[C, S]],
-    mut ready: Deque[u64],
-    spans: List[CrossReplySpan],
-    data: Bytes,
-) {
-    let mut end = 0u64
-    for span in spans {
-        if span.end < end || span.end > list.len(data) {
-            return
-        }
-        end = span.end
-    }
-    if end != list.len(data) {
-        return
-    }
-    let mut first = 0u64
-    let mut offset = 0u64
-    while first < list.len(spans) {
-        let id = spans[first].row_id
-        let mut stop = first + 1u64
-        while stop < list.len(spans) && spans[stop].row_id == id {
-            stop += 1u64
-        }
-        let run = list.slice(spans, first, stop)
-        let start = offset
-        offset = spans[stop - 1u64].end
-        first = stop
-        let Some(i) = seat_position(owners, id) else {
-            continue
-        }
-        match owners.rows[i].1.row {
-            Some(Parked(mut row, _)) => {
-                wire_open_parked(mut row.turn)
-                if let Some(mut turn) = row.turn {
-                    append_cross_spans(mut turn.intake.mail, run, data, start)
-                }
-            },
-            Some(Resident(mut row)) => {
-                append_cross_spans(mut row.turn.intake.mail, run, data, start)
-            },
-            None => continue,
-        }
-        if !replace(mut owners.rows[i].1.scheduled, true) {
-            deque.push_back(mut ready, id)
-        }
-    }
 }
 
 fn deliver_cross_queue_replies[C: send, S: send](
@@ -574,17 +665,40 @@ fn deliver_cross_batch[C: send, S: send](
     for take b in blobs {
         list.push(mut shared_blobs, arc.new(take b))
     }
-    // The publisher settles a round's content and outcomes before its ordered queue
-    // replies, so a session applies the content at v before it exposes a reply at v.
+    if !list.is_empty(deliveries) && !list.is_empty(ordered) {
+        let mut by_row: Map[u64, List[CrossQueueReplyPayload]] = map.new()
+        for take reply in ordered {
+            let id = reply.row_id
+            let mut rows = option.unwrap_or(map.remove(mut by_row, id), list.new())
+            list.push(mut rows, take reply)
+            map.insert(mut by_row, id, take rows)
+        }
+        for take d in deliveries {
+            let rid = d.row_id
+            let upd = decode_cross_owner_delivery(take d, shared_blobs)
+            let event = match map.remove(mut by_row, rid) {
+                Some(take rows) => CrossPublication(box.new((take upd, take rows))),
+                None if option.is_none(
+                    upd.content,
+                ) => CrossPublication(box.new((take upd, list.new()))),
+                None => FromRunner(Notice(e: Updated(take upd))),
+            }
+            deliver_row_event(mut owners, mut ready, rid, wire_event(take event))
+        }
+        for take (id, take rows) in by_row {
+            deliver_cross_queue_replies(mut owners, mut ready, id, take rows)
+        }
+        return
+    }
     for take d in deliveries {
         let rid = d.row_id
         let upd = decode_cross_owner_delivery(take d, shared_blobs)
-        deliver_row_event(
-            mut owners,
-            mut ready,
-            rid,
-            wire_event(FromRunner(Notice(e: Updated(take upd)))),
-        )
+        let event = if option.is_some(upd.content) {
+            FromRunner(Notice(e: Updated(take upd)))
+        } else {
+            CrossPublication(box.new((take upd, list.new())))
+        }
+        deliver_row_event(mut owners, mut ready, rid, wire_event(take event))
     }
     let n = list.len(ordered)
     if n == 0u64 {

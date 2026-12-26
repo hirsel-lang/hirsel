@@ -410,27 +410,7 @@ type EdgeReaders {
     rounds: core.Reader[PubRoundState],
 }
 
-type ServeEdgeEvent: send =
-    EdgeReply(HeadToServe)
-    | EdgeControl(ServeControl)
-    | EdgeLife(ServeLifeEvent)
-    | EdgeLost
-
-fn edge_replies(
-    take inbox: Inbox[HeadToServe],
-    take events: Sender[ServeEdgeEvent],
-    take consumed: Receiver[()],
-) waits {
-    while let Ok(take msg) = conn.receive(inbox) {
-        if let Error(_) = channel.send(events, EdgeReply(take msg)) {
-            return
-        }
-        if let Error(_) = channel.receive(consumed) {
-            return
-        }
-    }
-    let _ = channel.send(events, EdgeLost)
-}
+type ServeEdgeEvent: send = EdgeControl(ServeControl) | EdgeLife(ServeLifeEvent) | EdgeLost
 
 fn edge_controls(take inbox: Inbox[ServeControl], take events: Sender[ServeEdgeEvent]) waits {
     while let Ok(take msg) = conn.receive(inbox) {
@@ -535,7 +515,8 @@ fn launch_edge[G: send, H: shareable + inert + send](
             report: c.report,
             links: None,
             initial_status: shared.share(c.initial_status),
-            released_reader: take release,
+            released_reader: Some(take release),
+            other_reader: None,
             lifecycle_reader: take lifecycle,
             pub_round_reader: take rounds,
             to_head: conn.client(c.to_head),
@@ -563,116 +544,9 @@ fn launch_edge[G: send, H: shareable + inert + send](
     Ok(EdgeWorker(
         handle: take running,
         life: take relay,
-        replies: take replies,
+        replies: conn.client(replies.primary),
         control: take control,
     ))
-}
-
-fn edge_destination(message: HeadToServe) -> Option[u64] noalloc {
-    match message {
-        ReleasedBatch(..) => None,
-        CrossPubAdmit(id, ..)
-            | CrossQueueClaimed(id, ..)
-            | CrossQueueFenced(id, ..)
-            | CrossCursorRejected(id)
-            | CrossQueueChecked(id, ..)
-            | CrossStreamLatestReply(id, ..)
-            | CrossSessionDecided(id, ..)
-            | CrossSessionClosed(id)
-            | CrossBindAnswered(id, ..)
-            | CrossGrantedCallDone(id, ..) => Some(id % 2u64),
-    }
-}
-
-fn split_edge_queue(
-    take spans: List[CrossReplySpan],
-    take data: Bytes,
-) -> (CrossReleaseBody, CrossReleaseBody) {
-    let mut even = 0u64
-    let mut bytes_even = 0u64
-    let mut start = 0u64
-    for span in spans {
-        if span.end < start || span.end > list.len(data) {
-            return (ReleaseOnly, ReleaseOnly)
-        }
-        if span.row_id % 2u64 == 0u64 {
-            even += 1u64
-            bytes_even += span.end - start
-        }
-        start = span.end
-    }
-    if start != list.len(data) {
-        return (ReleaseOnly, ReleaseOnly)
-    }
-    if even == list.len(spans) {
-        return (ReleasedQueue(take spans, take data), ReleaseOnly)
-    }
-    if even == 0u64 {
-        return (ReleaseOnly, ReleasedQueue(take spans, take data))
-    }
-    let mut b: List[CrossReplySpan] = list.with_capacity(list.len(spans) - even)
-    let mut right: Bytes = list.with_capacity(list.len(data) - bytes_even)
-    let mut a = take spans
-    let mut left = take data
-    let mut kept = 0u64
-    let mut used = 0u64
-    start = 0u64
-    for i in 0 .. list.len(a) {
-        let mut span = a[i]
-        let end = span.end
-        if span.row_id % 2u64 == 0u64 {
-            if used != start {
-                list.copy_within(mut left, start, used, end - start)
-            }
-            used += end - start
-            span.end = used
-            a[kept] = span
-            kept += 1u64
-        } else {
-            list.append(mut right, list.slice(left, start, end))
-            span.end = list.len(right)
-            list.push(mut b, span)
-        }
-        start = end
-    }
-    list.truncate(mut a, even)
-    list.truncate(mut left, bytes_even)
-    (ReleasedQueue(take a, take left), ReleasedQueue(take b, take right))
-}
-
-fn route_edge_reply(
-    a: core.Client[HeadToServe],
-    b: core.Client[HeadToServe],
-    take reply: HeadToServe,
-) waits {
-    if let Some(edge) = edge_destination(reply) {
-        if edge == 0u64 {
-            let _ = conn.send(a, take reply)
-        } else {
-            let _ = conn.send(b, take reply)
-        }
-        return
-    }
-    let ReleasedBatch(version, round, fence, take rows, take body) = take reply else {
-        return
-    }
-    let (take first, take second) = match take body {
-        ReleaseOnly => (ReleaseOnly, ReleaseOnly),
-        ReleasedQueue(take spans, take data) => split_edge_queue(take spans, take data),
-        ReleasedOrdered(take item) => if item.row_id % 2u64 == 0u64 {
-            (ReleasedOrdered(take item), ReleaseOnly)
-        } else {
-            (ReleaseOnly, ReleasedOrdered(take item))
-        },
-        ReleasedReturned(take item) => if item.row_id % 2u64 == 0u64 {
-            (ReleasedReturned(take item), ReleaseOnly)
-        } else {
-            (ReleaseOnly, ReleasedReturned(take item))
-        },
-        ReleasedGroup(take data) => (ReleasedGroup(clone(data)), ReleasedGroup(take data)),
-    }
-    let _ = conn.send(a, ReleasedBatch(version, round, fence, clone(rows), take first))
-    let _ = conn.send(b, ReleasedBatch(version, round, fence, take rows, take second))
 }
 
 fn relay_edge_control(
@@ -733,7 +607,10 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
     first: EdgePlan,
     second: EdgePlan,
 ) -> Result[ServeUnitExit, StartError] waits {
-    let c = view start.core
+    let mut pair = take start
+    let ra = option.unwrap(replace(mut pair.core.released_reader, None))
+    let rb = option.unwrap(replace(mut pair.core.other_reader, None))
+    let c = view pair.core
     let ServeBindNetwork(network, addr, _) = view c.attach else {
         return Error(Missing("network edge"))
     }
@@ -748,15 +625,13 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         core.Client[EdgePermit],
         Inbox[EdgePermit],
     ) = conn.new(2u64, bytes 0u64) ?=> hosting_shortage
-    let (take releases, take ra, take rb) = edge_updates(c.released_reader)
     let (take phases, take la, take lb) = edge_updates(c.lifecycle_reader)
     let (take rounds, take pa, take pb) = edge_updates(c.pub_round_reader)
-    let mut release = take releases
     let mut lifecycle = take phases
     let mut publication = take rounds
     let (events, inbox): (Sender[ServeEdgeEvent], Receiver[ServeEdgeEvent]) = channel.new(8u64)
     let a = launch_edge(
-        start,
+        pair,
         0u64,
         first,
         EdgeReaders(release: take ra, lifecycle: take la, rounds: take pa),
@@ -764,7 +639,7 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         events,
     )?
     let b = launch_edge(
-        start,
+        pair,
         1u64,
         second,
         EdgeReaders(release: take rb, lifecycle: take lb, rounds: take pb),
@@ -772,14 +647,6 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         events,
     )?
     let _ = take ask
-    let maximum = head_to_serve_bytes(c.wire_config.socket.max_frame, c.wire_config.n_pool)
-    let (
-        take send,
-        take from_head,
-    ): (
-        core.Client[HeadToServe],
-        Inbox[HeadToServe],
-    ) = conn.new(SERVE_TO_HEAD_CAP, bytes maximum) ?=> hosting_shortage
     let (
         take command,
         take from_root,
@@ -787,7 +654,6 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         core.Client[ServeControl],
         Inbox[ServeControl],
     ) = conn.new(SERVE_CONTROL_CAP, bytes SERVE_CONTROL_BYTES) ?=> hosting_shortage
-    let (ack, done): (Sender[()], Receiver[()]) = channel.new(1u64)
     let accepting = task.try_spawn(
         c.tasks,
         bytes 65536u64,
@@ -795,15 +661,6 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         take permits,
         c.clock,
         accept_edge_clients,
-    )
-        ?=> |(cap, _)| hosting_shortage(cap)
-    let forwarding = task.try_spawn(
-        c.tasks,
-        bytes head_to_serve_relay_bytes(maximum),
-        take from_head,
-        channel.sender(events),
-        take done,
-        edge_replies,
     )
         ?=> |(cap, _)| hosting_shortage(cap)
     let controlling = task.try_spawn(
@@ -814,7 +671,17 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         edge_controls,
     )
         ?=> |(cap, _)| hosting_shortage(cap)
-    if let Error(_) = conn.send(c.ready, ServeStarted(take send, take command, None, Some(bound))) {
+    if let Error(
+        _,
+    ) = conn.send(
+        c.ready,
+        ServeStarted(
+            conn.client(a.replies),
+            take command,
+            Some(conn.client(b.replies)),
+            Some(bound),
+        ),
+    ) {
         return Error(Missing("edge start handshake"))
     }
     let mut prepared = 0u64
@@ -826,16 +693,9 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         let Ok(take event) = channel.receive(inbox) else {
             break ServeUnitMissing("edge inbox")
         }
-        refresh_edges(mut release, c.released_reader)
         refresh_edges(mut lifecycle, c.lifecycle_reader)
         refresh_edges(mut publication, c.pub_round_reader)
         match take event {
-            EdgeReply(take reply) => {
-                route_edge_reply(a.replies, b.replies, take reply)
-                if let Error(_) = channel.send(ack, ()) {
-                    break ServeUnitMissing("edge replies")
-                }
-            },
             EdgeControl(take ctrl) => relay_edge_control(a.control, b.control, take ctrl),
             EdgeLife(LifePrepared(_)) => {
                 prepared += 1u64
@@ -872,7 +732,6 @@ fn run_edge_pair[G: send, H: shareable + inert + send](
         }
     }
     let _ = task.cancel_join(take accepting)
-    let _ = task.cancel_join(take forwarding)
     let _ = task.cancel_join(take controlling)
     stop_edge_worker(take a, ended == 2u64)
     stop_edge_worker(take b, ended == 2u64)

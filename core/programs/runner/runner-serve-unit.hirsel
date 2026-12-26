@@ -3,6 +3,7 @@
 type ServeCrossState {
     recycle: Option[Sender[FrontSlab]],
     edge: Option[u64],
+    pending: PrivateReplies,
     released_reader: core.Reader[ReleaseWatermark],
     last_released_ver: u64,
     cached_watermark: ReleaseWatermark,
@@ -83,6 +84,7 @@ fn new_serve_cross_state(
     ServeCrossState(
         recycle: None,
         edge: None,
+        pending: private_replies(),
         released_reader: take released_reader,
         last_released_ver,
         cached_watermark,
@@ -137,6 +139,7 @@ fn sync_serve_posted_init(mut cross: ServeCrossState) {
             latest.publish(cross.local_released, arc.new(next.durable_version))
         }
         if next.halted {
+            cross.pending = private_replies()
             latest.publish(cross.local_rounds, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
         }
     }
@@ -169,6 +172,9 @@ fn sync_serve_posted_init(mut cross: ServeCrossState) {
         cross.last_pub_round_ver = got.version
         let _ = take got
         if at == ROUND_HALTED {
+            cross.pending = private_replies()
+            cross.cached_watermark.halted = true
+            latest.publish(cross.local_watermark, arc.new(cross.cached_watermark))
             latest.publish(cross.local_rounds, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
         }
     }
@@ -301,12 +307,12 @@ fn run_serve_watch_bridge(
 
 type CrossPubBatch: send {
     to_serve: Option[core.Client[HeadToServe]],
+    publications: List[(u64, u64)],
     version: Option[u64],
     round: Option[u64],
     owner_fence_epoch: u64,
     fenced_sessions: List[(u64, u64)],
     room_grants: List[CrossRoomGrantUpdatePayload],
-    ordered: List[CrossQueueReplyPayload],
     deliveries: List[CrossOwnerDeliveryPayload],
     delivery_index: Map[u64, u64],
     blobs: List[Arc[Bytes]],
@@ -320,12 +326,12 @@ fn new_cross_pub_batch(to_serve: Option[core.Client[HeadToServe]]) -> CrossPubBa
     }
     CrossPubBatch(
         to_serve: take client,
+        publications: list.new(),
         version: None,
         round: None,
         owner_fence_epoch: 0u64,
         fenced_sessions: list.new(),
         room_grants: list.new(),
-        ordered: list.new(),
         deliveries: list.new(),
         delivery_index: map.new(),
         blobs: list.new(),
@@ -336,7 +342,6 @@ fn new_cross_pub_batch(to_serve: Option[core.Client[HeadToServe]]) -> CrossPubBa
 fn rearm_cross_pub_batch(mut batch: CrossPubBatch, to_serve: Option[core.Client[HeadToServe]]) {
     if list.len(batch.fenced_sessions) != 0u64
         || list.len(batch.room_grants) != 0u64
-        || list.len(batch.ordered) != 0u64
         || list.len(batch.deliveries) != 0u64
         || map.len(batch.delivery_index) != 0u64
         || list.len(batch.blobs) != 0u64
@@ -413,10 +418,7 @@ fn push_cross_delivery(mut batch: CrossPubBatch, row_id: u64, take update: Updat
         reader_age,
         ..,
     ) = take update
-    let mut encoded_outcomes: List[CrossDeliveryRowPayload] = list.with_capacity(list.len(outcomes))
-    for take row in outcomes {
-        list.push(mut encoded_outcomes, encode_cross_delivery_row(take row))
-    }
+    assert(list.is_empty(outcomes))
     let encoded_content = match take content {
         Some(take o) => Some(encode_cross_owe(take o, mut batch.blobs, mut batch.blob_index)),
         None => None,
@@ -425,9 +427,6 @@ fn push_cross_delivery(mut batch: CrossPubBatch, row_id: u64, take update: Updat
         if let Some(take c) = take encoded_content {
             batch.deliveries[idx].content = Some(take c)
             batch.deliveries[idx].exact = batch.deliveries[idx].exact || exact
-        }
-        for take oc in encoded_outcomes {
-            list.push(mut batch.deliveries[idx].outcomes, take oc)
         }
         if version > batch.deliveries[idx].version {
             batch.deliveries[idx].version = version
@@ -445,25 +444,15 @@ fn push_cross_delivery(mut batch: CrossPubBatch, row_id: u64, take update: Updat
             row_id,
             version,
             content: take encoded_content,
-            outcomes: take encoded_outcomes,
+            outcomes: list.new(),
             exact,
             reader_age,
         ),
     )
 }
 
-fn push_cross_ordered(
-    mut batch: CrossPubBatch,
-    meta: CrossQueueDeliveryMeta,
-    take pos: QueueOutputPosition,
-    take payload: Bytes,
-    version: u64,
-    request: prof.Word,
-) {
-    if option.is_none(batch.to_serve) {
-        return
-    }
-    let cross_pos: CrossQueuePos = match take pos {
+fn reply_position(pos: QueueOutputPosition, request: prof.Word) -> CrossQueuePos noalloc {
+    match pos {
         Numbered(_) => CrossPosNumbered,
         CrossNumbered(_, _) => CrossPosNumbered,
         // Unnumbered sends have no settled cursor. Only their Head knows the arrival ID.
@@ -476,19 +465,24 @@ fn push_cross_ordered(
         AlreadySettled(_, _, sc) => CrossPosSettled(sc),
         InvalidQueueSend => CrossPosInvalid,
     }
-    list.push(
-        mut batch.ordered,
-        CrossQueueReplyPayload(
-            row_id: meta.row_id,
-            send_id: meta.send_id,
-            queue_id: meta.queue_id,
-            pos: cross_pos,
-            position: meta.position,
-            version,
-            payload: take payload,
-            pre_status: meta.pre_status,
-            pre_fence_epoch: meta.pre_fence_epoch,
-        ),
+}
+
+fn private_queue_row(
+    meta: CrossQueueDeliveryMeta,
+    cross_pos: CrossQueuePos,
+    take payload: Bytes,
+    version: u64,
+) -> CrossQueueReplyPayload {
+    CrossQueueReplyPayload(
+        row_id: meta.row_id,
+        send_id: meta.send_id,
+        queue_id: meta.queue_id,
+        pos: cross_pos,
+        position: meta.position,
+        version,
+        payload: take payload,
+        pre_status: None,
+        pre_fence_epoch: 0u64,
     )
 }
 
@@ -820,6 +814,7 @@ cold fn start_serve_infra(
         links,
         initial_status: take initial_status,
         released_reader: take released_reader,
+        other_reader: _,
         lifecycle_reader: take lifecycle_reader,
         pub_round_reader: take pub_round_reader,
         to_head: take to_head,
@@ -1081,7 +1076,7 @@ cold fn start_serve_infra(
     }
     let (consumed_to, consumed_from): (Sender[()], Receiver[()]) = channel.new(1u64)
     let mut cross_state = new_serve_cross_state(
-        take released_reader,
+        option.unwrap(take released_reader),
         take lifecycle_reader,
         take pub_round_reader,
         take initial_status,

@@ -209,7 +209,6 @@ type ServeRowOp =
     | SeatLink(u64, Option[Bytes], bool)
     | AttachRowCross(u64, Latest[ReleaseWatermark], Latest[Fence])
     | ApplyCrossRoomGrants(u64, u64, List[Option[CrossRoomGrantEntry]])
-    | DeliverQueueSpans(List[CrossReplySpan], Bytes)
     | DeliverCrossBatch(List[CrossQueueReplyPayload], List[CrossOwnerDeliveryPayload], List[Bytes])
     | WakeHeldPostRows
     | QueueCrossPubCleanup(u64, Option[u32])
@@ -505,11 +504,13 @@ cold fn admit_serve_link(
             let _ = channel.send(local.events, ServeIdle(false))
         }
     }
-    let id = serial
-    serial += match view cross_state {
-        Some(cx) if option.is_some(cx.edge) => 2u64,
-        _ => 1u64,
+    if let Some(cx) = view cross_state {
+        if reply_worker(serial) != option.unwrap_or(cx.edge, 0u64) {
+            return Ok(())
+        }
     }
+    let id = serial
+    serial += 1u64
     let reservation = match session_owners {
         Some(tracked) => match session_reserve(tracked.limits, LocalDial, tracked.telemetry) {
             Ok(take capacity) => Some(take capacity),
@@ -622,11 +623,13 @@ cold fn admit_serve_arrival(
             }
         }
     }
-    let id = serial
-    serial += match view cross_state {
-        Some(cx) if option.is_some(cx.edge) => 2u64,
-        _ => 1u64,
+    if let Some(cx) = view cross_state {
+        if reply_worker(serial) != option.unwrap_or(cx.edge, 0u64) {
+            return Ok(())
+        }
     }
+    let id = serial
+    serial += 1u64
     let front = match arrival {
         Web(exchange, _) => exchange.target.notice.session,
         FrontDial(exchange) => exchange.target.notice.session,
@@ -763,6 +766,29 @@ fn serve_rows_head_message(
 ) -> Result[(), std.wsock.Error] waits {
     sync_serve_posted_front(mut cx, front_fence)
     match box.unbox(take boxed) {
+        PrepareReplies(id, body) => {
+            if !cx.cached_watermark.halted {
+                keep_private(mut cx.pending, id, body) ?=> |code| Protocol(code)
+            }
+        },
+        ApproveReplies(approval) => {
+            if !cx.cached_watermark.halted {
+                approve_private(mut cx.pending, approval, cx.cached_watermark)
+                    ?=> |code| Protocol(code)
+            }
+        },
+        PublishReplies(at, ids) => {
+            if option.is_some(cx.pending.visible) {
+                return Error(Protocol(1011u16))
+            }
+            cx.pending.visible = Some((at, clone(ids)))
+        },
+        ViewPart(body) => {
+            let Some(take part) = decode_cross_released_payload(body) else {
+                return Error(Protocol(1011u16))
+            }
+            list.push(mut cx.pending.views, take part)
+        },
         ReleasedBatch(_version, round, owner_fence_epoch, take fenced_sessions, take payload) => {
             if owner_fence_epoch > cx.cached_watermark.owner_fence_epoch {
                 cx.cached_watermark.owner_fence_epoch = owner_fence_epoch
@@ -777,58 +803,38 @@ fn serve_rows_head_message(
                     )
                 }
             }
-            let mut queue: Option[(List[CrossReplySpan], Bytes)] = None
-            let decoded: Option[CrossReleasedPayload] = match take payload {
-                ReleasedQueue(take spans, take data) => {
-                    queue = Some((take spans, take data))
-                    None
-                },
-                take other => decode_cross_released_payload(other),
+            let CrossReleasedPayload(
+                room_grants: take rgs,
+                ordered: take ordered,
+                deliveries: take deliveries,
+                blobs: take blobs,
+                ..,
+            ) = complete_publication(mut cx.pending, round, cx.cached_watermark, payload)
+                ?=> |code| Protocol(code)
+            for take rg in rgs {
+                let CrossRoomGrantUpdatePayload(
+                    row_id: rid,
+                    round: rg_round,
+                    slots: take slots,
+                ) = take rg
+                let _ = step_ops(
+                    front_fence,
+                    ApplyCrossRoomGrants(rid, rg_round, take slots),
+                    mut queues,
+                )?
+                let _ = step_ops(front_fence, DeliverNudge(rid, GrantRooms), mut queues)?
             }
-            if let Some(
-                CrossReleasedPayload(
-                    room_grants: take rgs,
-                    ordered: take ordered,
-                    deliveries: take deliveries,
-                    blobs: take blobs,
-                    ..,
-                ),
-            ) = take decoded {
-                for take rg in rgs {
-                    let CrossRoomGrantUpdatePayload(
-                        row_id: rid,
-                        round: rg_round,
-                        slots: take rg_slots,
-                    ) = take rg
-                    let _ = step_ops(
-                        front_fence,
-                        ApplyCrossRoomGrants(rid, rg_round, take rg_slots),
-                        mut queues,
-                    )?
-                    let _ = step_ops(front_fence, DeliverNudge(rid, GrantRooms), mut queues)?
-                }
-                if let Some(at_round) = round {
-                    if !cx.cached_watermark.halted {
-                        latest.publish(
-                            cx.local_rounds,
-                            arc.new(std.http.ReleaseRound(at: at_round)),
-                        )
-                    }
-                }
-                if list.len(ordered) != 0u64 || list.len(deliveries) != 0u64 {
-                    let _ = step_ops(
-                        front_fence,
-                        DeliverCrossBatch(take ordered, take deliveries, take blobs),
-                        mut queues,
-                    )?
-                }
-            } else if let Some(at_round) = round {
+            if let Some(at_round) = round {
                 if !cx.cached_watermark.halted {
                     latest.publish(cx.local_rounds, arc.new(std.http.ReleaseRound(at: at_round)))
                 }
             }
-            if let Some((take spans, take data)) = take queue {
-                let _ = step_ops(front_fence, DeliverQueueSpans(take spans, take data), mut queues)?
+            if !list.is_empty(ordered) || !list.is_empty(deliveries) {
+                let _ = step_ops(
+                    front_fence,
+                    DeliverCrossBatch(take ordered, take deliveries, take blobs),
+                    mut queues,
+                )?
             }
             let _ = step_ops(front_fence, WakeHeldPostRows, mut queues)?
         },
@@ -1176,7 +1182,7 @@ fn serve_rows_loop(
     let (completed_tx, completed_rx): (Sender[u64], Receiver[u64]) = channel.new(SERVE_REFUSALS)
     let mut refusing: Map[u64, Task[()]] = map.new()
     let mut serial = match view cross_state {
-        Some(cx) => option.unwrap_or(cx.edge, 0u64),
+        Some(cx) => option.unwrap_or(cx.edge, 0u64) * ROW_NAMESPACE,
         None => 0u64,
     }
     let mut abandoned = 0u64

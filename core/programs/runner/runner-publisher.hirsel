@@ -178,6 +178,7 @@ fn publisher_of[G: send, H: shareable + inert + send](
                         mut state.waiting,
                         mut state.relay,
                         mut b.subs.progress,
+                        mut state.cross,
                         take answers,
                     )
                 },
@@ -612,6 +613,7 @@ fn run_publisher(
     update_board: scoped fn(take PublicationWork, mut PublicationState, mut RoundRegister) waits,
 ) waits {
     let mut cross_serve: Option[core.Client[HeadToServe]] = None
+    let mut other: Option[core.Client[HeadToServe]] = None
     let mut state = PublicationState(
         at,
         joined: list.new(),
@@ -654,7 +656,7 @@ fn run_publisher(
                 update_board(ApplyBoundary(take boxed), mut state, mut rounds)
                 state.retry = true
                 state.clock_dirty = true
-                flush_cross_pub_batch(mut state.cross)
+                flush_publications(mut state.cross, other, state.at)
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
             },
@@ -718,33 +720,13 @@ fn run_publisher(
             Released(take rel) => {
                 let Release(version: v, snapshot: take snap, owed: take answers) = take rel
                 update_board(CollectRelease(take answers), mut state, mut rounds)
-                let mut newest = take snap
-                let mut newest_at = v
-                loop {
-                    match next_publication(from, false) {
-                        Some(Command(Released(take more))) => {
-                            let Release(version: mv, snapshot: take ms, owed: take ma) = take more
-                            update_board(CollectRelease(take ma), mut state, mut rounds)
-                            if let Some(_) = mv {
-                                newest = take ms
-                                newest_at = mv
-                            }
-                        },
-                        Some(Command(Drained)) => (),
-                        Some(take other) => {
-                            held = Some(take other);
-                            break
-                        },
-                        None => break,
-                    }
-                }
-                if let Some(version) = newest_at {
+                if let Some(version) = v {
                     state.at = version
                     state.clock_dirty = true
-                    if option.is_some(newest) {
+                    if option.is_some(snap) {
                         state.staged = take previous
                     }
-                    update_board(ApplySnapshot(take newest), mut state, mut rounds)
+                    update_board(ApplySnapshot(take snap), mut state, mut rounds)
                 }
             },
             RelayJoined(take pending) => {
@@ -757,7 +739,9 @@ fn run_publisher(
                 let _ = channel.try_send(to, latest.handle(rounds.round))
             },
             SetCrossServe(take to_serve) => {
-                cross_serve = Some(take to_serve)
+                let ReplyRoutes(primary: take first, other: take extra) = take to_serve
+                cross_serve = Some(take first)
+                other = take extra
                 state.staged = take previous
                 rearm_cross_pub_batch(mut state.cross, None)
                 continue
@@ -946,8 +930,8 @@ fn run_publisher(
             state.sync_who = None
         }
         tell_relay(mut state.relay, state.at)
-        publish_queue_replies(mut state.queued, state.at, mut state.cross)
-        flush_cross_pub_batch(mut state.cross)
+        queue_publish(mut state.queued, state.at)
+        flush_publications(mut state.cross, other, state.at)
         rearm_cross_pub_batch(mut state.cross, None)
     }
 }
@@ -1051,7 +1035,14 @@ fn publish_event_boundary[G: send, H: shareable + inert + send](
     ) = box.unbox(take boxed)
     let at = store.version(committed)
     let mut queued: List[QueueDelivery] = list.new()
-    collect_queue_answers(mut queued, mut waiting, mut relay, mut b.subs.progress, take answers)
+    collect_queue_answers(
+        mut queued,
+        mut waiting,
+        mut relay,
+        mut b.subs.progress,
+        mut cross_batch,
+        take answers,
+    )
     b.newest = Some(take committed)
     let mut fenced = Fenced(sessions: map.new())
     let mut owes = round(mut b, mut fenced)
@@ -1080,7 +1071,7 @@ fn publish_event_boundary[G: send, H: shareable + inert + send](
         mut cross_batch,
     )
     tell_relay(mut relay, at)
-    publish_queue_replies(mut queued, at, mut cross_batch)
+    queue_publish(mut queued, at)
     at
 }
 
@@ -1100,27 +1091,7 @@ fn collect_answers(
         keep_owed(mut waiting, take spans, take outcomes)
     }
     for take answer in done {
-        let RelayDone(
-            recipient: take recipient,
-            outcome: take outcome,
-            replayed: replayed,
-            expires: expires,
-        ) = take answer
-        let RelayRecipient(
-            to: take to,
-            position: position,
-            backing: take storage,
-            ..,
-        ) = take recipient
-        let mut backing = take storage
-        fill_delivery(outcome, mut backing)
-        let result = RelayOutcome(
-            payload: take backing,
-            replayed: replayed,
-            expires: expires,
-            at: None,
-        )
-        list.push(mut relay, Some(RelayTell(to: take to, position: position, result: take result)))
+        list.push(mut relay, Some(take answer))
     }
     take rows
 }
@@ -1131,23 +1102,17 @@ fn collect_queue_answers(
     mut waiting: List[Replies],
     mut relay: List[Option[RelayTell]],
     mut progress: QueueBook,
+    mut batch: CrossPubBatch,
     take answers: Owed,
 ) {
     let mut owed = take answers
     for take note in replace(mut owed.progress, list.new()) {
-        progress_note(mut progress, take note)
-    }
-    let rows = collect_answers(mut waiting, mut relay, take owed)
-    for row in rows {
-        if let Numbered(issue) = row.position {
-            let (owner, position) = store.queue_issue_position(issue)
-            let queue = match view row.cross {
-                Some(meta) => Some(meta.queue_id),
-                None => None,
-            }
-            progress_advance(mut progress, take owner, Some(position), queue)
+        match take note {
+            PublishRoute(worker, id) => list.push(mut batch.publications, (worker, id)),
+            take other => progress_note(mut progress, take other),
         }
     }
+    let rows = collect_answers(mut waiting, mut relay, take owed)
     if list.len(queued) == 0u64 {
         queued = take rows
     } else {
@@ -1162,12 +1127,13 @@ fn collect_queue_answers(
 fn tell_relay(mut relay: List[Option[RelayTell]], at: u64) {
     for i in 0 .. list.len(relay) {
         if let Some(
-            RelayTell(to: take to, position: id, result: take answer),
+            RelayTell(to: take to, position: id, ready: take ready, ..),
         ) = list.set(mut relay, i, None) {
-            let mut released = take answer
-            released.at = Some(at)
             // try_send-drop-ok: relay_inbox_size reserves one slot per position (positions_max)
-            let _ = channel.try_send(to, RelayTold(id, take released))
+            let _ = channel.try_send(
+                to,
+                RelayTold(id, RelayPermit(at: Some(at), ready: take ready)),
+            )
         }
     }
     list.clear(mut relay)
@@ -1612,6 +1578,7 @@ fn settle_retiring_cross(
             None
         }
         let offered = if let Some(row_id) = cross_port_row(joined[i].to) {
+            assert(list.is_empty(rows))
             offer_cross_joined(
                 mut joined[i],
                 mut cross,
@@ -1619,7 +1586,7 @@ fn settle_retiring_cross(
                 Update(
                     version: at,
                     content: take content,
-                    outcomes: take rows,
+                    outcomes: list.new(),
                     exact: indivisible,
                     reader_age,
                     slot: None,
@@ -1718,40 +1685,10 @@ fn settle_retiring_cross(
                 list.push(mut waiting, Replies(recipient: take recipient, rows: take rows))
                 continue
             }
-            if let Some(row_id) = cross_port_row(joined[joined_at].to) {
-                offer_cross_joined(
-                    mut joined[joined_at],
-                    mut cross,
-                    row_id,
-                    Update(
-                        version: at,
-                        content: None,
-                        outcomes: take rows,
-                        exact: false,
-                        reader_age,
-                        slot: None,
-                    ),
-                )
-            } else {
-                offer_joined(
-                    mut joined[joined_at],
-                    update_delivery(at, None, take rows, false, reader_age),
-                )
-            }
-        } else if let Some(row_id) = cross_port_row(recipient.to) {
-            push_cross_delivery(
-                mut cross,
-                row_id,
-                Update(
-                    version: at,
-                    content: None,
-                    outcomes: take rows,
-                    exact: false,
-                    reader_age,
-                    slot: None,
-                ),
+            offer_joined(
+                mut joined[joined_at],
+                update_delivery(at, None, take rows, false, reader_age),
             )
-            Took
         } else {
             offer(recipient.to, update_delivery(at, None, take rows, false, reader_age))
         }
@@ -1762,58 +1699,71 @@ fn settle_retiring_cross(
     retry || list.len(waiting) != 0u64
 }
 
-fn publish_queue_replies(mut queued: List[QueueDelivery], at: u64, mut batch: CrossPubBatch) {
-    if list.len(queued) == 0u64 {
-        return
+fn flush_publications(
+    mut batch: CrossPubBatch,
+    other: Option[core.Client[HeadToServe]],
+    at: u64,
+) waits {
+    let mut first: List[u64] = list.new()
+    let mut second: List[u64] = list.new()
+    for (worker, id) in replace(mut batch.publications, list.new()) {
+        if worker == 0u64 || option.is_none(other) {
+            list.push(mut first, id)
+        } else {
+            list.push(mut second, id)
+        }
     }
-    if option.is_some(batch.to_serve) && option.is_some(queued[0u64].cross) {
-        list.reserve(mut batch.ordered, list.len(queued))
+    if let Some(target) = view other {
+        let mut peer = new_cross_pub_batch(other)
+        peer.version = batch.version
+        peer.round = batch.round
+        peer.owner_fence_epoch = batch.owner_fence_epoch
+        for take item in replace(mut batch.fenced_sessions, list.new()) {
+            if reply_worker(item.0) == 0u64 {
+                list.push(mut batch.fenced_sessions, item)
+            } else {
+                list.push(mut peer.fenced_sessions, item)
+            }
+        }
+        for take grant in replace(mut batch.room_grants, list.new()) {
+            if reply_worker(grant.row_id) == 0u64 {
+                list.push(mut batch.room_grants, take grant)
+            } else {
+                list.push(mut peer.room_grants, take grant)
+            }
+        }
+        for take update in replace(mut batch.deliveries, list.new()) {
+            if reply_worker(update.row_id) == 0u64 {
+                list.push(mut batch.deliveries, take update)
+            } else {
+                list.push(mut peer.deliveries, take update)
+            }
+        }
+        if !list.is_empty(peer.deliveries) {
+            for blob in batch.blobs {
+                list.push(mut peer.blobs, arc.share(blob))
+            }
+        }
+        if !list.is_empty(second) {
+            let _ = conn.send(target, PublishReplies(at, take second))
+            peer.round = Some(at)
+        }
+        flush_cross_pub_batch(mut peer)
     }
-    queue_publish_cross(mut queued, at, mut batch)
-}
-
-fn release_queue_spans(
-    ordered: List[CrossQueueReplyPayload],
-    fences: u64,
-) -> Option[CrossReleaseBody] {
-    let count = list.len(ordered)
-    let mut size = 0u64
-    for row in ordered {
-        size += list.len(row.payload)
+    if !list.is_empty(first) {
+        if let Some(target) = view batch.to_serve {
+            let _ = conn.send(target, PublishReplies(at, take first))
+            batch.round = Some(at)
+        }
     }
-    if count * bytes[CrossReplySpan] + fences * bytes[(u64, u64)] + wire_round(size)
-        > head_to_serve_bytes(0u64, 0u64) {
-        return None
-    }
-    let mut spans: List[CrossReplySpan] = list.with_capacity(count)
-    let mut data: Bytes = list.with_capacity(size)
-    for row in ordered {
-        list.append(mut data, row.payload)
-        list.push(
-            mut spans,
-            CrossReplySpan(
-                row_id: row.row_id,
-                send_id: row.send_id,
-                queue_id: row.queue_id,
-                pos: row.pos,
-                position: row.position,
-                version: row.version,
-                end: list.len(data),
-                pre_status: row.pre_status,
-                pre_fence_epoch: row.pre_fence_epoch,
-            ),
-        )
-    }
-    Some(ReleasedQueue(take spans, take data))
+    flush_cross_pub_batch(mut batch)
 }
 
 fn flush_cross_pub_batch(mut batch: CrossPubBatch) waits {
     let Some(to_serve) = view batch.to_serve else {
         return
     }
-    let has_body = list.len(batch.room_grants) != 0u64
-        || list.len(batch.ordered) != 0u64
-        || list.len(batch.deliveries) != 0u64
+    let has_body = list.len(batch.room_grants) != 0u64 || list.len(batch.deliveries) != 0u64
     let has_meta = option.is_some(batch.version)
         || option.is_some(batch.round)
         || list.len(batch.fenced_sessions) != 0u64
@@ -1830,7 +1780,7 @@ fn flush_cross_pub_batch(mut batch: CrossPubBatch) waits {
     if list.len(deliveries) > 1u64 {
         let codec: std.codec.Codec[CrossOwnerDeliveryPayload] = std.codec.of()
         let limit = head_to_serve_bytes(0u64, 0u64) / 2u64
-        let separate_last = list.len(batch.ordered) != 0u64 || list.len(batch.room_grants) != 0u64
+        let separate_last = list.len(batch.room_grants) != 0u64
         let n = list.len(deliveries)
         let mut i = 0u64
         let mut used = 0u64
@@ -1859,19 +1809,9 @@ fn flush_cross_pub_batch(mut batch: CrossPubBatch) waits {
                     release_cross_delivery(option.unwrap(list.pop(mut prefix)), pool)
                 } else {
                     let chunk_blobs = select_cross_chunk_blobs(mut prefix, pool)
-                    ReleasedGroup(encode_cross_released_payload(
-                        list.new(),
-                        list.new(),
-                        prefix,
-                        chunk_blobs,
-                        pool,
-                        list.new(),
-                    ))
+                    ReleasedGroup(encode_cross_packet(list.new(), prefix, chunk_blobs, pool))
                 }
-                let _ = conn.send(
-                    to_serve,
-                    ReleasedBatch(None, None, batch.owner_fence_epoch, list.new(), take body),
-                )
+                let _ = conn.send(to_serve, ViewPart(take body))
                 used = 0u64
                 map.clear(mut chunk_seen)
                 blob_size = 0u64
@@ -1909,43 +1849,15 @@ fn flush_cross_pub_batch(mut batch: CrossPubBatch) waits {
     }
     let payload = if !has_body {
         ReleaseOnly
-    } else if list.len(batch.ordered) != 0u64
-        && list.len(batch.room_grants) == 0u64
-        && list.len(deliveries) == 0u64 {
-        if list.len(batch.ordered) == 1u64 {
-            ReleasedOrdered(option.unwrap(list.pop(mut batch.ordered)))
-        } else {
-            let body = match release_queue_spans(batch.ordered, list.len(batch.fenced_sessions)) {
-                Some(take packed) => take packed,
-                None => ReleasedGroup(encode_cross_released_payload(
-                    list.new(),
-                    batch.ordered,
-                    list.new(),
-                    list.new(),
-                    pool,
-                    list.new(),
-                )),
-            }
-            if list.capacity(batch.ordered) > CROSS_OUTBOX_MAX_ITEMS {
-                batch.ordered = list.new()
-            } else {
-                list.clear(mut batch.ordered)
-            }
-            take body
-        }
-    } else if list.len(batch.ordered) == 0u64
-        && list.len(batch.room_grants) == 0u64
-        && list.len(deliveries) == 1u64 {
+    } else if list.len(batch.room_grants) == 0u64 && list.len(deliveries) == 1u64 {
         release_cross_delivery(option.unwrap(list.pop(mut deliveries)), pool)
     } else {
         let final_blobs = select_cross_chunk_blobs(mut deliveries, pool)
-        ReleasedGroup(encode_cross_released_payload(
+        ReleasedGroup(encode_cross_packet(
             replace(mut batch.room_grants, list.new()),
-            replace(mut batch.ordered, list.new()),
             deliveries,
             final_blobs,
             pool,
-            list.new(),
         ))
     }
     let fenced = replace(mut batch.fenced_sessions, list.new())

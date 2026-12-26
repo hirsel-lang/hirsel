@@ -1,19 +1,18 @@
-fn release_law_push(mut batch: CrossPubBatch, id: u64, n: u64, value: u8) {
-    push_cross_ordered(
-        mut batch,
-        CrossQueueDeliveryMeta(
-            row_id: 17u64,
-            send_id: id,
-            queue_id: 23u64,
-            position: id + 100u64,
-            pre_status: Some(CrossPreIssued),
-            pre_fence_epoch: 7u64,
-        ),
-        CrossNumbered(23u64, id + 100u64),
+fn release_law_row(id: u64, n: u64, value: u8) -> CrossQueueReplyPayload {
+    private_queue_row(
+        CrossQueueDeliveryMeta(row_id: 17u64, send_id: id, queue_id: 23u64, position: id + 100u64),
+        CrossPosNumbered,
         list.filled(n, value),
         91u64,
-        prof.word(NO_REQUEST),
     )
+}
+
+fn release_law_mark(at: u64) -> ReleaseWatermark {
+    ReleaseWatermark(durable_version: at, generation: 8, owner_fence_epoch: 7, halted: false)
+}
+
+fn release_law_approval(id: u64, count: u64) -> ReplyApproval {
+    ReplyApproval(id, generation: 8, epoch: 7, count, exceptions: list.new())
 }
 
 @test
@@ -23,12 +22,7 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
         to,
         take inbox,
     ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes n))
-    let mut batch = new_cross_pub_batch(Some(conn.client(to)))
-    batch.version = Some(91u64)
-    batch.round = Some(91u64)
-    batch.owner_fence_epoch = 8u64
-    release_law_push(mut batch, 1u64, n, 1u8)
-    flush_cross_pub_batch(mut batch)
+    result.unwrap(conn.send(to, PrepareReplies(1, ReleasedOrdered(release_law_row(1, n, 1)))))
     let Error(Full(_)) = conn.try_send(to, CrossQueueChecked(17u64, 4u64, b"x")) else {
         return Error("release did not occupy the full connection room")
     }
@@ -48,16 +42,10 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
         let Ok(CrossHeadMsg(take boxed)) = channel.receive(events) else {
             return Error("relay closed before a full-size reply")
         }
-        let ReleasedBatch(
-            Some(91u64),
-            Some(round),
-            8u64,
-            take fences,
-            take body,
-        ) = box.unbox(take boxed) else {
-            return Error("lost release metadata")
+        let PrepareReplies(seq, take body) = box.unbox(take boxed) else {
+            return Error("lost preparation metadata")
         }
-        assert(round == 90u64 + id && list.len(fences) == 0u64)
+        assert(seq == id)
         if let ReleasedGroup(_) = view body {
             return Error("single reply used the group codec")
         }
@@ -74,10 +62,8 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
         }
         drop(take body)
         if id < 4u64 {
-            batch.round = Some(91u64 + id)
-            batch.version = Some(91u64)
-            if id == 3u64 {
-                release_law_push(mut batch, 4u64, n, 4u8)
+            let next = if id == 3u64 {
+                ReleasedOrdered(release_law_row(4, n, 4))
             } else {
                 let row: DeliveryRow = if id == 1u64 {
                     DeliveryRow(
@@ -93,25 +79,23 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
                         (None, prof.word(NO_REQUEST)),
                     )
                 }
-                push_cross_delivery(
-                    mut batch,
-                    30u64 + id,
-                    Update(
+                release_cross_delivery(
+                    CrossOwnerDeliveryPayload(
+                        row_id: 30u64 + id,
                         version: 92u64,
                         content: None,
-                        outcomes: [take row],
+                        outcomes: [encode_cross_delivery_row(take row)],
                         exact: id == 1u64,
                         reader_age: Some(id),
-                        slot: None,
                     ),
+                    list.new(),
                 )
             }
-            flush_cross_pub_batch(mut batch)
+            result.unwrap(conn.send(to, PrepareReplies(id + 1, take next)))
             assert(!result.is_ok(channel.try_receive(events)))
         }
         result.unwrap(channel.send(ack, ()))
     }
-    drop(take batch)
     drop(take to)
     let Ok(CrossHeadClosed) = channel.receive(events) else {
         return Error("unexpected relay tail")
@@ -151,7 +135,7 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
         assert(row.row_id == 17u64 && row.send_id == id && row.queue_id == 23u64)
         assert(row.position == id + 100u64 && row.pos == CrossPosNumbered)
         assert(row.version == 91u64)
-        assert(row.pre_status == Some(CrossPreIssued) && row.pre_fence_epoch == 7u64)
+        assert(option.is_none(row.pre_status) && row.pre_fence_epoch == 0u64)
         assert(row.payload == list.filled(n, int.narrow(id)))
     }
     Ok(())
@@ -160,29 +144,22 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
 @test
 fn release_spans_extend_only_the_last_queue_event() -> Result[(), String] {
     for chunk in 1u64 .. 65u64 {
-        let (
-            to,
-            _,
-        ): (
-            core.Client[HeadToServe],
-            Inbox[HeadToServe],
-        ) = result.unwrap(conn.new(1u64, bytes 0u64))
-        let mut batch = new_cross_pub_batch(Some(take to))
+        let mut rows: List[CrossQueueReplyPayload] = list.new()
         for id in 0u64 .. 64u64 {
-            release_law_push(mut batch, id, id % 13u64, int.truncate(id))
-        }
-        let Some(ReleasedQueue(spans, data)) = release_queue_spans(batch.ordered, 0u64) else {
-            return Error("the queue could not be packed")
+            list.push(mut rows, release_law_row(id, id % 13u64, int.truncate(id)))
         }
         let mut mail: Deque[WireEvent] = deque.new()
-        append_cross_spans(mut mail, list.slice(spans, 0u64, 1u64), data, 0u64)
+        push_cross_replies_to_mail(mut mail, [release_law_row(0, 0, 0)])
         deque.push_back(mut mail, wire_event(CrossQueueFencedEv(17u64)))
         let mut first = 0u64
-        let mut start = 0u64
-        while first < list.len(spans) {
-            let end = order.min(list.len(spans), first + chunk)
-            append_cross_spans(mut mail, list.slice(spans, first, end), data, start)
-            start = spans[end - 1u64].end
+        while first < list.len(rows) {
+            let end = order.min(list.len(rows), first + chunk)
+            let body = option.unwrap(release_queue_spans(list.slice(rows, first, end)))
+            let CrossReleasedPayload(
+                ordered: take decoded,
+                ..,
+            ) = option.unwrap(decode_cross_released_payload(body))
+            push_cross_replies_to_mail(mut mail, take decoded)
             first = end
         }
         let Some(WireEvent(e: CrossQueueRepliesEv(take earlier))) = deque.pop_front(mut mail) else {
@@ -195,13 +172,13 @@ fn release_spans_extend_only_the_last_queue_event() -> Result[(), String] {
         let Some(WireEvent(e: CrossQueueRepliesEv(take actual))) = deque.pop_front(mut mail) else {
             return Error("the released row lost its queue")
         }
-        assert(deque.len(mail) == 0u64 && list.len(actual) == list.len(batch.ordered))
+        assert(deque.len(mail) == 0u64 && list.len(actual) == list.len(rows))
         for i in 0 .. list.len(actual) {
             let got = view actual[i]
-            let expected = view batch.ordered[i]
+            let expected = view rows[i]
             assert(got.row_id == expected.row_id && got.send_id == expected.send_id)
             assert(got.queue_id == expected.queue_id && got.pos == expected.pos)
-            assert(got.position == expected.position && got.version == expected.version)
+            assert(got.position == expected.position && got.version == 0u64)
             assert(
                 got.pre_status == expected.pre_status
                     && got.pre_fence_epoch == expected.pre_fence_epoch,
@@ -222,71 +199,85 @@ fn w3_1_ordered_release_keeps_companions() -> Result[(), String] waits {
         Inbox[HeadToServe],
     ) = result.unwrap(conn.new(4u64, bytes 65536u64))
     let mut batch = new_cross_pub_batch(Some(take to))
-    for round in 1u64 .. 5u64 {
-        batch.round = Some(round)
-        if round < 4u64 {
-            release_law_push(mut batch, round, 9u64, 42u8)
-        }
-        if round == 1u64 {
-            list.push(
-                mut batch.room_grants,
-                CrossRoomGrantUpdatePayload(row_id: 17u64, round, slots: [None]),
-            )
-        } else if round == 2u64 {
-            push_cross_delivery(
-                mut batch,
-                31u64,
-                Update(
-                    version: 92u64,
-                    content: None,
-                    outcomes: [
-                        LocalDelivery(
-                            99u64,
-                            EncodedOutcome(b"later"),
-                            (None, prof.word(NO_REQUEST)),
-                        ),
-                    ],
-                    exact: false,
-                    reader_age: None,
-                    slot: None,
-                ),
-            )
-        } else if round == 3u64 {
-            for id in 4u64 .. 43u64 {
-                release_law_push(mut batch, id, 9u64, 42u8)
-            }
-        }
-        flush_cross_pub_batch(mut batch)
-    }
+    let mut pending = private_replies()
+    let mark = release_law_mark(92)
     for i in 1u64 .. 5u64 {
+        let version = 89u64 + i
+        batch.round = Some(version)
+        if i < 4u64 {
+            let count = if i == 3u64 {
+                40u64
+            } else {
+                1u64
+            }
+            let mut rows: List[CrossQueueReplyPayload] = list.new()
+            for id in i .. i + count {
+                list.push(mut rows, release_law_row(id, 9u64, 42u8))
+            }
+            let packet = option.unwrap(release_queue_spans(rows))
+            if i == 3u64 {
+                let ReleasedQueue(spans, data) = view packet else {
+                    return Error("lost spans")
+                }
+                assert(list.len(spans) == 40u64 && list.len(data) == 360u64)
+            }
+            result.unwrap(keep_private(mut pending, i, packet))
+            if i == 1u64 {
+                list.push(
+                    mut batch.room_grants,
+                    CrossRoomGrantUpdatePayload(row_id: 17u64, round: i, slots: [None]),
+                )
+            } else if i == 2u64 {
+                let ordinary = release_cross_delivery(
+                    CrossOwnerDeliveryPayload(
+                        row_id: 31u64,
+                        version: 0,
+                        content: None,
+                        outcomes: [
+                            encode_cross_delivery_row(LocalDelivery(
+                                99,
+                                EncodedOutcome(b"later"),
+                                (None, prof.word(NO_REQUEST)),
+                            )),
+                        ],
+                        exact: false,
+                        reader_age: None,
+                    ),
+                    list.new(),
+                )
+                result.unwrap(keep_private(mut pending, i, ordinary))
+            }
+            result.unwrap(approve_private(mut pending, release_law_approval(i, count), mark))
+            list.push(mut batch.publications, (0, i))
+        }
+        flush_publications(mut batch, None, version)
+        if i < 4u64 {
+            let Ok(PublishReplies(at, ids)) = conn.receive(inbox) else {
+                return Error("missing publication")
+            }
+            assert(at == version)
+            pending.visible = Some((at, clone(ids)))
+        }
         let Ok(ReleasedBatch(None, Some(round), _, _, take body)) = conn.receive(inbox) else {
             return Error("release was split or lost")
         }
-        assert(i == round)
-        if i == 4u64 {
+        assert(round == version)
+        if i > 1 {
             let ReleaseOnly = view body else {
-                return Error("empty release retained a body")
+                return Error("Publisher carried reply bytes")
             }
+        }
+        if i == 4 {
             continue
         }
-        if i == 3u64 {
-            let ReleasedQueue(spans, data) = view body else {
-                return Error("ordered replies did not use the queue batch")
-            }
-            assert(list.len(spans) == 40u64 && list.len(data) == 360u64)
-        } else {
-            let ReleasedGroup(_) = view body else {
-                return Error("release lost companions")
-            }
-        }
-        let decoded = option.unwrap(decode_cross_released_payload(body))
+        let decoded = result.unwrap(complete_publication(mut pending, Some(round), mark, body))
         assert(decoded.ordered[0u64].send_id == i)
         if i == 1u64 {
             assert(decoded.room_grants[0u64].row_id == 17u64)
             assert(decoded.room_grants[0u64].round == i)
         } else if i == 2u64 {
             let row = view decoded.deliveries[0u64]
-            assert(row.row_id == 31u64 && row.version == 92u64)
+            assert(row.row_id == 31u64 && row.version == version)
             let CrossLocalDone(99u64, CrossEncoded(raw), _) = view row.outcomes[0u64] else {
                 return Error("missing second owner outcome")
             }
@@ -660,7 +651,15 @@ fn w3_1_cross_batch_preserves_call_session(
         ],
         list.new(),
     )
-    assert(cross_turn_ingress((), 0u64, take standalone, mut rows, to, serve, time))
+    assert(cross_turn_ingress(
+        (),
+        0u64,
+        take standalone,
+        mut rows,
+        to,
+        ReplyRoutes(primary: conn.client(serve), other: None),
+        time,
+    ))
     let Ok(RunTurn(take standalone_turn)) = channel.try_receive(inbox) else {
         return Error("standalone cursor waited for a later call")
     }
@@ -806,7 +805,7 @@ fn check_reply_splits(positions: List[u64], maximum: u64, width: u64) {
                 order.compare(positions[a], positions[b])
             },
         )
-        let rows = take_ordered_rows(mut wire, maximum)
+        let rows = take_ordered_rows(mut wire, maximum, false)
         assert(list.len(rows) == end - first && deque.len(wire.staged) == list.len(positions) - end)
         assert(!result.is_ok(channel.try_receive(returned)))
         let mut at = 0u64
@@ -823,7 +822,7 @@ fn check_reply_splits(positions: List[u64], maximum: u64, width: u64) {
         first = end
     }
     assert(queue_port_len(wire.port) == 0 && !result.is_ok(channel.try_receive(returned)))
-    assert(list.len(take_ordered_rows(mut wire, maximum)) == 0)
+    assert(list.len(take_ordered_rows(mut wire, maximum, false)) == 0)
 }
 
 @test
@@ -850,7 +849,7 @@ fn ordered_reply_batches_keep_stable_prefixes() -> Result[(), u16] {
     let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(16)
     let mut wire = wire_ordered(1)
     stage_batch_law_rows(mut wire, release, [2, 0, 1, 3, 4])
-    let rows = take_ordered_rows(mut wire, reserve + 4 * size)
+    let rows = take_ordered_rows(mut wire, reserve + 4 * size, false)
     let mut checked: List[QueueHandoff] = list.new()
     for take row in rows {
         let id = row.credit.sequence
@@ -878,7 +877,7 @@ fn ordered_reply_batches_keep_stable_prefixes() -> Result[(), u16] {
         fail("missing revoked send")
     }
     for id in [2u64, 0u64, 4u64] {
-        let retry = take_ordered_rows(mut wire, reserve + size)
+        let retry = take_ordered_rows(mut wire, reserve + size, false)
         assert(list.len(retry) == 1 && retry[0].credit.sequence == id)
     }
     for registered in [true, false] {
@@ -888,7 +887,7 @@ fn ordered_reply_batches_keep_stable_prefixes() -> Result[(), u16] {
         } else {
             deque.push_back(mut single.staged, checked_requeue_row(release, 0))
         }
-        let mut one = take_ordered_rows(mut single, 0)
+        let mut one = take_ordered_rows(mut single, 0, false)
         let mut value = option.unwrap(list.pop(mut one))
         value.position = AlreadySettled(store.queue_owner_placeholder(), 0, 7)
         let Error(
@@ -953,8 +952,20 @@ fn checked_queue_rows_leave_before_newer_rows() -> Result[(), String] {
         let verdicts: List[
             CrossQueueHandoffVerdict,
         ] = [
-            CrossQueueHandoffVerdict(send_id: 0u64, status: CrossPreIssued),
-            CrossQueueHandoffVerdict(send_id: 1u64, status: second),
+            CrossQueueHandoffVerdict(
+                queue_id: 23,
+                fence_epoch: 7,
+                generation: 8,
+                send_id: 0u64,
+                status: CrossPreIssued,
+            ),
+            CrossQueueHandoffVerdict(
+                queue_id: 23,
+                fence_epoch: 7,
+                generation: 8,
+                send_id: 1u64,
+                status: second,
+            ),
         ]
         let codec: std.codec.Codec[List[CrossQueueHandoffVerdict]] = std.codec.of()
         let mut raw: Bytes = list.new()
@@ -969,7 +980,7 @@ fn checked_queue_rows_leave_before_newer_rows() -> Result[(), String] {
                 + 2u64 * (QUEUE_REPLY_HEADER_BYTES + 100u64)
             let mut next = 0u64
             while deque.len(wire.staged) != 0u64 {
-                let rows = take_ordered_rows(mut wire, maximum)
+                let rows = take_ordered_rows(mut wire, maximum, false)
                 assert(list.len(rows) == 2u64)
                 for row in rows {
                     if ordered_reply_position(wire.port, row) != next {
@@ -1116,7 +1127,7 @@ fn root_binds_survive_generation_switch(tasks: Tasks, random: Random, clock: Clo
         from_serve: take incoming,
         head_to: take head,
         pub_to: take post,
-        to_serve: take answers,
+        to_serve: ReplyRoutes(primary: take answers, other: None),
         bind_grant: None,
         call_grant: None,
         registration: registry::[(), ()](),
@@ -1166,26 +1177,36 @@ fn cross_small_release_preserves_order() -> Result[(), String] waits {
         Inbox[HeadToServe],
     ) = result.unwrap(conn.new(4u64, bytes 65536u64))
     let mut batch = new_cross_pub_batch(Some(take to))
-    batch.round = Some(21u64)
+    let mut pending = private_replies()
+    let mark = release_law_mark(21)
     for id in 1u64 .. 4u64 {
-        push_cross_delivery(
-            mut batch,
-            id,
-            Update(
-                version: 21u64,
-                content: None,
-                outcomes: [LocalDelivery(id, EncodedOutcome(b"ok"), (None, prof.word(NO_REQUEST)))],
-                exact: false,
-                reader_age: None,
-                slot: None,
-            ),
+        let row = CrossOwnerDeliveryPayload(
+            row_id: id,
+            version: 0,
+            content: None,
+            outcomes: [
+                encode_cross_delivery_row(LocalDelivery(
+                    id,
+                    EncodedOutcome(b"ok"),
+                    (None, prof.word(NO_REQUEST)),
+                )),
+            ],
+            exact: false,
+            reader_age: None,
         )
+        result.unwrap(keep_private(mut pending, 1, release_cross_delivery(take row, list.new())))
     }
-    flush_cross_pub_batch(mut batch)
-    let Ok(ReleasedBatch(None, Some(21u64), _, _, take body)) = conn.receive(inbox) else {
-        return Error("small deliveries split before the round")
+    result.unwrap(approve_private(mut pending, release_law_approval(1, 0), mark))
+    list.push(mut batch.publications, (0, 1))
+    flush_publications(mut batch, None, 21)
+    let Ok(PublishReplies(at, ids)) = conn.receive(inbox) else {
+        return Error("missing order")
     }
-    let released = option.unwrap(decode_cross_released_payload(body))
+    pending.visible = Some((at, clone(ids)))
+    let Ok(ReleasedBatch(None, Some(21u64), _, _, ReleaseOnly)) = conn.receive(inbox) else {
+        return Error("Publisher carried ordinary bytes")
+    }
+    let released = result.unwrap(complete_publication(mut pending, Some(21), mark, ReleaseOnly))
     if list.len(released.deliveries) != 3u64 {
         return Error("small release lost a delivery")
     }
@@ -1279,11 +1300,29 @@ fn cross_turn_binding_boundaries(clock: Clock) waits {
             },
             _ => list.push(mut turn.data, 1u8),
         }
-        assert(!cross_turn_ingress((), 0, take turn, mut rows, to, serve, clock))
+        assert(
+            !cross_turn_ingress(
+                (),
+                0,
+                take turn,
+                mut rows,
+                to,
+                ReplyRoutes(primary: conn.client(serve), other: None),
+                clock,
+            ),
+        )
         assert(map.len(rows) == 0 && !result.is_ok(channel.try_receive(inbox)))
     }
     let valid = cross_turn(batches, 25u64, list.new(), list.new())
-    assert(cross_turn_ingress((), 0, take valid, mut rows, to, serve, clock))
+    assert(cross_turn_ingress(
+        (),
+        0,
+        take valid,
+        mut rows,
+        to,
+        ReplyRoutes(primary: conn.client(serve), other: None),
+        clock,
+    ))
     let Ok(RunTurn(take held)) = channel.try_receive(inbox) else {
         fail("missing bounded turn")
     }
@@ -1347,7 +1386,6 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock) waits {
         "test",
         arc.new(b""),
     )
-    let mut batch = new_cross_pub_batch(Some(conn.client(to)))
     for fault in 0u64 .. 4u64 {
         let mut work = wire_work()
         let mut wire = wire_ordered(8)
@@ -1384,6 +1422,7 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock) waits {
         if fault == 2 {
             wire_cross_queue_fenced(mut work, 23)
         }
+        let mut rows: List[CrossQueueReplyPayload] = list.new()
         for id in 0u64 .. 3u64 {
             let identity = QueueIdentity(
                 owner: store.queue_owner_placeholder(),
@@ -1393,29 +1432,32 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock) waits {
             assert(!result.is_ok(queue_port_register_unverified(mut wire.port, 5, 7, id, identity)))
             result.unwrap(queue_port_register_unverified(mut wire.port, 5, 8, id, identity))
             map.insert(mut wire.cross_credits, id, credit_parts(release, 8, id, 40, 128, None))
-            release_law_push(mut batch, id, id, int.narrow(id))
+            map.insert(mut wire.cross_pre, id, (23, CrossPreAwaitPrefix, 0, 8))
+            list.push(mut rows, release_law_row(id, id, int.narrow(id)))
         }
-        if fault == 3 {
-            batch.ordered[0].pre_status = Some(CrossPreAwaitPrefix)
-        }
-        batch.version = Some(91)
-        batch.round = Some(fault)
-        batch.owner_fence_epoch = 7
-        flush_cross_pub_batch(mut batch)
+        result
+            .unwrap(conn.send(to, PrepareReplies(fault, option.unwrap(release_queue_spans(rows)))))
         let Error(Full(_)) = conn.try_send(to, CrossCursorRejected(17)) else {
             fail("return lane not full")
         }
-        let Ok(
-            ReleasedBatch(Some(91), Some(round), 7, _, take body),
-        ) = conn.try_receive(inbox) else {
-            fail("release was lost")
+        let Ok(PrepareReplies(round, take body)) = conn.try_receive(inbox) else {
+            fail("preparation was lost")
         }
         assert(round == fault)
         for _ in 0u64 .. 2u64 {
+            let mut private = private_replies()
+            let mark = release_law_mark(91)
+            result.unwrap(keep_private(mut private, fault, body))
+            let mut approval = release_law_approval(fault, 3)
+            if fault == 3 {
+                list.push(mut approval.exceptions, (0, CrossPreAwaitPrefix))
+            }
+            result.unwrap(approve_private(mut private, approval, mark))
+            private.visible = Some((91, [fault]))
             let CrossReleasedPayload(
                 ordered: take replies,
                 ..,
-            ) = option.unwrap(decode_cross_released_payload(body))
+            ) = result.unwrap(complete_publication(mut private, Some(91), mark, ReleaseOnly))
             for take reply in replies {
                 wire_cross_queue_reply_into(mut wire, work.state.retained.queue_handles, take reply)
             }
@@ -1433,7 +1475,15 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock) waits {
         }
         assert(deque.len(wire.staged) == 3 && map.len(wire.cross_credits) == 0)
         let ready = result
-            .unwrap(wire_ordered_handoff_core(0, head, origin, None, mut work, mut wire))
+            .unwrap(wire_ordered_handoff_core(
+            0,
+            origin.frame_max,
+            head,
+            origin,
+            None,
+            mut work,
+            mut wire,
+        ))
         assert(option.is_none(ready) && list.len(wire.writing) == 0)
         let Some((check, take items)) = replace(mut wire.queued_check, None) else {
             fail("unchecked release")
@@ -1447,9 +1497,27 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock) waits {
             codec,
             mut raw,
             [
-                CrossQueueHandoffVerdict(send_id: 0, status: CrossPreRevoked),
-                CrossQueueHandoffVerdict(send_id: 1, status: CrossPreAwaitPrefix),
-                CrossQueueHandoffVerdict(send_id: 2, status: CrossPreAwaitPrefix),
+                CrossQueueHandoffVerdict(
+                    queue_id: 23,
+                    fence_epoch: 7,
+                    generation: 8,
+                    send_id: 0,
+                    status: CrossPreRevoked,
+                ),
+                CrossQueueHandoffVerdict(
+                    queue_id: 23,
+                    fence_epoch: 7,
+                    generation: 8,
+                    send_id: 1,
+                    status: CrossPreAwaitPrefix,
+                ),
+                CrossQueueHandoffVerdict(
+                    queue_id: 23,
+                    fence_epoch: 7,
+                    generation: 8,
+                    send_id: 2,
+                    status: CrossPreAwaitPrefix,
+                ),
             ],
         ))
         let _ = result.unwrap(wire_cross_queue_checked(mut work.state, check + 1, raw))
@@ -1635,7 +1703,15 @@ fn writer_turn_keeps_each_owner_and_rechecks_after_renewal(
         (list.word_le(arg, 0u64) : u32)
     }
     assert(result.unwrap(take read) == 13u32)
-    assert(cross_turn_ingress((), 0, take batch, mut rows, to, serve, clock))
+    assert(cross_turn_ingress(
+        (),
+        0,
+        take batch,
+        mut rows,
+        to,
+        ReplyRoutes(primary: conn.client(serve), other: None),
+        clock,
+    ))
     let Ok(RunTurn(take first)) = channel.try_receive(inbox) else {
         return Error("missing writer turn")
     }
@@ -1696,4 +1772,257 @@ fn writer_inbox_preserves_wakes_and_departures() waits {
             assert(channel.depth(inbox) + list.len(state.buffered) == count + 2u64 - i)
         }
     }
+}
+
+@test
+fn staged_takeover_preserves_only_the_issued_prefix(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let name = store.StreamKey(caller: group_caller(rig), id: w3c_stream(rig, 0u32))
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        owner,
+        None,
+        None,
+    ) = result
+        .unwrap(store.resume_queue(mut rig.head.db, name, binding, 1, 41, None, None, true)) else {
+        return Error("missing original owner")
+    }
+    let digest = store.request_digest(b"entry", b"args")
+    let mut private = private_replies()
+    let mut wire = wire_ordered(8)
+    let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8)
+    let mut issues: List[store.QueueIssue] = list.new()
+    for pos in 0u64 .. 10u64 {
+        let QueueRun(
+            take reservation,
+        ) = result
+            .unwrap(store.admit_queue(mut rig.head.db, owner, pos, digest, b"entry", 128)) else {
+            return Error("position did not reserve")
+        }
+        let raw = result.unwrap(encode_runner_reply(w3c_ok(pos)))
+        let Committed(
+            receipt,
+        ) = result
+            .unwrap(store.conclude(
+            mut rig.head.db,
+            store.untried(take reservation),
+            clone(raw),
+            Resident,
+        )) else {
+            return Error("position did not commit")
+        }
+        let issue = store.queue_issue_committed(clone(owner), pos, receipt.ticket)
+        if pos >= 8 {
+            let identity = QueueIdentity(owner: clone(owner), local: false, position: pos)
+            result.unwrap(queue_port_register_unverified(mut wire.port, 5, 8, pos, identity))
+            map.insert(
+                mut wire.cross_credits,
+                pos,
+                credit_parts(release, 8, pos, 40, 128, Some(digest)),
+            )
+            map.insert(mut wire.cross_pre, pos, (23, CrossPreAwaitPrefix, 0, 8))
+            let mut item = release_law_row(pos, 0, 0)
+            item.position = pos
+            item.payload = take raw
+            item.pre_status = None
+            result.unwrap(keep_private(mut private, pos, ReleasedOrdered(take item)))
+        }
+        result.unwrap(store.durable(mut rig.head.db, receipt.ticket))
+        if pos < 8 {
+            assert(result.unwrap(store.queue_issue_status(mut rig.head.db, issue)) == Issued)
+        } else {
+            list.push(mut issues, take issue)
+        }
+    }
+    assert(result.unwrap(store.queue_issue_status(mut rig.head.db, issues[1])) == NotYetIssued)
+    assert(!result.unwrap(store.queue_cursor(mut rig.head.db, owner, Some(9))))
+    assert(result.unwrap(store.queue_issue_status(mut rig.head.db, issues[0])) == Issued)
+    let mark = release_law_mark(8)
+    let wm = latest.new(arc.new(mark))
+    rig.work.state.retained.cross_watermark = Some(latest.handle(wm))
+    wire_cross_installed(mut rig.work.state.retained.claims, 5, 23, Some(7))
+    map.insert(
+        mut rig.work.state.retained.queue_handles,
+        5,
+        WireQueueHandle(
+            stream: name.id,
+            owner: clone(owner),
+            watch: latest.new(arc.new(true)),
+            reported: Some(7),
+        ),
+    )
+    let (
+        to_head,
+        _head,
+    ): (core.Client[ServeToHead], Inbox[ServeToHead]) = result.unwrap(conn.new(2, bytes 4096))
+    let (
+        to_pub,
+        _pub,
+    ): (core.Client[CrossPubIn], Inbox[CrossPubIn]) = result.unwrap(conn.new(2, bytes 4096))
+    rig
+        .owner
+        .head = CrossHead(CrossHeadPort(
+        row_id: 17,
+        to_head: take to_head,
+        to_pub: take to_pub,
+        has_wire_bind: false,
+        has_call_grants: false,
+        watch_bridge: None,
+    ))
+    rig.work.state.retained.ordered = Some(box.new(take wire))
+    assert(option.is_none(result.unwrap(wire_next_publication(mut rig.owner, mut rig.work))))
+    result.unwrap(approve_private(mut private, release_law_approval(8, 1), mark))
+    private.visible = Some((8, [8]))
+    let CrossReleasedPayload(
+        ordered: take eight,
+        ..,
+    ) = result.unwrap(complete_publication(mut private, Some(8), mark, ReleaseOnly))
+    assert(list.len(eight) == 1 && eight[0].position == 8 && map.len(private.batches) == 1)
+    wire_cross_queue_replies(mut rig.work.state, take eight)
+    let Ok(CallReleased(first)) = channel.try_receive(returned) else {
+        return Error("head credit missing")
+    }
+    assert(first.sequence == 8)
+    let previous = rig.owner.budget
+    rig.owner.budget = BATCH_HEADER_BYTES + QUEUE_REPLY_HEADER_BYTES
+    assert(option.is_none(result.unwrap(wire_next_publication(mut rig.owner, mut rig.work))))
+    rig.owner.budget = previous
+    let Some(
+        Batch(8, _, _, _, _, _, replies, _, _),
+    ) = result.unwrap(wire_next_publication(mut rig.owner, mut rig.work)) else {
+        return Error("issued group failed to resume")
+    }
+    assert(list.len(replies) == 1 && replies[0].position == 8)
+    assert(ordered_write_valid(rig.work.state.retained))
+    assert(wire_cross_emitted(rig.work.state.retained.claims, 5) == Some(7))
+    for _ in 0 .. 64u64 {
+        assert(option.is_none(result.unwrap(wire_next_publication(mut rig.owner, mut rig.work))))
+    }
+    assert(!result.is_ok(channel.try_receive(returned)))
+    wire_sent(mut rig.owner, mut rig.work)
+    assert(wire_cross_emitted(rig.work.state.retained.claims, 5) == Some(8))
+    let QueueReady(
+        next,
+        _,
+        _,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut rig.head.db,
+        name,
+        binding,
+        2,
+        42,
+        Some(8),
+        Some(9),
+        false,
+    )) else {
+        return Error("takeover refused")
+    }
+    assert(result.unwrap(store.queue_issue_status(mut rig.head.db, issues[1])) == OwnerLost)
+    let mut changed = release_law_mark(9)
+    changed.owner_fence_epoch = 8
+    latest.publish(wm, arc.new(changed))
+    result.unwrap(approve_private(mut private, release_law_approval(9, 1), changed))
+    private.visible = Some((9, [9]))
+    let CrossReleasedPayload(
+        ordered: take nine,
+        ..,
+    ) = result.unwrap(complete_publication(mut private, Some(9), changed, ReleaseOnly))
+    wire_cross_queue_replies(mut rig.work.state, take nine)
+    assert(option.is_none(result.unwrap(wire_next_publication(mut rig.owner, mut rig.work))))
+    let Some(held) = view rig.work.state.retained.ordered else {
+        return Error("missing pending handoff")
+    }
+    let Some((check, _)) = view held.pending_check else {
+        return Error("stale epoch skipped validation")
+    }
+    let codec: std.codec.Codec[List[CrossQueueHandoffVerdict]] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut raw,
+        [
+            CrossQueueHandoffVerdict(
+                send_id: 9,
+                queue_id: 23,
+                fence_epoch: 7,
+                generation: 8,
+                status: CrossPreIssued,
+            ),
+        ],
+    ))
+    let _ = result.unwrap(wire_cross_queue_checked(mut rig.work.state, check, raw))
+    assert(option.is_none(result.unwrap(wire_next_publication(mut rig.owner, mut rig.work))))
+    assert(wire_cross_emitted(rig.work.state.retained.claims, 5) == Some(8))
+    let before = store.main_commit_version(rig.head.db)
+    let QueueDuplicate(
+        _,
+        replay,
+    ) = result.unwrap(store.admit_queue(mut rig.head.db, next, 9, digest, b"entry", 128)) else {
+        return Error("retry reran a durable effect")
+    }
+    assert(
+        replay == result.unwrap(encode_runner_reply(w3c_ok(9)))
+            && store.main_commit_version(rig.head.db) == before,
+    )
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn staged_release_requires_exact_publication_and_live_fence() {
+    for fault in 0u64 .. 6u64 {
+        let mut pending = private_replies()
+        let mut mark = release_law_mark(9)
+        result.unwrap(keep_private(mut pending, 17, ReleasedOrdered(release_law_row(9, 32768, 9))))
+        result.unwrap(keep_private(mut pending, 17, ReleasedOrdered(release_law_row(10, 1, 10))))
+        if fault != 0 {
+            result.unwrap(approve_private(mut pending, release_law_approval(17, 2), mark))
+        }
+        pending.visible = Some((9, [17]))
+        if fault == 1 {
+            mark.halted = true
+        }
+        if fault == 2 {
+            mark.generation += 1
+        }
+        if fault == 3 {
+            mark.durable_version -= 1
+        }
+        let round = if fault == 4 {
+            Some(8u64)
+        } else {
+            Some(9u64)
+        }
+        let completed = complete_publication(mut pending, round, mark, ReleaseOnly)
+        if fault == 5 {
+            let released = result.unwrap(take completed)
+            assert(
+                released.ordered[0].payload == list.filled(32768, 9u8)
+                    && released.ordered[1].payload == b"\x0a",
+            )
+        } else {
+            assert(!result.is_ok(completed))
+        }
+        assert(map.len(pending.batches) == 0)
+    }
+    let check = WireCheck(
+        version: 9,
+        round: latest.new(arc.new(std.http.ReleaseRound(at: 8))),
+        fence: latest.new(arc.new(std.http.ReleaseFence(prior: 0, latest: 9))),
+    )
+    assert(!write_round_valid(check))
+    latest.publish(check.round, arc.new(std.http.ReleaseRound(at: 9)))
+    assert(write_round_valid(check))
+    latest.publish(check.fence, arc.new(std.http.ReleaseFence(prior: 9, latest: 10)))
+    latest.publish(check.round, arc.new(std.http.ReleaseRound(at: 10)))
+    assert(!write_round_valid(check))
+    latest.publish(check.round, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
+    assert(!write_round_valid(check))
 }

@@ -1677,16 +1677,18 @@ fn front_edge_release_and_row_order() -> Result[(), String] waits {
         b,
         second,
     ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes 1024u64))
+    let routes = ReplyRoutes(primary: take a, other: Some(take b))
     for seq in 0u64 .. 64u64 {
-        for id in [5u64, 2u64, 19u64, 16u64] {
-            route_edge_reply(
-                a,
-                b,
+        for id in [ROW_NAMESPACE + 5u64, 2u64, ROW_NAMESPACE + 16u64, 19u64] {
+            let target = reply_route(routes, id)
+            result
+                .unwrap(conn.try_send(
+                target,
                 CrossQueueChecked(id, seq, [int.truncate(id), int.truncate(seq)]),
-            )
+            ))
         }
-        for id in [2u64, 16u64, 5u64, 19u64] {
-            let received = if id % 2u64 == 0u64 {
+        for id in [2u64, 19u64, ROW_NAMESPACE + 5u64, ROW_NAMESPACE + 16u64] {
+            let received = if id < ROW_NAMESPACE {
                 conn.try_receive(first)
             } else {
                 conn.try_receive(second)
@@ -1698,20 +1700,24 @@ fn front_edge_release_and_row_order() -> Result[(), String] waits {
                 return Error("edge changed the row or position")
             }
         }
-        route_edge_reply(a, b, ReleasedBatch(Some(seq), Some(seq), seq, [(5u64, seq)], ReleaseOnly))
-        for edge in 0u64 .. 2u64 {
-            let received = if edge == 0u64 {
-                conn.try_receive(first)
-            } else {
-                conn.try_receive(second)
-            }
-            let Ok(ReleasedBatch(Some(v), Some(r), fence, rows, ReleaseOnly)) = take received else {
-                return Error("lost release while routing replies")
-            }
-            if v != seq || r != seq || fence != seq || rows != [(5u64, seq)] {
-                return Error("release or session fence moved across a queue reply")
-            }
+        let mut batch = new_cross_pub_batch(Some(conn.client(routes.primary)))
+        batch.version = Some(seq)
+        batch.round = Some(seq)
+        batch.owner_fence_epoch = seq
+        batch.fenced_sessions = [(5u64, seq), (ROW_NAMESPACE + 6u64, seq)]
+        flush_publications(mut batch, routes.other, seq)
+        let Ok(
+            ReleasedBatch(Some(v), Some(r), fence, rows, ReleaseOnly),
+        ) = conn.try_receive(first) else {
+            return Error("lost first publication")
         }
+        assert(v == seq && r == seq && fence == seq && rows == [(5u64, seq)])
+        let Ok(
+            ReleasedBatch(Some(w), Some(s), _, others, ReleaseOnly),
+        ) = conn.try_receive(second) else {
+            return Error("lost second publication")
+        }
+        assert(w == seq && s == seq && others == [(ROW_NAMESPACE + 6u64, seq)])
     }
     let (take publisher, take source) = new_lifecycle_register()
     let (take state, take x, take y) = edge_updates(source)
@@ -1754,61 +1760,67 @@ fn front_edges_keep_mixed_release_spans_in_order() -> Result[(), String] waits {
         core.Client[HeadToServe],
         Inbox[HeadToServe],
     ) = result.unwrap(conn.new(1u64, bytes 65536u64))
+    let mut ports = head_ports()
+    reserve_destination(mut ports, 0u64, a)
+    reserve_destination(mut ports, ROW_NAMESPACE, b)
     for stride in [1u64, 2u64, 3u64] {
-        let mut batch: List[CrossQueueReplyPayload] = list.new()
+        let mut rows: List[QueueDelivery] = list.new()
         for i in 0u64 .. 65u64 {
             let id = (i * stride + stride / 2u64) % 8u64
+            let row = if id < 4u64 {
+                id
+            } else {
+                ROW_NAMESPACE + id
+            }
             list.push(
-                mut batch,
-                CrossQueueReplyPayload(
-                    row_id: id,
-                    send_id: i,
-                    queue_id: id + 7u64,
-                    pos: CrossPosNumbered,
-                    position: 100u64 + i,
-                    version: 123u64,
-                    payload: list.filled(i % 11u64, int.truncate(i)),
-                    pre_status: Some(CrossPreIssued),
-                    pre_fence_epoch: 5u64,
+                mut rows,
+                QueueDelivery(
+                    request: prof.word(NO_REQUEST),
+                    wake: None,
+                    waker: NO_WAKER,
+                    to: None,
+                    position: CrossNumbered(id + 7u64, 100u64 + i),
+                    payload: WorkerBytes(list.filled(i % 11u64, int.truncate(i))),
+                    credit: None,
+                    head: None,
+                    cross: Some(CrossQueueDeliveryMeta(
+                        row_id: row,
+                        send_id: i,
+                        queue_id: id + 7u64,
+                        position: 100u64 + i,
+                    )),
+                    watch: None,
+                    fence: None,
                 ),
             )
         }
-        let body = option.unwrap(release_queue_spans(batch, 0u64))
-        route_edge_reply(a, b, ReleasedBatch(Some(123u64), Some(7u64), 5u64, list.new(), take body))
-        for edge in 0u64 .. 2u64 {
-            let message = if edge == 0u64 {
+        let mut group: List[GroupReply] = [QueuedBatch(take rows)]
+        prepare_head_group(mut ports, mut group)
+        assert(list.len(group) == 2u64)
+        for worker in 0u64 .. 2u64 {
+            let message = if worker == 0u64 {
                 conn.try_receive(first)
             } else {
                 conn.try_receive(second)
             }
-            let Ok(
-                ReleasedBatch(Some(123u64), Some(7u64), 5u64, _, take part),
-            ) = take message else {
-                return Error("the queue split lost a release boundary")
+            let Ok(PrepareReplies(_, take body)) = take message else {
+                return Error("destination missed private replies")
             }
-            let items = match decode_cross_released_payload(part) {
-                Some(CrossReleasedPayload(ordered: take rows, ..)) => take rows,
-                None => list.new(),
-            }
+            let got = option.unwrap(decode_cross_released_payload(body))
             let mut j = 0u64
-            for row in batch {
-                if row.row_id % 2u64 != edge {
+            for i in 0u64 .. 65u64 {
+                let id = (i * stride + stride / 2u64) % 8u64
+                if id / 4u64 != worker {
                     continue
                 }
-                if j >= list.len(items)
-                    || items[j].row_id != row.row_id
-                    || items[j].send_id != row.send_id
-                    || items[j].position != row.position
-                    || items[j].queue_id != row.queue_id
-                    || items[j].payload != row.payload
-                    || items[j].pre_fence_epoch != row.pre_fence_epoch {
-                    return Error("a released queue changed identity, order or response bytes")
-                }
+                let row = view got.ordered[j]
+                assert(row.row_id == worker * ROW_NAMESPACE + id && row.send_id == i)
+                assert(row.position == 100u64 + i && row.queue_id == id + 7u64)
+                assert(row.payload == list.filled(i % 11u64, (int.truncate(i) : u8)))
+                assert(option.is_none(row.pre_status))
                 j += 1u64
             }
-            if j != list.len(items) {
-                return Error("an edge received another edge's replies")
-            }
+            assert(j == list.len(got.ordered))
         }
     }
     Ok(())
