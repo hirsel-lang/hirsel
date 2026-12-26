@@ -2,7 +2,17 @@
 
 `benchmark.claims.owner` compares three waits on the single owner inbox. The callers always park. Each sends one claim, waits for its reply and only then issues another. Parked owners call `receive` immediately. Fixed polling tries up to 64 times. Adaptive polling starts at 16 probes, doubles on a hit and halves on exhaustion, bounded to 1–256. All three use the same release executable. A direct atomic call has no owner or reply handoff and is a separate control outside this comparison.
 
-## Reproduce on Linux
+## Test the verifier
+
+Run this law from this directory in a clean checkout. It needs no grants, policy file or executable fixture.
+
+```bash
+"$HIRSEL" test . --all --exact local/first_claims@1/main/owner_generations_and_dispositions
+```
+
+The [law](laws.hirsel) replays stdout and stderr captured from the release consumer with parked waits, one caller, width 1, seed 98 and refusal limits 0 and 2. It sets the enclosing gate duration to the recorded request span and checks that one nanosecond less fails. It checks re-admission and refusal, then corrupts traffic, dispositions, checksums, rotations, wave records and wait accounting to check rejection.
+
+## Validate and measure the release consumer on Linux
 
 Set `BENCH` to a local checkout of hirsel-benchmarks and `HIRSEL` to the compiler. Start in this directory. Use a fresh run directory and four physical CPUs. The commands below use the benchmark's shared layout.
 
@@ -23,15 +33,14 @@ diff -u input/main.hirsel adapted/main.hirsel > launch.diff || test $? = 1
   --grant Stdin --grant Stdout --grant Stderr --grant Tasks --grant Clock --grant Cores=0 --grant Args -o claims
 chmod 555 claims
 printf 'exec_v1.Policy(profiles: [("claims", Profile(image: "%s/claims", argv0: "claims", args: [[Rest]], env: [], dirs: [("work", "%s")]))])\n' "$PWD" "$PWD" > claims.hdata
-"$HIRSEL" test driver --all --exact local/first_claims@1/main/owner_generations_and_dispositions \
-  --grant Tasks --grant Clock --grant 'Exec=claims.hdata claims' --test-timeout 300
 cp claims.hdata driver/
 (cd driver && "$HIRSEL" build . --release --dir . --grant ReadOnlyDir=/proc/self \
-  --grant Tasks --grant Clock --grant Stdout --grant 'Exec=claims.hdata claims' -o ../first-claims)
+  --grant Args --grant Tasks --grant Clock --grant Stdout --grant 'Exec=claims.hdata claims' -o ../first-claims)
+./first-claims '--hirsel-exec=claims.hdata claims' --verify
 taskset -c 16-19 ./first-claims '--hirsel-exec=claims.hdata claims' > report.json
 ```
 
-The law drives the release consumer at three caller counts and generation widths, with and without admission pressure. The seven synchronized skew waves request sets A, A, B, AB, C, BC and A. In the open case the last A wins again after eviction. Capping admission at two full sets refuses C, preserves A and B, and makes the last A a repeat. The driver checks the two winner checksums and dispositions per wave, owner traffic, caller totals, waits and rotation counts. The non-rotating mixed oracle deduplicates logical key coordinates independently of the consumer's byte maps.
+`--verify` drives 18 real consumer cases across all three owner policies, paired caller counts and generation widths of (1, 1), (3, 7) and (5, 16), with and without admission pressure. It exits after validation and leaves the measurement directory fresh. The seven synchronized skew waves request sets A, A, B, AB, C, BC and A. In the open case the last A wins again after eviction. Capping admission at two full sets refuses C, preserves A and B, and makes the last A a repeat. The driver checks the two winner checksums and dispositions per wave, owner traffic, caller totals, waits and rotation counts. The non-rotating mixed oracle deduplicates logical key coordinates independently of the consumer's byte maps.
 
 ## Reading the results
 
