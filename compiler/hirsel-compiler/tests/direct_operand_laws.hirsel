@@ -2388,6 +2388,230 @@ fn x86_address_folding_across_compares_long_runs_and_dead_cleanup() {
 }
 
 @test
+fn x86_indexed_fields_require_intact_operands_until_the_last_address_use() {
+    let first = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 0, offset: 0)
+    let second = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 0, offset: 8)
+    let add = machine.Arith(op: machine.Add, dst: machine.RDI, src: machine.RSI)
+    let left = machine.Field(base: machine.RDI, offset: 0)
+    let right = machine.Field(base: machine.RDI, offset: 8)
+    let mut scratch = x86_64.backend_scratch()
+    for (
+        dst,
+        gap,
+        last,
+        after,
+        fold,
+    ) in [
+        (machine.RAX, machine.Term, machine.RDI, machine.Term, true),
+        (machine.RAX, machine.Origin(inst: 7), machine.RSI, machine.Term, true),
+        (machine.RAX, machine.Term, machine.R8, machine.Term, true),
+        (machine.RSI, machine.Term, machine.RDI, machine.Term, false),
+        (machine.RAX, br_move(machine.R8, machine.RDI), machine.RDI, machine.Term, false),
+        (machine.RAX, br_move(machine.RSI, machine.RDX), machine.RDI, machine.Term, false),
+        (machine.RAX, machine.Term, machine.R8, br_move(machine.RAX, machine.RDI), false),
+        (
+            machine.RAX,
+            machine.Term,
+            machine.RDI,
+            machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.RCX),
+            false,
+        ),
+    ] {
+        for width in [1u8, 2u8, 4u8, 8u8] {
+            let load = if width == 8 {
+                machine.Load(dst: last)
+            } else {
+                machine.LoadNarrow(dst: last, width: width, signed: true)
+            }
+            let p = word_sequence([
+                machine.StoreAt(src: machine.RDX, at: first, width: 8),
+                machine.StoreAt(src: machine.RCX, at: second, width: 8),
+                add,
+                right,
+                machine.Load(dst: machine.R9),
+                left,
+                machine.Load(dst: dst),
+                gap,
+                right,
+                load,
+                after,
+                machine.Arith(op: machine.Xor, dst: dst, src: last),
+                machine.Arith(op: machine.Xor, dst: dst, src: machine.R9),
+                br_move(machine.RAX, dst),
+            ])
+            let mut q = clone(p)
+            let mut ins: List[u64] = []
+            x86_64.fuse_addresses_for_test(mut q, mut ins, mut scratch)
+            let mut indexed = false
+            let mut first_folded = false
+            let mut retained = false
+            for o in view q.blocks[1].ops {
+                if let machine.Arith(op: machine.Add, ..) = o {
+                    retained = true
+                }
+                if let machine.LoadAt(dst: r, at: x, ..) = o && r == machine.R9 && x == second {
+                    first_folded = true
+                }
+                if let machine.LoadAt(
+                    dst: r,
+                    at: x,
+                    width: w,
+                    signed: s,
+                ) = o && r == last && x == second && w == width && s == (w != 8) {
+                    indexed = true
+                }
+            }
+            assert(first_folded == fold && indexed == fold && retained != fold)
+            for index in [0u64, 8u64, 112u64] {
+                let args: List[u64] = [X86_RBP - 4096, index, 0x11223344, 0x81FF80FE]
+                let expected = x86_run(p, args)
+                if fold {
+                    let signed = if width == 8 {
+                        0x81FF80FEu64
+                    } else {
+                        sign_of(0x81FF80FE, int.widen(width) * 8)
+                    }
+                    assert(expected == (0x11223344 ^ signed ^ 0x81FF80FE, 0))
+                }
+                assert(x86_run(q, args) == expected)
+            }
+        }
+    }
+    let mut stored = word_sequence([
+        add,
+        left,
+        machine.Load(dst: machine.RAX),
+        right,
+        machine.Store(src: machine.RDI),
+    ])
+    let mut ins: List[u64] = []
+    x86_64.fuse_addresses_for_test(mut stored, mut ins, mut scratch)
+    let machine.Arith(op: machine.Add, ..) = stored.blocks[1].ops[0] else {
+        fail("stored address lost its add")
+    }
+
+    let table = machine.Sum(base: machine.RDI, index: machine.NO_REG, shift: 0, offset: 16)
+    let full = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 24)
+    for (
+        temp,
+        on_error,
+        on_success,
+        fold,
+    ) in [
+        (machine.R8, machine.RCX, machine.Term, true),
+        (machine.R8, machine.R8, machine.Term, false),
+        (machine.R8, machine.RCX, br_move(machine.RAX, machine.R8), false),
+        (machine.R11, machine.RCX, machine.Term, false),
+    ] {
+        let mut p = frame_plan(0, 0)
+        p.blocks[1]
+            .ops = [
+            machine.StoreAt(src: machine.RDX, at: full, width: 8),
+            machine.Address(dst: temp, at: table),
+            machine.CmpImm(left: machine.RSI, imm: 6),
+            machine.Branch(cond: machine.Below, to: 2),
+            machine.Jump(to: 3),
+        ]
+        let part = machine.Sum(base: temp, index: machine.RSI, shift: 3, offset: 8)
+        list.push(
+            mut p.blocks,
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    machine.LoadAt(dst: machine.RAX, at: part, width: 8, signed: false),
+                    on_success,
+                    machine.Ret,
+                ],
+            ),
+        )
+        list.push(
+            mut p.blocks,
+            machine.MBlock(kind: machine.Exit, ops: [br_move(machine.RAX, on_error), machine.Ret]),
+        )
+        let mut q = clone(p)
+        x86_64.tighten(mut q)
+        let mut merged = false
+        for o in view q.blocks[2].ops {
+            if let machine.LoadAt(at: x, ..) = o && x == full {
+                merged = true
+            }
+        }
+        assert(merged == fold)
+        for index in [0u64, 5u64, 6u64, 7u64] {
+            let args: List[u64] = [X86_RBP - 4096, index, 42, 91]
+            assert(x86_run(q, args) == x86_run(p, args))
+        }
+        if fold {
+            let address = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 0, offset: 16)
+            for flags in [false, true] {
+                let mut live = clone(p)
+                live.blocks[1].ops[0] = machine.StoreAt(src: machine.RDX, at: address, width: 8)
+                live.blocks[1].ops[2] = machine.CmpImm(left: machine.RSI, imm: 16)
+                live.blocks[2]
+                    .ops = [
+                    machine.Arith(op: machine.Add, dst: machine.RSI, src: temp),
+                    machine.Field(base: machine.RSI, offset: 0),
+                    machine.Load(dst: machine.RAX),
+                    if flags {
+                        machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.RCX)
+                    } else {
+                        machine.Term
+                    },
+                    machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RSI),
+                    machine.Ret,
+                ]
+                let mut next = clone(live)
+                x86_64.tighten(mut next)
+                let mut joined = false
+                for o in view next.blocks[2].ops {
+                    if let machine.Address(dst: r, at: x) = o && r == machine.RSI && x == address {
+                        joined = true
+                    }
+                }
+                assert(joined != flags)
+                for index in [0u64, 8u64, 16u64] {
+                    let args: List[u64] = [X86_RBP - 4096, index, 42, 91]
+                    assert(x86_run(live, args) == x86_run(next, args))
+                }
+            }
+            let mut alias = clone(p)
+            list.insert(
+                mut alias.blocks[2].ops,
+                0,
+                machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RDI, count: 1),
+            )
+            list.insert(
+                mut alias.blocks[2].ops,
+                2,
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDI),
+            )
+            let mut shared = clone(p)
+            shared.blocks[0]
+                .ops = [
+                machine.StoreAt(src: machine.RCX, at: full, width: 8),
+                machine.Address(dst: temp, at: table),
+                machine.CmpImm(left: machine.RSI, imm: 1),
+                machine.Branch(cond: machine.Equal, to: 2),
+                machine.Jump(to: 1),
+            ]
+            for hazard in [take alias, take shared] {
+                let mut kept = clone(hazard)
+                x86_64.tighten(mut kept)
+                for o in view kept.blocks[2].ops {
+                    if let machine.LoadAt(at: addr, ..) = o {
+                        assert(addr == part)
+                    }
+                }
+                for index in [0u64, 1u64, 6u64] {
+                    let args: List[u64] = [X86_RBP - 4096, index, 42, 91]
+                    assert(x86_run(hazard, args) == x86_run(kept, args))
+                }
+            }
+        }
+    }
+}
+
+@test
 fn x86_fuse_addresses_preserves_live_ins_on_noop_and_invalidates_on_edit() {
     let mut scratch = x86_64.backend_scratch()
     let mut noop_plan = machine.Plan(

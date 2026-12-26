@@ -460,9 +460,32 @@ fn safe_intervening(o: machine.Op) -> bool {
     }
 }
 
-// An in-place register address chain beginning at op `j` (possibly crossing safe unrelated ops)
-// that only the access after it uses, as the kept intervening ops, that access, its place and
-// the registers written across the span.
+fn next_indexed_load(ops: List[machine.Op], at: u64, d: u8, x: machine.Sum, dst: u8) -> bool {
+    if dst == machine.NO_REG || x.index == machine.NO_REG || x.base == machine.NO_REG {
+        return false
+    }
+    let inputs = sum_regs(x)
+    if inputs & reg_bit(d) == 0 || inputs & (reg_bit(dst) | reg_bit(machine.R10)) != 0 {
+        return false
+    }
+    let mut k = at + 1
+    let Some(field) = next_op(ops, mut k) else {
+        return false
+    }
+    let machine.Field(base: b, ..) = ops[field] else {
+        return false
+    }
+    let Some(load) = next_op(ops, mut k) else {
+        return false
+    }
+    match ops[load] {
+        machine.Load(..) | machine.LoadNarrow(..) => b == d,
+        _ => false,
+    }
+}
+
+// An in-place register address chain beginning at op `j`, its intervening ops and
+// folded loads, the final access, its place and the registers written across the span.
 fn sum_access(
     forms: Inline[machine.Sum, 16],
     active: u64,
@@ -509,9 +532,9 @@ fn sum_access(
                 machine.Store(src: v) | machine.StoreNarrow(src: v, ..) => v == d,
                 _ => false,
             }
-            let writes = match ops[at] {
-                machine.Load(dst: v) | machine.LoadNarrow(dst: v, ..) => v == d,
-                _ => false,
+            let dst = match ops[at] {
+                machine.Load(dst: v) | machine.LoadNarrow(dst: v, ..) => v,
+                _ => machine.NO_REG,
             }
             if reads {
                 if option.is_some(view notes) {
@@ -534,7 +557,8 @@ fn sum_access(
                 }
                 return None
             }
-            if !writes && live_at(p, ins, mut tail, i, at + 1) & reg_bit(d) != 0 {
+            let live = dst != d && live_at(p, ins, mut tail, i, at + 1) & reg_bit(d) != 0
+            if live && !next_indexed_load(ops, at, d, cur_sum, dst) {
                 if option.is_some(view notes) {
                     lower.note_decision_list(
                         mut notes,
@@ -562,7 +586,13 @@ fn sum_access(
                 ir.push(mut kept, ops[m])
             }
             let (_, w) = reg_effect(p, ops, at)
-            return Some((access, at, clobbered | w))
+            clobbered = clobbered | w
+            if !live {
+                return Some((access, at, clobbered))
+            }
+            ir.push(mut kept, access)
+            k = at + 1
+            continue
         }
         if chain_op(o) == Some(d) && flags_dead(ops, k) {
             let (_, next_sum) = sum_after(cur_forms, o)?
@@ -1009,6 +1039,94 @@ fn builds_in(p: machine.Plan, ins: List[u64], i: u64, j: u64, s: u8, d: u8) -> O
     None
 }
 
+fn guarded_index(
+    p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    d: u8,
+    x: machine.Sum,
+) -> Option[(u64, u64, machine.Op)] {
+    if x.index != machine.NO_REG || x.base == machine.NO_REG || x.offset == 0 {
+        return None
+    }
+    let ops = view p.blocks[i].ops
+    let mut at = j + 1
+    let cmp = next_op(ops, mut at)?
+    let machine.Cmp(..) | machine.CmpImm(..) | machine.Test(..) = ops[cmp] else {
+        return None
+    }
+    let (reads, _) = reg_effect(p, ops, cmp)
+    if reads & reg_bit(d) != 0 {
+        return None
+    }
+    let machine.Branch(to: yes, ..) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Jump(to: no) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let (t, other) = if entry_live(ins, yes) & reg_bit(d) != 0 {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    if t == 0
+        || t == i
+        || t >= list.len(scratch.links)
+        || entry_live(ins, other) & reg_bit(d) != 0 {
+        return None
+    }
+    let edge = scratch.links[t].first
+    if edge >= list.len(scratch.edges)
+        || scratch.edges[edge].pred != i
+        || scratch.edges[edge].next != int.U64_MAX {
+        return None
+    }
+    let mut prev = t - 1
+    while prev > 0 && list.is_empty(p.blocks[prev].ops) {
+        prev -= 1
+    }
+    if !departs(p.blocks[prev].ops) {
+        return None
+    }
+    let arm = view p.blocks[t].ops
+    let mut k = 0u64
+    let mut use_at = next_op(arm, mut k)?
+    if let machine.ShiftImm(op: machine.ShiftLeft, dst: r, ..) = arm[use_at] {
+        if r == d || r == x.base {
+            return None
+        }
+        use_at = next_op(arm, mut k)?
+    }
+    let (dst, made) = match arm[use_at] {
+        machine.Arith(
+            op: machine.Add,
+            dst: r,
+            src: s,
+        ) if s == d && r != d && flags_dead(arm, use_at) => {
+            (r, machine.Address(dst: r, at: joined_sum(x, only(r))?))
+        }
+        machine.LoadAt(dst: r, at: y, width: w, signed: s) => {
+            let mut sum = shifted(y, int.widen(x.offset))?
+            if y.base == d && y.index != d && y.index != machine.NO_REG {
+                sum.base = x.base
+            } else if y.index == d && y.shift == 0 && y.base != d && x.base != machine.RSP {
+                sum.index = x.base
+            } else {
+                return None
+            }
+            (r, machine.LoadAt(dst: r, at: sum, width: w, signed: s))
+        }
+        _ => return None,
+    }
+    if dst != d && live_at(p, ins, mut scratch.tail, t, k) & reg_bit(d) != 0 {
+        return None
+    }
+    Some((t, use_at, made))
+}
+
 // When the load overwrites an index, build the updated word in the address register
 // instead. Both accesses can then use the same sum, even across a checked operation.
 fn fold_updates(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
@@ -1024,6 +1142,14 @@ fn fold_updates(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScr
             }
             if list.is_empty(ins) {
                 find_live_ins(p, mut ins, mut scratch)
+            }
+            if let Some((t, at, made)) = guarded_index(p, ins, mut scratch, i, j, d, x) {
+                p.blocks[i].ops[j] = machine.Term
+                p.blocks[t].ops[at] = made
+                ir.clear(mut ins)
+                scratch.tail.block = int.U64_MAX
+                changed = true
+                continue
             }
             let Some(
                 (load, field, store, r),
