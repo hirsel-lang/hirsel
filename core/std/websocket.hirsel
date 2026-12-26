@@ -13,36 +13,147 @@ fn part(b: Bytes, s: http1.Span) -> View[Bytes] in b noalloc {
     list.slice(b, s.start, s.end)
 }
 
-fn field(b: Bytes, h: http1.Head, name: String) -> Result[Option[http1.Span], u16] noalloc {
-    let mut found: Option[http1.Span] = None
-    for i in 0 .. h.count {
-        let f = h.fields[i]
-        if http1.equal_ascii(part(b, f.name), string.as_bytes(name)) {
-            if found != None {
-                return Error(400)
-            }
-            found = Some(f.value)
-        }
-    }
-    Ok(found)
+type HeaderSlot: key = Missing | Single(http1.Span) | Duplicate
+
+type UpgradeHeaders {
+    connection_upgrade: bool,
+    upgrade: HeaderSlot,
+    version: HeaderSlot,
+    key: HeaderSlot,
+    protocol: HeaderSlot,
+    transfer_encoding: bool,
+    content_length: HeaderSlot,
+    authorization: HeaderSlot
 }
 
-fn is_field(b: Bytes, h: http1.Head, name: String, value: String) -> bool noalloc {
-    match field(b, h, name) {
-        Ok(Some(s)) => http1.equal_ascii(part(b, s), string.as_bytes(value)),
-        _ => false
+const KEY_DIGIT: Inline[u8, 256] = key_digit_table()
+
+const URL_VALUES: Inline[u8, 256] = url_values_table()
+
+fn key_digit_table() -> Inline[u8, 256] noalloc {
+    let mut table: Inline[u8, 256] = [0; 256]
+    for i in 0u8 .. 26 {
+        table[b'A' + i] = 1
+        table[b'a' + i] = 1
+    }
+    for i in 0u8 .. 10 {
+        table[b'0' + i] = 1
+    }
+    table[b'+'] = 1
+    table[b'/'] = 1
+    table
+}
+
+fn url_values_table() -> Inline[u8, 256] noalloc {
+    let mut values: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 26 {
+        values[b'A' + i] = i
+        values[b'a' + i] = 26 + i
+    }
+    for i in 0u8 .. 10 {
+        values[b'0' + i] = 52 + i
+    }
+    values[b'-'] = 62
+    values[b'_'] = 63
+    values
+}
+
+fn valid_key(key: Bytes) -> bool noalloc {
+    if list.len(key) != 24 || key[22] != b'=' || key[23] != b'=' {
+        return false
+    }
+    let last = key[21]
+    if last != b'A' && last != b'Q' && last != b'g' && last != b'w' {
+        return false
+    }
+    let mut ok = 1u8
+    for i in 0u64 .. 21 {
+        ok &= KEY_DIGIT[key[i]]
+    }
+    ok != 0
+}
+
+fn valid_bearer_token(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    let tail = n % 4
+    if n == 0 || tail == 1 {
+        return false
+    }
+    let full = n - tail
+    for i in 0 .. full {
+        if URL_VALUES[b[i]] == 255 {
+            return false
+        }
+    }
+    if tail > 0 {
+        let a = URL_VALUES[b[full]]
+        let c = URL_VALUES[b[full + 1]]
+        let d: u8 = if tail == 3 {
+            URL_VALUES[b[full + 2]]
+        } else {
+            0
+        }
+        if (a | c | d) == 255 || (tail == 2 && c & 15 != 0) || d & 3 != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn record_slot(slot: HeaderSlot, value: http1.Span) -> HeaderSlot noalloc {
+    match slot {
+        Missing => Single(value),
+        Single(_) => Duplicate,
+        Duplicate => Duplicate,
     }
 }
 
-fn connection(b: Bytes, h: http1.Head) -> bool noalloc {
+fn scan_upgrade_headers(b: Bytes, h: http1.Head) -> UpgradeHeaders noalloc {
+    let mut out = UpgradeHeaders(
+        connection_upgrade: false,
+        upgrade: Missing,
+        version: Missing,
+        key: Missing,
+        protocol: Missing,
+        transfer_encoding: false,
+        content_length: Missing,
+        authorization: Missing,
+    )
     for i in 0 .. h.count {
         let f = h.fields[i]
-        if http1.equal_ascii(part(b, f.name), string.as_bytes("connection"))
-            && http1.contains(part(b, f.value), string.as_bytes("upgrade")) {
-            return true
+        match f.name.end - f.name.start {
+            7 => if http1.equal_ascii(part(b, f.name), b"upgrade") {
+                out.upgrade = record_slot(out.upgrade, f.value)
+            },
+            10 => if !out.connection_upgrade
+                && http1.equal_ascii(part(b, f.name), b"connection")
+                && http1.contains(part(b, f.value), b"upgrade") {
+                out.connection_upgrade = true
+            },
+            13 => if http1.equal_ascii(part(b, f.name), b"authorization") {
+                out.authorization = record_slot(out.authorization, f.value)
+            },
+            14 => if http1.equal_ascii(part(b, f.name), b"content-length") {
+                out.content_length = record_slot(out.content_length, f.value)
+            },
+            17 => {
+                let name = part(b, f.name)
+                if http1.equal_ascii(name, b"sec-websocket-key") {
+                    out.key = record_slot(out.key, f.value)
+                } else if http1.equal_ascii(name, b"transfer-encoding") {
+                    out.transfer_encoding = true
+                }
+            },
+            21 => if http1.equal_ascii(part(b, f.name), b"sec-websocket-version") {
+                out.version = record_slot(out.version, f.value)
+            },
+            22 => if http1.equal_ascii(part(b, f.name), b"sec-websocket-protocol") {
+                out.protocol = record_slot(out.protocol, f.value)
+            },
+            _ => {}
         }
     }
-    false
+    out
 }
 
 fn offers_protocol(b: Bytes, wanted: Bytes) -> bool noalloc {
@@ -73,16 +184,6 @@ fn offers_protocol(b: Bytes, wanted: Bytes) -> bool noalloc {
     false
 }
 
-fn require_protocol(b: Bytes, h: http1.Head, protocol: String) -> Result[(), u16] noalloc {
-    if let Some(span) = field(b, h, "sec-websocket-protocol")? {
-        if list.len(string.as_bytes(protocol)) != 0
-            && offers_protocol(part(b, span), string.as_bytes(protocol)) {
-            return Ok(())
-        }
-    }
-    Error(400)
-}
-
 /// Appends the RFC 6455 section 1.3 accept value, 28 base64 bytes. O(key bytes).
 /// Pass the Sec-WebSocket-Key field value as sent, without surrounding whitespace.
 /// The challenge uses its base64 text, before decoding the nonce.
@@ -100,20 +201,26 @@ pub fn accept(mut out: Bytes, key: Bytes) {
     base64.encode_bytes(mut out, bytebuf.view_inline(digest, 0, 20))
 }
 
-fn server_key(b: Bytes, h: http1.Head) -> Result[http1.Span, u16] {
-    if part(b, h.method) != string.as_bytes("GET") || h.version != 1 {
+fn server_key_from(b: Bytes, headers: UpgradeHeaders) -> Result[http1.Span, u16] noalloc {
+    if !headers.connection_upgrade {
         return Error(400)
     }
-    if !connection(b, h) || !is_field(b, h, "upgrade", "websocket") {
+    let Single(upgrade) = headers.upgrade else {
         return Error(400)
     }
-    let version = field(b, h, "sec-websocket-version")? ?=> |_| 400
+    if !http1.equal_ascii(part(b, upgrade), b"websocket") {
+        return Error(400)
+    }
+    let Single(version) = headers.version else {
+        return Error(400)
+    }
     if part(b, version) != b"13" {
         return Error(426)
     }
-    let key = field(b, h, "sec-websocket-key")? ?=> |_| 400
-    let mut decoded: Bytes = list.new()
-    if !base64.decode(mut decoded, part(b, key)) || list.len(decoded) != 16 {
+    let Single(key) = headers.key else {
+        return Error(400)
+    }
+    if !valid_key(part(b, key)) {
         return Error(400)
     }
     Ok(key)
@@ -127,26 +234,21 @@ pub fn accept_head(
     h: http1.Head,
     subprotocol: Option[String],
 ) -> Result[http1.Span, u16] {
-    let key = server_key(b, h)?
-    if let Some(protocol) = subprotocol {
-        require_protocol(b, h, protocol)?
-    }
-    Ok(key)
-}
-
-fn route_checks(b: Bytes, h: http1.Head) -> Result[(), u16] noalloc {
-    // No HTTP body is consumed by an upgrade, so its framing cannot create
-    // a second interpretation of the read-ahead as body bytes.
-    if field(b, h, "transfer-encoding")? != None {
+    if part(b, h.method) != b"GET" || h.version != 1 {
         return Error(400)
     }
-    match field(b, h, "content-length")? {
-        Some(s) => if part(b, s) != string.as_bytes("0") {
+    let headers = scan_upgrade_headers(b, h)
+    let key = server_key_from(b, headers)?
+    if let Some(protocol) = subprotocol {
+        let Single(span) = headers.protocol else {
             return Error(400)
-        },
-        None => {}
+        }
+        let wanted = string.as_bytes(protocol)
+        if list.len(wanted) == 0 || !offers_protocol(part(b, span), wanted) {
+            return Error(400)
+        }
     }
-    Ok(())
+    Ok(key)
 }
 
 /// Server upgrade. Returns the consumed head offset and the 101 response;
@@ -166,32 +268,54 @@ pub fn server(b: Bytes) -> Upgrade {
 
 /// Upgrade a request whose complete head has already been parsed.
 pub fn server_head(b: Bytes, h: http1.Head) -> Upgrade {
-    let key = match server_key(b, h) {
+    if part(b, h.method) != b"GET" || h.version != 1 {
+        return Refused(400)
+    }
+    let headers = scan_upgrade_headers(b, h)
+    let key = match server_key_from(b, headers) {
         Ok(x) => x,
-        Error(status) => return Refused(status)
+        Error(status) => return Refused(status),
     }
     if part(b, h.target) != b"/hirsel" {
         return Refused(404)
     }
-    let current = match require_protocol(b, h, "hirsel.17") {
-        Ok(()) => true,
-        Error(code) => match require_protocol(b, h, "hirsel") {
-            Ok(()) => false,
-            Error(_) => return Refused(code),
+    let Single(protocol_span) = headers.protocol else {
+        return Refused(400)
+    }
+    let proto = part(b, protocol_span)
+    let current = if offers_protocol(proto, b"hirsel.17") {
+        true
+    } else if offers_protocol(proto, b"hirsel") {
+        false
+    } else {
+        return Refused(400)
+    }
+    if headers.transfer_encoding {
+        return Refused(400)
+    }
+    match headers.content_length {
+        Missing => {},
+        Single(s) => if part(b, s) != b"0" {
+            return Refused(400)
         },
+        Duplicate => return Refused(400),
     }
-    if let Error(code) = route_checks(b, h) {
-        return Refused(code)
+    let has_auth = match headers.authorization {
+        Missing => false,
+        Single(_) => true,
+        Duplicate => return Refused(400),
     }
-    if let Error(code) = upgrade_credential(b, h) {
-        return Refused(code)
+    let bearer = match bearer_token_span(proto) {
+        Ok(x) => x,
+        Error(code) => return Refused(code),
     }
-    let mut out: Bytes = list.new()
+    if has_auth && bearer != None {
+        return Refused(400)
+    }
+    let mut out: Bytes = list.with_capacity(192)
     list.append(
         mut out,
-        string.as_bytes(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
-        ),
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
     )
     accept(mut out, part(b, key))
     if current {
@@ -208,13 +332,11 @@ pub fn server_head(b: Bytes, h: http1.Head) -> Upgrade {
 /// (RFC 4648 section 5). The server never selects it.
 pub const BEARER_ENTRY: String = "hirsel.bearer."
 
-// The one bearer entry of an offer list: Ok(None) without one, Error for a second
-// or for text that is not canonical unpadded base64url.
-fn bearer_entry(b: Bytes) -> Result[Option[Bytes], u16] {
+fn bearer_token_span(b: Bytes) -> Result[Option[http1.Span], u16] noalloc {
     let prefix = string.as_bytes(BEARER_ENTRY)
     let k = list.len(prefix)
     let n = list.len(b)
-    let mut found: Option[Bytes] = None
+    let mut found: Option[http1.Span] = None
     let mut at = 0u64
     while at < n {
         while at < n && (b[at] == b' ' || b[at] == b'\t' || b[at] == b',') {
@@ -228,12 +350,10 @@ fn bearer_entry(b: Bytes) -> Result[Option[Bytes], u16] {
             if found != None {
                 return Error(400)
             }
-            let mut token: Bytes = list.new()
-            if !base64.decode_url(mut token, list.slice(b, start + k, at), false)
-                || list.len(token) == 0u64 {
+            if !valid_bearer_token(list.slice(b, start + k, at)) {
                 return Error(400)
             }
-            found = Some(take token)
+            found = Some(http1.Span(start: start + k, end: at))
         }
     }
     Ok(found)
@@ -246,18 +366,44 @@ fn bearer_entry(b: Bytes) -> Result[Option[Bytes], u16] {
 /// field or entry, or a malformed entry is Error(400).
 /// Ex: `websocket.upgrade_credential(input, head)?`.
 pub fn upgrade_credential(b: Bytes, h: http1.Head) -> Result[Option[Bytes], u16] {
-    let header = field(b, h, "authorization")?
-    let entry = match field(b, h, "sec-websocket-protocol")? {
-        Some(span) => bearer_entry(part(b, span))?,
-        None => None,
+    let mut auth = Missing
+    let mut protocol = Missing
+    for i in 0 .. h.count {
+        let f = h.fields[i]
+        let len = f.name.end - f.name.start
+        if len == 13 && http1.equal_ascii(part(b, f.name), b"authorization") {
+            auth = record_slot(auth, f.value)
+        } else if len == 22 && http1.equal_ascii(part(b, f.name), b"sec-websocket-protocol") {
+            protocol = record_slot(protocol, f.value)
+        }
     }
-    match (header, take entry) {
+    let header = match auth {
+        Missing => None,
+        Single(span) => Some(span),
+        Duplicate => return Error(400),
+    }
+    let entry = match protocol {
+        Missing => None,
+        Single(span) => match bearer_token_span(part(b, span))? {
+            Some(
+                inner,
+            ) => Some(http1.Span(start: span.start + inner.start, end: span.start + inner.end)),
+            None => None,
+        },
+        Duplicate => return Error(400),
+    }
+    match (header, entry) {
         (Some(_), Some(_)) => Error(400),
         (Some(span), None) => Ok(Some(clone(part(b, span)))),
-        (None, Some(take token)) => {
-            let mut out: Bytes = list.with_capacity(7 + list.len(token))
+        (None, Some(span)) => {
+            let encoded = part(b, span)
+            let elen = list.len(encoded)
+            let decoded_len = elen / 4 * 3 + (elen % 4) * 3 / 4
+            let mut out: Bytes = list.with_capacity(7 + decoded_len)
             list.append(mut out, b"Bearer ")
-            list.append(mut out, token)
+            if !base64.decode_url(mut out, encoded, false) || list.len(out) == 7u64 {
+                return Error(400)
+            }
             Ok(Some(take out))
         },
         (None, None) => Ok(None),
@@ -537,7 +683,8 @@ fn length_check(mut d: Decoder) -> u16 noalloc {
 }
 
 fn room(mut d: Decoder, arriving: u64, max: u64) {
-    let needed = list.len(d.message) + arriving
+    let len = list.len(d.message)
+    let needed = len + arriving
     let cap = list.capacity(d.message)
     if needed <= cap {
         return
@@ -556,11 +703,15 @@ fn room(mut d: Decoder, arriving: u64, max: u64) {
             chosen * 2
         }
     }
-    let mut b: Bytes = list.with_capacity(chosen)
-    if cap != 0 {
-        list.append(mut b, d.message)
+    if chosen >= 4 && cap <= chosen / 2 {
+        list.reserve(mut d.message, chosen - len)
+    } else {
+        let mut b: Bytes = list.with_capacity(chosen)
+        if cap != 0 {
+            list.append(mut b, d.message)
+        }
+        d.message = take b
     }
-    d.message = take b
 }
 
 fn append_masked(mut out: Bytes, input: Bytes, mask: Inline[u8, 4], phase: u64) {
@@ -1122,27 +1273,37 @@ fn append_protocols(mut out: Bytes, protocols: List[String]) -> Result[(), Error
         return Ok(())
     }
     append_head(mut out, b"Sec-WebSocket-Protocol: ")?
-    let mut seen = map.index_set(protocols)
-    for i in 0 .. count {
-        let name = string.as_bytes(protocols[i])
-        if !http1.valid_field(name, b"") {
-            return Error(InvalidRequest)
-        }
-        if count > 16 {
-            if map.include_source(mut seen, i) != i {
+    if count <= 16 {
+        for i in 0 .. count {
+            let name = string.as_bytes(protocols[i])
+            if !http1.valid_field(name, b"") {
                 return Error(InvalidRequest)
             }
-        } else {
             for earlier in 0 .. i {
                 if protocols[earlier] == protocols[i] {
                     return Error(InvalidRequest)
                 }
             }
+            if i > 0 {
+                append_head(mut out, b", ")?
+            }
+            append_head(mut out, name)?
         }
-        if i > 0 {
-            append_head(mut out, b", ")?
+    } else {
+        let mut seen = map.index_set(protocols)
+        for i in 0 .. count {
+            let name = string.as_bytes(protocols[i])
+            if !http1.valid_field(name, b"") {
+                return Error(InvalidRequest)
+            }
+            if map.include_source(mut seen, i) != i {
+                return Error(InvalidRequest)
+            }
+            if i > 0 {
+                append_head(mut out, b", ")?
+            }
+            append_head(mut out, name)?
         }
-        append_head(mut out, name)?
     }
     append_head(mut out, b"\r\n")
 }
