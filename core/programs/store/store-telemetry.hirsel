@@ -16,18 +16,29 @@ type TxnRecord {
     version: u64
 }
 
+type SpanWatch {
+    closed: Latest[Option[(TxnResult, u64)]],
+    abandoned: Arc[Option[(TxnResult, u64)]]
+}
+
 // An open attempt span. Dropped on a failure or cancellation edge, it closes Abandoned.
 resource type AttemptSpan {
-    t: Telemetry,
+    t: Option[Telemetry],
     id: u64,
-    attempt: u32
+    attempt: u32,
+    watch: Option[SpanWatch]
 } drop(s) {
-    telemetry.close(
-        s.t,
-        telemetry.SpanId(id: s.id),
-        std.telemetry.failed(telemetry.Name(id: TXN_NAME)),
-        TxnRecord(result: result_tag(Abandoned), attempt: s.attempt, version: 0),
-    )
+    if let Some(watch) = s.watch {
+        latest.publish(watch.closed, arc.share(watch.abandoned))
+    }
+    if let Some(sink) = s.t {
+        telemetry.close(
+            sink,
+            telemetry.SpanId(id: s.id),
+            std.telemetry.failed(telemetry.Name(id: TXN_NAME)),
+            TxnRecord(result: result_tag(Abandoned), attempt: s.attempt, version: 0),
+        )
+    }
 }
 
 fn result_tag(r: TxnResult) -> u8 noalloc {
@@ -86,7 +97,7 @@ fn open_attempt(plan: Plan, at: Option[std.telemetry.Context], n: u64) -> Option
     } else {
         int.narrow(n)
     }
-    match AttemptSpan(t, id: id.id, attempt) {
+    match AttemptSpan(t: Some(t), id: id.id, attempt, watch: None) {
         Ok(span) => {
             telemetry.open(t, id)
             std.telemetry.annotate(
@@ -100,12 +111,33 @@ fn open_attempt(plan: Plan, at: Option[std.telemetry.Context], n: u64) -> Option
     }
 }
 
+fn open_watched_attempt(id: u64) -> (Option[AttemptSpan], Latest[Option[(TxnResult, u64)]]) {
+    let closed: Latest[Option[(TxnResult, u64)]] = latest.new(arc.new(None))
+    let abandoned: Arc[Option[(TxnResult, u64)]] = arc.new(Some((Abandoned, 0u64)))
+    let span = match AttemptSpan(
+        t: None,
+        id,
+        attempt: 1u32,
+        watch: Some(SpanWatch(closed: latest.handle(closed), abandoned: take abandoned)),
+    ) {
+        Ok(take s) => Some(take s),
+        Error(_) => fail("store: could not open watched attempt span"),
+    }
+    (take span, take closed)
+}
+
 // Closes the attempt's span with how it ended.
 fn end_attempt(take span: Option[AttemptSpan], r: TxnResult, committed: u64) {
     let Some(take s) = take span else {
         return
     }
-    let AttemptSpan(t: t, id: id, attempt: attempt) = take s
+    let AttemptSpan(t: t, id: id, attempt: attempt, watch: take watch) = take s
+    if let Some(record) = take watch {
+        latest.publish(record.closed, arc.new(Some((r, committed))))
+    }
+    let Some(sink) = t else {
+        return
+    }
     let name = telemetry.Name(id: TXN_NAME)
     let named = match r {
         Committed => name,
@@ -115,7 +147,7 @@ fn end_attempt(take span: Option[AttemptSpan], r: TxnResult, committed: u64) {
         _ => std.telemetry.failed(name),
     }
     telemetry.close(
-        t,
+        sink,
         telemetry.SpanId(id),
         named,
         TxnRecord(result: result_tag(r), attempt: attempt, version: committed),

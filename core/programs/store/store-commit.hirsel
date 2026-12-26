@@ -822,43 +822,163 @@ fn settle_and_prepare(
     Ok(take checked)
 }
 
+type PreparedCommit {
+    draft: RanDraft,
+    publication: CommitPublication,
+    reserves: InlineReserves,
+    room: Option[object_writer.EntryRoom]
+}
+
+type CommitAdmit =
+    CommitReady(PreparedCommit)
+    | CommitOverLimit(StoreCapacity)
+    | CommitBeforeError(Error)
+
+type AdmitStep =
+    AdmitReady(CommitPublication, Option[object_writer.EntryRoom])
+    | AdmitOverLimit(StoreCapacity)
+    | AdmitError(Error)
+
+type CommittedDraft {
+    ticket: Ticket,
+    info: CallInfo,
+    reads: List[Read],
+    window_slot: Option[u64],
+    inline_pages: bool
+}
+
+type PendingHandoff {
+    frame: Option[format.DraftFrame],
+    room: Option[object_writer.EntryRoom]
+}
+
+type HandoffMode = HandoffPlain | HandoffRelieved | HandoffTurnBatch
+
+fn admit_draft_step(
+    mut db: Db,
+    i: u64,
+    mut draft: RanDraft,
+    mut reserves: InlineReserves,
+) -> AdmitStep waits {
+    let publication = match settle_and_prepare(mut db, i, mut draft, mut reserves) {
+        Ok(Ready(take publication)) => take publication,
+        Ok(OverLimit(problem)) => return AdmitOverLimit(problem),
+        Error(take problem) => return AdmitError(take problem),
+    }
+    let room = match draft.frame {
+        Some(_) if db.turn_batch.dir_journal => None,
+        Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
+            Ok(take entry) => take entry,
+            Error(problem) => return AdmitOverLimit(Allocation(problem)),
+        },
+        None => None,
+    }
+    if let Some(problem) = reserve_tiered_freed(mut db, draft) {
+        return AdmitOverLimit(problem)
+    }
+    match secure_direct_writes(mut db, draft.edits, draft.pages) {
+        Ok(()) => AdmitReady(take publication, take room),
+        Error(Full(problem)) => AdmitOverLimit(problem),
+        Error(take problem) => AdmitError(take problem),
+    }
+}
+
+fn admit_draft_for_commit(mut db: Db, i: u64, take draft: RanDraft) -> CommitAdmit waits {
+    let mut accepted = take draft
+    let mut reserves = empty_inline_reserves()
+    let failed: CommitAdmit = match admit_draft_step(mut db, i, mut accepted, mut reserves) {
+        AdmitReady(
+            take publication,
+            take room,
+        ) => return CommitReady(PreparedCommit(
+            draft: take accepted,
+            publication: take publication,
+            reserves: take reserves,
+            room: take room,
+        )),
+        AdmitOverLimit(problem) => CommitOverLimit(problem),
+        AdmitError(take problem) => CommitBeforeError(take problem),
+    }
+    if db.turn_batch.active {
+        let _ = replace(mut accepted.pages, NoRanPages)
+        let _ = replace(mut accepted.frame, None)
+        if let Error(take problem) = flush_turn_batch_inner(mut db, 0u64, false) {
+            return CommitBeforeError(take problem)
+        }
+    }
+    take failed
+}
+
+fn install_admitted_draft(
+    mut db: Db,
+    i: u64,
+    take prepared: PreparedCommit,
+) -> Result[(CommittedDraft, PendingHandoff), Error] waits {
+    let PreparedCommit(
+        draft: take draft,
+        publication: take publication,
+        reserves: take reserves,
+        room: take room,
+    ) = take prepared
+    let mut accepted = take draft
+    let mut held_reserves = take reserves
+    if !db.turn_batch.active {
+        seal_commit_prefix(mut db, accepted.frame)?
+    }
+    let window_slot = match view accepted.window_commit {
+        Some(wc) => Some(wc.slot),
+        None => None,
+    }
+    let inline_pages = match view accepted.pages {
+        InlineRan(_) => option.is_none(accepted.tiered),
+        _ => false,
+    }
+    let (
+        ticket,
+        info,
+        take reads,
+        take frame,
+    ) = commit_prepared_draft(mut db, i, mut accepted, take publication, mut held_reserves)
+    Ok((
+        CommittedDraft(ticket, info, reads: take reads, window_slot, inline_pages),
+        PendingHandoff(frame: take frame, room: take room),
+    ))
+}
+
+fn deliver_commit_handoff(
+    mut db: Db,
+    take handoff_item: PendingHandoff,
+    mode: HandoffMode,
+) -> Result[(), Error] waits {
+    let PendingHandoff(frame: take frame, room: take room) = take handoff_item
+    match mode {
+        HandoffPlain => handoff(mut db, take frame, take room),
+        HandoffRelieved => handoff_relieved(mut db, take frame, take room),
+        HandoffTurnBatch => if db.turn_batch.dir_journal {
+            stage_turn_frame(mut db, frame)
+        } else {
+            handoff_relieved(mut db, take frame, take room)
+        },
+    }
+}
+
 type AdmittedDraft = AdmittedDone(Ticket, CallInfo, List[Read]) | AdmittedRefused(StoreCapacity)
 
 fn settle_admit_draft(
     mut db: Db,
     i: u64,
-    mut draft: RanDraft,
+    take draft: RanDraft,
+    mode: HandoffMode,
 ) -> Result[AdmittedDraft, Error] waits {
-    let mut reserves = empty_inline_reserves()
-    let checked = settle_and_prepare(mut db, i, mut draft, mut reserves)?
-    match take checked {
-        Ready(take publication) => {
-            let room = match draft.frame {
-                Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
-                    Ok(take entry) => take entry,
-                    Error(problem) => return Ok(AdmittedRefused(Allocation(problem))),
-                },
-                None => None,
-            }
-            if let Some(problem) = reserve_tiered_freed(mut db, draft) {
-                return Ok(AdmittedRefused(problem))
-            }
-            match secure_direct_writes(mut db, draft.edits, draft.pages) {
-                Ok(()) => (),
-                Error(Full(problem)) => return Ok(AdmittedRefused(problem)),
-                Error(take problem) => return Error(take problem),
-            }
-            seal_commit_prefix(mut db, draft.frame)?
-            let (
-                commit_ticket,
-                ci,
-                take seen,
-                take frame,
-            ) = commit_prepared_draft(mut db, i, mut draft, take publication, mut reserves)
-            handoff(mut db, take frame, take room)?
-            Ok(AdmittedDone(commit_ticket, ci, take seen))
+    match admit_draft_for_commit(mut db, i, take draft) {
+        CommitBeforeError(take problem) => Error(take problem),
+        CommitOverLimit(problem) => Ok(AdmittedRefused(problem)),
+        CommitReady(take prepared) => {
+            let (take committed, take pending) = install_admitted_draft(mut db, i, take prepared)?
+            deliver_commit_handoff(mut db, take pending, mode)?
+            let CommittedDraft(ticket, info, reads: take reads, ..) = take committed
+            Ok(AdmittedDone(ticket, info, take reads))
         },
-        OverLimit(c) => Ok(AdmittedRefused(c)),
     }
 }
 
@@ -866,22 +986,23 @@ fn settle_admit[R, A](
     mut db: Db,
     i: u64,
     take ran: Ran[R, A],
+    mode: HandoffMode,
 ) -> Result[Outcome[R, A], Error] waits {
     match take ran {
         RanSkipped(take value, take seen) => {
             fence_skipped_commit(mut db)?
             Ok(Committed(commit_skipped(db, i, take value, take seen)))
         },
-        RanCommit(take value, take draft) => {
-            let mut held = take draft
-            match settle_admit_draft(mut db, i, mut held)? {
-                AdmittedDone(
-                    ticket,
-                    ci,
-                    take seen,
-                ) => Ok(committed_outcome(take value, ticket, ci, take seen)),
-                AdmittedRefused(problem) => Ok(Refused(problem)),
-            }
+        RanCommit(
+            take value,
+            take draft,
+        ) => match settle_admit_draft(mut db, i, take draft, mode)? {
+            AdmittedDone(
+                ticket,
+                ci,
+                take seen,
+            ) => Ok(committed_outcome(take value, ticket, ci, take seen)),
+            AdmittedRefused(problem) => Ok(Refused(problem)),
         },
     }
 }
@@ -952,15 +1073,20 @@ fn store_body_at_with[R, A](
     force_frame: bool,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
-    // TEND-6: pacing and backpressure follow a commit that handed over a frame, so
-    // every admission finds U < H_w or no cut owed, and a run that writes
-    // nothing performs no cut (L91). The commit's own attempt plans no cut
-    // (TEND-5).
-    let outcome = append_transaction_at_with(mut db, i, wall, steps, keep_reply, force_frame, body)?
-    if let Committed(Done(info: Some(_), ..)) = outcome {
-        relieve_journal(mut db)?
-    }
-    Ok(take outcome)
+    // TEND-6: pacing and backpressure follow a commit that handed over a frame
+    // (including kept-reply aborts), so every admission finds U < H_w or no cut
+    // owed, and a run that writes nothing performs no cut (L91). The commit's
+    // own attempt plans no cut (TEND-5).
+    append_transaction_at_with(
+        mut db,
+        i,
+        wall,
+        steps,
+        keep_reply,
+        force_frame,
+        HandoffRelieved,
+        body,
+    )
 }
 
 fn append_transaction_at[R, A](
@@ -978,6 +1104,7 @@ fn append_transaction_at[R, A](
         steps,
         keep_reply,
         false,
+        HandoffPlain,
         scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
             apply_body(mut draft, writes, body)
         },
@@ -991,6 +1118,7 @@ fn append_transaction_at_with[R, A](
     steps: Option[u64],
     keep_reply: Option[fn(A) -> bool],
     force_frame: bool,
+    mode: HandoffMode,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     let outcome: Result[
@@ -998,7 +1126,7 @@ fn append_transaction_at_with[R, A](
         Error,
     ] = match staged_until_decided(mut db, i, wall, steps, keep_reply, force_frame, body)? {
         Over(take o) => Ok(take o),
-        Ran(take ran) => settle_admit(mut db, i, take ran),
+        Ran(take ran) => settle_admit(mut db, i, take ran, mode),
         DraftError(take problem) => Error(take problem),
         Latched => fail("store: a decided stage is latched"),
         DriftStop(take name, take seen) => {

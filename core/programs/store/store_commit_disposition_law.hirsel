@@ -509,3 +509,551 @@ fn test_commit_disposition_and_pool_differential(tasks: Tasks) -> Result[(), Err
     let _ = sim_disk_unmount(take after, take disk)
     Ok(())
 }
+
+fn draft_ordered_for_span_law(
+    mut db: Db,
+    owner: QueueOwner,
+    rows: Table[u64, Bytes],
+    p: u64,
+    payload: Bytes,
+    abort_kept: bool,
+) -> Result[(Completion, Ran[Bytes, ServeReply]), Error] waits {
+    let digest = request_digest(b"span", types.key_word(p))
+    let QueueRun(take complete) = admit_queue(mut db, owner, p, digest, b"span", 64)? else {
+        fail("expected queue admission")
+    }
+    let DraftedCall(
+        stage: take stage,
+        next_id: high,
+        ..,
+    ) = draft_call(
+        db,
+        complete,
+        next_call_info(db),
+        Plan(n_e: 262144, s_e: 131072, reply_max: 64, trace: None),
+        None,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            if abort_kept {
+                return Error(b"kept")
+            }
+            if let Error(_) = put(mut tx, rows, p, clone(payload)) {
+                return Error(b"write failed")
+            }
+            Ok(types.key_word(p))
+        },
+    )
+    let Ran(take ran) = take stage else {
+        fail("ordered call did not stage a commit draft")
+    }
+    pages.set_next_node(mut db.holders, high)
+    Ok((take complete, take ran))
+}
+
+fn assert_watched_span(
+    watch: Latest[Option[(TxnResult, u64)]],
+    want: TxnResult,
+    want_version: u64,
+) {
+    let observed = latest.read(watch)
+    let Some((got, ver)) = observed else {
+        fail("attempt span was never closed")
+    }
+    assert(got == want && ver == want_version)
+}
+
+// SUB-21-R2: finish_ordered_in_turn must close its AttemptSpan via end_attempt
+// (never dropping it to Abandoned) on every exit path: RanSkipped, Committed,
+// Kept, Memory OverLimit, Journal OverLimit, reserve_tiered_freed refusal,
+// seal_commit_prefix Before error, and handoff After error — and must flush an
+// active TurnBatch on every pre-commit refusal/error path.
+@test
+fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(5000u64, 5000u64)
+    let r = provide.random(211u64)
+    // Witness sanity check: dropping an unclosed AttemptSpan must record Abandoned.
+    let (take dropped_span, dropped_watch) = open_watched_attempt(1u64)
+    drop(take dropped_span)
+    assert_watched_span(dropped_watch, Abandoned, 0u64)
+
+    // 1. Memory store: RanSkipped, Committed, Kept, and Memory OverLimit (with active TurnBatch).
+    let mut mem = test_db(c, 65536u64)
+    let _ = law_table(mut mem, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mem_rows = table(mut mem, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mem_birth = keyed_time(mem)
+    let QueueReady(
+        mem_owner,
+        None,
+        None,
+    ) = resume_queue(
+        mut mem,
+        law_stream_name(b"span-mem", mem_birth),
+        queue_binding([4u8; 16], [14u8; 16]),
+        1u64,
+        1u64,
+        None,
+        None,
+        true,
+    )? else {
+        fail("memory queue setup failed")
+    }
+
+    // 1a. RanSkipped exit closes Committed(version).
+    let (take s0, w0) = open_watched_attempt(10u64)
+    let Ok(
+        TurnCommitted(_, v0),
+    ) = finish_ordered_in_turn(mut mem, RanSkipped(b"skip", list.new()), take s0) else {
+        fail("RanSkipped did not commit")
+    }
+    assert_watched_span(w0, Committed, v0)
+
+    // 1b. RanCommit Ok inside TurnBatch closes Committed(version).
+    let _ = begin_turn_batch(mut mem)?
+    let (
+        take c1,
+        take r1,
+    ) = draft_ordered_for_span_law(
+        mut mem,
+        mem_owner,
+        mem_rows,
+        0u64,
+        disposition_payload(0u64, 32u64),
+        false,
+    )?
+    let (take s1, w1) = open_watched_attempt(11u64)
+    let Ok(TurnCommitted(_, v1)) = finish_ordered_in_turn(mut mem, take r1, take s1) else {
+        fail("Ok draft did not commit")
+    }
+    assert_watched_span(w1, Committed, v1)
+    free_stream_reservation(mut mem, c1.stream, 0u64, Some(c1.reservation))
+
+    // 1c. RanCommit Error(KeptReply(_)) inside TurnBatch closes Kept(0).
+    let (
+        take c2,
+        take r2,
+    ) = draft_ordered_for_span_law(mut mem, mem_owner, mem_rows, 1u64, list.new(), true)?
+    let (take s2, w2) = open_watched_attempt(12u64)
+    let Ok(TurnKept(kept_receipt, _)) = finish_ordered_in_turn(mut mem, take r2, take s2) else {
+        fail("KeptReply draft did not return TurnKept")
+    }
+    assert(kept_receipt.reply == b"kept")
+    assert_watched_span(w2, Kept, 0u64)
+    free_stream_reservation(mut mem, c2.stream, 1u64, Some(c2.reservation))
+
+    // 1d. OverLimit(Resident) inside active TurnBatch flushes TurnBatch and closes Stopped(0).
+    assert(turn_batch_active(mem))
+    let (
+        take c3,
+        take r3,
+    ) = draft_ordered_for_span_law(
+        mut mem,
+        mem_owner,
+        mem_rows,
+        2u64,
+        disposition_payload(2u64, 16384u64),
+        false,
+    )?
+    mem.accounting.ceiling = mem.accounting.resident
+    let (take s3, w3) = open_watched_attempt(13u64)
+    let Ok(TurnNoRoom(Resident(_))) = finish_ordered_in_turn(mut mem, take r3, take s3) else {
+        fail("over-resident draft did not refuse with Resident")
+    }
+    assert(!turn_batch_active(mem))
+    assert_watched_span(w3, Stopped, 0u64)
+    free_stream_reservation(mut mem, c3.stream, 2u64, Some(c3.reservation))
+    close(take mem)?
+
+    // 2. Disk store: Journal OverLimit, reserve_tiered_freed refusal, seal_commit_prefix Before,
+    //    and deliver_commit_handoff After error.
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(217), CSIM_ROOM)
+    let mut opts = journal_crash_options()
+    opts.group_bytes = 512u32
+    let mut disk = open_funded(tasks, root, c, r, opts)?
+    let _ = law_table(mut disk, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let disk_rows = table(mut disk, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let disk_birth = keyed_time(disk)
+    let QueueReady(
+        disk_owner,
+        None,
+        None,
+    ) = resume_queue(
+        mut disk,
+        law_stream_name(b"span-disk", disk_birth),
+        queue_binding([5u8; 16], [15u8; 16]),
+        1u64,
+        1u64,
+        None,
+        None,
+        true,
+    )? else {
+        fail("disk queue setup failed")
+    }
+
+    // 2a. reserve_tiered_freed refusal inside active TurnBatch flushes TurnBatch and closes Stopped.
+    let _ = begin_turn_batch(mut disk)?
+    let (
+        take dc0,
+        take dr0,
+    ) = draft_ordered_for_span_law(
+        mut disk,
+        disk_owner,
+        disk_rows,
+        0u64,
+        disposition_payload(0u64, 32u64),
+        false,
+    )?
+    let RanCommit(take dv0, take dd0) = take dr0 else {
+        fail("expected RanCommit")
+    }
+    let mut freed_draft = take dd0
+    let mut dropped_targets: List[format.TieredTarget] = list.new()
+    list.push(
+        mut dropped_targets,
+        format
+            .TieredPage(page_layout.PagePtr(
+            pack: 1u64,
+            offset: 0u64,
+            len: 64u32,
+            wire: 64u32,
+            checksum: 0u64,
+            stamp: 1u64,
+        )),
+    )
+    freed_draft
+        .freed = Some(box
+        .new(pager.TieredFreed(replaced: list.new(), dropped: take dropped_targets, images: 0u64)))
+    let saved_dirty = disk_state(disk).options.dirty_bytes
+    edit_disk(
+        mut disk.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.dirty_bytes = 0u64
+        },
+    )
+    let (take ds0, dw0) = open_watched_attempt(20u64)
+    let Ok(
+        TurnNoRoom(Resident(_)),
+    ) = finish_ordered_in_turn(mut disk, RanCommit(take dv0, take freed_draft), take ds0) else {
+        fail("reserve_tiered_freed refusal did not return TurnNoRoom")
+    }
+    assert(!turn_batch_active(disk))
+    assert_watched_span(dw0, Stopped, 0u64)
+    free_stream_reservation(mut disk, dc0.stream, 0u64, Some(dc0.reservation))
+    edit_disk(
+        mut disk.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.dirty_bytes = saved_dirty
+        },
+    )
+
+    // 2b. Journal OverLimit inside active TurnBatch flushes TurnBatch and closes Stopped.
+    let _ = begin_turn_batch(mut disk)?
+    let (
+        take dc1,
+        take dr1,
+    ) = draft_ordered_for_span_law(
+        mut disk,
+        disk_owner,
+        disk_rows,
+        0u64,
+        disposition_payload(1u64, 32u64),
+        false,
+    )?
+    let saved_jlim = disk_state(disk).options.journal_limit
+    edit_disk(
+        mut disk.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.journal_limit = 1u64
+        },
+    )
+    let (take ds1, dw1) = open_watched_attempt(21u64)
+    let Error(
+        Before(Full(Journal(_)), None),
+    ) = finish_ordered_in_turn(mut disk, take dr1, take ds1) else {
+        fail("over-journal draft did not return Before(Full(Journal(_)))")
+    }
+    assert(!turn_batch_active(disk))
+    assert_watched_span(dw1, Stopped, 0u64)
+    free_stream_reservation(mut disk, dc1.stream, 0u64, Some(dc1.reservation))
+    edit_disk(
+        mut disk.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.journal_limit = saved_jlim
+        },
+    )
+
+    // 2c. Broken handoff with empty draft group: deliver_commit_handoff After error closes Stopped(0).
+    let (
+        take dc2,
+        take dr2,
+    ) = draft_ordered_for_span_law(
+        mut disk,
+        disk_owner,
+        disk_rows,
+        0u64,
+        disposition_payload(2u64, 700u64),
+        false,
+    )?
+    fixture_broken_handoff(mut disk)
+    let (take ds2, dw2) = open_watched_attempt(22u64)
+    let Error(After(_)) = finish_ordered_in_turn(mut disk, take dr2, take ds2) else {
+        fail("broken handoff did not return After error")
+    }
+    assert_watched_span(dw2, Stopped, 0u64)
+    disk.journal_failure_reported = true
+    free_stream_reservation(mut disk, dc2.stream, 0u64, Some(dc2.reservation))
+    drop(take disk)
+    let _ = sim_disk_unmount(take root, take server)
+
+    // 2d. Broken handoff with a non-empty draft group and a Detached frame:
+    //     seal_commit_prefix fails Before commit and closes Stopped(0).
+    let (
+        root2,
+        server2,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(219), CSIM_ROOM)
+    let mut opts2 = journal_crash_options()
+    opts2.group_bytes = 8192u32
+    opts2.group_commits = 16u32
+    let mut disk2 = open_funded(tasks, root2, c, provide.random(213u64), opts2)?
+    let _ = law_table(mut disk2, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let disk2_rows = table(mut disk2, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let disk2_birth = keyed_time(disk2)
+    let QueueReady(
+        disk2_owner,
+        None,
+        None,
+    ) = resume_queue(
+        mut disk2,
+        law_stream_name(b"span-dsk2", disk2_birth),
+        queue_binding([6u8; 16], [16u8; 16]),
+        1u64,
+        1u64,
+        None,
+        None,
+        true,
+    )? else {
+        fail("second disk queue setup failed")
+    }
+    assert(manage_journal_groups(mut disk2))
+    // Stage one small commit into the open draft group without sealing it.
+    let _ = begin_turn_batch(mut disk2)?
+    let (
+        take seed_c,
+        take seed_r,
+    ) = draft_ordered_for_span_law(
+        mut disk2,
+        disk2_owner,
+        disk2_rows,
+        0u64,
+        disposition_payload(0u64, 16u64),
+        false,
+    )?
+    let Ok(TurnCommitted(_, _)) = finish_ordered_in_turn(mut disk2, take seed_r, None) else {
+        fail("seed ordered commit failed")
+    }
+    free_stream_reservation(mut disk2, seed_c.stream, 0u64, Some(seed_c.reservation))
+    flush_turn_batch(mut disk2)?
+    assert(journal.group_used(journal.draft_group(dir_state(disk_state(disk2)))) > 0u64)
+    let mut big_payload: Bytes = list.with_capacity(5000u64)
+    let mut rng = 0x9e3779b97f4a7c15u64
+    for _ in 0u64 .. 5000u64 {
+        rng = splitmix64(rng)
+        list.push(mut big_payload, int.narrow(rng & 0xFFu64))
+    }
+    let (
+        take dc3,
+        take dr3,
+    ) = draft_ordered_for_span_law(mut disk2, disk2_owner, disk2_rows, 1u64, big_payload, false)?
+    fixture_broken_handoff(mut disk2)
+    let (take ds3, dw3) = open_watched_attempt(23u64)
+    let Error(Before(_, None)) = finish_ordered_in_turn(mut disk2, take dr3, take ds3) else {
+        fail("seal_commit_prefix with broken handoff did not return Before error")
+    }
+    assert_watched_span(dw3, Stopped, 0u64)
+    disk2.journal_failure_reported = true
+    free_stream_reservation(mut disk2, dc3.stream, 1u64, Some(dc3.reservation))
+    drop(take disk2)
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
+
+// SUB-21-R2: kept-reply aborts (`Aborted(Undone(ticket: Some(_)))`) must run
+// `relieve_journal` on production commit paths (`store_body_at` and
+// `start_run_draft_on` / `settle_inline_stage`), while `append_transaction_at`
+// (`HandoffPlain`) preserves its non-relieving contract.
+@test
+fn test_kept_reply_abort_relieves_journal_and_plain_preserves_contract(
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(6000u64, 6000u64)
+    let r = provide.random(223u64)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(227), CSIM_ROOM)
+    let mut options = journal_crash_options()
+    options.checkpoint_bytes = 128u64
+    let mut db = open_funded(tasks, root, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let _ = checkpoint(mut db)?
+
+    let streams_max = db.call_streams.streams_max
+    let mut payload: Bytes = list.new()
+    list.fill(mut payload, 256u64, 0x5Au8)
+    let keep_all: Option[fn(Bytes) -> bool] = Some(
+        fn(_: Bytes) -> bool {
+            true
+        },
+    )
+
+    // Part A: append_transaction_at (HandoffPlain) crossing checkpoint_bytes must NOT relieve.
+    let seg0 = file_seq(db)
+    let gen0 = db.accounting.checkpointed
+    let wall0 = pages.holder_heads(db.holders)[0u64].at + 1u64
+    let plain_out = append_transaction_at(
+        mut db,
+        0u64,
+        wall0,
+        None,
+        keep_all,
+        scoped fn(mut tx: Tx) -> Result[(), Bytes] {
+            let stream = law_stream_bytes(b"plain000", 0u64)
+            let insert = txn.StreamInsert(
+                caller_prefix: clone(list.slice(stream, 0, list.len(stream) - 16)),
+                deletes: list.new(),
+                expiry_floor: None,
+                caller_floor: None,
+            )
+            result.unwrap(txn.write_reserved_stream_changes(mut tx.inner, insert, streams_max))
+            result
+                .unwrap(txn.stage_reply(
+                mut tx.inner,
+                stream,
+                1u64,
+                [0u8; 32],
+                b"",
+                256u64,
+                1u8,
+                clone(payload),
+            ))
+            Error(b"plain-kept")
+        },
+    )?
+    let Aborted(Undone(value: plain_val, ticket: Some(_))) = plain_out else {
+        fail("append_transaction_at did not produce kept-reply abort")
+    }
+    assert(plain_val == b"plain-kept")
+    assert(queue_accounting(disk_state(db)).since_cut >= 128u64)
+    let Some(Pin) = tend_debt(db, Idle).cut else {
+        fail("append_transaction_at unexpectedly pinned or skipped cut debt")
+    }
+    assert(option.is_none(db.tend.flight))
+    assert(file_seq(db) == seg0 && db.accounting.checkpointed == gen0)
+    assert(db.tend.backpressured == 0u64 && db.tend.paced == 0u64)
+
+    // Part B: store_body_at (HandoffRelieved) kept-reply abort MUST relieve_journal.
+    let _ = checkpoint(mut db)?
+    let seg1 = file_seq(db)
+    let gen1 = db.accounting.checkpointed
+    let quanta1 = db.tend.backpressured + db.tend.paced
+    let wall1 = pages.holder_heads(db.holders)[0u64].at + 1u64
+    let body_out = store_body_at(
+        mut db,
+        0u64,
+        wall1,
+        None,
+        keep_all,
+        scoped fn(mut tx: Tx) -> Result[(), Bytes] {
+            let stream = law_stream_bytes(b"relieve1", 0u64)
+            let insert = txn.StreamInsert(
+                caller_prefix: clone(list.slice(stream, 0, list.len(stream) - 16)),
+                deletes: list.new(),
+                expiry_floor: None,
+                caller_floor: None,
+            )
+            result.unwrap(txn.write_reserved_stream_changes(mut tx.inner, insert, streams_max))
+            result
+                .unwrap(txn.stage_reply(
+                mut tx.inner,
+                stream,
+                1u64,
+                [0u8; 32],
+                b"",
+                256u64,
+                1u8,
+                clone(payload),
+            ))
+            Error(b"body-kept")
+        },
+    )?
+    let Aborted(Undone(value: body_val, ticket: Some(_))) = body_out else {
+        fail("store_body_at did not produce kept-reply abort")
+    }
+    assert(body_val == b"body-kept")
+    assert(db.tend.backpressured + db.tend.paced > quanta1)
+    assert(file_seq(db) > seg1 && db.accounting.checkpointed == gen1 + 1u64)
+    assert(option.is_none(tend_debt(db, Idle).cut))
+
+    // Part C: start_run_draft_on / settle_inline_stage (HandoffRelieved) kept-reply abort
+    // MUST also run relieve_journal.
+    let _ = checkpoint(mut db)?
+    let seg2 = file_seq(db)
+    let gen2 = db.accounting.checkpointed
+    let quanta2 = db.tend.backpressured + db.tend.paced
+    let main = main_branch(db)
+    let inline_step = start_run_draft_on(
+        mut db,
+        main,
+        None,
+        keep_all,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Bytes] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[(), Bytes] {
+                    let _ = put(mut tx, rows, 1u64, 99u64)
+                    let stream = law_stream_bytes(b"relieve2", 0u64)
+                    let insert = txn.StreamInsert(
+                        caller_prefix: clone(list.slice(stream, 0, list.len(stream) - 16)),
+                        deletes: list.new(),
+                        expiry_floor: None,
+                        caller_floor: None,
+                    )
+                    result
+                        .unwrap(txn.write_reserved_stream_changes(
+                        mut tx.inner,
+                        insert,
+                        streams_max,
+                    ))
+                    result
+                        .unwrap(txn.stage_reply(
+                        mut tx.inner,
+                        stream,
+                        1u64,
+                        [0u8; 32],
+                        b"",
+                        256u64,
+                        1u8,
+                        clone(payload),
+                    ))
+                    Error(b"inline-kept")
+                },
+            )
+        },
+    )?
+    let Decided(Aborted(Undone(value: inline_val, ticket: Some(_)))) = inline_step else {
+        fail("start_run_draft_on did not produce kept-reply abort")
+    }
+    assert(inline_val == b"inline-kept")
+    assert(db.tend.backpressured + db.tend.paced > quanta2)
+    assert(file_seq(db) > seg2 && db.accounting.checkpointed == gen2 + 1u64)
+    assert(option.is_none(tend_debt(db, Idle).cut))
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(())
+}
