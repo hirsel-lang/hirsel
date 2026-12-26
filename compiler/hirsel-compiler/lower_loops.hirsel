@@ -95,7 +95,7 @@ fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool, strict: bool) 
         return out
     }
     let n = list.len(b.blocks)
-    let idom = pr_idoms(f, n)
+    let idom = view f.idom
     for head in f.order {
         if head == 0 || f.exc[head] || !f.headers[head] {
             continue
@@ -103,7 +103,7 @@ fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool, strict: bool) 
         let mut pending: List[u64] = ir.empty_list()
         for p in f.preds[head] {
             if pr_dominates(idom, head, p) {
-                ir.push(mut pending, p)
+                list.push(mut pending, p)
             }
         }
         if list.is_empty(pending) {
@@ -112,13 +112,13 @@ fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool, strict: bool) 
         let mut inside: List[bool] = ir.empty_list()
         ir.fill(mut inside, n, false)
         inside[head] = true
-        while let Some(t) = ir.pop(mut pending) {
+        while let Some(t) = list.pop(mut pending) {
             if inside[t] {
                 continue
             }
             inside[t] = true
             for p in f.preds[t] {
-                ir.push(mut pending, p)
+                list.push(mut pending, p)
             }
         }
         let mut blocks: List[u64] = ir.empty_list()
@@ -127,7 +127,7 @@ fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool, strict: bool) 
             if !inside[t] {
                 continue
             }
-            ir.push(mut blocks, t)
+            list.push(mut blocks, t)
             fits = fits && !f.exc[t] && (!strict || still_block(b, s, t))
             if innermost && t != head && f.headers[t] {
                 for p in f.preds[t] {
@@ -145,12 +145,12 @@ fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool, strict: bool) 
                 continue
             }
             if inside[f.src[e]] {
-                ir.push(mut back, e)
+                list.push(mut back, e)
             } else {
-                ir.push(mut into, e)
+                list.push(mut into, e)
             }
         }
-        ir.push(
+        list.push(
             mut out,
             Turning(
                 head: head,
@@ -210,22 +210,21 @@ fn turned(b: ir.Body, s: Sums, q: Turning) -> Turned {
     let mut within: List[bool] = ir.empty_list()
     ir.fill(mut within, ir.names(b), false)
     let mut stores: List[HeldWord] = ir.empty_list()
-    let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for t in q.blocks {
         for i in int.widen(b.blocks[t].params.start) .. ir.end(b.blocks[t].params) {
             within[ir.value_name(b.pool[i])] = true
         }
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.clear(mut defs)
-            ir.operands(b, b.insts[i], mut uses, mut defs)
+            list.clear(mut defs)
+            add_word_defs(b, b.insts[i], mut defs)
             for d in defs {
                 within[d] = true
                 def[d] = i
             }
             if let ir.Store(address: a, ..) = b.insts[i] {
                 if let Some(at) = held_at(b, s, a) {
-                    ir.push(mut stores, at)
+                    list.push(mut stores, at)
                 }
             }
         }
@@ -514,14 +513,8 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !looping(known) {
         return reuse_words(b, mut known)
     }
-    let mut cur: Option[ir.Body] = lead_reads(b, mut known)
-    let guarded = match view cur {
-        Some(w) => hoist_loop_guards(w, mut known),
-        None => hoist_loop_guards(b, mut known),
-    }
-    if guarded != None {
-        cur = take guarded
-    }
+    let mut retain = false
+    let mut cur = lift_loops(b, mut known, true, mut retain)
     let reused = match view cur {
         Some(w) => reuse_words(w, mut known),
         None => reuse_words(b, mut known),
@@ -529,11 +522,19 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if reused != None {
         cur = take reused
         if let Some(w) = view cur {
-            let after = lead_reads(w, mut known)
+            retain = false
+            let after = if know_flow(w, mut known) && looping(known) {
+                lift_loops(w, mut known, false, mut retain)
+            } else {
+                None
+            }
             if after != None {
                 cur = take after
             }
         }
+    }
+    if !retain {
+        return cur
     }
     let retained = match view cur {
         Some(w) => retain_list_headers(w, mut known),
@@ -700,13 +701,32 @@ fn make_preheader(
     pre
 }
 
-fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let mut defs: List[u64] = ir.empty_list()
-    let _ = word_uses(b, mut defs)
-    if !pr_single(b, take defs) {
-        return None
+// Both retention transforms need a read in a natural loop without drops.
+// Closing an escaping guard can rename another loop's inputs, so only
+// reject variant roots here when this is the only loop.
+fn reads_invariant(b: ir.Body, s: Sums, q: Turning, u: Turned, single: bool) -> bool {
+    let mut read = false
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Drop(..) => return false,
+                ir.Read(address: a, ..) if !read => {
+                    if !single {
+                        read = true
+                    } else if let Some(at) = held_at(b, s, a) {
+                        read = at.index == PR_NONE
+                            && (at.root >= SLOT_ROOTS || is_inv_ptr_expr(b, u.def, u, at.root, 0))
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    if !know_flow(b, mut known) {
+    read
+}
+
+fn lift_loops(b: ir.Body, mut known: Known, first: bool, mut retain: bool) -> Option[ir.Body] {
+    if !pr_single(b, word_defs(b)) {
         return None
     }
     let Some(f) = view known.flow else {
@@ -714,6 +734,35 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut s = plain_sums(b)
     follow_sums(b, f, mut s)
+    let loops = turning_loops(b, f, s, false, false)
+    if list.is_empty(loops) {
+        return None
+    }
+    let led = lead_reads(b, f, s, loops, mut known.notes, mut retain)
+    if !first || b.packed.len != 0 || b.task_base != 0 {
+        return led
+    }
+    // When no read moved, the first guard can use the same address
+    // analysis and loop membership. A rewrite invalidates both.
+    let (take base, rounds) = match take led {
+        Some(take w) => (take w, 4u64),
+        None => {
+            let w = first_loop_guard(b, f, s, loops)?
+            retain = true
+            (take w, 3u64)
+        }
+    }
+    hoist_loop_guards(take base, mut known, rounds)
+}
+
+fn lead_reads(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    loops: List[Turning],
+    mut notes: Option[Asker],
+    mut retain: bool,
+) -> Option[ir.Body] {
     let mut w = ir.dup(b)
     let b_values: u64 = int.widen(b.values)
     let mut to: List[u64] = ir.empty_list()
@@ -741,7 +790,7 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     let mut any = false
-    for q in turning_loops(b, f, s, false, false) {
+    for q in view loops {
         if !natural_loop(f, q) {
             continue
         }
@@ -759,14 +808,14 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 can_pre = can_pre && b.edges[e].args.len == pcount
             }
             if !can_pre {
-                if option.is_some(view known.notes) {
+                if option.is_some(view notes) {
                     let place = if b.blocks[q.head].insts.len > 0 {
                         place_of(b, int.widen(b.blocks[q.head].insts.start))
                     } else {
                         0
                     }
                     note_decision(
-                        mut known.notes,
+                        mut notes,
                         place,
                         "direct_licm",
                         "missed",
@@ -813,6 +862,7 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
         let u = turned(b, s, q)
+        retain = retain || reads_invariant(b, s, q, u, list.len(loops) == 1)
         let mut held: List[HeldWord] = ir.empty_list()
         let mut known_roots: List[u64] = ir.empty_list()
         let mut first_entry = true
@@ -1127,6 +1177,7 @@ fn lead_reads(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !any {
         return None
     }
+    retain = true
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
     let mut gone_w: List[bool] = list.with_capacity(list.len(b.insts))
@@ -1851,33 +1902,21 @@ fn hoist_one_loop_guard(
     Some(w)
 }
 
-fn hoist_loop_guards(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.packed.len != 0 || b.task_base != 0 {
-        return None
-    }
-    let mut cur: Option[ir.Body] = None
-    for _ in 0u64 .. 4 {
-        let next = match view cur {
-            Some(w) => hoist_loop_guards_step(w, mut known),
-            None => hoist_loop_guards_step(b, mut known),
+fn hoist_loop_guards(take b: ir.Body, mut known: Known, rounds: u64) -> Option[ir.Body] {
+    for _ in 0u64 .. rounds {
+        let Some(take w) = hoist_loop_guards_step(b, mut known) else {
+            break
         }
-        match take next {
-            Some(take w) => {
-                cur = Some(take w)
-            }
-            None => break,
-        }
+        b = take w
     }
-    cur
+    Some(take b)
 }
 
 fn hoist_loop_guards_step(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !know_flow(b, mut known) || !looping(known) {
         return None
     }
-    let mut defs: List[u64] = ir.empty_list()
-    let _ = word_uses(b, mut defs)
-    if !pr_single(b, take defs) {
+    if !pr_single(b, word_defs(b)) {
         return None
     }
     let Some(f) = view known.flow else {
@@ -1885,8 +1924,12 @@ fn hoist_loop_guards_step(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut s = plain_sums(b)
     follow_sums(b, f, mut s)
-    let idom = pr_idoms(f, list.len(b.blocks))
-    for q in turning_loops(b, f, s, false, false) {
+    first_loop_guard(b, f, s, turning_loops(b, f, s, false, false))
+}
+
+fn first_loop_guard(b: ir.Body, f: PrFlow, s: Sums, loops: List[Turning]) -> Option[ir.Body] {
+    let idom = view f.idom
+    for q in view loops {
         if let Some(take w) = lead_narrow_guard(b, f, s, q) {
             return Some(take w)
         }
@@ -1904,9 +1947,7 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
         || !looping(known) {
         return None
     }
-    let mut defs: List[u64] = ir.empty_list()
-    let _ = word_uses(b, mut defs)
-    if !pr_single(b, take defs) {
+    if !pr_single(b, word_defs(b)) {
         return None
     }
     let mut notes = replace(mut known.notes, None)

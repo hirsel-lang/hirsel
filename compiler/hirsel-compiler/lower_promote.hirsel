@@ -22,7 +22,8 @@ type PrFlow: key {
     // The block a failure or cleanup reaches, whose entry no edge passes values to.
     exc: List[bool],
     // The blocks only one block reaches, and that one others too: a test may hold at their entry.
-    tested: List[bool]
+    tested: List[bool],
+    idom: List[u64]
 }
 
 // What passes over one body have worked out about it, and the exits it was worked out from.
@@ -201,7 +202,7 @@ fn pr_exit(mut exits: List[u64], mut c: PrCursor, word: u64) {
     let i = c.at
     c.at += 1
     if i == list.len(exits) {
-        ir.push(mut exits, word)
+        list.push(mut exits, word)
     } else if exits[i] == word {
         return
     } else {
@@ -245,7 +246,20 @@ fn pr_update_exits(b: ir.Body, mut exits: List[u64]) -> bool {
             _ => {}
         }
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+            let fail = match b.insts[k] {
+                ir.Binary(fail: f, ..)
+                    | ir.Place(fail: f, ..)
+                    | ir.Drop(fail: f, ..)
+                    | ir.Tick(fail: f, ..) => f,
+                ir.Call(call: id) => b.calls[int.widen(id.id)].fail,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Compare(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..) => continue,
+            }
+            if let Some(f) = fail {
                 pr_exit(mut exits, mut c, PR_FAILS | int.widen(f.id))
             }
         }
@@ -279,11 +293,11 @@ fn pr_flow(exits: List[u64]) -> Option[PrFlow] {
                 }
                 src[e] = t
             }
-            ir.push(mut out, to)
+            list.push(mut out, to)
             at += 1
         }
         at += 1
-        ir.push(mut succs, take out)
+        list.push(mut succs, take out)
     }
     let mut reach: List[bool] = ir.empty_list()
     ir.fill(mut reach, n, false)
@@ -298,11 +312,11 @@ fn pr_flow(exits: List[u64]) -> Option[PrFlow] {
             let s = succs[t][i]
             if !reach[s] {
                 reach[s] = true
-                ir.push(mut stack, (s, 0u64))
+                list.push(mut stack, (s, 0u64))
             }
         } else {
-            ir.push(mut post, t)
-            let _ = ir.pop(mut stack)
+            list.push(mut post, t)
+            let _ = list.pop(mut stack)
         }
     }
     let mut order = take post
@@ -312,7 +326,7 @@ fn pr_flow(exits: List[u64]) -> Option[PrFlow] {
     }
     let mut preds: List[List[u64]] = list.with_capacity(n)
     for _ in 0u64 .. n {
-        ir.push(mut preds, ir.empty_list())
+        list.push(mut preds, ir.empty_list())
     }
     let mut headers: List[bool] = ir.empty_list()
     let mut seen: List[bool] = list.with_capacity(n)
@@ -326,7 +340,7 @@ fn pr_flow(exits: List[u64]) -> Option[PrFlow] {
                 }
                 headers[s] = true
             }
-            ir.push(mut preds[s], t)
+            list.push(mut preds[s], t)
         }
     }
     for e in 0u64 .. list.len(src) {
@@ -338,7 +352,9 @@ fn pr_flow(exits: List[u64]) -> Option[PrFlow] {
     for t in order {
         tested[t] = !exc[t] && list.len(preds[t]) == 1 && list.len(succs[preds[t][0]]) > 1
     }
+    let idom = pr_idoms_of(order, preds, n, [])
     Some(PrFlow(
+        idom: take idom,
         order: take order,
         reach: take reach,
         src: take src,
@@ -409,11 +425,31 @@ fn pr_add_term_edge_uses(b: ir.Body, exits: List[u64], mut count: List[u64]) {
     }
 }
 
-fn pr_counts_core(b: ir.Body, mut defs: List[u64], collect: bool, with_edges: bool) -> List[u64] {
+fn pr_count_address(b: ir.Body, a: ir.AddressId, mut count: List[u64]) {
+    let row = view b.addresses[int.widen(a.id)]
+    match row.base {
+        ir.ValueBase(v) => pr_read(mut count, ir.value_name(v)),
+        ir.BaseAddress(base) => pr_read(mut count, ir.address_name(b, base)),
+        _ => {}
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        match b.steps[i] {
+            ir.Index(v) | ir.Element(v) | ir.Byte(v) => pr_read(mut count, ir.value_name(v)),
+            _ => {}
+        }
+    }
+}
+
+fn pr_counts_core(
+    b: ir.Body,
+    mut defs: List[u64],
+    collect: bool,
+    with_edges: bool,
+    all_addresses: bool,
+) -> List[u64] {
     let mut count: List[u64] = ir.empty_list()
     ir.fill(mut count, ir.names(b), 0)
-    let mut uses: List[u64] = list.with_capacity(list.len(b.addresses) + list.len(b.args))
-    for inst in b.insts {
+    for inst in view b.insts {
         match inst {
             ir.Const(result: v, ..) | ir.Literal(result: v, ..) => {
                 if collect {
@@ -439,14 +475,32 @@ fn pr_counts_core(b: ir.Body, mut defs: List[u64], collect: bool, with_edges: bo
                 pr_read(mut count, ir.value_name(v))
             }
             ir.Place(address: a, ..) => {
-                ir.address_operands(b, a, mut uses)
+                pr_count_address(b, a, mut count)
                 if collect {
                     list.push(mut defs, ir.address_name(b, a))
                 }
             }
             ir.Drop(address: a, ..) => pr_read(mut count, ir.address_name(b, a)),
             ir.Tick(..) => {}
-            ir.Call(..) => ir.operands(b, inst, mut uses, mut defs),
+            ir.Call(call: c) => {
+                let row = view b.calls[int.widen(c.id)]
+                match row.callee {
+                    ir.Indirect(v) => pr_read(mut count, ir.value_name(v)),
+                    ir.Closure(a) => pr_read(mut count, ir.address_name(b, a)),
+                    ir.Direct(_) | ir.TaskEntry(_) | ir.Import(..) | ir.Runtime(_) => {}
+                }
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    match b.args[i] {
+                        ir.ByValue(v) => pr_read(mut count, ir.value_name(v)),
+                        ir.ByAddress(a) => pr_read(mut count, ir.address_name(b, a)),
+                    }
+                }
+                if collect {
+                    for i in int.widen(row.results.start) .. ir.end(row.results) {
+                        list.push(mut defs, ir.value_name(b.pool[i]))
+                    }
+                }
+            }
         }
     }
     if with_edges {
@@ -473,17 +527,16 @@ fn pr_counts_core(b: ir.Body, mut defs: List[u64], collect: bool, with_edges: bo
             pr_term_direct_uses(b, t, mut count)
         }
     }
-    for a in 0u64 .. list.len(b.addresses) {
-        ir.address_operands(b, ir.AddressId(id: ir.narrow(a)), mut uses)
-    }
-    for u in uses {
-        pr_read(mut count, u)
+    if all_addresses {
+        for a in 0u64 .. list.len(b.addresses) {
+            pr_count_address(b, ir.AddressId(id: ir.narrow(a)), mut count)
+        }
     }
     count
 }
 
 fn pr_counts(b: ir.Body, mut defs: List[u64], collect: bool) -> List[u64] {
-    pr_counts_core(b, mut defs, collect, true)
+    pr_counts_core(b, mut defs, collect, true, true)
 }
 
 fn pr_param_index(b: ir.Body, t: u64, v: ir.ValueId) -> u64 {
@@ -622,7 +675,7 @@ fn pr_clear_tests(mut w: ir.Body, f: PrFlow) {
         return
     }
     // The blocks whose constants each block takes.
-    let idom = pr_idoms(f, list.len(w.blocks))
+    let idom = view f.idom
     let mut takes: List[List[u64]] = ir.empty_list()
     for _ in w.blocks {
         ir.push(mut takes, ir.empty_list())
@@ -727,7 +780,7 @@ fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
             k += 1
         }
     }
-    let idom = pr_idoms(f, list.len(w.blocks))
+    let idom = view f.idom
     for t in decided {
         let Some((c, y, n)) = pr_test_of(w, t) else {
             continue
@@ -1108,9 +1161,7 @@ fn name_slots(mut b: ir.Body) {
     if !pr_locates(b) {
         return
     }
-    let mut defs: List[u64] = ir.empty_list()
-    let _ = pr_count(b, mut defs)
-    if !pr_single(b, take defs) {
+    if !pr_single(b, word_defs(b)) {
         return
     }
     if let Some(f) = pr_flow(pr_exits(b)) {
@@ -1392,7 +1443,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     for s in 0u64 .. list.len(good) {
         if good[s] {
             cand[s] = list.len(slots)
-            ir.push(mut slots, s)
+            list.push(mut slots, s)
         }
     }
     let m = list.len(slots)
@@ -1457,6 +1508,9 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
                     }
                 }
             }
+        }
+        if list.is_empty(f.headers) {
+            break
         }
     }
     let mut edge_preds: List[u64] = ir.empty_list()
@@ -1550,6 +1604,9 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
                 continue
             }
             let t: u64 = int.widen(w.edges[e].target.id)
+            if edge_preds[t] < 2 {
+                continue
+            }
             for c in 0u64 .. m {
                 if param[t * m + c] != PR_NONE
                     && good[slots[c]]
@@ -1574,6 +1631,9 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     while trivial {
         trivial = false
         for t in f.order {
+            if edge_preds[t] < 2 {
+                continue
+            }
             for c in 0u64 .. m {
                 let p = param[t * m + c]
                 if p == PR_NONE || pr_resolve(to, p) != p {
@@ -1603,13 +1663,17 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     let mut kept: List[List[u64]] = list.with_capacity(n)
     for t in 0u64 .. n {
         let mut ps: List[u64] = ir.empty_list()
+        if edge_preds[t] < 2 {
+            list.push(mut kept, take ps)
+            continue
+        }
         for c in 0u64 .. m {
             let p = param[t * m + c]
             if p != PR_NONE && pr_resolve(to, p) == p {
-                ir.push(mut ps, c)
+                list.push(mut ps, c)
             }
         }
-        ir.push(mut kept, take ps)
+        list.push(mut kept, take ps)
     }
     for e in 0u64 .. list.len(w.edges) {
         if f.src[e] == PR_NONE {
@@ -1623,11 +1687,11 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
         let start = list.len(w.pool)
         for i in int.widen(old.start) .. ir.end(old) {
             let v = w.pool[i]
-            ir.push(mut w.pool, v)
+            list.push(mut w.pool, v)
         }
         for c in kept[t] {
             let v = pr_resolve(to, exit[f.src[e] * m + c])
-            ir.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
+            list.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
         }
         w.edges[e]
             .args = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
@@ -1640,10 +1704,10 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
         let start = list.len(w.pool)
         for i in int.widen(old.start) .. ir.end(old) {
             let v = w.pool[i]
-            ir.push(mut w.pool, v)
+            list.push(mut w.pool, v)
         }
         for c in kept[t] {
-            ir.push(mut w.pool, ir.ValueId(id: ir.narrow(param[t * m + c])))
+            list.push(mut w.pool, ir.ValueId(id: ir.narrow(param[t * m + c])))
         }
         w.blocks[t]
             .params = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
@@ -1948,17 +2012,36 @@ fn pr_dominates(idom: List[u64], d: u64, t: u64) -> bool {
 }
 
 fn pr_idoms(f: PrFlow, n: u64) -> List[u64] {
-    pr_idoms_of(f.order, f.preds, n)
+    if n == list.len(f.idom) {
+        clone(f.idom)
+    } else {
+        pr_idoms_of(f.order, f.preds, n, [])
+    }
 }
 
-fn pr_idoms_of(order: List[u64], preds: List[List[u64]], n: u64) -> List[u64] {
-    let mut at: List[u64] = ir.empty_list()
-    ir.fill(mut at, n, PR_NONE)
-    for i in 0u64 .. list.len(order) {
-        at[order[i]] = i
+// For split dominance, every block end has the block start as its only
+// predecessor. Compute those links directly without building a second CFG.
+fn pr_idoms_of(order: List[u64], preds: List[List[u64]], n: u64, exc: List[bool]) -> List[u64] {
+    let split = !list.is_empty(exc)
+    let size = if split {
+        n * 2
+    } else {
+        n
     }
-    let mut idom: List[u64] = ir.empty_list()
-    ir.fill(mut idom, n, PR_NONE)
+    let mut at: List[u64] = []
+    list.fill(mut at, size, PR_NONE)
+    let mut idom: List[u64] = []
+    list.fill(mut idom, size, PR_NONE)
+    for i in 0u64 .. list.len(order) {
+        let t = order[i]
+        if split {
+            at[t * 2] = i * 2
+            at[t * 2 + 1] = i * 2 + 1
+            idom[t * 2 + 1] = t * 2
+        } else {
+            at[t] = i
+        }
+    }
     idom[0] = 0
     let mut moved = true
     while moved {
@@ -1968,8 +2051,21 @@ fn pr_idoms_of(order: List[u64], preds: List[List[u64]], n: u64) -> List[u64] {
                 continue
             }
             let mut best = PR_NONE
-            for p in preds[t] {
-                if idom[p] == PR_NONE {
+            let node = if split {
+                t * 2
+            } else {
+                t
+            }
+            let end = split && !exc[t]
+            for from in view preds[t] {
+                let p = if end {
+                    from * 2 + 1
+                } else if split {
+                    from * 2
+                } else {
+                    from
+                }
+                if idom[p] == PR_NONE || split && idom[from * 2] == PR_NONE {
                     continue
                 }
                 if best == PR_NONE {
@@ -1977,19 +2073,17 @@ fn pr_idoms_of(order: List[u64], preds: List[List[u64]], n: u64) -> List[u64] {
                     continue
                 }
                 let mut a = p
-                let mut b = best
-                while a != b {
-                    while at[a] > at[b] {
+                while a != best {
+                    while at[a] > at[best] {
                         a = idom[a]
                     }
-                    while at[b] > at[a] {
-                        b = idom[b]
+                    while at[best] > at[a] {
+                        best = idom[best]
                     }
                 }
-                best = a
             }
-            if best != idom[t] {
-                idom[t] = best
+            if best != idom[node] {
+                idom[node] = best
                 moved = true
             }
         }
@@ -2144,7 +2238,7 @@ fn pr_trim_into(
         return (removed, !removed)
     }
     let mut defs: List[u64] = ir.empty_list()
-    uses = pr_counts_core(w, mut defs, false, false)
+    uses = pr_counts_core(w, mut defs, false, false, true)
     let mut any_candidate = false
     for t in 1u64 .. list.len(w.blocks) {
         let ps = w.blocks[t].params
