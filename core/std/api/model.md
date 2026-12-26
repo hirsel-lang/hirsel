@@ -207,6 +207,11 @@ The format is unchanged, but the token is decoded by `std.model.replay`, not by 
 ```hirsel
 pub type Replayed = Reproduced(Failure) | NoLongerFails
 pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed
+
+pub type Trace[A] { initial: u64, steps: List[TraceStep[A]] }
+pub type TraceStep[A] { choice: u64, action: A, label: Result[String, String] }
+pub fn replay_trace[S: key, A](m: Model[S, A], b: Bounds, text: String) -> (Replayed, Trace[A])
+pub fn witness_trace[S: key, A](m: Model[S, A], b: Bounds, goal: u64, path: Path) -> Trace[A]
 ```
 
 `replay` follows the tape from its initial state regardless of `b.depth`. It evaluates
@@ -225,6 +230,22 @@ The other kinds have the same layout: `model: stuck: …; at depth D; path: …`
 `model: unwitnessed: sometimes LABEL; closed with S states`, and
 `model: handler: …; CAUSE in HANDLER at depth D; path: …`, where CAUSE is
 `task.causes_text` of the raised failure. Rendered paths are cut at 1,024 bytes with `…`.
+
+## Developer path traces
+
+`replay_trace` follows the same token as `replay` and returns its replay verdict
+alongside the chosen action sequence. `witness_trace` checks the same final-edge
+coverage condition as `witness_actions` and returns that sequence. Each step keeps
+the zero-based action choice, the concrete action, and the result of the model's
+`show` callback. A failed display is reported in `label` as `Error` and does not
+change the model verdict.
+
+These traces are an opt-in developer representation. A caller can render them as
+DOT or another format and must escape labels for that format. The trace is an
+observed path. It does not claim that omitted actions or states are impossible.
+Use the original `Outcome` to say whether exploration closed or stopped at a
+depth/state cutoff. A replay token and `report` remain the canonical failure
+reason and reproduction recipe.
 
 ## Following an action trace
 
