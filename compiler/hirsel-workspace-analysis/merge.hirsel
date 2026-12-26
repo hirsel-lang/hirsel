@@ -93,7 +93,7 @@ type Facts {
     defs: List[DefFact],
     def_at: Map[String, u64],
     files: Map[String, Bytes],
-    edges: Map[String, List[String]]
+    edges: Map[String, Map[String, bool]]
 }
 
 type Capture: key {
@@ -452,7 +452,9 @@ fn collect_facts(ws: Workspace, bindings: bool) -> Facts {
     let mut pass = check_pass()
     for item in ws.cached {
         let details = member_details(ws, item, mut pass)
-        let Some(MemberDetails(module: m, checked: Some(chk), ..)) = view details else {
+        let Some(
+            MemberDetails(module: m, checked: Some(chk), written: written, ..),
+        ) = view details else {
             continue
         }
         if !units_sorted(m) {
@@ -498,7 +500,7 @@ fn collect_facts(ws: Workspace, bindings: bool) -> Facts {
                 owner,
                 mut facts,
             )
-            collect_edges_for_fn(m, chk, fi, owner, mut facts.edges)
+            collect_edges_for_fn(m, chk, written.exprs, fi, owner, mut facts.edges)
         }
     }
     take facts
@@ -876,7 +878,29 @@ fn actual_site_line(f: Facts, b: Bound) -> u64 {
     }
 }
 
-fn classify(base: Facts, d: DefFact, side: Facts) -> DefChange {
+type RenameKey: key {
+    signature: source.api.Fact,
+    body: Bytes
+}
+
+fn rename_candidates(base: Facts, side: Facts) -> Map[RenameKey, Option[u64]] {
+    let mut added: Map[RenameKey, Option[u64]] = map.new()
+    for i in 0u64 .. list.len(side.defs) {
+        let d = view side.defs[i]
+        if !map.contains(base.def_at, d.identity) {
+            let key = RenameKey(signature: clone(d.signature), body: clone(d.body))
+            let candidate = if map.contains(added, key) {
+                None
+            } else {
+                Some(i)
+            }
+            map.insert(mut added, take key, candidate)
+        }
+    }
+    take added
+}
+
+fn classify(added: Map[RenameKey, Option[u64]], d: DefFact, side: Facts) -> DefChange {
     if let Some(i) = option.copied(map.get(side.def_at, d.identity)) {
         let s = view side.defs[i]
         let sig = s.signature != d.signature
@@ -886,21 +910,9 @@ fn classify(base: Facts, d: DefFact, side: Facts) -> DefChange {
         }
         return DefEdited(signature: sig, body: body)
     }
-    let mut found: Option[String] = None
-    let mut count = 0u64
-    for s in side.defs {
-        if option.is_some(map.get(base.def_at, s.identity)) {
-            continue
-        }
-        if s.signature == d.signature && s.body == d.body {
-            found = Some(clone(s.identity))
-            count += 1
-        }
-    }
-    if count == 1 {
-        if let Some(take to) = take found {
-            return DefRenamed(take to)
-        }
+    let key = RenameKey(signature: clone(d.signature), body: clone(d.body))
+    if let Some(Some(i)) = map.get(added, key) {
+        return DefRenamed(clone(side.defs[i].identity))
     }
     DefDeleted
 }
@@ -931,9 +943,11 @@ fn def_changes(
 ) -> List[DefDelta] {
     let mut out: List[DefDelta] = list.new()
     let mut targets: Map[String, bool] = map.new()
+    let left_added = rename_candidates(base, left)
+    let right_added = rename_candidates(base, right)
     for d in base.defs {
-        let l = classify(base, d, left)
-        let r = classify(base, d, right)
+        let l = classify(left_added, d, left)
+        let r = classify(right_added, d, right)
         if let DefRenamed(to) = view l {
             map.insert(mut targets, clone(to), true)
         }
@@ -1016,15 +1030,7 @@ fn def_changes(
                 || option.is_some(map.get(targets, d.identity)) {
                 continue
             }
-            let mut dup = false
-            for e in out {
-                if e.symbol == d.identity {
-                    dup = true
-                }
-            }
-            if dup {
-                continue
-            }
+            map.insert(mut targets, clone(d.identity), true)
             let in_left = option.is_some(map.get(left.def_at, d.identity))
             let in_right = option.is_some(map.get(right.def_at, d.identity))
             list.push(
@@ -1048,21 +1054,6 @@ fn def_changes(
     take out
 }
 
-fn change_of(changes: List[DefDelta], id: String, left: bool) -> Option[DefChange] {
-    for c in changes {
-        if c.symbol == id {
-            return Some(
-                if left {
-                    clone(c.left)
-                } else {
-                    clone(c.right)
-                },
-            )
-        }
-    }
-    None
-}
-
 fn changed_calls(
     base: Facts,
     left: Facts,
@@ -1073,6 +1064,12 @@ fn changed_calls(
     mut conflicts: List[MergeConflict],
     mut interactions: List[MergeConflict],
 ) {
+    let mut by_symbol: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(changes) {
+        if !map.contains(by_symbol, changes[i].symbol) {
+            map.insert(mut by_symbol, clone(changes[i].symbol), i)
+        }
+    }
     let mut reported: Map[String, bool] = map.new()
     for pass in 0u64 .. 2 {
         let (t, side, other, tag) = if pass == 0 {
@@ -1084,9 +1081,15 @@ fn changed_calls(
             if b.kind != FnSymbol {
                 continue
             }
-            let Some(
-                DefEdited(signature: sig, ..),
-            ) = change_of(changes, b.identity, pass == 1) else {
+            let Some(i) = option.copied(map.get(by_symbol, b.identity)) else {
+                continue
+            }
+            let change = if pass == 1 {
+                view changes[i].left
+            } else {
+                view changes[i].right
+            }
+            let DefEdited(signature: sig, ..) = change else {
                 continue
             }
             if option.is_none(carry(mut al, "\(tag)>m", t, merged, b.path, b.start)) {
@@ -1159,7 +1162,7 @@ fn impact_of(merged: Facts, changes: List[DefDelta]) -> List[String] {
         let cur = clone(queue[head])
         head += 1
         if let Some(callers) = map.get(merged.edges, cur) {
-            for c in callers {
+            for (c, _) in callers {
                 if option.is_none(map.get(seen, c)) {
                     map.insert(mut seen, clone(c), true)
                     list.push(mut queue, clone(c))
@@ -1383,7 +1386,7 @@ pub fn analyse_merge(
         if !d.test {
             continue
         }
-        if failed || unattributed > 0 || list.contains(impact, d.identity) {
+        if failed || unattributed > 0 || result.is_ok(list.binary_search(impact, d.identity)) {
             list.push(mut tests, clone(d.identity))
         }
     }
@@ -1445,8 +1448,9 @@ pub fn compare(before: Workspace, after: Workspace) -> Result[WorkspaceDelta, St
     let side = collect_facts(after, false)
     let mut definitions: List[(String, DefChange)] = []
     let mut roots: Map[String, bool] = map.new()
+    let added = rename_candidates(base, side)
     for d in base.defs {
-        let change = classify(base, d, side)
+        let change = classify(added, d, side)
         if change == DefUnchanged {
             continue
         }

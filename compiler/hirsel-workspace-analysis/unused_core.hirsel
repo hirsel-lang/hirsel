@@ -548,15 +548,6 @@ type BuiltGraph {
     trans_caps: List[u64],
 }
 
-fn push_unique_str(mut items: List[String], value: String) {
-    for item in items {
-        if item == value {
-            return
-        }
-    }
-    list.push(mut items, clone(value))
-}
-
 fn edge_propagates_liveness(node: DeclNode, role: EdgeRole) -> bool {
     match role {
         RoleFieldWrite => node.is_drop_guard || node.exempt_field,
@@ -594,22 +585,6 @@ fn is_pkg_in_scope(opts: UnusedOptions, pkg_id: String) -> bool {
         Some(sel) => sel == pkg_id,
         None => true,
     }
-}
-
-fn has_workspace_dependents(graph: UnusedGraph, pkg_id: String) -> bool {
-    let mut ws_pkgs: Map[String, bool] = map.new()
-    for p in graph.packages {
-        map.insert(mut ws_pkgs, clone(p.id), true)
-    }
-    for d in graph.deps {
-        if !d.test_only
-            && d.target_id == pkg_id
-            && d.package_id != pkg_id
-            && map.contains(ws_pkgs, d.package_id) {
-            return true
-        }
-    }
-    false
 }
 
 fn build_and_solve(graph: UnusedGraph, opts: UnusedOptions) -> BuiltGraph {
@@ -658,11 +633,9 @@ fn build_and_solve(graph: UnusedGraph, opts: UnusedOptions) -> BuiltGraph {
     }
 
     let mut pkg_in_scope: Map[String, bool] = map.new()
-    let mut pkg_map: Map[String, u64] = map.new()
     let mut any_program_or_place = false
     for i in 0u64 .. list.len(graph.packages) {
         let p = view graph.packages[i]
-        map.insert(mut pkg_map, clone(p.id), i)
         let in_scope = is_pkg_in_scope(opts, p.id)
         map.insert(mut pkg_in_scope, clone(p.id), in_scope)
         if in_scope && (p.has_program || p.has_place || !list.is_empty(p.exports)) {
@@ -670,6 +643,16 @@ fn build_and_solve(graph: UnusedGraph, opts: UnusedOptions) -> BuiltGraph {
         }
     }
 
+    let mut depended_on: Map[String, bool] = map.new()
+    if opts.workspace && !opts.library && !any_program_or_place {
+        for d in graph.deps {
+            if !d.test_only
+                && d.package_id != d.target_id
+                && map.contains(pkg_in_scope, d.package_id) {
+                map.insert(mut depended_on, clone(d.target_id), true)
+            }
+        }
+    }
     let mut pub_roots_pkg: Map[String, bool] = map.new()
     for p in graph.packages {
         let in_scope = option.unwrap_or(option.copied(map.get(pkg_in_scope, p.id)), false)
@@ -683,7 +666,7 @@ fn build_and_solve(graph: UnusedGraph, opts: UnusedOptions) -> BuiltGraph {
                 map.insert(mut pub_roots_pkg, clone(p.id), true)
             }
         } else if !any_program_or_place {
-            if !has_workspace_dependents(graph, p.id) {
+            if !map.contains(depended_on, p.id) {
                 map.insert(mut pub_roots_pkg, clone(p.id), true)
             }
         }
@@ -897,20 +880,18 @@ fn compute_dead_sccs(
         map.insert(mut node_to_local, dead_indices[i], i)
     }
 
+    let mut seen: List[u64] = list.with_capacity(m)
+    for _ in 0u64 .. m {
+        list.push(mut seen, m)
+    }
     let mut adj: List[List[u64]] = list.with_capacity(m)
     for i in 0u64 .. m {
         let u = dead_indices[i]
         let mut nexts: List[u64] = list.new()
         for e in bg.out_edges[u] {
             if let Some(local_v) = option.copied(map.get(node_to_local, e.to)) {
-                let mut dup = false
-                for ex in nexts {
-                    if ex == local_v {
-                        dup = true
-                        break
-                    }
-                }
-                if !dup {
+                if seen[local_v] != i {
+                    seen[local_v] = i
                     list.push(mut nexts, local_v)
                 }
             }
@@ -1010,6 +991,65 @@ fn dep_pkg_matches(decl_pkg: String, dep_target: String) -> bool {
     decl_pkg == dep_target || (decl_pkg == "std" && dep_target == "std@1")
 }
 
+type DepUse: plain {
+    caller: u64,
+    caps: u64
+}
+
+fn dependency_uses(graph: UnusedGraph, bg: BuiltGraph) -> Map[(String, String), List[DepUse]] {
+    let mut uses: Map[(String, String), List[DepUse]] = map.new()
+    for dep in graph.deps {
+        map.insert(mut uses, (clone(dep.package_id), clone(dep.target_id)), [])
+    }
+    for g in graph.grants {
+        if g.scope == "dependency" {
+            if let Some(target) = view g.target_id {
+                map.insert(mut uses, (clone(g.package_id), clone(target)), [])
+            }
+        }
+    }
+    if map.is_empty(uses) {
+        return take uses
+    }
+    for u in 0u64 .. list.len(graph.decls) {
+        let pkg = view graph.decls[u].package_id
+        for e in bg.out_edges[u] {
+            let target = view graph.decls[e.to].package_id
+            let caps = if edge_propagates_caps(e.role) {
+                bg.trans_caps[e.to]
+            } else {
+                0u64
+            }
+            record_dep_use(mut uses, pkg, target, u, caps)
+            if target == "std" {
+                record_dep_use(mut uses, pkg, "std@1", u, caps)
+            }
+        }
+    }
+    take uses
+}
+
+fn record_dep_use(
+    mut uses: Map[(String, String), List[DepUse]],
+    pkg: String,
+    target: String,
+    caller: u64,
+    caps: u64,
+) {
+    let _ = map.update(
+        mut uses,
+        (clone(pkg), clone(target)),
+        scoped fn(mut rows: List[DepUse]) {
+            let n = list.len(rows)
+            if n > 0 && rows[n - 1].caller == caller {
+                rows[n - 1].caps = rows[n - 1].caps | caps
+            } else {
+                list.push(mut rows, DepUse(caller: caller, caps: caps))
+            }
+        },
+    )
+}
+
 fn compute_unlocked_set(
     bg: BuiltGraph,
     dead_set: Map[u64, bool],
@@ -1091,132 +1131,76 @@ fn package_reached_caps(
 }
 
 fn sort_unused_items(mut items: List[UnusedItem]) {
-    let n = list.len(items)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 {
-            let swap = match order.compare(items[j - 1].id, items[j].id) {
-                Greater => true,
-                Less | Equal => false,
-            }
-            if !swap {
-                break
-            }
-            let tmp = clone(items[j - 1])
-            items[j - 1] = clone(items[j])
-            items[j] = take tmp
-            j -= 1
-        }
-    }
+    list.sort_stable(
+        mut items,
+        scoped fn(a: UnusedItem, b: UnusedItem) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
 }
 
 fn sort_dead_sccs(mut sccs: List[DeadScc]) {
-    let n = list.len(sccs)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 {
-            let a = view sccs[j - 1]
-            let b = view sccs[j]
-            let swap = if a.unlocked_loc != b.unlocked_loc {
-                a.unlocked_loc < b.unlocked_loc
-            } else if a.unlocked_items != b.unlocked_items {
-                a.unlocked_items < b.unlocked_items
-            } else if a.direct_loc != b.direct_loc {
-                a.direct_loc < b.direct_loc
-            } else {
-                let am = if list.is_empty(a.members) {
-                    ""
-                } else {
-                    clone(a.members[0])
-                }
-                let bm = if list.is_empty(b.members) {
-                    ""
-                } else {
-                    clone(b.members[0])
-                }
-                match order.compare(am, bm) {
-                    Greater => true,
-                    Less | Equal => false,
-                }
+    list.sort_stable(
+        mut sccs,
+        scoped fn(a: DeadScc, b: DeadScc) -> Order {
+            if a.unlocked_loc != b.unlocked_loc {
+                return order.compare(b.unlocked_loc, a.unlocked_loc)
             }
-            if !swap {
-                break
+            if a.unlocked_items != b.unlocked_items {
+                return order.compare(b.unlocked_items, a.unlocked_items)
             }
-            let tmp = clone(sccs[j - 1])
-            sccs[j - 1] = clone(sccs[j])
-            sccs[j] = take tmp
-            j -= 1
-        }
-    }
+            if a.direct_loc != b.direct_loc {
+                return order.compare(b.direct_loc, a.direct_loc)
+            }
+            if list.is_empty(a.members) {
+                if list.is_empty(b.members) {
+                    return Equal
+                }
+                return order.compare("", b.members[0])
+            }
+            if list.is_empty(b.members) {
+                return order.compare(a.members[0], "")
+            }
+            order.compare(a.members[0], b.members[0])
+        },
+    )
 }
 
 fn sort_redundant_pubs(mut items: List[RedundantPub]) {
-    let n = list.len(items)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 {
-            let swap = match order.compare(items[j - 1].id, items[j].id) {
-                Greater => true,
-                Less | Equal => false,
-            }
-            if !swap {
-                break
-            }
-            let tmp = clone(items[j - 1])
-            items[j - 1] = clone(items[j])
-            items[j] = take tmp
-            j -= 1
-        }
-    }
+    list.sort_stable(
+        mut items,
+        scoped fn(a: RedundantPub, b: RedundantPub) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
 }
 
 fn sort_unused_deps(mut items: List[UnusedDep]) {
-    let n = list.len(items)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 {
-            let a = view items[j - 1]
-            let b = view items[j]
-            let swap = match order.compare(a.package_id, b.package_id) {
-                Greater => true,
-                Equal => match order.compare(a.alias, b.alias) {
-                    Greater => true,
-                    Less | Equal => false,
-                },
-                Less => false,
+    list.sort_stable(
+        mut items,
+        scoped fn(a: UnusedDep, b: UnusedDep) -> Order {
+            if a.package_id != b.package_id {
+                return order.compare(a.package_id, b.package_id)
             }
-            if !swap {
-                break
-            }
-            let tmp = clone(items[j - 1])
-            items[j - 1] = clone(items[j])
-            items[j] = take tmp
-            j -= 1
-        }
-    }
+            order.compare(a.alias, b.alias)
+        },
+    )
 }
 
 fn sort_unused_grants(mut items: List[UnusedGrant]) {
-    let n = list.len(items)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 {
-            let a = view items[j - 1]
-            let b = view items[j]
-            let ka = "\(a.package_id)|\(a.scope)|\(option.unwrap_or(clone(a.target_alias), ""))|\(a.cap_name)"
-            let kb = "\(b.package_id)|\(b.scope)|\(option.unwrap_or(clone(b.target_alias), ""))|\(b.cap_name)"
-            let swap = match order.compare(ka, kb) {
-                Greater => true,
-                Less | Equal => false,
-            }
-            if !swap {
-                break
-            }
-            let tmp = clone(items[j - 1])
-            items[j - 1] = clone(items[j])
-            items[j] = take tmp
-            j -= 1
-        }
+    let mut keyed: List[(String, UnusedGrant)] = list.with_capacity(list.len(items))
+    for take grant in replace(mut items, list.new()) {
+        let key = "\(grant.package_id)|\(grant.scope)|\(option.unwrap_or(clone(grant.target_alias), ""))|\(grant.cap_name)"
+        list.push(mut keyed, (take key, take grant))
+    }
+    list.sort_stable(
+        mut keyed,
+        scoped fn(a: (String, UnusedGrant), b: (String, UnusedGrant)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    for take (_, grant) in take keyed {
+        list.push(mut items, take grant)
     }
 }
 
@@ -1337,23 +1321,37 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
     let (raw_sccs, raw_node_scc) = compute_dead_sccs(graph, bg, dead_indices)
 
     let mut unused_grants: List[UnusedGrant] = list.new()
+    let uses = dependency_uses(graph, bg)
     let mut pkg_prod_caps: Map[String, u64] = map.new()
     let mut pkg_test_caps: Map[String, u64] = map.new()
-    for p in graph.packages {
-        if option.unwrap_or(option.copied(map.get(bg.pkg_in_scope, p.id)), false) {
-            map.insert(
-                mut pkg_prod_caps,
-                clone(p.id),
-                package_reached_caps(graph, bg, p.id, PROV_LIVE_NON_TEST),
-            )
-            map.insert(
-                mut pkg_test_caps,
-                clone(p.id),
-                package_reached_caps(graph, bg, p.id, PROV_TEST),
+    let mut public_caps: Map[String, u64] = map.new()
+    let mut dead_by_pkg: Map[String, List[u64]] = map.new()
+    if !list.is_empty(graph.grants) {
+        for idx in dead_indices {
+            map.update_or_insert(
+                mut dead_by_pkg,
+                clone(graph.decls[idx].package_id),
+                [],
+                fn(mut rows: List[u64]) {
+                    list.push(mut rows, idx)
+                },
             )
         }
+        for i in 0u64 .. n {
+            let d = view graph.decls[i]
+            if d.visibility == VIS_PUBLIC && d.kind == FnDecl {
+                let caps = bg.trans_caps[i]
+                map.update_or_insert(
+                    mut public_caps,
+                    clone(d.package_id),
+                    0u64,
+                    fn(mut acc: u64) {
+                        acc = acc | caps
+                    },
+                )
+            }
+        }
     }
-
     let mut grant_dead_holder_indices: List[List[u64]] = list.new()
     for g in graph.grants {
         if !option.unwrap_or(option.copied(map.get(bg.pkg_in_scope, g.package_id)), false) {
@@ -1362,7 +1360,22 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
         if g.scope == "tests" && !opts.include_tests {
             continue
         }
+        if (g.scope == "program" || g.scope == "tests")
+            && !map.contains(pkg_test_caps, g.package_id) {
+            map.insert(
+                mut pkg_test_caps,
+                clone(g.package_id),
+                package_reached_caps(graph, bg, g.package_id, PROV_TEST),
+            )
+        }
         if g.scope == "program" {
+            if !map.contains(pkg_prod_caps, g.package_id) {
+                map.insert(
+                    mut pkg_prod_caps,
+                    clone(g.package_id),
+                    package_reached_caps(graph, bg, g.package_id, PROV_LIVE_NON_TEST),
+                )
+            }
             let live_caps = option.unwrap_or(
                 option.copied(map.get(pkg_prod_caps, g.package_id)),
                 0u64,
@@ -1376,11 +1389,12 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
             )
             let mut holders: List[String] = list.new()
             let mut holder_idxs: List[u64] = list.new()
-            for idx in dead_indices {
-                if graph.decls[idx].package_id == g.package_id
-                    && (bg.trans_caps[idx] & g.cap_bit) != 0 {
-                    list.push(mut holders, clone(graph.decls[idx].id))
-                    list.push(mut holder_idxs, idx)
+            if let Some(indices) = map.get(dead_by_pkg, g.package_id) {
+                for idx in indices {
+                    if (bg.trans_caps[idx] & g.cap_bit) != 0 {
+                        list.push(mut holders, clone(graph.decls[idx].id))
+                        list.push(mut holder_idxs, idx)
+                    }
                 }
             }
             list.sort_ordered(mut holders)
@@ -1414,12 +1428,12 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
             }
             let mut holders: List[String] = list.new()
             let mut holder_idxs: List[u64] = list.new()
-            for idx in dead_indices {
-                if graph.decls[idx].package_id == g.package_id
-                    && graph.decls[idx].is_test_unit
-                    && (bg.trans_caps[idx] & g.cap_bit) != 0 {
-                    list.push(mut holders, clone(graph.decls[idx].id))
-                    list.push(mut holder_idxs, idx)
+            if let Some(indices) = map.get(dead_by_pkg, g.package_id) {
+                for idx in indices {
+                    if graph.decls[idx].is_test_unit && (bg.trans_caps[idx] & g.cap_bit) != 0 {
+                        list.push(mut holders, clone(graph.decls[idx].id))
+                        list.push(mut holder_idxs, idx)
+                    }
                 }
             }
             list.sort_ordered(mut holders)
@@ -1449,49 +1463,35 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
             let mut test_hit = false
             let mut holders: List[String] = list.new()
             let mut holder_idxs: List[u64] = list.new()
-            for u in 0u64 .. n {
-                if graph.decls[u].package_id != g.package_id {
-                    continue
-                }
-                let mut calls_cap_in_target = false
-                for e in bg.out_edges[u] {
-                    if !edge_propagates_caps(e.role) {
+            if let Some(rows) = map.get(uses, (clone(g.package_id), clone(target_pkg))) {
+                for row in rows {
+                    if (row.caps & g.cap_bit) == 0 {
                         continue
                     }
-                    if dep_pkg_matches(graph.decls[e.to].package_id, target_pkg)
-                        && (bg.trans_caps[e.to] & g.cap_bit) != 0 {
-                        calls_cap_in_target = true
+                    let u = row.caller
+                    if !graph.decls[u].is_test_unit && (bg.prov[u] & PROV_LIVE_NON_TEST) != 0 {
+                        live_hit = true
                         break
+                    } else if (bg.prov[u] & PROV_TEST) != 0 {
+                        test_hit = true
+                    } else if map.contains(dead_set, u) {
+                        list.push(mut holders, clone(graph.decls[u].id))
+                        list.push(mut holder_idxs, u)
                     }
-                }
-                if !calls_cap_in_target {
-                    continue
-                }
-                if !graph.decls[u].is_test_unit && (bg.prov[u] & PROV_LIVE_NON_TEST) != 0 {
-                    live_hit = true
-                    break
-                } else if (bg.prov[u] & PROV_TEST) != 0 {
-                    test_hit = true
-                } else if map.contains(dead_set, u) {
-                    push_unique_str(mut holders, clone(graph.decls[u].id))
-                    list.push(mut holder_idxs, u)
                 }
             }
             if !live_hit && list.is_empty(holders) && !test_hit {
-                for v in 0u64 .. n {
-                    if dep_pkg_matches(graph.decls[v].package_id, target_pkg)
-                        && (bg.trans_caps[v] & g.cap_bit) != 0
-                        && graph.decls[v].visibility == VIS_PUBLIC
-                        && graph.decls[v].kind == FnDecl {
-                        live_hit = true
-                        break
-                    }
+                let mut caps = map.get_or(public_caps, target_pkg, 0u64)
+                if target_pkg == "std@1" {
+                    caps = caps | map.get_or(public_caps, "std", 0u64)
                 }
+                live_hit = (caps & g.cap_bit) != 0
             }
             if live_hit {
                 continue
             }
             list.sort_ordered(mut holders)
+            list.dedup(mut holders)
             let status = if !list.is_empty(holders) {
                 GrantDeadCodeOnly
             } else if test_hit {
@@ -1515,6 +1515,20 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
         }
     }
 
+    let mut by_first_holder: Map[u64, List[u64]] = map.new()
+    for gi in 0u64 .. list.len(unused_grants) {
+        let holders = view grant_dead_holder_indices[gi]
+        if unused_grants[gi].status == GrantDeadCodeOnly && !list.is_empty(holders) {
+            map.update_or_insert(
+                mut by_first_holder,
+                holders[0],
+                [],
+                fn(mut grants: List[u64]) {
+                    list.push(mut grants, gi)
+                },
+            )
+        }
+    }
     let mut dead_sccs: List[DeadScc] = list.new()
     for si in 0u64 .. list.len(raw_sccs) {
         let comp = view raw_sccs[si]
@@ -1527,33 +1541,29 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
         }
         list.sort_ordered(mut members)
         let unlocked = compute_unlocked_set(bg, dead_set, comp)
-        let mut unlocked_items = 0u64
+        let unlocked_items = map.len(unlocked)
         let mut unlocked_loc = 0u64
-        for (uidx, _) in unlocked {
-            unlocked_items += 1
-            unlocked_loc += graph.decls[uidx].loc
-        }
         let mut elim: List[String] = list.new()
-        for gi in 0u64 .. list.len(unused_grants) {
-            if unused_grants[gi].status != GrantDeadCodeOnly {
+        for (uidx, _) in unlocked {
+            unlocked_loc += graph.decls[uidx].loc
+            let Some(grants) = map.get(by_first_holder, uidx) else {
                 continue
             }
-            let holders = view grant_dead_holder_indices[gi]
-            if list.is_empty(holders) {
-                continue
-            }
-            let mut all_covered = true
-            for h in holders {
-                if !map.contains(unlocked, h) {
-                    all_covered = false
-                    break
+            for gi in grants {
+                let mut all_covered = true
+                for h in grant_dead_holder_indices[gi] {
+                    if !map.contains(unlocked, h) {
+                        all_covered = false
+                        break
+                    }
                 }
-            }
-            if all_covered {
-                push_unique_str(mut elim, clone(unused_grants[gi].cap_name))
+                if all_covered {
+                    list.push(mut elim, clone(unused_grants[gi].cap_name))
+                }
             }
         }
         list.sort_ordered(mut elim)
+        list.dedup(mut elim)
         list.push(
             mut dead_sccs,
             DeadScc(
@@ -1806,30 +1816,21 @@ pub fn analyze(graph: UnusedGraph, opts: UnusedOptions) -> UnusedReport {
         let mut prod_live_hit = false
         let mut test_hit = false
         let mut dead_refs: List[String] = list.new()
-        for u in 0u64 .. n {
-            if graph.decls[u].package_id != dep.package_id {
-                continue
-            }
-            let mut touches_dep = false
-            for e in bg.out_edges[u] {
-                if dep_pkg_matches(graph.decls[e.to].package_id, dep.target_id) {
-                    touches_dep = true
+        if let Some(rows) = map.get(uses, (clone(dep.package_id), clone(dep.target_id))) {
+            for row in rows {
+                let u = row.caller
+                if !graph.decls[u].is_test_unit && (bg.prov[u] & PROV_LIVE_NON_TEST) != 0 {
+                    prod_live_hit = true
                     break
+                } else if (bg.prov[u] & PROV_TEST) != 0 {
+                    test_hit = true
+                } else if map.contains(dead_set, u) {
+                    list.push(mut dead_refs, clone(graph.decls[u].id))
                 }
-            }
-            if !touches_dep {
-                continue
-            }
-            if !graph.decls[u].is_test_unit && (bg.prov[u] & PROV_LIVE_NON_TEST) != 0 {
-                prod_live_hit = true
-                break
-            } else if (bg.prov[u] & PROV_TEST) != 0 {
-                test_hit = true
-            } else if map.contains(dead_set, u) {
-                push_unique_str(mut dead_refs, clone(graph.decls[u].id))
             }
         }
         list.sort_ordered(mut dead_refs)
+        list.dedup(mut dead_refs)
         if !dep.test_only {
             if prod_live_hit {
                 continue
@@ -1949,31 +1950,17 @@ fn resolve_target_idx(graph: UnusedGraph, query: String) -> (Option[u64], List[S
 }
 
 fn sort_edges_for_bfs(graph: UnusedGraph, mut edges: List[IndexedEdge]) {
-    let n = list.len(edges)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 {
-            let a = view edges[j - 1]
-            let b = view edges[j]
+    list.sort_stable(
+        mut edges,
+        scoped fn(a: IndexedEdge, b: IndexedEdge) -> Order {
             let pa = role_priority(a.role)
             let pb = role_priority(b.role)
-            let swap = if pa != pb {
-                pa > pb
-            } else {
-                match order.compare(graph.decls[a.to].id, graph.decls[b.to].id) {
-                    Greater => true,
-                    Less | Equal => false,
-                }
+            if pa != pb {
+                return order.compare(pa, pb)
             }
-            if !swap {
-                break
-            }
-            let tmp = clone(edges[j - 1])
-            edges[j - 1] = clone(edges[j])
-            edges[j] = take tmp
-            j -= 1
-        }
-    }
+            order.compare(graph.decls[a.to].id, graph.decls[b.to].id)
+        },
+    )
 }
 
 fn shortest_path_from_seeds(
@@ -2004,26 +1991,12 @@ fn shortest_path_from_seeds(
     }
 
     let mut sorted_seeds = clone(seeds)
-    let sn = list.len(sorted_seeds)
-    for i in 1u64 .. sn {
-        let mut j = i
-        while j > 0 {
-            let swap = match order.compare(
-                graph.decls[sorted_seeds[j - 1]].id,
-                graph.decls[sorted_seeds[j]].id,
-            ) {
-                Greater => true,
-                Less | Equal => false,
-            }
-            if !swap {
-                break
-            }
-            let tmp = sorted_seeds[j - 1]
-            sorted_seeds[j - 1] = sorted_seeds[j]
-            sorted_seeds[j] = tmp
-            j -= 1
-        }
-    }
+    list.sort_stable(
+        mut sorted_seeds,
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(graph.decls[a].id, graph.decls[b].id)
+        },
+    )
 
     let mut queue: List[u64] = list.new()
     for s in sorted_seeds {
@@ -2233,11 +2206,12 @@ pub fn why_dead(graph: UnusedGraph, opts: UnusedOptions, query: String) -> WhyDe
     for r in bg.roots {
         if let Some(ridx) = option.copied(map.get(bg.id_to_idx, r.id)) {
             if graph.decls[ridx].package_id == pkg && (r.provenance & PROV_LIVE_NON_TEST) != 0 {
-                push_unique_str(mut active_roots, "\(r.id) (\(r.reason))")
+                list.push(mut active_roots, "\(r.id) (\(r.reason))")
             }
         }
     }
     list.sort_ordered(mut active_roots)
+    list.dedup(mut active_roots)
 
     let mut dead_callers: List[String] = list.new()
     let mut test_callers: List[String] = list.new()
@@ -2246,13 +2220,15 @@ pub fn why_dead(graph: UnusedGraph, opts: UnusedOptions, query: String) -> WhyDe
         if (bg.prov[inc.from] & PROV_LIVE_NON_TEST) != 0 {
             continue
         } else if (bg.prov[inc.from] & PROV_TEST) != 0 {
-            push_unique_str(mut test_callers, cid)
+            list.push(mut test_callers, take cid)
         } else {
-            push_unique_str(mut dead_callers, cid)
+            list.push(mut dead_callers, take cid)
         }
     }
     list.sort_ordered(mut dead_callers)
+    list.dedup(mut dead_callers)
     list.sort_ordered(mut test_callers)
+    list.dedup(mut test_callers)
 
     for item in report.dead_items {
         if item.id == target_id {
@@ -2355,11 +2331,12 @@ pub fn why_grant(graph: UnusedGraph, opts: UnusedOptions, query: String) -> WhyG
                     false,
                 )
                 && bg.prov[i] == PROV_NONE {
-                push_unique_str(mut dead_holders, clone(graph.decls[i].id))
+                list.push(mut dead_holders, clone(graph.decls[i].id))
             }
         }
     }
     list.sort_ordered(mut dead_holders)
+    list.dedup(mut dead_holders)
 
     let mut witnesses: List[GrantWitness] = list.new()
     let mut matched_decl = false

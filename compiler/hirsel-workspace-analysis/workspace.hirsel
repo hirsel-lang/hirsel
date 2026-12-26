@@ -19,6 +19,7 @@ type MemberCapture {
 }
 
 type CheckPass {
+    files: Map[String, (u64, u64)],
     sources: hcompiler.check.SourceReads,
     session: hcompiler.check.Session,
     stats: WorkStats
@@ -26,13 +27,22 @@ type CheckPass {
 
 fn check_pass() -> CheckPass {
     CheckPass(
+        files: map.new(),
         sources: hcompiler.check.source_reads(true),
         session: hcompiler.check.session(),
         stats: WorkStats(body_checks: 0, body_hits: 0),
     )
 }
 
+type WrittenRows: plain {
+    functions: u64,
+    stmts: u64,
+    patterns: u64,
+    exprs: u64
+}
+
 type MemberDetails {
+    written: WrittenRows,
     module: source.syntax.Module,
     checked: Option[hcompiler.check.Checked],
     rows: List[DiagnosticRow]
@@ -315,7 +325,26 @@ fn capture_error(
     manifest_error_member(directory, why)
 }
 
+fn index_files(snap: WorkspaceSnapshot, single: bool) -> Map[String, (u64, u64)] {
+    let mut files: Map[String, (u64, u64)] = map.new()
+    for i in 0u64 .. list.len(snap.members) {
+        let m = view snap.members[i]
+        for j in 0u64 .. list.len(m.files) {
+            let path = if single {
+                clone(m.files[j].path)
+            } else {
+                "\(m.directory)/\(m.files[j].path)"
+            }
+            if !map.contains(files, path) {
+                map.insert(mut files, take path, (i, j))
+            }
+        }
+    }
+    take files
+}
+
 fn member_input(
+    mut files: Map[String, (u64, u64)],
     ws: Workspace,
     snap: WorkspaceSnapshot,
     member_dir: String,
@@ -326,6 +355,9 @@ fn member_input(
     test_lock_bytes: Bytes,
 ) -> Result[(Bytes, hcompiler.check.MemberInput), CachedMember] {
     let test_mode = snap.include_tests
+    if map.is_empty(files) {
+        files = index_files(snap, is_single_root)
+    }
     let mut cap: Bytes = list.new()
     record_capture_file(mut cap, "hirsel.hdata", root_manifest_bytes)
     let mut issue: Option[hcompiler.check.ManifestIssue] = None
@@ -348,25 +380,11 @@ fn member_input(
     for wanted in plan1.paths {
         if wanted == "hirsel.lock" {
             record_capture_file(mut cap, "hirsel.lock", lock_bytes)
-        } else if is_single_root {
-            let Some(take data) = find_member_file(snap.members[0].files, wanted) else {
-                return Error(manifest_error_member(member_dir, "missing \(wanted)"))
-            }
-            record_capture_file(mut cap, wanted, data)
         } else {
-            let mut found: Option[Bytes] = None
-            for m in snap.members {
-                if let Some(inner) = strip_prefix_dir(wanted, m.directory) {
-                    found = find_member_file(m.files, inner)
-                    if option.is_some(view found) {
-                        break
-                    }
-                }
-            }
-            let Some(take data) = take found else {
+            let Some((i, j)) = option.copied(map.get(files, wanted)) else {
                 return Error(manifest_error_member(member_dir, "missing \(wanted)"))
             }
-            record_capture_file(mut cap, wanted, data)
+            record_capture_file(mut cap, wanted, snap.members[i].files[j].content)
         }
     }
     let plan2 = match hcompiler.check.capture_located(
@@ -388,23 +406,10 @@ fn member_input(
             record_capture_file(mut cap, "hirsel.test.lock", test_lock_bytes)
             continue
         }
-        let mut found: Option[Bytes] = None
-        if is_single_root {
-            found = find_member_file(snap.members[0].files, wanted)
-        } else {
-            for m in snap.members {
-                if let Some(inner) = strip_prefix_dir(wanted, m.directory) {
-                    found = find_member_file(m.files, inner)
-                    if option.is_some(view found) {
-                        break
-                    }
-                }
-            }
-        }
-        let Some(take data) = take found else {
+        let Some((i, j)) = option.copied(map.get(files, wanted)) else {
             return Error(manifest_error_member(member_dir, "missing \(wanted)"))
         }
-        record_capture_file(mut cap, wanted, data)
+        record_capture_file(mut cap, wanted, snap.members[i].files[j].content)
     }
     let needed_published = select_published_closure(plan2.archives, ws.archives)
     for a in needed_published {
@@ -462,6 +467,7 @@ fn check_single_member(
         take cap,
         take input,
     ) = match member_input(
+        mut pass.files,
         ws,
         snap,
         member_dir,
@@ -655,6 +661,12 @@ fn inspect_input(
     capture_dir: String,
     is_single_root: bool,
 ) -> MemberDetails {
+    let written = WrittenRows(
+        functions: list.len(m.functions),
+        stmts: list.len(m.stmts),
+        patterns: list.len(m.patterns),
+        exprs: source.syntax.expr_count(m),
+    )
     let Inspection(
         tree: take inspected,
         functions: declared,
@@ -665,6 +677,7 @@ fn inspect_input(
     ) = inspect_member(mut pass.session, take m, entry)
     let mut m_inspect = take inspected
     let mut rows: List[DiagnosticRow] = list.new()
+    let mut seen: Map[(String, String, u64, u64, String), bool] = map.new()
     let mut cached_checked = take whole
     let mut refused_fns: List[bool] = list.new()
     for _ in 0u64 .. declared {
@@ -690,17 +703,19 @@ fn inspect_input(
                         refused_fns[fi] = true
                     }
                 }
-                append_refusal_unique(m_inspect, is_single_root, mut rows, r)
+                record_refusal(m_inspect, is_single_root, mut rows, mut seen, r)
             }
         },
         Error(r) => {
             stopped_at = Some(r.span)
-            append_refusal_unique(m_inspect, is_single_root, mut rows, r)
+            record_refusal(m_inspect, is_single_root, mut rows, mut seen, r)
         },
     }
     if let Some(r) = view refused_entry {
-        if !project_manifest_finding(cap, member_dir, mut rows, r) {
-            append_refusal_unique(m_inspect, is_single_root, mut rows, r)
+        if project_manifest_finding(cap, member_dir, mut rows, r) {
+            map.insert(mut seen, diagnostic_key(rows[list.len(rows) - 1]), true)
+        } else {
+            record_refusal(m_inspect, is_single_root, mut rows, mut seen, r)
         }
     }
     if !accepted {
@@ -710,12 +725,17 @@ fn inspect_input(
         ) = recover_partial_checked(mut pass.session, mut m_inspect, mut refused_fns, stopped_at) {
             let Partial(checked: take chk, refusals: take extras, ..) = take partial
             for er in extras {
-                append_refusal_unique(m_inspect, is_single_root, mut rows, er)
+                record_refusal(m_inspect, is_single_root, mut rows, mut seen, er)
             }
             cached_checked = Some(take chk)
         }
     }
-    MemberDetails(module: take m_inspect, checked: take cached_checked, rows: take rows)
+    MemberDetails(
+        written: written,
+        module: take m_inspect,
+        checked: take cached_checked,
+        rows: take rows,
+    )
 }
 
 fn read_cached(
@@ -729,6 +749,7 @@ fn read_cached(
     let Ok(
         (take cap, take input),
     ) = member_input(
+        mut pass.files,
         ws,
         ws.snapshot,
         item.directory,

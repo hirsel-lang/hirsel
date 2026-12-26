@@ -100,6 +100,38 @@ fn hash_file(mut hash: std.sha256.Sha256, path: String, data: Bytes) {
     hash_field(mut hash, data)
 }
 
+fn sorted_file_indices(files: List[WorkspaceFile]) -> List[u64] {
+    let mut first: Map[String, u64] = map.new()
+    let mut indices: List[u64] = list.with_capacity(list.len(files))
+    for i in 0u64 .. list.len(files) {
+        let index = match option.copied(map.get(first, files[i].path)) {
+            Some(j) => j,
+            None => {
+                map.insert(mut first, clone(files[i].path), i)
+                i
+            },
+        }
+        list.push(mut indices, index)
+    }
+    list.sort_stable(
+        mut indices,
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(files[a].path, files[b].path)
+        },
+    )
+    take indices
+}
+
+fn member_indices(snap: WorkspaceSnapshot) -> Map[String, u64] {
+    let mut first: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(snap.members) {
+        if !map.contains(first, snap.members[i].directory) {
+            map.insert(mut first, clone(snap.members[i].directory), i)
+        }
+    }
+    take first
+}
+
 fn snapshot_hash(snap: WorkspaceSnapshot, tests: bool) -> String {
     let mut hash = std.sha256.start()
     std.sha256.add(
@@ -123,27 +155,27 @@ fn snapshot_hash(snap: WorkspaceSnapshot, tests: bool) -> String {
     if let Some(tl) = view snap.root_test_lock {
         hash_file(mut hash, "hirsel.test.lock", tl)
     }
-    let mut dirs: List[String] = list.new()
-    for m in snap.members {
-        list.push(mut dirs, clone(m.directory))
+    let mut dirs: List[String] = []
+    let mut members: Map[String, List[u64]] = map.new()
+    for i in 0u64 .. list.len(snap.members) {
+        let dir = view snap.members[i].directory
+        list.push(mut dirs, clone(dir))
+        map.update_or_insert(
+            mut members,
+            clone(dir),
+            [],
+            fn(mut indices: List[u64]) {
+                list.push(mut indices, i)
+            },
+        )
     }
     list.sort_ordered(mut dirs)
     for dir in dirs {
-        for m in snap.members {
-            if m.directory != dir {
-                continue
-            }
-            let mut paths: List[String] = list.new()
-            for f in m.files {
-                list.push(mut paths, clone(f.path))
-            }
-            list.sort_ordered(mut paths)
-            for path in paths {
-                for f in m.files {
-                    if f.path == path {
-                        hash_file(mut hash, "\(dir)/\(path)", f.content)
-                        break
-                    }
+        if let Some(indices) = map.get(members, dir) {
+            for i in indices {
+                let files = view snap.members[i].files
+                for j in sorted_file_indices(files) {
+                    hash_file(mut hash, "\(dir)/\(files[j].path)", files[j].content)
                 }
             }
         }
@@ -271,7 +303,7 @@ pub fn synthesize_member_lock_with_toolchains(
     synthesize_member_lock(metas, include_tests, combined_archive_pool(published, toolchains))
 }
 
-fn enqueue_archive(mut pending: List[String], mut seen: Map[String, bool], id: String) {
+fn push_unique_str(mut pending: List[String], mut seen: Map[String, bool], id: String) {
     if !map.contains(seen, id) {
         map.insert(mut seen, clone(id), true)
         list.push(mut pending, clone(id))
@@ -293,6 +325,7 @@ pub fn synthesize_member_lock(
     let mut rows: List[source.lock.LockRow] = []
     for row in metas {
         let mut edges: List[String] = []
+        let mut edge_set: Map[String, bool] = map.new()
         for e in row.edges {
             if e.test_only && !include_tests || e.kind == OpenDep {
                 continue
@@ -305,9 +338,9 @@ pub fn synthesize_member_lock(
                 }
             }
             if e.kind == ToolchainDep || e.kind == PublishedDep {
-                enqueue_archive(mut pending, mut seen, e.id)
+                push_unique_str(mut pending, mut seen, e.id)
             }
-            push_unique_str(mut edges, e.id)
+            push_unique_str(mut edges, mut edge_set, e.id)
         }
         if let Error(_) = source.lock.sort_ids(mut edges) {
             return []
@@ -327,6 +360,7 @@ pub fn synthesize_member_lock(
     }
     while let Some(take id) = list.pop(mut pending) {
         let mut edges: List[String] = []
+        let mut edge_set: Map[String, bool] = map.new()
         let mut kind = source.lock.Toolchain
         let mut version = ""
         let mut root: Option[Inline[u8, 32]] = None
@@ -340,8 +374,8 @@ pub fn synthesize_member_lock(
                 root = source.lock.parse_root_str(a.root)
             }
             for (_, target) in a.aliases {
-                enqueue_archive(mut pending, mut seen, target)
-                push_unique_str(mut edges, target)
+                push_unique_str(mut pending, mut seen, target)
+                push_unique_str(mut edges, mut edge_set, target)
             }
             if let Error(_) = source.lock.sort_ids(mut edges) {
                 return []
@@ -401,7 +435,8 @@ pub fn lock_matches_metas(
     if pn.kind != source.hdata.LIST {
         return false
     }
-    let mut lock_members: List[(String, String, String)] = list.new()
+    let mut lock_members: Map[(String, String, String), bool] = map.new()
+    let mut count = 0u64
     for i in 0u32 .. pn.count {
         let pair = source.hdata.child(doc, pkgs_node, i)
         let pair_n = source.hdata.node(doc, pair)
@@ -428,10 +463,11 @@ pub fn lock_matches_metas(
             let Ok(take dir) = cfg_text(doc, dir_node) else {
                 return false
             }
-            list.push(mut lock_members, (take pkg_id, take ver, take dir))
+            map.insert(mut lock_members, (take pkg_id, take ver, take dir), true)
+            count += 1
         }
     }
-    if list.len(lock_members) != list.len(metas) {
+    if count != list.len(metas) {
         return false
     }
     for meta in metas {
@@ -440,14 +476,7 @@ pub fn lock_matches_metas(
         } else {
             clone(meta.dir)
         }
-        let mut matched = false
-        for (lid, lver, ldir) in lock_members {
-            if lid == meta.id && lver == meta.version && ldir == want_dir {
-                matched = true
-                break
-            }
-        }
-        if !matched {
+        if !map.contains(lock_members, (clone(meta.id), clone(meta.version), take want_dir)) {
             return false
         }
     }
@@ -877,17 +906,16 @@ pub fn resolve_expr_fn(
             let mut cur = b
             let mut root_alias = string.new()
             for _ in 0u64 .. 8u64 {
-                match source.syntax.expr(m, cur) {
-                    Name(token: t) => {
-                        root_alias = tok_text_p(m, t)
-                        break
-                    },
-                    Field(base: inner, name: seg_tok) => {
-                        list.push(mut segs, tok_text_p(m, seg_tok))
-                        cur = inner
-                    },
-                    _ => return None,
+                let e = source.syntax.expr(m, cur)
+                if let Name(token: t) = e {
+                    root_alias = tok_text_p(m, t)
+                    break
                 }
+                let Field(base: inner, name: seg_tok) = e else {
+                    return None
+                }
+                list.push(mut segs, tok_text_p(m, seg_tok))
+                cur = inner
             }
             if string.is_empty(root_alias) || pid >= list.len(m.packages) {
                 return None
@@ -934,7 +962,39 @@ pub fn resolve_expr_fn(
             }
             fallback
         },
-        _ => None,
+        Literal(..)
+            | Unit(..)
+            | Unary(..)
+            | Binary(..)
+            | Call(..)
+            | Index(..)
+            | If(..)
+            | Block(..)
+            | Return(..)
+            | Loop(..)
+            | While(..)
+            | For(..)
+            | Interval(..)
+            | Break(..)
+            | Continue(..)
+            | Try(..)
+            | TryMap(..)
+            | Match(..)
+            | Elements(..)
+            | Repeat(..)
+            | Format(..)
+            | Tuple(..)
+            | Ascribe(..)
+            | Moved(..)
+            | Explicit(..)
+            | Closure(..)
+            | Bound(..)
+            | StepBound(..)
+            | RegionBlock(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Entered(..)
+            | Update(..) => None,
     }
 }
 
@@ -1376,6 +1436,25 @@ pub fn project_fault(
                 [],
             )
         },
+    }
+}
+
+fn diagnostic_key(d: DiagnosticRow) -> (String, String, u64, u64, String) {
+    (clone(d.rule), clone(d.at.file), d.at.line, d.at.column, clone(d.message))
+}
+
+fn record_refusal(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    mut rows: List[DiagnosticRow],
+    mut seen: Map[(String, String, u64, u64, String), bool],
+    r: hcompiler.check.Refusal,
+) {
+    let d = project_refusal(m, is_single_root, r)
+    let key = diagnostic_key(d)
+    if !map.contains(seen, key) {
+        map.insert(mut seen, take key, true)
+        list.push(mut rows, take d)
     }
 }
 
