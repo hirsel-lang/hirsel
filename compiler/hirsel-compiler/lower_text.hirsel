@@ -1036,6 +1036,138 @@ fn same_list(mut l: Lower, a: ir.ValueId, b: ir.ValueId, size: u64) -> ir.ValueI
     one(runtime3(mut l, "same_bytes", a, b, s, 1, false))
 }
 
+// A relative literal is the exact sum of static_base() and the record offset.
+// Do not treat other pointer arithmetic (in particular, a slice) as the literal.
+fn byte_literal(
+    c: check.Checked,
+    l: Lower,
+    a: ir.ValueId,
+    b: ir.ValueId,
+) -> Option[(u64, ir.ValueId)] {
+    let cur = l.cur?
+    let insts = view l.drafts[int.widen(cur)].insts
+    let mut i = list.len(insts)
+    while i > 0 {
+        i -= 1
+        let (r, lit) = match insts[i] {
+            ir.Literal(result: r, literal: lit, ..) if fixed_room(l.program) => (r, lit),
+            ir.Binary(
+                op: ir.Add,
+                result: r,
+                left: base,
+                right: off,
+                ..,
+            ) if (r == a || r == b) && l.program.addressing == RelativeRoom && i >= 2 => {
+                let ir.Literal(result: h, literal: lit, ..) = insts[i - 2] else {
+                    continue
+                }
+                let ir.Call(call: id) = insts[i - 1] else {
+                    continue
+                }
+                let row = l.calls[int.widen(id.id)]
+                let ir.Runtime(name) = row.callee else {
+                    continue
+                }
+                if h != off
+                    || row.results.len != 1
+                    || l.pool[int.widen(row.results.start)] != base
+                    || ir.slice_text(l.spelling, int.widen(name.start), ir.end(name))
+                        != "static_base" {
+                    continue
+                }
+                (r, lit)
+            }
+            _ => continue,
+        }
+        if (r == a || r == b) && lit & FUNCTION_NUMBER == 0 {
+            return Some((
+                static_byte_offset(c, lit)?,
+                if r == a {
+                    b
+                } else {
+                    a
+                },
+            ))
+        }
+    }
+    None
+}
+
+fn same_literal_word(
+    mut l: Lower,
+    ptr: ir.ValueId,
+    data: Bytes,
+    at: u64,
+    width: u64,
+) -> ir.ValueId {
+    let bits: u64 = match width {
+        1 => int.widen(data[at]),
+        2 => int.widen(ir.word_le::[u16](data, at)),
+        4 => int.widen(ir.word_le::[u32](data, at)),
+        _ => ir.word_le::[u64](data, at),
+    }
+    let addr = copy_address(mut l, ptr, at, width)
+    let word = load(mut l, addr)
+    let want = constant(mut l, bits)
+    compare(mut l, ir.Eq, types.U64, word, want)
+}
+
+fn same_short_literal(mut l: Lower, h: ir.ValueId, data: Bytes) -> ir.ValueId {
+    let n = list.len(data)
+    let width = if n >= 8 {
+        8u64
+    } else if n >= 4 {
+        4u64
+    } else if n >= 2 {
+        2u64
+    } else {
+        1u64
+    }
+    let ptr = read_word(mut l, h, 0)
+    let first = same_literal_word(mut l, ptr, data, 0, width)
+    if n == width {
+        return first
+    }
+    let last = same_literal_word(mut l, ptr, data, n - width, width)
+    wrap(mut l, ir.BitAnd, first, last)
+}
+
+fn same_octets(c: check.Checked, mut l: Lower, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
+    if a == b {
+        return constant(mut l, 1)
+    }
+    let (h, literal) = if let Some((at, other)) = byte_literal(c, l, a, b) {
+        (other, Some(at))
+    } else {
+        (a, None)
+    }
+    let n = read_word(mut l, h, 1)
+    let other = match literal {
+        Some(at) => constant(mut l, list.len(check.pooled(c, at))),
+        None => read_word(mut l, b, 1),
+    }
+    let fits = compare(mut l, ir.Eq, types.U64, n, other)
+    if const_value(l, other) == Some(0) {
+        return fits
+    }
+    let body = block(mut l, 0)
+    let join = block(mut l, 1)
+    let zero = constant(mut l, 0)
+    let yes = edge(mut l, body, ir.empty_list())
+    let no = edge(mut l, join, [zero])
+    close(mut l, ir.Branch(condition: fits, yes: yes, no: no))
+    l.cur = Some(body)
+    let same = match literal {
+        Some(at) if list.len(check.pooled(c, at)) <= 16 => {
+            same_short_literal(mut l, h, check.pooled(c, at))
+        }
+        _ => same_list(mut l, a, b, 1),
+    }
+    jump1(mut l, join, same)
+    l.cur = Some(join)
+    params_of(l, join)[0]
+}
+
 fn same_contents(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1081,6 +1213,9 @@ fn same_contents(
     }
     if tags == 0 {
         let el = list_element(c, t)?
+        if el == types.U8 {
+            return Some(same_octets(c, mut l, a[0], b[0]))
+        }
         if types.plain(m, c.tys, c.field_ty, el) {
             return Some(same_list(mut l, a[0], b[0], element_size(m, c, el)))
         }
@@ -1542,7 +1677,7 @@ fn address_field_of(l: Lower, addr: ir.AddressId, base: ir.ValueId, field: u32) 
         && l.steps[int.widen(row.steps.start)] == ir.Field(field)
 }
 
-fn static_byte_len(c: check.Checked, literal: u32) -> Option[u64] {
+fn static_byte_offset(c: check.Checked, literal: u32) -> Option[u64] {
     let target: u64 = int.widen(literal)
     if target >= c.static_count {
         return None
@@ -1556,7 +1691,7 @@ fn static_byte_len(c: check.Checked, literal: u32) -> Option[u64] {
     if option.is_some(check.static_table(c.statics, at)) {
         return None
     }
-    Some(int.widen(ir.word_le::[u32](c.statics, at)))
+    Some(at)
 }
 
 fn slice_source_info(c: check.Checked, l: Lower, src: ir.ValueId, el: u32) -> (Option[u64], bool) {
@@ -1598,8 +1733,8 @@ fn slice_source_info(c: check.Checked, l: Lower, src: ir.ValueId, el: u32) -> (O
             }
             ir.Literal(result: r, literal: lit, ..) if r == target && len == None => {
                 if el == types.U8 && lit & FUNCTION_NUMBER == 0 {
-                    if let Some(n) = static_byte_len(c, lit) {
-                        return (Some(n), true)
+                    if let Some(at) = static_byte_offset(c, lit) {
+                        return (Some(list.len(check.pooled(c, at))), true)
                     }
                 }
                 return (None, false)
