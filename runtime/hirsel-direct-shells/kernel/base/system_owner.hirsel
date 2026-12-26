@@ -1923,6 +1923,52 @@ fn wl_record_bytes() -> u64 noalloc {
     112 + 65536
 }
 
+// Libwayland dispatch and next run serially on the display owner. Close
+// drains callbacks first. One decoding buffer precedes a ring of pointers
+// to exact-size records. Only the pointers move when the ring doubles.
+// Owner words 176 and 184 hold slot capacity and live record bytes.
+@private_kernel
+fn wl_slot(queue: u64, cap: u64, index: u64) -> u64 noalloc {
+    queue + wl_record_bytes() + (index & (cap - 1)) * 8
+}
+
+@private_kernel
+fn wl_resize(p: u64, read: u64) -> bool noalloc {
+    let old = rt.load64(p + 144)
+    let cap = rt.load64(p + 176)
+    let next = if cap == 0 {
+        64
+    } else {
+        cap * 2
+    }
+    let mut queue = 0
+    if next <= 65536 {
+        queue = c.calloc(1, wl_record_bytes() + next * 8)
+    }
+    if queue != 0 {
+        let mut i = read
+        while i != read + cap {
+            rt.store64(wl_slot(queue, next, i), rt.load64(wl_slot(old, cap, i)))
+            i = i + 1
+        }
+        rt.store64(p + 144, queue)
+        rt.store64(p + 176, next)
+        c_void.free(old)
+    }
+    queue != 0
+}
+
+@private_kernel
+fn wl_event(p: u64, index: u64) -> u64 noalloc {
+    rt.load64(wl_slot(rt.load64(p + 144), rt.load64(p + 176), index))
+}
+
+@private_kernel
+fn wl_pop(p: u64, rec: u64) noalloc {
+    rt.store64(p + 184, rt.load64(p + 184) - (112 + rt.load64(rec + 32)))
+    c_void.free(rec)
+}
+
 @private_kernel
 fn wl_token_case(id: u64) -> bool noalloc {
     id >= 214 && id <= 228
@@ -1942,14 +1988,11 @@ fn wl_interface_role(id: u64) -> bool noalloc {
 fn gfx_open(plan: u64, kind: u64) -> u64 noalloc {
     let mut p = sys_new(plan, kind, 512 + 16384 * 64)
     if p != 0 && kind == 1 && rt.load64(plan + 8) != 0 {
-        let queue = c.calloc(64, wl_record_bytes())
-        if queue == 0 {
+        if !wl_resize(p, 0) {
             sys_free(p)
             p = 0
         } else {
-            rt.zero(queue, 64 * wl_record_bytes())
             rt.store64(p + 8, rt.ptr(wl_dispatch))
-            rt.store64(p + 144, queue)
             let mut id = 214
             while wl_token_case(id) {
                 let r = gfx_reserve(p, id, 0)
@@ -1973,11 +2016,6 @@ fn gfx_open(plan: u64, kind: u64) -> u64 noalloc {
         }
     }
     p
-}
-
-@private_kernel
-fn wl_event(p: u64, index: u64) -> u64 noalloc {
-    rt.load64(p + 144) + (index & 63) * wl_record_bytes()
 }
 
 @private_kernel
@@ -2093,7 +2131,9 @@ fn wl_discard(p: u64) noalloc {
     let mut read = rt.atomic_load64(p + 160, Relaxed)
     let end = rt.atomic_load64(p + 152, Acquire)
     while read != end {
-        let token = rt.load64(wl_event(p, read) + 104)
+        let rec = wl_event(p, read)
+        let token = rt.load64(rec + 104)
+        wl_pop(p, rec)
         let row = gfx_find(p, token, 0)
         if row != 0 {
             if rt.load64(row + 16) == 101 {
@@ -2207,7 +2247,6 @@ fn wl_dispatch(p: u64, target: u64, opcode: u64, message: u64, args: u64) -> u64
     let plan = rt.load64(p + 80)
     let clock = sys_invoke(plan, 2, 1, ts, 0, 0, 0, 0)
     let producer = rt.atomic_load64(p + 152, Relaxed)
-    let rec = wl_event(p, producer)
     let proxy = gfx_lookup(p, 213, target)
     let op = opcode & 0xffffffff
     let sig = if message == 0 {
@@ -2215,12 +2254,14 @@ fn wl_dispatch(p: u64, target: u64, opcode: u64, message: u64, args: u64) -> u64
     } else {
         rt.load64(message + 8)
     }
-    let mut ok = producer - rt.atomic_load64(p + 160, Acquire) < 64
-        && rt.atomic_load64(p + 168, Acquire) == 0
+    let consumer = rt.atomic_load64(p + 160, Acquire)
+    let mut ok = rt.atomic_load64(p + 168, Acquire) == 0
         && target != 0
         && proxy != 0
         && sig != 0
         && (clock & 0xffffffff) == 0
+        && (producer - consumer < rt.load64(p + 176) || wl_resize(p, consumer))
+    let rec = rt.load64(p + 144)
     if ok {
         rt.zero(rec, 112)
         rt.store64(rec, rt.load64(proxy))
@@ -2268,7 +2309,17 @@ fn wl_dispatch(p: u64, target: u64, opcode: u64, message: u64, args: u64) -> u64
         }
         i = i + 1
     }
-    ok = ok && i < 24 && !nullable
+    // Reserve all storage before adopting an fd or proxy. A failed
+    // reservation leaves every incoming argument for wl_reject.
+    let mut saved = 0
+    let mut size = 0
+    if ok && i < 24 && !nullable {
+        size = 112 + rt.load64(rec + 32)
+        if rt.load64(p + 184) + size <= 67108864 {
+            saved = c.calloc(1, size)
+        }
+    }
+    ok = saved != 0
     if ok {
         rt.store64(rec + 24, count)
         if first != 0 && !multiple {
@@ -2281,8 +2332,12 @@ fn wl_dispatch(p: u64, target: u64, opcode: u64, message: u64, args: u64) -> u64
         }
     }
     if ok {
+        rt.copy(saved, rec, size)
+        rt.store64(wl_slot(rec, rt.load64(p + 176), producer), saved)
+        rt.store64(p + 184, rt.load64(p + 184) + size)
         rt.atomic_store64(p + 152, producer + 1, Release)
     } else {
+        c_void.free(saved)
         if args != 0 {
             wl_reject(p, proxy, op, sig, args)
         }
@@ -2317,6 +2372,7 @@ fn wl_next(p: u64, row: u64) -> u64 noalloc {
             if argc <= rt.load64(row + 40) && n <= rt.load64(row + 56) {
                 rt.copy(rt.load64(row + 32), rec + 40, argc * 8)
                 rt.copy(rt.load64(row + 48), rec + 112, n)
+                wl_pop(p, rec)
                 rt.atomic_store64(p + 160, i + 1, Release)
                 status = 1
             }
@@ -5230,6 +5286,7 @@ fn gfx_release(p: u64) noalloc {
         }
         let popped = sys_word(plan, 3, pool)
     } else {
+        wl_discard(p)
         let mut phase = 0
         while phase < 20 {
             let id = rt.load64(rt.global(vk_cleanup_order) + 8 * phase)
