@@ -156,22 +156,8 @@ fn next_reversed(code: u64, ones: u64) -> u64 noalloc {
     (code & int.wrapping_sub(bit, 1)) | bit
 }
 
-fn reverse_table() -> Inline[u16, 1024] noalloc {
-    let mut reversed: Inline[u16, 1024] = [0; 1024]
-    for i in 1u64 .. 1024 {
-        reversed[i] = (reversed[i >> 1] >> 1) | int.truncate((i & 1) << 9)
-    }
-    reversed
-}
-
-const REVERSED: Inline[u16, 1024] = reverse_table()
-
-fn reversed10(code: u64) -> u64 noalloc {
-    int.widen(REVERSED[code & 1023])
-}
-
 fn reverse_bits(code: u64, len: u64) -> u64 noalloc {
-    reversed10(code) >> (10 - len)
+    int.reverse_bits(code) >> (64 - len)
 }
 
 type Alphabet: key = Codes | Literals | Distances
@@ -272,7 +258,7 @@ fn build_table(
                 let sym: u64 = int.widen(int.trailing_zeros(found))
                 write_lit(
                     mut fast.entries,
-                    reversed10(code),
+                    reverse_bits(code, LIT_ROOT),
                     int.truncate(int.wrapping_add(base, sym << 8)),
                 )
                 code = int.wrapping_add(code, step)
@@ -283,7 +269,7 @@ fn build_table(
         let add_len = int.wrapping_mul(max, 0x101)
         while found != 0 {
             let sym: u64 = int.widen(int.trailing_zeros(found))
-            let at = reversed10(code)
+            let at = reverse_bits(code, LIT_ROOT)
             if is_dist {
                 write_dist(mut fast.entries, at, int.wrapping_add(PACKED_DIST[sym], add_len))
             } else if is_lit {
@@ -595,19 +581,9 @@ fn fixed_pair_bits() -> Inline[u8, 16384] noalloc {
 
 const FIXED_PAIR_BITS: Inline[u8, 16384] = fixed_pair_bits()
 
-fn fixed_bytes() -> Inline[u8, 512] noalloc {
-    let mut values: Inline[u8, 512] = [0; 512]
-    for i in 0u64 .. 512 {
-        values[i] = int.truncate(get_u32(FIXED_ENTRIES, i) >> 8)
-    }
-    values
-}
-
-const FIXED_BYTES: Inline[u8, 512] = fixed_bytes()
-
-fn fixed_pair(data: u64, first: u64) -> u64 noalloc {
-    let second: u64 = int.widen(FIXED_BYTES[spent(data, first) & 511])
-    (first >> 8) | (second << 8)
+fn fixed_pair(entries: View[Inline[u8, 9472]], data: u64, first: u64) -> u64 noalloc {
+    let second = read_lit(entries, spent(data, first) & 511)
+    (first >> 8) | (second & 0xff00)
 }
 
 const MARGIN: u64 = 304
@@ -681,9 +657,9 @@ fn decode_symbols(
                 let c: u64 = int.widen(FIXED_PAIR_BITS[tail & 16383])
                 if c != 0 {
                     let rest = spent(tail, c)
-                    let first = fixed_pair(data, e)
-                    let second = fixed_pair(mid, read_lit(entries, mid & 511))
-                    let third = fixed_pair(tail, read_lit(entries, tail & 511))
+                    let first = fixed_pair(entries, data, e)
+                    let second = fixed_pair(entries, mid, read_lit(entries, mid & 511))
+                    let third = fixed_pair(entries, tail, read_lit(entries, tail & 511))
                     list.set_word_le(mut out, pos, first | (second << 16) | (third << 32))
                     pos = int.wrapping_add(pos, 6)
                     count = int.wrapping_sub(count, int.wrapping_add(int.wrapping_add(a, b), c))
@@ -692,57 +668,39 @@ fn decode_symbols(
                     continue
                 }
             }
-            let mut run = e >> 8
-            let mut used = e
-            data = spent(data, e)
-            e = read_lit(entries, data & LIT_MASK)
-            if e < E_LIT_END {
-                let mut n: u64 = 2
-                run = run | (e & 0xff00)
-                used = int.wrapping_add(used, e)
-                data = spent(data, e)
-                e = read_lit(entries, data & LIT_MASK)
-                if e < E_LIT_END {
-                    n = 3
-                    run = run | ((e & 0xff00) << 8)
-                    used = int.wrapping_add(used, e)
-                    data = spent(data, e)
-                    e = read_lit(entries, data & LIT_MASK)
-                    if e < E_LIT_END {
-                        n = 4
-                        run = run | ((e & 0xff00) << 16)
-                        used = int.wrapping_add(used, e)
-                        data = spent(data, e)
-                        e = read_lit(entries, data & LIT_MASK)
-                        if e < E_LIT_END {
-                            run = run | ((e & 0xff00) << 24)
-                            used = int.wrapping_add(used, e)
-                            data = spent(data, e)
-                            list.set_word_le(mut out, pos, run)
-                            pos = int.wrapping_add(pos, 5)
-                            count = int.wrapping_sub(count, used & 63)
-                            if count < LIT_ROOT {
-                                if at > last8 {
-                                    break
-                                }
-                                let w5: u64 = list.word_le(input, at)
-                                data = data | (w5 << (count & 63))
-                                at = int.wrapping_add(at, int.wrapping_sub(63, count) >> 3)
-                                count = count | 56
-                            }
-                            e = read_lit(entries, data & LIT_MASK)
-                            continue
-                        }
-                    }
+            let next = spent(data, e)
+            let second = read_lit(entries, next & LIT_MASK)
+            if second < E_LIT_END {
+                let pair = (e >> 8) | (second & 0xff00)
+                let used = int.wrapping_add(e, second)
+                let mid = spent(next, second)
+                let third = read_lit(entries, mid & LIT_MASK)
+                let tail = spent(mid, third)
+                let fourth = read_lit(entries, tail & LIT_MASK)
+                // Four root literals leave at least 16 bits for the next lookup.
+                // If either probe is a length or a subtable, commit only the pair.
+                if (third | fourth) >= E_LIT_END {
+                    list.set_word_le(mut out, pos, pair)
+                    pos = int.wrapping_add(pos, 2)
+                    count = int.wrapping_sub(count, used & 63)
+                    data = mid
+                    e = third
+                    continue
                 }
+                let run = pair | ((third & 0xff00) << 8) | ((fourth & 0xff00) << 16)
                 list.set_word_le(mut out, pos, run)
-                pos = int.wrapping_add(pos, n)
-                count = int.wrapping_sub(count, used & 63)
+                pos = int.wrapping_add(pos, 4)
+                let total = int.wrapping_add(used, int.wrapping_add(third, fourth))
+                count = int.wrapping_sub(count, total & 63)
+                data = spent(tail, fourth)
+                e = read_lit(entries, data & LIT_MASK)
                 continue
             }
-            list.set_word_le(mut out, pos, run)
+            list.set_word_le(mut out, pos, e >> 8)
             pos = int.wrapping_add(pos, 1)
-            count = int.wrapping_sub(count, used & 63)
+            count = int.wrapping_sub(count, e & 63)
+            data = next
+            e = second
         }
         let mut length = e >> 22
         if e > E_READY_MAX {
