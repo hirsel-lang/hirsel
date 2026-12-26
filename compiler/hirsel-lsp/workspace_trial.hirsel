@@ -227,14 +227,95 @@ pub fn check_overlay(
     Some(take work)
 }
 
-fn moved_offset(path: String, at: u64, edits: List[evaluator.request_fix.FixEdit]) -> u64 {
-    let mut offset = at
+fn moved_span(
+    path: String,
+    site: compiler.Origin,
+    edits: List[evaluator.request_fix.FixEdit],
+) -> (u64, u64) {
+    let mut start = site.start
+    let mut end = site.end
     for e in edits {
-        if e.module == path && int.widen(e.end) <= at {
-            offset = offset - int.widen(e.end - e.start) + string.byte_len(e.text)
+        if e.module != path {
+            continue
+        }
+        let at: u64 = int.widen(e.end)
+        let removed: u64 = int.widen(e.end - e.start)
+        let added = string.byte_len(e.text)
+        if at <= site.start {
+            start = start - removed + added
+        }
+        if at <= site.end {
+            end = end - removed + added
         }
     }
-    offset
+    (start, end)
+}
+
+type ErrorKey: key {
+    path: String,
+    rule: String,
+    message: String,
+    start: u64,
+    end: u64,
+}
+
+fn error_key(row: compiler.Diagnostic, path: String, start: u64, end: u64) -> ErrorKey {
+    ErrorKey(
+        path: clone(path),
+        rule: clone(row.rule),
+        message: clone(row.message),
+        start: start,
+        end: end,
+    )
+}
+
+fn indexed_errors_match(
+    before: CachedMember,
+    now: compiler.MemberResult,
+    available: u64,
+    root: String,
+    edits: List[evaluator.request_fix.FixEdit],
+) -> bool {
+    let old = view before.result
+    let mut remaining: Map[ErrorKey, u64] = map.new()
+    map.reserve(mut remaining, available)
+    for j in 0u64 .. available {
+        let Some(prior) = view old.facts[j].primary else {
+            continue
+        }
+        let path = resolve_abs_origin(root, before.directory, before.is_single_root, prior.path)
+        let (start, end) = moved_span(path, prior, edits)
+        let key = error_key(old.diagnostics.rows[j], prior.path, start, end)
+        map.update_or_insert(
+            mut remaining,
+            take key,
+            0u64,
+            scoped fn(mut count: u64) {
+                count += 1
+            },
+        )
+    }
+    for i in 0u64 .. list.len(now.diagnostics.rows) {
+        let Some(site) = view now.facts[i].primary else {
+            return false
+        }
+        let key = error_key(now.diagnostics.rows[i], site.path, site.start, site.end)
+        let matched = map.update(
+            mut remaining,
+            key,
+            scoped fn(mut count: u64) -> bool {
+                if count == 0 {
+                    return false
+                }
+                count -= 1
+                true
+            },
+        )
+        if matched != Some(true) {
+            return false
+        }
+    }
+    true
 }
 
 fn no_new_errors(
@@ -245,18 +326,26 @@ fn no_new_errors(
 ) -> bool {
     let old = view before.result
     let now = view after.result
-    let mut used: Map[u64, bool] = map.new()
-    for i in 0u64 .. list.len(now.diagnostics.rows) {
-        if i >= list.len(now.facts) {
-            return false
-        }
+    let n = list.len(now.diagnostics.rows)
+    if n == 0 {
+        return true
+    }
+    let available = std.order.min(list.len(old.facts), list.len(old.diagnostics.rows))
+    if n > list.len(now.facts) || n > available {
+        return false
+    }
+    if available > 16 {
+        return indexed_errors_match(before, now, available, root, edits)
+    }
+    let mut used = 0u64
+    for i in 0u64 .. n {
         let Some(site) = view now.facts[i].primary else {
             return false
         }
         let path = resolve_abs_origin(root, before.directory, before.is_single_root, site.path)
         let mut matched = false
-        for j in 0u64 .. list.len(old.diagnostics.rows) {
-            if j >= list.len(old.facts) || map.contains(used, j) {
+        for j in 0u64 .. available {
+            if (used & (1u64 << j)) != 0 {
                 continue
             }
             let Some(prior) = view old.facts[j].primary else {
@@ -265,9 +354,8 @@ fn no_new_errors(
             if prior.path == site.path
                 && old.diagnostics.rows[j].rule == now.diagnostics.rows[i].rule
                 && old.diagnostics.rows[j].message == now.diagnostics.rows[i].message
-                && moved_offset(path, prior.start, edits) == site.start
-                && moved_offset(path, prior.end, edits) == site.end {
-                map.insert(mut used, j, true)
+                && moved_span(path, prior, edits) == (site.start, site.end) {
+                used = used | (1u64 << j)
                 matched = true
                 break
             }
