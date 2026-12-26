@@ -383,6 +383,226 @@ fn direct_entry_aarch64_capability_policy_gates_unsupported_grants() -> Result[(
     Ok(())
 }
 
+// Execute the entry through the seal, supplying the addresses normally bound
+// by the loader. On Darwin give the zero-fill region a different base.
+fn static_launch(entry: member.Member, data: Bytes, base: u64) -> ArmRun {
+    let mut run = ar_new()
+    run.x[1] = RUN_STACK + 8
+    run.x[16] = 0x50000000
+    for i in 0u64 .. list.len(data) {
+        ar_store(mut run, run.x[16] + i, 1, int.widen(data[i]))
+    }
+    ar_store(mut run, run.x[16] + list.len(data), 8, 0x0123456789abcdef)
+    let mut code = clone(entry.bytes)
+    for r in entry.refs {
+        if r.kind == member.Page21 {
+            let rd = list.word_le::[u32](code, r.insn) & 31
+            list.set_word_le(
+                mut code,
+                r.insn,
+                0xd2a00000u32 | (int.narrow::[u64, u32](base >> 16) << 5) | rd,
+            )
+        }
+    }
+    let stop = ar_run(mut run, code, 8)
+    assert(
+        stop
+            == if entry.header.target == member.Aarch64Darwin {
+                "call"
+            } else {
+                "seal"
+            },
+    )
+    assert(run.x[0] == base && run.x[2] == 1)
+    take run
+}
+
+fn static_launch_image(c: check.Checked, s: native.Session, data: Bytes, network: bool) {
+    let Some(link) = native.checked_link(s) else {
+        fail("missing static link")
+    }
+    let target = link.members[0].header.target
+    let arm = member.is_arm64(target)
+    let darwin = target == member.Aarch64Darwin
+    let base = if darwin {
+        0x600000u64
+    } else {
+        check.STATIC
+    }
+    let mut names: List[u32] = []
+    for item in view link.members {
+        for site in view item.exec.literals {
+            if site.literal < lower.FUNCTION_NUMBER {
+                list.push(mut names, site.literal)
+            }
+        }
+    }
+    let rows = check.read_records(c, names, darwin)
+    let mut span = list.len(rows)
+    if s.omit_frames && !darwin {
+        while span > 0 && rows[span - 1] == None {
+            span -= 1
+        }
+    }
+    let format: u64 = list.word_le(data, 0)
+    assert(format & 0xffffff == 24 * span)
+    let text_end = 8 + ((format >> 24) & 0xffff8)
+    let end = 8 + (format >> 44)
+    let mut payload = end + 8 * ((format >> 24) & 1)
+    let pool = 8 + native.static_bytes(s)
+    let run = if arm {
+        static_launch(link.members[0], data, base)
+    } else {
+        ar_new()
+    }
+    let mut seen: List[bool] = []
+    list.fill(mut seen, list.len(rows), false)
+    let mut tables = 0u64
+    let mut off = 8u64
+    while off < end {
+        let dest: u64 = int.widen(list.word_le::[u32](data, off))
+        let distance = if arm {
+            dest & 0x7fffffff
+        } else {
+            native.STATE - dest
+        }
+        assert(distance > 0 && distance % 24 == 0 && distance <= 24 * span)
+        let row = distance / 24 - 1
+        assert(!seen[row])
+        seen[row] = true
+        let at = option.unwrap(rows[row])
+        let h = base + check.STATIC_ROOM - distance
+        let n: u64 = int.widen(list.word_le::[u32](data, off + 4))
+        if let Some((words, places)) = check.static_table(c.statics, at) {
+            tables += 1
+            if darwin {
+                assert(dest >> 31 == 1 && off >= text_end)
+                assert(ar_load(run, h + 8, 8) == 0)
+                assert(
+                    ar_load(run, h + 16, 8)
+                        == base
+                            + n -
+                            if network {
+                                check.STATIC
+                            } else {
+                                0
+                            },
+                )
+            } else {
+                assert(n == 8 * list.len(words) && off < text_end)
+            }
+            for k in 0u64 .. list.len(words) {
+                let want = if list.contains(places, k) {
+                    base + check.static_address(c, words[k]) - check.STATIC
+                } else {
+                    words[k]
+                }
+                let got = if darwin {
+                    ar_load(run, ar_load(run, h + 16, 8) + 8 * k, 8)
+                } else {
+                    list.word_le::[u64](data, payload + 8 * k)
+                }
+                assert(got == want)
+            }
+        } else {
+            assert(dest >> 31 == 0 && n > 0)
+            assert(n == int.widen(list.word_le::[u32](c.statics, at)))
+            assert(
+                list.slice(data, payload, payload + n) == list.slice(c.statics, at + 8, at + 8 + n),
+            )
+            let cap: u64 = int.widen(list.word_le::[u32](c.statics, at + 4))
+            assert(
+                cap
+                    == if off < text_end {
+                        0
+                    } else {
+                        n
+                    },
+            )
+        }
+        if dest >> 31 == 0 {
+            if arm {
+                assert(ar_load(run, h, 8) == 0x50000000 + payload)
+                assert(ar_load(run, h + 8, 8) == n)
+                assert(
+                    ar_load(run, h + 16, 8)
+                        == if off < text_end {
+                            0
+                        } else {
+                            n
+                        },
+                )
+            }
+            payload += (n + 7) / 8 * 8
+        }
+        off += 8
+    }
+    assert(payload == pool)
+    for row in 0u64 .. list.len(rows) {
+        let live = match rows[row] {
+            Some(at) => list.word_le::[u64](c.statics, at) != 0,
+            None => false,
+        }
+        assert(seen[row] == live)
+        if arm && !live {
+            let h = base + check.STATIC_ROOM - 24 * (row + 1)
+            for k in 0u64 .. 24 {
+                assert(!map.contains(run.mem, h + k))
+            }
+        }
+    }
+    if network {
+        assert(tables > 0 && text_end >= 40 && end > text_end)
+        assert(list.word_le::[u64](data, pool) != 0)
+        if arm {
+            assert(ar_load(run, base, 8) == list.word_le::[u64](data, pool))
+            let sources = ar_load(run, base + 144, 8)
+            assert(sources == 0x50000000 + list.len(data))
+            assert(ar_load(run, sources, 8) == 0x0123456789abcdef)
+        }
+    }
+}
+
+@test
+fn direct_entry_sparse_static_headers() -> Result[(), ()] {
+    let mixed =
+        #|const NAMES: Inline[String, _] = ["", "a", "12345678", "123456789", "last", "tail"]
+        #|fn name(i: u64) -> String { clone(NAMES[i]) }
+        #|fn pick(b: FrozenBytes) -> u8 { bytebuf.as_bytes(b)[1] }
+        #|pub fn main(n: Net, t: Tasks) -> Result[(), Exit] waits {
+        #|    if name(1) != "a" || pick(b"\0\xffxyz") != 255 { return Error(Exit(status: 4)) }
+        #|    Ok(())
+        #|}
+        #|
+    for src in [
+        "fn main() -> i64 { 0 }\n",
+        "fn main() -> i64 { int.narrow(string.byte_len(\"\")) }\n",
+        "fn main() -> i64 { int.narrow(string.byte_len(\"one\")) }\n",
+        mixed,
+    ] {
+        let (m, take mut c) = st_check_source(src)?
+        let network = check.scoped_root(c)
+        let mut grants: List[native.Grant] = []
+        if network {
+            list.push(mut grants, option.unwrap(native.grant("Net=Connect 127.0.0.0/8 80-80")))
+            list.push(mut grants, option.unwrap(native.grant("Tasks")))
+        }
+        c.literal_rows.rows = []
+        for i in 0u64 .. c.static_count {
+            list.push(mut c.literal_rows.rows, int.narrow(347 * (i + 1)))
+        }
+        c.literal_rows.span = (c.static_count + 2) * 347
+        for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
+            let mut s = native.session()
+            s.omit_frames = true
+            let data = native.standalone_target(mut s, m, c, grants, target) ?=> |why| fail(why)
+            static_launch_image(c, s, data, network)
+            assert(native.standalone_target(mut s, m, c, grants, target) == Ok(take data))
+        }
+    }
+    Ok(())
+}
+
 // The arguments are one unmetered block, so a wrapper that grew a list for them would charge
 // the program's memory limit before `main` runs.
 @test
