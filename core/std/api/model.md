@@ -4,7 +4,7 @@
 
 `std.model` checks a pure reducer. It explores every state that a finite transition
 relation can reach, checking `always` invariants and counting witnesses for `sometimes`
-and `sometimes_step` coverage laws. It can check liveness under weak fairness, follow
+and `sometimes_step` coverage laws. It can check liveness under weak or strong fairness, follow
 a recorded action list, or check whether an implementation's observations conform
 to the same `Model`. The pure checks take no capabilities. The implementation
 drivers can also exercise operations that wait.
@@ -269,6 +269,9 @@ pub type LeadsTo[S: key, A, C: key] {
 pub type LivenessTrace[A] { initial: u64, prefix: List[A], trigger: u64, cycle: List[A] }
 pub type Liveness[A] = Satisfied | Inconclusive(Limit) | LivenessViolated(LivenessTrace[A]) | LivenessHandler(String, String)
 pub fn leads_to[S: key, A, C: key](m: Model[S, A], b: Bounds, law: LeadsTo[S, A, C]) -> Liveness[A]
+pub fn leads_to_with_strong[S: key, A, C: key](
+    m: Model[S, A], b: Bounds, law: LeadsTo[S, A, C], strong_classes: List[C],
+) -> Liveness[A]
 ```
 
 `leads_to` checks `p ~> q`. Every time `premise` holds on a reachable state, `goal`
@@ -279,12 +282,31 @@ a class that remains enabled forever to run infinitely often. Classes may contai
 multiple actions. Return `None` for actions without a fairness obligation,
 including faults. Model finitely many faults with a budget in the state.
 
+`leads_to_with_strong` requires each listed class to run infinitely often if
+it is enabled infinitely often, even across gaps. Other classes stay weak.
+An empty list gives the same result as `leads_to`. Fairness applies to the
+whole class. Give two actions different keys if each needs its own turn.
+
+Use strong fairness only where the scheduler promises service across repeated
+opportunities. The [Fleet issuer law](../../programs/fleet_topology/oracle_laws.hirsel)
+models the [issuer retry contract](../../../proofs/fleet/FleetProgress.tla).
+Each attempt has three ticks. A deadline can interrupt delivery every time,
+even if every work stage gets a turn. The law makes each stage and delivery
+strong while demand, stabilization and the timer stay weak. A seeded loss of
+the durability acknowledgement on the last tick still permits endless retries
+that never offer delivery. This is a scheduling assumption in the model.
+
 The checker finds strongly connected components with Tarjan's algorithm, starting
 from each reachable state where the premise holds and the goal is false. Once a
-path enters a goal state, that premise is discharged. A cycle can witness a
-violation if every class either runs on the cycle or is disabled at some state on
-it. The checker may join several paths through a component to produce such a
-cycle. A finite execution can also violate the law if it reaches a state with no
+path enters a goal state, that premise is discharged. On a violating cycle,
+each weak class must run or be disabled at least once. Each strong class must
+run or be disabled everywhere. If a strong class is enabled in a component
+but all its edges leave it, the checker removes the enabling states and
+searches the remaining components again. A smaller fair cycle may survive.
+The prefix can still pass through the removed states. The checker may join
+several paths within a component to witness all obligations on one cycle.
+
+A finite execution can also violate the law if it reaches a state with no
 enabled actions before the goal. This applies to both legitimate terminal states
 and states that `explore` would report as `Stuck`.
 
@@ -307,9 +329,9 @@ For key actions, check action enablement with `follow`. Select that initial stat
 and pass the prefix followed by one cycle, with room in the replay depth bound
 for both lists.
 
-`leads_to` checks the transition graph given by `init`, `actions`, and `step`.
+Both liveness checks use the transition graph given by `init`, `actions`, and `step`.
 Use `explore` to check `done`, `always`, and coverage witnesses. Each check
-deduplicates states by their full keys. Only `leads_to` keeps the graph's edges.
+deduplicates states by their full keys. The liveness checks keep the graph's edges.
 
 For eventually stable reconciliation, use `premise` to recognize when the desired
 node and fault schedule have frozen, and `goal` to check that the incumbent is the

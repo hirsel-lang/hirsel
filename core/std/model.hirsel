@@ -669,6 +669,7 @@ type LivenessGraph {
     arrivals: List[Arrival],
     vertices: List[LivenessVertex],
     edges: List[LivenessEdge],
+    strong_classes: u64,
     limit: Option[Limit]
 }
 
@@ -676,17 +677,21 @@ fn liveness_graph[S: key, A, C: key](
     m: Model[S, A],
     b: Bounds,
     law: LeadsTo[S, A, C],
+    strong_classes: List[C],
     mut states: map.IndexSet[S],
 ) -> Result[LivenessGraph, HandlerError] {
     assert(list.len(m.init) != 0)
+    let mut classes = map.index_set(strong_classes)
+    for i in 0 .. list.len(strong_classes) {
+        let _ = map.include_source(mut classes, i)
+    }
     let mut graph = LivenessGraph(
         arrivals: list.new(),
         vertices: list.new(),
         edges: list.new(),
+        strong_classes: map.index_len(classes),
         limit: None,
     )
-    let empty: List[C] = list.new()
-    let mut classes = map.index_set(empty)
     for i in 0 .. list.len(m.init) {
         let count = list.len(graph.arrivals)
         if count == b.states {
@@ -972,6 +977,150 @@ fn liveness_trace(
     LivenessTrace(initial, prefix: take prefix, trigger, cycle: take cycle)
 }
 
+type StrongNode: key {
+    vertex: u64,
+    strong_pending: List[u64],
+    weak_pending: List[u64]
+}
+
+type StrongVisit {
+    node: StrongNode,
+    parent: u64,
+    via: u64
+}
+
+type StrongCycle {
+    entry: u64,
+    edges: List[u64]
+}
+
+fn strong_enabled(graph: LivenessGraph, at: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let vertex = view graph.vertices[at]
+    for i in vertex.first .. vertex.end {
+        let class = graph.edges[i].class
+        if class != 0 && class <= graph.strong_classes && !list.contains(out, class) {
+            list.push(mut out, class)
+        }
+    }
+    take out
+}
+
+fn strong_next(
+    graph: LivenessGraph,
+    strong_pending: List[u64],
+    weak_pending: List[u64],
+    edge: LivenessEdge,
+) -> (List[u64], List[u64]) {
+    let mut strong = clone(strong_pending)
+    for class in strong_enabled(graph, edge.to) {
+        if !list.contains(strong, class) {
+            list.push(mut strong, class)
+        }
+    }
+    if edge.class != 0 && edge.class <= graph.strong_classes {
+        if let Some(i) = list.position(
+            strong,
+            scoped fn(class: u64) -> bool {
+                class == edge.class
+            },
+        ) {
+            let _ = list.swap_remove(mut strong, i)
+        }
+    }
+    let mut weak = clone(weak_pending)
+    let enabled = view graph.vertices[edge.to]
+    for i in 0 .. list.len(weak) {
+        let class = weak[i]
+        let mut present = false
+        for j in enabled.first .. enabled.end {
+            if graph.edges[j].class == class {
+                present = true
+                break
+            }
+        }
+        if !present || edge.class == class {
+            weak[i] = 0
+        }
+    }
+    list.retain(
+        mut weak,
+        scoped fn(class: u64) -> bool {
+            class != 0
+        },
+    )
+    (take strong, take weak)
+}
+
+fn strong_cycle(
+    graph: LivenessGraph,
+    visits: List[Visit],
+    members: List[u64],
+    component: u64,
+) -> Option[StrongCycle] {
+    let no_parent = list.len(members)
+    for start in members {
+        let mut weak: List[u64] = list.new()
+        let start_vertex = view graph.vertices[start]
+        for i in start_vertex.first .. start_vertex.end {
+            let class = graph.edges[i].class
+            if class > graph.strong_classes && class != 0 && !list.contains(weak, class) {
+                list.push(mut weak, class)
+            }
+        }
+        let initial = StrongNode(
+            vertex: start,
+            strong_pending: strong_enabled(graph, start),
+            weak_pending: take weak,
+        )
+        let seen_initial = clone(initial)
+        let mut nodes: List[StrongVisit] = list.new()
+        list.push(mut nodes, StrongVisit(node: initial, parent: no_parent, via: no_parent))
+        let mut seen: Map[StrongNode, u64] = map.new()
+        map.insert(mut seen, take seen_initial, 0)
+        let mut cursor: u64 = 0
+        while cursor < list.len(nodes) {
+            let current = clone(nodes[cursor])
+            let vertex = view graph.vertices[current.node.vertex]
+            for i in vertex.first .. vertex.end {
+                let edge = view graph.edges[i]
+                if !internal_edge(visits, edge.to, component) {
+                    continue
+                }
+                let (
+                    strong_pending,
+                    weak_pending,
+                ) = strong_next(graph, current.node.strong_pending, current.node.weak_pending, edge)
+                if edge.to == start
+                    && list.is_empty(strong_pending)
+                    && list.is_empty(weak_pending) {
+                    let mut reverse: List[u64] = [i]
+                    let mut at = cursor
+                    while nodes[at].parent != no_parent {
+                        list.push(mut reverse, nodes[at].via)
+                        at = nodes[at].parent
+                    }
+                    list.reverse(mut reverse)
+                    return Some(StrongCycle(entry: start, edges: take reverse))
+                }
+                let node = StrongNode(
+                    vertex: edge.to,
+                    strong_pending: take strong_pending,
+                    weak_pending: take weak_pending,
+                )
+                if !map.contains(seen, node) {
+                    let index = list.len(nodes)
+                    let seen_node = clone(node)
+                    map.insert(mut seen, take seen_node, index)
+                    list.push(mut nodes, StrongVisit(node: node, parent: cursor, via: i))
+                }
+            }
+            cursor += 1
+        }
+    }
+    None
+}
+
 fn liveness_counterexample(graph: LivenessGraph) -> Option[LivenessTrace[u64]] {
     let no_edge = list.len(graph.edges)
     let mut visits = list.filled(
@@ -1027,8 +1176,12 @@ fn liveness_counterexample(graph: LivenessGraph) -> Option[LivenessTrace[u64]] {
                     }
                 }
                 list.reverse(mut members)
-                let walk = fair_cycle(graph, visits, members, component)
-                if let Some(take walk) = take walk {
+                if graph.strong_classes != 0 {
+                    if let Some(cycle) = strong_cycle(graph, visits, members, component) {
+                        let StrongCycle(entry, take edges) = take cycle
+                        return Some(liveness_trace(graph, visits, entry, take edges))
+                    }
+                } else if let Some(walk) = fair_cycle(graph, visits, members, component) {
                     let cycle = cycle_edges(graph, visits, members, walk)
                     return Some(liveness_trace(graph, visits, at, take cycle))
                 }
@@ -1066,9 +1219,10 @@ fn check_liveness[S: key, A, C: key](
     m: Model[S, A],
     b: Bounds,
     law: LeadsTo[S, A, C],
+    strong_classes: List[C],
 ) -> Result[Liveness[A], HandlerError] {
     let mut states = map.index_set(m.init)
-    let graph = liveness_graph(m, b, law, mut states)?
+    let graph = liveness_graph(m, b, law, strong_classes, mut states)?
     if let Some(trace) = liveness_counterexample(graph) {
         let prefix = liveness_actions(m, b, states, graph, trace.prefix)?
         let cycle = liveness_actions(m, b, states, graph, trace.cycle)?
@@ -1093,7 +1247,17 @@ pub fn leads_to[S: key, A, C: key](
     b: Bounds,
     law: LeadsTo[S, A, C],
 ) -> Liveness[A] {
-    let outcome = check_liveness(m, b, law)
+    leads_to_with_strong(m, b, law, list.new())
+}
+
+/// Require service on repeated enablement for the listed classes. Others stay weak.
+pub fn leads_to_with_strong[S: key, A, C: key](
+    m: Model[S, A],
+    b: Bounds,
+    law: LeadsTo[S, A, C],
+    strong_classes: List[C],
+) -> Liveness[A] {
+    let outcome = check_liveness(m, b, law, strong_classes)
     match take outcome {
         Ok(take outcome) => take outcome,
         Error(

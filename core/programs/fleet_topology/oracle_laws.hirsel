@@ -233,6 +233,202 @@ fn topology_issuer_and_read_evidence() -> Result[(), ()] {
     Ok(())
 }
 
+// FleetProgress.tla, Issuer instance. The ordered work prefix resets on
+// each demand. All unsuccessful terminal outcomes permit the same retry.
+type IssuerWork: key = Challenge | Beat | Apply | CommitBatch
+
+type IssuerAction: key =
+    Stutter
+    | Stabilize
+    | Demand
+    | Timer
+    | Fault
+    | Service(IssuerWork)
+    | Deliver
+
+type IssuerPhase: key =
+    Waiting
+    | Working(IssuerWork)
+    | AwaitDelivery(oracle.BatchResult)
+    | Issued(oracle.BatchResult)
+
+type IssuerRound: key {
+    stable: bool,
+    remaining: u64,
+    phase: IssuerPhase
+}
+
+fn issuer_actions(s: IssuerRound, mut out: List[IssuerAction]) {
+    list.push(mut out, Stutter)
+    if !s.stable {
+        list.push(mut out, Stabilize)
+    }
+    match s.phase {
+        Waiting | Issued(_) => {
+            list.push(mut out, Demand)
+            return
+        },
+        Working(work) => list.push(mut out, Service(work)),
+        AwaitDelivery(batch) => {
+            if oracle.may_issue(batch, 1, 7, 41) {
+                list.push(mut out, Deliver)
+            }
+        },
+    }
+    list.push(mut out, Timer)
+    if !s.stable {
+        list.push(mut out, Fault)
+    }
+}
+
+fn issuer_step(s: IssuerRound, a: IssuerAction, lose_last_barrier: bool) -> IssuerRound {
+    let mut next = clone(s)
+    match a {
+        Stutter => {},
+        Stabilize => {
+            next.stable = true
+        },
+        Demand => {
+            next.remaining = 3
+            next.phase = Working(Challenge)
+        },
+        Timer => {
+            next.remaining -= 1
+            if next.remaining == 0 {
+                next.phase = Waiting
+            }
+        },
+        Fault => {
+            next.phase = Waiting
+        },
+        Service(work) => {
+            next.phase = match work {
+                Challenge => Working(Beat),
+                Beat => Working(Apply),
+                Apply => Working(CommitBatch),
+                CommitBatch => AwaitDelivery(oracle.BatchResult(
+                    controller_epoch: 1,
+                    snapshot_version: 7,
+                    ordered_digests: [41],
+                    decision: Committed(10),
+                    durability: if lose_last_barrier && s.remaining == 1 {
+                        Unknown
+                    } else {
+                        Durable
+                    },
+                )),
+            }
+        },
+        Deliver => {
+            let AwaitDelivery(batch) = s.phase else {
+                fail("issuer delivered without a batch")
+            }
+            next.phase = Issued(clone(batch))
+        },
+    }
+    take next
+}
+
+fn usable_issue(s: IssuerRound) -> bool {
+    let Issued(batch) = s.phase else {
+        return false
+    }
+    s.remaining > 0 && oracle.may_issue(batch, 1, 7, 41)
+}
+
+fn issuer_model(lose_last_barrier: bool) -> std.model.Model[IssuerRound, IssuerAction] {
+    std.model.Model(
+        init: [IssuerRound(stable: false, remaining: 0, phase: Waiting)],
+        start: Stutter,
+        actions: issuer_actions,
+        step: fn(s: IssuerRound, a: IssuerAction) -> IssuerRound {
+            issuer_step(s, a, lose_last_barrier)
+        },
+        done: fn(_s: IssuerRound) -> bool {
+            false
+        },
+        always: list.new(),
+        sometimes: [std.model.Sometimes(label: "usable issue", holds: usable_issue)],
+        sometimes_step: list.new(),
+        show: fn(_a: IssuerAction, mut _out: String) {},
+    )
+}
+
+fn replay_expiring_issues(
+    m: std.model.Model[IssuerRound, IssuerAction],
+    b: std.model.Bounds,
+    trace: std.model.LivenessTrace[IssuerAction],
+    delivery_offered: bool,
+) {
+    assert(trace.initial == 0 && trace.trigger > 0 && trace.trigger <= list.len(trace.prefix))
+    let mut replay = clone(trace.prefix)
+    let mut state = clone(m.init[trace.initial])
+    for i in 0 .. list.len(trace.prefix) {
+        state = m.step(state, trace.prefix[i])
+        if i + 1 >= trace.trigger {
+            assert(state.stable && !usable_issue(state))
+        }
+    }
+    let entry = clone(state)
+    let mut offered = false
+    for a in trace.cycle {
+        let mut actions: List[IssuerAction] = list.new()
+        m.actions(state, mut actions)
+        offered = offered || std.list.contains(actions, Deliver)
+        state = m.step(state, a)
+        assert(state.stable && !usable_issue(state))
+        list.push(mut replay, a)
+    }
+    assert(state == entry && offered == delivery_offered)
+    assert(std.list.contains(trace.cycle, Demand) && std.list.contains(trace.cycle, Timer))
+    assert(!std.list.contains(trace.cycle, Deliver))
+    for work in [Challenge, Beat, Apply, CommitBatch] {
+        assert(std.list.contains(trace.cycle, Service(work)))
+    }
+    let FollowedTrace(_) = std.model.follow(m, b, replay) else {
+        fail("issuer counterexample did not replay")
+    }
+}
+
+@test
+fn issuer_delivery_across_deadlines() {
+    let b = std.model.Bounds(depth: 256, states: 128, step_steps: 1000, step_bytes: 16384)
+    let m = issuer_model(false)
+    let law = std.model.LeadsTo(
+        premise: fn(s: IssuerRound) -> bool {
+            s.stable
+        },
+        goal: usable_issue,
+        fair_class: fn(a: IssuerAction) -> Option[IssuerAction] {
+            match a {
+                Stutter | Fault => None,
+                Stabilize | Demand | Timer | Service(_) | Deliver => Some(a),
+            }
+        },
+    )
+    let LivenessViolated(_) = std.model.leads_to(m, b, law) else {
+        fail("deadlines can interrupt every attempt under weak fairness")
+    }
+    let mut strong_classes: List[
+        IssuerAction,
+    ] = [Service(Challenge), Service(Beat), Service(Apply), Service(CommitBatch)]
+    let LivenessViolated(late) = std.model.leads_to_with_strong(m, b, law, strong_classes) else {
+        fail("fair work alone cannot guarantee delivery before the deadline")
+    }
+    replay_expiring_issues(m, b, late, true)
+    list.push(mut strong_classes, Deliver)
+    let Satisfied = std.model.leads_to_with_strong(m, b, law, strong_classes) else {
+        fail("stable issuer demand must reach a usable batch under fair work and delivery")
+    }
+    let lost = issuer_model(true)
+    let LivenessViolated(
+        hidden,
+    ) = std.model.leads_to_with_strong(lost, b, law, strong_classes) else {
+        fail("last-tick commits can leave every retry without a durable batch")
+    }
+    replay_expiring_issues(lost, b, hidden, false)
+}
+
 @test
 fn topology_catalog_receipts() -> Result[(), ()] {
     let a = oracle.Child(
