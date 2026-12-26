@@ -49,8 +49,8 @@ target/release-prof/hirsel test target/prof-laws --all --grant Tasks --rerun -j 
 ```
 
 Use `target/release-prof/hirsel prof run . --out run.hprof` for packages or
-`target/release-prof/toolchain/libexec/hirsel/prof exec ./app --out run.hprof -- arg`
-for a native executable, since `hirsel prof` has no `exec`.
+`target/release-prof/hirsel prof exec ./app --out run.hprof -- arg`
+for a native executable.
 Choose a new destination. Linux publication writes an anonymous temporary file,
 syncs it, links it under a random temporary name, renames it with
 `RENAME_NOREPLACE` and syncs the directory. Reading and capture need a writable current directory

@@ -80,6 +80,11 @@ pub type SourceRemark {
     details: String,
 }
 
+pub type ProgramStart {
+    address: u64,
+    code: Bytes,
+}
+
 pub type Image {
     build_id: Option[String],
     digest: String,
@@ -91,6 +96,7 @@ pub type Image {
     runtime_entries: List[object.RuntimeEntry],
     main: bool,
     entry: Option[u64],
+    program_start: Option[ProgramStart],
     direct_text: Option[u64],
     source_digests: Map[String, String],
     dwarf: Option[dwarf_info.DwarfIndex],
@@ -800,6 +806,7 @@ pub fn slab(
         runtime_entries: list.new(),
         main: false,
         entry: None,
+        program_start: None,
         direct_text: None,
         source_digests: map.new(),
         dwarf: None,
@@ -988,6 +995,11 @@ fn from_object_parts(
         std.digest.sha256_hex(raw)
     }
 
+    let start = if main {
+        program_start(raw, obj, unwind)
+    } else {
+        None
+    }
     Ok(Image(
         build_id: take build_id,
         digest: take digest,
@@ -1003,6 +1015,7 @@ fn from_object_parts(
         runtime_entries: object.runtime_entries(raw, obj),
         main,
         entry: obj.entry,
+        program_start: take start,
         direct_text: match object.find_section_index(obj, ".text.hirsel") {
             Some(i) => Some(obj.sections[i].addr),
             None if obj.format == object.MachO => Some(obj.text_addr),
@@ -1102,6 +1115,72 @@ pub fn in_entry(img: Image, address: u64) -> bool noalloc {
         Some(addr_idx) => img.symbols[entry_idx].name == img.symbols[addr_idx].name,
         None => false,
     }
+}
+
+fn relative_target(code: Bytes, at: u64, base: u64, op: u8) -> Option[u64] {
+    if at >= list.len(code) || code[at] != op {
+        return None
+    }
+    let mut reader = std.cursor.new(list.slice(code, at + 1, list.len(code)))
+    let Ok(d) = std.cursor.take_le::[i32](mut reader) else {
+        return None
+    }
+    object.add_signed(int.checked_add(base, at + 5)?, int.widen(d))
+}
+
+pub fn program_start(
+    raw: Bytes,
+    obj: object.ObjectFile,
+    unwind: cfi.UnwindInfo,
+) -> Option[ProgramStart] {
+    if obj.arch != object.X86_64 || obj.format != object.Elf {
+        return None
+    }
+    let stub = view obj.sections[object.find_section_index(obj, ".hirsel_host_entry")?]
+    let text = view obj.sections[object.find_section_index(obj, ".text.hirsel")?]
+    if !stub.executable || stub.size != 16 || !text.executable || text.size <= 32 {
+        return None
+    }
+    let Ok(jump) = object.section_raw_bytes(raw, stub) else {
+        return None
+    }
+    let Ok((off, end)) = object.section_raw_range(raw, text) else {
+        return None
+    }
+    if relative_target(jump, 0, stub.addr, 0xe9) != Some(text.addr)
+        || end - off <= 32
+        || list.slice(raw, off, off + 3) != b"\x48\x8d\x1d"
+        || list.slice(raw, off + 7, off + 32)
+            != b"\x48\x83\xec\x08\x89\xff\x49\x89\xf4\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00\x66\x0f\x1f\x44\x00\x00" {
+        return None
+    }
+    let start = int.checked_add(text.addr, 32)?
+    let (address, size) = cfi.eh_range(unwind, start)?
+    if address != start || size > end - off - 32 {
+        return None
+    }
+    let cfi.Root = cfi.frame_record_step(unwind, start) else {
+        return None
+    }
+    Some(ProgramStart(address, code: clone(list.slice(raw, off + 32, off + 32 + size))))
+}
+
+pub fn called_from_start(img: Image, site: u64, callee: u64) -> bool {
+    let Some(start) = view img.program_start else {
+        return false
+    }
+    if site < start.address
+        || site - start.address < 4
+        || site - start.address >= list.len(start.code) {
+        return false
+    }
+    let Some((target, _)) = cfi.eh_range(img.unwind, callee) else {
+        return false
+    }
+    target > start.address
+        && target - start.address >= list.len(start.code)
+        && relative_target(start.code, site - start.address - 4, start.address, 0xe8)
+            == Some(target)
 }
 
 fn linkage_jump_at_or_before(jump: object.LinkageJump, address: u64) -> bool noalloc {

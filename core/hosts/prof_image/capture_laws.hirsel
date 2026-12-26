@@ -46,6 +46,8 @@ const SYN_NOWHERE: u64 = 18
 // record of its copied callers is 24 bytes below 2^64.
 const SYN_EDGE: u64 = 19
 
+const SYN_NULL: u64 = 20
+
 // The runtime function that a C call's own stack starts with.
 const SYN_FOREIGN: u64 = 15
 
@@ -99,6 +101,10 @@ fn syn_address(f: u64) -> u64 {
 }
 
 fn syn_elf(first: u64, last: u64) -> Bytes {
+    syn_program(first, last, false)
+}
+
+fn syn_program(first: u64, last: u64, direct: bool) -> Bytes {
     let mut fns: List[u64] = []
     for f in first .. last {
         list.push(mut fns, f)
@@ -123,8 +129,18 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
         put_le(mut symtab, 1, 2)
         put_le(mut symtab, SYN_TEXT + i * SYN_FN, 8)
         put_le(mut symtab, SYN_FN, 8)
-        push_cstr(mut strtab, syn_name(fns[i]))
-        let ops: Bytes = if fns[i] == 1 {
+        let start = direct && i == 0
+        push_cstr(
+            mut strtab,
+            if start {
+                "program_start"
+            } else {
+                syn_name(fns[i])
+            },
+        )
+        let ops: Bytes = if start {
+            [0x07u8, 16, 0x41, 0x90, 1, 0x0c, 7, 64, 0x08, 6]
+        } else if fns[i] == 1 {
             [0x07u8, 16]
         } else if fns[i] == SYN_FRAMELESS {
             // The caller's frame is above the return address, and rbp still holds the caller's.
@@ -152,18 +168,48 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
                 text[(i + 1) * SYN_FN - list.len(closing) + k] = closing[k]
             }
         }
-        let fde = make_fde(list.len(frames), 0, SYN_TEXT + i * SYN_FN, SYN_FN, ops)
+        let prefix = if start {
+            32u64
+        } else {
+            0u64
+        }
+        let fde = make_fde(
+            list.len(frames),
+            0,
+            SYN_TEXT + i * SYN_FN + prefix,
+            SYN_FN - prefix,
+            ops,
+        )
         push_eh_entry(mut frames, fde)
     }
     put_le(mut frames, 0, 4)
     let mut names: Bytes = [0u8]
     let mut name_at: List[u64] = []
-    for name in [".text", ".symtab", ".strtab", ".eh_frame", ".shstrtab"] {
+    let code = if direct {
+        ".text.hirsel"
+    } else {
+        ".text"
+    }
+    for name in [clone(code), ".symtab", ".strtab", ".eh_frame", ".shstrtab"] {
         list.push(mut name_at, list.len(names))
         push_cstr(mut names, name)
     }
     // Per section: type, flags, address, link, entry size and bytes.
-    let sections: List[
+    if direct {
+        list.push(mut name_at, list.len(names))
+        push_cstr(mut names, ".hirsel_host_entry")
+        let prefix =
+            b"\x48\x8d\x1d\x00\x00\x00\x00\x48\x83\xec\x08\x89\xff\x49\x89\xf4\x66\x2e\x0f\x1f\x84\x00\x00\x00\x00\x00\x66\x0f\x1f\x44\x00\x00"
+        for i in 0u64 .. list.len(prefix) {
+            text[i] = prefix[i]
+        }
+        // A direct call ending at byte 81 to the function at byte 512.
+        let call = b"\xe8\xaf\x01\x00\x00"
+        for i in 0u64 .. list.len(call) {
+            text[76 + i] = call[i]
+        }
+    }
+    let mut sections: List[
         (u64, u64, u64, u64, u64, Bytes),
     ] = [
         (1u64, 6u64, SYN_TEXT, 0u64, 0u64, clone(text)),
@@ -172,6 +218,12 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
         (1u64, 2u64, 0x100000u64, 0u64, 0u64, clone(frames)),
         (3u64, 0u64, 0u64, 0u64, 0u64, clone(names)),
     ]
+    if direct {
+        let mut stub = b"\xe9"
+        put_le(mut stub, 0x100000000 - count * SYN_FN - 5, 4)
+        pad_to(mut stub, 16)
+        list.push(mut sections, (1u64, 6u64, SYN_TEXT + count * SYN_FN, 0u64, 0u64, take stub))
+    }
     let mut out: Bytes = [0x7fu8, b'E', b'L', b'F', 2, 1, 1]
     pad_to(mut out, 16)
     put_le(mut out, 2, 2)
@@ -223,7 +275,7 @@ fn syn_elf(first: u64, last: u64) -> Bytes {
     put_le(mut header, 56, 2)
     put_le(mut header, 1, 2)
     put_le(mut header, 64, 2)
-    put_le(mut header, 6, 2)
+    put_le(mut header, list.len(sections) + 1, 2)
     put_le(mut header, 5, 2)
     for i in 0u64 .. list.len(header) {
         out[32 + i] = header[i]
@@ -445,7 +497,15 @@ fn syn_pcs(s: SynSample) -> List[u64] {
     let mut out: List[u64] = [syn_address(s.stack[n - 1]) + s.leaf]
     for k in 1u64 .. n {
         // A call can be the last instruction, so a return address may be the next function's.
-        list.push(mut out, syn_address(s.stack[n - 1 - k]) + 1 + (s.leaf * k) % SYN_FN)
+        let f = s.stack[n - 1 - k]
+        list.push(
+            mut out,
+            if f == SYN_NULL {
+                0u64
+            } else {
+                syn_address(f) + 1 + (s.leaf * k) % SYN_FN
+            },
+        )
     }
     out
 }
@@ -1346,6 +1406,55 @@ fn site_names(p: hprof_format.Hprof, callsite: u64) -> String {
         next = site.parent_id
     }
     names
+}
+
+@test
+fn a_short_copy_needs_the_verified_entry_call_and_a_terminated_kernel_chain(tasks: Tasks) waits {
+    let mut t = empty_syn(0, 1, ["cpu-clock"])
+    let cases: List[
+        (List[u64], u64),
+    ] = [
+        ([SYN_NULL, 0, 2, 3], 40u64),
+        ([0, 2, 3], 40),
+        ([SYN_NULL, 0, 4, 3], 40),
+        ([SYN_NULL, 0, 2, 3], 41),
+        ([SYN_NULL, 4, 0, 2, 3], 40),
+        ([SYN_NULL, 2, 3], 40),
+    ]
+    for i in 0u64 .. list.len(cases) {
+        let (stack, leaf) = view cases[i]
+        list.push(
+            mut t.samples,
+            SynSample(
+                ts: SYN_START + 100 + i,
+                worker: 0,
+                event: 0,
+                period: i + 1,
+                stack: clone(stack),
+                leaf,
+                copied: 0,
+                chained: true,
+                task: None,
+            ),
+        )
+    }
+    let shape = shape_of("run")
+    let mut files = syn_files(t, shape)
+    files[0] = ("main", syn_program(0, SYN_IN_MAIN, true))
+    let p = result.unwrap(imported(tasks, take files, shape.form, t.events))
+    let first = view p.cpu_samples[0]
+    assert(first.stack_root == "hirsel_entry" && first.unwind_status == "ok")
+    assert(site_names(p, first.callsite_id) == "program_start;\(syn_name(2));lib_3")
+    for i in 1u64 .. list.len(cases) {
+        assert(p.cpu_samples[i].unwind_status != "ok", "unsupported chain \(i)")
+    }
+    let rows = result.unwrap(prof_query.compute_totals(p, "cpu-clock", true, true, "*"))
+    assert(std.list.any(
+        rows,
+        scoped fn(r: prof_query.TotalRow) -> bool {
+            r.key == "program_start" && r.is_minimum
+        },
+    ))
 }
 
 // The kernel can't list the function that calls a runtime entry, because an entry keeps no frame

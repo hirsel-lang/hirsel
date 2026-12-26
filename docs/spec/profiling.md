@@ -114,7 +114,7 @@ the binary archive header version `7`), `capture_mode`, `target`, `cmdline`,
 `build_id`, `image_digest`, `symbol_tier`, `clock`, `primary_event`,
 `primary_unit`, `freq_hz`, `fallback_reason`, `start_ns`, `duration_ns`,
 `samples_total`, `samples_lost`, `stacks_truncated`, `unwind_failed`,
-`unresolved_samples`, `host_root_samples`, `fiber_root_samples` and
+`unresolved_samples`, `host_root_samples`, `hirsel_entry_samples`, `fiber_root_samples` and
 `kernel_samples`. A capture with CPU sampling adds `cpu_scope_requested` and
 `cpu_scope_achieved`. On Linux it also adds, for each sampled `EVENT`,
 `cpu_period_sampled.EVENT`, `cpu_throttled.EVENT`, and either
@@ -326,7 +326,7 @@ X29. Linux also samples R11 on x86-64 and X9 on AArch64 so CFI can recover
 the caller while the interrupted frame probes its stack. The probe register
 value applies only to the interrupted frame.
 
-`stack_root` is `fiber`, `host`, `truncated`, `failed`, `kernel`,
+`stack_root` is `fiber`, `host`, `hirsel_entry`, `truncated`, `failed`, `kernel`,
 `contradictory` or `unknown`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
 A task's own stack ends at the runtime routine that entered the task, with
@@ -339,6 +339,16 @@ other addresses to copy leaves the sample `truncated`, with the 16 shown. A samp
 hold all the copied addresses. A sample of any other program ends there too, and one of guest code
 always ends at `enter_guest`. All of these end like a task's own stack, but they do not show the
 [functions that made the call](#top-callers-and-callees) and count as incomplete.
+
+On Linux x86-64 a large frame can put the program entry beyond the bytes copied
+by perf. The kernel's frame-pointer chain can still reach it. A `hirsel_entry`
+root records a complete Hirsel stack through the generated startup function.
+The reader checks the executable's entry jump and prefix, the startup unwind
+range and initial undefined return address, and the direct call to the unwound
+callee at the end of a null-terminated chain. This case has status `ok` and
+counts toward `hirsel_entry_samples`. Earlier libc startup frames are outside
+that boundary and `host_root_samples` excludes these samples.
+
 `unwind_status` is `ok`, `fiber_root`, `truncated_stack`, `missing_cfi`,
 `unknown_mapping`, `eval_error` or `not_attempted`. An undefined return address ends the
 walk. On Mach-O, a step out of the main image's `LC_MAIN` entry function to
@@ -1451,6 +1461,9 @@ If either profile lacks compiler remarks the comparison is unavailable.
 references, call, or write bytes nobody read, why each cost is there, and what a capture observed at its
 instructions. `FILE` is a capture, an executable with its debug file, or a remarks file.
 The report is text. `--json` gives the same rows as data.
+Use `--filter GLOB` to match a cost kind such as `direct_release` or a
+definition path. The filter applies after sample attribution and before
+the row limit. The separate missed-optimization table covers the whole input.
 
 ```console
 $ hirsel prof run app --out app.hprof
@@ -1692,8 +1705,12 @@ no other row has the same ones. Those rows and a call that was not inlined or re
 only samples in their own instructions, because the callees would run either way.
 Samples multiplied by a static size are not traffic.
 
-`hirsel prof run --count FILE:LINE[:COL]` counts how often an expression ran. It takes up to
-four, uses hardware breakpoints, and leaves the program's code as it is. A copy of known
+`hirsel prof run` and native Linux `hirsel prof exec` accept up to four
+`--count FILE:LINE[:COL]` positions. With `exec`, supply the matching
+`--debug PATH` from a build with `--prof-markers`. Hardware breakpoints
+count visits to the first emitted instruction. Several costs may share
+that instruction. Adding those counts would count the same visit more
+than once. A copy of known
 size then also has `copied_bytes` under `dynamic`. Each execution stops the thread, so do not
 compare the times of a counting run. Without `--count` nothing is counted, and a host that
 cannot count says so in `warnings` and leaves `executions` null.
