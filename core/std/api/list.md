@@ -13,9 +13,44 @@ A refused growth raises `Capacity`; the element passed to `list.push`
 is cleaned with the unwound frame. `list.try_reserve` returns the refusal as a
 value for inline recovery. Plain elements may be passed as `x` without `take`.
 
-`list.find_byte` returns the first absolute byte index in a checked range.
-`list.find_byte2`, `list.find_byte3` and `list.find_byte4` accept several byte values.
-`list.count_byte` counts every occurrence of a byte in a checked range.
+## Byte ranges
+
+```hirsel
+pub fn find_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noalloc
+pub fn find_byte2(xs: Bytes, start: u64, end: u64, a: u8, b: u8) -> Option[u64] noalloc
+pub fn find_byte3(xs: Bytes, start: u64, end: u64, a: u8, b: u8, c: u8) -> Option[u64] noalloc
+pub fn find_byte4(xs: Bytes, start: u64, end: u64, a: u8, b: u8, c: u8, d: u8) -> Option[u64] noalloc
+pub fn byte_mask(xs: Bytes, start: u64, end: u64, byte: u8) -> u64 noalloc
+pub fn byte_mask4(xs: Bytes, start: u64, end: u64, a: u8, b: u8, c: u8, d: u8) -> u64 noalloc
+pub fn append_byte_offsets(mut out: List[u64], xs: Bytes, start: u64, end: u64, byte: u8)
+```
+
+These operations check the entire half-open range `xs[start..end]` before
+returning a match or appending anything. They raise `Bounds` if `start > end`
+or `end > list.len(xs)`. Indices are relative to `xs`, even when it is a slice.
+Repeating a needle has no effect.
+
+`list.find_byte` through `list.find_byte4` return the first index matching
+any needle, or `None` on an empty range or a miss. `list.rfind_byte` finds the
+last match for one byte. `list.count_byte` counts all matches for one byte.
+
+`list.byte_mask` and `list.byte_mask4` examine the first 64 bytes of the range
+or the whole range if shorter. Bit `i` is set exactly when `xs[start + i]`
+matches any needle in that window. Unused bits are zero. An empty window
+or a miss returns zero. For example, `list.byte_mask(b"x,a,b", 1, 5, b',')`
+returns `5`. For each nonzero mask, `int.trailing_zeros(mask)` gives the
+next relative offset and `mask &= mask - 1` removes it. Advance the window by
+64 bytes once the mask is empty.
+
+`list.append_byte_offsets` appends every matching index in increasing order,
+preserving the existing prefix of `out`. An empty range or a miss leaves
+`out` unchanged. The scan takes one pass and grows the list only when needed.
+For example, `list.append_byte_offsets(mut lines, text, 0, list.len(text), 10)`
+appends the offsets of all LF bytes. Use `list.clear(mut lines)` to reuse
+the allocation for another input.
+
+## Other operations
+
 `list.starts_with` compares the list with a prefix of the same element type.
 `list.ends_with` compares a suffix. `list.find_slice` finds the first contiguous
 match and returns its element index. The empty needle matches at index zero.
