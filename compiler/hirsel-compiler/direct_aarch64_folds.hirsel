@@ -155,6 +155,7 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
         result_to(mut ops, s, ir.value_name(r), T0)
         return
     }
+    let mut sign_extend = false
     let insn = match op {
         ir.Shl | ir.Shr => {
             let field = if direct.signed(ty) {
@@ -175,14 +176,32 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
             } else {
                 aarch64.Sub
             },
-            width: aarch64.X64,
+            width: sum_width(ty),
             rd: dst,
             rn: lhs,
             imm: n,
         ),
-        _ => aarch64.LogicImm(op: logic_kind(op), width: aarch64.X64, rd: dst, rn: lhs, mask: n),
+        _ => {
+            let mask = logic_mask(ty, n)
+            let signed = ty == ir.I32 && (op != ir.BitAnd || mask >> 31 != 0)
+            let width = if signed && aarch64.bitmask(n, aarch64.X64) != Error(aarch64.Bitmask) {
+                aarch64.X64
+            } else {
+                sum_width(ty)
+            }
+            sign_extend = signed && width == aarch64.W32
+            let bits = if width == aarch64.X64 {
+                n
+            } else {
+                mask
+            }
+            aarch64.LogicImm(op: logic_kind(op), width: width, rd: dst, rn: lhs, mask: bits)
+        },
     }
     emit(mut ops, insn)
+    if sign_extend {
+        emit(mut ops, extend(dst, dst, ty))
+    }
     result_to(mut ops, s, ir.value_name(r), dst)
 }
 
@@ -452,7 +471,7 @@ fn elided_mask_plan(
             if has_name(op_uses, vn) {
                 let low = match inst {
                     ir.Binary(op: ir.Shl | ir.Shr, ty: ty, left: l, right: r, ..) => {
-                        r == v && l != v && direct.width_of(ty) == 64 && mask == 63
+                        r == v && l != v && shift_mask(ty, mask)
                     }
                     ir.Store(address: a, value: w) if w == v && !machine.is_wide(b, v) => {
                         let (width, _) = direct.access(b, a)
@@ -539,8 +558,6 @@ fn test_bit_branch(
     Some((k_cmp + 1, reg, int.widen(int.trailing_zeros(mask))))
 }
 
-// 64-bit `add`/`sub`/`and` immediately compared against 0 for Eq/Ne: emit flag-setting
-// `adds`/`subs`/`ands` and skip the separate `cmp r, #0`.
 fn flag_setting_zero_cmp(
     mut out: List[Op],
     b: ir.Body,
@@ -556,16 +573,36 @@ fn flag_setting_zero_cmp(
     let ir.Binary(op: op, ty: ty, left: l, right: r, result: v, fail: None) = b.insts[k] else {
         return 0
     }
-    if direct.width_of(ty) != 64 || (op != ir.Add && op != ir.Sub && op != ir.BitAnd) {
+    if (direct.width_of(ty) != 64 && ty != ir.U32)
+        || (op != ir.Add && op != ir.Sub && op != ir.BitAnd) {
         return 0
     }
-    let Some((k_cmp, cond, cv)) = next_zero_test(b, s, uses, folded, k, end, v) else {
+    let mut at = k
+    let mut tested = v
+    if ty == ir.I64 && op != ir.BitAnd && uses[ir.value_name(v)] == 1 {
+        let next = next_unfolded(b, uses, folded, k + 1, stop)
+        if next < stop {
+            if let Some((input, low, 0xFFFFFFFF)) = bit_mask_const(s, b.insts[next]) && input == v {
+                at = next
+                tested = low
+            }
+        }
+    }
+    let Some((k_cmp, cond, cv)) = next_zero_test(b, s, uses, folded, at, end, tested) else {
         return 0
+    }
+    let width = if at != k {
+        let ir.Compare(ty: ir.U32, ..) = b.insts[k_cmp] else {
+            return 0
+        }
+        aarch64.W32
+    } else {
+        sum_width(ty)
     }
     let branch = flags == Some((k_cmp, cond))
-    let vn = ir.value_name(v)
+    let vn = ir.value_name(tested)
     let discard_and = branch && op == ir.BitAnd && uses[vn] == 1
-    if branch && !discard_and && k_cmp + 1 == end {
+    if width == aarch64.X64 && branch && !discard_and && k_cmp + 1 == end {
         return 0
     }
     let dst = if discard_and {
@@ -586,17 +623,17 @@ fn flag_setting_zero_cmp(
         }
         let lhs = operand(mut out, s, T0, ir.value_name(other))
         if op == ir.BitAnd {
-            aarch64.LogicImm(op: aarch64.Ands, width: aarch64.X64, rd: dst, rn: lhs, mask: n)
+            aarch64.LogicImm(op: aarch64.Ands, width: width, rd: dst, rn: lhs, mask: n)
         } else {
-            aarch64.ArithImm(op: set, width: aarch64.X64, rd: dst, rn: lhs, imm: n)
+            aarch64.ArithImm(op: set, width: width, rd: dst, rn: lhs, imm: n)
         }
     } else {
         let lhs = operand(mut out, s, T0, ir.value_name(l))
         let rhs = operand(mut out, s, T1, ir.value_name(r))
         if op == ir.BitAnd {
-            logic_reg(aarch64.Ands, dst, lhs, rhs, 0)
+            logic_reg_w(aarch64.Ands, width, dst, lhs, rhs, 0)
         } else {
-            reg3(set, dst, lhs, rhs)
+            reg3_w(set, width, dst, lhs, rhs)
         }
     }
     emit(mut out, insn)

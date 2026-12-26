@@ -3795,6 +3795,154 @@ fn plan_counts(p: machine.Plan) -> (u64, u64, u64) {
 }
 
 @test
+fn arm_word_literals_use_the_32_bit_logical_encoding() {
+    for mask in [0xFFFF0001u64, 0x80000001u64, 0x00FF00FFu64] {
+        assert(aarch64.bitmask(mask, aarch64.X64) == Error(aarch64.Bitmask))
+        for (
+            op,
+            opcode,
+        ) in [("bitand", 0x12000000u32), ("bitor", 0x32000000u32), ("bitxor", 0x52000000u32)] {
+            for args in ["v0, v1", "v1, v0"] {
+                let text = "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(mask)\n  v2 = \(op) u32 \(args)\n  return v2\n"
+                let m = arm_integer_member(text)
+                assert(arm_words(m, 0xFFC00000, opcode) == 1, text)
+                let l = clean([take m])
+                for x in all_int_edges(6) {
+                    let want = if op == "bitand" {
+                        x & mask
+                    } else if op == "bitor" {
+                        x | mask
+                    } else {
+                        x ^ mask
+                    }
+                    assert(arm_pair(l, [x]) == (want, 0))
+                }
+            }
+        }
+    }
+    for (
+        mask,
+        opcode,
+    ) in [
+        (0x00FF00FFu64, 0x52000000u32),
+        (0xFF00FF00u64, 0x52000000u32),
+        (0xFFFF0001u64, 0xD2400000u32),
+    ] {
+        let bits = sign_of(mask, 32)
+        let text = "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(bits)\n  v2 = bitxor i32 v0, v1\n  return v2\n"
+        let m = arm_integer_member(text)
+        assert(arm_words(m, 0xFFC00000, opcode) == 1, text)
+        let l = clean([take m])
+        for x in all_int_edges(2) {
+            assert(arm_pair(l, [x]) == (x ^ bits, 0))
+        }
+    }
+}
+
+fn arm_word_result(op: String, x: u64, y: u64) -> u64 {
+    if op == "add" {
+        (x + y) & LOW32
+    } else if op == "sub" {
+        (x + (1u64 << 32) - y) & LOW32
+    } else {
+        x & y
+    }
+}
+
+@test
+fn arm_word_zero_flags_drive_branches_and_selects_after_wrapping() {
+    for (
+        op,
+        reg,
+        imm,
+        literal,
+    ) in [
+        ("add", 0x2B000000u32, 0x31000000u32, 1u64),
+        ("sub", 0x6B000000u32, 0x71000000u32, 1u64),
+        ("and", 0x6A000000u32, 0x72000000u32, 0xFFFF0001u64),
+    ] {
+        for immediate in [false, true] {
+            let rhs = if immediate {
+                "\(literal)u32"
+            } else {
+                "y"
+            }
+            let expr = if op == "and" {
+                "(x & \(rhs))"
+            } else {
+                "int.wrapping_\(op)(x, \(rhs))"
+            }
+            for cmp in ["==", "!="] {
+                for branch in [false, true] {
+                    let arms = if branch {
+                        "{ return a }\n b"
+                    } else {
+                        "{ a } else { b }"
+                    }
+                    let src = "fn f(x: u32, y: u32, a: u32, b: u32) -> u32 { if \(expr) \(cmp) 0 \(arms) }\n"
+                    let (_, _, bodies) = wf_lower(src)
+                    let m = result.unwrap(native.compile_target(bodies[0], 0, member.Aarch64Linux))
+                    if immediate {
+                        assert(arm_words(m, 0xFF800000, imm) == 1, src)
+                    } else {
+                        assert(arm_words(m, 0xFFE0FC00, reg) == 1, src)
+                    }
+                    assert(arm_words(m, 0x7FFFFC1F, 0x7100001F) == 0, src)
+                    if branch {
+                        assert(arm_words(m, 0xFF000010, 0x54000000) == 1, src)
+                    } else {
+                        assert(arm_words(m, 0xFFE00C00, 0x9A800000) == 1, src)
+                    }
+                    let l = clean([take m])
+                    for x in all_int_edges(6) {
+                        for y in [0u64, 1u64, x, 0x80000000u64, LOW32] {
+                            let r = if immediate {
+                                literal
+                            } else {
+                                y
+                            }
+                            let word = arm_word_result(op, x, r)
+                            let want = if (word == 0) == (cmp == "==") {
+                                11u64
+                            } else {
+                                23u64
+                            }
+                            assert(arm_pair(l, [x, y, 11, 23]) == (want, 0), "\(src) x=\(x) y=\(y)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn arm_word_zero_flags_preserve_the_live_result() {
+    for (
+        op,
+        opcode,
+    ) in [("add", 0x2B000000u32), ("sub", 0x6B000000u32), ("bitand", 0x6A000000u32)] {
+        let graph = "graph v1\nvalues 5\nb0(v0, v1):\n  v2 = \(op) u32 v0, v1\n  v3 = const 0\n  v4 = eq u32 v2, v3\n  return v2, v4\n"
+        let m = arm_integer_member(graph)
+        assert(arm_words(m, 0xFFE0FC00, opcode) == 1, graph)
+        let l = clean([take m])
+        for (
+            x,
+            y,
+        ) in [(0u64, 1u64), (LOW32, 1u64), (LOW32, LOW32), (0x80000000u64, 0x80000000u64)] {
+            let word = arm_word_result(op, x, y)
+            let r = returned(execute(l.image, l.starts[0], [x, y], 100))
+            let zero = if word == 0 {
+                1u64
+            } else {
+                0u64
+            }
+            assert((r[0], r[1], r[2]) == (word, 0, zero))
+        }
+    }
+}
+
+@test
 fn select_carries_comparison_flags_across_both_targets() {
     let src =
         #|fn min_i64(a: i64, b: i64) -> i64 { order.min(a, b) }
