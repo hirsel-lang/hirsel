@@ -434,23 +434,24 @@ static void grant(void) {
     input[8] = 2;
 }
 
-static void ignore_int(void) {
-    assert(signal(SIGINT, SIG_IGN) != SIG_ERR && signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+static void background_signals(void) {
+    assert(signal(SIGINT, SIG_IGN) != SIG_ERR && signal(SIGQUIT, SIG_IGN) != SIG_ERR);
 }
 static void ignore_pipe(void) {
     assert(signal(SIGINT, SIG_DFL) != SIG_ERR && signal(SIGPIPE, SIG_IGN) != SIG_ERR);
 }
 static void default_signals(void) {
-    assert(signal(SIGINT, SIG_DFL) != SIG_ERR && signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+    assert(signal(SIGINT, SIG_DFL) != SIG_ERR && signal(SIGQUIT, SIG_DFL) != SIG_ERR);
+    assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
 }
 static void ignore_chld(void) {
     assert(signal(SIGCHLD, SIG_IGN) != SIG_ERR);
 }
 
-static uint8_t kept_int(Word ctx, Word cfg, Word out) {
+static uint8_t kept_background_signals(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     Word pipes[3];
-    prints(ctx, SHELL, "kill -2 $$; echo kept", (Options){0}, "kept\n");
+    prints(ctx, SHELL, "kill -2 $$; kill -3 $$; echo kept", (Options){0}, "kept\n");
     Word proc = ok(start(ctx, SHELL, "kill -13 $$; echo kept", (Options){.in = DISCARD, .out = DISCARD}, pipes));
     assert(wait_for(ctx, proc) == SIGNALLED(SIGPIPE));
     return 0;
@@ -668,6 +669,7 @@ static void terminal(void) {
 }
 
 int main(int argc, char **argv) {
+    default_signals();
     alarm(60);
 #ifdef __linux__
     if (argc > 1) {
@@ -726,7 +728,7 @@ int main(int argc, char **argv) {
     refused(no_row, "not started: Exec=host has a malformed binding\n");
     refused(no_mask, NULL);
     assert(!*startup(few_files, limited, 0));
-    assert(!*startup(ignore_int, kept_int, 0));
+    assert(!*startup(background_signals, kept_background_signals, 0));
     assert(!*startup(ignore_pipe, kept_pipe, 0));
     assert(!*startup(default_signals, ended_signals, 0));
     assert(!*startup(ignore_chld, reaped_chld, 0));
