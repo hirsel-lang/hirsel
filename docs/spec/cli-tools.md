@@ -1808,25 +1808,33 @@ and the `--json` envelope).
 `prof summary` names [the largest removable cause](profiling.md#the-largest-removable-cause)
 as text. `--json` gives the same as data.
 
-The residue command checks the packages of a corpus manifest and writes a tab-separated
-row for each runtime check of the named functions and of every function they call. A row
-names the function, the first blocks of the loops around the check, its block and
-instruction, its place in the source, its kind and what rules the failure out, such as
-`v7 != 0`. Blocks and instructions are numbered in the lowered body, before any rewrite.
-An empty header field means no loop, a `term` instruction is the branch that ends the
-block, and `-` stands for a check nothing in the source wrote.
+The residue command checks the packages of a corpus manifest. It reports checks in the
+named functions and the functions they reach, one tab-separated row per reachable lowered
+instruction with a failure edge and per branch arm that leads directly to a raise. Each
+row names the function, enclosing loop headers, block, instruction, source location, kind
+and the fact that would rule out failure, such as `v7 != 0`. Block, instruction and value
+numbers refer to the original lowered body. An empty header field means no loop, `term`
+identifies a branch and `-` means no source location was available.
 
 | Kind | Check |
 |---|---|
 | `arithmetic` | The result fits its type, the divisor is valid or the shift count is in range. |
 | `bounds`, `unwrap`, `assert`, `capacity`, `fail`, `raise` | A branch that stops the function, by the cause it raises. |
+| `memory` | Address calculation (`Place`) or a drop (`Drop`) succeeds. |
+| `step` | The task has a step left (`Tick`). |
+| `stack` | A stack check (`Tick` or a branch to a stack raise) succeeds. |
 | `call` | The callee does not fail. |
 
-The outcome is what the compiler did: `removed` means the planned body no longer makes the
-check, and `kept` means it does. The status is what the analysis establishes: `implied`
-means the failure can't happen, and `open` means the fact in the row is still needed. A
-check that is implied but kept is one that a further round of the same rewrites removes.
-The rows describe the program before machine code is selected.
+The **outcome** describes the check after `lower.simplify`. A `kept` check still has its
+failure edge. A `removed` check lost that edge, folded to a constant or became a jump to
+the other arm. The **status** includes one extra `lower.reuse_words` probe. An `open`
+check survives both stages. An `implied` check is removed by the end of the probe, so
+`implied` with `kept` means only the extra probe removed it.
+
+Either column can say `unknown` when the report cannot trace the check unambiguously,
+including a missing or duplicated instruction, a changed failure target or a branch that
+now jumps straight to failure. The report describes these two analyses before code
+selection. It makes no prediction about native planning or emitted machine code.
 
 See [live capture](profiling.md#linux-sampling), [tape replay](profiling.md#tape-replay),
 [memory and budgets](profiling.md#memory-and-budgets),

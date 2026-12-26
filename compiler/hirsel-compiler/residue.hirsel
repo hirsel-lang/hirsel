@@ -1,6 +1,6 @@
-/// The runtime checks of `roots` and all they reach: one tab-separated row for each arithmetic
-/// operation, call and branch that can stop the function, with what the rewrites before code
-/// selection did to it. Blocks and instructions are numbered as lowered.
+/// The runtime checks of `roots` and all they reach: one tab-separated row for each operation,
+/// call and branch that can stop the function, with what the rewrites before code selection did
+/// to it. Blocks and instructions are numbered as lowered.
 pub fn residue(
     m: source.syntax.Module,
     c: check.Checked,
@@ -25,18 +25,8 @@ pub fn residue(
                 Some(k) => ir.int_text(k),
                 None => "term",
             }
-            let status = if row.implied {
-                "implied"
-            } else {
-                "open"
-            }
-            let outcome = if row.removed {
-                "removed"
-            } else {
-                "kept"
-            }
             ir.put_text(
-                mut out, "\(name)\t\(row.headers)\tb\(row.block)\t\(inst)\t\(site)\t\(row.kind)\t\(status)\t\(outcome)\t\(row.fact)\n",
+                mut out, "\(name)\t\(row.headers)\tb\(row.block)\t\(inst)\t\(site)\t\(row.kind)\t\(row.status)\t\(row.outcome)\t\(row.fact)\n",
             )
         }
     }
@@ -51,84 +41,172 @@ type ResidueRow {
     // The instruction whose place in the source the check has.
     at: Option[u64],
     kind: String,
-    implied: bool,
-    removed: bool,
+    status: String,
+    outcome: String,
     // What rules the failure out.
     fact: String
 }
 
-// The checks a rewritten body still makes, by the names of the body it came from.
-type ResidueLeft {
-    values: List[bool],
-    calls: List[bool],
-    // Whether each block is reached.
-    reach: List[bool],
-    // The blocks each reached block leaves for.
-    next: List[List[u64]]
+pkg type ResidueCheck: key = Unseen | Kept | Removed | Unknown
+
+pkg type ResidueChecks {
+    insts: List[ResidueCheck],
+    branches: List[(ResidueCheck, ResidueCheck)]
 }
 
-fn residue_left(b: ir.Body) -> ResidueLeft {
-    let reach = direct.reached_blocks(b)
-    let mut values: List[bool] = ir.empty_list()
-    ir.fill(mut values, int.widen(b.values), false)
-    let mut calls: List[bool] = ir.empty_list()
-    ir.fill(mut calls, list.len(b.calls), false)
-    let mut next: List[List[u64]] = ir.empty_list()
-    for t in 0u64 .. list.len(b.blocks) {
-        let mut to: List[u64] = ir.empty_list()
-        if reach[t] {
-            ir.successors(b, t, mut to)
-            for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-                match b.insts[k] {
-                    ir.Binary(result: r, fail: Some(_), ..) => {
-                        values[ir.value_name(r)] = true
-                    }
-                    ir.Call(call: r) => {
-                        calls[int.widen(r.id)] = true
-                    }
-                    _ => {}
+// Only the probe's copy uses source metadata for identity. These passes copy origins
+// and raise sites with the instructions and blocks they move or renumber. Zero is
+// reserved for synthetic rows and numbers that cannot fit a source location.
+pkg fn residue_mark(mut b: ir.Body) {
+    let limit = if list.is_empty(b.inlined) {
+        2147483647u64
+    } else {
+        (1u64 << ir.INLINE_SITE) - 1
+    }
+    for k in 0u64 .. list.len(b.origins) {
+        let o = b.origins[k]
+        let tag: u32 = if k < limit {
+            ir.narrow(k + 1)
+        } else {
+            0
+        }
+        b.origins[k] = ir.origin(o.site, ir.cleaning(o), tag)
+    }
+    for t in 0u64 .. list.len(b.raises) {
+        if b.task_base == 0 && t >= list.len(b.sites) {
+            ir.push(mut b.sites, ir.empty_text())
+            ir.push(mut b.site_offsets, 0)
+        }
+        b.raises[t] = if t < limit {
+            ir.narrow(t + 1)
+        } else {
+            0
+        }
+    }
+}
+
+fn residue_instruction(b: ir.Body, k: u64, w: ir.Body, j: u64) -> ResidueCheck {
+    let Some(stop) = ir.fail_of(b, b.insts[k]) else {
+        return Unknown
+    }
+    let same = match (b.insts[k], w.insts[j]) {
+        (ir.Binary(..), ir.Const(..)) => return Removed,
+        (ir.Binary(op: a, ty: x, ..), ir.Binary(op: c, ty: y, ..)) => a == c && x == y,
+        (ir.Place(..), ir.Place(..)) | (ir.Drop(..), ir.Drop(..)) => true,
+        (ir.Tick(stack: a, ..), ir.Tick(stack: c, ..)) => a == c,
+        (ir.Call(call: a), ir.Call(call: c)) => {
+            b.calls[int.widen(a.id)].callee == w.calls[int.widen(c.id)].callee
+        }
+        _ => false,
+    }
+    if !same {
+        return Unknown
+    }
+    let Some(f) = ir.fail_of(w, w.insts[j]) else {
+        return Removed
+    }
+    if int.widen(w.raises[int.widen(f.id)]) == int.widen::[u32, u64](stop.id) + 1 {
+        Kept
+    } else {
+        Unknown
+    }
+}
+
+fn residue_target(b: ir.Body, edge: ir.EdgeId) -> u64 {
+    int.widen(b.edges[int.widen(edge.id)].target.id)
+}
+
+fn residue_branch(b: ir.Body, t: u64, w: ir.Body, s: u64) -> (ResidueCheck, ResidueCheck) {
+    let ir.Branch(condition: on, yes: y, no: n) = b.blocks[t].term else {
+        return (Unknown, Unknown)
+    }
+    let yes = residue_target(b, y)
+    let no = residue_target(b, n)
+    match w.blocks[s].term {
+        ir.Branch(condition: c, yes: a, no: d) => {
+            let left = residue_target(w, a)
+            let right = residue_target(w, d)
+            if on == c
+                && int.widen(w.raises[left]) == yes + 1
+                && int.widen(w.raises[right]) == no + 1 {
+                let kept_yes = if b.blocks[yes].term == w.blocks[left].term {
+                    Kept
+                } else {
+                    Unknown
+                }
+                let kept_no = if b.blocks[no].term == w.blocks[right].term {
+                    Kept
+                } else {
+                    Unknown
+                }
+                return (kept_yes, kept_no)
+            }
+        }
+        ir.Jump(e) => {
+            let to: u64 = int.widen(w.raises[residue_target(w, e)])
+            if yes != no && to == yes + 1 {
+                return (Unknown, Removed)
+            }
+            if yes != no && to == no + 1 {
+                return (Removed, Unknown)
+            }
+        }
+        _ => {}
+    }
+    (Unknown, Unknown)
+}
+
+pkg fn residue_checks(b: ir.Body, w: ir.Body) -> ResidueChecks {
+    let mut insts: List[ResidueCheck] = ir.empty_list()
+    let mut branches: List[(ResidueCheck, ResidueCheck)] = ir.empty_list()
+    ir.fill(mut insts, list.len(b.insts), Unseen)
+    ir.fill(mut branches, list.len(b.blocks), (Unseen, Unseen))
+    let reach = direct.reached_blocks(w)
+    for s in 0u64 .. list.len(w.blocks) {
+        if !reach[s] {
+            continue
+        }
+        let block: u64 = int.widen(w.raises[s])
+        if block > 0 && block <= list.len(branches) {
+            let t = block - 1
+            branches[t] = if branches[t].0 == Unseen {
+                residue_branch(b, t, w, s)
+            } else {
+                (Unknown, Unknown)
+            }
+        }
+        for j in int.widen(w.blocks[s].insts.start) .. ir.end(w.blocks[s].insts) {
+            let tag: u64 = int.widen(ir.written_at(w.origins[j]))
+            if tag > 0 && tag <= list.len(insts) {
+                let k = tag - 1
+                insts[k] = if insts[k] == Unseen {
+                    residue_instruction(b, k, w, j)
+                } else {
+                    Unknown
                 }
             }
         }
-        ir.push(mut next, take to)
     }
-    ResidueLeft(values: take values, calls: take calls, reach: take reach, next: take next)
+    ResidueChecks(insts: take insts, branches: take branches)
 }
 
-// Whether the check that sends block `t` to `stop` is still made. A rewrite may move the
-// branch of an empty block into those that jump to it.
-fn residue_branches(before: ResidueLeft, after: ResidueLeft, t: u64, stop: u64) -> bool {
-    if after.reach[t] {
-        return list.contains(after.next[t], stop)
+fn residue_status(after: ResidueCheck, last: ResidueCheck) -> String {
+    match (after, last) {
+        (Kept, Kept) => "open",
+        (Kept, Removed) | (Removed, Removed) => "implied",
+        _ => "unknown",
     }
-    for p in 0u64 .. list.len(after.next) {
-        if list.contains(after.next[p], stop) && !list.contains(before.next[p], stop) {
-            return true
-        }
-    }
-    false
 }
 
-fn residue_rows(
-    m: source.syntax.Module,
-    c: check.Checked,
-    p: lower.Program,
-    b: ir.Body,
-) -> Result[List[ResidueRow], String] {
-    let planned = match (lower.simplify(b) ?=> lower.rewrite_diagnostic).body {
-        Some(take done) => take done,
-        None => ir.dup(b),
+fn residue_outcome(after: ResidueCheck) -> String {
+    match after {
+        Kept => "kept",
+        Removed => "removed",
+        Unknown | Unseen => "unknown",
     }
-    let before = residue_left(b)
-    let after = residue_left(planned)
-    // The rewrites run once. What they prove when run again on their own result is implied,
-    // though the compiled body still checks it.
-    let mut known = lower.nothing_known()
-    let last = match lower.reuse_words(planned, mut known) {
-        Some(again) => residue_left(again),
-        None => residue_left(planned),
-    }
-    let headers = direct.loop_headers(b)
+}
+
+fn residue_defs(b: ir.Body) -> List[Option[u64]] {
     let mut defs: List[Option[u64]] = ir.empty_list()
     ir.fill(mut defs, int.widen(b.values), None)
     for k in 0u64 .. list.len(b.insts) {
@@ -139,9 +217,32 @@ fn residue_rows(
             _ => {}
         }
     }
+    take defs
+}
+
+fn residue_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    b: ir.Body,
+) -> Result[List[ResidueRow], String] {
+    let mut planned = ir.dup(b)
+    residue_mark(mut planned)
+    if let Some(take done) = (lower.simplify(planned) ?=> lower.rewrite_diagnostic).body {
+        planned = take done
+    }
+    let before_reach = direct.reached_blocks(b)
+    let before_defs = residue_defs(b)
+    let after = residue_checks(b, planned)
+    let mut known = lower.nothing_known()
+    let last = match lower.reuse_words(planned, mut known) {
+        Some(again) => residue_checks(b, again),
+        None => ir.dup(after),
+    }
+    let headers = direct.loop_headers(b)
     let mut out: List[ResidueRow] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
-        if !before.reach[t] {
+        if !before_reach[t] {
             continue
         }
         let mut within = ir.empty_text()
@@ -155,29 +256,27 @@ fn residue_rows(
             if ir.fail_of(b, b.insts[k]) == None {
                 continue
             }
-            let (kind, fact, kept, held) = match b.insts[k] {
+            let (kind, fact) = match b.insts[k] {
                 ir.Binary(
                     op: op,
                     ty: ty,
-                    result: r,
                     left: x,
                     right: y,
                     ..,
-                ) => (
-                    "arithmetic",
-                    arithmetic_fact(b, defs, op, ty, x, y),
-                    after.values[ir.value_name(r)],
-                    last.values[ir.value_name(r)],
-                ),
+                ) => ("arithmetic", arithmetic_fact(b, before_defs, op, ty, x, y)),
                 ir.Call(
                     call: r,
                 ) => (
                     "call", "\(residue_callee(m, c, p, b, b.calls[int.widen(r.id)].callee)) does not fail",
-                    after.calls[int.widen(r.id)],
-                    last.calls[int.widen(r.id)],
                 ),
-                _ => ("memory", "the operation does not fail", after.reach[t], last.reach[t]),
+                ir.Place(..) => ("memory", "address calculation succeeds"),
+                ir.Drop(..) => ("memory", "drop succeeds"),
+                ir.Tick(stack: Some(_), ..) => ("stack", "the stack budget suffices"),
+                ir.Tick(stack: None, ..) => ("step", "the step budget suffices"),
+                _ => continue,
             }
+            let after_trace = after.insts[k]
+            let last_trace = last.insts[k]
             ir.push(
                 mut out,
                 ResidueRow(
@@ -186,8 +285,8 @@ fn residue_rows(
                     inst: Some(k),
                     at: Some(k),
                     kind: ir.dup(kind),
-                    implied: !held,
-                    removed: !kept,
+                    status: residue_status(after_trace, last_trace),
+                    outcome: residue_outcome(after_trace),
                     fact: ir.dup(fact),
                 ),
             )
@@ -196,7 +295,7 @@ fn residue_rows(
             continue
         }
         for (edge, holds) in [(yes, false), (no, true)] {
-            let stop: u64 = int.widen(b.edges[int.widen(edge.id)].target.id)
+            let stop = residue_target(b, edge)
             let ir.Raise(cause: cause, ..) = b.blocks[stop].term else {
                 continue
             }
@@ -209,7 +308,12 @@ fn residue_rows(
                 ir.Recorded => "raise",
                 ir.Stack => "stack",
             }
-            let def = defs[ir.value_name(on)]
+            let def = before_defs[ir.value_name(on)]
+            let (after_trace, last_trace) = if holds {
+                (after.branches[t].1, last.branches[t].1)
+            } else {
+                (after.branches[t].0, last.branches[t].0)
+            }
             ir.push(
                 mut out,
                 ResidueRow(
@@ -218,9 +322,9 @@ fn residue_rows(
                     inst: None,
                     at: def,
                     kind: ir.dup(kind),
-                    implied: !residue_branches(before, last, t, stop),
-                    removed: !residue_branches(before, after, t, stop),
-                    fact: condition_fact(b, defs, on, holds),
+                    status: residue_status(after_trace, last_trace),
+                    outcome: residue_outcome(after_trace),
+                    fact: condition_fact(b, before_defs, on, holds),
                 ),
             )
         }
@@ -258,7 +362,7 @@ fn arithmetic_fact(
         ir.I8 => ("i8", true, 8u64),
     }
     match op {
-        ir.Div | ir.Rem => if signed {
+        ir.Div | ir.Rem => if signed && op == ir.Div {
             "\(right) != 0 and not (\(left) == \(name) minimum and \(right) == -1)"
         } else {
             "\(right) != 0"
