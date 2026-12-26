@@ -71,17 +71,26 @@ const NUMBERING_PART: u64 = 4
 const BORROW_PART: u64 = 7
 
 fn append_fact(mut out: Bytes, kind: u64, data: Bytes) {
+    append_hashed_fact(mut out, kind, data, digest_bytes(data))
+}
+
+fn append_hashed_fact(mut out: Bytes, kind: u64, data: Bytes, digest: Digest) {
     put_u64(mut out, kind)
     put_u64(mut out, list.len(data))
-    put_digest(mut out, digest_bytes(data))
+    put_digest(mut out, digest)
     ir.extend(mut out, data)
 }
 
 // The part of that kind, or None when there is none that is whole.
 pkg fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
+    let (take data, _) = checked_part(buf, kind)?
+    Some(take data)
+}
+
+fn checked_part(buf: Bytes, kind: u64) -> Option[(Bytes, Digest)] {
     let mut pos = 0u64
     let mut ok = true
-    let mut out: Option[Bytes] = None
+    let mut out: Option[(Bytes, Digest)] = None
     while pos < list.len(buf) {
         let found = par_rd_u64(buf, mut pos, mut ok)
         let n = par_rd_u64(buf, mut pos, mut ok)
@@ -94,7 +103,7 @@ pkg fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
             if digest_bytes(data) != digest {
                 return None
             }
-            out = Some(ir.dup(data))
+            out = Some((ir.dup(data), digest))
         }
         pos += n
     }
@@ -171,7 +180,11 @@ fn save_contributions(
     }
     let mut packed: Bytes = list.with_capacity(size)
     for (kind, data) in view parts {
-        append_fact(mut packed, kind, data)
+        if kind == SCHEDULE_PART {
+            append_hashed_fact(mut packed, kind, data, r.next.schedule)
+        } else {
+            append_fact(mut packed, kind, data)
+        }
     }
     r.next.facts = take packed
 }
@@ -406,8 +419,7 @@ fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.Type
 }
 
 // The schedule numbers types of instance arguments first. Continue exactly
-// that numbering with the fields and signatures, as settle_types does. Keep
-// constants, loans, layouts and body columns out of this table.
+// that numbering with the fields and signatures, as settle_types does.
 fn bound_headers(
     m: source.syntax.Module,
     c: Ctx,
@@ -418,7 +430,9 @@ fn bound_headers(
     if !headers.settled
         || headers.prelude_resource != NONE
         || list.len(c.signatures) != list.len(m.functions)
-        || list.len(c.field_ty) != list.len(m.fields) {
+        || list.len(c.field_ty) != list.len(m.fields)
+        || list.len(c.borrow_hashes) != list.len(m.functions)
+        || list.len(c.layout_hashes) != list.len(m.records) {
         return []
     }
     let mut to = Settle(rows: [], slots: [], moved: [], find: false)
@@ -432,7 +446,7 @@ fn bound_headers(
     let mut signatures = ir.dup(c.signatures)
     move_all(c.tys, mut to, mut fields)
     move_signatures(c.tys, mut to, mut signatures)
-    let mut buf: Bytes = []
+    let mut buf: Bytes = list.with_capacity(12 * list.len(signatures) + 32 * list.len(m.records))
     put_digest(mut buf, r.next.context)
     put_digest(mut buf, r.next.schedule)
     put_var(mut buf, first)
@@ -493,7 +507,57 @@ fn bound_headers(
     for i in c.generic.sums .. list.len(m.sums) {
         put_str(mut buf, idx.sum_names[i])
     }
+    for d in c.layout_hashes {
+        put_digest(mut buf, d)
+    }
+    // Written functions already have loan pages. Copies belong to the
+    // schedule, and often share the same contract across many types.
+    let mut slots: Map[Digest, u32] = map.new()
+    for i in c.generic.functions .. list.len(m.functions) {
+        let d = c.borrow_hashes[i]
+        if let Some(slot) = ir.map_get(slots, d) {
+            put_row(mut buf, slot)
+            continue
+        }
+        let slot: u32 = ir.narrow(map.len(slots))
+        ir.map_insert(mut slots, d, slot)
+        put_row(mut buf, slot)
+        let contract = view c.borrow_contracts[i]
+        put_var(mut buf, list.len(contract.params))
+        for param in contract.params {
+            put_paths(mut buf, param.reads)
+            put_paths(mut buf, param.writes)
+        }
+        put_var(mut buf, list.len(contract.results))
+        for origin in contract.results {
+            put_row(mut buf, origin.param)
+            put_rows(mut buf, origin.path)
+        }
+        put_bool(mut buf, contract.source_result)
+    }
     take buf
+}
+
+fn put_paths(mut buf: Bytes, paths: List[source.borrow_contract.FieldPath]) {
+    put_var(mut buf, list.len(paths))
+    for path in paths {
+        put_rows(mut buf, path)
+    }
+}
+
+fn read_paths(buf: Bytes, mut pos: u64, mut ok: bool) -> List[source.borrow_contract.FieldPath] {
+    let n = rd_count(buf, mut pos, mut ok)
+    let mut paths: List[source.borrow_contract.FieldPath] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut paths, rd_rows(buf, mut pos, mut ok))
+    }
+    take paths
+}
+
+type BoundLoans {
+    layouts: List[Digest],
+    slots: List[u32],
+    contracts: LoanDictionary
 }
 
 // Called only after exact_outline and the authenticated schedule match.
@@ -503,7 +567,7 @@ fn read_bound_headers(
     c: Ctx,
     r: Recording,
     buf: Bytes,
-) -> Option[(List[types.TypeRow], List[u32], List[Signature], bool, List[String])] {
+) -> Option[(List[types.TypeRow], List[u32], List[Signature], bool, List[String], BoundLoans)] {
     let mut pos = 0u64
     let mut ok = true
     if rd_digest(buf, mut pos, mut ok) != r.next.context
@@ -572,10 +636,63 @@ fn read_bound_headers(
         }
         ir.push(mut names, take name)
     }
+    let mut layouts: List[Digest] = list.with_capacity(list.len(m.records))
+    for _ in 0u64 .. list.len(m.records) {
+        ir.push(mut layouts, rd_digest(buf, mut pos, mut ok))
+    }
+    let mut slots: List[u32] = list.with_capacity(n - c.generic.functions)
+    let mut contracts: LoanDictionary = []
+    for i in c.generic.functions .. n {
+        let slot: u64 = int.widen(rd_row(buf, mut pos, mut ok))
+        let f = m.functions[i]
+        if !ok || slot > list.len(contracts) {
+            return None
+        }
+        if slot == list.len(contracts) {
+            let count = rd_count(buf, mut pos, mut ok)
+            if !ok || count != int.widen(f.params.len) {
+                return None
+            }
+            let mut params: List[source.borrow_contract.ParamAccess] = list.with_capacity(count)
+            for _ in 0u64 .. count {
+                let reads = read_paths(buf, mut pos, mut ok)
+                let writes = read_paths(buf, mut pos, mut ok)
+                ir.push(
+                    mut params,
+                    source.borrow_contract.ParamAccess(reads: take reads, writes: take writes),
+                )
+            }
+            let mut results: List[source.borrow_contract.ResultOrigin] = []
+            for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+                let param = rd_row(buf, mut pos, mut ok)
+                let path = rd_rows(buf, mut pos, mut ok)
+                ir.push(
+                    mut results,
+                    source.borrow_contract.ResultOrigin(param: param, path: take path),
+                )
+            }
+            let source_result = par_rd_bool(buf, mut pos, mut ok)
+            ir.push(
+                mut contracts,
+                source.borrow_contract.BorrowContract(
+                    params: take params,
+                    results: take results,
+                    source_result: source_result,
+                ),
+            )
+        }
+        if !ok
+            || list.len(contracts[slot].params) != int.widen(f.params.len)
+            || contracts[slot].source_result != f.source_result {
+            return None
+        }
+        ir.push(mut slots, ir.narrow(slot))
+    }
     if !ok || pos != list.len(buf) {
         return None
     }
-    Some((take extra, take fields, take signatures, boxed, take names))
+    let loans = BoundLoans(layouts: take layouts, slots: take slots, contracts: take contracts)
+    Some((take extra, take fields, take signatures, boxed, take names, take loans))
 }
 
 fn bound_token(tokens: List[u32], at: u32) -> Option[u32] {
@@ -600,7 +717,7 @@ fn bind_saved_headers(
         return Ok(())
     }
     let Some(
-        (take extra, take fields, take signatures, boxed, take names),
+        (take extra, take fields, take signatures, boxed, take names, take loans),
     ) = read_bound_headers(m, c, r, buf) else {
         return Ok(())
     }
@@ -615,6 +732,23 @@ fn bind_saved_headers(
     reserve_types(c.tys, mut c.type_slots)
     c.field_ty = take fields
     c.signatures = take signatures
+    let BoundLoans(layouts: take layouts, slots: take slots, contracts: take contracts) = take loans
+    headers.layout_hashes = take layouts
+    // resume_copies discards these rows if a written contract changes.
+    if list.len(headers.loans.dirty) == c.generic.functions {
+        let mut hashes: List[Digest] = list.with_capacity(list.len(contracts))
+        let mut scratch: Bytes = []
+        for contract in view contracts {
+            ir.push(mut hashes, borrow_contract_digest_into(contract, mut scratch))
+        }
+        ir.fill(mut headers.loans.dirty, list.len(slots), false)
+        list.reserve(mut headers.loans.hashes, list.len(slots))
+        list.reserve(mut headers.loans.retained, list.len(slots))
+        for slot in slots {
+            ir.push(mut headers.loans.hashes, hashes[int.widen(slot)])
+            ir.push(mut headers.loans.retained, Some(ir.dup(contracts[int.widen(slot)])))
+        }
+    }
     headers.program = tested_program(m, row)
     headers.program_box = boxed
     settle_headers(
@@ -667,10 +801,10 @@ fn resume_build(
             return
         }
     }
-    let Some(part) = facts_part(s.recording.previous.facts, SCHEDULE_PART) else {
+    let Some((take part, digest)) = checked_part(s.recording.previous.facts, SCHEDULE_PART) else {
         return
     }
-    if digest_bytes(part) != s.recording.previous.schedule {
+    if digest != s.recording.previous.schedule {
         return
     }
     let Some((take tys, take saved)) = unpack_copies(m, part) else {
@@ -704,6 +838,8 @@ fn resume_build(
         compile_stats.enter(mut s.stats.sections)
         compile_stats.handled(mut s.stats.sections, list.len(r.generic.rows), list.len(part))
         compile_stats.leave(mut s.stats.sections, "schedule_matched")
+        s.recording.schedule_rows = take part
+        s.recording.next.schedule = digest
     }
 }
 
@@ -733,12 +869,12 @@ fn resume_copies(
     c.stated_loops = ir.dup(row.stated_loops)
     c.contained_kinds = contained_kinds(m, row.foreign)
     begin_templates(m, c, mut s.recording)
-    bind_saved_headers(m, mut c, row, mut s.recording, mut r.headers, mut s.stats.sections)?
     // The discovery log expects pending requests. Here the copies already
     // exist, so check the settled headers and keep the log for discovery.
     r
         .headers
         .loans = opening_loans(s.recording.previous, [], s.recording.next, mut s.stats.sections)
+    bind_saved_headers(m, mut c, row, mut s.recording, mut r.headers, mut s.stats.sections)?
     compile_stats.enter(mut s.stats.sections)
     let ends = round_headers(m, mut c, schemas, selected, mut r.headers, mut s.recording.templates)
     compile_stats.leave(mut s.stats.sections, "resumed_items")
