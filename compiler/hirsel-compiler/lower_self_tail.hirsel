@@ -60,6 +60,125 @@ fn returns_call(b: ir.Body, from: u64, row: ir.CallRow) -> bool {
 // and raises Stack at the original site. No intervening activation may miss the debit.
 const TAIL_FRAME_BYTES: u64 = 16
 
+// Splicing removes the initial call as well. Charge that frame before the first guard.
+fn debit_inline_frame(mut b: ir.Body, origin: ir.Origin) {
+    let ir.Call(call: id) = b.insts[list.len(b.insts) - 1] else {
+        fail("missing inline stack pointer")
+    }
+    let at: u64 = int.widen(b.calls[int.widen(id.id)].results.start)
+    let depth = b.pool[at]
+    let here = fresh_value(mut b)
+    let cost = fresh_value(mut b)
+    b.pool[at] = here
+    ir.push(mut b.insts, ir.Const(result: cost, bits: TAIL_FRAME_BYTES))
+    ir.push(mut b.origins, origin)
+    ir.push(
+        mut b.insts,
+        ir.Binary(op: ir.Sub, ty: ir.I64, result: depth, left: here, right: cost, fail: None),
+    )
+    ir.push(mut b.origins, origin)
+}
+
+fn tail_fits(g: ir.Body, growth: u64, rows: u64) -> bool {
+    if list.len(g.insts) > INLINE_GROWTH
+        || list.len(g.blocks) > 64
+        || list.len(g.inlined) + rows + 1 > INLINE_ROWS
+        || inline_cost(g) + 2 > growth {
+        return false
+    }
+    for a in g.addresses {
+        if let ir.ValueBase(_) | ir.BaseAddress(_) = a.base {
+            continue
+        }
+        return false
+    }
+    for inst in g.insts {
+        if let ir.Literal(..) = inst {
+            return false
+        }
+    }
+    for blk in g.blocks {
+        if let ir.Raise(cause: cause, ..) = blk.term {
+            if let ir.Stack | ir.Bounds | ir.Recorded | ir.Unwrap(None) = cause {
+                continue
+            }
+            return false
+        }
+    }
+    true
+}
+
+fn tail_site(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    b: ir.Body,
+    owner: u64,
+) -> Option[(u64, u64, u64)] {
+    let mut site: Option[(u64, u64, u64)] = None
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            let ir.Call(call: call) = b.insts[k] else {
+                continue
+            }
+            let row = b.calls[int.widen(call.id)]
+            let ir.Direct(id) = row.callee else {
+                continue
+            }
+            let f: u64 = int.widen(id)
+            if f == owner
+                || f >= list.len(m.functions)
+                || row.fail == None
+                || ir.cleaning(b.origins[k])
+                || is_view_ptr(mut p, f)
+                || leaf_facts(m, c, mut p, f) & (LEAF_EMBEDS | LEAF_FAILS) != LEAF_FAILS {
+                continue
+            }
+            if site != None {
+                return None
+            }
+            site = Some((t, k, f))
+        }
+    }
+    let (t, k, f) = site?
+    let flow = pr_flow(pr_exits(b))?
+    let n = list.len(b.blocks)
+    let loops = div_loop_blocks(flow, pr_idoms(flow, n), n)
+    if loops[t] {
+        Some((t, k, f))
+    } else {
+        None
+    }
+}
+
+fn inline_tail_loop(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    owner: u64,
+    mut b: ir.Body,
+    growth: u64,
+) -> Result[(), String] {
+    let Some((t, k, f)) = tail_site(m, c, mut p, b, owner) else {
+        return Ok(())
+    }
+    let limit: u32 = ir.narrow(1u64 << ir.INLINE_SITE)
+    if source.syntax.expr_span(m, m.functions[owner].body).len >= limit
+        || source.syntax.expr_span(m, embedded_body(m, mut p, f)).len >= limit {
+        return Ok(())
+    }
+    let mut projected = false
+    let mut looped = false
+    let g = lower_one(m, c, f, false, [], mut p, mut projected, None, true, mut looped)?
+    if looped
+        && tail_fits(g, growth, list.len(b.inlined))
+        && splice_body(mut b, t, k, g, 0, 0, true) != None {
+        order_leaf(mut b, true) ?=> ir.diagnostic
+    }
+    Ok(())
+}
+
 // The result, mutable and aggregate arguments come first. Only no-offset reborrows
 // of those exact incoming addresses can stay put across the backedge.
 fn forwards_inputs(b: ir.Body, row: ir.CallRow, fixed: u64, defs: List[u64]) -> bool {

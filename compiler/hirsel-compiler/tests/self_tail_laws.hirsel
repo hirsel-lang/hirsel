@@ -453,6 +453,192 @@ fn masked_subtraction_preserves_narrow_and_shift_boundaries() {
 }
 
 @test
+fn inline_tail_loops_debit_each_frame_and_keep_results_and_cursors() {
+    let src =
+        #|fn step(mut at: u64, n: u64, x: u64, y: u64) -> Result[u64, u64] {
+        #|    if n == 0 {return Ok(x * 10 + y)}
+        #|    if at == 9 {return Error(71)}
+        #|    at += 1
+        #|    step(mut at, n - 1, y, x)
+        #|}
+        #|pub fn repeat(mut at: u64, times: u64, n: u64) -> u64 {
+        #|    let mut total = 0u64
+        #|    for _ in 0u64 .. times {
+        #|        match step(mut at, n, 4, 2) {
+        #|            Ok(x) => { total += x },
+        #|            Error(code) => return code,
+        #|        }
+        #|    }
+        #|    total
+        #|}
+        #|fn main() -> u64 { let mut p = 0u64; repeat(mut p, 1, 2) }
+        #|
+    let (mut m, mut c, bodies) = wf_lower(src)
+    let step = wf_fn_index(m, "step")
+    let run = wf_fn_index(m, "repeat")
+    assert(check.tail_candidate(m, c, step))
+    assert(!lower.calls_self(bodies[step], ir.narrow(step)), graph.print(bodies[step]))
+    assert(check.inline_shape(m, c, step, true) == None)
+    let raw = view bodies[run]
+    assert(!lower.calls_self(raw, ir.narrow(step)), graph.print(raw))
+    assert(count_calls(raw, "stack_pointer") == 1 && !list.is_empty(raw.inlined))
+    assert(list.len(raw.site_offsets) == list.len(raw.sites))
+    wf_verify_direct(raw)
+    let wrong = lower.unlisted_reads(mut m, mut c)
+    assert(wrong == "", wrong)
+    let done = do_rewrite_bodies("inline tail loop", bodies)
+    for n in 0u64 .. 7 {
+        for frames in 0u64 .. 9 {
+            for times in 0u64 .. 4 {
+                let mut vm = rn_vm()
+                let pos = rn_alloc_words(mut vm, [0])
+                let floor = vm.sp - (rn_slots(done[run]) + 2) * 8 - frames * 16
+                rn_store(mut vm, native.STACK_FLOOR, floor)
+                rn_store(mut vm, native.STACK_FLOOR + 8, floor - 4096)
+                let got = do_ir_exec(mut vm, done, run, [pos, times, n])
+                assert(vm.sp == RN_STACK)
+                if times != 0 && frames <= n {
+                    assert(
+                        got == None
+                            && vm.status == int.widen::[u32, u64](direct.cause_code(ir.Stack)),
+                    )
+                    assert(
+                        rn_load(vm, pos) == frames
+                            && rn_load(vm, native.STACK_FLOOR) == floor - 4096,
+                    )
+                } else if times * n > 9 {
+                    assert(got == Some([71]) && rn_load(vm, pos) == 9)
+                } else {
+                    let each = if n % 2 == 0 {
+                        42u64
+                    } else {
+                        24u64
+                    }
+                    assert(got == Some([each * times]) && rn_load(vm, pos) == times * n)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn inline_tail_loops_invalidate_callers_after_body_edits() {
+    let src =
+        #|fn consume(mut at: u64, n: u64) -> u64 {
+        #|    if n == 0 {return at + 3}
+        #|    at += 1
+        #|    consume(mut at, n - 1)
+        #|}
+        #|fn sum(mut at: u64, count: u64) -> u64 {
+        #|    let mut total = 0u64
+        #|    for _ in 0u64 .. count { total += consume(mut at, 2) }
+        #|    return total
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut at = 0u64
+        #|    assert(sum(mut at, 4) > 0)
+        #|    Ok(())
+        #|}
+    let first = reuse_build(
+        src,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    let changed = swap(src, "at + 3", "at + 7")
+    let next = reuse_build(
+        changed,
+        true,
+        clone(first.checkpoint),
+        clone(first.members),
+        clone(first.lowering),
+    )
+    assert(next.link.image != first.link.image)
+    assert_reused_state("loop edit", next.reused_by_name, "sum", false)
+    inc_assert_parity(next.link, reuse_clean_link(changed, true))
+}
+
+@test
+fn inline_tail_loops_keep_borrowed_children_and_wide_errors() {
+    let src =
+        #|type Fault = Absent | Bad(Capacity) | Invalid(u64, u64)
+        #|type Tree { value: u64, next: Option[Box[Tree]] }
+        #|fn visit(mut seen: u64) -> bool { seen += 1; seen <= 3 }
+        #|fn find(node: Box[Tree], mut seen: u64) -> Result[u64, Fault] {
+        #|    if node.value != 0 {return Ok(node.value)}
+        #|    if !visit(mut seen) {return Error(Invalid(seen, 9))}
+        #|    let Some(child) = view node.next else {return Error(Absent)}
+        #|    find(child, mut seen)
+        #|}
+        #|fn collect(node: Box[Tree], mut seen: u64, n: u64) -> Result[u64, Fault] {
+        #|    let mut total = 0u64
+        #|    for _ in 0u64 .. n { total += find(node, mut seen)? }
+        #|    Ok(total)
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut seen = 0u64
+        #|    let leaf = box.new(Tree(value: 14, next: None))
+        #|    let root = box.new(Tree(value: 0, next: Some(take leaf)))
+        #|    let Ok(total) = collect(root, mut seen, 3) else {return 1}
+        #|    let Error(Invalid(count, tag)) = collect(root, mut seen, 1) else {return 2}
+        #|    if seen == 4 && count == 4 && tag == 9 {total} else {3}
+        #|}
+    let (m, c, bodies) = wf_lower(src)
+    let f = wf_fn_index(m, "find")
+    let b = view bodies[wf_fn_index(m, "collect")]
+    assert(check.inline_refusal(m, c, f) == ("result_type", None))
+    assert(!lower.calls_self(b, ir.narrow(f)), graph.print(b))
+    assert(count_calls(b, "stack_pointer") == 1)
+    wf_verify_direct(b)
+    assert(rn_gave(src, 42, ""))
+}
+
+@test
+fn inline_tail_loops_require_one_bounded_self_only_site() {
+    let mut src =
+        #|fn a(mut p: u64, n: u64) -> u64 { if n == 0 {p} else {b(mut p, n - 1)} }
+        #|fn b(mut p: u64, n: u64) -> u64 { if n == 0 {p} else {a(mut p, n - 1)} }
+        #|fn more(mut p: u64, n: u64) -> u64 { if n == 0 {p} else {more(mut p, n - 1) + 2} }
+        #|fn small(mut p: u64, n: u64) -> u64 { if n == 0 {p} else {small(mut p, n - 1)} }
+        #|pub fn once(mut p: u64, n: u64) -> u64 { small(mut p, n) }
+        #|fn large(mut p: u64, n: u64) -> u64 {
+        #|    if n == 0 {return p}
+        #|
+    for _ in 0u64 .. 120 {
+        string.push(mut src, "    p += 1\n")
+    }
+    string.push(
+        mut src,
+        #|    large(mut p, n - 1)
+        #|}
+        #|pub fn twice(mut p: u64, n: u64) -> u64 {
+        #|    let mut total = 0u64
+        #|    for _ in 0u64 .. n { total += small(mut p, 1); total += small(mut p, 2) }
+        #|    total
+        #|}
+        #|
+        ,
+    )
+    for name in ["a", "more", "large"] {
+        string.push(
+            mut src, "pub fn run_\(name)(mut p: u64, n: u64) -> u64 {\n    let mut v = 0u64\n    for _ in 0u64 .. n { v += \(name)(mut p, 2) }\n    v\n}\n",
+        )
+    }
+    string.push(mut src, "fn main() -> u64 { 0 }\n")
+    let (m, c, bodies) = wf_lower(src)
+    assert(!check.tail_candidate(m, c, wf_fn_index(m, "large")))
+    let small = wf_fn_index(m, "small")
+    assert(check.tail_candidate(m, c, small))
+    assert(lower.calls_self(bodies[wf_fn_index(m, "once")], ir.narrow(small)))
+    for name in ["a", "more", "large"] {
+        let b = view bodies[wf_fn_index(m, "run_\(name)")]
+        assert(lower.calls_self(b, ir.narrow(wf_fn_index(m, name))), graph.print(b))
+    }
+    assert(direct_call_count(bodies[wf_fn_index(m, "twice")]) == 2)
+}
+
+@test
 fn tail_loops_keep_entry_stack_refusal_and_task_charges() {
     let calls =
         #|fn count(mut p: u64, n: u64) -> u64 {
