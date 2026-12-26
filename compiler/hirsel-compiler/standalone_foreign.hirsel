@@ -287,7 +287,11 @@ fn reached_units(m: source.syntax.Module, link: layout.Link) -> List[u64] {
         }
         let f = view m.functions[int.widen(id)]
         if check.signature_only(f) && check.foreign_unit(m, f.unit) {
-            ir.push(mut units, int.widen(f.unit))
+            let unit: u64 = int.widen(f.unit)
+            let n = list.len(units)
+            if n == 0 || units[n - 1] != unit {
+                ir.push(mut units, unit)
+            }
         }
     }
     take units
@@ -302,18 +306,25 @@ fn linked_libraries(
 ) -> (List[String], List[String]) {
     let units = reached_units(m, link)
     let mut needed: List[String] = ir.empty_list()
+    list.reserve(mut needed, list.len(img.libraries) + 2)
     for soname in BASE_LIBRARIES {
         ir.push(mut needed, ir.dup(soname))
     }
+    let mut missed = false
     for (unit, soname) in img.libraries {
-        if list.contains(units, unit) && !list.contains(needed, soname) {
+        if !list.contains(units, unit) {
+            missed = true
+        } else if !list.contains(needed, soname) {
             ir.push(mut needed, ir.dup(soname))
         }
     }
     let mut left_out: List[String] = ir.empty_list()
-    for (_, soname) in img.libraries {
-        if !list.contains(needed, soname) {
-            ir.push(mut left_out, ir.dup(soname))
+    if missed {
+        list.reserve(mut left_out, list.len(img.libraries))
+        for (unit, soname) in img.libraries {
+            if !list.contains(units, unit) && !list.contains(needed, soname) {
+                ir.push(mut left_out, ir.dup(soname))
+            }
         }
     }
     (take needed, take left_out)
@@ -335,15 +346,27 @@ fn apple_member(mut out: Bytes, name: String, data: Bytes) {
     }
 }
 
-fn apple_import(mut names: List[archive_object.Name], name: String) -> u64 {
-    for i in 0u64 .. list.len(names) {
-        if names[i].location == archive_object.Import && names[i].name == name {
-            return i
+const INDEXED_NAMES: u64 = 32
+
+fn apple_import(
+    mut names: List[archive_object.Name],
+    mut index: Map[String, u64],
+    name: String,
+) -> u64 {
+    let at = list.len(names)
+    if map.is_empty(index) {
+        for i in 0u64 .. at {
+            if names[i].location == archive_object.Import && names[i].name == name {
+                return i
+            }
         }
+    } else if let Some(known) = map.get(index, name) {
+        return known
+    } else {
+        map.insert(mut index, ir.dup(name), at)
     }
-    let index = list.len(names)
     ir.push(mut names, archive_object.Name(name: ir.dup(name), location: archive_object.Import))
-    index
+    at
 }
 
 fn apple_field(
@@ -413,7 +436,14 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
     ] = [
         archive_object.Name(name: "slot_hirsel_core_foreign_call", location: archive_object.Import),
     ]
+    let mut imported: Map[String, u64] = map.new()
+    let externals = list.len(img.branches) + list.len(img.imports)
+    if externals >= 2 * INDEXED_NAMES {
+        map.insert(mut imported, ir.dup(names[0].name), 0u64)
+    }
+    list.reserve(mut names, externals + list.len(img.fixups) + 3)
     let mut refs: List[archive_object.Fixup] = ir.empty_list()
+    list.reserve(mut refs, list.len(img.branches) + list.len(img.fixups) + 4)
     for (site, function, unit) in img.branches {
         let _ = check_range(list.len(code), site, 4, CompileFailed(reason: "invalid Apple branch"))?
         if !list.contains(units, unit) {
@@ -421,7 +451,7 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
             set_u32_le(mut code, site, 0xd4200020)
             continue
         }
-        let name = apple_import(mut names, function)
+        let name = apple_import(mut names, mut imported, function)
         let kind = if u32_le(code, site) == 0x14000000 {
             archive_object.Jump26
         } else {
@@ -430,6 +460,7 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
         ir.push(mut refs, archive_object.Fixup(at: site, kind: kind, symbol: name))
     }
     let mut pointers: List[archive_object.Pointer] = ir.empty_list()
+    list.reserve(mut pointers, list.len(img.imports) + list.len(img.calls))
     let mut labels: Map[ForeignSpot, u64] = map.new()
     for x in img.fixups {
         match x {
@@ -452,13 +483,32 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
             )),
         }
     }
+    let mut offers: Map[String, bool] = map.new()
+    if list.len(img.imports) >= INDEXED_NAMES && list.len(img.libraries) >= INDEXED_NAMES {
+        for (unit, name) in img.libraries {
+            let reached = list.contains(units, unit)
+            if reached || !map.contains(offers, name) {
+                map.insert(mut offers, ir.dup(name), reached)
+            }
+        }
+    }
     for (symbol, at, library) in img.imports {
         let mut reached = library == "libSystem"
         let mut declared = reached
-        for (unit, name) in img.libraries {
-            if name == library {
+        if !reached && !map.is_empty(offers) {
+            if let Some(offered) = map.get(offers, library) {
                 declared = true
-                reached = reached || list.contains(units, unit)
+                reached = offered
+            }
+        } else if !reached {
+            for (unit, name) in img.libraries {
+                if name == library {
+                    declared = true
+                    if list.contains(units, unit) {
+                        reached = true
+                        break
+                    }
+                }
             }
         }
         if !declared {
@@ -477,7 +527,7 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
         let Some(name) = string.view_utf8(ir.slice_list(symbol, 1, list.len(symbol))) else {
             return Error(bad)
         }
-        let index = apple_import(mut names, name)
+        let index = apple_import(mut names, mut imported, name)
         ir.push(
             mut pointers,
             archive_object.Pointer(at: at, target: archive_object.ImportAddress(index)),
@@ -506,9 +556,14 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
     // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]
     put_words(mut code, [0x90000010, 0x91000210, 0xf8616a01])
     let table_name = list.len(names)
-    let mut stub_refs: List[
-        (u64, archive_object.Branch, u64),
-    ] = [(0, archive_object.Page21, table_name), (4, archive_object.PageOff12, table_name)]
+    ir.push(
+        mut refs,
+        archive_object.Fixup(at: stub, kind: archive_object.Page21, symbol: table_name),
+    )
+    ir.push(
+        mut refs,
+        archive_object.Fixup(at: stub + 4, kind: archive_object.PageOff12, symbol: table_name),
+    )
     // A contained call clears its tag and routes to contained_call_v4; a native one falls
     // through to the foreign_call tail branch. Without any contained call the stub is just
     // the table load and that tail branch.
@@ -517,16 +572,23 @@ pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes
         put_words(mut code, [0x36000201])
         put_words(mut code, contained_setup())
         // bl contained_call
-        ir.push(mut stub_refs, (list.len(code) - stub, archive_object.Call26, contained_name))
+        ir.push(
+            mut refs,
+            archive_object.Fixup(
+                at: list.len(code),
+                kind: archive_object.Call26,
+                symbol: contained_name,
+            ),
+        )
         put_words(mut code, [0x94000000])
         put_words(mut code, contained_finish())
     }
     // b foreign_call (native tail call)
-    ir.push(mut stub_refs, (list.len(code) - stub, archive_object.Jump26, 0))
+    ir.push(
+        mut refs,
+        archive_object.Fixup(at: list.len(code), kind: archive_object.Jump26, symbol: 0),
+    )
     put_words(mut code, [0x14000000])
-    for (at, kind, to) in stub_refs {
-        ir.push(mut refs, archive_object.Fixup(at: stub + at, kind: kind, symbol: to))
-    }
     let mut data = ir.dup(img.data)
     pad_zero(mut data, 8)
     let table = list.len(data)
