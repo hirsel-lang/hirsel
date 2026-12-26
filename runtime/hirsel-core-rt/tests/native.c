@@ -534,6 +534,60 @@ static void secret_tape(const char *path) {
     assert(!unlink(path) && !unlink("proof.key"));
 }
 
+typedef struct { word code, length, revision; byte id[4]; } Descriptor;
+static Descriptor fails = {.length=4, .id={3,'b','a','d'}};
+static byte cause_text[64 << 20];
+static bool second_cause;
+
+static byte raise_texts(HirselCoreContext *ctx, word *output, void *input) {
+    (void)output;
+    (void)input;
+    hirsel_core_raise_string(ctx,1,cause_text,64980,0);
+    if (second_cause) hirsel_core_raise_string(ctx,2,cause_text,sizeof cause_text,0);
+    return 1;
+}
+
+static byte await_failure(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    (void)ctx;
+    const Provider *p = cfg->provider;
+    word result = 0;
+    HirselCoreHelperCall spawn = {&fails,8192,0,NULL,0};
+    HirselCoreHostRequest r = {.operation=164, .handle=cfg->grants[0], .path=(const byte *)&spawn,
+        .path_len=sizeof spawn, .buffer={(byte *)&result,0,8}};
+    assert(p->wait(p->state,&r,1).kind == 0);
+    Step step = p->issue(p->state,&r,1);
+    assert(!step.kind);
+    Outcome end = p->deliver(p->state,&r,step.outcome);
+    assert(end.status == 1 && !r.buffer.len && !result);
+    out->kind = 2;
+    out->exit = 8;
+    return 0;
+}
+
+/* A tape holds 65000 bytes of causes. The first text fits with six bytes left, fewer than the
+ * second cause's header, so recording must fail without copying the second text. */
+static void cause_tape(const char *path) {
+    HirselCoreEntryRequirement grant = {9,0};
+    HirselCoreOsConfig config = {.root_limit=65536, .grant_mask=1<<9, .parameters=&grant, .parameters_len=1};
+    struct { byte (*bridge)(HirselCoreContext *, word *, void *); word adapter; HirselCoreValueLayout x, r; word crossing[10]; }
+        row = {raise_texts,0,{16,8,16,0},{8,8,8,0},{16,0,0,16,0,8,0,0,0,8}};
+    fails.code = (word)raise_texts - (word)&fails;
+    word descriptors[] = {1,(word)&fails}, rows[] = {1,(word)&fails,(word)&row,0};
+    byte revision[32] = {7}, build[32] = {42};
+    int shown = dup(2), quiet = open("/dev/null",O_WRONLY);
+    assert(shown >= 0 && quiet >= 0);
+    for (int i = 0; i < 2; i++) {
+        second_cause = i;
+        assert(!setenv("HIRSEL_RECORD",path,1));
+        assert(dup2(quiet,2) == 2);
+        byte status = hirsel_core_os_run_recording_with_units(&config,NULL,NULL,await_failure,"causes",revision,build,
+            descriptors,rows,false);
+        assert(dup2(shown,2) == 2 && status == (i ? 103 : 8));
+        assert(!unlink(path));
+    }
+    assert(!close(shown) && !close(quiet));
+}
+
 /* The compiler's `memory_point` without a free descriptor for /proc/self/statm. A system call on
  * the refused open's errno kills the child, and the point must say that the read failed. */
 __asm__(".section .text.memory_point,\"ax\"\nmemory_point:\n"
@@ -609,6 +663,8 @@ void core_checks(void) {
     puts("record and replay passed");
     secret_tape("secret.htb");
     puts("Secret recording refusal passed");
+    cause_tape("causes.htb");
+    puts("Cause recording bound passed");
     byte *flags = mmap(NULL,4096,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(flags != MAP_FAILED && !setenv("HIRSEL_COVERAGE","flags.raw",1));
     hirsel_core_coverage_open(flags,16,NULL);
