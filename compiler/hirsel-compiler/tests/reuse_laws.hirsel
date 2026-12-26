@@ -4349,3 +4349,200 @@ fn metered_run(
     let steps = (rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
     LoopRun(result: result, status: vm.status, left: vm.fuel, steps: steps, memory: memory)
 }
+
+fn check_scalar_predicates(t: String, ty: ir.Int, samples: List[u64], floating: bool) {
+    let cmp = if floating {
+        "float.total_order"
+    } else {
+        "order.compare"
+    }
+    let mut source = string.new()
+    let tests = ["== Less", "== Equal", "== Greater", "!= Less", "!= Equal", "!= Greater"]
+    let ops = [ir.Lt, ir.Eq, ir.Gt, ir.Ge, ir.Ne, ir.Le]
+    for k in 0u64 .. 6 {
+        string.push(
+            mut source, "fn direct\(k)(a: \(t), b: \(t)) -> bool { \(cmp)(a, b) \(tests[k]) }\n",
+        )
+        string.push(
+            mut source, "fn via\(k)(a: \(t), b: \(t)) -> bool { let cmp: fn(\(t), \(t)) -> Order = fn(x: \(t), y: \(t)) -> Order { \(cmp)(x, y) }; cmp(a, b) \(tests[k]) }\n",
+        )
+    }
+    let (m, _, raw) = wf_lower(source)
+    let folded = rv_simplified(raw)
+    let mut vm = rn_vm()
+    for k in 0u64 .. 6 {
+        for name in ["direct\(k)", "via\(k)"] {
+            let at = wf_fn_index(m, name)
+            let body = view folded[at]
+            let mut found = 0u64
+            for inst in body.insts {
+                match inst {
+                    ir.Compare(op: op, ty: of, ..) => {
+                        assert(op == ops[k] && of == ty, "\(t) \(name) kept a different comparison")
+                        found += 1
+                    }
+                    ir.Binary(op: ir.Add, ..)
+                        | ir.Binary(op: ir.Sub, ..)
+                        | ir.Call(..) => fail("\(t) \(name) kept order arithmetic or a call"),
+                    _ => {}
+                }
+            }
+            assert(found == 1, "\(t) \(name) has \(found) comparisons")
+            assert(!list.is_empty(x86_selections(body)))
+            for i in 0u64 .. list.len(samples) {
+                for j in 0u64 .. list.len(samples) {
+                    let truth = [i < j, i == j, i > j, i >= j, i != j, i <= j]
+                    let expected = if truth[k] {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                    let args: List[u64] = [samples[i], samples[j]]
+                    assert(rn_body(mut vm, raw, at, args) == Some([expected]))
+                    assert(rn_body(mut vm, folded, at, args) == Some([expected]))
+                }
+            }
+        }
+    }
+}
+
+@test
+fn single_order_predicates_after_closure_inlining() {
+    let max = int.U64_MAX
+    check_scalar_predicates("i8", ir.I8, [max - 127, max, 0, 1, 127], false)
+    check_scalar_predicates("i16", ir.I16, [max - 32767, max, 0, 1, 32767], false)
+    check_scalar_predicates("i32", ir.I32, [max - 2147483647, max, 0, 1, 2147483647], false)
+    check_scalar_predicates("i64", ir.I64, [1u64 << 63, max, 0, 1, max >> 1], false)
+    check_scalar_predicates("u8", ir.U8, [0, 1, 128, 255], false)
+    check_scalar_predicates("u16", ir.U16, [0, 1, 32768, 65535], false)
+    check_scalar_predicates("u32", ir.U32, [0, 1, 2147483648, 4294967295], false)
+    check_scalar_predicates("u64", ir.U64, [0, 1, 1u64 << 63, max], false)
+    check_scalar_predicates("char", ir.U32, [0, 97, 0xd7ff, 0xe000, 0x10ffff], false)
+    check_scalar_predicates("bool", ir.U64, [0, 1], false)
+    check_scalar_predicates(
+        "f32",
+        ir.U64,
+        [0xff800000, 0xbf800000, 0x80000000, 0, 0x3f800000, 0x7f800000, 0x7fc00000],
+        true,
+    )
+    check_scalar_predicates(
+        "f64",
+        ir.U64,
+        [
+            0xfff0000000000000,
+            0xbff0000000000000,
+            1u64 << 63,
+            0,
+            0x3ff0000000000000,
+            0x7ff0000000000000,
+            0x7ff8000000000000,
+        ],
+        true,
+    )
+}
+
+@test
+fn order_predicates_require_matching_scalar_comparisons() {
+    let source =
+        #|graph v1
+        #|values 9
+        #|b0(v0, v1, v2):
+        #|  v3 = lt v0, v1
+        #|  v4 = gt v0, v1
+        #|  v5 = const 1
+        #|  v6 = add v5, v4
+        #|  v7 = sub v6, v3
+        #|  v8 = eq v5, v7
+        #|  return v8
+        #|
+    let folded = simplified_body(rv_finish(load(source)))
+    assert(read_and_compare_counts(folded) == (0, 1))
+    for other in [
+        swap(source, "gt v0, v1", "gt v0, v2"),
+        swap(source, "gt v0, v1", "gt v2, v1"),
+        swap(source, "gt v0, v1", "gt u64 v0, v1"),
+        swap(source, "gt v0, v1", "ge v0, v1"),
+        swap(source, "v6 = add v5", "v6 = add v2"),
+    ] {
+        let raw: List[ir.Body] = [rv_finish(load(other))]
+        let done = rv_simplified(raw)
+        let mut vm = rn_vm()
+        for a in [0u64, 1u64, int.U64_MAX] {
+            for b in [0u64, 1u64, int.U64_MAX] {
+                for c in [0u64, 1u64, int.U64_MAX] {
+                    let args: List[u64] = [a, b, c]
+                    let expected = option.unwrap(rn_body(mut vm, raw, 0, args))
+                    assert(rn_body(mut vm, done, 0, args) == Some(expected))
+                }
+            }
+        }
+    }
+}
+
+@test
+fn stable_partition_inlines_and_folds_the_comparator() {
+    let source =
+        #|fn main() -> u64 {
+        #|    let mut xs: List[i32] = []
+        #|    for i in 0u64 .. 129 { list.push(mut xs, int.narrow(i * 83 % 129)) }
+        #|    list.sort_stable(mut xs, fn(a: i32, b: i32) -> Order { order.compare(a, b) })
+        #|    for i in 0u64 .. 129 { assert(xs[i] == int.narrow(i)) }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(source, 42, ""))
+    let mut m = read_single(source)
+    let Ok(c) = check.check(mut m) else {
+        fail("sort refused")
+    }
+    let mut p = lower.program(m, c)
+    let mut pending: List[u32] = [option.unwrap(c.entry)]
+    let mut seen = false
+    let mut i = 0u64
+    while i < list.len(pending) {
+        let id = pending[i]
+        i += 1
+        let Ok(row) = lower.core(m, c, id, mut p) else {
+            fail("sort lowering failed")
+        }
+        for f in row.functions {
+            if !list.contains(pending, f) {
+                list.push(mut pending, f)
+            }
+        }
+        let at: u64 = int.widen(id)
+        let n = list.len(c.signatures)
+        if at < list.len(m.functions) {
+            assert(!check.spelled(m, m.functions[at].name, "sort_apply"))
+        }
+        if at < n {
+            continue
+        }
+        let (action, f) = p.helpers[at - n]
+        if !lower.is_callback_variant(action) {
+            continue
+        }
+        let name = check.token_text(m, m.functions[int.widen(f)].name)
+        assert(name != "sort_apply")
+        if name != "sort_plain_partition" {
+            continue
+        }
+        let body = simplified_body(clone(row.body))
+        let mut strict = 0u64
+        let mut ties = 0u64
+        for inst in body.insts {
+            if let ir.Compare(op: op, ty: ir.I32, ..) = inst {
+                if op == ir.Lt {
+                    strict += 1
+                } else if op == ir.Ge {
+                    ties += 1
+                } else {
+                    fail("unexpected three-way comparison in partition")
+                }
+            }
+        }
+        assert(strict == 1 && ties == 1)
+        seen = true
+    }
+    assert(seen)
+}
