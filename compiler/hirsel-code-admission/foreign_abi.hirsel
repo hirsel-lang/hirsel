@@ -1,18 +1,42 @@
 // One interpretation of PROG-9 supplies the declaration used by the
 // archive and the argument types used by the bound CoreIR slot.
-type FfiArg = ScalarArg(u8) | ListArg(u8, bool) | HandleArg(String, bool) | DirectoryArg
+type CallArg = ScalarArg(u8) | ListArg(u8, bool) | HandleArg(String, bool)
 
-type FfiReply = UnitReply | ScalarReply(u8) | NewReply(String) | InstanceReply | BytesReply
+type NativeArg = DirectoryArg | ValueArg(CallArg)
 
-type ForeignAbi {
+type DirectReply = UnitReply | ScalarReply(u8) | NewReply(String)
+
+type WasmReply = BytesReply | GuestReply(DirectReply)
+
+type NativeHeader {
     interface: String,
     waits: bool,
-    contained: bool,
-    system: bool,
-    instance: bool,
-    state: Option[String],
-    args: List[FfiArg],
-    reply: FfiReply,
+    args: List[NativeArg],
+    reply: DirectReply,
+}
+
+type SystemHeader {
+    interface: String,
+    waits: bool,
+    args: List[CallArg],
+    reply: DirectReply,
+}
+
+type WasmInvocation =
+    WasmFactory
+    | WasmInvoke(instance: bool, state: Option[String], args: List[CallArg], reply: WasmReply)
+
+type ForeignCall =
+    NativeCall(NativeHeader)
+    | SystemCall(SystemHeader)
+    | WasmCall(interface: String, invocation: WasmInvocation)
+
+fn call_interface(call: ForeignCall) -> View[String] in call {
+    match call {
+        NativeCall(abi) => view abi.interface,
+        SystemCall(abi) => view abi.interface,
+        WasmCall(interface: name, ..) => view name,
+    }
 }
 
 fn invalid_header() -> AdmissionError {
@@ -44,10 +68,7 @@ fn handle_kind(value: String, mut d: Debit) -> Result[String, AdmissionError] {
     Ok(string.from(kind))
 }
 
-fn ffi_arg(value: String, contained: bool, mut d: Debit) -> Result[FfiArg, AdmissionError] {
-    if !contained && value == "core@1/core/Dir" {
-        return Ok(DirectoryArg)
-    }
+fn ffi_arg(value: String, mut d: Debit) -> Result[CallArg, AdmissionError] {
     if let Some(tag) = ffi_scalar(value) {
         return Ok(ScalarArg(tag))
     }
@@ -69,20 +90,9 @@ fn ffi_arg(value: String, contained: bool, mut d: Debit) -> Result[FfiArg, Admis
     Ok(HandleArg(handle_kind(value, mut d)?, false))
 }
 
-fn ffi_result(
-    value: String,
-    contained: bool,
-    instance: String,
-    mut d: Debit,
-) -> Result[FfiReply, AdmissionError] {
+fn ffi_result(value: String, mut d: Debit) -> Result[DirectReply, AdmissionError] {
     if value == "()" {
         return Ok(UnitReply)
-    }
-    if contained && value == instance {
-        return Ok(InstanceReply)
-    }
-    if contained && value == "core@1/core/List[u8]" {
-        return Ok(BytesReply)
     }
     if let Some(tag) = ffi_scalar(value) {
         return Ok(ScalarReply(tag))
@@ -117,11 +127,10 @@ fn header_interface(head: String) -> Result[(View[String], u64), AdmissionError]
     Ok((interface, comma))
 }
 
-fn foreign_header(
+fn header_parts(
     header: String,
-    code: ForeignCode,
     mut d: Debit,
-) -> Result[ForeignAbi, AdmissionError] {
+) -> Result[(View[String], View[String], u64, bool, View[String]), AdmissionError] in header {
     let length = string.byte_len(header)
     if !std.string.starts_with(header, "(") {
         return Error(invalid_header())
@@ -129,7 +138,6 @@ fn foreign_header(
     charge(mut d, 96 + length * 3)?
     let close = header_close(header)?
     let head = string.slice(header, 1, close)
-    let end = string.byte_len(head)
     let (interface, comma) = header_interface(head)?
     ffi_path(interface, mut d)?
     let tail = string.slice(header, close + 1, length)
@@ -142,104 +150,182 @@ fn foreign_header(
     let Some(result_text) = std.string.strip_prefix(after, "->") else {
         return Error(invalid_header())
     }
-    let contained = match code {
-        Wasm(..) => true,
-        _ => false
-    }
-    let value = if contained {
-        let Some(inner) = std.string.strip_prefix(result_text, "core@1/core/Result[") else {
-            return Error(invalid_header())
-        }
-        let Some(item) = std.string.strip_suffix(inner, ",core@1/foreign/GuestStop]") else {
-            return Error(invalid_header())
-        }
-        item
-    } else {
-        result_text
-    }
-    let instance = "core@1/foreign/Instance[\(interface)]"
-    let reply = ffi_result(value, contained, instance, mut d)?
-    let factory = match reply {
-        InstanceReply => true,
-        _ => false
-    }
-    if factory && comma != end {
+    Ok((interface, head, comma, waits, result_text))
+}
+
+fn next_argument(head: String, mut pos: u64) -> Result[View[String], AdmissionError] in head {
+    let end = string.byte_len(head)
+    if string.as_bytes(head)[pos] != b',' || pos + 1 == end {
         return Error(invalid_header())
     }
+    let start = pos + 1
+    pos = option.unwrap_or(std.string.find(head, start, ","), end)
+    Ok(string.slice(head, start, pos))
+}
+
+fn native_header(header: String, mut d: Debit) -> Result[NativeHeader, AdmissionError] {
+    let (interface, head, comma, waits, value) = header_parts(header, mut d)?
+    let reply = ffi_result(value, mut d)?
     let mut pos = comma
-    let mut owned = false
-    let mut state: Option[String] = None
-    if let Wasm(module: _, imports: table) = view code {
-        if std.string.starts_with(string.slice(head, pos, end), ",mut core@1/foreign/Instance[") {
-            let operand = ",mut \(instance)"
-            if !std.string.starts_with(string.slice(head, pos, end), operand) {
-                return Error(invalid_header())
-            }
-            pos += string.byte_len(operand)
-            owned = true
-        }
-        if !factory {
-            if let Some(name) = view table.state {
-                let operand = ",mut \(name)"
-                if !std.string.starts_with(string.slice(head, pos, end), operand) {
-                    return Error(invalid_header())
-                }
-                pos += string.byte_len(operand)
-                state = Some(string.from(name))
-            }
-        }
-    }
-    let mut args: List[FfiArg] = list.new()
+    let mut args: List[NativeArg] = []
     let mut release = false
-    let mut handles = match reply {
-        NewReply(_) => true,
-        _ => false
-    }
-    while pos < end {
-        if string.as_bytes(head)[pos] != b',' || pos + 1 == end {
-            return Error(invalid_header())
-        }
-        let stop = option.unwrap_or(std.string.find(head, pos + 1, ","), end)
-        let arg = ffi_arg(string.slice(head, pos + 1, stop), contained, mut d)?
-        if let HandleArg(_, consumes) = view arg {
-            handles = true
-            if consumes {
+    while pos < string.byte_len(head) {
+        let text = next_argument(head, mut pos)?
+        let arg = if text == "core@1/core/Dir" {
+            DirectoryArg
+        } else {
+            let item = ffi_arg(text, mut d)?
+            if let HandleArg(_, true) = view item {
                 release = true
             }
+            ValueArg(take item)
         }
         row(mut d, list.len(args), 32)?
         list.push(mut args, take arg)
-        pos = stop
     }
     if release {
         if list.len(args) != 1 {
             return Error(invalid_header())
         }
-        match reply {
-            NewReply(_) | BytesReply => return Error(invalid_header()),
-            _ => {}
+        if let NewReply(_) = view reply {
+            return Error(invalid_header())
         }
     }
-    if handles && option.is_some(state) {
-        return Error(invalid_header())
-    }
-    let system = match code {
-        System(..) => true,
-        _ => false
-    }
-    Ok(ForeignAbi(
-        system: system,
+    Ok(NativeHeader(
         interface: string.from(interface),
         waits: waits,
-        contained: contained,
-        instance: owned,
-        state: take state,
         args: take args,
         reply: take reply,
     ))
 }
 
-fn ffi_line(symbol: String, thread: u8, abi: ForeignAbi) -> String {
+type ParameterRules = SystemParams | WasmParams(has_state: bool)
+
+fn call_args(
+    head: String,
+    start: u64,
+    rules: ParameterRules,
+    mut d: Debit,
+) -> Result[List[CallArg], AdmissionError] {
+    let mut pos = start
+    let mut args: List[CallArg] = []
+    let mut count = 0u64
+    let mut handles = false
+    let mut release = false
+    while pos < string.byte_len(head) {
+        let text = next_argument(head, mut pos)?
+        // System used to reject Dir after all argument debits. Keep that Limit precedence.
+        if let SystemParams = rules && text == "core@1/core/Dir" {
+            row(mut d, count, 32)?
+        } else {
+            let arg = ffi_arg(text, mut d)?
+            if let HandleArg(_, consumes) = view arg {
+                handles = true
+                release = release || consumes
+            }
+            row(mut d, count, 32)?
+            list.push(mut args, take arg)
+        }
+        count += 1
+    }
+    if count != list.len(args) || (release && count != 1) {
+        return Error(invalid_header())
+    }
+    if let WasmParams(has_state: true) = rules && handles {
+        return Error(invalid_header())
+    }
+    Ok(take args)
+}
+
+fn releases(args: List[CallArg]) -> bool {
+    if list.len(args) == 1 {
+        if let HandleArg(_, true) = view args[0] {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_system_header(header: String, mut d: Debit) -> Result[SystemHeader, AdmissionError] {
+    let (interface, head, comma, waits, value) = header_parts(header, mut d)?
+    let reply = ffi_result(value, mut d)?
+    let args = call_args(head, comma, SystemParams, mut d)?
+    if let NewReply(_) = view reply && releases(args) {
+        return Error(invalid_header())
+    }
+    Ok(SystemHeader(
+        interface: string.from(interface),
+        waits: waits,
+        args: take args,
+        reply: take reply,
+    ))
+}
+
+fn parse_wasm_header(
+    header: String,
+    table: Imports,
+    mut d: Debit,
+) -> Result[ForeignCall, AdmissionError] {
+    let (interface, head, comma, _, result_text) = header_parts(header, mut d)?
+    let Some(inner) = std.string.strip_prefix(result_text, "core@1/core/Result[") else {
+        return Error(invalid_header())
+    }
+    let Some(value) = std.string.strip_suffix(inner, ",core@1/foreign/GuestStop]") else {
+        return Error(invalid_header())
+    }
+    let end = string.byte_len(head)
+    let instance = "core@1/foreign/Instance[\(interface)]"
+    if value == instance {
+        if comma != end {
+            return Error(invalid_header())
+        }
+        return Ok(WasmCall(interface: string.from(interface), invocation: WasmFactory))
+    }
+    let reply = if value == "core@1/core/List[u8]" {
+        BytesReply
+    } else {
+        GuestReply(ffi_result(value, mut d)?)
+    }
+    let mut pos = comma
+    let owned = std.string.starts_with(
+        string.slice(head, pos, end),
+        ",mut core@1/foreign/Instance[",
+    )
+    if owned {
+        let operand = ",mut \(instance)"
+        if !std.string.starts_with(string.slice(head, pos, end), operand) {
+            return Error(invalid_header())
+        }
+        pos += string.byte_len(operand)
+    }
+    if let Some(name) = view table.state {
+        let operand = ",mut \(name)"
+        if !std.string.starts_with(string.slice(head, pos, end), operand) {
+            return Error(invalid_header())
+        }
+        pos += string.byte_len(operand)
+    }
+    let rules = WasmParams(has_state: option.is_some(table.state))
+    let args = call_args(head, pos, rules, mut d)?
+    match reply {
+        GuestReply(
+            NewReply(_),
+        ) if option.is_some(table.state) || releases(args) => return Error(invalid_header()),
+        BytesReply if releases(args) => return Error(invalid_header()),
+        _ => {},
+    }
+    Ok(WasmCall(
+        interface: string.from(interface),
+        invocation: WasmInvoke(
+            instance: owned,
+            state: clone(table.state),
+            args: take args,
+            reply: take reply,
+        ),
+    ))
+}
+
+fn ffi_line(symbol: String, thread: u8, abi: NativeHeader) -> String {
     let mode = if thread == 1 {
         "own"
     } else if thread == 2 {
@@ -255,11 +341,11 @@ fn ffi_line(symbol: String, thread: u8, abi: ForeignAbi) -> String {
             string.push(mut args, ", ")
         }
         let text = match arg {
-            ScalarArg(tag) => scalar_name(tag),
-            ListArg(tag, true) => "mut list \(scalar_name(tag))",
-            ListArg(tag, false) => "list \(scalar_name(tag))",
-            HandleArg(name, true) => "take \(name)",
-            HandleArg(name, false) => "handle \(name)",
+            ValueArg(ScalarArg(tag)) => scalar_name(tag),
+            ValueArg(ListArg(tag, true)) => "mut list \(scalar_name(tag))",
+            ValueArg(ListArg(tag, false)) => "list \(scalar_name(tag))",
+            ValueArg(HandleArg(name, true)) => "take \(name)",
+            ValueArg(HandleArg(name, false)) => "handle \(name)",
             DirectoryArg => "dir",
         }
         string.push(mut args, text)
@@ -268,16 +354,11 @@ fn ffi_line(symbol: String, thread: u8, abi: ForeignAbi) -> String {
         UnitReply => "()",
         ScalarReply(tag) => scalar_name(tag),
         NewReply(kind) => "new \(kind)",
-        InstanceReply => "instance",
-        BytesReply => "bytes",
     }
     "\(symbol) \(mode) (\(args)) -> \(reply)"
 }
 
-fn system_header(
-    name: String,
-    abi: ForeignAbi,
-) -> Result[source.foreign_header.Function, AdmissionError] {
+fn system_header(name: String, abi: SystemHeader) -> source.foreign_header.Function {
     let mut params: List[source.foreign_header.Argument] = []
     for arg in abi.args {
         list.push(
@@ -296,7 +377,6 @@ fn system_header(
                     kind,
                     release,
                 ) => source.foreign_header.Handle(kind: clone(kind), release: release),
-                DirectoryArg => return Error(invalid_header()),
             },
         )
     }
@@ -304,12 +384,11 @@ fn system_header(
         UnitReply => source.foreign_header.Unit,
         ScalarReply(tag) => source.foreign_header.Value(scalar_name(tag)),
         NewReply(kind) => source.foreign_header.NewHandle(clone(kind)),
-        _ => return Error(invalid_header()),
     }
-    Ok(source.foreign_header.Function(
+    source.foreign_header.Function(
         symbol: clone(name),
         waits: abi.waits,
         params: take params,
         result: take output,
-    ))
+    )
 }

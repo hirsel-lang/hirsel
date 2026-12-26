@@ -112,12 +112,14 @@ fn system_handle(raw: Bytes, row: ShapeRow, kind: String) -> Result[bool, Admiss
     Ok(row.name == "core@1/foreign/Ptr[\(kind)]" && system_word(raw, row, "ordinal")?)
 }
 
+type HandleLayout: plain = CarriedPointer | SystemOrdinal
+
 fn foreign_option(
     raw: Bytes,
     m: Module,
     row: ShapeRow,
     kind: String,
-    system: bool,
+    layout: HandleLayout,
 ) -> Result[bool, AdmissionError] {
     if row_repr(raw, row)? != 0
         || raw[carried_at(raw, row)?] != 0
@@ -140,7 +142,7 @@ fn foreign_option(
         || list.len(ptr.field_ranges) != 1 {
         return Ok(false)
     }
-    if system {
+    if let SystemOrdinal = layout {
         return system_handle(raw, ptr, kind)
     }
     let Some(name) = guest_inner(ptr.name, "core@1/foreign/Ptr[") else {
@@ -161,118 +163,210 @@ fn foreign_option(
     )
 }
 
-fn slot_result(
+fn direct_result(
     raw: Bytes,
     m: Module,
     sig: SignatureRow,
-    abi: ForeignAbi,
+    reply: DirectReply,
+    layout: HandleLayout,
 ) -> Result[bool, AdmissionError] {
     let Returns(values: returns, dest: dest) = view sig.outcome else {
         return Ok(false)
     }
-    if !abi.contained {
-        match abi.reply {
-            UnitReply => return Ok(!option.is_some(dest) && list.is_empty(returns)),
-            ScalarReply(
-                tag,
-            ) => return Ok(
-                !option.is_some(dest)
-                    && list.len(returns) == 1
-                    && scalar_return(raw, returns[0], tag),
-            ),
-            NewReply(kind) => {
-                let Some(id) = dest else {
-                    return Ok(false)
-                }
-                return Ok(
-                    list.is_empty(returns)
-                        && foreign_option(
-                            raw,
-                            m,
-                            m.tables.shapes[int.widen(id)],
-                            kind,
-                            abi.system,
-                        )?,
-                )
-            },
-            _ => return Ok(false),
-        }
-    }
-    let Some(id) = dest else {
-        return Ok(false)
-    }
-    if !list.is_empty(returns) || !outcome_shape(raw, m, id, false)? {
-        return Ok(false)
-    }
-    let row = view m.tables.shapes[int.widen(id)]
-    let mut at = row.field_ranges[0].start
-    if let ScalarReply(tag) = abi.reply {
-        return Ok(
-            row.name == "core@1/core/Result[\(scalar_name(tag)), core@1/foreign/GuestStop]"
-                && raw[at] == 0
-                && raw[at + 1] == tag,
-        )
-    }
-    if byte(raw, mut at)? != 1 {
-        return Ok(false)
-    }
-    let item = view m.tables.shapes[int.widen(index(raw, mut at)?)]
-    if row.name != "core@1/core/Result[\(item.name), core@1/foreign/GuestStop]" {
-        return Ok(false)
-    }
-    match abi.reply {
-        UnitReply => Ok(
-            item.name == "()"
-                && plain_row(raw, item, 2)?
-                && !item.is_variant
-                && list.is_empty(item.field_ranges),
+    match reply {
+        UnitReply => Ok(!option.is_some(dest) && list.is_empty(returns)),
+        ScalarReply(
+            tag,
+        ) => Ok(
+            !option.is_some(dest) && list.len(returns) == 1 && scalar_return(raw, returns[0], tag),
         ),
-        BytesReply => foreign_list(raw, item, 6),
-        InstanceReply => foreign_instance(raw, item, abi.interface),
-        // Its cells belong to one task, so a pointer into them never leaves it.
         NewReply(kind) => {
-            if !foreign_option(raw, m, item, kind, false)? {
+            let Some(id) = dest else {
                 return Ok(false)
             }
-            let mut ptr = item.field_ranges[0].start + 1
-            Ok(row_marks(raw, m.tables.shapes[int.widen(index(raw, mut ptr)?)]) == 0)
+            Ok(
+                list.is_empty(returns)
+                    && foreign_option(raw, m, m.tables.shapes[int.widen(id)], kind, layout)?,
+            )
         },
-        ScalarReply(_) => Ok(false),
     }
 }
 
-fn matches_foreign(
+fn guest_result_item(raw: Bytes, m: Module, row: ShapeRow) -> Result[Option[u32], AdmissionError] {
+    let mut at = row.field_ranges[0].start
+    if byte(raw, mut at)? != 1 {
+        return Ok(None)
+    }
+    let id = index(raw, mut at)?
+    let item = view m.tables.shapes[int.widen(id)]
+    if row.name != "core@1/core/Result[\(item.name), core@1/foreign/GuestStop]" {
+        return Ok(None)
+    }
+    Ok(Some(id))
+}
+
+fn slot_result(
     raw: Bytes,
     m: Module,
     sig: SignatureRow,
-    abi: ForeignAbi,
+    call: ForeignCall,
+) -> Result[bool, AdmissionError] {
+    match call {
+        NativeCall(abi) => direct_result(raw, m, sig, abi.reply, CarriedPointer),
+        SystemCall(abi) => direct_result(raw, m, sig, abi.reply, SystemOrdinal),
+        WasmCall(interface: interface, invocation: invocation) => {
+            let Returns(values: returns, dest: Some(id)) = view sig.outcome else {
+                return Ok(false)
+            }
+            if !list.is_empty(returns) || !outcome_shape(raw, m, id, false)? {
+                return Ok(false)
+            }
+            let row = view m.tables.shapes[int.widen(id)]
+            match invocation {
+                WasmFactory => {
+                    let Some(i) = guest_result_item(raw, m, row)? else {
+                        return Ok(false)
+                    }
+                    foreign_instance(raw, m.tables.shapes[int.widen(i)], interface)
+                },
+                WasmInvoke(reply: GuestReply(ScalarReply(tag)), ..) => {
+                    let at = row.field_ranges[0].start
+                    Ok(
+                        row.name
+                            == "core@1/core/Result[\(scalar_name(tag)), core@1/foreign/GuestStop]"
+                            && raw[at] == 0
+                            && raw[at + 1] == tag,
+                    )
+                },
+                WasmInvoke(reply: GuestReply(UnitReply), ..) => {
+                    let Some(i) = guest_result_item(raw, m, row)? else {
+                        return Ok(false)
+                    }
+                    let item = view m.tables.shapes[int.widen(i)]
+                    Ok(
+                        item.name == "()"
+                            && plain_row(raw, item, 2)?
+                            && !item.is_variant
+                            && list.is_empty(item.field_ranges),
+                    )
+                },
+                WasmInvoke(reply: BytesReply, ..) => {
+                    let Some(i) = guest_result_item(raw, m, row)? else {
+                        return Ok(false)
+                    }
+                    foreign_list(raw, m.tables.shapes[int.widen(i)], 6)
+                },
+                WasmInvoke(reply: GuestReply(NewReply(kind)), ..) => {
+                    let Some(i) = guest_result_item(raw, m, row)? else {
+                        return Ok(false)
+                    }
+                    let item = view m.tables.shapes[int.widen(i)]
+                    if !foreign_option(raw, m, item, kind, CarriedPointer)? {
+                        return Ok(false)
+                    }
+                    // Its cells belong to one task, so a pointer into them never leaves it.
+                    let mut ptr = item.field_ranges[0].start + 1
+                    Ok(row_marks(raw, m.tables.shapes[int.widen(index(raw, mut ptr)?)]) == 0)
+                },
+            }
+        },
+    }
+}
+
+fn matches_arg(
+    raw: Bytes,
+    m: Module,
+    p: ParamSpec,
+    arg: CallArg,
+    layout: HandleLayout,
+) -> Result[bool, AdmissionError] {
+    match arg {
+        ScalarArg(tag) => Ok(scalar_param(raw, p, tag)),
+        HandleArg(kind, release) => {
+            if let CarriedPointer = layout {
+                return Ok(scalar_param(raw, p, 9))
+            }
+            let ParamPlace(ty, loan) = view p else {
+                return Ok(false)
+            }
+            let expected = if release {
+                PlaceTake
+            } else {
+                PlaceView
+            }
+            if loan != expected {
+                return Ok(false)
+            }
+            let Declared(id) = storage_type(raw, ty)? else {
+                return Ok(false)
+            }
+            system_handle(raw, m.tables.shapes[int.widen(id)], kind)
+        },
+        ListArg(tag, mutable) => {
+            let ParamPlace(ty, loan) = view p else {
+                return Ok(false)
+            }
+            let expected = if mutable {
+                PlaceMut
+            } else {
+                PlaceView
+            }
+            if loan != expected {
+                return Ok(false)
+            }
+            let Declared(id) = storage_type(raw, ty)? else {
+                return Ok(false)
+            }
+            foreign_list(raw, m.tables.shapes[int.widen(id)], tag)
+        },
+    }
+}
+
+fn matches_args(
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    start: u64,
+    args: List[CallArg],
+    layout: HandleLayout,
+) -> Result[bool, AdmissionError] {
+    if list.len(sig.params) - start != list.len(args) {
+        return Ok(false)
+    }
+    for i in 0u64 .. list.len(args) {
+        if !matches_arg(raw, m, sig.params[start + i], args[i], layout)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+fn wasm_params(
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    interface: String,
+    invocation: WasmInvocation,
     mut d: Debit,
 ) -> Result[bool, AdmissionError] {
     let n = list.len(sig.params)
-    if n == 0 || sig_is_never(sig) || !list.is_empty(sig.anchors) {
-        return Ok(false)
-    }
-    if abi.system {
-        if !system_grant(raw, m, sig.params[0], abi.interface)? {
-            return Ok(false)
-        }
-    } else if !scalar_param(raw, sig.params[0], source.recipe_operations.GRANT + 12) {
-        return Ok(false)
+    let WasmInvoke(instance: instance, state: state, args: args, ..) = view invocation else {
+        return Ok(n == 1)
     }
     let mut at = 1u64
-    if abi.instance {
+    if instance {
         if at == n {
             return Ok(false)
         }
         let Some(Declared(id)) = mutable_type(raw, sig.params[at])? else {
             return Ok(false)
         }
-        if !foreign_instance(raw, m.tables.shapes[int.widen(id)], abi.interface)? {
+        if !foreign_instance(raw, m.tables.shapes[int.widen(id)], interface)? {
             return Ok(false)
         }
         at += 1
     }
-    if let Some(state) = view abi.state {
+    if let Some(state) = view state {
         if at == n {
             return Ok(false)
         }
@@ -294,73 +388,52 @@ fn matches_foreign(
         }
         at += 1
     }
-    if n - at != list.len(abi.args) {
+    matches_args(raw, m, sig, at, args, CarriedPointer)
+}
+
+fn matches_foreign(
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    call: ForeignCall,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let n = list.len(sig.params)
+    if n == 0 || sig_is_never(sig) || !list.is_empty(sig.anchors) {
         return Ok(false)
     }
-    for arg in abi.args {
-        let p = view sig.params[at]
-        match arg {
-            ScalarArg(tag) => {
-                if !scalar_param(raw, p, tag) {
+    let grant = view sig.params[0]
+    match call {
+        NativeCall(abi) => {
+            if !scalar_param(raw, grant, source.recipe_operations.GRANT + 12)
+                || n - 1 != list.len(abi.args) {
+                return Ok(false)
+            }
+            for i in 0u64 .. list.len(abi.args) {
+                let p = view sig.params[i + 1]
+                let valid = match abi.args[i] {
+                    DirectoryArg => scalar_param(raw, p, source.recipe_operations.DIR),
+                    ValueArg(arg) => matches_arg(raw, m, p, arg, CarriedPointer)?,
+                }
+                if !valid {
                     return Ok(false)
                 }
-            },
-            HandleArg(kind, release) if abi.system => {
-                let ParamPlace(ty, loan) = view p else {
-                    return Ok(false)
-                }
-                if loan
-                    != (
-                        if release {
-                            PlaceTake
-                        } else {
-                            PlaceView
-                        }
-                    ) {
-                    return Ok(false)
-                }
-                let Declared(id) = storage_type(raw, ty)? else {
-                    return Ok(false)
-                }
-                if !system_handle(raw, m.tables.shapes[int.widen(id)], kind)? {
-                    return Ok(false)
-                }
-            },
-            HandleArg(_, _) => {
-                if !scalar_param(raw, p, 9) {
-                    return Ok(false)
-                }
-            },
-            DirectoryArg => {
-                if !scalar_param(raw, p, source.recipe_operations.DIR) {
-                    return Ok(false)
-                }
-            },
-            ListArg(tag, mutable) => {
-                let ParamPlace(ty, loan) = view p else {
-                    return Ok(false)
-                }
-                if loan
-                    != (
-                        if mutable {
-                            PlaceMut
-                        } else {
-                            PlaceView
-                        }
-                    ) {
-                    return Ok(false)
-                }
-                let Declared(id) = storage_type(raw, ty)? else {
-                    return Ok(false)
-                }
-                if !foreign_list(raw, m.tables.shapes[int.widen(id)], tag)? {
-                    return Ok(false)
-                }
-            },
-        }
-        at += 1
+            }
+        },
+        SystemCall(abi) => {
+            if !system_grant(raw, m, grant, abi.interface)?
+                || !matches_args(raw, m, sig, 1, abi.args, SystemOrdinal)? {
+                return Ok(false)
+            }
+        },
+        WasmCall(interface: interface, invocation: invocation) => {
+            if !scalar_param(raw, grant, source.recipe_operations.GRANT + 12)
+                || !wasm_params(raw, m, sig, interface, invocation, mut d)? {
+                return Ok(false)
+            }
+        },
     }
-    slot_result(raw, m, sig, abi)
+    slot_result(raw, m, sig, call)
 }
 
 // Remember failures by binding, not merely by body. A packed body may
@@ -414,7 +487,7 @@ fn foreign_mismatches(
 }
 
 fn system_slot(
-    abi: ForeignAbi,
+    abi: SystemHeader,
     targets: List[source.system_plan.SystemTargetRow],
     target: String,
     name: String,
@@ -425,7 +498,7 @@ fn system_slot(
         return Error(Binding("pinned System call requires waits"))
     }
     let plan = source.system_plan.binding(targets, target, name) ?=> |why| Binding(clone(why))
-    let header = system_header(name, abi)?
+    let header = system_header(name, abi)
     source.foreign_header.check_shape(mut roles, header, plan.header)
         ?=> |why| Binding("System header \(name): \(why)")
     Ok(())
