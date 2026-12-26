@@ -11,7 +11,12 @@ type FrontLink[
     O: codec + cross,
 ]: send = Connected(Socket) | LocalLink(Inbox[I], core.Client[O])
 
-type FrontInput[T: codec + cross]: send = Stream(ReadHalf) | Mail(Inbox[T])
+type FrontInput[
+    T: codec + cross,
+]: send =
+    Stream(ReadHalf)
+    | Mail(Inbox[T])
+    | LocalRows(Receiver[T], Receiver[()], Sender[FrontEvent])
 
 type FrontOutput[T: codec + cross]: send = Stream(WriteHalf) | Mail(core.Client[T])
 
@@ -67,12 +72,27 @@ fn next_front_message[T: codec + cross](
             let Ok(take message) = conn.receive(from) else {
                 return None
             }
-            match std.codec.encoded_len(codec, message) {
-                Ok(size) if size <= maximum => Some((take message, size)),
-                _ => None,
+            sized_front_message(take message, maximum)
+        },
+        LocalRows(from, wanted, events) => {
+            let Ok(take message) = channel.receive(from) else {
+                return None
             }
+            if let Ok(()) = channel.try_receive(wanted) {
+                // wake-only: an occupied event queue also wakes the group
+                let _ = channel.try_send(events, LinkRoom)
+            }
+            sized_front_message(take message, maximum)
         },
     }
+}
+
+fn sized_front_message[T: codec + cross](take message: T, maximum: u64) -> Option[(T, u64)] {
+    let size = front_message_size(message)?
+    if size > maximum {
+        return None
+    }
+    Some((take message, size))
 }
 
 fn front_message_size[T: codec + cross](message: T) -> Option[u64] {
@@ -818,8 +838,10 @@ fn close_front_legs(responses: Sender[FrontOut], ids: List[u64]) -> bool waits {
     true
 }
 
+type FrontReplySink: send = LinkedReplies(FrontOutput[FrontOut]) | LocalReplies(FrontOrders)
+
 type FrontWriter: send {
-    output: FrontOutput[FrontOut],
+    output: FrontReplySink,
     routes: Receiver[List[(String, String)]],
     responses: Receiver[FrontOut],
     maximum: u64,
@@ -830,6 +852,18 @@ type FrontWriter: send {
 // No exchange has id zero, so its release ends the writer after all that is queued.
 const FRONT_ENDED: u64 = 0u64
 
+fn write_front_reply(mut sink: FrontReplySink, take message: FrontOut, maximum: u64) -> bool waits {
+    match sink {
+        LinkedReplies(mut output) => send_front_message(mut output, take message, maximum),
+        LocalReplies(mut orders) => {
+            let Some((take event, size)) = sized_front_message(take message, maximum) else {
+                return false
+            }
+            deliver_front_order(mut orders, take event, size, maximum)
+        },
+    }
+}
+
 fn write_front(take job: FrontWriter) waits {
     let FrontWriter(
         output: take sink,
@@ -839,10 +873,23 @@ fn write_front(take job: FrontWriter) waits {
         begun: take begun,
     ) = take job
     let mut output = take sink
+    write_front_responses(mut output, routes, responses, maximum, begun)
+    if let LocalReplies(orders) = view output {
+        let _ = channel.send(orders.events, PlaceDisconnected)
+    }
+}
+
+fn write_front_responses(
+    mut output: FrontReplySink,
+    routes: Receiver[List[(String, String)]],
+    responses: Receiver[FrontOut],
+    maximum: u64,
+    begun: Sender[()],
+) waits {
     let Ok(take published) = channel.receive(routes) else {
         return
     }
-    if !send_front_message(mut output, Routes(front_seal(published)), maximum) {
+    if !write_front_reply(mut output, Routes(front_seal(published)), maximum) {
         return
     }
     // try_send-drop-ok: this one report has the slot to itself
@@ -853,7 +900,7 @@ fn write_front(take job: FrontWriter) waits {
                 return
             }
         }
-        if !send_front_message(mut output, take message, maximum) {
+        if !write_front_reply(mut output, take message, maximum) {
             return
         }
     }
@@ -1734,6 +1781,27 @@ fn start_front_transport(
     funding: FrontFunding,
     take recipient: FrontRecipient,
 ) -> Result[(Sender[List[(String, String)]], FrontFence, FrontTasks), StartError] {
+    let (take input, take output) = split_front_link(take stream)
+    start_front_end(
+        take input,
+        LinkedReplies(take output),
+        tasks,
+        generation,
+        limit,
+        funding,
+        take recipient,
+    )
+}
+
+fn start_front_end(
+    take input: FrontInput[FrontIn],
+    take output: FrontReplySink,
+    tasks: Tasks,
+    generation: u64,
+    limit: u64,
+    funding: FrontFunding,
+    take recipient: FrontRecipient,
+) -> Result[(Sender[List[(String, String)]], FrontFence, FrontTasks), StartError] {
     let FrontFunding(
         frame_limit,
         row_bytes,
@@ -1751,7 +1819,6 @@ fn start_front_transport(
         || row_bytes > frame_limit - 28u64 {
         return Error(Missing("Front frame or session allowance"))
     }
-    let (take input, take output) = split_front_link(take stream)
     let (network, take port) = provide.net(bytes service_bytes)
     let (
         responses,

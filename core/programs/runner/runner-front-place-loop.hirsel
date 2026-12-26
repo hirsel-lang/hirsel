@@ -1,10 +1,10 @@
-type FrontPermit: send = AcceptAt(u64) | ReleaseListener(Sender[Listener])
+type FrontPermit: send = AcceptAt(u64, u64) | ReleaseListener(Sender[Listener])
 
-fn grant_front_accept(to: Sender[FrontPermit], previous: u64) -> Option[u64] waits {
+fn grant_front_accept(to: Sender[FrontPermit], previous: u64, room: u64) -> Option[u64] waits {
     let Some(next) = int.checked_add(previous, 1u64) else {
         return None
     }
-    match channel.send(to, AcceptAt(next)) {
+    match channel.send(to, AcceptAt(next, room)) {
         Ok(()) => Some(next),
         Error(_) => None,
     }
@@ -22,6 +22,79 @@ type FrontAcceptJob: send {
 // so `front_accept` retries without spinning or tearing down its listener.
 const FRONT_ACCEPT_EXHAUSTED_BACKOFF_NS: u64 = 50000000u64
 
+type EdgeSocket: cross {
+    client: Socket,
+    peer: Addr,
+    accepted: u64,
+}
+
+type EdgePermit: cross {
+    edge: u64,
+    room: u64,
+    handoff: core.Client[EdgeSocket],
+}
+
+fn accept_edge_clients(
+    take listener: Listener,
+    take permits: Inbox[EdgePermit],
+    clock: Clock,
+) waits {
+    let mut accepting = take listener
+    let mut pending: Option[EdgePermit] = None
+    let mut next = 0u64
+    let mut remaining: List[u64] = [int.U64_MAX, int.U64_MAX]
+    loop {
+        let permit = match replace(mut pending, None) {
+            Some(take held) => take held,
+            None => match conn.receive(permits) {
+                Ok(take asked) => take asked,
+                Error(_) => return,
+            },
+        }
+        let (take client, peer) = loop {
+            match host.accept(mut accepting, Never) {
+                Ok(take accepted) => break take accepted,
+                Error(
+                    Exhausted,
+                ) => host.sleep_until(
+                    clock,
+                    int.saturating_add(host.mono_ns(clock), FRONT_ACCEPT_EXHAUSTED_BACKOFF_NS),
+                ),
+                Error(_) => return,
+            }
+        }
+        let socket = EdgeSocket(client: take client, peer, accepted: host.mono_ns(clock))
+        // A burst can outrun the other edge's next permit. Give it one bounded
+        // turn when it had more space, without waiting behind a full edge.
+        let spare = remaining[1u64 - permit.edge]
+        let alternate = if spare > permit.room
+            || (spare == permit.room && spare > 0u64 && permit.edge != next) {
+            conn.receive_until(permits, At(clock, int.saturating_add(socket.accepted, 1000000u64)))
+        } else {
+            conn.try_receive(permits)
+        }
+        let chosen = match take alternate {
+            Ok(take other) => {
+                if other.room > permit.room || (other.room == permit.room && other.edge == next) {
+                    pending = Some(take permit)
+                    take other
+                } else {
+                    pending = Some(take other)
+                    take permit
+                }
+            },
+            Error(_) => take permit,
+        }
+        next = 1u64 - chosen.edge
+        remaining[chosen.edge] = chosen.room
+        // One private reply slot per outstanding accept. A withdrawn request closes it.
+        if let Error(_) = conn.send(chosen.handoff, take socket) {
+            continue
+        }
+        remaining[chosen.edge] = int.saturating_sub(chosen.room, 1u64)
+    }
+}
+
 fn front_accept(take job: FrontAcceptJob) waits {
     let FrontAcceptJob(
         intake: take held,
@@ -32,8 +105,8 @@ fn front_accept(take job: FrontAcceptJob) waits {
     ) = take job
     let mut intake = take held
     while let Ok(take permit) = channel.receive(permits) {
-        let (until, at) = match take permit {
-            AcceptAt(at) => (At(interrupt, at), at),
+        let (until, at, room) = match take permit {
+            AcceptAt(at, room) => (At(interrupt, at), at, room),
             ReleaseListener(take reply) => {
                 release_front_listener(take intake, reply)
                 let _ = channel.send(events, ListenerReleased)
@@ -68,6 +141,28 @@ fn front_accept(take job: FrontAcceptJob) waits {
                     },
                 }
             },
+            EdgeIntake(edge, _, permits) => {
+                let Ok(
+                    (take handoff, take accepted),
+                ): Result[
+                    (core.Client[EdgeSocket], Inbox[EdgeSocket]),
+                    Capacity,
+                ] = conn.new(1u64, bytes 0u64) else {
+                    break
+                }
+                if let Error(
+                    _,
+                ) = conn.send(permits, EdgePermit(edge, room, handoff: take handoff)) {
+                    break
+                }
+                match conn.receive_until(accepted, until) {
+                    Ok(
+                        EdgeSocket(client: take socket, peer, accepted: at_ns),
+                    ) => AcceptedClient(box.new(NetworkClient(take socket, peer)), at_ns),
+                    Error(Empty) => AcceptInterrupted,
+                    Error(_) => break,
+                }
+            },
             LocalDials(dials, cfg) => match conn.receive_until(dials, until) {
                 Ok(
                     take dial,
@@ -90,42 +185,57 @@ fn front_accept(take job: FrontAcceptJob) waits {
     let _ = channel.send(events, ListenerEnded)
 }
 
+type FrontOrders: send {
+    events: Sender[FrontEvent],
+    queued_bytes: u64,
+    queued_orders: u64,
+}
+
+fn front_orders(take events: Sender[FrontEvent]) -> FrontOrders {
+    FrontOrders(events: take events, queued_bytes: 0u64, queued_orders: 0u64)
+}
+
+fn deliver_front_order(
+    mut orders: FrontOrders,
+    take message: FrontOut,
+    size: u64,
+    maximum: u64,
+) -> bool waits {
+    if !valid_front_output(message) {
+        return false
+    }
+    if orders.queued_bytes + size > maximum || orders.queued_orders >= FRONT_WAITING_MAX {
+        let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
+        if let Error(_) = channel.send(orders.events, PlaceDrained(take ack)) {
+            return false
+        }
+        if let Error(_) = channel.receive(drained) {
+            return false
+        }
+        orders.queued_bytes = 0u64
+        orders.queued_orders = 0u64
+    }
+    orders.queued_bytes += size
+    orders.queued_orders += match message {
+        Frames(spans, _) => list.len(spans),
+        _ => 1u64,
+    }
+    result.is_ok(channel.send(orders.events, PlaceOutput(take message)))
+}
+
 fn read_place_stream(
     take source: FrontInput[FrontOut],
     maximum: u64,
     take events: Sender[FrontEvent],
 ) waits {
     let mut input = take source
-    let mut queued_bytes = 0u64
-    let mut queued_orders = 0u64
+    let mut orders = front_orders(take events)
     while let Some((take message, size)) = next_front_message(mut input, maximum) {
-        // Queued messages stay charged to this reader until the group takes them, and may
-        // not become more orders than the group has room for.
-        if (queued_bytes > 0u64 && queued_bytes + size > maximum)
-            || queued_orders >= FRONT_WAITING_MAX {
-            let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
-            if let Error(_) = channel.send(events, PlaceDrained(take ack)) {
-                return
-            }
-            if let Error(_) = channel.receive(drained) {
-                return
-            }
-            queued_bytes = 0u64
-            queued_orders = 0u64
-        }
-        queued_bytes += size
-        if !valid_front_output(message) {
+        if !deliver_front_order(mut orders, take message, size, maximum) {
             break
         }
-        queued_orders += match message {
-            Frames(spans, _) => list.len(spans),
-            _ => 1u64,
-        }
-        if let Error(_) = channel.send(events, PlaceOutput(take message)) {
-            return
-        }
     }
-    let _ = channel.send(events, PlaceDisconnected)
+    let _ = channel.send(orders.events, PlaceDisconnected)
 }
 
 fn write_place_stream(
@@ -191,7 +301,12 @@ fn front_accept_turn(
         && !accept.pending
         && !backlogged
         && arrival_room {
-        let Some(next) = grant_front_accept(accept.permits, accept.deadline) else {
+        let room = if normal_room {
+            group.cfg.sockets_max - map.len(group.clients.connections)
+        } else {
+            0u64
+        }
+        let Some(next) = grant_front_accept(accept.permits, accept.deadline, room) else {
             return false
         }
         accept.deadline = next

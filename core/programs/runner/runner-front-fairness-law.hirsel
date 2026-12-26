@@ -2005,3 +2005,249 @@ fn front_backlog_boxed_and_purge_law() -> Result[(), String] {
     assert(option.is_none(front_backlog_pop(mut b)) && b.boxed == 0u64)
     Ok(())
 }
+
+fn edge_law_event(front: PlaceFront, until: Until) -> Result[FrontAdmission, String] waits {
+    loop {
+        match channel.receive_until(front.incoming, until) {
+            Ok(TrafficDrained(take ack)) => {
+                let _ = channel.send(ack, ())
+            },
+            Ok(take item) => return Ok(take item),
+            Error(_) => return Error("the edge did not deliver the next event"),
+        }
+    }
+}
+
+fn edge_law_peer(
+    front: PlaceFront,
+    n: Net,
+    address: Addr,
+    until: Until,
+) -> Result[(u64, ReadHalf, WriteHalf, std.http.Exchange), String] waits {
+    let mut options = front_listen_options()
+    options.recv_bytes = 4096u32
+    let peer = host.connect_with(n, address, options, until) ?=> |_| "edge connection refused"
+    let (take source, take sink) = net.split(take peer)
+    let mut reader = take source
+    let mut writer = take sink
+    let head =
+        b"GET /hirsel HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    if !edge_law_send_all(mut writer, head, until) {
+        return Error("short edge request")
+    }
+    let HttpOpen(take exchange, take early) = edge_law_event(front, until)? else {
+        return Error("expected an admitted socket")
+    }
+    let id = exchange.target.notice.session
+    let mut request = take early
+    if list.len(request) < list.len(head) {
+        let _ = queue_front_output(
+            front.fence.responses,
+            Credit(id, list.len(head) - list.len(request)),
+        )
+    }
+    while list.len(request) < list.len(head) {
+        let Traffic(Chunk(spans, take data)) = edge_law_event(front, until)? else {
+            return Error("lost opening bytes")
+        }
+        if list.len(spans) != 1u64 || spans[0u64] != (id, list.len(data)) {
+            return Error("misrouted opening")
+        }
+        list.append(mut request, data)
+    }
+    let reply =
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    if request != head
+        || !queue_front_output(
+            front.fence.responses,
+            Frames([(id, list.len(reply))], clone(reply)),
+        ) {
+        return Error("edge refused the upgrade")
+    }
+    let Traffic(Written(who, count)) = edge_law_event(front, until)? else {
+        return Error("missing handshake receipt")
+    }
+    let mut answer: Bytes = list.with_capacity(list.len(reply))
+    if who != id
+        || count != list.len(reply)
+        || !read_exact(mut reader, mut answer, count, until)
+        || answer != reply {
+        return Error("incomplete upgrade")
+    }
+    let _ = queue_front_output(
+        front.fence.responses,
+        Framed(id, 16384u64, 1000u64, std.wsock.DEFAULT_ASSEMBLY_MS),
+    )
+    Ok((id, take reader, take writer, take exchange))
+}
+
+fn edge_law_orders(n: Net, c: Clock, tasks: Tasks, fused: bool) -> Result[List[u8], String] waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000u64))
+    let mut options = front_listen_options()
+    options.send_bytes = 4096u32
+    let (
+        take listener,
+        address,
+    ) = host.listen_with(n, std.net.localhost(0u16), 8u16, options) ?=> |_| "listen failed"
+    let settings = wire_defaults(65536u64, std.http_origin.native_origin())
+    let (take front, take owner, _) = if fused {
+        start_fused_front(BoundListener(take listener), 3u64, settings, tasks, c, None)
+    } else {
+        start_shared_front(BoundListener(take listener), 3u64, settings, tasks, c, None)
+    }
+        ?=> |_| "front launch failed"
+    result.unwrap(channel.send(front.routes, [("GET", "/hirsel")]))
+    let (
+        slow,
+        take slow_in,
+        take slow_out,
+        take slow_session,
+    ) = edge_law_peer(front, n, address, until)?
+    let (
+        blocked,
+        take unread,
+        take held,
+        take blocked_session,
+    ) = edge_law_peer(front, n, address, until)?
+    let (a, take a_read, take a_write, take a_session) = edge_law_peer(front, n, address, until)?
+    let (b, take b_read, take b_write, take b_session) = edge_law_peer(front, n, address, until)?
+    let mut slow_writer = take slow_out
+    let mut first = take a_write
+    let mut second = take b_write
+    let over = host.connect(n, address, until)
+        ?=> |_| "the excess socket never reached the listener"
+    let (take rejected, take excess) = net.split(take over)
+    let mut refusal = take rejected
+    let mut extra = take excess
+    let mut status: Bytes = list.with_capacity(12u64)
+    if !edge_law_send_all(mut extra, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n", until)
+        || !read_exact(mut refusal, mut status, 12u64, until)
+        || status != b"HTTP/1.1 503" {
+        return Error("one socket over the funded limit was not refused")
+    }
+    let output = view front.fence.responses
+    let _ = queue_front_output(output, Credit(slow, 1u64))
+    if !edge_law_send_all(mut slow_writer, row_law_large(16384u64, 8u64), until) {
+        return Error("short partial frame")
+    }
+    let mut large = b"\x82\x7e\xff\xff"
+    list.append(mut large, list.filled(65535u64, 17u8))
+    let _ = queue_front_output(
+        output,
+        Unit(
+            blocked,
+            FrontRelease(auth_end: None, guarded: false, starts_frame: true),
+            clone(large),
+        ),
+    )
+    let _ = queue_front_output(output, Credit(a, 32u64))
+    let _ = queue_front_output(output, Credit(b, 32u64))
+    for i in 0u64 .. 32u64 {
+        for q in 0u64 .. 2u64 {
+            let item: Bytes = [2u8, 0u8, 0u8, 0u8, int.truncate(q), int.truncate(i)]
+            let bytes_sent = if q == 0u64 {
+                edge_law_send_all(mut first, framed_law_frame(130u8, item), until)
+            } else {
+                edge_law_send_all(mut second, framed_law_frame(130u8, item), until)
+            }
+            if !bytes_sent {
+                return Error("lost a hot socket")
+            }
+        }
+    }
+    let mut queues: List[Bytes] = [list.new(), list.new()]
+    let mut count = 0u64
+    while count < 64u64 {
+        let Traffic(Messages(spans, data)) = edge_law_event(front, until)? else {
+            return Error("a stalled socket displaced a hot row")
+        }
+        let mut at = 0u64
+        for (session, size) in spans {
+            let q: u64 = if session == a {
+                0u64
+            } else {
+                1u64
+            }
+            if (session != a && session != b)
+                || size != 6u64
+                || at + size > list.len(data)
+                || int.widen(data[at + 4u64]) != q
+                || int.widen(data[at + 5u64]) != list.len(queues[q]) {
+                return Error("crossed or reordered a hot queue")
+            }
+            list.push(mut queues[q], data[at + 5u64])
+            at += size
+            count += 1u64
+        }
+        if at != list.len(data) {
+            return Error("orphan frame bytes")
+        }
+    }
+    let mut reading = take unread
+    let mut drained: Bytes = list.with_capacity(list.len(large))
+    if !read_exact(mut reading, mut drained, list.len(large), until) || drained != large {
+        return Error("the blocked writer resumed at the wrong byte")
+    }
+    let Traffic(Sent(written)) = edge_law_event(front, until)? else {
+        return Error("missing completion after the blocked reader drained")
+    }
+    if written != blocked {
+        return Error("wrong slow reader")
+    }
+    let _ = take slow_writer
+    let _ = take slow_in
+    let Traffic(Closed(ended, _)) = edge_law_event(front, until)? else {
+        return Error("partial frame disconnect was not delivered")
+    }
+    if ended != slow {
+        return Error("the partial disconnect closed another peer")
+    }
+    let _ = take slow_session
+    let (
+        fresh,
+        take fresh_in,
+        take fresh_out,
+        take replacement,
+    ) = edge_law_peer(front, n, address, until)?
+    let mut writer = take fresh_out
+    let _ = queue_front_output(output, Credit(fresh, 1u64))
+    if !edge_law_send_all(mut writer, row_law_large(16384u64, 16384u64), until) {
+        return Error("the returned seat did not accept a maximum frame")
+    }
+    let Traffic(Messages(spans, data)) = edge_law_event(front, until)? else {
+        return Error("frame storage was not reclaimed")
+    }
+    if spans != [(fresh, 16384u64)] || list.len(data) != 16384u64 || fresh == slow {
+        return Error("the replacement reused partial bytes or a retired id")
+    }
+    let _ = (
+        take a_read,
+        take b_read,
+        take first,
+        take second,
+        take reading,
+        take held,
+        take fresh_in,
+        take writer,
+    )
+    let _ = (take a_session, take b_session, take blocked_session, take replacement, take owner)
+    let mut order: Bytes = list.new()
+    for queue in queues {
+        list.append(mut order, queue)
+    }
+    Ok(take order)
+}
+
+@test
+fn front_fused_stalled_clients_preserve_queue_order_and_capacity(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let linked = edge_law_orders(n, c, tasks, false)?
+    let direct = edge_law_orders(n, c, tasks, true)?
+    if linked != direct || list.len(direct) != 64u64 {
+        return Error("fused and linked rows produced different queue histories")
+    }
+    Ok(())
+}

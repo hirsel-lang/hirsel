@@ -1529,3 +1529,347 @@ fn fleet_ingress_order_exhaustive_codec_and_bridge_state_law(
     result.unwrap(task.join(take serving))
     Ok(())
 }
+
+@test
+fn front_fused_limits_and_reclaimed_room() -> Result[(), String] waits {
+    for size in [1u64, 125u64, 4096u64, 16384u64, 262144u64] {
+        let frame: FrontIn = Messages([(3u64, size)], list.filled(size, 7u8))
+        let maximum = option.unwrap(front_message_size(frame))
+        let (send, rows): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(1u64)
+        let (ask, wanted): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let (report, events): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(1u64)
+        let mut input: FrontInput[FrontIn] = LocalRows(take rows, take wanted, take report)
+        result.unwrap(channel.send(send, take frame))
+        let Error(Full(take returned)) = channel.try_send(send, Gone(5u64)) else {
+            return Error("the local queue admitted a second row")
+        }
+        result.unwrap(channel.send(ask, ()))
+        let Some((Messages(spans, data), actual)) = next_front_message(mut input, maximum) else {
+            return Error("the exact encoded limit was refused")
+        }
+        if actual != maximum || spans != [(3u64, size)] || data != list.filled(size, 7u8) {
+            return Error("the local queue changed a span or its bytes")
+        }
+        let Ok(LinkRoom) = channel.try_receive(events) else {
+            return Error("taking the last row lost the requested wake")
+        }
+        result.unwrap(channel.try_send(send, take returned))
+        let Some((Gone(5u64), _)) = next_front_message(mut input, maximum) else {
+            return Error("a refused row did not retain its position")
+        }
+        let over = Messages([(3u64, size + 1u64)], list.filled(size + 1u64, 7u8))
+        result.unwrap(channel.send(send, take over))
+        if option.is_some(next_front_message(mut input, maximum)) {
+            return Error("the local link admitted one byte too many")
+        }
+    }
+    for n in 2u64 .. 67u64 {
+        let total = operator.Window(calls: n, byte_count: 2u64 * n + 1u64, reclaim_ns: 7u64)
+        let frame = 262145u64
+        let sockets = result.unwrap(place_front_sockets(n, 0u64))
+        let mut bytes_held = 0u64
+        let mut seats = 0u64
+        let mut connections = 0u64
+        let mut held = NO_CREDIT
+        for edge in 0u64 .. 2u64 {
+            let (scratch, replies) = edge_front_room(edge, sockets, frame)
+            let owners = edge_share(n, edge)
+            let available = edge_share(sockets, edge)
+            if scratch < frame || replies < frame || available < owners {
+                return Error("an edge cannot assemble and write one full frame per lease")
+            }
+            bytes_held += scratch + replies
+            seats += owners
+            connections += available
+            let w = edge_window(total, edge)
+            let mut credit = call_window(
+                1u64,
+                WindowWant(calls: int.narrow(w.calls), byte_count: w.byte_count, head_bytes: 0u32),
+            )
+            let grant = CreditAmount(calls: w.calls, byte_count: w.byte_count)
+            credit.granted = grant
+            if !credit_spend(mut credit, grant)
+                || credit_spend(mut credit, CreditAmount(calls: 1u64, byte_count: 0u64))
+                || credit_spend(mut credit, CreditAmount(calls: 0u64, byte_count: 1u64)) {
+                return Error("the edge granted excess calls or bytes")
+            }
+            held = credit_add(held, credit_outstanding(credit))
+            credit_return(mut credit, grant)
+            if credit_outstanding(credit) != NO_CREDIT {
+                return Error("closing an edge left outstanding credit")
+            }
+        }
+        if held.calls != n
+            || held.byte_count != total.byte_count
+            || seats != n
+            || connections != sockets
+            || bytes_held != 4u64 * frame + front_unit_room(sockets, frame) {
+            return Error("the edge split multiplied or lost Place capacity")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn front_edge_release_and_row_order() -> Result[(), String] waits {
+    let (
+        a,
+        first,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes 1024u64))
+    let (
+        b,
+        second,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes 1024u64))
+    for seq in 0u64 .. 64u64 {
+        for id in [5u64, 2u64, 19u64, 16u64] {
+            route_edge_reply(
+                a,
+                b,
+                CrossQueueChecked(id, seq, [int.truncate(id), int.truncate(seq)]),
+            )
+        }
+        for id in [2u64, 16u64, 5u64, 19u64] {
+            let received = if id % 2u64 == 0u64 {
+                conn.try_receive(first)
+            } else {
+                conn.try_receive(second)
+            }
+            let Ok(CrossQueueChecked(row, number, payload)) = take received else {
+                return Error("lost routed queue receipt")
+            }
+            if row != id || number != seq || payload != [int.truncate(id), int.truncate(seq)] {
+                return Error("edge changed the row or position")
+            }
+        }
+        route_edge_reply(a, b, ReleasedBatch(Some(seq), Some(seq), seq, [(5u64, seq)], ReleaseOnly))
+        for edge in 0u64 .. 2u64 {
+            let received = if edge == 0u64 {
+                conn.try_receive(first)
+            } else {
+                conn.try_receive(second)
+            }
+            let Ok(ReleasedBatch(Some(v), Some(r), fence, rows, ReleaseOnly)) = take received else {
+                return Error("lost release while routing replies")
+            }
+            if v != seq || r != seq || fence != seq || rows != [(5u64, seq)] {
+                return Error("release or session fence moved across a queue reply")
+            }
+        }
+    }
+    let (take publisher, take source) = new_lifecycle_register()
+    let (take state, take x, take y) = edge_updates(source)
+    let mut updates = take state
+    for stage in 1u64 .. 8u64 {
+        let orders = PlaceOrder(
+            stage,
+            closed: false,
+            finish: false,
+            retire: stage == 7u64,
+            parks: false,
+        )
+        publish_serve_lifecycle(publisher, orders, None, Starting(Recovering))
+        refresh_edges(mut updates, source)
+        let left = posted.read(x)
+        let right = posted.read(y)
+        if left.value.stage != stage
+            || right.value.stage != stage
+            || left.value.retire != orders.retire
+            || right.value.retire != orders.retire {
+            return Error("one edge missed a lifecycle transition")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn front_edges_keep_mixed_release_spans_in_order() -> Result[(), String] waits {
+    let (
+        a,
+        first,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(1u64, bytes 65536u64))
+    let (
+        b,
+        second,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(1u64, bytes 65536u64))
+    for stride in [1u64, 2u64, 3u64] {
+        let mut batch: List[CrossQueueReplyPayload] = list.new()
+        for i in 0u64 .. 65u64 {
+            let id = (i * stride + stride / 2u64) % 8u64
+            list.push(
+                mut batch,
+                CrossQueueReplyPayload(
+                    row_id: id,
+                    send_id: i,
+                    queue_id: id + 7u64,
+                    pos: CrossPosNumbered,
+                    position: 100u64 + i,
+                    version: 123u64,
+                    payload: list.filled(i % 11u64, int.truncate(i)),
+                    pre_status: Some(CrossPreIssued),
+                    pre_fence_epoch: 5u64,
+                ),
+            )
+        }
+        let body = option.unwrap(release_queue_spans(batch, 0u64))
+        route_edge_reply(a, b, ReleasedBatch(Some(123u64), Some(7u64), 5u64, list.new(), take body))
+        for edge in 0u64 .. 2u64 {
+            let message = if edge == 0u64 {
+                conn.try_receive(first)
+            } else {
+                conn.try_receive(second)
+            }
+            let Ok(
+                ReleasedBatch(Some(123u64), Some(7u64), 5u64, _, take part),
+            ) = take message else {
+                return Error("the queue split lost a release boundary")
+            }
+            let items = match decode_cross_released_payload(part) {
+                Some(CrossReleasedPayload(ordered: take rows, ..)) => take rows,
+                None => list.new(),
+            }
+            let mut j = 0u64
+            for row in batch {
+                if row.row_id % 2u64 != edge {
+                    continue
+                }
+                if j >= list.len(items)
+                    || items[j].row_id != row.row_id
+                    || items[j].send_id != row.send_id
+                    || items[j].position != row.position
+                    || items[j].queue_id != row.queue_id
+                    || items[j].payload != row.payload
+                    || items[j].pre_fence_epoch != row.pre_fence_epoch {
+                    return Error("a released queue changed identity, order or response bytes")
+                }
+                j += 1u64
+            }
+            if j != list.len(items) {
+                return Error("an edge received another edge's replies")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn edge_law_accept(
+    take listener: Listener,
+    c: Clock,
+    take ready: core.Client[core.Client[EdgePermit]],
+) waits {
+    let (
+        take post,
+        take requests,
+    ): (core.Client[EdgePermit], Inbox[EdgePermit]) = result.unwrap(conn.new(2u64, bytes 0u64))
+    result.unwrap(conn.send(ready, take post))
+    accept_edge_clients(take listener, take requests, c)
+}
+
+fn edge_law_reserve(
+    permits: core.Client[EdgePermit],
+    edge: u64,
+    room: u64,
+) -> Inbox[EdgeSocket] waits {
+    let (
+        take handoff,
+        take accepted,
+    ): (core.Client[EdgeSocket], Inbox[EdgeSocket]) = result.unwrap(conn.new(1u64, bytes 0u64))
+    result.unwrap(conn.send(permits, EdgePermit(edge, room, handoff: take handoff)))
+    take accepted
+}
+
+fn edge_law_transfer(
+    n: Net,
+    address: Addr,
+    destination: Inbox[EdgeSocket],
+    marker: u8,
+    until: Until,
+) -> Result[(ReadHalf, WriteHalf), String] waits {
+    let client = host.connect(n, address, until) ?=> |_| "no edge connection"
+    let (take source, take peer) = net.split(take client)
+    let mut sender = take peer
+    let Ok(EdgeSocket(client: take socket, ..)) = conn.receive_until(destination, until) else {
+        return Error("the acceptor transferred to an unfunded or wrong edge")
+    }
+    let (take input, take output) = net.split(take socket)
+    let mut reader = take input
+    if !edge_law_send_all(mut sender, [marker], until) {
+        return Error("lost transferred socket")
+    }
+    let mut seen: Bytes = list.with_capacity(1u64)
+    if !read_exact(mut reader, mut seen, 1u64, until) || seen != [marker] {
+        return Error("the edge received a different client's data")
+    }
+    Ok((take source, take output))
+}
+
+@test
+fn front_sticky_edge_transfer_returns_withdrawn_permits(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000u64))
+    let (
+        take listener,
+        address,
+    ) = result.unwrap(host.listen_with(n, std.net.localhost(0u16), 8u16, front_listen_options()))
+    let (
+        take reply,
+        take ready,
+    ): (
+        core.Client[core.Client[EdgePermit]],
+        Inbox[core.Client[EdgePermit]],
+    ) = result.unwrap(conn.new(1u64, bytes 0u64))
+    let owner = task.spawn_unit(
+        tasks,
+        bytes 262144u64,
+        take listener,
+        c,
+        take reply,
+        edge_law_accept,
+    )
+    let Ok(take requests) = conn.receive_until(ready, until) else {
+        return Error("acceptor failed to start")
+    }
+    let stale = edge_law_reserve(requests, 0u64, 1u64)
+    drop(take stale)
+    let discarded = result.unwrap(host.connect(n, address, until))
+    let (take lost, take other) = net.split(take discarded)
+    let mut old = take lost
+    let mut empty: Bytes = list.with_capacity(1u64)
+    match host.recv_bounded(mut old, mut empty, 1u64, until) {
+        Ok(0u64) | Error(Reset) => {},
+        _ => return Error("withdrawn handoff leaked a socket"),
+    }
+    let _ = take other
+    let waiting = edge_law_reserve(requests, 0u64, 0u64)
+    let open = edge_law_reserve(requests, 1u64, 1u64)
+    let (take kept, take output) = edge_law_transfer(n, address, open, 7u8, until)?
+    let _ = edge_law_transfer(n, address, waiting, 8u8, until)?
+    for _ in 0u64 .. 4u64 {
+        let b = edge_law_reserve(requests, 1u64, 5u64)
+        let a = edge_law_reserve(requests, 0u64, 5u64)
+        let _ = edge_law_transfer(n, address, b, 11u8, until)?
+        let _ = edge_law_transfer(n, address, a, 12u8, until)?
+    }
+    let busier = edge_law_reserve(requests, 1u64, 1u64)
+    let quieter = edge_law_reserve(requests, 0u64, 4u64)
+    let _ = edge_law_transfer(n, address, quieter, 13u8, until)?
+    let _ = edge_law_transfer(n, address, busier, 14u8, until)?
+    let mut reader = take kept
+    let mut writer = take output
+    let mut actual: Bytes = list.with_capacity(4u64)
+    if !edge_law_send_all(mut writer, b"held", until)
+        || !read_exact(mut reader, mut actual, 4u64, until)
+        || actual != b"held" {
+        return Error("later accepts displaced the original socket")
+    }
+    let _ = task.cancel_join(take owner)
+    Ok(())
+}
