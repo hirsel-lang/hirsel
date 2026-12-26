@@ -1,0 +1,324 @@
+fn ticket(s: model.measurement.State, j: model.measurement.Job, tick: String, now: u64) -> String {
+    model.identity.fingerprint(
+        "hirsel.perf.ticket.v1",
+        [model.measurement.json(j), clone(tick), "\(now)", "\(s.generation)"],
+    )
+}
+
+fn row(
+    s: model.measurement.State,
+    j: model.measurement.Job,
+    closure: Option[String],
+) -> model.measurement.Row {
+    model.measurement.Row(
+        id: clone(j.id),
+        requested_revision: clone(j.revision),
+        closure: clone(closure),
+        status: "pending",
+        run: false,
+        ticket: None,
+        failure: None,
+        measured: false,
+        reused: false,
+        cause: "",
+        next: "",
+        latest: clone(s.latest),
+        last_good: clone(s.last_good),
+    )
+}
+
+fn blocked(mut r: model.measurement.Row, cause: String, next: String) {
+    r.status = "blocked"
+    r.cause = clone(cause)
+    r.next = clone(next)
+}
+
+fn due(mut r: model.measurement.Row, why: String) {
+    r.run = true
+    r.cause = clone(why)
+    r.next = "run this measurement"
+}
+
+fn classify(
+    mut r: model.measurement.Row,
+    s: model.measurement.State,
+    j: model.measurement.Job,
+    tick: String,
+    now: u64,
+    viewing: bool,
+) {
+    let identity = model.measurement.closure(j)
+    if let Ok(key) = identity {
+        r.closure = Some(clone(key))
+        for failure in s.deterministic {
+            if failure.closure == r.closure {
+                r.failure = clone(failure.failure)
+                blocked(mut r, failure.result.cause, "change the failing inputs before retrying")
+                return
+            }
+        }
+    }
+    let Some(a) = s.latest else {
+        if let Error(why) = identity {
+            due(mut r, why)
+        } else {
+            due(mut r, "no measurement")
+        }
+        return
+    }
+    if a.closure != r.closure {
+        if let Error(why) = identity {
+            due(mut r, why)
+        } else {
+            due(mut r, "workload inputs changed")
+        }
+        return
+    }
+    if let Some(at) = a.retry_at {
+        r.failure = clone(a.failure)
+        if now < at {
+            blocked(mut r, a.result.cause, "retry at \(publish.stamp(at))")
+        } else {
+            due(mut r, a.result.cause)
+        }
+        return
+    }
+    if let Error(why) = identity {
+        due(mut r, why)
+        return
+    }
+    if now < a.result.tested_at || now >= a.expires_at || now - a.result.tested_at >= j.horizon_s {
+        due(mut r, "calibration expired or clock moved backwards")
+        return
+    }
+    r.measured = viewing && a.tick == tick && a.revision == j.revision
+    r.reused = !r.measured
+    r.status = if r.measured {
+        "measured"
+    } else {
+        "reused"
+    }
+    let until = order.min(a.expires_at, int.saturating_add(a.result.tested_at, j.horizon_s))
+    r.next = "revalidate by \(publish.stamp(until))"
+    if a.result.outcome == "regressed" {
+        r.status = "regressed"
+        r.cause = clone(a.result.cause)
+        r.next = "investigate against the last good measurement"
+    }
+}
+
+pub fn decide(
+    s: model.measurement.State,
+    j: model.measurement.Job,
+    tick: String,
+    now: u64,
+    viewing: bool,
+) -> model.measurement.Row {
+    let mut r = row(s, j, None)
+    if let Error(why) = model.measurement.validate(j) {
+        blocked(mut r, why, "fix the work description")
+        return r
+    }
+    classify(mut r, s, j, tick, now, viewing)
+    if r.run && !viewing {
+        r.ticket = Some(ticket(s, j, tick, now))
+    }
+    r
+}
+
+fn start(tick: String, now: u64) -> model.measurement.Summary {
+    model.measurement.Summary(
+        as_of: now,
+        tick: clone(tick),
+        measured: 0,
+        reused: 0,
+        pending: 0,
+        blocked: 0,
+        regressed: 0,
+        rows: [],
+    )
+}
+
+fn add(mut out: model.measurement.Summary, r: model.measurement.Row) {
+    if r.measured {
+        out.measured += 1
+    }
+    if r.reused {
+        out.reused += 1
+    }
+    if r.run {
+        out.pending += 1
+    }
+    if r.status == "blocked" {
+        out.blocked += 1
+    }
+    if r.status == "regressed" {
+        out.regressed += 1
+    }
+    list.push(mut out.rows, clone(r))
+}
+
+pub fn plan(
+    root: Dir,
+    batch: model.measurement.Batch,
+    now: u64,
+    viewing: bool,
+) -> Result[model.measurement.Summary, String] waits {
+    if string.is_empty(batch.tick) {
+        return Error("missing tick identity")
+    }
+    let dir = match std.dir.narrow(root, "measurements") {
+        Ok(d) => Some(clone(d)),
+        Error(NotFound) => None,
+        Error(e) => return Error(host.durable.io_text(e)),
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut out = start(batch.tick, now)
+    for job in batch.jobs {
+        let key = model.measurement.key(job.id)
+        if map.contains(seen, key) {
+            return Error(
+                "duplicate measurement \(job.id.family)/\(job.id.workload)/\(job.id.metric)",
+            )
+        }
+        map.insert(mut seen, take key, true)
+        let loaded = match dir {
+            Some(d) => ledger.measurements.load(d, job.id),
+            None => Ok(model.measurement.empty(job.id)),
+        }
+        match loaded {
+            Ok(state) => add(mut out, decide(state, job, batch.tick, now, viewing)),
+            Error(why) => {
+                let mut failed = row(model.measurement.empty(job.id), job, None)
+                blocked(mut failed, why, "restore this checkpoint or revalidate from raw history")
+                add(mut out, failed)
+            },
+        }
+    }
+    Ok(take out)
+}
+
+fn numeric(value: Option[String]) -> bool {
+    if let Some(v) = value {
+        if let Ok(x) = std.float.parse64(v) {
+            return std.float.is_finite(x) && x >= 0.0
+        }
+    }
+    false
+}
+
+fn rejection(sub: model.measurement.Submission, now: u64) -> Option[String] {
+    let obs = clone(sub.result)
+    if let Error(why) = model.measurement.closure(sub.job) {
+        return Some(clone(why))
+    }
+    if obs.tested_at == 0
+        || obs.tested_at < sub.planned_at
+        || obs.tested_at > now
+        || now - obs.tested_at >= sub.job.horizon_s {
+        return Some("missing, stale or future measurement time")
+    }
+    if !obs.valid || !obs.qualified {
+        return Some("invalid or unqualified measurement")
+    }
+    let Some(load) = obs.load_milli else {
+        return Some("host load missing")
+    }
+    let limit = option.unwrap_or(clone(sub.job.inputs.load_limit_milli), 0u64)
+    if load >= limit {
+        return Some("load \(load) at or above \(limit) milli-load")
+    }
+    if !model.measurement.digest(obs.evidence) || !numeric(obs.value) {
+        return Some("missing evidence digest or invalid measured value")
+    }
+    if sub.job.id.role == "comparison" && !numeric(obs.peer_value) {
+        return Some("missing or invalid peer measurement")
+    }
+    None
+}
+
+fn observe(
+    mut s: model.measurement.State,
+    sub: model.measurement.Submission,
+    now: u64,
+) -> Result[(), String] {
+    if string.is_empty(sub.tick) || sub.planned_at > now {
+        return Error("invalid planning time or tick")
+    }
+    let decision = decide(s, sub.job, sub.tick, sub.planned_at, false)
+    if decision.ticket != Some(clone(sub.ticket)) {
+        return Error("obsolete or mismatched ticket, plan this measurement again")
+    }
+    let mut obs = clone(sub.result)
+    if obs.outcome != "ok" && string.is_empty(string.trim(obs.cause)) {
+        return Error("a failed or regressed result requires an exact cause")
+    }
+    if obs.outcome == "ok" || obs.outcome == "regressed" {
+        if let Some(why) = rejection(sub, now) {
+            obs.outcome = "quarantined"
+            obs.cause = if string.is_empty(obs.cause) {
+                clone(why)
+            } else {
+                "\(why): \(obs.cause)"
+            }
+        }
+    } else if !list.contains(
+        ["deterministic", "busy", "blocked", "failed", "quarantined"],
+        obs.outcome,
+    ) {
+        return Error("unknown outcome \(obs.outcome)")
+    }
+    let mut a = model.measurement.Attempt(
+        tick: clone(sub.tick),
+        revision: clone(sub.job.revision),
+        closure: clone(decision.closure),
+        recorded_at: now,
+        expires_at: 0,
+        result: clone(obs),
+        failure: None,
+        retry_at: None,
+        delay_s: 0,
+    )
+    if obs.outcome == "ok" || obs.outcome == "regressed" {
+        a.expires_at = int.saturating_add(obs.tested_at, sub.job.horizon_s)
+        if obs.outcome == "ok" {
+            s.last_good = Some(clone(a))
+        }
+    } else {
+        let key = option.unwrap_or(clone(a.closure), "unknown")
+        a
+            .failure = Some(model.identity.fingerprint(
+            "hirsel.perf.failure.v1",
+            [key, clone(obs.outcome), clone(obs.cause)],
+        ))
+        if obs.outcome == "deterministic" && a.closure != None {
+            list.push(mut s.deterministic, clone(a))
+        } else {
+            a.delay_s = 60u64
+            if let Some(old) = s.latest {
+                if old.closure == a.closure && old.delay_s > 0 {
+                    a.delay_s = order.min(old.delay_s * 2u64, 3600u64)
+                }
+            }
+            a.retry_at = Some(int.saturating_add(now, a.delay_s))
+        }
+    }
+    s.latest = Some(take a)
+    s.generation += 1
+    Ok(())
+}
+
+pub fn checkpoint(
+    root: Dir,
+    sub: model.measurement.Submission,
+    now: u64,
+) -> Result[model.measurement.Summary, String] waits {
+    let dir = ledger.measurements.directory(root)?
+    let held = host.durable.lock(dir) ?=> |e| host.durable.lock_fail_text(e)
+    let mut s = ledger.measurements.load(dir, sub.job.id)?
+    observe(mut s, sub, now)?
+    let mut out = start(sub.tick, now)
+    add(mut out, decide(s, sub.job, sub.tick, now, true))
+    ledger.measurements.save(held, dir, s)?
+    Ok(take out)
+}

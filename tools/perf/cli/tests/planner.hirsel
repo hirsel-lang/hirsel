@@ -1,0 +1,504 @@
+const A: String = "ec9bb994abe6d046c37d4a2436dfb04735849662"
+
+const B: String = "517dcc1264c677d20bf0d0c6a16f24783779c61a"
+
+const NOW: u64 = 1798223400u64
+
+fn hash(s: String) -> String {
+    std.sha256.hex(string.as_bytes(s))
+}
+
+fn job(tier: String, family: String, role: String) -> model.measurement.Job {
+    let compiler = family == "compile"
+    model.measurement.Job(
+        id: model.measurement.Id(
+            tier: clone(tier),
+            family: clone(family),
+            workload: "small",
+            metric: "cycles",
+            role: clone(role),
+        ),
+        revision: A,
+        kind: if compiler {
+            "compiler"
+        } else {
+            "runtime"
+        },
+        horizon_s: 7200,
+        inputs: model.measurement.Inputs(
+            runner: Some(hash("runner")),
+            fixtures: Some(hash("fixture")),
+            artifact: Some(hash("binary")),
+            oracle: Some(hash("checked output")),
+            flags: Some(hash("--release")),
+            grants: Some(hash("Dir")),
+            peer: Some(hash("peer")),
+            machine: Some(hash("cpu+clock")),
+            host: Some("i9"),
+            cpus: Some("2-3"),
+            qualification: Some(hash("warmup plus five medians")),
+            load_limit_milli: Some(250),
+            compiler: if compiler {
+                Some(hash("compiler"))
+            } else {
+                None
+            },
+            stdlib: if compiler {
+                Some(hash("stdlib"))
+            } else {
+                None
+            },
+            toolchain: if compiler {
+                Some(hash("toolchain"))
+            } else {
+                None
+            },
+        ),
+    )
+}
+
+fn batch(tick: String) -> model.measurement.Batch {
+    model.measurement.Batch(
+        tick: clone(tick),
+        jobs: [
+            job("fast", "awfy", "comparison"),
+            job("coarse", "parquet", "comparison"),
+            job("nightly", "compile", "head"),
+            job("fast", "runtime", "head"),
+        ],
+    )
+}
+
+fn submit(
+    b: model.measurement.Batch,
+    p: model.measurement.Summary,
+    i: u64,
+    outcome: String,
+    cause: String,
+) -> model.measurement.Submission {
+    model.measurement.Submission(
+        job: clone(b.jobs[i]),
+        tick: clone(b.tick),
+        planned_at: p.as_of,
+        ticket: option.unwrap(clone(p.rows[i].ticket)),
+        result: model.measurement.Observation(
+            outcome: clone(outcome),
+            tested_at: p.as_of,
+            value: Some("110"),
+            peer_value: Some("101"),
+            evidence: Some(hash("raw receipt")),
+            load_milli: Some(45),
+            qualified: true,
+            valid: true,
+            cause: clone(cause),
+        ),
+    )
+}
+
+fn complete(
+    d: Dir,
+    b: model.measurement.Batch,
+    p: model.measurement.Summary,
+) -> Result[u64, String] waits {
+    let mut ran = 0u64
+    for i in 0u64 .. list.len(p.rows) {
+        if p.rows[i].run {
+            let got = control.planner.checkpoint(d, submit(b, p, i, "ok", ""), p.as_of)?
+            assert(got.measured == 1 && got.rows[0].status == "measured")
+            ran += 1
+        }
+    }
+    Ok(ran)
+}
+
+fn seed(d: Dir) -> Result[model.measurement.Batch, String] waits {
+    let mut b = batch("initial")
+    let p = control.planner.plan(d, b, NOW, false)?
+    assert(p.pending == 4 && complete(d, b, p)? == 4)
+    b.tick = "next"
+    for i in 0u64 .. list.len(b.jobs) {
+        b.jobs[i].revision = B
+    }
+    Ok(take b)
+}
+
+@test
+fn noop_tick_reuses_all_original_revisions_times_and_receipts(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let b = seed(d)?
+    let p = control.planner.plan(d, b, NOW + 60, false)?
+    assert(p.measured == 0 && p.reused == 4 && p.pending == 0)
+    for r in p.rows {
+        let a = option.unwrap(clone(r.latest))
+        assert(r.status == "reused" && !r.run && r.ticket == None && r.requested_revision == B)
+        assert(
+            a.revision == A
+                && a.result.tested_at == NOW
+                && a.result.evidence == Some(hash("raw receipt")),
+        )
+        assert(r.last_good == r.latest)
+    }
+    let report = board.planner.render(p)
+    assert(
+        string.contains(report, A)
+            && string.contains(report, "4 reused")
+            && !string.contains(report, B),
+    )
+    let decoded: model.measurement.Summary = model.measurement.decode(board.planner.json(p))?
+    assert(decoded == p)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn changed_fixture_peer_or_toolchain_remeasures_only_its_consumer(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let mut b = seed(d)?
+    for i in 0u64 .. 3 {
+        b.tick = "changed-\(i)"
+        if i == 0 {
+            b.jobs[0].inputs.fixtures = Some(hash("new fixture"))
+        } else if i == 1 {
+            b.jobs[1].inputs.peer = Some(hash("new peer"))
+        } else {
+            b.jobs[2].inputs.toolchain = Some(hash("new kit"))
+        }
+        let p = control.planner.plan(d, b, NOW + 10 + i, false)?
+        assert(p.pending == 1 && p.rows[i].run && p.reused == 3)
+        assert(complete(d, b, p)? == 1)
+        let rendered = control.planner.plan(d, b, p.as_of + 1, true)?
+        assert(rendered.measured == 1 && rendered.reused == 3 && rendered.rows[i].measured)
+    }
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn busy_host_quarantines_only_its_job_and_retries_with_capped_backoff(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let mut b = seed(d)?
+    b.jobs[0].inputs.host = Some("busy")
+    b.jobs[2].inputs.compiler = Some(hash("new compiler"))
+    let mut now = NOW + 20
+    for wait in [60u64, 120u64, 240u64, 480u64, 960u64, 1920u64, 3600u64, 3600u64] {
+        let p = control.planner.plan(d, b, now, false)?
+        assert(p.rows[0].run)
+        let mut sub = submit(b, p, 0, "ok", "")
+        sub.result.load_milli = Some(250)
+        let got = control.planner.checkpoint(d, sub, now)?
+        let a = option.unwrap(clone(got.rows[0].latest))
+        assert(
+            got.blocked == 1 && a.result.outcome == "quarantined" && a.retry_at == Some(now + wait),
+        )
+        assert(option.unwrap(clone(got.rows[0].last_good)).revision == A)
+        let after = control.planner.plan(d, b, now + 1, false)?
+        assert(!after.rows[0].run)
+        if wait == 60 {
+            assert(after.pending == 1 && after.rows[2].run && after.reused == 2)
+            assert(complete(d, b, after)? == 1)
+        }
+        now += wait
+    }
+    let final_plan = control.planner.plan(d, b, now, false)?
+    assert(final_plan.rows[0].run)
+    let recovered = control.planner.checkpoint(d, submit(b, final_plan, 0, "ok", ""), now)?
+    assert(
+        recovered.measured == 1 && option.unwrap(clone(recovered.rows[0].last_good)).revision == B,
+    )
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn deterministic_failure_and_regression_do_not_replace_good_evidence(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let mut b = seed(d)?
+    b.jobs[0].inputs.runner = Some(hash("broken runner"))
+    b.jobs[1].inputs.artifact = Some(hash("slower build"))
+    let p = control.planner.plan(d, b, NOW + 10, false)?
+    let sub = submit(b, p, 0, "deterministic", "wrong checksum")
+    let failed = control.planner.checkpoint(d, sub, p.as_of)?
+    assert(failed.blocked == 1 && option.unwrap(clone(failed.rows[0].latest)).failure != None)
+    let regression = control.planner.checkpoint(
+        d,
+        submit(b, p, 1, "regressed", "cycles +9%"),
+        p.as_of,
+    )?
+    assert(regression.regressed == 1 && regression.measured == 1)
+    let later = control.planner.plan(d, b, NOW + 600, false)?
+    assert(later.blocked == 1 && later.pending == 0 && later.reused == 3 && later.regressed == 1)
+    for i in [0u64, 1u64] {
+        assert(option.unwrap(clone(later.rows[i].last_good)).revision == A)
+        assert(option.unwrap(clone(later.rows[i].latest)).revision == B)
+    }
+    b.jobs[0].inputs.runner = Some(hash("fixed runner"))
+    let retry = control.planner.plan(d, b, NOW + 700, false)?
+    assert(complete(d, b, retry)? == 1)
+    b.jobs[0].inputs.runner = Some(hash("broken runner"))
+    let again = control.planner.plan(d, b, NOW + 800, false)?
+    assert(again.blocked == 1 && again.rows[0].cause == "wrong checksum")
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn power_cut_resumes_only_the_uncheckpointed_tail_and_fences_old_writers(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, writer) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let b = batch("crash")
+    let p = control.planner.plan(d, b, NOW, false)?
+    for i in 0u64 .. 2 {
+        let _ = control.planner.checkpoint(d, submit(b, p, i, "ok", ""), NOW)?
+    }
+    drop(take d)
+    let image = result.unwrap(std.sim.fs.power_cut(take writer, std.sim.world.plan(17)))
+    let (cold, reader) = std.sim.fs.mount(tasks, clock, take image, 1048576, bytes 16777216)
+    let resumed = control.planner.plan(cold, b, NOW + 10, false)?
+    assert(resumed.reused == 2 && resumed.pending == 2 && resumed.measured == 0)
+    assert(
+        !resumed.rows[0].run && !resumed.rows[1].run && resumed.rows[2].run && resumed.rows[3].run,
+    )
+    assert(complete(cold, b, resumed)? == 2)
+    if let Ok(_) = control.planner.checkpoint(cold, submit(b, p, 2, "failed", "late"), NOW + 12) {
+        return Error("stale writer replaced a committed measurement")
+    }
+    let settled = control.planner.plan(cold, b, NOW + 15, false)?
+    assert(settled.reused == 4 && settled.pending == 0)
+    drop(take cold)
+    let _ = result.unwrap(task.join(take reader))
+    Ok(())
+}
+
+@test
+fn expiry_missing_proof_and_unknown_inputs_never_refresh_a_value(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let mut b = seed(d)?
+    b.jobs[0].inputs.oracle = None
+    b.jobs[2].inputs.stdlib = None
+    let unknown = control.planner.plan(d, b, NOW + 100, false)?
+    assert(
+        unknown.pending == 2
+            && unknown.reused == 2
+            && unknown.rows[0].closure == None
+            && unknown.rows[2].closure == None,
+    )
+    let p = control.planner.plan(d, b, NOW + 7200, false)?
+    assert(p.pending == 4 && p.reused == 0 && p.measured == 0)
+    for i in 0u64 .. 4 {
+        let mut bad = submit(b, p, i, "ok", "")
+        if i == 1 {
+            bad.result.evidence = None
+        }
+        if i == 3 {
+            bad.result.tested_at = NOW
+        }
+        let rejected = control.planner.checkpoint(d, bad, p.as_of)?
+        assert(rejected.blocked == 1 && rejected.measured == 0)
+        let good = option.unwrap(clone(rejected.rows[0].last_good))
+        assert(good.revision == A && good.result.tested_at == NOW)
+    }
+    let retry = control.planner.plan(d, b, p.as_of + 60, false)?
+    assert(retry.pending == 4 && retry.reused == 0)
+    let mut unqualified = submit(b, retry, 1, "ok", "")
+    unqualified.result.qualified = false
+    let blocked = control.planner.checkpoint(d, unqualified, retry.as_of)?
+    assert(blocked.blocked == 1 && option.unwrap(clone(blocked.rows[0].last_good)).revision == A)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn unbuildable_historical_base_does_not_block_head_or_erase_comparison(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let mut b = model.measurement.Batch(
+        tick: "good",
+        jobs: [
+            job("nightly", "compile", "base"),
+            job("nightly", "compile", "head"),
+            job("nightly", "compile", "comparison"),
+        ],
+    )
+    let p = control.planner.plan(d, b, NOW, false)?
+    assert(complete(d, b, p)? == 3)
+    b.tick = "changed"
+    b.jobs[0].inputs.toolchain = Some(hash("broken historical compiler"))
+    b.jobs[1].revision = B
+    b.jobs[1].inputs.toolchain = Some(hash("healthy compiler"))
+    b.jobs[2].revision = B
+    b.jobs[2].inputs.peer = Some(hash("unavailable baseline"))
+    let next = control.planner.plan(d, b, NOW + 60, false)?
+    let failed = control.planner.checkpoint(
+        d,
+        submit(b, next, 0, "deterministic", "LANG-7 source.closed_ops"),
+        next.as_of,
+    )?
+    assert(failed.blocked == 1)
+    let measured = control.planner.checkpoint(d, submit(b, next, 1, "ok", ""), next.as_of)?
+    assert(measured.measured == 1 && option.unwrap(clone(measured.rows[0].last_good)).revision == B)
+    let mut invalid = submit(b, next, 2, "ok", "")
+    invalid.result.peer_value = None
+    let kept = control.planner.checkpoint(d, invalid, next.as_of)?
+    assert(kept.blocked == 1 && option.unwrap(clone(kept.rows[0].last_good)).revision == A)
+    let later = control.planner.plan(d, b, next.as_of + 10, false)?
+    assert(later.blocked == 2 && later.reused == 1 && later.rows[1].reused)
+    assert(option.unwrap(clone(later.rows[2].last_good)).result.tested_at == NOW)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn planner_cli_hashes_the_real_files_and_refuses_a_moved_input(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 16777216)
+    let (programs, port) = provide.exec(bytes 65536)
+    let env = commands.Env(
+        data: d,
+        root: d,
+        site: d,
+        briefs: d,
+        tasks: tasks,
+        e: programs,
+        c: clock,
+        now: NOW,
+        head: None,
+    )
+    let mut b = batch("cli")
+    b.jobs[0].inputs.artifact = Some("file:bench")
+    b.jobs[1].inputs.artifact = Some("file:missing")
+    result.unwrap(std.file.write(d, "bench", b"first"))
+    result.unwrap(std.file.write(d, "plan.json", string.as_bytes(model.measurement.json(b))))
+    let invocation = args.parse(["planner", "plan", "plan.json", "--json"])?
+    let Planner(action, path, json) = invocation.command else {
+        return Error("planner command not selected")
+    }
+    let report = commands.planner(env, action, path, json) ?=> |e| commands.fail_text(e)
+    let p: model.measurement.Summary = model.measurement.decode(option.unwrap(clone(report.json)))?
+    assert(p.rows[0].closure != None && p.rows[1].closure == None)
+    let mut sub = submit(b, p, 0, "ok", "")
+    sub.result.evidence = Some("file:bench")
+    result.unwrap(std.file.write(d, "result.json", string.as_bytes(model.measurement.json(sub))))
+    result.unwrap(std.file.write(d, "bench", b"second"))
+    if let Ok(_) = commands.planner(env, "checkpoint", "result.json", true) {
+        return Error("changed artifact accepted on old ticket")
+    }
+    result.unwrap(std.file.write(d, "bench", b"first"))
+    let accepted = commands.planner(env, "checkpoint", "result.json", true)
+        ?=> |e| commands.fail_text(e)
+    let summary: model.measurement.Summary = model
+        .measurement
+        .decode(option.unwrap(clone(accepted.json)))?
+    assert(
+        summary.measured == 1
+            && option.unwrap(clone(summary.rows[0].latest)).result.evidence == Some(hash("first")),
+    )
+    let rendered = commands.planner(env, "view", "plan.json", false) ?=> |e| commands.fail_text(e)
+    assert(
+        string.contains(rendered.text, "1 measured") && string.contains(rendered.text, "3 pending"),
+    )
+    drop(take env)
+    drop(take port)
+    drop(take programs)
+    drop(take d)
+    let _ = result.unwrap(task.join(take disk))
+    Ok(())
+}
+
+@test
+fn each_required_closure_input_is_independently_significant() -> Result[(), String] {
+    let compiler = job("fast", "compile", "head")
+    let key = model.measurement.closure(compiler)?
+    for i in 0u64 .. 15u64 {
+        for missing in [false, true] {
+            let mut j = clone(compiler)
+            let h = if missing {
+                None
+            } else {
+                Some(hash("changed"))
+            }
+            match i {
+                0 => {
+                    j.inputs.runner = h
+                },
+                1 => {
+                    j.inputs.fixtures = h
+                },
+                2 => {
+                    j.inputs.artifact = h
+                },
+                3 => {
+                    j.inputs.oracle = h
+                },
+                4 => {
+                    j.inputs.flags = h
+                },
+                5 => {
+                    j.inputs.grants = h
+                },
+                6 => {
+                    j.inputs.peer = h
+                },
+                7 => {
+                    j.inputs.machine = h
+                },
+                8 => {
+                    j.inputs.qualification = h
+                },
+                9 => {
+                    j.inputs.compiler = h
+                },
+                10 => {
+                    j.inputs.stdlib = h
+                },
+                11 => {
+                    j.inputs.toolchain = h
+                },
+                12 => {
+                    j.inputs.host = h
+                },
+                13 => {
+                    j.inputs.cpus = h
+                },
+                _ => {
+                    j.inputs.load_limit_milli = if missing {
+                        None
+                    } else {
+                        Some(200u64)
+                    }
+                },
+            }
+            match model.measurement.closure(j) {
+                Ok(changed) => assert(!missing && changed != key),
+                Error(_) => assert(missing),
+            }
+        }
+    }
+    Ok(())
+}
