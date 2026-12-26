@@ -88,6 +88,13 @@ fn mandatory_extensions() -> Result[(), ()] {
         (b",x=m=1", true),
         (b",M=x", true),
         (b",l=x,n=x", true),
+        (b",", false),
+        (b",x=", false),
+        (b",x=a,", false),
+        (b",x=a,,y=b", false),
+        (b",1=x", false),
+        (b",x=a\x00b", false),
+        (b",x=\xff", false),
     ] {
         let mut first = clone(server)
         list.append(mut first, extra)
@@ -99,6 +106,88 @@ fn mandatory_extensions() -> Result[(), ()] {
         let mut final = clone(last)
         list.append(mut final, extra)
         assert(scram256.verify(p, final) == allowed)
+    }
+    Ok(())
+}
+
+fn refuse_first(client: Bytes, server: Bytes, binding: Bytes) {
+    if let Some(_) = scram256.prove(b"pencil", client, server, binding) {
+        fail("malformed SCRAM exchange")
+    }
+}
+
+@test
+fn scram_first_messages() -> Result[(), ()] {
+    let client = b"n,,n=user,r=a"
+    let server = b"r=az,s=QQ==,i=4096"
+    for i in 0u64 .. list.len(client) {
+        refuse_first(list.slice(client, 0, i), server, b"")
+    }
+    for i in 0u64 .. list.len(server) {
+        refuse_first(client, list.slice(server, 0, i), b"")
+    }
+    for bad in [
+        b"n,,n=u=,r=a",
+        b"n,,n=u=2,r=a",
+        b"n,,n=u=2D,r=a",
+        b"n,,n=u\x00,r=a",
+        b"n,,n=\xff,r=a",
+        b"n,,n=user,r=az",
+        b"n,,n=user,r=b",
+    ] {
+        refuse_first(bad, server, b"")
+    }
+    for bad in [
+        b"r=a ,s=QQ==,i=4096",
+        b"r=a\x7f,s=QQ==,i=4096",
+        b"r=az,s=,i=4096",
+        b"r=az,s=QR==,i=4096",
+        b"r=az,s=QQ=,i=4096",
+        b"r=az,s=QQ==,i=4095",
+        b"r=az,s=QQ==,i=04096",
+        b"r=az,s=QQ==,i=409x",
+        b"r=az,s=QQ==,i=1000001",
+        b"r=az,s=QQ==,i=10000000",
+    ] {
+        refuse_first(client, bad, b"")
+    }
+    for extra in [b",r=az", b",s=QQ==", b",x=ok,i=4096"] {
+        let mut duplicate = clone(server)
+        list.append(mut duplicate, extra)
+        refuse_first(client, duplicate, b"")
+    }
+    Ok(())
+}
+
+@test
+fn scram_channel_binding() -> Result[(), ()] {
+    let client = b"p=tls-server-end-point,,n=u=2C=3D,r=a"
+    let server = b"r=az,s=QQ==,i=4096"
+    let digest: Bytes = [0; 65]
+    for n in [31u64, 33u64, 47u64, 49u64, 63u64, 65u64] {
+        refuse_first(client, server, list.slice(digest, 0, n))
+    }
+    for (
+        n,
+        verifier,
+    ) in [
+        (32u64, b"v=BssdL05J9dAgxzimexysm8o4psvFEwIKuyXrn+pqaZQ="),
+        (48u64, b"v=edyclNSSn6k3QANn0WGMYR9zSVFarwEF2J1ACBH5HyY="),
+        (64u64, b"v=Dvn2enMY8U6OjdUk22+4a6N/GY+pnPzND3u3oZLnwHM="),
+    ] {
+        let binding = list.slice(digest, 0, n)
+        let Some(take p) = scram256.prove(b"pencil", client, server, binding) else {
+            fail("channel binding")
+        }
+        assert(scram256.verify(p, verifier))
+        for i in 0u64 .. list.len(verifier) {
+            assert(!scram256.verify(p, list.slice(verifier, 0, i)))
+        }
+        for extra in [b",e=invalid-proof", b",x=ok,v=second", b"="] {
+            let mut bad = clone(verifier)
+            list.append(mut bad, extra)
+            assert(!scram256.verify(p, bad))
+        }
     }
     Ok(())
 }
@@ -173,6 +262,45 @@ fn replay() -> Result[(), ()] {
     Ok(())
 }
 
+fn echo_body(iv: Inline[u8, 12], aad: Bytes, body: Bytes) -> Option[Bytes] {
+    Some(clone(body))
+}
+
+@test
+fn frame_lengths() -> Result[(), ()] {
+    let mut tx = datagram.sender([0; 12], 2)
+    let mut rx = datagram.receiver([0; 12])
+    assert(datagram.seal(mut tx, b"", echo_body) == Error(datagram.Invalid))
+    let frame = result.unwrap(datagram.seal(mut tx, b"", encrypt))
+    assert(list.len(frame) == 24 && frame[7] == 1)
+    for n in 0u64 .. 24 {
+        assert(datagram.open(mut rx, list.slice(frame, 0, n), refuse) == Error(datagram.Invalid))
+    }
+    assert(datagram.open(mut rx, frame, echo_body) == Error(datagram.Invalid))
+    assert(datagram.open(mut rx, frame, decrypt) == Ok(b""))
+    assert(datagram.open(mut rx, frame, decrypt) == Error(datagram.Replay))
+    Ok(())
+}
+
+@test
+fn replay_window_edges() -> Result[(), ()] {
+    let mut tx = datagram.sender([0; 12], 66)
+    let mut rx = datagram.receiver([0; 12])
+    let first = result.unwrap(datagram.seal(mut tx, b"0", encrypt))
+    let old = result.unwrap(datagram.seal(mut tx, b"1", encrypt))
+    let edge = result.unwrap(datagram.seal(mut tx, b"2", encrypt))
+    for i in 3u64 .. 65 {
+        assert(datagram.seal(mut tx, b"", refuse) == Error(datagram.Authentication))
+    }
+    let last = result.unwrap(datagram.seal(mut tx, b"65", encrypt))
+    assert(datagram.open(mut rx, first, decrypt) == Ok(b"0"))
+    assert(datagram.open(mut rx, last, decrypt) == Ok(b"65"))
+    assert(datagram.open(mut rx, old, decrypt) == Error(datagram.Replay))
+    assert(datagram.open(mut rx, edge, decrypt) == Ok(b"2"))
+    assert(datagram.open(mut rx, edge, decrypt) == Error(datagram.Replay))
+    Ok(())
+}
+
 fn route() -> policy.Scope {
     policy.Scope(
         profile: tls.PublicWeb1,
@@ -233,13 +361,18 @@ fn tickets() -> Result[(), ()] {
 fn name_case() -> Result[(), ()] {
     let mut upper = route()
     upper.name = b"LOCALhost"
+    let mut absolute = route()
+    absolute.name = b"LOCALhost."
     let mut protocol = route()
     protocol.alpn = b"H2"
     let mut near = route()
     near.name = b"localh0st"
     let mut short = route()
     short.name = b"localhos"
-    for (seen, same) in [(upper, true), (protocol, false), (near, false), (short, false)] {
+    for (
+        seen,
+        same,
+    ) in [(upper, true), (absolute, true), (protocol, false), (near, false), (short, false)] {
         for (a, b) in [(route(), clone(seen)), (clone(seen), route())] {
             assert(
                 (policy.complete(a, b, 0x304, Some(29), 0x1302, false, false, true) == Ok(()))
@@ -251,6 +384,74 @@ fn name_case() -> Result[(), ()] {
             let mut ticket = take t
             assert(policy.accept(mut ticket, b, 1) == same)
         }
+    }
+    Ok(())
+}
+
+@test
+fn dns_scope_boundaries() -> Result[(), ()] {
+    let mut long: Bytes = [b'a'; 63]
+    for n in [63u64, 63u64, 61u64] {
+        list.push(mut long, b'.')
+        list.fill(mut long, n, b'b')
+    }
+    assert(policy.valid_name(long))
+    list.push(mut long, b'.')
+    assert(policy.valid_name(long))
+    long[253] = b'b'
+    let label: Bytes = [b'a'; 64]
+    for name in [
+        b"",
+        b".",
+        b".org",
+        b"x..org",
+        b"x.org..",
+        b"x-.org",
+        b"-x.org",
+        b"x.org-",
+        b"x.\x00org",
+        b"x.\xff",
+        b"127.0.0.1",
+        b"x.123.",
+        b"x.0x",
+        b"x.0XabCD.",
+        label,
+        long,
+    ] {
+        let mut s = route()
+        s.name = clone(name)
+        assert(policy.select(name, [b"h2"], [b"h2"]) == Error(policy.BadName))
+        assert(
+            policy.complete(s, s, 0x304, Some(29), 0x1302, false, false, true)
+                == Error(policy.BadName),
+        )
+        if let Some(_) = policy.issue(take s, 0x304, 0, 0) {
+            fail("invalid ticket name")
+        }
+    }
+    for name in [b"0xAB.test", b"x.0Xg", b"x.1-2", b"EXAMPLE.org."] {
+        assert(policy.select(name, [b"h2"], [b"h2"]) == Ok(0))
+    }
+    Ok(())
+}
+
+@test
+fn alpn_scope_boundaries() -> Result[(), ()] {
+    let protocol: Bytes = [0; 256]
+    for n in [0u64, 1u64, 255u64, 256u64] {
+        let mut s = route()
+        s.alpn = clone(list.slice(protocol, 0, n))
+        let valid = n == 1 || n == 255
+        let offers: List[Bytes] = [clone(s.alpn)]
+        assert((policy.select(s.name, offers, offers) == Ok(0)) == valid)
+        assert(
+            (policy.complete(s, s, 0x304, Some(29), 0x1302, false, false, true) == Ok(())) == valid,
+        )
+        let issued = match policy.issue(take s, 0x304, 0, 0) {
+            Some(_) => true,
+            None => false,
+        }
+        assert(issued == valid)
     }
     Ok(())
 }
