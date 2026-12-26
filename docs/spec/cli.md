@@ -74,14 +74,7 @@ Passing `--fleet-listen IP:PORT`, or setting `HIRSEL_FLEET_BUCKET_*` in the envi
 starts `hirsel host run` with `--external-controller` so `hirsel.service` waits on its
 `fleet.sock`. An external founder requires the bucket coordinates and
 sealed credentials in [Fleet founding](fleet.md#flt-3-control-place-fleet1-and-controller-takeover).
-Every `hirsel fleet dev` command needs `--state DIR`, a private directory you name. It has no default.
-For local development, `hirsel fleet dev start` accepts `--store-share-bytes N`, `--handler-bytes N`
-and `--max-connections N` for its loopback bucket. Each takes a positive integer.
-The defaults are 64 MiB for the Store, 16 connections, and the smaller of the
-body limit and 4 MiB plus 1 MiB per handler. The daemon accepts the same values
-as `store_share_bytes`, `handler_bytes` and `max_connections` on its startup pipe.
-Startup fails if the resulting task grants overflow or cannot be funded. A
-running daemon is reused only when its profile matches.
+
 Passing `--invitation FILE` creates a mode-0600 pairing invitation once
 the service is ready. The invoking user owns the file (root under `sudo`). Use a
 directory that other users cannot write. This requires `host.operator_listen` in
@@ -125,6 +118,155 @@ enrollment, including after a kill or a failure at any later step. Repeating the
 command with the same token on the installed host preserves the running service
 and its keys. An expired token, or one spent on another host, cannot install
 another host; that refusal removes the pending state. See [Starting the host](launch.md#starting-the-host).
+
+## Run a loopback founder
+
+Every `hirsel fleet dev` command needs an explicit private `--state DIR`.
+The installed client refuses `fleet dev start` because that command requires
+an owner for the development daemon. Its bucket alone cannot found a Fleet.
+Run the bucket, controller and Host together under a transient user service.
+
+This disposable Linux example uses a `dev` kit, a systemd user manager with cgroup
+v2 memory and PID delegation, unprivileged user namespaces, Bubblewrap, Bash,
+Python 3, OpenSSL and curl. Run it as your regular user. It uses the installed
+kit and warm cache under `$HOME/.cache/hirsel`. Set `KIT` to another kit under
+that cache to test a staged compiler.
+
+The transient service keeps the bucket, controller and client in the launcher's
+subgroup. It delegates an empty child to Host and moves only the process that
+executes Host into it. Only this subtree is writable under `/sys`. The user
+namespace maps the invoking user to its own root with all capabilities dropped.
+The network namespace has only loopback. The recovery key, sealed credentials,
+operator context, runtime sockets and state live in a new private directory.
+
+This example approves the decisions for the generated site. Inspect the decisions
+before approving an App from another source. Front listens on port 18480 inside
+the namespace. The last request verifies the bytes that the site serves. Exiting
+drains Host, stops the remaining processes with their service and removes the
+directory, including its recovery key.
+
+```bash
+(
+set -euo pipefail
+umask 077
+cache=$HOME/.cache/hirsel
+kit=$(realpath "${KIT:-$cache/self-host}")
+job=$(mktemp -d "$cache/founder-XXXXXXXX")
+trap 'rm -rf -- "$job"' EXIT
+cat >"$job/start" <<'JOB'
+set -euo pipefail
+umask 077
+h=$1
+export XDG_RUNTIME_DIR=/job/run XDG_CONFIG_HOME=/job/config XDG_STATE_HOME=/job/data
+mkdir -m700 run run/hirsel config config/hirsel data state state/bucket
+openssl rand 32 >recovery.key
+chmod 400 recovery.key
+"$h" secret recovery-public <recovery.key >state/recovery.recipient
+"$h" fleet bucket --state /job/state >bucket.log 2>&1 &
+"$h" host ready --state /job/state --bucket-only
+"$h" fleet control --state /job/state --listen 127.0.0.1:17443 --founder >control.log 2>&1 &
+"$h" host ready --state /job/state --fleet-only
+(
+  echo "$BASHPID" >"$OWNER/cgroup.procs"
+  exec "$h" host run --state /job/state --ports 18480 --external-controller \
+    --set host.bucket.cred=sealed:fleet_bucket
+) >host.log 2>&1 &
+host_pid=$!
+drain_host() {
+  if [[ $(ps -o comm= -p "$host_pid") == host-run ]]; then
+    kill -TERM "$host_pid"
+    wait "$host_pid"
+    echo 'Host drained'
+  fi
+}
+trap drain_host EXIT
+"$h" host ready --state /job/state
+"$h" fleet status --state /job/state --json >fleet.json
+"$h" login /job/state --local
+"$h" host show --json >node.json
+"$h" ps --json >ps.json
+python3 - <<'PY'
+import json
+fleet = json.load(open("fleet.json"))["result"]
+node = json.load(open("node.json"))["result"]
+assert fleet["controller"] == 1 and fleet["nodes"][0]["state"] == "serving"
+assert node["node"] == "1" and node["bucket"]["endpoint"].startswith("http://127.0.0.1:")
+print("Founder serving", node["node"], node["bucket"]["endpoint"])
+PY
+test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18480/)" = 421
+echo 'Front ready'
+"$h" new site --place
+cd site
+cat >app.hirsel <<'APP'
+pub fn compose() -> app.App {
+    let place = app.place("app", ".")
+    app.new("app", [
+        app.host(place, app.Process),
+        app.memory(place, 3221225472u64),
+        app.place_assets(place, "web", "web"),
+        http.publish(http.site("front.local.test", place)),
+    ])
+}
+APP
+deploy_site() {
+  "$h" deploy app.hirsel --set deploy.listen=127.0.0.1:18481 \
+    --set 'deploy.arguments=["--origin","http://front.local.test:18480"]' --json >../deploy.json
+}
+for stage in creation admission registration; do
+  rc=0
+  deploy_site || rc=$?
+  test "$rc" = 75
+  python3 - "$stage" >../decision <<'PY'
+import json, sys
+d = json.load(open("../deploy.json"))
+m, = d["result"]["members"]
+assert m["member"] == "app" and m["state"] == "held" and m["stage"] == sys.argv[1]
+print(m["operation"], m["decision"], m["revision"])
+PY
+  read -r op digest revision <../decision
+  echo "$stage $op $digest"
+  if [[ $stage == registration ]]; then
+    parent=$(openssl rand -hex 16)
+    "$h" fleet review --group app --registration "$op" --place 1 --node 1 --request-id "$parent" --json
+    "$h" op decide "$op" --approve "$digest"
+    "$h" fleet place --request-id "$parent" --json >../placed.json
+    "$h" fleet place --request-id "$parent" --json >../replay.json
+    cmp ../placed.json ../replay.json
+    python3 -c 'import json; d=json.load(open("../placed.json")); assert d["result"]["node"] == 1; print(d["outcome"], d["result"])'
+    "$h" op get "$op" --wait=3m --json >../end.json
+    python3 -c 'import json; d=json.load(open("../end.json")); print(d["outcome"]); assert d["result"]["phase"] == "installed"'
+  else
+    "$h" op decide "$op" --approve "$digest" --revision "$revision"
+  fi
+done
+"$h" status --group app --ready --json >../status.json
+curl -fsS --retry 4 --max-time 10 -H 'Host: front.local.test:18480' http://127.0.0.1:18480/ -o ../index -w 'HTTP %{http_code}\n'
+cmp ../index web/dist/index.html
+deploy_site
+python3 -c 'import json; d=json.load(open("../deploy.json")); print(d["outcome"]); assert d["exit"]==0'
+JOB
+systemd-run --user --pipe --collect --wait --quiet --expand-environment=no \
+  -p Delegate=yes -p DelegateSubgroup=hirsel-launcher -p RuntimeMaxSec=1500 \
+  -p TimeoutStopSec=15 --working-directory="$job" -- bash -euc '
+    p=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    [[ $p == */hirsel-launcher ]]
+    p=${p%/hirsel-launcher}
+    test "$(systemctl --user show "${p##*/}" -p Delegate --value)" = yes
+    echo "$p" >group
+    echo +memory +pids >"$p/cgroup.subtree_control"
+    mkdir -m700 "$p/host"
+    python3 -c "import os; os.setxattr(\"$p/host\", \"user.delegate\", b\"1\")"
+    exec bwrap --die-with-parent --unshare-user --uid 0 --gid 0 --cap-drop ALL --unshare-net \
+      --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+      --dev /dev --proc /proc --ro-bind /etc /etc --ro-bind /sys /sys --bind "$p/host" "$p/host" \
+      --bind "$1" "$1" --bind "$PWD" /job --chdir /job --clearenv --setenv PATH /usr/bin:/bin \
+      --setenv OWNER "$p/host" --setenv HOME /job --setenv TMPDIR /job --setenv HIRSEL_OFFLINE 1 \
+      --setenv HIRSEL_MAX_JOBS 8 --setenv HIRSEL_CACHE_DIR "$1" -- bash /job/start "$2/hirsel"
+  ' run "$cache" "$kit"
+test ! -e "$(cat "$job/group")/host/cgroup.procs"
+echo 'Transient service stopped'
+)
+```
 
 ## Calling Place entries
 
@@ -689,8 +831,12 @@ the revision or for a revision that is not current.
 | holds triggers | installs the release, and settles the held runs as the decision says |
 | is a member of a parked release | refused with exit 1 and `conflict`: the operator who parked the release decides all its members |
 
-On a fleet host the first release also needs a review of its placement, and no command makes one. Without
-it the host refuses the approval and says that the placement has to be reviewed first.
+For a Fleet root held at `registration`, run
+`hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
+`request_id`. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
+without `--revision`. This admission returns when the root needs its seat. Send it with
+`hirsel fleet place --request-id ID`, then use `hirsel op get OP --wait` to follow the
+installation. The catalog refuses approval until the review covers the registration.
 
 A creation that was approved shows a decision again when nobody follows it any more, for example after the
 person who approved it left or the host restarted. Anyone who may decide can then approve the rest or

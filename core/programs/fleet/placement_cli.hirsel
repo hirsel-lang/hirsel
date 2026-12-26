@@ -1,0 +1,194 @@
+// A fresh local root uses a single First gate. Preserve every stamp supplied
+// by the catalog, including the scope, allowances, affinity and room.
+fn local_review(
+    control: platform.operator.CatalogStore,
+    fleet: Bytes,
+    parent: Bytes,
+    child: Bytes,
+    held: platform.operator.RegistrationHold,
+    place: u64,
+    node: u64,
+) -> Result[(platform.operator.Review, platform.operator.Placement), String] {
+    let codec: std.codec.Codec[platform.operator.Placement] = std.codec.of()
+    let mut command = std.codec.decode(codec, held.command) ?=> |_| "invalid placement stamp"
+    if command.group != held.group.name
+        || !list.is_empty(command.request)
+        || command.place != 0
+        || option.is_some(command.allowed)
+        || command.move_existing
+        || option.is_some(command.review) {
+        return Error("the catalog did not return a fresh root placement")
+    }
+    command.request = clone(parent)
+    command.place = place
+    command.allowed = Some([node])
+    let key = platform.operator.ChildKey(issuer: control, request: clone(child))
+    let review = platform.operator.Review(
+        fleet: clone(fleet),
+        control,
+        parent: clone(parent),
+        children: [
+            platform.operator.ReviewChild(
+                key: clone(key),
+                node,
+                begin: clone(held.begin),
+                gate: FirstGate,
+            ),
+        ],
+        seats: [
+            platform.operator.ReviewSeat(
+                placement_request: clone(parent),
+                place,
+                scope: platform.operator.ReviewScope(owner: control, raw: clone(command.scope)),
+                target: platform.operator.ReviewTarget(
+                    node,
+                    catalog: control,
+                    group: clone(held.group),
+                    release: clone(held.release),
+                ),
+                admission: take key,
+                command_digest: platform.operator.placement_digest(command),
+                existing: None,
+            ),
+        ],
+        origins: [],
+    )
+    command
+        .review = Some(platform.operator.PlacementReview(
+        control,
+        parent: clone(parent),
+        digest: platform.operator.review_digest(review),
+    ))
+    Ok((take review, take command))
+}
+
+fn seat_error(why: platform.operator.ClientError) -> (u8, String) {
+    match why {
+        UnknownOutcome(
+            id,
+            _,
+        ) => (74, "no verified answer; retry with --request-id \(std.hex.encode(id))"),
+        Refusal(BusyClass, detail) => (75, clone(detail)),
+        Conflict(detail) | Refusal(_, detail) => (1, clone(detail)),
+        _ => operation_refusal(why),
+    }
+}
+
+fn saved_seat(
+    control: platform.operator.CatalogStore,
+    id: Bytes,
+    raw: Bytes,
+) -> Option[platform.operator.Placement] {
+    let ask = platform.operator.decode_ask(raw)?
+    let PlacementAsk(command) = view ask else {
+        return None
+    }
+    let Some(review) = view command.review else {
+        return None
+    }
+    if review.control != control
+        || review.parent != id
+        || command.request != id
+        || command.move_existing
+        || platform.operator.ask_bytes(ask) != raw {
+        return None
+    }
+    Some(clone(command))
+}
+
+// seat-make json HI LO PARENT CHILD GROUP PLACE NODE
+// seat-review json HI LO PARENT CHILD GROUP PLACE NODE SEAT
+// seat-place json HI LO PARENT SEAT
+fn seat_command(n: Net, c: Clock, argv: Args, verb: String) -> Result[String, (u8, String)] waits {
+    let invalid = (64u8, "invalid placement arguments")
+    let hi = zeroable_count_arg(argv, 2, int.U64_MAX) ?=> |_| clone(invalid)
+    let lo = zeroable_count_arg(argv, 3, int.U64_MAX) ?=> |_| clone(invalid)
+    let id = hex_arg(argv, 4) ?=> |_| clone(invalid)
+    if list.len(id) != 16 {
+        return Error(take invalid)
+    }
+    let control = platform.operator.CatalogStore(hi, lo)
+    let client = platform.operator.unix_client(n, "fleet", control, platform.operator.MAX_FRAME)
+    let parent = std.hex.encode(id)
+    if verb == "seat-place" {
+        let raw = hex_arg(argv, 5) ?=> |_| clone(invalid)
+        let command = saved_seat(control, id, raw) ?=> |_| (65u8, "invalid saved placement")
+        let (
+            node,
+            incarnation,
+        ) = platform.operator.submit_placement(client, command, within(c, ASK_MS))
+            ?=> |why| seat_error(why)
+        return Ok(
+            "{\"request_id\":\"\(parent)\",\"group\":\(std.json.quote(command.group)),\"node\":\(node),\"incarnation\":\(incarnation)}\n",
+        )
+    }
+    let child = hex_arg(argv, 5) ?=> |_| clone(invalid)
+    let group = argument(argv, 6) ?=> |_| clone(invalid)
+    let place = count_arg(argv, 7, int.U64_MAX) ?=> |_| clone(invalid)
+    let node = count_arg(argv, 8, int.U64_MAX) ?=> |_| clone(invalid)
+    if list.len(child) != 16 {
+        return Error(take invalid)
+    }
+    let status = platform.operator.operation_status(client, child, within(c, ASK_MS))
+        ?=> |why| operation_refusal(why)
+    let AwaitDecision(facts) = view status.phase else {
+        return Error((1, "the registration is not held"))
+    }
+    let RegistrationStage(held) = view facts.stage else {
+        return Error((1, "the deployment is not awaiting placement review"))
+    }
+    if held.group.name != group
+        || held.group.incarnation != status.group.incarnation
+        || group != status.group.name {
+        return Error((1, "the held registration is for another group"))
+    }
+    let host = platform.operator.node_status(client, within(c, ASK_MS))
+        ?=> |why| operation_refusal(why)
+    let Some(seed) = view host.seed else {
+        return Error((1, "the host has no Fleet seed"))
+    }
+    if host.enrolled != Some(node) {
+        return Error((1, "a local review requires the enrolled node"))
+    }
+    let (
+        review,
+        command,
+    ) = local_review(control, seed.fleet_key, id, child, held, place, node)
+        ?=> |why| (65u8, clone(why))
+    let seat = std.hex.encode(platform.operator.ask_bytes(PlacementAsk(take command)))
+    if verb == "seat-make" {
+        return Ok(take seat)
+    }
+    if argument(argv, 9) != Some(clone(seat)) {
+        return Error((1, "the placement changed after saving the seat"))
+    }
+    platform.operator.submit_review(client, review, within(c, ASK_MS)) ?=> |why| seat_error(why)
+    let digest = std.sha256.hex_of(platform.operator.review_digest(review))
+    Ok("{\"request_id\":\"\(parent)\",\"digest\":\"\(digest)\"}\n")
+}
+
+fn ask_seat(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    verb: String,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let count = match verb {
+        "seat-make" => 9u64,
+        "seat-review" => 10u64,
+        _ => 6u64,
+    }
+    if format != "json" || args.len(argv) != count {
+        return Error(refuse(err, verb, "invalid placement arguments", 64))
+    }
+    match seat_command(n, c, argv, verb) {
+        Ok(text) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error((code, detail)) => Error(cli_support.refuse(err, "hirsel fleet", detail, code)),
+    }
+}

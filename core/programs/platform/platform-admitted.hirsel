@@ -217,7 +217,7 @@ fn admitted(
         next_d.stage = Confirming(display: string.from(display), summary: clone(summary))
     } else {
         next_d.stage = Assembling(summary: clone(summary), template: None)
-        list.push(mut out, Assemble(a, code_prefix(h, group_prior(g))))
+        list.push(mut out, root_assembly(h, name, next_d, row, dedicated, group_prior(g)))
     }
     let mut w = vol_read(h, name)
     w.admit = Some(take next_d)
@@ -234,6 +234,37 @@ fn admitted(
     }
 }
 
+// A packed image cannot be executed as a Describe helper. Have the worker
+// describe it under the same admission that built it, as it does for templates.
+fn root_assembly(
+    h: Host,
+    name: String,
+    adm: Admitting,
+    row: RequestRow,
+    dedicated: bool,
+    prior: List[Bytes],
+) -> launcher.Request waits {
+    let prefix = code_prefix(h, prior)
+    if let RecoveredInput(_) = row.input {
+        return Assemble(adm.attempt, take prefix)
+    }
+    if adm.genesis
+        && !dedicated
+        && (
+            needs_root_description(row.begin)
+                || needs_registration_review(h, name, adm.request)
+                || match approved_offers(h, name) {
+                    Ok(offers) => !list.is_empty(offers),
+                    Error(_) => true,
+                }
+        ) {
+        return AssembleDescribe(adm.attempt, take prefix)
+    }
+    Assemble(adm.attempt, take prefix)
+}
+
+type AssemblyEvidence = PlainAssembly | PackedDescription(Bytes) | RecoveryEvidence(Bytes)
+
 fn assembled(
     mut h: Host,
     a: launcher.Attempt,
@@ -242,7 +273,7 @@ fn assembled(
     fetch_ns: u64,
     assemble_ns: u64,
     work: launcher.Work,
-    description: Option[Bytes],
+    evidence: AssemblyEvidence,
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
@@ -273,42 +304,22 @@ fn assembled(
         return
     }
     if let Some((take class, take hash)) = take template {
-        match description {
-            Some(reply) => {
-                let mut w = vol_read(h, name)
-                w
-                    .admit = Some(Admitting(
-                    request: take request,
-                    attempt: attempt,
-                    incarnation: incarnation,
-                    deadline_ms: deadline_ms,
-                    approved: take approved,
-                    genesis: genesis,
-                    stage: Describing(
-                        key: clone(key),
-                        summary: take summary,
-                        target: TemplateDescribe(class: take class, hash: take hash),
-                    ),
-                ))
-                vol_put(mut h, name, take w)
-                let c = launcher.Child(group: group_of(name, incarnation), role: Describe(a))
-                let _ = template_described(mut h, c, Some(clone(reply)), "", now, mut out)
-            },
-            None => template_describe(
-                mut h,
-                name,
-                take request,
-                attempt,
-                incarnation,
-                deadline_ms,
-                take approved,
-                genesis,
-                key,
-                take summary,
-                TemplateDescribe(class: take class, hash: take hash),
-                mut out,
-            ),
-        }
+        template_describe(
+            mut h,
+            name,
+            take request,
+            attempt,
+            incarnation,
+            deadline_ms,
+            take approved,
+            genesis,
+            key,
+            take summary,
+            TemplateDescribe(class: take class, hash: take hash),
+            evidence,
+            now,
+            mut out,
+        )
         return
     }
     let Ok(Some(row)) = request_row(h, request) else {
@@ -321,10 +332,14 @@ fn assembled(
         return
     }
     if genesis {
+        let recovery = match evidence {
+            RecoveryEvidence(raw) => Some(clone(raw)),
+            _ => None,
+        }
         if let RecoveredInput(child) = view row.input {
             if option.is_some(child.directory)
                 && child.activation == 0
-                && option.is_none(description) {
+                && option.is_none(recovery) {
                 template_describe(
                     mut h,
                     name,
@@ -342,12 +357,14 @@ fn assembled(
                         assemble_ns: assemble_ns,
                         work: clone(work),
                     ),
+                    evidence,
+                    now,
                     mut out,
                 )
                 return
             }
         }
-        let restored = match prepare_adopted_launch(row.input, key, digest, description) {
+        let restored = match prepare_adopted_launch(row.input, key, digest, recovery) {
             Ok(adopted) => adopted,
             Error(e) => {
                 list.push(mut out, Release(a))
@@ -395,6 +412,8 @@ fn assembled(
                     assemble_ns: assemble_ns,
                     work: clone(work),
                 ),
+                evidence,
+                now,
                 mut out,
             )
             return
@@ -1454,11 +1473,30 @@ fn template_describe(
     key: Bytes,
     take summary: launcher.Summary,
     take target: DescribeTarget,
+    evidence: AssemblyEvidence,
+    now: Now,
     mut out: List[launcher.Request],
 ) waits {
     let Ok(Some(g)) = group_row(h, name) else {
         list.push(mut out, Release(attempt))
         fail_request(mut h, request, UnknownGroupClass, "the group was removed")
+        return
+    }
+    let mut v = vol_read(h, name)
+    v
+        .admit = Some(Admitting(
+        request: take request,
+        attempt: attempt,
+        incarnation: incarnation,
+        deadline_ms: deadline_ms,
+        approved: take approved,
+        genesis: genesis,
+        stage: Describing(key: clone(key), summary: take summary, target: take target),
+    ))
+    vol_put(mut h, name, take v)
+    if let PackedDescription(reply) = view evidence {
+        let c = launcher.Child(group: group_of(name, incarnation), role: Describe(attempt))
+        let _ = template_described(mut h, c, Some(clone(reply)), "", now, mut out)
         return
     }
     list.push(
@@ -1472,18 +1510,6 @@ fn template_describe(
             helper_seat(h, name, g.incarnation),
         ),
     )
-    let mut v = vol_read(h, name)
-    v
-        .admit = Some(Admitting(
-        request: take request,
-        attempt: attempt,
-        incarnation: incarnation,
-        deadline_ms: deadline_ms,
-        approved: take approved,
-        genesis: genesis,
-        stage: Describing(key: clone(key), summary: take summary, target: take target),
-    ))
-    vol_put(mut h, name, take v)
 }
 
 // A fresh root that will wait for a Fleet Place is held after assembly until a placement
@@ -1617,7 +1643,7 @@ fn template_described(
         FirstDescribe(digest, fetch_ns, assemble_ns, work) => {
             if let Ok(Some(row)) = request_row(h, request) {
                 if let RecoveredInput(_) = view row.input {
-                    if option.is_none(said) {
+                    let Some(reply) = view said else {
                         list.push(mut out, Release(attempt))
                         fail_request(
                             mut h,
@@ -1647,7 +1673,7 @@ fn template_described(
                         fetch_ns,
                         assemble_ns,
                         work,
-                        said,
+                        RecoveryEvidence(clone(reply)),
                         now,
                         mut out,
                     )
