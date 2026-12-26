@@ -47,6 +47,126 @@ pub type Projection {
     second: u64,
 }
 
+type Axis: key = Named | Owned | Peers
+
+type Index {
+    cells: List[u64],
+    width: u64
+}
+
+fn axis_at(axis: Axis) -> u64 {
+    match axis {
+        Named => 0,
+        Owned => 1,
+        Peers => 2,
+    }
+}
+
+fn cell(index: Index, axis: Axis, a: String, b: String) -> u64 {
+    let left = string.as_bytes(a)
+    let mut hash = check.xxh3(left, 0, list.len(left))
+    if axis == Named {
+        let right = string.as_bytes(b)
+        hash = int.wrapping_mul(hash, 0x9E3779B97F4A7C15) ^ check.xxh3(right, 0, list.len(right))
+    }
+    axis_at(axis) * index.width + (hash & (index.width - 1))
+}
+
+fn link(mut index: Index, i: u64, axis: Axis, a: String, b: String) {
+    let at = cell(index, axis, a, b)
+    let next = (index.width + i) * 3 + axis_at(axis)
+    index.cells[next] = index.cells[at]
+    index.cells[at] = i
+}
+
+fn index_rows(rows: List[Fact]) -> Index {
+    let n = list.len(rows)
+    if n <= 16 {
+        return Index(cells: [], width: 0)
+    }
+    let mut width = 32u64
+    while width < n {
+        width = width * 2
+    }
+    let mut index = Index(cells: list.filled((width + n) * 3, n), width)
+    for back in 0 .. n {
+        let i = n - 1 - back
+        let r = view rows[i]
+        if sdk_output(r.kind) {
+            link(mut index, i, Named, "", "")
+        } else if r.kind == Placement {
+            link(mut index, i, Named, r.key, "")
+        } else {
+            link(mut index, i, Named, r.key, r.slot)
+        }
+        link(mut index, i, Owned, r.key, "")
+        link(mut index, i, Peers, r.peer, "")
+    }
+    take index
+}
+
+fn first(index: Index, axis: Axis, a: String, b: String) -> u64 {
+    if index.width == 0 {
+        0
+    } else {
+        index.cells[cell(index, axis, a, b)]
+    }
+}
+
+fn after(index: Index, axis: Axis, i: u64) -> u64 {
+    if index.width == 0 {
+        i + 1
+    } else {
+        index.cells[(index.width + i) * 3 + axis_at(axis)]
+    }
+}
+
+fn find(
+    rows: List[Fact],
+    index: Index,
+    axis: Axis,
+    a: String,
+    b: String,
+    test: scoped fn(Fact) -> bool,
+) -> bool {
+    let mut i = first(index, axis, a, b)
+    while i < list.len(rows) {
+        let r = view rows[i]
+        let named = match axis {
+            Named => r.key == a && r.slot == b,
+            Owned => r.key == a,
+            Peers => r.peer == a,
+        }
+        if named && test(r) {
+            return true
+        }
+        i = after(index, axis, i)
+    }
+    false
+}
+
+fn declares(rows: List[Fact], kind: Kind) -> bool {
+    for r in rows {
+        if r.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn holds(rows: List[Fact], index: Index, axis: Axis, key: String, kind: Kind) -> bool {
+    find(
+        rows,
+        index,
+        axis,
+        key,
+        "",
+        scoped fn(r: Fact) -> bool {
+            r.kind == kind
+        },
+    )
+}
+
 fn refuse(mut out: Projection, message: String, first: u64, second: u64) {
     out.error = string.from(message)
     out.first = first
@@ -101,11 +221,14 @@ fn owner_package(owner: Fact) -> String {
 
 /// The created Places a selection reaches through creation capabilities.
 fn reachable(rows: List[Fact], holders: List[String]) -> Map[String, ()] {
+    let mut out: Map[String, ()] = map.new()
+    if !declares(rows, Create) {
+        return take out
+    }
     let mut held: Map[String, ()] = map.new()
     for holder in holders {
         map.insert(mut held, string.from(holder), ())
     }
-    let mut out: Map[String, ()] = map.new()
     for pass in 0 .. list.len(rows) {
         let mut changed = false
         for r in rows {
@@ -165,100 +288,127 @@ fn same_location(a: Fact, b: Fact) -> bool {
     left.key == right.key
 }
 
-fn conflict(a: Fact, b: Fact) -> bool {
-    if a.kind == Publish || b.kind == Publish {
+fn nested(outer: String, inner: String) -> bool {
+    let Some(rest) = string.strip_prefix(inner, outer) else {
         return false
     }
-    if a.kind == Placement && b.kind == Placement {
-        return a.key == b.key && same_location(a, b)
-    }
-    if sdk_output(a.kind) && sdk_output(b.kind) {
-        let mut left = string.from(a.value)
-        let mut right = string.from(b.value)
-        string.push(mut left, "/")
-        string.push(mut right, "/")
-        return string.starts_with(left, right) || string.starts_with(right, left)
-    }
-    if a.key != b.key || a.slot != b.slot {
-        return false
-    }
-    a.kind == b.kind || file_slot(a.kind) && file_slot(b.kind) || input(a.kind) && input(b.kind)
+    string.is_empty(rest) || string.starts_with(rest, "/")
 }
 
-fn exported(rows: List[Fact], r: Fact) -> bool {
-    for s in rows {
-        if s.key != r.peer || s.package != r.selector {
-            continue
-        }
-        if (r.kind == Argument || r.kind == PrivateEnv || r.kind == ProgramInput)
-            && (s.kind == Export || s.kind == ProgramExport)
-            && r.program == s.program
-            && s.slot == r.value
-            && s.protocol == r.protocol
-            && s.address == r.address {
-            return true
-        }
-        if r.kind == Link && s.kind == Publish && s.protocol == Http && !s.required {
-            let mut url = string.from(s.slot)
-            string.push(mut url, s.value)
-            if url == r.value {
-                return true
-            }
-        }
+fn conflict(a: Fact, b: Fact) -> bool {
+    if sdk_output(a.kind) && sdk_output(b.kind) {
+        return nested(a.value, b.value) || nested(b.value, a.value)
     }
-    false
+    if a.kind == Publish
+        || a.kind != b.kind
+            && !(file_slot(a.kind) && file_slot(b.kind))
+            && !(input(a.kind) && input(b.kind)) {
+        return false
+    }
+    a.key == b.key
+        && if a.kind == Placement {
+            same_location(a, b)
+        } else {
+            a.slot == b.slot
+        }
+}
+
+fn exported(rows: List[Fact], index: Index, r: Fact) -> bool {
+    if r.kind == Link {
+        return find(
+            rows,
+            index,
+            Owned,
+            r.peer,
+            "",
+            scoped fn(s: Fact) -> bool {
+                s.kind == Publish
+                    && s.protocol == Http
+                    && !s.required
+                    && string.byte_len(s.slot) + string.byte_len(s.value)
+                        == string.byte_len(r.value)
+                    && string.starts_with(r.value, s.slot)
+                    && string.ends_with(r.value, s.value)
+                    && s.package == r.selector
+            },
+        )
+    }
+    find(
+        rows,
+        index,
+        Named,
+        r.peer,
+        r.value,
+        scoped fn(s: Fact) -> bool {
+            (s.kind == Export || s.kind == ProgramExport)
+                && r.program == s.program
+                && s.protocol == r.protocol
+                && s.package == r.selector
+                && s.address == r.address
+        },
+    )
 }
 
 fn dev_tool(k: Kind) -> bool {
     k == Tool || k == RouteTool
 }
 
-fn bound(rows: List[Fact], tool: Fact) -> bool {
-    for r in rows {
-        if r.key == tool.key && r.slot == tool.slot {
-            if tool.kind == Tool && input(r.kind) {
-                return true
-            }
-            if tool.kind == RouteTool
-                && r.kind == Publish
-                && r.protocol == Http
-                && !r.required
-                && r.value == tool.value {
-                return true
-            }
-        }
-    }
-    false
+fn bound(rows: List[Fact], index: Index, tool: Fact) -> bool {
+    find(
+        rows,
+        index,
+        Named,
+        tool.key,
+        tool.slot,
+        scoped fn(r: Fact) -> bool {
+            tool.kind == Tool && input(r.kind)
+                || tool.kind == RouteTool
+                    && r.kind == Publish
+                    && r.protocol == Http
+                    && !r.required
+                    && r.value == tool.value
+        },
+    )
 }
 
 // Only blocking edges constrain startup. Remove all vertices whose prerequisites are ready.
-fn blocked(rows: List[Fact]) -> u64 {
+fn blocked(rows: List[Fact], keys: Map[String, u64]) -> u64 {
     let n = list.len(rows)
-    let mut done: Map[String, bool] = map.new()
-    for pass in 0 .. n {
-        let mut changed = false
-        for r in rows {
-            if !member(r.kind) || map.contains(done, r.key) {
-                continue
-            }
-            let mut pending = false
-            for edge in rows {
-                if edge.kind == Readiness && edge.key == r.key && !map.contains(done, edge.peer) {
-                    pending = true
-                    break
-                }
-            }
-            if !pending {
-                map.insert(mut done, string.from(r.key), true)
-                changed = true
-            }
+    if !declares(rows, Readiness) {
+        return n
+    }
+    let mut waits = list.filled(n, 0u64)
+    let mut heads = list.filled(n, n)
+    let mut next = list.filled(n, n)
+    for i in 0 .. n {
+        if rows[i].kind != Readiness {
+            continue
         }
-        if !changed {
-            break
+        let owner = map.get_or(keys, rows[i].key, n)
+        let peer = map.get_or(keys, rows[i].peer, n)
+        waits[owner] += 1
+        next[i] = heads[peer]
+        heads[peer] = i
+    }
+    let mut ready: List[u64] = []
+    for i in 0 .. n {
+        if heads[i] != n && waits[i] == 0 {
+            list.push(mut ready, i)
+        }
+    }
+    while let Some(peer) = list.pop(mut ready) {
+        let mut i = heads[peer]
+        while i != n {
+            let owner = map.get_or(keys, rows[i].key, n)
+            waits[owner] -= 1
+            if waits[owner] == 0 {
+                list.push(mut ready, owner)
+            }
+            i = next[i]
         }
     }
     for i in 0 .. n {
-        if rows[i].kind == Readiness && !map.contains(done, rows[i].key) {
+        if rows[i].kind == Readiness && waits[map.get_or(keys, rows[i].key, n)] != 0 {
             return i
         }
     }
@@ -447,7 +597,8 @@ fn check_edge_claims(rows: List[Fact], mut out: Projection) -> Option[List[edge_
 fn check_site_selections(
     rows: List[Fact],
     sites: List[edge_claim.EdgeSite],
-    selected: List[String],
+    included: Map[String, ()],
+    creates: Map[String, ()],
     mut out: Projection,
 ) -> bool {
     let n = list.len(rows)
@@ -455,7 +606,7 @@ fn check_site_selections(
         let destinations = edge_claim.site_destinations(site)
         let mut site_selected: List[String] = list.new()
         for destination in destinations {
-            if list.contains(selected, destination) {
+            if map.contains(included, destination) || map.contains(creates, destination) {
                 list.push(mut site_selected, string.from(destination))
             }
         }
@@ -526,13 +677,19 @@ fn birth_origin_problem(r: Fact) -> Option[String] {
 }
 
 /// Check one fact about or owned by the created Place `key`.
-fn creation_problem(rows: List[Fact], r: Fact, created: Map[String, u64]) -> Option[String] {
+fn creation_problem(
+    rows: List[Fact],
+    index: Index,
+    r: Fact,
+    created: Map[String, u64],
+) -> Option[String] {
+    let n = list.len(rows)
     if capability(r.kind) {
-        let index = map.get_or(created, r.peer, list.len(rows))
-        if index == list.len(rows) {
+        let first = map.get_or(created, r.peer, n)
+        if first == n {
             return Some("no Place holds a creation capability for this configuration")
         }
-        if rows[index].selector != r.selector {
+        if rows[first].selector != r.selector {
             return Some("one configuration names two packages")
         }
         if r.kind == Manage {
@@ -545,10 +702,17 @@ fn creation_problem(rows: List[Fact], r: Fact, created: Map[String, u64]) -> Opt
         if r.amount == 0 || r.kind == Publications && r.amount > 4294967295 {
             return Some("a creation or publication capability requires a limit")
         }
-        for other in rows {
-            if other.kind == r.kind && other.peer == r.peer && other.amount != r.amount {
-                return Some("holders of one configuration must share one limit")
-            }
+        if find(
+            rows,
+            index,
+            Peers,
+            r.peer,
+            "",
+            scoped fn(other: Fact) -> bool {
+                other.kind == r.kind && other.amount != r.amount
+            },
+        ) {
+            return Some("holders of one configuration must share one limit")
         }
         if r.kind == Publications {
             return None
@@ -557,31 +721,39 @@ fn creation_problem(rows: List[Fact], r: Fact, created: Map[String, u64]) -> Opt
             return Some("a created Place's key must be a lowercase identifier")
         }
         if string.is_empty(r.selector) {
-            if recipe_use(rows, r) == Recipe {
+            if recipe_use(rows, index, r) == Recipe {
                 return Some("a configuration without a package requires a publisher")
             }
-            let mut ceiling = false
-            for other in rows {
-                if other.kind == Grants && other.key == r.peer {
-                    ceiling = true
-                }
-            }
-            if !ceiling {
+            if !holds(rows, index, Owned, r.peer, Grants) {
                 return Some("a configuration without a package requires its grants")
             }
         }
-        for other in rows {
-            if other.kind == Memory && other.key == r.peer && other.amount > 0 {
-                return None
-            }
+        if find(
+            rows,
+            index,
+            Owned,
+            r.peer,
+            "",
+            scoped fn(other: Fact) -> bool {
+                other.kind == Memory && other.amount > 0
+            },
+        ) {
+            return None
         }
         return Some("a created Place requires a memory limit")
     }
     if r.kind == Publish {
-        for other in rows {
-            if other.kind == Publish && other.key == r.key && other.slot != r.slot {
-                return Some("a created Place takes one wildcard site")
-            }
+        if find(
+            rows,
+            index,
+            Owned,
+            r.key,
+            "",
+            scoped fn(other: Fact) -> bool {
+                other.kind == Publish && other.slot != r.slot
+            },
+        ) {
+            return Some("a created Place takes one wildcard site")
         }
         return birth_origin_problem(r)
     }
@@ -594,10 +766,17 @@ fn creation_problem(rows: List[Fact], r: Fact, created: Map[String, u64]) -> Opt
     if r.kind == Network
         && r.amount > 0
         && (r.slot == "busy_poll_us" || r.slot == "hw_timestamps") {
-        for other in rows {
-            if other.kind == Rooms && other.key == r.key && other.value == "process" {
-                return None
-            }
+        if find(
+            rows,
+            index,
+            Owned,
+            r.key,
+            "",
+            scoped fn(other: Fact) -> bool {
+                other.kind == Rooms && other.value == "process"
+            },
+        ) {
+            return None
         }
         return Some("this network allowance requires only the Process room")
     }
@@ -605,10 +784,8 @@ fn creation_problem(rows: List[Fact], r: Fact, created: Map[String, u64]) -> Opt
         if let Some(problem) = surface_problem(r) {
             return Some(problem)
         }
-        for other in rows {
-            if other.kind == Publish && other.key == r.key {
-                return None
-            }
+        if holds(rows, index, Owned, r.key, Publish) {
+            return None
         }
         return Some("a surface requires a wildcard site")
     }
@@ -616,13 +793,12 @@ fn creation_problem(rows: List[Fact], r: Fact, created: Map[String, u64]) -> Opt
 }
 
 /// Code nobody may publish is pinned, so a release must carry it.
-fn recipe_use(rows: List[Fact], r: Fact) -> Decision {
-    for other in rows {
-        if other.kind == Publications && other.peer == r.peer {
-            return OptionalRecipe
-        }
+fn recipe_use(rows: List[Fact], index: Index, r: Fact) -> Decision {
+    if holds(rows, index, Peers, r.peer, Publications) {
+        OptionalRecipe
+    } else {
+        Recipe
     }
-    Recipe
 }
 
 pub fn project(a: App, s: Selection) -> Projection {
@@ -693,6 +869,7 @@ pub fn project(a: App, s: Selection) -> Projection {
         map.insert(mut created, string.from(r.peer), i)
     }
     let creatable = reachable(rows, hosted)
+    let index = index_rows(rows)
     for i in 0 .. n {
         let r = view rows[i]
         if member(r.kind) {
@@ -749,7 +926,7 @@ pub fn project(a: App, s: Selection) -> Projection {
             return take out
         }
         if born || capability(r.kind) {
-            if let Some(problem) = creation_problem(rows, r, created) {
+            if let Some(problem) = creation_problem(rows, index, r, created) {
                 refuse(mut out, problem, i, n)
                 return take out
             }
@@ -762,19 +939,38 @@ pub fn project(a: App, s: Selection) -> Projection {
             refuse(mut out, "invalid root limit", i, n)
             return take out
         }
-        for j in 0 .. i {
-            let prior = view rows[j]
-            if conflict(r, prior) {
-                refuse(mut out, "conflicting destination", i, j)
-                return take out
+        let mut taken = n
+        if r.kind != Publish {
+            taken = if sdk_output(r.kind) {
+                first(index, Named, "", "")
+            } else if r.kind == Placement {
+                first(index, Named, r.key, "")
+            } else {
+                first(index, Named, r.key, r.slot)
             }
-            if dev_tool(r.kind)
-                && prior.peer == r.peer
-                && dev_tool(prior.kind)
-                && (prior.selector != r.selector || prior.kind != r.kind) {
-                refuse(mut out, "conflicting provider", i, j)
-                return take out
+            while taken < i && !conflict(r, rows[taken]) {
+                taken = after(index, Named, taken)
             }
+        }
+        let mut provider = n
+        if dev_tool(r.kind) {
+            provider = first(index, Peers, r.peer, "")
+            while provider < i
+                && !(
+                    dev_tool(rows[provider].kind)
+                        && rows[provider].peer == r.peer
+                        && (rows[provider].selector != r.selector || rows[provider].kind != r.kind)
+                ) {
+                provider = after(index, Peers, provider)
+            }
+        }
+        if taken < i && taken <= provider {
+            refuse(mut out, "conflicting destination", i, taken)
+            return take out
+        }
+        if provider < i {
+            refuse(mut out, "conflicting provider", i, provider)
+            return take out
         }
         let peer = map.get_or(keys, r.peer, n)
         if r.kind == Publication {
@@ -785,16 +981,17 @@ pub fn project(a: App, s: Selection) -> Projection {
                 refuse(mut out, "unknown publication source", i, peer)
                 return take out
             }
-            let mut publisher = false
-            let mut runner_export = false
-            for other in rows {
-                if other.kind == Publications && other.peer == r.key {
-                    publisher = true
-                }
-                if other.kind == Export && other.key == r.peer && other.protocol == Runner {
-                    runner_export = true
-                }
-            }
+            let publisher = holds(rows, index, Peers, r.key, Publications)
+            let runner_export = find(
+                rows,
+                index,
+                Owned,
+                r.peer,
+                "",
+                scoped fn(other: Fact) -> bool {
+                    other.kind == Export && other.protocol == Runner
+                },
+            )
             if !publisher || !runner_export {
                 refuse(mut out, "publication requires a publisher and a Runner export", i, n)
                 return take out
@@ -805,7 +1002,7 @@ pub fn project(a: App, s: Selection) -> Projection {
                 peer != n
                     || map.contains(created, r.peer)
                     || string.is_empty(r.peer)
-                    || !bound(rows, r)
+                    || !bound(rows, index, r)
             ) {
             refuse(mut out, "invalid tool", i, peer)
             return take out
@@ -818,7 +1015,10 @@ pub fn project(a: App, s: Selection) -> Projection {
                 return take out
             }
             if input(r.kind)
-                && (!service(rows[peer].kind) && rows[peer].kind != Entry || !exported(rows, r)) {
+                && (
+                    !service(rows[peer].kind) && rows[peer].kind != Entry
+                        || !exported(rows, index, r)
+                ) {
                 refuse(mut out, "missing or incompatible export", i, peer)
                 return take out
             }
@@ -835,19 +1035,23 @@ pub fn project(a: App, s: Selection) -> Projection {
     let Some(sites) = check_edge_claims(rows, mut out) else {
         return take out
     }
-    let cycle = blocked(rows)
+    let cycle = blocked(rows, keys)
     if cycle != n {
         refuse(mut out, "blocking readiness cycle", cycle, n)
         return take out
     }
     for i in 0 .. list.len(s.attached) {
         let t = view s.attached[i]
-        let mut found = false
-        for r in rows {
-            if input(r.kind) && r.key == t.key && r.slot == t.slot && r.protocol == t.protocol {
-                found = true
-            }
-        }
+        let mut found = find(
+            rows,
+            index,
+            Named,
+            t.key,
+            t.slot,
+            scoped fn(r: Fact) -> bool {
+                input(r.kind) && r.protocol == t.protocol
+            },
+        )
         for j in 0 .. i {
             if s.attached[j].key == t.key && s.attached[j].slot == t.slot {
                 found = false
@@ -991,11 +1195,8 @@ pub fn project(a: App, s: Selection) -> Projection {
         }
     }
     let creates = reachable(rows, selected)
-    let mut destinations = clone(selected)
-    for (key, _) in creates {
-        list.push(mut destinations, string.from(key))
-    }
-    if (cmd == Dev || cmd == Deploy) && !check_site_selections(rows, sites, destinations, mut out) {
+    if (cmd == Dev || cmd == Deploy)
+        && !check_site_selections(rows, sites, included, creates, mut out) {
         return take out
     }
     for i in 0 .. n {
@@ -1012,7 +1213,7 @@ pub fn project(a: App, s: Selection) -> Projection {
                 add(mut out, i, Route)
             }
             if r.kind == Create && hosted_plan {
-                add(mut out, i, recipe_use(rows, r))
+                add(mut out, i, recipe_use(rows, index, r))
             } else if cmd == Dev
                 || r.kind == Sdk && cmd == Inspect
                 || hosted_plan && r.kind != Sdk && r.kind != Publication {
@@ -1068,7 +1269,7 @@ pub fn project(a: App, s: Selection) -> Projection {
                 if member(r.kind) {
                     add(mut out, i, Hosted)
                 } else if r.kind == Create {
-                    add(mut out, i, recipe_use(rows, r))
+                    add(mut out, i, recipe_use(rows, index, r))
                 } else if r.kind != Workdir && r.kind != Sdk && !dev_tool(r.kind) {
                     add(mut out, i, Configuration)
                 }
