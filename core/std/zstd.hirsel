@@ -2016,10 +2016,28 @@ type X2Table = Inline[u32, 2048]
 
 fn build_huffman_x2(tree: View[Huffman], mut entries: X2Table) noalloc {
     let mut i = 0u64
+    let mut previous = 0u64
     while i < 2048 {
         let u: u16 = inline.word_le(view tree.x1, i << 1)
         let first: u64 = int.widen(u)
         let bits = first & 63
+        let changed = first ^ previous
+        previous = first
+        // Equal-length codes have the same second-symbol entries. Change
+        // only the first symbol byte. A code of at most nine bits fills
+        // a multiple of four slots, and no code matches the initial zero.
+        if bits <= 9 && changed & 63 == 0 {
+            let width = 2048u64 >> bits
+            let stop = int.wrapping_add(i, width)
+            let delta: u32 = int.truncate(changed << 8)
+            let mask: Simd[u32, 4] = simd.splat(delta)
+            while i < stop {
+                let row: Simd[u32, 4] = inline.lanes(entries, int.wrapping_sub(i, width))
+                inline.set_lanes(mut entries, i, row ^ mask)
+                i = int.wrapping_add(i, 4)
+            }
+            continue
+        }
         let single = ((first & 0xff00) << 8) | (8 << 8) | bits
         // The next 2^(11 - bits) prefixes share this first code. Removing it
         // leaves their second-symbol indices spaced by 2^bits in X1.
@@ -2047,7 +2065,7 @@ fn next_x2(x2: View[X2Table], c: u64) -> u64 noalloc {
 
 // Four lookups use at most 44 input and 64 output bits. Adding the packed
 // entries therefore sums both byte-sized counts without a carry between them.
-fn x2_word(x2: View[X2Table], word: u64, to: u64, mut out: Bytes) -> u64 noalloc {
+fn x2_word(x2: View[X2Table], word: u64) -> (u64, u64) noalloc {
     let mut c = word
     let e0 = next_x2(x2, c)
     c = c << (e0 & 63)
@@ -2061,8 +2079,7 @@ fn x2_word(x2: View[X2Table], word: u64, to: u64, mut out: Bytes) -> u64 noalloc
     let second = (e2 >> 16) | ((e3 >> 16) << ((e2 >> 8) & 63))
     let w = first | (second << ((n2 >> 8) & 63))
     let n4 = int.wrapping_add(n2, int.wrapping_add(e2, e3))
-    list.set_word_le(mut out, to, w)
-    n4
+    (n4, w)
 }
 
 fn x2_load(data: Bytes, at: u64) -> u64 noalloc {
@@ -2093,18 +2110,22 @@ fn huffman_four_x2_fast(
     while rounds != 0 {
         let ca = x2_load(data, a)
         let cb = x2_load(data, b)
-        let na = x2_word(x2, ca, pa, mut out)
+        let (na, wa) = x2_word(x2, ca)
+        list.set_word_le(mut out, pa, wa)
         a = int.wrapping_sub(a, na & 63)
         pa = int.wrapping_add(pa, (na >> 11) & 15)
-        let nb = x2_word(x2, cb, pb, mut out)
+        let (nb, wb) = x2_word(x2, cb)
+        list.set_word_le(mut out, pb, wb)
         b = int.wrapping_sub(b, nb & 63)
         pb = int.wrapping_add(pb, (nb >> 11) & 15)
         let cc = x2_load(data, c)
         let cd = x2_load(data, d)
-        let nc = x2_word(x2, cc, pc, mut out)
+        let (nc, wc) = x2_word(x2, cc)
+        list.set_word_le(mut out, pc, wc)
         c = int.wrapping_sub(c, nc & 63)
         pc = int.wrapping_add(pc, (nc >> 11) & 15)
-        let nd = x2_word(x2, cd, pd, mut out)
+        let (nd, wd) = x2_word(x2, cd)
+        list.set_word_le(mut out, pd, wd)
         d = int.wrapping_sub(d, nd & 63)
         pd = int.wrapping_add(pd, (nd >> 11) & 15)
         rounds = int.wrapping_sub(rounds, 1)
@@ -2131,13 +2152,11 @@ fn huffman_four(
     // At most five bits per code guarantees pairs. For taller trees, avoid
     // building 2048 entries for small sections or more than six bits per literal.
     let dense = tree.log <= 5 || list.len(data) * 4 <= size * 3
-    if !dense || size < 1024 {
+    let cold = x2[0] == 0
+    if !dense || size < 1024 || (cold && size < 8192) {
         return huffman_four_x1(data, tree, mut s, size, mut out, base)
     }
-    if x2[0] == 0 {
-        if size < 16384 {
-            return huffman_four_x1(data, tree, mut s, size, mut out, base)
-        }
+    if cold {
         build_huffman_x2(tree, mut x2)
     }
     let q = (size + 3) / 4
