@@ -1,0 +1,153 @@
+type Config {
+    revision: String,
+    smoke: bool,
+    profile: bool,
+    only: String
+}
+
+type Batch: codec {
+    schema: String,
+    hjq_revision: String,
+    smoke: bool,
+    receipts: List[Receipt]
+}
+
+fn parse(argv: Args) -> Result[Config, String] {
+    let (Some(mode), Some(revision)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("usage: hjq-bench --json HJQ_SHA [--smoke] [--profile] [--only NAME]")
+    }
+    if mode != "--json"
+        || string.byte_len(revision) != 40
+        || result.is_err(std.hex.decode_string(revision)) {
+        return Error("expected --json followed by the full hjq git revision")
+    }
+    let mut cfg = Config(revision: clone(revision), smoke: false, profile: false, only: "")
+    let mut i = 2u64
+    while i < args.len(argv) {
+        let arg = option.unwrap(args.get(argv, i))
+        if arg == "--smoke" {
+            cfg.smoke = true
+        } else if arg == "--profile" {
+            cfg.profile = true
+        } else if arg == "--only" {
+            i += 1
+            let Some(name) = args.get(argv, i) else {
+                return Error("missing workload name")
+            }
+            if name == "" || cfg.only != "" {
+                return Error("expected one non-empty workload name")
+            }
+            cfg.only = clone(name)
+        } else {
+            return Error("unexpected argument \(arg)")
+        }
+        i += 1
+    }
+    Ok(take cfg)
+}
+
+fn measure(
+    h: Host,
+    cfg: Config,
+    w: Workload,
+    engines: List[Engine],
+    mut rows: List[Receipt],
+) -> Result[(), String] waits {
+    let input = dataset(w.ndjson, w.rows)
+    std.file.write(h.root, "bench-work/input", string.as_bytes(input))
+        ?=> |_| "cannot write fixture"
+    let oracle = invoke(h, w, engines[0], "warmup")?
+    let mut samples: List[Samples] = list.new()
+    for i in 0u64 .. list.len(engines) {
+        if i != 0 {
+            let warmup = invoke(h, w, engines[i], "warmup")?
+            verify(oracle.output, warmup.output) ?=> |e| "\(w.name) \(engines[i].name) warmup: \(e)"
+        }
+        list.push(mut samples, Samples(times: list.new(), peak: 0))
+    }
+    let rounds = if cfg.smoke {
+        1u64
+    } else {
+        5u64
+    }
+    for round in 0u64 .. rounds {
+        for slot in 0u64 .. list.len(engines) {
+            let i = (slot + round) % list.len(engines)
+            let run = invoke(h, w, engines[i], "timed")?
+            verify(oracle.output, run.output)
+                ?=> |e| "\(w.name) \(engines[i].name) round \(round): \(e)"
+            let peak = rss(h.root)?
+            if peak > samples[i].peak {
+                samples[i].peak = peak
+            }
+            list.push(mut samples[i].times, run.elapsed_ns)
+        }
+    }
+    for i in 0u64 .. list.len(engines) {
+        let mut row = receipt(w, input, engines[i], samples[i], oracle.output)
+        if cfg.profile {
+            for mode in ["stat", "record"] {
+                let profile = invoke(h, w, engines[i], mode)?
+                verify(oracle.output, profile.output)
+                    ?=> |e| "\(w.name) \(engines[i].name) \(mode): \(e)"
+            }
+            let path = "profiles/\(w.name)-\(engines[i].name).stat"
+            let mut raw = string.new()
+            std.file.read_string(h.root, mut raw, path) ?=> |_| "cannot read \(path)"
+            row.perf = Some(counters(raw) ?=> |e| "\(path): \(e)")
+        }
+        list.push(mut rows, take row)
+    }
+    Ok(())
+}
+
+fn execute(h: Host, cfg: Config) -> Result[String, String] waits {
+    let engines: List[Engine] = [identify(h, "jq")?, identify(h, "jaq")?, identify(h, "hjq")?]
+    let mut rows: List[Receipt] = list.new()
+    for item in suite() {
+        if cfg.only == "" || item.name == cfg.only {
+            let mut w = clone(item)
+            if cfg.smoke {
+                w.rows = 512
+            }
+            measure(h, cfg, w, engines, mut rows)?
+        }
+    }
+    if list.len(rows) == 0 {
+        return Error("unknown workload \(cfg.only)")
+    }
+    let batch = Batch(
+        schema: "hjq-bench/v1",
+        hjq_revision: clone(cfg.revision),
+        smoke: cfg.smoke,
+        receipts: take rows,
+    )
+    encode(batch)
+}
+
+fn encode(batch: Batch) -> Result[String, String] {
+    let format: std.json.Format[
+        Batch,
+    ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare receipt schema"
+    let mut raw = string.new()
+    std.json.push_typed(mut raw, format, batch) ?=> |_| "cannot encode receipts"
+    Ok(take raw)
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let cfg = parse(argv)?
+    if cfg.profile {
+        std.dir.create_dir(root, "profiles") ?=> |_| "need a fresh profiles directory"
+    }
+    std.dir.create_dir(root, "bench-work") ?=> |_| "need a fresh bench-work directory"
+    let result = execute(Host(root: root, clock: clock, exec: exec), cfg)
+    std.dir.remove_all(root, "bench-work") ?=> |_| "cannot remove bench-work"
+    stdout.write_line(out, result?) ?=> |_| "cannot write receipts"
+    Ok(())
+}

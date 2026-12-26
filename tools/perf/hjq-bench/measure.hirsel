@@ -1,0 +1,226 @@
+type Host {
+    root: Dir,
+    clock: Clock,
+    exec: HostExec
+}
+
+type Engine: codec {
+    name: String,
+    version: String,
+    binary_sha256: String
+}
+
+type Run {
+    elapsed_ns: u64,
+    output: Bytes
+}
+
+type Samples {
+    times: List[u64],
+    peak: u64
+}
+
+type Counters: codec {
+    cycles: u64,
+    instructions: u64,
+    ipc: f64,
+    branches: u64,
+    branch_misses: u64
+}
+
+type Receipt: codec {
+    workload: String,
+    filter: String,
+    rows: u64,
+    input_bytes: u64,
+    input_sha256: String,
+    engine: Engine,
+    wall_ns: List[u64],
+    median_wall_ms: f64,
+    throughput_mb_s: f64,
+    peak_rss_kib: u64,
+    stdout_bytes: u64,
+    stdout_sha256: String,
+    parity: bool,
+    perf: Option[Counters]
+}
+
+fn capture(h: Host, program: String, argv: List[String]) -> Result[Run, String] waits {
+    let mut words: List[Bytes] = list.new()
+    for arg in argv {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let command = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [("LC_ALL", string.into_bytes("C"))],
+        remove: list.new(),
+        cwd: "",
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let start = core.host.mono_ns(h.clock)
+    let until: Until = At(h.clock, start + 120000000000)
+    let spawned = if program == "perf" {
+        exec.host_search(h.exec, program, command)
+    } else {
+        exec.host_path(h.exec, program, command)
+    }
+        ?=> |_| "cannot start \(program)"
+    let Spawned(take child, _, take out, _) = take spawned
+    let mut child = take child
+    let Some(take pipe) = take out else {
+        return Error("missing stdout pipe")
+    }
+    let mut pipe = take pipe
+    let mut bytes_out: Bytes = list.new()
+    loop {
+        if list.len(bytes_out) > 67108864 {
+            return Error("stdout exceeds 64 MiB")
+        }
+        list.reserve(mut bytes_out, 65536)
+        let n = core.host.recv_bounded(mut pipe, mut bytes_out, 65536, until)
+            ?=> |_| "stdout read failed or timed out"
+        if n == 0 {
+            break
+        }
+    }
+    let status = exec.wait(mut child, until) ?=> |_| "wait failed or timed out"
+    let elapsed = core.host.mono_ns(h.clock) - start
+    match status {
+        Exited(0) => Ok(Run(elapsed_ns: elapsed, output: take bytes_out)),
+        Exited(code) => Error("\(program) exited \(code)"),
+        Signalled(sig) => Error("\(program) received signal \(sig)"),
+    }
+}
+
+fn identify(h: Host, name: String) -> Result[Engine, String] waits {
+    let mut binary: Bytes = list.new()
+    std.file.read(h.root, mut binary, name) ?=> |_| "cannot read \(name)"
+    let result = capture(h, "./\(name)", ["--version"])?
+    let text = string.from_utf8(clone(result.output)) ?=> |_| "non-UTF8 version"
+    Ok(Engine(
+        name: clone(name),
+        version: clone(string.trim(text)),
+        binary_sha256: std.sha256.hex(binary),
+    ))
+}
+
+fn invoke(h: Host, w: Workload, engine: Engine, mode: String) -> Result[Run, String] waits {
+    let stem = "profiles/\(w.name)-\(engine.name)"
+    let (program, take args): (String, List[String]) = match mode {
+        "stat" => (
+            "perf",
+            [
+                "stat",
+                "--no-big-num",
+                "-x",
+                ";",
+                "-e",
+                "cycles:u,instructions:u,branches:u,branch-misses:u",
+                "-o", "\(stem).stat",
+                "--",
+            ],
+        ),
+        "record" => (
+            "perf",
+            ["record", "-q", "-N", "-e", "cycles:u", "-c", "250000", "-o", "\(stem).data", "--"],
+        ),
+        _ => ("/usr/bin/time", ["-f", "%M", "-o", "bench-work/rss", "--"]),
+    }
+    let mut argv = take args
+    list.push(mut argv, "./\(engine.name)")
+    list.push(mut argv, "-c")
+    if w.null_input {
+        list.push(mut argv, "-n")
+    }
+    list.push(mut argv, clone(w.filter))
+    list.push(mut argv, "bench-work/input")
+    Ok(capture(h, program, argv) ?=> |e| "\(w.name) \(engine.name) \(mode): \(e)")
+}
+
+fn rss(root: Dir) -> Result[u64, String] waits {
+    let mut raw = string.new()
+    std.file.read_string(root, mut raw, "bench-work/rss") ?=> |_| "cannot read GNU time report"
+    let peak = int.parse_uint(string.trim(raw), 10) ?=> |_| "bad GNU time report: \(raw)"
+    if peak == 0 {
+        return Error("missing peak RSS")
+    }
+    Ok(peak)
+}
+
+fn count(raw: String, event: String) -> Result[u64, String] {
+    let mut at = 0u64
+    let mut total = 0u64
+    let mut found = false
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let fields = string.split(line, ";")
+        let (Some(value), Some(name)) = (string.piece(fields, 0), string.piece(fields, 2)) else {
+            continue
+        }
+        if name != "\(event):u" && !string.ends_with(name, "/\(event)/u") {
+            continue
+        }
+        if string.starts_with(value, "<") {
+            continue
+        }
+        total += int.parse_uint(string.trim(value), 10) ?=> |_| "invalid perf count for \(name)"
+        found = true
+    }
+    if !found {
+        return Error("missing perf count for \(event)")
+    }
+    Ok(total)
+}
+
+fn counters(raw: String) -> Result[Counters, String] {
+    let cycles = count(raw, "cycles")?
+    let instructions = count(raw, "instructions")?
+    let branches = count(raw, "branches")?
+    let misses = count(raw, "branch-misses")?
+    if cycles == 0 || instructions == 0 || branches == 0 || misses > branches {
+        return Error("invalid perf counters")
+    }
+    Ok(Counters(
+        cycles: cycles,
+        instructions: instructions,
+        ipc: float.from_int(instructions) / float.from_int(cycles),
+        branches: branches,
+        branch_misses: misses,
+    ))
+}
+
+fn verify(expected: Bytes, actual: Bytes) -> Result[(), String] {
+    if list.len(expected) == 0 || expected != actual {
+        return Error(
+            "stdout mismatch or empty oracle: jq \(std.sha256.hex(expected)), got \(std.sha256.hex(actual))",
+        )
+    }
+    Ok(())
+}
+
+fn receipt(w: Workload, input: String, engine: Engine, samples: Samples, output: Bytes) -> Receipt {
+    let mut sorted = clone(samples.times)
+    list.sort_ordered(mut sorted)
+    let ns: f64 = float.from_int(sorted[list.len(sorted) / 2])
+    let size: f64 = float.from_int(string.byte_len(input))
+    Receipt(
+        workload: clone(w.name),
+        filter: clone(w.filter),
+        rows: w.rows,
+        input_bytes: string.byte_len(input),
+        input_sha256: std.sha256.hex(string.as_bytes(input)),
+        engine: clone(engine),
+        wall_ns: clone(samples.times),
+        median_wall_ms: ns / 1000000.0,
+        throughput_mb_s: size * 1000.0 / ns,
+        peak_rss_kib: samples.peak,
+        stdout_bytes: list.len(output),
+        stdout_sha256: std.sha256.hex(output),
+        parity: true,
+        perf: None,
+    )
+}
