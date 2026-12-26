@@ -107,7 +107,11 @@ code the author needs to complete. The encoding and suggestions are tool output
 outside the language. Rule explanations come from this specification.
 
 An exhaustiveness refusal may also carry `missing_patterns`, an array of
-uncovered pattern witnesses. It can accompany a placeholder arm.
+uncovered pattern witnesses. It can accompany a placeholder arm. For a closed
+sum covered only by a default, [LANG-17](language.md#lang-17-match) lists
+the missing explicit alternatives. A fix can replace the default in place,
+preserving the body and including tags previously tested only under a guard.
+If the edit cannot preserve a binding, the diagnostic may have no fix.
 
 **Terminal sites.** Without `--json`, the CLI prints each site of a file the request read
 as `path:line:column`, adding `-column` or `-line:column` for a span end that differs. The

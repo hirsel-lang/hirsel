@@ -1,0 +1,432 @@
+// A column is one path of constructor tags and field slots. A sibling test
+// restricts which earlier arms may safely be subtracted from a default.
+type ExplicitCell: plain {
+    pat: source.syntax.PatId,
+    arm: u64,
+    context: u64,
+    pun: bool,
+}
+
+type ExplicitWork {
+    unit: u32,
+    seen: Inhabitants,
+    pool: PatPool,
+    contexts: Map[(u64, u32, u32), u64],
+    diagnostic: ExplicitMatchDiagnostic,
+}
+
+type ExplicitChild {
+    tag: u32,
+    slot: u32,
+    cells: List[ExplicitCell],
+    pending: String,
+}
+
+fn explicit_cells(
+    m: source.syntax.Module,
+    p: source.syntax.PatId,
+    arm: u64,
+    context: u64,
+    pun: bool,
+    mut cells: List[ExplicitCell],
+) {
+    if let Alt(items: items) = source.syntax.pattern_of(m, p) {
+        for i in check.low(items) .. check.high(items) {
+            explicit_cells(m, m.pat_fields[i].pattern, arm, context, false, mut cells)
+        }
+    } else {
+        ir.push(mut cells, ExplicitCell(pat: p, arm: arm, context: context, pun: pun))
+    }
+}
+
+fn explicit_sum(m: source.syntax.Module, tys: List[types.TypeRow], ty: u32) -> Option[u32] {
+    if int.widen(ty) < types.FIRST_COMPOSITE {
+        return None
+    }
+    if let types.SumOf(x) = tys[int.widen(ty)] {
+        return Some(x)
+    }
+    compact_sum_of(m, tys, ty)
+}
+
+fn explicit_prefix(
+    m: source.syntax.Module,
+    unit: u32,
+    sum: Option[u32],
+    cells: List[ExplicitCell],
+) -> String {
+    let Some(x) = sum else {
+        return ""
+    }
+    for cell in cells {
+        if let Ctor(
+            module: q,
+            name: n,
+            ..,
+        ) = source.syntax.pattern_of(m, cell.pat) && q != source.syntax.NO_TOKEN {
+            let mut out = ""
+            for i in int.widen::[u32, u64](q) .. int.widen(n) {
+                ir.put_text(mut out, check.token_text(m, ir.narrow(i)))
+            }
+            return take out
+        }
+    }
+    check.variant_prefix(m, unit, m.sums[int.widen(x)].unit)
+}
+
+fn explicit_fields(
+    m: source.syntax.Module,
+    tys: List[types.TypeRow],
+    ty: u32,
+    tag: u32,
+) -> source.syntax.Range {
+    if let Some(x) = explicit_sum(m, tys, ty) {
+        return m.variants[check.low(m.sums[int.widen(x)].variants) + int.widen(tag)].fields
+    }
+    if int.widen(ty) >= types.FIRST_COMPOSITE {
+        if let types.RecordOf(r) = tys[int.widen(ty)] {
+            return m.records[int.widen(r)].fields
+        }
+    }
+    source.syntax.Range(start: 0, len: 0)
+}
+
+fn explicit_pattern(
+    m: source.syntax.Module,
+    tys: List[types.TypeRow],
+    field_ty: List[u32],
+    ty: u32,
+    tag: u32,
+    prefix: String,
+    children: List[ExplicitChild],
+) -> String {
+    let fields = explicit_fields(m, tys, ty, tag)
+    let name = if let Some(x) = compact_sum_of(m, tys, ty) {
+        let v = m.variants[check.low(m.sums[int.widen(x)].variants) + int.widen(tag)]
+        check.token_text(m, v.name)
+    } else {
+        tag_name(m, tys, ty, tag)
+    }
+    let mut out = ir.cat2(prefix, name)
+    let count = if fields.len > 0 {
+        int.widen(fields.len)
+    } else {
+        list.len(types.payload(m, tys, field_ty, ty, tag))
+    }
+    let mut expanded = false
+    for child in children {
+        if child.tag == tag && child.pending != "" {
+            expanded = true
+            break
+        }
+    }
+    if !expanded {
+        if count > 0 {
+            ir.put_text(mut out, "(..)")
+        }
+        return take out
+    }
+    ir.put_text(mut out, "(")
+    for i in 0u64 .. count {
+        if i > 0 {
+            ir.put_text(mut out, ", ")
+        }
+        if fields.len > 0 {
+            let n = m.fields[check.low(fields) + i].name
+            if n != source.syntax.NO_TOKEN {
+                ir.put_text2(mut out, check.token_text(m, n), ": ")
+            }
+        }
+        let mut found = false
+        for child in children {
+            if child.tag == tag && int.widen(child.slot) == i && child.pending != "" {
+                ir.put_text(mut out, child.pending)
+                found = true
+                break
+            }
+        }
+        if !found {
+            ir.put_text(mut out, "_")
+        }
+    }
+    ir.put_text(mut out, ")")
+    take out
+}
+
+fn explicit_edit(
+    m: source.syntax.Module,
+    tys: List[types.TypeRow],
+    field_ty: List[u32],
+    cell: ExplicitCell,
+    root: bool,
+    ty: u32,
+    take pattern: String,
+    mut d: ExplicitMatchDiagnostic,
+) -> bool {
+    let n = pattern_token(m, cell.pat)
+    let mut first = n
+    let mut text = take pattern
+    if let Bind(..) = source.syntax.pattern_of(m, cell.pat) {
+        if first > 0 && check.spelled(m, first - 1, "mut") {
+            first -= 1
+        }
+        if first > 0 && check.spelled(m, first - 1, "take") {
+            first -= 1
+        }
+        let body = source.syntax.expr_span(m, m.arms[cell.arm].body)
+        let end = source.lex.end(body)
+        let mut used = false
+        for i in int.widen::[u32, u64](n) + 1 .. check.first_token_from(m, end) {
+            if check.same_name(m, n, ir.narrow(i)) {
+                used = true
+                break
+            }
+        }
+        if used {
+            if !root || !types.plain(m, tys, field_ty, ty) || cell.pat != m.arms[cell.arm].pattern {
+                return false
+            }
+            let Match(subject: x, ..) = source.syntax.expr(m, d.expr) else {
+                return false
+            }
+            let Name(token: subject) = source.syntax.expr(m, x) else {
+                return false
+            }
+            let start: u64 = int.widen(body.start)
+            let prefix = ir.cat5(
+                "{ let ",
+                check.token_text(m, n),
+                " = ",
+                check.token_text(m, subject),
+                "; ",
+            )
+            ir.push(mut d.edits, SourceEdit(start: start, end: start, text: take prefix))
+            ir.push(mut d.edits, SourceEdit(start: end, end: end, text: " }"))
+        }
+        if cell.pun {
+            text = ir.cat3(check.token_text(m, n), ": ", text)
+        }
+    }
+    let start = source.lex.span_of(source.syntax.token(m, first)).start
+    let end = source.lex.end(source.lex.span_of(source.syntax.token(m, n)))
+    ir.push(mut d.edits, SourceEdit(start: int.widen(start), end: end, text: take text))
+    true
+}
+
+fn explicit_column(
+    m: source.syntax.Module,
+    tys: List[types.TypeRow],
+    field_ty: List[u32],
+    pat_ty: List[u32],
+    pat_kind: List[u8],
+    pat_target: List[u32],
+    pat_bits: List[u64],
+    pat_high: List[u64],
+    pat_field: List[u32],
+    mut work: ExplicitWork,
+    ty: u32,
+    cells: List[ExplicitCell],
+    root: bool,
+) -> String {
+    let record = product(tys, ty)
+    let compact = compact_sum_of(m, tys, ty)
+    let count = type_tags(m, tys, ty, record, compact)
+    if count == 0 {
+        return ""
+    }
+    let sum = explicit_sum(m, tys, ty)
+    if let Some(x) = sum {
+        let s = m.sums[int.widen(x)]
+        if s.sealed && s.unit != work.unit {
+            return ""
+        }
+    }
+    let mut present: Map[u32, bool] = map.new()
+    let mut children: List[ExplicitChild] = []
+    let mut slots: Map[(u32, u32), u64] = map.new()
+    let mut active = root && !record
+    for cell in cells {
+        let at: u64 = int.widen(cell.pat.index)
+        if pat_kind[at] != P_TAG && pat_kind[at] != P_RECORD {
+            continue
+        }
+        let tag = if record {
+            0u32
+        } else {
+            pat_target[at]
+        }
+        if !record {
+            active = true
+            if m.arms[cell.arm].guard == None {
+                ir.map_insert(mut present, tag, true)
+            }
+        }
+        let p = source.syntax.pattern_of(m, cell.pat)
+        let fs = if let Ctor(fields: fs, ..) = p {
+            fs
+        } else if let TuplePattern(items: items, ..) = p {
+            items
+        } else {
+            continue
+        }
+        if fs.len == 0 {
+            continue
+        }
+        let payload = column_payload(m, tys, field_ty, ty, tag, record, compact)
+        if !inhabited_fields(m, tys, field_ty, payload, mut work.seen) {
+            continue
+        }
+        let fields = explicit_fields(m, tys, ty, tag)
+        for i in check.low(fs) .. check.high(fs) {
+            let field = m.pat_fields[i]
+            let slot = pat_field[i]
+            let inner = pat_ty[int.widen(field.pattern.index)]
+            if !product(tys, inner)
+                && type_tags(m, tys, inner, false, compact_sum_of(m, tys, inner)) == 0 {
+                continue
+            }
+            let mut context = cell.context
+            for j in check.low(fs) .. check.high(fs) {
+                if i == j {
+                    continue
+                }
+                let sibling = m.pat_fields[j].pattern
+                let id = canon(
+                    m,
+                    tys,
+                    field_ty,
+                    pat_kind,
+                    pat_target,
+                    pat_bits,
+                    pat_high,
+                    pat_field,
+                    mut work.pool,
+                    sibling.index,
+                    pat_ty[int.widen(sibling.index)],
+                )
+                if id == 0 {
+                    continue
+                }
+                let key = (context, pat_field[j], id)
+                if let Some(k) = ir.map_get(work.contexts, key) {
+                    context = k
+                } else {
+                    context = map.len(work.contexts) + 1
+                    ir.map_insert(mut work.contexts, key, context)
+                }
+            }
+            let k = if let Some(k) = ir.map_get(slots, (tag, slot)) {
+                k
+            } else {
+                let k = list.len(children)
+                ir.map_insert(mut slots, (tag, slot), k)
+                ir.push(mut children, ExplicitChild(tag: tag, slot: slot, cells: [], pending: ""))
+                k
+            }
+            let pun = field.label == source.syntax.NO_TOKEN
+                && fields.len > 0
+                && m.fields[check.low(fields) + int.widen(slot)].name != source.syntax.NO_TOKEN
+            explicit_cells(m, field.pattern, cell.arm, context, pun, mut children[k].cells)
+        }
+    }
+    let mut pending = false
+    for k in 0u64 .. list.len(children) {
+        let inner = pat_ty[int.widen(children[k].cells[0].pat.index)]
+        children[k]
+            .pending = explicit_column(
+            m,
+            tys,
+            field_ty,
+            pat_ty,
+            pat_kind,
+            pat_target,
+            pat_bits,
+            pat_high,
+            pat_field,
+            mut work,
+            inner,
+            children[k].cells,
+            false,
+        )
+        if children[k].pending != "" {
+            pending = true
+        }
+    }
+    if !pending && (!active || map.len(present) == int.widen(count)) {
+        return ""
+    }
+    let prefix = explicit_prefix(m, work.unit, sum, cells)
+    let mut tags: List[(u32, String)] = []
+    let mut missing = false
+    for t in 0u64 .. int.widen(count) {
+        let tag: u32 = ir.narrow(t)
+        let payload = column_payload(m, tys, field_ty, ty, tag, record, compact)
+        if !inhabited_fields(m, tys, field_ty, payload, mut work.seen) {
+            continue
+        }
+        let name = explicit_pattern(m, tys, field_ty, ty, tag, prefix, children)
+        if active && !ir.map_contains(present, tag) {
+            missing = true
+            ir.push(mut work.diagnostic.missing, ir.dup(name))
+        }
+        ir.push(mut tags, (tag, take name))
+    }
+    if !missing && !pending {
+        return ""
+    }
+
+    // Only earlier, unguarded constructors with unrestricted payloads
+    // remove a tag from this particular default.
+    let mut covered: Map[(u64, u32), bool] = map.new()
+    for cell in cells {
+        if m.arms[cell.arm].guard != None {
+            continue
+        }
+        let at: u64 = int.widen(cell.pat.index)
+        if pat_kind[at] == P_TAG {
+            let id = canon(
+                m,
+                tys,
+                field_ty,
+                pat_kind,
+                pat_target,
+                pat_bits,
+                pat_high,
+                pat_field,
+                mut work.pool,
+                cell.pat.index,
+                ty,
+            )
+            if work.pool.all_wild[int.widen(id)] {
+                ir.map_insert(mut covered, (cell.context, pat_target[at]), true)
+            }
+        } else if pat_kind[at] == P_WILD || pat_kind[at] == P_BIND {
+            let mut text = ""
+            for (tag, name) in tags {
+                if !pending
+                    && (
+                        ir.map_contains(covered, (0u64, tag))
+                            || ir.map_contains(covered, (cell.context, tag))
+                    ) {
+                    continue
+                }
+                if text != "" {
+                    ir.put_text(mut text, " | ")
+                }
+                ir.put_text(mut text, name)
+            }
+            if text != ""
+                && explicit_edit(m, tys, field_ty, cell, root, ty, take text, mut work.diagnostic) {
+                return ""
+            }
+        }
+    }
+    let mut total = ""
+    for (_, name) in tags {
+        if total != "" {
+            ir.put_text(mut total, " | ")
+        }
+        ir.put_text(mut total, name)
+    }
+    take total
+}

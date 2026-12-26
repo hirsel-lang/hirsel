@@ -1,0 +1,300 @@
+fn explicit_accepted(take parsed: source.syntax.Module) {
+    let mut m = take parsed
+    match check.check(mut m) {
+        Error(r) => fail(check.ruled_text(r)),
+        Ok(c) => {
+            for d in patterns.explicit_matches_checked(m, c) {
+                let pos = source.lex.span_of(source.syntax.token(m, d.token)).start
+                if int.widen::[u32, u64](pos) < m.units[0].len {
+                    fail("unexpected missing variant \(d.missing[0])")
+                }
+            }
+        }
+    }
+}
+
+fn explicit_apply(text: String, edits: List[patterns.SourceEdit]) -> String {
+    let mut out = ""
+    let mut at = string.byte_len(text)
+    for edit in edits {
+        assert(edit.start <= edit.end && edit.end <= at)
+        let next = ir.cat3(edit.text, ir.slice_text(text, edit.end, at), out)
+        out = take next
+        at = edit.start
+    }
+    ir.cat2(ir.slice_text(text, 0, at), out)
+}
+
+fn explicit_refused(
+    m: source.syntax.Module,
+    r: check.Refusal,
+    text: String,
+    missing: List[String],
+    expected: String,
+) {
+    let Some(f) = check.finding(r) else {
+        fail("missing finding")
+    }
+    assert(f.rule == "LANG-17")
+    assert(check.source_text(m, int.widen(f.at.start), source.lex.end(f.at)) == "match")
+    assert(check.missing_patterns(r) == missing)
+    assert(check.match_placeholder(r) == None)
+    let edits = check.repairs(r)
+    if expected == "" {
+        assert(list.is_empty(edits))
+    } else {
+        assert(list.len(edits) == 1 && edits[0].kind == check.SafeEdit)
+        let e = view edits[0]
+        let fix = patterns.SourceEdit(start: e.start, end: e.end, text: clone(e.text))
+        assert(explicit_apply(text, [take fix]) == expected)
+    }
+}
+
+fn explicit_problem(
+    take parsed: source.syntax.Module,
+    text: String,
+    missing: List[String],
+    expected: String,
+) {
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail(check.ruled_text(r)),
+    }
+    let ds = patterns.explicit_matches_checked(m, c)
+    if list.is_empty(ds) {
+        fail("no diagnostic for \(text)")
+    }
+    let d = view ds[0]
+    assert(patterns.explicit_match_checked(m, c, d.expr) == Some(clone(d)))
+    if d.missing != missing {
+        fail("unexpected witnesses for \(text)")
+    }
+    if expected == "" {
+        assert(list.is_empty(d.edits))
+    } else {
+        let got = explicit_apply(text, d.edits)
+        if got != expected {
+            fail("unexpected fix \(got)")
+        }
+    }
+    explicit_refused(m, check.explicit_refusal(m, d), text, missing, expected)
+}
+
+fn explicit_case(text: String, missing: List[String], expected: String) {
+    explicit_problem(read_single(text), text, missing, expected)
+    if expected != "" {
+        explicit_accepted(read_single(expected))
+    }
+}
+
+@test
+fn explicit_enum_defaults_keep_guarded_alternatives_and_payloads() {
+    let head = "type T = A | B(u64, bool) | C\nfn f(take x: T, g: bool) -> u64 { match take x { "
+    let tail = " => 2 } }\n"
+    let rows: List[
+        (String, List[String], String),
+    ] = [
+        ("A => 1, _", ["B(..)", "C"], "A => 1, B(..) | C"),
+        ("A | _", ["B(..)", "C"], "A | B(..) | C"),
+        ("A if g => 1, _", ["A", "B(..)", "C"], "A if g => 1, A | B(..) | C"),
+        ("B(1, _) => 1, _", ["A", "C"], "B(1, _) => 1, A | B(..) | C"),
+        ("A | B(_, _) => 1, other", ["C"], "A | B(_, _) => 1, C"),
+        ("A | B(..) => 1, take other", ["C"], "A | B(..) => 1, C"),
+        ("_", ["A", "B(..)", "C"], "A | B(..) | C"),
+    ]
+    for (before, missing, after) in rows {
+        explicit_case("\(head)\(before)\(tail)", missing, "\(head)\(after)\(tail)")
+    }
+}
+
+@test
+fn explicit_enum_columns_are_independent_and_guard_sensitive() {
+    let head =
+        "type T = A | B\ntype S = Left(bool) | Right(bool)\nfn f(p: (T, S), g: bool) { match p { "
+    let tail = " => () } }\n"
+    explicit_accepted(read_single("\(head)(A, _) => (), (B, _)\(tail)"))
+    explicit_case(
+        "\(head)(A, Left(_)) => (), (A, _) => (), (B, _)\(tail)",
+        ["Right(..)"], "\(head)(A, Left(_)) => (), (A, Right(..)) => (), (B, _)\(tail)",
+    )
+    explicit_case(
+        "\(head)(A, Left(_)) if g => (), (_, _)\(tail)",
+        [
+            "A",
+            "B",
+            "Left(..)",
+            "Right(..)",
+        ], "\(head)(A, Left(_)) if g => (), (A | B, Left(..) | Right(..))\(tail)",
+    )
+    let nested =
+        "type T = A | B\nfn f(take p: Option[T]) { match take p { Some(A) => (), None => (), Some("
+    explicit_case("\(nested)_)\(tail)", ["B"], "\(nested)B)\(tail)")
+    explicit_case("\(nested)take other)\(tail)", ["B"], "\(nested)B)\(tail)")
+    explicit_accepted(read_single(
+        "type T = A | B\nfn f(p: Option[T]) { match p { Some(..) | None => () } }\n",
+    ))
+}
+
+@test
+fn explicit_enum_variant_addition_invalidates_the_matching_body() {
+    let packages: List[
+        source.syntax.Package,
+    ] = [
+        scope_package("local/app@1", "app", [("ink", 3u32)]),
+        scope_package("local/lib@1", "lib", []),
+    ]
+    let consumer = "fn f(c: ink.Color) -> u8 { match c { ink.Red => 1, ink.Green => 2 } }\n"
+    for extra in [" | Blue", " | Blue(u64)", " | Blue(value: bool)"] {
+        let mut saved = check.no_checkpoint()
+        let mut headers = check.no_handover()
+        let changes = ["", "", clone(extra)]
+        for i in 0u64 .. 3 {
+            let change = changes[i]
+            let units: List[
+                (u32, List[String], String),
+            ] = [
+                (3, ["lib"], "pub type Color = Red | Green\(change)\n"),
+                (2, ["app"], clone(consumer)),
+            ]
+            let mut next = check.no_checkpoint()
+            let (
+                refused,
+                count,
+                _,
+                _,
+            ) = projection_handed(mut saved, mut next, true, mut headers, packages, units)
+            if change == "" {
+                assert(refused == None)
+                if i == 1 {
+                    assert(count == 0)
+                } else {
+                    assert(count > 0)
+                }
+            } else {
+                let Some((msg, span)) = refused else {
+                    fail("replayed a stale exhaustive match")
+                }
+                assert(msg == "match does not cover every value")
+                let all = "\(units[0].2)\(consumer)"
+                assert(ir.slice_text(all, int.widen(span.start), source.lex.end(span)) == "match")
+            }
+            saved = take next
+        }
+    }
+}
+
+@test
+fn explicit_enum_scalar_defaults_and_sugar_have_no_obligations() {
+    for s in [
+        "fn f(x: u8) -> u8 { match x { 0..=4 => 5, n => n } }",
+        "fn f(x: char) -> u64 { match x { 'a' => 1, _ => 0 } }",
+        "fn f(x: String) -> u64 { match x { \"a\" => 1, _ => 0 } }",
+        "fn f(x: bool) -> u64 { match x { true => 1, _ => 0 } }",
+        "fn f(x: Option[u8]) -> u8 { if let Some(n) = x { n } else { 0 } }",
+        "fn f(x: Option[u8]) -> u8 { while let Some(n) = x { return n }; 0 }",
+        "fn f(x: Option[u8]) -> u8 { let Some(n) = x else { return 0 }; n }",
+        "fn f(x: Option[Never]) { match x { None => () } }",
+        "fn f(x: Result[Never, bool]) { match x { Error(..) => () } }",
+        "type Void = Lost(Never)\ntype Event = Stop | Go(Void)\nfn f(x: Event) { match x { Stop => () } }",
+    ] {
+        explicit_accepted(read_single("\(s)\n"))
+    }
+}
+
+@test
+fn explicit_enum_builtins_and_holders_use_the_matched_type() {
+    for holder in ["Box", "Arc", "Rc", "Shared"] {
+        let start = "fn f(x: \(holder)[Option[u8]]) { match x { "
+        explicit_case(
+            "\(start)None => (), _ => () } }\n",
+            ["Some(..)"], "\(start)None => (), Some(..) => () } }\n",
+        )
+        explicit_case(
+            "\(start)_ => () } }\n",
+            ["None", "Some(..)"], "\(start)None | Some(..) => () } }\n",
+        )
+    }
+    let head = "fn f(x: Result[bool, u64]) { match x { Ok(..) => (), "
+    explicit_case("\(head)_ => () } }\n", ["Error(..)"], "\(head)Error(..) => () } }\n")
+    let float = "fn f(x: FloatError) { match x { NaN => (), "
+    explicit_case("\(float)_ => () } }\n", ["OutOfRange"], "\(float)OutOfRange => () } }\n")
+}
+
+@test
+fn explicit_enum_bare_names_preserve_the_value_and_single_evaluation() {
+    let head = "type T = A | B | C\nfn id(t: T) -> T { t }\nfn f(x: T) -> T { match "
+    explicit_case(
+        "\(head)x { A => A, other => id(other) } }\n",
+        ["B", "C"], "\(head)x { A => A, B | C => { let other = x; id(other) } } }\n",
+    )
+    explicit_case("\(head)id(x) { A => A, other => id(other) } }\n", ["B", "C"], "")
+    let mut_head = "type T = A | B\nfn f(mut p: Option[T]) { match p { None | Some(A) => (), Some("
+    explicit_case("\(mut_head)mut other) => () } }\n", ["B"], "\(mut_head)B) => () } }\n")
+}
+
+fn explicit_import(lib: String, app: String, module: String) -> source.syntax.Module {
+    let packages: List[
+        source.syntax.Package,
+    ] = [
+        scope_package("local/app@1", "app", [("ink", 3u32)]),
+        scope_package("local/palette@1", "palette", []),
+    ]
+    let Ok(
+        take m,
+    ) = scope_read(
+        packages,
+        ["lib", "app"],
+        [(3, [clone(module)], clone(lib)), (2, ["app"], clone(app))],
+    ) else {
+        fail("read import")
+    }
+    take m
+}
+
+@test
+fn explicit_enum_qualified_tags_use_the_callers_alias_and_absolute_bytes() {
+    for (module, path) in [("palette", "ink"), ("colors", "ink.colors")] {
+        for label in ["", "@compact(u32) "] {
+            let lib = "// café\n\(label)pub type Color = Red | Green(u16) | Blue\n"
+            let head = "fn f(x: \(path).Color) { match x { "
+            let end = " => () } }\n"
+            for (
+                p,
+                fix,
+            ) in [
+                ("\(path).Red => (), _", "\(path).Red => (), \(path).Green(..) | \(path).Blue"),
+                ("Red => (), _", "Red => (), \(path).Green(..) | \(path).Blue"),
+            ] {
+                let app = "\(head)\(p)\(end)"
+                let fixed = "\(head)\(fix)\(end)"
+                explicit_problem(
+                    explicit_import(lib, app, module), "\(lib)\(app)",
+                    ["\(path).Green(..)", "\(path).Blue"], "\(lib)\(fixed)",
+                )
+                explicit_accepted(explicit_import(lib, fixed, module))
+            }
+        }
+    }
+}
+
+@test
+fn explicit_enum_opaque_sums_hide_private_tags_including_compact_refs() {
+    for label in ["", "@compact(u32) "] {
+        let lib = "\(label)pub opaque type Color = Hidden | Secret(u16)\n"
+        let app = "fn f(x: ink.Color) { match x { _ => () } }\n"
+        let mut m = explicit_import(lib, app, "palette")
+        let c = match check.check(mut m) {
+            Error(r) => fail(check.ruled_text(r)),
+            Ok(take c) => take c,
+        }
+        assert(list.is_empty(patterns.explicit_matches_checked(m, c)))
+        explicit_case(
+            "\(lib)fn f(x: Color) { match x { _ => () } }\n",
+            [
+                "Hidden",
+                "Secret(..)",
+            ], "\(lib)fn f(x: Color) { match x { Hidden | Secret(..) => () } }\n",
+        )
+    }
+}

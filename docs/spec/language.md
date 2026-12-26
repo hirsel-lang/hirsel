@@ -906,6 +906,33 @@ Outcome: failure, primary cause `Fail("loop limit")` at 2:8; the body never runs
 
 ### LANG-17: Match
 
+`match` on a closed sum must name every inhabited variant in an unguarded arm.
+This includes `Option` and `Result` and a sum read through a holder
+([OWN-8](ownership.md#own-8-views)). Alternatives can share a body and a constructor
+can ignore any or all of its payload. Neither `_` nor a binding (including `take`
+or `mut`) supplies a missing tag. An arm with a guard supplies no unconditional
+coverage. A variant with no possible value, such as `Some` in `Option[Never]`,
+and the hidden constructors of an opaque sum outside its defining module
+need no arm.
+
+The same rule applies to a tuple position or a payload field if any arm tests
+a variant there. Each position is checked separately, by field and enclosing
+constructor. For example, `(Red, _)` and `(Green, _)` suffice for two colors
+paired with an ignored option. Once an arm tests `Some` in the second position,
+an unguarded arm must also name `None` there. A position that no arm tests needs
+no enumeration. Ordinary exhaustiveness still checks the combinations of values.
+Scalar defaults and the patterns of `if let`, `while let` and `let ... else`
+are unaffected.
+
+```hirsel
+type Color = Red | Green | Blue(u64)
+fn warm(c: Color) -> bool { match c { Red => true, Green | Blue(..) => false } }
+```
+```hirsel
+type Color = Red | Green
+fn warm(c: Color) -> bool { match c { Red => true, _ => false } }   // refused: LANG-17, Green missing
+```
+
 `match` is exhaustive over the scrutinee's type, and arms are tried in order. A guard `p if g
 => e` is a `bool` expression that may not move, assign or lend `mut`, and a guarded arm
 never counts toward exhaustiveness. Patterns are literals, closed ranges `a..=b` of
