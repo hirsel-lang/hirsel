@@ -1234,7 +1234,16 @@ fn typed_primitive(
             }
         } else if kind == check.HOST_CALL {
             let op = c.target[i]
-            if op == check.COMPONENT {
+            if (op == check.SEND || op == check.RECV)
+                && l.program.tasks
+                && (check.served_has(c.served, check.ServedNet) || l.program.network_run) {
+                let name = if op == check.SEND {
+                    "host_send_pair"
+                } else {
+                    "host_recv_bounded"
+                }
+                typed_network(m, c, mut l, t, name, take values)?
+            } else if op == check.COMPONENT {
                 Some(component(m, c, mut l, first, values[0]))
             } else {
                 if waiting_file_op(op) {
@@ -1852,7 +1861,16 @@ pkg fn typed_handle(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
         ),
         "runtime" => check.listed(" root_limit remaining_steps return_idle_memory ", op),
         "task" => check.listed(" cancel check_cancel widen give_back ", op),
-        "host" => check.listed(" sleep_until sleep_until_wall boot_ns thread_cpu_ns ", op)
+        "net" => check.listed(
+            " narrow denials permits_connect split join local_addr peer_addr listener_addr ",
+            op,
+        ),
+        "tls" => op == "send_secret",
+        "process" => op == "trigger",
+        "host" => check.listed(
+            " sleep_until sleep_until_wall boot_ns thread_cpu_ns listen listen_with listen_unix connect connect_with connect_unix accept accept_unix recv_ready udp_send udp_recv udp_try_recv udp_bind udp_bind_group udp_open udp_local_addr ",
+            op,
+        )
             || shared_mode(op) != None,
         "clock" => op == "advance_to",
         "crc64nvme" => op == "update",
@@ -1860,7 +1878,7 @@ pkg fn typed_handle(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
         "prof" => true,
         "compiler" => check.listed(" open_call open_library_input ", op),
         "places" => check.listed(
-            " restrict_io generation_io within seed_key seed_bytes seed_place send_out ",
+            " restrict_io generation_io within seed_key seed_bytes seed_place send_out recv_in ",
             op,
         ),
         "cred" => op == "fetch",
@@ -2043,6 +2061,34 @@ fn typed_service(
         }
         return typed_channel_receive(m, c, mut l, ty, first, ch, rest, name == "try_receive")
     }
+    if unit == "process" {
+        let site = task_site(mut l)
+        task_tick(mut l)
+        return Ok(Some(process_provider(mut l, values, site)))
+    }
+    if unit == "net"
+        || unit == "tls"
+        || unit == "host"
+            && shared_mode(name) == None
+            && !check.listed(" sleep_until sleep_until_wall ", name) {
+        if !check.served_has(c.served, check.ServedNet) && !l.program.network_run {
+            return unlowered_call(m, c, mut l, e)
+        }
+        if unit == "host" && ir.starts_with(name, "udp_") {
+            return typed_udp(m, c, mut l, ty, name, values)
+        }
+        if unit == "net" && check.listed(" narrow denials permits_connect ", name) {
+            return typed_net_policy(m, c, mut l, e, name, values)
+        }
+        let op = if unit == "tls" {
+            "host_send_secret"
+        } else if name == "listener_addr" {
+            "net_local_addr"
+        } else {
+            ir.cat3(unit, "_", name)
+        }
+        return typed_network(m, c, mut l, ty, op, take values)
+    }
     let site = task_site(mut l)
     if unit == "cores" {
         let zero = constant(mut l, 0)
@@ -2100,6 +2146,168 @@ fn typed_service(
         return Ok(Some(ir.empty_list()))
     }
     single_result(read_word(mut l, out, 0))
+}
+
+fn typed_net_policy(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    name: String,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let net = values[0]
+    if name == "denials" {
+        return Ok(Some(net_denials(mut l, net)))
+    }
+    let narrow = name == "narrow"
+    let data = if narrow {
+        let Call(args: args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing Net rules")
+        }
+        let Some(rule) = list_element(c, type_at(c, check.arg(m, args, 1).value)) else {
+            return Error("expected Net rules")
+        }
+        if element_size(m, c, rule) != 120 {
+            return Error("unexpected native Rule layout")
+        }
+        values[1]
+    } else {
+        let addr = scratch_words(mut l, 4)
+        let fields = live_address(mut l, ir.slice_list(values, 1, list.len(values)))
+        store_words(mut l, addr, 0, fields)
+        addr
+    }
+    let site = task_site(mut l)
+    let op: u64 = if narrow {
+        24
+    } else {
+        243
+    }
+    let out = tls_io(mut l, "net_policy", op, 0, net, data, site)
+    let value = read_word(mut l, out, 0)
+    if narrow {
+        let tag = live_error(mut l, out)
+        return pair_result(tag, value)
+    }
+    single_result(value)
+}
+
+fn typed_udp(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    name: String,
+    vs: List[ir.ValueId],
+) -> Result[Values, String] {
+    task_tick(mut l)
+    let out = if name == "udp_send" {
+        udp_send_outcome(mut l, vs)
+    } else if name == "udp_recv" || name == "udp_try_recv" {
+        net_recv_outcome(mut l, vs, None)
+    } else if name == "udp_open" {
+        let opts = udp_options(mut l, ir.slice_list(vs, 2, list.len(vs)))
+        live_outcome(mut l, "live_udp_open", [vs[0], vs[1], opts])
+    } else if name == "udp_local_addr" {
+        live_outcome(mut l, "live_udp_local_addr", [vs[0]])
+    } else if name == "udp_bind_group" {
+        // [Net, Addr, UdpOptions, members, Steer, out]: the host appends each
+        // member's socket to `out` and returns the shared address.
+        let n = list.len(vs)
+        if n < 15 {
+            return Error("unsupported udp_bind_group argument layout")
+        }
+        let mut call_args: List[ir.ValueId] = [vs[0]]
+        ir.extend(mut call_args, live_address(mut l, ir.slice_list(vs, 1, 11)))
+        let opts = udp_options(mut l, ir.slice_list(vs, 11, n - 3))
+        ir.extend(mut call_args, [opts, vs[n - 3], vs[n - 2], vs[n - 1]])
+        live_outcome(mut l, "live_udp_bind_group", take call_args)
+    } else {
+        let mut call_args: List[ir.ValueId] = [vs[0]]
+        ir.extend(mut call_args, live_address(mut l, ir.slice_list(vs, 1, 11)))
+        let opts = udp_options(mut l, ir.slice_list(vs, 11, list.len(vs)))
+        ir.push(mut call_args, opts)
+        live_outcome(mut l, "live_udp_bind", take call_args)
+    }
+    let addr = name == "udp_bind" || name == "udp_local_addr" || name == "udp_bind_group"
+    let value = name != "udp_local_addr" && name != "udp_bind_group"
+    Ok(Some(live_net_result(mut l, out, words(m, c, ty), addr, value)))
+}
+
+fn typed_network(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    op: String,
+    take inputs: List[ir.ValueId],
+) -> Result[Values, String] {
+    if op == "host_listen" || op == "host_connect" {
+        let mut wire: List[ir.ValueId] = [inputs[0]]
+        ir.extend(mut wire, live_address(mut l, ir.slice_list(inputs, 1, 11)))
+        ir.extend(mut wire, ir.slice_list(inputs, 11, list.len(inputs)))
+        inputs = take wire
+    }
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let zero = constant(mut l, 0)
+    if let Some(result) = net_io_call(mut l, op, inputs, site, words(m, c, ty))? {
+        return Ok(Some(result))
+    }
+    if op == "host_listen_unix" {
+        // UnixListen (107) borrows both strings through the host_io carrier.
+        let data = scratch_words(mut l, 3)
+        store_words(mut l, data, 0, ir.slice_list(inputs, 1, 4))
+        let listen = constant(mut l, 107)
+        let out = provider_outcome(mut l, op, [listen, inputs[0], data, zero], site)
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), false, true)))
+    }
+    if (op == "host_recv_bounded" || op == "host_send_pair")
+        && l.program.network_run
+        && c.chosen.exec
+        && !registry_exec(c) {
+        return Ok(Some(scoped_half_io(mut l, op, take inputs, site, words(m, c, ty))))
+    }
+    let out = designation_outcome(mut l, op, inputs, site)
+    if op == "net_local_addr" || op == "net_peer_addr" {
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), true, false)))
+    }
+    let value = read_word(mut l, out, 0)
+    let written = read_word(mut l, out, 2)
+    if op == "host_send_secret" {
+        // TLS-5. The host checks the marks and the designations before
+        // delivery. Its written word records possible spend on failure.
+        let mut result = live_net_result(mut l, out, words(m, c, ty) - 1, false, false)
+        ir.push(mut result, written)
+        return Ok(Some(take result))
+    }
+    if op == "net_split" {
+        return pair_result(value, written)
+    }
+    if op == "net_join" {
+        // A refused join gives both halves back to the caller.
+        let Some((_, err)) = result_parts(c, ty) else {
+            return Error("expected socket join result")
+        }
+        let tag = live_error(mut l, out)
+        let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+        let bad = block(mut l, 0)
+        let ok = block(mut l, 0)
+        let done = join_block(mut l, words(m, c, ty))
+        branch(mut l, failed, bad, ok)
+        l.cur = Some(bad)
+        let halves = variant_value(m, c, mut l, err, 0, [value, written])
+        let unjoined = variant_value(m, c, mut l, ty, 1, halves)
+        jump(mut l, done, unjoined)
+        l.cur = Some(ok)
+        let joined = variant_value(m, c, mut l, ty, 0, [value])
+        jump(mut l, done, joined)
+        l.cur = Some(done)
+        return Ok(Some(params_of(l, done)))
+    }
+    let addr = op == "host_listen" || op == "host_accept"
+    Ok(Some(live_net_result(mut l, out, words(m, c, ty), addr, op != "host_recv_ready")))
 }
 
 fn typed_shared(
