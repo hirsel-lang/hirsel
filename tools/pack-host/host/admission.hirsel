@@ -178,20 +178,77 @@ pub type Job {
     order: WorkOrder
 }
 
-type Phase: key = Checking | AdmittedPhase | Held | Building
+type CheckStream = NotStreaming | Streaming(u64) | StreamFinished
+
+type CheckGate = Local | Hub(Hash, Submission) | Revalidate(Hash)
+
+type CheckState {
+    root: Option[Hash],
+    stream: CheckStream,
+    gate: CheckGate,
+}
+
+type AdmittedState {
+    root: Hash,
+    hub: bool,
+}
+
+type BuildState {
+    root: Hash,
+    hub: bool,
+}
+
+type HeldState {
+    root: Hash,
+}
+
+type WorkerState =
+    Checking(CheckState)
+    | Admitted(AdmittedState)
+    | Held(HeldState)
+    | Building(BuildState)
 
 type Worker {
     serial: u64,
     group: Group,
-    root: Option[Hash],
     authority: Bytes,
     deadline: u64,
-    phase: Phase,
-    received: u64,
-    streaming: bool,
-    ended: bool,
-    submission: Option[Submission],
-    gate: Option[Hash],
+    state: WorkerState,
+}
+
+fn is_checking(w: Worker) -> bool {
+    match view w.state {
+        Checking(_) => true,
+        _ => false,
+    }
+}
+
+fn is_admitted(w: Worker) -> bool {
+    match view w.state {
+        Admitted(_) => true,
+        _ => false,
+    }
+}
+
+fn is_building(w: Worker) -> bool {
+    match view w.state {
+        Building(_) => true,
+        _ => false,
+    }
+}
+
+fn is_held(w: Worker) -> bool {
+    match view w.state {
+        Held(_) => true,
+        _ => false,
+    }
+}
+
+fn is_hub_build(w: Worker) -> bool {
+    match view w.state {
+        Building(build) => build.hub,
+        _ => false,
+    }
 }
 
 pub opaque type Admissions {
@@ -253,7 +310,7 @@ fn source(
 
 fn held_attempt(a: Admissions) -> Option[Attempt] {
     for (id, w) in a.workers {
-        if w.phase == Held {
+        if is_held(w) {
             return Some(id)
         }
     }
@@ -286,19 +343,19 @@ pub fn admit(
     if let ApprovedPublication(raw, previous) = view input {
         let root = hash_of(raw) ?=> |why| Invalid(take why)
         if let Some(w) = map.get(a.workers, previous) {
-            if w.phase != Held
-                || w.group != group
-                || w.root != Some(root)
-                || w.authority != authority {
+            let matching = match view w.state {
+                Held(held) => held.root == root,
+                _ => false,
+            }
+            if !matching || w.group != group || w.authority != authority {
                 return Error(Denied("held recipe or authority differs"))
             }
         }
         if let Some(take old) = map.remove(mut a.workers, previous) {
             if now < old.deadline {
                 let mut w = take old
-                w.phase = Checking
                 w.deadline = until
-                w.streaming = false
+                w.state = Checking(CheckState(root: Some(root), stream: NotStreaming, gate: Local))
                 let token = WorkerId(attempt: id, serial: w.serial)
                 map.insert(mut a.workers, id, take w)
                 return Ok(Job(
@@ -323,26 +380,24 @@ pub fn admit(
         }
     }
     let work = source(input, approval, a.limits)?
-    let mut root: Option[Hash] = None
-    let mut streaming = false
-    let mut submitted: Option[Submission] = None
-    let mut gate: Option[Hash] = None
-    match view work {
-        Verify(key, _) => {
-            root = Some(key);
-            streaming = true
-        },
-        Local(key) => {
-            root = Some(key)
-        },
+    let check = match view work {
+        Verify(key, _) => CheckState(root: Some(key), stream: Streaming(0), gate: Local),
+        Local(key) => CheckState(root: Some(key), stream: NotStreaming, gate: Local),
         Template(s, _, supplied) => {
-            submitted = Some(submission(s.tree, a.limits.source.lock, approval.packages, supplied)?)
-            gate = s.gate
+            let Some(tree) = s.gate else {
+                return Error(Invalid("missing template gate"))
+            }
+            let submitted = submission(s.tree, a.limits.source.lock, approval.packages, supplied)?
+            CheckState(root: None, stream: NotStreaming, gate: Hub(tree, take submitted))
         },
         Compile(s) => {
-            gate = s.gate
+            let gate = match s.gate {
+                Some(tree) => Revalidate(tree),
+                None => Local,
+            }
+            CheckState(root: None, stream: NotStreaming, gate)
         },
-        _ => (),
+        _ => CheckState(root: None, stream: NotStreaming, gate: Local),
     }
     if a.serial == 0xffffffffffffffffu64 {
         return Error(Invalid("worker identity exhausted"))
@@ -354,15 +409,9 @@ pub fn admit(
         Worker(
             serial: a.serial,
             group: clone(group),
-            root,
             authority: take authority,
             deadline: until,
-            phase: Checking,
-            received: 0,
-            streaming,
-            ended: false,
-            submission: submitted,
-            gate,
+            state: Checking(take check),
         ),
     )
     Ok(Job(
@@ -381,47 +430,60 @@ pub fn continue_work(
     let Some(take worker) = map.remove(mut a.workers, attempt) else {
         return Error(Invalid("unknown attempt"))
     }
-    let mut w = take worker
-    let id = WorkerId(attempt, serial: w.serial)
-    let valid = match view order {
-        Append(chunk) => {
-            let n = list.len(chunk)
-            if n > a.limits.input - w.received {
-                stop_worker(id)
-                return Error(Invalid("Limit(ObjectBytes, limit=\(a.limits.input))"))
-            }
-            if !w.streaming || w.ended || w.phase != Checking {
-                false
-            } else {
-                w.received += n;
-                true
-            }
-        },
-        FinishInput => {
-            let open = w.streaming && !w.ended && w.phase == Checking
-            w.ended = true
-            open
-        },
-        Assemble(..) => {
-            let ready = w.phase == AdmittedPhase
-            w.phase = Building
-            ready
-        },
-        Cancel | VerifyRelease(..) => false,
-    }
-    if !valid || now >= w.deadline {
+    let id = WorkerId(attempt, serial: worker.serial)
+    if now >= worker.deadline {
         stop_worker(id)
-        if now >= w.deadline {
-            let phase = if w.phase == Building {
-                "assembly"
-            } else {
-                "admission"
-            }
-            return Error(Invalid("\(phase) deadline passed"))
+        let phase = if is_building(worker) {
+            "assembly"
+        } else {
+            "admission"
         }
+        return Error(Invalid("\(phase) deadline passed"))
+    }
+    let Worker(serial, take group, take authority, deadline, take state) = take worker
+    let next: Option[WorkerState] = match take state {
+        Checking(take check) => {
+            let CheckState(root, stream, take gate) = take check
+            match view order {
+                Append(chunk) => match stream {
+                    Streaming(received) => {
+                        let n = list.len(chunk)
+                        if n > a.limits.input - received {
+                            stop_worker(id)
+                            return Error(Invalid("Limit(ObjectBytes, limit=\(a.limits.input))"))
+                        }
+                        Some(Checking(CheckState(
+                            root,
+                            stream: Streaming(received + n),
+                            gate: take gate,
+                        )))
+                    },
+                    NotStreaming | StreamFinished => None,
+                },
+                FinishInput => match stream {
+                    Streaming(
+                        _,
+                    ) => Some(Checking(CheckState(root, stream: StreamFinished, gate: take gate))),
+                    NotStreaming | StreamFinished => None,
+                },
+                Assemble(..) | Cancel | VerifyRelease(..) => None,
+            }
+        },
+        Admitted(admitted) => match view order {
+            Assemble(..) => Some(Building(BuildState(root: admitted.root, hub: admitted.hub))),
+            Append(_) | FinishInput | Cancel | VerifyRelease(..) => None,
+        },
+        Held(_) | Building(_) => None,
+    }
+    let Some(take state) = take next else {
+        stop_worker(id)
         return Error(Invalid("invalid admission transition"))
     }
-    map.insert(mut a.workers, attempt, take w)
+    map.insert(
+        mut a.workers,
+        attempt,
+        Worker(serial, group: take group, authority: take authority, deadline, state: take state),
+    )
     Ok(Job(id, order: take order))
 }
 
@@ -430,10 +492,10 @@ pub fn hold(mut a: Admissions, attempt: Attempt) -> Option[Job] {
         mut a.workers,
         attempt,
         scoped fn(mut w: Worker) -> bool {
-            if w.phase != AdmittedPhase || option.is_none(w.root) {
+            let Admitted(admitted) = view w.state else {
                 return false
             }
-            w.phase = Held
+            w.state = Held(HeldState(root: admitted.root))
             true
         },
     )
@@ -457,7 +519,7 @@ pub fn verified(
         let Some(w) = map.get(a.workers, id.attempt) else {
             return None
         }
-        if w.serial != id.serial || w.phase != Checking {
+        if w.serial != id.serial || !is_checking(w) {
             return None
         }
     }
@@ -465,21 +527,47 @@ pub fn verified(
         mut a.workers,
         id.attempt,
         scoped fn(mut w: Worker) -> bool {
-            if now >= w.deadline
-                || (w.streaming && !w.ended)
-                || (option.is_some(w.root) && w.root != Some(root))
-                || option.is_some(w.submission) != option.is_some(evidence) {
+            let Checking(check) = view w.state else {
                 return false
             }
-            if let Some(tree) = w.gate {
-                let Some(green) = view report.gate else {
+            if now >= w.deadline {
+                return false
+            }
+            if let Streaming(_) = check.stream {
+                return false
+            }
+            if let Some(expected_root) = check.root {
+                if expected_root != root {
                     return false
                 }
-                if green.tree != raw_hash(tree) || green.root != raw_hash(root) {
-                    return false
-                }
-                if let Some(e) = view evidence {
-                    let Some(expected) = view w.submission else {
+            }
+            let hub = match view check.gate {
+                Local => {
+                    if option.is_some(evidence) {
+                        return false
+                    }
+                    false
+                },
+                Revalidate(tree) => {
+                    if option.is_some(evidence) {
+                        return false
+                    }
+                    let Some(green) = view report.gate else {
+                        return false
+                    }
+                    if green.tree != raw_hash(tree) || green.root != raw_hash(root) {
+                        return false
+                    }
+                    false
+                },
+                Hub(tree, expected) => {
+                    let Some(e) = view evidence else {
+                        return false
+                    }
+                    let Some(green) = view report.gate else {
+                        return false
+                    }
+                    if green.tree != raw_hash(tree) || green.root != raw_hash(root) {
                         return false
                     }
                     if !covered(expected, e)
@@ -488,10 +576,10 @@ pub fn verified(
                         || e.toolchain != std.sha256.hash(green.toolchain) {
                         return false
                     }
-                }
+                    true
+                },
             }
-            w.root = Some(root)
-            w.phase = AdmittedPhase
+            w.state = Admitted(AdmittedState(root, hub))
             true
         },
     )
@@ -516,7 +604,7 @@ pub fn worker_failed(mut a: Admissions, id: WorkerId, take why: Failure) -> Opti
         return None
     }
     let worker = option.unwrap(map.remove(mut a.workers, attempt))
-    if worker.phase == Held {
+    if is_held(worker) {
         None
     } else {
         Some(AdmissionFailed(attempt, take why))

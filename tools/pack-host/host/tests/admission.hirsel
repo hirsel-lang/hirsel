@@ -411,9 +411,7 @@ fn held_publication_rechecks_limits_and_predecessor_before_reuse() {
             fail("changed approval")
         }
         assert(why == "held recipe or authority differs")
-        assert(
-            !map.contains(a.workers, next) && option.unwrap(map.get(a.workers, id)).phase == Held,
-        )
+        assert(!map.contains(a.workers, next) && is_held(option.unwrap(map.get(a.workers, id))))
     }
     let fresh = result
         .unwrap(admit(mut a, Active, c.group, next, resume, grant, 3, 20, unexpected_stop))
@@ -431,4 +429,236 @@ fn held_publication_rechecks_limits_and_predecessor_before_reuse() {
         map.len(a.workers) == 0
             && option.is_none(verified(mut a, fresh.id, 21, key, report(), "", None)),
     )
+}
+
+@test
+fn expired_assemble_before_building_reports_admission_deadline_passed() {
+    let c = child_id(1)
+    let pub_root = platform.launcher.Publication(raw_hash([1; 32]))
+    let mut a = admissions(bounds())
+
+    let checking_id = attempt(10)
+    let checking_job = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        checking_id,
+        clone(pub_root),
+        approval(),
+        0,
+        10,
+        unexpected_stop,
+    ))
+    let mut stopped = 0u64
+    let Error(
+        Invalid(why_checking),
+    ) = continue_work(
+        mut a,
+        checking_id,
+        Assemble(None, false),
+        10,
+        scoped fn(w: WorkerId) {
+            assert(w == checking_job.id)
+            stopped += 1
+        },
+    ) else {
+        fail("expired checking assemble")
+    }
+    assert(why_checking == "admission deadline passed" && stopped == 1 && map.len(a.workers) == 0)
+
+    let admitted_id = attempt(11)
+    let admitted_job = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        admitted_id,
+        clone(pub_root),
+        approval(),
+        0,
+        10,
+        unexpected_stop,
+    ))
+    let Some(Admitted(..)) = verified(mut a, admitted_job.id, 1, [1; 32], report(), "", None) else {
+        fail("admit")
+    }
+    stopped = 0
+    let Error(
+        Invalid(why_admitted),
+    ) = continue_work(
+        mut a,
+        admitted_id,
+        Assemble(None, false),
+        10,
+        scoped fn(w: WorkerId) {
+            assert(w == admitted_job.id)
+            stopped += 1
+        },
+    ) else {
+        fail("expired admitted assemble")
+    }
+    assert(why_admitted == "admission deadline passed" && stopped == 1 && map.len(a.workers) == 0)
+
+    let building_id = attempt(12)
+    let building_job = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        building_id,
+        pub_root,
+        approval(),
+        0,
+        10,
+        unexpected_stop,
+    ))
+    let Some(Admitted(..)) = verified(mut a, building_job.id, 1, [1; 32], report(), "", None) else {
+        fail("admit building")
+    }
+    let _ = result
+        .unwrap(continue_work(mut a, building_id, Assemble(None, false), 2, unexpected_stop))
+    stopped = 0
+    let Error(
+        Invalid(why_building),
+    ) = continue_work(
+        mut a,
+        building_id,
+        FinishInput,
+        10,
+        scoped fn(w: WorkerId) {
+            assert(w == building_job.id)
+            stopped += 1
+        },
+    ) else {
+        fail("expired building follow-up")
+    }
+    assert(why_building == "assembly deadline passed" && stopped == 1 && map.len(a.workers) == 0)
+}
+
+@test
+fn resuming_held_gated_worker_clears_prior_gate_and_submission() {
+    let lock = b"pkg_v1.Lock(packages: [])"
+    let tree = platform.launcher.Tree(
+        package: ".",
+        grants: [],
+        dirs: [],
+        required_entries: [],
+        entry: None,
+        withheld: [],
+        files: [
+            places.TreeFile(path: "hirsel.hdata", content: b"x"),
+            places.TreeFile(path: "hirsel.lock", content: clone(lock)),
+        ],
+    )
+    let data = result.unwrap(frame(tree))
+    let c = child_id(1)
+    let root: Hash = [1; 32]
+    let mut a = admissions(bounds())
+
+    let gated_src = result.unwrap(open_source(clone(data), true, false, a.limits.source, []))
+    let manifest = option.unwrap(gated_src.gate)
+    let mut green = report()
+    green
+        .gate = Some(platform.launcher.Green(
+        tree: raw_hash(manifest),
+        root: raw_hash(root),
+        toolchain: [7],
+    ))
+
+    let id1 = attempt(20)
+    let job1 = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        id1,
+        platform.launcher.Source(clone(data), true),
+        approval(),
+        0,
+        100,
+        unexpected_stop,
+    ))
+    let Some(Admitted(..)) = verified(mut a, job1.id, 1, root, clone(green), "", None) else {
+        fail("gated source verify")
+    }
+    assert(option.is_none(hold(mut a, id1)))
+    let id2 = attempt(21)
+    let resumed1 = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        id2,
+        platform.launcher.ApprovedPublication(raw_hash(root), id1),
+        approval(),
+        2,
+        200,
+        unexpected_stop,
+    ))
+    let VerifyRelease(Recheck(key1), _, _, 200) = view resumed1.order else {
+        fail("recheck gated source")
+    }
+    assert(key1 == root && resumed1.id.serial == job1.id.serial)
+    let Some(
+        Admitted(owner1, _, _, _),
+    ) = verified(mut a, resumed1.id, 3, root, report(), "", None) else {
+        fail("resumed gated source verify")
+    }
+    assert(owner1 == id2)
+    let _ = result.unwrap(continue_work(mut a, id2, Assemble(None, false), 4, unexpected_stop))
+    assert(option.is_some(cancel(mut a, id2)))
+
+    let sub = result.unwrap(submission(tree, a.limits.source.lock, [], []))
+    let evidence = platform.launcher.RootEvidence(
+        rules: 1,
+        tree: sub.tree,
+        lock: sub.lock,
+        graph: [3; 32],
+        recipe: root,
+        toolchain: std.sha256.hash([7]),
+        rows: [],
+    )
+    let id3 = attempt(22)
+    let job3 = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        id3,
+        platform.launcher.HubSource(data, 10, []),
+        approval(),
+        5,
+        100,
+        unexpected_stop,
+    ))
+    let Some(
+        PublishAdmitted(..),
+    ) = verified(mut a, job3.id, 6, root, take green, "", Some(take evidence)) else {
+        fail("hub source verify")
+    }
+    assert(option.is_none(hold(mut a, id3)))
+    let id4 = attempt(23)
+    let resumed2 = result
+        .unwrap(admit(
+        mut a,
+        Active,
+        c.group,
+        id4,
+        platform.launcher.ApprovedPublication(raw_hash(root), id3),
+        approval(),
+        7,
+        200,
+        unexpected_stop,
+    ))
+    let VerifyRelease(Recheck(key2), _, _, 200) = view resumed2.order else {
+        fail("recheck hub source")
+    }
+    assert(key2 == root && resumed2.id.serial == job3.id.serial)
+    let Some(
+        Admitted(owner2, _, _, _),
+    ) = verified(mut a, resumed2.id, 8, root, report(), "", None) else {
+        fail("resumed hub source verify")
+    }
+    assert(owner2 == id4)
 }
